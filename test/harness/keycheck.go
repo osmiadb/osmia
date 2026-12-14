@@ -318,7 +318,7 @@ func (c *txChecker) recordKey(i int) ([]byte, error) {
 	}
 	kt := keyspace.NoTenant()
 	if req.Tenant != "" {
-		kt = keyspace.ForTenant(tenantType, req.Tenant)
+		kt = tenantKeyspace(req.Tenant)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {
@@ -417,7 +417,7 @@ func (c *txChecker) targetShardOfKey(tenant, key string, ops []int, epochs []key
 		}
 	}
 	if tenant != "" {
-		return shardmap.Default().ShardForTenant(tenantType, tenant)
+		return shardOfTenant(shardmap.Default(), tenant)
 	}
 	if _, ok := parseDDLMarker(key); ok {
 		return shardmap.MetaID

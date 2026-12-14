@@ -18,11 +18,11 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // CheckTransactions checks TX-1 and TX-2 at the unit of a transaction, and
@@ -160,6 +160,7 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	c.checkConsumerEnds()
 	c.checkConsumerReads()
 	c.countConsumerScenes()
+	c.countTenantTypeScenes()
 	return c, nil
 }
 
@@ -172,8 +173,11 @@ type txChecker struct {
 	statements [][]syntax.Statement
 	// refused holds the operations with a statement that the server
 	// refuses before it runs for the parameters of the request
-	// (resolveDynamic).
-	refused map[int]bool
+	// (resolveDynamic), or by the rules of staticRefusal.
+	// staticRefused holds why the rules of staticRefusal refuse each of the
+	// latter.
+	refused       map[int]bool
+	staticRefused map[int]refusal
 	// marker holds the marker of each operation, or 0 for an operation
 	// without one, and byMarker the operation of each marker.
 	marker   []int64
@@ -266,7 +270,7 @@ func (c *txChecker) add(invariant, format string, args ...any) {
 // of each batch.
 func (c *txChecker) readRequests() error {
 	c.statements = make([][]syntax.Statement, len(c.ops))
-	c.refused = map[int]bool{}
+	c.refused, c.staticRefused = map[int]bool{}, map[int]refusal{}
 	c.commitOp = map[logentry.LSN]int{}
 	for i, op := range c.ops {
 		if op.Request == nil {
@@ -318,7 +322,28 @@ func (c *txChecker) readRequests() error {
 			c.add("", "operation %d got an error with the code INTERNAL: %s", op.ID, op.Error)
 		}
 	}
+	scopes := tableScopes(c.statements)
+	for i, op := range c.ops {
+		if why, inv := staticRefusal(op.Request, c.statements[i], scopes); why != "" && !c.refused[i] {
+			c.checkStaticRefused(i, op, why, inv)
+		}
+	}
 	return c.groupKeys()
+}
+
+// checkStaticRefused checks operation op, which the server refuses with
+// INVALID_REQUEST before its statements run, as why says (staticRefusal).
+// The checks of the reads and of the entries do not run its statements. A
+// success is a violation of the invariant inv. A failure with another
+// reason is not, as the rules do not say which error wins when a statement
+// before it fails. apply reports a commit.
+func (c *txChecker) checkStaticRefused(i int, op Op, why, inv string) {
+	c.refused[i] = true
+	c.staticRefused[i] = refusal{why: why, inv: inv}
+	if op.Outcome != OK || replayed(op) {
+		return
+	}
+	c.add(inv, "operation %d succeeded, and the server refuses it with INVALID_REQUEST: %s", op.ID, why)
 }
 
 // checkRefused checks operation op, whose statement j the server refuses
@@ -343,24 +368,66 @@ func (c *txChecker) checkRefused(i int, op Op, j int, err error) {
 	}
 }
 
+// refusal is why the server refuses a request by a rule of staticRefusal,
+// and the invariant that a success of the request breaks.
+type refusal struct {
+	why, inv string
+}
+
 // checkForced checks the Transactions of the kinds of Request.Forced whose
 // batch committed while they ran (forcedRunOf). One of
 // ForcedOptionalOmitted commits: a TX_CONFLICT says that the server read an
 // index or recorded a read for an OPTIONAL term that the request left out.
 // One of ForcedOptionalActive fails with TX_CONFLICT: a commit is a
 // violation of TX-3, as its read in the commit order has the row that the
-// batch changed.
+// batch changed. One of ForcedGlobalBeforeRead or ForcedGlobalBetweenRead,
+// whose batch writes only a GLOBAL table, which a transaction with a tenant
+// cannot read, commits: a TX_CONFLICT says that the server took a write of
+// a GLOBAL table for a write of the SHARED tables that the Transaction
+// reads. Only another request in the time of the Transaction can make it
+// conflict (sharedConflictCause).
 func (c *txChecker) checkForced() {
 	for i, op := range c.ops {
 		end, ok := forcedRunOf(c.ops, i)
 		switch {
 		case !ok:
+		case (op.Request.Forced == ForcedGlobalBeforeRead || op.Request.Forced == ForcedGlobalBetweenRead) && end == reasons.TxConflict.Reason() && !c.sharedConflictCause(i):
+			c.add("TX-3", "operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table (%s), failed with TX_CONFLICT, and no other request in its time changed a definition, wrote %s, or wrote its tenant", op.ID, op.Request.Tenant, op.Request.Forced, ktShx)
 		case op.Request.Forced == ForcedOptionalOmitted && end == reasons.TxConflict.Reason():
 			c.add("TX-3", "operation %d, a Transaction whose OPTIONAL term on an indexed column the request left out, failed with TX_CONFLICT after a batch changed that column of a row outside its range: the term records no read", op.ID)
 		case op.Request.Forced == ForcedOptionalActive && end == committed:
 			c.add("TX-3", "operation %d, a Transaction that read the rows of an OPTIONAL term that the request gave, committed after a batch gave a row the value of the term", op.ID)
 		}
 	}
+}
+
+// sharedConflictCause reports whether a request other than operation i, a
+// Transaction of Request.Forced, and its batch can make it conflict: a
+// request in the time of the Transaction that changes a definition, that
+// writes ktShx, which the Transaction reads, or that has its tenant.
+func (c *txChecker) sharedConflictCause(i int) bool {
+	tx := c.ops[i]
+	for j, op := range c.ops {
+		if j == i || op.Request == nil || op.Invoked >= tx.Ended || (op.Ended >= 0 && op.Ended <= tx.Invoked) {
+			continue
+		}
+		if op.Worker == tx.Worker && op.Request.Tenant == "" {
+			// The batch of the Transaction, which writes ktGlob.
+			continue
+		}
+		if op.Request.Tenant == tx.Request.Tenant {
+			return true
+		}
+		for _, s := range c.statements[j] {
+			if s.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+				return true
+			}
+			if name, _ := writtenTable(s); name == ktShx {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkAsserts checks the asserts of the statements of the requests that
@@ -396,18 +463,22 @@ func (c *txChecker) checkReadOnly() {
 }
 
 // markerOf returns the marker that the statement s with the parameters
-// params inserts into markerTable or tenantMarkerTable, and false otherwise.
+// params inserts into markerTable or a table of tenantMarkerTables, and
+// false otherwise.
 func markerOf(s syntax.Statement, params []Value) (int64, bool, error) {
 	ins, ok := s.(*syntax.Insert)
 	if !ok {
 		return 0, false, nil
 	}
+	if ins.Table == nil {
+		return 0, false, nil
+	}
 	name := ins.Table.Name.Name
-	if name != markerTable && name != tenantMarkerTable {
+	if !isMarkerTable(name) {
 		return 0, false, nil
 	}
 	colIdx := 0
-	if name == tenantMarkerTable && len(ins.Columns) == 2 {
+	if name != markerTable && len(ins.Columns) == 2 {
 		colIdx = 1
 	}
 	if len(ins.Values) != 1 || len(ins.Values[0]) <= colIdx {
@@ -494,7 +565,9 @@ func (c *txChecker) apply(cm Commit) error {
 			}
 		}
 		_, isDDL := parseDDLMarker(c.ops[i].Request.Key)
-		if isDDL && ch.noDataOrCatalogEffects() && canBeNoOpDDL(c.statements[i]) {
+		if r, refused := c.staticRefused[i]; refused {
+			c.add(r.inv, "the committed entry at LSN %d is of operation %d, which the server refuses with INVALID_REQUEST: %s", cm.LSN, c.ops[i].ID, r.why)
+		} else if isDDL && ch.noDataOrCatalogEffects() && canBeNoOpDDL(c.statements[i]) {
 			// A conditional DDL batch that finds its precondition already met writes
 			// only its idempotency record with no read conflict checks, so it
 			// linearizes at its snapshot rather than its commit LSN.
@@ -1604,10 +1677,10 @@ func rowKey(t *catalog.Table, row []Value) (string, error) {
 	return string(b), nil
 }
 
-// tenantValue returns the value of the tenant column c whose tenant ID is
-// tn.
+// tenantValue returns the value of the tenant column c whose tenant is the
+// tenant ref tn.
 func tenantValue(c catalog.Column, tn string) (Value, error) {
-	id, err := tenant.Parse(tenantType, tn, "the tenant ID")
+	id, err := tenantKeyOf(tn)
 	if err != nil {
 		return Value{}, err
 	}
@@ -2387,7 +2460,11 @@ func (ch *entryChanges) markers(m *txModel) []int64 {
 			add(*r.values[0].Int64)
 		}
 	}
-	if id, ok := tableID(tenantMarkerTable); ok {
+	for _, name := range tenantMarkerTables() {
+		id, ok := tableID(name)
+		if !ok {
+			continue
+		}
 		for key, t := range ch.rowTables {
 			r, ok := ch.stored[key]
 			if t.ID != id || !ok || len(r.values) != 2 || r.values[1].Int64 == nil {
@@ -2792,7 +2869,7 @@ func (c *txChecker) dedupeShardCandidates(sid string, touched []string, cands []
 			}
 			var owned []string
 			for _, row := range v.rows {
-				if tn, ok := rowTenantString(v.table, row); ok && sm.ShardForTenant(tenantType, tn) == sid {
+				if tn, ok := rowTenant(v.table, row); ok && tn != "" && shardOfTenant(sm, tn) == sid {
 					owned = append(owned, rowText(row))
 				}
 			}
@@ -3119,8 +3196,8 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 				continue
 			}
 			for _, row := range sv.rows {
-				tn, ok := rowTenantString(sv.table, row)
-				if !ok || sm.ShardForTenant(tenantType, tn) != sid {
+				tn, ok := rowTenant(sv.table, row)
+				if !ok || tn == "" || shardOfTenant(sm, tn) != sid {
 					continue
 				}
 				key, err := rowKey(sv.table, row)
@@ -3138,21 +3215,5 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 		}
 		slices.SortFunc(combined, func(a, b keyedRow) int { return strings.Compare(a.key, b.key) })
 		return mv.table, combined, nil
-	}
-}
-
-func rowTenantString(t *catalog.Table, row []Value) (string, bool) {
-	pos, ok := t.ColumnIndex(t.TenantColumn)
-	if !ok || pos >= len(row) {
-		return "", false
-	}
-	v := row[pos]
-	switch {
-	case v.String != nil:
-		return *v.String, true
-	case v.Int64 != nil:
-		return fmt.Sprintf("%d", *v.Int64), true
-	default:
-		return "", false
 	}
 }

@@ -832,7 +832,7 @@ func (c *txChecker) matchTenantSharedIn(i int, obs []observation, done []int) (s
 	const maxPairs = 4096
 	sm := shardmap.Default()
 	tn := c.ops[i].Request.Tenant
-	sid := sm.ShardForTenant(tenantType, tn)
+	sid := shardOfTenant(sm, tn)
 	opEnd := c.ops[i].Ended
 
 	touched := map[string]bool{}
@@ -1264,4 +1264,291 @@ func (c *txChecker) reorderedReadSlots(opIdx int, obs []observation, commits []l
 		}
 	}
 	return slots
+}
+
+// tableScope is the scope of a table of the load, from its CREATE TABLE:
+// tenantKey is its TENANT KEY column and tenantType the name of the tenant
+// type of that column, or "" for a table without TENANT KEY, which is
+// SHARED, or GLOBAL without it.
+type tableScope struct {
+	tenantKey, tenantType string
+	shared                bool
+	// pk holds the names of the columns of the primary key, each followed
+	// by a comma.
+	pk string
+}
+
+// global reports whether the table is GLOBAL: neither TENANT KEY nor
+// SHARED.
+func (s tableScope) global() bool { return s.tenantType == "" && !s.shared }
+
+// tableScopes returns the scope of each table that a CREATE TABLE of the
+// statements stmts of the operations creates. A name whose statements give
+// two scopes has none, as the checks of the modes then do not know it.
+func tableScopes(stmts [][]syntax.Statement) map[string]tableScope {
+	out := map[string]tableScope{}
+	mixed := map[string]bool{}
+	for _, ss := range stmts {
+		for _, s := range ss {
+			ct, ok := s.(*syntax.CreateTable)
+			if !ok || ct.Name.Schema != nil {
+				continue
+			}
+			sc := tableScope{shared: ct.Scope == syntax.ScopeShared}
+			for _, con := range ct.Constraints {
+				if con.Kind == syntax.ConstraintPrimaryKey {
+					for _, col := range con.Columns {
+						sc.pk += col.Name + ","
+					}
+				}
+			}
+			if ct.Scope == syntax.ScopeTenant && ct.TenantKey != nil {
+				for _, col := range ct.Columns {
+					if col.Name.Name == ct.TenantKey.Name && col.Type != nil && col.Type.Name != nil {
+						sc.tenantKey, sc.tenantType = col.Name.Name, col.Type.Name.Name.Name
+					}
+				}
+				if sc.tenantType == "" {
+					continue
+				}
+			}
+			name := ct.Name.Name.Name
+			if prev, seen := out[name]; seen && prev != sc {
+				mixed[name] = true
+			}
+			out[name] = sc
+		}
+	}
+	for name := range mixed {
+		delete(out, name)
+	}
+	return out
+}
+
+// refTypeName returns the name of the tenant type of the tenant ref.
+func refTypeName(ref string) string {
+	if name, _, found := strings.Cut(ref, tenantRefSep); found {
+		return name
+	}
+	return tenantTypeName
+}
+
+// staticRefusal returns why the server refuses the request req with the
+// statements stmts with INVALID_REQUEST before they run, or "" when no rule
+// refuses it, and the invariant that a success of the request breaks. The
+// rules are those of the three modes of a request, and of the primary key.
+// A request with a tenant (T, id) reads and writes the tables of T, and
+// reads the SHARED tables: a success of another read or write reads or
+// writes rows outside its tenant (TN-1). A request without a tenant reads
+// and writes the SHARED and GLOBAL tables, and CROSS TENANT, only in a
+// Query without a tenant, reads the tables with TENANT KEY and the SHARED
+// tables. A correlated subquery of CROSS TENANT that reads a table with
+// TENANT KEY equates its TENANT KEY column with a column of the query
+// around it in a term of its WHERE. No UPDATE, and no ON CONFLICT DO
+// UPDATE, assigns a column of a primary key. No run gives a result for a
+// statement that these rules refuse (TX-3). The rules take the tables of
+// scopes, which tableScopes gives.
+func staticRefusal(req *Request, stmts []syntax.Statement, scopes map[string]tableScope) (why, inv string) {
+	for j, s := range stmts {
+		if ex, ok := s.(*syntax.Explain); ok {
+			s = ex.Statement
+		}
+		q, _ := s.(*syntax.Query)
+		cross := q != nil && q.CrossTenant
+		if cross && req.Tenant != "" {
+			return fmt.Sprintf("statement %d of a request with the tenant %s is CROSS TENANT, which only a Query without a tenant sends", j, req.Tenant), "TN-1"
+		}
+		if cross && req.Method != MethodQuery {
+			return fmt.Sprintf("statement %d is CROSS TENANT, which only a Query without a tenant sends", j), "TX-3"
+		}
+		write, rows := writtenTable(s)
+		if !rows {
+			continue
+		}
+		var names []string
+		if write != "" {
+			names = append(names, write)
+		}
+		stmtReadTables(s, func(name string) {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		})
+		for _, name := range names {
+			sc, known := scopes[name]
+			if !known {
+				continue
+			}
+			switch {
+			case cross && sc.global():
+				return fmt.Sprintf("statement %d is CROSS TENANT, and reads the GLOBAL table %s", j, name), "TX-3"
+			case cross:
+			case req.Tenant != "" && sc.global():
+				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the GLOBAL table %s", j, req.Tenant, name), "TN-1"
+			case req.Tenant != "" && sc.tenantType != "" && sc.tenantType != refTypeName(req.Tenant):
+				return fmt.Sprintf("statement %d of a request with the tenant %s reads or writes the table %s of the tenant type %s", j, req.Tenant, name, sc.tenantType), "TN-1"
+			case req.Tenant != "" && sc.shared && name == write:
+				return fmt.Sprintf("statement %d of a request with the tenant %s writes the SHARED table %s", j, req.Tenant, name), "TX-3"
+			case req.Tenant == "" && sc.tenantType != "":
+				return fmt.Sprintf("statement %d of a request without a tenant and without CROSS TENANT reads or writes the table %s with TENANT KEY", j, name), "TX-3"
+			}
+		}
+		if col := assignedKeyColumn(s, scopes); col != "" {
+			return fmt.Sprintf("statement %d assigns the column %s of the primary key of the table %s", j, col, write), "TX-3"
+		}
+		if cross {
+			if why := uncorrelatedTenantSubquery(q, scopes); why != "" {
+				return fmt.Sprintf("statement %d is CROSS TENANT, and %s", j, why), "TX-3"
+			}
+		}
+	}
+	return "", ""
+}
+
+// assignedKeyColumn returns a column of the primary key of the table of
+// scopes that the UPDATE, or the ON CONFLICT DO UPDATE, s assigns, or "".
+func assignedKeyColumn(s syntax.Statement, scopes map[string]tableScope) string {
+	var table string
+	var set []*syntax.Assignment
+	switch st := s.(type) {
+	case *syntax.Update:
+		table, set = st.Table.Name.Name, st.Set
+	case *syntax.Insert:
+		if st.Table == nil || st.OnConflict == nil {
+			return ""
+		}
+		table, set = st.Table.Name.Name, st.OnConflict.Set
+	default:
+		return ""
+	}
+	sc, known := scopes[table]
+	if !known {
+		return ""
+	}
+	for _, a := range set {
+		if strings.Contains(","+sc.pk, ","+a.Column.Name+",") {
+			return a.Column.Name
+		}
+	}
+	return ""
+}
+
+// writtenTable returns the table whose rows the statement s writes, or ""
+// for a query or a write of no table, such as of a DLQ. rows says that s
+// reads or writes the rows of tables: a query, INSERT, UPDATE, DELETE, or
+// TRUNCATE TABLE.
+func writtenTable(s syntax.Statement) (name string, rows bool) {
+	switch st := s.(type) {
+	case *syntax.Query:
+		return "", true
+	case *syntax.Insert:
+		if st.Table != nil {
+			return st.Table.Name.Name, true
+		}
+		return "", true
+	case *syntax.Update:
+		return st.Table.Name.Name, true
+	case *syntax.Delete:
+		if st.Table != nil {
+			return st.Table.Name.Name, true
+		}
+		return "", true
+	case *syntax.TruncateTable:
+		return st.Table.Name.Name, true
+	}
+	return "", false
+}
+
+// uncorrelatedTenantSubquery returns why a correlated subquery of the
+// SELECT parts of q, which reads a table with TENANT KEY, breaks the rule
+// of CROSS TENANT: no term of the AND at the top of its WHERE equates the
+// TENANT KEY column of the table with a column of the query around it. It
+// returns "" when every such subquery keeps the rule. A subquery is
+// correlated when it names a column with the name of a table of the FROM
+// of the query around it, which it does not read itself.
+func uncorrelatedTenantSubquery(q *syntax.Query, scopes map[string]tableScope) string {
+	var why string
+	for _, sel := range q.Selects {
+		if sel.From == nil {
+			continue
+		}
+		_, outer, err := fromName(sel.From.First)
+		if err != nil {
+			continue
+		}
+		exprs := []syntax.Expr{sel.Where}
+		for _, it := range sel.Items {
+			exprs = append(exprs, it.Expr)
+		}
+		for _, e := range exprs {
+			_ = exprQueries(e, func(sub *syntax.Query) error {
+				if why == "" {
+					why = subqueryBreaksCross(sub, outer, scopes)
+				}
+				return nil
+			})
+		}
+	}
+	return why
+}
+
+// subqueryBreaksCross returns why the subquery sub of a CROSS TENANT query,
+// whose FROM names the table outer, breaks the rule of the correlated
+// subqueries, as uncorrelatedTenantSubquery says, or "".
+func subqueryBreaksCross(sub *syntax.Query, outer string, scopes map[string]tableScope) string {
+	for _, sel := range sub.Selects {
+		if sel.From == nil {
+			continue
+		}
+		name, inner, err := fromName(sel.From.First)
+		if err != nil || inner == outer {
+			continue
+		}
+		sc, known := scopes[name]
+		if !known || sc.tenantType == "" {
+			continue
+		}
+		correlated := false
+		visit := func(x syntax.Expr) error {
+			if ref, ok := x.(*syntax.ColumnRef); ok && len(ref.Parts) >= 2 && ref.Parts[0].Name == outer {
+				correlated = true
+			}
+			return nil
+		}
+		_ = walkExpr(sel.Where, visit)
+		for _, it := range sel.Items {
+			_ = walkExpr(it.Expr, visit)
+		}
+		if !correlated {
+			continue
+		}
+		var terms []syntax.Expr
+		if ch, ok := sel.Where.(*syntax.Chain); ok && ch.Op == syntax.OpAnd {
+			terms = ch.Terms
+		} else if sel.Where != nil {
+			terms = []syntax.Expr{sel.Where}
+		}
+		if !slices.ContainsFunc(terms, func(t syntax.Expr) bool { return equatesTenantKey(t, inner, sc.tenantKey, outer) }) {
+			return fmt.Sprintf("its correlated subquery on the table %s with TENANT KEY does not equate its TENANT KEY column with a column of %s", name, outer)
+		}
+	}
+	return ""
+}
+
+// equatesTenantKey reports whether the term t is <inner>.<key> =
+// <outer>.<column>, or the other way around.
+func equatesTenantKey(t syntax.Expr, inner, key, outer string) bool {
+	b, ok := t.(*syntax.Binary)
+	if !ok || b.Op != syntax.OpEq {
+		return false
+	}
+	isKey := func(e syntax.Expr) bool {
+		ref, ok := e.(*syntax.ColumnRef)
+		return ok && len(ref.Parts) == 2 && ref.Parts[0].Name == inner && ref.Parts[1].Name == key
+	}
+	isOuter := func(e syntax.Expr) bool {
+		ref, ok := e.(*syntax.ColumnRef)
+		return ok && len(ref.Parts) == 2 && ref.Parts[0].Name == outer
+	}
+	return isKey(b.L) && isOuter(b.R) || isOuter(b.L) && isKey(b.R)
 }

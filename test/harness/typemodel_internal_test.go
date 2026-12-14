@@ -94,3 +94,45 @@ func TestTheModelOrdersTheValuesAsTheRulesOfTheTypesSay(t *testing.T) {
 		t.Errorf("compareValues of the DECIMALs +1.500 and 1.50 = %d, %v; want 0", c, err)
 	}
 }
+
+// A tenant ref names the tenant type and the tenant ID, so that the same ID
+// of two tenant types gives two refs, and the request, the keys, and the
+// values of the tenant columns of a ref name the same tenant.
+func TestATenantRefNamesTheTenantTypeAndTheID(t *testing.T) {
+	for _, tc := range []struct {
+		ref, typeName, id string
+		value             Value
+	}{
+		{"42", tenantTypeName, "42", StringValue("42")},
+		{"h_org/42", "h_org", "42", StringValue("42")},
+		{"h_acct/42", "h_acct", "42", Int64Value(42)},
+		{"h_acct/-9", "h_acct", "-9", Int64Value(-9)},
+		{"h_member/18446744073709551615", "h_member", "18446744073709551615", Uint64Value(math.MaxUint64)},
+		{"h_dev/00000000-0000-0000-0000-000000000042", "h_dev", "00000000-0000-0000-0000-000000000042", UUIDValue("00000000-0000-0000-0000-000000000042")},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			typeID, _, id, err := splitTenantRef(tc.ref)
+			if err != nil || id != tc.id || tenantTypes[typeID-tenantType].name != tc.typeName {
+				t.Fatalf("splitTenantRef(%q) = %d, %q, %v, want the type %s and the ID %q", tc.ref, typeID, id, err, tc.typeName, tc.id)
+			}
+			if got := tenantRef(typeID, id); got != tc.ref {
+				t.Errorf("tenantRef(%d, %q) = %q, want %q", typeID, id, got, tc.ref)
+			}
+			if got, ok := tenantOf(typeID, tc.value); !ok || got != tc.ref {
+				t.Errorf("tenantOf(%d, %v) = %q, %t, want %q", typeID, tc.value, got, ok, tc.ref)
+			}
+			if k, err := tenantKeyOf(tc.ref); err != nil || k.TypeID() != typeID {
+				t.Errorf("tenantKeyOf(%q) = %v, %v, want a key of the type %d", tc.ref, k, err, typeID)
+			}
+			if r := requestTenant(tc.ref); r.GetType() != tc.typeName || r.GetId() != tc.id {
+				t.Errorf("requestTenant(%q) = %v, want the type %s and the ID %q", tc.ref, r, tc.typeName, tc.id)
+			}
+		})
+	}
+	if tenantKeyspace("h_org/42") == tenantKeyspace("h_acct/42") || tenantKeyspace("h_org/42") == tenantKeyspace("42") {
+		t.Error("the tenants 42 of two tenant types have the same tenant of the keys")
+	}
+	if _, _, _, err := splitTenantRef("h_none/42"); err == nil {
+		t.Error("splitTenantRef took a ref of no tenant type of the loads")
+	}
+}

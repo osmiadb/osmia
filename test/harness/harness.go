@@ -33,9 +33,15 @@
 //     on the state before its entry, with the rows of its reads and of its
 //     RETURNING, and the order of the rows of each read with ORDER BY
 //     (TX-3), the rows that each committed entry writes
-//     (TX-5), the rows that a batch or a Query with a tenant ID reads and
+//     (TX-5), the rows that a batch or a Query with a tenant reads and
 //     writes (TN-1), and the rows that a read returns after a PURGE TENANT
-//     (TN-2). It computes the values of every type and every expression
+//     (TN-2). A tenant is a tenant type and a tenant ID, so that the same ID
+//     of two tenant types names two tenants (tenantRef). The rules of the
+//     three modes of a request and of the primary key (staticRefusal) give
+//     the requests that the server refuses before they run: their success
+//     breaks TN-1 or TX-3. A Transaction with a tenant whose client sent a
+//     batch that wrote only a GLOBAL table while it ran does not fail with
+//     TX_CONFLICT (TX-3). It computes the values of every type and every expression
 //     that the statements write and read, and the rows of the queries with
 //     subqueries, WITH, UNION, LIMIT, GROUP BY, the aggregate
 //     functions, DISTINCT, paths, and ARRAY(<query>), from the rules of the
@@ -94,6 +100,10 @@
 //     entries of the indexes.
 //   - CheckRemovedKeys checks TX-2 on a committed state: no key remains of
 //     a dropped table, or of a range that a committed entry deleted.
+//   - CheckRefKV checks OP-3 on the projection of the SHARED tables (RefKV)
+//     that a server keeps at its stop: at the position of the Global Shard,
+//     it holds the catalog and the SHARED tables of the Global Shard, byte
+//     for byte.
 //   - CheckModel checks TX-2 at the unit of an entry, without a State
 //     Machine: it compares the two layers with a model of the committed
 //     entries. A run on a server checks the layers of each shard.

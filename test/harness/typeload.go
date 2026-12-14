@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -836,4 +837,528 @@ func (g valueGen) decimalText(p, s int) string {
 		}
 	}
 	return b.String()
+}
+
+// The load of the tenant types writes and reads the tables of ktCreates,
+// whose TENANT KEY columns have the tenant types of tenantTypes. Its
+// tenants (ktTenants) give the same tenant ID in several types, such as 42
+// of h_org, of h_acct, of h_member, and of h_tenant, which are different
+// tenants: a request with one of them reads and writes only its rows, and
+// PURGE TENANT of one of them deletes only its keys. Its tables have the
+// three scopes: TENANT KEY, SHARED (ktSh and ktShx), and neither (ktGlob,
+// GLOBAL). Its links are LINK ... ENFORCED whose columns are only the TENANT
+// KEY column (ktDoc to ktWs), whose columns begin the primary key (ktAcctC),
+// and whose columns each have an INDEX (ktAcctI), and links without ENFORCED
+// to a SHARED table (ktDoc to ktSh) and to a table of the tenant (ktMemT to
+// ktMemP), whose rows can name rows that do not exist.
+//
+// The workers send requests in the three modes of a request: with a tenant
+// (a batch, a Transaction, or a Query on the tables of its type, with paths
+// over the links and reads of the SHARED tables), without a tenant (on the
+// SHARED and GLOBAL tables), and CROSS TENANT Queries on the tables of every
+// type, with correlated subqueries that equate the TENANT KEY column. Some
+// requests break a rule of the modes and fail with INVALID_REQUEST, which
+// the checks compute (staticRefusal). They also send PURGE TENANT, and
+// Transactions with a tenant whose client sends a batch without a tenant
+// that writes a SHARED or a GLOBAL table before or between their reads of
+// ktShx (Request.Forced).
+
+// The tables of the load of the tenant types.
+const (
+	ktSh    = "kt_sh"
+	ktShx   = "kt_shx"
+	ktGlob  = "kt_glob"
+	ktWs    = "kt_ws"
+	ktDoc   = "kt_doc"
+	ktAcctP = "kt_acct_p"
+	ktAcctC = "kt_acct_c"
+	ktAcctI = "kt_acct_i"
+	ktMemP  = "kt_mem_p"
+	ktMemT  = "kt_mem_t"
+	ktDev   = "kt_dev"
+	ktHten  = "kt_hten"
+	// ktMarkerPrefix begins the name of the marker table of each tenant type
+	// but h_tenant (tenantMarkerTableOf).
+	ktMarkerPrefix = "kt_m_"
+)
+
+// ktCreates are the statements that create the tables of the load of the
+// tenant types, in the order of the setup: a table comes before the tables
+// whose links name it.
+var ktCreates = []string{
+	"CREATE TABLE " + ktSh + " (k INT64, v INT64, label STRING, w STRING, PRIMARY KEY (k)) SHARED",
+	"CREATE TABLE " + ktShx + " (k INT64, v INT64, w STRING, PRIMARY KEY (k)) SHARED",
+	"CREATE TABLE " + ktGlob + " (k INT64, v INT64, w STRING, PRIMARY KEY (k))",
+	"CREATE TABLE " + ktWs + " (o h_org, name STRING, w STRING, PRIMARY KEY (o)) TENANT KEY (o)",
+	"CREATE TABLE " + ktDoc + " (o h_org, k INT64, cfg Nullable(INT64), w STRING, PRIMARY KEY (k), LINK ws (o) TO " + ktWs + " ENFORCED, LINK cf (cfg) TO " + ktSh + ") TENANT KEY (o)",
+	"CREATE TABLE " + ktAcctP + " (a h_acct, x INT64, y INT64, label STRING, w STRING, PRIMARY KEY (x, y)) TENANT KEY (a)",
+	"CREATE TABLE " + ktAcctC + " (a h_acct, x INT64, y INT64, seq INT64, w STRING, PRIMARY KEY (x, y, seq), LINK lp (x, y) TO " + ktAcctP + " ENFORCED) TENANT KEY (a)",
+	"CREATE TABLE " + ktAcctI + " (a h_acct, id INT64, x Nullable(INT64), y Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (x), INDEX (y), LINK li (x, y) TO " + ktAcctP + " ENFORCED) TENANT KEY (a)",
+	"CREATE TABLE " + ktMemP + " (m h_member, k INT64, label STRING, w STRING, PRIMARY KEY (k)) TENANT KEY (m)",
+	"CREATE TABLE " + ktMemT + " (m h_member, k INT64, p Nullable(INT64), n INT64, w STRING, PRIMARY KEY (k), LINK pl (p) TO " + ktMemP + ") TENANT KEY (m)",
+	"CREATE TABLE " + ktDev + " (d h_dev, k INT64, n INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (d)",
+	"CREATE TABLE " + ktHten + " (g h_tenant, k INT64, n INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)",
+}
+
+// ktTenants are the tenants of the load of the tenant types, as tenant refs
+// (tenantRef). ktForcedTenant is the tenant of the Transactions of
+// Request.Forced, which no other request of the load names, so that only
+// those Transactions and their batches write its rows.
+var ktTenants = []string{
+	"h_org/42", "h_org/org-7",
+	"h_acct/42", "h_acct/-9",
+	"h_member/42", "h_member/18446744073709551615",
+	"h_dev/00000000-0000-0000-0000-000000000042",
+	"42",
+}
+
+const ktForcedTenant = "h_dev/ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+// The keys of the rows of the SHARED and GLOBAL tables of the load of the
+// tenant types: the setup inserts ktShRows rows into ktSh and ktGlob, and
+// two into ktShx. ktForcedKey is the row of ktGlob that only the batches of
+// the Transactions of Request.Forced write.
+const (
+	ktShRows    = 4
+	ktForcedKey = 100
+)
+
+// The kinds of Request.Forced of the load of the tenant types: the batch
+// without a tenant writes a row of ktGlob, or of ktShx, after the first
+// statement of the Transaction: before its first read of ktShx, or between
+// its two reads of ktShx.
+const (
+	ForcedGlobalBeforeRead  = "global_before_shared_read"
+	ForcedGlobalBetweenRead = "global_between_shared_reads"
+	ForcedSharedBeforeRead  = "shared_before_shared_read"
+	ForcedSharedBetweenRead = "shared_between_shared_reads"
+)
+
+// Before each request of a worker, the worker sends requests of the load of
+// the tenant types in about one in tenantTypeOpOneIn.
+const tenantTypeOpOneIn = 2
+
+// The streams of the load of the tenant types of a run on a server.
+// streamTenantTypes is the stream of the requests of worker 0: worker w
+// reads streamTenantTypes + w, so that these requests leave the other
+// streams of the worker as they are.
+const streamTenantTypes uint64 = 1 << 55
+
+// tenantTypeCreateSteps returns the statements that create the tenant types
+// of tenantTypes, in their order, which gives their object IDs.
+func tenantTypeCreateSteps() []Step {
+	bases := map[types.Kind]string{types.String: "STRING", types.Int64: "INT64", types.Uint64: "UINT64", types.UUID: "UUID"}
+	steps := make([]Step, 0, len(tenantTypes))
+	for _, tt := range tenantTypes {
+		steps = append(steps, Step{SQL: "CREATE TENANT TYPE IF NOT EXISTS " + tt.name + " AS " + bases[tt.base]})
+	}
+	return steps
+}
+
+// ktCreateSteps returns the statements that create the tables of the load
+// of the tenant types, and the marker table of each tenant type but
+// h_tenant.
+func ktCreateSteps() []Step {
+	var steps []Step
+	for _, tt := range tenantTypes[1:] {
+		steps = append(steps, Step{SQL: "CREATE TABLE " + tenantMarkerTableOf(tt.name+tenantRefSep) + " (g " + tt.name + ", id INT64, PRIMARY KEY (id)) TENANT KEY (g)"})
+	}
+	for _, sql := range ktCreates {
+		steps = append(steps, Step{SQL: sql})
+	}
+	return steps
+}
+
+// ktSharedSetup returns the statements of the setup batch without a tenant
+// that insert the rows of the SHARED and GLOBAL tables.
+func (p *planner) ktSharedSetup() []Step {
+	var shRows, globRows []string
+	var params []Value
+	for k := range int64(ktShRows) {
+		shRows = append(shRows, "("+paramMarks(len(params), 4)+")")
+		params = append(params, Int64Value(k), Int64Value(10*k), StringValue(fmt.Sprintf("L%d", k)), p.writer())
+	}
+	sh := Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES " + strings.Join(shRows, ", "), Params: params}
+	params = nil
+	for _, k := range []int64{0, 1, 2, 3, ktForcedKey} {
+		globRows = append(globRows, "("+paramMarks(len(params), 3)+")")
+		params = append(params, Int64Value(k), Int64Value(k), p.writer())
+	}
+	glob := Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES " + strings.Join(globRows, ", "), Params: params}
+	shx := Step{SQL: "INSERT INTO " + ktShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p2)", Params: []Value{p.writer(), p.writer()}}
+	return []Step{sh, glob, shx}
+}
+
+// ktTenantSetup returns the setup batches of the tenants of the load of the
+// tenant types, one for each tenant of ktTenants and ktForcedTenant. The
+// rows of ktDoc and ktMemT include rows whose links without ENFORCED name
+// rows that do not exist.
+func (p *planner) ktTenantSetup() []txOp {
+	var ops []txOp
+	for _, tn := range slices.Concat(ktTenants, []string{ktForcedTenant}) {
+		w := p.writer()
+		var steps []Step
+		switch refTypeName(tn) {
+		case "h_org":
+			steps = []Step{
+				{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []Value{w}},
+				{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, $p2, $p1), (3, NULL, $p1)", Params: []Value{w, Int64Value(ktShRows + 5)}},
+			}
+		case "h_acct":
+			steps = []Step{
+				{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1), (1, 0, 'p10', $p1)", Params: []Value{w}},
+				{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1), (0, 1, 2, $p1)", Params: []Value{w}},
+				{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES (1, 0, 0, $p1), (2, NULL, 1, $p1), (3, 1, 0, $p1)", Params: []Value{w}},
+			}
+		case "h_member":
+			steps = []Step{
+				{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES (1, 'a', $p1), (2, 'b', $p1)", Params: []Value{w}},
+				{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1), (4, 2, 40, $p1)", Params: []Value{w}},
+			}
+		case "h_dev":
+			steps = []Step{{SQL: "INSERT INTO " + ktDev + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []Value{w}}}
+		default:
+			steps = []Step{{SQL: "INSERT INTO " + ktHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []Value{w}}}
+		}
+		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), minLatestCatalog: true})
+	}
+	return ops
+}
+
+// tenantTypeOp returns the requests of one step of a worker on the tables of
+// the load of the tenant types. The client gives up on some of the requests
+// that the server refuses, at a time in the middle of the request, so that
+// their outcomes are unknown.
+func (p *planner) tenantTypeOp(rng *rand.Rand) []txOp {
+	ops := p.tenantTypeRequests(rng)
+	for i := range ops {
+		if ops[i].refusal && rng.IntN(3) == 0 {
+			ops[i].limit = time.Duration(1 + rng.Int64N(int64(2*time.Millisecond)))
+		}
+	}
+	return ops
+}
+
+// tenantTypeRequests returns the requests of tenantTypeOp.
+func (p *planner) tenantTypeRequests(rng *rand.Rand) []txOp {
+	tn := ktTenants[rng.IntN(len(ktTenants))]
+	method := MethodExecuteTx
+	if rng.IntN(3) == 0 {
+		method = MethodTransaction
+	}
+	switch k := rng.IntN(100); {
+	case k < 30:
+		return []txOp{{method: method, tenant: tn, steps: p.markedIn(tn, p.ktWrites(rng, tn))}}
+	case k < 45:
+		read := p.ktRead(rng, tn)
+		if rng.IntN(2) == 0 {
+			return []txOp{{method: MethodQuery, tenant: tn, steps: []Step{read}}}
+		}
+		return []txOp{{method: method, tenant: tn, steps: p.markedIn(tn, []Step{read})}}
+	case k < 52:
+		return []txOp{p.ktTenantRefused(rng, tn)}
+	case k < 62:
+		return []txOp{{method: method, steps: p.marked(p.ktGlobalWrites(rng))}}
+	case k < 68:
+		return []txOp{p.ktGlobalRead(rng)}
+	case k < 82:
+		return []txOp{p.ktCrossRead(rng)}
+	case k < 87:
+		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT"}})}}
+	}
+	return p.ktForced(rng)
+}
+
+// ktWrites returns one to three statements that write the tables of the
+// tenant type of tn in a request with the tenant tn. They fail now and then
+// by the rules of LINK ... ENFORCED: a row whose link names no row fails
+// with REFERENCE_VIOLATION, and the delete of a row that a link names fails
+// with DEPENDENTS_EXIST. The links without ENFORCED never fail a write.
+func (p *planner) ktWrites(rng *rand.Rand, tn string) []Step {
+	var steps []Step
+	for range 1 + rng.IntN(3) {
+		steps = append(steps, p.ktWrite(rng, tn))
+	}
+	return steps
+}
+
+// ktWrite returns one statement of ktWrites.
+func (p *planner) ktWrite(rng *rand.Rand, tn string) Step {
+	w := p.writer()
+	small := func(n int) Value { return Int64Value(int64(rng.IntN(n))) }
+	switch refTypeName(tn) {
+	case "h_org":
+		switch rng.IntN(5) {
+		case 0:
+			return Step{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []Value{w}}
+		case 1:
+			return Step{SQL: "DELETE FROM " + ktWs}
+		case 2:
+			return Step{SQL: "DELETE FROM " + ktDoc + " WHERE k = $p1", Params: []Value{Int64Value(int64(1 + rng.IntN(3)))}}
+		}
+		cfg := NullValue()
+		if rng.IntN(4) != 0 {
+			cfg = Int64Value(int64(rng.IntN(ktShRows + 2)))
+		}
+		return Step{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES ($p1, $p2, $p3)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), cfg, w}}
+	case "h_acct":
+		x, y := small(2), small(3)
+		switch rng.IntN(7) {
+		case 0:
+			return Step{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES ($p1, $p2, 'p', $p3)", Params: []Value{x, y, w}}
+		case 1:
+			return Step{SQL: "DELETE FROM " + ktAcctP + " WHERE x = $p1 AND y = $p2", Params: []Value{x, y}}
+		case 2:
+			return Step{SQL: "UPDATE " + ktAcctP + " SET label = $p1, w = $p2 WHERE x = $p3 AND y = $p4", Params: []Value{StringValue(fmt.Sprintf("q%d", rng.IntN(9))), w, x, y}}
+		case 3:
+			return Step{SQL: "DELETE FROM " + ktAcctC + " WHERE x = $p1 AND y = $p2", Params: []Value{x, y}}
+		case 4:
+			return Step{SQL: "DELETE FROM " + ktAcctI + " WHERE x = $p1", Params: []Value{x}}
+		case 5:
+			ix, iy := NullValue(), NullValue()
+			if rng.IntN(4) != 0 {
+				ix = x
+			}
+			if rng.IntN(4) != 0 {
+				iy = y
+			}
+			return Step{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), ix, iy, w}}
+		}
+		return Step{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{x, y, p.newKey(rng.IntN(rowsPerBatch)), w}}
+	case "h_member":
+		switch rng.IntN(5) {
+		case 0:
+			return Step{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES ($p1, $p2, $p3)", Params: []Value{Int64Value(int64(1 + rng.IntN(4))), StringValue([]string{"a", "b", "c"}[rng.IntN(3)]), w}}
+		case 1:
+			return Step{SQL: "DELETE FROM " + ktMemP + " WHERE k = $p1", Params: []Value{Int64Value(int64(1 + rng.IntN(4)))}}
+		case 2:
+			return Step{SQL: "UPDATE " + ktMemT + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []Value{w, Int64Value(int64(1 + rng.IntN(4)))}}
+		}
+		pv := NullValue()
+		if rng.IntN(4) != 0 {
+			pv = Int64Value(int64(rng.IntN(6)))
+		}
+		return Step{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), pv, small(100), w}}
+	}
+	table := ktDev
+	if refTypeName(tn) == tenantTypeName {
+		table = ktHten
+	}
+	switch rng.IntN(3) {
+	case 0:
+		return Step{SQL: "UPDATE " + table + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []Value{w, Int64Value(int64(1 + rng.IntN(2)))}}
+	case 1:
+		return Step{SQL: "DELETE FROM " + table + " WHERE k = $p1", Params: []Value{Int64Value(int64(1 + rng.IntN(2)))}}
+	}
+	return Step{SQL: "INSERT INTO " + table + " (k, n, w) VALUES ($p1, $p2, $p3)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), small(100), w}}
+}
+
+// ktRead returns a read of the tables of the tenant type of tn in a request
+// with the tenant tn. Each read gives the TENANT KEY column, and the column
+// w of the batch that wrote the row. The reads follow the links: to a
+// SHARED table, and to rows that do not exist, with a condition on the
+// path that holds for a row of the target, one that holds for NULL, and an
+// order by the path.
+func (p *planner) ktRead(rng *rand.Rand, tn string) Step {
+	switch refTypeName(tn) {
+	case "h_org":
+		switch rng.IntN(3) {
+		case 0:
+			return Step{SQL: "SELECT o, name, w FROM " + ktWs}
+		case 1:
+			return Step{SQL: "SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY k"}
+		}
+		return Step{SQL: "SELECT d.o, d.k, d.cfg, d.cf.v, d.cf.label, d.w FROM " + ktDoc + " AS d ORDER BY d.k"}
+	case "h_acct":
+		switch rng.IntN(3) {
+		case 0:
+			return Step{SQL: "SELECT a, x, y, label, w FROM " + ktAcctP + " WHERE x = $p1 ORDER BY y", Params: []Value{Int64Value(int64(rng.IntN(2)))}}
+		case 1:
+			return Step{SQL: "SELECT a, x, y, seq, w FROM " + ktAcctC + " ORDER BY x, y, seq"}
+		}
+		return Step{SQL: "SELECT i.a, i.id, i.x, i.y, i.li.label, i.w FROM " + ktAcctI + " AS i ORDER BY i.id"}
+	case "h_member":
+		switch rng.IntN(4) {
+		case 0:
+			return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t WHERE t.pl.label = $p1 ORDER BY t.k", Params: []Value{StringValue([]string{"a", "b", "c"}[rng.IntN(3)])}}
+		case 1:
+			return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t WHERE t.pl.label IS NULL ORDER BY t.k"}
+		case 2:
+			return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label DESC NULLS FIRST, t.k"}
+		}
+		return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label, t.k"}
+	case "h_dev":
+		return Step{SQL: "SELECT d, k, n, w FROM " + ktDev + " ORDER BY k"}
+	}
+	return Step{SQL: "SELECT g, k, n, w FROM " + ktHten + " ORDER BY k"}
+}
+
+// ktTenantRefused returns a request with the tenant tn that breaks a rule of
+// the modes, which the server refuses with INVALID_REQUEST: a write of a
+// SHARED table, a read of a GLOBAL table, a read of a table of another
+// tenant type, a CROSS TENANT read, or an UPDATE of a column of a primary
+// key.
+func (p *planner) ktTenantRefused(rng *rand.Rand, tn string) txOp {
+	other := ktTenants[rng.IntN(len(ktTenants))]
+	for refTypeName(other) == refTypeName(tn) {
+		other = ktTenants[rng.IntN(len(ktTenants))]
+	}
+	var step Step
+	switch rng.IntN(5) {
+	case 0:
+		step = Step{SQL: "UPDATE " + ktSh + " SET v = v + 1, w = $p1 WHERE k = 0", Params: []Value{p.writer()}}
+	case 1:
+		step = Step{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}
+	case 2:
+		step = p.ktRead(rng, other)
+	case 3:
+		read := p.ktRead(rng, tn)
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "CROSS TENANT " + read.SQL, Params: read.Params}}, refusal: true}
+	default:
+		step = Step{SQL: "UPDATE " + ktAcctP + " SET y = $p1 WHERE x = 0 AND y = 0", Params: []Value{Int64Value(5)}}
+		tn = ktTenants[2]
+	}
+	if rng.IntN(2) == 0 && strings.HasPrefix(step.SQL, "SELECT ") {
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}, refusal: true}
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{step}), refusal: true}
+}
+
+// ktGlobalWrites returns statements without a tenant that write the SHARED
+// table ktSh and the GLOBAL table ktGlob: changes of their rows, and
+// deletes and inserts of the rows that the links without ENFORCED of ktDoc
+// name, which then name rows that do not exist.
+func (p *planner) ktGlobalWrites(rng *rand.Rand) []Step {
+	var steps []Step
+	for range 1 + rng.IntN(2) {
+		k := Int64Value(int64(rng.IntN(ktShRows)))
+		w := p.writer()
+		switch rng.IntN(6) {
+		case 0:
+			steps = append(steps, Step{SQL: "DELETE FROM " + ktSh + " WHERE k = $p1", Params: []Value{k}})
+		case 1:
+			steps = append(steps, Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{k, Int64Value(int64(rng.IntN(50))), StringValue(fmt.Sprintf("N%d", rng.IntN(9))), w}})
+		case 2:
+			steps = append(steps, Step{SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{w, k}})
+		case 3:
+			steps = append(steps, Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES ($p1, $p2, $p3)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), k, w}})
+		default:
+			steps = append(steps, Step{SQL: "UPDATE " + ktSh + " SET v = v + 1, label = $p1, w = $p2 WHERE k = $p3", Params: []Value{StringValue(fmt.Sprintf("L%d", rng.IntN(9))), w, k}})
+		}
+	}
+	return steps
+}
+
+// ktGlobalRead returns a request without a tenant that reads the SHARED or
+// GLOBAL tables, or that reads a table with TENANT KEY without CROSS
+// TENANT, which the server refuses with INVALID_REQUEST.
+func (p *planner) ktGlobalRead(rng *rand.Rand) txOp {
+	var step Step
+	refusal := false
+	switch rng.IntN(4) {
+	case 0:
+		step = Step{SQL: "SELECT k, v, label, w FROM " + ktSh + " ORDER BY k"}
+	case 1:
+		step = Step{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}
+	case 2:
+		step = Step{SQL: "SELECT g.k, g.v, (SELECT s.label FROM " + ktSh + " AS s WHERE s.k = g.k) AS label FROM " + ktGlob + " AS g ORDER BY g.k"}
+	default:
+		step, refusal = Step{SQL: "SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY k"}, true
+	}
+	if rng.IntN(2) == 0 {
+		return txOp{method: MethodQuery, steps: []Step{step}, refusal: refusal}
+	}
+	return txOp{method: MethodExecuteTx, steps: p.marked([]Step{step}), refusal: refusal}
+}
+
+// ktCrossReads are the CROSS TENANT reads of the tables of the load of the
+// tenant types: of the rows of each tenant of each type, over the links,
+// and with correlated subqueries that equate the TENANT KEY column of the
+// table that they read with that of the table around them.
+var ktCrossReads = []string{
+	"CROSS TENANT SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY o, k",
+	"CROSS TENANT SELECT d.o, d.k, d.cfg, d.cf.label, d.w FROM " + ktDoc + " AS d WHERE d.cf.label IS NULL ORDER BY d.o, d.k",
+	"CROSS TENANT SELECT p.a, p.x, p.y, p.w, (SELECT count(*) FROM " + ktAcctC + " AS c WHERE c.a = p.a AND c.x = p.x AND c.y = p.y) AS n FROM " + ktAcctP + " AS p ORDER BY p.a, p.x, p.y",
+	"CROSS TENANT SELECT i.a, i.id, i.li.label, i.w FROM " + ktAcctI + " AS i ORDER BY i.a, i.id",
+	"CROSS TENANT SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label, t.m, t.k",
+	"CROSS TENANT SELECT q.m, q.k, q.label, q.w, ARRAY(SELECT t.k FROM " + ktMemT + " AS t WHERE t.m = q.m AND t.p = q.k ORDER BY t.k) AS ts FROM " + ktMemP + " AS q ORDER BY q.m, q.k",
+	"CROSS TENANT SELECT d, k, n, w FROM " + ktDev + " ORDER BY d, k",
+	"CROSS TENANT SELECT g, k, n, w FROM " + ktHten + " ORDER BY g, k",
+	"CROSS TENANT SELECT o, name, w FROM " + ktWs + " ORDER BY o",
+}
+
+// ktCrossRefused are CROSS TENANT reads that the server refuses with
+// INVALID_REQUEST: a read of a GLOBAL table, and a correlated subquery that
+// does not equate the TENANT KEY column.
+var ktCrossRefused = []string{
+	"CROSS TENANT SELECT k, v, w FROM " + ktGlob + " ORDER BY k",
+	"CROSS TENANT SELECT p.a, p.x, p.y, (SELECT count(*) FROM " + ktAcctC + " AS c WHERE c.x = p.x AND c.y = p.y) AS n FROM " + ktAcctP + " AS p ORDER BY p.a, p.x, p.y",
+}
+
+// ktCrossRead returns a CROSS TENANT Query of ktCrossReads, or now and then
+// a refused one: of ktCrossRefused, or a CROSS TENANT read in a batch.
+func (p *planner) ktCrossRead(rng *rand.Rand) txOp {
+	switch rng.IntN(10) {
+	case 0:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: ktCrossRefused[rng.IntN(len(ktCrossRefused))]}}, refusal: true}
+	case 1:
+		return txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: ktCrossReads[rng.IntN(len(ktCrossReads))]}}), refusal: true}
+	}
+	return txOp{method: MethodQuery, steps: []Step{{SQL: ktCrossReads[rng.IntN(len(ktCrossReads))]}}}
+}
+
+// ktForced returns a Transaction of a kind of Request.Forced with the
+// tenant ktForcedTenant, and a Query with that tenant after it, which reads
+// ktShx and the row that the Transaction writes. The batch of the
+// Transaction, which its client sends after its first statement, writes
+// ktShx, which the Transaction reads, or ktGlob, which it cannot read.
+func (p *planner) ktForced(rng *rand.Rand) []txOp {
+	tn := ktForcedTenant
+	ownRead := Step{SQL: "SELECT d, k, n, w FROM " + ktDev + " WHERE k = 1"}
+	sharedRead := Step{SQL: "SELECT k, v, w FROM " + ktShx + " WHERE k = 0"}
+	tx := txOp{method: MethodTransaction, tenant: tn}
+	var between txOp
+	globalWrite := func() txOp {
+		return txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
+			SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{p.writer(), Int64Value(ktForcedKey)},
+		}})}
+	}
+	sharedWrite := func(k int64) txOp {
+		return txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
+			SQL: "UPDATE " + ktShx + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{p.writer(), Int64Value(k)},
+		}})}
+	}
+	switch rng.IntN(4) {
+	case 0:
+		tx.forced, tx.steps, between = ForcedGlobalBeforeRead, []Step{ownRead}, globalWrite()
+	case 1:
+		tx.forced, tx.steps, between = ForcedGlobalBetweenRead, []Step{sharedRead}, globalWrite()
+	case 2:
+		tx.forced, tx.steps, between = ForcedSharedBeforeRead, []Step{ownRead}, sharedWrite(int64(rng.IntN(2)))
+	default:
+		tx.forced, tx.steps, between = ForcedSharedBetweenRead, []Step{sharedRead}, sharedWrite(0)
+	}
+	tx.between = &between
+	rest := p.markedIn(tn, []Step{
+		sharedRead,
+		{SQL: "UPDATE " + ktDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []Value{p.writer()}},
+	})
+	tx.decide = func([]StepResult) ([]Step, bool) { return rest, false }
+	after := txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM " + ktShx + " AS s WHERE s.k = 0) AS v FROM " + ktDev + " AS x WHERE x.k = 1"}}}
+	return []txOp{tx, after}
+}
+
+// ktFinalReads returns the requests that read every table of the load of
+// the tenant types after the load: CROSS TENANT Queries of the tables with
+// TENANT KEY, and Queries without a tenant of the SHARED and GLOBAL tables.
+func ktFinalReads() []txOp {
+	ops := []txOp{
+		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, v, label, w FROM " + ktSh + " ORDER BY k"}}},
+		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, v, w FROM " + ktShx + " ORDER BY k"}}},
+		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}}},
+	}
+	for _, sql := range ktCrossReads {
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: sql}}})
+	}
+	return ops
 }

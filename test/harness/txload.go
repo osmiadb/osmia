@@ -213,7 +213,8 @@ type txWorker struct {
 // txOp is one request of the load.
 type txOp struct {
 	method string
-	// tenant is the tenant ID of the request, or "" for none.
+	// tenant is the tenant of the request as a tenant ref (tenantRef), or ""
+	// for none.
 	tenant string
 	// steps are the statements of a batch, the one statement of a Query, or
 	// the first statements of a Transaction.
@@ -244,8 +245,12 @@ type txOp struct {
 	// request.
 	wait time.Duration
 	// probe says that the request is an intentional boundary test that
-	// expects INVALID_REQUEST.
-	probe bool
+	// expects INVALID_REQUEST. refusal says that the request breaks a rule
+	// that refuses it with INVALID_REQUEST before it runs, whose answer
+	// the checks judge (staticRefusal), so that its client records a
+	// success as it records any other.
+	probe   bool
+	refusal bool
 	// pageProbe says that the request is an intentional invalid/mismatched
 	// page_token test that expects INVALID_VALUE.
 	pageProbe bool
@@ -398,7 +403,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
-	ddlSteps := []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}}
+	ddlSteps := slices.Concat(tenantTypeCreateSteps(), []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}})
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
 		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
 	}
@@ -408,6 +413,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	ddlSteps = append(ddlSteps, createStreamSteps()...)
 	ddlSteps = append(ddlSteps, consumerCreateSteps()...)
 	ddlSteps = append(ddlSteps, alterCreateSteps()...)
+	ddlSteps = append(ddlSteps, ktCreateSteps()...)
 
 	var sharedSteps []Step
 	for _, name := range p.tables[:created] {
@@ -419,6 +425,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
 	alterShape := seed.Rand(streamAlterShape)
 	sharedSteps = append(sharedSteps, p.alterSetupSteps(alterShape)...)
+	sharedSteps = append(sharedSteps, p.ktSharedSetup()...)
 	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
@@ -435,6 +442,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
 		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
+	l.setup = append(l.setup, p.ktTenantSetup()...)
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
 		modes := seed.Rand(streamSendModes + uint64(w))
@@ -448,6 +456,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		alters := seed.Rand(streamAlters + uint64(w))
 		cons := seed.Rand(streamConsumers + uint64(w))
 		dyn := seed.Rand(streamDynamic + uint64(w))
+		kt := seed.Rand(streamTenantTypes + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -501,6 +510,9 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 			}
 			if dyn.IntN(forcedOptionalOneIn) == 0 {
 				tw.ops = append(tw.ops, p.forcedOptional(dyn)...)
+			}
+			if kt.IntN(tenantTypeOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.tenantTypeOp(kt)...)
 			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
@@ -1150,13 +1162,52 @@ func markerStep(m int64) Step {
 	return Step{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(m)}}
 }
 
-// markerStepIn returns the statement that inserts the marker m into
-// tenantMarkerTable when tn is non-empty, or markerTable otherwise.
+// markerStepIn returns the statement that inserts the marker m into the
+// marker table of the tenant ref tn (tenantMarkerTableOf) when tn is
+// non-empty, or into markerTable otherwise.
 func markerStepIn(tn string, m int64) Step {
 	if tn != "" {
-		return Step{SQL: "INSERT INTO " + tenantMarkerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(m)}}
+		return Step{SQL: "INSERT INTO " + tenantMarkerTableOf(tn) + " (id) VALUES ($p1)", Params: []Value{Int64Value(m)}}
 	}
 	return markerStep(m)
+}
+
+// tenantMarkerTableOf returns the table of the markers of the batches with
+// the tenant ref tn: tenantMarkerTable for h_tenant, and the marker table of
+// the tenant type of tn in the load of the tenant types for another type.
+// Each has the columns of tenantMarkerTable.
+func tenantMarkerTableOf(tn string) string {
+	name := refTypeName(tn)
+	if name == tenantTypeName {
+		return tenantMarkerTable
+	}
+	return ktMarkerPrefix + strings.TrimPrefix(name, "h_")
+}
+
+// tenantMarkerTables returns the tables of the markers of the batches with a
+// tenant, of each tenant type of tenantTypes.
+func tenantMarkerTables() []string {
+	out := make([]string, 0, len(tenantTypes))
+	for _, tt := range tenantTypes {
+		out = append(out, tenantMarkerTableOf(tt.name+tenantRefSep))
+	}
+	return out
+}
+
+// isMarkerTable reports whether name is markerTable or a table of
+// tenantMarkerTables.
+func isMarkerTable(name string) bool {
+	return name == markerTable || slices.Contains(tenantMarkerTables(), name)
+}
+
+// isMarkerInsert reports whether the statement sql inserts a marker.
+func isMarkerInsert(sql string) bool {
+	rest, ok := strings.CutPrefix(sql, "INSERT INTO ")
+	if !ok {
+		return false
+	}
+	name, _, _ := strings.Cut(rest, " ")
+	return isMarkerTable(name)
 }
 
 // marked returns steps with the insert of the next marker at the end.
@@ -1192,7 +1243,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{tenantMarkerTable}, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
-	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)))
+	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)), ktFinalReads())
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -1916,7 +1967,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		if end, ok, err := expectedFailureEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
-		return requestEnd(res, sendErr, false, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+		return requestEnd(res, sendErr, false, p.probe, p.refusal, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
 	at, stopAt := context.WithTimeout(context.Background(), p.cut.delay)
@@ -1933,13 +1984,13 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	if end, ok, err := expectedFailureEnd(sendErr, cut, req); ok || err != nil {
 		return end, err
 	}
-	return requestEnd(res, sendErr, cut, p.probe, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+	return requestEnd(res, sendErr, cut, p.probe, p.refusal, p.pageProbe, p.bitmapMemProbe, tenantPaged)
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that
 // ended with the response res or the error sendErr. cut says that the client
 // cut its connection while the request ran.
-func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, bitmapMemProbe, tenantPaged bool) (Event, error) {
+func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe, bitmapMemProbe, tenantPaged bool) (Event, error) {
 	if bitmapMemProbe {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 			if r, lim, rerr := reasonAndLimitOf(ce); rerr == nil && r == reasons.SizeLimitExceeded.Reason() && lim == "statement_memory" {
@@ -1948,6 +1999,13 @@ func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, bitmapMemPr
 		}
 	}
 	o, code, reason, err := outcomeOf(sendErr)
+	if refusal {
+		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
+			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
+				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
+			}
+		}
+	}
 	if probe {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {
 			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {

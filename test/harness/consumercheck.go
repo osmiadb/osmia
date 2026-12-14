@@ -476,7 +476,7 @@ func (c *txChecker) dlqStatements(i int) entryDLQStmts {
 	cc := c.consumers
 	tenant := keyspace.NoTenant()
 	if tn := c.ops[i].Request.Tenant; tn != "" {
-		tenant = keyspace.ForTenant(tenantType, tn)
+		tenant = tenantKeyspace(tn)
 	}
 	group := func(name string) (cgroup, bool) {
 		for id, n := range cc.names {
@@ -1908,7 +1908,7 @@ func (c *txChecker) checkPurge(lsn logentry.LSN, i int, shard string, writes map
 		if err != nil {
 			continue
 		}
-		purged := keyspace.ForTenant(tenantType, tn)
+		purged := tenantKeyspace(tn)
 		cc.purged[tn] = append(cc.purged[tn], lsn)
 		for _, g := range slices.SortedFunc(maps.Keys(cc.shards[shard].groups), compareCGroups) {
 			st := cc.shards[shard].groups[g]

@@ -104,8 +104,8 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 	}
 	for i, sl := range s.Links {
 		gl := t.Links[i]
-		if gl.Name != sl.Name.Name || gl.TargetName != sl.Target.Name.Name {
-			return fmt.Errorf("link %d is %s -> %s in the descriptor, and %s -> %s in the statement", i, gl.Name, gl.TargetName, sl.Name.Name, sl.Target.Name.Name)
+		if gl.Name != sl.Name.Name || gl.TargetName != sl.Target.Name.Name || gl.Enforced != sl.Enforced {
+			return fmt.Errorf("link %d is %s -> %s with ENFORCED %t in the descriptor, and %s -> %s with ENFORCED %t in the statement", i, gl.Name, gl.TargetName, gl.Enforced, sl.Name.Name, sl.Target.Name.Name, sl.Enforced)
 		}
 		var gotCols, wantCols []string
 		for _, cid := range gl.Columns {

@@ -234,6 +234,7 @@ var defaultRules = Rules{
 				"queryprocessor/catalog",
 				"queryprocessor/account",
 				"queryprocessor/types",
+				"format",
 			},
 		},
 		"queryprocessor/sql/ddlsettings": {

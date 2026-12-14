@@ -57,6 +57,7 @@ var targets = []Target{
 			"connectrpc.com/connect/v2",
 			"github.com/beorn7/perks",
 			"github.com/cespare/xxhash/v2",
+			"github.com/klauspost/compress",
 			"github.com/munnerz/goautoneg",
 			"github.com/pelletier/go-toml/v2",
 			"github.com/prometheus/client_golang",

@@ -191,6 +191,9 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		{ImportPath: prefix + "queryprocessor/types", Imports: []string{prefix + "format/keyspace"}},
 		{ImportPath: prefix + "queryprocessor/catalog", Imports: []string{prefix + "commitrequest", prefix + "queryprocessor/types"}},
 		{ImportPath: prefix + "format/logentry", Imports: []string{prefix + "commitrequest", prefix + "storage/kv", prefix + "dberr"}},
+		// The binder evaluates expressions over the column batches of format.
+		{ImportPath: prefix + "queryprocessor/sql/bind", Imports: []string{prefix + "format/colpart"}},
+		{ImportPath: prefix + "queryprocessor/sql/plan", Imports: []string{prefix + "format/colpart"}},
 		// Foundation, gen, grouping dirs, unclassified packages, and test-only helpers.
 		{ImportPath: prefix + "gen/defs/keys", Imports: []string{prefix + "dberr"}},
 		{ImportPath: prefix + "dberr", Imports: []string{prefix + "node"}},
@@ -212,6 +215,7 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/queryprocessor/catalog (component queryprocessor/catalog) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
 		"internal/format/logentry (component format) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
 		"internal/format/logentry (component format) imports internal/storage/kv (component storage/kv), which is not in its allowed dependencies",
+		"internal/queryprocessor/sql/plan (component queryprocessor/sql/plan) imports internal/format/colpart (component format), which is not in its allowed dependencies",
 		"internal/gen/defs/keys imports internal/dberr; generated packages under internal/gen use no other internal package",
 		"internal/dberr imports internal/node; foundation packages use only foundation packages and internal/gen",
 		"internal/storage/stream imports internal/storage/kv/kvtest, which only test files use",

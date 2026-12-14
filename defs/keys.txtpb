@@ -207,6 +207,28 @@ kinds {
   class: KEY_CLASS_DATA
 }
 kinds {
+  name: "columnar_part"
+  tag: "15"
+  parts: "table ID"
+  parts: "part hash"
+  value: "The manifest record of the part: its size, its row count, and the Row ID ranges of its tenants"
+  description: "One `.cpart` file of a table on the shard. The part hash is the SHA-256 digest of the file"
+  encodings: "uint"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "columnar_watermark"
+  tag: "16"
+  parts: "table ID"
+  parts: "tenant ID"
+  value: "The highest sealed Row ID, and the highest Row ID that a purge removed"
+  description: "The sealed watermark of one table for one tenant on the shard. A table with `TENANT KEY` has one watermark for each tenant"
+  encodings: "uint"
+  encodings: "table_tenant"
+  class: KEY_CLASS_DATA
+}
+kinds {
   name: "shard_map"
   tag: "17"
   value: "The shard placement map: epoch, virtual bucket ranges, and tenant pins"
@@ -232,6 +254,19 @@ kinds {
   parts: "row ID"
   value: "The encoded primary key of the row"
   description: "The mapping from one internal row ID of a table to the primary key of the row"
+  encodings: "uint"
+  encodings: "table_tenant"
+  encodings: "uint"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "columnar_mark"
+  tag: "1a"
+  parts: "table ID"
+  parts: "tenant ID"
+  parts: "chunk ID"
+  value: "The time of the oldest mark, and a 4,096-bit bitmap chunk of the sealed rows that a write deleted or changed"
+  description: "One chunk of the delete and change marks of the sealed rows of a table for one tenant. The chunk ID is the Row ID shifted right by 12 bits"
   encodings: "uint"
   encodings: "table_tenant"
   encodings: "uint"

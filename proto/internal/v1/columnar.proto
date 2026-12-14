@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package internal.v1;
+
+// The messages of this file are the values of the keys of the columnar
+// projection of the tables on a shard. Each shard keeps these keys for its
+// own .cpart files: they are not a part of the logical state of the tables.
+
+// ColumnarPartMeta is the value of a columnar_part key: the manifest record
+// of one .cpart file of a table. The key holds the table ID and the SHA-256
+// digest of the file, which is also the name of the file.
+message ColumnarPartMeta {
+  // The length of the file in bytes.
+  uint64 size_bytes = 1;
+  // The number of rows in the file.
+  uint64 row_count = 2;
+  // The tenant parts of the first and the last row of the file, in the
+  // encoding of the tenant part of a key of the table. Both are empty for a
+  // table with no tenant column.
+  bytes min_table_tenant = 3;
+  bytes max_table_tenant = 4;
+  // Whether all the rows of the file belong to one tenant, or to a table
+  // with no tenant column.
+  bool single_tenant = 5;
+  // The lowest and the highest row ID of the rows of the file. The row IDs
+  // of each tenant count from 1 on their own, so with more than one tenant
+  // the range holds the row IDs of all of them.
+  uint64 min_row_id = 6;
+  uint64 max_row_id = 7;
+  // The number of rows of the file that a columnar_mark key marks.
+  uint64 marked_rows = 8;
+  // The time, in microseconds since the Unix epoch, when a purge of a tenant
+  // or a truncate first deleted rows of the file that the file still holds.
+  // It is 0 when the file holds no such row.
+  int64 oldest_deleted_at_micros = 9;
+  // The number of Row Groups in the file.
+  uint32 row_group_count = 10;
+}
+
+// ColumnarWatermark is the value of a columnar_watermark key: the sealed
+// watermark of one table for one tenant.
+message ColumnarWatermark {
+  // Each row with a row ID up to this one has a copy in a .cpart file. A
+  // columnar_mark key marks each row whose copy is stale. It is 0 when no
+  // row has a copy.
+  uint64 sealed_row_id = 1;
+  // Each row with a row ID up to this one was deleted by a purge of the
+  // tenant or a truncate of the table. It is 0 when no row was.
+  uint64 purged_up_to_row_id = 2;
+  // The time, in microseconds since the Unix epoch, of the first purge or
+  // truncate whose rows a .cpart file still holds. It is 0 when no file
+  // holds such a row.
+  int64 purged_at_micros = 3;
+}

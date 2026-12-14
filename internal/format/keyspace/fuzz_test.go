@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -75,6 +76,10 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	f.Add(byte(0), keyspace.StreamEndKey(8))
 	addErr(1, func() ([]byte, error) { return keyspace.RowIdCounterKey(1, tenant) })
 	addErr(1, func() ([]byte, error) { return keyspace.RowIdMapKey(1, tenant, 55) })
+	f.Add(byte(0), keyspace.ColumnarPartKey(1, [32]byte{1, 2, 3}))
+	addErr(1, func() ([]byte, error) { return keyspace.ColumnarWatermarkKey(1, tenant) })
+	addErr(0, func() ([]byte, error) { return keyspace.ColumnarWatermarkKey(1, noTenant) })
+	addErr(1, func() ([]byte, error) { return keyspace.ColumnarMarkKey(1, tenant, 3) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(3, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamBySeqKey(3, tenant, 1) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamByEmittedAtKey(3, tenant, -1, 1) })
@@ -261,6 +266,42 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		fuzzcheck.Alloc(t, n, func() { tid, tn, rid, err = keyspace.DecodeRowIdMapKey(data, tenantType) })
 		if err == nil {
 			checkCanonicalKey(t, "row_id_map key", data, func() ([]byte, error) { return keyspace.RowIdMapKey(tid, tn, rid) })
+		}
+	}
+	{
+		var tid uint64
+		var rest []byte
+		var err error
+		fuzzcheck.Alloc(t, n, func() { tid, rest, err = keyspace.DecodeColumnarPartPrefix(data) })
+		if err == nil {
+			fuzzcheck.SameBytes(t, "columnar_part prefix", data[:n-len(rest)], keyspace.ColumnarPartPrefix(tid))
+		}
+	}
+	{
+		var tid uint64
+		var digest [32]byte
+		var err error
+		fuzzcheck.Alloc(t, n, func() { tid, digest, err = keyspace.DecodeColumnarPartKey(data) })
+		if err == nil {
+			fuzzcheck.SameBytes(t, "columnar_part key", data, keyspace.ColumnarPartKey(tid, digest))
+		}
+	}
+	{
+		var tid uint64
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { tid, tn, err = keyspace.DecodeColumnarWatermarkKey(data, tenantType) })
+		if err == nil {
+			checkCanonicalKey(t, "columnar_watermark key", data, func() ([]byte, error) { return keyspace.ColumnarWatermarkKey(tid, tn) })
+		}
+	}
+	{
+		var tid, cid uint64
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { tid, tn, cid, err = keyspace.DecodeColumnarMarkKey(data, tenantType) })
+		if err == nil {
+			checkCanonicalKey(t, "columnar_mark key", data, func() ([]byte, error) { return keyspace.ColumnarMarkKey(tid, tn, cid) })
 		}
 	}
 	{
@@ -656,6 +697,14 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	f.Add(byte(0), keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: keyspace.DeadLetterTerm, HasLastError: true, LastError: "err", DeliverCount: 2, RedriveCount: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerTimeValue(math.MinInt64))
 	f.Add(byte(0), keyspace.EncodeConsumerHeldCount(1))
+	// Mark chunks in the Array, the Run, and the Bitmap encoding.
+	for _, step := range []uint16{1000, 1, 2} {
+		var c bitmap.Chunk
+		for o := uint16(0); o < 600; o += step {
+			c.Set(o)
+		}
+		f.Add(byte(0), keyspace.EncodeColumnarMarkValue(-3, c))
+	}
 	f.Add(byte(0), []byte{})
 	// Non-minimal varint regression seed.
 	f.Add(byte(0), append(make([]byte, 36), 0x80, 0x00, 0x00))
@@ -769,6 +818,17 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 			fuzzcheck.Alloc(t, n, func() { v, err = keyspace.DecodeStreamShardStats(data) })
 			if err == nil {
 				fuzzcheck.SameBytes(t, "stream shard stats", data, keyspace.EncodeStreamShardStats(v))
+			}
+		}
+
+		// Columnar mark values (columnar.go).
+		{
+			var at int64
+			var c bitmap.Chunk
+			var err error
+			fuzzcheck.Alloc(t, n, func() { at, c, err = keyspace.DecodeColumnarMarkValue(data) })
+			if err == nil {
+				fuzzcheck.SameBytes(t, "columnar_mark value", data, keyspace.EncodeColumnarMarkValue(at, c))
 			}
 		}
 

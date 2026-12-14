@@ -228,8 +228,8 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 // parseName returns the hash of the name of a .cpart file.
 func parseName(name string) ([sha256.Size]byte, bool) {
 	var h [sha256.Size]byte
-	hexed := strings.TrimSuffix(name, partSuffix)
-	if len(hexed) != 2*sha256.Size || strings.ToLower(hexed) != hexed {
+	hexed, ok := strings.CutSuffix(name, partSuffix)
+	if !ok || len(hexed) != 2*sha256.Size || strings.ToLower(hexed) != hexed {
 		return h, false
 	}
 	if _, err := hex.Decode(h[:], []byte(hexed)); err != nil {

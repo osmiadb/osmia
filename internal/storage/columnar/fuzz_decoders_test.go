@@ -273,3 +273,19 @@ func TestADamagedFrameAllocatesNothingByItsSize(t *testing.T) {
 		})
 	}
 }
+
+func FuzzParseName(f *testing.F) {
+	f.Add(fileName([32]byte{1, 2, 3}))
+	f.Add("tmp-1" + tmpSuffix)
+	f.Fuzz(func(t *testing.T, name string) {
+		var h [32]byte
+		var ok bool
+		fuzzcheck.Alloc(t, len(name), func() { h, ok = parseName(name) })
+		if !ok {
+			return
+		}
+		if again := fileName(h); again != name {
+			t.Fatalf("the name %q parses to a hash whose name is %q", name, again)
+		}
+	})
+}

@@ -100,6 +100,8 @@ var notState = map[string]string{
 	"streamsOpts": "the options of the Stream layer do not change what it holds",
 	"broken":      "a Machine whose layer broke writes nothing more, as after a failed write",
 	"onBroken":    "the callback of a broken layer does not change the state",
+	"colOpts":     "the options of the Columnar Store do not change what it holds",
+	"col":         "the Columnar Store and its keys are a projection of the Table / State layer that each replica builds on its own, which the digest skips",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of

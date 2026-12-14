@@ -153,7 +153,9 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 			if slices.ContainsFunc(pendingDropSpans, func(sp keyspace.Span) bool { return sp.Contains(kb) }) {
 				continue
 			}
-			if prev, dup := dataOwner[k]; dup {
+			// The key of a .cpart file names the file by its hash, which
+			// does not name a tenant: two shards can hold the same bytes.
+			if prev, dup := dataOwner[k]; dup && !bytes.HasPrefix(kb, keys.ColumnarPart.Tag()) {
 				vs = append(vs, shardViolation("SH-1", "data key %x appears on both %q and %q", kb, prev, shardID))
 				continue
 			}
@@ -170,6 +172,55 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 		}
 	}
 	return out, vs
+}
+
+// checkColumnarPlacement returns the violations of SH-1 of the key of the
+// projection of a table on the shard shardID: the projection of a SHARED
+// table, or of a table on the Meta shard, is a violation, and the watermark
+// and the marks of a tenant are on the shard of the tenant. A table with
+// no tenant column is on the Global Shard.
+func checkColumnarPlacement(sm shardmap.Map, tables map[catalog.ObjectID]*catalog.Table, shardID string, key []byte, where string) []Violation {
+	kind, id, ok := keyspace.GroupID(key)
+	if !ok {
+		return []Violation{shardViolation("SH-1", "shard %q (%s) has the key %x of the projection of a table, which does not decode", shardID, where, key)}
+	}
+	if shardID == shardmap.MetaID {
+		return []Violation{shardViolation("SH-1", "the %s key %x of the table %d is on %q (%s)", kind.Name(), key, id, shardID, where)}
+	}
+	tbl, ok := tables[catalog.ObjectID(id)]
+	if !ok {
+		return nil
+	}
+	if tbl.Shared {
+		return []Violation{shardViolation("SH-1", "the SHARED table %d has the %s key %x on shard %q (%s), and a SHARED table has no projection", id, kind.Name(), key, shardID, where)}
+	}
+	if !tbl.HasTenant() {
+		if shardID != shardmap.GlobalID {
+			return []Violation{shardViolation("SH-1", "the %s key %x of the table %d with no tenant column is on shard %q (%s), want %q", kind.Name(), key, id, shardID, where, shardmap.GlobalID)}
+		}
+		return nil
+	}
+	var tn keyspace.Tenant
+	var err error
+	switch kind {
+	case keys.ColumnarPart:
+		return nil
+	case keys.ColumnarWatermark:
+		_, tn, err = keyspace.DecodeColumnarWatermarkKey(key, tbl.TenantTypeID())
+	default:
+		_, tn, _, err = keyspace.DecodeColumnarMarkKey(key, tbl.TenantTypeID())
+	}
+	if err != nil {
+		return []Violation{shardViolation("SH-1", "the %s key %x of the table %d on shard %q (%s) does not decode: %v", kind.Name(), key, id, shardID, where, err)}
+	}
+	tenantID, hasTenant := tn.ID()
+	if !hasTenant {
+		return []Violation{shardViolation("SH-1", "the %s key %x of the table %d on shard %q (%s) has no tenant", kind.Name(), key, id, shardID, where)}
+	}
+	if want := sm.ShardForTenant(tbl.TenantTypeID(), tenantID); shardID != want {
+		return []Violation{shardViolation("SH-1", "the %s key %x of the table %d for tenant %q is on shard %q (%s), want %q", kind.Name(), key, id, tenantID, shardID, where, want)}
+	}
+	return nil
 }
 
 // pendingAlterSpans returns the spans of the keys of the table id that the
@@ -543,6 +594,8 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			if shardID == shardmap.MetaID {
 				vs = append(vs, shardViolation("SH-1", "stream metadata key %x placed on %q (%s)", key, shardID, where))
 			}
+		case bytes.HasPrefix(key, keys.ColumnarPart.Tag()), bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()), bytes.HasPrefix(key, keys.ColumnarMark.Tag()):
+			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
 		}
 	}
 

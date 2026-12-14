@@ -316,8 +316,8 @@ func TestABatchAtTheLimitOfTheWritesMakesACheckpoint(t *testing.T) {
 }
 
 // On SIGTERM, a disk server makes a checkpoint of its state across tables
-// and streams, leaving only the directories kv and streams in shards/<id>,
-// no .cpart file anywhere in the data directory, and only LOCK and WAL
+// and streams, leaving only the directories kv, streams, and columnar in
+// shards/<id>, no .cpart file anywhere in the data directory, and only LOCK and WAL
 // segments in wal. Across two SIGTERM
 // restart cycles, osmia_checkpoint_pending_wal_bytes is 0 right after restart
 // and every committed row and event reads back identically.
@@ -347,7 +347,7 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 			}
 			for _, e := range entries {
 				switch e.Name() {
-				case "kv", "streams":
+				case "kv", "streams", "columnar":
 				default:
 					t.Errorf("shards/%s contains unexpected entry %s", sh.Name(), e.Name())
 				}

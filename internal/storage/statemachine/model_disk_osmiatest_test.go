@@ -529,8 +529,8 @@ func diskContainsBytes(fsys vfs.FS, dir string, needle []byte) ([]string, error)
 	return hits, err
 }
 
-// checkDiskHygiene verifies post-Open directory hygiene: dir holds only kv/
-// and streams/, and streams/ has zero .tmp files, zero stale dropped stream
+// checkDiskHygiene verifies post-Open directory hygiene: dir holds only kv/,
+// streams/, and columnar/, and streams/ has zero .tmp files, zero stale dropped stream
 // dirs, and zero duplicate .seg generations for the same first position.
 func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 	tables, _ := m.Layers()
@@ -539,8 +539,8 @@ func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 		return fmt.Errorf("list %s: %w", dir, err)
 	}
 	for _, n := range names {
-		if n != "kv" && n != "streams" {
-			return fmt.Errorf("%s holds %q after Open, want only kv and streams", dir, n)
+		if n != "kv" && n != "streams" && n != "columnar" {
+			return fmt.Errorf("%s holds %q after Open, want only kv, streams, and columnar", dir, n)
 		}
 	}
 

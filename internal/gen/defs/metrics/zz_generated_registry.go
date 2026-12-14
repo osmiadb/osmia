@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaStreamEvents, OsmiaStreamSizeBytes, OsmiaStreamMaxSizeBytes, OsmiaStreamUnmatchedEvents, OsmiaStreamOldestUnmatchedAgeSeconds, OsmiaStreamEmittedEventsTotal, OsmiaStreamCronOverdueSeconds, OsmiaStreamCronSkippedTotal, OsmiaConsumerWorkers, OsmiaConsumerLagEvents, OsmiaConsumerInflightEvents, OsmiaConsumerOldestPendingAgeSeconds, OsmiaConsumerBlockedOrderingKeys, OsmiaConsumerDeliveredEventsTotal, OsmiaConsumerSettledEventsTotal, OsmiaSettleFailuresTotal, OsmiaConsumerExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaConsumerDeadLetterEvents, OsmiaConsumerDeadLetterSizeBytes, OsmiaConsumerDeadLetteredEventsTotal, OsmiaConsumerDeadLetterDroppedEventsTotal, OsmiaConsumerRedrivenEventsTotal, OsmiaConsumerPaused, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaStreamEvents, OsmiaStreamSizeBytes, OsmiaStreamMaxSizeBytes, OsmiaStreamUnmatchedEvents, OsmiaStreamOldestUnmatchedAgeSeconds, OsmiaStreamEmittedEventsTotal, OsmiaStreamCronOverdueSeconds, OsmiaStreamCronSkippedTotal, OsmiaConsumerWorkers, OsmiaConsumerLagEvents, OsmiaConsumerInflightEvents, OsmiaConsumerOldestPendingAgeSeconds, OsmiaConsumerBlockedOrderingKeys, OsmiaConsumerDeliveredEventsTotal, OsmiaConsumerSettledEventsTotal, OsmiaSettleFailuresTotal, OsmiaConsumerExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaConsumerDeadLetterEvents, OsmiaConsumerDeadLetterSizeBytes, OsmiaConsumerDeadLetteredEventsTotal, OsmiaConsumerDeadLetterDroppedEventsTotal, OsmiaConsumerRedrivenEventsTotal, OsmiaConsumerPaused, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -2389,4 +2389,194 @@ func (r *Registry) RegisterOsmiaStorageFilesFunc(f func(add func(kind string, n 
 	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_storage_files", "The number of the files of the state of the storage engine. `kind` is `data` or `value`", []string{"kind"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(kind string, n float64) { add(n, kind) })
 	}})
+}
+
+// OsmiaColumnarSizeBytesMetric is the gauge osmia_columnar_size_bytes in a Registry.
+type OsmiaColumnarSizeBytesMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaColumnarSizeBytes registers the gauge osmia_columnar_size_bytes in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarSizeBytes() (*OsmiaColumnarSizeBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_columnar_size_bytes", Help: "The bytes of all the `.cpart` files of the Columnar Store on the node"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarSizeBytesMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaColumnarSizeBytesMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaColumnarSizeBytesFunc registers the gauge osmia_columnar_size_bytes in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarSizeBytesFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_columnar_size_bytes", "The bytes of all the `.cpart` files of the Columnar Store on the node", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaColumnarPartsMetric is the gauge osmia_columnar_parts in a Registry.
+type OsmiaColumnarPartsMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaColumnarParts registers the gauge osmia_columnar_parts in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarParts() (*OsmiaColumnarPartsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_columnar_parts", Help: "The number of the live `.cpart` files of the Columnar Store on the node"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarPartsMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaColumnarPartsMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaColumnarPartsFunc registers the gauge osmia_columnar_parts in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarPartsFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_columnar_parts", "The number of the live `.cpart` files of the Columnar Store on the node", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaColumnarPinnedBytesMetric is the gauge osmia_columnar_pinned_bytes in a Registry.
+type OsmiaColumnarPinnedBytesMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaColumnarPinnedBytes registers the gauge osmia_columnar_pinned_bytes in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarPinnedBytes() (*OsmiaColumnarPinnedBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_columnar_pinned_bytes", Help: "The bytes of the `.cpart` files that only views of older states, and steps that run, keep on the disk"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarPinnedBytesMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaColumnarPinnedBytesMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaColumnarPinnedBytesFunc registers the gauge osmia_columnar_pinned_bytes in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarPinnedBytesFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_columnar_pinned_bytes", "The bytes of the `.cpart` files that only views of older states, and steps that run, keep on the disk", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaColumnarCacheBytesMetric is the gauge osmia_columnar_cache_bytes in a Registry.
+type OsmiaColumnarCacheBytesMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaColumnarCacheBytes registers the gauge osmia_columnar_cache_bytes in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarCacheBytes() (*OsmiaColumnarCacheBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_columnar_cache_bytes", Help: "The memory of the chunk cache of the Columnar Store"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarCacheBytesMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaColumnarCacheBytesMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaColumnarCacheBytesFunc registers the gauge osmia_columnar_cache_bytes in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarCacheBytesFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_columnar_cache_bytes", "The memory of the chunk cache of the Columnar Store", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaColumnarStepBytesTotalMetric is the counter osmia_columnar_step_bytes_total in a Registry.
+type OsmiaColumnarStepBytesTotalMetric struct {
+	v *prometheus.CounterVec
+}
+
+// RegisterOsmiaColumnarStepBytesTotal registers the counter osmia_columnar_step_bytes_total in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarStepBytesTotal() (*OsmiaColumnarStepBytesTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_columnar_step_bytes_total", Help: "The bytes of the `.cpart` files that the steps of the Columnar Store wrote. `kind` is the kind of the step: `seal` or `rewrite`"}, []string{"kind"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarStepBytesTotalMetric{v: v}, nil
+}
+
+// Inc adds 1 to the series with the labels.
+func (m *OsmiaColumnarStepBytesTotalMetric) Inc(kind string) { m.v.WithLabelValues(kind).Inc() }
+
+// Add adds n to the series with the labels. n must not be negative.
+func (m *OsmiaColumnarStepBytesTotalMetric) Add(kind string, n float64) {
+	m.v.WithLabelValues(kind).Add(n)
+}
+
+// RegisterOsmiaColumnarStepBytesTotalFunc registers the counter osmia_columnar_step_bytes_total in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value, which must never decrease.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarStepBytesTotalFunc(f func(add func(kind string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_columnar_step_bytes_total", "The bytes of the `.cpart` files that the steps of the Columnar Store wrote. `kind` is the kind of the step: `seal` or `rewrite`", []string{"kind"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(kind string, n float64) { add(n, kind) })
+	}})
+}
+
+// OsmiaColumnarDeletedDataPartsMetric is the gauge osmia_columnar_deleted_data_parts in a Registry.
+type OsmiaColumnarDeletedDataPartsMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaColumnarDeletedDataParts registers the gauge osmia_columnar_deleted_data_parts in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarDeletedDataParts() (*OsmiaColumnarDeletedDataPartsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_columnar_deleted_data_parts", Help: "The number of the `.cpart` files that hold rows that a purge or a truncate deleted, and that wait for their rewrite"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarDeletedDataPartsMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaColumnarDeletedDataPartsMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaColumnarDeletedDataPartsFunc registers the gauge osmia_columnar_deleted_data_parts in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarDeletedDataPartsFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_columnar_deleted_data_parts", "The number of the `.cpart` files that hold rows that a purge or a truncate deleted, and that wait for their rewrite", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaColumnarDeletedDataOldestAgeSecondsMetric is the gauge osmia_columnar_deleted_data_oldest_age_seconds in a Registry.
+type OsmiaColumnarDeletedDataOldestAgeSecondsMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaColumnarDeletedDataOldestAgeSeconds registers the gauge osmia_columnar_deleted_data_oldest_age_seconds in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarDeletedDataOldestAgeSeconds() (*OsmiaColumnarDeletedDataOldestAgeSecondsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_columnar_deleted_data_oldest_age_seconds", Help: "The age of the oldest purge or truncate whose rows a `.cpart` file still holds, or 0 when no file holds such rows"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaColumnarDeletedDataOldestAgeSecondsMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaColumnarDeletedDataOldestAgeSecondsMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaColumnarDeletedDataOldestAgeSecondsFunc registers the gauge osmia_columnar_deleted_data_oldest_age_seconds in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaColumnarDeletedDataOldestAgeSecondsFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_columnar_deleted_data_oldest_age_seconds", "The age of the oldest purge or truncate whose rows a `.cpart` file still holds, or 0 when no file holds such rows", nil, nil), typ: prometheus.GaugeValue, f: f})
 }

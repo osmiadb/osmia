@@ -406,11 +406,12 @@ func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
 }
 
 // release drops a pin of a reader of p, and removes its file when no table
-// holds it and nothing pins it. The caller holds mu. The removal runs under
-// mu, so that a build that writes a file of the same name waits for it.
+// holds it and nothing pins it, unless the Store is closed. The caller holds
+// mu. The removal runs under mu, so that a build that writes a file of the
+// same name waits for it.
 func (s *Store) release(p *part) error {
 	p.pins--
-	if !p.unused() {
+	if !p.unused() || s.closed {
 		return nil
 	}
 	return s.remove(p)
@@ -579,7 +580,8 @@ type projection []colpart.PartView
 // Parts returns the files.
 func (p projection) Parts() []colpart.PartView { return p }
 
-// Close closes the files of the Store. It does not remove a file.
+// Close closes the files of the Store. It does not remove a file, also not
+// at a later Close of a Snapshot.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

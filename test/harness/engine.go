@@ -292,6 +292,9 @@ func checkTables(invariant, what string, commits []Commit, got TableState) []Vio
 		w, inModel := want[k]
 		g, inLayer := got.Tables[k]
 		switch {
+		case isColumnarKey([]byte(k)):
+			// The State Machine writes the keys of the projection of its
+			// tables on its own, with no entry.
 		case !inLayer:
 			add("%s, at LSN %d, has no value at key %q, and the committed entries up to that LSN put one there", what, got.LSN, k)
 		case !inModel:

@@ -32,6 +32,7 @@ func TestReadChecksItsRange(t *testing.T) {
 	}
 }
 
+// TestAFailedReadLeavesAnEmptyBatch damages the chunk of a column, and
 // checks that a Read that fails on it leaves no row in the batch.
 func TestAFailedReadLeavesAnEmptyBatch(t *testing.T) {
 	rows := genRows(rand.New(rand.NewPCG(9, 14)), genOptions{tenants: 1, perTenant: 10})
@@ -68,6 +69,7 @@ func TestAFailedReadLeavesAnEmptyBatch(t *testing.T) {
 	}
 }
 
+// TestReadDropsTheColumnsItDoesNotRead reads a batch with two columns, and
 // then with one other column, and checks that the batch has only that one.
 func TestReadDropsTheColumnsItDoesNotRead(t *testing.T) {
 	var h halts

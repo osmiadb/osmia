@@ -24,13 +24,22 @@ func keyOf(part byte, rg uint32, col uint64) cacheKey {
 }
 
 // held returns the bytes of the chunks that the shards hold, by walking
-// them.
+// them. It locks all the shards at once, so that the sum is one state of the
+// cache while puts move chunks between shards. A ChunkCache holds at most one
+// lock of a shard at a time, so this cannot deadlock with it.
 func held(c *ChunkCache) (int64, int) {
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+	}
+	defer func() {
+		for i := range c.shards {
+			c.shards[i].mu.Unlock()
+		}
+	}()
 	var total int64
 	n := 0
 	for i := range c.shards {
 		s := &c.shards[i]
-		s.mu.Lock()
 		for e := s.order.Front(); e != nil; e = e.Next() {
 			total += e.Value.(*cacheItem).size
 			n++
@@ -38,7 +47,6 @@ func held(c *ChunkCache) (int64, int) {
 		if s.order.Len() != len(s.items) {
 			panic("a shard of the cache lists other chunks than its map")
 		}
-		s.mu.Unlock()
 	}
 	return total, n
 }
@@ -123,6 +131,8 @@ func TestTheCacheKeepsItsBoundUnderConcurrentUse(t *testing.T) {
 	}
 }
 
+// TestConcurrentPutsKeepTheBound stops each of eight puts of a quarter of
+// the capacity at its end, until all eight have come there. The cache must
 // hold at most its capacity at each stop.
 func TestConcurrentPutsKeepTheBound(t *testing.T) {
 	const capacity = 64 << 10

@@ -1283,12 +1283,7 @@ func TestDiscardEndsOnlyAPinOfABuild(t *testing.T) {
 	}
 }
 
-// TestAFailedReadLeavesAnEmptyBatch damages the chunk of a column, and
-
-// TestReadDropsTheColumnsItDoesNotRead reads a batch with two columns, and
-
 // TestManySmallTenantsSplitNearTheTarget builds one row for each of many
-
 // tenants with long tenant parts, so that the directory, which names each
 // tenant, is most of a file. Each file must end near the target.
 func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
@@ -1316,7 +1311,3 @@ func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
 	defer snap.Close()
 	checkRows(t, rows, readTable(t, snap, 10, []uint64{1}))
 }
-
-// TestConcurrentPutsKeepTheBound stops each of eight puts of a quarter of
-
-// the capacity at its end, until all eight have come there. The cache must

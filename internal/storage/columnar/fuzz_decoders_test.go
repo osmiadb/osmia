@@ -264,21 +264,28 @@ func TestADamagedFrameAllocatesNothingByItsSize(t *testing.T) {
 	}
 	// Warm up a decoder, so that its own memory is not in the count.
 	_, _ = cs.decompress(good, 3000)
-	for name, src := range map[string][]byte{
-		"one byte":         {0xff},
-		"a cut frame":      good[:len(good)/2],
-		"a frame header":   good[:6],
-		"a reserved block": append(bytes.Clone(good[:6]), 0x07, 0, 0),
+	type frame struct {
+		src []byte
+		n   int
+	}
+	for name, f := range map[string]frame{
+		"one byte":         {[]byte{0xff}, chunkRawMax},
+		"a cut frame":      {good[:len(good)/2], chunkRawMax},
+		"a frame header":   {good[:6], chunkRawMax},
+		"a reserved block": {append(bytes.Clone(good[:6]), 0x07, 0, 0), chunkRawMax},
 		// Each empty compressed block may give 128 KiB, so the blocks may
 		// give the chunk, and give nothing.
-		"empty blocks":             emptyBlocks([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 16 << 3}, 257),
-		"empty blocks with a size": emptyBlocks(binary.LittleEndian.AppendUint32([]byte{0x28, 0xb5, 0x2f, 0xfd, 0xa0}, chunkRawMax), 257),
+		"empty blocks":             {emptyBlocks([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 16 << 3}, 257), chunkRawMax},
+		"empty blocks with a size": {emptyBlocks(binary.LittleEndian.AppendUint32([]byte{0x28, 0xb5, 0x2f, 0xfd, 0xa0}, chunkRawMax), 257), chunkRawMax},
+		// Each RLE block gives 128 KiB from 4 bytes, far more than the chunk,
+		// in a window of 128 KiB.
+		"RLE blocks past the size": {rleBlocks([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 7 << 3}, 64), 3000},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := cs.decompress(src, chunkRawMax); err == nil {
+			if _, err := cs.decompress(f.src, f.n); err == nil {
 				t.Fatal("the damaged frame decompresses")
 			}
-			fuzzcheck.Alloc(t, len(src), func() { _, _ = cs.decompress(src, chunkRawMax) })
+			fuzzcheck.Alloc(t, len(f.src), func() { _, _ = cs.decompress(f.src, f.n) })
 		})
 	}
 }
@@ -293,6 +300,20 @@ func emptyBlocks(h []byte, n int) []byte {
 			bh |= 1
 		}
 		b = append(b, bh, 0, 0)
+	}
+	return b
+}
+
+// rleBlocks returns the zstd frame header h with n RLE blocks of the most
+// bytes after it, the last one marked last.
+func rleBlocks(h []byte, n int) []byte {
+	b := bytes.Clone(h)
+	for i := range n {
+		bh := uint32(zstdBlockMax)<<3 | 1<<1
+		if i == n-1 {
+			bh |= 1
+		}
+		b = append(b, byte(bh), byte(bh>>8), byte(bh>>16), 'x')
 	}
 	return b
 }

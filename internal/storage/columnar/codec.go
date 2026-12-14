@@ -831,7 +831,7 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 		return nil, fmt.Errorf("the zstd frame of a column chunk does not name %d raw bytes", n)
 	}
 	blocks := rem
-	var maxOut uint64
+	var minOut, maxOut uint64
 	for {
 		if len(rem) < 3 {
 			return nil, fmt.Errorf("a column chunk of %d raw bytes ends before a block", n)
@@ -841,12 +841,12 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 		last := bh&1 != 0
 		bsize := int(bh >> 3)
 		var need int
-		var blockMax uint64
+		var blockMin, blockMax uint64
 		switch (bh >> 1) & 3 {
 		case 0:
-			need, blockMax = bsize, uint64(bsize)
+			need, blockMin, blockMax = bsize, uint64(bsize), uint64(bsize)
 		case 1:
-			need, blockMax = 1, uint64(bsize)
+			need, blockMin, blockMax = 1, uint64(bsize), uint64(bsize)
 		case 2:
 			need, blockMax = bsize, zstdBlockMax
 		default:
@@ -856,7 +856,11 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 			return nil, fmt.Errorf("a column chunk of %d raw bytes ends in a zstd block", n)
 		}
 		rem = rem[need:]
+		minOut += blockMin
 		maxOut += blockMax
+		if minOut > uint64(n) {
+			return nil, fmt.Errorf("the zstd frame of a column chunk holds more than %d raw bytes", n)
+		}
 		if last {
 			break
 		}

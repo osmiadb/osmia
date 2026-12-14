@@ -191,10 +191,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 	if err != nil {
 		return nil, fmt.Errorf("read the history: %w", err)
 	}
-	before, err := queryResults(ops, life-1)
-	if err != nil {
-		return nil, err
-	}
+	before := queryResults(ops, life-1)
 	var vs []Violation
 	for _, op := range ops {
 		if op.Request == nil || op.Request.Life != life || op.Request.Method != MethodQuery || op.Outcome == Unknown {
@@ -216,11 +213,15 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 			vs = append(vs, se6("after a change of a bit of the committed file %s, the Query %q failed with %s %s, did not stop the server, and succeeded in the life before", c.name, sql, op.Code, op.Reason)...)
 			continue
 		}
-		got, err := json.Marshal(op.Response)
+		wantRows, err := encodeQueryResult(sql, want)
 		if err != nil {
-			return nil, fmt.Errorf("encode the response of a Query: %w", err)
+			return nil, err
 		}
-		if string(got) != want {
+		got, err := encodeQueryResult(sql, op.Response)
+		if err != nil {
+			return nil, err
+		}
+		if got != wantRows {
 			vs = append(vs, se6("after a change of a bit of the committed file %s, the Query %q read other rows than in the life before", c.name, sql)...)
 		}
 	}
@@ -299,18 +300,68 @@ type queryKey struct {
 }
 
 // queryResults returns the response of each Query of life that succeeded,
-// encoded, by its tenant ID and its SQL.
-func queryResults(ops []Op, life int) (map[queryKey]string, error) {
-	out := map[queryKey]string{}
+// by its tenant ID and its SQL.
+func queryResults(ops []Op, life int) map[queryKey]*Response {
+	out := map[queryKey]*Response{}
 	for _, op := range ops {
 		if op.Request == nil || op.Request.Life != life || op.Request.Method != MethodQuery || op.Outcome != OK {
 			continue
 		}
-		b, err := json.Marshal(op.Response)
-		if err != nil {
-			return nil, fmt.Errorf("encode the response of a Query: %w", err)
+		out[queryKey{tenant: op.Request.Tenant, sql: op.Request.Steps[0].SQL}] = op.Response
+	}
+	return out
+}
+
+// encodeQueryResult returns resp, the response of the Query sql, encoded. A
+// Query without ORDER BY returns its rows in any order, which can change
+// when the storage engine reads a table from another kind of file, so the
+// encoding sorts the rows of each result of such a Query by their own
+// encoding. It does not change resp.
+func encodeQueryResult(sql string, resp *Response) (string, error) {
+	p, perr := syntax.Parse(sql)
+	if perr != nil {
+		return "", fmt.Errorf("parse the Query %q: %w", sql, perr)
+	}
+	if q, ok := p.Statement.(*syntax.Query); ok && len(q.OrderBy) == 0 && q.OrderSwitch == nil && resp != nil {
+		sorted := *resp
+		sorted.Results = make([]StepResult, len(resp.Results))
+		for i, r := range resp.Results {
+			var err error
+			if r.Rows, err = sortedRows(r.Rows); err != nil {
+				return "", err
+			}
+			sorted.Results[i] = r
 		}
-		out[queryKey{tenant: op.Request.Tenant, sql: op.Request.Steps[0].SQL}] = string(b)
+		resp = &sorted
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return "", fmt.Errorf("encode the response of a Query: %w", err)
+	}
+	return string(b), nil
+}
+
+// sortedRows returns a copy of rows, sorted by the encoding of each row.
+func sortedRows(rows [][]Value) ([][]Value, error) {
+	if len(rows) == 0 {
+		return rows, nil
+	}
+	type keyed struct {
+		key string
+		row []Value
+	}
+	ks := make([]keyed, len(rows))
+	for i, row := range rows {
+		b, err := json.Marshal(row)
+		if err != nil {
+			return nil, fmt.Errorf("encode a row of a Query: %w", err)
+		}
+		ks[i] = keyed{key: string(b), row: row}
+	}
+	slices.SortStableFunc(ks, func(a, b keyed) int { return strings.Compare(a.key, b.key) })
+	out := make([][]Value, len(ks))
+	for i, k := range ks {
+		out[i] = k.row
 	}
 	return out, nil
 }

@@ -1331,5 +1331,5 @@ func (r *rowScope) match(e *syntax.ColumnRef) (pos int, lnk *catalog.Link, field
 	if l, found := r.t.LinkByName(names[0]); found {
 		return -1, &l, names[1:], true, nil
 	}
-	return 0, nil, nil, false, notRunForm("the table %s has no column %s", r.name, names[0])
+	return 0, nil, nil, false, fmt.Errorf("%w: the table %s has no column %s", errNoColumn, r.name, names[0])
 }

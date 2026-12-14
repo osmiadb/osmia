@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -93,6 +94,66 @@ func TestTheCheckOfAChangedFileComparesOnlyTheRowsThatDoNotChangeByThemselves(t 
 	}
 	if len(vs) != 1 || vs[0].Invariant != "SE-6" {
 		t.Errorf("the check of %q with other rows reported %v, want one violation of SE-6", sql, vs)
+	}
+}
+
+// rowsHistory returns a history of one Query in each life, from 1, with sql
+// and the rows of its result in that life.
+func rowsHistory(sql string, lives ...[][]Value) []Event {
+	var h []Event
+	for i, rows := range lives {
+		req := &Request{Method: MethodQuery, Life: i + 1, Steps: []Step{{SQL: sql}}}
+		res := &Response{Results: []StepResult{{Rows: rows}}}
+		h = append(h,
+			Event{Index: len(h), Op: i, Type: typeInvoke, Request: req},
+			Event{Index: len(h) + 1, Op: i, Type: string(OK), Response: res},
+		)
+	}
+	return h
+}
+
+// A Query without ORDER BY returns its rows in any order: a table that the
+// storage engine reads from another kind of file in the next life returns
+// its rows in another order. After a change of a bit of a data file, the
+// check of SE-6 compares the rows of such a Query as a multiset, and the
+// rows of a Query with ORDER BY in their order. It does not change the
+// responses of the history.
+func TestTheCheckOfAChangedFileComparesTheRowsOfAQueryWithoutOrderByInAnyOrder(t *testing.T) {
+	c := engineChange{name: "1.cpart"}
+	row := func(g string, id int64) []Value { return []Value{StringValue(g), Int64Value(id)} }
+	rows := [][]Value{row("tenant-2", 213), row("42", 13), row("tenant-2", 331)}
+	reordered := [][]Value{row("42", 13), row("tenant-2", 331), row("tenant-2", 213)}
+	changed := [][]Value{row("42", 13), row("tenant-2", 331), row("tenant-2", 214)}
+	unordered := "CROSS TENANT SELECT * FROM tn_marker"
+	ordered := "SELECT * FROM t ORDER BY id"
+	for _, tc := range []struct {
+		name         string
+		sql          string
+		life1, life2 [][]Value
+		want         int
+	}{
+		{"the same rows in another order without ORDER BY", unordered, rows, reordered, 0},
+		{"another row without ORDER BY", unordered, rows, changed, 1},
+		{"a missing row without ORDER BY", unordered, rows, reordered[:2], 1},
+		{"an extra row without ORDER BY", unordered, rows, append(slices.Clone(reordered), row("42", 14)), 1},
+		{"a row twice without ORDER BY", unordered, rows, [][]Value{rows[0], rows[0], rows[1]}, 1},
+		{"the same rows in another order with ORDER BY", ordered, rows, reordered, 1},
+		{"the same rows in the same order with ORDER BY", ordered, rows, slices.Clone(rows), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := rowsHistory(tc.sql, tc.life1, tc.life2)
+			kept := slices.Clone(tc.life2)
+			vs, err := checkChangedEngine(c, Stop{}, h, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(vs) != tc.want || (len(vs) == 1 && vs[0].Invariant != "SE-6") {
+				t.Errorf("the check reported %v, want %d violations of SE-6", vs, tc.want)
+			}
+			if got := h[3].Response.Results[0].Rows; !reflect.DeepEqual(got, kept) {
+				t.Errorf("the rows of the response of life 2 are %v after the check, want %v", got, kept)
+			}
+		})
 	}
 }
 

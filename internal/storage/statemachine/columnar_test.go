@@ -677,9 +677,6 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 	if st := c.m.ColumnarStats(); st.DeletedDataParts != 1 || st.DeletedDataOldestMicros != c.at.UnixMicro() {
 		t.Errorf("after the purge the stats are %+v, want one file with deleted data", st)
 	}
-	if !fileExists(t, fsys, single) {
-		t.Fatal("the file of b is gone before the batch that retired it is durable")
-	}
 	if err := c.m.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}

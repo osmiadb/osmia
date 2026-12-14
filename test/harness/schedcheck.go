@@ -298,7 +298,8 @@ func (c *txChecker) lastBatchBefore(lsn logentry.LSN) logentry.LSN {
 
 // checkEmitted checks the event ce that the entry at lsn of operation i
 // appended with the visibility v: its visible_at (EV-5), whether the entry
-// schedules it or makes it visible (TX-2), and its name (EV-5). cuts are the
+// schedules it or makes it visible, or keeps it out of its Stream for an
+// INSERT INTO dead_letters() (TX-2), and its name (EV-5). cuts are the
 // truncations of the batch.
 func (c *txChecker) checkEmitted(lsn logentry.LSN, i int, ce *committedEvent, v wantVis, cuts []truncation) {
 	op := c.ops[i]
@@ -321,6 +322,11 @@ func (c *txChecker) checkEmitted(lsn logentry.LSN, i int, ce *committedEvent, v 
 	cut := slices.ContainsFunc(cuts, func(t truncation) bool { return t.covers(c.streams.names[ce.stream], ev) })
 	if ev.VisibleAt > ev.EmittedAt && ce.schedAt != lsn && ce.canceledAt != lsn && !cut {
 		add("TX-2", "appends the event %s, whose visible_at is after its commit time, and does not schedule it", ce.tag())
+	}
+	// An event that INSERT INTO dead_letters() puts in a DLQ is in that DLQ
+	// alone, and not a part of its Stream.
+	if ce.dlqOf != "" && (ce.heldAt != 0 || ce.schedAt != 0) {
+		add("TX-2", "puts the event %s in the DLQ of %s with INSERT INTO dead_letters(), and writes its key of the index of its Stream", ce.tag(), ce.dlqOf)
 	}
 	if ev.HasName {
 		if other := c.streams.heldBy(nameOf(ce), lsn-1); other != nil && other.unschedAt != lsn {

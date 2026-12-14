@@ -599,8 +599,11 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 	case cwBigType:
 		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleTerm})
 	case cwTermType:
-		if cw.rng.IntN(2) == 0 {
+		switch cw.rng.IntN(3) {
+		case 0:
 			return cw.settleBatch(ctx, msg, SettleTerm, MethodExecuteTx, false)
+		case 1:
+			return cw.settleCommit(ctx, msg, SettleTerm)
 		}
 		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleTerm})
 	case cwNakType:
@@ -1113,9 +1116,9 @@ func probeTenants() [3]string {
 // REDRIVEs fail with the same reasons. The same EMITs to ev_scap fail with
 // the objectType STREAM. Extend of a scheduled event of ev_scap with VISIBLE
 // AFTER succeeds, twice, and of one with VISIBLE AT fails with
-// RECEIPT_INVALID. A step that the server does not answer, as when a fault
-// cuts the connection, ends the probes. The worker then deletes the events
-// of the probes.
+// RECEIPT_INVALID. A step whose failure says nothing of the limits
+// (probeOutcome), as when a fault cuts the connection, ends the probes.
+// The worker then deletes the events of the probes.
 func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 	ts := probeTenants()
 	a, b, c := ts[0], ts[1], ts[2]
@@ -1180,14 +1183,54 @@ func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st Step) (bool, error) {
 	cw.markers++
 	op := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{st, markerStepIn(tn, cw.markers)}}
-	o, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
+	end, _, err := cw.client.sendOpEnd(ctx, cw.life, cw.w, op, cw.rec)
 	if err != nil {
 		return false, err
 	}
+	pr := stepProbeRecord(step, end)
 	if step != "" {
-		cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: cw.consumer, Probe: &ProbeRecord{Step: step, Outcome: o}})
+		cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: cw.consumer, Probe: pr})
 	}
-	return o == OK, nil
+	return pr.Outcome == OK, nil
+}
+
+// stepProbeRecord returns the record of the step step of the probes of the
+// limits, which succeeds, whose batch ended with end.
+func stepProbeRecord(step string, end Event) *ProbeRecord {
+	return &ProbeRecord{Step: step, Outcome: probeOutcome(Outcome(end.Type), end.Reason, true), Reason: end.Reason}
+}
+
+// extendProbeRecord returns the record of the step step of the probes of
+// the limits, an Extend of a scheduled event, which settlementOutcome gives
+// the outcome o and the reason reason. An Extend that the server answers
+// with a reason, such as RECEIPT_INVALID, fails: the step of an event with
+// VISIBLE AT fails so, and the step of an event with VISIBLE AFTER
+// succeeds.
+func extendProbeRecord(step string, o Outcome, reason string) *ProbeRecord {
+	pr := &ProbeRecord{Step: step, Outcome: probeOutcome(o, reason, false), Reason: reason}
+	if step == ProbeExtendVisibleAt {
+		pr.Want = reasons.ReceiptInvalid.Reason()
+	}
+	if pr.Outcome == OK && reason != "" {
+		pr.Outcome = Fail
+	}
+	return pr
+}
+
+// probeOutcome returns the outcome of a step of the probes of the limits
+// that the server answered with the outcome o and the reason reason. A
+// failure that says nothing of the limits has the outcome Unknown: the
+// server did not answer (noAnswer), did not know the result of the commit,
+// or, for a batch, ran it while other batches kept conflicting with it
+// (keptConflicting).
+func probeOutcome(o Outcome, reason string, batch bool) Outcome {
+	switch {
+	case o != Fail:
+		return o
+	case noAnswer(reason), reason == reasons.CommitResultUnknown.Reason(), batch && reason == reasons.TxConflict.Reason():
+		return Unknown
+	}
+	return o
 }
 
 // probeFail sends the statement st of the probes of the limits in a batch
@@ -1221,8 +1264,8 @@ func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st Ste
 			}
 		}
 	}
-	if err != nil && rec.Reason == "" {
-		rec.Outcome = Unknown
+	if err != nil {
+		rec.Outcome = probeOutcome(Fail, rec.Reason, true)
 	}
 	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: cw.consumer, Probe: rec})
 	return rec.Outcome != Unknown, nil
@@ -1292,16 +1335,9 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 			}
 			rec := &SettleRecord{Invoked: cw.rec.position(), Actions: []Settlement{s}, Outcome: o, Reasons: []string{reason}}
 			cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeSettle, Consumer: capStream, Settle: rec})
-			want := ""
-			if vis.step == ProbeExtendVisibleAt {
-				want = reasons.ReceiptInvalid.Reason()
-			}
-			pr := &ProbeRecord{Step: vis.step, Want: want, Outcome: o, Reason: reason}
-			if want != "" && o == OK && reason != "" {
-				pr.Outcome = Fail
-			}
+			pr := extendProbeRecord(vis.step, o, reason)
 			cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: capStream, Probe: pr})
-			if o == Unknown {
+			if pr.Outcome == Unknown {
 				return false, nil
 			}
 		}

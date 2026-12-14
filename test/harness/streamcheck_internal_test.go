@@ -492,3 +492,31 @@ func TestStreamChecksReportAnEventWithOtherValuesOfItsColumns(t *testing.T) {
 		}
 	}
 }
+
+// TX-2: a TRUNCATE STREAM after an EMIT of several rows in a batch deletes
+// each event of the EMIT.
+func TestStreamChecksReportATruncationThatKeepsARowOfAnEarlierEmit(t *testing.T) {
+	e1, e2 := eventOf(tenantA, 1, 1, 0, 10), eventOf(tenantA, 2, 1, 1, 10)
+	t1, p1 := eventText(e1)
+	t2, p2 := eventText(e2)
+	for _, keep := range []bool{false, true} {
+		h := &streamHistory{t: t}
+		h.addOp(MethodExecuteTx, tenantA, OK, &Response{},
+			Step{SQL: "EMIT INTO ev_keep (type, payload) VALUES ($p1, $p2), ($p3, $p4)", Params: []Value{StringValue(t1), BytesValue([]byte(p1)), StringValue(t2), BytesValue([]byte(p2))}},
+			Step{SQL: "TRUNCATE STREAM ev_keep"},
+		)
+		events := []streamEventOf{{keepID, e1}, {keepID, e2}}
+		more := []logentry.Mutation{logentry.TableDelete{Key: visiblePut(t, events[1], 1).Key}}
+		if !keep {
+			more = append(more, logentry.TableDelete{Key: visiblePut(t, events[0], 0).Key})
+		}
+		h.commits = []streamCommit{{op: 0, shard: shardA, events: events, more: more}}
+		vs := h.check()
+		if !keep && len(vs) > 0 {
+			t.Errorf("the checks reported %v for a TRUNCATE STREAM that deletes each event of the EMIT before it", vs)
+		}
+		if keep {
+			wantStreamViolation(t, vs, "TX-2", "has the EMIT 0 of the event e1.0 before the statement 1")
+		}
+	}
+}

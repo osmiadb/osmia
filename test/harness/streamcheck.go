@@ -225,9 +225,9 @@ type committedEvent struct {
 	// counted says that the bytes of the event count in the limits of its
 	// Stream: the event is visible or scheduled.
 	counted bool
-	// dlqOf is the Consumer or the Queue whose DLQ INSERT INTO
-	// dead_letters() put the event in, or 0.
-	dlqOf uint64
+	// dlqOf is the name of the Consumer or the Queue whose DLQ INSERT INTO
+	// dead_letters() put the event in, or "".
+	dlqOf string
 	// extensions are the visible_at that the extensions of the event gave
 	// it while it was scheduled, in the commit order.
 	extensions []int64
@@ -405,8 +405,9 @@ func newStreamChecker() *streamChecker {
 
 // wantEvent is an event that a batch emits, as its statements and its
 // EmitMutations give it. step is the statement of an EMIT, or -1 for an
-// EmitMutation. vis is its visibility, which is not a part of the content of
-// the event.
+// EmitMutation. vis is its visibility, and dlqTarget the Consumer or the
+// Queue whose DLQ an INSERT INTO dead_letters() puts the event in, or "":
+// neither is a part of the content of the event.
 type wantEvent struct {
 	stream      string
 	typ         string
@@ -418,9 +419,10 @@ type wantEvent struct {
 	payload     string
 	// cols is the text of the values of the columns of the event
 	// (eventValuesText), or "" for an event of an object of the changes.
-	cols string
-	step int
-	vis  wantVis
+	cols      string
+	step      int
+	vis       wantVis
+	dlqTarget string
 }
 
 // wantVis is the visibility of an event that a batch emits: VISIBLE AFTER
@@ -439,10 +441,10 @@ type wantVis struct {
 // give it a receipt.
 func (v wantVis) given() bool { return v.after || v.at }
 
-// content returns w without its step and its visibility, as eventContent
-// gives an event.
+// content returns w without its step, its visibility, and its DLQ, as
+// eventContent gives an event.
 func (w wantEvent) content() wantEvent {
-	w.step, w.vis = -1, wantVis{}
+	w.step, w.vis, w.dlqTarget = -1, wantVis{}, ""
 	return w
 }
 
@@ -1056,9 +1058,9 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(op.Request.Tenant))
 		}
 	}
-	// byStep holds the event of each EMIT of the batch, and vis the
+	// byStep holds the events of each EMIT of the batch, and vis the
 	// visibility of each event that the batch appended.
-	byStep := map[int]*committedEvent{}
+	byStep := map[int][]*committedEvent{}
 	vis := map[*committedEvent]wantVis{}
 	for _, w := range want {
 		key := w.content()
@@ -1072,9 +1074,10 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 		ce := got[key][0]
 		got[key] = got[key][1:]
 		if w.step >= 0 {
-			byStep[w.step] = ce
+			byStep[w.step] = append(byStep[w.step], ce)
 		}
 		vis[ce] = w.vis
+		ce.dlqOf = w.dlqTarget
 	}
 	for _, w := range slices.SortedFunc(maps.Keys(got), func(a, b wantEvent) int { return strings.Compare(a.payload, b.payload) }) {
 		for _, ce := range got[w] {
@@ -1095,10 +1098,12 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 				}
 			}
 		}
-		for step, ce := range byStep {
-			live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
-			if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
-				add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], describeTenant(t.hasTenant, t.tenant))
+		for step, ces := range byStep {
+			for _, ce := range ces {
+				live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
+				if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
+					add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], describeTenant(t.hasTenant, t.tenant))
+				}
 			}
 		}
 	}

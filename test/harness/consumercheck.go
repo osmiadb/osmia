@@ -329,6 +329,9 @@ type consumerChecker struct {
 	// committed entries, with the number of the events that each took, for
 	// checkDLQCounts.
 	dlqCounts []dlqCount
+	// oneTenant holds the names of the Consumers and the Queues that a stream
+	// of Consume of one tenant (SubscribeInit.tenant) took a delivery of.
+	oneTenant map[string]bool
 }
 
 // dlqCount is the REDRIVE or the delete from a DLQ what, statement step of
@@ -590,7 +593,7 @@ func (c *txChecker) dlqInserts(i int) ([]dlqInsert, error) {
 		}
 		for _, tuple := range s.Values {
 			d := dlqInsert{target: target, dlq: keyspace.ConsumerDeadLetter{Reason: keyspace.DeadLetterTerm, DeliverCount: 1}}
-			w := wantEvent{stream: stream, step: j, headers: headersText(nil)}
+			w := wantEvent{stream: stream, step: j, headers: headersText(nil), dlqTarget: target}
 			var values []syntax.Expr
 			for k, e := range tuple {
 				if !slices.Contains(sys, k) {
@@ -693,7 +696,7 @@ func newConsumerChecker() *consumerChecker {
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
 		deliveries: map[deliveryKey]*deliveryStart{}, dead: map[cevent]logentry.LSN{}, purged: map[string][]logentry.LSN{},
 		seeks: map[cgroup][]seekAt{}, seekEnded: map[deliveryKey]logentry.LSN{}, deadLeft: map[cevent]logentry.LSN{},
-		redriven: map[cevent]uint64{}, owed: map[cgroup]*seekOwed{},
+		redriven: map[cevent]uint64{}, owed: map[cgroup]*seekOwed{}, oneTenant: map[string]bool{},
 		scenes: Scenes{
 			SceneRedeliveredAfterExpiry: 0, SceneDLQMaxDeliver: 0, SceneDLQLimitDeleted: 0, SceneAlterWhileDelivering: 0, SceneTenantFlood: 0,
 			SceneTenantAtMaxInflight: 0, SceneOrderingKeyBlockedByNak: 0, SceneOrderingKeyResumedAfterDLQ: 0, SceneRedriveWhileDelivering: 0,
@@ -875,6 +878,9 @@ func (c *txChecker) readSettlements(consumes []ConsumeRecord) {
 		}
 	}
 	for k, rc := range consumes {
+		if rc.Kind == ConsumeDelivery && rc.OneTenant != "" {
+			cc.oneTenant[rc.Consumer] = true
+		}
 		if rc.Kind != ConsumeSettle || rc.Settle.Outcome == Fail {
 			continue
 		}
@@ -933,6 +939,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		c.countAlterScene(i)
 	}
 	acts := cc.batchActs[i]
+	queues := c.scheduledQueues(lsn)
 	if len(ch.cstate) == 0 {
 		if len(acts) > 0 {
 			c.add("EV-4", "the committed entry at LSN %d of the transaction of operation %d settles %d deliveries, and changes no state of a Consumer", lsn, c.ops[i].ID, len(acts))
@@ -940,6 +947,7 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		if cc.shards[shard] != nil {
 			c.checkPurge(lsn, i, shard, nil)
 		}
+		c.checkQueueSizes(lsn, shard, queues)
 		return nil
 	}
 	stmts := c.dlqStatements(i)
@@ -951,10 +959,19 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	before := map[cevent]cstate{}
 	groupOf := map[cevent]cgroup{}
 	ranged := map[cevent]bool{}
+	// dlqBefore holds the bytes of the DLQ of each Consumer on the shard, as
+	// checkDLQSizes counts them, before the entry.
 	dlqBefore := map[uint64]uint64{}
 	for g, st := range s.groups {
 		for _, v := range st.dlq {
 			dlqBefore[g.consumer] += uint64(v.dlq.Event.Size)
+		}
+		for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
+			for _, v := range m {
+				if v.band == keyspace.BandOutOfStream {
+					dlqBefore[g.consumer] += uint64(v.event.Size)
+				}
+			}
 		}
 	}
 	touched := map[cgroup]bool{}
@@ -1063,11 +1080,17 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		st := s.groups[g]
 		return st != nil && st.dlq[id] != nil
 	})
-	// The events that leave delivery for the DLQ, or out of the state, in the
-	// entry go to the DLQ before it deletes its oldest events for its limit.
+	// The events that leave delivery for the DLQ, or out of the state, and
+	// those that INSERT INTO dead_letters() puts in the DLQ, in the entry go
+	// to the DLQ before it deletes its oldest events for its limit. An event
+	// that a REDRIVE moved back out of the Stream counts in the DLQ already.
 	for ev, b := range before {
-		if a := s.stateOf(groupOf[ev], ev.id); b.kind == ckInflight && (a.kind == ckDLQ || a.kind == ckOther) {
+		a := s.stateOf(groupOf[ev], ev.id)
+		switch {
+		case b.kind == ckInflight && b.val.band != keyspace.BandOutOfStream && (a.kind == ckDLQ || a.kind == ckOther):
 			dlqBefore[ev.consumer] += uint64(b.val.inflight.Event.Size)
+		case b.kind == ckOther && a.kind == ckDLQ:
+			dlqBefore[ev.consumer] += uint64(a.val.dlq.Event.Size)
 		}
 	}
 	firsts := map[cgroup][]firstDelivery{}
@@ -1126,7 +1149,12 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		c.checkGroup(lsn, shard, g)
 	}
 	c.checkDLQSizes(lsn, shard, touched)
-	c.checkQueueSizes(lsn, shard, touched)
+	for g := range touched {
+		if cc.queues[g.consumer] != nil {
+			queues[g.consumer] = true
+		}
+	}
+	c.checkQueueSizes(lsn, shard, queues)
 	c.checkFairness(lsn, shard, capBefore, delivered, shrunk)
 	c.checkPurge(lsn, i, shard, writes)
 	return nil
@@ -1418,9 +1446,11 @@ func (c *txChecker) checkDLQInsert(lsn logentry.LSN, i int, ev cevent, a cstate)
 		c.add("TX-2", "the committed entry at LSN %d puts the event %s in the DLQ of the Consumer %s, and no INSERT INTO dead_letters() of its batch emits it in that entry", lsn, tag, name)
 		return
 	}
-	ce.dlqOf = ev.consumer
 	cc.scenes[SceneDLQInserted]++
 	got, want := a.val.dlq, inserts[k].dlq
+	if want.RedriveCount > 0 {
+		cc.redriven[ev] = want.RedriveCount
+	}
 	if got.Reason != want.Reason || got.DeliverCount != want.DeliverCount || got.RedriveCount != want.RedriveCount || got.DeferCount != want.DeferCount ||
 		got.HasLastError != want.HasLastError || got.LastError != want.LastError {
 		c.add("TX-2", "the committed entry at LSN %d puts the event %s in the DLQ of the Consumer %s with the reason %s, the counts %d, %d, and %d, and the last error %t, and its INSERT INTO dead_letters() gives %s, %d, %d, %d, and %t", lsn, tag, name,
@@ -1905,8 +1935,8 @@ func (c *txChecker) checkEntering(lsn logentry.LSN, g cgroup, ev cevent, b, a cs
 			c.add("EV-5", "the committed entry at LSN %d makes the event %s %s for the Consumer %s, and no committed entry appended it to a Stream", lsn, tag, describeCState(a), name)
 		case ce.canceledAt != 0 && ce.canceledAt <= lsn:
 			c.add("EV-5", "the committed entry at LSN %d makes the event %s %s for the Consumer %s, and its CANCEL committed at LSN %d", lsn, tag, describeCState(a), name, ce.canceledAt)
-		case ce.dlqOf != 0:
-			c.add("EV-3", "the committed entry at LSN %d makes the event %s %s for the Consumer %s, and INSERT INTO dead_letters() put the event in the DLQ of %s alone at LSN %d", lsn, tag, describeCState(a), name, cc.consumerName(ce.dlqOf), ce.lsn)
+		case ce.dlqOf != "":
+			c.add("EV-3", "the committed entry at LSN %d makes the event %s %s for the Consumer %s, and INSERT INTO dead_letters() put the event in the DLQ of %s alone at LSN %d", lsn, tag, describeCState(a), name, ce.dlqOf, ce.lsn)
 		case cc.queues[ev.consumer] != nil:
 			// An event of a Queue waits for a delivery from the entry that
 			// makes it visible: its own entry, or the entry that deletes it
@@ -2107,22 +2137,32 @@ func (c *txChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cg
 	}
 }
 
-// checkQueueSizes checks EV-9 on the Queues of the tenants touched on the
-// shard after the entry at lsn: the events of a Queue that are not settled,
-// which wait for a delivery, are in process, or are scheduled, have at most
-// its max_size bytes on the shard, and those of each tenant at most its
-// max_size_per_tenant. An ACK and a move to the DLQ take an event out of
-// them at once.
-func (c *txChecker) checkQueueSizes(lsn logentry.LSN, shard string, touched map[cgroup]bool) {
-	cc := c.consumers
-	s := cc.shards[shard]
-	seen := map[uint64]bool{}
-	for g := range touched {
-		if cc.queues[g.consumer] != nil {
-			seen[g.consumer] = true
+// scheduledQueues returns the Queues whose events the entry at lsn
+// appends and schedules: the entry changes the events of the Queue that are
+// not settled, and may change no state of a Consumer.
+func (c *txChecker) scheduledQueues(lsn logentry.LSN) map[uint64]bool {
+	out := map[uint64]bool{}
+	for _, ce := range c.streams.appended[lsn] {
+		if ce.schedAt == lsn && c.consumers.queues[uint64(ce.stream)] != nil {
+			out[uint64(ce.stream)] = true
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(seen)) {
+	return out
+}
+
+// checkQueueSizes checks EV-9 on the Queues queues on the shard after the
+// entry at lsn: the events of a Queue that are not settled, which wait for
+// a delivery, are in process, or are scheduled, have at most its max_size
+// bytes on the shard, and those of each tenant at most its
+// max_size_per_tenant. An ACK and a move to the DLQ take an event out of
+// them at once.
+func (c *txChecker) checkQueueSizes(lsn logentry.LSN, shard string, queues map[uint64]bool) {
+	cc := c.consumers
+	var groups map[cgroup]*cgroupState
+	if s := cc.shards[shard]; s != nil {
+		groups = s.groups
+	}
+	for _, id := range slices.Sorted(maps.Keys(queues)) {
 		q := cc.queues[id]
 		var all uint64
 		perTenant := map[string]uint64{}
@@ -2130,7 +2170,7 @@ func (c *txChecker) checkQueueSizes(lsn logentry.LSN, shard string, touched map[
 			all += n
 			perTenant[tn] += n
 		}
-		for g, st := range s.groups {
+		for g, st := range groups {
 			if g.consumer != id {
 				continue
 			}
@@ -2246,14 +2286,18 @@ func (c *txChecker) deliverable(shard string, g cgroup, now int64) bool {
 // entry while both can still take a delivery, and starts again from 0
 // otherwise. A tenant of shrunk lost an event that waited in the entry, so
 // the check does not know when it stopped being able to take a delivery,
-// and starts its pairs again.
+// and starts its pairs again. EV-8 holds for the streams of Consume of
+// every tenant, so the check leaves the Consumers and the Queues that a
+// stream of one tenant took a delivery of.
 func (c *txChecker) checkFairness(lsn logentry.LSN, shard string, capBefore map[cgroup]int, delivered map[cgroup]int, shrunk map[cgroup]bool) {
 	cc := c.consumers
 	s := cc.shards[shard]
 	now := c.leaderTime[lsn].UnixMicro()
 	consumers := map[uint64]bool{}
 	for g := range delivered {
-		consumers[g.consumer] = true
+		if !cc.oneTenant[cc.consumerName(g.consumer)] {
+			consumers[g.consumer] = true
+		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(consumers)) {
 		var groups []cgroup
@@ -2412,7 +2456,7 @@ func (c *txChecker) checkProbes() {
 			invariant = "EV-5"
 		}
 		switch {
-		case p.Want == "" && p.Outcome != OK:
+		case p.Want == "" && (p.Outcome != OK || p.Reason != ""):
 			c.add(invariant, "record %d of the Consumers is the step %s of the probes of the limits, which fails with %s, and the step succeeds", rc.Index, p.Step, p.Reason)
 		case p.Want != "" && (p.Reason != p.Want || p.ObjectType != p.WantType || p.ObjectName != p.WantName):
 			c.add(invariant, "record %d of the Consumers is the step %s of the probes of the limits, which fails with %s, the objectType %q, and the objectName %q, and the step fails with %s on the %s %s", rc.Index, p.Step, p.Reason, p.ObjectType, p.ObjectName, p.Want, p.WantType, p.WantName)

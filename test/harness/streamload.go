@@ -781,16 +781,19 @@ func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 }
 
 // streamFinalReads returns the Queries that read every event of each Stream
-// of the load after the load with CROSS TENANT, and the events of the
-// Stream that keeps them with each tenant ID of tenants, and then the
-// scheduled events of the Stream of the scheduled events, with CROSS TENANT
-// and with each tenant ID.
+// of the load after the load with CROSS TENANT, of the Streams without
+// TENANT KEY and of the Stream of h_org, and the events of the Stream that
+// keeps them with each tenant ID of tenants, and then the scheduled events
+// of the Stream of the scheduled events, with CROSS TENANT and with each
+// tenant ID.
 func streamFinalReads(tenants []string) []txOp {
 	var ops []txOp
 	for _, s := range loadStreams {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
 	}
-	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + globalKeepStream}}})
+	for _, sql := range []string{"SELECT * FROM " + globalKeepStream, "SELECT * FROM " + emptyStream, "CROSS TENANT SELECT * FROM " + orgStream} {
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: sql}}})
+	}
 	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + keepStream}}})
 	}

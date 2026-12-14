@@ -16,14 +16,24 @@ import (
 
 const sqlName = "osmia sql"
 
-// Prompts of the interactive mode. The prompt shows whether a transaction is
-// open or aborted, and whether the statement goes on.
-const (
-	promptReady    = "osmia> "
-	promptInTx     = "osmia*> "
-	promptAborted  = "osmia!> "
-	promptContinue = "     -> "
-)
+// prompt returns the prompt of the interactive mode. It shows the tenant of
+// the statements, whether a transaction is open or aborted, and whether the
+// statement goes on, as in "osmia(public.ws:t1)*> ".
+func (s *session) prompt(continued bool) string {
+	name := "osmia"
+	if tn := s.tenant(); tn != nil {
+		name += "(" + tenantText(tn) + ")"
+	}
+	switch {
+	case continued:
+		return strings.Repeat(" ", len(name)) + "-> "
+	case s.aborted():
+		return name + "!> "
+	case s.inTx():
+		return name + "*> "
+	}
+	return name + "> "
+}
 
 // runSQL runs osmia sql. With -c or -f, or when the standard input is not a
 // terminal, it runs the statements of the text, and stops at the first
@@ -182,16 +192,7 @@ func rolledBack(s *session) error {
 func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) clidefs.ExitCode {
 	var pending string
 	for {
-		prompt := promptReady
-		switch {
-		case !syntax.Blank(pending):
-			prompt = promptContinue
-		case s.aborted():
-			prompt = promptAborted
-		case s.inTx():
-			prompt = promptInTx
-		}
-		if _, err := fmt.Fprint(sys.Stderr, prompt); err != nil {
+		if _, err := fmt.Fprint(sys.Stderr, s.prompt(!syntax.Blank(pending))); err != nil {
 			return endInteractive(s, sys, err)
 		}
 		line, rerr := in.ReadString('\n')

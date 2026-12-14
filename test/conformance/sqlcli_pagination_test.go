@@ -172,7 +172,7 @@ func TestSQLPaginationNonInteractiveQueryAndBeginCommit(t *testing.T) {
 
 	// Inside BEGIN ... COMMIT and BEGIN FOR TENANT, SqlStep loops until next_page_token == "".
 	t.Run("begin commit", func(t *testing.T) {
-		script := "BEGIN FOR TENANT 't2'; " +
+		script := "BEGIN FOR TENANT tk_string 't2'; " +
 			"INSERT INTO invoices (id, amount) VALUES (4, 400); " +
 			"SELECT id, amount FROM invoices ORDER BY id; " +
 			"COMMIT;"

@@ -168,7 +168,7 @@ options {
   env: "OSMIA_TENANT"
   scope: SCOPE_REMOTE
   kind: KIND_STRING
-  description: "The tenant ID for the operation"
+  description: "The tenant (<type>:<id>) for the operation"
 }
 options {
   name: "--tag"

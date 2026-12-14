@@ -800,7 +800,7 @@ func TestSQLInteractivePagerEOFAndZeroRowCutoffAndTxAbort(t *testing.T) {
 	if code != clidefs.ExitCode0 {
 		t.Fatalf("exited with %d, want 0 (stderr=%q)", code.Code(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "SNAPSHOT_EXPIRED") || !strings.Contains(stderr.String(), "the transaction is aborted") || !strings.Contains(stderr.String(), promptAborted) {
+	if !strings.Contains(stderr.String(), "SNAPSHOT_EXPIRED") || !strings.Contains(stderr.String(), "the transaction is aborted") || !strings.Contains(stderr.String(), "osmia!> ") {
 		t.Errorf("stderr missing SNAPSHOT_EXPIRED rollback message:\n%s", stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "(0 rows)") || !strings.Contains(stdout.String(), "42") {

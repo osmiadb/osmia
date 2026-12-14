@@ -37,8 +37,16 @@ func (d *recordingDB) record(call string) {
 	d.calls = append(d.calls, call)
 }
 
+// withTenant returns the name of an RPC, with the tenant tn when it has one.
+func withTenant(rpc string, tn *osmiav1.TenantKey) string {
+	if tn == nil {
+		return rpc
+	}
+	return rpc + "(" + tn.GetType() + ":" + tn.GetId() + ")"
+}
+
 func (d *recordingDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
-	d.record("Query:" + req.GetSql())
+	d.record(withTenant("Query", req.GetTenant()) + ":" + req.GetSql())
 	return stream.Send(&osmiav1.QueryResponse{})
 }
 
@@ -47,7 +55,7 @@ func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest
 	for i, st := range req.GetSteps() {
 		sqls[i] = st.GetSql()
 	}
-	d.record("ExecuteTx:" + strings.Join(sqls, " | "))
+	d.record(withTenant("ExecuteTx", req.GetTenant()) + ":" + strings.Join(sqls, " | "))
 	return &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetSteps()))}, nil
 }
 
@@ -72,12 +80,12 @@ func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCa
 }
 
 func (d *recordingDB) StartJob(_ context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
-	d.record("StartJob:" + req.GetSql())
+	d.record(withTenant("StartJob", req.GetTenant()) + ":" + req.GetSql())
 	return &osmiav1.StartJobResponse{JobId: "j"}, nil
 }
 
 func (d *recordingDB) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
-	d.record("ControlJob:" + req.GetSql())
+	d.record(withTenant("ControlJob", req.GetTenant()) + ":" + req.GetSql())
 	return &osmiav1.ControlJobResponse{}, nil
 }
 
@@ -101,8 +109,8 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			if a.Begin.GetReadOnly() {
 				begin += " READ ONLY"
 			}
-			if tn := a.Begin.GetTenant().GetId(); tn != "" {
-				begin += " FOR TENANT " + tn
+			if tn := a.Begin.GetTenant(); tn != nil {
+				begin += " FOR TENANT " + tn.GetType() + " " + tn.GetId()
 			}
 			d.record(begin)
 			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}); err != nil {
@@ -190,7 +198,7 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 	// BEGIN opens the Transaction stream at once. A DDL or auth statement in
 	// it goes through the stream, where the server rejects it, and the
 	// transaction is then aborted.
-	for _, begin := range []string{"BEGIN", "BEGIN FOR TENANT 'tenant_1'"} {
+	for _, begin := range []string{"BEGIN", "BEGIN FOR TENANT tk 'tenant_1'"} {
 		for _, script := range [][]string{
 			{begin, "INSERT INTO t (id) VALUES (1)", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
 			{begin, "SELECT * FROM t", "GRANT SELECT ON t TO reader"},
@@ -314,7 +322,7 @@ func TestSessionSendsABeginCatalogInOneExecuteCatalogTx(t *testing.T) {
 		t.Fatalf("the failed COMMIT = %v, in a transaction %v, want the position of the statement 2", err, s.inTx())
 	}
 
-	s.opts.tenant = "acme:tenant_1"
+	s.opts.tenant = &osmiav1.TenantKey{Type: "public.acme", Id: "tenant_1"}
 	err = s.run(ctx, "BEGIN CATALOG")
 	if _, ok := errors.AsType[*statementError](err); !ok || s.inTx() {
 		t.Fatalf("BEGIN CATALOG with --tenant = %v, in a transaction %v, want an error and no transaction", err, s.inTx())
@@ -330,7 +338,7 @@ func TestSessionBlocksAnAbortedTransaction(t *testing.T) {
 	ctx := t.Context()
 	for _, tc := range []struct{ begin, call string }{
 		{"BEGIN READ ONLY", "Transaction:BEGIN READ ONLY"},
-		{"BEGIN READ ONLY FOR TENANT 'tenant_1'", "Transaction:BEGIN READ ONLY FOR TENANT tenant_1"},
+		{"BEGIN READ ONLY FOR TENANT tk 'tenant_1'", "Transaction:BEGIN READ ONLY FOR TENANT public.tk tenant_1"},
 		{"BEGIN", "Transaction:BEGIN"},
 	} {
 		for _, failing := range []string{"CREATE TABLE u (id INT64, PRIMARY KEY (id))", "COMMIT WORK"} {
@@ -375,7 +383,7 @@ func TestSessionBlocksAnAbortedTransaction(t *testing.T) {
 // tenant ID. A single-tenant ControlJob still goes out with the tenant.
 func TestSessionRejectsControlWithTenant(t *testing.T) {
 	s, rec := startRecordingSession(t)
-	s.opts.tenant = "acme:tenant_1"
+	s.opts.tenant = &osmiav1.TenantKey{Type: "public.acme", Id: "tenant_1"}
 	ctx := t.Context()
 
 	for _, sql := range []string{"PAUSE CONSUMER c", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"} {
@@ -387,7 +395,166 @@ func TestSessionRejectsControlWithTenant(t *testing.T) {
 	if err := s.run(ctx, "PAUSE JOB 'j'"); err != nil {
 		t.Fatalf("run PAUSE JOB with --tenant: %v", err)
 	}
-	if want := []string{"ControlJob:PAUSE JOB 'j'"}; !slices.Equal(rec.calls, want) {
+	if want := []string{"ControlJob(public.acme:tenant_1):PAUSE JOB 'j'"}; !slices.Equal(rec.calls, want) {
 		t.Fatalf("calls = %v, want %v", rec.calls, want)
+	}
+}
+
+// Without --tenant, BEGIN [READ ONLY] opens a transaction on the Global
+// Shard, and BEGIN [READ ONLY] FOR TENANT <type> '<id>' one of that tenant,
+// with the full name of its type. The prompt shows the tenant of the
+// transaction, also when it is aborted.
+func TestSessionBeginsATransactionOfTheTenantOfForTenant(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	ctx := t.Context()
+	for _, tc := range []struct{ begin, call, prompt string }{
+		{"BEGIN", "Transaction:BEGIN", "osmia*> "},
+		{"BEGIN READ ONLY", "Transaction:BEGIN READ ONLY", "osmia*> "},
+		{"BEGIN FOR TENANT ws 't1'", "Transaction:BEGIN FOR TENANT public.ws t1", "osmia(public.ws:t1)*> "},
+		{"BEGIN READ ONLY FOR TENANT billing.ws 'a:b'", "Transaction:BEGIN READ ONLY FOR TENANT billing.ws a:b", "osmia(billing.ws:a:b)*> "},
+	} {
+		rec.calls = nil
+		if got := s.prompt(false); got != "osmia> " {
+			t.Fatalf("the prompt before %s = %q, want %q", tc.begin, got, "osmia> ")
+		}
+		if err := s.run(ctx, tc.begin); err != nil {
+			t.Fatalf("run %q: %v", tc.begin, err)
+		}
+		if got := s.prompt(false); got != tc.prompt {
+			t.Errorf("the prompt after %s = %q, want %q", tc.begin, got, tc.prompt)
+		}
+		if got, want := s.prompt(true), strings.Repeat(" ", len(tc.prompt)-3)+"-> "; got != want {
+			t.Errorf("the prompt of a statement that goes on after %s = %q, want %q", tc.begin, got, want)
+		}
+		if err := s.run(ctx, "COMMIT WORK"); err == nil || !s.aborted() {
+			t.Fatalf("COMMIT WORK = %v, want an aborted transaction", err)
+		}
+		if got, want := s.prompt(false), strings.TrimSuffix(tc.prompt, "*> ")+"!> "; got != want {
+			t.Errorf("the prompt of the aborted transaction of %s = %q, want %q", tc.begin, got, want)
+		}
+		if err := s.run(ctx, "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{tc.call, "Transaction:ROLLBACK"}; !slices.Equal(rec.calls, want) {
+			t.Errorf("%s: calls = %v, want %v", tc.begin, rec.calls, want)
+		}
+	}
+	rec.calls = nil
+	if err := s.run(ctx, "CROSS TENANT SELECT * FROM t"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Query:CROSS TENANT SELECT * FROM t"}; !slices.Equal(rec.calls, want) {
+		t.Errorf("calls = %v, want %v", rec.calls, want)
+	}
+}
+
+// With --tenant, the session runs only that tenant: BEGIN [READ ONLY], and
+// BEGIN FOR TENANT of the same tenant, open a transaction of it, and a
+// statement outside a transaction goes with it. A CROSS TENANT query,
+// BEGIN CATALOG, and BEGIN FOR TENANT of another tenant fail before the
+// session sends anything; in a transaction, a CROSS TENANT query aborts it.
+func TestSessionRunsOnlyTheTenantOfTheTenantFlag(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	s.opts.tenant = &osmiav1.TenantKey{Type: "public.acme", Id: "t1"}
+	ctx := t.Context()
+	if got := s.prompt(false); got != "osmia(public.acme:t1)> " {
+		t.Errorf("the prompt = %q, want the tenant of --tenant", got)
+	}
+	for _, sql := range []string{
+		"CROSS TENANT SELECT * FROM t",
+		"EXPLAIN CROSS TENANT SELECT * FROM t",
+		"CROSS TENANT EXCLUDING FENCED SELECT * FROM t",
+		"BEGIN CATALOG",
+		"BEGIN FOR TENANT acme 't2'",
+		"BEGIN FOR TENANT other 't1'",
+		"BEGIN READ ONLY FOR TENANT billing.acme 't1'",
+		"BEGIN FOR TENANT \"public\".\"acme\" 'T1'",
+	} {
+		err := s.run(ctx, sql)
+		if se, ok := errors.AsType[*statementError](err); !ok || se.aborted || s.inTx() {
+			t.Errorf("run %q with --tenant = %v, in a transaction %v, want a statementError and no transaction", sql, err, s.inTx())
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("the refused statements sent %v", rec.calls)
+	}
+
+	for _, sql := range []string{"SELECT * FROM t", "DELETE FROM t", "START JOB DELETE FROM t"} {
+		if err := s.run(ctx, sql); err != nil {
+			t.Fatalf("run %q: %v", sql, err)
+		}
+	}
+	for _, begin := range []string{"BEGIN", "BEGIN READ ONLY", "BEGIN FOR TENANT acme 't1'", "BEGIN FOR TENANT public.acme 't1'", "BEGIN FOR TENANT \"acme\" 't1'"} {
+		if err := s.run(ctx, begin); err != nil {
+			t.Fatalf("run %q: %v", begin, err)
+		}
+		if got := s.prompt(false); got != "osmia(public.acme:t1)*> " {
+			t.Errorf("the prompt after %s = %q", begin, got)
+		}
+		if err := s.run(ctx, "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.run(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	err := s.run(ctx, "CROSS TENANT SELECT * FROM t")
+	if se, ok := errors.AsType[*statementError](err); !ok || !se.aborted || !s.aborted() {
+		t.Fatalf("a CROSS TENANT query in a transaction with --tenant = %v, want an aborted transaction", err)
+	}
+	if err := s.run(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Query(public.acme:t1):SELECT * FROM t",
+		"ExecuteTx(public.acme:t1):DELETE FROM t",
+		"StartJob(public.acme:t1):START JOB DELETE FROM t",
+		"Transaction:BEGIN FOR TENANT public.acme t1", "Transaction:ROLLBACK",
+		"Transaction:BEGIN READ ONLY FOR TENANT public.acme t1", "Transaction:ROLLBACK",
+		"Transaction:BEGIN FOR TENANT public.acme t1", "Transaction:ROLLBACK",
+		"Transaction:BEGIN FOR TENANT public.acme t1", "Transaction:ROLLBACK",
+		"Transaction:BEGIN FOR TENANT public.acme t1", "Transaction:ROLLBACK",
+		"Transaction:BEGIN FOR TENANT public.acme t1", "Transaction:ROLLBACK",
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Errorf("calls = %v, want %v", rec.calls, want)
+	}
+}
+
+// --tenant and OSMIA_TENANT take <type>:<id>. The first ':' ends the name of
+// the tenant type, which has the namespace public when it names none, so
+// the tenant ID can hold ':'. A value without ':', with an empty type or an
+// empty ID, or with a type that is not a name of one or two parts, fails
+// with the exit code 3 before osmia sends anything.
+func TestTenantFlagTakesATypeAndAnID(t *testing.T) {
+	for v, want := range map[string]*osmiav1.TenantKey{
+		"ws:t1":          {Type: "public.ws", Id: "t1"},
+		"billing.ws:a:b": {Type: "billing.ws", Id: "a:b"},
+		` "b" . "ws" :x`: {Type: "b.ws", Id: "x"},
+		"ws::":           {Type: "public.ws", Id: ":"},
+	} {
+		got, err := parseTenant(v)
+		if err != nil || got.GetType() != want.GetType() || got.GetId() != want.GetId() {
+			t.Errorf("parseTenant(%q) = %v, %v; want %v", v, got, err, want)
+		}
+	}
+
+	// The address has no server: a run that sent a request would fail with
+	// the exit code 1.
+	for _, v := range []string{"acme", ":acme", "tk:", ":", "a.b.c:x", "a b:x", "'a':x", "a.:x", ".a:x", "a;:x", "SELECT:x"} {
+		for _, viaEnv := range []bool{false, true} {
+			args := []string{"sql", "--addr", "127.0.0.1:1", "-c", "SELECT 1"}
+			env := func(string) (string, bool) { return "", false }
+			if viaEnv {
+				env = func(name string) (string, bool) { return v, name == "OSMIA_TENANT" }
+			} else {
+				args = append(args, "--tenant", v)
+			}
+			var stdout, stderr strings.Builder
+			code := Run(t.Context(), args, IO{Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr, LookupEnv: env})
+			if code.Code() != 3 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "--tenant") {
+				t.Errorf("--tenant %q (from the environment %t): exit code %d, stdout %q, stderr %q; want 3 and an error", v, viaEnv, code.Code(), stdout.String(), stderr.String())
+			}
+		}
 	}
 }

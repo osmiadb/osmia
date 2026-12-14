@@ -232,7 +232,7 @@ var (
 var (
 	OptionAddr     = Option{f: optionFields{name: "--addr", env: "OSMIA_ADDR", scope: OptionScopeRemote, kind: OptionKindAddress, def: "127.0.0.1:7600", hasDef: true, defText: "", description: "The address of the server to connect to"}}
 	OptionToken    = Option{f: optionFields{name: "--token", env: "OSMIA_TOKEN", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The authentication token (a token that the DB issued, or a JWT)"}}
-	OptionTenant   = Option{f: optionFields{name: "--tenant", env: "OSMIA_TENANT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The tenant ID for the operation"}}
+	OptionTenant   = Option{f: optionFields{name: "--tenant", env: "OSMIA_TENANT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The tenant (<type>:<id>) for the operation"}}
 	OptionTag      = Option{f: optionFields{name: "--tag", env: "OSMIA_TAG", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The `tag` to attach to the requests"}}
 	OptionTlsCa    = Option{f: optionFields{name: "--tls-ca", env: "OSMIA_TLS_CA", scope: OptionScopeRemote, kind: OptionKindPath, def: "", hasDef: false, defText: "", description: "The CA certificate that verifies the certificate of the server"}}
 	OptionInsecure = Option{f: optionFields{name: "--insecure", env: "OSMIA_INSECURE", scope: OptionScopeRemote, kind: OptionKindBool, def: "false", hasDef: true, defText: "", description: "Connect without TLS to an address other than `localhost`"}}

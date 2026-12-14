@@ -47,6 +47,10 @@ type Aggregate struct {
 	// Arg is the argument of the call, which reads the row of FROM, or nil
 	// for count(*).
 	Arg *Expr
+	// Filter is the condition of FILTER (WHERE ...), which reads the row of
+	// FROM, or nil for a call without FILTER. A row for which it is not TRUE
+	// neither evaluates Arg nor feeds the state.
+	Filter *Expr
 	// Distinct is true when the call takes each value of its argument once,
 	// as count(DISTINCT x) does.
 	Distinct bool
@@ -122,8 +126,9 @@ func (s *State) Result() (types.Value, error) {
 //
 // A call in a scope of no grouped query fails with INVALID_REQUEST: in
 // WHERE, in ON, in GROUP BY, in the argument of another aggregate, and in a
-// statement that is no query. So does a call whose argument reads the rows of
-// the queries that enclose its query, and no row of its query.
+// statement that is no query. So does a call whose argument and FILTER read
+// the rows of the queries that enclose its query, and no row of its query.
+// FILTER takes a condition, as WHERE does, and calls no aggregate function.
 func (b *binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope) (*Expr, error) {
 	name := form.Function().Name()
 	g := sc.group
@@ -141,12 +146,20 @@ func (b *binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope
 	}
 	a := &Aggregate{Distinct: e.Distinct, start: start, Optional: b.optional}
 	_, a.keeps = start().(valueKeeper)
+	var deps Deps
 	if len(c.args) > 0 {
 		a.Arg = c.args[0]
-		if d := a.Arg.Deps; d.Items == 0 && d.Outer {
-			//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument of the aggregate function %s at the offset %d reads columns of a query that encloses its query, and no column of its query; the call aggregates the rows of its query, so write it in the query of the columns", name, e.Pos()))
+		deps = a.Arg.Deps
+	}
+	if e.Filter != nil {
+		if a.Filter, err = b.condition(e.Filter, g.rows, "FILTER"); err != nil {
+			return nil, err
 		}
+		deps = deps.and(a.Filter.Deps)
+	}
+	if deps.Items == 0 && deps.Outer {
+		//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument or FILTER of the aggregate function %s at the offset %d reads columns of a query that encloses its query, and no column of its query; the call aggregates the rows of its query, so write it in the query of the columns", name, e.Pos()))
 	}
 	typ := c.typ
 	switch form.Empty() {

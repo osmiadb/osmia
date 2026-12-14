@@ -32,6 +32,8 @@ type Grouping struct {
 	// Having is the condition of HAVING, which reads the row of a group, or
 	// nil.
 	Having *Expr
+	// Fill is FILL of GROUP BY, or nil.
+	Fill *Fill
 }
 
 // Grouped reports whether the query makes groups of its rows: it has GROUP
@@ -48,36 +50,59 @@ type grouping struct {
 	// rows is the scope of the row of FROM, in which the keys and the
 	// arguments of the aggregates read.
 	rows *scope
-	// keys holds the expressions of GROUP BY, as the statement writes them.
+	// keys holds the expressions of GROUP BY, as the statement writes them,
+	// with the expression of the item of the SELECT in place of its name.
 	keys []syntax.Expr
+	// aliases holds the name of the item of the SELECT that each key of
+	// GROUP BY is, or "" for a key that the statement writes as an
+	// expression.
+	aliases []string
 }
 
-// bindGroup binds GROUP BY and HAVING of s, after FROM and WHERE, and
-// before the items of the SELECT. sc is the scope of the query, and out the
-// query so far. It returns the scope of the clauses after it: the items of
-// the SELECT, and ORDER BY. A query with GROUP BY, with HAVING, or with an
-// item that calls an aggregate function is grouped: the scope of those
+// bindGroup binds GROUP BY, FILL, and HAVING of s, after FROM and WHERE,
+// and before the items of the SELECT. sc is the scope of the query, and out
+// the query so far. It returns the scope of the clauses after it: the items
+// of the SELECT, and ORDER BY. A query with GROUP BY, with HAVING, or with
+// an item that calls an aggregate function is grouped: the scope of those
 // clauses reads the row of a group.
+//
+// A key of GROUP BY that is a name alone, which names no column of FROM or
+// of the queries that enclose it, is the item of the SELECT with that name
+// after AS: the key is the expression of the item, and the name reads the
+// key in the clauses after GROUP BY. Two items with the name fail with
+// INVALID_REQUEST.
 func (b *binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
-	if s.Fill != nil {
-		return nil, notBuilt("this server does not build GROUP BY ... FILL")
-	}
 	aggregates := slices.ContainsFunc(s.Items, func(item *syntax.SelectItem) bool {
 		return item.Expr != nil && callsAggregate(item.Expr)
 	})
 	if len(s.GroupBy) == 0 && s.Having == nil && !aggregates {
 		return sc, nil
 	}
-	g := &grouping{query: out, rows: sc, keys: s.GroupBy}
-	for _, e := range s.GroupBy {
+	g := &grouping{query: out, rows: sc, keys: slices.Clone(s.GroupBy), aliases: make([]string, len(s.GroupBy))}
+	for i, e := range s.GroupBy {
 		if l, ok := e.(*syntax.Literal); ok && l.Kind == syntax.LiteralInt {
 			return nil, notBuilt("this server does not group by the position of an item of the SELECT")
 		}
-		x, err := b.compile(e, sc)
+		if ref, ok := e.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 && !sc.names(ref.Parts[0].Name) {
+			item, err := aliasedItem(s.Items, ref.Parts[0])
+			if err != nil {
+				return nil, err
+			}
+			if item != nil {
+				g.keys[i], g.aliases[i] = item.Expr, ref.Parts[0].Name
+			}
+		}
+		x, err := b.compile(g.keys[i], sc)
 		if err != nil {
 			return nil, err
 		}
 		out.Keys = append(out.Keys, x)
+	}
+	if s.Fill != nil {
+		var err error
+		if out.Fill, err = b.bindFill(s.Fill, g, sc); err != nil {
+			return nil, err
+		}
 	}
 	grouped := *sc
 	grouped.group = g
@@ -90,18 +115,52 @@ func (b *binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, err
 	return &grouped, nil
 }
 
+// names reports whether the name alone names a column or a LINK of the
+// level of s, or of a level that encloses it.
+func (s *scope) names(name string) bool {
+	for ; s != nil; s = s.parent {
+		if len(s.members[name]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// aliasedItem returns the item of items whose name after AS is the name
+// of id, or nil when no item has it. Two items with it fail with
+// INVALID_REQUEST.
+func aliasedItem(items []*syntax.SelectItem, id *syntax.Ident) (*syntax.SelectItem, error) {
+	var found *syntax.SelectItem
+	for _, item := range items {
+		if item.Alias == nil || item.Alias.Name != id.Name {
+			continue
+		}
+		if found != nil {
+			//msgcheck:allow the name is a name in the text of the statement, which the rule allows, and the offset is a number
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the key %s of GROUP BY at the offset %d is the name of two items of the SELECT; give them different names", id.Name, id.At))
+		}
+		found = item
+	}
+	return found, nil
+}
+
 // key returns the expression that reads the key of GROUP BY that is the
 // expression e, as the statement writes it, from the row of a group. It
-// returns nil when g is nil, or no key is e. A key that is a column alone
-// is no expression here: column finds it, by the column that its name
+// returns nil when g is nil, or no key is e. The name of an item of the
+// SELECT that is a key reads the key. A key that is a column alone is no
+// expression here: column finds it, by the column that its name
 // reads.
 func (g *grouping) key(e syntax.Expr) *Expr {
 	if g == nil {
 		return nil
 	}
 	for i, k := range g.keys {
-		if key := g.query.Keys[i]; key.Slot < 0 && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
+		key := g.query.Keys[i]
+		if key.Slot < 0 && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
 			return column(i, 0, key.name, key.typ)
+		}
+		if ref, ok := e.(*syntax.ColumnRef); ok && g.aliases[i] != "" && len(ref.Parts) == 1 && ref.Parts[0].Name == g.aliases[i] {
+			return column(i, 0, g.aliases[i], key.typ)
 		}
 	}
 	return nil
@@ -186,8 +245,8 @@ func callsAggregate(e syntax.Expr) bool {
 // sameSyntax reports whether a and b are the same part of the syntax of a
 // statement at two places: the same nodes, with the same operators, names,
 // and literals, at any offsets and levels of nesting. A name in quotes is
-// the name without them, and the name of a function does not depend on
-// case.
+// the name without them, the name of a function does not depend on case,
+// and two occurrences of a parameter are the same parameter.
 func sameSyntax(a, b reflect.Value) bool {
 	if a.Kind() != b.Kind() {
 		return false
@@ -206,6 +265,9 @@ func sameSyntax(a, b reflect.Value) bool {
 		case *syntax.Ident:
 			// A name in quotes is the same name.
 			return na.Name == b.Interface().(*syntax.Ident).Name
+		case *syntax.Param:
+			// Each occurrence of a parameter has its own index.
+			return na.Name == b.Interface().(*syntax.Param).Name
 		case *syntax.Call:
 			nb := b.Interface().(*syntax.Call)
 			return lowerASCII(na.Name.Name) == lowerASCII(nb.Name.Name) && na.Star == nb.Star && na.Distinct == nb.Distinct &&

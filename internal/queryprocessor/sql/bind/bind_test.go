@@ -377,8 +377,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"ALTER STREAM s RENAME TO s2",
 		"EMIT INTO s (id) VALUES (1)",
 		"EMIT INTO s",
-		"SELECT count(*) FILTER (WHERE id > 0) FROM t",
-		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day'",
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT FORCE",
 		"ACK ON w 'r'",

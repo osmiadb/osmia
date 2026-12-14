@@ -762,8 +762,8 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	if n.o.Metrics != nil {
 		n.o.Metrics.ObserveSnapshots(n.oldestSnapshotAge)
 		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
-		n.o.Metrics.ObserveStreams(n.streamMetrics)
-		n.o.Metrics.ObserveConsumers(n.consumerMetrics)
+		n.o.Metrics.ObserveBuffers(n.bufferMetrics)
+		n.o.Metrics.ObserveDeliveries(n.deliveryMetrics)
 	}
 	n.leader = metaProc
 	r := metaProc.Removal(func() { n.removal.Wake() })

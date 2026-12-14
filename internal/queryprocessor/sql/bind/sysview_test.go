@@ -10,9 +10,9 @@ import (
 )
 
 // A Query reads a view of the namespace system only in the modes of the
-// view: a view of the catalog or of totals without a tenant alone, a view
-// of the tenants with a tenant or with CROSS TENANT, and system.inflight in
-// each mode. Each other mode fails with INVALID_REQUEST.
+// view: a view of the catalog or of totals without a tenant alone, and a
+// view of the tenants with a tenant or with CROSS TENANT. Each other mode
+// fails with INVALID_REQUEST.
 func TestAQueryReadsASystemViewInItsModes(t *testing.T) {
 	cat := modeTables(t)
 	tn, err := tenant.Parse(typestest.TenantTypeID, "a", "the tenant ID")
@@ -38,15 +38,17 @@ func TestAQueryReadsASystemViewInItsModes(t *testing.T) {
 		"links":            {none: true},
 		"constraints":      {none: true},
 		"streams":          {none: true},
+		"queues":           {none: true},
 		"consumers":        {none: true},
 		"server":           {none: true},
 		"table_stats":      {none: true},
 		"stream_stats":     {none: true},
+		"queue_stats":      {none: true},
 		"consumer_stats":   {none: true},
 		"table_tenants":    {tenant: true, cross: true},
 		"stream_tenants":   {tenant: true, cross: true},
+		"queue_tenants":    {tenant: true, cross: true},
 		"consumer_tenants": {tenant: true, cross: true},
-		"inflight":         {tenant: true, none: true, cross: true},
 	} {
 		sql := "SELECT * FROM system." + view
 		for _, c := range []struct {
@@ -84,7 +86,7 @@ func TestATransactionReadsNoSystemView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, view := range []string{"schemas", "tables", "table_stats", "table_tenants", "consumer_tenants", "inflight", "server"} {
+	for _, view := range []string{"schemas", "tables", "table_stats", "table_tenants", "consumer_tenants", "queue_tenants", "server"} {
 		for _, sql := range []string{
 			"SELECT * FROM system." + view,
 			"SELECT 1 WHERE 1 IN (SELECT 1 FROM system." + view + ")",

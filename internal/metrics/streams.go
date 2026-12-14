@@ -1,79 +1,73 @@
 package metrics
 
-import (
-	"fmt"
-	"time"
+import "fmt"
+
+// The values of the label object_type of the metrics of the Streams, the
+// Queues, and the Consumers.
+const (
+	ObjectStream   = "STREAM"
+	ObjectQueue    = "QUEUE"
+	ObjectConsumer = "CONSUMER"
 )
 
-// Stream is the numbers of the metrics osmia_stream_* of one Stream, summed
-// over the shards that the node leads.
-type Stream struct {
-	SchemaName, StreamName string
-	// Events is the number of the events that the Stream keeps, and
-	// SizeBytes their size.
+// Buffer is the numbers of the metrics osmia_buffer_* and
+// osmia_emitted_events_total of one Stream or Queue, summed over the shards
+// that the node leads.
+type Buffer struct {
+	// ObjectType is ObjectStream or ObjectQueue.
+	ObjectType, SchemaName, ObjectName string
+	// Events is the number of the events that the Stream or the Queue
+	// keeps, and SizeBytes their size.
 	Events, SizeBytes uint64
 	// MaxSizeBytes is the setting max_size, when HasMaxSize is true.
 	HasMaxSize   bool
 	MaxSizeBytes uint64
-	// UnmatchedEvents is the number of the events that match no Consumer,
-	// and OldestUnmatchedAge the age of the oldest of them, when
-	// HasOldestUnmatched is true.
-	UnmatchedEvents    uint64
-	HasOldestUnmatched bool
-	OldestUnmatchedAge time.Duration
-	// EmittedEvents is the number of the events that commits made final
-	// since the node began to lead.
+	// EmittedEvents is the number of the events that commits added since
+	// the node began to lead.
 	EmittedEvents uint64
 }
 
-// ObserveStreams makes the metrics osmia_stream_events,
-// osmia_stream_size_bytes, osmia_stream_max_size_bytes,
-// osmia_stream_unmatched_events, osmia_stream_oldest_unmatched_age_seconds,
-// and osmia_stream_emitted_events_total return the numbers that read
-// returns, at each scrape: one series for each Stream. A Stream with no
-// max_size has no series of osmia_stream_max_size_bytes, and a Stream with
-// no unmatched event has no series of
-// osmia_stream_oldest_unmatched_age_seconds. Before the server sets it, the
-// metrics have no series. When read fails, /metrics answers 500.
-func (r *Registry) ObserveStreams(read func() ([]Stream, error)) { r.streams.Store(&read) }
+// ObserveBuffers makes the metrics osmia_buffer_events,
+// osmia_buffer_size_bytes, osmia_buffer_max_size_bytes, and
+// osmia_emitted_events_total return the numbers that read returns, at each
+// scrape: one series for each Stream and each Queue. One with no max_size
+// has no series of osmia_buffer_max_size_bytes. Before the server sets it,
+// the metrics have no series. When read fails, /metrics answers 500.
+func (r *Registry) ObserveBuffers(read func() ([]Buffer, error)) { r.buffers.Store(&read) }
 
-// eachStream calls fn with the numbers of each Stream.
-func (r *Registry) eachStream(fn func(s Stream)) error {
-	read := r.streams.Load()
+// eachBuffer calls fn with the numbers of each Stream and each Queue.
+func (r *Registry) eachBuffer(fn func(b Buffer)) error {
+	read := r.buffers.Load()
 	if read == nil {
 		return nil
 	}
-	streams, err := (*read)()
+	buffers, err := (*read)()
 	if err != nil {
 		return err
 	}
-	for _, s := range streams {
-		fn(s)
+	for _, b := range buffers {
+		fn(b)
 	}
 	return nil
 }
 
-func (r *Registry) registerStreams() error {
+func (r *Registry) registerBuffers() error {
 	gauges := []struct {
 		name     string
-		register func(f func(add func(schemaName, streamName string, n float64)) error) error
-		value    func(s Stream) (float64, bool)
+		register func(f func(add func(objectType, schemaName, objectName string, n float64)) error) error
+		value    func(b Buffer) (float64, bool)
 	}{
-		{"osmia_stream_events", r.reg.RegisterOsmiaStreamEventsFunc, func(s Stream) (float64, bool) { return float64(s.Events), true }},
-		{"osmia_stream_size_bytes", r.reg.RegisterOsmiaStreamSizeBytesFunc, func(s Stream) (float64, bool) { return float64(s.SizeBytes), true }},
-		{"osmia_stream_max_size_bytes", r.reg.RegisterOsmiaStreamMaxSizeBytesFunc, func(s Stream) (float64, bool) { return float64(s.MaxSizeBytes), s.HasMaxSize }},
-		{"osmia_stream_unmatched_events", r.reg.RegisterOsmiaStreamUnmatchedEventsFunc, func(s Stream) (float64, bool) { return float64(s.UnmatchedEvents), true }},
-		{"osmia_stream_oldest_unmatched_age_seconds", r.reg.RegisterOsmiaStreamOldestUnmatchedAgeSecondsFunc, func(s Stream) (float64, bool) {
-			return s.OldestUnmatchedAge.Seconds(), s.HasOldestUnmatched
-		}},
-		{"osmia_stream_emitted_events_total", r.reg.RegisterOsmiaStreamEmittedEventsTotalFunc, func(s Stream) (float64, bool) { return float64(s.EmittedEvents), true }},
+		{"osmia_buffer_events", r.reg.RegisterOsmiaBufferEventsFunc, func(b Buffer) (float64, bool) { return float64(b.Events), true }},
+		{"osmia_buffer_size_bytes", r.reg.RegisterOsmiaBufferSizeBytesFunc, func(b Buffer) (float64, bool) { return float64(b.SizeBytes), true }},
+		{"osmia_buffer_max_size_bytes", r.reg.RegisterOsmiaBufferMaxSizeBytesFunc, func(b Buffer) (float64, bool) { return float64(b.MaxSizeBytes), b.HasMaxSize }},
+		{"osmia_emitted_events_total", r.reg.RegisterOsmiaEmittedEventsTotalFunc, func(b Buffer) (float64, bool) { return float64(b.EmittedEvents), true }},
 	}
 	for _, g := range gauges {
 		value := g.value
-		err := g.register(func(add func(schemaName, streamName string, n float64)) error {
-			return r.eachStream(func(s Stream) {
-				if n, ok := value(s); ok {
-					add(s.SchemaName, s.StreamName, n)
+		err := g.register(func(add func(objectType, schemaName, objectName string, n float64)) error {
+			return r.eachBuffer(func(b Buffer) {
+				if n, ok := value(b); ok {
+					add(b.ObjectType, b.SchemaName, b.ObjectName, n)
 				}
 			})
 		})

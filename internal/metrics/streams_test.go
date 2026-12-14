@@ -7,54 +7,47 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
-// TestTheMetricsOfTheStreamsReadTheStreams reads the metrics of the Streams.
-// Before the server observes the Streams, they have no series. After it,
-// each Stream has a series of each metric, except a Stream with no max_size,
-// which has no series of osmia_stream_max_size_bytes, and a Stream with no
-// unmatched event, which has no series of
-// osmia_stream_oldest_unmatched_age_seconds. When the Streams cannot give
-// their numbers, /metrics answers 500.
-func TestTheMetricsOfTheStreamsReadTheStreams(t *testing.T) {
+// TestTheMetricsOfTheBuffersReadTheStreamsAndTheQueues reads the metrics of
+// the Streams and the Queues. Before the server observes them, they have no
+// series. After it, each Stream and each Queue has a series of each metric
+// with its object_type, except one with no max_size, which has no series of
+// osmia_buffer_max_size_bytes. When they cannot give their numbers,
+// /metrics answers 500.
+func TestTheMetricsOfTheBuffersReadTheStreamsAndTheQueues(t *testing.T) {
 	r, err := NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
 		t.Fatalf("NewRegistry: %v", err)
 	}
-	series := func(name, stream string) string {
-		return fmt.Sprintf(`%s{schema_name="public",stream_name=%q}`, name, stream)
+	series := func(name, objectType, object string) string {
+		return fmt.Sprintf(`%s{object_name=%q,object_type=%q,schema_name="public"}`, name, object, objectType)
 	}
-	if got := scrapeLine(t, r, series("osmia_stream_events", "a")); got != "" {
+	if got := scrapeLine(t, r, series("osmia_buffer_events", ObjectStream, "a")); got != "" {
 		t.Errorf("before the Streams, /metrics has %q, want no series", got)
 	}
-	streams := []Stream{
-		{SchemaName: "public", StreamName: "a", Events: 3, SizeBytes: 30, HasMaxSize: true, MaxSizeBytes: 100, EmittedEvents: 5},
-		{SchemaName: "public", StreamName: "q", Events: 2, SizeBytes: 20, UnmatchedEvents: 2, HasOldestUnmatched: true, OldestUnmatchedAge: 7 * time.Second, EmittedEvents: 2},
+	buffers := []Buffer{
+		{ObjectType: ObjectStream, SchemaName: "public", ObjectName: "a", Events: 3, SizeBytes: 30, HasMaxSize: true, MaxSizeBytes: 100, EmittedEvents: 5},
+		{ObjectType: ObjectQueue, SchemaName: "public", ObjectName: "q", Events: 2, SizeBytes: 20, EmittedEvents: 2},
 	}
 	var readErr error
-	r.ObserveStreams(func() ([]Stream, error) { return streams, readErr })
+	r.ObserveBuffers(func() ([]Buffer, error) { return buffers, readErr })
 	for _, want := range []string{
-		series("osmia_stream_events", "a") + " 3",
-		series("osmia_stream_events", "q") + " 2",
-		series("osmia_stream_size_bytes", "a") + " 30",
-		series("osmia_stream_size_bytes", "q") + " 20",
-		series("osmia_stream_max_size_bytes", "a") + " 100",
-		series("osmia_stream_unmatched_events", "a") + " 0",
-		series("osmia_stream_unmatched_events", "q") + " 2",
-		series("osmia_stream_oldest_unmatched_age_seconds", "q") + " 7",
-		series("osmia_stream_emitted_events_total", "a") + " 5",
-		series("osmia_stream_emitted_events_total", "q") + " 2",
+		series("osmia_buffer_events", ObjectStream, "a") + " 3",
+		series("osmia_buffer_events", ObjectQueue, "q") + " 2",
+		series("osmia_buffer_size_bytes", ObjectStream, "a") + " 30",
+		series("osmia_buffer_size_bytes", ObjectQueue, "q") + " 20",
+		series("osmia_buffer_max_size_bytes", ObjectStream, "a") + " 100",
+		series("osmia_emitted_events_total", ObjectStream, "a") + " 5",
+		series("osmia_emitted_events_total", ObjectQueue, "q") + " 2",
 	} {
 		name := want[:strings.LastIndex(want, " ")]
 		if got := scrapeLine(t, r, name); got != want {
 			t.Errorf("/metrics has %q, want %q", got, want)
 		}
 	}
-	for _, absent := range []string{series("osmia_stream_max_size_bytes", "q"), series("osmia_stream_oldest_unmatched_age_seconds", "a")} {
-		if got := scrapeLine(t, r, absent); got != "" {
-			t.Errorf("/metrics has %q, want no series", got)
-		}
+	if got := scrapeLine(t, r, series("osmia_buffer_max_size_bytes", ObjectQueue, "q")); got != "" {
+		t.Errorf("/metrics has %q, want no series", got)
 	}
 	readErr = errors.New("a view of a shard failed")
 	rec := httptest.NewRecorder()

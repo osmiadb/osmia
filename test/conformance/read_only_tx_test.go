@@ -197,7 +197,7 @@ func TestATransactionCannotReadASystemView(t *testing.T) {
 			for _, sql := range []string{
 				"SELECT count(*) FROM system.tables",
 				"SELECT count(*) FROM system.table_stats",
-				"SELECT count(*) FROM system.inflight",
+				"SELECT count(*) FROM system.queue_stats",
 				"SELECT id FROM t WHERE id IN (SELECT 1 FROM system.tables)",
 				"WITH v AS (SELECT table_name FROM system.tables) SELECT count(*) FROM v",
 				"EXPLAIN SELECT count(*) FROM system.tables",

@@ -89,8 +89,8 @@
 //     take deliveries get them in turn (EV-8); a DLQ holds at most its
 //     dead_letter_max_size (EV-9); and PURGE TENANT deletes the state of the
 //     Consumers for its tenant, with writes that do not grow with its
-//     events (TN-2). A read of dead_letters() or of system.inflight after the
-//     load returns what the entries hold (TX-2).
+//     events (TN-2). A read of dead_letters() after the load returns what
+//     the entries hold (TX-2).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the

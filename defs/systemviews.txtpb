@@ -117,7 +117,7 @@ views {
   name: "columns"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "column_name" type: "STRING" description: "The name of the column" }
   columns { name: "ordinal_position" type: "UINT64" description: "The position of the column (counted from 1)" }
@@ -141,8 +141,8 @@ views {
   name: "links"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
-  columns { name: "object_name" type: "STRING" description: "The name of the object that declares the link" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
+  columns { name: "object_name" type: "STRING" description: "The name of the table, the Stream, or the Queue that declares the link" }
   columns { name: "link_name" type: "STRING" description: "The name of the link" }
   columns { name: "column_names" type: "Array" element: "STRING" description: "The constituent columns of the link, in order" }
   columns { name: "target_schema" type: "STRING" description: "The namespace of the target table" }
@@ -153,11 +153,11 @@ views {
   name: "constraints"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "constraint_name" type: "STRING" description: "The name of the constraint" }
   columns { name: "constraint_type" type: "STRING" description: "`'PRIMARY_KEY'`, `'UNIQUE'`, or `'CHECK'`" }
-  columns { name: "column_names" type: "Array" element: "STRING" description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`" }
+  columns { name: "column_names" type: "Array" element: "STRING" description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`, the one kind of constraint of a Stream and a Queue" }
   columns { name: "check_expr" type: "STRING" nullable: true description: "The condition of `'CHECK'`. `NULL` for `'PRIMARY_KEY'` and `'UNIQUE'`" }
   columns { name: "key_encoding_version" type: "UINT64" nullable: true description: "The version of the encoding of the keys. For a primary key, the version of the rows of the table. For a unique constraint, the version of its entries. `NULL` for a `CHECK` constraint" }
 }
@@ -166,7 +166,9 @@ views {
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
-  columns { name: "retention" type: "STRING" description: "`'LIMITS'` or `'WORKQUEUE'`" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the `TENANT KEY` column, as `<schema>.<type>`. `NULL` without `TENANT KEY`" }
+  columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the `TENANT KEY` column. `NULL` without `TENANT KEY`" }
   columns { name: "max_age" type: "INTERVAL" nullable: true description: "The setting `max_age`. `NULL` when there is no limit" }
   columns { name: "max_size_bytes" type: "UINT64" nullable: true description: "The setting `max_size`, in bytes. `NULL` when there is no limit" }
   columns { name: "max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
@@ -183,11 +185,10 @@ views {
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
-  columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
+  columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds, visible and scheduled" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100). `NULL` when there is no limit" }
-  columns { name: "unmatched_count" type: "UINT64" description: "The number of the visible events of a `'WORKQUEUE'` Stream that match the filter of no Consumer" }
-  columns { name: "oldest_unmatched_age" type: "INTERVAL" nullable: true description: "The age of the oldest of those events. `NULL` when there is none" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
   columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
 }
@@ -198,13 +199,76 @@ views {
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
   columns { name: "tenant" type: "STRING" description: "The tenant ID" }
-  columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds" }
-  columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant`. `NULL` when there is no limit" }
-  columns { name: "unmatched_count" type: "UINT64" description: "The number of the visible events of a `'WORKQUEUE'` Stream that match no filter" }
-  columns { name: "oldest_unmatched_age" type: "INTERVAL" nullable: true description: "The age of the oldest of those events" }
+  columns { name: "event_count" type: "UINT64" description: "The number of the events of the tenant that it holds, visible and scheduled" }
+  columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds of the tenant, in bytes" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant` (0 to 100). `NULL` when there is no limit" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
   columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
+}
+views {
+  name: "queues"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "queue_name" type: "STRING" description: "The name of the Queue" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of the `TENANT KEY` column, as `<schema>.<type>`. `NULL` without `TENANT KEY`" }
+  columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the `TENANT KEY` column. `NULL` without `TENANT KEY`" }
+  columns { name: "max_size_bytes" type: "UINT64" nullable: true description: "The setting `max_size`, in bytes. `NULL` when there is no limit" }
+  columns { name: "max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
+  columns { name: "max_inflight_per_tenant" type: "UINT64" nullable: true description: "The setting `max_inflight_per_tenant`. `NULL` for a Queue without `TENANT KEY`" }
+  columns { name: "max_inflight" type: "UINT64" nullable: true description: "The setting `max_inflight`. `NULL` for a Queue with `TENANT KEY`" }
+  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" }
+  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" }
+  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" }
+  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" }
+  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
+  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
+  columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
+}
+views {
+  name: "queue_stats"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "queue_name" type: "STRING" description: "The name of the Queue" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` with `TENANT KEY`, and `'GLOBAL'` without it" }
+  columns { name: "state" type: "STRING" description: "`'ACTIVE'` (delivering) or `'PAUSED'` (paused)" }
+  columns { name: "paused_at" type: "TIMESTAMP" nullable: true description: "The time at which it was paused. `NULL` when it is not paused" }
+  columns { name: "worker_count" type: "UINT64" description: "The number of the connected `Consume` streams" }
+  columns { name: "pending_count" type: "UINT64" description: "The number of the events that wait for a delivery" }
+  columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process: `delivering_count + retry_waiting_count + deferred_count`" }
+  columns { name: "delivering_count" type: "UINT64" description: "The number of the events in delivery (`'INFLIGHT'`)" }
+  columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the events that wait for a redelivery (`'RETRY_WAITING'`)" }
+  columns { name: "deferred_count" type: "UINT64" description: "The number of the events that a `DEFER` made wait (`'DEFERRED'`)" }
+  columns { name: "size_bytes" type: "UINT64" description: "The size of the events that it holds, in bytes" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100), on the shard that is closest to the limit. `NULL` when there is no limit" }
+  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest event that waits for a delivery has waited. `NULL` when no event waits" }
+  columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
+  columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
+  columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
+  columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
+  columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+}
+views {
+  name: "queue_tenants"
+  access: "tenant"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "queue_name" type: "STRING" description: "The name of the Queue" }
+  columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
+  columns { name: "tenant" type: "STRING" description: "The tenant ID" }
+  columns { name: "pending_count" type: "UINT64" description: "The number of the events of the tenant that wait for a delivery" }
+  columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process: `delivering_count + retry_waiting_count + deferred_count`" }
+  columns { name: "delivering_count" type: "UINT64" description: "The number of the events in delivery (`'INFLIGHT'`)" }
+  columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the events that wait for a redelivery (`'RETRY_WAITING'`)" }
+  columns { name: "deferred_count" type: "UINT64" description: "The number of the events that a `DEFER` made wait (`'DEFERRED'`)" }
+  columns { name: "size_bytes" type: "UINT64" description: "The size of the events of the tenant that it holds, in bytes" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant` (0 to 100). `NULL` when there is no limit" }
+  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest event that waits for a delivery has waited. `NULL` when no event waits" }
+  columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
+  columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
+  columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
+  columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
+  columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
 }
 views {
   name: "consumers"
@@ -213,10 +277,11 @@ views {
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
   columns { name: "stream_schema" type: "STRING" description: "The namespace of the Stream that it reads" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream that it reads" }
-  columns { name: "filter" type: "STRING" description: "The setting `filter`" }
-  columns { name: "max_inflight_per_tenant" type: "UINT64" description: "The setting `max_inflight_per_tenant`" }
+  columns { name: "max_inflight_per_tenant" type: "UINT64" nullable: true description: "The setting `max_inflight_per_tenant`. `NULL` for a Consumer of a Stream without `TENANT KEY`" }
+  columns { name: "max_inflight" type: "UINT64" nullable: true description: "The setting `max_inflight`. `NULL` for a Consumer of a Stream with `TENANT KEY`" }
   columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" }
   columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" }
+  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" }
   columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" }
   columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
@@ -232,10 +297,13 @@ views {
   columns { name: "state" type: "STRING" description: "`'ACTIVE'` (delivering) or `'PAUSED'` (paused)" }
   columns { name: "paused_at" type: "TIMESTAMP" nullable: true description: "The time at which it was paused. `NULL` when it is not paused" }
   columns { name: "worker_count" type: "UINT64" description: "The number of the connected `Consume` streams" }
-  columns { name: "lag_count" type: "UINT64" description: "The number of the pending events" }
-  columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process" }
-  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest pending event has waited. `NULL` when no event is pending" }
-  columns { name: "blocked_ordering_keys" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
+  columns { name: "pending_count" type: "UINT64" description: "The number of the events that wait for a delivery" }
+  columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process: `delivering_count + retry_waiting_count + deferred_count`" }
+  columns { name: "delivering_count" type: "UINT64" description: "The number of the events in delivery (`'INFLIGHT'`)" }
+  columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the events that wait for a redelivery (`'RETRY_WAITING'`)" }
+  columns { name: "deferred_count" type: "UINT64" description: "The number of the events that a `DEFER` made wait (`'DEFERRED'`)" }
+  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest event that waits for a delivery has waited. `NULL` when no event waits" }
+  columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "dropped_unconsumed_count" type: "UINT64" description: "The total number of the events that `max_age` or `DROP_OLDEST` removed before they were consumed" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
@@ -248,26 +316,15 @@ views {
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
   columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
   columns { name: "tenant" type: "STRING" description: "The tenant ID" }
-  columns { name: "lag_count" type: "UINT64" description: "The number of the pending events" }
-  columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process" }
-  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest pending event has waited" }
-  columns { name: "blocked_ordering_keys" type: "UINT64" description: "The number of the ordering keys that are stopped until an event is settled" }
+  columns { name: "pending_count" type: "UINT64" description: "The number of the events of the tenant that wait for a delivery" }
+  columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process: `delivering_count + retry_waiting_count + deferred_count`" }
+  columns { name: "delivering_count" type: "UINT64" description: "The number of the events in delivery (`'INFLIGHT'`)" }
+  columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the events that wait for a redelivery (`'RETRY_WAITING'`)" }
+  columns { name: "deferred_count" type: "UINT64" description: "The number of the events that a `DEFER` made wait (`'DEFERRED'`)" }
+  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest event that waits for a delivery has waited. `NULL` when no event waits" }
+  columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
-}
-views {
-  name: "inflight"
-  access: "tenant"
-  columns { name: "schema_name" type: "STRING" description: "The namespace of the Consumer" }
-  columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
-  columns { name: "event_id" type: "UUID" description: "The ID of the event" }
-  columns { name: "seq" type: "UINT64" description: "The `seq` in the Stream" }
-  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID. `NULL` for an event with no tenant" }
-  columns { name: "ordering_key" type: "STRING" nullable: true description: "The ordering key" }
-  columns { name: "deliver_count" type: "UINT64" description: "The number of the deliveries so far" }
-  columns { name: "delivered_at" type: "TIMESTAMP" description: "The time of the last delivery" }
-  columns { name: "ack_deadline_at" type: "TIMESTAMP" description: "The deadline of the processing. While the event waits for redelivery, the time at which it is redelivered" }
-  columns { name: "state" type: "STRING" description: "`'INFLIGHT'` (delivered) or `'RETRY_WAITING'` (waiting for redelivery)" }
 }
 views {
   name: "jobs"
@@ -360,7 +417,7 @@ views {
 }
 statements {
   name: "EXPLAIN"
-  columns { name: "object_type" type: "STRING" description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, or `'CONSUMER'`" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, `'QUEUE'`, `'CONSUMER'`, or `'SCHEDULE'`" }
   columns { name: "schema_name" type: "STRING" description: "The namespace of the object" }
   columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "key_type" type: "STRING" nullable: true description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream, and `'DEAD_LETTERED_AT'` for the DLQ of a Consumer" }
@@ -406,3 +463,14 @@ retired: "consumers.dead_letter_size_bytes"
 retired: "consumers.dead_letter_dropped_count"
 retired: "consumers.state"
 retired: "consumers.paused_at"
+retired: "streams.retention"
+retired: "stream_stats.unmatched_count"
+retired: "stream_stats.oldest_unmatched_age"
+retired: "stream_tenants.unmatched_count"
+retired: "stream_tenants.oldest_unmatched_age"
+retired: "consumers.filter"
+retired: "consumer_stats.lag_count"
+retired: "consumer_stats.blocked_ordering_keys"
+retired: "consumer_tenants.lag_count"
+retired: "consumer_tenants.blocked_ordering_keys"
+retired: "inflight"

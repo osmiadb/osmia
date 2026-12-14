@@ -48,12 +48,14 @@ type Registry struct {
 	// osmia_shard_split_in_progress, osmia_catalog_version, and
 	// osmia_catalog_sync_lag_versions.
 	shards atomic.Pointer[func() Shards]
-	// streams gives the values of the metrics osmia_stream_*. It is nil
-	// until the server sets it, and the metrics have no series then.
-	streams atomic.Pointer[func() ([]Stream, error)]
-	// consumers gives the values of the metrics osmia_consumer_*. It is nil
-	// until the server sets it, and the metrics have no series then.
-	consumers atomic.Pointer[func() ([]Consumer, error)]
+	// buffers gives the values of the metrics osmia_buffer_* of the Streams
+	// and the Queues. It is nil until the server sets it, and the metrics
+	// have no series then.
+	buffers atomic.Pointer[func() ([]Buffer, error)]
+	// deliveries gives the values of the metrics osmia_delivery_* of the
+	// Consumers and the Queues. It is nil until the server sets it, and the
+	// metrics have no series then.
+	deliveries atomic.Pointer[func() ([]Delivery, error)]
 	// consumeStreams gives the value of osmia_consume_streams_active. It is
 	// nil until the server sets it, and the gauge is 0 then.
 	consumeStreams atomic.Pointer[func() int]
@@ -165,10 +167,10 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 	if err := r.registerShards(); err != nil {
 		return nil, err
 	}
-	if err := r.registerStreams(); err != nil {
+	if err := r.registerBuffers(); err != nil {
 		return nil, err
 	}
-	if err := r.registerConsumers(); err != nil {
+	if err := r.registerDeliveries(); err != nil {
 		return nil, err
 	}
 	if err := r.registerColumnar(); err != nil {

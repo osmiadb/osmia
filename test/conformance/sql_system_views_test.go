@@ -100,6 +100,62 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 	})
 }
 
+// system.columns, system.constraints, and system.links show the Streams and
+// the Queues next to the tables, with the object_type STREAM or QUEUE: the
+// columns that their definitions declare, without the system columns of
+// the events, their CHECK constraints, and their LINKs, which are not
+// ENFORCED. system.streams and system.queues show the scope of each, and
+// the tenant type and the column of its TENANT KEY, NULL without one.
+func TestSystemViewsListTheStreamsAndTheQueues(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test reads the views with Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep(createTKString), sqlStep(createTKInt64),
+				sqlStep("CREATE TABLE regions (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE STREAM audit (ws tk_string, note STRING DEFAULT 'none', CONSTRAINT noted CHECK (note <> '')) TENANT KEY (ws)"),
+				sqlStep("CREATE QUEUE welcome (region INT64, doubled INT64 AS (region * 2) STORED, LINK r (region) TO regions)"),
+				sqlStep("CREATE QUEUE tasks (org tk_int64, n INT64, CONSTRAINT positive CHECK (n > 0)) TENANT KEY (org)"),
+			)
+			str, u64, null, no := stringValue, uint64Value, nullValue, boolValue(false)
+			column := func(objectType, object, name string, pos uint64, typ string, def, gen *osmiav1.Value) *osmiav1.Row {
+				return values(str("public"), str(objectType), str(object), str(name), u64(pos), str(typ), no, def, gen, no)
+			}
+			cl.checkView(t, "SELECT * FROM system.columns", nil, viewColumns(systemviews.Columns), []*osmiav1.Row{
+				column("QUEUE", "tasks", "org", 1, "public.tk_int64", null(), null()),
+				column("QUEUE", "tasks", "n", 2, "INT64", null(), null()),
+				column("QUEUE", "welcome", "region", 1, "INT64", null(), null()),
+				column("QUEUE", "welcome", "doubled", 2, "INT64", null(), str("region * 2")),
+				column("STREAM", "audit", "ws", 1, "public.tk_string", null(), null()),
+				column("STREAM", "audit", "note", 2, "STRING", str("'none'"), null()),
+				column("TABLE", "regions", "id", 1, "INT64", null(), null()),
+			}, false)
+			cl.checkView(t, "SELECT * FROM system.constraints", nil, viewColumns(systemviews.Constraints), []*osmiav1.Row{
+				values(str("public"), str("QUEUE"), str("tasks"), str("positive"), str("CHECK"), arrayValue(), str("n > 0"), null()),
+				values(str("public"), str("STREAM"), str("audit"), str("noted"), str("CHECK"), arrayValue(), str("note <> ''"), null()),
+				values(str("public"), str("TABLE"), str("regions"), str("_pkey"), str("PRIMARY_KEY"), arrayValue(str("id")), null(), u64(1)),
+			}, false)
+			cl.checkView(t, "SELECT * FROM system.links", nil, viewColumns(systemviews.Links), []*osmiav1.Row{
+				values(str("public"), str("QUEUE"), str("welcome"), str("r"), arrayValue(str("region")), str("public"), str("regions"), no),
+			}, false)
+			cl.checkView(t, "SELECT schema_name, stream_name, scope, tenant_type, tenant_key_column FROM system.streams", nil,
+				columnsOf(t, systemviews.Streams, "schema_name", "stream_name", "scope", "tenant_type", "tenant_key_column"), []*osmiav1.Row{
+					values(str("public"), str("audit"), str("TENANT"), str("public.tk_string"), str("ws")),
+				}, false)
+			cl.checkView(t, "SELECT schema_name, queue_name, scope, tenant_type, tenant_key_column FROM system.queues", nil,
+				columnsOf(t, systemviews.Queues, "schema_name", "queue_name", "scope", "tenant_type", "tenant_key_column"), []*osmiav1.Row{
+					values(str("public"), str("tasks"), str("TENANT"), str("public.tk_int64"), str("org")),
+					values(str("public"), str("welcome"), str("GLOBAL"), null(), null()),
+				}, false)
+		},
+	})
+}
+
 // system.table_tenants has a row for each tenant with rows in a table with
 // a tenant column, with its tenant type, in a CROSS TENANT query. A Query
 // with a tenant sees the row of its tenant alone.
@@ -197,7 +253,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			// as the free space of the disk, differ between the runs.
 			for _, v := range systemviews.All() {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
-				if v == systemviews.TableTenants || v == systemviews.StreamTenants || v == systemviews.ConsumerTenants {
+				if v.Access() == systemviews.AccessTenant {
 					sql = "CROSS TENANT " + sql
 				}
 				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
@@ -250,12 +306,12 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 				got, _ := tx.execute(t, sqlStep(sql))
 				checkFailure(t, "a read-only transaction of the tenant a of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}})
 			}
-			perTenant := map[systemviews.View]bool{systemviews.TableTenants: true, systemviews.StreamTenants: true, systemviews.ConsumerTenants: true}
+			perTenant := map[systemviews.View]bool{systemviews.TableTenants: true, systemviews.StreamTenants: true, systemviews.QueueTenants: true, systemviews.ConsumerTenants: true}
 			for _, v := range []systemviews.View{
 				systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableStats, systemviews.Columns,
 				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
-				systemviews.Consumers, systemviews.ConsumerStats, systemviews.Server,
-				systemviews.TableTenants, systemviews.StreamTenants, systemviews.ConsumerTenants,
+				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Server,
+				systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
 			} {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
 				cross := "CROSS TENANT " + sql

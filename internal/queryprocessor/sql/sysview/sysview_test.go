@@ -234,8 +234,8 @@ func read(t *testing.T, v systemviews.View, c *Context) []string {
 	return got
 }
 
-// literal returns the value x as SQL writes it: NULL, TRUE, FALSE, an
-// integer, a string in quotes, or an Array. An INTERVAL and a TIMESTAMP are
+// literal returns the value x as SQL writes it: NULL, TRUE, FALSE, a
+// number, a string in quotes, or an Array. An INTERVAL and a TIMESTAMP are
 // their microseconds, and a UUID its text.
 func literal(t *testing.T, x types.Value) string {
 	t.Helper()
@@ -250,6 +250,8 @@ func literal(t *testing.T, x types.Value) string {
 		return "FALSE"
 	case types.Uint64:
 		return fmt.Sprint(x.AsUint64())
+	case types.Float64:
+		return fmt.Sprint(x.AsFloat64())
 	case types.String:
 		return "'" + strings.ReplaceAll(x.AsString(), "'", "''") + "'"
 	case types.Interval:

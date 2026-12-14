@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -193,32 +194,42 @@ func (n *Node) shardMetrics() metrics.Shards {
 	}
 }
 
-// streamMetrics returns the numbers of the metrics of the Streams, summed
-// over the Data Shards.
-func (n *Node) streamMetrics() ([]metrics.Stream, error) {
+// bufferMetrics returns the numbers of the metrics of the events that the
+// Streams and the Queues keep, summed over the Data Shards. A Queue keeps its
+// events as a Stream of its own ID.
+func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	meta, err := n.meta.machine.Views().View()
 	if err != nil {
 		return nil, err
 	}
-	defs, err := listStreams(meta)
+	streams, err := listStreams(meta)
+	var queues []queueDef
+	if err == nil {
+		queues, err = listQueues(meta)
+	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return nil, err
 	}
-	out := make([]metrics.Stream, len(defs))
-	for i, d := range defs {
-		out[i] = metrics.Stream{SchemaName: d.schema, StreamName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes}
+	out := make([]metrics.Buffer, 0, len(streams)+len(queues))
+	ids := make([]uint64, 0, len(streams)+len(queues))
+	for _, d := range streams {
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes})
+		ids = append(ids, uint64(d.def.ID))
+	}
+	for _, q := range queues {
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.schema, ObjectName: q.name, HasMaxSize: q.def.HasMaxSize, MaxSizeBytes: q.def.MaxSizeBytes})
+		ids = append(ids, uint64(q.def.ID))
 	}
 	for _, sh := range n.dataShards {
 		v, err := sh.machine.Views().View()
 		if err != nil {
 			return nil, err
 		}
-		_, streams := sh.machine.Layers()
-		for i, d := range defs {
-			id := uint64(d.def.ID)
+		_, layer := sh.machine.Layers()
+		for i, id := range ids {
 			stats, err := shardStats(v, id)
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
@@ -226,7 +237,7 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 			count, size := stats.Events()
 			out[i].Events += count
 			out[i].SizeBytes += size
-			out[i].EmittedEvents += n.emittedSinceLead(sh, streams, id)
+			out[i].EmittedEvents += n.emittedSinceLead(sh, layer, id)
 		}
 		if err := v.Close(); err != nil {
 			return nil, err
@@ -263,7 +274,7 @@ func (n *Node) recordLeadEnds(sh *shardUnit) {
 }
 
 // ConsumerCounted adds what an entry of the shard did to the events of the
-// Consumer id to the counters of the node.
+// Consumer or the Queue id to the counters of the node.
 func (m *shardMetrics) ConsumerCounted(id uint64, n adjudicator.ConsumerCounts) {
 	a := m.agg
 	a.mu.Lock()
@@ -272,29 +283,32 @@ func (m *shardMetrics) ConsumerCounted(id uint64, n adjudicator.ConsumerCounts) 
 	c.Delivered += n.Delivered
 	c.Acked += n.Acked
 	c.Naked += n.Naked
+	c.Deferred += n.Deferred
 	c.Termed += n.Termed
 	c.Expired += n.Expired
 	c.DeadLetteredMaxDeliver += n.DeadLetteredMaxDeliver
+	c.DeadLetteredMaxDefer += n.DeadLetteredMaxDefer
 	c.DeadLetteredTerm += n.DeadLetteredTerm
 	a.consumerCounts[id] = c
 }
 
 // counted returns what the entries since the node began to lead did to the
-// events of the Consumer id.
+// events of the Consumer or the Queue id.
 func (a *nodeMetricsAgg) counted(id catalog.ObjectID) adjudicator.ConsumerCounts {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.consumerCounts[uint64(id)]
 }
 
-// forgetDropped deletes the counters of each Consumer whose ID is at or
-// below highest and that defs, the Consumers of the catalog, do not have:
-// the Consumers that were dropped. So the counters grow with the Consumers
-// that exist, and not with every Consumer that the node counted.
-func (a *nodeMetricsAgg) forgetDropped(defs []namedConsumer, highest uint64) {
+// forgetDropped deletes the counters of each Consumer or Queue whose ID is
+// at or below highest and that defs, the Consumers and the Queues of the
+// catalog, do not have: the ones that were dropped. So the counters grow
+// with the Consumers and the Queues that exist, and not with every one that
+// the node counted.
+func (a *nodeMetricsAgg) forgetDropped(defs []deliveryTarget, highest uint64) {
 	live := make(map[uint64]bool, len(defs))
 	for _, d := range defs {
-		live[uint64(d.def.ID)] = true
+		live[uint64(d.id)] = true
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -306,7 +320,7 @@ func (a *nodeMetricsAgg) forgetDropped(defs []namedConsumer, highest uint64) {
 }
 
 // consumerWorkers returns the number of the Consume streams connected to the
-// Consumer id.
+// Consumer or the Queue id.
 func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
 	e := n.consumers
 	if e == nil {
@@ -321,37 +335,68 @@ func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
 	return workers
 }
 
-// consumerMetrics returns the numbers of the metrics of the Consumers,
-// summed over the Data Shards, with the number of the events in process of
-// each shard apart.
-func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
-	// The highest object ID before the catalog: a Consumer at or below it
-	// that the catalog does not have was dropped. One above it can be newer
-	// than the catalog.
-	highest, err := queryprocessor.HighestObjectID(stateViews{n.meta.machine.Views()})
-	if err != nil {
-		return nil, err
-	}
+// deliveryTarget is a Consumer or a Queue of the catalog, whose deliveries
+// the metrics show: its object_type, its names, its ID, and the ID of the
+// Stream that it reads. A Queue is its own Stream.
+type deliveryTarget struct {
+	objectType, schema, name string
+	id, stream               catalog.ObjectID
+}
+
+// deliveryTargets returns the Consumers and then the Queues of the catalog
+// of the Meta Shard.
+func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	meta, err := n.meta.machine.Views().View()
 	if err != nil {
 		return nil, err
 	}
-	defs, err := listConsumers(meta)
+	consumers, err := listConsumers(meta)
+	var queues []queueDef
+	if err == nil {
+		queues, err = listQueues(meta)
+	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return nil, err
 	}
+	defs := make([]deliveryTarget, 0, len(consumers)+len(queues))
+	for _, d := range consumers {
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.Stream})
+	}
+	for _, q := range queues {
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.schema, name: q.name, id: q.def.ID, stream: q.def.ID})
+	}
+	return defs, nil
+}
+
+// deliveryMetrics returns the numbers of the metrics of the deliveries of
+// the Consumers and the Queues, summed over the Data Shards, with the
+// events in process of each shard apart. It takes the events in process in
+// each state from the counts of the tenants, as the system views do, so the
+// states of a shard sum to its events in process.
+func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
+	// The highest object ID before the catalog: a Consumer or a Queue at or
+	// below it that the catalog does not have was dropped. One above it can
+	// be newer than the catalog.
+	highest, err := queryprocessor.HighestObjectID(stateViews{n.meta.machine.Views()})
+	if err != nil {
+		return nil, err
+	}
+	defs, err := n.deliveryTargets()
+	if err != nil {
+		return nil, err
+	}
 	n.metricsAgg.forgetDropped(defs, highest)
-	out := make([]metrics.Consumer, len(defs))
+	out := make([]metrics.Delivery, len(defs))
 	oldest := make([]int64, len(defs))
 	for i, d := range defs {
-		counts := n.metricsAgg.counted(d.def.ID)
-		out[i] = metrics.Consumer{
-			SchemaName: d.schema, ConsumerName: d.name, Workers: n.consumerWorkers(d.def.ID),
-			Delivered: counts.Delivered, Acked: counts.Acked, Naked: counts.Naked, Termed: counts.Termed, Expired: counts.Expired,
-			DeadLetteredMaxDeliver: counts.DeadLetteredMaxDeliver, DeadLetteredTerm: counts.DeadLetteredTerm,
+		counts := n.metricsAgg.counted(d.id)
+		out[i] = metrics.Delivery{
+			ObjectType: d.objectType, SchemaName: d.schema, ObjectName: d.name, Workers: n.consumerWorkers(d.id),
+			Delivered: counts.Delivered, Acked: counts.Acked, Naked: counts.Naked, Deferred: counts.Deferred, Termed: counts.Termed, Expired: counts.Expired,
+			DeadLetteredMaxDeliver: counts.DeadLetteredMaxDeliver, DeadLetteredMaxDefer: counts.DeadLetteredMaxDefer, DeadLetteredTerm: counts.DeadLetteredTerm,
 		}
 		oldest[i] = math.MaxInt64
 	}
@@ -362,28 +407,32 @@ func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
 		}
 		look := access.Look(v.Scan)
 		for i, d := range defs {
-			t, err := access.ReadConsumerTotals(look, nil, d.def.ID)
+			t, err := access.ReadConsumerTotals(look, nil, d.id)
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
 			}
 			c := &out[i]
-			c.Inflight = append(c.Inflight, metrics.ShardCount{ShardID: sh.id, N: t.InflightCount})
 			c.DeadLetterEvents += t.DLQCount
 			c.DeadLetterSizeBytes += t.DLQBytes
 			c.DroppedUnconsumed += t.DroppedUnconsumedCount
 			c.DeadLetterDropped += t.DLQDroppedCount
 			c.Redriven += t.RedrivenCount
-			err = access.ReadConsumerTenants(look, nil, d.def, tenant.Key{}, func(ct access.ConsumerTenant) error {
-				c.LagEvents += ct.Stats.PendingCount()
+			inflight := metrics.ShardInflight{ShardID: sh.id}
+			err = access.ReadConsumerTenants(look, nil, d.id, d.stream, tenant.Key{}, func(ct access.ConsumerTenant) error {
+				c.PendingEvents += ct.Stats.PendingCount()
 				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount()
 				if ct.Stats.PendingCount() > 0 {
 					oldest[i] = min(oldest[i], ct.Stats.OldestPendingAt())
 				}
+				inflight.Delivering += ct.Stats.Of(keyspace.StateDelivering)
+				inflight.RetryWaiting += ct.Stats.Of(keyspace.StateRetryWaiting)
+				inflight.Deferred += ct.Stats.Of(keyspace.StateDeferred)
 				return nil
 			})
 			if err != nil {
 				return nil, errors.Join(err, v.Close())
 			}
+			c.Inflight = append(c.Inflight, inflight)
 		}
 		if err := v.Close(); err != nil {
 			return nil, err

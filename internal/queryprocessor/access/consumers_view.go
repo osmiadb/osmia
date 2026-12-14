@@ -22,9 +22,6 @@ import (
 // ConsumerTotals is what the shards hold of the state of one Consumer: the
 // sums of the counts of each shard.
 type ConsumerTotals struct {
-	// InflightCount is the number of the events in process: in delivery,
-	// waiting for a redelivery, or deferred.
-	InflightCount uint64
 	// DLQCount is the number of the events in the DLQ, and DLQBytes the sum
 	// of their sizes.
 	DLQCount, DLQBytes uint64
@@ -49,7 +46,6 @@ func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID)
 		if err != nil {
 			return err
 		}
-		t.InflightCount += m.ShardInProcessCount
 		t.DLQCount += m.ShardDLQCount
 		t.DLQBytes += m.ShardDLQBytes
 		t.DroppedUnconsumedCount += m.DroppedUnconsumedCount
@@ -69,17 +65,28 @@ type ConsumerTenant struct {
 	Stats  keyspace.ConsumerTenantStats
 }
 
-// ReadConsumerTenants calls fn with the counts of the Consumer c for each
-// tenant that has events that the Consumer has not finished: waiting, in
-// process, or in the DLQ. It reads them with look: of the tenant tn alone,
-// or of every tenant and of the events with no tenant for the zero ID. It
-// passes each key through acct, when it is not nil.
-func ReadConsumerTenants(look Look, acct *account.Statement, c *catalog.Consumer, tn tenant.Key, fn func(ConsumerTenant) error) error {
-	id, stream := uint64(c.ID), uint64(c.Stream)
+// ReadConsumerTenants calls fn with the counts of the Consumer consumer of
+// the Stream stream for each tenant that has events that the Consumer has
+// not finished: waiting, in process, or in the DLQ. A Queue is its own
+// Stream and its own Consumer, so both IDs of a Queue are its ID. It reads
+// them with look: of the tenant tn alone, or of every tenant and of the
+// events with no tenant for the zero ID. It passes each key through acct,
+// when it is not nil.
+func ReadConsumerTenants(look Look, acct *account.Statement, consumer, stream catalog.ObjectID, tn tenant.Key, fn func(ConsumerTenant) error) error {
+	return eachTenant(look, acct, consumer, stream, tn, func(kt keyspace.Tenant) error {
+		return consumerTenant(look, acct, uint64(consumer), kt, fn)
+	})
+}
+
+// eachTenant calls fn with the tenant tn, or, for the zero ID, with each
+// tenant that has live events in the Stream stream or whose positions the
+// Consumer consumer holds, once each, and with the events with no tenant
+// when they have such events.
+func eachTenant(look Look, acct *account.Statement, consumer, stream catalog.ObjectID, tn tenant.Key, fn func(kt keyspace.Tenant) error) error {
 	if s, ok := tn.Get(); ok {
-		return consumerTenant(look, acct, id, keyspace.ForTenant(tn.TypeID(), s), fn)
+		return fn(keyspace.ForTenant(tn.TypeID(), s))
 	}
-	owners := keyspace.StreamShardMinPosSpan(stream)
+	owners := keyspace.StreamShardMinPosSpan(uint64(stream))
 	return look(owners.Start, owners.End, func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
@@ -93,29 +100,39 @@ func ReadConsumerTenants(look Look, acct *account.Statement, c *catalog.Consumer
 			return err
 		}
 		if consumerID, ok := owner.Consumer(); ok {
-			if consumerID != id {
+			if consumerID != uint64(consumer) {
 				return nil
 			}
 			// A tenant with live events has a key of its own, which
-			// reads its counts.
-			live, err := hasKey(look, acct, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(stream, kt) })
+			// names it.
+			live, err := hasKey(look, acct, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(uint64(stream), kt) })
 			if err != nil || live {
 				return err
 			}
 		}
-		return consumerTenant(look, acct, id, kt, fn)
+		return fn(kt)
 	})
 }
 
 // consumerTenant calls fn with the counts of the Consumer id for the tenant
 // kt, when the Consumer has events of the tenant that it has not finished.
 func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant, fn func(ConsumerTenant) error) error {
+	stats, err := readConsumerTenantStats(look, acct, id, kt)
+	if err != nil || stats.PendingCount()+stats.InProcess()+stats.DLQCount == 0 {
+		return err
+	}
+	return fn(ConsumerTenant{Tenant: kt, Stats: stats})
+}
+
+// readConsumerTenantStats reads with look the counts of the Consumer id for
+// the tenant kt, which are zero when the shard has no key of them.
+func readConsumerTenantStats(look Look, acct *account.Statement, id uint64, kt keyspace.Tenant) (keyspace.ConsumerTenantStats, error) {
 	key, err := keyspace.ConsumerTenantStatsKey(id, kt)
 	if err != nil {
 		// A tenant ID that a key cannot hold has no events.
-		return nil
+		return keyspace.ConsumerTenantStats{}, nil
 	}
-	var stats *keyspace.ConsumerTenantStats
+	var stats keyspace.ConsumerTenantStats
 	err = look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
 		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
@@ -124,13 +141,48 @@ func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.T
 		if err != nil {
 			return err
 		}
-		stats = &s
+		stats = s
 		return nil
 	})
-	if err != nil || stats == nil || stats.PendingCount()+stats.InProcess()+stats.DLQCount == 0 {
+	return stats, err
+}
+
+// QueueTenant is what a shard holds of one tenant of a Queue, or of its
+// events with no tenant: the counts of its events that the Queue keeps,
+// and the counts of their deliveries.
+type QueueTenant struct {
+	Tenant   keyspace.Tenant
+	Events   TenantStreamStats
+	Delivery keyspace.ConsumerTenantStats
+}
+
+// ReadQueueTenants calls fn with what look reads of each tenant of the
+// Queue id that has events: kept, visible or scheduled, or in its DLQ. It
+// reads the tenant tn alone, or every tenant and the events with no tenant
+// for the zero ID. A Queue is its own Stream and its own Consumer, so the
+// keys of the lowest positions of the Queue name both the tenants with
+// kept events and the tenants whose events the Queue holds. It passes each
+// key through acct, when it is not nil.
+func ReadQueueTenants(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.Key, fn func(QueueTenant) error) error {
+	return eachTenant(look, acct, id, id, tn, func(kt keyspace.Tenant) error {
+		return queueTenant(look, acct, id, kt, fn)
+	})
+}
+
+// queueTenant calls fn with what look reads of the tenant kt of the Queue
+// id, when the tenant has events that the Queue keeps or holds.
+func queueTenant(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant, fn func(QueueTenant) error) error {
+	events, _, err := readTenantStreamStats(look, acct, id, kt)
+	if err != nil {
 		return err
 	}
-	return fn(ConsumerTenant{Tenant: kt, Stats: *stats})
+	delivery, err := readConsumerTenantStats(look, acct, uint64(id), kt)
+	if err != nil || events.EventCount+delivery.PendingCount()+delivery.InProcess()+delivery.DLQCount == 0 {
+		return err
+	}
+	tid, has := kt.ID()
+	events.HasTenant, events.Tenant, events.TenantTypeID = has, tid, kt.TypeID()
+	return fn(QueueTenant{Tenant: kt, Events: events, Delivery: delivery})
 }
 
 // hasKey reports whether look finds the key that key returns. A key that
@@ -146,45 +198,6 @@ func hasKey(look Look, acct *account.Statement, key func() ([]byte, error)) (boo
 		return pass(acct, len(key)+len(value))
 	})
 	return found, err
-}
-
-// InflightEvent is an event in process of a Consumer: in delivery, waiting
-// for a redelivery, or deferred.
-type InflightEvent struct {
-	Tenant   keyspace.Tenant
-	EventID  [16]byte
-	Inflight keyspace.ConsumerInflight
-}
-
-// ReadInflight calls fn with each event of the tenant kt in process of the
-// Consumer id, in the order of the event IDs in each band of its events, as
-// look reads them. It passes each key through acct, when it is not nil.
-func ReadInflight(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant, fn func(InflightEvent) error) error {
-	for _, b := range []keyspace.ConsumerBand{keyspace.BandInStream, keyspace.BandOutOfStream} {
-		span, err := keyspace.ConsumerInflightSpan(uint64(id), kt, b)
-		if err != nil {
-			// A tenant ID that a key cannot hold has no events.
-			return nil
-		}
-		err = look(span.Start, span.End, func(k, v []byte) error {
-			if err := pass(acct, len(k)+len(v)); err != nil {
-				return err
-			}
-			_, _, _, eventID, err := keyspace.DecodeConsumerInflightKey(k)
-			if err != nil {
-				return err
-			}
-			f, err := keyspace.DecodeConsumerInflight(v)
-			if err != nil {
-				return err
-			}
-			return fn(InflightEvent{Tenant: kt, EventID: eventID, Inflight: f})
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // pass passes size bytes through acct, or through nothing when acct is nil,

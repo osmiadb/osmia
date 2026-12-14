@@ -63,9 +63,7 @@ func putShard(s *state, id catalog.ObjectID, e events) {
 // its utilization_pct is that of the shard closest to max_size, which
 // bounds each shard. event_count and size_bytes count the visible and the
 // scheduled events, and scheduled_event_count the scheduled ones, the next
-// of which on any shard gives next_scheduled_at. Every Consumer of a Stream
-// receives every event, so unmatched_count is 0 and oldest_unmatched_age
-// NULL.
+// of which on any shard gives next_scheduled_at.
 func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 	meta, shard0, shard1 := newState(), newState(), newState()
 	def := catalog.NewStream(10)
@@ -112,8 +110,8 @@ func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 	if r.EventCount.AsUint64() != 8 || r.SizeBytes.AsUint64() != 1<<18+1<<19 || r.UtilizationPct.AsFloat64() != 50 {
 		t.Errorf("system.stream_stats gives %v events of %v bytes and a use of %v%%, want 8 events of %d bytes and a use of 50%%", literal(t, r.EventCount), literal(t, r.SizeBytes), literal(t, r.UtilizationPct), 1<<18+1<<19)
 	}
-	if r.UnmatchedCount.AsUint64() != 0 || !r.OldestUnmatchedAge.IsNull() {
-		t.Errorf("system.stream_stats gives %v unmatched events, the oldest %v old, want 0 and NULL", literal(t, r.UnmatchedCount), literal(t, r.OldestUnmatchedAge))
+	if r.Scope.AsString() != "GLOBAL" {
+		t.Errorf("system.stream_stats gives the scope %v, want 'GLOBAL'", literal(t, r.Scope))
 	}
 	if r.ScheduledEventCount.AsUint64() != 3 || r.NextScheduledAt.IsNull() || r.NextScheduledAt.AsTimestamp().Micros() != acme.next {
 		t.Errorf("system.stream_stats gives %v scheduled events, the next at %v, want 3, the next at %d", literal(t, r.ScheduledEventCount), literal(t, r.NextScheduledAt), acme.next)
@@ -123,8 +121,8 @@ func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 // system.stream_tenants has a row for each tenant with events, visible or
 // scheduled, in a CROSS TENANT query: one row, also when a Consumer holds
 // positions of the tenant, with its tenant type, and no row for the events
-// with no tenant. No event is unmatched, and a tenant with no scheduled
-// event has a next_scheduled_at of NULL. A Query with a tenant sees the row of its
+// with no tenant. A tenant with no scheduled event has a next_scheduled_at
+// of NULL. A Query with a tenant sees the row of its
 // tenant alone.
 func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 	s := newState()
@@ -192,14 +190,11 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 		"b": {3, 3, tenants[2].e.next},
 	} {
 		r := all[name]
-		if r.EventCount.AsUint64() != want.events || r.ScheduledEventCount.AsUint64() != want.scheduled || r.UnmatchedCount.AsUint64() != 0 {
-			t.Errorf("the row of %s has %v events, %v scheduled, and %v unmatched, want %d, %d, and 0", name, literal(t, r.EventCount), literal(t, r.ScheduledEventCount), literal(t, r.UnmatchedCount), want.events, want.scheduled)
+		if r.EventCount.AsUint64() != want.events || r.ScheduledEventCount.AsUint64() != want.scheduled {
+			t.Errorf("the row of %s has %v events and %v scheduled, want %d and %d", name, literal(t, r.EventCount), literal(t, r.ScheduledEventCount), want.events, want.scheduled)
 		}
 		if want.scheduled == 0 && !r.NextScheduledAt.IsNull() || want.scheduled > 0 && (r.NextScheduledAt.IsNull() || r.NextScheduledAt.AsTimestamp().Micros() != want.next) {
 			t.Errorf("the row of %s has a next_scheduled_at of %v, want %d, or NULL with no scheduled event", name, literal(t, r.NextScheduledAt), want.next)
-		}
-		if !r.OldestUnmatchedAge.IsNull() {
-			t.Errorf("the row of %s has an oldest_unmatched_age of %v, want NULL", name, literal(t, r.OldestUnmatchedAge))
 		}
 	}
 	if one := readAs("b"); len(one) != 1 || one["b"].ScheduledEventCount.AsUint64() != 3 {

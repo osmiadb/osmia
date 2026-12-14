@@ -60,8 +60,8 @@ import (
 //
 // The PURGE TENANT of the load (removal) deletes the state of the Consumers
 // for the tenant too. The last life reads the tables of the effects, the
-// Streams of the Consumers, the DLQ of each Consumer with dead_letters(),
-// and the events in process with system.inflight.
+// Streams of the Consumers, and the DLQ of each Consumer with
+// dead_letters().
 
 // consumerStreams are the Streams of the Consumers: the Stream of c_work,
 // the Stream of c_fan and c_idle, and the Stream that the workers of the
@@ -429,9 +429,8 @@ func dlqSelection(rng *rand.Rand) string {
 }
 
 // consumerFinalReads returns the Queries that read the tables of the
-// effects, without a tenant ID and with each tenant ID of tenants, the
-// Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT,
-// and the events in process.
+// effects, without a tenant ID and with each tenant ID of tenants, and the
+// Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT.
 func consumerFinalReads(tenants []string) []txOp {
 	ops := []txOp{{method: MethodQuery, steps: []Step{selectAll(cwTable)}}}
 	for _, tn := range tenants {
@@ -443,11 +442,8 @@ func consumerFinalReads(tenants []string) []txOp {
 	for _, c := range consumerSpecs {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.name + ")"}}})
 	}
-	return append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: inflightRead}}})
+	return ops
 }
-
-// inflightRead is the Query of the events in process of the Consumers.
-const inflightRead = "CROSS TENANT SELECT * FROM system.inflight"
 
 // isConsumerStreamName reports whether name is the name of a Stream of the
 // Consumers.

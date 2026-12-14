@@ -13,11 +13,14 @@ import (
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -1309,6 +1312,134 @@ func (mv *MultiView) viewShard(kt keyspace.Tenant) (*shardSnap, error) {
 		return sn, err
 	}
 	return nil, nil
+}
+
+// ColumnarView returns the columnar projection of the snapshot that holds
+// the rows of the tenant kt of the table tableID, or nil when the snapshot
+// has none, or mv reads no row of the tenant.
+func (mv *MultiView) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+	sn := mv.shared
+	if kt.HasTenant() {
+		var err error
+		if sn, err = mv.viewShard(kt); err != nil {
+			return nil, err
+		}
+	}
+	if sn == nil {
+		return nil, nil
+	}
+	var has bool
+	if err := sn.read(func(v View) error {
+		_, has = v.(txn.ColumnarView)
+		return nil
+	}); err != nil || !has {
+		return nil, err
+	}
+	return shardColumnar{sn}, nil
+}
+
+// Projected reports whether the projection of a snapshot of mv that holds
+// rows of the table tableID holds a file of the table.
+func (mv *MultiView) Projected(tableID uint64) (bool, error) {
+	snaps := mv.dataShards
+	if mv.only != nil {
+		snaps = []*shardSnap{mv.only}
+	}
+	for _, sn := range append(slices.Clip(snaps), mv.shared) {
+		if sn == nil {
+			continue
+		}
+		found := false
+		if err := sn.read(func(v View) error {
+			if cv, ok := v.(txn.ColumnarView); ok {
+				proj := cv.TableProjection(tableID)
+				found = proj != nil && len(proj.Parts()) > 0
+			}
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Written calls fn with no key: a MultiView writes nothing.
+func (mv *MultiView) Written([]byte, []byte, func([]byte, bool) error) (bool, error) {
+	return false, nil
+}
+
+// shardColumnar is the columnar projection of the snapshot of a shard of a
+// MultiView. Each of its reads runs under the lock of the snapshot, as the
+// reads of the keys do, so the end of the snapshot does not release the
+// files during a read.
+type shardColumnar struct{ sn *shardSnap }
+
+func (s shardColumnar) TableProjection(tableID uint64) colpart.TableProjection {
+	var p colpart.TableProjection
+	if err := s.sn.read(func(v View) error {
+		p = v.(txn.ColumnarView).TableProjection(tableID)
+		return nil
+	}); err != nil || p == nil {
+		return nil
+	}
+	parts := p.Parts()
+	out := make(shardProjection, len(parts))
+	for i, pv := range parts {
+		out[i] = shardPart{PartView: pv, sn: s.sn}
+	}
+	return out
+}
+
+func (s shardColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
+	err = s.sn.read(func(v View) error {
+		wm, err = v.(txn.ColumnarView).ColumnarWatermark(tableID, tn)
+		return err
+	})
+	return wm, err
+}
+
+func (s shardColumnar) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
+	err = s.sn.read(func(v View) error {
+		marks, err = v.(txn.ColumnarView).ColumnarMarks(tableID, tn)
+		return err
+	})
+	return marks, err
+}
+
+// shardProjection is the files of a table in the snapshot of a shard.
+type shardProjection []colpart.PartView
+
+func (p shardProjection) Parts() []colpart.PartView { return p }
+
+// shardPart is a file in the snapshot of a shard, whose reads run under
+// the lock of the snapshot.
+type shardPart struct {
+	colpart.PartView
+	sn *shardSnap
+}
+
+func (p shardPart) RowGroup(rg int) (r colpart.RowGroupReader, err error) {
+	err = p.sn.read(func(View) error {
+		r, err = p.PartView.RowGroup(rg)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return shardRowGroup{RowGroupReader: r, sn: p.sn}, nil
+}
+
+// shardRowGroup is a Row Group of a file in the snapshot of a shard.
+type shardRowGroup struct {
+	colpart.RowGroupReader
+	sn *shardSnap
+}
+
+func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
+	return r.sn.read(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols) })
 }
 
 // Get returns the value at key, routing in O(1) to the single owning shard.

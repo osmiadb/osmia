@@ -80,6 +80,14 @@ type Scan struct {
 	// Fold holds what the scan settles once for each tenant whose rows it
 	// reads, or is nil when the scan settles nothing.
 	Fold *TenantFold
+	// Unordered is true when nothing above the scan needs its rows in the
+	// order of a key: a columnar scan can then give the sealed rows of a
+	// tenant in the order of their Row IDs (query.go).
+	Unordered bool
+	// Late holds the positions of the columns that a Materialize above the
+	// scan reads for the rows that it keeps, and that the scan can leave out
+	// when the projection does not hold their values.
+	Late []int
 }
 
 // Inputs returns no node.

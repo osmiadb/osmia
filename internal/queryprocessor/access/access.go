@@ -48,6 +48,11 @@
 // A scan through the entries of a unique constraint or through single-column
 // bitmap indexes reads no row when the keys that it reads hold every column
 // that the caller reads (cover.go).
+//
+// A scan of a table that is not SHARED reads the sealed rows of the
+// columnar projection of the table from its .cpart files, and the other
+// rows from the KV Store, with the reads of a scan of the KV Store
+// (colscan.go).
 package access
 
 import (

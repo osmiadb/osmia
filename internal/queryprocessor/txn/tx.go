@@ -37,6 +37,12 @@
 // EMIT, until its commit, and the request of the commit builds them with its
 // catalog: streams.go has the rules.
 //
+// A transaction gives the scans the columnar projection of its snapshot,
+// when the snapshot has one and the transaction wrote no key of the
+// catalog, and the keys of the rows that it wrote, so that a scan reads the
+// rows that it wrote from its writes and not from the projection. The
+// projection is no read of the transaction.
+//
 // A transaction with an idempotency key writes the record of the key at its
 // commit, in the entry of the commit. The Adjudicator fills the commit time
 // and the expiry time of the record with a mark, so the record has the
@@ -57,9 +63,11 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -107,6 +115,29 @@ type Cursor = interface {
 	Scan(lower, upper []byte, fn func(key, value []byte) error) error
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 	Close() error
+}
+
+// ColumnarView is the columnar projection of the state of a snapshot: the
+// .cpart files of each table that is not SHARED, and the watermark and the
+// marks of each tenant of such a table. The keys of the watermarks and the
+// marks are local to the replica, so a read of them is no read of a
+// transaction.
+type ColumnarView interface {
+	// TableProjection returns the .cpart files of the table tableID.
+	TableProjection(tableID uint64) colpart.TableProjection
+	// ColumnarWatermark returns the watermark of the tenant tn of the table
+	// tableID: the zero watermark when the state has none.
+	ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (*internalv1.ColumnarWatermark, error)
+	// ColumnarMarks returns the marked rows of the tenant tn of the table
+	// tableID.
+	ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error)
+}
+
+// ColumnarSnapshot is a Snapshot that can have a columnar projection.
+type ColumnarSnapshot interface {
+	// Columnar returns the projection of the state of the snapshot, or nil
+	// when it has none.
+	Columnar() ColumnarView
 }
 
 // Tx is one transaction: a snapshot, and the writes of its statements over
@@ -229,6 +260,58 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 	}
 	acct := req.Transaction(check)
 	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1}
+}
+
+// ColumnarView returns the projection of the snapshot that t reads, which
+// holds the rows of the tenant kt of the table tableID, or nil when the
+// snapshot has none, when the table is SHARED, or when t wrote a key of the
+// catalog: the statements of t then read tables whose definitions can
+// differ from the definitions of the projection.
+func (t *Tx) ColumnarView(tableID uint64, kt keyspace.Tenant) (ColumnarView, error) {
+	cs, ok := t.snapshot.(ColumnarSnapshot)
+	if !ok || t.wroteCatalog {
+		return nil, nil
+	}
+	prefix, err := keyspace.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return nil, err
+	}
+	if shared, err := t.isSharedKey(prefix); err != nil || shared {
+		return nil, err
+	}
+	return cs.Columnar(), nil
+}
+
+// Projected reports whether the projection of the snapshot that t reads
+// holds a file of the table tableID, as ColumnarView gives it.
+func (t *Tx) Projected(tableID uint64) (bool, error) {
+	cv, err := t.ColumnarView(tableID, keyspace.NoTenant())
+	if err != nil || cv == nil {
+		return false, err
+	}
+	proj := cv.TableProjection(tableID)
+	return proj != nil && len(proj.Parts()) > 0, nil
+}
+
+// Written calls fn with each key from lower up to upper that t wrote, in the
+// order of the keys, with whether the write deletes the key. ranged is true
+// when a delete of a range of t overlaps the range from lower up to upper:
+// fn then gets no key, as the keys of that range at the snapshot are no
+// keys that t reads.
+func (t *Tx) Written(lower, upper []byte, fn func(key []byte, deleted bool) error) (ranged bool, err error) {
+	for _, d := range t.writes.deletes {
+		for _, r := range d.ranges {
+			if bytes.Compare(r.Lower, upper) < 0 && bytes.Compare(lower, r.Upper) < 0 {
+				return true, nil
+			}
+		}
+	}
+	for _, k := range t.writes.keys(lower, upper) {
+		if err := fn([]byte(k), t.writes.writes[k].deleted); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // ReadOnly makes t a transaction that only reads its snapshot: from then

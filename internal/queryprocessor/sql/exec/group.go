@@ -83,48 +83,57 @@ func newGroups(acct *account.Statement) groups {
 // feed reads every row of the input of the Group n, and adds it to its
 // group of all, as group says.
 func (r *run) feed(n *plan.Group, env *bind.Env, left []types.Value, all *groups) error {
+	if done, err := r.colFeed(n, env, left, all); done {
+		return err
+	}
 	return r.rows(n.Input, env, left, func(row []types.Value, _ int) (bool, error) {
-		keys := make([]types.Value, len(n.Keys))
-		for i, k := range n.Keys {
-			v, err := k.Eval(row, env)
-			if err != nil {
-				return false, err
-			}
-			keys[i] = v
-		}
-		g, err := all.find(r, keys, n.Aggregates)
+		return true, r.feedRow(n, env, all, row)
+	})
+}
+
+// feedRow adds the row row of the input of the Group n to its group of
+// all, as group says.
+func (r *run) feedRow(n *plan.Group, env *bind.Env, all *groups, row []types.Value) error {
+	keys := make([]types.Value, len(n.Keys))
+	for i, k := range n.Keys {
+		v, err := k.Eval(row, env)
 		if err != nil {
-			return false, err
+			return err
 		}
-		for i, a := range n.Aggregates {
-			if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+		keys[i] = v
+	}
+	g, err := all.find(r, keys, n.Aggregates)
+	if err != nil {
+		return err
+	}
+	for i, a := range n.Aggregates {
+		if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+			continue
+		}
+		if a.Filter != nil {
+			keep, err := a.Filter.Eval(row, env)
+			if err != nil {
+				return err
+			}
+			if keep.IsNull() || !keep.AsBool() {
 				continue
 			}
-			if a.Filter != nil {
-				keep, err := a.Filter.Eval(row, env)
-				if err != nil {
-					return false, err
-				}
-				if keep.IsNull() || !keep.AsBool() {
-					continue
-				}
+		}
+		// count(*) takes NULL for each row.
+		var v types.Value
+		if a.Arg != nil {
+			if v, err = a.Arg.Eval(row, env); err != nil {
+				return err
 			}
-			// count(*) takes NULL for each row.
-			var v types.Value
-			if a.Arg != nil {
-				if v, err = a.Arg.Eval(row, env); err != nil {
-					return false, err
-				}
-				if v.IsNull() {
-					continue
-				}
-			}
-			if err := g.take(r, all.acct, i, a, v, env); err != nil {
-				return false, err
+			if v.IsNull() {
+				continue
 			}
 		}
-		return true, nil
-	})
+		if err := g.take(r, all.acct, i, a, v, env); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // take adds the value v, which is not NULL unless a is count(*), to the

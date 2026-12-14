@@ -1,7 +1,10 @@
 package plan
 
 import (
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // query returns the node of the rows of the result of the bound query q.
@@ -117,7 +120,7 @@ func selectRoot(q *bind.Query, paginated bool) (Node, *PagePlan) {
 	if paginated {
 		return pagedRoot(q)
 	}
-	root := query(q)
+	root := columnar(query(q), q)
 	if q.Limit != nil {
 		if proj, ok := root.(*Project); ok {
 			proj.Batch = true
@@ -261,4 +264,147 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 		return ReverseKeyOrder
 	}
 	return NoKeyOrder
+}
+
+// A table that is not SHARED can have a columnar projection of its sealed
+// rows. A scan of every row of a tenant can read them from the projection,
+// in the order of their Row IDs, when nothing above it needs the order of
+// the keys: the scan of the top-level query of a SELECT that is not
+// paginated, whose result has no order or is sorted by a Sort, as the
+// order of the rows without ORDER BY, and of the rows whose keys of ORDER
+// BY are equal, is not a promise. A Group whose result does not depend on
+// the order of its rows reads its scan in any order too, which the run
+// decides (colgroup.go).
+//
+// The projection does not hold the values of BYTES, JSON, and the
+// collection types, and of the long STRING values. When the items of the
+// SELECT read such a column, and neither WHERE nor ORDER BY reads it, a
+// Materialize above the filter, the sort, and LIMIT reads its values for
+// the rows of the result alone.
+
+// Materialize gives the rows of Input, a part of the rows of the table of
+// Scan, each with the values of the columns at the positions Late, which a
+// columnar scan of Scan can leave out: it reads them from the row in the
+// table.
+type Materialize struct {
+	Input Node
+	Scan  *Scan
+	Late  []int
+}
+
+// Inputs returns the input of the node.
+func (n *Materialize) Inputs() []Node { return []Node{n.Input} }
+
+// Width returns the width of the rows of the input.
+func (n *Materialize) Width() int { return n.Input.Width() }
+
+// columnar marks the scan of root, the node of the rows of the result of
+// the top-level query q of a SELECT, as Unordered when nothing above it
+// needs the order of its rows, and adds the Materialize of its late
+// columns. It returns the root.
+func columnar(root Node, q *bind.Query) Node {
+	proj, ok := root.(*Project)
+	if !ok {
+		return root
+	}
+	n := proj.Input
+	lim, _ := n.(*Limit)
+	if lim != nil {
+		n = lim.Input
+	}
+	srt, _ := n.(*Sort)
+	if srt != nil {
+		n = srt.Input
+	} else if len(q.Order) > 0 {
+		// The scan gives the rows in the order of ORDER BY.
+		return root
+	}
+	var where *bind.Expr
+	if f, ok := n.(*Filter); ok {
+		where, n = f.Cond, f.Input
+	}
+	s, ok := n.(*Scan)
+	if !ok {
+		return root
+	}
+	s.Unordered = true
+	if lim == nil && where == nil {
+		return root
+	}
+	var keys []*bind.Expr
+	if srt != nil {
+		for _, k := range srt.Keys {
+			keys = append(keys, k.Value)
+		}
+	}
+	late := lateColumns(s, proj.Items, append(keys, where))
+	if len(late) == 0 {
+		return root
+	}
+	s.Late = late
+	m := &Materialize{Input: proj.Input, Scan: s, Late: late}
+	proj.Input = m
+	return root
+}
+
+// lateColumns returns the positions of the columns of the table of s that
+// the expressions items read, and the expressions eager do not, whose
+// values a columnar scan can leave out: the columns of a type of variable
+// size. It returns nil when it cannot tell the columns that an expression
+// reads.
+func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
+	width := len(s.Table.Def.Columns)
+	read := make([]bool, width)
+	for _, x := range items {
+		if !readColumns(x, width, read) {
+			return nil
+		}
+	}
+	early := make([]bool, width)
+	for _, x := range eager {
+		if x != nil && !readColumns(x, width, early) {
+			return nil
+		}
+	}
+	var late []int
+	for pos, c := range s.Table.Def.Columns {
+		if read[pos] && !early[pos] && variableSize(c.Type) {
+			late = append(late, pos)
+		}
+	}
+	return late
+}
+
+// readColumns sets in read the positions of the columns of the row of
+// width columns that x reads, and returns false when x reads the row
+// other than through its operands: a subquery or a path.
+func readColumns(x *bind.Expr, width int, read []bool) bool {
+	switch {
+	case x.Slot >= 0:
+		if x.Slot < width {
+			read[x.Slot] = true
+		}
+		return true
+	case x.Queries || x.LinkCol != nil:
+		return false
+	case x.Deps.Items == 0:
+		return true
+	}
+	ops := x.Operands()
+	if len(ops) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !readColumns(op, width, read) })
+}
+
+// variableSize reports whether the values of the type t can be too large
+// for a columnar projection to hold: each type but the scalar types of a
+// fixed size.
+func variableSize(t types.Type) bool {
+	//exhaustive:ignore
+	switch t.ValueType().Kind() {
+	case types.Bool, types.Int64, types.Uint64, types.Float64, types.Decimal, types.Timestamp, types.Date, types.Interval, types.UUID:
+		return false
+	}
+	return true
 }

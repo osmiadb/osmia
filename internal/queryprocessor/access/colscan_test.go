@@ -1,0 +1,663 @@
+package access_test
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
+)
+
+// colSource is the source of the reads of the scans of the tests.
+type colSource string
+
+func (s colSource) ReadName() catalog.ReadName {
+	return catalog.ReadName{Schema: "public", Object: "events", KeyType: catalog.KeyTypeIndex, KeyName: string(s)}
+}
+
+// The positions of the columns of the table of the tests.
+const (
+	colTenant = iota
+	colID
+	colStatus
+	colScore
+	colNote
+	colDoc
+	colRatio
+)
+
+// eventsTable returns the table of the tests, with a tenant column:
+//
+//	tn STRING (1), id INT64 (2), status Nullable(STRING) (3) INDEX,
+//	score Nullable(INT64) (4) INDEX, note Nullable(STRING) (5),
+//	doc Nullable(JSON) (6), ratio Nullable(FLOAT64) (7), PRIMARY KEY (id)
+func eventsTable() access.Table {
+	str, i64 := types.Of(types.String), types.Of(types.Int64)
+	def := &catalog.Table{
+		ID:           31,
+		TenantColumn: 1,
+		TenantType:   typestest.TenantTypeID,
+		Columns: []catalog.Column{
+			{ID: 1, Name: "tn", Type: str},
+			{ID: 2, Name: "id", Type: i64},
+			{ID: 3, Name: "status", Type: typestest.Nullable(str)},
+			{ID: 4, Name: "score", Type: typestest.Nullable(i64)},
+			{ID: 5, Name: "note", Type: typestest.Nullable(str)},
+			{ID: 6, Name: "doc", Type: typestest.Nullable(types.Of(types.JSON))},
+			{ID: 7, Name: "ratio", Type: typestest.Nullable(types.Of(types.Float64))},
+		},
+		PrimaryKey: catalog.PrimaryKey{Name: "events_pkey", Columns: []catalog.ColumnID{2}},
+		Indexes: []catalog.Index{
+			{ID: 1, Column: 3, KeyVersion: catalog.KeyVersion1},
+			{ID: 2, Column: 4, KeyVersion: catalog.KeyVersion1},
+		},
+		MaxColumnID: 7,
+		MaxIndexID:  2,
+		KeyVersion:  1,
+	}
+	return access.Prepare(catalog.TableRef{Def: def, Name: "public.events"})
+}
+
+// world is a state of the KV Store with the projection of its table, and
+// the counters of the row IDs of its tenants.
+type world struct {
+	t        *testing.T
+	tbl      access.Table
+	values   map[string][]byte
+	proj     *accesstest.Projection
+	counters map[string]uint64
+	tenants  []tenant.Key
+	r        *rand.Rand
+	nextID   int64
+}
+
+func newWorld(t *testing.T, seed uint64) *world {
+	w := &world{t: t, tbl: eventsTable(), values: map[string][]byte{}, proj: accesstest.New(), counters: map[string]uint64{}, r: rand.New(rand.NewPCG(seed, 7))}
+	for _, name := range []string{"a", "b", "c"} {
+		k, err := tenant.Parse(typestest.TenantTypeID, name, "the tenant ID")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.tenants = append(w.tenants, k)
+	}
+	return w
+}
+
+// kt returns the tenant part of the keys of the tenant tn.
+func (w *world) kt(tn tenant.Key) keyspace.Tenant {
+	id, _ := tn.Get()
+	return keyspace.ForTenant(typestest.TenantTypeID, id)
+}
+
+// row returns a new row of the tenant tn with the ID id and random values.
+func (w *world) row(tn tenant.Key, id int64) []types.Value {
+	name, _ := tn.Get()
+	vals := []types.Value{types.StringValue(name), types.Int64Value(id), types.Null(), types.Null(), types.Null(), types.Null(), types.Null()}
+	if w.r.IntN(6) > 0 {
+		vals[colStatus] = types.StringValue([]string{"open", "done", "held"}[w.r.IntN(3)])
+	}
+	if w.r.IntN(8) > 0 {
+		vals[colScore] = types.Int64Value(int64(w.r.IntN(1000)))
+	}
+	if w.r.IntN(4) > 0 {
+		n := []int{3, 200, 256, 257, 900}[w.r.IntN(5)]
+		vals[colNote] = types.StringValue(strings.Repeat(string(rune('a'+w.r.IntN(26))), n))
+	}
+	if w.r.IntN(3) > 0 {
+		vals[colDoc] = types.JSONValue(fmt.Sprintf(`{"k":%d}`, w.r.IntN(50)))
+	}
+	if w.r.IntN(5) > 0 {
+		vals[colRatio] = types.Float64Value(float64(w.r.IntN(10000)) / 7)
+	}
+	return vals
+}
+
+// snapshot returns a snapshot of the state, with its projection when col is
+// true, whose reads of single keys points counts by their kinds.
+func (w *world) snapshot(col bool, points map[keys.Kind]int) *colSnap {
+	s := &colSnap{values: maps.Clone(w.values), points: points}
+	if col {
+		s.proj = w.proj
+	}
+	return s
+}
+
+// tx returns a transaction over a snapshot of the state, as snapshot does.
+func (w *world) tx(col bool, points map[keys.Kind]int) *txn.Tx {
+	lead := &colLeader{counters: maps.Clone(w.counters)}
+	return txn.New(w.snapshot(col, points), lead, account.NewRequest(context.Background(), tenant.Key{}, account.User))
+}
+
+// commit writes the changes that write makes in a transaction to the
+// state, as the commit of the transaction does.
+func (w *world) commit(write func(tx *txn.Tx, acct *account.Statement)) {
+	w.t.Helper()
+	lead := &colLeader{counters: w.counters}
+	tx := txn.New(w.snapshot(false, nil), lead, account.NewRequest(context.Background(), tenant.Key{}, account.User))
+	defer func() { _ = tx.Close() }()
+	write(tx, tx.Statement(0))
+	req, failure, err := tx.Request()
+	if err != nil || failure != nil {
+		w.t.Fatalf("the request of the commit: %v, %v", failure, err)
+	}
+	for _, m := range req.Mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			w.values[string(m.Key)] = bytes.Clone(m.Value)
+		case logentry.TableDelete:
+			delete(w.values, string(m.Key))
+		case logentry.TableDeleteRange:
+			for k := range w.values {
+				if k >= string(m.Lower) && k < string(m.Upper) {
+					delete(w.values, k)
+				}
+			}
+		default:
+			w.t.Fatalf("the commit has the mutation %T", m)
+		}
+	}
+	for _, e := range req.BitmapEdits {
+		merged, err := bitmap.ApplyChunk(w.values[string(e.Key)], e.Set, e.Clear)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		if len(merged) == 0 {
+			delete(w.values, string(e.Key))
+		} else {
+			w.values[string(e.Key)] = merged
+		}
+	}
+	for k, n := range w.counters {
+		v, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: n})
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		w.values[k] = v
+	}
+}
+
+// insert adds n rows to each tenant.
+func (w *world) insert(n int) {
+	w.commit(func(tx *txn.Tx, acct *account.Statement) {
+		for _, tn := range w.tenants {
+			for range n {
+				w.nextID++
+				w.apply(tx, acct, access.Change{New: w.encode(w.row(tn, w.nextID))})
+			}
+		}
+	})
+}
+
+func (w *world) encode(values []types.Value) *access.Row {
+	w.t.Helper()
+	row, err := access.Encode(w.tbl, values)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return &row
+}
+
+func (w *world) apply(tx *txn.Tx, acct *account.Statement, c access.Change) {
+	w.t.Helper()
+	if err := access.ApplyBitmap(tx, acct, &w.tbl, "VALUES", c); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// change makes n random changes of the rows of the state through tx: a
+// change of the values of a row, a delete, a delete and an insert of its
+// key, or an insert.
+func (w *world) change(tx *txn.Tx, acct *account.Statement, n int) {
+	w.t.Helper()
+	var rows []access.Row
+	err := access.Scan(tx, acct, w.tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
+		rows = append(rows, row)
+		return true, nil
+	})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for range n {
+		old := rows[w.r.IntN(len(rows))]
+		tn, err := tenant.Parse(typestest.TenantTypeID, old.Values[colTenant].AsString(), "the tenant ID")
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		next := w.row(tn, old.Values[colID].AsInt64())
+		switch w.r.IntN(4) {
+		case 0:
+			w.apply(tx, acct, access.Change{Old: &old, New: w.encode(next)})
+		case 1:
+			w.apply(tx, acct, access.Change{Old: &old})
+		case 2:
+			w.apply(tx, acct, access.Change{Old: &old})
+			w.apply(tx, acct, access.Change{New: w.encode(next)})
+		default:
+			w.nextID++
+			w.apply(tx, acct, access.Change{New: w.encode(w.row(tn, w.nextID))})
+		}
+		// The changes of a scan read the rows of the state before them.
+		rows = slices.DeleteFunc(rows, func(r access.Row) bool { return types.Equal(r.Values[colID], old.Values[colID]) })
+	}
+}
+
+// seal seals the rows of the tenant tn up to its highest Row ID, and the
+// rows of its tenant b up to half of it.
+func (w *world) seal(tn tenant.Key, half bool, rgRows int) {
+	w.t.Helper()
+	k, err := keyspace.RowIdCounterKey(uint64(w.tbl.Def.ID), w.kt(tn))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	upTo := w.counters[string(k)]
+	if half {
+		upTo /= 2
+	}
+	if err := w.proj.Seal(w.tbl, w.kt(tn), upTo, rgRows, w.snapshot(false, nil)); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// markChanged marks the sealed rows that the commits changed.
+func (w *world) markChanged() {
+	w.t.Helper()
+	for _, tn := range w.tenants {
+		if err := w.proj.MarkChanged(w.tbl, w.kt(tn), w.snapshot(false, nil)); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+// colSnap is a snapshot of the state of a world.
+type colSnap struct {
+	values map[string][]byte
+	proj   *accesstest.Projection
+	points map[keys.Kind]int
+}
+
+var _ txn.ColumnarSnapshot = (*colSnap)(nil)
+
+func (s *colSnap) Columnar() txn.ColumnarView {
+	if s.proj == nil {
+		return nil
+	}
+	return s.proj
+}
+
+func (s *colSnap) Get(key []byte) ([]byte, bool, error) {
+	if s.points != nil {
+		k, _ := keys.KindOf(key)
+		s.points[k]++
+	}
+	v, ok := s.values[string(key)]
+	return bytes.Clone(v), ok, nil
+}
+
+func (s *colSnap) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	for _, k := range slices.Sorted(maps.Keys(s.values)) {
+		if k < string(lower) || upper != nil && k >= string(upper) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(s.values[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *colSnap) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	ks := slices.Sorted(maps.Keys(s.values))
+	slices.Reverse(ks)
+	for _, k := range ks {
+		if k < string(lower) || upper != nil && k >= string(upper) {
+			continue
+		}
+		if err := fn([]byte(k), bytes.Clone(s.values[k])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *colSnap) LSN() logentry.LSN           { return 1 }
+func (s *colSnap) Taken() time.Time            { return time.Unix(0, 0) }
+func (s *colSnap) Catalog() *catalog.Version   { return catalog.NewVersions().Take(0) }
+func (s *colSnap) Check() error                { return nil }
+func (s *colSnap) Cursor() (txn.Cursor, error) { return colCursor{s}, nil }
+func (s *colSnap) Close() error                { return nil }
+func (s *colSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
+	return nil, errors.New("the snapshot of the test holds no event")
+}
+
+type colCursor struct{ s *colSnap }
+
+func (c colCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.s.Scan(lower, upper, fn)
+}
+func (c colCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.s.ScanReverse(lower, upper, fn)
+}
+func (c colCursor) Close() error { return nil }
+
+type colLeader struct{ counters map[string]uint64 }
+
+func (l *colLeader) NewObjectID() (uint64, error) { return 1, nil }
+func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+	if l.counters[string(m.Key)] >= limit {
+		return 0, nil
+	}
+	l.counters[string(m.Key)]++
+	return l.counters[string(m.Key)], nil
+}
+func (l *colLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {
+	l.counters[string(m.Key)] = max(l.counters[string(m.Key)], n)
+	return nil
+}
+
+// scanned is a row that a scan gave, as text, and its size.
+type scanned struct {
+	row  string
+	size int
+}
+
+func rowText(values []types.Value) string { return fmt.Sprint(values) }
+
+func sortedRows(rows []scanned) []scanned {
+	return slices.SortedFunc(slices.Values(rows), func(a, b scanned) int {
+		return cmp.Or(strings.Compare(a.row, b.row), cmp.Compare(a.size, b.size))
+	})
+}
+
+// sortedReads returns the reads of tx as text, in order.
+func sortedReads(tx *txn.Tx) []string {
+	var out []string
+	for _, r := range tx.Reads() {
+		out = append(out, fmt.Sprintf("%x-%x", r.Lower, r.Upper))
+	}
+	slices.Sort(out)
+	return out
+}
+
+func reads(tx *txn.Tx) []string {
+	var out []string
+	for _, r := range tx.Reads() {
+		out = append(out, fmt.Sprintf("%x-%x", r.Lower, r.Upper))
+	}
+	return out
+}
+
+// pending makes the same uncommitted changes in each transaction of txs.
+func (w *world) pending(seed uint64, txs ...*txn.Tx) {
+	for _, tx := range txs {
+		r := w.r
+		w.r = rand.New(rand.NewPCG(seed, 11))
+		next := w.nextID
+		w.change(tx, tx.Statement(0), 40)
+		w.r, w.nextID = r, next
+	}
+}
+
+// build returns a world with sealed and marked rows: the rows of the tenant
+// a sealed, those of b sealed up to half of them, and none of c, and then
+// changes of each.
+func build(t *testing.T, seed uint64) *world {
+	w := newWorld(t, seed)
+	w.insert(700)
+	w.seal(w.tenants[0], false, 300)
+	w.seal(w.tenants[1], true, 250)
+	w.commit(func(tx *txn.Tx, acct *account.Statement) { w.change(tx, acct, 300) })
+	w.insert(50)
+	w.markChanged()
+	return w
+}
+
+// A columnar scan of every row of each tenant, and of one tenant, gives the
+// rows of a scan of the KV Store with their sizes, in another order, and
+// records the same reads, after a seal, writes that mark sealed rows, rows
+// of the hot tail, and the uncommitted writes of the transaction.
+func TestAColumnarScanGivesTheRowsOfAScanOfTheKVStore(t *testing.T) {
+	for seed := range uint64(3) {
+		w := build(t, seed)
+		for _, ten := range append([]tenant.Key{{}}, w.tenants...) {
+			kvTx, colTx := w.tx(false, nil), w.tx(true, nil)
+			w.pending(seed, kvTx, colTx)
+			tbl := w.tbl
+			tbl.Tenant = ten
+			rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+			var want, got []scanned
+			kvTx.Statement(1)
+			if err := access.Scan(kvTx, kvTx.Statement(1), tbl, rng, nil, colSource("rows"), func(row access.Row, size int) (bool, error) {
+				want = append(want, scanned{rowText(row.Values), size})
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			opts := &access.ColumnarScan{Columnar: colTx}
+			if err := access.ScanColumnar(colTx, colTx.Statement(1), tbl, rng, colSource("rows"), opts, func(row access.Row, size int) (bool, error) {
+				got = append(got, scanned{rowText(row.Values), size})
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(sortedRows(got), sortedRows(want)) {
+				t.Errorf("seed %d, tenant %v: the columnar scan gives %d rows, and the scan of the KV Store %d other rows", seed, ten, len(got), len(want))
+			}
+			if !slices.Equal(reads(colTx), reads(kvTx)) {
+				t.Errorf("seed %d, tenant %v: the columnar scan reads %v, and the scan of the KV Store %v", seed, ten, reads(colTx), reads(kvTx))
+			}
+			_ = kvTx.Close()
+			_ = colTx.Close()
+		}
+	}
+}
+
+// A scan of the candidates of a bitmap reads the sealed rows from the files,
+// in the order of their Row IDs, with the same rows and the same reads as a
+// scan of the KV Store, and the reads of the row_id_map and of the rows
+// stay records: with no write after the seal, it reads no key of the
+// row_id_map and no row. An unordered scan reads many candidates of the KV
+// Store in the order of their keys, with no read of the row_id_map.
+func TestABitmapScanReadsTheSealedRowsFromTheFiles(t *testing.T) {
+	where := &access.BitmapExpr{Kind: access.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []access.Bound{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []access.Bound{{Value: types.Int64Value(700)}}}
+	var cols []int
+	scan := func(tx *txn.Tx, tbl access.Table, col bool, unordered bool) []scanned {
+		t.Helper()
+		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Unordered: unordered, Columns: cols}
+		if col {
+			opts.Columnar = &access.ColumnarScan{Columnar: tx, Columns: cols}
+		}
+		var out []scanned
+		if err := access.ScanBitmap(tx, tx.Statement(1), tbl, opts, func(row access.Row, size int) (bool, error) {
+			out = append(out, scanned{rowText(row.Values), size})
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for seed := range uint64(3) {
+		w := build(t, seed)
+		for _, ten := range w.tenants {
+			tbl := w.tbl
+			tbl.Tenant = ten
+			kvTx, colTx, wideTx := w.tx(false, nil), w.tx(true, nil), w.tx(true, nil)
+			w.pending(seed, kvTx, colTx, wideTx)
+			want := scan(kvTx, tbl, false, false)
+			if got := scan(colTx, tbl, true, false); !slices.Equal(got, want) {
+				t.Errorf("seed %d, tenant %v: the bitmap scan of the files gives %d rows, and of the KV Store %d other rows", seed, ten, len(got), len(want))
+			}
+			if !slices.Equal(reads(colTx), reads(kvTx)) {
+				t.Errorf("seed %d, tenant %v: the bitmap scan of the files reads %d ranges, and of the KV Store %d other ranges", seed, ten, len(colTx.Reads()), len(kvTx.Reads()))
+			}
+			if got := scan(wideTx, tbl, true, true); !slices.Equal(sortedRows(got), sortedRows(want)) {
+				t.Errorf("seed %d, tenant %v: the unordered bitmap scan gives %d rows, and the scan of the KV Store %d other rows", seed, ten, len(got), len(want))
+			}
+			if !slices.Equal(sortedReads(wideTx), sortedReads(kvTx)) {
+				t.Errorf("seed %d, tenant %v: the unordered bitmap scan reads other ranges than the scan of the KV Store", seed, ten)
+			}
+		}
+	}
+
+	// With no write after the seal, the rows of the columns of the files
+	// come from the files alone.
+	cols = []int{colTenant, colID, colStatus, colScore, colRatio}
+	w := newWorld(t, 9)
+	w.insert(700)
+	for _, tn := range w.tenants {
+		w.seal(tn, false, 300)
+	}
+	tbl := w.tbl
+	tbl.Tenant = w.tenants[0]
+	points := map[keys.Kind]int{}
+	tx := w.tx(true, points)
+	got := scan(tx, tbl, true, false)
+	if len(got) == 0 || points[keys.RowIdMap] != 0 || points[keys.TableRow] != 0 {
+		t.Errorf("a bitmap scan of %d sealed rows reads %d keys of the row_id_map and %d rows", len(got), points[keys.RowIdMap], points[keys.TableRow])
+	}
+
+	// A table with no projection: many candidates come in one pass over
+	// the rows, with no read of the row_id_map.
+	cols = nil
+	w = newWorld(t, 10)
+	w.insert(700)
+	points = map[keys.Kind]int{}
+	tx = w.tx(true, points)
+	kvTx := w.tx(false, nil)
+	want := scan(kvTx, tbl, false, false)
+	got = scan(tx, tbl, true, true)
+	if len(want) < 64 || !slices.Equal(sortedRows(got), sortedRows(want)) || points[keys.RowIdMap] != 0 {
+		t.Errorf("an unordered bitmap scan of %d candidates gives %d rows, and reads %d keys of the row_id_map", len(want), len(got), points[keys.RowIdMap])
+	}
+	if !slices.Equal(sortedReads(tx), sortedReads(kvTx)) {
+		t.Errorf("an unordered bitmap scan of a table with no projection reads other ranges than the scan of the KV Store")
+	}
+}
+
+// A columnar scan reads no row of the KV Store for a column that the files
+// hold, gives lateValue in a late column whose value the files do not hold,
+// and Materialize then reads the row. Zones skip the Row Groups whose
+// values are out of the bounds.
+func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
+	w := newWorld(t, 4)
+	w.insert(1000)
+	for _, tn := range w.tenants {
+		w.seal(tn, false, 200)
+	}
+	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+
+	points := map[keys.Kind]int{}
+	tx := w.tx(true, points)
+	n := 0
+	opts := &access.ColumnarScan{Columnar: tx, Columns: []int{colTenant, colID, colScore, colRatio}}
+	if err := access.ScanColumnar(tx, tx.Statement(0), w.tbl, rng, colSource("rows"), opts, func(access.Row, int) (bool, error) {
+		n++
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3000 || points[keys.TableRow] != 0 {
+		t.Errorf("a columnar scan of the columns of the files gives %d rows, and reads %d rows of the KV Store", n, points[keys.TableRow])
+	}
+
+	kvTx := w.tx(false, nil)
+	want := map[string]bool{}
+	if err := access.Scan(kvTx, kvTx.Statement(0), w.tbl, rng, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
+		want[rowText(row.Values)] = true
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	points = map[keys.Kind]int{}
+	tx = w.tx(true, points)
+	late, fetched := 0, 0
+	opts = &access.ColumnarScan{Columnar: tx, Late: []int{colNote, colDoc}}
+	err := access.ScanColumnar(tx, tx.Statement(0), w.tbl, rng, colSource("rows"), opts, func(row access.Row, _ int) (bool, error) {
+		if access.IsLate(row.Values[colNote]) || access.IsLate(row.Values[colDoc]) {
+			late++
+		}
+		if row.Values[colScore].IsNull() || row.Values[colScore].AsInt64() >= 10 {
+			return true, nil
+		}
+		before := points[keys.TableRow]
+		if err := access.Materialize(tx, w.tbl, row.Values, []int{colNote, colDoc}); err != nil {
+			return false, err
+		}
+		fetched += points[keys.TableRow] - before
+		if !want[rowText(row.Values)] {
+			t.Errorf("Materialize gives %v, which no row of the KV Store is", row.Values)
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if late == 0 || fetched == 0 || points[keys.TableRow] != fetched {
+		t.Errorf("a scan with late columns gives %d rows with late values, Materialize reads %d rows, and the scan %d rows", late, fetched, points[keys.TableRow])
+	}
+
+	w.proj.RowGroups = 0
+	tx = w.tx(true, nil)
+	opts = &access.ColumnarScan{Columnar: tx, Columns: []int{colTenant, colID, colScore}, Zones: []access.ZoneBound{{Pos: colScore, Lo: zone(t, 2000), LoIncl: true}}}
+	if err := access.ScanColumnar(tx, tx.Statement(0), w.tbl, rng, colSource("rows"), opts, func(row access.Row, _ int) (bool, error) {
+		if v := row.Values[colScore]; !v.IsNull() && v.AsInt64() >= 2000 {
+			t.Errorf("a scan of a Row Group whose zone is out of the bound gives %v", row.Values)
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w.proj.RowGroups != 0 {
+		t.Errorf("a scan of a bound that no Row Group holds opens %d Row Groups", w.proj.RowGroups)
+	}
+}
+
+func zone(t *testing.T, n int64) []byte {
+	b, ok := access.ZoneValue(types.Of(types.Int64), types.Int64Value(n))
+	if !ok {
+		t.Fatal("ZoneValue of an INT64")
+	}
+	return b
+}
+
+// A columnar scan fails with the error of a read of a file, and gives no
+// row of it.
+func TestAColumnarScanFailsWithTheErrorOfAFile(t *testing.T) {
+	w := newWorld(t, 5)
+	w.insert(300)
+	w.seal(w.tenants[0], false, 100)
+	corrupt := errors.New("the chunk does not have its checksum")
+	w.proj.Corrupt = corrupt
+	tx := w.tx(true, nil)
+	tbl := w.tbl
+	tbl.Tenant = w.tenants[0]
+	opts := &access.ColumnarScan{Columnar: tx}
+	err := access.ScanColumnar(tx, tx.Statement(0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
+		return true, nil
+	})
+	if !errors.Is(err, corrupt) {
+		t.Errorf("a columnar scan of a corrupt file fails with %v, want %v", err, corrupt)
+	}
+}

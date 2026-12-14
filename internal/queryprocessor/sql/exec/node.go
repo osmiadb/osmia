@@ -79,6 +79,11 @@ func (r *run) oneRow(_ *plan.OneRow, _ *bind.Env, _ []types.Value, out emit) err
 // filter runs the Filter n: it passes the rows of its input for which its
 // condition is TRUE.
 func (r *run) filter(n *plan.Filter, env *bind.Env, left []types.Value, out emit) error {
+	if s, ok := n.Input.(*plan.Scan); ok {
+		if done, err := r.colFilter(n, s, env, left, out); done {
+			return err
+		}
+	}
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		ok, err := holds(n.Cond, row, env)
 		if err != nil || !ok {

@@ -150,10 +150,19 @@ statements {
   result {}
 }
 statements {
-  name: "REDRIVE CONSUMER"
+  name: "INSERT INTO dead_letters()"
+  class: "stream_dml"
+  result {
+    count: "The number of the events that it put in the DLQ"
+    rows: "The rows of `RETURNING`"
+  }
+}
+statements {
+  name: "REDRIVE FROM dead_letters()"
   class: "stream_dml"
   result {
     count: "The number of the events that it moved back from the DLQ"
+    rows: "The rows of `RETURNING`"
   }
 }
 statements {
@@ -375,3 +384,4 @@ retired: "CREATE INDEX"
 retired: "ALTER INDEX"
 retired: "DROP INDEX"
 retired: "CREATE APPEND ONLY TABLE"
+retired: "REDRIVE CONSUMER"

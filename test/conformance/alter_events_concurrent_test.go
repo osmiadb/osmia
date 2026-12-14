@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -39,6 +40,16 @@ func eventsSetUp(t *testing.T, cl *client, kind string) string {
 		return "evw"
 	}
 	return "ev"
+}
+
+// dlqOwnerOf returns the OBJECT_NOT_FOUND of the owner of the DLQ that
+// eventsSetUp gives for the kind kind: the Consumer evw of a Stream, or the
+// Queue ev.
+func dlqOwnerOf(kind string) failure {
+	if kind == "STREAM" {
+		return notFoundOf("CONSUMER", "public.evw")
+	}
+	return notFoundOf("QUEUE", "public.ev")
 }
 
 // eventsTearDown drops what eventsSetUp created, but the nominal type.
@@ -105,8 +116,20 @@ var eventsCases = []eventsCase{
 		changes: []string{"DROP COLUMN e"}, want: conflicts},
 	{name: "DROP COLUMN of a column that FROM the Stream read", steps: []string{"SELECT e FROM ev", "INSERT INTO evp (code, name) VALUES ('q', 'q')"},
 		changes: []string{"DROP COLUMN e"}, want: conflicts, stream: true},
-	{name: "DROP COLUMN of a column that the WHERE of a REDRIVE read", steps: []string{"REDRIVE CONSUMER evw WHERE e IS NULL", "INSERT INTO evp (code, name) VALUES ('q', 'q')"},
-		changes: []string{"DROP COLUMN e"}, want: conflicts, stream: true},
+	{name: "DROP COLUMN of a column that the WHERE of a REDRIVE read", steps: []string{"REDRIVE FROM dead_letters($dlq) WHERE e IS NULL", "INSERT INTO evp (code, name) VALUES ('q', 'q')"},
+		changes: []string{"DROP COLUMN e"}, want: conflicts},
+	{name: "SET DEFAULT of a column that an INSERT INTO dead_letters() left out", steps: []string{"INSERT INTO dead_letters($dlq) (k) VALUES (1)"},
+		changes: []string{"ALTER COLUMN v SET DEFAULT 'y'"}, want: conflicts},
+	{name: "DROP EXPRESSION of a generated column that an INSERT INTO dead_letters() computed", steps: []string{"INSERT INTO dead_letters($dlq) (k, v) VALUES (1, 'b')"},
+		changes: []string{"ALTER COLUMN g DROP EXPRESSION"}, want: conflicts},
+	{name: "SET DATA TYPE of a column that an INSERT INTO dead_letters() wrote", steps: []string{"INSERT INTO dead_letters($dlq) (k, v, at) VALUES (1, 'b', '2026-01-15T10:00:00+09:00')"},
+		changes: []string{"ALTER COLUMN at SET DATA TYPE Nullable(ev_at)"}, want: conflicts},
+	{name: "DROP COLUMN of a column that an INSERT INTO dead_letters() wrote", steps: []string{"INSERT INTO dead_letters($dlq) (k, v, d) VALUES (1, 'b', 5)"},
+		changes: []string{"DROP COLUMN d"}, want: droppedD},
+	{name: "DROP COLUMN of a column that RETURNING of an INSERT INTO dead_letters() read", steps: []string{"INSERT INTO dead_letters($dlq) (k, v) VALUES (1, 'b') RETURNING k, e"},
+		changes: []string{"DROP COLUMN e"}, want: conflicts},
+	{name: "ADD CHECK on the events of an INSERT INTO dead_letters()", steps: []string{"INSERT INTO dead_letters($dlq) (k, v) VALUES (1, 'b')"},
+		changes: []string{"ADD COLUMN c2 STRING DEFAULT 'V1'", "ADD CONSTRAINT c2_ok CHECK (c2 = 'V1')"}, want: conflicts},
 	{name: "DROP LINK of a LINK that scheduled_events() followed", steps: []string{"SELECT ev.pl.name FROM scheduled_events(ev)", "EMIT INTO ev (k, v) VALUES (1, 'b')" + later},
 		changes: []string{"DROP LINK pl"}, want: droppedPl},
 	{name: "ADD CHECK on the events of an EMIT", steps: []string{"EMIT INTO ev (k, v) VALUES (1, 'b')" + later},
@@ -125,16 +148,17 @@ func alterEvents(kind string, changes ...string) []*osmiav1.SqlStep {
 // An interactive transaction that wrote, and that used a part of the
 // definition of a column of the events of a Stream or a Queue that another
 // client changed after its begin, fails its commit with TX_CONFLICT, which
-// names the object, and emits nothing: the DEFAULT of a column that an EMIT
-// left out, the expression of a generated column that it computed, and the
-// type of a column that it wrote, with the fields of a Struct. So does one
-// that read a column that the change dropped through *, in
-// scheduled_events(), dead_letters(), RETURNING, FROM the Stream, and the
-// WHERE of a REDRIVE, one that followed a LINK that the change dropped,
-// which names the LINK, and one whose events a CHECK constraint that the
-// change added would check. One that wrote a column that the change
-// dropped fails with OBJECT_NOT_FOUND, which names the column. One that
-// only read, and one that used no part that the changes changed, commit.
+// names the object, and emits nothing, and puts no event in a DLQ: the
+// DEFAULT of a column that an EMIT or an INSERT INTO dead_letters() left
+// out, the expression of a generated column that it computed, and the type
+// of a column that it wrote, with the fields of a Struct. So does one that
+// read a column that the change dropped through *, in scheduled_events(),
+// dead_letters(), RETURNING, FROM the Stream, and the WHERE of a REDRIVE,
+// one that followed a LINK that the change dropped, which names the LINK,
+// and one whose events a CHECK constraint that the change added would
+// check. One that wrote a column that the change dropped fails with
+// OBJECT_NOT_FOUND, which names the column. One that only read, and one
+// that used no part that the changes changed, commit.
 func TestAChangeOfTheEventsDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -153,6 +177,7 @@ func TestAChangeOfTheEventsDecidesTheCommitOfAnInteractiveTransaction(t *testing
 				cl.execDDL(t, alterEvents(kind, tc.changes...)...)
 				checkFailure(t, "the commit of a transaction of the "+kind+" across "+tc.name, tx.commit(t), tc.want(kind))
 				cl.checkBoth(t, "SELECT k FROM scheduled_events(ev)", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}}, nil, false)
+				cl.checkBoth(t, "SELECT k FROM dead_letters("+dlq+")", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}}, nil, false)
 				eventsTearDown(t, cl, kind)
 			}
 			for _, tc := range []struct {
@@ -265,7 +290,10 @@ func TestAChangeOfTheEventsRunsABatchAgain(t *testing.T) {
 // or a Queue commits as an EMIT after the change. An event that left out a
 // column that the change added without NULL and then without a DEFAULT
 // fails the commit with NOT_NULL_VIOLATION, which names the column, and
-// the transaction emits nothing. An event that left out a column with
+// the transaction emits nothing. An event of INSERT INTO dead_letters()
+// follows the same rules: it fails with NOT_NULL_VIOLATION, which names the
+// Consumer or the Queue, and puts nothing in the DLQ, or gets the DEFAULT
+// of the added column at the commit. An event that left out a column with
 // DEFAULT now() gets the transaction time, which now() of the transaction
 // gives too. A batch gives the same.
 func TestAnAddedColumnFollowsItsDefinitionAtTheCommit(t *testing.T) {
@@ -288,6 +316,27 @@ func TestAnAddedColumnFollowsItsDefinitionAtTheCommit(t *testing.T) {
 				cl.checkBoth(t, "SELECT k FROM scheduled_events(ev)", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}}, nil, false)
 				eventsTearDown(t, cl, kind)
 
+				dlq := eventsSetUp(t, cl, kind)
+				got, _ = heldTx(t, cl, control, sqlBatch("INSERT INTO dead_letters("+dlq+") (k, v) VALUES (1, 'a')"), func() {
+					cl.execDDL(t, alterEvents(kind, "ADD COLUMN c4 INT64 DEFAULT 7", "ALTER COLUMN c4 DROP DEFAULT")...)
+				})
+				want.metadata = maps.Clone(dlqOwnerOf(kind).metadata)
+				want.metadata["column"] = "c4"
+				checkFailure(t, "an INSERT INTO dead_letters() of the "+kind+" across ADD COLUMN and DROP DEFAULT", got, want)
+				cl.checkBoth(t, "SELECT k FROM dead_letters("+dlq+")", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}}, nil, false)
+				eventsTearDown(t, cl, kind)
+
+				dlq = eventsSetUp(t, cl, kind)
+				got, _ = heldTx(t, cl, control, sqlBatch("INSERT INTO dead_letters("+dlq+") (k, v) VALUES (3, 'c')"), func() {
+					cl.execDDL(t, alterEvents(kind, "ADD COLUMN c6 INT64 DEFAULT 7", "ALTER COLUMN c6 SET DEFAULT 8")...)
+				})
+				if got.code != 0 {
+					t.Errorf("an INSERT INTO dead_letters() of the %s across ADD COLUMN = %v, want it to commit", kind, got)
+				}
+				cl.checkBoth(t, "SELECT k, c6 FROM dead_letters("+dlq+")", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}, {Name: "c6", Type: "INT64"}},
+					[]*osmiav1.Row{values(int64Value(3), int64Value(8))}, false)
+				eventsTearDown(t, cl, kind)
+
 				eventsSetUp(t, cl, kind)
 				got, _ = heldTx(t, cl, control, sqlBatch("EMIT INTO ev (k, v, at) VALUES (2, 'b', now())"+later), func() {
 					cl.execDDL(t, alterEvents(kind, "ADD COLUMN c5 TIMESTAMP DEFAULT now()")...)
@@ -305,7 +354,9 @@ func TestAnAddedColumnFollowsItsDefinitionAtTheCommit(t *testing.T) {
 
 // An interactive transaction whose begin is before DROP STREAM or DROP
 // QUEUE commits in the order of the commits. One that emitted into the
-// object fails with OBJECT_NOT_FOUND, which names the object. One that read
+// object fails with OBJECT_NOT_FOUND, which names the object, and one that
+// inserted into its DLQ with OBJECT_NOT_FOUND, which names the Consumer or
+// the Queue. One that read
 // its events and wrote another table fails with TX_CONFLICT, and writes
 // nothing. One that only read its events commits.
 func TestADropOfTheEventsDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) {
@@ -320,6 +371,7 @@ func TestADropOfTheEventsDecidesTheCommitOfAnInteractiveTransaction(t *testing.T
 				want  failure
 			}{
 				{"emitted", []string{"EMIT INTO ev (k, v) VALUES (1, 'a')" + later}, notFoundOf(kind, "public.ev")},
+				{"inserted into the DLQ", []string{"INSERT INTO dead_letters($dlq) (k, v) VALUES (1, 'a')"}, dlqOwnerOf(kind)},
 				{"read the events and wrote another table", []string{"SELECT * FROM scheduled_events(ev)", "INSERT INTO evp (code, name) VALUES ('q', 'q')"},
 					failure{code: connect.CodeAborted, reason: "TX_CONFLICT"}},
 				{"only read the events", []string{"SELECT * FROM scheduled_events(ev)", "SELECT k FROM dead_letters($dlq)"}, failure{}},

@@ -158,6 +158,9 @@ func (in *TableIncoming) ColumnReadName(pos int, isPK bool) ReadName {
 // events.
 type StreamRef struct {
 	// Kind is KindStream or KindQueue, and ID the object ID of the object.
+	// It is KindConsumer for the events that a statement writes to the DLQ
+	// of a Consumer, with the ID of its Stream: the errors of the events
+	// then name the Consumer.
 	Kind ObjectKind
 	ID   ObjectID
 	// Events is the definition of the events of the object. It can be
@@ -177,10 +180,14 @@ type StreamRef struct {
 }
 
 // ObjectType returns the type of the object of s, as an error names it:
-// STREAM or QUEUE.
+// STREAM, QUEUE, or CONSUMER.
 func (s StreamRef) ObjectType() string {
-	if s.Kind == KindQueue {
+	switch s.Kind {
+	case KindQueue:
 		return ObjectQueue
+	case KindConsumer:
+		return ObjectConsumer
+	case KindNamespace, KindTable, KindStream, KindType:
 	}
 	return ObjectStream
 }

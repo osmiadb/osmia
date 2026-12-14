@@ -902,9 +902,13 @@ func (b *metaBindView) Settle(commitrequest.ConsumerSettle) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
-func (b *metaBindView) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+func (b *metaBindView) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
 	b.mv.wroteOnce()
 	return nil, b.mv.wrote()
+}
+func (b *metaBindView) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
+	b.mv.wroteOnce()
+	return 0, b.mv.wrote()
 }
 func (b *metaBindView) Seek(commitrequest.ConsumerSeek, string) error {
 	b.mv.wroteOnce()
@@ -2194,9 +2198,13 @@ func (mv *MultiView) Settle(commitrequest.ConsumerSettle) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }
-func (mv *MultiView) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+func (mv *MultiView) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
 	mv.wroteOnce()
 	return nil, mv.wrote()
+}
+func (mv *MultiView) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
+	mv.wroteOnce()
+	return 0, mv.wrote()
 }
 func (mv *MultiView) Seek(commitrequest.ConsumerSeek, string) error {
 	mv.wroteOnce()

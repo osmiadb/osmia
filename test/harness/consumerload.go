@@ -395,7 +395,7 @@ func (p *planner) redriveOp(rng *rand.Rand) txOp {
 	if rng.IntN(4) == 0 {
 		consumer = cwWorkName
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE CONSUMER " + consumer + dlqSelection(rng)}})}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + consumer + ")" + dlqSelection(rng)}})}
 }
 
 // dlqDeleteOp returns a batch of the tenant tn that deletes events from the

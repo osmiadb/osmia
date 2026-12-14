@@ -219,7 +219,7 @@ func serialLeftOut(sql string) bool {
 		return false
 	}
 	switch s := p.Statement.(type) {
-	case *syntax.Cancel, *syntax.Settle, *syntax.RedriveConsumer, *syntax.SeekConsumer:
+	case *syntax.Cancel, *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
 		return true
 	case *syntax.Delete:
 		return s.DeadLetters != nil

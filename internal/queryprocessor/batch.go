@@ -347,12 +347,12 @@ func (l *uncommittedLeader) number(key []byte) (uint64, error) {
 // errDryRunDeferred is the failure of a statement of a dry run whose
 // RETURNING reads a value that only the commit gives. A dry run does not
 // commit, so it has no such value to return.
-var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT in a dry run cannot read _seq, _emitted_at, _visible_at, or _caused_by, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
+var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT or of INSERT INTO dead_letters() in a dry run cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
 
 // errInteractiveDeferred is the failure of a statement of an interactive
 // transaction before its commit whose RETURNING reads a value that only the
 // commit gives. Its result goes to the client before the commit.
-var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT in an interactive transaction before its commit cannot read _seq, _emitted_at, _visible_at, or _caused_by, whose values the commit gives; send the statement in the steps of CommitTx to read them")
+var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT or of INSERT INTO dead_letters() in an interactive transaction before its commit cannot read _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by, whose values the commit gives; send the statement in the steps of CommitTx to read them")
 
 // readOnlyStatement returns INVALID_REQUEST when parsed is not a statement
 // that a read-only transaction runs: SELECT, or EXPLAIN of a SELECT.
@@ -666,7 +666,7 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 	if err != nil {
 		return exec.Result{}, err
 	}
-	if e, ok := p.(*plan.Emit); ok && deferred != nil && slices.Contains(e.Deferred, true) {
+	if deferred != nil && readsCommitted(p) {
 		return exec.Result{}, deferred
 	}
 	res, err := exec.ExecutePage(tx, acct, p, values, lead, page)
@@ -680,6 +680,18 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 		return exec.Result{}, err
 	}
 	return res, nil
+}
+
+// readsCommitted reports whether RETURNING of the plan p of a statement
+// that adds events reads a value that only the commit gives.
+func readsCommitted(p plan.Plan) bool {
+	switch p := p.(type) {
+	case *plan.Emit:
+		return slices.Contains(p.Deferred, true)
+	case *plan.InsertDeadLetters:
+		return slices.Contains(p.Deferred, true)
+	}
+	return false
 }
 
 // parse parses the statement sql, and checks that the RPC rpc can send it,

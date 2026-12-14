@@ -207,8 +207,9 @@ func (p *parser) returning() []*SelectItem {
 }
 
 // startJob parses START JOB ALTER TABLE <table> <action>, and START JOB
-// [CROSS TENANT] followed by UPDATE, DELETE from a table, or INSERT into a
-// table.
+// [CROSS TENANT] followed by UPDATE, DELETE from a table, or INSERT. An
+// INSERT INTO dead_letters() parses too: the binder rejects it with
+// INVALID_REQUEST.
 func (p *parser) startJob() *StartJob {
 	j := &StartJob{At: p.advance().pos}
 	p.expectKeyword("JOB")
@@ -228,7 +229,7 @@ func (p *parser) startJob() *StartJob {
 		j.Statement = p.update()
 	case isWord(t, "DELETE") && !p.startsDeadLetters(2):
 		j.Statement = p.delete()
-	case isWord(t, "INSERT") && !p.startsDeadLettersInsert(2):
+	case isWord(t, "INSERT"):
 		j.Statement = p.insert()
 	case j.CrossTenant:
 		p.unexpected("UPDATE, DELETE FROM <table>, or INSERT INTO <table>")

@@ -323,7 +323,7 @@ func (c *txChecker) redriveDrains() uint64 {
 			if next.Worker != op.Worker || next.Request == nil || next.Request.Life != op.Request.Life || next.Request.Tenant != op.Request.Tenant || len(c.statements[j]) == 0 {
 				continue
 			}
-			r, ok := c.statements[j][0].(*syntax.RedriveConsumer)
+			r, ok := c.statements[j][0].(*syntax.Redrive)
 			if !ok || r.Limit == nil {
 				break
 			}

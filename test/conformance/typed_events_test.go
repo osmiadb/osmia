@@ -205,7 +205,7 @@ func TestTheReadsOfEventsFollowTheLinksOfTheirStream(t *testing.T) {
 
 		// A REDRIVE and a DELETE FROM dead_letters() of a tenant follow the
 		// LINK to the SHARED table in WHERE and in RETURNING.
-		counted(t, "the REDRIVE of the events of the plan basic", cl.emitIn(t, "acme", sqlStep("REDRIVE CONSUMER w WHERE w.pl.name = 'basic'")), 1)
+		counted(t, "the REDRIVE of the events of the plan basic", cl.emitIn(t, "acme", sqlStep("REDRIVE FROM dead_letters(w) WHERE w.pl.name = 'basic'")), 1)
 		cs.credit(t, 2)
 		for _, m := range cs.take(t, 2) {
 			cl.settleOK(t, termAction(m.GetReceipt(), ""))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -283,7 +284,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	s := p.Stream
 	useEvents(r.tx, s)
 	first := r.tx.Emits()
-	var ret emitReturning
+	var ret eventReturning
 	if p.Items != nil {
 		ret = newEmitReturning(p, r.acct)
 	}
@@ -300,7 +301,15 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		if !done.Ignored {
 			n++
 			if p.Items != nil {
-				if err := ret.add(e, done.Receipt, env); err != nil {
+				rv := types.Null()
+				if done.Receipt != "" {
+					rv = types.StringValue(done.Receipt)
+				}
+				values, err := access.EventValues(e, s.Events.Columns, rv)
+				if err != nil {
+					return err
+				}
+				if err := ret.add(values, env); err != nil {
 					return err
 				}
 			}
@@ -655,11 +664,17 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	return Result{Count: 1}, nil
 }
 
-// emitReturning collects the rows of RETURNING of an EMIT.
-type emitReturning struct {
-	p    *plan.Emit
-	acct *account.Statement
-	rows [][]types.Value
+// eventReturning collects the rows of RETURNING of a statement that adds
+// events: an EMIT, or an INSERT INTO dead_letters().
+type eventReturning struct {
+	items []*bind.Expr
+	// late says, for each item, that it reads a value that the commit
+	// gives, and committed returns those values of an event by their
+	// positions in the row of the event.
+	late      []bool
+	committed func(commitrequest.AssignedEmit) (map[int]types.Value, error)
+	acct      *account.Statement
+	rows      [][]types.Value
 	// deferred is true when an item reads a value that the commit gives.
 	// events holds the row of each event, when an item that is not one of
 	// those columns alone reads one of them, and is nil otherwise.
@@ -667,44 +682,41 @@ type emitReturning struct {
 	events   [][]types.Value
 }
 
-// newEmitReturning returns the collector of the rows of RETURNING of the
-// EMIT p, which holds them in acct.
-func newEmitReturning(p *plan.Emit, acct *account.Statement) emitReturning {
-	ret := emitReturning{p: p, acct: acct, rows: [][]types.Value{}}
-	for i, d := range p.Deferred {
+// newEventReturning returns the collector of the rows of the items of
+// RETURNING, which holds them in acct. late and committed are as
+// eventReturning says, and slots holds the positions of the values that
+// committed gives.
+func newEventReturning(items []*bind.Expr, late []bool, slots []int, committed func(commitrequest.AssignedEmit) (map[int]types.Value, error), acct *account.Statement) eventReturning {
+	ret := eventReturning{items: items, late: late, committed: committed, acct: acct, rows: [][]types.Value{}}
+	for i, d := range late {
 		if !d {
 			continue
 		}
 		ret.deferred = true
-		if !committedColumn(p.Items[i]) {
+		if !slices.Contains(slots, items[i].Slot) {
 			ret.events = [][]types.Value{}
 		}
 	}
 	return ret
 }
 
-// committedColumn reports whether x is one of the columns _seq, _emitted_at,
-// _visible_at, and _caused_by alone.
-func committedColumn(x *bind.Expr) bool {
-	return x.Slot == catalog.SeqColumn || x.Slot == catalog.EmittedAtColumn || x.Slot == catalog.VisibleAtColumn || x.Slot == catalog.CausedByColumn
+// newEmitReturning returns the collector of the rows of RETURNING of the
+// EMIT p, which holds them in acct.
+func newEmitReturning(p *plan.Emit, acct *account.Statement) eventReturning {
+	return newEventReturning(p.Items, p.Deferred, emitCommitted, committedValues, acct)
 }
 
-// add adds the row of RETURNING of the event e, whose receipt is receipt,
-// or empty for an event that becomes visible at the commit. The items that
-// read a value that the commit gives are NULL until the commit completes
-// them.
-func (ret *emitReturning) add(e logentry.StreamEvent, receipt string, env *bind.Env) error {
-	rv := types.Null()
-	if receipt != "" {
-		rv = types.StringValue(receipt)
-	}
-	values, err := access.EventValues(e, ret.p.Stream.Events.Columns, rv)
-	if err != nil {
-		return err
-	}
-	row := make([]types.Value, len(ret.p.Items))
-	for j, x := range ret.p.Items {
-		if ret.p.Deferred[j] {
+// emitCommitted holds the positions of the columns _seq, _emitted_at,
+// _visible_at, and _caused_by in the row of an event of an EMIT.
+var emitCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog.VisibleAtColumn, catalog.CausedByColumn}
+
+// add adds the row of RETURNING of the event whose row is values. The items
+// that read a value that the commit gives are NULL until the commit
+// completes them.
+func (ret *eventReturning) add(values []types.Value, env *bind.Env) error {
+	row := make([]types.Value, len(ret.items))
+	for j, x := range ret.items {
+		if ret.late[j] {
 			continue
 		}
 		v, err := x.Eval(values, env)
@@ -730,14 +742,13 @@ func (ret *emitReturning) add(e logentry.StreamEvent, receipt string, env *bind.
 // the values that the commit gives the events. The events of the statement
 // are the events of the transaction from the index first, in the order of
 // the rows.
-func (ret *emitReturning) complete(first int, env *bind.Env) func([]commitrequest.AssignedEmit) error {
+func (ret *eventReturning) complete(first int, env *bind.Env) func([]commitrequest.AssignedEmit) error {
 	return func(emits []commitrequest.AssignedEmit) error {
 		if first+len(ret.rows) > len(emits) {
-			return fmt.Errorf("the commit gave %d events, and the EMIT returned the events %d to %d", len(emits), first, first+len(ret.rows))
+			return fmt.Errorf("the commit gave %d events, and the statement returned the events %d to %d", len(emits), first, first+len(ret.rows))
 		}
 		for i, row := range ret.rows {
-			a := emits[first+i]
-			committed, err := committedValues(a)
+			committed, err := ret.committed(emits[first+i])
 			if err != nil {
 				return err
 			}
@@ -748,8 +759,8 @@ func (ret *emitReturning) complete(first int, env *bind.Env) func([]commitreques
 					event[pos] = v
 				}
 			}
-			for j, x := range ret.p.Items {
-				if !ret.p.Deferred[j] {
+			for j, x := range ret.items {
+				if !ret.late[j] {
 					continue
 				}
 				if v, ok := committed[x.Slot]; ok {

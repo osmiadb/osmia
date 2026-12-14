@@ -713,7 +713,7 @@ type Update struct {
 	Returning []*SelectItem
 }
 
-// Delete is DELETE, from a table or from dead_letters(<consumer>).
+// Delete is DELETE, from a table or from dead_letters(<target>).
 type Delete struct {
 	At int
 	// The statement has either Table or DeadLetters.
@@ -926,8 +926,14 @@ func (n *Unparsed) Pos() int { return n.At }
 // Kind returns statements.Select.
 func (*Query) Kind() statements.Kind { return statements.Select }
 
-// Kind returns statements.Insert.
-func (*Insert) Kind() statements.Kind { return statements.Insert }
+// Kind returns statements.Insert, or statements.InsertIntoDeadLetters for an
+// insert into dead_letters().
+func (n *Insert) Kind() statements.Kind {
+	if n.DeadLetters != nil {
+		return statements.InsertIntoDeadLetters
+	}
+	return statements.Insert
+}
 
 // Kind returns statements.Update.
 func (*Update) Kind() statements.Kind { return statements.Update }

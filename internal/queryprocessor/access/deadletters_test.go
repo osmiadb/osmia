@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -89,7 +90,7 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, d := newDLQTxn(t, 10, kt)
 	var rows [][]types.Value
-	err := ScanDeadLetters(tx, nil, pageStatement(t), d, false, kt, func(values []types.Value) error {
+	err := ScanDeadLetters(tx, nil, pageStatement(t), d, false, kt, DeadLetterRange{}, func(values []types.Value) error {
 		rows = append(rows, values)
 		return nil
 	})
@@ -134,7 +135,7 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 	a, none := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.NoTenant()
 	tx, d := newDLQTxn(t, 10, a, none)
 	var got []string
-	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, func(values []types.Value) error {
+	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, DeadLetterRange{}, func(values []types.Value) error {
 		tn := "NULL"
 		if v := values[testTenantColumn(len(catalog.DeadLetterSystemColumns()))]; !v.IsNull() {
 			tn = v.AsString()
@@ -254,6 +255,242 @@ func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
 			}
 			if len(tx.recordedRanges) != 1 || !bytes.Equal(tx.recordedRanges[0][0], c.lower) || !bytes.Equal(tx.recordedRanges[0][1], c.upper) {
 				t.Errorf("the page recorded the reads %x, want [%x %x]", tx.recordedRanges, c.lower, c.upper)
+			}
+		})
+	}
+}
+
+// dlqOrderingKeys holds the ordering key of each event of dlqIndexed, by its
+// sequence number. The events 4 and 5 have none.
+var dlqOrderingKeys = map[uint64]string{1: "k1", 2: "k2", 3: "k1"}
+
+// dlqIndexed adds to tx the DLQ of dlqStream for the tenant kt, from the
+// position 100, with the keys of its events by event ID and by ordering key,
+// and the ordering keys of dlqOrderingKeys in the events.
+func dlqIndexed(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant) {
+	t.Helper()
+	dlqStream(t, tx, kt, 100, 10)
+	for seq := uint64(1); seq <= 5; seq++ {
+		id := dlqEventID(seq)
+		byID, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.keys[string(byID)] = keyspace.EncodeConsumerTimeValue(dlqAt[seq])
+		k, ok := dlqOrderingKeys[seq]
+		if !ok {
+			continue
+		}
+		key, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := keyspace.DecodeConsumerDeadLetter(tx.keys[string(key)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, err := logentry.DecodeStreamEvent(tx.events[d.Event.Pos])
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev.HasOrderingKey, ev.OrderingKey = true, k
+		if tx.events[d.Event.Pos], err = logentry.EncodeStreamEvent(ev); err != nil {
+			t.Fatal(err)
+		}
+		d.Event.HasOrderingKey, d.Event.OrderingKey = true, k
+		tx.keys[string(key)] = keyspace.EncodeConsumerDeadLetter(d)
+		byOrd, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, dlqAt[seq], id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.keys[string(byOrd)] = []byte{}
+	}
+}
+
+// A read of the DLQ by event ID reads the one key of the event by its event
+// ID, and a read by ordering key the keys of the ordering key, in the order
+// of the DLQ, which the bounds of dead_lettered_at narrow. Each records the
+// read of the keys of its index alone, so a move of an event of another
+// ordering key to the DLQ is no conflict. A REDRIVE and a page read the
+// same keys.
+func TestAReadOfTheDLQByItsIndexesReadsTheirKeys(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	idKey := func(seq uint64) []byte {
+		k, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(seq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	ordKey := func(k string, at int64) []byte {
+		key, err := keyspace.ConsumerDLQByOrdKey(dlqConsumerID, kt, k, at, [16]byte{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	k1, err := keyspace.ConsumerDLQByOrdSpan(dlqConsumerID, kt, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k3, err := keyspace.ConsumerDLQByOrdSpan(dlqConsumerID, kt, "k3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name         string
+		rng          DeadLetterRange
+		want         []uint64
+		lower, upper []byte
+	}{
+		{"by event ID", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, []uint64{3}, idKey(3), keyAfter(idKey(3))},
+		{"by an event ID that the DLQ does not have", DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(9)}, nil, idKey(9), keyAfter(idKey(9))},
+		{"by ordering key", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1"}, []uint64{3, 1}, k1.Start, k1.End},
+		{"by ordering key from a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 3001}, []uint64{1}, ordKey("k1", 3001), k1.End},
+		{"by ordering key up to a time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasUpper: true, Upper: 5000}, []uint64{3}, k1.Start, ordKey("k1", 5000)},
+		{"by an ordering key of no event", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k3"}, nil, k3.Start, k3.End},
+		{"by ordering key in no time", DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 5000, HasUpper: true, Upper: 5000}, nil, nil, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, read := range []string{"scan", "match", "page"} {
+				tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
+				dlqIndexed(t, tx, kt)
+				_, d := newDLQTxn(t, 10)
+				var got []uint64
+				var err error
+				switch read {
+				case "scan":
+					err = ScanDeadLetters(schedMemTxn{tx}, nil, pageStatement(t), d, false, kt, c.rng, func(values []types.Value) error {
+						got = append(got, values[catalog.SeqColumn].AsUint64())
+						if seq := values[catalog.SeqColumn].AsUint64(); !types.Identical(values[catalog.OrderingKeyColumn], orderingKeyOf(seq)) {
+							t.Errorf("the event %d has the ordering key %v", seq, values[catalog.OrderingKeyColumn])
+						}
+						return nil
+					})
+				case "match":
+					err = MatchDeadLetters(schedMemTxn{tx}, nil, pageStatement(t), d, kt, c.rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+						v, err := values()
+						if err != nil {
+							return false, err
+						}
+						if it.EventID != v[catalog.EventIDColumn].AsUUID() || it.DeadLetteredAt != v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros() {
+							t.Errorf("the item %+v does not name the event %v", it, v)
+						}
+						got = append(got, v[catalog.SeqColumn].AsUint64())
+						return true, nil
+					})
+				case "page":
+					got, _ = dlqPageOf(t, schedMemTxn{tx}, d, kt, DeadLetterPageOptions{Range: c.rng}, 100)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(got, c.want) {
+					t.Errorf("the %s read the events %v, want %v", read, got, c.want)
+				}
+				switch {
+				case c.lower == nil && len(tx.recordedRanges) != 0:
+					t.Errorf("the %s recorded the reads %x, want none", read, tx.recordedRanges)
+				case c.lower != nil && (len(tx.recordedRanges) != 1 || !bytes.Equal(tx.recordedRanges[0][0], c.lower) || !bytes.Equal(tx.recordedRanges[0][1], c.upper)):
+					t.Errorf("the %s recorded the reads %x, want [%x %x]", read, tx.recordedRanges, c.lower, c.upper)
+				}
+				if len(tx.recordedKeys) != 0 {
+					t.Errorf("the %s recorded the keys %x, want the range of its index alone", read, tx.recordedKeys)
+				}
+			}
+		})
+	}
+}
+
+// orderingKeyOf returns the value of _ordering_key of the event seq of
+// dlqIndexed.
+func orderingKeyOf(seq uint64) types.Value {
+	if k, ok := dlqOrderingKeys[seq]; ok {
+		return types.StringValue(k)
+	}
+	return types.Null()
+}
+
+// A page of a read by ordering key starts after its boundary in the keys of
+// the ordering key, and a page of a read by event ID has the event only
+// when it comes after the boundary in the order of the page. Each records
+// the keys whose read decided the page.
+func TestAPageOfTheDLQByItsIndexesStartsAtItsBoundary(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	at := func(rng DeadLetterRange, seq uint64, reverse, inclusive bool) DeadLetterPageOptions {
+		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq), Reverse: reverse, Inclusive: inclusive}
+	}
+	byOrd := DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1"}
+	byID := DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}
+	for _, c := range []struct {
+		name string
+		opts DeadLetterPageOptions
+		want []uint64
+	}{
+		{"by ordering key after the first event", at(byOrd, 3, false, false), []uint64{1}},
+		{"by ordering key at the first event", at(byOrd, 3, false, true), []uint64{3, 1}},
+		{"by ordering key before the last event", at(byOrd, 1, true, false), []uint64{3}},
+		{"by ordering key after an event of another key", at(byOrd, 4, false, false), []uint64{3, 1}},
+		{"by event ID after the event", at(byID, 3, false, false), nil},
+		{"by event ID at the event", at(byID, 3, false, true), []uint64{3}},
+		{"by event ID after an earlier event", at(byID, 2, false, false), []uint64{3}},
+		{"by event ID before a later event", at(byID, 5, true, false), []uint64{3}},
+		{"by event ID before an earlier event", at(byID, 4, true, false), nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
+			dlqIndexed(t, tx, kt)
+			_, d := newDLQTxn(t, 10)
+			got, _ := dlqPageOf(t, schedMemTxn{tx}, d, kt, c.opts, 100)
+			if !slices.Equal(got, c.want) {
+				t.Errorf("the page has the events %v, want %v", got, c.want)
+			}
+			if len(tx.recordedRanges) != 1 {
+				t.Errorf("the page recorded the reads %x, want one range", tx.recordedRanges)
+			}
+		})
+	}
+}
+
+// A page whose boundary is at or after the end of its range in the order of
+// the page, by time or by ordering key, reads no key and records no read.
+// A page by event ID whose event is not after its boundary still records
+// the read of the key of the event, whose value decided the page.
+func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	at := func(rng DeadLetterRange, seq uint64, reverse bool) DeadLetterPageOptions {
+		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq), Reverse: reverse}
+	}
+	idKey, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		opts   DeadLetterPageOptions
+		ranges [][2][]byte
+	}{
+		{"by time after the upper bound", at(DeadLetterRange{HasUpper: true, Upper: 3000}, 5, false), nil},
+		{"by time before the lower bound", at(DeadLetterRange{HasLower: true, Lower: 4000}, 4, true), nil},
+		{"by ordering key after the upper bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasUpper: true, Upper: 3001}, 1, false), nil},
+		{"by ordering key before the lower bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 4000}, 3, true), nil},
+		{"by event ID after the event", at(DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, 5, false), [][2][]byte{{idKey, keyAfter(idKey)}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
+			dlqIndexed(t, tx, kt)
+			_, d := newDLQTxn(t, 10)
+			got, res := dlqPageOf(t, schedMemTxn{tx}, d, kt, c.opts, 100)
+			if len(got) != 0 || res.HasMore {
+				t.Errorf("the page has the events %v and more %v, want none", got, res.HasMore)
+			}
+			if len(tx.recordedRanges) != len(c.ranges) {
+				t.Fatalf("the page recorded the reads %x, want %x", tx.recordedRanges, c.ranges)
+			}
+			for i, r := range c.ranges {
+				if !bytes.Equal(tx.recordedRanges[i][0], r[0]) || !bytes.Equal(tx.recordedRanges[i][1], r[1]) {
+					t.Errorf("the page recorded the reads %x, want %x", tx.recordedRanges, c.ranges)
+				}
 			}
 		})
 	}

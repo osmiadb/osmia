@@ -39,7 +39,7 @@ func FuzzParse(f *testing.F) {
 		"START JOB INSERT INTO t (id, n) SELECT * FROM u ON CONFLICT DO NOTHING",
 		"START JOB UPDATE t SET a = a + 1 WHERE b IS NULL",
 		"DELETE FROM dead_letters(w) WHERE t < NOW() - INTERVAL '1 day' RETURNING id;",
-		"REDRIVE CONSUMER s.w WHERE ordering_key = $p1 AND dead_lettered_at > $p2 LIMIT 10;",
+		"REDRIVE FROM dead_letters(s.w) WHERE _ordering_key = $p1 AND _dead_lettered_at > $p2 LIMIT 10;",
 		"SEEK CONSUMER s.w TO TIMESTAMP NOW() - INTERVAL '2 hours';",
 		"SEEK CONSUMER w TO SEQ $p1",
 		"CREATE TABLE IF NOT EXISTS t (id UUID DEFAULT uuidv7(), n INT64 AUTO_INCREMENT, c STRING AS (b->>'c') STORED, TENANT KEY (c), CONSTRAINT pk PRIMARY KEY (id), UNIQUE (n), CHECK (n >= 0))",

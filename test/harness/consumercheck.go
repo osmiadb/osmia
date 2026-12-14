@@ -488,8 +488,12 @@ func (c *txChecker) dlqStatements(i int) entryDLQStmts {
 	}
 	for j, st := range c.statements[i] {
 		switch st := st.(type) {
-		case *syntax.RedriveConsumer:
-			if g, ok := group(st.Consumer.Name.Name); ok {
+		case *syntax.Redrive:
+			col, ok := st.DeadLetters.(*syntax.ColumnRef)
+			if !ok || len(col.Parts) != 1 {
+				continue
+			}
+			if g, ok := group(col.Parts[0].Name); ok {
 				out.redrives = append(out.redrives, dlqStmt{step: j, group: g, sel: dlqSelectionOf(st.Where, st.Limit)})
 			}
 		case *syntax.Delete:

@@ -667,6 +667,9 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		if ok, err := isSharedTableName(s.Table, cat); err != nil || ok {
 			return ok, err
 		}
+		if ok, err := isSharedObjectArg(s.DeadLetters, cat); err != nil || ok {
+			return ok, err
+		}
 		for _, row := range s.Values {
 			for _, e := range row {
 				if ok, err := walkExprForShared(e, cat); err != nil || ok {
@@ -716,10 +719,7 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 			}
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
-	case *syntax.RedriveConsumer:
-		if ok, err := isSharedTableName(s.Consumer, cat); err != nil || ok {
-			return ok, err
-		}
+	case *syntax.Redrive:
 		if ok, err := isSharedObjectArg(s.DeadLetters, cat); err != nil || ok {
 			return ok, err
 		}

@@ -53,6 +53,10 @@ func cover(p Plan) {
 		if p.Source != nil {
 			roots = append(roots, p.Source)
 		}
+	case *InsertDeadLetters:
+		if p.Source != nil {
+			roots = append(roots, p.Source)
+		}
 	}
 	roots = append(roots, subqueries...)
 

@@ -872,7 +872,7 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 	for range redriveProbeDrains {
 		cw.markers++
 		drain := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{
-			{SQL: fmt.Sprintf("REDRIVE CONSUMER %s LIMIT %d", cwFanName, redriveProbeLimit)}, markerStepIn(tn, cw.markers),
+			{SQL: fmt.Sprintf("REDRIVE FROM dead_letters(%s) LIMIT %d", cwFanName, redriveProbeLimit)}, markerStepIn(tn, cw.markers),
 		}}
 		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, drain, cw.rec)
 		if err != nil {
@@ -924,7 +924,7 @@ func (cw *consumerWorker) redriveProbeOp(tn string) txOp {
 		deletes = append(deletes, Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []Value{Int64Value(int64(i)), Int64Value(int64(i + padRowsPerInsert))}})
 	}
 	cw.markers++
-	steps = append(append(steps, built...), Step{SQL: "REDRIVE CONSUMER " + cwFanName})
+	steps = append(append(steps, built...), Step{SQL: "REDRIVE FROM dead_letters(" + cwFanName + ")"})
 	steps = append(append(steps, deletes...), markerStepIn(tn, cw.markers))
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, redriveProbe: true}
 }

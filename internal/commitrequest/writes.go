@@ -1,9 +1,11 @@
 package commitrequest
 
 import (
+	"math"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
 // The largest parts of an event, in bytes: its ordering key and
@@ -15,11 +17,11 @@ const (
 )
 
 // A transaction counts in its writes what the entry of its commit writes for
-// each of its CANCELs, settlements, REDRIVEs, deletions from a DLQ, and
-// SEEKs: the key and the value of each put, the two keys of each range that
-// it deletes,
-// the key of each delete, and, for the positions that the Stream layer
-// deletes, StreamDeleteBytes. The Adjudicator decides what such an operation
+// each of its CANCELs, settlements, REDRIVEs, deletions from a DLQ,
+// insertions in a DLQ, and SEEKs: the key and the value of each put, the
+// two keys of each range that it deletes, the key of each delete, the
+// record of each event that it appends to the Stream layer, and, for the
+// positions that the Stream layer deletes, StreamDeleteBytes. The Adjudicator decides what such an operation
 // writes on the state of the commit, which the transaction does not know, so
 // the transaction counts the most that the operation can write: each key
 // that a path of the decision can write, with the largest event and the
@@ -363,5 +365,58 @@ func (s ConsumerSeek) MaxWrites() (int, error) {
 		return 0, event.err
 	}
 	b.n += MaxSeekEvents * event.n
+	return b.n, b.err
+}
+
+// MaxWrites returns the most bytes that the entry of a request writes for
+// the insertion o of an event in a DLQ, as a transaction counts its writes.
+// It fails when a key cannot hold the tenant of the event, or the event
+// cannot be encoded. The entry appends the record of the event to the
+// Stream layer, with the largest sequence number and times, and writes the
+// counts of the Stream on the shard. The event enters the DLQ as a TERM puts
+// one there: its record with the reason and the last error of o, its keys
+// by event ID and by ordering key, the key of the oldest event of the DLQ
+// of the tenant, the count of the position that the DLQ holds, and the key
+// of the lowest held position, which moves; and the counts of the tenant and
+// the state of the Consumer on the shard. As for a TERM, MaxWrites does not
+// count the oldest events that dead_letter_max_size deletes.
+func (o ConsumerInsertDLQ) MaxWrites() (int, error) {
+	ev := o.Event
+	tenant, part, err := tenantPart(ev.HasTenant, ev.TenantTypeID, ev.Tenant)
+	if err != nil {
+		return 0, err
+	}
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = math.MaxUint64, math.MaxInt64, math.MaxInt64
+	record, err := logentry.EncodeStreamEvent(ev)
+	if err != nil {
+		return 0, err
+	}
+	c, st := o.Consumer, uint64(o.Stream)
+	b := writeBound{n: len(record)}
+	b.add(keyspace.StreamShardStatsKey(st), nil)
+	b.n += streamShardBytes
+	b.add(keyspace.ConsumerDLQKey(c, tenant, 0, ev.EventID))
+	b.n += len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
+		Event:        keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: math.MaxUint64, Size: math.MaxUint32}, Seq: math.MaxUint64, EmittedAt: math.MaxInt64, VisibleAt: math.MaxInt64, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey},
+		Reason:       o.Reason,
+		HasLastError: o.HasLastError, LastError: o.LastError,
+		DeliverCount: o.DeliverCount, DeferCount: o.DeferCount, RedriveCount: o.RedriveCount,
+	}))
+	b.add(keyspace.ConsumerDLQByIDKey(c, tenant, ev.EventID))
+	b.n += consumerTimeBytes
+	if ev.HasOrderingKey {
+		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, ev.OrderingKey, 0, ev.EventID))
+	}
+	b.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
+	b.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
+	b.n += consumerHeldBytes
+	held := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerConsumer(c))
+	b.add(held, nil)
+	b.add(held, nil)
+	b.n += part
+	b.add(keyspace.ConsumerTenantStatsKey(c, tenant))
+	b.n += consumerStatsBytes
+	b.add(keyspace.ConsumerShardMetaKey(c), nil)
+	b.n += consumerMetaBytes
 	return b.n, b.err
 }

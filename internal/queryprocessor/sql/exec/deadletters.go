@@ -2,22 +2,38 @@ package exec
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 func init() { register((*run).deadLetterScan) }
 
 // deadLetterScan runs the DeadLetterScan n: it reads the events of the DLQ
-// of its Consumer, of the tenant of the read, and passes each event as a
-// row. The read has the scan as its source.
-func (r *run) deadLetterScan(n *plan.DeadLetterScan, _ *bind.Env, _ []types.Value, out emit) error {
-	every, kt := deadLetterTenant(n)
-	err := access.ScanDeadLetters(r.tx, n, r.acct, n.Source.DeadLetters, every, kt, func(values []types.Value) error {
+// of its Consumer or Queue, of the tenant of the read, in the range that its
+// keys give for the row left, and passes each event as a row. The read has
+// the scan as its source.
+func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types.Value, out emit) error {
+	every, kt, ok := deadLetterTenant(n, left, env)
+	if !ok {
+		return nil
+	}
+	rng, ok := deadLetterRange(n.Keys, left, env)
+	if !ok {
+		return nil
+	}
+	err := access.ScanDeadLetters(r.tx, n, r.acct, n.Source.DeadLetters, every, kt, rng, func(values []types.Value) error {
 		more, err := out(values, access.ValuesSize(values))
 		switch {
 		case err != nil:
@@ -33,34 +49,59 @@ func (r *run) deadLetterScan(n *plan.DeadLetterScan, _ *bind.Env, _ []types.Valu
 	return err
 }
 
-// deadLetterTenant returns the tenant whose DLQ the scan n reads, or every
-// true for a read of every tenant.
-func deadLetterTenant(n *plan.DeadLetterScan) (every bool, kt keyspace.Tenant) {
+// deadLetterTenant returns the tenant whose DLQ the scan n reads for the
+// row left, or every true for a read of every tenant. A value of the column
+// of TENANT KEY that narrows a read of every tenant and that is NULL, or
+// that no tenant has, leaves no event: ok is then false. One whose
+// evaluation fails narrows nothing: the statement then evaluates its term
+// on each event.
+func deadLetterTenant(n *plan.DeadLetterScan, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
 	s := n.Source
-	if s.Every {
-		return true, keyspace.Tenant{}
+	switch {
+	case s.Every && n.Keys.Tenant != nil:
+		v, err := n.Keys.Tenant.Eval(left, env)
+		if err != nil {
+			return true, keyspace.Tenant{}, true
+		}
+		if v.IsNull() {
+			return false, keyspace.Tenant{}, false
+		}
+		typeID := uint64(s.Events.TenantType)
+		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
+		if err != nil {
+			return false, keyspace.Tenant{}, false
+		}
+		id, _ := tn.Get()
+		return false, keyspace.ForTenant(typeID, id), true
+	case s.Every:
+		return true, keyspace.Tenant{}, true
 	}
 	if id, has := s.Tenant.Get(); has {
-		return false, keyspace.ForTenant(s.Tenant.TypeID(), id)
+		return false, keyspace.ForTenant(s.Tenant.TypeID(), id), true
 	}
-	return false, keyspace.NoTenant()
+	return false, keyspace.NoTenant(), true
 }
 
 // deadLetterSelectPage runs the paginated SELECT pp of the events of a DLQ.
 // A read in the order of dead_lettered_at and then of event_id reads a page
-// of the keys of the DLQ of the tenant. A read in another order reads every
-// event of the DLQ of the tenant, as runHeapPage does. A paginated SELECT
-// reads one tenant, or the events with no tenant.
+// of the keys of the index of the DLQ of the tenant that the keys of the
+// scan choose. A read in another order reads every event of the range of
+// the DLQ of the tenant, as runHeapPage does. A paginated SELECT reads one
+// tenant, or the events with no tenant.
 func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
 	}
 	dp := pp.DeadLetters
-	_, kt := deadLetterTenant(dp.Scan)
+	_, kt, _ := deadLetterTenant(dp.Scan, nil, env)
 	d := dp.Scan.Source.DeadLetters
+	rng, ok := deadLetterRange(dp.Scan.Keys, nil, env)
+	if !ok {
+		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+	}
 	if pp.KeyOrder == plan.NoKeyOrder {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
-			err := access.ScanDeadLetters(r.tx, dp.Scan, r.acct, d, false, kt, func(values []types.Value) error {
+			err := access.ScanDeadLetters(r.tx, dp.Scan, r.acct, d, false, kt, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
@@ -77,7 +118,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 			return err
 		}, hasTok, tok, page, env, out)
 	}
-	opts := access.DeadLetterPageOptions{ScanLimit: page.ScanLimit}
+	opts := access.DeadLetterPageOptions{Range: rng, ScanLimit: page.ScanLimit}
 	if hasTok {
 		opts.HasBoundary, opts.Inclusive = true, tok.inclusive
 		opts.BoundaryAt = tok.values[dp.AtKey].AsTimestamp().Micros()
@@ -90,4 +131,300 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 		})
 	}
 	return r.runKeyOrderPage(pp, scan, hasTok, tok, page, env, out)
+}
+
+// insertDeadLetters runs the plan p of an INSERT INTO dead_letters(). It
+// gives the transaction one event for each row of the statement, in the
+// order of the rows: each row of VALUES, or each row of the query. Each
+// event goes to the DLQ of the Consumer or the Queue at the commit, which
+// gives it its sequence number and its times, and to no delivery. No read
+// of the transaction sees it. The count is the number of the events.
+//
+// An error of the event of a row names the row by rowIndex when
+// p.RowIndexed says so.
+//
+// RETURNING gives one row for each event, as for an EMIT: an item that
+// reads _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by
+// gets its value from the commit.
+func (r *run) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
+	owner := deadLetterOwner(p.Target)
+	first := r.tx.Emits()
+	var ret eventReturning
+	if p.Items != nil {
+		ret = newEventReturning(p.Items, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct)
+	}
+	n := 0
+	one := func(row []types.Value) error {
+		op, values, err := r.deadLetterEvent(p, row, env)
+		if err != nil {
+			return err
+		}
+		if _, err := r.tx.InsertDeadLetter(owner, op); err != nil {
+			return err
+		}
+		if p.Items != nil {
+			if err := ret.add(values, env); err != nil {
+				return err
+			}
+		}
+		n++
+		return r.acct.Pass(0)
+	}
+	var err error
+	if p.Source == nil {
+		for _, exprs := range p.Rows {
+			row := make([]types.Value, len(exprs))
+			for j, x := range exprs {
+				if row[j], err = x.Eval(nil, env); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = one(row)
+			}
+			if err != nil {
+				break
+			}
+		}
+	} else {
+		err = r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
+			return true, one(row)
+		})
+	}
+	if err != nil {
+		if p.RowIndexed {
+			return Result{}, atRow(&access.RowError{Row: n, Err: err})
+		}
+		return Result{}, err
+	}
+	if n > 0 {
+		access.WroteDeadLetters(r.tx, owner)
+	}
+	if p.Items == nil {
+		return Result{Count: uint64(n)}, nil
+	}
+	res := Result{Count: uint64(n), Columns: p.Columns, Rows: ret.rows}
+	if ret.deferred {
+		res.Complete = ret.complete(first, env)
+	}
+	return res, nil
+}
+
+// The values of the system columns of an event that an INSERT INTO
+// dead_letters() does not write.
+var (
+	deadLetterDefaults = map[int]types.Value{
+		catalog.OrderingKeyColumn:      types.Null(),
+		catalog.NameColumn:             types.Null(),
+		catalog.HeadersColumn:          noHeaders(),
+		catalog.DeadLetterReasonColumn: types.StringValue("TERM"),
+		catalog.LastErrorColumn:        types.Null(),
+		catalog.DeliverCountColumn:     types.Uint64Value(1),
+		catalog.RedriveCountColumn:     types.Uint64Value(0),
+		catalog.DeferCountColumn:       types.Uint64Value(0),
+	}
+)
+
+// noHeaders returns the empty Map of the headers of an event.
+func noHeaders() types.Value {
+	v, err := types.MapValue(nil, nil)
+	if err != nil {
+		panic("exec: an empty Map is not a value: " + err.Error())
+	}
+	return v
+}
+
+// deadLetterReasonOf maps the value of _dead_letter_reason that an INSERT
+// INTO dead_letters() takes to the reason of the move to the DLQ.
+var deadLetterReasonOf = map[string]keyspace.DeadLetterReason{
+	"MAX_DELIVER": keyspace.DeadLetterMaxDeliver,
+	"MAX_DEFER":   keyspace.DeadLetterMaxDefer,
+	"TERM":        keyspace.DeadLetterTerm,
+}
+
+// deadLetterEvent returns the insertion in the DLQ of the event of the
+// INSERT INTO dead_letters() p that the row row gives, with an event ID of
+// version 7 from the leader, and the row of the event as dead_letters()
+// reads it, with the values that the commit gives still NULL. The row has
+// the values of the columns that the statement writes. The columns of the
+// event follow the rules of an EMIT: a column that the statement does not
+// write gets its DEFAULT, or NULL, a generated column the value of its
+// expression, and then the values follow NOT NULL, the TENANT KEY of the
+// transaction, the CHECK constraints, and the limits of an event. A system
+// column that the statement does not write gets its value of
+// deadLetterDefaults. A NULL _headers, _dead_letter_reason, _deliver_count,
+// _redrive_count, or _defer_count fails with INVALID_VALUE, and so do a
+// reason that is not MAX_DELIVER, MAX_DEFER, or TERM, a _last_error of more
+// than 1 KiB, a _deliver_count of 0, and a _defer_count of 0 with the reason
+// MAX_DEFER. A _name follows the rules of the name of an event, and takes no
+// check that no scheduled event has it.
+func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env *bind.Env) (commitrequest.ConsumerInsertDLQ, []types.Value, error) {
+	d := p.Target
+	cols := d.Events.Columns
+	values := make([]types.Value, len(p.Table.Def.Columns))
+	for i := range values {
+		values[i] = types.Null()
+	}
+	for i, slot := range bind.DeadLetterWritable {
+		values[len(cols)+i] = deadLetterDefaults[slot]
+	}
+	written := len(p.Targets)
+	if p.Tenant != nil {
+		written--
+		v, err := p.Tenant.Eval(nil, env)
+		if err != nil {
+			return commitrequest.ConsumerInsertDLQ{}, nil, err
+		}
+		values[p.Targets[written]] = v
+	}
+	for j := range written {
+		values[p.Targets[j]] = row[j]
+	}
+	for _, x := range p.Defaults {
+		v, err := x.Value.Eval(nil, env)
+		if err != nil {
+			return commitrequest.ConsumerInsertDLQ{}, nil, err
+		}
+		values[x.Pos] = v
+	}
+	for _, g := range p.Generated {
+		v, err := g.Value.Eval(values, env)
+		if err != nil {
+			return commitrequest.ConsumerInsertDLQ{}, nil, err
+		}
+		values[g.Pos] = v
+	}
+	system := map[int]types.Value{}
+	for i, slot := range bind.DeadLetterWritable {
+		system[slot] = values[len(cols)+i]
+	}
+	op := commitrequest.ConsumerInsertDLQ{Stream: logentry.StreamID(d.Stream), Consumer: uint64(d.ID)}
+	e := access.Event{Values: values[:len(cols)]}
+	if v := system[catalog.OrderingKeyColumn]; !v.IsNull() {
+		e.HasOrderingKey, e.OrderingKey = true, v.AsString()
+	}
+	headers := system[catalog.HeadersColumn]
+	if headers.IsNull() {
+		return op, nil, dberr.New(reasons.InvalidValue, "the _headers of the event are NULL; write a Map(STRING, STRING), or leave out _headers for an event with no headers")
+	}
+	for i := range headers.Entries() {
+		name, value := headers.Entry(i)
+		e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
+	}
+	if err := deadLetterState(&op, system); err != nil {
+		return op, nil, err
+	}
+	kind := catalog.KindConsumer
+	if d.Kind == catalog.KindQueue {
+		kind = catalog.KindQueue
+	}
+	ref := catalog.StreamRef{Kind: kind, ID: d.Stream, Events: d.Events, Name: d.Name, Tenant: d.Tenant}
+	ev, err := access.NewEvent(ref, e, r.lead.NewV7())
+	if err != nil {
+		return op, nil, err
+	}
+	if err := checkDeadLetterEvent(p, ref, values, env); err != nil {
+		return op, nil, err
+	}
+	if v := system[catalog.NameColumn]; !v.IsNull() {
+		if err := checkEventName(v.AsString()); err != nil {
+			return op, nil, err
+		}
+		ev.HasName, ev.Name = true, v.AsString()
+	}
+	op.Event = ev
+	out, err := access.EventValues(ev, cols, types.Null(),
+		system[catalog.DeadLetterReasonColumn], system[catalog.DeliverCountColumn],
+		system[catalog.DeferCountColumn], system[catalog.RedriveCountColumn], system[catalog.LastErrorColumn])
+	return op, out, err
+}
+
+// deadLetterState sets in op what the DLQ keeps of an event of an INSERT
+// INTO dead_letters() beside the event: its reason, its last error, and its
+// counts, from the values system of its system columns, by their positions,
+// and checks them as deadLetterEvent says.
+func deadLetterState(op *commitrequest.ConsumerInsertDLQ, system map[int]types.Value) error {
+	reason := system[catalog.DeadLetterReasonColumn]
+	if reason.IsNull() {
+		return dberr.New(reasons.InvalidValue, "the _dead_letter_reason of the event is NULL; write MAX_DELIVER, MAX_DEFER, or TERM")
+	}
+	r, ok := deadLetterReasonOf[reason.AsString()]
+	if !ok {
+		return dberr.New(reasons.InvalidValue, "the _dead_letter_reason of the event is not MAX_DELIVER, MAX_DEFER, or TERM")
+	}
+	op.Reason = r
+	if v := system[catalog.LastErrorColumn]; !v.IsNull() {
+		if len(v.AsString()) > commitrequest.MaxReasonBytes {
+			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the _last_error of the event has %d bytes, more than the limit of %d bytes", len(v.AsString()), commitrequest.MaxReasonBytes))
+		}
+		op.HasLastError, op.LastError = true, v.AsString()
+	}
+	counts := []struct {
+		slot int
+		name string
+		into *uint64
+	}{
+		{catalog.DeliverCountColumn, "_deliver_count", &op.DeliverCount},
+		{catalog.RedriveCountColumn, "_redrive_count", &op.RedriveCount},
+		{catalog.DeferCountColumn, "_defer_count", &op.DeferCount},
+	}
+	for _, c := range counts {
+		v := system[c.slot]
+		if v.IsNull() {
+			//msgcheck:allow the name of a system column is allowed in an error
+			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s of the event is NULL; write a count, or leave out the column for its default", c.name))
+		}
+		*c.into = v.AsUint64()
+	}
+	switch {
+	case op.DeliverCount == 0:
+		return dberr.New(reasons.InvalidValue, "the _deliver_count of the event is 0; an event in the DLQ was delivered at least once")
+	case op.Reason == keyspace.DeadLetterMaxDefer && op.DeferCount == 0:
+		return dberr.New(reasons.InvalidValue, "the _defer_count of the event is 0, and its _dead_letter_reason is MAX_DEFER; an event that moved to the DLQ at max_defer was deferred at least once")
+	}
+	return nil
+}
+
+// checkDeadLetterEvent fails with CHECK_VIOLATION when the values of an
+// event of the INSERT INTO dead_letters() p, of the events ref, break a
+// CHECK constraint of the events, as checkEvent checks an event of an EMIT.
+func checkDeadLetterEvent(p *plan.InsertDeadLetters, ref catalog.StreamRef, values []types.Value, env *bind.Env) error {
+	for _, c := range p.Table.Checks {
+		ok, err := c.Holds(values, env)
+		if err != nil {
+			var e *dberr.Error
+			if !errors.As(err, &e) {
+				return fmt.Errorf("evaluate the CHECK constraint %q of the %s %d: %w", c.Name, strings.ToLower(ref.ObjectType()), ref.ID, err)
+			}
+			//msgcheck:allow the message holds the names of a constraint and an object, which the rule allows
+			return e.Within(fmt.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.Name, strings.ToLower(ref.ObjectType()), ref.Name))
+		}
+		if !ok {
+			//msgcheck:allow the message and the metadata hold the names of an object and of a constraint, which the rule allows
+			return dberr.New(reasons.CheckViolation, fmt.Sprintf("an event of the %s %s breaks the CHECK constraint %s", strings.ToLower(ref.ObjectType()), ref.Name, c.Name),
+				//msgcheck:allow the type and the name of an object are allowed in an error
+				dberr.Field(reasons.MetadataObjectType, ref.ObjectType()), dberr.Field(reasons.MetadataObjectName, ref.Name),
+				//msgcheck:allow the name of a constraint is allowed in an error
+				dberr.Field(reasons.MetadataConstraint, c.Name))
+		}
+	}
+	return nil
+}
+
+// deadLetterCommitted holds the positions of the columns of the row of an
+// event in a DLQ whose values the commit of an INSERT INTO dead_letters()
+// gives.
+var deadLetterCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog.VisibleAtColumn, catalog.DeadLetteredAtColumn, catalog.CausedByColumn}
+
+// deadLetterCommittedValues returns the values of the columns of
+// deadLetterCommitted that the commit gave an event of an INSERT INTO
+// dead_letters(), by their positions: the event moved to the DLQ at its
+// commit, so _dead_lettered_at is its _emitted_at.
+func deadLetterCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
+	out, err := committedValues(a)
+	if err != nil {
+		return nil, err
+	}
+	out[catalog.DeadLetteredAtColumn] = out[catalog.EmittedAtColumn]
+	return out, nil
 }

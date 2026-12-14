@@ -75,6 +75,41 @@ func WroteQueue(tx Txn, id catalog.ObjectID, name string) {
 	tx.Require(eventsExist{id: id, objectType: catalog.ObjectQueue, name: name})
 }
 
+// WroteDeadLetters adds to the transaction the condition that the Consumer
+// or the Queue o still exists at the commit, as WroteStream does for a
+// Stream. A statement calls it once, after it gave the transaction an event
+// for the DLQ of o. The condition is on the events of the Stream or the
+// Queue of o, so it also requires the columns of the events that the
+// transaction wrote by their names.
+func WroteDeadLetters(tx Txn, o txn.DeadLetterOwner) {
+	tx.Require(dlqOwnerExists{o: o})
+}
+
+// dlqOwnerExists is the condition that the Consumer or the Queue o still
+// exists at the commit.
+type dlqOwnerExists struct {
+	o txn.DeadLetterOwner
+}
+
+var _ txn.WriteCondition = dlqOwnerExists{}
+
+// Object returns the object ID of the Stream or the Queue of the events of
+// the DLQ.
+func (c dlqOwnerExists) Object() catalog.ObjectID { return c.o.Stream }
+
+// Check returns OBJECT_NOT_FOUND, which names the Consumer or the Queue,
+// when state has no definition of it.
+func (c dlqOwnerExists) Check(state txn.State) error {
+	_, found, err := state.Get(catalog.DescriptorKey(c.o.ID))
+	if err != nil {
+		return err
+	}
+	if !found {
+		return catalog.NotFound(c.o.ObjectType, c.o.Name)
+	}
+	return nil
+}
+
 // eventsExist is the condition that the Stream or the Queue with the object
 // ID id, of the type objectType, whose name with its namespace is name,
 // still exists at the commit.

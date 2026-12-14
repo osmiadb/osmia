@@ -193,7 +193,7 @@ func TestASeekKeepsTheDLQ(t *testing.T) {
 		g.settleOK(t, ackAction(got["d1"].GetReceipt()))
 		termInOrder(t, g, advance, got, "d2", "d3", "d4")
 		counted(t, "the REDRIVE, the deletion, and the SEEK", cl.emitIn(t, "",
-			sqlStep("REDRIVE CONSUMER w WHERE type = 'd4'"),
+			sqlStep("REDRIVE FROM dead_letters(w) WHERE type = 'd4'"),
 			sqlStep("DELETE FROM dead_letters(w) WHERE type = 'd3'"),
 			sqlStep("SEEK CONSUMER w TO EARLIEST"),
 		), 1, 1, 0)

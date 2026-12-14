@@ -152,11 +152,15 @@ type Txn interface {
 	// Adjudicator checks that the delivery is still in progress.
 	Settle(s commitrequest.ConsumerSettle) error
 	// TakeDeadLetters starts a statement that takes events from the DLQ of
-	// the Consumer consumer of the Stream stream, whose name with its
-	// namespace is name, for the tenant of the transaction: a REDRIVE when
-	// redrive is true, and a DELETE FROM dead_letters() otherwise. The
-	// commit moves or deletes the events that it takes.
-	TakeDeadLetters(stream, consumer catalog.ObjectID, name string, redrive bool) (*txn.DeadLetterTake, error)
+	// the Consumer or the Queue o for the tenant of the transaction: a
+	// REDRIVE when redrive is true, and a DELETE FROM dead_letters()
+	// otherwise. The commit moves or deletes the events that it takes.
+	TakeDeadLetters(o txn.DeadLetterOwner, redrive bool) (*txn.DeadLetterTake, error)
+	// InsertDeadLetter puts the event of op in the DLQ of the Consumer or
+	// the Queue o at the commit, as one row of INSERT INTO dead_letters()
+	// does, and counts it in the writes of the transaction. It returns the
+	// index of the event among the events of the transaction, as Emit does.
+	InsertDeadLetter(o txn.DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error)
 	// Seek moves the Consumer of s, whose name with its namespace is name,
 	// for the tenant of the transaction, as s says, at the commit.
 	Seek(s commitrequest.ConsumerSeek, name string) error
@@ -387,7 +391,7 @@ func useTables(tx Txn, p plan.Plan) {
 		useEventColumns(tx, s.Stream.ID, s.Stream.Events, s.Stream.Schema, s.Stream.Object, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
 	}
 	for _, d := range plan.DeadLetterScans(p) {
-		useDeadLetterColumns(tx, &d.Source)
+		useDeadLetterColumns(tx, &d.Source, txn.ColumnUse{})
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
@@ -459,10 +463,17 @@ func useTables(tx Txn, p plan.Plan) {
 			Defaults:  leftOut(def, p.Targets),
 			Generated: generatedIDs(def, p.Generated),
 		})
-	case *plan.RedriveConsumer:
-		useDeadLetterColumns(tx, &p.Source)
+	case *plan.Redrive:
+		useDeadLetterColumns(tx, &p.Source, txn.ColumnUse{})
 	case *plan.DeleteDeadLetters:
-		useDeadLetterColumns(tx, &p.Source)
+		useDeadLetterColumns(tx, &p.Source, txn.ColumnUse{})
+	case *plan.InsertDeadLetters:
+		def := p.Table.Def
+		useDeadLetterColumns(tx, &p.Target, txn.ColumnUse{
+			Written:   eventIDs(p.Target.Events, columnIDs(def, p.Targets)),
+			Defaults:  eventIDs(p.Target.Events, leftOut(def, p.Targets)),
+			Generated: generatedIDs(def, p.Generated),
+		})
 	case *plan.CreateTable:
 		useTableNominalTypes(tx, p.Def)
 	case *plan.AlterTable:
@@ -496,14 +507,16 @@ func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, s
 
 // useDeadLetterColumns records that the statement uses the definition of
 // the object of the events of the DLQ d, the Stream of its Consumer or its
-// Queue, and the columns of the events that it reads.
-func useDeadLetterColumns(tx Txn, d *bind.DeadLetters) {
+// Queue, the columns of the events that it reads, and the columns that use
+// writes or computes.
+func useDeadLetterColumns(tx Txn, d *bind.DeadLetters, use txn.ColumnUse) {
 	if d.Kind == catalog.KindQueue {
 		tx.UseQueue(d.Stream, d.EventsSchema, d.EventsObject)
 	} else {
 		tx.UseStream(d.Stream, d.EventsSchema, d.EventsObject)
 	}
-	useEventColumns(tx, d.Stream, d.Events, d.EventsSchema, d.EventsObject, txn.ColumnUse{Read: readEventColumns(d.Events, d.Reads)})
+	use.Read = readEventColumns(d.Events, d.Reads)
+	useEventColumns(tx, d.Stream, d.Events, d.EventsSchema, d.EventsObject, use)
 }
 
 // useColumnsUseNominalTypes records the nominal types of the columns of
@@ -588,6 +601,14 @@ func readColumns(t bind.Table) []catalog.ColumnID {
 		}
 	}
 	return columnIDs(t.Def, pos)
+}
+
+// eventIDs returns the IDs of ids that are columns of events: an INSERT
+// INTO dead_letters() writes the system columns of the DLQ after the
+// columns of the events, with the IDs after the highest ID of a column of
+// the events.
+func eventIDs(events *catalog.EventSchema, ids []catalog.ColumnID) []catalog.ColumnID {
+	return slices.DeleteFunc(ids, func(id catalog.ColumnID) bool { return id > events.MaxColumnID })
 }
 
 // readEventColumns returns the IDs of the columns of events that the
@@ -691,9 +712,14 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.cancel(p, env)
 	case *plan.Settle:
 		return Result{}, r.settle(p, env)
-	case *plan.RedriveConsumer:
-		n, _, err := r.takeDeadLetters(&p.DeadLetterMatch, true, false, env)
-		return Result{Count: n}, err
+	case *plan.InsertDeadLetters:
+		return r.insertDeadLetters(p, env)
+	case *plan.Redrive:
+		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, true, p.Items != nil, env)
+		if err != nil {
+			return Result{}, err
+		}
+		return r.returned(p.Returning, n, rows, env)
 	case *plan.DeleteDeadLetters:
 		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, false, p.Items != nil, env)
 		if err != nil {

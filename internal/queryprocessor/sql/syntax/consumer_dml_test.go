@@ -137,11 +137,10 @@ func TestExtendOnStatements(t *testing.T) {
 	}
 }
 
-func TestRedriveConsumerStatements(t *testing.T) {
+func TestRedriveStatements(t *testing.T) {
 	for _, tt := range []struct {
 		sql, want string
 	}{
-		{"REDRIVE CONSUMER w", "(redrive-consumer w)"},
 		{"INSERT INTO dead_letters(w) (invoice_id, _dead_letter_reason) VALUES ($id, 'TERM') RETURNING _event_id", "(insert (dead-letters w) (columns invoice_id _dead_letter_reason) (values $id 'TERM') (returning [_event_id]))"},
 		{"INSERT INTO dead_letters(billing.worker) (invoice_id) SELECT id FROM invoices", "(insert (dead-letters billing.worker) (columns invoice_id) (query (select [id] (from invoices))))"},
 		{"INSERT INTO dead_letters (a, b) VALUES (1, 2)", "(insert dead_letters (columns a b) (values 1 2))"},
@@ -150,17 +149,21 @@ func TestRedriveConsumerStatements(t *testing.T) {
 		{"START JOB INSERT INTO dead_letters (id) SELECT id FROM src", "(start-job (insert dead_letters (columns id) (query (select [id] (from src)))))"},
 		{"START JOB CROSS TENANT DELETE FROM dead_letters", "(start-job-cross-tenant (delete dead_letters))"},
 		{"START JOB CROSS TENANT INSERT INTO dead_letters (id) SELECT id FROM src", "(start-job-cross-tenant (insert dead_letters (columns id) (query (select [id] (from src)))))"},
+		// START JOB takes INSERT INTO dead_letters() too, which the binder
+		// rejects.
+		{"START JOB INSERT INTO dead_letters(w) (a) SELECT a FROM u", "(start-job (insert (dead-letters w) (columns a) (query (select [a] (from u)))))"},
+		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) VALUES (1)", "(start-job-cross-tenant (insert (dead-letters w) (columns a) (values 1)))"},
 		{"REDRIVE FROM dead_letters(w)", "(redrive (dead-letters w))"},
 		{"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._dead_letter_reason = 'MAX_DELIVER' LIMIT 10 RETURNING d._event_id", "(redrive (dead-letters billing.worker as d) (where (= d._dead_letter_reason 'MAX_DELIVER')) (limit 10) (returning [d._event_id]))"},
-		{"redrive consumer billing.w;", "(redrive-consumer billing.w)"},
-		{"REDRIVE CONSUMER w WHERE type = 'x' AND dead_lettered_at > $p1 LIMIT 10", "(redrive-consumer w (where (and (= type 'x') (> dead_lettered_at $p1))) (limit 10))"},
-		{"REDRIVE CONSUMER w LIMIT $p1", "(redrive-consumer w (limit $p1))"},
-		{"REDRIVE CONSUMER w WHERE ordering_key IN (SELECT k FROM t)", "(redrive-consumer w (where (in ordering_key (query (select [k] (from t))))))"},
-		{"EXPLAIN REDRIVE CONSUMER w WHERE redrive_count = 0", "(explain (redrive-consumer w (where (= redrive_count 0))))"},
+		{"redrive from DEAD_LETTERS(billing.w);", "(redrive (dead-letters billing.w))"},
+		{"REDRIVE FROM dead_letters(w) WHERE type = 'x' AND _dead_lettered_at > $p1 LIMIT 10", "(redrive (dead-letters w) (where (and (= type 'x') (> _dead_lettered_at $p1))) (limit 10))"},
+		{"REDRIVE FROM dead_letters(w) LIMIT $p1 RETURNING *", "(redrive (dead-letters w) (limit $p1) (returning [*]))"},
+		{"REDRIVE FROM dead_letters(w) WHERE _ordering_key IN (SELECT k FROM t)", "(redrive (dead-letters w) (where (in _ordering_key (query (select [k] (from t))))))"},
+		{"EXPLAIN REDRIVE FROM dead_letters(w) WHERE _redrive_count = 0", "(explain (redrive (dead-letters w) (where (= _redrive_count 0))))"},
 		// REDRIVE is not reserved: it is a name where the grammar does not
 		// expect a statement.
 		{"SELECT redrive FROM redrive", "(query (select [redrive] (from redrive)))"},
-		{"REDRIVE CONSUMER redrive WHERE consumer", "(redrive-consumer redrive (where consumer))"},
+		{"REDRIVE FROM dead_letters(redrive) AS redrive WHERE consumer", "(redrive (dead-letters redrive as redrive) (where consumer))"},
 	} {
 		parsed, err := Parse(tt.sql)
 		if err != nil {
@@ -173,20 +176,22 @@ func TestRedriveConsumerStatements(t *testing.T) {
 	}
 }
 
-// REDRIVE takes WHERE before LIMIT, and neither RETURNING nor IN
-// BACKGROUND. A DELETE FROM dead_letters() takes no IN BACKGROUND either,
+// REDRIVE takes FROM dead_letters(), WHERE before LIMIT, and no IN
+// BACKGROUND. REDRIVE CONSUMER is no statement. A DELETE FROM dead_letters() takes no IN BACKGROUND either,
 // and no statement takes IN BACKGROUND: START JOB in front registers a job.
-// START JOB takes no statement on dead_letters(), and takes one on a table
+// START JOB takes no DELETE FROM dead_letters(), and takes one on a table
 // named dead_letters.
-func TestRedriveConsumerStatementErrors(t *testing.T) {
+func TestRedriveStatementErrors(t *testing.T) {
 	for _, tt := range []struct {
 		sql, at, message string
 	}{
-		{"REDRIVE CONSUMER", "", "expected the name of a consumer, found the end of the statement"},
-		{"REDRIVE CONSUMER w LIMIT 1 WHERE a", "WHERE", "expected the end of the statement, found a reserved word"},
-		{"REDRIVE CONSUMER w RETURNING type", "RETURNING", "expected the end of the statement, found a reserved word"},
-		{"REDRIVE CONSUMER w IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
-		{"REDRIVE CONSUMER w LIMIT", "", "expected an expression, found the end of the statement"},
+		{"REDRIVE CONSUMER w", "CONSUMER", "expected FROM, found a name"},
+		{"REDRIVE", "", "expected FROM, found the end of the statement"},
+		{"REDRIVE FROM w", "w", "expected dead_letters(...), found a name"},
+		{"REDRIVE FROM dead_letters", "dead_letters", "expected dead_letters(...), found a name"},
+		{"REDRIVE FROM dead_letters(w) LIMIT 1 WHERE a", "WHERE", "expected the end of the statement, found a reserved word"},
+		{"REDRIVE FROM dead_letters(w) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"REDRIVE FROM dead_letters(w) LIMIT", "", "expected an expression, found the end of the statement"},
 		{"DELETE FROM dead_letters(w) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"DELETE FROM dead_letters(w) WHERE a RETURNING b IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"INSERT INTO dead_letters(billing.worker) VALUES (1)", "VALUES", "expected the list of the columns that the INSERT writes, found a name; an INSERT names its columns after dead_letters()"},
@@ -196,9 +201,7 @@ func TestRedriveConsumerStatementErrors(t *testing.T) {
 		{"INSERT INTO t (a) SELECT a FROM u IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"ALTER TABLE t ADD INDEX (a) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"START JOB DELETE FROM dead_letters(w)", "DELETE", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
-		{"START JOB INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT DELETE FROM dead_letters(w)", "DELETE", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
-		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT ALTER TABLE t ADD INDEX (a)", "ALTER", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB EMIT INTO s", "EMIT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 	} {

@@ -142,12 +142,14 @@ func (u *usedEvents) UseEventColumns(id catalog.ObjectID, events *catalog.EventS
 // scheduled_events(), dead_letters(), RETURNING, and the WHERE of a REDRIVE
 // and of a DELETE FROM dead_letters() name, also through *, the columns of
 // the LINKs that it follows, and the columns that the expressions of the
-// generated columns that an EMIT computes read. An EMIT records each
-// column that it writes by its name, the columns whose DEFAULT it uses, and
-// each generated column. A statement that follows a LINK of the events
-// records the LINK, with the object of the events, and a read of the DLQ of
-// a Consumer uses the definition of its Stream. An EMIT uses the definition
-// of its object when it runs.
+// generated columns that an EMIT or an INSERT INTO dead_letters() computes
+// read. An EMIT and an INSERT INTO dead_letters() record each column of the
+// events that they write by its name, the columns whose DEFAULT they use,
+// and each generated column, and no system column of the DLQ. A statement
+// that follows a LINK of the events records the LINK, with the object of
+// the events, and a read or a write of the DLQ of a Consumer uses the
+// definition of its Stream. An EMIT uses the definition of its object when
+// it runs.
 func TestAStatementUsesTheColumnsOfTheEventsThatItNames(t *testing.T) {
 	type ids = []catalog.ColumnID
 	for _, kind := range []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue} {
@@ -172,8 +174,10 @@ func TestAStatementUsesTheColumnsOfTheEventsThatItNames(t *testing.T) {
 			{sql: "EMIT INTO ev (k) VALUES (1)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}},
 			{sql: "EMIT INTO ev (k, e) VALUES (1, 2) RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}},
 			{sql: "EMIT INTO ev (k, code) VALUES (s.k, s.code) FROM scheduled_events(ev) AS s", use: txn.ColumnUse{Read: ids{1, 1, 5}, Written: ids{1, 5}, Defaults: ids{2, 3}, Generated: ids{4}}},
-			{sql: "REDRIVE CONSUMER w WHERE e IS NULL", use: txn.ColumnUse{Read: ids{3}}, stream: true},
-			{sql: "DELETE FROM dead_letters(w) WHERE k = 1 RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}}, stream: true},
+			{sql: "REDRIVE FROM dead_letters(" + dlq + ") WHERE e IS NULL", use: txn.ColumnUse{Read: ids{3}}},
+			{sql: "DELETE FROM dead_letters(" + dlq + ") WHERE k = 1 RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}}},
+			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, _deliver_count) VALUES (1, 2)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}},
+			{sql: "INSERT INTO dead_letters(" + dlq + ") (k, e) VALUES (1, 2) RETURNING e, _dead_letter_reason", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}},
 		} {
 			if c.stream && kind != catalog.KindStream {
 				continue

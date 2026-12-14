@@ -898,7 +898,7 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).
 		return nil, nil
-	case *syntax.Settle, *syntax.RedriveConsumer, *syntax.SeekConsumer:
+	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck.go).
 		return nil, nil

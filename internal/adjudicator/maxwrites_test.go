@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -28,7 +29,8 @@ func longKey(b byte) string {
 
 // entryWrites returns what the entry at lsn of the journal j writes, as a
 // transaction counts its writes: the key and the value of each put, the key
-// of each delete, the two keys of each range that it deletes, and
+// of each delete, the two keys of each range that it deletes, the record of
+// each event that it appends to a Stream, and
 // commitrequest.StreamDeleteBytes for each range of positions that it
 // deletes from a Stream.
 func entryWrites(t *testing.T, j *journal, lsn logentry.LSN) int {
@@ -44,6 +46,10 @@ func entryWrites(t *testing.T, j *journal, lsn logentry.LSN) int {
 			n += len(m.Lower) + len(m.Upper)
 		case logentry.StreamDelete:
 			n += commitrequest.StreamDeleteBytes * len(m.Ranges)
+		case logentry.StreamAppend:
+			for _, ev := range m.Events {
+				n += len(ev)
+			}
 		default:
 			t.Fatalf("the entry at LSN %d has the mutation %T, which no operation of a transaction on a Consumer or a Stream writes", lsn, m)
 		}
@@ -358,4 +364,39 @@ func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing
 	checkBound(t, e, "a REDRIVE of a queue", redrive.MaxWrites, redrive)
 	e.checkConsumer(t, c)
 	e.checkConsumer(t, q)
+}
+
+// The entry of an insertion in a DLQ writes at most what MaxWrites counts
+// for it, with the largest event, the longest reason, and the longest
+// tenant ID: the first insertion of the tenant, which starts its DLQ and
+// its lowest held position, and a later one, in the DLQ of a Consumer and
+// of a Queue.
+func TestTheEntryOfAnInsertionInADLQWritesAtMostItsBound(t *testing.T) {
+	c := testConsumer(10, 1)
+	q := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1 << 20})
+	e := newConsumerEnv(newTestSet().add(c).add(q))
+	insert := func(target Consumer, i int) commitrequest.ConsumerInsertDLQ {
+		return commitrequest.ConsumerInsertDLQ{
+			Stream: target.Stream, Consumer: target.ID,
+			Event: logentry.StreamEvent{
+				EventID: [16]byte{0x09, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: longTenant,
+				HasOrderingKey: true, OrderingKey: longKey(byte('a' + i)), HasName: true, Name: longName,
+				Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: []byte("payload"),
+			},
+			Reason: keyspace.DeadLetterMaxDefer, HasLastError: true, LastError: longReason, DeliverCount: math.MaxUint64, DeferCount: math.MaxUint64, RedriveCount: math.MaxUint64,
+		}
+	}
+	for i, x := range []struct {
+		name   string
+		target Consumer
+	}{
+		{"the first insertion in the DLQ of a Consumer", c},
+		{"a later insertion in the DLQ of a Consumer", c},
+		{"the first insertion in the DLQ of a Queue", q},
+		{"a later insertion in the DLQ of a Queue", q},
+	} {
+		op := insert(x.target, i)
+		checkBound(t, e, x.name, op.MaxWrites, op)
+		e.checkConsumer(t, x.target)
+	}
 }

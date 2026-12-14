@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -54,10 +55,13 @@ import (
 // watermark, a .cpart file, or a step that seals them. Apply reads and
 // writes no more key for a row of any other table. For a row of such a
 // table, a put or a delete of a row whose Row ID is at the watermark or
-// below it, or at the Row ID up to which a running seal copies the rows,
-// sets the mark of the row in the same batch as the row, and counts it in
-// the manifest record of its file. The first mark of a chunk records the
-// leader time of the entry.
+// below it sets the mark of the row in the same batch as the row, and counts
+// it in the manifest record of its file. The first mark of a chunk records
+// the leader time of the entry. A put or a delete of a row above the
+// watermark, at the Row ID up to which a running seal copies the rows or
+// below it, sets no key: the seal keeps the mark in memory, and its install
+// sets it with the watermark that covers the row. So no mark names a row
+// above the watermark, also when the seal does not install.
 //
 // A range deletion of all the rows of a table (DROP TABLE, or TRUNCATE
 // TABLE of every tenant) deletes the keys of the projection of the table,
@@ -79,13 +83,16 @@ import (
 // The owner of the Machine runs the seals and the rewrites, one step at a
 // time, from another goroutine. BeginSeal and BeginRewrite register the step
 // and take its View in one step with Apply, so each write after the View
-// sees the step. A step builds its files from its View, and Install then
-// installs them with the change of the keys, in one batch and one change of
-// the Store. Install fails with ErrStepStale, and installs nothing, when a
-// range deletion of the rows of the table, or an install of a snapshot,
-// came after the View. A rewrite clears the marks of the rows that it
-// copied from its View, except for the rows that a write marked again
-// after the View.
+// sees the step. The owner chooses the targets of a seal from the View of
+// SealView, and BeginSeal fails with ErrStepStale when the View of the step
+// is of another catalog version, or comes after a range deletion or an
+// install of a snapshot: the targets are then of a state that is gone. A
+// step builds its files from its View, and Install then installs them with
+// the change of the keys, in one batch and one change of the Store. Install
+// fails with ErrStepStale, and installs nothing, when a range deletion of
+// the rows of the table, or an install of a snapshot, came after the View.
+// A rewrite clears the marks of the rows that it copied from its View,
+// except for the rows that a write marked again after the View.
 //
 // # Files on the disk
 //
@@ -134,7 +141,10 @@ type colState struct {
 	// epochs gives each change of a table that makes a step stale a new
 	// epoch.
 	epochs uint64
-	tables map[uint64]*colTable
+	// rangeDels counts the range deletions that Apply applied, of every
+	// table, with a projection or not.
+	rangeDels uint64
+	tables    map[uint64]*colTable
 	// steps holds the step that runs for each table.
 	steps map[uint64]*ColumnarStep
 
@@ -557,11 +567,18 @@ func (x *colTx) write(key []byte) error {
 	if rowID == 0 || rowID > wm {
 		return nil
 	}
-	if s := x.c.steps[id]; s != nil && !s.seal {
+	s := x.c.steps[id]
+	if s != nil && !s.seal {
 		s.dirtied(enc, rowID, x.at)
 	}
 	if testport.Enabled && testport.Defect(defectSkipMarkOnWrite) {
 		return nil
+	}
+	if s != nil && s.seal {
+		if ct := t.tenants[enc]; ct == nil || rowID > ct.sealed {
+			s.deferMark(enc, rowID, x.at)
+			return nil
+		}
 	}
 	return x.mark(t, tn, enc, rowID)
 }
@@ -946,6 +963,10 @@ type ColumnarStep struct {
 	// the tenant of each.
 	targets map[string]uint64
 	tenants map[string]keyspace.Tenant
+	// deferred holds, for each tenant part and each chunk, the marks of the
+	// rows above the watermark that a write changed after the View of a
+	// seal, which its install sets.
+	deferred map[string]map[uint64]*deferredChunk
 	// old is the file that a rewrite replaces, dirty the rows of each
 	// tenant part that a write marked after the View, and dirtyAt the
 	// earliest leader time of such a write.
@@ -953,6 +974,13 @@ type ColumnarStep struct {
 	dirty   map[string]*bitmap.RoaringBitmap
 	dirtyAt int64
 	done    bool
+}
+
+// deferredChunk is a chunk of marks that a seal sets when it installs, and
+// the leader time of its first mark.
+type deferredChunk struct {
+	at    int64
+	chunk bitmap.Chunk
 }
 
 // View returns the View of the step. Install and Abort close it.
@@ -975,41 +1003,101 @@ func (s *ColumnarStep) dirtied(enc string, rowID uint64, at int64) {
 	}
 }
 
+// deferMark records that a write changed the row rowID of the tenant part
+// enc above its watermark at the leader time at, after the View of the
+// seal s. The caller holds mu.
+func (s *ColumnarStep) deferMark(enc string, rowID uint64, at int64) {
+	chunks := s.deferred[enc]
+	if chunks == nil {
+		chunks = map[uint64]*deferredChunk{}
+		s.deferred[enc] = chunks
+	}
+	id := keyspace.BitmapChunkID(rowID)
+	dc := chunks[id]
+	if dc == nil {
+		dc = &deferredChunk{at: at}
+		chunks[id] = dc
+	}
+	dc.chunk.Set(keyspace.BitmapChunkOffset(rowID))
+}
+
+// SealBasis is the state from which the owner of a Machine chose the
+// targets of a seal.
+type SealBasis struct {
+	gen, rangeDels uint64
+	catalog        logentry.LSN
+}
+
+// SealView returns a View of the state, as Views.View does, and the basis
+// of a seal whose targets the caller chooses from the View.
+func (m *Machine) SealView() (*View, SealBasis, error) {
+	c := m.col
+	c.mu.Lock()
+	basis := SealBasis{gen: c.gen, rangeDels: c.rangeDels}
+	c.mu.Unlock()
+	// The View is at the state of basis or after it: Apply counts a range
+	// deletion under mu before it publishes its LSN.
+	v, err := m.views.View()
+	if err != nil {
+		return nil, SealBasis{}, err
+	}
+	basis.catalog = v.CatalogVersion()
+	return v, basis, nil
+}
+
 // BeginSeal begins a seal of the table tableID, whose rows have the tenant
 // type typeID, or 0 for a table with no tenant column: the step copies, for
 // each target, the rows of its tenant from the watermark of the tenant up to
 // the Row ID of the target. A write of such a row after the View of the
-// step marks the row.
-func (m *Machine) BeginSeal(tableID, typeID uint64, targets []SealTarget) (*ColumnarStep, error) {
+// step marks the row. The caller chose the targets from the View of
+// SealView that gave basis. BeginSeal fails with ErrStepStale when the View
+// of the step is of another catalog version than that View, or when a range
+// deletion or an install of a snapshot came after that View: the definition
+// of the table, its rows, or its Row IDs can then differ from what the
+// caller read. It fails with ErrStepStale also when a target is a tenant
+// whose purged rows a file holds, as such a range deletion leaves.
+func (m *Machine) BeginSeal(basis SealBasis, tableID, typeID uint64, targets []SealTarget) (*ColumnarStep, error) {
 	c := m.col
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.steps[tableID] != nil {
 		return nil, fmt.Errorf("begin a seal of the table %d: a step of the table runs", tableID)
 	}
+	view, err := m.views.stepView()
+	if err != nil {
+		return nil, fmt.Errorf("begin a seal of the table %d: %w", tableID, err)
+	}
+	s, err := c.newSeal(m, basis, view, tableID, typeID, targets)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("begin a seal of the table %d: %w", tableID, err), view.Close())
+	}
+	return s, nil
+}
+
+// newSeal registers the seal of BeginSeal with its View view. The caller
+// holds mu.
+func (c *colState) newSeal(m *Machine, basis SealBasis, view *View, tableID, typeID uint64, targets []SealTarget) (*ColumnarStep, error) {
+	if c.gen != basis.gen || c.rangeDels != basis.rangeDels || view.CatalogVersion() != basis.catalog {
+		return nil, ErrStepStale
+	}
 	t := c.tables[tableID]
 	added := t == nil
 	if added {
 		t = c.newTable(tableID, typeID)
 	}
-	s := &ColumnarStep{c: c, m: m, table: tableID, gen: c.gen, epoch: t.epoch, seal: true, targets: map[string]uint64{}, tenants: map[string]keyspace.Tenant{}}
+	s := &ColumnarStep{c: c, m: m, table: tableID, gen: c.gen, epoch: t.epoch, seal: true, view: view, targets: map[string]uint64{}, tenants: map[string]keyspace.Tenant{}, deferred: map[string]map[uint64]*deferredChunk{}}
 	for _, tg := range targets {
 		enc, err := t.encTenant(tg.Tenant)
 		if err != nil {
-			return nil, fmt.Errorf("begin a seal of the table %d: %w", tableID, err)
+			return nil, err
 		}
 		if ct := t.tenants[enc]; ct != nil && ct.purgedUpTo > 0 {
 			// A reader skips the copies of the rows of the tenant up to
 			// purged_up_to_row_id until the rewrites removed them.
-			return nil, fmt.Errorf("begin a seal of the table %d: a file holds rows that a purge of the tenant deleted", tableID)
+			return nil, fmt.Errorf("a file holds rows that a purge of the tenant deleted: %w", ErrStepStale)
 		}
 		s.targets[enc], s.tenants[enc] = tg.RowID, tg.Tenant
 	}
-	view, err := m.views.View()
-	if err != nil {
-		return nil, fmt.Errorf("begin a seal of the table %d: %w", tableID, err)
-	}
-	s.view = view
 	if added {
 		c.tables[tableID] = t
 	}
@@ -1029,7 +1117,7 @@ func (m *Machine) BeginRewrite(tableID uint64, hash [sha256.Size]byte) (*Columna
 	if t == nil || t.parts[hash] == nil {
 		return nil, fmt.Errorf("begin a rewrite of the file %x of the table %d: %w", hash, tableID, ErrStepStale)
 	}
-	view, err := m.views.View()
+	view, err := m.views.stepView()
 	if err != nil {
 		return nil, fmt.Errorf("begin a rewrite of the table %d: %w", tableID, err)
 	}
@@ -1229,7 +1317,7 @@ func (s *ColumnarStep) changes(t *colTable, add [][sha256.Size]byte, same bool, 
 		return err
 	}
 	if s.seal {
-		err = s.sealMarks(t, fresh)
+		err = s.sealMarks(t, fresh, b)
 	} else {
 		err = s.rewriteMarks(t, fresh, copied, b)
 	}
@@ -1293,30 +1381,19 @@ func writeWatermark(t *colTable, ct *colTenant, b *kv.Batch) error {
 	return nil
 }
 
-// sealMarks counts in the new files fresh of a seal the rows that a write
-// marked after the View of the seal. The caller holds mu.
-func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte) error {
+// sealMarks sets the marks that the seal s kept for the writes after its
+// View, and counts in the new files fresh of the seal the marked rows. The
+// caller holds mu.
+func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte, b *kv.Batch) error {
 	isFresh := map[*colPart]bool{}
 	for _, h := range fresh {
 		isFresh[t.parts[h]] = true
 	}
 	for _, enc := range slices.Sorted(maps.Keys(s.targets)) {
-		ct := t.tenants[enc]
-		if ct == nil {
-			continue
-		}
-		span, err := keyspace.ColumnarMarkSpan(t.id, s.tenants[enc].Scope())
-		if err != nil {
-			return err
-		}
-		err = s.m.tables.Scan(span.Start, span.End, func(key, value []byte) error {
-			_, _, chunkID, err := keyspace.DecodeColumnarMarkKey(key, t.typeID)
-			if err != nil {
-				return err
-			}
-			at, chunk, err := keyspace.DecodeColumnarMarkValue(value)
-			if err != nil {
-				return diskerr.Corrupted(fmt.Errorf("the columnar_mark key %x: %w", key, err))
+		tn, ct, deferred := s.tenants[enc], t.tenants[enc], s.deferred[enc]
+		count := func(chunkID uint64, at int64, chunk *bitmap.Chunk) {
+			if ct == nil {
+				return
 			}
 			chunk.ForEach(func(off uint16) bool {
 				p := ct.partOf(keyspace.BitmapRowID(chunkID, off))
@@ -1329,10 +1406,47 @@ func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte) error {
 				}
 				return true
 			})
+		}
+		span, err := keyspace.ColumnarMarkSpan(t.id, tn.Scope())
+		if err != nil {
+			return err
+		}
+		merged := map[uint64]bool{}
+		err = s.m.tables.Scan(span.Start, span.End, func(key, value []byte) error {
+			_, _, chunkID, err := keyspace.DecodeColumnarMarkKey(key, t.typeID)
+			if err != nil {
+				return err
+			}
+			at, chunk, err := keyspace.DecodeColumnarMarkValue(value)
+			if err != nil {
+				return diskerr.Corrupted(fmt.Errorf("the columnar_mark key %x: %w", key, err))
+			}
+			if dc := deferred[chunkID]; dc != nil {
+				merged[chunkID] = true
+				dc.chunk.ForEach(func(off uint16) bool {
+					chunk.Set(off)
+					return true
+				})
+				at = min(at, dc.at)
+				b.Set(slices.Clone(key), keyspace.EncodeColumnarMarkValue(at, chunk))
+			}
+			count(chunkID, at, &chunk)
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+		for _, chunkID := range slices.Sorted(maps.Keys(deferred)) {
+			if merged[chunkID] {
+				continue
+			}
+			dc := deferred[chunkID]
+			key, err := keyspace.ColumnarMarkKey(t.id, tn, chunkID)
+			if err != nil {
+				return err
+			}
+			b.Set(key, keyspace.EncodeColumnarMarkValue(dc.at, dc.chunk))
+			count(chunkID, dc.at, &dc.chunk)
 		}
 	}
 	return nil

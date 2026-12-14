@@ -93,10 +93,11 @@ type Machine struct {
 	catalog logentry.LSN
 	// views gives the state to other goroutines.
 	views *Views
-	// failed holds the error of a write to a layer that failed. The layers
-	// can then hold a part of an entry, so the Machine applies no more
-	// entries.
-	failed error
+	// failed holds the first error of a write to a layer that failed. The
+	// layers can then hold a part of an entry, so the Machine applies no
+	// more entries. A step of the Columnar Store sets it from the goroutine
+	// of the step.
+	failed atomic.Pointer[error]
 	// broken holds the first error with which a layer broke, which another
 	// goroutine can see first, as a read of a View. The Machine then writes
 	// nothing more.
@@ -372,15 +373,15 @@ func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 // fail stops m after err, a failed write. The layers can then hold a part of
 // an entry, so m applies no more entries, and Views gives no more Views.
 func (m *Machine) fail(err error) {
-	m.failed = err
+	m.failed.CompareAndSwap(nil, &err)
 	m.views.stop(m.stopped())
 }
 
 // failure returns the error of a failed write of m, or the error with which
 // a layer broke, or nil. A layer that broke stops the Views.
 func (m *Machine) failure() error {
-	if m.failed != nil {
-		return m.failed
+	if err := m.failed.Load(); err != nil {
+		return *err
 	}
 	if err := m.broken.Load(); err != nil {
 		return *err
@@ -462,6 +463,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 			if dropTables {
 				continue
 			}
+			m.col.rangeDels++
 			if x != nil {
 				if err := x.deleteRange(eff.Lower, eff.Upper); err != nil {
 					return err
@@ -622,7 +624,7 @@ func (m *Machine) Checkpoint() error {
 	}
 	if err := m.tables.Flush(); err != nil {
 		m.fail(fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, err))
-		return m.failed
+		return *m.failed.Load()
 	}
 	testport.Scene(sceneCheckpointWritten)
 	return nil

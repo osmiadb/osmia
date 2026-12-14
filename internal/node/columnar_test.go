@@ -594,3 +594,22 @@ func TestATruncateOfATableWithNoTenantColumnRetiresTheFiles(t *testing.T) {
 		t.Fatalf("after new rows the Global Shard has the files %v, want one file of the Row IDs from 101", ps)
 	}
 }
+
+// TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake ends a pass with a mark
+// that came due during it, after the step that read it: the task has work
+// again, and does not wait for the next apply.
+func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
+	c := openColNode(t)
+	c.run()
+	cs := &c.n.columnar
+	cs.inPass, cs.busy, cs.shard = true, false, len(c.n.dataShards)-1
+	cs.armed.Store(false)
+	cs.due = c.vc.Now()
+	next, err := c.n.columnarStep(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cs.inPass || !next.More {
+		t.Fatalf("after a pass with a due mark the step returned %+v (in a pass: %v), want more work", next, cs.inPass)
+	}
+}

@@ -44,8 +44,8 @@ const (
 //
 // Digest fails when a layer cannot be read, and after a failed write.
 func (m *Machine) Digest() (Digest, error) {
-	if m.failed != nil {
-		return Digest{}, fmt.Errorf("compute the state digest: the state machine stopped, because a write of the entry at LSN %d failed: %w", m.applied+1, m.failed)
+	if failed := m.failed.Load(); failed != nil {
+		return Digest{}, fmt.Errorf("compute the state digest: the state machine stopped, because a write of the entry at LSN %d failed: %w", m.applied+1, *failed)
 	}
 	streams := m.streams.Load()
 	return computeDigest(

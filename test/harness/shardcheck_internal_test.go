@@ -798,3 +798,51 @@ func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
 		t.Errorf("the checks of the state reported %v, want one violation of the watermark of a table with no descriptor", vs)
 	}
 }
+
+// TestMergeShardLayersSkipsTheProjectionOfADroppedTable merges a Data Shard
+// that holds the keys of the projection of a table whose drop committed on
+// meta and has not synced to the shard: the merged state has none of them,
+// and it keeps the keys of the projection of a table that meta has.
+func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
+	const dropped, kept = catalog.ObjectID(300), catalog.ObjectID(301)
+	projection := func(id catalog.ObjectID) []string {
+		t.Helper()
+		var hash [32]byte
+		hash[0] = byte(id)
+		wm, err := keyspace.ColumnarWatermarkKey(uint64(id), keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mark, err := keyspace.ColumnarMarkKey(uint64(id), keyspace.NoTenant(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []string{string(keyspace.ColumnarPartKey(uint64(id), hash)), string(wm), string(mark)}
+	}
+	data := map[string]string{
+		string(catalog.DescriptorKey(dropped)): "d",
+		string(catalog.DescriptorKey(kept)):    "k",
+	}
+	for _, id := range []catalog.ObjectID{dropped, kept} {
+		for _, k := range projection(id) {
+			data[k] = "v"
+		}
+	}
+	merged, vs := mergeShardLayers(map[string]Model{
+		shardmap.MetaID: {Tables: map[string]string{string(catalog.DescriptorKey(kept)): "k"}},
+		"shard_1":       {Tables: data},
+	})
+	if len(vs) != 0 {
+		t.Fatalf("mergeShardLayers reported %v, want none", vs)
+	}
+	for _, k := range projection(dropped) {
+		if _, ok := merged.Tables[k]; ok {
+			t.Errorf("the merged state has the key %x of the projection of the dropped table", k)
+		}
+	}
+	for _, k := range projection(kept) {
+		if _, ok := merged.Tables[k]; !ok {
+			t.Errorf("the merged state has no key %x of the projection of the table on meta", k)
+		}
+	}
+}

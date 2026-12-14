@@ -136,6 +136,9 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 					pendingDropSpans = append(pendingDropSpans,
 						keyspace.StreamEventGroupSpan(uint64(id)),
 						keyspace.StreamMetaGroupSpan(uint64(id)),
+						keyspace.ColumnarPartGroupSpan(uint64(id)),
+						keyspace.ColumnarWatermarkGroupSpan(uint64(id)),
+						keyspace.ColumnarMarkGroupSpan(uint64(id)),
 					)
 					pendingDropStreams[uint64(id)] = true
 					continue

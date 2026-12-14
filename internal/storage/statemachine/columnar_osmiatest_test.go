@@ -3,10 +3,14 @@
 package statemachine_test
 
 import (
+	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // TestTheDefectOfAWriteWithNoMarkIsSeen turns on the defect
@@ -62,4 +66,57 @@ func TestTheDefectOfAViewThatHoldsNoFileIsSeen(t *testing.T) {
 	if fileExists(t, fsys, h) {
 		t.Error("with the defect, the file of the View stays after the durable drop")
 	}
+}
+
+// TestAStepThatBeginsDuringAnInstallIsStale begins a seal and a rewrite
+// while the Machine installs a snapshot and waits for its Views: each fails
+// at once with ErrStepStale, and does not wait for the install while it
+// holds the lock of the Columnar Store, which the install takes before it
+// ends. Then the install ends, and a seal of the installed state installs.
+func TestAStepThatBeginsDuringAnInstallIsStale(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newColModel(t, vfs.NewMem())
+		src.put("a", 1, pks("r", 20)...)
+		src.put("b", 2, pks("r", 20)...)
+		src.put("a", 3, pks("s", 10)...)
+		snap, err := src.m.TakeSnapshot()
+		if err != nil {
+			t.Fatalf("TakeSnapshot: %v", err)
+		}
+		defer func() {
+			if err := snap.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		dst := newColModel(t, vfs.NewMem())
+		dst.put("a", 1, pks("r", 20)...)
+		dst.seal("a")
+		basis, targets, part := dst.basis(), dst.targets("a"), dst.parts()[0].Hash
+
+		gate := newStageGate(statemachine.StageInstallDrain)
+		statemachine.SetCommitHook(gate.hook)
+		defer statemachine.SetCommitHook(nil)
+		gate.armed.Store(true)
+		var sealErr, rewriteErr error
+		err = testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				return dst.m.InstallSnapshot(snap)
+			}
+			<-gate.entered
+			defer close(gate.release)
+			_, sealErr = dst.m.BeginSeal(basis, colTable, colType, targets)
+			_, rewriteErr = dst.m.BeginRewrite(colTable, part)
+			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(sealErr, statemachine.ErrStepStale) || !errors.Is(rewriteErr, statemachine.ErrStepStale) {
+			t.Fatalf("during an install BeginSeal = %v and BeginRewrite = %v, want ErrStepStale", sealErr, rewriteErr)
+		}
+		dst.rows, dst.counter, dst.at = src.rows, src.counter, src.at
+		dst.check("after the install")
+		dst.seal("a", "b")
+		dst.check("after a seal of the installed state")
+	})
 }

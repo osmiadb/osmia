@@ -393,11 +393,12 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	if err := m.stage(src); err != nil {
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
-	m.col.mu.Lock()
-	m.col.gen++
-	m.col.mu.Unlock()
 	m.views.endSnapshots()
-	m.views.drain()
+	m.views.drain(func() {
+		m.col.mu.Lock()
+		m.col.gen++
+		m.col.mu.Unlock()
+	})
 	err := m.tables.Close()
 	err = errors.Join(err, m.streams.Load().Close())
 	m.streams.Store(nil)

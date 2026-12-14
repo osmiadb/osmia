@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -28,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // The table of the tests of the Columnar Store: a table with a tenant
@@ -194,14 +196,33 @@ func pks(prefix string, n int) []string {
 	return out
 }
 
-// beginSeal begins a seal of each tenant up to its highest Row ID.
-func (c *colModel) beginSeal(tenants ...string) *statemachine.ColumnarStep {
+// basis returns the basis of a seal at the state of the Machine.
+func (c *colModel) basis() statemachine.SealBasis {
 	c.t.Helper()
+	v, basis, err := c.m.SealView()
+	if err != nil {
+		c.t.Fatalf("SealView: %v", err)
+	}
+	if err := v.Close(); err != nil {
+		c.t.Fatal(err)
+	}
+	return basis
+}
+
+// targets returns the targets of a seal of each tenant up to its highest
+// Row ID.
+func (c *colModel) targets(tenants ...string) []statemachine.SealTarget {
 	var targets []statemachine.SealTarget
 	for _, tn := range tenants {
 		targets = append(targets, statemachine.SealTarget{Tenant: tenantOf(tn), RowID: c.counter[tn]})
 	}
-	step, err := c.m.BeginSeal(colTable, colType, targets)
+	return targets
+}
+
+// beginSeal begins a seal of each tenant up to its highest Row ID.
+func (c *colModel) beginSeal(tenants ...string) *statemachine.ColumnarStep {
+	c.t.Helper()
+	step, err := c.m.BeginSeal(c.basis(), colTable, colType, c.targets(tenants...))
 	if err != nil {
 		c.t.Fatalf("BeginSeal: %v", err)
 	}
@@ -674,8 +695,8 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 		t.Errorf("the new rows of b have %d marks, want none", got)
 	}
 	c.check("after new rows of the purged tenant")
-	if _, err := c.m.BeginSeal(colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("b"), RowID: 5}}); err == nil {
-		t.Fatal("BeginSeal of a tenant whose purged rows a file holds succeeded")
+	if _, err := c.m.BeginSeal(c.basis(), colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("b"), RowID: 5}}); !errors.Is(err, statemachine.ErrStepStale) {
+		t.Fatalf("BeginSeal of a tenant whose purged rows a file holds = %v, want ErrStepStale", err)
 	}
 
 	c.rewrite(mixed)
@@ -951,4 +972,196 @@ func TestASnapshotCarriesTheFilesOfTheColumnarStore(t *testing.T) {
 		t.Errorf("after the install a write of a sealed row leaves %d marked rows, want 11", got)
 	}
 	dst.check("after a write after the install")
+}
+
+// reopen closes the Machine and opens it again on the same disk.
+func (c *colModel) reopen(fsys vfs.FS) {
+	c.t.Helper()
+	if err := c.m.Close(); err != nil {
+		c.t.Fatalf("Close: %v", err)
+	}
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: c.ex}})
+	if err != nil {
+		c.t.Fatalf("Open again: %v", err)
+	}
+	c.m = m
+}
+
+// markKeys returns the number of the columnar_mark keys in the state.
+func (c *colModel) markKeys() int {
+	c.t.Helper()
+	tables, _ := c.m.Layers()
+	var n int
+	if err := tables.Scan(nil, nil, func(key, _ []byte) error {
+		if kind, _, ok := keyspace.GroupID(key); ok && kind.Name() == "columnar_mark" {
+			n++
+		}
+		return nil
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+	return n
+}
+
+// TestAWriteDuringAFirstSealMarksTheRowAtItsInstall updates and deletes rows
+// of a table with no projection after the View of its first seal. The
+// writes set no mark: neither a snapshot during the seal nor an open after
+// an abort of the seal finds a mark of a table with no projection. The
+// install of a seal sets the marks of such writes, and counts them in its
+// file.
+func TestAWriteDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 20)...)
+	step := c.beginSeal("a")
+	c.put("a", 2, "r0003")
+	c.del("a", "r0005")
+
+	snap, err := c.m.TakeSnapshot()
+	if err != nil {
+		t.Fatalf("TakeSnapshot: %v", err)
+	}
+	dst := newColModel(t, vfs.NewMem())
+	err = dst.m.InstallSnapshot(snap)
+	err = errors.Join(err, snap.Close())
+	if err != nil {
+		t.Fatalf("InstallSnapshot of a snapshot during a first seal: %v", err)
+	}
+	dst.rows, dst.counter, dst.at = c.rows, c.counter, c.at
+	dst.check("after the install of a snapshot during a first seal")
+
+	if err := step.Abort(nil); err != nil {
+		t.Fatal(err)
+	}
+	c.reopen(fsys)
+	if n := c.markKeys(); n != 0 {
+		t.Fatalf("after an aborted first seal the state has %d columnar_mark keys, want none", n)
+	}
+	c.check("after an aborted first seal")
+
+	step = c.beginSeal("a")
+	c.put("a", 3, "r0004")
+	c.del("a", "r0006")
+	if n := c.markKeys(); n != 0 {
+		t.Fatalf("during a first seal the state has %d columnar_mark keys, want none", n)
+	}
+	if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got, marked := c.marks("a"), c.markedRows(); got != 2 || marked != 2 {
+		t.Fatalf("after the install the tenant has %d marks and the file %d marked rows, want 2 and 2", got, marked)
+	}
+	c.reopen(fsys)
+	if got := c.markedRows(); got != 2 {
+		t.Errorf("after an open the file has %d marked rows, want 2", got)
+	}
+	c.check("after the install of a seal with writes after its View")
+}
+
+// TestASealOfAStateThatChangedIsStale chooses the targets of a seal from a
+// View, and changes the state before BeginSeal: a drop of the table, a
+// purge of a tenant with no file and with a file, and a change of the
+// definition of the table. BeginSeal fails with ErrStepStale, and the
+// projection stays as it was. An insert in the same place does not make
+// the seal stale.
+func TestASealOfAStateThatChangedIsStale(t *testing.T) {
+	changes := []struct {
+		name   string
+		sealed bool
+		change func(c *colModel)
+	}{
+		{"a drop of the table", false, func(c *colModel) {
+			c.drop()
+			c.apply(logentry.TableDelete{Key: keyspace.DescriptorKey(colTable)})
+		}},
+		{"a purge of a tenant with no file", false, func(c *colModel) { c.purge("a") }},
+		{"a purge of a tenant with a file", true, func(c *colModel) { c.purge("a") }},
+		{"a change of the definition", false, func(c *colModel) {
+			desc := &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{TenantTypeId: colType, MaxColumnId: 2}}}
+			c.apply(logentry.TablePut{Key: keyspace.DescriptorKey(colTable), Value: marshal(c.t, desc)})
+		}},
+	}
+	for _, ch := range changes {
+		t.Run(ch.name, func(t *testing.T) {
+			fsys := vfs.NewMem()
+			c := newColModel(t, fsys)
+			c.put("a", 1, pks("r", 20)...)
+			if ch.sealed {
+				// A file of two tenants keeps the purged rows of a.
+				c.put("b", 1, pks("r", 20)...)
+				c.seal("a", "b")
+				c.put("a", 2, pks("s", 10)...)
+			}
+			parts := c.parts()
+			basis, targets := c.basis(), c.targets("a")
+			ch.change(c)
+			if _, err := c.m.BeginSeal(basis, colTable, colType, targets); !errors.Is(err, statemachine.ErrStepStale) {
+				t.Fatalf("BeginSeal after %s = %v, want ErrStepStale", ch.name, err)
+			}
+			if got := c.parts(); len(got) > len(parts) {
+				t.Fatalf("after a stale BeginSeal the table has the files %v, want at most %v", got, parts)
+			}
+			c.reopen(fsys)
+			c.check("after a stale BeginSeal")
+		})
+	}
+	t.Run("an insert", func(t *testing.T) {
+		c := newColModel(t, vfs.NewMem())
+		c.put("a", 1, pks("r", 20)...)
+		basis, targets := c.basis(), c.targets("a")
+		c.put("b", 2, pks("s", 5)...)
+		step, err := c.m.BeginSeal(basis, colTable, colType, targets)
+		if err != nil {
+			t.Fatalf("BeginSeal after an insert: %v", err)
+		}
+		if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		c.check("after a seal with an insert before BeginSeal")
+	})
+}
+
+// TestAFailedInstallStopsTheMachineForTheOtherGoroutines fails the install
+// of a seal on one goroutine, and computes the digest on another one later,
+// with no lock between them: the digest fails, as the failed install
+// stopped the Machine. The race detector checks that the two goroutines
+// share the failure safely. The goroutine of the digest waits on the
+// virtual time of a bubble, which orders nothing between the two.
+func TestAFailedInstallStopsTheMachineForTheOtherGoroutines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := vfs.NewMem()
+		c := newColModel(t, fsys)
+		c.put("a", 1, pks("r", 20)...)
+		step := c.beginSeal("a")
+		var installErr, digestErr error
+		err := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				// A file that no build returned fails the install in
+				// the Columnar Store.
+				installErr = step.Install([]columnar.PartInfo{{Hash: [sha256.Size]byte{1}}}, nil)
+				return nil
+			}
+			<-clock.NewTimer(clock.Real{}, time.Second).C()
+			_, digestErr = c.m.Digest()
+			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if installErr == nil || digestErr == nil {
+			t.Fatalf("the install failed with %v, and the digest after it with %v, want both to fail", installErr, digestErr)
+		}
+		if err := c.m.Apply(c.m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: c.at.Add(time.Second)})); err == nil {
+			t.Fatal("Apply after a failed install succeeded")
+		}
+		if err := c.m.Close(); err == nil {
+			t.Fatal("Close after a failed install returned no error")
+		}
+		m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: c.ex}})
+		if err != nil {
+			t.Fatalf("Open after a failed install: %v", err)
+		}
+		c.m = m
+		c.check("after a failed install")
+	})
 }

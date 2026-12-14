@@ -177,10 +177,14 @@ func (n *Node) columnarStep(ctx context.Context) (background.Next, error) {
 		c.armed.Store(true)
 		return background.Next{At: c.lastPass.Add(columnarPassInterval)}, nil
 	}
-	if c.due.After(c.lastPass) {
+	switch {
+	case c.due.IsZero():
+		return background.Next{}, nil
+	case c.due.After(c.lastPass):
 		return background.Next{At: c.due}, nil
 	}
-	return background.Next{}, nil
+	// A mark became due during the pass, after the step that read it.
+	return background.Next{More: true}, nil
 }
 
 // columnarWork runs one step of the Columnar Store on the shard sh, when it
@@ -353,7 +357,7 @@ type sealTenant struct {
 // sealNext seals the first table of the shard of m that has enough unsealed
 // live rows, and returns the bytes of its files.
 func (n *Node) sealNext(m *statemachine.Machine) (uint64, bool, error) {
-	v, err := m.Views().View()
+	v, basis, err := m.SealView()
 	if err != nil {
 		return 0, false, err
 	}
@@ -377,7 +381,7 @@ func (n *Node) sealNext(m *statemachine.Machine) (uint64, bool, error) {
 	for i, tn := range tenants {
 		targets[i] = statemachine.SealTarget{Tenant: tn.tenant, RowID: tn.to}
 	}
-	step, err := m.BeginSeal(uint64(def.ID), def.TenantTypeID(), targets)
+	step, err := m.BeginSeal(basis, uint64(def.ID), def.TenantTypeID(), targets)
 	if err != nil {
 		return 0, false, err
 	}

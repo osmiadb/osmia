@@ -659,6 +659,9 @@ func (qr *queryRun) selectPart(s *syntax.Select, outer *frame, with *withScope) 
 		err = qr.project(s.Items, qr.evaluator(base), &out)
 	default:
 		err = qr.join(items, s.Where, base, &out, func(f *frame) error { return qr.project(s.Items, qr.evaluator(f), &out) })
+		if err == nil && len(out.rows) == 0 {
+			err = qr.typeColumns(s.Items, items[0], base, &out)
+		}
 	}
 	if err != nil {
 		return relation{}, err
@@ -770,7 +773,8 @@ func (qr *queryRun) unnestItem(tf *syntax.TableFunc, out *relation) ([]fromItem,
 // part with the FROM items items: the columns of the items of '*' and
 // <name>.*, with their types, and for an expression its alias, or the last
 // name of a column reference, or "". The types of the expressions come from
-// the first row that the part gives.
+// the first row that the part gives, or from typeColumns for a part without
+// a row.
 func columnNames(list []*syntax.SelectItem, items []fromItem) []catalog.Column {
 	var cols []catalog.Column
 	for _, it := range list {
@@ -839,6 +843,41 @@ func (qr *queryRun) project(list []*syntax.SelectItem, ev evaluator, out *relati
 		return notRunForm("a SELECT whose '*' names no FROM item")
 	}
 	out.rows = append(out.rows, row)
+	return nil
+}
+
+// typeColumns gives the columns of out of the expressions of the items
+// list, when the part gives no row, the types of the expressions on a row
+// of NULL of the FROM item it, so that a subquery without a row is NULL of
+// the type of its column. An expression that the checks do not run on that
+// row keeps a column without a type, which takes the type of the other
+// operand where an operator allows it.
+func (qr *queryRun) typeColumns(list []*syntax.SelectItem, it fromItem, base *frame, out *relation) error {
+	nulls := make([]Value, len(it.data.t.Columns))
+	for i := range nulls {
+		nulls[i] = NullValue()
+	}
+	ev := qr.evaluator(base.one(it.data.t, it.name, nulls))
+	col := 0
+	for _, item := range list {
+		if item.Star {
+			if item.Table == nil || item.Table.Schema == nil && item.Table.Name.Name == it.name {
+				col += len(it.data.t.Columns)
+			}
+			continue
+		}
+		if col < len(out.cols) && out.cols[col].Type.Kind() == 0 {
+			t, err := ev.typeOf(item.Expr, types.Type{})
+			switch {
+			case errors.Is(err, errNotRun):
+			case err != nil:
+				return err
+			default:
+				out.cols[col].Type = t
+			}
+		}
+		col++
+	}
 	return nil
 }
 

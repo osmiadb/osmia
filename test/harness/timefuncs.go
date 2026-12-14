@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -29,9 +30,7 @@ var float64Type = types.Of(types.Float64)
 // exZones are the time zones that the expression load sends to the
 // calendar functions: UTC, a zone without daylight saving time, a zone with
 // it, and a zone with an offset of 45 minutes. The others had an offset
-// with seconds before their first change. Their changes of the offset move
-// the clock by whole hours, so the start of an hour or a minute keeps the
-// offset of the instant, as dateTruncFunc computes it.
+// with seconds before their first change.
 var exZones = []string{"UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"}
 
 // exLocalTimes are the texts that the expression load sends to
@@ -64,11 +63,34 @@ func zoneLiteral(e syntax.Expr) (*time.Location, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadZone(tz)
+}
+
+// loadZone returns the location of the time zone of the name tz.
+func loadZone(tz string) (*time.Location, error) {
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
 		return nil, notRunForm("the time zone %q, which the load does not send", tz)
 	}
 	return loc, nil
+}
+
+// zoneArg returns the location of the time zone of the argument e of a
+// calendar function: a string literal, or a parameter whose value is the
+// name of a time zone.
+func zoneArg(ev *evaluator, e syntax.Expr) (*time.Location, error) {
+	p, ok := e.(*syntax.Param)
+	if !ok {
+		return zoneLiteral(e)
+	}
+	o, err := ev.eval(p, types.Of(types.String))
+	if err != nil {
+		return nil, err
+	}
+	if o.v.String == nil {
+		return nil, notRunForm("a time zone parameter of the value %s", rowText([]Value{o.v}))
+	}
+	return loadZone(*o.v.String)
 }
 
 // calendarArgs returns the unit and the outcome of the value of a call of
@@ -86,7 +108,7 @@ func calendarArgs(ev *evaluator, args []syntax.Expr) (string, outcome, *time.Loc
 	var loc *time.Location
 	if len(args) == 3 {
 		want = types.Of(types.Timestamp)
-		if loc, err = zoneLiteral(args[2]); err != nil {
+		if loc, err = zoneArg(ev, args[2]); err != nil {
 			return "", outcome{}, nil, err
 		}
 	}
@@ -133,10 +155,8 @@ func dayStart(y int, m time.Month, d int, loc *time.Location) (time.Time, bool) 
 
 // dateTruncFunc is date_trunc(unit, ts, tz) and date_trunc(unit, d). For a
 // TIMESTAMP, it is the start of the unit of the calendar in the time zone
-// that holds ts. A week starts on Monday. A unit of a day or longer starts
-// at the first instant of its first day, which is its midnight in the time
-// zones of the load. A shorter unit keeps the offset of ts. For a DATE, it
-// is the first day of the unit.
+// that holds ts (truncInstant). For a DATE, it is the first day of the
+// unit.
 func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	unit, x, loc, err := calendarArgs(ev, args)
 	if err != nil {
@@ -166,48 +186,110 @@ func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 			return dateOutcome(y, m, d, t)
 		}), nil
 	}
-	t := typeOfArg(x, types.Timestamp)
-	var trunc func(at time.Time) (time.Time, bool)
 	switch unit {
-	case "second", "minute", "hour":
-		// The seconds of the clock, and the width, in whole seconds: the
-		// ends of the range of TIMESTAMP are farther from 1970 than a
-		// time.Duration reaches.
-		width := map[string]int64{"second": 1, "minute": 60, "hour": 3600}[unit]
-		trunc = func(at time.Time) (time.Time, bool) {
-			_, off := at.In(loc).Zone()
-			wall := at.Unix() + int64(off)
-			r := wall % width
-			if r < 0 {
-				r += width
-			}
-			return time.Unix(at.Unix()-r, 0), true
-		}
-	case "day":
-		trunc = func(at time.Time) (time.Time, bool) {
-			y, m, d := at.In(loc).Date()
-			return dayStart(y, m, d, loc)
-		}
-	case "week", "month", "quarter", "year":
-		trunc = func(at time.Time) (time.Time, bool) {
-			l := at.In(loc)
-			y, m, d := l.Date()
-			y, m, d = firstDay(y, m, d, l.Weekday())
-			return dayStart(y, m, d, loc)
-		}
+	case "second", "minute", "hour", "day", "week", "month", "quarter", "year":
 	default:
 		return outcome{}, notRunForm("date_trunc of the unit %q", unit)
 	}
-	var problem error
-	out := strict(t, NullValue(), []outcome{x}, func(vs []Value) outcome {
-		at, ok := trunc(time.UnixMicro(timestampMicros(vs[0])))
-		if !ok {
-			problem = notRunForm("date_trunc of a day whose midnight the time zone skips or repeats")
-			return give(NullValue(), t)
+	t := typeOfArg(x, types.Timestamp)
+	return strict(t, NullValue(), []outcome{x}, func(vs []Value) outcome {
+		return timestampOutcome(truncInstant(unit, loc, timestampMicros(vs[0])), t)
+	}), nil
+}
+
+// truncInstant returns date_trunc(unit, ts, tz) of the instant micros, in
+// microseconds since 1970, on the clock of the time zone loc. A second
+// starts at the instant cut to whole seconds. An hour or a minute starts at
+// the instant at which the clock reads its start: where the clock skips
+// that reading, at the instant at which it jumps over it, and where it reads
+// it twice, at the later of the two instants that is not after ts, so that
+// the start stays on the side of the change of the offset that ts is on. A
+// unit of a day or longer starts at the first instant of its first day:
+// where the clock skips 00:00:00, at the instant at which it jumps over
+// it. A week starts on Monday.
+func truncInstant(unit string, loc *time.Location, micros int64) int64 {
+	sec := floorDiv(micros, 1_000_000)
+	l := time.Unix(sec, 0).In(loc)
+	_, off := l.Zone()
+	wall := sec + int64(off)
+	switch unit {
+	case "second":
+		return sec * 1_000_000
+	case "minute", "hour":
+		size := int64(60)
+		if unit == "hour" {
+			size = 3600
 		}
-		return timestampOutcome(at.UnixMicro(), t)
-	})
-	return out, problem
+		first, last := wallInstants(loc, wall-floorMod(wall, size))
+		if last <= sec {
+			return last * 1_000_000
+		}
+		return first * 1_000_000
+	}
+	y, m, d := l.Date()
+	switch unit {
+	case "week":
+		d -= (int(l.Weekday()) + 6) % 7
+	case "month":
+		d = 1
+	case "quarter":
+		m, d = (m-1)/3*3+1, 1
+	case "year":
+		m, d = time.January, 1
+	}
+	first, _ := wallInstants(loc, time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix())
+	return first * 1_000_000
+}
+
+// floorDiv returns a / b rounded toward minus infinity, and floorMod the
+// remainder of it, from 0 up to b, for b > 0.
+func floorDiv(a, b int64) int64 { return (a - floorMod(a, b)) / b }
+
+func floorMod(a, b int64) int64 {
+	r := a % b
+	if r < 0 {
+		r += b
+	}
+	return r
+}
+
+// wallInstants returns the first and the last instant, in Unix seconds, at
+// which the clock of loc reads wall, a reading of the clock in seconds
+// since 1970-01-01T00:00:00: one instant twice when the clock reads it
+// once, and when it skips it, the instant at which it jumps over it. It
+// reads the offsets of loc from the periods of the time zone around wall,
+// which are within a day of it.
+func wallInstants(loc *time.Location, wall int64) (first, last int64) {
+	const day = 86_400
+	first, last = math.MaxInt64, math.MinInt64
+	jump := int64(math.MinInt64)
+	prevOff, havePrev := 0, false
+	for at := wall - 2*day; at < wall+2*day; {
+		l := time.Unix(at, 0).In(loc)
+		_, off := l.Zone()
+		start, end := l.ZoneBounds()
+		ps, pe := int64(math.MinInt64), int64(math.MaxInt64)
+		if !start.IsZero() {
+			ps = start.Unix()
+		}
+		if !end.IsZero() {
+			pe = end.Unix()
+		}
+		if y := wall - int64(off); y >= ps && y < pe {
+			first, last = min(first, y), max(last, y)
+		}
+		if havePrev && prevOff < off && ps+int64(prevOff) <= wall && wall < ps+int64(off) {
+			jump = ps
+		}
+		if pe == math.MaxInt64 {
+			break
+		}
+		prevOff, havePrev, at = off, true, pe
+	}
+	if first == math.MaxInt64 {
+		return jump, jump
+	}
+	return first, last
 }
 
 // datePartFunc is date_part(unit, ts, tz) and date_part(unit, d): a field

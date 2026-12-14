@@ -521,8 +521,8 @@ func TestAWorkQueueConsumerTakesTheEventsThatNoConsumerTook(t *testing.T) {
 			t.Fatalf("the Consumer got %q, want a.three", three.GetType())
 		}
 		cl.execDDL(t, sqlStep("DROP CONSUMER a"))
-		if got := cl.settleReasons(t, ackAction(three.GetReceipt())); got[0] != "RECEIPT_INVALID" {
-			t.Errorf("an ACK after the drop of the Consumer = %s, want RECEIPT_INVALID", got[0])
+		if got := cl.settleReasons(t, ackAction(three.GetReceipt())); got[0] != "OBJECT_NOT_FOUND" {
+			t.Errorf("an ACK on the dropped Consumer = %s, want OBJECT_NOT_FOUND", got[0])
 		}
 		cl.execDDL(t, sqlStep("CREATE CONSUMER again ON q (filter = 'a.#')"))
 		again := cl.consume(t, "again")

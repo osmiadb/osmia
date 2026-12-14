@@ -197,6 +197,9 @@ func (r *run) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Resul
 		}
 		return Result{}, err
 	}
+	if n > 0 {
+		access.WroteDeadLetters(r.tx, owner)
+	}
 	if p.Items == nil {
 		return Result{Count: uint64(n)}, nil
 	}

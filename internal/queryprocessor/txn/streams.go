@@ -105,15 +105,18 @@ const (
 // streamOp is an operation of a transaction on a Stream.
 type streamOp struct {
 	kind streamOpKind
-	// stream is the Stream of an EMIT and of a TRUNCATE STREAM, and name its
-	// name with its namespace, or the name of the Consumer or the Queue of a
+	// stream is the Stream of an EMIT and of a TRUNCATE STREAM, and the
+	// Stream or the Queue of the event of an INSERT INTO dead_letters().
+	// name is the name of the Stream with its namespace, or the name of the
+	// Consumer or the Queue of a
 	// REDRIVE, of a DELETE FROM dead_letters(), of an INSERT INTO
 	// dead_letters(), and the name of the Consumer of a SEEK.
 	stream catalog.ObjectID
 	name   string
 	// event is the event of an EMIT, and schedule when it becomes visible.
 	// def is the definition of the Stream or the Queue whose events built
-	// the typed columns of event, which the request of the commit sets.
+	// the typed columns of event, or of the event of insertDLQ, which the
+	// request of the commit sets.
 	event    logentry.StreamEvent
 	schedule commitrequest.Schedule
 	def      catalog.Descriptor
@@ -480,9 +483,9 @@ func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.finish = fn }
 // buildStreamOps returns the operations of t on the Streams, built in the
 // catalog c of the state view. b is nil for the request that Request
 // gives, whose catalog built the events of t: each EMIT keeps the
-// definition of its Stream or Queue in c. BuildAgain gives b, which builds
-// each event again whose Stream or Queue has another definition in c, as
-// emitAgain says.
+// definition of its Stream or Queue in c, and so does each INSERT INTO
+// dead_letters(). BuildAgain gives b, which builds each event again whose
+// Stream or Queue has another definition in c, as eventAgain says.
 func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitrequest.StreamOp, error) {
 	if len(t.streamOps) == 0 {
 		return nil, nil
@@ -495,21 +498,9 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitre
 		op := &t.streamOps[i]
 		switch op.kind {
 		case opEmit:
-			l, ok := limits[op.stream]
-			if !ok {
-				var err error
-				if l, err = eventLimits(c, op.stream, op.objectType, op.name); err != nil {
-					return nil, err
-				}
-				limits[op.stream] = l
-			}
-			switch {
-			case b != nil:
-				if err := t.emitAgain(op, l, b); err != nil {
-					return nil, err
-				}
-			case op.def == nil:
-				op.def = l.def
+			l, err := t.eventDefAt(op, &op.event, limits, c, op.objectType, b)
+			if err != nil {
+				return nil, err
 			}
 			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule})
 		case opCancel:
@@ -528,6 +519,13 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitre
 			ops = append(ops, op.deleteDLQ)
 		case opInsertDLQ:
 			if err := dlqOwnerDef(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectType, op.name); err != nil {
+				return nil, err
+			}
+			eventsType := catalog.ObjectStream
+			if op.objectType == catalog.ObjectQueue {
+				eventsType = catalog.ObjectQueue
+			}
+			if _, err := t.eventDefAt(op, &op.insertDLQ.Event, limits, c, eventsType, b); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.insertDLQ)
@@ -561,7 +559,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitre
 
 // eventDef is the definition of a Stream or a Queue, with the limits of its
 // events. same holds whether each definition that built events of the
-// object is def, as emitAgain finds it.
+// object is def, as eventAgain finds it.
 type eventDef struct {
 	def    catalog.Descriptor
 	events *catalog.EventSchema
@@ -596,14 +594,41 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, objectType, name string)
 	return eventDef{}, catalog.NotFound(objectType, name)
 }
 
-// emitAgain builds the event of the EMIT op again through b with the
-// definition d of its Stream or Queue in the catalog of the commit, when the
-// definition that built the event is another, and keeps the event and d in
-// op: a later commit builds the event again from them. The writes of t
-// count the new size of the event. It fails with DefinitionChanged when b
-// finds a new rule on the event, and fails when the event does not build,
-// or the writes grow over their limit: t then must not commit.
-func (t *Tx) emitAgain(op *streamOp, d eventDef, b Builder) error {
+// eventDefAt returns the definition in the catalog c of the Stream or the
+// Queue of the events of op, an EMIT or an INSERT INTO dead_letters(),
+// whose type is objectType, and keeps it in limits for the later operations
+// on the object. With b, it builds ev, the event of op, again with that
+// definition, as eventAgain says. Without b, the request that Request gives
+// built ev with c, and op keeps that definition when it has none.
+func (t *Tx) eventDefAt(op *streamOp, ev *logentry.StreamEvent, limits map[catalog.ObjectID]eventDef, c catalog.Reader, objectType string, b Builder) (eventDef, error) {
+	l, ok := limits[op.stream]
+	if !ok {
+		var err error
+		if l, err = eventLimits(c, op.stream, objectType, op.name); err != nil {
+			return eventDef{}, err
+		}
+		limits[op.stream] = l
+	}
+	switch {
+	case b != nil:
+		if err := t.eventAgain(op, ev, l, b); err != nil {
+			return eventDef{}, err
+		}
+	case op.def == nil:
+		op.def = l.def
+	}
+	return l, nil
+}
+
+// eventAgain builds ev, the event of op, an EMIT or an INSERT INTO
+// dead_letters(), again through b with the definition d of its Stream or
+// Queue in the catalog of the commit, when the definition that built the
+// event is another, and keeps the event in ev and d in op: a later commit
+// builds the event again from them. The writes of t count the new size of
+// the event. It fails with DefinitionChanged when b finds a new rule on the
+// event, and fails when the event does not build, or the writes grow over
+// their limit: t then must not commit.
+func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Builder) error {
 	if op.def == nil {
 		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", strings.ToLower(op.objectType), op.name)
 	}
@@ -623,17 +648,20 @@ func (t *Tx) emitAgain(op *streamOp, d eventDef, b Builder) error {
 		return fmt.Errorf("build the event of the %s %s again: the definition that built it has the type %T", strings.ToLower(op.objectType), op.name, op.def)
 	}
 	kind := catalog.KindStream
-	if op.objectType == catalog.ObjectQueue {
+	switch op.objectType {
+	case catalog.ObjectQueue:
 		kind = catalog.KindQueue
+	case catalog.ObjectConsumer:
+		kind = catalog.KindConsumer
 	}
-	e, err := b.Event(old, catalog.StreamRef{Kind: kind, ID: op.stream, Events: d.events, Name: op.name}, op.event)
+	e, err := b.Event(old, catalog.StreamRef{Kind: kind, ID: op.stream, Events: d.events, Name: op.name}, *ev)
 	if errors.Is(err, ErrNewRule) {
 		return DefinitionChanged{Read: t.definitionRead(op.stream, t.firstUse(op.stream))}
 	}
 	if err != nil {
 		return err
 	}
-	switch grown := len(e.Payload) - len(op.event.Payload); {
+	switch grown := len(e.Payload) - len(ev.Payload); {
 	case grown > 0:
 		if err := t.acct.WriteOfSize(nil, grown); err != nil {
 			return err
@@ -641,8 +669,8 @@ func (t *Tx) emitAgain(op *streamOp, d eventDef, b Builder) error {
 	case grown < 0:
 		t.acct.UnwriteOfSize(nil, -grown)
 	}
-	t.streamBytes += int64(len(e.Payload) - len(op.event.Payload))
-	op.event, op.def = e, d.def
+	t.streamBytes += int64(len(e.Payload) - len(ev.Payload))
+	*ev, op.def = e, d.def
 	return nil
 }
 

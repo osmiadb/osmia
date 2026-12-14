@@ -391,7 +391,7 @@ func useTables(tx Txn, p plan.Plan) {
 		useEventColumns(tx, s.Stream.ID, s.Stream.Events, s.Stream.Schema, s.Stream.Object, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
 	}
 	for _, d := range plan.DeadLetterScans(p) {
-		useDeadLetterColumns(tx, &d.Source)
+		useDeadLetterColumns(tx, &d.Source, txn.ColumnUse{})
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
@@ -463,10 +463,17 @@ func useTables(tx Txn, p plan.Plan) {
 			Defaults:  leftOut(def, p.Targets),
 			Generated: generatedIDs(def, p.Generated),
 		})
-	case *plan.RedriveConsumer:
-		useDeadLetterColumns(tx, &p.Source)
+	case *plan.Redrive:
+		useDeadLetterColumns(tx, &p.Source, txn.ColumnUse{})
 	case *plan.DeleteDeadLetters:
-		useDeadLetterColumns(tx, &p.Source)
+		useDeadLetterColumns(tx, &p.Source, txn.ColumnUse{})
+	case *plan.InsertDeadLetters:
+		def := p.Table.Def
+		useDeadLetterColumns(tx, &p.Target, txn.ColumnUse{
+			Written:   eventIDs(p.Target.Events, columnIDs(def, p.Targets)),
+			Defaults:  eventIDs(p.Target.Events, leftOut(def, p.Targets)),
+			Generated: generatedIDs(def, p.Generated),
+		})
 	case *plan.CreateTable:
 		useTableNominalTypes(tx, p.Def)
 	case *plan.AlterTable:
@@ -500,14 +507,16 @@ func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, s
 
 // useDeadLetterColumns records that the statement uses the definition of
 // the object of the events of the DLQ d, the Stream of its Consumer or its
-// Queue, and the columns of the events that it reads.
-func useDeadLetterColumns(tx Txn, d *bind.DeadLetters) {
+// Queue, the columns of the events that it reads, and the columns that use
+// writes or computes.
+func useDeadLetterColumns(tx Txn, d *bind.DeadLetters, use txn.ColumnUse) {
 	if d.Kind == catalog.KindQueue {
 		tx.UseQueue(d.Stream, d.EventsSchema, d.EventsObject)
 	} else {
 		tx.UseStream(d.Stream, d.EventsSchema, d.EventsObject)
 	}
-	useEventColumns(tx, d.Stream, d.Events, d.EventsSchema, d.EventsObject, txn.ColumnUse{Read: readEventColumns(d.Events, d.Reads)})
+	use.Read = readEventColumns(d.Events, d.Reads)
+	useEventColumns(tx, d.Stream, d.Events, d.EventsSchema, d.EventsObject, use)
 }
 
 // useColumnsUseNominalTypes records the nominal types of the columns of
@@ -592,6 +601,14 @@ func readColumns(t bind.Table) []catalog.ColumnID {
 		}
 	}
 	return columnIDs(t.Def, pos)
+}
+
+// eventIDs returns the IDs of ids that are columns of events: an INSERT
+// INTO dead_letters() writes the system columns of the DLQ after the
+// columns of the events, with the IDs after the highest ID of a column of
+// the events.
+func eventIDs(events *catalog.EventSchema, ids []catalog.ColumnID) []catalog.ColumnID {
+	return slices.DeleteFunc(ids, func(id catalog.ColumnID) bool { return id > events.MaxColumnID })
 }
 
 // readEventColumns returns the IDs of the columns of events that the

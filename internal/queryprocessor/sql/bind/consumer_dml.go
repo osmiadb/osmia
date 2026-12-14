@@ -379,7 +379,9 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 
 // deadLetterTable returns the row that an INSERT INTO dead_letters() writes
 // in the DLQ d, as InsertDeadLetters.Table says. The system columns take
-// the IDs after the columns of the events.
+// the IDs after the columns of the events. The CHECK constraints and the
+// generated columns of the row read only columns of the events, which d.Reads
+// keeps.
 func deadLetterTable(d *DeadLetters) Table {
 	def := EventTable(d.Stream, *d.Events)
 	system := catalog.DeadLetterSystemColumns()
@@ -387,7 +389,7 @@ func deadLetterTable(d *DeadLetters) Table {
 		def.MaxColumnID++
 		def.Columns = append(def.Columns, catalog.Column{ID: def.MaxColumnID, Name: system[slot].Name, Type: system[slot].Type})
 	}
-	return Table{TableRef: catalog.TableRef{Def: def, Name: d.Name, Tenant: d.Tenant}, Schema: d.Schema, Object: d.Object, As: d.Object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: d.Name, Tenant: d.Tenant}, Schema: d.Schema, Object: d.Object, As: d.Object, Reads: d.Reads}
 }
 
 // checkDeadLetterColumn fails with INVALID_REQUEST when an INSERT INTO

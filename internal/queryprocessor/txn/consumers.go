@@ -195,7 +195,7 @@ func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsert
 	if err := t.writeStreamOp(size); err != nil {
 		return 0, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opInsertDLQ, name: o.Name, objectType: o.ObjectType, insertDLQ: op})
+	t.streamOps = append(t.streamOps, streamOp{kind: opInsertDLQ, stream: o.Stream, name: o.Name, objectType: o.ObjectType, insertDLQ: op})
 	t.emits++
 	return t.emits - 1, nil
 }

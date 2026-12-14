@@ -707,14 +707,26 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		if ok, err := isSharedTableName(s.Table, cat); err != nil || ok {
 			return ok, err
 		}
-		if ok, err := walkExprForShared(s.DeadLetters, cat); err != nil || ok {
+		if ok, err := isSharedObjectArg(s.DeadLetters, cat); err != nil || ok {
 			return ok, err
 		}
-		if ok, err := walkExprForShared(s.Where, cat); err != nil || ok {
+		for _, e := range []syntax.Expr{s.DeadLetters, s.Where, s.Limit} {
+			if ok, err := walkExprForShared(e, cat); err != nil || ok {
+				return ok, err
+			}
+		}
+		return walkSelectItemsForShared(s.Returning, cat)
+	case *syntax.RedriveConsumer:
+		if ok, err := isSharedTableName(s.Consumer, cat); err != nil || ok {
 			return ok, err
 		}
-		if ok, err := walkExprForShared(s.Limit, cat); err != nil || ok {
+		if ok, err := isSharedObjectArg(s.DeadLetters, cat); err != nil || ok {
 			return ok, err
+		}
+		for _, e := range []syntax.Expr{s.DeadLetters, s.Where, s.Limit} {
+			if ok, err := walkExprForShared(e, cat); err != nil || ok {
+				return ok, err
+			}
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
 	case *syntax.Emit:
@@ -743,10 +755,8 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		if ok, err := walkFromForShared(s.From, cat); err != nil || ok {
 			return ok, err
 		}
-		for _, o := range s.OrderBy {
-			if ok, err := walkExprForShared(o.Expr, cat); err != nil || ok {
-				return ok, err
-			}
+		if ok, err := walkOrderForShared(s.OrderBy, s.OrderSwitch, cat); err != nil || ok {
+			return ok, err
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
 	case *syntax.Cancel:
@@ -799,12 +809,19 @@ func walkQueryForShared(q *syntax.Query, cat catalog.Reader) (bool, error) {
 			return ok, err
 		}
 	}
-	for _, o := range q.OrderBy {
+	if ok, err := walkOrderForShared(q.OrderBy, q.OrderSwitch, cat); err != nil || ok {
+		return ok, err
+	}
+	return walkExprForShared(q.Limit, cat)
+}
+
+func walkOrderForShared(order []*syntax.OrderItem, sw *syntax.OrderSwitch, cat catalog.Reader) (bool, error) {
+	for _, o := range order {
 		if ok, err := walkExprForShared(o.Expr, cat); err != nil || ok {
 			return ok, err
 		}
 	}
-	if sw := q.OrderSwitch; sw != nil {
+	if sw != nil {
 		for _, br := range sw.Branches {
 			for _, o := range br.OrderBy {
 				if ok, err := walkExprForShared(o.Expr, cat); err != nil || ok {
@@ -813,7 +830,7 @@ func walkQueryForShared(q *syntax.Query, cat catalog.Reader) (bool, error) {
 			}
 		}
 	}
-	return walkExprForShared(q.Limit, cat)
+	return false, nil
 }
 
 func walkSelectItemsForShared(items []*syntax.SelectItem, cat catalog.Reader) (bool, error) {
@@ -839,16 +856,8 @@ func walkFromForShared(f *syntax.From, cat catalog.Reader) (bool, error) {
 			if ok, err := walkExprForShared(a, cat); err != nil || ok {
 				return ok, err
 			}
-			// The argument of scheduled_events() and dead_letters() names
-			// an object whose events have LINKs.
-			if c, ok := a.(*syntax.ColumnRef); ok && len(c.Parts) <= 2 {
-				name := &syntax.ObjectName{Name: c.Parts[len(c.Parts)-1]}
-				if len(c.Parts) == 2 {
-					name.Schema = c.Parts[0]
-				}
-				if ok, err := isSharedTableName(name, cat); err != nil || ok {
-					return ok, err
-				}
+			if ok, err := isSharedObjectArg(a, cat); err != nil || ok {
+				return ok, err
 			}
 		}
 	}
@@ -968,6 +977,21 @@ func walkExprForShared(expr syntax.Expr, cat catalog.Reader) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// isSharedObjectArg reports whether the argument a of scheduled_events() or
+// dead_letters() names a Stream, a Queue, or a Consumer whose events have
+// LINKs that reach a SHARED table.
+func isSharedObjectArg(a syntax.Expr, cat catalog.Reader) (bool, error) {
+	c, ok := a.(*syntax.ColumnRef)
+	if !ok || len(c.Parts) > 2 {
+		return false, nil
+	}
+	name := &syntax.ObjectName{Name: c.Parts[len(c.Parts)-1]}
+	if len(c.Parts) == 2 {
+		name.Schema = c.Parts[0]
+	}
+	return isSharedTableName(name, cat)
 }
 
 // isSharedTableName reports whether name names a table, a Stream, a Queue,

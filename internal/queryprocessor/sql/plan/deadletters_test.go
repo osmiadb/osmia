@@ -194,7 +194,7 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		{sql: "REDRIVE CONSUMER w WHERE _dead_lettered_at > _emitted_at OR _dead_lettered_at < $p1", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
 		{sql: "REDRIVE CONSUMER w WHERE typ IN (SELECT typ FROM ev WHERE _seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
 		{sql: "DELETE FROM dead_letters(w) WHERE _dead_lettered_at <= $p1 LIMIT $p2 RETURNING typ", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
-		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev._seq = dead_letters._seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
+		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev._seq = w._seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
 	} {
 		p, err := dlqWriteOf(t, tn, c.sql)
 		if err != nil {

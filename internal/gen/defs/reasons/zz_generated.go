@@ -208,8 +208,9 @@ var errorTable = [...]errorEntry{
 		code:   3, // INVALID_ARGUMENT
 	},
 	{
-		reason: "INVALID_REQUEST",
-		code:   3, // INVALID_ARGUMENT
+		reason:   "INVALID_REQUEST",
+		code:     3, // INVALID_ARGUMENT
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		reason: "INVALID_VALUE",

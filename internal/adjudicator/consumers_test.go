@@ -3015,7 +3015,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		c1, c2 := testConsumer(10, 1), testConsumer(11, 1)
 		c1.MaxDeliver, c1.HasDeadLetterMaxSize, c1.DeadLetterMaxSize = 2, true, 200
 		c2.MaxDeliver, c2.Start = 1, ConsumerStartEarliest
-		c1.HasDeadLetterMaxAge, c1.DeadLetterMaxAge = true, (20 * time.Second).Microseconds()
+		c1.HasDeadLetterMaxAge, c1.DeadLetterMaxAge = true, (10 * time.Second).Microseconds()
 		e := newConsumerEnv(newTestSet().add(c1).add(c2))
 		live := []Consumer{c1, c2}
 		tenants := []string{"", "x", "y"}
@@ -3032,19 +3032,62 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 				return nil
 			}
 			var out []commitrequest.DeadLetter
-			for _, id := range slices.SortedFunc(maps.Keys(ts.dlqAt), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+			ids := slices.SortedFunc(maps.Keys(ts.dlqAt), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
+			for _, id := range ids {
 				if pick(2) == 0 {
 					out = append(out, commitrequest.DeadLetter{DeadLetteredAt: ts.dlqAt[id], EventID: id})
 				}
 			}
+			if len(out) == 0 && len(ids) > 0 {
+				out = append(out, commitrequest.DeadLetter{DeadLetteredAt: ts.dlqAt[ids[0]], EventID: ids[0]})
+			}
 			return out
 		}
+		// withDLQ returns a tenant with events in the DLQ of the Consumer c,
+		// of the ones that have them. A REDRIVE or a deletion from a DLQ takes
+		// one in one of two steps, so that it finds events in the DLQ.
+		withDLQ := func(c Consumer) (string, bool) {
+			var with []string
+			for _, tenant := range tenants {
+				part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+				if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.dlqAt) > 0 {
+					with = append(with, tenant)
+				}
+			}
+			if len(with) == 0 {
+				return "", false
+			}
+			return with[pick(len(with))], true
+		}
 		var lastSeq uint64
-		// A SEEK takes the Consumer and the tenant of the last REDRIVE in one
-		// of two steps, so that it finds events that came back from the DLQ.
-		var redriveC Consumer
-		var redriveTenant string
-		redrove := false
+		// outHeld returns the first Consumer and tenant with redriven events
+		// whose positions the band out of the Stream holds. A SEEK takes them
+		// in one of two steps, so that it finds events that came back from
+		// the DLQ.
+		outHeld := func() (Consumer, string, bool) {
+			for _, c := range live {
+				for _, tenant := range tenants {
+					part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+					if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
+						return c, tenant, true
+					}
+				}
+			}
+			return Consumer{}, "", false
+		}
+		// seek moves the Consumer c for the tenant tenant to a random place.
+		seek := func(c Consumer, tenant string) {
+			part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
+			if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
+				seen["a SEEK of a tenant with redriven events"]++
+			}
+			to := commitrequest.SeekTo(1 + pick(4))
+			at := e.clk.now.Add(time.Duration(pick(20)-15) * time.Second).UnixMicro()
+			e.mustCommit(t, seekOf(c, tenant, to, at, uint64(pick(int(lastSeq)+3))))
+			if len(e.readConsumer(t, c).seeking) > 0 {
+				seen["a SEEK with a backfill"]++
+			}
+		}
 		for step := range 400 {
 			if step == 50 {
 				// A burst that a SEEK gives in more than one entry.
@@ -3055,6 +3098,10 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 					ops = append(ops, ev)
 				}
 				e.commitMany(t, ops)
+				e.mustCommit(t, seekOf(c2, "x", commitrequest.SeekEarliest, 0, 0))
+				if len(e.readConsumer(t, c2).seeking) > 0 {
+					seen["a SEEK with a backfill"]++
+				}
 			}
 			switch k := pick(14); {
 			case k < 3:
@@ -3092,12 +3139,17 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 				}
 			case k == 8:
 				c, tenant := consumer(), tenants[pick(3)]
+				if dt, ok := withDLQ(c); ok && pick(2) == 0 {
+					tenant = dt
+				}
 				if items := dlqOf(c, tenant); len(items) > 0 {
 					op := commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Items: items}
 					if pick(2) == 0 {
 						seen["a REDRIVE"]++
 						e.mustCommit(t, op)
-						redriveC, redriveTenant, redrove = c, tenant, true
+						if hc, ht, ok := outHeld(); ok {
+							seek(hc, ht)
+						}
 					} else {
 						seen["a deletion from a DLQ"]++
 						e.mustCommit(t, commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Items: items})
@@ -3105,19 +3157,10 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 				}
 			case k == 9:
 				c, tenant := consumer(), tenants[pick(3)]
-				if redrove && pick(2) == 0 && slices.ContainsFunc(live, func(l Consumer) bool { return l.ID == redriveC.ID }) {
-					c, tenant = redriveC, redriveTenant
+				if hc, ht, ok := outHeld(); ok && pick(2) == 0 {
+					c, tenant = hc, ht
 				}
-				part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
-				if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.outHeld) > 0 {
-					seen["a SEEK of a tenant with redriven events"]++
-				}
-				to := commitrequest.SeekTo(1 + pick(4))
-				at := e.clk.now.Add(time.Duration(pick(20)-15) * time.Second).UnixMicro()
-				e.mustCommit(t, seekOf(c, tenant, to, at, uint64(pick(int(lastSeq)+3))))
-				if len(e.readConsumer(t, c).seeking) > 0 {
-					seen["a SEEK with a backfill"]++
-				}
+				seek(c, tenant)
 			case k == 10:
 				c := consumer()
 				if pick(2) == 0 {

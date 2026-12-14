@@ -191,6 +191,32 @@ func TestTheReadsOfEventsFollowTheLinksOfTheirStream(t *testing.T) {
 		cl.checkQueryIn(t, "", "CROSS TENANT SELECT s.sh.name AS shop FROM sales AS s WHERE s.ws = 'acme' AND s._seq = 1", cols[:1], []*osmiav1.Row{
 			values(stringValue("main")),
 		}, true)
+
+		// Without AS, the name of the object of the argument names the item.
+		cl.checkQueryIn(t, "acme", "SELECT sales.sh.name AS shop, sales.pl.name AS plan FROM scheduled_events(sales)", cols, []*osmiav1.Row{
+			values(stringValue("main"), nullValue()),
+		}, true)
+		cl.checkQueryIn(t, "acme", "SELECT w.sh.name AS shop, w.pl.name AS plan FROM dead_letters(w)", cols, []*osmiav1.Row{
+			values(stringValue("main"), stringValue("basic")),
+		}, true)
+		cl.checkQueryIn(t, "acme", "EXPLAIN SELECT w.pl.name FROM dead_letters(w)", explainColumns, []*osmiav1.Row{
+			dlqRead("w", "w"), readAs("w.pl", "plans", "id"),
+		}, true)
+
+		// A REDRIVE and a DELETE FROM dead_letters() of a tenant follow the
+		// LINK to the SHARED table in WHERE and in RETURNING.
+		counted(t, "the REDRIVE of the events of the plan basic", cl.emitIn(t, "acme", sqlStep("REDRIVE CONSUMER w WHERE w.pl.name = 'basic'")), 1)
+		cs.credit(t, 2)
+		for _, m := range cs.take(t, 2) {
+			cl.settleOK(t, termAction(m.GetReceipt(), ""))
+		}
+		cl.checkTx(t, "acme", "DELETE FROM dead_letters(w) WHERE w.pl.name = 'basic' AND w.sh.name IS NULL RETURNING w.sh.name AS shop, w.pl.name AS plan", cols, []*osmiav1.Row{
+			values(nullValue(), stringValue("basic")),
+		}, true)
+		cl.checkTx(t, "acme", "DELETE FROM dead_letters(w) WHERE w.pl.name = 'basic' RETURNING w.sh.name AS shop, w.pl.name AS plan", cols, []*osmiav1.Row{
+			values(stringValue("main"), stringValue("basic")),
+		}, true)
+		cl.checkQueryIn(t, "acme", "SELECT w.sh.name AS shop FROM dead_letters(w)", cols[:1], nil, true)
 	}))
 }
 

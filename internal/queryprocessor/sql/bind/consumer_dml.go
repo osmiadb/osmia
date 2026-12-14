@@ -220,7 +220,7 @@ func (b *binder) deadLetterMatch(name *syntax.ObjectName, pos int, where, limit 
 		return DeadLetterMatch{}, nil, at(notFound(catalog.ObjectConsumer, src.Name), pos)
 	}
 	sc := newScope(nil)
-	if err := sc.add(deadLetterRelation(src, "dead_letters", pos, nil), pos); err != nil {
+	if err := sc.add(deadLetterRelation(src, pos, nil), pos); err != nil {
 		return DeadLetterMatch{}, nil, err
 	}
 	m := DeadLetterMatch{Source: *src}

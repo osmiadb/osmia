@@ -285,9 +285,10 @@ var errorTable = [...]errorEntry{
 		retry:  RetryNever,
 	},
 	{
-		reason: "INVALID_REQUEST",
-		code:   3, // INVALID_ARGUMENT
-		retry:  RetryNever,
+		reason:   "INVALID_REQUEST",
+		code:     3, // INVALID_ARGUMENT
+		retry:    RetryNever,
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		reason: "INVALID_VALUE",

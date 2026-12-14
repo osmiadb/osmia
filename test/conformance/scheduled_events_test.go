@@ -161,7 +161,7 @@ func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 			}
 			explain := "EXPLAIN SELECT type FROM scheduled_events(ev) ORDER BY _visible_at"
 			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: explain, PageSize: 1})
-			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{paged(scheduledRead("scheduled_events", "ev"), true)}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
+			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{paged(scheduledRead("ev", "ev"), true)}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
 				t.Errorf("Query of %s with page_size = %v, want its read and no page_token", explain, out)
 			}
 		},
@@ -194,9 +194,9 @@ func TestExplainShowsTheReadOfScheduledEvents(t *testing.T) {
 				tenant, sql string
 				want        []*osmiav1.Row
 			}{
-				{"", "EXPLAIN SELECT * FROM scheduled_events(ev) WHERE _seq > 1 AND type IS NULL", []*osmiav1.Row{scheduledRead("scheduled_events", "ev", "_seq")}},
+				{"", "EXPLAIN SELECT * FROM scheduled_events(ev) WHERE _seq > 1 AND type IS NULL", []*osmiav1.Row{scheduledRead("ev", "ev", "_seq")}},
 				{"", "EXPLAIN SELECT type FROM ev WHERE _seq IN (SELECT _seq FROM scheduled_events(ev) AS s)", []*osmiav1.Row{streamRead("ev", "ev"), scheduledRead("s", "ev")}},
-				{"acme", "EXPLAIN SELECT * FROM scheduled_events(tev) WHERE _seq > 1", []*osmiav1.Row{scheduledRead("scheduled_events", "tev", "_seq")}},
+				{"acme", "EXPLAIN SELECT * FROM scheduled_events(tev) WHERE _seq > 1", []*osmiav1.Row{scheduledRead("tev", "tev", "_seq")}},
 			} {
 				cl.checkTx(t, q.tenant, q.sql, explainColumns, q.want, true)
 				cl.checkQueryIn(t, q.tenant, q.sql, explainColumns, q.want, true)
@@ -441,6 +441,9 @@ func TestScheduledEventsPaginationConflictsOnlyInItsPage(t *testing.T) {
 			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			if tc.want != nil {
 				tc.want["objectName"] = "public." + stream
+				if tc.want["keyType"] != "" {
+					tc.want["path"] = stream
+				}
 			}
 			if drop {
 				cl.execDDL(t, write)
@@ -459,11 +462,81 @@ func TestScheduledEventsPaginationConflictsOnlyInItsPage(t *testing.T) {
 	}))
 }
 
+// A paginated SELECT of scheduled_events() in the order of _visible_at with
+// bounds of _visible_at in WHERE gives the events in those bounds, page
+// after page, in both directions, and reads only those bounds: a scheduled
+// event that a commit adds before or after them commits apart from the
+// read, and one in them conflicts.
+func TestScheduledEventsPaginationReadsOnlyItsBoundsOfVisibleAt(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s, control := startControlledIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		stopClock(t, c.configuration, cl, control)
+		const bounds = " WHERE _visible_at >= TIMESTAMP '2100-06-01T00:00:02Z' AND _visible_at < TIMESTAMP '2100-06-01T00:00:05Z'"
+		for i, tc := range []struct {
+			name string
+			// at is the second after the far time at which the scheduled
+			// event of the write is visible.
+			at       int
+			conflict bool
+		}{
+			{"an EMIT before the lower bound", 1, false},
+			{"an EMIT at the upper bound", 5, false},
+			{"an EMIT in the bounds", 3, true},
+		} {
+			stream := "vb" + strconv.Itoa(i)
+			cl.execDDL(t, sqlStep("CREATE STREAM "+stream+" "+globalEvents))
+			var steps []*osmiav1.SqlStep
+			for at := 1; at <= 6; at++ {
+				steps = append(steps, sqlStep("EMIT INTO "+stream+" (type, payload) VALUES ('e', X'')"+visibleAtFar(at)))
+			}
+			cl.sendNotRecorded(t, inTenant("", steps...))
+			a := cl.begin(t, &osmiav1.BeginTx{})
+			for _, order := range []struct {
+				sql  string
+				want [][]uint64
+			}{
+				{"SELECT _seq FROM scheduled_events(" + stream + ")" + bounds + " ORDER BY _visible_at", [][]uint64{{2, 3}, {4}}},
+				{"SELECT _seq FROM scheduled_events(" + stream + ")" + bounds + " ORDER BY _visible_at DESC", [][]uint64{{4, 3}, {2}}},
+			} {
+				tok := ""
+				for n, want := range order.want {
+					res := a.run(t, pageStep(order.sql, 2, tok))
+					var got []uint64
+					for _, r := range res.GetRows().GetRows() {
+						got = append(got, r.GetValues()[0].GetUint64Value())
+					}
+					if !slices.Equal(got, want) {
+						t.Fatalf("the page %d of %s = %v, want %v", n+1, order.sql, got, want)
+					}
+					tok = res.GetNextPageToken()
+				}
+				if tok != "" {
+					t.Fatalf("the last page of %s has the next_page_token %q, want none", order.sql, tok)
+				}
+			}
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
+			cl.emitIn(t, "", sqlStep("EMIT INTO "+stream+" (type, payload) VALUES ('w', X'')"+visibleAtFar(tc.at)))
+			got := a.commit(t)
+			if !tc.conflict {
+				if got.code != 0 {
+					t.Errorf("the commit after %s = %v, want committed", tc.name, got)
+				}
+				continue
+			}
+			wantError(t, "the commit after "+tc.name, got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "STREAM", "objectName": "public." + stream, "keyType": "VISIBLE_AT", "rangeColumns": "_visible_at", "path": stream})
+		}
+	}))
+}
+
 // scheduledConflict returns the metadata of TX_CONFLICT of a read of the
 // scheduled events of a Stream in the order of _visible_at, without the name
-// of the Stream: the read of its row of EXPLAIN.
+// of the Stream and the path, which is the name of the Stream: the read of
+// its row of EXPLAIN.
 func scheduledConflict() map[string]string {
-	return map[string]string{"objectType": "STREAM", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}
+	return map[string]string{"objectType": "STREAM", "keyType": "VISIBLE_AT", "rangeColumns": ""}
 }
 
 // A long batch whose read of scheduled_events() conflicts in each of its
@@ -481,7 +554,7 @@ func TestScheduledEventsConflictOfABatchNamesTheRead(t *testing.T) {
 			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
 			a := sqlBatch("SELECT _seq FROM scheduled_events(ev)", "UPDATE w SET n = n + 1 WHERE id = 1")
 			got, _ := r.conflictEachRun(t, a, sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'"))
-			wantError(t, "the long batch that keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"stepIndex": "0", "objectType": "STREAM", "objectName": "public.ev", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"})
+			wantError(t, "the long batch that keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"stepIndex": "0", "objectType": "STREAM", "objectName": "public.ev", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "ev"})
 			r.wantN(t, 0)
 		},
 	})

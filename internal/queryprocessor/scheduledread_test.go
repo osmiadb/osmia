@@ -66,18 +66,18 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 		}, emit("s", later), nil},
 		{"at the new event", nil, func() Step {
 			return step("SELECT * FROM scheduled_events(s) WHERE _seq >= $p1", types.Uint64Value(next))
-		}, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "_seq", "path": "scheduled_events"}},
-		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
+		}, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "_seq", "path": "s"}},
+		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
 		{"an event that is visible at its commit", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", ""), nil},
 		{"an event of another stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("other", later), nil},
 		{"a cancel before the read", nil, func() Step {
 			return step("SELECT * FROM scheduled_events(s) WHERE _seq < $p1", types.Uint64Value(next))
 		}, cancelOne, nil},
-		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
+		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
 		{"the move to the visible events", emit("s", "VISIBLE AFTER INTERVAL '1 minute'"), func() Step { return step("SELECT * FROM scheduled_events(s)") }, func() {
 			c.now = c.now.Add(2 * time.Minute)
 			emit("s", "")()
-		}, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
+		}, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
 		{"a dropped stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE _seq < 0") }, func() { batch(t, l, step("DROP STREAM s")) }, map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

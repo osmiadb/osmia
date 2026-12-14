@@ -35,8 +35,8 @@ func (*Unnest) source() {}
 // catalog.ScheduledSystemColumns, and then the columns of the events.
 type ScheduledEvents struct {
 	Stream Stream
-	// As is the name of the item: the name that AS gives, or else
-	// scheduled_events.
+	// As is the name of the item: the name that AS gives, or else the name
+	// of the Stream or the Queue.
 	As string
 }
 
@@ -57,7 +57,7 @@ type DeadLetters struct {
 	Tenant tenant.Key
 	Every  bool
 	// As is the name of the item of FROM: the name that AS gives, or else
-	// dead_letters. It is empty for the DLQ that a REDRIVE or a DELETE FROM
+	// the name of the Consumer or the Queue. It is empty for the DLQ that a REDRIVE or a DELETE FROM
 	// dead_letters() takes from.
 	As string
 }
@@ -505,7 +505,7 @@ func checkUnnestArray(arg syntax.Expr, typ types.Type) error {
 // namespace, and not an expression: another argument fails with
 // TYPE_MISMATCH. The statement uses the object as FROM <stream> does, and
 // reads the scheduled events of the same tenants. The item has the name
-// that AS gives, or else the name scheduled_events. _receipt is not
+// that AS gives, or else the name of the Stream or the Queue. _receipt is not
 // Nullable: each scheduled event has one.
 func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
@@ -517,7 +517,7 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err != nil {
 			return nil, at(err, c.written[0].Pos())
 		}
-		r := eventRelation(s, catalog.ScheduledSystemColumns(), c.name, false, f.Alias)
+		r := eventRelation(s, catalog.ScheduledSystemColumns(), false, f.Alias)
 		r.at = f.Pos()
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
@@ -547,7 +547,7 @@ func objectArg(c *call, what string) (*syntax.ObjectName, error) {
 // not an expression: another argument fails with TYPE_MISMATCH. The
 // statement reads the DLQ of the tenants that a read of the events of the
 // Consumer or the Queue reads. The item has the name that AS gives, or else
-// the name dead_letters.
+// the name of the Consumer or the Queue.
 func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
 		name, err := objectArg(c, "a consumer or a queue")
@@ -558,7 +558,7 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 		if err != nil {
 			return nil, err
 		}
-		r := deadLetterRelation(src, c.name, f.Pos(), f.Alias)
+		r := deadLetterRelation(src, f.Pos(), f.Alias)
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
@@ -623,11 +623,11 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 
 // deadLetterRelation returns the relation of the events of the DLQ d, with
 // the columns of catalog.DeadLetterSystemColumns and then the columns of
-// the events, by the name name at the offset at. alias is the name that AS
-// gives, or nil.
-func deadLetterRelation(d *DeadLetters, name string, at int, alias *syntax.Ident) *relation {
+// the events, at the offset at. alias is the name that AS gives, or nil:
+// then the name of the Consumer or the Queue names the relation.
+func deadLetterRelation(d *DeadLetters, at int, alias *syntax.Ident) *relation {
 	s := Stream{StreamRef: catalog.StreamRef{Events: d.Events, Every: d.Every}, Schema: d.Schema, Object: d.Object}
-	r := eventRelation(s, catalog.DeadLetterSystemColumns(), name, false, alias)
+	r := eventRelation(s, catalog.DeadLetterSystemColumns(), false, alias)
 	r.at = at
 	return r
 }

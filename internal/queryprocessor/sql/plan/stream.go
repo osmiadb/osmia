@@ -210,13 +210,15 @@ func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []Boun
 //
 // A read of the scheduled events in the order of visible_at and then of seq
 // reads the index of the scheduled events by visible_at, whose keys hold
-// those two. The terms of WHERE do not narrow it: visible_at does not grow
-// with seq.
+// those two. The terms of WHERE that compare visible_at narrow it, whatever
+// index Scan takes; the other terms do not: neither seq nor emitted_at
+// grows with visible_at.
 type StreamPage struct {
 	Scan *StreamScan
 	// TimeLower and TimeUpper bound emitted_at, when Scan reads the visible
-	// events by sequence number. When Scan reads by time, its own bounds
-	// bound emitted_at.
+	// events by sequence number, and visible_at, when Scan reads the
+	// scheduled events. When Scan reads the visible events by time, its own
+	// bounds bound emitted_at.
 	TimeLower, TimeUpper []Bound
 	// SeqKey is the position of the item seq in the ORDER BY, and
 	// VisibleKey the position of the item visible_at in the ORDER BY of a
@@ -229,7 +231,10 @@ type StreamPage struct {
 // order.
 func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPage {
 	p := &StreamPage{Scan: s, SeqKey: -1, VisibleKey: -1}
-	if s.Index == catalog.IndexEventSeq && !s.Scheduled {
+	switch {
+	case s.Scheduled:
+		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, catalog.VisibleAtColumn)
+	case s.Index == catalog.IndexEventSeq:
 		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, catalog.EmittedAtColumn)
 	}
 	for k, key := range order {

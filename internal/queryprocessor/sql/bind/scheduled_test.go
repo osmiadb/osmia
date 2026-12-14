@@ -85,7 +85,7 @@ func TestScheduledEventsReadsTheStreamThatItsArgumentNames(t *testing.T) {
 		{"CROSS TENANT SELECT * FROM scheduled_events(ev)", tenant.Key{}, true, true, 40, 2},
 		{"SELECT * FROM scheduled_events(gev)", tenant.Key{}, true, false, 41, 1},
 		{"SELECT x._receipt, x._seq FROM scheduled_events(public.gev) AS x", tenant.Key{}, false, false, 41, 1},
-		{"SELECT scheduled_events._receipt, tn FROM scheduled_events(ev)", acme, true, false, 40, 2},
+		{"SELECT ev._receipt, tn FROM scheduled_events(ev)", acme, true, false, 40, 2},
 	} {
 		st, err := bindScheduled(t, c.sql, c.tn, c.query)
 		if err != nil {

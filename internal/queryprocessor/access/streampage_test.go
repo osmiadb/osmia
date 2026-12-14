@@ -349,12 +349,12 @@ func newScheduledTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (*s
 }
 
 // scheduledPageOf reads a page of the scheduled events of kt with
-// ScanScheduledPage, ending it with a lookahead after size events, and
-// returns the sequence numbers of the events that fn got.
-func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, kt keyspace.Tenant, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
+// ScanScheduledPage, of the range rng, ending it with a lookahead after size
+// events, and returns the sequence numbers of the events that fn got.
+func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanScheduledPage(tx, nil, pageStatement(t), s, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanScheduledPage(tx, nil, pageStatement(t), s, rng, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -384,7 +384,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, keyspace.NoTenant())
-			got, res := scheduledPageOf(t, tx, s, keyspace.NoTenant(), StreamPageOptions{ScanLimit: c.limit}, 100)
+			got, res := scheduledPageOf(t, tx, s, StreamRange{Tenant: keyspace.NoTenant()}, StreamPageOptions{ScanLimit: c.limit}, 100)
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
@@ -440,7 +440,9 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 // A page of the scheduled events records the read of the keys by visible_at
 // from its boundary up to the key that it touched last: the lookahead, the
 // last event before a cut off, or the end of the range. A boundary of
-// visible_at and seq orders the events of one visible_at by seq.
+// visible_at and seq orders the events of one visible_at by seq. The bounds
+// of visible_at of the range narrow the read on both sides of the boundary,
+// and a boundary out of them reads and records nothing.
 func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
@@ -461,28 +463,53 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		f(&o)
 		return o
 	}
+	timeKey := func(at int64) []byte {
+		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, at, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	all := StreamRange{Tenant: kt}
+	from2000 := StreamRange{Tenant: kt, HasLower: true, TimeLower: 2000}
+	to3000 := StreamRange{Tenant: kt, HasUpper: true, TimeUpper: 3000}
+	between := StreamRange{Tenant: kt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}
 	for _, c := range []struct {
 		name  string
+		rng   StreamRange
 		opts  StreamPageOptions
 		size  int
 		want  []uint64
 		lower []byte
 		upper []byte
 	}{
-		{"forward from the start", StreamPageOptions{}, 100, scheduledOrder, whole.Start, whole.End},
-		{"forward after a boundary", at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
-		{"forward at a boundary", with(at(4), func(o *StreamPageOptions) { o.Inclusive = true }), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
-		{"forward to the end", at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
-		{"forward cut off", with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 24 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
-		{"reverse before a boundary", with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
-		{"reverse at a boundary", with(at(1), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
-		{"reverse to the start", with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},
+		{"forward from the start", all, StreamPageOptions{}, 100, scheduledOrder, whole.Start, whole.End},
+		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
+		{"forward at a boundary", all, with(at(4), func(o *StreamPageOptions) { o.Inclusive = true }), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
+		{"forward to the end", all, at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
+		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 24 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
+		{"reverse before a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
+		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
+		{"reverse to the start", all, with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},
+		{"forward between bounds", between, StreamPageOptions{}, 100, []uint64{3, 6}, timeKey(2000), timeKey(3000)},
+		{"forward from a lower bound after a boundary", from2000, at(2), 100, []uint64{3, 6, 1, 5}, timeKey(2000), whole.End},
+		{"forward from a boundary after a lower bound", from2000, at(3), 1, []uint64{6}, keyAfter(key(3)), keyAfter(key(1))},
+		{"forward from a boundary after the upper bound", to3000, at(1), 100, nil, nil, nil},
+		{"reverse from an upper bound before a boundary", between, with(at(5), func(o *StreamPageOptions) { o.Reverse = true }), 100, []uint64{6, 3}, timeKey(2000), timeKey(3000)},
+		{"reverse from a boundary before an upper bound", to3000, with(at(6), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{6, 3}, key(4), keyAfter(key(6))},
+		{"reverse from a boundary before the lower bound", from2000, with(at(4), func(o *StreamPageOptions) { o.Reverse = true }), 100, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, kt)
-			got, _ := scheduledPageOf(t, tx, s, kt, c.opts, c.size)
+			got, _ := scheduledPageOf(t, tx, s, c.rng, c.opts, c.size)
 			if !slices.Equal(got, c.want) {
 				t.Fatalf("the page has the events %v, want %v", got, c.want)
+			}
+			if c.lower == nil {
+				if len(tx.recordedRanges) != 0 {
+					t.Errorf("the page recorded the reads %x, want none", tx.recordedRanges)
+				}
+				return
 			}
 			if len(tx.recordedRanges) != 1 || !bytes.Equal(tx.recordedRanges[0][0], c.lower) || !bytes.Equal(tx.recordedRanges[0][1], c.upper) {
 				t.Errorf("the page recorded the reads %x, want [%x %x]", tx.recordedRanges, c.lower, c.upper)

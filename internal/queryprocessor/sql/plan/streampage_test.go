@@ -119,8 +119,9 @@ func TestAPaginatedQueryOfAStreamWithoutATenantReadsTheEventsWithNoTenant(t *tes
 // order of their keys when its ORDER BY, after seq that the bind adds, is
 // visible_at and then seq in one direction, with tenant, which has one value
 // in the read, anywhere. Each other ORDER BY reads every event, also ORDER
-// BY seq. Bounds of emitted_at do not narrow the read in the order of
-// visible_at.
+// BY seq. Bounds of visible_at narrow the read in the order of visible_at,
+// also next to a term that the scan of the events takes, and bounds of
+// emitted_at do not.
 func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t *testing.T) {
 	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
@@ -130,26 +131,30 @@ func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t 
 		sql                string
 		order              KeyOrder
 		visibleKey, seqKey int
+		timeBounds         int
 	}{
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at", ForwardKeyOrder, 0, 1},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC", ReverseKeyOrder, 0, 1},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY tn, _visible_at", ForwardKeyOrder, 1, 2},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC, tn DESC", ReverseKeyOrder, 0, 2},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC, tn", NoKeyOrder, 0, 2},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, _seq", ForwardKeyOrder, 0, 1},
-		{"SELECT typ FROM scheduled_events(ev) WHERE _emitted_at < NOW() AND _seq > 1 ORDER BY _visible_at", ForwardKeyOrder, 0, 1},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, _seq DESC", NoKeyOrder, 0, 1},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _seq", NoKeyOrder, -1, 0},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, typ", NoKeyOrder, 0, 2},
-		{"SELECT typ FROM scheduled_events(ev) ORDER BY _emitted_at", NoKeyOrder, -1, 1},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at", ForwardKeyOrder, 0, 1, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC", ReverseKeyOrder, 0, 1, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY tn, _visible_at", ForwardKeyOrder, 1, 2, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC, tn DESC", ReverseKeyOrder, 0, 2, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC, tn", NoKeyOrder, 0, 2, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, _seq", ForwardKeyOrder, 0, 1, 0},
+		{"SELECT typ FROM scheduled_events(ev) WHERE _emitted_at < NOW() AND _seq > 1 ORDER BY _visible_at", ForwardKeyOrder, 0, 1, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, _seq DESC", NoKeyOrder, 0, 1, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _seq", NoKeyOrder, -1, 0, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, typ", NoKeyOrder, 0, 2, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _emitted_at", NoKeyOrder, -1, 1, 0},
+		{"SELECT typ FROM scheduled_events(ev) WHERE _visible_at >= $p1 ORDER BY _visible_at", ForwardKeyOrder, 0, 1, 1},
+		{"SELECT typ FROM scheduled_events(ev) WHERE _seq > 1 AND _visible_at BETWEEN $p1 AND $p2 ORDER BY _visible_at DESC", ReverseKeyOrder, 0, 1, 2},
+		{"SELECT typ FROM scheduled_events(ev) WHERE _name = 'n' AND _visible_at < $p1 ORDER BY _visible_at", ForwardKeyOrder, 0, 1, 1},
 	} {
 		p, err := streamPageOf(t, tn, c.sql)
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		s := p.Stream
-		if s == nil || !s.Scan.Scheduled || p.KeyOrder != c.order || s.VisibleKey != c.visibleKey || s.SeqKey != c.seqKey || len(s.TimeLower)+len(s.TimeUpper) != 0 {
-			t.Errorf("%s: the page plan reads %+v in the order %d, want the scheduled events in the order %d, visible_at at %d, seq at %d, and no bound of emitted_at", c.sql, s, p.KeyOrder, c.order, c.visibleKey, c.seqKey)
+		if s == nil || !s.Scan.Scheduled || p.KeyOrder != c.order || s.VisibleKey != c.visibleKey || s.SeqKey != c.seqKey || len(s.TimeLower)+len(s.TimeUpper) != c.timeBounds {
+			t.Errorf("%s: the page plan reads %+v in the order %d, want the scheduled events in the order %d, visible_at at %d, seq at %d, and %d bounds of visible_at", c.sql, s, p.KeyOrder, c.order, c.visibleKey, c.seqKey, c.timeBounds)
 		}
 	}
 }

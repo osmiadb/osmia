@@ -247,6 +247,7 @@ metadata_fields {
   reasons: "NAMED_EVENT_EXISTS"
   reasons: "BUFFER_FULL"
   reasons: "TENANT_QUOTA_EXCEEDED"
+  reasons: "INVALID_REQUEST"
   values: "SCHEMA"
   values: "TYPE"
   values: "TABLE"
@@ -280,6 +281,7 @@ metadata_fields {
   reasons: "NAMED_EVENT_EXISTS"
   reasons: "BUFFER_FULL"
   reasons: "TENANT_QUOTA_EXCEEDED"
+  reasons: "INVALID_REQUEST"
 }
 metadata_fields {
   name: "constraint"

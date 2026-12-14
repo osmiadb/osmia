@@ -287,13 +287,12 @@ func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) []Colum
 
 // eventRelation returns the relation of the events of s, with the system
 // columns system and then the columns of the events, and the LINKs of the
-// events. name is the name of the relation, and the qualifier that names it
-// when alias is nil and qualified is false; with qualified, the name of the
-// object, alone and with its namespace, qualify its columns. alias is the
-// name that AS gives, or nil.
-func eventRelation(s Stream, system []catalog.StreamColumn, name string, qualified bool, alias *syntax.Ident) *relation {
+// events. alias is the name that AS gives, or nil. Without alias, the name
+// of the relation is the name of the object s, which qualifies its columns
+// alone, and with qualified also with its namespace.
+func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alias *syntax.Ident) *relation {
 	e := s.Events
-	r := &relation{name: name, columns: eventColumns(system, e), schema: s.Schema, object: s.Object, events: e, eventBase: len(system)}
+	r := &relation{name: s.Object, columns: eventColumns(system, e), schema: s.Schema, object: s.Object, events: e, eventBase: len(system)}
 	if len(e.Links) > 0 {
 		r.links = make(map[string]*catalog.Link, len(e.Links))
 		for i := range e.Links {
@@ -311,7 +310,7 @@ func eventRelation(s Stream, system []catalog.StreamColumn, name string, qualifi
 	case qualified:
 		r.qualifiers = []qualifier{{name: s.Object}, {schema: s.Schema, name: s.Object}}
 	default:
-		r.qualifiers = []qualifier{{name: name}}
+		r.qualifiers = []qualifier{{name: s.Object}}
 	}
 	return r
 }
@@ -323,7 +322,7 @@ func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error)
 	if err != nil {
 		return nil, err
 	}
-	r := eventRelation(s, catalog.EventSystemColumns(), s.Object, true, name.Alias)
+	r := eventRelation(s, catalog.EventSystemColumns(), true, name.Alias)
 	r.at = name.Pos()
 	if err := sc.add(r, name.Pos()); err != nil {
 		return nil, err
@@ -762,7 +761,7 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 		return Returning{}, nil, nil
 	}
 	sc := newScope(nil)
-	sc.put(eventRelation(s, emitReturningColumns(), s.Object, true, nil))
+	sc.put(eventRelation(s, emitReturningColumns(), true, nil))
 	prevReturning := b.returning
 	b.returning = true
 	defer func() { b.returning = prevReturning }()

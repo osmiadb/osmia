@@ -583,6 +583,27 @@ func TestTheChecksOfTheConsumersTakeARangeOverAnACKOfAnUnknownOutcome(t *testing
 	}
 }
 
+// A SEEK ends a delivery whose ACK of an unknown outcome never ran, and
+// gives its event to wait for a delivery again in the same entry, after the
+// deadline of the delivery passed.
+func TestTheChecksOfTheConsumersTakeASeekOverAnACKOfAnUnknownOutcome(t *testing.T) {
+	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: SettleAck}}, Outcome: Unknown,
+	}})
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	span, err := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), h.pending("a", 1, ""))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a delivery that a SEEK ended, and an ACK of an unknown outcome", vs)
+	}
+}
+
 // Two events that enter the DLQ in one entry pass its dead_letter_max_size
 // together, and the DLQ deletes the older at once: the expiry at the last
 // delivery explains the end of that event, with the TERM of the other.

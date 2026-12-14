@@ -471,9 +471,9 @@ func TestExplainShowsTheReadOfDeadLetters(t *testing.T) {
 			tenant, sql string
 			want        []*osmiav1.Row
 		}{
-			{"", "EXPLAIN SELECT * FROM dead_letters(w) WHERE type IS NULL", []*osmiav1.Row{dlqRead("dead_letters", "w")}},
+			{"", "EXPLAIN SELECT * FROM dead_letters(w) WHERE type IS NULL", []*osmiav1.Row{dlqRead("w", "w")}},
 			{"", "EXPLAIN SELECT type FROM ev WHERE _seq IN (SELECT _seq FROM dead_letters(w) AS d)", []*osmiav1.Row{streamRead("ev", "ev"), dlqRead("d", "w")}},
-			{"acme", "EXPLAIN SELECT * FROM dead_letters(tw) WHERE type IS NULL", []*osmiav1.Row{dlqRead("dead_letters", "tw")}},
+			{"acme", "EXPLAIN SELECT * FROM dead_letters(tw) WHERE type IS NULL", []*osmiav1.Row{dlqRead("tw", "tw")}},
 		} {
 			cl.checkTx(t, q.tenant, q.sql, explainColumns, q.want, true)
 			cl.checkQueryIn(t, q.tenant, q.sql, explainColumns, q.want, true)
@@ -561,7 +561,7 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 				}
 				continue
 			}
-			wantError(t, "the commit after "+tc.name, got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "CONSUMER", "objectName": "public." + consumer, "keyType": "DEAD_LETTERED_AT", "rangeColumns": "", "path": "dead_letters"})
+			wantError(t, "the commit after "+tc.name, got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "CONSUMER", "objectName": "public." + consumer, "keyType": "DEAD_LETTERED_AT", "rangeColumns": "", "path": consumer})
 		}
 
 		cl.execDDL(t, sqlStep("CREATE STREAM snap (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER s ON snap"))

@@ -1055,15 +1055,16 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		f := b.val.inflight
 		var wanted []string
 		switch {
-		case !f.Delivering(), a.kind == ckOther && c.leftLegally(lsn, ev, ranged):
-			// A deletion of the event or of its tenant ends the delivery.
+		case !f.Delivering(), a.kind == ckOther && c.leftLegally(lsn, ev, ranged), a.kind == ckPending && ranged:
+			// A deletion of the event or of its tenant ends the delivery,
+			// and a SEEK gives the event to wait for a delivery again.
 		case a.kind == ckDLQ:
 			wanted = []string{SettleTerm, SettleNak, SettleDefer}
 		case a.kind == ckOther:
 			wanted = []string{SettleAck, SettleTerm, SettleNak, SettleDefer}
-		case !a.val.inflight.Delivering():
+		case a.kind == ckInflight && !a.val.inflight.Delivering():
 			wanted = []string{SettleNak, SettleDefer, SettleAck}
-		case a.val.inflight.Token == f.Token:
+		case a.kind == ckInflight && a.val.inflight.Token == f.Token:
 			wanted = []string{SettleExtend}
 		}
 		// The end of a delivery whose deadline passed, by its move to wait

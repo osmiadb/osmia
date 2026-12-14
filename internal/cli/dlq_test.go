@@ -318,7 +318,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	addr := startFakeDLQ(t, f)
 	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--limit", "3", "--where", "type = 'x' -- a comment", "--format", "json", "--tag", "ops", "--tenant", "tk:acme", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
-	want := `{"consumer":"app.w","action":"redrive","dry_run":true,"matched":4,"total":3,"breakdown":[` +
+	want := `{"target":"app.w","action":"redrive","dry_run":true,"matched":4,"total":3,"breakdown":[` +
 		`{"tenant":"public.tk:acme","dead_letter_reason":"MAX_DELIVER","count":3},{"tenant":"public.tk:acme","dead_letter_reason":"TERM","count":1}]}` + "\n"
 	if r.stdout != want {
 		t.Errorf("the JSON summary is\n%s\nwant\n%s", r.stdout, want)
@@ -331,7 +331,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	f.calls = nil
 	r = runDLQCommand(t.Context(), []string{"dlq", "delete", "app.w", "--dry-run", "--limit", "5", "--where", "type = 'x' -- a comment", "--format", "table", "--tag", "ops", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
-	wantTable := "consumer:  app.w\naction:    delete\ndry_run:   true\nmatched:   9\ntotal:     5\n" +
+	wantTable := "target:    app.w\naction:    delete\ndry_run:   true\nmatched:   9\ntotal:     5\n" +
 		"tenant         | dead_letter_reason | count\n" +
 		"---------------+--------------------+------\n" +
 		"public.tj:z    | TERM               | 1\n" +
@@ -419,7 +419,7 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 	if got, want := f.execCalls(t), []string{"public.tk:acme:1000", "public.tk:acme:1000", "public.tk:acme:500", "public.tk:beta:3", "public.tk:gamma:97"}; !slices.Equal(got, want) {
 		t.Fatalf("with --limit 2600, the chunks are %v, want %v", got, want)
 	}
-	if c := f.execOnly()[0]; c.sql != "REDRIVE CONSUMER w\nWHERE _dead_lettered_at <= $cutoff LIMIT 1000" {
+	if c := f.execOnly()[0]; c.sql != "REDRIVE FROM dead_letters(w\n) WHERE _dead_lettered_at <= $cutoff LIMIT 1000" {
 		t.Errorf("the REDRIVE chunk is %q", c.sql)
 	}
 }

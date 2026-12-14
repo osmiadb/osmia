@@ -20,7 +20,8 @@ import (
 // A transaction keeps its operations on the Streams until its commit, in the
 // order of its statements: the events of EMIT, the scheduled events that
 // CANCEL deletes, the settlements of ACK, NAK, and TERM, the events that
-// REDRIVE moves and DELETE FROM dead_letters() deletes, the deletions of
+// REDRIVE moves, DELETE FROM dead_letters() deletes, and INSERT INTO
+// dead_letters() puts in a DLQ, the deletions of
 // TRUNCATE STREAM, and the deletions of PURGE TENANT in each Stream. They are
 // no writes of keys: the Adjudicator applies them when it decides the
 // commit, so that it gives the events their sequence numbers and times in
@@ -97,6 +98,7 @@ const (
 	opPurge
 	opRedrive
 	opDeleteDLQ
+	opInsertDLQ
 	opSeek
 )
 
@@ -104,8 +106,9 @@ const (
 type streamOp struct {
 	kind streamOpKind
 	// stream is the Stream of an EMIT and of a TRUNCATE STREAM, and name its
-	// name with its namespace, or the name of the Consumer of a REDRIVE, of
-	// a DELETE FROM dead_letters(), and of a SEEK.
+	// name with its namespace, or the name of the Consumer or the Queue of a
+	// REDRIVE, of a DELETE FROM dead_letters(), of an INSERT INTO
+	// dead_letters(), and the name of the Consumer of a SEEK.
 	stream catalog.ObjectID
 	name   string
 	// event is the event of an EMIT, and schedule when it becomes visible.
@@ -118,17 +121,20 @@ type streamOp struct {
 	// settlement of an ACK, a NAK, or a TERM.
 	cancel commitrequest.StreamCancel
 	settle commitrequest.ConsumerSettle
-	// redrive is the REDRIVE of a REDRIVE CONSUMER, deleteDLQ the deletion
-	// of a DELETE FROM dead_letters(), and seek the SEEK of a SEEK CONSUMER.
+	// redrive is the REDRIVE of a REDRIVE FROM dead_letters(), deleteDLQ
+	// the deletion of a DELETE FROM dead_letters(), insertDLQ one event of
+	// an INSERT INTO dead_letters(), and seek the SEEK of a SEEK CONSUMER.
 	redrive   commitrequest.ConsumerRedrive
 	deleteDLQ commitrequest.ConsumerDeleteDLQ
+	insertDLQ commitrequest.ConsumerInsertDLQ
 	seek      commitrequest.ConsumerSeek
 	// tenant is the tenant of a TRUNCATE STREAM or a TRUNCATE QUEUE, the
 	// zero Key for its events with no tenant, and the tenant of a PURGE
 	// TENANT.
 	tenant tenant.Key
 	// objectType is the type of the object of a TRUNCATE, as an error names
-	// it: STREAM or QUEUE.
+	// it: STREAM or QUEUE, or of the owner of the DLQ of an operation on a
+	// DLQ: CONSUMER or QUEUE.
 	objectType string
 }
 
@@ -511,15 +517,20 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitre
 		case opSettle:
 			ops = append(ops, op.settle)
 		case opRedrive:
-			if err := consumerDef(c, catalog.ObjectID(op.redrive.Consumer), op.name); err != nil {
+			if err := dlqOwnerDef(c, catalog.ObjectID(op.redrive.Consumer), op.objectType, op.name); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.redrive)
 		case opDeleteDLQ:
-			if err := consumerDef(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.name); err != nil {
+			if err := dlqOwnerDef(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectType, op.name); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.deleteDLQ)
+		case opInsertDLQ:
+			if err := dlqOwnerDef(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectType, op.name); err != nil {
+				return nil, err
+			}
+			ops = append(ops, op.insertDLQ)
 		case opSeek:
 			if err := consumerDef(c, catalog.ObjectID(op.seek.Consumer), op.name); err != nil {
 				return nil, err
@@ -685,6 +696,17 @@ func consumerDef(c catalog.Reader, id catalog.ObjectID, name string) error {
 	return nil
 }
 
+// dlqOwnerDef checks that the catalog c has the Consumer or the Queue id, of
+// the type objectType, whose name with its namespace is name, as consumerDef
+// checks a Consumer. It fails with OBJECT_NOT_FOUND when c has no such
+// object.
+func dlqOwnerDef(c catalog.Reader, id catalog.ObjectID, objectType, name string) error {
+	if objectType == catalog.ObjectConsumer {
+		return consumerDef(c, id, name)
+	}
+	return eventsExist(c, id, objectType, name)
+}
+
 // streamLimits returns the limits of the events of s, as the Adjudicator
 // takes them.
 func streamLimits(s *catalog.Stream) commitrequest.StreamLimits {
@@ -711,10 +733,12 @@ func queueLimits(q *catalog.Queue) commitrequest.StreamLimits {
 	}
 }
 
-// hasEmit reports whether ops has an event.
+// hasEmit reports whether ops has an event: of an EMIT, or of an INSERT
+// INTO dead_letters().
 func hasEmit(ops []commitrequest.StreamOp) bool {
 	for _, op := range ops {
-		if _, ok := op.(commitrequest.StreamEmit); ok {
+		switch op.(type) {
+		case commitrequest.StreamEmit, commitrequest.ConsumerInsertDLQ:
 			return true
 		}
 	}

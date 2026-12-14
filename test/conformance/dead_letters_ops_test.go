@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 // The tests in this file move events to the DLQ of a Consumer with Consume
 // and TERM on the gRPC entry point, as the tests of dead_letters() do, and
-// move them back with REDRIVE CONSUMER or delete them with DELETE FROM
+// move them back with REDRIVE FROM dead_letters() or delete them with DELETE FROM
 // dead_letters() on each entry point. Each test stops the clock of the
 // server, so the order of the events by _dead_lettered_at is the same in each
 // run. An event ID differs from run to run, so no test selects it.
@@ -62,7 +63,7 @@ func counted(t *testing.T, what string, results []*osmiav1.StepResult, want ...u
 	}
 }
 
-// REDRIVE CONSUMER moves the events of the DLQ for which WHERE holds,
+// REDRIVE FROM dead_letters() moves the events of the DLQ for which WHERE holds,
 // subqueries included, back to the queue of the Consumer, and counts them.
 // LIMIT takes the events with the oldest _dead_lettered_at first. The events
 // of one REDRIVE wait after every event that waited before it, in the order
@@ -96,9 +97,9 @@ func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('t5', X'05')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('t6', X'06')"))
 
 		results := cl.emitIn(t, "",
-			sqlStep("REDRIVE CONSUMER w WHERE type IN (SELECT k FROM kinds) LIMIT 1"),
+			sqlStep("REDRIVE FROM dead_letters(w) WHERE type IN (SELECT k FROM kinds) LIMIT 1"),
 			sqlStep("SELECT type FROM dead_letters(w) ORDER BY _dead_lettered_at"),
-			sqlStep("REDRIVE CONSUMER w"),
+			sqlStep("REDRIVE FROM dead_letters(w)"),
 		)
 		counted(t, "the REDRIVEs", []*osmiav1.StepResult{results[0], results[2]}, 1, 3)
 		checkResult(t, "the read of the DLQ after a REDRIVE", results[1], typeColumn, typeRows("t3", "t1", "t2", "t4"), true)
@@ -135,7 +136,7 @@ func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 		if !mapsEqual(redriven, map[string]float64{"": 4}) {
 			t.Errorf("osmia_redriven_events_total of public.w = %v, want 4", redriven)
 		}
-		counted(t, "a REDRIVE after a TRUNCATE STREAM", cl.emitIn(t, "", sqlStep("TRUNCATE STREAM jobs"), sqlStep("REDRIVE CONSUMER w"))[1:], 0)
+		counted(t, "a REDRIVE after a TRUNCATE STREAM", cl.emitIn(t, "", sqlStep("TRUNCATE STREAM jobs"), sqlStep("REDRIVE FROM dead_letters(w)"))[1:], 0)
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(w)", typeColumn, nil, true)
 	}))
 }
@@ -194,8 +195,8 @@ func TestDeleteFromDeadLettersDeletesTheEvents(t *testing.T) {
 // other DML does: assert checks their counts, EXPLAIN shows the reads of
 // their subqueries and none of the DLQ, a Query cannot send them, a name
 // that is not a Consumer fails with OBJECT_NOT_FOUND, an expression in
-// dead_letters() with TYPE_MISMATCH, IN BACKGROUND with SQL_SYNTAX, and a
-// negative LIMIT with INVALID_VALUE.
+// dead_letters() with TYPE_MISMATCH, IN BACKGROUND and the retired REDRIVE
+// CONSUMER with SQL_SYNTAX, and a negative LIMIT with INVALID_VALUE.
 func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the test checks the statements before they change the DLQ, which does not depend on the send mode"), func(t *testing.T, c combination) {
@@ -209,34 +210,35 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "w"), 2), "x", "y")
 
 		assertFailed := failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED"}
-		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "REDRIVE CONSUMER w", Assert: countEq(3)})
+		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w)", Assert: countEq(3)})
 		cl.fails(t, assertFailed, &osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w) WHERE type = 'x'", Assert: countMin(2)})
 		results := cl.batch(t,
-			&osmiav1.SqlStep{Sql: "REDRIVE CONSUMER w WHERE type = 'x'", Assert: countEq(1)},
+			&osmiav1.SqlStep{Sql: "REDRIVE FROM dead_letters(w) WHERE type = 'x'", Assert: countEq(1)},
 			&osmiav1.SqlStep{Sql: "DELETE FROM dead_letters(w)", Assert: countMax(1)},
 		)
 		counted(t, "the statements with assert", results, 1, 1)
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(w)", typeColumn, nil, true)
 
 		for _, sql := range []string{
-			"EXPLAIN REDRIVE CONSUMER w WHERE type IN (SELECT k FROM kinds WHERE k = 'x') LIMIT 1",
+			"EXPLAIN REDRIVE FROM dead_letters(w) WHERE type IN (SELECT k FROM kinds WHERE k = 'x') LIMIT 1",
 			"EXPLAIN DELETE FROM dead_letters(w) WHERE type IN (SELECT k FROM kinds WHERE k = 'x') RETURNING type",
 		} {
 			cl.checkBoth(t, sql, nil, explainColumns, []*osmiav1.Row{dlqMatch("w"), readOf("kinds", "k")}, true)
 		}
-		cl.checkBoth(t, "EXPLAIN REDRIVE CONSUMER w", nil, explainColumns, []*osmiav1.Row{dlqMatch("w")}, true)
+		cl.checkBoth(t, "EXPLAIN REDRIVE FROM dead_letters(w)", nil, explainColumns, []*osmiav1.Row{dlqMatch("w")}, true)
 
-		for _, sql := range []string{"REDRIVE CONSUMER w", "DELETE FROM dead_letters(w)"} {
+		for _, sql := range []string{"REDRIVE FROM dead_letters(w)", "DELETE FROM dead_letters(w)"} {
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 			checkFailure(t, "Query of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 		}
 		notFound := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.jobs"}}
-		cl.fails(t, notFound, sqlStep("REDRIVE CONSUMER jobs"))
+		cl.fails(t, notFound, sqlStep("REDRIVE FROM dead_letters(jobs)"))
 		cl.fails(t, notFound, sqlStep("DELETE FROM dead_letters(jobs)"))
 		cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "25"}}, sqlStep("DELETE FROM dead_letters('w')"))
 		cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "28"}}, sqlStep("DELETE FROM dead_letters(w) IN BACKGROUND"))
+		cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "8"}}, sqlStep("REDRIVE CONSUMER w"))
 		negative := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-		cl.fails(t, negative, sqlStep("REDRIVE CONSUMER w LIMIT -1"))
+		cl.fails(t, negative, sqlStep("REDRIVE FROM dead_letters(w) LIMIT -1"))
 		cl.fails(t, negative, sqlStep("DELETE FROM dead_letters(w) LIMIT $p1", nullValue()))
 	}))
 }
@@ -272,7 +274,7 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 					termInOrder(t, g, advance, cs, typ)
 				}
 			}
-			counted(t, "the REDRIVEs", cl.emitIn(t, "", sqlStep("REDRIVE CONSUMER a"), sqlStep("REDRIVE CONSUMER r")), 1, 1)
+			counted(t, "the REDRIVEs", cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(a)"), sqlStep("REDRIVE FROM dead_letters(r)")), 1, 1)
 
 			advance(2 * time.Minute)
 			big := bytesValue(make([]byte, 600<<10)...)
@@ -341,7 +343,7 @@ func TestAWriteOfTheDLQConflictsWithTheEventsThatItRead(t *testing.T) {
 		}
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
-		counted(t, "a REDRIVE with LIMIT 1", []*osmiav1.StepResult{tx.run(t, sqlStep("REDRIVE CONSUMER w LIMIT 1"))}, 1)
+		counted(t, "a REDRIVE with LIMIT 1", []*osmiav1.StepResult{tx.run(t, sqlStep("REDRIVE FROM dead_letters(w) LIMIT 1"))}, 1)
 		termInOrder(t, g, advance, got, "e3")
 		if o := tx.commit(t); o.code != 0 {
 			t.Errorf("the commit of a REDRIVE with LIMIT after an event moved to the end of the DLQ = %v, want committed", o)
@@ -349,17 +351,17 @@ func TestAWriteOfTheDLQConflictsWithTheEventsThatItRead(t *testing.T) {
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		counted(t, "a deletion with LIMIT 1", []*osmiav1.StepResult{tx.run(t, sqlStep("DELETE FROM dead_letters(w) LIMIT 1"))}, 1)
-		counted(t, "a REDRIVE of the event that the deletion took", cl.batch(t, sqlStep("REDRIVE CONSUMER w WHERE type = 'e2'")), 1)
+		counted(t, "a REDRIVE of the event that the deletion took", cl.batch(t, sqlStep("REDRIVE FROM dead_letters(w) WHERE type = 'e2'")), 1)
 		conflict("a deletion whose event left the DLQ", tx.commit(t))
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		counted(t, "a REDRIVE with no LIMIT", []*osmiav1.StepResult{tx.run(t, sqlStep("REDRIVE CONSUMER w WHERE type = 'e3'"))}, 1)
+		counted(t, "a REDRIVE with no LIMIT", []*osmiav1.StepResult{tx.run(t, sqlStep("REDRIVE FROM dead_letters(w) WHERE type = 'e3'"))}, 1)
 		termInOrder(t, g, advance, got, "e4")
 		conflict("a REDRIVE with no LIMIT after an event moved to the DLQ", tx.commit(t))
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO notes (k) VALUES ('n')"))
-		counted(t, "a REDRIVE with LIMIT 0", []*osmiav1.StepResult{tx.run(t, sqlStep("REDRIVE CONSUMER w LIMIT 0"))}, 0)
+		counted(t, "a REDRIVE with LIMIT 0", []*osmiav1.StepResult{tx.run(t, sqlStep("REDRIVE FROM dead_letters(w) LIMIT 0"))}, 0)
 		counted(t, "a deletion of the DLQ", cl.batch(t, sqlStep("DELETE FROM dead_letters(w)")), 2)
 		if o := tx.commit(t); o.code != 0 {
 			t.Errorf("the commit of a REDRIVE with LIMIT 0 = %v, want committed", o)
@@ -394,6 +396,8 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 			cs := g.consume(t, "w")
 			cs.credit(t, events)
 			cs.take(t, events)
+			// No stream holds the Consumer while its deliveries expire.
+			cs.close(t)
 			advance(2 * time.Second)
 			count := "SELECT count(*) AS n FROM dead_letters(w)"
 			checkAfterAdvance(t, c.configuration, cl, "", count, []*osmiav1.Row{values(int64Value(events))})
@@ -409,7 +413,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 				}
 				steps = append(steps, sqlStep("INSERT INTO pad (id, v) VALUES ($p1, $p2)", int64Value(int64(i)), bytesValue(make([]byte, size)...)))
 			}
-			res, err := cl.send(t.Context(), inTenant("", append(steps, sqlStep("REDRIVE CONSUMER w"))...))
+			res, err := cl.send(t.Context(), inTenant("", append(steps, sqlStep("REDRIVE FROM dead_letters(w)"))...))
 			got := record(t, "ExecuteTx", res, err)
 			if got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || got.metadata["limit"] != "writes" {
 				t.Fatalf("a REDRIVE over the limit of the writes = %v, want TX_TOO_LARGE with the limit writes", got)
@@ -419,7 +423,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 
 			var moved []uint64
 			for {
-				n := cl.emitIn(t, "", sqlStep("REDRIVE CONSUMER w LIMIT 300"))[0].GetCount()
+				n := cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w) LIMIT 300"))[0].GetCount()
 				moved = append(moved, n)
 				if n == 0 || len(moved) > 10 {
 					break
@@ -432,4 +436,162 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 			cl.checkQueryIn(t, "", "SELECT pending_count FROM system.consumer_stats", columnsOf(t, systemviews.ConsumerStats, "pending_count"), []*osmiav1.Row{values(uint64Value(events))}, true)
 		},
 	})
+}
+
+// A REDRIVE reads the events of the DLQ by the name that AS gives, follows
+// their LINKs and runs subqueries in WHERE, takes LIMIT events in the order
+// of _dead_lettered_at, and returns in RETURNING each event as the DLQ had
+// it: with the counts before the REDRIVE resets them. A redriven event is
+// delivered with its first delivery and one more redrive.
+func TestRedriveReturnsTheEventsAsTheDLQHadThem(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
+		_, cl, g, advance := dlqOpsServer(t, c)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id))"),
+			sqlStep("CREATE STREAM orders (plan INT64, type Nullable(STRING), LINK pl (plan) TO plans)"),
+			sqlStep("CREATE CONSUMER w ON orders"),
+		)
+		cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic'), (2, 'pro')"))
+		for _, ins := range []string{
+			"INSERT INTO dead_letters(w) (plan, type, _deliver_count, _defer_count, _redrive_count, _last_error, _dead_letter_reason) VALUES (1, 'o1', 7, 3, 2, 'boom', 'MAX_DEFER')",
+			"INSERT INTO dead_letters(w) (plan, type) VALUES (2, 'o2')",
+			"INSERT INTO dead_letters(w) (plan, type, _deliver_count) VALUES (1, 'o3', 5)",
+		} {
+			advance(time.Second)
+			cl.emitIn(t, "", sqlStep(ins))
+		}
+		res := cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w) AS d WHERE d.pl.name = 'basic' AND d.plan IN (SELECT id FROM plans) LIMIT 1 RETURNING d.type, d.pl.name, d._deliver_count, d._defer_count, d._redrive_count, d._last_error"))
+		checkResult(t, "the REDRIVE with RETURNING", res[0],
+			[]*osmiav1.Column{typeColumn[0], {Name: "name", Type: "Nullable(STRING)"}, deadLetterColumns[10], deadLetterColumns[11], deadLetterColumns[12], deadLetterColumns[13]},
+			[]*osmiav1.Row{values(stringValue("o1"), stringValue("basic"), uint64Value(7), uint64Value(3), uint64Value(2), stringValue("boom"))}, true)
+		cl.checkQueryIn(t, "", "SELECT type FROM dead_letters(w) ORDER BY _dead_lettered_at", typeColumn, typeRows("o2", "o3"), true)
+		cs := g.consume(t, "w")
+		cs.credit(t, 1)
+		if m := cs.next(t); typeOf(m) != "o1" || m.GetDeliverCount() != 1 || m.GetRedriveCount() != 3 {
+			t.Errorf("the delivery after the REDRIVE is %v, want o1 with its first delivery and 3 redrives", m)
+		}
+	}))
+}
+
+// A REDRIVE of the DLQ of a Queue moves its events back to the Queue, which
+// counts them in its max_size and max_size_per_tenant: a REDRIVE that the
+// Queue has no room for fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED, and
+// leaves the DLQ as it was. The DLQ of a Queue does not count in its limits,
+// and a DELETE FROM dead_letters() deletes its events.
+func TestARedriveOfAQueueChecksItsLimits(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("the events are near the limit of a request, which the JSON of the HTTP entry point makes larger"),
+		config: AllConfigs(),
+		send:   BatchOnly("the test checks the outcome of each REDRIVE, which does not depend on the send mode"),
+		large:  true,
+		run: func(t *testing.T, c combination) {
+			_, cl, g, _ := dlqOpsServer(t, c)
+			cl.execDDL(t,
+				sqlStep(createTKString),
+				sqlStep("CREATE QUEUE gq (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 MiB')"),
+				sqlStep("CREATE QUEUE tq "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB')"),
+			)
+			big := bytesValue(make([]byte, 600<<10)...)
+			for _, x := range []struct {
+				queue, tenant string
+				want          failure
+			}{
+				{"gq", "", failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL"}},
+				{"tq", "acme", failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED"}},
+			} {
+				cl.emitIn(t, x.tenant,
+					sqlStep("INSERT INTO dead_letters("+x.queue+") (type, payload) VALUES ('d1', $p1)", big),
+					sqlStep("INSERT INTO dead_letters("+x.queue+") (type, payload) VALUES ('d2', X'01')"),
+					sqlStep("EMIT INTO "+x.queue+" (type, payload) VALUES ('e1', $p1)", big),
+				)
+				got := cl.executeTx(t, inTenant(x.tenant, sqlStep("REDRIVE FROM dead_letters("+x.queue+") WHERE type = 'd1'")))
+				failsWithMeta(t, "a REDRIVE of "+x.queue+" over its limit", got, x.want)
+				counted(t, "a REDRIVE of "+x.queue+" within its limit", cl.emitIn(t, x.tenant, sqlStep("REDRIVE FROM dead_letters("+x.queue+") WHERE type = 'd2'")), 1)
+				cl.checkQueryIn(t, x.tenant, "SELECT type FROM dead_letters("+x.queue+")", typeColumn, typeRows("d1"), true)
+				counted(t, "a DELETE of the DLQ of "+x.queue, cl.emitIn(t, x.tenant, sqlStep("DELETE FROM dead_letters("+x.queue+") AS d WHERE d.type = 'd1'")), 1)
+				cs := g.consumeFor(t, x.queue, x.tenant)
+				cs.credit(t, 2)
+				if types := eventTypes(cs.take(t, 2)); !slices.Equal(types, []string{"e1", "d2"}) {
+					t.Errorf("the deliveries of %s are %v, want e1 and then the redriven d2", x.queue, types)
+				}
+			}
+		},
+	})
+}
+
+// An event that a REDRIVE moved back from the DLQ of a Consumer and that
+// the Stream does not hold, such as an event that INSERT INTO dead_letters()
+// put in the DLQ, stays after a SEEK CONSUMER, and is delivered.
+func TestARedrivenEventOutOfTheStreamStaysAfterASeek(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
+		_, cl, g, _ := dlqOpsServer(t, c)
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.emitIn(t, "", sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('out')"))
+		counted(t, "the REDRIVE and the SEEK", cl.emitIn(t, "", sqlStep("REDRIVE FROM dead_letters(w)"), sqlStep("SEEK CONSUMER w TO LATEST")), 1, 0)
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type) VALUES ('after')"))
+		cs := g.consume(t, "w")
+		cs.credit(t, 2)
+		types := eventTypes(cs.take(t, 2))
+		slices.Sort(types)
+		if !slices.Equal(types, []string{"after", "out"}) {
+			t.Errorf("the deliveries after the SEEK are %v, want the redriven event out and the event after", types)
+		}
+	}))
+}
+
+// A read of the DLQ whose WHERE has _ordering_key = <value> or _event_id =
+// <value> reads the events of that key alone: EXPLAIN shows the column that
+// narrows the read, and a transaction that read the events of one ordering
+// key does not conflict with a move of an event of another ordering key to
+// the DLQ, and conflicts with one of its own. So is a REDRIVE of one ordering
+// key. The conflict names the read as EXPLAIN does.
+func TestAReadOfTheDLQByOrderingKeyConflictsWithItsKeyAlone(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqScenario(InteractiveOnly("the test commits another transaction between a statement of a transaction and its commit, which a batch sends in one request"), func(t *testing.T, c combination) {
+		_, cl, _, advance := dlqOpsServer(t, c)
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE notes (k STRING, PRIMARY KEY (k))"))
+		for _, q := range []struct{ sql, col string }{
+			{"EXPLAIN SELECT type FROM dead_letters(w) WHERE _ordering_key = 'k1'", "_ordering_key"},
+			{"EXPLAIN SELECT type FROM dead_letters(w) WHERE _event_id = CAST('019512ef-0000-7000-8000-000000000001' AS UUID)", "_event_id"},
+		} {
+			cl.checkQueryIn(t, "", q.sql, explainColumns, []*osmiav1.Row{dlqRead("w", "w", q.col)}, true)
+		}
+		cl.checkTx(t, "", "EXPLAIN REDRIVE FROM dead_letters(w) WHERE _ordering_key = 'k1' AND _dead_lettered_at > NOW()", explainColumns, []*osmiav1.Row{dlqMatch("w", "_ordering_key", "_dead_lettered_at")}, true)
+		insert := func(key string) {
+			advance(time.Second)
+			cl.batch(t, sqlStep("INSERT INTO dead_letters(w) (type, _ordering_key) VALUES ($p1, $p1)", stringValue(key)))
+		}
+		insert("k1")
+		for i, tc := range []struct {
+			name, sql string
+			// path is the path of the read: the item of a read, and none
+			// for a REDRIVE.
+			path string
+		}{
+			{"a read", "SELECT count(*) AS n FROM dead_letters(w) WHERE _ordering_key = 'k1'", "w"},
+			{"a REDRIVE", "REDRIVE FROM dead_letters(w) WHERE _ordering_key = 'k1' AND type = 'none'", ""},
+		} {
+			for _, other := range []bool{true, false} {
+				tx := cl.begin(t, &osmiav1.BeginTx{})
+				tx.run(t, sqlStep(tc.sql))
+				tx.run(t, sqlStep("INSERT INTO notes (k) VALUES ($p1)", stringValue(strconv.Itoa(i)+strconv.FormatBool(other))))
+				if other {
+					insert("k2")
+					if got := tx.commit(t); got.code != 0 {
+						t.Errorf("the commit of %s of k1 after a move of k2 = %v, want committed", tc.name, got)
+					}
+					continue
+				}
+				insert("k1")
+				want := map[string]string{"objectType": "CONSUMER", "objectName": "public.w", "keyType": "DEAD_LETTERED_AT", "rangeColumns": "_ordering_key"}
+				if tc.path != "" {
+					want["path"] = tc.path
+				}
+				wantError(t, "the commit of "+tc.name+" of k1 after a move of k1", tx.commit(t), connect.CodeAborted, "TX_CONFLICT", want)
+			}
+		}
+	}))
 }

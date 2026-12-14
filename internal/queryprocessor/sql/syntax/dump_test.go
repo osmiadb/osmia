@@ -563,17 +563,12 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(reason "+dump(n.Reason)+")")
 		}
 		list(strings.ToLower(n.Kind().Name()), items...)
-	case *RedriveConsumer:
-		items := []any{}
-		if n.DeadLetters != nil {
-			dl := "(dead-letters " + dump(n.DeadLetters)
-			if n.Alias != nil {
-				dl += " as " + dump(n.Alias)
-			}
-			items = append(items, dl+")")
-		} else {
-			items = append(items, n.Consumer)
+	case *Redrive:
+		dl := "(dead-letters " + dump(n.DeadLetters)
+		if n.Alias != nil {
+			dl += " as " + dump(n.Alias)
 		}
+		items := []any{dl + ")"}
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
 		}
@@ -581,11 +576,7 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "(limit "+dump(n.Limit)+")")
 		}
 		items = appendTail(items, n.Returning)
-		if n.DeadLetters != nil {
-			list("redrive", items...)
-		} else {
-			list("redrive-consumer", items...)
-		}
+		list("redrive", items...)
 	case *SeekConsumer:
 		var to string
 		switch n.To {

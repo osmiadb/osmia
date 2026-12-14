@@ -462,8 +462,8 @@ func (p *parser) statement() Statement {
 		return p.settle(statements.Term)
 	case isWord(t, "EXTEND") && isWord(p.peekAt(1), "ON"):
 		return p.extendOn()
-	case isWord(t, "REDRIVE") && (isWord(p.peekAt(1), "CONSUMER") || isKeyword(p.peekAt(1), "FROM")):
-		return p.redriveConsumer()
+	case isWord(t, "REDRIVE"):
+		return p.redrive()
 	case isWord(t, "SEEK") && isWord(p.peekAt(1), "CONSUMER"):
 		return p.seekConsumer()
 	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "STREAM"):

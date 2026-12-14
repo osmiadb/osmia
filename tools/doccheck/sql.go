@@ -128,9 +128,6 @@ func leadingKind(code string) statements.Kind {
 	if words[0] == "WITH" || words[0] == "CROSS" {
 		return statements.Select
 	}
-	if len(words) >= 2 && words[0] == "REDRIVE" && words[1] == "FROM" {
-		return statements.RedriveConsumer
-	}
 	var best statements.Kind
 	bestLen := 0
 	for _, k := range statements.All() {

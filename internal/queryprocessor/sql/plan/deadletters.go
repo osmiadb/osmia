@@ -7,11 +7,78 @@ import (
 
 // dead_letters(<consumer|queue>) reads the DLQ of a Consumer or a Queue. A
 // read of every tenant, which a CROSS TENANT query makes, reads the DLQ of
-// each tenant. Its row of EXPLAIN names the Consumer or the Queue, with the
-// key DEAD_LETTERED_AT.
+// each tenant, unless a term compares the column of TENANT KEY with a value
+// that is fixed for the read: then it reads the DLQ of that tenant. Its row
+// of EXPLAIN names the Consumer or the Queue, with the key DEAD_LETTERED_AT.
+//
+// The terms of the outermost AND of WHERE narrow the read of the DLQ of a
+// tenant by one of its three indexes, in this order of preference: a term
+// _event_id = <value> reads the one event of the value by its event ID, a
+// term _ordering_key = <value> reads the events of the ordering key, and
+// the terms that compare _dead_lettered_at with a value narrow the read of
+// the DLQ, or of the events of the ordering key, to a range of times. Each
+// value is fixed for the read. The choice never inspects the events or the
+// values of the parameters, and the read records only the keys that it
+// read, so a change of an event outside them is no conflict.
 
 // The names of the columns of the events of a DLQ that narrow its read.
-const deadLetteredAtName = "_dead_lettered_at"
+var (
+	deadLetteredAtName = catalog.DeadLetterSystemColumns()[catalog.DeadLetteredAtColumn].Name
+	orderingKeyName    = catalog.EventSystemColumns()[catalog.OrderingKeyColumn].Name
+)
+
+// DeadLetterKeys are the values that narrow a read of a DLQ, each fixed for
+// the read.
+type DeadLetterKeys struct {
+	// EventID is the value of _event_id of a read by event ID, and
+	// OrderingKey the value of _ordering_key of a read by ordering key.
+	// At most one of them is set.
+	EventID, OrderingKey *bind.Expr
+	// Lower and Upper bound _dead_lettered_at, in a read that is not by
+	// event ID.
+	Lower, Upper []Bound
+	// Tenant is the value of the column of TENANT KEY that narrows a read of
+	// every tenant to the DLQ of one tenant, or nil.
+	Tenant *bind.Expr
+}
+
+// deadLetterKeys returns the values of the terms conds of WHERE that narrow
+// the read of the DLQ d, which reads its columns from the item of FROM at
+// place.
+func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLetterKeys {
+	var k DeadLetterKeys
+	if d.Every {
+		if slot := tenantSlot(d.Events, len(catalog.DeadLetterSystemColumns())); slot >= 0 {
+			k.Tenant = streamKey(conds, place, slot)
+		}
+	}
+	if k.EventID = streamKey(conds, place, catalog.EventIDColumn); k.EventID != nil {
+		return k
+	}
+	k.OrderingKey = streamKey(conds, place, catalog.OrderingKeyColumn)
+	k.Lower, k.Upper = streamBounds(conds, place, catalog.DeadLetteredAtColumn)
+	return k
+}
+
+// rangeColumns returns the columns that narrow the read of the DLQ whose
+// events are e, as EXPLAIN shows them.
+func (k DeadLetterKeys) rangeColumns(e *catalog.EventSchema) []string {
+	var out []string
+	if k.Tenant != nil {
+		pos, _ := e.ColumnIndex(e.TenantColumn)
+		out = append(out, e.Columns[pos].Name)
+	}
+	switch {
+	case k.EventID != nil:
+		return append(out, eventIDName)
+	case k.OrderingKey != nil:
+		out = append(out, orderingKeyName)
+	}
+	if len(k.Lower)+len(k.Upper) > 0 {
+		out = append(out, deadLetteredAtName)
+	}
+	return out
+}
 
 // DeadLetterScan gives the events of the DLQ of a Consumer or a Queue, each
 // with the columns of catalog.DeadLetterSystemColumns and then the columns
@@ -20,6 +87,8 @@ type DeadLetterScan struct {
 	Source bind.DeadLetters
 	// At is the offset of the item in the text of the statement.
 	At int
+	// Keys narrow the read.
+	Keys DeadLetterKeys
 }
 
 // Inputs returns no node.
@@ -31,8 +100,8 @@ func (s *DeadLetterScan) Width() int {
 }
 
 func init() {
-	registerSource(func(s *bind.DeadLetters, item bind.FromItem, _ Place, _ fromContext) Node {
-		return &DeadLetterScan{Source: *s, At: item.At}
+	registerSource(func(s *bind.DeadLetters, item bind.FromItem, at Place, ctx fromContext) Node {
+		return &DeadLetterScan{Source: *s, At: item.At, Keys: deadLetterKeys(*s, terms(ctx.where), at)}
 	})
 }
 
@@ -41,6 +110,7 @@ func init() {
 func (s *DeadLetterScan) ReadName() catalog.ReadName {
 	n := deadLetterReadName(s.Source)
 	n.Path = s.Source.As
+	n.RangeColumns = s.Keys.rangeColumns(s.Source.Events)
 	return n
 }
 
@@ -109,20 +179,20 @@ func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 }
 
 // DeadLetterMatch is the read of a REDRIVE or a DELETE FROM dead_letters():
-// the keys of the DLQ of the Consumer of one tenant, in the order of
-// dead_lettered_at and then of event_id, which the terms of WHERE that
-// compare dead_lettered_at with a value fixed for the statement narrow.
-// EXPLAIN shows its row as for a read of dead_letters(), without a path.
+// the events of the DLQ of the Consumer or the Queue of one tenant, in the
+// order of dead_lettered_at and then of event_id, which the terms of WHERE
+// narrow as they narrow a read of dead_letters(). EXPLAIN shows its row as
+// for a read of dead_letters(), without a path.
 type DeadLetterMatch struct {
 	bind.DeadLetterMatch
-	// Lower and Upper bound dead_lettered_at.
-	Lower, Upper []Bound
+	Keys DeadLetterKeys
 }
 
-// RedriveConsumer is the plan of a REDRIVE CONSUMER.
-type RedriveConsumer struct {
+// Redrive is the plan of a REDRIVE FROM dead_letters().
+type Redrive struct {
 	Subplans
 	DeadLetterMatch
+	bind.Returning
 }
 
 // DeleteDeadLetters is the plan of a DELETE FROM dead_letters().
@@ -132,23 +202,30 @@ type DeleteDeadLetters struct {
 	bind.Returning
 }
 
-func (*RedriveConsumer) planned()   {}
+// InsertDeadLetters is the plan of an INSERT INTO dead_letters(). Source
+// gives the rows of a statement with a query, and is nil for a statement
+// with VALUES.
+type InsertDeadLetters struct {
+	Subplans
+	bind.InsertDeadLetters
+	Source Node
+}
+
+func (*Redrive) planned()           {}
 func (*DeleteDeadLetters) planned() {}
+func (*InsertDeadLetters) planned() {}
 
 // ReadName returns the name of the read of m, as EXPLAIN shows it. The match
 // is the source of its reads.
 func (m *DeadLetterMatch) ReadName() catalog.ReadName {
 	n := deadLetterReadName(m.Source)
-	if len(m.Lower)+len(m.Upper) > 0 {
-		n.RangeColumns = []string{deadLetteredAtName}
-	}
+	n.RangeColumns = m.Keys.rangeColumns(m.Source.Events)
 	return n
 }
 
 // deadLetterMatch returns the read of the bound match m.
 func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {
-	lower, upper := streamBounds(terms(m.Where), Place{}, catalog.DeadLetteredAtColumn)
-	return DeadLetterMatch{DeadLetterMatch: m, Lower: lower, Upper: upper}
+	return DeadLetterMatch{DeadLetterMatch: m, Keys: deadLetterKeys(m.Source, terms(m.Where), Place{})}
 }
 
 // tenantSlot returns the slot of the column of TENANT KEY of the events e

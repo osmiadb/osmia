@@ -215,7 +215,7 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = $p1"), invalid},
 				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.nothing"}}},
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = $p1", stringValue("1")), failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "40"}}},
-				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.c"}}},
+				{sqlStep("EXPLAIN REDRIVE FROM dead_letters(c)"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.c"}}},
 			} {
 				cl.fails(t, q.want, q.step)
 			}

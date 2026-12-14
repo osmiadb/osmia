@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -134,26 +135,26 @@ func settleReceipt(tx Txn, s settlement) error {
 }
 
 // takeDeadLetters runs the match m of a REDRIVE, when redrive is true, or of
-// a DELETE FROM dead_letters(): it reads the DLQ of the Consumer for the
-// tenant of the transaction in the order of dead_lettered_at and then of
-// event_id, from the bounds of dead_lettered_at, and takes each event for
-// which WHERE holds, until LIMIT events. It skips an event that an earlier
-// statement of the transaction took, and reads nothing when an earlier
-// TRUNCATE STREAM or PURGE TENANT deletes the DLQ, or LIMIT is 0. It returns
-// the number of the events, and their rows when keep is true, which count in
-// the working memory of the statement. It reads the bytes of an event only
-// for WHERE and for the rows.
+// a DELETE FROM dead_letters(): it reads the DLQ of the Consumer or the
+// Queue for the tenant of the transaction in the order of dead_lettered_at
+// and then of event_id, in the range that its keys give, and takes each
+// event for which WHERE holds, until LIMIT events. It skips an event that an
+// earlier statement of the transaction took, and reads nothing when an
+// earlier TRUNCATE STREAM or PURGE TENANT deletes the DLQ, or LIMIT is 0. It
+// returns the number of the events, and their rows when keep is true, which
+// count in the working memory of the statement. It reads the bytes of an
+// event only for WHERE and for the rows.
 func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []access.Row, error) {
 	src := m.Source
 	limit, err := count(m.Limit, env)
 	if err != nil {
 		return 0, nil, err
 	}
-	take, err := r.tx.TakeDeadLetters(src.Stream, src.ID, src.Name, redrive)
+	take, err := r.tx.TakeDeadLetters(deadLetterOwner(src), redrive)
 	if err != nil {
 		return 0, nil, err
 	}
-	rng, ok := deadLetterRange(m, env)
+	rng, ok := deadLetterRange(m.Keys, nil, env)
 	if limit == 0 || take.Gone() || !ok {
 		return 0, nil, nil
 	}
@@ -192,12 +193,41 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 	return n, rows, err
 }
 
-// deadLetterRange returns the range of dead_lettered_at that the bounds of
-// the match m give in the environment env. ok is false when no event can be
-// in the range.
-func deadLetterRange(m *plan.DeadLetterMatch, env *bind.Env) (rng access.DeadLetterRange, ok bool) {
-	for _, b := range m.Lower {
-		v, ok, empty := streamBound(b, true, true, nil, env)
+// deadLetterOwner returns the Consumer or the Queue of the DLQ d, as the
+// transaction names it.
+func deadLetterOwner(d bind.DeadLetters) txn.DeadLetterOwner {
+	objectType := catalog.ObjectConsumer
+	if d.Kind == catalog.KindQueue {
+		objectType = catalog.ObjectQueue
+	}
+	return txn.DeadLetterOwner{ID: d.ID, Stream: d.Stream, ObjectType: objectType, Name: d.Name}
+}
+
+// deadLetterRange returns the range of the DLQ of a tenant that the keys k
+// give for the row left, in the environment env. ok is false when no event
+// can be in the range: a key or a bound is NULL. A key whose evaluation
+// fails, or whose value has another type than its column, narrows nothing,
+// as a bound does: the statement then evaluates its term on each event.
+func deadLetterRange(k plan.DeadLetterKeys, left []types.Value, env *bind.Env) (rng access.DeadLetterRange, ok bool) {
+	key, kind := k.EventID, types.UUID
+	if key == nil {
+		key, kind = k.OrderingKey, types.String
+	}
+	if key != nil {
+		v, err := key.Eval(left, env)
+		switch {
+		case err != nil || !v.IsNull() && v.Kind() != kind:
+		case v.IsNull():
+			return rng, false
+		case kind == types.UUID:
+			rng.Index, rng.EventID = access.DeadLettersByEventID, v.AsUUID()
+			return rng, true
+		default:
+			rng.Index, rng.OrderingKey = access.DeadLettersByOrderingKey, v.AsString()
+		}
+	}
+	for _, b := range k.Lower {
+		v, ok, empty := streamBound(b, true, true, left, env)
 		switch {
 		case empty:
 			return rng, false
@@ -205,8 +235,8 @@ func deadLetterRange(m *plan.DeadLetterMatch, env *bind.Env) (rng access.DeadLet
 			rng.HasLower, rng.Lower = true, v.time
 		}
 	}
-	for _, b := range m.Upper {
-		v, ok, empty := streamBound(b, true, false, nil, env)
+	for _, b := range k.Upper {
+		v, ok, empty := streamBound(b, true, false, left, env)
 		switch {
 		case empty:
 			return rng, false

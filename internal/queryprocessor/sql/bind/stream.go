@@ -757,16 +757,24 @@ func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 // or the Queue s. items is nil when the statement has no RETURNING. The
 // items read the system columns of the event, _receipt, and the columns of
 // the event, by the rules of the items of a SELECT. It returns, for each
-// item, whether it reads a column whose value the commit gives. The
-// statement evaluates such an item at the commit, when no statement runs,
-// so it must not run a subquery, follow a path, or call a volatile
-// function: such an item fails with INVALID_REQUEST.
+// item, whether it reads a column whose value the commit gives, as
+// committedReturning says.
 func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
 	if items == nil {
 		return Returning{}, nil, nil
 	}
+	return b.committedReturning(items, eventRelation(s, emitReturningColumns(), true, nil), committedColumns)
+}
+
+// committedReturning binds the items of RETURNING of a statement that adds
+// events, which read the relation r of an event, and returns, for each
+// item, whether it reads one of the columns committed, whose values the
+// commit gives. The statement evaluates such an item at the commit, when no
+// statement runs, so it must not run a subquery, follow a path, or call a
+// volatile function: such an item fails with INVALID_REQUEST.
+func (b *binder) committedReturning(items []*syntax.SelectItem, r *relation, committed []int) (Returning, []bool, error) {
 	sc := newScope(nil)
-	sc.put(eventRelation(s, emitReturningColumns(), true, nil))
+	sc.put(r)
 	prevReturning := b.returning
 	b.returning = true
 	defer func() { b.returning = prevReturning }()
@@ -781,13 +789,13 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 		}
 		for _, x := range xs {
 			d := false
-			for _, slot := range committedColumns {
+			for _, slot := range committed {
 				if item.Star && x.Slot == slot || !item.Star && sc.level.reads[slot] {
 					d = true
 				}
 			}
 			if d && (x.Volatile || len(b.subqueries) > subqueries || len(b.paths) > paths) {
-				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the item of RETURNING at the offset %d reads _seq, _emitted_at, _visible_at, or _caused_by, whose values the commit gives, with a subquery, a path, or a volatile function; compute it from the values that the statement returns", item.At))
+				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the item of RETURNING at the offset %d reads a column whose value the commit gives, such as _seq, with a subquery, a path, or a volatile function; compute it from the values that the statement returns", item.At))
 			}
 			deferred = append(deferred, d)
 		}

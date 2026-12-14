@@ -953,7 +953,7 @@ func redriveRules(t *testing.T, redrive Op) *consumerHistory {
 }
 
 func TestTheChecksOfTheConsumersTakeARedriveAndTheDeliveryAfterIt(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test WHERE type = 't' LIMIT 1", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test) WHERE type = 't' LIMIT 1", 1))
 	dead := h.now
 	h.now++
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
@@ -966,14 +966,14 @@ func TestTheChecksOfTheConsumersTakeARedriveAndTheDeliveryAfterIt(t *testing.T) 
 }
 
 func TestTheChecksOfTheConsumersReportARedriveThatKeepsTheRedriveCount(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 0))
 	expectOnly(t, h.violations(), "EV-1", "of a REDRIVE moves the event e2.0 back from the DLQ of the Consumer c_test with the redrive_count 0")
 }
 
 func TestTheChecksOfTheConsumersReportADeliveryThatLosesTheRedriveCount(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
 	h.entry(-1, h.delRedriven("a", 2, h.now, 1), h.inflightWith("a", 2, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 21, DeliverCount: 1, FromRedrive: true}))
@@ -988,7 +988,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatLeavesTheDLQWithNoRedrive(t *te
 }
 
 func TestTheChecksOfTheConsumersReportARedriveWithAnotherCount(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 2))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 2))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
 	expectOnly(t, h.violations(), "TX-3", "takes 1 events from the DLQ, and the statement returned the count 2")
@@ -1006,7 +1006,7 @@ func keyRedriveRules(t *testing.T, count uint64) *consumerHistory {
 	t.Helper()
 	redrive := func(id int, count uint64) Op {
 		return Op{
-			ID: id, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Key: "k", Steps: []Step{{SQL: "REDRIVE CONSUMER c_test"}, markerStepIn("a", 1)}},
+			ID: id, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Key: "k", Steps: []Step{{SQL: "REDRIVE FROM dead_letters(c_test)"}, markerStepIn("a", 1)}},
 			Outcome: OK, Invoked: 2 * id, Ended: 2*id + 1, Response: &Response{Results: []StepResult{{Count: count}, {Count: 1}}},
 		}
 	}
@@ -1046,7 +1046,7 @@ func TestTheChecksOfTheConsumersReportACountOfTheSendThatMadeTheCommit(t *testin
 
 // A REDRIVE with LIMIT 1 moves the oldest event of the DLQ that it selects.
 func TestTheChecksOfTheConsumersReportARedriveThatSkipsTheOldestEvent(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test WHERE type = 't' LIMIT 1", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test) WHERE type = 't' LIMIT 1", 1))
 	h.now++
 	h.entry(-1, h.dlq("a", 3, 100, keyspace.DeadLetterTerm))
 	newer := h.now
@@ -1058,7 +1058,7 @@ func TestTheChecksOfTheConsumersReportARedriveThatSkipsTheOldestEvent(t *testing
 // A REDRIVE puts its events after each event that waits: an event that
 // waits before them breaks the order of the queue.
 func TestTheChecksOfTheConsumersReportARedriveBeforeAWaitingEvent(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	h.entry(-1, h.pending("a", 5, ""))
 	dead := h.now - 0
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, 0, 1, 1))
@@ -1069,7 +1069,7 @@ func TestTheChecksOfTheConsumersReportARedriveBeforeAWaitingEvent(t *testing.T) 
 // REDRIVE gave it, not by its visible_at: an event that became visible
 // after it, but waited before the REDRIVE, goes first.
 func TestTheChecksOfTheConsumersReportARedrivenEventDeliveredBeforeAnOlderPlace(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	h.entry(-1, h.pending("a", 5, ""))
 	dead := h.now
 	h.entry(0, h.delDLQ("a", 2, dead), h.redriven("a", 2, h.now, 1, 1))
@@ -1114,7 +1114,7 @@ func TestTheChecksOfTheConsumersTakeAnEventThatASeekGivesAfterADeleteFromTheDLQ(
 func redriveSeekRules(t *testing.T, count uint64) *consumerHistory {
 	t.Helper()
 	ops := []Op{
-		dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1),
+		dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1),
 		dlqOp(1, "a", "SEEK CONSUMER c_test TO SEQ 2", 0),
 	}
 	h := redriveRules(t, ops[0])
@@ -1332,7 +1332,7 @@ func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
 // A REDRIVE that moves events while the Consumer has an event in delivery
 // counts the scene.
 func TestTheScenesOfTheConsumersCountARedriveWhileDelivering(t *testing.T) {
-	h := redriveRules(t, dlqOp(0, "a", "REDRIVE CONSUMER c_test", 1))
+	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 1))
 	h.entry(-1, h.pending("b", 5, ""))
 	h.entry(-1, h.delPending("b", 5), h.inflight("b", 5, "", 1, 51, h.now+1e6, false))
 	dead := h.now
@@ -1349,7 +1349,7 @@ func TestTheScenesOfTheConsumersCountARedriveWhileDelivering(t *testing.T) {
 // TX_TOO_LARGE counts the scene once the REDRIVEs with a LIMIT after it
 // moved events, and then none.
 func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing.T) {
-	probe := dlqOp(0, "a", "REDRIVE CONSUMER c_test", 0)
+	probe := dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test)", 0)
 	probe.Request.RedriveProbe, probe.Outcome, probe.Reason, probe.ErrorLimit, probe.Response = true, Fail, "TX_TOO_LARGE", "writes", nil
 	for _, tc := range []struct {
 		counts []uint64
@@ -1361,7 +1361,7 @@ func TestTheScenesOfTheConsumersCountTheRedrivesWithALimitAfterAProbe(t *testing
 	} {
 		ops := []Op{probe}
 		for k, n := range tc.counts {
-			ops = append(ops, dlqOp(k+1, "a", "REDRIVE CONSUMER c_test LIMIT 2", n))
+			ops = append(ops, dlqOp(k+1, "a", "REDRIVE FROM dead_letters(c_test) LIMIT 2", n))
 		}
 		h := newConsumerHistory(t, ops...)
 		if got := h.c.redriveDrains(); got != tc.want {

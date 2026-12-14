@@ -135,11 +135,11 @@ func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string,
 }
 
 // DeadLetterMatch is what a REDRIVE and a DELETE FROM dead_letters() take
-// from the DLQ of a Consumer: the events of the tenant of the transaction,
-// or the events with no tenant, for which Where holds, in the order of
-// dead_lettered_at and then of event_id, and at most Limit of them. Where
-// reads the columns of catalog.DeadLetterSystemColumns and then the columns
-// of the events.
+// from the DLQ of a Consumer or a Queue: the events of the tenant of the
+// transaction, or the events with no tenant, for which Where holds, in the
+// order of dead_lettered_at and then of event_id, and at most Limit of them.
+// Where reads the columns of catalog.DeadLetterSystemColumns and then the
+// columns of the events.
 type DeadLetterMatch struct {
 	Source DeadLetters
 	// Where is the condition of WHERE, and Limit the expression of LIMIT,
@@ -148,11 +148,14 @@ type DeadLetterMatch struct {
 	Limit *Expr
 }
 
-// RedriveConsumer is a REDRIVE CONSUMER, which moves the events that it
+// Redrive is a REDRIVE FROM dead_letters(), which moves the events that it
 // matches back to the events that wait for a delivery at the commit.
-type RedriveConsumer struct {
+// Returning reads the columns of each event as the DLQ has it, before the
+// move.
+type Redrive struct {
 	Nested
 	DeadLetterMatch
+	Returning
 }
 
 // DeleteDeadLetters is a DELETE FROM dead_letters(), which deletes the
@@ -164,39 +167,27 @@ type DeleteDeadLetters struct {
 	Returning
 }
 
-func (*RedriveConsumer) bound()   {}
+func (*Redrive) bound()           {}
 func (*DeleteDeadLetters) bound() {}
 
-// bindRedrive binds REDRIVE CONSUMER <consumer> [WHERE <condition>] [LIMIT
-// <n>].
-func (b *binder) bindRedrive(s *syntax.RedriveConsumer) (Statement, error) {
-	if s.DeadLetters != nil {
-		return nil, notBuilt("this server does not build REDRIVE FROM dead_letters()")
-	}
-	m, _, err := b.deadLetterMatch(s.Consumer, s.Consumer.Pos(), s.Where, s.Limit)
+// bindRedrive binds REDRIVE FROM dead_letters(<consumer|queue>) [AS
+// <alias>] [WHERE <condition>] [LIMIT <n>] [RETURNING <item>, ...].
+func (b *binder) bindRedrive(s *syntax.Redrive) (Statement, error) {
+	m, sc, err := b.deadLetterMatch(s.DeadLetters, s.Alias, s.Where, s.Limit)
 	if err != nil {
 		return nil, err
 	}
-	return &RedriveConsumer{DeadLetterMatch: m}, nil
+	ret, err := b.returningIn(s.Returning, sc)
+	if err != nil {
+		return nil, err
+	}
+	return &Redrive{DeadLetterMatch: m, Returning: ret}, nil
 }
 
-// bindDeleteDeadLetters binds DELETE FROM dead_letters(<consumer>) [WHERE
-// <condition>] [LIMIT <n>] [RETURNING <item>, ...]. The argument is the name
-// of a Consumer, as in the dead_letters() of FROM: an expression fails with
-// TYPE_MISMATCH.
+// bindDeleteDeadLetters binds DELETE FROM dead_letters(<consumer|queue>)
+// [AS <alias>] [WHERE <condition>] [LIMIT <n>] [RETURNING <item>, ...].
 func (b *binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
-	if s.Alias != nil {
-		return nil, notBuilt("this server does not build AS aliases on DELETE FROM dead_letters()")
-	}
-	ref, ok := s.DeadLetters.(*syntax.ColumnRef)
-	if !ok || len(ref.Parts) > 2 {
-		return nil, mismatch(s.DeadLetters.Pos(), "DELETE FROM dead_letters() takes the name of a consumer, not an expression")
-	}
-	name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
-	if len(ref.Parts) == 2 {
-		name.Schema = ref.Parts[0]
-	}
-	m, sc, err := b.deadLetterMatch(name, s.DeadLetters.Pos(), s.Where, s.Limit)
+	m, sc, err := b.deadLetterMatch(s.DeadLetters, s.Alias, s.Where, s.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -207,20 +198,39 @@ func (b *binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
 	return &DeleteDeadLetters{DeadLetterMatch: m, Returning: ret}, nil
 }
 
-// deadLetterMatch binds the DLQ of the Consumer name, written at the offset
-// pos, with the WHERE where and the LIMIT limit of a statement that writes
-// it, and returns the scope of its events. A name of another object, also
-// of a Queue, fails with OBJECT_NOT_FOUND.
-func (b *binder) deadLetterMatch(name *syntax.ObjectName, pos int, where, limit syntax.Expr) (DeadLetterMatch, *scope, error) {
-	src, err := b.deadLetters(name, pos)
+// deadLetterName returns the name of the Consumer or the Queue that the
+// argument arg of dead_letters() of a statement that writes a DLQ names,
+// with or without its namespace, as in the dead_letters() of FROM: an
+// expression fails with TYPE_MISMATCH.
+func deadLetterName(arg syntax.Expr) (*syntax.ObjectName, error) {
+	ref, ok := arg.(*syntax.ColumnRef)
+	if !ok || len(ref.Parts) > 2 {
+		return nil, mismatch(arg.Pos(), "dead_letters() takes the name of a consumer or a queue, not an expression")
+	}
+	name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
+	if len(ref.Parts) == 2 {
+		name.Schema = ref.Parts[0]
+	}
+	return name, nil
+}
+
+// deadLetterMatch binds the DLQ of the Consumer or the Queue that the
+// argument arg of dead_letters() names, with the alias alias, the WHERE
+// where, and the LIMIT limit of a statement that takes events from it, and
+// returns the scope of its events. The name of another object fails with
+// OBJECT_NOT_FOUND. alias, or else the name of the Consumer or the Queue,
+// qualifies the columns of the events and starts their paths.
+func (b *binder) deadLetterMatch(arg syntax.Expr, alias *syntax.Ident, where, limit syntax.Expr) (DeadLetterMatch, *scope, error) {
+	name, err := deadLetterName(arg)
 	if err != nil {
 		return DeadLetterMatch{}, nil, err
 	}
-	if src.Kind != catalog.KindConsumer {
-		return DeadLetterMatch{}, nil, at(notFound(catalog.ObjectConsumer, src.Name), pos)
+	src, err := b.deadLetters(name, arg.Pos())
+	if err != nil {
+		return DeadLetterMatch{}, nil, err
 	}
 	sc := newScope(nil)
-	if err := sc.add(deadLetterRelation(src, pos, nil), pos); err != nil {
+	if err := sc.add(deadLetterRelation(src, arg.Pos(), alias), arg.Pos()); err != nil {
 		return DeadLetterMatch{}, nil, err
 	}
 	m := DeadLetterMatch{Source: *src}
@@ -233,6 +243,165 @@ func (b *binder) deadLetterMatch(name *syntax.ObjectName, pos int, where, limit 
 		return DeadLetterMatch{}, nil, err
 	}
 	return m, sc, nil
+}
+
+// InsertDeadLetters is an INSERT INTO dead_letters(), which puts one event
+// in the DLQ of the Consumer or the Queue Target for each row of Rows or of
+// Query, at the commit. The row of an event has the values of Targets
+// before the tenant column that the statement fills, as the row of an
+// INSERT does.
+type InsertDeadLetters struct {
+	Nested
+	Target DeadLetters
+	// Table is the row that the statement writes as a table without a
+	// primary key: the columns of the events, with their DEFAULTs, generated
+	// columns, and CHECK constraints, as EventTable gives them, and then
+	// the system columns of DeadLetterWritable, which have no DEFAULT.
+	Table Table
+	// Targets holds the position in the columns of Table of each column that
+	// the statement writes, with the tenant column at the end when Tenant
+	// is set.
+	Targets []int
+	// Tenant is the value of the tenant column, which the statement fills
+	// with the tenant ID of the transaction, or nil.
+	Tenant *Expr
+	// Defaults holds the DEFAULT of each column of the events that the
+	// statement does not write, and Generated the expression of each
+	// generated column.
+	Defaults, Generated []ColumnExpr
+	// Rows holds the rows of VALUES, each with one expression for each
+	// target before the tenant column. Rows is nil when Query is set.
+	Rows [][]*Expr
+	// Query gives the rows of INSERT ... SELECT, or is nil.
+	Query *Query
+	// RowIndexed says that an error of an event names its row by rowIndex:
+	// a statement with two or more rows of VALUES, or whose Query gives one
+	// row for each element of the array of a standalone FROM
+	// unnest(<parameter>), in the order of the array.
+	RowIndexed bool
+	// Returning holds the items of RETURNING, which read the row of the
+	// event in the DLQ: the columns of catalog.DeadLetterSystemColumns and
+	// then the columns of the events.
+	Returning
+	// Deferred says, for each item of Returning, that the item reads
+	// _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by,
+	// whose values the commit gives: the statement evaluates it when the
+	// transaction commits.
+	Deferred []bool
+}
+
+func (*InsertDeadLetters) bound() {}
+
+// DeadLetterWritable holds the system columns that an INSERT INTO
+// dead_letters() writes, as their positions in
+// catalog.DeadLetterSystemColumns: the columns of InsertDeadLetters.Table
+// after the columns of the events are these, in this order.
+var DeadLetterWritable = []int{
+	catalog.OrderingKeyColumn, catalog.NameColumn, catalog.HeadersColumn,
+	catalog.DeadLetterReasonColumn, catalog.LastErrorColumn,
+	catalog.DeliverCountColumn, catalog.RedriveCountColumn, catalog.DeferCountColumn,
+}
+
+// deadLetterCommitted holds the columns of a DLQ whose values the commit of
+// an INSERT INTO dead_letters() gives, as their positions in
+// catalog.DeadLetterSystemColumns.
+var deadLetterCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog.VisibleAtColumn, catalog.DeadLetteredAtColumn, catalog.CausedByColumn}
+
+// bindInsertDeadLetters binds INSERT INTO dead_letters(<consumer|queue>)
+// (<column>, ...) { VALUES (...), ... | <query> } [RETURNING <item>, ...].
+// The target is a Consumer or a Queue, and the request is in the partition
+// of its events, as for a read of its DLQ. The statement writes the columns
+// of the events by the rules of an INSERT: a column that it does not name
+// gets its DEFAULT, or NULL, and the tenant column the tenant ID of the
+// transaction; it names no generated column. It also writes the system
+// columns of DeadLetterWritable, whose values the statement checks when it
+// runs. Another system column of the DLQ fails with INVALID_REQUEST. ON
+// CONFLICT fails with INVALID_REQUEST, and ON ROW ERROR SKIP with
+// UNIMPLEMENTED.
+func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
+	switch {
+	case s.OnConflict != nil:
+		return nil, dberr.New(reasons.InvalidRequest, "INSERT INTO dead_letters() takes no ON CONFLICT; the DLQ gives each event a new event ID")
+	case b.job:
+		return nil, dberr.New(reasons.InvalidRequest, "START JOB takes no INSERT INTO dead_letters(); send the statement with ExecuteTx or Transaction")
+	case s.OnRowErrorSkip:
+		return nil, notBuilt("this server does not build ON ROW ERROR SKIP")
+	}
+	name, err := deadLetterName(s.DeadLetters)
+	if err != nil {
+		return nil, err
+	}
+	src, err := b.deadLetters(name, s.DeadLetters.Pos())
+	if err != nil {
+		return nil, err
+	}
+	t := deadLetterTable(src)
+	if t.Checks, err = b.rowChecks(t); err != nil {
+		return nil, err
+	}
+	for _, c := range s.Columns {
+		if err := checkDeadLetterColumn(c.Name); err != nil {
+			return nil, err
+		}
+	}
+	targets, err := insertColumns(s.Columns, t)
+	if err != nil {
+		return nil, err
+	}
+	out := &InsertDeadLetters{Target: *src, Table: t}
+	if s.Query != nil {
+		if out.Query, out.RowIndexed, _, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
+			return nil, err
+		}
+	} else {
+		if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
+			return nil, err
+		}
+		out.RowIndexed = len(s.Values) > 1
+	}
+	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
+		return nil, err
+	}
+	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
+		return nil, err
+	}
+	if out.Generated, err = b.generatedColumns(t); err != nil {
+		return nil, err
+	}
+	if s.Returning != nil {
+		r := deadLetterRelation(src, s.DeadLetters.Pos(), nil)
+		if out.Returning, out.Deferred, err = b.committedReturning(s.Returning, r, deadLetterCommitted); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// deadLetterTable returns the row that an INSERT INTO dead_letters() writes
+// in the DLQ d, as InsertDeadLetters.Table says. The system columns take
+// the IDs after the columns of the events.
+func deadLetterTable(d *DeadLetters) Table {
+	def := EventTable(d.Stream, *d.Events)
+	system := catalog.DeadLetterSystemColumns()
+	for _, slot := range DeadLetterWritable {
+		def.MaxColumnID++
+		def.Columns = append(def.Columns, catalog.Column{ID: def.MaxColumnID, Name: system[slot].Name, Type: system[slot].Type})
+	}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: d.Name, Tenant: d.Tenant}, Schema: d.Schema, Object: d.Object, As: d.Object}
+}
+
+// checkDeadLetterColumn fails with INVALID_REQUEST when an INSERT INTO
+// dead_letters() names the column name, a system column of a DLQ that it
+// does not write: the commit gives the value, or it is the place of the
+// event in the DLQ.
+func checkDeadLetterColumn(name string) error {
+	for slot, c := range catalog.DeadLetterSystemColumns() {
+		if c.Name == name && !slices.Contains(DeadLetterWritable, slot) {
+			//msgcheck:allow the name of a system column is allowed in an error
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("INSERT INTO dead_letters() writes the column %s, which the DB gives the event; leave it out of the list of the columns", name))
+		}
+	}
+	return nil
 }
 
 // SeekConsumer is a SEEK CONSUMER, which moves the place from which the

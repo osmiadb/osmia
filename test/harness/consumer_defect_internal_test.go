@@ -462,7 +462,7 @@ func TestRunFaultsReportsARedriveThatKeepsTheRedriveCount(t *testing.T) {
 		if err := d.settle(ctx, SettleTerm, got...); err != nil {
 			return err
 		}
-		return d.send(ctx, txOp{method: MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []Step{{SQL: "REDRIVE CONSUMER " + cwFanName}})})
+		return d.send(ctx, txOp{method: MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + cwFanName + ")"}})})
 	}))
 }
 

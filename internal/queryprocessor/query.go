@@ -774,9 +774,15 @@ func (q *queryRead) Settle(commitrequest.ConsumerSettle) error {
 }
 
 // TakeDeadLetters takes no event of a DLQ, because a query writes nothing.
-func (q *queryRead) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+func (q *queryRead) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
 	q.wroteOnce()
 	return nil, q.wrote()
+}
+
+// InsertDeadLetter puts no event in a DLQ, because a query writes nothing.
+func (q *queryRead) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
+	q.wroteOnce()
+	return 0, q.wrote()
 }
 
 // Seek moves no Consumer, because a query writes nothing.

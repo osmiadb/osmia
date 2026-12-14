@@ -459,7 +459,8 @@ func dlqMatch(name string, cols ...string) *osmiav1.Row {
 }
 
 // EXPLAIN shows a row for a read of dead_letters(), also in a subquery: a
-// read of the Consumer with the key DEAD_LETTERED_AT.
+// read of the Consumer with the key DEAD_LETTERED_AT, and the columns that
+// narrow the read.
 func TestExplainShowsTheReadOfDeadLetters(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
@@ -474,10 +475,12 @@ func TestExplainShowsTheReadOfDeadLetters(t *testing.T) {
 			{"", "EXPLAIN SELECT * FROM dead_letters(w) WHERE type IS NULL", []*osmiav1.Row{dlqRead("w", "w")}},
 			{"", "EXPLAIN SELECT type FROM ev WHERE _seq IN (SELECT _seq FROM dead_letters(w) AS d)", []*osmiav1.Row{streamRead("ev", "ev"), dlqRead("d", "w")}},
 			{"acme", "EXPLAIN SELECT * FROM dead_letters(tw) WHERE type IS NULL", []*osmiav1.Row{dlqRead("tw", "tw")}},
+			{"acme", "EXPLAIN SELECT * FROM dead_letters(tw) AS d WHERE d._ordering_key = 'k' AND d._dead_lettered_at < NOW()", []*osmiav1.Row{dlqRead("d", "tw", "_ordering_key", "_dead_lettered_at")}},
 		} {
 			cl.checkTx(t, q.tenant, q.sql, explainColumns, q.want, true)
 			cl.checkQueryIn(t, q.tenant, q.sql, explainColumns, q.want, true)
 		}
+		cl.checkQueryIn(t, "", "EXPLAIN CROSS TENANT SELECT * FROM dead_letters(tw) WHERE ws = 'acme' AND _ordering_key = 'k'", explainColumns, []*osmiav1.Row{dlqRead("tw", "tw", "ws", "_ordering_key")}, true)
 	}))
 }
 
@@ -586,5 +589,250 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 		if got, _ := a.call(t, "RollbackTx", rollbackMessage); got.code != 0 {
 			t.Errorf("RollbackTx = %v, want the end of the stream", got)
 		}
+	}))
+}
+
+// failsWithMeta fails the test unless got failed with the code and the reason
+// of want, and with each metadata field of want among its metadata.
+func failsWithMeta(t *testing.T, what string, got outcome, want failure) {
+	t.Helper()
+	ok := got.code == want.code && got.reason == want.reason
+	for k, v := range want.metadata {
+		ok = ok && got.metadata[k] == v
+	}
+	if !ok {
+		t.Errorf("%s = %v, want the code %s, the reason %s, and the metadata %v", what, got, want.code, want.reason, want.metadata)
+	}
+}
+
+// insertedFacts are the columns of an event that INSERT INTO dead_letters()
+// wrote that do not differ from run to run.
+const insertedFacts = "type, payload, _ordering_key, _name, _headers, _dead_letter_reason, _last_error, _deliver_count, _redrive_count, _defer_count, _dead_lettered_at = _emitted_at AND _visible_at = _emitted_at AS at_commit"
+
+// insertedFactsOf are the columns of a query of insertedFacts.
+var insertedFactsOf = []*osmiav1.Column{
+	streamColumns[8], streamColumns[9], streamColumns[4], streamColumns[5], streamColumns[6],
+	deadLetterColumns[9], deadLetterColumns[13], deadLetterColumns[10], deadLetterColumns[12], deadLetterColumns[11],
+	{Name: "at_commit", Type: "BOOL"},
+}
+
+// insertedFact returns a row of insertedFacts. An empty string is NULL.
+func insertedFact(typ string, payload byte, orderingKey, name string, headers *osmiav1.Value, reason, lastError string, deliver, redrive, deferred uint64) *osmiav1.Row {
+	orNull := func(s string) *osmiav1.Value {
+		if s == "" {
+			return nullValue()
+		}
+		return stringValue(s)
+	}
+	return values(stringValue(typ), bytesValue(payload), orNull(orderingKey), orNull(name), headers, stringValue(reason), orNull(lastError),
+		uint64Value(deliver), uint64Value(redrive), uint64Value(deferred), boolValue(true))
+}
+
+// INSERT INTO dead_letters() puts its events in the DLQ of its Consumer or
+// Queue alone, with VALUES and with SELECT ... FROM unnest($p) AS u(...),
+// whose columns take the types of the columns that the statement writes.
+// The events get the system columns that the statement writes, and the
+// defaults for the others; the column of TENANT KEY gets the tenant of the
+// transaction. No Consumer delivers them, the other Consumer of the Stream
+// does not have them in its DLQ, and the Stream does not hold them (EV-3).
+// A REDRIVE gives an event to its Consumer, as an event of the DLQ.
+func TestInsertIntoDeadLettersPutsTheEventsInTheDLQOfItsTargetAlone(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
+		cl, g, _ := dlqServer(t, c)
+		cl.execDDL(t,
+			sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
+			sqlStep("CREATE CONSUMER a ON jobs"), sqlStep("CREATE CONSUMER b ON jobs"),
+			sqlStep("CREATE QUEUE q "+tenantEvents),
+		)
+		rows := arrayValue(
+			structValue(stringValue("u1"), bytesValue(3), stringValue("n1"), uint64Value(2), uint64Value(4), stringValue("MAX_DEFER")),
+			structValue(stringValue("u2"), bytesValue(4), nullValue(), uint64Value(0), uint64Value(0), stringValue("TERM")),
+		)
+		counted(t, "the insertions", cl.emitIn(t, "acme",
+			sqlStep("INSERT INTO dead_letters(a) (type, payload, _dead_letter_reason, _last_error, _deliver_count, _ordering_key, _headers) VALUES ('v1', X'01', 'MAX_DELIVER', 'gateway 502', 20, 'k1', MAP['h' => 'v']), ('v2', X'02', 'TERM', NULL, 1, NULL, MAP[])"),
+			sqlStep("INSERT INTO dead_letters(a) (type, payload, _name, _redrive_count, _defer_count, _dead_letter_reason) SELECT u.t, u.p, u.n, u.r, u.d, u.reason FROM unnest($p1) AS u(t, p, n, r, d, reason)", rows),
+			sqlStep("INSERT INTO dead_letters(public.a) (type, payload) VALUES ('d1', X'05')"),
+			sqlStep("INSERT INTO dead_letters(q) (payload, type) VALUES (X'06', 'q1')"),
+		), 2, 2, 1, 1)
+		noHeaders := mapValue()
+		cl.checkQueryIn(t, "acme", "SELECT "+insertedFacts+" FROM dead_letters(a) ORDER BY _seq", insertedFactsOf, []*osmiav1.Row{
+			insertedFact("v1", 1, "k1", "", mapValue(stringValue("h"), stringValue("v")), "MAX_DELIVER", "gateway 502", 20, 0, 0),
+			insertedFact("v2", 2, "", "", noHeaders, "TERM", "", 1, 0, 0),
+			insertedFact("u1", 3, "", "n1", noHeaders, "MAX_DEFER", "", 1, 2, 4),
+			insertedFact("u2", 4, "", "", noHeaders, "TERM", "", 1, 0, 0),
+			insertedFact("d1", 5, "", "", noHeaders, "TERM", "", 1, 0, 0),
+		}, true)
+		cl.checkQueryIn(t, "acme", "SELECT type, ws FROM dead_letters(q)", []*osmiav1.Column{typeColumn[0], wsColumn}, []*osmiav1.Row{values(stringValue("q1"), stringValue("acme"))}, true)
+		cl.checkQueryIn(t, "acme", "SELECT type FROM dead_letters(b)", typeColumn, nil, true)
+		cl.checkQueryIn(t, "acme", "SELECT type FROM dead_letters(a) WHERE _ordering_key = 'k1'", typeColumn, typeRows("v1"), true)
+		cl.checkQueryIn(t, "", "CROSS TENANT SELECT type FROM dead_letters(a) WHERE ws = 'acme' AND _ordering_key = 'k1'", typeColumn, typeRows("v1"), true)
+		// The event ID differs from run to run, so the calls that hold it
+		// are not recorded.
+		ids := queryPageNotRecorded(t, cl, &osmiav1.QueryRequest{Sql: "SELECT _event_id FROM dead_letters(a) WHERE type = 'u1'", Tenant: tenantKey("acme")})
+		if len(ids.GetRows()) != 1 {
+			t.Fatalf("the read of the event ID of u1 gave %v, want one row", ids.GetRows())
+		}
+		u1 := ids.GetRows()[0].GetValues()[0]
+		res := queryPageNotRecorded(t, cl, &osmiav1.QueryRequest{Sql: "SELECT type FROM dead_letters(a) WHERE _event_id = $id", Params: map[string]*osmiav1.Value{"id": u1}, Tenant: tenantKey("acme")})
+		if len(res.GetRows()) != 1 || res.GetRows()[0].GetValues()[0].GetStringValue() != "u1" {
+			t.Errorf("the read of u1 by its event ID = %v, want u1", res.GetRows())
+		}
+		cl.checkQueryIn(t, "acme", "SELECT type FROM jobs", typeColumn, nil, true)
+
+		cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type, payload) VALUES ('e1', X'07')"), sqlStep("EMIT INTO q (type, payload) VALUES ('e2', X'08')"))
+		for _, target := range []string{"a", "b", "q"} {
+			cs := g.consume(t, target)
+			cs.credit(t, 10)
+			if m := cs.next(t); typeOf(m) != "e1" && typeOf(m) != "e2" {
+				t.Errorf("the first delivery of %s is %s, want the emitted event", target, typeOf(m))
+			}
+			cs.close(t)
+		}
+		counted(t, "the REDRIVE of v1", cl.emitIn(t, "acme", sqlStep("REDRIVE FROM dead_letters(a) WHERE type = 'v1'")), 1)
+		cs := g.consume(t, "a")
+		cs.credit(t, 10)
+		if m := cs.next(t); typeOf(m) != "v1" || m.GetRedriveCount() != 1 || m.GetDeliverCount() != 1 || m.GetOrderingKey() != "k1" {
+			t.Errorf("the delivery after the REDRIVE is %v, want v1 with its ordering key, its first delivery, and one redrive", m)
+		}
+	}))
+}
+
+// INSERT INTO dead_letters() checks its target, its columns, and the values
+// of the system columns that it writes: the name of an object that is no
+// Consumer and no Queue fails with OBJECT_NOT_FOUND, a request out of the
+// partition of the events, a system column that the DB gives, a generated
+// column, a column named twice, and ON CONFLICT with INVALID_REQUEST, an
+// unknown column with OBJECT_NOT_FOUND, and a statement without the list of
+// its columns with SQL_SYNTAX. A value of a system column out of its rules
+// fails with INVALID_VALUE, and the columns of the events follow the rules
+// of an EMIT. An error of one row of a VALUES of two rows, or of one element
+// of an unnest, names the row by rowIndex. A failed statement leaves the DLQ
+// as it was.
+func TestInsertIntoDeadLettersChecksItsColumns(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqScenario(BatchOnly("the test checks the statements of one batch each, which does not depend on the send mode"), func(t *testing.T, c combination) {
+		cl, _, _ := dlqServer(t, c)
+		cl.execDDL(t,
+			sqlStep(createTKString),
+			sqlStep("CREATE STREAM jobs (ws tk_string, type STRING, n INT64, twice INT64 AS (n * 2) STORED, payload Nullable(BYTES), CHECK (n >= 0)) TENANT KEY (ws)"),
+			sqlStep("CREATE CONSUMER w ON jobs"),
+		)
+		invalidRequest := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+		invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}}
+		for _, tc := range []struct {
+			tenant, sql string
+			params      []*osmiav1.Value
+			want        failure
+		}{
+			{"acme", "INSERT INTO dead_letters(jobs) (type, n) VALUES ('x', 1)", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.jobs"}}},
+			{"", "INSERT INTO dead_letters(w) (type, n) VALUES ('x', 1)", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(public.w) VALUES ('x', 1)", nil, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX"}},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _seq) VALUES ('x', 1, 1)", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _event_id) VALUES ('x', 1, uuidv7())", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _emitted_at) VALUES ('x', 1, NOW())", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _visible_at) VALUES ('x', 1, NOW())", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _dead_lettered_at) VALUES ('x', 1, NOW())", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _caused_by) VALUES ('x', 1, ARRAY[])", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, twice) VALUES ('x', 1, 2)", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, n) VALUES ('x', 1, 2)", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n) VALUES ('x', 1) ON CONFLICT DO NOTHING", nil, invalidRequest},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, other) VALUES ('x', 1, 2)", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND"}},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _headers) VALUES ('x', 1, NULL)", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _dead_letter_reason) VALUES ('x', 1, 'OTHER')", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _dead_letter_reason) VALUES ('x', 1, NULL)", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _last_error) VALUES ('x', 1, $p1)", []*osmiav1.Value{stringValue(strings.Repeat("e", 1025))}, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _deliver_count) VALUES ('x', 1, 0)", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _deliver_count) VALUES ('x', 1, NULL)", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _redrive_count) VALUES ('x', 1, NULL)", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _defer_count) VALUES ('x', 1, NULL)", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _dead_letter_reason) VALUES ('x', 1, 'MAX_DEFER')", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _dead_letter_reason, _defer_count) VALUES ('x', 1, 'TERM', 1), ('y', 2, 'MAX_DEFER', 0)", nil, atRow(invalidValue, 1)},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _deliver_count) SELECT u.t, u.n, u.d FROM unnest($p1) AS u(t, n, d)", []*osmiav1.Value{arrayValue(
+				structValue(stringValue("x"), int64Value(1), uint64Value(1)), structValue(stringValue("y"), int64Value(2), uint64Value(0)),
+			)}, atRow(invalidValue, 1)},
+			{"acme", "INSERT INTO dead_letters(w) (type) VALUES ('x')", nil, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.w", "column": "n"}}},
+			{"acme", "INSERT INTO dead_letters(w) (type, n) VALUES ('x', -1)", nil, failure{code: connect.CodeFailedPrecondition, reason: "CHECK_VIOLATION", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.w"}}},
+			{"acme", "INSERT INTO dead_letters(w) (ws, type, n) VALUES ('beta', 'x', 1)", nil, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, payload) VALUES ('x', 1, $p1)", []*osmiav1.Value{bytesValue(make([]byte, 1<<20)...)}, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}}},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _ordering_key) VALUES ('x', 1, '')", nil, invalidValue},
+			{"acme", "INSERT INTO dead_letters(w) (type, n, _name) VALUES ('x', 1, '')", nil, invalidValue},
+		} {
+			failsWithMeta(t, tc.sql, cl.executeTx(t, inTenant(tc.tenant, sqlStep(tc.sql, tc.params...))), tc.want)
+		}
+		cl.checkQueryIn(t, "acme", "SELECT type FROM dead_letters(w)", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, nil, true)
+
+		// Two events of the DLQ take one _name, and a generated column gets
+		// the value of its expression.
+		counted(t, "the insertions with one _name", cl.batchIn(t, "acme",
+			sqlStep("INSERT INTO dead_letters(w) (type, n, _name) VALUES ('x', 1, 'same')"),
+			sqlStep("INSERT INTO dead_letters(w) (type, n, _name) VALUES ('y', 2, 'same')"),
+		), 1, 1)
+		cl.checkQueryIn(t, "acme", "SELECT type, twice, _name FROM dead_letters(w) ORDER BY _seq",
+			[]*osmiav1.Column{{Name: "type", Type: "STRING"}, {Name: "twice", Type: "INT64"}, streamColumns[5]},
+			[]*osmiav1.Row{values(stringValue("x"), int64Value(2), stringValue("same")), values(stringValue("y"), int64Value(4), stringValue("same"))}, true)
+	}))
+}
+
+// INSERT INTO dead_letters() keeps the DLQ within its dead_letter_max_size:
+// an insertion over the limit deletes the oldest events of the DLQ.
+func TestInsertIntoDeadLettersKeepsTheDLQWithinItsLimit(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("the events are near the limit of a request, which the JSON of the HTTP entry point makes larger"),
+		config: AllConfigs(),
+		send:   BatchOnly("the test sends one insertion in each batch, which does not depend on the send mode"),
+		large:  true,
+		run: func(t *testing.T, c combination) {
+			cl, _, advance := dlqServer(t, c)
+			cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (dead_letter_max_size = '1 MiB')"))
+			for _, typ := range []string{"i1", "i2", "i3"} {
+				advance(time.Second)
+				counted(t, "the insertion of "+typ, cl.batch(t, sqlStep("INSERT INTO dead_letters(w) (type, payload) VALUES ($p1, $p2)", stringValue(typ), bytesValue(make([]byte, 400<<10)...))), 1)
+			}
+			cl.checkQueryIn(t, "", "SELECT type FROM dead_letters(w) ORDER BY _dead_lettered_at", typeColumn, typeRows("i2", "i3"), true)
+		},
+	})
+}
+
+// RETURNING of INSERT INTO dead_letters() reads the columns of
+// dead_letters(): in a batch and in the steps of CommitTx also the columns
+// whose values the commit gives, _seq, _emitted_at, _visible_at,
+// _dead_lettered_at, and _caused_by, as the DLQ then has them. A statement
+// of an interactive transaction before CommitTx cannot read those, and
+// fails with INVALID_REQUEST, while it reads the others.
+func TestTheReturningOfInsertIntoDeadLettersReadsTheEvent(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		cl, _, _ := dlqServer(t, c)
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
+		const ret = " RETURNING type, _deliver_count, _seq, _dead_lettered_at = _emitted_at AS same, _caused_by"
+		retCols := []*osmiav1.Column{typeColumn[0], deadLetterColumns[10], streamColumns[1], {Name: "same", Type: "BOOL"}, streamColumns[7]}
+
+		res, err := rawTx(cl.db, t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO dead_letters(w) (type, _deliver_count) VALUES ('b1', 3), ('b2', 4)" + ret)}})
+		if got := outcomeOf(t, "ExecuteTx", res, err); got.code != 0 {
+			t.Fatalf("a batch of INSERT INTO dead_letters() ... RETURNING = %v, want its results", got)
+		}
+		checkResult(t, "the RETURNING of a batch", res.GetResults()[0], retCols, []*osmiav1.Row{
+			values(stringValue("b1"), uint64Value(3), uint64Value(1), boolValue(true), arrayValue()),
+			values(stringValue("b2"), uint64Value(4), uint64Value(2), boolValue(true), arrayValue()),
+		}, true)
+
+		tx := cl.begin(t, &osmiav1.BeginTx{})
+		checkResult(t, "the RETURNING of a statement before CommitTx", tx.run(t, sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('i1') RETURNING type, _deliver_count")),
+			retCols[:2], []*osmiav1.Row{values(stringValue("i1"), uint64Value(1))}, true)
+		for _, col := range []string{"_seq", "_emitted_at", "_visible_at", "_dead_lettered_at", "_caused_by", "*"} {
+			got, _ := tx.execute(t, sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('x') RETURNING "+col))
+			wantError(t, "RETURNING "+col+" before CommitTx", got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
+		}
+		tx = cl.begin(t, &osmiav1.BeginTx{})
+		tx.run(t, sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('i2')"))
+		got, committed := tx.commitWithSteps(t, sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('i3')"+ret))
+		if got.code != 0 || len(committed.GetResults()) != 1 {
+			t.Fatalf("CommitTx with INSERT INTO dead_letters() ... RETURNING = %v, want committed", got)
+		}
+		checkResult(t, "the RETURNING of a step of CommitTx", committed.GetResults()[0], retCols, []*osmiav1.Row{values(stringValue("i3"), uint64Value(1), uint64Value(4), boolValue(true), arrayValue())}, true)
+		cl.checkQueryIn(t, "", "SELECT type, _seq FROM dead_letters(w) ORDER BY _seq", []*osmiav1.Column{typeColumn[0], streamColumns[1]},
+			[]*osmiav1.Row{values(stringValue("b1"), uint64Value(1)), values(stringValue("b2"), uint64Value(2)), values(stringValue("i2"), uint64Value(3)), values(stringValue("i3"), uint64Value(4))}, true)
 	}))
 }

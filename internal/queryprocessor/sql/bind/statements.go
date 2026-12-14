@@ -35,13 +35,18 @@ func (kindBinders) Delete(statements.Kind) bindFunc  { return typed((*binder).bi
 func (kindBinders) TruncateTable(statements.Kind) bindFunc {
 	return typed((*binder).bindTruncateTableAccess)
 }
-func (kindBinders) Emit(statements.Kind) bindFunc            { return typed((*binder).bindEmit) }
-func (kindBinders) Cancel(statements.Kind) bindFunc          { return typed((*binder).bindCancel) }
-func (kindBinders) Ack(statements.Kind) bindFunc             { return typed((*binder).bindSettle) }
-func (kindBinders) Nak(statements.Kind) bindFunc             { return typed((*binder).bindSettle) }
-func (kindBinders) Defer(statements.Kind) bindFunc           { return typed((*binder).bindSettle) }
-func (kindBinders) Term(statements.Kind) bindFunc            { return typed((*binder).bindSettle) }
-func (kindBinders) RedriveConsumer(statements.Kind) bindFunc { return typed((*binder).bindRedrive) }
+func (kindBinders) Emit(statements.Kind) bindFunc   { return typed((*binder).bindEmit) }
+func (kindBinders) Cancel(statements.Kind) bindFunc { return typed((*binder).bindCancel) }
+func (kindBinders) Ack(statements.Kind) bindFunc    { return typed((*binder).bindSettle) }
+func (kindBinders) Nak(statements.Kind) bindFunc    { return typed((*binder).bindSettle) }
+func (kindBinders) Defer(statements.Kind) bindFunc  { return typed((*binder).bindSettle) }
+func (kindBinders) Term(statements.Kind) bindFunc   { return typed((*binder).bindSettle) }
+func (kindBinders) InsertIntoDeadLetters(statements.Kind) bindFunc {
+	return typed((*binder).bindInsertDeadLetters)
+}
+func (kindBinders) RedriveFromDeadLetters(statements.Kind) bindFunc {
+	return typed((*binder).bindRedrive)
+}
 func (kindBinders) DeleteFromDeadLetters(statements.Kind) bindFunc {
 	return typed((*binder).bindDeleteDeadLetters)
 }

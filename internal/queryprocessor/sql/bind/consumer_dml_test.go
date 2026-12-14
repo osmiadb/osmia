@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 
@@ -251,4 +252,148 @@ func (c namedCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget
 		return catalog.NameTarget{}, false, nil
 	}
 	return c.objects[id].Object(), true, nil
+}
+
+// dlqTargets returns the catalog of newEventTargets with the Stream jobs
+// of the columns id INT64, note Nullable(STRING), and the generated twice,
+// and its Consumer c.
+func dlqTargets(t *testing.T) eventTargets {
+	t.Helper()
+	c := newEventTargets(t)
+	jobs := catalog.NewStream(50)
+	jobs.Schema = catalog.EventSchema{
+		Columns: []catalog.Column{
+			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+			{ID: 2, Name: "note", Type: mustNullable(types.Of(types.String))},
+			{ID: 3, Name: "twice", Type: mustNullable(types.Of(types.Int64)), Generated: &catalog.Expression{SQL: "id * 2"}},
+		},
+		MaxColumnID: 3,
+	}
+	c.objects[50], c.names["jobs"] = jobs, 50
+	c.objects[51], c.names["c"] = &catalog.Consumer{ID: 51, Stream: 50, StreamSchema: "public", StreamName: "jobs"}, 51
+	return c
+}
+
+// bindDLQSQL binds sql on the catalog of dlqTargets, in a transaction of the
+// tenant tn.
+func bindDLQSQL(t *testing.T, sql string, tn tenant.Key) (Bound, error) {
+	t.Helper()
+	p, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	c := dlqTargets(t)
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn})
+}
+
+// INSERT INTO dead_letters() writes the columns of the events and the eight
+// writable system columns, in the order of its list, after the columns of
+// the events in the row of the statement. Each value takes the type of its
+// column, and an untyped unnest takes the types of the columns. RETURNING
+// reads the columns of dead_letters(), and an item that reads a column that
+// the commit gives is deferred.
+func TestAnInsertIntoDeadLettersBindsItsColumns(t *testing.T) {
+	b, err := bindDLQSQL(t, "INSERT INTO dead_letters(c) (_deliver_count, id, _dead_letter_reason, _headers) VALUES (20, 1, 'MAX_DELIVER', MAP['a' => 'b']), ($p1, 2, 'TERM', MAP[]) RETURNING _event_id, _seq, id, _dead_lettered_at, _deliver_count", tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins := b.Statement.(*InsertDeadLetters)
+	events := 3
+	deliver, reason, headers := events+slices.Index(DeadLetterWritable, catalog.DeliverCountColumn), events+slices.Index(DeadLetterWritable, catalog.DeadLetterReasonColumn), events+slices.Index(DeadLetterWritable, catalog.HeadersColumn)
+	if !slices.Equal(ins.Targets, []int{deliver, 0, reason, headers}) || len(ins.Rows) != 2 || !ins.RowIndexed || ins.Target.ID != 51 || ins.Target.Stream != 50 {
+		t.Errorf("the statement writes %v in %d rows, row-indexed %v, to %+v; want the positions %v in 2 rows of the DLQ of c", ins.Targets, len(ins.Rows), ins.RowIndexed, ins.Target, []int{deliver, 0, reason, headers})
+	}
+	if typ := b.Params[0].Type; typ.Kind() != types.Uint64 {
+		t.Errorf("the parameter of _deliver_count has the type %s, want UINT64", typ)
+	}
+	if len(ins.Generated) != 1 || ins.Generated[0].Pos != 2 {
+		t.Errorf("the generated columns are %+v, want twice", ins.Generated)
+	}
+	if !slices.Equal(ins.Deferred, []bool{false, true, false, true, false}) {
+		t.Errorf("the deferred items of RETURNING are %v, want _seq and _dead_lettered_at", ins.Deferred)
+	}
+
+	b, err = bindDLQSQL(t, "INSERT INTO dead_letters(c) (id, _ordering_key, _redrive_count) SELECT u.id, u.k, u.n FROM unnest($rows) AS u(id, k, n)", tenant.Key{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Params[0].Type.String(); got != "Array(Struct(id INT64, k Nullable(STRING), n UINT64))" || !b.Statement.(*InsertDeadLetters).RowIndexed || !b.Params[0].RowIndexed {
+		t.Errorf("the parameter of the unnest has the type %s, row-indexed %v, want the types of the columns and row-indexed", got, b.Params[0].RowIndexed)
+	}
+}
+
+// INSERT INTO dead_letters() names a Consumer or a Queue in the partition
+// of the request, and writes no read-only system column, no generated
+// column, no column twice, and no unknown column. It takes no ON CONFLICT.
+func TestAnInsertIntoDeadLettersRefusesWhatItCannotWrite(t *testing.T) {
+	tn, err := tenant.Of(9, types.StringValue("acme"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sql    string
+		tn     tenant.Key
+		reason reasons.Error
+	}{
+		{"INSERT INTO dead_letters(jobs) (id) VALUES (1)", tenant.Key{}, reasons.ObjectNotFound},
+		{"INSERT INTO dead_letters(t) (id) VALUES (1)", tenant.Key{}, reasons.ObjectNotFound},
+		{"INSERT INTO dead_letters(nope) (id) VALUES (1)", tenant.Key{}, reasons.ObjectNotFound},
+		{"INSERT INTO dead_letters('c') (id) VALUES (1)", tenant.Key{}, reasons.TypeMismatch},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1)", tn, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(q) (tn) VALUES ('acme')", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(q) (tn) VALUES ('acme')", tn, reasons.Error{}},
+		{"INSERT INTO dead_letters(g) (tn) VALUES ('x')", tenant.Key{}, reasons.Error{}},
+		{"INSERT INTO dead_letters(c) (id, _seq) VALUES (1, 1)", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _event_id) VALUES (1, uuidv7())", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _emitted_at) VALUES (1, NOW())", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _visible_at) VALUES (1, NOW())", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _dead_lettered_at) VALUES (1, NOW())", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _caused_by) VALUES (1, ARRAY[])", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, twice) VALUES (1, 2)", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, id) VALUES (1, 2)", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _name, _name) VALUES (1, 'a', 'b')", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _receipt) VALUES (1, 'r')", tenant.Key{}, reasons.ObjectNotFound},
+		{"INSERT INTO dead_letters(c) (id, other) VALUES (1, 2)", tenant.Key{}, reasons.ObjectNotFound},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1) ON CONFLICT DO NOTHING", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id, _deliver_count) VALUES (1, 'x')", tenant.Key{}, reasons.TypeMismatch},
+		{"INSERT INTO dead_letters(c) (id, _headers) VALUES (1, 'x')", tenant.Key{}, reasons.TypeMismatch},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1, 2)", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1) RETURNING _dead_lettered_at > (SELECT max(_emitted_at) FROM ev)", tenant.Key{}, reasons.InvalidRequest},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1) RETURNING id + (SELECT 1), _receipt", tenant.Key{}, reasons.ObjectNotFound},
+	} {
+		_, err := bindDLQSQL(t, c.sql, c.tn)
+		if reasonOf(err) != c.reason {
+			t.Errorf("bind %q: %v, want %q", c.sql, err, c.reason.Reason())
+		}
+	}
+}
+
+// A REDRIVE and a DELETE FROM dead_letters() take a Consumer or a Queue,
+// with an alias that qualifies the columns. RETURNING of a REDRIVE reads
+// the columns of dead_letters().
+func TestAWriteOfTheDLQTakesAConsumerOrAQueue(t *testing.T) {
+	tn, err := tenant.Of(9, types.StringValue("acme"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sql string
+		tn  tenant.Key
+	}{
+		{"REDRIVE FROM dead_letters(c) AS d WHERE d.id = 1 AND d._redrive_count = 0 LIMIT 5 RETURNING d._event_id, d._deliver_count", tenant.Key{}},
+		{"REDRIVE FROM dead_letters(q) WHERE q.tn = 'acme' RETURNING *", tn},
+		{"DELETE FROM dead_letters(public.g) AS x WHERE x.tn = 'acme' RETURNING x.tn", tenant.Key{}},
+	} {
+		b, err := bindDLQSQL(t, c.sql, c.tn)
+		if err != nil {
+			t.Errorf("bind %q: %v", c.sql, err)
+			continue
+		}
+		if r, ok := b.Statement.(*Redrive); ok && len(r.Columns) == 0 {
+			t.Errorf("bind %q: RETURNING has no columns", c.sql)
+		}
+	}
+	if _, err := bindDLQSQL(t, "REDRIVE FROM dead_letters(c) AS d WHERE c.id = 1", tenant.Key{}); reasonOf(err) == (reasons.Error{}) {
+		t.Error("a REDRIVE with an alias reads the columns by the name of the Consumer, want an error")
+	}
 }

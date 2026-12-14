@@ -444,7 +444,7 @@ names {
 names {
   name: "redrive_keeps_redrive_count"
   port: PORT_DEFECT
-  description: "`REDRIVE CONSUMER` moves an event back from the DLQ with the `redrive_count` that it had in the DLQ, so the count misses the `REDRIVE`"
+  description: "`REDRIVE` moves an event back from the DLQ with the `redrive_count` that it had in the DLQ, so the count misses the `REDRIVE`"
 }
 names {
   name: "cpart_seal_drops_a_row"

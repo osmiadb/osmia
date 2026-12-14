@@ -35,26 +35,27 @@ type dlqAction struct {
 	verb string // the name of the action in the output
 	help string // what the action does, for the help
 	// statement returns the statement that takes at most limit events of
-	// the DLQ of consumer for which cond holds, and counts them. Its one
-	// parameter is the latest _dead_lettered_at of the events it takes.
-	statement func(consumer, cond string, limit uint64) string
+	// the DLQ of the Consumer or the Queue target for which cond holds, and
+	// counts them. Its one parameter is the latest _dead_lettered_at of the
+	// events it takes.
+	statement func(target, cond string, limit uint64) string
 }
 
 var (
 	dlqRedrive = dlqAction{
 		cmd:  clidefs.CommandDlqRedrive,
 		verb: "redrive",
-		help: "Move the events back to the queue of the consumer",
-		statement: func(consumer, cond string, limit uint64) string {
-			return "REDRIVE CONSUMER " + consumer + "\nWHERE " + cond + " LIMIT " + strconv.FormatUint(limit, 10)
+		help: "Move the events back to the events that wait for a delivery of the consumer or the queue",
+		statement: func(target, cond string, limit uint64) string {
+			return "REDRIVE FROM dead_letters(" + target + "\n) WHERE " + cond + " LIMIT " + strconv.FormatUint(limit, 10)
 		},
 	}
 	dlqDelete = dlqAction{
 		cmd:  clidefs.CommandDlqDelete,
 		verb: "delete",
-		help: "Delete the events from the DLQ of the consumer",
-		statement: func(consumer, cond string, limit uint64) string {
-			return "DELETE FROM dead_letters(" + consumer + "\n) WHERE " + cond + " LIMIT " + strconv.FormatUint(limit, 10)
+		help: "Delete the events from the DLQ of the consumer or the queue",
+		statement: func(target, cond string, limit uint64) string {
+			return "DELETE FROM dead_letters(" + target + "\n) WHERE " + cond + " LIMIT " + strconv.FormatUint(limit, 10)
 		},
 	}
 )
@@ -65,16 +66,17 @@ type dlqRun struct {
 	action dlqAction
 	db     osmiav1connect.DatabaseServiceClient
 	opts   remoteOptions
-	// consumer and where are the text of the arguments. Each is followed by
-	// a line break in a statement, so that a comment at its end does not
-	// hide the text after it. consumerName is the name of the consumer.
-	consumer     string
-	consumerName *syntax.ObjectName
-	where        string
-	hasWhere     bool
-	limit        uint64
-	hasLimit     bool
-	dryRun       bool
+	// target and where are the text of the arguments. Each is followed by a
+	// line break in a statement, so that a comment at its end does not hide
+	// the text after it. targetName is the name of the Consumer or the
+	// Queue.
+	target     string
+	targetName *syntax.ObjectName
+	where      string
+	hasWhere   bool
+	limit      uint64
+	hasLimit   bool
+	dryRun     bool
 }
 
 // dlqGroup is the events of the DLQ that the run takes with one tenant and
@@ -194,7 +196,7 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 		dlqRun: dlqRun{
 			action:   action,
 			opts:     opts,
-			consumer: positional[0],
+			target:   positional[0],
 			where:    where,
 			hasWhere: hasWhere,
 			hasLimit: hasLimit,
@@ -202,7 +204,7 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 		},
 		yes: hasYes && yes == "true",
 	}
-	if r.consumerName, err = parseConsumerName(r.consumer); err != nil {
+	if r.targetName, err = parseTargetName(r.target); err != nil {
 		return dlqArgs{}, err
 	}
 	if hasWhere {
@@ -226,12 +228,12 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 	return r, nil
 }
 
-// parseConsumerName reads name, the name of an object, with or without its
+// parseTargetName reads name, the name of an object, with or without its
 // namespace.
-func parseConsumerName(name string) (*syntax.ObjectName, error) {
+func parseTargetName(name string) (*syntax.ObjectName, error) {
 	n, perr := syntax.ParseObjectName(name)
 	if perr != nil {
-		return nil, usagef("the argument <consumer> %q is not the name of a consumer", name)
+		return nil, usagef("the argument <consumer> %q is not the name of a consumer or a queue", name)
 	}
 	return n, nil
 }
@@ -322,8 +324,8 @@ func (r *dlqRun) perTenant(ctx context.Context) (bool, error) {
 // consumer.
 func (r *dlqRun) nameParams() map[string]*osmiav1.Value {
 	return map[string]*osmiav1.Value{
-		"schema": {Kind: &osmiav1.Value_StringValue{StringValue: namespaceOf(r.consumerName)}},
-		"name":   {Kind: &osmiav1.Value_StringValue{StringValue: r.consumerName.Name.Name}},
+		"schema": {Kind: &osmiav1.Value_StringValue{StringValue: namespaceOf(r.targetName)}},
+		"name":   {Kind: &osmiav1.Value_StringValue{StringValue: r.targetName.Name.Name}},
 	}
 }
 
@@ -361,7 +363,7 @@ func (r *dlqRun) summaryOf(ctx context.Context, tn *osmiav1.TenantKey, plan *dlq
 
 // summarySQL returns the Query of the summary of one tenant.
 func (r *dlqRun) summarySQL() string {
-	sql := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + r.consumer + "\n)"
+	sql := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + r.target + "\n)"
 	if r.hasWhere {
 		sql += " WHERE " + r.cond(false)
 	}
@@ -439,7 +441,7 @@ func (r *dlqRun) confirm(sys IO, plan dlqPlan) (bool, error) {
 	if err := r.write(sys.Stderr, plan, nil); err != nil {
 		return false, err
 	}
-	if _, err := fmt.Fprintf(sys.Stderr, "%s %d events of the DLQ of %s? [y/N] ", r.action.verb, plan.total, r.consumer); err != nil {
+	if _, err := fmt.Fprintf(sys.Stderr, "%s %d events of the DLQ of %s? [y/N] ", r.action.verb, plan.total, r.target); err != nil {
 		return false, err
 	}
 	line, err := bufio.NewReader(sys.Stdin).ReadString('\n')
@@ -467,7 +469,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 			n := min(chunk, remaining)
 			resp, err := r.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 				Steps: []*osmiav1.SqlStep{{
-					Sql:    r.action.statement(r.consumer, r.cond(true), n),
+					Sql:    r.action.statement(r.target, r.cond(true), n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
 				Tenant: tn.tenant,
@@ -510,7 +512,7 @@ func (r *dlqRun) write(w io.Writer, plan dlqPlan, processed *uint64) error {
 		return r.writeJSON(w, plan, processed)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "consumer:  %s\naction:    %s\ndry_run:   %t\nmatched:   %d\ntotal:     %d\n", oneLine(r.consumer), r.action.verb, r.dryRun, plan.matched, plan.total)
+	fmt.Fprintf(&b, "target:    %s\naction:    %s\ndry_run:   %t\nmatched:   %d\ntotal:     %d\n", oneLine(r.target), r.action.verb, r.dryRun, plan.matched, plan.total)
 	if processed != nil {
 		fmt.Fprintf(&b, "processed: %d\n", *processed)
 	}
@@ -538,9 +540,9 @@ func (r *dlqRun) write(w io.Writer, plan dlqPlan, processed *uint64) error {
 
 // writeJSON writes the summary as one JSON object on one line.
 func (r *dlqRun) writeJSON(w io.Writer, plan dlqPlan, processed *uint64) error {
-	b := []byte(`{"consumer":`)
+	b := []byte(`{"target":`)
 	var err error
-	if b, err = jsontext.AppendQuote(b, r.consumer); err != nil {
+	if b, err = jsontext.AppendQuote(b, r.target); err != nil {
 		return errors.New("the argument <consumer> is not valid UTF-8")
 	}
 	b = fmt.Appendf(b, `,"action":%q,"dry_run":%t,"matched":%d,"total":%d`, r.action.verb, r.dryRun, plan.matched, plan.total)
@@ -573,7 +575,7 @@ func (r *dlqRun) writeJSON(w io.Writer, plan dlqPlan, processed *uint64) error {
 
 func writeDLQHelp(w io.Writer, action dlqAction) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Usage: osmia %s <consumer> [flags]\n\n%s.\n%s, at most %d in one transaction.\n\nFlags:\n",
+	fmt.Fprintf(&b, "Usage: osmia %s <consumer> [flags]\n\n%s.\n%s, at most %d in one transaction.\n<consumer> is the name of a consumer or a queue.\n\nFlags:\n",
 		action.cmd.Name(), action.cmd.Description(), action.help, dlqChunk)
 	b.WriteString("  --where <expr>        Take only the events of the DLQ for which the SQL expression holds\n")
 	b.WriteString("  --limit <n>           Take at most n events: the tenants in the order of their types and IDs, and in each the oldest _dead_lettered_at first\n")

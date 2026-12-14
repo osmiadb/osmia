@@ -152,11 +152,15 @@ type Txn interface {
 	// Adjudicator checks that the delivery is still in progress.
 	Settle(s commitrequest.ConsumerSettle) error
 	// TakeDeadLetters starts a statement that takes events from the DLQ of
-	// the Consumer consumer of the Stream stream, whose name with its
-	// namespace is name, for the tenant of the transaction: a REDRIVE when
-	// redrive is true, and a DELETE FROM dead_letters() otherwise. The
-	// commit moves or deletes the events that it takes.
-	TakeDeadLetters(stream, consumer catalog.ObjectID, name string, redrive bool) (*txn.DeadLetterTake, error)
+	// the Consumer or the Queue o for the tenant of the transaction: a
+	// REDRIVE when redrive is true, and a DELETE FROM dead_letters()
+	// otherwise. The commit moves or deletes the events that it takes.
+	TakeDeadLetters(o txn.DeadLetterOwner, redrive bool) (*txn.DeadLetterTake, error)
+	// InsertDeadLetter puts the event of op in the DLQ of the Consumer or
+	// the Queue o at the commit, as one row of INSERT INTO dead_letters()
+	// does, and counts it in the writes of the transaction. It returns the
+	// index of the event among the events of the transaction, as Emit does.
+	InsertDeadLetter(o txn.DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error)
 	// Seek moves the Consumer of s, whose name with its namespace is name,
 	// for the tenant of the transaction, as s says, at the commit.
 	Seek(s commitrequest.ConsumerSeek, name string) error
@@ -691,9 +695,14 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.cancel(p, env)
 	case *plan.Settle:
 		return Result{}, r.settle(p, env)
-	case *plan.RedriveConsumer:
-		n, _, err := r.takeDeadLetters(&p.DeadLetterMatch, true, false, env)
-		return Result{Count: n}, err
+	case *plan.InsertDeadLetters:
+		return r.insertDeadLetters(p, env)
+	case *plan.Redrive:
+		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, true, p.Items != nil, env)
+		if err != nil {
+			return Result{}, err
+		}
+		return r.returned(p.Returning, n, rows, env)
 	case *plan.DeleteDeadLetters:
 		n, rows, err := r.takeDeadLetters(&p.DeadLetterMatch, false, p.Items != nil, env)
 		if err != nil {

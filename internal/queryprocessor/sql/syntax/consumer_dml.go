@@ -88,63 +88,51 @@ func (p *parser) extendOn() *ExtendOn {
 	return x
 }
 
-// RedriveConsumer is REDRIVE FROM dead_letters(<target>) [AS <alias>] [WHERE
-// <condition>] [LIMIT <n>] [RETURNING <item>, ...] (or the legacy REDRIVE
-// CONSUMER <consumer> [WHERE <condition>] [LIMIT <n>]): the move of the events
-// of a DLQ back to waiting delivery.
-type RedriveConsumer struct {
-	At       int
-	Consumer *ObjectName
-	// DeadLetters is non-nil for REDRIVE FROM dead_letters(<target>).
+// Redrive is REDRIVE FROM dead_letters(<target>) [AS <alias>] [WHERE
+// <condition>] [LIMIT <n>] [RETURNING <item>, ...]: the move of the events
+// of the DLQ of a Consumer or a Queue back to waiting delivery.
+type Redrive struct {
+	At int
+	// DeadLetters is the argument of dead_letters(), and Alias the name that
+	// AS gives, or nil.
 	DeadLetters Expr
 	Alias       *Ident
-	// Where is nil when the statement has no WHERE, and Limit when it has no
-	// LIMIT.
+	// Where is nil when the statement has no WHERE, Limit when it has no
+	// LIMIT, and Returning when it has no RETURNING.
 	Where     Expr
 	Limit     Expr
 	Returning []*SelectItem
 }
 
 // Pos returns the offset of REDRIVE.
-func (n *RedriveConsumer) Pos() int { return n.At }
+func (n *Redrive) Pos() int { return n.At }
 
-// Kind returns statements.RedriveConsumer.
-func (*RedriveConsumer) Kind() statements.Kind { return statements.RedriveConsumer }
+// Kind returns statements.RedriveFromDeadLetters.
+func (*Redrive) Kind() statements.Kind { return statements.RedriveFromDeadLetters }
 
-// redriveConsumer parses REDRIVE FROM dead_letters(<target>) [AS <alias>]
-// [WHERE <expression>] [LIMIT <expression>] [RETURNING <item>, ...] or the
-// legacy REDRIVE CONSUMER <consumer> [WHERE <expression>] [LIMIT <expression>].
-func (p *parser) redriveConsumer() *RedriveConsumer {
-	r := &RedriveConsumer{At: p.advance().pos}
-	if p.acceptKeyword("FROM") {
-		if !isWord(p.peek(), "DEAD_LETTERS") || p.peekAt(1).kind != tLParen {
-			p.unexpected("dead_letters(...)")
-		}
-		p.markFold(p.peek().pos)
-		p.advance()
-		p.advance()
-		p.enter()
-		r.DeadLetters = p.expr()
-		p.leave()
-		p.expect(tRParen)
-		r.Alias = p.alias()
-		if p.acceptKeyword("WHERE") {
-			r.Where = p.topCondition()
-		}
-		if p.acceptKeyword("LIMIT") {
-			r.Limit = p.expr()
-		}
-		r.Returning = p.returning()
-		return r
+// redrive parses REDRIVE FROM dead_letters(<target>) [AS <alias>] [WHERE
+// <expression>] [LIMIT <expression>] [RETURNING <item>, ...].
+func (p *parser) redrive() *Redrive {
+	r := &Redrive{At: p.advance().pos}
+	p.expectKeyword("FROM")
+	if !p.startsDeadLetters(0) {
+		p.unexpected("dead_letters(...)")
 	}
+	p.markFold(p.peek().pos)
 	p.advance()
-	r.Consumer = p.objectName("the name of a consumer")
+	p.advance()
+	p.enter()
+	r.DeadLetters = p.expr()
+	p.leave()
+	p.expect(tRParen)
+	r.Alias = p.alias()
 	if p.acceptKeyword("WHERE") {
 		r.Where = p.topCondition()
 	}
 	if p.acceptKeyword("LIMIT") {
 		r.Limit = p.expr()
 	}
+	r.Returning = p.returning()
 	return r
 }
 

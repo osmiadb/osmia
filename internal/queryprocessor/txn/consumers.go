@@ -74,14 +74,22 @@ func (t *Tx) writeStreamOp(size int) error {
 }
 
 // A REDRIVE and a DELETE FROM dead_letters() take events from the DLQ of a
-// Consumer for the tenant of the transaction, as the statement finds them on
-// the snapshot (DeadLetterTake), and the Adjudicator moves or deletes them at
-// the commit. Each event that a statement takes counts in the writes of the
-// transaction the most that the entry of the commit writes for it, as the
-// MaxWrites of its operation says, and the first event of a statement also
-// what the operation writes once. So a statement that takes more than the
-// writes allow fails with TX_TOO_LARGE at the event that passes the limit,
-// before it reads the rest of the DLQ.
+// Consumer or a Queue for the tenant of the transaction, as the statement
+// finds them on the snapshot (DeadLetterTake), and the Adjudicator moves or
+// deletes them at the commit. Each event that a statement takes counts in
+// the writes of the transaction the most that the entry of the commit
+// writes for it, as the MaxWrites of its operation says, and the first event
+// of a statement also what the operation writes once. So a statement that
+// takes more than the writes allow fails with TX_TOO_LARGE at the event that
+// passes the limit, before it reads the rest of the DLQ.
+//
+// An INSERT INTO dead_letters() gives each of its events to the transaction
+// as one operation (InsertDeadLetter), which the Adjudicator applies at the
+// commit: it gives the event its sequence number and its times, as to an
+// event of an EMIT, so the events of the operations count among the events
+// of the transaction, in the order of the operations. No read of the
+// transaction sees the event, so no later statement of the transaction takes
+// it from the DLQ.
 //
 // The transaction keeps the events that its statements took, by their keys
 // in the DLQ by event ID, so that two of its statements do not take one
@@ -93,7 +101,7 @@ func (t *Tx) writeStreamOp(size int) error {
 // each event that the statements take, and by the statements.
 
 // dlqTaken is what the statements of a transaction took from the DLQs of
-// the Consumers.
+// the Consumers and the Queues.
 type dlqTaken struct {
 	// events holds the key by event ID of each event that a statement took.
 	events map[string]struct{}
@@ -110,8 +118,8 @@ type streamTenant struct {
 }
 
 // DeadLetterTake is one REDRIVE or one DELETE FROM dead_letters() of a
-// transaction: the events that it takes from the DLQ of one Consumer for the
-// tenant of the transaction.
+// transaction: the events that it takes from the DLQ of one Consumer or one
+// Queue for the tenant of the transaction.
 type DeadLetterTake struct {
 	t      *Tx
 	stream catalog.ObjectID
@@ -124,25 +132,36 @@ type DeadLetterTake struct {
 	base, step int
 }
 
+// DeadLetterOwner is the Consumer or the Queue of a DLQ that a statement of
+// a transaction writes.
+type DeadLetterOwner struct {
+	// ID is the object ID of the Consumer or the Queue, and Stream the
+	// object ID of its Stream: the Stream of a Consumer, and the Queue
+	// itself.
+	ID, Stream catalog.ObjectID
+	// ObjectType is CONSUMER or QUEUE, and Name the name of the object with
+	// its namespace, as an error names it.
+	ObjectType, Name string
+}
+
 // TakeDeadLetters starts a statement of t that takes events from the DLQ of
-// the Consumer consumer of the Stream stream, whose name with its namespace
-// is name: a REDRIVE when redrive is true, and a DELETE FROM dead_letters()
-// otherwise. It fails at once when t failed before.
-func (t *Tx) TakeDeadLetters(stream, consumer catalog.ObjectID, name string, redrive bool) (*DeadLetterTake, error) {
+// the Consumer or the Queue o: a REDRIVE when redrive is true, and a DELETE
+// FROM dead_letters() otherwise. It fails at once when t failed before.
+func (t *Tx) TakeDeadLetters(o DeadLetterOwner, redrive bool) (*DeadLetterTake, error) {
 	if err := t.Failed(); err != nil {
 		return nil, err
 	}
 	id, has := t.Tenant().Get()
 	typeID := t.Tenant().TypeID()
-	d := &DeadLetterTake{t: t, stream: stream, tenant: keyTenant(t.Tenant()), at: -1}
+	d := &DeadLetterTake{t: t, stream: o.Stream, tenant: keyTenant(t.Tenant()), at: -1}
 	bound := func(items []commitrequest.DeadLetter) (int, error) {
 		if redrive {
-			op := commitrequest.ConsumerRedrive{Stream: logentry.StreamID(stream), Consumer: uint64(consumer), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
-			d.op = streamOp{kind: opRedrive, name: name, redrive: op}
+			op := commitrequest.ConsumerRedrive{Stream: logentry.StreamID(o.Stream), Consumer: uint64(o.ID), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
+			d.op = streamOp{kind: opRedrive, name: o.Name, objectType: o.ObjectType, redrive: op}
 			return op.MaxWrites()
 		}
-		op := commitrequest.ConsumerDeleteDLQ{Stream: logentry.StreamID(stream), Consumer: uint64(consumer), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
-		d.op = streamOp{kind: opDeleteDLQ, name: name, deleteDLQ: op}
+		op := commitrequest.ConsumerDeleteDLQ{Stream: logentry.StreamID(o.Stream), Consumer: uint64(o.ID), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
+		d.op = streamOp{kind: opDeleteDLQ, name: o.Name, objectType: o.ObjectType, deleteDLQ: op}
 		return op.MaxWrites()
 	}
 	one, err := bound(make([]commitrequest.DeadLetter, 1))
@@ -154,6 +173,31 @@ func (t *Tx) TakeDeadLetters(stream, consumer catalog.ObjectID, name string, red
 	}
 	d.step = one - d.base
 	return d, nil
+}
+
+// InsertDeadLetter puts at the commit of t the event of op in the DLQ of the
+// Consumer or the Queue o, as one row of INSERT INTO dead_letters() does,
+// and returns the index of the event among the events of t. The Adjudicator
+// gives the event its sequence number and its times then. The operation
+// counts in the writes of t the most that the entry of the commit writes for
+// it, as commitrequest.ConsumerInsertDLQ.MaxWrites says: when the writes
+// would grow over their limit, t fails with TX_TOO_LARGE, and
+// InsertDeadLetter returns the failure. It fails at once when t failed
+// before.
+func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsertDLQ) (int, error) {
+	if err := t.Failed(); err != nil {
+		return 0, err
+	}
+	size, err := op.MaxWrites()
+	if err != nil {
+		return 0, err
+	}
+	if err := t.writeStreamOp(size); err != nil {
+		return 0, err
+	}
+	t.streamOps = append(t.streamOps, streamOp{kind: opInsertDLQ, name: o.Name, objectType: o.ObjectType, insertDLQ: op})
+	t.emits++
+	return t.emits - 1, nil
 }
 
 // Gone reports whether a TRUNCATE STREAM or a PURGE TENANT of t deletes the
@@ -209,7 +253,7 @@ func (d *DeadLetterTake) Take(it commitrequest.DeadLetter) error {
 	return nil
 }
 
-// consumer returns the Consumer whose DLQ d takes from.
+// consumer returns the Consumer or the Queue whose DLQ d takes from.
 func (d *DeadLetterTake) consumer() catalog.ObjectID {
 	if d.op.kind == opRedrive {
 		return catalog.ObjectID(d.op.redrive.Consumer)

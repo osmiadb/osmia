@@ -141,8 +141,11 @@ func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, string, keyspace.Ten
 	return false, nil
 }
 func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle) error { return nil }
-func (m *pageTestTxn) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
+func (m *pageTestTxn) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
 	return nil, errors.New("the transaction of the test takes no event of a DLQ")
+}
+func (m *pageTestTxn) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
+	return 0, errors.New("the transaction of the test puts no event in a DLQ")
 }
 func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
 	return errors.New("the transaction of the test moves no consumer")

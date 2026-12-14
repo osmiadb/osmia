@@ -42,10 +42,9 @@ import (
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
 // *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
-// *DropStream, *TruncateStream, *Emit, *Cancel, *Settle, *RedriveConsumer,
-// *DeleteDeadLetters, *SeekConsumer, *CreateConsumer, *AlterConsumer,
-// *DropConsumer, or
-// *Nothing.
+// *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
+// *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
+// *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -324,8 +323,14 @@ func build(s bind.Statement) Plan {
 		return &Cancel{Subplans: nested(s.Nested), Cancel: *s}
 	case *bind.Settle:
 		return &Settle{Subplans: nested(s.Nested), Settle: *s}
-	case *bind.RedriveConsumer:
-		return &RedriveConsumer{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch)}
+	case *bind.InsertDeadLetters:
+		p := &InsertDeadLetters{Subplans: nested(s.Nested), InsertDeadLetters: *s}
+		if s.Query != nil {
+			p.Source = query(s.Query)
+		}
+		return p
+	case *bind.Redrive:
+		return &Redrive{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: s.Returning}
 	case *bind.DeleteDeadLetters:
 		return &DeleteDeadLetters{Subplans: nested(s.Nested), DeadLetterMatch: deadLetterMatch(s.DeadLetterMatch), Returning: s.Returning}
 	case *bind.SeekConsumer:
@@ -526,7 +531,7 @@ func StreamScans(p Plan) []*StreamScan {
 	return w.streams
 }
 
-// DeadLetterScans returns the scans of the DLQs of Consumers of the plan p,
+// DeadLetterScans returns the scans of the DLQs of the plan p,
 // in the order in which they appear in the text of the statement, as Scans
 // does.
 func DeadLetterScans(p Plan) []*DeadLetterScan {
@@ -537,9 +542,10 @@ func DeadLetterScans(p Plan) []*DeadLetterScan {
 
 // deadLetterMatchOf returns the read of the DLQ of the plan p of a REDRIVE or
 // of a DELETE FROM dead_letters(), or nil for the plan of another statement.
+// An INSERT INTO dead_letters() reads no key of the DLQ.
 func deadLetterMatchOf(p Plan) *DeadLetterMatch {
 	switch p := p.(type) {
-	case *RedriveConsumer:
+	case *Redrive:
 		return &p.DeadLetterMatch
 	case *DeleteDeadLetters:
 		return &p.DeadLetterMatch
@@ -569,6 +575,10 @@ func walkPlan(p Plan) *walk {
 			w.node(p.Source)
 		}
 	case *Emit:
+		if p.Source != nil {
+			w.node(p.Source)
+		}
+	case *InsertDeadLetters:
 		if p.Source != nil {
 			w.node(p.Source)
 		}

@@ -115,7 +115,7 @@ func TestAQueryOfDeadLettersWithoutATenantReadsTheEventsWithNoTenant(t *testing.
 	c := newOneConsumer()
 	for sql, every := range map[string]bool{
 		"SELECT * FROM dead_letters(gw) WHERE typ IS NULL":             false,
-		"CROSS TENANT SELECT * FROM dead_letters(w) WHERE tn = 'acme'": true,
+		"CROSS TENANT SELECT * FROM dead_letters(w) WHERE typ = 'acme'": true,
 	} {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -187,12 +187,12 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		limit, returned bool
 		reads           string
 	}{
-		{sql: "REDRIVE CONSUMER w", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
-		{sql: "REDRIVE CONSUMER w WHERE _dead_lettered_at >= $p1 AND _dead_lettered_at < $p2 LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER public.w WHERE _dead_lettered_at BETWEEN $p1 AND $p2 AND typ = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER w WHERE $p1 = _dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER w WHERE _dead_lettered_at > _emitted_at OR _dead_lettered_at < $p1", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
-		{sql: "REDRIVE CONSUMER w WHERE typ IN (SELECT typ FROM ev WHERE _seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
+		{sql: "REDRIVE FROM dead_letters(w)", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE FROM dead_letters(w) WHERE _dead_lettered_at >= $p1 AND _dead_lettered_at < $p2 LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "REDRIVE FROM dead_letters(public.w) WHERE _dead_lettered_at BETWEEN $p1 AND $p2 AND typ = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "REDRIVE FROM dead_letters(w) WHERE $p1 = _dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "REDRIVE FROM dead_letters(w) WHERE _dead_lettered_at > _emitted_at OR _dead_lettered_at < $p1", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE FROM dead_letters(w) WHERE typ IN (SELECT typ FROM ev WHERE _seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
 		{sql: "DELETE FROM dead_letters(w) WHERE _dead_lettered_at <= $p1 LIMIT $p2 RETURNING typ", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
 		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev._seq = w._seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
 	} {
@@ -204,14 +204,14 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		var m DeadLetterMatch
 		returned := false
 		switch p := p.(type) {
-		case *RedriveConsumer:
-			m = p.DeadLetterMatch
+		case *Redrive:
+			m, returned = p.DeadLetterMatch, p.Items != nil
 		case *DeleteDeadLetters:
 			m, returned = p.DeadLetterMatch, p.Items != nil
 		}
-		_, redrive := p.(*RedriveConsumer)
-		if redrive != c.redrive || len(m.Lower) != c.lower || len(m.Upper) != c.upper || (m.Limit != nil) != c.limit || returned != c.returned {
-			t.Errorf("%s: the plan %T has %d lower and %d upper bounds, the LIMIT %v, and RETURNING %v", c.sql, p, len(m.Lower), len(m.Upper), m.Limit, returned)
+		_, redrive := p.(*Redrive)
+		if redrive != c.redrive || len(m.Keys.Lower) != c.lower || len(m.Keys.Upper) != c.upper || (m.Limit != nil) != c.limit || returned != c.returned {
+			t.Errorf("%s: the plan %T has %d lower and %d upper bounds, the LIMIT %v, and RETURNING %v", c.sql, p, len(m.Keys.Lower), len(m.Keys.Upper), m.Limit, returned)
 		}
 		if id, has := m.Source.Tenant.Get(); !has || id != "acme" || m.Source.Every || m.Source.ID != 42 {
 			t.Errorf("%s: the plan reads the DLQ %+v, want the DLQ of w for the tenant acme", c.sql, m.Source)
@@ -237,10 +237,11 @@ func TestAWriteOfTheDLQRefusesPartsOfAnotherKind(t *testing.T) {
 		{"DELETE FROM dead_letters(1)", reasons.TypeMismatch},
 		{"DELETE FROM dead_letters(a.b.c)", reasons.TypeMismatch},
 		{"DELETE FROM dead_letters(lower('w'))", reasons.TypeMismatch},
-		{"REDRIVE CONSUMER gw WHERE typ", reasons.TypeMismatch},
-		{"REDRIVE CONSUMER gw LIMIT 'x'", reasons.TypeMismatch},
+		{"REDRIVE FROM dead_letters(gw) WHERE typ", reasons.TypeMismatch},
+		{"REDRIVE FROM dead_letters(gw) LIMIT 'x'", reasons.TypeMismatch},
 		{"DELETE FROM dead_letters(gw) LIMIT TRUE", reasons.TypeMismatch},
-		{"REDRIVE CONSUMER ev", reasons.ObjectNotFound},
+		{"REDRIVE FROM dead_letters(ev)", reasons.ObjectNotFound},
+		{"REDRIVE FROM dead_letters(1)", reasons.TypeMismatch},
 		{"DELETE FROM dead_letters(other.gw)", reasons.ObjectNotFound},
 	} {
 		_, err := dlqWriteOf(t, tenant.Key{}, c.sql)
@@ -258,5 +259,55 @@ func TestAWriteOfTheDLQRefusesPartsOfAnotherKind(t *testing.T) {
 	}
 	if want := []string{"typ STRING", "at TIMESTAMP", "n UINT64"}; !slices.Equal(names, want) {
 		t.Errorf("the columns of RETURNING are %q, want %q", names, want)
+	}
+}
+
+// A read of dead_letters(), a REDRIVE, and a DELETE FROM dead_letters()
+// narrow their read of the DLQ by the terms of the outermost AND of WHERE:
+// _event_id = <value> first, then _ordering_key = <value>, with the bounds
+// of _dead_lettered_at, and then the bounds alone. A CROSS TENANT query also
+// narrows to one tenant by <tenant key> = <value>. EXPLAIN shows the columns
+// that narrow the read.
+func TestAReadOfTheDLQNarrowsByItsKeys(t *testing.T) {
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newOneConsumer()
+	for _, x := range []struct {
+		sql   string
+		req   bind.Request
+		reads string
+	}{
+		{sql: "SELECT * FROM dead_letters(w) WHERE _event_id = $p1", reads: "CONSUMER public.w DEAD_LETTERED_AT (_event_id)"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _dead_lettered_at > $p2 AND _ordering_key = 'k' AND $p1 = _event_id", reads: "CONSUMER public.w DEAD_LETTERED_AT (_event_id)"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _ordering_key = 'k1'", reads: "CONSUMER public.w DEAD_LETTERED_AT (_ordering_key)"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _ordering_key = $p1 AND _dead_lettered_at >= $p2", reads: "CONSUMER public.w DEAD_LETTERED_AT (_ordering_key, _dead_lettered_at)"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _dead_lettered_at < $p1", reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _ordering_key = 'k1' OR _event_id = $p1", reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _ordering_key IN ('k1') AND _event_id <> $p1", reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "SELECT * FROM dead_letters(w) WHERE _ordering_key = typ", reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE FROM dead_letters(w) WHERE _ordering_key = 'k1' LIMIT 1", reads: "CONSUMER public.w DEAD_LETTERED_AT (_ordering_key)"},
+		{sql: "REDRIVE FROM dead_letters(w) AS d WHERE d._ordering_key = 'k1' AND d._dead_lettered_at BETWEEN $p1 AND $p2", reads: "CONSUMER public.w DEAD_LETTERED_AT (_ordering_key, _dead_lettered_at)"},
+		{sql: "DELETE FROM dead_letters(w) AS d WHERE d._event_id = $p1 RETURNING d.typ", reads: "CONSUMER public.w DEAD_LETTERED_AT (_event_id)"},
+		{sql: "CROSS TENANT SELECT * FROM dead_letters(w) WHERE tn = 'acme' AND _ordering_key = 'k'", req: bind.Request{Query: true}, reads: "CONSUMER public.w DEAD_LETTERED_AT (tn, _ordering_key)"},
+		{sql: "CROSS TENANT SELECT * FROM dead_letters(w) WHERE tn <> 'acme' OR tn = 'beta'", req: bind.Request{Query: true}, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+	} {
+		req := x.req
+		if !req.Query {
+			req.Tenant = tn
+		}
+		parsed, perr := syntax.Parse(x.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", x.sql, perr)
+		}
+		s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, req)
+		if err != nil {
+			t.Errorf("%s: %v", x.sql, err)
+			continue
+		}
+		if got := formatReads(Reads(Build(s.Statement))); got != x.reads {
+			t.Errorf("%s: EXPLAIN shows the reads %q, want %q", x.sql, got, x.reads)
+		}
 	}
 }

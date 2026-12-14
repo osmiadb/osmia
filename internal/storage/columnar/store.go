@@ -1,0 +1,781 @@
+// Package columnar is the Columnar Store of a shard: the .cpart files that
+// hold a read-only copy of the sealed rows of each table, by column. The KV
+// Store stays the one source of the rows. A .cpart file is a projection that
+// a shard can build again from the KV Store.
+//
+// # Files
+//
+// A Store owns one directory. Each .cpart file in it is named by the SHA-256
+// digest of its bytes, and never changes. A file holds rows of one table in
+// increasing order of the tenant part of their keys and of their Row IDs, in
+// Row Groups of at most colpart.RowGroupRows rows. A Row Group lists its
+// tenants, so a scan finds the rows of a tenant by a binary search. The
+// format is in format.go, and the encodings of the chunks in codec.go and
+// alp.go.
+//
+// The same rows and columns give the same bytes: the file holds no time and
+// no LSN, the encoders choose each encoding from the values alone, and zstd
+// runs with a fixed level and one thread. So two replicas that seal the same
+// rows hold the same files under the same names.
+//
+// # Builds
+//
+// BuildSeal and BuildRewrite write new files from rows, and change nothing
+// else: the owner of the Store installs the files that a build returns with
+// Install, or drops them with Discard. A build writes a file to a temporary
+// name, syncs it, renames it to the name of its hash, and syncs the
+// directory, so after a crash the directory holds whole files and temporary
+// files. A build starts the next file at a tenant once the file has
+// DefaultTargetFileBytes bytes, and at a Row Group when one tenant has that
+// many bytes in the file.
+//
+// # Lifetime
+//
+// Install adds files to a table and retires others. A Snapshot pins the
+// files that the tables have when it is taken. A file that Install retired
+// stays on the disk while a Snapshot pins it, and the last Close of such a
+// Snapshot removes it and syncs the directory. Open removes the temporary
+// files and the .cpart files that the owner does not name, and fails when a
+// file that it names does not exist.
+//
+// # Failures
+//
+// Each header, chunk, directory, and footer has a CRC-32C. A read that finds
+// a checksum that does not match, a file that is not whole, or an I/O error
+// calls OnCorrupt and fails with diskerr.ErrDataCorrupted: it returns no
+// part of the data. A write, a sync, a rename, or a removal that fails calls
+// OnFatalIO and fails with diskerr.ErrWriteFailed, with no second try. After
+// that the Store is broken, and each later build fails with the same error.
+// A disk that stalls is the concern of the FS that the owner gives: a Watch
+// reports it.
+//
+// # Cache
+//
+// A ChunkCache holds decoded chunks up to a fixed number of bytes, apart from
+// the block cache of the KV Store. A node shares one among its Stores. A
+// chunk is immutable once decoded, so readers share it.
+package columnar
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/colpart"
+)
+
+const (
+	partSuffix = ".cpart"
+	tmpSuffix  = ".cpart.tmp"
+)
+
+// Options configures a Store.
+type Options struct {
+	// Cache holds the decoded chunks. A Store without one makes a cache of
+	// DefaultCacheBytes of its own.
+	Cache *ChunkCache
+	// OnCorrupt is called with each error of a read that found corrupted
+	// data. The process stops on it.
+	OnCorrupt func(error)
+	// OnFatalIO is called with each error of a write, a sync, a rename, or a
+	// removal. The process stops on it.
+	OnFatalIO func(error)
+	// TargetFileBytes is the bytes of a file after which a build starts the
+	// next file, or 0 for DefaultTargetFileBytes.
+	TargetFileBytes int64
+}
+
+// LivePart names a .cpart file of a table that the owner of a Store holds.
+type LivePart struct {
+	TableID uint64
+	Hash    [sha256.Size]byte
+}
+
+// Stats describes the files of a Store.
+type Stats struct {
+	// SizeBytes is the bytes of all the .cpart files on the disk.
+	SizeBytes int64
+	// Parts is the number of the files that the tables hold.
+	Parts int
+	// PinnedBytes is the bytes of the files that no table holds: files that
+	// a Snapshot pins after Install retired them, and files that a build
+	// wrote and that Install did not add yet.
+	PinnedBytes int64
+}
+
+// Store is the Columnar Store of one directory. Its methods are safe for
+// concurrent use. The owner runs one build at a time.
+type Store struct {
+	fs          vfs.FS
+	dir         string
+	cache       *ChunkCache
+	codecs      codecs
+	onCorrupt   func(error)
+	onFatalIO   func(error)
+	targetBytes int64
+	tmpSeq      atomic.Uint64
+
+	mu     sync.Mutex
+	parts  map[[sha256.Size]byte]*part
+	tables []*tableParts
+	stats  Stats
+	broken error
+	closed bool
+}
+
+// tableParts is the files of one table, in increasing order of the tenant
+// part and the Row ID of their first rows. Install replaces the slices, so a
+// Snapshot shares them.
+type tableParts struct {
+	id    uint64
+	parts []*part
+	views []colpart.PartView
+}
+
+// ErrClosed is the error of a Store after Close.
+var ErrClosed = errors.New("the columnar store is closed")
+
+// Open opens the Store in the directory dir of fsys, and makes the directory
+// when it does not exist. live names the files of each table. Open removes
+// the temporary files and each .cpart file that live does not name, and
+// syncs the directory. It fails with diskerr.ErrDataCorrupted when a file of
+// live does not exist or is not whole, or when the directory holds a name
+// that is no file of a Store.
+func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error) {
+	s := &Store{
+		fs: fsys, dir: dir, cache: opts.Cache, onCorrupt: opts.OnCorrupt, onFatalIO: opts.OnFatalIO,
+		targetBytes: opts.TargetFileBytes, parts: map[[sha256.Size]byte]*part{},
+	}
+	if s.cache == nil {
+		s.cache = NewChunkCache(DefaultCacheBytes)
+	}
+	if s.targetBytes <= 0 {
+		s.targetBytes = DefaultTargetFileBytes
+	}
+	if err := vfs.MkdirAll(fsys, dir); err != nil {
+		return nil, s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err)))
+	}
+	names, err := fsys.List(dir)
+	if err != nil {
+		return nil, s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: %w", dir, err)))
+	}
+	want := map[[sha256.Size]byte]uint64{}
+	for _, lp := range live {
+		if t, ok := want[lp.Hash]; ok && t != lp.TableID {
+			return nil, fmt.Errorf("open the columnar store in %s: the file %s is named for the tables %d and %d", dir, fileName(lp.Hash), t, lp.TableID)
+		}
+		want[lp.Hash] = lp.TableID
+	}
+	removed := false
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		switch {
+		case strings.HasSuffix(name, tmpSuffix):
+		case strings.HasSuffix(name, partSuffix):
+			h, ok := parseName(name)
+			if !ok {
+				return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the name %q is not the hash of a .cpart file", dir, name))))
+			}
+			table, ok := want[h]
+			if !ok {
+				break
+			}
+			p, err := openPart(fsys, path, h)
+			if err != nil {
+				return nil, s.closeAll(s.corrupt(fmt.Errorf("open the columnar store in %s: %w", dir, err)))
+			}
+			if p.table != table {
+				err := diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the file %s holds the table %d, and is named for the table %d", dir, name, p.table, table))
+				return nil, s.closeAll(s.corrupt(errors.Join(err, p.f.Close())))
+			}
+			p.s, p.live = s, true
+			s.parts[h] = p
+			s.addLive(table, p)
+			s.stats.SizeBytes += p.size
+			continue
+		default:
+			return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the name %q is no file of a columnar store", dir, name))))
+		}
+		if err := fsys.Remove(path); err != nil {
+			return nil, s.closeAll(s.fatal(fmt.Errorf("open the columnar store in %s: remove %s: %w", dir, name, diskerr.WriteFailed(err))))
+		}
+		removed = true
+	}
+	for _, lp := range live {
+		if _, ok := s.parts[lp.Hash]; !ok {
+			return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the file %s of the table %d does not exist", dir, fileName(lp.Hash), lp.TableID))))
+		}
+	}
+	if removed {
+		if err := syncDir(fsys, dir); err != nil {
+			return nil, s.closeAll(s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err))))
+		}
+	}
+	return s, nil
+}
+
+// parseName returns the hash of the name of a .cpart file.
+func parseName(name string) ([sha256.Size]byte, bool) {
+	var h [sha256.Size]byte
+	hexed := strings.TrimSuffix(name, partSuffix)
+	if len(hexed) != 2*sha256.Size || strings.ToLower(hexed) != hexed {
+		return h, false
+	}
+	if _, err := hex.Decode(h[:], []byte(hexed)); err != nil {
+		return h, false
+	}
+	return h, true
+}
+
+// closeAll closes the files of the parts after Open failed, and returns err.
+func (s *Store) closeAll(err error) error {
+	for _, t := range s.tables {
+		for _, p := range t.parts {
+			err = errors.Join(err, p.f.Close())
+		}
+	}
+	return err
+}
+
+// syncDir syncs the directory dir.
+func syncDir(fsys vfs.FS, dir string) (err error) {
+	d, err := fsys.OpenDir(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, d.Close()) }()
+	return d.Sync()
+}
+
+// fatal reports err, a failure of a write, to OnFatalIO, breaks the Store,
+// and returns err.
+func (s *Store) fatal(err error) error {
+	s.mu.Lock()
+	if s.broken == nil {
+		s.broken = err
+	}
+	s.mu.Unlock()
+	if s.onFatalIO != nil {
+		s.onFatalIO(err)
+	}
+	return err
+}
+
+// corrupt reports err, a read of corrupted data, to OnCorrupt, and returns
+// err.
+func (s *Store) corrupt(err error) error {
+	if s.onCorrupt != nil {
+		s.onCorrupt(err)
+	}
+	return err
+}
+
+func (s *Store) nextTmp() uint64 { return s.tmpSeq.Add(1) }
+
+// check returns the error of a Store that cannot build. The caller holds
+// mu.
+func (s *Store) check() error {
+	if s.closed {
+		return ErrClosed
+	}
+	return s.broken
+}
+
+// addLive adds p to the files of the table id. The caller holds mu.
+func (s *Store) addLive(id uint64, p *part) {
+	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+	if !ok {
+		s.tables = slices.Insert(s.tables, i, &tableParts{id: id})
+	}
+	t := s.tables[i]
+	parts := append(slices.Clone(t.parts), p)
+	slices.SortFunc(parts, compareFirstRows)
+	t.parts, t.views = parts, viewsOf(parts)
+	s.stats.Parts++
+}
+
+func compareFirstRows(a, b *part) int {
+	if c := bytes.Compare(a.info.MinTenant, b.info.MinTenant); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.rgs[0].spans[0].MinRowID, b.rgs[0].spans[0].MinRowID); c != 0 {
+		return c
+	}
+	return bytes.Compare(a.hash[:], b.hash[:])
+}
+
+func viewsOf(parts []*part) []colpart.PartView {
+	views := make([]colpart.PartView, len(parts))
+	for i, p := range parts {
+		views[i] = p
+	}
+	return views
+}
+
+// table returns the files of the table id, or nil. The caller holds mu.
+func (s *Store) table(id uint64) *tableParts {
+	i, ok := slices.BinarySearchFunc(s.tables, id, func(t *tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+	if !ok {
+		return nil
+	}
+	return s.tables[i]
+}
+
+// commitFile renames the written file tmp of the table to the name of the
+// hash of info, syncs the directory, and pins the file for the build. When
+// the Store has a file with that hash, the bytes are the same, and it
+// removes tmp and pins that file.
+func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
+	name := filepath.Join(s.dir, fileName(info.Hash))
+	s.mu.Lock()
+	if err := s.check(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if p, ok := s.parts[info.Hash]; ok {
+		p.pins++
+		s.mu.Unlock()
+		if err := s.fs.Remove(tmp); err != nil {
+			return s.fatal(fmt.Errorf("remove the .cpart file %s: %w", tmp, diskerr.WriteFailed(err)))
+		}
+		return nil
+	}
+	// The entry holds the name while the file moves to it, so that no
+	// release removes a file of the same name in between.
+	p := &part{s: s, hash: info.Hash, name: name, size: int64(info.SizeBytes), table: table, pins: 1}
+	s.parts[info.Hash] = p
+	s.mu.Unlock()
+	if err := s.fs.Rename(tmp, name); err != nil {
+		return s.fatal(fmt.Errorf("rename the .cpart file %s to %s: %w", tmp, name, diskerr.WriteFailed(err)))
+	}
+	if err := syncDir(s.fs, s.dir); err != nil {
+		return s.fatal(fmt.Errorf("sync the columnar store in %s: %w", s.dir, diskerr.WriteFailed(err)))
+	}
+	opened, err := openPart(s.fs, name, info.Hash)
+	if err != nil {
+		return s.corrupt(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p.f, p.h, p.rgs, p.info = opened.f, opened.h, opened.rgs, opened.info
+	s.stats.SizeBytes += p.size
+	s.stats.PinnedBytes += p.size
+	return nil
+}
+
+// release drops a pin of p, and removes its file when no table holds it and
+// nothing pins it. The caller holds mu. The removal runs under mu, so that a
+// build that writes a file of the same name waits for it.
+func (s *Store) release(p *part) error {
+	p.pins--
+	if p.pins > 0 || p.live {
+		return nil
+	}
+	return s.remove(p)
+}
+
+// remove removes the file of p, which no table holds and nothing pins. The
+// caller holds mu.
+func (s *Store) remove(p *part) error {
+	delete(s.parts, p.hash)
+	s.stats.SizeBytes -= p.size
+	s.stats.PinnedBytes -= p.size
+	var errs []error
+	if p.f != nil {
+		if err := p.f.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := s.fs.Remove(p.name); err != nil {
+		errs = append(errs, err)
+	} else if err := syncDir(s.fs, s.dir); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		err := fmt.Errorf("remove the .cpart file %s: %w", p.name, diskerr.WriteFailed(errors.Join(errs...)))
+		if s.broken == nil {
+			s.broken = err
+		}
+		if s.onFatalIO != nil {
+			s.onFatalIO(err)
+		}
+		return err
+	}
+	return nil
+}
+
+// Install adds the files add, which a build of this Store returned, to the
+// table tableID, and retires its files retire, in one step: a Snapshot
+// either has all of the change or none of it. It consumes the pin of the
+// build on each file of add. A retired file stays on the disk until no
+// Snapshot pins it.
+func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	t := s.table(tableID)
+	for _, h := range add {
+		p, ok := s.parts[h]
+		if !ok || p.live || p.pins == 0 || p.table != tableID || p.f == nil {
+			return fmt.Errorf("install the .cpart file %s in the table %d: it is not a file that a build of the table returned", fileName(h), tableID)
+		}
+	}
+	var gone []*part
+	for _, h := range retire {
+		p, ok := s.parts[h]
+		if !ok || !p.live || p.table != tableID || t == nil || !slices.Contains(t.parts, p) {
+			return fmt.Errorf("retire the .cpart file %s of the table %d: the table does not hold it", fileName(h), tableID)
+		}
+		gone = append(gone, p)
+	}
+	for _, h := range add {
+		p := s.parts[h]
+		p.live = true
+		p.pins--
+		s.stats.PinnedBytes -= p.size
+		s.addLive(tableID, p)
+	}
+	if len(gone) > 0 {
+		t = s.table(tableID)
+		parts := slices.DeleteFunc(slices.Clone(t.parts), func(p *part) bool { return slices.Contains(gone, p) })
+		t.parts, t.views = parts, viewsOf(parts)
+		if len(parts) == 0 {
+			s.tables = slices.DeleteFunc(s.tables, func(x *tableParts) bool { return x == t })
+		}
+	}
+	var errs []error
+	for _, p := range gone {
+		p.live = false
+		s.stats.Parts--
+		s.stats.PinnedBytes += p.size
+		if p.pins == 0 {
+			errs = append(errs, s.remove(p))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Discard drops the pins of a build on the files hashes, which Install did
+// not add, and removes each file that nothing else pins.
+func (s *Store) Discard(hashes [][sha256.Size]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for _, h := range hashes {
+		p, ok := s.parts[h]
+		if !ok || p.pins == 0 {
+			errs = append(errs, fmt.Errorf("discard the .cpart file %s: no build pins it", fileName(h)))
+			continue
+		}
+		errs = append(errs, s.release(p))
+	}
+	return errors.Join(errs...)
+}
+
+// Stats returns the sizes of the files of the Store.
+func (s *Store) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
+}
+
+// Snapshot pins the files that the tables hold now. They stay on the disk
+// until Close of the Snapshot.
+func (s *Store) Snapshot() colpart.Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := &snapshot{s: s, tables: make([]tableParts, len(s.tables))}
+	for i, t := range s.tables {
+		snap.tables[i] = *t
+		for _, p := range t.parts {
+			p.pins++
+		}
+	}
+	return snap
+}
+
+// snapshot is a Snapshot of a Store.
+type snapshot struct {
+	s      *Store
+	tables []tableParts
+	closed atomic.Bool
+}
+
+// TableProjection returns the files of the table tableID.
+func (sn *snapshot) TableProjection(tableID uint64) colpart.TableProjection {
+	i, ok := slices.BinarySearchFunc(sn.tables, tableID, func(t tableParts, id uint64) int { return cmp.Compare(t.id, id) })
+	if !ok {
+		return projection(nil)
+	}
+	return projection(sn.tables[i].views)
+}
+
+// Close releases the files. A second Close does nothing.
+func (sn *snapshot) Close() {
+	if sn.closed.Swap(true) {
+		return
+	}
+	s := sn.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range sn.tables {
+		for _, p := range t.parts {
+			// A failure of the removal reached OnFatalIO.
+			_ = s.release(p)
+		}
+	}
+}
+
+// projection is the files of one table in a Snapshot.
+type projection []colpart.PartView
+
+// Parts returns the files.
+func (p projection) Parts() []colpart.PartView { return p }
+
+// Close closes the files of the Store. It does not remove a file.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	var errs []error
+	for _, p := range s.partsSorted() {
+		if p.f != nil {
+			errs = append(errs, p.f.Close())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// partsSorted returns the parts of the Store in the order of their hashes.
+// The caller holds mu.
+func (s *Store) partsSorted() []*part {
+	keys := slices.SortedFunc(maps.Keys(s.parts), func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
+	out := make([]*part, len(keys))
+	for i, k := range keys {
+		out[i] = s.parts[k]
+	}
+	return out
+}
+
+// BuildSeal writes the rows that next gives into new .cpart files of the
+// table tableID with the columns cols, in increasing order of their IDs.
+// next fills the row r and returns true, or returns false after the last
+// row. The rows come in increasing order of their tenant part and their Row
+// ID. BuildSeal returns the files that it wrote, each pinned until Install
+// or Discard. It installs nothing.
+func (s *Store) BuildSeal(tableID uint64, cols []Column, next func(r *Row) (bool, error)) ([]PartInfo, error) {
+	s.mu.Lock()
+	err := s.check()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	w, err := newWriter(s, tableID, cols)
+	if err != nil {
+		return nil, err
+	}
+	var r Row
+	for {
+		r = Row{Values: r.Values[:0]}
+		ok, err := next(&r)
+		if err == nil && ok {
+			err = w.add(&r)
+		}
+		if err != nil {
+			return nil, errors.Join(err, w.abort())
+		}
+		if !ok {
+			break
+		}
+	}
+	return w.close()
+}
+
+// BuildRewrite writes the rows of the files olds of the table tableID into
+// new .cpart files with the columns cols, in increasing order of their IDs.
+// For each row of olds, in increasing order of the tenant part and the Row
+// ID, it fills r with the row and calls keep. A value of r is that of the
+// old file when present holds true for its column; else the old file does
+// not hold it, because the column was added after the file, or because the
+// STRING value is oversized, and keep sets it. keep may change any value,
+// and returns false to leave the row out. BuildRewrite returns the files
+// that it wrote, none when it kept no row, each pinned until Install or
+// Discard. It installs nothing, and retires nothing.
+func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]byte, keep func(r *Row, present []bool) (bool, error)) ([]PartInfo, error) {
+	var srcs []*rewriteSource
+	s.mu.Lock()
+	err := s.check()
+	for _, h := range olds {
+		if err != nil {
+			break
+		}
+		p, ok := s.parts[h]
+		if !ok || p.table != tableID || p.f == nil {
+			err = fmt.Errorf("rewrite the .cpart file %s of the table %d: the store does not hold it", fileName(h), tableID)
+			break
+		}
+		p.pins++
+		srcs = append(srcs, &rewriteSource{p: p})
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, src := range srcs {
+			// A failure of the removal reached OnFatalIO.
+			_ = s.release(src.p)
+		}
+	}()
+	if err != nil {
+		return nil, err
+	}
+	w, err := newWriter(s, tableID, cols)
+	if err != nil {
+		return nil, err
+	}
+	present := make([]bool, len(cols))
+	var r Row
+	for {
+		var cur *rewriteSource
+		for _, src := range srcs {
+			if err := src.fill(); err != nil {
+				return nil, errors.Join(err, w.abort())
+			}
+			if src.done() {
+				continue
+			}
+			if cur == nil || cur.compare(src) > 0 {
+				cur = src
+			}
+		}
+		if cur == nil {
+			break
+		}
+		cur.row(&r, cols, present)
+		cur.i++
+		ok, err := keep(&r, present)
+		if err == nil && ok {
+			err = w.add(&r)
+		}
+		if err != nil {
+			return nil, errors.Join(err, w.abort())
+		}
+	}
+	return w.close()
+}
+
+// rewriteSource reads the rows of one file for BuildRewrite, a Row Group at
+// a time, without the cache.
+type rewriteSource struct {
+	p      *part
+	rg     int
+	i      int
+	loaded bool
+	sys    [sysChunks]*block
+	cols   map[uint64]*block
+	span   int
+}
+
+// fill loads the Row Group of the next row.
+func (r *rewriteSource) fill() error {
+	for !r.done() && (!r.loaded || r.i == r.p.rgs[r.rg].rows) {
+		if r.loaded {
+			r.rg++
+			r.i, r.span, r.loaded = 0, 0, false
+			continue
+		}
+		for j, id := range [sysChunks]uint64{sysRowID, sysPK, sysKVBytes} {
+			b, err := r.p.load(r.rg, id, false)
+			if err != nil {
+				return err
+			}
+			r.sys[j] = b
+		}
+		r.cols = map[uint64]*block{}
+		for _, c := range r.p.h.cols {
+			b, err := r.p.load(r.rg, c.ID, false)
+			if err != nil {
+				return err
+			}
+			r.cols[c.ID] = b
+		}
+		r.loaded = true
+	}
+	return nil
+}
+
+func (r *rewriteSource) done() bool { return r.rg >= len(r.p.rgs) }
+
+// tenant returns the tenant part of the next row.
+func (r *rewriteSource) tenant() []byte {
+	spans := r.p.rgs[r.rg].spans
+	for r.span < len(spans)-1 && uint32(r.i) >= spans[r.span].StartRow+spans[r.span].RowCount {
+		r.span++
+	}
+	return spans[r.span].EncTenant
+}
+
+// compare compares the next rows of r and o.
+func (r *rewriteSource) compare(o *rewriteSource) int {
+	if c := bytes.Compare(r.tenant(), o.tenant()); c != 0 {
+		return c
+	}
+	return cmp.Compare(r.sys[0].u64[r.i], o.sys[0].u64[o.i])
+}
+
+// row fills out with the next row for the columns cols.
+func (r *rewriteSource) row(out *Row, cols []Column, present []bool) {
+	out.EncTenant = append(out.EncTenant[:0], r.tenant()...)
+	out.RowID = r.sys[0].u64[r.i]
+	out.PK = append(out.PK[:0], r.sys[1].str(r.i)...)
+	out.KVBytes = uint32(r.sys[2].u64[r.i])
+	out.Values = slices.Grow(out.Values[:0], len(cols))[:len(cols)]
+	for j, c := range cols {
+		v := &out.Values[j]
+		*v = Value{}
+		ci, ok := r.p.column(c.ID)
+		b := r.cols[c.ID]
+		if !ok || r.p.h.cols[ci].Kind != c.Kind || b.oversized.has(r.i) {
+			present[j] = false
+			continue
+		}
+		present[j] = true
+		if b.nulls.has(r.i) {
+			v.Null = true
+			continue
+		}
+		switch c.Kind {
+		case colpart.KindBool:
+			v.Bool = b.bools[r.i]
+		case colpart.KindInt64:
+			v.Int64 = b.i64[r.i]
+		case colpart.KindUint64:
+			v.Uint64 = b.u64[r.i]
+		case colpart.KindFloat64:
+			v.Float64 = b.f64[r.i]
+		case colpart.KindDecimal:
+			v.Decimal = b.dec[r.i]
+		case colpart.KindBytes16:
+			v.Bytes16 = b.b16[r.i]
+		case colpart.KindString:
+			v.String = b.str(r.i)
+		case colpart.KindInvalid:
+		}
+	}
+}

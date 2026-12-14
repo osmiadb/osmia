@@ -50,11 +50,12 @@ type TenantSpan struct {
 }
 
 // ZoneMap is the range of the values of one column in a Row Group. Min and
-// Max are encoded so that bytes.Compare orders them as the values. A long
-// value is cut, and the cut Min and Max still hold every value between them.
+// Max are encoded so that bytes.Compare orders them as the values, as
+// Int64Bound and the other Bound functions encode them. A long value is cut,
+// and the cut Min and Max still hold every value between them.
 type ZoneMap struct {
-	// HasMinMax is false when each value of the column is NULL, or a STRING
-	// value that the projection does not hold.
+	// HasMinMax is false when each value of the column is NULL. A STRING
+	// value that the projection does not hold still counts in Min and Max.
 	HasMinMax bool
 	Min, Max  []byte
 	// NullCount is the number of rows whose value is NULL.

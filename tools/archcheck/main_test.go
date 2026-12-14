@@ -194,6 +194,12 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		// The binder evaluates expressions over the column batches of format.
 		{ImportPath: prefix + "queryprocessor/sql/bind", Imports: []string{prefix + "format/colpart"}},
 		{ImportPath: prefix + "queryprocessor/sql/plan", Imports: []string{prefix + "format/colpart"}},
+		// The State Machine and the node own the Columnar Store, which uses
+		// the format packages and no other storage package.
+		{ImportPath: prefix + "storage/statemachine", Imports: []string{prefix + "storage/columnar"}},
+		{ImportPath: prefix + "node", Imports: []string{prefix + "storage/columnar"}},
+		{ImportPath: prefix + "storage/columnar", Imports: []string{prefix + "format/colpart", prefix + "storage/kv"}},
+		{ImportPath: prefix + "queryprocessor/access", Imports: []string{prefix + "storage/columnar"}},
 		// Foundation, gen, grouping dirs, unclassified packages, and test-only helpers.
 		{ImportPath: prefix + "gen/defs/keys", Imports: []string{prefix + "dberr"}},
 		{ImportPath: prefix + "dberr", Imports: []string{prefix + "node"}},
@@ -216,6 +222,8 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/format/logentry (component format) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
 		"internal/format/logentry (component format) imports internal/storage/kv (component storage/kv), which is not in its allowed dependencies",
 		"internal/queryprocessor/sql/plan (component queryprocessor/sql/plan) imports internal/format/colpart (component format), which is not in its allowed dependencies",
+		"internal/storage/columnar (component storage/columnar) imports internal/storage/kv (component storage/kv), which is not in its allowed dependencies",
+		"internal/queryprocessor/access of Query Processor imports internal/storage/columnar of Storage; responsibilities do not import each other",
 		"internal/gen/defs/keys imports internal/dberr; generated packages under internal/gen use no other internal package",
 		"internal/dberr imports internal/node; foundation packages use only foundation packages and internal/gen",
 		"internal/storage/stream imports internal/storage/kv/kvtest, which only test files use",

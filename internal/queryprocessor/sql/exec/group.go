@@ -46,7 +46,8 @@ type groups struct {
 // max or percentile keeps until the Group ends. Then it passes the row of
 // each group, in the order of the first rows of the groups. A Group with
 // Fill counts its buckets before it reads a row, and passes the rows as
-// passFilled does.
+// passFilled does. A Group of a CROSS TENANT query whose input reads each
+// Data Shard apart runs on the shards at one time, as groupShards does.
 func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) error {
 	var bs *buckets
 	if n.Fill != nil {
@@ -57,8 +58,32 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 	}
 	scope := r.acct.Scope()
 	defer scope.Release()
-	all := groups{acct: scope, seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
-	err := r.rows(n.Input, env, left, func(row []types.Value, _ int) (bool, error) {
+	all := newGroups(scope)
+	var err error
+	if views := r.shardViews(n, left); views != nil {
+		err = r.groupShards(n, env, views, &all)
+	} else {
+		err = r.feed(n, env, left, &all)
+	}
+	if err != nil {
+		return err
+	}
+	if bs != nil {
+		return r.passFilled(n.Aggregates, bs, &all, out)
+	}
+	return r.passGroups(n, &all, out)
+}
+
+// newGroups returns the groups of a Group with no row, which count what
+// they hold in acct.
+func newGroups(acct *account.Statement) groups {
+	return groups{acct: acct, seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
+}
+
+// feed reads every row of the input of the Group n, and adds it to its
+// group of all, as group says.
+func (r *run) feed(n *plan.Group, env *bind.Env, left []types.Value, all *groups) error {
+	return r.rows(n.Input, env, left, func(row []types.Value, _ int) (bool, error) {
 		keys := make([]types.Value, len(n.Keys))
 		for i, k := range n.Keys {
 			v, err := k.Eval(row, env)
@@ -100,13 +125,6 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 		}
 		return true, nil
 	})
-	if err != nil {
-		return err
-	}
-	if bs != nil {
-		return r.passFilled(n.Aggregates, bs, &all, out)
-	}
-	return r.passGroups(n, &all, out)
 }
 
 // take adds the value v, which is not NULL unless a is count(*), to the

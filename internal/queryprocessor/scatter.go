@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -417,6 +418,9 @@ type MultiView struct {
 	// global otherwise.
 	shared     *shardSnap
 	dataShards []*shardSnap
+	// only is the Data Shard of a view that ShardViews returns, which reads
+	// the keys of the tenants of that shard alone, and nil otherwise.
+	only *shardSnap
 	// cross is true for a CROSS TENANT query, which reads no event with no
 	// tenant.
 	cross bool
@@ -444,7 +448,37 @@ type MultiView struct {
 	writeErr   error
 }
 
-var _ exec.Txn = (*MultiView)(nil)
+var (
+	_ exec.Txn        = (*MultiView)(nil)
+	_ exec.ShardedTxn = (*MultiView)(nil)
+)
+
+// ShardViews returns a view of each Data Shard of a CROSS TENANT query that
+// reads several, in the order of mv.dataShards, and nil otherwise. A view is
+// a MultiView over the snapshots of mv: it reads the keys of the tenants of
+// its shard alone, and the other keys as mv does. Each view has its own
+// account of the transaction and its own record of the tenant types of the
+// tables, so the views run at one time, while mv waits for them. The
+// account checks the snapshots of mv, which the end of mv ends.
+func (mv *MultiView) ShardViews() []exec.ShardView {
+	if !mv.cross || mv.only != nil || len(mv.dataShards) < 2 {
+		return nil
+	}
+	views := make([]exec.ShardView, len(mv.dataShards))
+	for i, sn := range mv.dataShards {
+		acct := mv.acct.Request().Transaction(mv.checkExpired)
+		views[i] = exec.ShardView{Account: acct, Txn: &MultiView{
+			router: mv.router, ctx: mv.ctx, cancel: mv.cancel,
+			meta: mv.meta, global: mv.global, shared: mv.shared,
+			dataShards: []*shardSnap{sn}, only: sn, cross: mv.cross,
+			byID: mv.byID, all: mv.all,
+			snapshots: mv.snapshots, catalog: mv.catalog, catalogs: mv.catalogs,
+			tableType: maps.Clone(mv.tableType),
+			acct:      acct,
+		}}
+	}
+	return views
+}
 
 // queryScatterPage runs the Query parsed over the shards that its scope
 // reads, from the Processor of Meta: the Data Shard of the tenant of req
@@ -990,7 +1024,8 @@ func isMetaKind(k keys.Kind) bool {
 
 func isTableDataKind(k keys.Kind) bool {
 	switch k {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.RowIdCounter, keys.RowIdMap:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.RowIdCounter, keys.RowIdMap,
+		keys.ColumnarWatermark, keys.ColumnarMark:
 		return true
 	}
 	return false
@@ -1056,6 +1091,18 @@ func singleTenantRange(k keys.Kind, lower, upper []byte, typeID uint64) (keyspac
 		tableID, kt, _, err = keyspace.DecodeRowIdMapPrefix(lower, typeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.RowIdMapSpan(tableID, kt.Scope())
+		}
+	case keys.ColumnarWatermark:
+		var tableID uint64
+		tableID, kt, err = keyspace.DecodeColumnarWatermarkKey(lower, typeID)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.ColumnarWatermarkSpan(tableID, kt.Scope())
+		}
+	case keys.ColumnarMark:
+		var tableID uint64
+		tableID, kt, _, err = keyspace.DecodeColumnarMarkPrefix(lower, typeID)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.ColumnarMarkSpan(tableID, kt.Scope())
 		}
 	case keys.StreamEvent:
 		var streamID uint64
@@ -1237,23 +1284,29 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		_, kt, err = keyspace.DecodeRowIdCounterKey(key, typ)
 	case keys.RowIdMap:
 		_, kt, _, err = keyspace.DecodeRowIdMapKey(key, typ)
+	case keys.ColumnarWatermark:
+		_, kt, err = keyspace.DecodeColumnarWatermarkKey(key, typ)
+	case keys.ColumnarMark:
+		_, kt, _, err = keyspace.DecodeColumnarMarkKey(key, typ)
 	}
 	if err != nil {
 		return nil, err
 	}
-	id, ok := kt.ID()
-	if !ok {
+	if !kt.HasTenant() {
 		return nil, fmt.Errorf("table %d key has no tenant ID", tableID)
 	}
-	sh, err := mv.router.ShardForTenant(kt.TypeID(), id)
-	if err != nil {
-		return nil, err
+	return mv.viewShard(kt)
+}
+
+// viewShard returns the snapshot of the Data Shard of the tenant kt, which
+// holds the keys of the tenant in tables, or nil for a view of ShardViews
+// whose shard is another: the view reads no key of the tenant.
+func (mv *MultiView) viewShard(kt keyspace.Tenant) (*shardSnap, error) {
+	sn, err := mv.tenantShard(kt)
+	if err != nil || mv.only == nil || sn == mv.only {
+		return sn, err
 	}
-	sn, ok := mv.byID[sh.ID()]
-	if !ok {
-		return nil, fmt.Errorf("shard %q snapshot was not opened for tenant %q", sh.ID(), id)
-	}
-	return sn, nil
+	return nil, nil
 }
 
 // Get returns the value at key, routing in O(1) to the single owning shard.
@@ -1266,7 +1319,7 @@ func (mv *MultiView) get(key []byte) (value []byte, found bool, err error) {
 		return nil, false, err
 	}
 	sn, err := mv.shardForKey(key)
-	if err != nil {
+	if err != nil || sn == nil {
 		return nil, false, err
 	}
 	err = sn.read(func(v View) error {
@@ -1342,14 +1395,9 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 		return mv.scanSingleWith(mv.shared, lower, upper, fn, getScanner)
 	}
 	if kt, single := singleTenantRange(kind, lower, upper, typ); single {
-		tid, _ := kt.ID()
-		sh, err := mv.router.ShardForTenant(kt.TypeID(), tid)
-		if err != nil {
+		sn, err := mv.viewShard(kt)
+		if err != nil || sn == nil {
 			return err
-		}
-		sn, ok := mv.byID[sh.ID()]
-		if !ok {
-			return fmt.Errorf("shard %q snapshot was not opened for tenant %q", sh.ID(), tid)
 		}
 		return mv.scanSingleWith(sn, lower, upper, fn, getScanner)
 	}
@@ -1407,14 +1455,9 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 		return mv.scanSingleReverseWith(mv.shared, lower, upper, fn, getScanner)
 	}
 	if kt, single := singleTenantRange(kind, lower, upper, typ); single {
-		tid, _ := kt.ID()
-		sh, err := mv.router.ShardForTenant(kt.TypeID(), tid)
-		if err != nil {
+		sn, err := mv.viewShard(kt)
+		if err != nil || sn == nil {
 			return err
-		}
-		sn, ok := mv.byID[sh.ID()]
-		if !ok {
-			return fmt.Errorf("shard %q snapshot was not opened for tenant %q", sh.ID(), tid)
 		}
 		return mv.scanSingleReverseWith(sn, lower, upper, fn, getScanner)
 	}

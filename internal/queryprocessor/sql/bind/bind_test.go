@@ -2,6 +2,8 @@ package bind
 
 import (
 	"errors"
+	"math/rand/v2"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -556,5 +558,109 @@ func TestACorrelatedSubqueryAcrossTenantsPinsTheTenant(t *testing.T) {
 		if got := reasonOf(err); got != c.want {
 			t.Errorf("bind %q: %v, want the reason %v", c.sql, err, c.want)
 		}
+	}
+}
+
+// approx_count_distinct takes a value of each type that = compares, also
+// JSON, Array, Map, and Struct, and returns INT64. approx_percentile takes
+// INT64, UINT64, DECIMAL, and FLOAT64, and returns Nullable(FLOAT64). Its
+// quantile is a numeric literal from 0 to 1, as the quantile of percentile:
+// another literal fails with VALUE_OUT_OF_RANGE, and another expression with
+// TYPE_MISMATCH. Neither takes DISTINCT.
+func TestTheSketchAggregatesBind(t *testing.T) {
+	var n int
+	cat := oneTable{t: tableOf(t, [][2]string{
+		{"id", "INT64"}, {"u", "UINT64"}, {"d", "DECIMAL(10, 2)"}, {"f", "FLOAT64"}, {"j", "JSON"},
+		{"a", "Array(STRING)"}, {"m", "Map(STRING, INT64)"}, {"s", "Struct(x INT64, y Nullable(STRING))"}, {"b", "BOOL"},
+	}), reads: &n}
+	q := selectIn(t, "SELECT approx_count_distinct(j) AS j, approx_count_distinct(a) AS a, approx_count_distinct(m) AS m, approx_count_distinct(s) AS s, "+
+		"approx_percentile(id, 0.5) AS pi, approx_percentile(u, 0) AS pu, approx_percentile(d, 1) AS pd, approx_percentile(f, 0.99) AS pf FROM t", cat).Query
+	if got, want := columnsText(q.Columns), "j:INT64 a:INT64 m:INT64 s:INT64 pi:Nullable(FLOAT64) pu:Nullable(FLOAT64) pd:Nullable(FLOAT64) pf:Nullable(FLOAT64)"; got != want {
+		t.Errorf("the columns are %s, want %s", got, want)
+	}
+	for _, a := range q.Aggregates {
+		if !a.Keeps() || !a.Mergeable() {
+			t.Errorf("a sketch aggregate Keeps %t and is Mergeable %t, want both", a.Keeps(), a.Mergeable())
+		}
+	}
+	for sql, want := range map[string]reasons.Error{
+		"SELECT approx_percentile(f, 1.5) AS v FROM t":                  reasons.ValueOutOfRange,
+		"SELECT approx_percentile(f, -0.1) AS v FROM t":                 reasons.ValueOutOfRange,
+		"SELECT approx_percentile(f, -0.0) AS v FROM t":                 {},
+		"SELECT approx_percentile(f, f) AS v FROM t":                    reasons.TypeMismatch,
+		"SELECT approx_percentile(f, $p1) AS v FROM t":                  reasons.TypeMismatch,
+		"SELECT approx_percentile(j, 0.5) AS v FROM t":                  reasons.TypeMismatch,
+		"SELECT approx_percentile(b, 0.5) AS v FROM t":                  reasons.TypeMismatch,
+		"SELECT approx_count_distinct(DISTINCT id) AS v FROM t":         reasons.SqlSyntax,
+		"SELECT approx_percentile(DISTINCT f, 0.5) AS v FROM t":         reasons.SqlSyntax,
+		"SELECT approx_count_distinct(id) FILTER (WHERE b) AS v FROM t": {},
+	} {
+		_, err := bindIn(t, sql, cat, cat)
+		if got := reasonOf(err); got != want {
+			t.Errorf("%s fails with %v, want %v", sql, got, want)
+		}
+	}
+}
+
+// The state of each Mergeable aggregate over values split into parts, which
+// merge in any order, has the result and keeps the bytes of the state that
+// took all the values. A state with no value keeps no byte. count with
+// DISTINCT is not Mergeable.
+func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
+	r := rand.New(rand.NewPCG(41, 42))
+	for _, c := range []struct {
+		typ, sql string
+		value    func() types.Value
+	}{
+		{"INT64", "SELECT count(*) AS a, count(c) AS b, sum(c) AS s, avg(c) AS v, min(c) AS mn, max(c) AS mx, percentile(c, 0.3) AS p, approx_count_distinct(c) AS d, approx_percentile(c, 0.7) AS ap FROM t",
+			func() types.Value { return types.Int64Value(r.Int64N(5000) - 2500) }},
+		{"DECIMAL(10, 2)", "SELECT sum(c) AS s, avg(c) AS v, min(c) AS mn, max(c) AS mx, approx_count_distinct(c) AS d, approx_percentile(c, 0.5) AS ap FROM t",
+			func() types.Value { return types.DecimalValue(decimalOf38(t, strconv.Itoa(r.IntN(100000))+".5")) }},
+		{"FLOAT64", "SELECT min(c) AS mn, max(c) AS mx, percentile(c, 0.9) AS p, approx_count_distinct(c) AS d, approx_percentile(c, 0.01) AS ap FROM t",
+			func() types.Value { return types.Float64Value(r.NormFloat64() * 1e6) }},
+		{"STRING", "SELECT min(c) AS mn, max(c) AS mx, approx_count_distinct(c) AS d FROM t",
+			func() types.Value { return types.StringValue(strconv.Itoa(r.IntN(4000))) }},
+	} {
+		aggs := aggregatesOf(t, c.typ, c.sql)
+		values := make([]types.Value, 3000)
+		for i := range values {
+			values[i] = c.value()
+		}
+		env := &Env{Work: unlimited{}}
+		for _, a := range aggs {
+			if !a.Mergeable() {
+				t.Fatalf("%s: an aggregate is not Mergeable", c.sql)
+			}
+			whole := a.Start()
+			parts := make([]State, 5)
+			for i := range parts {
+				parts[i] = a.Start()
+			}
+			for _, v := range values {
+				if err := whole.Add(v, env); err != nil {
+					t.Fatal(err)
+				}
+				if err := parts[r.IntN(len(parts)-1)].Add(v, env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			merged := a.Start()
+			if merged.KeptBytes() != 0 {
+				t.Fatalf("%s: a state with no value keeps %d bytes", c.sql, merged.KeptBytes())
+			}
+			for _, i := range r.Perm(len(parts)) {
+				if err := merged.Merge(&parts[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want, werr := whole.Result()
+			got, gerr := merged.Result()
+			if werr != nil || gerr != nil || !types.Identical(got, want) || merged.KeptBytes() != whole.KeptBytes() {
+				t.Fatalf("%s of %s: the merged state gives %v (%v) and keeps %d bytes, want %v (%v) and %d bytes", c.sql, c.typ, got, gerr, merged.KeptBytes(), want, werr, whole.KeptBytes())
+			}
+		}
+	}
+	if aggregatesOf(t, "INT64", "SELECT count(DISTINCT c) AS d FROM t")[0].Mergeable() {
+		t.Fatal("count(DISTINCT c) is Mergeable")
 	}
 }

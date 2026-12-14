@@ -157,3 +157,39 @@ func TestMeanPanicsForNoValuesAndAScaleOutOfRange(t *testing.T) {
 		}()
 	}
 }
+
+// A Sum that merges the sums of the parts of a list of values, split at
+// random and merged in a random order, has the Total and the Mean of the
+// Sum that took all of them, also when the sum of a part has more than 38
+// digits or no Decimal holds it.
+func TestSumMergeOfPartsIsTheSumOfAll(t *testing.T) {
+	r := rand.New(rand.NewPCG(seed, 31))
+	for range 2000 {
+		p := 1 + r.IntN(decimal.MaxDigits)
+		s := r.IntN(p + 1)
+		n := 1 + r.IntN(100)
+		parts := make([]decimal.Sum, 1+r.IntN(8))
+		var all decimal.Sum
+		for range n {
+			// Each part takes values of its own scale, so the merge
+			// scales the sums.
+			d := mustParse(t, columnSample(r, p, r.IntN(s+1)))
+			all.Add(d)
+			parts[r.IntN(len(parts))].Add(d)
+		}
+		var merged decimal.Sum
+		for _, i := range r.Perm(len(parts)) {
+			merged.Merge(parts[i])
+		}
+		wantTotal, wantOK := all.Total()
+		gotTotal, gotOK := merged.Total()
+		if gotOK != wantOK || gotOK && gotTotal.Compare(wantTotal) != 0 {
+			t.Fatalf("the merged sum of %d values in %d parts is %s (%t), want %s (%t)", n, len(parts), gotTotal.Format(gotTotal.Scale()), gotOK, wantTotal.Format(wantTotal.Scale()), wantOK)
+		}
+		wantMean, wantOK := all.Mean(uint64(n), s)
+		gotMean, gotOK := merged.Mean(uint64(n), s)
+		if gotOK != wantOK || gotOK && gotMean.Compare(wantMean) != 0 {
+			t.Fatalf("the merged mean of %d values in %d parts differs from the mean of the one sum", n, len(parts))
+		}
+	}
+}

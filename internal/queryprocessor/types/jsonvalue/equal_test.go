@@ -20,8 +20,9 @@ func mustParse(t *testing.T, text string) string {
 }
 
 // = ignores the order of the keys, and compares numbers by their value and
-// strings by their characters. Two equal documents write the same hash, and
-// two documents that are not equal write different hashes.
+// strings by their characters. Two equal documents write the same hash and
+// append the same canonical bytes, and two documents that are not equal
+// write different hashes and append different bytes.
 func TestEqualComparesTheContent(t *testing.T) {
 	seed := maphash.MakeSeed()
 	hash := func(doc string) uint64 {
@@ -83,6 +84,9 @@ func TestEqualComparesTheContent(t *testing.T) {
 		}
 		if got := hash(a) == hash(b); got != c.want {
 			t.Errorf("the hashes of %s and %s are equal: %t, want %t", a, b, got, c.want)
+		}
+		if got := string(AppendCanonical(nil, a)) == string(AppendCanonical(nil, b)); got != c.want {
+			t.Errorf("the canonical bytes of %s and %s are equal: %t, want %t", a, b, got, c.want)
 		}
 	}
 }

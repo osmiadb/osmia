@@ -196,55 +196,57 @@ func Lookup(name string) (Function, bool) {
 
 // All returns every function, in the order of the list.
 func All() []Function {
-	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, LastInsertValue, Count, Sum, Avg, Min, Max, Percentile, Unnest, DeadLetters, ScheduledEvents}
+	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, LastInsertValue, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents}
 }
 
 // The functions of the list, in the order of the list.
 var (
-	NonNull         = Function{1}  // non_null
-	Lower           = Function{2}  // lower
-	Upper           = Function{3}  // upper
-	CharLength      = Function{4}  // char_length
-	ByteLength      = Function{5}  // byte_length
-	Trim            = Function{6}  // trim
-	Substring       = Function{7}  // substring
-	Abs             = Function{8}  // abs
-	Round           = Function{9}  // round
-	RoundHalfEven   = Function{10} // round_half_even
-	Now             = Function{11} // now
-	ToDate          = Function{12} // to_date
-	ToTimestamp     = Function{13} // to_timestamp
-	ParseTimestamp  = Function{14} // parse_timestamp
-	DateTrunc       = Function{15} // date_trunc
-	TimeBucket      = Function{16} // time_bucket
-	DatePart        = Function{17} // date_part
-	AddMonths       = Function{18} // add_months
-	JsonValue       = Function{19} // json_value
-	JsonQuery       = Function{20} // json_query
-	JsonExists      = Function{21} // json_exists
-	JsonObject      = Function{22} // json_object
-	JsonArray       = Function{23} // json_array
-	JsonContains    = Function{24} // json_contains
-	JsonSet         = Function{25} // json_set
-	JsonRemove      = Function{26} // json_remove
-	Has             = Function{27} // has
-	HasAny          = Function{28} // has_any
-	HasAll          = Function{29} // has_all
-	Length          = Function{30} // length
-	MapContainsKey  = Function{31} // map_contains_key
-	MapKeys         = Function{32} // map_keys
-	Uuidv7          = Function{33} // uuidv7
-	Uuidv4          = Function{34} // uuidv4
-	LastInsertValue = Function{35} // last_insert_value
-	Count           = Function{36} // count
-	Sum             = Function{37} // sum
-	Avg             = Function{38} // avg
-	Min             = Function{39} // min
-	Max             = Function{40} // max
-	Percentile      = Function{41} // percentile
-	Unnest          = Function{42} // unnest
-	DeadLetters     = Function{43} // dead_letters
-	ScheduledEvents = Function{44} // scheduled_events
+	NonNull             = Function{1}  // non_null
+	Lower               = Function{2}  // lower
+	Upper               = Function{3}  // upper
+	CharLength          = Function{4}  // char_length
+	ByteLength          = Function{5}  // byte_length
+	Trim                = Function{6}  // trim
+	Substring           = Function{7}  // substring
+	Abs                 = Function{8}  // abs
+	Round               = Function{9}  // round
+	RoundHalfEven       = Function{10} // round_half_even
+	Now                 = Function{11} // now
+	ToDate              = Function{12} // to_date
+	ToTimestamp         = Function{13} // to_timestamp
+	ParseTimestamp      = Function{14} // parse_timestamp
+	DateTrunc           = Function{15} // date_trunc
+	TimeBucket          = Function{16} // time_bucket
+	DatePart            = Function{17} // date_part
+	AddMonths           = Function{18} // add_months
+	JsonValue           = Function{19} // json_value
+	JsonQuery           = Function{20} // json_query
+	JsonExists          = Function{21} // json_exists
+	JsonObject          = Function{22} // json_object
+	JsonArray           = Function{23} // json_array
+	JsonContains        = Function{24} // json_contains
+	JsonSet             = Function{25} // json_set
+	JsonRemove          = Function{26} // json_remove
+	Has                 = Function{27} // has
+	HasAny              = Function{28} // has_any
+	HasAll              = Function{29} // has_all
+	Length              = Function{30} // length
+	MapContainsKey      = Function{31} // map_contains_key
+	MapKeys             = Function{32} // map_keys
+	Uuidv7              = Function{33} // uuidv7
+	Uuidv4              = Function{34} // uuidv4
+	LastInsertValue     = Function{35} // last_insert_value
+	Count               = Function{36} // count
+	Sum                 = Function{37} // sum
+	Avg                 = Function{38} // avg
+	Min                 = Function{39} // min
+	Max                 = Function{40} // max
+	Percentile          = Function{41} // percentile
+	ApproxCountDistinct = Function{42} // approx_count_distinct
+	ApproxPercentile    = Function{43} // approx_percentile
+	Unnest              = Function{44} // unnest
+	DeadLetters         = Function{45} // dead_letters
+	ScheduledEvents     = Function{46} // scheduled_events
 )
 
 // Scalar is the code that computes the scalar functions. It has one method for
@@ -425,6 +427,16 @@ type Aggregate[K any] interface {
 	PercentileDecimalFloat64Literal(s Signature) K
 	// PercentileFloat64Float64Literal returns the kernel of percentile(FLOAT64, float64_literal).
 	PercentileFloat64Float64Literal(s Signature) K
+	// ApproxCountDistinct returns the kernel of approx_count_distinct(equality).
+	ApproxCountDistinct(s Signature) K
+	// ApproxPercentileInt64Float64Literal returns the kernel of approx_percentile(INT64, float64_literal).
+	ApproxPercentileInt64Float64Literal(s Signature) K
+	// ApproxPercentileUint64Float64Literal returns the kernel of approx_percentile(UINT64, float64_literal).
+	ApproxPercentileUint64Float64Literal(s Signature) K
+	// ApproxPercentileDecimalFloat64Literal returns the kernel of approx_percentile(DECIMAL, float64_literal).
+	ApproxPercentileDecimalFloat64Literal(s Signature) K
+	// ApproxPercentileFloat64Float64Literal returns the kernel of approx_percentile(FLOAT64, float64_literal).
+	ApproxPercentileFloat64Float64Literal(s Signature) K
 }
 
 // AggregateKernels returns the kernel of each signature of the aggregate functions.
@@ -446,6 +458,11 @@ func AggregateKernels[K any](impl Aggregate[K]) Kernels[K] {
 	ks.k[58] = impl.PercentileUint64Float64Literal(Signature{58})
 	ks.k[59] = impl.PercentileDecimalFloat64Literal(Signature{59})
 	ks.k[60] = impl.PercentileFloat64Float64Literal(Signature{60})
+	ks.k[61] = impl.ApproxCountDistinct(Signature{61})
+	ks.k[62] = impl.ApproxPercentileInt64Float64Literal(Signature{62})
+	ks.k[63] = impl.ApproxPercentileUint64Float64Literal(Signature{63})
+	ks.k[64] = impl.ApproxPercentileDecimalFloat64Literal(Signature{64})
+	ks.k[65] = impl.ApproxPercentileFloat64Float64Literal(Signature{65})
 	return ks
 }
 
@@ -463,9 +480,9 @@ type Table[K any] interface {
 // TableKernels returns the kernel of each signature of the table functions.
 func TableKernels[K any](impl Table[K]) Kernels[K] {
 	ks := Kernels[K]{k: make([]K, len(signatureTable))}
-	ks.k[61] = impl.Unnest(Signature{61})
-	ks.k[62] = impl.DeadLetters(Signature{62})
-	ks.k[63] = impl.ScheduledEvents(Signature{63})
+	ks.k[66] = impl.Unnest(Signature{66})
+	ks.k[67] = impl.DeadLetters(Signature{67})
+	ks.k[68] = impl.ScheduledEvents(Signature{68})
 	return ks
 }
 
@@ -545,9 +562,11 @@ var functionTable = [...]functionEntry{
 	{name: "min", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{42}}},
 	{name: "max", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{43}}},
 	{name: "percentile", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{44}}},
-	{name: "unnest", kind: KindTable, dependence: DependenceArguments, forms: []Form{{45}}},
-	{name: "dead_letters", kind: KindTable, dependence: DependenceData, forms: []Form{{46}}},
-	{name: "scheduled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{47}}},
+	{name: "approx_count_distinct", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{45}}},
+	{name: "approx_percentile", kind: KindAggregate, dependence: DependenceArguments, forms: []Form{{46}}},
+	{name: "unnest", kind: KindTable, dependence: DependenceArguments, forms: []Form{{47}}},
+	{name: "dead_letters", kind: KindTable, dependence: DependenceData, forms: []Form{{48}}},
+	{name: "scheduled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{49}}},
 }
 
 // formTable holds the forms. Its first entry is the zero value of Form.
@@ -597,9 +616,11 @@ var formTable = [...]formEntry{
 	{function: Function{39}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{55}}, empty: EmptyResultNull},
 	{function: Function{40}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{56}}, empty: EmptyResultNull},
 	{function: Function{41}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{57}, {58}, {59}, {60}}, empty: EmptyResultNull},
-	{function: Function{42}, params: []Param{{name: "arr", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{61}}},
-	{function: Function{43}, params: []Param{{name: "<consumer>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{62}}},
-	{function: Function{44}, params: []Param{{name: "<stream>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{63}}},
+	{function: Function{42}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{61}}, empty: EmptyResultZero},
+	{function: Function{43}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{62}, {63}, {64}, {65}}, empty: EmptyResultNull},
+	{function: Function{44}, params: []Param{{name: "arr", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{66}}},
+	{function: Function{45}, params: []Param{{name: "<consumer>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
+	{function: Function{46}, params: []Param{{name: "<stream>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
 }
 
 // signatureTable holds the signatures. Its first entry is the zero value of
@@ -666,55 +687,62 @@ var signatureTable = [...]signatureEntry{
 	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
 	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
 	{form: Form{44}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
-	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Array)}},
-	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumer)}},
-	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStream)}},
+	{form: Form{45}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleEquality)}, result: sqltypes.ResultOf(sqltypes.Int64, false), hasResult: true},
+	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Int64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Uint64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
+	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Array)}},
+	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumer)}},
+	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStream)}},
 }
 
 // byName holds each function by its name.
 var byName = map[string]Function{
-	"non_null":          NonNull,
-	"lower":             Lower,
-	"upper":             Upper,
-	"char_length":       CharLength,
-	"byte_length":       ByteLength,
-	"trim":              Trim,
-	"substring":         Substring,
-	"abs":               Abs,
-	"round":             Round,
-	"round_half_even":   RoundHalfEven,
-	"now":               Now,
-	"to_date":           ToDate,
-	"to_timestamp":      ToTimestamp,
-	"parse_timestamp":   ParseTimestamp,
-	"date_trunc":        DateTrunc,
-	"time_bucket":       TimeBucket,
-	"date_part":         DatePart,
-	"add_months":        AddMonths,
-	"json_value":        JsonValue,
-	"json_query":        JsonQuery,
-	"json_exists":       JsonExists,
-	"json_object":       JsonObject,
-	"json_array":        JsonArray,
-	"json_contains":     JsonContains,
-	"json_set":          JsonSet,
-	"json_remove":       JsonRemove,
-	"has":               Has,
-	"has_any":           HasAny,
-	"has_all":           HasAll,
-	"length":            Length,
-	"map_contains_key":  MapContainsKey,
-	"map_keys":          MapKeys,
-	"uuidv7":            Uuidv7,
-	"uuidv4":            Uuidv4,
-	"last_insert_value": LastInsertValue,
-	"count":             Count,
-	"sum":               Sum,
-	"avg":               Avg,
-	"min":               Min,
-	"max":               Max,
-	"percentile":        Percentile,
-	"unnest":            Unnest,
-	"dead_letters":      DeadLetters,
-	"scheduled_events":  ScheduledEvents,
+	"non_null":              NonNull,
+	"lower":                 Lower,
+	"upper":                 Upper,
+	"char_length":           CharLength,
+	"byte_length":           ByteLength,
+	"trim":                  Trim,
+	"substring":             Substring,
+	"abs":                   Abs,
+	"round":                 Round,
+	"round_half_even":       RoundHalfEven,
+	"now":                   Now,
+	"to_date":               ToDate,
+	"to_timestamp":          ToTimestamp,
+	"parse_timestamp":       ParseTimestamp,
+	"date_trunc":            DateTrunc,
+	"time_bucket":           TimeBucket,
+	"date_part":             DatePart,
+	"add_months":            AddMonths,
+	"json_value":            JsonValue,
+	"json_query":            JsonQuery,
+	"json_exists":           JsonExists,
+	"json_object":           JsonObject,
+	"json_array":            JsonArray,
+	"json_contains":         JsonContains,
+	"json_set":              JsonSet,
+	"json_remove":           JsonRemove,
+	"has":                   Has,
+	"has_any":               HasAny,
+	"has_all":               HasAll,
+	"length":                Length,
+	"map_contains_key":      MapContainsKey,
+	"map_keys":              MapKeys,
+	"uuidv7":                Uuidv7,
+	"uuidv4":                Uuidv4,
+	"last_insert_value":     LastInsertValue,
+	"count":                 Count,
+	"sum":                   Sum,
+	"avg":                   Avg,
+	"min":                   Min,
+	"max":                   Max,
+	"percentile":            Percentile,
+	"approx_count_distinct": ApproxCountDistinct,
+	"approx_percentile":     ApproxPercentile,
+	"unnest":                Unnest,
+	"dead_letters":          DeadLetters,
+	"scheduled_events":      ScheduledEvents,
 }

@@ -107,7 +107,7 @@ var consumerSpecs = []consumerSpec{
 		name: cwWorkName, stream: cwWorkStream,
 		settings: "max_inflight_per_tenant = 2, ack_wait = '1 second', max_deliver = 3, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB'",
 		def: catalog.Consumer{
-			Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3,
+			Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
 			HasDeadLetterMaxAge: true, DeadLetterMaxAge: time.Second.Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 		},
@@ -116,7 +116,7 @@ var consumerSpecs = []consumerSpec{
 		name: cwFanName, stream: cwFanStream,
 		settings: "filter = 'cw.#', max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
 		def: catalog.Consumer{
-			Filter: "cw.#", StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2,
+			Filter: "cw.#", StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
 			HasDeadLetterMaxAge: true, DeadLetterMaxAge: (14 * 24 * time.Hour).Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 		},
@@ -124,7 +124,7 @@ var consumerSpecs = []consumerSpec{
 	{
 		name: cwIdleName, stream: cwFanStream, settings: "filter = 'cw.paid.*'",
 		def: catalog.Consumer{
-			Filter: "cw.paid.*", StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20,
+			Filter: "cw.paid.*", StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: time.Second.Microseconds(), RetryDelayMaxMicros: (5 * time.Minute).Microseconds(),
 			HasDeadLetterMaxAge: true, DeadLetterMaxAge: (14 * 24 * time.Hour).Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 30,
 		},

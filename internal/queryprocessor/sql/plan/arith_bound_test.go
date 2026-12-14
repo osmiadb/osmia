@@ -69,10 +69,15 @@ func TestTheIntervalsOfAComparisonOfArithmeticAreTheRowsThatItKeepsOrFails(t *te
 		whole bool // the evaluation fails for each value: no narrowing
 		forms []string
 	}{
-		{typ: types.Of(types.Int64), ks: []string{"0", "1", "-1", maxI, "(-" + maxI + " - 1)"}, rs: []string{"0", "5", maxI, "(-" + maxI + " - 1)"}},
+		// A NULL comparison keeps no row, but its evaluation still fails
+		// where c + K overflows.
+		{typ: types.Of(types.Int64), ks: []string{"0", "1", "-1", maxI, "(-" + maxI + " - 1)", "CAST(NULL AS INT64)"}, rs: []string{"0", "5", maxI, "(-" + maxI + " - 1)", "CAST(NULL AS INT64)"}},
 		{typ: types.Of(types.Uint64), ks: []string{"CAST(0 AS UINT64)", "CAST(1 AS UINT64)", "CAST('" + maxU + "' AS UINT64)"}, rs: []string{"CAST(0 AS UINT64)", "CAST(10 AS UINT64)", "CAST('" + maxU + "' AS UINT64)"}},
 		{typ: must(types.DecimalOf(10, 2)), ks: []string{"CAST(1.005 AS DECIMAL(4, 3))", "CAST(-0.001 AS DECIMAL(4, 3))"}, rs: []string{"CAST(100.0005 AS DECIMAL(8, 4))", "CAST(0 AS DECIMAL(8, 4))"}},
 		{typ: must(types.DecimalOf(38, 0)), ks: []string{"CAST(1 AS DECIMAL(38, 0))", "CAST(-1 AS DECIMAL(38, 0))"}, rs: []string{"CAST('99999999999999999999999999999999999999' AS DECIMAL(38, 0))", "CAST(0 AS DECIMAL(38, 0))"}},
+		// c + 0.1 is a DECIMAL(38, 1), which overflows at both ends of
+		// DECIMAL(38, 0).
+		{typ: must(types.DecimalOf(38, 0)), ks: []string{"CAST(0.1 AS DECIMAL(2, 1))"}, rs: []string{"CAST(1.1 AS DECIMAL(2, 1))", "CAST(NULL AS DECIMAL(2, 1))"}},
 		{typ: types.Of(types.Float64), ks: []string{"0.1", "1.0e308", "5.0e-324", "0.0"}, rs: []string{"0.3", "0.0", "1.7976931348623157e308", "-1.0e308"}},
 		{typ: types.Of(types.Timestamp), ks: []string{"INTERVAL '1 day'", "INTERVAL '-1 day'", "INTERVAL '0.000001 seconds'"}, rs: []string{"TIMESTAMP '0001-01-01T00:00:00Z'", "TIMESTAMP '9999-12-31T23:59:59.999999Z'", "TIMESTAMP '2026-01-01T00:00:00Z'"}},
 		{typ: types.Of(types.Date), ks: []string{"INTERVAL '1 day'", "INTERVAL '-366 days'"}, rs: []string{"DATE '2024-02-29'", "DATE '9999-12-31'", "DATE '0001-01-01'"}},

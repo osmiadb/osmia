@@ -16,10 +16,11 @@ import (
 // of <col> too: <col> + K moves with <col> in one direction, so the values of
 // <col> for which the comparison is TRUE are one interval. The evaluation of
 // <col> + K can also fail, such as by an overflow, for the values of <col> at
-// one end of the range of its type. A row with such a value fails the
-// statement when the statement evaluates the comparison on it, so the scan
-// reads these values too: the range holds the interval of TRUE, and the
-// interval of failure, and nothing else.
+// either end of the range of its type. A row with such a value fails the
+// statement when the statement evaluates the comparison on it, also when the
+// comparison is NULL for each other value, so the scan reads these values
+// too: the range holds the interval of TRUE, and the intervals of failure,
+// and nothing else.
 //
 // The scan finds the ends of these intervals by a binary search over the
 // values of the type of <col> in their order, with the evaluation of the
@@ -101,21 +102,18 @@ func colOf(x *bind.Expr, t *bind.Table, at Place, pos *int) bool {
 // hold each value for which Sum Op Other is TRUE, and each value for which
 // the evaluation of Sum fails. ok is false when Solve finds no such
 // intervals, so that the column is not narrowed: the evaluation of Other
-// fails, or the evaluation of Sum fails at both ends of the type. No
-// interval with ok means that no row meets the comparison: Other or Sum is
-// NULL. Solve changes no value of row.
+// fails, or the evaluation of Sum fails at both ends of the type and in its
+// middle. When Other or Sum is NULL, the intervals hold only the values for
+// which the evaluation of Sum fails, and no interval with ok means that no
+// row meets the comparison or fails it. Solve changes no value of row.
 func (b *ArithBound) Solve(row []types.Value, env *bind.Env) (ivs []Interval, ok bool) {
 	r, err := b.Other.Eval(row, env)
 	if err != nil {
 		return nil, false
 	}
-	if r.IsNull() {
-		return nil, true
-	}
 	d, _ := domainOf(b.Type)
 	scratch := make([]types.Value, len(row))
 	copy(scratch, row)
-	broken := false
 	sum := func(p u128) (types.Value, error) {
 		scratch[b.Slot] = d.value(p)
 		return b.Sum.Eval(scratch, env)
@@ -124,27 +122,70 @@ func (b *ArithBound) Solve(row []types.Value, env *bind.Env) (ivs []Interval, ok
 		_, err := sum(p)
 		return err != nil
 	}
+	// The evaluation of Sum fails on a run of positions at each end, and
+	// not at pivot, which is between them.
 	lo, hi := u128{}, d.last
 	failLo, failHi := fails(lo), fails(hi)
-	if failLo && failHi {
-		return nil, false
+	pivot := lo
+	switch {
+	case failLo && failHi:
+		pivot = lo.mid(hi)
+		if fails(pivot) {
+			return nil, false
+		}
+	case failLo:
+		pivot = hi
 	}
 	first, last := lo, hi
 	if failLo {
-		first = search(lo, hi, func(p u128) bool { return !fails(p) })
+		first = search(lo, pivot, not(fails))
 	}
 	if failHi {
-		last = search(lo, hi, fails).dec()
+		last = search(pivot, hi, fails).dec()
 	}
+	from, to, ok := b.trueRun(first, last, r, sum)
+	if !ok {
+		return nil, false
+	}
+	var parts [][2]u128 // closed intervals of positions, in order
+	add := func(a, z u128) {
+		if n := len(parts); n > 0 && parts[n-1][1].inc() == a {
+			parts[n-1][1] = z
+			return
+		}
+		parts = append(parts, [2]u128{a, z})
+	}
+	if failLo {
+		add(lo, first.dec())
+	}
+	if from.less(to) {
+		add(from, to.dec())
+	}
+	if failHi {
+		add(last.inc(), hi)
+	}
+	ivs = make([]Interval, len(parts))
+	for i, p := range parts {
+		ivs[i] = Interval{Lo: d.value(p[0]), Hi: d.value(p[1])}
+	}
+	return ivs, true
+}
+
+// trueRun returns the positions [from, to) from first up to last at which
+// Sum Op r is TRUE, with sum the evaluation of Sum at a position, which
+// fails at no position from first up to last. The run is empty when r or
+// Sum is NULL. ok is false when the values of Sum do not compare with r.
+func (b *ArithBound) trueRun(first, last u128, r types.Value, sum func(u128) (types.Value, error)) (from, to u128, ok bool) {
 	v, err := sum(first)
 	switch {
 	case err != nil:
-		return nil, false
-	case v.IsNull():
-		return nil, true
+		return u128{}, u128{}, false
+	case r.IsNull() || v.IsNull():
+		return first, first, true
 	case v.Kind() != r.Kind() || !v.Kind().Ordered():
-		return nil, false
+		return u128{}, u128{}, false
 	}
+	broken := false
 	// below and atMost compare Sum with Other at p; a failure inside the
 	// interval breaks the premise of the search.
 	compare := func(p u128) int {
@@ -157,9 +198,7 @@ func (b *ArithBound) Solve(row []types.Value, env *bind.Env) (ivs []Interval, ok
 	}
 	below := func(p u128) bool { return compare(p) < 0 }
 	atMost := func(p u128) bool { return compare(p) <= 0 }
-	not := func(f func(u128) bool) func(u128) bool { return func(p u128) bool { return !f(p) } }
 	end := last.inc()
-	var from, to u128 // the interval of TRUE: [from, to)
 	// Op is an operator of flipped, and the default is '='.
 	if b.Rising {
 		//exhaustive:ignore
@@ -191,31 +230,13 @@ func (b *ArithBound) Solve(row []types.Value, env *bind.Env) (ivs []Interval, ok
 		}
 	}
 	if broken {
-		return nil, false
+		return u128{}, u128{}, false
 	}
-	var parts [][2]u128 // closed intervals of positions, in order
-	add := func(a, z u128) {
-		if n := len(parts); n > 0 && parts[n-1][1].inc() == a {
-			parts[n-1][1] = z
-			return
-		}
-		parts = append(parts, [2]u128{a, z})
-	}
-	if failLo {
-		add(lo, first.dec())
-	}
-	if from.less(to) {
-		add(from, to.dec())
-	}
-	if failHi {
-		add(last.inc(), hi)
-	}
-	ivs = make([]Interval, len(parts))
-	for i, p := range parts {
-		ivs[i] = Interval{Lo: d.value(p[0]), Hi: d.value(p[1])}
-	}
-	return ivs, true
+	return from, to, true
 }
+
+// not returns the negation of f.
+func not(f func(u128) bool) func(u128) bool { return func(p u128) bool { return !f(p) } }
 
 // search returns the first position p from lo up to hi for which f holds,
 // or hi + 1 when f holds for none. f holds for each position after one for

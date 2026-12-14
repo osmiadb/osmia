@@ -306,7 +306,9 @@ func intersectIntervals(a, b []plan.Interval) []plan.Interval {
 // arithLeaf returns the leaf of a BitmapRange of the index of e with the
 // bounds lo and hi, narrowed by the comparisons of arithmetic of e for the
 // row row: the union of a BitmapRange for each interval, or a leaf of no row
-// when no value meets them.
+// when no value meets them. When the comparisons narrow nothing and e has no
+// other bound, the leaf holds each row, with NULL in the column too: the
+// evaluation of a comparison can fail on such a row.
 func arithLeaf(e *plan.BitmapExpr, lo, hi []access.Bound, row []types.Value, env *bind.Env) *access.BitmapExpr {
 	leaf := func(lo, hi []access.Bound) *access.BitmapExpr {
 		return &access.BitmapExpr{Kind: access.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}
@@ -316,6 +318,8 @@ func arithLeaf(e *plan.BitmapExpr, lo, hi []access.Bound, row []types.Value, env
 	case empty:
 		// A NULL bound holds no row.
 		return leaf([]access.Bound{{Value: types.Null()}}, nil)
+	case within == nil && len(lo)+len(hi) == 0:
+		return &access.BitmapExpr{Kind: access.BitmapAllRows, Source: e.Source}
 	case within == nil:
 		return leaf(lo, hi)
 	}

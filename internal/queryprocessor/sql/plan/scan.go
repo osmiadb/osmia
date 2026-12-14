@@ -513,15 +513,19 @@ var lowerOps = map[syntax.BinaryOp]bool{syntax.OpGt: false, syntax.OpGe: true}
 // the SQL text, given the query's WHERE expression, optional ORDER BY keys,
 // pagination flag, and FROM place at.
 func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
-	scan := chooseScan(t, tableAt, where, order, paginated, at)
-	if f := tenantFold(&t, at, terms(where)); scan.usesFold(f, at) {
+	f := tenantFold(&t, at, terms(where))
+	scan := chooseScan(t, tableAt, where, f.Filter, order, paginated, at)
+	if scan.usesFold(f, at) {
 		scan.Fold = f
 	}
 	return scan
 }
 
-// chooseScan chooses the key or the indexes of buildScan.
-func chooseScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
+// chooseScan chooses the key or the indexes of buildScan. settled holds the
+// terms of the top-level AND of WHERE that the scan settles once for its
+// tenant. They choose no index: for the rows of the tenant, each of them
+// holds for each row or for none.
+func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
 	scan := Scan{Table: t, At: tableAt}
 	if t.EveryTenant() {
 		return scan
@@ -543,8 +547,10 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKe
 	bmCols := bitmapColumns(t.Def)
 	hasBM := catalog.HasBitmapIndexes(t.Def)
 	var bmWhere *BitmapExpr
-	if where != nil {
-		bmWhere = extractBitmapExpr(where, &t, at, bmCols, hasBM, pkKey, false)
+	if rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x) }); len(rest) == 1 {
+		bmWhere = extractBitmapExpr(rest[0], &t, at, bmCols, hasBM, pkKey, false)
+	} else {
+		bmWhere = extractAnd(rest, &t, at, bmCols, hasBM, pkKey, false)
 	}
 	hasOrderBM := orderUsesBitmap(&t, order, at, bmCols, paginated)
 
@@ -1309,33 +1315,7 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 	}
 	switch x.Form {
 	case bind.FormAnd:
-		var children, optional []*BitmapExpr
-		for _, arg := range x.Args {
-			ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
-			switch {
-			case ch == nil && exact:
-				return nil
-			case ch == nil:
-			case arg.Form == bind.FormOptional:
-				optional = append(optional, ch)
-			default:
-				children = append(children, ch)
-			}
-		}
-		if !exact && hasBM && len(pkKey.columns) > 0 {
-			children = foldCompositePK(children, x.Args, t, at, pkKey)
-		}
-		if !exact {
-			children = mergeRangeChildren(children)
-		}
-		children = append(children, optional...)
-		if len(children) == 0 {
-			return nil
-		}
-		if len(children) == 1 {
-			return children[0]
-		}
-		return &BitmapExpr{Kind: BitmapAnd, Children: children}
+		return extractAnd(x.Args, t, at, bmCols, hasBM, pkKey, exact)
 
 	case bind.FormOptional:
 		// The terms of an OPTIONAL item stay apart from the required terms,
@@ -1508,6 +1488,37 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 	return nil
 }
 
+// extractAnd is extractBitmapExpr of the AND of args.
+func extractAnd(args []*bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
+	var children, optional []*BitmapExpr
+	for _, arg := range args {
+		ch := extractBitmapExpr(arg, t, at, bmCols, hasBM, pkKey, exact)
+		switch {
+		case ch == nil && exact:
+			return nil
+		case ch == nil:
+		case arg.Form == bind.FormOptional:
+			optional = append(optional, ch)
+		default:
+			children = append(children, ch)
+		}
+	}
+	if !exact && hasBM && len(pkKey.columns) > 0 {
+		children = foldCompositePK(children, args, t, at, pkKey)
+	}
+	if !exact {
+		children = mergeRangeChildren(children)
+	}
+	children = append(children, optional...)
+	if len(children) == 0 {
+		return nil
+	}
+	if len(children) == 1 {
+		return children[0]
+	}
+	return &BitmapExpr{Kind: BitmapAnd, Children: children}
+}
+
 func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
 	if bm, ok := bmCols[pos]; ok && !bm.isArray {
 		if colOp == syntax.OpEq {
@@ -1659,18 +1670,16 @@ func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM
 // extractNotDistinct returns the leaf of x, <col> IS NOT DISTINCT FROM
 // <expr> or <expr> IS NOT DISTINCT FROM <col>, with <expr> fixed for the
 // scan: the equality leaf of the column for a value that is not NULL, and
-// its IS NULL leaf for NULL. A column of a link takes the leaves of the
-// link.
+// its IS NULL leaf for NULL. A column of the table also takes an <expr>
+// that bounds a range of the scan. A column of a link takes the leaves of
+// the link.
 func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
 	for _, side := range [][2]*bind.Expr{{x.Args[0], x.Args[1]}, {x.Args[1], x.Args[0]}} {
 		col, val := side[0], side[1]
-		if !fixedExprs(at, val) {
-			continue
-		}
 		var eq, null *BitmapExpr
-		if pos, ok := directColPos(col, t, at); ok {
+		if pos, ok := directColPos(col, t, at); ok && boundExprs(t, at, val) {
 			eq, null = extractCompareLeaf(pos, syntax.OpEq, val, bmCols, hasBM, pkKey), extractIsNullLeaf(pos, bmCols, hasBM, pkKey)
-		} else if lc := col.LinkCol; lc != nil && lc.RelOffset == at.Offset {
+		} else if lc := col.LinkCol; lc != nil && lc.RelOffset == at.Offset && fixedExprs(at, val) {
 			eq, null = extractLinkCompare(lc, syntax.OpEq, val, t, bmCols, hasBM, pkKey, exact), extractLinkIsNull(lc, t, bmCols, hasBM, pkKey, exact)
 		} else {
 			continue

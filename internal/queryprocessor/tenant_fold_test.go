@@ -2,12 +2,16 @@ package queryprocessor
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/test/querygen"
@@ -291,5 +295,138 @@ func TestAPaginatedReadSettlesItsTenantAndTheRangeOfItsKey(t *testing.T) {
 		if keys, _ := e.keysScanned(); c.narrow && keys > 200 {
 			t.Errorf("the pages of %s read %d keys, want the range of the 20 events, far fewer than the 1000 events", c.sql, keys)
 		}
+	}
+}
+
+// kidsEnv returns a multiEnv with a table kids whose link parent has the
+// tenant column as its only column, to the table cfg with an INDEX (val),
+// and kids has an INDEX (v). The tenant x has the kids 0 up to 999 with
+// v = c, the tenant o the kid 9223372036854775807, and the tenant n one kid
+// with a NULL v. val is 1 in each tenant.
+func kidsEnv(t *testing.T) *multiEnv {
+	t.Helper()
+	e := newMultiEnv(t)
+	e.tenantType = querygen.TenantType
+	e.ddl(
+		step("CREATE TENANT TYPE IF NOT EXISTS "+querygen.TenantType+" AS STRING"),
+		step("CREATE TABLE cfg (tn "+querygen.TenantType+", val INT64, PRIMARY KEY (tn), INDEX (val)) TENANT KEY (tn)"),
+		step("CREATE TABLE kids (tn "+querygen.TenantType+", c INT64, v Nullable(INT64), PRIMARY KEY (c), INDEX (v), LINK parent (tn) TO cfg) TENANT KEY (tn)"),
+	)
+	for _, tn := range []string{"x", "o", "n"} {
+		e.execTenant(tn, step("INSERT INTO cfg (tn, val) VALUES ('"+tn+"', 1)"))
+	}
+	var rows []string
+	for c := range 1000 {
+		rows = append(rows, fmt.Sprintf("(%d, %d)", c, c))
+	}
+	e.execTenant("x", step("INSERT INTO kids (c, v) VALUES "+strings.Join(rows, ", ")))
+	e.execTenant("o", step("INSERT INTO kids (c, v) VALUES (9223372036854775807, 0)"))
+	e.execTenant("n", step("INSERT INTO kids (c, v) VALUES (1, NULL)"))
+	return e
+}
+
+// failsWith checks that sql fails with the reason want in the tenant tn of
+// e, on a read of one page of size pageSize, or of the whole result when
+// pageSize is 0, and on the reference processor.
+func failsWith(t *testing.T, e *multiEnv, tn, sql string, pageSize uint32, want reasons.Error) {
+	t.Helper()
+	key := mustParseTenant(t, e.query, tn)
+	for _, p := range []*Processor{e.query, e.ref} {
+		_, err := p.QueryPage(t.Context(), key, sql, nil, pageSize, "", &queryRows{Result: exec.Result{Rows: [][]types.Value{}}})
+		var dbe *dberr.Error
+		if !errors.As(err, &dbe) || dbe.Reason() != want {
+			t.Errorf("%s in the tenant %s (page size %d) = %v, want %v", sql, tn, pageSize, err, want)
+		}
+	}
+}
+
+// A comparison of arithmetic that keeps no row, because it compares with
+// NULL or its constant is NULL, still fails the statement on a row where
+// its evaluation fails: the scan reads the values of the column where it
+// fails, as the evaluation of WHERE on each row does.
+func TestAComparisonOfArithmeticWithNullStillFailsWhereItOverflows(t *testing.T) {
+	e := kidsEnv(t)
+	for _, sql := range []string{
+		"SELECT k.c FROM kids AS k WHERE k.c + k.parent.val < CAST(NULL AS INT64)",
+		"SELECT k.c FROM kids AS k WHERE k.c + k.parent.val = NULLIF(k.parent.val, 1)",
+	} {
+		failsWith(t, e, "o", sql, 0, reasons.ValueOutOfRange)
+	}
+}
+
+// A comparison of arithmetic whose constant fails for every value of the
+// column narrows nothing, and the scan of its index reads the rows with a
+// NULL in the column too: the evaluation of WHERE on such a row fails, in a
+// read of the whole result and of a page in the order of the column or of
+// the primary key.
+func TestAComparisonOfArithmeticThatNarrowsNothingReadsTheNullRows(t *testing.T) {
+	e := kidsEnv(t)
+	const where = "SELECT k.c FROM kids AS k WHERE k.v + 1 / (k.parent.val - 1) < 2"
+	failsWith(t, e, "n", where, 0, reasons.DivisionByZero)
+	failsWith(t, e, "n", where+" ORDER BY k.v", 7, reasons.DivisionByZero)
+	failsWith(t, e, "n", where+" ORDER BY k.c", 7, reasons.DivisionByZero)
+}
+
+// A term that is constant within the tenant, which the scan settles once
+// for the tenant, chooses no index: the scan reads the range of the
+// primary key that the other terms give, or an index that they name.
+func TestATermSettledForTheTenantDoesNotChooseTheScan(t *testing.T) {
+	e := kidsEnv(t)
+	x := mustParseTenant(t, e.query, "x")
+	for _, c := range []struct {
+		sql  string
+		want int
+	}{
+		// c + 1 < 2 holds for the kid 0.
+		{"SELECT k.c FROM kids AS k WHERE k.parent.val > 0 AND k.c + k.parent.val < 2", 1},
+		// v = 1 holds for the kid 1.
+		{"SELECT k.c FROM kids AS k WHERE k.v IS NOT DISTINCT FROM k.parent.val", 1},
+		{"SELECT k.c FROM kids AS k WHERE k.parent.val > 0 AND k.v IS NOT DISTINCT FROM k.parent.val", 1},
+	} {
+		e.resetCounters()
+		got, err := runQueryResult(t.Context(), e.query, x, c.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := runQueryResult(t.Context(), e.ref, x, c.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Rows) != c.want || fmt.Sprint(got.Rows) != fmt.Sprint(want.Rows) {
+			t.Fatalf("%s gave %v, want the %d rows %v", c.sql, got.Rows, c.want, want.Rows)
+		}
+		// The tenant row, and the key and the row of the kid.
+		if keys, _ := e.keysScanned(); keys > 5 {
+			t.Errorf("%s read %d keys, want the few keys of its tenant row and its kid, far fewer than the 1000 kids", c.sql, keys)
+		}
+	}
+}
+
+// c + 0.1 = 1.1 on a DECIMAL(38, 0) overflows at both ends of the type,
+// and the scan reads the values where it overflows and the value 1 alone.
+func TestADecimalSumThatOverflowsAtBothEndsNarrowsTheKey(t *testing.T) {
+	e := newMultiEnv(t)
+	e.tenantType = querygen.TenantType
+	e.ddl(
+		step("CREATE TENANT TYPE IF NOT EXISTS "+querygen.TenantType+" AS STRING"),
+		step("CREATE TABLE dec (tn "+querygen.TenantType+", c DECIMAL(38, 0), PRIMARY KEY (c)) TENANT KEY (tn)"),
+	)
+	var rows []string
+	for c := range 1000 {
+		rows = append(rows, fmt.Sprintf("(%d)", c))
+	}
+	e.execTenant("x", step("INSERT INTO dec (c) VALUES "+strings.Join(rows, ", ")))
+	x := mustParseTenant(t, e.query, "x")
+	const sql = "SELECT c FROM dec WHERE c + CAST(0.1 AS DECIMAL(2, 1)) = CAST(1.1 AS DECIMAL(2, 1))"
+	e.resetCounters()
+	got, err := runQueryResult(t.Context(), e.query, x, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rows) != 1 {
+		t.Fatalf("%s gave %v, want the row 1", sql, got.Rows)
+	}
+	if keys, _ := e.keysScanned(); keys > 3 {
+		t.Errorf("%s read %d keys, want the key of the row 1, far fewer than the 1000 rows", sql, keys)
 	}
 }

@@ -1091,23 +1091,21 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			rem = append(rem, ch)
 			continue
 		}
-		var within []access.Interval
 		if len(ch.Arith) > 0 {
-			var none bool
-			if within, none = arithWithin(ch.Arith, left, env); none {
+			within, none := arithWithin(ch.Arith, left, env)
+			if none {
 				return nil, nil, false, false, nil, true, nil
 			}
-			if len(within) > 1 {
+			if len(within) != 1 {
 				// The order of the index reads one range: the leaf keeps
-				// the union of the intervals in the bitmap of its rows.
+				// the union of the intervals in the bitmap of its rows, or
+				// each row when the comparisons narrow nothing.
 				rem = append(rem, ch)
 				continue
 			}
-			for _, iv := range within {
-				lower = append(lower, access.Bound{Value: iv.Lo, Inclusive: true})
-				upper = append(upper, access.Bound{Value: iv.Hi, Inclusive: true})
-				excludeNull = true
-			}
+			lower = append(lower, access.Bound{Value: within[0].Lo, Inclusive: true})
+			upper = append(upper, access.Bound{Value: within[0].Hi, Inclusive: true})
+			excludeNull = true
 		}
 		switch ch.Kind {
 		case plan.BitmapEq:

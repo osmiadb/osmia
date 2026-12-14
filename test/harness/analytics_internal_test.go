@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/sketch"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -307,11 +308,12 @@ func TestAnalyticsTimeBucketStartsAreTheStartsOfTheServer(t *testing.T) {
 	}
 }
 
-// anSketchValue returns a value of a kind of the load in the two forms: of
-// the harness, and of the server.
+// anSketchValue returns a value of a kind of the load, of JSON, or of an
+// Array, a Struct, or a Map, in the two forms: of the harness, and of the
+// server.
 func anSketchValue(t *testing.T, rng *rand.Rand) (Value, types.Value) {
 	t.Helper()
-	switch rng.IntN(6) {
+	switch rng.IntN(10) {
 	case 0:
 		n := rng.Int64N(1 << 40)
 		return Int64Value(n), types.Int64Value(n)
@@ -331,6 +333,42 @@ func anSketchValue(t *testing.T, rng *rand.Rand) (Value, types.Value) {
 	case 4:
 		s := strings.Repeat(string(rune('a'+rng.IntN(26))), 1+rng.IntN(3))
 		return StringValue(s), types.StringValue(s)
+	case 5:
+		text := []string{`{"b": 1.50, "a": [1, 2]}`, `{"a":[1,2],"b":1.5}`, `[1e2, "x", null]`, `[100, "x", null]`, `"é"`, `true`, `{"n": ` + strconv.Itoa(rng.IntN(50)) + `}`}[rng.IntN(7)]
+		doc, jerr := jsonvalue.Parse(text)
+		if jerr != nil {
+			t.Fatal(jerr)
+		}
+		return JSONValue(text), types.JSONValue(doc)
+	case 6:
+		var mine []Value
+		var theirs []types.Value
+		for range rng.IntN(4) {
+			n := rng.Int64N(3)
+			mine, theirs = append(mine, Int64Value(n)), append(theirs, types.Int64Value(n))
+		}
+		return ArrayValue(mine...), types.ArrayValue(theirs)
+	case 7:
+		n := rng.Int64N(5)
+		if rng.IntN(2) == 0 {
+			return StructValue(Int64Value(n), NullValue()), types.StructValue([]types.Value{types.Int64Value(n), {}})
+		}
+		return StructValue(Int64Value(n), StringValue("x")), types.StructValue([]types.Value{types.Int64Value(n), types.StringValue("x")})
+	case 8:
+		var entries []MapEntry
+		var keys, values []types.Value
+		for _, k := range []string{"a", "b", "c"} {
+			if rng.IntN(2) == 0 {
+				n := rng.Int64N(2)
+				entries = append(entries, MapEntry{Key: StringValue(k), Value: Int64Value(n)})
+				keys, values = append(keys, types.StringValue(k)), append(values, types.Int64Value(n))
+			}
+		}
+		m, err := types.MapValue(keys, values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return MapValue(entries...), m
 	}
 	sec := 1.7e9 + rng.Int64N(1e8)
 	ts, _ := timeval.TimestampFromMicros(sec * 1e6)
@@ -598,6 +636,41 @@ func TestAnalyticsOffsetsOverflowPastTheEndsOfTheirTypes(t *testing.T) {
 	}
 }
 
+// A subquery without a row is NULL of the type of its column, which a
+// TIMESTAMP or a DATE takes in + and -, as the unfolded read of a pair
+// gives it for a link to no plan.
+func TestAnalyticsSubqueryWithoutARowHasTheTypeOfItsColumn(t *testing.T) {
+	at := micros(t, "2026-01-01T00:00:00Z")
+	sub := "(SELECT x.at - x.at FROM an_g AS x WHERE x.id = 99)"
+	rel := anModelRead(t, "SELECT e.at - "+sub+" AS a, e.day + "+sub+" AS d, "+sub+" AS i FROM an_g AS e", nil, []int64{5}, []int64{at})
+	if !rel.ok || rel.fails != 0 || len(rel.rows) != 1 || !slices.EqualFunc(rel.rows[0], []Value{NullValue(), NullValue(), NullValue()}, func(a, b Value) bool { return rowText([]Value{a}) == rowText([]Value{b}) }) {
+		t.Fatalf("the read gives %v (ok %t, %s), want one row of NULL", rel.rows, rel.ok, rel.fails)
+	}
+	for i, want := range []types.Kind{types.Timestamp, types.Date, types.Interval} {
+		if got := rel.cols[i].Type; got.Kind() != want {
+			t.Errorf("the column %s has the type %s, want one of the kind %s", rel.cols[i].Name, got, want)
+		}
+	}
+}
+
+// approx_percentile fails with VALUE_OUT_OF_RANGE for a p outside 0 to 1,
+// also a negative one, and not for one in it.
+func TestAnalyticsPercentileFailsForAPOutsideZeroToOne(t *testing.T) {
+	at := micros(t, "2026-01-01T00:00:00Z")
+	for _, tc := range []struct {
+		p    string
+		fail bool
+	}{{"-0.1", true}, {"-1", true}, {"1.5", true}, {"0", false}, {"-0", false}, {"-(-0.5)", false}, {"1", false}} {
+		rel := anModelRead(t, "SELECT approx_percentile(e.f, "+tc.p+") AS q FROM an_g AS e", nil, []int64{5}, []int64{at})
+		switch {
+		case tc.fail && (rel.ok || rel.fails != failRange):
+			t.Errorf("approx_percentile with p %s gives %v (ok %t, %s), want VALUE_OUT_OF_RANGE", tc.p, rel.rows, rel.ok, rel.fails)
+		case !tc.fail && (!rel.ok || rel.fails != 0):
+			t.Errorf("approx_percentile with p %s gives %v (ok %t, %s), want a value", tc.p, rel.rows, rel.ok, rel.fails)
+		}
+	}
+}
+
 func TestAnalyticsCheckReportsTheWrongAnswersOfRefusedAndPairedReads(t *testing.T) {
 	refusedOp := func(o Outcome, reason string) Op {
 		return Op{ID: 1, Outcome: o, Reason: reason, Request: &Request{Method: MethodQuery, Steps: []Step{{
@@ -653,9 +726,12 @@ const (
 // queries after the setup of p, by their names, in their order: the
 // inserts of events of h_org/42 around the hour that Pacific/Chatham reads
 // twice and the day that Pacific/Apia skipped, and of h_acct/42, whose
-// plan 3 has the offset 2^63 - 6, at n 5 and 6; FILL of each, FILTER over a
-// division by 0, sketches over the tenants of h_org, the two pairs of folded
-// reads at the end of the range of INT64 and over it, and the refusals.
+// plan 3 has the offset 2^63 - 6, at n 1 and 5 in place of its first
+// events; FILL of each, FILTER over a division by 0, sketches over the
+// tenants of h_org, a pair of folded reads at the end of the range of INT64,
+// an event at n 6, a folded read over the end, and the refusals. The folded
+// reads have no condition on the primary key, so that INDEX (n) and the
+// bound of the arithmetic choose the rows.
 func anFixedRequests(t *testing.T, p *planner) ([]txOp, map[string]int) {
 	t.Helper()
 	org, acct := "h_org/42", "h_acct/42"
@@ -673,14 +749,11 @@ func anFixedRequests(t *testing.T, p *planner) ([]txOp, map[string]int) {
 	query := func(tn, sql string, params ...Value) txOp {
 		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: sql, Params: params}}}
 	}
-	fold := func(id int64) txOp {
-		cond := []string{"e.n + e.org.plan.off_i > $p1", "e.n + (SELECT x.off_i FROM " + anPlan + " AS x WHERE x.id = e.org.plan_id) > $p1"}
-		op := txOp{method: MethodExecuteTx, tenant: acct, readOnly: true}
-		for _, c := range cond {
-			op.steps = append(op.steps, Step{SQL: foldPairTag + "SELECT e.id, e.n FROM " + anEv("h_acct") + " AS e WHERE e.id = $p2 AND " + c, Params: []Value{Int64Value(0), Int64Value(id)}})
-		}
-		return op
+	foldRead := func(cond string) Step {
+		return Step{SQL: "SELECT e.id, e.n FROM " + anEv("h_acct") + " AS e WHERE e.n + " + cond + " > $p1", Params: []Value{Int64Value(math.MaxInt64 - 2)}}
 	}
+	folded, other := foldRead("e.org.plan.off_i"), foldRead("(SELECT x.off_i FROM "+anPlan+" AS x WHERE x.id = e.org.plan_id)")
+	folded.SQL, other.SQL = foldPairTag+folded.SQL, foldPairTag+other.SQL
 	byName := map[string]int{}
 	var ops []txOp
 	add := func(name string, op txOp) {
@@ -690,15 +763,19 @@ func anFixedRequests(t *testing.T, p *planner) ([]txOp, map[string]int) {
 	add("insert", txOp{method: MethodExecuteTx, tenant: org, steps: p.markedIn(org, []Step{insert(anEv("h_org"),
 		row(1_000_000, "2026-04-04T13:20:00Z", 1), row(1_000_001, "2026-04-04T13:30:00Z", 0), row(1_000_002, "2026-04-04T14:10:00Z", -1), row(1_000_003, "2026-04-04T14:20:00Z", 3),
 		row(1_000_010, "2011-12-29T12:00:00Z", 2), row(1_000_011, "2011-12-30T12:00:00Z", 4))})})
-	add("insert acct", txOp{method: MethodExecuteTx, tenant: acct, steps: p.markedIn(acct, []Step{insert(anEv("h_acct"), row(1_000_020, "2026-01-01T00:00:00Z", 5), row(1_000_021, "2026-01-01T00:00:00Z", 6))})})
+	add("insert acct", txOp{method: MethodExecuteTx, tenant: acct, steps: p.markedIn(acct, []Step{
+		{SQL: "DELETE FROM " + anEv("h_acct") + " WHERE id < 1000000"},
+		insert(anEv("h_acct"), row(1_000_020, "2026-01-01T00:00:00Z", 5), row(1_000_022, "2026-01-01T00:00:00Z", 1)),
+	})})
 	add(afChathamFill, query(org, "SELECT date_trunc('hour', e.at, 'Pacific/Chatham') AS b, count(*) AS c FROM "+anEv("h_org")+" AS e WHERE e.id >= 1000000 AND e.id < 1000010 GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE 'Pacific/Chatham' ORDER BY b",
 		ts("2026-04-04T12:30:00Z"), ts("2026-04-04T15:20:00Z")))
 	add(afApiaFill, query(org, "SELECT date_trunc('day', e.at, $p3) AS b, count(*) AS c FROM "+anEv("h_org")+" AS e WHERE e.id >= 1000010 AND e.id < 1000020 GROUP BY b FILL FROM $p1 TO $p2 STEP '1 days' TIME ZONE $p3 ORDER BY b",
 		ts("2011-12-28T12:00:00Z"), ts("2011-12-31T12:00:00Z"), StringValue("Pacific/Apia")))
 	add(afFilter, query(org, "SELECT sum(100 / e.n) FILTER (WHERE e.n <> 0) AS q, count(*) FILTER (WHERE e.n = 0) AS z FROM "+anEv("h_org")+" AS e WHERE e.id >= 1000000 AND e.id < 1000010"))
 	add(afSketchCross, query("", "CROSS TENANT SELECT approx_count_distinct(e.s) AS ds, approx_count_distinct(e.at) AS dt, approx_percentile(e.f, 0.5) AS pf, approx_percentile(e.d, 0.9) AS pd FROM "+anEv("h_org")+" AS e"))
-	add(afFoldEnd, fold(1_000_020))
-	add(afFoldOver, fold(1_000_021))
+	add(afFoldEnd, txOp{method: MethodExecuteTx, tenant: acct, readOnly: true, steps: []Step{folded, other}})
+	add("insert acct over", txOp{method: MethodExecuteTx, tenant: acct, steps: p.markedIn(acct, []Step{insert(anEv("h_acct"), row(1_000_021, "2026-01-01T00:00:00Z", 6))})})
+	add(afFoldOver, txOp{method: MethodQuery, tenant: acct, steps: []Step{foldRead("e.org.plan.off_i")}})
 	for i, op := range anRefusals(org, 1774483200) {
 		add("refusal "+strconv.Itoa(i), op)
 	}
@@ -778,7 +855,7 @@ func TestAnalyticsScriptPassesTheChecksWithTheAnswersOfTheRules(t *testing.T) {
 		}
 	}
 	if op := ops[byName[afFoldOver]]; op.Outcome != Fail || op.Reason != "VALUE_OUT_OF_RANGE" {
-		t.Errorf("the pair of folded reads over the end of INT64 ended with %s %s, want VALUE_OUT_OF_RANGE", op.Outcome, op.Reason)
+		t.Errorf("the folded read over the end of INT64 ended with %s %s, want VALUE_OUT_OF_RANGE", op.Outcome, op.Reason)
 	}
 	kinds := map[string]bool{}
 	for _, op := range ops {
@@ -786,8 +863,8 @@ func TestAnalyticsScriptPassesTheChecksWithTheAnswersOfTheRules(t *testing.T) {
 			kinds[op.Reason] = true
 		}
 	}
-	for _, r := range []string{"INVALID_REQUEST", "INVALID_VALUE", "VALUE_OUT_OF_RANGE", "DIVISION_BY_ZERO"} {
-		if !kinds[r] && r != "DIVISION_BY_ZERO" {
+	for _, r := range []string{"INVALID_REQUEST", "INVALID_VALUE", "VALUE_OUT_OF_RANGE"} {
+		if !kinds[r] {
 			t.Errorf("no request of the script failed with %s", r)
 		}
 	}
@@ -841,7 +918,7 @@ func TestAnalyticsChecksReportTheWrongAnswersOfAServer(t *testing.T) {
 		{"approx_count_distinct of another merge", withResult(afSketchCross, 0, plusOne)},
 		{"approx_percentile of another merge", withResult(afSketchCross, 0, nextFloat)},
 		{"an overflow at the end of INT64", failed(afFoldEnd, "VALUE_OUT_OF_RANGE")},
-		{"no overflow past the end of INT64", succeeded(afFoldOver, [][]Value{{i(1_000_021), i(6)}}, [][]Value{{i(1_000_021), i(6)}})},
+		{"no overflow past the end of INT64", succeeded(afFoldOver, [][]Value{{i(1_000_020), i(5)}, {i(1_000_021), i(6)}})},
 		{"folded reads that disagree", withResult(afFoldEnd, 1)},
 		{"a refused query that succeeds", succeeded(refused, nil)},
 		{"a refused query with another reason", failed(refused, "INVALID_VALUE")},

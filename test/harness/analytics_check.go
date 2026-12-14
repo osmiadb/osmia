@@ -386,7 +386,9 @@ func registerEstimate(regs []uint8) int64 {
 // hashes: the kind of v, and then its value, so that two values that =
 // finds equal have the same bytes. A FLOAT64 -0.0 is 0.0, a DECIMAL has no
 // zeros at the end of its fraction, and JSON has the canonical bytes of its
-// package.
+// package. An Array, a Struct, and a Map have the number of their
+// elements, fields, or entries, and then the bytes of each, and a Map has
+// its entries in the order of their keys.
 func canonicalBytes(dst []byte, v Value) ([]byte, error) {
 	k := v.kind()
 	dst = append(dst, byte(k))
@@ -446,6 +448,32 @@ func canonicalBytes(dst []byte, v Value) ([]byte, error) {
 			return nil, err
 		}
 		return jsonvalue.AppendCanonical(dst, doc), nil
+	case types.Array, types.Struct:
+		elems := v.Struct
+		if k == types.Array {
+			elems = v.Array
+		}
+		dst = binary.AppendUvarint(dst, uint64(len(*elems)))
+		for _, e := range *elems {
+			var err error
+			if dst, err = canonicalBytes(dst, e); err != nil {
+				return nil, err
+			}
+		}
+		return dst, nil
+	case types.Map:
+		entries := *v.Map
+		dst = binary.AppendUvarint(dst, uint64(len(entries)))
+		for _, e := range entries {
+			var err error
+			if dst, err = canonicalBytes(dst, e.Key); err != nil {
+				return nil, err
+			}
+			if dst, err = canonicalBytes(dst, e.Value); err != nil {
+				return nil, err
+			}
+		}
+		return dst, nil
 	}
 	return nil, notRunForm("approx_count_distinct of a value of %s", k)
 }
@@ -540,9 +568,17 @@ func bucketMidpoint(id int32) float64 {
 }
 
 // quantileLiteral returns p of a call of approx_percentile, a numeric
-// literal, as the FLOAT64 nearest to it, and the failure of a p outside 0
-// to 1, which the server finds before it reads a row.
+// literal or its negation, as the FLOAT64 nearest to it, and the failure of
+// a p outside 0 to 1, which the server finds before it reads a row.
 func quantileLiteral(e syntax.Expr) (float64, failures, error) {
+	neg := false
+	for {
+		u, ok := e.(*syntax.Unary)
+		if !ok || u.Op != syntax.OpNeg {
+			break
+		}
+		neg, e = !neg, u.X
+	}
 	lit, ok := e.(*syntax.Literal)
 	if !ok || !isNumber(lit.Kind) {
 		return 0, 0, notRunForm("approx_percentile with a p that is not a numeric literal")
@@ -550,6 +586,9 @@ func quantileLiteral(e syntax.Expr) (float64, failures, error) {
 	p, err := strconv.ParseFloat(lit.Text, 64)
 	if err != nil {
 		return 0, 0, err
+	}
+	if neg {
+		p = -p + 0
 	}
 	if p < 0 || p > 1 {
 		return 0, failRange, nil

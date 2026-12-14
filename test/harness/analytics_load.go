@@ -2,7 +2,6 @@ package harness
 
 import (
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -28,9 +27,10 @@ import (
 // approx_count_distinct, and with approx_percentile: with a tenant, without
 // one on an_g, and CROSS TENANT, also with a condition on the TENANT KEY
 // column that narrows the tenants. They send pairs of reads in one batch
-// (foldPairTag): a condition <col> + <path> < $bound over the path of the
-// links into an_plan, which is constant for each tenant, and the same
-// condition with the offset from a subquery. They send queries that the
+// (foldPairTag): a condition over the path of the links into an_plan, which
+// is constant for each tenant, such as <col> + <path> < $bound, and the
+// same condition with the value from a subquery. They send the first of a
+// pair alone too, with a tenant and CROSS TENANT. They send queries that the
 // rules of FILL refuse, and approx_percentile with a p outside 0 to 1. The
 // load keeps the buckets of a FILL that succeeds at anMaxBuckets or fewer.
 
@@ -89,7 +89,7 @@ func analyticsCreateSteps() []Step {
 	for _, tt := range anTypes {
 		steps = append(steps,
 			Step{SQL: "CREATE TABLE " + anOrg(tt) + " (tn " + tt + ", plan_id Nullable(INT64), w STRING, PRIMARY KEY (tn), LINK plan (plan_id) TO " + anPlan + ") TENANT KEY (tn)"},
-			Step{SQL: "CREATE TABLE " + anEv(tt) + " (tn " + tt + ", id INT64, at TIMESTAMP, day DATE, n INT64, u UINT64, d DECIMAL(38, 2), f FLOAT64, s STRING, o Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (at), INDEX (n), LINK org (tn) TO " + anOrg(tt) + ") TENANT KEY (tn)"})
+			Step{SQL: "CREATE TABLE " + anEv(tt) + " (tn " + tt + ", id INT64, at TIMESTAMP, day DATE, n INT64, u UINT64, d DECIMAL(38, 2), f FLOAT64, s STRING, o Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (at), INDEX (day), INDEX (n), INDEX (u), INDEX (d), INDEX (f), LINK org (tn) TO " + anOrg(tt) + ") TENANT KEY (tn)"})
 	}
 	return steps
 }
@@ -170,13 +170,20 @@ func (p *planner) anWrites(rng *rand.Rand, tn string) []Step {
 }
 
 // anSharedWrites returns the statements of a batch without a tenant: an
-// insert of events of an_g, or a change of an offset of a plan.
+// insert of events of an_g, or a change of the INT64 offset of plan 1 or
+// plan 2 to a small one or NULL. An event overflows with no offset of plan
+// 1 or plan 2, and the plans that overflow do not change, so that only a
+// change of an event or of the plan of a tenant, in the shard of the
+// tenant, makes a read of the events overflow or stop to overflow.
 func (p *planner) anSharedWrites(rng *rand.Rand) []Step {
 	if rng.IntN(2) == 0 {
 		return []Step{p.anInsert(rng, anGlob, p.markers+1, 1+rng.IntN(4))}
 	}
-	offsets := []Value{Int64Value(int64(rng.IntN(41) - 20)), Int64Value(math.MaxInt64 - int64(rng.IntN(8))), Int64Value(math.MinInt64 + int64(rng.IntN(8))), NullValue()}
-	return []Step{{SQL: "UPDATE " + anPlan + " SET off_i = $p1, w = $p2 WHERE id = $p3", Params: []Value{offsets[rng.IntN(len(offsets))], p.writer(), Int64Value(int64(1 + rng.IntN(len(anPlans))))}}}
+	off := Int64Value(int64(rng.IntN(41) - 20))
+	if rng.IntN(4) == 0 {
+		off = NullValue()
+	}
+	return []Step{{SQL: "UPDATE " + anPlan + " SET off_i = $p1, w = $p2 WHERE id = $p3", Params: []Value{off, p.writer(), Int64Value(int64(1 + rng.IntN(2)))}}}
 }
 
 // anPlanID returns a plan of an_plan, or now and then NULL or a plan that
@@ -231,13 +238,14 @@ var anZones = []string{"UTC", "America/New_York", "Europe/London", "Pacific/Chat
 // anRow returns the values of anEventColumns of an event with the ID id
 // and the writer w: a time in a window of anWindows, small numbers, from
 // which plan 3 and plan 4 overflow, FLOAT64 values that include a
-// subnormal one, and DECIMAL values of each scale up to 2.
+// subnormal one and one from which plan 3 overflows, and DECIMAL values of
+// each scale up to 2.
 func anRow(rng *rand.Rand, id int64, w Value) []Value {
 	win := anWindows[rng.IntN(len(anWindows))]
 	at := win[0] + rng.Int64N(win[1]-win[0])
 	ts := TimestampValue(at, int32(rng.IntN(4))*250_000_000)
 	day := anDay(at)
-	floats := []float64{0, 0.1, -2.5, 3, 1e-310, 123456.75, -0.001, 7e300}
+	floats := []float64{0, 0.1, -2.5, 3, 1e-310, 123456.75, -0.001, 7e300, 1e308}
 	decs := []string{"0.00", "1.5", "1.50", "-2.25", "10", "0.01", "99.99"}
 	strs := []string{"a", "b", "c", "ab", "", "é"}
 	o := NullValue()
@@ -289,7 +297,7 @@ func (p *planner) anFill(rng *rand.Rand, name, cross string) Step {
 			g.params = append(g.params, TimestampValue(win[0]+rng.Int64N(3600), int32(rng.IntN(1000))*1000))
 		}
 		key += ")"
-		unit, spanMax = wd.text, anMaxBuckets*wd.micros/1e6
+		unit, spanMax = wd.text, (anMaxBuckets-2)*wd.micros/1e6
 	} else {
 		units := []struct {
 			name string
@@ -412,39 +420,58 @@ func tenantKeyValue(tn string) (Value, error) {
 }
 
 // anFoldPair returns a read-only batch with the tenant tn of the two reads
-// of foldPairTag: <col> + <path> < $bound over the links of the events
-// into an_plan, and the same condition with the offset of a subquery of
-// an_plan, or now and then a CROSS TENANT Query of the first, which reads
-// the events of every tenant of the tenant type of tn, each with its own
-// plan. The bound is next to the values of
-// the column, so that the condition is TRUE for some events and FALSE for
-// others, and plan 3 and plan 4 overflow.
+// of foldPairTag: a condition over the links of the events into an_plan,
+// and the same condition with the value of a subquery of an_plan. Now and
+// then it returns a Query of the first alone instead: with tn, or CROSS
+// TENANT, which reads the events of every tenant of the tenant type of tn,
+// each with its own plan. Most conditions are <col> + <path> < $bound,
+// whose bound is next to the values of the column, so that the condition is
+// TRUE for some events and FALSE for others, and plan 3 and plan 4
+// overflow. The others test a value of the plan alone, which is constant
+// for each tenant.
 func (p *planner) anFoldPair(rng *rand.Rand, tn string) txOp {
 	tt := refTypeName(tn)
-	pc := anPlanColumns[rng.IntN(len(anPlanColumns))]
-	ops := []string{" < ", " <= ", " > ", " >= "}
-	op := ops[rng.IntN(len(ops))]
-	bounds := map[string]Value{
-		"n":   Int64Value(int64(rng.IntN(41) - 20)),
-		"u":   Uint64Value(uint64(rng.IntN(41))),
-		"d":   DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(21)-10, rng.IntN(100))),
-		"f":   Float64Value(float64(rng.IntN(21) - 10)),
-		"at":  TimestampValue(anWindows[rng.IntN(len(anWindows))][0]+rng.Int64N(7*86400), 0),
-		"day": anDay(anWindows[rng.IntN(len(anWindows))][0] + rng.Int64N(7*86400)),
+	sub := func(off string) string {
+		return "(SELECT x." + off + " FROM " + anPlan + " AS x WHERE x.id = e.org.plan_id)"
 	}
-	sign := " + "
-	if pc.col == "at" || pc.col == "day" || rng.IntN(2) == 0 {
-		sign = []string{" + ", " - "}[rng.IntN(2)]
+	col, folded, other := "n", "e.org.plan.active = TRUE", sub("active")+" = TRUE"
+	var params []Value
+	switch rng.IntN(6) {
+	case 0:
+	case 1:
+		folded, other = "e.org.plan.off_i IS NULL", sub("off_i")+" IS NULL"
+	default:
+		pc := anPlanColumns[rng.IntN(len(anPlanColumns))]
+		ops := []string{" < ", " <= ", " > ", " >= "}
+		op := ops[rng.IntN(len(ops))]
+		bounds := map[string]Value{
+			"n":   Int64Value(int64(rng.IntN(41) - 20)),
+			"u":   Uint64Value(uint64(rng.IntN(41))),
+			"d":   DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(21)-10, rng.IntN(100))),
+			"f":   Float64Value(float64(rng.IntN(21) - 10)),
+			"at":  TimestampValue(anWindows[rng.IntN(len(anWindows))][0]+rng.Int64N(7*86400), 0),
+			"day": anDay(anWindows[rng.IntN(len(anWindows))][0] + rng.Int64N(7*86400)),
+		}
+		sign := " + "
+		if pc.col == "at" || pc.col == "day" || rng.IntN(2) == 0 {
+			sign = []string{" + ", " - "}[rng.IntN(2)]
+		}
+		col = pc.col
+		folded = "e." + pc.col + sign + "e.org.plan." + pc.off + op + "$p1"
+		other = "e." + pc.col + sign + sub(pc.off) + op + "$p1"
+		params = []Value{bounds[pc.col]}
 	}
-	folded := "e." + pc.col + sign + "e.org.plan." + pc.off + op + "$p1"
-	other := "e." + pc.col + sign + "(SELECT x." + pc.off + " FROM " + anPlan + " AS x WHERE x.id = e.org.plan_id)" + op + "$p1"
 	read := func(cond string) Step {
-		return Step{SQL: foldPairTag + "SELECT e.id, e." + pc.col + " FROM " + anEv(tt) + " AS e WHERE " + cond, Params: []Value{bounds[pc.col]}}
+		return Step{SQL: foldPairTag + "SELECT e.id, e." + col + " FROM " + anEv(tt) + " AS e WHERE " + cond, Params: params}
 	}
-	if rng.IntN(3) == 0 {
-		q := read(folded)
-		q.SQL = "CROSS TENANT " + strings.TrimPrefix(q.SQL, foldPairTag)
+	q := read(folded)
+	q.SQL = strings.TrimPrefix(q.SQL, foldPairTag)
+	switch rng.IntN(6) {
+	case 0, 1:
+		q.SQL = "CROSS TENANT " + q.SQL
 		return txOp{method: MethodQuery, steps: []Step{q}}
+	case 2:
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{q}}
 	}
 	return txOp{method: MethodExecuteTx, tenant: tn, readOnly: true, steps: []Step{read(folded), read(other)}}
 }
@@ -486,5 +513,6 @@ func anRefusals(tn string, from int64) []txOp {
 		query("SELECT date_trunc('hour', e.at, $p3) AS b, count(*) AS c FROM "+ev+" AS e GROUP BY b FILL FROM $p1 TO $p2 STEP '1 hour' TIME ZONE $p3", f, to, StringValue("Mars/Olympus_Mons")),
 		query(tb+"STEP '-1 hour'", f, to),
 		query("SELECT approx_percentile(e.f, 1.5) AS q FROM " + ev + " AS e"),
+		query("SELECT approx_percentile(e.f, -0.1) AS q FROM " + ev + " AS e"),
 	}
 }

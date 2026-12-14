@@ -449,14 +449,19 @@ func useTarget(tx Txn, t bind.EventTarget) {
 // or the Queue t that the receipt s names, at the commit, where the
 // Adjudicator checks that the event is still scheduled. So it reads no key
 // of the event. A string that is not the receipt of a scheduled event of t
-// fails with RECEIPT_INVALID, and the receipt of an event of another tenant
-// than the transaction with TENANT_MISMATCH, as receiptTenant says.
+// fails with RECEIPT_INVALID, the receipt of an event of another tenant
+// than the transaction with TENANT_MISMATCH, as receiptTenant says, and a
+// receipt that a statement of the transaction named before, whatever its
+// kind, with INVALID_REQUEST.
 func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
 	rc, err := keyspace.DecodeReceipt(s)
 	if err != nil {
 		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event")
 	}
 	if err := receiptTenant(tx, rc.Tenant); err != nil {
+		return err
+	}
+	if err := tx.NameReceipt(rc); err != nil {
 		return err
 	}
 	if rc.Kind != keyspace.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {

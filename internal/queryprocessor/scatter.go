@@ -881,6 +881,10 @@ func (b *metaBindView) Emit(catalog.ObjectID, string, logentry.StreamEvent, comm
 	b.mv.wroteOnce()
 	return txn.Emitted{}, b.mv.wrote()
 }
+func (b *metaBindView) NameReceipt(keyspace.Receipt) error {
+	b.mv.wroteOnce()
+	return b.mv.wrote()
+}
 func (b *metaBindView) Cancel(keyspace.Receipt) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
@@ -2165,6 +2169,10 @@ func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)  {}
 func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	mv.wroteOnce()
 	return txn.Emitted{}, mv.wrote()
+}
+func (mv *MultiView) NameReceipt(keyspace.Receipt) error {
+	mv.wroteOnce()
+	return mv.wrote()
 }
 func (mv *MultiView) Cancel(keyspace.Receipt) error {
 	mv.wroteOnce()

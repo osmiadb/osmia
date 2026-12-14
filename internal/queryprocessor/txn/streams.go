@@ -3,7 +3,6 @@ package txn
 import (
 	"encoding/binary"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -271,10 +270,9 @@ func (t *Tx) Emits() int { return t.emits }
 // Cancel deletes the scheduled event that the receipt r names at the commit
 // of t: the event of the Stream r.ObjectID with the ID and the tenant of r.
 // The Adjudicator checks then that the event is still scheduled, and that r
-// is its receipt: t reads nothing. A CANCEL counts in the writes of t the
-// most that the entry of the commit writes for it, as
-// commitrequest.StreamCancel.MaxWrites says. Cancel fails with
-// INVALID_REQUEST when t canceled r before.
+// is its receipt: t reads nothing. The statement names r with NameReceipt
+// first. A CANCEL counts in the writes of t the most that the entry of the
+// commit writes for it, as commitrequest.StreamCancel.MaxWrites says.
 func (t *Tx) Cancel(r keyspace.Receipt) error {
 	idKey, err := keyspace.StreamSchedByIDKey(r.ObjectID, r.Tenant, r.EventID)
 	if err != nil {
@@ -286,8 +284,7 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 	if err != nil {
 		return err
 	}
-	receipt := string(binary.BigEndian.AppendUint64(slices.Clip(idKey), r.Token))
-	if err := t.useReceipt(receipt, size); err != nil {
+	if err := t.writeStreamOp(size); err != nil {
 		return err
 	}
 	if t.names.canceled == nil {
@@ -332,6 +329,9 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant,
 			return false, err
 		}
 		ev.receipt.Token = sched.Token
+	}
+	if err := t.NameReceipt(ev.receipt); err != nil {
+		return false, err
 	}
 	return true, t.Cancel(ev.receipt)
 }

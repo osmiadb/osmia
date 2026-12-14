@@ -134,6 +134,10 @@ type Txn interface {
 	// the transaction.
 	Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
 	Emits() int
+	// NameReceipt records that a statement names the receipt r: a CANCEL or
+	// a settlement names it before it reads what kind of receipt r is. It
+	// fails with INVALID_REQUEST when a statement named r before.
+	NameReceipt(r keyspace.Receipt) error
 	// Cancel deletes the scheduled event that the receipt r names at the
 	// commit. CancelNamed deletes the scheduled event of the tenant tn of
 	// the Stream id, whose name with its namespace is stream, with the name

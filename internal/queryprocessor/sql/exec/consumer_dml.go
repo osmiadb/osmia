@@ -83,9 +83,10 @@ func (r *run) settle(p *plan.Settle, env *bind.Env) error {
 // It checks DELAY and REASON before the receipt: a DELAY outside the range
 // from 0 to 24 hours, and a REASON longer than 1 KiB, fail with
 // INVALID_VALUE. Then the receipt of an event of another tenant than the
-// transaction fails with TENANT_MISMATCH, as receiptTenant says, and a
-// string that is not the receipt of a delivery of the target with
-// RECEIPT_INVALID. The Stream of a Consumer does not change, nor the
+// transaction fails with TENANT_MISMATCH, as receiptTenant says, a receipt
+// that a statement of the transaction named before, whatever its kind, with
+// INVALID_REQUEST, and a string that is not the receipt of a delivery of the
+// target with RECEIPT_INVALID. The Stream of a Consumer does not change, nor the
 // retention of a Stream, so the settlement counts in the writes of tx the
 // most that it writes on that Stream.
 func settleReceipt(tx Txn, s settlement) error {
@@ -102,6 +103,9 @@ func settleReceipt(tx Txn, s settlement) error {
 		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", s.Action.Name()))
 	}
 	if err := receiptTenant(tx, rc.Tenant); err != nil {
+		return err
+	}
+	if err := tx.NameReceipt(rc); err != nil {
 		return err
 	}
 	if rc.Kind != keyspace.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {

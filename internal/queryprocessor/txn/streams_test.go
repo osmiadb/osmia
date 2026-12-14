@@ -163,25 +163,18 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	}
 }
 
-// A CANCEL counts in the writes of its transaction, as an event does. A
-// receipt that the transaction canceled before fails with INVALID_REQUEST,
-// and the transaction keeps no operation of it. Another token of the same
-// event is another receipt. The operations of the CANCELs need no
-// definition of their Stream.
+// A CANCEL counts in the writes of its transaction, as an event does. The
+// operations of the CANCELs need no definition of their Stream.
 func TestTheCancelsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	r := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if err := tx.Cancel(r); err != nil {
 		t.Fatal(err)
 	}
-	err := tx.Cancel(r)
-	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
-		t.Errorf("the second CANCEL of a receipt = %v, want INVALID_REQUEST", err)
-	}
 	other := r
 	other.Token++
 	if err := tx.Cancel(other); err != nil {
-		t.Fatalf("a CANCEL of another token of the event = %v", err)
+		t.Fatal(err)
 	}
 	if err := tx.Recount(); err != nil {
 		t.Error(err)

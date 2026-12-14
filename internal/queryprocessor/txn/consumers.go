@@ -1,8 +1,6 @@
 package txn
 
 import (
-	"encoding/binary"
-
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -23,49 +21,55 @@ import (
 // receipt invalid, and the transaction fails at its commit.
 //
 // The CANCELs and the settlements of a transaction name each receipt once:
-// one set holds the receipts of both, by the key of the scheduled event or
-// of the delivery with the parts of the receipt that tell its issues apart.
-// The two keys have different kinds, so the receipt of a scheduled event
-// never equals the receipt of a delivery.
+// one set holds the receipts of both, by the string of the receipt, so a
+// statement names a receipt before it reads what kind of receipt it is.
+// The receipt of a delivery that a CANCEL names, and the receipt of a
+// scheduled event that a settlement names, are names of a receipt too.
 
-// Settle settles at the commit of t the delivery that s names, for a
-// Consumer of a 'WORKQUEUE' Stream when workQueue is true. A settlement counts in the writes of t the
-// most that the entry of the commit writes for it, as
-// commitrequest.ConsumerSettle.MaxWrites says. Settle fails with
-// INVALID_REQUEST when t settled or canceled the receipt before, and with
-// TX_TOO_LARGE when the writes of t would grow over their limit.
-func (t *Tx) Settle(s commitrequest.ConsumerSettle, workQueue bool) error {
-	key, err := keyspace.ConsumerInflightKey(s.Consumer, eventTenant(s.HasTenant, s.TenantTypeID, s.Tenant), s.EventID)
+// NameReceipt adds the receipt r to the receipts that the statements of t
+// name. It fails with INVALID_REQUEST when a statement of t named r before,
+// and then adds nothing.
+func (t *Tx) NameReceipt(r keyspace.Receipt) error {
+	key, err := keyspace.EncodeReceipt(r)
 	if err != nil {
 		return err
 	}
+	if _, ok := t.receipts[key]; ok {
+		return dberr.New(reasons.InvalidRequest, "the transaction settles or cancels the same receipt twice; a transaction names a receipt once")
+	}
+	if t.receipts == nil {
+		t.receipts = map[string]struct{}{}
+	}
+	t.receipts[key] = struct{}{}
+	return nil
+}
+
+// Settle settles at the commit of t the delivery that s names, for a
+// Consumer of a 'WORKQUEUE' Stream when workQueue is true. The statement
+// names the receipt of s with NameReceipt first. A settlement counts in the
+// writes of t the most that the entry of the commit writes for it, as
+// commitrequest.ConsumerSettle.MaxWrites says. Settle fails with
+// TX_TOO_LARGE when the writes of t would grow over their limit.
+func (t *Tx) Settle(s commitrequest.ConsumerSettle, workQueue bool) error {
 	size, err := s.MaxWrites(workQueue)
 	if err != nil {
 		return err
 	}
-	receipt := string(binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(key, s.SeekEpoch), s.Token))
-	if err := t.useReceipt(receipt, size); err != nil {
+	if err := t.writeStreamOp(size); err != nil {
 		return err
 	}
 	t.streamOps = append(t.streamOps, streamOp{kind: opSettle, settle: s})
 	return nil
 }
 
-// useReceipt adds receipt, the key of a receipt, to the receipts that t
-// settles or cancels, and counts size in the writes of t. It fails with
-// INVALID_REQUEST when t named the receipt before, and with TX_TOO_LARGE
-// when the writes would grow over their limit. Either way it adds nothing.
-func (t *Tx) useReceipt(receipt string, size int) error {
-	if _, ok := t.receipts[receipt]; ok {
-		return dberr.New(reasons.InvalidRequest, "the transaction settles or cancels the same receipt twice; a transaction names a receipt once")
-	}
+// writeStreamOp counts size, the most that the entry of the commit writes
+// for an operation on a Stream, in the writes of t. It fails with
+// TX_TOO_LARGE when the writes would grow over their limit, and then counts
+// nothing.
+func (t *Tx) writeStreamOp(size int) error {
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return err
 	}
-	if t.receipts == nil {
-		t.receipts = map[string]struct{}{}
-	}
-	t.receipts[receipt] = struct{}{}
 	t.streamBytes += int64(size)
 	return nil
 }

@@ -227,7 +227,7 @@ type Tx struct {
 	// size of the events, the CANCELs, the settlements, and the events that
 	// REDRIVE and DELETE FROM dead_letters() take in the writes of tx.
 	// names is what they did to the names of the scheduled events, and
-	// receipts holds the key of each receipt that a CANCEL or a settlement
+	// receipts holds the string of each receipt that a CANCEL or a settlement
 	// of tx names (consumers.go). finish completes the results of tx at the
 	// commit, or is nil.
 	streamOps   []streamOp

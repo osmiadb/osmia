@@ -66,19 +66,17 @@ func DecodeEventColumnsInto(cols []catalog.Column, project []int, data []byte, o
 	if len(out) != len(project) {
 		return fmt.Errorf("decode the columns of an event: the projection has %d columns, and the output has %d values", len(project), len(out))
 	}
-	// slot holds, at the position of each column of cols, the index in out
-	// of its value, or -1 when project does not have it.
-	slot := make([]int, len(cols))
-	for i := range slot {
-		slot[i] = -1
-	}
-	for i, pos := range project {
+	// want marks the positions of cols that project has. A position that
+	// project repeats is decoded once, and each of its outputs gets the value.
+	want := make([]bool, len(cols))
+	for _, pos := range project {
 		if pos < 0 || pos >= len(cols) {
 			return fmt.Errorf("decode the columns of an event: the projection has the position %d, and the definition has %d columns", pos, len(cols))
 		}
-		slot[pos] = i
+		want[pos] = true
 	}
-	seen := make([]bool, len(project))
+	vals := make([]types.Value, len(cols))
+	seen := make([]bool, len(cols))
 	order := byColumnID(cols)
 	// next is the first column of order whose ID is not before the ID of
 	// the field: the IDs of the fields only grow.
@@ -97,29 +95,28 @@ func DecodeEventColumnsInto(cols []catalog.Column, project []int, data []byte, o
 			continue
 		}
 		pos := order[next]
-		i := slot[pos]
-		if i < 0 {
+		if !want[pos] {
 			continue
 		}
 		v, err := decodeField(cols[pos], f.header == 0, f.payload)
 		if err != nil {
 			return fmt.Errorf("decode the columns of an event: the column %q: %w", cols[pos].Name, err)
 		}
-		out[i], seen[i] = v, true
+		vals[pos], seen[pos] = v, true
 	}
 	for i, pos := range project {
-		if seen[i] {
-			continue
+		if !seen[pos] {
+			c := cols[pos]
+			if !c.HasOriginDefault {
+				return fmt.Errorf("decode the columns of an event: the event has no field of the column %q", c.Name)
+			}
+			v, err := originDefault(c)
+			if err != nil {
+				return fmt.Errorf("decode the columns of an event: the value of the events before the column %q: %w", c.Name, err)
+			}
+			vals[pos], seen[pos] = v, true
 		}
-		c := cols[pos]
-		if !c.HasOriginDefault {
-			return fmt.Errorf("decode the columns of an event: the event has no field of the column %q", c.Name)
-		}
-		v, err := originDefault(c)
-		if err != nil {
-			return fmt.Errorf("decode the columns of an event: the value of the events before the column %q: %w", c.Name, err)
-		}
-		out[i] = v
+		out[i] = vals[pos]
 	}
 	return nil
 }

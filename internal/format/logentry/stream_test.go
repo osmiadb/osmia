@@ -150,6 +150,7 @@ func TestDecodeStreamEventRefusesBytesThatAreNotAnEvent(t *testing.T) {
 		{"headers out of order", &internalv1.StreamEventRecord{EventId: id, Headers: []*internalv1.StreamEventHeader{{Name: "b"}, {Name: "a"}}}, "header 1 is not after"},
 		{"two headers with one name", &internalv1.StreamEventRecord{EventId: id, Headers: []*internalv1.StreamEventHeader{{Name: "a"}, {Name: "a"}}}, "header 1 is not after"},
 		{"a short causing event ID", &internalv1.StreamEventRecord{EventId: id, CausedBy: [][]byte{id, id[:15]}}, "causing event 1 has an ID of 15 bytes"},
+		{"a causing event ID twice", &internalv1.StreamEventRecord{EventId: id, CausedBy: [][]byte{id, append(make([]byte, 15), 1), id}}, "causing event 2 is there twice"},
 	} {
 		if _, err := logentry.DecodeStreamEvent(marshal(t, c.msg)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: DecodeStreamEvent error = %v, want one that says %q", c.name, err, c.want)

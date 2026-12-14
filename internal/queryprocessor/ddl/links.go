@@ -364,8 +364,9 @@ func RenameTableTypeUsers(tx Txn, def *catalog.Table, newFull string) error {
 }
 
 // CheckTableLinkTypes verifies at the end of a DDL transaction that every
-// outgoing and incoming table-level LINK involving tableID agrees on exact
-// non-Nullable column types with the target primary key. It fails with
+// outgoing table-level LINK of tableID, and every incoming LINK of a table,
+// a Stream, or a Queue to it, agrees on exact non-Nullable column types with
+// the target primary key. It fails with
 // DEPENDENTS_EXIST (objectType = "link", objectName = "<child>.<link>") if any
 // link is left mismatched.
 func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull string) error {
@@ -393,7 +394,7 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 				break
 			}
 		}
-		if err := checkLinkTypesAgree(def, target, l, childFull); err != nil {
+		if err := checkLinkTypesAgree(catalog.KindTable, def.Columns, target, l, childFull); err != nil {
 			return err
 		}
 	}
@@ -402,41 +403,54 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 		if err != nil {
 			return err
 		}
-		child, cok := cd.(*catalog.Table)
-		if !cfound || !cok {
+		if !cfound {
 			continue
 		}
-		l, lfound := child.LinkByID(in.Link)
-		if !lfound {
+		var cols []catalog.Column
+		var links []catalog.Link
+		switch child := cd.(type) {
+		case *catalog.Table:
+			cols, links = child.Columns, child.Links
+		case *catalog.Stream:
+			cols, links = child.Schema.Columns, child.Schema.Links
+		case *catalog.Queue:
+			cols, links = child.Schema.Columns, child.Schema.Links
+		default:
 			continue
 		}
-		if err := checkLinkTypesAgree(child, def, l, in.TableName); err != nil {
+		i := slices.IndexFunc(links, func(l catalog.Link) bool { return l.ID == in.Link })
+		if i < 0 {
+			continue
+		}
+		if err := checkLinkTypesAgree(in.ChildKind, cols, def, links[i], in.TableName); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkLinkTypesAgree(child, parent *catalog.Table, l catalog.Link, childFull string) error {
+// checkLinkTypesAgree checks that the link l of the child, an object of the
+// kind kind with the columns cols, has the types of the primary key of parent.
+func checkLinkTypesAgree(kind catalog.ObjectKind, cols []catalog.Column, parent *catalog.Table, l catalog.Link, childFull string) error {
 	if len(l.Columns) != len(parent.PrimaryKey.Columns) {
-		return linkTypeMismatch(childFull, l)
+		return linkTypeMismatch(kind, childFull, l)
 	}
 	for i, colID := range l.Columns {
-		cpos, cok := child.ColumnIndex(colID)
+		cpos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == colID })
 		ppos, pok := parent.ColumnIndex(parent.PrimaryKey.Columns[i])
-		if !cok || !pok {
-			return linkTypeMismatch(childFull, l)
+		if cpos < 0 || !pok {
+			return linkTypeMismatch(kind, childFull, l)
 		}
-		if !child.Columns[cpos].Type.NonNull().Identical(parent.Columns[ppos].Type) {
-			return linkTypeMismatch(childFull, l)
+		if !cols[cpos].Type.NonNull().Identical(parent.Columns[ppos].Type) {
+			return linkTypeMismatch(kind, childFull, l)
 		}
 	}
 	return nil
 }
 
-func linkTypeMismatch(childFull string, l catalog.Link) error {
-	//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the table %s no longer matches the primary key column types of %s.%s; update the linked columns and target primary key together in the same DDL transaction", l.Name, childFull, l.TargetSchema, l.TargetName),
+func linkTypeMismatch(kind catalog.ObjectKind, childFull string, l catalog.Link) error {
+	//msgcheck:allow the message and the metadata hold the names of an object and a link, which the rule allows
+	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the %s %s no longer matches the primary key column types of %s.%s; update the linked columns and target primary key together in the same DDL transaction", l.Name, kind, childFull, l.TargetSchema, l.TargetName),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(childFull, l.Name)))

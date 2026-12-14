@@ -174,8 +174,9 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 
 // DecodeStreamEvent decodes the bytes of an event that EncodeStreamEvent
 // made. It fails when data is not such bytes: the event ID or a causing
-// event ID does not have 16 bytes, the tenant ID and the tenant type ID are not both there or both
-// absent, or the headers are not in increasing order of their names.
+// event ID does not have 16 bytes, a causing event ID is there twice, the
+// tenant ID and the tenant type ID are not both there or both absent, or the
+// headers are not in increasing order of their names.
 func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 	var msg internalv1.StreamEventRecord
 	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, &msg); err != nil {
@@ -212,12 +213,17 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		}
 	}
 	if ids := msg.GetCausedBy(); len(ids) > 0 {
+		seen := make(map[[16]byte]bool, len(ids))
 		e.CausedBy = make([][16]byte, len(ids))
 		for j, id := range ids {
 			if len(id) != 16 {
 				return StreamEvent{}, fmt.Errorf("decode the event %d: its causing event %d has an ID of %d bytes, want 16", e.Seq, j, len(id))
 			}
 			e.CausedBy[j] = [16]byte(id)
+			if seen[e.CausedBy[j]] {
+				return StreamEvent{}, fmt.Errorf("decode the event %d: its causing event %d is there twice", e.Seq, j)
+			}
+			seen[e.CausedBy[j]] = true
 		}
 	}
 	return e, nil

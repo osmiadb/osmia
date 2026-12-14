@@ -122,3 +122,45 @@ func (f fakeReader) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, e
 	d, ok := f[id]
 	return d, ok, nil
 }
+
+// CheckTableLinkTypes checks the incoming links of a Stream and of a Queue
+// as it checks those of a table: a primary key column that changes to a
+// nominal type no longer matches the column of the link of the events.
+func TestCheckTableLinkTypesChecksTheLinksOfStreamsAndQueues(t *testing.T) {
+	parent := catalog.NewTable(10)
+	_, _ = parent.AddColumn("id", int64Type)
+	_ = parent.SetPrimaryKey("_pk", []catalog.ColumnID{1})
+	events := catalog.EventSchema{
+		Columns:     []catalog.Column{{ID: 1, Name: "note", Type: nullString}, {ID: 2, Name: "invoice_id", Type: nullInt64}},
+		MaxColumnID: 2,
+		MaxLinkID:   1,
+		Links:       []catalog.Link{{ID: 1, Name: "invoice", Columns: []catalog.ColumnID{2}, TargetTable: 10, TargetSchema: "public", TargetName: "invoices"}},
+	}
+	stream := catalog.NewStream(20)
+	stream.Schema = events.Clone()
+	queue := &catalog.Queue{ID: 30, Schema: events.Clone()}
+	for _, c := range []struct {
+		kind  catalog.ObjectKind
+		child catalog.Descriptor
+		full  string
+	}{
+		{catalog.KindStream, stream, "public.invoice_events"},
+		{catalog.KindQueue, queue, "public.invoice_jobs"},
+	} {
+		p := parent.Clone()
+		p.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: c.kind, Table: c.child.Object().ID, Link: 1, TableName: c.full, LinkName: "invoice"})
+		if err := CheckTableLinkTypes(fakeReader{10: p, c.child.Object().ID: c.child}, 10, "public.invoices"); err != nil {
+			t.Errorf("the link of the %s with the type of the primary key: CheckTableLinkTypes = %v, want nil", c.kind, err)
+		}
+		p.Columns[0].Type = types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "invoice_id"}, int64Type)
+		err := CheckTableLinkTypes(fakeReader{10: p, c.child.Object().ID: c.child}, 10, "public.invoices")
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.DependentsExist {
+			t.Fatalf("the link of the %s with the base of a nominal primary key: CheckTableLinkTypes = %v, want DEPENDENTS_EXIST", c.kind, err)
+		}
+		meta := errMetadata(t, de)
+		if meta[reasons.MetadataObjectType.Name()] != "LINK" || meta[reasons.MetadataObjectName.Name()] != c.full+".invoice" {
+			t.Errorf("the link of the %s: metadata = %v, want LINK %s.invoice", c.kind, meta, c.full)
+		}
+	}
+}

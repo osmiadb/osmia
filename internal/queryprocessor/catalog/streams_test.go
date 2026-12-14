@@ -161,6 +161,7 @@ var invalidEvents = []struct {
 	{"a link with no column", func(e *EventSchema) { e.Links[0].Columns = nil }},
 	{"a link of a column that is no column", func(e *EventSchema) { e.Links[0].Columns = []ColumnID{2} }},
 	{"a link of one column twice", func(e *EventSchema) { e.Links[0].Columns = []ColumnID{3, 3} }},
+	{"a link of a generated column", func(e *EventSchema) { e.Columns[1].Generated = &Expression{SQL: "1"} }},
 	{"a link with no target", func(e *EventSchema) { e.Links[0].TargetTable = 0 }},
 }
 

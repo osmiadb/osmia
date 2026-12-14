@@ -342,8 +342,9 @@ func (e *EventSchema) validateChecks(owner string) error {
 
 // validateLinks checks the LINKs of e, the events of the object that owner
 // names: each has an ID up to MaxLinkID, a name that is no name of a column
-// and does not begin with eventNamePrefix, columns of e, each once, and a
-// target table, and is not ENFORCED, and no two have the same ID or name.
+// and does not begin with eventNamePrefix, columns of e that are not
+// generated, each once, and a target table, and is not ENFORCED, and no two
+// have the same ID or name.
 func (e *EventSchema) validateLinks(owner string) error {
 	for i, l := range e.Links {
 		what := fmt.Sprintf("the link %q of %s", l.Name, owner)
@@ -372,6 +373,8 @@ func (e *EventSchema) validateLinks(owner string) error {
 				return fmt.Errorf("%s has the column %q twice", what, e.Columns[pos].Name)
 			case !e.Columns[pos].Type.Keyable():
 				return fmt.Errorf("%s has the column %q of the type %s, which it does not take", what, e.Columns[pos].Name, e.Columns[pos].Type)
+			case e.Columns[pos].Generated != nil:
+				return fmt.Errorf("%s has the generated column %q", what, e.Columns[pos].Name)
 			}
 		}
 		for _, other := range e.Links[:i] {

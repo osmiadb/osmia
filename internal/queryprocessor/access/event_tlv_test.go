@@ -108,6 +108,20 @@ func TestTheColumnsOfAnEventDecodeToTheValuesThatWereEncoded(t *testing.T) {
 				t.Fatalf("after DROP COLUMN and ADD COLUMN, the column %q decodes to %v, want %v", later[i].Name, v, wantLater[i])
 			}
 		}
+		// A projection may name a position more than once.
+		repeated := make([]int, 1+r.IntN(2*len(later)))
+		for i := range repeated {
+			repeated[i] = r.IntN(len(later))
+		}
+		out = make([]types.Value, len(repeated))
+		if err := DecodeEventColumnsInto(later, repeated, data, out); err != nil {
+			t.Fatalf("DecodeEventColumnsInto with the projection %v: %v", repeated, err)
+		}
+		for i, pos := range repeated {
+			if !types.Identical(out[i], wantLater[pos]) {
+				t.Fatalf("the projection %v puts %v at %d, want %v", repeated, out[i], i, wantLater[pos])
+			}
+		}
 	}
 }
 
@@ -213,5 +227,31 @@ func TestAnEventWithNoColumnHasNoBytes(t *testing.T) {
 	}
 	if err := DecodeEventColumnsInto(nil, nil, data, nil); err != nil {
 		t.Errorf("DecodeEventColumnsInto of no column: %v", err)
+	}
+}
+
+// Each output of a position that a projection repeats gets the value of the
+// column: the value of its field, or the value that ADD COLUMN gave to the
+// events before the column.
+func TestAProjectionThatRepeatsAPositionGetsTheValueAtEachOutput(t *testing.T) {
+	stored := catalog.Column{ID: 1, Name: "n", Type: int64Type}
+	data, err := EncodeEventColumns([]catalog.Column{stored}, []types.Value{types.Int64Value(5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := catalog.Column{ID: 2, Name: "a", Type: nullInt64, HasOriginDefault: true}
+	added.OriginDefault = originOf(added, types.Int64Value(7))
+	cols := []catalog.Column{stored, added}
+	values := []types.Value{types.Int64Value(5), types.Int64Value(7)}
+	for _, project := range [][]int{{0, 0}, {1, 1}, {1, 0, 1}, {0, 1, 0, 1}} {
+		out := make([]types.Value, len(project))
+		if err := DecodeEventColumnsInto(cols, project, data, out); err != nil {
+			t.Fatalf("DecodeEventColumnsInto with the projection %v: %v", project, err)
+		}
+		for i, pos := range project {
+			if !types.Identical(out[i], values[pos]) {
+				t.Errorf("the projection %v puts %v at %d, want %v", project, out[i], i, values[pos])
+			}
+		}
 	}
 }

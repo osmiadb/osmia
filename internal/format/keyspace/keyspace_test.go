@@ -158,6 +158,9 @@ func TestATenantIDWithTheEndByteIsRefused(t *testing.T) {
 		"AutoIncrementKey":     second(keyspace.AutoIncrementKey(1, 2, bad)),
 		"IdempotencyKeyPrefix": second(keyspace.IdempotencyKeyPrefix(bad)),
 		"ConsumerStatePrefix":  second(keyspace.ConsumerStatePrefix(1, bad)),
+		"ColumnarWatermarkKey": second(keyspace.ColumnarWatermarkKey(1, bad)),
+		"ColumnarMarkKey":      second(keyspace.ColumnarMarkKey(1, bad, 2)),
+		"ColumnarMarkSpan":     second(keyspace.ColumnarMarkSpan(1, bad.Scope())),
 		"TableRowSpan":         second(keyspace.TableRowSpan(1, bad.Scope())),
 		"IdempotencyKeySpan":   second(keyspace.IdempotencyKeySpan(bad.Scope())),
 	}
@@ -185,6 +188,8 @@ func TestTheRangeOfATenantHoldsOnlyItsKeys(t *testing.T) {
 		{"auto_increment", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.AutoIncrementSpan(7, 2, s) }},
 		{"idempotency_key", keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
 		{"consumer_state", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
+		{"columnar_watermark", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarWatermarkKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarWatermarkSpan(7, s) }},
+		{"columnar_mark", func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarMarkKey(7, tn, 3) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarMarkSpan(7, s) }},
 	}
 	// Each ID begins the next one, or is next to it in the order of the bytes.
 	ids := []string{"a", "a\x01", "aa", "ab", "b", "\xff", "\xff\xff"}
@@ -380,6 +385,8 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 		{"consumer_state", true, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
 		{"row_id_counter", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.RowIdCounterKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.RowIdCounterSpan(7, s) }},
 		{"row_id_map", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.RowIdMapKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.RowIdMapSpan(7, s) }},
+		{"columnar_watermark", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarWatermarkKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarWatermarkSpan(7, s) }},
+		{"columnar_mark", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ColumnarMarkKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ColumnarMarkSpan(7, s) }},
 	}
 
 	windows := [][2]uint16{{0, 1}, {0, 128}, {128, 256}, {511, 513}, {1023, 1024}, {0, 1024}}

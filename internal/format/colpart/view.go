@@ -1,0 +1,77 @@
+package colpart
+
+import "crypto/sha256"
+
+// Snapshot is the set of the .cpart files of a shard at one point of its
+// state. The files of a Snapshot stay on the disk until Close, also when the
+// shard replaces or deletes them.
+type Snapshot interface {
+	// TableProjection returns the .cpart files of the table tableID.
+	TableProjection(tableID uint64) TableProjection
+	// Close releases the files.
+	Close()
+}
+
+// TableProjection is the .cpart files of one table in a Snapshot.
+type TableProjection interface {
+	// Parts returns the files, in increasing order of the tenant part and
+	// the Row ID of their first row. The caller does not change the slice.
+	Parts() []PartView
+}
+
+// PartView is one .cpart file.
+type PartView interface {
+	// Hash returns the SHA-256 digest of the file.
+	Hash() [sha256.Size]byte
+	// RowGroups returns the number of Row Groups of the file.
+	RowGroups() int
+	// Tenants returns the rows of each tenant in the Row Group rg, in
+	// increasing order of the tenant part. The caller does not change the
+	// slice.
+	Tenants(rg int) []TenantSpan
+	// ZoneMap returns the range of the values of the column colID in the
+	// Row Group rg. ok is false when the file has no values of the column.
+	ZoneMap(rg int, colID uint64) (zm ZoneMap, ok bool)
+	// RowGroup opens the Row Group rg for a read.
+	RowGroup(rg int) (RowGroupReader, error)
+}
+
+// TenantSpan is the rows of one tenant in a Row Group: the rows from
+// StartRow to StartRow+RowCount-1, with the Row IDs from MinRowID to
+// MaxRowID in increasing order.
+type TenantSpan struct {
+	// EncTenant is the tenant part of the keys of the rows. It is empty for
+	// a table with no tenant column.
+	EncTenant []byte
+	StartRow  uint32
+	RowCount  uint32
+	MinRowID  uint64
+	MaxRowID  uint64
+}
+
+// ZoneMap is the range of the values of one column in a Row Group. Min and
+// Max are encoded so that bytes.Compare orders them as the values. A long
+// value is cut, and the cut Min and Max still hold every value between them.
+type ZoneMap struct {
+	// HasMinMax is false when each value of the column is NULL, or a STRING
+	// value that the projection does not hold.
+	HasMinMax bool
+	Min, Max  []byte
+	// NullCount is the number of rows whose value is NULL.
+	NullCount uint32
+	// OversizedCount is the number of rows whose STRING value the
+	// projection does not hold.
+	OversizedCount uint32
+}
+
+// RowGroupReader reads the rows of one Row Group.
+type RowGroupReader interface {
+	// Rows returns the number of rows of the Row Group.
+	Rows() int
+	// Read resets dst, and fills it with n rows from the row start, and with
+	// the values of the columns cols. n is at most MaxBatchRows. A column of
+	// cols that the file has no values of gets a Vec of KindInvalid: the
+	// caller knows the value of a column that was added after the file was
+	// written.
+	Read(dst *ColBatch, start, n int, cols []uint64) error
+}

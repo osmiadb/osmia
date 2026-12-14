@@ -1,0 +1,71 @@
+package keyspace
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+)
+
+// ColumnarPartKey returns the key of the manifest record of one .cpart file
+// of the table tableID: [tag][table ID][32B SHA-256 digest of the file].
+func ColumnarPartKey(tableID uint64, digest [sha256.Size]byte) []byte {
+	return append(ColumnarPartPrefix(tableID), digest[:]...)
+}
+
+// DecodeColumnarPartKey reads the table ID and the SHA-256 digest of a key of
+// the kind columnar_part. It fails when the key does not end with exactly 32
+// bytes after the table ID.
+func DecodeColumnarPartKey(key []byte) (tableID uint64, digest [sha256.Size]byte, err error) {
+	tableID, rest, err := DecodeColumnarPartPrefix(key)
+	if err != nil {
+		return 0, digest, err
+	}
+	if len(rest) != sha256.Size {
+		return 0, digest, fmt.Errorf("decode a columnar_part key: the part hash has %d bytes, want %d", len(rest), sha256.Size)
+	}
+	copy(digest[:], rest)
+	return tableID, digest, nil
+}
+
+// columnarMarkVersion is the first byte of each value of the kind
+// columnar_mark.
+const columnarMarkVersion byte = 1
+
+// columnarMarkHeader is the length of the bytes before the chunk in a value of
+// the kind columnar_mark: the version and the time of the oldest mark.
+const columnarMarkHeader = 1 + 8
+
+// EncodeColumnarMarkValue returns the value of a key of the kind
+// columnar_mark: [1B version 1][8B big-endian time of the oldest mark in
+// microseconds][the canonical encoding of the chunk]. It returns nil when the
+// chunk has no mark, so the caller deletes the key.
+func EncodeColumnarMarkValue(oldestMarkedAtMicros int64, chunk bitmap.Chunk) []byte {
+	enc := chunk.Encode()
+	if enc == nil {
+		return nil
+	}
+	val := make([]byte, columnarMarkHeader, columnarMarkHeader+len(enc))
+	val[0] = columnarMarkVersion
+	binary.BigEndian.PutUint64(val[1:], uint64(oldestMarkedAtMicros))
+	return append(val, enc...)
+}
+
+// DecodeColumnarMarkValue reads a value of the kind columnar_mark. It fails
+// when the version is not 1, when the value ends before the chunk, and when
+// the chunk is empty or not in its canonical encoding, so each value has one
+// encoding.
+func DecodeColumnarMarkValue(val []byte) (oldestMarkedAtMicros int64, chunk bitmap.Chunk, err error) {
+	if len(val) <= columnarMarkHeader {
+		return 0, bitmap.Chunk{}, fmt.Errorf("decode a columnar_mark value: the value has %d bytes, want more than %d", len(val), columnarMarkHeader)
+	}
+	if val[0] != columnarMarkVersion {
+		return 0, bitmap.Chunk{}, fmt.Errorf("decode a columnar_mark value: the version is %d, want %d", val[0], columnarMarkVersion)
+	}
+	chunk, err = bitmap.DecodeChunk(val[columnarMarkHeader:])
+	if err != nil {
+		return 0, bitmap.Chunk{}, fmt.Errorf("decode a columnar_mark value: %w", err)
+	}
+	return int64(binary.BigEndian.Uint64(val[1:])), chunk, nil
+}

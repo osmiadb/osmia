@@ -684,8 +684,8 @@ func TestMultiHopNullableLinkPathOCCPrecision(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t,
 			sqlStep("CREATE TABLE c (id INT64, name STRING, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE b (id INT64, c_id Nullable(INT64), name STRING, PRIMARY KEY (id), LINK c (c_id) TO c)"),
-			sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id), LINK b (b_id) TO b)"),
+			sqlStep("CREATE TABLE b (id INT64, c_id Nullable(INT64), name STRING, PRIMARY KEY (id), LINK c (c_id) TO c ENFORCED, INDEX (c_id))"),
+			sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id), LINK b (b_id) TO b ENFORCED, INDEX (b_id))"),
 			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 		)
 		cl.batch(t,

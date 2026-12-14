@@ -207,14 +207,10 @@ func checkTenantKeyColumnDef(s *syntax.CreateTable, full string) error {
 }
 
 // checkUnbuilt fails with UNIMPLEMENTED when the statement s declares what
-// this server does not build: the TTL of the table or of its columns, and
-// an ENFORCED link.
+// this server does not build: the TTL of the table or of its columns.
 func checkUnbuilt(s *syntax.CreateTable) error {
 	if len(s.InTupleTTLs) > 0 {
 		return notBuilt("this server does not build in-tuple TTL clauses")
-	}
-	if slices.ContainsFunc(s.Links, func(l *syntax.LinkDef) bool { return l.Enforced }) {
-		return notBuilt("this server does not build ENFORCED links")
 	}
 	if slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }) {
 		return notBuilt("this server does not build the TTL of a standard table and of its columns")
@@ -232,7 +228,7 @@ type tableStep func(t *catalog.Table, s *syntax.CreateTable, full string) error
 // columns, its primary key, and TENANT KEY, in their order. Each step is in
 // the file of its area.
 func (b *binder) tableSteps() []tableStep {
-	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.indexes, b.checkConstraints}
+	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.indexes, b.linkIndexes, b.checkConstraints}
 }
 
 // maxEntrySets is the limit of the indexes and unique constraints of a table,

@@ -451,7 +451,7 @@ func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA app"),
 				sqlStep("CREATE TABLE app.parents (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE app.items (id INT64, name STRING, qty INT64, parent Nullable(INT64), PRIMARY KEY (id), CHECK (qty > 0), LINK parent_link (parent) TO app.parents)"),
+				sqlStep("CREATE TABLE app.items (id INT64, name STRING, qty INT64, parent Nullable(INT64), PRIMARY KEY (id), CHECK (qty > 0), LINK parent_link (parent) TO app.parents ENFORCED, INDEX (parent))"),
 				sqlStep("CREATE STREAM app.ev"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO app.parents (id) VALUES (1)"))

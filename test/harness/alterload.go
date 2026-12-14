@@ -106,7 +106,7 @@ const (
 	createAltA            = "CREATE TABLE alta (k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT alta_ck CHECK (n > -1000000000), CONSTRAINT alta_u UNIQUE (u))"
 	createAltB            = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
 	createAltP            = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
-	createAltR            = "CREATE TABLE " + altChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO " + altParent + ", LINK ql (q) TO " + altParent + ")"
+	createAltR            = "CREATE TABLE " + altChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), INDEX (p), INDEX (q), LINK pl (p) TO " + altParent + " ENFORCED, LINK ql (q) TO " + altParent + " ENFORCED)"
 	createAltQ            = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t TIMESTAMP, u Nullable(STRING), PRIMARY KEY (k))"
 	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g h_tenant, k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u)) TENANT KEY (g)"
 	createAltTenantTypes  = "CREATE TABLE " + altTenantTypes + " (g h_tenant, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0)) TENANT KEY (g)"
@@ -686,7 +686,7 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl(
 		"CREATE TYPE alt_nom AS INT64",
 		"CREATE TABLE alt_nom_p (id INT64, label STRING, PRIMARY KEY (id))",
-		"CREATE TABLE alt_nom_c (id INT64, pid Nullable(INT64), note STRING, PRIMARY KEY (id), LINK p (pid) TO alt_nom_p)",
+		"CREATE TABLE alt_nom_c (id INT64, pid Nullable(INT64), note STRING, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO alt_nom_p ENFORCED)",
 	)
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
 		{SQL: "INSERT INTO alt_nom_p (id, label) VALUES (1, 'one'), (2, 'two')"},
@@ -715,14 +715,14 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	// rows, separate-tx immediate ADD LINK rejection, DROP LINK, and parent delete.
 	ddl(
 		"CREATE TABLE alt_cp_p (a INT64, b INT64, w STRING, PRIMARY KEY (a, b))",
-		"CREATE TABLE alt_cp_c (id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id))",
-		"ALTER TABLE alt_cp_c ADD LINK cl (a, b) TO alt_cp_p",
+		"CREATE TABLE alt_cp_c (id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (a), INDEX (b))",
+		"ALTER TABLE alt_cp_c ADD LINK cl (a, b) TO alt_cp_p ENFORCED",
 	)
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
 		{SQL: "INSERT INTO alt_cp_p (a, b, w) VALUES (10, 20, $p1)", Params: []Value{p.writer()}},
 		{SQL: "INSERT INTO alt_cp_c (id, a, b, w) VALUES (1, 10, NULL, $p1), (2, 10, 20, $p2)", Params: []Value{p.writer(), p.writer()}},
 	})})
-	badAddLink := p.ddlOp([]Step{{SQL: "ALTER TABLE alt_cp_c ADD LINK cl2 (a, b) TO alt_cp_p"}})
+	badAddLink := p.ddlOp([]Step{{SQL: "ALTER TABLE alt_cp_c ADD LINK cl2 (a, b) TO alt_cp_p ENFORCED"}})
 	badAddLink.planned, badAddLink.probe, badAddLink.failsWith = true, true, reasons.InvalidRequest.Reason()
 	ops = append(ops, badAddLink)
 	ddl("ALTER TABLE alt_cp_c DROP LINK cl")

@@ -632,7 +632,7 @@ func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 	}
 }
 
-func TestNominalTypesLinksSharedAndAutoIndexesInSystemViews(t *testing.T) {
+func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	s := newState()
 	const billingID catalog.ObjectID = 2
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
@@ -665,17 +665,17 @@ func TestNominalTypesLinksSharedAndAutoIndexesInSystemViews(t *testing.T) {
 	_, _ = orders.AddColumn("backup_plan", planType)
 	_, _ = orders.AddColumn("total", amountType)
 	_ = orders.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
-	// Explicit + link-auto shared index on plan (col 2), auto-only index on backup_plan (col 3), explicit-only index on total (col 4).
-	if _, err := orders.AddLink("z_backup", []catalog.ColumnID{3}, plans.ID, "public", "plans"); err != nil {
+	// ENFORCED links on plan (col 2) and backup_plan (col 3) with their indexes, and an index on total (col 4).
+	if _, err := orders.AddLink("z_backup", []catalog.ColumnID{3}, plans.ID, "public", "plans", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := orders.AddLink("a_plan", []catalog.ColumnID{2}, plans.ID, "public", "plans"); err != nil {
+	if _, err := orders.AddLink("a_plan", []catalog.ColumnID{2}, plans.ID, "public", "plans", true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := orders.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := orders.AddLinkAutoIndex(3); err != nil {
+	if _, err := orders.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := orders.AddIndex(4); err != nil {
@@ -705,8 +705,8 @@ func TestNominalTypesLinksSharedAndAutoIndexesInSystemViews(t *testing.T) {
 			"'public' | 'plans' | 'id' | 1 | 'public.plan_id' | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
-			"'billing' | 'orders' | 'backup_plan' | FALSE | 1 | FALSE | TRUE",
-			"'billing' | 'orders' | 'plan' | FALSE | 1 | TRUE | TRUE",
+			"'billing' | 'orders' | 'backup_plan' | FALSE | 1 | TRUE | FALSE",
+			"'billing' | 'orders' | 'plan' | FALSE | 1 | TRUE | FALSE",
 			"'billing' | 'orders' | 'total' | FALSE | 1 | TRUE | FALSE",
 		}},
 		{systemviews.Links, []string{

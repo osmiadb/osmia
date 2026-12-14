@@ -43,8 +43,7 @@ type tableShape struct {
 
 // shapeIndex is the shape of an index.
 type shapeIndex struct {
-	col      catalog.ColumnID
-	explicit bool
+	col catalog.ColumnID
 }
 
 // shapeLink is the shape of a table-level LINK.
@@ -195,7 +194,7 @@ func shapeOf(t *catalog.Table) (*tableShape, error) {
 		s.columns = append(s.columns, sc)
 	}
 	for _, ix := range t.Indexes {
-		s.indexes = append(s.indexes, shapeIndex{col: ix.Column, explicit: ix.Explicit})
+		s.indexes = append(s.indexes, shapeIndex{col: ix.Column})
 	}
 	for _, u := range t.Uniques {
 		s.uniques = append(s.uniques, fmt.Sprintf("%s%v", u.Name, u.Columns))
@@ -260,7 +259,7 @@ func (s *tableShape) lines() []string {
 	}
 	var ixDesc []string
 	for _, ix := range s.indexes {
-		ixDesc = append(ixDesc, fmt.Sprintf("%d(explicit=%t)", ix.col, ix.explicit))
+		ixDesc = append(ixDesc, fmt.Sprint(ix.col))
 	}
 	var linkDesc []string
 	for _, l := range s.links {
@@ -298,31 +297,6 @@ func (s *tableShape) column(name string) (int, error) {
 // originNow is the origin of a column that ADD COLUMN adds with the DEFAULT
 // NOW(): the time of the DDL, which the checks cannot compute.
 const originNow = "NOW()"
-
-// isPKPrefix reports whether cols is a prefix of pk.
-func isPKPrefix(pk, cols []catalog.ColumnID) bool {
-	if len(cols) == 0 || len(cols) > len(pk) {
-		return false
-	}
-	for i, id := range cols {
-		if pk[i] != id {
-			return false
-		}
-	}
-	return true
-}
-
-// needsAutoIndex reports whether colID requires an auto-maintained bitmap index
-// on sh because it participates in at least one non-PK-prefix link and is not
-// the sole column of a 1-column primary key.
-func (sh *tableShape) needsAutoIndex(colID catalog.ColumnID) bool {
-	if len(sh.pk) == 1 && sh.pk[0] == colID {
-		return false
-	}
-	return slices.ContainsFunc(sh.links, func(l shapeLink) bool {
-		return len(l.cols) > 0 && slices.Contains(l.cols, colID) && !isPKPrefix(sh.pk, l.cols)
-	})
-}
 
 // alter applies the action of the ALTER TABLE statement s to s, as the rules
 // of the actions say. origin gives the text of the value of the rows from
@@ -415,15 +389,11 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 			return err
 		}
 		id := sh.columns[i].id
-		pos := slices.IndexFunc(sh.indexes, func(ix shapeIndex) bool { return ix.explicit && ix.col == id })
+		pos := slices.IndexFunc(sh.indexes, func(ix shapeIndex) bool { return ix.col == id })
 		if pos < 0 {
 			return fmt.Errorf("the column %s has no index", s.Column.Name)
 		}
-		if sh.needsAutoIndex(id) {
-			sh.indexes[pos].explicit = false
-		} else {
-			sh.indexes = slices.Delete(sh.indexes, pos, pos+1)
-		}
+		sh.indexes = slices.Delete(sh.indexes, pos, pos+1)
 		return nil
 	case syntax.AlterAddLink:
 		if s.Link == nil || resolveTable == nil {
@@ -443,11 +413,6 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		}
 		sh.maxLink++
 		sh.links = append(sh.links, shapeLink{id: sh.maxLink, name: s.Link.Name.Name, cols: cols, target: target.ID})
-		for _, cid := range cols {
-			if sh.needsAutoIndex(cid) && !slices.ContainsFunc(sh.indexes, func(ix shapeIndex) bool { return ix.col == cid }) {
-				sh.indexes = append(sh.indexes, shapeIndex{col: cid, explicit: false})
-			}
-		}
 		return nil
 	case syntax.AlterDropLink:
 		name := s.LinkName.Name
@@ -455,13 +420,7 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		if pos < 0 {
 			return fmt.Errorf("the table has no link %s", name)
 		}
-		dropped := sh.links[pos]
 		sh.links = slices.Delete(sh.links, pos, pos+1)
-		for _, cid := range dropped.cols {
-			if !sh.needsAutoIndex(cid) {
-				sh.indexes = slices.DeleteFunc(sh.indexes, func(ix shapeIndex) bool { return !ix.explicit && ix.col == cid })
-			}
-		}
 		return nil
 	case syntax.AlterDropConstraint:
 		name := s.ConstraintName.Name

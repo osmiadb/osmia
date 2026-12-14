@@ -220,8 +220,8 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 				ColumnName:         types.StringValue(e.col),
 				MultiValued:        types.BoolValue(e.ix.MultiValued(t)),
 				KeyEncodingVersion: types.Uint64Value(uint64(e.ix.KeyVersion)),
-				IsExplicit:         types.BoolValue(e.ix.Explicit),
-				IsLinkAuto:         types.BoolValue(t.IsLinkAutoIndex(e.ix.Column)),
+				IsExplicit:         types.BoolValue(true),
+				IsLinkAuto:         types.BoolValue(false),
 			})
 			if err != nil {
 				return err

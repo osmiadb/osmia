@@ -56,7 +56,7 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP, p INT64, PRIMARY KEY (id), INDEX (name), LINK p_link (p) TO parents)"))
+				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP, p INT64, PRIMARY KEY (id), INDEX (name), LINK p_link (p) TO parents ENFORCED, INDEX (p))"))
 			cl.batch(t, sqlStep("INSERT INTO parents (id) VALUES (1)"),
 				sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (1, 'a', 123.45, '2026-01-15T09:00:00+09:00', 1)"))
 			cl.fails(t, wantLinked("public.t.p_link"), sqlStep("DELETE FROM parents WHERE id = 1"))
@@ -99,8 +99,8 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				{"START JOB ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", invalidRequest},
 				{"START JOB ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", unimplemented},
-				{"ALTER TABLE t ADD LINK p_link (p) TO parents", invalidRequest},
-				{"START JOB ALTER TABLE t ADD LINK p_link (p) TO parents", unimplemented},
+				{"ALTER TABLE t ADD LINK p_link (p) TO parents ENFORCED", invalidRequest},
+				{"START JOB ALTER TABLE t ADD LINK p_link (p) TO parents ENFORCED", unimplemented},
 				{"ALTER TABLE t SET TTL NOW()", unimplemented},
 				{"ALTER TABLE t DROP TTL", unimplemented},
 			} {
@@ -130,9 +130,9 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE parents (id DECIMAL(5, 2), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE kids (id INT64, parent DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (parent) TO parents)"),
-				sqlStep("CREATE TABLE heirs (id DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (id) TO parents)"),
-				sqlStep("CREATE TABLE wills (id INT64, heir DECIMAL(5, 2), PRIMARY KEY (id), LINK heir_link (heir) TO heirs)"))
+				sqlStep("CREATE TABLE kids (id INT64, parent DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
+				sqlStep("CREATE TABLE heirs (id DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (id) TO parents ENFORCED)"),
+				sqlStep("CREATE TABLE wills (id INT64, heir DECIMAL(5, 2), PRIMARY KEY (id), LINK heir_link (heir) TO heirs ENFORCED, INDEX (heir))"))
 			cl.execDDLFails(t, wantDependent("LINK", "public.kids.parent_link"), sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
 			cl.execDDLFails(t, wantDependent("LINK", "public.wills.heir_link"), sqlStep("ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
 			cl.execDDL(t, sqlStep("DROP TABLE wills"), sqlStep("DROP TABLE heirs"))
@@ -257,9 +257,9 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a_link (a_id) TO a)"),
-				sqlStep("ALTER TABLE a ADD LINK b_link (b_id) TO b"),
+				sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id), INDEX (b_id))"),
+				sqlStep("CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a_link (a_id) TO a ENFORCED, INDEX (a_id))"),
+				sqlStep("ALTER TABLE a ADD LINK b_link (b_id) TO b ENFORCED"),
 				sqlStep("ALTER TABLE a ALTER COLUMN n SET DATA TYPE INT64"),
 				sqlStep("ALTER TABLE a ADD INDEX (n)"),
 				sqlStep("ALTER TABLE a ADD CONSTRAINT k_key UNIQUE (k)"),
@@ -267,10 +267,10 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 				sqlStep("ALTER TABLE a REBUILD INDEX (n)"),
 				sqlStep("ALTER TABLE a REBUILD CONSTRAINT k_key"))
 			for _, sql := range []string{
-				"ALTER TABLE x ADD LINK y_link (k) TO y",
+				"ALTER TABLE x ADD LINK y_link (k) TO y ENFORCED",
 			} {
-				cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE x (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id))"),
-					sqlStep("CREATE TABLE y (id INT64, x_id INT64, PRIMARY KEY (id), LINK x_link (x_id) TO x)"), sqlStep(sql))
+				cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE x (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id), INDEX (k))"),
+					sqlStep("CREATE TABLE y (id INT64, x_id INT64, PRIMARY KEY (id), LINK x_link (x_id) TO x ENFORCED, INDEX (x_id))"), sqlStep(sql))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE a ADD INDEX (k)"))
 			cl.startJobFails(t, unimplemented, "START JOB ALTER TABLE a ADD INDEX (k)")
@@ -324,7 +324,7 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
 				sqlStep(`CREATE TABLE d (k DECIMAL(5, 2), u DECIMAL(5, 2), x DECIMAL(5, 2), at TIMESTAMP, ua TIMESTAMP,
-					s STRING, q INT64, r INT64, PRIMARY KEY (k), CONSTRAINT u_key UNIQUE (u), CONSTRAINT ua_key UNIQUE (ua), CONSTRAINT s_key UNIQUE (s), INDEX (x), INDEX (at), INDEX (q), LINK r_link (r) TO p)`))
+					s STRING, q INT64, r INT64, PRIMARY KEY (k), CONSTRAINT u_key UNIQUE (u), CONSTRAINT ua_key UNIQUE (ua), CONSTRAINT s_key UNIQUE (s), INDEX (x), INDEX (at), INDEX (q), LINK r_link (r) TO p ENFORCED, INDEX (r))`))
 			cl.batch(t, sqlStep("INSERT INTO p (id) VALUES (1), (2)"),
 				sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (1.10, 2.20, 3.30, '2026-01-15T09:00:00+09:00', '2026-01-15T10:00:00+09:00', 'a', 7, 1), (-4.56, -7.89, -1.23, '2026-01-16T09:00:00+09:00', '2026-01-16T10:00:00+09:00', 'b', 8, 2)"))
 			cl.execDDL(t,
@@ -388,12 +388,12 @@ func TestALinkThatStopsAllowingNullClosesNoCycle(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDLFails(t, invalidRequest,
-				sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a_link (a_id) TO a)"),
-				sqlStep("ALTER TABLE a ADD LINK b_link (b_id) TO b"),
+				sqlStep("CREATE TABLE a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id), INDEX (b_id))"),
+				sqlStep("CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a_link (a_id) TO a ENFORCED, INDEX (a_id))"),
+				sqlStep("ALTER TABLE a ADD LINK b_link (b_id) TO b ENFORCED"),
 				sqlStep("ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE INT64"))
 			cl.execDDLFails(t, invalidRequest,
-				sqlStep("CREATE TABLE self (id INT64, up Nullable(INT64), PRIMARY KEY (id), LINK up_link (up) TO self)"),
+				sqlStep("CREATE TABLE self (id INT64, up Nullable(INT64), PRIMARY KEY (id), LINK up_link (up) TO self ENFORCED, INDEX (up))"),
 				sqlStep("ALTER TABLE self ALTER COLUMN up SET DATA TYPE INT64"))
 			cl.checkView(t, "SELECT table_name FROM system.tables", nil, []*osmiav1.Column{{Name: "table_name", Type: "STRING"}}, nil, false)
 		},
@@ -412,7 +412,7 @@ func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE t (id INT64, xs Array(STRUCT(a INT64, b STRING)), m Map(STRING, STRUCT(y INT64, w STRING)), d DECIMAL(5, 2), r INT64, PRIMARY KEY (id), INDEX (d), LINK r_link (r) TO p)"))
+			sqlStep("CREATE TABLE t (id INT64, xs Array(STRUCT(a INT64, b STRING)), m Map(STRING, STRUCT(y INT64, w STRING)), d DECIMAL(5, 2), r INT64, PRIMARY KEY (id), INDEX (d), LINK r_link (r) TO p ENFORCED, INDEX (r))"))
 		cl.batch(t, sqlStep("INSERT INTO p (id) VALUES (1), (2)"),
 			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (1, ARRAY[STRUCT(2 AS a, 'y' AS b), STRUCT(3 AS a, 'z' AS b)], MAP['k' => STRUCT(2 AS y, 'v' AS w)], 999.99, 1)"),
 			sqlStep("INSERT INTO t (id, xs, m, d, r) VALUES (2, ARRAY[STRUCT(4 AS a, 'q' AS b)], MAP['j' => STRUCT(5 AS y, 'u' AS w)], -999.99, 2)"))

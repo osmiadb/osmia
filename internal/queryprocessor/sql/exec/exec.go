@@ -426,8 +426,11 @@ func useTables(tx Txn, p plan.Plan) {
 			}
 		}
 	case *plan.TruncateTable:
-		for _, in := range p.Table.Def.IncomingTableLinks {
-			tx.UseLink(in.Table, in.Link, in.TableName, in.LinkName)
+		if p.Table.Links != nil {
+			for i := range p.Table.Links.TableIncoming {
+				in := p.Table.Links.TableIncoming[i]
+				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
+			}
 		}
 	case *plan.CreateTable:
 		useTableNominalTypes(tx, p.Def)

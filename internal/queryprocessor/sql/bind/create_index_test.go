@@ -62,7 +62,7 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		}
 	}
 
-	// Valid: LINK column leading a composite PK has no automatic index, so INDEX is allowed.
+	// Valid: INDEX on the LINK column leading a composite PK.
 	if _, err := bindSQL(`CREATE TABLE lines (
 		item_id INT64,
 		line_no INT64,
@@ -106,7 +106,8 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		}
 	}
 
-	// Exact 64-index+unique limit (including LINK auto-indexes): 64 passes, 65 fails with INVALID_VALUE.
+	// Exact 64-index+unique limit: a LINK adds no index, so 64 passes and 65
+	// fails with INVALID_VALUE whatever the links.
 	buildLimitSQL := func(nIndexes, nUniques, nLinks int) string {
 		var parts []string
 		parts = append(parts, "id INT64")
@@ -131,11 +132,11 @@ func TestCreateTableInlineIndexes(t *testing.T) {
 		}
 		return "CREATE TABLE lim (" + strings.Join(parts, ", ") + ")"
 	}
-	if _, err := bindSQL(buildLimitSQL(60, 2, 2)); err != nil {
-		t.Fatalf("64 entry sets (60 INDEX + 2 UNIQUE + 2 LINK auto-index) failed: %v", err)
+	if _, err := bindSQL(buildLimitSQL(62, 2, 2)); err != nil {
+		t.Fatalf("64 entry sets (62 INDEX + 2 UNIQUE, and 2 LINK) failed: %v", err)
 	}
-	if _, err := bindSQL(buildLimitSQL(61, 2, 2)); reasonOf(err) != reasons.InvalidValue {
-		t.Errorf("65 entry sets (61 INDEX + 2 UNIQUE + 2 LINK auto-index) = %v, want INVALID_VALUE", err)
+	if _, err := bindSQL(buildLimitSQL(63, 2, 2)); reasonOf(err) != reasons.InvalidValue {
+		t.Errorf("65 entry sets (63 INDEX + 2 UNIQUE, and 2 LINK) = %v, want INVALID_VALUE", err)
 	}
 }
 

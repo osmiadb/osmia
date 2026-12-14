@@ -22,17 +22,22 @@ const (
 	background
 )
 
-// actionClass returns the class of the action a, and false for ADD COLUMN
-// and SET DATA TYPE, whose class depends on the column that the statement
-// adds and on the type that it gives. The binder of those actions checks
-// the class.
-func actionClass(a syntax.AlterAction) (alterClass, bool) {
+// actionClass returns the class of the action of s, and false for ADD
+// COLUMN and SET DATA TYPE, whose class depends on the column that the
+// statement adds and on the type that it gives. The binder of those actions
+// checks the class. ADD LINK ... ENFORCED checks the rows, and a default ADD
+// LINK checks none.
+func actionClass(s *syntax.AlterTable) (alterClass, bool) {
 	//exhaustive:ignore
-	switch a {
+	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterSetDataType:
 		return 0, false
-	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterRebuildConstraint, syntax.AlterAddLink:
+	case syntax.AlterAddIndex, syntax.AlterRebuildIndex, syntax.AlterAddConstraint, syntax.AlterRebuildConstraint:
 		return background, true
+	case syntax.AlterAddLink:
+		if s.Link.Enforced {
+			return background, true
+		}
 	}
 	return immediate, true
 }

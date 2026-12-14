@@ -53,15 +53,12 @@ func (*AlterTable) bound() {}
 // and the types, the fields, and the indexes and
 // constraints that a statement adds or rebuilds in alter_types.go.
 func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
-	if s.Action == syntax.AlterAddLink && s.Link != nil && s.Link.Enforced {
-		return nil, notBuilt("this server does not build ENFORCED links")
-	}
 	t, nsName, err := table(s.Name, b.catalog.Reads)
 	if err != nil {
 		return nil, err
 	}
 	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone()}
-	if class, fixed := actionClass(s.Action); fixed {
+	if class, fixed := actionClass(s); fixed {
 		if err := b.checkAlterClass(s, a, class); err != nil {
 			return nil, err
 		}

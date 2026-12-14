@@ -91,7 +91,7 @@ var requiredGenFeatures = []string{
 // grammar, and every generator feature branch produces non-zero coverage.
 func TestGeneratedQueriesParse(t *testing.T) {
 	features := map[string]int{}
-	for seed := range uint64(8) {
+	for seed := range uint64(12) {
 		g := querygen.New(rand.New(rand.NewPCG(seed+1, seed+101)))
 		sc := g.Schema()
 		creates := sc.Create()

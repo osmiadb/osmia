@@ -76,15 +76,15 @@ const (
 // links name it.
 var createRuleTables = []string{
 	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
-	"CREATE TABLE " + ncTable + " (id INT64, p INT64, w STRING, PRIMARY KEY (id), LINK pl (p) TO " + npTable + ")",
+	"CREATE TABLE " + ncTable + " (id INT64, p INT64, w STRING, PRIMARY KEY (id), INDEX (p), LINK pl (p) TO " + npTable + " ENFORCED)",
 	"CREATE TABLE " + apTable + " (g h_tenant, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
 		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d)) TENANT KEY (g)",
-	"CREATE TABLE " + acTable + " (g h_tenant, p INT64, k INT64, w STRING, PRIMARY KEY (p, k), LINK pl (p) TO " + apTable + ") TENANT KEY (g)",
-	"CREATE TABLE " + emTable + " (g h_tenant, id INT64, m Nullable(INT64), w STRING, PRIMARY KEY (id), LINK ml (m) TO " + emTable + ") TENANT KEY (g)",
+	"CREATE TABLE " + acTable + " (g h_tenant, p INT64, k INT64, w STRING, PRIMARY KEY (p, k), LINK pl (p) TO " + apTable + " ENFORCED) TENANT KEY (g)",
+	"CREATE TABLE " + emTable + " (g h_tenant, id INT64, m Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (m), LINK ml (m) TO " + emTable + " ENFORCED) TENANT KEY (g)",
 	"CREATE TABLE " + bmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(INT64), w STRING, " +
-		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + npTable + ")",
+		"PRIMARY KEY (id), INDEX (p), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + npTable + " ENFORCED)",
 	"CREATE TABLE " + tbmTable + " (g h_tenant, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(INT64), w STRING, " +
-		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + apTable + ") TENANT KEY (g)",
+		"PRIMARY KEY (id), INDEX (p), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + apTable + " ENFORCED) TENANT KEY (g)",
 	"CREATE TYPE " + nomIDType + " AS INT64",
 	"CREATE TYPE " + nomCodeType + " AS STRING",
 	"CREATE TYPE " + nomUIDType + " AS UUID",
@@ -92,8 +92,8 @@ var createRuleTables = []string{
 	"CREATE TABLE " + cpTable + " (g h_tenant, a INT64, b INT64, rank Nullable(INT64), w STRING, PRIMARY KEY (a, b), INDEX (rank)) TENANT KEY (g)",
 	"CREATE TABLE " + cp2Table + " (g h_tenant, a INT64, c INT64, label STRING, PRIMARY KEY (a, c)) TENANT KEY (g)",
 	"CREATE TABLE " + ccTable + " (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, " +
-		"PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO " + cpTable + ", LINK l2 (a, c) TO " + cp2Table + ") TENANT KEY (g)",
-	"CREATE TABLE " + ccPKTable + " (g h_tenant, a INT64, b INT64, seq INT64, w STRING, PRIMARY KEY (a, b, seq), LINK lp (a, b) TO " + cpTable + ") TENANT KEY (g)",
+		"PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (c), LINK l1 (a, b) TO " + cpTable + " ENFORCED, LINK l2 (a, c) TO " + cp2Table + " ENFORCED) TENANT KEY (g)",
+	"CREATE TABLE " + ccPKTable + " (g h_tenant, a INT64, b INT64, seq INT64, w STRING, PRIMARY KEY (a, b, seq), LINK lp (a, b) TO " + cpTable + " ENFORCED) TENANT KEY (g)",
 	"CREATE TABLE " + shCfgTable + " (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k), INDEX (v)) SHARED",
 	"CREATE TABLE " + tnShOutTable + " (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 }

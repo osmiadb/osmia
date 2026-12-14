@@ -14,8 +14,10 @@ import (
 // declarations across all comparable scalar types, nominal scalar types, a
 // STORED generated column, and Array columns, unique constraints (including
 // typed-column leading composites), and single-column and composite LINKs
-// (including PK-prefix 0-auto-index links, column-sharing composite links with
-// partial-NULL rows, and explicit/auto shared bitmap indexes). The tables of
+// (including PK-prefix links without an index, column-sharing composite links
+// with partial-NULL rows, ENFORCED links with the indexes that they need, and
+// default links whose rows can name a target row that does not exist). The
+// tables of
 // the other set have none of those secondary indexes, unique constraints, or
 // LINK declarations. A statement has a form for each set, and the two forms
 // must give the same rows.
@@ -346,12 +348,22 @@ type linkCol struct {
 }
 
 // ilink is a single-column or composite LINK declared on a generated table.
+// null is true when a constituent column is Nullable. A default link
+// (enforced false) can name a target row that does not exist: the
+// generator writes such values, and deletes the rows that only default links
+// name.
 type ilink struct {
 	linkName string
 	cols     []string
 	target   int
 	null     bool
+	enforced bool
 }
+
+// nullable reports whether a path across l can give NULL: a constituent
+// column is Nullable, or l is a default link whose target row can be
+// missing.
+func (l *ilink) nullable() bool { return l.null || !l.enforced }
 
 // itable is a generated table: its link columns, LINK declarations, primary
 // key columns on each representation, indexes/uniques, and tracked rows.
@@ -384,9 +396,10 @@ type irow struct {
 }
 
 // NewIndexGen returns an IndexGen that takes its choices from r. Its tables
-// cover single-column links, self-links, PK-prefix 0-auto-index single and
-// composite links, composite-PK targets, and column-sharing partial-NULL
-// composite links with shared explicit/auto bitmap indexes.
+// cover single-column links, self-links, PK-prefix single and composite
+// links without an index, composite-PK targets, column-sharing partial-NULL
+// composite links with their indexes, and default links that can name a row
+// that does not exist.
 func NewIndexGen(r *rand.Rand) *IndexGen {
 	return newIndexGen(r, false)
 }
@@ -415,7 +428,7 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 				pkIdx:    []string{"id"},
 				pkPlain:  []string{"id"},
 				linkCols: []linkCol{{name: "p"}},
-				links:    []ilink{{linkName: "p_lnk", cols: []string{"p"}, target: 0}},
+				links:    []ilink{{linkName: "p_lnk", cols: []string{"p"}, target: 0, enforced: true}},
 			},
 			{
 				name:     "t2",
@@ -423,7 +436,7 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 				pkPlain:  []string{"id"},
 				linkCols: []linkCol{{name: "q", null: true}, {name: "r"}},
 				links: []ilink{
-					{linkName: "q_lnk", cols: []string{"q"}, target: 1, null: true},
+					{linkName: "q_lnk", cols: []string{"q"}, target: 1, null: true, enforced: true},
 					{linkName: "r_lnk", cols: []string{"r"}, target: 0},
 				},
 			},
@@ -432,7 +445,7 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 				pkIdx:    []string{KeyLink, "id"},
 				pkPlain:  []string{"id"},
 				linkCols: []linkCol{{name: KeyLink}},
-				links:    []ilink{{linkName: KeyLink + "_lnk", cols: []string{KeyLink}, target: 1}},
+				links:    []ilink{{linkName: KeyLink + "_lnk", cols: []string{KeyLink}, target: 1, enforced: true}},
 				keyLink:  KeyLink,
 			},
 			{
@@ -440,7 +453,7 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 				pkIdx:    []string{"k1", "id"},
 				pkPlain:  []string{"k1", "id"},
 				linkCols: []linkCol{{name: "k1"}},
-				links:    []ilink{{linkName: "k1_lnk", cols: []string{"k1"}, target: 0}},
+				links:    []ilink{{linkName: "k1_lnk", cols: []string{"k1"}, target: 0, enforced: true}},
 			},
 			{
 				name:     "t5",
@@ -449,8 +462,8 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 				linkCols: []linkCol{{name: "ck1", null: true}, {name: "ck2", null: true}, {name: "ck2_alt", null: true}},
 				links: []ilink{
 					{linkName: "croot_lnk", cols: []string{"ck1"}, target: 0, null: true},
-					{linkName: "cm_lnk", cols: []string{"ck1", "ck2"}, target: 4, null: true},
-					{linkName: "cm_alt_lnk", cols: []string{"ck1", "ck2_alt"}, target: 4, null: true},
+					{linkName: "cm_lnk", cols: []string{"ck1", "ck2"}, target: 4, null: true, enforced: true},
+					{linkName: "cm_alt_lnk", cols: []string{"ck1", "ck2_alt"}, target: 4, null: true, enforced: true},
 				},
 			},
 			{
@@ -458,7 +471,7 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 				pkIdx:    []string{"ck1", "ck2", "id"},
 				pkPlain:  []string{"ck1", "ck2", "id"},
 				linkCols: []linkCol{{name: "ck1"}, {name: "ck2"}},
-				links:    []ilink{{linkName: "cpk_lnk", cols: []string{"ck1", "ck2"}, target: 4}},
+				links:    []ilink{{linkName: "cpk_lnk", cols: []string{"ck1", "ck2"}, target: 4, enforced: true}},
 			},
 		},
 	}
@@ -483,9 +496,17 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 		// ni/ns on every table so updates, upserts, cross-link WHERE, and
 		// cross-link ORDER BY continuously exercise them.
 		tb.indexes = append(tb.indexes, "g", "ni", "ns")
-		// Share an explicit INDEX (ck1) with t5's three LINKs on ck1.
-		if tb.name == "t5" {
-			tb.indexes = append(tb.indexes, "ck1")
+		// An ENFORCED link whose columns are no prefix of the primary key
+		// needs an INDEX on each column but the sole primary key column.
+		for _, l := range tb.links {
+			if !l.enforced || len(l.cols) <= len(tb.pkIdx) && slices.Equal(tb.pkIdx[:len(l.cols)], l.cols) {
+				continue
+			}
+			for _, c := range l.cols {
+				if len(tb.pkIdx) != 1 || tb.pkIdx[0] != c {
+					tb.indexes = append(tb.indexes, c)
+				}
+			}
 		}
 		// Assign 5 typed columns per table in a rotating window so every
 		// comparable scalar type is indexed on at least two tables.
@@ -624,7 +645,11 @@ func (g *IndexGen) Create() []Twin {
 			"PRIMARY KEY (" + strings.Join(tb.pkPlain, ", ") + ")",
 		})
 		for _, l := range tb.links {
-			defs = append(defs, pair{"LINK " + l.linkName + " (" + strings.Join(l.cols, ", ") + ") TO " + g.tableName(l.target)[0], ""})
+			enforced := ""
+			if l.enforced {
+				enforced = " ENFORCED"
+			}
+			defs = append(defs, pair{"LINK " + l.linkName + " (" + strings.Join(l.cols, ", ") + ") TO " + g.tableName(l.target)[0] + enforced, ""})
 		}
 		for _, u := range tb.uniques {
 			defs = append(defs, pair{"CONSTRAINT " + keyName() + " UNIQUE (" + u + ")", ""})
@@ -767,7 +792,7 @@ func (g *IndexGen) fillLinkCols(i int, row *irow) {
 				row.colVals["ck2_alt"] = 0
 			}
 		case 1:
-			row.colVals["ck1"] = pick(g.gen(), g.tables[0].rows).id
+			row.colVals["ck1"] = g.targetSingle(tb.links[0], row, i)
 			row.colVals["ck2"] = 0
 			row.colVals["ck2_alt"] = 0
 		case 2:
@@ -791,16 +816,24 @@ func (g *IndexGen) fillLinkCols(i int, row *irow) {
 }
 
 // targetSingle returns a target PK value for a single-column link l of row on
-// table i, or 0 for NULL.
+// table i, or 0 for NULL. A default link names a row that does not exist
+// some of the time.
 func (g *IndexGen) targetSingle(l ilink, row *irow, i int) int64 {
 	if l.null && g.r.IntN(4) == 0 {
 		return 0
+	}
+	if !l.enforced && g.r.IntN(5) == 0 {
+		return danglingKey + g.r.Int64N(8)
 	}
 	if l.target == i && g.r.IntN(8) == 0 {
 		return row.id
 	}
 	return pick(g.gen(), g.tables[l.target].rows).id
 }
+
+// danglingKey is the first key that a default link names with no target
+// row: the generator gives no row such a key.
+const danglingKey = 9000
 
 // gen returns a Gen that shares the source of random numbers of g.
 func (g *IndexGen) gen() *Gen { return &Gen{r: g.r} }
@@ -1014,12 +1047,14 @@ func (g *IndexGen) isLinkTarget(i int) bool {
 	return false
 }
 
-// referenced reports whether a non-NULL link of any row names row on table i.
+// referenced reports whether a non-NULL ENFORCED link of any row names row
+// on table i. A row that only default links name can go: the links then name
+// a row that does not exist.
 func (g *IndexGen) referenced(i int, row *irow) bool {
 	want := g.rowPKValues(i, row)
 	for _, tb := range g.tables {
 		for _, l := range tb.links {
-			if l.target != i {
+			if l.target != i || !l.enforced {
 				continue
 			}
 			for _, r := range tb.rows {
@@ -1428,7 +1463,7 @@ func (g *IndexGen) linkStart(src source, l *ilink) operand {
 		tenantQual:    tq,
 		link:          l,
 		keyOf:         l.target,
-		nullPath:      l.null,
+		nullPath:      l.nullable(),
 	}
 }
 
@@ -1452,9 +1487,9 @@ func (g *IndexGen) follow(op operand, c icol) operand {
 		tenantQual: op.tenantQual,
 		col:        c,
 		keyOf:      targetIdx,
-		nullPath:   op.nullPath || op.link.null,
+		nullPath:   op.nullPath || op.link.nullable(),
 	}
-	if op.link.null {
+	if op.link.nullable() {
 		out.col.null = true
 	}
 	return out
@@ -1464,7 +1499,7 @@ func (g *IndexGen) follow(op operand, c icol) operand {
 func (g *IndexGen) stepLink(op operand, next *ilink) operand {
 	plainCols := make([]string, len(next.cols))
 	for i, col := range next.cols {
-		plainCols[i] = g.follow(op, icol{name: col, kind: intKind, null: next.null}).text[1]
+		plainCols[i] = g.follow(op, icol{name: col, kind: intKind, null: next.nullable()}).text[1]
 	}
 	return operand{
 		linkText:      op.linkText + "." + next.linkName,
@@ -1472,7 +1507,7 @@ func (g *IndexGen) stepLink(op operand, next *ilink) operand {
 		tenantQual:    op.tenantQual,
 		link:          next,
 		keyOf:         next.target,
-		nullPath:      op.nullPath || op.link.null || next.null,
+		nullPath:      op.nullPath || op.link.nullable() || next.nullable(),
 	}
 }
 
@@ -1566,11 +1601,12 @@ func (g *IndexGen) operand(src source) operand {
 	return pick(g.gen(), core)
 }
 
-// keyStep returns the key of the row that a single-column link op names: the
-// step to the primary key in the set with indexes, which reads no row, and
-// the INT64 column itself in the other set.
+// keyStep returns the key of the row that a single-column ENFORCED link op
+// names: the step to the primary key in the set with indexes, which reads no
+// row, and the INT64 column itself in the other set. It returns op for a
+// default link, whose step to the primary key gives NULL for a missing row.
 func keyStep(op operand) operand {
-	if op.link == nil || len(op.link.cols) != 1 {
+	if op.link == nil || len(op.link.cols) != 1 || !op.link.enforced {
 		return op
 	}
 	op.text[0] = op.linkText + ".id"
@@ -1962,7 +1998,7 @@ func (g *IndexGen) linkProjectionItem(src source) (pair, bool) {
 	}
 	wherePlain := strings.Join(conds, " AND ")
 	wrapPlain := func(subSQL string) string {
-		if !l.null {
+		if !l.nullable() {
 			return "non_null((" + subSQL + "))"
 		}
 		return "(" + subSQL + ")"
@@ -2019,7 +2055,7 @@ func (g *IndexGen) linkProjectionItem(src source) (pair, bool) {
 		}
 		subSub := "SELECT " + z2 + "." + subTarget.pkPlain[0] + ", " + z2 + ".s AS ps FROM " + g.tableName(sub.target)[1] + " AS " + z2 + " WHERE " + strings.Join(subConds, " AND ")
 		subPlainExpr := "(" + subSub + ")"
-		if !sub.null {
+		if !sub.nullable() {
 			subPlainExpr = "non_null((" + subSub + "))"
 		}
 		pk0 := targetTB.pkPlain[0]
@@ -2415,7 +2451,9 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 			candidates = append(candidates, orderCol{both("t." + lc.name), lc.name, true})
 		}
 		for _, l := range tb.links {
-			if len(l.cols) == 1 {
+			// The key step of a default link gives NULL for a missing row,
+			// where the column itself has its value.
+			if len(l.cols) == 1 && l.enforced {
 				candidates = append(candidates, orderCol{pair{"t." + l.linkName + ".id", "t." + l.cols[0]}, l.linkName + ".id", false})
 			}
 		}

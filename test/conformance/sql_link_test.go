@@ -20,9 +20,9 @@ var createLinkTables = []string{
 	"CREATE TYPE invoice_id AS INT64",
 	"CREATE TYPE employee_id AS INT64",
 	"CREATE TABLE customers (id customer_id, name STRING, PRIMARY KEY (id))",
-	"CREATE TABLE invoices (id invoice_id, customer customer_id, note Nullable(STRING), PRIMARY KEY (id), LINK customer_link (customer) TO customers)",
-	"CREATE TABLE invoice_lines (invoice invoice_id, line_no INT64, PRIMARY KEY (invoice, line_no), LINK invoice_link (invoice) TO invoices)",
-	"CREATE TABLE employees (id employee_id, manager Nullable(employee_id), PRIMARY KEY (id), LINK manager_link (manager) TO employees)",
+	"CREATE TABLE invoices (id invoice_id, customer customer_id, note Nullable(STRING), PRIMARY KEY (id), LINK customer_link (customer) TO customers ENFORCED, INDEX (customer))",
+	"CREATE TABLE invoice_lines (invoice invoice_id, line_no INT64, PRIMARY KEY (invoice, line_no), LINK invoice_link (invoice) TO invoices ENFORCED)",
+	"CREATE TABLE employees (id employee_id, manager Nullable(employee_id), PRIMARY KEY (id), LINK manager_link (manager) TO employees ENFORCED, INDEX (manager))",
 }
 
 // linkSteps returns a step for each statement of sqls.
@@ -202,11 +202,11 @@ func TestNominalTypesAndRetiredRefSyntax(t *testing.T) {
 // CREATE TABLE checks the target of each link: a table that does not exist
 // gives OBJECT_NOT_FOUND, and a link whose column count or types do not match
 // the target primary key, a link of a table with TENANT KEY to a table without
-// it and the other way, and a link to its own table that does not allow NULL
-// give INVALID_REQUEST. At most 64 links point to one table, and the
-// auto-index of a link counts among the 64 indexes and unique constraints of
-// its table: one more of either gives INVALID_VALUE. A failed batch creates
-// nothing.
+// it and the other way, and an ENFORCED link to its own table that does not
+// allow NULL give INVALID_REQUEST. At most 64 links point to one table, and
+// the INDEX that an ENFORCED link needs counts among the 64 indexes and unique
+// constraints of its table: one more of either gives INVALID_VALUE. A failed
+// batch creates nothing.
 func TestCreateTableChecksItsLinks(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -228,14 +228,14 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO nope)", missingTable("nope")},
-				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO billing.customers)", schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "billing")},
-				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO pairs)", invalid},
-				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO accounts)", invalid},
-				{"CREATE TABLE x (tenant_id tk_string, id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers) TENANT KEY (tenant_id)", invalid},
-				{"CREATE TABLE x (id INT64, parent INT64, PRIMARY KEY (id), LINK p_link (parent) TO x)", invalid},
-				{"CREATE TABLE x (id INT64, PRIMARY KEY (id), LINK p_link (id) TO x)", invalid},
-				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO system.tables)", invalid},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO nope ENFORCED, INDEX (c))", missingTable("nope")},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO billing.customers ENFORCED, INDEX (c))", schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "billing")},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO pairs ENFORCED, INDEX (c))", invalid},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO accounts ENFORCED, INDEX (c))", invalid},
+				{"CREATE TABLE x (tenant_id tk_string, id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers ENFORCED, INDEX (c)) TENANT KEY (tenant_id)", invalid},
+				{"CREATE TABLE x (id INT64, parent INT64, PRIMARY KEY (id), LINK p_link (parent) TO x ENFORCED, INDEX (parent))", invalid},
+				{"CREATE TABLE x (id INT64, PRIMARY KEY (id), LINK p_link (id) TO x ENFORCED)", invalid},
+				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO system.tables ENFORCED, INDEX (c))", invalid},
 				{"CREATE TABLE x (id INT64" + linkColumns(65, "customers") + ", PRIMARY KEY (id)" + linkDecls(65, "customers") + ")", invalidValue},
 				{"CREATE TABLE x (id INT64" + linkColumns(64, "customers") + ", n INT64, PRIMARY KEY (id), UNIQUE (n)" + linkDecls(64, "customers") + ")", invalidValue},
 			} {
@@ -245,10 +245,10 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 			checkFailure(t, "Query of a table that the failed batches created", got, missingTable("x"))
 
 			cl.execDDL(t, sqlStep("CREATE TABLE x (id INT64"+linkColumns(64, "customers")+", PRIMARY KEY (id)"+linkDecls(64, "customers")+")"))
-			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE y (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
-			cl.execDDL(t, sqlStep("DROP TABLE x"), sqlStep("CREATE TABLE y (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
-			cl.execDDL(t, sqlStep("CREATE TABLE z (id INT64, parent Nullable(INT64), c INT64, PRIMARY KEY (id), LINK p_link (parent) TO z, LINK c_link (c) TO public.customers)"))
-			cl.execDDL(t, sqlStep("CREATE TABLE d (id INT64, c INT64 DEFAULT 1, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
+			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE y (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers ENFORCED, INDEX (c))"))
+			cl.execDDL(t, sqlStep("DROP TABLE x"), sqlStep("CREATE TABLE y (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers ENFORCED, INDEX (c))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE z (id INT64, parent Nullable(INT64), c INT64, PRIMARY KEY (id), LINK p_link (parent) TO z ENFORCED, LINK c_link (c) TO public.customers ENFORCED, INDEX (parent), INDEX (c))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE d (id INT64, c INT64 DEFAULT 1, PRIMARY KEY (id), LINK c_link (c) TO customers ENFORCED, INDEX (c))"))
 			cl.batch(t, sqlStep("INSERT INTO customers (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO d (id) VALUES (1)"))
 			cl.fails(t, wantReferenceViolation("public.d", "c_link"), sqlStep("DELETE FROM d"), sqlStep("DELETE FROM customers"), sqlStep("INSERT INTO d (id) VALUES (2)"))
 			cl.checkView(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'z'", nil,
@@ -275,7 +275,7 @@ func linkColumns(n int, _ string) string {
 func linkDecls(n int, target string) string {
 	var b strings.Builder
 	for i := range n {
-		fmt.Fprintf(&b, ", LINK l%d (c%d) TO %s", i, i, target)
+		fmt.Fprintf(&b, ", LINK l%d (c%d) TO %s ENFORCED, INDEX (c%d)", i, i, target, i)
 	}
 	return b.String()
 }
@@ -297,7 +297,7 @@ func TestTheLinksOfATenantStayInIt(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 				"CREATE TABLE customers (tenant_id tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
-				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers) TENANT KEY (tenant_id)",
+				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers ENFORCED, INDEX (customer)) TENANT KEY (tenant_id)",
 			)...)
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 2)"), sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 1)"))
@@ -337,7 +337,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, linkSteps(createLinkTables...)...)
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA billing"),
-				sqlStep("CREATE TABLE billing.payments (id INT64, invoice invoice_id, PRIMARY KEY (id), LINK invoice_link (invoice) TO public.invoices)"),
+				sqlStep("CREATE TABLE billing.payments (id INT64, invoice invoice_id, PRIMARY KEY (id), LINK invoice_link (invoice) TO public.invoices ENFORCED, INDEX (invoice))"),
 			)
 			cl.batch(t, linkSteps(
 				"INSERT INTO customers (id, name) VALUES (1, 'a')",
@@ -377,8 +377,8 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE SCHEMA sales",
 				"CREATE TABLE sales.customers (id INT64, PRIMARY KEY (id))",
-				"CREATE TABLE sales.orders (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers)",
-				"CREATE TABLE outside (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers)",
+				"CREATE TABLE sales.orders (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers ENFORCED, INDEX (customer))",
+				"CREATE TABLE outside (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers ENFORCED, INDEX (customer))",
 			)...)
 			cl.execDDLFails(t, wantLinked("public.outside.customer_link"), sqlStep("DROP SCHEMA sales CASCADE"))
 			cl.execDDL(t, sqlStep("DROP TABLE outside"), sqlStep("DROP SCHEMA sales CASCADE"))
@@ -386,7 +386,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 				"CREATE TABLE customers (tenant_id tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
-				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers) TENANT KEY (tenant_id)",
+				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers ENFORCED, INDEX (customer)) TENANT KEY (tenant_id)",
 			)...)
 			cl.batchIn(t, "t1",
 				sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"),
@@ -486,7 +486,7 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				cl.execDDL(t,
 					sqlStep(createTKString),
 					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, PRIMARY KEY (id))"+tenantClause),
-					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO "+customers+")"+tenantClause),
+					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, PRIMARY KEY (id), INDEX (customer), LINK customer_link (customer) TO "+customers+" ENFORCED)"+tenantClause),
 				)
 				in := func(sqls ...string) *osmiav1.ExecuteTxRequest {
 					req := sqlBatch(sqls...)
@@ -562,7 +562,7 @@ func TestANewLinkChecksARemovalOnTheOldDefinition(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO customers (id) VALUES (1), (2)"))
 			before := batchTxCounts(t, s)
 			got, _ := heldBatch(t, cl, control, sqlBatch("DELETE FROM customers WHERE id = 1"), func() {
-				cl.execDDL(t, sqlStep("CREATE TABLE notes (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers)"))
+				cl.execDDL(t, sqlStep("CREATE TABLE notes (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers ENFORCED, INDEX (customer))"))
 				cl.batch(t, sqlStep("INSERT INTO notes (id, customer) VALUES (1, 1)"))
 			})
 			want := wantLinked("public.notes.customer_link")

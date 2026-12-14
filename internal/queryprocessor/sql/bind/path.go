@@ -131,6 +131,34 @@ type linkHandle struct {
 	prefetches   []PathPrefetch
 }
 
+// shortcut returns the position of the column col in the primary key of the
+// target of h when a read of col takes its value from the keys of h without
+// the read of the target row, and -1 otherwise. Only an ENFORCED link takes
+// the shortcut: its target row exists. The target row of a default LINK can
+// be missing, and then each column of it is NULL, so a read of any column of
+// it reads the row.
+func (h *linkHandle) shortcut(col catalog.ColumnID) int {
+	if !h.link.Enforced {
+		return -1
+	}
+	return slices.Index(h.targetDef.PrimaryKey.Columns, col)
+}
+
+// orNull reports whether a value that h reaches can be NULL for h alone: a
+// constituent column of h can be NULL, or the target row of a default LINK
+// can be missing.
+func (h *linkHandle) orNull() bool { return h.nullable || !h.link.Enforced }
+
+// missing returns the result of a read of the path p of h whose target row
+// is missing: NULL for a default LINK, and for an ENFORCED one the error
+// that missingTarget gives.
+func missing(enforced bool, p *Path) error {
+	if enforced {
+		return missingTarget(p)
+	}
+	return nil
+}
+
 // nesting returns the number of levels of nesting around a step of a path in
 // the scope s, whose name is at the level of nesting depth: depth, plus the
 // items of FROM of the query of each enclosing level.
@@ -252,13 +280,15 @@ func (b *binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc
 }
 
 // linkColumn resolves column pos of h.targetDef from linkHandle h.
-// Target primary key columns take the PK shortcut without reading the target
-// table, while still checking all constituent columns of a nullable link and
-// short-circuiting to NULL if any constituent column is NULL.
+// Target primary key columns of an ENFORCED link take the PK shortcut without
+// reading the target table, while still checking all constituent columns of a
+// nullable link and short-circuiting to NULL if any constituent column is
+// NULL. Every other column reads the target row, and a missing row of a
+// default LINK gives NULL.
 func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
-	if h.nullable {
+	if h.orNull() {
 		typ = orNone(typ)
 	}
 	makeLinkCol := func(p *Path, pkIdx int) *LinkColumn {
@@ -278,7 +308,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 			PKIdx:      pkIdx,
 		}
 	}
-	if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, col.ID); pkIdx >= 0 {
+	if pkIdx := h.shortcut(col.ID); pkIdx >= 0 {
 		keys := h.keys
 		var x *Expr
 		if !h.nullable {
@@ -322,6 +352,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 	}
 	keys := h.keys
 	relName := h.rel.name
+	enforced := h.link.Enforced
 	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		keyVals := make([]types.Value, len(keys))
 		for i, k := range keys {
@@ -343,7 +374,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 		case err != nil:
 			return types.Value{}, err
 		case !found:
-			return types.Value{}, missingTarget(p)
+			return types.Null(), missing(enforced, p)
 		}
 		return targetRow[pos], nil
 	}, deps...)
@@ -392,7 +423,7 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
 	nextColPos := make([]int, len(nextLnk.Columns))
-	nextNullable := h.nullable
+	nextNullable := h.orNull()
 	nextLinkNullable := false
 	readH := false
 	var nextPrefetches []PathPrefetch
@@ -403,7 +434,7 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 		if !ok {
 			return nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
 		}
-		if slices.Index(h.targetDef.PrimaryKey.Columns, colID) < 0 {
+		if h.shortcut(colID) < 0 {
 			readH = true
 		}
 		x, err := b.linkColumn(h, pos, at, depth, sc)
@@ -479,8 +510,10 @@ func evalTenantID(p *Path, tenantExpr *Expr, relName string, row []types.Value, 
 
 // projectLink compiles a multi-field projection h.(...) starting from a
 // linkHandle h. When h is nullable, an unset/NULL link short-circuits the whole
-// Struct to NULL without reading the target table. When all projected items
-// touch only target primary key columns, no target table read or Path is added.
+// Struct to NULL without reading the target table. When h is ENFORCED and all
+// projected items touch only target primary key columns, no target table read
+// or Path is added. A default LINK always reads the target row, and its
+// missing row makes the whole Struct NULL.
 func (b *binder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
 	compiled, err := b.compileLinkProject(h, items, at, depth, sc)
 	if err != nil {
@@ -589,6 +622,9 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 	}
 
 	var nestedRelPfs []itemPrefetch
+	if !h.link.Enforced {
+		recordRowRead(at)
+	}
 
 	for i, item := range items {
 		fieldName := item.Parts[len(item.Parts)-1].Name
@@ -622,7 +658,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 		return compiledLinkProject{}, err
 	}
 	outType := st
-	if h.nullable {
+	if h.orNull() {
 		outType, err = types.NullableOf(st)
 		if err != nil {
 			return compiledLinkProject{}, err
@@ -645,6 +681,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 	}
 
 	relName := h.rel.name
+	enforced := h.link.Enforced
 	var relPfs []relPrefetch
 	if p != nil {
 		relPfs = appendRelPrefetch(relPfs, relPrefetch{
@@ -675,7 +712,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 					case err != nil:
 						return nil, "", false, err
 					case !found:
-						return nil, "", false, missingTarget(p)
+						return nil, "", false, missing(enforced, p)
 					}
 				}
 				return np.keyFn(keyVals, targetRow, row, env)
@@ -701,7 +738,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 				case err != nil:
 					return types.Value{}, err
 				case !found:
-					return types.Value{}, missingTarget(p)
+					return types.Null(), missing(enforced, p)
 				}
 			}
 			vals := make([]types.Value, len(evals))
@@ -730,7 +767,7 @@ type itemPrefetch struct {
 }
 
 // compileLinkProjectItem compiles one item inside h.(...), starting from the
-// guaranteed-non-NULL target table of h.
+// target row of h, which exists when the item is evaluated.
 func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
@@ -739,7 +776,7 @@ func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem,
 		col := h.targetDef.Columns[pos]
 		colType := col.Type
 		var baseEval linkItemEval
-		if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, col.ID); pkIdx >= 0 {
+		if pkIdx := h.shortcut(col.ID); pkIdx >= 0 {
 			baseEval = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
 				return keyVals[pkIdx], nil
 			}
@@ -787,7 +824,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		if !ok {
 			return types.Type{}, nil, false, 0, false, nil, nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", nextLnk.Name, h.targetDef.ID, colID))
 		}
-		if pkIdx := slices.Index(h.targetDef.PrimaryKey.Columns, colID); pkIdx >= 0 {
+		if pkIdx := h.shortcut(colID); pkIdx >= 0 {
 			keyGetters[i] = func(keyVals, _, _ []types.Value, _ *Env) (types.Value, error) {
 				return keyVals[pkIdx], nil
 			}
@@ -820,7 +857,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		targetObject: nextObject,
 		pathName:     h.pathName + "." + nextLnk.Name,
 		hops:         nextHops,
-		nullable:     nextNullable,
+		nullable:     nextNullable || !nextLnk.Enforced,
 		tenantExpr:   h.tenantExpr,
 		at:           item.Parts[0].At,
 	}
@@ -902,6 +939,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		}
 	}
 	relName := child.rel.name
+	childEnforced := nextLnk.Enforced
 	var outPfs []itemPrefetch
 	if childPath != nil {
 		outPfs = append(outPfs, itemPrefetch{
@@ -940,7 +978,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 					case err != nil:
 						return nil, "", false, err
 					case !found:
-						return nil, "", false, missingTarget(childPath)
+						return nil, "", false, missing(childEnforced, childPath)
 					}
 				}
 				return cp.keyFn(nkv, childRow, row, env)
@@ -967,7 +1005,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 			case err != nil:
 				return types.Value{}, err
 			case !found:
-				return types.Value{}, missingTarget(childPath)
+				return types.Null(), missing(childEnforced, childPath)
 			}
 		}
 		return subEval(nextKeyVals, childRow, row, env)

@@ -96,7 +96,7 @@ func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 		return names
 	}
 
-	r := sqlCLI(t, s, "", "--format", "json", "-c", "BEGIN CATALOG; CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO ddl_a); COMMIT;")
+	r := sqlCLI(t, s, "", "--format", "json", "-c", "BEGIN CATALOG; CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO ddl_a ENFORCED, INDEX (a)); COMMIT;")
 	r.wantExit(t, 0)
 	if got := len(r.jsonRecords(t)); got != 2 {
 		t.Errorf("the transaction wrote %d records, want one for each statement\nstdout:\n%s", got, r.stdout)

@@ -225,8 +225,8 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createTasks), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE owners (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
-				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners, INDEX (kind))"),
-				sqlStep("CREATE TABLE notes (id INT64, owner_id INT64, PRIMARY KEY (id), LINK owner (owner_id) TO owners)"),
+				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (kind), INDEX (owner_id))"),
+				sqlStep("CREATE TABLE notes (id INT64, owner_id INT64, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (owner_id))"),
 				sqlStep("CREATE STREAM ev"),
 			)
 			for _, tc := range []struct {

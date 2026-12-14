@@ -297,7 +297,7 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 					"CONSTRAINT z_u UNIQUE (u1, u2), "+
 					"CONSTRAINT a_u UNIQUE (u1, u2), "+
 					"INDEX (s), INDEX (n), INDEX (ord), INDEX (tags), "+
-					"LINK parent_link (parent) TO parents)"),
+					"LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
 				sqlStep("CREATE TABLE items_plain ("+
 					"k1 INT64, k2 INT64, u1 INT64, u2 INT64, "+
 					"s Nullable(STRING), n INT64, ord Nullable(INT64), "+
@@ -347,12 +347,12 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1",
 					want: rows(keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
 				},
-				// Priority 2: multi-index AND across INDEX (n, s, tags) and LINK auto-index (parent) in byte order.
+				// Priority 2: multi-index AND across INDEX (n, s, tags) and the INDEX of the LINK (parent) in byte order.
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'a' AND parent = 1 AND has(tags, 'x') AND n >= 1",
 					want: rows(keyRead("items", "INDEX", "n", "n"), keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
 				},
-				// Priority 2: multi-index OR across INDEX, LINK auto-index, and Array(T).
+				// Priority 2: multi-index OR across INDEX, the INDEX of the LINK, and Array(T).
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE s = 'c' OR parent = 2 OR has(tags, 'y')",
 					want: rows(keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s"), keyRead("items", "INDEX", "tags", "tags")),
@@ -528,9 +528,9 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 				sqlStep("CREATE TABLE tp (ten tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ten)"),
-				sqlStep("CREATE TABLE tc (ten tk_string, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp) TENANT KEY (ten)"),
+				sqlStep("CREATE TABLE tc (ten tk_string, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp ENFORCED, INDEX (parent)) TENANT KEY (ten)"),
 				sqlStep("CREATE TABLE sp (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sc (id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO sp)"),
+				sqlStep("CREATE TABLE sc (id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO sp ENFORCED, INDEX (parent))"),
 			)
 			cl.batchIn(t, t1,
 				sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),
@@ -601,7 +601,7 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 		cl.execDDL(t,
 			sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 			sqlStep("CREATE TABLE tp (ten tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ten)"),
-			sqlStep("CREATE TABLE tc (ten tk_string, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp) TENANT KEY (ten)"),
+			sqlStep("CREATE TABLE tc (ten tk_string, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp ENFORCED, INDEX (parent)) TENANT KEY (ten)"),
 			sqlStep("CREATE TABLE tlog (ten tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ten)"),
 		)
 		cl.batchIn(t, t1,
@@ -646,7 +646,7 @@ func TestAConditionOnAColumnOfALinkWithNullReturnsTheRowsOfAReadWithoutIndexes(t
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE owners (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
-				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners, INDEX (kind))"),
+				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (kind), INDEX (owner_id))"),
 				sqlStep("CREATE TABLE plain_owners (id INT64, name Nullable(STRING), PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE plain_pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id))"),
 			)

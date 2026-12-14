@@ -362,7 +362,7 @@ func tenantQueryRequests() []txOp {
 				step(createMarkerTable),
 				step(createTenantMarkerTable),
 				step(createData("tn1", false)),
-				step("CREATE TABLE tn0 (g h_tenant, k INT64, p INT64, PRIMARY KEY (k), LINK pl (p) TO tn1) TENANT KEY (g)"),
+				step("CREATE TABLE tn0 (g h_tenant, k INT64, p INT64, PRIMARY KEY (k), LINK pl (p) TO tn1 ENFORCED, INDEX (p)) TENANT KEY (g)"),
 			},
 			key: ddlMarkerKey(1),
 		},

@@ -24,8 +24,8 @@ import (
 //        in WHERE or ORDER BY, full equality (= / IN) on every column of
 //        PRIMARY KEY or any UNIQUE constraint reads directly from that key
 //        (tie-break: primary key, then UNIQUE name in UTF-8 byte order).
-//  2. Otherwise, single-column bitmap indexes (INDEX (<column>) and shared
-//     LINK auto-indexes), primary-key ranges (BitmapPK, including composite PK
+//  2. Otherwise, single-column bitmap indexes (INDEX (<column>)),
+//     primary-key ranges (BitmapPK, including composite PK
 //     prefixes when the table has bitmap indexes), and cross-link predicates
 //     (t.<link>...<col>) are combined across AND, OR, and NOT into a
 //     BitmapPlan (an OR with any non-narrowable branch stays residual),
@@ -126,12 +126,15 @@ type HopReadGroup struct {
 }
 
 // PlannedLinkCol describes one constituent column of a LINK on a table.
+// IsTenantKey marks the tenant column of the table, whose value in the rows
+// of a tenant is that tenant, so the plan reads no key for it.
 type PlannedLinkCol struct {
-	ColPos   int
-	Key      catalog.Key
-	IsSolePK bool
-	Nullable bool
-	Source   *ScanRead
+	ColPos      int
+	Key         catalog.Key
+	IsSolePK    bool
+	IsTenantKey bool
+	Nullable    bool
+	Source      *ScanRead
 }
 
 // PlannedLinkHop describes one LINK hop from Origin to Target in a cross-link
@@ -456,8 +459,10 @@ func (s *Scan) topRead() int {
 		top = b.OrderBy[0].Source
 	case b.CrossLinkOrder != nil && b.CrossLinkOrder.Hop.PKSource != nil:
 		top = b.CrossLinkOrder.Hop.PKSource
-	case b.CrossLinkOrder != nil && len(b.CrossLinkOrder.Hop.Cols) > 0:
-		top = b.CrossLinkOrder.Hop.Cols[0].Source
+	case b.CrossLinkOrder != nil:
+		if i := slices.IndexFunc(b.CrossLinkOrder.Hop.Cols, func(c PlannedLinkCol) bool { return c.Source != nil }); i >= 0 {
+			top = b.CrossLinkOrder.Hop.Cols[i].Source
+		}
 	}
 	if top == nil || top == b.PKSource {
 		return 0
@@ -687,9 +692,12 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 // attachCrossLinkOrder checks whether order leads with a 1-hop link column
 // s.<link>.<col> whose target column has a scalar single-column bitmap index
 // or leads target PRIMARY KEY, and populates bp accordingly.
+//
+// The link is ENFORCED: the order of the target index leaves out each row
+// whose target of a default LINK is missing, which sorts as NULL.
 func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) bool {
 	lc := order[0].Value.LinkCol
-	if lc == nil || lc.RelOffset != at.Offset || len(lc.Hops) != 1 {
+	if lc == nil || lc.RelOffset != at.Offset || len(lc.Hops) != 1 || !lc.Hops[0].Link.Enforced {
 		return false
 	}
 	hop := lc.Hops[0]
@@ -874,9 +882,12 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		if prevHop == nil {
 			// Origin is the base table t.
 			if hop.PKPrefix {
-				hop.PKSource = getBasePK(len(hop.Link.Columns))
+				hop.PKSource = getBasePK(len(hop.Origin.Def.LinkKeyPrefix(*hop.Link)))
 			} else {
 				for i := range hop.Cols {
+					if hop.Cols[i].IsTenantKey {
+						continue
+					}
 					if hop.Cols[i].IsSolePK {
 						src := getBasePK(1)
 						hop.Cols[i].Source = src
@@ -892,6 +903,9 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 				hop.PKSource = prevHop.pk
 			} else {
 				for i := range hop.Cols {
+					if hop.Cols[i].IsTenantKey {
+						continue
+					}
 					if hop.Cols[i].IsSolePK {
 						hop.Cols[i].Source = prevHop.pk
 						hop.PKSource = prevHop.pk
@@ -1143,16 +1157,20 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		Origin:   origin,
 		Target:   hop.Target,
 		Path:     hop.Path,
-		PKPrefix: origin.Def.LinkMatchesPKPrefix(*hop.Link),
+		PKPrefix: origin.Def.LinkCoveredByKey(*hop.Link),
 		Nullable: hop.Nullable,
+	}
+	isTenant := func(col catalog.Column) bool {
+		return origin.Def.HasTenant() && col.ID == origin.Def.TenantColumn
 	}
 	if out.PKPrefix {
 		out.Cols = make([]PlannedLinkCol, len(hop.ColPos))
 		for i, pos := range hop.ColPos {
 			out.Cols[i] = PlannedLinkCol{
-				ColPos:   pos,
-				Key:      catalog.Key{Kind: catalog.PrimaryKeyKind},
-				Nullable: origin.Def.Columns[pos].Type.Nullable(),
+				ColPos:      pos,
+				Key:         catalog.Key{Kind: catalog.PrimaryKeyKind},
+				IsTenantKey: isTenant(origin.Def.Columns[pos]),
+				Nullable:    origin.Def.Columns[pos].Type.Nullable(),
 			}
 		}
 		return out, true
@@ -1167,6 +1185,10 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 	out.Cols = make([]PlannedLinkCol, len(hop.ColPos))
 	for i, pos := range hop.ColPos {
 		col := origin.Def.Columns[pos]
+		if isTenant(col) {
+			out.Cols[i] = PlannedLinkCol{ColPos: pos, IsTenantKey: true, Nullable: col.Type.Nullable()}
+			continue
+		}
 		if col.ID == solePK {
 			out.Cols[i] = PlannedLinkCol{
 				ColPos:   pos,
@@ -1626,7 +1648,16 @@ func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bi
 // resolveLinkChain resolves lc into its planned link hops and final target
 // table/column. For a 1-hop nullable composite PK shortcut it returns
 // localShortcut = true with localHop set.
-func resolveLinkChain(lc *bind.LinkColumn, t *bind.Table) (hops []PlannedLinkHop, target bind.Table, targetPos int, localShortcut bool, localHop bind.LinkHop, multiShortcutNullable bool, ok bool) {
+//
+// A row whose target of a default LINK is missing reads NULL from the path.
+// The pull-back of the target rows that a condition selects finds no such
+// row, so it is right only for a positive condition, which NULL fails: not
+// for IS NULL, and not inside NOT. ok is false for a chain with a default
+// LINK when positive is false.
+func resolveLinkChain(lc *bind.LinkColumn, t *bind.Table, positive bool) (hops []PlannedLinkHop, target bind.Table, targetPos int, localShortcut bool, localHop bind.LinkHop, multiShortcutNullable bool, ok bool) {
+	if !positive && slices.ContainsFunc(lc.Hops, func(h bind.LinkHop) bool { return !h.Link.Enforced }) {
+		return nil, bind.Table{}, 0, false, bind.LinkHop{}, false, false
+	}
 	rawHops := lc.Hops
 	targetPos = lc.ColPos
 	if lc.PKShortcut {
@@ -1694,7 +1725,7 @@ func extractTargetUnique(target *bind.Table, targetPos int, col Column, isNull b
 }
 
 func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t)
+	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
 	}
@@ -1734,7 +1765,7 @@ func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Ex
 }
 
 func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t)
+	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
 	}
@@ -1786,7 +1817,7 @@ func extractLinkInArray(lc *bind.LinkColumn, arr *bind.Expr, t *bind.Table, bmCo
 // column lc of a link: leaf gives the leaf of the condition on a column of
 // a table, and col its condition on a unique key of the target.
 func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool, col Column, leaf func(pos int, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr) *BitmapExpr {
-	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t)
+	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
 	}
@@ -1815,7 +1846,7 @@ func extractLinkEqual(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapC
 }
 
 func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t)
+	hops, target, targetPos, localShortcut, _, multiShortcutNullable, ok := resolveLinkChain(lc, t, !exact)
 	if !ok {
 		return nil
 	}
@@ -1847,7 +1878,7 @@ func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table
 }
 
 func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
-	hops, target, targetPos, localShortcut, localHop, multiShortcutNullable, ok := resolveLinkChain(lc, t)
+	hops, target, targetPos, localShortcut, localHop, multiShortcutNullable, ok := resolveLinkChain(lc, t, false)
 	if !ok {
 		return nil
 	}
@@ -1881,7 +1912,7 @@ func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmap
 }
 
 func extractLinkHas(kind BitmapExprKind, lc *bind.LinkColumn, val *bind.Expr, t *bind.Table, exact bool) *BitmapExpr {
-	hops, target, targetPos, localShortcut, _, _, ok := resolveLinkChain(lc, t)
+	hops, target, targetPos, localShortcut, _, _, ok := resolveLinkChain(lc, t, !exact)
 	if !ok || localShortcut {
 		return nil
 	}

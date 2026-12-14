@@ -280,8 +280,8 @@ func FuzzDecodeDescriptor(f *testing.F) {
 	nt := &NominalType{ID: 7, Base: types.Of(types.UUID), Users: []TypeUser{{Table: 10, Column: 1, TableName: "public.t"}}}
 	sharedWithLink := accounts(f, 7)
 	sharedWithLink.Shared = true
-	_, _ = sharedWithLink.AddLink("parent", []ColumnID{2}, 7, "public", "accounts")
-	_, _ = sharedWithLink.AddLinkAutoIndex(2)
+	_, _ = sharedWithLink.AddLink("parent", []ColumnID{2}, 7, "public", "accounts", true)
+	_, _ = sharedWithLink.AddIndex(2)
 	sharedWithLink.AddIncomingTableLink(IncomingTableLink{Table: 7, Link: 1, TableName: "public.accounts", LinkName: "parent"})
 	for _, d := range append(someDescriptors(f), nt, sharedWithLink) {
 		value, err := EncodeDescriptor(d)

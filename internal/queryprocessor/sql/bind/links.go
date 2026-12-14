@@ -39,17 +39,80 @@ func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) err
 			return err
 		}
 	}
-	return checkEntrySets(t, full)
+	return nil
 }
 
-// addTableLink binds a table-level LINK <name> (<col>, ...) TO <table> into t
-// for either CREATE TABLE (a == nil, s != nil) or ALTER TABLE ADD LINK (a !=
-// nil, s == nil). It validates identifier uniqueness against columns and other
-// links, target table kind and shard affinity, constituent column count,
-// distinctness, non-generated status, exact non-Nullable type agreement with
-// the target primary key, mandatory-only cycle freedom, per-table and incoming
-// link limits, and ensures shared per-column bitmap auto-indexes when the link
-// does not match a prefix of t's primary key.
+// linkIndexes checks that each ENFORCED link of CREATE TABLE s has the
+// indexes that it needs, after the step of the indexes: the order of LINK and
+// INDEX in the statement does not matter.
+func (*binder) linkIndexes(t *catalog.Table, _ *syntax.CreateTable, full string) error {
+	for _, l := range t.Links {
+		if err := checkLinkIndexes(t, l, full); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkLinkIndexes fails with INVALID_REQUEST when l, a link of the table t
+// whose name with its namespace is full, is ENFORCED and a column that its
+// check reads has no INDEX: the check of the removal of a target row would
+// read every row of t.
+func checkLinkIndexes(t *catalog.Table, l catalog.Link, full string) error {
+	if !l.Enforced {
+		return nil
+	}
+	for _, col := range t.LinkIndexColumns(l) {
+		if _, found := t.IndexOf(col); found {
+			continue
+		}
+		pos, _ := t.ColumnIndex(col)
+		//msgcheck:allow the names of a link, a table, and a column are allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the ENFORCED link %s of the table %s needs INDEX (%s): its columns are not a prefix of the primary key; declare INDEX (%s)", l.Name, full, t.Columns[pos].Name, t.Columns[pos].Name))
+	}
+	return nil
+}
+
+// scopeWords returns the words that name the scope of t in an error.
+func scopeWords(t *catalog.Table) string {
+	switch t.Scope() {
+	case catalog.ScopeTenant:
+		return "a TENANT KEY table"
+	case catalog.ScopeShared:
+		return "a SHARED table"
+	case catalog.ScopeGlobal:
+	}
+	return "a table with neither TENANT KEY nor SHARED"
+}
+
+// linkScopeAllowed reports whether a LINK, ENFORCED or not, can point from
+// the table child to the table target. Both links can join tables of one
+// scope (tenant tables of one tenant type), and a table without TENANT KEY
+// and SHARED to a SHARED table: these tables are written in one shard. A
+// default LINK can also point from a tenant table to a SHARED table, which
+// every tenant reads; an ENFORCED one cannot, because the removal of a
+// SHARED row would need to check every tenant.
+func linkScopeAllowed(child, target *catalog.Table, enforced bool) bool {
+	switch cs, ts := child.Scope(), target.Scope(); {
+	case cs == catalog.ScopeTenant && ts == catalog.ScopeTenant:
+		return child.TenantType == target.TenantType
+	case cs == ts:
+		return true
+	case ts == catalog.ScopeShared:
+		return cs == catalog.ScopeGlobal || !enforced
+	}
+	return false
+}
+
+// addTableLink binds a table-level LINK <name> (<col>, ...) TO <table>
+// [ENFORCED] into t for either CREATE TABLE (a == nil, s != nil) or ALTER
+// TABLE ADD LINK (a != nil, s == nil). It validates identifier uniqueness
+// against columns and other links, the scopes of the two tables, constituent
+// column count, distinctness, non-generated status, exact non-Nullable type
+// agreement with the target primary key, the cycle freedom of ENFORCED links
+// without a Nullable column, and per-table and incoming link limits. ALTER
+// TABLE also checks the indexes of an ENFORCED link, which CREATE TABLE checks
+// after its INDEX elements.
 func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *AlterTable) error {
 	name := ld.Name.Name
 	if err := types.CheckName("link", name); err != nil {
@@ -93,13 +156,17 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 			targetDef = t
 		}
 	}
-	if !self && targetDef.HasTenant() != t.HasTenant() {
-		has, hasNot := full, targetFull
-		if targetDef.HasTenant() {
-			has, hasNot = targetFull, full
+	if !self && !linkScopeAllowed(t, targetDef, ld.Enforced) {
+		kind := "a LINK"
+		if ld.Enforced {
+			kind = "an ENFORCED link"
+		}
+		what := scopeWords(targetDef)
+		if t.Scope() == catalog.ScopeTenant && targetDef.Scope() == catalog.ScopeTenant {
+			what = "a TENANT KEY table of another tenant type"
 		}
 		//msgcheck:allow the message holds the names of a link and tables, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to the table %s; the table %s has TENANT KEY and the table %s has none, and a LINK cannot cross shards", name, full, targetFull, has, hasNot))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to the table %s; %s cannot point from %s to %s", name, full, targetFull, kind, scopeWords(t), what))
 	}
 	if len(ld.Columns) == 0 {
 		//msgcheck:allow the names of a link and a table are allowed in an error
@@ -142,7 +209,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 			return mismatch(ld.Columns[i].At, fmt.Sprintf("the column %s of the link %s of the table %s has the type %s, and the primary key column %s of %s has the type %s", t.Columns[srcPos].Name, name, full, srcType, targetDef.Columns[pkPos].Name, targetFull, pkType))
 		}
 	}
-	if allNotNull {
+	if ld.Enforced && allNotNull {
 		if self {
 			//msgcheck:allow the names of a link and a table are allowed in an error
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; make at least one constituent column Nullable", name, full))
@@ -170,7 +237,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links that point to it, more than the limit of %d links that point to one table", targetFull, total, maxLinksTo))
 	}
-	linkID, err := t.AddLink(name, colIDs, targetDef.ID, targetSchema, targetName)
+	linkID, err := t.AddLink(name, colIDs, targetDef.ID, targetSchema, targetName, ld.Enforced)
 	if err != nil {
 		return err
 	}
@@ -183,26 +250,17 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		}
 		peer.AddIncomingTableLink(catalog.IncomingTableLink{Table: t.ID, Link: linkID, TableName: full, LinkName: name})
 	}
-	added := t.Links[len(t.Links)-1]
-	if !t.LinkMatchesPKPrefix(added) {
-		for _, cid := range added.Columns {
-			if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == cid {
-				continue
-			}
-			if _, ok := t.IndexOf(cid); !ok {
-				if _, err := t.AddLinkAutoIndex(cid); err != nil {
-					return err
-				}
-			}
-		}
+	if a != nil {
+		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
 	}
-	return checkEntrySets(t, full)
+	return nil
 }
 
 // writtenTable returns the table name, whose rows the statement writes, as
-// useTable does, with the definitions that the checks of its links read:
-// the target of each link of the table, and the table of each link that
-// points to it. The statement only uses them.
+// useTable does, with the definitions that the checks of its ENFORCED links
+// read: the target of each ENFORCED link of the table, and the table of each
+// ENFORCED link that points to it. The statement only uses them. A default
+// LINK has no check.
 func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 	t, err := b.useTable(name)
 	if err != nil {
@@ -211,6 +269,9 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 	def := t.Def
 	links := &catalog.Links{}
 	for _, l := range def.Links {
+		if !l.Enforced {
+			continue
+		}
 		tdef, err := b.usedTable(l.TargetTable, def)
 		if err != nil {
 			return Table{}, err
@@ -238,6 +299,9 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 		l, found := cdef.LinkByID(in.Link)
 		if !found {
 			return Table{}, fmt.Errorf("the link %d of the table %d, which points to the table %d, is no link of the table", in.Link, in.Table, def.ID)
+		}
+		if !l.Enforced {
+			continue
 		}
 		cols := make([]int, len(l.Columns))
 		for i, cid := range l.Columns {

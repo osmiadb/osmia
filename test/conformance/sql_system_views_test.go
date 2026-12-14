@@ -34,8 +34,7 @@ const (
 // The views of the definitions list the namespaces, with public and system,
 // and each table with its tenant column, its columns with their types as a
 // statement writes them, its single-column secondary indexes with
-// column_name, multi_valued, and key_encoding_version (excluding automatic REF
-// indexes), and its constraints with their columns in order and the names that
+// column_name, multi_valued, and key_encoding_version, and its constraints with their columns in order and the names that
 // the DB gives. A table with rows has rows and bytes in system.tables. Each
 // view has the columns of the list of the views.
 func TestSystemViewsListTheDefinitions(t *testing.T) {
@@ -256,11 +255,11 @@ func TestSystemServerShowsTheServer(t *testing.T) {
 	})
 }
 
-// system.indexes lists every declared single-column secondary index and
-// automatic LINK index with schema_name, table_name, column_name, multi_valued,
-// key_encoding_version, explicit, and link_auto, ordered by
+// system.indexes lists every declared single-column secondary index, and a
+// LINK adds none, with schema_name, table_name, column_name,
+// multi_valued, key_encoding_version, explicit, and link_auto, ordered by
 // (schema_name, table_name, column_name).
-func TestSystemIndexesOrderingAndLinkAutoIndexes(t *testing.T) {
+func TestSystemIndexesOrderingAndLinkIndexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -272,20 +271,20 @@ func TestSystemIndexesOrderingAndLinkAutoIndexes(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE SCHEMA alpha"),
 				sqlStep("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE z_tbl (id INT64, parent INT64, z_col INT64, a_arr Array(STRING), PRIMARY KEY (id), INDEX (z_col), INDEX (a_arr), LINK parent_link (parent) TO parents)"),
-				sqlStep("CREATE TABLE a_tbl (id INT64, parent Nullable(INT64), m_col STRING, PRIMARY KEY (id), INDEX (m_col), LINK parent_link (parent) TO parents)"),
+				sqlStep("CREATE TABLE z_tbl (id INT64, parent INT64, z_col INT64, a_arr Array(STRING), PRIMARY KEY (id), INDEX (z_col), INDEX (a_arr), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
+				sqlStep("CREATE TABLE a_tbl (id INT64, parent Nullable(INT64), m_col STRING, PRIMARY KEY (id), INDEX (m_col), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
 				sqlStep("CREATE TABLE alpha.b_tbl (id INT64, tags Array(INT64), b_col INT64, PRIMARY KEY (id), INDEX (tags), INDEX (b_col))"),
-				sqlStep("CREATE TABLE link_only (id INT64, parent INT64, PRIMARY KEY (id), LINK parent_link (parent) TO parents)"),
+				sqlStep("CREATE TABLE link_only (id INT64, parent INT64, PRIMARY KEY (id), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
 			)
 			str, u64 := stringValue, uint64Value
 			cl.checkView(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
 				values(str("alpha"), str("b_tbl"), str("b_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
 				values(str("alpha"), str("b_tbl"), str("tags"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
 				values(str("public"), str("a_tbl"), str("m_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("a_tbl"), str("parent"), boolValue(false), u64(1), boolValue(false), boolValue(true)),
-				values(str("public"), str("link_only"), str("parent"), boolValue(false), u64(1), boolValue(false), boolValue(true)),
+				values(str("public"), str("a_tbl"), str("parent"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
+				values(str("public"), str("link_only"), str("parent"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
 				values(str("public"), str("z_tbl"), str("a_arr"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("z_tbl"), str("parent"), boolValue(false), u64(1), boolValue(false), boolValue(true)),
+				values(str("public"), str("z_tbl"), str("parent"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
 				values(str("public"), str("z_tbl"), str("z_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
 			}, true)
 			cl.checkBoth(t, "EXPLAIN SELECT id FROM link_only WHERE parent = 1", nil, explainColumns, []*osmiav1.Row{

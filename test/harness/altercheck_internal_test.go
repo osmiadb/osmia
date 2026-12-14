@@ -34,7 +34,7 @@ func alterScriptRequests() []txOp {
 	renames := ddl(7, "ALTER TABLE t RENAME COLUMN n TO m", "ALTER TABLE t RENAME TO u")
 	return []txOp{
 		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, n INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))", "CREATE TABLE x (k INT64, n INT64, PRIMARY KEY (k), INDEX (n))",
-			"CREATE TABLE y (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x, LINK ql (q) TO x)"),
+			"CREATE TABLE y (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x ENFORCED, LINK ql (q) TO x ENFORCED, INDEX (p), INDEX (q))"),
 		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, $p1)", Params: []Value{StructValue(Int64Value(1), StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, markerStep(2)}},
 		ddl(3, "ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5"),
 		ddl(4, "ALTER TABLE t ALTER COLUMN s DROP FIELD a", "ALTER TABLE t ALTER COLUMN s ADD FIELD a Nullable(INT64)"),
@@ -463,7 +463,7 @@ func TestCheckTransactionsFollowsALinkThatALaterChangeTakesAway(t *testing.T) {
 		return op
 	}
 	ops, commits, _ := runScript(t, []txOp{
-		ddl(1, createMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x)", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
+		ddl(1, createMarkerTable, "CREATE TABLE x (k INT64, PRIMARY KEY (k))", "CREATE TABLE y (k INT64, p Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x ENFORCED, INDEX (p))", "CREATE TABLE z (k INT64, PRIMARY KEY (k))"),
 		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO x (k) VALUES (0), (1)"}, {SQL: "INSERT INTO y (k, p) VALUES (0, 0)"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, markerStep(2)}},
 		{method: MethodExecuteTx, steps: []Step{{SQL: "UPDATE y SET p = 1 WHERE k = 0"}, {SQL: "INSERT INTO z (k) VALUES (0)"}, markerStep(3)}},
 		ddl(4, "ALTER TABLE y DROP LINK pl"),

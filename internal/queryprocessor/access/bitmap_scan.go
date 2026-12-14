@@ -1417,8 +1417,10 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 }
 
 // streamLazyLinkOrigin streams candidate rows of table t directly from the
-// first lazy probe's own link key (PK-prefix table_row or leading constituent
-// column 0x00 forward index) when t has no local bitmap filter and every
+// first lazy probe's own link key (the table_row of a PK-prefix link or of a
+// link whose first constituent column other than the tenant column is the
+// sole primary key column, or else that column's 0x00 forward index) when t
+// has no local bitmap filter and every
 // cross-link chose the lazy-probe branch. It records a single half-open OCC
 // span up to the stopped key and halts immediately when fn returns false.
 func streamLazyLinkOrigin(
@@ -1434,7 +1436,8 @@ func streamLazyLinkOrigin(
 	hop0 := p0.hops[0]
 	tableID := uint64(t.Def.ID)
 
-	if hop0.PKPrefix || (len(hop0.Cols) > 0 && hop0.Cols[0].IsSolePK) {
+	keyIdx := slices.IndexFunc(hop0.Cols, func(c LinkColumnAccess) bool { return !c.IsTenantKey })
+	if hop0.PKPrefix || (keyIdx >= 0 && hop0.Cols[keyIdx].IsSolePK) {
 		fullSpan, err := keyspace.TableRowSpan(tableID, kt.Scope())
 		if err != nil {
 			return err
@@ -1484,10 +1487,15 @@ func streamLazyLinkOrigin(
 		return nil
 	}
 
-	// Stream hop0.Cols[0]'s 0x00 forward index. When len(hop0.Cols) == 1,
-	// probe each distinct non-NULL target key ONCE per 0x00 value group before
-	// fetching any row_id_map or table_row on t.
-	col0 := hop0.Cols[0]
+	// Stream hop0.Cols[keyIdx]'s 0x00 forward index. When it is the only
+	// constituent column other than the tenant column, probe each distinct
+	// target key ONCE per 0x00 value group before fetching any row_id_map or
+	// table_row on t.
+	if keyIdx < 0 {
+		return fmt.Errorf("stream lazy link on table %d: the link %q has no column other than the tenant column and is not covered by the primary key", t.Def.ID, hop0.Link.Name)
+	}
+	col0 := hop0.Cols[keyIdx]
+	singleKey := !slices.ContainsFunc(hop0.Cols[keyIdx+1:], func(c LinkColumnAccess) bool { return !c.IsTenantKey })
 	spec, err := bitmapIndexByID(t.Def, col0.IndexID)
 	if err != nil {
 		return err
@@ -1533,9 +1541,15 @@ func streamLazyLinkOrigin(
 					return err
 				}
 			}
-			// Fast path for single-column link: test p0 ONCE for the entire chunk's value.
-			if len(hop0.Cols) == 1 {
-				ok, err := p0.probeFirstHopVals(tx, acct, []types.Value{colVal}, nil)
+			if singleKey {
+				vals := make([]types.Value, len(hop0.Cols))
+				for i, c := range hop0.Cols {
+					vals[i] = p0.tenantVal
+					if !c.IsTenantKey {
+						vals[i] = colVal
+					}
+				}
+				ok, err := p0.probeFirstHopVals(tx, acct, vals, nil)
 				if err != nil {
 					return err
 				}
@@ -1551,7 +1565,7 @@ func streamLazyLinkOrigin(
 			ch.ForEach(func(off uint16) bool {
 				rid := keyspace.BitmapRowID(chunkID, off)
 				startProbe := 0
-				if len(hop0.Cols) == 1 {
+				if singleKey {
 					startProbe = 1
 				}
 				for pi := startProbe; pi < len(probes); pi++ {
@@ -2086,23 +2100,19 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 				return err
 			}
 		}
+		tenantVal, err := t.tenantValue()
+		if err != nil {
+			return err
+		}
 		spans := make([]keyspace.Span, 0, len(pks))
 		for _, pkVals := range pks {
-			fits := true
-			for j, col := range driverHop0.Cols {
-				if pkVals[j].IsNull() || !keyHolds(t.Def.Columns[col.ColPos].Type, pkVals[j]) {
-					fits = false
-					break
-				}
-			}
-			if !fits {
-				continue
-			}
-			sp, err := t.keySpan(pkVals)
+			sp, ok, err := linkKeySpan(driverHop0, tenantVal, pkVals)
 			if err != nil {
 				return err
 			}
-			spans = append(spans, sp)
+			if ok {
+				spans = append(spans, sp)
+			}
 		}
 		slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
@@ -2471,23 +2481,19 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 
 			if !originHasBitmaps {
 				// S has no bitmap indexes -> Hop.PKPrefix is true and !Hop.Nullable.
+				tenantVal, err := t.tenantValue()
+				if err != nil {
+					return nil, 0, 0, err
+				}
 				spans := make([]keyspace.Span, 0, len(targetPKs))
 				for _, pkVals := range targetPKs {
-					fits := true
-					for j, col := range opts.Hop.Cols {
-						if pkVals[j].IsNull() || !keyHolds(t.Def.Columns[col.ColPos].Type, pkVals[j]) {
-							fits = false
-							break
-						}
-					}
-					if !fits {
-						continue
-					}
-					sp, err := t.keySpan(pkVals)
+					sp, ok, err := linkKeySpan(opts.Hop, tenantVal, pkVals)
 					if err != nil {
 						return nil, 0, 0, err
 					}
-					spans = append(spans, sp)
+					if ok {
+						spans = append(spans, sp)
+					}
 				}
 				slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 				spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })

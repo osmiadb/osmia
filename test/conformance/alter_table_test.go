@@ -171,8 +171,9 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 				{"START JOB ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT", unbuilt},
 				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", invalidRequest},
 				{"START JOB ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", unbuilt},
-				{"ALTER TABLE items ADD LINK tag_link (name) TO tags", invalidRequest},
-				{"START JOB ALTER TABLE items ADD LINK tag_link (name) TO tags", unbuilt},
+				{"ALTER TABLE items ADD LINK tag_link (name) TO tags ENFORCED", invalidRequest},
+				{"START JOB ALTER TABLE items ADD LINK tag_link (name) TO tags ENFORCED", unbuilt},
+				{"START JOB ALTER TABLE items ADD LINK tag_link (name) TO tags", invalidRequest},
 				{"ALTER TABLE nowhere ADD COLUMN note Nullable(STRING)", notFoundOf("TABLE", "public.nowhere")},
 			} {
 				if strings.HasPrefix(f.sql, "START JOB ") {
@@ -262,7 +263,8 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 				sqlStep("ALTER TABLE logs ADD COLUMN n INT64 AUTO_INCREMENT"),
 				sqlStep("ALTER TABLE logs ADD COLUMN u UUID DEFAULT uuidv7()"),
 				sqlStep("ALTER TABLE logs ADD COLUMN tag Nullable(STRING)"),
-				sqlStep("ALTER TABLE logs ADD LINK tag_link (tag) TO tags"))
+				sqlStep("ALTER TABLE logs ADD INDEX (tag)"),
+				sqlStep("ALTER TABLE logs ADD LINK tag_link (tag) TO tags ENFORCED"))
 			cl.batch(t, sqlStep("INSERT INTO logs (id, a, tag) VALUES (1, 3, 'x'), (2, 4, NULL)"))
 			cl.failsAs(t, violation("REFERENCE_VIOLATION"), "INSERT INTO logs (id, a, tag) VALUES (3, 5, 'y')")
 			cl.checkBoth(t, "SELECT id, twice, n, u IS NOT NULL AS u, tag FROM logs ORDER BY id", nil,
@@ -293,7 +295,7 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createTags), sqlStep(`CREATE TABLE docs (id INT64, title STRING, body Nullable(STRING), code STRING, total INT64,
 				twice INT64 AS (total * 2) STORED, tag Nullable(STRING), PRIMARY KEY (id), INDEX (body),
-				CONSTRAINT code_key UNIQUE (code), CONSTRAINT title_ok CHECK (docs.title <> ''), LINK tag_link (tag) TO tags)`),
+				CONSTRAINT code_key UNIQUE (code), CONSTRAINT title_ok CHECK (docs.title <> ''), LINK tag_link (tag) TO tags ENFORCED, INDEX (tag))`),
 				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 				sqlStep("CREATE TABLE notes (org tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (org)"))
 			cl.batch(t, sqlStep("INSERT INTO tags (name) VALUES ('x')"), sqlStep("INSERT INTO docs (id, title, body, code, total, tag) VALUES (1, 'a', 'b', 'c', 2, 'x')"))
@@ -347,7 +349,7 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createItems), sqlStep(createTags),
-				sqlStep("CREATE TABLE lines (id INT64, item INT64, tag Nullable(STRING), PRIMARY KEY (id), CONSTRAINT id_ok CHECK (lines.id > 0 AND public.lines.id < 100), LINK item_link (item) TO items, LINK tag_link (tag) TO tags)"),
+				sqlStep("CREATE TABLE lines (id INT64, item INT64, tag Nullable(STRING), PRIMARY KEY (id), CONSTRAINT id_ok CHECK (lines.id > 0 AND public.lines.id < 100), LINK item_link (item) TO items ENFORCED, LINK tag_link (tag) TO tags ENFORCED, INDEX (item), INDEX (tag))"),
 				sqlStep("CREATE SCHEMA shop"), sqlStep("CREATE TABLE shop.carts (id INT64, PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO items (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO lines (id, item) VALUES (1, 1)"))
 			for _, f := range []struct {
@@ -404,7 +406,7 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createItems),
 				sqlStep(`CREATE TABLE stock (id INT64, item INT64, amount INT64, twice INT64 AS (amount * 2) STORED,
-					PRIMARY KEY (id), CONSTRAINT amount_ok CHECK (stock.amount >= 0), LINK item_link (item) TO items)`),
+					PRIMARY KEY (id), CONSTRAINT amount_ok CHECK (stock.amount >= 0), LINK item_link (item) TO items ENFORCED, INDEX (item))`),
 				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 				sqlStep("CREATE TABLE notes (org tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (org)"))
 			cl.batch(t, sqlStep("INSERT INTO items (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO stock (id, item, amount) VALUES (1, 1, 3)"))

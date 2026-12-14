@@ -92,7 +92,7 @@ type Key struct {
 }
 
 // HasBitmapIndexes reports whether def maintains internal row IDs and
-// single-column bitmap indexes (explicit INDEX (<col>) or automatic LINK indexes).
+// single-column bitmap indexes: it has an INDEX (<col>).
 func HasBitmapIndexes(def *Table) bool {
 	return len(def.Indexes) > 0
 }

@@ -7,19 +7,31 @@ import (
 	"slices"
 )
 
-// A table-level LINK declares a referential relationship from one or more
-// constituent columns of a standard table to the primary key of a target
-// standard table. When a link's constituent columns do not match a prefix of
-// its table's primary key, each constituent column (other than the sole column
-// of a 1-column primary key) maintains an automatic single-column bitmap index
-// shared with any explicit INDEX on that column.
+// A table-level LINK declares a path from one or more constituent columns of
+// a table to the primary key of a target table. A default LINK is a read path
+// alone: a read that follows it reads the target row by its primary key, and
+// a row whose target does not exist gives NULL. An ENFORCED link also keeps
+// referential integrity: a write needs the target row, and the removal of a
+// target row needs no row that still points to it.
+//
+// The check of the rows that point to a removed row reads the child table
+// without a scan of the whole table. The tenant column of the child table has
+// one value in a tenant, so the check compares the constituent columns and the
+// primary key of the child table without it. When the other constituent
+// columns are none, or a prefix of the primary key, the check reads a range of
+// rows (LinkCoveredByKey). Otherwise each of those columns that is not the
+// sole column of a single-column primary key needs an explicit INDEX
+// (LinkIndexColumns), and the check intersects their bitmaps. A read that
+// finds the rows that point to target rows, for a condition or an order
+// across the link, reads them in the same way. A link adds no index: every
+// index is an explicit INDEX (<column>).
 //
 // The target table lists each link that points to it in IncomingTableLinks so
-// that DELETE, primary key UPDATE, TRUNCATE TABLE, and DROP TABLE know all
-// dependent links from the target descriptor alone.
+// that DELETE, TRUNCATE TABLE, DROP TABLE, and SET DATA TYPE of its primary key
+// know all dependent links from the target descriptor alone.
 
 // Link is a table-level LINK on a standard table: LINK <Name> (<Columns>) TO
-// <TargetSchema>.<TargetName>.
+// <TargetSchema>.<TargetName> [ENFORCED].
 type Link struct {
 	ID           LinkID
 	Name         string
@@ -27,6 +39,8 @@ type Link struct {
 	TargetTable  ObjectID
 	TargetSchema string
 	TargetName   string
+	// Enforced is true for LINK ... ENFORCED.
+	Enforced bool
 }
 
 // IncomingTableLink is a table-level LINK of a child table that points to a
@@ -40,7 +54,7 @@ type IncomingTableLink struct {
 }
 
 // AddLink adds a table-level LINK to t and returns its assigned LinkID.
-func (t *Table) AddLink(name string, columns []ColumnID, target ObjectID, targetSchema, targetName string) (LinkID, error) {
+func (t *Table) AddLink(name string, columns []ColumnID, target ObjectID, targetSchema, targetName string, enforced bool) (LinkID, error) {
 	if t.MaxLinkID == math.MaxUint32 {
 		return 0, fmt.Errorf("add the link %q to the table %d: the table has given every link ID up to %d", name, t.ID, t.MaxLinkID)
 	}
@@ -52,6 +66,7 @@ func (t *Table) AddLink(name string, columns []ColumnID, target ObjectID, target
 		TargetTable:  target,
 		TargetSchema: targetSchema,
 		TargetName:   targetName,
+		Enforced:     enforced,
 	})
 	return t.MaxLinkID, nil
 }
@@ -84,27 +99,63 @@ func (t *Table) HasLink(name string) bool {
 	return ok
 }
 
-// LinkMatchesPKPrefix reports whether l's constituent columns match a prefix
-// of t's primary key in exact order. A matching link uses the primary key
-// directly and needs no automatic secondary bitmap index.
-func (t *Table) LinkMatchesPKPrefix(l Link) bool {
-	return len(l.Columns) > 0 && len(l.Columns) <= len(t.PrimaryKey.Columns) &&
-		slices.Equal(t.PrimaryKey.Columns[:len(l.Columns)], l.Columns)
+// WithoutTenant returns cols without the tenant column of t, in their order.
+func (t *Table) WithoutTenant(cols []ColumnID) []ColumnID {
+	if !t.HasTenant() || !slices.Contains(cols, t.TenantColumn) {
+		return cols
+	}
+	return slices.DeleteFunc(slices.Clone(cols), func(c ColumnID) bool { return c == t.TenantColumn })
 }
 
-// IsLinkAutoIndex reports whether col requires an automatic single-column
-// bitmap index on t because it participates in at least one non-PK-prefix
-// table-level LINK and is not the sole column of a 1-column primary key.
-func (t *Table) IsLinkAutoIndex(col ColumnID) bool {
-	if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == col {
-		return false
-	}
-	for _, l := range t.Links {
-		if !t.LinkMatchesPKPrefix(l) && slices.Contains(l.Columns, col) {
-			return true
+// LinkCoveredByKey reports whether the rows of t that point to one target
+// row by l are one range of the keys of the rows of a tenant of t: the
+// constituent columns of l without the tenant column of t are none, or a
+// prefix of the primary key of t without the tenant column, in its order.
+func (t *Table) LinkCoveredByKey(l Link) bool {
+	cols := t.WithoutTenant(l.Columns)
+	pk := t.WithoutTenant(t.PrimaryKey.Columns)
+	return len(cols) <= len(pk) && slices.Equal(pk[:len(cols)], cols)
+}
+
+// LinkKeyPrefix returns the columns of the shortest prefix of the primary key
+// of t that holds each constituent column of l other than the tenant column of
+// t, in the order of the primary key. Each item is the position of that
+// column in the columns of l, or -1 for the tenant column of t, which has
+// the tenant of the rows. The rows of a tenant of t that point to one target
+// row by l are the rows with these values when LinkCoveredByKey holds.
+func (t *Table) LinkKeyPrefix(l Link) []int {
+	n := 0
+	for i, col := range t.PrimaryKey.Columns {
+		if (!t.HasTenant() || col != t.TenantColumn) && slices.Contains(l.Columns, col) {
+			n = i + 1
 		}
 	}
-	return false
+	out := make([]int, n)
+	for i, col := range t.PrimaryKey.Columns[:n] {
+		out[i] = -1
+		if !t.HasTenant() || col != t.TenantColumn {
+			out[i] = slices.Index(l.Columns, col)
+		}
+	}
+	return out
+}
+
+// LinkIndexColumns returns the constituent columns of l that need an INDEX
+// on t when l is ENFORCED: none when LinkCoveredByKey, and otherwise every
+// constituent column except the tenant column of t and the sole column of a
+// single-column primary key, in the order of l.
+func (t *Table) LinkIndexColumns(l Link) []ColumnID {
+	if t.LinkCoveredByKey(l) {
+		return nil
+	}
+	var out []ColumnID
+	for _, col := range t.WithoutTenant(l.Columns) {
+		if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == col {
+			continue
+		}
+		out = append(out, col)
+	}
+	return out
 }
 
 // AddIncomingTableLink adds l to IncomingTableLinks in sorted (Table, Link)
@@ -158,13 +209,10 @@ func (t *Table) validateLinks() error {
 		if err := t.checkKeyColumns(what, l.Columns, func(c Column) bool { return c.Generated == nil && c.Type.Keyable() }); err != nil {
 			return err
 		}
-		if !t.LinkMatchesPKPrefix(l) {
-			for _, col := range l.Columns {
-				if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == col {
-					continue
-				}
+		if l.Enforced {
+			for _, col := range t.LinkIndexColumns(l) {
 				if _, ok := t.IndexOf(col); !ok {
-					return fmt.Errorf("%s needs an automatic index on column %d", what, col)
+					return fmt.Errorf("%s is ENFORCED and has no index on column %d", what, col)
 				}
 			}
 		}

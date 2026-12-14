@@ -175,10 +175,10 @@ func linkedState(t *testing.T) (Model, *catalog.Table) {
 	if err := invoices.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := invoices.AddLinkAutoIndex(linkCol); err != nil {
+	if _, err := invoices.AddIndex(linkCol); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := invoices.AddLink("customer_link", []catalog.ColumnID{linkCol}, 2, catalog.PublicName, "public.customers"); err != nil {
+	if _, err := invoices.AddLink("customer_link", []catalog.ColumnID{linkCol}, 2, catalog.PublicName, "public.customers", true); err != nil {
 		t.Fatal(err)
 	}
 	put("customers", customers)

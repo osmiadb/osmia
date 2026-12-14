@@ -131,15 +131,15 @@ func TestBidirectionalCrossLinkWhereAndMultiHop(t *testing.T) {
 				sqlStep("CREATE TABLE orgs (id INT64, code STRING, region STRING, PRIMARY KEY (id), UNIQUE (code))"),
 				// Bitmap-indexed target tables.
 				sqlStep("CREATE TABLE projects (id INT64, org_id Nullable(INT64), status Nullable(STRING), tags Array(STRING), "+
-					"PRIMARY KEY (id), LINK org (org_id) TO orgs, INDEX (status), INDEX (tags))"),
+					"PRIMARY KEY (id), LINK org (org_id) TO orgs ENFORCED, INDEX (org_id), INDEX (status), INDEX (tags))"),
 				sqlStep("CREATE TABLE milestones (p_id INT64, m_id INT64, status Nullable(STRING), "+
 					"PRIMARY KEY (p_id, m_id), INDEX (status))"),
 				// Child table with single-col nullable link, composite nullable link, and local bitmap index.
 				sqlStep("CREATE TABLE tasks (id INT64, project_id Nullable(INT64), p_id Nullable(INT64), m_id Nullable(INT64), priority INT64, "+
-					"PRIMARY KEY (id), LINK project (project_id) TO projects, LINK ms (p_id, m_id) TO milestones, INDEX (priority))"),
+					"PRIMARY KEY (id), LINK project (project_id) TO projects ENFORCED, LINK ms (p_id, m_id) TO milestones ENFORCED, INDEX (project_id), INDEX (p_id), INDEX (m_id), INDEX (priority))"),
 				// 0-bitmap-index source table with PK-prefix link.
 				sqlStep("CREATE TABLE proj_events (project_id INT64, seq INT64, note STRING, "+
-					"PRIMARY KEY (project_id, seq), LINK project (project_id) TO projects)"),
+					"PRIMARY KEY (project_id, seq), LINK project (project_id) TO projects ENFORCED)"),
 				// Plain unindexed mirror tables for ground truth.
 				sqlStep("CREATE TABLE orgs_p (id INT64, code STRING, region STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE projects_p (id INT64, org_id Nullable(INT64), status Nullable(STRING), tags Array(STRING), PRIMARY KEY (id))"),
@@ -150,10 +150,10 @@ func TestBidirectionalCrossLinkWhereAndMultiHop(t *testing.T) {
 				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 				sqlStep("CREATE TABLE t_plans (tenant_id tk_string, id INT64, tier STRING, PRIMARY KEY (id), INDEX (tier)) TENANT KEY (tenant_id)"),
 				sqlStep("CREATE TABLE subs (tenant_id tk_string, id INT64, plan_id Nullable(INT64), active INT64, "+
-					"PRIMARY KEY (id), LINK plan (plan_id) TO t_plans, INDEX (active)) TENANT KEY (tenant_id)"),
+					"PRIMARY KEY (id), LINK plan (plan_id) TO t_plans ENFORCED, INDEX (plan_id), INDEX (active)) TENANT KEY (tenant_id)"),
 				sqlStep("CREATE TABLE sh_plans (id INT64, tier STRING, PRIMARY KEY (id), INDEX (tier)) SHARED"),
 				sqlStep("CREATE TABLE sh_items (id INT64, plan_id Nullable(INT64), active INT64, "+
-					"PRIMARY KEY (id), LINK plan (plan_id) TO sh_plans, INDEX (active)) SHARED"),
+					"PRIMARY KEY (id), LINK plan (plan_id) TO sh_plans ENFORCED, INDEX (plan_id), INDEX (active)) SHARED"),
 			)
 
 			const (
@@ -318,7 +318,7 @@ func TestCrossLinkLargeTargetLazyProbeLimitStaysUnderReadRecordLimit(t *testing.
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE big_targets (id STRING, flag INT64, PRIMARY KEY (id), INDEX (flag))"),
 				sqlStep("CREATE TABLE children (id INT64, target_id STRING, bucket INT64, "+
-					"PRIMARY KEY (id), LINK target (target_id) TO big_targets, INDEX (bucket))"),
+					"PRIMARY KEY (id), LINK target (target_id) TO big_targets ENFORCED, INDEX (target_id), INDEX (bucket))"),
 				sqlStep("CREATE TABLE audit (id INT64, PRIMARY KEY (id))"),
 			)
 
@@ -396,12 +396,12 @@ func TestCrossLinkCursorPagination(t *testing.T) {
 				sqlStep("CREATE TABLE projects (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
 				sqlStep("CREATE TABLE milestones (p_id INT64, m_id INT64, label Nullable(STRING), PRIMARY KEY (p_id, m_id), INDEX (label))"),
 				sqlStep("CREATE TABLE tasks (id INT64, project_id Nullable(INT64), p_id Nullable(INT64), m_id Nullable(INT64), tag INT64, "+
-					"PRIMARY KEY (id), LINK project (project_id) TO projects, LINK ms (p_id, m_id) TO milestones, INDEX (tag))"),
+					"PRIMARY KEY (id), LINK project (project_id) TO projects ENFORCED, LINK ms (p_id, m_id) TO milestones ENFORCED, INDEX (project_id), INDEX (p_id), INDEX (m_id), INDEX (tag))"),
 				// Unindexed mirror tables so reference queries execute via full PK scan + Sort, never CrossLinkOrder.
 				sqlStep("CREATE TABLE projects_p (id INT64, name Nullable(STRING), PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE milestones_p (p_id INT64, m_id INT64, label Nullable(STRING), PRIMARY KEY (p_id, m_id))"),
 				sqlStep("CREATE TABLE tasks_p (id INT64, project_id Nullable(INT64), p_id Nullable(INT64), m_id Nullable(INT64), tag INT64, "+
-					"PRIMARY KEY (id), LINK project (project_id) TO projects_p, LINK ms (p_id, m_id) TO milestones_p)"),
+					"PRIMARY KEY (id), LINK project (project_id) TO projects_p ENFORCED, LINK ms (p_id, m_id) TO milestones_p ENFORCED, INDEX (project_id), INDEX (p_id), INDEX (m_id))"),
 			)
 			const (
 				pVals = " (id, name) VALUES (1, 'Beta'), (2, 'Alpha'), (3, NULL), (4, 'Beta'), (5, NULL), (6, 'Gamma')"
@@ -488,7 +488,7 @@ func TestCrossLinkExplainOrderingAndConflictParity(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE projects (id INT64, status STRING, tier STRING, PRIMARY KEY (id), INDEX (status), INDEX (tier))"),
 				sqlStep("CREATE TABLE tasks (id INT64, project_id INT64, bucket INT64, "+
-					"PRIMARY KEY (id), LINK project (project_id) TO projects, INDEX (bucket))"),
+					"PRIMARY KEY (id), LINK project (project_id) TO projects ENFORCED, INDEX (project_id), INDEX (bucket))"),
 				sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 			)
 
@@ -588,7 +588,7 @@ func TestFinalizedBatchingAndShortCircuitEvaluationOrder(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE projects (id INT64, name STRING, denom INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE tasks (id INT64, project_id INT64, denom INT64, flag INT64, "+
-					"PRIMARY KEY (id), LINK project (project_id) TO projects)"),
+					"PRIMARY KEY (id), LINK project (project_id) TO projects ENFORCED, INDEX (project_id))"),
 				sqlStep("CREATE TABLE subtasks (task_id INT64, seq INT64, val INT64, PRIMARY KEY (task_id, seq))"),
 				sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 			)

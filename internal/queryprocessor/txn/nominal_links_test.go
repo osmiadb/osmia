@@ -42,11 +42,11 @@ func TestUseTypeRecordsDefinitionReadWithTypeMetadata(t *testing.T) {
 
 func TestBuildAgainConflictsWhenUsedLinkIsDropped(t *testing.T) {
 	child := tableOf(t, 7, 2)
-	linkID, err := child.AddLink("parent", []catalog.ColumnID{2}, 8, "public", "parents")
+	linkID, err := child.AddLink("parent", []catalog.ColumnID{2}, 8, "public", "parents", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := child.AddLinkAutoIndex(2); err != nil {
+	if _, err := child.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
 	childEncoded, err := catalog.EncodeDescriptor(child)

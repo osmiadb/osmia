@@ -220,7 +220,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, w STRING, PRIMARY KEY (a, b)) TENANT KEY (g)"},
-				{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), LINK l1 (a, b) TO cp) TENANT KEY (g)"},
+				{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), LINK l1 (a, b) TO cp ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (g)"},
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 				step("INSERT INTO cp (a, b, w) VALUES ($p1, $p2, $p3)", i(1), i(2), s("parent")),

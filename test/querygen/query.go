@@ -392,7 +392,7 @@ func (g *Gen) linkProjection(sc *scope) (string, *typ, bool) {
 			subFields = append(subFields, field{name: "s1", t: sc0.t})
 		}
 		parts = append(parts, sub.name+".("+strings.Join(subParts, ", ")+")")
-		subTyp := &typ{kind: kindStruct, fields: subFields, null: sub.null}
+		subTyp := &typ{kind: kindStruct, fields: subFields, null: sub.nullable()}
 		fields = append(fields, field{name: sub.name, t: subTyp})
 	}
 	st := &typ{kind: kindStruct, fields: fields, null: lb.null}
@@ -492,15 +492,15 @@ func (g *Gen) fromItem(sc *scope, i int, tables, with bool) fromItem {
 		}
 		for _, l := range tb.links {
 			p := f.alias + "." + l.name
-			sc.links = append(sc.links, linkBinding{path: p, target: l.target, null: l.null})
+			sc.links = append(sc.links, linkBinding{path: p, target: l.target, null: l.nullable()})
 			lk := linkPathSingle
 			if len(l.cols) >= 2 {
 				lk = linkPathComposite
 			}
-			addLinkPaths(p, l.target, l.null, lk)
+			addLinkPaths(p, l.target, l.nullable(), lk)
 			// Also add 2-hop link paths (e.g. t2.ml.p.*).
 			for _, l2 := range l.target.links {
-				addLinkPaths(p+"."+l2.name, l2.target, l.null || l2.null, linkPathMultiHop)
+				addLinkPaths(p+"."+l2.name, l2.target, l.nullable() || l2.nullable(), linkPathMultiHop)
 			}
 		}
 	case n < 8:

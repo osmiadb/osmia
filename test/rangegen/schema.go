@@ -78,7 +78,7 @@ type TableDef struct {
 	Columns      []ColumnDef
 	PK           []int // column positions of PRIMARY KEY
 	Uniques      []UniqueDef
-	Indexes      []IndexDef // explicit INDEXes + automatic RefKeys
+	Indexes      []IndexDef // INDEXes, with those of the LINK columns
 	Incoming     []IncomingLinkDef
 	ExtraScalars []int // positions of nullable scalar indexed columns (x, y, z...)
 	TagsCol      int   // position of tags Array(STRING) column, or -1
@@ -206,13 +206,13 @@ func (t *TableDef) CreateSQL() string {
 		b.WriteString(", CONSTRAINT " + u.Name + " UNIQUE (" + strings.Join(uNames, ", ") + ")")
 	}
 	for _, ix := range t.Indexes {
-		if ix.KeyType == "INDEX" && t.Columns[ix.Col].RefTarget == "" {
+		if ix.KeyType == "INDEX" {
 			b.WriteString(", INDEX (" + t.Columns[ix.Col].Name + ")")
 		}
 	}
 	for _, c := range t.Columns {
 		if c.RefTarget != "" {
-			b.WriteString(", LINK " + c.LinkName + " (" + c.Name + ") TO " + c.RefTarget)
+			b.WriteString(", LINK " + c.LinkName + " (" + c.Name + ") TO " + c.RefTarget + " ENFORCED")
 		}
 	}
 	b.WriteString(")")
@@ -370,7 +370,7 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 		PadCol:       off + 8,
 	}
 
-	// 3. PK-leading LINK child table c_lead (KeyLeads == true -> no auto-index).
+	// 3. PK-leading LINK child table c_lead (KeyLeads == true -> no index).
 	cLeadCols, cLeadTen := addTenant([]ColumnDef{
 		{Name: "parent", Kind: Int64, NominalType: "p_id", RefTarget: "p", LinkName: "parent_lnk"},
 		{Name: "seq", Kind: Int64},

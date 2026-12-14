@@ -22,7 +22,7 @@ func TruncateTable(tx Txn, t Table) error {
 	if _, ok := t.Tenant.Get(); ok && t.Def.HasTenant() {
 		return TruncateTenant(tx, t, t.Tenant)
 	}
-	if err := checkTruncate(tx, t.Def, t.Name, tenant.Key{}); err != nil {
+	if err := checkTruncate(tx, t, tenant.Key{}); err != nil {
 		return err
 	}
 	deleteSpans(tx, catalog.TruncateSpans(t.Def.ID))
@@ -33,12 +33,12 @@ func TruncateTable(tx Txn, t Table) error {
 // a tenant column, with the index entries and the unique entries of the
 // rows. The counters of the AUTO_INCREMENT columns stay.
 //
-// TruncateTable and TruncateTenant fail with DEPENDENTS_EXIST when a link of
-// another table points to the table, unless the transaction truncated the
-// rows of that table that the link can hold before, and wrote no row of it
-// since.
+// TruncateTable and TruncateTenant fail with DEPENDENTS_EXIST when an
+// ENFORCED link of another table points to the table, unless the transaction
+// truncated the rows of that table that the link can hold before, and wrote
+// no row of it since. t.Links holds those links.
 func TruncateTenant(tx Txn, t Table, id tenant.Key) error {
-	if err := checkTruncate(tx, t.Def, t.Name, id); err != nil {
+	if err := checkTruncate(tx, t, id); err != nil {
 		return err
 	}
 	spans, err := tenantSpans(t.Def, id)
@@ -136,23 +136,25 @@ func deleteSpans(tx Txn, spans []keyspace.Span) {
 	}
 }
 
-// checkTruncate fails with DEPENDENTS_EXIST when a link of another table
-// points to the table t, whose name with its namespace is name, and whose
-// rows of the tenant ten, or of every tenant for the zero ID, a TRUNCATE
-// TABLE removes: unless the transaction truncated the rows of that table
-// that the link can hold, and wrote no row of it since. Then it records the
-// truncation in the transaction. The answer depends only on the schema, and
-// on what the transaction truncated before, not on the rows.
-func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.Key) error {
-	for _, l := range t.IncomingTableLinks {
-		if l.Table != t.ID && !tx.HasTruncated(l.Table, ten) {
-			//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
-			return dberr.New(reasons.DependentsExist, fmt.Sprintf("TRUNCATE TABLE of the table %s, which the link %s of the table %s points to; truncate that table first in the same transaction", name, l.LinkName, l.TableName),
-				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+// checkTruncate fails with DEPENDENTS_EXIST when an ENFORCED link of another
+// table points to the table t, whose rows of the tenant ten, or of every
+// tenant for the zero ID, a TRUNCATE TABLE removes: unless the transaction
+// truncated the rows of that table that the link can hold, and wrote no row
+// of it since. Then it records the truncation in the transaction. The answer
+// depends only on the schema, and on what the transaction truncated before,
+// not on the rows. A default LINK does not stop TRUNCATE TABLE.
+func checkTruncate(tx Txn, t Table, ten tenant.Key) error {
+	if t.Links != nil {
+		for _, in := range t.Links.TableIncoming {
+			if in.Def.ID != t.Def.ID && !tx.HasTruncated(in.Def.ID, ten) {
+				//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
+				return dberr.New(reasons.DependentsExist, fmt.Sprintf("TRUNCATE TABLE of the table %s, which the ENFORCED link %s of the table %s points to; truncate that table first in the same transaction", t.Name, in.Link.Name, in.Name),
+					dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
+					//msgcheck:allow the name of an object is allowed in an error
+					dberr.Field(reasons.MetadataObjectName, catalog.LinkName(in.Name, in.Link.Name)))
+			}
 		}
 	}
-	tx.Truncated(t, ten)
+	tx.Truncated(t.Def, ten)
 	return nil
 }

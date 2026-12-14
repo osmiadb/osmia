@@ -247,9 +247,10 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 }
 
 // bindTruncateTable binds TRUNCATE TABLE <table>. The statement only uses
-// the definition of the table, as DELETE does.
+// the definition of the table, as DELETE does, with the ENFORCED links that
+// point to it, which its check reads.
 func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
-	t, err := b.useTable(s.Table)
+	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
 	}

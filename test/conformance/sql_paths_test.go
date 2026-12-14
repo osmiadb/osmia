@@ -18,11 +18,11 @@ import (
 // primary key, a payment its invoice, and an employee its manager.
 var createPathTables = []string{
 	"CREATE TABLE orgs (id INT64, name STRING, sites Array(STRING), PRIMARY KEY (id))",
-	"CREATE TABLE customers (id INT64, name STRING, address Struct(city STRING), org_id Nullable(INT64), PRIMARY KEY (id), LINK org (org_id) TO orgs)",
-	"CREATE TABLE invoices (id INT64, customer_id INT64, note Nullable(STRING), PRIMARY KEY (id), LINK customer (customer_id) TO customers)",
-	"CREATE TABLE invoice_lines (invoice_id INT64, line_no INT64, sku STRING, amount INT64, PRIMARY KEY (invoice_id, line_no), LINK invoice (invoice_id) TO invoices)",
-	"CREATE TABLE payments (id INT64, invoice_id INT64, amount INT64, PRIMARY KEY (id), LINK invoice (invoice_id) TO invoices)",
-	"CREATE TABLE employees (id INT64, name STRING, manager_id Nullable(INT64), PRIMARY KEY (id), LINK manager (manager_id) TO employees)",
+	"CREATE TABLE customers (id INT64, name STRING, address Struct(city STRING), org_id Nullable(INT64), PRIMARY KEY (id), LINK org (org_id) TO orgs ENFORCED, INDEX (org_id))",
+	"CREATE TABLE invoices (id INT64, customer_id INT64, note Nullable(STRING), PRIMARY KEY (id), LINK customer (customer_id) TO customers ENFORCED, INDEX (customer_id))",
+	"CREATE TABLE invoice_lines (invoice_id INT64, line_no INT64, sku STRING, amount INT64, PRIMARY KEY (invoice_id, line_no), LINK invoice (invoice_id) TO invoices ENFORCED)",
+	"CREATE TABLE payments (id INT64, invoice_id INT64, amount INT64, PRIMARY KEY (id), LINK invoice (invoice_id) TO invoices ENFORCED, INDEX (invoice_id))",
+	"CREATE TABLE employees (id INT64, name STRING, manager_id Nullable(INT64), PRIMARY KEY (id), LINK manager (manager_id) TO employees ENFORCED, INDEX (manager_id))",
 	"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
 }
 
@@ -168,11 +168,11 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				{"SELECT i.customer.nope AS x FROM invoices AS i", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.customers.nope"}}},
 				{"SELECT i.customer AS x FROM invoices AS i", invalid},
 				{"SELECT i.customer.org AS x FROM invoices AS i", invalid},
-				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers, CHECK (c.name <> ''))", invalid},
-				{"CREATE TABLE x (id INT64, c_id INT64, n STRING AS (c.name) STORED, PRIMARY KEY (id), LINK c (c_id) TO customers)", invalid},
-				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers, CHECK (c.id > 0))", invalid},
-				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), PRIMARY KEY (id), LINK p (p_id) TO y, CHECK (p.n <> ''))", invalid},
-				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id), LINK p (p_id) TO y)", invalid},
+				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers ENFORCED, CHECK (c.name <> ''), INDEX (c_id))", invalid},
+				{"CREATE TABLE x (id INT64, c_id INT64, n STRING AS (c.name) STORED, PRIMARY KEY (id), LINK c (c_id) TO customers ENFORCED, INDEX (c_id))", invalid},
+				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers ENFORCED, CHECK (c.id > 0), INDEX (c_id))", invalid},
+				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), PRIMARY KEY (id), LINK p (p_id) TO y ENFORCED, CHECK (p.n <> ''), INDEX (p_id))", invalid},
+				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id), LINK p (p_id) TO y ENFORCED, INDEX (p_id))", invalid},
 				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.employees", "link": "manager"}}},
 				// unnest does not expand the Array of a link that can have no
 				// row, a Nullable Array, to no rows.
@@ -538,8 +538,8 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 				"CREATE TABLE customers (tenant_id tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
-				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers) TENANT KEY (tenant_id)",
-				"CREATE TABLE lines (tenant_id tk_string, invoice_id INT64, n INT64, PRIMARY KEY (invoice_id, n), LINK invoice (invoice_id) TO invoices) TENANT KEY (tenant_id)",
+				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers ENFORCED, INDEX (customer_id)) TENANT KEY (tenant_id)",
+				"CREATE TABLE lines (tenant_id tk_string, invoice_id INT64, n INT64, PRIMARY KEY (invoice_id, n), LINK invoice (invoice_id) TO invoices ENFORCED) TENANT KEY (tenant_id)",
 			)...)
 			cl.batchIn(t, "t1", linkSteps(
 				"INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 1, 'a1')",
@@ -620,8 +620,8 @@ func TestCompositeLinkPathsAndMultiFieldProjections(t *testing.T) {
 				"CREATE TYPE project_id AS INT64",
 				"CREATE TYPE task_id AS INT64",
 				"CREATE TABLE projects (id project_id, name STRING, PRIMARY KEY (id))",
-				"CREATE TABLE milestones (project_id project_id, milestone_no INT64, title STRING, tags Array(STRING), PRIMARY KEY (project_id, milestone_no), LINK project (project_id) TO projects)",
-				"CREATE TABLE tasks (id task_id, project_id project_id, milestone_no Nullable(INT64), meta Nullable(Struct(city STRING, addr Struct(zip STRING))), PRIMARY KEY (id), LINK project (project_id) TO projects, LINK milestone (project_id, milestone_no) TO milestones)",
+				"CREATE TABLE milestones (project_id project_id, milestone_no INT64, title STRING, tags Array(STRING), PRIMARY KEY (project_id, milestone_no), LINK project (project_id) TO projects ENFORCED)",
+				"CREATE TABLE tasks (id task_id, project_id project_id, milestone_no Nullable(INT64), meta Nullable(Struct(city STRING, addr Struct(zip STRING))), PRIMARY KEY (id), LINK project (project_id) TO projects ENFORCED, LINK milestone (project_id, milestone_no) TO milestones ENFORCED, INDEX (project_id), INDEX (milestone_no))",
 			)...)
 			cl.batch(t, linkSteps(
 				"INSERT INTO projects (id, name) VALUES (10, 'Alpha'), (20, 'Beta')",
@@ -712,8 +712,8 @@ func TestCompositeLinkPathsAndMultiFieldProjections(t *testing.T) {
 	})
 }
 
-// Tenanted queries may traverse LINKs between SHARED tables, must reject
-// traversing from a SHARED table into a non-SHARED non-tenant table, and
+// Tenanted queries may traverse LINKs between SHARED tables, a LINK cannot
+// point from a SHARED table to a table without TENANT KEY and SHARED, and
 // interactive transactions that traverse a LINK or use a nominal type in
 // CAST/unnest conflict when concurrent DDL drops that LINK or TYPE.
 func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
@@ -727,9 +727,9 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 			"CREATE TYPE unnest_id AS INT64",
 			"CREATE TABLE shared_base (id INT64, label STRING, PRIMARY KEY (id)) SHARED",
 			"CREATE TABLE private_cfg (id INT64, secret STRING, PRIMARY KEY (id))",
-			"CREATE TABLE shared_mid (id INT64, base_id INT64, cfg_id INT64, PRIMARY KEY (id), LINK base (base_id) TO shared_base, LINK cfg (cfg_id) TO private_cfg) SHARED",
+			"CREATE TABLE shared_mid (id INT64, base_id INT64, cfg_id INT64, PRIMARY KEY (id), LINK base (base_id) TO shared_base ENFORCED, INDEX (base_id)) SHARED",
 			"CREATE TABLE parents (id INT64, name STRING, PRIMARY KEY (id))",
-			"CREATE TABLE kids (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents)",
+			"CREATE TABLE kids (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents ENFORCED, INDEX (parent_id))",
 			"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
 		)...)
 		cl.batch(t, linkSteps(
@@ -740,20 +740,18 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 			"INSERT INTO kids (id, parent_id) VALUES (1, 1)",
 		)...)
 
-		// SHARED -> SHARED allowed in tenanted Query; SHARED -> non-SHARED rejected in tenanted Query, allowed without tenant.
+		// SHARED -> SHARED allowed in tenanted Query; SHARED -> a table
+		// without TENANT KEY and SHARED is no LINK, ENFORCED or not.
 		cl.checkQueryIn(t, "t1", "SELECT m.base.label, m.base.(id, label) FROM shared_mid AS m",
 			cols("label", "STRING", "base", "Struct(id INT64, label STRING)"),
 			[]*osmiav1.Row{values(stringValue("ok"), structValue(int64Value(1), stringValue("ok")))}, false)
-		cl.checkQueryIn(t, "", "SELECT m.cfg.secret FROM shared_mid AS m",
-			cols("secret", "STRING"), []*osmiav1.Row{values(stringValue("hidden"))}, false)
 		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 		for _, bad := range []string{
-			"SELECT m.cfg.secret FROM shared_mid AS m",
-			"SELECT m.cfg.id FROM shared_mid AS m",
-			"SELECT m.cfg.(id, secret) FROM shared_mid AS m",
+			"ALTER TABLE shared_mid ADD LINK cfg (cfg_id) TO private_cfg",
+			"CREATE TABLE shared_bad (id INT64, cfg_id INT64, PRIMARY KEY (id), LINK cfg (cfg_id) TO private_cfg) SHARED",
+			"CREATE TABLE shared_bad (id INT64, cfg_id INT64, PRIMARY KEY (id), INDEX (cfg_id), LINK cfg (cfg_id) TO private_cfg ENFORCED) SHARED",
 		} {
-			got, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("t1"), Sql: bad})
-			checkFailure(t, "tenanted SHARED->non-SHARED "+bad, got, invalid)
+			cl.execDDLFails(t, invalid, sqlStep(bad))
 		}
 
 		// In-flight DROP LINK conflicts with an interactive tx that traversed the LINK (even via PK shortcut) and wrote.

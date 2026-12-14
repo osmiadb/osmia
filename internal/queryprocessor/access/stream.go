@@ -141,30 +141,8 @@ type Event struct {
 // the order of the bytes of their names.
 func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, error) {
 	cols := s.Events.Columns
-	if len(e.Values) != len(cols) {
-		return logentry.StreamEvent{}, fmt.Errorf("an event of the %s %s has %d values, and its definition has %d columns", strings.ToLower(s.ObjectType()), s.Name, len(e.Values), len(cols))
-	}
-	for j, c := range cols {
-		v := e.Values[j]
-		if v.IsNull() {
-			if !allowsNull(c) {
-				//msgcheck:allow the message and the metadata hold the kind and the name of an object and the name of a column, which the rule allows
-				return logentry.StreamEvent{}, dberr.New(reasons.NotNullViolation, fmt.Sprintf("the column %s of the %s %s does not allow NULL", c.Name, strings.ToLower(s.ObjectType()), s.Name),
-					//msgcheck:allow the type and the name of an object are allowed in an error
-					dberr.Field(reasons.MetadataObjectType, s.ObjectType()), dberr.Field(reasons.MetadataObjectName, s.Name),
-					//msgcheck:allow the name of a column is allowed in an error
-					dberr.Field(reasons.MetadataColumn, c.Name))
-			}
-			continue
-		}
-		if err := c.Type.Check(v); err != nil {
-			var de *dberr.Error
-			if !errors.As(err, &de) {
-				return logentry.StreamEvent{}, fmt.Errorf("an event of the %s %d: the column %q: %w", strings.ToLower(s.ObjectType()), s.ID, c.Name, err)
-			}
-			//msgcheck:allow the text holds the names of a column and an object, which the rule allows
-			return logentry.StreamEvent{}, de.Within(fmt.Sprintf("the value of the column %s of the %s %s", c.Name, strings.ToLower(s.ObjectType()), s.Name))
-		}
+	if err := checkEventColumns(s, e.Values); err != nil {
+		return logentry.StreamEvent{}, err
 	}
 	out := logentry.StreamEvent{EventID: id}
 	if s.Events.HasTenant() {
@@ -194,6 +172,41 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 	}
 	out.Headers, out.Payload = headers, payload
 	return out, nil
+}
+
+// checkEventColumns checks values, the values of the columns of an event of
+// s in the order of s.Events.Columns, against their columns. It fails with
+// NOT_NULL_VIOLATION when a column that does not allow NULL has NULL, and
+// with INVALID_VALUE or VALUE_OUT_OF_RANGE when a value breaks the rule of
+// its type.
+func checkEventColumns(s catalog.StreamRef, values []types.Value) error {
+	cols := s.Events.Columns
+	if len(values) != len(cols) {
+		return fmt.Errorf("an event of the %s %s has %d values, and its definition has %d columns", strings.ToLower(s.ObjectType()), s.Name, len(values), len(cols))
+	}
+	for j, c := range cols {
+		v := values[j]
+		if v.IsNull() {
+			if !allowsNull(c) {
+				//msgcheck:allow the message and the metadata hold the kind and the name of an object and the name of a column, which the rule allows
+				return dberr.New(reasons.NotNullViolation, fmt.Sprintf("the column %s of the %s %s does not allow NULL", c.Name, strings.ToLower(s.ObjectType()), s.Name),
+					//msgcheck:allow the type and the name of an object are allowed in an error
+					dberr.Field(reasons.MetadataObjectType, s.ObjectType()), dberr.Field(reasons.MetadataObjectName, s.Name),
+					//msgcheck:allow the name of a column is allowed in an error
+					dberr.Field(reasons.MetadataColumn, c.Name))
+			}
+			continue
+		}
+		if err := c.Type.Check(v); err != nil {
+			var de *dberr.Error
+			if !errors.As(err, &de) {
+				return fmt.Errorf("an event of the %s %d: the column %q: %w", strings.ToLower(s.ObjectType()), s.ID, c.Name, err)
+			}
+			//msgcheck:allow the text holds the names of a column and an object, which the rule allows
+			return de.Within(fmt.Sprintf("the value of the column %s of the %s %s", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+		}
+	}
+	return nil
 }
 
 // checkEventSize fails with SIZE_LIMIT_EXCEEDED when size, the bytes of the

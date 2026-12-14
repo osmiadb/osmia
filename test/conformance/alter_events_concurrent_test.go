@@ -260,3 +260,87 @@ func TestAChangeOfTheEventsRunsABatchAgain(t *testing.T) {
 		},
 	})
 }
+
+// An interactive transaction whose begin is before ADD COLUMN of a Stream
+// or a Queue commits as an EMIT after the change. An event that left out a
+// column that the change added without NULL and then without a DEFAULT
+// fails the commit with NOT_NULL_VIOLATION, which names the column, and
+// the transaction emits nothing. An event that left out a column with
+// DEFAULT now() gets the transaction time, which now() of the transaction
+// gives too. A batch gives the same.
+func TestAnAddedColumnFollowsItsDefinitionAtTheCommit(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s, control := startControlledIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			for _, kind := range eventKinds {
+				eventsSetUp(t, cl, kind)
+				got, _ := heldTx(t, cl, control, sqlBatch("EMIT INTO ev (k, v) VALUES (1, 'a')"+later), func() {
+					cl.execDDL(t, alterEvents(kind, "ADD COLUMN c4 INT64 DEFAULT 7", "ALTER COLUMN c4 DROP DEFAULT")...)
+				})
+				want := violation("NOT_NULL_VIOLATION")
+				want.metadata = map[string]string{"objectType": kind, "objectName": "public.ev", "column": "c4"}
+				checkFailure(t, "an EMIT into the "+kind+" across ADD COLUMN and DROP DEFAULT", got, want)
+				cl.checkBoth(t, "SELECT k FROM scheduled_events(ev)", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}}, nil, false)
+				eventsTearDown(t, cl, kind)
+
+				eventsSetUp(t, cl, kind)
+				got, _ = heldTx(t, cl, control, sqlBatch("EMIT INTO ev (k, v, at) VALUES (2, 'b', now())"+later), func() {
+					cl.execDDL(t, alterEvents(kind, "ADD COLUMN c5 TIMESTAMP DEFAULT now()")...)
+				})
+				if got.code != 0 {
+					t.Errorf("an EMIT into the %s across ADD COLUMN with DEFAULT now() = %v, want it to commit", kind, got)
+				}
+				cl.checkBoth(t, "SELECT k FROM scheduled_events(ev) WHERE c5 = at", nil, []*osmiav1.Column{{Name: "k", Type: "INT64"}},
+					[]*osmiav1.Row{values(int64Value(2))}, false)
+				eventsTearDown(t, cl, kind)
+			}
+		},
+	})
+}
+
+// An interactive transaction whose begin is before DROP STREAM or DROP
+// QUEUE commits in the order of the commits. One that emitted into the
+// object fails with OBJECT_NOT_FOUND, which names the object. One that read
+// its events and wrote another table fails with TX_CONFLICT, and writes
+// nothing. One that only read its events commits.
+func TestADropOfTheEventsDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		for _, kind := range eventKinds {
+			for _, tc := range []struct {
+				name  string
+				steps []string
+				want  failure
+			}{
+				{"emitted", []string{"EMIT INTO ev (k, v) VALUES (1, 'a')" + later}, notFoundOf(kind, "public.ev")},
+				{"read the events and wrote another table", []string{"SELECT * FROM scheduled_events(ev)", "INSERT INTO evp (code, name) VALUES ('q', 'q')"},
+					failure{code: connect.CodeAborted, reason: "TX_CONFLICT"}},
+				{"only read the events", []string{"SELECT * FROM scheduled_events(ev)", "SELECT k FROM dead_letters($dlq)"}, failure{}},
+			} {
+				dlq := eventsSetUp(t, cl, kind)
+				tx := cl.begin(t, &osmiav1.BeginTx{})
+				for _, sql := range tc.steps {
+					tx.run(t, sqlStep(strings.ReplaceAll(sql, "$dlq", dlq)))
+				}
+				cl.execDDL(t, sqlStep("DROP "+kind+" ev CASCADE"))
+				got := tx.commit(t)
+				if tc.want.reason == "TX_CONFLICT" {
+					if got.code != tc.want.code || got.reason != tc.want.reason {
+						t.Errorf("the commit of a transaction that %s across DROP %s = %v, want ABORTED with TX_CONFLICT", tc.name, kind, got)
+					}
+				} else {
+					checkFailure(t, "the commit of a transaction that "+tc.name+" across DROP "+kind, got, tc.want)
+				}
+				cl.checkBoth(t, "SELECT code FROM evp", nil, []*osmiav1.Column{{Name: "code", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("p"))}, false)
+				cl.execDDL(t, sqlStep("DROP TABLE evp"))
+			}
+		}
+	}))
+}

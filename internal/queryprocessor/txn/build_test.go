@@ -362,3 +362,20 @@ func TestDeleteRangesFailsWhenItBuildsNoRange(t *testing.T) {
 		}
 	}
 }
+
+// The message of DefinitionChanged names the kind of the object whose
+// definition changed.
+func TestDefinitionChangedNamesTheKindOfTheObject(t *testing.T) {
+	for objectType, kind := range map[string]string{
+		catalog.ObjectTable:       "table",
+		catalog.ObjectStream:      "stream",
+		catalog.ObjectQueue:       "queue",
+		catalog.ObjectNominalType: "type",
+		catalog.ObjectLink:        "link",
+	} {
+		err := DefinitionChanged{Read: Conflicted{Named: true, Name: catalog.ReadName{Definition: true, ObjectType: objectType, Schema: "public", Object: "ev"}}}
+		if want := "the definition of the " + kind + " public.ev changed"; !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("DefinitionChanged of a %s = %q, want it to start with %q", objectType, err.Error(), want)
+		}
+	}
+}

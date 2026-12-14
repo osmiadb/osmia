@@ -119,3 +119,44 @@ func TestBuilderRefusesAnEventThatANewRuleOrTheLimitWouldCheck(t *testing.T) {
 		t.Errorf("Event over the limit of an event = %v, want SIZE_LIMIT_EXCEEDED", err)
 	}
 }
+
+// The values of an event built again follow NOT NULL and the rules of their
+// types, as the values of an EMIT do. An added column that does not allow
+// NULL and whose DEFAULT the definition of the commit dropped fails with
+// NOT_NULL_VIOLATION, which names the column and the object, and a DEFAULT
+// whose value does not fit the type of its column fails with the reason of
+// the type.
+func TestBuilderChecksTheValuesOfAnEventBuiltAgain(t *testing.T) {
+	cases := []struct {
+		name   string
+		typ    types.Type
+		value  types.Value
+		reason reasons.Error
+	}{
+		{"NULL in a column without NULL", types.Of(types.Int64), types.Null(), reasons.NotNullViolation},
+		{"a DECIMAL that does not fit its column", decimalOf(3, 0), decOf(t, "12345"), reasons.ValueOutOfRange},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			old, def := rebuiltEvents(t, c.typ, types.Null())
+			def.Columns[len(def.Columns)-1].Default = nil
+			payload, err := EncodeEventColumns(old.Columns, []types.Value{types.Int64Value(3), types.Null(), types.Null()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return c.value, nil }}
+			_, err = b.Event(old, catalog.StreamRef{Kind: catalog.KindQueue, ID: 7, Events: def, Name: "public.ev"}, logentry.StreamEvent{Payload: payload})
+			e, ok := errors.AsType[*dberr.Error](err)
+			if !ok || e.Reason() != c.reason {
+				t.Fatalf("Event = %v, want %s", err, c.reason.Reason())
+			}
+			if c.reason != reasons.NotNullViolation {
+				return
+			}
+			md := errMetadata(t, e)
+			if md[reasons.MetadataObjectType.Name()] != catalog.ObjectQueue || md[reasons.MetadataObjectName.Name()] != "public.ev" || md[reasons.MetadataColumn.Name()] != "x" {
+				t.Errorf("the metadata of NOT_NULL_VIOLATION = %v, want the column x of the QUEUE public.ev", md)
+			}
+		})
+	}
+}

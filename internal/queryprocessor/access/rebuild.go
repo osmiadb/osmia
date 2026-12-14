@@ -177,8 +177,11 @@ func (b Builder) defaults(def, old *catalog.Table, values []types.Value) error {
 // old, the definition that built them, does not have takes the DEFAULT of
 // Default, as a row that the transaction inserted does. It fails with
 // txn.ErrNewRule when s.Events has a CHECK constraint that old does not
-// have: the commit evaluates no condition. It fails with
-// SIZE_LIMIT_EXCEEDED when the event grows over the limit of an event.
+// have: the commit evaluates no condition. The values then follow NOT NULL
+// and the rules of their types, as the values of an EMIT do, and so a
+// column that does not allow NULL and has no DEFAULT fails with
+// NOT_NULL_VIOLATION. It fails with SIZE_LIMIT_EXCEEDED when the event
+// grows over the limit of an event.
 func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
 	def := s.Events
 	for _, c := range def.Checks {
@@ -204,6 +207,9 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 			return logentry.StreamEvent{}, err
 		}
 		values[pos] = v
+	}
+	if err := checkEventColumns(s, values); err != nil {
+		return logentry.StreamEvent{}, err
 	}
 	payload, err := EncodeEventColumns(def.Columns, values)
 	if err != nil {

@@ -58,3 +58,38 @@ func TestATransactionAcrossAnAlterOfTheEventsCommitsInTheOrderOfTheCommits(t *te
 		t.Errorf("the events after the transactions that failed = %v, want none", got.Rows)
 	}
 }
+
+// Across DROP STREAM or DROP QUEUE, an interactive transaction that emitted
+// fails with OBJECT_NOT_FOUND, one that read the events and wrote another
+// table fails with TX_CONFLICT and writes nothing, and one that only read
+// commits.
+func TestATransactionAcrossADropOfTheEvents(t *testing.T) {
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	for _, kind := range []string{"STREAM", "QUEUE"} {
+		create := "CREATE " + kind + " ev (k INT64)"
+		batch(t, p, step(create), step("CREATE TABLE evp (code STRING, PRIMARY KEY (code))"))
+		dropped := func(what string, steps []string, want reasons.Error) {
+			t.Helper()
+			err := p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+				for _, sql := range steps {
+					if _, err := it.Execute(step(sql)); err != nil {
+						return Rollback, err
+					}
+				}
+				batch(t, p, step("DROP "+kind+" ev"))
+				return Commit, nil
+			})
+			if got := errorReason(err); got != want {
+				t.Errorf("a transaction of the %s that %s = %v, want %s", kind, what, err, want.Reason())
+			}
+			batch(t, p, step(create))
+		}
+		dropped("emitted", []string{"EMIT INTO ev (k) VALUES (3)" + eventsLater}, reasons.ObjectNotFound)
+		dropped("read the events and wrote another table", []string{"SELECT * FROM scheduled_events(ev)", "INSERT INTO evp (code) VALUES ('a')"}, reasons.TxConflict)
+		if got := query(t, p, "SELECT code FROM evp"); len(got.Rows) != 0 {
+			t.Errorf("the rows of evp after TX_CONFLICT = %v, want none", got.Rows)
+		}
+		dropped("only read the events", []string{"SELECT * FROM scheduled_events(ev)"}, reasons.Error{})
+		batch(t, p, step("DROP "+kind+" ev"), step("DROP TABLE evp"))
+	}
+}

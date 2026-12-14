@@ -127,22 +127,28 @@ type Builder interface {
 var ErrNewRule = errors.New("the definition of the table at the commit has a rule on the writes of the transaction that the definition at its snapshot does not have, and the commit checks it only with reads")
 
 // DefinitionChanged is the failure of BuildAgain when a change of the
-// definition of a table after the snapshot conflicts with the transaction.
-// Read names the definition of the table, with the statement whose use of
-// the table the change breaks.
+// definition of an object after the snapshot conflicts with the
+// transaction: a table, a Stream, a Queue, a type, or a link. Read names the
+// definition of the object, with the statement whose use of the object the
+// change breaks.
 type DefinitionChanged struct {
 	Read Conflicted
 }
 
 func (e DefinitionChanged) Error() string {
 	n := e.Read.Name
+	kind := "table"
 	switch n.ObjectType {
 	case catalog.ObjectNominalType:
-		return fmt.Sprintf("the definition of the type %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+		kind = "type"
 	case catalog.ObjectLink:
-		return fmt.Sprintf("the definition of the link %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+		kind = "link"
+	case catalog.ObjectStream:
+		kind = "stream"
+	case catalog.ObjectQueue:
+		kind = "queue"
 	}
-	return fmt.Sprintf("the definition of the table %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+	return fmt.Sprintf("the definition of the %s %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", kind, n.Schema, n.Object)
 }
 
 // ColumnUse is the use of the columns of one table by a statement, by

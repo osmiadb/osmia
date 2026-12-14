@@ -21,8 +21,10 @@ import (
 // columns are none, or a prefix of the primary key, the check reads a range of
 // rows (LinkCoveredByKey). Otherwise each of those columns that is not the
 // sole column of a single-column primary key needs an explicit INDEX
-// (LinkIndexColumns), and the check intersects their bitmaps. A link adds no
-// index: every index is an explicit INDEX (<column>).
+// (LinkIndexColumns), and the check intersects their bitmaps. A read that
+// finds the rows that point to target rows, for a condition or an order
+// across the link, reads them in the same way. A link adds no index: every
+// index is an explicit INDEX (<column>).
 //
 // The target table lists each link that points to it in IncomingTableLinks so
 // that DELETE, TRUNCATE TABLE, DROP TABLE, and SET DATA TYPE of its primary key
@@ -97,13 +99,6 @@ func (t *Table) HasLink(name string) bool {
 	return ok
 }
 
-// LinkMatchesPKPrefix reports whether l's constituent columns match a prefix
-// of t's primary key in exact order.
-func (t *Table) LinkMatchesPKPrefix(l Link) bool {
-	return len(l.Columns) > 0 && len(l.Columns) <= len(t.PrimaryKey.Columns) &&
-		slices.Equal(t.PrimaryKey.Columns[:len(l.Columns)], l.Columns)
-}
-
 // WithoutTenant returns cols without the tenant column of t, in their order.
 func (t *Table) WithoutTenant(cols []ColumnID) []ColumnID {
 	if !t.HasTenant() || !slices.Contains(cols, t.TenantColumn) {
@@ -120,6 +115,29 @@ func (t *Table) LinkCoveredByKey(l Link) bool {
 	cols := t.WithoutTenant(l.Columns)
 	pk := t.WithoutTenant(t.PrimaryKey.Columns)
 	return len(cols) <= len(pk) && slices.Equal(pk[:len(cols)], cols)
+}
+
+// LinkKeyPrefix returns the columns of the shortest prefix of the primary key
+// of t that holds each constituent column of l other than the tenant column of
+// t, in the order of the primary key. Each item is the position of that
+// column in the columns of l, or -1 for the tenant column of t, which has
+// the tenant of the rows. The rows of a tenant of t that point to one target
+// row by l are the rows with these values when LinkCoveredByKey holds.
+func (t *Table) LinkKeyPrefix(l Link) []int {
+	n := 0
+	for i, col := range t.PrimaryKey.Columns {
+		if (!t.HasTenant() || col != t.TenantColumn) && slices.Contains(l.Columns, col) {
+			n = i + 1
+		}
+	}
+	out := make([]int, n)
+	for i, col := range t.PrimaryKey.Columns[:n] {
+		out[i] = -1
+		if !t.HasTenant() || col != t.TenantColumn {
+			out[i] = slices.Index(l.Columns, col)
+		}
+	}
+	return out
 }
 
 // LinkIndexColumns returns the constituent columns of l that need an INDEX

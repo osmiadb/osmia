@@ -412,23 +412,18 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 
 // linkPrefixSpan returns the span of the rows of the child table def of in, in
 // the tenant kt, that point to the row r removed when in.Link is covered by
-// the primary key of def: the shortest prefix of the primary key that holds
-// each constituent column other than the tenant column, with the value of
-// the tenant column of r where that prefix has the tenant column.
+// the primary key of def: the prefix of the primary key of LinkKeyPrefix,
+// with the value of the tenant column of r where that prefix has the tenant
+// column.
 func linkPrefixSpan(def *catalog.Table, kt keyspace.Tenant, r removedKey, in *catalog.TableIncoming) (keyspace.Span, error) {
-	n := 0
-	for i, col := range def.PrimaryKey.Columns {
-		if col != def.TenantColumn && slices.Contains(in.Link.Columns, col) {
-			n = i + 1
-		}
-	}
-	kvs := make([]keyspace.Value, n)
-	for i, col := range def.PrimaryKey.Columns[:n] {
+	prefix := def.LinkKeyPrefix(in.Link)
+	kvs := make([]keyspace.Value, len(prefix))
+	for i, li := range prefix {
 		v := r.tenant
-		if col != def.TenantColumn {
-			v = r.values[slices.Index(in.Link.Columns, col)]
+		if li >= 0 {
+			v = r.values[li]
 		}
-		pos, _ := def.ColumnIndex(col)
+		pos, _ := def.ColumnIndex(def.PrimaryKey.Columns[i])
 		kv, err := keyValue(def.Columns[pos].Type, v)
 		if err != nil {
 			return keyspace.Span{}, fmt.Errorf("the value of the link %q of the table %d: %w", in.Link.Name, def.ID, err)

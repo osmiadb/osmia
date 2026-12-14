@@ -126,12 +126,15 @@ type HopReadGroup struct {
 }
 
 // PlannedLinkCol describes one constituent column of a LINK on a table.
+// IsTenantKey marks the tenant column of the table, whose value in the rows
+// of a tenant is that tenant, so the plan reads no key for it.
 type PlannedLinkCol struct {
-	ColPos   int
-	Key      catalog.Key
-	IsSolePK bool
-	Nullable bool
-	Source   *ScanRead
+	ColPos      int
+	Key         catalog.Key
+	IsSolePK    bool
+	IsTenantKey bool
+	Nullable    bool
+	Source      *ScanRead
 }
 
 // PlannedLinkHop describes one LINK hop from Origin to Target in a cross-link
@@ -456,8 +459,10 @@ func (s *Scan) topRead() int {
 		top = b.OrderBy[0].Source
 	case b.CrossLinkOrder != nil && b.CrossLinkOrder.Hop.PKSource != nil:
 		top = b.CrossLinkOrder.Hop.PKSource
-	case b.CrossLinkOrder != nil && len(b.CrossLinkOrder.Hop.Cols) > 0:
-		top = b.CrossLinkOrder.Hop.Cols[0].Source
+	case b.CrossLinkOrder != nil:
+		if i := slices.IndexFunc(b.CrossLinkOrder.Hop.Cols, func(c PlannedLinkCol) bool { return c.Source != nil }); i >= 0 {
+			top = b.CrossLinkOrder.Hop.Cols[i].Source
+		}
 	}
 	if top == nil || top == b.PKSource {
 		return 0
@@ -877,9 +882,12 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		if prevHop == nil {
 			// Origin is the base table t.
 			if hop.PKPrefix {
-				hop.PKSource = getBasePK(len(hop.Link.Columns))
+				hop.PKSource = getBasePK(len(hop.Origin.Def.LinkKeyPrefix(*hop.Link)))
 			} else {
 				for i := range hop.Cols {
+					if hop.Cols[i].IsTenantKey {
+						continue
+					}
 					if hop.Cols[i].IsSolePK {
 						src := getBasePK(1)
 						hop.Cols[i].Source = src
@@ -895,6 +903,9 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 				hop.PKSource = prevHop.pk
 			} else {
 				for i := range hop.Cols {
+					if hop.Cols[i].IsTenantKey {
+						continue
+					}
 					if hop.Cols[i].IsSolePK {
 						hop.Cols[i].Source = prevHop.pk
 						hop.PKSource = prevHop.pk
@@ -1146,16 +1157,20 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		Origin:   origin,
 		Target:   hop.Target,
 		Path:     hop.Path,
-		PKPrefix: origin.Def.LinkMatchesPKPrefix(*hop.Link),
+		PKPrefix: origin.Def.LinkCoveredByKey(*hop.Link),
 		Nullable: hop.Nullable,
+	}
+	isTenant := func(col catalog.Column) bool {
+		return origin.Def.HasTenant() && col.ID == origin.Def.TenantColumn
 	}
 	if out.PKPrefix {
 		out.Cols = make([]PlannedLinkCol, len(hop.ColPos))
 		for i, pos := range hop.ColPos {
 			out.Cols[i] = PlannedLinkCol{
-				ColPos:   pos,
-				Key:      catalog.Key{Kind: catalog.PrimaryKeyKind},
-				Nullable: origin.Def.Columns[pos].Type.Nullable(),
+				ColPos:      pos,
+				Key:         catalog.Key{Kind: catalog.PrimaryKeyKind},
+				IsTenantKey: isTenant(origin.Def.Columns[pos]),
+				Nullable:    origin.Def.Columns[pos].Type.Nullable(),
 			}
 		}
 		return out, true
@@ -1170,6 +1185,10 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 	out.Cols = make([]PlannedLinkCol, len(hop.ColPos))
 	for i, pos := range hop.ColPos {
 		col := origin.Def.Columns[pos]
+		if isTenant(col) {
+			out.Cols[i] = PlannedLinkCol{ColPos: pos, IsTenantKey: true, Nullable: col.Type.Nullable()}
+			continue
+		}
 		if col.ID == solePK {
 			out.Cols[i] = PlannedLinkCol{
 				ColPos:   pos,

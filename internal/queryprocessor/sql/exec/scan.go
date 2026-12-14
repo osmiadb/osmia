@@ -491,11 +491,12 @@ func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []access.BitmapLinkHop 
 		cols := make([]access.LinkColumnAccess, len(h.Cols))
 		for j, c := range h.Cols {
 			cols[j] = access.LinkColumnAccess{
-				ColPos:   c.ColPos,
-				IndexID:  c.Key.ID,
-				Source:   c.Source,
-				IsSolePK: c.IsSolePK,
-				Nullable: c.Nullable,
+				ColPos:      c.ColPos,
+				IndexID:     c.Key.ID,
+				Source:      c.Source,
+				IsSolePK:    c.IsSolePK,
+				IsTenantKey: c.IsTenantKey,
+				Nullable:    c.Nullable,
 			}
 		}
 		out[i] = access.BitmapLinkHop{

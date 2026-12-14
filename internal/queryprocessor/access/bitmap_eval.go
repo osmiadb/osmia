@@ -57,14 +57,17 @@ const (
 )
 
 // LinkColumnAccess describes one constituent column of a LINK on a table:
-// either a single-column bitmap index (IndexID > 0) or the sole column of a
-// 1-column PRIMARY KEY (IsSolePK == true).
+// either a single-column bitmap index (IndexID > 0), the sole column of a
+// 1-column PRIMARY KEY (IsSolePK == true), or the tenant column of the table
+// (IsTenantKey == true), whose value in every row of the tenant of the table
+// is that tenant.
 type LinkColumnAccess struct {
-	ColPos   int
-	IndexID  uint32
-	Source   catalog.ReadSource
-	IsSolePK bool
-	Nullable bool
+	ColPos      int
+	IndexID     uint32
+	Source      catalog.ReadSource
+	IsSolePK    bool
+	IsTenantKey bool
+	Nullable    bool
 }
 
 // BitmapLinkHop describes one LINK hop from Origin to Target for cross-link
@@ -1620,6 +1623,9 @@ func encodeLinkTupleKey(encVals [][]byte) string {
 func encodeValuesAsBitmapScalars(hop BitmapLinkHop, vals []types.Value) ([][]byte, bool, error) {
 	enc := make([][]byte, len(hop.Cols))
 	for i, col := range hop.Cols {
+		if col.IsTenantKey {
+			continue
+		}
 		colType := hop.Origin.Def.Columns[col.ColPos].Type
 		v := vals[i]
 		if v.IsNull() || !keyHolds(colType, v) {
@@ -1638,6 +1644,63 @@ func encodeValuesAsBitmapScalars(hop BitmapLinkHop, vals []types.Value) ([][]byt
 	return enc, true, nil
 }
 
+// tenantValue returns the value of the tenant column of t in the rows of its
+// tenant t.Tenant, or NULL when t has no tenant column.
+func (t Table) tenantValue() (types.Value, error) {
+	if !t.Def.HasTenant() {
+		return types.Null(), nil
+	}
+	pos, found := t.Def.ColumnIndex(t.Def.TenantColumn)
+	if !found {
+		return types.Value{}, fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.Def.ID, t.Def.TenantColumn)
+	}
+	c := t.Def.Columns[pos]
+	v, ok := t.Tenant.Value(c.Type.ValueType().Kind())
+	if !ok {
+		return types.Value{}, fmt.Errorf("the tenant of a read of the table %d is no value of the tenant column %q of the type %s", t.Def.ID, c.Name, c.Type)
+	}
+	return v, nil
+}
+
+// linkTenantHolds reports whether a row of the tenant of hop.Origin can point
+// to the target row whose primary key has the values vals: the value of each
+// constituent column that is the tenant column of hop.Origin is tenantVal,
+// from tenantValue.
+func linkTenantHolds(hop BitmapLinkHop, tenantVal types.Value, vals []types.Value) bool {
+	for i, col := range hop.Cols {
+		if col.IsTenantKey && (vals[i].IsNull() || !types.Equal(vals[i], tenantVal)) {
+			return false
+		}
+	}
+	return true
+}
+
+// linkKeySpan returns the range of the keys of the rows of hop.Origin, a hop
+// with PKPrefix, that point to the target row whose primary key has the
+// values vals, and false when no row of the tenant of hop.Origin can point
+// to that row. tenantVal is from tenantValue.
+func linkKeySpan(hop BitmapLinkHop, tenantVal types.Value, vals []types.Value) (keyspace.Span, bool, error) {
+	def := hop.Origin.Def
+	for i, col := range hop.Cols {
+		if vals[i].IsNull() || !keyHolds(def.Columns[col.ColPos].Type, vals[i]) {
+			return keyspace.Span{}, false, nil
+		}
+	}
+	if !linkTenantHolds(hop, tenantVal, vals) {
+		return keyspace.Span{}, false, nil
+	}
+	prefix := def.LinkKeyPrefix(hop.Link)
+	pk := make([]types.Value, len(prefix))
+	for i, li := range prefix {
+		pk[i] = tenantVal
+		if li >= 0 {
+			pk[i] = vals[li]
+		}
+	}
+	sp, err := hop.Origin.keySpan(pk)
+	return sp, err == nil, err
+}
+
 // pullBackHop maps a slice of non-NULL target PK tuples back across hop into a
 // row_id bitmap on hop.Origin (which must have HasBitmapIndexes(hop.Origin.Def)).
 // When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
@@ -1654,27 +1717,32 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 		out.release()
 		return nil, err
 	}
+	tenantVal, err := origin.tenantValue()
+	if err != nil {
+		out.release()
+		return nil, err
+	}
+	if slices.ContainsFunc(hop.Cols, func(c LinkColumnAccess) bool { return c.IsTenantKey }) {
+		targetPKs = slices.DeleteFunc(slices.Clone(targetPKs), func(vals []types.Value) bool {
+			return !linkTenantHolds(hop, tenantVal, vals)
+		})
+		if len(targetPKs) == 0 {
+			return out, nil
+		}
+	}
 	tableID := uint64(origin.Def.ID)
 
 	if hop.PKPrefix {
 		spans := make([]keyspace.Span, 0, len(targetPKs))
 		for _, pkVals := range targetPKs {
-			fits := true
-			for i, col := range hop.Cols {
-				if pkVals[i].IsNull() || !keyHolds(origin.Def.Columns[col.ColPos].Type, pkVals[i]) {
-					fits = false
-					break
-				}
-			}
-			if !fits {
-				continue
-			}
-			sp, err := origin.keySpan(pkVals)
+			sp, ok, err := linkKeySpan(hop, tenantVal, pkVals)
 			if err != nil {
 				out.release()
 				return nil, err
 			}
-			spans = append(spans, sp)
+			if ok {
+				spans = append(spans, sp)
+			}
 		}
 		slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
@@ -1810,7 +1878,12 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 	var acc *trackedBitmap
 	defer func() { acc.release() }()
 
+	indexed := 0
 	for j, col := range hop.Cols {
+		if col.IsTenantKey {
+			continue
+		}
+		indexed++
 		colType := origin.Def.Columns[col.ColPos].Type
 		valKind, ok := keyKinds[colType.ValueType().Kind()]
 		if !ok {
@@ -1865,7 +1938,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 				return nil, err
 			}
 		}
-		if j == 0 {
+		if acc == nil {
 			acc = cur
 		} else {
 			acc.bm.And(cur.bm)
@@ -1880,9 +1953,10 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 		}
 	}
 
-	// Verify exact composite tuple equality when len(Cols) > 1 and len(targetPKs) > 1
-	// so cross-product false positives across separate single-column bitmaps are eliminated.
-	if len(hop.Cols) > 1 && len(targetPKs) > 1 {
+	// Verify exact composite tuple equality when more than one column has an
+	// index and len(targetPKs) > 1 so cross-product false positives across
+	// separate single-column bitmaps are eliminated.
+	if indexed > 1 && len(targetPKs) > 1 {
 		targetSet := make(map[string]struct{}, len(targetPKs))
 		for _, pkVals := range targetPKs {
 			enc, ok, err := encodeValuesAsBitmapScalars(hop, pkVals)
@@ -1906,6 +1980,9 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 		var verifyErr error
 		acc.bm.ForEach(func(rowID uint64) bool {
 			for j, col := range hop.Cols {
+				if col.IsTenantKey {
+					continue
+				}
 				revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.IndexID), kt, rowID)
 				if err != nil {
 					verifyErr = err
@@ -2021,6 +2098,7 @@ type lazyLinkProbe struct {
 	not          bool
 	scope        *account.Statement
 	originKT     keyspace.Tenant
+	tenantVal    types.Value
 	targetKTs    []keyspace.Tenant
 	colSpecs     []bitmapIndexSpec
 	midMemo      []map[string][]types.Value
@@ -2124,6 +2202,10 @@ func newLazyLinkProbe(scope *account.Statement, hops []BitmapLinkHop, targetBM *
 	if err != nil {
 		return nil, err
 	}
+	tenantVal, err := origin.tenantValue()
+	if err != nil {
+		return nil, err
+	}
 	targetKTs := make([]keyspace.Tenant, len(hops))
 	for i, h := range hops {
 		kt, err := keyTenant(h.Target.Def, h.Target.Tenant)
@@ -2156,6 +2238,7 @@ func newLazyLinkProbe(scope *account.Statement, hops []BitmapLinkHop, targetBM *
 		not:       not,
 		scope:     scope,
 		originKT:  originKT,
+		tenantVal: tenantVal,
 		targetKTs: targetKTs,
 		colSpecs:  colSpecs,
 		midMemo:   midMemo,
@@ -2216,6 +2299,10 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 	}
 
 	for i, col := range hop0.Cols {
+		if col.IsTenantKey {
+			vals[i] = p.tenantVal
+			continue
+		}
 		if i == 0 && knownFirstVal != nil {
 			vals[0] = *knownFirstVal
 			if vals[0].IsNull() {

@@ -1434,7 +1434,7 @@ func streamLazyLinkOrigin(
 	hop0 := p0.hops[0]
 	tableID := uint64(t.Def.ID)
 
-	if hop0.PKPrefix || (len(hop0.Cols) > 0 && hop0.Cols[0].IsSolePK) {
+	if hop0.PKPrefix || (len(hop0.Cols) > 0 && (hop0.Cols[0].IsSolePK || hop0.Cols[0].IsTenantKey)) {
 		fullSpan, err := keyspace.TableRowSpan(tableID, kt.Scope())
 		if err != nil {
 			return err
@@ -2086,23 +2086,19 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 				return err
 			}
 		}
+		tenantVal, err := t.tenantValue()
+		if err != nil {
+			return err
+		}
 		spans := make([]keyspace.Span, 0, len(pks))
 		for _, pkVals := range pks {
-			fits := true
-			for j, col := range driverHop0.Cols {
-				if pkVals[j].IsNull() || !keyHolds(t.Def.Columns[col.ColPos].Type, pkVals[j]) {
-					fits = false
-					break
-				}
-			}
-			if !fits {
-				continue
-			}
-			sp, err := t.keySpan(pkVals)
+			sp, ok, err := linkKeySpan(driverHop0, tenantVal, pkVals)
 			if err != nil {
 				return err
 			}
-			spans = append(spans, sp)
+			if ok {
+				spans = append(spans, sp)
+			}
 		}
 		slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 		spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })
@@ -2471,23 +2467,19 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 
 			if !originHasBitmaps {
 				// S has no bitmap indexes -> Hop.PKPrefix is true and !Hop.Nullable.
+				tenantVal, err := t.tenantValue()
+				if err != nil {
+					return nil, 0, 0, err
+				}
 				spans := make([]keyspace.Span, 0, len(targetPKs))
 				for _, pkVals := range targetPKs {
-					fits := true
-					for j, col := range opts.Hop.Cols {
-						if pkVals[j].IsNull() || !keyHolds(t.Def.Columns[col.ColPos].Type, pkVals[j]) {
-							fits = false
-							break
-						}
-					}
-					if !fits {
-						continue
-					}
-					sp, err := t.keySpan(pkVals)
+					sp, ok, err := linkKeySpan(opts.Hop, tenantVal, pkVals)
 					if err != nil {
 						return nil, 0, 0, err
 					}
-					spans = append(spans, sp)
+					if ok {
+						spans = append(spans, sp)
+					}
 				}
 				slices.SortFunc(spans, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
 				spans = slices.CompactFunc(spans, func(a, b keyspace.Span) bool { return bytes.Equal(a.Start, b.Start) })

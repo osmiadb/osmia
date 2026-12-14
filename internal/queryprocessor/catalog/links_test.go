@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
@@ -137,7 +138,9 @@ func TestRemoveIncomingTableLinkKeepsOtherLinks(t *testing.T) {
 }
 
 // The index rule of an ENFORCED link compares its columns and the primary key
-// of its table without the tenant column of the table.
+// of its table without the tenant column of the table. A covered link reads
+// the rows that point to one target row by a prefix of the primary key, with
+// the tenant in the place of the tenant column.
 func TestTheIndexesThatAnEnforcedLinkNeedsLeaveOutTheTenantColumn(t *testing.T) {
 	// Columns: 1 id, 2 ws (tenant column), 3 a, 4 b.
 	newTable := func(pk ...ColumnID) *Table {
@@ -151,17 +154,18 @@ func TestTheIndexesThatAnEnforcedLinkNeedsLeaveOutTheTenantColumn(t *testing.T) 
 		link    []ColumnID
 		covered bool
 		index   []ColumnID
+		prefix  []int
 	}{
-		{"the tenant column alone", []ColumnID{1}, []ColumnID{2}, true, nil},
-		{"a prefix after the tenant column", []ColumnID{2, 3, 4}, []ColumnID{3}, true, nil},
-		{"the tenant column and a prefix", []ColumnID{2, 3, 4}, []ColumnID{2, 3}, true, nil},
-		{"a prefix with the tenant column inside the key", []ColumnID{3, 2, 4}, []ColumnID{3, 4}, true, nil},
-		{"the whole key", []ColumnID{1}, []ColumnID{1}, true, nil},
-		{"a column out of the key", []ColumnID{1}, []ColumnID{3}, false, []ColumnID{3}},
-		{"the tenant column and a column out of the key", []ColumnID{1}, []ColumnID{2, 3}, false, []ColumnID{3}},
-		{"the sole key column and a column out of the key", []ColumnID{1}, []ColumnID{1, 3}, false, []ColumnID{3}},
-		{"a key column that is no prefix", []ColumnID{3, 4}, []ColumnID{4}, false, []ColumnID{4}},
-		{"two columns, one of a composite key", []ColumnID{3, 4}, []ColumnID{3, 1}, false, []ColumnID{3, 1}},
+		{"the tenant column alone", []ColumnID{1}, []ColumnID{2}, true, nil, nil},
+		{"a prefix after the tenant column", []ColumnID{2, 3, 4}, []ColumnID{3}, true, nil, []int{-1, 0}},
+		{"the tenant column and a prefix", []ColumnID{2, 3, 4}, []ColumnID{2, 3}, true, nil, []int{-1, 1}},
+		{"a prefix with the tenant column inside the key", []ColumnID{3, 2, 4}, []ColumnID{3, 4}, true, nil, []int{0, -1, 1}},
+		{"the whole key", []ColumnID{1}, []ColumnID{1}, true, nil, []int{0}},
+		{"a column out of the key", []ColumnID{1}, []ColumnID{3}, false, []ColumnID{3}, nil},
+		{"the tenant column and a column out of the key", []ColumnID{1}, []ColumnID{2, 3}, false, []ColumnID{3}, nil},
+		{"the sole key column and a column out of the key", []ColumnID{1}, []ColumnID{1, 3}, false, []ColumnID{3}, nil},
+		{"a key column that is no prefix", []ColumnID{3, 4}, []ColumnID{4}, false, []ColumnID{4}, nil},
+		{"two columns, one of a composite key", []ColumnID{3, 4}, []ColumnID{3, 1}, false, []ColumnID{3, 1}, nil},
 	} {
 		tbl := newTable(c.pk...)
 		l := Link{Columns: c.link, Enforced: true}
@@ -170,6 +174,9 @@ func TestTheIndexesThatAnEnforcedLinkNeedsLeaveOutTheTenantColumn(t *testing.T) 
 		}
 		if got := tbl.LinkIndexColumns(l); !reflect.DeepEqual(got, c.index) {
 			t.Errorf("%s: LinkIndexColumns = %v, want %v", c.name, got, c.index)
+		}
+		if got := tbl.LinkKeyPrefix(l); c.covered && !slices.Equal(got, c.prefix) {
+			t.Errorf("%s: LinkKeyPrefix = %v, want %v", c.name, got, c.prefix)
 		}
 	}
 }

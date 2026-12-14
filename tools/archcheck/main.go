@@ -134,6 +134,7 @@ var defaultRules = Rules{
 				"storage/statemachine",
 				"storage/kv",
 				"storage/stream",
+				"storage/columnar",
 				"commitrequest",
 				"format",
 				"process/halt",
@@ -280,6 +281,7 @@ var defaultRules = Rules{
 			MayUse: []string{
 				"storage/kv",
 				"storage/stream",
+				"storage/columnar",
 				"format",
 			},
 		},
@@ -288,6 +290,10 @@ var defaultRules = Rules{
 			MayUse:         []string{"storage/internal"},
 		},
 		"storage/stream": {
+			Responsibility: Storage,
+			MayUse:         []string{"storage/internal", "format"},
+		},
+		"storage/columnar": {
 			Responsibility: Storage,
 			MayUse:         []string{"storage/internal", "format"},
 		},

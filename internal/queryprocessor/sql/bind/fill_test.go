@@ -102,6 +102,9 @@ func TestGroupByReadsTheNameOfAnItem(t *testing.T) {
 		{"SELECT id AS k FROM e GROUP BY k", "k:INT64"},
 		{"SELECT date_trunc('day', at, $tz) AS d FROM e GROUP BY date_trunc('day', at, $tz)", "d:Nullable(TIMESTAMP)"},
 		{"SELECT x AS id FROM e GROUP BY x, id", "id:Nullable(INT64)"},
+		{"WITH e AS (SELECT STRUCT(2 AS i) AS i) SELECT e.i AS e FROM e GROUP BY e", "e:Struct(i INT64)"},
+		{"WITH e AS (SELECT STRUCT(2 AS i) AS i) SELECT e.i AS e, e.i.i AS j FROM e GROUP BY e HAVING e.i.i > 0 ORDER BY e.i.i", "e:Struct(i INT64) j:INT64"},
+		{"WITH q AS (SELECT STRUCT(2 AS i) AS s) SELECT s AS k, k.i AS j, count(*) AS n FROM q GROUP BY k HAVING k.i > 0 ORDER BY k.i", "k:Struct(i INT64) j:INT64 n:INT64"},
 	} {
 		s := selectIn(t, tt.sql, c)
 		if got := columnsText(s.Columns); got != tt.columns {
@@ -168,6 +171,30 @@ func TestFillBindsTheBucketsOfTheKey(t *testing.T) {
 	} {
 		if _, err := bindIn(t, sql, c, c); err != nil {
 			t.Errorf("bind %s: %v, want success", sql, err)
+		}
+	}
+}
+
+// An expression of FILL that reads a column of an enclosing query fails
+// with INVALID_REQUEST, as one that reads a column of FROM does: FROM, TO,
+// TIME ZONE, and the width and the origin of time_bucket.
+func TestFillFailsForAColumnOfAnEnclosingQuery(t *testing.T) {
+	c := events(t)
+	for _, tt := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY date_trunc('day', f.at, 'UTC') FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'UTC' LIMIT 1) AS c FROM e", reasons.Error{}},
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY date_trunc('day', f.at, 'UTC') FILL FROM e.at TO $p2 STEP '1 day' TIME ZONE 'UTC' LIMIT 1) AS c FROM e", reasons.InvalidRequest},
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY date_trunc('day', f.at, 'UTC') FILL FROM $p1 TO e.at STEP '1 day' TIME ZONE 'UTC' LIMIT 1) AS c FROM e", reasons.InvalidRequest},
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY date_trunc('day', f.at, e.tz) FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE e.tz LIMIT 1) AS c FROM e", reasons.InvalidRequest},
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY time_bucket(INTERVAL '1 hour', f.at) FILL FROM $p1 TO $p2 STEP '1 hour' LIMIT 1) AS c FROM e", reasons.Error{}},
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY time_bucket(e.w, f.at) FILL FROM $p1 TO $p2 STEP '1 hour' LIMIT 1) AS c FROM e", reasons.InvalidRequest},
+		{"SELECT (SELECT count(*) AS n FROM e AS f GROUP BY time_bucket(INTERVAL '1 hour', f.at, e.at) FILL FROM $p1 TO $p2 STEP '1 hour' LIMIT 1) AS c FROM e", reasons.InvalidRequest},
+	} {
+		_, err := bindIn(t, tt.sql, c, c)
+		if got := reasonOf(err); got != tt.want {
+			t.Errorf("bind of %s = %v, want the reason %v", tt.sql, err, tt.want)
 		}
 	}
 }

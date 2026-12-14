@@ -3,6 +3,7 @@ package timeval
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 )
@@ -367,6 +368,79 @@ func TestAddMonths(t *testing.T) {
 		}
 		if err != nil || got.Format() != tt.want {
 			t.Errorf("AddMonths(%s, %d) = %s, %v, want %s", tt.date, tt.months, got.Format(), err, tt.want)
+		}
+	}
+}
+
+// NextStart gives the values of DateTrunc in order: for each zone and
+// unit, the starts from the start of a unit over a range are the distinct
+// values of DateTrunc of the instants of the range, one minute apart, in
+// order. Days of 23 and 25 hours, an hour that the clock reads twice, a
+// zone that moves its clock by 30 minutes, a zone of an offset of 45
+// minutes that moves its clock by an hour, a day that the calendar of a
+// zone skips, and the end of the range of TIMESTAMP are all in the ranges.
+// Where the clock moves back by less than an hour, it reads a part of an
+// hour twice, and DateTrunc gives the start of that hour again there:
+// NextStart gives that start once.
+func TestNextStartIsTheNextValueOfDateTrunc(t *testing.T) {
+	minute := Interval{micros: 60 * microsPerSecond}
+	for _, tt := range []struct {
+		zone     string
+		from, to string
+		units    []Unit
+	}{
+		{"", "2026-01-30T00:00:00Z", "2026-03-03T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay, UnitWeek, UnitMonth}},
+		{"America/New_York", "2026-03-06T00:00:00Z", "2026-03-10T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay}},
+		{"America/New_York", "2026-10-30T00:00:00Z", "2026-11-03T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay}},
+		{"Australia/Lord_Howe", "2026-04-03T00:00:00Z", "2026-04-06T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay}},
+		{"Australia/Lord_Howe", "2026-10-02T00:00:00Z", "2026-10-05T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay}},
+		{"America/Santiago", "2026-09-04T00:00:00Z", "2026-09-08T00:00:00Z", []Unit{UnitHour, UnitDay}},
+		{"Pacific/Apia", "2011-12-28T00:00:00Z", "2012-01-02T00:00:00Z", []Unit{UnitHour, UnitDay, UnitWeek}},
+		{"Asia/Kathmandu", "2026-12-30T00:00:00Z", "2027-01-02T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay, UnitMonth, UnitQuarter, UnitYear}},
+		{"Pacific/Chatham", "2026-09-25T00:00:00Z", "2026-09-28T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay}},
+		{"Pacific/Chatham", "2026-04-03T00:00:00Z", "2026-04-06T00:00:00Z", []Unit{UnitMinute, UnitHour, UnitDay}},
+		{"Asia/Tokyo", "9999-12-25T00:00:00Z", "9999-12-31T23:59:00Z", []Unit{UnitHour, UnitDay, UnitWeek, UnitMonth, UnitQuarter, UnitYear}},
+		{"America/New_York", "9999-12-25T00:00:00Z", "9999-12-31T23:59:00Z", []Unit{UnitHour, UnitDay, UnitMonth}},
+	} {
+		z := zone(t, tt.zone)
+		from, to := timestamp(t, tt.from), timestamp(t, tt.to)
+		for _, u := range tt.units {
+			var starts []int64
+			for at := from; at.micros < to.micros; at, _ = at.Add(minute) {
+				b, err := DateTrunc(u, at, z)
+				if err != nil {
+					t.Fatal(err)
+				}
+				starts = append(starts, b.micros)
+			}
+			slices.Sort(starts)
+			want := slices.Compact(starts)
+			var got []int64
+			for cur, ok := (Timestamp{micros: want[0]}), true; ok && cur.micros < to.micros && len(got) <= len(want); cur, ok = NextStart(u, cur, z) {
+				got = append(got, cur.micros)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("the starts of the unit %d in %q from %s = %v, want %v", u, tt.zone, tt.from, got, want)
+			}
+		}
+	}
+}
+
+// NextStart is false after the last start in the range of TIMESTAMP.
+func TestNextStartAtTheEndOfTheRange(t *testing.T) {
+	for _, tt := range []struct {
+		unit       Unit
+		zone, from string
+	}{
+		{UnitSecond, "", "9999-12-31T23:59:59Z"},
+		{UnitMinute, "", "9999-12-31T23:59:00Z"},
+		{UnitHour, "Asia/Kathmandu", "9999-12-31T23:15:00Z"},
+		{UnitDay, "", "9999-12-31T00:00:00Z"},
+		{UnitDay, "Asia/Tokyo", "9999-12-31T15:00:00Z"},
+		{UnitYear, "America/New_York", "9999-01-01T05:00:00Z"},
+	} {
+		if n, ok := NextStart(tt.unit, timestamp(t, tt.from), zone(t, tt.zone)); ok {
+			t.Errorf("NextStart(%d, %s, %q) = %s, want none", tt.unit, tt.from, tt.zone, n.Format())
 		}
 	}
 }

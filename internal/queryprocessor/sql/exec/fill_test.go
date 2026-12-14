@@ -174,57 +174,23 @@ func TestFillGivesARowForEachBucket(t *testing.T) {
 	}
 }
 
-// The buckets of FILL are the values that date_trunc gives: for each zone
-// and unit, the starts that FILL makes over a range are the distinct
-// values of date_trunc of the instants of the range, one minute apart.
-// Days of 23 and 25 hours, an hour that the clock reads twice, a zone that
-// moves its clock by 30 minutes, and a day that the calendar of a zone
-// skips are all in the ranges.
-func TestTheBucketsOfFillAreTheValuesOfDateTrunc(t *testing.T) {
+// A bucket of FILL starts where date_trunc starts one: in the middle of an
+// hour of the clock where the offset changes by less than an hour, and on
+// the first day of the year 10000 on the clock of a zone ahead of UTC.
+func TestFillStartsTheBucketsOfDateTrunc(t *testing.T) {
 	for _, tt := range []struct {
-		zone     string
-		from, to string
-		units    []timeval.Unit
+		unit, zone, from, to string
+		want                 []string
 	}{
-		{"UTC", "2026-01-30T00:00:00Z", "2026-03-03T00:00:00Z", []timeval.Unit{timeval.UnitHour, timeval.UnitDay, timeval.UnitWeek, timeval.UnitMonth}},
-		{"America/New_York", "2026-03-06T00:00:00Z", "2026-03-10T00:00:00Z", []timeval.Unit{timeval.UnitMinute, timeval.UnitHour, timeval.UnitDay}},
-		{"America/New_York", "2026-10-30T00:00:00Z", "2026-11-03T00:00:00Z", []timeval.Unit{timeval.UnitMinute, timeval.UnitHour, timeval.UnitDay}},
-		{"Australia/Lord_Howe", "2026-04-03T00:00:00Z", "2026-04-06T00:00:00Z", []timeval.Unit{timeval.UnitHour, timeval.UnitDay}},
-		{"Australia/Lord_Howe", "2026-10-02T00:00:00Z", "2026-10-05T00:00:00Z", []timeval.Unit{timeval.UnitHour, timeval.UnitDay}},
-		{"America/Santiago", "2026-09-04T00:00:00Z", "2026-09-08T00:00:00Z", []timeval.Unit{timeval.UnitHour, timeval.UnitDay}},
-		{"Pacific/Apia", "2011-12-28T00:00:00Z", "2012-01-02T00:00:00Z", []timeval.Unit{timeval.UnitHour, timeval.UnitDay, timeval.UnitWeek}},
-		{"Asia/Kathmandu", "2026-12-30T00:00:00Z", "2027-01-02T00:00:00Z", []timeval.Unit{timeval.UnitHour, timeval.UnitDay, timeval.UnitMonth, timeval.UnitQuarter, timeval.UnitYear}},
+		{"hour", "Pacific/Chatham", "2026-09-26T13:15:00Z", "2026-09-26T15:00:00Z", []string{"2026-09-26T13:15:00Z,0", "2026-09-26T14:00:00Z,1", "2026-09-26T14:15:00Z,0"}},
+		{"day", "Asia/Tokyo", "9999-12-31T00:00:00Z", "9999-12-31T20:00:00Z", []string{"9999-12-30T15:00:00Z,0", "9999-12-31T15:00:00Z,1"}},
 	} {
-		z, err := timeval.LoadZone(tt.zone)
-		if err != nil {
-			t.Fatal(err)
-		}
-		from, to := ts(t, tt.from), ts(t, tt.to)
-		for _, u := range tt.units {
-			var want []string
-			for at := from; at.Micros() < to.Micros(); at, _ = at.Add(minute) {
-				b, err := timeval.DateTrunc(u, at, z)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if b.Micros() >= from.Micros() && (len(want) == 0 || want[len(want)-1] != b.Format()) {
-					want = append(want, b.Format())
-				}
-			}
-			first, err := timeval.DateTrunc(u, from, z)
-			if err != nil {
-				t.Fatal(err)
-			}
-			bs := &buckets{fill: &bind.Fill{Unit: u}, zone: z, first: first, end: to}
-			var got []string
-			for cur, ok := bs.first, true; ok && cur.Micros() < bs.end.Micros() && len(got) <= len(want); cur, ok = bs.next(cur) {
-				if cur.Micros() >= from.Micros() {
-					got = append(got, cur.Format())
-				}
-			}
-			if !slices.Equal(got, want) {
-				t.Errorf("the buckets of the unit %d in %s from %s = %q, want %q", u, tt.zone, tt.from, got, want)
-			}
+		n, _ := eventsGroupOf(t, "SELECT date_trunc('"+tt.unit+"', at, '"+tt.zone+"') AS b, count(*) AS c FROM t GROUP BY b "+
+			"FILL FROM TIMESTAMP '"+tt.from+"' TO TIMESTAMP '"+tt.to+"' STEP '1 "+tt.unit+"' TIME ZONE '"+tt.zone+"'",
+			event(t, 1, "2026-09-26T14:05:00Z", nil), event(t, 2, "9999-12-31T16:00:00Z", nil))
+		got, err := runFill(t, n)
+		if err != nil || !slices.Equal(got[:len(got)-1], tt.want) {
+			t.Errorf("FILL of the unit %s in %s from %s to %s = %v with %q, want %q and the group outside", tt.unit, tt.zone, tt.from, tt.to, err, got, tt.want)
 		}
 	}
 }
@@ -250,6 +216,38 @@ func TestFillFailsOverTheLimitOfTheBuckets(t *testing.T) {
 	err = r.rows(n, &bind.Env{Work: r.acct, Queries: r, Params: []types.Value{end(MaxFillBuckets + 1)}}, nil, func([]types.Value, int) (bool, error) { return true, nil })
 	if reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets" || in.starts != 0 || r.acct.Memory() != 0 {
 		t.Errorf("FILL of %d buckets = %v after %d runs of the input with %d bytes held, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets before the input", MaxFillBuckets+1, err, in.starts, r.acct.Memory())
+	}
+}
+
+// The limit of the buckets of FILL is for the statement: the buckets of the
+// FILLs of the parts of a UNION ALL add up. Two parts of 50,000 buckets
+// make MaxFillBuckets, and one more bucket fails with SIZE_LIMIT_EXCEEDED
+// and the limit fill_buckets.
+func TestFillCountsTheBucketsOfTheStatement(t *testing.T) {
+	_, tx := memTable(t, []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}}, nil)
+	part := func(to string) string {
+		return "SELECT date_trunc('second', at, 'UTC') AS s, count(*) AS c FROM t WHERE FALSE GROUP BY s " +
+			"FILL FROM TIMESTAMP '2026-01-01T00:00:00Z' TO " + to + " STEP '1 second' TIME ZONE 'UTC' HAVING count(*) > 0"
+	}
+	p := planSQL(t, tx, part("$p1")+" UNION ALL "+part("$p2"), nil, false)
+	start := ts(t, "2026-01-01T00:00:00Z")
+	end := func(seconds int64) types.Value {
+		d, _ := timeval.IntervalFromMicros(seconds * 1_000_000)
+		v, _ := start.Add(d)
+		return types.TimestampValue(v)
+	}
+	for _, tt := range []struct {
+		first, second int64
+		fails         bool
+	}{
+		{MaxFillBuckets / 2, MaxFillBuckets / 2, false},
+		{MaxFillBuckets / 2, MaxFillBuckets/2 + 1, true},
+		{MaxFillBuckets/2 + 400, MaxFillBuckets/2 + 400, true},
+	} {
+		_, err := Execute(tx, newMemAcct(t, nil), p, bind.Values(end(tt.first), end(tt.second)), &pageTestLeader{})
+		if tt.fails && (reasonOf(err) != reasons.SizeLimitExceeded || dberrtest.Metadata(t, err)["limit"] != "fill_buckets") || !tt.fails && err != nil {
+			t.Errorf("UNION ALL of FILLs of %d and %d buckets = %v, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets: %v", tt.first, tt.second, err, tt.fails)
+		}
 	}
 }
 

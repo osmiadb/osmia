@@ -17,7 +17,7 @@ import (
 // nominal type over it: a call of date_trunc or of time_bucket. A grouped
 // query with FILL gives a group for each bucket of the key from the bucket
 // of From up to To, also for a bucket without rows. Its expressions read
-// no row of FROM.
+// no column, so each has one value for a run of the query.
 type Fill struct {
 	// At is the offset of FILL in the statement.
 	At int
@@ -87,7 +87,8 @@ func (b *binder) bindFill(f *syntax.Fill, g *grouping, sc *scope) (*Fill, error)
 }
 
 // fillBound checks the bound e of FILL, which clause names: an expression
-// of the type kt of the key, or of TIMESTAMP, that reads no row of FROM. A
+// of the type kt of the key, or of TIMESTAMP, that reads no column: of
+// FROM, or of a query that encloses it. A
 // parameter there has the type kt.
 func (b *binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause string) (*Expr, error) {
 	x, err := b.compileAs(e, sc, expect{t: kt})
@@ -97,8 +98,8 @@ func (b *binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause strin
 	if t := x.typ.NonNull(); !isNull(x.typ) && !t.Equal(kt) && t.Kind() != types.Timestamp {
 		return nil, mismatch(e.Pos(), fmt.Sprintf("%s of FILL takes a value of the type %s of the key of GROUP BY, or of TIMESTAMP, and the expression has the type %s", clause, kt, x.typ))
 	}
-	if x.Deps.Items > 0 {
-		return nil, fillError(e.Pos(), clause+" of FILL reads a column of FROM, and takes an expression that reads none")
+	if !x.Deps.None() {
+		return nil, fillError(e.Pos(), clause+" of FILL reads a column, and takes an expression that reads none")
 	}
 	return x, nil
 }
@@ -106,7 +107,8 @@ func (b *binder) fillBound(e syntax.Expr, kt types.Type, sc *scope, clause strin
 // fillArg checks the expression e that FILL reads with the key of GROUP
 // BY, in the scope sc: TIME ZONE, or an argument of time_bucket. It takes
 // the type kind, or a nominal type over it, as an argument of a scalar
-// function does, and reads no row of FROM. what names e in an error.
+// function does, and reads no column: of FROM, or of a query that encloses
+// it. what names e in an error.
 func (b *binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what string) (*Expr, error) {
 	want, err := b.argWant(e, expect{t: types.Of(kind), baseArg: true})
 	if err != nil {
@@ -119,8 +121,8 @@ func (b *binder) fillArg(e syntax.Expr, kind types.Kind, sc *scope, what string)
 	if t := x.typ.NonNull(); !isNull(x.typ) && t.Kind() != kind && !overKind(t, kind) {
 		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a value of the type %s, and the expression has the type %s", what, types.Of(kind), x.typ))
 	}
-	if x.Deps.Items > 0 {
-		return nil, fillError(e.Pos(), what+" reads a column of FROM, and FILL takes an expression that reads none")
+	if !x.Deps.None() {
+		return nil, fillError(e.Pos(), what+" reads a column, and FILL takes an expression that reads none")
 	}
 	return x, nil
 }

@@ -54,7 +54,7 @@ func Resolve(loc *time.Location, wall int64) Resolution {
 	// period. The first period starts at the first instant visited, which
 	// is before every instant at which the clock reads wall.
 	for start := wall - window; ; {
-		end, offset := period(loc, start)
+		end, offset := Period(loc, start)
 		at := wall - offset
 		switch {
 		case start <= at && at < end:
@@ -84,14 +84,14 @@ func Resolve(loc *time.Location, wall int64) Resolution {
 	return r
 }
 
-// period returns the end of the period of one offset of loc that has the
+// Period returns the end of the period of one offset of loc that has the
 // instant t, in Unix seconds, and its offset. A period with no end ends at
 // math.MaxInt64.
 //
 // It does not return the start of the period: for the first period that
 // the rule at the end of the data covers, Go gives the start that the rule
 // gives, which can be before the last change of the data.
-func period(loc *time.Location, t int64) (end, offset int64) {
+func Period(loc *time.Location, t int64) (end, offset int64) {
 	tt := time.Unix(t, 0).In(loc)
 	_, off := tt.Zone()
 	_, e := tt.ZoneBounds()

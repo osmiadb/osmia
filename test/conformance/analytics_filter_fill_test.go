@@ -71,6 +71,11 @@ func TestAnalyticsFilterGivesTheAggregateTheRowsOfItsCondition(t *testing.T) {
 					ordered: true,
 				},
 				{
+					sql:     "SELECT avg(100 / x) FILTER (WHERE x > 0) AS a FROM obs",
+					columns: cols("a", "Nullable(DECIMAL(38, 9))"),
+					want:    []*osmiav1.Row{values(decimalValue("36.250000000"))},
+				},
+				{
 					sql:     "SELECT count(*) FILTER (WHERE $p1) AS c FROM obs",
 					params:  []*osmiav1.Value{boolValue(true)},
 					columns: cols("c", "INT64"),
@@ -86,6 +91,7 @@ func TestAnalyticsFilterGivesTheAggregateTheRowsOfItsCondition(t *testing.T) {
 				cl.checkBoth(t, q.sql, q.params, q.columns, q.want, q.ordered)
 			}
 			failsWithReason(t, cl, "DIVISION_BY_ZERO", "SELECT sum(100 / x) AS q FROM obs")
+			failsWithReason(t, cl, "DIVISION_BY_ZERO", "SELECT avg(100 / x) AS a FROM obs")
 			failsWithReason(t, cl, "TYPE_MISMATCH", "SELECT count(*) FILTER (WHERE x) AS c FROM obs")
 			for _, sql := range []string{
 				"SELECT count(*) FILTER (WHERE count(*) > 0) AS c FROM obs",
@@ -302,8 +308,9 @@ func TestAnalyticsFillFailsForEachBrokenRule(t *testing.T) {
 	}, obsTable)
 }
 
-// GROUP BY ... FILL makes at most 100,000 buckets: one more fails with
-// SIZE_LIMIT_EXCEEDED and the limit fill_buckets.
+// GROUP BY ... FILL makes at most 100,000 buckets in a statement: one more
+// fails with SIZE_LIMIT_EXCEEDED and the limit fill_buckets. The buckets of
+// the FILLs of the parts of a UNION ALL add up.
 func TestAnalyticsFillLimitsItsBuckets(t *testing.T) {
 	parallel(t)
 	startReadOnlyIn(t, scenario{
@@ -323,6 +330,19 @@ func TestAnalyticsFillLimitsItsBuckets(t *testing.T) {
 			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(sql, start, ts("2026-03-02T03:46:41Z"))}})
 			if got.reason != "SIZE_LIMIT_EXCEEDED" || got.metadata["limit"] != "fill_buckets" {
 				t.Errorf("ExecuteTx of %d buckets = %v, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets", 100_001, got)
+			}
+			part := func(to string) string {
+				return "SELECT date_trunc('second', raw, 'UTC') AS s, count(*) AS n FROM obs WHERE raw >= $p1 AND raw < " + to + " GROUP BY s " +
+					"FILL FROM $p1 TO " + to + " STEP '1 second' TIME ZONE 'UTC' HAVING count(*) > 0"
+			}
+			union := part("$p2") + " UNION ALL " + part("$p3")
+			// 50,000 and 50,001 seconds after 2026-03-01T00:00:00Z.
+			half, more := ts("2026-03-01T13:53:20Z"), ts("2026-03-01T13:53:21Z")
+			at10 := values(ts("2026-03-01T10:00:00Z"), int64Value(1))
+			cl.checkBoth(t, union, []*osmiav1.Value{start, half, half}, cols("s", "Nullable(TIMESTAMP)", "n", "INT64"), []*osmiav1.Row{at10, at10}, false)
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(union, start, half, more)}})
+			if got.reason != "SIZE_LIMIT_EXCEEDED" || got.metadata["limit"] != "fill_buckets" {
+				t.Errorf("ExecuteTx of a UNION ALL of %d and %d buckets = %v, want SIZE_LIMIT_EXCEEDED with the limit fill_buckets", 50_000, 50_001, got)
 			}
 		},
 	}, obsTable)

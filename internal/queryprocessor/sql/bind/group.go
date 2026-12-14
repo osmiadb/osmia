@@ -154,13 +154,32 @@ func (g *grouping) key(e syntax.Expr) *Expr {
 	if g == nil {
 		return nil
 	}
+	if x := g.written(e); x != nil {
+		return x
+	}
+	if ref, ok := e.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 {
+		return g.aliased(ref.Parts[0])
+	}
+	return nil
+}
+
+// written returns the expression that reads the key of GROUP BY that the
+// statement writes as the expression e, or nil.
+func (g *grouping) written(e syntax.Expr) *Expr {
 	for i, k := range g.keys {
-		key := g.query.Keys[i]
-		if key.Slot < 0 && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
+		if key := g.query.Keys[i]; key.Slot < 0 && sameSyntax(reflect.ValueOf(k), reflect.ValueOf(e)) {
 			return column(i, 0, key.name, key.typ)
 		}
-		if ref, ok := e.(*syntax.ColumnRef); ok && g.aliases[i] != "" && len(ref.Parts) == 1 && ref.Parts[0].Name == g.aliases[i] {
-			return column(i, 0, g.aliases[i], key.typ)
+	}
+	return nil
+}
+
+// aliased returns the expression that reads the key of GROUP BY that is the
+// item of the SELECT with the name id, or nil.
+func (g *grouping) aliased(id *syntax.Ident) *Expr {
+	for i, name := range g.aliases {
+		if name != "" && name == id.Name {
+			return column(i, 0, name, g.query.Keys[i].typ)
 		}
 	}
 	return nil
@@ -169,17 +188,38 @@ func (g *grouping) key(e syntax.Expr) *Expr {
 // prefix returns the expression that reads the key of GROUP BY that the
 // first names of ref write, as key does, and the names after it: the
 // fields of the key, or the columns that a path from the key reads. It
-// returns nil when g is nil, or no key is such names.
+// returns nil when g is nil, or no key is such names. A first name that
+// names a relation of FROM, or of a query that encloses it, names the
+// relation, and not the item of the SELECT with that name.
 func (g *grouping) prefix(ref *syntax.ColumnRef) (*Expr, []*syntax.Ident) {
 	if g == nil {
 		return nil, nil
 	}
 	for n := len(ref.Parts) - 1; n >= 1; n-- {
-		if x := g.key(&syntax.ColumnRef{Parts: ref.Parts[:n]}); x != nil {
+		if x := g.written(&syntax.ColumnRef{Parts: ref.Parts[:n]}); x != nil {
 			return x, ref.Parts[n:]
 		}
 	}
+	if len(ref.Parts) > 1 && !g.rows.qualifies(ref.Parts) {
+		if x := g.aliased(ref.Parts[0]); x != nil {
+			return x, ref.Parts[1:]
+		}
+	}
 	return nil, nil
+}
+
+// qualifies reports whether the first one or two names of parts, in front
+// of a column, name a relation of the level of s, or of a level that
+// encloses it.
+func (s *scope) qualifies(parts []*syntax.Ident) bool {
+	for ; s != nil; s = s.parent {
+		for n := 1; n <= 2 && n < len(parts); n++ {
+			if s.matchesQualifier(parts[:n]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // column returns the expression that reads the column c of the row of FROM

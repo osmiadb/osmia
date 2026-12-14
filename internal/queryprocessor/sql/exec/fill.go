@@ -13,7 +13,8 @@ import (
 )
 
 // MaxFillBuckets is the largest number of buckets that GROUP BY ... FILL
-// makes in one run of a query.
+// makes in one statement: over all the Groups with FILL of the statement,
+// and over all their runs, such as the runs of a correlated subquery.
 const MaxFillBuckets = 100_000
 
 // buckets is the sequence of the buckets of a Fill in one run: the start of
@@ -27,11 +28,11 @@ type buckets struct {
 
 // fillBuckets evaluates the expressions of f, which read no row of the
 // input, and returns its buckets. It counts the buckets before the Group
-// reads a row, with no memory for them, and fails with SIZE_LIMIT_EXCEEDED
-// when there are more than MaxFillBuckets. A NULL in From, To, the time
-// zone, or the origin, a name that is no time zone, and a To before From
-// fail with INVALID_VALUE. A width of time_bucket that is not STEP fails
-// with INVALID_REQUEST.
+// reads a row, with no memory for them, and adds them to the buckets of the
+// statement, which fail with SIZE_LIMIT_EXCEEDED when they are more than
+// MaxFillBuckets. A NULL in From, To, the time zone, or the origin, a name
+// that is no time zone, and a To before From fail with INVALID_VALUE. A
+// width of time_bucket that is not STEP fails with INVALID_REQUEST.
 func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buckets, error) {
 	from, err := fillValue(f.From, env, left, "FROM", f.At)
 	if err != nil {
@@ -77,10 +78,9 @@ func (r *run) fillBuckets(f *bind.Fill, env *bind.Env, left []types.Value) (*buc
 			return nil, fillWithin(err, "FROM", f.At)
 		}
 	}
-	n := 0
 	for cur, ok := b.first, true; ok && cur.Micros() < b.end.Micros(); cur, ok = b.next(cur) {
-		if n++; n > MaxFillBuckets {
-			return nil, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("FILL at the offset %d makes more than %d buckets, the limit of the buckets of GROUP BY ... FILL", f.At, MaxFillBuckets),
+		if r.bucketsMade++; r.bucketsMade > MaxFillBuckets {
+			return nil, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("FILL at the offset %d makes the statement make more than %d buckets, the limit of the buckets of GROUP BY ... FILL in a statement", f.At, MaxFillBuckets),
 				dberr.Field(reasons.MetadataLimit, "fill_buckets"))
 		}
 		if err := r.acct.Pass(0); err != nil {
@@ -115,78 +115,15 @@ func fillWithin(err error, what string, at int) error {
 	return e.Within(fmt.Sprintf("%s of FILL at the offset %d", what, at))
 }
 
-// The lengths of the units of date_trunc shorter than a day.
-var (
-	hour, _   = timeval.IntervalFromMicros(3_600_000_000)
-	minute, _ = timeval.IntervalFromMicros(60_000_000)
-	second, _ = timeval.IntervalFromMicros(1_000_000)
-)
-
 // next returns the start of the bucket after the bucket that starts at
-// cur, and false when it is after the range of TIMESTAMP.
-//
-// A bucket of time_bucket ends after its width. A bucket of date_trunc of
-// a day or longer ends where the next day, week, month, quarter, or year of
-// the calendar starts on the clock of the zone, so a day of 23 or 25 hours
-// is one bucket. A bucket of an hour, a minute, or a second ends where
-// date_trunc first gives a later start, one unit or more after cur: an hour
-// that the clock reads twice is two buckets, as date_trunc gives them.
+// cur, and false when it is after the range of TIMESTAMP. A bucket of
+// time_bucket ends after its width, and a bucket of date_trunc where
+// timeval.NextStart starts the next unit.
 func (b *buckets) next(cur timeval.Timestamp) (timeval.Timestamp, bool) {
-	var d timeval.Date
-	var err error
-	// The units of a day or longer step on the calendar.
-	//exhaustive:ignore
-	switch b.fill.Unit {
-	case 0:
+	if b.fill.Unit == 0 {
 		return cur.Add(b.fill.Step)
-	case timeval.UnitHour:
-		return b.nextShort(cur, hour)
-	case timeval.UnitMinute:
-		return b.nextShort(cur, minute)
-	case timeval.UnitSecond:
-		return b.nextShort(cur, second)
 	}
-	if d, err = cur.Date(b.zone); err != nil {
-		return timeval.Timestamp{}, false
-	}
-	ok := true
-	// The units shorter than a day returned above.
-	//exhaustive:ignore
-	switch b.fill.Unit {
-	case timeval.UnitDay:
-		d, ok = d.AddDays(1)
-	case timeval.UnitWeek:
-		d, ok = d.AddDays(7)
-	case timeval.UnitMonth:
-		d, err = timeval.AddMonths(d, 1)
-	case timeval.UnitQuarter:
-		d, err = timeval.AddMonths(d, 3)
-	case timeval.UnitYear:
-		d, err = timeval.AddMonths(d, 12)
-	}
-	if !ok || err != nil {
-		return timeval.Timestamp{}, false
-	}
-	t, err := d.Start(b.zone)
-	return t, err == nil
-}
-
-// nextShort returns the start of the bucket after cur of date_trunc to the
-// unit of the length unit.
-func (b *buckets) nextShort(cur timeval.Timestamp, unit timeval.Interval) (timeval.Timestamp, bool) {
-	for t := cur; ; {
-		var ok bool
-		if t, ok = t.Add(unit); !ok {
-			return timeval.Timestamp{}, false
-		}
-		n, err := timeval.DateTrunc(b.fill.Unit, t, b.zone)
-		if err != nil {
-			return timeval.Timestamp{}, false
-		}
-		if n.Micros() > cur.Micros() {
-			return n, true
-		}
-	}
+	return timeval.NextStart(b.fill.Unit, cur, b.zone)
 }
 
 // passFilled passes the row of each group of all and of each bucket of bs

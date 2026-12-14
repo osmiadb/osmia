@@ -146,6 +146,9 @@ type StreamOp interface {
 // Schedule.IgnoreConflict.
 type StreamEmit struct {
 	Stream logentry.StreamID
+	// Name is the name of the Stream or the Queue with its namespace, which
+	// an error of the event names.
+	Name string
 	// Limits are the limits of the Stream, from the catalog that built the
 	// request. Each StreamEmit of one Stream in a request has the same.
 	Limits StreamLimits
@@ -399,9 +402,7 @@ type ConsumerExpire struct {
 
 // ConsumerBackfill gives the Consumer Consumer of the Stream Stream the
 // events of the shard that were visible before the Consumer was on the
-// shard and that it takes: the events from its start_at of a 'LIMITS'
-// Stream, and the events of a 'WORKQUEUE' Stream that no Consumer took.
-// After that, it gives each tenant the rest of the events of its last
+// shard and that it takes: the events from its start_at. After that, it gives each tenant the rest of the events of its last
 // ConsumerSeek. One entry gives at most MaxBackfilledEvents events, and the
 // answer has More until the Consumer took every such event. A request of
 // ConsumerBackfill has no other operation, and makes no entry when it
@@ -427,7 +428,7 @@ type DeadLetter struct {
 // event keeps its position in the Stream layer until it is settled or
 // deleted, also when the Stream deletes it, and its deliveries and its
 // DEFERs start again from 0. The events of a Queue count in its size
-// limits again: the request fails with STREAM_FULL or
+// limits again: the request fails with BUFFER_FULL or
 // TENANT_QUOTA_EXCEEDED when they have no room.
 //
 // The transaction read the DLQ where the events are, so a commit after its
@@ -477,7 +478,7 @@ const (
 	SeekSeq
 )
 
-// ConsumerSeek moves the Consumer Consumer of the 'LIMITS' Stream Stream,
+// ConsumerSeek moves the Consumer Consumer of the Stream Stream,
 // for the tenant Tenant, or for the events with no tenant when HasTenant is
 // false, to the place To, as one SEEK CONSUMER does. At the commit, the
 // Consumer forgets the events of the tenant in process and that wait for a
@@ -552,7 +553,6 @@ type Delivery struct {
 	// EmittedAt is the commit time of the event, in microseconds since the
 	// Unix epoch.
 	EmittedAt      int64
-	Type           string
 	HasOrderingKey bool
 	OrderingKey    string
 	// DeliverCount counts the deliveries of the event without the

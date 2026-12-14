@@ -74,7 +74,7 @@ func FuzzStreamEvent(f *testing.F) {
 	f.Fuzz(func(t *testing.T, payload []byte, typ, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
 		e := logentry.StreamEvent{
 			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
-			Type: typ, HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: len(typ)%2 == 0, OrderingKey: n1,
+			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: len(typ)%2 == 0, OrderingKey: n1,
 			HasName: hasTenant && len(payload)%2 == 1, Name: v2,
 			Headers: []logentry.StreamHeader{{Name: n1, Value: v1}, {Name: n2, Value: v2}},
 			Payload: payload,
@@ -168,7 +168,7 @@ const testTenantType uint64 = 1
 // tenant has a tenant type ID that is not 0, and an event with no tenant has
 // none.
 func TestAnEventHasATenantTypeIDWithItsTenant(t *testing.T) {
-	e := logentry.StreamEvent{EventID: [16]byte{1}, Seq: 1, Type: "t", HasTenant: true, TenantTypeID: 7, Tenant: "acme"}
+	e := logentry.StreamEvent{EventID: [16]byte{1}, Seq: 1, HasTenant: true, TenantTypeID: 7, Tenant: "acme"}
 	data, err := logentry.EncodeStreamEvent(e)
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +197,7 @@ func TestAnEventHasATenantTypeIDWithItsTenant(t *testing.T) {
 // The causing event IDs of an event keep their order through the encoding,
 // and the encoding refuses one that is there twice.
 func TestAnEventKeepsItsCausingEventsInTheirOrder(t *testing.T) {
-	e := logentry.StreamEvent{EventID: [16]byte{1}, Seq: 1, Type: "t", CausedBy: [][16]byte{{9}, {3}, {5}}}
+	e := logentry.StreamEvent{EventID: [16]byte{1}, Seq: 1, CausedBy: [][16]byte{{9}, {3}, {5}}}
 	data, err := logentry.EncodeStreamEvent(e)
 	if err != nil {
 		t.Fatal(err)

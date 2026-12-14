@@ -14,12 +14,12 @@ import (
 // The load of the Consumers of a run on a server. The setup creates the
 // Streams of consumerStreams with the other Streams, the Consumers of
 // consumerSpecs on them, and the tables of the effects of the workers of the
-// Consumers: cwTable for the events of no tenant, and cwTenantTable for the
-// events of a tenant.
+// Consumers: cwTenantTable for the events of the tenants, and cwTable, which
+// the load reads, for no event: the Streams of the load have TENANT KEY.
 //
 // Between their other requests, the workers of the load emit events to the
 // Streams of the Consumers, from streams of random numbers of their own
-// (streamConsumers): events of no tenant and of the tenants of the load,
+// (streamConsumers): events of the tenants of the load,
 // with the types of consumerTypes, with ordering keys, and some with VISIBLE
 // AFTER a few milliseconds, so that a Consumer delivers scheduled events in
 // the order in which they become visible. Some of these requests truncate a
@@ -32,7 +32,7 @@ import (
 //     load that emits floodEvents events, right before a batch of the first
 //     tenant that emits a few, so that the two tenants of one shard wait
 //     for their deliveries at the same time,
-//   - two events of almost 1 MiB of no tenant to the 'LIMITS' Stream, which
+//   - two events of almost 1 MiB of a tenant to the Stream of c_fan, which
 //     the workers of c_fan TERM, so that its DLQ passes its
 //     dead_letter_max_size,
 //   - an ALTER CONSUMER in the middle of the requests of a worker, while
@@ -63,11 +63,12 @@ import (
 // Streams of the Consumers, the DLQ of each Consumer with dead_letters(),
 // and the events in process with system.inflight.
 
-// consumerStreams are the Streams of the Consumers: a 'WORKQUEUE' Stream, a
-// 'LIMITS' Stream, and the Stream that the workers of the Consumers emit to
-// when they settle an event. Their limits are out of the reach of the load.
+// consumerStreams are the Streams of the Consumers: the Stream of c_work,
+// the Stream of c_fan and c_idle, and the Stream that the workers of the
+// Consumers emit to when they settle an event. Their limits are out of the
+// reach of the load.
 var consumerStreams = []streamSpec{
-	{name: "ev_cw", settings: "retention = 'WORKQUEUE', max_size = '16 MiB'", maxSize: 16 << 20, workQueue: true},
+	{name: "ev_cw", settings: "max_size = '16 MiB'", maxSize: 16 << 20},
 	{name: "ev_cl", settings: "max_size = '16 MiB'", maxSize: 16 << 20},
 	{name: "ev_out", settings: "max_size = '16 MiB'", maxSize: 16 << 20},
 }
@@ -87,44 +88,53 @@ const (
 	cwPadTable = "cw_pad"
 )
 
-// consumerSpec is a Consumer of the load: its name, its Stream, the
-// settings of its CREATE CONSUMER, and the definition that they give, with
-// no object IDs.
+// consumerSpec is a Consumer of the load: its name, its Stream, the START AT
+// and the settings of its CREATE CONSUMER, and the definition that they
+// give, with no object IDs.
 type consumerSpec struct {
-	name, stream, settings string
-	def                    catalog.Consumer
+	name, stream, start, settings string
+	def                           catalog.Consumer
+}
+
+// create returns the CREATE CONSUMER of c.
+func (c consumerSpec) create() string {
+	sql := "CREATE CONSUMER " + c.name + " ON " + c.stream + c.start
+	if c.settings != "" {
+		sql += " WITH (" + c.settings + ")"
+	}
+	return sql
 }
 
 // consumerSpecs are the Consumers of the load. c_work takes every event of
-// the 'WORKQUEUE' Stream, two at a time for each tenant, and its DLQ keeps
-// an event for a second. A server makes it deliver after its first pass over
-// the times of its Consumers, up to a second after its start. c_fan takes
-// the events of the 'LIMITS' Stream that become visible after its creation,
-// at once. c_idle takes some of them, and no worker attaches to it, so its
-// events wait for their deliveries for the whole run.
+// its Stream, two at a time for each tenant, and its DLQ keeps an event for
+// a second. A server makes it deliver after its first pass over the times
+// of its Consumers, up to a second after its start. c_fan takes the events
+// of its Stream that become visible after its creation, at once. c_idle
+// takes them too, and no worker attaches to it, so its events wait for
+// their deliveries for the whole run.
 var consumerSpecs = []consumerSpec{
 	{
-		name: cwWorkName, stream: cwWorkStream,
+		name: cwWorkName, stream: cwWorkStream, start: " START AT EARLIEST",
 		settings: "max_inflight_per_tenant = 2, ack_wait = '1 second', max_deliver = 3, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB'",
 		def: catalog.Consumer{
-			Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
 			HasDeadLetterMaxAge: true, DeadLetterMaxAge: time.Second.Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 		},
 	},
 	{
 		name: cwFanName, stream: cwFanStream,
-		settings: "filter = 'cw.#', max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
+		settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
 		def: catalog.Consumer{
-			Filter: "cw.#", StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
 			HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 		},
 	},
 	{
-		name: cwIdleName, stream: cwFanStream, settings: "filter = 'cw.paid.*'",
+		name: cwIdleName, stream: cwFanStream,
 		def: catalog.Consumer{
-			Filter: "cw.paid.*", StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+			StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: time.Second.Microseconds(), RetryDelayMaxMicros: (5 * time.Minute).Microseconds(),
 		},
 	},
@@ -172,10 +182,10 @@ func consumerAlterOf(prefix string) (consumerAlter, bool) {
 func consumerCreateSteps() []Step {
 	var out []Step
 	for _, s := range consumerStreams {
-		out = append(out, Step{SQL: "CREATE STREAM " + s.name + " (" + s.settings + ")"})
+		out = append(out, Step{SQL: s.create()})
 	}
 	for _, c := range consumerSpecs {
-		out = append(out, Step{SQL: "CREATE CONSUMER " + c.name + " ON " + c.stream + " (" + c.settings + ")"})
+		out = append(out, Step{SQL: c.create()})
 	}
 	return append(out,
 		Step{SQL: "CREATE TABLE " + cwTable + " (k STRING, PRIMARY KEY (k))"},
@@ -227,10 +237,7 @@ const (
 // random numbers of rng: a batch that emits events, or that truncates a
 // Stream of the Consumers.
 func (p *planner) consumerOp(rng *rand.Rand) txOp {
-	tn := ""
-	if rng.IntN(4) > 0 {
-		tn = p.tenants[rng.IntN(len(p.tenants))]
-	}
+	tn := p.tenants[rng.IntN(len(p.tenants))]
 	if rng.IntN(consumerTruncateOneIn) == 0 {
 		s := cwWorkStream
 		if rng.IntN(2) == 0 {
@@ -310,7 +317,7 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	w.ops = slices.Insert(w.ops, at, flood...)
 
 	w = &l.workers[rng.IntN(len(l.workers))]
-	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.eventsOf("", cwFanStream, cwBigType, bigEvents, bigPayload, ""))
+	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.eventsOf(p.tenants[rng.IntN(len(p.tenants))], cwFanStream, cwBigType, bigEvents, bigPayload, ""))
 
 	alter := consumerAlters[rng.IntN(len(consumerAlters))]
 	w = &l.workers[rng.IntN(len(l.workers))]
@@ -344,12 +351,8 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 }
 
 // dlqTenant returns the tenant of a SEEK, a REDRIVE, or a delete from a DLQ
-// of the load, with the random numbers of rng: no tenant in about one in
-// four, and else a tenant of the load.
+// of the load, with the random numbers of rng: a tenant of the load.
 func (p *planner) dlqTenant(rng *rand.Rand) string {
-	if rng.IntN(4) == 0 {
-		return ""
-	}
 	return p.tenants[rng.IntN(len(p.tenants))]
 }
 
@@ -417,7 +420,7 @@ func dlqSelection(rng *rand.Rand) string {
 	case 0:
 		out = " WHERE type = '" + []string{cwTermType, cwNakType, cwJobType}[rng.IntN(3)] + "'"
 	case 1:
-		out = " WHERE dead_letter_reason = '" + []string{"TERM", "MAX_DELIVER"}[rng.IntN(2)] + "'"
+		out = " WHERE _dead_letter_reason = '" + []string{"TERM", "MAX_DELIVER"}[rng.IntN(2)] + "'"
 	}
 	if rng.IntN(2) == 0 {
 		out += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
@@ -427,22 +430,18 @@ func dlqSelection(rng *rand.Rand) string {
 
 // consumerFinalReads returns the Queries that read the tables of the
 // effects, without a tenant ID and with each tenant ID of tenants, the
-// Streams of the Consumers and the DLQ of each Consumer, without a tenant ID
-// and with CROSS TENANT, and the events in process.
+// Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT,
+// and the events in process.
 func consumerFinalReads(tenants []string) []txOp {
 	ops := []txOp{{method: MethodQuery, steps: []Step{selectAll(cwTable)}}}
 	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{selectAll(cwTenantTable)}})
 	}
 	for _, s := range consumerStreams {
-		ops = append(ops,
-			txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}},
-			txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
 	}
 	for _, c := range consumerSpecs {
-		ops = append(ops,
-			txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM dead_letters(" + c.name + ")"}}},
-			txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.name + ")"}}})
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.name + ")"}}})
 	}
 	return append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: inflightRead}}})
 }

@@ -99,10 +99,13 @@ func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	if d == nil {
 		return errors.New("the entry has no definition of the Stream")
 	}
-	want := catalog.Stream{ID: d.ID, Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
-	if spec.workQueue {
-		want.Retention = catalog.RetentionWorkQueue
+	want := catalog.Stream{ID: d.ID, OnFull: catalog.OnFullReject}
+	if err := sameEventColumns(spec, d.Schema); err != nil {
+		return err
 	}
+	// sameEventColumns checks the columns of the events, which have the
+	// object IDs of the catalog.
+	want.Schema = d.Schema
 	if spec.dropOldest {
 		want.OnFull = catalog.OnFullDropOldest
 	}
@@ -120,6 +123,20 @@ func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 	want.Consumers = d.Consumers
 	if !reflect.DeepEqual(*d, want) {
 		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
+	}
+	return nil
+}
+
+// sameEventColumns returns an error when e is not the definition of the
+// events of the columns of the Stream spec: g, type, and payload, with
+// TENANT KEY (g) unless spec is global.
+func sameEventColumns(spec streamSpec, e catalog.EventSchema) error {
+	var names []string
+	for _, c := range e.Columns {
+		names = append(names, c.Name)
+	}
+	if !slices.Equal(names, []string{"g", "type", "payload"}) || e.HasTenant() == spec.global {
+		return fmt.Errorf("the events have the columns %v and the TENANT KEY %v, and the statement gives g, type, and payload, with TENANT KEY %v", names, e.HasTenant(), !spec.global)
 	}
 	return nil
 }
@@ -155,7 +172,28 @@ type committedEvent struct {
 
 // tag returns the tag of the event, which begins its payload, for the
 // messages.
-func (e *committedEvent) tag() string { return payloadTag(e.event.Payload) }
+func (e *committedEvent) tag() string {
+	_, payload := eventText(e.event)
+	return payloadTag([]byte(payload))
+}
+
+// payload returns the payload of the event, which its columns hold.
+func (e *committedEvent) payload() string {
+	_, payload := eventText(e.event)
+	return payload
+}
+
+// eventText returns the type and the payload of the event e of the load,
+// which the bytes of its columns hold, or a description of bytes that are
+// not such columns in place of each.
+func eventText(e logentry.StreamEvent) (typ, payload string) {
+	typ, payload, err := eventColumns(e.Payload)
+	if err != nil {
+		bad := fmt.Sprintf("<columns of %d bytes that do not decode: %v>", len(e.Payload), err)
+		return bad, bad
+	}
+	return typ, payload
+}
 
 // payloadTag returns the tag at the start of a payload of the load, or a
 // description of a payload without one.
@@ -193,7 +231,7 @@ func (e *committedEvent) scheduledIn(lo, hi logentry.LSN) bool {
 }
 
 // eventSize returns the size of the event e that the limits of a Stream
-// count: the bytes of its payload, and of the name and the value of each of
+// count: the bytes of its columns, and of the name and the value of each of
 // its headers.
 func eventSize(e logentry.StreamEvent) uint64 {
 	n := uint64(len(e.Payload))
@@ -328,7 +366,8 @@ func (v wantVis) visibleAt(emitted int64) int64 {
 // eventContent returns the content of the event e of the Stream name in the
 // form of a wantEvent, without its step.
 func eventContent(name string, e logentry.StreamEvent) wantEvent {
-	w := wantEvent{stream: name, typ: e.Type, hasKey: e.HasOrderingKey, orderingKey: e.OrderingKey, hasName: e.HasName, name: e.Name, payload: string(e.Payload), step: -1}
+	typ, payload := eventText(e)
+	w := wantEvent{stream: name, typ: typ, hasKey: e.HasOrderingKey, orderingKey: e.OrderingKey, hasName: e.HasName, name: e.Name, payload: payload, step: -1}
 	m := map[string]string{}
 	for _, h := range e.Headers {
 		m[h.Name] = h.Value
@@ -424,7 +463,7 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 
 // emitOf returns the event of the EMIT s with the parameters params. The
 // load writes each clause of an EMIT with a parameter, and returns the
-// column receipt, or the columns of committedReturning.
+// column _receipt, or the columns of committedReturning.
 func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	if s.From != nil {
 		return wantEvent{}, notRunForm("an EMIT with FROM")
@@ -453,8 +492,14 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 		return "", false, notRunForm("the %s of an EMIT of the kind %s", what, v.kind())
 	}
 	w := wantEvent{stream: s.Stream.Name.Name, step: -1}
+	if len(s.Values) != 1 || len(s.Columns) != 2 || s.Columns[0].Name != "type" || s.Columns[1].Name != "payload" {
+		return wantEvent{}, notRunForm("an EMIT of other columns than one row of type and payload")
+	}
 	var err error
-	if w.typ, _, err = text(s.Type, "TYPE"); err != nil {
+	if w.typ, _, err = text(s.Values[0][0], "type"); err != nil {
+		return wantEvent{}, err
+	}
+	if w.payload, _, err = text(s.Values[0][1], "payload"); err != nil {
 		return wantEvent{}, err
 	}
 	if s.OrderingKey != nil {
@@ -475,9 +520,6 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 			return wantEvent{}, err
 		}
 	}
-	if w.payload, _, err = text(s.Payload, "PAYLOAD"); err != nil {
-		return wantEvent{}, err
-	}
 	if len(s.Returning) > 0 {
 		var names []string
 		for _, item := range s.Returning {
@@ -488,7 +530,7 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 			names = append(names, c.Parts[0].Name)
 		}
 		switch strings.Join(names, ", ") {
-		case "receipt":
+		case "_receipt":
 		case committedReturning:
 			w.vis.committed = true
 		default:
@@ -892,7 +934,7 @@ func (c *txChecker) checkEmitResultsAt(i int, lsn logentry.LSN, add func(invaria
 	}
 	for k, w := range want {
 		got := op.Response.Emits[k]
-		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
+		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return ce.payload() == w.payload })
 		switch {
 		case idx < 0:
 			// The check of the entry reports a missing event that is not
@@ -981,7 +1023,7 @@ func (c *txChecker) checkReturnedReceiptsAt(i int, lsn logentry.LSN, res []StepR
 		if err != nil {
 			continue
 		}
-		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
+		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return ce.payload() == w.payload })
 		rows := res[j].Rows
 		width := 1
 		if w.vis.committed {
@@ -1092,9 +1134,9 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 		return slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == name })
 	}
 	idx := map[string]int{}
-	names := []string{"event_id", "seq", "emitted_at", "visible_at", "type", "tenant", "ordering_key", "name", "headers", "payload"}
+	names := []string{"_event_id", "_seq", "_emitted_at", "_visible_at", "type", "g", "_ordering_key", "_name", "_headers", "payload"}
 	if scheduled {
-		names = append(names, "receipt")
+		names = append(names, "_receipt")
 	}
 	for _, name := range names {
 		if idx[name] = col(name); idx[name] < 0 {
@@ -1124,7 +1166,7 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 	for _, row := range res.Rows {
 		var e readEvent
 		get := func(name string) Value { return row[idx[name]] }
-		if v := get("event_id"); v.UUID != nil {
+		if v := get("_event_id"); v.UUID != nil {
 			id, perr := uuidvalue.Parse(*v.UUID)
 			if perr != nil {
 				return nil, perr
@@ -1133,16 +1175,16 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 		} else {
 			return nil, errors.New("the event_id is not a UUID")
 		}
-		if v := get("seq"); v.Uint64 != nil {
+		if v := get("_seq"); v.Uint64 != nil {
 			e.seq = *v.Uint64
 		} else {
 			return nil, errors.New("the seq is not a UINT64")
 		}
 		var err error
-		if e.emitted, err = micros(get("emitted_at")); err != nil {
+		if e.emitted, err = micros(get("_emitted_at")); err != nil {
 			return nil, err
 		}
-		if e.visible, err = micros(get("visible_at")); err != nil {
+		if e.visible, err = micros(get("_visible_at")); err != nil {
 			return nil, err
 		}
 		if v := get("type"); v.String != nil {
@@ -1150,23 +1192,23 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 		} else {
 			return nil, errors.New("the type is not a STRING")
 		}
-		if e.hasTenant, e.tenant, err = optional(get("tenant")); err != nil {
+		if e.hasTenant, e.tenant, err = optional(get("g")); err != nil {
 			return nil, err
 		}
-		if e.hasKey, e.key, err = optional(get("ordering_key")); err != nil {
+		if e.hasKey, e.key, err = optional(get("_ordering_key")); err != nil {
 			return nil, err
 		}
-		if e.hasName, e.name, err = optional(get("name")); err != nil {
+		if e.hasName, e.name, err = optional(get("_name")); err != nil {
 			return nil, err
 		}
 		if scheduled {
-			if v := get("receipt"); v.String != nil {
+			if v := get("_receipt"); v.String != nil {
 				e.receipt = *v.String
 			} else {
 				return nil, errors.New("the receipt is not a STRING")
 			}
 		}
-		v := get("headers")
+		v := get("_headers")
 		if v.Map == nil {
 			return nil, errors.New("the headers are not a Map")
 		}
@@ -1191,6 +1233,7 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 // committed event ce, or "".
 func sameEvent(e readEvent, ce *committedEvent) string {
 	ev := ce.event
+	evType, evPayload := eventText(ev)
 	headers := map[string]string{}
 	for _, h := range ev.Headers {
 		headers[h.Name] = h.Value
@@ -1200,8 +1243,8 @@ func sameEvent(e readEvent, ce *committedEvent) string {
 		return fmt.Sprintf("the sequence number %d, and its entry gives it %d", e.seq, ev.Seq)
 	case e.emitted != ev.EmittedAt || e.visible != ev.VisibleAt:
 		return fmt.Sprintf("the emitted_at %d and the visible_at %d, and its entry gives it %d and %d", e.emitted, e.visible, ev.EmittedAt, ev.VisibleAt)
-	case e.typ != ev.Type, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey, e.hasName != ev.HasName, e.name != ev.Name,
-		e.headers != headersText(headers), e.payload != string(ev.Payload):
+	case e.typ != evType, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey, e.hasName != ev.HasName, e.name != ev.Name,
+		e.headers != headersText(headers), e.payload != evPayload:
 		return "another type, ordering key, name, headers, or payload than its entry gives it"
 	case e.hasTenant != ev.HasTenant || e.tenant != ev.Tenant:
 		return fmt.Sprintf("%s, and its entry gives it %s", describeTenant(e.hasTenant, e.tenant), describeTenant(ev.HasTenant, ev.Tenant))
@@ -1314,17 +1357,17 @@ func wholeRead(q *syntax.Query, step Step) bool {
 }
 
 // checkReadOrder checks the read statement j of operation i of the Stream
-// name: with ORDER BY seq or ORDER BY visible_at, the events come in the
-// order of that column, and with WHERE seq >= ?, each has a sequence number
+// name: with ORDER BY _seq or ORDER BY _visible_at, the events come in the
+// order of that column, and with WHERE _seq >= ?, each has a sequence number
 // from the parameter. Another read is a violation of TX-3.
 func (c *txChecker) checkReadOrder(i, j int, name string, read []readEvent) {
 	op := c.ops[i]
 	q := c.statements[i][j].(*syntax.Query)
 	if len(q.OrderBy) > 0 {
 		key := func(e readEvent) int64 { return int64(e.seq) }
-		column := "seq"
-		if r, ok := q.OrderBy[0].Expr.(*syntax.ColumnRef); ok && len(r.Parts) == 1 && r.Parts[0].Name == "visible_at" {
-			key, column = func(e readEvent) int64 { return e.visible }, "visible_at"
+		column := "_seq"
+		if r, ok := q.OrderBy[0].Expr.(*syntax.ColumnRef); ok && len(r.Parts) == 1 && r.Parts[0].Name == "_visible_at" {
+			key, column = func(e readEvent) int64 { return e.visible }, "_visible_at"
 		}
 		for k := 1; k < len(read); k++ {
 			if key(read[k]) < key(read[k-1]) {

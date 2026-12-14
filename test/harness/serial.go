@@ -481,7 +481,7 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the state after the serial run has the Stream %s, and the state of the run does not", name))
 		case da != db:
 			vs = append(vs, serialViolation("the Stream %s has another definition in the state of the run than in the state after the serial run", name))
-		case name == keepStream && !slices.Equal(a.streamEvents[name], b.streamEvents[name]):
+		case (name == keepStream || name == globalKeepStream) && !slices.Equal(a.streamEvents[name], b.streamEvents[name]):
 			vs = append(vs, serialViolation("the Stream %s has other events in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", a.streamEvents[name], "the serial run", b.streamEvents[name])))
 		}
 	}

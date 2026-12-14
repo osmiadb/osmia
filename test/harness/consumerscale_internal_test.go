@@ -23,7 +23,7 @@ import (
 func TestAScaleNodeRunsNoBackgroundWorkWhileTimePasses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		s, closeNode, err := openScaleNode(t.Context(), dir, 0, "CREATE STREAM st (retention = 'WORKQUEUE')", "CREATE CONSUMER c ON st")
+		s, closeNode, err := openScaleNode(t.Context(), dir, 0, createTenantType, "CREATE STREAM st "+loadEventColumns, "CREATE CONSUMER c ON st")
 		if err != nil {
 			t.Fatal(err)
 		}

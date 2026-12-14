@@ -41,6 +41,7 @@ func createQueue(t *testing.T, n *Node, name string, q catalog.Queue) catalog.Ob
 // testQueueDef returns a global Queue with a max_size of 1 MiB.
 func testQueueDef() catalog.Queue {
 	return catalog.Queue{
+		Schema:     withPayload(catalog.EventSchema{}),
 		HasMaxSize: true, MaxSizeBytes: catalog.StreamMaxSizeMinBytes, MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20,
 		MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
@@ -56,7 +57,7 @@ func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
 		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 			Stream: logentry.StreamID(q.ID),
 			Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
-			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Type: "job", Payload: bytes.Repeat([]byte{b}, size)},
+			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Payload: eventPayload(t, q.Schema, "", bytes.Repeat([]byte{b}, size))},
 		}},
 	})
 	if err != nil {
@@ -100,8 +101,8 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if err := emitQueue(t, n, q, 1, 700<<10); err != nil {
 			t.Fatal(err)
 		}
-		if err := emitQueue(t, n, q, 2, 700<<10); reasonOf(err) != reasons.StreamFull {
-			t.Fatalf("an EMIT over the max_size of the queue = %v, want STREAM_FULL", err)
+		if err := emitQueue(t, n, q, 2, 700<<10); reasonOf(err) != reasons.BufferFull {
+			t.Fatalf("an EMIT over the max_size of the queue = %v, want BUFFER_FULL", err)
 		}
 		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
@@ -119,8 +120,8 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.EventID != ([16]byte{0x07, 15: 1}) || d.DeliverCount != 1 || len(d.Payload) != 700<<10 {
-			t.Fatalf("the delivery of the queue is %x with %d deliveries and %d bytes, want the event", d.EventID, d.DeliverCount, len(d.Payload))
+		if d.EventID != ([16]byte{0x07, 15: 1}) || d.DeliverCount != 1 || len(payloadOf(d)) != 700<<10 {
+			t.Fatalf("the delivery of the queue is %x with %d deliveries and %d bytes, want the event", d.EventID, d.DeliverCount, len(payloadOf(d)))
 		}
 		if err := settleSQL(t, n, "ACK ON jobs $p1", d.Receipt, tenant.Key{}); err != nil {
 			t.Fatalf("the ACK of the delivery of the queue = %v", err)

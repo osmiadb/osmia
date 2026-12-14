@@ -30,9 +30,6 @@ import (
 //     seq. The value is a StreamByEmittedAtValue.
 //   - 0x03, the visible events by visible_at: prefix || 0x03 || visible_at ||
 //     seq. The value is a StreamByVisibleAtValue.
-//   - 0x04, the visible events of a 'WORKQUEUE' Stream that no Consumer
-//     took: prefix || 0x04 || visible_at || seq. The value is empty: the key
-//     of the event by visible_at with the same parts holds the event.
 //   - 0x10, the scheduled events by event ID: prefix || 0x10 || event_id.
 //     The value is a StreamScheduled.
 //   - 0x11, the scheduled events by visible_at: prefix || 0x11 ||
@@ -58,9 +55,6 @@ import (
 //     tenants with events (StreamOwnerTenant), and the Consumers that hold
 //     positions for a tenant (StreamOwnerConsumer). Two Consumers can hold
 //     the same position, so the key of a Consumer has its ID.
-//   - 0x04, the oldest event that no Consumer took of each tenant of a
-//     'WORKQUEUE' Stream with such events: prefix || 0x04 || visible_at ||
-//     seq. The value is the tenant part.
 //
 // A sequence number, a position, a consumer ID, and an event ID are 8, 8,
 // 8, and 16 bytes in big endian order, and a time in microseconds since the
@@ -80,7 +74,6 @@ const (
 	streamBySeqMark          byte = 0x01
 	streamByEmittedAtMark    byte = 0x02
 	streamByVisibleAtMark    byte = 0x03
-	streamUnmatchedMark      byte = 0x04
 	streamSchedByIDMark      byte = 0x10
 	streamSchedByTimeMark    byte = 0x11
 	streamSchedByNameMark    byte = 0x12
@@ -90,11 +83,10 @@ const (
 
 // The bytes after the prefix of a key of the kind stream_meta.
 const (
-	streamShardStatsMark     byte = 0x00
-	streamShardAgeMark       byte = 0x01
-	streamShardSchedMark     byte = 0x02
-	streamShardMinPosMark    byte = 0x03
-	streamShardUnmatchedMark byte = 0x04
+	streamShardStatsMark  byte = 0x00
+	streamShardAgeMark    byte = 0x01
+	streamShardSchedMark  byte = 0x02
+	streamShardMinPosMark byte = 0x03
 )
 
 // StreamOwner is an owner of the positions of a Stream on a shard, in a key
@@ -133,8 +125,8 @@ const (
 	streamBySeqValueSize       = 8 + 4 + 8 + 8
 	streamByEmittedAtValueSize = 8 + 4 + 8
 	streamEventIDValueSize     = 16
-	streamTenantStatsValueSize = 10 * 8
-	streamShardStatsValueSize  = 6 * 8
+	streamTenantStatsValueSize = 9 * 8
+	streamShardStatsValueSize  = 5 * 8
 )
 
 // streamEventKey returns the prefix of the keys of the kind stream_event of
@@ -175,15 +167,13 @@ func (k StreamTenantKeys) Span() Span { return prefixSpan(k.prefix) }
 // (StreamTenantStatsKey).
 func (k StreamTenantKeys) StatsKey() []byte { return markKey(k.prefix, streamTenantStatsMark) }
 
-// BySeqSpan, ByVisibleAtSpan, SchedByTimeSpan, SchedBySeqSpan, and
-// UnmatchedSpan return the ranges of StreamBySeqSpan,
-// StreamByVisibleAtSpan, StreamSchedByTimeSpan, StreamSchedBySeqSpan, and
-// StreamUnmatchedSpan.
+// BySeqSpan, ByVisibleAtSpan, SchedByTimeSpan, and SchedBySeqSpan return
+// the ranges of StreamBySeqSpan, StreamByVisibleAtSpan,
+// StreamSchedByTimeSpan, and StreamSchedBySeqSpan.
 func (k StreamTenantKeys) BySeqSpan() Span       { return k.span(streamBySeqMark) }
 func (k StreamTenantKeys) ByVisibleAtSpan() Span { return k.span(streamByVisibleAtMark) }
 func (k StreamTenantKeys) SchedByTimeSpan() Span { return k.span(streamSchedByTimeMark) }
 func (k StreamTenantKeys) SchedBySeqSpan() Span  { return k.span(streamSchedBySeqMark) }
-func (k StreamTenantKeys) UnmatchedSpan() Span   { return k.span(streamUnmatchedMark) }
 
 // streamEventSpan returns the range of the keys of the kind stream_event of
 // the stream and the tenant with mark after their prefix.
@@ -590,63 +580,6 @@ func StreamShardMinPosSpan(streamID uint64) Span {
 	return prefixSpan(append(StreamMetaPrefix(streamID), streamShardMinPosMark))
 }
 
-// StreamUnmatchedKey returns the key of the visible event of a 'WORKQUEUE'
-// stream and the tenant that no Consumer took, which became visible at
-// visibleAt, in microseconds since the Unix epoch, and has the sequence
-// number seq.
-func StreamUnmatchedKey(streamID uint64, tenant Tenant, visibleAt int64, seq uint64) ([]byte, error) {
-	key, err := streamEventKey(streamID, tenant, streamUnmatchedMark)
-	if err != nil {
-		return nil, err
-	}
-	return appendTimeSeq(key, visibleAt, seq), nil
-}
-
-// DecodeStreamUnmatchedKey reads a key that StreamUnmatchedKey made.
-func DecodeStreamUnmatchedKey(key []byte) (streamID uint64, tenant Tenant, visibleAt int64, seq uint64, err error) {
-	streamID, tenant, rest, err := cutStreamEventKey(key, streamUnmatchedMark, "of a visible event that no Consumer took")
-	if err != nil {
-		return 0, Tenant{}, 0, 0, err
-	}
-	visibleAt, seq, err = decodeTimeSeq(rest, "of the visible events that no Consumer took")
-	return streamID, tenant, visibleAt, seq, err
-}
-
-// StreamUnmatchedSpan returns the range of the keys of the visible events of
-// the stream and the tenant that no Consumer took.
-func StreamUnmatchedSpan(streamID uint64, tenant Tenant) (Span, error) {
-	k, err := NewStreamTenantKeys(streamID, tenant)
-	if err != nil {
-		return Span{}, err
-	}
-	return k.UnmatchedSpan(), nil
-}
-
-// StreamShardUnmatchedKey returns the key of the oldest event that no
-// Consumer took of a tenant of the stream, which became visible at
-// visibleAt, in microseconds since the Unix epoch, and has the sequence
-// number seq.
-func StreamShardUnmatchedKey(streamID uint64, visibleAt int64, seq uint64) []byte {
-	return appendTimeSeq(append(StreamMetaPrefix(streamID), streamShardUnmatchedMark), visibleAt, seq)
-}
-
-// DecodeStreamShardUnmatchedKey reads a key that StreamShardUnmatchedKey
-// made.
-func DecodeStreamShardUnmatchedKey(key []byte) (streamID uint64, visibleAt int64, seq uint64, err error) {
-	streamID, rest, err := cutStreamMetaKey(key, streamShardUnmatchedMark, 16, "of the oldest event that no Consumer took of a tenant")
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	visibleAt, seq, err = decodeTimeSeq(rest, "of the oldest events that no Consumer took")
-	return streamID, visibleAt, seq, err
-}
-
-// StreamShardUnmatchedSpan returns the range of the keys of the oldest
-// events that no Consumer took of the tenants of the stream.
-func StreamShardUnmatchedSpan(streamID uint64) Span {
-	return prefixSpan(append(StreamMetaPrefix(streamID), streamShardUnmatchedMark))
-}
-
 // EncodeStreamTenantPart returns the tenant part of the tenant, as a
 // stream_event key has it: the value of a key of the oldest visible event,
 // of the next scheduled event, of the lowest position of an owner, and of
@@ -750,7 +683,6 @@ type StreamByVisibleAtValue struct {
 	// Unix epoch.
 	EmittedAt int64
 	EventID   [16]byte
-	Type      string
 	// HasOrderingKey says whether the event has an ordering key, and
 	// OrderingKey is the key when it has one.
 	HasOrderingKey bool
@@ -760,10 +692,9 @@ type StreamByVisibleAtValue struct {
 // EncodeStreamByVisibleAtValue returns the value of a key of a visible event
 // by visible_at.
 func EncodeStreamByVisibleAtValue(v StreamByVisibleAtValue) []byte {
-	out := make([]byte, 0, 8+4+8+16+2*binary.MaxVarintLen64+1+len(v.Type)+len(v.OrderingKey))
+	out := make([]byte, 0, 8+4+8+16+binary.MaxVarintLen64+1+len(v.OrderingKey))
 	out = appendTime(appendRef(out, v.StreamEventRef), v.EmittedAt)
 	out = append(out, v.EventID[:]...)
-	out = appendField(out, v.Type)
 	return appendOptional(out, v.HasOrderingKey, v.OrderingKey)
 }
 
@@ -776,7 +707,6 @@ func DecodeStreamByVisibleAtValue(value []byte) (StreamByVisibleAtValue, error) 
 	}
 	v := StreamByVisibleAtValue{StreamEventRef: decodeRef(value), EmittedAt: decodeTime(value[12:]), EventID: [16]byte(value[20:fixed])}
 	r := fieldReader{rest: value[fixed:], what: "a visible event by visible_at"}
-	v.Type = r.field()
 	v.HasOrderingKey, v.OrderingKey = r.optional()
 	return v, r.end()
 }
@@ -800,7 +730,6 @@ type StreamScheduled struct {
 	// it has one.
 	HasName bool
 	Name    string
-	Type    string
 	// HasOrderingKey says whether the event has an ordering key, and
 	// OrderingKey is the key when it has one.
 	HasOrderingKey bool
@@ -810,12 +739,11 @@ type StreamScheduled struct {
 // EncodeStreamScheduled returns the value of a key of a scheduled event by
 // event ID.
 func EncodeStreamScheduled(v StreamScheduled) []byte {
-	out := make([]byte, 0, 8+4+5*8+3*binary.MaxVarintLen64+2+len(v.Name)+len(v.Type)+len(v.OrderingKey))
+	out := make([]byte, 0, 8+4+5*8+2*binary.MaxVarintLen64+2+len(v.Name)+len(v.OrderingKey))
 	out = binary.BigEndian.AppendUint64(appendRef(out, v.StreamEventRef), v.Seq)
 	out = appendTime(appendTime(appendTime(out, v.EmittedAt), v.VisibleAt), v.AfterMicros)
 	out = binary.BigEndian.AppendUint64(out, v.Token)
 	out = appendOptional(out, v.HasName, v.Name)
-	out = appendField(out, v.Type)
 	return appendOptional(out, v.HasOrderingKey, v.OrderingKey)
 }
 
@@ -835,7 +763,6 @@ func DecodeStreamScheduled(value []byte) (StreamScheduled, error) {
 	}
 	r := fieldReader{rest: value[fixed:], what: "a scheduled event by event ID"}
 	v.HasName, v.Name = r.optional()
-	v.Type = r.field()
 	v.HasOrderingKey, v.OrderingKey = r.optional()
 	return v, r.end()
 }
@@ -944,9 +871,6 @@ type StreamTenantStats struct {
 	// or scheduled: the part of the key of the tenant among the lowest
 	// positions of the live events of the stream.
 	MinLivePos uint64
-	// UnmatchedCount is the number of the visible events of a 'WORKQUEUE'
-	// stream that no Consumer took, of the VisibleCount events.
-	UnmatchedCount uint64
 }
 
 // Events returns the number of the events of s, visible and scheduled, and
@@ -967,8 +891,7 @@ func EncodeStreamTenantStats(s StreamTenantStats) []byte {
 	v = binary.BigEndian.AppendUint64(v, s.ScheduledBytes)
 	v = appendTime(v, s.NextScheduledAt)
 	v = binary.BigEndian.AppendUint64(v, s.NextScheduledSeq)
-	v = binary.BigEndian.AppendUint64(v, s.MinLivePos)
-	return binary.BigEndian.AppendUint64(v, s.UnmatchedCount)
+	return binary.BigEndian.AppendUint64(v, s.MinLivePos)
 }
 
 // DecodeStreamTenantStats reads a value that EncodeStreamTenantStats made.
@@ -986,7 +909,6 @@ func DecodeStreamTenantStats(value []byte) (StreamTenantStats, error) {
 		NextScheduledAt:  decodeTime(value[48:]),
 		NextScheduledSeq: binary.BigEndian.Uint64(value[56:]),
 		MinLivePos:       binary.BigEndian.Uint64(value[64:]),
-		UnmatchedCount:   binary.BigEndian.Uint64(value[72:]),
 	}, nil
 }
 
@@ -1004,9 +926,6 @@ type StreamShardStats struct {
 	// ScheduledBytes the sum of their sizes.
 	ScheduledCount uint64
 	ScheduledBytes uint64
-	// UnmatchedCount is the number of the visible events of a 'WORKQUEUE'
-	// stream that no Consumer took, of the VisibleCount events.
-	UnmatchedCount uint64
 }
 
 // Events returns the number of the events of s, visible and scheduled, and
@@ -1023,8 +942,7 @@ func EncodeStreamShardStats(s StreamShardStats) []byte {
 	v = binary.BigEndian.AppendUint64(v, s.VisibleCount)
 	v = binary.BigEndian.AppendUint64(v, s.VisibleBytes)
 	v = binary.BigEndian.AppendUint64(v, s.ScheduledCount)
-	v = binary.BigEndian.AppendUint64(v, s.ScheduledBytes)
-	return binary.BigEndian.AppendUint64(v, s.UnmatchedCount)
+	return binary.BigEndian.AppendUint64(v, s.ScheduledBytes)
 }
 
 // DecodeStreamShardStats reads a value that EncodeStreamShardStats made.
@@ -1038,6 +956,5 @@ func DecodeStreamShardStats(value []byte) (StreamShardStats, error) {
 		VisibleBytes:   binary.BigEndian.Uint64(value[16:]),
 		ScheduledCount: binary.BigEndian.Uint64(value[24:]),
 		ScheduledBytes: binary.BigEndian.Uint64(value[32:]),
-		UnmatchedCount: binary.BigEndian.Uint64(value[40:]),
 	}, nil
 }

@@ -180,12 +180,21 @@ func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
 		EventId:      uuid.UUID(d.EventID).String(),
 		Seq:          d.Seq,
 		EmittedAt:    timestamppb.New(d.EmittedAt),
-		Type:         d.Type,
 		DeliverCount: d.DeliverCount,
-		Payload:      d.Payload,
+		DeferCount:   d.DeferCount,
 		OrderingKey:  d.OrderingKey,
 		RedriveCount: d.RedriveCount,
 		AckWait:      durationpb.New(d.AckWait),
+		Columns:      make([]*osmiav1.Column, len(d.Columns)),
+		Values:       make([]*osmiav1.Value, len(d.Columns)),
+		CausedBy:     make([]string, len(d.CausedBy)),
+	}
+	for i, c := range d.Columns {
+		m.Columns[i] = &osmiav1.Column{Name: c.Name, Type: c.Type.String()}
+		m.Values[i] = value(d.Values[i], c.Type)
+	}
+	for i, id := range d.CausedBy {
+		m.CausedBy[i] = uuid.UUID(id).String()
 	}
 	if d.HasTenant {
 		m.Tenant = &osmiav1.TenantKey{Type: d.TenantType, Id: d.Tenant}

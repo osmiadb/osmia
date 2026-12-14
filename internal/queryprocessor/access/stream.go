@@ -59,13 +59,13 @@ func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID s
 // makes a read of one tenant read the events of every tenant of its shard.
 const defectStreamIgnoresTenant = "stream_ignores_tenant"
 
-// WroteStream adds to the transaction the condition that the Stream s still
-// exists at the commit. A statement calls it once, after it gave the
-// transaction an operation on the events of s. A transaction that emitted
-// events to a Stream, which another transaction dropped after its snapshot,
-// fails with OBJECT_NOT_FOUND.
+// WroteStream adds to the transaction the condition that the Stream or the
+// Queue s still exists at the commit. A statement calls it once, after it
+// gave the transaction an operation on the events of s. A transaction that
+// emitted events to an object, which another transaction dropped after its
+// snapshot, fails with OBJECT_NOT_FOUND.
 func WroteStream(tx Txn, s catalog.StreamRef) {
-	tx.Require(eventsExist{id: s.Def.ID, objectType: catalog.ObjectStream, name: s.Name})
+	tx.Require(eventsExist{id: s.ID, objectType: s.ObjectType(), name: s.Name})
 }
 
 // WroteQueue adds to the transaction the condition that the Queue id, whose
@@ -99,12 +99,9 @@ func (c eventsExist) Check(state txn.State) error {
 
 // The limits of an event.
 const (
-	// eventMaxBytes is the most bytes of the payload and of the names and
-	// the values of the headers of one event.
+	// eventMaxBytes is the most bytes of the typed columns and of the names
+	// and the values of the headers of one event.
 	eventMaxBytes = 1 << 20
-	// typeMaxBytes and typeMaxSegments bound the TYPE of an event.
-	typeMaxBytes    = commitrequest.MaxEventTypeBytes
-	typeMaxSegments = 16
 	// headersMax is the most headers of an event, headerNameMaxBytes the
 	// longest name of a header, and headersMaxBytes the most bytes of the
 	// names and the values of the headers of an event.
@@ -115,35 +112,67 @@ const (
 	orderingKeyMaxBytes = commitrequest.MaxOrderingKeyBytes
 )
 
-// Event is an event as an EMIT or a structured Emit gives it, before the
-// checks of its parts. The tenant of the event is the tenant that the rules
-// of the transaction gave it.
+// Event is an event as an EMIT gives it, before the checks of its parts:
+// the values of the columns of the EventSchema of its object, in their
+// order, and its ordering key and its headers.
 type Event struct {
-	Type           string
-	HasTenant      bool
-	TenantTypeID   uint64
-	Tenant         string
+	Values         []types.Value
 	HasOrderingKey bool
 	OrderingKey    string
 	Headers        []logentry.StreamHeader
-	Payload        []byte
 }
 
-// NewEvent checks the parts of the event e that a statement or a structured
-// Emit gives to the Stream s, and returns the event with the ID id, as the
-// Stream layer keeps it. The Adjudicator gives it its sequence number and
-// its times at the commit. It fails with INVALID_VALUE when a part breaks
-// its rule, and with SIZE_LIMIT_EXCEEDED when the payload and the headers
-// are larger than an event takes. The headers of the result are in the
-// order of the bytes of their names.
+// NewEvent checks the parts of the event e that a statement gives to the
+// Stream or the Queue s, and returns the event with the ID id, as the Stream
+// layer keeps it: its columns in the encoding of EncodeEventColumns, and
+// the tenant of the transaction for an object with TENANT KEY. The
+// Adjudicator gives it its sequence number and its times at the commit.
+//
+// It fails with NOT_NULL_VIOLATION when a column that does not allow NULL
+// has NULL, with TENANT_MISMATCH when the column of TENANT KEY has another
+// tenant than the transaction, with INVALID_VALUE when a value or a part
+// breaks its rule, and with SIZE_LIMIT_EXCEEDED when the columns and the
+// headers are larger than an event takes. The headers of the result are in
+// the order of the bytes of their names.
 func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, error) {
-	if err := checkEventType(e.Type); err != nil {
-		return logentry.StreamEvent{}, err
+	cols := s.Events.Columns
+	if len(e.Values) != len(cols) {
+		return logentry.StreamEvent{}, fmt.Errorf("an event of the %s %s has %d values, and its definition has %d columns", strings.ToLower(s.ObjectType()), s.Name, len(e.Values), len(cols))
+	}
+	for j, c := range cols {
+		v := e.Values[j]
+		if v.IsNull() {
+			if !allowsNull(c) {
+				//msgcheck:allow the message and the metadata hold the kind and the name of an object and the name of a column, which the rule allows
+				return logentry.StreamEvent{}, dberr.New(reasons.NotNullViolation, fmt.Sprintf("the column %s of the %s %s does not allow NULL", c.Name, strings.ToLower(s.ObjectType()), s.Name),
+					//msgcheck:allow the type and the name of an object are allowed in an error
+					dberr.Field(reasons.MetadataObjectType, s.ObjectType()), dberr.Field(reasons.MetadataObjectName, s.Name),
+					//msgcheck:allow the name of a column is allowed in an error
+					dberr.Field(reasons.MetadataColumn, c.Name))
+			}
+			continue
+		}
+		if err := c.Type.Check(v); err != nil {
+			var de *dberr.Error
+			if !errors.As(err, &de) {
+				return logentry.StreamEvent{}, fmt.Errorf("an event of the %s %d: the column %q: %w", strings.ToLower(s.ObjectType()), s.ID, c.Name, err)
+			}
+			//msgcheck:allow the text holds the names of a column and an object, which the rule allows
+			return logentry.StreamEvent{}, de.Within(fmt.Sprintf("the value of the column %s of the %s %s", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+		}
+	}
+	out := logentry.StreamEvent{EventID: id}
+	if s.Events.HasTenant() {
+		if err := checkEventTenant(s, e.Values); err != nil {
+			return logentry.StreamEvent{}, err
+		}
+		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
 	}
 	if e.HasOrderingKey {
 		if err := checkOrderingKey(e.OrderingKey); err != nil {
 			return logentry.StreamEvent{}, err
 		}
+		out.HasOrderingKey, out.OrderingKey = true, e.OrderingKey
 	}
 	headers := slices.Clone(e.Headers)
 	slices.SortFunc(headers, func(a, b logentry.StreamHeader) int { return strings.Compare(a.Name, b.Name) })
@@ -151,65 +180,53 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	if size := len(e.Payload) + headerBytes; size > eventMaxBytes {
-		//msgcheck:allow the message holds the name of a stream and sizes, which the rule allows
-		return logentry.StreamEvent{}, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("an event of the stream %s has %d bytes of payload and headers, more than the limit of %d bytes of an event", s.Name, size, eventMaxBytes),
+	payload, err := EncodeEventColumns(cols, e.Values)
+	if err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	if size := len(payload) + headerBytes; size > eventMaxBytes {
+		//msgcheck:allow the message holds the kind and the name of an object and sizes, which the rule allows
+		return logentry.StreamEvent{}, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", strings.ToLower(s.ObjectType()), s.Name, size, eventMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "event"))
 	}
-	return logentry.StreamEvent{
-		EventID:        id,
-		Type:           e.Type,
-		HasTenant:      e.HasTenant,
-		TenantTypeID:   e.TenantTypeID,
-		Tenant:         e.Tenant,
-		HasOrderingKey: e.HasOrderingKey,
-		OrderingKey:    e.OrderingKey,
-		Headers:        headers,
-		Payload:        e.Payload,
-	}, nil
+	out.Headers, out.Payload = headers, payload
+	return out, nil
+}
+
+// checkEventTenant fails with TENANT_MISMATCH when the column of TENANT KEY
+// of the values of an event of s has another tenant than the transaction,
+// and with INVALID_VALUE when its value breaks the rule of tenant IDs. The
+// value is not NULL: the column does not allow NULL.
+func checkEventTenant(s catalog.StreamRef, values []types.Value) error {
+	pos, found := s.Events.ColumnIndex(s.Events.TenantColumn)
+	if !found {
+		return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
+	}
+	c := s.Events.Columns[pos]
+	got, err := tenant.Of(uint64(s.Events.TenantType), values[pos], "the tenant column "+c.Name+" of an event of the "+strings.ToLower(s.ObjectType())+" "+s.Name)
+	if err != nil {
+		return err
+	}
+	if got != s.Tenant {
+		//msgcheck:allow the message holds the names of a column and an object, which the rule allows
+		return dberr.New(reasons.TenantMismatch, fmt.Sprintf("the tenant column %s of an event of the %s %s has another tenant ID than the transaction; a transaction with a tenant ID emits only the events of its tenant", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+	}
+	return nil
 }
 
 // EventWriteSize returns the size of the event e that the writes of a
 // transaction count: its ID, its sequence number and its two times, and the
 // bytes of its parts.
 func EventWriteSize(e logentry.StreamEvent) int {
-	n := 16 + 3*8 + len(e.Type) + len(e.Tenant) + len(e.OrderingKey) + len(e.Name) + len(e.Payload)
+	n := 16 + 3*8 + len(e.Tenant) + len(e.OrderingKey) + len(e.Name) + len(e.Payload)
 	for _, h := range e.Headers {
 		n += len(h.Name) + len(h.Value)
 	}
 	return n
 }
 
-// checkEventType checks the TYPE of an event: 1 to typeMaxBytes bytes, at
-// most typeMaxSegments segments that '.' separates, each of the lower case
-// letters, the digits, '_', and '-', and not empty. A TYPE that begins with
-// '_' is the DB's.
-func checkEventType(t string) error {
-	switch {
-	case t == "":
-		return dberr.New(reasons.InvalidValue, "the TYPE of the event is empty; a TYPE has at least one character")
-	case len(t) > typeMaxBytes:
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the TYPE of the event has %d bytes, more than the limit of %d bytes", len(t), typeMaxBytes))
-	case t[0] == '_':
-		return dberr.New(reasons.InvalidValue, "the TYPE of the event begins with _, and the DB keeps such types for its own events")
-	}
-	segments := strings.Split(t, ".")
-	if len(segments) > typeMaxSegments {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the TYPE of the event has %d segments, more than the limit of %d segments", len(segments), typeMaxSegments))
-	}
-	for i, seg := range segments {
-		if seg == "" {
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the segment %d of the TYPE of the event is empty; write a name between two dots", i+1))
-		}
-		if at := strings.IndexFunc(seg, func(r rune) bool { return !nameChar(r) }); at >= 0 {
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the segment %d of the TYPE of the event has a character that a TYPE does not take; a segment has the lower case letters, the digits, _, and -", i+1))
-		}
-	}
-	return nil
-}
-
-// nameChar reports whether r is a character of a segment of a TYPE and of
-// the name of a header: a lower case letter, a digit, '_', or '-'.
+// nameChar reports whether r is a character of the name of a header: a
+// lower case letter, a digit, '_', or '-'.
 func nameChar(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-'
 }
@@ -234,8 +251,9 @@ func checkOrderingKey(k string) error {
 // their names, and returns the bytes of their names and values. Two headers
 // of one name fail with INVALID_REQUEST, and the other rules with
 // INVALID_VALUE: at most headersMax headers, each name of 1 to
-// headerNameMaxBytes bytes of the characters of a name that does not begin
-// with '_', and at most headersMaxBytes bytes in all.
+// headerNameMaxBytes bytes of the characters of a name, and at most
+// headersMaxBytes bytes in all. The headers belong to the user: the DB
+// keeps no name of a header for itself.
 func checkHeaders(headers []logentry.StreamHeader) (int, error) {
 	if len(headers) > headersMax {
 		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has %d headers, more than the limit of %d headers", len(headers), headersMax))
@@ -250,8 +268,6 @@ func checkHeaders(headers []logentry.StreamHeader) (int, error) {
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header with an empty name")
 		case len(h.Name) > headerNameMaxBytes:
 			return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("the event has a header whose name has %d bytes, more than the limit of %d bytes", len(h.Name), headerNameMaxBytes))
-		case h.Name[0] == '_':
-			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose name begins with _, and the DB keeps such names for its own headers")
 		case strings.IndexFunc(h.Name, func(r rune) bool { return !nameChar(r) }) >= 0:
 			return 0, dberr.New(reasons.InvalidValue, "the event has a header whose name has a character that a name of a header does not take; a name has the lower case letters, the digits, _, and -")
 		case !utf8.ValidString(h.Value):
@@ -282,32 +298,55 @@ type StreamReader interface {
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 }
 
-// StreamRange is what a scan of the events of a Stream reads. A read of
-// every tenant reads the keys of the Stream of each tenant, and a read of
-// one tenant, or of the events with no tenant, reads a range of one of its
-// indexes.
+// StreamRange is what a scan of the events of a Stream or a Queue reads. A
+// read of every tenant reads the keys of the object of each tenant, and a
+// read of one tenant, or of the events with no tenant, reads a range of one
+// of its indexes.
 type StreamRange struct {
 	// Every is true for a read of the events of every tenant, without the
 	// events with no tenant. Tenant is the tenant of the events of another
 	// read.
 	Every  bool
 	Tenant keyspace.Tenant
-	// ByTime is true for a read of the index by emitted_at, and false for a
-	// read of the index by sequence number.
-	ByTime bool
+	// Index is the index that the read takes. A read of the visible events
+	// takes the index by sequence number or by emitted_at.
+	Index catalog.EventIndex
 	// SeqLower and SeqUpper bound the sequence numbers of a read by
-	// sequence number, and TimeLower and TimeUpper the emitted_at, in
-	// microseconds, of a read by emitted_at. The lower bound is in the range, and
-	// the upper one is not. A bound whose Has field is false does not bound
-	// the range.
+	// sequence number, and TimeLower and TimeUpper the emitted_at or the
+	// visible_at, in microseconds, of a read by time. The lower bound is in
+	// the range, and the upper one is not. A bound whose Has field is false
+	// does not bound the range.
 	HasLower, HasUpper   bool
 	SeqLower, SeqUpper   uint64
 	TimeLower, TimeUpper int64
+	// Name is the name of the event of a read by name, and EventID the ID
+	// of the event of a read by event ID.
+	Name    string
+	EventID [16]byte
 }
 
-// span returns the keys that the range r of the Stream id reads. ok is
-// false when r holds no key: its tenant is no tenant ID that a key holds,
-// or its bounds leave nothing.
+// bounded returns the range of the index whole of the range r, whose keys
+// key gives for a sequence number or a time: from the key of the lower
+// bound up to the key of the upper bound. ok is false when the bounds leave
+// nothing.
+func (r StreamRange) bounded(whole keyspace.Span, key func(seq uint64, at int64) ([]byte, error)) (lower, upper []byte, ok bool, err error) {
+	lower, upper = whole.Start, whole.End
+	if r.HasLower {
+		if lower, err = key(r.SeqLower, r.TimeLower); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	if r.HasUpper {
+		if upper, err = key(r.SeqUpper, r.TimeUpper); err != nil {
+			return nil, nil, false, err
+		}
+	}
+	return lower, upper, bytes.Compare(lower, upper) < 0, nil
+}
+
+// span returns the keys that the range r of the visible events of the
+// Stream id reads. ok is false when r holds no key: its tenant is no tenant
+// ID that a key holds, or its bounds leave nothing.
 func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 	if r.Every {
 		// The keys of the events with no tenant are after the keys of
@@ -318,35 +357,20 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 		}
 		return keyspace.StreamEventGroupSpan(id).Start, none.Start, true, nil
 	}
-	var whole keyspace.Span
-	if r.ByTime {
-		whole, err = keyspace.StreamByEmittedAtSpan(id, r.Tenant)
-	} else {
-		whole, err = keyspace.StreamBySeqSpan(id, r.Tenant)
+	if r.Index == catalog.IndexEmittedAt {
+		whole, err := keyspace.StreamByEmittedAtSpan(id, r.Tenant)
+		if err != nil {
+			// A tenant ID with the byte that ends a tenant ID in a key has
+			// no event.
+			return nil, nil, false, nil
+		}
+		return r.bounded(whole, func(_ uint64, at int64) ([]byte, error) { return keyspace.StreamByEmittedAtKey(id, r.Tenant, at, 0) })
 	}
+	whole, err := keyspace.StreamBySeqSpan(id, r.Tenant)
 	if err != nil {
-		// A tenant ID with the byte that ends a tenant ID in a key has no
-		// event.
 		return nil, nil, false, nil
 	}
-	lower, upper = whole.Start, whole.End
-	bound := func(v uint64, t int64) ([]byte, error) {
-		if r.ByTime {
-			return keyspace.StreamByEmittedAtKey(id, r.Tenant, t, 0)
-		}
-		return keyspace.StreamBySeqKey(id, r.Tenant, v)
-	}
-	if r.HasLower {
-		if lower, err = bound(r.SeqLower, r.TimeLower); err != nil {
-			return nil, nil, false, err
-		}
-	}
-	if r.HasUpper {
-		if upper, err = bound(r.SeqUpper, r.TimeUpper); err != nil {
-			return nil, nil, false, err
-		}
-	}
-	return lower, upper, bytes.Compare(lower, upper) < 0, nil
+	return r.bounded(whole, func(seq uint64, _ int64) ([]byte, error) { return keyspace.StreamBySeqKey(id, r.Tenant, seq) })
 }
 
 // ScanStream calls fn with the values of each event of the Stream s in the
@@ -356,7 +380,7 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 // those at the snapshot of the transaction: no write of the transaction is
 // in them.
 func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
-	id := uint64(s.Def.ID)
+	id := uint64(s.ID)
 	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}
 	}
@@ -389,7 +413,7 @@ func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement
 			}
 		}
 		var pos uint64
-		if r.ByTime {
+		if r.Index == catalog.IndexEmittedAt {
 			v, err := keyspace.DecodeStreamByEmittedAtValue(value)
 			if err != nil {
 				return err
@@ -413,7 +437,7 @@ func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement
 		if err != nil {
 			return err
 		}
-		values, err := EventValues(e)
+		values, err := EventValues(e, s.Events.Columns)
 		if err != nil {
 			return err
 		}
@@ -427,9 +451,13 @@ func inSpan(key []byte, s keyspace.Span) bool {
 	return s.Start != nil && bytes.Compare(key, s.Start) >= 0 && bytes.Compare(key, s.End) < 0
 }
 
-// EventValues returns the values of the event e, in the order of
-// StreamColumns.
-func EventValues(e logentry.StreamEvent) ([]types.Value, error) {
+// EventValues returns the values of the event e as a read of events gives
+// them: the values of the system columns of EventSystemColumns, then extra,
+// the values of the system columns of the read after them, and then the
+// value of each column of cols, the columns of the EventSchema of the
+// object at the catalog version of the read. A column that the event has no
+// field of has the value that ADD COLUMN gave to the events before it.
+func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.Value) ([]types.Value, error) {
 	headers, err := headersValue(e.Headers)
 	if err != nil {
 		return nil, err
@@ -442,18 +470,31 @@ func EventValues(e logentry.StreamEvent) ([]types.Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the visible_at %d, outside the range of TIMESTAMP", e.Seq, e.VisibleAt)
 	}
-	values := make([]types.Value, len(catalog.StreamColumns()))
+	causedBy := causedByValue(e.CausedBy)
+	base := catalog.EventSystemColumnCount + len(extra)
+	values := make([]types.Value, base+len(cols))
 	values[catalog.EventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
 	values[catalog.SeqColumn] = types.Uint64Value(e.Seq)
 	values[catalog.EmittedAtColumn] = types.TimestampValue(emitted)
 	values[catalog.VisibleAtColumn] = types.TimestampValue(visible)
-	values[catalog.TypeColumn] = types.StringValue(e.Type)
-	values[catalog.TenantColumn] = optionalString(e.HasTenant, e.Tenant)
 	values[catalog.OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey)
 	values[catalog.NameColumn] = optionalString(e.HasName, e.Name)
 	values[catalog.HeadersColumn] = headers
-	values[catalog.PayloadColumn] = types.BytesValue(string(e.Payload))
+	values[catalog.CausedByColumn] = causedBy
+	copy(values[catalog.EventSystemColumnCount:], extra)
+	if err := DecodeEventColumnsInto(cols, nil, e.Payload, values[base:]); err != nil {
+		return nil, fmt.Errorf("the event %d: %w", e.Seq, err)
+	}
 	return values, nil
+}
+
+// causedByValue returns the event IDs ids as an Array(UUID) value.
+func causedByValue(ids [][16]byte) types.Value {
+	elems := make([]types.Value, len(ids))
+	for i, id := range ids {
+		elems[i] = types.UUIDValue(uuid.UUID(id))
+	}
+	return types.ArrayValue(elems)
 }
 
 // optionalString returns s as a STRING, or NULL when has is false.
@@ -497,18 +538,11 @@ type StreamTotals struct {
 	// microseconds, when HasNextScheduled is true.
 	HasNextScheduled bool
 	NextScheduledAt  int64
-	// UnmatchedCount is the number of the visible events of a 'WORKQUEUE'
-	// Stream that no Consumer took, and OldestUnmatchedAt the visible_at of
-	// the oldest of them, in microseconds, when HasOldestUnmatched is true.
-	UnmatchedCount     uint64
-	HasOldestUnmatched bool
-	OldestUnmatchedAt  int64
 }
 
 // ReadStreamTotals reads with look what the shards that look reads hold of
 // the events of the Stream id: the counts of each shard, the oldest visible
-// event of each tenant, the next scheduled event of each tenant, and the
-// oldest event of each tenant that no Consumer took. Each
+// event of each tenant, and the next scheduled event of each tenant. Each
 // shard has its own key of its counts, so look passes one for each shard
 // that has events of the Stream. It passes each key through acct.
 func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (StreamTotals, error) {
@@ -526,7 +560,6 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 		t.EventCount += count
 		t.SizeBytes += size
 		t.ScheduledCount += s.ScheduledCount
-		t.UnmatchedCount += s.UnmatchedCount
 		t.MaxShardBytes = max(t.MaxShardBytes, size)
 		return nil
 	})
@@ -567,23 +600,6 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 	if err != nil {
 		return StreamTotals{}, err
 	}
-	unmatched := keyspace.StreamShardUnmatchedSpan(uint64(id))
-	err = look(unmatched.Start, unmatched.End, func(k, v []byte) error {
-		if err := acct.Pass(len(k) + len(v)); err != nil {
-			return err
-		}
-		_, at, _, err := keyspace.DecodeStreamShardUnmatchedKey(k)
-		if err != nil {
-			return err
-		}
-		if !t.HasOldestUnmatched || at < t.OldestUnmatchedAt {
-			t.HasOldestUnmatched, t.OldestUnmatchedAt = true, at
-		}
-		return nil
-	})
-	if err != nil {
-		return StreamTotals{}, err
-	}
 	return t, nil
 }
 
@@ -606,12 +622,6 @@ type TenantStreamStats struct {
 	// NextScheduledAt is the visible_at of the next scheduled event, in
 	// microseconds, when ScheduledCount is more than 0.
 	NextScheduledAt int64
-	// UnmatchedCount is the number of the visible events of a 'WORKQUEUE'
-	// Stream that no Consumer took, and OldestUnmatchedAt the visible_at of
-	// the oldest of them, in microseconds, when UnmatchedCount is more than
-	// 0.
-	UnmatchedCount    uint64
-	OldestUnmatchedAt int64
 }
 
 // ReadTenantStreamStats calls fn with what look reads of each tenant of the
@@ -673,27 +683,7 @@ func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 	count, size := stats.Events()
 	out := TenantStreamStats{
 		HasTenant: has, Tenant: tid, TenantTypeID: kt.TypeID(), EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
-		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt, UnmatchedCount: stats.UnmatchedCount,
-	}
-	if stats.UnmatchedCount > 0 {
-		span, err := keyspace.StreamUnmatchedSpan(uint64(id), kt)
-		if err != nil {
-			return err
-		}
-		err = look(span.Start, span.End, func(k, v []byte) error {
-			if err := acct.Pass(len(k) + len(v)); err != nil {
-				return err
-			}
-			_, _, at, _, err := keyspace.DecodeStreamUnmatchedKey(k)
-			if err != nil {
-				return err
-			}
-			out.OldestUnmatchedAt = at
-			return errPageStop
-		})
-		if err != nil && !errors.Is(err, errPageStop) {
-			return err
-		}
+		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
 	}
 	return fn(out)
 }

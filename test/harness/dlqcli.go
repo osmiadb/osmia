@@ -35,9 +35,10 @@ import (
 // they check the REDRIVEs of the load.
 //
 // The command REDRIVEs the DLQ of c_fan, in one chunk for each tenant with
-// events in the DLQ. It reads the summary with a Query of the events with no
-// tenant, a CROSS TENANT Query of the tenants with events in the DLQ, and a
-// Query of the events of each of them. When the summary of the first run,
+// events in the DLQ. It reads the summary with a Query of system.consumers,
+// which says that c_fan is of a Stream with TENANT KEY, a CROSS TENANT Query
+// of the tenants with events in the DLQ, and a Query of the events of each
+// of them. When the summary of the first run,
 // which the front server passes, has two tenants or more, the first run gets an interrupt,
 // through its hook of the interrupts (cli.IO.NotifyInterrupt), in the
 // handler of its first chunk, after the chunk committed. The handler still
@@ -86,14 +87,14 @@ type dlqFront struct {
 // Query passes the Query req of the command to the server, and records the
 // tenants of its summary: the tenant of each Query of the summary of one
 // tenant that returns rows, and no tenant for the Query of the summary of
-// the events with no tenant. The CROSS TENANT Query that lists the tenants
-// adds none, as the Query of the summary of each of them follows it.
+// the events with no tenant. The Query of system.consumers and the CROSS
+// TENANT Query that lists the tenants add none: they are no summary.
 func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osmiav1connect.DatabaseServiceQueryServerStream) error {
 	in, err := f.client.db.Query(ctx, req)
 	if err != nil {
 		return err
 	}
-	cross := strings.HasPrefix(req.GetSql(), "CROSS TENANT ")
+	cross := strings.HasPrefix(req.GetSql(), "CROSS TENANT ") || strings.Contains(req.GetSql(), "system.consumers")
 	for {
 		res, err := in.Receive()
 		if errors.Is(err, io.EOF) {

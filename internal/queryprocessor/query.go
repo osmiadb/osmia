@@ -740,7 +740,7 @@ func (q *queryRead) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint
 }
 
 // Emit emits no event, because a query writes nothing.
-func (q *queryRead) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (q *queryRead) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	q.wroteOnce()
 	return txn.Emitted{}, q.wrote()
 }
@@ -758,13 +758,13 @@ func (q *queryRead) Cancel(keyspace.Receipt) error {
 }
 
 // CancelNamed cancels no event, because a query writes nothing.
-func (q *queryRead) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
+func (q *queryRead) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
 	q.wroteOnce()
 	return false, q.wrote()
 }
 
 // Settle settles no delivery, because a query writes nothing.
-func (q *queryRead) Settle(commitrequest.ConsumerSettle, bool) error {
+func (q *queryRead) Settle(commitrequest.ConsumerSettle) error {
 	q.wroteOnce()
 	return q.wrote()
 }

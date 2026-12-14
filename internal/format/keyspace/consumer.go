@@ -289,10 +289,12 @@ func (k ConsumerTenantKeys) StateSpan() Span {
 // the keys of the band b of the events that wait for a delivery, of the
 // events in process, of the events in process by state, and of the events
 // that are not settled by sequence number.
-func (k ConsumerTenantKeys) PendingSpan(b ConsumerBand) Span  { return k.span(b.first() + bandPending) }
-func (k ConsumerTenantKeys) ActiveSpan(b ConsumerBand) Span   { return k.span(b.first() + bandActive) }
-func (k ConsumerTenantKeys) StateDueSpan(b ConsumerBand) Span { return k.span(b.first() + bandStateDue) }
-func (k ConsumerTenantKeys) BySeqSpan(b ConsumerBand) Span    { return k.span(b.first() + bandBySeq) }
+func (k ConsumerTenantKeys) PendingSpan(b ConsumerBand) Span { return k.span(b.first() + bandPending) }
+func (k ConsumerTenantKeys) ActiveSpan(b ConsumerBand) Span  { return k.span(b.first() + bandActive) }
+func (k ConsumerTenantKeys) StateDueSpan(b ConsumerBand) Span {
+	return k.span(b.first() + bandStateDue)
+}
+func (k ConsumerTenantKeys) BySeqSpan(b ConsumerBand) Span { return k.span(b.first() + bandBySeq) }
 
 // DLQSpan returns the range of the keys of the events in the DLQ
 // (ConsumerDLQSpan).
@@ -1290,7 +1292,6 @@ type ConsumerEvent struct {
 	// which it is visible, in microseconds since the Unix epoch.
 	EmittedAt int64
 	VisibleAt int64
-	Type      string
 	// HasOrderingKey says whether the event has an ordering key, and
 	// OrderingKey is the key when it has one.
 	HasOrderingKey bool
@@ -1303,7 +1304,6 @@ const consumerEventFixedSize = 8 + 4 + 8 + 8 + 8
 func appendConsumerEvent(v []byte, e ConsumerEvent) []byte {
 	v = binary.BigEndian.AppendUint64(appendRef(v, e.StreamEventRef), e.Seq)
 	v = appendTime(appendTime(v, e.EmittedAt), e.VisibleAt)
-	v = appendField(v, e.Type)
 	return appendOptional(v, e.HasOrderingKey, e.OrderingKey)
 }
 
@@ -1320,7 +1320,6 @@ func (r *fieldReader) consumerEvent() ConsumerEvent {
 	v := r.rest
 	e := ConsumerEvent{StreamEventRef: decodeRef(v), Seq: binary.BigEndian.Uint64(v[12:]), EmittedAt: decodeTime(v[20:]), VisibleAt: decodeTime(v[28:])}
 	r.rest = v[consumerEventFixedSize:]
-	e.Type = r.field()
 	e.HasOrderingKey, e.OrderingKey = r.optional()
 	return e
 }

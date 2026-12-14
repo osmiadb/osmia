@@ -641,10 +641,10 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 			{SQL: createTenantType},
 			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
+			{SQL: globalKeepSpec.create()},
 		}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{
-			{SQL: "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
 			{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(1)}},
 		}},
 	}
@@ -652,7 +652,7 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 	if vs := CheckState(base); len(vs) > 0 {
 		t.Fatalf("CheckState on a clean state reported %v, want none", vs)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, globalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}

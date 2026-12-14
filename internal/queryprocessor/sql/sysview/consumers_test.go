@@ -26,7 +26,7 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	stream := catalog.NewStream(10)
 	s.object(t, catalog.PublicID, "jobs", stream)
 	w := &catalog.Consumer{
-		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", Filter: "#", StartAt: catalog.StartLatest, MaxInflightPerTenant: 4,
+		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest, MaxInflightPerTenant: 4,
 		AckWaitMicros: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 60_000_000,
 		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 	}

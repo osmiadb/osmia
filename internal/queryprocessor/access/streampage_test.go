@@ -40,6 +40,49 @@ func (m *streamMemTxn) StreamEvent(_ []byte, pos uint64) ([]byte, error) {
 
 const pageStreamID = 77
 
+// testEvents is the definition of the events of the Streams of the tests:
+// the tenant of an event, or NULL, and a payload of bytes.
+var testEvents = &catalog.EventSchema{
+	Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: nullString}, {ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}},
+	MaxColumnID: 2,
+}
+
+// testTenantColumn is the position of the column tn of testEvents in a read
+// whose columns of the events start at base.
+func testTenantColumn(base int) int { return base }
+
+// testPayload returns the bytes of the columns of an event of testEvents of
+// the tenant kt, which have n bytes.
+func testPayload(t *testing.T, kt keyspace.Tenant, n int) []byte {
+	t.Helper()
+	tn := types.Null()
+	if id, has := kt.ID(); has {
+		tn = types.StringValue(id)
+	}
+	head, err := EncodeEventColumns(testEvents.Columns[:1], []types.Value{tn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The field of p has its column ID and its header, one byte each.
+	k := n - len(head) - 2
+	if k < 0 || k > 120 {
+		t.Fatalf("no payload of %d bytes for the tenant %v", n, kt)
+	}
+	data, err := EncodeEventColumns(testEvents.Columns, []types.Value{tn, types.BytesValue(strings.Repeat("p", k))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != n {
+		t.Fatalf("the payload has %d bytes, want %d", len(data), n)
+	}
+	return data
+}
+
+// testRef returns the Stream of the tests.
+func testRef() catalog.StreamRef {
+	return catalog.StreamRef{Kind: catalog.KindStream, ID: pageStreamID, Events: testEvents, Name: "public.s"}
+}
+
 // pageStream returns the events of the tenant kt of a Stream: an event for
 // each sequence number from 1 to n, at the position of its sequence number,
 // whose payload has payloadBytes bytes and whose one header has two bytes.
@@ -53,7 +96,7 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		if seq == 4 {
 			at = 300
 		}
-		e := logentry.StreamEvent{Seq: seq, EmittedAt: at, VisibleAt: at, Type: "e", Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		e := logentry.StreamEvent{Seq: seq, EmittedAt: at, VisibleAt: at, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -71,7 +114,7 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		}
 		tx.keys[string(byTime)] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: at})
 	}
-	return tx, catalog.StreamRef{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
+	return tx, testRef()
 }
 
 func pageStatement(t *testing.T) *account.Statement {
@@ -111,7 +154,7 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
 			tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
-			got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{ByTime: true}, StreamPageOptions{ScanLimit: c.limit}, 100)
+			got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: c.limit}, 100)
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
@@ -133,7 +176,7 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 // limit exactly still ends with the lookahead, not with a cut off.
 func TestScanStreamPageLookaheadIsNotCounted(t *testing.T) {
 	tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
-	got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{ByTime: true}, StreamPageOptions{ScanLimit: 24}, 2)
+	got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: 24}, 2)
 	if !slices.Equal(got, []uint64{1, 2}) {
 		t.Fatalf("the page has the events %v, want [1 2]", got)
 	}
@@ -179,7 +222,7 @@ func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := pageStream(t, kt, 6, 10)
-			got, _ := pageOf(t, tx, s, StreamRange{Tenant: kt}, StreamRange{Tenant: kt, ByTime: true}, c.opts, c.size)
+			got, _ := pageOf(t, tx, s, StreamRange{Tenant: kt}, StreamRange{Tenant: kt, Index: catalog.IndexEmittedAt}, c.opts, c.size)
 			if !slices.Equal(got, c.want) {
 				t.Fatalf("the page has the events %v, want %v", got, c.want)
 			}
@@ -199,12 +242,12 @@ func TestScanStreamPageNarrowsBySeqWithEmittedAt(t *testing.T) {
 		time StreamRange
 		want []uint64
 	}{
-		{"from the time of 3 and 4", StreamRange{ByTime: true, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}},
-		{"after the time of 3 and 4", StreamRange{ByTime: true, HasLower: true, TimeLower: 301}, []uint64{5, 6}},
-		{"before the time of 3 and 4", StreamRange{ByTime: true, HasUpper: true, TimeUpper: 300}, []uint64{1, 2}},
-		{"up to the time of 3 and 4", StreamRange{ByTime: true, HasUpper: true, TimeUpper: 301}, []uint64{1, 2, 3, 4}},
-		{"after every event", StreamRange{ByTime: true, HasLower: true, TimeLower: 601}, nil},
-		{"between", StreamRange{ByTime: true, HasLower: true, TimeLower: 150, HasUpper: true, TimeUpper: 550}, []uint64{2, 3, 4, 5}},
+		{"from the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}},
+		{"after the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 301}, []uint64{5, 6}},
+		{"before the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasUpper: true, TimeUpper: 300}, []uint64{1, 2}},
+		{"up to the time of 3 and 4", StreamRange{Index: catalog.IndexEmittedAt, HasUpper: true, TimeUpper: 301}, []uint64{1, 2, 3, 4}},
+		{"after every event", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 601}, nil},
+		{"between", StreamRange{Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 150, HasUpper: true, TimeUpper: 550}, []uint64{2, 3, 4, 5}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
@@ -251,7 +294,7 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 	for seq := uint64(1); seq <= 6; seq++ {
 		at, visible := int64(seq)*100, scheduledVisibleAt[seq]
 		id := scheduledEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, Type: "s", HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -269,7 +312,7 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 		byID, err := keyspace.StreamSchedByIDKey(pageStreamID, kt, id)
 		put(byID, err, keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
 			StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
-			Seq:            seq, EmittedAt: at, VisibleAt: visible, Token: 7 * seq, Type: e.Type,
+			Seq:            seq, EmittedAt: at, VisibleAt: visible, Token: 7 * seq,
 		}))
 		byTime, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, visible, seq)
 		put(byTime, err, idValue)
@@ -277,6 +320,8 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 		put(bySeq, err, idValue)
 		byEmitted, err := keyspace.StreamSchedByEmittedAtKey(pageStreamID, kt, at, seq)
 		put(byEmitted, err, idValue)
+		byName, err := keyspace.StreamSchedByNameKey(pageStreamID, kt, fmt.Sprintf("n%d", seq))
+		put(byName, err, idValue)
 	}
 	part, err := keyspace.EncodeStreamTenantPart(kt)
 	if err != nil {
@@ -300,16 +345,16 @@ func newScheduledTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (*s
 	for i, kt := range kts {
 		scheduledStream(t, tx, kt, 100*uint64(i+1), payloadBytes)
 	}
-	return tx, catalog.StreamRef{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
+	return tx, testRef()
 }
 
 // scheduledPageOf reads a page of the scheduled events of kt with
-// ScanScheduledPage, ending it with a lookahead after size events, and
-// returns the sequence numbers of the events that fn got.
-func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, kt keyspace.Tenant, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
+// ScanScheduledPage, of the range rng, ending it with a lookahead after size
+// events, and returns the sequence numbers of the events that fn got.
+func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, rng StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
-	res, err := ScanScheduledPage(tx, nil, pageStatement(t), s, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
+	res, err := ScanScheduledPage(tx, nil, pageStatement(t), s, rng, opts, func(values []types.Value, _ int) (PageAction, error) {
 		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
@@ -339,7 +384,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, keyspace.NoTenant())
-			got, res := scheduledPageOf(t, tx, s, keyspace.NoTenant(), StreamPageOptions{ScanLimit: c.limit}, 100)
+			got, res := scheduledPageOf(t, tx, s, StreamRange{Tenant: keyspace.NoTenant()}, StreamPageOptions{ScanLimit: c.limit}, 100)
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
@@ -364,7 +409,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 // that the token of that key and its tenant give.
 func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
-	tx, s := newScheduledTxn(t, 1, kt)
+	tx, s := newScheduledTxn(t, 10, kt)
 	var rows [][]types.Value
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
 		rows = append(rows, values)
@@ -378,7 +423,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 	}
 	for _, values := range rows {
 		seq := values[catalog.SeqColumn].AsUint64()
-		if len(values) != catalog.ReceiptColumn+1 || values[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || values[catalog.VisibleAtColumn].AsTimestamp().Micros() != scheduledVisibleAt[seq] || values[catalog.TenantColumn].AsString() != "acme" {
+		if len(values) != catalog.ReceiptColumn+1+len(testEvents.Columns) || values[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || values[catalog.VisibleAtColumn].AsTimestamp().Micros() != scheduledVisibleAt[seq] || values[testTenantColumn(catalog.ReceiptColumn+1)].AsString() != "acme" {
 			t.Errorf("the event %d = %v, want the times of its key by event ID and the tenant acme", seq, values)
 			continue
 		}
@@ -395,7 +440,9 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 // A page of the scheduled events records the read of the keys by visible_at
 // from its boundary up to the key that it touched last: the lookahead, the
 // last event before a cut off, or the end of the range. A boundary of
-// visible_at and seq orders the events of one visible_at by seq.
+// visible_at and seq orders the events of one visible_at by seq. The bounds
+// of visible_at of the range narrow the read on both sides of the boundary,
+// and a boundary out of them reads and records nothing.
 func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
@@ -416,28 +463,53 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		f(&o)
 		return o
 	}
+	timeKey := func(at int64) []byte {
+		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, at, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	all := StreamRange{Tenant: kt}
+	from2000 := StreamRange{Tenant: kt, HasLower: true, TimeLower: 2000}
+	to3000 := StreamRange{Tenant: kt, HasUpper: true, TimeUpper: 3000}
+	between := StreamRange{Tenant: kt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}
 	for _, c := range []struct {
 		name  string
+		rng   StreamRange
 		opts  StreamPageOptions
 		size  int
 		want  []uint64
 		lower []byte
 		upper []byte
 	}{
-		{"forward from the start", StreamPageOptions{}, 100, scheduledOrder, whole.Start, whole.End},
-		{"forward after a boundary", at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
-		{"forward at a boundary", with(at(4), func(o *StreamPageOptions) { o.Inclusive = true }), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
-		{"forward to the end", at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
-		{"forward cut off", with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 24 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
-		{"reverse before a boundary", with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
-		{"reverse at a boundary", with(at(1), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
-		{"reverse to the start", with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},
+		{"forward from the start", all, StreamPageOptions{}, 100, scheduledOrder, whole.Start, whole.End},
+		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
+		{"forward at a boundary", all, with(at(4), func(o *StreamPageOptions) { o.Inclusive = true }), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
+		{"forward to the end", all, at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
+		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 24 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
+		{"reverse before a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
+		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
+		{"reverse to the start", all, with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},
+		{"forward between bounds", between, StreamPageOptions{}, 100, []uint64{3, 6}, timeKey(2000), timeKey(3000)},
+		{"forward from a lower bound after a boundary", from2000, at(2), 100, []uint64{3, 6, 1, 5}, timeKey(2000), whole.End},
+		{"forward from a boundary after a lower bound", from2000, at(3), 1, []uint64{6}, keyAfter(key(3)), keyAfter(key(1))},
+		{"forward from a boundary after the upper bound", to3000, at(1), 100, nil, nil, nil},
+		{"reverse from an upper bound before a boundary", between, with(at(5), func(o *StreamPageOptions) { o.Reverse = true }), 100, []uint64{6, 3}, timeKey(2000), timeKey(3000)},
+		{"reverse from a boundary before an upper bound", to3000, with(at(6), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{6, 3}, key(4), keyAfter(key(6))},
+		{"reverse from a boundary before the lower bound", from2000, with(at(4), func(o *StreamPageOptions) { o.Reverse = true }), 100, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx, s := newScheduledTxn(t, 10, kt)
-			got, _ := scheduledPageOf(t, tx, s, kt, c.opts, c.size)
+			got, _ := scheduledPageOf(t, tx, s, c.rng, c.opts, c.size)
 			if !slices.Equal(got, c.want) {
 				t.Fatalf("the page has the events %v, want %v", got, c.want)
+			}
+			if c.lower == nil {
+				if len(tx.recordedRanges) != 0 {
+					t.Errorf("the page recorded the reads %x, want none", tx.recordedRanges)
+				}
+				return
 			}
 			if len(tx.recordedRanges) != 1 || !bytes.Equal(tx.recordedRanges[0][0], c.lower) || !bytes.Equal(tx.recordedRanges[0][1], c.upper) {
 				t.Errorf("the page recorded the reads %x, want [%x %x]", tx.recordedRanges, c.lower, c.upper)
@@ -448,7 +520,8 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 
 // A read of the scheduled events of one tenant reads the index by sequence
 // number between bounds of seq, the index by emitted_at between bounds of
-// emitted_at, and the whole index by visible_at without a bound, and records
+// emitted_at, the index by visible_at between bounds of visible_at or whole
+// without a bound, and the one key of a name or of an event ID, and records
 // the read of the range that it read. A read of every tenant reads the
 // events of each tenant with scheduled events.
 func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
@@ -475,13 +548,17 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		want         []uint64
 		lower, upper []byte
 	}{
-		{"no bound", StreamRange{Tenant: a}, scheduledOrder, byTime.Start, byTime.End},
+		{"no bound", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt}, scheduledOrder, byTime.Start, byTime.End},
+		{"bounds of visible_at", StreamRange{Tenant: a, Index: catalog.IndexVisibleAt, HasLower: true, TimeLower: 2000, HasUpper: true, TimeUpper: 3000}, []uint64{3, 6}, key(keyspace.StreamSchedByTimeKey(pageStreamID, a, 2000, 0)), key(keyspace.StreamSchedByTimeKey(pageStreamID, a, 3000, 0))},
+		{"a name", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n4"}, []uint64{4}, key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n4")), append(key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n4")), 0)},
+		{"a name of no event", StreamRange{Tenant: a, Index: catalog.IndexEventName, Name: "n9"}, nil, key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n9")), append(key(keyspace.StreamSchedByNameKey(pageStreamID, a, "n9")), 0)},
+		{"an event ID", StreamRange{Tenant: a, Index: catalog.IndexEventID, EventID: scheduledEventID(5)}, []uint64{5}, key(keyspace.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), append(key(keyspace.StreamSchedByIDKey(pageStreamID, a, scheduledEventID(5))), 0)},
 		{"bounds of seq", StreamRange{Tenant: a, HasLower: true, SeqLower: 2, HasUpper: true, SeqUpper: 5}, []uint64{2, 3, 4}, key(keyspace.StreamSchedBySeqKey(pageStreamID, a, 2)), key(keyspace.StreamSchedBySeqKey(pageStreamID, a, 5))},
-		{"a bound of emitted_at", StreamRange{Tenant: a, ByTime: true, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}, key(keyspace.StreamSchedByEmittedAtKey(pageStreamID, a, 300, 0)), byEmitted.End},
+		{"a bound of emitted_at", StreamRange{Tenant: a, Index: catalog.IndexEmittedAt, HasLower: true, TimeLower: 300}, []uint64{3, 4, 5, 6}, key(keyspace.StreamSchedByEmittedAtKey(pageStreamID, a, 300, 0)), byEmitted.End},
 		{"bounds that leave nothing", StreamRange{Tenant: a, HasLower: true, SeqLower: 5, HasUpper: true, SeqUpper: 5}, nil, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			tx, s := newScheduledTxn(t, 1, a, none)
+			tx, s := newScheduledTxn(t, 10, a, none)
 			var got []uint64
 			err := ScanScheduled(schedMemTxn{tx}, nil, pageStatement(t), s, c.r, func(values []types.Value) error {
 				got = append(got, values[catalog.SeqColumn].AsUint64())
@@ -502,11 +579,11 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		})
 	}
 
-	tx, s := newScheduledTxn(t, 1, a, none, keyspace.ForTenant(typestest.TenantTypeID, "b"))
+	tx, s := newScheduledTxn(t, 10, a, none, keyspace.ForTenant(typestest.TenantTypeID, "b"))
 	got := map[string][]uint64{}
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
 		tenant := "none"
-		if v := values[catalog.TenantColumn]; !v.IsNull() {
+		if v := values[testTenantColumn(catalog.ReceiptColumn+1)]; !v.IsNull() {
 			tenant = v.AsString()
 		}
 		got[tenant] = append(got[tenant], values[catalog.SeqColumn].AsUint64())
@@ -523,7 +600,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 // A key of an index of the scheduled events whose event has no key by event
 // ID fails the read.
 func TestScanScheduledFailsOnAnEventWithNoKeyByEventID(t *testing.T) {
-	tx, s := newScheduledTxn(t, 1, keyspace.NoTenant())
+	tx, s := newScheduledTxn(t, 10, keyspace.NoTenant())
 	byID, err := keyspace.StreamSchedByIDKey(pageStreamID, keyspace.NoTenant(), scheduledEventID(3))
 	if err != nil {
 		t.Fatal(err)

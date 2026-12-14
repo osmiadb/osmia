@@ -35,9 +35,9 @@ func TestTheSecondDeadLetterDeadlineThatPassesDuringThePassRuns(t *testing.T) {
 				n, ex := steppedNode(t, hooked)
 				first, second := c.tenants(t)
 				sh := shardOf(n, first)
-				def := catalog.NewStream(0)
+				def := tenantStream()
 				def.ID = createStream(t, n, "jobs", *def)
-				cdef := consumerDef("#")
+				cdef := consumerDef()
 				cdef.HasDeadLetterMaxAge, cdef.DeadLetterMaxAge = true, 1_500_000
 				id := uint64(createConsumer(t, n, "w", def, "jobs", cdef))
 				emitFor(t, sh, def.ID, *def, first, second)
@@ -76,7 +76,7 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 		var eid [16]byte
 		eid[0], eid[15] = 0x04, byte(i)
 		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
-			EventID: eid, Type: "test.dead", HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte("dead"),
+			EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte("dead"),
 		}})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})

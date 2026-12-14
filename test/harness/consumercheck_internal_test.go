@@ -22,7 +22,7 @@ const testConsumer uint64 = 77
 
 func testConsumerDef() *catalog.Consumer {
 	return &catalog.Consumer{
-		ID: catalog.ObjectID(testConsumer), Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
+		ID: catalog.ObjectID(testConsumer), StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
 		AckWaitMicros: 1e6, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 	}
 }
@@ -105,7 +105,7 @@ func consumerEventID(n byte) [16]byte { return [16]byte{0: 1, 15: n} }
 // testEvent is the event n of the tenant tn of a test, with the ordering
 // key key, or none for "", visible at the time n.
 func testEvent(n byte, key string) keyspace.ConsumerEvent {
-	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: int64(n), Type: "t", HasOrderingKey: key != "", OrderingKey: key}
+	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: int64(n), HasOrderingKey: key != "", OrderingKey: key}
 }
 
 func tenantOfTest(tn string) keyspace.Tenant {
@@ -126,8 +126,8 @@ func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
 	ev := testEvent(n, key)
 	h.c.streams.byID[id] = &committedEvent{
 		event: logentry.StreamEvent{
-			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, Type: ev.Type, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn,
-			HasOrderingKey: key != "", OrderingKey: key, Payload: []byte(fmt.Sprintf("e%d.0;", n)),
+			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn,
+			HasOrderingKey: key != "", OrderingKey: key, Payload: loadEventBytes("t", fmt.Sprintf("e%d.0;", n)),
 		},
 		lsn: 1, heldAt: 1,
 	}
@@ -583,6 +583,27 @@ func TestTheChecksOfTheConsumersTakeARangeOverAnACKOfAnUnknownOutcome(t *testing
 	}
 }
 
+// A SEEK ends a delivery whose ACK of an unknown outcome never ran, and
+// gives its event to wait for a delivery again in the same entry, after the
+// deadline of the delivery passed.
+func TestTheChecksOfTheConsumersTakeASeekOverAnACKOfAnUnknownOutcome(t *testing.T) {
+	h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: SettleAck}}, Outcome: Unknown,
+	}})
+	h.entry(-1, h.pending("a", 1, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	h.now += 2e6
+	span, err := keyspace.ConsumerTransientSpan(testConsumer, tenantOfTest("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.entry(0, logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}, h.stats("a", 1), h.pending("a", 1, ""))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v for a delivery that a SEEK ended, and an ACK of an unknown outcome", vs)
+	}
+}
+
 // Two events that enter the DLQ in one entry pass its dead_letter_max_size
 // together, and the DLQ deletes the older at once: the expiry at the last
 // delivery explains the end of that event, with the TERM of the other.
@@ -804,7 +825,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *te
 	id := eventIDText(consumerEventID(1))
 	read := Op{
 		ID: 0, Request: &Request{Method: MethodQuery, Life: 1, Steps: []Step{{SQL: "SELECT * FROM dead_letters(c_test)"}}}, Outcome: OK, Ended: 2,
-		Response: &Response{Results: []StepResult{{Columns: []Column{{Name: "event_id"}}, Rows: [][]Value{{{UUID: &id}}, {{UUID: &id}}}}}},
+		Response: &Response{Results: []StepResult{{Columns: []Column{{Name: "_event_id"}}, Rows: [][]Value{{{UUID: &id}}, {{UUID: &id}}}}}},
 	}
 	h := newConsumerHistory(t, read)
 	h.entry(-1, h.dlq("a", 1, 100, keyspace.DeadLetterTerm))

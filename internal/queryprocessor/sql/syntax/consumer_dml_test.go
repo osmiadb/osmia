@@ -200,7 +200,7 @@ func TestRedriveConsumerStatementErrors(t *testing.T) {
 		{"START JOB CROSS TENANT DELETE FROM dead_letters(w)", "DELETE", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT ALTER TABLE t ADD INDEX (a)", "ALTER", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
-		{"START JOB EMIT INTO s TYPE 'a'", "EMIT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB EMIT INTO s", "EMIT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 	} {
 		off := len(tt.sql)
 		if tt.at != "" {

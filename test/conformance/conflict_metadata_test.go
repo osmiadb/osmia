@@ -24,13 +24,13 @@ var conflictTables = []string{
 	"CREATE TABLE gone (id INT64, n INT64, PRIMARY KEY (id))",
 	"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
 	"CREATE TABLE bm (id INT64, a INT64, b INT64, ord INT64, tags Array(STRING), parent INT64, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord), INDEX (tags), LINK parent_link (parent) TO customers ENFORCED, INDEX (parent))",
-	"CREATE STREAM ev",
+	"CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))",
 	"INSERT INTO w (id, n, k, s) VALUES (1, 0, 1, 'a'), (2, 0, 2, 'b')",
 	"INSERT INTO customers (id, name) VALUES (1, 'c'), (2, 'c2')",
 	"INSERT INTO employees (id, name, manager) VALUES (1, 'boss', NULL), (2, 'staff', 1)",
 	"INSERT INTO gone (id, n) VALUES (1, 0)",
 	"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (1, 1, 2, 10, ARRAY['x'], 1), (2, 3, 4, 20, ARRAY['y'], 2)",
-	"EMIT INTO ev TYPE 'e' VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'",
+	"EMIT INTO ev (type) VALUES ('e') VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'",
 }
 
 // eventNameMetadata is the metadata of TX_CONFLICT that names a read of an
@@ -102,9 +102,9 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"a multi-index bitmap read hitting its second index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (11, 99, 2, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "b", "b", "bm")},
 			{"a multi-index LINK and Array read hitting the INDEX of the LINK", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (12, 99, 99, 99, ARRAY['z'], 1)"}, readMetadata("public.bm", "INDEX", "parent", "parent", "bm")},
 			{"a multi-index LINK and Array read hitting Array INDEX", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (13, 99, 99, 99, ARRAY['x'], 2)"}, readMetadata("public.bm", "INDEX", "tags", "tags", "bm")},
-			{"the name of an event that an EMIT finds absent", []string{"EMIT INTO ev TYPE 'a' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, []string{"EMIT INTO ev TYPE 'b' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, eventNameMetadata},
+			{"the name of an event that an EMIT finds absent", []string{"EMIT INTO ev (type) VALUES ('a') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, []string{"EMIT INTO ev (type) VALUES ('b') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, eventNameMetadata},
 			{"the name of an event that a CANCEL finds", []string{"CANCEL ON ev NAMED 'taken'"}, []string{"CANCEL ON ev NAMED 'taken'"}, eventNameMetadata},
-			{"the name of an event that a CANCEL finds absent", []string{"CANCEL ON ev NAMED 'none'"}, []string{"EMIT INTO ev TYPE 'b' VISIBLE AFTER INTERVAL '1 hour' NAMED 'none'"}, eventNameMetadata},
+			{"the name of an event that a CANCEL finds absent", []string{"CANCEL ON ev NAMED 'none'"}, []string{"EMIT INTO ev (type) VALUES ('b') VISIBLE AFTER INTERVAL '1 hour' NAMED 'none'"}, eventNameMetadata},
 			{"an ORDER BY-only bitmap index read", []string{"SELECT id FROM bm ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (14, 99, 99, 5, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "ord", "", "bm")},
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})
@@ -155,17 +155,17 @@ func TestTxConflictOfABatchNamesTheEmitOfTheReadOfAName(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			r.cl.execDDL(t,
-				sqlStep("CREATE STREAM quiet"),
-				sqlStep("CREATE STREAM s"))
+				sqlStep("CREATE STREAM quiet (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
 			req := sqlBatch(
 				"SELECT n FROM w WHERE id = 1",
-				"EMIT INTO quiet TYPE 'a' PAYLOAD X''",
-				"EMIT INTO s TYPE 'b' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE",
+				"EMIT INTO quiet (type, payload) VALUES ('a', X'')",
+				"EMIT INTO s (type, payload) VALUES ('b', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE",
 			)
 			got, _ := r.conflictEachRunWith(t, req, func(int) {
-				r.cl.batch(t, sqlStep("EMIT INTO s TYPE 'x' PAYLOAD CAST('' AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
-				r.cl.batch(t, sqlStep("CANCEL ON s RECEIPT (SELECT receipt FROM scheduled_events(s))"))
+				r.cl.batch(t, sqlStep("EMIT INTO s (type, payload) VALUES ('x', CAST('' AS BYTES)) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
+				r.cl.batch(t, sqlStep("CANCEL ON s RECEIPT (SELECT _receipt FROM scheduled_events(s))"))
 			})
 			wantError(t, "the long batch whose EMIT keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
 				map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_NAME", "stepIndex": "2"})

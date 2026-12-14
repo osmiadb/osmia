@@ -29,34 +29,35 @@ type Unnest struct {
 
 func (*Unnest) source() {}
 
-// ScheduledEvents is the source of the item scheduled_events(<stream>) of
-// FROM: the scheduled events of the Stream, which are committed and not
-// visible yet. The row of an event has the columns of catalog.StreamColumns,
-// and then the receipt of the event.
+// ScheduledEvents is the source of the item scheduled_events(<stream|queue>)
+// of FROM: the scheduled events of the Stream or the Queue, which are
+// committed and not visible yet. The row of an event has the columns of
+// catalog.ScheduledSystemColumns, and then the columns of the events.
 type ScheduledEvents struct {
 	Stream Stream
-	// As is the name of the item: the name that AS gives, or else
-	// scheduled_events.
+	// As is the name of the item: the name that AS gives, or else the name
+	// of the Stream or the Queue.
 	As string
 }
 
 func (*ScheduledEvents) source() {}
 
-// DeadLetters is the source of the item dead_letters(<consumer>) of FROM:
-// the events in the DLQ of the Consumer. The row of an event has the
-// columns of catalog.DeadLetterColumns.
+// DeadLetters is the source of the item dead_letters(<consumer|queue>) of
+// FROM: the events in the DLQ of the Consumer or the Queue. The row of an
+// event has the columns of catalog.DeadLetterSystemColumns, and then the
+// columns of the events.
 type DeadLetters struct {
 	catalog.DeadLetters
-	// Schema is the name of the namespace of the Consumer, and Object its
-	// name.
-	Schema, Object string
+	// Schema is the name of the namespace of the Consumer or the Queue, and
+	// Object its name. Name is the two joined by a dot.
+	Schema, Object, Name string
 	// Tenant is the tenant ID of the transaction, or the zero ID when it has
 	// none. Every is true when the statement reads the DLQ of every tenant:
 	// a CROSS TENANT query.
 	Tenant tenant.Key
 	Every  bool
 	// As is the name of the item of FROM: the name that AS gives, or else
-	// dead_letters. It is empty for the DLQ that a REDRIVE or a DELETE FROM
+	// the name of the Consumer or the Queue. It is empty for the DLQ that a REDRIVE or a DELETE FROM
 	// dead_letters() takes from.
 	As string
 }
@@ -499,32 +500,25 @@ func checkUnnestArray(arg syntax.Expr, typ types.Type) error {
 	return nil
 }
 
-// ScheduledEvents is the kernel of scheduled_events(<stream>). The argument
-// is the name of a Stream, with or without its namespace, and not an
-// expression: another argument fails with TYPE_MISMATCH. The statement uses
-// the Stream as FROM <stream> does, and reads the scheduled events of the
-// same tenants. The item has the name that AS gives, or else the name
-// scheduled_events. receipt is not Nullable: each scheduled event has one.
+// ScheduledEvents is the kernel of scheduled_events(<stream|queue>). The
+// argument is the name of a Stream or a Queue, with or without its
+// namespace, and not an expression: another argument fails with
+// TYPE_MISMATCH. The statement uses the object as FROM <stream> does, and
+// reads the scheduled events of the same tenants. The item has the name
+// that AS gives, or else the name of the Stream or the Queue. _receipt is not
+// Nullable: each scheduled event has one.
 func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
-		arg := c.written[0]
-		ref, ok := arg.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) > 2 {
-			return nil, mismatch(arg.Pos(), "the function "+c.name+" takes the name of a stream as its argument 1, not an expression")
-		}
-		name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
-		if len(ref.Parts) == 2 {
-			name.Schema = ref.Parts[0]
-		}
-		s, err := b.useStream(name)
+		name, err := objectArg(c, "a stream or a queue")
 		if err != nil {
 			return nil, err
 		}
-		r := &relation{name: c.name, columns: append(streamColumns(), Column{Name: receiptColumn, Type: types.Of(types.String)}), at: f.Pos()}
-		if f.Alias != nil {
-			r.name = f.Alias.Name
+		s, err := b.useEvents(name, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
+		if err != nil {
+			return nil, at(err, c.written[0].Pos())
 		}
-		r.qualifiers = []qualifier{{name: r.name}}
+		r := eventRelation(s, catalog.ScheduledSystemColumns(), false, f.Alias)
+		r.at = f.Pos()
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
@@ -532,32 +526,39 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 	}
 }
 
-// DeadLetters is the kernel of dead_letters(<consumer>). The argument is
-// the name of a Consumer, with or without its namespace, and not an
-// expression: another argument fails with TYPE_MISMATCH. The statement
-// reads the DLQ of the tenants that a read of the Stream of the Consumer
-// reads. The item has the name that AS gives, or else the name
-// dead_letters.
+// objectArg returns the argument of the call c of a table function, the
+// name of an object, with or without its namespace. what names the kinds of
+// the object in an error. An expression fails with TYPE_MISMATCH.
+func objectArg(c *call, what string) (*syntax.ObjectName, error) {
+	arg := c.written[0]
+	ref, ok := arg.(*syntax.ColumnRef)
+	if !ok || len(ref.Parts) > 2 {
+		return nil, mismatch(arg.Pos(), "the function "+c.name+" takes the name of "+what+" as its argument 1, not an expression")
+	}
+	name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
+	if len(ref.Parts) == 2 {
+		name.Schema = ref.Parts[0]
+	}
+	return name, nil
+}
+
+// DeadLetters is the kernel of dead_letters(<consumer|queue>). The argument
+// is the name of a Consumer or a Queue, with or without its namespace, and
+// not an expression: another argument fails with TYPE_MISMATCH. The
+// statement reads the DLQ of the tenants that a read of the events of the
+// Consumer or the Queue reads. The item has the name that AS gives, or else
+// the name of the Consumer or the Queue.
 func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
-		arg := c.written[0]
-		ref, ok := arg.(*syntax.ColumnRef)
-		if !ok || len(ref.Parts) > 2 {
-			return nil, mismatch(arg.Pos(), "the function "+c.name+" takes the name of a consumer as its argument 1, not an expression")
-		}
-		name := &syntax.ObjectName{Name: ref.Parts[len(ref.Parts)-1]}
-		if len(ref.Parts) == 2 {
-			name.Schema = ref.Parts[0]
-		}
-		src, err := b.deadLetters(name, arg.Pos())
+		name, err := objectArg(c, "a consumer or a queue")
 		if err != nil {
 			return nil, err
 		}
-		r := deadLetterRelation(c.name, f.Pos())
-		if f.Alias != nil {
-			r.name = f.Alias.Name
-			r.qualifiers = []qualifier{{name: r.name}}
+		src, err := b.deadLetters(name, c.written[0].Pos())
+		if err != nil {
+			return nil, err
 		}
+		r := deadLetterRelation(src, f.Pos(), f.Alias)
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
@@ -566,35 +567,67 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 	}
 }
 
-// deadLetters returns the DLQ of the Consumer name, written at the offset
-// pos, as the statement reads it: of the tenant of the transaction, of the
-// events with no tenant for a request without a tenant, or of every tenant
-// for a CROSS TENANT query, whose target the DLQ is. The statement uses the
-// definition of the Consumer.
+// deadLetters returns the DLQ of the Consumer or the Queue name, written at
+// the offset pos, as the statement reads it: of the tenant of the
+// transaction, of the events with no tenant for a request without a tenant,
+// or of every tenant for a CROSS TENANT query, whose target the DLQ is. The
+// statement uses the definition of the Consumer or the Queue. A request out
+// of the partition of the events fails with INVALID_REQUEST.
 func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, error) {
-	def, _, schema, err := consumer(name, b.catalog.Uses)
+	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil {
 		return nil, at(err, pos)
 	}
-	if b.cross {
-		b.crossTargets++
+	full := nsName + "." + name.Name.Name
+	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue) {
+		return nil, at(notFound(catalog.ObjectConsumer, full), pos)
+	}
+	d, found, err := b.catalog.Uses.Descriptor(target.ID)
+	if err != nil {
+		return nil, err
+	}
+	dl := catalog.DeadLetters{Kind: target.Kind, ID: target.ID, Stream: target.ID}
+	var events *catalog.EventSchema
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		st, ok, err := b.catalog.Uses.Descriptor(d.Stream)
+		if err != nil {
+			return nil, err
+		}
+		if s, isStream := st.(*catalog.Stream); ok && isStream {
+			dl.Stream, events = d.Stream, &s.Schema
+		}
+	case *catalog.Queue:
+		events = &d.Schema
+	}
+	if !found || events == nil {
+		return nil, fmt.Errorf("the name of the object %d names no definition of a consumer or a queue with events", target.ID)
+	}
+	dl.Events = events
+	kind := catalog.KindStream
+	if target.Kind == catalog.KindQueue {
+		kind = catalog.KindQueue
+	}
+	if err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.Stream, Events: events, Name: full}); err != nil {
+		return nil, at(err, pos)
 	}
 	return &DeadLetters{
-		DeadLetters: catalog.DeadLetters{Consumer: def},
-		Schema:      schema,
+		DeadLetters: dl,
+		Schema:      nsName,
 		Object:      name.Name.Name,
+		Name:        full,
 		Tenant:      b.tenant,
 		Every:       b.cross,
 	}, nil
 }
 
-// deadLetterRelation returns the relation of the events of a DLQ, with the
-// columns of catalog.DeadLetterColumns, by the name name at the offset at.
-func deadLetterRelation(name string, at int) *relation {
-	cols := catalog.DeadLetterColumns()
-	columns := make([]Column, len(cols))
-	for i, col := range cols {
-		columns[i] = Column{Name: col.Name, Type: col.Type}
-	}
-	return &relation{name: name, columns: columns, at: at, qualifiers: []qualifier{{name: name}}}
+// deadLetterRelation returns the relation of the events of the DLQ d, with
+// the columns of catalog.DeadLetterSystemColumns and then the columns of
+// the events, at the offset at. alias is the name that AS gives, or nil:
+// then the name of the Consumer or the Queue names the relation.
+func deadLetterRelation(d *DeadLetters, at int, alias *syntax.Ident) *relation {
+	s := Stream{StreamRef: catalog.StreamRef{Events: d.Events, Every: d.Every}, Schema: d.Schema, Object: d.Object}
+	r := eventRelation(s, catalog.DeadLetterSystemColumns(), false, alias)
+	r.at = at
+	return r
 }

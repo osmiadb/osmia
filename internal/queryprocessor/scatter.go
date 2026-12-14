@@ -877,7 +877,7 @@ func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 func (b *metaBindView) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
 }
-func (b *metaBindView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (b *metaBindView) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	b.mv.wroteOnce()
 	return txn.Emitted{}, b.mv.wrote()
 }
@@ -889,11 +889,11 @@ func (b *metaBindView) Cancel(keyspace.Receipt) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
-func (b *metaBindView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
+func (b *metaBindView) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
 	b.mv.wroteOnce()
 	return false, b.mv.wrote()
 }
-func (b *metaBindView) Settle(commitrequest.ConsumerSettle, bool) error {
+func (b *metaBindView) Settle(commitrequest.ConsumerSettle) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
@@ -2166,7 +2166,7 @@ func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
 func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)  {}
-func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (mv *MultiView) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	mv.wroteOnce()
 	return txn.Emitted{}, mv.wrote()
 }
@@ -2178,11 +2178,11 @@ func (mv *MultiView) Cancel(keyspace.Receipt) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }
-func (mv *MultiView) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
+func (mv *MultiView) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
 	mv.wroteOnce()
 	return false, mv.wrote()
 }
-func (mv *MultiView) Settle(commitrequest.ConsumerSettle, bool) error {
+func (mv *MultiView) Settle(commitrequest.ConsumerSettle) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }

@@ -130,7 +130,7 @@ func settleReceipt(tx Txn, s settlement) error {
 	default:
 		return fmt.Errorf("a settlement of a delivery has the action %s, which settles no delivery", s.Action)
 	}
-	return tx.Settle(op, s.Target.WorkQueue)
+	return tx.Settle(op)
 }
 
 // takeDeadLetters runs the match m of a REDRIVE, when redrive is true, or of
@@ -145,12 +145,11 @@ func settleReceipt(tx Txn, s settlement) error {
 // for WHERE and for the rows.
 func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *bind.Env) (uint64, []access.Row, error) {
 	src := m.Source
-	def := src.Consumer
 	limit, err := count(m.Limit, env)
 	if err != nil {
 		return 0, nil, err
 	}
-	take, err := r.tx.TakeDeadLetters(def.Stream, def.ID, src.Schema+"."+src.Object, redrive)
+	take, err := r.tx.TakeDeadLetters(src.Stream, src.ID, src.Name, redrive)
 	if err != nil {
 		return 0, nil, err
 	}

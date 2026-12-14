@@ -14,7 +14,7 @@ import (
 // and TERM on the gRPC entry point, as the tests of dead_letters() do, and
 // move them back with REDRIVE CONSUMER or delete them with DELETE FROM
 // dead_letters() on each entry point. Each test stops the clock of the
-// server, so the order of the events by dead_lettered_at is the same in each
+// server, so the order of the events by _dead_lettered_at is the same in each
 // run. An event ID differs from run to run, so no test selects it.
 
 // dlqOpsServer starts the test-only server for c as dlqServer does, and also
@@ -34,7 +34,7 @@ func deliverByType(t *testing.T, cs *consumeStream, n int) map[string]*osmiav1.D
 	cs.credit(t, uint32(n))
 	got := map[string]*osmiav1.DeliveredMessage{}
 	for _, m := range cs.take(t, n) {
-		got[m.GetType()] = m
+		got[typeOf(m)] = m
 	}
 	return got
 }
@@ -64,40 +64,40 @@ func counted(t *testing.T, what string, results []*osmiav1.StepResult, want ...u
 
 // REDRIVE CONSUMER moves the events of the DLQ for which WHERE holds,
 // subqueries included, back to the queue of the Consumer, and counts them.
-// LIMIT takes the events with the oldest dead_lettered_at first. The events
+// LIMIT takes the events with the oldest _dead_lettered_at first. The events
 // of one REDRIVE wait after every event that waited before it, in the order
-// of seq, and the REDRIVEs of one transaction in their order, also with the
+// of _seq, and the REDRIVEs of one transaction in their order, also with the
 // clock stopped. A later statement of the transaction does not take an
 // event that an earlier one took, or that an earlier TRUNCATE STREAM
 // deletes. A redriven event starts its deliveries
-// again, and counts its redrives in redrive_count, and
+// again, and counts its redrives in _redrive_count, and
 // osmia_consumer_redriven_events_total counts the redriven events.
 func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		s, cl, g, advance := dlqOpsServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE STREAM jobs"),
+			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs"),
 			sqlStep("CREATE TABLE kinds (k STRING, PRIMARY KEY (k))"),
 		)
 		cl.batch(t, sqlStep("INSERT INTO kinds (k) VALUES ('t1'), ('t3')"))
 		cl.emitIn(t, "",
-			sqlStep("EMIT INTO jobs TYPE 't1' ORDERING KEY 'k' PAYLOAD X'01'"),
-			sqlStep("EMIT INTO jobs TYPE 't2' PAYLOAD X'02'"),
-			sqlStep("EMIT INTO jobs TYPE 't3' PAYLOAD X'03'"),
-			sqlStep("EMIT INTO jobs TYPE 't4' ORDERING KEY 'k' PAYLOAD X'04'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('t1', X'01') ORDERING KEY 'k'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('t2', X'02')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('t3', X'03')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('t4', X'04') ORDERING KEY 'k'"),
 		)
 		cs := g.consume(t, "w")
 		got := deliverByType(t, cs, 3)
 		termInOrder(t, g, advance, got, "t3", "t1", "t2")
 		got = deliverByType(t, cs, 1)
 		termInOrder(t, g, advance, got, "t4")
-		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 't5' PAYLOAD X'05'"), sqlStep("EMIT INTO jobs TYPE 't6' PAYLOAD X'06'"))
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('t5', X'05')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('t6', X'06')"))
 
 		results := cl.emitIn(t, "",
 			sqlStep("REDRIVE CONSUMER w WHERE type IN (SELECT k FROM kinds) LIMIT 1"),
-			sqlStep("SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at"),
+			sqlStep("SELECT type FROM dead_letters(w) ORDER BY _dead_lettered_at"),
 			sqlStep("REDRIVE CONSUMER w"),
 		)
 		counted(t, "the REDRIVEs", []*osmiav1.StepResult{results[0], results[2]}, 1, 3)
@@ -112,24 +112,24 @@ func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 		}
 		byType := map[string]*osmiav1.DeliveredMessage{}
 		for _, m := range order {
-			byType[m.GetType()] = m
+			byType[typeOf(m)] = m
 		}
 		termInOrder(t, g, advance, byType, "t1")
 		order = append(order, cs.next(t))
-		if last := order[5].GetType(); last != "t4" {
+		if last := typeOf(order[5]); last != "t4" {
 			t.Fatalf("the delivery after the TERM of t1 is %s, want t4", last)
 		}
 		byType["t4"] = order[5]
 		for _, m := range order {
-			if redriven := m.GetType() < "t5"; m.GetDeliverCount() != 1 || (m.GetRedriveCount() == 1) != redriven {
-				t.Errorf("the delivery of %s has %d deliveries and %d redrives, want 1 delivery and a redrive: %v", m.GetType(), m.GetDeliverCount(), m.GetRedriveCount(), redriven)
+			if redriven := typeOf(m) < "t5"; m.GetDeliverCount() != 1 || (m.GetRedriveCount() == 1) != redriven {
+				t.Errorf("the delivery of %s has %d deliveries and %d redrives, want 1 delivery and a redrive: %v", typeOf(m), m.GetDeliverCount(), m.GetRedriveCount(), redriven)
 			}
 		}
 		for _, typ := range []string{"t2", "t3", "t4", "t5", "t6"} {
 			g.settleOK(t, ackAction(byType[typ].GetReceipt()))
 		}
-		cl.checkTx(t, "", "SELECT type, deliver_count, redrive_count, payload FROM dead_letters(w)",
-			[]*osmiav1.Column{typeColumn[0], deadLetterColumns[13], deadLetterColumns[14], streamColumns[9]},
+		cl.checkTx(t, "", "SELECT type, _deliver_count, _redrive_count, payload FROM dead_letters(w)",
+			[]*osmiav1.Column{typeColumn[0], deadLetterColumns[10], deadLetterColumns[12], streamColumns[9]},
 			[]*osmiav1.Row{values(stringValue("t1"), uint64Value(1), uint64Value(1), bytesValue(1))}, true)
 		redriven := consumerSeries(endpointsScrape(t, s), "osmia_consumer_redriven_events_total", map[string]string{"schema_name": "public", "consumer_name": "w"})
 		if !mapsEqual(redriven, map[string]float64{"": 4}) {
@@ -141,52 +141,52 @@ func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 }
 
 // DELETE FROM dead_letters() deletes the events of the DLQ of the Consumer
-// for which WHERE holds, LIMIT of them with the oldest dead_lettered_at
+// for which WHERE holds, LIMIT of them with the oldest _dead_lettered_at
 // first, and counts them. RETURNING reads the columns of the events that it
 // deletes. Neither the Stream nor the DLQ of another Consumer change. A
-// transaction deletes the events of its tenant, or the events with no
-// tenant, and a statement does not take an event that an earlier one took,
-// or that an earlier PURGE TENANT deletes.
+// transaction deletes the events of its tenant, and a statement does not
+// take an event that an earlier one took, or that an earlier PURGE TENANT
+// deletes.
 func TestDeleteFromDeadLettersDeletesTheEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
 		cl.execDDL(t,
-			sqlStep(createTKString), sqlStep("CREATE STREAM jobs"),
+			sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
 			sqlStep("CREATE CONSUMER a ON jobs"),
 			sqlStep("CREATE CONSUMER b ON jobs"),
 		)
-		cl.emitIn(t, "",
-			sqlStep("EMIT INTO jobs TYPE 'd1' PAYLOAD X'01'"),
-			sqlStep("EMIT INTO jobs TYPE 'd2' PAYLOAD X'02'"),
-			sqlStep("EMIT INTO jobs TYPE 'd3' PAYLOAD X'03'"),
-			sqlStep("EMIT INTO jobs TYPE 'd4' PAYLOAD X'04'"),
+		cl.emitIn(t, "beta",
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('d1', X'01')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('d2', X'02')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('d3', X'03')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('d4', X'04')"),
 		)
-		cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs TYPE 'd5' PAYLOAD X'05'"))
+		cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type, payload) VALUES ('d5', X'05')"))
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "a"), 5), "d3", "d1", "d5", "d2", "d4")
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "b"), 5), "d1", "d2", "d3", "d4", "d5")
 
-		results := cl.emitIn(t, "",
-			sqlStep("DELETE FROM dead_letters(a) WHERE type <> 'd3' LIMIT 2 RETURNING type, payload, dead_letter_reason, last_error"),
+		results := cl.emitIn(t, "beta",
+			sqlStep("DELETE FROM dead_letters(a) WHERE type <> 'd3' LIMIT 2 RETURNING type, payload, _dead_letter_reason, _last_error"),
 			sqlStep("DELETE FROM dead_letters(a) WHERE type = 'd1' OR type = 'd4'"),
 		)
 		checkResult(t, "the DELETE with RETURNING", results[0],
-			[]*osmiav1.Column{typeColumn[0], streamColumns[9], deadLetterColumns[11], deadLetterColumns[12]},
+			[]*osmiav1.Column{typeColumn[0], streamColumns[9], deadLetterColumns[9], deadLetterColumns[13]},
 			[]*osmiav1.Row{
 				values(stringValue("d1"), bytesValue(1), stringValue("TERM"), stringValue("failed d1")),
 				values(stringValue("d2"), bytesValue(2), stringValue("TERM"), stringValue("failed d2")),
 			}, true)
 		counted(t, "the second DELETE", results[1:], 1)
-		cl.checkTx(t, "", "SELECT type FROM dead_letters(a) ORDER BY dead_lettered_at", typeColumn, typeRows("d3"), true)
+		cl.checkTx(t, "beta", "SELECT type FROM dead_letters(a) ORDER BY _dead_lettered_at", typeColumn, typeRows("d3"), true)
 		cl.checkTx(t, "acme", "SELECT type FROM dead_letters(a)", typeColumn, typeRows("d5"), true)
-		cl.checkTx(t, "", "SELECT type FROM dead_letters(b) ORDER BY dead_lettered_at", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
-		cl.checkTx(t, "", "SELECT type FROM jobs", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
+		cl.checkTx(t, "beta", "SELECT type FROM dead_letters(b) ORDER BY _dead_lettered_at", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
+		cl.checkTx(t, "beta", "SELECT type FROM jobs", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
 
 		counted(t, "a DELETE after a PURGE TENANT", cl.emitIn(t, "acme", sqlStep("PURGE TENANT"), sqlStep("DELETE FROM dead_letters(public.a)"))[1:], 0)
 		cl.checkTx(t, "acme", "SELECT type FROM dead_letters(a)", typeColumn, nil, true)
-		counted(t, "the DELETE with no WHERE", cl.emitIn(t, "", sqlStep("DELETE FROM dead_letters(a)")), 1)
-		counted(t, "the DELETE of an empty DLQ", cl.emitIn(t, "", sqlStep("DELETE FROM dead_letters(a)")), 0)
-		cl.checkQueryIn(t, "", "SELECT type FROM dead_letters(a)", typeColumn, nil, true)
+		counted(t, "the DELETE with no WHERE", cl.emitIn(t, "beta", sqlStep("DELETE FROM dead_letters(a)")), 1)
+		counted(t, "the DELETE of an empty DLQ", cl.emitIn(t, "beta", sqlStep("DELETE FROM dead_letters(a)")), 0)
+		cl.checkQueryIn(t, "beta", "SELECT type FROM dead_letters(a)", typeColumn, nil, true)
 	}))
 }
 
@@ -201,11 +201,11 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 	runScenario(t, dlqScenario(BatchOnly("the test checks the statements before they change the DLQ, which does not depend on the send mode"), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE STREAM jobs"),
+			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs"),
 			sqlStep("CREATE TABLE kinds (k STRING, PRIMARY KEY (k))"),
 		)
-		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'x' PAYLOAD X'01'"), sqlStep("EMIT INTO jobs TYPE 'y' PAYLOAD X'02'"))
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('x', X'01')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('y', X'02')"))
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "w"), 2), "x", "y")
 
 		assertFailed := failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED"}
@@ -242,9 +242,8 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 }
 
 // A redriven event keeps its bytes until it is settled, also after the
-// Stream deletes it: by max_age, by DROP_OLDEST, and on a 'WORKQUEUE' Stream,
-// which deletes an event when it moves to the DLQ. Its next delivery has its
-// payload, and comes before the events that became visible after the
+// Stream deletes it: by max_age, and by DROP_OLDEST. Its next delivery has
+// its payload, and comes before the events that became visible after the
 // REDRIVE.
 func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 	parallel(t)
@@ -256,38 +255,34 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			_, cl, g, advance := dlqOpsServer(t, c)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM aged (max_age = '1 minute')"),
+				sqlStep("CREATE STREAM aged (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = '1 minute')"),
 				sqlStep("CREATE CONSUMER a ON aged"),
-				sqlStep("CREATE STREAM ring (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep("CREATE STREAM ring (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
 				sqlStep("CREATE CONSUMER r ON ring"),
-				sqlStep("CREATE STREAM wq (retention = 'WORKQUEUE')"),
-				sqlStep("CREATE CONSUMER w ON wq"),
 			)
 			cl.emitIn(t, "",
-				sqlStep("EMIT INTO aged TYPE 'a1' PAYLOAD X'a1'"),
-				sqlStep("EMIT INTO ring TYPE 'r1' PAYLOAD X'b1'"),
-				sqlStep("EMIT INTO wq TYPE 'w1' PAYLOAD X'c1'"),
+				sqlStep("EMIT INTO aged (type, payload) VALUES ('a1', X'a1')"),
+				sqlStep("EMIT INTO ring (type, payload) VALUES ('r1', X'b1')"),
 			)
 			streams := map[string]*consumeStream{}
-			for _, name := range []string{"a", "r", "w"} {
+			for _, name := range []string{"a", "r"} {
 				streams[name] = g.consume(t, name)
 				cs := deliverByType(t, streams[name], 1)
 				for typ := range cs {
 					termInOrder(t, g, advance, cs, typ)
 				}
 			}
-			counted(t, "the REDRIVEs", cl.emitIn(t, "", sqlStep("REDRIVE CONSUMER a"), sqlStep("REDRIVE CONSUMER r"), sqlStep("REDRIVE CONSUMER w")), 1, 1, 1)
+			counted(t, "the REDRIVEs", cl.emitIn(t, "", sqlStep("REDRIVE CONSUMER a"), sqlStep("REDRIVE CONSUMER r")), 1, 1)
 
 			advance(2 * time.Minute)
 			big := bytesValue(make([]byte, 600<<10)...)
 			cl.emitIn(t, "",
-				sqlStep("EMIT INTO aged TYPE 'a2' PAYLOAD X''"),
-				sqlStep("EMIT INTO ring TYPE 'r2' PAYLOAD $p1", big),
-				sqlStep("EMIT INTO ring TYPE 'r3' PAYLOAD $p1", big),
+				sqlStep("EMIT INTO aged (type, payload) VALUES ('a2', X'')"),
+				sqlStep("EMIT INTO ring (type, payload) VALUES ('r2', $p1)", big),
+				sqlStep("EMIT INTO ring (type, payload) VALUES ('r3', $p1)", big),
 			)
 			cl.checkTx(t, "", "SELECT type FROM aged", typeColumn, typeRows("a2"), true)
 			cl.checkTx(t, "", "SELECT type FROM ring", typeColumn, typeRows("r3"), true)
-			cl.checkTx(t, "", "SELECT type FROM wq", typeColumn, nil, true)
 
 			for _, w := range []struct {
 				consumer string
@@ -296,7 +291,6 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 			}{
 				{"a", []string{"a1", "a2"}, 0xa1},
 				{"r", []string{"r1", "r3"}, 0xb1},
-				{"w", []string{"w1"}, 0xc1},
 			} {
 				cs := streams[w.consumer]
 				cs.credit(t, uint32(len(w.types)))
@@ -304,8 +298,8 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 				if types := eventTypes(got); !slices.Equal(types, w.types) {
 					t.Fatalf("the deliveries of %s are %v, want %v", w.consumer, types, w.types)
 				}
-				if first := got[0]; !slices.Equal(first.GetPayload(), []byte{w.payload}) || first.GetRedriveCount() != 1 {
-					t.Errorf("the redriven event of %s has the payload %x and %d redrives, want %x and 1", w.consumer, first.GetPayload(), first.GetRedriveCount(), w.payload)
+				if first := got[0]; !slices.Equal(payloadOf(first), []byte{w.payload}) || first.GetRedriveCount() != 1 {
+					t.Errorf("the redriven event of %s has the payload %x and %d redrives, want %x and 1", w.consumer, payloadOf(first), first.GetRedriveCount(), w.payload)
 				}
 				for _, m := range got {
 					g.settleOK(t, ackAction(m.GetReceipt()))
@@ -314,7 +308,6 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 			cl.checkQueryIn(t, "", "SELECT lag_count, inflight_count, dead_letter_count FROM system.consumer_stats",
 				columnsOf(t, systemviews.ConsumerStats, "lag_count", "inflight_count", "dead_letter_count"),
 				[]*osmiav1.Row{
-					values(uint64Value(0), uint64Value(0), uint64Value(0)),
 					values(uint64Value(0), uint64Value(0), uint64Value(0)),
 					values(uint64Value(0), uint64Value(0), uint64Value(0)),
 				}, true)
@@ -331,12 +324,12 @@ func TestAWriteOfTheDLQConflictsWithTheEventsThatItRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(InteractiveOnly("the test commits another transaction between a statement of a transaction and its commit, which a batch sends in one request"), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE notes (k STRING, PRIMARY KEY (k))"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE notes (k STRING, PRIMARY KEY (k))"))
 		cl.emitIn(t, "",
-			sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'01'"),
-			sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'02'"),
-			sqlStep("EMIT INTO jobs TYPE 'e3' PAYLOAD X'03'"),
-			sqlStep("EMIT INTO jobs TYPE 'e4' PAYLOAD X'04'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('e1', X'01')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('e2', X'02')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('e3', X'03')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('e4', X'04')"),
 		)
 		got := deliverByType(t, g.consume(t, "w"), 4)
 		termInOrder(t, g, advance, got, "e1", "e2")
@@ -388,14 +381,14 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			_, cl, g, advance := dlqOpsServer(t, c)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM jobs"),
-				sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 1, ack_wait = '1 second')"),
+				sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 1, ack_wait = '1 second', max_inflight = 1000)"),
 				sqlStep("CREATE TABLE pad (id INT64, v BYTES, PRIMARY KEY (id))"),
 			)
 			const events = 1000
 			emits := make([]*osmiav1.SqlStep, events)
 			for i := range emits {
-				emits[i] = sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''")
+				emits[i] = sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')")
 			}
 			cl.emitIn(t, "", emits...)
 			cs := g.consume(t, "w")

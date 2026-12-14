@@ -3,6 +3,7 @@ package bind
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -11,27 +12,33 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// A Stream shares the names of a namespace with the tables, so a name names
-// a table or a Stream. A statement on a Stream that names a table, and a
+// A Stream and a Queue share the names of a namespace with the tables, so a
+// name names one of them. A statement on a Stream that names a table, and a
 // statement on a table that names a Stream, find no object: they fail with
 // OBJECT_NOT_FOUND, with the type of the object that the statement wanted.
 //
-// A statement reads the events of a Stream as the rows of the columns of
-// catalog.StreamColumns. A transaction with a tenant ID reads the events of
-// its tenant, a transaction without one the events with no tenant, and a
-// Query without one the events of every tenant.
+// A statement reads the events of a Stream or a Queue as rows: the system
+// columns of the read first, in a fixed order, and then the columns of the
+// EventSchema in the order of their definition. The LINKs of the events lead
+// from the row of an event as the LINKs of a table lead from its row. The
+// events of an object with TENANT KEY are in the partition of their tenant,
+// and the events of an object without it in the partition with no tenant,
+// as the rows of a table are: a request with a tenant reads and writes the
+// events of its tenant of an object of its tenant type, a request without a
+// tenant the events of an object without TENANT KEY, and a CROSS TENANT
+// query the events of every tenant of an object with TENANT KEY. A request
+// out of the partition of the object fails with INVALID_REQUEST.
 
-// Stream is a Stream that a statement reads or writes.
+// Stream is a Stream or a Queue whose events a statement reads or writes.
 type Stream struct {
 	catalog.StreamRef
-	// Schema is the name of the namespace of the Stream, and Object the
-	// name of the Stream in it.
+	// Schema is the name of the namespace of the object, and Object the name
+	// of the object in it.
 	Schema, Object string
-	// As is the name by which the statement reads the Stream: the alias
-	// that AS gives it in FROM, or Object.
+	// As is the name by which the statement reads the events: the alias
+	// that AS gives in FROM, or Object.
 	As string
 }
 
@@ -68,24 +75,42 @@ type TruncateStream struct {
 	Stream Stream
 }
 
-// Emit is an EMIT, which emits one event for each row of Query.
+// Emit is an EMIT, which emits one event for each row of Rows or of Query.
+// The row of an event has the values of Targets before the tenant column
+// that the statement fills, and then the value of ORDERING KEY when the
+// statement writes it, then the value of HEADERS when the statement writes
+// it, then the time of VISIBLE AT or the period of VISIBLE AFTER, and last
+// the value of NAMED, when the statement writes them.
 type Emit struct {
 	Nested
 	Stream Stream
-	// Query gives the parts of the events: one row for each event, with
-	// the value of TYPE, then the value of ORDERING KEY when the statement
-	// writes it, then the value of HEADERS when the statement writes it,
-	// then the value of PAYLOAD when the statement writes it, then the time of VISIBLE AT or the period
-	// of VISIBLE AFTER, and last the value of NAMED, when the statement
-	// writes them. A statement with no FROM has one row.
+	// Table is the events of Stream as a table without a primary key, which
+	// EventTable gives, with its CHECK constraints: the DEFAULTs, the
+	// generated columns, and the checks of the values of an event take the
+	// rules of a row of a table.
+	Table Table
+	// Targets holds the position in the columns of the events of each
+	// column that the statement writes, with the tenant column at the end
+	// when Tenant is set.
+	Targets []int
+	// Tenant is the value of the tenant column, which the statement fills
+	// with the tenant ID of the transaction, or nil.
+	Tenant *Expr
+	// Defaults holds the DEFAULT of each column that the statement does not
+	// write, and Generated the expression of each generated column.
+	Defaults, Generated []ColumnExpr
+	// Rows holds the rows of a statement with no FROM: one for each tuple of
+	// VALUES, or one row when the statement writes no VALUES. Each
+	// expression reads no column. Rows is nil when Query is set.
+	Rows [][]*Expr
+	// Query gives the rows of a statement with FROM: one row for each event.
+	// Its last item is a constant that no event reads when the statement has
+	// no other item.
 	Query *Query
 	// HasOrderingKey says that the statement writes ORDERING KEY.
 	HasOrderingKey bool
 	// HasHeaders says that the statement writes HEADERS.
 	HasHeaders bool
-	// HasPayload says that the statement writes PAYLOAD. An event of a
-	// statement without PAYLOAD has an empty payload.
-	HasPayload bool
 	// Visible says when the events become visible. Named says that the
 	// statement writes NAMED, and IgnoreConflict that it writes ON CONFLICT
 	// IGNORE.
@@ -93,15 +118,17 @@ type Emit struct {
 	Named          bool
 	IgnoreConflict bool
 	// Returning holds the items of RETURNING, which read the row of an
-	// event, in the columns of catalog.StreamColumns, and then receipt.
+	// event: the system columns of the events, _receipt, and then the
+	// columns of the events.
 	Returning
-	// Deferred says, for each item of Returning, that the item reads seq,
-	// emitted_at, or visible_at, whose values the commit gives: the
-	// statement evaluates it when the transaction commits.
+	// Deferred says, for each item of Returning, that the item reads _seq,
+	// _emitted_at, _visible_at, or _caused_by, whose values the commit
+	// gives: the statement evaluates it when the transaction commits.
 	Deferred []bool
-	// RowIndexed says that Query gives one event for each element of the
-	// array of a standalone FROM unnest(<parameter>), in the order of the
-	// array: an error of an event names its element by rowIndex.
+	// RowIndexed says that an error of an event names its row by rowIndex:
+	// a statement with two or more tuples of VALUES, or whose Query gives
+	// one event for each element of the array of a standalone FROM
+	// unnest(<parameter>), in the order of the array.
 	RowIndexed bool
 }
 
@@ -175,59 +202,116 @@ func stream(name *syntax.ObjectName, c catalog.Reader) (*catalog.Stream, string,
 	return s, nsName, nil
 }
 
-// useStream returns the Stream name, which the statement only uses, with
-// the tenant of the transaction: the events of the tenant, the events with
-// no tenant for a request without a tenant, or the events of every tenant
-// for a CROSS TENANT query, whose target the Stream is. It reads the names
-// and the definition from the catalog Uses. The definition is shared, so no
-// stage changes it.
-func (b *binder) useStream(name *syntax.ObjectName) (Stream, error) {
-	s, schema, err := stream(name, b.catalog.Uses)
+// useEvents returns the Stream or the Queue name, of a kind among kinds,
+// which the statement only uses, with the tenant of the transaction: the
+// events of the tenant, the events with no tenant for a request without a
+// tenant, or the events of every tenant for a CROSS TENANT query, whose
+// target the object is. It reads the names and the definition from the
+// catalog Uses. The definition is shared, so no stage changes it. A name
+// that no object of kinds has fails with OBJECT_NOT_FOUND of the type
+// notFoundType, and a request out of the partition of the events of the
+// object with INVALID_REQUEST.
+func (b *binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds ...catalog.ObjectKind) (Stream, error) {
+	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil {
 		return Stream{}, err
 	}
-	full := schema + "." + name.Name.Name
-	if b.cross {
-		b.crossTargets++
+	full := nsName + "." + name.Name.Name
+	if !found || !slices.Contains(kinds, target.Kind) {
+		return Stream{}, notFound(notFoundType, full)
 	}
-	return Stream{
-		StreamRef: catalog.StreamRef{Def: s, Name: full, Tenant: b.tenant, Every: b.cross},
-		Schema:    schema,
-		Object:    name.Name.Name,
-		As:        name.Name.Name,
-	}, nil
+	d, found, err := b.catalog.Uses.Descriptor(target.ID)
+	if err != nil {
+		return Stream{}, err
+	}
+	events := EventSchemaOf(d)
+	if !found || events == nil {
+		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
+	}
+	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, Tenant: b.tenant, Every: b.cross}
+	if err := b.checkEventsAccess(ref); err != nil {
+		return Stream{}, err
+	}
+	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name}, nil
 }
 
-// StreamNamed returns the Stream of the name name in the namespace schema,
-// which a structured Emit names, as a statement of a transaction with the
-// tenant ID tn uses it. It reads the names and the definition from c. A
-// name that no Stream has fails with OBJECT_NOT_FOUND, also a name that
-// breaks the rules of names.
-func StreamNamed(c catalog.Reader, schema, name string, tn tenant.Key) (Stream, error) {
-	b := &binder{catalog: Catalog{Uses: c}, tenant: tn}
-	return b.useStream(&syntax.ObjectName{Schema: &syntax.Ident{Name: schema}, Name: &syntax.Ident{Name: name}})
+// checkEventsAccess fails with INVALID_REQUEST when the request is out of
+// the partition of the events of s, as checkTableAccess does for a table: a
+// request with a tenant reads and writes the events of an object with
+// TENANT KEY of its tenant type, a request without a tenant those of an
+// object without TENANT KEY, and a CROSS TENANT query those of an object
+// with TENANT KEY.
+func (b *binder) checkEventsAccess(s catalog.StreamRef) error {
+	word := strings.ToLower(s.ObjectType())
+	tenantKey := s.Events.HasTenant()
+	_, has := b.tenant.Get()
+	switch {
+	case has && !tenantKey:
+		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, s.Name))
+	case has && uint64(s.Events.TenantType) != b.tenant.TypeID():
+		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, s.Name))
+	case has:
+		return nil
+	case b.cross && !tenantKey:
+		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a CROSS TENANT query cannot read the %s %s without TENANT KEY; read it with a query without CROSS TENANT", word, s.Name))
+	case b.cross:
+		b.crossTargets++
+		return nil
+	case tenantKey:
+		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request without a tenant cannot access the TENANT KEY %s %s; specify the tenant on the request, or read the events of every tenant with CROSS TENANT on Query", word, s.Name))
+	}
+	return nil
 }
 
-// streamColumns returns the columns of the events of a Stream.
-func streamColumns() []Column {
-	cols := catalog.StreamColumns()
-	out := make([]Column, len(cols))
-	for i, c := range cols {
-		out[i] = Column{Name: c.Name, Type: c.Type}
+// useStream returns the Stream name, as useEvents does.
+func (b *binder) useStream(name *syntax.ObjectName) (Stream, error) {
+	return b.useEvents(name, catalog.ObjectStream, catalog.KindStream)
+}
+
+// eventColumns returns the columns of a read of the events of e: the system
+// columns system, and then the columns of e.
+func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) []Column {
+	out := make([]Column, 0, len(system)+len(e.Columns))
+	for _, c := range system {
+		out = append(out, Column{Name: c.Name, Type: c.Type})
+	}
+	for _, c := range e.Columns {
+		out = append(out, Column{Name: c.Name, Type: c.Type})
 	}
 	return out
 }
 
-// streamRelation returns the relation of the events of the Stream s, with
-// the columns cols. alias is the name that AS gives, or nil.
-func streamRelation(s Stream, cols []Column, alias *syntax.Ident) *relation {
-	r := &relation{name: s.Object, columns: cols}
-	if alias != nil {
+// eventRelation returns the relation of the events of s, with the system
+// columns system and then the columns of the events, and the LINKs of the
+// events. alias is the name that AS gives, or nil. Without alias, the name
+// of the relation is the name of the object s, which qualifies its columns
+// alone, and with qualified also with its namespace.
+func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alias *syntax.Ident) *relation {
+	e := s.Events
+	r := &relation{name: s.Object, columns: eventColumns(system, e), schema: s.Schema, object: s.Object, events: e, eventBase: len(system)}
+	if len(e.Links) > 0 {
+		r.links = make(map[string]*catalog.Link, len(e.Links))
+		for i := range e.Links {
+			r.links[e.Links[i].Name] = &e.Links[i]
+		}
+	}
+	if s.Every && e.HasTenant() {
+		pos, _ := e.ColumnIndex(e.TenantColumn)
+		r.tenant = len(system) + pos + 1
+	}
+	switch {
+	case alias != nil:
 		r.name = alias.Name
 		r.qualifiers = []qualifier{{name: alias.Name}}
-		return r
+	case qualified:
+		r.qualifiers = []qualifier{{name: s.Object}, {schema: s.Schema, name: s.Object}}
+	default:
+		r.qualifiers = []qualifier{{name: s.Object}}
 	}
-	r.qualifiers = []qualifier{{name: s.Object}, {schema: s.Schema, name: s.Object}}
 	return r
 }
 
@@ -238,7 +322,7 @@ func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error)
 	if err != nil {
 		return nil, err
 	}
-	r := streamRelation(s, streamColumns(), name.Alias)
+	r := eventRelation(s, catalog.EventSystemColumns(), true, name.Alias)
 	r.at = name.Pos()
 	if err := sc.add(r, name.Pos()); err != nil {
 		return nil, err
@@ -249,32 +333,38 @@ func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error)
 	return &s, nil
 }
 
+// bareEvents fails with INVALID_REQUEST for the item name of FROM, which
+// names a Queue or a Consumer, of the kind kind: their events have a state
+// of delivery, which the table functions of the object read.
+func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reader) error {
+	_, nsName, _, err := lookupObject(name.Name, c)
+	if err != nil {
+		return err
+	}
+	full := nsName + "." + name.Name.Name.Name
+	objectType, word := catalog.ObjectQueue, "queue"
+	if kind == catalog.KindConsumer {
+		objectType, word = catalog.ObjectConsumer, "consumer"
+	}
+	//msgcheck:allow the message and the metadata hold the kind and the name of an object, which the rule allows
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("FROM %s names the %s %s, whose events FROM does not read; read them with unsettled_events(%s) or dead_letters(%s)", name.Name.Name.Name, word, full, name.Name.Name.Name, name.Name.Name.Name),
+		//msgcheck:allow the type and the name of an object are allowed in an error
+		dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, full))
+}
+
 // bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
 // constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting> =
-// <value>, ...)], and the untyped form CREATE STREAM <stream> (<setting> =
-// <value>, ...), whose events have no columns and the tenant of the
-// transaction that emits them. A statement that writes neither the
-// elements nor WITH has the form of either, which give the same Stream. It
-// reads the names of the namespace and of the Stream through Reads, so the
-// transaction reads that the name is not used. With IF NOT EXISTS, a name
-// that an object already has binds to Nothing, and the statement does not
-// check its definition.
+// <value>, ...)]. A statement that writes no elements makes a Stream whose
+// events have no column and no tenant. It reads the names of the namespace
+// and of the Stream through Reads, so the transaction reads that the name is
+// not used. With IF NOT EXISTS, a name that an object already has binds to
+// Nothing, and the statement does not check its definition.
 func (b *binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectStream)
 	if err != nil || n == nil {
 		return nothingOr(n, err)
 	}
 	def := catalog.NewStream(0)
-	if !s.Elements && !s.WithSettings {
-		values, err := ddlsettings.UntypedStream.Check(ddlsettings.Create, s.Settings)
-		if err != nil {
-			return nil, err
-		}
-		if err := setStream(def, values); err != nil {
-			return nil, err
-		}
-		return &CreateStream{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
-	}
 	if def.Schema, err = b.eventSchema(&s.EventDef, s.Name, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
@@ -346,11 +436,6 @@ func (b *binder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
 func setStream(def *catalog.Stream, values map[string]ddlsettings.Value) error {
 	for name, v := range values {
 		switch name {
-		case "retention":
-			def.Retention = catalog.RetentionLimits
-			if v.Enum == "WORKQUEUE" {
-				def.Retention = catalog.RetentionWorkQueue
-			}
 		case "max_age":
 			def.HasMaxAge, def.MaxAgeMicros = !v.Null, 0
 			if !v.Null {
@@ -404,21 +489,28 @@ func (b *binder) bindTruncateStream(s *syntax.TruncateStream) (Statement, error)
 }
 
 // The positions of the columns of an event that the commit gives.
-var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog.VisibleAtColumn}
+var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog.VisibleAtColumn, catalog.CausedByColumn}
 
-// receiptColumn is the column of RETURNING of an EMIT after the columns of
-// the event: the receipt of an event with VISIBLE AT or VISIBLE AFTER, and
-// NULL for an event without them.
-const receiptColumn = "receipt"
-
-// bindEmit binds EMIT INTO <stream> TYPE ... [PAYLOAD ...] [{VISIBLE AT ... |
-// VISIBLE AFTER ...} [NAMED ... [ON CONFLICT ...]]] [FROM ... [WHERE ...]
-// [ORDER BY ...]] [RETURNING ...]. The parts of the event are the items of a
-// query: the query has the FROM, the WHERE, and the ORDER BY of the
-// statement, and gives one row for each event. TYPE, ORDERING KEY, and
-// NAMED take STRING, HEADERS takes the type of the column headers, PAYLOAD
-// takes BYTES, VISIBLE AT takes TIMESTAMP, and VISIBLE AFTER takes
-// INTERVAL. ON CONFLICT is REJECT when the statement does not write it.
+// bindEmit binds EMIT INTO <stream|queue> [(<column>, ...) VALUES (<expr>,
+// ...), ...] [ORDERING KEY ...] [HEADERS ...] [{VISIBLE AT ... | VISIBLE
+// AFTER ...} [NAMED ... [ON CONFLICT ...]]] [FROM ... [WHERE ...] [ORDER BY
+// ...]] [RETURNING ...]. The events of the target take the rules of the rows
+// of a table without a primary key: a column that the statement does not
+// write gets its DEFAULT or NULL, each generated column the value of its
+// expression, and the values follow NOT NULL and the CHECK constraints. The
+// statement fills the column of TENANT KEY with the tenant ID of the
+// transaction when it does not write it. Without (<column>, ...), each
+// column but the column of TENANT KEY allows NULL or has a DEFAULT, or the
+// statement fails with INVALID_REQUEST.
+//
+// Without FROM, the statement emits one event for each tuple of VALUES, or
+// one event without VALUES. With FROM, the parts of the event are the items
+// of a query: the query has the FROM, the WHERE, and the ORDER BY of the
+// statement, and gives one row for each event, and the statement takes at
+// most one tuple of VALUES. ORDERING KEY and NAMED take STRING, HEADERS
+// takes Map(STRING, STRING), VISIBLE AT takes TIMESTAMP, and VISIBLE AFTER
+// takes INTERVAL. ON CONFLICT is REJECT when the statement does not write
+// it.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.Async {
 		return nil, notBuilt("this server does not build EMIT ASYNC INTO")
@@ -426,49 +518,49 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.OnRowErrorSkip {
 		return nil, notBuilt("this server does not build ON ROW ERROR SKIP")
 	}
-	if s.Type == nil {
-		return nil, notBuilt("this server does not build typed EMIT")
-	}
-	st, err := b.useStream(s.Stream)
+	st, err := b.useEvents(s.Stream, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}
-	str, bytesType := types.Of(types.String), types.Of(types.Bytes)
-	items := []*syntax.SelectItem{{At: s.Type.Pos(), Expr: s.Type}}
-	targets := []types.Type{str}
-	if s.OrderingKey != nil {
-		items = append(items, &syntax.SelectItem{At: s.OrderingKey.Pos(), Expr: s.OrderingKey})
-		targets = append(targets, str)
-	}
-	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, HasPayload: s.Payload != nil}
-	if s.Headers != nil {
-		items = append(items, &syntax.SelectItem{At: s.Headers.Pos(), Expr: s.Headers})
-		targets = append(targets, headersType())
-	}
-	if s.Payload != nil {
-		items = append(items, &syntax.SelectItem{At: s.Payload.Pos(), Expr: s.Payload})
-		targets = append(targets, bytesType)
-	}
-	if v := s.Visibility; v != nil {
-		out.Visible, out.Named, out.IgnoreConflict = VisibleAt, v.Named != nil, v.OnConflict == syntax.ConflictIgnore
-		target := types.Of(types.Timestamp)
-		if v.After {
-			out.Visible, target = VisibleAfter, types.Of(types.Interval)
-		}
-		items = append(items, &syntax.SelectItem{At: v.Time.Pos(), Expr: v.Time})
-		targets = append(targets, target)
-		if v.Named != nil {
-			items = append(items, &syntax.SelectItem{At: v.Named.Pos(), Expr: v.Named})
-			targets = append(targets, str)
-		}
-	}
-	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy, OrderSwitch: s.OrderSwitch}
-	sc := newScope(nil)
-	sc.level.targets = targets
-	if out.Query, out.RowIndexed, _, err = b.bindRowQuery(q, sc); err != nil {
+	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil}
+	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name, Tenant: st.Tenant}, Schema: st.Schema, Object: st.Object, As: st.Object}
+	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}
-	if err := checkEmitTypes(s, out, items); err != nil {
+	out.Table = t
+	targets, err := insertColumns(s.Columns, t)
+	if err != nil {
+		return nil, err
+	}
+	if s.Columns == nil {
+		if err := checkOmittable(t, st); err != nil {
+			return nil, err
+		}
+	}
+	if s.From != nil && len(s.Values) > 1 {
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("an EMIT with FROM takes at most one tuple of VALUES, and the statement has %d", len(s.Values)))
+	}
+	for i, row := range s.Values {
+		if len(row) != len(targets) {
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the tuple %d of VALUES has %d values, and the statement writes %d columns", i+1, len(row), len(targets)))
+		}
+	}
+	parts, partTargets := emitParts(s, out)
+	if s.From == nil {
+		if out.Rows, err = b.emitRows(s, t, targets, parts, partTargets); err != nil {
+			return nil, err
+		}
+		out.RowIndexed = len(s.Values) > 1
+	} else if out.Query, out.RowIndexed, err = b.emitQuery(s, t, targets, parts, partTargets); err != nil {
+		return nil, err
+	}
+	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
+		return nil, err
+	}
+	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
+		return nil, err
+	}
+	if out.Generated, err = b.generatedColumns(t); err != nil {
 		return nil, err
 	}
 	if out.Returning, out.Deferred, err = b.bindEmitReturning(s.Returning, st); err != nil {
@@ -477,70 +569,159 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	return out, nil
 }
 
-// headersType returns the type of the headers of an event.
-func headersType() types.Type { return catalog.StreamColumns()[catalog.HeadersColumn].Type }
-
-// checkEmitTypes checks the types of the parts of the event of the EMIT s,
-// which the items of the query of out give.
-func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error {
-	cols := out.Query.Columns
-	if len(cols) != len(items) {
-		return fmt.Errorf("the query of EMIT gives %d columns for %d parts of the event", len(cols), len(items))
-	}
-	at := 0
-	check := func(clause string, kinds ...types.Kind) error {
-		t := cols[at].Type
-		e := items[at].Expr
-		at++
-		if isNull(t) {
-			return nil
+// checkOmittable fails with INVALID_REQUEST when the events of the table t
+// of the target s have a column that an EMIT without (<column>, ...) cannot
+// leave out: a column that is not generated, is not the column of TENANT
+// KEY, does not allow NULL, and has no DEFAULT.
+func checkOmittable(t Table, s Stream) error {
+	for _, c := range t.Def.Columns {
+		if c.Generated != nil || c.Default != nil || c.Type.Nullable() || (s.Events.HasTenant() && c.ID == s.Events.TenantColumn) {
+			continue
 		}
-		for _, k := range kinds {
-			if t.Kind() == k {
-				return nil
-			}
-		}
-		return mismatch(e.Pos(), fmt.Sprintf("%s takes %s, and the expression has the type %s", clause, kindNames(kinds), t))
-	}
-	if err := check("TYPE", types.String); err != nil {
-		return err
-	}
-	if s.OrderingKey != nil {
-		if err := check("ORDERING KEY", types.String); err != nil {
-			return err
-		}
-	}
-	if out.HasHeaders {
-		want := headersType()
-		t := cols[at].Type
-		e := items[at].Expr
-		at++
-		if !isNull(t) && !t.NonNull().Equal(want) {
-			return mismatch(e.Pos(), fmt.Sprintf("HEADERS takes %s, and the expression has the type %s", want, t))
-		}
-	}
-	if out.HasPayload {
-		if err := check("PAYLOAD", types.Bytes); err != nil {
-			return err
-		}
-	}
-	switch out.Visible {
-	case VisibleAtCommit:
-		return nil
-	case VisibleAt:
-		if err := check("VISIBLE AT", types.Timestamp); err != nil {
-			return err
-		}
-	case VisibleAfter:
-		if err := check("VISIBLE AFTER", types.Interval); err != nil {
-			return err
-		}
-	}
-	if out.Named {
-		return check("NAMED", types.String)
+		//msgcheck:allow the message holds the names of a column and an object, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the EMIT writes no column, and the column %s of the %s %s allows no NULL and has no DEFAULT; write (<column>, ...) VALUES (...)", c.Name, strings.ToLower(s.ObjectType()), s.Name))
 	}
 	return nil
 }
+
+// emitParts returns the expressions of the parts of the events of the EMIT
+// s other than the values of its columns, in the order of the row of an
+// event, and the type that each takes. It sets the parts that out has.
+func emitParts(s *syntax.Emit, out *Emit) ([]syntax.Expr, []types.Type) {
+	var parts []syntax.Expr
+	var targets []types.Type
+	str := types.Of(types.String)
+	if s.OrderingKey != nil {
+		parts, targets = append(parts, s.OrderingKey), append(targets, str)
+	}
+	if s.Headers != nil {
+		parts, targets = append(parts, s.Headers), append(targets, headersType())
+	}
+	if v := s.Visibility; v != nil {
+		out.Visible, out.Named, out.IgnoreConflict = VisibleAt, v.Named != nil, v.OnConflict == syntax.ConflictIgnore
+		target := types.Of(types.Timestamp)
+		if v.After {
+			out.Visible, target = VisibleAfter, types.Of(types.Interval)
+		}
+		parts, targets = append(parts, v.Time), append(targets, target)
+		if v.Named != nil {
+			parts, targets = append(parts, v.Named), append(targets, str)
+		}
+	}
+	return parts, targets
+}
+
+// emitRows binds the rows of the EMIT s without FROM into the columns
+// targets of the table t: one row for each tuple of VALUES, or one row
+// without VALUES, each with the values of the tuple and then the parts
+// parts of the event, which take the types partTargets. With two or more
+// tuples, an error of a tuple names it by rowIndex.
+func (b *binder) emitRows(s *syntax.Emit, t Table, targets []int, parts []syntax.Expr, partTargets []types.Type) ([][]*Expr, error) {
+	tail := make([]*Expr, len(parts))
+	for i, e := range parts {
+		x, err := b.emitPart(e, &scope{}, partTargets[i])
+		if err != nil {
+			return nil, err
+		}
+		tail[i] = x
+	}
+	if len(s.Values) == 0 {
+		return [][]*Expr{tail}, nil
+	}
+	values, err := b.insertValues(s.Values, t, targets)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([][]*Expr, len(values))
+	for i, row := range values {
+		rows[i] = append(row, tail...)
+	}
+	return rows, nil
+}
+
+// emitPart binds the expression e of a part of an event, in the scope sc,
+// which takes the type target. A part of another type fails with
+// TYPE_MISMATCH.
+func (b *binder) emitPart(e syntax.Expr, sc *scope, target types.Type) (*Expr, error) {
+	x, err := b.compileAs(e, sc, expect{t: target})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPartType(e, x.typ, target); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// checkPartType fails with TYPE_MISMATCH when the expression e of a part of
+// an event, of the type typ, does not have the type target of the part.
+func checkPartType(e syntax.Expr, typ, target types.Type) error {
+	if isNull(typ) {
+		return nil
+	}
+	if target.Kind() == types.Map {
+		if !typ.NonNull().Equal(target) {
+			return mismatch(e.Pos(), fmt.Sprintf("HEADERS takes %s, and the expression has the type %s", target, typ))
+		}
+		return nil
+	}
+	if typ.Kind() != target.Kind() {
+		return mismatch(e.Pos(), fmt.Sprintf("the clause takes %s, and the expression has the type %s", target.Kind(), typ))
+	}
+	return nil
+}
+
+// emitQuery binds the query of the EMIT s with FROM: its items are the
+// values of the tuple of VALUES, written to the columns targets of the
+// table t, and then the parts parts of the event, which take the types
+// partTargets. A query with no item gets the item 1, which no event reads.
+// It also reports whether the query is row-indexed, as bindRowQuery does.
+func (b *binder) emitQuery(s *syntax.Emit, t Table, targets []int, parts []syntax.Expr, partTargets []types.Type) (*Query, bool, error) {
+	var items []*syntax.SelectItem
+	var want []types.Type
+	if len(s.Values) == 1 {
+		for i, e := range s.Values[0] {
+			items = append(items, &syntax.SelectItem{At: e.Pos(), Expr: e})
+			want = append(want, t.Def.Columns[targets[i]].Type)
+		}
+	}
+	for i, e := range parts {
+		items = append(items, &syntax.SelectItem{At: e.Pos(), Expr: e})
+		want = append(want, partTargets[i])
+	}
+	if len(items) == 0 {
+		items = []*syntax.SelectItem{{At: s.At, Expr: &syntax.Literal{At: s.At, Kind: syntax.LiteralInt, Text: "1"}}}
+		want = []types.Type{types.Of(types.Int64)}
+	}
+	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy, OrderSwitch: s.OrderSwitch}
+	sc := newScope(nil)
+	sc.level.targets = want
+	out, indexed, _, err := b.bindRowQuery(q, sc)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(out.Columns) != len(items) {
+		return nil, false, fmt.Errorf("the query of EMIT gives %d columns for %d parts of the event", len(out.Columns), len(items))
+	}
+	n := 0
+	if len(s.Values) == 1 {
+		n = len(targets)
+	}
+	for i := range n {
+		if col := t.Def.Columns[targets[i]]; !col.Type.Accepts(out.Columns[i].Type) {
+			return nil, false, mismatch(items[i].At, fmt.Sprintf("the expression has the type %s, and the column %s has the type %s", out.Columns[i].Type, col.Name, col.Type))
+		}
+	}
+	for i, e := range parts {
+		if err := checkPartType(e, out.Columns[n+i].Type, partTargets[i]); err != nil {
+			return nil, false, err
+		}
+	}
+	return out, indexed, nil
+}
+
+// headersType returns the type of the headers of an event.
+func headersType() types.Type { return catalog.EventSystemColumns()[catalog.HeadersColumn].Type }
 
 // bindCancel binds CANCEL ON <target> { RECEIPT <receipt> | NAMED <name> }.
 // The target is a Stream or a Queue whose events are in the partition of
@@ -567,41 +748,20 @@ func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	return &Cancel{Target: target, Name: x}, nil
 }
 
-// kindNames returns the names of the types of the kinds ks, such as "STRING,
-// UUID, or INT64".
-func kindNames(ks []types.Kind) string {
-	out := ""
-	for i, k := range ks {
-		switch {
-		case i == 0:
-		case i == len(ks)-1:
-			out += ", or "
-		default:
-			out += ", "
-		}
-		out += k.String()
-	}
-	return out
-}
-
 // bindEmitReturning binds the items of RETURNING of an EMIT into the Stream
-// s. items is nil when the statement has no RETURNING. The items read the
-// columns of the event and receipt, by the rules of the items of a SELECT.
-// It returns, for each item, whether it reads a column whose value the
-// commit gives. The statement evaluates such an item at the commit, when no
-// statement runs, so it must not run a subquery, follow a path, or call a
-// volatile function: such an item fails with INVALID_REQUEST.
+// or the Queue s. items is nil when the statement has no RETURNING. The
+// items read the system columns of the event, _receipt, and the columns of
+// the event, by the rules of the items of a SELECT. It returns, for each
+// item, whether it reads a column whose value the commit gives. The
+// statement evaluates such an item at the commit, when no statement runs,
+// so it must not run a subquery, follow a path, or call a volatile
+// function: such an item fails with INVALID_REQUEST.
 func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
 	if items == nil {
 		return Returning{}, nil, nil
 	}
-	nullableString, err := types.NullableOf(types.Of(types.String))
-	if err != nil {
-		return Returning{}, nil, err
-	}
-	cols := append(streamColumns(), Column{Name: receiptColumn, Type: nullableString})
 	sc := newScope(nil)
-	sc.put(streamRelation(s, cols, nil))
+	sc.put(eventRelation(s, emitReturningColumns(), true, nil))
 	prevReturning := b.returning
 	b.returning = true
 	defer func() { b.returning = prevReturning }()
@@ -622,7 +782,7 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 				}
 			}
 			if d && (x.Volatile || len(b.subqueries) > subqueries || len(b.paths) > paths) {
-				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the item of RETURNING at the offset %d reads seq, emitted_at, or visible_at, whose values the commit gives, with a subquery or a volatile function; compute it from the values that the statement returns", item.At))
+				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the item of RETURNING at the offset %d reads _seq, _emitted_at, _visible_at, or _caused_by, whose values the commit gives, with a subquery, a path, or a volatile function; compute it from the values that the statement returns", item.At))
 			}
 			deferred = append(deferred, d)
 		}
@@ -631,4 +791,25 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 	}
 	sc.level.reads = nil
 	return out, deferred, nil
+}
+
+// emitReturningColumns returns the system columns of the row of an event
+// that RETURNING of an EMIT reads: those of EventSystemColumns, and then
+// _receipt, which is NULL for an event without VISIBLE AT and VISIBLE
+// AFTER.
+func emitReturningColumns() []catalog.StreamColumn {
+	sched := catalog.ScheduledSystemColumns()
+	out := slices.Clone(sched)
+	receipt := &out[catalog.ReceiptColumn]
+	receipt.Type = mustNullable(receipt.Type)
+	return out
+}
+
+// mustNullable returns Nullable(t) for a type t that can be Nullable.
+func mustNullable(t types.Type) types.Type {
+	n, err := types.NullableOf(t)
+	if err != nil {
+		panic("bind: the type " + t.String() + " cannot be Nullable: " + err.Error())
+	}
+	return n
 }

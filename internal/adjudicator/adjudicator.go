@@ -164,15 +164,12 @@
 // catalog.
 //
 // An event that becomes visible, by an EMIT or by a promotion, waits for a
-// delivery by each Consumer whose filter matches its TYPE and that takes it
-// from its start_at. An event of a 'WORKQUEUE' Stream that no Consumer
-// matches is recorded among the events that no Consumer took. A
-// ConsumerBackfill gives a Consumer the events from before it was on the
-// shard, in entries of at most commitrequest.MaxBackfilledEvents events: on a
-// 'LIMITS' Stream the events of its start_at, and on a 'WORKQUEUE' Stream the
-// events that no Consumer took. A Consumer delivers nothing on a shard until
-// its backfill there ends, so on a 'LIMITS' Stream each event that it took
-// still waits for a delivery, and a backfill that a new leader runs again
+// delivery by each Consumer of its Stream that takes it from its start_at.
+// A ConsumerBackfill gives a Consumer the events of its start_at from before
+// it was on the shard, in entries of at most
+// commitrequest.MaxBackfilledEvents events. A Consumer delivers nothing on a
+// shard until its backfill there ends, so each event that it took still
+// waits for a delivery, and a backfill that a new leader runs again
 // from the start finds the events that it took and adds none twice.
 //
 // A Queue is a Stream and its one Consumer, with the object ID of the
@@ -253,8 +250,8 @@
 // for the delay of the DEFER, and a TERM, a NAK or an expiry at max_deliver,
 // and a DEFER at max_defer move it to the DLQ. An EXTEND moves the deadline
 // by the ack_wait of the delivery. A redelivery counts in the deliveries of
-// the event, and the delivery after a DEFER does not. A 'WORKQUEUE' Stream
-// and a Queue delete an event that is completed or in the DLQ. The DLQ holds
+// the event, and the delivery after a DEFER does not. A Queue deletes an
+// event that is completed or in the DLQ. The DLQ holds
 // the position of each of its events, under the lowest positions of the live
 // events of the Stream, so the Stream layer deletes a position only when
 // neither the Stream nor a Consumer holds it. A ConsumerExpire ends the
@@ -283,11 +280,7 @@
 // Stream with its place, its state, and its ordering key. The counts of the
 // tenant count the events that hold positions (HeldCount): the events in the
 // DLQ and in the band out of the Stream. A ConsumerDeleteDLQ deletes events
-// from the DLQ, and their positions when nothing else holds them. On a
-// 'WORKQUEUE' Stream, an event left the Stream at its first move to the DLQ,
-// so a REDRIVE puts it out of the Stream, and the drop of the Consumer
-// releases it instead of giving it back to the events that no Consumer
-// took.
+// from the DLQ, and their positions when nothing else holds them.
 //
 // A ConsumerSeek moves a Consumer for one tenant. It deletes with one range
 // the band in the Stream of the tenant (keyspace.ConsumerTransientSpan): the
@@ -300,8 +293,7 @@
 // receipts of their deliveries, which name the epoch of their delivery. So
 // the entry of a SEEK writes a bounded number of keys, whatever the state
 // of the tenant. Then the visible events of
-// the tenant from the place of the SEEK, of the filter of the Consumer, and
-// not in its DLQ, wait for a delivery: at most commitrequest.MaxSeekEvents
+// the tenant from the place of the SEEK, and not in its DLQ, wait for a delivery: at most commitrequest.MaxSeekEvents
 // in the entry of the SEEK, and the rest in the entries of the
 // ConsumerBackfills of the Consumer, from a cursor in the counts of the
 // tenant up to the events that were visible at the commit of the SEEK. An
@@ -342,9 +334,7 @@
 // which the counts of the tenant name, with the key of its earliest waiting
 // event. The drop of a Consumer deletes its
 // state on the shard in entries of their own before the entry of the drop,
-// one range for each tenant; on a 'WORKQUEUE' Stream it first gives the
-// events that the Consumer did not finish back to the events that no
-// Consumer took, so that a Consumer created again takes them.
+// one range for each tenant.
 package adjudicator
 
 import (
@@ -947,10 +937,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off
-// the shard before the entry of req: in entries of their own, it gives the
-// events that the Consumer took on a 'WORKQUEUE' Stream back to the events
-// that no Consumer took, and deletes the state of its tenants and the keys
-// of the Stream that its DLQ holds. The entry of req then deletes what is
+// the shard before the entry of req: in entries of their own, it deletes the
+// state of its tenants and the keys of the Stream that its DLQ holds. The entry of req then deletes what is
 // left of its state. Each entry changes at most maxConsumerChanges tenants
 // or events. A Consumer whose Stream req drops as well needs none of it.
 // retry is true when a step needs state that the cache does not hold.

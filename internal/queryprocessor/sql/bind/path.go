@@ -201,9 +201,9 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 	colPos := make([]int, len(lnk.Columns))
 	nullable := false
 	for i, colID := range lnk.Columns {
-		pos, ok := rel.table.ColumnIndex(colID)
+		pos, ok := rel.linkColumn(colID)
 		if !ok {
-			return nil, dberr.Internal(fmt.Errorf("the link %s of table %d references missing column %d", lnk.Name, rel.table.ID, colID))
+			return nil, dberr.Internal(fmt.Errorf("the link %s of %s.%s references missing column %d", lnk.Name, rel.schema, rel.object, colID))
 		}
 		x, err := defScope.read(columnRef{rel: rel, pos: pos}, lvl, at)
 		if err != nil {

@@ -55,8 +55,8 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 	orgShared := w.kvSharedOrgs
 	itemTen := w.kvTenantItems
 	orgTen := w.kvTenantOrgs
-	st := w.streamName
-	c := w.consumerName
+	st, tst := w.streamName, w.tnStreamName
+	c, tc := w.consumerName, w.tnConsumerName
 
 	pathExpr := func(rep Rep, tbl, target *worldTable, alias string) string {
 		if rep == RepIndexed {
@@ -109,7 +109,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 					"UNION ALL SELECT 'org' AS kind, count(*) AS n FROM %s "+
 					"UNION ALL SELECT 'st' AS kind, count(*) AS n FROM %s"+
 					") SELECT kind, sum(n) AS total FROM src GROUP BY kind ORDER BY kind",
-				itemTen.name(rep), orgTen.name(rep), st,
+				itemTen.name(rep), orgTen.name(rep), tst,
 			)
 		},
 	})
@@ -134,16 +134,16 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		Ordered: true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"CROSS TENANT SELECT 'ev' AS src, tenant, type FROM %s "+
-					"UNION ALL SELECT 'sched' AS src, tenant, type FROM scheduled_events(%s) "+
-					"UNION ALL SELECT 'dlq' AS src, tenant, type FROM dead_letters(%s) "+
-					"ORDER BY src, tenant NULLS FIRST, type",
-				st, st, c,
+				"CROSS TENANT SELECT 'ev' AS src, tn, type FROM %s "+
+					"UNION ALL SELECT 'sched' AS src, tn, type FROM scheduled_events(%s) "+
+					"UNION ALL SELECT 'dlq' AS src, tn, type FROM dead_letters(%s) "+
+					"ORDER BY src, tn, type",
+				tst, tst, tc,
 			)
 		},
 	})
 
-	// 7. Paginated dead_letters(c) WHERE tenant IS NULL ORDER BY dead_lettered_at DESC (B1 coverage!).
+	// 7. Paginated dead_letters(c) of the Stream without TENANT KEY ORDER BY _dead_lettered_at DESC (B1 coverage!).
 	out = append(out, QueryAST{
 		Name:      "dlq_notenant_paginated_desc",
 		Store:     StoreStream,
@@ -152,13 +152,13 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		PageSize:  2,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT type, dead_lettered_at FROM dead_letters(%s) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM %s) ORDER BY dead_lettered_at DESC",
+				"SELECT type, _dead_lettered_at FROM dead_letters(%s) WHERE EXISTS (SELECT 1 FROM %s) ORDER BY _dead_lettered_at DESC",
 				c, st,
 			)
 		},
 	})
 
-	// 8. Paginated dead_letters(c) of the tenant t0 ORDER BY dead_lettered_at ASC.
+	// 8. Paginated dead_letters(tc) of the tenant t0 ORDER BY _dead_lettered_at ASC.
 	out = append(out, QueryAST{
 		Name:      "dlq_tenant_paginated_asc",
 		Store:     StoreStream,
@@ -168,8 +168,8 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		PageSize:  2,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT type, dead_lettered_at FROM dead_letters(%s) WHERE tenant = '%s' ORDER BY dead_lettered_at ASC",
-				c, t0,
+				"SELECT type, _dead_lettered_at FROM dead_letters(%s) WHERE tn = '%s' ORDER BY _dead_lettered_at ASC",
+				tc, t0,
 			)
 		},
 	})
@@ -206,7 +206,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		},
 	})
 
-	// 12. Paginated scheduled_events pinned to NoTenant ORDER BY visible_at DESC.
+	// 12. Paginated scheduled_events of the Stream without TENANT KEY ORDER BY _visible_at DESC.
 	out = append(out, QueryAST{
 		Name:      "sched_notenant_paginated_desc",
 		Store:     StoreStream,
@@ -215,7 +215,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		PageSize:  1,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT type, visible_at FROM scheduled_events(%s) WHERE tenant IS NULL ORDER BY visible_at DESC",
+				"SELECT type, _visible_at FROM scheduled_events(%s) ORDER BY _visible_at DESC",
 				st,
 			)
 		},

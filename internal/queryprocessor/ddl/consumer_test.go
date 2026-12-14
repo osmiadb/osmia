@@ -15,7 +15,7 @@ import (
 // settings.
 func testConsumer(id, stream catalog.ObjectID, schema, name string) *catalog.Consumer {
 	return &catalog.Consumer{
-		ID: id, Stream: stream, StreamSchema: schema, StreamName: name, Filter: "#", StartAt: catalog.StartLatest,
+		ID: id, Stream: stream, StreamSchema: schema, StreamName: name, StartAt: catalog.StartLatest,
 		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
@@ -174,7 +174,7 @@ func nearlyFull(t *testing.T, id catalog.ObjectID) []byte {
 	size := func(n int) int {
 		full.Consumers = full.Consumers[:0]
 		for i := range n {
-			full.Consumers = append(full.Consumers, catalog.AttachedConsumer{ID: catalog.ObjectID(100 + i), Namespace: 3, Schema: "b", Name: "c", Filter: "#"})
+			full.Consumers = append(full.Consumers, catalog.AttachedConsumer{ID: catalog.ObjectID(100 + i), Namespace: 3, Schema: "b", Name: "c"})
 		}
 		value, err := catalog.EncodeDescriptor(full)
 		if err != nil {

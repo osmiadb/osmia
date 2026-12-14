@@ -310,7 +310,7 @@ func mustCatalogTx(t *testing.T, client osmiav1connect.DatabaseServiceClient, sq
 }
 
 // emittedSeq returns the seq of the event that the first step of res, an
-// EMIT ... RETURNING seq of one event, emitted, or 0 when it returned none.
+// EMIT ... RETURNING _seq of one event, emitted, or 0 when it returned none.
 func emittedSeq(res *osmiav1.ExecuteTxResponse) uint64 {
 	rows := res.GetResults()[0].GetRows().GetRows()
 	if len(rows) != 1 {
@@ -443,7 +443,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			}
 		}()
 
-		mustCatalogTx(t, env.client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))", "CREATE STREAM s")
+		mustCatalogTx(t, env.client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))", "CREATE STREAM s (kind STRING, payload BYTES)")
 		// Sync shard_0 catalog before arming WAL Sync gate.
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
 			Steps: []*osmiav1.SqlStep{{Sql: "SELECT id FROM t"}},
@@ -457,7 +457,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			entered, release := env.fs.arm()
 			batchReq := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "k-batch",
-				Steps:          []*osmiav1.SqlStep{{Sql: "EMIT INTO s TYPE 'ev.batch' PAYLOAD X'7031' RETURNING seq"}},
+				Steps:          []*osmiav1.SqlStep{{Sql: "EMIT INTO s (kind, payload) VALUES ('ev.batch', X'7031') RETURNING _seq"}},
 			}
 			type batchRes struct {
 				res *osmiav1.ExecuteTxResponse
@@ -544,7 +544,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 				t.Fatalf("outcome 2: begin = %v, %v", msg, err)
 			}
 			if err := holder.Send(&osmiav1.TransactionRequest{
-				Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "EMIT INTO s TYPE 'ev.inter' PAYLOAD X'02'"}},
+				Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{Sql: "EMIT INTO s (kind, payload) VALUES ('ev.inter', X'02')"}},
 			}); err != nil {
 				t.Fatal(err)
 			}

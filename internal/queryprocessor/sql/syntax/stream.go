@@ -20,8 +20,6 @@ type Setting struct {
 // so that the binder refuses those that the events do not have with their
 // reason.
 type EventDef struct {
-	// Elements is true when the statement writes (...) after the name.
-	Elements    bool
 	Columns     []*ColumnDef
 	Constraints []*Constraint
 	Indexes     []*IndexDef
@@ -30,16 +28,11 @@ type EventDef struct {
 	// TenantKey is the column of TENANT KEY (<column>) after the elements,
 	// or nil.
 	TenantKey *Ident
-	// WithSettings is true when settings were written after WITH (...).
-	WithSettings bool
-	// Settings is nil when the statement writes no settings.
+	// Settings is nil when the statement writes no WITH (...).
 	Settings []*Setting
 }
 
-// CreateStream is CREATE STREAM. A statement that writes neither elements
-// nor WITH, and a statement with the settings in (<setting> = <value>, ...)
-// after the name, have the form of an untyped Stream: Elements and
-// WithSettings are false.
+// CreateStream is CREATE STREAM.
 type CreateStream struct {
 	At          int
 	IfNotExists bool
@@ -102,21 +95,18 @@ type TruncateQueue struct {
 
 // Emit is EMIT [ASYNC] INTO.
 type Emit struct {
-	At     int
-	Async  bool
+	At    int
+	Async bool
+	// Stream is the target, a Stream or a Queue.
 	Stream *ObjectName
-	// Type is non-nil only for the legacy EMIT INTO <stream> TYPE <expr> form.
-	Type Expr
-	// Columns and Values hold (<column>, ...) VALUES (<expr>, ...), ... for
-	// typed EMIT statements. Both are nil for 0-column / all-omitted EMIT.
+	// Columns and Values hold (<column>, ...) VALUES (<expr>, ...), ....
+	// Both are nil for a statement that writes no VALUES.
 	Columns []*Ident
 	Values  [][]Expr
 	// OrderingKey is nil when the statement has no ORDERING KEY.
 	OrderingKey Expr
 	// Headers is nil when the statement has no HEADERS.
 	Headers Expr
-	// Payload is nil when the statement has no PAYLOAD.
-	Payload Expr
 	// Visibility is nil when the statement has neither VISIBLE AT nor
 	// VISIBLE AFTER.
 	Visibility *Visibility
@@ -225,17 +215,12 @@ func (*Cancel) Kind() statements.Kind { return statements.Cancel }
 
 // createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
 // constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting>,
-// ...)], and the untyped form CREATE STREAM <stream> (<setting> = <value>,
-// ...).
+// ...)].
 func (p *parser) createStream() *CreateStream {
 	c := &CreateStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
 	c.IfNotExists = p.ifNotExists()
 	c.Name = p.objectName("the name of a stream")
-	if p.peek().kind == tLParen && !p.startsStreamElements() {
-		c.Settings = p.settings()
-		return c
-	}
 	p.eventDef(&c.EventDef)
 	return c
 }
@@ -271,7 +256,6 @@ func (p *parser) eventDef(d *EventDef) {
 	if p.peek().kind == tLParen {
 		elems := &CreateTable{}
 		p.tableElements(elems)
-		d.Elements = true
 		d.Columns = elems.Columns
 		d.Constraints = elems.Constraints
 		d.Indexes = elems.Indexes
@@ -280,17 +264,8 @@ func (p *parser) eventDef(d *EventDef) {
 		_, _, d.TenantKey = p.parseTrailingScope(false)
 	}
 	if p.acceptKeyword("WITH") {
-		d.WithSettings = true
 		d.Settings = p.settings()
 	}
-}
-
-// startsStreamElements reports whether a '(' after the Stream name in CREATE
-// STREAM begins column or constraint definitions rather than untyped
-// (<setting> = <value>, ...) settings: the settings begin with a name and
-// '='.
-func (p *parser) startsStreamElements() bool {
-	return !isName(p.peekAt(1)) || p.peekAt(2).kind != tEq
 }
 
 // alterStream parses ALTER STREAM <stream> SET (<setting>, ...) or
@@ -418,10 +393,8 @@ func (p *parser) emit() *Emit {
 	e := &Emit{At: p.advance().pos}
 	e.Async = p.acceptKeyword("ASYNC")
 	p.expectKeyword("INTO")
-	e.Stream = p.objectName("the name of a stream")
+	e.Stream = p.objectName("the name of a stream or a queue")
 	switch {
-	case p.acceptKeyword("TYPE"):
-		e.Type = p.expr()
 	case p.peek().kind == tLParen:
 		e.Columns = p.identList("the name of a column")
 		p.expectKeyword("VALUES")
@@ -446,17 +419,10 @@ func (p *parser) emit() *Emit {
 	if p.acceptKeyword("HEADERS") {
 		e.Headers = p.expr()
 	}
-	if e.Type != nil && p.acceptKeyword("PAYLOAD") {
-		e.Payload = p.expr()
-	}
 	if isWord(p.peek(), "VISIBLE") {
 		e.Visibility = p.visibility()
 	}
-	fromPos := p.peek().pos
 	if p.acceptKeyword("FROM") {
-		if len(e.Values) > 1 {
-			fail(fromPos, "an EMIT with FROM takes at most one VALUES row")
-		}
 		e.From = p.from()
 		if p.acceptKeyword("WHERE") {
 			e.Where = p.topCondition()

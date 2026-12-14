@@ -19,7 +19,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
 			Snapshot: sh.log.CommittedLSN(), Catalog: r.catalog,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: stream, Event: logentry.StreamEvent{
-				Type: "e", HasTenant: tenant != "", TenantTypeID: r.typeID, Tenant: tenant, Payload: []byte(payload),
+				HasTenant: tenant != "", TenantTypeID: r.typeID, Tenant: tenant, Payload: []byte(payload),
 			}}},
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
@@ -65,4 +65,3 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		t.Fatal("StreamEventAt on a shard with no such event returned no error")
 	}
 }
-

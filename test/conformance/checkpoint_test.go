@@ -365,7 +365,7 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 	}
 
 	notesCols := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}}
-	streamCols := []*osmiav1.Column{{Name: "type", Type: "STRING"}, {Name: "payload", Type: "BYTES"}}
+	streamCols := []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}, {Name: "payload", Type: "Nullable(BYTES)"}}
 
 	// Initial boot: create Table and Stream and commit
 	// writes below the periodic checkpoint threshold so pending WAL > 0.
@@ -373,10 +373,10 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 	cl := newClient(t, s, entryGRPC)
 	cl.execDDL(t,
 		sqlStep("CREATE TABLE notes (id INT64, body STRING, PRIMARY KEY (id))"),
-		sqlStep("CREATE STREAM jobs"),
+		sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 	)
 	cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (1, 'one'), (2, 'two')"))
-	cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'0102'"))
+	cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('e1', X'0102')"))
 	if pending := gauge(t, s, pendingMetric); pending <= 0 {
 		t.Fatalf("before first SIGTERM, %s = %v, want > 0", pendingMetric, pending)
 	}
@@ -392,12 +392,12 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 	cl = newClient(t, s, entryGRPC)
 	cl.checkQueryIn(t, "", "SELECT id, body FROM notes ORDER BY id", notesCols,
 		[]*osmiav1.Row{values(int64Value(1), stringValue("one")), values(int64Value(2), stringValue("two"))}, true)
-	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY seq", streamCols,
+	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY _seq", streamCols,
 		[]*osmiav1.Row{values(stringValue("e1"), bytesValue(0x01, 0x02))}, true)
 
 	// Commit a second round of writes across both domains and SIGTERM again.
 	cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (3, 'three')"))
-	cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'0304'"))
+	cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('e2', X'0304')"))
 	if pending := gauge(t, s, pendingMetric); pending <= 0 {
 		t.Fatalf("before second SIGTERM, %s = %v, want > 0", pendingMetric, pending)
 	}
@@ -413,7 +413,7 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 	cl = newClient(t, s, entryGRPC)
 	cl.checkQueryIn(t, "", "SELECT id, body FROM notes ORDER BY id", notesCols,
 		[]*osmiav1.Row{values(int64Value(1), stringValue("one")), values(int64Value(2), stringValue("two")), values(int64Value(3), stringValue("three"))}, true)
-	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY seq", streamCols,
+	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY _seq", streamCols,
 		[]*osmiav1.Row{values(stringValue("e1"), bytesValue(0x01, 0x02)), values(stringValue("e2"), bytesValue(0x03, 0x04))}, true)
 	stopDiskServer(t, s)
 	checkDataDir()

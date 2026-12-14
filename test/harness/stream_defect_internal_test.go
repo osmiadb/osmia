@@ -30,12 +30,13 @@ func TestRunFaultsReportsAStreamSeqThatDoesNotGrow(t *testing.T) {
 // check reports EV-9.
 func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
 	checkDefect(t, "stream_ignores_max_size", ofInvariant("EV-9"), serverScript(func(_ txLoad, p *planner) []txOp {
-		events := p.events(rand.New(rand.NewPCG(0, 0)), "", burstEvents, true)
+		tn := p.tenants[0]
+		events := p.events(rand.New(rand.NewPCG(0, 0)), tn, burstEvents, true)
 		for k := range events {
 			events[k].stream = "ev_reject"
 		}
-		steps, emits := p.emitSteps("", events)
-		return []txOp{{method: MethodExecuteTx, steps: p.marked(steps), emits: emits}}
+		steps, emits := p.emitSteps(tn, events)
+		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
 	}))
 }
 

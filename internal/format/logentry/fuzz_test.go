@@ -115,7 +115,6 @@ func FuzzDecodeStreamEvent(f *testing.F) {
 		Seq:            7,
 		EmittedAt:      100,
 		VisibleAt:      200,
-		Type:           "invoice.paid",
 		HasTenant:      true,
 		TenantTypeID:   testTenantType,
 		Tenant:         "tenant-a",
@@ -126,10 +125,7 @@ func FuzzDecodeStreamEvent(f *testing.F) {
 		Headers:        []logentry.StreamHeader{{Name: "a", Value: "1"}, {Name: "b", Value: "2"}},
 		Payload:        []byte("payload"),
 	})
-	addValid(logentry.StreamEvent{
-		EventID: [16]byte{0xff},
-		Type:    "",
-	})
+	addValid(logentry.StreamEvent{EventID: [16]byte{0xff}})
 	f.Add([]byte(nil))
 	f.Add([]byte{0xff, 0xff})
 

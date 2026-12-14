@@ -132,15 +132,15 @@ func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              {
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }
-func (m *pageTestTxn) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (m *pageTestTxn) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
 func (m *pageTestTxn) NameReceipt(keyspace.Receipt) error { return nil }
 func (m *pageTestTxn) Cancel(keyspace.Receipt) error      { return nil }
-func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
+func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }
-func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle, bool) error { return nil }
+func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle) error { return nil }
 func (m *pageTestTxn) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string, bool) (*txn.DeadLetterTake, error) {
 	return nil, errors.New("the transaction of the test takes no event of a DLQ")
 }

@@ -625,8 +625,8 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 				nil,
 			)
 			c.streams = newStreamChecker()
-			c.streams.appended[10] = []*committedEvent{{lsn: 10, event: logentry.StreamEvent{EventID: ev1ID, Seq: 1, Payload: []byte("m2p")}}}
-			c.streams.appended[12] = []*committedEvent{{lsn: 12, event: logentry.StreamEvent{EventID: ev2ID, Seq: 2, Payload: []byte("m2p")}}}
+			c.streams.appended[10] = []*committedEvent{{lsn: 10, event: logentry.StreamEvent{EventID: ev1ID, Seq: 1, Payload: loadEventBytes("e", "m2p")}}}
+			c.streams.appended[12] = []*committedEvent{{lsn: 12, event: logentry.StreamEvent{EventID: ev2ID, Seq: 2, Payload: loadEventBytes("e", "m2p")}}}
 			if err := c.readRequests(); err != nil {
 				t.Fatal(err)
 			}

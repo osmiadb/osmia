@@ -131,12 +131,17 @@ type World struct {
 	tenants []string
 	epoch   int
 
-	kvSharedOrgs   *worldTable
-	kvSharedItems  *worldTable
-	kvTenantOrgs   *worldTable
-	kvTenantItems  *worldTable
+	kvSharedOrgs  *worldTable
+	kvSharedItems *worldTable
+	kvTenantOrgs  *worldTable
+	kvTenantItems *worldTable
+	// streamName and consumerName are the Stream without TENANT KEY and
+	// its Consumer, and tnStreamName and tnConsumerName the Stream with
+	// TENANT KEY (tn) and its Consumer.
 	streamName     string
 	consumerName   string
+	tnStreamName   string
+	tnConsumerName string
 	evolveCursor   int
 	overlayCounter int
 }
@@ -174,8 +179,10 @@ func NewWorld(r *rand.Rand, cfg WorldConfig) *World {
 			refBase:  "t_orgs",
 			indexes:  []string{"score", "city", "tags", "g"},
 		},
-		streamName:   "w_events",
-		consumerName: "w_worker",
+		streamName:     "w_events",
+		consumerName:   "w_worker",
+		tnStreamName:   "w_tn_events",
+		tnConsumerName: "w_tn_worker",
 	}
 }
 
@@ -185,11 +192,23 @@ func (w *World) Tenants() []string { return slices.Clone(w.tenants) }
 // Epoch returns the current schema evolution epoch of w.
 func (w *World) Epoch() int { return w.epoch }
 
-// StreamName returns the stream name of w.
-func (w *World) StreamName() string { return w.streamName }
+// StreamName returns the name of the Stream of w of the events of the
+// tenant tn: the Stream with TENANT KEY for a tenant, and the Stream without
+// it for "".
+func (w *World) StreamName(tn string) string {
+	if tn == "" {
+		return w.streamName
+	}
+	return w.tnStreamName
+}
 
-// ConsumerName returns the consumer name of w.
-func (w *World) ConsumerName() string { return w.consumerName }
+// ConsumerName returns the name of the Consumer of StreamName(tn).
+func (w *World) ConsumerName(tn string) string {
+	if tn == "" {
+		return w.consumerName
+	}
+	return w.tnConsumerName
+}
 
 // TableName returns the physical table name for baseName under rep.
 func (w *World) TableName(baseName string, rep Rep) string {
@@ -262,8 +281,10 @@ func (w *World) CreateDDL() []Twin {
 		createItems(w.kvSharedItems),
 		createOrg(w.kvTenantOrgs),
 		createItems(w.kvTenantItems),
-		Twin{Indexed: fmt.Sprintf("CREATE STREAM %s", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("CREATE STREAM %s (type Nullable(STRING), payload Nullable(BYTES))", w.streamName)},
 		Twin{Indexed: fmt.Sprintf("CREATE CONSUMER %s ON %s", w.consumerName, w.streamName)},
+		Twin{Indexed: fmt.Sprintf("CREATE STREAM %s (tn %s, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)", w.tnStreamName, TenantType)},
+		Twin{Indexed: fmt.Sprintf("CREATE CONSUMER %s ON %s", w.tnConsumerName, w.tnStreamName)},
 	)
 	return out
 }
@@ -288,10 +309,10 @@ func (w *World) SeedShared() []Twin {
 	out = append(out, w.insertOrgs(w.kvSharedOrgs, "", 3)...)
 	out = append(out, w.insertItems(w.kvSharedItems, "", 6, 3)...)
 	out = append(out,
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'shared_now_1' PAYLOAD X'01'", w.streamName)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'shared_now_2' PAYLOAD X'02'", w.streamName)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'shared_sched_1' PAYLOAD X'03' VISIBLE AFTER INTERVAL '1 hour' NAMED 'sh_n1'", w.streamName)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'shared_sched_2' PAYLOAD X'04' VISIBLE AFTER INTERVAL '2 hours' NAMED 'sh_n2'", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_now_1', X'01')", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_now_2', X'02')", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_sched_1', X'03') VISIBLE AFTER INTERVAL '1 hour' NAMED 'sh_n1'", w.streamName)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('shared_sched_2', X'04') VISIBLE AFTER INTERVAL '2 hours' NAMED 'sh_n2'", w.streamName)},
 	)
 	return out
 }
@@ -302,8 +323,8 @@ func (w *World) SeedTenant(tn string) []Twin {
 	out = append(out, w.insertOrgs(w.kvTenantOrgs, tn, 3)...)
 	out = append(out, w.insertItems(w.kvTenantItems, tn, 5, 3)...)
 	out = append(out,
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'tn_now_%s_1' PAYLOAD X'11'", w.streamName, tn)},
-		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'tn_sched_%s_1' PAYLOAD X'12' VISIBLE AFTER INTERVAL '1 hour' NAMED 'tn_n_%s'", w.streamName, tn, tn)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('tn_now_%s_1', X'11')", w.tnStreamName, tn)},
+		Twin{Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('tn_sched_%s_1', X'12') VISIBLE AFTER INTERVAL '1 hour' NAMED 'tn_n_%s'", w.tnStreamName, tn, tn)},
 	)
 	return out
 }
@@ -789,22 +810,22 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 		Steps: []OverlayStep{
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'ov_a' PAYLOAD X'aa' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' RETURNING receipt", w.streamName, nm),
+					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_a', X'aa') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' RETURNING _receipt", w.StreamName(tn), nm),
 				},
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'ov_b' PAYLOAD X'bb' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE RETURNING receipt", w.streamName, nm),
+					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_b', X'bb') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE RETURNING _receipt", w.StreamName(tn), nm),
 				},
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("CANCEL ON %s NAMED '%s'", w.streamName, nm),
+					Indexed: fmt.Sprintf("CANCEL ON %s NAMED '%s'", w.StreamName(tn), nm),
 				},
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'ov_c' PAYLOAD X'cc' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' RETURNING receipt", w.streamName, nm),
+					Indexed: fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('ov_c', X'cc') VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' RETURNING _receipt", w.StreamName(tn), nm),
 				},
 			},
 		},

@@ -88,19 +88,21 @@ func typedQueue() catalog.Queue {
 // events of the target do not have with INVALID_REQUEST, whatever the
 // receipt. Then a receipt of another partition fails with TENANT_MISMATCH,
 // and a receipt that does not decode, of the other kind, or of another
-// object with RECEIPT_INVALID. A Consumer of an untyped Stream takes any
-// partition.
+// object with RECEIPT_INVALID.
 func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
+		tdef := tenantStream()
+		tdef.ID = createStream(t, n, "tjobs", *tdef)
+		createConsumer(t, n, "tw", tdef, "tjobs", consumerDef())
 		createQueue(t, n, "q", typedQueue())
 		emitEvents(t, n, def.ID, *def, "", 1)
-		emitEvents(t, n, def.ID, *def, "tenant-a", 1)
-		ds := deliverAll(t, n, "w", tenant.Key{}, 2)
-		global, a := ds[""].Receipt, ds["tenant-a"].Receipt
+		emitEvents(t, n, tdef.ID, *tdef, "tenant-a", 1)
+		global := deliverAll(t, n, "w", tenant.Key{}, 1)[""].Receipt
+		a := deliverAll(t, n, "tw", tenant.Key{}, 1)["tenant-a"].Receipt
 		tenantA := testTenant(t, "tenant-a")
 		none := reasons.Error{}
 		for _, c := range []struct {
@@ -112,14 +114,16 @@ func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 			{"a delivery of a Stream", Lease{Kind: LeaseDelivery, Target: "jobs", Receipt: global}, reasons.ObjectNotFound},
 			{"a scheduled event of a Consumer", Lease{Kind: LeaseScheduled, Target: "w", Receipt: global}, reasons.ObjectNotFound},
 			{"a tenant on a global typed Queue", Lease{Kind: LeaseDelivery, Target: "q", Tenant: tenantA, Receipt: "nope"}, reasons.InvalidRequest},
+			{"a tenant on a global Consumer", Lease{Kind: LeaseDelivery, Target: "w", Tenant: tenantA, Receipt: "nope"}, reasons.InvalidRequest},
+			{"no tenant on a Consumer with TENANT KEY", Lease{Kind: LeaseDelivery, Target: "tw", Receipt: "nope"}, reasons.InvalidRequest},
 			{"a receipt that does not decode", Lease{Kind: LeaseDelivery, Target: "w", Receipt: "nope"}, reasons.ReceiptInvalid},
 			{"a receipt of a tenant with no tenant", Lease{Kind: LeaseDelivery, Target: "w", Receipt: a}, reasons.TenantMismatch},
-			{"a receipt with no tenant with a tenant", Lease{Kind: LeaseDelivery, Target: "w", Tenant: tenantA, Receipt: global}, reasons.TenantMismatch},
-			{"a receipt of another tenant", Lease{Kind: LeaseDelivery, Target: "w", Tenant: testTenant(t, "tenant-b"), Receipt: a}, reasons.TenantMismatch},
+			{"a receipt with no tenant with a tenant", Lease{Kind: LeaseDelivery, Target: "tw", Tenant: tenantA, Receipt: global}, reasons.TenantMismatch},
+			{"a receipt of another tenant", Lease{Kind: LeaseDelivery, Target: "tw", Tenant: testTenant(t, "tenant-b"), Receipt: a}, reasons.TenantMismatch},
 			{"a receipt of a delivery as a scheduled event", Lease{Kind: LeaseScheduled, Target: "jobs", Receipt: global}, reasons.ReceiptInvalid},
 			{"a receipt of a delivery of another object", Lease{Kind: LeaseDelivery, Target: "q", Receipt: global}, reasons.ReceiptInvalid},
 			{"the delivery with no tenant", Lease{Kind: LeaseDelivery, Target: "w", Receipt: global}, none},
-			{"the delivery of a tenant", Lease{Kind: LeaseDelivery, Target: "public.w", Tenant: tenantA, Receipt: a}, none},
+			{"the delivery of a tenant", Lease{Kind: LeaseDelivery, Target: "public.tw", Tenant: tenantA, Receipt: a}, none},
 		} {
 			err := n.Extend(t.Context(), c.l, 0)
 			if (c.want == none) != (err == nil) || (err != nil && !hasReasonOf(err, c.want)) {
@@ -135,22 +139,25 @@ func TestExtendChecksItsTargetBeforeItsReceipt(t *testing.T) {
 func TestExtendMovesTheDeadlineOfTheDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
+		tdef := tenantStream()
+		tdef.ID = createStream(t, n, "tjobs", *tdef)
+		createConsumer(t, n, "tw", tdef, "tjobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "", 1)
-		emitEvents(t, n, def.ID, *def, "tenant-a", 1)
-		ds := deliverAll(t, n, "w", tenant.Key{}, 2)
+		emitEvents(t, n, tdef.ID, *tdef, "tenant-a", 1)
+		global := deliverAll(t, n, "w", tenant.Key{}, 1)[""]
+		a := deliverAll(t, n, "tw", tenant.Key{}, 1)["tenant-a"]
 		sleepBubble(20 * time.Second)
-		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Receipt: ds[""].Receipt}, 0); err != nil {
+		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0); err != nil {
 			t.Fatal(err)
 		}
 		sleepBubble(15 * time.Second)
-		if err := settleSQL(t, n, "ACK ON w $p1", ds[""].Receipt, tenant.Key{}); err != nil {
+		if err := settleSQL(t, n, "ACK ON w $p1", global.Receipt, tenant.Key{}); err != nil {
 			t.Errorf("the ACK of the extended delivery after its first deadline = %v, want nil", err)
 		}
-		a := ds["tenant-a"]
-		if err := settleSQL(t, n, "ACK ON w $p1", a.Receipt, deliveredTenant(t, a)); !hasReasonOf(err, reasons.ReceiptInvalid) {
+		if err := settleSQL(t, n, "ACK ON tw $p1", a.Receipt, deliveredTenant(t, a)); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("the ACK of the delivery that no Extend moved after its deadline = %v, want RECEIPT_INVALID", err)
 		}
 	})
@@ -162,12 +169,11 @@ func TestExtendMovesTheDeadlineOfTheDelivery(t *testing.T) {
 func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := catalog.NewStream(0)
+		def := tenantStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		createQueue(t, n, "q", typedQueue())
 		first, second := sameShardTenants(t)
-		emitEvents(t, n, def.ID, *def, "", 2)
 		emitEvents(t, n, def.ID, *def, second, 2)
 		emitEvents(t, n, def.ID, *def, first, 2)
 		w, err := n.Subscribe(t.Context(), "w", testTenant(t, first), 0)
@@ -234,10 +240,10 @@ func otherShardTenants(t *testing.T) (string, string) {
 func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.Schema = tenantSchema()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		q := testQueueDef()
 		q.Schema = tenantSchema()
 		q.MaxInflight, q.MaxInflightPerTenant = 0, 16
@@ -248,7 +254,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 			sh := shardOf(n, tn)
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: logentry.StreamID(q.ID), Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
-				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, Type: "job", HasTenant: true, TenantTypeID: testTenantType, Tenant: tn},
+				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: eventPayload(t, q.Schema, tn, nil)},
 			}}})
 		}
 		other, err := tenant.Parse(testTenantType+1, first, "the tenant of the test")
@@ -280,6 +286,8 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		q := testQueueDef()
+		q.Schema = withPayload(tenantSchema())
+		q.MaxInflight, q.MaxInflightPerTenant = 0, 16
 		q.ID = createQueue(t, n, "jobs", q)
 		first, second := sameShardTenants(t)
 		sh := shardOf(n, first)
@@ -288,7 +296,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			id := [16]byte{0x09, 14: byte(sch.Kind), 15: b}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: logentry.StreamID(q.ID), Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
-				Event:    logentry.StreamEvent{EventID: id, Type: "job", HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: name, Payload: []byte{b}},
+				Event:    logentry.StreamEvent{EventID: id, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: name, Payload: eventPayload(t, q.Schema, tn, []byte{b})},
 				Schedule: sch,
 			}}})
 			if sch.Kind == commitrequest.ScheduleNone {
@@ -313,8 +321,8 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		tn := testTenant(t, first)
 
 		d := deliverAll(t, n, "jobs", tn, 1)[first]
-		if d.Payload[0] != 2 || d.DeliverCount != 1 {
-			t.Fatalf("the worker of %s got the event %v with %d deliveries, want its visible event", first, d.Payload, d.DeliverCount)
+		if p := payloadOf(d); len(p) != 1 || p[0] != 2 || d.DeliverCount != 1 {
+			t.Fatalf("the worker of %s got the event %v with %d deliveries, want its visible event", first, p, d.DeliverCount)
 		}
 		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "jobs", Tenant: tn, Receipt: d.Receipt}, 0); err != nil {
 			t.Errorf("Extend of a delivery of the queue = %v", err)
@@ -348,8 +356,8 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			t.Fatal(err)
 		}
 		again := deliverAll(t, n, "jobs", tn, 1)[first]
-		if again.Payload[0] != 2 || again.DeliverCount != 1 {
-			t.Fatalf("after DEFER the worker got the event %v with %d deliveries, want the same event with 1", again.Payload, again.DeliverCount)
+		if p := payloadOf(again); len(p) != 1 || p[0] != 2 || again.DeliverCount != 1 {
+			t.Fatalf("after DEFER the worker got the event %v with %d deliveries, want the same event with 1", p, again.DeliverCount)
 		}
 		if err := settleSQL(t, n, "ACK ON jobs $p1", again.Receipt, tn); err != nil {
 			t.Fatalf("ACK ON the queue = %v", err)

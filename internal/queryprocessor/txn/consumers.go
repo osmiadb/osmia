@@ -44,14 +44,13 @@ func (t *Tx) NameReceipt(r keyspace.Receipt) error {
 	return nil
 }
 
-// Settle settles at the commit of t the delivery that s names, for a
-// Consumer of a 'WORKQUEUE' Stream when workQueue is true. The statement
+// Settle settles at the commit of t the delivery that s names. The statement
 // names the receipt of s with NameReceipt first. A settlement counts in the
 // writes of t the most that the entry of the commit writes for it, as
 // commitrequest.ConsumerSettle.MaxWrites says. Settle fails with
 // TX_TOO_LARGE when the writes of t would grow over their limit.
-func (t *Tx) Settle(s commitrequest.ConsumerSettle, workQueue bool) error {
-	size, err := s.MaxWrites(workQueue)
+func (t *Tx) Settle(s commitrequest.ConsumerSettle) error {
+	size, err := s.MaxWrites()
 	if err != nil {
 		return err
 	}

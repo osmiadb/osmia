@@ -72,10 +72,10 @@ func readState[T any](t *testing.T, sh *shardUnit, read func(v *statemachine.Vie
 func TestANewConsumerWakesItsBackfill(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := standingNode(t)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		emitEvents(t, n, def.ID, *def, "tenant-a", 2)
-		c := consumerDef("#")
+		c := consumerDef()
 		c.StartAt = catalog.StartEarliest
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		meta := readState(t, shardOf(n, "tenant-a"), func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
@@ -93,9 +93,9 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 func TestASeekWakesItsBackfill(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := standingNode(t)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		id := createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents+1)
 		sh := shardOf(n, "tenant-a")
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
@@ -129,7 +129,7 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := standingNode(t)
-				def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+				def := catalog.Stream{OnFull: catalog.OnFullReject}
 				id := createStream(t, n, "s", def)
 				emitEvents(t, n, id, def, "tenant-a", 3)
 				sh := shardOf(n, "tenant-a")
@@ -152,7 +152,7 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := standingNode(t)
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		def := catalog.Stream{OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
 		a, b := sameShardTenants(t)
 		emitEvents(t, n, id, def, a, 3)
@@ -172,7 +172,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		var eid [16]byte
 		eid[0] = 0x03
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.held", HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: []byte("held")}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: []byte("held")}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)

@@ -154,8 +154,9 @@ type Emitted struct {
 	Receipt string
 }
 
-// Emit adds the event e to the Stream id, whose name with its namespace is
-// name, at the commit of t, to become visible as sch says. The Adjudicator
+// Emit adds the event e to the Stream or the Queue id, of the type
+// objectType, whose name with its namespace is name, at the commit of t, to
+// become visible as sch says. The Adjudicator
 // gives the event its sequence number and its times then. size is the size
 // of the event that the writes of t count: when the writes would grow over
 // their limit, t fails with TX_TOO_LARGE, and Emit returns the failure.
@@ -166,7 +167,7 @@ type Emitted struct {
 // the key of the name through an eventNameRead of the Stream. The event
 // holds its name for the later EMITs of t when sch can leave it scheduled at
 // the commit.
-func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
+func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
 	tn := eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant)
 	var nameKey, idKey []byte
 	if e.HasName {
@@ -177,15 +178,17 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 		if idKey, err = keyspace.StreamSchedByIDKey(uint64(id), tn, e.EventID); err != nil {
 			return Emitted{}, err
 		}
-		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(name))
+		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(objectType, name))
 		switch {
 		case err != nil:
 			return Emitted{}, err
 		case taken && sch.IgnoreConflict:
 			return Emitted{Ignored: true}, nil
 		case taken:
-			//msgcheck:allow the message holds the name of a stream, which the rule allows
-			return Emitted{}, dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant of the event has a scheduled event with the same name in the stream %s, so the event is not emitted; ignore the conflict to emit no event then", name))
+			//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
+			return Emitted{}, dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant of the event has a scheduled event with the same name in the %s %s, so the event is not emitted; ignore the conflict to emit no event then", strings.ToLower(objectType), name),
+				//msgcheck:allow the type and the name of an object are allowed in an error
+				dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, name))
 		}
 	}
 	var receipt string
@@ -199,7 +202,7 @@ func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch 
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return Emitted{}, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, event: e, schedule: sch})
+	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectType: objectType, event: e, schedule: sch})
 	if e.HasName && t.mayBeScheduled(sch) {
 		if t.names.named == nil {
 			t.names.named = map[string]namedEvent{}
@@ -296,8 +299,9 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 }
 
 // CancelNamed deletes at the commit of t the scheduled event of the tenant
-// tn of the Stream id, whose name with its namespace is stream, with the
-// name name, as Cancel does with its receipt,
+// tn of the Stream or the Queue id, of the type objectType, whose name with
+// its namespace is stream, with the name name, as Cancel does with its
+// receipt,
 // and reports whether such an event is scheduled, as t sees it: an event
 // that an EMIT of t gave the name, or else the event with the name at the
 // snapshot. It finds no event that a CANCEL of t names. For an event at the
@@ -306,12 +310,12 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 // that adds, cancels, extends, or makes visible an event with the name is a
 // conflict of t. Both reads are the read of the event name of the Stream,
 // as for an EMIT.
-func (t *Tx) CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant, name string) (bool, error) {
+func (t *Tx) CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error) {
 	key, err := keyspace.StreamSchedByNameKey(uint64(id), tn, name)
 	if err != nil {
 		return false, err
 	}
-	src := eventNameOf(stream)
+	src := eventNameOf(objectType, stream)
 	ev, own, found, err := t.namedEvent(id, tn, key, src)
 	if err != nil || !found {
 		return false, err
@@ -343,19 +347,20 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant,
 const KeyTypeEventName = "EVENT_NAME"
 
 // eventNameRead is the source of the reads of the keys of the names of the
-// scheduled events of the Stream with the namespace schema and the name
-// object.
-type eventNameRead struct{ schema, object string }
+// scheduled events of the Stream or the Queue, of the type objectType, with
+// the namespace schema and the name object.
+type eventNameRead struct{ objectType, schema, object string }
 
 // eventNameOf returns the source of the reads of the event names of the
-// Stream whose name with its namespace is stream.
-func eventNameOf(stream string) eventNameRead {
-	i := strings.LastIndexByte(stream, '.')
-	return eventNameRead{schema: stream[:max(i, 0)], object: stream[i+1:]}
+// Stream or the Queue, of the type objectType, whose name with its
+// namespace is name.
+func eventNameOf(objectType, name string) eventNameRead {
+	i := strings.LastIndexByte(name, '.')
+	return eventNameRead{objectType: objectType, schema: name[:max(i, 0)], object: name[i+1:]}
 }
 
 func (r eventNameRead) ReadName() catalog.ReadName {
-	return catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
+	return catalog.ReadName{ObjectType: r.objectType, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
 }
 
 // eventTenant returns the tenant of an event with the tenant ID tenant of
@@ -470,14 +475,13 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 		case opEmit:
 			l, ok := limits[op.stream]
 			if !ok {
-				s, err := streamDef(c, op.stream, op.name)
-				if err != nil {
+				var err error
+				if l, err = eventLimits(c, op.stream, op.objectType, op.name); err != nil {
 					return nil, err
 				}
-				l = streamLimits(s)
 				limits[op.stream] = l
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Limits: l, Event: op.event, Schedule: op.schedule})
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l, Event: op.event, Schedule: op.schedule})
 		case opCancel:
 			ops = append(ops, op.cancel)
 		case opSettle:
@@ -520,22 +524,31 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 	return ops, nil
 }
 
-// streamDef returns the definition of the Stream id, whose name with its
-// namespace is name, in the catalog c. A Stream that a statement of the
-// transaction used and that c does not have was dropped after the snapshot:
-// the drop wrote the definition, which the transaction read, so the commit
-// conflicts before it builds the operations again. It fails with
-// OBJECT_NOT_FOUND when c has no such Stream.
-func streamDef(c catalog.Reader, id catalog.ObjectID, name string) (*catalog.Stream, error) {
+// eventLimits returns the limits of the events of the Stream or the Queue
+// id, of the type objectType, whose name with its namespace is name, in the
+// catalog c, as the Adjudicator takes them. An object that a statement of
+// the transaction used and that c does not have was dropped after the
+// snapshot: the drop wrote the definition, which the transaction read, so
+// the commit conflicts before it builds the operations again. It fails with
+// OBJECT_NOT_FOUND when c has no such object.
+func eventLimits(c catalog.Reader, id catalog.ObjectID, objectType, name string) (commitrequest.StreamLimits, error) {
 	d, found, err := c.Descriptor(id)
 	if err != nil {
-		return nil, err
+		return commitrequest.StreamLimits{}, err
 	}
-	s, ok := d.(*catalog.Stream)
-	if !found || !ok {
-		return nil, catalog.NotFound(catalog.ObjectStream, name)
+	if found {
+		switch d := d.(type) {
+		case *catalog.Stream:
+			if objectType == catalog.ObjectStream {
+				return streamLimits(d), nil
+			}
+		case *catalog.Queue:
+			if objectType == catalog.ObjectQueue {
+				return queueLimits(d), nil
+			}
+		}
 	}
-	return s, nil
+	return commitrequest.StreamLimits{}, catalog.NotFound(objectType, name)
 }
 
 // eventsExist checks that the catalog c has the Stream or the Queue id, of
@@ -587,6 +600,18 @@ func streamLimits(s *catalog.Stream) commitrequest.StreamLimits {
 		HasMaxSizePerTenant: s.HasMaxSizePerTenant,
 		MaxSizePerTenant:    s.MaxSizePerTenantBytes,
 		DropOldest:          s.OnFull == catalog.OnFullDropOldest,
+	}
+}
+
+// queueLimits returns the limits of the events of q, as the Adjudicator
+// takes them: a Queue rejects an event that a size limit has no room for.
+func queueLimits(q *catalog.Queue) commitrequest.StreamLimits {
+	return commitrequest.StreamLimits{
+		HasMaxSize:          q.HasMaxSize,
+		MaxSize:             q.MaxSizeBytes,
+		HasMaxSizePerTenant: q.HasMaxSizePerTenant,
+		MaxSizePerTenant:    q.MaxSizePerTenantBytes,
+		IsQueue:             true,
 	}
 }
 

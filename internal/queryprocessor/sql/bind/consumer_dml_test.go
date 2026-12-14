@@ -23,13 +23,13 @@ type eventTargets struct {
 func newEventTargets(t *testing.T) eventTargets {
 	t.Helper()
 	ev := catalog.NewStream(40)
-	ev.Consumers = []catalog.AttachedConsumer{{ID: 41, Namespace: catalog.PublicID, Schema: "public", Name: "w", Filter: "#"}}
+	ev.Consumers = []catalog.AttachedConsumer{{ID: 41, Namespace: catalog.PublicID, Schema: "public", Name: "w"}}
 	col := catalog.Column{ID: 1, Name: "tn", Type: types.Of(types.String)}
 	q := &catalog.Queue{ID: 42, Schema: catalog.EventSchema{Columns: []catalog.Column{col}, TenantColumn: 1, TenantType: 9}}
 	g := &catalog.Queue{ID: 43, Schema: catalog.EventSchema{Columns: []catalog.Column{col}}}
 	return eventTargets{
 		objects: map[catalog.ObjectID]catalog.Descriptor{
-			40: ev, 41: &catalog.Consumer{ID: 41, Stream: 40, StreamSchema: "public", StreamName: "ev", Filter: "#"}, 42: q, 43: g, 7: items(t),
+			40: ev, 41: &catalog.Consumer{ID: 41, Stream: 40, StreamSchema: "public", StreamName: "ev"}, 42: q, 43: g, 7: items(t),
 		},
 		names: map[string]catalog.ObjectID{"ev": 40, "w": 41, "q": 42, "g": 43, "t": 7},
 	}
@@ -136,10 +136,11 @@ func TestATargetOfASettlementOrACancelFixesItsPartition(t *testing.T) {
 		want reasons.Error
 	}{
 		{"ACK ON w 'r'", tenant.Key{}, reasons.Error{}},
-		{"ACK ON w 'r'", acme, reasons.Error{}},
+		{"ACK ON w 'r'", acme, reasons.InvalidRequest},
 		{"NAK ON q 'r'", acme, reasons.Error{}},
 		{"DEFER ON g 'r' DELAY INTERVAL '1 second'", tenant.Key{}, reasons.Error{}},
-		{"CANCEL ON ev RECEIPT 'r'", acme, reasons.Error{}},
+		{"CANCEL ON ev RECEIPT 'r'", acme, reasons.InvalidRequest},
+		{"CANCEL ON ev RECEIPT 'r'", tenant.Key{}, reasons.Error{}},
 		{"CANCEL ON q NAMED 'n'", acme, reasons.Error{}},
 		{"CANCEL ON g RECEIPT 'r'", tenant.Key{}, reasons.Error{}},
 		{"ACK ON q 'r'", tenant.Key{}, reasons.InvalidRequest},
@@ -195,7 +196,7 @@ func TestSettleRefusesAPartOfAnotherType(t *testing.T) {
 // and NULL waits for the run of the statement.
 func TestSeekBindsItsConsumerAndItsPlace(t *testing.T) {
 	c := newStreamsCatalog()
-	c.objects[5] = &catalog.Consumer{ID: 5, Stream: 3, StreamSchema: "public", StreamName: "log", Filter: "#"}
+	c.objects[5] = &catalog.Consumer{ID: 5, Stream: 3, StreamSchema: "public", StreamName: "log"}
 	names := map[string]catalog.ObjectID{"jobs": 2, "log": 3, "mail": 4, "audit": 5}
 	reader := namedCatalog{c, names}
 	for sql, want := range map[string]struct {
@@ -217,7 +218,6 @@ func TestSeekBindsItsConsumerAndItsPlace(t *testing.T) {
 		"SEEK CONSUMER audit TO SEQ 'x'":                          {reason: reasons.TypeMismatch},
 		"SEEK CONSUMER audit TO TIMESTAMP 1":                      {reason: reasons.TypeMismatch},
 		"SEEK CONSUMER audit TO TIMESTAMP CAST($p1 AS STRING)":    {reason: reasons.TypeMismatch},
-		"SEEK CONSUMER mail TO EARLIEST":                          {reason: reasons.InvalidRequest},
 		"SEEK CONSUMER nothing TO EARLIEST":                       {reason: reasons.ObjectNotFound},
 	} {
 		s, err := bindIn(t, sql, reader, reader)

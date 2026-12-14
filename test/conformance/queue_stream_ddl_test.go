@@ -51,7 +51,7 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlSteps(queueStreamTables...)...)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM system_events"),
+				sqlStep("CREATE STREAM system_events (type Nullable(STRING), payload Nullable(BYTES))"),
 				sqlStep("CREATE QUEUE jobs"),
 				sqlStep("CREATE TYPE amount_t AS INT64"),
 				sqlStep("CREATE STREAM invoice_paid (ws tk_string, shop_id INT64, plan STRING, amount amount_t, total INT64, doubled INT64 AS (total * 2) STORED, "+
@@ -62,7 +62,7 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 					"retry_delay_min = '1 millisecond', retry_delay_max = '24 hours', dead_letter_max_age = '1 day', dead_letter_max_size = '1 MiB')"),
 				sqlStep("CREATE QUEUE welcome (region INT64, plan STRING, template STRING DEFAULT 'welcome', LINK r (region) TO regions, LINK p (plan) TO plans) WITH (max_inflight = 10000)"),
 				sqlStep("CREATE QUEUE IF NOT EXISTS jobs (a INT64, PRIMARY KEY (a))"),
-				sqlStep("CREATE STREAM IF NOT EXISTS jobs"),
+				sqlStep("CREATE STREAM IF NOT EXISTS jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			)
 			for _, f := range []struct {
 				sql  string
@@ -70,7 +70,7 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 			}{
 				{"CREATE QUEUE jobs", existsAlready("QUEUE", "public.jobs")},
 				{"CREATE QUEUE system_events", existsAlready("QUEUE", "public.system_events")},
-				{"CREATE STREAM jobs", existsAlready("STREAM", "public.jobs")},
+				{"CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))", existsAlready("STREAM", "public.jobs")},
 				{"CREATE TABLE jobs (id INT64, PRIMARY KEY (id))", existsAlready("TABLE", "public.jobs")},
 				{"CREATE QUEUE \"Bad\"", invalidValue},
 				{"CREATE QUEUE nope.q", notFoundOf("SCHEMA", "nope")},
@@ -220,7 +220,7 @@ func TestQueueStreamDDLDropType(t *testing.T) {
 				sqlStep("CREATE STREAM paid (ws tk_string, amount INT64) TENANT KEY (ws)"),
 				sqlStep("CREATE QUEUE work (owners Array(owner_t), note Nullable(STRING))"),
 			)
-			cl.batchIn(t, "acme", sqlStep("EMIT INTO paid TYPE 'paid' PAYLOAD X'01'"))
+			cl.batchIn(t, "acme", sqlStep("EMIT INTO paid (amount) VALUES (1)"))
 			cl.execDDLFails(t, dependentsExist("COLUMN", "public.paid.ws"), sqlStep("DROP TYPE tk_string"))
 			cl.execDDLFails(t, dependentsExist("COLUMN", "public.work.owners"), sqlStep("DROP TYPE owner_t"))
 			cl.execDDL(t, sqlStep("ALTER QUEUE work ADD COLUMN m Nullable(money)"))
@@ -348,7 +348,7 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 					sqlStep("CREATE CONSUMER IF NOT EXISTS watcher ON stream_ev"),
 				)
 				if kind == "STREAM" {
-					cl.batchIn(t, "acme", sqlStep("EMIT INTO stream_ev TYPE 'e' PAYLOAD X'01'"))
+					cl.batchIn(t, "acme", sqlStep("EMIT INTO stream_ev (a, p, code, shop) VALUES (1, STRUCT(1 AS x, 'y' AS y), 'c', 1)"))
 					cl.execDDL(t, sqlStep(alter+"SET (max_age = '1 day', max_size = '1 GiB', max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"))
 				} else {
 					cl.execDDL(t, sqlStep(alter+"SET (max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 4, max_defer = 5, dead_letter_max_age = '1 day')"))
@@ -432,7 +432,7 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 			cl.execDDL(t, sqlStep("ALTER STREAM stream_ev RENAME TO renamed"))
 			cl.execDDLFails(t, notFoundOf("STREAM", "public.stream_ev"), sqlStep("ALTER STREAM stream_ev SET (max_age = NULL)"))
 			cl.execDDLFails(t, dependentsExist("CONSUMER", "public.watcher"), sqlStep("DROP STREAM renamed"))
-			cl.execDDL(t, sqlStep("ALTER CONSUMER watcher SET (max_deliver = 3)"), sqlStep("CREATE STREAM stream_ev"))
+			cl.execDDL(t, sqlStep("ALTER CONSUMER watcher SET (max_deliver = 3)"), sqlStep("CREATE STREAM stream_ev (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.execDDL(t, sqlStep("DROP STREAM renamed CASCADE"), sqlStep("DROP CONSUMER IF EXISTS watcher"))
 
 			cl.execDDL(t,
@@ -473,7 +473,7 @@ func TestQueueStreamDDLDropAndTruncate(t *testing.T) {
 				sqlStep(createTKInt64),
 				sqlStep("CREATE QUEUE global_q (a INT64)"),
 				sqlStep("CREATE QUEUE tenant_q (ws tk_string) TENANT KEY (ws)"),
-				sqlStep("CREATE STREAM s"),
+				sqlStep("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"),
 			)
 			cl.batch(t, sqlStep("TRUNCATE QUEUE global_q"))
 			cl.batchIn(t, "acme", sqlStep("TRUNCATE QUEUE tenant_q"), sqlStep("PURGE TENANT"))

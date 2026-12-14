@@ -20,15 +20,18 @@ import (
 // fails at the commit with RECEIPT_INVALID. The tests of the deliveries
 // themselves run on a node, in the conformance tests.
 
-// settleEnv starts a leader with the Stream s, its Consumer w, the shared
-// table rows, and the table notes of the tenants, and returns the leader
-// and the object ID of w.
-func settleEnv(t *testing.T) (*Processor, uint64) {
+// settleEnv starts a leader with the Stream s without TENANT KEY, its
+// Consumer w, the Stream ts with TENANT KEY, its Consumer tw, the shared
+// table rows, and the table notes of the tenants, and returns the leader and
+// the object IDs of w and tw.
+func settleEnv(t *testing.T) (*Processor, uint64, uint64) {
 	t.Helper()
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"), step("CREATE CONSUMER w ON s"), step("CREATE TABLE rows (id INT64, PRIMARY KEY (id))"), step(createTenantType), step(createNotes))
-	return l, uint64(nameIn(t, lastState(t, e), catalog.PublicID, "w"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE CONSUMER w ON s"), step("CREATE TABLE rows (id INT64, PRIMARY KEY (id))"), step(createTenantType), step(createNotes),
+		step("CREATE STREAM ts (tn tk_string, type Nullable(STRING)) TENANT KEY (tn)"), step("CREATE CONSUMER tw ON ts"))
+	st := lastState(t, e)
+	return l, uint64(nameIn(t, st, catalog.PublicID, "w")), uint64(nameIn(t, st, catalog.PublicID, "tw"))
 }
 
 // deliveryReceipt returns a receipt of a delivery to the Consumer consumer
@@ -80,12 +83,12 @@ func rowCount(t *testing.T, l *Processor) uint64 {
 // in progress: the whole transaction fails with RECEIPT_INVALID, with no
 // index, and writes no row.
 func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
-	l, w := settleEnv(t)
+	l, w, tw := settleEnv(t)
 	acme, err := tkString(l, "acme")
 	if err != nil {
 		t.Fatal(err)
 	}
-	scheduled := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt").AsString()
+	scheduled := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt").AsString()
 	other, err := tkString(l, "other")
 	if err != nil {
 		t.Fatal(err)
@@ -94,8 +97,9 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	none, ofAcme, ofOther, ofNoConsumer := deliveryReceipt(t, w, tenant.Key{}), deliveryReceipt(t, w, acme), deliveryReceipt(t, w, other), deliveryReceipt(t, w+1000, tenant.Key{})
-	ofAcmeOfOtherType := deliveryReceipt(t, w, acmeOfOtherType)
+	none, ofAcme, ofOther, ofNoConsumer := deliveryReceipt(t, w, tenant.Key{}), deliveryReceipt(t, w, acme), deliveryReceipt(t, tw, other), deliveryReceipt(t, w+1000, tenant.Key{})
+	twNone, twAcme := deliveryReceipt(t, tw, tenant.Key{}), deliveryReceipt(t, tw, acme)
+	ofAcmeOfOtherType := deliveryReceipt(t, tw, acmeOfOtherType)
 	str, iv := types.StringValue, func(micros int64) types.Value {
 		v, ok := timeval.IntervalFromMicros(micros)
 		if !ok {
@@ -127,16 +131,18 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		{"a NAK with a bad DELAY of a string that is no receipt", tenant.Key{}, step("NAK ON w 'r' DELAY $p1", iv(-1)), reasons.InvalidValue, true},
 		{"a DEFER with a NULL DELAY of a NULL receipt", tenant.Key{}, step("DEFER ON w NULL DELAY NULL"), reasons.InvalidValue, true},
 		{"an ACK of an event of a tenant with no tenant ID", tenant.Key{}, step("ACK ON w $p1", str(ofAcme)), reasons.TenantMismatch, true},
-		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK ON w $p1", str(none)), reasons.TenantMismatch, true},
-		{"an ACK of an event of another tenant", acme, step("ACK ON w $p1", str(ofOther)), reasons.TenantMismatch, true},
-		{"an ACK of an event of the same tenant ID of another tenant type", acme, step("ACK ON w $p1", str(ofAcmeOfOtherType)), reasons.TenantMismatch, true},
-		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL ON s RECEIPT $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, true},
+		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK ON tw $p1", str(twNone)), reasons.TenantMismatch, true},
+		{"an ACK of an event of another tenant", acme, step("ACK ON tw $p1", str(ofOther)), reasons.TenantMismatch, true},
+		{"an ACK of an event of the same tenant ID of another tenant type", acme, step("ACK ON tw $p1", str(ofAcmeOfOtherType)), reasons.TenantMismatch, true},
+		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL ON ts RECEIPT $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, true},
+		{"an ACK on a target with no tenant with a tenant ID", acme, step("ACK ON w $p1", str(none)), reasons.InvalidRequest, true},
+		{"an ACK on a target with TENANT KEY with no tenant ID", tenant.Key{}, step("ACK ON tw $p1", str(twNone)), reasons.InvalidRequest, true},
 		{"a NAK with a DELAY of -1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},
 		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
 		{"a TERM with a REASON of 1025 bytes", tenant.Key{}, step("TERM ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
 		{"a NAK with a REASON of 1025 bytes", tenant.Key{}, step("NAK ON w $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
 		{"an ACK", tenant.Key{}, step("ACK ON w $p1", str(none)), reasons.ReceiptInvalid, false},
-		{"an ACK with the tenant of the receipt", acme, step("ACK ON w $p1", str(ofAcme)), reasons.ReceiptInvalid, false},
+		{"an ACK with the tenant of the receipt", acme, step("ACK ON tw $p1", str(twAcme)), reasons.ReceiptInvalid, false},
 		{"a NAK with a DELAY of 0", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(0)), reasons.ReceiptInvalid, false},
 		{"a NAK with a DELAY of 24 hours", tenant.Key{}, step("NAK ON w $p1 DELAY $p2", str(none), iv(day)), reasons.ReceiptInvalid, false},
 		{"a NAK with a NULL DELAY and REASON", tenant.Key{}, step("NAK ON w $p1 DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
@@ -163,7 +169,7 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 // EXPLAIN of ACK, NAK, DEFER, and TERM shows no read: the statement reads no key of
 // the delivery. EXPLAIN does not run the statement, so it checks no value.
 func TestExplainOfASettlement(t *testing.T) {
-	l, _ := settleEnv(t)
+	l, _, _ := settleEnv(t)
 	for _, st := range []Step{
 		step("EXPLAIN ACK ON w 'not a receipt'"),
 		step("EXPLAIN NAK ON w NULL DELAY INTERVAL '25 hours' REASON 'r'"),
@@ -180,9 +186,9 @@ func TestExplainOfASettlement(t *testing.T) {
 // actions: the second fails with INVALID_REQUEST at once, with the index of
 // its statement.
 func TestATransactionNamesAReceiptOnce(t *testing.T) {
-	l, w := settleEnv(t)
+	l, w, _ := settleEnv(t)
 	r := deliveryReceipt(t, w, tenant.Key{})
-	scheduled := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt").AsString()
+	scheduled := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt").AsString()
 	for _, c := range []struct {
 		name string
 		b    Batch

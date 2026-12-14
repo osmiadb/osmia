@@ -5,15 +5,17 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
-// dead_letters(<consumer>) reads the DLQ of a Consumer. A read of every
-// tenant, which a CROSS TENANT query makes, reads the DLQ of each tenant.
-// Its row of EXPLAIN names the Consumer, with the key DEAD_LETTERED_AT.
+// dead_letters(<consumer|queue>) reads the DLQ of a Consumer or a Queue. A
+// read of every tenant, which a CROSS TENANT query makes, reads the DLQ of
+// each tenant. Its row of EXPLAIN names the Consumer or the Queue, with the
+// key DEAD_LETTERED_AT.
 
 // The names of the columns of the events of a DLQ that narrow its read.
-const deadLetteredAtName = "dead_lettered_at"
+const deadLetteredAtName = "_dead_lettered_at"
 
-// DeadLetterScan gives the events of the DLQ of a Consumer, each with the
-// columns of catalog.DeadLetterColumns.
+// DeadLetterScan gives the events of the DLQ of a Consumer or a Queue, each
+// with the columns of catalog.DeadLetterSystemColumns and then the columns
+// of the events.
 type DeadLetterScan struct {
 	Source bind.DeadLetters
 	// At is the offset of the item in the text of the statement.
@@ -24,7 +26,9 @@ type DeadLetterScan struct {
 func (*DeadLetterScan) Inputs() []Node { return nil }
 
 // Width returns the number of the columns of the events of a DLQ.
-func (*DeadLetterScan) Width() int { return len(catalog.DeadLetterColumns()) }
+func (s *DeadLetterScan) Width() int {
+	return len(catalog.DeadLetterSystemColumns()) + len(s.Source.Events.Columns)
+}
 
 func init() {
 	registerSource(func(s *bind.DeadLetters, item bind.FromItem, _ Place, _ fromContext) Node {
@@ -43,7 +47,11 @@ func (s *DeadLetterScan) ReadName() catalog.ReadName {
 // deadLetterReadName returns the name of a read of the DLQ d, with no range
 // and no path.
 func deadLetterReadName(d bind.DeadLetters) catalog.ReadName {
-	return catalog.ReadName{ObjectType: catalog.ObjectConsumer, Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
+	objectType := catalog.ObjectConsumer
+	if d.Kind == catalog.KindQueue {
+		objectType = catalog.ObjectQueue
+	}
+	return catalog.ReadName{ObjectType: objectType, Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
 }
 
 // DeadLetterPage is the read of the events of a DLQ by a paginated SELECT,
@@ -73,13 +81,15 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 }
 
 // keyOrder returns how the order of the keys of the DLQ relates to order.
-// The read has one tenant, so an item tenant has one value and orders
-// nothing. The order is the order of the keys only when the other items are
-// dead_lettered_at and then event_id, in one direction.
+// The read has one tenant, so an item of the column of TENANT KEY has one
+// value and orders nothing. The order is the order of the keys only when
+// the other items are _dead_lettered_at and then _event_id, in one
+// direction.
 func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
+	tenant := tenantSlot(p.Scan.Source.Events, len(catalog.DeadLetterSystemColumns()))
 	var keys []bind.SortKey
 	for _, k := range order {
-		if k.Value.Slot != catalog.TenantColumn {
+		if k.Value.Slot != tenant {
 			keys = append(keys, k)
 		}
 	}
@@ -139,4 +149,15 @@ func (m *DeadLetterMatch) ReadName() catalog.ReadName {
 func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {
 	lower, upper := streamBounds(terms(m.Where), Place{}, catalog.DeadLetteredAtColumn)
 	return DeadLetterMatch{DeadLetterMatch: m, Lower: lower, Upper: upper}
+}
+
+// tenantSlot returns the slot of the column of TENANT KEY of the events e
+// in a read whose columns of the events start at the slot base, or -1 when
+// the events have no TENANT KEY.
+func tenantSlot(e *catalog.EventSchema, base int) int {
+	if !e.HasTenant() {
+		return -1
+	}
+	pos, _ := e.ColumnIndex(e.TenantColumn)
+	return base + pos
 }

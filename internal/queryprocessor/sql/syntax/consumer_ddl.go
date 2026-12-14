@@ -13,9 +13,7 @@ type CreateConsumer struct {
 	// ConsumerStartTimestamp (with StartValue).
 	StartAt    ConsumerStart
 	StartValue Expr
-	// WithSettings is true when settings were written after WITH (...).
-	WithSettings bool
-	// Settings is nil when the statement writes no settings.
+	// Settings is nil when the statement writes no WITH (...).
 	Settings []*Setting
 }
 
@@ -66,8 +64,7 @@ func (*DropConsumer) Kind() statements.Kind { return statements.DropConsumer }
 
 // createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
 // <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <expression> }]
-// [WITH (<setting>, ...)], or (<setting>, ...) without WITH when it has no
-// START AT.
+// [WITH (<setting>, ...)].
 func (p *parser) createConsumer() *CreateConsumer {
 	c := &CreateConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
@@ -96,9 +93,6 @@ func (p *parser) createConsumer() *CreateConsumer {
 		}
 	}
 	if p.acceptKeyword("WITH") {
-		c.WithSettings = true
-		c.Settings = p.settings()
-	} else if c.StartAt == ConsumerStartNone && p.peek().kind == tLParen {
 		c.Settings = p.settings()
 	}
 	return c

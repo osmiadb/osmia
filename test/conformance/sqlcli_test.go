@@ -329,7 +329,7 @@ func TestSQLGivesEachJSONColumnItsOwnKey(t *testing.T) {
 func TestSQLCLISendsExtendOnWithExtend(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
-	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev; CREATE CONSUMER w ON ev").wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev "+globalEvents+"; CREATE CONSUMER w ON ev; CREATE STREAM tev "+tenantEvents).wantExit(t, 0)
 	receiptOf := func(tenant, sql string) string {
 		t.Helper()
 		args := []string{"-c", sql}
@@ -347,15 +347,18 @@ func TestSQLCLISendsExtendOnWithExtend(t *testing.T) {
 	}
 	visibleAt := func(tenant string) string {
 		t.Helper()
-		sql := "SELECT CAST(visible_at AS STRING) AS receipt FROM scheduled_events(ev)"
-		return receiptOf(tenant, sql)
+		stream := "ev"
+		if tenant != "" {
+			stream = "tev"
+		}
+		return receiptOf(tenant, "SELECT CAST(_visible_at AS STRING) AS receipt FROM scheduled_events("+stream+")")
 	}
-	scheduled := receiptOf("", "EMIT INTO ev TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")
-	ofAcme := receiptOf("acme", "EMIT INTO ev TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")
+	scheduled := receiptOf("", "EMIT INTO ev (type, payload) VALUES ('s', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt AS receipt")
+	ofAcme := receiptOf("acme", "EMIT INTO tev (type, payload) VALUES ('s', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt AS receipt")
 	before, beforeAcme := visibleAt(""), visibleAt("acme")
 	pause(t, 10*time.Millisecond)
 	sqlCLI(t, s, "", "-c", "EXTEND ON ev SCHEDULED '"+scheduled+"'").wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EXTEND ON public.ev SCHEDULED '"+ofAcme+"'").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EXTEND ON public.tev SCHEDULED '"+ofAcme+"'").wantExit(t, 0)
 	if after := visibleAt(""); after <= before {
 		t.Errorf("after EXTEND ON SCHEDULED, visible_at is %s, want after %s", after, before)
 	}
@@ -369,7 +372,7 @@ func TestSQLCLISendsExtendOnWithExtend(t *testing.T) {
 	}
 
 	cl := newClient(t, s, entryGRPC)
-	cl.batch(t, sqlStep("EMIT INTO ev TYPE 'd' PAYLOAD X''"))
+	cl.batch(t, sqlStep("EMIT INTO ev (type, payload) VALUES ('d', X'')"))
 	cs := cl.consume(t, "w")
 	cs.credit(t, 1)
 	delivery := cs.next(t).GetReceipt()

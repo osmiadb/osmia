@@ -142,7 +142,7 @@ type serverLife struct {
 	flipValue bool
 	// streamFlip changes one bit of a segment file of the Stream Store before
 	// the life starts. streamReadFlip changes one ASCII payload bit of a live
-	// event in keepStream after the server starts, exercising ReadPosition
+	// event in globalKeepStream after the server starts, exercising ReadPosition
 	// checksum verification. Both need restore.
 	streamFlip     *Flip
 	streamReadFlip *Flip
@@ -155,7 +155,7 @@ type serverLife struct {
 	// compactLoad uses newCrashTxLoad instead of the full txLoad so store
 	// fault lives stay fast and deterministic. compactStream drives the c_work
 	// consumer to ACK 2 of 3 deliveries on segment 0 and trigger <50%
-	// compaction. streamSeed emits a unique payload event into keepStream
+	// compaction. streamSeed emits a unique payload event into globalKeepStream
 	// after the workers finish.
 	compactLoad   bool
 	compactStream bool
@@ -876,6 +876,9 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}
 	}
 	if life.compactStream && !l.exited(p) {
+		if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamCompactTruncateOp()}, l.rec); err != nil {
+			return 0, err
+		}
 		stuck, err := driveCompactStreamConsumer(ctx, p.addr, 0, l.driver()+1, l.rec)
 		if err != nil {
 			return 0, err
@@ -957,7 +960,7 @@ func (l *serverLives) fillerOpFor(life serverLife, i int) txOp {
 				method: MethodExecuteTx,
 				steps: []Step{
 					{
-						SQL:    "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2",
+						SQL:    "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)",
 						Params: []Value{StringValue(eventTypes[0]), BytesValue([]byte(eventTag(m, 0) + strings.Repeat("s", 1600)))},
 					},
 					markerStep(m),

@@ -6,11 +6,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
-// The largest parts of an event, in bytes: its TYPE, its ordering key, and
+// The largest parts of an event, in bytes: its ordering key and
 // the name of a scheduled event. The Query Processor refuses an event with a
 // larger part, and the bounds of the writes below take the largest event.
 const (
-	MaxEventTypeBytes   = 255
 	MaxOrderingKeyBytes = 255
 	MaxEventNameBytes   = 255
 )
@@ -35,9 +34,7 @@ const StreamDeleteBytes = 3 * 8
 // state of a Consumer keeps it, and longestReason the longest reason of a
 // NAK or a TERM.
 var (
-	largestEvent = keyspace.ConsumerEvent{
-		Type: strings.Repeat("t", MaxEventTypeBytes), HasOrderingKey: true, OrderingKey: strings.Repeat("k", MaxOrderingKeyBytes),
-	}
+	largestEvent  = keyspace.ConsumerEvent{HasOrderingKey: true, OrderingKey: strings.Repeat("k", MaxOrderingKeyBytes)}
 	longestReason = strings.Repeat("r", MaxReasonBytes)
 )
 
@@ -119,9 +116,8 @@ func queueBound(b *writeBound, st uint64, tenant keyspace.Tenant, part int) {
 }
 
 // MaxWrites returns the most bytes that the entry of a request writes for
-// the settlement s, as a transaction counts its writes, for a Consumer of a
-// 'WORKQUEUE' Stream when workQueue is true. It fails when a key cannot hold
-// the tenant of s.
+// the settlement s, as a transaction counts its writes. It fails when a key
+// cannot hold the tenant of s.
 //
 // An ACK deletes the record of the event in process, its key by state, the
 // ordering key that it holds, and its keys among the events that are not
@@ -141,18 +137,14 @@ func queueBound(b *writeBound, st uint64, tenant keyspace.Tenant, part int) {
 // waiting events, or, at max_deliver or max_defer, moves the event to the
 // DLQ as a TERM does. An EXTEND writes the record with a new deadline. A
 // record keeps the reason of an earlier NAK, DEFER, or TERM when s gives
-// none, so each record counts the longest reason. On a 'WORKQUEUE' Stream,
-// an ACK and a move to the DLQ also delete the event from the Stream: its
-// keys by visible_at, by sequence number, and by emitted_at, the keys of the
-// tenant among the oldest events and the lowest positions of the Stream,
-// the counts of the tenant and of the shard, and its position.
+// none, so each record counts the longest reason.
 //
 // A move to the DLQ can also delete the oldest events of the DLQ, to keep
 // it within dead_letter_max_size. MaxWrites does not count those deletions:
 // the limit of the DLQ decides them, as DROP_OLDEST and max_age decide the
 // deletions of events for an EMIT, and one move to the DLQ makes at most
 // 1000 of them.
-func (s ConsumerSettle) MaxWrites(workQueue bool) (int, error) {
+func (s ConsumerSettle) MaxWrites() (int, error) {
 	tenant, part, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
 	if err != nil {
 		return 0, err
@@ -206,15 +198,6 @@ func (s ConsumerSettle) MaxWrites(workQueue bool) (int, error) {
 		end.n += consumerHeldBytes
 	}
 	queueBound(&end, st, tenant, part)
-	if workQueue {
-		end.add(keyspace.StreamByVisibleAtKey(st, tenant, 0, 0))
-		end.add(keyspace.StreamBySeqKey(st, tenant, 0))
-		end.add(keyspace.StreamByEmittedAtKey(st, tenant, 0, 0))
-		age := keyspace.StreamShardAgeKey(st, 0, 0)
-		end.add(age, nil)
-		end.add(age, nil)
-		end.n += part
-	}
 	if end.err != nil {
 		return 0, end.err
 	}

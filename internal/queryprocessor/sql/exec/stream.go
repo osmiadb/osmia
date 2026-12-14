@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -66,57 +67,91 @@ func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(val
 }
 
 // streamRange returns the range that the scan n reads for the row left, in
-// the environment env. ok is false when no event can be in the range.
+// the environment env. ok is false when no event can be in the range. A
+// value of the column of TENANT KEY that is NULL, or that no tenant has,
+// leaves no event, and one whose evaluation fails narrows nothing: the
+// statement then evaluates its term on each event. So does a key of a read
+// by name or by event ID whose evaluation fails or whose value has another
+// type than its column.
 func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng access.StreamRange, ok bool, err error) {
 	s := n.Stream
+	rng.Index = n.Index
 	switch {
+	case s.Every && n.Tenant != nil:
+		v, err := n.Tenant.Eval(left, env)
+		if err != nil {
+			return access.StreamRange{Every: true}, true, nil
+		}
+		if v.IsNull() {
+			return rng, false, nil
+		}
+		typeID := uint64(s.Events.TenantType)
+		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
+		if err != nil {
+			return rng, false, nil
+		}
+		id, _ := tn.Get()
+		rng.Tenant = keyspace.ForTenant(typeID, id)
 	case s.Every:
-		rng.Every = true
+		return access.StreamRange{Every: true}, true, nil
 	default:
 		if id, ok := s.Tenant.Get(); ok {
 			rng.Tenant = keyspace.ForTenant(s.Tenant.TypeID(), id)
 		}
 	}
-	if rng.Every {
+	if n.Key != nil {
+		v, err := n.Key.Eval(left, env)
+		switch {
+		case err != nil:
+			rng.Index = catalog.IndexVisibleAt
+		case v.IsNull():
+			return rng, false, nil
+		case n.Index == catalog.IndexEventName && v.Kind() == types.String:
+			rng.Name = v.AsString()
+		case n.Index == catalog.IndexEventID && v.Kind() == types.UUID:
+			rng.EventID = v.AsUUID()
+		default:
+			rng.Index = catalog.IndexVisibleAt
+		}
 		return rng, true, nil
 	}
-	rng.ByTime = n.ByTime
+	byTime := n.Index != catalog.IndexEventSeq
 	for _, b := range n.Lower {
-		v, ok, empty := streamBound(b, n.ByTime, true, left, env)
+		v, ok, empty := streamBound(b, byTime, true, left, env)
 		switch {
 		case empty:
 			return rng, false, nil
 		case !ok:
-		case n.ByTime && (!rng.HasLower || v.time > rng.TimeLower):
+		case byTime && (!rng.HasLower || v.time > rng.TimeLower):
 			rng.HasLower, rng.TimeLower = true, v.time
-		case !n.ByTime && (!rng.HasLower || v.seq > rng.SeqLower):
+		case !byTime && (!rng.HasLower || v.seq > rng.SeqLower):
 			rng.HasLower, rng.SeqLower = true, v.seq
 		}
 	}
 	for _, b := range n.Upper {
-		v, ok, empty := streamBound(b, n.ByTime, false, left, env)
+		v, ok, empty := streamBound(b, byTime, false, left, env)
 		switch {
 		case empty:
 			return rng, false, nil
 		case !ok:
-		case n.ByTime && (!rng.HasUpper || v.time < rng.TimeUpper):
+		case byTime && (!rng.HasUpper || v.time < rng.TimeUpper):
 			rng.HasUpper, rng.TimeUpper = true, v.time
-		case !n.ByTime && (!rng.HasUpper || v.seq < rng.SeqUpper):
+		case !byTime && (!rng.HasUpper || v.seq < rng.SeqUpper):
 			rng.HasUpper, rng.SeqUpper = true, v.seq
 		}
 	}
 	return rng, true, nil
 }
 
-// indexValue is a value of an index of a Stream: a sequence number, or
-// emitted_at in microseconds.
+// indexValue is a value of an index of a Stream or a Queue: a sequence
+// number, or emitted_at or visible_at in microseconds.
 type indexValue struct {
 	seq  uint64
 	time int64
 }
 
-// streamBound returns the bound b of a scan of the index by time when
-// byTime is true, and else by sequence number, as the first value of the
+// streamBound returns the bound b of a scan of an index by time when byTime
+// is true, and else by sequence number, as the first value of the
 // range for a lower bound, and the first value after it for an upper one.
 // ok is false when b narrows nothing. empty is true when no value is in the
 // range: the value is NULL, or no value is after it, or before it.
@@ -204,61 +239,99 @@ func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 // events. The statement has no count.
 func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
-	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
-	r.tx.TruncateStream(s.Def.ID, s.Name, s.Tenant)
+	r.tx.UseStream(s.ID, s.Schema, s.Object)
+	r.tx.TruncateStream(s.ID, s.Name, s.Tenant)
 	access.WroteStream(r.tx, s.StreamRef)
 	return Result{}, nil
 }
 
-// emit runs the plan p of an EMIT. It runs the query of the parts of the
-// events, and gives the transaction one event for each row, in the order
-// of the rows, through EmitEvent. The events show in no read of the
+// useEvents records that a statement of tx used the definition of the
+// Stream or the Queue s.
+func useEvents(tx Txn, s bind.Stream) {
+	if s.Kind == catalog.KindQueue {
+		tx.UseQueue(s.ID, s.Schema, s.Object)
+		return
+	}
+	tx.UseStream(s.ID, s.Schema, s.Object)
+}
+
+// visibleMaxMicros is the longest period of VISIBLE AFTER, and the latest
+// time of VISIBLE AT after the transaction time: 365 days, in
+// microseconds.
+const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
+
+// emit runs the plan p of an EMIT. It gives the transaction one event for
+// each row of the statement, in the order of the rows, through EmitEvent:
+// each tuple of VALUES of a statement without FROM, or each row of the
+// query of a statement with FROM. The events show in no read of the
 // transaction: the commit adds them, and gives them their sequence numbers
 // and times. The count is the number of the events that the transaction
 // emits: an event whose name conflicts, with ON CONFLICT IGNORE, does not
 // count.
 //
-// An error of the event of an element of the array of a query that gives
-// one event for each element (plan.Emit.RowIndexed) names the element by
-// rowIndex.
+// An error of the event of a row names the row by rowIndex, when the
+// statement has two or more tuples of VALUES, or gives one event for each
+// element of the array of a standalone FROM unnest(<parameter>)
+// (plan.Emit.RowIndexed).
 //
 // RETURNING gives one row for each event that the transaction emits. An
-// item that reads seq, emitted_at, or visible_at gets its value from the
-// commit: the result has Complete, which the commit calls. The rows of
-// RETURNING count in the working memory of the statement, and so does the
-// row of each event whose item the commit evaluates.
+// item that reads _seq, _emitted_at, _visible_at, or _caused_by gets its
+// value from the commit: the result has Complete, which the commit calls.
+// The rows of RETURNING count in the working memory of the statement, and
+// so does the row of each event whose item the commit evaluates.
 func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	s := p.Stream
-	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
+	useEvents(r.tx, s)
 	first := r.tx.Emits()
 	var ret emitReturning
 	if p.Items != nil {
 		ret = newEmitReturning(p, r.acct)
 	}
 	n, at := 0, 0
-	err := r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
-		e, v, err := r.event(p, row)
+	one := func(row []types.Value) error {
+		e, v, err := r.event(p, row, env)
 		if err != nil {
-			return false, err
+			return err
 		}
 		done, err := EmitEvent(r.tx, r.lead, s.StreamRef, e, v)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if !done.Ignored {
 			n++
 			if p.Items != nil {
 				if err := ret.add(e, done.Receipt, env); err != nil {
-					return false, err
+					return err
 				}
 			}
 		}
 		if err := r.acct.Pass(0); err != nil {
-			return false, err
+			return err
 		}
 		at++
-		return true, nil
-	})
+		return nil
+	}
+	var err error
+	if p.Source == nil {
+		for _, exprs := range p.Rows {
+			row := make([]types.Value, len(exprs))
+			for j, x := range exprs {
+				if row[j], err = x.Eval(nil, env); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = one(row)
+			}
+			if err != nil {
+				break
+			}
+		}
+	} else {
+		err = r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
+			return true, one(row)
+		})
+	}
 	if err != nil {
 		if p.RowIndexed {
 			return Result{}, atRow(&access.RowError{Row: at, Err: err})
@@ -278,23 +351,55 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	return res, nil
 }
 
-// event returns the event of the EMIT p that the parts row give, with an
-// ID of version 7 from the leader, and when it becomes visible. A NULL
-// HEADERS, VISIBLE AT, VISIBLE AFTER, or NAMED fails with INVALID_VALUE.
-func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visibility, error) {
-	var e access.Event
-	at := 0
+// event returns the event of the EMIT p that the row row gives, with an ID
+// of version 7 from the leader, and when it becomes visible. The row has
+// the values of the columns that the statement writes, and then the parts
+// of the event. A column that the statement does not write gets its DEFAULT,
+// or NULL, and a generated column the value of its expression; then the
+// values follow NOT NULL, the TENANT KEY of the transaction, and the CHECK
+// constraints. A NULL HEADERS, VISIBLE AT, or VISIBLE AFTER fails with
+// INVALID_VALUE, and so does a VISIBLE AFTER of more than 365 days or a
+// VISIBLE AT more than 365 days after the transaction time. A NULL ORDERING
+// KEY or NAMED leaves the event without an ordering key or a name.
+func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
+	s := p.Stream
+	values := make([]types.Value, len(s.Events.Columns))
+	for i := range values {
+		values[i] = types.Null()
+	}
+	written := len(p.Targets)
+	if p.Tenant != nil {
+		written--
+		v, err := p.Tenant.Eval(nil, env)
+		if err != nil {
+			return logentry.StreamEvent{}, Visibility{}, err
+		}
+		values[p.Targets[written]] = v
+	}
+	for j := range written {
+		values[p.Targets[j]] = row[j]
+	}
+	for _, d := range p.Defaults {
+		v, err := d.Value.Eval(nil, env)
+		if err != nil {
+			return logentry.StreamEvent{}, Visibility{}, err
+		}
+		values[d.Pos] = v
+	}
+	for _, g := range p.Generated {
+		v, err := g.Value.Eval(values, env)
+		if err != nil {
+			return logentry.StreamEvent{}, Visibility{}, err
+		}
+		values[g.Pos] = v
+	}
+	e := access.Event{Values: values}
+	at := written
 	next := func() types.Value {
 		v := row[at]
 		at++
 		return v
 	}
-	typ := next()
-	if typ.IsNull() {
-		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the TYPE of the event is NULL; an event has a TYPE")
-	}
-	e.Type = typ.AsString()
-	e.HasTenant, e.TenantTypeID, e.Tenant = access.EventTenant(p.Stream.StreamRef)
 	if p.HasOrderingKey {
 		if v := next(); !v.IsNull() {
 			e.HasOrderingKey, e.OrderingKey = true, v.AsString()
@@ -310,13 +415,6 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
 		}
 	}
-	if p.HasPayload {
-		payload := next()
-		if payload.IsNull() {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the PAYLOAD of the event is NULL; write BYTES, or no PAYLOAD for an event with an empty payload")
-		}
-		e.Payload = []byte(payload.AsBytes())
-	}
 	vis := Visibility{Kind: p.Visible, IgnoreConflict: p.IgnoreConflict}
 	switch p.Visible {
 	case bind.VisibleAtCommit:
@@ -326,34 +424,67 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is NULL; write a TIMESTAMP, or no VISIBLE AT for an event that is visible at the commit")
 		}
 		vis.At = v.AsTimestamp()
+		if latest := r.tx.Time().UnixMicro() + visibleMaxMicros; vis.At.Micros() > latest {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the time of VISIBLE AT is more than 365 days after the transaction time, the limit")
+		}
 	case bind.VisibleAfter:
 		v := next()
 		if v.IsNull() {
 			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is NULL; write an INTERVAL, or no VISIBLE AFTER for an event that is visible at the commit")
 		}
 		vis.After = v.AsInterval()
+		if vis.After.Micros() > visibleMaxMicros {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is more than the limit of 365 days")
+		}
 	}
 	var name types.Value
 	if p.Named {
-		if name = next(); name.IsNull() {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the NAMED of the event is NULL; write a name, or no NAMED for an event with no name")
-		}
+		name = next()
 	}
-	ev, err := access.NewEvent(p.Stream.StreamRef, e, r.lead.NewV7())
+	ev, err := access.NewEvent(s.StreamRef, e, r.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
-	if p.Named {
+	if err := checkEvent(p, values, env); err != nil {
+		return logentry.StreamEvent{}, Visibility{}, err
+	}
+	if p.Named && !name.IsNull() {
 		ev.HasName, ev.Name = true, name.AsString()
 	}
 	return ev, vis, nil
 }
 
-// Visibility is when an event of an EMIT or of a structured Emit becomes
-// visible: at the commit, at the time At, or the period After after the
+// checkEvent fails with CHECK_VIOLATION when the values of an event of the
+// EMIT p break a CHECK constraint of its Stream or Queue, as checkRow checks
+// a row of a table.
+func checkEvent(p *plan.Emit, values []types.Value, env *bind.Env) error {
+	s := p.Stream
+	for _, c := range p.Table.Checks {
+		ok, err := c.Holds(values, env)
+		if err != nil {
+			var e *dberr.Error
+			if !errors.As(err, &e) {
+				return fmt.Errorf("evaluate the CHECK constraint %q of the %s %d: %w", c.Name, strings.ToLower(s.ObjectType()), s.ID, err)
+			}
+			//msgcheck:allow the message holds the names of a constraint and an object, which the rule allows
+			return e.Within(fmt.Sprintf("the condition of the CHECK constraint %s of the %s %s", c.Name, strings.ToLower(s.ObjectType()), s.Name))
+		}
+		if !ok {
+			//msgcheck:allow the message and the metadata hold the names of an object and of a constraint, which the rule allows
+			return dberr.New(reasons.CheckViolation, fmt.Sprintf("an event of the %s %s breaks the CHECK constraint %s", strings.ToLower(s.ObjectType()), s.Name, c.Name),
+				//msgcheck:allow the type and the name of an object are allowed in an error
+				dberr.Field(reasons.MetadataObjectType, s.ObjectType()), dberr.Field(reasons.MetadataObjectName, s.Name),
+				//msgcheck:allow the name of a constraint is allowed in an error
+				dberr.Field(reasons.MetadataConstraint, c.Name))
+		}
+	}
+	return nil
+}
+
+// Visibility is when an event of an EMIT becomes visible: at the commit, at the time At, or the period After after the
 // commit time. IgnoreConflict says what an event with a name does when its
-// tenant has a scheduled event with the same name in the Stream: it is not
-// emitted when IgnoreConflict is true, and fails otherwise.
+// tenant has a scheduled event with the same name in the Stream or the
+// Queue: it is not emitted when IgnoreConflict is true, and fails otherwise.
 type Visibility struct {
 	Kind           bind.Visible
 	At             timeval.Timestamp
@@ -364,8 +495,8 @@ type Visibility struct {
 // eventNameMaxBytes is the longest name of an event.
 const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 
-// EmitEvent gives tx the event e of the Stream s, which becomes visible as v
-// says, and returns what tx did with it: an EMIT and a structured Emit give
+// EmitEvent gives tx the event e of the Stream or the Queue s, which
+// becomes visible as v says, and returns what tx did with it: an EMIT gives
 // each event through it. The name of e, when it has one, is 1 to
 // eventNameMaxBytes bytes of UTF-8 with no control character, or the event
 // fails with INVALID_VALUE. An event that becomes visible at the time of v,
@@ -393,7 +524,7 @@ func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent,
 			return txn.Emitted{}, err
 		}
 	}
-	return tx.Emit(s.Def.ID, s.Name, e, sch, access.EventWriteSize(e))
+	return tx.Emit(s.ID, s.ObjectType(), s.Name, e, sch, access.EventWriteSize(e))
 }
 
 // checkEventName checks the name of an event: 1 to eventNameMaxBytes bytes
@@ -508,12 +639,16 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if err := checkEventName(name); err != nil {
 		return Result{}, err
 	}
-	has, typeID, tenant := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()})
+	has, typeID, id := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()})
 	tn := keyspace.NoTenant()
 	if has {
-		tn = keyspace.ForTenant(typeID, tenant)
+		tn = keyspace.ForTenant(typeID, id)
 	}
-	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Name, tn, name)
+	objectType := catalog.ObjectStream
+	if p.Target.Kind == catalog.KindQueue {
+		objectType = catalog.ObjectQueue
+	}
+	canceled, err := r.tx.CancelNamed(p.Target.ID, objectType, p.Target.Name, tn, name)
 	if err != nil || !canceled {
 		return Result{}, err
 	}
@@ -548,10 +683,10 @@ func newEmitReturning(p *plan.Emit, acct *account.Statement) emitReturning {
 	return ret
 }
 
-// committedColumn reports whether x is one of the columns seq, emitted_at,
-// and visible_at alone.
+// committedColumn reports whether x is one of the columns _seq, _emitted_at,
+// _visible_at, and _caused_by alone.
 func committedColumn(x *bind.Expr) bool {
-	return x.Slot == catalog.SeqColumn || x.Slot == catalog.EmittedAtColumn || x.Slot == catalog.VisibleAtColumn
+	return x.Slot == catalog.SeqColumn || x.Slot == catalog.EmittedAtColumn || x.Slot == catalog.VisibleAtColumn || x.Slot == catalog.CausedByColumn
 }
 
 // add adds the row of RETURNING of the event e, whose receipt is receipt,
@@ -559,14 +694,13 @@ func committedColumn(x *bind.Expr) bool {
 // read a value that the commit gives are NULL until the commit completes
 // them.
 func (ret *emitReturning) add(e logentry.StreamEvent, receipt string, env *bind.Env) error {
-	values, err := access.EventValues(e)
+	rv := types.Null()
+	if receipt != "" {
+		rv = types.StringValue(receipt)
+	}
+	values, err := access.EventValues(e, ret.p.Stream.Events.Columns, rv)
 	if err != nil {
 		return err
-	}
-	if receipt == "" {
-		values = append(values, types.Null())
-	} else {
-		values = append(values, types.StringValue(receipt))
 	}
 	row := make([]types.Value, len(ret.p.Items))
 	for j, x := range ret.p.Items {
@@ -633,8 +767,10 @@ func (ret *emitReturning) complete(first int, env *bind.Env) func([]commitreques
 	}
 }
 
-// committedValues returns the values of the columns seq, emitted_at, and
-// visible_at that the commit gave an event, by their positions.
+// committedValues returns the values of the columns _seq, _emitted_at,
+// _visible_at, and _caused_by that the commit gave an event, by their
+// positions. The transaction of the event settled no delivery that its
+// _caused_by names, so _caused_by is empty.
 func committedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
 	emitted, err := timestamp(a.EmittedAt)
 	if err != nil {
@@ -648,6 +784,7 @@ func committedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) 
 		catalog.SeqColumn:       types.Uint64Value(a.Seq),
 		catalog.EmittedAtColumn: types.TimestampValue(emitted),
 		catalog.VisibleAtColumn: types.TimestampValue(visible),
+		catalog.CausedByColumn:  types.ArrayValue([]types.Value{}),
 	}, nil
 }
 

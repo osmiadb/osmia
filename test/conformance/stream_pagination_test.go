@@ -95,15 +95,16 @@ func (w pageWalk) check(t *testing.T, what string, want []string) {
 	}
 }
 
-// A paginated SELECT reads the events of the tenant of its request, or the
-// events with no tenant when the request has no tenant. The pages give the
-// events in the order of ORDER BY with seq after it, in the direction of
-// its last item, forward and backward. ORDER BY seq reads the events in the
-// order of their keys, and another ORDER BY reads them all for each page:
-// the pages are the same. ORDER BY SWITCH pages in the order of the branch
-// that it takes. A paginated CROSS TENANT query fails with INVALID_REQUEST.
-// A page_token that is not one, or that another query, other parameters,
-// or another tenant gave, fails with INVALID_VALUE.
+// A paginated SELECT reads the events of the tenant of its request from a
+// Stream with TENANT KEY, or the events of a Stream without it when the
+// request has no tenant. The pages give the events in the order of ORDER BY
+// with _seq after it, in the direction of its last item, forward and
+// backward. ORDER BY _seq reads the events in the order of their keys, and
+// another ORDER BY reads them all for each page: the pages are the same.
+// ORDER BY SWITCH pages in the order of the branch that it takes. A
+// paginated CROSS TENANT query fails with INVALID_REQUEST. A page_token
+// that is not one, or that another query, other parameters, or another
+// tenant gave, fails with INVALID_VALUE.
 func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -113,42 +114,42 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents))
 			var none []*osmiav1.SqlStep
 			for i, typ := range []string{"n1", "n2", "n3", "n4", "n5", "n6", "n7"} {
 				key := "odd"
 				if i%2 == 1 {
 					key = "even"
 				}
-				none = append(none, sqlStep("EMIT INTO ev TYPE '"+typ+"' ORDERING KEY '"+key+"' PAYLOAD X''"))
+				none = append(none, sqlStep("EMIT INTO ev (type, payload) VALUES ('"+typ+"', X'') ORDERING KEY '"+key+"'"))
 			}
 			cl.emitIn(t, "", none...)
 			cl.emitIn(t, "acme",
-				sqlStep("EMIT INTO ev TYPE 'a1' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'a2' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'a3' PAYLOAD X''"),
-				sqlStep("EMIT INTO ev TYPE 'a4' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'a5' PAYLOAD X''"))
-			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'b1' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'b2' PAYLOAD X''"))
+				sqlStep("EMIT INTO tev (type, payload) VALUES ('a1', X'')"), sqlStep("EMIT INTO tev (type, payload) VALUES ('a2', X'')"), sqlStep("EMIT INTO tev (type, payload) VALUES ('a3', X'')"),
+				sqlStep("EMIT INTO tev (type, payload) VALUES ('a4', X'')"), sqlStep("EMIT INTO tev (type, payload) VALUES ('a5', X'')"))
+			cl.emitIn(t, "beta", sqlStep("EMIT INTO tev (type, payload) VALUES ('b1', X'')"), sqlStep("EMIT INTO tev (type, payload) VALUES ('b2', X'')"))
 			acme := []string{"a1", "a2", "a3", "a4", "a5"}
 			noTenant := []string{"n1", "n2", "n3", "n4", "n5", "n6", "n7"}
 			reversed := slices.Clone(noTenant)
 			slices.Reverse(reversed)
+			byKey := []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}
 
 			for _, q := range []struct {
 				tenant, sql string
 				params      []*osmiav1.Value
 				want        []string
 			}{
-				{"acme", "SELECT type FROM ev ORDER BY seq", nil, acme},
-				{"acme", "SELECT type FROM ev WHERE seq > 0 AND emitted_at <= NOW() ORDER BY seq DESC", nil, []string{"a5", "a4", "a3", "a2", "a1"}},
-				{"acme", "SELECT type FROM ev WHERE type <> 'a3' ORDER BY tenant", nil, []string{"a1", "a2", "a4", "a5"}},
-				{"", "SELECT type FROM ev ORDER BY seq", nil, noTenant},
-				{"", "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq", []*osmiav1.Value{stringValue("acme")}, nil},
-				{"beta", "SELECT type FROM ev WHERE emitted_at <= NOW() ORDER BY seq", nil, []string{"b1", "b2"}},
-				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq DESC", nil, reversed},
-				{"", "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq", []*osmiav1.Value{stringValue("nobody")}, nil},
-				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY ordering_key", nil, []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}},
-				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY ordering_key DESC", nil, []string{"n7", "n5", "n3", "n1", "n6", "n4", "n2"}},
-				{"acme", "SELECT type FROM ev ORDER BY SWITCH $p1 WHEN 'up' THEN seq WHEN 'down' THEN seq DESC END", []*osmiav1.Value{stringValue("down")}, []string{"a5", "a4", "a3", "a2", "a1"}},
-				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY SWITCH $p1 WHEN 'seq' THEN seq WHEN 'key' THEN ordering_key END", []*osmiav1.Value{stringValue("key")}, []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}},
+				{"acme", "SELECT type FROM tev ORDER BY _seq", nil, acme},
+				{"acme", "SELECT type FROM tev WHERE _seq > 0 AND _emitted_at <= NOW() ORDER BY _seq DESC", nil, []string{"a5", "a4", "a3", "a2", "a1"}},
+				{"acme", "SELECT type FROM tev WHERE type <> 'a3' ORDER BY ws", nil, []string{"a1", "a2", "a4", "a5"}},
+				{"", "SELECT type FROM ev ORDER BY _seq", nil, noTenant},
+				{"acme", "SELECT type FROM tev WHERE ws = $p1 ORDER BY _seq", []*osmiav1.Value{stringValue("beta")}, nil},
+				{"beta", "SELECT type FROM tev WHERE _emitted_at <= NOW() ORDER BY _seq", nil, []string{"b1", "b2"}},
+				{"", "SELECT type FROM ev ORDER BY _seq DESC", nil, reversed},
+				{"", "SELECT type FROM ev ORDER BY _ordering_key", nil, byKey},
+				{"", "SELECT type FROM ev ORDER BY _ordering_key DESC", nil, []string{"n7", "n5", "n3", "n1", "n6", "n4", "n2"}},
+				{"acme", "SELECT type FROM tev ORDER BY SWITCH $p1 WHEN 'up' THEN _seq WHEN 'down' THEN _seq DESC END", []*osmiav1.Value{stringValue("down")}, []string{"a5", "a4", "a3", "a2", "a1"}},
+				{"", "SELECT type FROM ev ORDER BY SWITCH $p1 WHEN 'seq' THEN _seq WHEN 'key' THEN _ordering_key END", []*osmiav1.Value{stringValue("key")}, byKey},
 			} {
 				walkQuery(t, cl, q.tenant, q.sql, 2, q.params...).check(t, "Query of "+q.sql, q.want)
 			}
@@ -156,31 +157,31 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 				tenant, sql string
 				want        []string
 			}{
-				{"", "SELECT type FROM ev ORDER BY seq", noTenant},
-				{"", "SELECT type FROM ev ORDER BY seq DESC", reversed},
-				{"", "SELECT type FROM ev WHERE seq >= 0 ORDER BY ordering_key", []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}},
-				{"acme", "SELECT type FROM ev WHERE emitted_at <= NOW() ORDER BY seq", acme},
-				{"acme", "SELECT type FROM ev ORDER BY type DESC", []string{"a5", "a4", "a3", "a2", "a1"}},
+				{"", "SELECT type FROM ev ORDER BY _seq", noTenant},
+				{"", "SELECT type FROM ev ORDER BY _seq DESC", reversed},
+				{"", "SELECT type FROM ev WHERE _seq >= 0 ORDER BY _ordering_key", byKey},
+				{"acme", "SELECT type FROM tev WHERE _emitted_at <= NOW() ORDER BY _seq", acme},
+				{"acme", "SELECT type FROM tev ORDER BY type DESC", []string{"a5", "a4", "a3", "a2", "a1"}},
 			} {
 				walkTx(t, cl, q.tenant, q.sql, 3).check(t, "a transaction of "+q.sql, q.want)
 			}
 
 			for _, sql := range []string{
-				"CROSS TENANT SELECT type FROM ev ORDER BY seq",
-				"EXPLAIN CROSS TENANT SELECT type FROM ev ORDER BY seq",
+				"CROSS TENANT SELECT type FROM tev ORDER BY _seq",
+				"EXPLAIN CROSS TENANT SELECT type FROM tev ORDER BY _seq",
 			} {
 				out, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 2})
 				if out.reason != "INVALID_REQUEST" {
 					t.Errorf("Query of %s with page_size = %v, want INVALID_REQUEST", sql, out)
 				}
 			}
-			explain := "EXPLAIN SELECT type FROM ev ORDER BY seq"
+			explain := "EXPLAIN SELECT type FROM ev ORDER BY _seq"
 			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: explain, PageSize: 1})
 			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{paged(streamRead("ev", "ev"), true)}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
 				t.Errorf("Query of %s with page_size = %v, want its read and no page_token", explain, out)
 			}
 
-			sql := "SELECT type FROM ev WHERE type <> $p1 ORDER BY seq"
+			sql := "SELECT type FROM tev WHERE type <> $p1 ORDER BY _seq"
 			_, first := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("x")), Tenant: tenantKey("acme"), PageSize: 2})
 			for _, bad := range []struct {
 				what string
@@ -188,7 +189,7 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 			}{
 				{"a page_token that is not one", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("x")), Tenant: tenantKey("acme"), PageSize: 2, PageToken: "not-a-token"}},
 				{"the page_token of other parameters", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("y")), Tenant: tenantKey("acme"), PageSize: 2, PageToken: first.GetNextPageToken()}},
-				{"the page_token of another query", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev WHERE type <> $p1 ORDER BY seq DESC", Params: paramsOf(stringValue("x")), Tenant: tenantKey("acme"), PageSize: 2, PageToken: first.GetNextPageToken()}},
+				{"the page_token of another query", &osmiav1.QueryRequest{Sql: "SELECT type FROM tev WHERE type <> $p1 ORDER BY _seq DESC", Params: paramsOf(stringValue("x")), Tenant: tenantKey("acme"), PageSize: 2, PageToken: first.GetNextPageToken()}},
 				{"the page_token of another tenant", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("x")), Tenant: tenantKey("beta"), PageSize: 2, PageToken: first.GetNextPageToken()}},
 			} {
 				if out, _ := queryPage(t, cl, bad.req); out.reason != "INVALID_VALUE" {
@@ -212,12 +213,12 @@ func rowString(r *osmiav1.Row) string {
 	return b.String()
 }
 
-// A page of events in the order of seq ends when the bytes of the payloads
+// A page of events in the order of _seq ends when the bytes of the columns
 // and the headers of the events that it read reach 64 MiB: before the event
 // that would take them past 64 MiB. The page then has the events that it
 // found up to there, also none, and a page_token that goes on after the
-// last event that it read. Each event here has 1 MiB of payload and
-// headers, so a page reads 64 events.
+// last event that it read. Each event here has a little less than 1 MiB of
+// columns and headers, so a page reads 64 events.
 func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -228,10 +229,10 @@ func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM big"))
+			cl.execDDL(t, sqlStep("CREATE STREAM big (type Nullable(STRING), payload Nullable(BYTES))"))
 			const headerBytes = 16 << 10
 			hdrExpr := "(" + sqlRepeatQuery('v', headerBytes-1) + ")"
-			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes) + ") AS BYTES)"
+			payExpr := "CAST((" + sqlRepeatQuery('p', 1<<20-headerBytes-64) + ") AS BYTES)"
 			for i := 1; i <= 66; i += 11 {
 				var steps []*osmiav1.SqlStep
 				for j := i; j < i+11 && j <= 66; j++ {
@@ -239,7 +240,7 @@ func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 					if j == 64 || j == 65 {
 						typ = "k" + strings.Repeat("x", j-63)
 					}
-					steps = append(steps, sqlStep("EMIT INTO big TYPE '"+typ+"' HEADERS MAP['h' => "+hdrExpr+"] PAYLOAD "+payExpr))
+					steps = append(steps, sqlStep("EMIT INTO big (type, payload) VALUES ('"+typ+"', "+payExpr+") HEADERS MAP['h' => "+hdrExpr+"]"))
 				}
 				cl.emitIn(t, "", steps...)
 			}
@@ -251,14 +252,14 @@ func TestStreamPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 				{"a transaction", func(sql, tok string) ([]string, string, string) {
 					r := cl.batchIn(t, "", pageStep(sql, 10, tok))[0]
 					return rowStrings(r.GetRows().GetRows(), 0), r.GetNextPageToken(), r.GetPrevPageToken()
-				}, "SELECT type FROM big WHERE type <> 'skip' ORDER BY seq"},
+				}, "SELECT type FROM big WHERE type <> 'skip' ORDER BY _seq"},
 				{"Query", func(sql, tok string) ([]string, string, string) {
 					out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 10, PageToken: tok})
 					if out.code != 0 {
 						t.Fatalf("Query of %s = %v", sql, out)
 					}
 					return rowStrings(res.GetRows(), 0), res.GetNextPageToken(), res.GetPrevPageToken()
-				}, "SELECT type FROM big WHERE tenant IS NULL AND type <> 'skip' ORDER BY seq"},
+				}, "SELECT type FROM big WHERE type <> 'skip' ORDER BY _seq"},
 			} {
 				rows, next, _ := q.page(q.sql, "")
 				if !slices.Equal(rows, []string{"kx"}) || next == "" {
@@ -293,14 +294,16 @@ func TestStreamPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			payload := bytesValue(make([]byte, 400<<10)...)
-			for i, order := range []string{"seq", "emitted_at"} {
+			for i, order := range []string{"_seq", "_emitted_at"} {
 				ring := "ring" + strconv.Itoa(i)
-				cl.execDDL(t, sqlStep("CREATE STREAM "+ring+" (max_size = '1 MiB', on_full = 'DROP_OLDEST')"))
-				emit := func(typ string) { cl.emitIn(t, "", sqlStep("EMIT INTO "+ring+" TYPE '"+typ+"' PAYLOAD $p1", payload)) }
+				cl.execDDL(t, sqlStep("CREATE STREAM "+ring+" "+globalEvents+" WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"))
+				emit := func(typ string) {
+					cl.emitIn(t, "", sqlStep("EMIT INTO "+ring+" (type, payload) VALUES ('"+typ+"', $p1)", payload))
+				}
 				emit("e1")
 				emit("e2")
 				sql := "SELECT type FROM " + ring + " ORDER BY " + order
-				// A page_token of ORDER BY emitted_at holds a time of the
+				// A page_token of ORDER BY _emitted_at holds a time of the
 				// commit, which differs from run to run, so the pages are not
 				// recorded.
 				page := func(tok string) *osmiav1.StepResult {
@@ -334,11 +337,11 @@ func TestStreamPaginationConflictsOnlyInItsPage(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
 		for range 5 {
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"))
 		}
-		sql := "SELECT type FROM ev ORDER BY seq"
+		sql := "SELECT type FROM ev ORDER BY _seq"
 		conflict := map[string]string{"objectType": "STREAM", "objectName": "public.ev", "keyType": "EVENT_SEQ", "rangeColumns": "", "path": "ev"}
 		for i, tc := range []struct {
 			name  string
@@ -347,11 +350,11 @@ func TestStreamPaginationConflictsOnlyInItsPage(t *testing.T) {
 			// want is the metadata of the conflict, or nil for a commit.
 			want map[string]string
 		}{
-			{"an EMIT after the first page", 1, "EMIT INTO ev TYPE 'e' PAYLOAD X''", nil},
+			{"an EMIT after the first page", 1, "EMIT INTO ev (type, payload) VALUES ('e', X'')", nil},
 			{"a TRUNCATE STREAM", 1, "TRUNCATE STREAM ev", conflict},
-			{"an EMIT after the last page", 3, "EMIT INTO ev TYPE 'e' PAYLOAD X''", conflict},
+			{"an EMIT after the last page", 3, "EMIT INTO ev (type, payload) VALUES ('e', X'')", conflict},
 		} {
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"), sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"))
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			tok := ""
 			for range tc.pages {
@@ -382,12 +385,12 @@ func TestStreamPaginationConflictsOnlyInItsPage(t *testing.T) {
 func TestStreamPaginationWithTheSQLCommand(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
-	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev").wantExit(t, 0)
-	sqlCLI(t, s, "", "-c", "EMIT INTO ev TYPE 'n1' PAYLOAD X''; EMIT INTO ev TYPE 'n2' PAYLOAD X''; EMIT INTO ev TYPE 'n3' PAYLOAD X''").wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EMIT INTO ev TYPE 'a1' PAYLOAD X''").wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev "+globalEvents+"; CREATE STREAM tev "+tenantEvents).wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", "EMIT INTO ev (type, payload) VALUES ('n1', X''); EMIT INTO ev (type, payload) VALUES ('n2', X''); EMIT INTO ev (type, payload) VALUES ('n3', X'')").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EMIT INTO tev (type, payload) VALUES ('a1', X'')").wantExit(t, 0)
 	for _, args := range [][]string{
-		{"-c", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq"},
-		{"-c", "BEGIN; SELECT type FROM ev ORDER BY seq; COMMIT;"},
+		{"-c", "SELECT type FROM ev ORDER BY _seq"},
+		{"-c", "BEGIN; SELECT type FROM ev ORDER BY _seq; COMMIT;"},
 	} {
 		r := sqlCLI(t, s, "", append([]string{"--page-size", "2", "--format", "json"}, args...)...)
 		r.wantExit(t, 0)
@@ -401,6 +404,6 @@ func TestStreamPaginationWithTheSQLCommand(t *testing.T) {
 			t.Errorf("osmia sql %v gave %v, want %v", args, types, want)
 		}
 	}
-	r := sqlCLI(t, s, "", "--page-size", "2", "-c", "CROSS TENANT SELECT type FROM ev ORDER BY seq")
+	r := sqlCLI(t, s, "", "--page-size", "2", "-c", "CROSS TENANT SELECT type FROM tev ORDER BY _seq")
 	r.wantExit(t, 1)
 }

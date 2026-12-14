@@ -14,8 +14,8 @@ func TestConsumerStatements(t *testing.T) {
 		{"CREATE CONSUMER w ON s WITH (ack_wait = '30 seconds')", "(create-consumer w (on s) (with (settings ack_wait = '30 seconds')))"},
 		{"CREATE CONSUMER w ON s START AT EARLIEST WITH (ack_wait = '30 seconds')", "(create-consumer w (on s) (start-at earliest) (with (settings ack_wait = '30 seconds')))"},
 		{
-			"create consumer if not exists app.email_worker on billing.async_jobs (filter = 'email.send.*', max_deliver = 5, dead_letter_max_size = NULL);",
-			"(create-consumer if-not-exists app.email_worker (on billing.async_jobs) (settings filter = 'email.send.*', max_deliver = 5, dead_letter_max_size = NULL))",
+			"create consumer if not exists app.email_worker on billing.async_jobs with (max_deliver = 5, dead_letter_max_size = NULL);",
+			"(create-consumer if-not-exists app.email_worker (on billing.async_jobs) (with (settings max_deliver = 5, dead_letter_max_size = NULL)))",
 		},
 		{"CREATE CONSUMER if ON consumer", "(create-consumer if (on consumer))"},
 		{"ALTER CONSUMER w SET (ack_wait = '1 minute')", "(alter-consumer w (settings ack_wait = '1 minute'))"},
@@ -47,7 +47,8 @@ func TestConsumerStatementErrors(t *testing.T) {
 		{"CREATE CONSUMER w", "", "expected ON, found the end of the statement"},
 		{"CREATE CONSUMER w s", "s", "expected ON, found a name"},
 		{"CREATE CONSUMER w ON", "", "expected the name of a stream, found the end of the statement"},
-		{"CREATE CONSUMER w ON s ()", ")", "expected the name of a setting, found ')'"},
+		{"CREATE CONSUMER w ON s ()", "(", "expected the end of the statement, found '('"},
+		{"CREATE CONSUMER w ON s (filter = 'a.#')", "(", "expected the end of the statement, found '('"},
 		{"CREATE CONSUMER w ON s WITH ()", ")", "expected the name of a setting, found ')'"},
 		{"CREATE CONSUMER w ON s SET (a = 1)", "SET", "expected the end of the statement, found a name"},
 		{"CREATE CONSUMER w ON s START AT LATEST (ack_wait = '30 seconds')", "(", "expected the end of the statement, found '('"},
@@ -71,7 +72,7 @@ func TestConsumerStatementErrors(t *testing.T) {
 // TestConsumerPositions checks the offsets of the nodes of the Consumer
 // statements, which an error of a later stage reports in sqlOffset.
 func TestConsumerPositions(t *testing.T) {
-	const create = "CREATE CONSUMER app.w ON s (filter = 'a.#')"
+	const create = "CREATE CONSUMER app.w ON s WITH (ack_wait = '1 minute')"
 	const alter = "ALTER CONSUMER w SET (max_deliver = 5)"
 	const drop = "DROP CONSUMER IF EXISTS w"
 	parse := func(sql string) Statement {
@@ -91,9 +92,9 @@ func TestConsumerPositions(t *testing.T) {
 	}{
 		{create, c, "CREATE"},
 		{create, c.Name, "app.w"},
-		{create, c.Stream, "s ("},
-		{create, c.Settings[0].Name, "filter"},
-		{create, c.Settings[0].Value, "'a.#'"},
+		{create, c.Stream, "s WITH"},
+		{create, c.Settings[0].Name, "ack_wait"},
+		{create, c.Settings[0].Value, "'1 minute'"},
 		{alter, a, "ALTER"},
 		{alter, a.Name, "w SET"},
 		{alter, a.Settings[0].Value, "5"},

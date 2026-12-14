@@ -23,19 +23,14 @@ func TestStreamStatements(t *testing.T) {
 		{"DROP QUEUE IF EXISTS app.q CASCADE", "(drop-queue if-exists app.q cascade)"},
 		{"TRUNCATE QUEUE app.q", "(truncate-queue app.q)"},
 		{
-			"create stream if not exists app.domain_events (retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = -1);",
-			"(create-stream if-not-exists app.domain_events (settings retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = (neg 1)))",
+			"create stream if not exists app.domain_events with (max_age = '7 days', max_size = NULL, n = 5, m = -1);",
+			"(create-stream if-not-exists app.domain_events (with (settings max_age = '7 days', max_size = NULL, n = 5, m = (neg 1))))",
 		},
 		{"CREATE STREAM if", "(create-stream if)"},
-		{"CREATE STREAM s (a = $p1, b = f(1))", "(create-stream s (settings a = $p1, b = (call f 1)))"},
 		{"CREATE STREAM s (w workspace_id, n INT64) TENANT KEY (w) WITH (max_age = '1 day')", "(create-stream s (column w (named workspace_id)) (column n INT64) (tenant-key w) (with (settings max_age = '1 day')))"},
 		{
-			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) WITH (retention = 'LIMITS', max_age = '7 days')",
-			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings retention = 'LIMITS', max_age = '7 days')))",
-		},
-		{
-			"CREATE STREAM billing.daily_report_ticks WITH (retention = 'WORKQUEUE')",
-			"(create-stream billing.daily_report_ticks (with (settings retention = 'WORKQUEUE')))",
+			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) WITH (max_age = '7 days')",
+			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings max_age = '7 days')))",
 		},
 
 		// ALTER STREAM.
@@ -56,37 +51,36 @@ func TestStreamStatements(t *testing.T) {
 		{"truncate stream app.e;", "(truncate-stream app.e)"},
 
 		// EMIT.
-		{"EMIT INTO s TYPE 'a' PAYLOAD $p1", "(emit s (type 'a') (payload $p1))"},
-		{"EMIT INTO s TYPE 'a'", "(emit s (type 'a'))"},
-		{"EMIT INTO s TYPE 'a' HEADERS $p1 VISIBLE AFTER $p2 NAMED $p3 RETURNING receipt", "(emit s (type 'a') (headers $p1) (visible-after $p2 (named $p3)) (returning [receipt]))"},
+		{"EMIT INTO s (p) VALUES ($p1)", "(emit s (columns p) (values $p1))"},
+		{"EMIT INTO s", "(emit s)"},
+		{"EMIT INTO s HEADERS $p1 VISIBLE AFTER $p2 NAMED $p3 RETURNING _receipt", "(emit s (headers $p1) (visible-after $p2 (named $p3)) (returning [_receipt]))"},
 		{
-			"emit into app.s type $p1 ordering key 'order:7' headers MAP['traceparent' => $p2, 'source' => 'billing'] payload CAST($p3 AS BYTES) returning event_id, seq AS n",
-			"(emit app.s (type $p1) (ordering-key 'order:7') (headers (map (=> 'traceparent' $p2) (=> 'source' 'billing'))) (payload (cast $p3 BYTES)) (returning [event_id, seq as n]))",
+			"emit into app.s (a, b) values ($p1, CAST($p3 AS BYTES)) ordering key 'order:7' headers MAP['traceparent' => $p2, 'source' => 'billing'] returning _event_id, _seq AS n",
+			"(emit app.s (columns a b) (values $p1 (cast $p3 BYTES)) (ordering-key 'order:7') (headers (map (=> 'traceparent' $p2) (=> 'source' 'billing'))) (returning [_event_id, _seq as n]))",
 		},
-		{"EMIT INTO s TYPE 'a' HEADERS $p1 PAYLOAD $p2", "(emit s (type 'a') (headers $p1) (payload $p2))"},
-		{"EMIT INTO s TYPE 'a' HEADERS h || MAP[] PAYLOAD p FROM t", "(emit s (type 'a') (headers (|| h (map))) (payload p) (from t))"},
+		{"EMIT INTO s (a) VALUES (p) HEADERS h || MAP[] FROM t", "(emit s (columns a) (values p) (headers (|| h (map))) (from t))"},
 		{
-			"EMIT INTO t TYPE 'x' PAYLOAD p VISIBLE AT NOW() + INTERVAL '1 hour'",
-			"(emit t (type 'x') (payload p) (visible-at (+ (call NOW) (INTERVAL '1 hour'))))",
-		},
-		{
-			"EMIT INTO t TYPE 'x' PAYLOAD $p1 VISIBLE AFTER INTERVAL '30 minutes' NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING receipt",
-			"(emit t (type 'x') (payload $p1) (visible-after (INTERVAL '30 minutes') (named 'order:123:expire') on-conflict-ignore) (returning [receipt]))",
+			"EMIT INTO t VISIBLE AT NOW() + INTERVAL '1 hour'",
+			"(emit t (visible-at (+ (call NOW) (INTERVAL '1 hour'))))",
 		},
 		{
-			"EMIT INTO t TYPE 'x' PAYLOAD $p1 VISIBLE AT $p2 NAMED $p3 ON CONFLICT REJECT",
-			"(emit t (type 'x') (payload $p1) (visible-at $p2 (named $p3) on-conflict-reject))",
-		},
-		{"EMIT INTO t TYPE 'x' PAYLOAD $p1 VISIBLE AFTER $p2 NAMED $p3", "(emit t (type 'x') (payload $p1) (visible-after $p2 (named $p3)))"},
-		{
-			"EMIT INTO e TYPE 'invoice.overdue' PAYLOAD CAST(json_object('id', id) AS BYTES) FROM invoices WHERE due < NOW() AND status = 'UNPAID' ORDER BY due DESC, id RETURNING *",
-			"(emit e (type 'invoice.overdue') (payload (cast (call json_object 'id' id) BYTES)) (from invoices) (where (and (< due (call NOW)) (= status 'UNPAID'))) (order-by due desc, id) (returning [*]))",
+			"EMIT INTO t (p) VALUES ($p1) VISIBLE AFTER INTERVAL '30 minutes' NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING _receipt",
+			"(emit t (columns p) (values $p1) (visible-after (INTERVAL '30 minutes') (named 'order:123:expire') on-conflict-ignore) (returning [_receipt]))",
 		},
 		{
-			"EMIT INTO e TYPE 'x' PAYLOAD p VISIBLE AFTER d FROM t AS r, unnest(r.items) AS i ORDER BY i",
-			"(emit e (type 'x') (payload p) (visible-after d) (from (t as r) (func unnest r.items as i)) (order-by i))",
+			"EMIT INTO t (p) VALUES ($p1) VISIBLE AT $p2 NAMED $p3 ON CONFLICT REJECT",
+			"(emit t (columns p) (values $p1) (visible-at $p2 (named $p3) on-conflict-reject))",
 		},
-		{"EXPLAIN EMIT INTO s TYPE 'a' PAYLOAD $p1", "(explain (emit s (type 'a') (payload $p1)))"},
+		{
+			"EMIT INTO e (id) VALUES (id) FROM invoices WHERE due < NOW() AND status = 'UNPAID' ORDER BY due DESC, id RETURNING *",
+			"(emit e (columns id) (values id) (from invoices) (where (and (< due (call NOW)) (= status 'UNPAID'))) (order-by due desc, id) (returning [*]))",
+		},
+		{
+			"EMIT INTO e (p) VALUES (p) VISIBLE AFTER d FROM t AS r, unnest(r.items) AS i ORDER BY i",
+			"(emit e (columns p) (values p) (visible-after d) (from (t as r) (func unnest r.items as i)) (order-by i))",
+		},
+		{"EXPLAIN EMIT INTO s (p) VALUES ($p1)", "(explain (emit s (columns p) (values $p1)))"},
+		{"EMIT INTO s (a) VALUES (1), (2) FROM t", "(emit s (columns a) (values 1) (values 2) (from t))"},
 		{
 			"EMIT INTO billing.invoice_paid (invoice_id, amount) VALUES ($p1, $p2), (1, 2) ORDERING KEY 'k' HEADERS MAP['h' => 'v'] RETURNING _event_id, invoice_id",
 			"(emit billing.invoice_paid (columns invoice_id amount) (values $p1 $p2) (values 1 2) (ordering-key 'k') (headers (map (=> 'h' 'v'))) (returning [_event_id, invoice_id]))",
@@ -128,10 +122,10 @@ func TestStreamStatements(t *testing.T) {
 		// The words of the Stream statements are not reserved: each is a
 		// name where the grammar does not expect it.
 		{
-			"EMIT INTO stream TYPE type ORDERING KEY key HEADERS headers PAYLOAD payload VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
-			"(emit stream (type type) (ordering-key key) (headers headers) (payload payload) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
+			"EMIT INTO stream (type) VALUES (type) ORDERING KEY key HEADERS headers VISIBLE AT visible NAMED named ON CONFLICT IGNORE FROM ordering WHERE at = after RETURNING conflict, ignore, reject, no, set",
+			"(emit stream (columns type) (values type) (ordering-key key) (headers headers) (visible-at visible (named named) on-conflict-ignore) (from ordering) (where (= at after)) (returning [conflict, ignore, reject, no, set]))",
 		},
-		{"CREATE STREAM stream (set = 1, no = NULL)", "(create-stream stream (settings set = 1, no = NULL))"},
+		{"CREATE STREAM stream WITH (set = 1, no = NULL)", "(create-stream stream (with (settings set = 1, no = NULL)))"},
 		{"ALTER STREAM set SET (stream = 1)", "(alter-stream set (settings stream = 1))"},
 		{"TRUNCATE STREAM stream", "(truncate-stream stream)"},
 		{"TRUNCATE TABLE stream", "(truncate-table stream)"},
@@ -165,8 +159,8 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"CREATE STREAM", "", "expected the name of a stream, found the end of the statement"},
 		{"CREATE STREAM s ()", ")", "expected the name of a column or a constraint, found ')'"},
 		{"CREATE STREAM s (a 1)", "1", "expected a type, found an integer literal"},
-		{"CREATE STREAM s (a = 1,)", ")", "expected the name of a setting, found ')'"},
-		{"CREATE STREAM s (a = )", ")", "expected an expression, found ')'"},
+		{"CREATE STREAM s (a = 1)", "=", "expected a type, found '='"},
+		{"CREATE STREAM s (retention = 'WORKQUEUE')", "=", "expected a type, found '='"},
 		{"CREATE STREAM s ('max_age' = NULL)", "'max_age'", "expected the name of a column or a constraint, found a string literal"},
 		{"CREATE QUEUE", "", "expected the name of a queue, found the end of the statement"},
 		{"CREATE QUEUE q ()", ")", "expected the name of a column or a constraint, found ')'"},
@@ -195,33 +189,33 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"TRUNCATE STREAM s FOR TENANT 'a'", "FOR", "expected the end of the statement, found a reserved word"},
 		{"TRUNCATE STREAM s FOR NO TENANT", "FOR", "expected the end of the statement, found a reserved word"},
 		{"EMIT", "", "expected INTO, found the end of the statement"},
-		{"EMIT orders TYPE 'a' PAYLOAD p", "orders", "expected INTO, found a name"},
-		{"EMIT INTO TYPE 'a' PAYLOAD p", "'a'", "expected the end of the statement, found a string literal"},
+		{"EMIT orders (p) VALUES (1)", "orders", "expected INTO, found a name"},
+		{"EMIT INTO (p) VALUES (1)", "(", "expected the name of a stream or a queue, found '('"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p", "TYPE", "expected the end of the statement, found a name"},
 		{"EMIT INTO s PAYLOAD p", "PAYLOAD", "expected the end of the statement, found a name"},
 		{"EMIT INTO s VALUES (1)", "VALUES", "expected the list of the columns that the EMIT writes, found a name; an EMIT with VALUES names its columns after the name of the stream"},
-		{"EMIT INTO s (a) VALUES (1), (2) FROM t", "FROM", "an EMIT with FROM takes at most one VALUES row"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD", "", "expected an expression, found the end of the statement"},
-		{"EMIT INTO s TYPE 'a' ORDERING k PAYLOAD p", "k", "expected KEY, found a name"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p TENANT t", "TENANT", "expected the end of the statement, found a name"},
-		{"EMIT INTO s TYPE 'a' TENANT 't' PAYLOAD p", "TENANT", "expected the end of the statement, found a name"},
-		{"EMIT INTO s TYPE 'a' HEADERS PAYLOAD p", "p", "expected the end of the statement, found a name"},
-		{"EMIT INTO s TYPE 'a' HEADERS MAP['h' => 'x'] 'y' PAYLOAD p", "'y'", "expected the end of the statement, found a string literal"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE", "", "expected AT or AFTER, found the end of the statement"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE IN 5", "IN 5", "expected AT or AFTER, found a reserved word"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p NAMED 'n'", "NAMED", "expected the end of the statement, found a name"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t ON CONFLICT IGNORE", "ON", "expected the end of the statement, found a reserved word"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t NAMED n ON IGNORE", "IGNORE", "expected CONFLICT, found a name"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t NAMED n ON CONFLICT DO NOTHING", "DO", "expected IGNORE or REJECT, found a reserved word"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p VISIBLE AT t VISIBLE AFTER d", "VISIBLE AFTER", "expected the end of the statement, found a name"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p WHERE x", "WHERE", "expected the end of the statement, found a reserved word"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p ORDER BY x", "ORDER", "expected the end of the statement, found a reserved word"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t ORDER BY x WHERE y", "WHERE", "expected the end of the statement, found a reserved word"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, u", ",", "expected the end of the statement, found ','"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, unnest((SELECT 1))", "unnest", "unnest after a comma in FROM takes no subquery"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p RETURNING", "", "expected an expression, found the end of the statement"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p ON ROW SKIP", "SKIP", "expected ERROR, found a name"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p ON ROW ERROR", "", "expected SKIP, found the end of the statement"},
-		{"EMIT INTO s TYPE 'a' PAYLOAD p IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s (a) VALUES", "", "expected '(', found the end of the statement"},
+		{"EMIT INTO s (a)", "", "expected VALUES, found the end of the statement"},
+		{"EMIT INTO s ORDERING k", "k", "expected KEY, found a name"},
+		{"EMIT INTO s TENANT t", "TENANT", "expected the end of the statement, found a name"},
+		{"EMIT INTO s HEADERS", "", "expected an expression, found the end of the statement"},
+		{"EMIT INTO s HEADERS MAP['h' => 'x'] 'y'", "'y'", "expected the end of the statement, found a string literal"},
+		{"EMIT INTO s VISIBLE", "", "expected AT or AFTER, found the end of the statement"},
+		{"EMIT INTO s VISIBLE IN 5", "IN 5", "expected AT or AFTER, found a reserved word"},
+		{"EMIT INTO s NAMED 'n'", "NAMED", "expected the end of the statement, found a name"},
+		{"EMIT INTO s VISIBLE AT t ON CONFLICT IGNORE", "ON", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s VISIBLE AT t NAMED n ON IGNORE", "IGNORE", "expected CONFLICT, found a name"},
+		{"EMIT INTO s VISIBLE AT t NAMED n ON CONFLICT DO NOTHING", "DO", "expected IGNORE or REJECT, found a reserved word"},
+		{"EMIT INTO s VISIBLE AT t VISIBLE AFTER d", "VISIBLE AFTER", "expected the end of the statement, found a name"},
+		{"EMIT INTO s WHERE x", "WHERE", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s ORDER BY x", "ORDER", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s FROM t ORDER BY x WHERE y", "WHERE", "expected the end of the statement, found a reserved word"},
+		{"EMIT INTO s FROM t, u", ",", "expected the end of the statement, found ','"},
+		{"EMIT INTO s FROM t, unnest((SELECT 1))", "unnest", "unnest after a comma in FROM takes no subquery"},
+		{"EMIT INTO s RETURNING", "", "expected an expression, found the end of the statement"},
+		{"EMIT INTO s ON ROW SKIP", "SKIP", "expected ERROR, found a name"},
+		{"EMIT INTO s ON ROW ERROR", "", "expected SKIP, found the end of the statement"},
+		{"EMIT INTO s IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
 		{"CANCEL", "", "expected ON, found the end of the statement"},
 		{"CANCEL $p1", "$p1", "expected ON, found a parameter"},
 		{"CANCEL FROM s NAMED 'n'", "FROM", "expected ON, found a reserved word"},
@@ -243,13 +237,13 @@ func TestStreamStatementErrors(t *testing.T) {
 // TestStreamPositions checks the offsets of the nodes of the Stream
 // statements, which an error of a later stage reports in sqlOffset.
 func TestStreamPositions(t *testing.T) {
-	const emit = "EMIT INTO app.s TYPE $p1 ORDERING KEY k HEADERS MAP['h' => $p2] PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
+	const emit = "EMIT INTO app.s (c) VALUES ($p1) ORDERING KEY k HEADERS MAP['h' => $p2] VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
 	parsed, err := Parse(emit)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e := parsed.Statement.(*Emit)
-	const create = "CREATE STREAM s (max_age = '7 days', max_size = NULL)"
+	const create = "CREATE STREAM s WITH (max_age = '7 days', max_size = NULL)"
 	parsed, err = Parse(create)
 	if err != nil {
 		t.Fatal(err)
@@ -286,10 +280,10 @@ func TestStreamPositions(t *testing.T) {
 	}{
 		{emit, e, "EMIT"},
 		{emit, e.Stream, "app.s"},
-		{emit, e.Type, "$p1"},
+		{emit, e.Columns[0], "c)"},
+		{emit, e.Values[0][0], "$p1"},
 		{emit, e.OrderingKey, "k "},
 		{emit, e.Headers, "MAP["},
-		{emit, e.Payload, "p VISIBLE"},
 		{emit, e.Visibility.Time, "d NAMED"},
 		{emit, e.Visibility.Named, "n FROM"},
 		{emit, e.From.First, "r WHERE"},
@@ -297,7 +291,7 @@ func TestStreamPositions(t *testing.T) {
 		{emit, e.OrderBy[0].Expr, "o RETURNING"},
 		{emit, e.Returning[0].Expr, "x"},
 		{create, c, "CREATE"},
-		{create, c.Name, "s ("},
+		{create, c.Name, "s WITH"},
 		{create, c.Settings[0].Name, "max_age"},
 		{create, c.Settings[0].Value, "'7 days'"},
 		{create, c.Settings[1].Name, "max_size"},

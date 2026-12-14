@@ -27,13 +27,13 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
 	l := e.start(t, c)
-	batch(t, l, step("CREATE STREAM s"), step("CREATE STREAM other"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE STREAM other (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
 	// next is the sequence number of the next event of s.
 	next := uint64(1)
 	emit := func(stream, visibility string) func() {
 		return func() {
 			t.Helper()
-			batch(t, l, step("EMIT INTO "+stream+" TYPE 'e' PAYLOAD X'00' "+visibility))
+			batch(t, l, step("EMIT INTO "+stream+" (type, payload) VALUES ('e', X'00') "+visibility))
 			if stream == "s" {
 				next++
 			}
@@ -44,7 +44,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 	emit("s", later)()
 	cancelOne := func() {
 		t.Helper()
-		v := receiptIn(t, l, "EMIT INTO s TYPE 'c' PAYLOAD X'' "+later+" RETURNING receipt")
+		v := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('c', X'') "+later+" RETURNING _receipt")
 		next++
 		batch(t, l, step("CANCEL ON s RECEIPT $p1", v))
 	}
@@ -61,20 +61,24 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 		// transaction, or nil for a commit.
 		want map[string]string
 	}{
-		{"below the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < $p1", types.Uint64Value(next)) }, emit("s", later), nil},
+		{"below the new event", nil, func() Step {
+			return step("SELECT * FROM scheduled_events(s) WHERE _seq < $p1", types.Uint64Value(next))
+		}, emit("s", later), nil},
 		{"at the new event", nil, func() Step {
-			return step("SELECT * FROM scheduled_events(s) WHERE seq >= $p1", types.Uint64Value(next))
-		}, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "seq", "path": "scheduled_events"}},
-		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
+			return step("SELECT * FROM scheduled_events(s) WHERE _seq >= $p1", types.Uint64Value(next))
+		}, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "_seq", "path": "s"}},
+		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
 		{"an event that is visible at its commit", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", ""), nil},
 		{"an event of another stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("other", later), nil},
-		{"a cancel before the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < $p1", types.Uint64Value(next)) }, cancelOne, nil},
-		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
+		{"a cancel before the read", nil, func() Step {
+			return step("SELECT * FROM scheduled_events(s) WHERE _seq < $p1", types.Uint64Value(next))
+		}, cancelOne, nil},
+		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
 		{"the move to the visible events", emit("s", "VISIBLE AFTER INTERVAL '1 minute'"), func() Step { return step("SELECT * FROM scheduled_events(s)") }, func() {
 			c.now = c.now.Add(2 * time.Minute)
 			emit("s", "")()
-		}, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
-		{"a dropped stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < 0") }, func() { batch(t, l, step("DROP STREAM s")) }, map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
+		}, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "s"}},
+		{"a dropped stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE _seq < 0") }, func() { batch(t, l, step("DROP STREAM s")) }, map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.before != nil {
@@ -127,11 +131,11 @@ func pageOf(t *testing.T, l *Processor, sql string, size uint32, tok string) (*q
 func TestAPageOfTheScheduledEventsIsBoundedByItsScanAndItsMemory(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"))
-	payload := types.BytesValue(strings.Repeat("p", 1<<20))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
+	payload := types.BytesValue(strings.Repeat("p", 1<<20-64))
 	const events = 66
 	for range events {
-		batch(t, l, step("EMIT INTO s TYPE 'e' PAYLOAD $p1 VISIBLE AT $p2", payload, types.TimestampValue(timestampOf(t, t0.Add(time.Hour)))))
+		batch(t, l, step("EMIT INTO s (type, payload) VALUES ('e', $p1) VISIBLE AT $p2", payload, types.TimestampValue(timestampOf(t, t0.Add(time.Hour)))))
 	}
 	seqs := func(rows *queryRows) []uint64 {
 		var out []uint64
@@ -149,7 +153,7 @@ func TestAPageOfTheScheduledEventsIsBoundedByItsScanAndItsMemory(t *testing.T) {
 	}
 
 	t.Run("the scan", func(t *testing.T) {
-		const sql = "SELECT seq, payload FROM scheduled_events(s) WHERE tenant IS NULL ORDER BY visible_at"
+		const sql = "SELECT _seq, payload FROM scheduled_events(s) ORDER BY _visible_at"
 		first, toks, err := pageOf(t, l, sql, 100, "")
 		if err != nil || len(first.Rows) != 64 || seqs(first)[63] != 64 || toks.Next == "" {
 			t.Fatalf("the first page has the events %v, %+v, %v, want 1 to 64 and a next_page_token", seqs(first), toks, err)
@@ -167,7 +171,7 @@ func TestAPageOfTheScheduledEventsIsBoundedByItsScanAndItsMemory(t *testing.T) {
 	})
 
 	t.Run("another order", func(t *testing.T) {
-		const sql = "SELECT seq FROM scheduled_events(s) WHERE tenant IS NULL ORDER BY seq"
+		const sql = "SELECT _seq FROM scheduled_events(s) ORDER BY _seq"
 		page, toks, err := pageOf(t, l, sql, 62, "")
 		if err != nil || len(page.Rows) != 62 || toks.Next == "" {
 			t.Errorf("the page of 62 events = %d rows, %+v, %v, want 62 rows and a next_page_token", len(page.Rows), toks, err)

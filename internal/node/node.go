@@ -135,9 +135,8 @@
 //
 // The Adjudicator of each Data Shard decides the deliveries and the
 // settlements of its events. The node gives it the Consumers of the catalog
-// of the shard: their settings, and a tree of their filters on the words
-// before their first wildcard, which checks each filter on the path of a
-// TYPE with catalog.MatchTopic. A worker attaches to a Consumer with
+// of the shard: their settings, and the Consumers of each Stream, each of
+// which takes every event of its Stream. A worker attaches to a Consumer with
 // Subscribe and asks for events with credits, and the node asks the shards
 // that can have events to deliver for deliveries, in turn, and gives the
 // events to the workers with credits. The pass of the transitions runs the

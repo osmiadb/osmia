@@ -143,7 +143,7 @@ func incompressibleEmits(seed uint64, stream string, count int) []*osmiav1.SqlSt
 			payload[j+7] = byte(v >> 56)
 		}
 		emits[i] = &osmiav1.SqlStep{
-			Sql:    "EMIT INTO " + stream + " TYPE 'ev' PAYLOAD $payload",
+			Sql:    "EMIT INTO " + stream + " (kind, payload) VALUES ('ev', $payload)",
 			Params: map[string]*osmiav1.Value{"payload": {Kind: &osmiav1.Value_BytesValue{BytesValue: payload}}},
 		}
 	}
@@ -163,7 +163,7 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 			}
 		}()
 
-		mustCatalogTx(t, env.client, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
+		mustCatalogTx(t, env.client, "CREATE STREAM s (kind STRING, payload BYTES)", "CREATE CONSUMER c ON s")
 		// Emit 4 events of 64 KiB incompressible bytes (256 KiB >> 64 KiB HTTP/2 window).
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Steps: incompressibleEmits(1, "s", 4)})
 
@@ -239,13 +239,13 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 			}
 		}()
 
-		mustCatalogTx(t, env.client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))", "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
+		mustCatalogTx(t, env.client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))", "CREATE STREAM s (kind STRING, payload BYTES)", "CREATE CONSUMER c ON s")
 		// Seed an expired idempotency key, a scheduled event (for the transitions),
 		// and 4 x 64 KiB incompressible events (to saturate the 64 KiB Consume HTTP/2 window).
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
 			IdempotencyKey: "k-expire",
 			IdempotencyTtl: durationpb.New(time.Second),
-			Steps:          append([]*osmiav1.SqlStep{{Sql: "EMIT INTO s TYPE 'sched' PAYLOAD X'01' VISIBLE AFTER INTERVAL '2 seconds'"}}, incompressibleEmits(2, "s", 4)...),
+			Steps:          append([]*osmiav1.SqlStep{{Sql: "EMIT INTO s (kind, payload) VALUES ('sched', X'01') VISIBLE AFTER INTERVAL '2 seconds'"}}, incompressibleEmits(2, "s", 4)...),
 		})
 
 		// 1. In-flight completing interactive tx (commits row 100 at T=+3s).
@@ -492,7 +492,7 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 			}
 		}()
 
-		mustCatalogTx(t, env.client, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
+		mustCatalogTx(t, env.client, "CREATE STREAM s (kind STRING, payload BYTES)", "CREATE CONSUMER c ON s")
 
 		// (a) Pre-SubscribeInit Consume stream: headers flushed, no message sent.
 		preInit, err := env.client.Consume(t.Context())

@@ -51,28 +51,6 @@ func (c *client) failsIn(t *testing.T, tenant string, want failure, steps ...*os
 	checkFailure(t, "ExecuteTx of "+steps[len(steps)-1].GetSql()+" with the tenant "+strconv.Quote(tenant), got, want)
 }
 
-// checkEveryEvent runs the query sql of the events of a Stream, of a DLQ,
-// or of the scheduled events, with the parameters params, with Query
-// without a tenant, which reads the events with no tenant, and with CROSS
-// TENANT, which reads the events of every tenant. It fails the test when
-// the rows of the first and then the rows of the second are not want, in
-// their order when ordered is true. An ordered sql sorts the events with no
-// tenant first.
-func (c *client) checkEveryEvent(t *testing.T, sql string, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool, params ...*osmiav1.Value) {
-	t.Helper()
-	var rows []*osmiav1.Row
-	var cols []*osmiav1.Column
-	for _, q := range []string{sql, "CROSS TENANT " + sql} {
-		got, res := c.query(t, &osmiav1.QueryRequest{Sql: q, Params: paramsOf(params...)})
-		if got.code != 0 {
-			t.Fatalf("Query of %s = %v, want the rows", q, got)
-		}
-		cols = res.GetColumns()
-		rows = append(rows, res.GetRows()...)
-	}
-	checkRowSet(t, "Query of "+sql+" without a tenant and with CROSS TENANT", cols, rows, columns, want, ordered)
-}
-
 // batchFailsIn runs the statements steps in one batch with the tenant
 // tenant, and fails the test when the request does not fail with want
 // before its statements, with no index of a statement.
@@ -681,9 +659,9 @@ const (
 
 // A tenant is a tenant type and a tenant ID, so one tenant ID of two tenant
 // types is two tenants. Each reads and writes its own rows, with their
-// AUTO_INCREMENT numbers and their indexes, and its own events of a Stream
-// that both emit into, and the views of the tenants show each with its
-// type. An idempotency key of one is no key of the other. TRUNCATE STREAM
+// AUTO_INCREMENT numbers and their indexes, and its own events of the
+// Stream with TENANT KEY of its tenant type, and the views of the tenants
+// show each with its type. An idempotency key of one is no key of the other. TRUNCATE STREAM
 // and PURGE TENANT of one leave the rows, the events, the AUTO_INCREMENT
 // counter, and the idempotency keys of the other, also after the server
 // starts again.
@@ -699,13 +677,14 @@ func TestTwoTenantTypesWithOneTenantIDAreTwoTenants(t *testing.T) {
 			cl.execDDL(t, sqlStep(createWorkspaceID), sqlStep(createCustomerID),
 				sqlStep("CREATE TABLE docs (ws workspace_id, id INT64 AUTO_INCREMENT, tag STRING, PRIMARY KEY (id), INDEX (tag)) TENANT KEY (ws)"),
 				sqlStep("CREATE TABLE orders (cust customer_id, id INT64 AUTO_INCREMENT, tag STRING, PRIMARY KEY (id), INDEX (tag)) TENANT KEY (cust)"),
-				sqlStep("CREATE STREAM ev"),
+				sqlStep("CREATE STREAM evw (ws workspace_id, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (ws)"),
+				sqlStep("CREATE STREAM evc (cust customer_id, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (cust)"),
 			)
 			ws, cu := ofType("workspace_id", "42"), ofType("customer_id", "42")
 			cl.batchIn(t, ws, sqlStep("INSERT INTO docs (tag) VALUES ('x'), ('y')"))
 			cl.batchIn(t, cu, sqlStep("INSERT INTO orders (tag) VALUES ('y')"))
-			cl.emitIn(t, ws, sqlStep("EMIT INTO ev TYPE 'w1' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'w2' PAYLOAD X''"))
-			cl.emitIn(t, cu, sqlStep("EMIT INTO ev TYPE 'c1' PAYLOAD X''"))
+			cl.emitIn(t, ws, sqlStep("EMIT INTO evw (type, payload) VALUES ('w1', X'')"), sqlStep("EMIT INTO evw (type, payload) VALUES ('w2', X'')"))
+			cl.emitIn(t, cu, sqlStep("EMIT INTO evc (type, payload) VALUES ('c1', X'')"))
 
 			idTag := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "tag", Type: "STRING"}}
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
@@ -714,8 +693,8 @@ func TestTwoTenantTypesWithOneTenantIDAreTwoTenants(t *testing.T) {
 				cl.checkIn(t, ws, "SELECT id, tag FROM docs ORDER BY id", idTag, docs, true)
 				cl.checkIn(t, cu, "SELECT id, tag FROM orders ORDER BY id", idTag, orders, true)
 				cl.checkIn(t, ws, "SELECT id, tag FROM docs WHERE tag = 'y'", idTag, slices.DeleteFunc(slices.Clone(docs), func(r *osmiav1.Row) bool { return r.GetValues()[1].GetStringValue() != "y" }), false)
-				cl.checkIn(t, ws, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows(wsEvents...), true)
-				cl.checkIn(t, cu, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows(cuEvents...), true)
+				cl.checkIn(t, ws, "SELECT type FROM evw ORDER BY _seq", typeColumn, typeRows(wsEvents...), true)
+				cl.checkIn(t, cu, "SELECT type FROM evc ORDER BY _seq", typeColumn, typeRows(cuEvents...), true)
 				cl.failsIn(t, cu, invalid, sqlStep("SELECT id FROM docs"))
 				cl.queryFailsIn(t, ws, "SELECT id FROM orders", invalid)
 			}
@@ -726,7 +705,7 @@ func TestTwoTenantTypesWithOneTenantIDAreTwoTenants(t *testing.T) {
 					values(stringValue("docs"), stringValue("public.workspace_id"), stringValue("42")),
 					values(stringValue("orders"), stringValue("public.customer_id"), stringValue("42")),
 				}, true)
-			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant_type, tenant, event_count FROM system.stream_tenants WHERE stream_name = 'ev' ORDER BY tenant_type",
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant_type, tenant, event_count FROM system.stream_tenants WHERE stream_name IN ('evw', 'evc') ORDER BY tenant_type",
 				columnsOf(t, systemviews.StreamTenants, "tenant_type", "tenant", "event_count"), []*osmiav1.Row{
 					values(stringValue("public.customer_id"), stringValue("42"), uint64Value(1)),
 					values(stringValue("public.workspace_id"), stringValue("42"), uint64Value(2)),
@@ -751,8 +730,8 @@ func TestTwoTenantTypesWithOneTenantIDAreTwoTenants(t *testing.T) {
 
 			// PURGE TENANT of one removes its rows, its events, its
 			// AUTO_INCREMENT counter, and its idempotency keys alone.
-			cl.batchIn(t, cu, sqlStep("TRUNCATE STREAM ev"))
-			cl.emitIn(t, cu, sqlStep("EMIT INTO ev TYPE 'c2' PAYLOAD X''"))
+			cl.batchIn(t, cu, sqlStep("TRUNCATE STREAM evc"))
+			cl.emitIn(t, cu, sqlStep("EMIT INTO evc (type, payload) VALUES ('c2', X'')"))
 			cl.batchIn(t, ws, sqlStep("PURGE TENANT"))
 			for _, tc := range []struct {
 				req      *osmiav1.ExecuteTxRequest

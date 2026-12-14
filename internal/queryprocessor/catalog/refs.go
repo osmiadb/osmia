@@ -154,12 +154,16 @@ func (in *TableIncoming) ColumnReadName(pos int, isPK bool) ReadName {
 	return n
 }
 
-// StreamRef is a Stream as one statement reads or writes it.
+// StreamRef is a Stream or a Queue as one statement reads or writes its
+// events.
 type StreamRef struct {
-	// Def is the definition of the Stream. It can be shared, so no user of
-	// it changes it.
-	Def *Stream
-	// Name is the name of the Stream with its namespace, for the errors.
+	// Kind is KindStream or KindQueue, and ID the object ID of the object.
+	Kind ObjectKind
+	ID   ObjectID
+	// Events is the definition of the events of the object. It can be
+	// shared, so no user of it changes it.
+	Events *EventSchema
+	// Name is the name of the object with its namespace, for the errors.
 	Name string
 	// Tenant is the tenant ID of the transaction of the statement, or the
 	// zero ID when the transaction has none. With a tenant ID, the
@@ -172,9 +176,46 @@ type StreamRef struct {
 	Every bool
 }
 
-// DeadLetters is the DLQ of one Consumer, as one statement reads it.
-type DeadLetters struct {
-	// Consumer is the definition of the Consumer. It can be shared, so the
-	// package does not change it.
-	Consumer *Consumer
+// ObjectType returns the type of the object of s, as an error names it:
+// STREAM or QUEUE.
+func (s StreamRef) ObjectType() string {
+	if s.Kind == KindQueue {
+		return ObjectQueue
+	}
+	return ObjectStream
 }
+
+// DeadLetters is the DLQ of one Consumer or one Queue, as one statement
+// reads it.
+type DeadLetters struct {
+	// Kind is KindConsumer or KindQueue, ID the object ID of the Consumer or
+	// the Queue, and Stream the object ID of the Stream of its events: the
+	// Stream of a Consumer, and the Queue itself.
+	Kind   ObjectKind
+	ID     ObjectID
+	Stream ObjectID
+	// Events is the definition of the events of the Stream or the Queue. It
+	// can be shared, so the package does not change it.
+	Events *EventSchema
+}
+
+// EventIndex is an index of the events of a Stream or a Queue that a read of
+// its visible or its scheduled events takes.
+type EventIndex uint8
+
+// The indexes of the events.
+const (
+	// IndexEventSeq is the index by sequence number, of the visible events
+	// and of the scheduled events.
+	IndexEventSeq EventIndex = iota
+	// IndexEmittedAt is the index by emitted_at, of the visible events and
+	// of the scheduled events.
+	IndexEmittedAt
+	// IndexVisibleAt is the index of the scheduled events by visible_at.
+	IndexVisibleAt
+	// IndexEventName is the index of the scheduled events by name, and
+	// IndexEventID the index of the scheduled events by event ID. A read of
+	// each takes one key.
+	IndexEventName
+	IndexEventID
+)

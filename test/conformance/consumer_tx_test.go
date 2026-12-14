@@ -48,7 +48,7 @@ func settleClockScenario(send SendAxis, run func(t *testing.T, cl, worker *clien
 // emitStep returns the statement that emits an event of the TYPE typ to the
 // Stream jobs.
 func emitStep(typ string) *osmiav1.SqlStep {
-	return sqlStep("EMIT INTO jobs TYPE '" + typ + "' PAYLOAD X''")
+	return sqlStep("EMIT INTO jobs (type, payload) VALUES ('" + typ + "', X'')")
 }
 
 // byType returns the deliveries ms by the TYPE of their events. It fails the
@@ -57,10 +57,10 @@ func byType(t *testing.T, ms []*osmiav1.DeliveredMessage) map[string]*osmiav1.De
 	t.Helper()
 	out := map[string]*osmiav1.DeliveredMessage{}
 	for _, m := range ms {
-		if _, ok := out[m.GetType()]; ok {
-			t.Fatalf("two deliveries of the TYPE %s in %v", m.GetType(), ms)
+		if _, ok := out[typeOf(m)]; ok {
+			t.Fatalf("two deliveries of the TYPE %s in %v", typeOf(m), ms)
 		}
-		out[m.GetType()] = m
+		out[typeOf(m)] = m
 	}
 	return out
 }
@@ -78,12 +78,23 @@ func (c *client) countOf(t *testing.T, from string) int64 {
 // returns its receipt.
 func (c *client) scheduledReceipt(t *testing.T, typ, name string) string {
 	t.Helper()
-	sql := "EMIT INTO jobs TYPE '" + typ + "' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"
+	sql := "EMIT INTO jobs (type, payload) VALUES ('" + typ + "', X'') VISIBLE AFTER INTERVAL '1 hour'"
 	if name != "" {
 		sql += " NAMED '" + name + "'"
 	}
-	res := c.sendNotRecorded(t, inTenant("", sqlStep(sql+" RETURNING receipt")))
+	res := c.sendNotRecorded(t, inTenant("", sqlStep(sql+" RETURNING _receipt")))
 	return receiptOf(t, res.GetResults()[0]).GetStringValue()
+}
+
+// tenantJobs are the statements that create the Stream tjobs with TENANT
+// KEY and its Consumer tw with the settings settings, or none for "".
+func tenantJobs(settings string) []*osmiav1.SqlStep {
+	return []*osmiav1.SqlStep{sqlStep(createTKString), sqlStep("CREATE STREAM tjobs " + tenantEvents), sqlStep("CREATE CONSUMER tw ON tjobs" + settings)}
+}
+
+// tenantEmitStep returns the EMIT of an event of the TYPE typ to tjobs.
+func tenantEmitStep(typ string) *osmiav1.SqlStep {
+	return sqlStep("EMIT INTO tjobs (type, payload) VALUES ('" + typ + "', X'')")
 }
 
 // wantAll fails the test unless each of got is want.
@@ -109,18 +120,21 @@ const nakDelayMax = 24 * time.Hour
 func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE STREAM out"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
-			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, append(tenantJobs(""), sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE STREAM out "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 5)"),
+			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))...)
 		cl.emitIn(t, "", emitStep("ack"), emitStep("nak"), emitStep("term"))
-		cl.emitIn(t, "acme", emitStep("tenant"))
+		cl.emitIn(t, "acme", tenantEmitStep("tenant"))
 		cs := worker.consume(t, "w")
-		cs.credit(t, 4)
-		got := byType(t, cs.take(t, 4))
+		cs.credit(t, 3)
+		got := byType(t, cs.take(t, 3))
+		ts := worker.consume(t, "tw")
+		ts.credit(t, 1)
+		got["tenant"] = ts.next(t)
 		receipt := func(typ string) *osmiav1.Value { return stringValue(got[typ].GetReceipt()) }
-		cl.emitIn(t, "", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("EMIT INTO out TYPE 'done' PAYLOAD X''"), sqlStep("ACK ON w $p1", receipt("ack")))
+		cl.emitIn(t, "", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("EMIT INTO out (type, payload) VALUES ('done', X'')"), sqlStep("ACK ON w $p1", receipt("ack")))
 		cl.batch(t, sqlStep("INSERT INTO done (id) VALUES (2)"), sqlStep("NAK ON w $p1 DELAY INTERVAL '0 seconds' REASON 'retry'", receipt("nak")))
 		cl.batch(t, sqlStep("TERM ON w $p1 REASON 'invalid'", receipt("term")), sqlStep("INSERT INTO done (id) VALUES (3)"))
-		cl.batchIn(t, "acme", sqlStep("ACK ON w $p1", receipt("tenant")))
+		cl.batchIn(t, "acme", sqlStep("ACK ON tw $p1", receipt("tenant")))
 		if n := cl.countOf(t, "done"); n != 3 {
 			t.Errorf("the table has %d rows after the transactions that settled, want 3", n)
 		}
@@ -132,7 +146,7 @@ func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 		), "RECEIPT_INVALID")
 		cs.credit(t, 1)
 		again := cs.next(t)
-		if again.GetType() != "nak" || again.GetDeliverCount() != 2 {
+		if typeOf(again) != "nak" || again.GetDeliverCount() != 2 {
 			t.Fatalf("after the NAK, the stream got %v, want the second delivery of nak", again)
 		}
 
@@ -169,13 +183,16 @@ func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"))
+		cl.execDDL(t, append(tenantJobs(" WITH (max_deliver = 5)"), sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 5)"))...)
 		cl.emitIn(t, "", emitStep("a"), emitStep("b"), emitStep("c"))
-		cl.emitIn(t, "acme", emitStep("t"))
+		cl.emitIn(t, "acme", tenantEmitStep("t"))
 		scheduled := stringValue(cl.scheduledReceipt(t, "s", ""))
 		cs := worker.consume(t, "w")
-		cs.credit(t, 4)
-		got := byType(t, cs.take(t, 4))
+		cs.credit(t, 3)
+		got := byType(t, cs.take(t, 3))
+		ts := worker.consume(t, "tw")
+		ts.credit(t, 1)
+		got["t"] = ts.next(t)
 		a, b, c, ta := stringValue(got["a"].GetReceipt()), stringValue(got["b"].GetReceipt()), stringValue(got["c"].GetReceipt()), stringValue(got["t"].GetReceipt())
 		long := stringValue(strings.Repeat("r", 1025))
 		invalid := func(reason string, step int, extra ...string) failure {
@@ -204,8 +221,9 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 			{"an ACK of the receipt of a scheduled event", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", scheduled)}, invalid("RECEIPT_INVALID", 0)},
 			{"a CANCEL of the receipt of a delivery", "", []*osmiav1.SqlStep{sqlStep("CANCEL ON jobs RECEIPT $p1", a)}, invalid("RECEIPT_INVALID", 0)},
 			{"an ACK of an event of a tenant with no tenant ID", "", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
-			{"an ACK of an event with no tenant with a tenant ID", "acme", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", a)}, invalid("TENANT_MISMATCH", 0)},
-			{"an ACK of an event of another tenant", "other", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
+			{"an ACK of an event with no tenant with a tenant ID", "acme", []*osmiav1.SqlStep{sqlStep("ACK ON tw $p1", a)}, invalid("TENANT_MISMATCH", 0)},
+			{"an ACK of an event of another tenant", "other", []*osmiav1.SqlStep{sqlStep("ACK ON tw $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
+			{"an ACK with a tenant ID on a Consumer without TENANT KEY", "acme", []*osmiav1.SqlStep{sqlStep("ACK ON w $p1", ta)}, invalid("INVALID_REQUEST", 0)},
 			{"a NAK with a DELAY of -1 microsecond", "", []*osmiav1.SqlStep{sqlStep("NAK ON w $p1 DELAY $p2", a, intervalValue(0, -1000))}, invalid("INVALID_VALUE", 0)},
 			{"a NAK with a DELAY of 24 hours and 1 microsecond", "", []*osmiav1.SqlStep{sqlStep("NAK ON w $p1 DELAY $p2", a, intervalValue(int64(nakDelayMax/time.Second), 1000))}, invalid("INVALID_VALUE", 0)},
 			{"a NAK with a REASON of 1025 bytes", "", []*osmiav1.SqlStep{sqlStep("NAK ON w $p1 REASON $p2", a, long)}, invalid("INVALID_VALUE", 0)},
@@ -223,12 +241,12 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 		cl.batch(t, sqlStep("NAK ON w $p1 DELAY $p2 REASON $p3", a, intervalValue(int64(nakDelayMax/time.Second), 0), stringValue(strings.Repeat("r", 1024))))
 		cl.batch(t, sqlStep("NAK ON w $p1 DELAY INTERVAL '0 seconds'", b))
 		cl.batch(t, sqlStep("NAK ON w $p1 DELAY NULL REASON NULL", c))
-		cl.batchIn(t, "acme", sqlStep("TERM ON w $p1 REASON NULL", ta))
+		cl.batchIn(t, "acme", sqlStep("TERM ON tw $p1 REASON NULL", ta))
 		wantAll(t, "Settle of the receipts that the transactions settled", worker.settleReasons(t,
 			ackAction(a.GetStringValue()), ackAction(b.GetStringValue()), ackAction(c.GetStringValue()), ackAction(ta.GetStringValue()),
 		), "RECEIPT_INVALID")
 		cs.credit(t, 1)
-		if again := cs.next(t); again.GetType() != "b" || again.GetDeliverCount() != 2 {
+		if again := cs.next(t); typeOf(again) != "b" || again.GetDeliverCount() != 2 {
 			t.Errorf("after the NAK with a DELAY of 0, the stream got %v, want the second delivery of b", again)
 		}
 	}))
@@ -241,7 +259,7 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 func TestTheStepsOfCommitTxNameAReceiptOnce(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleScenario(AllConfigs(), InteractiveOnly("CommitTx is a message of an interactive transaction"), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		cl.emitIn(t, "", emitStep("a"))
 		scheduled := stringValue(cl.scheduledReceipt(t, "s", ""))
 		cs := worker.consume(t, "w")
@@ -283,15 +301,18 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 	parallel(t)
 	reason := "the batch with an idempotency key is sent twice, and its replay is a response of ExecuteTx"
 	runScenario(t, settleScenario(AllConfigs(), BatchOnly(reason), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
-			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, append(tenantJobs(""), sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_deliver = 5)"),
+			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))...)
 		cl.emitIn(t, "", emitStep("ack"), emitStep("nak"), emitStep("term"), emitStep("later"))
-		cl.emitIn(t, "acme", emitStep("tenant"))
+		cl.emitIn(t, "acme", tenantEmitStep("tenant"))
 		named := cl.scheduledReceipt(t, "named", "n")
 		other := cl.scheduledReceipt(t, "other", "")
 		cs := worker.consume(t, "w")
-		cs.credit(t, 5)
-		got := byType(t, cs.take(t, 5))
+		cs.credit(t, 4)
+		got := byType(t, cs.take(t, 4))
+		ts := worker.consume(t, "tw")
+		ts.credit(t, 1)
+		got["tenant"] = ts.next(t)
 		ack, nak, term, later, tenant := got["ack"].GetReceipt(), got["nak"].GetReceipt(), got["term"].GetReceipt(), got["later"].GetReceipt(), got["tenant"].GetReceipt()
 		at := func(i int) map[string]string { return map[string]string{"stepIndex": strconv.Itoa(i)} }
 		ackOf := func(r string) *osmiav1.SqlStep { return sqlStep("ACK ON w $p1", stringValue(r)) }
@@ -302,7 +323,7 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 			return sqlStep("TERM ON w $p1 REASON $p2", stringValue(r), stringValue(reason))
 		}
 		cancelOf := func(r string) *osmiav1.SqlStep { return sqlStep("CANCEL ON jobs RECEIPT $p1", stringValue(r)) }
-		emitNamed := sqlStep("EMIT INTO jobs TYPE 'named' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'")
+		emitNamed := sqlStep("EMIT INTO jobs (type, payload) VALUES ('named', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'")
 		micros := func(d time.Duration) *osmiav1.Value { return intervalValue(int64(d/time.Second), int32(d%time.Second)) }
 		for _, f := range []struct {
 			name  string
@@ -316,7 +337,7 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 			{"two CANCELs of one receipt", []*osmiav1.SqlStep{cancelOf(other), cancelOf(other)},
 				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at(1)}},
 			{"an EMIT of a name, and a CANCEL of the event with the name", []*osmiav1.SqlStep{emitNamed, cancelOf(named)},
-				failure{connect.CodeAlreadyExists, "NAMED_EVENT_EXISTS", at(0)}},
+				failure{connect.CodeAlreadyExists, "NAMED_EVENT_EXISTS", withField(withField(at(0), "objectType", "STREAM"), "objectName", "public.jobs")}},
 			{"an ACK of the receipt of a scheduled event", []*osmiav1.SqlStep{ackOf(ack), ackOf(named)},
 				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(1)}},
 			{"a CANCEL of the receipt of a delivery", []*osmiav1.SqlStep{cancelOf(ack)},
@@ -354,7 +375,7 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 		if second.code != 0 || !res.GetReplayed() {
 			t.Errorf("the batch of the settlements sent again = %v, want the first response, replayed", second)
 		}
-		if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), Steps: []*osmiav1.SqlStep{ackOf(tenant)}}); got.code != 0 {
+		if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), Steps: []*osmiav1.SqlStep{sqlStep("ACK ON tw $p1", stringValue(tenant))}}); got.code != 0 {
 			t.Errorf("a batch of an ACK alone with the tenant of the event = %v, want its commit", got)
 		}
 		if n := cl.countOf(t, "done"); n != 1 {
@@ -366,12 +387,12 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 		wantAll(t, "Settle of the receipts that the batches settled", worker.settleReasons(t,
 			ackAction(ack), ackAction(nak), ackAction(term), ackAction(later), ackAction(tenant),
 		), "RECEIPT_INVALID")
-		cl.emitIn(t, "", sqlStep("CANCEL ON jobs RECEIPT $p1", stringValue(named)), sqlStep("EMIT INTO jobs TYPE 'named' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
+		cl.emitIn(t, "", sqlStep("CANCEL ON jobs RECEIPT $p1", stringValue(named)), sqlStep("EMIT INTO jobs (type, payload) VALUES ('named', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
 		cs.credit(t, 1)
-		if again := cs.next(t); again.GetType() != "nak" || again.GetDeliverCount() != 2 {
+		if again := cs.next(t); typeOf(again) != "nak" || again.GetDeliverCount() != 2 {
 			t.Errorf("after the Nak with a delay of 0, the stream got %v, want the second delivery of nak", again)
 		}
-		cs.credit(t, 4)
+		cs.credit(t, 3)
 		cs.quiet(t)
 	}))
 }
@@ -386,7 +407,7 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleClockScenario(EachSendMode(), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 5)"),
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("a"))
 		cs := worker.consume(t, "w")
@@ -433,7 +454,7 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("a"), sqlStep("INSERT INTO done (id) VALUES (1)"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 1)
@@ -471,7 +492,7 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 		inProgress("a commit that conflicted")
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		emitted := tx.run(t, sqlStep("EMIT INTO jobs TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt"))
+		emitted := tx.run(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('s', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt"))
 		tx.run(t, sqlStep("CANCEL ON jobs RECEIPT $p1", receiptOf(t, emitted)))
 		tx.run(t, sqlStep("ACK ON w $p1", receipt))
 		if got := tx.commit(t); got.code != 0 {
@@ -491,21 +512,29 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 // A delivery names its tenant by the tenant type and the tenant ID, and so
 // does its receipt: a transaction of the same tenant ID of another tenant
 // type that settles it with ACK, NAK, or TERM, or that cancels a scheduled
-// event with CANCEL, fails with TENANT_MISMATCH and settles nothing. The
+// event with CANCEL, on a Consumer or a Stream of its own tenant type, fails
+// with TENANT_MISMATCH and settles nothing. A transaction of another tenant
+// type than the one of the Consumer fails with INVALID_REQUEST. The
 // transaction of its own tenant settles it, and Extend with its own tenant
 // extends it.
 func TestAReceiptBelongsToTheTenantTypeOfItsEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep(createWorkspaceID), sqlStep(createCustomerID), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep(createWorkspaceID), sqlStep(createCustomerID),
+			sqlStep("CREATE STREAM wjobs (ws workspace_id, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (ws)"), sqlStep("CREATE CONSUMER w ON wjobs"),
+			sqlStep("CREATE STREAM cjobs (cu customer_id, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (cu)"), sqlStep("CREATE CONSUMER cw ON cjobs"))
 		ws, cu := ofType("workspace_id", "42"), ofType("customer_id", "42")
-		cl.emitIn(t, ws, emitStep("w"))
-		cl.emitIn(t, cu, emitStep("c"))
-		res := cl.sendNotRecorded(t, inTenant(ws, sqlStep("EMIT INTO jobs TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")))
+		cl.emitIn(t, ws, sqlStep("EMIT INTO wjobs (type, payload) VALUES ('w', X'')"))
+		cl.emitIn(t, cu, sqlStep("EMIT INTO cjobs (type, payload) VALUES ('c', X'')"))
+		res := cl.sendNotRecorded(t, inTenant(ws, sqlStep("EMIT INTO wjobs (type, payload) VALUES ('s', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt")))
 		scheduled := receiptOf(t, res.GetResults()[0])
-		cs := worker.consume(t, "w")
-		cs.credit(t, 2)
-		got := byType(t, cs.take(t, 2))
+		got := map[string]*osmiav1.DeliveredMessage{}
+		for _, consumer := range []string{"w", "cw"} {
+			cs := worker.consume(t, consumer)
+			cs.credit(t, 1)
+			m := cs.next(t)
+			got[typeOf(m)] = m
+		}
 		for typ, want := range map[string]*osmiav1.TenantKey{"w": {Type: "public.workspace_id", Id: "42"}, "c": {Type: "public.customer_id", Id: "42"}} {
 			if !proto.Equal(got[typ].GetTenant(), want) {
 				t.Errorf("the delivery of %s has the tenant %v, want %v", typ, got[typ].GetTenant(), want)
@@ -517,21 +546,22 @@ func TestAReceiptBelongsToTheTenantTypeOfItsEvent(t *testing.T) {
 			tenant string
 			step   *osmiav1.SqlStep
 		}{
-			{cu, sqlStep("ACK ON w $p1", w)},
-			{cu, sqlStep("NAK ON w $p1", w)},
-			{cu, sqlStep("TERM ON w $p1", w)},
-			{cu, sqlStep("CANCEL ON jobs RECEIPT $p1", scheduled)},
+			{cu, sqlStep("ACK ON cw $p1", w)},
+			{cu, sqlStep("NAK ON cw $p1", w)},
+			{cu, sqlStep("TERM ON cw $p1", w)},
+			{cu, sqlStep("CANCEL ON cjobs RECEIPT $p1", scheduled)},
 			{ws, sqlStep("ACK ON w $p1", c)},
 		} {
 			cl.failsIn(t, f.tenant, mismatch, f.step)
 		}
+		cl.failsIn(t, cu, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("ACK ON w $p1", w))
 		if r := worker.settleReasons(t, extendAction(w.GetStringValue()), extendAction(c.GetStringValue())); !slices.Equal(r, []string{"", ""}) {
 			t.Fatalf("EXTEND of the deliveries after the transactions that failed = %q, want each in progress", r)
 		}
-		cl.batchIn(t, ws, sqlStep("ACK ON w $p1", w), sqlStep("CANCEL ON jobs RECEIPT $p1", scheduled))
+		cl.batchIn(t, ws, sqlStep("ACK ON w $p1", w), sqlStep("CANCEL ON wjobs RECEIPT $p1", scheduled))
 		worker.settleOK(t, ackAction(c.GetStringValue()))
 		wantAll(t, "Settle of the receipts that were settled", worker.settleReasons(t,
-			ackAction(w.GetStringValue()), ackAction(c.GetStringValue()), cancelAction(scheduled.GetStringValue(), "jobs", ws),
+			ackAction(w.GetStringValue()), ackAction(c.GetStringValue()), cancelAction(scheduled.GetStringValue(), "wjobs", ws),
 		), "RECEIPT_INVALID")
 	}))
 }

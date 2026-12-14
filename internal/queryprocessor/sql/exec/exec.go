@@ -125,14 +125,14 @@ type Txn interface {
 	// Queue id.
 	UseStream(id catalog.ObjectID, schema, object string)
 	UseQueue(id catalog.ObjectID, schema, object string)
-	// Emit adds the event e to the Stream id, whose name with its namespace
-	// is name, at the commit, to become visible as sch says, and counts
+	// Emit adds the event e to the Stream or the Queue id, of the type
+	// objectType, whose name with its namespace is name, at the commit, to become visible as sch says, and counts
 	// size in the writes of the transaction. It returns what it did with the
 	// event: the index of the event among the events of the transaction,
 	// and its receipt, or Ignored when the name of the event conflicts and
 	// sch ignores the conflict. Emits returns the number of the events of
 	// the transaction.
-	Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
+	Emit(id catalog.ObjectID, objectType, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
 	Emits() int
 	// NameReceipt records that a statement names the receipt r: a CANCEL or
 	// a settlement names it before it reads what kind of receipt r is. It
@@ -143,11 +143,10 @@ type Txn interface {
 	// the Stream id, whose name with its namespace is stream, with the name
 	// name at the commit, and reports whether there is such an event.
 	Cancel(r keyspace.Receipt) error
-	CancelNamed(id catalog.ObjectID, stream string, tn keyspace.Tenant, name string) (bool, error)
+	CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error)
 	// Settle settles the delivery that s names at the commit, where the
-	// Adjudicator checks that the delivery is still in progress, for a
-	// Consumer of a 'WORKQUEUE' Stream when workQueue is true.
-	Settle(s commitrequest.ConsumerSettle, workQueue bool) error
+	// Adjudicator checks that the delivery is still in progress.
+	Settle(s commitrequest.ConsumerSettle) error
 	// TakeDeadLetters starts a statement that takes events from the DLQ of
 	// the Consumer consumer of the Stream stream, whose name with its
 	// namespace is name, for the tenant of the transaction: a REDRIVE when
@@ -379,7 +378,7 @@ func useTables(tx Txn, p plan.Plan) {
 		useColumnNominalTypes(tx, s.Table.Def, read)
 	}
 	for _, s := range plan.StreamScans(p) {
-		tx.UseStream(s.Stream.Def.ID, s.Stream.Schema, s.Stream.Object)
+		useEvents(tx, s.Stream)
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)

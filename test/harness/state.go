@@ -180,9 +180,6 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the stream %d event %d at position %d does not decode: %v", sid, idx, se.Pos, err))
 				continue
 			}
-			if ev.Type == "" {
-				vs = append(vs, stateViolation("the stream %d event %d at position %d has an empty TYPE", sid, idx, se.Pos))
-			}
 			have[streamSeqKey{hasTenant: ev.HasTenant, tenant: ev.Tenant, seq: ev.Seq}] = true
 		}
 		streamHave[catalog.ObjectID(sid)] = have
@@ -206,6 +203,34 @@ func ruleViolations(m Model) []Violation {
 		}
 	}
 	expectedNomUsers := map[catalog.ObjectID]map[[2]uint64]bool{}
+	// The columns of the events of a Stream are users of their nominal
+	// types too.
+	for _, id := range slices.Sorted(maps.Keys(streams)) {
+		var users func(colID catalog.ColumnID, tp types.Type)
+		users = func(colID catalog.ColumnID, tp types.Type) {
+			//exhaustive:ignore
+			switch tp.Kind() {
+			case types.Nominal:
+				ntID := catalog.ObjectID(tp.NominalTarget().ID)
+				if expectedNomUsers[ntID] == nil {
+					expectedNomUsers[ntID] = map[[2]uint64]bool{}
+				}
+				expectedNomUsers[ntID][[2]uint64{uint64(id), uint64(colID)}] = true
+			case types.Array:
+				users(colID, tp.Elem())
+			case types.Map:
+				users(colID, tp.Key())
+				users(colID, tp.Value())
+			case types.Struct:
+				for _, f := range tp.Fields() {
+					users(colID, f.Type)
+				}
+			}
+		}
+		for _, c := range streams[id].Schema.Columns {
+			users(c.ID, c.Type)
+		}
+	}
 	for _, id := range slices.Sorted(maps.Keys(tables)) {
 		t := tables[id]
 		if t.Shared && t.HasTenant() {
@@ -381,6 +406,14 @@ func ruleViolations(m Model) []Violation {
 		listed := map[[2]uint64]bool{}
 		for _, u := range nt.Users {
 			t := tables[u.Table]
+			if st := streams[u.Table]; t == nil && st != nil {
+				pair := [2]uint64{uint64(u.Table), uint64(u.Column)}
+				listed[pair] = true
+				if _, ok := st.Schema.ColumnIndex(u.Column); !ok || !expectedNomUsers[id][pair] {
+					vs = append(vs, stateViolation("the nominal type %d lists user column %d of the Stream %d, which does not reference it", id, u.Column, u.Table))
+				}
+				continue
+			}
 			if t == nil {
 				vs = append(vs, stateViolation("the nominal type %d lists user table %d, which has no descriptor", id, u.Table))
 				continue
@@ -900,7 +933,7 @@ func isLiveStreamEvent(m Model, sid logentry.StreamID, ev logentry.StreamEvent) 
 // and visible_at).
 func canonicalStreamEvent(ev logentry.StreamEvent) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "t=%t:%q|type=%q|ok=%t:%q|h=", ev.HasTenant, ev.Tenant, ev.Type, ev.HasOrderingKey, ev.OrderingKey)
+	fmt.Fprintf(&b, "t=%t:%q|ok=%t:%q|h=", ev.HasTenant, ev.Tenant, ev.HasOrderingKey, ev.OrderingKey)
 	for i, h := range ev.Headers {
 		if i > 0 {
 			b.WriteByte(',')

@@ -56,10 +56,10 @@ func (e *consumerEnv) dropStreamCache() {
 func TestTheCountsOfAConsumerAreTheWorkOfItsEntries(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.MaxDeliver = 2
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	m := &countMetrics{counts: map[uint64]ConsumerCounts{}}
 	e.a.streams.cons.metrics = m
-	e.mustCommit(t, e.event(1, "a", "e1", ""), e.event(1, "a", "e2", ""), e.event(1, "b", "e3", ""))
+	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "b", ""))
 	e.dropStreamCache()
 	ds := e.deliver(t, c, 3)
 	if len(ds) != 3 {

@@ -91,7 +91,7 @@ func (c *txChecker) timesAtCommit(i int, lsn, lower logentry.LSN) (uint64, error
 		if !w.vis.at || w.step < 0 || w.vis.micros <= from {
 			continue
 		}
-		k := slices.IndexFunc(c.streams.appended[lsn], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
+		k := slices.IndexFunc(c.streams.appended[lsn], func(ce *committedEvent) bool { return ce.payload() == w.payload })
 		if k >= 0 && w.vis.micros <= c.streams.appended[lsn][k].event.EmittedAt {
 			n++
 		}

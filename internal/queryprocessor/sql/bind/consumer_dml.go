@@ -22,8 +22,6 @@ type EventTarget struct {
 	// Schema and Object are the name of the target with its namespace, and
 	// Name the two joined by a dot.
 	Schema, Object, Name string
-	// WorkQueue is true for a Consumer of a 'WORKQUEUE' Stream.
-	WorkQueue bool
 }
 
 // Settle is an ACK, a NAK, a DEFER, or a TERM, which settles at the commit
@@ -111,7 +109,7 @@ func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string,
 			return EventTarget{}, err
 		}
 		if s, isStream := st.(*catalog.Stream); ok && isStream {
-			out.Stream, out.WorkQueue, schema = d.Stream, s.Retention == catalog.RetentionWorkQueue, &s.Schema
+			out.Stream, schema = d.Stream, &s.Schema
 		}
 	case *catalog.Queue:
 		schema = &d.Schema
@@ -140,7 +138,8 @@ func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string,
 // from the DLQ of a Consumer: the events of the tenant of the transaction,
 // or the events with no tenant, for which Where holds, in the order of
 // dead_lettered_at and then of event_id, and at most Limit of them. Where
-// reads the columns of catalog.DeadLetterColumns.
+// reads the columns of catalog.DeadLetterSystemColumns and then the columns
+// of the events.
 type DeadLetterMatch struct {
 	Source DeadLetters
 	// Where is the condition of WHERE, and Limit the expression of LIMIT,
@@ -210,14 +209,18 @@ func (b *binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
 
 // deadLetterMatch binds the DLQ of the Consumer name, written at the offset
 // pos, with the WHERE where and the LIMIT limit of a statement that writes
-// it, and returns the scope of its events.
+// it, and returns the scope of its events. A name of another object, also
+// of a Queue, fails with OBJECT_NOT_FOUND.
 func (b *binder) deadLetterMatch(name *syntax.ObjectName, pos int, where, limit syntax.Expr) (DeadLetterMatch, *scope, error) {
 	src, err := b.deadLetters(name, pos)
 	if err != nil {
 		return DeadLetterMatch{}, nil, err
 	}
+	if src.Kind != catalog.KindConsumer {
+		return DeadLetterMatch{}, nil, at(notFound(catalog.ObjectConsumer, src.Name), pos)
+	}
 	sc := newScope(nil)
-	if err := sc.add(deadLetterRelation("dead_letters", pos), pos); err != nil {
+	if err := sc.add(deadLetterRelation(src, pos, nil), pos); err != nil {
 		return DeadLetterMatch{}, nil, err
 	}
 	m := DeadLetterMatch{Source: *src}
@@ -250,9 +253,7 @@ type SeekConsumer struct {
 func (*SeekConsumer) bound() {}
 
 // bindSeek binds SEEK CONSUMER <consumer> TO { EARLIEST | LATEST | TIMESTAMP
-// <time> | SEQ <seq> }. A Consumer of a 'WORKQUEUE' Stream fails with
-// INVALID_REQUEST: such a Stream keeps no event that a Consumer finished.
-// TIMESTAMP takes TIMESTAMP, and SEQ takes UINT64, or INT64, which the
+// <time> | SEQ <seq> }. TIMESTAMP takes TIMESTAMP, and SEQ takes UINT64, or INT64, which the
 // statement checks when it runs. Each also takes NULL, which the statement
 // checks when it runs.
 func (b *binder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
@@ -264,14 +265,8 @@ func (b *binder) bindSeek(s *syntax.SeekConsumer) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, ok := d.(*catalog.Stream)
-	if !found || !ok {
+	if _, ok := d.(*catalog.Stream); !found || !ok {
 		return nil, fmt.Errorf("the consumer %d names the stream %d, which has no definition of a stream", def.ID, def.Stream)
-	}
-	full := schema + "." + s.Consumer.Name.Name
-	if st.Retention == catalog.RetentionWorkQueue {
-		//msgcheck:allow the message holds the names of a consumer and of its stream, which the rule allows
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SEEK CONSUMER takes a consumer of a 'LIMITS' stream, and the consumer %s is on the 'WORKQUEUE' stream %s, which keeps no event that a consumer finished", full, def.StreamFull()))
 	}
 	out := &SeekConsumer{Consumer: def, Schema: schema, Object: s.Consumer.Name.Name, To: s.To}
 	if s.Value == nil {

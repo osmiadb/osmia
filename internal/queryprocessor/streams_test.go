@@ -134,12 +134,12 @@ func (r *countRows) Row([]types.Value) error {
 func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s"), step("CREATE STREAM other"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE STREAM other (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	emit := func(stream string) {
 		t.Helper()
-		if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("EMIT INTO " + stream + " TYPE 'e' PAYLOAD X'00'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("EMIT INTO " + stream + " (type, payload) VALUES ('e', X'00')")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -155,13 +155,13 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 		// want is the metadata of the conflict, or nil for a commit.
 		want map[string]string
 	}{
-		{"below the new event", "SELECT * FROM s WHERE seq < 3", "s", nil},
-		{"at the new event", "SELECT * FROM s AS e WHERE seq >= 3", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "seq", "path": "e"}},
-		{"before the time of the snapshot", "SELECT * FROM s WHERE emitted_at < NOW()", "s", nil},
-		{"after the time of the snapshot", "SELECT * FROM s WHERE emitted_at >= NOW()", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "emitted_at", "path": "s"}},
+		{"below the new event", "SELECT * FROM s WHERE _seq < 3", "s", nil},
+		{"at the new event", "SELECT * FROM s AS e WHERE _seq >= 3", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "_seq", "path": "e"}},
+		{"before the time of the snapshot", "SELECT * FROM s WHERE _emitted_at < NOW()", "s", nil},
+		{"after the time of the snapshot", "SELECT * FROM s WHERE _emitted_at >= NOW()", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "_emitted_at", "path": "s"}},
 		{"the whole stream", "SELECT * FROM s", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "", "path": "s"}},
 		{"another stream", "SELECT * FROM s", "other", nil},
-		{"a dropped stream", "SELECT * FROM s WHERE seq < 0", "", map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
+		{"a dropped stream", "SELECT * FROM s WHERE _seq < 0", "", map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx := begin(t, l)
@@ -229,10 +229,10 @@ func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.
 	}
 	purge := beginIn(t, l, tn)
 	runInTenant(t, l, purge, tn, step("PURGE TENANT"))
-	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (tn tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO s (type, payload) VALUES ('e', X'00')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := eventCount(t, l, tn, "SELECT * FROM s"); n != 1 {
@@ -252,11 +252,11 @@ func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.
 func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (max_size = '1 MiB')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 MiB')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	tx := begin(t, l)
-	runInTenant(t, l, tx, tenant.Key{}, step("EMIT INTO s TYPE 'e' PAYLOAD X'00'"))
+	runInTenant(t, l, tx, tenant.Key{}, step("EMIT INTO s (type, payload) VALUES ('e', X'00')"))
 	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -268,33 +268,33 @@ func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 	}
 }
 
-// The RETURNING of an EMIT in an interactive transaction cannot read seq,
-// emitted_at, or visible_at, which the commit gives: the statement fails
-// with INVALID_REQUEST. It can read event_id, and the commit gives the
-// event that ID and its seq.
+// The RETURNING of an EMIT in an interactive transaction cannot read _seq,
+// _emitted_at, _visible_at, or _caused_by, which the commit gives: the
+// statement fails with INVALID_REQUEST. It can read _event_id, and the
+// commit gives the event that ID and its _seq.
 func TestAnInteractiveEmitReturnsWhatItKnowsBeforeTheCommit(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
-		_, err := it.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00' RETURNING seq + 1"))
+		_, err := it.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00') RETURNING _seq + 1"))
 		return Rollback, err
 	})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
-		t.Fatalf("RETURNING seq + 1 = %v, want INVALID_REQUEST", err)
+		t.Fatalf("RETURNING _seq + 1 = %v, want INVALID_REQUEST", err)
 	}
 	var got exec.Result
 	err = l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
 		var err error
-		got, err = i.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00' RETURNING event_id"))
+		got, err = i.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00') RETURNING _event_id"))
 		return Commit, err
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored := query(t, l, "SELECT event_id, seq FROM s")
+	stored := query(t, l, "SELECT _event_id, _seq FROM s")
 	if len(got.Rows) != 1 || len(stored.Rows) != 1 || got.Rows[0][0].AsUUID() != stored.Rows[0][0].AsUUID() || stored.Rows[0][1].AsUint64() != 1 {
 		t.Fatalf("the EMIT returned %v, and the stream has %v, want one event with its ID and the seq 1", got.Rows, stored.Rows)
 	}

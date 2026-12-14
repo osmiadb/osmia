@@ -23,7 +23,7 @@ func TestThePassLeavesTheDueEventsWhileTheFaultHoldsThePromotions(t *testing.T) 
 		clk, hooked := hookedClock()
 		n, ex := steppedNode(t, hooked)
 		sh := n.global
-		jobs, later := catalog.NewStream(0), catalog.NewStream(0)
+		jobs, later := testStream(), testStream()
 		jobs.ID = createStream(t, n, "jobs", *jobs)
 		later.ID = createStream(t, n, "later", *later)
 		emitAt(t, sh, jobs.ID, *jobs, t0.Add(time.Second))

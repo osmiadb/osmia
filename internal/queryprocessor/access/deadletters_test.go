@@ -39,7 +39,7 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 	tid, has := kt.ID()
 	for seq := uint64(1); seq <= 5; seq++ {
 		id := dlqEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, Type: "d", HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: testPayload(t, kt, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -49,9 +49,9 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 		d := keyspace.ConsumerDeadLetter{
 			Event: keyspace.ConsumerEvent{
 				StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(e.Size())},
-				Seq:            seq, EmittedAt: int64(seq) * 100, VisibleAt: int64(seq) * 200, Type: e.Type,
+				Seq:            seq, EmittedAt: int64(seq) * 100, VisibleAt: int64(seq) * 200,
 			},
-			Reason: keyspace.DeadLetterTerm, DeliverCount: seq, RedriveCount: 2 * seq,
+			Reason: keyspace.DeadLetterTerm, DeliverCount: seq, DeferCount: 3 * seq, RedriveCount: 2 * seq,
 		}
 		if seq%2 == 0 {
 			d.Reason, d.HasLastError, d.LastError = keyspace.DeadLetterMaxDeliver, true, fmt.Sprintf("r%d", seq)
@@ -77,7 +77,7 @@ func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMem
 	for i, kt := range kts {
 		dlqStream(t, tx, kt, 100*uint64(i+1), payloadBytes)
 	}
-	return schedMemTxn{tx}, catalog.DeadLetters{Consumer: &catalog.Consumer{ID: dlqConsumerID, Stream: pageStreamID}}
+	return schedMemTxn{tx}, catalog.DeadLetters{Kind: catalog.KindConsumer, ID: dlqConsumerID, Stream: pageStreamID, Events: testEvents}
 }
 
 // An event of a DLQ has the columns of an event of a Stream, with the
@@ -87,7 +87,7 @@ func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMem
 // their event IDs at one time.
 func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
-	tx, d := newDLQTxn(t, 1, kt)
+	tx, d := newDLQTxn(t, 10, kt)
 	var rows [][]types.Value
 	err := ScanDeadLetters(tx, nil, pageStatement(t), d, false, kt, func(values []types.Value) error {
 		rows = append(rows, values)
@@ -100,9 +100,10 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	for _, v := range rows {
 		seq := v[catalog.SeqColumn].AsUint64()
 		order = append(order, seq)
-		if len(v) != len(catalog.DeadLetterColumns()) || v[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || v[catalog.VisibleAtColumn].AsTimestamp().Micros() != int64(seq)*200 ||
-			v[catalog.TenantColumn].AsString() != "acme" || v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros() != dlqAt[seq] ||
-			v[catalog.DeliverCountColumn].AsUint64() != seq || v[catalog.RedriveCountColumn].AsUint64() != 2*seq {
+		base := len(catalog.DeadLetterSystemColumns())
+		if len(v) != base+len(testEvents.Columns) || v[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || v[catalog.VisibleAtColumn].AsTimestamp().Micros() != int64(seq)*200 ||
+			v[testTenantColumn(base)].AsString() != "acme" || v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros() != dlqAt[seq] ||
+			v[catalog.DeliverCountColumn].AsUint64() != seq || v[catalog.DeferCountColumn].AsUint64() != 3*seq || v[catalog.RedriveCountColumn].AsUint64() != 2*seq {
 			t.Errorf("the event %d = %v, want the times, the tenant, and the counts of its key and value", seq, v)
 		}
 		reason, lastError := "TERM", types.Null()
@@ -131,11 +132,11 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 // event with no tenant.
 func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 	a, none := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.NoTenant()
-	tx, d := newDLQTxn(t, 1, a, none)
+	tx, d := newDLQTxn(t, 10, a, none)
 	var got []string
 	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, func(values []types.Value) error {
 		tn := "NULL"
-		if v := values[catalog.TenantColumn]; !v.IsNull() {
+		if v := values[testTenantColumn(len(catalog.DeadLetterSystemColumns()))]; !v.IsNull() {
 			tn = v.AsString()
 		}
 		got = append(got, fmt.Sprintf("%s/%d", tn, values[catalog.SeqColumn].AsUint64()))

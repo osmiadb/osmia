@@ -1224,13 +1224,10 @@ const (
 	bySeqWindow
 	schedByTimeWindow
 	schedBySeqWindow
-	// unmatchedWindow holds the visible events of a 'WORKQUEUE' Stream that
-	// no Consumer took.
-	unmatchedWindow
 )
 
 // numStreamWindowKinds is the number of the kinds of streamWindowKind.
-const numStreamWindowKinds = int(unmatchedWindow) + 1
+const numStreamWindowKinds = int(schedBySeqWindow) + 1
 
 // window returns the range k of t, and makes it when the run did not use
 // it before.
@@ -1248,8 +1245,6 @@ func (t *runTenant) window(k streamWindowKind) *runWindow {
 		span = t.eventKeys.SchedByTimeSpan()
 	case schedBySeqWindow:
 		span = t.eventKeys.SchedBySeqSpan()
-	case unmatchedWindow:
-		span = t.eventKeys.UnmatchedSpan()
 	}
 	w := newRunWindow(span)
 	t.windows[k] = w
@@ -1260,7 +1255,6 @@ func (t *runTenant) byVisible() *runWindow   { return t.window(byVisibleWindow) 
 func (t *runTenant) bySeq() *runWindow       { return t.window(bySeqWindow) }
 func (t *runTenant) schedByTime() *runWindow { return t.window(schedByTimeWindow) }
 func (t *runTenant) schedBySeq() *runWindow  { return t.window(schedBySeqWindow) }
-func (t *runTenant) unmatched() *runWindow   { return t.window(unmatchedWindow) }
 
 // The keys of t, a tenant of s, among the oldest visible events, the next
 // scheduled events, and the lowest positions of the tenants of s.
@@ -1688,7 +1682,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	}
 	byVisible := keyspace.StreamByVisibleAtValue{
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
-		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 	}
 	if !r.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
 		return false, false
@@ -1794,7 +1788,7 @@ func (r *streamRun) becomeVisible(s *runStream, t *runTenant, seq uint64, visibl
 	}
 	return r.routeQueue(s, t, ev.EventID, keyspace.ConsumerEvent{
 		StreamEventRef: ev.StreamEventRef, Seq: seq, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt,
-		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 	})
 }
 
@@ -1884,7 +1878,7 @@ func (r *streamRun) visibleAt(sch commitrequest.Schedule) (int64, bool, error) {
 // its stream. It fails with NAMED_EVENT_EXISTS when e has a name that a
 // scheduled event of its tenant has, unless e ignores the conflict, with
 // VALUE_OUT_OF_RANGE when its visible_at is outside the range of TIMESTAMP,
-// with TENANT_QUOTA_EXCEEDED or STREAM_FULL when a limit has no room and the
+// with TENANT_QUOTA_EXCEEDED or BUFFER_FULL when a limit has no room and the
 // stream rejects the event, and with VALUE_OUT_OF_RANGE when the stream has
 // given every sequence number.
 func (r *streamRun) emit(e commitrequest.StreamEmit) error {
@@ -1900,6 +1894,12 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	if !ok {
 		return nil
 	}
+	kind, objectType := "stream", "STREAM"
+	if e.Limits.IsQueue {
+		kind, objectType = "queue", "QUEUE"
+	}
+	//msgcheck:allow the type and the name of an object are allowed in an error
+	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
 	if ev.HasName {
 		key, err := keyspace.StreamSchedByNameKey(uint64(s.id), tenant, ev.Name)
@@ -1914,7 +1914,8 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			r.emits = append(r.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
 			return nil
 		case found:
-			return dberr.New(reasons.NamedEventExists, "the tenant has a scheduled event with the same name in the stream, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then")
+			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+			return dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...)
 		}
 	}
 	visibleAt, scheduled, err := r.visibleAt(e.Schedule)
@@ -1933,7 +1934,8 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		}
 		if !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
 			testport.Scene(sceneTenantQuotaRejected)
-			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the stream, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), size, lim.MaxSizePerTenant))
+			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, lim.MaxSizePerTenant), meta...)
 		}
 	}
 	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
@@ -1953,7 +1955,8 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		}
 		if !fits(shardBytes(), size, lim.MaxSize) {
 			testport.Scene(sceneStreamFullRejected)
-			return dberr.New(reasons.StreamFull, fmt.Sprintf("the stream has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", shardBytes(), size, lim.MaxSize))
+			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+			return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, lim.MaxSize), meta...)
 		}
 	}
 	seq := s.shard.NextSeq
@@ -1986,7 +1989,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		}
 		sched := keyspace.StreamScheduled{
 			StreamEventRef: ref, Seq: seq, EmittedAt: r.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
-			HasName: ev.HasName, Name: ev.Name, Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			HasName: ev.HasName, Name: ev.Name, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 		}
 		if !r.addScheduled(s, t, ev.EventID, sched) {
 			return nil
@@ -1994,7 +1997,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	} else {
 		visible := keyspace.StreamByVisibleAtValue{
 			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
-			Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 		}
 		if !r.becomeVisible(s, t, seq, visibleAt, visible) {
 			return nil
@@ -2047,7 +2050,7 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 	if testport.Enabled && testport.Defect(defectCancelMakesVisible) {
 		byVisible := keyspace.StreamByVisibleAtValue{
 			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
-			Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 		}
 		if r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
 			r.putStats(t)
@@ -2112,22 +2115,14 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 	}
 	if t.has {
 		st := t.stats
-		if s.shard.VisibleCount < st.VisibleCount || s.shard.VisibleBytes < st.VisibleBytes || s.shard.ScheduledCount < st.ScheduledCount || s.shard.ScheduledBytes < st.ScheduledBytes || s.shard.UnmatchedCount < st.UnmatchedCount {
+		if s.shard.VisibleCount < st.VisibleCount || s.shard.VisibleBytes < st.VisibleBytes || s.shard.ScheduledCount < st.ScheduledCount || s.shard.ScheduledBytes < st.ScheduledBytes {
 			r.err = fmt.Errorf("stream %d has fewer events on the shard than a tenant has", s.id)
 			return
-		}
-		if st.UnmatchedCount > 0 {
-			at, seq, ok := r.firstUnmatched(s, t)
-			if !ok {
-				return
-			}
-			r.del(nil, keyspace.StreamShardUnmatchedKey(uint64(s.id), at, seq))
 		}
 		s.shard.VisibleCount -= st.VisibleCount
 		s.shard.VisibleBytes -= st.VisibleBytes
 		s.shard.ScheduledCount -= st.ScheduledCount
 		s.shard.ScheduledBytes -= st.ScheduledBytes
-		s.shard.UnmatchedCount -= st.UnmatchedCount
 		s.shardDirty = true
 		// The events of a Queue wait in the Queue, with no key among the
 		// oldest visible events.
@@ -2143,7 +2138,7 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 		delete(r.diff, k)
 	}
 	t.keys = nil
-	for _, w := range []*runWindow{t.byVisible(), t.bySeq(), t.schedByTime(), t.schedBySeq(), t.unmatched()} {
+	for _, w := range []*runWindow{t.byVisible(), t.bySeq(), t.schedByTime(), t.schedBySeq()} {
 		w.truncate()
 	}
 	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, keyspace.StreamTenantStats{}, true

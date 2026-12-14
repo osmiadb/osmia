@@ -754,7 +754,7 @@ func (v snapshotsAtReadsView) Get(key []byte) ([]byte, bool, error) {
 func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 
 	// Batch + EMIT at exact WritesMax and WritesMax+1.
 	batchKeyBytes, err := recordKey(tenant.Key{}, "batch-emit")
@@ -764,7 +764,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	// Measure the exact write charge of the EMIT once.
 	var batchEmitWrites int64
 	if err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
-		if _, err := it.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")); err != nil {
+		if _, err := it.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00')")); err != nil {
 			return Rollback, err
 		}
 		batchEmitWrites = it.tx.Statement(-1).Transaction().Writes()
@@ -775,7 +775,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	runBatch := func(over int) error {
 		var finalized bool
 		_, _, err := l.ExecuteBatch(t.Context(), Batch{
-			Steps: []Step{step("EMIT INTO s TYPE 'e' PAYLOAD X'00' RETURNING seq")},
+			Steps: []Step{step("EMIT INTO s (type, payload) VALUES ('e', X'00') RETURNING _seq")},
 			Fit: func(r []exec.Result) error {
 				if len(r[0].Rows) == 1 && !r[0].Rows[0][0].IsNull() {
 					finalized = true
@@ -825,7 +825,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch(t, l, step("CREATE STREAM s"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 
 	kvRecordBytes := func(name string) int64 {
 		t.Helper()
@@ -843,7 +843,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 	// 1. Interactive + EMIT with a response of 256 bytes.
 	itKey, _ := interactiveKey("it-metric", strings.Repeat("i", 256))
 	itKey.TTL = time.Second
-	if err := commitWith(t, l, itKey, step("EMIT INTO s TYPE 'e' PAYLOAD X'01'")); err != nil {
+	if err := commitWith(t, l, itKey, step("EMIT INTO s (type, payload) VALUES ('e', X'01')")); err != nil {
 		t.Fatal(err)
 	}
 	itKV := kvRecordBytes("it-metric")
@@ -852,7 +852,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 	// 2. Batch + EMIT where pre-commit response is 8 bytes and post-emit is 384 bytes.
 	var batchFinalized bool
 	if _, _, err := l.ExecuteBatch(t.Context(), Batch{
-		Steps: []Step{step("EMIT INTO s TYPE 'e' PAYLOAD X'02' RETURNING seq")},
+		Steps: []Step{step("EMIT INTO s (type, payload) VALUES ('e', X'02') RETURNING _seq")},
 		Fit: func(r []exec.Result) error {
 			if len(r[0].Rows) == 1 && !r[0].Rows[0][0].IsNull() {
 				batchFinalized = true

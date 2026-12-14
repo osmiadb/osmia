@@ -154,12 +154,12 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 			if o := cl.getServerInfo(t); o.code != 0 {
 				t.Errorf("GetServerInfo with an Authorization header = %v, want a response", o)
 			}
-			cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+			cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 			txRes, txErr := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: markerIdempotencyKey,
 				Steps: []*osmiav1.SqlStep{
 					{Sql: sql, Params: paramsOf(params...)},
-					sqlStep("EMIT INTO orders TYPE 'order_created' ORDERING KEY $p1 HEADERS MAP['source' => $p2] PAYLOAD $p3 VISIBLE AFTER INTERVAL '1 minute' NAMED $p4",
+					sqlStep("EMIT INTO orders (type, payload) VALUES ('order_created', $p3) ORDERING KEY $p1 HEADERS MAP['source' => $p2] VISIBLE AFTER INTERVAL '1 minute' NAMED $p4",
 						stringValue(markerOrderingKey), stringValue(markerHeaderValue), bytesValue([]byte(markerPayload)...), stringValue(markerEventName)),
 					sqlStep("ACK ON w $p1", stringValue(markerReceipt)),
 				},

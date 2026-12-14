@@ -47,7 +47,7 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s"))
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1), (2), (3)"))
 
 			req := sqlBatch("SELECT id FROM t ORDER BY id", "EXPLAIN SELECT id FROM t")
@@ -84,7 +84,7 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 				"INSERT INTO t (id) VALUES (9)",
 				"EXPLAIN INSERT INTO t (id) VALUES (9)",
 				"DELETE FROM t WHERE id = 1",
-				"EMIT INTO s TYPE 'e'",
+				"EMIT INTO s (type) VALUES ('e')",
 			} {
 				req := sqlBatch("SELECT id FROM t", sql)
 				req.ReadOnly = true
@@ -190,7 +190,7 @@ func TestATransactionCannotReadASystemView(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM system.tables"}); got.code != 0 {
 				t.Fatalf("Query of system.tables = %v", got)
 			}
@@ -202,7 +202,7 @@ func TestATransactionCannotReadASystemView(t *testing.T) {
 				"WITH v AS (SELECT table_name FROM system.tables) SELECT count(*) FROM v",
 				"EXPLAIN SELECT count(*) FROM system.tables",
 				"INSERT INTO t (id) SELECT count(*) FROM system.tables",
-				"EMIT INTO ev TYPE table_name PAYLOAD X'' FROM system.tables",
+				"EMIT INTO ev (type, payload) VALUES (table_name, X'') FROM system.tables",
 			} {
 				for _, tc := range []struct {
 					what string

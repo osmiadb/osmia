@@ -118,7 +118,7 @@ func TestOrderBySwitchChecksItsBranches(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createRanked), sqlStep("CREATE STREAM ranked_events"))
+			cl.execDDL(t, sqlStep(createRanked), sqlStep("CREATE STREAM ranked_events (type Nullable(STRING), payload Nullable(BYTES))"))
 			if got := cl.queryIDs(t, manyBranches(64), map[string]*osmiav1.Value{"s": stringValue("b63")}); len(got) != 0 {
 				t.Errorf("a switch of 64 branches on an empty table = %v, want no row", got)
 			}
@@ -134,7 +134,7 @@ func TestOrderBySwitchChecksItsBranches(t *testing.T) {
 				{"a switch in a subquery", "SELECT id FROM ranked WHERE id IN (SELECT r.id FROM ranked AS r ORDER BY SWITCH $s WHEN 'a' THEN r.id END)", "INVALID_REQUEST"},
 				{"a switch in WITH", "WITH w AS (SELECT id FROM ranked ORDER BY SWITCH $s WHEN 'a' THEN id END) SELECT id FROM w", "INVALID_REQUEST"},
 				{"a switch in INSERT ... SELECT", "INSERT INTO ranked (id, score, name) SELECT id + 10, score, name FROM ranked ORDER BY SWITCH $s WHEN 'a' THEN id END", "INVALID_REQUEST"},
-				{"a switch in EMIT ... FROM", "EMIT INTO ranked_events TYPE name PAYLOAD X'' FROM ranked ORDER BY SWITCH $s WHEN 'a' THEN id END", "INVALID_REQUEST"},
+				{"a switch in EMIT ... FROM", "EMIT INTO ranked_events (type, payload) VALUES (name, X'') FROM ranked ORDER BY SWITCH $s WHEN 'a' THEN id END", "INVALID_REQUEST"},
 			} {
 				p := map[string]*osmiav1.Value{"s": stringValue("a")}
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: tc.sql, Params: p})

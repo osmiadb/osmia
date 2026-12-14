@@ -265,10 +265,9 @@ func TestAlterEventsTakesOnlyActionsOnTheDefinition(t *testing.T) {
 	}
 }
 
-// CREATE CONSUMER with START AT or WITH takes max_inflight_per_tenant on a
-// Stream with TENANT KEY and max_inflight on a Stream without it. The form
-// without both, which is also the untyped form, takes
-// max_inflight_per_tenant on each Stream.
+// CREATE CONSUMER takes max_inflight_per_tenant on a Stream with TENANT KEY
+// and max_inflight on a Stream without it, with START AT and WITH, and
+// without them.
 func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 	tenantStream := catalog.NewStream(10)
 	def := catalog.NewTable(10)
@@ -285,7 +284,7 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 		startMicros, deferAt int64
 	}{
 		{"CREATE CONSUMER c ON paid", 16, 0, catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON changed", 16, 0, catalog.StartLatest, 0, 100},
+		{"CREATE CONSUMER c ON changed", 0, 16, catalog.StartLatest, 0, 100},
 		{"CREATE CONSUMER c ON paid START AT EARLIEST", 16, 0, catalog.StartEarliest, 0, 100},
 		{"CREATE CONSUMER c ON changed START AT LATEST", 0, 16, catalog.StartLatest, 0, 100},
 		{"CREATE CONSUMER c ON changed WITH (max_inflight = 9, max_defer = 3)", 0, 9, catalog.StartLatest, 0, 3},

@@ -2,33 +2,15 @@ package catalog
 
 import (
 	"fmt"
-	"strings"
 
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
-// A Consumer receives the events of one Stream whose TYPE matches its
-// filter. The filter is a pattern of TYPEs in the notation of AMQP topics:
-// segments that '.' separates, each a word, '*', which matches one segment,
-// or '#', which matches zero or more segments. A TYPE of an event that the
-// DB emits begins with '_', and a filter can name such TYPEs too.
-//
-// The definition of a Consumer has the ID and the name of its Stream, and
-// the definition of the Stream has an AttachedConsumer for each of its
-// Consumers, with the filter. A DROP of the Stream so finds its Consumers in
-// every namespace, and a CREATE CONSUMER on a 'WORKQUEUE' Stream compares
-// the filter of the new Consumer with the filters of the others, without
-// reading their definitions.
-
-// The bounds of a filter.
-const (
-	// FilterMaxBytes is the longest filter, as the longest TYPE.
-	FilterMaxBytes = 255
-	// FilterMaxSegments is the most segments of a filter, as of a TYPE.
-	FilterMaxSegments = 16
-)
+// A Consumer receives every event of one Stream. The definition of a
+// Consumer has the ID and the name of its Stream, and the definition of the
+// Stream has an AttachedConsumer for each of its Consumers. A DROP of the
+// Stream so finds its Consumers in every namespace without reading their
+// definitions.
 
 // The bounds of the settings of a Consumer and of a Queue, in their units:
 // microseconds for a time, and bytes for a size.
@@ -68,8 +50,7 @@ type ConsumerStartAt uint8
 
 // The places where a Consumer starts.
 const (
-	// StartEarliest starts at the first event that the Stream keeps. A
-	// Consumer of a 'WORKQUEUE' Stream starts there.
+	// StartEarliest starts at the first event that the Stream keeps.
 	StartEarliest ConsumerStartAt = iota + 1
 	// StartLatest starts at the first event that becomes visible after the
 	// Consumer is created.
@@ -90,7 +71,6 @@ type Consumer struct {
 	Stream       ObjectID
 	StreamSchema string
 	StreamName   string
-	Filter       string
 	StartAt      ConsumerStartAt
 	// StartAtMicros is the time of StartTime, in microseconds since the
 	// Unix epoch, and 0 for another StartAt.
@@ -122,7 +102,6 @@ type AttachedConsumer struct {
 	Namespace ObjectID
 	Schema    string
 	Name      string
-	Filter    string
 }
 
 // Full returns the name of the Consumer with its namespace.
@@ -148,7 +127,7 @@ func (c *Consumer) Clone() *Consumer {
 func (c *Consumer) StreamFull() string { return c.StreamSchema + "." + c.StreamName }
 
 // validate checks that c is a definition that a build can read and write:
-// it has an object ID and a Stream, a valid filter, a known start, and each
+// it has an object ID and a Stream, a known start, and each
 // setting within its bounds.
 func (c *Consumer) validate() error {
 	switch {
@@ -156,8 +135,6 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer has the object ID 0")
 	case c.Stream == 0 || c.StreamSchema == "" || c.StreamName == "":
 		return fmt.Errorf("the consumer %d has no stream", c.ID)
-	case CheckFilter(c.Filter) != nil:
-		return fmt.Errorf("the consumer %d has a filter that is not valid", c.ID)
 	case c.StartAt != StartEarliest && c.StartAt != StartLatest && c.StartAt != StartTime:
 		return fmt.Errorf("the consumer %d has a start_at that this build does not know", c.ID)
 	case c.StartAt != StartTime && c.StartAtMicros != 0:
@@ -213,7 +190,7 @@ func (d delivery) validate(owner string) error {
 }
 
 // validateAttached checks the Consumers of the Stream s: each has an object
-// ID, a namespace, a name, and a valid filter, and the IDs grow.
+// ID, a namespace, and a name, and the IDs grow.
 func (s *Stream) validateAttached() error {
 	var last ObjectID
 	for _, a := range s.Consumers {
@@ -222,8 +199,6 @@ func (s *Stream) validateAttached() error {
 			return fmt.Errorf("the stream %d has the consumer %d after the consumer %d", s.ID, a.ID, last)
 		case a.Namespace == 0 || a.Schema == "" || a.Name == "":
 			return fmt.Errorf("the stream %d has the consumer %d with no name", s.ID, a.ID)
-		case CheckFilter(a.Filter) != nil:
-			return fmt.Errorf("the stream %d has the consumer %d with a filter that is not valid", s.ID, a.ID)
 		}
 		last = a.ID
 	}
@@ -236,7 +211,6 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		StreamId:               uint64(c.Stream),
 		StreamSchema:           c.StreamSchema,
 		StreamName:             c.StreamName,
-		Filter:                 c.Filter,
 		StartAtMicros:          c.StartAtMicros,
 		MaxInflightPerTenant:   c.MaxInflightPerTenant,
 		MaxInflight:            c.MaxInflight,
@@ -269,7 +243,6 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) *Consumer {
 		Stream:               ObjectID(msg.GetStreamId()),
 		StreamSchema:         msg.GetStreamSchema(),
 		StreamName:           msg.GetStreamName(),
-		Filter:               msg.GetFilter(),
 		StartAtMicros:        msg.GetStartAtMicros(),
 		MaxInflightPerTenant: msg.GetMaxInflightPerTenant(),
 		MaxInflight:          msg.GetMaxInflight(),
@@ -307,7 +280,6 @@ func attachedMessages(list []AttachedConsumer) []*internalv1.AttachedConsumer {
 			NamespaceId:  uint64(a.Namespace),
 			SchemaName:   a.Schema,
 			ConsumerName: a.Name,
-			Filter:       a.Filter,
 		}
 	}
 	return out
@@ -325,171 +297,7 @@ func attached(msgs []*internalv1.AttachedConsumer) []AttachedConsumer {
 			Namespace: ObjectID(m.GetNamespaceId()),
 			Schema:    m.GetSchemaName(),
 			Name:      m.GetConsumerName(),
-			Filter:    m.GetFilter(),
 		}
 	}
 	return out
-}
-
-// CheckFilter checks the filter of a Consumer: 1 to FilterMaxBytes bytes, 1
-// to FilterMaxSegments segments that '.' separates, each '*', '#', or one
-// or more of the lower case letters, the digits, '_', and '-'. A filter that
-// breaks them fails with INVALID_VALUE.
-func CheckFilter(f string) error {
-	switch {
-	case f == "":
-		return dberr.New(reasons.InvalidValue, "the filter is empty; write '#' for every TYPE")
-	case len(f) > FilterMaxBytes:
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the filter has %d bytes, more than the limit of %d bytes", len(f), FilterMaxBytes))
-	}
-	segments := strings.Split(f, ".")
-	if len(segments) > FilterMaxSegments {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the filter has %d segments, more than the limit of %d segments", len(segments), FilterMaxSegments))
-	}
-	for i, seg := range segments {
-		switch {
-		case seg == "":
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the segment %d of the filter is empty; write a word, *, or # between two dots", i+1))
-		case seg == "*" || seg == "#":
-		case strings.IndexFunc(seg, func(r rune) bool { return !wordChar(r) }) >= 0:
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the segment %d of the filter is neither *, #, nor a word; a word has the lower case letters, the digits, _, and -", i+1))
-		}
-	}
-	return nil
-}
-
-// wordChar reports whether r is a character of a word of a TYPE: a lower
-// case letter, a digit, '_', or '-'.
-func wordChar(r rune) bool {
-	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-'
-}
-
-// MatchTopic reports whether the valid filter matches the TYPE eventType.
-func MatchTopic(filter, eventType string) bool {
-	return matchSegments(strings.Split(filter, "."), strings.Split(eventType, "."))
-}
-
-// matchSegments reports whether the segments of a filter f match the
-// segments t of a TYPE. ok[j] says that the filter segments read so far
-// match t[:j]. Each step reads one filter segment, so it takes
-// len(f)*len(t) steps.
-func matchSegments(f, t []string) bool {
-	ok := make([]bool, len(t)+1)
-	ok[0] = true
-	next := make([]bool, len(t)+1)
-	for _, seg := range f {
-		clear(next)
-		for j := range ok {
-			switch {
-			case seg == "#":
-				// '#' takes t[:j] at j and each segment after it.
-				next[j] = next[j] || ok[j] || j > 0 && next[j-1]
-			case j < len(t) && ok[j] && (seg == "*" || seg == t[j]):
-				next[j+1] = true
-			}
-		}
-		ok, next = next, ok
-	}
-	return ok[len(t)]
-}
-
-// FiltersOverlap reports whether some TYPE matches both of the valid
-// filters a and b. The TYPE has 1 to FilterMaxSegments segments and at most
-// FilterMaxBytes bytes, so two filters that only a longer TYPE matches do
-// not overlap.
-//
-// The shortest TYPE that both match comes from a table over (i, j, n): the
-// fewest bytes of n segments, each with the '.' after it, that match a[i:]
-// and b[j:] together. A segment of the TYPE is a word of a or of b, or "x"
-// where both have '*' or '#'. The table has at most 17*17*17 cells.
-func FiltersOverlap(a, b string) bool {
-	sa, sb := strings.Split(a, "."), strings.Split(b, ".")
-	o := overlap{a: sa, b: sb, memo: map[[3]int]int{}}
-	for n := 1; n <= FilterMaxSegments; n++ {
-		if o.cost(0, 0, n) <= FilterMaxBytes+1 {
-			return true
-		}
-	}
-	return false
-}
-
-// noTopic is a cost larger than that of every TYPE.
-const noTopic = 1 << 30
-
-// overlap holds the table of FiltersOverlap.
-type overlap struct {
-	a, b []string
-	memo map[[3]int]int
-}
-
-// cost returns the fewest bytes of exactly n segments, each with the '.'
-// after it, that match both a[i:] and b[j:], or noTopic.
-func (o *overlap) cost(i, j, n int) int {
-	key := [3]int{i, j, n}
-	if c, ok := o.memo[key]; ok {
-		return c
-	}
-	c := o.compute(i, j, n)
-	o.memo[key] = c
-	return c
-}
-
-func (o *overlap) compute(i, j, n int) int {
-	endA, endB := i == len(o.a), j == len(o.b)
-	if endA && endB {
-		if n == 0 {
-			return 0
-		}
-		return noTopic
-	}
-	best := noTopic
-	// A '#' that matches no more segments.
-	if !endA && o.a[i] == "#" {
-		best = min(best, o.cost(i+1, j, n))
-	}
-	if !endB && o.b[j] == "#" {
-		best = min(best, o.cost(i, j+1, n))
-	}
-	if n == 0 {
-		return best
-	}
-	// One segment of the TYPE, which a[i] and b[j] match. A '#' stays to
-	// match more segments.
-	seg, ok := segment(o.a, i, o.b, j)
-	if !ok {
-		return best
-	}
-	ni, nj := i+1, j+1
-	if o.a[i] == "#" {
-		ni = i
-	}
-	if o.b[j] == "#" {
-		nj = j
-	}
-	if rest := o.cost(ni, nj, n-1); rest < noTopic {
-		best = min(best, seg+1+rest)
-	}
-	return best
-}
-
-// segment returns the length of the shortest segment that both a[i] and
-// b[j] match, and false when none does or when a filter has no segment
-// left.
-func segment(a []string, i int, b []string, j int) (int, bool) {
-	if i == len(a) || j == len(b) {
-		return 0, false
-	}
-	x, y := a[i], b[j]
-	wildX, wildY := x == "*" || x == "#", y == "*" || y == "#"
-	switch {
-	case wildX && wildY:
-		return 1, true
-	case wildX:
-		return len(y), true
-	case wildY:
-		return len(x), true
-	case x == y:
-		return len(x), true
-	}
-	return 0, false
 }

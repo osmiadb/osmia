@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -209,10 +208,8 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 		return nil, err
 	}
 	out := make([]metrics.Stream, len(defs))
-	oldest := make([]int64, len(defs))
 	for i, d := range defs {
 		out[i] = metrics.Stream{SchemaName: d.schema, StreamName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes}
-		oldest[i] = math.MaxInt64
 	}
 	for _, sh := range n.dataShards {
 		v, err := sh.machine.Views().View()
@@ -229,35 +226,10 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 			count, size := stats.Events()
 			out[i].Events += count
 			out[i].SizeBytes += size
-			out[i].UnmatchedEvents += stats.UnmatchedCount
-			key, _, found, err := firstKey(v, keyspace.StreamShardUnmatchedSpan(id))
-			if err != nil {
-				return nil, errors.Join(err, v.Close())
-			}
-			if found {
-				_, at, _, err := keyspace.DecodeStreamShardUnmatchedKey(key)
-				if err != nil {
-					return nil, errors.Join(err, v.Close())
-				}
-				oldest[i] = min(oldest[i], at)
-			}
 			out[i].EmittedEvents += n.emittedSinceLead(sh, streams, id)
 		}
 		if err := v.Close(); err != nil {
 			return nil, err
-		}
-	}
-	now := n.o.Clock.Now()
-	for i, d := range defs {
-		// Only the visible events of a 'WORKQUEUE' Stream count as
-		// unmatched.
-		if d.def.Retention != catalog.RetentionWorkQueue {
-			out[i].UnmatchedEvents = 0
-			continue
-		}
-		if oldest[i] != math.MaxInt64 {
-			out[i].HasOldestUnmatched = true
-			out[i].OldestUnmatchedAge = max(0, now.Sub(time.UnixMicro(oldest[i])))
 		}
 	}
 	return out, nil

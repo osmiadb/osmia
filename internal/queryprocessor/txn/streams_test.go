@@ -23,18 +23,18 @@ import (
 // that it keeps.
 func TestTheEventsOfATransactionCountInItsWrites(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	e := logentry.StreamEvent{Type: "e"}
+	e := logentry.StreamEvent{}
 	half := account.WritesMax / 2
-	if got, err := tx.Emit(1, "public.s", e, commitrequest.Schedule{}, half); err != nil || got != (Emitted{Index: 0}) {
+	if got, err := tx.Emit(1, catalog.ObjectStream, "public.s", e, commitrequest.Schedule{}, half); err != nil || got != (Emitted{Index: 0}) {
 		t.Fatalf("the first event = %+v, %v, want the index 0", got, err)
 	}
-	if got, err := tx.Emit(1, "public.s", e, commitrequest.Schedule{}, half); err != nil || got != (Emitted{Index: 1}) {
+	if got, err := tx.Emit(1, catalog.ObjectStream, "public.s", e, commitrequest.Schedule{}, half); err != nil || got != (Emitted{Index: 1}) {
 		t.Fatalf("the second event = %+v, %v, want the index 1", got, err)
 	}
 	if err := tx.Recount(); err != nil {
 		t.Errorf("after two events: %v", err)
 	}
-	_, err := tx.Emit(1, "public.s", e, commitrequest.Schedule{}, 1)
+	_, err := tx.Emit(1, catalog.ObjectStream, "public.s", e, commitrequest.Schedule{}, 1)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxTooLarge {
 		t.Fatalf("an event over the limit = %v, want TX_TOO_LARGE", err)
 	}
@@ -98,8 +98,8 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	held := [16]byte{0xff}
 	tx := New(newSnapshot(7, string(key), string(keyspace.EncodeStreamEventIDValue(held))), &counter{}, request(t))
 	emit := func(name string, id byte, ignore bool) (Emitted, error) {
-		e := logentry.StreamEvent{EventID: [16]byte{id}, Type: "e", HasName: true, Name: name}
-		return tx.Emit(stream, "public.s", e, scheduled(uint64(id), ignore), 10)
+		e := logentry.StreamEvent{EventID: [16]byte{id}, HasName: true, Name: name}
+		return tx.Emit(stream, catalog.ObjectStream, "public.s", e, scheduled(uint64(id), ignore), 10)
 	}
 	exists := func(what string, err error) {
 		t.Helper()
@@ -191,7 +191,7 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 		t.Errorf("the operations are %+v, want %+v", ops, want)
 	}
 	full := New(newSnapshot(7), &counter{}, request(t))
-	if _, err := full.Emit(1, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax); err != nil {
+	if _, err := full.Emit(1, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax); err != nil {
 		t.Fatal(err)
 	}
 	err = full.Cancel(r)
@@ -206,7 +206,7 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 // results of the transaction.
 func TestTheCommitFailsWhenTheAdjudicatorIgnoresAnEvent(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	if _, err := tx.Emit(1, "public.s", logentry.StreamEvent{Type: "e", HasName: true, Name: "n"}, scheduled(1, true), 10); err != nil {
+	if _, err := tx.Emit(1, catalog.ObjectStream, "public.s", logentry.StreamEvent{HasName: true, Name: "n"}, scheduled(1, true), 10); err != nil {
 		t.Fatal(err)
 	}
 	finalize := tx.finalize()
@@ -238,10 +238,10 @@ func TestOnlyAnEventThatCanStayScheduledHoldsItsName(t *testing.T) {
 		{commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1}, true},
 	} {
 		name := fmt.Sprintf("n%d", i)
-		if _, err := tx.Emit(1, "public.s", logentry.StreamEvent{EventID: [16]byte{byte(2 * i)}, Type: "e", HasName: true, Name: name}, c.sch, 10); err != nil {
+		if _, err := tx.Emit(1, catalog.ObjectStream, "public.s", logentry.StreamEvent{EventID: [16]byte{byte(2 * i)}, HasName: true, Name: name}, c.sch, 10); err != nil {
 			t.Fatal(err)
 		}
-		got, err := tx.Emit(1, "public.s", logentry.StreamEvent{EventID: [16]byte{byte(2*i + 1)}, Type: "e", HasName: true, Name: name}, scheduled(1, true), 10)
+		got, err := tx.Emit(1, catalog.ObjectStream, "public.s", logentry.StreamEvent{EventID: [16]byte{byte(2*i + 1)}, HasName: true, Name: name}, scheduled(1, true), 10)
 		if err != nil || got.Ignored != c.holds {
 			t.Errorf("an EMIT of the name of an event with the schedule %+v = %+v, %v, want Ignored %t", c.sch, got, err, c.holds)
 		}
@@ -277,7 +277,7 @@ func TestStreamEventAtReadsTheEventOfTheSnapshot(t *testing.T) {
 	if _, err := tx.StreamEventAt(3, key, 6); err == nil {
 		t.Fatal("StreamEventAt of a position with no event returned no error")
 	}
-	_, _ = tx.Emit(1, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax+1)
+	_, _ = tx.Emit(1, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax+1)
 	if _, err := tx.StreamEventAt(3, key, 5); err == nil {
 		t.Fatal("StreamEventAt after the transaction failed returned no error")
 	}

@@ -26,7 +26,7 @@ func CreateConsumer(tx Txn, ns catalog.ObjectID, schema, name string, c *catalog
 		return err
 	}
 	st = st.Clone()
-	st.Consumers = append(st.Consumers, catalog.AttachedConsumer{ID: c.ID, Namespace: ns, Schema: schema, Name: name, Filter: c.Filter})
+	st.Consumers = append(st.Consumers, catalog.AttachedConsumer{ID: c.ID, Namespace: ns, Schema: schema, Name: name})
 	target, err := catalog.EncodeNameTarget(c.Object())
 	if err != nil {
 		return err

@@ -301,7 +301,7 @@ const (
 // server process of the test-only build counts them, and the process writes
 // them when it ends without a kill (batchScenes).
 const (
-	// SceneStreamFull is an EMIT that a Stream rejects with STREAM_FULL,
+	// SceneStreamFull is an EMIT that a Stream rejects with BUFFER_FULL,
 	// because its max_size on the shard has no room for the event.
 	SceneStreamFull = "stream_full_rejected"
 	// SceneStreamDropOldest is a committed entry that deletes the oldest

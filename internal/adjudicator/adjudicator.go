@@ -199,18 +199,27 @@
 // redelivery or are deferred have no state in memory: the key of the
 // earliest such event of each tenant (keyspace.ConsumerWaitDueKey) says which
 // tenants have such events that are due, and a decision visits them with
-// the members of the ring, in the same cyclic order. At each tenant, the
-// candidates are its due waiting events and, when the tenant has room for a
-// first delivery, its first event that waits in each band and whose ordering
-// key no event in process holds; a decision delivers the candidate with the
-// smallest place in the queue: an event in process keeps the place that it
-// had when it waited for its first delivery.
-// A decision reads a bounded number of keys: the scan of a tenant goes on from
-// a cursor past the events whose ordering keys are held, and a decision that
-// reaches the read bound keeps the cursor on that tenant so the next decision
-// resumes there. An entry that releases an ordering key of the tenant, or adds
-// an event below the cursor, resets it. A ConsumerDeliver for one tenant
-// visits that tenant alone, and leaves the cursor of the other tenants.
+// the members of the ring, in the same cyclic order. Those keys are in the
+// order of their times: when one read of them does not hold every due
+// tenant, the decision walks the tenants in KV from the cursor instead. At
+// each tenant, the candidates are its due waiting events and, when the
+// tenant has room for a first delivery, its first event that waits in
+// either band and whose ordering key no event in process holds; a decision
+// delivers the candidate with the smallest place in the queue: an event in
+// process keeps the place that it had when it waited for its first
+// delivery.
+// A decision reads a bounded number of keys. It reads all the due waiting
+// events of a tenant that it visits, which max_inflight_per_tenant or
+// max_inflight bounds, and visits no other tenant once it reached the
+// bound. The scan of the events of a tenant that wait for a delivery walks
+// both bands together in the order of their places, and goes on from a
+// cursor past the events whose ordering keys are held: the cursor is a
+// place, as a key of the band in the Stream. A decision that reaches the
+// read bound after it read one key of the scan keeps the cursor on that
+// tenant so the next decision resumes there. An entry that releases an
+// ordering key of the tenant, or adds an event in either band below the
+// cursor, resets it. A ConsumerDeliver for one tenant visits that tenant
+// alone, and leaves the cursor of the other tenants.
 // While the active tenants of the schedulers of the shard fit within their
 // memory budget (16 MiB, and 64 KiB with the small thresholds of the
 // test-only build), the scheduler holds them in a key-ordered ring and parks

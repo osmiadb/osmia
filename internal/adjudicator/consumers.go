@@ -41,7 +41,10 @@ const (
 	walkReads  = 8
 	// maxVisits is the most tenants that one decision of the deliveries
 	// visits, and maxScan the most keys of the events that one decision of
-	// the deliveries or of a backfill reads.
+	// the deliveries or of a backfill reads before it stops. A decision of
+	// the deliveries reads all the due waiting events of a tenant that it
+	// visits, and one key of the scan of the tenant at least, past
+	// maxScan.
 	maxVisits = 4096
 	maxScan   = 4096
 	// maxConsumerChanges is the most events that one ConsumerExpire or one
@@ -243,9 +246,10 @@ type consumerSched struct {
 	loaded bool
 	walk   []byte
 	// overflow is true when members are dropped and decisions walk KV.
-	// cursor is the next position on the key circle in both modes, and in
-	// walking mode also holds a 0x02 pending key when a scan stopped at
-	// maxScan inside a tenant.
+	// cursor is the next position on the key circle in both modes, and
+	// after a decision that walks the tenants also holds a cursor of the
+	// scan of a tenant (a 0x02 pending key) when the scan stopped at maxScan
+	// inside the tenant.
 	overflow bool
 	cursor   []byte
 	// idle is where an unbroken run of zero-delivery walks began,
@@ -273,10 +277,10 @@ type consumerSched struct {
 // schedTenant is an active tenant held in memory while !consumerSched.overflow.
 type schedTenant struct {
 	part string
-	// skip is the cursor of the scan for the oldest event in the Stream
-	// that a delivery can take, or nil: every pending event of the tenant
-	// in the band in the Stream whose key is below skip has an ordering key
-	// that an event in process holds.
+	// skip is the cursor of the scan for the oldest event that a delivery
+	// can take, a key of the band in the Stream, or nil: every pending event
+	// of the tenant in either band whose place is below skip has an
+	// ordering key that an event in process holds.
 	skip   []byte
 	lag    bool
 	parked bool
@@ -680,6 +684,7 @@ type consumers struct {
 	maxBytes         int64
 	maxShardInflight uint64
 	maxVisits        int
+	maxScan          int
 	// metrics counts what the entries did to the events of the Consumers.
 	metrics Metrics
 }
@@ -692,6 +697,7 @@ func newConsumers(source ConsumerSource, ready func([]uint64), catalog logentry.
 		maxBytes:         testport.Threshold(int64(maxSchedBytes), int64(smallSchedBytes)),
 		maxShardInflight: MaxShardInflight,
 		maxVisits:        maxVisits,
+		maxScan:          maxScan,
 	}
 	if source == nil {
 		c.set = noConsumers{catalog: catalog}
@@ -1059,10 +1065,10 @@ type runConsumer struct {
 	timers    []timerOp
 	// notify is true when the Consumer can deliver more after the run.
 	notify bool
-	// skips holds the cursors of the scans that a ring-mode decision moved,
-	// released the tenants whose ordering keys the run released, and
-	// inserted the lowest key of an event in the band in the Stream that the
-	// run made wait for a delivery, for each tenant.
+	// skips holds the cursors of the scans that a decision moved, released
+	// the tenants whose ordering keys the run released, and inserted the
+	// lowest place of an event that the run made wait for a delivery in
+	// either band, as a key of the band in the Stream, for each tenant.
 	skips    map[string][]byte
 	released map[string]bool
 	inserted map[string][]byte
@@ -1096,11 +1102,15 @@ type runCTenant struct {
 	scans [numWindowKinds]*runWindow
 }
 
-// timerOp is a change of the deadline of a delivery: its new timer, or its
-// removal when t is nil.
+// timerOp is a change of the deadline of a delivery: its new timer, or the
+// removal of its timer in the band band when t is nil. The removal names the
+// band, so that the move of a delivery to the band out of the Stream, which
+// gives it its new timer before it deletes its record in the Stream, keeps
+// the new timer.
 type timerOp struct {
-	id [16]byte
-	t  *timer
+	id   [16]byte
+	band keyspace.ConsumerBand
+	t    *timer
 }
 
 // ringPlan is what a decision of the deliveries did to the scheduler: the
@@ -1401,13 +1411,12 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 		return false
 	}
 	part := string(t.part)
-	if b == keyspace.BandInStream {
-		if low, ok := c.inserted[part]; !ok || bytes.Compare(key, low) < 0 {
-			c.inserted[part] = key
-		}
-		if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(key, skip) < 0 {
-			c.skips[part] = nil
-		}
+	at := t.atBand(keyspace.BandInStream, key)
+	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
+		c.inserted[part] = at
+	}
+	if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
+		c.skips[part] = nil
 	}
 	c.unparkInPlan(part)
 	n := t.stats.Band(b)
@@ -1548,13 +1557,15 @@ func (r *streamRun) stateKey(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 
 // putActive writes the record f of the event id of t, a tenant of c, in
 // process in the band b, in place of the record old, or as a new record
-// when old is nil, with its key by state, and counts it.
+// when old is nil, with its key by state, and counts it. It writes the
+// counts of t when they changed.
 func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight, old *keyspace.ConsumerInflight) bool {
 	key, err := keyspace.ConsumerActiveKey(c.id, t.tenant, b, id)
 	if err != nil {
 		r.err = err
 		return false
 	}
+	before := t.stats
 	wasWaiting := t.stats.Waiting() > 0
 	moved := old == nil || old.State != f.State || old.DueAt != f.DueAt
 	if old != nil && moved {
@@ -1611,12 +1622,14 @@ func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	if !r.syncWait(c, t, wasWaiting, removedAt, addedAt) {
 		return false
 	}
-	r.putCStats(c, t)
+	if t.stats != before {
+		r.putCStats(c, t)
+	}
 	switch {
 	case f.Delivering():
 		c.timers = append(c.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: f.Event.Seq, index: -1}})
 	case old != nil && old.Delivering():
-		c.timers = append(c.timers, timerOp{id: id})
+		c.timers = append(c.timers, timerOp{id: id, band: b})
 	}
 	if waiting(f) && f.DueAt <= r.now {
 		c.unparkInPlan(string(t.part))
@@ -1676,7 +1689,7 @@ func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.Consu
 	c.meta.ShardInProcessCount--
 	if f.Delivering() {
 		c.meta.ShardDeliveringCount--
-		c.timers = append(c.timers, timerOp{id: id})
+		c.timers = append(c.timers, timerOp{id: id, band: b})
 	}
 	var removedAt *int64
 	if waiting(f) {
@@ -2315,7 +2328,8 @@ func (r *streamRun) truncateConsumers(s *runStream, t *runTenant) bool {
 }
 
 // deleteCTenant deletes the state of c for the tenant t with one range, and
-// the keys under the keys of the shard and of the Stream that name t.
+// the keys under the keys of the shard and of the Stream that name t. The
+// deadlines that the run gave the deliveries of t before end with them.
 func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	st := t.stats
 	if t.has {
@@ -2363,10 +2377,9 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	t.has, t.stats = false, keyspace.ConsumerTenantStats{}
 	r.truncated = append(r.truncated, span)
 	r.writes = append(r.writes, commitrequest.Range{Lower: span.Start, Upper: span.End})
-	c.truncated[string(t.part)] = true
-	c.skips[string(t.part)] = nil
-	c.touched[string(t.part)] = true
-	c.notify = true
+	part := string(t.part)
+	c.truncated[part], c.skips[part], c.touched[part], c.notify = true, nil, true, true
+	c.timers = slices.DeleteFunc(c.timers, func(op timerOp) bool { return op.t != nil && op.t.part == part })
 	return true
 }
 
@@ -3640,7 +3653,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 			return false, false
 		}
 		for _, x := range cands {
-			if r.scanned >= maxScan || (x.take && added == limit) {
+			if r.scanned >= r.c.cons.maxScan || (x.take && added == limit) {
 				return false, true
 			}
 			r.scanned++
@@ -3860,81 +3873,164 @@ func (c *runConsumer) skipOf(part string) []byte {
 	return nil
 }
 
-// unlockedHead returns the oldest event of t, a tenant of c, that waits for
-// a delivery in the band b and whose ordering key no event in process
-// holds, scanning from start and stopping early when bound is not nil and
-// every remaining pending event has a later place than bound. While the
-// SEEK of t gives events in later entries, an event of the band in the
-// Stream after the cursor of its backfill waits for them: the scan stops
-// there too (seekGate). nextSkip is the cursor past the held events scanned
-// so far.
-func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, start []byte, bound *keyspace.ConsumerQueuePos) (kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
-	pos := start
-	newest := consumerDefect(defectOutOfOrder)
-	var gate []byte
-	if b == keyspace.BandInStream {
-		var err error
-		if gate, err = seekGate(c, t); err != nil {
-			r.err = err
-			return kv, nil, 0, false
+// bandScan is the scan of the events of one band of a tenant that wait for
+// a delivery: the keys that it read and did not pass yet, and the key from
+// which the range goes on after them, or nil at its end. from is where the
+// scan starts, before its first read. gate is the seekGate of the band, or
+// nil.
+type bandScan struct {
+	band    keyspace.ConsumerBand
+	from    []byte
+	gate    []byte
+	loaded  bool
+	entries []commitrequest.KeyValue
+	next    []byte
+}
+
+// unread reports whether the next key of s needs a read of the range.
+func (s *bandScan) unread() bool {
+	return !s.loaded || (len(s.entries) == 0 && s.next != nil)
+}
+
+// scanHead returns the first key of s that the scan did not pass, which it
+// reads from the range of the band of t when it passed every key that it
+// read. has is false at the end of the range, or after the gate of s.
+func (r *streamRun) scanHead(t *runCTenant, s *bandScan) (kv commitrequest.KeyValue, has, ok bool) {
+	for s.unread() {
+		pos := s.next
+		if !s.loaded {
+			pos = s.from
 		}
-	}
-	for {
-		entries, next, ok := r.fromWindow(t, pendingWindow+int(b), pos)
+		entries, next, ok := r.fromWindow(t, pendingWindow+int(s.band), pos)
 		if !ok {
-			return kv, nil, 0, false
+			return kv, false, false
 		}
-		var found *commitrequest.KeyValue
-		for _, e := range entries {
-			if gate != nil && bytes.Compare(e.Key, gate) > 0 {
-				if found != nil {
-					return *found, append(bytes.Clone(found.Key), 0), scanFound, true
-				}
-				return kv, pos, scanNone, true
-			}
-			_, _, _, place, _, err := keyspace.DecodeConsumerPendingKey(e.Key)
-			if err != nil {
-				r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-				return kv, nil, 0, false
-			}
-			if bound != nil && place.Compare(*bound) > 0 {
-				return kv, pos, scanNone, true
-			}
-			if r.scanned >= maxScan {
-				r.more = true
-				return kv, e.Key, scanPaused, true
-			}
-			r.scanned++
-			p, err := keyspace.DecodeConsumerPending(e.Value)
-			if err != nil {
-				r.err = fmt.Errorf("consumer %d: %w", c.id, err)
-				return kv, nil, 0, false
-			}
-			free := !p.Event.HasOrderingKey || consumerDefect(defectIgnoresOrderingKey)
-			if !free {
-				held, ok := r.locked(c, t, p.Event.OrderingKey)
-				if !ok {
-					return kv, nil, 0, false
-				}
-				free = !held
-			}
-			if free && newest {
-				found = &e
-				continue
-			}
-			if free {
-				return e, append(bytes.Clone(e.Key), 0), scanFound, true
-			}
-			pos = append(bytes.Clone(e.Key), 0)
-		}
-		if found != nil {
-			return *found, append(bytes.Clone(found.Key), 0), scanFound, true
-		}
-		if next == nil {
-			return kv, pos, scanNone, true
-		}
-		pos = next
+		s.entries, s.next, s.loaded = entries, next, true
 	}
+	if len(s.entries) == 0 {
+		return kv, false, true
+	}
+	if e := s.entries[0]; s.gate == nil || bytes.Compare(e.Key, s.gate) <= 0 {
+		return e, true, true
+	}
+	return kv, false, true
+}
+
+// atBand returns key, a key of the events of t that wait for a delivery in
+// either band, or a cursor among them, at the same place in the band b. It
+// returns nil, the start of the band, for nil.
+func (t *runCTenant) atBand(b keyspace.ConsumerBand, key []byte) []byte {
+	mark := t.keys.PendingSpan(b).Start
+	if len(key) < len(mark) {
+		return nil
+	}
+	out := bytes.Clone(key)
+	out[len(mark)-1] = mark[len(mark)-1]
+	return out
+}
+
+// unlockedHead returns the event of t, a tenant of c, with the earliest
+// place among its events that wait for a delivery in either band and whose
+// ordering key no event in process holds, with its band. It scans the two
+// bands together in the order of the places, from the place of start, and
+// stops at the first event with a later place than bound when bound is not
+// nil. While the SEEK of t gives events in later entries, an event of the
+// band in the Stream after the cursor of its backfill waits for them: the
+// scan of that band stops there (seekGate). nextSkip is the cursor of the
+// scan, a key of the band in the Stream: every event of either band whose
+// place is before it has an ordering key that an event in process holds. A
+// scan that reached the keys of the decision pauses once it read one key,
+// so that each decision moves the cursor.
+func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bound *keyspace.ConsumerQueuePos) (b keyspace.ConsumerBand, kv commitrequest.KeyValue, nextSkip []byte, res scanResult, ok bool) {
+	gate, err := seekGate(c, t)
+	if err != nil {
+		r.err = err
+		return 0, kv, nil, 0, false
+	}
+	var scans []*bandScan
+	for _, b := range bands {
+		if t.stats.Band(b).PendingCount == 0 {
+			continue
+		}
+		s := &bandScan{band: b, from: t.atBand(b, start)}
+		if b == keyspace.BandInStream {
+			s.gate = gate
+		}
+		scans = append(scans, s)
+	}
+	// skip passes no event of the band in the Stream after the gate: such
+	// an event waits for the backfill, and is not held.
+	skip := start
+	capped := func() []byte {
+		if gate != nil && bytes.Compare(skip, gate) > 0 {
+			return append(bytes.Clone(gate), 0)
+		}
+		return skip
+	}
+	n := len(t.keys.PendingSpan(keyspace.BandInStream).Start)
+	newest := consumerDefect(defectOutOfOrder)
+	var found *commitrequest.KeyValue
+	var foundBand keyspace.ConsumerBand
+	read := false
+	for {
+		var cur *bandScan
+		var head commitrequest.KeyValue
+		for _, s := range scans {
+			if found != nil && s.unread() {
+				return foundBand, *found, t.atBand(keyspace.BandInStream, found.Key), scanFound, true
+			}
+			e, has, ok := r.scanHead(t, s)
+			if !ok {
+				return 0, kv, nil, 0, false
+			}
+			if has && (cur == nil || bytes.Compare(e.Key[n:], head.Key[n:]) < 0) {
+				cur, head = s, e
+			}
+		}
+		if cur == nil {
+			break
+		}
+		_, _, _, place, _, err := keyspace.DecodeConsumerPendingKey(head.Key)
+		if err != nil {
+			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+			return 0, kv, nil, 0, false
+		}
+		if bound != nil && place.Compare(*bound) > 0 {
+			break
+		}
+		if read && r.scanned >= r.c.cons.maxScan {
+			r.more = true
+			return 0, kv, capped(), scanPaused, true
+		}
+		r.scanned++
+		read = true
+		cur.entries = cur.entries[1:]
+		p, err := keyspace.DecodeConsumerPending(head.Value)
+		if err != nil {
+			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+			return 0, kv, nil, 0, false
+		}
+		free := !p.Event.HasOrderingKey || consumerDefect(defectIgnoresOrderingKey)
+		if !free {
+			held, ok := r.locked(c, t, p.Event.OrderingKey)
+			if !ok {
+				return 0, kv, nil, 0, false
+			}
+			free = !held
+		}
+		switch {
+		case free && newest:
+			found, foundBand = &head, cur.band
+		case free:
+			return cur.band, head, t.atBand(keyspace.BandInStream, head.Key), scanFound, true
+		default:
+			skip = append(t.atBand(keyspace.BandInStream, head.Key), 0)
+		}
+	}
+	if found != nil {
+		return foundBand, *found, t.atBand(keyspace.BandInStream, found.Key), scanFound, true
+	}
+	return 0, kv, capped(), scanNone, true
 }
 
 // seekGate returns the last key of the events of t, a tenant of c, that wait
@@ -4030,8 +4126,10 @@ type dueRef struct {
 
 // dueWaiting returns the due event of t, a tenant of c, that waits for a
 // redelivery or is deferred, with the earliest place: the event of the next
-// redelivery of the tenant. It reads the keys by state of the waiting
-// events that are due, at most maxScan keys of the decision.
+// redelivery of the tenant. It reads the keys by state of all the waiting
+// events of t that are due, which max_inflight_per_tenant or max_inflight
+// bounds, and counts them in the keys of the decision: a decision that
+// reaches its keys there visits no other tenant.
 func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found, ok bool) {
 	if t.stats.Waiting() == 0 || t.stats.WaitDueAt > r.now {
 		return ref, false, true
@@ -4054,7 +4152,7 @@ func (r *streamRun) dueWaiting(c *runConsumer, t *runCTenant) (ref dueRef, found
 						r.err = err
 						return ref, false, false
 					}
-					if due > r.now || r.scanned >= maxScan {
+					if due > r.now {
 						done = true
 						break
 					}
@@ -4096,9 +4194,10 @@ const (
 // pick delivers at most one event of tenant of c: the candidate with the
 // earliest place among its due events that wait for a redelivery or are
 // deferred and, when the tenant has room for one more event in process, its
-// first events that wait for a delivery in each band whose ordering key is
-// free. The caller checked that c has room for one more delivery on the
-// shard.
+// events that wait for a delivery in either band whose ordering key is free.
+// startSkip and nextSkip are the cursors of the scan of those events
+// (unlockedHead). The caller checked that c has room for one more delivery
+// on the shard.
 func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
 	t, ok := r.ctenant(c, tenant)
 	if !ok {
@@ -4115,68 +4214,33 @@ func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byt
 	if hasDue && !room && consumerDefect(defectCapBlocksRedelivery) {
 		hasDue = false
 	}
-	type candidate struct {
-		band  keyspace.ConsumerBand
-		kv    commitrequest.KeyValue
-		place keyspace.ConsumerQueuePos
-	}
-	var best *candidate
 	nextSkip = startSkip
 	if room && t.stats.PendingCount() > 0 {
 		var bound *keyspace.ConsumerQueuePos
 		if hasDue {
 			bound = &due.place
 		}
-		for _, b := range bands {
-			if t.stats.Band(b).PendingCount == 0 {
-				continue
-			}
-			var start []byte
-			if b == keyspace.BandInStream {
-				start = startSkip
-			}
-			head, skip, sres, ok := r.unlockedHead(c, t, b, start, bound)
-			if !ok {
+		b, head, skip, sres, ok := r.unlockedHead(c, t, startSkip, bound)
+		if !ok {
+			return 0, nil, false
+		}
+		nextSkip = skip
+		switch sres {
+		case scanPaused:
+			return paused, skip, true
+		case scanFound:
+			if !r.deliverPending(c, t, b, head) {
 				return 0, nil, false
 			}
-			if b == keyspace.BandInStream {
-				nextSkip = skip
-				if sres == scanFound {
-					// The skip passes the head only when the head is
-					// delivered: until then it is the first event that a
-					// delivery can take.
-					nextSkip = head.Key
-				}
+			nextSkip = append(skip, 0)
+			if t.stats.PendingCount() == 0 {
+				nextSkip = nil
 			}
-			switch sres {
-			case scanPaused:
-				return paused, skip, true
-			case scanFound:
-				_, _, _, place, _, err := keyspace.DecodeConsumerPendingKey(head.Key)
-				if err != nil {
-					r.err = err
-					return 0, nil, false
-				}
-				if best == nil || place.Compare(best.place) < 0 {
-					best = &candidate{band: b, kv: head, place: place}
-					bound = &best.place
-				}
-			case scanNone:
-			}
+			return picked, nextSkip, true
+		case scanNone:
 		}
 	}
 	switch {
-	case best != nil:
-		if !r.deliverPending(c, t, best.band, best.kv) {
-			return 0, nil, false
-		}
-		if best.band == keyspace.BandInStream {
-			nextSkip = append(bytes.Clone(best.kv.Key), 0)
-		}
-		if t.stats.InStream.PendingCount == 0 {
-			nextSkip = nil
-		}
-		return picked, nextSkip, true
 	case hasDue:
 		f, found, ok := r.activeIn(c, t, due.band, due.id)
 		if !ok {
@@ -4276,6 +4340,10 @@ func (r *streamRun) deliverTenant(c *runConsumer, tenant keyspace.Tenant, limit 
 	}
 	plan := &ringPlan{}
 	for len(r.deliveries) < limit && c.meta.ShardDeliveringCount < r.c.cons.maxShardInflight {
+		if r.scanned >= r.c.cons.maxScan {
+			r.more = true
+			break
+		}
 		res, nextSkip, ok := r.pick(c, tenant, c.skipOf(p))
 		if !ok {
 			return
@@ -4308,16 +4376,24 @@ type visit struct {
 // of each in cyclic key order from cursor. A member with events that wait
 // and none that a delivery can take parks. When the decision holds every
 // such tenant, a tenant that delivered takes another turn after the rest.
+// The keys of the tenants with due waiting events are in the order of their
+// times, not of the turn: when one read of them does not hold them all, the
+// decision walks the tenants in KV instead (deliverWalking), so that each
+// tenant comes in turn.
 func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 	s := c.sched
 	shardCap := r.c.cons.maxShardInflight
 	visitCap := r.c.cons.maxVisits
-	turn := ringTurn(c.id, s.cursor)
-	members := s.ring.collectFrom(turn, limit+visitCap)
 	dueParts, dueMore, ok := r.dueTenants(c, walkWindow)
 	if !ok {
 		return
 	}
+	if dueMore {
+		r.deliverWalking(c, limit)
+		return
+	}
+	turn := ringTurn(c.id, s.cursor)
+	members := s.ring.collectFrom(turn, limit+visitCap)
 	var q []visit
 	seen := map[string]bool{}
 	for _, st := range members {
@@ -4344,7 +4420,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 		}
 		return 0
 	})
-	whole := len(members) == s.ring.count && !dueMore
+	whole := len(members) == s.ring.count
 	if len(q) == 0 {
 		return
 	}
@@ -4360,7 +4436,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 			break
 		}
 		v := q[i]
-		if visits++; visits > visitCap || r.scanned >= maxScan {
+		if visits++; visits > visitCap || r.scanned >= r.c.cons.maxScan {
 			nextCursor, hasCursor = tenantStartCursor(c.id, v.part), true
 			r.more = true
 			break
@@ -4392,7 +4468,7 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 			q = append(q, v)
 		}
 	}
-	if (len(r.deliveries) == limit || dueMore) && c.meta.ShardDeliveringCount < shardCap {
+	if len(r.deliveries) == limit && c.meta.ShardDeliveringCount < shardCap {
 		r.more = true
 	}
 	plan.cursor, plan.hasCursor = nextCursor, hasCursor
@@ -4400,7 +4476,8 @@ func (r *streamRun) deliverRing(c *runConsumer, limit int) {
 }
 
 // deliverWalking makes the deliveries of c, at most limit, when its scheduler
-// is over the member budget: it walks the tenants of c in KV in key order
+// is over the member budget, or when deliverRing does not hold the tenants
+// with due waiting events: it walks the tenants of c in KV in key order
 // from cursor, at most once round, and delivers one event of each. When a
 // tenant's held-run scan reaches maxScan, cursor stays at that 0x02 pending
 // key so the next decision resumes there. Zero-delivery walks answer
@@ -4433,6 +4510,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 		if !ok {
 			return
 		}
+		c.skips[midPart] = nextSkip
 		if res == paused {
 			pos, busy = nextSkip, true
 			r.more = true
@@ -4467,7 +4545,7 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 			}
 			continue
 		}
-		if reads == walkReads || r.scanned >= maxScan {
+		if reads == walkReads || r.scanned >= r.c.cons.maxScan {
 			r.more = true
 			break
 		}
@@ -4486,16 +4564,17 @@ func (r *streamRun) deliverWalking(c *runConsumer, limit int) {
 			return
 		}
 		for _, wt := range tenants {
-			if c.meta.ShardDeliveringCount >= shardCap || len(r.deliveries) == limit || r.scanned >= maxScan {
+			if c.meta.ShardDeliveringCount >= shardCap || len(r.deliveries) == limit || r.scanned >= r.c.cons.maxScan {
 				next = wt.start
-				r.more = len(r.deliveries) == limit || r.scanned >= maxScan
+				r.more = len(r.deliveries) == limit || r.scanned >= r.c.cons.maxScan
 				break
 			}
-			r.scanned++
-			res, nextSkip, ok := r.pick(c, wt.tenant, nil)
+			res, nextSkip, ok := r.pick(c, wt.tenant, c.skipOf(wt.part))
 			if !ok {
 				return
 			}
+			r.scanned++
+			c.skips[wt.part] = nextSkip
 			if res == paused {
 				next, busy = nextSkip, true
 				r.more = true
@@ -4910,7 +4989,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	}
 	added := 0
 	for {
-		if added >= commitrequest.MaxBackfilledEvents || r.scanned > maxScan {
+		if added >= commitrequest.MaxBackfilledEvents || r.scanned > r.c.cons.maxScan {
 			c.backfill, c.backfilled = pos, true
 			r.more = true
 			return
@@ -5270,7 +5349,9 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		}
 		for _, op := range rc.timers {
 			if op.t == nil {
-				cs.removeTimer(s, op.id)
+				if tm := s.timers[op.id]; tm != nil && tm.band == op.band {
+					cs.removeTimer(s, op.id)
+				}
 			} else {
 				cs.addTimer(s, op.t)
 			}

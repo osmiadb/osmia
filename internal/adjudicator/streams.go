@@ -2129,7 +2129,9 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 		s.shard.ScheduledBytes -= st.ScheduledBytes
 		s.shard.UnmatchedCount -= st.UnmatchedCount
 		s.shardDirty = true
-		if st.VisibleCount > 0 {
+		// The events of a Queue wait in the Queue, with no key among the
+		// oldest visible events.
+		if _, queue := queueOf(r.set, s.id); st.VisibleCount > 0 && !queue {
 			r.dropAge(s, t)
 		}
 		if st.ScheduledCount > 0 {

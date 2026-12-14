@@ -300,9 +300,10 @@ func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) 
 // the events that are not settled. An event that the Stream still has gets
 // the key of its position, and an event that it no longer has holds its
 // position in the band out of the Stream: the entry puts the count of the
-// position for it. The lowest held position can move once. An event of a
-// Queue counts in the Queue again, which moves the key of the lowest
-// position of the tenant once.
+// position for it. Each event can delete the key of the lowest held
+// position of the tenant, which the next position replaces once at the end,
+// with the tenant as its value. An event of a Queue counts in the Queue
+// again, which moves the key of the lowest position of the tenant once.
 func (r ConsumerRedrive) MaxWrites() (int, error) {
 	b, tenant, part := dlqBound(r.Consumer, r.HasTenant, r.TenantTypeID, r.Tenant, r.Items)
 	for _, it := range r.Items {
@@ -313,7 +314,9 @@ func (r ConsumerRedrive) MaxWrites() (int, error) {
 		b.n += consumerHeldBytes
 	}
 	held := keyspace.StreamShardMinPosKey(uint64(r.Stream), 0, keyspace.StreamOwnerConsumer(r.Consumer))
-	b.add(held, nil)
+	for range r.Items {
+		b.add(held, nil)
+	}
 	b.add(held, nil)
 	b.n += part
 	queueBound(&b, uint64(r.Stream), tenant, part)

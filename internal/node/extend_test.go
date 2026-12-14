@@ -273,8 +273,8 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 // A Queue takes the leases of its deliveries and of its scheduled events: a
 // worker of one tenant gets the events of its tenant, Extend moves the
 // deadline of a delivery and the visible_at of a VISIBLE AFTER event, and
-// refuses a VISIBLE AT event. CANCEL ON the Queue deletes a scheduled event,
-// and DEFER ON the Queue delivers the event again without a new delivery in
+// refuses a VISIBLE AT event. CANCEL ON the Queue deletes a scheduled event
+// by its receipt and by its name, and DEFER ON the Queue delivers the event again without a new delivery in
 // its count.
 func TestTheLeasesOfAQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -283,12 +283,12 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		q.ID = createQueue(t, n, "jobs", q)
 		first, second := sameShardTenants(t)
 		sh := shardOf(n, first)
-		emit := func(tn string, b byte, sch commitrequest.Schedule) string {
+		emitNamed := func(tn string, b byte, sch commitrequest.Schedule, name string) string {
 			t.Helper()
 			id := [16]byte{0x09, 14: byte(sch.Kind), 15: b}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: logentry.StreamID(q.ID), Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
-				Event:    logentry.StreamEvent{EventID: id, Type: "job", HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte{b}},
+				Event:    logentry.StreamEvent{EventID: id, Type: "job", HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, HasName: name != "", Name: name, Payload: []byte{b}},
 				Schedule: sch,
 			}}})
 			if sch.Kind == commitrequest.ScheduleNone {
@@ -300,11 +300,16 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 			}
 			return r
 		}
+		emit := func(tn string, b byte, sch commitrequest.Schedule) string {
+			t.Helper()
+			return emitNamed(tn, b, sch, "")
+		}
 		emit(second, 1, commitrequest.Schedule{})
 		emit(first, 2, commitrequest.Schedule{})
 		after := emit(first, 3, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: latestTimestampMicros, Token: 5})
 		at := emit(first, 4, commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: clock.Real{}.Now().Add(time.Hour).UnixMicro(), LatestMicros: latestTimestampMicros, Token: 6})
 		canceled := emit(first, 5, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: latestTimestampMicros, Token: 7})
+		named := emitNamed(first, 6, commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 60_000_000, LatestMicros: latestTimestampMicros, Token: 8}, "n")
 		tn := testTenant(t, first)
 
 		d := deliverAll(t, n, "jobs", tn, 1)[first]
@@ -325,6 +330,15 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		}
 		if err := n.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: canceled}, 0); !hasReasonOf(err, reasons.ReceiptInvalid) {
 			t.Errorf("Extend of a canceled event of the queue = %v, want RECEIPT_INVALID", err)
+		}
+		for i, want := range []uint64{1, 0} {
+			res, err := executeTx(n.leader, t.Context(), tn, []queryprocessor.Step{{SQL: "CANCEL ON jobs NAMED 'n'"}}, nil, nil)
+			if err != nil || len(res) != 1 || res[0].Count != want {
+				t.Errorf("CANCEL ON the queue NAMED 'n' %d = %+v, %v, want the count %d", i+1, res, err, want)
+			}
+		}
+		if err := n.Extend(t.Context(), Lease{Kind: LeaseScheduled, Target: "jobs", Tenant: tn, Receipt: named}, 0); !hasReasonOf(err, reasons.ReceiptInvalid) {
+			t.Errorf("Extend of the event of the queue that CANCEL NAMED canceled = %v, want RECEIPT_INVALID", err)
 		}
 		if err := settleSQL(t, n, "DEFER ON jobs $p1 DELAY INTERVAL '1 second'", d.Receipt, tn); err != nil {
 			t.Fatalf("DEFER ON the queue = %v", err)

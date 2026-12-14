@@ -24,6 +24,10 @@ import (
 // too, by their size, until it evaluates them. A scan whose rows reach it
 // through no Group and no Sort is SizedColumns: its rows of Columns count
 // the size of the row in the table, which a .cpart file does not store.
+// So is a scan whose rows reach a Sort or a kept subquery through a node
+// that gives them another size from that size, such as the Project of a
+// WITH or of a part of a UNION: the node counts the bytes of the row in the
+// table, and the file stores the size that a Sort holds the whole row by.
 
 // cover sets the Columns of each scan of the queries of the plan p whose rows
 // nothing holds by their size.
@@ -50,30 +54,46 @@ func cover(p Plan) {
 	}
 	roots = append(roots, subqueries...)
 
-	held := map[*Scan]bool{}
-	var hold func(n Node, seen map[Node]bool)
-	hold = func(n Node, seen map[Node]bool) {
-		if seen[n] {
+	// held holds the scans whose rows a node holds by their size, and
+	// changed, those whose size a node changes on its way there.
+	held, changed := map[*Scan]bool{}, map[*Scan]bool{}
+	type step struct {
+		n      Node
+		change bool
+	}
+	var hold func(n Node, change bool, seen map[step]bool)
+	hold = func(n Node, change bool, seen map[step]bool) {
+		if seen[step{n, change}] {
 			return
 		}
-		seen[n] = true
+		seen[step{n, change}] = true
 		switch n := n.(type) {
 		case *Scan:
 			held[n] = true
+			changed[n] = changed[n] || change
 			return
 		case *Group:
 			return
 		case *WithScan:
-			hold(subqueries[n.Query], seen)
+			hold(subqueries[n.Query], change, seen)
 			return
+		case *Filter, *Limit, *Union, *Distinct, *Materialize:
+		case *Sort:
+			// A Sort gives its rows with the size that it holds, which
+			// its own hold settles.
+			change = false
+		default:
+			// A Project and a Join change the size of the rows of their
+			// inputs.
+			change = true
 		}
 		for _, in := range n.Inputs() {
-			hold(in, seen)
+			hold(in, change, seen)
 		}
 	}
 	for i, n := range subqueries {
 		if keepsRows[i] {
-			hold(n, map[Node]bool{})
+			hold(n, false, map[step]bool{})
 		}
 	}
 	sized := map[*Scan]bool{}
@@ -109,7 +129,7 @@ func cover(p Plan) {
 		case *Scan:
 			scans = append(scans, n)
 		case *Sort:
-			hold(n.Input, map[Node]bool{})
+			hold(n.Input, false, map[step]bool{})
 		case *Project:
 			if n.Batch && slices.ContainsFunc(n.Items, (*bind.Expr).Batched) {
 				size(n.Input, map[Node]bool{})
@@ -126,6 +146,9 @@ func cover(p Plan) {
 		if !held[s] {
 			s.Columns = s.Table.Reads.Positions()
 			s.SizedColumns = sized[s]
+		}
+		if changed[s] {
+			s.SizedColumns = true
 		}
 	}
 }

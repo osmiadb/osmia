@@ -694,6 +694,9 @@ type colGroup struct {
 // another tenant can hold later rows of the tenant than a file after it.
 func (c *colScan) groups(ct *colTenant) ([]colGroup, error) {
 	proj := ct.view.TableProjection(uint64(c.t.Def.ID))
+	if f, ok := proj.(txn.FailedProjection); ok {
+		return nil, f.Err
+	}
 	if proj == nil {
 		return nil, fmt.Errorf("a columnar scan of the table %d: the projection of the state holds no files of the table", c.t.Def.ID)
 	}

@@ -86,17 +86,21 @@ type Scan struct {
 	Unordered bool
 	// Late holds the positions of the columns that a Materialize above the
 	// scan reads for the rows that it keeps, and that the scan can leave out
-	// when the projection does not hold their values.
-	Late []int
+	// when the projection does not hold their values, and Early the
+	// expressions below the Materialize that read the rows: a run leaves
+	// out a column of Late that they do not read in the run (LateIn).
+	Late  []int
+	Early []*bind.Expr
 	// Uses holds the expressions of the nodes above the scan that read its
 	// rows, or is nil when the plan does not know them all. A columnar scan
 	// reads the columns that they read, other than in the OPTIONAL items
 	// that a run omits, and leaves the other columns out (query.go).
-	Uses []*bind.Expr
-	// SizedColumns is true when a node above the scan holds its rows of
-	// Columns by their size, which is the size of the row in the table: a
-	// Project that evaluates its items in batches, with no Group and no Sort
-	// between them (cover.go).
+	Uses []Use
+	// SizedColumns is true when a node above the scan holds its rows by
+	// the size of the row in the table, which a .cpart file does not
+	// store: a Project that evaluates its items in batches, with no Group
+	// and no Sort between them, or a Sort or a kept subquery that a node
+	// which changes that size is between (cover.go).
 	SizedColumns bool
 	// TermBounds holds, for each term of the top-level AND of the WHERE of
 	// the scan, the comparison of arithmetic of the term that bounds a

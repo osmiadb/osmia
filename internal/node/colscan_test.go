@@ -10,10 +10,12 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // cpartFS is a disk that counts the bytes that its readers read from the
@@ -77,6 +79,35 @@ func (c *colNode) query(tn tenant.Key, sql string) ([]string, string) {
 	return out, ""
 }
 
+// sealAll runs passes of the Columnar Store until the files of the shard sh
+// hold rows rows. The steps of the Columnar Store and of the KV Store take
+// turns on the Pool, and a step waits for the pace of the bytes of the
+// steps before it, on the time that passes, which the virtual clock reads
+// from the real clock too: so a pass can wait for a turn after the
+// executor is quiet, and sealAll moves the virtual clock through the
+// deadlines of the waits.
+func (c *colNode) sealAll(sh *shardUnit, rows uint64) {
+	c.t.Helper()
+	sealed := func() uint64 {
+		var n uint64
+		for _, p := range parts(sh) {
+			n += p.Meta.GetRowCount()
+		}
+		return n
+	}
+	c.run()
+	for range 100 {
+		if sealed() == rows {
+			return
+		}
+		backgroundtest.RunFor(c.t, c.n.o.Executor, c.vc, columnarPassInterval)
+		if len(*c.codes) != 0 {
+			c.t.Fatalf("the process stopped with the exit codes %v", *c.codes)
+		}
+	}
+	c.t.Fatalf("the files of the shard hold %d rows after 100 passes, want %d", sealed(), rows)
+}
+
 // TestARangeAggregateOverSealedRowsReadsTheFilesAlone seals more than
 // 10,000 rows of a table with a BYTES column of 16 bytes, and of 16 KiB, in
 // two nodes, warms the KV block cache with reads of some rows by their keys,
@@ -105,10 +136,7 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		c.run()
-		if ps := parts(sh); len(ps) == 0 {
-			t.Fatalf("with BYTES of %d bytes, the seal wrote no file", size)
-		}
+		c.sealAll(sh, rows)
 		// The reads of some rows by their keys, twice, warm the block cache.
 		warm := func() {
 			for id := 0; id < rows; id += 97 {
@@ -211,6 +239,112 @@ func TestATenantConstantLinkReadsTheFiles(t *testing.T) {
 			if read := cpart.Load(); i == 0 && (read == 0) != q.none {
 				t.Errorf("tenant %d: %s reads %d bytes of the files, want none: %v", i, q.sql, read, q.none)
 			}
+		}
+	}
+}
+
+// TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads seals the rows of a
+// tenant of a table whose WHERE reads a link of its tenant column, and runs
+// queries in writable interactive transactions, each of which another
+// transaction then changes the target of the link under. A query over the
+// files reads the target of the link only when the query over the KV Store
+// does: when the evaluation of WHERE on a row reaches it. So the
+// transaction commits, or fails with TX_CONFLICT, as it does with no file:
+// an operand of OR or of AND that the evaluation does not reach, a term of
+// the tenant column that keeps no row of the tenant, and a tenant with no
+// row read no target.
+func TestAReadOfTheFilesReadsTheLinksThatTheKVStoreReads(t *testing.T) {
+	ddl := []string{
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE plans (tn tk_string, off INT64, PRIMARY KEY (tn)) TENANT KEY (tn)",
+		"CREATE TABLE ev (tn tk_string, id INT64, v INT64, PRIMARY KEY (id), LINK plan (tn) TO plans) TENANT KEY (tn)",
+		"CREATE TABLE marks (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+	}
+	// load fills the tables of c, and returns the tenants: the tenant 0 has
+	// 300 rows of ev, each with v = 1, and the tenant 1 none. Each has a
+	// plan.
+	load := func(c *colNode) []tenant.Key {
+		c.ddl(ddl...)
+		tns, shards := c.tenants(2, true)
+		for _, tn := range tns {
+			c.exec(tn, "INSERT INTO plans (off) VALUES (10)")
+		}
+		var values []string
+		for id := range 300 {
+			values = append(values, fmt.Sprintf("(%d, 1)", id))
+		}
+		c.exec(tns[0], "INSERT INTO ev (id, v) VALUES "+strings.Join(values, ", "))
+		if c.n.columnar.sealRows < 300 {
+			c.sealAll(shards[0], 300)
+		} else {
+			c.run()
+		}
+		return tns
+	}
+	// commit runs sql in a transaction of tn, changes the plan of tn in
+	// another transaction, writes a row, and commits. It returns the reason
+	// of the error of the transaction.
+	mark := 0
+	commit := func(c *colNode, tn tenant.Key, sql string) string {
+		t.Helper()
+		mark++
+		err := c.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+			if _, err := it.Execute(queryprocessor.Step{SQL: sql}); err != nil {
+				return queryprocessor.Rollback, err
+			}
+			c.exec(tn, "UPDATE plans SET off = off + 1")
+			if _, err := it.Execute(queryprocessor.Step{SQL: fmt.Sprintf("INSERT INTO marks (id) VALUES (%d)", mark)}); err != nil {
+				return queryprocessor.Rollback, err
+			}
+			return queryprocessor.Commit, nil
+		})
+		if err == nil {
+			return ""
+		}
+		var e *dberr.Error
+		if !errors.As(err, &e) {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		return fmt.Sprint(e.Reason())
+	}
+	plain := openColNodeWith(t, nil, 1<<40)
+	tns := load(plain)
+	for _, q := range []struct {
+		sql    string
+		tenant int
+		// files is true when the query reads the files, and conflict when
+		// it reads the plan.
+		files, conflict bool
+	}{
+		{"SELECT count(*) AS c FROM ev WHERE (v = 1 OR v = plan.off)", 0, true, false},
+		{"SELECT count(*) AS c FROM ev WHERE NOT (v = 0 AND v = plan.off)", 0, true, false},
+		{"SELECT id FROM ev WHERE (v = 1 OR v = plan.off)", 0, true, false},
+		{"SELECT count(*) AS c FROM ev WHERE v = plan.off AND tn = 'other'", 0, false, false},
+		{"SELECT count(*) AS c FROM ev WHERE v + plan.off < 100 AND tn = 'other'", 0, false, false},
+		{"SELECT id FROM ev WHERE v = plan.off AND tn = 'other'", 0, false, false},
+		{"SELECT count(*) AS c FROM ev WHERE v = plan.off", 1, false, false},
+		{"SELECT count(*) AS c FROM ev WHERE v = 100 / (plan.off - plan.off)", 1, false, false},
+		{"SELECT count(*) AS c FROM ev WHERE v + plan.off < 100", 1, false, false},
+		{"SELECT count(*) AS c FROM ev WHERE v < plan.off", 0, true, true},
+	} {
+		// A node of its own for each query reads the files that the query
+		// reads, and no chunk that an earlier query read.
+		sealed, cpart := openCountedNode(t, 64)
+		if got := load(sealed); !slices.Equal(got, tns) {
+			t.Fatalf("the nodes have the tenants %v and %v", got, tns)
+		}
+		tn := tns[q.tenant]
+		want := commit(plain, tn, q.sql)
+		cpart.Store(0)
+		got := commit(sealed, tn, q.sql)
+		if got != want {
+			t.Errorf("tenant %d: %s commits with the error %q over the files, and %q over the KV Store", q.tenant, q.sql, got, want)
+		}
+		if conflict := fmt.Sprint(reasons.TxConflict); (want == conflict) != q.conflict || want != conflict && want != "" {
+			t.Errorf("tenant %d: %s commits with the error %q over the KV Store, want TX_CONFLICT: %v", q.tenant, q.sql, want, q.conflict)
+		}
+		if read := cpart.Load() > 0; read != q.files {
+			t.Errorf("tenant %d: %s reads the files: %v, want %v", q.tenant, q.sql, read, q.files)
 		}
 	}
 }

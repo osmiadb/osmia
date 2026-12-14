@@ -310,6 +310,9 @@ func (q *queryRead) Projected(tableID uint64) (bool, error) {
 		return false, err
 	}
 	proj := cv.TableProjection(tableID)
+	if f, ok := proj.(txn.FailedProjection); ok {
+		return false, f.Err
+	}
 	return proj != nil && len(proj.Parts()) > 0, nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -824,8 +825,31 @@ func (f failingView) ColumnarView(uint64, keyspace.Tenant) (txn.ColumnarView, er
 	return nil, f.err
 }
 
+// failingFiles is a Columnar whose view fails to read the files of a table.
+type failingFiles struct {
+	*txn.Tx
+	err error
+}
+
+func (f failingFiles) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+	cv, err := f.Tx.ColumnarView(tableID, kt)
+	return failingFilesView{ColumnarView: cv, err: f.err}, err
+}
+
+// failingFilesView is a ColumnarView that fails to read the files of a
+// table.
+type failingFilesView struct {
+	txn.ColumnarView
+	err error
+}
+
+func (f failingFilesView) TableProjection(uint64) colpart.TableProjection {
+	return txn.FailedProjection{Err: f.err}
+}
+
 // A columnar scan fails with the error of the read of the projection, and
-// does not read the KV Store in its place.
+// does not read the KV Store in its place: of the view, and of the files
+// of the table in the view.
 func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
 	w := newWorld(t, 14)
 	w.insert(300)
@@ -834,12 +858,14 @@ func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
 	tx := w.tx(true, nil)
 	tbl := w.tbl
 	tbl.Tenant = w.tenants[0]
-	opts := &access.ColumnarScan{Columnar: failingView{tx, failure}, Columns: []int{colTenant, colID}}
-	err := access.ScanColumnar(tx, tx.Statement(0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
-		return true, nil
-	})
-	if !errors.Is(err, failure) {
-		t.Errorf("a columnar scan whose projection fails gives %v, want %v", err, failure)
+	for _, col := range []access.Columnar{failingView{tx, failure}, failingFiles{tx, failure}} {
+		opts := &access.ColumnarScan{Columnar: col, Columns: []int{colTenant, colID}}
+		err := access.ScanColumnar(tx, tx.Statement(0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
+			return true, nil
+		})
+		if !errors.Is(err, failure) {
+			t.Errorf("a columnar scan whose projection %T fails gives %v, want %v", col, err, failure)
+		}
 	}
 }
 

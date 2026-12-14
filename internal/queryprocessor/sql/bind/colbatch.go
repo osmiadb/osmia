@@ -27,7 +27,9 @@ import (
 // column alone, in a scan of one tenant: they have one value for each row
 // of the tenant, which the scan gives as fold. The scan evaluates them only
 // when the tenant has a row, which reaches the first term, so that they
-// read what the evaluation of the condition on its rows reads.
+// read what the evaluation of the condition on its rows reads. So fold
+// gives no value of an operand of AND or OR after the first: the
+// evaluation of a row can stop before it.
 //
 // A batch term cannot evaluate a row whose value the file does not hold:
 // a STRING value over the limit of the projection, or a column that the
@@ -196,6 +198,12 @@ func (c batchCompiler) term(x *Expr) (batchTerm, bool) {
 	case FormAnd, FormOr:
 		terms := make([]batchTerm, len(x.Args))
 		for i, a := range x.Args {
+			if i == 1 {
+				// The evaluation of a row stops at an operand that settles
+				// the AND or the OR, so it may evaluate no operand after
+				// the first on any row: fold does not give their values.
+				c.fold = nil
+			}
 			bt, ok := c.term(a)
 			if !ok {
 				return nil, false

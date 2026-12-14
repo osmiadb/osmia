@@ -1380,17 +1380,26 @@ type viewColumnar struct {
 }
 
 func (s viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
-	var p colpart.TableProjection
+	var out shardProjection
 	if err := s.read(func(v View) error {
-		p = v.(txn.ColumnarView).TableProjection(tableID)
+		p := v.(txn.ColumnarView).TableProjection(tableID)
+		if p == nil {
+			return nil
+		}
+		if f, ok := p.(txn.FailedProjection); ok {
+			return f.Err
+		}
+		parts := p.Parts()
+		out = make(shardProjection, len(parts))
+		for i, pv := range parts {
+			out[i] = shardPart{PartView: pv, read: s.read}
+		}
 		return nil
-	}); err != nil || p == nil {
-		return nil
+	}); err != nil {
+		return txn.FailedProjection{Err: err}
 	}
-	parts := p.Parts()
-	out := make(shardProjection, len(parts))
-	for i, pv := range parts {
-		out[i] = shardPart{PartView: pv, read: s.read}
+	if out == nil {
+		return nil
 	}
 	return out
 }

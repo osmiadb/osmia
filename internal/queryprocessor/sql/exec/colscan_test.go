@@ -470,6 +470,10 @@ func TestAScanOfSealedRowsLeavesOutTheColumnsThatTheRunDoesNotRead(t *testing.T)
 		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", omitted, false},
 		{"SELECT id FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false},
 		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", sent, true},
+		{"SELECT count(*) AS c FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false},
+		{"SELECT k, sum(v + 1) AS s FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) GROUP BY k", omitted, false},
+		{"SELECT k, sum(v + 1) AS s FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) GROUP BY k", sent, true},
+		{"SELECT k, sum(v + 1) AS s FROM t GROUP BY k HAVING OPTIONAL (count(j->>'k') > $p)", omitted, false},
 	} {
 		params := q.params
 		if params == nil {
@@ -487,6 +491,33 @@ func TestAScanOfSealedRowsLeavesOutTheColumnsThatTheRunDoesNotRead(t *testing.T)
 		}
 		if n := col.kvRows() + col.points[keys.RowIdMap]; (n > 0) != q.reads {
 			t.Errorf("%s reads %d keys of the rows and the row_id_map of the KV Store, want reads %v", q.sql, n, q.reads)
+		}
+	}
+}
+
+// A column that only the items of the SELECT and an OPTIONAL item of WHERE
+// read, and whose values the files do not hold, is a late column of the
+// rows of the result in a run that omits the item: the query of the top
+// rows reads it for the rows of LIMIT alone. A run with the item reads it
+// for each row that WHERE evaluates.
+func TestAnOmittedOptionalItemLeavesItsColumnToTheResult(t *testing.T) {
+	kv, col := colWorld(t, 3000, 12, 64, 0)
+	sql := "SELECT id, j FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) ORDER BY v DESC, id LIMIT 5"
+	for _, q := range []struct {
+		params *bind.ParamValues
+		most   int
+	}{
+		{&bind.ParamValues{Values: []types.Value{types.Null()}, Omitted: bind.OptionalMask{1}}, 5},
+		{bind.Values(types.StringValue("x")), 3000},
+	} {
+		want := runColParams(t, kv, sql, q.params)
+		col.points, col.rows = map[keys.Kind]int{}, 0
+		got := runColParams(t, col, sql, q.params)
+		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s gives %v and holds %d bytes over the projection, and %v and %d bytes over the KV Store", sql, got.rows, got.peak, want.rows, want.peak)
+		}
+		if n := col.kvRows(); n > q.most || q.most == 5 && len(got.rows) != 5 {
+			t.Errorf("%s with %v reads %d rows of the KV Store, more than %d", sql, q.params, n, q.most)
 		}
 	}
 }
@@ -568,5 +599,124 @@ func TestABatchOfItemsHoldsTheSizeOfTheRowsOfTheKVStore(t *testing.T) {
 		if got.reason != want.reason || got.peak != want.peak || len(got.rows) != len(want.rows) {
 			t.Errorf("%s holds %d bytes and gives %d rows over the projection, and %d bytes and %d rows over the KV Store", sql, got.peak, len(got.rows), want.peak, len(want.rows))
 		}
+	}
+}
+
+// arrivalWorld returns the KV state of the rows vals of the table tbl,
+// written in their order and sealed, so that the order of their Row IDs is
+// not the order of their keys, and its Txn with the projection.
+func arrivalWorld(t *testing.T, tbl *catalog.Table, vals ...[]types.Value) (*pageTestTxn, *colTestTxn) {
+	t.Helper()
+	kv := newPageTestTxn(oneTable{t: tbl})
+	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	for _, v := range vals {
+		row, err := access.Encode(at, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proj := accesstest.New()
+	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, 700, colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	return kv, &colTestTxn{pageTestTxn: kv, proj: proj}
+}
+
+// LIMIT keeps the first rows of the order of the keys, and the statement
+// evaluates WHERE and the items of the SELECT on those rows alone. So a
+// query with LIMIT, and no ORDER BY or an ORDER BY whose keys can tie,
+// reads the rows in the order of the keys, and gives the rows and the
+// error of the KV Store, also when the order of the Row IDs of the files
+// is another. A query whose keys of ORDER BY hold the primary key reads the
+// files.
+func TestALimitGivesTheRowsAndTheErrorOfTheKVStore(t *testing.T) {
+	row := func(id, k int64) []types.Value {
+		return []types.Value{types.Int64Value(id), types.Int64Value(k), types.Int64Value(10), types.Null(), types.Null(), types.Null()}
+	}
+	// The row with the key 2 has the first Row ID, and the row with the
+	// key 1, whose k is 0, the second.
+	kv, col := arrivalWorld(t, colTable(t), row(2, 1), row(1, 0))
+	for _, q := range []struct {
+		sql  string
+		cols bool
+	}{
+		{"SELECT id FROM t WHERE v > 0 AND 1 / k > 0 LIMIT 1", false},
+		{"SELECT id, 1 / k FROM t WHERE v > 0 LIMIT 1", false},
+		{"SELECT id FROM t WHERE v > 0 LIMIT 1", false},
+		{"SELECT id, 1 / k FROM t WHERE v > 0 ORDER BY v LIMIT 1", false},
+		{"SELECT id FROM t WHERE v > 0 ORDER BY v LIMIT 1", false},
+		{"SELECT id, 1 / k FROM t WHERE v > 0 ORDER BY v DESC, id LIMIT 5", true},
+	} {
+		want := runCol(t, kv, q.sql, true)
+		batches := col.proj.Batches
+		got := runCol(t, col, q.sql, true)
+		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s gives %v, %q, and holds %d bytes over the projection, and %v, %q, and %d bytes over the KV Store", q.sql, got.rows, got.reason, got.peak, want.rows, want.reason, want.peak)
+		}
+		if read := col.proj.Batches > batches; read != q.cols {
+			t.Errorf("%s reads batches of the files: %v, want %v", q.sql, read, q.cols)
+		}
+	}
+}
+
+// A Sort whose rows come through the Project of a WITH or of a part of a
+// UNION holds them by the size that the Project gives, from the size of
+// the row in the table, which the files do not store: its scans read the
+// KV Store, and the Sort holds what it holds over the KV Store. So does
+// ARRAY(<query>), which holds the rows of its query. The files
+// hold each column of the table, so a scan of whole rows could read them.
+func TestASortOfAProjectHoldsTheSizeOfTheKVStore(t *testing.T) {
+	// The table t: id INT64, k INT64, c1 INT64, ..., c8 INT64,
+	// PRIMARY KEY (id), INDEX (k).
+	tbl := catalog.NewTable(42)
+	var ids []catalog.ColumnID
+	for _, name := range []string{"id", "k", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"} {
+		id, err := tbl.AddColumn(name, types.Of(types.Int64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := tbl.SetPrimaryKey("t_pkey", ids[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]types.Value
+	for id := range int64(2000) {
+		row := []types.Value{types.Int64Value(id), types.Int64Value(id % 3)}
+		for c := range int64(8) {
+			row = append(row, types.Int64Value(id*c))
+		}
+		rows = append(rows, row)
+	}
+	kv, col := arrivalWorld(t, tbl, rows...)
+	for _, sql := range []string{
+		"WITH w AS (SELECT id FROM t WHERE k = 0) SELECT id FROM w ORDER BY id",
+		"SELECT id FROM t WHERE k = 0 UNION ALL SELECT id FROM t WHERE k = 1 ORDER BY id",
+		"SELECT id FROM t WHERE k = 2 UNION SELECT id FROM t WHERE k = 1 ORDER BY id",
+		"WITH w AS (SELECT id, c1 FROM t WHERE k = 2) SELECT id FROM w ORDER BY c1, id LIMIT 30",
+		"SELECT ARRAY(SELECT y.id FROM t AS y WHERE y.k = 0) AS a FROM t WHERE id = 3",
+	} {
+		want := runCol(t, kv, sql, true)
+		got := runCol(t, col, sql, true)
+		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak || len(want.rows) == 0 {
+			t.Errorf("%s holds %d bytes and gives %d rows over the projection, and %d bytes and %d rows over the KV Store", sql, got.peak, len(got.rows), want.peak, len(want.rows))
+		}
+	}
+	// A Sort of the rows of the scan holds them by the size that the files
+	// store, and reads the files.
+	sql := "SELECT id FROM t WHERE k = 0 ORDER BY c1 DESC, id"
+	want := runCol(t, kv, sql, true)
+	batches := col.proj.Batches
+	col.points, col.rows = map[keys.Kind]int{}, 0
+	got := runCol(t, col, sql, true)
+	if !slices.Equal(got.rows, want.rows) || got.peak != want.peak || col.kvRows() != 0 {
+		t.Errorf("%s holds %d bytes and reads %d rows of the KV Store and %d batches over the projection, and holds %d bytes over the KV Store", sql, got.peak, col.kvRows(), col.proj.Batches-batches, want.peak)
 	}
 }

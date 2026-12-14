@@ -3,6 +3,7 @@ package plan
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -272,7 +273,9 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 // the keys: the scan of the top-level query of a SELECT that is not
 // paginated, whose result has no order or is sorted by a Sort, as the
 // order of the rows without ORDER BY, and of the rows whose keys of ORDER
-// BY are equal, is not a promise. A Group whose result does not depend on
+// BY are equal, is not a promise. With LIMIT, the keys of the Sort must
+// give an order with no ties, so that the scan gives the rows of the KV
+// Store (columnar). A Group whose result does not depend on
 // the order of its rows reads its scan in any order too, which the run
 // decides (colgroup.go).
 //
@@ -280,10 +283,12 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 // collection types, and of the long STRING values. When the items of the
 // SELECT read such a column, and neither WHERE nor ORDER BY reads it, a
 // Materialize above the filter, the sort, and LIMIT reads its values for
-// the rows of the result alone. The scan keeps the items, the keys of
-// ORDER BY, and WHERE in Uses, so that a run reads only the columns that
+// the rows of the result alone, also when only an OPTIONAL item of WHERE or
+// of ORDER BY that a run omits reads it. The scan keeps the items, the keys
+// of ORDER BY, and WHERE in Uses, so that a run reads only the columns that
 // they read: not a column that only an OPTIONAL item that the run omits
-// reads.
+// reads. So does the scan of the input of a Group, with its keys, the
+// arguments and the FILTER of its aggregates, and WHERE.
 
 // Materialize gives the rows of Input, a part of the rows of the table of
 // Scan, each with the values of the columns at the positions Late, which a
@@ -305,7 +310,14 @@ func (n *Materialize) Width() int { return n.Input.Width() }
 // the top-level query q of a SELECT, as Unordered when nothing above it
 // needs the order of its rows, sets its Uses, and adds the Materialize of
 // its late columns. It returns the root.
+//
+// LIMIT needs the order of the rows of its input, unless a Sort below it
+// gives them an order with no ties: LIMIT keeps the first rows of the
+// order of the key, and the statement evaluates WHERE and the items of the
+// SELECT on those rows alone, so another order could give other rows, or
+// an error that the read of the KV Store does not give.
 func columnar(root Node, q *bind.Query) Node {
+	groupUses(root)
 	proj, ok := root.(*Project)
 	if !ok {
 		return root
@@ -318,8 +330,9 @@ func columnar(root Node, q *bind.Query) Node {
 	srt, _ := n.(*Sort)
 	if srt != nil {
 		n = srt.Input
-	} else if len(q.Order) > 0 {
-		// The scan gives the rows in the order of ORDER BY.
+	} else if len(q.Order) > 0 || lim != nil {
+		// The scan gives the rows in the order of ORDER BY, or LIMIT keeps
+		// the first rows of the order of the key.
 		return root
 	}
 	var where *bind.Expr
@@ -327,7 +340,7 @@ func columnar(root Node, q *bind.Query) Node {
 		where, n = f.Cond, f.Input
 	}
 	s, ok := n.(*Scan)
-	if !ok {
+	if !ok || lim != nil && !uniqueOrder(s, srt.Keys) {
 		return root
 	}
 	s.Unordered = true
@@ -342,19 +355,110 @@ func columnar(root Node, q *bind.Query) Node {
 		uses = append(uses, where)
 	}
 	if _, ok := readColumns(s, uses, nil); ok {
-		s.Uses = uses
+		s.Uses = usesOf(uses)
 	}
 	if lim == nil && where == nil {
 		return root
 	}
-	late := lateColumns(s, proj.Items, append(keys, where))
+	early := append(keys, where)
+	late := lateColumns(s, proj.Items, early)
 	if len(late) == 0 {
 		return root
 	}
-	s.Late = late
+	s.Late, s.Early = late, early
 	m := &Materialize{Input: proj.Input, Scan: s, Late: late}
 	proj.Input = m
 	return root
+}
+
+// uniqueOrder reports whether the keys give the rows of the scan s an order
+// with no ties: they hold, as columns, each column of the primary key of
+// its table, or of a UNIQUE constraint whose columns do not allow NULL. A
+// scan of one tenant needs no key of the tenant column.
+func uniqueOrder(s *Scan, keys []bind.SortKey) bool {
+	def := s.Table.Def
+	sorted := make([]bool, len(def.Columns))
+	for _, k := range keys {
+		if slot := k.Value.Slot; slot >= 0 && slot < len(sorted) {
+			sorted[slot] = true
+		}
+	}
+	covers := func(cols []catalog.ColumnID) bool {
+		for _, id := range cols {
+			if def.HasTenant() && id == def.TenantColumn && !s.Table.EveryTenant() {
+				continue
+			}
+			pos, ok := def.ColumnIndex(id)
+			if !ok || !sorted[pos] || def.Columns[pos].Type.Nullable() {
+				return false
+			}
+		}
+		return true
+	}
+	return covers(def.PrimaryKey.Columns) || slices.ContainsFunc(def.Uniques, func(u catalog.Unique) bool { return covers(u.Columns) })
+}
+
+// Use is an expression that a node above a scan evaluates on its rows: in
+// each run when Optional is 0, and otherwise in a run that does not omit
+// the OPTIONAL item Optional - 1, such as the argument of an aggregate of
+// the item.
+type Use struct {
+	X        *bind.Expr
+	Optional int
+}
+
+// usesOf returns the Uses of the expressions xs, which each run evaluates.
+func usesOf(xs []*bind.Expr) []Use {
+	uses := make([]Use, len(xs))
+	for i, x := range xs {
+		uses[i] = Use{X: x}
+	}
+	return uses
+}
+
+// groupUses sets the Uses of the scan of the input of each Group under n,
+// a scan or a Filter of a scan: the keys, the arguments and the FILTER of
+// the aggregates, and the condition of the Filter. A Group with Fill keeps
+// no Uses.
+func groupUses(n Node) {
+	if g, ok := n.(*Group); ok && g.Fill == nil {
+		in := g.Input
+		uses := []Use{}
+		if f, ok := in.(*Filter); ok {
+			uses, in = append(uses, Use{X: f.Cond}), f.Input
+		}
+		if s, ok := in.(*Scan); ok {
+			for _, k := range g.Keys {
+				uses = append(uses, Use{X: k})
+			}
+			for _, a := range g.Aggregates {
+				for _, x := range []*bind.Expr{a.Arg, a.Filter} {
+					if x != nil {
+						uses = append(uses, Use{X: x, Optional: a.Optional})
+					}
+				}
+			}
+			if _, ok := readColumns(s, exprsOf(uses, nil), nil); ok {
+				s.Uses = uses
+			}
+		}
+	}
+	for _, in := range n.Inputs() {
+		groupUses(in)
+	}
+}
+
+// exprsOf returns the expressions of uses that a run evaluates: not those
+// of the OPTIONAL items for which omitted holds. omitted can be nil.
+func exprsOf(uses []Use, omitted func(item int) bool) []*bind.Expr {
+	xs := make([]*bind.Expr, 0, len(uses))
+	for _, u := range uses {
+		if u.Optional > 0 && omitted != nil && omitted(u.Optional-1) {
+			continue
+		}
+		xs = append(xs, u.X)
+	}
+	return xs
 }
 
 // Needed returns the positions of the columns of the table that the
@@ -364,7 +468,19 @@ func (s *Scan) Needed(env *bind.Env) (pos []int, ok bool) {
 	if s.Uses == nil {
 		return nil, false
 	}
-	return readColumns(s, s.Uses, func(item int) bool { return env.Omitted.Omitted(item) })
+	omitted := func(item int) bool { return env.Omitted.Omitted(item) }
+	return readColumns(s, exprsOf(s.Uses, omitted), omitted)
+}
+
+// LateIn returns the positions of Late whose values a run in env leaves to
+// the Materialize: not those that the expressions of Early read in the
+// run, as an OPTIONAL item that the run does not omit can.
+func (s *Scan) LateIn(env *bind.Env) []int {
+	early, ok := readColumns(s, s.Early, func(item int) bool { return env.Omitted.Omitted(item) })
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(s.Late), func(pos int) bool { return slices.Contains(early, pos) })
 }
 
 // readColumns returns the positions of the columns of the table of s that
@@ -389,10 +505,11 @@ func readColumns(s *Scan, xs []*bind.Expr, omitted func(item int) bool) ([]int, 
 }
 
 // lateColumns returns the positions of the columns of the table of s that
-// the expressions items read, and the expressions eager do not, whose
-// values a columnar scan can leave out: the columns of a type of variable
-// size. It returns nil when it cannot tell the columns that an expression
-// reads.
+// the expressions items read, and the expressions eager do not, other than
+// in their OPTIONAL items, whose values a columnar scan can leave out: the
+// columns of a type of variable size. A run leaves out those that eager
+// does not read in the run (Scan.LateIn). It returns nil when it cannot
+// tell the columns that an expression reads.
 func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
 	width := len(s.Table.Def.Columns)
 	read := make([]bool, width)
@@ -403,7 +520,7 @@ func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
 	}
 	early := make([]bool, width)
 	for _, x := range eager {
-		if x != nil && !readSlots(x, width, early, nil) {
+		if x != nil && !readSlots(x, width, early, func(int) bool { return true }) {
 			return nil
 		}
 	}

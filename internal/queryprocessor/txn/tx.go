@@ -123,7 +123,9 @@ type Cursor = interface {
 // marks are local to the replica, so a read of them is no read of a
 // transaction.
 type ColumnarView interface {
-	// TableProjection returns the .cpart files of the table tableID.
+	// TableProjection returns the .cpart files of the table tableID. A
+	// view that fails to read them, such as the view of a query that ended,
+	// returns a FailedProjection.
 	TableProjection(tableID uint64) colpart.TableProjection
 	// ColumnarWatermark returns the watermark of the tenant tn of the table
 	// tableID: the zero watermark when the state has none.
@@ -132,6 +134,13 @@ type ColumnarView interface {
 	// tableID.
 	ColumnarMarks(tableID uint64, tn keyspace.Tenant) (*bitmap.RoaringBitmap, error)
 }
+
+// FailedProjection is the TableProjection of a ColumnarView that failed to
+// read the files of the table: it holds no file, and Err is the failure.
+type FailedProjection struct{ Err error }
+
+// Parts returns no file.
+func (FailedProjection) Parts() []colpart.PartView { return nil }
 
 // ColumnarSnapshot is a Snapshot that can have a columnar projection.
 type ColumnarSnapshot interface {

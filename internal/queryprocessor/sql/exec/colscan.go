@@ -80,10 +80,10 @@ func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) *a
 // colOpts returns the columns that the scan s reads from the projection of
 // col in a run in env.
 func colOpts(col access.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarScan {
-	opts := &access.ColumnarScan{Columnar: col, Columns: s.Columns, Late: s.Late, Whole: s.Columns == nil}
+	opts := &access.ColumnarScan{Columnar: col, Columns: s.Columns, Late: s.LateIn(env), Whole: s.Columns == nil}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
-		opts.Late = slices.DeleteFunc(slices.Clone(s.Late), func(pos int) bool { return !slices.Contains(needed, pos) })
+		opts.Late = slices.DeleteFunc(opts.Late, func(pos int) bool { return !slices.Contains(needed, pos) })
 	}
 	return opts
 }
@@ -255,8 +255,10 @@ func plainOperands(ab *plan.ArithBound) bool {
 // tenantFoldRow is the row on which a scan of one tenant evaluates the
 // values that read the table through its tenant column alone: the tenant ID
 // in the tenant column, and NULL in each other column. It holds no row
-// when the tenant has no row in the state of the transaction, so that the
-// scan reads nothing that the evaluation of WHERE on the rows does not.
+// when the scan reads no row of the tenant: the terms that the scan
+// settles for the tenant (plan.Scan.Fold) do not keep it, or it has no row
+// in the state of the transaction. So the scan reads nothing that the
+// evaluation of WHERE on the rows does not.
 type tenantFoldRow struct {
 	r    *run
 	s    *plan.Scan
@@ -283,6 +285,10 @@ func (f *tenantFoldRow) row() []types.Value {
 	}
 	tx, ok := f.r.tx.(access.ReverseTxn)
 	if !ok {
+		return nil
+	}
+	if _, skip, err := f.r.foldRow(s, nil, f.env); err != nil || skip {
+		f.err = err
 		return nil
 	}
 	has, err := access.HasRows(tx, f.r.table(s.Table.TableRef))

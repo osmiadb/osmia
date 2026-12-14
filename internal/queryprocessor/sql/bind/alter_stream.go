@@ -109,6 +109,9 @@ func (b *binder) eventSchema(d *syntax.EventDef, name *syntax.ObjectName, full s
 	}
 	counts := map[uint64]int{}
 	for _, ld := range d.Links {
+		if err := checkEventLinkName(ld.Name.Name, kind); err != nil {
+			return catalog.EventSchema{}, err
+		}
 		if err := b.addTableLink(t, ld, nil, full, counts, nil); err != nil {
 			return catalog.EventSchema{}, err
 		}
@@ -142,6 +145,18 @@ func refuseEventElements(d *syntax.EventDef, full string, kind catalog.ObjectKin
 		return nil
 	}
 	return noEventElement(what, full, kind)
+}
+
+// checkEventLinkName returns INVALID_VALUE when name, the name that a
+// statement gives to a new link of a Stream or a Queue of the kind kind,
+// begins with reservedPrefix: the system columns of the events have such
+// names, and a link and a column of one object do not share a name.
+func checkEventLinkName(name string, kind catalog.ObjectKind) error {
+	if strings.HasPrefix(name, reservedPrefix) {
+		//msgcheck:allow the message holds the name of a link and the kind of an object, which the rule allows
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the link %s of a %s begins with %q, which the DB keeps for the system columns of the events", name, kind, reservedPrefix))
+	}
+	return nil
 }
 
 // noEventElement returns the INVALID_REQUEST error of what, an element of a
@@ -246,7 +261,9 @@ func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents)
 	case syntax.AlterAddConstraint:
 		out.OriginCheck, err = b.addEventCheck(s.Alter, a)
 	case syntax.AlterAddLink:
-		err = b.addTableLink(a.Def, s.Alter.Link, nil, full, map[uint64]int{}, a)
+		if err = checkEventLinkName(s.Alter.Link.Name.Name, kind); err == nil {
+			err = b.addTableLink(a.Def, s.Alter.Link, nil, full, map[uint64]int{}, a)
+		}
 	default:
 		err = b.alterTypes(s.Alter, a)
 	}

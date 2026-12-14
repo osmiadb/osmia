@@ -31,7 +31,7 @@ func (r *run) alterEvents(p *plan.AlterStream, env *bind.Env) (Result, error) {
 		def = cloneEvents(def)
 		e := bind.EventSchemaOf(def)
 		c := &e.Columns[o.Pos]
-		if c.OriginDefault, err = access.OriginDefault(access.Table{TableRef: catalog.TableRef{Def: bind.EventTable(def.Object().ID, *e), Name: p.Full}}, *c, v); err != nil {
+		if c.OriginDefault, err = access.OriginDefault(eventObjectType(p.Kind), p.Full, *c, v); err != nil {
 			return Result{}, err
 		}
 	}
@@ -85,16 +85,22 @@ func (r *run) checkOrigin(p *plan.AlterStream, def catalog.Descriptor, env *bind
 	if err != nil || holds {
 		return err
 	}
-	objectType := catalog.ObjectStream
-	if p.Kind == catalog.KindQueue {
-		objectType = catalog.ObjectQueue
-	}
+	objectType := eventObjectType(p.Kind)
 	//msgcheck:allow the message holds the kind and the name of an object and the name of a constraint, which the rule allows
 	return dberr.New(reasons.CheckViolation, fmt.Sprintf("the events of the %s %s break the CHECK constraint %s with the values that ADD COLUMN gave them", p.Kind, p.Full, ck.Name),
 		//msgcheck:allow the type and the name of an object are allowed in an error
 		dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, p.Full),
 		//msgcheck:allow the name of a constraint is allowed in an error
 		dberr.Field(reasons.MetadataConstraint, ck.Name))
+}
+
+// eventObjectType returns the type of an object of the kind kind, a Stream
+// or a Queue, as the metadata of an error names it.
+func eventObjectType(kind catalog.ObjectKind) string {
+	if kind == catalog.KindQueue {
+		return catalog.ObjectQueue
+	}
+	return catalog.ObjectStream
 }
 
 // cloneEvents returns a copy of d, a Stream or a Queue, that the statement

@@ -145,10 +145,11 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 }
 
 // tableLinkedTable returns the DEPENDENTS_EXIST error of the statement what
-// when a table-level LINK l of another table points to name.
+// when a table-level LINK l of another table, a Stream, or a Queue points to
+// name.
 func tableLinkedTable(name string, l catalog.IncomingTableLink, what string) error {
-	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows; what is a constant of the callers
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the table %s, which the link %s of the table %s points to; drop that link or table first, or in the same statement", what, name, l.LinkName, l.TableName),
+	//msgcheck:allow the message and the metadata hold the names of objects and of a link, and the kind of an object, which the rule allows; what is a constant of the callers
+	return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the table %s, which the link %s of the %s %s points to; drop that link or %s first, or in the same statement", what, name, l.LinkName, l.ChildKind, l.TableName, l.ChildKind),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
@@ -380,7 +381,7 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 		return err
 	}
 	if e, err := eventSchema(d); err == nil {
-		return checkEventLinkTypes(c, d.Object().Kind, e, tableFull)
+		return checkEventLinkTypes(c, d.Object().Kind, d.Object().ID, e, tableFull)
 	}
 	def, ok := d.(*catalog.Table)
 	if !ok {
@@ -438,9 +439,9 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 }
 
 // checkEventLinkTypes checks each link of e, the events of the Stream or the
-// Queue full of the kind kind, as CheckTableLinkTypes checks the links of a
-// table.
-func checkEventLinkTypes(c catalog.Reader, kind catalog.ObjectKind, e *catalog.EventSchema, full string) error {
+// Queue id of the kind kind, whose name with its namespace was full, as
+// CheckTableLinkTypes checks the links of a table.
+func checkEventLinkTypes(c catalog.Reader, kind catalog.ObjectKind, id catalog.ObjectID, e *catalog.EventSchema, full string) error {
 	for _, l := range e.Links {
 		td, found, err := c.Descriptor(l.TargetTable)
 		if err != nil {
@@ -450,7 +451,14 @@ func checkEventLinkTypes(c catalog.Reader, kind catalog.ObjectKind, e *catalog.E
 		if !found || !ok {
 			continue
 		}
-		if err := checkLinkTypesAgree(kind, e.Columns, target, l, full); err != nil {
+		childFull := full
+		for _, in := range target.IncomingTableLinks {
+			if in.Table == id && in.Link == l.ID {
+				childFull = in.TableName
+				break
+			}
+		}
+		if err := checkLinkTypesAgree(kind, e.Columns, target, l, childFull); err != nil {
 			return err
 		}
 	}

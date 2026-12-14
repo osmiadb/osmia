@@ -192,6 +192,15 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 	}
 }
 
+// The message of TX_CONFLICT names the use of the definition of a Queue as
+// the definition of the queue.
+func TestTheConflictOfTheDefinitionOfAQueueNamesTheQueue(t *testing.T) {
+	r := txn.Conflicted{Named: true, Name: catalog.ReadName{ObjectType: catalog.ObjectQueue, Definition: true, Schema: "public", Object: "q"}}
+	if got, want := conflictRead(r), "the definition of the queue public.q"; got != want {
+		t.Errorf("the definition of a queue is named %q, want %q", got, want)
+	}
+}
+
 // The message of TX_CONFLICT names the read of an event name as the read
 // of an event name of its Stream, apart from a read of its events, and its
 // metadata has the kind of the key and no range columns or path.

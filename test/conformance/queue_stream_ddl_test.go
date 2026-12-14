@@ -82,6 +82,8 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE STREAM s (a INT64, INDEX (a))", invalidRequest},
 				{"CREATE QUEUE q (a INT64 AUTO_INCREMENT)", invalidRequest},
 				{"CREATE STREAM s (region INT64, LINK r (region) TO regions ENFORCED)", invalidRequest},
+				{"CREATE STREAM s (region INT64, LINK _event_id (region) TO regions)", invalidValue},
+				{"CREATE QUEUE q (region INT64, LINK _r (region) TO regions)", invalidValue},
 				{"CREATE QUEUE q (at TIMESTAMP, TTL (at))", invalidRequest},
 				{"CREATE STREAM s (at TIMESTAMP TTL at + INTERVAL '1 day' SET NULL)", invalidRequest},
 				{"CREATE QUEUE q (ws Nullable(tk_string)) TENANT KEY (ws)", invalidRequest},
@@ -133,10 +135,11 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 
 // A Consumer receives the events of a Stream: CREATE CONSUMER ... ON a
 // Queue and SEEK CONSUMER of a Queue fail with OBJECT_NOT_FOUND. START AT
-// comes before WITH (...), which takes neither filter nor start_at. A
-// Consumer of a Stream with TENANT KEY takes max_inflight_per_tenant from 1
-// to 1,000, and a Consumer of a Stream without it max_inflight from 1 to
-// 10,000; the other fails with INVALID_REQUEST.
+// comes before WITH (...), which takes neither filter nor start_at, and
+// takes no settings without WITH. A Consumer of a Stream with TENANT KEY
+// takes max_inflight_per_tenant from 1 to 1,000, and a Consumer of a Stream
+// without it max_inflight from 1 to 10,000; the other fails with
+// INVALID_REQUEST.
 func TestQueueStreamDDLConsumers(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -185,6 +188,12 @@ func TestQueueStreamDDLConsumers(t *testing.T) {
 			}
 			const empty = "CREATE CONSUMER c ON changed WITH ()"
 			cl.execDDLFails(t, sqlSyntaxAt(empty, ")"), sqlStep(empty))
+			for _, sql := range []string{
+				"CREATE CONSUMER c ON changed START AT EARLIEST (max_inflight = 4)",
+				"CREATE CONSUMER c ON changed START AT TIMESTAMP '2026-04-01T00:00:00Z' (max_inflight = 4)",
+			} {
+				cl.execDDLFails(t, sqlSyntaxAt(sql, "("), sqlStep(sql))
+			}
 			cl.fails(t, notFoundOf("CONSUMER", "public.jobs"), sqlStep("SEEK CONSUMER jobs TO EARLIEST"))
 		},
 	})
@@ -275,6 +284,42 @@ func TestQueueStreamDDLLinks(t *testing.T) {
 	})
 }
 
+// ALTER TABLE ... RENAME TO renames a table that LINKs of a Stream and of a
+// Queue point to. The links then point to the table by its new name: they
+// stop DROP TABLE of it, and the Stream, the Queue, and the table take
+// further changes.
+func TestQueueStreamDDLRenameLinkedTable(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("DDL runs in a batch"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE STREAM s (pid INT64, LINK lp (pid) TO p)"),
+				sqlStep("CREATE QUEUE q (pid INT64, LINK lp (pid) TO p)"),
+			)
+			cl.execDDL(t, sqlStep("ALTER TABLE p RENAME TO p2"))
+			cl.execDDLFails(t, notFoundOf("TABLE", "public.p"), sqlStep("DROP TABLE p"))
+			cl.execDDL(t, sqlStep("ALTER STREAM s DROP LINK lp"))
+			cl.execDDLFails(t, dependentsExist("LINK", "public.q.lp"), sqlStep("DROP TABLE p2"))
+			cl.execDDL(t,
+				sqlStep("ALTER STREAM s ADD LINK lp2 (pid) TO p2"),
+				sqlStep("ALTER QUEUE q RENAME TO q2"),
+				sqlStep("ALTER TABLE p2 RENAME TO p3"),
+				sqlStep("ALTER TABLE p3 ADD COLUMN note Nullable(STRING)"),
+			)
+			cl.execDDLFails(t, dependentsExist("LINK", "public.s.lp2"), sqlStep("ALTER QUEUE q2 DROP LINK lp"), sqlStep("DROP TABLE p3"))
+			cl.execDDL(t, sqlStep("DROP STREAM s"))
+			cl.execDDLFails(t, dependentsExist("LINK", "public.q2.lp"), sqlStep("DROP TABLE p3"))
+			cl.execDDL(t, sqlStep("DROP QUEUE q2"), sqlStep("DROP TABLE p3"))
+		},
+	})
+}
+
 // ALTER STREAM and ALTER QUEUE change the settings with SET (...) and change
 // the definition of the events with one action, at once, whatever the
 // events are. An action that would check or fill the events that are there
@@ -345,6 +390,10 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 					{[]string{"ADD COLUMN id UUID DEFAULT uuidv7()"}, invalidRequest},
 					{[]string{"ADD COLUMN d INT64 AS (level * 2) STORED"}, invalidRequest},
 					{[]string{"ADD COLUMN n INT64"}, invalidRequest},
+					{[]string{"ADD COLUMN n INT64 DEFAULT CAST(NULL AS INT64)"},
+						failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": kind, "objectName": full, "column": "n"}}},
+					{[]string{"ADD LINK _event_id (code) TO plans"}, invalidValue},
+					{[]string{"ADD LINK _p (code) TO plans"}, invalidValue},
 					{[]string{"ADD COLUMN _x INT64"}, invalidValue},
 					{[]string{"ADD COLUMN level STRING"}, existsAlready("COLUMN", full+".level")},
 					{[]string{"ADD COLUMN x INT64 AUTO_INCREMENT"}, invalidRequest},
@@ -391,13 +440,16 @@ func TestQueueStreamDDLAlter(t *testing.T) {
 				sqlStep("ALTER QUEUE fresh ADD COLUMN id UUID DEFAULT uuidv7()"),
 				sqlStep("ALTER QUEUE fresh ADD COLUMN d INT64 AS (a * 2) STORED"),
 				sqlStep("ALTER QUEUE fresh ADD COLUMN n INT64 DEFAULT 0"),
+				sqlStep("ALTER QUEUE fresh ADD COLUMN m INT64"),
 				sqlStep("ALTER QUEUE fresh ADD CONSTRAINT a_pos CHECK (a > 0)"),
 				sqlStep("ALTER QUEUE fresh ALTER COLUMN d DROP EXPRESSION"),
 				sqlStep("CREATE STREAM fresh_s (code Nullable(STRING))"),
+				sqlStep("ALTER STREAM fresh_s ADD COLUMN a INT64"),
 				sqlStep("ALTER STREAM fresh_s ALTER COLUMN code SET DATA TYPE STRING"),
 				sqlStep("ALTER STREAM fresh_s ADD CHECK (code <> '')"),
 			)
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE fresh ALTER COLUMN a SET DATA TYPE Nullable(INT64)"), sqlStep("ALTER QUEUE fresh ALTER COLUMN a SET DATA TYPE INT64"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER STREAM fresh_s ADD COLUMN b INT64"))
 		},
 	})
 }

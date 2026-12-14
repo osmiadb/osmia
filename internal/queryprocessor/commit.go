@@ -112,6 +112,8 @@ func conflictRead(r txn.Conflicted) string {
 			return "the definition of the consumer " + name
 		}
 		return "the read of the dead letters of the consumer " + name
+	case catalog.ObjectQueue:
+		return "the definition of the queue " + name
 	case catalog.ObjectStream:
 		stream := "the stream " + name
 		switch {

@@ -194,6 +194,7 @@ func (r *run) createQueue(p *plan.CreateQueue) (Result, error) {
 func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 	r.tx.UseQueue(p.ID, p.Schema, p.Object)
 	r.tx.TruncateQueue(p.ID, p.Name, p.Tenant)
+	access.WroteQueue(r.tx, p.ID, p.Name)
 	return Result{}, nil
 }
 

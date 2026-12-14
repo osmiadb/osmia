@@ -53,8 +53,9 @@ func (b *binder) alterColumns(s *syntax.AlterTable, a *AlterTable) error {
 // check, or a DEFAULT that changes at each call, such as uuidv7(). On a
 // table that the transaction created, which has no rows, each applies at
 // once. A column that does not allow NULL and has none of these has no
-// value for the rows that are there, and fails with INVALID_REQUEST, also
-// on a table without rows.
+// value for the rows that are there, and fails with INVALID_REQUEST on a
+// table that existed before the transaction, also one without rows. A table
+// that the transaction created takes it.
 func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 	c, def, full := s.ColumnDef, a.Def, a.Full
 	name := c.Name.Name
@@ -114,8 +115,19 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 		}
 		class = background
 	case !typ.Nullable():
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ADD COLUMN %s of the table %s gives no value to the rows of the table: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", name, full))
+		_, existed, err := b.catalog.Snapshot.Descriptor(a.Old.ID)
+		if err != nil {
+			return err
+		}
+		if existed {
+			_, word := a.object()
+			held := "rows"
+			if a.kind == catalog.KindStream || a.kind == catalog.KindQueue {
+				held = "events"
+			}
+			//msgcheck:allow the message holds the names of a column and an object, and the kind of the object, which the rule allows
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ADD COLUMN %s of the %s %s gives no value to the %s that are there: the column does not allow NULL, and has no DEFAULT; add the column with a DEFAULT, and run DROP DEFAULT after it to keep no DEFAULT", name, word, full, held))
+		}
 	}
 	return b.checkAlterClass(s, a, class)
 }
@@ -197,6 +209,27 @@ func (b *binder) peer(a *AlterTable, id catalog.ObjectID, name string) (*catalog
 	def = def.Clone()
 	a.Peers = append(a.Peers, catalog.TableDefinition{Def: def, Name: name})
 	return def, nil
+}
+
+// eventPeer returns the events of the Stream or the Queue id, whose name
+// with its namespace is name, as the statement a changes them: the events
+// of a copy of the definition that a.Events holds, which the statement
+// writes. It reads the definition through Reads, so the transaction
+// conflicts with another change of the object.
+func (b *binder) eventPeer(a *AlterTable, id catalog.ObjectID, name string) (*catalog.EventSchema, error) {
+	if i := slices.IndexFunc(a.Events, func(p catalog.Definition) bool { return p.Def.Object().ID == id }); i >= 0 {
+		return EventSchemaOf(a.Events[i].Def), nil
+	}
+	d, found, err := b.catalog.Reads.Descriptor(id)
+	if err != nil {
+		return nil, err
+	}
+	if !found || EventSchemaOf(d) == nil {
+		return nil, fmt.Errorf("the stream or queue %d, whose link points to a table, has no definition", id)
+	}
+	d = cloneEvents(d)
+	a.Events = append(a.Events, catalog.Definition{Def: d, Name: name})
+	return EventSchemaOf(d), nil
 }
 
 // columnOf returns the position of the column name in def, the table full,
@@ -316,13 +349,24 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 		}
 	}
 	for _, in := range a.Old.IncomingTableLinks {
-		t, err := b.peer(a, in.Table, in.TableName)
-		if err != nil {
-			return err
+		var links []catalog.Link
+		switch in.ChildKind {
+		case catalog.KindStream, catalog.KindQueue:
+			e, err := b.eventPeer(a, in.Table, in.TableName)
+			if err != nil {
+				return err
+			}
+			links = e.Links
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
+			t, err := b.peer(a, in.Table, in.TableName)
+			if err != nil {
+				return err
+			}
+			links = t.Links
 		}
-		for i, l := range t.Links {
+		for i, l := range links {
 			if l.ID == in.Link {
-				t.Links[i].TargetName = to
+				links[i].TargetName = to
 			}
 		}
 	}

@@ -5,14 +5,16 @@ import "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 // AlterTable writes def, the definition of a table that an ALTER TABLE
 // changed from old, whose name with its namespace is full, and the
 // definition of each table of peers, which the change writes too, such as
-// the target of a link that the change removes. Each definition passes the
+// the target of a link that the change removes, and of each Stream and Queue
+// of events, whose links the change writes too, such as the links that
+// point to a table that the change renames. Each definition passes the
 // limits of the catalog, as putDefinition checks them: a definition that
 // grows over its limit, or a catalog that grows over its limit, fails with
 // SIZE_LIMIT_EXCEEDED, and a change that does not make the catalog larger
 // passes. A column of def of a type that no column can have fails with
 // INVALID_REQUEST. Then AlterTable removes the keys that the change takes away, as
 // DroppedSpans gives them.
-func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.TableDefinition) error {
+func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.TableDefinition, events []catalog.Definition) error {
 	if err := checkColumnTypes(def); err != nil {
 		return err
 	}
@@ -21,6 +23,11 @@ func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.Ta
 	}
 	for _, p := range peers {
 		if err := putDefinition(tx, p.Def, p.Name); err != nil {
+			return err
+		}
+	}
+	for _, e := range events {
+		if err := putDefinition(tx, e.Def, e.Name); err != nil {
 			return err
 		}
 	}

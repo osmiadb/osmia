@@ -66,7 +66,8 @@ func (*DropConsumer) Kind() statements.Kind { return statements.DropConsumer }
 
 // createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
 // <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <expression> }]
-// [WITH (<setting>, ...)] (and legacy (<setting>, ...)).
+// [WITH (<setting>, ...)], or (<setting>, ...) without WITH when it has no
+// START AT.
 func (p *parser) createConsumer() *CreateConsumer {
 	c := &CreateConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
@@ -97,7 +98,7 @@ func (p *parser) createConsumer() *CreateConsumer {
 	if p.acceptKeyword("WITH") {
 		c.WithSettings = true
 		c.Settings = p.settings()
-	} else if p.peek().kind == tLParen {
+	} else if c.StartAt == ConsumerStartNone && p.peek().kind == tLParen {
 		c.Settings = p.settings()
 	}
 	return c

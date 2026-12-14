@@ -152,6 +152,75 @@ func TestAddCheckOnEventsReadsTheColumnsThatTheTransactionAdded(t *testing.T) {
 	}
 }
 
+// A LINK of a Stream or a Queue takes no name that begins with _, which
+// the system columns of the events have: CREATE and ADD LINK fail with
+// INVALID_VALUE.
+func TestEventLinksTakeNoReservedName(t *testing.T) {
+	c := eventObjects{"t": items(t)}
+	for _, sql := range []string{
+		"CREATE QUEUE q (id INT64, LINK _event_id (id) TO t)",
+		"CREATE STREAM s (id INT64, LINK _item (id) TO t)",
+	} {
+		_, err := bindIn(t, sql, c, c)
+		if got := reasonOf(err); got != reasons.InvalidValue {
+			t.Errorf("bind %q: %v, want INVALID_VALUE", sql, err)
+		}
+	}
+	if _, err := bindIn(t, "CREATE STREAM s (id INT64, LINK item_ (id) TO t)", c, c); err != nil {
+		t.Errorf("a link whose name has _ after its first character: %v", err)
+	}
+}
+
+// RENAME TO of a table writes the new name into each link that points to
+// it, also the links of a Stream and of a Queue, whose definitions the
+// statement writes as its Events. The definitions that the catalog keeps
+// stay as they are.
+func TestRenameTableRenamesTheTargetOfTheLinksOfEvents(t *testing.T) {
+	tbl := items(t)
+	c := eventObjects{"t": tbl}
+	for _, o := range []struct {
+		name string
+		kind catalog.ObjectKind
+		id   catalog.ObjectID
+	}{{"q", catalog.KindQueue, 31}, {"s", catalog.KindStream, 32}} {
+		def := catalog.NewTable(o.id)
+		if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+		lid, err := def.AddLink("l", []catalog.ColumnID{1}, tbl.ID, catalog.PublicName, "t", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.kind == catalog.KindQueue {
+			c[o.name] = &catalog.Queue{ID: o.id, Schema: eventSchemaOf(def)}
+		} else {
+			st := catalog.NewStream(o.id)
+			st.Schema = eventSchemaOf(def)
+			c[o.name] = st
+		}
+		tbl.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: o.kind, Table: o.id, Link: lid, TableName: "public." + o.name, LinkName: "l"})
+	}
+	s, err := bindAlter(t, "ALTER TABLE t RENAME TO t2", c, c, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := s.(*AlterTable)
+	if len(a.Peers) != 0 || len(a.Events) != 2 {
+		t.Fatalf("RENAME TO writes the tables %v and the events %v, want two events", a.Peers, a.Events)
+	}
+	for _, e := range a.Events {
+		links := EventSchemaOf(e.Def).Links
+		if e.Name != "public."+map[catalog.ObjectID]string{31: "q", 32: "s"}[e.Def.Object().ID] || len(links) != 1 || links[0].TargetName != "t2" {
+			t.Errorf("RENAME TO writes %s with the links %+v, want the target t2", e.Name, links)
+		}
+	}
+	for _, name := range []string{"q", "s"} {
+		if l := EventSchemaOf(c[name]).Links[0]; l.TargetName != "t" {
+			t.Errorf("RENAME TO changed the link of %s that the catalog keeps to %+v", name, l)
+		}
+	}
+}
+
 // The binder of an action refuses what the events do not have, and binds
 // an action that would check or fill the events that are there only on an
 // object that the transaction created.
@@ -167,6 +236,9 @@ func TestAlterEventsTakesOnlyActionsOnTheDefinition(t *testing.T) {
 		"ALTER QUEUE q DROP TTL":                                reasons.InvalidRequest,
 		"ALTER QUEUE q DROP COLUMN ws":                          reasons.InvalidRequest,
 		"ALTER QUEUE q ADD COLUMN _n Nullable(INT64)":           reasons.InvalidValue,
+		"ALTER QUEUE q ADD COLUMN n INT64":                      reasons.InvalidRequest,
+		"ALTER QUEUE q ADD LINK _event_id (total) TO t":         reasons.InvalidValue,
+		"ALTER QUEUE q ADD LINK _l (total) TO t":                reasons.InvalidValue,
 		"ALTER QUEUE q SET (max_inflight = 3)":                  reasons.InvalidRequest,
 		"ALTER STREAM q SET (max_age = NULL)":                   reasons.ObjectNotFound,
 	} {
@@ -178,6 +250,7 @@ func TestAlterEventsTakesOnlyActionsOnTheDefinition(t *testing.T) {
 	for _, sql := range []string{
 		"ALTER QUEUE q ADD COLUMN id UUID DEFAULT uuidv7()",
 		"ALTER QUEUE q ADD COLUMN d INT64 AS (total) STORED",
+		"ALTER QUEUE q ADD COLUMN n INT64",
 	} {
 		if _, err := bindAlter(t, sql, now, now, eventObjects{}); err != nil {
 			t.Errorf("bind %q on a Queue of the transaction: %v", sql, err)

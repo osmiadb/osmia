@@ -164,3 +164,37 @@ func TestCheckTableLinkTypesChecksTheLinksOfStreamsAndQueues(t *testing.T) {
 		}
 	}
 }
+
+// The check of the links of a Stream or a Queue at the end of the
+// transaction names the link by the name that its object has then, which
+// the target of the link holds: a RENAME TO after the change that the check
+// follows gives the new name.
+func TestCheckTableLinkTypesNamesTheLinkOfEventsByTheirNameAtTheEnd(t *testing.T) {
+	parent := catalog.NewTable(10)
+	_, _ = parent.AddColumn("id", types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "invoice_id"}, int64Type))
+	_ = parent.SetPrimaryKey("_pk", []catalog.ColumnID{1})
+	events := catalog.EventSchema{
+		Columns:     []catalog.Column{{ID: 1, Name: "invoice_id", Type: int64Type}},
+		MaxColumnID: 1,
+		MaxLinkID:   1,
+		Links:       []catalog.Link{{ID: 1, Name: "invoice", Columns: []catalog.ColumnID{1}, TargetTable: 10, TargetSchema: "public", TargetName: "invoices"}},
+	}
+	stream := catalog.NewStream(20)
+	stream.Schema = events.Clone()
+	queue := &catalog.Queue{ID: 30, Schema: events.Clone()}
+	for _, c := range []struct {
+		kind  catalog.ObjectKind
+		child catalog.Descriptor
+	}{{catalog.KindStream, stream}, {catalog.KindQueue, queue}} {
+		p := parent.Clone()
+		p.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: c.kind, Table: c.child.Object().ID, Link: 1, TableName: "public.renamed", LinkName: "invoice"})
+		err := CheckTableLinkTypes(fakeReader{10: p, c.child.Object().ID: c.child}, c.child.Object().ID, "public.before")
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.DependentsExist {
+			t.Fatalf("the link of the %s to a nominal primary key: CheckTableLinkTypes = %v, want DEPENDENTS_EXIST", c.kind, err)
+		}
+		if meta := errMetadata(t, de); meta[reasons.MetadataObjectName.Name()] != "public.renamed.invoice" {
+			t.Errorf("the link of the renamed %s: metadata = %v, want public.renamed.invoice", c.kind, meta)
+		}
+	}
+}

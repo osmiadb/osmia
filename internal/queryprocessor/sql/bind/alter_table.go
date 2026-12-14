@@ -20,6 +20,10 @@ type AlterTable struct {
 	// Peers are the definitions of the other tables that the statement
 	// changes, such as the target of a link that the statement removes.
 	Peers []catalog.TableDefinition
+	// Events are the definitions of the Streams and the Queues that the
+	// statement changes, such as those whose links point to a table that
+	// RENAME TO renames.
+	Events []catalog.Definition
 	// Origin is the DEFAULT of the column that ADD COLUMN adds, when the
 	// rows that are there take it: the statement evaluates it once, at the
 	// transaction time, into the OriginDefault of the column in Def. It is

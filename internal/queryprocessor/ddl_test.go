@@ -399,6 +399,42 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 	}
 }
 
+// TRUNCATE STREAM and TRUNCATE QUEUE require that their object exists at
+// the commit. An interactive transaction whose object a commit after its
+// snapshot dropped fails with OBJECT_NOT_FOUND, not with a conflict. A batch
+// whose object another batch dropped and created again conflicts, and its
+// run alone fails with OBJECT_NOT_FOUND, so it does not run again on the new
+// object.
+func TestATruncateOfADroppedStreamOrQueueFailsWithObjectNotFound(t *testing.T) {
+	e := newEnv(t, true)
+	l := startLeader(t, e)
+	for _, kind := range []string{"STREAM", "QUEUE"} {
+		create, drop := "CREATE "+kind+" x", "DROP "+kind+" x"
+		steps := []Step{step("TRUNCATE " + kind + " x")}
+		batch(t, l, step(create))
+		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(steps[0]); err != nil {
+				return Rollback, err
+			}
+			if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(drop)}, nil, nil); err != nil {
+				return Rollback, err
+			}
+			return Commit, nil
+		})
+		wantReason(t, "the interactive TRUNCATE "+kind+" after "+drop, err, reasons.ObjectNotFound)
+		batch(t, l, step(create))
+		a := begin(t, l)
+		runIn(t, a, steps...)
+		batch(t, l, step(drop), step(create))
+		if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
+			t.Fatalf("the commit of the TRUNCATE %s = %v, want a conflict", kind, err)
+		}
+		_, err = l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+		wantReason(t, "the run of the TRUNCATE "+kind+" alone", err, reasons.ObjectNotFound)
+		batch(t, l, step(drop))
+	}
+}
+
 // A batch that wrote rows of a table, which another batch dropped and
 // created again after its snapshot, conflicts on the definition of the
 // table. The precondition of its write then fails on the last committed

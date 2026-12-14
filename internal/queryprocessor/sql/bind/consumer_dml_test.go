@@ -324,7 +324,8 @@ func TestAnInsertIntoDeadLettersBindsItsColumns(t *testing.T) {
 
 // INSERT INTO dead_letters() names a Consumer or a Queue in the partition
 // of the request, and writes no read-only system column, no generated
-// column, no column twice, and no unknown column. It takes no ON CONFLICT.
+// column, no column twice, and no unknown column. It takes no ON CONFLICT,
+// and no START JOB.
 func TestAnInsertIntoDeadLettersRefusesWhatItCannotWrite(t *testing.T) {
 	tn, err := tenant.Of(9, types.StringValue("acme"), "")
 	if err != nil {
@@ -355,6 +356,8 @@ func TestAnInsertIntoDeadLettersRefusesWhatItCannotWrite(t *testing.T) {
 		{"INSERT INTO dead_letters(c) (id, _receipt) VALUES (1, 'r')", tenant.Key{}, reasons.ObjectNotFound},
 		{"INSERT INTO dead_letters(c) (id, other) VALUES (1, 2)", tenant.Key{}, reasons.ObjectNotFound},
 		{"INSERT INTO dead_letters(c) (id) VALUES (1) ON CONFLICT DO NOTHING", tenant.Key{}, reasons.InvalidRequest},
+		{"START JOB INSERT INTO dead_letters(c) (id) VALUES (1)", tenant.Key{}, reasons.InvalidRequest},
+		{"START JOB INSERT INTO dead_letters(q) (tn) SELECT tn FROM ev", tn, reasons.InvalidRequest},
 		{"INSERT INTO dead_letters(c) (id, _deliver_count) VALUES (1, 'x')", tenant.Key{}, reasons.TypeMismatch},
 		{"INSERT INTO dead_letters(c) (id, _headers) VALUES (1, 'x')", tenant.Key{}, reasons.TypeMismatch},
 		{"INSERT INTO dead_letters(c) (id) VALUES (1, 2)", tenant.Key{}, reasons.InvalidRequest},

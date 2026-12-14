@@ -267,6 +267,9 @@ func ScanDeadLetterPage(tx StreamReader, src catalog.ReadSource, acct *account.S
 			return PageScanResult{}, err
 		}
 		if !in {
+			if bytes.Compare(lower, upper) >= 0 {
+				return PageScanResult{}, nil
+			}
 			return PageScanResult{}, tx.RecordReadRange(src, lower, upper)
 		}
 	}
@@ -278,7 +281,10 @@ func ScanDeadLetterPage(tx StreamReader, src catalog.ReadSource, acct *account.S
 // which a page of the DLQ of d for the tenant kt reads, to the keys after
 // the boundary of opts in the order of the read, or from it when the
 // boundary is inclusive. It reports false when no key of the range is in the
-// page: lower and upper are then the keys whose read decided it.
+// page. lower and upper are then the key by event ID whose read decided it,
+// or, for the other indexes, keys from lower up to upper that hold no key:
+// the boundary is at or after the end of the range in the order of the
+// page, and no read decided it.
 //
 // The keys of the DLQ, and the keys of one ordering key in the index by
 // ordering key, are in the order of the page, and have one length, so the

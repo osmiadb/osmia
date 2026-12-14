@@ -451,3 +451,47 @@ func TestAPageOfTheDLQByItsIndexesStartsAtItsBoundary(t *testing.T) {
 		})
 	}
 }
+
+// A page whose boundary is at or after the end of its range in the order of
+// the page, by time or by ordering key, reads no key and records no read.
+// A page by event ID whose event is not after its boundary still records
+// the read of the key of the event, whose value decided the page.
+func TestAPageOfTheDLQAfterItsRangeRecordsNoRead(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	at := func(rng DeadLetterRange, seq uint64, reverse bool) DeadLetterPageOptions {
+		return DeadLetterPageOptions{Range: rng, HasBoundary: true, BoundaryAt: dlqAt[seq], BoundaryID: dlqEventID(seq), Reverse: reverse}
+	}
+	idKey, err := keyspace.ConsumerDLQByIDKey(dlqConsumerID, kt, dlqEventID(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name   string
+		opts   DeadLetterPageOptions
+		ranges [][2][]byte
+	}{
+		{"by time after the upper bound", at(DeadLetterRange{HasUpper: true, Upper: 3000}, 5, false), nil},
+		{"by time before the lower bound", at(DeadLetterRange{HasLower: true, Lower: 4000}, 4, true), nil},
+		{"by ordering key after the upper bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasUpper: true, Upper: 3001}, 1, false), nil},
+		{"by ordering key before the lower bound", at(DeadLetterRange{Index: DeadLettersByOrderingKey, OrderingKey: "k1", HasLower: true, Lower: 4000}, 3, true), nil},
+		{"by event ID after the event", at(DeadLetterRange{Index: DeadLettersByEventID, EventID: dlqEventID(3)}, 5, false), [][2][]byte{{idKey, keyAfter(idKey)}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
+			dlqIndexed(t, tx, kt)
+			_, d := newDLQTxn(t, 10)
+			got, res := dlqPageOf(t, schedMemTxn{tx}, d, kt, c.opts, 100)
+			if len(got) != 0 || res.HasMore {
+				t.Errorf("the page has the events %v and more %v, want none", got, res.HasMore)
+			}
+			if len(tx.recordedRanges) != len(c.ranges) {
+				t.Fatalf("the page recorded the reads %x, want %x", tx.recordedRanges, c.ranges)
+			}
+			for i, r := range c.ranges {
+				if !bytes.Equal(tx.recordedRanges[i][0], r[0]) || !bytes.Equal(tx.recordedRanges[i][1], r[1]) {
+					t.Errorf("the page recorded the reads %x, want %x", tx.recordedRanges, c.ranges)
+				}
+			}
+		})
+	}
+}

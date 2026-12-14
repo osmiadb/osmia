@@ -149,6 +149,10 @@ func TestRedriveStatements(t *testing.T) {
 		{"START JOB INSERT INTO dead_letters (id) SELECT id FROM src", "(start-job (insert dead_letters (columns id) (query (select [id] (from src)))))"},
 		{"START JOB CROSS TENANT DELETE FROM dead_letters", "(start-job-cross-tenant (delete dead_letters))"},
 		{"START JOB CROSS TENANT INSERT INTO dead_letters (id) SELECT id FROM src", "(start-job-cross-tenant (insert dead_letters (columns id) (query (select [id] (from src)))))"},
+		// START JOB takes INSERT INTO dead_letters() too, which the binder
+		// rejects.
+		{"START JOB INSERT INTO dead_letters(w) (a) SELECT a FROM u", "(start-job (insert (dead-letters w) (columns a) (query (select [a] (from u)))))"},
+		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) VALUES (1)", "(start-job-cross-tenant (insert (dead-letters w) (columns a) (values 1)))"},
 		{"REDRIVE FROM dead_letters(w)", "(redrive (dead-letters w))"},
 		{"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._dead_letter_reason = 'MAX_DELIVER' LIMIT 10 RETURNING d._event_id", "(redrive (dead-letters billing.worker as d) (where (= d._dead_letter_reason 'MAX_DELIVER')) (limit 10) (returning [d._event_id]))"},
 		{"redrive from DEAD_LETTERS(billing.w);", "(redrive (dead-letters billing.w))"},
@@ -175,7 +179,7 @@ func TestRedriveStatements(t *testing.T) {
 // REDRIVE takes FROM dead_letters(), WHERE before LIMIT, and no IN
 // BACKGROUND. REDRIVE CONSUMER is no statement. A DELETE FROM dead_letters() takes no IN BACKGROUND either,
 // and no statement takes IN BACKGROUND: START JOB in front registers a job.
-// START JOB takes no statement on dead_letters(), and takes one on a table
+// START JOB takes no DELETE FROM dead_letters(), and takes one on a table
 // named dead_letters.
 func TestRedriveStatementErrors(t *testing.T) {
 	for _, tt := range []struct {
@@ -197,9 +201,7 @@ func TestRedriveStatementErrors(t *testing.T) {
 		{"INSERT INTO t (a) SELECT a FROM u IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"ALTER TABLE t ADD INDEX (a) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"START JOB DELETE FROM dead_letters(w)", "DELETE", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
-		{"START JOB INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT DELETE FROM dead_letters(w)", "DELETE", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
-		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT ALTER TABLE t ADD INDEX (a)", "ALTER", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB EMIT INTO s", "EMIT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 	} {

@@ -196,7 +196,10 @@ func TestDeleteFromDeadLettersDeletesTheEvents(t *testing.T) {
 // their subqueries and none of the DLQ, a Query cannot send them, a name
 // that is not a Consumer fails with OBJECT_NOT_FOUND, an expression in
 // dead_letters() with TYPE_MISMATCH, IN BACKGROUND and the retired REDRIVE
-// CONSUMER with SQL_SYNTAX, and a negative LIMIT with INVALID_VALUE.
+// CONSUMER with SQL_SYNTAX, and a negative LIMIT with INVALID_VALUE. START
+// JOB INSERT INTO dead_letters(), of a Consumer or of a Queue, fails with
+// INVALID_REQUEST on StartJob, ExecuteTx, Transaction, and Query, and
+// changes nothing.
 func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the test checks the statements before they change the DLQ, which does not depend on the send mode"), func(t *testing.T, c combination) {
@@ -205,6 +208,7 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs"),
 			sqlStep("CREATE TABLE kinds (k STRING, PRIMARY KEY (k))"),
+			sqlStep("CREATE QUEUE work (type Nullable(STRING))"),
 		)
 		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('x', X'01')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('y', X'02')"))
 		termInOrder(t, g, advance, deliverByType(t, g.consume(t, "w"), 2), "x", "y")
@@ -231,6 +235,19 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 			checkFailure(t, "Query of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 		}
+		invalidRequest := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+		for _, sql := range []string{
+			"START JOB INSERT INTO dead_letters(w) (type) SELECT k FROM kinds",
+			"START JOB INSERT INTO dead_letters(work) (type) VALUES ('x')",
+		} {
+			cl.startJobFails(t, invalidRequest, sql)
+			cl.fails(t, invalidRequest, sqlStep(sql))
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
+			checkFailure(t, "Query of "+sql, got, invalidRequest)
+			got, _ = g.begin(t, &osmiav1.BeginTx{}).execute(t, sqlStep(sql))
+			checkFailure(t, "Transaction of "+sql, got, invalidRequest)
+		}
+		cl.checkTx(t, "", "SELECT type FROM dead_letters(work)", typeColumn, nil, true)
 		notFound := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.jobs"}}
 		cl.fails(t, notFound, sqlStep("REDRIVE FROM dead_letters(jobs)"))
 		cl.fails(t, notFound, sqlStep("DELETE FROM dead_letters(jobs)"))

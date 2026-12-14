@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaStreamEvents, OsmiaStreamSizeBytes, OsmiaStreamMaxSizeBytes, OsmiaStreamUnmatchedEvents, OsmiaStreamOldestUnmatchedAgeSeconds, OsmiaStreamEmittedEventsTotal, OsmiaStreamCronOverdueSeconds, OsmiaStreamCronSkippedTotal, OsmiaConsumerWorkers, OsmiaConsumerLagEvents, OsmiaConsumerInflightEvents, OsmiaConsumerOldestPendingAgeSeconds, OsmiaConsumerBlockedOrderingKeys, OsmiaConsumerDeliveredEventsTotal, OsmiaConsumerSettledEventsTotal, OsmiaConsumeStreamsActive, OsmiaConsumerExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaConsumerDeadLetterEvents, OsmiaConsumerDeadLetterSizeBytes, OsmiaConsumerDeadLetteredEventsTotal, OsmiaConsumerDeadLetterDroppedEventsTotal, OsmiaConsumerRedrivenEventsTotal, OsmiaConsumerPaused, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaStreamCronOverdueSeconds, OsmiaStreamCronSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaConsumeStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -938,194 +938,132 @@ func (r *Registry) RegisterOsmiaTableSizeBytesFunc(f func(add func(schemaName, t
 	}})
 }
 
-// OsmiaStreamEventsMetric is the gauge osmia_stream_events in a Registry.
-type OsmiaStreamEventsMetric struct {
+// OsmiaBufferEventsMetric is the gauge osmia_buffer_events in a Registry.
+type OsmiaBufferEventsMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaStreamEvents registers the gauge osmia_stream_events in r.
+// RegisterOsmiaBufferEvents registers the gauge osmia_buffer_events in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamEvents() (*OsmiaStreamEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_stream_events", Help: "The number of events that the stream keeps"}, []string{"schema_name", "stream_name"})
+func (r *Registry) RegisterOsmiaBufferEvents() (*OsmiaBufferEventsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_events", Help: "The number of the events that the Stream or the Queue keeps, visible and scheduled. `object_type` is `STREAM` or `QUEUE`"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaStreamEventsMetric{v: v}, nil
+	return &OsmiaBufferEventsMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaStreamEventsMetric) Set(schemaName, streamName string, n float64) {
-	m.v.WithLabelValues(schemaName, streamName).Set(n)
+func (m *OsmiaBufferEventsMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaStreamEventsFunc registers the gauge osmia_stream_events in r.
+// RegisterOsmiaBufferEventsFunc registers the gauge osmia_buffer_events in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamEventsFunc(f func(add func(schemaName, streamName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_stream_events", "The number of events that the stream keeps", []string{"schema_name", "stream_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, streamName string, n float64) { add(n, schemaName, streamName) })
+func (r *Registry) RegisterOsmiaBufferEventsFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_events", "The number of the events that the Stream or the Queue keeps, visible and scheduled. `object_type` is `STREAM` or `QUEUE`", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaStreamSizeBytesMetric is the gauge osmia_stream_size_bytes in a Registry.
-type OsmiaStreamSizeBytesMetric struct {
+// OsmiaBufferSizeBytesMetric is the gauge osmia_buffer_size_bytes in a Registry.
+type OsmiaBufferSizeBytesMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaStreamSizeBytes registers the gauge osmia_stream_size_bytes in r.
+// RegisterOsmiaBufferSizeBytes registers the gauge osmia_buffer_size_bytes in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamSizeBytes() (*OsmiaStreamSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_stream_size_bytes", Help: "The size that the stream keeps"}, []string{"schema_name", "stream_name"})
+func (r *Registry) RegisterOsmiaBufferSizeBytes() (*OsmiaBufferSizeBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_size_bytes", Help: "The size of the events that the Stream or the Queue keeps"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaStreamSizeBytesMetric{v: v}, nil
+	return &OsmiaBufferSizeBytesMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaStreamSizeBytesMetric) Set(schemaName, streamName string, n float64) {
-	m.v.WithLabelValues(schemaName, streamName).Set(n)
+func (m *OsmiaBufferSizeBytesMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaStreamSizeBytesFunc registers the gauge osmia_stream_size_bytes in r.
+// RegisterOsmiaBufferSizeBytesFunc registers the gauge osmia_buffer_size_bytes in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamSizeBytesFunc(f func(add func(schemaName, streamName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_stream_size_bytes", "The size that the stream keeps", []string{"schema_name", "stream_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, streamName string, n float64) { add(n, schemaName, streamName) })
+func (r *Registry) RegisterOsmiaBufferSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_size_bytes", "The size of the events that the Stream or the Queue keeps", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaStreamMaxSizeBytesMetric is the gauge osmia_stream_max_size_bytes in a Registry.
-type OsmiaStreamMaxSizeBytesMetric struct {
+// OsmiaBufferMaxSizeBytesMetric is the gauge osmia_buffer_max_size_bytes in a Registry.
+type OsmiaBufferMaxSizeBytesMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaStreamMaxSizeBytes registers the gauge osmia_stream_max_size_bytes in r.
+// RegisterOsmiaBufferMaxSizeBytes registers the gauge osmia_buffer_max_size_bytes in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamMaxSizeBytes() (*OsmiaStreamMaxSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_stream_max_size_bytes", Help: "The value of the `max_size` setting"}, []string{"schema_name", "stream_name"})
+func (r *Registry) RegisterOsmiaBufferMaxSizeBytes() (*OsmiaBufferMaxSizeBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_buffer_max_size_bytes", Help: "The value of the `max_size` setting of the Stream or the Queue"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaStreamMaxSizeBytesMetric{v: v}, nil
+	return &OsmiaBufferMaxSizeBytesMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaStreamMaxSizeBytesMetric) Set(schemaName, streamName string, n float64) {
-	m.v.WithLabelValues(schemaName, streamName).Set(n)
+func (m *OsmiaBufferMaxSizeBytesMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaStreamMaxSizeBytesFunc registers the gauge osmia_stream_max_size_bytes in r.
+// RegisterOsmiaBufferMaxSizeBytesFunc registers the gauge osmia_buffer_max_size_bytes in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamMaxSizeBytesFunc(f func(add func(schemaName, streamName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_stream_max_size_bytes", "The value of the `max_size` setting", []string{"schema_name", "stream_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, streamName string, n float64) { add(n, schemaName, streamName) })
+func (r *Registry) RegisterOsmiaBufferMaxSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_buffer_max_size_bytes", "The value of the `max_size` setting of the Stream or the Queue", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaStreamUnmatchedEventsMetric is the gauge osmia_stream_unmatched_events in a Registry.
-type OsmiaStreamUnmatchedEventsMetric struct {
-	v *prometheus.GaugeVec
-}
-
-// RegisterOsmiaStreamUnmatchedEvents registers the gauge osmia_stream_unmatched_events in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamUnmatchedEvents() (*OsmiaStreamUnmatchedEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_stream_unmatched_events", Help: "The number of events that match no Consumer"}, []string{"schema_name", "stream_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaStreamUnmatchedEventsMetric{v: v}, nil
-}
-
-// Set sets the series with the labels to n.
-func (m *OsmiaStreamUnmatchedEventsMetric) Set(schemaName, streamName string, n float64) {
-	m.v.WithLabelValues(schemaName, streamName).Set(n)
-}
-
-// RegisterOsmiaStreamUnmatchedEventsFunc registers the gauge osmia_stream_unmatched_events in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamUnmatchedEventsFunc(f func(add func(schemaName, streamName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_stream_unmatched_events", "The number of events that match no Consumer", []string{"schema_name", "stream_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, streamName string, n float64) { add(n, schemaName, streamName) })
-	}})
-}
-
-// OsmiaStreamOldestUnmatchedAgeSecondsMetric is the gauge osmia_stream_oldest_unmatched_age_seconds in a Registry.
-type OsmiaStreamOldestUnmatchedAgeSecondsMetric struct {
-	v *prometheus.GaugeVec
-}
-
-// RegisterOsmiaStreamOldestUnmatchedAgeSeconds registers the gauge osmia_stream_oldest_unmatched_age_seconds in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamOldestUnmatchedAgeSeconds() (*OsmiaStreamOldestUnmatchedAgeSecondsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_stream_oldest_unmatched_age_seconds", Help: "The age of the oldest of those events"}, []string{"schema_name", "stream_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaStreamOldestUnmatchedAgeSecondsMetric{v: v}, nil
-}
-
-// Set sets the series with the labels to n.
-func (m *OsmiaStreamOldestUnmatchedAgeSecondsMetric) Set(schemaName, streamName string, n float64) {
-	m.v.WithLabelValues(schemaName, streamName).Set(n)
-}
-
-// RegisterOsmiaStreamOldestUnmatchedAgeSecondsFunc registers the gauge osmia_stream_oldest_unmatched_age_seconds in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamOldestUnmatchedAgeSecondsFunc(f func(add func(schemaName, streamName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_stream_oldest_unmatched_age_seconds", "The age of the oldest of those events", []string{"schema_name", "stream_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, streamName string, n float64) { add(n, schemaName, streamName) })
-	}})
-}
-
-// OsmiaStreamEmittedEventsTotalMetric is the counter osmia_stream_emitted_events_total in a Registry.
-type OsmiaStreamEmittedEventsTotalMetric struct {
+// OsmiaEmittedEventsTotalMetric is the counter osmia_emitted_events_total in a Registry.
+type OsmiaEmittedEventsTotalMetric struct {
 	v *prometheus.CounterVec
 }
 
-// RegisterOsmiaStreamEmittedEventsTotal registers the counter osmia_stream_emitted_events_total in r.
+// RegisterOsmiaEmittedEventsTotal registers the counter osmia_emitted_events_total in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamEmittedEventsTotal() (*OsmiaStreamEmittedEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_stream_emitted_events_total", Help: "The number of `EMIT` events that commits made final. Signals are also counted"}, []string{"schema_name", "stream_name"})
+func (r *Registry) RegisterOsmiaEmittedEventsTotal() (*OsmiaEmittedEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_emitted_events_total", Help: "The number of the events that commits added to the Stream or the Queue"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaStreamEmittedEventsTotalMetric{v: v}, nil
+	return &OsmiaEmittedEventsTotalMetric{v: v}, nil
 }
 
 // Inc adds 1 to the series with the labels.
-func (m *OsmiaStreamEmittedEventsTotalMetric) Inc(schemaName, streamName string) {
-	m.v.WithLabelValues(schemaName, streamName).Inc()
+func (m *OsmiaEmittedEventsTotalMetric) Inc(objectType, schemaName, objectName string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Inc()
 }
 
 // Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaStreamEmittedEventsTotalMetric) Add(schemaName, streamName string, n float64) {
-	m.v.WithLabelValues(schemaName, streamName).Add(n)
+func (m *OsmiaEmittedEventsTotalMetric) Add(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Add(n)
 }
 
-// RegisterOsmiaStreamEmittedEventsTotalFunc registers the counter osmia_stream_emitted_events_total in r.
+// RegisterOsmiaEmittedEventsTotalFunc registers the counter osmia_emitted_events_total in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value, which must never decrease.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaStreamEmittedEventsTotalFunc(f func(add func(schemaName, streamName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_stream_emitted_events_total", "The number of `EMIT` events that commits made final. Signals are also counted", []string{"schema_name", "stream_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, streamName string, n float64) { add(n, schemaName, streamName) })
+func (r *Registry) RegisterOsmiaEmittedEventsTotalFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_emitted_events_total", "The number of the events that commits added to the Stream or the Queue", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
@@ -1196,230 +1134,265 @@ func (r *Registry) RegisterOsmiaStreamCronSkippedTotalFunc(f func(add func(schem
 	}})
 }
 
-// OsmiaConsumerWorkersMetric is the gauge osmia_consumer_workers in a Registry.
-type OsmiaConsumerWorkersMetric struct {
+// OsmiaDeliveryWorkersMetric is the gauge osmia_delivery_workers in a Registry.
+type OsmiaDeliveryWorkersMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaConsumerWorkers registers the gauge osmia_consumer_workers in r.
+// RegisterOsmiaDeliveryWorkers registers the gauge osmia_delivery_workers in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerWorkers() (*OsmiaConsumerWorkersMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_workers", Help: "The number of connected `Consume` streams"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaDeliveryWorkers() (*OsmiaDeliveryWorkersMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_delivery_workers", Help: "The number of the `Consume` streams connected to the Consumer or the Queue. `object_type` is `CONSUMER` or `QUEUE`"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerWorkersMetric{v: v}, nil
+	return &OsmiaDeliveryWorkersMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerWorkersMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
+func (m *OsmiaDeliveryWorkersMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaConsumerWorkersFunc registers the gauge osmia_consumer_workers in r.
+// RegisterOsmiaDeliveryWorkersFunc registers the gauge osmia_delivery_workers in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerWorkersFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_workers", "The number of connected `Consume` streams", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaDeliveryWorkersFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivery_workers", "The number of the `Consume` streams connected to the Consumer or the Queue. `object_type` is `CONSUMER` or `QUEUE`", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaConsumerLagEventsMetric is the gauge osmia_consumer_lag_events in a Registry.
-type OsmiaConsumerLagEventsMetric struct {
+// OsmiaDeliveryPendingEventsMetric is the gauge osmia_delivery_pending_events in a Registry.
+type OsmiaDeliveryPendingEventsMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaConsumerLagEvents registers the gauge osmia_consumer_lag_events in r.
+// RegisterOsmiaDeliveryPendingEvents registers the gauge osmia_delivery_pending_events in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerLagEvents() (*OsmiaConsumerLagEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_lag_events", Help: "The number of unprocessed events"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaDeliveryPendingEvents() (*OsmiaDeliveryPendingEventsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_delivery_pending_events", Help: "The number of the events that wait for a delivery"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerLagEventsMetric{v: v}, nil
+	return &OsmiaDeliveryPendingEventsMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerLagEventsMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
+func (m *OsmiaDeliveryPendingEventsMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaConsumerLagEventsFunc registers the gauge osmia_consumer_lag_events in r.
+// RegisterOsmiaDeliveryPendingEventsFunc registers the gauge osmia_delivery_pending_events in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerLagEventsFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_lag_events", "The number of unprocessed events", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaDeliveryPendingEventsFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivery_pending_events", "The number of the events that wait for a delivery", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaConsumerInflightEventsMetric is the gauge osmia_consumer_inflight_events in a Registry.
-type OsmiaConsumerInflightEventsMetric struct {
+// OsmiaDeliveryInflightEventsMetric is the gauge osmia_delivery_inflight_events in a Registry.
+type OsmiaDeliveryInflightEventsMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaConsumerInflightEvents registers the gauge osmia_consumer_inflight_events in r.
+// RegisterOsmiaDeliveryInflightEvents registers the gauge osmia_delivery_inflight_events in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerInflightEvents() (*OsmiaConsumerInflightEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_inflight_events", Help: "The number of events in processing"}, []string{"schema_name", "consumer_name", "shard_id"})
+func (r *Registry) RegisterOsmiaDeliveryInflightEvents() (*OsmiaDeliveryInflightEventsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_delivery_inflight_events", Help: "The number of the events in process on the shard. `state` is `INFLIGHT` (in delivery), `RETRY_WAITING` (waiting for a redelivery), or `DEFERRED` (deferred), and the series of one shard sum to the events in process"}, []string{"object_type", "schema_name", "object_name", "shard_id", "state"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerInflightEventsMetric{v: v}, nil
+	return &OsmiaDeliveryInflightEventsMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerInflightEventsMetric) Set(schemaName, consumerName, shardID string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName, shardID).Set(n)
+func (m *OsmiaDeliveryInflightEventsMetric) Set(objectType, schemaName, objectName, shardID, state string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName, shardID, state).Set(n)
 }
 
-// RegisterOsmiaConsumerInflightEventsFunc registers the gauge osmia_consumer_inflight_events in r.
+// RegisterOsmiaDeliveryInflightEventsFunc registers the gauge osmia_delivery_inflight_events in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerInflightEventsFunc(f func(add func(schemaName, consumerName, shardID string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_inflight_events", "The number of events in processing", []string{"schema_name", "consumer_name", "shard_id"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName, shardID string, n float64) { add(n, schemaName, consumerName, shardID) })
+func (r *Registry) RegisterOsmiaDeliveryInflightEventsFunc(f func(add func(objectType, schemaName, objectName, shardID, state string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivery_inflight_events", "The number of the events in process on the shard. `state` is `INFLIGHT` (in delivery), `RETRY_WAITING` (waiting for a redelivery), or `DEFERRED` (deferred), and the series of one shard sum to the events in process", []string{"object_type", "schema_name", "object_name", "shard_id", "state"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName, shardID, state string, n float64) {
+			add(n, objectType, schemaName, objectName, shardID, state)
+		})
 	}})
 }
 
-// OsmiaConsumerOldestPendingAgeSecondsMetric is the gauge osmia_consumer_oldest_pending_age_seconds in a Registry.
-type OsmiaConsumerOldestPendingAgeSecondsMetric struct {
+// OsmiaDeliveryOldestPendingAgeSecondsMetric is the gauge osmia_delivery_oldest_pending_age_seconds in a Registry.
+type OsmiaDeliveryOldestPendingAgeSecondsMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaConsumerOldestPendingAgeSeconds registers the gauge osmia_consumer_oldest_pending_age_seconds in r.
+// RegisterOsmiaDeliveryOldestPendingAgeSeconds registers the gauge osmia_delivery_oldest_pending_age_seconds in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerOldestPendingAgeSeconds() (*OsmiaConsumerOldestPendingAgeSecondsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_oldest_pending_age_seconds", Help: "How long the oldest unprocessed event has waited"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaDeliveryOldestPendingAgeSeconds() (*OsmiaDeliveryOldestPendingAgeSecondsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_delivery_oldest_pending_age_seconds", Help: "How long the oldest event that waits for a delivery has waited"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerOldestPendingAgeSecondsMetric{v: v}, nil
+	return &OsmiaDeliveryOldestPendingAgeSecondsMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerOldestPendingAgeSecondsMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
+func (m *OsmiaDeliveryOldestPendingAgeSecondsMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaConsumerOldestPendingAgeSecondsFunc registers the gauge osmia_consumer_oldest_pending_age_seconds in r.
+// RegisterOsmiaDeliveryOldestPendingAgeSecondsFunc registers the gauge osmia_delivery_oldest_pending_age_seconds in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerOldestPendingAgeSecondsFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_oldest_pending_age_seconds", "How long the oldest unprocessed event has waited", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaDeliveryOldestPendingAgeSecondsFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivery_oldest_pending_age_seconds", "How long the oldest event that waits for a delivery has waited", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaConsumerBlockedOrderingKeysMetric is the gauge osmia_consumer_blocked_ordering_keys in a Registry.
-type OsmiaConsumerBlockedOrderingKeysMetric struct {
+// OsmiaDeliveryBlockedOrderingKeysMetric is the gauge osmia_delivery_blocked_ordering_keys in a Registry.
+type OsmiaDeliveryBlockedOrderingKeysMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaConsumerBlockedOrderingKeys registers the gauge osmia_consumer_blocked_ordering_keys in r.
+// RegisterOsmiaDeliveryBlockedOrderingKeys registers the gauge osmia_delivery_blocked_ordering_keys in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerBlockedOrderingKeys() (*OsmiaConsumerBlockedOrderingKeysMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_blocked_ordering_keys", Help: "The number of ordering keys that are stopped while they wait for a settlement"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaDeliveryBlockedOrderingKeys() (*OsmiaDeliveryBlockedOrderingKeysMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_delivery_blocked_ordering_keys", Help: "The number of the ordering keys that are stopped while they wait for a settlement"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerBlockedOrderingKeysMetric{v: v}, nil
+	return &OsmiaDeliveryBlockedOrderingKeysMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerBlockedOrderingKeysMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
+func (m *OsmiaDeliveryBlockedOrderingKeysMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaConsumerBlockedOrderingKeysFunc registers the gauge osmia_consumer_blocked_ordering_keys in r.
+// RegisterOsmiaDeliveryBlockedOrderingKeysFunc registers the gauge osmia_delivery_blocked_ordering_keys in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerBlockedOrderingKeysFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_blocked_ordering_keys", "The number of ordering keys that are stopped while they wait for a settlement", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaDeliveryBlockedOrderingKeysFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivery_blocked_ordering_keys", "The number of the ordering keys that are stopped while they wait for a settlement", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaConsumerDeliveredEventsTotalMetric is the counter osmia_consumer_delivered_events_total in a Registry.
-type OsmiaConsumerDeliveredEventsTotalMetric struct {
+// OsmiaDeliveryPausedMetric is the gauge osmia_delivery_paused in a Registry.
+type OsmiaDeliveryPausedMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaDeliveryPaused registers the gauge osmia_delivery_paused in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaDeliveryPaused() (*OsmiaDeliveryPausedMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_delivery_paused", Help: "1 if the Consumer or the Queue is paused, otherwise 0"}, []string{"object_type", "schema_name", "object_name"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaDeliveryPausedMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaDeliveryPausedMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
+}
+
+// RegisterOsmiaDeliveryPausedFunc registers the gauge osmia_delivery_paused in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaDeliveryPausedFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivery_paused", "1 if the Consumer or the Queue is paused, otherwise 0", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
+	}})
+}
+
+// OsmiaDeliveredEventsTotalMetric is the counter osmia_delivered_events_total in a Registry.
+type OsmiaDeliveredEventsTotalMetric struct {
 	v *prometheus.CounterVec
 }
 
-// RegisterOsmiaConsumerDeliveredEventsTotal registers the counter osmia_consumer_delivered_events_total in r.
+// RegisterOsmiaDeliveredEventsTotal registers the counter osmia_delivered_events_total in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeliveredEventsTotal() (*OsmiaConsumerDeliveredEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_consumer_delivered_events_total", Help: "The number of deliveries. Redeliveries are included"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaDeliveredEventsTotal() (*OsmiaDeliveredEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_delivered_events_total", Help: "The number of the deliveries. Redeliveries, also after a `DEFER`, are included"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerDeliveredEventsTotalMetric{v: v}, nil
+	return &OsmiaDeliveredEventsTotalMetric{v: v}, nil
 }
 
 // Inc adds 1 to the series with the labels.
-func (m *OsmiaConsumerDeliveredEventsTotalMetric) Inc(schemaName, consumerName string) {
-	m.v.WithLabelValues(schemaName, consumerName).Inc()
+func (m *OsmiaDeliveredEventsTotalMetric) Inc(objectType, schemaName, objectName string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Inc()
 }
 
 // Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaConsumerDeliveredEventsTotalMetric) Add(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Add(n)
+func (m *OsmiaDeliveredEventsTotalMetric) Add(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Add(n)
 }
 
-// RegisterOsmiaConsumerDeliveredEventsTotalFunc registers the counter osmia_consumer_delivered_events_total in r.
+// RegisterOsmiaDeliveredEventsTotalFunc registers the counter osmia_delivered_events_total in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value, which must never decrease.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeliveredEventsTotalFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_delivered_events_total", "The number of deliveries. Redeliveries are included", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaDeliveredEventsTotalFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_delivered_events_total", "The number of the deliveries. Redeliveries, also after a `DEFER`, are included", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
-// OsmiaConsumerSettledEventsTotalMetric is the counter osmia_consumer_settled_events_total in a Registry.
-type OsmiaConsumerSettledEventsTotalMetric struct {
+// OsmiaSettledEventsTotalMetric is the counter osmia_settled_events_total in a Registry.
+type OsmiaSettledEventsTotalMetric struct {
 	v *prometheus.CounterVec
 }
 
-// RegisterOsmiaConsumerSettledEventsTotal registers the counter osmia_consumer_settled_events_total in r.
+// RegisterOsmiaSettledEventsTotal registers the counter osmia_settled_events_total in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerSettledEventsTotal() (*OsmiaConsumerSettledEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_consumer_settled_events_total", Help: "The number of settlements. `action` is `ACK`, `NAK`, or `TERM`"}, []string{"schema_name", "consumer_name", "action"})
+func (r *Registry) RegisterOsmiaSettledEventsTotal() (*OsmiaSettledEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_settled_events_total", Help: "The number of the settlements. `action` is `ACK`, `NAK`, `DEFER`, or `TERM`"}, []string{"object_type", "schema_name", "object_name", "action"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerSettledEventsTotalMetric{v: v}, nil
+	return &OsmiaSettledEventsTotalMetric{v: v}, nil
 }
 
 // Inc adds 1 to the series with the labels.
-func (m *OsmiaConsumerSettledEventsTotalMetric) Inc(schemaName, consumerName, action string) {
-	m.v.WithLabelValues(schemaName, consumerName, action).Inc()
+func (m *OsmiaSettledEventsTotalMetric) Inc(objectType, schemaName, objectName, action string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName, action).Inc()
 }
 
 // Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaConsumerSettledEventsTotalMetric) Add(schemaName, consumerName, action string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName, action).Add(n)
+func (m *OsmiaSettledEventsTotalMetric) Add(objectType, schemaName, objectName, action string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName, action).Add(n)
 }
 
-// RegisterOsmiaConsumerSettledEventsTotalFunc registers the counter osmia_consumer_settled_events_total in r.
+// RegisterOsmiaSettledEventsTotalFunc registers the counter osmia_settled_events_total in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value, which must never decrease.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerSettledEventsTotalFunc(f func(add func(schemaName, consumerName, action string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_settled_events_total", "The number of settlements. `action` is `ACK`, `NAK`, or `TERM`", []string{"schema_name", "consumer_name", "action"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName, action string, n float64) { add(n, schemaName, consumerName, action) })
+func (r *Registry) RegisterOsmiaSettledEventsTotalFunc(f func(add func(objectType, schemaName, objectName, action string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_settled_events_total", "The number of the settlements. `action` is `ACK`, `NAK`, `DEFER`, or `TERM`", []string{"object_type", "schema_name", "object_name", "action"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName, action string, n float64) {
+			add(n, objectType, schemaName, objectName, action)
+		})
 	}})
 }
 
@@ -1449,39 +1422,39 @@ func (r *Registry) RegisterOsmiaConsumeStreamsActiveFunc(f func() (float64, erro
 	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_consume_streams_active", "The number of the `Consume` streams that the node has open", nil, nil), typ: prometheus.GaugeValue, f: f})
 }
 
-// OsmiaConsumerExpiredDeliveriesTotalMetric is the counter osmia_consumer_expired_deliveries_total in a Registry.
-type OsmiaConsumerExpiredDeliveriesTotalMetric struct {
+// OsmiaExpiredDeliveriesTotalMetric is the counter osmia_expired_deliveries_total in a Registry.
+type OsmiaExpiredDeliveriesTotalMetric struct {
 	v *prometheus.CounterVec
 }
 
-// RegisterOsmiaConsumerExpiredDeliveriesTotal registers the counter osmia_consumer_expired_deliveries_total in r.
+// RegisterOsmiaExpiredDeliveriesTotal registers the counter osmia_expired_deliveries_total in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerExpiredDeliveriesTotal() (*OsmiaConsumerExpiredDeliveriesTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_consumer_expired_deliveries_total", Help: "The number of deliveries that passed `ack_wait`"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaExpiredDeliveriesTotal() (*OsmiaExpiredDeliveriesTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_expired_deliveries_total", Help: "The number of the deliveries that passed `ack_wait`"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerExpiredDeliveriesTotalMetric{v: v}, nil
+	return &OsmiaExpiredDeliveriesTotalMetric{v: v}, nil
 }
 
 // Inc adds 1 to the series with the labels.
-func (m *OsmiaConsumerExpiredDeliveriesTotalMetric) Inc(schemaName, consumerName string) {
-	m.v.WithLabelValues(schemaName, consumerName).Inc()
+func (m *OsmiaExpiredDeliveriesTotalMetric) Inc(objectType, schemaName, objectName string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Inc()
 }
 
 // Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaConsumerExpiredDeliveriesTotalMetric) Add(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Add(n)
+func (m *OsmiaExpiredDeliveriesTotalMetric) Add(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Add(n)
 }
 
-// RegisterOsmiaConsumerExpiredDeliveriesTotalFunc registers the counter osmia_consumer_expired_deliveries_total in r.
+// RegisterOsmiaExpiredDeliveriesTotalFunc registers the counter osmia_expired_deliveries_total in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value, which must never decrease.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerExpiredDeliveriesTotalFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_expired_deliveries_total", "The number of deliveries that passed `ack_wait`", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaExpiredDeliveriesTotalFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_expired_deliveries_total", "The number of the deliveries that passed `ack_wait`", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 
@@ -1521,206 +1494,175 @@ func (r *Registry) RegisterOsmiaConsumerDroppedUnconsumedEventsTotalFunc(f func(
 	}})
 }
 
-// OsmiaConsumerDeadLetterEventsMetric is the gauge osmia_consumer_dead_letter_events in a Registry.
-type OsmiaConsumerDeadLetterEventsMetric struct {
-	v *prometheus.GaugeVec
-}
-
-// RegisterOsmiaConsumerDeadLetterEvents registers the gauge osmia_consumer_dead_letter_events in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetterEvents() (*OsmiaConsumerDeadLetterEventsMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_dead_letter_events", Help: "The number of events in the DLQ"}, []string{"schema_name", "consumer_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaConsumerDeadLetterEventsMetric{v: v}, nil
-}
-
-// Set sets the series with the labels to n.
-func (m *OsmiaConsumerDeadLetterEventsMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
-}
-
-// RegisterOsmiaConsumerDeadLetterEventsFunc registers the gauge osmia_consumer_dead_letter_events in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetterEventsFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_dead_letter_events", "The number of events in the DLQ", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
-	}})
-}
-
-// OsmiaConsumerDeadLetterSizeBytesMetric is the gauge osmia_consumer_dead_letter_size_bytes in a Registry.
-type OsmiaConsumerDeadLetterSizeBytesMetric struct {
-	v *prometheus.GaugeVec
-}
-
-// RegisterOsmiaConsumerDeadLetterSizeBytes registers the gauge osmia_consumer_dead_letter_size_bytes in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetterSizeBytes() (*OsmiaConsumerDeadLetterSizeBytesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_dead_letter_size_bytes", Help: "The size of the DLQ"}, []string{"schema_name", "consumer_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaConsumerDeadLetterSizeBytesMetric{v: v}, nil
-}
-
-// Set sets the series with the labels to n.
-func (m *OsmiaConsumerDeadLetterSizeBytesMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
-}
-
-// RegisterOsmiaConsumerDeadLetterSizeBytesFunc registers the gauge osmia_consumer_dead_letter_size_bytes in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetterSizeBytesFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_dead_letter_size_bytes", "The size of the DLQ", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
-	}})
-}
-
-// OsmiaConsumerDeadLetteredEventsTotalMetric is the counter osmia_consumer_dead_lettered_events_total in a Registry.
-type OsmiaConsumerDeadLetteredEventsTotalMetric struct {
+// OsmiaDeadLetteredEventsTotalMetric is the counter osmia_dead_lettered_events_total in a Registry.
+type OsmiaDeadLetteredEventsTotalMetric struct {
 	v *prometheus.CounterVec
 }
 
-// RegisterOsmiaConsumerDeadLetteredEventsTotal registers the counter osmia_consumer_dead_lettered_events_total in r.
+// RegisterOsmiaDeadLetteredEventsTotal registers the counter osmia_dead_lettered_events_total in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetteredEventsTotal() (*OsmiaConsumerDeadLetteredEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_consumer_dead_lettered_events_total", Help: "The number of events that were moved to the DLQ"}, []string{"schema_name", "consumer_name", "dead_letter_reason"})
+func (r *Registry) RegisterOsmiaDeadLetteredEventsTotal() (*OsmiaDeadLetteredEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_dead_lettered_events_total", Help: "The number of the events that were moved to the DLQ. `dead_letter_reason` is `MAX_DELIVER`, `MAX_DEFER`, or `TERM`"}, []string{"object_type", "schema_name", "object_name", "dead_letter_reason"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerDeadLetteredEventsTotalMetric{v: v}, nil
+	return &OsmiaDeadLetteredEventsTotalMetric{v: v}, nil
 }
 
 // Inc adds 1 to the series with the labels.
-func (m *OsmiaConsumerDeadLetteredEventsTotalMetric) Inc(schemaName, consumerName, deadLetterReason string) {
-	m.v.WithLabelValues(schemaName, consumerName, deadLetterReason).Inc()
+func (m *OsmiaDeadLetteredEventsTotalMetric) Inc(objectType, schemaName, objectName, deadLetterReason string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName, deadLetterReason).Inc()
 }
 
 // Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaConsumerDeadLetteredEventsTotalMetric) Add(schemaName, consumerName, deadLetterReason string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName, deadLetterReason).Add(n)
+func (m *OsmiaDeadLetteredEventsTotalMetric) Add(objectType, schemaName, objectName, deadLetterReason string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName, deadLetterReason).Add(n)
 }
 
-// RegisterOsmiaConsumerDeadLetteredEventsTotalFunc registers the counter osmia_consumer_dead_lettered_events_total in r.
+// RegisterOsmiaDeadLetteredEventsTotalFunc registers the counter osmia_dead_lettered_events_total in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value, which must never decrease.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetteredEventsTotalFunc(f func(add func(schemaName, consumerName, deadLetterReason string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_dead_lettered_events_total", "The number of events that were moved to the DLQ", []string{"schema_name", "consumer_name", "dead_letter_reason"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName, deadLetterReason string, n float64) {
-			add(n, schemaName, consumerName, deadLetterReason)
+func (r *Registry) RegisterOsmiaDeadLetteredEventsTotalFunc(f func(add func(objectType, schemaName, objectName, deadLetterReason string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_dead_lettered_events_total", "The number of the events that were moved to the DLQ. `dead_letter_reason` is `MAX_DELIVER`, `MAX_DEFER`, or `TERM`", []string{"object_type", "schema_name", "object_name", "dead_letter_reason"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName, deadLetterReason string, n float64) {
+			add(n, objectType, schemaName, objectName, deadLetterReason)
 		})
 	}})
 }
 
-// OsmiaConsumerDeadLetterDroppedEventsTotalMetric is the counter osmia_consumer_dead_letter_dropped_events_total in a Registry.
-type OsmiaConsumerDeadLetterDroppedEventsTotalMetric struct {
-	v *prometheus.CounterVec
-}
-
-// RegisterOsmiaConsumerDeadLetterDroppedEventsTotal registers the counter osmia_consumer_dead_letter_dropped_events_total in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetterDroppedEventsTotal() (*OsmiaConsumerDeadLetterDroppedEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_consumer_dead_letter_dropped_events_total", Help: "The number of events that were deleted from the DLQ automatically"}, []string{"schema_name", "consumer_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaConsumerDeadLetterDroppedEventsTotalMetric{v: v}, nil
-}
-
-// Inc adds 1 to the series with the labels.
-func (m *OsmiaConsumerDeadLetterDroppedEventsTotalMetric) Inc(schemaName, consumerName string) {
-	m.v.WithLabelValues(schemaName, consumerName).Inc()
-}
-
-// Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaConsumerDeadLetterDroppedEventsTotalMetric) Add(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Add(n)
-}
-
-// RegisterOsmiaConsumerDeadLetterDroppedEventsTotalFunc registers the counter osmia_consumer_dead_letter_dropped_events_total in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value, which must never decrease.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerDeadLetterDroppedEventsTotalFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_dead_letter_dropped_events_total", "The number of events that were deleted from the DLQ automatically", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
-	}})
-}
-
-// OsmiaConsumerRedrivenEventsTotalMetric is the counter osmia_consumer_redriven_events_total in a Registry.
-type OsmiaConsumerRedrivenEventsTotalMetric struct {
-	v *prometheus.CounterVec
-}
-
-// RegisterOsmiaConsumerRedrivenEventsTotal registers the counter osmia_consumer_redriven_events_total in r.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerRedrivenEventsTotal() (*OsmiaConsumerRedrivenEventsTotalMetric, error) {
-	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_consumer_redriven_events_total", Help: "The number of redriven events"}, []string{"schema_name", "consumer_name"})
-	if err := r.reg.Register(v); err != nil {
-		return nil, err
-	}
-	return &OsmiaConsumerRedrivenEventsTotalMetric{v: v}, nil
-}
-
-// Inc adds 1 to the series with the labels.
-func (m *OsmiaConsumerRedrivenEventsTotalMetric) Inc(schemaName, consumerName string) {
-	m.v.WithLabelValues(schemaName, consumerName).Inc()
-}
-
-// Add adds n to the series with the labels. n must not be negative.
-func (m *OsmiaConsumerRedrivenEventsTotalMetric) Add(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Add(n)
-}
-
-// RegisterOsmiaConsumerRedrivenEventsTotalFunc registers the counter osmia_consumer_redriven_events_total in r.
-// Each time r collects the metric, f calls add once for each series, with the
-// labels and the value, which must never decrease.
-// When f fails, r cannot collect the metric.
-// It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerRedrivenEventsTotalFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_redriven_events_total", "The number of redriven events", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
-	}})
-}
-
-// OsmiaConsumerPausedMetric is the gauge osmia_consumer_paused in a Registry.
-type OsmiaConsumerPausedMetric struct {
+// OsmiaDeadLetterEventsMetric is the gauge osmia_dead_letter_events in a Registry.
+type OsmiaDeadLetterEventsMetric struct {
 	v *prometheus.GaugeVec
 }
 
-// RegisterOsmiaConsumerPaused registers the gauge osmia_consumer_paused in r.
+// RegisterOsmiaDeadLetterEvents registers the gauge osmia_dead_letter_events in r.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerPaused() (*OsmiaConsumerPausedMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_consumer_paused", Help: "1 if the Consumer is paused, otherwise 0"}, []string{"schema_name", "consumer_name"})
+func (r *Registry) RegisterOsmiaDeadLetterEvents() (*OsmiaDeadLetterEventsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_dead_letter_events", Help: "The number of the events in the DLQ"}, []string{"object_type", "schema_name", "object_name"})
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
-	return &OsmiaConsumerPausedMetric{v: v}, nil
+	return &OsmiaDeadLetterEventsMetric{v: v}, nil
 }
 
 // Set sets the series with the labels to n.
-func (m *OsmiaConsumerPausedMetric) Set(schemaName, consumerName string, n float64) {
-	m.v.WithLabelValues(schemaName, consumerName).Set(n)
+func (m *OsmiaDeadLetterEventsMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
 }
 
-// RegisterOsmiaConsumerPausedFunc registers the gauge osmia_consumer_paused in r.
+// RegisterOsmiaDeadLetterEventsFunc registers the gauge osmia_dead_letter_events in r.
 // Each time r collects the metric, f calls add once for each series, with the
 // labels and the value.
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
-func (r *Registry) RegisterOsmiaConsumerPausedFunc(f func(add func(schemaName, consumerName string, n float64)) error) error {
-	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_consumer_paused", "1 if the Consumer is paused, otherwise 0", []string{"schema_name", "consumer_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
-		return f(func(schemaName, consumerName string, n float64) { add(n, schemaName, consumerName) })
+func (r *Registry) RegisterOsmiaDeadLetterEventsFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_dead_letter_events", "The number of the events in the DLQ", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
+	}})
+}
+
+// OsmiaDeadLetterSizeBytesMetric is the gauge osmia_dead_letter_size_bytes in a Registry.
+type OsmiaDeadLetterSizeBytesMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaDeadLetterSizeBytes registers the gauge osmia_dead_letter_size_bytes in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaDeadLetterSizeBytes() (*OsmiaDeadLetterSizeBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_dead_letter_size_bytes", Help: "The size of the DLQ"}, []string{"object_type", "schema_name", "object_name"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaDeadLetterSizeBytesMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaDeadLetterSizeBytesMetric) Set(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Set(n)
+}
+
+// RegisterOsmiaDeadLetterSizeBytesFunc registers the gauge osmia_dead_letter_size_bytes in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaDeadLetterSizeBytesFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_dead_letter_size_bytes", "The size of the DLQ", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
+	}})
+}
+
+// OsmiaDeadLetterDroppedEventsTotalMetric is the counter osmia_dead_letter_dropped_events_total in a Registry.
+type OsmiaDeadLetterDroppedEventsTotalMetric struct {
+	v *prometheus.CounterVec
+}
+
+// RegisterOsmiaDeadLetterDroppedEventsTotal registers the counter osmia_dead_letter_dropped_events_total in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaDeadLetterDroppedEventsTotal() (*OsmiaDeadLetterDroppedEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_dead_letter_dropped_events_total", Help: "The number of the events that were deleted from the DLQ automatically"}, []string{"object_type", "schema_name", "object_name"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaDeadLetterDroppedEventsTotalMetric{v: v}, nil
+}
+
+// Inc adds 1 to the series with the labels.
+func (m *OsmiaDeadLetterDroppedEventsTotalMetric) Inc(objectType, schemaName, objectName string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Inc()
+}
+
+// Add adds n to the series with the labels. n must not be negative.
+func (m *OsmiaDeadLetterDroppedEventsTotalMetric) Add(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Add(n)
+}
+
+// RegisterOsmiaDeadLetterDroppedEventsTotalFunc registers the counter osmia_dead_letter_dropped_events_total in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value, which must never decrease.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaDeadLetterDroppedEventsTotalFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_dead_letter_dropped_events_total", "The number of the events that were deleted from the DLQ automatically", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
+	}})
+}
+
+// OsmiaRedrivenEventsTotalMetric is the counter osmia_redriven_events_total in a Registry.
+type OsmiaRedrivenEventsTotalMetric struct {
+	v *prometheus.CounterVec
+}
+
+// RegisterOsmiaRedrivenEventsTotal registers the counter osmia_redriven_events_total in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaRedrivenEventsTotal() (*OsmiaRedrivenEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_redriven_events_total", Help: "The number of the redriven events"}, []string{"object_type", "schema_name", "object_name"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaRedrivenEventsTotalMetric{v: v}, nil
+}
+
+// Inc adds 1 to the series with the labels.
+func (m *OsmiaRedrivenEventsTotalMetric) Inc(objectType, schemaName, objectName string) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Inc()
+}
+
+// Add adds n to the series with the labels. n must not be negative.
+func (m *OsmiaRedrivenEventsTotalMetric) Add(objectType, schemaName, objectName string, n float64) {
+	m.v.WithLabelValues(objectType, schemaName, objectName).Add(n)
+}
+
+// RegisterOsmiaRedrivenEventsTotalFunc registers the counter osmia_redriven_events_total in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value, which must never decrease.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaRedrivenEventsTotalFunc(f func(add func(objectType, schemaName, objectName string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_redriven_events_total", "The number of the redriven events", []string{"object_type", "schema_name", "object_name"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(objectType, schemaName, objectName string, n float64) { add(n, objectType, schemaName, objectName) })
 	}})
 }
 

@@ -150,11 +150,12 @@ func (d *consumerDrive) holdExpiry(on bool) error {
 	return err
 }
 
-// expired sends Queries of the events in process of c_fan until none is in
-// process with a deadline that passed: the server ends such a delivery in
-// its next pass over the times of its Consumers.
+// expired sends Queries of the counts of c_fan until it has no event in
+// delivery: the server ends a delivery whose deadline passed in its next
+// pass over the times of its Consumers. The drive gives no credit for a
+// redelivery and stops the clock, so no other delivery starts.
 func (d *consumerDrive) expired(ctx context.Context) error {
-	q := txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT event_id FROM system.inflight WHERE consumer_name = '" + cwFanName + "' AND state = 'INFLIGHT' AND ack_deadline_at <= NOW()"}}}
+	q := txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT consumer_name FROM system.consumer_stats WHERE consumer_name = '" + cwFanName + "' AND delivering_count > 0"}}}
 	for range takeTries {
 		o, _, res, err := d.cw.client.sendOp(ctx, 0, 0, q, d.s.rec)
 		if err != nil {

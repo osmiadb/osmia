@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -623,9 +625,9 @@ func TestReadRangeReadsTheFirstKeysOfARange(t *testing.T) {
 	}
 }
 
-// /metrics has a series of each metric of the Streams for each Stream,
-// summed over the Data Shards, except the series that the rules omit: the
-// max_size of a Stream with none.
+// /metrics has a series of each metric of the buffers for each Stream and
+// each Queue, with its object_type, summed over the Data Shards, except the
+// series that the rules omit: the max_size of a Stream with none.
 func TestTheMetricsOfTheStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
@@ -638,6 +640,8 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 		plain := catalog.Stream{Schema: withPayload(catalog.EventSchema{}), OnFull: catalog.OnFullReject}
 		limitsID := createStream(t, n, "limited", limits)
 		plainID := createStream(t, n, "plain", plain)
+		q := testQueueDef()
+		q.ID = createQueue(t, n, "jobs", q)
 		a, b := otherShardTenants(t)
 		for _, tenant := range []string{a, b} {
 			emitEvents(t, n, limitsID, limits, tenant, 3)
@@ -645,31 +649,96 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 		emitEvents(t, n, plainID, plain, "", 3)
 		// The scheduled events count in the events and their size.
 		emitScheduled(t, n, plainID, plain, "", 2, clk.Now().Add(time.Hour))
+		if err := emitQueue(t, n, q, 1, 10); err != nil {
+			t.Fatal(err)
+		}
 		lines := scrapeMetricLines(t, reg)
-		series := func(name, stream string) string {
-			return fmt.Sprintf(`%s{schema_name="public",stream_name=%q}`, name, stream)
+		series := func(name, objectType, object string) string {
+			return fmt.Sprintf(`%s{object_name=%q,object_type=%q,schema_name="public"}`, name, object, objectType)
 		}
 		// Each payload, "event N" or "later N", has 7 bytes.
 		limitsSize := 6 * len(eventPayload(t, limits.Schema, a, []byte("event 0")))
 		plainSize := 5 * len(eventPayload(t, plain.Schema, "", []byte("event 0")))
+		queueSize := len(eventPayload(t, q.Schema, "", bytes.Repeat([]byte{1}, 10)))
 		for _, c := range []struct {
-			name, stream, value string
+			name, objectType, object, value string
 		}{
-			{"osmia_stream_events", "limited", "6"},
-			{"osmia_stream_events", "plain", "5"},
-			{"osmia_stream_size_bytes", "limited", fmt.Sprint(limitsSize)},
-			{"osmia_stream_size_bytes", "plain", fmt.Sprint(plainSize)},
-			{"osmia_stream_max_size_bytes", "limited", "4.194304e+06"},
-			{"osmia_stream_emitted_events_total", "limited", "6"},
-			{"osmia_stream_emitted_events_total", "plain", "5"},
+			{"osmia_buffer_events", "STREAM", "limited", "6"},
+			{"osmia_buffer_events", "STREAM", "plain", "5"},
+			{"osmia_buffer_events", "QUEUE", "jobs", "1"},
+			{"osmia_buffer_size_bytes", "STREAM", "limited", fmt.Sprint(limitsSize)},
+			{"osmia_buffer_size_bytes", "STREAM", "plain", fmt.Sprint(plainSize)},
+			{"osmia_buffer_size_bytes", "QUEUE", "jobs", fmt.Sprint(queueSize)},
+			{"osmia_buffer_max_size_bytes", "STREAM", "limited", "4.194304e+06"},
+			{"osmia_buffer_max_size_bytes", "QUEUE", "jobs", "1.048576e+06"},
+			{"osmia_emitted_events_total", "STREAM", "limited", "6"},
+			{"osmia_emitted_events_total", "STREAM", "plain", "5"},
+			{"osmia_emitted_events_total", "QUEUE", "jobs", "1"},
 		} {
-			key := series(c.name, c.stream)
+			key := series(c.name, c.objectType, c.object)
 			if got, want := lines[key], key+" "+c.value; got != want {
 				t.Errorf("/metrics has %q, want %q", got, want)
 			}
 		}
-		if got, ok := lines[series("osmia_stream_max_size_bytes", "plain")]; ok {
+		if got, ok := lines[series("osmia_buffer_max_size_bytes", "STREAM", "plain")]; ok {
 			t.Errorf("/metrics has %q, want no series", got)
+		}
+	})
+}
+
+// The metrics of the deliveries show each Queue next to the Consumers, with
+// object_type QUEUE: the counters of its deliveries stay while it exists,
+// and its events in process on each shard are split by their state.
+func TestTheMetricsOfTheDeliveriesOfAQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), reg)
+		q := testQueueDef()
+		q.ID = createQueue(t, n, "jobs", q)
+		for b := range byte(2) {
+			if err := emitQueue(t, n, q, b+1, 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if _, err := w.Next(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got, err := n.deliveryMetrics()
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(got, func(d metrics.Delivery) bool { return d.ObjectType == metrics.ObjectQueue && d.ObjectName == "jobs" })
+		if i < 0 {
+			t.Fatalf("the metrics of the deliveries = %+v, want the Queue jobs", got)
+		}
+		d := got[i]
+		if d.Workers != 1 || d.Delivered != 1 || d.PendingEvents != 1 {
+			t.Errorf("the Queue has %d workers, %d deliveries, and %d pending events, want 1, 1, and 1", d.Workers, d.Delivered, d.PendingEvents)
+		}
+		var delivering, waiting uint64
+		for _, sh := range d.Inflight {
+			delivering += sh.Delivering
+			waiting += sh.RetryWaiting + sh.Deferred
+		}
+		if len(d.Inflight) != len(n.dataShards) || delivering != 1 || waiting != 0 {
+			t.Errorf("the events in process of the Queue = %+v, want one in delivery on one of the %d shards", d.Inflight, len(n.dataShards))
+		}
+		lines := scrapeMetricLines(t, reg)
+		key := `osmia_delivered_events_total{object_name="jobs",object_type="QUEUE",schema_name="public"}`
+		if got, want := lines[key], key+" 1"; got != want {
+			t.Errorf("/metrics has %q, want %q", got, want)
 		}
 	})
 }

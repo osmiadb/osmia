@@ -268,11 +268,9 @@ type consumerChecker struct {
 	// event was in the DLQ of its Consumer.
 	expired map[deliveryKey]logentry.LSN
 	dlqHeld map[cevent][]lsnSpan
-	// inflightHeld holds the LSNs from which and up to which each event was
-	// in process for its Consumer, and settled the deliveries that a
-	// settlement of a committed entry settled.
-	inflightHeld map[cevent][]lsnSpan
-	settled      map[deliveryKey]bool
+	// settled holds the deliveries that a settlement of a committed entry
+	// settled.
+	settled map[deliveryKey]bool
 	// lastExpired holds the events whose last delivery ended because its
 	// ack_wait passed, and resume the ordering keys whose event in process
 	// moved to the DLQ while another event of the key waited
@@ -525,7 +523,7 @@ func newConsumerChecker() *consumerChecker {
 	return &consumerChecker{
 		names: map[uint64]string{}, defs: map[uint64]*catalog.Consumer{}, shards: map[string]*cshard{},
 		batchActs: map[int][]settleAct{}, settles: map[deliveryKey][]*settleAct{}, acked: map[cevent]logentry.LSN{}, batchAcks: map[cevent]int{},
-		expired: map[deliveryKey]logentry.LSN{}, dlqHeld: map[cevent][]lsnSpan{}, inflightHeld: map[cevent][]lsnSpan{}, settled: map[deliveryKey]bool{},
+		expired: map[deliveryKey]logentry.LSN{}, dlqHeld: map[cevent][]lsnSpan{}, settled: map[deliveryKey]bool{},
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
 		deliveries: map[deliveryKey]*deliveryStart{}, dead: map[cevent]logentry.LSN{}, purged: map[string][]logentry.LSN{},
 		seeks: map[cgroup][]seekAt{}, seekEnded: map[deliveryKey]logentry.LSN{}, deadLeft: map[cevent]logentry.LSN{},
@@ -1156,21 +1154,16 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 }
 
 // holdSpans records the move of the event ev from b to a at lsn in the
-// spans of the DLQ and of the events in process.
+// spans of the DLQ.
 func (c *txChecker) holdSpans(lsn logentry.LSN, ev cevent, b, a cstate) {
-	cc := c.consumers
-	for _, h := range []struct {
-		kind  ckind
-		spans map[cevent][]lsnSpan
-	}{{ckDLQ, cc.dlqHeld}, {ckInflight, cc.inflightHeld}} {
-		if b.kind == h.kind && a.kind != h.kind {
-			if n := len(h.spans[ev]); n > 0 && h.spans[ev][n-1].to == 0 {
-				h.spans[ev][n-1].to = lsn
-			}
+	spans := c.consumers.dlqHeld
+	if b.kind == ckDLQ && a.kind != ckDLQ {
+		if n := len(spans[ev]); n > 0 && spans[ev][n-1].to == 0 {
+			spans[ev][n-1].to = lsn
 		}
-		if a.kind == h.kind && b.kind != h.kind {
-			h.spans[ev] = append(h.spans[ev], lsnSpan{from: lsn})
-		}
+	}
+	if a.kind == ckDLQ && b.kind != ckDLQ {
+		spans[ev] = append(spans[ev], lsnSpan{from: lsn})
 	}
 }
 
@@ -2071,7 +2064,8 @@ func (c *txChecker) checkDeliveries() {
 }
 
 // consumerRead returns the Consumer whose DLQ the statement s reads with
-// dead_letters(), or "" with ok for a read of system.inflight.
+// dead_letters(), or "" with ok for a read of a view of the namespace
+// system, whose rows the check does not model.
 func consumerRead(s syntax.Statement) (consumer string, ok bool) {
 	q, isQuery := s.(*syntax.Query)
 	if !isQuery || len(q.Selects) != 1 || q.Selects[0].From == nil {
@@ -2097,11 +2091,10 @@ func consumerRead(s syntax.Statement) (consumer string, ok bool) {
 // isReceiptInvalid reports whether reason is RECEIPT_INVALID.
 func isReceiptInvalid(reason string) bool { return reason == reasons.ReceiptInvalid.Reason() }
 
-// checkConsumerReads checks each read of a DLQ with dead_letters() and of
-// system.inflight in a life without load, whose commits are from lo to hi
-// (quietWindows): the read returns each event that the DLQ holds, or that is
-// in process, from lo to hi, and only events that it holds at some LSN from
-// lo to hi.
+// checkConsumerReads checks each read of a DLQ with dead_letters() in a life
+// without load, whose commits are from lo to hi (quietWindows): the read
+// returns each event that the DLQ holds from lo to hi, and only events that
+// it holds at some LSN from lo to hi.
 func (c *txChecker) checkConsumerReads() {
 	cc := c.consumers
 	ids := map[string]uint64{}
@@ -2113,7 +2106,7 @@ func (c *txChecker) checkConsumerReads() {
 		res := results(op)
 		for j, s := range c.statements[i] {
 			name, ok := consumerRead(s)
-			if !ok || j >= len(res) || op.Outcome != OK || op.Request.Tenant != "" {
+			if !ok || name == "" || j >= len(res) || op.Outcome != OK || op.Request.Tenant != "" {
 				continue
 			}
 			lo, hi, ok := quiet(i)
@@ -2121,16 +2114,10 @@ func (c *txChecker) checkConsumerReads() {
 				continue
 			}
 			spans, what := cc.dlqHeld, "the DLQ of the Consumer "+name+" holds"
-			if name == "" {
-				spans, what = cc.inflightHeld, "are in process"
-			}
 			// A read of a DLQ without a tenant reads the events with no
 			// tenant, and a CROSS TENANT read the events of every tenant.
 			cross := crossTenantRead(s)
 			inScope := func(ev cevent) bool {
-				if name == "" {
-					return true
-				}
 				ce := c.streams.byID[ev.id]
 				return ev.consumer == ids[name] && (ce == nil || ce.event.HasTenant == cross)
 			}
@@ -2169,19 +2156,12 @@ func (c *txChecker) checkConsumerReads() {
 }
 
 // readConsumerEvents returns the number of the rows of each event of the
-// Consumers that the result res of a read of the DLQ of the Consumer name,
-// or of system.inflight when name is "", holds. ids holds the ID of each
-// Consumer by its name.
+// Consumers that the result res of a read of the DLQ of the Consumer name
+// holds. ids holds the ID of each Consumer by its name.
 func readConsumerEvents(res StepResult, name string, ids map[string]uint64) (map[cevent]int, error) {
-	col := func(n string) int { return slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == n }) }
-	// A read of a DLQ has the system column _event_id, and system.inflight
-	// the column event_id.
-	idCol, nameCol := col("_event_id"), col("consumer_name")
-	if name == "" {
-		idCol = col("event_id")
-	}
-	if idCol < 0 || name == "" && nameCol < 0 {
-		return nil, fmt.Errorf("the result has no column of the event ID or consumer_name")
+	idCol := slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == "_event_id" })
+	if idCol < 0 {
+		return nil, fmt.Errorf("the result has no column of the event ID")
 	}
 	out := map[cevent]int{}
 	for _, row := range res.Rows {
@@ -2193,16 +2173,9 @@ func readConsumerEvents(res StepResult, name string, ids map[string]uint64) (map
 		if err != nil {
 			return nil, err
 		}
-		consumer := name
-		if name == "" {
-			if row[nameCol].String == nil {
-				return nil, fmt.Errorf("a value of the kind %s in place of the name of a Consumer", row[nameCol].kind())
-			}
-			consumer = *row[nameCol].String
-		}
-		cid, ok := ids[consumer]
+		cid, ok := ids[name]
 		if !ok {
-			return nil, fmt.Errorf("the Consumer %s has no committed definition", consumer)
+			return nil, fmt.Errorf("the Consumer %s has no committed definition", name)
 		}
 		out[cevent{consumer: cid, id: id}]++
 	}

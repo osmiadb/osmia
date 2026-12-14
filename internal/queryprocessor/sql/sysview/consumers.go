@@ -2,8 +2,6 @@ package sysview
 
 import (
 	"fmt"
-	"math"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
@@ -21,22 +19,18 @@ import (
 // through SystemLookup, and the counts of each tenant, which it finds as
 // access.ReadConsumerTenants does. system.consumer_tenants reads the tenant
 // of the Query in the mode 1, and every tenant in the mode 3, and skips the
-// events with no tenant. system.inflight reads the tenant of the Query in
-// the mode 1, the events with no tenant in the mode 2, and the events of
-// every shard in the mode 3. The number of the workers is the state of the
+// events with no tenant. The number of the workers is the state of the
 // node, which the Server of the context gives. No Consumer is paused: the
-// views show each as 'ACTIVE'. A Consumer receives every event of its
-// Stream: the column filter of system.consumers is '#', the pattern that
-// matches every event.
+// views show each as 'ACTIVE'.
+//
+// The views of the Consumers and of the Queues take the counts of the events
+// in process in each state from the same counts of the tenants, and give
+// inflight_count as their sum, so that inflight_count is always
+// delivering_count + retry_waiting_count + deferred_count.
 
-// The values of the column state of the views of the Consumers.
-const (
-	consumerActive       = "ACTIVE"
-	inflightDelivered    = "INFLIGHT"
-	inflightRetryWaiting = "RETRY_WAITING"
-	// filterEveryEvent is the value of the column filter.
-	filterEveryEvent = "#"
-)
+// consumerActive is the value of the column state of a Consumer or a Queue
+// that is not paused.
+const consumerActive = "ACTIVE"
 
 // eachConsumer calls fn with the name of the namespace, the name, and the
 // definition of each Consumer of the catalog of c, by namespace and then by
@@ -60,45 +54,142 @@ func eachConsumer(c *Context, fn func(schema, name string, d *catalog.Consumer) 
 	})
 }
 
+// deliverySettings are the settings of the deliveries of a Consumer or a
+// Queue id, each time in microseconds. A limit that it does not have has
+// its has field false, and max_inflight_per_tenant or max_inflight is 0
+// when it does not have it.
+type deliverySettings struct {
+	id                                    catalog.ObjectID
+	maxInflightPerTenant, maxInflight     uint64
+	ackWait, retryDelayMin, retryDelayMax int64
+	maxDeliver, maxDefer                  uint64
+	hasDeadLetterMaxAge                   bool
+	deadLetterMaxAge                      int64
+	hasDeadLetterMaxSize                  bool
+	deadLetterMaxSize                     uint64
+}
+
+// deliveryValues are the settings of the deliveries as the views show them.
+type deliveryValues struct {
+	MaxInflightPerTenant, MaxInflight, AckWait, MaxDeliver, MaxDefer  types.Value
+	RetryDelayMin, RetryDelayMax, DeadLetterMaxAge, DeadLetterMaxSize types.Value
+}
+
+// values returns the settings of s as the views show them.
+func (s deliverySettings) values() (deliveryValues, error) {
+	v := deliveryValues{
+		MaxInflightPerTenant: optionalCount(s.maxInflightPerTenant),
+		MaxInflight:          optionalCount(s.maxInflight),
+		MaxDeliver:           types.Uint64Value(s.maxDeliver),
+		MaxDefer:             types.Uint64Value(s.maxDefer),
+		DeadLetterMaxAge:     types.Null(),
+		DeadLetterMaxSize:    types.Null(),
+	}
+	var err error
+	if v.AckWait, err = interval(s.id, "ack_wait", s.ackWait); err != nil {
+		return deliveryValues{}, err
+	}
+	if v.RetryDelayMin, err = interval(s.id, "retry_delay_min", s.retryDelayMin); err != nil {
+		return deliveryValues{}, err
+	}
+	if v.RetryDelayMax, err = interval(s.id, "retry_delay_max", s.retryDelayMax); err != nil {
+		return deliveryValues{}, err
+	}
+	if s.hasDeadLetterMaxAge {
+		if v.DeadLetterMaxAge, err = interval(s.id, "dead_letter_max_age", s.deadLetterMaxAge); err != nil {
+			return deliveryValues{}, err
+		}
+	}
+	if s.hasDeadLetterMaxSize {
+		v.DeadLetterMaxSize = types.Uint64Value(s.deadLetterMaxSize)
+	}
+	return v, nil
+}
+
+// optionalCount returns n as a UINT64, or NULL when n is 0: the object does
+// not have the setting.
+func optionalCount(n uint64) types.Value {
+	if n == 0 {
+		return types.Null()
+	}
+	return types.Uint64Value(n)
+}
+
+// deliveryCounts are the counts of the deliveries of a Consumer or a Queue:
+// of one tenant, or the sums of its tenants.
+type deliveryCounts struct {
+	pending, delivering, retryWaiting, deferred, blocked uint64
+	// oldestPendingAt is the time at which the oldest event that waits for a
+	// delivery began to wait, in microseconds, when pending is more than 0.
+	oldestPendingAt int64
+}
+
+// add adds the counts s of a tenant to d.
+func (d *deliveryCounts) add(s keyspace.ConsumerTenantStats) {
+	if n := s.PendingCount(); n > 0 {
+		if d.pending == 0 || s.OldestPendingAt() < d.oldestPendingAt {
+			d.oldestPendingAt = s.OldestPendingAt()
+		}
+		d.pending += n
+	}
+	d.delivering += s.Of(keyspace.StateDelivering)
+	d.retryWaiting += s.Of(keyspace.StateRetryWaiting)
+	d.deferred += s.Of(keyspace.StateDeferred)
+	d.blocked += s.BlockedKeyCount()
+}
+
+// inflight returns the number of the events in process: the sum of the
+// events in each state of the process.
+func (d deliveryCounts) inflight() uint64 { return d.delivering + d.retryWaiting + d.deferred }
+
+// oldestPendingAge returns how long the oldest event that waits for a
+// delivery of the Consumer or the Queue id has waited at the time of the
+// statement, or NULL when no event waits.
+func (d deliveryCounts) oldestPendingAge(c *Context, id catalog.ObjectID) (types.Value, error) {
+	if d.pending == 0 {
+		return types.Null(), nil
+	}
+	return interval(id, "pending event age", max(0, c.Now.UnixMicro()-d.oldestPendingAt))
+}
+
+// workers returns the number of the Consume streams connected to the
+// Consumer or the Queue id.
+func workers(c *Context, id catalog.ObjectID) uint64 {
+	if c.Server.ConsumerWorkers == nil {
+		return 0
+	}
+	return c.Server.ConsumerWorkers(id)
+}
+
 // readConsumers reads system.consumers: each Consumer, with its settings.
 // It reads the catalog alone.
 func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Value]) error) error {
 	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
-		ackWait, err := interval(d, "ack_wait", d.AckWaitMicros)
+		v, err := deliverySettings{
+			id: d.ID, maxInflightPerTenant: d.MaxInflightPerTenant, maxInflight: d.MaxInflight,
+			ackWait: d.AckWaitMicros, retryDelayMin: d.RetryDelayMinMicros, retryDelayMax: d.RetryDelayMaxMicros,
+			maxDeliver: d.MaxDeliver, maxDefer: d.MaxDefer,
+			hasDeadLetterMaxAge: d.HasDeadLetterMaxAge, deadLetterMaxAge: d.DeadLetterMaxAge,
+			hasDeadLetterMaxSize: d.HasDeadLetterMaxSize, deadLetterMaxSize: d.DeadLetterMaxSize,
+		}.values()
 		if err != nil {
 			return err
 		}
-		retryMin, err := interval(d, "retry_delay_min", d.RetryDelayMinMicros)
-		if err != nil {
-			return err
-		}
-		retryMax, err := interval(d, "retry_delay_max", d.RetryDelayMaxMicros)
-		if err != nil {
-			return err
-		}
-		row := systemviews.ConsumersRow[types.Value]{
+		return yield(systemviews.ConsumersRow[types.Value]{
 			SchemaName:             types.StringValue(schema),
 			ConsumerName:           types.StringValue(name),
 			StreamSchema:           types.StringValue(d.StreamSchema),
 			StreamName:             types.StringValue(d.StreamName),
-			Filter:                 types.StringValue(filterEveryEvent),
-			MaxInflightPerTenant:   types.Uint64Value(d.MaxInflightPerTenant),
-			AckWait:                ackWait,
-			MaxDeliver:             types.Uint64Value(d.MaxDeliver),
-			RetryDelayMin:          retryMin,
-			RetryDelayMax:          retryMax,
-			DeadLetterMaxAge:       types.Null(),
-			DeadLetterMaxSizeBytes: types.Null(),
-		}
-		if d.HasDeadLetterMaxAge {
-			if row.DeadLetterMaxAge, err = interval(d, "dead_letter_max_age", d.DeadLetterMaxAge); err != nil {
-				return err
-			}
-		}
-		if d.HasDeadLetterMaxSize {
-			row.DeadLetterMaxSizeBytes = types.Uint64Value(d.DeadLetterMaxSize)
-		}
-		return yield(row)
+			MaxInflightPerTenant:   v.MaxInflightPerTenant,
+			MaxInflight:            v.MaxInflight,
+			AckWait:                v.AckWait,
+			MaxDeliver:             v.MaxDeliver,
+			MaxDefer:               v.MaxDefer,
+			RetryDelayMin:          v.RetryDelayMin,
+			RetryDelayMax:          v.RetryDelayMax,
+			DeadLetterMaxAge:       v.DeadLetterMaxAge,
+			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
+		})
 	})
 }
 
@@ -111,46 +202,38 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 		if err != nil {
 			return err
 		}
-		var lag, blocked uint64
-		oldest := int64(math.MaxInt64)
-		err = access.ReadConsumerTenants(look, c.Acct, d, tenant.Key{}, func(ct access.ConsumerTenant) error {
-			lag += ct.Stats.PendingCount()
-			blocked += ct.Stats.BlockedKeyCount()
-			if ct.Stats.PendingCount() > 0 {
-				oldest = min(oldest, ct.Stats.OldestPendingAt())
-			}
+		var counts deliveryCounts
+		err = access.ReadConsumerTenants(look, c.Acct, d.ID, d.Stream, tenant.Key{}, func(ct access.ConsumerTenant) error {
+			counts.add(ct.Stats)
 			return nil
 		})
 		if err != nil {
 			return err
 		}
-		var workers uint64
-		if c.Server.ConsumerWorkers != nil {
-			workers = c.Server.ConsumerWorkers(d.ID)
+		oldest, err := counts.oldestPendingAge(c, d.ID)
+		if err != nil {
+			return err
 		}
-		row := systemviews.ConsumerStatsRow[types.Value]{
-			SchemaName:             types.StringValue(schema),
-			ConsumerName:           types.StringValue(name),
-			StreamSchema:           types.StringValue(d.StreamSchema),
-			StreamName:             types.StringValue(d.StreamName),
-			State:                  types.StringValue(consumerActive),
-			PausedAt:               types.Null(),
-			WorkerCount:            types.Uint64Value(workers),
-			LagCount:               types.Uint64Value(lag),
-			InflightCount:          types.Uint64Value(t.InflightCount),
-			OldestPendingAge:       types.Null(),
-			BlockedOrderingKeys:    types.Uint64Value(blocked),
-			DroppedUnconsumedCount: types.Uint64Value(t.DroppedUnconsumedCount),
-			DeadLetterCount:        types.Uint64Value(t.DLQCount),
-			DeadLetterSizeBytes:    types.Uint64Value(t.DLQBytes),
-			DeadLetterDroppedCount: types.Uint64Value(t.DLQDroppedCount),
-		}
-		if lag > 0 {
-			if row.OldestPendingAge, err = age(c, d, oldest); err != nil {
-				return err
-			}
-		}
-		return yield(row)
+		return yield(systemviews.ConsumerStatsRow[types.Value]{
+			SchemaName:              types.StringValue(schema),
+			ConsumerName:            types.StringValue(name),
+			StreamSchema:            types.StringValue(d.StreamSchema),
+			StreamName:              types.StringValue(d.StreamName),
+			State:                   types.StringValue(consumerActive),
+			PausedAt:                types.Null(),
+			WorkerCount:             types.Uint64Value(workers(c, d.ID)),
+			PendingCount:            types.Uint64Value(counts.pending),
+			InflightCount:           types.Uint64Value(counts.inflight()),
+			DeliveringCount:         types.Uint64Value(counts.delivering),
+			RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
+			DeferredCount:           types.Uint64Value(counts.deferred),
+			OldestPendingAge:        oldest,
+			BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
+			DroppedUnconsumedCount:  types.Uint64Value(t.DroppedUnconsumedCount),
+			DeadLetterCount:         types.Uint64Value(t.DLQCount),
+			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
+			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
+		})
 	})
 }
 
@@ -163,7 +246,7 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 		only = c.Tenant
 	}
 	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
-		return access.ReadConsumerTenants(access.Look(c.Look), c.Acct, d, only, func(ct access.ConsumerTenant) error {
+		return access.ReadConsumerTenants(access.Look(c.Look), c.Acct, d.ID, d.Stream, only, func(ct access.ConsumerTenant) error {
 			id, ok := ct.Tenant.ID()
 			if !ok {
 				return nil
@@ -172,109 +255,37 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 			if err != nil {
 				return err
 			}
-			row := systemviews.ConsumerTenantsRow[types.Value]{
-				SchemaName:          types.StringValue(schema),
-				ConsumerName:        types.StringValue(name),
-				TenantType:          types.StringValue(typeName),
-				Tenant:              types.StringValue(id),
-				LagCount:            types.Uint64Value(ct.Stats.PendingCount()),
-				InflightCount:       types.Uint64Value(ct.Stats.InProcess()),
-				OldestPendingAge:    types.Null(),
-				BlockedOrderingKeys: types.Uint64Value(ct.Stats.BlockedKeyCount()),
-				DeadLetterCount:     types.Uint64Value(ct.Stats.DLQCount),
-				DeadLetterSizeBytes: types.Uint64Value(ct.Stats.DLQBytes),
+			var counts deliveryCounts
+			counts.add(ct.Stats)
+			oldest, err := counts.oldestPendingAge(c, d.ID)
+			if err != nil {
+				return err
 			}
-			if ct.Stats.PendingCount() > 0 {
-				if row.OldestPendingAge, err = age(c, d, ct.Stats.OldestPendingAt()); err != nil {
-					return err
-				}
-			}
-			return yield(row)
-		})
-	})
-}
-
-// readInflight reads system.inflight: each event of each Consumer in
-// process, of each tenant with such events,
-// in the order of the event IDs within a tenant. It reads the tenant of the
-// Query in the mode 1, the events with no tenant in the mode 2, and every
-// event of every shard in the mode 3.
-func readInflight(c *Context, yield func(row systemviews.InflightRow[types.Value]) error) error {
-	look := access.Look(c.Look)
-	if c.all() {
-		look = everyShard(c)
-	}
-	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
-		return access.ReadConsumerTenants(look, c.Acct, d, c.Tenant, func(ct access.ConsumerTenant) error {
-			if ct.Stats.InProcess() == 0 || c.Mode == catalog.ModeNoTenant && ct.Tenant.HasTenant() {
-				return nil
-			}
-			return access.ReadInflight(look, c.Acct, d.ID, ct.Tenant, func(e access.InflightEvent) error {
-				f := e.Inflight
-				delivered, err := timestamp(d, f.DeliveredAt)
-				if err != nil {
-					return err
-				}
-				deadline, err := timestamp(d, f.DueAt)
-				if err != nil {
-					return err
-				}
-				state := inflightDelivered
-				if !f.Delivering() {
-					state = inflightRetryWaiting
-				}
-				orderingKey := types.Null()
-				if f.Event.HasOrderingKey {
-					orderingKey = types.StringValue(f.Event.OrderingKey)
-				}
-				return yield(systemviews.InflightRow[types.Value]{
-					SchemaName:    types.StringValue(schema),
-					ConsumerName:  types.StringValue(name),
-					EventId:       types.UUIDValue(uuid.UUID(e.EventID)),
-					Seq:           types.Uint64Value(f.Event.Seq),
-					Tenant:        tenantValue(e.Tenant),
-					OrderingKey:   orderingKey,
-					DeliverCount:  types.Uint64Value(f.DeliverCount),
-					DeliveredAt:   delivered,
-					AckDeadlineAt: deadline,
-					State:         types.StringValue(state),
-				})
+			return yield(systemviews.ConsumerTenantsRow[types.Value]{
+				SchemaName:              types.StringValue(schema),
+				ConsumerName:            types.StringValue(name),
+				TenantType:              types.StringValue(typeName),
+				Tenant:                  types.StringValue(id),
+				PendingCount:            types.Uint64Value(counts.pending),
+				InflightCount:           types.Uint64Value(counts.inflight()),
+				DeliveringCount:         types.Uint64Value(counts.delivering),
+				RetryWaitingCount:       types.Uint64Value(counts.retryWaiting),
+				DeferredCount:           types.Uint64Value(counts.deferred),
+				OldestPendingAge:        oldest,
+				BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
+				DeadLetterCount:         types.Uint64Value(ct.Stats.DLQCount),
+				DeadLetterSizeBytes:     types.Uint64Value(ct.Stats.DLQBytes),
 			})
 		})
 	})
 }
 
-// tenantValue returns the tenant ID of kt as a STRING, or NULL for no
-// tenant.
-func tenantValue(kt keyspace.Tenant) types.Value {
-	if id, ok := kt.ID(); ok {
-		return types.StringValue(id)
-	}
-	return types.Null()
-}
-
-// interval returns micros, the setting what of the Consumer d, as an
-// INTERVAL.
-func interval(d *catalog.Consumer, what string, micros int64) (types.Value, error) {
+// interval returns micros, the setting what of the Consumer or the Queue
+// id, as an INTERVAL.
+func interval(id catalog.ObjectID, what string, micros int64) (types.Value, error) {
 	v, ok := timeval.IntervalFromMicros(micros)
 	if !ok {
-		return types.Value{}, fmt.Errorf("the consumer %d has a %s of %d microseconds, outside the range of INTERVAL", d.ID, what, micros)
+		return types.Value{}, fmt.Errorf("the object %d has a %s of %d microseconds, outside the range of INTERVAL", id, what, micros)
 	}
 	return types.IntervalValue(v), nil
-}
-
-// timestamp returns at, a time of an event of the Consumer d in
-// microseconds since the Unix epoch, as a TIMESTAMP.
-func timestamp(d *catalog.Consumer, at int64) (types.Value, error) {
-	v, ok := timeval.TimestampFromMicros(at)
-	if !ok {
-		return types.Value{}, fmt.Errorf("an event of the consumer %d has the time %d microseconds, outside the range of TIMESTAMP", d.ID, at)
-	}
-	return types.TimestampValue(v), nil
-}
-
-// age returns the age at the time of the statement of an event of the
-// Consumer d that became visible at at, in microseconds, as an INTERVAL.
-func age(c *Context, d *catalog.Consumer, at int64) (types.Value, error) {
-	return interval(d, "pending event age", max(0, c.Now.UnixMicro()-at))
 }

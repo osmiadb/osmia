@@ -5,21 +5,23 @@ import (
 	"time"
 )
 
-// Consumer is the numbers of the metrics osmia_consumer_* of one Consumer,
-// summed over the shards that the node leads.
-type Consumer struct {
-	SchemaName, ConsumerName string
-	// Workers is the number of the Consume streams connected to the
-	// Consumer.
+// Delivery is the numbers of the metrics osmia_delivery_* and of the
+// counters of the deliveries of one Consumer or Queue, summed over the
+// shards that the node leads.
+type Delivery struct {
+	// ObjectType is ObjectConsumer or ObjectQueue.
+	ObjectType, SchemaName, ObjectName string
+	// Workers is the number of the Consume streams connected to it.
 	Workers uint64
-	// LagEvents is the number of the events that wait for a delivery, and
-	// OldestPendingAge how long the oldest of them has waited, when
+	// PendingEvents is the number of the events that wait for a delivery,
+	// and OldestPendingAge how long the oldest of them has waited, when
 	// HasOldestPending is true.
-	LagEvents        uint64
+	PendingEvents    uint64
 	HasOldestPending bool
 	OldestPendingAge time.Duration
-	// Inflight is the number of the events in process on each shard.
-	Inflight []ShardCount
+	// Inflight is the number of the events in process on each shard, in
+	// each of their states.
+	Inflight []ShardInflight
 	// BlockedOrderingKeys is the number of the ordering keys that wait for
 	// a settlement.
 	BlockedOrderingKeys uint64
@@ -27,66 +29,78 @@ type Consumer struct {
 	// DeadLetterSizeBytes their size.
 	DeadLetterEvents, DeadLetterSizeBytes uint64
 	// The counters below count since the node began to lead: Delivered the
-	// deliveries, Acked, Naked, and Termed the settlements of each action,
-	// Expired the deliveries whose ack_wait passed, and
-	// DeadLetteredMaxDeliver and DeadLetteredTerm the events that moved to
-	// the DLQ for each reason.
-	Delivered, Acked, Naked, Termed, Expired uint64
-	DeadLetteredMaxDeliver, DeadLetteredTerm uint64
-	// DroppedUnconsumed and DeadLetterDropped are the totals of the events
-	// that the limits of the Stream and of the DLQ removed, and Redriven the
-	// total of the events that REDRIVE moved back from the DLQ, which the
-	// state of the Consumer keeps.
+	// deliveries, Acked, Naked, Deferred, and Termed the settlements of each
+	// action, Expired the deliveries whose ack_wait passed, and
+	// DeadLetteredMaxDeliver, DeadLetteredMaxDefer, and DeadLetteredTerm
+	// the events that moved to the DLQ for each reason.
+	Delivered, Acked, Naked, Deferred, Termed, Expired             uint64
+	DeadLetteredMaxDeliver, DeadLetteredMaxDefer, DeadLetteredTerm uint64
+	// DroppedUnconsumed is the total of the events that the limits of the
+	// Stream of a Consumer removed before it consumed them. A Queue has no
+	// series of it. DeadLetterDropped is the total of the events that the
+	// limits of the DLQ removed, and Redriven the total of the events that
+	// REDRIVE moved back from the DLQ. The state of the Consumer or the
+	// Queue keeps these totals.
 	DroppedUnconsumed, DeadLetterDropped, Redriven uint64
 }
 
-// ShardCount is a number of one shard.
-type ShardCount struct {
-	ShardID string
-	N       uint64
+// ShardInflight is the number of the events in process on one shard, in
+// each of their states: in delivery, waiting for a redelivery, and
+// deferred.
+type ShardInflight struct {
+	ShardID                            string
+	Delivering, RetryWaiting, Deferred uint64
 }
 
-// The values of the labels action and dead_letter_reason of the metrics of
-// the Consumers.
+// The values of the labels state, action, and dead_letter_reason of the
+// metrics of the deliveries.
 const (
-	actionAck        = "ACK"
-	actionNak        = "NAK"
-	actionTerm       = "TERM"
-	reasonMaxDeliver = "MAX_DELIVER"
-	reasonTerm       = "TERM"
+	stateInflight     = "INFLIGHT"
+	stateRetryWaiting = "RETRY_WAITING"
+	stateDeferred     = "DEFERRED"
+	actionAck         = "ACK"
+	actionNak         = "NAK"
+	actionDefer       = "DEFER"
+	actionTerm        = "TERM"
+	reasonMaxDeliver  = "MAX_DELIVER"
+	reasonMaxDefer    = "MAX_DEFER"
+	reasonTerm        = "TERM"
 )
 
-// ObserveConsumers makes the metrics osmia_consumer_* return the numbers
-// that read returns, at each scrape: one series for each Consumer, and for
-// osmia_consumer_inflight_events one for each Consumer and shard. A
-// Consumer with no event that waits for a delivery has no series of
-// osmia_consumer_oldest_pending_age_seconds. No Consumer is paused. Before
-// the server sets it, the metrics have no series. When read fails, /metrics
-// answers 500.
-func (r *Registry) ObserveConsumers(read func() ([]Consumer, error)) { r.consumers.Store(&read) }
+// ObserveDeliveries makes the metrics osmia_delivery_*, the counters of the
+// deliveries, and osmia_consumer_dropped_unconsumed_events_total return the
+// numbers that read returns, at each scrape: one series for each Consumer
+// and each Queue, and for osmia_delivery_inflight_events one for each of
+// them, shard, and state, whose sum over the states is the number of the
+// events in process on the shard. One with no event that waits for a
+// delivery has no series of osmia_delivery_oldest_pending_age_seconds, and
+// a Queue has no series of osmia_consumer_dropped_unconsumed_events_total.
+// None is paused. Before the server sets it, the metrics have no series.
+// When read fails, /metrics answers 500.
+func (r *Registry) ObserveDeliveries(read func() ([]Delivery, error)) { r.deliveries.Store(&read) }
 
 // ObserveConsumeStreams makes osmia_consume_streams_active return the
 // number that open returns, at each scrape. Before the server sets it, the
 // gauge is 0.
 func (r *Registry) ObserveConsumeStreams(open func() int) { r.consumeStreams.Store(&open) }
 
-// eachConsumer calls fn with the numbers of each Consumer.
-func (r *Registry) eachConsumer(fn func(c Consumer)) error {
-	read := r.consumers.Load()
+// eachDelivery calls fn with the numbers of each Consumer and each Queue.
+func (r *Registry) eachDelivery(fn func(d Delivery)) error {
+	read := r.deliveries.Load()
 	if read == nil {
 		return nil
 	}
-	consumers, err := (*read)()
+	deliveries, err := (*read)()
 	if err != nil {
 		return err
 	}
-	for _, c := range consumers {
-		fn(c)
+	for _, d := range deliveries {
+		fn(d)
 	}
 	return nil
 }
 
-func (r *Registry) registerConsumers() error {
+func (r *Registry) registerDeliveries() error {
 	err := r.reg.RegisterOsmiaConsumeStreamsActiveFunc(func() (float64, error) {
 		if f := r.consumeStreams.Load(); f != nil {
 			return float64((*f)()), nil
@@ -98,34 +112,31 @@ func (r *Registry) registerConsumers() error {
 	}
 	plain := []struct {
 		name     string
-		register func(f func(add func(schemaName, consumerName string, n float64)) error) error
-		value    func(c Consumer) (float64, bool)
+		register func(f func(add func(objectType, schemaName, objectName string, n float64)) error) error
+		value    func(d Delivery) (float64, bool)
 	}{
-		{"osmia_consumer_workers", r.reg.RegisterOsmiaConsumerWorkersFunc, func(c Consumer) (float64, bool) { return float64(c.Workers), true }},
-		{"osmia_consumer_lag_events", r.reg.RegisterOsmiaConsumerLagEventsFunc, func(c Consumer) (float64, bool) { return float64(c.LagEvents), true }},
-		{"osmia_consumer_oldest_pending_age_seconds", r.reg.RegisterOsmiaConsumerOldestPendingAgeSecondsFunc, func(c Consumer) (float64, bool) {
-			return c.OldestPendingAge.Seconds(), c.HasOldestPending
+		{"osmia_delivery_workers", r.reg.RegisterOsmiaDeliveryWorkersFunc, func(d Delivery) (float64, bool) { return float64(d.Workers), true }},
+		{"osmia_delivery_pending_events", r.reg.RegisterOsmiaDeliveryPendingEventsFunc, func(d Delivery) (float64, bool) { return float64(d.PendingEvents), true }},
+		{"osmia_delivery_oldest_pending_age_seconds", r.reg.RegisterOsmiaDeliveryOldestPendingAgeSecondsFunc, func(d Delivery) (float64, bool) {
+			return d.OldestPendingAge.Seconds(), d.HasOldestPending
 		}},
-		{"osmia_consumer_blocked_ordering_keys", r.reg.RegisterOsmiaConsumerBlockedOrderingKeysFunc, func(c Consumer) (float64, bool) { return float64(c.BlockedOrderingKeys), true }},
-		{"osmia_consumer_dead_letter_events", r.reg.RegisterOsmiaConsumerDeadLetterEventsFunc, func(c Consumer) (float64, bool) { return float64(c.DeadLetterEvents), true }},
-		{"osmia_consumer_dead_letter_size_bytes", r.reg.RegisterOsmiaConsumerDeadLetterSizeBytesFunc, func(c Consumer) (float64, bool) { return float64(c.DeadLetterSizeBytes), true }},
-		{"osmia_consumer_paused", r.reg.RegisterOsmiaConsumerPausedFunc, func(Consumer) (float64, bool) { return 0, true }},
-		{"osmia_consumer_delivered_events_total", r.reg.RegisterOsmiaConsumerDeliveredEventsTotalFunc, func(c Consumer) (float64, bool) { return float64(c.Delivered), true }},
-		{"osmia_consumer_expired_deliveries_total", r.reg.RegisterOsmiaConsumerExpiredDeliveriesTotalFunc, func(c Consumer) (float64, bool) { return float64(c.Expired), true }},
-		{"osmia_consumer_dropped_unconsumed_events_total", r.reg.RegisterOsmiaConsumerDroppedUnconsumedEventsTotalFunc, func(c Consumer) (float64, bool) {
-			return float64(c.DroppedUnconsumed), true
+		{"osmia_delivery_blocked_ordering_keys", r.reg.RegisterOsmiaDeliveryBlockedOrderingKeysFunc, func(d Delivery) (float64, bool) { return float64(d.BlockedOrderingKeys), true }},
+		{"osmia_delivery_paused", r.reg.RegisterOsmiaDeliveryPausedFunc, func(Delivery) (float64, bool) { return 0, true }},
+		{"osmia_delivered_events_total", r.reg.RegisterOsmiaDeliveredEventsTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Delivered), true }},
+		{"osmia_expired_deliveries_total", r.reg.RegisterOsmiaExpiredDeliveriesTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Expired), true }},
+		{"osmia_dead_letter_events", r.reg.RegisterOsmiaDeadLetterEventsFunc, func(d Delivery) (float64, bool) { return float64(d.DeadLetterEvents), true }},
+		{"osmia_dead_letter_size_bytes", r.reg.RegisterOsmiaDeadLetterSizeBytesFunc, func(d Delivery) (float64, bool) { return float64(d.DeadLetterSizeBytes), true }},
+		{"osmia_dead_letter_dropped_events_total", r.reg.RegisterOsmiaDeadLetterDroppedEventsTotalFunc, func(d Delivery) (float64, bool) {
+			return float64(d.DeadLetterDropped), true
 		}},
-		{"osmia_consumer_dead_letter_dropped_events_total", r.reg.RegisterOsmiaConsumerDeadLetterDroppedEventsTotalFunc, func(c Consumer) (float64, bool) {
-			return float64(c.DeadLetterDropped), true
-		}},
-		{"osmia_consumer_redriven_events_total", r.reg.RegisterOsmiaConsumerRedrivenEventsTotalFunc, func(c Consumer) (float64, bool) { return float64(c.Redriven), true }},
+		{"osmia_redriven_events_total", r.reg.RegisterOsmiaRedrivenEventsTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Redriven), true }},
 	}
 	for _, g := range plain {
 		value := g.value
-		err := g.register(func(add func(schemaName, consumerName string, n float64)) error {
-			return r.eachConsumer(func(c Consumer) {
-				if n, ok := value(c); ok {
-					add(c.SchemaName, c.ConsumerName, n)
+		err := g.register(func(add func(objectType, schemaName, objectName string, n float64)) error {
+			return r.eachDelivery(func(d Delivery) {
+				if n, ok := value(d); ok {
+					add(d.ObjectType, d.SchemaName, d.ObjectName, n)
 				}
 			})
 		})
@@ -133,34 +144,48 @@ func (r *Registry) registerConsumers() error {
 			return fmt.Errorf("register %s: %w", g.name, err)
 		}
 	}
-	err = r.reg.RegisterOsmiaConsumerInflightEventsFunc(func(add func(schemaName, consumerName, shardID string, n float64)) error {
-		return r.eachConsumer(func(c Consumer) {
-			for _, s := range c.Inflight {
-				add(c.SchemaName, c.ConsumerName, s.ShardID, float64(s.N))
+	err = r.reg.RegisterOsmiaConsumerDroppedUnconsumedEventsTotalFunc(func(add func(schemaName, consumerName string, n float64)) error {
+		return r.eachDelivery(func(d Delivery) {
+			if d.ObjectType == ObjectConsumer {
+				add(d.SchemaName, d.ObjectName, float64(d.DroppedUnconsumed))
 			}
 		})
 	})
 	if err != nil {
-		return fmt.Errorf("register %s: %w", "osmia_consumer_inflight_events", err)
+		return fmt.Errorf("register %s: %w", "osmia_consumer_dropped_unconsumed_events_total", err)
 	}
-	err = r.reg.RegisterOsmiaConsumerSettledEventsTotalFunc(func(add func(schemaName, consumerName, action string, n float64)) error {
-		return r.eachConsumer(func(c Consumer) {
-			add(c.SchemaName, c.ConsumerName, actionAck, float64(c.Acked))
-			add(c.SchemaName, c.ConsumerName, actionNak, float64(c.Naked))
-			add(c.SchemaName, c.ConsumerName, actionTerm, float64(c.Termed))
+	err = r.reg.RegisterOsmiaDeliveryInflightEventsFunc(func(add func(objectType, schemaName, objectName, shardID, state string, n float64)) error {
+		return r.eachDelivery(func(d Delivery) {
+			for _, s := range d.Inflight {
+				add(d.ObjectType, d.SchemaName, d.ObjectName, s.ShardID, stateInflight, float64(s.Delivering))
+				add(d.ObjectType, d.SchemaName, d.ObjectName, s.ShardID, stateRetryWaiting, float64(s.RetryWaiting))
+				add(d.ObjectType, d.SchemaName, d.ObjectName, s.ShardID, stateDeferred, float64(s.Deferred))
+			}
 		})
 	})
 	if err != nil {
-		return fmt.Errorf("register %s: %w", "osmia_consumer_settled_events_total", err)
+		return fmt.Errorf("register %s: %w", "osmia_delivery_inflight_events", err)
 	}
-	err = r.reg.RegisterOsmiaConsumerDeadLetteredEventsTotalFunc(func(add func(schemaName, consumerName, reason string, n float64)) error {
-		return r.eachConsumer(func(c Consumer) {
-			add(c.SchemaName, c.ConsumerName, reasonMaxDeliver, float64(c.DeadLetteredMaxDeliver))
-			add(c.SchemaName, c.ConsumerName, reasonTerm, float64(c.DeadLetteredTerm))
+	err = r.reg.RegisterOsmiaSettledEventsTotalFunc(func(add func(objectType, schemaName, objectName, action string, n float64)) error {
+		return r.eachDelivery(func(d Delivery) {
+			add(d.ObjectType, d.SchemaName, d.ObjectName, actionAck, float64(d.Acked))
+			add(d.ObjectType, d.SchemaName, d.ObjectName, actionNak, float64(d.Naked))
+			add(d.ObjectType, d.SchemaName, d.ObjectName, actionDefer, float64(d.Deferred))
+			add(d.ObjectType, d.SchemaName, d.ObjectName, actionTerm, float64(d.Termed))
 		})
 	})
 	if err != nil {
-		return fmt.Errorf("register %s: %w", "osmia_consumer_dead_lettered_events_total", err)
+		return fmt.Errorf("register %s: %w", "osmia_settled_events_total", err)
+	}
+	err = r.reg.RegisterOsmiaDeadLetteredEventsTotalFunc(func(add func(objectType, schemaName, objectName, reason string, n float64)) error {
+		return r.eachDelivery(func(d Delivery) {
+			add(d.ObjectType, d.SchemaName, d.ObjectName, reasonMaxDeliver, float64(d.DeadLetteredMaxDeliver))
+			add(d.ObjectType, d.SchemaName, d.ObjectName, reasonMaxDefer, float64(d.DeadLetteredMaxDefer))
+			add(d.ObjectType, d.SchemaName, d.ObjectName, reasonTerm, float64(d.DeadLetteredTerm))
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("register %s: %w", "osmia_dead_lettered_events_total", err)
 	}
 	return nil
 }

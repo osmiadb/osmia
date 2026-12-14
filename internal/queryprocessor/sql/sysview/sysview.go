@@ -18,14 +18,13 @@
 // row for it.
 //
 // The views of the definitions read the catalog alone. The views of totals
-// (system.table_stats, system.stream_stats, system.consumer_stats) read
-// the keys of every shard through SystemLookup, and sum them. The views of
-// the tenants (system.table_tenants, system.stream_tenants,
+// (system.table_stats, system.stream_stats, system.queue_stats,
+// system.consumer_stats) read the keys of every shard through
+// SystemLookup, and sum them. The views of the tenants
+// (system.table_tenants, system.stream_tenants, system.queue_tenants,
 // system.consumer_tenants) read the tenant of the Query in the mode 1, and
 // every tenant in the mode 3; they have no row without a tenant, and give
-// the tenant type of each row. system.inflight reads the tenant of the
-// Query in the mode 1, the events without a tenant in the mode 2, and every
-// event in the mode 3, which it reads through SystemLookup.
+// the tenant type of each row.
 //
 // Read applies the rule of the view to the rows of its reader. A view of
 // the rule AccessTenant has the column tenant, and a Query with a tenant
@@ -40,8 +39,9 @@
 //
 // The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the types, the tables, and
-// their columns, indexes, and constraints, streams.go the views of the
-// Streams, and consumers.go the views of the Consumers.
+// the columns, indexes, links, and constraints of the tables, the Streams,
+// and the Queues, streams.go the views of the Streams, queues.go the views
+// of the Queues, and consumers.go the views of the Consumers.
 package sysview
 
 import (
@@ -71,7 +71,7 @@ type Context struct {
 	Catalog catalog.Reader
 	Look    catalog.Scan
 	// SystemLookup, when non-nil, reads the keys across every shard that
-	// holds them, for the views of totals and system.inflight.
+	// holds them, for the views of totals.
 	SystemLookup LookupFunc
 	// Mode is the mode of the Query.
 	Mode catalog.QueryMode
@@ -151,8 +151,8 @@ type Server struct {
 	// directory.
 	DiskFree func() (uint64, error)
 	// ConsumerWorkers returns the number of the Consume streams that are
-	// connected to the Consumer id. It is nil for a server that connects
-	// none.
+	// connected to the Consumer or the Queue id. It is nil for a server
+	// that connects none.
 	ConsumerWorkers func(id catalog.ObjectID) uint64
 }
 
@@ -283,6 +283,18 @@ func (handlers) StreamTenants(systemviews.View) systemviews.Reader[*Context, sys
 	return readStreamTenants
 }
 
+func (handlers) Queues(systemviews.View) systemviews.Reader[*Context, systemviews.QueuesRow[types.Value]] {
+	return readQueues
+}
+
+func (handlers) QueueStats(systemviews.View) systemviews.Reader[*Context, systemviews.QueueStatsRow[types.Value]] {
+	return readQueueStats
+}
+
+func (handlers) QueueTenants(systemviews.View) systemviews.Reader[*Context, systemviews.QueueTenantsRow[types.Value]] {
+	return readQueueTenants
+}
+
 func (handlers) Consumers(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumersRow[types.Value]] {
 	return readConsumers
 }
@@ -293,10 +305,6 @@ func (handlers) ConsumerStats(systemviews.View) systemviews.Reader[*Context, sys
 
 func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumerTenantsRow[types.Value]] {
 	return readConsumerTenants
-}
-
-func (handlers) Inflight(systemviews.View) systemviews.Reader[*Context, systemviews.InflightRow[types.Value]] {
-	return readInflight
 }
 
 func (handlers) Jobs(systemviews.View) systemviews.Reader[*Context, systemviews.JobsRow[types.Value]] {

@@ -24,20 +24,18 @@ import (
 //
 // The counts of a shard keep the visible and the scheduled events apart.
 // event_count, size_bytes, and utilization_pct count both, because both
-// take room in the Stream. Only a visible event can be delivered, so
-// unmatched_count and oldest_unmatched_age count the visible events alone,
-// and scheduled_event_count and next_scheduled_at the scheduled ones.
+// take room in the Stream, and scheduled_event_count and next_scheduled_at
+// the scheduled ones alone.
 //
-// A Stream keeps each event for its limits, and every Consumer of the
-// Stream receives every event, so the column retention is 'LIMITS', and no
-// event counts as unmatched. No Schedule exists: the columns of cron have the values of a Stream with
+// No Schedule exists: the columns of cron have the values of a Stream with
 // no cron.
 
-// The values of the columns of the views of the Streams.
+// The values of the columns of the views of the Streams and the Queues.
 const (
-	retentionLimits  = "LIMITS"
 	onFullReject     = "REJECT"
 	onFullDropOldest = "DROP_OLDEST"
+	scopeTenant      = "TENANT"
+	scopeGlobal      = "GLOBAL"
 	// noCronTimeZone is the cron_time_zone of a Stream with no cron.
 	noCronTimeZone = "UTC"
 )
@@ -80,10 +78,16 @@ func everyShard(c *Context) access.Look {
 // reads the catalog alone.
 func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value]) error) error {
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
+		scope, tenantType, tenantColumn, err := eventScope(s.ID, &s.Schema)
+		if err != nil {
+			return err
+		}
 		row := systemviews.StreamsRow[types.Value]{
 			SchemaName:            types.StringValue(schema),
 			StreamName:            types.StringValue(name),
-			Retention:             types.StringValue(retentionLimits),
+			Scope:                 scope,
+			TenantType:            tenantType,
+			TenantKeyColumn:       tenantColumn,
 			MaxAge:                types.Null(),
 			MaxSizeBytes:          types.Null(),
 			MaxSizePerTenantBytes: types.Null(),
@@ -121,26 +125,20 @@ func readStreamStats(c *Context, yield func(row systemviews.StreamStatsRow[types
 		if err != nil {
 			return err
 		}
-		row := systemviews.StreamStatsRow[types.Value]{
+		next, err := nextScheduledAt(s.ID, t.HasNextScheduled, t.NextScheduledAt)
+		if err != nil {
+			return err
+		}
+		return yield(systemviews.StreamStatsRow[types.Value]{
 			SchemaName:          types.StringValue(schema),
 			StreamName:          types.StringValue(name),
+			Scope:               types.StringValue(scopeOf(&s.Schema)),
 			EventCount:          types.Uint64Value(t.EventCount),
 			SizeBytes:           types.Uint64Value(t.SizeBytes),
-			UtilizationPct:      types.Null(),
-			UnmatchedCount:      types.Uint64Value(0),
-			OldestUnmatchedAge:  types.Null(),
+			UtilizationPct:      utilization(s.HasMaxSize, t.MaxShardBytes, s.MaxSizeBytes),
 			ScheduledEventCount: types.Uint64Value(t.ScheduledCount),
-			NextScheduledAt:     types.Null(),
-		}
-		if t.HasNextScheduled {
-			if row.NextScheduledAt, err = nextScheduledAt(s, t.NextScheduledAt); err != nil {
-				return err
-			}
-		}
-		if s.HasMaxSize {
-			row.UtilizationPct = utilization(t.MaxShardBytes, s.MaxSizeBytes)
-		}
-		return yield(row)
+			NextScheduledAt:     next,
+		})
 	})
 }
 
@@ -161,28 +159,21 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 			if err != nil {
 				return err
 			}
-			row := systemviews.StreamTenantsRow[types.Value]{
+			next, err := nextScheduledAt(s.ID, st.ScheduledCount > 0, st.NextScheduledAt)
+			if err != nil {
+				return err
+			}
+			return yield(systemviews.StreamTenantsRow[types.Value]{
 				SchemaName:          types.StringValue(schema),
 				StreamName:          types.StringValue(name),
 				TenantType:          types.StringValue(typeName),
 				Tenant:              types.StringValue(st.Tenant),
 				EventCount:          types.Uint64Value(st.EventCount),
 				SizeBytes:           types.Uint64Value(st.SizeBytes),
-				UtilizationPct:      types.Null(),
-				UnmatchedCount:      types.Uint64Value(0),
-				OldestUnmatchedAge:  types.Null(),
+				UtilizationPct:      utilization(s.HasMaxSizePerTenant, st.SizeBytes, s.MaxSizePerTenantBytes),
 				ScheduledEventCount: types.Uint64Value(st.ScheduledCount),
-				NextScheduledAt:     types.Null(),
-			}
-			if st.ScheduledCount > 0 {
-				if row.NextScheduledAt, err = nextScheduledAt(s, st.NextScheduledAt); err != nil {
-					return err
-				}
-			}
-			if s.HasMaxSizePerTenant {
-				row.UtilizationPct = utilization(st.SizeBytes, s.MaxSizePerTenantBytes)
-			}
-			return yield(row)
+				NextScheduledAt:     next,
+			})
 		})
 	})
 }
@@ -195,17 +186,50 @@ func onFull(s *catalog.Stream) string {
 	return onFullReject
 }
 
-// utilization returns used bytes of the limit of limit bytes, in percent.
-func utilization(used, limit uint64) types.Value {
+// scopeOf returns the scope of a Stream or a Queue whose events are of the
+// schema e, as the views show it.
+func scopeOf(e *catalog.EventSchema) string {
+	if e.HasTenant() {
+		return scopeTenant
+	}
+	return scopeGlobal
+}
+
+// eventScope returns the scope, the tenant type as <schema>.<type>, and the
+// name of the TENANT KEY column of the Stream or the Queue id whose events
+// are of the schema e, as the views show them. The tenant type and the
+// column are NULL without TENANT KEY.
+func eventScope(id catalog.ObjectID, e *catalog.EventSchema) (scope, tenantType, column types.Value, err error) {
+	if !e.HasTenant() {
+		return types.StringValue(scopeGlobal), types.Null(), types.Null(), nil
+	}
+	i, found := e.ColumnIndex(e.TenantColumn)
+	if !found {
+		return types.Value{}, types.Value{}, types.Value{}, fmt.Errorf("the object %d has the tenant column %d, which is not a column of its events", id, e.TenantColumn)
+	}
+	col := e.Columns[i]
+	return types.StringValue(scopeTenant), types.StringValue(col.Type.NominalTarget().FullName()), types.StringValue(col.Name), nil
+}
+
+// utilization returns used bytes of the limit of limit bytes, in percent,
+// or NULL when has is false: there is no limit.
+func utilization(has bool, used, limit uint64) types.Value {
+	if !has {
+		return types.Null()
+	}
 	return types.Float64Value(float64(used) / float64(limit) * 100)
 }
 
-// nextScheduledAt returns the visible_at at, in microseconds, of the next
-// scheduled event of the Stream s as a TIMESTAMP.
-func nextScheduledAt(s *catalog.Stream, at int64) (types.Value, error) {
+// nextScheduledAt returns at, the visible_at in microseconds of the next
+// scheduled event of the Stream or the Queue id, as a TIMESTAMP, or NULL
+// when has is false: it has no scheduled event.
+func nextScheduledAt(id catalog.ObjectID, has bool, at int64) (types.Value, error) {
+	if !has {
+		return types.Null(), nil
+	}
 	ts, ok := timeval.TimestampFromMicros(at)
 	if !ok {
-		return types.Value{}, fmt.Errorf("the next scheduled event of the stream %d becomes visible at %d microseconds, outside the range of TIMESTAMP", s.ID, at)
+		return types.Value{}, fmt.Errorf("the next scheduled event of the object %d becomes visible at %d microseconds, outside the range of TIMESTAMP", id, at)
 	}
 	return types.TimestampValue(ts), nil
 }

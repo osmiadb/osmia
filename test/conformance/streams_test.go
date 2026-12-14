@@ -151,15 +151,21 @@ func (c *client) queryNotRecorded(t *testing.T, tenant, sql string, params ...*o
 var streamsColumns = viewColumns(systemviews.Streams)
 
 // streamRow returns a row of system.streams of the Stream public.name with
-// no cron. A nil value is NULL.
-func streamRow(name string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
+// no cron, whose TENANT KEY column is tenantKey of the tenant type
+// public.tk_string, or which has no TENANT KEY when tenantKey is empty. A
+// nil value is NULL.
+func streamRow(name, tenantKey string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
 	orNull := func(v *osmiav1.Value) *osmiav1.Value {
 		if v == nil {
 			return nullValue()
 		}
 		return v
 	}
-	return values(stringValue("public"), stringValue(name), stringValue("LIMITS"), orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull),
+	scope, tenantType, column := stringValue("GLOBAL"), nullValue(), nullValue()
+	if tenantKey != "" {
+		scope, tenantType, column = stringValue("TENANT"), stringValue("public.tk_string"), stringValue(tenantKey)
+	}
+	return values(stringValue("public"), stringValue(name), scope, tenantType, column, orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull),
 		nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0))
 }
 
@@ -194,12 +200,12 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			)
 			week := intervalValue(7*24*3600, 0)
 			cl.checkView(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns, []*osmiav1.Row{
-				streamRow("a", nil, nil, nil, "REJECT"),
-				streamRow("b", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST"),
+				streamRow("a", "", nil, nil, nil, "REJECT"),
+				streamRow("b", "ws", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST"),
 			}, true)
 			cl.execDDL(t, sqlStep("ALTER STREAM b SET (max_age = NULL, max_size = '1 MiB', max_size_per_tenant = NULL, on_full = 'REJECT')"))
 			cl.checkView(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns, []*osmiav1.Row{
-				streamRow("b", nil, uint64Value(1<<20), nil, "REJECT"),
+				streamRow("b", "ws", nil, uint64Value(1<<20), nil, "REJECT"),
 			}, true)
 			for _, f := range []struct {
 				sql  string
@@ -243,8 +249,8 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			cl.execDDL(t, sqlStep("DROP SCHEMA s CASCADE"), sqlStep("CREATE SCHEMA s"), sqlStep("CREATE STREAM s.x (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.checkBoth(t, "SELECT "+eventColumns+" FROM s.x", nil, eventColumnsOf, nil, false)
 			cl.checkView(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns, []*osmiav1.Row{
-				streamRow("b", nil, uint64Value(1<<20), nil, "REJECT"),
-				values(stringValue("s"), stringValue("x"), stringValue("LIMITS"), nullValue(), nullValue(), nullValue(), stringValue("REJECT"),
+				streamRow("b", "ws", nil, uint64Value(1<<20), nil, "REJECT"),
+				values(stringValue("s"), stringValue("x"), stringValue("GLOBAL"), nullValue(), nullValue(), nullValue(), nullValue(), nullValue(), stringValue("REJECT"),
 					nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0)),
 			}, true)
 		},
@@ -1037,7 +1043,8 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 }
 
 // /metrics gives the events that each Stream holds, their size, its
-// max_size, and the events that the commits emitted.
+// max_size, and the events that the commits emitted, with the object_type
+// STREAM.
 func TestMetricsOfStreams(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -1052,18 +1059,17 @@ func TestMetricsOfStreams(t *testing.T) {
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'03')"))
 			families := endpointsScrape(t, s)
 			for name, want := range map[string]float64{
-				"osmia_stream_events":               2,
-				"osmia_stream_max_size_bytes":       2 << 20,
-				"osmia_stream_emitted_events_total": 2,
-				"osmia_stream_unmatched_events":     0,
+				"osmia_buffer_events":         2,
+				"osmia_buffer_max_size_bytes": 2 << 20,
+				"osmia_emitted_events_total":  2,
 			} {
 				if got := streamMetric(families, name); len(got) != 1 || got[0] != want {
 					t.Errorf("%s of public.ev = %v, want %v", name, got, want)
 				}
 			}
 			// An event counts at least the bytes of its payload.
-			if got := streamMetric(families, "osmia_stream_size_bytes"); len(got) != 1 || got[0] < 3 {
-				t.Errorf("osmia_stream_size_bytes of public.ev = %v, want 3 or more", got)
+			if got := streamMetric(families, "osmia_buffer_size_bytes"); len(got) != 1 || got[0] < 3 {
+				t.Errorf("osmia_buffer_size_bytes of public.ev = %v, want 3 or more", got)
 			}
 		},
 	})
@@ -1074,7 +1080,7 @@ func TestMetricsOfStreams(t *testing.T) {
 func streamMetric(families map[string]*dto.MetricFamily, name string) []float64 {
 	var got []float64
 	for _, m := range families[name].GetMetric() {
-		if l := endpointsLabels(m); l["schema_name"] == "public" && l["stream_name"] == "ev" {
+		if l := endpointsLabels(m); l["object_type"] == "STREAM" && l["schema_name"] == "public" && l["object_name"] == "ev" {
 			if g := m.GetGauge(); g != nil {
 				got = append(got, g.GetValue())
 			} else {

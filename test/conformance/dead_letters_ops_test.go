@@ -71,7 +71,7 @@ func counted(t *testing.T, what string, results []*osmiav1.StepResult, want ...u
 // event that an earlier one took, or that an earlier TRUNCATE STREAM
 // deletes. A redriven event starts its deliveries
 // again, and counts its redrives in _redrive_count, and
-// osmia_consumer_redriven_events_total counts the redriven events.
+// osmia_redriven_events_total counts the redriven events.
 func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
@@ -131,9 +131,9 @@ func TestRedriveMovesTheEventsToTheEndOfTheQueue(t *testing.T) {
 		cl.checkTx(t, "", "SELECT type, _deliver_count, _redrive_count, payload FROM dead_letters(w)",
 			[]*osmiav1.Column{typeColumn[0], deadLetterColumns[10], deadLetterColumns[12], streamColumns[9]},
 			[]*osmiav1.Row{values(stringValue("t1"), uint64Value(1), uint64Value(1), bytesValue(1))}, true)
-		redriven := consumerSeries(endpointsScrape(t, s), "osmia_consumer_redriven_events_total", map[string]string{"schema_name": "public", "consumer_name": "w"})
+		redriven := consumerSeries(endpointsScrape(t, s), "osmia_redriven_events_total", map[string]string{"object_type": "CONSUMER", "schema_name": "public", "object_name": "w"})
 		if !mapsEqual(redriven, map[string]float64{"": 4}) {
-			t.Errorf("osmia_consumer_redriven_events_total of public.w = %v, want 4", redriven)
+			t.Errorf("osmia_redriven_events_total of public.w = %v, want 4", redriven)
 		}
 		counted(t, "a REDRIVE after a TRUNCATE STREAM", cl.emitIn(t, "", sqlStep("TRUNCATE STREAM jobs"), sqlStep("REDRIVE CONSUMER w"))[1:], 0)
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(w)", typeColumn, nil, true)
@@ -305,8 +305,8 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 					g.settleOK(t, ackAction(m.GetReceipt()))
 				}
 			}
-			cl.checkQueryIn(t, "", "SELECT lag_count, inflight_count, dead_letter_count FROM system.consumer_stats",
-				columnsOf(t, systemviews.ConsumerStats, "lag_count", "inflight_count", "dead_letter_count"),
+			cl.checkQueryIn(t, "", "SELECT pending_count, inflight_count, dead_letter_count FROM system.consumer_stats",
+				columnsOf(t, systemviews.ConsumerStats, "pending_count", "inflight_count", "dead_letter_count"),
 				[]*osmiav1.Row{
 					values(uint64Value(0), uint64Value(0), uint64Value(0)),
 					values(uint64Value(0), uint64Value(0), uint64Value(0)),
@@ -429,7 +429,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 				t.Errorf("the REDRIVEs with LIMIT 300 moved %v events, want 300, 300, 300, 100, and 0", moved)
 			}
 			cl.checkQueryIn(t, "", count, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, true)
-			cl.checkQueryIn(t, "", "SELECT lag_count FROM system.consumer_stats", columnsOf(t, systemviews.ConsumerStats, "lag_count"), []*osmiav1.Row{values(uint64Value(events))}, true)
+			cl.checkQueryIn(t, "", "SELECT pending_count FROM system.consumer_stats", columnsOf(t, systemviews.ConsumerStats, "pending_count"), []*osmiav1.Row{values(uint64Value(events))}, true)
 		},
 	})
 }

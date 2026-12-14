@@ -17,6 +17,13 @@ import (
 // and the columns, the indexes, and the constraints of a table in the order
 // of the table. The namespace system holds the views, which are no tables,
 // so the views of the tables list none of them.
+//
+// system.columns, system.links, and system.constraints show the tables, the
+// Streams, and the Queues, by (schema_name, object_type, object_name): in
+// each namespace the Queues, then the Streams, then the tables, each in the
+// byte order of their names. The columns of a Stream or a Queue are the
+// columns of its events that its definition declares, without the system
+// columns, whose names begin with _. Its one kind of constraint is CHECK.
 
 // The constraint types of system.constraints.
 const (
@@ -25,9 +32,71 @@ const (
 	checkType      = "CHECK"
 )
 
-// tableObject is the object_type of a table in the views of the
-// definitions.
-const tableObject = "TABLE"
+// The object_type of the objects in the views of the definitions, in their
+// byte order.
+const (
+	queueObject  = "QUEUE"
+	streamObject = "STREAM"
+	tableObject  = "TABLE"
+)
+
+// definedObject is a table, a Stream, or a Queue, with what the views of
+// the columns, the links, and the constraints show of it. table is the
+// definition of a table, and nil for a Stream or a Queue, which have no
+// keys.
+type definedObject struct {
+	id      catalog.ObjectID
+	columns []catalog.Column
+	links   []catalog.Link
+	checks  []catalog.Check
+	table   *catalog.Table
+}
+
+// definedKinds are the kinds of the objects of the views of the columns,
+// the links, and the constraints, with their object_type, in the order of
+// their object_type.
+var definedKinds = []struct {
+	kind       catalog.ObjectKind
+	objectType string
+}{{catalog.KindQueue, queueObject}, {catalog.KindStream, streamObject}, {catalog.KindTable, tableObject}}
+
+// eachObject calls fn with the name of the namespace, the object_type, the
+// name, and the definition of each table, Stream, and Queue of the catalog
+// of c, by (schema_name, object_type, object_name). It reads the names of
+// each namespace once for each kind, so it holds no list of the objects.
+// The definition is shared, so fn does not change it.
+func eachObject(c *Context, fn func(schema, objectType, name string, o definedObject) error) error {
+	return eachNamespace(c, func(schema string, ns catalog.ObjectID) error {
+		for _, k := range definedKinds {
+			err := c.names().Names(ns, func(name string, target catalog.NameTarget) error {
+				if target.Kind != k.kind {
+					return nil
+				}
+				d, found, err := c.Catalog.Descriptor(target.ID)
+				if err != nil {
+					return err
+				}
+				if !found || d.Object().Kind != k.kind {
+					return fmt.Errorf("the name of the %s %d names no definition of a %s", k.kind, target.ID, k.kind)
+				}
+				var o definedObject
+				switch d := d.(type) {
+				case *catalog.Table:
+					o = definedObject{id: d.ID, columns: d.Columns, links: d.Links, checks: d.Checks, table: d}
+				case *catalog.Stream:
+					o = definedObject{id: d.ID, columns: d.Schema.Columns, links: d.Schema.Links, checks: d.Schema.Checks}
+				case *catalog.Queue:
+					o = definedObject{id: d.ID, columns: d.Schema.Columns, links: d.Schema.Links, checks: d.Schema.Checks}
+				}
+				return fn(schema, k.objectType, name, o)
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 // scopeName returns the scope of t as the views show it.
 func scopeName(t *catalog.Table) string {
@@ -217,14 +286,15 @@ func readTableTenants(c *Context, yield func(row systemviews.TableTenantsRow[typ
 	})
 }
 
-// readColumns reads system.columns: each column of each table, with its
-// type as a statement writes it, and its expressions as their SQL text.
+// readColumns reads system.columns: each column of each table, Stream, and
+// Queue, with its type as a statement writes it, and its expressions as
+// their SQL text.
 func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value]) error) error {
-	return eachTable(c, func(schema, name string, t *catalog.Table) error {
-		for i, col := range t.Columns {
+	return eachObject(c, func(schema, objectType, name string, o definedObject) error {
+		for i, col := range o.columns {
 			err := yield(systemviews.ColumnsRow[types.Value]{
 				SchemaName:      types.StringValue(schema),
-				ObjectType:      types.StringValue(tableObject),
+				ObjectType:      types.StringValue(objectType),
 				ObjectName:      types.StringValue(name),
 				ColumnName:      types.StringValue(col.Name),
 				OrdinalPosition: types.Uint64Value(uint64(i + 1)),
@@ -260,7 +330,7 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 		}
 		entries := make([]entry, 0, len(t.Indexes))
 		for _, ix := range t.Indexes {
-			col, err := columnName(t, ix.Column)
+			col, err := columnName(t.ID, t.Columns, ix.Column)
 			if err != nil {
 				return err
 			}
@@ -284,27 +354,23 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 	})
 }
 
-// readLinks reads system.links: each declared link of each table, ordered
-// by (schema_name, object_name, link_name).
+// readLinks reads system.links: each declared link of each table, Stream,
+// and Queue, ordered by (schema_name, object_type, object_name, link_name).
 func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) error) error {
-	return eachTable(c, func(schema, name string, t *catalog.Table) error {
-		if len(t.Links) == 0 {
+	return eachObject(c, func(schema, objectType, name string, o definedObject) error {
+		if len(o.links) == 0 {
 			return nil
 		}
-		links := slices.Clone(t.Links)
+		links := slices.Clone(o.links)
 		slices.SortFunc(links, func(a, b catalog.Link) int { return cmp.Compare(a.Name, b.Name) })
 		for _, l := range links {
-			cols := make([]types.Value, len(l.Columns))
-			for i, cid := range l.Columns {
-				col, err := columnName(t, cid)
-				if err != nil {
-					return err
-				}
-				cols[i] = types.StringValue(col)
+			cols, err := columnList(o, l.Columns)
+			if err != nil {
+				return err
 			}
-			err := yield(systemviews.LinksRow[types.Value]{
+			err = yield(systemviews.LinksRow[types.Value]{
 				SchemaName:   types.StringValue(schema),
-				ObjectType:   types.StringValue(tableObject),
+				ObjectType:   types.StringValue(objectType),
 				ObjectName:   types.StringValue(name),
 				LinkName:     types.StringValue(l.Name),
 				ColumnNames:  types.ArrayValue(cols),
@@ -321,15 +387,16 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 }
 
 // readConstraints reads system.constraints: the primary key, the unique
-// constraints, and the CHECK constraints of each table, in that order. A
-// key has the names of its columns in its order, and a CHECK constraint
-// the SQL text of its condition.
+// constraints, and the CHECK constraints of each table, in that order, and
+// the CHECK constraints of each Stream and each Queue. A key has the names
+// of its columns in its order, and a CHECK constraint the SQL text of its
+// condition.
 func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types.Value]) error) error {
-	return eachTable(c, func(schema, name string, t *catalog.Table) error {
+	return eachObject(c, func(schema, objectType, name string, o definedObject) error {
 		row := func(constraint, kind string, columns []types.Value, check, version types.Value) error {
 			return yield(systemviews.ConstraintsRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
-				ObjectType:         types.StringValue(tableObject),
+				ObjectType:         types.StringValue(objectType),
 				ObjectName:         types.StringValue(name),
 				ConstraintName:     types.StringValue(constraint),
 				ConstraintType:     types.StringValue(kind),
@@ -338,23 +405,25 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 				KeyEncodingVersion: version,
 			})
 		}
-		pk, err := columnList(t, t.PrimaryKey.Columns)
-		if err != nil {
-			return err
-		}
-		if err := row(t.PrimaryKey.Name, primaryKeyType, pk, types.Null(), types.Uint64Value(uint64(t.KeyVersion))); err != nil {
-			return err
-		}
-		for _, u := range t.Uniques {
-			cols, err := columnList(t, u.Columns)
+		if t := o.table; t != nil {
+			pk, err := columnList(o, t.PrimaryKey.Columns)
 			if err != nil {
 				return err
 			}
-			if err := row(u.Name, uniqueType, cols, types.Null(), types.Uint64Value(uint64(u.KeyVersion))); err != nil {
+			if err := row(t.PrimaryKey.Name, primaryKeyType, pk, types.Null(), types.Uint64Value(uint64(t.KeyVersion))); err != nil {
 				return err
 			}
+			for _, u := range t.Uniques {
+				cols, err := columnList(o, u.Columns)
+				if err != nil {
+					return err
+				}
+				if err := row(u.Name, uniqueType, cols, types.Null(), types.Uint64Value(uint64(u.KeyVersion))); err != nil {
+					return err
+				}
+			}
 		}
-		for _, ch := range t.Checks {
+		for _, ch := range o.checks {
 			if err := row(ch.Name, checkType, []types.Value{}, types.StringValue(ch.Condition.SQL), types.Null()); err != nil {
 				return err
 			}
@@ -363,11 +432,11 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 	})
 }
 
-// columnList returns the names of the columns ids of t, in their order.
-func columnList(t *catalog.Table, ids []catalog.ColumnID) ([]types.Value, error) {
+// columnList returns the names of the columns ids of o, in their order.
+func columnList(o definedObject, ids []catalog.ColumnID) ([]types.Value, error) {
 	names := make([]types.Value, len(ids))
 	for i, id := range ids {
-		name, err := columnName(t, id)
+		name, err := columnName(o.id, o.columns, id)
 		if err != nil {
 			return nil, err
 		}
@@ -376,11 +445,12 @@ func columnList(t *catalog.Table, ids []catalog.ColumnID) ([]types.Value, error)
 	return names, nil
 }
 
-// columnName returns the name of the column id of t.
-func columnName(t *catalog.Table, id catalog.ColumnID) (string, error) {
-	i, found := t.ColumnIndex(id)
-	if !found {
-		return "", fmt.Errorf("the table %d has no column %d, which a key or an index of the table names", t.ID, id)
+// columnName returns the name of the column id of columns, the columns of
+// the object owner.
+func columnName(owner catalog.ObjectID, columns []catalog.Column, id catalog.ColumnID) (string, error) {
+	i := slices.IndexFunc(columns, func(c catalog.Column) bool { return c.ID == id })
+	if i < 0 {
+		return "", fmt.Errorf("the object %d has no column %d, which a key, an index, or a link of the object names", owner, id)
 	}
-	return t.Columns[i].Name, nil
+	return columns[i].Name, nil
 }

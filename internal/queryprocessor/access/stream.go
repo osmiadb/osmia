@@ -659,14 +659,25 @@ func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.Object
 // tenantStats calls fn with what look reads of the events of the tenant kt
 // of the Stream id, when it has events.
 func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant, fn func(TenantStreamStats) error) error {
+	st, found, err := readTenantStreamStats(look, acct, id, kt)
+	if err != nil || !found {
+		return err
+	}
+	return fn(st)
+}
+
+// readTenantStreamStats reads with look what the shard holds of the events
+// of the tenant kt of the Stream id. found is false when the tenant has no
+// events.
+func readTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant) (st TenantStreamStats, found bool, err error) {
 	key, err := keyspace.StreamTenantStatsKey(uint64(id), kt)
 	if err != nil {
 		// A tenant ID that a key cannot hold has no events.
-		return nil
+		return TenantStreamStats{}, false, nil
 	}
 	var stats *keyspace.StreamTenantStats
 	err = look(key, append(bytes.Clone(key), 0), func(k, v []byte) error {
-		if err := acct.Pass(len(k) + len(v)); err != nil {
+		if err := pass(acct, len(k)+len(v)); err != nil {
 			return err
 		}
 		s, err := keyspace.DecodeStreamTenantStats(v)
@@ -677,13 +688,12 @@ func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 		return nil
 	})
 	if err != nil || stats == nil {
-		return err
+		return TenantStreamStats{}, false, err
 	}
 	tid, has := kt.ID()
 	count, size := stats.Events()
-	out := TenantStreamStats{
+	return TenantStreamStats{
 		HasTenant: has, Tenant: tid, TenantTypeID: kt.TypeID(), EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
 		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt,
-	}
-	return fn(out)
+	}, true, nil
 }

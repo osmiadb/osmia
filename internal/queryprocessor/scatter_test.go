@@ -636,10 +636,8 @@ func TestMultiViewEquivalence(t *testing.T) {
 // Each view of the namespace system opens the shards of its source in the
 // mode of the Query: a view of the catalog opens no Data Shard, a view of
 // totals the Global Shard and every Tenant Shard, a view of the tenants
-// every Tenant Shard and not the Global Shard in a CROSS TENANT query, and
-// system.inflight the Global Shard alone without a tenant, and the Global
-// Shard and every Tenant Shard in a CROSS TENANT query. A mode that the
-// view does not take fails with INVALID_REQUEST.
+// every Tenant Shard and not the Global Shard in a CROSS TENANT query. A
+// mode that the view does not take fails with INVALID_REQUEST.
 func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
@@ -647,6 +645,7 @@ func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 		step("CREATE TABLE users (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE STREAM events (type Nullable(STRING), payload Nullable(BYTES))"),
 		step("CREATE CONSUMER w ON events"),
+		step("CREATE QUEUE jobs (tn tk_string, n INT64) TENANT KEY (tn)"),
 	)
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	for _, tns := range byShard {
@@ -676,12 +675,13 @@ func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 		{"SELECT schema_name, table_name, scope, tenant_type, tenant_key_column FROM system.tables ORDER BY table_name", 0, every(0)},
 		{"SELECT t.table_name, (SELECT COUNT(*) FROM system.columns AS c WHERE c.object_name = t.table_name) FROM system.tables AS t ORDER BY t.table_name", 0, every(0)},
 		{"SELECT schema_name, consumer_name FROM system.consumers", 0, every(0)},
+		{"SELECT schema_name, queue_name, scope FROM system.queues", 0, every(0)},
 		{"SELECT table_name, row_count FROM system.table_stats ORDER BY table_name", 1, every(1)},
 		{"SELECT consumer_name, inflight_count FROM system.consumer_stats", 1, every(1)},
+		{"SELECT queue_name, inflight_count FROM system.queue_stats", 1, every(1)},
 		{"CROSS TENANT SELECT table_name, tenant_type, tenant, row_count FROM system.table_tenants ORDER BY tenant", 0, every(1)},
 		{"CROSS TENANT SELECT consumer_name, tenant_type, tenant FROM system.consumer_tenants ORDER BY tenant", 0, every(1)},
-		{"SELECT consumer_name, tenant FROM system.inflight", 1, every(0)},
-		{"CROSS TENANT SELECT consumer_name, tenant FROM system.inflight", 1, every(1)},
+		{"CROSS TENANT SELECT queue_name, tenant_type, tenant FROM system.queue_tenants ORDER BY tenant", 0, every(1)},
 	} {
 		if global, data := opened(tc.sql); global != tc.global || !slices.Equal(data, tc.data) {
 			t.Errorf("%q opened %d views on the Global Shard and %v on the Tenant Shards, want %d and %v", tc.sql, global, data, tc.global, tc.data)
@@ -716,8 +716,10 @@ func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 		{tenant.Key{}, "CROSS TENANT SELECT * FROM system.table_tenants WHERE schema_name IN (SELECT schema_name FROM system.schemas)"},
 		{tenant.Key{}, "SELECT * FROM system.table_tenants"},
 		{tenant.Key{}, "SELECT * FROM system.consumer_tenants"},
+		{tenant.Key{}, "SELECT * FROM system.queue_tenants"},
+		{tn, "SELECT * FROM system.queue_stats"},
+		{tenant.Key{}, "CROSS TENANT SELECT * FROM system.queues"},
 		{tenant.Key{}, "CROSS TENANT EXCLUDING FENCED SELECT * FROM system.table_tenants"},
-		{tenant.Key{}, "CROSS TENANT EXCLUDING FENCED SELECT * FROM system.inflight"},
 	} {
 		_, err := runQueryResult(t.Context(), e.query, tc.tn, tc.sql)
 		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.InvalidRequest {
@@ -730,6 +732,51 @@ func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 	}
 	if id, _ := tn.Get(); len(rows.Rows) != 1 || rows.Rows[0][1].AsString() != id {
 		t.Errorf("system.table_tenants of one tenant = %v, want the row of %s alone", rows.Rows, id)
+	}
+}
+
+// An EXPLAIN reads the catalog alone, as a Query of the views of the catalog
+// does: with the Global Shard and every Tenant Shard stopped, EXPLAIN of a
+// read of a view of the catalog, of a table, and of a Stream opens no view
+// of them, and answers.
+func TestAnExplainOpensNoDataShard(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE users (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE TABLE plans (id INT64, PRIMARY KEY (id))"),
+		step("CREATE STREAM events (n INT64)"),
+	)
+	e.router.global.stopped.Store(true)
+	for _, sh := range e.router.dataShards {
+		sh.stopped.Store(true)
+	}
+	t.Cleanup(func() {
+		e.router.global.stopped.Store(false)
+		for _, sh := range e.router.dataShards {
+			sh.stopped.Store(false)
+		}
+	})
+	if _, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT * FROM system.tables"); err != nil {
+		t.Fatalf("SELECT * FROM system.tables with the data shards stopped = %v, want rows", err)
+	}
+	for _, sql := range []string{
+		"EXPLAIN SELECT * FROM system.tables",
+		"EXPLAIN SELECT * FROM plans WHERE id = 1",
+		"EXPLAIN CROSS TENANT SELECT * FROM users",
+		"EXPLAIN SELECT * FROM events",
+	} {
+		e.resetCounters()
+		if _, err := runQueryResult(t.Context(), e.query, tenant.Key{}, sql); err != nil {
+			t.Errorf("%q with the data shards stopped = %v, want its rows", sql, err)
+		}
+		opened := e.router.global.viewsOpened.Load()
+		for _, sh := range e.router.dataShards {
+			opened += sh.viewsOpened.Load()
+		}
+		if opened != 0 {
+			t.Errorf("%q opened %d views of the data shards, want none", sql, opened)
+		}
 	}
 }
 

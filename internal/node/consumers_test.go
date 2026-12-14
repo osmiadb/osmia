@@ -315,7 +315,7 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 			t.Fatal(err)
 		}
 		w.Close()
-		if _, err := n.consumerMetrics(); err != nil {
+		if _, err := n.deliveryMetrics(); err != nil {
 			t.Fatal(err)
 		}
 		if got := n.metricsAgg.counted(id); got.Delivered != 1 {
@@ -331,7 +331,7 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 			logentry.TableDelete{Key: catalog.DescriptorKey(id)},
 			logentry.TablePut{Key: catalog.DescriptorKey(def.ID), Value: sdesc},
 		}, nil)
-		if _, err := n.consumerMetrics(); err != nil {
+		if _, err := n.deliveryMetrics(); err != nil {
 			t.Fatal(err)
 		}
 		n.metricsAgg.mu.Lock()

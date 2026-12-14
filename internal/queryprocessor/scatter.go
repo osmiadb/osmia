@@ -198,13 +198,16 @@ type shardNeeds struct {
 	// in a CROSS TENANT query.
 	globalShard bool
 	// catalogOnly is true when the plan reads views of the namespace system
-	// that read no shard, and nothing else: it opens no Data Shard.
+	// that read no shard, and nothing else, or is an EXPLAIN: it opens no
+	// Data Shard.
 	catalogOnly bool
 }
 
+// planNeeds returns the shards that the plan p reads. An EXPLAIN reads the
+// catalog alone: it shows the reads of its statement, and runs none of them.
 func planNeeds(p plan.Plan) shardNeeds {
 	if _, ok := p.(*plan.Explain); ok {
-		return shardNeeds{}
+		return shardNeeds{catalogOnly: true}
 	}
 	var needs shardNeeds
 	for _, s := range plan.Scans(p) {
@@ -1994,8 +1997,7 @@ func (mc *multiCursor) Close() error {
 // KEY tables), or of the events of the Streams on every shard for a nil t,
 // without recording conflict reads. The views of the namespace system that
 // read every shard read through it: the views of totals of a Query without
-// a tenant, and system.inflight in a CROSS TENANT query, which reads the
-// events without a tenant too.
+// a tenant.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
 	switch {
 	case t == nil:

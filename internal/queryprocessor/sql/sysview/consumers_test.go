@@ -1,7 +1,6 @@
 package sysview
 
 import (
-	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -9,7 +8,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -18,8 +16,8 @@ import (
 // events with no tenant and the tenant acme, and shard holds the counts of
 // w on a second shard. With no tenant, w has an event waiting behind the
 // ordering key of an event in delivery, and an event waiting for a
-// redelivery. For acme, it has an event in delivery, and an event in its
-// DLQ, whose bytes it holds.
+// redelivery. For acme, it has an event in delivery, a deferred event whose
+// bytes it holds, and an event in its DLQ.
 func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	t.Helper()
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
@@ -57,36 +55,23 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 		s.Put(key, keyspace.EncodeConsumerTenantStats(st))
 	}
 	stats(none, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: now.Add(-3 * time.Second).UnixMicro()}})
-	stats(acme, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro()})
-	delivered := now.Add(-2 * time.Second).UnixMicro()
-	for i, f := range []keyspace.ConsumerInflight{
-		{Event: keyspace.ConsumerEvent{Seq: 1, HasOrderingKey: true, OrderingKey: "k"}, State: keyspace.StateDelivering, DeliveredAt: delivered, DueAt: delivered + 10_000_000, DeliverCount: 1},
-		{Event: keyspace.ConsumerEvent{Seq: 3}, DeliveredAt: delivered, DueAt: delivered + 60_000_000, State: keyspace.StateRetryWaiting, DeliverCount: 2},
-	} {
-		key, err := keyspace.ConsumerInflightKey(11, none, [16]byte{15: byte(i + 1)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.Put(key, keyspace.EncodeConsumerInflight(f))
-	}
-	key, err = keyspace.ConsumerInflightKey(11, acme, [16]byte{15: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Put(key, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{State: keyspace.StateDelivering, Event: keyspace.ConsumerEvent{Seq: 4}, DeliveredAt: delivered, DueAt: delivered + 10_000_000, DeliverCount: 1}))
+	stats(acme, keyspace.ConsumerTenantStats{
+		InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, OutOfStream: keyspace.ConsumerBandCounts{DeferredCount: 1},
+		DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro(),
+	})
 	s.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
-	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 1, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2}))
+	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2}))
 }
 
-// system.consumers has the settings of each Consumer. system.consumer_stats
-// sums the counts of the shards that SystemLookup reads, and the counts of
-// the tenants, with the number of the workers that the server gives.
-// system.consumer_tenants has a row for each tenant with events that the
-// Consumer has not finished in a CROSS TENANT query, with no row for the
-// events with no tenant, and system.inflight a row for each event in
-// process. A Query with a tenant sees the rows of its tenant alone in the
-// views per tenant, and a Query without one the events with no tenant
-// alone in system.inflight.
+// system.consumers has the settings of each Consumer, with NULL for the one
+// of max_inflight_per_tenant and max_inflight that it does not have.
+// system.consumer_stats sums the counts of the shards that SystemLookup
+// reads, and the counts of the tenants, with the number of the workers that
+// the server gives, and its inflight_count is the sum of the events in each
+// state. system.consumer_tenants has a row for each tenant with events that
+// the Consumer has not finished in a CROSS TENANT query, with no row for
+// the events with no tenant. A Query with a tenant sees the row of its
+// tenant alone.
 func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 	s, shard := newState(), newState()
 	now := time.Unix(1000, 0)
@@ -108,16 +93,16 @@ func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 		c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 9 }
 		return c
 	}
-	want := "'public' | 'w' | 'public' | 'jobs' | '#' | 4 | INTERVAL 10000000 µs | 3 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576"
+	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576"
 	if got := read(t, systemviews.Consumers, ctx("")); !slices.Equal(got, []string{want}) {
 		t.Errorf("system.consumers = %q, want %q", got, want)
 	}
-	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 3 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 2"
+	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 2"
 	if got := read(t, systemviews.ConsumerStats, ctx("")); !slices.Equal(got, []string{stats}) {
 		t.Errorf("system.consumer_stats = %q, want %q", got, stats)
 	}
 	tenants := []string{
-		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 1 | NULL | 0 | 1 | 7",
+		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7",
 	}
 	if got := read(t, systemviews.ConsumerTenants, ctx("*")); !slices.Equal(got, tenants) {
 		t.Errorf("system.consumer_tenants = %q, want %q", got, tenants)
@@ -125,26 +110,7 @@ func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 	if got := read(t, systemviews.ConsumerTenants, ctx("acme")); !slices.Equal(got, tenants) {
 		t.Errorf("system.consumer_tenants of acme = %q, want %q", got, tenants)
 	}
-	at := now.Add(-2 * time.Second).UnixMicro()
-	inflight := []string{
-		fmt.Sprintf("'public' | 'w' | UUID '00000000-0000-0000-0000-000000000001' | 1 | NULL | 'k' | 1 | TIMESTAMP %d µs | TIMESTAMP %d µs | 'INFLIGHT'", at, at+10_000_000),
-		fmt.Sprintf("'public' | 'w' | UUID '00000000-0000-0000-0000-000000000002' | 3 | NULL | NULL | 2 | TIMESTAMP %d µs | TIMESTAMP %d µs | 'RETRY_WAITING'", at, at+60_000_000),
-	}
-	acme := fmt.Sprintf("'public' | 'w' | UUID '00000000-0000-0000-0000-000000000003' | 4 | 'acme' | NULL | 1 | TIMESTAMP %d µs | TIMESTAMP %d µs | 'INFLIGHT'", at, at+10_000_000)
-	for tn, want := range map[string][]string{"": inflight, "acme": {acme}, "*": append(slices.Clone(inflight), acme)} {
-		if got := read(t, systemviews.Inflight, ctx(tn)); !slices.Equal(got, want) {
-			t.Errorf("system.inflight with the tenant %q = %q, want %q", tn, got, want)
-		}
-	}
-	if got := read(t, systemviews.Inflight, ctx("other")); len(got) != 0 {
-		t.Errorf("system.inflight of another tenant = %q, want no row", got)
-	}
-	otherType := ctx("acme")
-	var err error
-	if otherType.Tenant, err = tenant.Parse(typestest.TenantTypeID+1, "acme", "the tenant ID"); err != nil {
-		t.Fatal(err)
-	}
-	if got := read(t, systemviews.Inflight, otherType); len(got) != 0 {
-		t.Errorf("system.inflight of the tenant acme of another tenant type = %q, want no row", got)
+	if got := read(t, systemviews.ConsumerTenants, ctx("other")); len(got) != 0 {
+		t.Errorf("system.consumer_tenants of another tenant = %q, want no row", got)
 	}
 }

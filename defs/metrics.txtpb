@@ -209,51 +209,39 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_stream_events"
+  name: "osmia_buffer_events"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "stream_name"
-  description: "The number of events that the stream keeps"
+  labels: "object_name"
+  description: "The number of the events that the Stream or the Queue keeps, visible and scheduled. `object_type` is `STREAM` or `QUEUE`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_stream_size_bytes"
+  name: "osmia_buffer_size_bytes"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "stream_name"
-  description: "The size that the stream keeps"
+  labels: "object_name"
+  description: "The size of the events that the Stream or the Queue keeps"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_stream_max_size_bytes"
+  name: "osmia_buffer_max_size_bytes"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "stream_name"
-  description: "The value of the `max_size` setting"
+  labels: "object_name"
+  description: "The value of the `max_size` setting of the Stream or the Queue"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_stream_unmatched_events"
-  type: METRIC_TYPE_GAUGE
-  labels: "schema_name"
-  labels: "stream_name"
-  description: "The number of events that match no Consumer"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_stream_oldest_unmatched_age_seconds"
-  type: METRIC_TYPE_GAUGE
-  labels: "schema_name"
-  labels: "stream_name"
-  description: "The age of the oldest of those events"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_stream_emitted_events_total"
+  name: "osmia_emitted_events_total"
   type: METRIC_TYPE_COUNTER
+  labels: "object_type"
   labels: "schema_name"
-  labels: "stream_name"
-  description: "The number of `EMIT` events that commits made final. Signals are also counted"
+  labels: "object_name"
+  description: "The number of the events that commits added to the Stream or the Queue"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -273,61 +261,78 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_workers"
+  name: "osmia_delivery_workers"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of connected `Consume` streams"
+  labels: "object_name"
+  description: "The number of the `Consume` streams connected to the Consumer or the Queue. `object_type` is `CONSUMER` or `QUEUE`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_lag_events"
+  name: "osmia_delivery_pending_events"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of unprocessed events"
+  labels: "object_name"
+  description: "The number of the events that wait for a delivery"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_inflight_events"
+  name: "osmia_delivery_inflight_events"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
+  labels: "object_name"
   labels: "shard_id"
-  description: "The number of events in processing"
+  labels: "state"
+  description: "The number of the events in process on the shard. `state` is `INFLIGHT` (in delivery), `RETRY_WAITING` (waiting for a redelivery), or `DEFERRED` (deferred), and the series of one shard sum to the events in process"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_oldest_pending_age_seconds"
+  name: "osmia_delivery_oldest_pending_age_seconds"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "How long the oldest unprocessed event has waited"
+  labels: "object_name"
+  description: "How long the oldest event that waits for a delivery has waited"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_blocked_ordering_keys"
+  name: "osmia_delivery_blocked_ordering_keys"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of ordering keys that are stopped while they wait for a settlement"
+  labels: "object_name"
+  description: "The number of the ordering keys that are stopped while they wait for a settlement"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_delivered_events_total"
-  type: METRIC_TYPE_COUNTER
+  name: "osmia_delivery_paused"
+  type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of deliveries. Redeliveries are included"
+  labels: "object_name"
+  description: "1 if the Consumer or the Queue is paused, otherwise 0"
+  nodes: METRIC_NODES_META_LEADER
+}
+metrics {
+  name: "osmia_delivered_events_total"
+  type: METRIC_TYPE_COUNTER
+  labels: "object_type"
+  labels: "schema_name"
+  labels: "object_name"
+  description: "The number of the deliveries. Redeliveries, also after a `DEFER`, are included"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_settled_events_total"
+  name: "osmia_settled_events_total"
   type: METRIC_TYPE_COUNTER
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
+  labels: "object_name"
   labels: "action"
-  description: "The number of settlements. `action` is `ACK`, `NAK`, or `TERM`"
+  description: "The number of the settlements. `action` is `ACK`, `NAK`, `DEFER`, or `TERM`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -337,11 +342,12 @@ metrics {
   nodes: METRIC_NODES_ALL
 }
 metrics {
-  name: "osmia_consumer_expired_deliveries_total"
+  name: "osmia_expired_deliveries_total"
   type: METRIC_TYPE_COUNTER
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of deliveries that passed `ack_wait`"
+  labels: "object_name"
+  description: "The number of the deliveries that passed `ack_wait`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -353,52 +359,49 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_dead_letter_events"
-  type: METRIC_TYPE_GAUGE
+  name: "osmia_dead_lettered_events_total"
+  type: METRIC_TYPE_COUNTER
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of events in the DLQ"
+  labels: "object_name"
+  labels: "dead_letter_reason"
+  description: "The number of the events that were moved to the DLQ. `dead_letter_reason` is `MAX_DELIVER`, `MAX_DEFER`, or `TERM`"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_dead_letter_size_bytes"
+  name: "osmia_dead_letter_events"
   type: METRIC_TYPE_GAUGE
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
+  labels: "object_name"
+  description: "The number of the events in the DLQ"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_dead_letter_size_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "object_type"
+  labels: "schema_name"
+  labels: "object_name"
   description: "The size of the DLQ"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_dead_lettered_events_total"
+  name: "osmia_dead_letter_dropped_events_total"
   type: METRIC_TYPE_COUNTER
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  labels: "dead_letter_reason"
-  description: "The number of events that were moved to the DLQ"
+  labels: "object_name"
+  description: "The number of the events that were deleted from the DLQ automatically"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
-  name: "osmia_consumer_dead_letter_dropped_events_total"
+  name: "osmia_redriven_events_total"
   type: METRIC_TYPE_COUNTER
+  labels: "object_type"
   labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of events that were deleted from the DLQ automatically"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_consumer_redriven_events_total"
-  type: METRIC_TYPE_COUNTER
-  labels: "schema_name"
-  labels: "consumer_name"
-  description: "The number of redriven events"
-  nodes: METRIC_NODES_LEADER
-}
-metrics {
-  name: "osmia_consumer_paused"
-  type: METRIC_TYPE_GAUGE
-  labels: "schema_name"
-  labels: "consumer_name"
-  description: "1 if the Consumer is paused, otherwise 0"
+  labels: "object_name"
+  description: "The number of the redriven events"
   nodes: METRIC_NODES_LEADER
 }
 metrics {
@@ -595,3 +598,23 @@ metrics {
 }
 retired: "osmia_deleted_ranges_waiting"
 retired: "osmia_settle_failures_total"
+retired: "osmia_stream_events"
+retired: "osmia_stream_size_bytes"
+retired: "osmia_stream_max_size_bytes"
+retired: "osmia_stream_unmatched_events"
+retired: "osmia_stream_oldest_unmatched_age_seconds"
+retired: "osmia_stream_emitted_events_total"
+retired: "osmia_consumer_workers"
+retired: "osmia_consumer_lag_events"
+retired: "osmia_consumer_inflight_events"
+retired: "osmia_consumer_oldest_pending_age_seconds"
+retired: "osmia_consumer_blocked_ordering_keys"
+retired: "osmia_consumer_delivered_events_total"
+retired: "osmia_consumer_settled_events_total"
+retired: "osmia_consumer_expired_deliveries_total"
+retired: "osmia_consumer_dead_letter_events"
+retired: "osmia_consumer_dead_letter_size_bytes"
+retired: "osmia_consumer_dead_lettered_events_total"
+retired: "osmia_consumer_dead_letter_dropped_events_total"
+retired: "osmia_consumer_redriven_events_total"
+retired: "osmia_consumer_paused"

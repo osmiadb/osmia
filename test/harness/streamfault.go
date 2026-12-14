@@ -289,7 +289,7 @@ type compactConsume struct {
 
 // compactWaitingSQL counts the Consumers c_work that have an event that waits
 // for a delivery or is in process.
-const compactWaitingSQL = "SELECT count(*) FROM system.consumer_stats WHERE consumer_name = '" + cwWorkName + "' AND (lag_count > 0 OR inflight_count > 0)"
+const compactWaitingSQL = "SELECT count(*) FROM system.consumer_stats WHERE consumer_name = '" + cwWorkName + "' AND (pending_count > 0 OR inflight_count > 0)"
 
 // errNoAnswer is the error of a request of the drive of a compaction to which
 // the server gave no answer, or an error that a server that stops gives.

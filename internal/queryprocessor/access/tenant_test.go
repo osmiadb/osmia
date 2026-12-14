@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"sort"
@@ -9,8 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -199,11 +204,56 @@ func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)        { return m.get(
 func (m *memTxn) Require(_ txn.Precondition)                     {}
 func (m *memTxn) Truncated(*catalog.Table, tenant.Key)           {}
 func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
+
+// TakeRowID gives the next row ID of the table tableID in the tenant part
+// ten, and keeps the counter at its key, as the commit of a transaction
+// does.
+func (m *memTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error) {
+	key, err := keyspace.RowIdCounterKey(uint64(tableID), ten)
+	if err != nil {
+		return 0, err
+	}
+	var cur uint64
+	if v, ok := m.keys[string(key)]; ok {
+		if cur, err = DecodeRowIDCounter(v); err != nil {
+			return 0, err
+		}
+	}
+	if cur == math.MaxUint64 {
+		return 0, dberr.New(reasons.ValueOutOfRange, "the row ID counter gave its highest number")
+	}
+	cur++
+	v, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: cur})
+	if err != nil {
+		return 0, err
+	}
+	m.keys[string(key)] = v
+	return cur, nil
+}
+
+// put writes the row row of tbl, with its row ID and its row ID map entry
+// when tbl has row IDs.
 func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 	t.Helper()
 	key, value, err := tbl.EncodeRow(row)
 	if err != nil {
 		t.Fatalf("EncodeRow(%#v): %v", row, err)
+	}
+	if catalog.HasRowIDs(tbl.Def) {
+		_, kt, pk, err := keyspace.DecodeTableRowPrefix(key, tbl.Def.TenantTypeID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowID, err := m.TakeRowID(tbl.Def.ID, kt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mapKey, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), kt, rowID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Put(mapKey, pk)
+		value = prependRowID(value, rowID)
 	}
 	m.Put(key, value)
 }
@@ -305,8 +355,9 @@ func TestARowOfATenantBuildsAgainInItsTenant(t *testing.T) {
 	}
 	renamed := tbl.Def.Clone()
 	renamed.Columns[2].Name = "renamed"
-	got := buildRows(t, tbl, renamed, nil, txn.RowChange{Key: row.key, Value: row.value})
-	if v, ok := got.puts[string(row.key)]; !ok || !bytes.Equal(v, row.value) {
-		t.Errorf("the put builds %x at %x, want %x", v, row.key, row.value)
+	value := stored(&row, 1)
+	got := buildRows(t, tbl, renamed, nil, txn.RowChange{Key: row.key, Value: value})
+	if v, ok := got.puts[string(row.key)]; !ok || !bytes.Equal(v, value) {
+		t.Errorf("the put builds %x at %x, want %x", v, row.key, value)
 	}
 }

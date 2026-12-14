@@ -11,11 +11,14 @@ import (
 
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -152,9 +155,10 @@ func TestTheEntryOfADropDeletesTheRangesOfTheTable(t *testing.T) {
 }
 
 // The entry of TRUNCATE TABLE deletes the ranges of the rows, the index
-// entries, and the unique entries of the table, and keeps the counters of
-// its AUTO_INCREMENT columns and its definition. A row that the same batch
-// writes after the TRUNCATE stays.
+// entries, the unique entries, and the row ID map of the table, and keeps
+// the counters of its AUTO_INCREMENT columns and of its row IDs, and its
+// definition. A row that the same batch writes after the TRUNCATE stays, and
+// takes the row ID after those of the rows before the TRUNCATE.
 func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
@@ -164,7 +168,23 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	batch(t, l, step("TRUNCATE TABLE t"), step("INSERT INTO t (id, name, ok) VALUES (3, 'c', NULL)"))
 
 	spans := catalog.TableSpans(tbl.ID)
-	key, value, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(3), str("c"), types.Null()))
+	key, value, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRowWithID(row(i64(3), str("c"), types.Null()), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, pk, err := keyspace.DecodeTableRowPrefix(key, tbl.TenantTypeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapKey, err := keyspace.RowIdMapKey(uint64(tbl.ID), keyspace.NoTenant(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counterKey, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +192,7 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	for _, s := range spans[:4] {
 		want = append(want, logentry.TableDeleteRange{Lower: s.Start, Upper: s.End})
 	}
-	want = append(want, logentry.TablePut{Key: key, Value: value})
+	want = append(want, logentry.TablePut{Key: key, Value: value}, logentry.TablePut{Key: mapKey, Value: pk}, logentry.TablePut{Key: counterKey, Value: counter})
 	if got := lastEntry(t, e).Mutations; !reflect.DeepEqual(got, want) {
 		t.Errorf("the entry of TRUNCATE TABLE and INSERT has the mutations %v, want %v", got, want)
 	}

@@ -79,6 +79,17 @@ func (s *sink) ClearBitmapBit(key []byte, offset uint16) error {
 	return nil
 }
 
+// pkOf returns the bytes of the primary key of the row r of tbl, as the row
+// ID map holds them.
+func pkOf(t *testing.T, tbl Table, r *Row) []byte {
+	t.Helper()
+	_, _, pk, err := keyspace.DecodeTableRowPrefix(r.key, tbl.Def.TenantTypeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pk
+}
+
 // buildRows builds the changes of rows of tbl again with the definition
 // def through a Builder whose DEFAULT is 8 for each column, on the state
 // before, and returns what it wrote. It fails the test when the build
@@ -144,7 +155,7 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 	before := map[string][]byte{}
 	for _, id := range []int64{1, 3} {
 		r := encoded(t, tbl, row(id, "before"))
-		before[string(r.key)] = r.value
+		before[string(r.key)] = stored(r, uint64(id))
 	}
 	updated := encoded(t, tbl, row(1, "updated"))
 	inserted := encoded(t, tbl, row(2, "inserted"))
@@ -152,21 +163,29 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 	gone := encoded(t, tbl, row(4, "gone"))
 	def := withAdded(tbl, nullInt64, types.Int64Value(7))
 	got := buildRows(t, tbl, def, before,
-		txn.RowChange{Key: updated.key, Value: updated.value, Origin: updated.key},
-		txn.RowChange{Key: inserted.key, Value: inserted.value},
+		txn.RowChange{Key: updated.key, Value: stored(updated, 1), Origin: updated.key},
+		txn.RowChange{Key: inserted.key, Value: stored(inserted, 2)},
 		txn.RowChange{Key: removed.key, Deleted: true, Origin: removed.key},
 		txn.RowChange{Key: gone.key, Deleted: true},
 	)
 	next := Table{TableRef: catalog.TableRef{Def: def, Name: tbl.Name}}
+	mapKey := func(rowID uint64) string {
+		k, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), keyspace.NoTenant(), rowID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(k)
+	}
 	want := map[string][]byte{
-		string(updated.key):  encoded(t, next, append(row(1, "updated")[:4], types.Int64Value(7))).value,
-		string(inserted.key): encoded(t, next, append(row(2, "inserted")[:4], types.Int64Value(8))).value,
+		string(updated.key):  stored(encoded(t, next, append(row(1, "updated")[:4], types.Int64Value(7))), 1),
+		string(inserted.key): stored(encoded(t, next, append(row(2, "inserted")[:4], types.Int64Value(8))), 2),
+		mapKey(2):            pkOf(t, tbl, inserted),
 	}
 	if !maps.EqualFunc(got.puts, want, bytes.Equal) {
 		t.Errorf("the puts are %x, want %x", got.puts, want)
 	}
-	if !got.deleted[string(removed.key)] || !got.deleted[string(gone.key)] || len(got.deleted) != 2 {
-		t.Errorf("the deletes are %v, want the keys of the rows 3 and 4", got.deleted)
+	if !got.deleted[string(removed.key)] || !got.deleted[string(gone.key)] || !got.deleted[mapKey(3)] || len(got.deleted) != 3 {
+		t.Errorf("the deletes are %v, want the keys of the rows 3 and 4, and the row ID map entry of the row 3", got.deleted)
 	}
 	if !bytes.Equal(got.origins[string(updated.key)], updated.key) || got.origins[string(inserted.key)] != nil || !bytes.Equal(got.origins[string(removed.key)], removed.key) {
 		t.Errorf("the origins are %x, want the key of the update and of the delete, and none for the insert", got.origins)
@@ -174,9 +193,9 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 
 	strict := withAdded(tbl, int64Type, types.Int64Value(7))
 	strict.Columns[4].Default = nil
-	_, err := buildRowsErr(tbl, strict, before, txn.RowChange{Key: inserted.key, Value: inserted.value})
+	_, err := buildRowsErr(tbl, strict, before, txn.RowChange{Key: inserted.key, Value: stored(inserted, 2)})
 	wantReason(t, "an INSERT with no value of an added column that does not allow NULL", err, reasons.NotNullViolation)
-	if _, err := buildRowsErr(tbl, strict, before, txn.RowChange{Key: updated.key, Value: updated.value, Origin: updated.key}); err != nil {
+	if _, err := buildRowsErr(tbl, strict, before, txn.RowChange{Key: updated.key, Value: stored(updated, 1), Origin: updated.key}); err != nil {
 		t.Errorf("an UPDATE takes the value of the rows before the column: %v", err)
 	}
 }
@@ -253,10 +272,10 @@ func TestBuilderProjectsAStructByTheIDsOfItsFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	evolved.Columns[1].Type, evolved.Columns[1].MaxFieldID = next, last
-	got := buildRows(t, tbl, evolved, map[string][]byte{string(row.key): row.value}, txn.RowChange{Key: row.key, Value: row.value, Origin: row.key})
-	want := encoded(t, Table{TableRef: catalog.TableRef{Def: evolved, Name: tbl.Name}}, []types.Value{types.Int64Value(1), place(types.StringValue("Kyoto"), types.Null())})
-	if v := got.puts[string(row.key)]; !bytes.Equal(v, want.value) {
-		t.Errorf("the row builds %x, want %x: the city by its ID, and no value of the dropped zip in the new zip", v, want.value)
+	got := buildRows(t, tbl, evolved, map[string][]byte{string(row.key): stored(row, 1)}, txn.RowChange{Key: row.key, Value: stored(row, 1), Origin: row.key})
+	want := stored(encoded(t, Table{TableRef: catalog.TableRef{Def: evolved, Name: tbl.Name}}, []types.Value{types.Int64Value(1), place(types.StringValue("Kyoto"), types.Null())}), 1)
+	if v := got.puts[string(row.key)]; !bytes.Equal(v, want) {
+		t.Errorf("the row builds %x, want %x: the city by its ID, and no value of the dropped zip in the new zip", v, want)
 	}
 }
 
@@ -563,7 +582,8 @@ func writtenIn(req commitrequest.Request, span keyspace.Span) bool {
 
 // A commit whose definition dropped an index, a unique constraint, or every
 // bitmap index writes no entry of what it dropped: the DDL deleted those
-// keys. A table with no bitmap index left stores its rows without a row ID,
+// keys. A table that is not SHARED keeps its row IDs without an index. A
+// SHARED table with no bitmap index left stores its rows without a row ID,
 // writes no row ID map, and keeps no mark of the counter of the row IDs.
 // The writes of what the definition keeps give the state that the writes of
 // the statements give.
@@ -585,20 +605,27 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 	noUnique.Uniques = nil
 	noIndex := tbl.Def.Clone()
 	noIndex.Indexes = nil
+	shared := tbl
+	shared.Def = tbl.Def.Clone()
+	shared.Def.Shared = true
+	sharedNoIndex := noIndex.Clone()
+	sharedNoIndex.Shared = true
 	for _, c := range []struct {
 		name string
+		tbl  Table
 		def  *catalog.Table
 		// gone are the spans that the commit does not write, and kept the
 		// spans that it writes.
 		gone, kept []keyspace.Span
 	}{
-		{"DROP INDEX (status)", noStatus, []keyspace.Span{status}, []keyspace.Span{score, keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)}},
-		{"DROP CONSTRAINT code_key", noUnique, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id)}, []keyspace.Span{status, score}},
-		{"the last bitmap index", noIndex, []keyspace.Span{status, score, keyspace.RowIdMapGroupSpan(id)}, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id)}},
+		{"DROP INDEX (status)", tbl, noStatus, []keyspace.Span{status}, []keyspace.Span{score, keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)}},
+		{"DROP CONSTRAINT code_key", tbl, noUnique, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id)}, []keyspace.Span{status, score}},
+		{"the last bitmap index", tbl, noIndex, []keyspace.Span{status, score}, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)}},
+		{"the last bitmap index of a SHARED table", shared, sharedNoIndex, []keyspace.Span{status, score, keyspace.RowIdMapGroupSpan(id)}, []keyspace.Span{keyspace.UniqueEntryGroupSpan(id)}},
 	} {
-		w := newWrites(t, tbl, r, 1, 2, 3, 4)
+		w := newWrites(t, c.tbl, r, 1, 2, 3, 4)
 		w.random(t, r, 8, true)
-		w.apply(t, Change{New: encoded(t, tbl, itemRow(r, 50))})
+		w.apply(t, Change{New: encoded(t, c.tbl, itemRow(r, 50))})
 		w.apply(t, Change{Old: w.current(t, slices.Min(slices.Collect(maps.Keys(w.ids))))})
 		req, again, err := w.commit(t, c.def)
 		if err != nil {
@@ -623,7 +650,7 @@ func TestBuildAgainWritesNoEntryOfWhatTheDefinitionDropped(t *testing.T) {
 			}
 			return out
 		}
-		if c.def == noIndex {
+		if c.def == sharedNoIndex {
 			for _, m := range again.Mutations {
 				if p, ok := m.(logentry.TablePut); ok && keyspace.TableRowGroupSpan(id).Contains(p.Key) && len(p.Value) > 0 && p.Value[0] == 0 {
 					t.Errorf("%s: the row %x has a row ID", c.name, p.Key)
@@ -748,7 +775,8 @@ func TestTruncationFailsOnALinkThatTheTruncationDidNotCheck(t *testing.T) {
 }
 
 // Counter keeps the counter of an AUTO_INCREMENT column that the definition
-// has, and the counter of the row IDs of a table with a bitmap index.
+// has, and the counter of the row IDs of a table with row IDs: a table that
+// is not SHARED, or a SHARED table with a bitmap index.
 func TestBuilderKeepsTheCountersThatTheDefinitionUses(t *testing.T) {
 	def := indexed(t, 9)
 	auto, err := keyspace.AutoIncrementKey(9, 4, keyspace.NoTenant())
@@ -763,6 +791,8 @@ func TestBuilderKeepsTheCountersThatTheDefinitionUses(t *testing.T) {
 	noAuto.Columns = noAuto.Columns[:3]
 	noIndex := def.Clone()
 	noIndex.Indexes = nil
+	sharedNoIndex := noIndex.Clone()
+	sharedNoIndex.Shared = true
 	for _, c := range []struct {
 		name string
 		def  *catalog.Table
@@ -772,7 +802,8 @@ func TestBuilderKeepsTheCountersThatTheDefinitionUses(t *testing.T) {
 		{"an AUTO_INCREMENT column", def, auto, true},
 		{"a dropped AUTO_INCREMENT column", noAuto, auto, false},
 		{"a table with a bitmap index", def, rowIDs, true},
-		{"a table with no bitmap index", noIndex, rowIDs, false},
+		{"a table with no bitmap index", noIndex, rowIDs, true},
+		{"a SHARED table with no bitmap index", sharedNoIndex, rowIDs, false},
 		{"another key", noIndex, catalog.IDCounterKey(), true},
 	} {
 		got, err := Builder{}.Counter(c.def, c.key)

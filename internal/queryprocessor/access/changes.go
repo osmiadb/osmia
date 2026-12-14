@@ -12,9 +12,9 @@ import (
 )
 
 // A change of a row gives all the writes of the row: the delete of its old
-// key and the put of the row, the entries of the unique constraints, and,
-// in a table with single-column bitmap indexes, the bits of the forward
-// chunks, the reverse entries, and the row ID map. changeWriter is the one
+// key and the put of the row, the entries of the unique constraints, the
+// row ID map in a table with row IDs, and, in a table with single-column
+// bitmap indexes, the bits of the forward chunks and the reverse entries. changeWriter is the one
 // place that turns changes into those writes. A statement writes its
 // changes through it, after the checks that read, and the commit of a
 // transaction whose catalog changed after its snapshot builds the writes of
@@ -61,6 +61,8 @@ func (r *rows) From() []byte { return r.from }
 // changeWriter turns the changes of rows of the table t into writes to w.
 type changeWriter struct {
 	w rowWriter
+	// ids reports whether the rows of t have row IDs.
+	ids bool
 	// bm edits the bitmaps, and specs are the bitmap indexes of t. bm is
 	// nil when t has no bitmap index.
 	bm    bitmapWriter
@@ -78,7 +80,7 @@ type changeWriter struct {
 // newChangeWriter returns the changeWriter of the changes of t to w, with
 // the account acct, or nil. w edits the bitmaps when t has bitmap indexes.
 func newChangeWriter(w rowWriter, acct *account.Statement, t *Table, sets []entrySet) (*changeWriter, error) {
-	cw := &changeWriter{w: w, t: t, sets: sets, acct: acct, keepOnUpdate: testport.Enabled && testport.Defect(defectEntryKeptOnUpdate)}
+	cw := &changeWriter{w: w, ids: catalog.HasRowIDs(t.Def), t: t, sets: sets, acct: acct, keepOnUpdate: testport.Enabled && testport.Defect(defectEntryKeptOnUpdate)}
 	if !catalog.HasBitmapIndexes(t.Def) {
 		return cw, nil
 	}
@@ -112,10 +114,10 @@ func (cw *changeWriter) rowsOf(c Change) *rows {
 	return r
 }
 
-// preparedChange is what the writes of the bitmaps of one change need: the
-// tenant part of the keys of the old and of the new row, the primary key of
-// the new row, the encoded values of the indexed columns of both rows, and
-// whether the rows have one tenant and one row ID.
+// preparedChange is what the writes of the row IDs and the bitmaps of one
+// change need: the tenant part of the keys of the old and of the new row,
+// the primary key of the new row, the encoded values of the indexed columns
+// of both rows, and whether the rows have one tenant and one row ID.
 type preparedChange struct {
 	oldKt   keyspace.Tenant
 	newKt   keyspace.Tenant
@@ -126,17 +128,17 @@ type preparedChange struct {
 }
 
 // prepare returns the prepared change of each change, which a table without
-// bitmap indexes does not need.
+// row IDs does not need.
 func (cw *changeWriter) prepare(changes []Change) ([]preparedChange, error) {
 	prep := make([]preparedChange, len(changes))
-	if cw.bm == nil {
+	if !cw.ids {
 		return prep, nil
 	}
 	for i, ch := range changes {
 		var pc preparedChange
 		if ch.Old != nil {
 			if ch.Old.rowID == 0 {
-				return nil, fmt.Errorf("change a row of bitmap-indexed table %d: old row has no row ID", cw.t.Def.ID)
+				return nil, fmt.Errorf("change a row of the table %d, which has row IDs: the old row has no row ID", cw.t.Def.ID)
 			}
 			kt, _, err := rowKeyTenantAndPK(cw.t.Def, ch.Old)
 			if err != nil {
@@ -177,8 +179,8 @@ func (cw *changeWriter) encode(r *Row) ([]bitmapEncodedValue, error) {
 
 // remove writes what the change c takes from its old row: the delete of the
 // key that c removes, the entries of the unique constraints that the new
-// row does not have, and in a bitmap-indexed table the bits, the reverse
-// entries, and the row ID map of the old row that c changes.
+// row does not have, and in a table with row IDs the row ID map, the bits,
+// and the reverse entries of the old row that c changes.
 func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 	if removed, _, _ := writes(c); removed != nil {
 		cw.w.DeleteRow(removed.key, &rows{t: cw.t, from: removed.key})
@@ -189,7 +191,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 	if err := cw.removeEntries(c); err != nil {
 		return err
 	}
-	if cw.bm == nil || c.Old == nil {
+	if !cw.ids || c.Old == nil {
 		return nil
 	}
 	tableID := uint64(cw.t.Def.ID)
@@ -239,33 +241,32 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 }
 
 // add writes what the change c gives its new row, whose row ID is set in a
-// bitmap-indexed table: the put of the row, and in a bitmap-indexed table
-// the row ID map of an inserted or a moved row, and the bits and the
-// reverse entries of the values that c changes, and the entries of the
-// unique constraints that the old row does not have, which it appends to
-// written for the checks of their sets. which says which row it is, for
-// the errors.
+// table with row IDs: the put of the row, and in a table with row IDs the
+// row ID map of an inserted or a moved row, and the bits and the reverse
+// entries of the values that c changes, and the entries of the unique
+// constraints that the old row does not have, which it appends to written
+// for the checks of their sets. which says which row it is, for the errors.
 func (cw *changeWriter) add(c Change, pc preparedChange, which string, written [][]writtenEntry) error {
 	_, put, _ := writes(c)
 	value := put.value
-	if cw.bm != nil {
+	if cw.ids {
 		value = prependRowID(put.value, put.rowID)
 	}
 	cw.w.PutRow(put.key, value, cw.rowsOf(c))
 	if err := cw.pass(len(put.key) + len(value)); err != nil {
 		return err
 	}
-	if cw.bm != nil {
-		if err := cw.addBitmaps(c, pc, put.rowID, which); err != nil {
+	if cw.ids {
+		if err := cw.addRowID(c, pc, put.rowID, which); err != nil {
 			return err
 		}
 	}
 	return cw.addEntries(c, which, written)
 }
 
-// addBitmaps writes the row ID map, the bits, and the reverse entries that
+// addRowID writes the row ID map, the bits, and the reverse entries that
 // the change c gives its new row with the row ID rowID.
-func (cw *changeWriter) addBitmaps(c Change, pc preparedChange, rowID uint64, which string) error {
+func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64, which string) error {
 	tableID := uint64(cw.t.Def.ID)
 	// The row ID map changes for an INSERT, a move to another tenant, and
 	// a change of the primary key. An UPDATE that keeps the key keeps it.
@@ -339,7 +340,7 @@ func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals 
 // the definition of t, in two steps. It first writes what each change takes
 // from its old row. Then, for each change in the order of changes, it
 // checks that no other row has the primary key of a row that the change
-// inserts or moves, gives the row of a bitmap-indexed table its row ID, and
+// inserts or moves, gives the row of a table with row IDs its row ID, and
 // writes what the change gives its new row. Last, it checks the entries
 // that it wrote by the checks of their sets.
 func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet, changes []Change) error {
@@ -372,7 +373,7 @@ func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet
 				return duplicateKey(*t, which)
 			}
 		}
-		if cw.bm != nil {
+		if cw.ids {
 			if err := takeRowID(tx, t, c, prep[i], put); err != nil {
 				return err
 			}
@@ -384,8 +385,8 @@ func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet
 	return verifyEntries(tx, acct, *t, sets, written)
 }
 
-// takeRowID gives put, the new row of the change c of a row of the
-// bitmap-indexed table t, its row ID: the row ID of the old row for an
+// takeRowID gives put, the new row of the change c of a row of the table
+// t, which has row IDs, its row ID: the row ID of the old row for an
 // UPDATE in one tenant, and a new one from tx for an INSERT or a move to
 // another tenant.
 func takeRowID(tx Txn, t *Table, c Change, pc preparedChange, put *Row) error {
@@ -393,9 +394,9 @@ func takeRowID(tx Txn, t *Table, c Change, pc preparedChange, put *Row) error {
 		put.rowID = c.Old.rowID
 		return nil
 	}
-	btx, ok := tx.(BitmapTxn)
+	btx, ok := tx.(RowIDTxn)
 	if !ok {
-		return fmt.Errorf("write to bitmap-indexed table %d: transaction does not implement BitmapTxn", t.Def.ID)
+		return fmt.Errorf("write to the table %d, which has row IDs: the transaction does not implement RowIDTxn", t.Def.ID)
 	}
 	rowID, err := btx.TakeRowID(t.Def.ID, pc.newKt)
 	if err != nil {

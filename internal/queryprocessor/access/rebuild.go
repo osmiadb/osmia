@@ -82,7 +82,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			return err
 		}
 		c := Change{New: next, N: -1}
-		if prev, ok := removed[string(ch.Origin)]; ok && ch.Origin != nil && (!catalog.HasBitmapIndexes(def) || prev.rowID == next.rowID) {
+		if prev, ok := removed[string(ch.Origin)]; ok && ch.Origin != nil && (!catalog.HasRowIDs(def) || prev.rowID == next.rowID) {
 			c.Old = prev
 			delete(removed, string(ch.Origin))
 		}
@@ -128,7 +128,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 // row returns the row of the put ch, which the definition old encoded, for
 // the table t with the definition of the commit. A row that the transaction
 // inserted has the DEFAULT of each column that old does not have. The row
-// keeps its row ID when t has bitmap indexes.
+// keeps its row ID when t has row IDs.
 func (b Builder) row(t *Table, old *catalog.Table, ch txn.RowChange) (*Row, error) {
 	values, rowID, err := t.DecodeRowWithID(ch.Key, ch.Value)
 	if err != nil {
@@ -143,9 +143,9 @@ func (b Builder) row(t *Table, old *catalog.Table, ch txn.RowChange) (*Row, erro
 	if err != nil {
 		return nil, err
 	}
-	if catalog.HasBitmapIndexes(t.Def) {
+	if catalog.HasRowIDs(t.Def) {
 		if rowID == 0 {
-			return nil, fmt.Errorf("build a row of the table %d again: the table has bitmap indexes, and the row has no row ID", t.Def.ID)
+			return nil, fmt.Errorf("build a row of the table %d again: the table has row IDs, and the row has no row ID", t.Def.ID)
 		}
 		next.rowID = rowID
 	}
@@ -191,12 +191,12 @@ func addsLink(old, def *catalog.Table) bool {
 
 // Counter reports whether the table def keeps the counter at key: a counter
 // of an AUTO_INCREMENT column that def has, or the counter of the row IDs of
-// a table with bitmap indexes. It keeps every other counter.
+// a table with row IDs. It keeps every other counter.
 func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 	kind, _, _ := keyspace.GroupID(key)
 	switch kind {
 	case keys.RowIdCounter:
-		return catalog.HasBitmapIndexes(def), nil
+		return catalog.HasRowIDs(def), nil
 	case keys.AutoIncrement:
 		_, col, _, err := keyspace.DecodeAutoIncrementKey(key, def.TenantTypeID())
 		if err != nil {

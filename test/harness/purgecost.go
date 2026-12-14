@@ -29,15 +29,15 @@ import (
 
 // PurgeCost is the cost that the range deletions of PURGE TENANT add to the
 // reads of the rows of a tenant that stays, while the storage engine keeps
-// them before a rewrite. Before is the cost with one range deletion, and
-// After the cost with PurgeCostFactor times as many.
+// them before a rewrite. Before is the cost with the range deletions of one
+// purge, and After the cost with PurgeCostFactor times as many.
 //
 // The storage engine keeps no record of a range deletion in its files. A
 // deletion that cuts a slice of a data file in two leaves one more slice,
 // which the metric osmia_storage_extra_slices counts, and which a read
 // passes. The storage engine rewrites a data file with more than
-// DataFileSlicesMax slices. So the measure spreads the range deletions over
-// two data files.
+// DataFileSlicesMax slices. So the measure spreads the gaps over two data
+// files of rows, and times the reads of a tenant of the first one.
 type PurgeCost struct {
 	Before, After PurgeCostPoint
 }
@@ -52,7 +52,7 @@ type PurgeCostPoint struct {
 
 // String returns the measures and how they grew, on one line.
 func (c PurgeCost) String() string {
-	return fmt.Sprintf("range deletions before a rewrite (extra slices, at most %d for each data file): %d -> %d; read by primary key: %s -> %s (x%.2f); scan of the %d rows of a tenant that stays: %s -> %s (x%.2f)",
+	return fmt.Sprintf("range deletions before a rewrite (extra slices, at most %d for each data file of the measured rows): %d -> %d; read by primary key: %s -> %s (x%.2f); scan of the %d rows of a tenant that stays: %s -> %s (x%.2f)",
 		storagefixed.DataFileSlicesMax, c.Before.RangeDeletions, c.After.RangeDeletions,
 		c.Before.Get, c.After.Get, ratio(c.After.Get, c.Before.Get),
 		purgeCostSmallRows, c.Before.Scan, c.After.Scan, ratio(c.After.Scan, c.Before.Scan))
@@ -72,13 +72,24 @@ const PurgeCostFactor = 10
 
 // The rows of the measure. The table t holds the tenants k00 to k10, which
 // stay, and after each of k00 to k09 a tenant with one row, k00g to k09g,
-// which PURGE TENANT removes. So each purge cuts a slice in two. The
-// tenants k00 to k05 have purgeCostLargeRows rows each, so that the data
-// file of the first DataFileSizeTarget bytes ends in k05: k00g to k04g are
-// in the first data file, and k05g to k09g in the second. Neither file gets
-// more than DataFileSlicesMax slices. The tenants k06 to k10 have
-// purgeCostSmallRows rows each. Each value has purgeCostValue random
-// letters, which the compression of the files keeps as they are.
+// which PURGE TENANT removes. The tenants k00 to k06 but k02 have
+// purgeCostLargeRows rows each, so that the data file of the first
+// DataFileSizeTarget bytes ends in k06: k00g to k05g are in the first data
+// file, and k06g to k09g in the second. The first file never gets more than
+// DataFileSlicesMax slices. The tenant k02, whose reads the measure times,
+// and the tenants k07 to k10 have purgeCostSmallRows rows each. Each value
+// has purgeCostValue random letters, which the compression of the files
+// keeps as they are.
+//
+// The second file ends with the catalog and with the row ID counters and
+// the row ID map of t, which the merge of fill writes into it after the
+// rows. So a purge also cuts it at the ranges of the gap that are past the
+// rows: of its row ID counter and its row ID map entries, of its
+// idempotency keys, and of the rows and the row ID counter of u. Each purge
+// keeps the same number of range deletions, 6 in all. The second file gets
+// more than DataFileSlicesMax slices. Its rewrite waits for the background
+// speed, which the stopped clock never gives after the merge of fill, so
+// the measure keeps it as it is.
 const (
 	purgeCostGaps      = PurgeCostFactor
 	purgeCostValue     = 4000
@@ -116,9 +127,11 @@ var purgeTenants = func() []string {
 func purgeKept(i int) string { return purgeTenants[2*i] }
 func purgeGap(i int) string  { return purgeTenants[2*i-1] }
 
-// measuredTenant is the tenant whose reads the measure times, in the second
+// measuredTenant is the tenant whose reads the measure times, in the first
 // data file.
-var measuredTenant = purgeKept(8)
+const measuredKept = 2
+
+var measuredTenant = purgeKept(measuredKept)
 
 // stoppedClock is a clock whose time does not move, and whose timers never
 // fire. On it, the storage engine has no range deletion that grows old, and
@@ -145,10 +158,10 @@ type Executors func(c clock.Clock) *background.Executor
 // TENANT add to the reads of a tenant that stays, on a node in memory, whose
 // background work runs on an executor of ex. It
 // purges one tenant, measures, purges until the storage engine keeps
-// PurgeCostFactor times as many range deletions, and measures again. After
-// each purge it waits for the flush of the deletion, and the storage engine
-// then has no step to run. So what it runs is the same in each call; only
-// the times change.
+// PurgeCostFactor times as many range deletions as after that purge, and
+// measures again. After each purge it waits for the flush of the deletion,
+// and the storage engine then runs no step. So what it runs is the same in
+// each call; only the times change.
 func MeasurePurgeCost(ctx context.Context, ex Executors) (_ PurgeCost, err error) {
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -183,7 +196,7 @@ func MeasurePurgeCost(ctx context.Context, ex Executors) (_ PurgeCost, err error
 	if c.Before, err = m.purgeTo(1); err != nil {
 		return PurgeCost{}, err
 	}
-	if c.After, err = m.purgeTo(PurgeCostFactor); err != nil {
+	if c.After, err = m.purgeTo(PurgeCostFactor * c.Before.RangeDeletions); err != nil {
 		return PurgeCost{}, err
 	}
 	return c, nil
@@ -206,9 +219,8 @@ type purgeCostRun struct {
 // their own: one memtable holds all the rows, so its flush writes two data
 // files. Then TRUNCATE TABLE u, which removes no key, flushes no item, and
 // so lets the storage engine run the merge of level 0 at once. The merge
-// moves each data file into the base level with no rewrite. So the range of
-// the idempotency keys of a tenant, between the rows and the catalog in the
-// order of the keys, cuts no data file.
+// writes the rows, the catalog, and the row ID keys of t into the base
+// level, in data files of DataFileSizeTarget bytes.
 func (m *purgeCostRun) fill() error {
 	if err := m.run(createTenantType); err != nil {
 		return err
@@ -255,7 +267,7 @@ func (m *purgeCostRun) fill() error {
 			}
 		}
 		rows := purgeCostLargeRows
-		if i > purgeCostGaps/2 {
+		if i == measuredKept || i > purgeCostGaps/2+1 {
 			rows = purgeCostSmallRows
 		}
 		if err := insert(purgeKept(i), rows); err != nil {

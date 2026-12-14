@@ -148,7 +148,8 @@ func TestABatchThatRunsAgainTakesNewNumbers(t *testing.T) {
 
 // A batch that runs alone takes its numbers through the run, which holds the
 // token that the Adjudicator needs to append an entry that makes room for a
-// counter. Its numbers follow those of the runs before it.
+// counter. Its numbers follow those of the runs before it. The row takes
+// two numbers: its AUTO_INCREMENT number and its row ID.
 func TestABatchThatRunsAloneTakesItsNumbersThroughTheRun(t *testing.T) {
 	clock := &fixedClock{t0}
 	l := startW(t, clock, nil)
@@ -166,8 +167,8 @@ func TestABatchThatRunsAloneTakesItsNumbersThroughTheRun(t *testing.T) {
 	if c.alone() != 1 {
 		t.Fatalf("the batch ran %+v, want its last run alone", c.runs)
 	}
-	if n := l.adj.(*testAdjudicator).aloneNumbers.Load(); n != 1 {
-		t.Errorf("the run alone took %d numbers through the run, want 1", n)
+	if n := l.adj.(*testAdjudicator).aloneNumbers.Load(); n != 2 {
+		t.Errorf("the run alone took %d numbers through the run, want 2", n)
 	}
 	wantRows(t, "the number of the run alone", res[1], [][]types.Value{{i64(int64(concurrentRuns) + 1)}})
 }

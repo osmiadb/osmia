@@ -90,6 +90,69 @@ func TestTenantClusterInvariants(t *testing.T) {
 	}
 }
 
+// The table log has no index and is not SHARED, so its rows take row IDs of
+// their tenant: an INSERT writes the row ID map entry of a new row ID, an
+// UPDATE keeps the row ID and writes no row ID map entry, a DELETE removes
+// the entry of the row, a row inserted again takes the next row ID, and
+// TRUNCATE TABLE keeps the counter.
+func TestATableWithoutAnIndexWritesItsRowIDs(t *testing.T) {
+	for _, mode := range []rangegen.Mode{rangegen.ModeShared, rangegen.ModeTenanted} {
+		c := rangegen.NewCluster(0, mode, 7)
+		log := c.Tables["log"]
+		if len(log.Indexes) != 0 {
+			t.Fatalf("%s: the table log has the indexes %+v", mode, log.Indexes)
+		}
+		db := rangegen.NewShadowDB(c)
+		ten := c.TargetTenant()
+		row := func(id int64) []rangegen.Value {
+			vals := make([]rangegen.Value, len(log.Columns))
+			vals[log.PK[0]] = rangegen.IntVal(id)
+			if log.HasTenant {
+				vals[log.TenantCol] = rangegen.StrVal(ten)
+			}
+			return vals
+		}
+		apply := func(m rangegen.Mutation, wantMap []uint64) {
+			t.Helper()
+			m.Tenant, m.Table = ten, "log"
+			fp, err := db.ApplyMutation(m)
+			if err != nil {
+				t.Fatalf("%s: %s: %v", mode, m.Kind, err)
+			}
+			var gotMap []uint64
+			for _, k := range fp.Keys {
+				if k.Kind == rangegen.KSRowIDMap {
+					gotMap = append(gotMap, k.RowID)
+				}
+			}
+			if !slices.Equal(gotMap, wantMap) {
+				t.Errorf("%s: %s writes the row ID map entries %v, want %v", mode, m.Kind, gotMap, wantMap)
+			}
+		}
+		rowID := func(id int64) uint64 {
+			t.Helper()
+			_, r := db.FindByPK(ten, "log", []rangegen.Value{rangegen.IntVal(id)})
+			if r == nil {
+				t.Fatalf("%s: no row %d", mode, id)
+			}
+			return r.RowID
+		}
+		apply(rangegen.Mutation{Kind: rangegen.MutInsert, NewValues: row(1)}, []uint64{1})
+		apply(rangegen.Mutation{Kind: rangegen.MutInsert, NewValues: row(2)}, []uint64{2})
+		apply(rangegen.Mutation{Kind: rangegen.MutUpdateUnindexed, OldPK: []rangegen.Value{rangegen.IntVal(2)}, NewValues: row(2)}, nil)
+		apply(rangegen.Mutation{Kind: rangegen.MutDelete, OldPK: []rangegen.Value{rangegen.IntVal(1)}}, []uint64{1})
+		apply(rangegen.Mutation{Kind: rangegen.MutInsert, NewValues: row(1)}, []uint64{3})
+		if got := rowID(1); got != 3 {
+			t.Errorf("%s: the row inserted again has the row ID %d, want 3", mode, got)
+		}
+		apply(rangegen.Mutation{Kind: rangegen.MutTruncateTable}, nil)
+		apply(rangegen.Mutation{Kind: rangegen.MutInsert, NewValues: row(1)}, []uint64{4})
+		if got := rowID(1); got != 4 {
+			t.Errorf("%s: the row inserted after TRUNCATE TABLE has the row ID %d, want 4", mode, got)
+		}
+	}
+}
+
 // TestExactPhysicalExplainReadSetOCCDuality executes the full EXPLAIN,
 // physical read-set, and OCC conflict duality suite across ModeShared and
 // ModeTenanted over multiple seeds:

@@ -106,11 +106,6 @@ func (t *TableDef) KeyLeads(col int) bool {
 	return len(t.PK) > 0 && t.PK[0] == col
 }
 
-// HasBitmapIndexes reports whether t maintains internal row IDs and bitmap indexes.
-func (t *TableDef) HasBitmapIndexes() bool {
-	return len(t.Indexes) > 0
-}
-
 // BitmapIndexOn returns the IndexDef on column col, if any.
 func (t *TableDef) BitmapIndexOn(col int) (IndexDef, bool) {
 	for _, ix := range t.Indexes {

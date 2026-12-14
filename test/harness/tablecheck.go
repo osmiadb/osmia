@@ -242,9 +242,9 @@ func (c *txChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 }
 
 // checkRowIDs checks internal row_id_counter monotonicity, row_id bounds,
-// unindexed-table zero row_id tags, and strict non-reuse of row_id across
-// INSERT, UPDATE (preserving row_id even when PK moves), DELETE, and TRUNCATE
-// TABLE on every committed entry. Only a TableDeleteRange covering a
+// zero row_id tags on tables without row IDs, and strict non-reuse of row_id
+// across INSERT, UPDATE (preserving row_id even when PK moves), DELETE, and
+// TRUNCATE TABLE on every committed entry. Only a TableDeleteRange covering a
 // row_id_counter key (DROP TABLE or PURGE TENANT) resets that counter's state.
 func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	if c.rowIDCounters == nil {
@@ -287,8 +287,8 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x of table %d, which has no descriptor", lsn, ctrKey, id)
 			continue
 		}
-		if !catalog.HasBitmapIndexes(t) {
-			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for unindexed table %d", lsn, ctrKey, id)
+		if !catalog.HasRowIDs(t) {
+			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for table %d, which has no row IDs", lsn, ctrKey, id)
 			continue
 		}
 		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), t.TenantTypeID()); err != nil {
@@ -335,7 +335,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	preLive := map[preservedKey]bool{}
 	for tid, rows := range c.model.rows {
 		t := tableByID(tid)
-		if t == nil || !catalog.HasBitmapIndexes(t) {
+		if t == nil || !catalog.HasRowIDs(t) {
 			continue
 		}
 		for rawKey, sr := range rows {
@@ -352,7 +352,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	storedRowIDs := map[preservedKey]int{}
 	for rawKey, r := range ch.stored {
 		t := ch.rowTables[rawKey]
-		if !catalog.HasBitmapIndexes(t) || r.rowID == 0 {
+		if !catalog.HasRowIDs(t) || r.rowID == 0 {
 			continue
 		}
 		if ck, ok := rowCtrKey(t, []byte(rawKey)); ok {
@@ -365,14 +365,14 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	for _, rawKey := range slices.Sorted(maps.Keys(ch.stored)) {
 		r := ch.stored[rawKey]
 		t := ch.rowTables[rawKey]
-		if !catalog.HasBitmapIndexes(t) {
+		if !catalog.HasRowIDs(t) {
 			if r.rowID != 0 {
-				c.add("TX-5", "the committed entry at LSN %d writes row %x of unindexed table %d with non-zero row_id %d", lsn, rawKey, t.ID, r.rowID)
+				c.add("TX-5", "the committed entry at LSN %d writes row %x of table %d, which has no row IDs, with non-zero row_id %d", lsn, rawKey, t.ID, r.rowID)
 			}
 			continue
 		}
 		if r.rowID == 0 {
-			c.add("TX-5", "the committed entry at LSN %d writes row %x of bitmap-indexed table %d without an internal row_id", lsn, rawKey, t.ID)
+			c.add("TX-5", "the committed entry at LSN %d writes row %x of table %d, which has row IDs, without an internal row_id", lsn, rawKey, t.ID)
 			continue
 		}
 		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
@@ -438,7 +438,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			continue
 		}
 		t := tableByID(catalog.ObjectID(tid))
-		if t == nil || !catalog.HasBitmapIndexes(t) {
+		if t == nil || !catalog.HasRowIDs(t) {
 			continue
 		}
 		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), t.TenantTypeID())

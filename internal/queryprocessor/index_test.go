@@ -2,8 +2,11 @@ package queryprocessor
 
 import (
 	"bytes"
+	"fmt"
+	"maps"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -12,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
@@ -44,7 +48,9 @@ func seedDocs(t *testing.T, l *Processor) {
 
 // checkTableBitmapState verifies that all RowIdMap and IndexEntry keys/values
 // of table name in state match the exact single-column bitmap and unique
-// entries derived from its live rows.
+// entries derived from its live rows, and that the row_id_counter of each
+// tenant is at least the highest row ID of its rows. A table without row IDs
+// has no row ID in its rows, and no RowIdMap or row_id_counter key.
 func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name string) {
 	t.Helper()
 	def := definitionIn(t, state, name)
@@ -55,6 +61,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 	wantRev := map[string][]byte{}
 	wantUnique := map[string]bool{}
 
+	wantCounters := map[string]uint64{}
 	rows := keyspace.TableRowGroupSpan(uint64(def.ID))
 	rowCount := 0
 	err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
@@ -70,7 +77,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 		for _, k := range ukeys {
 			wantUnique[string(k)] = true
 		}
-		if catalog.HasBitmapIndexes(def) {
+		if catalog.HasRowIDs(def) {
 			if rowID == 0 {
 				t.Errorf("%s: row %x of %s has row_id 0", when, key, name)
 				return nil
@@ -79,7 +86,19 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 			if err != nil {
 				return err
 			}
+			if _, dup := wantMap[string(be.RowIDMapKey)]; dup {
+				t.Errorf("%s: two rows of %s have the row ID map key %x", when, name, be.RowIDMapKey)
+			}
 			wantMap[string(be.RowIDMapKey)] = be.PKBytes
+			_, kt, _, err := keyspace.DecodeTableRowPrefix(key, def.TenantTypeID())
+			if err != nil {
+				return err
+			}
+			ctr, err := keyspace.RowIdCounterKey(uint64(def.ID), kt)
+			if err != nil {
+				return err
+			}
+			wantCounters[string(ctr)] = max(wantCounters[string(ctr)], rowID)
 			off := keyspace.BitmapChunkOffset(rowID)
 			for _, fk := range be.ForwardKeys {
 				wantFwd[string(fk)] = append(wantFwd[string(fk)], off)
@@ -87,6 +106,8 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 			for _, rv := range be.Reverse {
 				wantRev[string(rv.Key)] = rv.Value
 			}
+		} else if rowID != 0 {
+			t.Errorf("%s: row %x of %s, which has no row IDs, has the row ID %d", when, key, name, rowID)
 		}
 		return nil
 	})
@@ -95,6 +116,27 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 	}
 	if rowCount == 0 {
 		t.Fatalf("%s: %s has no live rows", when, name)
+	}
+	ctrSpan := keyspace.RowIdCounterGroupSpan(uint64(def.ID))
+	if err := state.Scan(ctrSpan.Start, ctrSpan.End, func(key, value []byte) error {
+		if !catalog.HasRowIDs(def) {
+			t.Errorf("%s: %s, which has no row IDs, has the row_id_counter key %x", when, name, key)
+			return nil
+		}
+		highest, err := access.DecodeRowIDCounter(value)
+		if err != nil {
+			return err
+		}
+		if want, ok := wantCounters[string(key)]; ok && highest < want {
+			t.Errorf("%s: %s row_id_counter %x = %d, below the row ID %d of a row", when, name, key, highest, want)
+		}
+		delete(wantCounters, string(key))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(wantCounters) != 0 {
+		t.Errorf("%s: %s has rows with row IDs and no row_id_counter keys %x", when, name, slices.Collect(maps.Keys(wantCounters)))
 	}
 
 	// Verify RowIdMap entries match live rows exactly.
@@ -327,5 +369,193 @@ func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 	}
 	if got, err := replayed.Digest(); err != nil || got != want {
 		t.Errorf("the digest of the state after a replay from the empty state = %v, %v; want %v", got, err, want)
+	}
+}
+
+// rowIDsOf returns the row ID of each row of the table name in state, by the
+// value of its INT64 column id.
+func rowIDsOf(t *testing.T, state kv.Reader, name string) map[int64]uint64 {
+	t.Helper()
+	def := definitionIn(t, state, name)
+	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
+	pos := slices.IndexFunc(def.Columns, func(c catalog.Column) bool { return c.Name == "id" })
+	got := map[int64]uint64{}
+	rows := keyspace.TableRowGroupSpan(uint64(def.ID))
+	if err := state.Scan(rows.Start, rows.End, func(key, value []byte) error {
+		values, rowID, err := tbl.DecodeRowWithID(key, value)
+		if err != nil {
+			return err
+		}
+		got[values[pos].AsInt64()] = rowID
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A table without an index that is not SHARED, with TENANT KEY or GLOBAL,
+// gives each row a row ID of its tenant: an UPDATE and an ON CONFLICT DO
+// UPDATE keep it, a row inserted again after a DELETE takes the next one,
+// and TRUNCATE TABLE keeps the counter, so no row ID is given twice. PURGE
+// TENANT removes the counter of the tenant, whose next row takes the row ID
+// 1. Each state has one row ID map entry for each row, and no other.
+func TestATableWithoutAnIndexGivesEachRowARowID(t *testing.T) {
+	e := newEnv(t, true)
+	l := startLeader(t, e)
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE notes (id INT64, body STRING, tn tk_string, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE TABLE plain (id INT64, body STRING, PRIMARY KEY (id))"),
+	)
+	t1, err := tkString(l, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := tkString(l, "t2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(tn tenant.Key, table, sql string, want map[int64]uint64) {
+		t.Helper()
+		if _, err := executeTx(l, t.Context(), tn, []Step{step(sql)}, nil, nil); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		state := lastState(t, e)
+		if got := rowIDsOf(t, state, table); !maps.Equal(got, want) {
+			t.Errorf("after %s, the row IDs are %v, want %v", sql, got, want)
+		}
+		if len(want) > 0 {
+			checkTableBitmapState(t, "after "+sql, state, table)
+		}
+	}
+	for _, c := range []struct {
+		table string
+		tn    tenant.Key
+	}{{"notes", t1}, {"plain", tenant.Key{}}} {
+		def := definitionIn(t, lastState(t, e), c.table)
+		if catalog.HasBitmapIndexes(def) || !catalog.HasRowIDs(def) {
+			t.Fatalf("%s has bitmap indexes or no row IDs", c.table)
+		}
+		run(c.tn, c.table, fmt.Sprintf("INSERT INTO %s (id, body) VALUES (1, 'a'), (2, 'b')", c.table), map[int64]uint64{1: 1, 2: 2})
+		run(c.tn, c.table, fmt.Sprintf("UPDATE %s SET body = 'c' WHERE id = 1", c.table), map[int64]uint64{1: 1, 2: 2})
+		run(c.tn, c.table, fmt.Sprintf("INSERT INTO %s (id, body) VALUES (1, 'd') ON CONFLICT (id) DO UPDATE SET body = excluded.body", c.table), map[int64]uint64{1: 1, 2: 2})
+		run(c.tn, c.table, fmt.Sprintf("DELETE FROM %s WHERE id = 2", c.table), map[int64]uint64{1: 1})
+		run(c.tn, c.table, fmt.Sprintf("INSERT INTO %s (id, body) VALUES (2, 'e')", c.table), map[int64]uint64{1: 1, 2: 3})
+		run(c.tn, c.table, fmt.Sprintf("TRUNCATE TABLE %s", c.table), map[int64]uint64{})
+		run(c.tn, c.table, fmt.Sprintf("INSERT INTO %s (id, body) VALUES (1, 'f')", c.table), map[int64]uint64{1: 4})
+	}
+	run(t2, "notes", "INSERT INTO notes (id, body) VALUES (100, 'x')", map[int64]uint64{1: 4, 100: 1})
+	run(t1, "notes", "PURGE TENANT", map[int64]uint64{100: 1})
+	def := definitionIn(t, lastState(t, e), "notes")
+	ctr, err := keyspace.RowIdCounterKey(uint64(def.ID), keyspace.ForTenant(def.TenantTypeID(), "t1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := lastState(t, e).Get(ctr); err != nil || found {
+		t.Errorf("after PURGE TENANT, the row_id_counter of the tenant: found %v, %v; want none", found, err)
+	}
+	run(t1, "notes", "INSERT INTO notes (id, body) VALUES (1, 'g')", map[int64]uint64{1: 1, 100: 1})
+}
+
+// A SHARED table without an index writes no row ID: no prefix of the value
+// of a row, no row ID map entry, and no row_id_counter key.
+func TestASharedTableWithoutAnIndexWritesNoRowID(t *testing.T) {
+	e := newEnv(t, true)
+	l := startLeader(t, e)
+	batch(t, l, step("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"))
+	batch(t, l, step("INSERT INTO plans (id, lim) VALUES (1, 10), (2, 20), (3, 30)"))
+	batch(t, l, step("UPDATE plans SET lim = 11 WHERE id = 1"), step("DELETE FROM plans WHERE id = 2"))
+	state := lastState(t, e)
+	if got, want := rowIDsOf(t, state, "plans"), map[int64]uint64{1: 0, 3: 0}; !maps.Equal(got, want) {
+		t.Errorf("the row IDs are %v, want %v", got, want)
+	}
+	checkTableBitmapState(t, "after the writes", state, "plans")
+	id := uint64(definitionIn(t, state, "plans").ID)
+	for _, s := range []keyspace.Span{keyspace.RowIdMapGroupSpan(id), keyspace.RowIdCounterGroupSpan(id)} {
+		if got := keysIn(t, state, s.Start, s.End); len(got) != 0 {
+			t.Errorf("the SHARED table without an index has the row ID keys %x", got)
+		}
+	}
+}
+
+// Two transactions that insert rows with different primary keys into a
+// table without an index, at the same time, both commit: the row ID counter
+// is no read of a transaction.
+func TestConcurrentInsertsIntoATableWithoutAnIndexBothCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, true)
+		l := startLeader(t, e)
+		batch(t, l,
+			step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+			step("CREATE TABLE notes (id INT64, body STRING, tn tk_string, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		)
+		t1, err := tkString(l, "t1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := openInteractiveIn(t, l, t1)
+		second := openInteractiveIn(t, l, t1)
+		first.execute(t, "INSERT INTO notes (id, body) VALUES (1, 'a')")
+		second.execute(t, "INSERT INTO notes (id, body) VALUES (2, 'b')")
+		if err := second.end(Commit); err != nil {
+			t.Fatalf("the commit of the second transaction: %v", err)
+		}
+		if err := first.end(Commit); err != nil {
+			t.Fatalf("the commit of the first transaction: %v", err)
+		}
+		state := lastState(t, e)
+		if got, want := rowIDsOf(t, state, "notes"), map[int64]uint64{1: 1, 2: 2}; !maps.Equal(got, want) {
+			t.Errorf("the row IDs are %v, want %v", got, want)
+		}
+		checkTableBitmapState(t, "after both commits", state, "notes")
+	})
+}
+
+// DROP INDEX of the last index of a table that is not SHARED keeps the row
+// IDs, the row ID map, and the row_id_counter, and the next row takes the
+// next row ID. DROP INDEX of the last index of a SHARED table removes the
+// row ID map and the row_id_counter.
+func TestDropIndexKeepsTheRowIDsOfATableThatIsNotShared(t *testing.T) {
+	e := newEnv(t, true)
+	l := startLeader(t, e)
+	batch(t, l, createDocsDDL...)
+	seedDocs(t, l)
+	before := rowIDsOf(t, lastState(t, e), "docs")
+	batch(t, l, step("ALTER TABLE docs DROP INDEX (s)"), step("ALTER TABLE docs DROP INDEX (tags)"))
+	state := lastState(t, e)
+	if def := definitionIn(t, state, "docs"); catalog.HasBitmapIndexes(def) {
+		t.Fatalf("docs has the indexes %+v after DROP INDEX", def.Indexes)
+	}
+	if got := rowIDsOf(t, state, "docs"); !maps.Equal(got, before) {
+		t.Errorf("after DROP INDEX, the row IDs are %v, want %v", got, before)
+	}
+	checkDocEntries(t, "after DROP INDEX", state)
+	t1, err := tkString(l, "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeTx(l, t.Context(), t1, []Step{step("INSERT INTO docs (id, s, tags) VALUES (5, 'e', ARRAY[])")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := rowIDsOf(t, lastState(t, e), "docs")[5]; got != 3 {
+		t.Errorf("the row inserted after DROP INDEX has the row ID %d, want 3", got)
+	}
+	checkDocEntries(t, "after DROP INDEX and INSERT", lastState(t, e))
+
+	batch(t, l, step("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id), INDEX (lim)) SHARED"))
+	batch(t, l, step("INSERT INTO plans (id, lim) VALUES (1, 10), (2, 20)"))
+	id := uint64(definitionIn(t, lastState(t, e), "plans").ID)
+	spans := []keyspace.Span{keyspace.RowIdMapGroupSpan(id), keyspace.RowIdCounterGroupSpan(id)}
+	for _, s := range spans {
+		if got := keysIn(t, lastState(t, e), s.Start, s.End); len(got) == 0 {
+			t.Fatalf("the SHARED table with an index has no key in [%x, %x)", s.Start, s.End)
+		}
+	}
+	batch(t, l, step("ALTER TABLE plans DROP INDEX (lim)"))
+	for _, s := range spans {
+		if got := keysIn(t, lastState(t, e), s.Start, s.End); len(got) != 0 {
+			t.Errorf("after DROP INDEX of the SHARED table, the row ID keys are %x, want none", got)
+		}
 	}
 }

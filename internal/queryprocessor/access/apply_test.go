@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -11,8 +12,14 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// writeCounter is a Txn with no row. It counts the puts and the deletes.
-type writeCounter struct{ puts, deletes int }
+// writeCounter is a Txn with no row. It counts the puts and the deletes,
+// and gives the row IDs in order.
+type writeCounter struct{ puts, deletes, rowIDs int }
+
+func (w *writeCounter) TakeRowID(catalog.ObjectID, keyspace.Tenant) (uint64, error) {
+	w.rowIDs++
+	return uint64(w.rowIDs), nil
+}
 
 func (w *writeCounter) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
 func (w *writeCounter) Scan(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
@@ -41,6 +48,7 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		row.rowID = uint64(i + 1)
 		rows[i] = row
 	}
 	for _, c := range []struct {

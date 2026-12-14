@@ -14,10 +14,11 @@ import (
 )
 
 // TruncateTable removes the rows of t that the statement writes, with the
-// index entries and the unique entries of the rows: in a table with a tenant
-// column and a transaction with a tenant ID, the rows of that tenant, and
-// otherwise every row of t, of every tenant. The counters of the
-// AUTO_INCREMENT columns stay.
+// index entries, the unique entries, and the row ID map entries of the
+// rows: in a table with a tenant column and a transaction with a tenant ID,
+// the rows of that tenant, and otherwise every row of t, of every tenant.
+// The counters of the AUTO_INCREMENT columns and of the row IDs stay, so no
+// number and no row ID is given twice.
 func TruncateTable(tx Txn, t Table) error {
 	if _, ok := t.Tenant.Get(); ok && t.Def.HasTenant() {
 		return TruncateTenant(tx, t, t.Tenant)
@@ -30,8 +31,9 @@ func TruncateTable(tx Txn, t Table) error {
 }
 
 // TruncateTenant removes the rows of the tenant id of the table t, which has
-// a tenant column, with the index entries and the unique entries of the
-// rows. The counters of the AUTO_INCREMENT columns stay.
+// a tenant column, with the index entries, the unique entries, and the row
+// ID map entries of the rows. The counters of the AUTO_INCREMENT columns and
+// of the row IDs stay.
 //
 // TruncateTable and TruncateTenant fail with DEPENDENTS_EXIST when an
 // ENFORCED link of another table points to the table, unless the transaction
@@ -52,8 +54,8 @@ func TruncateTenant(tx Txn, t Table, id tenant.Key) error {
 // PurgeTenant returns the delete of PURGE TENANT of the tenant id, for
 // txn.Tx.DeleteRanges: the rows of the tenant in each table with a tenant
 // column of its tenant type, with their index entries and unique entries,
-// the counters of the tenant of the AUTO_INCREMENT columns of those tables,
-// and the idempotency keys of the tenant. The span of the idempotency keys depends on no table,
+// the counters of the tenant of the AUTO_INCREMENT columns and of the row
+// IDs of those tables, and the idempotency keys of the tenant. The span of the idempotency keys depends on no table,
 // so the delete has a range in every catalog.
 func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 

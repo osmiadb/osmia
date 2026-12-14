@@ -236,9 +236,11 @@ func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 // the keys that a change of a definition of a table took away, as the
 // entries of the DDL delete them: the same spans as catalog.DroppedSpans.
 // The put of the definition of a table is no write of the entry of the
-// sync, and the put of another definition is.
+// sync, and the put of another definition is. The table is SHARED, so the
+// drop of its last index also takes away its row IDs.
 func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
 	old := catalog.NewTable(9)
+	old.Shared = true
 	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "name", Type: types.Of(types.String)}} {
 		if _, err := old.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)

@@ -14,19 +14,26 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
+// RowIDTxn extends Txn with the internal row IDs that a write to a table
+// with row IDs takes.
+type RowIDTxn interface {
+	Txn
+	// TakeRowID allocates the next monotonic uint64 row ID (1..math.MaxUint64)
+	// for tableID and ten, failing with VALUE_OUT_OF_RANGE past math.MaxUint64.
+	TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error)
+}
+
 // BitmapTxn extends ReverseTxn with internal row ID allocation and forward
 // bitmap chunk bit mutations used by single-column bitmap indexes.
 type BitmapTxn interface {
 	ReverseTxn
+	RowIDTxn
 	// SetBitmapBit buffers setting bit offset (0..4095) in the 4,096-bit
 	// forward bitmap chunk at chunkKey.
 	SetBitmapBit(chunkKey []byte, offset uint16) error
 	// ClearBitmapBit buffers clearing bit offset (0..4095) in the 4,096-bit
 	// forward bitmap chunk at chunkKey.
 	ClearBitmapBit(chunkKey []byte, offset uint16) error
-	// TakeRowID allocates the next monotonic uint64 row ID (1..math.MaxUint64)
-	// for tableID and ten, failing with VALUE_OUT_OF_RANGE past math.MaxUint64.
-	TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, error)
 }
 
 var _ BitmapTxn = (*txn.Tx)(nil)
@@ -199,9 +206,10 @@ type BitmapReverseKV struct {
 	Value []byte
 }
 
-// BitmapRowEntries holds the single-column bitmap index contributions of one
-// row with its assigned rowID: its row_id_map key and primary-key payload, its
-// forward (0x00) chunk keys, and its reverse (0x01) key-value pairs.
+// BitmapRowEntries holds the row ID entries of one row with its assigned
+// rowID: its row_id_map key and primary-key payload, and the forward (0x00)
+// chunk keys and the reverse (0x01) key-value pairs of its single-column
+// bitmap indexes.
 type BitmapRowEntries struct {
 	RowIDMapKey []byte
 	PKBytes     []byte
@@ -209,11 +217,11 @@ type BitmapRowEntries struct {
 	Reverse     []BitmapReverseKV
 }
 
-// BitmapRowEntries returns the single-column bitmap index contributions of the
-// row with values and assigned rowID. When the table has no bitmap indexes, it
-// returns a zero BitmapRowEntries.
+// BitmapRowEntries returns the row ID entries of the row with values and
+// assigned rowID. When the table has no row IDs, it returns a zero
+// BitmapRowEntries.
 func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEntries, error) {
-	if !catalog.HasBitmapIndexes(t.Def) {
+	if !catalog.HasRowIDs(t.Def) {
 		return BitmapRowEntries{}, nil
 	}
 	specs, err := bitmapIndexSpecs(t.Def)
@@ -267,10 +275,11 @@ func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, e
 	return kt, pkBytes, nil
 }
 
-// ApplyBitmap writes changes to t using single-column bitmap indexes and
-// internal row IDs when HasBitmapIndexes(t.Def) is true, and writes only
-// table_row (plus unique_entry when present) with zero row ID overhead when
-// HasBitmapIndexes(t.Def) is false.
+// ApplyBitmap writes changes to t as Apply does: with internal row IDs when
+// HasRowIDs(t.Def) is true, with single-column bitmap indexes when
+// HasBitmapIndexes(t.Def) is true, and with only table_row (plus
+// unique_entry when present) and no row ID key when HasRowIDs(t.Def) is
+// false.
 func ApplyBitmap(tx BitmapTxn, acct *account.Statement, t *Table, of string, changes ...Change) error {
 	return Apply(tx, acct, t, of, changes...)
 }

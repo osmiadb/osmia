@@ -38,8 +38,9 @@ func TruncateSpans(id ObjectID) []keyspace.Span {
 // entries of each index, of each key of a REF column, and of each unique
 // constraint that def does not have, the counters of each AUTO_INCREMENT
 // column that def does not have, and the row ID map and the row ID counters
-// when def has no single-column bitmap index left. The spans are in that
-// order, each in the order of the IDs.
+// when def has no row IDs left: the last index of a SHARED table goes. A
+// table that is not SHARED keeps its row IDs without an index. The spans
+// are in that order, each in the order of the IDs.
 //
 // The DDL that changes the definition deletes these spans, and so does a
 // Data Shard that catches up with the catalog by the difference of two
@@ -77,7 +78,7 @@ func DroppedSpans(old, def *Table) ([]keyspace.Span, error) {
 			return nil, err
 		}
 	}
-	if HasBitmapIndexes(old) && !HasBitmapIndexes(def) {
+	if HasRowIDs(old) && !HasRowIDs(def) {
 		spans = append(spans, keyspace.RowIdMapGroupSpan(id), keyspace.RowIdCounterGroupSpan(id))
 	}
 	return spans, nil

@@ -77,7 +77,7 @@ func TestAUniqueConstraintChecksTheRowsAtTheEndOfACall(t *testing.T) {
 			for j, ch := range call {
 				changes[j].N = j
 				if ch[0] != nil {
-					changes[j].Old = encoded(t, c.tbl, ch[0])
+					changes[j].Old = storedRow(t, m, c.tbl, ch[0])
 				}
 				if ch[1] != nil {
 					changes[j].New = encoded(t, c.tbl, ch[1])

@@ -37,14 +37,16 @@ const (
 const wideNullColumns = 999
 
 // createWide returns the statement that creates the table wide: a STRING
-// primary key, and wideNullColumns Nullable INT64 columns.
+// primary key, and wideNullColumns Nullable INT64 columns. The table is
+// SHARED and has no index, so the size of the writes of a row grows only
+// with its key and its values, as measureStringKeyTable measures it.
 func createWide() string {
 	var b strings.Builder
 	b.WriteString("CREATE TABLE wide (id STRING")
 	for i := range wideNullColumns {
 		fmt.Fprintf(&b, ", c%d Nullable(INT64)", i)
 	}
-	b.WriteString(", PRIMARY KEY (id))")
+	b.WriteString(", PRIMARY KEY (id)) SHARED")
 	return b.String()
 }
 

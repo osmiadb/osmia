@@ -440,7 +440,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 				continue
 			}
 			if x != nil {
-				if err := x.write(eff.Key); err != nil {
+				if err := x.write(eff.Key, eff.Value); err != nil {
 					return err
 				}
 			}
@@ -454,7 +454,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 				continue
 			}
 			if x != nil {
-				if err := x.write(eff.Key); err != nil {
+				if err := x.write(eff.Key, nil); err != nil {
 					return err
 				}
 			}

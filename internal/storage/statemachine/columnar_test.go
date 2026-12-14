@@ -1165,3 +1165,134 @@ func TestAFailedInstallStopsTheMachineForTheOtherGoroutines(t *testing.T) {
 		c.check("after a failed install")
 	})
 }
+
+// reserve takes the next Row ID of the tenant, as a statement takes it when
+// it runs, before its entry. The row comes later with insertAt.
+func (c *colModel) reserve(tenant string) uint64 {
+	c.counter[tenant]++
+	return c.counter[tenant]
+}
+
+// insertAt inserts the row pk of the tenant with the Row ID rowID that
+// reserve took, in one entry.
+func (c *colModel) insertAt(tenant, pk string, rowID uint64, value int64) {
+	c.t.Helper()
+	if c.rows[tenant] == nil {
+		c.rows[tenant] = map[string]colRow{}
+	}
+	c.rows[tenant][pk] = colRow{rowID: rowID, value: value}
+	key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), rowID)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.apply(logentry.TablePut{Key: key, Value: []byte(pk)}, logentry.TablePut{Key: colRowKey(c.t, tenant, pk), Value: rowValue(rowID, value)})
+}
+
+// checkNoRewriteDue fails the test when a file has marked rows other than
+// marked, or an oldest mark with no marked row: no rewrite clears the
+// mark of a row that no file holds, so such a file would stay due.
+func (c *colModel) checkNoRewriteDue(what string, marked uint64) {
+	c.t.Helper()
+	if got := c.markedRows(); got != marked {
+		c.t.Fatalf("%s: the files have %d marked rows, want %d", what, got, marked)
+	}
+	for _, p := range c.parts() {
+		if p.Meta.GetMarkedRows() == 0 && p.OldestMarkMicros != 0 {
+			c.t.Fatalf("%s: the file %x has no marked row and the oldest mark %d", what, p.Hash, p.OldestMarkMicros)
+		}
+	}
+}
+
+// TestALateInsertOfASealedRowIDMarksTheRow inserts a row whose Row ID a
+// statement took before the rows that a seal then copied. The file covers
+// the Row ID, but holds no row of it. The insert marks the Row ID, so a
+// reader reads the row from the Table / State layer. No file counts the
+// mark, so no rewrite becomes due for it, and the mark stays after a
+// rewrite and an open.
+func TestALateInsertOfASealedRowIDMarksTheRow(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 20)...)
+	late := c.reserve("a")
+	c.put("a", 1, pks("s", 10)...)
+	c.seal("a")
+	c.insertAt("a", "late", late, 5)
+	if got := c.marks("a"); got != 1 {
+		t.Fatalf("after a late insert the tenant has %d marks, want 1", got)
+	}
+	c.checkNoRewriteDue("after a late insert", 0)
+	c.check("after a late insert")
+
+	c.put("a", 6, "late")
+	c.put("a", 2, "r0001")
+	c.checkNoRewriteDue("after an update of the late row and of a sealed row", 1)
+	c.check("after an update of the late row and of a sealed row")
+
+	c.rewrite(c.parts()[0].Hash)
+	if got := c.marks("a"); got != 1 {
+		t.Fatalf("after a rewrite the tenant has %d marks, want the mark of the late row", got)
+	}
+	c.checkNoRewriteDue("after a rewrite", 0)
+	c.check("after a rewrite")
+
+	c.reopen(fsys)
+	c.checkNoRewriteDue("after an open", 0)
+	c.check("after an open")
+}
+
+// TestALateInsertDuringAFirstSealMarksTheRowAtItsInstall inserts a row
+// whose Row ID a statement took before the rows of a first seal, after the
+// View of the seal, and updates it and a copied row. The install sets the
+// mark of the late row, and counts only the mark of the copied row. The
+// projection keeps the digest of a Machine that never sealed.
+func TestALateInsertDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	plain := newColModel(t, vfs.NewMem())
+	var late uint64
+	for _, m := range []*colModel{c, plain} {
+		m.put("a", 1, pks("r", 20)...)
+		late = m.reserve("a")
+		m.put("a", 1, pks("s", 10)...)
+	}
+	step := c.beginSeal("a")
+	for _, m := range []*colModel{c, plain} {
+		m.insertAt("a", "late", late, 5)
+		m.put("a", 7, "late")
+		m.put("a", 3, "r0004")
+	}
+	if n := c.markKeys(); n != 0 {
+		t.Fatalf("during a first seal the state has %d columnar_mark keys, want none", n)
+	}
+	if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := c.marks("a"); got != 2 {
+		t.Fatalf("after the install the tenant has %d marks, want 2", got)
+	}
+	c.checkNoRewriteDue("after the install", 1)
+	c.check("after the install")
+	got, err := c.m.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := plain.m.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("after the install the digest is %v, want %v of a Machine that never sealed", got, want)
+	}
+
+	c.reopen(fsys)
+	c.checkNoRewriteDue("after an open", 1)
+	c.check("after an open")
+
+	c.rewrite(c.parts()[0].Hash)
+	if got := c.marks("a"); got != 1 {
+		t.Fatalf("after a rewrite the tenant has %d marks, want the mark of the late row", got)
+	}
+	c.reopen(fsys)
+	c.checkNoRewriteDue("after a rewrite and an open", 0)
+	c.check("after a rewrite and an open")
+}

@@ -637,7 +637,7 @@ func TestCombinationAuditAndReadOnlyGuardCatchViolations(t *testing.T) {
 				run: func(t *testing.T, c combination) {
 					s := startIn(t, c.configuration)
 					cl := newClient(t, s, c.entryPoint)
-					_, _ = cl.db.Settle(t.Context(), &osmiav1.SettleRequest{})
+					_, _ = cl.db.Extend(t.Context(), &osmiav1.ExtendRequest{})
 				},
 			}, nil)
 		})

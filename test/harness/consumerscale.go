@@ -318,7 +318,7 @@ func (s *scaleNode) runFor(d time.Duration) {
 // take attaches a worker to the Consumer name, takes n deliveries, and
 // detaches it.
 func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
-	w, err := s.n.Subscribe(s.ctx, name, 0)
+	w, err := s.n.Subscribe(s.ctx, name, tenant.Key{}, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -345,15 +345,13 @@ func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
 	return out, nil
 }
 
-// settle settles each delivery of ds with the action kind.
-func (s *scaleNode) settle(ds []node.Delivered, kind func(node.Delivered) node.SettleKind) error {
-	actions := make([]node.SettleAction, len(ds))
+// settle settles each delivery of ds of the Consumer consumer, each in a
+// batch of its tenant, with the statement that kind gives: ACK or TERM.
+func (s *scaleNode) settle(consumer string, ds []node.Delivered, kind func(node.Delivered) string) error {
 	for i, d := range ds {
-		actions[i] = node.SettleAction{Receipt: d.Receipt, Kind: kind(d)}
-	}
-	for i, err := range s.n.Settle(s.ctx, actions) {
-		if err != nil {
-			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(actions), err)
+		step := queryprocessor.Step{SQL: kind(d) + " ON " + consumer + " $p1", Params: paramsOf(types.StringValue(d.Receipt))}
+		if err := s.run(d.Tenant, step); err != nil {
+			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(ds), err)
 		}
 	}
 	return nil
@@ -466,7 +464,7 @@ func scaleWork(ctx context.Context, dir string, setup []string, idle, active int
 	if err != nil {
 		return err
 	}
-	if err := s.settle(ds, func(node.Delivered) node.SettleKind { return node.SettleAck }); err != nil {
+	if err := s.settle("idle_c", ds, func(node.Delivered) string { return "ACK" }); err != nil {
 		return err
 	}
 	for i := range active {
@@ -526,11 +524,11 @@ func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt fun
 				return ConsumerDisk{}, err
 			}
 			s.rng.Shuffle(len(ds), func(i, j int) { ds[i], ds[j] = ds[j], ds[i] })
-			if err := s.settle(ds, func(node.Delivered) node.SettleKind {
+			if err := s.settle(c, ds, func(node.Delivered) string {
 				if s.rng.IntN(diskTermOneIn) == 0 {
-					return node.SettleTerm
+					return "TERM"
 				}
-				return node.SettleAck
+				return "ACK"
 			}); err != nil {
 				return ConsumerDisk{}, err
 			}

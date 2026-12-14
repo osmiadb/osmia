@@ -35,8 +35,8 @@ type DeliveredMessage struct {
 
 func (x *DeliveredMessage) GetPayload() []byte { return x.Payload }
 
-type SettleAction struct {
+type ExtendRequest struct {
 	Receipt string
 }
 
-func (x *SettleAction) GetReceipt() string { return x.Receipt }
+func (x *ExtendRequest) GetReceipt() string { return x.Receipt }

@@ -2,45 +2,90 @@ package syntax
 
 import "github.com/osmiadb/osmia/internal/gen/defs/statements"
 
-// Settle is ACK [ON <target>] <receipt>, NAK [ON <target>] <receipt>
-// [DELAY <delay>] [REASON <reason>], or TERM [ON <target>] <receipt>
-// [REASON <reason>]: the settlement of a delivery by its receipt.
+// Settle is ACK ON <target> <receipt>, NAK ON <target> <receipt> [DELAY
+// <delay>] [REASON <reason>], DEFER ON <target> <receipt> DELAY <delay>
+// [REASON <reason>], or TERM ON <target> <receipt> [REASON <reason>]: the
+// settlement of a delivery of the Consumer or the Queue target by its
+// receipt.
 type Settle struct {
 	At int
-	// Action is statements.Ack, statements.Nak, or statements.Term.
+	// Action is statements.Ack, statements.Nak, statements.Defer, or
+	// statements.Term.
 	Action statements.Kind
-	// Consumer is nil when the statement omits ON <target>.
-	Consumer *ObjectName
-	Receipt  Expr
-	// Delay is nil when the statement has no DELAY, which only a NAK has.
-	// Reason is nil when the statement has no REASON, which an ACK does not
-	// have.
+	Target *ObjectName
+	// Receipt is the expression of the receipt.
+	Receipt Expr
+	// Delay is nil when the statement has no DELAY, which only a NAK and a
+	// DEFER have, and which a DEFER always has. Reason is nil when the
+	// statement has no REASON, which an ACK does not have.
 	Delay  Expr
 	Reason Expr
 }
 
-// Pos returns the offset of ACK, NAK, or TERM.
+// Pos returns the offset of ACK, NAK, DEFER, or TERM.
 func (n *Settle) Pos() int { return n.At }
 
 // Kind returns the action of the statement.
 func (n *Settle) Kind() statements.Kind { return n.Action }
 
-// settle parses ACK [ON <target>] <expression>, NAK [ON <target>]
-// <expression> [DELAY <expression>] [REASON <expression>], or TERM [ON
-// <target>] <expression> [REASON <expression>], whose kind is action.
+// settle parses ACK ON <target> <expression>, NAK ON <target> <expression>
+// [DELAY <expression>] [REASON <expression>], DEFER ON <target>
+// <expression> DELAY <expression> [REASON <expression>], or TERM ON
+// <target> <expression> [REASON <expression>], whose kind is action.
 func (p *parser) settle(action statements.Kind) *Settle {
 	s := &Settle{At: p.advance().pos, Action: action}
-	if p.acceptKeyword("ON") {
-		s.Consumer = p.objectName("the name of a consumer")
-	}
+	p.expectKeyword("ON")
+	s.Target = p.objectName("the name of a consumer or a queue")
 	s.Receipt = p.expr()
-	if action == statements.Nak && p.acceptKeyword("DELAY") {
+	switch action {
+	case statements.Nak:
+		if p.acceptKeyword("DELAY") {
+			s.Delay = p.expr()
+		}
+	case statements.Defer:
+		p.expectKeyword("DELAY")
 		s.Delay = p.expr()
 	}
 	if action != statements.Ack && p.acceptKeyword("REASON") {
 		s.Reason = p.expr()
 	}
 	return s
+}
+
+// ExtendOn is EXTEND ON <target> { DELIVERY | SCHEDULED } <receipt>: the
+// extension of one lease, which a client sends with the Extend RPC and no
+// RPC of SQL takes. The receipt is a string literal.
+type ExtendOn struct {
+	At     int
+	Target *ObjectName
+	// Scheduled is true for SCHEDULED, the visible_at of a scheduled event
+	// of a Stream or a Queue, and false for DELIVERY, the deadline of a
+	// delivery of a Consumer or a Queue.
+	Scheduled bool
+	Receipt   string
+}
+
+// Pos returns the offset of EXTEND.
+func (n *ExtendOn) Pos() int { return n.At }
+
+// Kind returns statements.ExtendOn.
+func (*ExtendOn) Kind() statements.Kind { return statements.ExtendOn }
+
+// extendOn parses EXTEND ON <target> { DELIVERY | SCHEDULED }
+// <string_literal>.
+func (p *parser) extendOn() *ExtendOn {
+	x := &ExtendOn{At: p.advance().pos}
+	p.expectKeyword("ON")
+	x.Target = p.objectName("the name of a consumer, a queue, or a stream")
+	switch {
+	case p.acceptKeyword("DELIVERY"):
+	case p.acceptKeyword("SCHEDULED"):
+		x.Scheduled = true
+	default:
+		p.unexpected("DELIVERY or SCHEDULED")
+	}
+	x.Receipt = p.expect(tString).text
+	return x
 }
 
 // RedriveConsumer is REDRIVE FROM dead_letters(<target>) [AS <alias>] [WHERE

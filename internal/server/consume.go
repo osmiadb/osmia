@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"uuid"
 
@@ -17,17 +18,27 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 )
 
-// Consume attaches the stream to a Consumer as a worker. The client sends
-// SubscribeInit first, with the name of the Consumer, and then PullCredit
-// messages, each of which adds credits: the server sends one event for each
-// credit. A first message that is not SubscribeInit, a second SubscribeInit,
-// a message with no action, and credits whose sum passes the largest uint64
-// fail with INVALID_REQUEST. A Consumer that does not exist fails with
-// OBJECT_NOT_FOUND. The end of the stream leaves the deliveries in progress
-// until their ack_wait passes. When the server stops, it ends the stream
-// with LEADER_UNAVAILABLE after the requests that are not Consume streams
-// ended, also a stream that has not sent SubscribeInit yet.
+// Consume attaches the stream to a Consumer or a Queue as a worker. The
+// client sends SubscribeInit first, with the name of the target and
+// optionally a tenant, and then PullCredit messages, each of which adds
+// credits: the server sends one event for each credit. With a tenant, the
+// stream takes only the events of that tenant. A first message that is not
+// SubscribeInit, a second SubscribeInit, a message with no action, credits
+// whose sum passes the largest uint64, and a tenant of a target whose events
+// are not in its partition fail with INVALID_REQUEST. A target that is no
+// Consumer and no Queue fails with OBJECT_NOT_FOUND. The end of the stream
+// leaves the deliveries in progress until their ack_wait passes. When the
+// server stops, it ends the stream with LEADER_UNAVAILABLE after the
+// requests that are not Consume streams ended, also a stream that has not
+// sent SubscribeInit yet.
+//
+// The node has at most maxConsumeStreams streams of Consume open. A stream
+// past them fails at once with SERVER_BUSY, before it reads a message.
 func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.DatabaseServiceConsumeServerStream) error {
+	if err := s.openConsumeStream(); err != nil {
+		return err
+	}
+	defer s.consumeStreams.Add(-1)
 	stopped := s.conns.consume(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -52,15 +63,23 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if init == nil {
 		return dberr.New(reasons.InvalidRequest, "the first message of the stream is not SubscribeInit; a stream of Consume begins with SubscribeInit")
 	}
-	n, err := s.consumers()
-	if err != nil {
-		return err
-	}
 	minVer, _, err := parseMinCatalogVersion(ctx)
 	if err != nil {
 		return err
 	}
-	w, err := n.Subscribe(ctx, init.GetConsumer(), logentry.LSN(minVer))
+	l, err := s.running()
+	if err != nil {
+		return err
+	}
+	n, err := s.consumers()
+	if err != nil {
+		return err
+	}
+	tn, err := requestTenant(ctx, l, init.GetTenant(), "SubscribeInit")
+	if err != nil {
+		return err
+	}
+	w, err := n.Subscribe(ctx, init.GetTarget(), tn, logentry.LSN(minVer))
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			return cause
@@ -92,6 +111,22 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 				return errStopsConsume
 			}
 			return err
+		}
+	}
+}
+
+// openConsumeStream counts a new stream of Consume among the open streams of
+// the node. It fails with SERVER_BUSY, and counts nothing, when the node has
+// maxConsumeStreams open. The end of the stream takes it from the count.
+func (s *databaseService) openConsumeStream() error {
+	for {
+		open := s.consumeStreams.Load()
+		if open >= int64(s.maxConsumeStreams) {
+			return dberr.New(reasons.ServerBusy, fmt.Sprintf("the server did not open the stream of Consume, because %d streams of Consume are open on the node, at the limit of %d; retry later or connect to another node", open, s.maxConsumeStreams),
+				dberr.Field(reasons.MetadataLimit, "consume_streams_in_progress"))
+		}
+		if s.consumeStreams.CompareAndSwap(open, open+1) {
+			return nil
 		}
 	}
 }

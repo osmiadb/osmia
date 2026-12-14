@@ -135,7 +135,8 @@ func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, 
 func (m *pageTestTxn) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) Cancel(keyspace.Receipt) error { return nil }
+func (m *pageTestTxn) NameReceipt(keyspace.Receipt) error { return nil }
+func (m *pageTestTxn) Cancel(keyspace.Receipt) error      { return nil }
 func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }

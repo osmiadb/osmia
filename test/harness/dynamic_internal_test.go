@@ -375,7 +375,7 @@ func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 	emit := StepResult{Count: 1, Rows: [][]Value{{Uint64Value(1), StringValue("x"), StringValue("x"), NullValue()}}}
 	rename := []Step{
 		{SQL: "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING receipt"},
-		{SQL: "CANCEL $p1"},
+		{SQL: "CANCEL ON s RECEIPT $p1"},
 		{SQL: "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + committedReturning},
 	}
 	ops = append(ops,
@@ -618,7 +618,7 @@ func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 func TestRenameAfterCancelRenamesTheEmitsAfterACancel(t *testing.T) {
 	emit := "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE"
 	params := []Value{StringValue("t"), BytesValue([]byte("x")), NullValue(), StringValue("n")}
-	steps := []Step{{SQL: emit, Params: params}, {SQL: "CANCEL $p1", Params: []Value{StringValue("r")}}, {SQL: emit, Params: params}}
+	steps := []Step{{SQL: emit, Params: params}, {SQL: "CANCEL ON s RECEIPT $p1", Params: []Value{StringValue("r")}}, {SQL: emit, Params: params}}
 	got := renameAfterCancel(steps)
 	if *got[0].Params[3].String != "n" || *got[2].Params[3].String != "n"+serialSuffix {
 		t.Errorf("the names are %s and %s, want n and n%s", *got[0].Params[3].String, *got[2].Params[3].String, serialSuffix)

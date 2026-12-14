@@ -14,7 +14,7 @@ import (
 
 // The tests of the checks of the Consumers give the checks committed entries
 // of the state of one Consumer that they write by hand, and the settlements
-// of Settle that succeeded. Each test breaks one rule of a history that
+// of lone settlements that succeeded. Each test breaks one rule of a history that
 // keeps them all, and expects the violation of the invariant of the rule.
 
 // The Consumer of the tests and its definition.
@@ -62,7 +62,7 @@ func (h *consumerHistory) addOp(op Op) {
 	}
 }
 
-// settled records an action of Settle that succeeded on the delivery of
+// settled records a lone settlement that succeeded on the delivery of
 // receipt.
 func (h *consumerHistory) settled(receipt, action string) {
 	h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: len(h.c.consumes), Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
@@ -247,7 +247,7 @@ func expectOnly(t *testing.T, vs []Violation, invariant, want string) {
 }
 
 // keepRules writes a history that keeps the rules: two events wait, the
-// older is delivered first, the newer next, the first is ACKed with Settle,
+// older is delivered first, the newer next, the first is ACKed in a batch of its own,
 // the delivery of the second expires and comes again, and a TERM moves it
 // to the DLQ.
 func keepRules(t *testing.T) *consumerHistory {
@@ -257,7 +257,7 @@ func keepRules(t *testing.T) *consumerHistory {
 	return h
 }
 
-// settleKeepRules records the actions of Settle of keepRules. They come
+// settleKeepRules records the lone settlements of keepRules. They come
 // before the first entry of the history.
 func (h *consumerHistory) settleKeepRules() {
 	h.settled(h.receiptOf("a", 1, 11), SettleAck)
@@ -391,6 +391,78 @@ func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *test
 	expectOnly(t, h.violations(), "TN-2", "still has events of the tenant a")
 }
 
+// purgeWrites returns the writes of the state of the Consumer id that the
+// entry of a PURGE TENANT of the tenant tn makes with the keys of waits
+// earliest waiting events of the tenant: the range of the tenant, the state
+// of the Consumer on the shard, and the keys of the tenant among the oldest
+// events of the DLQs, the earliest waiting events, and the tenants whose
+// SEEK goes on.
+func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logentry.Mutation {
+	t.Helper()
+	span, err := keyspace.ConsumerTenantStateSpan(id, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	age, err := keyspace.ConsumerDLQAgeKey(id, 5, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seek, err := keyspace.ConsumerSeekKey(id, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	muts := []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: span.Start, Upper: span.End},
+		logentry.TablePut{Key: keyspace.ConsumerShardMetaKey(id), Value: []byte{}},
+		logentry.TableDelete{Key: age},
+		logentry.TableDelete{Key: seek},
+	}
+	for n := range waits {
+		wait, err := keyspace.ConsumerWaitDueKey(id, int64(n+1), tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts, logentry.TableDelete{Key: wait})
+	}
+	return muts
+}
+
+// purgeOfConsumers makes a history of the Consumers ids whose entry of the
+// PURGE TENANT of the tenant a makes the writes that purgeWrites gives, with
+// waits[i] earliest waiting events for ids[i]. Before it, each Consumer has a
+// key of the tenant in the range of the tenant.
+func purgeOfConsumers(t *testing.T, ids []uint64, waits []int) *consumerHistory {
+	t.Helper()
+	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT"}}}, Outcome: OK}
+	h := newConsumerHistory(t, purge)
+	tn := tenantOfTest("a")
+	var before, muts []logentry.Mutation
+	for i, id := range ids {
+		h.c.consumers.names[id] = fmt.Sprintf("c%d", id)
+		held, err := keyspace.ConsumerHeldPosKey(id, tn, keyspace.HeldByDLQ, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before = append(before, logentry.TablePut{Key: held, Value: []byte{}})
+		muts = append(muts, purgeWrites(t, id, tn, waits[i])...)
+	}
+	h.entry(-1, before...)
+	h.entry(0, muts...)
+	return h
+}
+
+func TestTheChecksOfTheConsumersCountThePurgeWritesOfEachConsumerApart(t *testing.T) {
+	h := purgeOfConsumers(t, []uint64{1, 2, 3, 4}, []int{1, 1, 1, 1})
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers found violations in a PURGE TENANT that writes 5 keys of each of 4 Consumers: %v", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportAPurgeThatWritesTooManyKeysOfAConsumer(t *testing.T) {
+	h := purgeOfConsumers(t, []uint64{1, 2, 3}, []int{1, 3, 1})
+	expectOnly(t, h.violations(), "TN-2", "writes 7 keys of the state of the Consumer c2")
+}
+
 func TestTheScenesOfTheConsumersCountTheMovesOfTheOrderingKeys(t *testing.T) {
 	h := newConsumerHistory(t)
 	h.settled(h.receiptOf("a", 1, 11), SettleNak)
@@ -442,7 +514,7 @@ func TestTheChecksOfTheConsumersReportAnEffectThatAppearsTwice(t *testing.T) {
 	expectOnly(t, h.violations(), "EV-3", "hold 2 rows of the event with the event ID e1")
 }
 
-// A Settle whose outcome is unknown, as after a kill, can have settled its
+// A lone settlement whose outcome is unknown, as after a kill, can have settled its
 // delivery, and need not have.
 func TestTheChecksOfTheConsumersTakeASettleOfAnUnknownOutcomeForACause(t *testing.T) {
 	h := newConsumerHistory(t)
@@ -455,11 +527,11 @@ func TestTheChecksOfTheConsumersTakeASettleOfAnUnknownOutcomeForACause(t *testin
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 1))
 	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v, and a Settle of an unknown outcome ACKed the first event, and did not run for the second", vs)
+		t.Fatalf("the checks of the Consumers report %v, and a lone settlement of an unknown outcome ACKed the first event, and did not run for the second", vs)
 	}
 }
 
-// A Settle of an ACK whose outcome is unknown does not explain the end of a
+// A lone ACK whose outcome is unknown does not explain the end of a
 // delivery whose deadline passed, which then waits for a redelivery.
 func TestTheChecksOfTheConsumersTakeAnExpiryOverAnACKOfAnUnknownOutcome(t *testing.T) {
 	h := newConsumerHistory(t)
@@ -475,7 +547,7 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverAnACKOfAnUnknownOutcome(t *testi
 	}
 }
 
-// A Settle of a NAK whose outcome is unknown does not explain the end of a
+// A lone NAK whose outcome is unknown does not explain the end of a
 // delivery whose deadline passed either.
 func TestTheChecksOfTheConsumersTakeAnExpiryOverANAKOfAnUnknownOutcome(t *testing.T) {
 	h := newConsumerHistory(t)
@@ -1140,7 +1212,100 @@ func TestTheChecksOfTheConsumersReportARedeliveryThatSkipsADeliverCount(t *testi
 	h.now += 2e6
 	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
 	h.entry(-1, h.inflight("a", 1, "", 3, 12, h.now+1e6, false))
-	expectOnly(t, h.violations(), "EV-1", "again with the deliver_count 3 and the redrive_count 0, after the delivery 1")
+	expectOnly(t, h.violations(), "EV-1", "again with the deliver_count 3, the redrive_count 0, and 0 DEFERs, after the delivery 1")
+}
+
+// deferred returns the write of the event n of the tenant tn in process,
+// deferred after the delivery with the deliver_count count and the token
+// token, with defers DEFERs, until dueAt.
+func (h *consumerHistory) deferred(tn string, n byte, count, token, defers uint64, dueAt int64) logentry.TablePut {
+	h.t.Helper()
+	return h.inflightWith(tn, n, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: dueAt, Token: token, DeliverCount: count, DeferCount: defers})
+}
+
+// A DEFER that commits makes the event wait in the state deferred with one
+// more DEFER and the same deliver_count and redrive_count, below max_defer,
+// and the delivery after it keeps the deliver_count. A DEFER that leaves the
+// event waiting for a redelivery, or that comes at max_defer, breaks EV-4. A
+// DEFER that changes the deliver_count or the redrive_count, and a delivery
+// after a DEFER that counts one more delivery, break EV-1.
+func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// defers is the number of the DEFERs of the delivery 1 with the
+		// token 11, and maxDefer the max_defer of the Consumer, or the
+		// default for 0.
+		defers, maxDefer uint64
+		// after is the event after the DEFER of the delivery 1 with the
+		// token 11, and again its delivery after it.
+		after, again func(h *consumerHistory) logentry.TablePut
+		check, want  string
+	}{
+		{
+			name:  "a DEFER that counts one more delivery",
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 2, 11, 1, h.now) },
+			check: "EV-1", want: "defers the event e1.0 for the Consumer c_test with the deliver_count 2, the redrive_count 0, and 1 DEFERs",
+		},
+		{
+			name: "a DEFER that changes the redrive_count",
+			after: func(h *consumerHistory) logentry.TablePut {
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: h.now, Token: 11, DeliverCount: 1, DeferCount: 1, RedriveCount: 1})
+			},
+			check: "EV-1", want: "defers the event e1.0 for the Consumer c_test with the deliver_count 1, the redrive_count 1, and 1 DEFERs",
+		},
+		{
+			name:   "a DEFER below max_defer",
+			defers: 1, maxDefer: 2,
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 2, h.now) },
+		},
+		{
+			name:   "a DEFER at max_defer",
+			defers: 2, maxDefer: 2,
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 3, h.now) },
+			check: "EV-4", want: "after 2 DEFERs, and max_defer is 2, so the DEFER moves it to the DLQ",
+		},
+		{
+			name:  "a DEFER and a delivery that keeps the deliver_count",
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
+			again: func(h *consumerHistory) logentry.TablePut {
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 12, DeliverCount: 1, DeferCount: 1})
+			},
+		},
+		{
+			name:  "a delivery after a DEFER that counts one more",
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
+			again: func(h *consumerHistory) logentry.TablePut {
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 12, DeliverCount: 2, DeferCount: 1})
+			},
+			check: "EV-1", want: "again with the deliver_count 2, the redrive_count 0, and 1 DEFERs, after the delivery 1 in the state 3",
+		},
+		{
+			name:  "a DEFER that leaves the event waiting for a redelivery",
+			after: func(h *consumerHistory) logentry.TablePut { return h.inflight("a", 1, "", 1, 11, h.now, true) },
+			check: "EV-4", want: "the DEFER of the event e1.0 to the Consumer c_test commits at LSN 3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHistory(t)
+			if tc.maxDefer != 0 {
+				h.c.consumers.defs[testConsumer].MaxDefer = tc.maxDefer
+			}
+			h.settled(h.receiptOf("a", 1, 11), SettleDefer)
+			h.entry(-1, h.pending("a", 1, ""))
+			h.entry(-1, h.delPending("a", 1), h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 11, DeliverCount: 1, DeferCount: tc.defers}))
+			h.entry(-1, tc.after(h))
+			if tc.again != nil {
+				h.entry(-1, tc.again(h))
+			}
+			if tc.check == "" {
+				if vs := h.violations(); len(vs) > 0 {
+					t.Fatalf("the checks of the Consumers report %v", vs)
+				}
+				return
+			}
+			expectOnly(t, h.violations(), tc.check, tc.want)
+		})
+	}
 }
 
 // A REDRIVE that moves events while the Consumer has an event in delivery

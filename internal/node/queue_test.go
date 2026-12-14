@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // createQueue creates the global Queue q with the name name in the
@@ -105,7 +106,7 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 1 {
 			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
 		}
-		w, err := n.Subscribe(t.Context(), "jobs", 0)
+		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,8 +122,8 @@ func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
 		if d.EventID != ([16]byte{0x07, 15: 1}) || d.DeliverCount != 1 || len(d.Payload) != 700<<10 {
 			t.Fatalf("the delivery of the queue is %x with %d deliveries and %d bytes, want the event", d.EventID, d.DeliverCount, len(d.Payload))
 		}
-		if errs := n.Settle(t.Context(), []SettleAction{{Receipt: d.Receipt, Kind: SettleAck}}); errs[0] != nil {
-			t.Fatalf("the ACK of the delivery of the queue = %v", errs[0])
+		if err := settleSQL(t, n, "ACK ON jobs $p1", d.Receipt, tenant.Key{}); err != nil {
+			t.Fatalf("the ACK of the delivery of the queue = %v", err)
 		}
 		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 0 {
 			t.Fatalf("after the ACK the Stream of the queue has %d keys, want none", got)
@@ -144,7 +145,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 		if err := emitQueue(t, n, q, 1, 10); err != nil {
 			t.Fatal(err)
 		}
-		w, err := n.Subscribe(t.Context(), "jobs", 0)
+		w, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +168,7 @@ func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
 				t.Errorf("after the drop of the queue its %s have %d keys, want none", name, got)
 			}
 		}
-		if _, err := n.Subscribe(t.Context(), "jobs", 0); reasonOf(err) != reasons.ObjectNotFound {
+		if _, err := n.Subscribe(t.Context(), "jobs", tenant.Key{}, 0); reasonOf(err) != reasons.ObjectNotFound {
 			t.Fatalf("a subscription to the dropped queue = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})

@@ -23,10 +23,12 @@ UPDATE invoices SET status = 'PAID' WHERE id = 7;
 SELECT * FROM invoices WHERE id <> 0 AND id < $p1 ORDER BY id;
 WITH t AS (SELECT id FROM invoices) SELECT id FROM t;
 DELETE FROM invoices WHERE id = 1 /* a ';' here */;
-CANCEL $p2;
-ACK $p3;
-NAK $p4 DELAY INTERVAL '10 minutes' REASON 'timeout';
-TERM $p5 REASON 'invalid order';
+CANCEL ON s RECEIPT $p2;
+ACK ON w $p3;
+NAK ON w $p4 DELAY INTERVAL '10 minutes' REASON 'timeout';
+DEFER ON w $p6 DELAY INTERVAL '30 seconds';
+TERM ON w $p5 REASON 'invalid order';
+EXTEND ON w DELIVERY 'r';
 SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '2 hours';
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
@@ -127,7 +129,9 @@ func TestParsedInFull(t *testing.T) {
 		statements.Cancel:                true,
 		statements.Ack:                   true,
 		statements.Nak:                   true,
+		statements.Defer:                 true,
 		statements.Term:                  true,
+		statements.ExtendOn:              true,
 		statements.RedriveConsumer:       true,
 		statements.SeekConsumer:          true,
 		statements.TruncateStream:        true,

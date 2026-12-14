@@ -89,6 +89,15 @@ func (d *recordingDB) ControlJob(_ context.Context, req *osmiav1.ControlJobReque
 	return &osmiav1.ControlJobResponse{}, nil
 }
 
+func (d *recordingDB) Extend(_ context.Context, req *osmiav1.ExtendRequest) (*osmiav1.ExtendResponse, error) {
+	target := "delivery " + req.GetDelivery()
+	if req.GetScheduled() != "" {
+		target = "scheduled " + req.GetScheduled()
+	}
+	d.record(withTenant("Extend", req.GetTenant()) + ":" + target + " " + req.GetReceipt())
+	return &osmiav1.ExtendResponse{}, nil
+}
+
 func (d *recordingDB) Control(_ context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
 	d.record("Control:" + req.GetSql())
 	return &osmiav1.ControlResponse{}, nil
@@ -229,6 +238,53 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 				t.Fatalf("script %q: ROLLBACK of the aborted transaction = %v, in a transaction %v", script, err, s.inTx())
 			}
 		}
+	}
+}
+
+// EXTEND ON outside a transaction goes through Extend, with the kind of its
+// lease, its target, its receipt, and the tenant of --tenant. Inside BEGIN
+// and BEGIN CATALOG, it aborts the transaction with INVALID_REQUEST, and
+// sends nothing. It takes no --page-token.
+func TestSessionSendsExtendOnWithExtend(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	ctx := t.Context()
+	for _, sql := range []string{"EXTEND ON w DELIVERY 'r1'", "extend on billing.jobs scheduled 'r''2'"} {
+		if err := s.run(ctx, sql); err != nil {
+			t.Fatalf("run %q: %v", sql, err)
+		}
+	}
+	s.opts.tenant = &osmiav1.TenantKey{Type: "public.acme", Id: "tenant_1"}
+	if err := s.run(ctx, "EXTEND ON q DELIVERY 'r3'"); err != nil {
+		t.Fatalf("run EXTEND ON with --tenant: %v", err)
+	}
+	want := []string{"Extend:delivery w r1", "Extend:scheduled billing.jobs r'2", "Extend(public.acme:tenant_1):delivery q r3"}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls = %v, want %v", rec.calls, want)
+	}
+	s.opts.tenant = nil
+	for _, begin := range []string{"BEGIN", "BEGIN CATALOG"} {
+		rec.calls = nil
+		if err := s.run(ctx, begin); err != nil {
+			t.Fatalf("run %s: %v", begin, err)
+		}
+		err := s.run(ctx, "EXTEND ON w DELIVERY 'r'")
+		se, ok := errors.AsType[*statementError](err)
+		if !ok || !se.aborted || !strings.Contains(err.Error(), "INVALID_REQUEST") || !s.aborted() {
+			t.Fatalf("EXTEND ON after %s = %v, want INVALID_REQUEST that aborts the transaction", begin, err)
+		}
+		for _, call := range rec.calls {
+			if strings.HasPrefix(call, "Extend") || strings.Contains(call, "EXTEND") {
+				t.Fatalf("EXTEND ON after %s sent %q, want nothing", begin, call)
+			}
+		}
+		if err := s.run(ctx, "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec.calls = nil
+	s.pageToken, s.hasPageToken = "tok", true
+	if err := s.run(ctx, "EXTEND ON w DELIVERY 'r'"); err == nil || len(rec.calls) != 0 {
+		t.Fatalf("EXTEND ON with --page-token = %v and the calls %v, want an error and no call", err, rec.calls)
 	}
 }
 

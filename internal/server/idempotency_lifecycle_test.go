@@ -116,6 +116,7 @@ type testServerEnv struct {
 	ln     *pipeListener
 	st     *state
 	hs     *http.Server
+	reg    *metrics.Registry
 	node   *node.Node
 	tr     *http.Transport
 	client osmiav1connect.DatabaseServiceClient
@@ -127,6 +128,13 @@ type testServerEnv struct {
 }
 
 func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
+	t.Helper()
+	return startTestServerWith(t, baseFS, nil)
+}
+
+// startTestServerWith is startTestServer with the Deps that edit changes,
+// when edit is not nil.
+func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps)) *testServerEnv {
 	t.Helper()
 	if baseFS == nil {
 		baseFS = vfs.NewMem()
@@ -142,6 +150,9 @@ func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 		Clock:  clock.Real{},
 		Halt:   h,
 		Disk:   gate,
+	}
+	if edit != nil {
+		edit(&d)
 	}
 	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
 	if err != nil {
@@ -214,6 +225,7 @@ func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 		ln:     ln,
 		st:     st,
 		hs:     hs,
+		reg:    reg,
 		node:   n,
 		tr:     tr,
 		client: client,

@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // createConsumer creates the Consumer def on the Stream stream with the name
@@ -75,7 +76,7 @@ func TestAWorkerGetsTheEventsOfItsConsumer(t *testing.T) {
 		def.ID = sid
 		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
 		emitEvents(t, n, sid, *def, "", 3)
-		w, err := n.Subscribe(t.Context(), "w", 0)
+		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,7 +145,7 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 		def := catalog.NewStream(0)
 		def.ID = createStream(t, n, "jobs", *def)
 		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
-		w, err := n.Subscribe(t.Context(), "public.w", 0)
+		w, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +156,7 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 		if err := w.AddCredits(1); !hasReasonOf(err, reasons.InvalidRequest) {
 			t.Fatalf("a credit past the largest uint64 = %v, want INVALID_REQUEST", err)
 		}
-		if _, err := n.Subscribe(t.Context(), "nope.w", 0); !hasReasonOf(err, reasons.ObjectNotFound) {
+		if _, err := n.Subscribe(t.Context(), "nope.w", tenant.Key{}, 0); !hasReasonOf(err, reasons.ObjectNotFound) {
 			t.Fatalf("a subscription of a Consumer in a namespace that does not exist = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})
@@ -165,53 +166,6 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 func hasReasonOf(err error, r reasons.Error) bool {
 	e, ok := errors.AsType[*dberr.Error](err)
 	return ok && e.Reason() == r
-}
-
-// Settle applies each action in its own entry, and gives each its result:
-// an action whose receipt is not valid for it fails alone.
-func TestSettleGivesEachActionItsResult(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		clk := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, clk, nil)
-		def := catalog.NewStream(0)
-		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
-		emitEvents(t, n, def.ID, *def, "", 2)
-		emitEvents(t, n, def.ID, *def, "tenant-a", 1)
-		w, err := n.Subscribe(t.Context(), "w", 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer w.Close()
-		if err := w.AddCredits(3); err != nil {
-			t.Fatal(err)
-		}
-		n.o.Executor.RunUntilQuiet()
-		var ds []Delivered
-		for range 3 {
-			d, err := w.Next(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			ds = append(ds, d)
-		}
-		errs := n.Settle(t.Context(), []SettleAction{
-			{Receipt: ds[0].Receipt, Kind: SettleAck},
-			{Receipt: ds[0].Receipt, Kind: SettleAck},
-			{Receipt: ds[1].Receipt, Kind: SettleCancel},
-			{Receipt: "nope", Kind: SettleAck},
-			{Receipt: ds[2].Receipt, Kind: SettleNak, HasDelay: true, Delay: 25 * time.Hour},
-			{Receipt: ds[2].Receipt, Kind: SettleTerm, HasReason: true, Reason: strings.Repeat("r", 1025)},
-			{Receipt: ds[2].Receipt, Kind: SettleTerm, HasReason: true, Reason: "bad"},
-		})
-		ok := reasons.Error{}
-		want := []reasons.Error{ok, reasons.ReceiptInvalid, reasons.ReceiptInvalid, reasons.ReceiptInvalid, reasons.InvalidValue, reasons.InvalidValue, ok}
-		for i, err := range errs {
-			if (want[i] == ok) != (err == nil) || (err != nil && !hasReasonOf(err, want[i])) {
-				t.Errorf("the result %d of Settle = %v, want %v", i, err, want[i].Reason())
-			}
-		}
-	})
 }
 
 // The pass of the transitions takes the events from before a Consumer that
@@ -242,7 +196,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err != nil || !found || !meta.BackfillDone {
 			t.Fatalf("after the pass the state of the Consumer on the shard is %+v, %v, %v, want the backfill done", meta, found, err)
 		}
-		w, err := n.Subscribe(t.Context(), "w", 0)
+		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -314,7 +268,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 				hookErr = fmt.Errorf("emit in the hook = %+v: %w", ans, err)
 			}
 		}
-		w, err := n.Subscribe(t.Context(), "w", 0)
+		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -344,9 +298,10 @@ func (closedJournal) Append(context.Context, []byte) (logentry.Ticket, error) {
 
 func (closedJournal) WaitCommitted(context.Context, logentry.Ticket) error { return journal.ErrClosed }
 
-// Settle gives LEADER_UNAVAILABLE to the actions on a shard that takes no
-// entry, and the actions on the other shards take effect.
-func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
+// Extend runs on the shard of the partition of the request alone: on a
+// shard that takes no entry it fails with LEADER_UNAVAILABLE, and a lease of
+// another partition keeps its shard.
+func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
@@ -355,23 +310,7 @@ func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
 		emitEvents(t, n, def.ID, *def, "", 1)
 		emitEvents(t, n, def.ID, *def, "tenant-a", 1)
-		w, err := n.Subscribe(t.Context(), "w", 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.AddCredits(2); err != nil {
-			t.Fatal(err)
-		}
-		n.o.Executor.RunUntilQuiet()
-		byTenant := map[string]Delivered{}
-		for range 2 {
-			d, err := w.Next(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			byTenant[d.Tenant] = d
-		}
-		w.Close()
+		byTenant := deliverAll(t, n, "w", tenant.Key{}, 2)
 		sh := shardOf(n, "tenant-a")
 		views := sh.machine.Views()
 		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
@@ -379,15 +318,12 @@ func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
-		errs := n.Settle(t.Context(), []SettleAction{
-			{Receipt: byTenant["tenant-a"].Receipt, Kind: SettleAck},
-			{Receipt: byTenant[""].Receipt, Kind: SettleAck},
-		})
-		if !hasReasonOf(errs[0], reasons.LeaderUnavailable) || errs[1] != nil {
-			t.Fatalf("Settle with one shard that takes no entry = %v, want LEADER_UNAVAILABLE for its action alone", errs)
+		a := byTenant["tenant-a"]
+		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
+			t.Fatalf("Extend on the shard that takes no entry = %v, want LEADER_UNAVAILABLE", err)
 		}
-		if errs := n.Settle(t.Context(), []SettleAction{{Receipt: byTenant[""].Receipt, Kind: SettleAck}}); !hasReasonOf(errs[0], reasons.ReceiptInvalid) {
-			t.Fatalf("a second ACK on the shard that took the first = %v, want RECEIPT_INVALID", errs[0])
+		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Receipt: byTenant[""].Receipt}, 0); err != nil {
+			t.Fatalf("Extend on the Global Shard = %v, want nil", err)
 		}
 	})
 }
@@ -407,7 +343,7 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		id := createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
 		emitEvents(t, n, def.ID, *def, "", 1)
-		w, err := n.Subscribe(t.Context(), "w", 0)
+		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

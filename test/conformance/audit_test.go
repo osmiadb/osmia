@@ -118,7 +118,7 @@ func auditInterceptor(t *testing.T, e entryPoint, checkReadOnly bool) connect.Cl
 }
 
 func isMutatingRPC(procedure string) bool {
-	return strings.HasSuffix(procedure, "/Settle") ||
+	return strings.HasSuffix(procedure, "/Extend") ||
 		strings.HasSuffix(procedure, "/Control") ||
 		strings.HasSuffix(procedure, "/AdvanceClock")
 }
@@ -221,7 +221,7 @@ func newReadOnlyAdminClient(t *testing.T, s *osmiaServer) *client {
 // startReadOnlyIn runs a read-only scenario sharing ONE server per declared
 // configuration: setup runs once per configuration, all (entryPoint, sendMode)
 // subtests for that configuration run in parallel against the shared server
-// (with Settle/Control/AdvanceClock blocked by the client interceptor), and
+// (with Extend/Control/AdvanceClock blocked by the client interceptor), and
 // t.Cleanup asserts via /metrics that zero writes or DDL committed after setup.
 func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *client)) {
 	t.Helper()

@@ -11,26 +11,29 @@ func TestSettleStatements(t *testing.T) {
 	for _, tt := range []struct {
 		sql, want string
 	}{
-		{"ACK $p1", "(ack $p1)"},
+		{"ACK ON w $p1", "(ack (on w) $p1)"},
 		{"ACK ON email_worker $receipt", "(ack (on email_worker) $receipt)"},
 		{"NAK ON billing.worker $receipt DELAY INTERVAL '10 minutes' REASON 'timeout'", "(nak (on billing.worker) $receipt (delay (INTERVAL '10 minutes')) (reason 'timeout'))"},
 		{"TERM ON billing.worker $receipt REASON 'poison'", "(term (on billing.worker) $receipt (reason 'poison'))"},
-		{"ack 'abc';", "(ack 'abc')"},
-		{"ACK (SELECT receipt FROM jobs WHERE id = $p1)", "(ack (subquery (query (select [receipt] (from jobs) (where (= id $p1))))))"},
-		{"NAK $p1", "(nak $p1)"},
-		{"NAK $p1 DELAY INTERVAL '10 minutes'", "(nak $p1 (delay (INTERVAL '10 minutes')))"},
-		{"NAK $p1 REASON 'payment API timeout'", "(nak $p1 (reason 'payment API timeout'))"},
-		{"nak $p1 delay $p2 reason $p3 || 'x';", "(nak $p1 (delay $p2) (reason (|| $p3 'x')))"},
-		{"NAK $p1 DELAY NULL REASON NULL", "(nak $p1 (delay NULL) (reason NULL))"},
-		{"TERM $p1", "(term $p1)"},
-		{"TERM $p1 REASON 'invalid order'", "(term $p1 (reason 'invalid order'))"},
-		{"EXPLAIN NAK $p1 DELAY $p2", "(explain (nak $p1 (delay $p2)))"},
+		{"ack on w 'abc';", "(ack (on w) 'abc')"},
+		{"ACK ON w (SELECT receipt FROM jobs WHERE id = $p1)", "(ack (on w) (subquery (query (select [receipt] (from jobs) (where (= id $p1))))))"},
+		{"NAK ON w $p1", "(nak (on w) $p1)"},
+		{"NAK ON w $p1 DELAY INTERVAL '10 minutes'", "(nak (on w) $p1 (delay (INTERVAL '10 minutes')))"},
+		{"NAK ON w $p1 REASON 'payment API timeout'", "(nak (on w) $p1 (reason 'payment API timeout'))"},
+		{"nak on w $p1 delay $p2 reason $p3 || 'x';", "(nak (on w) $p1 (delay $p2) (reason (|| $p3 'x')))"},
+		{"NAK ON w $p1 DELAY NULL REASON NULL", "(nak (on w) $p1 (delay NULL) (reason NULL))"},
+		{"DEFER ON billing_worker $receipt DELAY INTERVAL '30 seconds'", "(defer (on billing_worker) $receipt (delay (INTERVAL '30 seconds')))"},
+		{"DEFER ON q $p1 DELAY $p2 REASON 'rate limited'", "(defer (on q) $p1 (delay $p2) (reason 'rate limited'))"},
+		{"TERM ON w $p1", "(term (on w) $p1)"},
+		{"TERM ON w $p1 REASON 'invalid order'", "(term (on w) $p1 (reason 'invalid order'))"},
+		{"EXPLAIN NAK ON w $p1 DELAY $p2", "(explain (nak (on w) $p1 (delay $p2)))"},
 		// The words of the statements are not reserved: each is a name where
 		// the grammar does not expect it.
-		{"ACK ack", "(ack ack)"},
-		{"NAK delay DELAY reason REASON nak", "(nak delay (delay reason) (reason nak))"},
-		{"TERM term REASON reason", "(term term (reason reason))"},
-		{"SELECT ack, nak, term, delay, reason FROM term", "(query (select [ack, nak, term, delay, reason] (from term)))"},
+		{"ACK ON ack ack", "(ack (on ack) ack)"},
+		{"NAK ON nak delay DELAY reason REASON nak", "(nak (on nak) delay (delay reason) (reason nak))"},
+		{"DEFER ON defer defer DELAY delay", "(defer (on defer) defer (delay delay))"},
+		{"TERM ON term term REASON reason", "(term (on term) term (reason reason))"},
+		{"SELECT ack, nak, defer, term, delay, reason FROM term", "(query (select [ack, nak, defer, term, delay, reason] (from term)))"},
 	} {
 		parsed, err := Parse(tt.sql)
 		if err != nil {
@@ -43,8 +46,9 @@ func TestSettleStatements(t *testing.T) {
 	}
 }
 
-// An ACK takes neither DELAY nor REASON, and a TERM takes no DELAY. A NAK
-// takes DELAY before REASON.
+// Each settlement names its target with ON. An ACK takes neither DELAY nor
+// REASON, and a TERM takes no DELAY. A NAK takes DELAY before REASON, and a
+// DEFER always takes DELAY.
 func TestSettleStatementErrors(t *testing.T) {
 	for _, tt := range []struct {
 		sql string
@@ -52,18 +56,24 @@ func TestSettleStatementErrors(t *testing.T) {
 		// sql, or "" for the end of the statement.
 		at, message string
 	}{
-		{"ACK", "", "expected an expression, found the end of the statement"},
-		{"ACK $p1 REASON 'x'", "REASON", "expected the end of the statement, found a name"},
-		{"ACK $p1 DELAY INTERVAL '1 minute'", "DELAY", "expected the end of the statement, found a name"},
-		{"ACK $p1, $p2", ",", "expected the end of the statement, found ','"},
-		{"NAK", "", "expected an expression, found the end of the statement"},
-		{"NAK $p1 DELAY", "", "expected an expression, found the end of the statement"},
-		{"NAK $p1 REASON", "", "expected an expression, found the end of the statement"},
-		{"NAK $p1 REASON 'x' DELAY $p2", "DELAY", "expected the end of the statement, found a name"},
-		{"NAK $p1 DELAY $p2 DELAY $p3", "DELAY", "expected the end of the statement, found a name"},
-		{"TERM", "", "expected an expression, found the end of the statement"},
-		{"TERM $p1 DELAY $p2", "DELAY", "expected the end of the statement, found a name"},
-		{"TERM $p1 REASON $p2 REASON $p3", "REASON", "expected the end of the statement, found a name"},
+		{"ACK", "", "expected ON, found the end of the statement"},
+		{"ACK $p1", "$p1", "expected ON, found a parameter"},
+		{"ACK ON w", "", "expected an expression, found the end of the statement"},
+		{"ACK ON $p1", "$p1", "expected the name of a consumer or a queue, found a parameter"},
+		{"ACK ON w $p1 REASON 'x'", "REASON", "expected the end of the statement, found a name"},
+		{"ACK ON w $p1 DELAY INTERVAL '1 minute'", "DELAY", "expected the end of the statement, found a name"},
+		{"ACK ON w $p1, $p2", ",", "expected the end of the statement, found ','"},
+		{"NAK $p1", "$p1", "expected ON, found a parameter"},
+		{"NAK ON w $p1 DELAY", "", "expected an expression, found the end of the statement"},
+		{"NAK ON w $p1 REASON", "", "expected an expression, found the end of the statement"},
+		{"NAK ON w $p1 REASON 'x' DELAY $p2", "DELAY", "expected the end of the statement, found a name"},
+		{"NAK ON w $p1 DELAY $p2 DELAY $p3", "DELAY", "expected the end of the statement, found a name"},
+		{"DEFER ON w $p1", "", "expected DELAY, found the end of the statement"},
+		{"DEFER ON w $p1 REASON 'x'", "REASON", "expected DELAY, found a name"},
+		{"DEFER $p1 DELAY $p2", "$p1", "expected ON, found a parameter"},
+		{"TERM $p1", "$p1", "expected ON, found a parameter"},
+		{"TERM ON w $p1 DELAY $p2", "DELAY", "expected the end of the statement, found a name"},
+		{"TERM ON w $p1 REASON $p2 REASON $p3", "REASON", "expected the end of the statement, found a name"},
 	} {
 		off := len(tt.sql)
 		if tt.at != "" {
@@ -73,17 +83,57 @@ func TestSettleStatementErrors(t *testing.T) {
 	}
 }
 
-// TestSettlePositions checks the offsets of the nodes of ACK, NAK, and TERM,
-// which an error of a later stage reports in sqlOffset, and their kinds.
+// TestSettlePositions checks the offsets of the nodes of ACK, NAK, DEFER,
+// and TERM, which an error of a later stage reports in sqlOffset, and their
+// kinds.
 func TestSettlePositions(t *testing.T) {
-	const nak = "  NAK $p1 DELAY 1 REASON 2"
+	const nak = "  NAK ON w $p1 DELAY 1 REASON 2"
 	parsed, err := Parse(nak)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := parsed.Statement.(*Settle)
-	if s.Kind() != statements.Nak || s.Pos() != 2 || s.Receipt.Pos() != 6 || s.Delay.Pos() != 16 || s.Reason.Pos() != 25 {
-		t.Errorf("%q: the kind %s and the offsets %d, %d, %d, %d, want NAK and 2, 6, 16, 25", nak, s.Kind(), s.Pos(), s.Receipt.Pos(), s.Delay.Pos(), s.Reason.Pos())
+	if s.Kind() != statements.Nak || s.Pos() != 2 || s.Target.Pos() != 9 || s.Receipt.Pos() != 11 || s.Delay.Pos() != 21 || s.Reason.Pos() != 30 {
+		t.Errorf("%q: the kind %s and the offsets %d, %d, %d, %d, %d, want NAK and 2, 9, 11, 21, 30", nak, s.Kind(), s.Pos(), s.Target.Pos(), s.Receipt.Pos(), s.Delay.Pos(), s.Reason.Pos())
+	}
+}
+
+// EXTEND ON names its target and the kind of the lease, and takes the
+// receipt as a string literal alone.
+func TestExtendOnStatements(t *testing.T) {
+	for _, tt := range []struct {
+		sql, want string
+	}{
+		{"EXTEND ON billing_worker DELIVERY 'r1'", `(extend (on billing_worker) (delivery "r1"))`},
+		{"extend on billing.jobs scheduled 'it''s';", `(extend (on billing.jobs) (scheduled "it's"))`},
+		{"SELECT extend FROM extend", "(query (select [extend] (from extend)))"},
+	} {
+		parsed, err := Parse(tt.sql)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", tt.sql, err)
+			continue
+		}
+		if got := dump(parsed.Statement); got != tt.want {
+			t.Errorf("%s:\n got %s\nwant %s", tt.sql, got, tt.want)
+		}
+		if k := parsed.Statement.Kind(); strings.HasPrefix(tt.want, "(extend") && k != statements.ExtendOn {
+			t.Errorf("%s: the kind %s, want EXTEND ON", tt.sql, k)
+		}
+	}
+	for _, tt := range []struct {
+		sql, at, message string
+	}{
+		{"EXTEND ON w", "", "expected DELIVERY or SCHEDULED, found the end of the statement"},
+		{"EXTEND ON w LEASE 'r'", "LEASE", "expected DELIVERY or SCHEDULED, found a name"},
+		{"EXTEND ON w DELIVERY $p1", "$p1", "expected a string literal, found a parameter"},
+		{"EXTEND ON w DELIVERY 'r' || 'x'", "||", "expected the end of the statement, found '||'"},
+		{"EXTEND ON w DELIVERY", "", "expected a string literal, found the end of the statement"},
+	} {
+		off := len(tt.sql)
+		if tt.at != "" {
+			off = strings.LastIndex(tt.sql, tt.at)
+		}
+		checkError(t, tt.sql, "SQL_SYNTAX", off, tt.message)
 	}
 }
 

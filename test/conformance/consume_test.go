@@ -21,8 +21,9 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// The tests in this file attach workers to Consumers with Consume, and
-// settle the deliveries with Settle. Consume is a gRPC stream, so these tests
+// The tests in this file attach workers to Consumers with Consume, settle
+// the deliveries with ACK, NAK, and TERM ON the Consumer, and extend them
+// with Extend. Consume is a gRPC stream, so these tests
 // run on the gRPC entry point. The deliveries come when the server sends
 // them, so a reader holds each stream, and a test waits for the deliveries
 // on real time.
@@ -40,6 +41,10 @@ const (
 // consumeStream is a stream of Consume and what its reader received.
 type consumeStream struct {
 	stream osmiav1connect.DatabaseServiceConsumeClientStream
+	// target is the target of SubscribeInit, which the reader records as
+	// the lease of each receipt in leases.
+	target string
+	leases *sync.Map
 	mu     sync.Mutex
 	got    []*osmiav1.DeliveredMessage
 	err    error
@@ -58,11 +63,21 @@ func (s *consumeStream) close(t *testing.T) {
 }
 
 // consume opens a stream of Consume through c, and subscribes it to the
-// Consumer name. The stream closes at the end of the test.
+// Consumer or the Queue name. The stream closes at the end of the test.
 func (c *client) consume(t *testing.T, name string) *consumeStream {
 	t.Helper()
+	return c.consumeFor(t, name, "")
+}
+
+// consumeFor opens a stream of Consume as consume does, for the events of
+// the tenant alone, or of every tenant when tenant is empty.
+func (c *client) consumeFor(t *testing.T, name, tenant string) *consumeStream {
+	t.Helper()
 	s := c.openConsume(t)
-	s.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: name}}})
+	s.mu.Lock()
+	s.target = name
+	s.mu.Unlock()
+	s.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: name, Tenant: tenantKey(tenant)}}})
 	return s
 }
 
@@ -82,7 +97,7 @@ func (c *client) openConsumeIn(t *testing.T, ctx context.Context) *consumeStream
 		t.Fatalf("open a stream of Consume: %v", err)
 	}
 	done := make(chan struct{})
-	s := &consumeStream{stream: stream, done: done}
+	s := &consumeStream{stream: stream, done: done, leases: &c.leases}
 	//testcheck:allow the server sends the deliveries outside the test, so a reader holds the stream
 	go func() {
 		defer close(done)
@@ -94,7 +109,9 @@ func (c *client) openConsumeIn(t *testing.T, ctx context.Context) *consumeStream
 				s.mu.Unlock()
 				return
 			}
-			s.got = append(s.got, res.GetMessage())
+			msg := res.GetMessage()
+			s.got = append(s.got, msg)
+			s.leases.Store(msg.GetReceipt(), lease{target: s.target, tenant: msg.GetTenant()})
 			s.mu.Unlock()
 		}
 	}()
@@ -185,55 +202,113 @@ func (s *consumeStream) end(t *testing.T) error {
 	}
 }
 
-// settleAction returns an action of Settle on the receipt.
-func ackAction(receipt string) *osmiav1.SettleAction {
-	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Ack{Ack: &osmiav1.Ack{}}}
+// lease names the target and the partition of a receipt.
+type lease struct {
+	target string
+	tenant *osmiav1.TenantKey
 }
 
-func nakAction(receipt string, delay *durationpb.Duration, reason string) *osmiav1.SettleAction {
-	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Nak{Nak: &osmiav1.Nak{Delay: delay, Reason: reason}}}
+// settleAction is one settlement, CANCEL, or extension of a receipt, which
+// settleReasons sends in a request of its own.
+type settleAction struct {
+	// kind is "ACK", "NAK", "TERM", "CANCEL", or "EXTEND".
+	kind    string
+	receipt string
+	delay   *durationpb.Duration
+	reason  string
+	// on is the lease of the receipt when the test names it, and nil for
+	// the lease that a stream of Consume of the client received. scheduled
+	// says that an EXTEND extends a scheduled event, not a delivery.
+	on        *lease
+	scheduled bool
 }
 
-func termAction(receipt, reason string) *osmiav1.SettleAction {
-	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Term{Term: &osmiav1.Term{Reason: reason}}}
+func ackAction(receipt string) *settleAction { return &settleAction{kind: "ACK", receipt: receipt} }
+
+func nakAction(receipt string, delay *durationpb.Duration, reason string) *settleAction {
+	return &settleAction{kind: "NAK", receipt: receipt, delay: delay, reason: reason}
 }
 
-func extendAction(receipt string) *osmiav1.SettleAction {
-	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Extend{Extend: &osmiav1.Extend{}}}
+func termAction(receipt, reason string) *settleAction {
+	return &settleAction{kind: "TERM", receipt: receipt, reason: reason}
 }
 
-func cancelAction(receipt string) *osmiav1.SettleAction {
-	return &osmiav1.SettleAction{Receipt: receipt, Action: &osmiav1.SettleAction_Cancel{Cancel: &osmiav1.Cancel{}}}
+func extendAction(receipt string) *settleAction {
+	return &settleAction{kind: "EXTEND", receipt: receipt}
 }
 
-// settleReasons calls Settle with the actions, and returns the error_reason
-// of each result. It fails the test when the RPC fails.
-func (c *client) settleReasons(t *testing.T, actions ...*osmiav1.SettleAction) []string {
+// cancelAction returns the CANCEL of the scheduled event of the receipt, of
+// the Stream or the Queue target, with the tenant.
+func cancelAction(receipt, target, tenant string) *settleAction {
+	return &settleAction{kind: "CANCEL", receipt: receipt, on: &lease{target: target, tenant: tenantKey(tenant)}}
+}
+
+// extendScheduled returns the extension of the scheduled event of the
+// receipt, of the Stream or the Queue target, with the tenant.
+func extendScheduled(receipt, target, tenant string) *settleAction {
+	return &settleAction{kind: "EXTEND", receipt: receipt, on: &lease{target: target, tenant: tenantKey(tenant)}, scheduled: true}
+}
+
+// onLease returns a with the lease of the target and the tenant, for a
+// receipt that no stream of Consume of the client received.
+func (a *settleAction) onLease(target, tenant string) *settleAction {
+	a.on = &lease{target: target, tenant: tenantKey(tenant)}
+	return a
+}
+
+// settleReasons sends each action in a request of its own, and returns the
+// reason of the failure of each, or "" for an action that took effect: an
+// ACK, a NAK, a TERM, or a CANCEL in a batch of the partition of its
+// receipt, which names the target, and an EXTEND with Extend.
+func (c *client) settleReasons(t *testing.T, actions ...*settleAction) []string {
 	t.Helper()
-	res, err := c.db.Settle(t.Context(), &osmiav1.SettleRequest{Actions: actions})
-	if err != nil {
-		t.Fatalf("Settle of %d actions: %v", len(actions), err)
-	}
-	if len(res.GetResults()) != len(actions) {
-		t.Fatalf("Settle of %d actions returned %d results", len(actions), len(res.GetResults()))
-	}
 	out := make([]string, len(actions))
-	for i, r := range res.GetResults() {
-		if r.GetReceipt() != actions[i].GetReceipt() {
-			t.Errorf("the result %d of Settle has the receipt %q, want %q", i, r.GetReceipt(), actions[i].GetReceipt())
+	for i, a := range actions {
+		l := a.on
+		if l == nil {
+			v, ok := c.leases.Load(a.receipt)
+			if !ok {
+				t.Fatalf("the action %d names a receipt that no stream of Consume of the client received; name its lease", i)
+			}
+			got := v.(lease)
+			l = &got
 		}
-		out[i] = r.GetErrorReason()
+		var err error
+		switch a.kind {
+		case "EXTEND":
+			req := &osmiav1.ExtendRequest{Tenant: l.tenant, Receipt: a.receipt, Target: &osmiav1.ExtendRequest_Delivery{Delivery: l.target}}
+			if a.scheduled {
+				req.Target = &osmiav1.ExtendRequest_Scheduled{Scheduled: l.target}
+			}
+			_, err = c.db.Extend(t.Context(), req)
+		case "CANCEL":
+			_, err = c.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: l.tenant, Steps: []*osmiav1.SqlStep{sqlStep("CANCEL ON "+l.target+" RECEIPT $p1", stringValue(a.receipt))}})
+		default:
+			sql, params := a.kind+" ON "+l.target+" $p1", []*osmiav1.Value{stringValue(a.receipt)}
+			if a.delay != nil {
+				sql += " DELAY $p2"
+				params = append(params, intervalValue(a.delay.GetSeconds(), a.delay.GetNanos()))
+			}
+			if a.reason != "" {
+				sql += fmt.Sprintf(" REASON $p%d", len(params)+1)
+				params = append(params, stringValue(a.reason))
+			}
+			_, err = c.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: l.tenant, Steps: []*osmiav1.SqlStep{sqlStep(sql, params...)}})
+		}
+		if err != nil {
+			out[i] = outcomeOf(t, a.kind, nil, err).reason
+		}
 	}
 	return out
 }
 
-// settleOK calls Settle with the actions, and fails the test unless each
-// takes effect.
-func (c *client) settleOK(t *testing.T, actions ...*osmiav1.SettleAction) {
+// settleOK sends the actions as settleReasons does, and fails the test
+// unless each takes effect.
+func (c *client) settleOK(t *testing.T, actions ...*settleAction) {
 	t.Helper()
 	for i, r := range c.settleReasons(t, actions...) {
 		if r != "" {
-			t.Fatalf("the action %d of Settle failed with %s, want success", i, r)
+			t.Fatalf("the action %d, %s, failed with %s, want success", i, actions[i].kind, r)
 		}
 	}
 }
@@ -354,7 +429,7 @@ func TestConsumeRefusesAStreamThatBreaksItsForm(t *testing.T) {
 		failsWith(t, "a stream that begins with PullCredit", first.end(t), connect.CodeInvalidArgument, "INVALID_REQUEST")
 
 		second := cl.consume(t, "w")
-		second.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "w"}}})
+		second.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "w"}}})
 		failsWith(t, "a stream with two SubscribeInit", second.end(t), connect.CodeInvalidArgument, "INVALID_REQUEST")
 
 		empty := cl.consume(t, "w")
@@ -446,8 +521,8 @@ func TestAWorkQueueConsumerTakesTheEventsThatNoConsumerTook(t *testing.T) {
 			t.Fatalf("the Consumer got %q, want a.three", three.GetType())
 		}
 		cl.execDDL(t, sqlStep("DROP CONSUMER a"))
-		if got := cl.settleReasons(t, ackAction(three.GetReceipt())); got[0] != "RECEIPT_INVALID" {
-			t.Errorf("an ACK after the drop of the Consumer = %s, want RECEIPT_INVALID", got[0])
+		if got := cl.settleReasons(t, ackAction(three.GetReceipt())); got[0] != "OBJECT_NOT_FOUND" {
+			t.Errorf("an ACK on the dropped Consumer = %s, want OBJECT_NOT_FOUND", got[0])
 		}
 		cl.execDDL(t, sqlStep("CREATE CONSUMER again ON q (filter = 'a.#')"))
 		again := cl.consume(t, "again")
@@ -729,14 +804,14 @@ func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 	}))
 }
 
-// EXTEND of the receipt of a scheduled event of VISIBLE AFTER moves its
-// visible_at to the time of the EXTEND plus its period. An event of VISIBLE
-// AT has no period, so EXTEND of its receipt fails with RECEIPT_INVALID, and
-// an EXTEND whose visible_at would pass the last TIMESTAMP fails with
-// VALUE_OUT_OF_RANGE. CANCEL of the receipt deletes the event. A receipt of a
-// scheduled event does not settle, and a receipt of a delivery does not
-// cancel.
-func TestSettleExtendsAndCancelsScheduledEvents(t *testing.T) {
+// Extend of the receipt of a scheduled event of VISIBLE AFTER moves its
+// visible_at to the time of the Extend plus its period. An event of VISIBLE
+// AT has no period, so Extend of its receipt fails with RECEIPT_INVALID, and
+// an Extend whose visible_at would pass the last TIMESTAMP fails with
+// VALUE_OUT_OF_RANGE. CANCEL ON the Stream with the receipt deletes the
+// event. A receipt of a scheduled event does not settle, and the extension
+// of a delivery does not take it.
+func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -745,7 +820,7 @@ func TestSettleExtendsAndCancelsScheduledEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, now, adv := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER w ON ev"))
 			res := cl.sendNotRecorded(t, inTenant("",
 				sqlStep("EMIT INTO ev TYPE 'after' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
 				sqlStep("EMIT INTO ev TYPE 'at' PAYLOAD X'' VISIBLE AT $p1 RETURNING receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
@@ -754,44 +829,76 @@ func TestSettleExtendsAndCancelsScheduledEvents(t *testing.T) {
 			)).GetResults()
 			after, at, cancel, far := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue(), receiptOf(t, res[3]).GetStringValue()
 			adv(5 * time.Second)
-			if got := cl.settleReasons(t, extendAction(after), extendAction(at), cancelAction(cancel), ackAction(after), nakAction(at, nil, "")); !slices.Equal(got, []string{"", "RECEIPT_INVALID", "", "RECEIPT_INVALID", "RECEIPT_INVALID"}) {
-				t.Errorf("the settlements of the scheduled events = %q", got)
+			got := cl.settleReasons(t, extendScheduled(after, "ev", ""), extendScheduled(at, "ev", ""), cancelAction(cancel, "ev", ""),
+				ackAction(after).onLease("w", ""), nakAction(at, nil, "").onLease("w", ""), extendAction(after).onLease("w", ""))
+			if want := []string{"", "RECEIPT_INVALID", "", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID"}; !slices.Equal(got, want) {
+				t.Errorf("the leases of the scheduled events = %q, want %q", got, want)
 			}
 			adv(6 * time.Second)
 			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, nil, true)
 			adv(5 * time.Second)
 			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("after"))
-			if got := cl.settleReasons(t, extendAction(after), cancelAction(cancel)); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
-				t.Errorf("EXTEND and CANCEL of an event that is visible or canceled = %q, want RECEIPT_INVALID", got)
+			if got := cl.settleReasons(t, extendScheduled(after, "ev", ""), cancelAction(cancel, "ev", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+				t.Errorf("Extend and CANCEL of an event that is visible or canceled = %q, want RECEIPT_INVALID", got)
 			}
 			adv(3 * 24 * time.Hour)
-			if got := cl.settleReasons(t, extendAction(far)); got[0] != "VALUE_OUT_OF_RANGE" {
-				t.Errorf("an EXTEND past the last TIMESTAMP = %s, want VALUE_OUT_OF_RANGE", got[0])
+			if got := cl.settleReasons(t, extendScheduled(far, "ev", "")); got[0] != "VALUE_OUT_OF_RANGE" {
+				t.Errorf("an Extend past the last TIMESTAMP = %s, want VALUE_OUT_OF_RANGE", got[0])
 			}
 		},
 	})
 }
 
-// A request of Settle has at least one action, and each action sets one
-// action. A receipt that is not a receipt fails in its own result.
-func TestSettleRefusesARequestThatBreaksItsForm(t *testing.T) {
+// Extend checks the request and its target before its receipt. An empty
+// receipt fails with INVALID_VALUE, and a request with no target with
+// INVALID_REQUEST. A target that is no Consumer and no Queue for a
+// delivery, or no Stream and no Queue for a scheduled event, fails with
+// OBJECT_NOT_FOUND, and a tenant that is not in the partition of the
+// target with INVALID_REQUEST: a tenant of its tenant type for a target
+// with TENANT KEY, and none for a global typed target. Then a string that
+// is not a receipt fails with RECEIPT_INVALID.
+func TestExtendRefusesARequestThatBreaksItsForm(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   NoTransactions("the scenario sends no transactions"),
+		send:   BatchOnly("the scenario sends DDL alone"),
 		run: func(t *testing.T, c combination) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
-			for _, req := range []*osmiav1.SettleRequest{
-				{},
-				{Actions: []*osmiav1.SettleAction{{Receipt: "x"}}},
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE STREAM s"), sqlStep("CREATE CONSUMER w ON s"),
+				sqlStep("CREATE QUEUE tq (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE QUEUE gq (a INT64)"), sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+			delivery := func(target string) *osmiav1.ExtendRequest_Delivery {
+				return &osmiav1.ExtendRequest_Delivery{Delivery: target}
+			}
+			scheduled := func(target string) *osmiav1.ExtendRequest_Scheduled {
+				return &osmiav1.ExtendRequest_Scheduled{Scheduled: target}
+			}
+			for _, tc := range []struct {
+				name string
+				req  *osmiav1.ExtendRequest
+				code connect.Code
+				want string
+			}{
+				{"no field", &osmiav1.ExtendRequest{}, connect.CodeInvalidArgument, "INVALID_VALUE"},
+				{"an empty receipt", &osmiav1.ExtendRequest{Target: delivery("w")}, connect.CodeInvalidArgument, "INVALID_VALUE"},
+				{"no target", &osmiav1.ExtendRequest{Receipt: "x"}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+				{"a delivery of no object", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("missing")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
+				{"a delivery of a Stream", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("s")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
+				{"a delivery of a table", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("t")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
+				{"a scheduled event of a Consumer", &osmiav1.ExtendRequest{Receipt: "x", Target: scheduled("w")}, connect.CodeNotFound, "OBJECT_NOT_FOUND"},
+				{"a Queue with TENANT KEY without a tenant", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("tq")}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+				{"a Queue with TENANT KEY with another tenant type", &osmiav1.ExtendRequest{Tenant: tenantKey(ofType("tk_int64", "1")), Receipt: "x", Target: scheduled("tq")}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+				{"a global Queue with a tenant", &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: "x", Target: delivery("gq")}, connect.CodeInvalidArgument, "INVALID_REQUEST"},
+				{"a string that is no receipt", &osmiav1.ExtendRequest{Receipt: "x", Target: delivery("w")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID"},
+				{"a string that is no receipt on a Queue", &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: "x", Target: delivery("public.tq")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID"},
+				{"a string that is no receipt of a scheduled event", &osmiav1.ExtendRequest{Receipt: "x", Target: scheduled("gq")}, connect.CodeFailedPrecondition, "RECEIPT_INVALID"},
 			} {
-				if got := cl.settle(t, req); got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {
-					t.Errorf("Settle of %v = %+v, want INVALID_REQUEST", req, got)
+				if got := cl.extend(t, tc.req); got.code != tc.code || got.reason != tc.want {
+					t.Errorf("Extend with %s = %+v, want %s", tc.name, got, tc.want)
 				}
 			}
-			if got := cl.settleReasons(t, ackAction("not a receipt"), cancelAction("")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
-				t.Errorf("Settle of strings that are no receipts = %q, want RECEIPT_INVALID", got)
+			if got := cl.settleReasons(t, ackAction("not a receipt").onLease("w", ""), cancelAction("", "s", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
+				t.Errorf("an ACK and a CANCEL of strings that are no receipts = %q, want RECEIPT_INVALID", got)
 			}
 		},
 	})
@@ -828,9 +935,9 @@ func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
 			t.Errorf("after the deletions, the stream got %q, want only the events with no tenant", m.GetType())
 		}
 		cs.quiet(t)
-		cl.execDDL(t, sqlStep("DROP CONSUMER w"))
+		cl.execDDL(t, sqlStep("DROP CONSUMER w"), sqlStep("CREATE CONSUMER w ON jobs"))
 		if r := cl.settleReasons(t, ackAction(byType["none"])); r[0] != "RECEIPT_INVALID" {
-			t.Errorf("ACK after DROP CONSUMER = %s, want RECEIPT_INVALID", r[0])
+			t.Errorf("ACK after DROP CONSUMER on a new Consumer of its name = %s, want RECEIPT_INVALID", r[0])
 		}
 	}))
 }
@@ -914,11 +1021,11 @@ func forgedReceipt(kind byte, obj uint64, tenant string) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// An action of Settle with a receipt that the DB never issues, though its
-// checksum is right, fails alone with RECEIPT_INVALID: a receipt of the
-// object 0, and a receipt whose tenant ID breaks the rule of tenant IDs. The
-// other actions of the request take effect.
-func TestSettleRefusesAForgedReceiptAlone(t *testing.T) {
+// A settlement, a CANCEL, or an Extend with a receipt that the DB never
+// issues, though its checksum is right, fails with RECEIPT_INVALID: a
+// receipt of the object 0, and a receipt whose tenant ID breaks the rule of
+// tenant IDs. The settlements of valid receipts around them take effect.
+func TestAForgedReceiptFailsWithReceiptInvalid(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -933,18 +1040,18 @@ func TestSettleRefusesAForgedReceiptAlone(t *testing.T) {
 			cs.credit(t, 2)
 			ms := cs.take(t, 2)
 			got := cl.settleReasons(t,
-				ackAction(ms[0].GetReceipt()),
-				cancelAction(forgedReceipt(1, 0, "")),
-				ackAction(forgedReceipt(2, 0, "")),
-				ackAction(forgedReceipt(2, 1, "a\x00b")),
-				extendAction(forgedReceipt(1, 1, "\x00")),
-				ackAction(forgedReceipt(2, 1, strings.Repeat("t", 129))),
-				ackAction(ms[1].GetReceipt()),
+				ackAction(ms[0].GetReceipt()).onLease("w", ""),
+				cancelAction(forgedReceipt(1, 0, ""), "jobs", ""),
+				ackAction(forgedReceipt(2, 0, "")).onLease("w", ""),
+				extendAction(forgedReceipt(2, 1, "a\x00b")).onLease("w", ""),
+				extendAction(forgedReceipt(1, 1, "\x00")).onLease("w", ""),
+				extendAction(forgedReceipt(2, 1, strings.Repeat("t", 129))).onLease("w", ""),
+				ackAction(ms[1].GetReceipt()).onLease("w", ""),
 			)
 			if want := []string{"", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID", "RECEIPT_INVALID", ""}; !slices.Equal(got, want) {
-				t.Errorf("Settle of forged receipts among valid ACKs = %q, want %q", got, want)
+				t.Errorf("the leases of forged receipts among valid ACKs = %q, want %q", got, want)
 			}
-			if got := cl.settleReasons(t, ackAction(ms[0].GetReceipt())); got[0] != "RECEIPT_INVALID" {
+			if got := cl.settleReasons(t, ackAction(ms[0].GetReceipt()).onLease("w", "")); got[0] != "RECEIPT_INVALID" {
 				t.Errorf("a second ACK of a receipt = %s, want RECEIPT_INVALID: the first took effect", got[0])
 			}
 		},
@@ -992,7 +1099,7 @@ func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
 			return ctx
 		}
 		cs := cl.openConsumeIn(t, withVersion(versions[0]))
-		cs.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "w"}}})
+		cs.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "w"}}})
 		cs.credit(t, 1)
 		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
 		if m := cs.next(t); m.GetType() != "e" {
@@ -1000,7 +1107,7 @@ func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
 		}
 		for _, v := range []string{"abc", "18446744073709551615"} {
 			bad := cl.openConsumeIn(t, withVersion(v))
-			bad.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "w"}}})
+			bad.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "w"}}})
 			failsWith(t, "a stream of Consume with x-osmia-min-catalog-version "+v, bad.end(t), connect.CodeInvalidArgument, "INVALID_VALUE")
 		}
 	}))

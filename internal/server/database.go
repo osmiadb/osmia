@@ -31,10 +31,22 @@ type databaseService struct {
 	node   atomic.Pointer[node.Node]
 	// conns tells the streams of Consume when the server ends them.
 	conns *conns
+	// consumeStreams is the number of the open streams of Consume, at most
+	// maxConsumeStreams.
+	consumeStreams    atomic.Int64
+	maxConsumeStreams int
 }
 
+// defaultMaxConsumeStreams is the most streams of Consume that one node has
+// open, when Deps does not set it.
+const defaultMaxConsumeStreams = 10_000
+
 func newDatabaseService(d Deps, cs *conns) *databaseService {
-	return &databaseService{d: d, conns: cs}
+	s := &databaseService{d: d, conns: cs, maxConsumeStreams: d.MaxConsumeStreams}
+	if s.maxConsumeStreams <= 0 {
+		s.maxConsumeStreams = defaultMaxConsumeStreams
+	}
+	return s
 }
 
 // GetServerInfo returns the version of this build and the level of the

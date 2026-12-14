@@ -352,10 +352,10 @@ func TestStatementKinds(t *testing.T) {
 		{"DELETE FROM t", statements.Delete},
 		{"TRUNCATE TABLE t", statements.TruncateTable},
 		{"EMIT INTO s TYPE 'a' PAYLOAD $p1", statements.Emit},
-		{"CANCEL $p1", statements.Cancel},
-		{"ACK $p1", statements.Ack},
-		{"NAK $p1 DELAY INTERVAL '10 minutes'", statements.Nak},
-		{"TERM $p1 REASON 'invalid order'", statements.Term},
+		{"CANCEL ON s RECEIPT $p1", statements.Cancel},
+		{"ACK ON w $p1", statements.Ack},
+		{"NAK ON w $p1 DELAY INTERVAL '10 minutes'", statements.Nak},
+		{"TERM ON w $p1 REASON 'invalid order'", statements.Term},
 		{"REDRIVE CONSUMER w", statements.RedriveConsumer},
 		{"DELETE FROM dead_letters(w)", statements.DeleteFromDeadLetters},
 		{"DELETE FROM DEAD_LETTERS(w)", statements.DeleteFromDeadLetters},
@@ -406,6 +406,8 @@ func TestStatementKinds(t *testing.T) {
 		{"BEGIN FOR TENANT 'tenant_42'", statements.Begin},
 		{"commit", statements.Commit},
 		{"ROLLBACK;", statements.Rollback},
+		{"DEFER ON w $p1 DELAY INTERVAL '30 seconds'", statements.Defer},
+		{"EXTEND ON w DELIVERY 'r'", statements.ExtendOn},
 	}
 	seen := map[statements.Kind]bool{}
 	for _, tt := range tests {

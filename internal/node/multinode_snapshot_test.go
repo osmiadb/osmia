@@ -130,10 +130,10 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 	if err != nil {
 		return fmt.Errorf("a tenant transaction that reads a SHARED row: %w", err)
 	}
-	if _, err := n.Subscribe(ctx, "gone", 0); reasonOf(err) != reasons.ObjectNotFound {
+	if _, err := n.Subscribe(ctx, "gone", tenant.Key{}, 0); reasonOf(err) != reasons.ObjectNotFound {
 		return fmt.Errorf("Subscribe to the dropped Consumer did not fail with OBJECT_NOT_FOUND: %w", err)
 	}
-	w, err := n.Subscribe(ctx, "c", 0)
+	w, err := n.Subscribe(ctx, "c", tenant.Key{}, 0)
 	if err != nil {
 		return fmt.Errorf("Subscribe: %w", err)
 	}

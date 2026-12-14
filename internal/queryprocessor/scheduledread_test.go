@@ -46,7 +46,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 		t.Helper()
 		v := receiptIn(t, l, "EMIT INTO s TYPE 'c' PAYLOAD X'' "+later+" RETURNING receipt")
 		next++
-		batch(t, l, step("CANCEL $p1", v))
+		batch(t, l, step("CANCEL ON s RECEIPT $p1", v))
 	}
 	id := 0
 	for _, tc := range []struct {

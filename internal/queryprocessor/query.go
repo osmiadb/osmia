@@ -745,6 +745,12 @@ func (q *queryRead) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitr
 	return txn.Emitted{}, q.wrote()
 }
 
+// NameReceipt names no receipt, because a query writes nothing.
+func (q *queryRead) NameReceipt(keyspace.Receipt) error {
+	q.wroteOnce()
+	return q.wrote()
+}
+
 // Cancel cancels no event, because a query writes nothing.
 func (q *queryRead) Cancel(keyspace.Receipt) error {
 	q.wroteOnce()

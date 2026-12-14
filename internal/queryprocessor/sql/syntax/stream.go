@@ -132,18 +132,15 @@ type Emit struct {
 	Returning []*SelectItem
 }
 
-// Cancel is CANCEL ON <stream> { RECEIPT <receipt> | NAMED <name> }, CANCEL
-// <receipt>, or CANCEL FROM <stream> NAMED <name>.
+// Cancel is CANCEL ON <target> { RECEIPT <receipt> | NAMED <name> }: the
+// cancel of a scheduled event of the Stream or the Queue target.
 type Cancel struct {
-	At int
-	// On is true when the statement writes CANCEL ON <stream>.
-	On bool
-	// Receipt is nil when the statement names the event by NAMED.
+	At     int
+	Target *ObjectName
+	// Receipt is nil when the statement names the event by NAMED, and Name
+	// when it gives a receipt.
 	Receipt Expr
-	// Stream is nil only when the statement writes CANCEL <receipt> without
-	// ON <stream>. Name is nil when the statement gives a receipt.
-	Stream *ObjectName
-	Name   Expr
+	Name    Expr
 }
 
 // Visibility is VISIBLE AT <time> or VISIBLE AFTER <interval>, with an
@@ -392,29 +389,19 @@ func (p *parser) truncateQueue() *TruncateQueue {
 	return tr
 }
 
-// cancel parses CANCEL ON <stream> { RECEIPT <expression> | NAMED
-// <expression> }, CANCEL <expression>, or CANCEL FROM <stream> NAMED
-// <expression>.
+// cancel parses CANCEL ON <target> { RECEIPT <expression> | NAMED
+// <expression> }.
 func (p *parser) cancel() *Cancel {
 	c := &Cancel{At: p.advance().pos}
+	p.expectKeyword("ON")
+	c.Target = p.objectName("the name of a stream or a queue")
 	switch {
-	case p.acceptKeyword("ON"):
-		c.On = true
-		c.Stream = p.objectName("the name of a stream")
-		switch {
-		case p.acceptKeyword("RECEIPT"):
-			c.Receipt = p.expr()
-		case p.acceptKeyword("NAMED"):
-			c.Name = p.expr()
-		default:
-			p.unexpected("RECEIPT or NAMED")
-		}
-	case p.acceptKeyword("FROM"):
-		c.Stream = p.objectName("the name of a stream")
-		p.expectKeyword("NAMED")
+	case p.acceptKeyword("RECEIPT"):
+		c.Receipt = p.expr()
+	case p.acceptKeyword("NAMED"):
 		c.Name = p.expr()
 	default:
-		c.Receipt = p.expr()
+		p.unexpected("RECEIPT or NAMED")
 	}
 	return c
 }

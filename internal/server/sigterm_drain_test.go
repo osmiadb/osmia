@@ -176,7 +176,7 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 		}
 		defer func() { _ = stream.Close() }()
 		if err := stream.Send(&osmiav1.ConsumeRequest{
-			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "c"}},
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
 		}); err != nil {
 			t.Fatalf("send SubscribeInit: %v", err)
 		}
@@ -303,7 +303,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 		}
 		defer func() { _ = consumeStream.Close() }()
 		if err := consumeStream.Send(&osmiav1.ConsumeRequest{
-			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "c"}},
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -516,7 +516,7 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 		}
 		defer func() { _ = idle.Close() }()
 		if err := idle.Send(&osmiav1.ConsumeRequest{
-			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: "c"}},
+			Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "c"}},
 		}); err != nil {
 			t.Fatalf("idle SubscribeInit: %v", err)
 		}

@@ -53,8 +53,10 @@ type Registry struct {
 	streams atomic.Pointer[func() ([]Stream, error)]
 	// consumers gives the values of the metrics osmia_consumer_*. It is nil
 	// until the server sets it, and the metrics have no series then.
-	consumers      atomic.Pointer[func() ([]Consumer, error)]
-	settleFailures *metrics.OsmiaSettleFailuresTotalMetric
+	consumers atomic.Pointer[func() ([]Consumer, error)]
+	// consumeStreams gives the value of osmia_consume_streams_active. It is
+	// nil until the server sets it, and the gauge is 0 then.
+	consumeStreams atomic.Pointer[func() int]
 	// columnar gives the values of the metrics osmia_columnar_*.
 	columnar columnarObserver
 }

@@ -887,7 +887,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					op := commitrequest.ConsumerSettle{
 						Stream: mc.def.Stream, Consumer: cid, HasTenant: target.ev.hasTenant, TenantTypeID: testTenantType, Tenant: target.ev.tenant,
 						EventID: target.ev.eventID, SeekEpoch: target.seekEpoch, Token: target.token,
-						Action: action, HasDelay: action == commitrequest.SettleNak, DelayMicros: 1_000_000,
+						Action: action, HasDelay: action == commitrequest.SettleNak, DelayMicros: 1_000_000, LatestMicros: latestMicros,
 					}
 					ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: []commitrequest.StreamOp{op}, Catalog: m.a.catalog})
 					if err != nil || ans.Kind != Committed {

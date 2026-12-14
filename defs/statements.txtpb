@@ -65,6 +65,10 @@ classes {
   name: "tx_control"
   title: "Transaction control"
 }
+classes {
+  name: "lease_control"
+  title: "Lease extension"
+}
 statements {
   name: "SELECT"
   class: "query"
@@ -132,6 +136,11 @@ statements {
 }
 statements {
   name: "NAK"
+  class: "stream_dml"
+  result {}
+}
+statements {
+  name: "DEFER"
   class: "stream_dml"
   result {}
 }
@@ -355,6 +364,11 @@ statements {
 statements {
   name: "ROLLBACK"
   class: "tx_control"
+  result {}
+}
+statements {
+  name: "EXTEND ON"
+  class: "lease_control"
   result {}
 }
 retired: "CREATE INDEX"

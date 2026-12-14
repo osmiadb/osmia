@@ -4,7 +4,8 @@
 // and a Pratt parser for the expressions. It covers the whole grammar of
 // SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, PURGE TENANT, CREATE
 // TABLE, ALTER TABLE, DROP TABLE, CREATE SCHEMA, DROP SCHEMA, CREATE [TENANT]
-// TYPE, DROP TYPE, EMIT [ASYNC], CANCEL, ACK, NAK, TERM, TRUNCATE STREAM,
+// TYPE, DROP TYPE, EMIT [ASYNC], CANCEL, ACK, NAK, DEFER, TERM, EXTEND ON,
+// TRUNCATE STREAM,
 // CREATE STREAM, ALTER STREAM, DROP STREAM, CREATE CONSUMER, ALTER CONSUMER,
 // DROP CONSUMER, and
 // EXPLAIN. It recognizes every other statement by its first keywords, and
@@ -455,8 +456,12 @@ func (p *parser) statement() Statement {
 		return p.settle(statements.Ack)
 	case isWord(t, "NAK"):
 		return p.settle(statements.Nak)
+	case isWord(t, "DEFER"):
+		return p.settle(statements.Defer)
 	case isWord(t, "TERM"):
 		return p.settle(statements.Term)
+	case isWord(t, "EXTEND") && isWord(p.peekAt(1), "ON"):
+		return p.extendOn()
 	case isWord(t, "REDRIVE") && (isWord(p.peekAt(1), "CONSUMER") || isKeyword(p.peekAt(1), "FROM")):
 		return p.redriveConsumer()
 	case isWord(t, "SEEK") && isWord(p.peekAt(1), "CONSUMER"):

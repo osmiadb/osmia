@@ -134,6 +134,10 @@ type Txn interface {
 	// the transaction.
 	Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
 	Emits() int
+	// NameReceipt records that a statement names the receipt r: a CANCEL or
+	// a settlement names it before it reads what kind of receipt r is. It
+	// fails with INVALID_REQUEST when a statement named r before.
+	NameReceipt(r keyspace.Receipt) error
 	// Cancel deletes the scheduled event that the receipt r names at the
 	// commit. CancelNamed deletes the scheduled event of the tenant tn of
 	// the Stream id, whose name with its namespace is stream, with the name
@@ -251,6 +255,9 @@ func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 		can = append(can, r.Text())
 	}
 	why := "; the server runs no statement of the class: the statements of one " + statements.RpcExecuteTx.Text() + " or " + statements.RpcTransaction.Text() + " are one transaction"
+	if class == statements.ExtendOn.Class() {
+		why = "; the server runs no statement of the class: send the extension of one lease with the RPC Extend, outside a transaction"
+	}
 	if len(can) > 0 {
 		why = "; send it with " + strings.Join(can, ", or ")
 	}

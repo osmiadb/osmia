@@ -786,7 +786,7 @@ func probeScheduledAndConsumer(
 			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("second AdvanceTransitions for consumer redelivery failed: %v", err)})
 			return vs, promoted, false
 		}
-		w, serr := n.Subscribe(ctx, cwWorkName, 0)
+		w, serr := n.Subscribe(ctx, cwWorkName, tenant.Key{}, 0)
 		if serr != nil {
 			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("Subscribe(%s) after restart failed: %v", cwWorkName, serr)})
 			return vs, promoted, false

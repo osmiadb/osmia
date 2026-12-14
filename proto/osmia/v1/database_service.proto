@@ -28,8 +28,8 @@ service DatabaseService {
   // Consumer subscription. Delivery is a pull with credits, and it has backpressure.
   rpc Consume(stream ConsumeRequest) returns (stream ConsumeResponse);
 
-  // Settlement outside a transaction. It sends one or more Ack, Nak, Term, Cancel, or Extend actions.
-  rpc Settle(SettleRequest) returns (SettleResponse);
+  // Lease extension outside a transaction. It extends one lease of one partition: a delivery or a scheduled event.
+  rpc Extend(ExtendRequest) returns (ExtendResponse);
 
   // Statement for operational control. It is not a transaction. It sends exactly one statement.
   rpc Control(ControlRequest) returns (ControlResponse);
@@ -242,44 +242,16 @@ message Row {
   repeated Value values = 1;
 }
 
-message Ack {}
-
-message Nak {
-  google.protobuf.Duration delay = 1;  // If omitted, an exponential backoff that starts from retry_delay_min.
-  string reason = 2;                   // Optional.
-}
-
-message Term {
-  string reason = 1;                   // Optional.
-}
-
-message Cancel {}
-
-message Extend {}
-
-message SettleAction {
-  string receipt = 1;
-  oneof action {
-    Ack ack = 2;
-    Nak nak = 3;
-    Term term = 4;
-    Extend extend = 5;           // Extends the deadline of a delivery (ack_wait) or of a VISIBLE AFTER event.
-    Cancel cancel = 6;           // Cancels a scheduled event before it becomes visible.
+message ExtendRequest {
+  TenantKey tenant = 1;          // The tenant of the target with TENANT KEY. Omit it for a global target.
+  string receipt = 2;
+  oneof target {
+    string delivery = 3;         // The Consumer or the Queue of the delivery. It extends the deadline of the delivery by its ack_wait.
+    string scheduled = 4;        // The Stream or the Queue of the VISIBLE AFTER event. It extends its visible_at.
   }
 }
 
-message SettleRequest {
-  repeated SettleAction actions = 1;
-}
-
-message SettleResponse {
-  repeated SettleResult results = 1;   // One for each element of actions, in the same order.
-}
-
-message SettleResult {
-  string receipt = 1;
-  string error_reason = 2;             // Empty on success. On failure, a reason such as RECEIPT_INVALID.
-}
+message ExtendResponse {}
 
 message ControlRequest {
   string sql = 1;
@@ -337,7 +309,8 @@ message ConsumeRequest {
 }
 
 message SubscribeInit {
-  string consumer = 1;           // The name of the Consumer, with a namespace or in the default namespace.
+  string target = 1;             // The name of the Consumer or the Queue, with a namespace or in the default namespace.
+  TenantKey tenant = 2;          // Optional. It limits the deliveries to the events of this tenant of a target with TENANT KEY.
 }
 
 message PullCredit {

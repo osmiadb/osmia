@@ -2969,7 +2969,9 @@ func receiptInvalid() error {
 
 // settle settles the delivery that op names. It fails with RECEIPT_INVALID
 // when the delivery is not in progress: the record of the event is not in
-// delivery, or has another token or another SEEK epoch than the receipt.
+// delivery, or has another token or another SEEK epoch than the receipt. An
+// extension fails with VALUE_OUT_OF_RANGE when the new deadline is after
+// op.LatestMicros.
 func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 	c, ok := r.consumerOf(op.Consumer, op.Stream)
 	if !ok {
@@ -3037,6 +3039,9 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		r.putActive(c, t, b, op.EventID, f, &old)
 		c.notify = true
 	case commitrequest.SettleExtend:
+		if f.AckWaitMicros > op.LatestMicros-r.now {
+			return dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the ack_wait of the delivery is after the end of the range of TIMESTAMP, so the delivery has no deadline")
+		}
 		f.DueAt = r.now + f.AckWaitMicros
 		r.putActive(c, t, b, op.EventID, f, &old)
 	default:

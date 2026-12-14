@@ -62,7 +62,7 @@ func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitr
 	}
 	return commitrequest.ConsumerSettle{
 		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-		Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason,
+		Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason, LatestMicros: latestMicros,
 	}
 }
 
@@ -207,7 +207,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			}
 			op := commitrequest.ConsumerSettle{
 				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-				Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason,
+				Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason, LatestMicros: latestMicros,
 			}
 			bound, err := op.MaxWrites(workQueue)
 			if err != nil {

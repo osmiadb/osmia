@@ -35,6 +35,9 @@ type client struct {
 	// mode is how the client sends a transaction. It is empty in a
 	// scenario that sends no transaction.
 	mode sendMode
+	// leases holds the lease of each receipt that a stream of Consume of
+	// the client received, by the receipt.
+	leases sync.Map
 }
 
 // newClient returns a client that sends requests to s through the entry
@@ -383,11 +386,11 @@ func (c *client) query(t *testing.T, req *osmiav1.QueryRequest) (outcome, *osmia
 	return record(t, "Query", all, nil), all
 }
 
-// settle calls Settle with req.
-func (c *client) settle(t *testing.T, req *osmiav1.SettleRequest) outcome {
+// extend calls Extend with req.
+func (c *client) extend(t *testing.T, req *osmiav1.ExtendRequest) outcome {
 	t.Helper()
-	res, err := c.db.Settle(t.Context(), req)
-	return record(t, "Settle", res, err)
+	res, err := c.db.Extend(t.Context(), req)
+	return record(t, "Extend", res, err)
 }
 
 // control calls Control with req.

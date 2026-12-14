@@ -20,38 +20,37 @@ import (
 )
 
 // settlement is one settlement of a transaction by a statement: an ACK, a
-// NAK, or a TERM of the receipt of a delivery.
+// NAK, a DEFER, or a TERM of the receipt of a delivery of its target.
 type settlement struct {
-	// Action is statements.Ack, statements.Nak, or statements.Term.
+	// Action is statements.Ack, statements.Nak, statements.Defer, or
+	// statements.Term.
 	Action  statements.Kind
+	Target  bind.EventTarget
 	Receipt string
-	// HasDelay and Delay are the DELAY of a NAK, and HasReason and Reason
-	// the REASON of a NAK or a TERM.
+	// HasDelay and Delay are the DELAY of a NAK or a DEFER, and HasReason
+	// and Reason the REASON of a NAK, a DEFER, or a TERM.
 	HasDelay  bool
 	Delay     timeval.Interval
 	HasReason bool
 	Reason    string
 }
 
-// settle runs the plan p of an ACK, a NAK, or a TERM, which settles as
-// settleReceipt does. A NULL receipt fails with INVALID_VALUE. A NULL DELAY
-// or REASON is no DELAY or REASON.
+// settle runs the plan p of an ACK, a NAK, a DEFER, or a TERM, which
+// settles as settleReceipt does. A NULL receipt, and a NULL DELAY of a
+// DEFER, fail with INVALID_VALUE. A NULL DELAY of a NAK, and a NULL REASON,
+// are no DELAY and no REASON.
 func (r *run) settle(p *plan.Settle, env *bind.Env) error {
-	receipt, err := p.Receipt.Eval(nil, env)
-	if err != nil {
-		return err
-	}
-	if receipt.IsNull() {
-		return dberr.New(reasons.InvalidValue, "the receipt is NULL; ACK, NAK, and TERM take the receipt of a delivery")
-	}
-	s := settlement{Action: p.Action, Receipt: receipt.AsString()}
+	s := settlement{Action: p.Action, Target: p.Target}
 	if p.Delay != nil {
 		v, err := p.Delay.Eval(nil, env)
 		if err != nil {
 			return err
 		}
-		if !v.IsNull() {
+		switch {
+		case !v.IsNull():
 			s.HasDelay, s.Delay = true, v.AsInterval()
+		case p.Action == statements.Defer:
+			return dberr.New(reasons.InvalidValue, "the DELAY of DEFER is NULL; DEFER takes the time until the next delivery")
 		}
 	}
 	if p.Reason != nil {
@@ -63,58 +62,59 @@ func (r *run) settle(p *plan.Settle, env *bind.Env) error {
 			s.HasReason, s.Reason = true, v.AsString()
 		}
 	}
+	receipt, err := p.Receipt.Eval(nil, env)
+	if err != nil {
+		return err
+	}
+	if receipt.IsNull() {
+		//msgcheck:allow the message holds the name of a statement
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the receipt is NULL; %s takes the receipt of a delivery", p.Action.Name()))
+	}
+	s.Receipt = receipt.AsString()
 	return settleReceipt(r.tx, s)
 }
 
-// settleReceipt gives tx the settlement s of the delivery that the receipt
-// of s names: an ACK, a NAK, or a TERM. The settlement takes effect at the
-// commit, where the Adjudicator checks that the delivery is still in
-// progress, so it reads no key of the delivery.
+// settleReceipt gives tx the settlement s of the delivery of the Consumer
+// or the Queue of s that the receipt of s names: an ACK, a NAK, a DEFER, or
+// a TERM. The settlement takes effect at the commit, where the Adjudicator
+// checks that the delivery is still in progress, so it reads no key of the
+// delivery.
 //
-// A DELAY outside the range from 0 to 24 hours, and a REASON longer than 1
-// KiB, fail with INVALID_VALUE. A string that is not the receipt of a
-// delivery of a Consumer that the catalog of tx has fails with
-// RECEIPT_INVALID, and the receipt of an event of another tenant than the
-// transaction with TENANT_MISMATCH, as receiptTenant says. The Stream of
-// the settlement is the Stream of the Consumer, and neither the Stream of a
-// Consumer nor the retention of a Stream changes, so the settlement counts
-// in the writes of tx the most that it writes on that Stream.
+// It checks DELAY and REASON before the receipt: a DELAY outside the range
+// from 0 to 24 hours, and a REASON longer than 1 KiB, fail with
+// INVALID_VALUE. Then the receipt of an event of another tenant than the
+// transaction fails with TENANT_MISMATCH, as receiptTenant says, a receipt
+// that a statement of the transaction named before, whatever its kind, with
+// INVALID_REQUEST, and a string that is not the receipt of a delivery of the
+// target with RECEIPT_INVALID. The Stream of a Consumer does not change, nor the
+// retention of a Stream, so the settlement counts in the writes of tx the
+// most that it writes on that Stream.
 func settleReceipt(tx Txn, s settlement) error {
 	switch {
 	case s.HasDelay && (s.Delay.Micros() < 0 || s.Delay.Micros() > commitrequest.MaxNakDelayMicros):
-		return dberr.New(reasons.InvalidValue, "the DELAY of the NAK is outside the range from 0 to 24 hours")
+		//msgcheck:allow the message holds the name of a statement
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the DELAY of %s is outside the range from 0 to 24 hours", s.Action.Name()))
 	case s.HasReason && len(s.Reason) > commitrequest.MaxReasonBytes:
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the REASON has %d bytes, more than the limit of %d bytes", len(s.Reason), commitrequest.MaxReasonBytes))
 	}
 	rc, err := keyspace.DecodeReceipt(s.Receipt)
-	switch {
-	case err != nil:
-		return dberr.New(reasons.ReceiptInvalid, "the receipt is not a receipt; ACK, NAK, and TERM take the receipt of a delivery")
-	case rc.Kind != keyspace.ReceiptDelivery:
-		return dberr.New(reasons.ReceiptInvalid, "the receipt is the receipt of a scheduled event, which CANCEL takes; ACK, NAK, and TERM take the receipt of a delivery")
+	if err != nil {
+		//msgcheck:allow the message holds the name of a statement
+		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not a receipt; %s takes the receipt of a delivery", s.Action.Name()))
 	}
 	if err := receiptTenant(tx, rc.Tenant); err != nil {
 		return err
 	}
-	d, found, err := tx.Catalog().Descriptor(catalog.ObjectID(rc.ObjectID))
-	if err != nil {
+	if err := tx.NameReceipt(rc); err != nil {
 		return err
 	}
-	c, ok := d.(*catalog.Consumer)
-	if !found || !ok {
-		return receiptOfNoConsumer()
-	}
-	d, found, err = tx.Catalog().Descriptor(c.Stream)
-	if err != nil {
-		return err
-	}
-	stream, ok := d.(*catalog.Stream)
-	if !found || !ok {
-		return receiptOfNoConsumer()
+	if rc.Kind != keyspace.ReceiptDelivery || catalog.ObjectID(rc.ObjectID) != s.Target.ID {
+		//msgcheck:allow the message holds the name of a consumer or a queue, which the rule allows
+		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt is not the receipt of a delivery of %s", s.Target.Name))
 	}
 	tenant, has := rc.Tenant.ID()
 	op := commitrequest.ConsumerSettle{
-		Stream: logentry.StreamID(c.Stream), Consumer: rc.ObjectID, HasTenant: has, TenantTypeID: rc.Tenant.TypeID(), Tenant: tenant,
+		Stream: logentry.StreamID(s.Target.Stream), Consumer: rc.ObjectID, HasTenant: has, TenantTypeID: rc.Tenant.TypeID(), Tenant: tenant,
 		EventID: rc.EventID, SeekEpoch: rc.SeekEpoch, Token: rc.Token,
 		HasDelay: s.HasDelay, DelayMicros: s.Delay.Micros(), HasReason: s.HasReason, Reason: s.Reason,
 	}
@@ -123,18 +123,14 @@ func settleReceipt(tx Txn, s settlement) error {
 		op.Action = commitrequest.SettleAck
 	case statements.Nak:
 		op.Action = commitrequest.SettleNak
+	case statements.Defer:
+		op.Action = commitrequest.SettleDefer
 	case statements.Term:
 		op.Action = commitrequest.SettleTerm
 	default:
 		return fmt.Errorf("a settlement of a delivery has the action %s, which settles no delivery", s.Action)
 	}
-	return tx.Settle(op, stream.Retention == catalog.RetentionWorkQueue)
-}
-
-// receiptOfNoConsumer returns the RECEIPT_INVALID error of a receipt whose
-// Consumer does not exist.
-func receiptOfNoConsumer() error {
-	return dberr.New(reasons.ReceiptInvalid, "the receipt names a delivery of a consumer that does not exist; the drop of a consumer makes the receipts of its deliveries invalid")
+	return tx.Settle(op, s.Target.WorkQueue)
 }
 
 // takeDeadLetters runs the match m of a REDRIVE, when redrive is true, or of

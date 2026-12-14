@@ -14,12 +14,33 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
+// A transaction names each receipt once, whatever its kind and whatever the
+// statement: a second name of a receipt fails with INVALID_REQUEST and adds
+// nothing. Another token, another seek epoch, or another kind with the same
+// parts is another receipt.
+func TestATransactionNamesEachReceiptOnce(t *testing.T) {
+	tx := New(newSnapshot(7), &counter{}, request(t))
+	delivery := keyspace.Receipt{Kind: keyspace.ReceiptDelivery, ObjectID: 9, EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
+	scheduled := delivery
+	scheduled.Kind, scheduled.SeekEpoch = keyspace.ReceiptScheduled, 0
+	token, epoch := delivery, delivery
+	token.Token++
+	epoch.SeekEpoch++
+	for _, r := range []keyspace.Receipt{delivery, scheduled, token, epoch} {
+		if err := tx.NameReceipt(r); err != nil {
+			t.Fatalf("the first name of the receipt %+v = %v", r, err)
+		}
+	}
+	for _, r := range []keyspace.Receipt{delivery, scheduled} {
+		wantReason(t, "a second name of a receipt", tx.NameReceipt(r), reasons.InvalidRequest)
+	}
+	if len(tx.receipts) != 4 {
+		t.Errorf("the transaction holds %d receipts, want 4", len(tx.receipts))
+	}
+}
+
 // The settlements of a transaction are among its operations on the Streams,
-// in the order of its statements, with no definition of their Streams. A
-// receipt that
-// the transaction settled or canceled before fails with INVALID_REQUEST,
-// whatever the action, and the transaction keeps no operation of it. Another
-// token or another seek epoch of the same delivery is another receipt.
+// in the order of its statements, with no definition of their Streams.
 func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
@@ -31,22 +52,18 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := tx.Cancel(cancel); err != nil {
-		t.Fatalf("a CANCEL of a scheduled event with the parts of a settled delivery = %v", err)
+		t.Fatal(err)
 	}
-	nak := ack
-	nak.Action, nak.HasDelay, nak.DelayMicros, nak.HasReason, nak.Reason = commitrequest.SettleNak, true, 0, true, "timeout"
-	wantReason(t, "a NAK of a receipt that an ACK settled", tx.Settle(nak, false), reasons.InvalidRequest)
-	wantReason(t, "a second CANCEL of a receipt", tx.Cancel(cancel), reasons.InvalidRequest)
 	term := ack
 	term.Token++
 	term.Action, term.HasReason, term.Reason = commitrequest.SettleTerm, true, strings.Repeat("r", commitrequest.MaxReasonBytes)
 	if err := tx.Settle(term, true); err != nil {
-		t.Fatalf("a TERM of another token of the delivery = %v", err)
+		t.Fatal(err)
 	}
 	epoch := ack
 	epoch.SeekEpoch++
 	if err := tx.Settle(epoch, false); err != nil {
-		t.Fatalf("an ACK of another seek epoch of the delivery = %v", err)
+		t.Fatal(err)
 	}
 	if err := tx.Recount(); err != nil {
 		t.Error(err)
@@ -100,8 +117,8 @@ func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
 				t.Errorf("%s with %d bytes of room = %v with %d operations and %d bytes of writes, want no error, 2 operations, and %d bytes", c.name, room, err, len(tx.streamOps), tx.acct.Writes(), account.WritesMax)
 			case room < size:
 				wantReason(t, c.name+" over the writes", err, reasons.TxTooLarge)
-				if len(tx.streamOps) != 1 || len(tx.receipts) != 0 {
-					t.Errorf("%s over the writes kept %d operations and %d receipts, want the event alone", c.name, len(tx.streamOps), len(tx.receipts))
+				if len(tx.streamOps) != 1 || tx.streamBytes != int64(account.WritesMax-room) {
+					t.Errorf("%s over the writes kept %d operations and %d bytes of streams, want the event alone", c.name, len(tx.streamOps), tx.streamBytes)
 				}
 			}
 			if err := tx.Recount(); room == size && err != nil {

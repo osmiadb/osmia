@@ -30,7 +30,7 @@ import (
 // whether it waits for a redelivery, and is in the DLQ while it has its key
 // there. An entry moves an event from one of these states to another, or out
 // of them. The checks find the cause of each move in the entry: the
-// settlements of the batch of the entry, the actions of Settle that
+// settlements of the batch of the entry, the lone settlements that
 // succeeded, which name the delivery by its receipt, the REDRIVEs, the
 // deletes from a DLQ, and the SEEKs of the batch, the times of the entry,
 // and the deletions of the events.
@@ -43,7 +43,8 @@ import (
 //     comes from its entry, and the checks of the entries below order it
 //     against the ACK, the TERM, and the PURGE TENANT of its event. A first
 //     delivery, also after a REDRIVE or a SEEK, has the deliver_count 1, and
-//     a redelivery one more than the delivery before it. The redrive_count
+//     a redelivery one more than the delivery before it, but a delivery
+//     after a DEFER, which keeps it. The redrive_count
 //     counts the committed REDRIVEs of the event: a REDRIVE counts one more,
 //     and a delivery and a move to the DLQ keep it. An event that its Stream
 //     or a SEEK gives has the redrive_count 0, and counts the REDRIVEs after
@@ -68,7 +69,7 @@ import (
 //   - EV-4: each settlement that committed names a delivery in process at
 //     the leader time of its entry: with the token of its receipt, not
 //     waiting for a redelivery, before its deadline, and with no SEEK of its
-//     tenant after the delivery started. An action of Settle that succeeded
+//     tenant after the delivery started. A lone settlement that succeeded
 //     settled its delivery in a committed entry. The receipt of a delivery
 //     names the epoch of the SEEKs of its tenant after the entry that
 //     started it.
@@ -124,10 +125,11 @@ func isConsumerRange(r logentry.TableDeleteRange) bool {
 	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
 }
 
-// purgeConsumerWrites is the most writes of the state of one Consumer that
-// the entry of a PURGE TENANT makes: the range of the tenant, the key of the
-// oldest event of its DLQ, the state of the Consumer on the shard, and the
-// keys of the positions of the Stream layer that the tenant held.
+// purgeConsumerWrites bounds the writes of the state of one Consumer that
+// the entry of a PURGE TENANT makes: the range of the tenant, the state of
+// the Consumer on the shard, and the keys of the tenant among the oldest
+// events of the DLQs, the earliest waiting events, and the tenants whose
+// SEEK goes on.
 const purgeConsumerWrites = 6
 
 // cevent is an event of a Consumer.
@@ -227,11 +229,11 @@ type fairPair struct {
 	a, b     keyspace.Tenant
 }
 
-// settleAct is a settlement of a delivery: of an ACK, a NAK, or a TERM of a
-// batch, or of an action of Settle that succeeded, or whose outcome is
-// unknown, with the delivery that its receipt names. rec is the index of the
-// record of the Settle, or -1 for a settlement of a batch. unknown says that
-// the Settle may not have run.
+// settleAct is a settlement of a delivery: of an ACK, a NAK, a DEFER, or a
+// TERM of a batch, or of a lone settlement that succeeded, or whose outcome
+// is unknown, with the delivery that its receipt names. rec is the index of
+// the record of the lone settlement, or -1 for a settlement of a batch.
+// unknown says that the lone settlement may not have run.
 type settleAct struct {
 	action  string
 	ev      cevent
@@ -253,7 +255,7 @@ type consumerChecker struct {
 	defs   map[uint64]*catalog.Consumer
 	shards map[string]*cshard
 	// batchActs holds the settlements of the batch of each operation, and
-	// settles the actions of Settle that succeeded, by their deliveries.
+	// settles the lone settlements that succeeded, by their deliveries.
 	batchActs map[int][]settleAct
 	settles   map[deliveryKey][]*settleAct
 	// acked holds the LSN of the commit of the ACK of each event of each
@@ -631,7 +633,11 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	return cval{kind: ckOther}, nil
+	c, tn, _, err := keyspace.DecodeConsumerStatePrefix(key)
+	if err != nil {
+		return cval{}, err
+	}
+	return cval{kind: ckOther, group: cgroup{consumer: c, tenant: tn}}, nil
 }
 
 // deliveryOf returns the delivery that a receipt names.
@@ -650,12 +656,14 @@ func settleActionOf(s *syntax.Settle) string {
 		return SettleAck
 	case statements.Nak:
 		return SettleNak
+	case statements.Defer:
+		return SettleDefer
 	}
 	return SettleTerm
 }
 
 // readSettlements reads the settlements of each batch of the history, and
-// the actions of Settle of the record of the Consumers that succeeded or
+// the lone settlements of the record of the Consumers that succeeded or
 // whose outcome is unknown.
 func (c *txChecker) readSettlements(consumes []ConsumeRecord) {
 	cc := c.consumers
@@ -960,8 +968,8 @@ func compareTenants(a, b keyspace.Tenant) int {
 
 // takeAct returns the settlement of the delivery of ev with the token token
 // that the entry has, of one of the actions actions: of its batch, or of an
-// action of Settle, and marks it used. ok is false when the entry has none.
-// An action of a Settle whose outcome is unknown counts only with unknown.
+// lone settlement, and marks it used. ok is false when the entry has none.
+// A lone settlement whose outcome is unknown counts only with unknown.
 func (cc *consumerChecker) takeAct(acts []settleAct, ev cevent, token uint64, unknown bool, actions ...string) (action string, fromSettle bool, ok bool) {
 	d := deliveryKey{ev: ev, token: token}
 	for k := range acts {
@@ -1050,17 +1058,17 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		case !f.Delivering(), a.kind == ckOther && c.leftLegally(lsn, ev, ranged):
 			// A deletion of the event or of its tenant ends the delivery.
 		case a.kind == ckDLQ:
-			wanted = []string{SettleTerm, SettleNak}
+			wanted = []string{SettleTerm, SettleNak, SettleDefer}
 		case a.kind == ckOther:
-			wanted = []string{SettleAck, SettleTerm, SettleNak}
+			wanted = []string{SettleAck, SettleTerm, SettleNak, SettleDefer}
 		case !a.val.inflight.Delivering():
-			wanted = []string{SettleNak, SettleAck}
+			wanted = []string{SettleNak, SettleDefer, SettleAck}
 		case a.val.inflight.Token == f.Token:
 			wanted = []string{SettleExtend}
 		}
 		// The end of a delivery whose deadline passed, by its move to wait
 		// for a redelivery, or at max_deliver to the DLQ, needs no
-		// settlement: a Settle whose outcome is unknown does not explain it.
+		// settlement: a lone settlement whose outcome is unknown does not explain it.
 		maxed := cc.def(ev.consumer) != nil && f.DeliverCount >= cc.def(ev.consumer).MaxDeliver
 		expiry := f.DueAt <= now && f.Delivering() &&
 			(a.kind == ckInflight && !a.val.inflight.Delivering() || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes)))
@@ -1071,7 +1079,7 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		if settled {
 			c.checkSettleValid(lsn, i, g, ev, f, now, fromSettle)
 		}
-		toDLQ := settled && (action == SettleTerm || action == SettleNak) || !settled && f.DueAt <= now
+		toDLQ := settled && (action == SettleTerm || action == SettleNak || action == SettleDefer) || !settled && f.DueAt <= now
 		switch {
 		case a.kind == ckOther && toDLQ && c.dlqOver(ev.consumer, dlqBytes):
 			// The event moved to the DLQ, which deleted it for its
@@ -1094,6 +1102,9 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 			if a.val.dlq.Reason == keyspace.DeadLetterMaxDeliver {
 				cc.scenes[SceneDLQMaxDeliver]++
 			}
+			if d := cc.def(ev.consumer); settled && action == SettleDefer && d != nil && (a.val.dlq.Reason != keyspace.DeadLetterMaxDefer || f.DeferCount < d.MaxDefer) {
+				c.add("EV-4", "the DEFER of the event %s to the Consumer %s at LSN %d moves it to the DLQ with the reason %d after %d DEFERs, and max_defer is %d", tag, name, lsn, a.val.dlq.Reason, f.DeferCount, d.MaxDefer)
+			}
 			if !settled && f.DueAt > now && f.Delivering() {
 				c.add("EV-4", "the committed entry at LSN %d moves the event %s to the DLQ of the Consumer %s with no settlement, before the deadline of its delivery", lsn, tag, name)
 			}
@@ -1101,6 +1112,10 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 			switch {
 			case settled && action == SettleAck:
 				c.add("EV-3", "the ACK of the event %s to the Consumer %s commits at LSN %d, and the Consumer keeps the event waiting for a redelivery", tag, name, lsn)
+			case settled && action == SettleDefer && (a.val.inflight.State != keyspace.StateDeferred || a.val.inflight.DeferCount != f.DeferCount+1):
+				c.add("EV-4", "the DEFER of the event %s to the Consumer %s commits at LSN %d, and the event is in the state %d with %d DEFERs, after %d DEFERs, and not deferred with one more", tag, name, lsn, a.val.inflight.State, a.val.inflight.DeferCount, f.DeferCount)
+			case settled && action == SettleNak && a.val.inflight.State != keyspace.StateRetryWaiting:
+				c.add("EV-4", "the NAK of the event %s to the Consumer %s commits at LSN %d, and the event is in the state %d, not waiting for a redelivery", tag, name, lsn, a.val.inflight.State)
 			case !settled && f.DueAt > now:
 				c.add("EV-4", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s with no settlement, at %d microseconds, before its deadline at %d", lsn, tag, name, now, f.DueAt)
 			case !settled:
@@ -1332,13 +1347,16 @@ func (c *txChecker) checkSeekPlace(lsn logentry.LSN, g cgroup, ev cevent, b, a c
 	}
 }
 
-// checkCounts checks EV-1 on the deliver_count and the redrive_count of the
-// move of the event ev from b to a at lsn, whose entry REDRIVEs the event
-// when redrive is true. A first delivery has the deliver_count 1, and a
-// redelivery one more than the delivery before it. The redrive_count counts
-// the committed REDRIVEs of the event: a REDRIVE counts one more, and a
-// delivery and a move to the DLQ keep it. An event that its Stream or a SEEK
-// gives, waiting for a delivery or in process, starts again from 0.
+// checkCounts checks EV-1 on the deliver_count, the redrive_count, and the
+// DEFERs, and EV-4 on max_defer, of the move of the event ev from b to a at
+// lsn, whose entry REDRIVEs the event when redrive is true. A first delivery
+// has the deliver_count 1, and a redelivery one more than the delivery
+// before it, but after a DEFER, which keeps it and the number of the DEFERs.
+// A DEFER keeps the deliver_count and the redrive_count, counts one more
+// DEFER, and comes below max_defer. The redrive_count counts the committed
+// REDRIVEs of the event: a REDRIVE counts one more, and a delivery and a
+// move to the DLQ keep it. An event that its Stream or a SEEK gives, waiting
+// for a delivery or in process, starts again from 0.
 func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redrive bool) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
@@ -1372,8 +1390,21 @@ func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redriv
 		known(f.RedriveCount, "delivers")
 	case active && b.kind == ckInflight && (!b.val.inflight.Delivering() || b.val.inflight.Token != a.val.inflight.Token):
 		f, p := a.val.inflight, b.val.inflight
-		if f.DeliverCount != p.DeliverCount+1 || f.RedriveCount != p.RedriveCount {
-			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s again with the deliver_count %d and the redrive_count %d, after the delivery %d with the redrive_count %d", lsn, tag, name, f.DeliverCount, f.RedriveCount, p.DeliverCount, p.RedriveCount)
+		want := p.DeliverCount + 1
+		if p.State == keyspace.StateDeferred {
+			// A delivery after a DEFER does not count.
+			want = p.DeliverCount
+		}
+		if f.DeliverCount != want || f.RedriveCount != p.RedriveCount || f.DeferCount != p.DeferCount {
+			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s again with the deliver_count %d, the redrive_count %d, and %d DEFERs, after the delivery %d in the state %d with the redrive_count %d and %d DEFERs", lsn, tag, name, f.DeliverCount, f.RedriveCount, f.DeferCount, p.DeliverCount, p.State, p.RedriveCount, p.DeferCount)
+		}
+	case a.kind == ckInflight && a.val.inflight.State == keyspace.StateDeferred && b.kind == ckInflight && b.val.inflight.Delivering():
+		f, p := a.val.inflight, b.val.inflight
+		if f.DeliverCount != p.DeliverCount || f.RedriveCount != p.RedriveCount || f.DeferCount != p.DeferCount+1 {
+			c.add("EV-1", "the committed entry at LSN %d defers the event %s for the Consumer %s with the deliver_count %d, the redrive_count %d, and %d DEFERs, after the delivery %d with the redrive_count %d and %d DEFERs", lsn, tag, name, f.DeliverCount, f.RedriveCount, f.DeferCount, p.DeliverCount, p.RedriveCount, p.DeferCount)
+		}
+		if d := cc.def(ev.consumer); d != nil && p.DeferCount >= d.MaxDefer {
+			c.add("EV-4", "the committed entry at LSN %d defers the event %s for the Consumer %s after %d DEFERs, and max_defer is %d, so the DEFER moves it to the DLQ", lsn, tag, name, p.DeferCount, d.MaxDefer)
 		}
 	case a.kind == ckDLQ && b.kind == ckInflight:
 		if a.val.dlq.RedriveCount != b.val.inflight.RedriveCount {
@@ -1617,7 +1648,7 @@ func describeCState(st cstate) string {
 // the delivery started.
 func (c *txChecker) checkSettleValid(lsn logentry.LSN, i int, g cgroup, ev cevent, f keyspace.ConsumerInflight, now int64, fromSettle bool) {
 	cc := c.consumers
-	by := "an action of Settle"
+	by := "a lone settlement"
 	if !fromSettle && i >= 0 {
 		by = fmt.Sprintf("the transaction of operation %d", c.ops[i].ID)
 	}
@@ -1928,7 +1959,7 @@ func (c *txChecker) checkPurge(lsn logentry.LSN, i int, shard string, writes map
 // checkConsumerEnds runs the checks of the Consumers that need every
 // commit: each REDRIVE and each delete from a DLQ returned the count of the
 // events that it took, each delivery that a worker got is a delivery that a
-// committed entry started, each action of Settle that succeeded settled its
+// committed entry started, each lone settlement that succeeded settled its
 // delivery, and the tables of the effects hold at most one row of each event
 // of each Consumer.
 func (c *txChecker) checkConsumerEnds() {
@@ -1960,7 +1991,7 @@ func (c *txChecker) checkConsumerEnds() {
 	}) {
 		for _, a := range cc.settles[d] {
 			if !a.used && !a.unknown && a.action != SettleExtend {
-				c.add("EV-4", "an action of Settle succeeded with %s of a delivery of the event %s to the Consumer %s, and no committed entry settles that delivery", strings.ToUpper(a.action), c.eventTagOf(d.ev.id), cc.consumerName(d.ev.consumer))
+				c.add("EV-4", "a lone settlement succeeded with %s of a delivery of the event %s to the Consumer %s, and no committed entry settles that delivery", strings.ToUpper(a.action), c.eventTagOf(d.ev.id), cc.consumerName(d.ev.consumer))
 			}
 		}
 	}

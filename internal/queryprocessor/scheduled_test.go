@@ -87,17 +87,16 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 	check("an EMIT of the name", named("free", ""), func() { batch(t, l, named("free", "")) }, true)
 	check("an EMIT of another name", named("mine", ""), func() { batch(t, l, named("yours", "")) }, false)
 	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
-	check("a CANCEL of the event with the name", named("held", "ON CONFLICT IGNORE"), func() { batch(t, l, step("CANCEL $p1", receipt)) }, true)
+	check("a CANCEL of the event with the name", named("held", "ON CONFLICT IGNORE"), func() { batch(t, l, step("CANCEL ON s RECEIPT $p1", receipt)) }, true)
 	batch(t, l, named("due", ""))
 	check("the commit makes the event with the name visible", named("due", "ON CONFLICT IGNORE"), func() { c.now = c.now.Add(2 * time.Minute) }, true)
 }
 
-// A CANCEL requires that the Stream of its receipt exists at the commit: a
-// drop of the Stream after the snapshot makes the receipt invalid, and the
-// commit fails with RECEIPT_INVALID. An EMIT of a scheduled event to a
-// Stream that a commit after the snapshot dropped fails with
-// OBJECT_NOT_FOUND, as any EMIT does.
-func TestADropOfTheStreamMakesTheReceiptOfACancelInvalid(t *testing.T) {
+// A CANCEL uses the definition of its Stream: a drop of the Stream after
+// the snapshot is a conflict of the transaction, which fails with
+// TX_CONFLICT. An EMIT of a scheduled event to a Stream that a commit after
+// the snapshot dropped fails with OBJECT_NOT_FOUND, as any EMIT does.
+func TestADropOfTheStreamIsAConflictOfACancel(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"), step("CREATE STREAM t"))
@@ -107,7 +106,7 @@ func TestADropOfTheStreamMakesTheReceiptOfACancelInvalid(t *testing.T) {
 		drop      string
 		want      reasons.Error
 	}{
-		{step("CANCEL $p1", receipt), "DROP STREAM s", reasons.ReceiptInvalid},
+		{step("CANCEL ON s RECEIPT $p1", receipt), "DROP STREAM s", reasons.TxConflict},
 		{step("EMIT INTO t TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"), "DROP STREAM t", reasons.ObjectNotFound},
 	} {
 		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
@@ -138,7 +137,7 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 	named := func(name string) Step {
 		return step("EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED $p1", types.StringValue(name))
 	}
-	cancel := func(name string) Step { return step("CANCEL FROM s NAMED $p1", types.StringValue(name)) }
+	cancel := func(name string) Step { return step("CANCEL ON s NAMED $p1", types.StringValue(name)) }
 	check := func(name string, read Step, count uint64, between func(), conflict bool) {
 		t.Run(name, func(t *testing.T) {
 			tx := begin(t, l)
@@ -158,7 +157,7 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 	batch(t, l, named("mine"), named("yours"))
 	check("a CANCEL of another name", cancel("mine"), 1, func() { batch(t, l, cancel("yours")) }, false)
 	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
-	check("a CANCEL of the event with the name", cancel("held"), 1, func() { batch(t, l, step("CANCEL $p1", receipt)) }, true)
+	check("a CANCEL of the event with the name", cancel("held"), 1, func() { batch(t, l, step("CANCEL ON s RECEIPT $p1", receipt)) }, true)
 	batch(t, l, named("due"))
 	check("the commit makes the event with the name visible", cancel("due"), 1, func() { c.now = c.now.Add(2 * time.Minute) }, true)
 }
@@ -171,7 +170,7 @@ func TestACancelByNameChecksTheName(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
 	for _, name := range []string{"", strings.Repeat("n", 256), "a\nb"} {
-		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CANCEL FROM s NAMED $p1", types.StringValue(name))}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CANCEL ON s NAMED $p1", types.StringValue(name))}, nil, nil)
 		wantReason(t, "a CANCEL by the name "+strconv.Quote(name), err, reasons.InvalidValue)
 	}
 }
@@ -188,8 +187,8 @@ func TestExplainOfAScheduledEmitAndOfACancel(t *testing.T) {
 		rows int
 	}{
 		{"EXPLAIN EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING receipt", 0},
-		{"EXPLAIN CANCEL 'not a receipt'", 0},
-		{"EXPLAIN CANCEL FROM s NAMED 'n'", 0},
+		{"EXPLAIN CANCEL ON s RECEIPT 'not a receipt'", 0},
+		{"EXPLAIN CANCEL ON s NAMED 'n'", 0},
 		{"EXPLAIN EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AT NOW() NAMED CAST(id AS STRING) FROM w", 1},
 	} {
 		if res := batch(t, l, step(c.sql)); len(res[0].Rows) != c.rows {
@@ -304,7 +303,7 @@ func TestTheReceiptOfAnInteractiveEmitIsTheReceiptOfTheCommit(t *testing.T) {
 	if got[0].IsNull() || !got[1].IsNull() {
 		t.Fatalf("the EMITs returned the receipts %v, want one for the scheduled event alone", got)
 	}
-	if res := batch(t, l, step("CANCEL $p1", got[0])); res[0].Count != 1 {
+	if res := batch(t, l, step("CANCEL ON s RECEIPT $p1", got[0])); res[0].Count != 1 {
 		t.Errorf("a CANCEL of the receipt that the EMIT returned cancels %d events, want 1", res[0].Count)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Two events in the DLQ of a Consumer pass their dead_letter_max_age of
@@ -83,20 +84,24 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 
 // term ends with TERM the delivery of ds of the tenant, the one that comes
 // after skip others of that tenant.
-func term(t *testing.T, n *Node, ds []commitrequest.Delivery, tenant string, skip int) {
+func term(t *testing.T, n *Node, ds []commitrequest.Delivery, of string, skip int) {
 	t.Helper()
 	for _, d := range ds {
-		if d.Tenant != tenant {
+		if d.Tenant != of {
 			continue
 		}
 		if skip > 0 {
 			skip--
 			continue
 		}
-		if errs := n.Settle(t.Context(), []SettleAction{{Receipt: d.Receipt, Kind: SettleTerm}}); errs[0] != nil {
-			t.Fatalf("TERM of the delivery of %s: %v", tenant, errs[0])
+		tn, err := tenant.Parse(d.TenantTypeID, d.Tenant, "the tenant of the delivery")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := settleSQL(t, n, "TERM ON w $p1", d.Receipt, tn); err != nil {
+			t.Fatalf("TERM of the delivery of %s: %v", of, err)
 		}
 		return
 	}
-	t.Fatalf("no delivery of %s to end", tenant)
+	t.Fatalf("no delivery of %s to end", of)
 }

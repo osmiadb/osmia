@@ -5,11 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/osmiadb/osmia/internal/background"
 	"log/slog"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
 
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -24,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -160,12 +162,12 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 			)
 		}
 
-		w1, err := n.Subscribe(t.Context(), "c", 0)
+		w1, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatalf("Subscribe w1: %v", err)
 		}
 		defer w1.Close()
-		w2, err := n.Subscribe(t.Context(), "c", 0)
+		w2, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatalf("Subscribe w2: %v", err)
 		}
@@ -247,7 +249,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 
 		// Recreate Consumer of the same name with filter = 'v2.*' (new ObjectID).
 		execSQLTenant(t, lead, "", "CREATE CONSUMER c ON s (filter = 'v2.*')")
-		w3, err := n.Subscribe(t.Context(), "c", 0)
+		w3, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatalf("Subscribe recreated consumer: %v", err)
 		}
@@ -313,18 +315,18 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 			"CREATE STREAM s",
 			"CREATE CONSUMER c ON s (filter = '#', ack_wait = '10 seconds', max_deliver = 3)",
 		)
-		id, _, _, _, err := n.consumerNamed("c")
+		target, err := n.eventTarget("c", catalog.ObjectConsumer, catalog.KindConsumer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cid := uint64(id)
+		cid := uint64(target.id)
 
 		// Emit 2 events:
 		//  - Event 1 disconnects in the dispatcher hook (after ConsumerDeliver commits, before sub.give).
 		//  - Event 2 disconnects after sub.give queues it, before client reads Next, giving us a real stale receipt.
 		execSQLTenant(t, lead, "", "EMIT INTO s TYPE 'e1' PAYLOAD X'01'")
 
-		w1, err := n.Subscribe(t.Context(), "c", 0)
+		w1, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -373,7 +375,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 
 		// Also create an orphan after give / before client read, capturing its stale receipt.
 		execSQLTenant(t, lead, "", "EMIT INTO s TYPE 'e2' PAYLOAD X'02'")
-		w2, err := n.Subscribe(t.Context(), "c", 0)
+		w2, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -392,7 +394,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		w2.Close()
 
 		// Attach w3 to wait for both redeliveries.
-		w3, err := n.Subscribe(t.Context(), "c", 0)
+		w3, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -455,16 +457,13 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		}
 
 		// Stale receipt is rejected with RECEIPT_INVALID; fresh receipts ACK cleanly.
-		errs := n.Settle(t.Context(), []SettleAction{
-			{Receipt: staleReceipt, Kind: SettleAck},
-			{Receipt: d1.Receipt, Kind: SettleAck},
-			{Receipt: d2.Receipt, Kind: SettleAck},
-		})
-		if reasonOf(errs[0]) != reasons.ReceiptInvalid {
-			t.Fatalf("stale receipt Settle = %v, want RECEIPT_INVALID", errs[0])
+		if err := settleSQL(t, n, "ACK ON c $p1", staleReceipt, tenant.Key{}); reasonOf(err) != reasons.ReceiptInvalid {
+			t.Fatalf("ACK of the stale receipt = %v, want RECEIPT_INVALID", err)
 		}
-		if errs[1] != nil || errs[2] != nil {
-			t.Fatalf("fresh receipt Settle = %v, %v, want nil", errs[1], errs[2])
+		for _, d := range []Delivered{d1, d2} {
+			if err := settleSQL(t, n, "ACK ON c $p1", d.Receipt, deliveredTenant(t, d)); err != nil {
+				t.Fatalf("ACK of the fresh receipt of %s = %v, want nil", d.Type, err)
+			}
 		}
 	})
 }
@@ -499,15 +498,15 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				"CREATE CONSUMER c1 ON s (filter = 'a.*', ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_age = '30 seconds')",
 				"CREATE CONSUMER c2 ON s (filter = 'b.*', ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_size = '2 MiB')",
 			)
-			d1, _, _, _, err := n1.consumerNamed("c1")
+			d1t, err := n1.eventTarget("c1", catalog.ObjectConsumer, catalog.KindConsumer)
 			if err != nil {
 				t.Fatal(err)
 			}
-			d2, _, _, _, err := n1.consumerNamed("c2")
+			d2t, err := n1.eventTarget("c2", catalog.ObjectConsumer, catalog.KindConsumer)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cid1, cid2 = uint64(d1), uint64(d2)
+			cid1, cid2 = uint64(d1t.id), uint64(d2t.id)
 
 			emit := func(typ string, payload []byte) queryprocessor.Step {
 				return queryprocessor.Step{SQL: "EMIT INTO s TYPE '" + typ + "' PAYLOAD $p1", Params: paramsOf(types.BytesValue(string(payload)))}
@@ -523,7 +522,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				t.Fatalf("ExecuteBatch emits: %v", err)
 			}
 
-			w1, err := n1.Subscribe(t.Context(), "c1", 0)
+			w1, err := n1.Subscribe(t.Context(), "c1", tenant.Key{}, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -540,11 +539,11 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				byType[d.Type] = d
 			}
 			w1.Close()
-			if errs := n1.Settle(t.Context(), []SettleAction{{Receipt: byType["a.dlq"].Receipt, Kind: SettleTerm}}); errs[0] != nil {
-				t.Fatalf("TERM a.dlq: %v", errs[0])
+			if err := settleSQL(t, n1, "TERM ON c1 $p1", byType["a.dlq"].Receipt, deliveredTenant(t, byType["a.dlq"])); err != nil {
+				t.Fatalf("TERM a.dlq: %v", err)
 			}
 
-			w2, err := n1.Subscribe(t.Context(), "c2", 0)
+			w2, err := n1.Subscribe(t.Context(), "c2", tenant.Key{}, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -552,17 +551,17 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				t.Fatal(err)
 			}
 			n1.o.Executor.RunUntilQuiet()
-			var bReceipts []SettleAction
+			var bDelivered []Delivered
 			for range 2 {
 				d, err := w2.Next(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
-				bReceipts = append(bReceipts, SettleAction{Receipt: d.Receipt, Kind: SettleTerm})
+				bDelivered = append(bDelivered, d)
 			}
 			w2.Close()
-			for i, err := range n1.Settle(t.Context(), bReceipts) {
-				if err != nil {
+			for i, d := range bDelivered {
+				if err := settleSQL(t, n1, "TERM ON c2 $p1", d.Receipt, deliveredTenant(t, d)); err != nil {
 					t.Fatalf("TERM c2[%d]: %v", i, err)
 				}
 			}
@@ -639,7 +638,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Attach worker to c1 and verify that the inflight event expires at
 		// exact ack_wait, and redelivers after the backoff of its delivery.
-		w, err := n2.Subscribe(t.Context(), "c1", 0)
+		w, err := n2.Subscribe(t.Context(), "c1", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -679,8 +678,8 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		if d.Type != "a.inflight" || d.DeliverCount != 2 {
 			t.Fatalf("c1 cold-restart redelivery = %+v, want a.inflight DeliverCount=2", d)
 		}
-		if errs := n2.Settle(t.Context(), []SettleAction{{Receipt: d.Receipt, Kind: SettleAck}}); errs[0] != nil {
-			t.Fatalf("ACK redelivered a.inflight: %v", errs[0])
+		if err := settleSQL(t, n2, "ACK ON c1 $p1", d.Receipt, deliveredTenant(t, d)); err != nil {
+			t.Fatalf("ACK redelivered a.inflight: %v", err)
 		}
 
 		// Advance past dead_letter_max_age (30s total since TERM) and verify c1's DLQ item is evicted.
@@ -707,19 +706,19 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 			"CREATE STREAM s",
 			"CREATE CONSUMER c ON s (filter = '#')",
 		)
-		id, _, _, _, err := n.consumerNamed("c")
+		target, err := n.eventTarget("c", catalog.ObjectConsumer, catalog.KindConsumer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		cid := uint64(id)
+		cid := uint64(target.id)
 
 		// Attach 2 workers before injecting corruption so both are subscribed.
-		w1, err := n.Subscribe(t.Context(), "c", 0)
+		w1, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer w1.Close()
-		w2, err := n.Subscribe(t.Context(), "c", 0)
+		w2, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -364,7 +364,7 @@ func (s ConsumerSeek) MaxWrites() (int, error) {
 	if event.err != nil {
 		return 0, event.err
 	}
-	b.n += MaxSeekEvents * event.n
+	b.n += MaxSeekEvents() * event.n
 	return b.n, b.err
 }
 

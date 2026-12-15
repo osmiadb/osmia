@@ -9,10 +9,10 @@
 // Adjudicator fills, and the sequence numbers and the times of the events of
 // the Streams, which the Adjudicator gives.
 //
-// The test-only build gives fewer events in the entry of a SEEK and in a
-// step of a backfill (MaxSeekEvents, MaxBackfilledEvents), so that the
-// SEEKs and the new Consumers of its tests, which have tens of events, take
-// several entries.
+// The small thresholds of the test-only build give fewer events in the
+// entry of a SEEK and in a step of a backfill (MaxSeekEvents,
+// MaxBackfilledEvents), so that the SEEKs and the new Consumers of its
+// tests, which have tens of events, take several entries.
 package commitrequest
 
 import (

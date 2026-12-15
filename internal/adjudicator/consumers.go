@@ -3327,7 +3327,7 @@ func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
 		st.SeekFloor, st.SeekFloorSeq = keyspace.SeekFloorSeq, op.Seq
 	}
 	if st.HasSeekBackfill {
-		done, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents)
+		done, ok := r.seekFill(c, t, commitrequest.MaxSeekEvents())
 		if !ok {
 			return nil
 		}
@@ -3634,7 +3634,7 @@ func (r *streamRun) seekBackfill(c *runConsumer) {
 		return
 	}
 	r.more = true
-	done, ok := r.seekFill(c, t, commitrequest.MaxBackfilledEvents)
+	done, ok := r.seekFill(c, t, commitrequest.MaxBackfilledEvents())
 	if !ok {
 		return
 	}
@@ -4872,9 +4872,9 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	if pos == nil {
 		pos = group.Start
 	}
-	added := 0
+	added, limit := 0, commitrequest.MaxBackfilledEvents()
 	for {
-		if added >= commitrequest.MaxBackfilledEvents || r.scanned > r.c.cons.maxScan {
+		if added >= limit || r.scanned > r.c.cons.maxScan {
 			c.backfill, c.backfilled = pos, true
 			r.more = true
 			return
@@ -4921,7 +4921,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 			return
 		}
 		entries := iw.peek(streamWindow)
-		n, next, ok := r.backfillEntries(c, s, t, entries, commitrequest.MaxBackfilledEvents-added)
+		n, next, ok := r.backfillEntries(c, s, t, entries, limit-added)
 		if !ok {
 			return
 		}

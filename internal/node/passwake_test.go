@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The tests in this file run the node on a standingClock, which never
@@ -91,12 +92,13 @@ func TestANewConsumerWakesItsBackfill(t *testing.T) {
 // A SEEK with more events than its entry gives wakes the pass, which
 // backfills the rest, and then ends the SEEK.
 func TestASeekWakesItsBackfill(t *testing.T) {
+	useSmallThresholds(t)
 	synctest.Test(t, func(t *testing.T) {
 		n := standingNode(t)
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
-		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents+1)
+		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents()+1)
 		sh := shardOf(n, "tenant-a")
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
 			commitrequest.ConsumerSeek{Stream: logentry.StreamID(def.ID), Consumer: uint64(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", To: commitrequest.SeekEarliest},
@@ -194,4 +196,14 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 			t.Errorf("after the truncate, the stream has %d runs of deleted positions and the events at %v, want 1 run below the held event", got.runs, got.live)
 		}
 	})
+}
+
+// useSmallThresholds turns on the small thresholds of the test-only build
+// for the test t, so that a SEEK and a backfill of tens of events take
+// several entries, and at the end of t turns them back to what they were.
+func useSmallThresholds(t *testing.T) {
+	t.Helper()
+	prev := testport.Threshold(0, 1) == 1
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(prev) })
 }

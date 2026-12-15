@@ -11,12 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
-)
-
-const (
-	defectRouteWrongShard      = "route_tenant_to_wrong_shard"
-	defectIgnoreMinCatalogVer  = "ignore_min_catalog_version"
 )
 
 type nodeShard struct {
@@ -25,7 +19,7 @@ type nodeShard struct {
 
 var _ queryprocessor.ShardProcessor = nodeShard{}
 
-func (s nodeShard) ID() string                     { return s.unit.id }
+func (s nodeShard) ID() string                      { return s.unit.id }
 func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.machine.Views()} }
 func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
 func (s nodeShard) LeaderTime() time.Time {
@@ -41,13 +35,13 @@ func (s nodeShard) BeginInFlight() (func(), error) {
 }
 
 type nodeRouter struct {
-	node       *Node
-	meta       nodeShard
-	global     nodeShard
-	data       []nodeShard
-	byID       map[string]nodeShard
-	mu         sync.RWMutex
-	placement  shardmap.Map
+	node      *Node
+	meta      nodeShard
+	global    nodeShard
+	data      []nodeShard
+	byID      map[string]nodeShard
+	mu        sync.RWMutex
+	placement shardmap.Map
 }
 
 var _ queryprocessor.ShardRouter = (*nodeRouter)(nil)
@@ -101,7 +95,7 @@ func (r *nodeRouter) ShardForTenant(typeID uint64, tenantID string) (queryproces
 	if !ok {
 		return nil, fmt.Errorf("shard %q for a tenant is not open on this node", id)
 	}
-	if testport.Enabled && testport.Defect(defectRouteWrongShard) && len(r.data) > 1 {
+	if defectOn(defectRouteWrongShard) && len(r.data) > 1 {
 		for i, cand := range r.data {
 			if cand.ID() == id {
 				return r.data[(i+1)%len(r.data)], nil
@@ -138,7 +132,7 @@ func (r *nodeRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LSN
 	if minVersion > metaVer {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the requested x-osmia-min-catalog-version %d exceeds the committed catalog version %d", minVersion, metaVer))
 	}
-	if testport.Enabled && testport.Defect(defectIgnoreMinCatalogVer) {
+	if defectOn(defectIgnoreMinCatalogVer) {
 		return nil
 	}
 	target := max(minVersion, metaVer)

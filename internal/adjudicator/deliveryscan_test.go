@@ -432,6 +432,7 @@ func redrivenAfterASeek(t *testing.T, e *consumerEnv, c Consumer, keyed, rest []
 // then the decisions end with no more work, in ring mode and when the
 // scheduler walks the tenants. The test lowers the keys of a decision.
 func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.T) {
+	useSmallThresholds(t)
 	for _, walking := range []bool{false, true} {
 		t.Run(fmt.Sprintf("walking=%t", walking), func(t *testing.T) {
 			c := testConsumer(10, 1)
@@ -443,7 +444,7 @@ func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.
 				keyed = append(keyed, e.event(1, "a", "k"))
 			}
 			rest := []commitrequest.StreamOp{e.event(1, "a", "k")}
-			for range commitrequest.MaxSeekEvents + 10 {
+			for range commitrequest.MaxSeekEvents() + 10 {
 				rest = append(rest, e.event(1, "a", ""))
 			}
 			dlq := redrivenAfterASeek(t, e, c, keyed, rest)
@@ -456,7 +457,7 @@ func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.
 			cs.maxScan = 4
 			var got []commitrequest.Delivery
 			more := true
-			for range 4 * commitrequest.MaxSeekEvents {
+			for range 4 * commitrequest.MaxSeekEvents() {
 				ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10})
 				got = append(got, ans.Deliveries...)
 				if more = ans.More; !more {
@@ -466,7 +467,7 @@ func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.
 			if more {
 				t.Fatalf("the decisions still have more work after %d deliveries", len(got))
 			}
-			if want := emitIDs(rest[:commitrequest.MaxSeekEvents]...); !slices.Equal(ids(got), want) {
+			if want := emitIDs(rest[:commitrequest.MaxSeekEvents()]...); !slices.Equal(ids(got), want) {
 				t.Fatalf("before the end of the backfill the tenant gave %x, want the %d events of the entry of the SEEK", ids(got), len(want))
 			}
 			e.checkConsumer(t, c)

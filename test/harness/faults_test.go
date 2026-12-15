@@ -149,12 +149,19 @@ func TestRunFaultsInjectsTheClockJumps(t *testing.T) {
 // TestRunFaultsInjectsTheCutsOfConnections runs the cuts of the
 // connections of clients of a server: in the middle of requests, and after
 // Transactions sent CommitTx. Each run cuts, and the checks find no
-// violation.
+// violation. The probes of the unsettled events run in the same lives: the
+// server refuses each of their requests, and after the cuts, the counts of
+// the unsettled events agree with the system views and the metrics, and no
+// snapshot and no stream of Consume stays open.
 func TestRunFaultsInjectsTheCutsOfConnections(t *testing.T) {
 	size := harness.Size{Disconnects: 4}
 	rep := runFaults(t, 11, size)
 	if rep.Injected[harness.FaultDisconnect] != size.Disconnects || rep.Scenes[harness.SceneCutInRequest] == 0 || rep.Scenes[harness.SceneCutAfterCommit] == 0 {
 		t.Errorf("the run injected %v, and counted the scenes %v, want %d cuts and the scenes %s and %s", rep.Injected, rep.Scenes, size.Disconnects, harness.SceneCutInRequest, harness.SceneCutAfterCommit)
+	}
+	want := append([]string{harness.SceneUnsettledReconciled, harness.SceneUnsettledReadOnlyBatch}, harness.RefusalSceneNames...)
+	if missing := rep.Scenes.Missing(want); len(missing) > 0 {
+		t.Errorf("the scenes %v of the probes of the unsettled events did not happen in the lives with the cuts", missing)
 	}
 }
 

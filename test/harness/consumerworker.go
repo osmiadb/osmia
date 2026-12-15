@@ -82,7 +82,8 @@ import (
 // kept at its end.
 //
 // One worker sends the probes of the limits of a Queue and a Stream instead
-// (limitProbe).
+// (limitProbe), and one the probes of the unsettled events
+// (unsettledProbe, unsettledload.go).
 //
 // The worker records each delivery, each settlement and Extend that it
 // sends on its own, and each end of a stream in
@@ -93,22 +94,25 @@ import (
 // consumerWorkerSpec is a worker of the Consumers: the Consumer or the
 // Queue target that it takes, and the tenant ref of SubscribeInit.tenant of
 // its streams of Consume, or "" for every tenant. limits says that the
-// worker sends the probes of the limits (limitProbe) and takes nothing else.
+// worker sends the probes of the limits (limitProbe) and takes nothing else,
+// and unsettled that it sends the probes of the unsettled events
+// (unsettledProbe) and takes nothing.
 type consumerWorkerSpec struct {
 	target, oneTenant string
-	limits            bool
+	limits, unsettled bool
 }
 
 // consumerWorkerOf are the workers of the Consumers: one worker takes
 // c_work, two share c_fan, two share ev_q, one of them for the first tenant
 // of the load alone, one takes ev_gq, one takes the events of the first
-// tenant of h_org of ev_qo alone, and one sends the probes of the limits.
-// The first tenant of the load is firstTenant.
+// tenant of h_org of ev_qo alone, one sends the probes of the limits, and
+// one the probes of the unsettled events. The first tenant of the load is
+// firstTenant.
 var consumerWorkerOf = []consumerWorkerSpec{
 	{target: cwWorkName}, {target: cwFanName}, {target: cwFanName},
 	{target: queueName}, {target: queueName, oneTenant: firstTenant},
 	{target: gqueueName}, {target: orgQueueName, oneTenant: "h_org" + tenantRefSep + firstTenant},
-	{target: capQueue, limits: true},
+	{target: capQueue, limits: true}, {unsettled: true},
 }
 
 // firstTenant is the first tenant of the load: the first candidate of the
@@ -153,6 +157,10 @@ type ConsumeRecord struct {
 	// OneTenant is the tenant ref of the tenant of SubscribeInit.tenant of
 	// the stream of a delivery, or "" for a stream of every tenant.
 	OneTenant string `json:"one_tenant,omitempty"`
+	// Walk is the read of the unsettled events of its record, and
+	// Reconcile the read of their counts after the load.
+	Walk      *WalkRecord      `json:"walk,omitempty"`
+	Reconcile *ReconcileRecord `json:"reconcile,omitempty"`
 }
 
 // DeliveryRecord is a delivery of an event, as the server sent it. Tenant is
@@ -353,7 +361,9 @@ type consumerWorker struct {
 
 // runLoadWorkers runs the workers of the load and the workers of the
 // Consumers against the server at addr, in the life life, and waits for
-// them. A worker of the Consumers ends after the workers of the load end.
+// them, and then reads the counts of the unsettled events
+// (reconcileUnsettled). A worker of the Consumers ends after the workers of
+// the load end.
 // The workers of the load are workers 0 to len(workers)-1 of the history,
 // and the workers of the Consumers come after the driver.
 //
@@ -379,7 +389,10 @@ func runLoadWorkers(ctx context.Context, addr string, life int, workers []txWork
 		return nil
 	})
 	close(begin)
-	return errors.Join(append(errs, calls.Wait())...)
+	if err := errors.Join(append(errs, calls.Wait())...); err != nil {
+		return err
+	}
+	return reconcileUnsettled(ctx, addr, life, len(workers)+1+slices.IndexFunc(consumerWorkerOf, func(s consumerWorkerSpec) bool { return s.unsettled }), rec)
 }
 
 // runConsumerWorker runs worker k of the Consumers, the worker w of the
@@ -400,6 +413,9 @@ func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Se
 			return nil
 		}
 		return cw.limitProbe(ctx)
+	}
+	if consumerWorkerOf[k].unsettled {
+		return cw.unsettledProbe(ctx, stop)
 	}
 	if err := cw.open(ctx); err != nil {
 		return err

@@ -2408,6 +2408,7 @@ func (c *txChecker) checkConsumerEnds() {
 	c.checkDLQCounts()
 	c.checkDeliveries()
 	c.checkProbes()
+	c.checkUnsettled()
 	c.checkExtends()
 	c.checkSeeksGave()
 	effects := map[[2]string]int{}

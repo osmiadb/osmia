@@ -272,7 +272,7 @@ func streamSpecOf(name string) (streamSpec, bool) {
 	if name == crashStream {
 		return crashStreamSpec, true
 	}
-	all := slices.Concat(loadStreams, consumerStreams, otherStreams, loadQueues)
+	all := slices.Concat(loadStreams, consumerStreams, otherStreams, loadQueues, typeProbeObjects)
 	i := slices.IndexFunc(all, func(s streamSpec) bool { return s.name == name })
 	if i < 0 {
 		return streamSpec{}, false

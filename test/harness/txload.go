@@ -424,6 +424,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	ddlSteps = append(ddlSteps, ktCreateSteps()...)
 	ddlSteps = append(ddlSteps, analyticsCreateSteps()...)
 	ddlSteps = append(ddlSteps, columnarCreateSteps()...)
+	ddlSteps = append(ddlSteps, unsettledCreateSteps()...)
 
 	var sharedSteps []Step
 	for _, name := range p.tables[:created] {

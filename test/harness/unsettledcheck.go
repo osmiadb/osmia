@@ -1,0 +1,374 @@
+package harness
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// checkUnsettled checks the probes of the unsettled events (unsettledload.go)
+// and counts their scenes:
+//
+//   - each read of unsettled_events() that failed did not fail with
+//     TX_CONFLICT, INVALID_REQUEST, or INTERNAL: a read-only request reads
+//     its snapshot and conflicts with no settlement (TX-3),
+//   - each row has a state, and the columns of its state: a waiting event
+//     has no delivery, no deadline, and its counts at 0, an event in process
+//     a delivery and a deadline, and was delivered, and is visible (EV-2,
+//     EV-5),
+//   - each path returns its rows in the order of its key, each once, and
+//     only the rows of its condition (TX-3),
+//   - the paths of one snapshot, of a read_only batch or Transaction, return
+//     the same rows: the events in process and those of the ordering key
+//     are those of every event (TX-3), and the link of each event gives the
+//     row of ap that the Transaction reads (TX-3),
+//   - on one snapshot of a Queue, an ordering key has at most one event in
+//     process (EV-6), the events in process stay within max_inflight_per_tenant
+//     or max_inflight (EV-7), and no count passes max_deliver or max_defer,
+//   - each request of refusalSteps failed with its reason, and the objectType
+//     and the objectName of its rule,
+//   - after the load, the counts of each Consumer and Queue that
+//     unsettled_events() gives are those of the views of the tenants, of the
+//     view of the stats, and of the metrics; a Queue keeps the unsettled and
+//     the scheduled events alone; and no stream of Consume, no Query, and no
+//     snapshot is left open.
+func (c *txChecker) checkUnsettled() {
+	cc := c.consumers
+	for _, name := range UnsettledSceneNames {
+		cc.scenes[name] += 0
+	}
+	for _, rc := range c.consumes {
+		switch {
+		case rc.Kind == ConsumeWalk && rc.Walk != nil:
+			c.checkWalk(rc)
+		case rc.Kind == ConsumeRefusal && rc.Probe != nil:
+			c.checkRefusal(rc)
+		case rc.Kind == ConsumeReconcile && rc.Reconcile != nil:
+			c.checkReconcile(rc)
+		}
+	}
+}
+
+// checkWalk checks the read of the unsettled events of the record rc.
+func (c *txChecker) checkWalk(rc ConsumeRecord) {
+	w, cc := rc.Walk, c.consumers
+	if w.Outcome != OK {
+		if w.Reason == reasons.TxConflict.Reason() || w.Reason == reasons.InvalidRequest.Reason() || w.Code == codeInternal {
+			c.add("TX-3", "record %d of the Consumers is a read_only read of unsettled_events(%s) with %s, which failed with %s (%s): a read of unsettled_events() reads its snapshot alone", rc.Index, w.Target, w.Method, w.Reason, w.Code)
+		}
+		return
+	}
+	t, _ := unsettledTargetOf(w.Target)
+	what := fmt.Sprintf("record %d of the Consumers, a read of unsettled_events(%s) with %s", rc.Index, w.Target, w.Method)
+	var all *WalkPath
+	for i := range w.Paths {
+		p := &w.Paths[i]
+		c.checkWalkPath(what, t, p, w.Links)
+		if len(p.Rows) > 0 {
+			cc.scenes[pathScenes[p.Path]]++
+		}
+		if p.Path == PathEventSeq {
+			all = p
+		}
+	}
+	switch w.Method {
+	case MethodQuery:
+		if len(w.Paths) == 1 && w.Paths[0].Pages >= 2 {
+			cc.scenes[SceneUnsettledQueryPages]++
+		}
+	case MethodExecuteTx:
+		cc.scenes[SceneUnsettledReadOnlyBatch]++
+	case MethodTransaction:
+		if slices.ContainsFunc(w.Paths, func(p WalkPath) bool { return p.Pages >= 2 }) {
+			cc.scenes[SceneUnsettledTransactionPages]++
+		}
+	}
+	if all != nil && w.Method != MethodQuery {
+		c.checkSnapshot(what, t, *all, w.Paths)
+		for _, r := range all.Rows {
+			if r.LK != nil && w.Links != nil {
+				if _, ok := w.Links[*r.LK]; ok {
+					cc.scenes[SceneUnsettledLink]++
+					break
+				}
+			}
+		}
+	}
+	c.countWalkOverlaps(rc)
+}
+
+// pathScenes are the scenes of the paths of a read that returned rows.
+var pathScenes = map[string]string{
+	PathOrderingKey: SceneUnsettledOrderingKey, PathDeliveryState: SceneUnsettledDeliveryState, PathEventSeq: SceneUnsettledEventSeq,
+}
+
+// checkWalkPath checks the rows of the path p of the read what of the target
+// t, with the rows of ap links that its snapshot read, or nil.
+func (c *txChecker) checkWalkPath(what string, t unsettledTarget, p *WalkPath, links map[int64]*string) {
+	for k, r := range p.Rows {
+		if msg := unsettledRowFault(r, t); msg != "" {
+			inv := "EV-2"
+			if !r.Visible {
+				inv = "EV-5"
+			}
+			c.add(inv, "%s returned on the path %s the event %d, which %s", what, p.Path, r.Seq, msg)
+		}
+		switch {
+		case p.Path == PathDeliveryState && r.State == StatePending:
+			c.add("TX-3", "%s returned on the path %s the event %d, which waits for a delivery, and the path reads the events in process", what, p.Path, r.Seq)
+		case p.Path == PathOrderingKey && (r.Key == nil || *r.Key != p.Key):
+			c.add("TX-3", "%s returned on the path %s of the ordering key %s the event %d, of another ordering key", what, p.Path, p.Key, r.Seq)
+		}
+		if r.HasLink {
+			want, read := (*string)(nil), true
+			if r.LK != nil {
+				want, read = links[*r.LK]
+			}
+			if read && !equalStringPtr(want, r.LinkW) {
+				c.add("TX-3", "%s returned on the path %s the event %d, whose link el gives w %s, and the row of ap on the snapshot of the read has w %s", what, p.Path, r.Seq, ptrText(r.LinkW), ptrText(want))
+			}
+		}
+		if k == 0 {
+			continue
+		}
+		prev := p.Rows[k-1]
+		if p.Path == PathDeliveryState {
+			if r.Due != nil && prev.Due != nil && cmp.Or(cmp.Compare(*prev.Due, *r.Due), cmp.Compare(prev.Seq, r.Seq)) >= 0 {
+				c.add("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _due_at and _seq", what, p.Path, r.Seq, prev.Seq)
+			}
+			continue
+		}
+		if prev.Seq >= r.Seq {
+			c.add("TX-3", "%s returned on the path %s the event %d after the event %d, out of the order of _seq, or twice", what, p.Path, r.Seq, prev.Seq)
+		}
+	}
+}
+
+// unsettledRowFault returns what is wrong with the row r of the target t, or
+// "".
+func unsettledRowFault(r UnsettledRow, t unsettledTarget) string {
+	switch {
+	case !r.Visible:
+		return "is not visible yet"
+	case r.State == StatePending && (r.Delivered || r.Due != nil || r.DeliverCount != 0 || r.DeferCount != 0):
+		return fmt.Sprintf("waits for a delivery, with a delivery (%v), a deadline (%v), %d deliveries, and %d DEFERs", r.Delivered, r.Due != nil, r.DeliverCount, r.DeferCount)
+	case r.State == StatePending:
+		return ""
+	case r.State != StateInflight && r.State != StateRetryWaiting && r.State != StateDeferred:
+		return fmt.Sprintf("has the state %q", r.State)
+	case !r.Delivered || r.Due == nil || r.DeliverCount == 0:
+		return fmt.Sprintf("is %s, with a delivery (%v), a deadline (%v), and %d deliveries", r.State, r.Delivered, r.Due != nil, r.DeliverCount)
+	case r.State == StateDeferred && r.DeferCount == 0:
+		return "is DEFERRED with no DEFER"
+	case t.queue && (r.DeliverCount > t.maxDeliver || r.DeferCount > t.maxDefer):
+		return fmt.Sprintf("is %s with %d deliveries and %d DEFERs, past the max_deliver %d or the max_defer %d of the Queue", r.State, r.DeliverCount, r.DeferCount, t.maxDeliver, t.maxDefer)
+	}
+	return ""
+}
+
+// checkSnapshot checks the paths of a read on one snapshot of the target t
+// against every event of the read, all: the events in process and those of
+// an ordering key are those of all, and on a Queue, the ordering keys and
+// the limit of the events in process hold. It checks nothing when a path
+// stopped before its last page.
+func (c *txChecker) checkSnapshot(what string, t unsettledTarget, all WalkPath, paths []WalkPath) {
+	if slices.ContainsFunc(paths, func(p WalkPath) bool { return p.Truncated }) {
+		// A path that stopped before its last page holds only some of the
+		// rows of its snapshot.
+		return
+	}
+	for _, p := range paths {
+		var keep func(UnsettledRow) bool
+		switch p.Path {
+		case PathDeliveryState:
+			keep = func(r UnsettledRow) bool { return r.State != StatePending }
+		case PathOrderingKey:
+			keep = func(r UnsettledRow) bool { return r.Key != nil && *r.Key == p.Key }
+		default:
+			continue
+		}
+		want := map[uint64]UnsettledRow{}
+		for _, r := range all.Rows {
+			if keep(r) {
+				want[r.Seq] = r
+			}
+		}
+		got := map[uint64]UnsettledRow{}
+		for _, r := range p.Rows {
+			got[r.Seq] = r
+		}
+		for _, seq := range slices.Sorted(maps.Keys(want)) {
+			if g, ok := got[seq]; !ok || !g.same(want[seq]) {
+				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s as %s, and on the path %s as %s", what, seq, PathEventSeq, want[seq], p.Path, g)
+			}
+		}
+		for _, seq := range slices.Sorted(maps.Keys(got)) {
+			if _, ok := want[seq]; !ok {
+				c.add("TX-3", "%s returned on one snapshot the event %d on the path %s, and not on the path %s", what, seq, p.Path, PathEventSeq)
+			}
+		}
+	}
+	if !t.queue {
+		return
+	}
+	held := map[string]uint64{}
+	inProcess := uint64(0)
+	for _, r := range all.Rows {
+		if r.State == StatePending {
+			continue
+		}
+		inProcess++
+		if r.Key != nil {
+			if held[*r.Key] > 0 {
+				c.add("EV-6", "%s returned on one snapshot the event %d in process, and another event of its ordering key %s in process", what, r.Seq, *r.Key)
+			}
+			held[*r.Key]++
+		}
+	}
+	if inProcess > t.maxInflight {
+		c.add("EV-7", "%s returned on one snapshot %d events in process, and the Queue has %d at most", what, inProcess, t.maxInflight)
+	}
+}
+
+// countWalkOverlaps counts the scenes of the read of rc that overlaps a
+// delivery or a settlement of a worker of the Consumers, and a request with
+// ALTER STREAM or ALTER QUEUE.
+func (c *txChecker) countWalkOverlaps(rc ConsumeRecord) {
+	start, end := rc.Walk.Start, rc.At
+	for _, o := range c.consumes {
+		if o.Worker != rc.Worker && o.At > start && o.At <= end && (o.Kind == ConsumeDelivery || o.Kind == ConsumeSettle) {
+			c.consumers.scenes[SceneUnsettledOverlapsSettle]++
+			break
+		}
+	}
+	for i, op := range c.ops {
+		if op.Invoked >= end || op.Ended >= 0 && op.Ended < start {
+			continue
+		}
+		if slices.ContainsFunc(c.statements[i], func(s syntax.Statement) bool {
+			switch s.(type) {
+			case *syntax.AlterStream, *syntax.AlterQueue:
+				return true
+			}
+			return false
+		}) {
+			c.consumers.scenes[SceneUnsettledOverlapsAlter]++
+			return
+		}
+	}
+}
+
+// checkRefusal checks the answer of the request of refusalSteps of the
+// record rc: it failed with its reason, and with the objectType and the
+// objectName of its rule, when the request names them.
+func (c *txChecker) checkRefusal(rc ConsumeRecord) {
+	p := rc.Probe
+	if p.Outcome == Unknown {
+		return
+	}
+	inv := refusalInvariant[p.Step]
+	switch {
+	case p.Outcome == OK:
+		c.add(inv, "record %d of the Consumers is the request %s, which succeeded, and the server refuses it with %s", rc.Index, p.Step, p.Want)
+	case p.Reason != p.Want:
+		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s, and the server refuses it with %s", rc.Index, p.Step, p.Reason, p.Want)
+	case p.WantType != "" && (p.ObjectType != p.WantType || p.ObjectName != p.WantName):
+		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s on the %s %s, and the rule is of the %s %s", rc.Index, p.Step, p.Reason, p.ObjectType, p.ObjectName, p.WantType, p.WantName)
+	default:
+		c.consumers.scenes[p.Step]++
+	}
+}
+
+// checkReconcile checks the counts of the unsettled events of a target after
+// the load, of the record rc.
+func (c *txChecker) checkReconcile(rc ConsumeRecord) {
+	r := rc.Reconcile
+	what := fmt.Sprintf("record %d of the Consumers, the counts of the unsettled events of %s after the load", rc.Index, r.Target)
+	if g := r.Server; g != (ServerGauges{}) {
+		c.add("", "%s: the server has %v streams of Consume, %v running Queries and transactions, and a snapshot of %v seconds open, and no client has one open", what, g.ConsumeStreams, g.Queries, g.OldestSnapshotS)
+	}
+	if r.Workers != 0 || r.MetricWorkers != 0 {
+		c.add("", "%s: the view of the stats has %d workers, and the metrics %d, and no client has a stream of Consume open", what, r.Workers, r.MetricWorkers)
+	}
+	if !r.Quiet {
+		return
+	}
+	var sum DeliveryCounts
+	for _, tn := range slices.Sorted(maps.Keys(r.Unsettled)) {
+		sum.add(r.Unsettled[tn])
+	}
+	if !r.Global {
+		tenants := map[string]bool{}
+		for tn := range r.Unsettled {
+			tenants[tn] = true
+		}
+		for tn := range r.Tenants {
+			tenants[tn] = true
+		}
+		for _, tn := range slices.Sorted(maps.Keys(tenants)) {
+			if u, v := r.Unsettled[tn], r.Tenants[tn]; u != v {
+				c.add("EV-2", "%s: the tenant %s has the counts %+v in unsettled_events(), and %+v in system.%s", what, tn, u, v, tenantsView(r))
+			}
+		}
+	}
+	if sum != r.Stats {
+		c.add("EV-2", "%s: unsettled_events() gives the counts %+v, and system.%s %+v", what, sum, statsView(r), r.Stats)
+	}
+	if sum != r.Metrics {
+		c.add("EV-2", "%s: unsettled_events() gives the counts %+v, and the metrics %+v", what, sum, r.Metrics)
+	}
+	if r.Queue && r.Buffer != sum.total()+r.Scheduled {
+		c.add("EV-9", "%s: the Queue keeps %d events (osmia_buffer_events), and has %d unsettled and %d scheduled events: an ACK or a move to the DLQ reclaims an event at once", what, r.Buffer, sum.total(), r.Scheduled)
+	}
+	c.consumers.scenes[SceneUnsettledReconciled]++
+}
+
+// tenantsView and statsView return the names of the views of the tenants
+// and of the stats of the target of r.
+func tenantsView(r *ReconcileRecord) string { return viewOf(r) + "_tenants" }
+func statsView(r *ReconcileRecord) string   { return viewOf(r) + "_stats" }
+
+func viewOf(r *ReconcileRecord) string {
+	if r.Queue {
+		return "queue"
+	}
+	return "consumer"
+}
+
+// String returns the values of r.
+func (r UnsettledRow) String() string {
+	i64 := func(p *int64) string {
+		if p == nil {
+			return "NULL"
+		}
+		return fmt.Sprint(*p)
+	}
+	return fmt.Sprintf("{_seq %d, _state %s, _ordering_key %s, delivered %v, _due_at %s, _deliver_count %d, _defer_count %d, _redrive_count %d, visible %v, lk %s, el.w %s}",
+		r.Seq, r.State, ptrText(r.Key), r.Delivered, i64(r.Due), r.DeliverCount, r.DeferCount, r.RedriveCount, r.Visible, i64(r.LK), ptrText(r.LinkW))
+}
+
+// same reports whether r and o hold the same values.
+func (r UnsettledRow) same(o UnsettledRow) bool {
+	eq64 := func(a, b *int64) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+	x, y := r, o
+	x.Key, x.Due, x.LK, x.LinkW, y.Key, y.Due, y.LK, y.LinkW = nil, nil, nil, nil, nil, nil, nil, nil
+	return x == y && equalStringPtr(r.Key, o.Key) && eq64(r.Due, o.Due) && eq64(r.LK, o.LK) && equalStringPtr(r.LinkW, o.LinkW)
+}
+
+// equalStringPtr reports whether a and b are both nil, or hold the same
+// text.
+func equalStringPtr(a, b *string) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+// ptrText returns the text of p, or NULL.
+func ptrText(p *string) string {
+	if p == nil {
+		return "NULL"
+	}
+	return fmt.Sprintf("%q", *p)
+}

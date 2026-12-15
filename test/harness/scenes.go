@@ -370,6 +370,49 @@ var TxSceneNames = slices.Concat(DynamicSceneNames, []string{
 	SceneCompositeLinkParentDeleteChildInsert, SceneSharedUpdateVsTenantWriteConflict, SceneCrossLinkOrderPagination,
 })
 
+// The scenes of the probes of the unsettled events (unsettledload.go) on a
+// server. The checks of the Consumers count them (checkUnsettled).
+const (
+	// SceneUnsettledQueryPages is a read of unsettled_events() with Query
+	// that read two or more pages.
+	SceneUnsettledQueryPages = "unsettled_query_pages"
+	// SceneUnsettledReadOnlyBatch is a read_only batch that read the three
+	// paths of unsettled_events() on one snapshot.
+	SceneUnsettledReadOnlyBatch = "unsettled_read_only_batch"
+	// SceneUnsettledTransactionPages is a read_only Transaction that read
+	// the paths of unsettled_events() on its snapshot, one of them in two or
+	// more pages.
+	SceneUnsettledTransactionPages = "unsettled_transaction_pages"
+	// The scenes of the paths of unsettled_events() that returned rows: the
+	// events of an ordering key, the events in process, and every event.
+	SceneUnsettledOrderingKey   = "unsettled_ordering_key_path"
+	SceneUnsettledDeliveryState = "unsettled_delivery_state_path"
+	SceneUnsettledEventSeq      = "unsettled_event_seq_path"
+	// SceneUnsettledLink is a read_only Transaction that followed the link
+	// of an event of unsettled_events() to the row of ap that it read.
+	SceneUnsettledLink = "unsettled_link_followed"
+	// SceneUnsettledOverlapsSettle is a read of unsettled_events() while a
+	// worker of the Consumers got a delivery or settled one.
+	SceneUnsettledOverlapsSettle = "unsettled_read_overlaps_settlements"
+	// SceneUnsettledOverlapsAlter is a read of unsettled_events() while a
+	// request with ALTER STREAM or ALTER QUEUE ran.
+	SceneUnsettledOverlapsAlter = "unsettled_read_overlaps_alter"
+	// SceneUnsettledReconciled is a count of the unsettled events of a
+	// Consumer or a Queue after the load that the checks compared with the
+	// system views and the metrics.
+	SceneUnsettledReconciled = "unsettled_counts_reconciled"
+)
+
+// UnsettledSceneNames are the scenes of the probes of the unsettled events,
+// with the requests of the probes of the refusals. A run on a server without
+// a fault reaches each request of the refusals and the count after the load;
+// the runs of the fixed seeds on a server reach each scene.
+var UnsettledSceneNames = slices.Concat([]string{
+	SceneUnsettledQueryPages, SceneUnsettledReadOnlyBatch, SceneUnsettledTransactionPages,
+	SceneUnsettledOrderingKey, SceneUnsettledDeliveryState, SceneUnsettledEventSeq, SceneUnsettledLink,
+	SceneUnsettledOverlapsSettle, SceneUnsettledOverlapsAlter, SceneUnsettledReconciled,
+}, RefusalSceneNames)
+
 // SceneNames are the names of the scenes that CountScenes counts.
 var SceneNames = []string{SceneTableAndStream, SceneOverlap, SceneUnknown, SceneFail, SceneSameLeaderTime}
 

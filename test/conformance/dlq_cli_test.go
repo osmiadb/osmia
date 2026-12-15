@@ -3,6 +3,7 @@ package conformance
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -55,6 +56,9 @@ func checkDLQ(t *testing.T, g *client, consumer string, types ...string) {
 	g.checkQueryIn(t, "", "CROSS TENANT SELECT type FROM dead_letters("+consumer+")", typeColumn, typeRows(types...), false)
 }
 
+// dlqFenceToken is a fence token in its canonical form.
+const dlqFenceToken = "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 // osmia dlq redrive and osmia dlq delete take the events of the DLQ for
 // which --where holds: with --tenant, the events of that tenant; without it,
 // the events of every tenant. The summary names a tenant by the full name of
@@ -62,6 +66,9 @@ func checkDLQ(t *testing.T, g *client, consumer string, types ...string) {
 // oldest first in each. A second run takes the events that the first one
 // left. --dry-run and a run on a standard input that is not a terminal
 // without --yes change nothing, and the second fails with the exit code 3.
+// --fence-token without --tenant, and a value of --fence-token or of
+// OSMIA_FENCE_TOKEN that is not a fence token in its canonical form, fail
+// with 3 and change nothing; the error does not show the value.
 // Redriven events are delivered again.
 func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 	parallel(t)
@@ -93,6 +100,17 @@ func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 				}
 			}
 			dlqCLI(t, s, cmd, "w").wantExit(t, 3)
+			dlqCLI(t, s, cmd, "w", "--yes", "--fence-token", dlqFenceToken).wantExit(t, 3)
+			dlqCLI(t, s, cmd, "w", "--dry-run", "--fence-token", dlqFenceToken).wantExit(t, 3)
+			for _, bad := range []string{"osmia_fence_", dlqFenceToken[:54] + "B", "osmia_tok_" + dlqFenceToken[len("osmia_fence_"):]} {
+				r := dlqCLI(t, s, cmd, "w", "--yes", "--tenant", "tk_string:acme", "--fence-token", bad)
+				r.wantExit(t, 3)
+				if len(bad) > len("osmia_fence_") && strings.Contains(r.stderr, bad) {
+					t.Errorf("osmia dlq %s wrote the value of --fence-token: %q", cmd, r.stderr)
+				}
+			}
+			r := runCLI(t, []string{"dlq", cmd, "w", "--yes", "--tenant", "tk_string:acme", "--addr", s.addr}, []string{"OSMIA_FENCE_TOKEN=osmia_fence_"}, "")
+			r.wantExit(t, 3)
 		}
 		checkDLQ(t, g, "w", all...)
 

@@ -30,6 +30,7 @@ type dlqCall struct {
 	rpc    string
 	sql    string
 	tenant string
+	fence  string
 	tag    string
 	params map[string]*osmiav1.Value
 }
@@ -67,7 +68,7 @@ func keyText(tn *osmiav1.TenantKey) string {
 
 func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), tag: req.GetTag(), params: req.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), tag: req.GetTag(), params: req.GetParams()})
 	f.mu.Unlock()
 	str := func(s string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s}} }
 	scope := "GLOBAL"
@@ -102,7 +103,7 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 func (f *fakeDLQ) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	st := req.GetSteps()[0]
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: keyText(req.GetTenant()), tag: req.GetTag(), params: st.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), tag: req.GetTag(), params: st.GetParams()})
 	f.execs++
 	n := f.execs
 	f.mu.Unlock()
@@ -273,6 +274,10 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 		{"dlq", "delete", "w", "--yes", "--tenant", "tk:"},
 		{"dlq", "delete", "w", "--yes", "--tenant", "a.b.c:acme"},
 		{"dlq", "delete", "w", "--yes", "--tenant", "t k:acme"},
+		{"dlq", "delete", "w", "--yes", "--fence-token", testFenceToken},
+		{"dlq", "redrive", "w", "--dry-run", "--fence-token", testFenceToken},
+		{"dlq", "redrive", "w", "--yes", "--tenant", "tk:acme", "--fence-token", "osmia_fence_"},
+		{"dlq", "redrive", "w", "--yes", "--tenant", "tk:acme", "--fence-token", testFenceToken[:len(testFenceToken)-1] + "B"},
 	} {
 		r := runDLQCommand(t.Context(), append(args, "--addr", addr), "y\n", false, nil)
 		if r.code != clidefs.ExitCode3 || r.stdout != "" || !strings.HasPrefix(r.stderr, "osmia ") {
@@ -301,10 +306,10 @@ func TestDLQHelp(t *testing.T) {
 }
 
 // sameCalls says whether the calls are want, by their RPC, statement,
-// tenant, tag, and parameters.
+// tenant, fence token, tag, and parameters.
 func sameCalls(got, want []dlqCall) bool {
 	return slices.EqualFunc(got, want, func(a, b dlqCall) bool {
-		if a.rpc != b.rpc || a.sql != b.sql || a.tenant != b.tenant || a.tag != b.tag || len(a.params) != len(b.params) {
+		if a.rpc != b.rpc || a.sql != b.sql || a.tenant != b.tenant || a.fence != b.fence || a.tag != b.tag || len(a.params) != len(b.params) {
 			return false
 		}
 		for k, v := range b.params {
@@ -585,5 +590,77 @@ func TestDLQAsksOnATerminal(t *testing.T) {
 	r.want(t, clidefs.ExitCode0)
 	if r.stderr != "" || !strings.Contains(r.stdout, `"total":0`) || len(f.execCalls(t)) != 0 {
 		t.Errorf("an empty target: stdout %q, stderr %q, calls %v; want the summary and no question", r.stdout, r.stderr, f.calls)
+	}
+}
+
+// With --tenant and --fence-token, the summary Query and each chunk carry
+// the fence token with the tenant. Without --tenant, --fence-token fails
+// before anything is sent, as the run reads the target and its tenants with
+// requests of no tenant. An empty --fence-token is no fence token.
+func TestDLQSendsTheFenceTokenWithTheRequestsOfItsTenant(t *testing.T) {
+	f := newFakeDLQ(group("public.tk:acme", "TERM", 1500, 10))
+	addr := startFakeDLQ(t, f)
+	r := runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--yes", "--tenant", "tk:acme", "--fence-token", testFenceToken, "--addr", addr}, "", false, nil)
+	r.want(t, clidefs.ExitCode0)
+	if strings.Contains(r.stdout+r.stderr, testFenceToken) {
+		t.Errorf("osmia dlq delete wrote the fence token:\n%s\n%s", r.stdout, r.stderr)
+	}
+	f.mu.Lock()
+	calls := slices.Clone(f.calls)
+	f.mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("the calls are %+v, want the summary and two chunks", calls)
+	}
+	for _, c := range calls {
+		if c.tenant != "public.tk:acme" || c.fence != testFenceToken {
+			t.Errorf("the call %+v does not carry the tenant public.tk:acme and the fence token", c)
+		}
+	}
+
+	f.calls = nil
+	r = runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--yes", "--fence-token", "", "--addr", addr}, "", false, nil)
+	r.want(t, clidefs.ExitCode0)
+	for _, c := range f.calls {
+		if c.fence != "" {
+			t.Errorf("with an empty --fence-token, the call %+v carries a fence token", c)
+		}
+	}
+}
+
+// OSMIA_FENCE_TOKEN gives the fence token without --fence-token, and a
+// malformed one fails with 3 before anything is sent, without the value in
+// the error. --fence-token takes precedence, also when it is empty.
+func TestDLQTakesTheFenceTokenFromTheEnvironment(t *testing.T) {
+	f := newFakeDLQ(group("public.tk:acme", "TERM", 1, 10))
+	addr := startFakeDLQ(t, f)
+	run := func(env string, args ...string) dlqResult {
+		var stdout, stderr bytes.Buffer
+		code := Run(t.Context(), append([]string{"dlq", "delete", "w", "--yes", "--tenant", "tk:acme", "--addr", addr}, args...), IO{
+			Stdout: &stdout,
+			Stderr: &stderr,
+			LookupEnv: func(name string) (string, bool) {
+				return env, name == clidefs.OptionFenceToken.Env()
+			},
+		})
+		return dlqResult{code: code, stdout: stdout.String(), stderr: stderr.String()}
+	}
+	const secret = "osmia_fence_secret"
+	r := run(secret)
+	r.want(t, clidefs.ExitCode3)
+	if strings.Contains(r.stderr, secret) || !strings.Contains(r.stderr, clidefs.OptionFenceToken.Env()) {
+		t.Errorf("the error of a malformed OSMIA_FENCE_TOKEN is %q, want one that names the variable and not its value", r.stderr)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("a malformed OSMIA_FENCE_TOKEN sent %+v", f.calls)
+	}
+	run(secret, "--fence-token", "").want(t, clidefs.ExitCode0)
+	run(secret, "--fence-token", testFenceToken).want(t, clidefs.ExitCode0)
+	run(testFenceToken).want(t, clidefs.ExitCode0)
+	var fences []string
+	for _, c := range f.calls {
+		fences = append(fences, c.fence)
+	}
+	if want := []string{"", "", testFenceToken, testFenceToken, testFenceToken, testFenceToken}; !slices.Equal(fences, want) {
+		t.Errorf("the fence tokens of the calls are %q, want %q", fences, want)
 	}
 }

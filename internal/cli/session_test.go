@@ -39,16 +39,20 @@ func (d *recordingDB) record(call string) {
 	d.calls = append(d.calls, call)
 }
 
-// withTenant returns the name of an RPC, with the tenant tn when it has one.
-func withTenant(rpc string, tn *osmiav1.TenantKey) string {
-	if tn == nil {
-		return rpc
+// withTenant returns the name of an RPC, with the tenant tn when it has one,
+// and the fence token fence in brackets when it is not empty.
+func withTenant(rpc string, tn *osmiav1.TenantKey, fence string) string {
+	if tn != nil {
+		rpc += "(" + tn.GetType() + ":" + tn.GetId() + ")"
 	}
-	return rpc + "(" + tn.GetType() + ":" + tn.GetId() + ")"
+	if fence != "" {
+		rpc += "[" + fence + "]"
+	}
+	return rpc
 }
 
 func (d *recordingDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
-	d.record(withTenant("Query", req.GetTenant()) + ":" + req.GetSql())
+	d.record(withTenant("Query", req.GetTenant(), req.GetFenceToken()) + ":" + req.GetSql())
 	return stream.Send(&osmiav1.QueryResponse{})
 }
 
@@ -57,7 +61,7 @@ func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest
 	for i, st := range req.GetSteps() {
 		sqls[i] = st.GetSql()
 	}
-	d.record(withTenant("ExecuteTx", req.GetTenant()) + ":" + strings.Join(sqls, " | "))
+	d.record(withTenant("ExecuteTx", req.GetTenant(), req.GetFenceToken()) + ":" + strings.Join(sqls, " | "))
 	results := make([]*osmiav1.StepResult, len(sqls))
 	for i, sql := range sqls {
 		results[i] = stepResultOf(sql)
@@ -111,12 +115,12 @@ func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCa
 }
 
 func (d *recordingDB) StartJob(_ context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
-	d.record(withTenant("StartJob", req.GetTenant()) + ":" + req.GetSql())
+	d.record(withTenant("StartJob", req.GetTenant(), req.GetFenceToken()) + ":" + req.GetSql())
 	return &osmiav1.StartJobResponse{JobId: "j"}, nil
 }
 
 func (d *recordingDB) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
-	d.record(withTenant("ControlJob", req.GetTenant()) + ":" + req.GetSql())
+	d.record(withTenant("ControlJob", req.GetTenant(), req.GetFenceToken()) + ":" + req.GetSql())
 	return &osmiav1.ControlJobResponse{}, nil
 }
 
@@ -125,7 +129,7 @@ func (d *recordingDB) Extend(_ context.Context, req *osmiav1.ExtendRequest) (*os
 	if req.GetScheduled() != "" {
 		target = "scheduled " + req.GetScheduled()
 	}
-	d.record(withTenant("Extend", req.GetTenant()) + ":" + target + " " + req.GetReceipt())
+	d.record(withTenant("Extend", req.GetTenant(), "") + ":" + target + " " + req.GetReceipt())
 	return &osmiav1.ExtendResponse{}, nil
 }
 
@@ -151,6 +155,9 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			}
 			if tn := a.Begin.GetTenant(); tn != nil {
 				begin += " FOR TENANT " + tn.GetType() + " " + tn.GetId()
+			}
+			if f := a.Begin.GetFenceToken(); f != "" {
+				begin += " [" + f + "]"
 			}
 			d.record(begin)
 			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}); err != nil {
@@ -787,5 +794,123 @@ func TestSessionWritesRowErrorsToTheStandardError(t *testing.T) {
 				t.Errorf("the script wrote to the standard error\n%s\nwant\n%s", got, want)
 			}
 		})
+	}
+}
+
+// testFenceToken is a fence token in its canonical form.
+const testFenceToken = "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+// With --fence-token and --tenant, Query, ExecuteTx, StartJob, ControlJob,
+// and the BeginTx of BEGIN [READ ONLY] carry the fence token with the
+// tenant. Without --tenant, the BeginTx of BEGIN [READ ONLY] FOR TENANT
+// carries it, and the statements of the transaction go on its stream. A
+// statement whose request takes no fence token fails, sends nothing, and
+// leaves no transaction: a request with no tenant, Control, Extend,
+// ExecuteCatalogTx, START JOB ALTER TABLE, START JOB CROSS TENANT, and a
+// CROSS TENANT query.
+func TestSessionSendsTheFenceTokenOnlyWithTheRequestsOfOneTenant(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	ctx := t.Context()
+	s.opts.fenceToken = testFenceToken
+	tn := &osmiav1.TenantKey{Type: "public.acme", Id: "tenant_1"}
+	run := func(sqls ...string) {
+		t.Helper()
+		for _, sql := range sqls {
+			if err := s.run(ctx, sql); err != nil {
+				t.Fatalf("run %q: %v", sql, err)
+			}
+		}
+	}
+	refused := func(sql string) {
+		t.Helper()
+		rec.calls = nil
+		err := s.run(ctx, sql)
+		if _, ok := errors.AsType[*statementError](err); !ok || len(rec.calls) != 0 || s.inTx() {
+			inTx := s.inTx()
+			_ = s.abandon() // an open stream would hold the server at its close
+			t.Fatalf("run %q with --tenant %v = %v, the calls %v, in a transaction %v, want an error, no call, and no transaction", sql, s.opts.tenant, err, rec.calls, inTx)
+		}
+	}
+
+	s.opts.tenant = tn
+	run(
+		"SELECT * FROM t",
+		"EXPLAIN SELECT * FROM t",
+		"DELETE FROM t",
+		"FENCE TENANT",
+		"UNFENCE TENANT FORCE",
+		"SET AUTO_INCREMENT ON t (id) = 10",
+		"NOT A STATEMENT",
+		"START JOB DELETE FROM t",
+		"PAUSE JOB 'j'",
+		"BEGIN", "INSERT INTO t (id) VALUES (1)", "COMMIT",
+		"BEGIN READ ONLY", "SELECT * FROM t", "ROLLBACK",
+		"BEGIN FOR TENANT acme 'tenant_1'", "ROLLBACK",
+	)
+	fenced := "(public.acme:tenant_1)[" + testFenceToken + "]"
+	begin := "Transaction:BEGIN FOR TENANT public.acme tenant_1 [" + testFenceToken + "]"
+	want := []string{
+		"Query" + fenced + ":SELECT * FROM t",
+		"Query" + fenced + ":EXPLAIN SELECT * FROM t",
+		"ExecuteTx" + fenced + ":DELETE FROM t",
+		"ExecuteTx" + fenced + ":FENCE TENANT",
+		"ExecuteTx" + fenced + ":UNFENCE TENANT FORCE",
+		"ExecuteTx" + fenced + ":SET AUTO_INCREMENT ON t (id) = 10",
+		"ExecuteTx" + fenced + ":NOT A STATEMENT",
+		"StartJob" + fenced + ":START JOB DELETE FROM t",
+		"ControlJob" + fenced + ":PAUSE JOB 'j'",
+		begin, "Transaction:INSERT INTO t (id) VALUES (1)", "Transaction:COMMIT",
+		"Transaction:BEGIN READ ONLY FOR TENANT public.acme tenant_1 [" + testFenceToken + "]", "Transaction:SELECT * FROM t", "Transaction:ROLLBACK",
+		begin, "Transaction:ROLLBACK",
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls with --tenant = %v, want %v", rec.calls, want)
+	}
+	unfencedEverywhere := []string{
+		"CROSS TENANT SELECT * FROM t",
+		"PAUSE CONSUMER c",
+		"EXTEND ON w DELIVERY 'r'",
+		"CREATE TABLE u (id INT64, PRIMARY KEY (id))",
+		"GRANT SELECT ON t TO reader",
+		"BEGIN CATALOG",
+		"START JOB ALTER TABLE t ADD INDEX (status)",
+		"START JOB CROSS TENANT DELETE FROM t",
+	}
+	for _, sql := range unfencedEverywhere {
+		refused(sql)
+	}
+
+	s.opts.tenant = nil
+	rec.calls = nil
+	run(
+		"BEGIN FOR TENANT acme 'tenant_1'", "DELETE FROM t", "COMMIT",
+		"BEGIN READ ONLY FOR TENANT acme 'tenant_1'", "SELECT * FROM t", "COMMIT",
+	)
+	want = []string{
+		begin, "Transaction:DELETE FROM t", "Transaction:COMMIT",
+		"Transaction:BEGIN READ ONLY FOR TENANT public.acme tenant_1 [" + testFenceToken + "]", "Transaction:SELECT * FROM t", "Transaction:COMMIT",
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls without --tenant = %v, want %v", rec.calls, want)
+	}
+	for _, sql := range append(unfencedEverywhere,
+		"BEGIN",
+		"BEGIN READ ONLY",
+		"SELECT * FROM t",
+		"DELETE FROM t",
+		"FENCE TENANT",
+		"NOT A STATEMENT",
+		"START JOB DELETE FROM t",
+		"PAUSE JOB 'j'",
+	) {
+		refused(sql)
+	}
+
+	s.opts.fenceToken = ""
+	rec.calls = nil
+	run("SELECT * FROM t", "BEGIN FOR TENANT acme 'tenant_1'", "ROLLBACK")
+	want = []string{"Query:SELECT * FROM t", "Transaction:BEGIN FOR TENANT public.acme tenant_1", "Transaction:ROLLBACK"}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls without --fence-token = %v, want %v", rec.calls, want)
 	}
 }

@@ -226,6 +226,16 @@ message StepResult {
   ResultSet rows = 2;            // The rows that the statement returned. Empty if there are none.
   string next_page_token = 3;    // Set when more rows may follow.
   string prev_page_token = 4;    // Set when a previous page can be requested.
+  repeated RowError row_errors = 5;            // The input rows that ON ROW ERROR SKIP skipped, in the order of row_index.
+  repeated uint32 returned_row_indices = 6;    // The position of the input row of each row of rows, counted from 0.
+}
+
+// RowError is the failure of one input row that ON ROW ERROR SKIP skipped.
+message RowError {
+  uint32 row_index = 1;          // The position of the input row, counted from 0.
+  string reason = 2;             // The reason of the error, as in google.rpc.ErrorInfo.
+  string message = 3;
+  map<string, string> metadata = 4;  // The metadata of the error, without stepIndex and rowIndex.
 }
 
 message ResultSet {

@@ -2,6 +2,7 @@ package dberr
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -163,5 +164,106 @@ func TestWireTurnsAValueOutsideTheListOfAFieldIntoInternal(t *testing.T) {
 		if ce.Code() != connect.CodeNotFound {
 			t.Errorf("Wire with objectType %q = %v, want NOT_FOUND", v, ce)
 		}
+	}
+}
+
+// AsRowError keeps the reason and every field of the metadata but stepIndex
+// and rowIndex, and takes the row from its argument.
+func TestAsRowErrorDropsTheStepAndTheRow(t *testing.T) {
+	e := New(reasons.UniqueViolation, "the row breaks the UNIQUE constraint u_email",
+		Field(reasons.MetadataStepIndex, "3"), Field(reasons.MetadataRowIndex, "9"),
+		Field(reasons.MetadataConstraint, "u_email"), Field(reasons.MetadataColumn, "email"),
+		Field(reasons.MetadataLink, "owner"), Field(reasons.MetadataLimit, "row"))
+	re, err := AsRowError(e, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"constraint": "u_email", "column": "email", "link": "owner", "limit": "row"}
+	if re.RowIndex != 7 || re.Reason != reasons.UniqueViolation || re.Message != e.Error() || !maps.Equal(re.Metadata, want) {
+		t.Errorf("AsRowError = %+v, want row 7, UNIQUE_VIOLATION, the message, and the metadata %v", re, want)
+	}
+	re, err = AsRowError(New(reasons.DivisionByZero, "a value was divided by 0", Field(reasons.MetadataRowIndex, "1")), 1)
+	if err != nil || re.Metadata != nil {
+		t.Errorf("AsRowError of an error with rowIndex alone = %+v, %v, want no metadata", re, err)
+	}
+}
+
+// AsRowError refuses a value of a field that is not in the list of the
+// values of the field, as Wire does: such a value can be a data value.
+func TestAsRowErrorRefusesAValueOutsideTheListOfAField(t *testing.T) {
+	for _, v := range []string{"ROW", "a value of the data", ""} {
+		if _, err := AsRowError(New(reasons.SizeLimitExceeded, "the row is too large", Field(reasons.MetadataLimit, v)), 0); err == nil {
+			t.Errorf("AsRowError with limit %q succeeded, want an error", v)
+		}
+	}
+	for _, v := range reasons.MetadataLimit.Values() {
+		if _, err := AsRowError(New(reasons.SizeLimitExceeded, "the row is too large", Field(reasons.MetadataLimit, v)), 0); err != nil {
+			t.Errorf("AsRowError with limit %q: %v", v, err)
+		}
+	}
+}
+
+// rowErrorBytes returns the size of re that MaxBytes bounds: the bytes of
+// the message, and of each key and value of the metadata.
+func rowErrorBytes(re RowError) int {
+	n := len(re.Message)
+	for k, v := range re.Metadata {
+		n += len(k) + len(v)
+	}
+	return n
+}
+
+// AsRowError fits the message and the metadata in MaxBytes at each size
+// around the limit, and cuts the message at a whole UTF-8 character, also
+// where a character of 2, 3, or 4 bytes crosses the limit.
+func TestAsRowErrorCutsTheMessageAtACharacter(t *testing.T) {
+	const meta = len("constraint") + len("u")
+	for _, r := range []string{"é", "あ", "😀"} {
+		for total := MaxBytes - 3; total <= MaxBytes+2; total++ {
+			for pad := range len(r) {
+				body := strings.Repeat("m", pad) + strings.Repeat(r, MaxBytes)
+				msg := body[:total-meta]
+				for !utf8.ValidString(msg) {
+					msg = msg[:len(msg)-1]
+				}
+				re, err := AsRowError(New(reasons.CheckViolation, msg, Field(reasons.MetadataConstraint, "u")), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch got := rowErrorBytes(re); {
+				case got > MaxBytes || !utf8.ValidString(re.Message):
+					t.Errorf("%q, %d bytes: the row error has %d bytes, valid UTF-8 %v, want at most %d bytes of valid UTF-8", r, len(msg)+meta, got, utf8.ValidString(re.Message), MaxBytes)
+				case len(msg)+meta <= MaxBytes && re.Message != msg:
+					t.Errorf("%q, %d bytes: AsRowError cut a message that fits", r, len(msg)+meta)
+				case len(msg)+meta > MaxBytes && (!strings.HasSuffix(re.Message, ellipsis) || !strings.HasPrefix(msg, strings.TrimSuffix(re.Message, ellipsis)) || got < MaxBytes-len(r)+1):
+					t.Errorf("%q, %d bytes: the cut message has %d bytes, want the longest start of the message with %q within %d bytes", r, len(msg)+meta, got, ellipsis, MaxBytes)
+				}
+			}
+		}
+	}
+}
+
+// AsRowError cuts the values of the metadata when the keys and the values
+// alone exceed MaxBytes.
+func TestAsRowErrorCutsTheMetadataWhenItAloneExceedsTheLimit(t *testing.T) {
+	re, err := AsRowError(New(reasons.NotNullViolation, "the column is NULL",
+		Field(reasons.MetadataObjectName, strings.Repeat("ü", MaxBytes)), Field(reasons.MetadataColumn, "c")), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rowErrorBytes(re); got > MaxBytes || !utf8.ValidString(re.Metadata["objectName"]) {
+		t.Errorf("the row error has %d bytes, want at most %d of valid UTF-8", got, MaxBytes)
+	}
+}
+
+// Value gives the value of a field of the metadata, the last one of a field
+// that the error has twice, and no value of a field that it does not have.
+func TestValueGivesAFieldOfTheMetadata(t *testing.T) {
+	e := New(reasons.SizeLimitExceeded, "m", Field(reasons.MetadataLimit, "row")).With(Field(reasons.MetadataRowIndex, "1"), Field(reasons.MetadataLimit, "event"))
+	if v, ok := e.Value(reasons.MetadataLimit); !ok || v != "event" {
+		t.Errorf("Value(limit) = %q, %v, want event", v, ok)
+	}
+	if v, ok := e.Value(reasons.MetadataColumn); ok {
+		t.Errorf("Value(column) = %q, want no value", v)
 	}
 }

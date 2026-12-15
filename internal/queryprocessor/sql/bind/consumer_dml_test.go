@@ -323,6 +323,21 @@ func TestAnInsertIntoDeadLettersBindsItsColumns(t *testing.T) {
 	}
 }
 
+// This server does not build ON ROW ERROR SKIP on EMIT and on INSERT INTO
+// dead_letters(): it returns UNIMPLEMENTED.
+func TestOnRowErrorSkipOfAnEventWriteIsUnimplemented(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, sql := range []string{
+		"INSERT INTO dead_letters(w) (id) VALUES (1) ON ROW ERROR SKIP",
+		"EMIT INTO s (id) VALUES (e) FROM unnest($events) AS e ON ROW ERROR SKIP",
+	} {
+		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
+			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
+		}
+	}
+}
+
 // INSERT INTO dead_letters() names a Consumer or a Queue in the partition
 // of the request, and writes no read-only system column, no generated
 // column, no column twice, and no unknown column. It takes no ON CONFLICT,

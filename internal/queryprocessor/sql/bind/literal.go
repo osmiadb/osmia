@@ -133,6 +133,12 @@ func (x *Expr) Constant() (types.Value, bool) {
 // literal returns the expression of the literal l, where its place expects
 // want. negative is true when l is a number after a unary '-', so that the
 // value is the negative of the number that l writes.
+//
+// When the literal has a type and no value of it, such as '2024-13-01'
+// where the place expects a DATE, or -1 where it expects a UINT64,
+// literal returns the error and also the expression of that type whose
+// evaluation fails with the error, as failing says. A number where the
+// place expects no type, and another failure, return no expression.
 func literal(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 	switch l.Kind {
 	case syntax.LiteralNull:
@@ -148,15 +154,15 @@ func literal(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 	case syntax.LiteralString:
 		return textLiteral(l.At, l.Text, types.String, want)
 	case syntax.LiteralBytes:
-		b, err := hex.DecodeString(l.Text)
-		if err != nil {
-			return nil, badBytes(l)
-		}
 		t := types.Of(types.Bytes)
 		if w := want.t.NonNull(); w.Kind() == types.Nominal {
 			if base, ok := w.BaseType(); ok && base.Kind() == types.Bytes {
 				t = w
 			}
+		}
+		b, err := hex.DecodeString(l.Text)
+		if err != nil {
+			return failing(t, badBytes(l))
 		}
 		return constantOf(types.BytesValue(string(b)), t), nil
 	case syntax.LiteralInt, syntax.LiteralDecimal, syntax.LiteralFloat:
@@ -198,7 +204,7 @@ var textTypes = map[types.Kind]bool{
 // textLiteral returns the expression of the literal at the offset at whose
 // text is text: a string literal when kind is STRING, or a typed literal of
 // the kind. A string literal takes the type that want expects when textTypes
-// has its kind.
+// has its kind. It fails as literal says.
 func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, error) {
 	w := want.t.NonNull()
 	var nom types.Type
@@ -217,17 +223,17 @@ func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, erro
 		}
 		v := types.StringValue(text)
 		if err := types.CheckTenantValue(resType, v); err != nil {
-			return nil, literalError(err, at)
+			return failing(resType, literalError(err, at))
 		}
 		return constantOf(v, resType), nil
-	}
-	v, err := cast.Parse(text, types.Of(kind))
-	if err != nil {
-		return nil, literalError(err, at)
 	}
 	resType := types.Of(kind)
 	if nom.Kind() == types.Nominal && w.Kind() == kind {
 		resType = nom
+	}
+	v, err := cast.Parse(text, types.Of(kind))
+	if err != nil {
+		return failing(resType, literalError(err, at))
 	}
 	return constantOf(v, resType), nil
 }
@@ -243,8 +249,49 @@ func literalError(err error, at int) error {
 	return e.Within(fmt.Sprintf("the literal at the offset %d", at))
 }
 
+// failing returns err, the failure of the value of a literal of the type
+// typ, with the expression of the type typ whose evaluation fails with err.
+func failing(typ types.Type, err error) (*Expr, error) {
+	return newExpr(typ, func([]types.Value, *Env) (types.Value, error) { return types.Value{}, err }), err
+}
+
+// rowLiteral returns x, the expression of a literal, and err, its failure,
+// as the binder checks them. While the binder checks the expressions of an
+// input row of a statement with ON ROW ERROR SKIP, the failure of the value
+// of a literal of a known type is an error of the row: it returns the
+// expression that fails with it, and the statement skips the row when it
+// evaluates the expression. Another failure fails the statement.
+func (b *binder) rowLiteral(x *Expr, err error) (*Expr, error) {
+	if err == nil {
+		return x, nil
+	}
+	if x != nil && b.deferRowLiteralErr && rowValueError(err) {
+		return x, nil
+	}
+	return nil, err
+}
+
+// rowValueError reports whether err is the failure of a value that an input
+// row of a statement gives: INVALID_VALUE, VALUE_OUT_OF_RANGE, or
+// SIZE_LIMIT_EXCEEDED of a computed value.
+func rowValueError(err error) bool {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return false
+	}
+	switch e.Reason() {
+	case reasons.InvalidValue, reasons.ValueOutOfRange:
+		return true
+	case reasons.SizeLimitExceeded:
+		limit, _ := e.Value(reasons.MetadataLimit)
+		return limit == "computed_value"
+	}
+	return false
+}
+
 // numberLiteral returns the expression of the numeric literal l, where its
-// place expects want. negative is true when l follows a unary '-'.
+// place expects want. negative is true when l follows a unary '-'. It fails
+// as literal says.
 func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error) {
 	text := l.Text
 	if negative {
@@ -262,7 +309,7 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 		}
 	}
 	wrapNominal := func(x *Expr, err error) (*Expr, error) {
-		if err == nil && nom.Kind() == types.Nominal {
+		if x != nil && nom.Kind() == types.Nominal {
 			x.typ = nom
 		}
 		return x, err
@@ -275,7 +322,7 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 	case types.Uint64:
 		u, err := n.Uint64()
 		if err != nil {
-			return nil, literalError(numberError(err), l.At)
+			return wrapNominal(failing(types.Of(types.Uint64), literalError(numberError(err), l.At)))
 		}
 		return wrapNominal(constantOf(types.Uint64Value(u), types.Of(types.Uint64)), nil)
 	case types.Float64:
@@ -290,14 +337,22 @@ func numberLiteral(l *syntax.Literal, negative bool, want expect) (*Expr, error)
 		}
 		return wrapNominal(decimalOf(n, int64(w.Precision()), int64(w.Scale()), l.At))
 	}
+	// The place expects no type, so the literal has the type of its form.
+	// A call can read it again with the type of another signature, so its
+	// failure has no expression.
+	var x *Expr
 	switch l.Kind {
 	case syntax.LiteralDecimal:
-		return decimalLiteral(text, l.At)
+		x, err = decimalLiteral(text, l.At)
 	case syntax.LiteralFloat:
-		return float64Literal(n, l.At)
+		x, err = float64Literal(n, l.At)
 	case syntax.LiteralInt, syntax.LiteralString, syntax.LiteralBytes, syntax.LiteralBool, syntax.LiteralNull:
+		x, err = int64Literal(n, l.At)
 	}
-	return int64Literal(n, l.At)
+	if err != nil {
+		return nil, err
+	}
+	return x, nil
 }
 
 // numberError returns err, a failure of package numeric, as an error of the
@@ -314,7 +369,7 @@ func numberError(err error) error {
 func int64Literal(n numeric.Number, at int) (*Expr, error) {
 	i, err := n.Int64()
 	if err != nil {
-		return nil, literalError(numberError(err), at)
+		return failing(types.Of(types.Int64), literalError(numberError(err), at))
 	}
 	return constantOf(types.Int64Value(i), types.Of(types.Int64)), nil
 }
@@ -322,25 +377,26 @@ func int64Literal(n numeric.Number, at int) (*Expr, error) {
 func float64Literal(n numeric.Number, at int) (*Expr, error) {
 	f, err := n.Float64()
 	if err != nil {
-		return nil, literalError(numberError(err), at)
+		return failing(types.Of(types.Float64), literalError(numberError(err), at))
 	}
 	return constantOf(types.Float64Value(f), types.Of(types.Float64)), nil
 }
 
 // decimalOf returns the literal of the number n, at the offset at, as a
 // value of DECIMAL(precision, scale). It fails with VALUE_OUT_OF_RANGE when
-// the type does not hold n, or the DB has no such type.
+// the type does not hold n, or the DB has no such type, and with an
+// expression only in the first case, as literal says.
 func decimalOf(n numeric.Number, precision, scale int64, at int) (*Expr, error) {
 	if precision > decimal.MaxDigits {
 		return nil, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the numeric literal at the offset %d has more than the %d digits of DECIMAL", at, decimal.MaxDigits))
 	}
-	d, err := n.Decimal(int(precision), int(scale))
-	if err != nil {
-		return nil, literalError(numberError(err), at)
-	}
 	t, err := types.DecimalOf(int(precision), int(scale))
 	if err != nil {
 		return nil, err
+	}
+	d, err := n.Decimal(int(precision), int(scale))
+	if err != nil {
+		return failing(t, literalError(numberError(err), at))
 	}
 	return constantOf(types.DecimalValue(d), t), nil
 }

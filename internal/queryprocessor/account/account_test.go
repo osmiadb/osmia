@@ -356,3 +356,16 @@ func TestStatementScopeAuditAndPeakMemory(t *testing.T) {
 		t.Fatalf("after all released: scopes=%d mem=%d peak=%d, want 0, 0, 3500", st.ActiveScopes(), st.Memory(), st.PeakMemory())
 	}
 }
+
+// A RowError counts 64 bytes, its reason, its message, and each key and
+// value of its metadata.
+func TestTheSizeOfARowErrorAndOfAReturnedRowIndex(t *testing.T) {
+	re := dberr.RowError{RowIndex: 9, Reason: reasons.CheckViolation, Message: "the row breaks the CHECK constraint c", Metadata: map[string]string{"constraint": "c", "objectName": "app.t"}}
+	want := 64 + len("CHECK_VIOLATION") + len(re.Message) + len("constraint") + len("c") + len("objectName") + len("app.t")
+	if got := RowErrorMemorySize(re); got != want {
+		t.Errorf("RowErrorMemorySize = %d, want %d", got, want)
+	}
+	if got := RowErrorMemorySize(dberr.RowError{Reason: reasons.DivisionByZero}); got != 64+len("DIVISION_BY_ZERO") {
+		t.Errorf("RowErrorMemorySize of an error without message and metadata = %d, want %d", got, 64+len("DIVISION_BY_ZERO"))
+	}
+}

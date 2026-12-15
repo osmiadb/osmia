@@ -89,8 +89,8 @@ statements {
   name: "INSERT"
   class: "table_dml"
   result {
-    count: "The number of the rows that it inserted and that it updated. The rows that `DO NOTHING` ignored do not count"
-    rows: "The rows of `RETURNING`"
+    count: "The number of the rows that it inserted and that it updated. The rows that `DO NOTHING` ignored, that `WHERE` of `DO UPDATE` did not match, and that `ON ROW ERROR SKIP` skipped do not count"
+    rows: "The rows of `RETURNING`, of the rows that it inserted and that it updated"
   }
 }
 statements {
@@ -118,8 +118,8 @@ statements {
   name: "EMIT"
   class: "stream_dml"
   result {
-    count: "The number of the events that it emitted. The events that `ON CONFLICT IGNORE` did not emit do not count"
-    rows: "The rows of `RETURNING`"
+    count: "The number of the events that it emitted. The events that `ON CONFLICT IGNORE` did not emit and that `ON ROW ERROR SKIP` skipped do not count"
+    rows: "The rows of `RETURNING`, of the events that it emitted"
   }
 }
 statements {
@@ -153,8 +153,8 @@ statements {
   name: "INSERT INTO dead_letters()"
   class: "stream_dml"
   result {
-    count: "The number of the events that it put in the DLQ"
-    rows: "The rows of `RETURNING`"
+    count: "The number of the events that it put in the DLQ. The events that `ON ROW ERROR SKIP` skipped do not count"
+    rows: "The rows of `RETURNING`, of the events that it put in the DLQ"
   }
 }
 statements {

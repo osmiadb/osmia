@@ -43,13 +43,17 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &Insert{Table: t}
+	out := &Insert{Table: t, OnRowErrorSkip: s.OnRowErrorSkip}
 	if s.Query != nil {
 		if out.Query, out.RowIndexed, out.StreamDirect, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
 			return nil, err
 		}
-	} else if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
-		return nil, err
+		out.ErrorRowIndexed = out.RowIndexed
+	} else {
+		if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
+			return nil, err
+		}
+		out.RowIndexed, out.ErrorRowIndexed = true, len(s.Values) > 1
 	}
 	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
 		return nil, err
@@ -331,7 +335,7 @@ func hasStandaloneUnnest(q *syntax.Query) bool {
 // RowReasons are the reasons of the errors of the check or the write of one
 // input row of a statement.
 var RowReasons = []reasons.Error{
-	reasons.TypeMismatch, reasons.InvalidValue, reasons.ValueOutOfRange, reasons.SizeLimitExceeded,
+	reasons.TypeMismatch, reasons.InvalidValue, reasons.ValueOutOfRange, reasons.DivisionByZero, reasons.SizeLimitExceeded,
 	reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.TenantMismatch,
 	reasons.ReferenceViolation, reasons.NamedEventExists,
 }

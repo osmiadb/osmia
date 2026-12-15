@@ -4,10 +4,12 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"google.golang.org/genproto/googleapis/type/date"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -159,4 +162,73 @@ func paramsOf(vs ...*osmiav1.Value) map[string]*osmiav1.Value {
 		m["p"+strconv.Itoa(i+1)] = v
 	}
 	return m
+}
+
+// stepResult sends the RowErrors of a statement with their row, their
+// reason, their message, and their metadata, and the positions of the input
+// rows of the returned rows. The fields come back the same from the JSON of
+// HTTP. A result without them sends none.
+func TestAStepResultCarriesTheRowErrorsAndTheReturnedRows(t *testing.T) {
+	res := exec.Result{
+		Count:   2,
+		Columns: []exec.Column{{Name: "id", Type: types.Of(types.Int64)}},
+		Rows:    [][]types.Value{{types.Int64Value(10)}, {types.Int64Value(12)}},
+		RowErrors: []dberr.RowError{
+			{RowIndex: 1, Reason: reasons.CheckViolation, Message: "the row breaks the CHECK constraint c", Metadata: map[string]string{"constraint": "c", "objectName": "app.t"}},
+			{RowIndex: 3, Reason: reasons.DivisionByZero, Message: "the division divides by 0"},
+		},
+		ReturnedRowIndices: []uint32{0, 2},
+	}
+	got := stepResult(res)
+	want := &osmiav1.StepResult{
+		Count: 2,
+		Rows:  &osmiav1.ResultSet{Columns: []*osmiav1.Column{{Name: "id", Type: "INT64"}}, Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{pv(int64(10))}}, {Values: []*osmiav1.Value{pv(int64(12))}}}},
+		RowErrors: []*osmiav1.RowError{
+			{RowIndex: 1, Reason: "CHECK_VIOLATION", Message: "the row breaks the CHECK constraint c", Metadata: map[string]string{"constraint": "c", "objectName": "app.t"}},
+			{RowIndex: 3, Reason: "DIVISION_BY_ZERO", Message: "the division divides by 0"},
+		},
+		ReturnedRowIndices: []uint32{0, 2},
+	}
+	if !proto.Equal(got, want) {
+		t.Errorf("stepResult = %v, want %v", got, want)
+	}
+	text, err := protojson.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back := &osmiav1.StepResult{}
+	if err := protojson.Unmarshal(text, back); err != nil || !proto.Equal(back, want) {
+		t.Errorf("the JSON %s comes back as %v, %v, want %v", text, back, err, want)
+	}
+	if plain := stepResult(exec.Result{Count: 1}); plain.RowErrors != nil || plain.ReturnedRowIndices != nil {
+		t.Errorf("stepResult of a result without RowErrors = %v, want no RowError and no returned row", plain)
+	}
+}
+
+// The RowErrors and the positions of the returned rows count in the size
+// of the response, which fails with SIZE_LIMIT_EXCEEDED of the response
+// over its limit.
+func TestTheRowErrorsCountInTheSizeOfTheResponse(t *testing.T) {
+	message := strings.Repeat("m", dberr.MaxBytes-len("constraint")-len("c"))
+	response := func(errs, indices int) *osmiav1.ExecuteTxResponse {
+		r := &osmiav1.StepResult{RowErrors: make([]*osmiav1.RowError, errs), ReturnedRowIndices: make([]uint32, indices)}
+		for i := range r.RowErrors {
+			r.RowErrors[i] = &osmiav1.RowError{RowIndex: uint32(i), Reason: "CHECK_VIOLATION", Message: message, Metadata: map[string]string{"constraint": "c"}}
+		}
+		for i := range r.ReturnedRowIndices {
+			r.ReturnedRowIndices[i] = 1 << 28
+		}
+		return &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{r}}
+	}
+	if err := fitResponse(response(responseMaxBytes/(4*dberr.MaxBytes), responseMaxBytes/20)); err != nil {
+		t.Errorf("a response of half the limit = %v, want no error", err)
+	}
+	for _, r := range []*osmiav1.ExecuteTxResponse{response(responseMaxBytes/dberr.MaxBytes, 0), response(responseMaxBytes/(2*dberr.MaxBytes), responseMaxBytes/9)} {
+		err := fitResponse(r)
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.SizeLimitExceeded {
+			t.Errorf("a response of %d bytes = %v, want SIZE_LIMIT_EXCEEDED", proto.Size(r), err)
+		} else if limit, _ := e.Value(reasons.MetadataLimit); limit != "response" {
+			t.Errorf("the limit of the error = %q, want response", limit)
+		}
+	}
 }

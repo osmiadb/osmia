@@ -377,9 +377,6 @@ func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 		"PURGE TENANT FORCE",
 		"SELECT * FROM completed_events(w)",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
-		"INSERT INTO dead_letters(w) (id) VALUES (1) ON ROW ERROR SKIP",
-		"INSERT INTO t (id) VALUES (1) ON ROW ERROR SKIP",
-		"EMIT INTO s (id) VALUES (e) FROM unnest($events) AS e ON ROW ERROR SKIP",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {

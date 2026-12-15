@@ -9,9 +9,10 @@ import (
 	"strings"
 )
 
-// CheckOutputLeaks checks EL-1 on the errors of ops and on the server log
-// lines lines: no value that a secret or the data of the load holds appears
-// in an error or a log line. The values are each page_token that the
+// CheckOutputLeaks checks EL-1 on the errors of ops, on the RowErrors of
+// their results, and on the server log lines lines: no value that a secret
+// or the data of the load holds appears in an error, a RowError, or a log
+// line. The values are each page_token that the
 // history sent or got, each receipt that it sent or got, and the markers
 // pageTokenMarker, markerReceipt, markerEventName, with which each name of
 // an event of the load begins, switchLabelMarker, the label of ORDER BY
@@ -108,6 +109,25 @@ func checkOutputLeaks(ops []Op, consumes []ConsumeRecord, lines []LogLine) []Vio
 		}
 		if what, ok := leak(rc.Settle.Error); ok {
 			vs = append(vs, Violation{Check: CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("the error of the lone settlement of record %d of the Consumers holds %s", rc.Index, what)})
+		}
+	}
+	for _, op := range ops {
+		if op.Response == nil {
+			continue
+		}
+		for j, sr := range op.Response.Results {
+			for _, re := range sr.RowErrors {
+				texts := []string{re.Message}
+				for _, k := range slices.Sorted(maps.Keys(re.Metadata)) {
+					texts = append(texts, k, re.Metadata[k])
+				}
+				for _, text := range texts {
+					if what, ok := leak(text); ok {
+						vs = append(vs, Violation{Check: CheckNameOutput, Invariant: "EL-1", Message: fmt.Sprintf("the RowError of the input row %d of the statement %d of operation %d holds %s", re.RowIndex, j, op.ID, what)})
+						break
+					}
+				}
+			}
 		}
 	}
 	for idx, l := range lines {

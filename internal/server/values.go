@@ -374,5 +374,12 @@ func stepResult(res exec.Result) *osmiav1.StepResult {
 			out.Rows.Rows[i] = row(r, res.Columns)
 		}
 	}
+	if len(res.RowErrors) > 0 {
+		out.RowErrors = make([]*osmiav1.RowError, len(res.RowErrors))
+		for i, re := range res.RowErrors {
+			out.RowErrors[i] = &osmiav1.RowError{RowIndex: re.RowIndex, Reason: re.Reason.Reason(), Message: re.Message, Metadata: re.Metadata}
+		}
+	}
+	out.ReturnedRowIndices = res.ReturnedRowIndices
 	return out
 }

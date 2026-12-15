@@ -65,6 +65,18 @@ func (e *Error) Reason() reasons.Error { return e.err }
 // Error returns the message.
 func (e *Error) Error() string { return e.message }
 
+// Value returns the value of the field f of the metadata of e, the last
+// one when e has the field twice, as Wire sends it. ok is false when e does
+// not have the field.
+func (e *Error) Value(f reasons.MetadataField) (_ string, ok bool) {
+	for _, fv := range slices.Backward(e.metadata) {
+		if fv.field == f {
+			return fv.value, true
+		}
+	}
+	return "", false
+}
+
 // Unwrap returns the cause.
 func (e *Error) Unwrap() error { return e.cause }
 
@@ -179,4 +191,38 @@ func (e *Error) Within(what string) *Error {
 	c := *e
 	c.message = what + ": " + e.message
 	return &c
+}
+
+// RowError is the failure of one input row of a statement that skipped the
+// row and went on. It has the error of the list, the message, and the
+// metadata of the failure, without stepIndex and rowIndex: RowIndex names
+// the row, and the result of the statement names the statement.
+type RowError struct {
+	RowIndex uint32
+	Reason   reasons.Error
+	Message  string
+	Metadata map[string]string
+}
+
+// AsRowError returns e, the failure of the input row rowIndex, as a
+// RowError. It fits the message and the metadata in MaxBytes as Wire does,
+// and never cuts a UTF-8 character. It fails when a field of the metadata
+// has a value that is not in the list of its values, which is a defect in
+// the DB.
+func AsRowError(e *Error, rowIndex uint32) (RowError, error) {
+	fields := make([]FieldValue, 0, len(e.metadata))
+	for _, f := range e.metadata {
+		if f.field != reasons.MetadataStepIndex && f.field != reasons.MetadataRowIndex {
+			fields = append(fields, f)
+		}
+	}
+	if err := checkValues(fields); err != nil {
+		return RowError{}, err
+	}
+	metadata := fit(fields)
+	used := 0
+	for k, v := range metadata {
+		used += len(k) + len(v)
+	}
+	return RowError{RowIndex: rowIndex, Reason: e.err, Message: cut(e.message, MaxBytes-used), Metadata: metadata}, nil
 }

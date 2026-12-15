@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -223,5 +224,83 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	_, err = interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, &replayed, &committed)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("a fingerprint with no key = %v, want INVALID_REQUEST", err)
+	}
+}
+
+// rowErrorResults returns the results of steps whose RowErrors have several
+// fields of metadata, and whose rows have the positions of their input rows.
+func rowErrorResults() []*osmiav1.StepResult {
+	return []*osmiav1.StepResult{{
+		Count: 2,
+		RowErrors: []*osmiav1.RowError{
+			{RowIndex: 1, Reason: "UNIQUE_VIOLATION", Message: "the row breaks the UNIQUE constraint u", Metadata: map[string]string{"objectType": "TABLE", "objectName": "app.t", "constraint": "u", "column": "email"}},
+			{RowIndex: 4, Reason: "SIZE_LIMIT_EXCEEDED", Message: "the row is too large", Metadata: map[string]string{"limit": "row", "objectType": "TABLE", "objectName": "app.t"}},
+		},
+		ReturnedRowIndices: []uint32{0, 2, 3},
+	}}
+}
+
+// The record of an idempotency key keeps the same bytes for the same
+// response, whatever order a map of the response gives its entries in, and
+// its replay gives back the RowErrors and the positions of the returned
+// rows of the first response.
+func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
+	var batch *osmiav1.ExecuteTxResponse
+	batchKey, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, &batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalogRes *osmiav1.ExecuteCatalogTxResponse
+	catalogKey, err := catalogIdempotency(&osmiav1.ExecuteCatalogTxRequest{IdempotencyKey: "k"}, &catalogRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replayed, committed *osmiav1.CommitTxResult
+	commitKey, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed, &committed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name     string
+		set      func()
+		response func() ([]byte, error)
+		replay   func([]byte) ([]*osmiav1.StepResult, bool, error)
+	}{
+		{"ExecuteTx", func() { batch = &osmiav1.ExecuteTxResponse{Results: rowErrorResults()} }, batchKey.Response, func(b []byte) ([]*osmiav1.StepResult, bool, error) {
+			batch = nil
+			err := batchKey.Replay(b)
+			return batch.GetResults(), batch.GetReplayed(), err
+		}},
+		{"ExecuteCatalogTx", func() { catalogRes = &osmiav1.ExecuteCatalogTxResponse{Results: rowErrorResults()} }, catalogKey.Response, func(b []byte) ([]*osmiav1.StepResult, bool, error) {
+			catalogRes = nil
+			err := catalogKey.Replay(b)
+			return catalogRes.GetResults(), catalogRes.GetReplayed(), err
+		}},
+		{"CommitTx", func() { committed = &osmiav1.CommitTxResult{Results: rowErrorResults()} }, commitKey.Response, func(b []byte) ([]*osmiav1.StepResult, bool, error) {
+			replayed = nil
+			err := commitKey.Replay(b, 0)
+			return replayed.GetResults(), replayed.GetReplayed(), err
+		}},
+	} {
+		var first []byte
+		for i := range 64 {
+			c.set()
+			b, err := c.response()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				first = b
+			} else if !bytes.Equal(b, first) {
+				t.Fatalf("%s: the record of the response %d has other bytes than the first", c.name, i)
+			}
+		}
+		results, isReplay, err := c.replay(first)
+		if err != nil || !isReplay {
+			t.Fatalf("%s: the replay = replayed %v, %v", c.name, isReplay, err)
+		}
+		if want := rowErrorResults(); len(results) != 1 || !proto.Equal(results[0], want[0]) {
+			t.Errorf("%s: the replay gives %v, want %v", c.name, results, want)
+		}
 	}
 }

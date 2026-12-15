@@ -2,8 +2,10 @@ package exec
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
@@ -30,7 +32,15 @@ import (
 //
 // An error of a row of VALUES with two or more rows, or of a row of a query
 // that gives one row for each element of an array (plan.Insert.RowIndexed),
-// names the row by rowIndex.
+// names the row by rowIndex. With RETURNING, a statement whose input rows
+// have positions gives the position of the input row of each row that it
+// returns.
+//
+// With ON ROW ERROR SKIP, the statement skips an input row whose
+// evaluation, check, or write fails with an error of the row, as skipRows
+// says, and writes the other rows: each row checks its unique constraints
+// and its links when the statement writes it, through access.ApplyRow, so a
+// row that fails leaves no write.
 //
 // After it writes a row, last_insert_value() of the transaction gives the
 // row: an INSERT ... VALUES gives each row as it writes it, and an INSERT
@@ -45,18 +55,22 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	var checks access.Checks
 	var written []access.Row
 	var last []types.Value
-	of, indexed := "VALUES", len(p.Rows) > 1
-	if p.Source != nil {
-		of, indexed = "the rows of the SELECT", p.RowIndexed
-	}
+	of := rowsOf(p)
+	ret := r.returnedIndices(p)
 	n := 0
-	write := func(values []types.Value) error {
+	write := func(i int, values []types.Value) error {
 		next, err := r.insertRow(p, values, env)
-		if err == nil {
-			err = checks.Apply(r.tx, r.acct, &t, of, access.Change{New: &next, N: n})
+		if err != nil {
+			return err
+		}
+		ch := access.Change{New: &next, N: i}
+		if p.OnRowErrorSkip {
+			err = access.ApplyRow(r.tx, r.acct, &t, of, ch)
+		} else {
+			err = checks.Apply(r.tx, r.acct, &t, of, ch)
 		}
 		if err != nil {
-			return &access.RowError{Row: n, Err: err}
+			return err
 		}
 		r.forget()
 		if p.Source == nil {
@@ -68,28 +82,22 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 				return err
 			}
 			written = append(written, next)
+			if err := ret.add(i); err != nil {
+				return err
+			}
 		}
 		n++
 		return nil
 	}
+	var rowErrs []dberr.RowError
 	var err error
-	switch {
-	case p.Source == nil:
-		for _, exprs := range p.Rows {
-			if err = r.insertValues(exprs, n, env, write); err != nil {
-				break
-			}
-		}
-	case p.StreamDirect:
-		err = r.streamedRows(p.Source, env, write)
-	default:
-		err = r.heldRows(p.Source, env, write)
-	}
-	if err == nil {
+	if p.OnRowErrorSkip {
+		rowErrs, err = r.skipRows(p, env, write)
+	} else if err = r.strictRows(p, env, write); err == nil {
 		err = checks.Finish(r.tx, r.acct)
 	}
 	if err != nil {
-		if indexed {
+		if p.ErrorRowIndexed {
 			return Result{}, atRow(err)
 		}
 		return Result{}, err
@@ -100,7 +108,180 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 		}
 		access.Wrote(r.tx, t)
 	}
-	return r.returned(p.Returning, uint64(n), written, env)
+	res, err := r.returned(p.Returning, uint64(n), written, env)
+	if err != nil {
+		return Result{}, err
+	}
+	res.RowErrors, res.ReturnedRowIndices = rowErrs, ret.result()
+	return res, nil
+}
+
+// rowsOf names the input rows of the INSERT of the plan p in the errors.
+func rowsOf(p *plan.Insert) string {
+	if p.Source != nil {
+		return "the rows of the SELECT"
+	}
+	return "VALUES"
+}
+
+// strictRows gives each input row of the INSERT of the plan p to write,
+// with its position, in their order, as insert says. An error of a row is
+// an access.RowError of the row, and the first error stops the statement.
+func (r *run) strictRows(p *plan.Insert, env *bind.Env, write func(int, []types.Value) error) error {
+	n := 0
+	next := func(values []types.Value) error {
+		if err := write(n, values); err != nil {
+			return &access.RowError{Row: n, Err: err}
+		}
+		n++
+		return nil
+	}
+	switch {
+	case p.Source == nil:
+		for _, exprs := range p.Rows {
+			if err := r.insertValues(exprs, n, env, next); err != nil {
+				return err
+			}
+		}
+		return nil
+	case p.StreamDirect:
+		return r.streamedRows(p.Source, env, next)
+	default:
+		return r.heldRows(p.Source, env, next)
+	}
+}
+
+// skipRows gives each input row of the INSERT of the plan p, which has ON
+// ROW ERROR SKIP, to apply, with its position, in their order, and returns
+// the RowError of each row that the statement skips, in the order of the
+// rows. An input row whose evaluation or apply fails with an error that ON
+// ROW ERROR SKIP catches is skipped. Another error stops the statement: it
+// is an access.RowError of the row.
+//
+// When the statement reads no subquery and no path, each row is evaluated
+// and then applied before the next, so the statement holds one input row
+// at a time. Otherwise, the expressions of a row could read the rows that
+// the statement writes, so the statement evaluates every input row first,
+// on the state at its start, and holds each row that passes until it
+// applied them all, counted in its working memory. The RowErrors of the two
+// passes merge in the order of the rows.
+func (r *run) skipRows(p *plan.Insert, env *bind.Env, apply func(int, []types.Value) error) ([]dberr.RowError, error) {
+	evaluated := rowErrorCollector{acct: r.acct}
+	if len(p.Subqueries) == 0 && len(p.Paths) == 0 {
+		err := r.eachInput(p, env, func(i int, values []types.Value, err error) error {
+			if err == nil {
+				err = apply(i, values)
+			}
+			if err != nil {
+				return evaluated.Add(uint32(i), err)
+			}
+			return nil
+		})
+		return evaluated.recorded, err
+	}
+	held := r.acct.Scope()
+	defer held.Release()
+	type candidate struct {
+		row    int
+		values []types.Value
+	}
+	var candidates []candidate
+	err := r.eachInput(p, env, func(i int, values []types.Value, err error) error {
+		if err != nil {
+			return evaluated.Add(uint32(i), err)
+		}
+		if err := held.Hold(account.RowMemorySize(0, values)); err != nil {
+			return err
+		}
+		candidates = append(candidates, candidate{row: i, values: values})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	applied := rowErrorCollector{acct: r.acct}
+	for _, c := range candidates {
+		if err := apply(c.row, c.values); err != nil {
+			if err := applied.Add(uint32(c.row), err); err != nil {
+				return nil, &access.RowError{Row: c.row, Err: err}
+			}
+		}
+	}
+	return mergeRowErrors(evaluated.recorded, applied.recorded)
+}
+
+// eachInput evaluates each input row of the INSERT of the plan p, whose
+// input rows have positions, and calls fn with its position and its values,
+// or the error of its evaluation, in the order of the rows. It stops at the
+// first error of fn, or of the rows of the query of p, and returns it as an
+// access.RowError of the row.
+func (r *run) eachInput(p *plan.Insert, env *bind.Env, fn func(int, []types.Value, error) error) error {
+	if p.Source == nil {
+		for i, exprs := range p.Rows {
+			values, err := evalAll(exprs, nil, env)
+			if err := fn(i, values, err); err != nil {
+				return &access.RowError{Row: i, Err: err}
+			}
+		}
+		return nil
+	}
+	proj, ok := p.Source.(*plan.Project)
+	if !ok {
+		return fmt.Errorf("the query of an INSERT whose input rows have positions is a %T, and no projection of the elements of an array", p.Source)
+	}
+	i := 0
+	err := r.rows(proj.Input, env, nil, func(row []types.Value, _ int) (bool, error) {
+		values, err := evalAll(proj.Items, row, env)
+		if err := fn(i, values, err); err != nil {
+			return false, err
+		}
+		i++
+		return true, nil
+	})
+	if err != nil {
+		return &access.RowError{Row: i, Err: err}
+	}
+	return nil
+}
+
+// evalAll returns the value of each expression of exprs for the row row.
+func evalAll(exprs []*bind.Expr, row []types.Value, env *bind.Env) ([]types.Value, error) {
+	values := make([]types.Value, len(exprs))
+	for j, x := range exprs {
+		v, err := x.Eval(row, env)
+		if err != nil {
+			return nil, err
+		}
+		values[j] = v
+	}
+	return values, nil
+}
+
+// returnedIndices returns the collector of the positions of the input rows
+// of the rows that the INSERT of the plan p returns, or nil when p has no
+// RETURNING, or its input rows have no positions.
+func (r *run) returnedIndices(p *plan.Insert) *returnedIndicesCollector {
+	if !p.RowIndexed || p.Items == nil {
+		return nil
+	}
+	return &returnedIndicesCollector{acct: r.acct, indices: []uint32{}}
+}
+
+// add records i, the position of the input row of the next row that the
+// statement returns, when c is not nil.
+func (c *returnedIndicesCollector) add(i int) error {
+	if c == nil {
+		return nil
+	}
+	return c.Add(uint32(i))
+}
+
+// result returns the positions that c recorded, or nil when c is nil.
+func (c *returnedIndicesCollector) result() []uint32 {
+	if c == nil {
+		return nil
+	}
+	return c.indices
 }
 
 // heldRows runs the query q to the end, and then gives each row of its
@@ -150,13 +331,9 @@ func (r *run) streamedRows(q plan.Node, env *bind.Env, write func([]types.Value)
 // writes the row with write. An error of an expression is an
 // access.RowError of the row n.
 func (r *run) insertValues(exprs []*bind.Expr, n int, env *bind.Env, write func([]types.Value) error) error {
-	values := make([]types.Value, len(exprs))
-	for j, x := range exprs {
-		v, err := x.Eval(nil, env)
-		if err != nil {
-			return &access.RowError{Row: n, Err: err}
-		}
-		values[j] = v
+	values, err := evalAll(exprs, nil, env)
+	if err != nil {
+		return &access.RowError{Row: n, Err: err}
 	}
 	return write(values)
 }

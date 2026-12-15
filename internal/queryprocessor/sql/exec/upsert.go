@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -22,12 +23,15 @@ import (
 // row of the table with the row as excluded. A row can conflict with a row
 // that an earlier row of the statement wrote, so the statement writes each
 // row before it decides the next. It checks the links of its rows at its
-// end, as INSERT ... VALUES does.
+// end, as INSERT ... VALUES does, or with ON ROW ERROR SKIP as it writes
+// each row.
 //
 // DO UPDATE changes a row of the table at most once in a statement. A row
 // that conflicts with a row that the statement inserted or changed fails
 // the statement: which of the two rows the table would keep would depend
-// on the order of the rows, which a query does not give.
+// on the order of the rows, which a query does not give. With ON ROW ERROR
+// SKIP, the rows have positions, so such a row fails alone, and the first
+// change stays.
 
 // upserted is what an INSERT ... ON CONFLICT keeps of the rows that it
 // wrote, up to its end.
@@ -42,6 +46,9 @@ type upserted struct {
 	n    uint64
 	// wrote is true when the statement wrote a row.
 	wrote bool
+	// returned collects the position of the input row of each row of rows,
+	// or is nil.
+	returned *returnedIndicesCollector
 }
 
 // upsert runs the plan p of an INSERT ... ON CONFLICT. The count is the
@@ -49,30 +56,26 @@ type upserted struct {
 // insert does: an INSERT ... SELECT whose query does not stream runs its
 // query to the end before it decides a row, and holds each row of the query
 // until the statement decided them all. An error of a row names it by
-// rowIndex as insert says. last_insert_value() of the transaction gives the
-// last row that the statement inserted: an INSERT ... VALUES gives each row
-// as it inserts it, and an INSERT ... SELECT gives its last row after it
-// decided them all.
+// rowIndex as insert says, and ON ROW ERROR SKIP skips a row as insert
+// says. last_insert_value() of the transaction gives the last row that the
+// statement inserted: an INSERT ... VALUES gives each row as it inserts it,
+// and an INSERT ... SELECT gives its last row after it decided them all.
 func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
-	u := upserted{}
+	u := upserted{returned: r.returnedIndices(p)}
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
-	of, indexed := "VALUES", len(p.Rows) > 1
-	if p.Source != nil {
-		of, indexed = "the rows of the SELECT", p.RowIndexed
-	}
+	of := rowsOf(p)
 	var last []types.Value
-	n := 0
-	decide := func(values []types.Value) error {
+	decide := func(i int, values []types.Value) error {
 		row, err := r.insertRow(p, values, env)
 		if err != nil {
-			return &access.RowError{Row: n, Err: err}
+			return err
 		}
-		inserted, err := r.upsertRow(p, &t, &u, row, n, of, env)
+		inserted, err := r.upsertRow(p, &t, &u, row, i, of, env)
 		if err != nil {
-			return &access.RowError{Row: n, Err: err}
+			return err
 		}
 		if inserted {
 			if p.Source == nil {
@@ -80,27 +83,17 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			}
 			last = row.Values
 		}
-		n++
 		return nil
 	}
+	var rowErrs []dberr.RowError
 	var err error
-	switch {
-	case p.Source == nil:
-		for _, exprs := range p.Rows {
-			if err = r.insertValues(exprs, n, env, decide); err != nil {
-				break
-			}
-		}
-	case p.StreamDirect:
-		err = r.streamedRows(p.Source, env, decide)
-	default:
-		err = r.heldRows(p.Source, env, decide)
-	}
-	if err == nil {
+	if p.OnRowErrorSkip {
+		rowErrs, err = r.skipRows(p, env, decide)
+	} else if err = r.strictRows(p, env, decide); err == nil {
 		err = u.checks.Finish(r.tx, r.acct)
 	}
 	if err != nil {
-		if indexed {
+		if p.ErrorRowIndexed {
 			return Result{}, atRow(err)
 		}
 		return Result{}, err
@@ -111,7 +104,12 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if u.wrote {
 		access.Wrote(r.tx, t)
 	}
-	return r.returned(p.Returning, u.n, u.rows, env)
+	res, err := r.returned(p.Returning, u.n, u.rows, env)
+	if err != nil {
+		return Result{}, err
+	}
+	res.RowErrors, res.ReturnedRowIndices = rowErrs, u.returned.result()
+	return res, nil
 }
 
 // upsertRow decides the row row of an INSERT ... ON CONFLICT into the table
@@ -123,10 +121,20 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // as excluded. A value that SET writes to an AUTO_INCREMENT column raises
 // its counter. An assignment whose OPTIONAL item the request omits keeps
 // the value of its column; when the request omits every assignment, DO
-// UPDATE writes nothing, and counts the row of t as it is. Each generated column of the row after SET gets the value of
-// its expression, and the row then meets the CHECK constraints of t.
+// UPDATE writes nothing, and counts the row of t as it is. Each generated
+// column of the row after SET gets the value of its expression, and the row
+// then meets the CHECK constraints of t.
+//
+// A row that DO UPDATE would change a second time fails the statement with
+// INVALID_REQUEST, or, with ON ROW ERROR SKIP, fails with the
+// UNIQUE_VIOLATION of the key of ON CONFLICT on which it conflicts, before
+// WHERE: the statement then skips it, and the row of t keeps the values of
+// its first change. With ON ROW ERROR SKIP, a row writes through
+// access.ApplyRow, so a failure of the row after SET leaves the row of t as
+// it was.
 func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of string, env *bind.Env) (bool, error) {
 	var old access.Row
+	var key catalog.Key
 	found := false
 	for _, k := range p.OnConflict.Keys {
 		var err error
@@ -134,22 +142,24 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 			return false, err
 		}
 		if found {
+			key = k
 			break
 		}
 	}
 	if !found {
-		if err := u.checks.Apply(r.tx, r.acct, t, of, access.Change{New: &row, N: n}); err != nil {
+		if err := r.applyRow(p, t, u, of, access.Change{New: &row, N: n}); err != nil {
 			return false, err
 		}
-		r.forget()
-		u.wrote = true
-		return true, u.add(r, p, row)
+		return true, u.add(r, p, row, n)
 	}
 	set := p.OnConflict.Update
 	if set == nil {
 		return false, nil
 	}
 	if u.keys[string(old.Key())] {
+		if p.OnRowErrorSkip {
+			return false, changedTwice(*t, key, access.RowName(n, of))
+		}
 		//msgcheck:allow the message holds the name of a table; which is built from constants and numbers
 		return false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the row %d of %s conflicts with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement, so give the rows of the statement distinct values in the columns of ON CONFLICT", n+1, of, t.Name))
 	}
@@ -160,7 +170,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	}
 	used := usedAssignments(set.Optional, env)
 	if len(used) == 0 {
-		return false, u.add(r, p, old)
+		return false, u.add(r, p, old, n)
 	}
 	values := slices.Clone(old.Values)
 	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
@@ -176,18 +186,56 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	if err := checkRow(p.Table, next.Values, env); err != nil {
 		return false, err
 	}
-	if err := u.checks.Apply(r.tx, r.acct, t, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
+	if err := r.applyRow(p, t, u, of, access.Change{Old: &old, New: &next, N: n}); err != nil {
 		return false, err
+	}
+	return false, u.add(r, p, next, n)
+}
+
+// applyRow writes the change ch of the INSERT ... ON CONFLICT of the plan p
+// into the table t: through access.ApplyRow with ON ROW ERROR SKIP, and
+// otherwise through the checks of u, which keep the checks of the links
+// until the end of the statement.
+func (r *run) applyRow(p *plan.Insert, t *access.Table, u *upserted, of string, ch access.Change) error {
+	var err error
+	if p.OnRowErrorSkip {
+		err = access.ApplyRow(r.tx, r.acct, t, of, ch)
+	} else {
+		err = u.checks.Apply(r.tx, r.acct, t, of, ch)
+	}
+	if err != nil {
+		return err
 	}
 	r.forget()
 	u.wrote = true
-	return false, u.add(r, p, next)
+	return nil
 }
 
-// add keeps the row row, which the statement of the plan p wrote, and
-// counts it. It counts what it keeps in the working memory of the
-// statement.
-func (u *upserted) add(r *run, p *plan.Insert, row access.Row) error {
+// changedTwice returns the UNIQUE_VIOLATION error of the row which of an
+// INSERT ... ON CONFLICT DO UPDATE with ON ROW ERROR SKIP that conflicts on
+// the key k of the table t with a row that the statement inserted or
+// changed.
+func changedTwice(t access.Table, k catalog.Key, which string) error {
+	name := t.Def.PrimaryKey.Name
+	if k.Kind != catalog.PrimaryKeyKind {
+		for _, c := range t.Def.Uniques {
+			if uint32(c.ID) == k.ID {
+				name = c.Name
+			}
+		}
+	}
+	//msgcheck:allow the message and the metadata hold the names of a table and a constraint, which the rule allows; which is built from constants and numbers
+	return dberr.New(reasons.UniqueViolation, fmt.Sprintf("%s conflicts on the constraint %s with a row of the table %s that the statement inserted or changed; DO UPDATE changes a row once in a statement", which, name, t.Name),
+		//msgcheck:allow the name of a table is allowed in an error
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
+		//msgcheck:allow the name of a constraint is allowed in an error
+		dberr.Field(reasons.MetadataConstraint, name))
+}
+
+// add keeps the row row, which the statement of the plan p wrote for its
+// input row i, and counts it. It counts what it keeps in the working memory
+// of the statement.
+func (u *upserted) add(r *run, p *plan.Insert, row access.Row, i int) error {
 	u.n++
 	if u.keys != nil {
 		if err := r.acct.Hold(len(row.Key())); err != nil {
@@ -202,5 +250,5 @@ func (u *upserted) add(r *run, p *plan.Insert, row access.Row) error {
 		return err
 	}
 	u.rows = append(u.rows, row)
-	return nil
+	return u.returned.add(i)
 }

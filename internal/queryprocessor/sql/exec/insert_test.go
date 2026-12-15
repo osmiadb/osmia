@@ -111,3 +111,50 @@ func TestAnErrorOfAnInputRowNamesTheRow(t *testing.T) {
 		}
 	}
 }
+
+// shared returns the array of n elements Struct(id INT64, v STRING), with
+// the IDs from first, which all hold one value of size bytes.
+func shared(first, n, size int) types.Value {
+	v := types.StringValue(strings.Repeat("x", size))
+	elems := make([]types.Value, n)
+	for i := range elems {
+		elems[i] = types.StructValue([]types.Value{types.Int64Value(int64(first + i)), v})
+	}
+	return types.ArrayValue(elems)
+}
+
+// With ON ROW ERROR SKIP, an INSERT whose expressions read no subquery
+// evaluates and writes each input row before the next, so the peak of its
+// working memory does not grow with the number of the elements. An INSERT
+// whose expressions read a subquery evaluates every input row first, and
+// holds each row until it wrote them all: when they do not fit in the
+// working memory of the statement, it fails with SIZE_LIMIT_EXCEEDED of
+// statement_memory before it writes a row.
+func TestOnRowErrorSkipHoldsTheRowsOnlyWhenTheyReadASubquery(t *testing.T) {
+	_, tx := memTable(t, []catalog.Column{{Name: "v", Type: types.Of(types.String)}}, nil)
+	const direct = "INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v STRING) ON ROW ERROR SKIP"
+	const read = "INSERT INTO t (id, v) SELECT u.id + (SELECT count(*) FROM t) * 0, u.v FROM unnest($p1) AS u(id INT64, v STRING) ON ROW ERROR SKIP"
+	first := 1
+	peak := func(sql string, n int) int64 {
+		t.Helper()
+		acct := newMemAcct(t, nil)
+		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values(shared(first, n, 100)), &pageTestLeader{})
+		if err != nil || res.Count != uint64(n) || len(res.RowErrors) != 0 {
+			t.Fatalf("%s with %d elements = %+v, %v", sql, n, res, err)
+		}
+		first += n
+		return acct.PeakMemory()
+	}
+	if small, large := peak(direct, 10), peak(direct, 1000); large != small {
+		t.Errorf("the peak of the working memory is %d bytes for 1000 elements and %d for 10, want the same", large, small)
+	}
+	if held, more := peak(read, 10), peak(read, 1000); more < held+990*100 {
+		t.Errorf("the peak of the working memory with a subquery is %d bytes for 1000 elements and %d for 10, want it to hold each row", more, held)
+	}
+	keys := len(tx.keys)
+	_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, read, nil, false), bind.Values(shared(first, 70, 1<<20)), &pageTestLeader{})
+	wantStatementMemoryLimit(t, "the rows of a statement with a subquery over the working memory", err)
+	if len(tx.keys) != keys {
+		t.Errorf("the statement that failed wrote %d keys", len(tx.keys)-keys)
+	}
+}

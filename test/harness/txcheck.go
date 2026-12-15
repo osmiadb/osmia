@@ -108,6 +108,9 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	if err := c.readRequests(); err != nil {
 		return nil, err
 	}
+	if err := c.countRecordCommits(commits); err != nil {
+		return nil, err
+	}
 	c.readSettlements(consumes)
 	for _, cm := range commits {
 		if err := c.apply(cm); err != nil {
@@ -561,7 +564,7 @@ func (c *txChecker) apply(cm Commit) error {
 				c.commitScope[cm.LSN] = c.extractCommitScope(i, c.statements[i], ch)
 			default:
 				if sid != "" {
-					c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], c.lowerShard0Before(i))
+					c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], c.lowerShard0By(c.committerStart(i)))
 					c.commitScope[cm.LSN] = c.extractCommitScope(i, c.statements[i], ch)
 				}
 			}
@@ -1047,7 +1050,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		return err
 	}
 	if c.clean(before) && c.entryReadsMatch(before, i) {
-		return c.recordSharedSeen(lsn, i, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
+		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
 	}
 	if c.multiShard {
 		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
@@ -1057,7 +1060,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 					return err
 				}
 				if c.clean(before) && c.entryReadsMatch(before, i) {
-					return c.recordSharedSeen(lsn, i, c.statements[i], s0, nil)
+					return c.recordSharedSeen(lsn, c.statements[i], s0, nil)
 				}
 			}
 		}
@@ -1084,7 +1087,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			if _, ok := c.commitScope[lsn]; ok {
 				c.commitScope[lsn] = c.extractCommitScope(i, stmts, ch)
 			}
-			return c.recordSharedSeen(lsn, i, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
+			return c.recordSharedSeen(lsn, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
 		}
 	}
 	c.resetChecks(before, lsn)
@@ -1119,9 +1122,9 @@ func (c *txChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 }
 
 // earliestSharedFit returns the earliest Shard 0 state, from seen back to
-// the lower bound of the commit at lsn of operation i on the Data Shard sid,
-// on which fits reports that the commit gives the same results as on seen,
-// with each Shard 0 state between them as well. The reads of the commit fix
+// the lower bound of the commit at lsn on the Data Shard sid, on which fits
+// reports that the commit gives the same results as on seen, with each Shard
+// 0 state between them as well. The reads of the commit fix
 // only the rows that they read, so a change of another row of a SHARED table
 // does not order the commit after the change. The states differ only where a
 // version of one of the SHARED tables names starts, so earliestSharedFit
@@ -1129,10 +1132,9 @@ func (c *txChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 // for names nil. It stops at the first state that does not fit, and returns
 // the last state that fit. The states that it runs on are those of the
 // changes of the SHARED tables that the commit reads while the commit runs.
-// The lower bound is the one of sharedFloor, and the last Shard 0 commit
-// that ended before the send that made the commit started (committerStart).
-func (c *txChecker) earliestSharedFit(sid string, lsn logentry.LSN, i int, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
-	floor := max(c.sharedFloor(sid, lsn), c.lowerShard0By(c.committerStart(i)))
+// The lower bound is the one of sharedFloor.
+func (c *txChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
+	floor := c.sharedFloor(sid, lsn)
 	var starts []logentry.LSN
 	for _, name := range names {
 		for _, v := range c.model.versions[name] {
@@ -1167,10 +1169,13 @@ func (c *txChecker) earliestSharedFit(sid string, lsn logentry.LSN, i int, seen 
 
 // committerStart returns the index in the history of the start of the send
 // that made the commit of operation i: the send of its key that ran and
-// committed, when the history shows which one (executor), and otherwise the
-// earliest send of its marker (started), any of which can have made it.
+// committed, when its key commits once in the run and the history shows
+// which send made that commit (executor), and otherwise the earliest send of
+// its marker (started), any of which can have made it. A key that commits
+// again after PURGE TENANT or the end of its TTL has a commit of each of
+// several sends, and the one send that executor gives made only one of them.
 func (c *txChecker) committerStart(i int) int {
-	if g := c.group[i]; g >= 0 {
+	if g := c.group[i]; g >= 0 && c.groups[g].recordCommits == 1 {
 		if e := c.executor(g); e >= 0 {
 			return c.ops[e].Invoked
 		}

@@ -44,6 +44,9 @@ type keyGroup struct {
 	fingerprint string
 	ops         []int
 	marker      int64
+	// recordCommits is the number of the commits of the run that write the
+	// record of the key (countRecordCommits).
+	recordCommits int
 }
 
 // keyEpoch is one committed record epoch of a (tenant, key) on its target
@@ -180,6 +183,41 @@ func (c *txChecker) groupKeys() error {
 			c.byMarker[m] = i
 		} else if c.ops[prev].Request.isKeyReuseProbe() && c.ops[prev].Outcome != OK && op.Outcome == OK {
 			c.byMarker[m] = i
+		}
+	}
+	return nil
+}
+
+// countRecordCommits sets the recordCommits of each group to the number of
+// the commits of commits that write the record of its key. Each commit of
+// the marker of a group writes that record (checkRecords), so a group whose
+// record one commit writes commits once in the run. The groups of one
+// (tenant, key) share the record, so each of them counts the commits of all
+// of them. The count comes from the whole run before apply runs, while the
+// commits of each operation (committed) grow as apply runs.
+func (c *txChecker) countRecordCommits(commits []Commit) error {
+	groupsOf := map[string][]int{}
+	for g, kg := range c.groups {
+		record, err := c.recordKey(kg.ops[0])
+		if err != nil {
+			return fmt.Errorf("operation %d: %w", c.ops[kg.ops[0]].ID, err)
+		}
+		groupsOf[string(record)] = append(groupsOf[string(record)], g)
+	}
+	if len(groupsOf) == 0 {
+		return nil
+	}
+	for _, cm := range commits {
+		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
+		if err != nil {
+			return fmt.Errorf("decode the committed entry at LSN %d: %w", cm.LSN, err)
+		}
+		for _, m := range e.Mutations {
+			if put, ok := m.(logentry.TablePut); ok {
+				for _, g := range groupsOf[string(put.Key)] {
+					c.groups[g].recordCommits++
+				}
+			}
 		}
 	}
 	return nil

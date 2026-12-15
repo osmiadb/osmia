@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -216,4 +218,8 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	if bytes.Compare(entryKeyFor(3), rng[1]) < 0 {
 		t.Fatalf("entry key 3 (beyond lookahead) is inside recorded OCC range")
 	}
+}
+
+func (*pageMemTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
 }

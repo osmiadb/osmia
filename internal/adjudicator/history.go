@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -52,7 +53,7 @@ type history struct {
 // fifoEntry is one live entry in the FIFO eviction queue.
 type fifoEntry struct {
 	lsn    logentry.LSN
-	writes []commitrequest.Range
+	writes []keyRange
 	size   int64
 }
 
@@ -60,14 +61,15 @@ type fifoEntry struct {
 // every entry of h. Then add drops the oldest entries while the size of h is
 // over its budget.
 func (h *history) add(lsn logentry.LSN, writes []commitrequest.Range) {
-	var kept []commitrequest.Range
+	var kept []keyRange
 	var size int64
-	for _, r := range writes {
+	for _, w := range writes {
+		r := keyRangeOf(w)
 		if empty(r) {
 			continue
 		}
 		if kept == nil {
-			kept = make([]commitrequest.Range, 0, len(writes))
+			kept = make([]keyRange, 0, len(writes))
 		}
 		kept = append(kept, r)
 		size += rangeSize(r)
@@ -151,28 +153,52 @@ func (h *history) popEntry() fifoEntry {
 }
 
 // overlapsAfter reports whether any live write range committed after snapshot
-// overlaps r.
+// overlaps the read r. A reverse bitmap read is overlapped only by a write of
+// one of its keys.
 func (h *history) overlapsAfter(r commitrequest.Range, snapshot logentry.LSN) bool {
-	if empty(r) {
-		return false
-	}
-	return h.points.overlapsAfter(r, snapshot) || h.spans.overlapsAfter(r, snapshot)
+	return h.overlapsAfterVisits(r, snapshot, nil)
 }
 
 // overlapsAfterWithVisits behaves like overlapsAfter and also returns the
 // total number of B-Tree nodes visited across both trees.
 func (h *history) overlapsAfterWithVisits(r commitrequest.Range, snapshot logentry.LSN) (bool, int) {
-	if empty(r) {
-		return false, 0
-	}
 	var visits int
-	if h.points.overlapsAfterWithVisits(r, snapshot, &visits) {
-		return true, visits
+	ok := h.overlapsAfterVisits(r, snapshot, &visits)
+	return ok, visits
+}
+
+// overlapsAfterVisits behaves like overlapsAfter, and adds the number of the
+// visited nodes to *visits when visits is not nil.
+func (h *history) overlapsAfterVisits(r commitrequest.Range, snapshot logentry.LSN, visits *int) bool {
+	if r.ReverseRows != nil {
+		return h.reverseOverlapsAfter(r, snapshot, visits)
 	}
-	if h.spans.overlapsAfterWithVisits(r, snapshot, &visits) {
-		return true, visits
+	k := keyRangeOf(r)
+	if empty(k) {
+		return false
 	}
-	return false, visits
+	return h.points.overlapsAfterVisits(k, snapshot, visits) || h.spans.overlapsAfterVisits(k, snapshot, visits)
+}
+
+// reverseOverlapsAfter reports whether a live write committed after snapshot
+// wrote a reverse key of one of the rows of the reverse bitmap read r: a
+// point write of the key of one of the rows, or a range write that holds the
+// key of one of them. Lower and Upper of r hold every key of the rows, so
+// only the writes that overlap them can hold one, and each key in them
+// begins with the reverse prefix of r.
+func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.LSN, visits *int) bool {
+	prefix, rows := r.ReversePrefix, r.ReverseRows
+	point := func(key []byte) bool {
+		rowID, ok := keyspace.DecodeBitmapReverseSuffix(key[len(prefix):])
+		return ok && rows.Contains(rowID)
+	}
+	if h.points.anyPointInRangeAfter(r.Lower, r.Upper, snapshot, point, visits) {
+		return true
+	}
+	return h.spans.anyOverlapAfter(keyRangeOf(r), snapshot, func(w keyRange) bool {
+		lo, hi, ok := keyspace.BitmapReverseRowRange(prefix, w.Lower, w.Upper)
+		return ok && rows.HasAnyInRange(lo, hi)
+	}, visits)
 }
 
 // check returns the reason of the abort of a request that read reads on the
@@ -267,20 +293,23 @@ func (c *CommitHistory) Floor() logentry.LSN {
 	return c.h.floor
 }
 
+// keyRangeOf returns the keys of r: its two ends.
+func keyRangeOf(r commitrequest.Range) keyRange { return keyRange{Lower: r.Lower, Upper: r.Upper} }
+
 // point reports whether r is the range of the key Lower alone.
-func point(r commitrequest.Range) bool {
+func point(r keyRange) bool {
 	n := len(r.Lower)
 	return len(r.Upper) == n+1 && r.Upper[n] == 0 && bytes.Equal(r.Upper[:n], r.Lower)
 }
 
 // empty reports whether r holds no key.
-func empty(r commitrequest.Range) bool {
+func empty(r keyRange) bool {
 	return r.Upper != nil && bytes.Compare(r.Lower, r.Upper) >= 0
 }
 
 // rangeSize returns the bytes that r counts in the history: the bytes of the
 // key of a point, and the bytes of both ends of another range.
-func rangeSize(r commitrequest.Range) int64 {
+func rangeSize(r keyRange) int64 {
 	if point(r) {
 		return int64(len(r.Lower))
 	}
@@ -306,9 +335,9 @@ func newRangeSet(ranges []commitrequest.Range) *rangeSet {
 	sorted := make([]commitrequest.Range, 0, len(ranges))
 	var size int64
 	for _, r := range ranges {
-		if !empty(r) {
+		if k := keyRangeOf(r); !empty(k) {
 			sorted = append(sorted, r)
-			size += rangeSize(r)
+			size += rangeSize(k)
 		}
 	}
 	slices.SortFunc(sorted, func(a, b commitrequest.Range) int { return bytes.Compare(a.Lower, b.Lower) })

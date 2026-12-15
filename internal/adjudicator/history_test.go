@@ -6,7 +6,6 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -128,8 +127,8 @@ func verifyTreeInvariants(t *testing.T, tr *intervalTree) {
 	}
 	leafDepth := -1
 	var total int
-	var checkNode func(n *intervalNode, depth int, isRoot bool, minBound *commitrequest.Range, maxBound *commitrequest.Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN)
-	checkNode = func(n *intervalNode, depth int, isRoot bool, minBound *commitrequest.Range, maxBound *commitrequest.Range) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN) {
+	var checkNode func(n *intervalNode, depth int, isRoot bool, minBound *keyRange, maxBound *keyRange) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN)
+	checkNode = func(n *intervalNode, depth int, isRoot bool, minBound *keyRange, maxBound *keyRange) (minL, maxL, maxE []byte, hasInf bool, maxLSN logentry.LSN) {
 		if len(n.items) == 0 {
 			t.Fatalf("node at depth %d has 0 items", depth)
 		}
@@ -284,7 +283,7 @@ func TestIntervalTreeSplitRebalanceMergeAndInvariants(t *testing.T) {
 	for _, idx := range perm {
 		lsn++
 		r := all[idx]
-		tr.upsert(r, lsn)
+		tr.upsert(keyRangeOf(r), lsn)
 		oracle[keyOf(r)] = entry{r: r, lsn: lsn}
 	}
 	verifyTreeInvariants(t, &tr)
@@ -298,9 +297,9 @@ func TestIntervalTreeSplitRebalanceMergeAndInvariants(t *testing.T) {
 		r := all[i*7%len(all)]
 		oldLSN := oracle[keyOf(r)].lsn
 		lsn++
-		tr.upsert(r, lsn)
+		tr.upsert(keyRangeOf(r), lsn)
 		oracle[keyOf(r)] = entry{r: r, lsn: lsn}
-		if tr.deleteIfLSN(r, oldLSN) {
+		if tr.deleteIfLSN(keyRangeOf(r), oldLSN) {
 			t.Fatalf("deleteIfLSN removed %+v with stale LSN %d when live LSN is %d", r, oldLSN, lsn)
 		}
 	}
@@ -323,10 +322,10 @@ func TestIntervalTreeSplitRebalanceMergeAndInvariants(t *testing.T) {
 			case 3:
 				q = Range{Lower: nil, Upper: lo}
 			}
-			if empty(q) {
+			if empty(keyRangeOf(q)) {
 				continue
 			}
-			got := tr.overlapsAfter(q, snap)
+			got := tr.overlapsAfter(keyRangeOf(q), snap)
 			want := oracleOverlaps(q, snap)
 			if got != want {
 				t.Fatalf("overlapsAfter(%+v, %d) = %t, want %t", q, snap, got, want)
@@ -341,12 +340,12 @@ func TestIntervalTreeSplitRebalanceMergeAndInvariants(t *testing.T) {
 	for step, idx := range delPerm {
 		r := all[idx]
 		e := oracle[keyOf(r)]
-		if !tr.deleteIfLSN(r, e.lsn) {
+		if !tr.deleteIfLSN(keyRangeOf(r), e.lsn) {
 			t.Fatalf("step %d: deleteIfLSN failed for live item %+v at LSN %d", step, r, e.lsn)
 		}
 		delete(oracle, keyOf(r))
 		// Second delete of the same item must be a no-op.
-		if tr.deleteIfLSN(r, e.lsn) {
+		if tr.deleteIfLSN(keyRangeOf(r), e.lsn) {
 			t.Fatalf("step %d: second deleteIfLSN succeeded for %+v", step, r)
 		}
 		if step%250 == 0 {

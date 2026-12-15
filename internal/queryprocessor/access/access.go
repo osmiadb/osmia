@@ -66,6 +66,8 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -145,7 +147,15 @@ type ReverseTxn interface {
 	// RecordReadKey adds the point read of key to the reads of the transaction
 	// under src without reading its value.
 	RecordReadKey(src catalog.ReadSource, key []byte) error
+	// RecordReadReverseBitmap adds the read of the reverse keys of the index
+	// indexID of the table tableID and the tenant kt of the rows of rows to
+	// the reads of the transaction under src, without reading their values.
+	// A later write conflicts with it only when it writes the reverse key of
+	// one of the rows. The transaction keeps a copy of rows.
+	RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
 }
+
+var _ ReverseTxn = (*txn.Tx)(nil)
 
 // Table is a table as one statement reads and writes it, with the decoder
 // of its rows when Prepare made it. Its methods encode and decode the rows of

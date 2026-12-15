@@ -169,7 +169,7 @@ type modelEntry struct {
 // overlap reports whether the ranges a and b hold a key in common. It does
 // not sort or index: it compares the ends of the two ranges.
 func overlap(a, b Range) bool {
-	if empty(a) || empty(b) {
+	if empty(keyRangeOf(a)) || empty(keyRangeOf(b)) {
 		return false
 	}
 	return (b.Upper == nil || bytes.Compare(a.Lower, b.Upper) < 0) && (a.Upper == nil || bytes.Compare(b.Lower, a.Upper) < 0)
@@ -345,7 +345,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	m.log = append(m.log, modelEntry{lsn: lsn, writes: req.Writes})
 	var size int64
 	for _, w := range req.Writes {
-		if !empty(w) {
+		if !empty(keyRangeOf(w)) {
 			size += rangeBytes(w)
 		}
 	}
@@ -546,7 +546,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 
 			var entrySize int64
 			for _, w := range writes {
-				if !empty(w) {
+				if !empty(keyRangeOf(w)) {
 					entrySize += rangeBytes(w)
 				}
 			}
@@ -586,7 +586,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 					wantReason, wantAbort = HistoryLimit, true
 				default:
 					for ri, rd := range reads {
-						if empty(rd) {
+						if empty(keyRangeOf(rd)) {
 							continue
 						}
 						for _, e := range ref {

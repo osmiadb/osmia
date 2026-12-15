@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -527,4 +528,8 @@ func TestScanUnsettledLooksAheadOneEntry(t *testing.T) {
 	if n != 3 || !res.HasMore || res.CutOff || lookups > 2+3 {
 		t.Errorf("the page of 3 events = %d events, %d reads of keys, and %+v, want 3 events, at most 5 reads, and more", n, lookups, res)
 	}
+}
+
+func (noReadTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
 }

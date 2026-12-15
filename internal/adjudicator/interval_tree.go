@@ -2,8 +2,8 @@ package adjudicator
 
 import (
 	"bytes"
+	"sort"
 
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -13,10 +13,18 @@ const (
 	treeMinItems = treeOrder/2 - 1
 )
 
+// keyRange is a range of keys that the history and the bitmap cache keep:
+// the keys from Lower up to Upper. Lower is in the range, and Upper is not. A
+// nil Upper is after every key. It holds the two ends alone, because a write
+// range never has the rows of a reverse bitmap read.
+type keyRange struct {
+	Lower, Upper []byte
+}
+
 // intervalItem is one non-empty write interval and the highest live LSN that
 // wrote it.
 type intervalItem struct {
-	rng commitrequest.Range
+	rng keyRange
 	lsn logentry.LSN
 }
 
@@ -44,7 +52,7 @@ type intervalTree struct {
 
 // compareRange orders ranges lexicographically by (Lower, Upper), treating a
 // nil Upper as greater than every finite byte slice.
-func compareRange(a, b commitrequest.Range) int {
+func compareRange(a, b keyRange) int {
 	if c := bytes.Compare(a.Lower, b.Lower); c != 0 {
 		return c
 	}
@@ -62,7 +70,7 @@ func compareRange(a, b commitrequest.Range) int {
 
 // upsert inserts r with lsn, or raises the stored LSN of r if r is already
 // present and lsn is higher. r must be non-empty.
-func (t *intervalTree) upsert(r commitrequest.Range, lsn logentry.LSN) {
+func (t *intervalTree) upsert(r keyRange, lsn logentry.LSN) {
 	if t.root == nil {
 		n := &intervalNode{
 			items: []intervalItem{{rng: r, lsn: lsn}},
@@ -87,7 +95,7 @@ func (t *intervalTree) upsert(r commitrequest.Range, lsn logentry.LSN) {
 }
 
 // deleteIfLSN removes r only when r is present and its stored LSN equals lsn.
-func (t *intervalTree) deleteIfLSN(r commitrequest.Range, lsn logentry.LSN) bool {
+func (t *intervalTree) deleteIfLSN(r keyRange, lsn logentry.LSN) bool {
 	if t.root == nil {
 		return false
 	}
@@ -107,23 +115,40 @@ func (t *intervalTree) deleteIfLSN(r commitrequest.Range, lsn logentry.LSN) bool
 
 // overlapsAfter reports whether any interval in t with LSN > snapshot overlaps
 // the non-empty range r.
-func (t *intervalTree) overlapsAfter(r commitrequest.Range, snapshot logentry.LSN) bool {
-	if t.root == nil {
-		return false
-	}
-	return t.root.overlapsAfter(r, snapshot, nil)
+func (t *intervalTree) overlapsAfter(r keyRange, snapshot logentry.LSN) bool {
+	return t.overlapsAfterVisits(r, snapshot, nil)
 }
 
-// overlapsAfterWithVisits behaves like overlapsAfter and adds the number of
-// visited nodes to *visits.
-func (t *intervalTree) overlapsAfterWithVisits(r commitrequest.Range, snapshot logentry.LSN, visits *int) bool {
+// overlapsAfterVisits behaves like overlapsAfter and adds the number of
+// visited nodes to *visits when visits is not nil.
+func (t *intervalTree) overlapsAfterVisits(r keyRange, snapshot logentry.LSN, visits *int) bool {
 	if t.root == nil {
 		return false
 	}
 	return t.root.overlapsAfter(r, snapshot, visits)
 }
 
-func (n *intervalNode) find(r commitrequest.Range) (int, bool) {
+// anyOverlapAfter reports whether match holds for an interval in t with LSN
+// > snapshot that overlaps the non-empty range r.
+func (t *intervalTree) anyOverlapAfter(r keyRange, snapshot logentry.LSN, match func(keyRange) bool, visits *int) bool {
+	if t.root == nil {
+		return false
+	}
+	return t.root.anyOverlapAfter(r, snapshot, match, visits)
+}
+
+// anyPointInRangeAfter reports whether match holds for an interval in t with
+// LSN > snapshot whose Lower is from lower up to upper: lower is in the
+// range, and upper is not. It is the query of a tree of points, whose
+// intervals overlap the range exactly when their Lower is in it.
+func (t *intervalTree) anyPointInRangeAfter(lower, upper []byte, snapshot logentry.LSN, match func(key []byte) bool, visits *int) bool {
+	if t.root == nil {
+		return false
+	}
+	return t.root.anyPointInRangeAfter(lower, upper, snapshot, match, visits)
+}
+
+func (n *intervalNode) find(r keyRange) (int, bool) {
 	lo, hi := 0, len(n.items)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -177,7 +202,7 @@ func (n *intervalNode) recompute() {
 	n.maxLSN = maxLSN
 }
 
-func (n *intervalNode) upsert(r commitrequest.Range, lsn logentry.LSN) (intervalItem, *intervalNode, bool) {
+func (n *intervalNode) upsert(r keyRange, lsn logentry.LSN) (intervalItem, *intervalNode, bool) {
 	idx, found := n.find(r)
 	if found {
 		if lsn > n.items[idx].lsn {
@@ -238,7 +263,7 @@ func (n *intervalNode) split() (intervalItem, *intervalNode) {
 	return promoted, right
 }
 
-func (n *intervalNode) deleteIfLSN(r commitrequest.Range, lsn logentry.LSN) bool {
+func (n *intervalNode) deleteIfLSN(r keyRange, lsn logentry.LSN) bool {
 	idx, found := n.find(r)
 	if found {
 		if n.items[idx].lsn != lsn {
@@ -346,7 +371,7 @@ func (n *intervalNode) mergeChildren(leftIdx int) {
 	left.recompute()
 }
 
-func (n *intervalNode) overlapsAfter(r commitrequest.Range, snapshot logentry.LSN, visits *int) bool {
+func (n *intervalNode) overlapsAfter(r keyRange, snapshot logentry.LSN, visits *int) bool {
 	if visits != nil {
 		*visits++
 	}
@@ -387,6 +412,61 @@ func (n *intervalNode) overlapsAfter(r commitrequest.Range, snapshot logentry.LS
 		}
 	}
 	return n.children[len(n.items)].overlapsAfter(r, snapshot, visits)
+}
+
+func (n *intervalNode) anyOverlapAfter(r keyRange, snapshot logentry.LSN, match func(keyRange) bool, visits *int) bool {
+	if visits != nil {
+		*visits++
+	}
+	if n.maxLSN <= snapshot {
+		return false
+	}
+	if r.Upper != nil && bytes.Compare(n.minLower, r.Upper) >= 0 {
+		return false
+	}
+	if !n.hasInf && bytes.Compare(n.maxEnd, r.Lower) <= 0 {
+		return false
+	}
+	for i, it := range n.items {
+		if len(n.children) > 0 && n.children[i].anyOverlapAfter(r, snapshot, match, visits) {
+			return true
+		}
+		if r.Upper != nil && bytes.Compare(it.rng.Lower, r.Upper) >= 0 {
+			return false
+		}
+		if it.lsn > snapshot && (it.rng.Upper == nil || bytes.Compare(it.rng.Upper, r.Lower) > 0) && match(it.rng) {
+			return true
+		}
+	}
+	return len(n.children) > 0 && n.children[len(n.items)].anyOverlapAfter(r, snapshot, match, visits)
+}
+
+func (n *intervalNode) anyPointInRangeAfter(lower, upper []byte, snapshot logentry.LSN, match func(key []byte) bool, visits *int) bool {
+	if visits != nil {
+		*visits++
+	}
+	if n.maxLSN <= snapshot || bytes.Compare(n.maxLower, lower) < 0 || bytes.Compare(n.minLower, upper) >= 0 {
+		return false
+	}
+	// first is the first item whose Lower is at or after lower. The child
+	// before it holds the items between it and the item before it.
+	first := sort.Search(len(n.items), func(i int) bool { return bytes.Compare(n.items[i].rng.Lower, lower) >= 0 })
+	for i := first; i <= len(n.items); i++ {
+		if len(n.children) > 0 && n.children[i].anyPointInRangeAfter(lower, upper, snapshot, match, visits) {
+			return true
+		}
+		if i == len(n.items) {
+			break
+		}
+		it := n.items[i]
+		if bytes.Compare(it.rng.Lower, upper) >= 0 {
+			return false
+		}
+		if it.lsn > snapshot && match(it.rng.Lower) {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *intervalNode) insertItemAt(idx int, it intervalItem) {

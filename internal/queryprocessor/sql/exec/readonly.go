@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -29,6 +30,7 @@ type ReadView interface {
 	LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error
 	RecordReadRange(src catalog.ReadSource, lower, upper []byte) error
 	RecordReadKey(src catalog.ReadSource, key []byte) error
+	RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 	Cursor() (txn.ReadCursor, error)

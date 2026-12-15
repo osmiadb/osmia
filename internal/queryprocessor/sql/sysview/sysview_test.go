@@ -751,3 +751,7 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 		}
 	}
 }
+
+func (*state) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
+}

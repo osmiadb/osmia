@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -127,6 +128,11 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 		tns, shards := c.tenants(1, true)
 		tn, sh := tns[0], shards[0]
 		blob := queryprocessor.ParamMap{"b": {State: bind.ParamValue, Value: types.BytesValue(strings.Repeat("b", size))}}
+		// A seal during the writes would split the rows into files at
+		// points that depend on the pace of the steps, which the size of
+		// the rows changes: so the maintenance tasks, the seals among
+		// them, wait until the writes end.
+		c.n.o.Executor.Pause(background.Maintenance)
 		for lo := 0; lo < rows; lo += 256 {
 			var values []string
 			for id := lo; id < lo+256; id++ {
@@ -136,6 +142,7 @@ func TestARangeAggregateOverSealedRowsReadsTheFilesAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		c.n.o.Executor.Resume(background.Maintenance)
 		c.sealAll(sh, rows)
 		// The reads of some rows by their keys, twice, warm the block cache.
 		warm := func() {

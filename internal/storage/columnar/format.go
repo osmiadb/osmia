@@ -202,6 +202,25 @@ func readFooter(b []byte, size int64, hsize int) (footer, error) {
 	return f, nil
 }
 
+// ChunkBytes returns where the chunks of the .cpart file data are: the
+// position of their first byte, right after the header, and the position
+// after their last byte, where the directory starts. It checks the header
+// and the footer, and not the chunks.
+func ChunkBytes(data []byte) (start, end int64, err error) {
+	_, hsize, err := readHeader(data)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(data) < hsize+footerSize {
+		return 0, 0, fmt.Errorf("the file has %d bytes, fewer than its header of %d bytes and a footer", len(data), hsize)
+	}
+	f, err := readFooter(data[len(data)-footerSize:], int64(len(data)), hsize)
+	if err != nil {
+		return 0, 0, err
+	}
+	return int64(hsize), int64(f.dirOff), nil
+}
+
 // chunkRef is a chunk in the directory.
 type chunkRef struct {
 	off  uint64

@@ -1117,7 +1117,7 @@ func (qr *queryRun) count(e syntax.Expr, none int) (int, error) {
 	}
 	n := *o.v.Int64
 	if n > math.MaxInt32 {
-		n = math.MaxInt32
+		return math.MaxInt32, nil
 	}
 	return int(n), nil
 }

@@ -169,7 +169,7 @@ func storeFails(ops []op) bool {
 // genAll draws from every generator and every kind of draw, and describes
 // what it drew.
 func genAll(s *choice.Source) string {
-	return fmt.Sprint(genNode(s, 3), genStmts(s), genOps(s), s.Uint64N(math.MaxUint64), s.Uint64N(1<<40), s.Uint64N(1), s.Bool(), s.Bytes(300))
+	return fmt.Sprint(genNode(s, 3), genStmts(s), genOps(s), s.Uint64N(math.MaxUint64), s.Uint64N(1<<40), s.Uint64N(1), s.Bool(), fmt.Sprintf("%x", s.Bytes(300)))
 }
 
 // failingSeed returns the first seed whose run fails and is at least big.
@@ -409,5 +409,42 @@ func TestShrinkOfAPassingInput(t *testing.T) {
 	r := choice.Shrink([]byte{1, 2, 3}, 10, func(*choice.Source) bool { return false })
 	if r.Failed || r.Input != nil || r.Runs != 1 {
 		t.Fatalf("the shrink of a passing input gave %+v", r)
+	}
+}
+
+// genGrid draws a list of at most 2 rows of at most 3 numbers each, and a
+// number after the list.
+func genGrid(s *choice.Source) ([][]int, int) {
+	var rows [][]int
+	s.Repeat("row", 2, func(int) {
+		var row []int
+		s.Repeat("col", 3, func(int) { row = append(row, s.IntN(100)) })
+		rows = append(rows, row)
+	})
+	return rows, s.IntN(100)
+}
+
+func TestShrinkOfAFullRepeatKeepsTheChoicesAfterIt(t *testing.T) {
+	gen := func(s *choice.Source) ([]int, int) {
+		var cols []int
+		s.Repeat("col", 4, func(int) { cols = append(cols, s.IntN(100)) })
+		return cols, s.IntN(100)
+	}
+	fails := func(s *choice.Source) bool {
+		cols, q := gen(s)
+		return slices.Contains(cols, 77) && q == 55
+	}
+	r := shrinkOK(t, []byte{1, 10, 1, 20, 1, 30, 1, 77, 55}, 2000, fails)
+	if cols, q := gen(choice.FromBytes(r.Input)); !slices.Equal(cols, []int{77}) || q != 55 {
+		t.Fatalf("the full list shrank to %v and %d, want [77] and 55", cols, q)
+	}
+
+	gridFails := func(s *choice.Source) bool {
+		rows, q := genGrid(s)
+		return slices.ContainsFunc(rows, func(row []int) bool { return slices.Contains(row, 77) }) && q == 55
+	}
+	r = shrinkOK(t, []byte{1, 1, 10, 1, 20, 1, 30, 1, 1, 40, 1, 50, 1, 77, 55}, 2000, gridFails)
+	if rows, q := genGrid(choice.FromBytes(r.Input)); fmt.Sprint(rows) != "[[77]]" || q != 55 {
+		t.Fatalf("the full grid shrank to %v and %d, want [[77]] and 55", rows, q)
 	}
 }

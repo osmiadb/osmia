@@ -30,8 +30,10 @@ const (
 	kindMaybe
 	// kindItem is a part of Repeat. The shrinker deletes its choices.
 	kindItem
-	// kindFixed is a scope that the shrinker does not drop: the whole of a
-	// Repeat, and the zero that ends it.
+	// kindList is the whole of a Repeat. The shrinker does not drop it.
+	kindList
+	// kindFixed is the zero that ends a Repeat before max parts. The
+	// shrinker does not drop it.
 	kindFixed
 )
 
@@ -215,7 +217,7 @@ func (s *Source) Repeat(label string, max int, fn func(i int)) int {
 	if max < 0 {
 		panic(fmt.Sprintf("choice: Repeat of %d", max))
 	}
-	outer := s.enter(label, kindFixed)
+	outer := s.enter(label, kindList)
 	defer s.leave(outer)
 	for i := range max {
 		if !s.item(label, uint64(max)+1, i, fn) {

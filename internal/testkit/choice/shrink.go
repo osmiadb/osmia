@@ -51,7 +51,9 @@ type shrinker struct {
 	enc    []byte
 }
 
-func (sh *shrinker) spent() bool { return sh.runs >= sh.budget }
+// spent reports whether the budget is spent, or no run can be smaller than
+// the best one.
+func (sh *shrinker) spent() bool { return sh.runs >= sh.budget || len(sh.enc) == 0 }
 
 // try replays the choices d, and keeps the run when it fails and its
 // encoding is smaller than the best one. It reports whether it kept it.
@@ -167,6 +169,7 @@ func (s *Source) droppable(p int) []int {
 			if sc.end-sc.start > 1 || s.run[sc.start].v != 0 {
 				out = append(out, i)
 			}
+		case kindList, kindFixed:
 		}
 	}
 	return out
@@ -174,7 +177,9 @@ func (s *Source) droppable(p int) []int {
 
 // without returns the choices of the run with the sibling scopes drop
 // dropped: a Maybe becomes one false Bool, and another scope becomes no
-// choices.
+// choices. A Repeat of max parts has no zero at its end, so when parts of it
+// are dropped, a zero ends it. Without the zero, the Repeat would read the
+// choices after it as more parts.
 func (s *Source) without(drop []int) []draw {
 	var out []draw
 	at := 0
@@ -186,7 +191,29 @@ func (s *Source) without(drop []int) []draw {
 		}
 		at = sc.end
 	}
+	if len(drop) > 0 && s.full(s.scopes[drop[0]].parent) {
+		end := s.scopes[s.scopes[drop[0]].parent].end
+		out = append(out, s.run[at:end]...)
+		out = append(out, draw{n: s.run[s.scopes[drop[0]].start].n})
+		at = end
+	}
 	return append(out, s.run[at:]...)
+}
+
+// full reports whether the scope p is a Repeat of max parts: a Repeat whose
+// last child is a part, not the zero that ends it. A Repeat of max 0 has no
+// child, and is not full.
+func (s *Source) full(p int) bool {
+	if p < 0 || s.scopes[p].kind != kindList {
+		return false
+	}
+	last := -1
+	for i := p + 1; i < len(s.scopes) && s.inside(i, p); i++ {
+		if s.scopes[i].parent == p {
+			last = i
+		}
+	}
+	return last >= 0 && s.scopes[last].kind == kindItem
 }
 
 // hoistScopes replaces each scope with a scope inside it of the same label

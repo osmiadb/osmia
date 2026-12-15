@@ -11,6 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
@@ -53,7 +56,7 @@ const (
 
 // isDDLOp reports whether op contains any DDL step.
 func isDDLOp(op txOp) bool {
-	if _, ok := parseDDLMarker(op.key); ok {
+	if _, ok := check.ParseDDLMarker(op.key); ok {
 		return true
 	}
 	for _, s := range op.steps {
@@ -69,12 +72,12 @@ func isDDLOp(op txOp) bool {
 // as it is, goes as a Transaction with its statements, or gives its place to
 // a Transaction that decides its writes from its reads (readThenWrite).
 func (p *planner) sendMode(rng *rand.Rand, op txOp) txOp {
-	if op.method != MethodExecuteTx || isDDLOp(op) || op.probe {
+	if op.method != history.MethodExecuteTx || isDDLOp(op) || op.probe {
 		return op
 	}
 	switch k := rng.IntN(100); {
 	case k < sameStatementsPercent:
-		op.method, op.limit, op.rollback = MethodTransaction, 0, rng.IntN(rollbackOneIn) == 0
+		op.method, op.limit, op.rollback = history.MethodTransaction, 0, rng.IntN(rollbackOneIn) == 0
 		if !op.rollback && rng.IntN(commitStepsOneIn) == 0 {
 			op.commitSteps = 1 + rng.IntN(len(op.steps))
 		}
@@ -97,8 +100,8 @@ func (p *planner) ownTable(rng *rand.Rand, tn string) string {
 
 // pointRead returns the statement that reads the row at the key k of the
 // table name.
-func pointRead(name string, k int64) Step {
-	return Step{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(k), Int64Value(k + 1)}}
+func pointRead(name string, k int64) history.Step {
+	return history.Step{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(k), history.Int64Value(k + 1)}}
 }
 
 // readThenWrite returns a Transaction with the tenant ID tn, or with none
@@ -123,24 +126,24 @@ func (p *planner) readThenWrite(rng *rand.Rand, tn string) txOp {
 	if len(keys) == 2 {
 		amount = int64(1 + rng.IntN(10))
 	}
-	var reads []Step
+	var reads []history.Step
 	for _, k := range keys {
 		reads = append(reads, pointRead(name, k))
 	}
-	set := func(k, n int64) Step {
-		return Step{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(n), writerValue(m), Int64Value(k)}}
+	set := func(k, n int64) history.Step {
+		return history.Step{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(n), writerValue(m), history.Int64Value(k)}}
 	}
-	decide := func(results []StepResult) ([]Step, bool) {
-		var writes []Step
+	decide := func(results []history.StepResult) ([]history.Step, bool) {
+		var writes []history.Step
 		if len(keys) == 1 {
 			n, state := amountOf(results[0])
 			switch {
 			case state == rowMissing:
-				writes = []Step{{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(keys[0]), writerValue(m), NullValue(), Int64Value(startAmount)}}}
+				writes = []history.Step{{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(keys[0]), writerValue(m), history.NullValue(), history.Int64Value(startAmount)}}}
 			case state == rowNullAmount:
-				writes = []Step{set(keys[0], startAmount)}
+				writes = []history.Step{set(keys[0], startAmount)}
 			case state == rowAmount && n+amount >= 0:
-				writes = []Step{set(keys[0], n+amount)}
+				writes = []history.Step{set(keys[0], n+amount)}
 			default:
 				return nil, true
 			}
@@ -150,11 +153,11 @@ func (p *planner) readThenWrite(rng *rand.Rand, tn string) txOp {
 			if fromState != rowAmount || toState != rowAmount || from < amount {
 				return nil, true
 			}
-			writes = []Step{set(keys[0], from-amount), set(keys[1], to+amount)}
+			writes = []history.Step{set(keys[0], from-amount), set(keys[1], to+amount)}
 		}
-		return append(writes, markerStepIn(tn, m)), false
+		return append(writes, check.MarkerStepIn(tn, m)), false
 	}
-	return txOp{method: MethodTransaction, tenant: tn, steps: reads, decide: decide}
+	return txOp{method: history.MethodTransaction, tenant: tn, steps: reads, decide: decide}
 }
 
 // What a read of one key found.
@@ -168,11 +171,11 @@ const (
 
 // amountOf returns what the result res of a read of one key found, and the
 // amount n of the row.
-func amountOf(res StepResult) (int64, int) {
+func amountOf(res history.StepResult) (int64, int) {
 	if len(res.Rows) == 0 {
 		return 0, rowMissing
 	}
-	pos := slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == "n" })
+	pos := slices.IndexFunc(res.Columns, func(c history.Column) bool { return c.Name == "n" })
 	if len(res.Rows) > 1 || pos < 0 {
 		return 0, rowOther
 	}
@@ -240,9 +243,9 @@ func (l txLoad) withCuts(s Seed, kind int) []txWorker {
 				continue
 			}
 			switch {
-			case ops[i].method == MethodTransaction && kind == cutAfterCommit:
+			case ops[i].method == history.MethodTransaction && kind == cutAfterCommit:
 				ops[i].cut = &txCut{afterCommit: true, delay: cutDelay(rng)}
-			case ops[i].method == MethodTransaction && kind == cutInRequest:
+			case ops[i].method == history.MethodTransaction && kind == cutInRequest:
 				// A Transaction that decides can cut at its first decided
 				// statement too, and one whose last statements go only in
 				// CommitTx.steps cuts before them.
@@ -257,7 +260,7 @@ func (l txLoad) withCuts(s Seed, kind int) []txWorker {
 					continue
 				}
 				ops[i].cut = &txCut{step: 1 + rng.IntN(n), answered: rng.IntN(2) == 0}
-			case ops[i].method == MethodExecuteTx && kind == cutInRequest:
+			case ops[i].method == history.MethodExecuteTx && kind == cutInRequest:
 				ops[i].cut = &txCut{delay: cutDelay(rng)}
 			}
 		}
@@ -268,9 +271,9 @@ func (l txLoad) withCuts(s Seed, kind int) []txWorker {
 
 // cutLanded reports whether an operation of the history h cut its
 // connection in the way of the kind kind.
-func cutLanded(h []Event, kind int) bool {
-	return slices.ContainsFunc(h, func(ev Event) bool {
-		return ev.Cut && (ev.Finish == FinishCommit) == (kind == cutAfterCommit)
+func cutLanded(h []history.Event, kind int) bool {
+	return slices.ContainsFunc(h, func(ev history.Event) bool {
+		return ev.Cut && (ev.Finish == history.FinishCommit) == (kind == cutAfterCommit)
 	})
 }
 
@@ -279,7 +282,7 @@ func cutLanded(h []Event, kind int) bool {
 // cuts its connection before the result of the insert, or after CommitTx.
 func cutFiller(i, kind int) txOp {
 	op := fillerOp(i)
-	op.method = MethodTransaction
+	op.method = history.MethodTransaction
 	op.cut = &txCut{afterCommit: kind == cutAfterCommit, step: 1}
 	return op
 }
@@ -290,7 +293,7 @@ var errClientCut = errors.New("the client cut its connection, and reads no answe
 // txRun is what the client of a Transaction saw.
 type txRun struct {
 	// results are the results of the statements that the server answered.
-	results []StepResult
+	results []history.StepResult
 	// finish is FinishCommit or FinishRollback when the client sent
 	// CommitTx or RollbackTx, and "" when it sent neither.
 	finish string
@@ -313,7 +316,7 @@ type txRun struct {
 // fails, when the client cannot cut its connection, or when the server
 // answers out of the order of Transaction: a defect in the harness or in the
 // server.
-func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) error, between func() error) (run txRun, err error) {
+func (c *serverClient) transact(ctx context.Context, p txOp, sent func(history.Step) error, between func() error) (run txRun, err error) {
 	if p.minCatalogVersion != "" {
 		cctx, info := connect.NewClientContext(ctx)
 		info.RequestHeader().Set("x-osmia-min-catalog-version", p.minCatalogVersion)
@@ -333,7 +336,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		}
 	}()
 	t := txStream{stream: stream}
-	begin := &osmiav1.BeginTx{Tenant: requestTenant(p.tenant), IdempotencyKey: p.key, IdempotencyTtl: protoTTL(p.ttlSeconds), ReadOnly: p.readOnly, IdempotencyFingerprint: []byte(p.fingerprint)}
+	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), IdempotencyKey: p.key, IdempotencyTtl: protoTTL(p.ttlSeconds), ReadOnly: p.readOnly, IdempotencyFingerprint: []byte(p.fingerprint)}
 	res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}})
 	switch {
 	case err != nil:
@@ -363,7 +366,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 	steps, rollback, decided := slices.Clone(p.steps), p.rollback, p.decide == nil
 	pw := p.pageWalk
 	var (
-		pwBase     Step
+		pwBase     history.Step
 		pwPhase    int // 0=forward, 1=backward, 2=done
 		pwFwdPages int
 		pwBwdPages int
@@ -373,7 +376,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 	if pw != nil && len(steps) > 0 {
 		pwBase = steps[0]
 		if steps[0].PageDir == "" {
-			steps[0].PageDir = PageForward
+			steps[0].PageDir = history.PageForward
 		}
 		pwMaxPages = pw.maxPages
 		if pwMaxPages <= 0 {
@@ -452,13 +455,13 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 				if sr.NextPageToken != "" && pwFwdPages < pwMaxPages {
 					next := pwBase
 					next.PageToken = sr.NextPageToken
-					next.PageDir = PageForward
+					next.PageDir = history.PageForward
 					steps = append(steps, next)
 				} else if pw.backward && pwLastPrev != "" {
 					pwPhase = 1
 					next := pwBase
 					next.PageToken = pwLastPrev
-					next.PageDir = PageBackward
+					next.PageDir = history.PageBackward
 					steps = append(steps, next)
 				} else {
 					pwPhase = 2
@@ -469,7 +472,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 				if sr.PrevPageToken != "" && pwBwdPages < pwMaxPages {
 					next := pwBase
 					next.PageToken = sr.PrevPageToken
-					next.PageDir = PageBackward
+					next.PageDir = history.PageBackward
 					steps = append(steps, next)
 				} else {
 					pwPhase = 2
@@ -479,7 +482,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		}
 	}
 	if rollback {
-		run.finish = FinishRollback
+		run.finish = history.FinishRollback
 		res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}})
 		switch {
 		case err != nil:
@@ -490,9 +493,9 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		clean = err == nil
 		return run, nil
 	}
-	run.finish = FinishCommit
+	run.finish = history.FinishCommit
 	commit := &osmiav1.CommitTx{}
-	var last []Step
+	var last []history.Step
 	if commitAt >= 0 {
 		last = steps[commitAt:]
 	}
@@ -596,22 +599,22 @@ func outOfOrder(sent, want string, res *osmiav1.TransactionResponse) error {
 // sendTransaction runs the Transaction p as the operation op of worker w,
 // records each statement in rec before it sends it, and returns the end of
 // the operation.
-func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, rec *recorder, between func() error) (Event, error) {
-	run, err := c.transact(ctx, p, func(s Step) error {
+func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, rec *recorder, between func() error) (history.Event, error) {
+	run, err := c.transact(ctx, p, func(s history.Step) error {
 		if err := rec.step(op, w, s); err != nil {
 			return fmt.Errorf("record a statement of a Transaction: %w", err)
 		}
 		return nil
 	}, between)
 	if err != nil {
-		return Event{}, err
+		return history.Event{}, err
 	}
-	tenantPaged := p.tenant != "" && (p.pageWalk != nil || hasPagedStep(p.steps))
+	tenantPaged := p.tenant != "" && (p.pageWalk != nil || check.HasPagedStep(p.steps))
 	o, code, reason, err := transactionOutcome(run, tenantPaged)
 	if err != nil {
-		return Event{}, err
+		return history.Event{}, err
 	}
-	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut, CommitSteps: run.commitSteps}
+	end := history.Event{Type: string(o), Response: &history.Response{Results: run.results, Replayed: run.replayed}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut, CommitSteps: run.commitSteps}
 	if run.err != nil {
 		end.Error = run.err.Error()
 	}
@@ -624,20 +627,20 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 // error, unless the server replayed the first answer of its key. It returns
 // an error that wraps errUnexpected for an error that the load does not
 // cause.
-func transactionOutcome(run txRun, tenantPaged bool) (o Outcome, code, reason string, _ error) {
+func transactionOutcome(run txRun, tenantPaged bool) (o history.Outcome, code, reason string, _ error) {
 	o, code, reason, err := outcomeOf(run.err)
 	if err != nil {
 		if tenantPaged {
 			if ce, ok := errors.AsType[*connect.Error](run.err); ok && ce.IsRemote() {
 				if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-					return Fail, ce.Code().String(), r, nil
+					return history.Fail, ce.Code().String(), r, nil
 				}
 			}
 		}
 		return "", "", "", err
 	}
-	if run.finish != FinishCommit && !run.replayed {
-		o = Fail
+	if run.finish != history.FinishCommit && !run.replayed {
+		o = history.Fail
 	}
 	return o, code, reason, nil
 }

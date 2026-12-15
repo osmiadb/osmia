@@ -52,7 +52,10 @@ type Bound struct {
 	// inserted holds the column of each call of last_insert_value.
 	inserted map[*syntax.Call]insertedRef
 	// write is the binding of an INSERT, an UPDATE, or a DELETE, or nil.
+	// For an EMIT, it is the binding of emit, the INSERT into the table of
+	// its events that gives the same rows (emitInsert).
 	write *writeBind
+	emit  *syntax.Insert
 	// rules holds the rules of each table that the statement writes, by its
 	// definition at the catalog.
 	rules map[*catalog.Table]*tableRules
@@ -178,7 +181,7 @@ func (b *Bound) Order() ([]SortKey, error) {
 	out := make([]SortKey, len(qb.order))
 	for i, k := range qb.order {
 		if k.pos >= len(qb.cols) {
-			return nil, notRunForm("ORDER BY of an expression that is no column of the result")
+			return nil, NotRunForm("ORDER BY of an expression that is no column of the result")
 		}
 		out[i] = SortKey{Pos: k.pos, Desc: k.desc, NullsFirst: k.nullsFirst}
 	}
@@ -209,11 +212,12 @@ func (b *Bound) Whole() (catalog.ObjectID, bool) {
 }
 
 // Bind binds the statement s with the parameters params against the
-// catalog cat. It binds a query, and an INSERT, an UPDATE, or a DELETE of a
-// table. It first resolves the OPTIONAL parts and ORDER BY SWITCH of the
+// catalog cat. It binds a query, an INSERT, an UPDATE, or a DELETE of a
+// table, and an EMIT into a table of cat that has the shape of the events of
+// its Stream or Queue (EventTable). It first resolves the OPTIONAL parts and ORDER BY SWITCH of the
 // parameters, as the server does, on a copy of s.
 //
-// It returns an error that wraps errNoTable or errNoColumn (MissingName)
+// It returns an error that wraps ErrNoTable or ErrNoColumn (MissingName)
 // for a name that cat does not have, before any row is read; an error of
 // the type *Refusal for parameters that the server refuses; and an error
 // that wraps errNotRun for a form that the model does not run.
@@ -235,15 +239,7 @@ func Bind(cat *Catalog, s syntax.Statement, params []Value) (*Bound, error) {
 
 // bind binds the statement s with the parameters params against cat.
 func bind(cat *Catalog, s syntax.Statement, params []Value) (*Bound, error) {
-	bd := &binder{cat: cat, seen: map[catalog.ObjectID]bool{}, folds: map[*syntax.Fold]*fieldTrack{}}
-	bd.b = &Bound{
-		stmt: s, cat: cat, params: params,
-		refs: map[*syntax.ColumnRef]*colRef{}, steps: map[*syntax.Step]*stepBind{}, keys: map[syntax.Expr]int{},
-		selects: map[*syntax.Select]*selectBind{}, queries: map[*syntax.Query]*queryBind{}, ctes: map[*syntax.CTE]*catalog.Table{},
-		inserted: map[*syntax.Call]insertedRef{}, rules: map[*catalog.Table]*tableRules{},
-		named:  map[catalog.ObjectID]map[catalog.ColumnID]bool{},
-		fields: map[catalog.ObjectID][]fieldPath{}, links: map[catalog.ObjectID][]catalog.LinkID{},
-	}
+	bd := newBinder(cat, s, params)
 	switch s := s.(type) {
 	case *syntax.Query:
 		qb, err := bd.bindQuery(s, nil, nil)
@@ -258,10 +254,29 @@ func bind(cat *Catalog, s syntax.Statement, params []Value) (*Bound, error) {
 		if err := bd.bindWrite(s); err != nil {
 			return nil, err
 		}
+	case *syntax.Emit:
+		if err := bd.bindEmit(s); err != nil {
+			return nil, err
+		}
 	default:
-		return nil, notRunForm("the statement %T, which Bind does not bind", s)
+		return nil, NotRunForm("the statement %T, which Bind does not bind", s)
 	}
 	return bd.b, nil
+}
+
+// newBinder returns the binder of the statement s with the parameters
+// params against cat.
+func newBinder(cat *Catalog, s syntax.Statement, params []Value) *binder {
+	bd := &binder{cat: cat, seen: map[catalog.ObjectID]bool{}, folds: map[*syntax.Fold]*fieldTrack{}}
+	bd.b = &Bound{
+		stmt: s, cat: cat, params: params,
+		refs: map[*syntax.ColumnRef]*colRef{}, steps: map[*syntax.Step]*stepBind{}, keys: map[syntax.Expr]int{},
+		selects: map[*syntax.Select]*selectBind{}, queries: map[*syntax.Query]*queryBind{}, ctes: map[*syntax.CTE]*catalog.Table{},
+		inserted: map[*syntax.Call]insertedRef{}, rules: map[*catalog.Table]*tableRules{},
+		named:  map[catalog.ObjectID]map[catalog.ColumnID]bool{},
+		fields: map[catalog.ObjectID][]fieldPath{}, links: map[catalog.ObjectID][]catalog.LinkID{},
+	}
+	return bd
 }
 
 // binder binds one statement.
@@ -400,7 +415,7 @@ func (bd *binder) bindQuery(q *syntax.Query, outer *scope, ctes *cteScope) (*que
 			return nil, err
 		}
 		if len(part.cols) != len(first.cols) {
-			return nil, notRunForm("UNION of parts with %d and %d columns", len(first.cols), len(part.cols))
+			return nil, NotRunForm("UNION of parts with %d and %d columns", len(first.cols), len(part.cols))
 		}
 	}
 	qb := &queryBind{cols: slices.Clone(first.cols)}
@@ -476,7 +491,7 @@ func (bd *binder) selectSortKey(o *syntax.OrderItem, s *syntax.Select, sb *selec
 		return k, nil
 	}
 	if s.Distinct {
-		return sortKey{}, notRunForm("SELECT DISTINCT with ORDER BY of an expression that is no column of the result")
+		return sortKey{}, NotRunForm("SELECT DISTINCT with ORDER BY of an expression that is no column of the result")
 	}
 	sb.sorts = append(sb.sorts, o.Expr)
 	k.pos = len(sb.cols) + len(sb.sorts) - 1
@@ -565,7 +580,7 @@ func nullsFirst(o *syntax.OrderItem) bool {
 func sortKeyOf(o *syntax.OrderItem, cols []catalog.Column) (sortKey, error) {
 	ref, ok := o.Expr.(*syntax.ColumnRef)
 	if !ok || len(ref.Parts) == 0 {
-		return sortKey{}, notRunForm("an item of ORDER BY that is not the name of a column or path of the result")
+		return sortKey{}, NotRunForm("an item of ORDER BY that is not the name of a column or path of the result")
 	}
 	name := ref.Parts[len(ref.Parts)-1].Name
 	pos := -1
@@ -574,12 +589,12 @@ func sortKeyOf(o *syntax.OrderItem, cols []catalog.Column) (sortKey, error) {
 			continue
 		}
 		if pos >= 0 {
-			return sortKey{}, notRunForm("ORDER BY of the name %s of two columns", name)
+			return sortKey{}, NotRunForm("ORDER BY of the name %s of two columns", name)
 		}
 		pos = i
 	}
 	if pos < 0 {
-		return sortKey{}, notRunForm("ORDER BY of %s, which is no column of the result", name)
+		return sortKey{}, NotRunForm("ORDER BY of %s, which is no column of the result", name)
 	}
 	return sortKey{pos: pos, desc: o.Desc, nullsFirst: nullsFirst(o)}, nil
 }
@@ -649,14 +664,14 @@ func (bd *binder) bindSelect(s *syntax.Select, outer *scope, ctes *cteScope) (*s
 // unnest after a comma.
 func (bd *binder) bindFrom(from *syntax.From, ctes *cteScope) (*fromBind, string, error) {
 	if from.Unnest != nil {
-		return nil, "", notRunForm("unnest after a comma in FROM")
+		return nil, "", NotRunForm("unnest after a comma in FROM")
 	}
 	if tf, ok := from.First.(*syntax.TableFunc); ok {
 		return bd.bindUnnest(tf)
 	}
 	t, ok := from.First.(*syntax.TableName)
 	if !ok || t.Name.Schema != nil {
-		return nil, "", notRunForm("the FROM item %T", from.First)
+		return nil, "", NotRunForm("the FROM item %T", from.First)
 	}
 	name, as := t.Name.Name.Name, t.Name.Name.Name
 	if t.Alias != nil {
@@ -667,7 +682,7 @@ func (bd *binder) bindFrom(from *syntax.From, ctes *cteScope) (*fromBind, string
 	}
 	def, ok := bd.cat.Table(name)
 	if !ok {
-		return nil, "", fmt.Errorf("%w %s", errNoTable, name)
+		return nil, "", fmt.Errorf("%w %s", ErrNoTable, name)
 	}
 	bd.read(def.ID)
 	return &fromBind{def: def, table: def.ID}, as, nil
@@ -678,7 +693,7 @@ func (bd *binder) bindFrom(from *syntax.From, ctes *cteScope) (*fromBind, string
 // ... SELECT, or the type of its values.
 func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, string, error) {
 	if !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 || tf.Alias == nil || len(tf.Columns) == 0 {
-		return nil, "", notRunForm("the FROM table function %s", tf.Name.Name)
+		return nil, "", NotRunForm("the FROM table function %s", tf.Name.Name)
 	}
 	def := &catalog.Table{Columns: make([]catalog.Column, len(tf.Columns))}
 	for i, c := range tf.Columns {
@@ -707,7 +722,7 @@ func (bd *binder) groupKeys(s *syntax.Select, sc *scope) ([]groupKeyBind, error)
 	for i, e := range s.GroupBy {
 		keys[i].expr = e
 		if ref, ok := e.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 {
-			if _, _, _, err := bd.lookup(ref, sc); errors.Is(err, errNoColumn) {
+			if _, _, _, err := bd.lookup(ref, sc); errors.Is(err, ErrNoColumn) {
 				for _, it := range s.Items {
 					if it.Alias != nil && it.Alias.Name == ref.Parts[0].Name {
 						keys[i] = groupKeyBind{expr: it.Expr, alias: it.Alias.Name}
@@ -730,7 +745,7 @@ func isGrouped(s *syntax.Select) (bool, error) {
 	}
 	found := false
 	for _, it := range s.Items {
-		if err := walkExpr(it.Expr, func(x syntax.Expr) error {
+		if err := WalkExpr(it.Expr, func(x syntax.Expr) error {
 			if c, ok := x.(*syntax.Call); ok && aggregateFuncs[strings.ToLower(c.Name.Name)] {
 				found = true
 			}
@@ -751,7 +766,7 @@ func (bd *binder) selectColumns(s *syntax.Select, sb *selectBind, sc *scope) ([]
 	for i, it := range s.Items {
 		if it.Star {
 			if sb.from == nil {
-				return nil, notRunForm("'*' without FROM")
+				return nil, NotRunForm("'*' without FROM")
 			}
 			if it.Table == nil || it.Table.Schema == nil && it.Table.Name.Name == sc.items[0].name {
 				sb.stars[i] = true
@@ -761,7 +776,7 @@ func (bd *binder) selectColumns(s *syntax.Select, sb *selectBind, sc *scope) ([]
 				}
 				continue
 			}
-			return nil, notRunForm("a SELECT whose '*' names no FROM item")
+			return nil, NotRunForm("a SELECT whose '*' names no FROM item")
 		}
 		c := catalog.Column{Name: itemName(it)}
 		t, err := bd.typeOf(it.Expr, sc)
@@ -806,7 +821,7 @@ func itemName(it *syntax.SelectItem) string {
 // levels around it. It reads no row of a state, and the subqueries of e
 // give the types of their bound columns.
 func (bd *binder) typeOf(e syntax.Expr, sc *scope) (types.Type, error) {
-	ev := evaluator{b: bd.b, params: bd.b.params, ids: anyVolatile{}, typing: true}
+	ev := evaluator{b: bd.b, params: bd.b.params, ids: AnyVolatile{}, typing: true}
 	ev.queries = &queryRun{b: bd.b, ev: ev, typing: true}
 	ev.queries.ev.queries = ev.queries
 	ev.frame = nullFrame(sc)
@@ -913,7 +928,7 @@ func (bd *binder) bindExpr(e syntax.Expr, sc *scope) error {
 		_, err := bd.bindQuery(e.Query, sc, ctesOf(sc))
 		return err
 	default:
-		return notRunForm("the expression %T", e)
+		return NotRunForm("the expression %T", e)
 	}
 	for _, k := range kids {
 		if err := bd.bindExpr(k, sc); err != nil {
@@ -938,19 +953,19 @@ func (bd *binder) bindCall(e *syntax.Call, sc *scope) error {
 	name := strings.ToLower(e.Name.Name)
 	if name == "last_insert_value" {
 		if len(e.Args) != 1 {
-			return notRunForm("a call of last_insert_value with %d arguments", len(e.Args))
+			return NotRunForm("a call of last_insert_value with %d arguments", len(e.Args))
 		}
 		ref, ok := e.Args[0].(*syntax.ColumnRef)
 		if !ok || len(ref.Parts) != 2 {
-			return notRunForm("last_insert_value of another argument than <table>.<column>")
+			return NotRunForm("last_insert_value of another argument than <table>.<column>")
 		}
 		t, ok := bd.cat.Table(ref.Parts[0].Name)
 		if !ok {
-			return fmt.Errorf("%w %s", errNoTable, ref.Parts[0].Name)
+			return fmt.Errorf("%w %s", ErrNoTable, ref.Parts[0].Name)
 		}
 		pos, ok := t.ColumnIndexByName(ref.Parts[1].Name)
 		if !ok {
-			return fmt.Errorf("%w %s", errNoColumn, ref.Parts[1].Name)
+			return fmt.Errorf("%w %s", ErrNoColumn, ref.Parts[1].Name)
 		}
 		bd.read(t.ID)
 		bd.name(t, pos)
@@ -971,7 +986,7 @@ func (bd *binder) bindCall(e *syntax.Call, sc *scope) error {
 
 // lookup returns the level, counted out from sc, and the FROM item of the
 // level, whose column or link the column reference e names, and the names
-// of the path after the table. It returns an error that wraps errNoColumn
+// of the path after the table. It returns an error that wraps ErrNoColumn
 // when no level names it.
 func (bd *binder) lookup(e *syntax.ColumnRef, sc *scope) (up, item int, names []string, err error) {
 	for l := sc; l != nil; l, up = l.outer, up+1 {
@@ -985,7 +1000,7 @@ func (bd *binder) lookup(e *syntax.ColumnRef, sc *scope) (up, item int, names []
 				continue
 			}
 			if found >= 0 {
-				return 0, 0, nil, notRunForm("the column reference %s, which names a column of two FROM items", refText(e))
+				return 0, 0, nil, NotRunForm("the column reference %s, which names a column of two FROM items", refText(e))
 			}
 			found, names = k, rest
 		}
@@ -993,7 +1008,7 @@ func (bd *binder) lookup(e *syntax.ColumnRef, sc *scope) (up, item int, names []
 			return up, found, names, nil
 		}
 	}
-	return 0, 0, nil, fmt.Errorf("%w %s", errNoColumn, refText(e))
+	return 0, 0, nil, fmt.Errorf("%w %s", ErrNoColumn, refText(e))
 }
 
 // match returns the names of the path that the column reference e reads
@@ -1012,7 +1027,7 @@ func match(it scopeItem, e *syntax.ColumnRef) (names []string, ok bool, err erro
 	isMember := isColumn || isLink
 	switch {
 	case isMember && len(names) > 1 && names[0] == it.name:
-		return nil, false, notRunForm("the name %s, which names the table and a column", names[0])
+		return nil, false, NotRunForm("the name %s, which names the table and a column", names[0])
 	case isMember:
 	case len(names) > 1 && names[0] == it.name:
 		names = names[1:]
@@ -1024,7 +1039,7 @@ func match(it scopeItem, e *syntax.ColumnRef) (names []string, ok bool, err erro
 	_, isColumn = it.def.ColumnIndexByName(names[0])
 	_, isLink = it.def.LinkByName(names[0])
 	if !isColumn && !isLink {
-		return nil, false, fmt.Errorf("%w: the table %s has no column %s", errNoColumn, it.name, names[0])
+		return nil, false, fmt.Errorf("%w: the table %s has no column %s", ErrNoColumn, it.name, names[0])
 	}
 	return names, true, nil
 }
@@ -1249,19 +1264,19 @@ func (bd *binder) foldType(e *syntax.Fold, n int, sc *scope) (types.Type, error)
 	return bd.typeOf(&syntax.Fold{First: e.First, Steps: e.Steps[:n], Depth: e.Depth}, sc)
 }
 
-// paramOf returns the value of the parameter p in params, and false when
+// ParamOf returns the value of the parameter p in params, and false when
 // the request leaves it out.
-func paramOf(params []Value, p *syntax.Param) (Value, bool) {
-	n, ok := paramIndex(p.Name, len(params))
+func ParamOf(params []Value, p *syntax.Param) (Value, bool) {
+	n, ok := ParamIndex(p.Name, len(params))
 	if !ok || params[n].IsOmitted() {
 		return Value{}, false
 	}
 	return params[n], true
 }
 
-// paramIndex returns the position in the values of the parameters, of
+// ParamIndex returns the position in the values of the parameters, of
 // which there are n, of the parameter of the name $p1, $p2, and so on.
-func paramIndex(name string, n int) (int, bool) {
+func ParamIndex(name string, n int) (int, bool) {
 	i, err := strconv.Atoi(strings.TrimPrefix(name, "p"))
 	if err != nil || !strings.HasPrefix(name, "p") || i < 1 || i > n {
 		return 0, false

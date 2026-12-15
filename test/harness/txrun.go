@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -116,18 +118,6 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 	return err
 }
 
-// lifeEnds is what the lives of a run on a server did that its checks need:
-// the lives that a kill ended, and the jumps of the clock back that the
-// lives made.
-type lifeEnds struct {
-	killed []int
-	back   []clockJump
-	// starts holds the time at which each life stopped the clock of the
-	// operating system, as the server reads it, before the server opened
-	// its storage, or the zero time for a life that did not.
-	starts []time.Time
-}
-
 // checkServerRun reads the committed entries of the run in the directory
 // dir, whose data directory is dataDir, and checks the record of the run in
 // res. clean says that the last life of the run ended with the stop that
@@ -135,81 +125,81 @@ type lifeEnds struct {
 // committed entry. Then checkServerRun also checks the state of that
 // checkpoint, and with serial, it runs the serial run. ends is what the
 // lives did.
-func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends lifeEnds) error {
+func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean, serial bool, ends check.LifeEnds) error {
 	mr, err := readMultiCommits(ctx, filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
-	if v, ok := engineFailure(err); ok {
+	if v, ok := check.EngineFailure(err); ok {
 		res.Violations = append(res.Violations, v)
 		return nil
 	}
 	if err != nil {
 		if strings.Contains(err.Error(), "CommitLog segment") {
-			res.Violations = append(res.Violations, shardViolation("SH-4", "CommitLog verification failed: %v", err))
+			res.Violations = append(res.Violations, check.ShardViolation("SH-4", "CommitLog verification failed: %v", err))
 			return nil
 		}
 		return err
 	}
-	globalCommits, shardOf, _, _, err := buildEpochCommits(mr.frames)
+	globalCommits, shardOf, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		return err
 	}
 	res.Commits = globalCommits
-	commitsByShard := make(map[string][]Commit, len(mr.byShard))
-	replayLayers := make(map[string]Model, len(mr.byShard))
+	commitsByShard := make(map[string][]history.Commit, len(mr.byShard))
+	replayLayers := make(map[string]history.Model, len(mr.byShard))
 	for sid, sb := range mr.byShard {
 		commitsByShard[sid] = sb.commits
 		replayLayers[sid] = sb.layers
 	}
-	ops, err := Ops(res.History)
+	ops, err := history.Ops(res.History)
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	tc, err := checkRunTransactions(ops, res.Commits, shardOf, res.Consumes)
+	tc, err := check.CheckRunTransactions(ops, res.Commits, shardOf, res.Consumes)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
-	res.Violations = append(res.Violations, tc.violations...)
-	res.Violations = append(res.Violations, CheckAnalytics(ops)...)
-	res.Violations = append(res.Violations, CheckCatalogSync(mr.frames, ops)...)
-	res.Violations = append(res.Violations, CheckOnlineChanges(mr.frames, ops)...)
+	res.Violations = append(res.Violations, tc.Violations()...)
+	res.Violations = append(res.Violations, check.CheckAnalytics(ops)...)
+	res.Violations = append(res.Violations, check.CheckCatalogSync(mr.frames, ops)...)
+	res.Violations = append(res.Violations, check.CheckOnlineChanges(mr.frames, ops)...)
 
 	globalRB := mr.byShard[shardmap.GlobalID]
-	replay := Replay{Path: PathEmpty, State: globalRB.state}
+	replay := check.Replay{Path: check.PathEmpty, State: globalRB.state}
 	if globalRB.refused != nil {
 		replay.Error = globalRB.refused.Error()
 	}
-	res.Replays = []Replay{replay}
+	res.Replays = []check.Replay{replay}
 	if clean {
 		liveStates, liveLayers, colVs, err := openStopAllChecked(dataDir, mr.byShard, true)
 		res.Violations = append(res.Violations, colVs...)
-		if v, ok := engineFailure(err); ok {
+		if v, ok := check.EngineFailure(err); ok {
 			res.Violations = append(res.Violations, v)
 			return nil
 		}
 		if err != nil {
-			res.Violations = append(res.Violations, Violation{Check: CheckNameReplay, Invariant: "TX-1", Message: fmt.Sprintf("the state that the server kept at its stop does not open, or does not apply the committed entries after it: %v", err)})
+			res.Violations = append(res.Violations, history.Violation{Check: history.CheckNameReplay, Invariant: "TX-1", Message: fmt.Sprintf("the state that the server kept at its stop does not open, or does not apply the committed entries after it: %v", err)})
 		} else {
 			for _, sid := range node.AllShardIDs() {
 				sb := mr.byShard[sid]
-				shardReplay := Replay{Path: PathEmpty, State: sb.state}
+				shardReplay := check.Replay{Path: check.PathEmpty, State: sb.state}
 				if sb.refused != nil {
 					shardReplay.Error = sb.refused.Error()
 				}
-				res.Violations = append(res.Violations, CheckReplay(liveStates[sid], []Replay{shardReplay})...)
-				res.Violations = append(res.Violations, CheckModel(sb.commits, liveStates[sid], liveLayers[sid])...)
-				res.Violations = append(res.Violations, CheckRemovedKeys(sb.commits, liveStates[sid], liveLayers[sid])...)
+				res.Violations = append(res.Violations, check.CheckReplay(liveStates[sid], []check.Replay{shardReplay})...)
+				res.Violations = append(res.Violations, history.CheckModel(sb.commits, liveStates[sid].LSN, liveLayers[sid])...)
+				res.Violations = append(res.Violations, check.CheckRemovedKeys(sb.commits, liveStates[sid], liveLayers[sid])...)
 			}
-			res.Violations = append(res.Violations, CheckShardPlacement(liveLayers, commitsByShard)...)
-			refVs, matched, err := CheckRefKV(dataDir, liveLayers[shardmap.GlobalID], liveStates[shardmap.GlobalID].LSN)
+			res.Violations = append(res.Violations, check.CheckShardPlacement(liveLayers, commitsByShard)...)
+			refVs, matched, err := check.CheckRefKV(filepath.Join(dataDir, node.RefKVDir), liveLayers[shardmap.GlobalID], liveStates[shardmap.GlobalID].LSN)
 			if err != nil {
 				return err
 			}
 			res.Violations = append(res.Violations, refVs...)
-			res.Scenes.Add(Scenes{SceneRefKVMatched: uint64(boolInt(matched))})
-			merged, mergeVs := mergeShardLayers(liveLayers)
+			res.Scenes.Add(check.Scenes{check.SceneRefKVMatched: uint64(check.BoolInt(matched))})
+			merged, mergeVs := check.MergeShardLayers(liveLayers)
 			res.Layers = merged
 			res.Violations = append(res.Violations, mergeVs...)
 			res.Live = liveStates[shardmap.GlobalID]
-			res.Violations = append(res.Violations, CheckState(res.Layers)...)
+			res.Violations = append(res.Violations, check.CheckState(res.Layers)...)
 			if serial {
 				sv, err := checkSerial(ctx, filepath.Join(dir, "serial"), tc, res.Layers)
 				if err != nil {
@@ -219,20 +209,20 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 			}
 		}
 	} else {
-		res.Violations = append(res.Violations, CheckShardPlacement(replayLayers, commitsByShard)...)
+		res.Violations = append(res.Violations, check.CheckShardPlacement(replayLayers, commitsByShard)...)
 	}
 	for _, sid := range node.AllShardIDs() {
-		res.Violations = append(res.Violations, CheckLeaderTime(mr.byShard[sid].commits)...)
+		res.Violations = append(res.Violations, check.CheckLeaderTime(mr.byShard[sid].commits)...)
 	}
-	res.Scenes.Add(CountScenes(res.History, res.Commits))
-	res.Scenes.Add(countTxScenes(ops, len(res.History)))
-	res.Scenes.Add(countRuleScenes(ops, len(res.History)))
-	res.Scenes.Add(tc.scenes)
-	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, ends.killed)
-	res.Scenes.Add(countAlterScenes(ops, tc, ends.killed))
-	res.Scenes.Add(countLifeScheduledScenes(tc, ends))
-	res.Scenes.Add(countLifeConsumerScenes(tc, ends))
-	res.Scenes.Add(countLifeScheduleScenes(tc, ends))
+	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
+	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))
+	res.Scenes.Add(check.CountRuleScenes(ops, len(res.History)))
+	res.Scenes.Add(tc.Scenes())
+	res.Scenes[check.SceneKillAfterPurge] += check.CountKillsAfterPurge(tc, ends.Killed)
+	res.Scenes.Add(check.CountAlterScenes(ops, tc, ends.Killed))
+	res.Scenes.Add(check.CountLifeScheduledScenes(tc, ends))
+	res.Scenes.Add(check.CountLifeConsumerScenes(tc, ends))
+	res.Scenes.Add(check.CountLifeScheduleScenes(tc, ends))
 	return nil
 }
 
@@ -242,7 +232,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 // once: an open right after the close of the same shard can find the lock of
 // its key-value store still held, because a process that the harness forks
 // at that moment shares the locked file until it starts its program.
-func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]State, map[string]Model, error) {
+func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]check.State, map[string]history.Model, error) {
 	states, layers, _, err := openStopAllChecked(dataDir, byShard, false)
 	return states, layers, err
 }
@@ -251,21 +241,21 @@ func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]
 // With columnar, it also checks the columnar projection of each shard
 // (checkColumnarShard), with the files of its Columnar Store before the
 // open, and returns the violations.
-func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, columnar bool) (map[string]State, map[string]Model, []Violation, error) {
-	states := make(map[string]State, len(node.AllShardIDs()))
-	layers := make(map[string]Model, len(node.AllShardIDs()))
-	var vs []Violation
+func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, columnar bool) (map[string]check.State, map[string]history.Model, []history.Violation, error) {
+	states := make(map[string]check.State, len(node.AllShardIDs()))
+	layers := make(map[string]history.Model, len(node.AllShardIDs()))
+	var vs []history.Violation
 	for _, sid := range node.AllShardIDs() {
-		var files columnarFiles
+		var files check.ColumnarFiles
 		if columnar {
-			var fvs []Violation
+			var fvs []history.Violation
 			var err error
-			if files, fvs, err = readColumnarFiles(sid, node.ShardDir(dataDir, sid)); err != nil {
+			if files, fvs, err = check.ReadColumnarFiles(sid, node.ShardDir(dataDir, sid)); err != nil {
 				return nil, nil, nil, err
 			}
 			vs = append(vs, fvs...)
 		}
-		m, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, sid), nil)
+		m, err := check.OpenMachine(vfs.OS{}, node.ShardDir(dataDir, sid), nil)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
@@ -283,12 +273,12 @@ func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, colum
 		}
 		var colErr error
 		if columnar {
-			var cvs []Violation
-			cvs, colErr = checkColumnarShard(sid, m.Machine, files)
+			var cvs []history.Violation
+			cvs, colErr = check.CheckColumnarShard(sid, m.Machine, files)
 			vs = append(vs, cvs...)
 		}
-		st, serr := stateOf(m.Machine)
-		ly, lerr := m.layers()
+		st, serr := check.StateOf(m.Machine)
+		ly, lerr := m.Model()
 		cerr := m.Close()
 		if err := errors.Join(colErr, serr, lerr, cerr); err != nil {
 			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
@@ -312,15 +302,15 @@ func serverArgs(dataDir string) []string {
 // the output of the server in dir. The server has the small thresholds of
 // the test-only build, and keeps the segments that its WAL removes in the
 // directory removedWALDir of dir.
-func runServerLife(ctx context.Context, dir string, i int, dataDir string, load func(addr string) error) (Stop, error) {
+func runServerLife(ctx context.Context, dir string, i int, dataDir string, load func(addr string) error) (check.Stop, error) {
 	keep := filepath.Join(dir, removedWALDir)
 	if err := os.MkdirAll(keep, 0o755); err != nil {
-		return Stop{}, fmt.Errorf("life %d: make the directory of the removed WAL segments: %w", i, err)
+		return check.Stop{}, fmt.Errorf("life %d: make the directory of the removed WAL segments: %w", i, err)
 	}
 	spec := serverSpec{Args: serverArgs(dataDir), KeepWAL: keep, SmallThresholds: true}
 	p, err := startServer(ctx, dir, fmt.Sprintf("life-%d.spec.json", i), spec, nil)
 	if err != nil {
-		return Stop{}, fmt.Errorf("life %d: %w", i, err)
+		return check.Stop{}, fmt.Errorf("life %d: %w", i, err)
 	}
 	// A server that stopped before it served has no address, and the stop
 	// check reports it.
@@ -330,7 +320,7 @@ func runServerLife(ctx context.Context, dir string, i int, dataDir string, load 
 	}
 	stop, _, err := endServer(p, dir, i, syscall.SIGTERM)
 	if err = errors.Join(loadErr, err); err != nil {
-		return Stop{}, fmt.Errorf("life %d: %w", i, err)
+		return check.Stop{}, fmt.Errorf("life %d: %w", i, err)
 	}
 	return stop, nil
 }
@@ -339,35 +329,35 @@ func runServerLife(ctx context.Context, dir string, i int, dataDir string, load 
 // for its exit, keeps its output in dir, and returns how it ended. It also
 // reports whether p still ran when sig went out (ran): a process that exited
 // before sig stopped by itself, and sig did not begin its stop.
-func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ Stop, ran bool, _ error) {
+func endServer(p *serverProcess, dir string, i int, sig syscall.Signal) (_ check.Stop, ran bool, _ error) {
 	var signalErr error
 	if sig != 0 {
 		ran, signalErr = p.signalRunning(sig)
 	}
 	code, killed, err := p.wait()
 	if err = errors.Join(signalErr, err); err != nil {
-		return Stop{}, false, err
+		return check.Stop{}, false, err
 	}
 	stdout := p.out.text()
 	for name, out := range map[string]string{"stdout": stdout, "stderr": p.stderr.String()} {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), []byte(out), 0o644); err != nil {
-			return Stop{}, false, fmt.Errorf("keep the %s of the server process: %w", name, err)
+			return check.Stop{}, false, fmt.Errorf("keep the %s of the server process: %w", name, err)
 		}
 	}
 	if raceReported(p.stderr.Bytes()) {
-		return Stop{}, false, fmt.Errorf("the server process of life %d reported a data race; its stderr is kept in %s", i, filepath.Join(dir, fmt.Sprintf("life-%d.stderr", i)))
+		return check.Stop{}, false, fmt.Errorf("the server process of life %d reported a data race; its stderr is kept in %s", i, filepath.Join(dir, fmt.Sprintf("life-%d.stderr", i)))
 	}
 	if code == childFailed {
-		return Stop{}, false, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(p.stderr.String()))
+		return check.Stop{}, false, fmt.Errorf("the server process could not run the server: %s", strings.TrimSpace(p.stderr.String()))
 	}
-	lines, err := ParseLogLines([]byte(stdout))
+	lines, err := check.ParseLogLines([]byte(stdout))
 	if err != nil {
-		return Stop{}, false, fmt.Errorf("the stdout of the server process is not log lines: %w", err)
+		return check.Stop{}, false, fmt.Errorf("the stdout of the server process is not log lines: %w", err)
 	}
 	if killed {
-		return Stop{Killed: true, Lines: lines}, ran, nil
+		return check.Stop{Killed: true, Lines: lines}, ran, nil
 	}
-	stop := Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
+	stop := check.Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
 	if code != 0 {
 		stop.Cause = fmt.Sprintf("the server process of life %d exited with the code %d after %v; its stderr: %s", i, code, sig, strings.TrimSpace(p.stderr.String()))
 	}
@@ -401,9 +391,9 @@ func copySegments(from, into string) error {
 }
 
 type shardReadBack struct {
-	commits []Commit
-	state   State
-	layers  Model
+	commits []history.Commit
+	state   check.State
+	layers  history.Model
 	refused error
 }
 
@@ -449,7 +439,7 @@ func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *mul
 	}
 	byShard := make(map[string]*shardReadBack, len(node.AllShardIDs()))
 	for _, sid := range node.AllShardIDs() {
-		m, merr := newMachine()
+		m, merr := check.NewMachine()
 		if merr != nil {
 			return nil, merr
 		}
@@ -465,13 +455,13 @@ func readMultiCommits(ctx context.Context, walDir, removed, into string) (_ *mul
 				break
 			}
 		}
-		var st State
-		var ly Model
+		var st check.State
+		var ly history.Model
 		if scErr == nil {
-			st, scErr = stateOf(m.Machine)
+			st, scErr = check.StateOf(m.Machine)
 		}
 		if scErr == nil {
-			ly, scErr = m.layers()
+			ly, scErr = m.Model()
 		}
 		if cerr := m.Close(); cerr != nil {
 			scErr = errors.Join(scErr, cerr)

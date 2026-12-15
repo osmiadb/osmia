@@ -7,8 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/format/shardmap"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // The load of the Consumers of a run on a server. The setup creates the
@@ -75,193 +78,32 @@ import (
 // Streams of the Consumers, the DLQ of each Consumer and of each Queue with
 // dead_letters(), and the scheduled events of each Queue.
 
-// consumerStreams are the Streams of the Consumers: the Stream of c_work,
-// the Stream of c_fan and c_idle, and the Stream that the workers of the
-// Consumers emit to when they settle an event. Their limits are out of the
-// reach of the load. The Stream of c_work has the columns of baseShape
-// alone: the load of the compaction of the Stream Store fills its segments
-// with events of a size (newCrashTxLoad).
-var consumerStreams = []streamSpec{
-	{name: "ev_cw", shape: baseShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-	{name: "ev_cl", shape: typedShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-	{name: "ev_out", shape: typedShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-}
-
-// The Queues of the load. Two workers of the Consumers share ev_q, which
-// has TENANT KEY of h_tenant, one takes ev_gq, which has none, and one
-// takes the events of one tenant of h_org of ev_qo, with
-// SubscribeInit.tenant. The workers DEFER the events of cwDeferType until
-// max_defer moves them to the DLQ. ev_qcap and ev_scap are the Queue and the
-// Stream of the probes of the limits (consumerprobe), which only the worker
-// of the probes writes.
-const (
-	queueName    = "ev_q"
-	gqueueName   = "ev_gq"
-	orgQueueName = "ev_qo"
-	capQueue     = "ev_qcap"
-	capStream    = "ev_scap"
-)
-
-// queueSettings are the settings of the deliveries of the Queues of the
-// workers, after their limit of the events in process.
-const queueSettings = "ack_wait = '1 second', max_deliver = 3, max_defer = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'"
-
-// queueDef returns the definition of a Queue of the load with
-// queueSettings, the limit of the events in process of a Queue with TENANT
-// KEY perTenant or of one without global, and the max_size size.
-func queueDef(perTenant, global, size uint64) catalog.Queue {
-	return catalog.Queue{
-		HasMaxSize: size > 0, MaxSizeBytes: size, MaxInflightPerTenant: perTenant, MaxInflight: global,
-		AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: 2,
-		RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
-	}
-}
-
-// loadQueues are the Queues of the load, and the Stream of the probes.
-var loadQueues = []streamSpec{
-	{name: queueName, shape: typedShape, queue: true, settings: "max_size = '16 MiB', max_inflight_per_tenant = 3, " + queueSettings, maxSize: 16 << 20, qdef: queueDef(3, 0, 16<<20)},
-	{name: gqueueName, shape: globalShape, queue: true, settings: "max_size = '16 MiB', max_inflight = 4, " + queueSettings, maxSize: 16 << 20, qdef: queueDef(0, 4, 16<<20)},
-	{name: orgQueueName, shape: orgShape, queue: true, settings: "max_inflight_per_tenant = 2, " + queueSettings, qdef: queueDef(2, 0, 0)},
-	{
-		name: capQueue, shape: typedShape, queue: true, settings: "max_size = '1536 KiB', max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 2, " + strings.Replace(queueSettings, "ack_wait = '1 second'", "ack_wait = '30 seconds'", 1),
-		maxSize: 1536 << 10, maxSizePerTenant: 1 << 20,
-		qdef: func() catalog.Queue {
-			q := queueDef(2, 0, 1536<<10)
-			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWaitMicros = true, 1<<20, (30 * time.Second).Microseconds()
-			return q
-		}(),
-	},
-	{name: capStream, shape: typedShape, settings: "max_size = '1536 KiB', max_size_per_tenant = '1 MiB'", maxSize: 1536 << 10, maxSizePerTenant: 1 << 20},
-}
-
-// isQueueName reports whether name is the name of a Queue of the load.
-func isQueueName(name string) bool {
-	return slices.ContainsFunc(loadQueues, func(s streamSpec) bool { return s.name == name && s.queue })
-}
-
 // The Streams of the Consumers by their roles.
 const (
-	cwWorkStream  = "ev_cw"
-	cwFanStream   = "ev_cl"
-	cwOutStream   = "ev_out"
-	cwWorkName    = "c_work"
-	cwFanName     = "c_fan"
-	cwIdleName    = "c_idle"
-	cwTable       = "cw_done"
-	cwTenantTable = "cw_tdone"
+	cwOutStream = "ev_out"
 	// cwPadTable is the table of the writes of the REDRIVE near the limit of
 	// the writes of a transaction, which no batch commits.
 	cwPadTable = "cw_pad"
 )
 
-// consumerSpec is a Consumer of the load: its name, its Stream, the START AT
-// and the settings of its CREATE CONSUMER, and the definition that they
-// give, with no object IDs.
-type consumerSpec struct {
-	name, stream, start, settings string
-	def                           catalog.Consumer
-}
-
-// create returns the CREATE CONSUMER of c.
-func (c consumerSpec) create() string {
-	sql := "CREATE CONSUMER " + c.name + " ON " + c.stream + c.start
-	if c.settings != "" {
-		sql += " WITH (" + c.settings + ")"
-	}
-	return sql
-}
-
-// consumerSpecs are the Consumers of the load. c_work takes every event of
-// its Stream, two at a time for each tenant, and its DLQ keeps an event for
-// a second. A server makes it deliver after its first pass over the times
-// of its Consumers, up to a second after its start. c_fan takes the events
-// of its Stream that become visible after its creation, at once. c_idle
-// takes them too, and no worker attaches to it, so its events wait for
-// their deliveries for the whole run.
-var consumerSpecs = []consumerSpec{
-	{
-		name: cwWorkName, stream: cwWorkStream, start: " START AT EARLIEST",
-		settings: "max_inflight_per_tenant = 2, ack_wait = '1 second', max_deliver = 3, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB'",
-		def: catalog.Consumer{
-			StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-			HasDeadLetterMaxAge: true, DeadLetterMaxAge: time.Second.Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
-		},
-	},
-	{
-		name: cwFanName, stream: cwFanStream,
-		settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
-		def: catalog.Consumer{
-			StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-			HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
-		},
-	},
-	{
-		name: cwIdleName, stream: cwFanStream,
-		def: catalog.Consumer{
-			StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: time.Second.Microseconds(), RetryDelayMaxMicros: (5 * time.Minute).Microseconds(),
-		},
-	},
-}
-
-// consumerSpecOf returns the Consumer of the load with the name name.
-func consumerSpecOf(name string) (consumerSpec, bool) {
-	i := slices.IndexFunc(consumerSpecs, func(s consumerSpec) bool { return s.name == name })
-	if i < 0 {
-		return consumerSpec{}, false
-	}
-	return consumerSpecs[i], true
-}
-
-// consumerAlter is an ALTER CONSUMER of the load: its statement, and the
-// change that it makes to the definition of the Consumer.
-type consumerAlter struct {
-	consumer, sql string
-	apply         func(*catalog.Consumer)
-}
-
-// consumerAlters are the ALTER CONSUMER statements of the load. A load has
-// one of them.
-var consumerAlters = []consumerAlter{
-	{consumer: cwFanName, sql: "ALTER CONSUMER " + cwFanName + " SET (max_inflight_per_tenant = 7, ack_wait = '2 seconds')", apply: func(c *catalog.Consumer) {
-		c.MaxInflightPerTenant, c.AckWaitMicros = 7, (2 * time.Second).Microseconds()
-	}},
-	{consumer: cwWorkName, sql: "ALTER CONSUMER " + cwWorkName + " SET (max_deliver = 4, max_inflight_per_tenant = 3)", apply: func(c *catalog.Consumer) {
-		c.MaxDeliver, c.MaxInflightPerTenant = 4, 3
-	}},
-}
-
-// consumerAlterOf returns the ALTER CONSUMER of the load whose statement
-// begins with prefix.
-func consumerAlterOf(prefix string) (consumerAlter, bool) {
-	i := slices.IndexFunc(consumerAlters, func(a consumerAlter) bool { return strings.HasPrefix(a.sql, prefix+" ") })
-	if i < 0 {
-		return consumerAlter{}, false
-	}
-	return consumerAlters[i], true
-}
-
 // consumerCreateSteps returns the statements of the setup that create the
 // Streams and the Consumers of the load, and the tables of the effects.
-func consumerCreateSteps() []Step {
-	var out []Step
-	for _, s := range consumerStreams {
-		out = append(out, Step{SQL: s.create()})
+func consumerCreateSteps() []history.Step {
+	var out []history.Step
+	for _, s := range check.ConsumerStreams {
+		out = append(out, history.Step{SQL: s.Create()})
 	}
-	for _, c := range consumerSpecs {
-		out = append(out, Step{SQL: c.create()})
+	for _, c := range check.ConsumerSpecs {
+		out = append(out, history.Step{SQL: c.Create()})
 	}
-	for _, q := range loadQueues {
-		out = append(out, Step{SQL: q.create()})
+	for _, q := range check.LoadQueues {
+		out = append(out, history.Step{SQL: q.Create()})
 	}
 	return append(out,
-		Step{SQL: "CREATE TABLE " + cwTable + " (k STRING, PRIMARY KEY (k))"},
-		Step{SQL: createTenantType},
-		Step{SQL: "CREATE TABLE " + cwTenantTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
-		Step{SQL: "CREATE TABLE " + cwPadTable + " (g h_tenant, id INT64, v BYTES, PRIMARY KEY (id)) TENANT KEY (g)"},
+		history.Step{SQL: "CREATE TABLE " + check.CwTable + " (k STRING, PRIMARY KEY (k))"},
+		history.Step{SQL: createTenantType},
+		history.Step{SQL: "CREATE TABLE " + check.CwTenantTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
+		history.Step{SQL: "CREATE TABLE " + cwPadTable + " (g h_tenant, id INT64, v BYTES, PRIMARY KEY (id)) TENANT KEY (g)"},
 	)
 }
 
@@ -269,7 +111,6 @@ func consumerCreateSteps() []Step {
 // settles an event by its type: it TERMs cwTermType and cwBigType, NAKs
 // cwNakType until the event moves to the DLQ, and processes the others.
 const (
-	cwJobType  = "cw.job"
 	cwPaidType = "cw.paid.card"
 	cwNakType  = "cw.nak"
 	cwTermType = "cw.term"
@@ -278,7 +119,7 @@ const (
 
 // consumerTypes are the types of the events that the requests of the
 // workers of the load emit to the Streams of the Consumers.
-var consumerTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTermType}
+var consumerTypes = []string{check.CwJobType, check.CwJobType, cwPaidType, cwNakType, cwTermType}
 
 // The shape of the requests on the Streams of the Consumers. A worker sends
 // one before each of its requests in about one in consumerOpOneIn, and one
@@ -293,7 +134,6 @@ var consumerTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTerm
 const (
 	consumerOpOneIn       = 32
 	consumerTruncateOneIn = 25
-	floodEvents           = 16
 	keyedEvents           = 3
 	bigEvents             = 2
 	bigPayload            = 530 << 10
@@ -315,41 +155,41 @@ func (p *planner) consumerOp(rng *rand.Rand) txOp {
 	}
 	tn := p.tenants[rng.IntN(len(p.tenants))]
 	if rng.IntN(consumerTruncateOneIn) == 0 {
-		s := cwWorkStream
+		s := check.CwWorkStream
 		if rng.IntN(2) == 0 {
-			s = cwFanStream
+			s = check.CwFanStream
 		}
-		return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "TRUNCATE STREAM " + s}})}
+		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "TRUNCATE STREAM " + s}})}
 	}
 	events := make([]loadEvent, 1+rng.IntN(3))
 	m := p.markers + 1
 	for k := range events {
-		e := loadEvent{stream: cwWorkStream, typ: consumerTypes[rng.IntN(len(consumerTypes))]}
+		e := loadEvent{stream: check.CwWorkStream, typ: consumerTypes[rng.IntN(len(consumerTypes))]}
 		if rng.IntN(2) == 0 {
-			e.stream = cwFanStream
+			e.stream = check.CwFanStream
 		}
 		if rng.IntN(2) == 0 {
 			e.orderingKey = fmt.Sprintf("ok:%d", rng.IntN(3))
 		}
-		e.payload = append([]byte(eventTag(m, k)), slices.Repeat([]byte{byte('a' + k%26)}, rng.IntN(64))...)
+		e.payload = append([]byte(check.EventTag(m, k)), slices.Repeat([]byte{byte('a' + k%26)}, rng.IntN(64))...)
 		e.structured = rng.IntN(3) == 0
 		if rng.IntN(5) == 0 {
 			e.vis = visibility{kind: visAfter, after: time.Duration(5+rng.IntN(56)) * time.Millisecond}
 		}
-		if e.stream == cwFanStream && !e.structured {
-			e.cols = typedCols(rng, typedShape)
+		if e.stream == check.CwFanStream && !e.structured {
+			e.cols = typedCols(rng, check.TypedShape)
 		}
 		events[k] = e
 	}
 	steps, emits := p.emitSteps(tn, events)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 }
 
 // queueTypes are the types of the events that the requests of the workers
 // of the load emit to the Queues. A worker DEFERs an event of cwDeferType
 // at each of its deliveries, so that the DEFER at max_defer moves it to the
 // DLQ.
-var queueTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTermType, cwDeferType, cwDeferType}
+var queueTypes = []string{check.CwJobType, check.CwJobType, cwPaidType, cwNakType, cwTermType, cwDeferType, cwDeferType}
 
 // cwDeferType is the type of the events that the workers DEFER.
 const cwDeferType = "cw.defer"
@@ -362,15 +202,15 @@ const cwDeferType = "cw.defer"
 // ERROR SKIP, and a value of n of -1 breaks the CHECK constraint of the
 // Queue at times.
 func (p *planner) queueOp(rng *rand.Rand) txOp {
-	spec := loadQueues[rng.IntN(3)]
+	spec := check.LoadQueues[rng.IntN(3)]
 	tn := ""
-	switch spec.name {
-	case queueName:
+	switch spec.Name {
+	case check.QueueName:
 		tn = p.tenants[rng.IntN(len(p.tenants))]
-	case orgQueueName:
-		tn = spec.shape.tenantType + tenantRefSep + p.tenants[0]
+	case check.OrgQueueName:
+		tn = spec.Shape.TenantType + sqlmodel.TenantRefSep + p.tenants[0]
 		if rng.IntN(4) == 0 {
-			tn = spec.shape.tenantType + tenantRefSep + p.tenants[rng.IntN(len(p.tenants))]
+			tn = spec.Shape.TenantType + sqlmodel.TenantRefSep + p.tenants[rng.IntN(len(p.tenants))]
 		}
 	}
 	events := p.events(rng, tn, 1+rng.IntN(3), false)
@@ -379,10 +219,10 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 		e := &events[k]
 		// The serial run leaves out the events of the Queues, which a
 		// structured EmitMutation would send.
-		e.stream, e.typ, e.structured, e.skip = spec.name, queueTypes[rng.IntN(len(queueTypes))], false, skip
+		e.stream, e.typ, e.structured, e.skip = spec.Name, queueTypes[rng.IntN(len(queueTypes))], false, skip
 		switch {
 		case !e.join:
-			e.cols = typedCols(rng, spec.shape)
+			e.cols = typedCols(rng, spec.Shape)
 			e.orderingKey, e.nullKey = "", false
 			if rng.IntN(2) == 0 {
 				e.orderingKey = fmt.Sprintf("ok:%d", rng.IntN(3))
@@ -394,11 +234,11 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 			e.orderingKey, e.cols, e.vis = events[k-1].orderingKey, typedColsFor(rng, colNames(events[k-1].cols)), events[k-1].vis
 		}
 		if at := slices.IndexFunc(e.cols, func(c colValue) bool { return c.name == "n" }); skip && at >= 0 && rng.IntN(3) == 0 {
-			e.cols[at].v = Int64Value(-1)
+			e.cols[at].v = history.Int64Value(-1)
 		}
 	}
 	steps, emits := p.emitSteps(tn, events)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 }
 
 // dlqInsertOp returns a batch that puts one or two events in the DLQ of
@@ -408,15 +248,15 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 // their Stream (EV-3).
 func (p *planner) dlqInsertOp(rng *rand.Rand) txOp {
 	tn := p.tenants[rng.IntN(len(p.tenants))]
-	target := cwFanName
+	target := check.CwFanName
 	if rng.IntN(2) == 0 {
-		target = queueName
+		target = check.QueueName
 	}
 	step := p.dlqInsertStep(rng, target, 1+rng.IntN(2))
 	if rng.IntN(3) == 0 {
 		step = p.dlqSkipStep(rng, target)
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{step})}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{step})}
 }
 
 // dlqSkipStep returns an INSERT INTO dead_letters() with ON ROW ERROR SKIP
@@ -425,22 +265,22 @@ func (p *planner) dlqInsertOp(rng *rand.Rand) txOp {
 // or from unnest of a parameter. The _deliver_count of an event is 0 at
 // times, which fails its row with INVALID_VALUE. It returns the types of
 // the events at times.
-func (p *planner) dlqSkipStep(rng *rand.Rand, target string) Step {
+func (p *planner) dlqSkipStep(rng *rand.Rand, target string) history.Step {
 	m := p.markers + 1
 	n := 2 + rng.IntN(2)
-	count := func() Value { return Uint64Value(uint64(rng.IntN(3))) }
+	count := func() history.Value { return history.Uint64Value(uint64(rng.IntN(3))) }
 	head := "INSERT INTO dead_letters(" + target + ") (type, payload, _deliver_count)"
-	var st Step
+	var st history.Step
 	if rng.IntN(2) == 0 {
-		elems := make([]Value, n)
+		elems := make([]history.Value, n)
 		for k := range n {
-			elems[k] = StructValue(StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")), count())
+			elems[k] = history.StructValue(history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(m, k)+"dlq")), count())
 		}
-		st = Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []Value{ArrayValue(elems...)}}
+		st = history.Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []history.Value{history.ArrayValue(elems...)}}
 	} else {
 		var ts tuples
 		for k := range n {
-			ts.add(StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")), count())
+			ts.add(history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(m, k)+"dlq")), count())
 		}
 		st = ts.step(head)
 	}
@@ -454,7 +294,7 @@ func (p *planner) dlqSkipStep(rng *rand.Rand, target string) Step {
 // dlqInsertStep returns an INSERT INTO dead_letters() of n events of the
 // type cw.job into the DLQ of target, with the random numbers of rng, and
 // the tags of the next marker.
-func (p *planner) dlqInsertStep(rng *rand.Rand, target string, n int) Step {
+func (p *planner) dlqInsertStep(rng *rand.Rand, target string, n int) history.Step {
 	cols := []string{"type", "payload"}
 	sys := []string{"_ordering_key", "_dead_letter_reason", "_last_error", "_deliver_count", "_headers"}
 	var with []string
@@ -465,27 +305,27 @@ func (p *planner) dlqInsertStep(rng *rand.Rand, target string, n int) Step {
 	}
 	cols = append(cols, with...)
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	m := p.markers + 1
 	for k := range n {
-		tuples = append(tuples, "("+paramMarks(len(params), len(cols))+")")
-		params = append(params, StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), len(cols))+")")
+		params = append(params, history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(m, k)+"dlq")))
 		for _, c := range with {
 			switch c {
 			case "_ordering_key":
-				params = append(params, StringValue(fmt.Sprintf("ok:%d", rng.IntN(3))))
+				params = append(params, history.StringValue(fmt.Sprintf("ok:%d", rng.IntN(3))))
 			case "_dead_letter_reason":
-				params = append(params, StringValue([]string{"TERM", "MAX_DELIVER"}[rng.IntN(2)]))
+				params = append(params, history.StringValue([]string{"TERM", "MAX_DELIVER"}[rng.IntN(2)]))
 			case "_last_error":
-				params = append(params, StringValue("imported"))
+				params = append(params, history.StringValue("imported"))
 			case "_deliver_count":
-				params = append(params, Uint64Value(uint64(1+rng.IntN(5))))
+				params = append(params, history.Uint64Value(uint64(1+rng.IntN(5))))
 			case "_headers":
-				params = append(params, MapValue(MapEntry{Key: StringValue("source"), Value: StringValue("import")}))
+				params = append(params, history.MapValue(history.MapEntry{Key: history.StringValue("source"), Value: history.StringValue("import")}))
 			}
 		}
 	}
-	return Step{SQL: "INSERT INTO dead_letters(" + target + ") (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO dead_letters(" + target + ") (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // idleKeepOps returns the batches of the tenant tn that put an event in the
@@ -493,9 +333,9 @@ func (p *planner) dlqInsertStep(rng *rand.Rand, target string, n int) Step {
 // REDRIVE, which puts it out of the Stream, as no worker takes the events
 // of c_idle, and SEEK c_idle for the tenant, which keeps the event.
 func (p *planner) idleKeepOps(rng *rand.Rand, tn string) []txOp {
-	ins := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{p.dlqInsertStep(rng, cwIdleName, 1)})}
-	redrive := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + cwIdleName + ") WHERE type = '" + cwJobType + "'"}})}
-	seek := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "SEEK CONSUMER " + cwIdleName + " TO LATEST"}})}
+	ins := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{p.dlqInsertStep(rng, check.CwIdleName, 1)})}
+	redrive := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + check.CwIdleName + ") WHERE type = '" + check.CwJobType + "'"}})}
+	seek := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "SEEK CONSUMER " + check.CwIdleName + " TO LATEST"}})}
 	return []txOp{ins, redrive, seek}
 }
 
@@ -503,10 +343,10 @@ func (p *planner) idleKeepOps(rng *rand.Rand, tn string) []txOp {
 // tenant of tenants, on the shard of the first of them.
 func floodTenant(tenants []string) string {
 	sm := shardmap.Default()
-	shard := sm.ShardForTenant(tenantType, tenants[0])
+	shard := sm.ShardForTenant(sqlmodel.TenantType, tenants[0])
 	for i := 0; ; i++ {
 		tn := fmt.Sprintf("flood-%d", i)
-		if sm.ShardForTenant(tenantType, tn) == shard && !slices.Contains(tenants, tn) {
+		if sm.ShardForTenant(sqlmodel.TenantType, tn) == shard && !slices.Contains(tenants, tn) {
 			return tn
 		}
 	}
@@ -525,10 +365,10 @@ func (p *planner) eventsOf(tn, stream, typ string, n, size int, key string) txOp
 	m := p.markers + 1
 	events := make([]loadEvent, n)
 	for k := range events {
-		events[k] = loadEvent{stream: stream, typ: typ, orderingKey: key, payload: append([]byte(eventTag(m, k)), slices.Repeat([]byte{'f'}, size)...)}
+		events[k] = loadEvent{stream: stream, typ: typ, orderingKey: key, payload: append([]byte(check.EventTag(m, k)), slices.Repeat([]byte{'f'}, size)...)}
 	}
 	steps, emits := p.emitSteps(tn, events)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 }
 
 // deferredKeyOp returns the batch of the tenant tn that emits an event of
@@ -540,11 +380,11 @@ func (p *planner) deferredKeyOp(tn, queue string) txOp {
 	m := p.markers + 1
 	events := make([]loadEvent, 1+keyedEvents)
 	for k := range events {
-		events[k] = loadEvent{stream: queue, typ: cwJobType, orderingKey: "dk", payload: []byte(eventTag(m, k))}
+		events[k] = loadEvent{stream: queue, typ: check.CwJobType, orderingKey: "dk", payload: []byte(check.EventTag(m, k))}
 	}
 	events[0].typ = cwDeferType
 	steps, emits := p.emitSteps(tn, events)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 }
 
 // addConsumerOps adds to l the requests on the Consumers that each load has,
@@ -553,30 +393,30 @@ func (p *planner) deferredKeyOp(tn, queue string) txOp {
 func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	var keyed []txOp
 	for _, tn := range p.tenants {
-		keyed = append(keyed, p.eventsOf(tn, cwFanStream, cwPaidType, keyedEvents, 8, "ok:0"))
+		keyed = append(keyed, p.eventsOf(tn, check.CwFanStream, cwPaidType, keyedEvents, 8, "ok:0"))
 	}
-	keyed = append(keyed, p.deferredKeyOp(p.tenants[0], queueName), p.deferredKeyOp("", gqueueName))
+	keyed = append(keyed, p.deferredKeyOp(p.tenants[0], check.QueueName), p.deferredKeyOp("", check.GqueueName))
 	l.workers[0].ops = slices.Insert(l.workers[0].ops, 0, keyed...)
 
 	w := &l.workers[rng.IntN(len(l.workers))]
 	at := rng.IntN(len(w.ops)/2 + 1)
 	flood := []txOp{
-		p.eventsOf(floodTenant(p.tenants), cwFanStream, cwJobType, floodEvents, 8, ""),
-		p.eventsOf(p.tenants[0], cwFanStream, cwJobType, 4, 8, ""),
+		p.eventsOf(floodTenant(p.tenants), check.CwFanStream, check.CwJobType, check.FloodEvents, 8, ""),
+		p.eventsOf(p.tenants[0], check.CwFanStream, check.CwJobType, 4, 8, ""),
 	}
 	w.ops = slices.Insert(w.ops, at, flood...)
 
 	w = &l.workers[rng.IntN(len(l.workers))]
-	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.eventsOf(p.tenants[rng.IntN(len(p.tenants))], cwFanStream, cwBigType, bigEvents, bigPayload, ""))
+	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.eventsOf(p.tenants[rng.IntN(len(p.tenants))], check.CwFanStream, cwBigType, bigEvents, bigPayload, ""))
 
-	alter := consumerAlters[rng.IntN(len(consumerAlters))]
+	alter := check.ConsumerAlters[rng.IntN(len(check.ConsumerAlters))]
 	w = &l.workers[rng.IntN(len(l.workers))]
-	w.ops = slices.Insert(w.ops, len(w.ops)/2, p.ddlOp([]Step{{SQL: alter.sql}}))
+	w.ops = slices.Insert(w.ops, len(w.ops)/2, p.ddlOp([]history.Step{{SQL: alter.SQL}}))
 
 	burst := &l.workers[rng.IntN(len(l.workers))]
 	burstAt := rng.IntN(len(burst.ops)/2 + 1)
 	burstTenant := p.tenants[rng.IntN(len(p.tenants))]
-	burst.ops = slices.Insert(burst.ops, burstAt, p.eventsOf(burstTenant, cwFanStream, cwTermType, termBurst, 8, ""))
+	burst.ops = slices.Insert(burst.ops, burstAt, p.eventsOf(burstTenant, check.CwFanStream, cwTermType, termBurst, 8, ""))
 	var dlqOps []txOp
 	for range seekOps {
 		dlqOps = append(dlqOps, p.seekOp(rng))
@@ -628,14 +468,14 @@ func (p *planner) seekOp(rng *rand.Rand) txOp {
 // seekOpTo returns a batch of the tenant tn that deletes the effects of
 // c_fan of the tenant, and SEEKs c_fan TO target.
 func (p *planner) seekOpTo(tn, target string) txOp {
-	table := cwTable
+	table := check.CwTable
 	if tn != "" {
-		table = cwTenantTable
+		table = check.CwTenantTable
 	}
-	from, to := effectKeySpan(cwFanName)
-	reset := Step{SQL: "DELETE FROM " + table + " WHERE k >= $p1 AND k < $p2", Params: []Value{StringValue(from), StringValue(to)}}
-	seek := Step{SQL: "SEEK CONSUMER " + cwFanName + " TO " + target}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{reset, seek})}
+	from, to := effectKeySpan(check.CwFanName)
+	reset := history.Step{SQL: "DELETE FROM " + table + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.StringValue(from), history.StringValue(to)}}
+	seek := history.Step{SQL: "SEEK CONSUMER " + check.CwFanName + " TO " + target}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{reset, seek})}
 }
 
 // redriveOp returns a batch that REDRIVEs c_fan, or c_work in about one in
@@ -643,16 +483,16 @@ func (p *planner) seekOpTo(tn, target string) txOp {
 // reason of the events in some, and with a LIMIT in some.
 func (p *planner) redriveOp(rng *rand.Rand) txOp {
 	tn := p.dlqTenant(rng)
-	consumer := cwFanName
+	consumer := check.CwFanName
 	switch rng.IntN(6) {
 	case 0:
-		consumer = cwWorkName
+		consumer = check.CwWorkName
 	case 1, 2:
-		consumer = queueName
+		consumer = check.QueueName
 	case 3:
-		consumer, tn = gqueueName, ""
+		consumer, tn = check.GqueueName, ""
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + consumer + ")" + dlqSelection(rng)}})}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + consumer + ")" + dlqSelection(rng)}})}
 }
 
 // dlqDeleteOp returns a batch of the tenant tn that deletes events from the
@@ -660,11 +500,11 @@ func (p *planner) redriveOp(rng *rand.Rand) txOp {
 // some, and a LIMIT of 1 to 3 in about one in two, with the random numbers of
 // rng.
 func (p *planner) dlqDeleteOp(rng *rand.Rand, tn string) txOp {
-	sql := "DELETE FROM dead_letters(" + cwFanName + ")"
+	sql := "DELETE FROM dead_letters(" + check.CwFanName + ")"
 	if rng.IntN(2) == 0 {
 		sql += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: sql}})}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: sql}})}
 }
 
 // dlqSelection returns the WHERE and the LIMIT of a REDRIVE of the load,
@@ -675,7 +515,7 @@ func dlqSelection(rng *rand.Rand) string {
 	var out string
 	switch rng.IntN(4) {
 	case 0:
-		out = " WHERE type = '" + []string{cwTermType, cwNakType, cwJobType}[rng.IntN(3)] + "'"
+		out = " WHERE type = '" + []string{cwTermType, cwNakType, check.CwJobType}[rng.IntN(3)] + "'"
 	case 1:
 		out = " WHERE _dead_letter_reason = '" + []string{"TERM", "MAX_DELIVER", "MAX_DEFER"}[rng.IntN(3)] + "'"
 	}
@@ -690,25 +530,25 @@ func dlqSelection(rng *rand.Rand) string {
 // Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT,
 // and the state of each Consumer and each Queue (pauseStatsReads).
 func consumerFinalReads(tenants []string) []txOp {
-	ops := []txOp{{method: MethodQuery, steps: []Step{selectAll(cwTable)}}}
+	ops := []txOp{{method: history.MethodQuery, steps: []history.Step{selectAll(check.CwTable)}}}
 	for _, tn := range tenants {
-		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{selectAll(cwTenantTable)}})
+		ops = append(ops, txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{selectAll(check.CwTenantTable)}})
 	}
-	for _, s := range consumerStreams {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
+	for _, s := range check.ConsumerStreams {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT * FROM " + s.Name}}})
 	}
-	for _, c := range consumerSpecs {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.name + ")"}}})
+	for _, c := range check.ConsumerSpecs {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.Name + ")"}}})
 	}
-	for _, q := range loadQueues {
+	for _, q := range check.LoadQueues {
 		cross := "CROSS TENANT "
-		if q.global() {
+		if q.Global() {
 			cross = ""
 		}
-		if q.queue {
-			ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: cross + "SELECT * FROM dead_letters(" + q.name + ")"}}})
+		if q.Queue {
+			ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: cross + "SELECT * FROM dead_letters(" + q.Name + ")"}}})
 		}
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: cross + "SELECT * FROM scheduled_events(" + q.name + ")"}}})
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: cross + "SELECT * FROM scheduled_events(" + q.Name + ")"}}})
 	}
 	return append(ops, pauseStatsReads()...)
 }
@@ -716,28 +556,11 @@ func consumerFinalReads(tenants []string) []txOp {
 // isConsumerStreamName reports whether name is the name of a Stream of the
 // Consumers.
 func isConsumerStreamName(name string) bool {
-	return slices.ContainsFunc(consumerStreams, func(s streamSpec) bool { return s.name == name })
-}
-
-// effectKey returns the key of the row of the table of the effects that a
-// worker of the Consumer consumer writes when it processes the delivery
-// number n of the event id.
-func effectKey(consumer, id string, n uint64) string {
-	return fmt.Sprintf("%s/%s/%d", consumer, id, n)
+	return slices.ContainsFunc(check.ConsumerStreams, func(s check.StreamSpec) bool { return s.Name == name })
 }
 
 // effectKeySpan returns the range of the keys of the rows of the effects of
 // the Consumer consumer: from from up to to.
 func effectKeySpan(consumer string) (from, to string) {
 	return consumer + "/", consumer + "0"
-}
-
-// parseEffectKey returns the Consumer and the event ID of the key of a row
-// of a table of the effects.
-func parseEffectKey(key string) (consumer, id string, ok bool) {
-	parts := strings.Split(key, "/")
-	if len(parts) != 3 {
-		return "", "", false
-	}
-	return parts[0], parts[1], true
 }

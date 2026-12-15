@@ -14,6 +14,10 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
@@ -70,22 +74,22 @@ const streamCompactTruncateMarker = finalMarkers - 2048
 // shard of compactTenant keeps one live record of three.
 func streamCompactTruncateOp() txOp {
 	tn := compactTruncatedTenant()
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{{SQL: "TRUNCATE STREAM " + cwWorkStream}, markerStepIn(tn, streamCompactTruncateMarker)}}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{{SQL: "TRUNCATE STREAM " + check.CwWorkStream}, check.MarkerStepIn(tn, streamCompactTruncateMarker)}}
 }
 
 // streamSeedOp returns a batch that emits one event carrying streamFlipValue
 // to globalKeepStream so that a segment file holding it exists after workers
 // finish.
 func streamSeedOp() txOp {
-	payload := append([]byte(eventTag(streamSeedMarker, 0)), []byte(streamFlipValue)...)
+	payload := append([]byte(check.EventTag(streamSeedMarker, 0)), []byte(streamFlipValue)...)
 	return txOp{
-		method: MethodExecuteTx,
-		steps: []Step{
+		method: history.MethodExecuteTx,
+		steps: []history.Step{
 			{
-				SQL:    "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []Value{StringValue(eventTypes[0]), BytesValue(payload)},
+				SQL:    "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue(eventTypes[0]), history.BytesValue(payload)},
 			},
-			markerStep(streamSeedMarker),
+			check.MarkerStep(streamSeedMarker),
 		},
 	}
 }
@@ -96,13 +100,13 @@ func streamCompactCheckpointOp(seq int) txOp {
 	m := streamCompactCheckpointMarker - int64(seq)
 	key := int64(uniqueKeys) + 100000 + int64(seq)
 	return txOp{
-		method: MethodExecuteTx,
-		steps: []Step{
+		method: history.MethodExecuteTx,
+		steps: []history.Step{
 			{
 				SQL:    "INSERT INTO t0 (k, w, b, n) VALUES ($p1, $p2, true, 1)",
-				Params: []Value{Int64Value(key), StringValue(strings.Repeat("c", 4600))},
+				Params: []history.Value{history.Int64Value(key), history.StringValue(strings.Repeat("c", 4600))},
 			},
-			markerStep(m),
+			check.MarkerStep(m),
 		},
 	}
 }
@@ -249,7 +253,7 @@ func driveCompactStreamConsumer(ctx context.Context, addr string, life, w int, r
 }
 
 func driveCompactStreamConsumerMarked(ctx context.Context, addr string, life, w int, rec *recorder) ([]consumeMark, bool, error) {
-	client, err := newServerClient(addr, EntryGRPC)
+	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return nil, false, err
 	}
@@ -275,7 +279,7 @@ type compactSide interface {
 	receive() (*osmiav1.ConsumeResponse, error)
 	// settle sends the settlement s on its own, and returns its answer. It
 	// fails when the answer is one that the drive does not expect.
-	settle(ctx context.Context, s Settlement) (settleAnswer, error)
+	settle(ctx context.Context, s history.Settlement) (settleAnswer, error)
 	// close ends the stream of Consume.
 	close()
 }
@@ -289,7 +293,7 @@ type compactConsume struct {
 
 // compactWaitingSQL counts the Consumers c_work that have an event that waits
 // for a delivery or is in process.
-const compactWaitingSQL = "SELECT count(*) FROM system.consumer_stats WHERE consumer_name = '" + cwWorkName + "' AND (pending_count > 0 OR inflight_count > 0)"
+const compactWaitingSQL = "SELECT count(*) FROM system.consumer_stats WHERE consumer_name = '" + check.CwWorkName + "' AND (pending_count > 0 OR inflight_count > 0)"
 
 // errNoAnswer is the error of a request of the drive of a compaction to which
 // the server gave no answer, or an error that a server that stops gives.
@@ -299,20 +303,20 @@ func (c *compactConsume) waiting(ctx context.Context) (bool, error) {
 	rows, err := c.query(ctx, compactWaitingSQL)
 	if err != nil {
 		o, _, reason, oerr := outcomeOf(err)
-		if oerr == nil && (o == Unknown || reason == reasons.LeaderUnavailable.Reason()) {
+		if oerr == nil && (o == history.Unknown || reason == reasons.LeaderUnavailable.Reason()) {
 			return false, fmt.Errorf("%w: %w", errNoAnswer, err)
 		}
-		return false, fmt.Errorf("count the Consumers %s that have an event to deliver: %w", cwWorkName, errors.Join(err, oerr))
+		return false, fmt.Errorf("count the Consumers %s that have an event to deliver: %w", check.CwWorkName, errors.Join(err, oerr))
 	}
 	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
-		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver has %d rows, want one row of one value", cwWorkName, len(rows))
+		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver has %d rows, want one row of one value", check.CwWorkName, len(rows))
 	}
-	n, err := valueOfProto(rows[0].GetValues()[0])
+	n, err := sqlmodel.ValueOfProto(rows[0].GetValues()[0])
 	if err != nil {
 		return false, err
 	}
 	if n.Int64 == nil {
-		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver is not an INT64", cwWorkName)
+		return false, fmt.Errorf("the count of the Consumers %s that have an event to deliver is not an INT64", check.CwWorkName)
 	}
 	return *n.Int64 > 0, nil
 }
@@ -341,7 +345,7 @@ func (c *compactConsume) send(req *osmiav1.ConsumeRequest) error { return c.stre
 
 func (c *compactConsume) receive() (*osmiav1.ConsumeResponse, error) { return c.stream.Receive() }
 
-func (c *compactConsume) settle(ctx context.Context, s Settlement) (settleAnswer, error) {
+func (c *compactConsume) settle(ctx context.Context, s history.Settlement) (settleAnswer, error) {
 	serr := sendSettlement(ctx, c.client.db, s)
 	o, reason, err := settlementOutcome(serr)
 	a := settleAnswer{outcome: o, reason: reason}
@@ -355,7 +359,7 @@ func (c *compactConsume) settle(ctx context.Context, s Settlement) (settleAnswer
 // sent: its outcome, the reason of its failure, as settlementOutcome gives
 // them, and the text of its error, or "" for none.
 type settleAnswer struct {
-	outcome     Outcome
+	outcome     history.Outcome
 	reason, err string
 }
 
@@ -375,7 +379,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		defer rec.mu.Unlock()
 		return rec.mark()
 	}
-	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: cwWorkName}}}
+	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: check.CwWorkName}}}
 	if err := side.send(initReq); err != nil {
 		return nil, false, nil
 	}
@@ -406,19 +410,19 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		}
 		done := markNow()
 		msg := res.GetMessage()
-		d := &DeliveryRecord{
+		d := &history.DeliveryRecord{
 			Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: deliveryTenant(msg),
 			OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(),
-			Tag: payloadTag(deliveredPayload(msg)),
+			Tag: check.PayloadTag(deliveredPayload(msg)),
 		}
-		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeDelivery, Consumer: cwWorkName, Conn: 1, Delivery: d})
+		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDelivery, Consumer: check.CwWorkName, Conn: 1, Delivery: d})
 		marks = append(marks, consumeMark{invoke: inv, done: done})
 		if acked == compactAcks {
 			unsettled++
 			break
 		}
-		s := Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: cwWorkName, Tenant: deliveryTenant(msg)}
-		srec := &SettleRecord{Invoked: rec.position(), Actions: []Settlement{s}}
+		s := history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: check.CwWorkName, Tenant: deliveryTenant(msg)}
+		srec := &history.SettleRecord{Invoked: rec.position(), Actions: []history.Settlement{s}}
 		sInv := markNow()
 		ans, serr := side.settle(ctx, s)
 		sDone := markNow()
@@ -427,14 +431,14 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		}
 		o := ans.outcome
 		srec.Outcome, srec.Error = o, ans.err
-		if o == OK {
+		if o == history.OK {
 			srec.Reasons = []string{ans.reason}
 		} else {
 			srec.Reason = ans.reason
 		}
-		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeSettle, Consumer: cwWorkName, Settle: srec})
+		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeSettle, Consumer: check.CwWorkName, Settle: srec})
 		marks = append(marks, consumeMark{invoke: sInv, done: sDone})
-		if o != OK {
+		if o != history.OK {
 			unsettled++
 			break
 		}
@@ -447,7 +451,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 	}
 	side.close()
 	discMark := markNow()
-	rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeDisconnect, Consumer: cwWorkName, Conn: 1, Unsettled: unsettled})
+	rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeDisconnect, Consumer: check.CwWorkName, Conn: 1, Unsettled: unsettled})
 	marks = append(marks, consumeMark{invoke: discMark, done: discMark})
 	return marks, stuck, nil
 }

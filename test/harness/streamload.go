@@ -1,7 +1,6 @@
 package harness
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -9,9 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -73,222 +73,16 @@ import (
 // leaves out the column g. The Streams without TENANT KEY take the requests
 // without a tenant ID, and one of them has no column. The payload of each
 // event begins with a tag of the marker of its batch and of its place in
-// the batch (eventTag), so that no two events of the load are the same, and
+// the batch (check.EventTag), so that no two events of the load are the same, and
 // the checks find the batch of an event from its payload. An event of the
 // Stream without columns has its tag in its header tag.
 
-// eventShape is the columns of the events of a Stream or a Queue of the
-// load: the text of its column definitions after its name, with TENANT KEY,
-// or "" for none, the names of its columns, and the tenant type of its
-// TENANT KEY, or "" for none.
-type eventShape struct {
-	cols       string
-	names      []string
-	tenantType string
-}
-
-// The event shapes of the load. typedShape has TENANT KEY of h_tenant and a
-// link to a table of the same tenant type, globalShape no TENANT KEY and a
-// link to a table without one, orgShape TENANT KEY of h_org and a link to a
-// SHARED table, and noneShape no column. baseShape is the shape of the
-// Streams of the checks of the scale and of the package, whose nodes have no
-// other table, and plainShape the shape of the Stream of the crash load.
-var (
-	typedShape = eventShape{
-		cols:  "(g h_tenant, type STRING, payload BYTES, " + typedEventColumns + ", LINK el (lk) TO " + apTable + ") TENANT KEY (g)",
-		names: typedEventNames, tenantType: tenantTypeName,
-	}
-	globalShape = eventShape{
-		cols:  "(g Nullable(STRING), type STRING, payload BYTES, " + typedEventColumns + ", LINK el (lk) TO " + npTable + ")",
-		names: typedEventNames,
-	}
-	orgShape = eventShape{
-		cols:  "(g h_org, type STRING, payload BYTES, n INT64 DEFAULT 1, n2 INT64 AS (n * 2) STORED, lk Nullable(INT64), CHECK (n >= 0), LINK el (lk) TO " + shCfgTable + ") TENANT KEY (g)",
-		names: []string{"g", "type", "payload", "n", "n2", "lk"}, tenantType: "h_org",
-	}
-	// schedShape is typedShape without the link: the load drops and
-	// creates the Stream of the scheduled events again, and the definition
-	// of the target of a link lists the objects whose links name it.
-	schedShape = eventShape{cols: "(g h_tenant, type STRING, payload BYTES, " + typedEventColumns + ") TENANT KEY (g)", names: typedEventNames, tenantType: tenantTypeName}
-	noneShape  = eventShape{}
-	baseShape  = eventShape{cols: loadEventColumns, names: []string{"g", "type", "payload"}, tenantType: tenantTypeName}
-	plainShape = eventShape{cols: "(g Nullable(STRING), type STRING, payload BYTES)", names: []string{"g", "type", "payload"}}
-)
-
-// typedEventColumns are the typed columns of typedShape and globalShape
-// after type and payload, and typedEventNames the names of all the columns
-// of these shapes.
-const typedEventColumns = "n INT64 DEFAULT 1, amt DECIMAL(10, 2) DEFAULT 0, meta Nullable(Struct(a INT64, b Nullable(STRING))), " +
-	"tags Array(STRING) DEFAULT ARRAY[], code Nullable(" + nomCodeType + "), n2 INT64 AS (n * 2) STORED, lk Nullable(INT64), CHECK (n >= 0)"
-
-var typedEventNames = []string{"g", "type", "payload", "n", "amt", "meta", "tags", "code", "n2", "lk"}
-
-// streamSpec is a Stream or a Queue of the load: its name, the shape of its
-// events, the settings of its CREATE STREAM or CREATE QUEUE, and the limits
-// that the settings give.
-type streamSpec struct {
-	name     string
-	shape    eventShape
-	settings string
-	// queue says that the object is a Queue, with the definition qdef, with
-	// no object ID and no columns.
-	queue bool
-	qdef  catalog.Queue
-	// maxSize and maxSizePerTenant are the limits in bytes, or 0 for none,
-	// and maxAge the time that the Stream keeps an event, or 0 for no limit.
-	maxSize, maxSizePerTenant uint64
-	maxAge                    time.Duration
-	dropOldest                bool
-}
-
-// global reports whether the object has no TENANT KEY.
-func (s streamSpec) global() bool { return s.shape.tenantType == "" }
-
-// loadEventColumns are the columns of the events of baseShape: the column g
-// of TENANT KEY, then type and payload, which the checks read
-// (eventColumns).
-const loadEventColumns = "(g h_tenant, type STRING, payload BYTES) TENANT KEY (g)"
-
-// create returns the CREATE STREAM or the CREATE QUEUE of s.
-func (s streamSpec) create() string {
-	kind := "STREAM"
-	if s.queue {
-		kind = "QUEUE"
-	}
-	sql := "CREATE " + kind + " " + s.name
-	if s.shape.cols != "" {
-		sql += " " + s.shape.cols
-	}
-	if s.settings != "" {
-		sql += " WITH (" + s.settings + ")"
-	}
-	return sql
-}
-
-// eventDecodeColumns are the columns type and payload of the event shapes,
-// with the column IDs that CREATE STREAM gives them.
-var eventDecodeColumns = []catalog.Column{
-	{ID: 2, Name: "type", Type: types.Of(types.String)},
-	{ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
-}
-
-// eventColumns returns the type and the payload of an event of the load,
-// from the bytes of its columns. An event of a Stream without columns has
-// neither, and returns "" for each.
-func eventColumns(data []byte) (typ, payload string, err error) {
-	if len(data) == 0 {
-		return "", "", nil
-	}
-	vals := make([]types.Value, len(eventDecodeColumns))
-	if err := access.DecodeEventColumnsInto(eventDecodeColumns, nil, data, vals); err != nil {
-		return "", "", err
-	}
-	switch {
-	case vals[0].IsNull() && vals[1].IsNull():
-		return "", "", nil
-	case vals[0].IsNull() || vals[1].IsNull():
-		return "", "", errors.New("the event has a type and no payload, or a payload and no type")
-	}
-	return vals[0].AsString(), vals[1].AsBytes(), nil
-}
-
-// loadStreams are the Streams of the load of h_tenant. A name of a Stream or
-// a Queue of the load, and no name of a table, begins with streamPrefix.
-var loadStreams = []streamSpec{
-	{
-		name: "ev_reject", shape: typedShape,
-		settings: "max_size = '1 MiB', on_full = 'REJECT'",
-		maxSize:  1 << 20,
-	},
-	{
-		name: "ev_quota", shape: typedShape,
-		settings:         "max_size = '4 MiB', max_size_per_tenant = '1 MiB'",
-		maxSize:          4 << 20,
-		maxSizePerTenant: 1 << 20,
-	},
-	{
-		name: "ev_drop", shape: typedShape,
-		settings:         "max_age = '1 second', max_size = '1 MiB', max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST'",
-		maxSize:          1 << 20,
-		maxSizePerTenant: 1 << 20,
-		maxAge:           time.Second,
-		dropOldest:       true,
-	},
-	{
-		name: "ev_keep", shape: typedShape,
-		settings:   "max_size = '64 MiB', on_full = 'DROP_OLDEST'",
-		maxSize:    64 << 20,
-		dropOldest: true,
-	},
-	{
-		name: schedStream, shape: schedShape,
-		settings:         "max_size = '16 MiB', max_size_per_tenant = '4 MiB'",
-		maxSize:          16 << 20,
-		maxSizePerTenant: 4 << 20,
-	},
-}
-
-// globalKeepStream is the Stream of the load without TENANT KEY: the
-// requests without a tenant ID that seed and fill the segments of the
-// Global Shard emit to it, and it keeps their events. orgStream is the
-// Stream of h_org, and emptyStream the Stream without columns, whose
-// events the requests without a tenant ID emit with no column.
-const (
-	globalKeepStream = "ev_gkeep"
-	orgStream        = "ev_org"
-	emptyStream      = "ev_g0"
-)
-
-var globalKeepSpec = streamSpec{
-	name: globalKeepStream, shape: globalShape,
-	settings:   "max_size = '64 MiB', on_full = 'DROP_OLDEST'",
-	maxSize:    64 << 20,
-	dropOldest: true,
-}
-
-// otherStreams are the Streams of the load of other shapes than loadStreams.
-var otherStreams = []streamSpec{
-	globalKeepSpec,
-	{name: orgStream, shape: orgShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-	{name: emptyStream, shape: noneShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-}
-
-// crashStream is a Stream created, emitted to, and dropped in crashTxLoad.
-const crashStream = "ev_crash"
-
-var crashStreamSpec = streamSpec{
-	name: crashStream, shape: plainShape,
-	settings: "max_size = '1 MiB'",
-	maxSize:  1 << 20,
-}
-
-// streamPrefix begins the name of each Stream and each Queue of the load.
-const streamPrefix = "ev_"
-
-// isStreamName reports whether name is the name of a Stream or a Queue of
-// the load.
-func isStreamName(name string) bool { return strings.HasPrefix(name, streamPrefix) }
-
-// streamSpecOf returns the Stream or the Queue of the load with the name
-// name.
-func streamSpecOf(name string) (streamSpec, bool) {
-	if name == crashStream {
-		return crashStreamSpec, true
-	}
-	all := slices.Concat(loadStreams, consumerStreams, otherStreams, loadQueues, typeProbeObjects)
-	i := slices.IndexFunc(all, func(s streamSpec) bool { return s.name == name })
-	if i < 0 {
-		return streamSpec{}, false
-	}
-	return all[i], true
-}
-
 // createStreamSteps returns the statements that create the Streams of the
 // load.
-func createStreamSteps() []Step {
-	var out []Step
-	for _, s := range slices.Concat(loadStreams, otherStreams) {
-		out = append(out, Step{SQL: s.create()})
+func createStreamSteps() []history.Step {
+	var out []history.Step
+	for _, s := range slices.Concat(check.LoadStreams, check.OtherStreams) {
+		out = append(out, history.Step{SQL: s.Create()})
 	}
 	return out
 }
@@ -345,24 +139,16 @@ type loadEvent struct {
 // colValue is the value of a typed column of an event.
 type colValue struct {
 	name string
-	v    Value
+	v    history.Value
 }
-
-// eventTag returns the tag that begins the payload of event k of the batch
-// with the marker m.
-func eventTag(m int64, k int) string { return fmt.Sprintf("e%d.%d;", m, k) }
-
-// tagHeader is the header that holds the tag of an event of a Stream
-// without columns.
-const tagHeader = "tag"
 
 // streamOp returns a request on the Streams, with the random numbers of rng.
 func (p *planner) streamOp(rng *rand.Rand) txOp {
 	tn := p.tenants[rng.IntN(len(p.tenants))]
-	batch := func(steps []Step, emits []Emit) txOp {
-		op := txOp{method: MethodExecuteTx, tenant: tn, steps: steps, emits: emits}
+	batch := func(steps []history.Step, emits []history.Emit) txOp {
+		op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps, emits: emits}
 		if len(emits) == 0 && rng.IntN(100) < sameStatementsPercent {
-			op.method, op.rollback = MethodTransaction, rng.IntN(rollbackOneIn) == 0
+			op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
 		}
 		return op
 	}
@@ -394,7 +180,7 @@ func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEve
 	m := p.markers + 1
 	out := make([]loadEvent, n)
 	for k := range out {
-		e := loadEvent{stream: loadStreams[rng.IntN(len(loadStreams))].name, typ: eventTypes[rng.IntN(len(eventTypes))]}
+		e := loadEvent{stream: check.LoadStreams[rng.IntN(len(check.LoadStreams))].Name, typ: eventTypes[rng.IntN(len(eventTypes))]}
 		if k > 0 && !burst && rng.IntN(3) == 0 {
 			prev := out[k-1]
 			e.stream, e.orderingKey, e.nullKey, e.headers, e.join = prev.stream, prev.orderingKey, prev.nullKey, prev.headers, true
@@ -414,14 +200,14 @@ func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEve
 					e.headers[h] = fmt.Sprintf("%s-%d", h, rng.IntN(100))
 				}
 			}
-			e.cols = typedCols(rng, typedShape)
+			e.cols = typedCols(rng, check.TypedShape)
 			e.structured = rng.IntN(3) == 0
 		}
 		size := rng.IntN(smallPayload + 1)
 		if burst {
 			size = burstPayload + rng.IntN(burstSpread)
 		}
-		tag := eventTag(m, k)
+		tag := check.EventTag(m, k)
 		e.payload = append([]byte(tag), slices.Repeat([]byte{byte('a' + k%26)}, size)...)
 		out[k] = e
 	}
@@ -430,9 +216,9 @@ func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEve
 
 // typedCols returns the values of some of the typed columns of the shape
 // after type and payload, with the random numbers of rng.
-func typedCols(rng *rand.Rand, shape eventShape) []colValue {
+func typedCols(rng *rand.Rand, shape check.EventShape) []colValue {
 	var names []string
-	for _, name := range shape.names[3:] {
+	for _, name := range shape.Names[3:] {
 		if name != "n2" && rng.IntN(2) == 0 {
 			names = append(names, name)
 		}
@@ -446,33 +232,33 @@ func typedCols(rng *rand.Rand, shape eventShape) []colValue {
 func typedColsFor(rng *rand.Rand, names []string) []colValue {
 	out := make([]colValue, len(names))
 	for k, name := range names {
-		var v Value
+		var v history.Value
 		switch name {
 		case "n":
-			v = Int64Value(int64(rng.IntN(10)))
+			v = history.Int64Value(int64(rng.IntN(10)))
 		case "amt":
-			v = DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100)))
+			v = history.DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100)))
 		case "meta":
-			v = NullValue()
+			v = history.NullValue()
 			if rng.IntN(3) > 0 {
-				b := NullValue()
+				b := history.NullValue()
 				if rng.IntN(2) == 0 {
-					b = StringValue(fmt.Sprintf("b%d", rng.IntN(10)))
+					b = history.StringValue(fmt.Sprintf("b%d", rng.IntN(10)))
 				}
-				v = StructValue(Int64Value(int64(rng.IntN(100))), b)
+				v = history.StructValue(history.Int64Value(int64(rng.IntN(100))), b)
 			}
 		case "tags":
-			tags := make([]Value, rng.IntN(3))
+			tags := make([]history.Value, rng.IntN(3))
 			for i := range tags {
-				tags[i] = StringValue(fmt.Sprintf("t%d", rng.IntN(5)))
+				tags[i] = history.StringValue(fmt.Sprintf("t%d", rng.IntN(5)))
 			}
-			v = ArrayValue(tags...)
+			v = history.ArrayValue(tags...)
 		case "code":
-			v = StringValue(fmt.Sprintf("c%d", rng.IntN(5)))
+			v = history.StringValue(fmt.Sprintf("c%d", rng.IntN(5)))
 		case "lk":
-			v = NullValue()
+			v = history.NullValue()
 			if rng.IntN(2) == 0 {
-				v = Int64Value(int64(rng.IntN(50)))
+				v = history.Int64Value(int64(rng.IntN(50)))
 			}
 		}
 		out[k] = colValue{name: name, v: v}
@@ -492,7 +278,7 @@ func colNames(cols []colValue) []string {
 // emitSteps returns the EMIT statements of the events of a batch with the
 // tenant ID tn that do not go structured, in their order,
 // and the structured EmitMutations of the others.
-func (p *planner) emitSteps(tn string, events []loadEvent) ([]Step, []Emit) {
+func (p *planner) emitSteps(tn string, events []loadEvent) ([]history.Step, []history.Emit) {
 	steps, emits, _ := p.emitStepsSoon(tn, events)
 	return steps, emits
 }
@@ -510,14 +296,14 @@ func joins(group []loadEvent, e loadEvent) bool {
 
 // emitStepsSoon returns what emitSteps returns, and the parameters of VISIBLE
 // AT of its statements that the client sets at the send.
-func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, []soonParam) {
-	var steps []Step
-	var emits []Emit
+func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]history.Step, []history.Emit, []soonParam) {
+	var steps []history.Step
+	var emits []history.Emit
 	var soon []soonParam
 	var groups [][]loadEvent
 	for _, e := range events {
 		if e.structured {
-			em := Emit{Stream: e.stream, Type: e.typ, OrderingKey: e.orderingKey, Headers: e.headers, Payload: e.payload}
+			em := history.Emit{Stream: e.stream, Type: e.typ, OrderingKey: e.orderingKey, Headers: e.headers, Payload: e.payload}
 			e.vis.structured(&em)
 			emits = append(emits, em)
 			continue
@@ -544,10 +330,10 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 // column for an event without a type. at is the index of the parameter of
 // VISIBLE AT that the client sets at the send, and ok says that there is
 // one.
-func emitStatement(group []loadEvent) (st Step, at int, ok bool) {
+func emitStatement(group []loadEvent) (st history.Step, at int, ok bool) {
 	h := group[0]
 	var sql strings.Builder
-	var params []Value
+	var params []history.Value
 	sql.WriteString("EMIT INTO " + h.stream)
 	names := append([]string{"type", "payload"}, colNames(h.cols)...)
 	switch {
@@ -561,8 +347,8 @@ func emitStatement(group []loadEvent) (st Step, at int, ok bool) {
 	default:
 		var tuples []string
 		for _, e := range group {
-			tuples = append(tuples, "("+paramMarks(len(params), len(names))+")")
-			params = append(params, StringValue(e.typ), BytesValue(e.payload))
+			tuples = append(tuples, "("+check.ParamMarks(len(params), len(names))+")")
+			params = append(params, history.StringValue(e.typ), history.BytesValue(e.payload))
 			for _, c := range e.cols {
 				params = append(params, c.v)
 			}
@@ -571,19 +357,19 @@ func emitStatement(group []loadEvent) (st Step, at int, ok bool) {
 	}
 	switch {
 	case h.orderingKey != "":
-		sql.WriteString(" ORDERING KEY " + mark(len(params)))
-		params = append(params, StringValue(h.orderingKey))
+		sql.WriteString(" ORDERING KEY " + check.Mark(len(params)))
+		params = append(params, history.StringValue(h.orderingKey))
 	case h.nullKey:
-		sql.WriteString(" ORDERING KEY " + mark(len(params)))
-		params = append(params, NullValue())
+		sql.WriteString(" ORDERING KEY " + check.Mark(len(params)))
+		params = append(params, history.NullValue())
 	}
-	var headers []MapEntry
+	var headers []history.MapEntry
 	for _, name := range slices.Sorted(maps.Keys(h.headers)) {
-		headers = append(headers, MapEntry{Key: StringValue(name), Value: StringValue(h.headers[name])})
+		headers = append(headers, history.MapEntry{Key: history.StringValue(name), Value: history.StringValue(h.headers[name])})
 	}
 	if len(headers) > 0 {
-		sql.WriteString(" HEADERS " + mark(len(params)))
-		params = append(params, Value{Map: &headers})
+		sql.WriteString(" HEADERS " + check.Mark(len(params)))
+		params = append(params, history.Value{Map: &headers})
 	}
 	var vis strings.Builder
 	at, ok = h.vis.clause(&vis, &params, h.from)
@@ -597,22 +383,22 @@ func emitStatement(group []loadEvent) (st Step, at int, ok bool) {
 	}
 	sql.WriteString(clauses)
 	if h.from {
-		rows := make([]Value, len(group))
+		rows := make([]history.Value, len(group))
 		for k, e := range group {
-			fields := []Value{StringValue(e.typ), BytesValue(e.payload)}
+			fields := []history.Value{history.StringValue(e.typ), history.BytesValue(e.payload)}
 			for _, c := range e.cols {
 				fields = append(fields, c.v)
 			}
-			rows[k] = StructValue(fields...)
+			rows[k] = history.StructValue(fields...)
 		}
 		var alias []string
 		for _, name := range names {
 			alias = append(alias, name+" "+fromColumnTypes[name])
 		}
-		sql.WriteString(" FROM unnest(" + mark(len(params)) + ") AS u(" + strings.Join(alias, ", ") + ") ORDER BY u.payload")
-		params = append(params, ArrayValue(rows...))
+		sql.WriteString(" FROM unnest(" + check.Mark(len(params)) + ") AS u(" + strings.Join(alias, ", ") + ") ORDER BY u.payload")
+		params = append(params, history.ArrayValue(rows...))
 	}
-	return Step{SQL: sql.String(), Params: params}, at, ok
+	return history.Step{SQL: sql.String(), Params: params}, at, ok
 }
 
 // fromColumnTypes are the types of the columns of the rows of an EMIT with
@@ -636,7 +422,7 @@ func (p *planner) fromEmitOp(rng *rand.Rand, tn string) txOp {
 		e.cols, e.from, e.join, e.structured = typedColsFor(rng, names), true, k > 0, false
 	}
 	steps, _ := p.emitSteps(tn, events)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
 }
 
 // otherEmitOp returns a batch that emits events to a Stream of
@@ -645,39 +431,39 @@ func (p *planner) fromEmitOp(rng *rand.Rand, tn string) txOp {
 // event of the Stream without columns has an EMIT without columns, which
 // gives the tag of the event in its header tagHeader.
 func (p *planner) otherEmitOp(rng *rand.Rand) txOp {
-	spec := otherStreams[rng.IntN(len(otherStreams))]
+	spec := check.OtherStreams[rng.IntN(len(check.OtherStreams))]
 	tn := ""
-	if spec.shape.tenantType != "" {
-		tn = spec.shape.tenantType + tenantRefSep + p.tenants[rng.IntN(len(p.tenants))]
+	if spec.Shape.TenantType != "" {
+		tn = spec.Shape.TenantType + sqlmodel.TenantRefSep + p.tenants[rng.IntN(len(p.tenants))]
 	}
 	events := p.events(rng, tn, 1+rng.IntN(3), false)
 	for k := range events {
 		e := &events[k]
-		e.stream, e.structured = spec.name, false
+		e.stream, e.structured = spec.Name, false
 		switch {
-		case spec.shape.cols == "":
+		case spec.Shape.Cols == "":
 			e.typ, e.payload, e.cols, e.join = "", nil, nil, false
 			e.headers = maps.Clone(e.headers)
 			if e.headers == nil {
 				e.headers = map[string]string{}
 			}
-			e.headers[tagHeader] = eventTag(p.markers+1, k)
+			e.headers[check.TagHeader] = check.EventTag(p.markers+1, k)
 		case !e.join:
-			e.cols = typedCols(rng, spec.shape)
+			e.cols = typedCols(rng, spec.Shape)
 		default:
 			e.cols = typedColsFor(rng, colNames(events[k-1].cols))
 		}
 	}
 	steps, _ := p.emitSteps(tn, events)
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
 }
 
 // truncateStream returns the statements of a batch with the tenant ID tn
 // that truncate a Stream: the events of the tenant, sometimes with an EMIT
 // to the Stream before or after the truncate.
-func (p *planner) truncateStream(rng *rand.Rand, tn string) []Step {
-	s := loadStreams[rng.IntN(len(loadStreams))].name
-	steps := []Step{{SQL: "TRUNCATE STREAM " + s}}
+func (p *planner) truncateStream(rng *rand.Rand, tn string) []history.Step {
+	s := check.LoadStreams[rng.IntN(len(check.LoadStreams))].Name
+	steps := []history.Step{{SQL: "TRUNCATE STREAM " + s}}
 	switch rng.IntN(3) {
 	case 0:
 		events := p.events(rng, tn, 1, false)
@@ -701,19 +487,15 @@ const agedOneIn = 4
 // keeps its events, the structured EmitMutation of another, and an EMIT of
 // an event to the Stream of the scheduled events that becomes visible after
 // an hour, with the first name of the load.
-func (p *planner) setupEvents(tn string, steps []Step) ([]Step, []Emit) {
+func (p *planner) setupEvents(tn string, steps []history.Step) ([]history.Step, []history.Emit) {
 	events := make([]loadEvent, 3)
 	for k := range events {
-		events[k] = loadEvent{stream: keepStream, typ: eventTypes[k], payload: []byte(eventTag(p.markers+1, k)), structured: k == 1}
+		events[k] = loadEvent{stream: check.KeepStream, typ: eventTypes[k], payload: []byte(check.EventTag(p.markers+1, k)), structured: k == 1}
 	}
-	events[2].stream, events[2].vis = schedStream, visibility{kind: visAfter, after: time.Hour, name: eventNames[0]}
+	events[2].stream, events[2].vis = check.SchedStream, visibility{kind: visAfter, after: time.Hour, name: eventNames[0]}
 	emit, emits := p.emitSteps(tn, events)
 	return append(steps, emit...), emits
 }
-
-// keepStream is the Stream of the load that keeps its events: no limit of it
-// is within the reach of the load, and it has no max_age.
-const keepStream = "ev_keep"
 
 // addStreamOps adds to l the requests on the Streams that each load has, with
 // the random numbers of rng: a burst that passes a limit of its Stream, as a
@@ -738,12 +520,12 @@ func (p *planner) addStreamOps(rng *rand.Rand, l *txLoad) {
 		events[k].stream = stream
 	}
 	steps, emits := p.emitSteps(tn, events)
-	burst := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	burst := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 	w := &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), burst)
 
 	tn = p.tenants[rng.IntN(len(p.tenants))]
-	purge := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT"}})}
+	purge := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}
 	w = &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, len(w.ops)/2+rng.IntN(len(w.ops)/2+1), purge)
 
@@ -768,16 +550,16 @@ func (l txLoad) withAged() txLoad {
 // emit an event to the Stream of the load with max_age, the second after a
 // wait for longer than the max_age.
 func (p *planner) agedEvents() []txOp {
-	i := slices.IndexFunc(loadStreams, func(s streamSpec) bool { return s.maxAge > 0 })
-	spec := loadStreams[i]
+	i := slices.IndexFunc(check.LoadStreams, func(s check.StreamSpec) bool { return s.MaxAge > 0 })
+	spec := check.LoadStreams[i]
 	tn := p.tenants[0]
 	ops := make([]txOp, 2)
 	for k := range ops {
-		events := []loadEvent{{stream: spec.name, typ: eventTypes[0], payload: []byte(eventTag(p.markers+1, 0))}}
+		events := []loadEvent{{stream: spec.Name, typ: eventTypes[0], payload: []byte(check.EventTag(p.markers+1, 0))}}
 		steps, _ := p.emitSteps(tn, events)
-		ops[k] = txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
+		ops[k] = txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
 	}
-	ops[1].wait = spec.maxAge + 200*time.Millisecond
+	ops[1].wait = spec.MaxAge + 200*time.Millisecond
 	return ops
 }
 
@@ -785,16 +567,16 @@ func (p *planner) agedEvents() []txOp {
 // a Stream: all of them, in the order of _seq or in no order, or those from
 // a _seq.
 func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
-	s := loadStreams[rng.IntN(len(loadStreams))].name
-	step := Step{SQL: "SELECT * FROM " + s}
+	s := check.LoadStreams[rng.IntN(len(check.LoadStreams))].Name
+	step := history.Step{SQL: "SELECT * FROM " + s}
 	switch rng.IntN(3) {
 	case 0:
 		step.SQL += " ORDER BY _seq"
 	case 1:
 		step.SQL += " WHERE _seq >= $p1 ORDER BY _seq"
-		step.Params = []Value{Uint64Value(uint64(1 + rng.IntN(20)))}
+		step.Params = []history.Value{history.Uint64Value(uint64(1 + rng.IntN(20)))}
 	}
-	return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}
+	return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{step}}
 }
 
 // streamFinalReads returns the Queries that read every event of each Stream
@@ -805,18 +587,18 @@ func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 // tenant ID.
 func streamFinalReads(tenants []string) []txOp {
 	var ops []txOp
-	for _, s := range loadStreams {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
+	for _, s := range check.LoadStreams {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT * FROM " + s.Name}}})
 	}
-	for _, sql := range []string{"SELECT * FROM " + globalKeepStream, "SELECT * FROM " + emptyStream, "CROSS TENANT SELECT * FROM " + orgStream} {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: sql}}})
+	for _, sql := range []string{"SELECT * FROM " + check.GlobalKeepStream, "SELECT * FROM " + check.EmptyStream, "CROSS TENANT SELECT * FROM " + check.OrgStream} {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql}}})
 	}
 	for _, tn := range tenants {
-		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + keepStream}}})
+		ops = append(ops, txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT * FROM " + check.KeepStream}}})
 	}
-	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + scheduledRead}}})
+	ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + check.ScheduledRead}}})
 	for _, tn := range tenants {
-		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: scheduledRead}}})
+		ops = append(ops, txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: check.ScheduledRead}}})
 	}
 	return ops
 }
@@ -846,12 +628,12 @@ const (
 func promoteOps(life int, tenants []string) []txOp {
 	var ops []txOp
 	for k, tn := range append([]string{""}, tenants...) {
-		read := Step{SQL: "SELECT _seq FROM " + schedStream + " WHERE _seq < 1"}
+		read := history.Step{SQL: "SELECT _seq FROM " + check.SchedStream + " WHERE _seq < 1"}
 		if tn == "" {
-			read.SQL = "SELECT _seq FROM " + globalKeepStream + " WHERE _seq < 1"
+			read.SQL = "SELECT _seq FROM " + check.GlobalKeepStream + " WHERE _seq < 1"
 		}
 		m := finalMarkers + int64(life)*promoteMarkers + int64(k)
-		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{read, markerStepIn(tn, m)}})
+		ops = append(ops, txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{read, check.MarkerStepIn(tn, m)}})
 	}
 	return ops
 }
@@ -867,46 +649,46 @@ func promoteOps(life int, tenants []string) []txOp {
 // receipts at times.
 func (p *planner) skipEmitOp(rng *rand.Rand, tn string) txOp {
 	m := p.markers + 1
-	stream := loadStreams[rng.IntN(len(loadStreams))].name
+	stream := check.LoadStreams[rng.IntN(len(check.LoadStreams))].Name
 	n := 2 + rng.IntN(3)
 	amount := func() string {
 		switch rng.IntN(4) {
 		case 0:
 			return "-1"
 		case 1:
-			return markerEventName + "-n"
+			return check.MarkerEventName + "-n"
 		}
 		return fmt.Sprint(rng.IntN(10))
 	}
-	payload := func(k int) Value { return BytesValue([]byte(eventTag(m, k) + "skip")) }
-	typ := StringValue(eventTypes[rng.IntN(len(eventTypes))])
+	payload := func(k int) history.Value { return history.BytesValue([]byte(check.EventTag(m, k) + "skip")) }
+	typ := history.StringValue(eventTypes[rng.IntN(len(eventTypes))])
 	var sql strings.Builder
-	var params []Value
-	add := func(v Value) string {
+	var params []history.Value
+	add := func(v history.Value) string {
 		params = append(params, v)
-		return mark(len(params) - 1)
+		return check.Mark(len(params) - 1)
 	}
 	sql.WriteString("EMIT INTO " + stream + " (type, payload, n)")
 	if rng.IntN(2) == 0 {
-		rows := make([]Value, n)
+		rows := make([]history.Value, n)
 		for k := range n {
-			rows[k] = StructValue(typ, payload(k), StringValue(amount()))
+			rows[k] = history.StructValue(typ, payload(k), history.StringValue(amount()))
 		}
-		sql.WriteString(" VALUES (u.type, u.payload, CAST(u.n AS INT64)) FROM unnest(" + add(ArrayValue(rows...)) + ") AS u(type STRING, payload BYTES, n STRING)")
+		sql.WriteString(" VALUES (u.type, u.payload, CAST(u.n AS INT64)) FROM unnest(" + add(history.ArrayValue(rows...)) + ") AS u(type STRING, payload BYTES, n STRING)")
 	} else {
 		var tuples []string
 		for k := range n {
-			tuples = append(tuples, "("+add(typ)+", "+add(payload(k))+", CAST(lower("+add(StringValue(amount()))+") AS INT64))")
+			tuples = append(tuples, "("+add(typ)+", "+add(payload(k))+", CAST(lower("+add(history.StringValue(amount()))+") AS INT64))")
 		}
 		sql.WriteString(" VALUES " + strings.Join(tuples, ", "))
 		if rng.IntN(4) == 0 {
-			iv, _ := timeval.IntervalFromMicros((visibleLimit + time.Hour).Microseconds())
-			sql.WriteString(" VISIBLE AFTER " + add(IntervalValue(iv)))
+			iv, _ := timeval.IntervalFromMicros((check.VisibleLimit + time.Hour).Microseconds())
+			sql.WriteString(" VISIBLE AFTER " + add(sqlmodel.IntervalValue(iv)))
 		}
 	}
 	sql.WriteString(" ON ROW ERROR SKIP")
 	if rng.IntN(2) == 0 {
 		sql.WriteString(" RETURNING _receipt")
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: sql.String(), Params: params}})}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: sql.String(), Params: params}})}
 }

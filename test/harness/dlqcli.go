@@ -15,6 +15,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
@@ -115,7 +119,7 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 	}
 }
 
-// dlqTenantRef returns the tenant ref (tenantRef) of the tenant k of a
+// dlqTenantRef returns the tenant ref (sqlmodel.TenantRef) of the tenant k of a
 // request of the command, which names its tenant type with its namespace,
 // or "" for no tenant.
 func dlqTenantRef(k *osmiav1.TenantKey) string {
@@ -123,10 +127,10 @@ func dlqTenantRef(k *osmiav1.TenantKey) string {
 		return ""
 	}
 	name := strings.TrimPrefix(k.GetType(), "public.")
-	if name == tenantTypeName {
+	if name == sqlmodel.TenantTypeName {
 		return k.GetId()
 	}
-	return name + tenantRefSep + k.GetId()
+	return name + sqlmodel.TenantRefSep + k.GetId()
 }
 
 // ExecuteTx sends the chunk req of the command to the server as a batch of
@@ -140,33 +144,33 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	if f.interrupted {
 		f.late++
 	}
-	steps := make([]Step, 0, len(req.GetSteps())+1)
+	steps := make([]history.Step, 0, len(req.GetSteps())+1)
 	for _, st := range req.GetSteps() {
 		// A Step names its parameters $p1, $p2, and so on, by the order of
 		// its values: the parameters of the command take these names in
 		// the order of their own names.
 		sql := st.GetSql()
-		var params []Value
+		var params []history.Value
 		for _, name := range slices.Sorted(maps.Keys(st.GetParams())) {
-			v, err := valueOfProto(st.GetParams()[name])
+			v, err := sqlmodel.ValueOfProto(st.GetParams()[name])
 			if err != nil {
 				f.err = errors.Join(f.err, err)
 				return nil, connect.NewError(connect.CodeInternal, err.Error())
 			}
-			sql = regexp.MustCompile(`\$`+regexp.QuoteMeta(name)+`\b`).ReplaceAllLiteralString(sql, mark(len(params)))
+			sql = regexp.MustCompile(`\$`+regexp.QuoteMeta(name)+`\b`).ReplaceAllLiteralString(sql, check.Mark(len(params)))
 			params = append(params, v)
 		}
-		steps = append(steps, Step{SQL: sql, Params: params})
+		steps = append(steps, history.Step{SQL: sql, Params: params})
 	}
 	f.markers++
 	tn := dlqTenantRef(req.GetTenant())
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: append(steps, markerStepIn(tn, f.markers))}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: append(steps, check.MarkerStepIn(tn, f.markers))}
 	o, _, res, err := f.client.sendOp(f.ctx, f.life, dlqCLIWorker, op, f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)
 		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	if o != OK || res == nil || len(res.Results) != len(op.steps) {
+	if o != history.OK || res == nil || len(res.Results) != len(op.steps) {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Sprintf("the chunk ended with the outcome %s", o))
 	}
 	if f.chunks == 1 {
@@ -190,8 +194,8 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 // code 1, and the second run ended with the exit code 0. It returns the
 // violations of the chunks after the interrupt and of the exit codes, and an
 // error when the harness failed.
-func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (interrupted bool, vs []Violation, err error) {
-	client, err := newServerClient(addr, EntryGRPC)
+func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (interrupted bool, vs []history.Violation, err error) {
+	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return false, nil, err
 	}
@@ -207,7 +211,7 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 	srv.Config.Protocols = &protocols
 	srv.Start()
 	defer srv.Close()
-	args := []string{"dlq", "redrive", cwFanName, "--addr", srv.Listener.Addr().String(), "--yes", "--format", "json"}
+	args := []string{"dlq", "redrive", check.CwFanName, "--addr", srv.Listener.Addr().String(), "--yes", "--format", "json"}
 	run := func(notify func(context.Context) (context.Context, context.CancelFunc)) (clidefs.ExitCode, string) {
 		var stdout, stderr bytes.Buffer
 		code := cli.Run(ctx, args, cli.IO{
@@ -231,7 +235,7 @@ func runDLQCLI(ctx context.Context, addr string, rec *recorder, life int) (inter
 		return false, nil, ferr
 	}
 	add := func(format string, args ...any) {
-		vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-3", Message: fmt.Sprintf(format, args...)})
+		vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-3", Message: fmt.Sprintf(format, args...)})
 	}
 	if late > 0 {
 		add("osmia dlq redrive got an interrupt after its first chunk committed, and sent %d chunks after it", late)

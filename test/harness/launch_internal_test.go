@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/osmiadb/osmia/test/harness/check"
 )
 
 // TestTheHarnessStartsNoProcessWithoutTheFlag checks that both places that
@@ -78,7 +80,7 @@ func TestEachLifeWritesALineToTheLogOfTheTest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
 	if want := []string{"start the process of " + filepath.Join(dir, "life-0.spec.json")}; !slices.Equal(lines, want) {

@@ -7,6 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -70,25 +74,8 @@ import (
 // the Stream of the scheduled events and creates it again, in one batch or
 // in two.
 
-// schedStream is the Stream of the load that the scheduled events go to,
-// and that the load drops and creates again.
-const schedStream = "ev_sched"
-
-// The markers of the outputs of the scheduled events. A receipt and a name
-// of an event are data that no error and no log line may hold (EL-1).
-// markerReceipt is a string that a CANCEL sends in place of a receipt, and
-// each name of the load begins with markerEventName.
-const (
-	markerReceipt   = "osmia_harness_receipt_el1_marker"
-	markerEventName = "osmia_harness_event_name_el1_marker"
-)
-
 // eventNames are the names of the events of the load.
-var eventNames = []string{markerEventName + ".0", markerEventName + ".1", markerEventName + ".2"}
-
-// scheduledRead is the Query of every scheduled event of the Stream of the
-// scheduled events.
-const scheduledRead = "SELECT * FROM scheduled_events(" + schedStream + ")"
+var eventNames = []string{check.MarkerEventName + ".0", check.MarkerEventName + ".1", check.MarkerEventName + ".2"}
 
 // visKind is the kind of the visibility of an event of the load.
 type visKind uint8
@@ -127,26 +114,26 @@ type visibility struct {
 // and their parameters, and its RETURNING unless the EMIT has FROM, whose
 // clauses come before its RETURNING. at is the index of the parameter that
 // the client sets at the send, and ok says that there is one.
-func (v visibility) clause(sql *strings.Builder, params *[]Value, from bool) (at int, ok bool) {
+func (v visibility) clause(sql *strings.Builder, params *[]history.Value, from bool) (at int, ok bool) {
 	switch v.kind {
 	case visNone:
 	case visAfter:
 		iv, _ := timeval.IntervalFromMicros(v.after.Microseconds())
-		sql.WriteString(" VISIBLE AFTER " + mark(len(*params)))
-		*params = append(*params, IntervalValue(iv))
+		sql.WriteString(" VISIBLE AFTER " + check.Mark(len(*params)))
+		*params = append(*params, sqlmodel.IntervalValue(iv))
 	case visAt:
-		sql.WriteString(" VISIBLE AT " + mark(len(*params)))
-		*params = append(*params, TimestampValue(v.at.Unix(), int32(v.at.Nanosecond())))
+		sql.WriteString(" VISIBLE AT " + check.Mark(len(*params)))
+		*params = append(*params, history.TimestampValue(v.at.Unix(), int32(v.at.Nanosecond())))
 	case visSoon:
-		sql.WriteString(" VISIBLE AT " + mark(len(*params)))
+		sql.WriteString(" VISIBLE AT " + check.Mark(len(*params)))
 		at, ok = len(*params), true
-		*params = append(*params, NullValue())
+		*params = append(*params, history.NullValue())
 	}
 	if v.name != "" || v.nullName && v.kind != visNone {
-		sql.WriteString(" NAMED " + mark(len(*params)))
-		name := StringValue(v.name)
+		sql.WriteString(" NAMED " + check.Mark(len(*params)))
+		name := history.StringValue(v.name)
 		if v.name == "" {
-			name = NullValue()
+			name = history.NullValue()
 		}
 		*params = append(*params, name)
 		switch v.conflict {
@@ -159,7 +146,7 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value, from bool) (at
 	switch {
 	case from:
 	case v.committed:
-		sql.WriteString(" RETURNING " + committedReturning)
+		sql.WriteString(" RETURNING " + check.CommittedReturning)
 	case v.receipt:
 		sql.WriteString(" RETURNING _receipt")
 	}
@@ -168,7 +155,7 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value, from bool) (at
 
 // structured gives the EmitMutation em the visibility v. A structured event
 // has no visibility of the client's clock.
-func (v visibility) structured(em *Emit) {
+func (v visibility) structured(em *history.Emit) {
 	switch v.kind {
 	case visAfter:
 		after := v.after.Microseconds()
@@ -180,10 +167,6 @@ func (v visibility) structured(em *Emit) {
 	}
 	em.Name, em.IgnoreConflict = v.name, v.conflict == syntax.ConflictIgnore
 }
-
-// committedReturning is the RETURNING of an EMIT of the columns that the
-// commit gives the event, and of its receipt.
-const committedReturning = "_seq, _emitted_at, _visible_at, _receipt"
 
 // paramPlace is a parameter of a statement of a request.
 type paramPlace struct{ step, param int }
@@ -221,7 +204,7 @@ func (k receiptKeeper) fill(p txOp) txOp {
 		return p
 	}
 	p.steps = slices.Clone(p.steps)
-	set := func(at paramPlace, v Value) {
+	set := func(at paramPlace, v history.Value) {
 		params := slices.Clone(p.steps[at.step].Params)
 		params[at.param] = v
 		p.steps[at.step].Params = params
@@ -229,21 +212,21 @@ func (k receiptKeeper) fill(p txOp) txOp {
 	now := clock.Real{}.Now()
 	for _, s := range f.soon {
 		at := now.Add(s.after)
-		set(s.place, TimestampValue(at.Unix(), int32(at.Nanosecond())))
+		set(s.place, history.TimestampValue(at.Unix(), int32(at.Nanosecond())))
 	}
 	if f.cancel != nil {
-		r := markerReceipt
+		r := check.MarkerReceipt
 		if kept := k[p.tenant]; len(kept) > 0 {
 			r, k[p.tenant] = kept[len(kept)-1], kept[:len(kept)-1]
 		}
-		set(*f.cancel, StringValue(r))
+		set(*f.cancel, history.StringValue(r))
 	}
 	return p
 }
 
 // keep keeps the receipts that the answer res to p gives: those of its
 // EmitMutations, and those of its columns named receipt.
-func (k receiptKeeper) keep(p txOp, res *Response) {
+func (k receiptKeeper) keep(p txOp, res *history.Response) {
 	if p.sched == nil || !p.sched.keep || res == nil {
 		return
 	}
@@ -253,7 +236,7 @@ func (k receiptKeeper) keep(p txOp, res *Response) {
 		}
 	}
 	for _, r := range res.Results {
-		col := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "_receipt" })
+		col := slices.IndexFunc(r.Columns, func(c history.Column) bool { return c.Name == "_receipt" })
 		if col < 0 {
 			continue
 		}
@@ -349,7 +332,7 @@ func (p *planner) schedEvents(rng *rand.Rand, tn string, n int, batch bool, vis 
 	events := p.events(rng, tn, n, false)
 	for k := range events {
 		e := &events[k]
-		e.stream, e.structured, e.vis = schedStream, false, vis(rng)
+		e.stream, e.structured, e.vis = check.SchedStream, false, vis(rng)
 		if batch && e.vis.kind != visSoon && rng.IntN(4) == 0 {
 			e.structured = true
 		}
@@ -380,17 +363,17 @@ func (p *planner) schedOp(rng *rand.Rand) []txOp {
 		return []txOp{p.readCancelOp(tn)}
 	case k < 76:
 		events := p.events(rng, tn, 1, false)
-		events[0].stream, events[0].vis = schedStream, namedVisibility(rng)
+		events[0].stream, events[0].vis = check.SchedStream, namedVisibility(rng)
 		events[0].structured = rng.IntN(4) == 0
 		// With ON ROW ERROR SKIP, a name that a scheduled event holds
 		// skips the event with NAMED_EVENT_EXISTS, and fails no batch.
 		events[0].skip = !events[0].structured && events[0].vis.conflict != syntax.ConflictIgnore && rng.IntN(2) == 0
 		steps, emits := p.emitSteps(tn, events)
-		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
 	case k < 92:
 		return []txOp{p.scheduledReadOp(rng, tn)}
 	}
-	return []txOp{{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + schedStream + " ORDER BY _seq"}}}}
+	return []txOp{{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT * FROM " + check.SchedStream + " ORDER BY _seq"}}}}
 }
 
 // schedEmitOp returns a batch with the tenant ID tn, that emits
@@ -412,10 +395,10 @@ func (p *planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 		}
 		steps = append(writes, steps...)
 	}
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 	op.sched = &schedFill{soon: soon, keep: keep || len(emits) > 0}
 	if len(emits) == 0 && !keep && rng.IntN(100) < sameStatementsPercent {
-		op.method = MethodTransaction
+		op.method = history.MethodTransaction
 	}
 	return op
 }
@@ -423,8 +406,8 @@ func (p *planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 // cancelKeptOp returns a batch with the tenant ID tn, that
 // cancels the event of a receipt that the client kept.
 func (p *planner) cancelKeptOp(tn string) txOp {
-	steps := p.markedIn(tn, []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{NullValue()}}})
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, sched: &schedFill{cancel: &paramPlace{}}}
+	steps := p.markedIn(tn, []history.Step{{SQL: "CANCEL ON " + check.SchedStream + " RECEIPT $p1", Params: []history.Value{history.NullValue()}}})
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps, sched: &schedFill{cancel: &paramPlace{}}}
 }
 
 // emitCancelOp returns a Transaction with the tenant ID tn,
@@ -433,7 +416,7 @@ func (p *planner) cancelKeptOp(tn string) txOp {
 // is visible at the commit has a receipt that is not valid then, so the
 // commit fails.
 func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
-	return p.emitCancelOn(rng, tn, schedStream, vis)
+	return p.emitCancelOn(rng, tn, check.SchedStream, vis)
 }
 
 // emitCancelOn is emitCancelOp with the Stream or the Queue target.
@@ -443,13 +426,13 @@ func (p *planner) emitCancelOn(rng *rand.Rand, tn, target string, vis visibility
 	events[0].stream, events[0].structured, events[0].vis, events[0].join = target, false, vis, false
 	steps, _, soon := p.emitStepsSoon(tn, events)
 	p.markers++
-	marker := markerStepIn(tn, p.markers)
-	return txOp{method: MethodTransaction, tenant: tn, steps: steps, sched: &schedFill{soon: soon}, decide: func(res []StepResult) ([]Step, bool) {
+	marker := check.MarkerStepIn(tn, p.markers)
+	return txOp{method: history.MethodTransaction, tenant: tn, steps: steps, sched: &schedFill{soon: soon}, decide: func(res []history.StepResult) ([]history.Step, bool) {
 		r, ok := firstReceipt(res)
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []Value{StringValue(r)}}, marker}, false
+		return []history.Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
 	}}
 }
 
@@ -469,7 +452,7 @@ func (p *planner) emitCommitOp(rng *rand.Rand, tn string) txOp {
 		}
 		steps = append(writes, steps...)
 	}
-	return txOp{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), sched: &schedFill{soon: soon}, commitSteps: 2, commitOnly: true}
+	return txOp{method: history.MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), sched: &schedFill{soon: soon}, commitSteps: 2, commitOnly: true}
 }
 
 // renameOp returns a Transaction with the tenant ID tn, that
@@ -479,7 +462,7 @@ func (p *planner) emitCommitOp(rng *rand.Rand, tn string) txOp {
 // CONFLICT IGNORE and RETURNING seq, emitted_at, visible_at, and receipt.
 // The CANCEL releases the name, so the second EMIT emits its event.
 func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
-	return p.renameOn(rng, tn, schedStream, rng.IntN(2) == 0)
+	return p.renameOn(rng, tn, check.SchedStream, rng.IntN(2) == 0)
 }
 
 // renameOn is renameOp with the Stream or the Queue target. With named, the
@@ -487,8 +470,8 @@ func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
 // asserts that it cancels one event.
 func (p *planner) renameOn(rng *rand.Rand, tn, target string, named bool) txOp {
 	p.markers++
-	name := fmt.Sprintf("%s.own.%d", markerEventName, p.markers)
-	marker := markerStepIn(tn, p.markers)
+	name := fmt.Sprintf("%s.own.%d", check.MarkerEventName, p.markers)
+	marker := check.MarkerStepIn(tn, p.markers)
 	events := p.events(rng, tn, 2, false)
 	for k := range events {
 		vis := visibility{kind: visAfter, after: time.Hour}
@@ -501,17 +484,17 @@ func (p *planner) renameOn(rng *rand.Rand, tn, target string, named bool) txOp {
 	}
 	steps, _, _ := p.emitStepsSoon(tn, events)
 	if named {
-		cancel := Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []Value{StringValue(name)}, Assert: &Assert{Kind: AssertEq, N: 1}}
-		return txOp{method: MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []StepResult) ([]Step, bool) {
-			return []Step{cancel, steps[1], marker}, false
+		cancel := history.Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []history.Value{history.StringValue(name)}, Assert: &history.Assert{Kind: history.AssertEq, N: 1}}
+		return txOp{method: history.MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []history.StepResult) ([]history.Step, bool) {
+			return []history.Step{cancel, steps[1], marker}, false
 		}}
 	}
-	return txOp{method: MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []StepResult) ([]Step, bool) {
+	return txOp{method: history.MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []history.StepResult) ([]history.Step, bool) {
 		r, ok := firstReceipt(res)
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(r)}}, steps[1], marker}, false
+		return []history.Step{{SQL: "CANCEL ON " + check.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, steps[1], marker}, false
 	}}
 }
 
@@ -520,24 +503,24 @@ func (p *planner) renameOn(rng *rand.Rand, tn, target string, named bool) txOp {
 // cancels it. It ends with RollbackTx when it reads none.
 func (p *planner) readCancelOp(tn string) txOp {
 	p.markers++
-	marker := markerStepIn(tn, p.markers)
-	read := Step{SQL: "SELECT _receipt FROM scheduled_events(" + schedStream + ") WHERE _name IS NULL ORDER BY _visible_at LIMIT 1"}
-	return txOp{method: MethodTransaction, tenant: tn, steps: []Step{read}, decide: func(res []StepResult) ([]Step, bool) {
+	marker := check.MarkerStepIn(tn, p.markers)
+	read := history.Step{SQL: "SELECT _receipt FROM scheduled_events(" + check.SchedStream + ") WHERE _name IS NULL ORDER BY _visible_at LIMIT 1"}
+	return txOp{method: history.MethodTransaction, tenant: tn, steps: []history.Step{read}, decide: func(res []history.StepResult) ([]history.Step, bool) {
 		r, ok := firstReceipt(res)
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(r)}}, marker}, false
+		return []history.Step{{SQL: "CANCEL ON " + check.SchedStream + " RECEIPT $p1", Params: []history.Value{history.StringValue(r)}}, marker}, false
 	}}
 }
 
 // firstReceipt returns the first receipt of the last result of res.
-func firstReceipt(res []StepResult) (string, bool) {
+func firstReceipt(res []history.StepResult) (string, bool) {
 	if len(res) == 0 {
 		return "", false
 	}
 	r := res[len(res)-1]
-	col := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "_receipt" })
+	col := slices.IndexFunc(r.Columns, func(c history.Column) bool { return c.Name == "_receipt" })
 	if col < 0 || len(r.Rows) == 0 || r.Rows[0][col].String == nil {
 		return "", false
 	}
@@ -548,8 +531,8 @@ func firstReceipt(res []StepResult) (string, bool) {
 // events of the Stream of the scheduled events: all of them, in the order of
 // _visible_at or in no order, or a page at a time.
 func (p *planner) scheduledReadOp(rng *rand.Rand, tn string) txOp {
-	step := Step{SQL: scheduledRead}
-	op := txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}
+	step := history.Step{SQL: check.ScheduledRead}
+	op := txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{step}}
 	switch rng.IntN(3) {
 	case 0:
 		op.steps[0].SQL += " ORDER BY _visible_at"
@@ -581,24 +564,20 @@ func (p *planner) scheduledReadOp(rng *rand.Rand, tn string) txOp {
 func (p *planner) schedSetupOps(rng *rand.Rand) []txOp {
 	tn := p.tenants[0]
 	events := p.events(rng, tn, 1, false)
-	events[0].stream, events[0].structured = schedStream, false
+	events[0].stream, events[0].structured = check.SchedStream, false
 	events[0].vis = visibility{kind: visAfter, after: time.Hour, name: eventNames[0], conflict: syntax.ConflictIgnore}
 	steps, _ := p.emitSteps(tn, events)
 	return append([]txOp{
-		{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)},
+		{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)},
 		p.emitCancelOp(rng, tn, visibility{kind: visAfter, after: time.Hour}),
 		p.emitCancelOp(rng, tn, visibility{kind: visAt, at: pastTime}),
 		p.emitCommitOp(rng, tn),
 		p.renameOp(rng, tn),
-		p.renameOn(rng, tn, schedStream, true),
-		p.renameOn(rng, tn, queueName, true),
-		p.emitCancelOn(rng, tn, queueName, visibility{kind: visAfter, after: time.Hour}),
+		p.renameOn(rng, tn, check.SchedStream, true),
+		p.renameOn(rng, tn, check.QueueName, true),
+		p.emitCancelOn(rng, tn, check.QueueName, visibility{kind: visAfter, after: time.Hour}),
 	}, p.limitProbes(rng, tn)...)
 }
-
-// visibleLimit is the longest time from NOW() at which VISIBLE AT and
-// VISIBLE AFTER make an event visible.
-const visibleLimit = 365 * 24 * time.Hour
 
 // limitProbes returns the batches of the tenant tn that emit at the limits
 // of the values of an EMIT, with the random numbers of rng: VISIBLE AFTER
@@ -612,21 +591,21 @@ func (p *planner) limitProbes(rng *rand.Rand, tn string) []txOp {
 	probe := func(vis visibility, n int64, failsWith string) txOp {
 		events := p.events(rng, tn, 1, false)
 		e := &events[0]
-		e.stream, e.structured, e.join, e.vis = schedStream, false, false, vis
+		e.stream, e.structured, e.join, e.vis = check.SchedStream, false, false, vis
 		if n < 0 {
-			e.cols = []colValue{{name: "n", v: Int64Value(n)}}
+			e.cols = []colValue{{name: "n", v: history.Int64Value(n)}}
 		}
 		steps, _, soon := p.emitStepsSoon(tn, events)
-		op := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), failsWith: failsWith}
+		op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), failsWith: failsWith}
 		op.sched = &schedFill{soon: soon}
 		return op
 	}
 	invalid := reasons.InvalidValue.Reason()
 	return []txOp{
-		probe(visibility{kind: visAfter, after: visibleLimit}, 0, ""),
-		probe(visibility{kind: visSoon, soon: visibleLimit - time.Hour}, 0, ""),
-		probe(visibility{kind: visAfter, after: visibleLimit + time.Microsecond}, 0, invalid),
-		probe(visibility{kind: visSoon, soon: visibleLimit + 24*time.Hour}, 0, invalid),
+		probe(visibility{kind: visAfter, after: check.VisibleLimit}, 0, ""),
+		probe(visibility{kind: visSoon, soon: check.VisibleLimit - time.Hour}, 0, ""),
+		probe(visibility{kind: visAfter, after: check.VisibleLimit + time.Microsecond}, 0, invalid),
+		probe(visibility{kind: visSoon, soon: check.VisibleLimit + 24*time.Hour}, 0, invalid),
 		probe(visibility{}, -1, reasons.CheckViolation.Reason()),
 	}
 }
@@ -648,15 +627,15 @@ func (p *planner) addSchedOps(rng *rand.Rand, l *txLoad) {
 	if rng.IntN(dropOneIn) != 0 {
 		return
 	}
-	spec, _ := streamSpecOf(schedStream)
-	create := spec.create()
+	spec, _ := check.StreamSpecOf(check.SchedStream)
+	create := spec.Create()
 	half := func(w *txWorker) int { return len(w.ops)/2 + rng.IntN(len(w.ops)/2+1) }
 	w = &l.workers[rng.IntN(len(l.workers))]
 	if rng.IntN(2) == 0 {
-		w.ops = slices.Insert(w.ops, half(w), p.ddlOp([]Step{{SQL: "DROP STREAM " + schedStream}, {SQL: create}}))
+		w.ops = slices.Insert(w.ops, half(w), p.ddlOp([]history.Step{{SQL: "DROP STREAM " + check.SchedStream}, {SQL: create}}))
 		return
 	}
-	w.ops = slices.Insert(w.ops, half(w), p.ddlOp([]Step{{SQL: "DROP STREAM IF EXISTS " + schedStream}}))
+	w.ops = slices.Insert(w.ops, half(w), p.ddlOp([]history.Step{{SQL: "DROP STREAM IF EXISTS " + check.SchedStream}}))
 	w = &l.workers[rng.IntN(len(l.workers))]
-	w.ops = append(w.ops, p.ddlOp([]Step{{SQL: strings.Replace(create, "CREATE STREAM", "CREATE STREAM IF NOT EXISTS", 1)}}))
+	w.ops = append(w.ops, p.ddlOp([]history.Step{{SQL: strings.Replace(create, "CREATE STREAM", "CREATE STREAM IF NOT EXISTS", 1)}}))
 }

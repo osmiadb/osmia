@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -36,9 +39,9 @@ import (
 // entry.
 //
 // The data of the load is in the tables of txLoad.tables and txLoad.dropped,
-// which all have the columns of dataColumns, and in the tables of
+// which all have the columns of check.DataColumns, and in the tables of
 // txLoad.tenantTables, which have the tenant column g and the columns of
-// dataColumns. The names of the tables with a tenant column, and only
+// check.DataColumns. The names of the tables with a tenant column, and only
 // theirs, begin with tenantTablePrefix. Most writes are on a few hot keys,
 // which the workers contend for. Each tenant has its own rows at the hot
 // keys of a table with a tenant column. In a contended load, which the seed
@@ -120,37 +123,22 @@ import (
 // markerTable holds the marker of each shared batch that writes, and
 // tenantMarkerTable holds the marker of each tenant batch that writes.
 const (
-	markerTable             = "marker"
-	tenantMarkerTable       = "tn_marker"
-	ddlMarkerPrefix         = "ddl-m-"
-	createMarkerTable       = "CREATE TABLE " + markerTable + " (id INT64, PRIMARY KEY (id))"
-	createTenantMarkerTable = "CREATE TABLE " + tenantMarkerTable + " (g h_tenant, id INT64, PRIMARY KEY (id)) TENANT KEY (g)"
+	createMarkerTable       = "CREATE TABLE " + check.MarkerTable + " (id INT64, PRIMARY KEY (id))"
+	createTenantMarkerTable = "CREATE TABLE " + check.TenantMarkerTable + " (g h_tenant, id INT64, PRIMARY KEY (id)) TENANT KEY (g)"
 )
 
 // createTenantType creates h_tenant, the tenant type of the tenant column g
 // of each table of the loads with TENANT KEY.
 const createTenantType = "CREATE TENANT TYPE IF NOT EXISTS h_tenant AS STRING"
 
-// dataColumns are the columns of each unindexed table of the data of the load:
+// check.DataColumns are the columns of each unindexed table of the data of the load:
 // the key, the marker of the batch that wrote the row last, a value that can
 // be NULL, and an amount that the batches move between the rows.
 // indexedDataColumns adds single-column bitmap indexes on b and n.
 const (
-	dataColumns              = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k))"
 	indexedDataColumns       = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n))"
-	tenantDataColumns        = "(g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k)) TENANT KEY (g)"
 	tenantIndexedDataColumns = "(g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT KEY (g)"
 )
-
-// tenantTablePrefix begins the names of the tables of the data with a tenant
-// column, and no other name of a table of the load.
-const tenantTablePrefix = "tn"
-
-// isTenantTable reports whether the table name of the load has a tenant
-// column.
-func isTenantTable(name string) bool {
-	return strings.HasPrefix(name, tenantTablePrefix) || slices.Contains(ruleTenantTables, name)
-}
 
 // insertColumns are the columns that an insert of the load writes, and
 // tenantInsertColumns those of an insert into a table with a tenant column
@@ -213,17 +201,17 @@ type txWorker struct {
 // txOp is one request of the load.
 type txOp struct {
 	method string
-	// tenant is the tenant of the request as a tenant ref (tenantRef), or ""
+	// tenant is the tenant of the request as a tenant ref (sqlmodel.TenantRef), or ""
 	// for none.
 	tenant string
 	// steps are the statements of a batch, the one statement of a Query, or
 	// the first statements of a Transaction.
-	steps []Step
+	steps []history.Step
 	// decide, when it is not nil, gives the statements of a Transaction
 	// after its first statements, from their results, and says whether the
 	// client then ends the transaction with RollbackTx. A Transaction whose
 	// statement fails does not decide.
-	decide func(results []StepResult) (steps []Step, rollback bool)
+	decide func(results []history.StepResult) (steps []history.Step, rollback bool)
 	// rollback says that a Transaction ends with RollbackTx after its
 	// statements, and not with CommitTx.
 	rollback bool
@@ -289,8 +277,8 @@ type txOp struct {
 	redriveProbe bool
 	// emits are the structured EmitMutations of a batch, and settlements
 	// its structured Settlements.
-	emits       []Emit
-	settlements []Settlement
+	emits       []history.Emit
+	settlements []history.Settlement
 	// sched, when it is not nil, is what the client sets in the request at
 	// its send, and keeps of its answer (schedload.go).
 	sched *schedFill
@@ -321,14 +309,14 @@ type pageWalk struct {
 	backward        bool
 	maxPages        int
 	yield           bool
-	trailing        []Step
+	trailing        []history.Step
 	invalidProbeSQL string
 	useMarkerToken  bool
 	// labelProbe, when it is not nil, holds the parameters of the first
 	// statement with a label of ORDER BY SWITCH that no branch has, which a
 	// Query sends after the walk, and which the server refuses with
 	// INVALID_VALUE.
-	labelProbe []Value
+	labelProbe []history.Value
 	// between, when non-nil, is executed once after page 0 succeeds and before
 	// page 1 resumes with NextPageToken (or right after the forward loop if
 	// page 0 returned no NextPageToken).
@@ -396,13 +384,13 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	}
 	tr := seed.Rand(streamTenants)
 	for i := range setupTenantTables + tr.IntN(2) {
-		p.tenantTables = append(p.tenantTables, fmt.Sprintf("%s%d", tenantTablePrefix, i))
+		p.tenantTables = append(p.tenantTables, fmt.Sprintf("%s%d", check.TenantTablePrefix, i))
 	}
 	wantTenants := 2 + tr.IntN(3)
 	seenShards := map[string]bool{}
 	for idx := 0; len(p.tenants) < wantTenants; idx++ {
 		cand := fmt.Sprintf("tenant-%d", idx)
-		sid := shardmap.Default().ShardForTenant(tenantType, cand)
+		sid := shardmap.Default().ShardForTenant(sqlmodel.TenantType, cand)
 		if seenShards[sid] {
 			continue
 		}
@@ -413,9 +401,9 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
-	ddlSteps := slices.Concat(tenantTypeCreateSteps(), []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}})
+	ddlSteps := slices.Concat(tenantTypeCreateSteps(), []history.Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}})
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
-		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
+		ddlSteps = append(ddlSteps, history.Step{SQL: createDataForLoad(name, false)})
 	}
 	ddlSteps = append(ddlSteps, p.types.createSteps()...)
 	ddlSteps = append(ddlSteps, exprCreateSteps()...)
@@ -428,7 +416,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	ddlSteps = append(ddlSteps, columnarCreateSteps()...)
 	ddlSteps = append(ddlSteps, unsettledCreateSteps()...)
 
-	var sharedSteps []Step
+	var sharedSteps []history.Step
 	for _, name := range p.tables[:created] {
 		sharedSteps = append(sharedSteps, p.hotRows(name, ""))
 	}
@@ -444,17 +432,17 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 
 	l.setup = []txOp{
 		p.ddlOp(ddlSteps),
-		{method: MethodExecuteTx, steps: p.marked(sharedSteps), minLatestCatalog: true},
+		{method: history.MethodExecuteTx, steps: p.marked(sharedSteps), minLatestCatalog: true},
 	}
 	for _, tn := range p.tenants {
-		var tenantSteps []Step
+		var tenantSteps []history.Step
 		for _, name := range p.tenantTables[:setupTenantTables] {
 			tenantSteps = append(tenantSteps, p.hotRows(name, tn))
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
 		tenantSteps = append(tenantSteps, p.alterTenantSetupSteps(alterShape)...)
 		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
-		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
+		l.setup = append(l.setup, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
 	l.setup = append(l.setup, p.ktTenantSetup()...)
 	l.setup = append(l.setup, p.analyticsTenantSetup(anShape)...)
@@ -473,9 +461,9 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		dyn := seed.Rand(streamDynamic + uint64(w))
 		kt := seed.Rand(streamTenantTypes + uint64(w))
 		an := seed.Rand(streamAnalytics + uint64(w))
-		tw := txWorker{entry: EntryGRPC}
+		tw := txWorker{entry: history.EntryGRPC}
 		if rng.IntN(2) == 1 {
-			tw.entry = EntryHTTPJSON
+			tw.entry = history.EntryHTTPJSON
 		}
 		for range opsPerWorker {
 			if typed.IntN(typeOpOneIn) == 0 {
@@ -554,12 +542,12 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		makeCCWalk := func() txOp {
 			p.pageChains++
 			return txOp{
-				method: MethodQuery,
+				method: history.MethodQuery,
 				tenant: hotTn,
-				steps: []Step{{
-					SQL:      "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
+				steps: []history.Step{{
+					SQL:      "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
 					PageSize: 1,
-					PageDir:  PageForward,
+					PageDir:  history.PageForward,
 				}},
 				pageWalk: &pageWalk{
 					chainID:  p.pageChains,
@@ -571,28 +559,28 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		}
 		makeDelCP := func(b int64) txOp {
 			return txOp{
-				method: MethodExecuteTx,
+				method: history.MethodExecuteTx,
 				tenant: hotTn,
-				steps:  p.markedIn(hotTn, []Step{{SQL: "DELETE FROM " + cpTable + " WHERE a = $p1 AND b = $p2", Params: []Value{Int64Value(0), Int64Value(b)}}}),
+				steps:  p.markedIn(hotTn, []history.Step{{SQL: "DELETE FROM " + check.CpTable + " WHERE a = $p1 AND b = $p2", Params: []history.Value{history.Int64Value(0), history.Int64Value(b)}}}),
 			}
 		}
 		makeInsCC := func(b int64) txOp {
 			return txOp{
-				method: MethodExecuteTx,
+				method: history.MethodExecuteTx,
 				tenant: hotTn,
-				steps: p.markedIn(hotTn, []Step{{
-					SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) VALUES ($p1, $p2, $p3, $p4, $p5)",
-					Params: []Value{p.newKey(0), Int64Value(0), Int64Value(b), Int64Value(b), p.writer()},
+				steps: p.markedIn(hotTn, []history.Step{{
+					SQL:    "INSERT INTO " + check.CcTable + " (id, a, b, c, w) VALUES ($p1, $p2, $p3, $p4, $p5)",
+					Params: []history.Value{p.newKey(0), history.Int64Value(0), history.Int64Value(b), history.Int64Value(b), p.writer()},
 				}}),
 			}
 		}
 		makeUpdCP := func(rank int64) txOp {
 			return txOp{
-				method: MethodExecuteTx,
+				method: history.MethodExecuteTx,
 				tenant: hotTn,
-				steps: p.markedIn(hotTn, []Step{
-					{SQL: "UPDATE " + cpTable + " SET rank = $p1, w = $p2 WHERE a = $p3 AND b = $p4", Params: []Value{Int64Value(rank), p.writer(), Int64Value(0), Int64Value(0)}},
-					{SQL: "INSERT INTO " + ccPKTable + " (a, b, seq, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(0), Int64Value(1), p.newKey(0), p.writer()}},
+				steps: p.markedIn(hotTn, []history.Step{
+					{SQL: "UPDATE " + check.CpTable + " SET rank = $p1, w = $p2 WHERE a = $p3 AND b = $p4", Params: []history.Value{history.Int64Value(rank), p.writer(), history.Int64Value(0), history.Int64Value(0)}},
+					{SQL: "INSERT INTO " + check.CcPKTable + " (a, b, seq, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(0), history.Int64Value(1), p.newKey(0), p.writer()}},
 				}),
 			}
 		}
@@ -601,8 +589,8 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		l.workers[0].ops = slices.Insert(l.workers[0].ops, at0, makeDelCP(1), makeDelCP(0), makeCCWalk(), makeDelCP(1))
 		l.workers[1].ops = slices.Insert(l.workers[1].ops, at1, makeInsCC(1), makeUpdCP(15), makeInsCC(0), makeUpdCP(25), makeInsCC(1))
 	}
-	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.alterPlan(seed.Rand(streamAlterPlan))})
-	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.columnarPlan(seed.Rand(streamColumnarPlan))})
+	l.workers = append(l.workers, txWorker{entry: history.EntryGRPC, ops: p.alterPlan(seed.Rand(streamAlterPlan))})
+	l.workers = append(l.workers, txWorker{entry: history.EntryGRPC, ops: p.columnarPlan(seed.Rand(streamColumnarPlan))})
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	p.addSchedOps(seed.Rand(streamScheduledShape), &l)
 	p.addConsumerOps(seed.Rand(streamConsumerShape), &l)
@@ -646,13 +634,13 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 			}
 			touches := false
 			for _, st := range op.steps {
-				if strings.Contains(st.SQL, cwWorkStream) {
+				if strings.Contains(st.SQL, check.CwWorkStream) {
 					touches = true
 					break
 				}
 			}
 			for _, em := range op.emits {
-				if em.Stream == cwWorkStream {
+				if em.Stream == check.CwWorkStream {
 					touches = true
 					break
 				}
@@ -678,19 +666,19 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	wqMarker := p.markers + 1
 	wqEvents := make([]loadEvent, 0, 6)
 	for k := range 5 {
-		tag := eventTag(wqMarker, k)
+		tag := check.EventTag(wqMarker, k)
 		pad := max(0, 230-len(tag))
 		payload := append([]byte(tag), slices.Repeat([]byte{byte('a' + k)}, pad)...)
 		wqEvents = append(wqEvents, loadEvent{
-			stream:  cwWorkStream,
-			typ:     cwJobType,
+			stream:  check.CwWorkStream,
+			typ:     check.CwJobType,
 			payload: payload,
 		})
 	}
 	wqEvents = append(wqEvents, loadEvent{
-		stream:  schedStream,
+		stream:  check.SchedStream,
 		typ:     eventTypes[0],
-		payload: []byte(eventTag(wqMarker, 5) + "crash-sched"),
+		payload: []byte(check.EventTag(wqMarker, 5) + "crash-sched"),
 		vis:     visibility{kind: visAfter, after: 5 * time.Second},
 	})
 	w0Tenant, truncated := compactTenant, compactTruncatedTenant()
@@ -698,22 +686,22 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	wqSteps, _ := p.emitSteps(w0Tenant, wqEvents[2:])
 	w0.ops = append(w0.ops,
 		p.rowsAndEventOp(rng, modes, w0Tenant),
-		txOp{method: MethodExecuteTx, steps: p.marked([]Step{
-			{SQL: "UPDATE " + shCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3", Params: []Value{StringValue("crash"), p.writer(), Int64Value(0)}},
-			{SQL: "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{p.newKey(0), StringValue("crash"), UUIDValue("01900000-0000-7000-8000-00000000c0de"), p.writer()}},
+		txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{
+			{SQL: "UPDATE " + check.ShCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.StringValue("crash"), p.writer(), history.Int64Value(0)}},
+			{SQL: "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{p.newKey(0), history.StringValue("crash"), history.UUIDValue("01900000-0000-7000-8000-00000000c0de"), p.writer()}},
 		})},
-		txOp{method: MethodExecuteTx, tenant: truncated, steps: p.markedIn(truncated, truncatedSteps)},
-		txOp{method: MethodExecuteTx, tenant: w0Tenant, steps: p.markedIn(w0Tenant, wqSteps)},
-		p.ddlOp([]Step{{SQL: crashStreamSpec.create()}}),
+		txOp{method: history.MethodExecuteTx, tenant: truncated, steps: p.markedIn(truncated, truncatedSteps)},
+		txOp{method: history.MethodExecuteTx, tenant: w0Tenant, steps: p.markedIn(w0Tenant, wqSteps)},
+		p.ddlOp([]history.Step{{SQL: check.CrashStreamSpec.Create()}}),
 		txOp{
-			method:           MethodExecuteTx,
+			method:           history.MethodExecuteTx,
 			minLatestCatalog: true,
-			steps: p.marked([]Step{{
-				SQL:    "EMIT INTO " + crashStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []Value{StringValue("order.created"), BytesValue([]byte(eventTag(p.markers+1, 0)))},
+			steps: p.marked([]history.Step{{
+				SQL:    "EMIT INTO " + check.CrashStream + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte(check.EventTag(p.markers+1, 0)))},
 			}}),
 		},
-		p.ddlOp([]Step{{SQL: "DROP STREAM " + crashStream}}),
+		p.ddlOp([]history.Step{{SQL: "DROP STREAM " + check.CrashStream}}),
 	)
 
 	// Regular worker 1: first 2 ops + Data Shard atomic table and Stream op +
@@ -728,19 +716,19 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	w1.ops = append(w1.ops, p.rowsAndEventOp(rng, modes, tn))
 	w1.ops = append(w1.ops, p.skipMixOp(rng, skipMixKeyed)...)
 	w1.ops = append(w1.ops,
-		txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
-			{SQL: "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + shCfgTable + " WHERE k = $p3", Params: []Value{p.newKey(0), p.writer(), Int64Value(0)}},
-			{SQL: "INSERT INTO " + ccTable + " (id, a, b, c, w) VALUES ($p1, 0, NULL, 0, $p2)", Params: []Value{p.newKey(1), p.writer()}},
+		txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
+			{SQL: "INSERT INTO " + check.TnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + check.ShCfgTable + " WHERE k = $p3", Params: []history.Value{p.newKey(0), p.writer(), history.Int64Value(0)}},
+			{SQL: "INSERT INTO " + check.CcTable + " (id, a, b, c, w) VALUES ($p1, 0, NULL, 0, $p2)", Params: []history.Value{p.newKey(1), p.writer()}},
 		})},
 	)
 	purgeTn := tenantOnShardOf(tn, "crash-purge-tenant")
 	w1.ops = append(w1.ops,
-		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{p.hotRows(p.tenantTables[0], purgeTn)})},
-		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{{SQL: "PURGE TENANT"}})},
+		txOp{method: history.MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []history.Step{p.hotRows(p.tenantTables[0], purgeTn)})},
+		txOp{method: history.MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []history.Step{{SQL: "PURGE TENANT"}})},
 	)
 	// Worker 2: compact online ALTER TABLE plan (tenanted standard and DROP
 	// COLUMN interactive straddle).
-	w2 := txWorker{entry: EntryGRPC, ops: p.crashAlterPlan()}
+	w2 := txWorker{entry: history.EntryGRPC, ops: p.crashAlterPlan()}
 
 	// Sequential tail: CREATE/EMIT/DROP STREAM ev_crash on shard_0 followed by
 	// a 4.5 KiB write on tn's Data Shard (not shard_0), forcing a checkpoint
@@ -750,30 +738,30 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	// synchronous checkpoint before SIGTERM runs Close's SyncAllTo.
 	tailTable := p.tenantTables[0]
 	tailOps := []txOp{
-		p.ddlOp([]Step{{SQL: crashStreamSpec.create()}}),
+		p.ddlOp([]history.Step{{SQL: check.CrashStreamSpec.Create()}}),
 		{
-			method:           MethodExecuteTx,
+			method:           history.MethodExecuteTx,
 			minLatestCatalog: true,
-			steps: p.marked([]Step{{
-				SQL:    "EMIT INTO " + crashStream + " (type, payload) VALUES ($p1, $p2)",
-				Params: []Value{StringValue("order.created"), BytesValue([]byte(eventTag(p.markers+1, 0)))},
+			steps: p.marked([]history.Step{{
+				SQL:    "EMIT INTO " + check.CrashStream + " (type, payload) VALUES ($p1, $p2)",
+				Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte(check.EventTag(p.markers+1, 0)))},
 			}}),
 		},
-		p.ddlOp([]Step{{SQL: "DROP STREAM " + crashStream}}),
+		p.ddlOp([]history.Step{{SQL: "DROP STREAM " + check.CrashStream}}),
 		{
-			method: MethodExecuteTx,
+			method: history.MethodExecuteTx,
 			tenant: tn,
-			steps: p.markedIn(tn, []Step{{
+			steps: p.markedIn(tn, []history.Step{{
 				SQL:    "INSERT INTO " + tailTable + " " + insertColumns + " VALUES ($p1, $p2, NULL, $p3)",
-				Params: []Value{p.newKey(0), StringValue(fmt.Sprintf("m%d.%s", p.markers+1, strings.Repeat("x", 4500))), Int64Value(startAmount)},
+				Params: []history.Value{p.newKey(0), history.StringValue(fmt.Sprintf("m%d.%s", p.markers+1, strings.Repeat("x", 4500))), history.Int64Value(startAmount)},
 			}}),
 		},
 		{
-			method: MethodExecuteTx,
+			method: history.MethodExecuteTx,
 			tenant: tn,
-			steps: p.markedIn(tn, []Step{{
+			steps: p.markedIn(tn, []history.Step{{
 				SQL:    "INSERT INTO " + tailTable + " " + insertColumns + " VALUES ($p1, $p2, NULL, $p3)",
-				Params: []Value{p.newKey(0), p.writer(), Int64Value(startAmount)},
+				Params: []history.Value{p.newKey(0), p.writer(), history.Int64Value(startAmount)},
 			}}),
 		},
 	}
@@ -808,34 +796,22 @@ func bitmapMemProbeOp() txOp {
 		"UNION " +
 		"SELECT '2' || s || $p3 AS x FROM b5 " +
 		"UNION ALL " +
-		"SELECT w AS x FROM " + bmTable + " WHERE (cat = 0 OR cat = 1) AND (flag = true OR has(tags, 'a'))" +
+		"SELECT w AS x FROM " + check.BmTable + " WHERE (cat = 0 OR cat = 1) AND (flag = true OR has(tags, 'a'))" +
 		") SELECT count(*) FROM u"
-	seedStr := StringValue(strings.Repeat("a", 1023))
-	padStr := StringValue(strings.Repeat("b", 32408))
+	seedStr := history.StringValue(strings.Repeat("a", 1023))
+	padStr := history.StringValue(strings.Repeat("b", 32408))
 	return txOp{
-		method:         MethodQuery,
-		steps:          []Step{{SQL: sql, Params: []Value{seedStr, padStr, padStr}}},
+		method:         history.MethodQuery,
+		steps:          []history.Step{{SQL: sql, Params: []history.Value{seedStr, padStr, padStr}}},
 		bitmapMemProbe: true,
 	}
-}
-
-// createData returns the statement that creates the unindexed table name of the data.
-func createData(name string, ifNotExists bool) string {
-	columns := dataColumns
-	if isTenantTable(name) {
-		columns = tenantDataColumns
-	}
-	if ifNotExists {
-		return "CREATE TABLE IF NOT EXISTS " + name + " " + columns
-	}
-	return "CREATE TABLE " + name + " " + columns
 }
 
 // isIndexedDataTable reports whether the load table name carries single-column
 // bitmap indexes on b and n. t0 and tn0 remain unindexed so every run verifies
 // the row IDs of tables without an index alongside multi-indexed data tables.
 func isIndexedDataTable(name string) bool {
-	return name != "t0" && name != tenantTablePrefix+"0"
+	return name != "t0" && name != check.TenantTablePrefix+"0"
 }
 
 // createDataForLoad returns the CREATE TABLE statement for a data table in
@@ -843,10 +819,10 @@ func isIndexedDataTable(name string) bool {
 // except t0 and tn0.
 func createDataForLoad(name string, ifNotExists bool) string {
 	if !isIndexedDataTable(name) {
-		return createData(name, ifNotExists)
+		return check.CreateData(name, ifNotExists)
 	}
 	columns := indexedDataColumns
-	if isTenantTable(name) {
+	if check.IsTenantTable(name) {
 		columns = tenantIndexedDataColumns
 	}
 	if ifNotExists {
@@ -856,15 +832,15 @@ func createDataForLoad(name string, ifNotExists bool) string {
 }
 
 // dropData returns the statement that drops the table name of the data.
-func dropData(name string, ifExists bool) Step {
+func dropData(name string, ifExists bool) history.Step {
 	if ifExists {
-		return Step{SQL: "DROP TABLE IF EXISTS " + name}
+		return history.Step{SQL: "DROP TABLE IF EXISTS " + name}
 	}
-	return Step{SQL: "DROP TABLE " + name}
+	return history.Step{SQL: "DROP TABLE " + name}
 }
 
 // selectAll returns the statement that reads every row of the table name.
-func selectAll(name string) Step { return Step{SQL: "SELECT * FROM " + name} }
+func selectAll(name string) history.Step { return history.Step{SQL: "SELECT * FROM " + name} }
 
 // next returns the next request of a worker, which reads its random numbers
 // from rng. created is the number of the tables that the setup creates.
@@ -875,7 +851,9 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 	if k < 91 && rng.IntN(2) == 0 {
 		tn = p.tenants[rng.IntN(len(p.tenants))]
 	}
-	batch := func(steps []Step) txOp { return txOp{method: MethodExecuteTx, tenant: tn, steps: steps} }
+	batch := func(steps []history.Step) txOp {
+		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
+	}
 	scope := p.tablesFor(tn)
 	switch {
 	case k < 50:
@@ -900,7 +878,7 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		}) {
 			step.SQL = "CROSS TENANT " + step.SQL
 		}
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{step}}
 	case k < 91:
 		return batch(p.markedIn(tn, p.removal(rng, tn)))
 	case k < 93:
@@ -908,9 +886,9 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		// and tenant access to a shared table.
 		if rng.IntN(2) == 0 {
 			s, _ := p.insert(rng, p.tables[0], 0, "")
-			return txOp{method: MethodExecuteTx, steps: []Step{{SQL: createDataForLoad(p.dropped[0], true)}, s}, probe: true}
+			return txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createDataForLoad(p.dropped[0], true)}, s}, probe: true}
 		}
-		return txOp{method: MethodExecuteTx, tenant: p.tenants[rng.IntN(len(p.tenants))], steps: []Step{selectAll(p.tables[0])}, probe: true}
+		return txOp{method: history.MethodExecuteTx, tenant: p.tenants[rng.IntN(len(p.tenants))], steps: []history.Step{selectAll(p.tables[0])}, probe: true}
 	case k < 96:
 		// A table that the setup does not create, or the last table that it
 		// creates, so that some of the creates find the name taken.
@@ -918,7 +896,7 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		if rng.IntN(3) == 0 {
 			name = p.tenantTables[setupTenantTables-1+rng.IntN(len(p.tenantTables)-setupTenantTables+1)]
 		}
-		return p.ddlOp([]Step{{SQL: createDataForLoad(name, rng.IntN(2) == 0)}})
+		return p.ddlOp([]history.Step{{SQL: createDataForLoad(name, rng.IntN(2) == 0)}})
 	}
 	return p.ddlOp(p.dropOrCreate(rng))
 }
@@ -927,31 +905,31 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 // newly created permanent table so post-DDL reads and writes are exercised both
 // with and without x-osmia-min-catalog-version.
 func (p *planner) postDDLFollowUp(rng *rand.Rand, op txOp) (txOp, bool) {
-	if op.method != MethodExecuteTx || len(op.steps) != 1 || !strings.HasPrefix(op.steps[0].SQL, "CREATE TABLE ") {
+	if op.method != history.MethodExecuteTx || len(op.steps) != 1 || !strings.HasPrefix(op.steps[0].SQL, "CREATE TABLE ") {
 		return txOp{}, false
 	}
-	name := createdTable(op.steps[0].SQL)
+	name := check.CreatedTable(op.steps[0].SQL)
 	if name == "" || slices.Contains(p.dropped, name) {
 		return txOp{}, false
 	}
 	tn := ""
-	if isTenantTable(name) {
+	if check.IsTenantTable(name) {
 		tn = p.tenants[rng.IntN(len(p.tenants))]
 	}
 	minLatest := rng.IntN(2) == 0
 	if rng.IntN(2) == 0 {
 		return txOp{
-			method:           MethodQuery,
+			method:           history.MethodQuery,
 			tenant:           tn,
-			steps:            []Step{{SQL: "SELECT * FROM " + name + " WHERE k = $p1", Params: []Value{p.hotKey(rng)}}},
+			steps:            []history.Step{{SQL: "SELECT * FROM " + name + " WHERE k = $p1", Params: []history.Value{p.hotKey(rng)}}},
 			minLatestCatalog: minLatest,
 		}, true
 	}
 	ins, _ := p.insert(rng, name, 0, tn)
 	return txOp{
-		method:           MethodExecuteTx,
+		method:           history.MethodExecuteTx,
 		tenant:           tn,
-		steps:            p.markedIn(tn, []Step{ins}),
+		steps:            p.markedIn(tn, []history.Step{ins}),
 		minLatestCatalog: minLatest,
 	}, true
 }
@@ -959,10 +937,10 @@ func (p *planner) postDDLFollowUp(rng *rand.Rand, op txOp) (txOp, bool) {
 // removal returns statements that remove rows in a batch with the tenant ID
 // tn, or with none when tn is "": a truncate of a table in scope, or a purge
 // of tn when tn is non-empty. An insert into the same table sometimes follows.
-func (p *planner) removal(rng *rand.Rand, tn string) []Step {
+func (p *planner) removal(rng *rand.Rand, tn string) []history.Step {
 	if tn == "" {
 		name := p.tables[rng.IntN(len(p.tables))]
-		steps := []Step{{SQL: "TRUNCATE TABLE " + name}}
+		steps := []history.Step{{SQL: "TRUNCATE TABLE " + name}}
 		if rng.IntN(2) == 0 {
 			s, _ := p.insert(rng, name, 0, "")
 			steps = append(steps, s)
@@ -970,11 +948,11 @@ func (p *planner) removal(rng *rand.Rand, tn string) []Step {
 		return steps
 	}
 	name := p.tenantTables[rng.IntN(len(p.tenantTables))]
-	var steps []Step
+	var steps []history.Step
 	if rng.IntN(2) == 0 {
-		steps = []Step{{SQL: "PURGE TENANT"}}
+		steps = []history.Step{{SQL: "PURGE TENANT"}}
 	} else {
-		steps = []Step{{SQL: "TRUNCATE TABLE " + name}}
+		steps = []history.Step{{SQL: "TRUNCATE TABLE " + name}}
 	}
 	if rng.IntN(2) == 0 {
 		s, _ := p.insert(rng, name, 0, tn)
@@ -985,15 +963,15 @@ func (p *planner) removal(rng *rand.Rand, tn string) []Step {
 
 // dropOrCreate returns pure DDL statements that drop or create a table of
 // p.dropped.
-func (p *planner) dropOrCreate(rng *rand.Rand) []Step {
+func (p *planner) dropOrCreate(rng *rand.Rand) []history.Step {
 	name := p.dropped[rng.IntN(len(p.dropped))]
 	switch k := rng.IntN(100); {
 	case k < 35:
-		return []Step{dropData(name, rng.IntN(2) == 0)}
+		return []history.Step{dropData(name, rng.IntN(2) == 0)}
 	case k < 75:
-		return []Step{{SQL: createDataForLoad(name, rng.IntN(2) == 0)}}
+		return []history.Step{{SQL: createDataForLoad(name, rng.IntN(2) == 0)}}
 	}
-	return []Step{dropData(name, true), {SQL: createDataForLoad(name, false)}}
+	return []history.Step{dropData(name, true), {SQL: createDataForLoad(name, false)}}
 }
 
 // tablesFor returns the data tables in the scope of tn: tenantTables when tn
@@ -1022,30 +1000,20 @@ func (p *planner) tableFor(rng *rand.Rand, tn string) string {
 func (p *planner) all() []string { return slices.Concat(p.tables, p.dropped, p.tenantTables) }
 
 // hotKey returns a hot key.
-func (p *planner) hotKey(rng *rand.Rand) Value { return Int64Value(int64(rng.IntN(p.hot))) }
+func (p *planner) hotKey(rng *rand.Rand) history.Value {
+	return history.Int64Value(int64(rng.IntN(p.hot)))
+}
 
 // writer returns the value of the column w that the next batch writes.
-func (p *planner) writer() Value { return writerValue(p.markers + 1) }
+func (p *planner) writer() history.Value { return writerValue(p.markers + 1) }
 
 // writerValue returns the value of the column w that the transaction with
 // the marker m writes: "m" and the marker, which writerMarker reads back.
-func writerValue(m int64) Value {
+func writerValue(m int64) history.Value {
 	if m%longWriterEvery != 0 {
-		return StringValue(fmt.Sprintf("m%d", m))
+		return history.StringValue(fmt.Sprintf("m%d", m))
 	}
-	return StringValue(fmt.Sprintf("m%d.%s", m, strings.Repeat("w", longWriterBytes)))
-}
-
-// writerMarker returns the marker of the batch that wrote the value w of the
-// column w, which writer returned. ok is false for another value.
-func writerMarker(w string) (int64, bool) {
-	text, ok := strings.CutPrefix(w, "m")
-	if !ok {
-		return 0, false
-	}
-	text, _, _ = strings.Cut(text, ".")
-	m, err := strconv.ParseInt(text, 10, 64)
-	return m, err == nil
+	return history.StringValue(fmt.Sprintf("m%d.%s", m, strings.Repeat("w", longWriterBytes)))
 }
 
 // The batches of each longWriterEvery markers write a column w of
@@ -1058,8 +1026,8 @@ const (
 )
 
 // reads returns one or two statements that read tables of names.
-func (p *planner) reads(rng *rand.Rand, names []string) []Step {
-	steps := []Step{p.read(rng, names)}
+func (p *planner) reads(rng *rand.Rand, names []string) []history.Step {
+	steps := []history.Step{p.read(rng, names)}
 	if rng.IntN(3) == 0 {
 		steps = append(steps, p.read(rng, names))
 	}
@@ -1069,7 +1037,7 @@ func (p *planner) reads(rng *rand.Rand, names []string) []Step {
 // read returns a statement that reads a whole table of names, or a range of
 // the keys of such a table: of the hot keys, or of the keys of the batches
 // alone.
-func (p *planner) read(rng *rand.Rand, names []string) Step {
+func (p *planner) read(rng *rand.Rand, names []string) history.Step {
 	name := names[rng.IntN(len(names))]
 	if rng.IntN(2) == 0 {
 		return selectAll(name)
@@ -1080,7 +1048,7 @@ func (p *planner) read(rng *rand.Rand, names []string) Step {
 		lo = uniqueKeys + int64(rng.IntN(int(p.markers+1)*rowsPerBatch))
 		hi = lo + 4*rowsPerBatch
 	}
-	return Step{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(lo), Int64Value(hi)}}
+	return history.Step{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(lo), history.Int64Value(hi)}}
 }
 
 // writes returns statements that write rows in a batch with the tenant ID
@@ -1090,11 +1058,11 @@ func (p *planner) read(rng *rand.Rand, names []string) Step {
 // amount of a hot row, or a delete of a hot row. Without a tenant ID, the
 // statements on a hot key of a table with a tenant column write the row of
 // each tenant at that key.
-func (p *planner) writes(rng *rand.Rand, tn string) []Step {
+func (p *planner) writes(rng *rand.Rand, tn string) []history.Step {
 	name := p.tableFor(rng, tn)
 	switch k := rng.IntN(100); {
 	case k < 50:
-		var steps []Step
+		var steps []history.Step
 		row := 0
 		all := p.tablesFor(tn)
 		for range 1 + rng.IntN(2) {
@@ -1104,33 +1072,33 @@ func (p *planner) writes(rng *rand.Rand, tn string) []Step {
 		}
 		return steps
 	case k < 75:
-		amount := Int64Value(int64(1 + rng.IntN(10)))
-		return []Step{
-			{SQL: "UPDATE " + name + " SET n = n - $p1, w = $p2 WHERE k = $p3", Params: []Value{amount, p.writer(), p.hotKey(rng)}},
-			{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []Value{amount, p.writer(), p.hotKey(rng)}},
+		amount := history.Int64Value(int64(1 + rng.IntN(10)))
+		return []history.Step{
+			{SQL: "UPDATE " + name + " SET n = n - $p1, w = $p2 WHERE k = $p3", Params: []history.Value{amount, p.writer(), p.hotKey(rng)}},
+			{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{amount, p.writer(), p.hotKey(rng)}},
 		}
 	case k < 88:
-		amount := Int64Value(int64(rng.IntN(11) - 5))
+		amount := history.Int64Value(int64(rng.IntN(11) - 5))
 		if rng.IntN(3) == 0 {
-			return []Step{{SQL: "UPDATE " + name + " SET b = $p1, n = n + $p2, w = $p3 WHERE k = $p4", Params: []Value{bmFlag(rng), amount, p.writer(), p.hotKey(rng)}}}
+			return []history.Step{{SQL: "UPDATE " + name + " SET b = $p1, n = n + $p2, w = $p3 WHERE k = $p4", Params: []history.Value{bmFlag(rng), amount, p.writer(), p.hotKey(rng)}}}
 		}
-		return []Step{{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []Value{amount, p.writer(), p.hotKey(rng)}}}
+		return []history.Step{{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{amount, p.writer(), p.hotKey(rng)}}}
 	case k < 92:
-		return []Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = $p3", Params: []Value{NullValue(), p.writer(), p.hotKey(rng)}}}
+		return []history.Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.NullValue(), p.writer(), p.hotKey(rng)}}}
 	}
-	return []Step{{SQL: "DELETE FROM " + name + " WHERE k = $p1", Params: []Value{p.hotKey(rng)}}}
+	return []history.Step{{SQL: "DELETE FROM " + name + " WHERE k = $p1", Params: []history.Value{p.hotKey(rng)}}}
 }
 
 // hotRows returns a statement that inserts a row at each hot key into name,
 // scoped to tn when non-empty.
-func (p *planner) hotRows(name, _ string) Step {
+func (p *planner) hotRows(name, _ string) history.Step {
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for k := range p.hot {
-		tuples = append(tuples, "("+paramMarks(len(params), 4)+")")
-		params = append(params, Int64Value(int64(k)), p.writer(), NullValue(), Int64Value(startAmount))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), 4)+")")
+		params = append(params, history.Int64Value(int64(k)), p.writer(), history.NullValue(), history.Int64Value(startAmount))
 	}
-	return Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // insert returns a statement that inserts one or two rows into the table
@@ -1140,127 +1108,60 @@ func (p *planner) hotRows(name, _ string) Step {
 // In a batch with a tenant ID, an insert into a table with a tenant column
 // leaves out the tenant column, which the server fills. Without one, each
 // row gets a tenant ID of the load.
-func (p *planner) insert(rng *rand.Rand, name string, row int, tn string) (Step, int) {
+func (p *planner) insert(rng *rand.Rand, name string, row int, tn string) (history.Step, int) {
 	n := 1 + rng.IntN(2)
 	marker := p.markers + 1
 	columns := insertColumns
-	withTenant := isTenantTable(name) && tn == ""
+	withTenant := check.IsTenantTable(name) && tn == ""
 	if withTenant {
 		columns = tenantInsertColumns
 	}
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for j := range n {
-		k := Int64Value(int64(uniqueKeys) + marker*rowsPerBatch + int64(row+j))
+		k := history.Int64Value(int64(uniqueKeys) + marker*rowsPerBatch + int64(row+j))
 		if rng.IntN(4) == 0 {
 			k = p.hotKey(rng)
 		}
-		b := NullValue()
+		b := history.NullValue()
 		if v := rng.IntN(3); v > 0 {
-			b = BoolValue(v == 1)
+			b = history.BoolValue(v == 1)
 		}
 		if withTenant {
-			tuples = append(tuples, "("+paramMarks(len(params), 5)+")")
-			params = append(params, StringValue(p.tenants[rng.IntN(len(p.tenants))]))
+			tuples = append(tuples, "("+check.ParamMarks(len(params), 5)+")")
+			params = append(params, history.StringValue(p.tenants[rng.IntN(len(p.tenants))]))
 		} else {
-			tuples = append(tuples, "("+paramMarks(len(params), 4)+")")
+			tuples = append(tuples, "("+check.ParamMarks(len(params), 4)+")")
 		}
-		params = append(params, k, p.writer(), b, Int64Value(startAmount))
+		params = append(params, k, p.writer(), b, history.Int64Value(startAmount))
 	}
-	return Step{SQL: "INSERT INTO " + name + " " + columns + " VALUES " + strings.Join(tuples, ", "), Params: params}, n
+	return history.Step{SQL: "INSERT INTO " + name + " " + columns + " VALUES " + strings.Join(tuples, ", "), Params: params}, n
 }
 
 // ddlMarkerKey returns the idempotency key that carries the marker m of a
 // DDL batch.
 func ddlMarkerKey(m int64) string {
-	return fmt.Sprintf("%s%d", ddlMarkerPrefix, m)
-}
-
-// parseDDLMarker returns the marker of the idempotency key key when it has
-// ddlMarkerPrefix.
-func parseDDLMarker(key string) (int64, bool) {
-	rest, ok := strings.CutPrefix(key, ddlMarkerPrefix)
-	if !ok {
-		return 0, false
-	}
-	m, err := strconv.ParseInt(rest, 10, 64)
-	if err != nil || m <= 0 {
-		return 0, false
-	}
-	return m, true
-}
-
-// markerStep returns the statement that inserts the marker m into markerTable.
-func markerStep(m int64) Step {
-	return Step{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(m)}}
-}
-
-// markerStepIn returns the statement that inserts the marker m into the
-// marker table of the tenant ref tn (tenantMarkerTableOf) when tn is
-// non-empty, or into markerTable otherwise.
-func markerStepIn(tn string, m int64) Step {
-	if tn != "" {
-		return Step{SQL: "INSERT INTO " + tenantMarkerTableOf(tn) + " (id) VALUES ($p1)", Params: []Value{Int64Value(m)}}
-	}
-	return markerStep(m)
-}
-
-// tenantMarkerTableOf returns the table of the markers of the batches with
-// the tenant ref tn: tenantMarkerTable for h_tenant, and the marker table of
-// the tenant type of tn in the load of the tenant types for another type.
-// Each has the columns of tenantMarkerTable.
-func tenantMarkerTableOf(tn string) string {
-	name := refTypeName(tn)
-	if name == tenantTypeName {
-		return tenantMarkerTable
-	}
-	return ktMarkerPrefix + strings.TrimPrefix(name, "h_")
-}
-
-// tenantMarkerTables returns the tables of the markers of the batches with a
-// tenant, of each tenant type of tenantTypes.
-func tenantMarkerTables() []string {
-	out := make([]string, 0, len(tenantTypes))
-	for _, tt := range tenantTypes {
-		out = append(out, tenantMarkerTableOf(tt.name+tenantRefSep))
-	}
-	return out
-}
-
-// isMarkerTable reports whether name is markerTable or a table of
-// tenantMarkerTables.
-func isMarkerTable(name string) bool {
-	return name == markerTable || slices.Contains(tenantMarkerTables(), name)
-}
-
-// isMarkerInsert reports whether the statement sql inserts a marker.
-func isMarkerInsert(sql string) bool {
-	rest, ok := strings.CutPrefix(sql, "INSERT INTO ")
-	if !ok {
-		return false
-	}
-	name, _, _ := strings.Cut(rest, " ")
-	return isMarkerTable(name)
+	return fmt.Sprintf("%s%d", check.DdlMarkerPrefix, m)
 }
 
 // marked returns steps with the insert of the next marker at the end.
-func (p *planner) marked(steps []Step) []Step {
+func (p *planner) marked(steps []history.Step) []history.Step {
 	p.markers++
-	return append(steps, markerStep(p.markers))
+	return append(steps, check.MarkerStep(p.markers))
 }
 
 // markedIn returns steps with the insert of the next marker at the end in
 // the scope of tn.
-func (p *planner) markedIn(tn string, steps []Step) []Step {
+func (p *planner) markedIn(tn string, steps []history.Step) []history.Step {
 	p.markers++
-	return append(steps, markerStepIn(tn, p.markers))
+	return append(steps, check.MarkerStepIn(tn, p.markers))
 }
 
 // ddlOp returns an ExecuteTx request for pure DDL steps, identified by a
 // DDL marker idempotency key.
-func (p *planner) ddlOp(steps []Step) txOp {
+func (p *planner) ddlOp(steps []history.Step) txOp {
 	p.markers++
-	return txOp{method: MethodExecuteTx, steps: steps, key: ddlMarkerKey(p.markers)}
+	return txOp{method: history.MethodExecuteTx, steps: steps, key: ddlMarkerKey(p.markers)}
 }
 
 // finalReads returns the requests that read every table of the load after
@@ -1270,11 +1171,11 @@ func (p *planner) ddlOp(steps []Step) txOp {
 // The Query of a table with a tenant column is a CROSS TENANT query.
 func (l txLoad) finalReads() []txOp {
 	var ops []txOp
-	for _, name := range slices.Concat([]string{markerTable}, l.tables, l.dropped) {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
+	for _, name := range slices.Concat([]string{check.MarkerTable}, l.tables, l.dropped) {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{selectAll(name)}})
 	}
-	for _, name := range slices.Concat([]string{tenantMarkerTable}, l.tenantTables) {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
+	for _, name := range slices.Concat([]string{check.TenantMarkerTable}, l.tenantTables) {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
 	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)), ktFinalReads(), columnarFinalReads())
 }
@@ -1305,10 +1206,10 @@ func (c *serverClient) connect() error {
 	var protocols http.Protocols
 	var opts []connecthttp.Option
 	switch c.entry {
-	case EntryGRPC:
+	case history.EntryGRPC:
 		protocols.SetUnencryptedHTTP2(true)
 		opts = append(opts, connecthttp.WithGRPC())
-	case EntryHTTPJSON:
+	case history.EntryHTTPJSON:
 		protocols.SetHTTP1(true)
 		opts = append(opts, connecthttp.WithProtoJSON())
 	default:
@@ -1399,9 +1300,9 @@ func catalogRequest(in *osmiav1.ExecuteTxRequest) bool {
 // send sends req, and returns the response. It sends a Transaction with the
 // statements of req, the last CommitSteps of them in CommitTx.steps, and
 // commits it.
-func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error) {
+func (c *serverClient) send(ctx context.Context, req *history.Request) (*history.Response, error) {
 	switch req.Method {
-	case MethodTransaction:
+	case history.MethodTransaction:
 		tx := txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds, readOnly: req.ReadOnly, commitSteps: req.CommitSteps}
 		if req.Key != "" {
 			// A fingerprint without a key is no request of the API: a
@@ -1415,13 +1316,13 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if run.err != nil {
 			return nil, run.err
 		}
-		return &Response{Results: run.results, Replayed: run.replayed}, nil
-	case MethodExecuteTx:
+		return &history.Response{Results: run.results, Replayed: run.replayed}, nil
+	case history.MethodExecuteTx:
 		settlements, err := settlementSteps(req.Settlements)
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: requestTenant(req.Tenant), IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly, DryRun: req.DryRun}
+		in := &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(req.Tenant), IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly, DryRun: req.DryRun}
 		for _, s := range req.Steps {
 			step, err := protoStep(s)
 			if err != nil {
@@ -1438,7 +1339,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		res := &Response{Replayed: out.GetReplayed()}
+		res := &history.Response{Replayed: out.GetReplayed()}
 		if vals := info.ResponseHeader().Values("x-osmia-catalog-version"); len(vals) > 0 {
 			res.CatalogVersion = vals[0]
 		}
@@ -1460,11 +1361,11 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			res.Results = append(res.Results, sr)
 		}
 		return res, nil
-	case MethodQuery:
+	case history.MethodQuery:
 		if len(req.Steps) != 1 {
 			return nil, fmt.Errorf("a Query has %d statements, and the harness sends a Query with one", len(req.Steps))
 		}
-		params, err := protoParams(req.Steps[0].Params)
+		params, err := sqlmodel.ProtoParams(req.Steps[0].Params)
 		if err != nil {
 			return nil, err
 		}
@@ -1475,7 +1376,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		stream, err := c.db.Query(callCtx, &osmiav1.QueryRequest{
 			Sql:       req.Steps[0].SQL,
 			Params:    params,
-			Tenant:    requestTenant(req.Tenant),
+			Tenant:    check.RequestTenant(req.Tenant),
 			PageSize:  req.Steps[0].PageSize,
 			PageToken: req.Steps[0].PageToken,
 		})
@@ -1509,7 +1410,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		}
 		sr.NextPageToken = nextTok
 		sr.PrevPageToken = prevTok
-		return &Response{Results: []StepResult{sr}}, nil
+		return &history.Response{Results: []history.StepResult{sr}}, nil
 	}
 	return nil, fmt.Errorf("the harness has no request with the method %q", req.Method)
 }
@@ -1569,16 +1470,13 @@ var notRun = map[string]bool{
 // does not cause. It is a defect in the load, or in the server.
 var errUnexpected = errors.New("the server answered with an error that the load does not cause")
 
-// codeInternal is the code of an error of a defect in the DB.
-var codeInternal = connect.CodeInternal.String()
-
 // outcomeOf returns the outcome of a request that ended with err, and the
 // code and the reason of the error. An error with the code INTERNAL has an
 // unknown outcome: the checkers report it. outcomeOf returns an error that
 // wraps errUnexpected for an error that the load does not cause.
-func outcomeOf(err error) (o Outcome, code, reason string, _ error) {
+func outcomeOf(err error) (o history.Outcome, code, reason string, _ error) {
 	if err == nil {
-		return OK, "", "", nil
+		return history.OK, "", "", nil
 	}
 	ce, ok := errors.AsType[*connect.Error](err)
 	if !ok || !ce.IsRemote() {
@@ -1586,7 +1484,7 @@ func outcomeOf(err error) (o Outcome, code, reason string, _ error) {
 		// error of the transport, the limit of the request, or a response
 		// that ends in the middle because the server process ended. The
 		// request can have run.
-		return Unknown, "", "", nil
+		return history.Unknown, "", "", nil
 	}
 	reason, rerr := reasonOf(ce)
 	if rerr != nil {
@@ -1595,16 +1493,16 @@ func outcomeOf(err error) (o Outcome, code, reason string, _ error) {
 	code = ce.Code().String()
 	switch {
 	case notRun[reason]:
-		return Fail, code, reason, nil
+		return history.Fail, code, reason, nil
 	case reason == reasons.CommitResultUnknown.Reason():
-		return Unknown, code, reason, nil
+		return history.Unknown, code, reason, nil
 	case reason != "" || ce.Code() == connect.CodeUnimplemented || ce.Code() == connect.CodeInvalidArgument:
 		return "", "", "", fmt.Errorf("%w: %w", errUnexpected, err)
 	}
 	// An error with no reason comes from the transport, from the limit of
 	// the request, or from a defect of the server. The request can have
 	// run.
-	return Unknown, code, "", nil
+	return history.Unknown, code, "", nil
 }
 
 // reasonAndLimitOf returns the reason and metadata "limit" field of the error
@@ -1651,8 +1549,8 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 	receipts := receiptKeeper{}
 	for _, p := range ops {
 		e := entry
-		if p.method == MethodTransaction {
-			e = EntryGRPC
+		if p.method == history.MethodTransaction {
+			e = history.EntryGRPC
 		}
 		c, ok := clients[e]
 		if !ok {
@@ -1672,7 +1570,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 		if p.minLatestCatalog && lastCatalogVersion != "" {
 			p.minCatalogVersion = lastCatalogVersion
 		}
-		if p.pageWalk != nil && p.method != MethodTransaction {
+		if p.pageWalk != nil && p.method != history.MethodTransaction {
 			ver, err := c.sendPageWalk(ctx, life, w, p, rec)
 			if err != nil {
 				return err
@@ -1693,7 +1591,7 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 		}
 		again := p
 		again.cut, again.wait = nil, 0
-		for n := 0; o == Unknown && p.key != "" && n < maxResends; n++ {
+		for n := 0; o == history.Unknown && p.key != "" && n < maxResends; n++ {
 			if p.minLatestCatalog && lastCatalogVersion != "" {
 				again.minCatalogVersion = lastCatalogVersion
 			}
@@ -1715,16 +1613,16 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 // returns the one of the request that its client sent between its
 // statements. After a cut of its connections, the client connects again for
 // its next request.
-func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, string, *Response, error) {
+func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (history.Outcome, string, *history.Response, error) {
 	end, ver, err := c.sendOpEnd(ctx, life, w, p, rec)
-	return Outcome(end.Type), ver, end.Response, err
+	return history.Outcome(end.Type), ver, end.Response, err
 }
 
 // sendOpEnd sends the request p as sendOp does, and returns the end of the
 // request that it records, with the reason of its error, and the catalog
 // version header.
-func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *recorder) (Event, string, error) {
-	req := &Request{
+func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *recorder) (history.Event, string, error) {
+	req := &history.Request{
 		Method:            p.method,
 		EntryPoint:        c.entry,
 		Life:              life,
@@ -1746,16 +1644,16 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *
 		Planned:           p.planned && p.straddle == "",
 		FailsWith:         p.failsWith,
 	}
-	if p.method != MethodTransaction {
+	if p.method != history.MethodTransaction {
 		req.Steps = p.steps
 	}
 	op, err := rec.request(w, req)
 	if err != nil {
-		return Event{}, "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
+		return history.Event{}, "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
 	}
-	var end Event
+	var end history.Event
 	var ver string
-	if p.method == MethodTransaction {
+	if p.method == history.MethodTransaction {
 		between := func() error { return nil }
 		if p.between != nil {
 			between = func() error {
@@ -1781,12 +1679,12 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *
 		end, err = c.sendRequest(ctx, req, p)
 	}
 	if err != nil {
-		return Event{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+		return history.Event{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 	}
 	rec.answer(op, w, end)
 	if end.Cut {
 		if err := c.reconnect(); err != nil {
-			return Event{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+			return history.Event{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}
 	}
 	if end.Response != nil && end.Response.CatalogVersion != "" {
@@ -1805,9 +1703,9 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 		maxPages = 8
 	}
 	latestVer := p.minCatalogVersion
-	if p.method == MethodQuery {
+	if p.method == history.MethodQuery {
 		step := base
-		step.PageDir = PageForward
+		step.PageDir = history.PageForward
 		var lastPrev, sampleTok string
 		betweenRan := false
 		runBetween := func() error {
@@ -1833,11 +1731,11 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 				runtime.Gosched()
 			}
 			cur := txOp{
-				method:            MethodQuery,
+				method:            history.MethodQuery,
 				tenant:            p.tenant,
 				planned:           p.planned,
 				minCatalogVersion: latestVer,
-				steps:             []Step{step},
+				steps:             []history.Step{step},
 				pageChain:         pw.chainID,
 			}
 			o, ver, res, err := c.sendOp(ctx, life, w, cur, rec)
@@ -1847,7 +1745,7 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 			if ver != "" {
 				latestVer = ver
 			}
-			if o != OK || res == nil || len(res.Results) != 1 {
+			if o != history.OK || res == nil || len(res.Results) != 1 {
 				if err := runBetween(); err != nil {
 					return latestVer, err
 				}
@@ -1867,7 +1765,7 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 				break
 			}
 			step.PageToken = sr.NextPageToken
-			step.PageDir = PageForward
+			step.PageDir = history.PageForward
 		}
 		if err := runBetween(); err != nil {
 			return latestVer, err
@@ -1875,17 +1773,17 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 		if pw.backward && lastPrev != "" {
 			step := base
 			step.PageToken = lastPrev
-			step.PageDir = PageBackward
+			step.PageDir = history.PageBackward
 			for page := 0; page < maxPages; page++ {
 				if pw.yield {
 					runtime.Gosched()
 				}
 				cur := txOp{
-					method:            MethodQuery,
+					method:            history.MethodQuery,
 					tenant:            p.tenant,
 					planned:           p.planned,
 					minCatalogVersion: latestVer,
-					steps:             []Step{step},
+					steps:             []history.Step{step},
 					pageChain:         pw.chainID,
 				}
 				o, ver, res, err := c.sendOp(ctx, life, w, cur, rec)
@@ -1895,7 +1793,7 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 				if ver != "" {
 					latestVer = ver
 				}
-				if o != OK || res == nil || len(res.Results) != 1 {
+				if o != history.OK || res == nil || len(res.Results) != 1 {
 					return latestVer, nil
 				}
 				sr := res.Results[0]
@@ -1907,38 +1805,38 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 		}
 		if pw.useMarkerToken {
 			probeStep := base
-			probeStep.PageToken = pageTokenMarker
-			probeStep.PageDir = PageForward
+			probeStep.PageToken = check.PageTokenMarker
+			probeStep.PageDir = history.PageForward
 			if _, _, _, err := c.sendOp(ctx, life, w, txOp{
-				method:    MethodQuery,
+				method:    history.MethodQuery,
 				tenant:    p.tenant,
-				steps:     []Step{probeStep},
+				steps:     []history.Step{probeStep},
 				pageProbe: true,
 			}, rec); err != nil {
 				return latestVer, err
 			}
 		} else if pw.labelProbe != nil {
-			probeStep := Step{SQL: base.SQL, Params: pw.labelProbe, PageSize: base.PageSize, PageDir: PageForward}
+			probeStep := history.Step{SQL: base.SQL, Params: pw.labelProbe, PageSize: base.PageSize, PageDir: history.PageForward}
 			if _, _, _, err := c.sendOp(ctx, life, w, txOp{
-				method:    MethodQuery,
+				method:    history.MethodQuery,
 				tenant:    p.tenant,
-				steps:     []Step{probeStep},
+				steps:     []history.Step{probeStep},
 				pageProbe: true,
 			}, rec); err != nil {
 				return latestVer, err
 			}
 		} else if pw.invalidProbeSQL != "" && sampleTok != "" {
-			probeStep := Step{
+			probeStep := history.Step{
 				SQL:       pw.invalidProbeSQL,
 				Params:    base.Params,
 				PageSize:  base.PageSize,
 				PageToken: sampleTok,
-				PageDir:   PageForward,
+				PageDir:   history.PageForward,
 			}
 			if _, _, _, err := c.sendOp(ctx, life, w, txOp{
-				method:    MethodQuery,
+				method:    history.MethodQuery,
 				tenant:    p.tenant,
-				steps:     []Step{probeStep},
+				steps:     []history.Step{probeStep},
 				pageProbe: true,
 			}, rec); err != nil {
 				return latestVer, err
@@ -1950,34 +1848,34 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 	// page for prev_page_token) via Query, then send multiple paginated SqlSteps
 	// in one ExecuteTx on a single snapshot.
 	seed1 := base
-	seed1.PageDir = PageForward
-	o, _, res1, err := c.sendOp(ctx, life, w, txOp{method: MethodQuery, tenant: p.tenant, steps: []Step{seed1}}, rec)
+	seed1.PageDir = history.PageForward
+	o, _, res1, err := c.sendOp(ctx, life, w, txOp{method: history.MethodQuery, tenant: p.tenant, steps: []history.Step{seed1}}, rec)
 	if err != nil {
 		return latestVer, err
 	}
-	steps := []Step{seed1}
-	if o == OK && res1 != nil && len(res1.Results) == 1 && res1.Results[0].NextPageToken != "" {
+	steps := []history.Step{seed1}
+	if o == history.OK && res1 != nil && len(res1.Results) == 1 && res1.Results[0].NextPageToken != "" {
 		tok1 := res1.Results[0].NextPageToken
 		step2 := base
 		step2.PageToken = tok1
-		step2.PageDir = PageForward
+		step2.PageDir = history.PageForward
 		steps = append(steps, step2)
 		if pw.backward {
-			o2, _, res2, err := c.sendOp(ctx, life, w, txOp{method: MethodQuery, tenant: p.tenant, steps: []Step{step2}}, rec)
+			o2, _, res2, err := c.sendOp(ctx, life, w, txOp{method: history.MethodQuery, tenant: p.tenant, steps: []history.Step{step2}}, rec)
 			if err != nil {
 				return latestVer, err
 			}
-			if o2 == OK && res2 != nil && len(res2.Results) == 1 && res2.Results[0].PrevPageToken != "" {
+			if o2 == history.OK && res2 != nil && len(res2.Results) == 1 && res2.Results[0].PrevPageToken != "" {
 				step3 := base
 				step3.PageToken = res2.Results[0].PrevPageToken
-				step3.PageDir = PageBackward
+				step3.PageDir = history.PageBackward
 				steps = append(steps, step3)
 			}
 		}
 	}
 	steps = append(steps, pw.trailing...)
 	_, ver, _, err := c.sendOp(ctx, life, w, txOp{
-		method:   MethodExecuteTx,
+		method:   history.MethodExecuteTx,
 		tenant:   p.tenant,
 		steps:    steps,
 		cut:      p.cut,
@@ -1989,27 +1887,17 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 	return latestVer, err
 }
 
-// hasPagedStep reports whether any step in steps has pagination enabled.
-func hasPagedStep(steps []Step) bool {
-	for _, s := range steps {
-		if s.PageSize > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // sendRequest sends the batch or the Query req of p, and returns the end of
 // its operation. With the cut of p, it cuts the connections of the client
 // after the delay of the cut, when the request has not ended then.
-func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (Event, error) {
+func (c *serverClient) sendRequest(ctx context.Context, req *history.Request, p txOp) (history.Event, error) {
 	opCtx, cancel := ctx, context.CancelFunc(func() {})
 	if p.limit > 0 {
 		//testcheck:allow the client gives up on the request at its limit, as a client of the DB does, so that the outcome is unknown
 		opCtx, cancel = context.WithTimeout(ctx, p.limit)
 	}
 	defer cancel()
-	tenantPaged := req.Tenant != "" && hasPagedStep(req.Steps)
+	tenantPaged := req.Tenant != "" && check.HasPagedStep(req.Steps)
 	if p.cut == nil {
 		res, sendErr := c.send(opCtx, req)
 		if end, ok, err := expectedFailureEnd(sendErr, false, req); ok || err != nil {
@@ -2026,7 +1914,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	cut := !stop()
 	if cut {
 		if err := <-cutErr; err != nil {
-			return Event{}, err
+			return history.Event{}, err
 		}
 	}
 	if end, ok, err := expectedFailureEnd(sendErr, cut, req); ok || err != nil {
@@ -2049,11 +1937,11 @@ func (p txOp) sizeLimit() string {
 // cut its connection while the request ran. sizeLimit, when it is not "",
 // is the limit of the error SIZE_LIMIT_EXCEEDED with which the request can
 // fail by its plan.
-func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe bool, sizeLimit string, tenantPaged bool) (Event, error) {
+func requestEnd(res *history.Response, sendErr error, cut, probe, refusal, pageProbe bool, sizeLimit string, tenantPaged bool) (history.Event, error) {
 	if sizeLimit != "" {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 			if r, lim, rerr := reasonAndLimitOf(ce); rerr == nil && r == reasons.SizeLimitExceeded.Reason() && lim == sizeLimit {
-				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, ErrorLimit: lim, Cut: cut, Error: sendErr.Error()}, nil
+				return history.Event{Type: string(history.Fail), Code: ce.Code().String(), Reason: r, ErrorLimit: lim, Cut: cut, Error: sendErr.Error()}, nil
 			}
 		}
 	}
@@ -2061,18 +1949,18 @@ func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe boo
 	if refusal {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
+				return history.Event{Type: string(history.Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
 			}
 		}
 	}
 	if probe {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok {
 			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
+				return history.Event{Type: string(history.Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
 			}
 		}
-		if o == OK {
-			return Event{}, fmt.Errorf("a boundary probe succeeded instead of failing with INVALID_REQUEST")
+		if o == history.OK {
+			return history.Event{}, fmt.Errorf("a boundary probe succeeded instead of failing with INVALID_REQUEST")
 		}
 	}
 	if tenantPaged {
@@ -2081,17 +1969,17 @@ func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe boo
 		// the worker when a defect drops the tenant ID from the statement.
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 			if r, rerr := reasonOf(ce); rerr == nil && r == reasons.InvalidRequest.Reason() {
-				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
+				return history.Event{Type: string(history.Fail), Code: ce.Code().String(), Reason: r, Cut: cut, Error: sendErr.Error()}, nil
 			}
 		}
 	}
-	if pageProbe && o == OK {
-		return Event{}, fmt.Errorf("a page token probe succeeded instead of failing with INVALID_VALUE")
+	if pageProbe && o == history.OK {
+		return history.Event{}, fmt.Errorf("a page token probe succeeded instead of failing with INVALID_VALUE")
 	}
 	if err != nil {
-		return Event{}, err
+		return history.Event{}, err
 	}
-	end := Event{Type: string(o), Response: res, Code: code, Reason: reason, Cut: cut}
+	end := history.Event{Type: string(o), Response: res, Code: code, Reason: reason, Cut: cut}
 	if sendErr != nil {
 		end.Error = sendErr.Error()
 	}
@@ -2105,13 +1993,13 @@ func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe boo
 func (p *planner) rowsAndEventOp(rng *rand.Rand, modes *rand.Rand, tn string) txOp {
 	steps := p.writes(rng, tn)
 	events := p.events(rng, tn, 1, false)
-	events[0].stream = keepStream
+	events[0].stream = check.KeepStream
 	if rng.IntN(2) == 0 {
 		events[0].structured = false
 	}
 	emitSQL, emits := p.emitSteps(tn, events)
 	steps = append(steps, emitSQL...)
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 	if len(emits) == 0 {
 		return p.sendMode(modes, op)
 	}
@@ -2123,27 +2011,27 @@ func (p *planner) rowsAndEventOp(rng *rand.Rand, modes *rand.Rand, tn string) tx
 // near the limit of the writes that failed with TX_TOO_LARGE and
 // limit=writes. ok is false for another end, which the checks then compare
 // with what the request expects.
-func expectedFailureEnd(sendErr error, cut bool, req *Request) (end Event, ok bool, err error) {
+func expectedFailureEnd(sendErr error, cut bool, req *history.Request) (end history.Event, ok bool, err error) {
 	if !req.RedriveProbe {
-		return Event{}, false, nil
+		return history.Event{}, false, nil
 	}
 	ce, isConnect := errors.AsType[*connect.Error](sendErr)
 	if !isConnect || !ce.IsRemote() {
-		return Event{}, false, nil
+		return history.Event{}, false, nil
 	}
 	reason, limit, err := reasonAndLimitOf(ce)
 	if err != nil || reason != reasons.TxTooLarge.Reason() || limit != "writes" {
-		return Event{}, false, err
+		return history.Event{}, false, err
 	}
-	return Event{Type: string(Fail), Code: ce.Code().String(), Reason: reason, ErrorLimit: limit, Cut: cut, Error: sendErr.Error()}, true, nil
+	return history.Event{Type: string(history.Fail), Code: ce.Code().String(), Reason: reason, ErrorLimit: limit, Cut: cut, Error: sendErr.Error()}, true, nil
 }
 
 // tenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on
 // that the default shard map places on the Data Shard of the tenant tn.
 func tenantOnShardOf(tn, prefix string) string {
-	shard := shardmap.Default().ShardForTenant(tenantType, tn)
+	shard := shardmap.Default().ShardForTenant(sqlmodel.TenantType, tn)
 	for i := 0; ; i++ {
-		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(tenantType, cand) == shard {
+		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(sqlmodel.TenantType, cand) == shard {
 			return cand
 		}
 	}
@@ -2180,103 +2068,103 @@ const optionalUpdate = "UPDATE %s SET OPTIONAL n = n + $p1, OPTIONAL b = $p2, OP
 
 // omitOr returns the parameter that the request leaves out, in about one
 // call in optionalOmitted, and v otherwise.
-func omitOr(rng *rand.Rand, v Value) Value {
+func omitOr(rng *rand.Rand, v history.Value) history.Value {
 	if rng.IntN(optionalOmitted) == 0 {
-		return OmittedValue()
+		return history.OmittedValue()
 	}
 	return v
 }
 
 // flagParam returns a value of b in each of the three states of a parameter:
 // left out, NULL, or a BOOL.
-func flagParam(rng *rand.Rand) Value {
+func flagParam(rng *rand.Rand) history.Value {
 	switch rng.IntN(4) {
 	case 0, 1:
-		return OmittedValue()
+		return history.OmittedValue()
 	case 2:
-		return NullValue()
+		return history.NullValue()
 	}
-	return BoolValue(rng.IntN(2) == 0)
+	return history.BoolValue(rng.IntN(2) == 0)
 }
 
 // amountsParam returns an Array(INT64) of amounts for has(), which is NULL,
 // empty, or holds amounts near startAmount.
-func amountsParam(rng *rand.Rand) Value {
+func amountsParam(rng *rand.Rand) history.Value {
 	switch rng.IntN(6) {
 	case 0:
-		return NullValue()
+		return history.NullValue()
 	case 1:
-		return ArrayValue([]Value{}...)
+		return history.ArrayValue([]history.Value{}...)
 	}
-	var vs []Value
+	var vs []history.Value
 	for range 1 + rng.IntN(3) {
-		vs = append(vs, Int64Value(int64(startAmount-10+rng.IntN(21))))
+		vs = append(vs, history.Int64Value(int64(startAmount-10+rng.IntN(21))))
 	}
-	return ArrayValue(vs...)
+	return history.ArrayValue(vs...)
 }
 
 // keyRange returns the bounds of a range of keys, as read does.
-func (p *planner) keyRange(rng *rand.Rand) (Value, Value) {
+func (p *planner) keyRange(rng *rand.Rand) (history.Value, history.Value) {
 	lo := int64(rng.IntN(p.hot))
 	hi := lo + 1 + int64(rng.IntN(p.hot))
 	if rng.IntN(3) == 0 {
 		lo = uniqueKeys + int64(rng.IntN(int(p.markers+1)*rowsPerBatch))
 		hi = lo + 4*rowsPerBatch
 	}
-	return Int64Value(lo), Int64Value(hi)
+	return history.Int64Value(lo), history.Int64Value(hi)
 }
 
 // optionalSearch returns a read of the table name of the dynamic SQL. A
 // part of OPTIONAL has all of its control parameters or none of them,
 // unless partial, which leaves out one of the two parameters of the first
 // range, so that the server refuses the request with INVALID_REQUEST.
-func (p *planner) optionalSearch(rng *rand.Rand, name string, partial bool) Step {
+func (p *planner) optionalSearch(rng *rand.Rand, name string, partial bool) history.Step {
 	form := rng.IntN(len(optionalSearches))
 	if partial {
 		form = 0
 	}
 	sql := fmt.Sprintf(optionalSearches[form], name)
 	lo, hi := p.keyRange(rng)
-	n := Int64Value(int64(startAmount - 15 + rng.IntN(31)))
+	n := history.Int64Value(int64(startAmount - 15 + rng.IntN(31)))
 	switch form {
 	case 0:
-		params := []Value{lo, hi, flagParam(rng), omitOr(rng, amountsParam(rng)), omitOr(rng, n)}
+		params := []history.Value{lo, hi, flagParam(rng), omitOr(rng, amountsParam(rng)), omitOr(rng, n)}
 		if rng.IntN(optionalOmitted) == 0 {
-			params[0], params[1] = OmittedValue(), OmittedValue()
+			params[0], params[1] = history.OmittedValue(), history.OmittedValue()
 		}
 		if partial {
-			params[0], params[1] = lo, OmittedValue()
+			params[0], params[1] = lo, history.OmittedValue()
 		}
-		return Step{SQL: sql, Params: params}
+		return history.Step{SQL: sql, Params: params}
 	case 1:
-		return Step{SQL: sql, Params: []Value{lo, hi, flagParam(rng), omitOr(rng, n)}}
+		return history.Step{SQL: sql, Params: []history.Value{lo, hi, flagParam(rng), omitOr(rng, n)}}
 	}
-	return Step{SQL: sql, Params: []Value{omitOr(rng, amountsParam(rng)), flagParam(rng)}}
+	return history.Step{SQL: sql, Params: []history.Value{omitOr(rng, amountsParam(rng)), flagParam(rng)}}
 }
 
 // optionalUpdateStep returns the partial UPDATE of a hot row of the table
 // name. In about one call in three, it leaves out every item of SET. About
 // half of them have an assert on the count of the rows that they match,
 // which fails the batch with ASSERTION_FAILED when the count does not pass.
-func (p *planner) optionalUpdateStep(rng *rand.Rand, name string) Step {
-	params := []Value{
-		omitOr(rng, Int64Value(int64(rng.IntN(11)-5))),
+func (p *planner) optionalUpdateStep(rng *rand.Rand, name string) history.Step {
+	params := []history.Value{
+		omitOr(rng, history.Int64Value(int64(rng.IntN(11)-5))),
 		flagParam(rng),
 		omitOr(rng, p.writer()),
 		p.hotKey(rng),
 		flagParam(rng),
 	}
 	if rng.IntN(3) == 0 {
-		params[0], params[1], params[2] = OmittedValue(), OmittedValue(), OmittedValue()
+		params[0], params[1], params[2] = history.OmittedValue(), history.OmittedValue(), history.OmittedValue()
 	}
-	st := Step{SQL: fmt.Sprintf(optionalUpdate, name), Params: params}
+	st := history.Step{SQL: fmt.Sprintf(optionalUpdate, name), Params: params}
 	switch rng.IntN(6) {
 	case 0, 1:
-		st.Assert = &Assert{Kind: AssertEq, N: 1}
+		st.Assert = &history.Assert{Kind: history.AssertEq, N: 1}
 	case 2:
-		st.Assert = &Assert{Kind: AssertMax, N: 0}
+		st.Assert = &history.Assert{Kind: history.AssertMax, N: 0}
 	case 3:
-		st.Assert = &Assert{Kind: AssertMin, N: 1}
+		st.Assert = &history.Assert{Kind: history.AssertMin, N: 1}
 	}
 	return st
 }
@@ -2295,48 +2183,28 @@ func (p *planner) dynamicOp(rng *rand.Rand) txOp {
 	pick := func() string { return scope[rng.IntN(len(scope))] }
 	switch k := rng.IntN(100); {
 	case k < 20:
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.optionalSearch(rng, pick(), false)}}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{p.optionalSearch(rng, pick(), false)}}
 	case k < 35:
-		steps := []Step{p.optionalSearch(rng, pick(), false)}
+		steps := []history.Step{p.optionalSearch(rng, pick(), false)}
 		if rng.IntN(2) == 0 {
-			return txOp{method: MethodExecuteTx, tenant: tn, steps: steps}
+			return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
 		}
-		return p.sendMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+		return p.sendMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 93:
 		name := p.tableFor(rng, tn)
-		var steps []Step
+		var steps []history.Step
 		if rng.IntN(3) == 0 {
 			steps = append(steps, p.optionalSearch(rng, name, false))
 		}
 		for range 1 + rng.IntN(2) {
 			steps = append(steps, p.optionalUpdateStep(rng, name))
 		}
-		return p.sendMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+		return p.sendMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 97:
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.optionalSearch(rng, pick(), true)}, probe: true}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{p.optionalSearch(rng, pick(), true)}, probe: true}
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{p.optionalSearch(rng, pick(), true)}, probe: true}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{p.optionalSearch(rng, pick(), true)}, probe: true}
 }
-
-// The kinds of the Transactions whose client sends a batch of the same
-// worker after their first statement, on optTable. The rows of each such
-// Transaction are its own: no other request writes them.
-//
-//   - ForcedOptionalOmitted reads a range of its keys with an OPTIONAL term
-//     on the indexed column n that the request leaves out. The batch then
-//     changes n and b of another of its rows, outside the range. The
-//     Transaction commits: the term that the request left out reads no
-//     index, and records no read.
-//   - ForcedOptionalActive reads the rows whose n has a value, with an
-//     OPTIONAL term that the request gives. The batch then gives that value
-//     to n of another of its rows. The Transaction fails with TX_CONFLICT:
-//     the row would be in its read, in the commit order.
-//
-// Both then update the row that they read, and insert their marker.
-const (
-	ForcedOptionalOmitted = "optional_omitted"
-	ForcedOptionalActive  = "optional_active"
-)
 
 // optTable is the table of the Transactions of ForcedOptionalOmitted and
 // ForcedOptionalActive, with bitmap indexes on b and n.
@@ -2360,44 +2228,44 @@ const (
 // its batch.
 func (p *planner) forcedOptional(rng *rand.Rand) []txOp {
 	base := int64(p.markers+1) * optRows
-	amount := func(i int64) Value { return Int64Value(optAmounts + base + i) }
+	amount := func(i int64) history.Value { return history.Int64Value(optAmounts + base + i) }
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for i := range int64(optRows) {
-		tuples = append(tuples, "("+paramMarks(len(params), 4)+")")
-		params = append(params, Int64Value(base+i), p.writer(), bmFlag(rng), amount(i))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), 4)+")")
+		params = append(params, history.Int64Value(base+i), p.writer(), bmFlag(rng), amount(i))
 	}
-	insert := txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
+	insert := txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{
 		SQL: "INSERT INTO " + optTable + " " + insertColumns + " VALUES " + strings.Join(tuples, ", "), Params: params,
 	}})}
-	other := Int64Value(base + optRows - 1)
-	tx := txOp{method: MethodTransaction}
-	var change Value
+	other := history.Int64Value(base + optRows - 1)
+	tx := txOp{method: history.MethodTransaction}
+	var change history.Value
 	if rng.IntN(2) == 0 {
-		tx.forced = ForcedOptionalOmitted
-		tx.steps = []Step{{
+		tx.forced = check.ForcedOptionalOmitted
+		tx.steps = []history.Step{{
 			SQL:    "SELECT k, w, b, n FROM " + optTable + " WHERE k >= $p1 AND k < $p2 AND OPTIONAL (n = $p3 AND b IS NOT DISTINCT FROM $p4)",
-			Params: []Value{Int64Value(base), Int64Value(base + 2), OmittedValue(), OmittedValue()},
+			Params: []history.Value{history.Int64Value(base), history.Int64Value(base + 2), history.OmittedValue(), history.OmittedValue()},
 		}}
-		change = Int64Value(optAmounts + base + optRows + int64(rng.IntN(optRows)))
+		change = history.Int64Value(optAmounts + base + optRows + int64(rng.IntN(optRows)))
 	} else {
-		tx.forced = ForcedOptionalActive
-		tx.steps = []Step{{
+		tx.forced = check.ForcedOptionalActive
+		tx.steps = []history.Step{{
 			SQL:    "SELECT k, w, b, n FROM " + optTable + " WHERE OPTIONAL (n = $p1)",
-			Params: []Value{amount(0)},
+			Params: []history.Value{amount(0)},
 		}}
 		change = amount(0)
 	}
-	between := txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
+	between := txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{
 		SQL:    "UPDATE " + optTable + " SET n = $p1, b = $p2, w = $p3 WHERE k = $p4",
-		Params: []Value{change, bmFlag(rng), p.writer(), other},
+		Params: []history.Value{change, bmFlag(rng), p.writer(), other},
 	}})}
 	tx.between = &between
-	rest := p.marked([]Step{{
+	rest := p.marked([]history.Step{{
 		SQL:    "UPDATE " + optTable + " SET w = $p1 WHERE k = $p2",
-		Params: []Value{p.writer(), Int64Value(base)},
+		Params: []history.Value{p.writer(), history.Int64Value(base)},
 	}})
-	tx.decide = func([]StepResult) ([]Step, bool) { return rest, false }
+	tx.decide = func([]history.StepResult) ([]history.Step, bool) { return rest, false }
 	return []txOp{insert, tx}
 }
 
@@ -2448,32 +2316,32 @@ func (p *planner) skipMixOp(rng *rand.Rand, mode int) []txOp {
 	tn := p.tenants[rng.IntN(len(p.tenants))]
 	m := p.markers + 1
 	w := p.writer()
-	steps := []Step{p.skipMixTable(rng, w, mode)}
+	steps := []history.Step{p.skipMixTable(rng, w, mode)}
 	if rng.IntN(2) == 0 {
-		steps = append(steps, Step{SQL: "INSERT INTO " + acTable + " (p, k, w) VALUES (last_insert_value(" + apTable + ".id), $p1, $p2)", Params: []Value{p.newKey(0), w}})
+		steps = append(steps, history.Step{SQL: "INSERT INTO " + check.AcTable + " (p, k, w) VALUES (last_insert_value(" + check.ApTable + ".id), $p1, $p2)", Params: []history.Value{p.newKey(0), w}})
 	}
 	steps = append(steps, skipMixEmit(rng, m, mode == skipMixKeyed || mode == skipMixCommitSteps), skipMixDLQ(rng, m))
 	if rng.IntN(2) == 0 {
-		steps = append(steps, Step{
+		steps = append(steps, history.Step{
 			SQL:    "EMIT INTO " + altEvTenant + " (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP",
-			Params: []Value{Int64Value(int64(rng.IntN(1000))), w, StringValue(markerEventName + "-k"), w},
+			Params: []history.Value{history.Int64Value(int64(rng.IntN(1000))), w, history.StringValue(check.MarkerEventName + "-k"), w},
 		})
 	}
 	switch mode {
 	case skipMixDryRun:
-		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: steps, dryRun: true}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: steps, dryRun: true}}
 	case skipMixCommitSteps:
 		steps = p.markedIn(tn, steps)
-		return []txOp{{method: MethodTransaction, tenant: tn, steps: steps, commitSteps: len(steps) - rng.IntN(2)}}
+		return []txOp{{method: history.MethodTransaction, tenant: tn, steps: steps, commitSteps: len(steps) - rng.IntN(2)}}
 	case skipMixAborted:
 		if rng.IntN(2) == 0 {
 			steps[0].Assert = nil
-			return []txOp{{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), rollback: true}}
+			return []txOp{{method: history.MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), rollback: true}}
 		}
-		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}}
 	}
 	steps = p.markedIn(tn, steps)
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: steps, key: fmt.Sprintf("key-skip-%d", p.markers), ttlSeconds: longTTLSeconds}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps, key: fmt.Sprintf("key-skip-%d", p.markers), ttlSeconds: check.LongTTLSeconds}
 	return []txOp{op, op}
 }
 
@@ -2485,7 +2353,7 @@ func (p *planner) skipMixOp(rng *rand.Rand, mode int) []txOp {
 // is the number of its rows, which the skipped row fails. For skipMixDryRun,
 // it does not return the key, whose number the checks read from the
 // committed entries.
-func (p *planner) skipMixTable(rng *rand.Rand, w Value, mode int) Step {
+func (p *planner) skipMixTable(rng *rand.Rand, w history.Value, mode int) history.Step {
 	amounts := []int64{startAmount, -1}
 	if rng.IntN(2) == 0 {
 		amounts[1] = apMaxAmount + 1
@@ -2495,15 +2363,15 @@ func (p *planner) skipMixTable(rng *rand.Rand, w Value, mode int) Step {
 	}
 	var ts tuples
 	for _, a := range amounts {
-		ts.add(Int64Value(a), w)
+		ts.add(history.Int64Value(a), w)
 	}
-	st := ts.step("INSERT INTO " + apTable + " (n, w)")
+	st := ts.step("INSERT INTO " + check.ApTable + " (n, w)")
 	switch mode {
 	case skipMixDryRun:
 		st.SQL += " ON ROW ERROR SKIP RETURNING n, d"
 	case skipMixAborted:
 		st.SQL += " ON ROW ERROR SKIP RETURNING id, n, d"
-		st.Assert = &Assert{Kind: AssertEq, N: uint64(len(amounts))}
+		st.Assert = &history.Assert{Kind: history.AssertEq, N: uint64(len(amounts))}
 	default:
 		st.SQL += " ON ROW ERROR SKIP RETURNING id, n, d"
 	}
@@ -2518,32 +2386,32 @@ func (p *planner) skipMixTable(rng *rand.Rand, w Value, mode int) Step {
 // a value of n that the CHECK constraint of the Stream allows, the second
 // one that it does not allow, or a CAST of the marker of the names of the
 // events, which fails with INVALID_VALUE, and the third either.
-func skipMixEmit(rng *rand.Rand, m int64, room bool) Step {
-	target, typ := queueName, queueTypes[rng.IntN(len(queueTypes))]
+func skipMixEmit(rng *rand.Rand, m int64, room bool) history.Step {
+	target, typ := check.QueueName, queueTypes[rng.IntN(len(queueTypes))]
 	if rng.IntN(2) == 0 {
-		streams := loadStreams
+		streams := check.LoadStreams
 		if room {
-			streams = slices.DeleteFunc(slices.Clone(loadStreams), func(s streamSpec) bool { return !s.dropOldest })
+			streams = slices.DeleteFunc(slices.Clone(check.LoadStreams), func(s check.StreamSpec) bool { return !s.DropOldest })
 		}
-		target, typ = streams[rng.IntN(len(streams))].name, eventTypes[rng.IntN(len(eventTypes))]
+		target, typ = streams[rng.IntN(len(streams))].Name, eventTypes[rng.IntN(len(eventTypes))]
 	}
 	amounts := []string{fmt.Sprint(rng.IntN(10)), "-1"}
 	if rng.IntN(2) == 0 {
-		amounts[1] = markerEventName + "-n"
+		amounts[1] = check.MarkerEventName + "-n"
 	}
 	if rng.IntN(2) == 0 {
 		amounts = append(amounts, []string{"1", "-1"}[rng.IntN(2)])
 	}
-	var params []Value
-	add := func(v Value) string {
+	var params []history.Value
+	add := func(v history.Value) string {
 		params = append(params, v)
-		return mark(len(params) - 1)
+		return check.Mark(len(params) - 1)
 	}
 	tuples := make([]string, len(amounts))
 	for k, a := range amounts {
-		tuples[k] = "(" + add(StringValue(typ)) + ", " + add(BytesValue([]byte(eventTag(m, k)+"mix"))) + ", CAST(lower(" + add(StringValue(a)) + ") AS INT64))"
+		tuples[k] = "(" + add(history.StringValue(typ)) + ", " + add(history.BytesValue([]byte(check.EventTag(m, k)+"mix"))) + ", CAST(lower(" + add(history.StringValue(a)) + ") AS INT64))"
 	}
-	return Step{SQL: "EMIT INTO " + target + " (type, payload, n) VALUES " + strings.Join(tuples, ", ") + " ON ROW ERROR SKIP RETURNING _receipt", Params: params}
+	return history.Step{SQL: "EMIT INTO " + target + " (type, payload, n) VALUES " + strings.Join(tuples, ", ") + " ON ROW ERROR SKIP RETURNING _receipt", Params: params}
 }
 
 // skipMixDLQ returns an INSERT INTO dead_letters() with ON ROW ERROR SKIP
@@ -2552,27 +2420,27 @@ func skipMixEmit(rng *rand.Rand, m int64, room bool) Step {
 // rng: from VALUES, or from unnest of a parameter. The first event has a
 // _deliver_count of 1 or more, the second one of 0, which fails its row with
 // INVALID_VALUE, and the third either.
-func skipMixDLQ(rng *rand.Rand, m int64) Step {
-	target := cwFanName
+func skipMixDLQ(rng *rand.Rand, m int64) history.Step {
+	target := check.CwFanName
 	if rng.IntN(2) == 0 {
-		target = queueName
+		target = check.QueueName
 	}
 	counts := []uint64{uint64(1 + rng.IntN(2)), 0}
 	if rng.IntN(2) == 0 {
 		counts = append(counts, uint64(rng.IntN(2)))
 	}
 	head := "INSERT INTO dead_letters(" + target + ") (type, payload, _deliver_count)"
-	var st Step
+	var st history.Step
 	if rng.IntN(2) == 0 {
-		elems := make([]Value, len(counts))
+		elems := make([]history.Value, len(counts))
 		for k, c := range counts {
-			elems[k] = StructValue(StringValue(cwJobType), BytesValue([]byte(eventTag(m, len(counts)+k)+"dlq")), Uint64Value(c))
+			elems[k] = history.StructValue(history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(m, len(counts)+k)+"dlq")), history.Uint64Value(c))
 		}
-		st = Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []Value{ArrayValue(elems...)}}
+		st = history.Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []history.Value{history.ArrayValue(elems...)}}
 	} else {
 		var ts tuples
 		for k, c := range counts {
-			ts.add(StringValue(cwJobType), BytesValue([]byte(eventTag(m, len(counts)+k)+"dlq")), Uint64Value(c))
+			ts.add(history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(m, len(counts)+k)+"dlq")), history.Uint64Value(c))
 		}
 		st = ts.step(head)
 	}

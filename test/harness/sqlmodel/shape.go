@@ -384,7 +384,7 @@ func (sh *TableShape) Alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 			return err
 		}
 		if typ.NonNull().Kind() == types.Struct {
-			return notRunForm("SET DATA TYPE to a Struct")
+			return NotRunForm("SET DATA TYPE to a Struct")
 		}
 		sh.columns[i].typ = sigOf(typ)
 		return nil
@@ -404,7 +404,7 @@ func (sh *TableShape) Alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		return nil
 	case syntax.AlterAddLink:
 		if s.Link == nil || resolveTable == nil {
-			return notRunForm("ALTER TABLE ... ADD LINK without link definition")
+			return NotRunForm("ALTER TABLE ... ADD LINK without link definition")
 		}
 		target, err := resolveTable(s.Link.Target.Name.Name)
 		if err != nil {
@@ -443,7 +443,7 @@ func (sh *TableShape) Alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		}
 		return nil
 	}
-	return notRunForm("ALTER TABLE ... %s", s.Action)
+	return NotRunForm("ALTER TABLE ... %s", s.Action)
 }
 
 // alterField applies ADD FIELD, RENAME FIELD, or DROP FIELD of s to the
@@ -479,7 +479,7 @@ func (sh *TableShape) alterField(s *syntax.AlterTable, resolveType TypeResolver)
 			return err
 		}
 		if typ.NonNull().Kind() == types.Struct || typ.Kind() == types.Array || typ.Kind() == types.Map {
-			return notRunForm("ADD FIELD of a type that holds a Struct")
+			return NotRunForm("ADD FIELD of a type that holds a Struct")
 		}
 		c.maxField++
 		st.fields = append(st.fields, sigField{name: last, id: c.maxField, typ: sigOf(typ)})
@@ -495,6 +495,52 @@ func (sh *TableShape) alterField(s *syntax.AlterTable, resolveType TypeResolver)
 		st.fields = slices.Delete(st.fields, at, at+1)
 	}
 	return nil
+}
+
+// MaxColumn returns the highest column ID that the shape gave, which ADD
+// COLUMN gives the column that it adds.
+func (s *TableShape) MaxColumn() catalog.ColumnID { return s.maxColumn }
+
+// NowColumns returns the IDs and the names of the columns of the shape that
+// ADD COLUMN added with the DEFAULT NOW(), whose origin is OriginNow: the
+// time of the DDL, which the caller reads from the definition that the
+// commit wrote (SetOrigin).
+func (s *TableShape) NowColumns() []catalog.Column {
+	var out []catalog.Column
+	for _, c := range s.columns {
+		if c.origin == OriginNow {
+			out = append(out, catalog.Column{ID: c.id, Name: c.name})
+		}
+	}
+	return out
+}
+
+// Origin returns the text of the value of the rows from before the column
+// id of the shape, and false when the shape has no column id.
+func (s *TableShape) Origin(id catalog.ColumnID) (string, bool) {
+	for _, c := range s.columns {
+		if c.id == id {
+			return c.origin, true
+		}
+	}
+	return "", false
+}
+
+// SetOrigin sets the text of the value of the rows from before the column
+// id of the shape to origin.
+func (s *TableShape) SetOrigin(id catalog.ColumnID, origin string) {
+	for k := range s.columns {
+		if s.columns[k].id == id {
+			s.columns[k].origin = origin
+		}
+	}
+}
+
+// AddCheck adds to the shape the CHECK constraint of the name name and of
+// the text text of its condition, which ADD CONSTRAINT of an object of
+// events adds after the caller checks the condition on the events.
+func (s *TableShape) AddCheck(name, text string) {
+	s.checks = append(s.checks, name+": "+text)
 }
 
 // EventTable returns the definition of a table with the object ID id that

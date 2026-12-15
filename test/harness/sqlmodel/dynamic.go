@@ -109,7 +109,7 @@ func resolveDynamic(s syntax.Statement, params []Value) error {
 			if required(name) {
 				continue
 			}
-			if i, ok := paramIndex(name, len(params)); ok && !params[i].IsOmitted() {
+			if i, ok := ParamIndex(name, len(params)); ok && !params[i].IsOmitted() {
 				given++
 			} else {
 				left++
@@ -163,7 +163,7 @@ func resolveDynamic(s syntax.Statement, params []Value) error {
 func resolveSwitch(q *syntax.Query, params []Value) error {
 	sw := q.OrderSwitch
 	label := ""
-	v, ok := paramOf(params, sw.Param)
+	v, ok := ParamOf(params, sw.Param)
 	switch {
 	case !ok && sw.Default != nil:
 		label = sw.Default.Text
@@ -219,6 +219,18 @@ func visitParams(n any, visit func(*syntax.Param)) {
 		}
 	}
 	walk(reflect.ValueOf(n))
+}
+
+// Resolve returns the statement that the server runs for the statement s
+// with the parameters params, as Bind resolves it first: a copy of s without
+// its OPTIONAL parts and ORDER BY SWITCH. It returns a *Refusal for
+// parameters that the server refuses.
+func Resolve(s syntax.Statement, params []Value) (syntax.Statement, error) {
+	s = cloneStatement(s)
+	if err := resolveDynamic(s, params); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // cloneStatement returns a deep copy of the statement s, whose nodes are

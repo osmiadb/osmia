@@ -10,6 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -108,7 +112,7 @@ func typeTables() ([]typeTable, error) {
 		}
 		tt := typeTable{name: sp.name, create: create}
 		for _, c := range ct.Columns {
-			typ, err := typeOf(c.Type)
+			typ, err := sqlmodel.TypeOf(c.Type)
 			if err != nil {
 				return nil, fmt.Errorf("the column %s of the table %s: %w", c.Name.Name, sp.name, err)
 			}
@@ -226,7 +230,7 @@ type typeLoad struct {
 	tables []typeTable
 	// hot holds the hot keys of each table, by its name, which the setup
 	// inserts. A key has a value for each column of the key.
-	hot map[string][][]Value
+	hot map[string][][]history.Value
 }
 
 // theTypeTables holds what typeTables returns, which is the same in each
@@ -241,19 +245,19 @@ func newTypeLoad(r *rand.Rand, hot int) *typeLoad {
 	if err != nil {
 		panic(fmt.Sprintf("harness: the tables of the types: %v", err))
 	}
-	l := &typeLoad{tables: tables, hot: map[string][][]Value{}}
+	l := &typeLoad{tables: tables, hot: map[string][][]history.Value{}}
 	g := valueGen{r: r}
 	for _, t := range tables {
 		if t.name == tyTable {
 			for k := range hot {
-				l.hot[t.name] = append(l.hot[t.name], []Value{Int64Value(int64(k))})
+				l.hot[t.name] = append(l.hot[t.name], []history.Value{history.Int64Value(int64(k))})
 			}
 			continue
 		}
 		want := 3 + r.IntN(4)
 		for tries := 0; len(l.hot[t.name]) < want && tries < 4*want; tries++ {
 			key := g.key(t)
-			if !slices.ContainsFunc(l.hot[t.name], func(k []Value) bool { return sameKey(t, k, key) }) {
+			if !slices.ContainsFunc(l.hot[t.name], func(k []history.Value) bool { return sameKey(t, k, key) }) {
 				l.hot[t.name] = append(l.hot[t.name], key)
 			}
 		}
@@ -262,17 +266,17 @@ func newTypeLoad(r *rand.Rand, hot int) *typeLoad {
 }
 
 // sameKey reports whether the keys a and b of t name one row.
-func sameKey(t typeTable, a, b []Value) bool {
+func sameKey(t typeTable, a, b []history.Value) bool {
 	for i, pos := range t.key {
-		x, err := storedParam(a[i], t.columns[pos].typ)
+		x, err := sqlmodel.StoredParam(a[i], t.columns[pos].typ)
 		if err != nil {
 			return false
 		}
-		y, err := storedParam(b[i], t.columns[pos].typ)
+		y, err := sqlmodel.StoredParam(b[i], t.columns[pos].typ)
 		if err != nil {
 			return false
 		}
-		if c, err := compareValues(x, y); err != nil || c != 0 {
+		if c, err := sqlmodel.CompareValues(x, y); err != nil || c != 0 {
 			return false
 		}
 	}
@@ -286,18 +290,18 @@ func (l *typeLoad) table(name string) typeTable {
 }
 
 // createSteps returns the statements that create the tables of the load.
-func (l *typeLoad) createSteps() []Step {
-	steps := make([]Step, 0, len(l.tables))
+func (l *typeLoad) createSteps() []history.Step {
+	steps := make([]history.Step, 0, len(l.tables))
 	for _, t := range l.tables {
-		steps = append(steps, Step{SQL: t.create})
+		steps = append(steps, history.Step{SQL: t.create})
 	}
 	return steps
 }
 
 // insertSteps returns the statements that insert each table's hot rows.
-func (l *typeLoad) insertSteps(r *rand.Rand) []Step {
+func (l *typeLoad) insertSteps(r *rand.Rand) []history.Step {
 	g := valueGen{r: r}
-	steps := make([]Step, 0, len(l.tables))
+	steps := make([]history.Step, 0, len(l.tables))
 	for _, t := range l.tables {
 		steps = append(steps, insertStep(t, g.rows(t, l.hot[t.name])))
 	}
@@ -306,27 +310,27 @@ func (l *typeLoad) insertSteps(r *rand.Rand) []Step {
 
 // insertStep returns the statement that inserts the rows into t, each with a
 // value for each column of t.
-func insertStep(t typeTable, rows [][]Value) Step {
+func insertStep(t typeTable, rows [][]history.Value) history.Step {
 	names := make([]string, len(t.columns))
 	for i, c := range t.columns {
 		names[i] = c.name
 	}
 	tuples := make([]string, len(rows))
-	var params []Value
+	var params []history.Value
 	for i, row := range rows {
-		tuples[i] = "(" + paramMarks(len(params), len(t.columns)) + ")"
+		tuples[i] = "(" + check.ParamMarks(len(params), len(t.columns)) + ")"
 		params = append(params, row...)
 	}
-	return Step{SQL: "INSERT INTO " + t.name + " (" + strings.Join(names, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + t.name + " (" + strings.Join(names, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // keyCondition returns the condition that names the row of t with the key
 // key, with its parameters, which are at the index from on of the Params of
 // its statement.
-func keyCondition(t typeTable, key []Value, from int) (string, []Value) {
+func keyCondition(t typeTable, key []history.Value, from int) (string, []history.Value) {
 	terms := make([]string, len(t.key))
 	for i, pos := range t.key {
-		terms[i] = t.columns[pos].name + " = " + mark(from+i)
+		terms[i] = t.columns[pos].name + " = " + check.Mark(from+i)
 	}
 	return strings.Join(terms, " AND "), key
 }
@@ -347,7 +351,7 @@ func orderBy(t typeTable) string {
 // statements.
 func (p *planner) typeOp(rng *rand.Rand) txOp {
 	l := p.types
-	batch := func(steps []Step) txOp { return txOp{method: MethodExecuteTx, steps: steps} }
+	batch := func(steps []history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
 	var op txOp
 	switch k := rng.IntN(100); {
 	case k < 45:
@@ -357,27 +361,27 @@ func (p *planner) typeOp(rng *rand.Rand) txOp {
 	case k < 65:
 		op = batch(p.marked(p.typeReads(rng)))
 	case k < 85:
-		op = txOp{method: MethodQuery, steps: []Step{p.typeRead(rng)}}
+		op = txOp{method: history.MethodQuery, steps: []history.Step{p.typeRead(rng)}}
 	case k < 95:
 		op = batch(p.marked(append(p.typeReads(rng), p.typeWrites(rng)...)))
 	default:
 		t := l.tables[rng.IntN(len(l.tables))]
-		steps := []Step{{SQL: "TRUNCATE TABLE " + t.name}}
+		steps := []history.Step{{SQL: "TRUNCATE TABLE " + t.name}}
 		if rng.IntN(2) == 0 {
 			steps = append(steps, p.typeInsert(rng, t))
 		}
 		op = batch(p.marked(steps))
 	}
-	if op.method == MethodExecuteTx && rng.IntN(100) < sameStatementsPercent {
-		op.method, op.rollback = MethodTransaction, rng.IntN(rollbackOneIn) == 0
+	if op.method == history.MethodExecuteTx && rng.IntN(100) < sameStatementsPercent {
+		op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
 	}
 	return op
 }
 
 // typeWrites returns one or two statements that write rows of the tables of
 // the types: inserts, changes of rows at hot keys, and deletes of them.
-func (p *planner) typeWrites(rng *rand.Rand) []Step {
-	var steps []Step
+func (p *planner) typeWrites(rng *rand.Rand) []history.Step {
+	var steps []history.Step
 	for range 1 + rng.IntN(2) {
 		steps = append(steps, p.typeWrite(rng))
 	}
@@ -385,7 +389,7 @@ func (p *planner) typeWrites(rng *rand.Rand) []Step {
 }
 
 // typeWrite returns a statement that writes rows of a table of the types.
-func (p *planner) typeWrite(rng *rand.Rand) Step {
+func (p *planner) typeWrite(rng *rand.Rand) history.Step {
 	l := p.types
 	g := valueGen{r: rng}
 	t := l.tables[rng.IntN(len(l.tables))]
@@ -400,36 +404,36 @@ func (p *planner) typeWrite(rng *rand.Rand) Step {
 	case k < 90:
 		if t.name == tyTable {
 			var sets []string
-			var values []Value
+			var values []history.Value
 			for _, i := range rng.Perm(len(t.columns) - 1)[:1+rng.IntN(4)] {
 				c := t.columns[i+1]
-				sets = append(sets, c.name+" = "+mark(len(values)))
+				sets = append(sets, c.name+" = "+check.Mark(len(values)))
 				values = append(values, g.value(c.typ, 0))
 			}
 			cond, params := keyCondition(t, g.sameKey(t, key), len(values))
-			return Step{SQL: "UPDATE " + t.name + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: append(values, params...)}
+			return history.Step{SQL: "UPDATE " + t.name + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: append(values, params...)}
 		}
 		cond, params := keyCondition(t, g.sameKey(t, key), 1)
-		return Step{SQL: "UPDATE " + t.name + " SET v = v + $p1 WHERE " + cond, Params: append([]Value{Int64Value(int64(rng.IntN(21) - 10))}, params...)}
+		return history.Step{SQL: "UPDATE " + t.name + " SET v = v + $p1 WHERE " + cond, Params: append([]history.Value{history.Int64Value(int64(rng.IntN(21) - 10))}, params...)}
 	}
 	cond, params := keyCondition(t, g.sameKey(t, key), 0)
-	return Step{SQL: "DELETE FROM " + t.name + " WHERE " + cond, Params: params}
+	return history.Step{SQL: "DELETE FROM " + t.name + " WHERE " + cond, Params: params}
 }
 
 // typeInsert returns a statement that inserts one or two rows into the
 // table t of the types: at hot keys, which can have a row, and at other
 // keys. The keys of tyTable that are not hot are the keys of the batch
 // alone, as in the tables of the data.
-func (p *planner) typeInsert(rng *rand.Rand, t typeTable) Step {
+func (p *planner) typeInsert(rng *rand.Rand, t typeTable) history.Step {
 	g := valueGen{r: rng}
 	hot := p.types.hot[t.name]
-	var keys [][]Value
+	var keys [][]history.Value
 	for range 1 + rng.IntN(2) {
 		switch {
 		case rng.IntN(4) == 0:
 			keys = append(keys, g.sameKey(t, hot[rng.IntN(len(hot))]))
 		case t.name == tyTable:
-			keys = append(keys, []Value{Int64Value(p.typeKey())})
+			keys = append(keys, []history.Value{history.Int64Value(p.typeKey())})
 		default:
 			keys = append(keys, g.key(t))
 		}
@@ -452,8 +456,8 @@ func (p *planner) typeKey() int64 {
 // typeReads returns one or two statements that read a table of the types:
 // the whole table, a range of the first column of its key, or one key, with
 // ORDER BY of the key or without it.
-func (p *planner) typeReads(rng *rand.Rand) []Step {
-	steps := []Step{p.typeRead(rng)}
+func (p *planner) typeReads(rng *rand.Rand) []history.Step {
+	steps := []history.Step{p.typeRead(rng)}
 	if rng.IntN(3) == 0 {
 		steps = append(steps, p.typeRead(rng))
 	}
@@ -461,7 +465,7 @@ func (p *planner) typeReads(rng *rand.Rand) []Step {
 }
 
 // typeRead returns a statement that reads a table of the types.
-func (p *planner) typeRead(rng *rand.Rand) Step {
+func (p *planner) typeRead(rng *rand.Rand) history.Step {
 	l := p.types
 	g := valueGen{r: rng}
 	t := l.tables[rng.IntN(len(l.tables))]
@@ -472,23 +476,23 @@ func (p *planner) typeRead(rng *rand.Rand) Step {
 	first := t.columns[t.key[0]]
 	switch k := rng.IntN(100); {
 	case k < 25:
-		return Step{SQL: "SELECT * FROM " + t.name + order}
+		return history.Step{SQL: "SELECT * FROM " + t.name + order}
 	case k < 40:
 		hot := l.hot[t.name]
 		cond, params := keyCondition(t, g.sameKey(t, hot[rng.IntN(len(hot))]), 0)
-		return Step{SQL: "SELECT * FROM " + t.name + " WHERE " + cond + order, Params: params}
+		return history.Step{SQL: "SELECT * FROM " + t.name + " WHERE " + cond + order, Params: params}
 	}
 	lo, hi := g.bound(first.typ), g.bound(first.typ)
 	if t.name == tyTable {
-		lo = Int64Value(int64(rng.IntN(len(l.hot[t.name]))))
-		hi = Int64Value(*lo.Int64 + 1 + int64(rng.IntN(len(l.hot[t.name]))))
+		lo = history.Int64Value(int64(rng.IntN(len(l.hot[t.name]))))
+		hi = history.Int64Value(*lo.Int64 + 1 + int64(rng.IntN(len(l.hot[t.name]))))
 		if rng.IntN(3) == 0 {
-			lo = Int64Value(uniqueKeys + int64(rng.IntN(int(p.markers+1)*rowsPerBatch)))
-			hi = Int64Value(*lo.Int64 + 4*rowsPerBatch)
+			lo = history.Int64Value(uniqueKeys + int64(rng.IntN(int(p.markers+1)*rowsPerBatch)))
+			hi = history.Int64Value(*lo.Int64 + 4*rowsPerBatch)
 		}
 	}
 	ops := [][2]string{{">=", "<"}, {">", "<="}, {">=", "<="}}[rng.IntN(3)]
-	return Step{SQL: "SELECT * FROM " + t.name + " WHERE " + first.name + " " + ops[0] + " $p1 AND " + first.name + " " + ops[1] + " $p2" + order, Params: []Value{lo, hi}}
+	return history.Step{SQL: "SELECT * FROM " + t.name + " WHERE " + first.name + " " + ops[0] + " $p1 AND " + first.name + " " + ops[1] + " $p2" + order, Params: []history.Value{lo, hi}}
 }
 
 // finalReads returns the requests that read every table of the types after
@@ -496,7 +500,7 @@ func (p *planner) typeRead(rng *rand.Rand) Step {
 func (l *typeLoad) finalReads() []txOp {
 	var ops []txOp
 	for _, t := range l.tables {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + t.name + orderBy(t)}}})
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM " + t.name + orderBy(t)}}})
 	}
 	return ops
 }
@@ -507,16 +511,16 @@ type valueGen struct{ r *rand.Rand }
 
 // rows returns a row of t for each key: the values of the key, and new values
 // of the other columns.
-func (g valueGen) rows(t typeTable, keys [][]Value) [][]Value {
-	out := make([][]Value, len(keys))
+func (g valueGen) rows(t typeTable, keys [][]history.Value) [][]history.Value {
+	out := make([][]history.Value, len(keys))
 	for i, key := range keys {
-		row := make([]Value, len(t.columns))
+		row := make([]history.Value, len(t.columns))
 		for j, c := range t.columns {
 			switch {
 			case slices.Contains(t.key, j):
 				row[j] = key[slices.Index(t.key, j)]
 			case c.name == "v" && t.name != tyTable:
-				row[j] = Int64Value(startAmount)
+				row[j] = history.Int64Value(startAmount)
 			default:
 				row[j] = g.value(c.typ, 0)
 			}
@@ -527,8 +531,8 @@ func (g valueGen) rows(t typeTable, keys [][]Value) [][]Value {
 }
 
 // key returns a new key of t, which can be the key of a row.
-func (g valueGen) key(t typeTable) []Value {
-	key := make([]Value, len(t.key))
+func (g valueGen) key(t typeTable) []history.Value {
+	key := make([]history.Value, len(t.key))
 	for i, pos := range t.key {
 		key[i] = g.value(t.columns[pos].typ, 0)
 	}
@@ -537,8 +541,8 @@ func (g valueGen) key(t typeTable) []Value {
 
 // sameKey returns the key key in another form of the same values, now and
 // then.
-func (g valueGen) sameKey(t typeTable, key []Value) []Value {
-	out := make([]Value, len(key))
+func (g valueGen) sameKey(t typeTable, key []history.Value) []history.Value {
+	out := make([]history.Value, len(key))
 	for i, v := range key {
 		out[i] = g.sameValue(v, t.columns[t.key[i]].typ)
 	}
@@ -549,16 +553,16 @@ func (g valueGen) sameKey(t typeTable, key []Value) []Value {
 // parameter that the column holds as the same value: -0 for 0, a DECIMAL
 // with other zeros at its ends or a sign, a TIMESTAMP with a part of a
 // microsecond.
-func (g valueGen) sameValue(v Value, t types.Type) Value {
+func (g valueGen) sameValue(v history.Value, t types.Type) history.Value {
 	if g.r.IntN(2) == 0 {
 		return v
 	}
 	// The values of the other kinds have one form.
 	//exhaustive:ignore
-	switch v.kind() {
+	switch sqlmodel.KindOf(v) {
 	case types.Float64:
 		if *v.Float64 == 0 {
-			return Float64Value(math.Copysign(0, -1))
+			return history.Float64Value(math.Copysign(0, -1))
 		}
 	case types.Decimal:
 		d, err := decimal.Parse(*v.Decimal)
@@ -584,13 +588,13 @@ func (g valueGen) sameValue(v Value, t types.Type) Value {
 				text += "0"
 			}
 		}
-		return DecimalValue(text)
+		return history.DecimalValue(text)
 	case types.Timestamp:
-		ts, err := parseTimestamp(*v.Timestamp)
+		ts, err := history.ParseTimestamp(*v.Timestamp)
 		if err != nil || ts.Nanosecond()%1000 != 0 {
 			return v
 		}
-		return TimestampValue(ts.Unix(), int32(ts.Nanosecond()+g.r.IntN(1000)))
+		return history.TimestampValue(ts.Unix(), int32(ts.Nanosecond()+g.r.IntN(1000)))
 	}
 	return v
 }
@@ -598,9 +602,9 @@ func (g valueGen) sameValue(v Value, t types.Type) Value {
 // bound returns a bound of a range of a column of the type t: a value of the
 // column, or for DECIMAL now and then a value with more digits than the
 // column holds.
-func (g valueGen) bound(t types.Type) Value {
+func (g valueGen) bound(t types.Type) history.Value {
 	if t.Kind() == types.Decimal && g.r.IntN(3) == 0 {
-		return DecimalValue(g.decimalText(decimal.MaxDigits, min(t.Scale()+1+g.r.IntN(3), decimal.MaxDigits)))
+		return history.DecimalValue(g.decimalText(decimal.MaxDigits, min(t.Scale()+1+g.r.IntN(3), decimal.MaxDigits)))
 	}
 	return g.value(t, 0)
 }
@@ -642,60 +646,60 @@ const (
 // value returns a value of the type t. depth is the number of the Arrays,
 // Structs, and Maps that hold the value: an Array and a Map deep in a value
 // have at most one element, so that the values of a deep type stay small.
-func (g valueGen) value(t types.Type, depth int) Value {
+func (g valueGen) value(t types.Type, depth int) history.Value {
 	r := g.r
 	if t.Nullable() && r.IntN(4) == 0 {
-		return NullValue()
+		return history.NullValue()
 	}
 	edge := r.IntN(3) == 0
 	switch t.Kind() {
 	case types.Nominal:
 		return g.value(t.ValueType(), depth)
 	case types.Bool:
-		return BoolValue(r.IntN(2) == 0)
+		return history.BoolValue(r.IntN(2) == 0)
 	case types.Int64:
 		if edge {
-			return Int64Value(int64Edges[r.IntN(len(int64Edges))])
+			return history.Int64Value(int64Edges[r.IntN(len(int64Edges))])
 		}
-		return Int64Value(int64(r.Uint64()))
+		return history.Int64Value(int64(r.Uint64()))
 	case types.Uint64:
 		if edge {
-			return Uint64Value(uint64Edges[r.IntN(len(uint64Edges))])
+			return history.Uint64Value(uint64Edges[r.IntN(len(uint64Edges))])
 		}
-		return Uint64Value(r.Uint64())
+		return history.Uint64Value(r.Uint64())
 	case types.Float64:
 		if edge {
-			return Float64Value(float64Edges[r.IntN(len(float64Edges))])
+			return history.Float64Value(float64Edges[r.IntN(len(float64Edges))])
 		}
 		f := math.Float64frombits(r.Uint64())
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			f = r.NormFloat64()
 		}
-		return Float64Value(f)
+		return history.Float64Value(f)
 	case types.Decimal:
-		return DecimalValue(g.decimalText(t.Precision(), t.Scale()))
+		return history.DecimalValue(g.decimalText(t.Precision(), t.Scale()))
 	case types.String:
 		if edge {
-			return StringValue(stringEdges[r.IntN(len(stringEdges))])
+			return history.StringValue(stringEdges[r.IntN(len(stringEdges))])
 		}
 		runes := []rune("az09 '\x00\x7féß日本😀")
 		var b strings.Builder
 		for range r.IntN(12) {
 			b.WriteRune(runes[r.IntN(len(runes))])
 		}
-		return StringValue(b.String())
+		return history.StringValue(b.String())
 	case types.Bytes:
 		if edge {
-			return BytesValue(bytesEdges[r.IntN(len(bytesEdges))])
+			return history.BytesValue(bytesEdges[r.IntN(len(bytesEdges))])
 		}
 		b := make([]byte, r.IntN(16))
 		for i := range b {
 			b[i] = byte(r.Uint32())
 		}
-		return BytesValue(b)
+		return history.BytesValue(b)
 	case types.UUID:
 		if edge {
-			return UUIDValue(uuidEdges[r.IntN(len(uuidEdges))])
+			return history.UUIDValue(uuidEdges[r.IntN(len(uuidEdges))])
 		}
 		var b [16]byte
 		for i := range b {
@@ -704,21 +708,21 @@ func (g valueGen) value(t types.Type, depth int) Value {
 		// A UUID of version 7 or 4, with the variant of RFC 9562.
 		b[6] = b[6]&0x0f | []byte{0x40, 0x70}[r.IntN(2)]
 		b[8] = b[8]&0x3f | 0x80
-		return UUIDValue(fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]))
+		return history.UUIDValue(fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]))
 	case types.Timestamp:
 		if edge {
 			e := [][2]int64{{minTimestampSecond, 0}, {maxTimestampSecond, 999999000}, {maxTimestampSecond, 999999999}, {0, 0}, {-1, 999999000}, {-1, 999999500}, {0, 1000}, {0, 999}}
 			s := e[r.IntN(len(e))]
-			return TimestampValue(s[0], int32(s[1]))
+			return history.TimestampValue(s[0], int32(s[1]))
 		}
-		return TimestampValue(minTimestampSecond+r.Int64N(maxTimestampSecond-minTimestampSecond+1), int32(r.IntN(1e9)))
+		return history.TimestampValue(minTimestampSecond+r.Int64N(maxTimestampSecond-minTimestampSecond+1), int32(r.IntN(1e9)))
 	case types.Date:
 		days := minDateDay + r.Int64N(maxDateDay-minDateDay+1)
 		if edge {
 			days = []int64{minDateDay, maxDateDay, 0, -1, 11016}[r.IntN(5)]
 		}
 		d, _ := timeval.DateFromDays(days)
-		return DateValue(d)
+		return sqlmodel.DateValue(d)
 	case types.Interval:
 		if edge {
 			return intervalValue([]int64{0, 1, -1, 1e6, -1e6, 86400e6, timeval.MaxIntervalMicros, -timeval.MaxIntervalMicros}[r.IntN(8)])
@@ -726,41 +730,41 @@ func (g valueGen) value(t types.Type, depth int) Value {
 		return intervalValue(r.Int64N(2*timeval.MaxIntervalMicros+1) - timeval.MaxIntervalMicros)
 	case types.JSON:
 		if edge || r.IntN(2) == 0 {
-			return JSONValue(jsonEdges[r.IntN(len(jsonEdges))])
+			return history.JSONValue(jsonEdges[r.IntN(len(jsonEdges))])
 		}
 		text, err := json.Marshal(map[string]any{"n": r.IntN(1000), "s": stringEdges[r.IntN(len(stringEdges))], "a": []any{r.Float64(), r.IntN(2) == 0, nil}})
 		if err != nil {
 			panic(fmt.Sprintf("harness: a JSON document of the load: %v", err))
 		}
-		return JSONValue(string(text))
+		return history.JSONValue(string(text))
 	case types.Array:
-		elems := make([]Value, g.size(depth))
+		elems := make([]history.Value, g.size(depth))
 		for i := range elems {
 			elems[i] = g.value(t.Elem(), depth+1)
 		}
-		return ArrayValue(elems...)
+		return history.ArrayValue(elems...)
 	case types.Struct:
 		fields := t.Fields()
-		out := make([]Value, len(fields))
+		out := make([]history.Value, len(fields))
 		for i, f := range fields {
 			if len(fields) > 16 && f.Type.Nullable() && r.IntN(8) > 0 {
-				out[i] = NullValue()
+				out[i] = history.NullValue()
 				continue
 			}
 			out[i] = g.value(f.Type, depth+1)
 		}
-		return StructValue(out...)
+		return history.StructValue(out...)
 	case types.Map:
-		var entries []MapEntry
+		var entries []history.MapEntry
 		for range g.size(depth) {
 			key := g.value(t.Key(), depth+1)
-			if slices.ContainsFunc(entries, func(e MapEntry) bool { return sameParam(e.Key, key, t.Key()) }) {
+			if slices.ContainsFunc(entries, func(e history.MapEntry) bool { return sameParam(e.Key, key, t.Key()) }) {
 				continue
 			}
-			entries = append(entries, MapEntry{Key: key, Value: g.value(t.Value(), depth+1)})
+			entries = append(entries, history.MapEntry{Key: key, Value: g.value(t.Value(), depth+1)})
 		}
 		r.Shuffle(len(entries), func(i, j int) { entries[i], entries[j] = entries[j], entries[i] })
-		return MapValue(entries...)
+		return history.MapValue(entries...)
 	}
 	panic(fmt.Sprintf("harness: the load makes no value of the type %s", t))
 }
@@ -768,12 +772,12 @@ func (g valueGen) value(t types.Type, depth int) Value {
 // intervalValue returns the INTERVAL of micros microseconds, which the load
 // takes in the range of INTERVAL. It panics on another number, which is a
 // defect in the load.
-func intervalValue(micros int64) Value {
+func intervalValue(micros int64) history.Value {
 	iv, ok := timeval.IntervalFromMicros(micros)
 	if !ok {
 		panic(fmt.Sprintf("harness: the load makes an INTERVAL of %d microseconds, outside the range of INTERVAL", micros))
 	}
-	return IntervalValue(iv)
+	return sqlmodel.IntervalValue(iv)
 }
 
 // size returns the number of the elements of an Array or a Map that depth
@@ -787,16 +791,16 @@ func (g valueGen) size(depth int) int {
 
 // sameParam reports whether the parameters a and b are the same value in a
 // place of the type t, such as two keys of a Map.
-func sameParam(a, b Value, t types.Type) bool {
-	x, err := storedParam(a, t)
+func sameParam(a, b history.Value, t types.Type) bool {
+	x, err := sqlmodel.StoredParam(a, t)
 	if err != nil {
 		return false
 	}
-	y, err := storedParam(b, t)
+	y, err := sqlmodel.StoredParam(b, t)
 	if err != nil {
 		return false
 	}
-	c, err := compareValues(x, y)
+	c, err := sqlmodel.CompareValues(x, y)
 	return err == nil && c == 0
 }
 
@@ -866,7 +870,6 @@ func (g valueGen) decimalText(p, s int) string {
 // The tables of the load of the tenant types.
 const (
 	ktSh    = "kt_sh"
-	ktShx   = "kt_shx"
 	ktGlob  = "kt_glob"
 	ktWs    = "kt_ws"
 	ktDoc   = "kt_doc"
@@ -877,9 +880,6 @@ const (
 	ktMemT  = "kt_mem_t"
 	ktDev   = "kt_dev"
 	ktHten  = "kt_hten"
-	// ktMarkerPrefix begins the name of the marker table of each tenant type
-	// but h_tenant (tenantMarkerTableOf).
-	ktMarkerPrefix = "kt_m_"
 )
 
 // ktCreates are the statements that create the tables of the load of the
@@ -887,7 +887,7 @@ const (
 // whose links name it.
 var ktCreates = []string{
 	"CREATE TABLE " + ktSh + " (k INT64, v INT64, label STRING, w STRING, PRIMARY KEY (k)) SHARED",
-	"CREATE TABLE " + ktShx + " (k INT64, v INT64, w STRING, PRIMARY KEY (k)) SHARED",
+	"CREATE TABLE " + check.KtShx + " (k INT64, v INT64, w STRING, PRIMARY KEY (k)) SHARED",
 	"CREATE TABLE " + ktGlob + " (k INT64, v INT64, w STRING, PRIMARY KEY (k))",
 	"CREATE TABLE " + ktWs + " (o h_org, name STRING, w STRING, PRIMARY KEY (o)) TENANT KEY (o)",
 	"CREATE TABLE " + ktDoc + " (o h_org, k INT64, cfg Nullable(INT64), w STRING, PRIMARY KEY (k), LINK ws (o) TO " + ktWs + " ENFORCED, LINK cf (cfg) TO " + ktSh + ") TENANT KEY (o)",
@@ -901,7 +901,7 @@ var ktCreates = []string{
 }
 
 // ktTenants are the tenants of the load of the tenant types, as tenant refs
-// (tenantRef). ktForcedTenant is the tenant of the Transactions of
+// (sqlmodel.TenantRef). ktForcedTenant is the tenant of the Transactions of
 // Request.Forced, which no other request of the load names, so that only
 // those Transactions and their batches write its rows.
 var ktTenants = []string{
@@ -923,17 +923,6 @@ const (
 	ktForcedKey = 100
 )
 
-// The kinds of Request.Forced of the load of the tenant types: the batch
-// without a tenant writes a row of ktGlob, or of ktShx, after the first
-// statement of the Transaction: before its first read of ktShx, or between
-// its two reads of ktShx.
-const (
-	ForcedGlobalBeforeRead  = "global_before_shared_read"
-	ForcedGlobalBetweenRead = "global_between_shared_reads"
-	ForcedSharedBeforeRead  = "shared_before_shared_read"
-	ForcedSharedBetweenRead = "shared_between_shared_reads"
-)
-
 // Before each request of a worker, the worker sends requests of the load of
 // the tenant types in about one in tenantTypeOpOneIn.
 const tenantTypeOpOneIn = 2
@@ -946,11 +935,11 @@ const streamTenantTypes uint64 = 1 << 55
 
 // tenantTypeCreateSteps returns the statements that create the tenant types
 // of tenantTypes, in their order, which gives their object IDs.
-func tenantTypeCreateSteps() []Step {
+func tenantTypeCreateSteps() []history.Step {
 	bases := map[types.Kind]string{types.String: "STRING", types.Int64: "INT64", types.Uint64: "UINT64", types.UUID: "UUID"}
-	steps := make([]Step, 0, len(tenantTypes))
-	for _, tt := range tenantTypes {
-		steps = append(steps, Step{SQL: "CREATE TENANT TYPE IF NOT EXISTS " + tt.name + " AS " + bases[tt.base]})
+	steps := make([]history.Step, 0, len(sqlmodel.TenantTypes))
+	for _, tt := range sqlmodel.TenantTypes {
+		steps = append(steps, history.Step{SQL: "CREATE TENANT TYPE IF NOT EXISTS " + tt.Name + " AS " + bases[tt.Base]})
 	}
 	return steps
 }
@@ -958,35 +947,35 @@ func tenantTypeCreateSteps() []Step {
 // ktCreateSteps returns the statements that create the tables of the load
 // of the tenant types, and the marker table of each tenant type but
 // h_tenant.
-func ktCreateSteps() []Step {
-	var steps []Step
-	for _, tt := range tenantTypes[1:] {
-		steps = append(steps, Step{SQL: "CREATE TABLE " + tenantMarkerTableOf(tt.name+tenantRefSep) + " (g " + tt.name + ", id INT64, PRIMARY KEY (id)) TENANT KEY (g)"})
+func ktCreateSteps() []history.Step {
+	var steps []history.Step
+	for _, tt := range sqlmodel.TenantTypes[1:] {
+		steps = append(steps, history.Step{SQL: "CREATE TABLE " + check.TenantMarkerTableOf(tt.Name+sqlmodel.TenantRefSep) + " (g " + tt.Name + ", id INT64, PRIMARY KEY (id)) TENANT KEY (g)"})
 	}
 	for _, sql := range ktCreates {
-		steps = append(steps, Step{SQL: sql})
+		steps = append(steps, history.Step{SQL: sql})
 	}
 	return steps
 }
 
 // ktSharedSetup returns the statements of the setup batch without a tenant
 // that insert the rows of the SHARED and GLOBAL tables.
-func (p *planner) ktSharedSetup() []Step {
+func (p *planner) ktSharedSetup() []history.Step {
 	var shRows, globRows []string
-	var params []Value
+	var params []history.Value
 	for k := range int64(ktShRows) {
-		shRows = append(shRows, "("+paramMarks(len(params), 4)+")")
-		params = append(params, Int64Value(k), Int64Value(10*k), StringValue(fmt.Sprintf("L%d", k)), p.writer())
+		shRows = append(shRows, "("+check.ParamMarks(len(params), 4)+")")
+		params = append(params, history.Int64Value(k), history.Int64Value(10*k), history.StringValue(fmt.Sprintf("L%d", k)), p.writer())
 	}
-	sh := Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES " + strings.Join(shRows, ", "), Params: params}
+	sh := history.Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES " + strings.Join(shRows, ", "), Params: params}
 	params = nil
 	for _, k := range []int64{0, 1, 2, 3, ktForcedKey} {
-		globRows = append(globRows, "("+paramMarks(len(params), 3)+")")
-		params = append(params, Int64Value(k), Int64Value(k), p.writer())
+		globRows = append(globRows, "("+check.ParamMarks(len(params), 3)+")")
+		params = append(params, history.Int64Value(k), history.Int64Value(k), p.writer())
 	}
-	glob := Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES " + strings.Join(globRows, ", "), Params: params}
-	shx := Step{SQL: "INSERT INTO " + ktShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p2)", Params: []Value{p.writer(), p.writer()}}
-	return []Step{sh, glob, shx}
+	glob := history.Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES " + strings.Join(globRows, ", "), Params: params}
+	shx := history.Step{SQL: "INSERT INTO " + check.KtShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p2)", Params: []history.Value{p.writer(), p.writer()}}
+	return []history.Step{sh, glob, shx}
 }
 
 // ktTenantSetup returns the setup batches of the tenants of the load of the
@@ -997,30 +986,30 @@ func (p *planner) ktTenantSetup() []txOp {
 	var ops []txOp
 	for _, tn := range slices.Concat(ktTenants, []string{ktForcedTenant}) {
 		w := p.writer()
-		var steps []Step
-		switch refTypeName(tn) {
+		var steps []history.Step
+		switch check.RefTypeName(tn) {
 		case "h_org":
-			steps = []Step{
-				{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []Value{w}},
-				{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, $p2, $p1), (3, NULL, $p1)", Params: []Value{w, Int64Value(ktShRows + 5)}},
+			steps = []history.Step{
+				{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []history.Value{w}},
+				{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, $p2, $p1), (3, NULL, $p1)", Params: []history.Value{w, history.Int64Value(ktShRows + 5)}},
 			}
 		case "h_acct":
-			steps = []Step{
-				{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1), (1, 0, 'p10', $p1)", Params: []Value{w}},
-				{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1), (0, 1, 2, $p1)", Params: []Value{w}},
-				{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES (1, 0, 0, $p1), (2, NULL, 1, $p1), (3, 1, 0, $p1)", Params: []Value{w}},
+			steps = []history.Step{
+				{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1), (1, 0, 'p10', $p1)", Params: []history.Value{w}},
+				{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1), (0, 1, 2, $p1)", Params: []history.Value{w}},
+				{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES (1, 0, 0, $p1), (2, NULL, 1, $p1), (3, 1, 0, $p1)", Params: []history.Value{w}},
 			}
 		case "h_member":
-			steps = []Step{
-				{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES (1, 'a', $p1), (2, 'b', $p1)", Params: []Value{w}},
-				{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1), (4, 2, 40, $p1)", Params: []Value{w}},
+			steps = []history.Step{
+				{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES (1, 'a', $p1), (2, 'b', $p1)", Params: []history.Value{w}},
+				{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1), (4, 2, 40, $p1)", Params: []history.Value{w}},
 			}
 		case "h_dev":
-			steps = []Step{{SQL: "INSERT INTO " + ktDev + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []Value{w}}}
+			steps = []history.Step{{SQL: "INSERT INTO " + ktDev + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []history.Value{w}}}
 		default:
-			steps = []Step{{SQL: "INSERT INTO " + ktHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []Value{w}}}
+			steps = []history.Step{{SQL: "INSERT INTO " + ktHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []history.Value{w}}}
 		}
-		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), minLatestCatalog: true})
+		ops = append(ops, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), minLatestCatalog: true})
 	}
 	return ops
 }
@@ -1042,9 +1031,9 @@ func (p *planner) tenantTypeOp(rng *rand.Rand) []txOp {
 // tenantTypeRequests returns the requests of tenantTypeOp.
 func (p *planner) tenantTypeRequests(rng *rand.Rand) []txOp {
 	tn := ktTenants[rng.IntN(len(ktTenants))]
-	method := MethodExecuteTx
+	method := history.MethodExecuteTx
 	if rng.IntN(3) == 0 {
-		method = MethodTransaction
+		method = history.MethodTransaction
 	}
 	switch k := rng.IntN(100); {
 	case k < 30:
@@ -1052,9 +1041,9 @@ func (p *planner) tenantTypeRequests(rng *rand.Rand) []txOp {
 	case k < 45:
 		read := p.ktRead(rng, tn)
 		if rng.IntN(2) == 0 {
-			return []txOp{{method: MethodQuery, tenant: tn, steps: []Step{read}}}
+			return []txOp{{method: history.MethodQuery, tenant: tn, steps: []history.Step{read}}}
 		}
-		return []txOp{{method: method, tenant: tn, steps: p.markedIn(tn, []Step{read})}}
+		return []txOp{{method: method, tenant: tn, steps: p.markedIn(tn, []history.Step{read})}}
 	case k < 52:
 		return []txOp{p.ktTenantRefused(rng, tn)}
 	case k < 62:
@@ -1064,7 +1053,7 @@ func (p *planner) tenantTypeRequests(rng *rand.Rand) []txOp {
 	case k < 82:
 		return []txOp{p.ktCrossRead(rng)}
 	case k < 87:
-		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT"}})}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}}
 	}
 	return p.ktForced(rng)
 }
@@ -1074,8 +1063,8 @@ func (p *planner) tenantTypeRequests(rng *rand.Rand) []txOp {
 // by the rules of LINK ... ENFORCED: a row whose link names no row fails
 // with REFERENCE_VIOLATION, and the delete of a row that a link names fails
 // with DEPENDENTS_EXIST. The links without ENFORCED never fail a write.
-func (p *planner) ktWrites(rng *rand.Rand, tn string) []Step {
-	var steps []Step
+func (p *planner) ktWrites(rng *rand.Rand, tn string) []history.Step {
+	var steps []history.Step
 	for range 1 + rng.IntN(3) {
 		steps = append(steps, p.ktWrite(rng, tn))
 	}
@@ -1083,74 +1072,74 @@ func (p *planner) ktWrites(rng *rand.Rand, tn string) []Step {
 }
 
 // ktWrite returns one statement of ktWrites.
-func (p *planner) ktWrite(rng *rand.Rand, tn string) Step {
+func (p *planner) ktWrite(rng *rand.Rand, tn string) history.Step {
 	w := p.writer()
-	small := func(n int) Value { return Int64Value(int64(rng.IntN(n))) }
-	switch refTypeName(tn) {
+	small := func(n int) history.Value { return history.Int64Value(int64(rng.IntN(n))) }
+	switch check.RefTypeName(tn) {
 	case "h_org":
 		switch rng.IntN(5) {
 		case 0:
-			return Step{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []Value{w}}
+			return history.Step{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []history.Value{w}}
 		case 1:
-			return Step{SQL: "DELETE FROM " + ktWs}
+			return history.Step{SQL: "DELETE FROM " + ktWs}
 		case 2:
-			return Step{SQL: "DELETE FROM " + ktDoc + " WHERE k = $p1", Params: []Value{Int64Value(int64(1 + rng.IntN(3)))}}
+			return history.Step{SQL: "DELETE FROM " + ktDoc + " WHERE k = $p1", Params: []history.Value{history.Int64Value(int64(1 + rng.IntN(3)))}}
 		}
-		cfg := NullValue()
+		cfg := history.NullValue()
 		if rng.IntN(4) != 0 {
-			cfg = Int64Value(int64(rng.IntN(ktShRows + 2)))
+			cfg = history.Int64Value(int64(rng.IntN(ktShRows + 2)))
 		}
-		return Step{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES ($p1, $p2, $p3)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), cfg, w}}
+		return history.Step{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES ($p1, $p2, $p3)", Params: []history.Value{p.newKey(rng.IntN(rowsPerBatch)), cfg, w}}
 	case "h_acct":
 		x, y := small(2), small(3)
 		switch rng.IntN(7) {
 		case 0:
-			return Step{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES ($p1, $p2, 'p', $p3)", Params: []Value{x, y, w}}
+			return history.Step{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES ($p1, $p2, 'p', $p3)", Params: []history.Value{x, y, w}}
 		case 1:
-			return Step{SQL: "DELETE FROM " + ktAcctP + " WHERE x = $p1 AND y = $p2", Params: []Value{x, y}}
+			return history.Step{SQL: "DELETE FROM " + ktAcctP + " WHERE x = $p1 AND y = $p2", Params: []history.Value{x, y}}
 		case 2:
-			return Step{SQL: "UPDATE " + ktAcctP + " SET label = $p1, w = $p2 WHERE x = $p3 AND y = $p4", Params: []Value{StringValue(fmt.Sprintf("q%d", rng.IntN(9))), w, x, y}}
+			return history.Step{SQL: "UPDATE " + ktAcctP + " SET label = $p1, w = $p2 WHERE x = $p3 AND y = $p4", Params: []history.Value{history.StringValue(fmt.Sprintf("q%d", rng.IntN(9))), w, x, y}}
 		case 3:
-			return Step{SQL: "DELETE FROM " + ktAcctC + " WHERE x = $p1 AND y = $p2", Params: []Value{x, y}}
+			return history.Step{SQL: "DELETE FROM " + ktAcctC + " WHERE x = $p1 AND y = $p2", Params: []history.Value{x, y}}
 		case 4:
-			return Step{SQL: "DELETE FROM " + ktAcctI + " WHERE x = $p1", Params: []Value{x}}
+			return history.Step{SQL: "DELETE FROM " + ktAcctI + " WHERE x = $p1", Params: []history.Value{x}}
 		case 5:
-			ix, iy := NullValue(), NullValue()
+			ix, iy := history.NullValue(), history.NullValue()
 			if rng.IntN(4) != 0 {
 				ix = x
 			}
 			if rng.IntN(4) != 0 {
 				iy = y
 			}
-			return Step{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), ix, iy, w}}
+			return history.Step{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{p.newKey(rng.IntN(rowsPerBatch)), ix, iy, w}}
 		}
-		return Step{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{x, y, p.newKey(rng.IntN(rowsPerBatch)), w}}
+		return history.Step{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{x, y, p.newKey(rng.IntN(rowsPerBatch)), w}}
 	case "h_member":
 		switch rng.IntN(5) {
 		case 0:
-			return Step{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES ($p1, $p2, $p3)", Params: []Value{Int64Value(int64(1 + rng.IntN(4))), StringValue([]string{"a", "b", "c"}[rng.IntN(3)]), w}}
+			return history.Step{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES ($p1, $p2, $p3)", Params: []history.Value{history.Int64Value(int64(1 + rng.IntN(4))), history.StringValue([]string{"a", "b", "c"}[rng.IntN(3)]), w}}
 		case 1:
-			return Step{SQL: "DELETE FROM " + ktMemP + " WHERE k = $p1", Params: []Value{Int64Value(int64(1 + rng.IntN(4)))}}
+			return history.Step{SQL: "DELETE FROM " + ktMemP + " WHERE k = $p1", Params: []history.Value{history.Int64Value(int64(1 + rng.IntN(4)))}}
 		case 2:
-			return Step{SQL: "UPDATE " + ktMemT + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []Value{w, Int64Value(int64(1 + rng.IntN(4)))}}
+			return history.Step{SQL: "UPDATE " + ktMemT + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w, history.Int64Value(int64(1 + rng.IntN(4)))}}
 		}
-		pv := NullValue()
+		pv := history.NullValue()
 		if rng.IntN(4) != 0 {
-			pv = Int64Value(int64(rng.IntN(6)))
+			pv = history.Int64Value(int64(rng.IntN(6)))
 		}
-		return Step{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), pv, small(100), w}}
+		return history.Step{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{p.newKey(rng.IntN(rowsPerBatch)), pv, small(100), w}}
 	}
 	table := ktDev
-	if refTypeName(tn) == tenantTypeName {
+	if check.RefTypeName(tn) == sqlmodel.TenantTypeName {
 		table = ktHten
 	}
 	switch rng.IntN(3) {
 	case 0:
-		return Step{SQL: "UPDATE " + table + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []Value{w, Int64Value(int64(1 + rng.IntN(2)))}}
+		return history.Step{SQL: "UPDATE " + table + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w, history.Int64Value(int64(1 + rng.IntN(2)))}}
 	case 1:
-		return Step{SQL: "DELETE FROM " + table + " WHERE k = $p1", Params: []Value{Int64Value(int64(1 + rng.IntN(2)))}}
+		return history.Step{SQL: "DELETE FROM " + table + " WHERE k = $p1", Params: []history.Value{history.Int64Value(int64(1 + rng.IntN(2)))}}
 	}
-	return Step{SQL: "INSERT INTO " + table + " (k, n, w) VALUES ($p1, $p2, $p3)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), small(100), w}}
+	return history.Step{SQL: "INSERT INTO " + table + " (k, n, w) VALUES ($p1, $p2, $p3)", Params: []history.Value{p.newKey(rng.IntN(rowsPerBatch)), small(100), w}}
 }
 
 // ktRead returns a read of the tables of the tenant type of tn in a request
@@ -1159,38 +1148,38 @@ func (p *planner) ktWrite(rng *rand.Rand, tn string) Step {
 // SHARED table, and to rows that do not exist, with a condition on the
 // path that holds for a row of the target, one that holds for NULL, and an
 // order by the path.
-func (p *planner) ktRead(rng *rand.Rand, tn string) Step {
-	switch refTypeName(tn) {
+func (p *planner) ktRead(rng *rand.Rand, tn string) history.Step {
+	switch check.RefTypeName(tn) {
 	case "h_org":
 		switch rng.IntN(3) {
 		case 0:
-			return Step{SQL: "SELECT o, name, w FROM " + ktWs}
+			return history.Step{SQL: "SELECT o, name, w FROM " + ktWs}
 		case 1:
-			return Step{SQL: "SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY k"}
+			return history.Step{SQL: "SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY k"}
 		}
-		return Step{SQL: "SELECT d.o, d.k, d.cfg, d.cf.v, d.cf.label, d.w FROM " + ktDoc + " AS d ORDER BY d.k"}
+		return history.Step{SQL: "SELECT d.o, d.k, d.cfg, d.cf.v, d.cf.label, d.w FROM " + ktDoc + " AS d ORDER BY d.k"}
 	case "h_acct":
 		switch rng.IntN(3) {
 		case 0:
-			return Step{SQL: "SELECT a, x, y, label, w FROM " + ktAcctP + " WHERE x = $p1 ORDER BY y", Params: []Value{Int64Value(int64(rng.IntN(2)))}}
+			return history.Step{SQL: "SELECT a, x, y, label, w FROM " + ktAcctP + " WHERE x = $p1 ORDER BY y", Params: []history.Value{history.Int64Value(int64(rng.IntN(2)))}}
 		case 1:
-			return Step{SQL: "SELECT a, x, y, seq, w FROM " + ktAcctC + " ORDER BY x, y, seq"}
+			return history.Step{SQL: "SELECT a, x, y, seq, w FROM " + ktAcctC + " ORDER BY x, y, seq"}
 		}
-		return Step{SQL: "SELECT i.a, i.id, i.x, i.y, i.li.label, i.w FROM " + ktAcctI + " AS i ORDER BY i.id"}
+		return history.Step{SQL: "SELECT i.a, i.id, i.x, i.y, i.li.label, i.w FROM " + ktAcctI + " AS i ORDER BY i.id"}
 	case "h_member":
 		switch rng.IntN(4) {
 		case 0:
-			return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t WHERE t.pl.label = $p1 ORDER BY t.k", Params: []Value{StringValue([]string{"a", "b", "c"}[rng.IntN(3)])}}
+			return history.Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t WHERE t.pl.label = $p1 ORDER BY t.k", Params: []history.Value{history.StringValue([]string{"a", "b", "c"}[rng.IntN(3)])}}
 		case 1:
-			return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t WHERE t.pl.label IS NULL ORDER BY t.k"}
+			return history.Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t WHERE t.pl.label IS NULL ORDER BY t.k"}
 		case 2:
-			return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label DESC NULLS FIRST, t.k"}
+			return history.Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label DESC NULLS FIRST, t.k"}
 		}
-		return Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label, t.k"}
+		return history.Step{SQL: "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM " + ktMemT + " AS t ORDER BY t.pl.label, t.k"}
 	case "h_dev":
-		return Step{SQL: "SELECT d, k, n, w FROM " + ktDev + " ORDER BY k"}
+		return history.Step{SQL: "SELECT d, k, n, w FROM " + ktDev + " ORDER BY k"}
 	}
-	return Step{SQL: "SELECT g, k, n, w FROM " + ktHten + " ORDER BY k"}
+	return history.Step{SQL: "SELECT g, k, n, w FROM " + ktHten + " ORDER BY k"}
 }
 
 // ktTenantRefused returns a request with the tenant tn that breaks a rule of
@@ -1200,50 +1189,50 @@ func (p *planner) ktRead(rng *rand.Rand, tn string) Step {
 // key.
 func (p *planner) ktTenantRefused(rng *rand.Rand, tn string) txOp {
 	other := ktTenants[rng.IntN(len(ktTenants))]
-	for refTypeName(other) == refTypeName(tn) {
+	for check.RefTypeName(other) == check.RefTypeName(tn) {
 		other = ktTenants[rng.IntN(len(ktTenants))]
 	}
-	var step Step
+	var step history.Step
 	switch rng.IntN(5) {
 	case 0:
-		step = Step{SQL: "UPDATE " + ktSh + " SET v = v + 1, w = $p1 WHERE k = 0", Params: []Value{p.writer()}}
+		step = history.Step{SQL: "UPDATE " + ktSh + " SET v = v + 1, w = $p1 WHERE k = 0", Params: []history.Value{p.writer()}}
 	case 1:
-		step = Step{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}
+		step = history.Step{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}
 	case 2:
 		step = p.ktRead(rng, other)
 	case 3:
 		read := p.ktRead(rng, tn)
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "CROSS TENANT " + read.SQL, Params: read.Params}}, refusal: true}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "CROSS TENANT " + read.SQL, Params: read.Params}}, refusal: true}
 	default:
-		step = Step{SQL: "UPDATE " + ktAcctP + " SET y = $p1 WHERE x = 0 AND y = 0", Params: []Value{Int64Value(5)}}
+		step = history.Step{SQL: "UPDATE " + ktAcctP + " SET y = $p1 WHERE x = 0 AND y = 0", Params: []history.Value{history.Int64Value(5)}}
 		tn = ktTenants[2]
 	}
 	if rng.IntN(2) == 0 && strings.HasPrefix(step.SQL, "SELECT ") {
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}, refusal: true}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{step}, refusal: true}
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{step}), refusal: true}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{step}), refusal: true}
 }
 
 // ktGlobalWrites returns statements without a tenant that write the SHARED
 // table ktSh and the GLOBAL table ktGlob: changes of their rows, and
 // deletes and inserts of the rows that the links without ENFORCED of ktDoc
 // name, which then name rows that do not exist.
-func (p *planner) ktGlobalWrites(rng *rand.Rand) []Step {
-	var steps []Step
+func (p *planner) ktGlobalWrites(rng *rand.Rand) []history.Step {
+	var steps []history.Step
 	for range 1 + rng.IntN(2) {
-		k := Int64Value(int64(rng.IntN(ktShRows)))
+		k := history.Int64Value(int64(rng.IntN(ktShRows)))
 		w := p.writer()
 		switch rng.IntN(6) {
 		case 0:
-			steps = append(steps, Step{SQL: "DELETE FROM " + ktSh + " WHERE k = $p1", Params: []Value{k}})
+			steps = append(steps, history.Step{SQL: "DELETE FROM " + ktSh + " WHERE k = $p1", Params: []history.Value{k}})
 		case 1:
-			steps = append(steps, Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{k, Int64Value(int64(rng.IntN(50))), StringValue(fmt.Sprintf("N%d", rng.IntN(9))), w}})
+			steps = append(steps, history.Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{k, history.Int64Value(int64(rng.IntN(50))), history.StringValue(fmt.Sprintf("N%d", rng.IntN(9))), w}})
 		case 2:
-			steps = append(steps, Step{SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{w, k}})
+			steps = append(steps, history.Step{SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w, k}})
 		case 3:
-			steps = append(steps, Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES ($p1, $p2, $p3)", Params: []Value{p.newKey(rng.IntN(rowsPerBatch)), k, w}})
+			steps = append(steps, history.Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES ($p1, $p2, $p3)", Params: []history.Value{p.newKey(rng.IntN(rowsPerBatch)), k, w}})
 		default:
-			steps = append(steps, Step{SQL: "UPDATE " + ktSh + " SET v = v + 1, label = $p1, w = $p2 WHERE k = $p3", Params: []Value{StringValue(fmt.Sprintf("L%d", rng.IntN(9))), w, k}})
+			steps = append(steps, history.Step{SQL: "UPDATE " + ktSh + " SET v = v + 1, label = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.StringValue(fmt.Sprintf("L%d", rng.IntN(9))), w, k}})
 		}
 	}
 	return steps
@@ -1253,22 +1242,22 @@ func (p *planner) ktGlobalWrites(rng *rand.Rand) []Step {
 // GLOBAL tables, or that reads a table with TENANT KEY without CROSS
 // TENANT, which the server refuses with INVALID_REQUEST.
 func (p *planner) ktGlobalRead(rng *rand.Rand) txOp {
-	var step Step
+	var step history.Step
 	refusal := false
 	switch rng.IntN(4) {
 	case 0:
-		step = Step{SQL: "SELECT k, v, label, w FROM " + ktSh + " ORDER BY k"}
+		step = history.Step{SQL: "SELECT k, v, label, w FROM " + ktSh + " ORDER BY k"}
 	case 1:
-		step = Step{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}
+		step = history.Step{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}
 	case 2:
-		step = Step{SQL: "SELECT g.k, g.v, (SELECT s.label FROM " + ktSh + " AS s WHERE s.k = g.k) AS label FROM " + ktGlob + " AS g ORDER BY g.k"}
+		step = history.Step{SQL: "SELECT g.k, g.v, (SELECT s.label FROM " + ktSh + " AS s WHERE s.k = g.k) AS label FROM " + ktGlob + " AS g ORDER BY g.k"}
 	default:
-		step, refusal = Step{SQL: "SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY k"}, true
+		step, refusal = history.Step{SQL: "SELECT o, k, cfg, w FROM " + ktDoc + " ORDER BY k"}, true
 	}
 	if rng.IntN(2) == 0 {
-		return txOp{method: MethodQuery, steps: []Step{step}, refusal: refusal}
+		return txOp{method: history.MethodQuery, steps: []history.Step{step}, refusal: refusal}
 	}
-	return txOp{method: MethodExecuteTx, steps: p.marked([]Step{step}), refusal: refusal}
+	return txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{step}), refusal: refusal}
 }
 
 // ktCrossReads are the CROSS TENANT reads of the tables of the load of the
@@ -1300,11 +1289,11 @@ var ktCrossRefused = []string{
 func (p *planner) ktCrossRead(rng *rand.Rand) txOp {
 	switch rng.IntN(10) {
 	case 0:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: ktCrossRefused[rng.IntN(len(ktCrossRefused))]}}, refusal: true}
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: ktCrossRefused[rng.IntN(len(ktCrossRefused))]}}, refusal: true}
 	case 1:
-		return txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: ktCrossReads[rng.IntN(len(ktCrossReads))]}}), refusal: true}
+		return txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: ktCrossReads[rng.IntN(len(ktCrossReads))]}}), refusal: true}
 	}
-	return txOp{method: MethodQuery, steps: []Step{{SQL: ktCrossReads[rng.IntN(len(ktCrossReads))]}}}
+	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: ktCrossReads[rng.IntN(len(ktCrossReads))]}}}
 }
 
 // ktForced returns a Transaction of a kind of Request.Forced with the
@@ -1314,37 +1303,37 @@ func (p *planner) ktCrossRead(rng *rand.Rand) txOp {
 // ktShx, which the Transaction reads, or ktGlob, which it cannot read.
 func (p *planner) ktForced(rng *rand.Rand) []txOp {
 	tn := ktForcedTenant
-	ownRead := Step{SQL: "SELECT d, k, n, w FROM " + ktDev + " WHERE k = 1"}
-	sharedRead := Step{SQL: "SELECT k, v, w FROM " + ktShx + " WHERE k = 0"}
-	tx := txOp{method: MethodTransaction, tenant: tn}
+	ownRead := history.Step{SQL: "SELECT d, k, n, w FROM " + ktDev + " WHERE k = 1"}
+	sharedRead := history.Step{SQL: "SELECT k, v, w FROM " + check.KtShx + " WHERE k = 0"}
+	tx := txOp{method: history.MethodTransaction, tenant: tn}
 	var between txOp
 	globalWrite := func() txOp {
-		return txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
-			SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{p.writer(), Int64Value(ktForcedKey)},
+		return txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{
+			SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.writer(), history.Int64Value(ktForcedKey)},
 		}})}
 	}
 	sharedWrite := func(k int64) txOp {
-		return txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
-			SQL: "UPDATE " + ktShx + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{p.writer(), Int64Value(k)},
+		return txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{
+			SQL: "UPDATE " + check.KtShx + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.writer(), history.Int64Value(k)},
 		}})}
 	}
 	switch rng.IntN(4) {
 	case 0:
-		tx.forced, tx.steps, between = ForcedGlobalBeforeRead, []Step{ownRead}, globalWrite()
+		tx.forced, tx.steps, between = check.ForcedGlobalBeforeRead, []history.Step{ownRead}, globalWrite()
 	case 1:
-		tx.forced, tx.steps, between = ForcedGlobalBetweenRead, []Step{sharedRead}, globalWrite()
+		tx.forced, tx.steps, between = check.ForcedGlobalBetweenRead, []history.Step{sharedRead}, globalWrite()
 	case 2:
-		tx.forced, tx.steps, between = ForcedSharedBeforeRead, []Step{ownRead}, sharedWrite(int64(rng.IntN(2)))
+		tx.forced, tx.steps, between = check.ForcedSharedBeforeRead, []history.Step{ownRead}, sharedWrite(int64(rng.IntN(2)))
 	default:
-		tx.forced, tx.steps, between = ForcedSharedBetweenRead, []Step{sharedRead}, sharedWrite(0)
+		tx.forced, tx.steps, between = check.ForcedSharedBetweenRead, []history.Step{sharedRead}, sharedWrite(0)
 	}
 	tx.between = &between
-	rest := p.markedIn(tn, []Step{
+	rest := p.markedIn(tn, []history.Step{
 		sharedRead,
-		{SQL: "UPDATE " + ktDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []Value{p.writer()}},
+		{SQL: "UPDATE " + ktDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{p.writer()}},
 	})
-	tx.decide = func([]StepResult) ([]Step, bool) { return rest, false }
-	after := txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM " + ktShx + " AS s WHERE s.k = 0) AS v FROM " + ktDev + " AS x WHERE x.k = 1"}}}
+	tx.decide = func([]history.StepResult) ([]history.Step, bool) { return rest, false }
+	after := txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM " + check.KtShx + " AS s WHERE s.k = 0) AS v FROM " + ktDev + " AS x WHERE x.k = 1"}}}
 	return []txOp{tx, after}
 }
 
@@ -1353,12 +1342,12 @@ func (p *planner) ktForced(rng *rand.Rand) []txOp {
 // TENANT KEY, and Queries without a tenant of the SHARED and GLOBAL tables.
 func ktFinalReads() []txOp {
 	ops := []txOp{
-		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, v, label, w FROM " + ktSh + " ORDER BY k"}}},
-		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, v, w FROM " + ktShx + " ORDER BY k"}}},
-		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}}},
+		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k, v, label, w FROM " + ktSh + " ORDER BY k"}}},
+		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k, v, w FROM " + check.KtShx + " ORDER BY k"}}},
+		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k, v, w FROM " + ktGlob + " ORDER BY k"}}},
 	}
 	for _, sql := range ktCrossReads {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: sql}}})
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql}}})
 	}
 	return ops
 }

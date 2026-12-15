@@ -18,7 +18,7 @@ import (
 // from least to most, in places that expect a STRING and then INT64s.
 func (ev *evaluator) stringArgs(args []syntax.Expr, least, most int) ([]outcome, error) {
 	if len(args) < least || len(args) > most {
-		return nil, notRunForm("a call with %d arguments, and the function takes %d to %d", len(args), least, most)
+		return nil, NotRunForm("a call with %d arguments, and the function takes %d to %d", len(args), least, most)
 	}
 	out := make([]outcome, len(args))
 	for i, a := range args {
@@ -32,7 +32,7 @@ func (ev *evaluator) stringArgs(args []syntax.Expr, least, most int) ([]outcome,
 		}
 	}
 	if k := out[0].t.Kind(); k != types.String && k != 0 {
-		return nil, notRunForm("a function of the strings on %s", out[0].t)
+		return nil, NotRunForm("a function of the strings on %s", out[0].t)
 	}
 	return out, nil
 }
@@ -58,14 +58,14 @@ func mapFunc(m func(rune) rune) exprFunc {
 func lengthOf(of types.Kind) exprFunc {
 	return func(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		if len(args) != 1 {
-			return outcome{}, notRunForm("a length with %d arguments", len(args))
+			return outcome{}, NotRunForm("a length with %d arguments", len(args))
 		}
 		x, err := ev.eval(args[0], types.Of(types.String))
 		if err != nil {
 			return outcome{}, err
 		}
 		if k := x.t.Kind(); k != types.String && (of != 0 || k != types.Bytes) && k != 0 {
-			return outcome{}, notRunForm("a length of %s", x.t)
+			return outcome{}, NotRunForm("a length of %s", x.t)
 		}
 		return strict(int64Type, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 			v := vs[0]
@@ -85,7 +85,7 @@ func lengthOf(of types.Kind) exprFunc {
 // out.
 func trimFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) < 1 || len(args) > 2 {
-		return outcome{}, notRunForm("trim with %d arguments", len(args))
+		return outcome{}, NotRunForm("trim with %d arguments", len(args))
 	}
 	xs := make([]outcome, len(args))
 	for i, a := range args {
@@ -94,7 +94,7 @@ func trimFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) 
 			return outcome{}, err
 		}
 		if k := xs[i].t.Kind(); k != types.String && k != 0 {
-			return outcome{}, notRunForm("trim of %s", xs[i].t)
+			return outcome{}, NotRunForm("trim of %s", xs[i].t)
 		}
 	}
 	t := types.Of(types.String)
@@ -117,7 +117,7 @@ func substringFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 	}
 	for _, x := range xs[1:] {
 		if k := x.t.Kind(); k != types.Int64 && k != 0 {
-			return outcome{}, notRunForm("substring with a position of %s", x.t)
+			return outcome{}, NotRunForm("substring with a position of %s", x.t)
 		}
 	}
 	t := types.Of(types.String)

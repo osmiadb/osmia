@@ -3,8 +3,11 @@ package harness
 import (
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+
+	"github.com/osmiadb/osmia/test/harness/history"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -14,51 +17,51 @@ import (
 // non-key-order, with and without indexes, forward and backward, Query,
 // ExecuteTx, Transaction, PK-omitted SELECT, residual WHERE lookahead, and
 // invalid/mismatched page_token EL-1 probes).
-func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
+func paginationScript(t *testing.T) ([]history.Op, []history.Commit, history.Model, []check.LogLine) {
 	t.Helper()
 	NeedProcesses(t)
-	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{
-			method: MethodExecuteTx,
-			steps: []Step{
+			method: history.MethodExecuteTx,
+			steps: []history.Step{
 				step(createTenantType),
 				step(createMarkerTable),
 				step(createTenantMarkerTable),
-				step(createData("t0", false)),
-				step(createData("tn0", false)),
+				step(check.CreateData("t0", false)),
+				step(check.CreateData("tn0", false)),
 				step(createRuleTables[0]), // np (with inline INDEX (c))
 				step(createRuleTables[2]), // ap (with inline INDEX (d))
 			},
 			key: ddlMarkerKey(1),
 		},
 		{
-			method: MethodExecuteTx,
-			steps: []Step{
+			method: history.MethodExecuteTx,
+			steps: []history.Step{
 				step(
 					"INSERT INTO t0 (k, w, b, n) VALUES (1, 'a', NULL, 100), (2, 'b', true, 100), (3, 'c', false, 90), (4, 'd', true, 100), (5, 'e', NULL, 80)",
 				),
 				step(
 					"INSERT INTO np (id, u, c, w) VALUES (1, 10, 1, 'p1'), (2, NULL, 1, 'p2'), (3, 20, 2, 'p3'), (4, NULL, 0, 'p4'), (5, 30, 1, 'p5')",
 				),
-				markerStep(2),
+				check.MarkerStep(2),
 			},
 		},
 		{
-			method: MethodExecuteTx,
+			method: history.MethodExecuteTx,
 			tenant: "ta",
-			steps: []Step{
+			steps: []history.Step{
 				step(
 					"INSERT INTO tn0 (k, w, b, n) VALUES (1, 'ta1', NULL, 100), (2, 'ta2', true, 100), (3, 'ta3', false, 90), (4, 'ta4', true, 120)",
 				),
 				step("INSERT INTO ap (n, w) VALUES (100, 'a1'), (100, 'a2'), (80, 'a3'), (120, 'a4')"),
-				markerStepIn("ta", 3),
+				check.MarkerStepIn("ta", 3),
 			},
 		},
 		// Multi-page Query chain on shared table (non-key-order with ties & NULLS FIRST) + marker token probe.
 		{
-			method: MethodQuery,
-			steps:  []Step{{SQL: "SELECT k, n, b, w FROM t0 ORDER BY b ASC NULLS FIRST, n DESC", PageSize: 2, PageDir: PageForward}},
+			method: history.MethodQuery,
+			steps:  []history.Step{{SQL: "SELECT k, n, b, w FROM t0 ORDER BY b ASC NULLS FIRST, n DESC", PageSize: 2, PageDir: history.PageForward}},
 			pageWalk: &pageWalk{
 				chainID:        1,
 				backward:       true,
@@ -68,8 +71,8 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		},
 		// Multi-page Query chain on indexed shared table np (key-order via np_by_c) + mismatched token probe.
 		{
-			method: MethodQuery,
-			steps:  []Step{{SQL: "SELECT id, c, u, w FROM np ORDER BY c ASC", PageSize: 2, PageDir: PageForward}},
+			method: history.MethodQuery,
+			steps:  []history.Step{{SQL: "SELECT id, c, u, w FROM np ORDER BY c ASC", PageSize: 2, PageDir: history.PageForward}},
 			pageWalk: &pageWalk{
 				chainID:         2,
 				backward:        true,
@@ -79,9 +82,9 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		},
 		// Multi-page Query chain on indexed tenant table ap (key-order via ap_by_d).
 		{
-			method: MethodQuery,
+			method: history.MethodQuery,
 			tenant: "ta",
-			steps:  []Step{{SQL: "SELECT g, id, n, d, w FROM ap ORDER BY d DESC", PageSize: 2, PageDir: PageForward}},
+			steps:  []history.Step{{SQL: "SELECT g, id, n, d, w FROM ap ORDER BY d DESC", PageSize: 2, PageDir: history.PageForward}},
 			pageWalk: &pageWalk{
 				chainID:  3,
 				backward: true,
@@ -90,8 +93,8 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		},
 		// Single-snapshot multi-page interactive Transaction (PK omitted from SELECT list).
 		{
-			method: MethodTransaction,
-			steps:  []Step{{SQL: "SELECT n, w FROM t0 ORDER BY n DESC", PageSize: 2, PageDir: PageForward}},
+			method: history.MethodTransaction,
+			steps:  []history.Step{{SQL: "SELECT n, w FROM t0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward}},
 			pageWalk: &pageWalk{
 				backward: true,
 				maxPages: 10,
@@ -99,8 +102,8 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		},
 		// Single-snapshot multi-page interactive Transaction with residual WHERE (key-order lookahead -> empty trailing page).
 		{
-			method: MethodTransaction,
-			steps:  []Step{{SQL: "SELECT k, n, b, w FROM t0 WHERE n >= $p1 ORDER BY k ASC", Params: []Value{Int64Value(100)}, PageSize: 2, PageDir: PageForward}},
+			method: history.MethodTransaction,
+			steps:  []history.Step{{SQL: "SELECT k, n, b, w FROM t0 WHERE n >= $p1 ORDER BY k ASC", Params: []history.Value{history.Int64Value(100)}, PageSize: 2, PageDir: history.PageForward}},
 			pageWalk: &pageWalk{
 				backward: true,
 				maxPages: 10,
@@ -108,15 +111,15 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		},
 		// Multi-step ExecuteTx on tenant table with trailing write + marker.
 		{
-			method: MethodExecuteTx,
+			method: history.MethodExecuteTx,
 			tenant: "ta",
-			steps:  []Step{{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: PageForward}},
+			steps:  []history.Step{{SQL: "SELECT g, k, n, b, w FROM tn0 ORDER BY n DESC", PageSize: 2, PageDir: history.PageForward}},
 			pageWalk: &pageWalk{
 				backward: true,
 				maxPages: 3,
-				trailing: []Step{
+				trailing: []history.Step{
 					step("INSERT INTO tn0 (k, w, b, n) VALUES (10, 'ta10', true, 110)"),
-					markerStepIn("ta", 4),
+					check.MarkerStepIn("ta", 4),
 				},
 			},
 		},
@@ -126,15 +129,15 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, EntryGRPC, 0, 0, reqs, rec)
+		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server of the pagination script stopped by itself: %v", vs)
 	}
-	ops, err := Ops(rec.history())
+	ops, err := history.Ops(rec.history())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +145,7 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalCommits, _, _, _, err := buildEpochCommits(mr.frames)
+	globalCommits, _, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +153,7 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	layers, mergeVs := mergeShardLayers(byShard)
+	layers, mergeVs := check.MergeShardLayers(byShard)
 	if len(mergeVs) > 0 {
 		t.Fatalf("mergeShardLayers: %v", mergeVs)
 	}
@@ -159,10 +162,10 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 
 func TestPaginationScriptPassesChecksAndSerial(t *testing.T) {
 	ops, commits, state, lines := paginationScript(t)
-	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on pagination script, want none", vs, err)
 	}
-	if vs := CheckOutputLeaks(ops, lines); len(vs) > 0 {
+	if vs := check.CheckOutputLeaks(ops, nil, lines); len(vs) > 0 {
 		t.Errorf("CheckOutputLeaks reported %v, want none", vs)
 	}
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
@@ -181,12 +184,12 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	rec := &recorder{}
 
 	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		c1, err := newServerClient(addr, EntryGRPC)
+		c1, err := newServerClient(addr, history.EntryGRPC)
 		if err != nil {
 			return err
 		}
 		defer c1.close()
-		c2, err := newServerClient(addr, EntryGRPC)
+		c2, err := newServerClient(addr, history.EntryGRPC)
 		if err != nil {
 			return err
 		}
@@ -194,27 +197,27 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 
 		setup := []txOp{
 			{
-				method: MethodExecuteTx,
-				steps:  []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}},
+				method: history.MethodExecuteTx,
+				steps:  []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("t0", false)}, {SQL: check.CreateData("tn0", false)}},
 				key:    ddlMarkerKey(1),
 			},
 			{
-				method: MethodExecuteTx,
-				steps: []Step{
+				method: history.MethodExecuteTx,
+				steps: []history.Step{
 					{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40), (5, 's', NULL, 50), (6, 's', NULL, 60)"},
-					markerStep(2),
+					check.MarkerStep(2),
 				},
 			},
 			{
-				method: MethodExecuteTx,
+				method: history.MethodExecuteTx,
 				tenant: "ta",
-				steps: []Step{
+				steps: []history.Step{
 					{SQL: "INSERT INTO tn0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40), (5, 's', NULL, 50), (6, 's', NULL, 60)"},
-					markerStepIn("ta", 3),
+					check.MarkerStepIn("ta", 3),
 				},
 			},
 		}
-		if err := sendAll(Context(t), addr, EntryGRPC, 0, 0, setup, rec); err != nil {
+		if err := sendAll(Context(t), addr, history.EntryGRPC, 0, 0, setup, rec); err != nil {
 			return err
 		}
 
@@ -223,24 +226,24 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 		// commits tx1.
 		runCase := func(name, tn, table string, markerBase int64, concurrentSQL string, wantConflict bool) {
 			t.Helper()
-			page1 := Step{SQL: "SELECT k, n FROM " + table + " ORDER BY k ASC", PageSize: 2, PageDir: PageForward}
+			page1 := history.Step{SQL: "SELECT k, n FROM " + table + " ORDER BY k ASC", PageSize: 2, PageDir: history.PageForward}
 			var concurrentErr error
 			tx1 := txOp{
-				method: MethodTransaction,
+				method: history.MethodTransaction,
 				tenant: tn,
-				steps:  []Step{page1},
-				decide: func(results []StepResult) ([]Step, bool) {
+				steps:  []history.Step{page1},
+				decide: func(results []history.StepResult) ([]history.Step, bool) {
 					_, _, _, concurrentErr = c2.sendOp(Context(t), 0, 1, txOp{
-						method: MethodExecuteTx,
+						method: history.MethodExecuteTx,
 						tenant: tn,
-						steps: []Step{
+						steps: []history.Step{
 							{SQL: concurrentSQL},
-							markerStepIn(tn, markerBase),
+							check.MarkerStepIn(tn, markerBase),
 						},
 					}, rec)
-					return []Step{
-						{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES ($p1, 'tx1', NULL, 999)", Params: []Value{Int64Value(100 + markerBase)}},
-						markerStepIn(tn, markerBase+1),
+					return []history.Step{
+						{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES ($p1, 'tx1', NULL, 999)", Params: []history.Value{history.Int64Value(100 + markerBase)}},
+						check.MarkerStepIn(tn, markerBase+1),
 					}, false
 				},
 			}
@@ -251,24 +254,24 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 			if concurrentErr != nil {
 				t.Fatalf("%s: sendOp concurrent write: %v", name, concurrentErr)
 			}
-			ops, err := Ops(rec.history())
+			ops, err := history.Ops(rec.history())
 			if err != nil {
 				t.Fatalf("%s: Ops: %v", name, err)
 			}
 			// Find tx1 (the second-to-last op if concurrent started after tx1 invoked,
 			// or locate by worker 0's last op).
-			var tx1Op Op
+			var tx1Op history.Op
 			for k := len(ops) - 1; k >= 0; k-- {
-				if ops[k].Worker == 0 && ops[k].Request.Method == MethodTransaction {
+				if ops[k].Worker == 0 && ops[k].Request.Method == history.MethodTransaction {
 					tx1Op = ops[k]
 					break
 				}
 			}
 			if wantConflict {
-				if o != Fail || tx1Op.Reason != reasons.TxConflict.Reason() {
+				if o != history.Fail || tx1Op.Reason != reasons.TxConflict.Reason() {
 					t.Errorf("%s: got outcome=%s reason=%q, want Fail with TX_CONFLICT", name, o, tx1Op.Reason)
 				}
-			} else if o != OK {
+			} else if o != history.OK {
 				t.Errorf("%s: got outcome=%s reason=%q err=%q, want OK (write outside scanned bounds)", name, o, tx1Op.Reason, tx1Op.Error)
 			}
 		}
@@ -286,10 +289,10 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("server stopped: %v", vs)
 	}
-	ops, err := Ops(rec.history())
+	ops, err := history.Ops(rec.history())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,11 +300,11 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalCommits, _, _, _, err := buildEpochCommits(mr.frames)
+	globalCommits, _, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs, err := CheckTransactions(ops, globalCommits); err != nil || len(vs) > 0 {
+	if vs, err := check.CheckTransactions(ops, globalCommits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v, want none", vs, err)
 	}
 }
@@ -317,12 +320,12 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	rec := &recorder{}
 
 	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		c1, err := newServerClient(addr, EntryGRPC)
+		c1, err := newServerClient(addr, history.EntryGRPC)
 		if err != nil {
 			return err
 		}
 		defer c1.close()
-		c2, err := newServerClient(addr, EntryGRPC)
+		c2, err := newServerClient(addr, history.EntryGRPC)
 		if err != nil {
 			return err
 		}
@@ -330,19 +333,19 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 
 		setup := []txOp{
 			{
-				method: MethodExecuteTx,
-				steps:  []Step{{SQL: createMarkerTable}, {SQL: createData("t0", false)}},
+				method: history.MethodExecuteTx,
+				steps:  []history.Step{{SQL: createMarkerTable}, {SQL: check.CreateData("t0", false)}},
 				key:    ddlMarkerKey(1),
 			},
 			{
-				method: MethodExecuteTx,
-				steps: []Step{
+				method: history.MethodExecuteTx,
+				steps: []history.Step{
 					{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (1, 's', NULL, 10), (2, 's', NULL, 20), (3, 's', NULL, 30), (4, 's', NULL, 40)"},
-					markerStep(2),
+					check.MarkerStep(2),
 				},
 			},
 		}
-		if err := sendAll(Context(t), addr, EntryGRPC, 0, 0, setup, rec); err != nil {
+		if err := sendAll(Context(t), addr, history.EntryGRPC, 0, 0, setup, rec); err != nil {
 			return err
 		}
 
@@ -353,19 +356,19 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 		var w1Err error
 		var page2Tok string
 		tx := txOp{
-			method: MethodTransaction,
-			steps:  []Step{{SQL: baseSQL, PageSize: 2, PageDir: PageForward}},
-			decide: func(results []StepResult) ([]Step, bool) {
+			method: history.MethodTransaction,
+			steps:  []history.Step{{SQL: baseSQL, PageSize: 2, PageDir: history.PageForward}},
+			decide: func(results []history.StepResult) ([]history.Step, bool) {
 				page2Tok = results[0].NextPageToken
 				_, _, _, w1Err = c2.sendOp(Context(t), 0, 1, txOp{
-					method: MethodExecuteTx,
-					steps: []Step{
+					method: history.MethodExecuteTx,
+					steps: []history.Step{
 						{SQL: "DELETE FROM t0 WHERE k = 4"},
 						{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (5, 'w1', NULL, 50)"},
-						markerStep(3),
+						check.MarkerStep(3),
 					},
 				}, rec)
-				return []Step{{SQL: baseSQL, PageSize: 2, PageToken: page2Tok, PageDir: PageForward}}, false
+				return []history.Step{{SQL: baseSQL, PageSize: 2, PageToken: page2Tok, PageDir: history.PageForward}}, false
 			},
 		}
 		o, _, res, err := c1.sendOp(Context(t), 0, 0, tx, rec)
@@ -375,7 +378,7 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 		if w1Err != nil {
 			return w1Err
 		}
-		if o != OK || res == nil || len(res.Results) != 2 {
+		if o != history.OK || res == nil || len(res.Results) != 2 {
 			t.Fatalf("interactive same-snapshot tx ended with o=%s res=%+v, want OK with 2 pages", o, res)
 		}
 		// Page 2 must still see k=3, k=4 (from original snapshot) and NOT k=5.
@@ -387,10 +390,10 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("server stopped: %v", vs)
 	}
-	ops, err := Ops(rec.history())
+	ops, err := history.Ops(rec.history())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,19 +401,19 @@ func TestInteractiveSameSnapshotPaginationSceneAndCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalCommits, _, _, _, err := buildEpochCommits(mr.frames)
+	globalCommits, _, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc, err := checkTransactions(ops, globalCommits)
+	tc, err := check.Transactions(ops, globalCommits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tc.violations) > 0 {
-		t.Errorf("checkTransactions reported %v, want none", tc.violations)
+	if len(tc.Violations()) > 0 {
+		t.Errorf("checkTransactions reported %v, want none", tc.Violations())
 	}
-	if tc.scenes[SceneInteractiveSameSnapshotPagination] != 1 {
-		t.Errorf("SceneInteractiveSameSnapshotPagination = %d, want 1", tc.scenes[SceneInteractiveSameSnapshotPagination])
+	if tc.Scenes()[check.SceneInteractiveSameSnapshotPagination] != 1 {
+		t.Errorf("SceneInteractiveSameSnapshotPagination = %d, want 1", tc.Scenes()[check.SceneInteractiveSameSnapshotPagination])
 	}
 }
 
@@ -431,17 +434,17 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 		if op.Request == nil {
 			continue
 		}
-		if op.Request.Method == MethodQuery && op.Request.PageChain == 1 && op.Outcome == OK {
+		if op.Request.Method == history.MethodQuery && op.Request.PageChain == 1 && op.Outcome == history.OK {
 			if chain1Page0 < 0 {
 				chain1Page0 = i
-			} else if chain1Page1 < 0 && op.Request.Steps[0].PageDir == PageForward {
+			} else if chain1Page1 < 0 && op.Request.Steps[0].PageDir == history.PageForward {
 				chain1Page1 = i
 			}
 		}
-		if op.Request.Method == MethodTransaction && len(op.Request.Steps) > 0 && op.Request.Steps[0].SQL == "SELECT n, w FROM t0 ORDER BY n DESC" {
+		if op.Request.Method == history.MethodTransaction && len(op.Request.Steps) > 0 && op.Request.Steps[0].SQL == "SELECT n, w FROM t0 ORDER BY n DESC" {
 			txPKOmit = i
 		}
-		if op.Request.Method == MethodExecuteTx && op.Request.Tenant == "ta" && len(op.Request.Steps) > 0 && op.Request.Steps[0].PageSize > 0 {
+		if op.Request.Method == history.MethodExecuteTx && op.Request.Tenant == "ta" && len(op.Request.Steps) > 0 && op.Request.Steps[0].PageSize > 0 {
 			committedETx = i
 		}
 	}
@@ -449,8 +452,8 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 		t.Fatalf("could not locate expected ops in paginationScript: chain1=(%d,%d) tx=%d etx=%d", chain1Page0, chain1Page1, txPKOmit, committedETx)
 	}
 
-	cloneOps := func(src []Op) []Op {
-		out := make([]Op, len(src))
+	cloneOps := func(src []history.Op) []history.Op {
+		out := make([]history.Op, len(src))
 		for i, op := range src {
 			cp := op
 			if op.Request != nil {
@@ -460,7 +463,7 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 			}
 			if op.Response != nil {
 				res := *op.Response
-				res.Results = make([]StepResult, len(op.Response.Results))
+				res.Results = make([]history.StepResult, len(op.Response.Results))
 				for j, sr := range op.Response.Results {
 					sr.Rows = slices.Clone(sr.Rows)
 					res.Results[j] = sr
@@ -490,8 +493,8 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 
 	t.Run("query page returns rows of no committed snapshot", func(t *testing.T) {
 		ops := cloneOps(baseOps)
-		ops[chain1Page0].Response.Results[0].Rows = [][]Value{
-			{Int64Value(999), Int64Value(100), NullValue(), StringValue("bogus")},
+		ops[chain1Page0].Response.Results[0].Rows = [][]history.Value{
+			{history.Int64Value(999), history.Int64Value(100), history.NullValue(), history.StringValue("bogus")},
 		}
 		checkReports(t, ops, commits, "TX-4", "see no committed state")
 	})
@@ -500,7 +503,7 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 		ops := cloneOps(baseOps)
 		// Reverse row order inside page 0 of PK-omitted Transaction (breaks PK tie-breaking).
 		rows := ops[txPKOmit].Response.Results[0].Rows
-		ops[txPKOmit].Response.Results[0].Rows = [][]Value{rows[1], rows[0]}
+		ops[txPKOmit].Response.Results[0].Rows = [][]history.Value{rows[1], rows[0]}
 		checkReports(t, ops, commits, "TX-4", "see no committed state")
 	})
 
@@ -517,54 +520,4 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 		ops[committedETx].Response.Results[0].Count = 1
 		checkReports(t, ops, commits, "TX-3", "paginated read 0, which disagrees with the state before the entry")
 	})
-}
-
-func TestCheckOutputLeaksReportsAPageToken(t *testing.T) {
-	const realTok = "AQAYrealTokenSampleValue1234567890"
-	baseOps := []Op{
-		{
-			ID: 0,
-			Request: &Request{
-				Method: MethodQuery,
-				Steps:  []Step{{SQL: "SELECT k FROM t0 ORDER BY k", PageSize: 2, PageToken: pageTokenMarker}},
-			},
-			Outcome: Fail,
-			Reason:  reasons.InvalidValue.Reason(),
-			Error:   "invalid_argument: invalid page_token",
-		},
-		{
-			ID: 1,
-			Request: &Request{
-				Method: MethodQuery,
-				Steps:  []Step{{SQL: "SELECT k FROM t0 ORDER BY k", PageSize: 2}},
-			},
-			Outcome: OK,
-			Response: &Response{
-				Results: []StepResult{{NextPageToken: realTok}},
-			},
-		},
-	}
-	cleanLogs := []LogLine{{Level: "info", Event: "server_started", Text: `{"level":"info","event":"server_started"}`}}
-	if vs := CheckOutputLeaks(baseOps, cleanLogs); len(vs) > 0 {
-		t.Fatalf("clean ops/logs reported %v, want none", vs)
-	}
-
-	// Leak marker token in client error.
-	leakedErrOps := slices.Clone(baseOps)
-	leakedErrOps[0].Error = "invalid_argument: bad token " + pageTokenMarker
-	vs := CheckOutputLeaks(leakedErrOps, cleanLogs)
-	if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "operation 0") {
-		t.Errorf("leaked error token = %v, want 1 EL-1 violation on operation 0", vs)
-	}
-
-	// Leak real next_page_token in server log line.
-	leakedLogs := append(slices.Clone(cleanLogs), LogLine{
-		Level: "debug",
-		Event: "query_done",
-		Text:  `{"level":"debug","event":"query_done","token":"` + realTok + `"}`,
-	})
-	vs = CheckOutputLeaks(baseOps, leakedLogs)
-	if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "server log line 1") || !strings.Contains(vs[0].Message, "a page_token") {
-		t.Errorf("leaked log token = %v, want 1 EL-1 violation on server log line 1", vs)
-	}
 }

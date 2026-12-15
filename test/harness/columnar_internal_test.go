@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -37,7 +40,7 @@ func clScript(then func(p *planner, rng *rand.Rand, lo int64) []txOp) func(l txL
 		settle := clSettle(lo)
 		settle.awaitParts = 1
 		ops := []txOp{
-			{method: MethodExecuteTx, steps: p.marked([]Step{p.clRows(rng, lo)})},
+			{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.clRows(rng, lo)})},
 			settle,
 		}
 		if then != nil {
@@ -50,15 +53,15 @@ func clScript(then func(p *planner, rng *rand.Rand, lo int64) []txOp) func(l txL
 // clSettle returns a Query of clGlob after the time that the steps of the
 // projection take to seal its rows, which have the IDs from lo on.
 func clSettle(lo int64) txOp {
-	return txOp{method: MethodQuery, wait: clStepWait, steps: []Step{{SQL: "SELECT count(*) AS c FROM " + clGlob + " AS e WHERE e.id >= $p1", Params: []Value{Int64Value(lo)}}}}
+	return txOp{method: history.MethodQuery, wait: clStepWait, steps: []history.Step{{SQL: "SELECT count(*) AS c FROM " + clGlob + " AS e WHERE e.id >= $p1", Params: []history.Value{history.Int64Value(lo)}}}}
 }
 
 // clMarkQuarter returns a batch that changes a quarter of the rows of
 // clGlob, from the ID lo on, and a Query after the time of a rewrite.
 func clMarkQuarter(p *planner, _ *rand.Rand, lo int64) []txOp {
 	return []txOp{
-		{method: MethodExecuteTx, steps: p.marked([]Step{{
-			SQL: "UPDATE " + clGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []Value{p.writer(), Int64Value(lo), Int64Value(lo + clRows/4)},
+		{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{
+			SQL: "UPDATE " + clGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []history.Value{p.writer(), history.Int64Value(lo), history.Int64Value(lo + clRows/4)},
 		}})},
 		clSettle(lo),
 	}
@@ -97,7 +100,7 @@ func TestColumnarRunReportsBytesOfASealThatDependOnTheNode(t *testing.T) {
 // read of the Transaction, through its snapshot, reads the removed file. The
 // server stops by itself, which the stop check reports.
 func TestColumnarRunReportsAViewThatDoesNotHoldItsFiles(t *testing.T) {
-	stop := violationKind{name: "a stop of the server by itself", is: func(v Violation) bool { return v.Check == CheckNameStop }}
+	stop := violationKind{name: "a stop of the server by itself", is: func(v history.Violation) bool { return v.Check == history.CheckNameStop }}
 	checkDefect(t, "cpart_unlinked_while_pinned", stop, serverScript(clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
 		return []txOp{p.clOpenView(rng, lo)}
 	})))
@@ -159,7 +162,7 @@ func TestColumnarScriptReachesEachScene(t *testing.T) {
 		return []txOp{
 			bulk,
 			p.clOpenView(rng, lo),
-			{method: MethodExecuteTx, tenant: dev, wait: clStepWait, steps: p.markedIn(dev, []Step{{SQL: "TRUNCATE TABLE " + anEv("h_dev")}})},
+			{method: history.MethodExecuteTx, tenant: dev, wait: clStepWait, steps: p.markedIn(dev, []history.Step{{SQL: "TRUNCATE TABLE " + anEv("h_dev")}})},
 			clSettle(lo),
 		}
 	})
@@ -169,7 +172,7 @@ func TestColumnarScriptReachesEachScene(t *testing.T) {
 		t.Fatal(err)
 	}
 	reportRunViolations(t, res)
-	if missing := res.Scenes.Missing(ColumnarSceneNames); len(missing) > 0 {
+	if missing := res.Scenes.Missing(check.ColumnarSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the projection did not happen, scenes %v", missing, res.Scenes)
 	}
 }
@@ -195,14 +198,14 @@ const clRowGroupMax = 4500
 func (p *planner) clRowGroupBulk(rng *rand.Rand, parts int) []txOp {
 	half := func() int { return colpart.RowGroupRows/2 + 1 + rng.IntN(clRowGroupMax-colpart.RowGroupRows/2) }
 	_, _, op := p.clBulk(rng, "", anGlob, half(), half())
-	return []txOp{op, {method: MethodQuery, awaitParts: parts, steps: []Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, min(e.at) AS lo, approx_count_distinct(e.s) AS d, approx_percentile(e.f, 0.5) AS q FROM " + anGlob + " AS e"}}}}
+	return []txOp{op, {method: history.MethodQuery, awaitParts: parts, steps: []history.Step{{SQL: "SELECT count(*) AS c, sum(e.n) AS s, min(e.at) AS lo, approx_count_distinct(e.s) AS d, approx_percentile(e.f, 0.5) AS q FROM " + anGlob + " AS e"}}}}
 }
 
 // clServerRun runs the setup of the load of the first fixed seed and the
 // requests of script on a server, in one life that SIGTERM ends, and
 // returns the data directory of the server, the committed entries that the
 // harness read back from its WAL, and the history.
-func clServerRun(t *testing.T, script func(l txLoad, p *planner) []txOp) (string, *multiReadBack, []Op) {
+func clServerRun(t *testing.T, script func(l txLoad, p *planner) []txOp) (string, *multiReadBack, []history.Op) {
 	t.Helper()
 	NeedProcesses(t)
 	l, p := newTxLoadWithPlanner(FixedSeeds()[0])
@@ -211,19 +214,19 @@ func clServerRun(t *testing.T, script func(l txLoad, p *planner) []txOp) (string
 	dataDir := filepath.Join(dir, "data")
 	rec := &recorder{}
 	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, EntryGRPC, 0, 0, ops, rec)
+		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, ops, rec)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
 	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := Ops(rec.history())
+	h, err := history.Ops(rec.history())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,11 +245,11 @@ func TestColumnarRowGroupsOfABulkInsertKeepTheInvariants(t *testing.T) {
 	dataDir, mr, ops := clServerRun(t, clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
 		return append(p.clRowGroupBulk(rng, 2), clSettle(lo))
 	}))
-	commits, _, _, _, err := buildEpochCommits(mr.frames)
+	commits, _, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Fatalf("CheckTransactions reported %v, %v, want none", vs, err)
 	}
 	states, _, vs, err := openStopAllChecked(dataDir, mr.byShard, true)
@@ -257,11 +260,11 @@ func TestColumnarRowGroupsOfABulkInsertKeepTheInvariants(t *testing.T) {
 		t.Fatalf("the check of the projection reported %v, want none", vs)
 	}
 	for _, sid := range node.AllShardIDs() {
-		if vs := CheckReplay(states[sid], []Replay{{Path: PathEmpty, State: mr.byShard[sid].state}}); len(vs) > 0 {
+		if vs := check.CheckReplay(states[sid], []check.Replay{{Path: check.PathEmpty, State: mr.byShard[sid].state}}); len(vs) > 0 {
 			t.Errorf("shard %q: CheckReplay reported %v, want none", sid, vs)
 		}
 	}
-	m, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, shardmap.GlobalID), nil)
+	m, err := check.OpenMachine(vfs.OS{}, node.ShardDir(dataDir, shardmap.GlobalID), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,9 +296,9 @@ func TestColumnarCheckReportsTheFilesOfTheDirectory(t *testing.T) {
 		inv, word  string
 	}{
 		{"none", "", nil, "", ""},
-		{"a misnamed file", strings.Repeat("ab", sha256.Size) + cpartSuffix, other, "CL-3", "SHA-256 digest"},
-		{"an unnamed file", hex.EncodeToString(sum[:]) + cpartSuffix, other, "CL-4", "which the state does not name"},
-		{"a temporary file", "7" + cpartTmpSuffix, other, "CL-4", "temporary file"},
+		{"a misnamed file", strings.Repeat("ab", sha256.Size) + check.CpartSuffix, other, "CL-3", "SHA-256 digest"},
+		{"an unnamed file", hex.EncodeToString(sum[:]) + check.CpartSuffix, other, "CL-4", "which the state does not name"},
+		{"a temporary file", "7" + check.CpartTmpSuffix, other, "CL-4", "temporary file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := filepath.Join(t.TempDir(), "data")
@@ -303,7 +306,7 @@ func TestColumnarCheckReportsTheFilesOfTheDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.file != "" {
-				if err := os.WriteFile(filepath.Join(node.ShardDir(data, shardmap.GlobalID), columnarStoreDir, tc.file), tc.data, 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(node.ShardDir(data, shardmap.GlobalID), check.ColumnarStoreDir, tc.file), tc.data, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

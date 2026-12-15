@@ -58,6 +58,9 @@ type Tx struct {
 	gaps map[Counter]*NumberGap
 	// wrong holds what the numbers of TxOptions.Number break.
 	wrong []string
+	// writes holds the changes of the rows of the statement that runs, in
+	// the order of the rules that it ran on them (Result.Writes).
+	stmtWrites []Write
 }
 
 // TxOptions are the options of a Tx.
@@ -69,6 +72,12 @@ type TxOptions struct {
 	// takes for the new row row, or false when the caller does not know
 	// it; the Tx then gives a number that no row has.
 	Number func(t *catalog.Table, pos int, row []Value) (Value, bool, error)
+	// Unused, when it is not nil, takes back the number that Number gave
+	// the AUTO_INCREMENT column at pos of t for the row row of a statement
+	// with ON ROW ERROR SKIP or ON CONFLICT that then failed or conflicted:
+	// no row has the number, so the next row takes the next number that the
+	// caller knows.
+	Unused func(t *catalog.Table, pos int, row []Value)
 }
 
 // rowRef names a row: its table, and the text of its key (RowKey).
@@ -99,15 +108,27 @@ type Change struct {
 // of RETURNING, or none, the rows of a query with ORDER BY in its order;
 // Limit, the number of the rows that a query with
 // LIMIT and without ORDER BY returns out of Rows, or -1; Fails, the reasons
-// of the errors that the statement can end with instead; and Outcomes, what
+// of the errors that the statement can end with instead; Outcomes, what
 // a statement whose input rows have positions gave for each of them, or
-// nil.
+// nil; and Writes, the changes of the rows that the statement made.
 type Result struct {
 	Columns  []catalog.Column
 	Rows     [][]Value
 	Limit    int
 	Fails    Failures
 	Outcomes *RowOutcomes
+	Writes   []Write
+}
+
+// Write is the change of one row by a statement, in the layout of Def, the
+// definition of its table in the binding of the statement: the row before
+// it and the row after it, Old nil for an insert and New nil for a delete.
+// An UPDATE that moves the primary key of a row gives one Write with both.
+// The Writes of a statement come in the order in which it decided them.
+type Write struct {
+	Table    catalog.ObjectID
+	Def      *catalog.Table
+	Old, New []Value
 }
 
 // Gives reports whether rows, the texts of the rows that a query returned,
@@ -115,6 +136,10 @@ type Result struct {
 func (r *Result) Gives(rows []string) bool {
 	return relation{rows: r.Rows, limit: r.Limit}.gives(rows)
 }
+
+// Shown returns the number of the rows that a query or RETURNING with the
+// result r returns: the rows, or the rows of its LIMIT.
+func (r *Result) Shown() int { return relation{rows: r.Rows, limit: r.Limit}.shown() }
 
 // Counter names a counter of an AUTO_INCREMENT column: its table, its
 // column, and the tenant ref of its rows, or "" for a table without a tenant
@@ -139,7 +164,7 @@ type NumberGap struct {
 // every tenant when it is "".
 func NewTx(src Tables, tenant string, opts TxOptions) *Tx {
 	if opts.Volatile == nil {
-		opts.Volatile = anyVolatile{}
+		opts.Volatile = AnyVolatile{}
 	}
 	return &Tx{src: src, tenant: tenant, opts: opts, writes: map[rowRef]*write{}, inserted: map[catalog.ObjectID]write{}, gaps: map[Counter]*NumberGap{}}
 }
@@ -182,7 +207,7 @@ func (tx *Tx) Def(id catalog.ObjectID) (*catalog.Table, bool) { return tx.src.De
 func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	def, ok := tx.src.Def(id)
 	if !ok {
-		return nil, fmt.Errorf("%w: the state has no table %d", errNoTable, id)
+		return nil, fmt.Errorf("%w: the state has no table %d", ErrNoTable, id)
 	}
 	base, err := tx.src.Rows(id, "")
 	if err != nil {
@@ -211,6 +236,21 @@ func (tx *Tx) Rows(id catalog.ObjectID, tn string) ([]Row, error) {
 	return out, nil
 }
 
+// Forget forgets the writes of the transaction for which covers holds, as a
+// statement that deletes a range of keys, such as TRUNCATE TABLE, takes them
+// away: Rows, Row, and Changes no longer give them. The rows of the range in
+// the state are the caller's: its Tables no longer gives them.
+func (tx *Tx) Forget(covers func(Change) bool) {
+	tx.order = slices.DeleteFunc(tx.order, func(ref rowRef) bool {
+		w := tx.writes[ref]
+		if !covers(Change{Table: ref.table, Key: ref.key, Def: w.def, Values: w.row, Deleted: w.deleted}) {
+			return false
+		}
+		delete(tx.writes, ref)
+		return true
+	})
+}
+
 // put notes the write w of the row ref.
 func (tx *Tx) put(ref rowRef, w write) {
 	if _, ok := tx.writes[ref]; !ok {
@@ -228,7 +268,7 @@ func (tx *Tx) Row(id catalog.ObjectID, key string) ([]Value, bool, error) {
 		}
 		def, ok := tx.src.Def(id)
 		if !ok {
-			return nil, false, fmt.Errorf("%w: the state has no table %d", errNoTable, id)
+			return nil, false, fmt.Errorf("%w: the state has no table %d", ErrNoTable, id)
 		}
 		return ProjectRow(w.row, w.def, def), true, nil
 	}
@@ -240,7 +280,7 @@ func (tx *Tx) Row(id catalog.ObjectID, key string) ([]Value, bool, error) {
 func (tx *Tx) rowAt(t *catalog.Table, key string) ([]Value, bool, error) {
 	at, ok := tx.src.Def(t.ID)
 	if !ok {
-		return nil, false, fmt.Errorf("%w: the state has no table %d", errNoTable, t.ID)
+		return nil, false, fmt.Errorf("%w: the state has no table %d", ErrNoTable, t.ID)
 	}
 	row, found, err := tx.Row(t.ID, key)
 	if err != nil || !found {
@@ -254,7 +294,7 @@ func (tx *Tx) rowAt(t *catalog.Table, key string) ([]Value, bool, error) {
 func (tx *Tx) view(t *catalog.Table, tn string) ([]Row, error) {
 	at, ok := tx.src.Def(t.ID)
 	if !ok {
-		return nil, fmt.Errorf("%w: the state has no table %d", errNoTable, t.ID)
+		return nil, fmt.Errorf("%w: the state has no table %d", ErrNoTable, t.ID)
 	}
 	rows, err := tx.Rows(t.ID, tn)
 	if err != nil {
@@ -275,9 +315,22 @@ func (tx *Tx) exists(t *catalog.Table, key string) (bool, error) {
 
 // Run runs the bound statement b on the state of tx, and returns what it
 // gives. It returns a *FailError when the statement fails on the state, and
-// an error that wraps errNoTable or errNoColumn (MissingName) when the
+// an error that wraps ErrNoTable or ErrNoColumn (MissingName) when the
 // state no longer has a table or a column of the binding.
 func (tx *Tx) Run(b *Bound) (*Result, error) {
+	tx.stmtWrites = nil
+	before := tx.fails
+	res, err := tx.run(b)
+	if err != nil {
+		return nil, err
+	}
+	res.Fails |= tx.fails &^ before
+	res.Writes, tx.stmtWrites = tx.stmtWrites, nil
+	return res, nil
+}
+
+// run runs the bound statement b, as Run says.
+func (tx *Tx) run(b *Bound) (*Result, error) {
 	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile, inserted: tx.lastInserted})
 	if err := qr.readTables(); err != nil {
 		return nil, err
@@ -297,7 +350,7 @@ func (tx *Tx) Run(b *Bound) (*Result, error) {
 		if s.OnConflict != nil || s.OnRowErrorSkip {
 			n, indexed := RowInputs(s, b.params)
 			if !indexed {
-				return nil, notRunForm("an INSERT with ON CONFLICT or ON ROW ERROR SKIP whose input rows have no positions")
+				return nil, NotRunForm("an INSERT with ON CONFLICT or ON ROW ERROR SKIP whose input rows have no positions")
 			}
 			return tx.insertRowwise(qr, s, n)
 		}
@@ -307,7 +360,73 @@ func (tx *Tx) Run(b *Bound) (*Result, error) {
 	case *syntax.Delete:
 		return tx.delete(qr, s)
 	}
-	return nil, notRunForm("the statement %T", b.stmt)
+	return nil, NotRunForm("the statement %T", b.stmt)
+}
+
+// EmitRow is a row of an EMIT: the values of the columns of the table of
+// its events, or the reasons of the error of the row when Failed, with the
+// column whose NOT NULL the row breaks, or "".
+type EmitRow struct {
+	Values []Value
+	Fails  Failures
+	Failed bool
+	Column string
+}
+
+// Emit returns the rows of the bound EMIT b on the state of tx, in the
+// layout of the table of its events: the values that the EMIT gives, the
+// DEFAULT of each column that it leaves out, the tenant ID in the tenant
+// column that it leaves out, NULL in the others, and the values of the
+// generated columns, for which the CHECK constraints hold. A row whose
+// evaluation, values, or checks fail is a failed EmitRow. For an EMIT
+// whose input rows have positions (RowInputs), each row fails alone; for
+// another, a FailError of its FROM is the error of the statement. Emit
+// writes nothing.
+func (tx *Tx) Emit(b *Bound) ([]EmitRow, error) {
+	s, ok := b.stmt.(*syntax.Emit)
+	if !ok {
+		return nil, NotRunForm("Emit of the statement %T", b.stmt)
+	}
+	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile, inserted: tx.lastInserted})
+	var out []EmitRow
+	row := func(values []tupleValue) error {
+		r := tx.rowOfTuple(b, b.write, values)
+		if fe, ok := errors.AsType[*FailError](r.err); ok {
+			out = append(out, EmitRow{Fails: fe.Fails, Failed: true, Column: r.column})
+			return nil
+		}
+		if r.err != nil {
+			return r.err
+		}
+		out = append(out, EmitRow{Values: r.row, Fails: r.fails})
+		return nil
+	}
+	if _, indexed := RowInputs(s, b.params); indexed {
+		tuples, err := tx.inputTuples(qr, b.emit)
+		if err != nil {
+			return nil, err
+		}
+		for _, in := range tuples {
+			if in.failed {
+				out = append(out, EmitRow{Fails: in.fails, Failed: true})
+				continue
+			}
+			if err := row(in.values); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	tuples, err := tx.insertTuples(qr, b.emit)
+	if err != nil {
+		return nil, err
+	}
+	for _, values := range tuples {
+		if err := row(values); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // lastInserted returns the last row that the statements added to the table
@@ -579,7 +698,7 @@ func (tx *Tx) insertTuples(qr *queryRun, s *syntax.Insert) ([][]tupleValue, erro
 		return nil, err
 	}
 	if res.limit >= 0 {
-		return nil, notRunForm("INSERT ... SELECT with LIMIT and without ORDER BY")
+		return nil, NotRunForm("INSERT ... SELECT with LIMIT and without ORDER BY")
 	}
 	if !res.ok {
 		return nil, &FailError{Fails: res.fails, What: "the query of the INSERT"}
@@ -628,13 +747,13 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue) insertRow {
 		col := k
 		if w.cols != nil {
 			if k >= len(w.cols) {
-				err = notRunForm("an INSERT with more values than columns")
+				err = NotRunForm("an INSERT with more values than columns")
 				break
 			}
 			col = w.cols[k]
 		}
 		if _, generated := rules.generated[col]; generated {
-			err = notRunForm("an INSERT of the generated column %s", t.Columns[col].Name)
+			err = NotRunForm("an INSERT of the generated column %s", t.Columns[col].Name)
 			break
 		}
 		given[col] = true
@@ -784,7 +903,7 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 		in := inputTuple{values: make([]tupleValue, len(fs))}
 		for k, f := range fs {
 			if k >= len(colTypes) {
-				return inputTuple{}, notRunForm("an INSERT with more values than columns")
+				return inputTuple{}, NotRunForm("an INSERT with more values than columns")
 			}
 			o, err := f(colTypes[k])
 			if err != nil {
@@ -815,9 +934,9 @@ func (tx *Tx) inputTuples(qr *queryRun, s *syntax.Insert) ([]inputTuple, error) 
 	tf := s.Query.Selects[0].From.First.(*syntax.TableFunc)
 	p := tf.Args[0].(*syntax.Param)
 	params := qr.b.params
-	k, ok := paramIndex(p.Name, len(params))
+	k, ok := ParamIndex(p.Name, len(params))
 	if !ok || params[k].Array == nil {
-		return nil, notRunForm("an INSERT ... SELECT from unnest of no array parameter")
+		return nil, NotRunForm("an INSERT ... SELECT from unnest of no array parameter")
 	}
 	for _, elem := range *params[k].Array {
 		one := slices.Clone(params)
@@ -865,7 +984,7 @@ func (tx *Tx) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) (
 		if other, _ := RowTenant(t, kr.Values); other != tn {
 			continue
 		}
-		if !slices.ContainsFunc(pos, func(i int) bool { return !sameValue(kr.Values[i], row[i]) }) {
+		if !slices.ContainsFunc(pos, func(i int) bool { return !SameValue(kr.Values[i], row[i]) }) {
 			return kr.Key, nil
 		}
 	}
@@ -997,7 +1116,7 @@ func (tx *Tx) rowFails(w *writeBind, ch rowChange, key string) (Failures, string
 				changed = false
 				break
 			}
-			if ch.old != nil && !sameValue(ch.old[pos], ch.new[pos]) {
+			if ch.old != nil && !SameValue(ch.old[pos], ch.new[pos]) {
 				changed = true
 			}
 		}
@@ -1006,7 +1125,7 @@ func (tx *Tx) rowFails(w *writeBind, ch rowChange, key string) (Failures, string
 		}
 		if lr.link.TargetTable == t.ID {
 			tn, _ := RowTenant(t, ch.new)
-			ref, err := refKey(t, tn, linkVals(ch.new, lr.pos))
+			ref, err := RefKey(t, tn, linkVals(ch.new, lr.pos))
 			if err != nil {
 				return 0, "", err
 			}
@@ -1105,8 +1224,14 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 		r := tx.rowOfTuple(qr.b, w, in.values)
 		// unused notes the numbers that the row took, which no row has.
 		unused := func() {
-			if r.numbered {
-				numbers(r.row, false)
+			if !r.numbered {
+				return
+			}
+			numbers(r.row, false)
+			if tx.opts.Unused != nil {
+				for _, pos := range w.rules.auto {
+					tx.opts.Unused(t, pos, r.row)
+				}
 			}
 		}
 		var fe *FailError
@@ -1166,7 +1291,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 					return nil, err
 				}
 				if nextKey != ref {
-					return nil, notRunForm("DO UPDATE that moves the key of a row")
+					return nil, NotRunForm("DO UPDATE that moves the key of a row")
 				}
 				ch, key = rowChange{old: old, new: next}, ref
 			}
@@ -1251,6 +1376,9 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 // errors that the statement fails with, or 0.
 func (tx *Tx) applyRules(b *Bound, r *tableRules, changes []rowChange) (Failures, error) {
 	t := r.t
+	for _, ch := range changes {
+		tx.stmtWrites = append(tx.stmtWrites, Write{Table: t.ID, Def: t, Old: ch.old, New: ch.new})
+	}
 	var fails Failures
 	if len(r.uniques) > 0 {
 		f, err := tx.uniqueFails(r)
@@ -1270,7 +1398,7 @@ func (tx *Tx) applyRules(b *Bound, r *tableRules, changes []rowChange) (Failures
 						anyNull = true
 						break
 					}
-					if unchanged && !sameValue(ch.old[pos], v) {
+					if unchanged && !SameValue(ch.old[pos], v) {
 						unchanged = false
 					}
 				}
@@ -1355,10 +1483,10 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 func (tx *Tx) named(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
 	target, ok := tx.src.Def(lr.link.TargetTable)
 	if !ok {
-		return false, fmt.Errorf("%w: the state has no target %d of the link %s", errNoTable, lr.link.TargetTable, lr.link.Name)
+		return false, fmt.Errorf("%w: the state has no target %d of the link %s", ErrNoTable, lr.link.TargetTable, lr.link.Name)
 	}
 	tn, _ := RowTenant(t, row)
-	key, err := refKey(target, tn, linkVals(row, lr.pos))
+	key, err := RefKey(target, tn, linkVals(row, lr.pos))
 	if err != nil {
 		return false, err
 	}
@@ -1401,7 +1529,7 @@ func (tx *Tx) dependents(b *Bound, t *catalog.Table, old []Value) (Failures, err
 				if t.HasTenant() && ctn != tn {
 					continue
 				}
-				named, err := refKey(t, ctn, vals)
+				named, err := RefKey(t, ctn, vals)
 				if err != nil {
 					return 0, err
 				}
@@ -1528,7 +1656,7 @@ func RowInputs(s syntax.Statement, params []Value) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		v, ok := paramOf(params, p)
+		v, ok := ParamOf(params, p)
 		if !ok || v.Array == nil {
 			return 0, false
 		}

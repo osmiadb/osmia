@@ -35,7 +35,7 @@ import (
 // later instant can be an earlier start, which is no new bucket.
 // fillPlan.starts finds them by the instants at which the value of date_trunc
 // can change: where the clock reaches the start of a unit, and where the
-// offset of the time zone changes. A statement makes at most maxFillBuckets
+// offset of the time zone changes. A statement makes at most MaxFillBuckets
 // buckets.
 //
 // approx_count_distinct is the estimate of a HyperLogLog of 2^14 registers
@@ -52,9 +52,9 @@ import (
 // choices of the server, so that a defect of the merge of the sketches,
 // of their forms, or of the equality of the values changes the result.
 
-// maxFillBuckets is the most buckets that GROUP BY ... FILL makes in one
+// MaxFillBuckets is the most buckets that GROUP BY ... FILL makes in one
 // statement.
-const maxFillBuckets = 100_000
+const MaxFillBuckets = 100_000
 
 // fillPlan is FILL of a SELECT, whose key is a call of date_trunc of the
 // unit unit in the time zone loc, or of time_bucket of the width width, in
@@ -93,7 +93,7 @@ func fillKey(keys []syntax.Expr) (*syntax.Call, string, Failures) {
 func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, width int64, fails Failures, err error) {
 	step, ok := f.Step.(*syntax.Literal)
 	if !ok || step.Kind != syntax.LiteralString {
-		return "", 0, 0, notRunForm("a STEP of FILL that is no string literal")
+		return "", 0, 0, NotRunForm("a STEP of FILL that is no string literal")
 	}
 	if name == "time_bucket" {
 		if f.TimeZone != nil {
@@ -123,11 +123,55 @@ func fillStep(f *syntax.Fill, name string, args []syntax.Expr) (unit string, wid
 // truncUnits are the units of date_trunc of a TIMESTAMP.
 var truncUnits = []string{"second", "minute", "hour", "day", "week", "month", "quarter", "year"}
 
+// Fill returns the outcome of the FILL of the SELECT part s with the
+// parameters params, which the server checks before it reads a row: ok is
+// false when the rules of FILL refuse it, with the reasons fails, such as
+// FailRequest for a rule of the clause and FailSize for more than
+// MaxFillBuckets buckets. A key of GROUP BY that names an item of s by its
+// alias is the expression of the item.
+func Fill(s *syntax.Select, params []Value) (fails Failures, ok bool, err error) {
+	if s.Fill == nil {
+		return 0, true, nil
+	}
+	keys := make([]syntax.Expr, len(s.GroupBy))
+	for i, e := range s.GroupBy {
+		keys[i] = e
+		ref, isRef := e.(*syntax.ColumnRef)
+		if !isRef || len(ref.Parts) != 1 {
+			continue
+		}
+		for _, it := range s.Items {
+			if it.Alias != nil && it.Alias.Name == ref.Parts[0].Name {
+				keys[i] = it.Expr
+			}
+		}
+	}
+	bd := newBinder(NewCatalog(), nil, params)
+	bound := []syntax.Expr{s.Fill.From, s.Fill.To, s.Fill.TimeZone}
+	if key, _, f := fillKey(keys); f == 0 {
+		for k, a := range key.Args {
+			if k != 1 {
+				bound = append(bound, a)
+			}
+		}
+	}
+	for _, e := range bound {
+		if err := bd.bindExpr(e, nil); err != nil {
+			return 0, false, err
+		}
+	}
+	_, o, err := fillStarts(evaluator{b: bd.b, params: params, ids: AnyVolatile{}}, s.Fill, keys)
+	if err != nil {
+		return 0, false, err
+	}
+	return o.fails, o.ok, nil
+}
+
 // fillStarts returns the starts of the buckets of FILL f of the SELECT
 // whose key of GROUP BY is key, in their order, for the expressions of f
 // that ev evaluates, and the outcome of their evaluation: an error of the
 // bounds or of the arguments of the key, or SIZE_LIMIT_EXCEEDED for more
-// than maxFillBuckets buckets. A NULL bound, a TO before FROM, a NULL
+// than MaxFillBuckets buckets. A NULL bound, a TO before FROM, a NULL
 // argument, and a name of no time zone fail with INVALID_VALUE. The server
 // checks FILL before it reads a row, so its errors are certain.
 func fillStarts(ev evaluator, f *syntax.Fill, keys []syntax.Expr) ([]int64, outcome, error) {
@@ -189,7 +233,7 @@ func fillStarts(ev evaluator, f *syntax.Fill, keys []syntax.Expr) ([]int64, outc
 			plan.origin = o
 		}
 	}
-	starts, bf := plan.starts(from, to, maxFillBuckets)
+	starts, bf := plan.starts(from, to, MaxFillBuckets)
 	if bf != 0 {
 		return nil, got.then(fail(got.t, bf)), nil
 	}
@@ -222,7 +266,7 @@ func (p fillPlan) starts(from, to int64, limit int) ([]int64, Failures) {
 	}
 	seen := map[int64]bool{}
 	var out []int64
-	for x := floorDiv(first, 1_000_000); x*1_000_000 < to && len(out) <= limit; x = nextTruncChange(p.unit, p.loc, x) {
+	for x := FloorDiv(first, 1_000_000); x*1_000_000 < to && len(out) <= limit; x = nextTruncChange(p.unit, p.loc, x) {
 		if s := truncInstant(p.unit, p.loc, x*1_000_000); s >= first && !seen[s] {
 			seen[s] = true
 			out = append(out, s)
@@ -389,7 +433,7 @@ func registerEstimate(regs []uint8) int64 {
 // elements, fields, or entries, and then the bytes of each, and a Map has
 // its entries in the order of their keys.
 func canonicalBytes(dst []byte, v Value) ([]byte, error) {
-	k := kindOf(v)
+	k := KindOf(v)
 	dst = append(dst, byte(k))
 	//exhaustive:ignore
 	switch k {
@@ -474,7 +518,7 @@ func canonicalBytes(dst []byte, v Value) ([]byte, error) {
 		}
 		return dst, nil
 	}
-	return nil, notRunForm("approx_count_distinct of a value of %s", k)
+	return nil, NotRunForm("approx_count_distinct of a value of %s", k)
 }
 
 // appendSized appends the length of s, as an unsigned varint, and then s.
@@ -487,7 +531,7 @@ func appendSized(dst []byte, s string) []byte {
 // -0.0.
 func sketchFloat(v Value) (float64, error) {
 	//exhaustive:ignore
-	switch kindOf(v) {
+	switch KindOf(v) {
 	case types.Int64:
 		return float64(*v.Int64), nil
 	case types.Uint64:
@@ -498,7 +542,7 @@ func sketchFloat(v Value) (float64, error) {
 	case types.Float64:
 		return *v.Float64 + 0, nil
 	}
-	return 0, notRunForm("approx_percentile of a value of %s", kindOf(v))
+	return 0, NotRunForm("approx_percentile of a value of %s", KindOf(v))
 }
 
 // approxQuantile returns approx_percentile(x, p) of the values xs, which
@@ -580,7 +624,7 @@ func quantileLiteral(e syntax.Expr) (float64, Failures, error) {
 	}
 	lit, ok := e.(*syntax.Literal)
 	if !ok || !isNumber(lit.Kind) {
-		return 0, 0, notRunForm("approx_percentile with a p that is not a numeric literal")
+		return 0, 0, NotRunForm("approx_percentile with a p that is not a numeric literal")
 	}
 	p, err := strconv.ParseFloat(lit.Text, 64)
 	if err != nil {

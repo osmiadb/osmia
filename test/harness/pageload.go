@@ -20,6 +20,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/cli"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
@@ -28,10 +32,6 @@ import (
 
 // pageOpOneIn says how often a worker sends a paginated request in newTxLoad.
 const pageOpOneIn = 4
-
-// pageTokenMarker is a distinctive opaque sentinel passed in invalid page_token
-// probes to verify EL-1 (page_token values never appear in logs or errors).
-const pageTokenMarker = "osmia_harness_secret_page_token_el1_marker"
 
 // snapshotLimitAdvance exceeds the 5-minute SNAPSHOT_EXPIRED hold limit so
 // multi-page osmia sql --page-size extraction verifies each page releases its
@@ -46,10 +46,10 @@ type pageQuerySpec struct {
 	table      string
 	sql        string
 	altSQL     string
-	params     []Value
+	params     []history.Value
 	pkOmitSQL  string
 	tenantOnly bool
-	labelProbe []Value
+	labelProbe []history.Value
 }
 
 // switchOrder is the ORDER BY SWITCH of the paginated reads of the tables of
@@ -61,18 +61,14 @@ const switchOrder = " ORDER BY SWITCH $p1 DEFAULT '%s' WHEN 'by_key' THEN k ASC 
 
 var switchLabels = []string{"by_key", "by_key_desc", "by_amount", "by_flag"}
 
-// switchLabelMarker is a label of ORDER BY SWITCH that no branch has, which
-// the label probes send to verify EL-1: no error and no log line holds it.
-const switchLabelMarker = "osmia_harness_secret_switch_label_el1_marker"
-
 // switchSpec returns a paginated read of the table tbl of the data, of the
 // columns cols, with ORDER BY SWITCH and an OPTIONAL term on b. The label is
 // one of switchLabels, or left out for the DEFAULT. Its alternate SQL has
 // another DEFAULT, so that a page_token of the read does not fit it.
 func switchSpec(rng *rand.Rand, tbl, cols string, tenantOnly bool) pageQuerySpec {
-	label := OmittedValue()
+	label := history.OmittedValue()
 	if rng.IntN(4) != 0 {
-		label = StringValue(switchLabels[rng.IntN(len(switchLabels))])
+		label = history.StringValue(switchLabels[rng.IntN(len(switchLabels))])
 	}
 	def := switchLabels[rng.IntN(len(switchLabels))]
 	alt := switchLabels[(slices.Index(switchLabels, def)+1)%len(switchLabels)]
@@ -82,9 +78,9 @@ func switchSpec(rng *rand.Rand, tbl, cols string, tenantOnly bool) pageQuerySpec
 		table:      tbl,
 		sql:        read + fmt.Sprintf(switchOrder, def),
 		altSQL:     read + fmt.Sprintf(switchOrder, alt),
-		params:     []Value{label, flag},
+		params:     []history.Value{label, flag},
 		tenantOnly: tenantOnly,
-		labelProbe: []Value{StringValue(switchLabelMarker), flag},
+		labelProbe: []history.Value{history.StringValue(check.SwitchLabelMarker), flag},
 	}
 }
 
@@ -99,11 +95,11 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 	spec := p.pageQuery(rng, tn)
 	pageSize := uint32(1 + rng.IntN(3))
 
-	step := Step{
+	step := history.Step{
 		SQL:      spec.sql,
 		Params:   spec.params,
 		PageSize: pageSize,
-		PageDir:  PageForward,
+		PageDir:  history.PageForward,
 	}
 
 	switch k := rng.IntN(100); {
@@ -124,9 +120,9 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 			pw.labelProbe = spec.labelProbe
 		}
 		return txOp{
-			method:   MethodQuery,
+			method:   history.MethodQuery,
 			tenant:   tn,
-			steps:    []Step{step},
+			steps:    []history.Step{step},
 			pageWalk: pw,
 		}
 	case k < 80:
@@ -152,9 +148,9 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 			rollback = rng.IntN(rollbackOneIn) == 0
 		}
 		return txOp{
-			method:   MethodTransaction,
+			method:   history.MethodTransaction,
 			tenant:   tn,
-			steps:    []Step{step},
+			steps:    []history.Step{step},
 			rollback: rollback,
 			pageWalk: pw,
 			readOnly: pw.trailing == nil && rng.IntN(2) == 0,
@@ -168,9 +164,9 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 			pw.trailing = p.markedIn(tn, p.pageTrailingWrite(rng, tn, spec.table))
 		}
 		return txOp{
-			method:   MethodExecuteTx,
+			method:   history.MethodExecuteTx,
 			tenant:   tn,
-			steps:    []Step{step},
+			steps:    []history.Step{step},
 			pageWalk: pw,
 			readOnly: pw.trailing == nil && rng.IntN(2) == 0,
 		}
@@ -189,58 +185,58 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 			switch rng.IntN(4) {
 			case 0:
 				return pageQuerySpec{
-					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat ASC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat DESC",
-					params: []Value{Int64Value(0), StringValue([]string{"a", "b"}[rng.IntN(2)])},
+					table:  check.BmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat ASC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat DESC",
+					params: []history.Value{history.Int64Value(0), history.StringValue([]string{"a", "b"}[rng.IntN(2)])},
 				}
 			case 1:
 				return pageQuerySpec{
-					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id DESC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id ASC",
-					params: []Value{StringValue("a"), StringValue("b")},
+					table:  check.BmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id DESC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id ASC",
+					params: []history.Value{history.StringValue("a"), history.StringValue("b")},
 				}
 			case 2:
 				return pageQuerySpec{
-					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
-					params: []Value{Int64Value(0), Int64Value(1)},
+					table:  check.BmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
+					params: []history.Value{history.Int64Value(0), history.Int64Value(1)},
 				}
 			default:
 				return pageQuerySpec{
-					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND has_any(tags, ARRAY[$p2, $p3]) ORDER BY cat ASC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND has_any(tags, ARRAY[$p2, $p3]) ORDER BY cat DESC",
-					params: []Value{Int64Value(0), StringValue("a"), StringValue("c")},
+					table:  check.BmTable,
+					sql:    "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE cat >= $p1 AND has_any(tags, ARRAY[$p2, $p3]) ORDER BY cat ASC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + check.BmTable + " WHERE cat >= $p1 AND has_any(tags, ARRAY[$p2, $p3]) ORDER BY cat DESC",
+					params: []history.Value{history.Int64Value(0), history.StringValue("a"), history.StringValue("c")},
 				}
 			}
 		case 2:
 			switch rng.IntN(4) {
 			case 0:
 				return pageQuerySpec{
-					table:  npTable,
-					sql:    "SELECT id, c, u, w FROM " + npTable + " ORDER BY c ASC",
-					altSQL: "SELECT id, c, u, w FROM " + npTable + " ORDER BY c DESC",
+					table:  check.NpTable,
+					sql:    "SELECT id, c, u, w FROM " + check.NpTable + " ORDER BY c ASC",
+					altSQL: "SELECT id, c, u, w FROM " + check.NpTable + " ORDER BY c DESC",
 				}
 			case 1:
 				return pageQuerySpec{
-					table:  npTable,
-					sql:    "SELECT id, c, u, w FROM " + npTable + " ORDER BY c DESC",
-					altSQL: "SELECT id, c, u, w FROM " + npTable + " ORDER BY c ASC",
+					table:  check.NpTable,
+					sql:    "SELECT id, c, u, w FROM " + check.NpTable + " ORDER BY c DESC",
+					altSQL: "SELECT id, c, u, w FROM " + check.NpTable + " ORDER BY c ASC",
 				}
 			case 2:
 				return pageQuerySpec{
-					table:  npTable,
-					sql:    "SELECT id, u, c, w FROM " + npTable + " ORDER BY u ASC NULLS FIRST",
-					altSQL: "SELECT id, u, c, w FROM " + npTable + " ORDER BY u DESC",
+					table:  check.NpTable,
+					sql:    "SELECT id, u, c, w FROM " + check.NpTable + " ORDER BY u ASC NULLS FIRST",
+					altSQL: "SELECT id, u, c, w FROM " + check.NpTable + " ORDER BY u DESC",
 				}
 			default:
 				return pageQuerySpec{
-					table:  npTable,
-					sql:    "SELECT id, c, w FROM " + npTable + " ORDER BY id ASC",
-					altSQL: "SELECT id, c, w FROM " + npTable + " ORDER BY id DESC",
+					table:  check.NpTable,
+					sql:    "SELECT id, c, w FROM " + check.NpTable + " ORDER BY id ASC",
+					altSQL: "SELECT id, c, w FROM " + check.NpTable + " ORDER BY id DESC",
 				}
 			}
 		}
@@ -270,7 +266,7 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				table:  tbl,
 				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE n >= $p1 ORDER BY k ASC",
 				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE n >= $p1 ORDER BY k DESC",
-				params: []Value{Int64Value(startAmount - 5)},
+				params: []history.Value{history.Int64Value(startAmount - 5)},
 			}
 		case 3:
 			return pageQuerySpec{
@@ -284,7 +280,7 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				table:  tbl,
 				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC",
 				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n DESC",
-				params: []Value{Int64Value(startAmount - 5)},
+				params: []history.Value{history.Int64Value(startAmount - 5)},
 			}
 		default:
 			return pageQuerySpec{
@@ -304,34 +300,34 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		switch rng.IntN(4) {
 		case 0:
 			return pageQuerySpec{
-				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat ASC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat DESC",
-				params:     []Value{Int64Value(0), Int64Value(int64(1 + rng.IntN(2)))},
+				table:      check.TbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat ASC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat DESC",
+				params:     []history.Value{history.Int64Value(0), history.Int64Value(int64(1 + rng.IntN(2)))},
 				tenantOnly: true,
 			}
 		case 1:
 			return pageQuerySpec{
-				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id DESC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id ASC",
-				params:     []Value{Int64Value(1), Int64Value(2)},
+				table:      check.TbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id DESC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id ASC",
+				params:     []history.Value{history.Int64Value(1), history.Int64Value(2)},
 				tenantOnly: true,
 			}
 		case 2:
 			return pageQuerySpec{
-				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
-				params:     []Value{Int64Value(0), Int64Value(1)},
+				table:      check.TbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
+				params:     []history.Value{history.Int64Value(0), history.Int64Value(1)},
 				tenantOnly: true,
 			}
 		default:
 			return pageQuerySpec{
-				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND has_all(tags, ARRAY[$p2]) ORDER BY cat ASC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND has_all(tags, ARRAY[$p2]) ORDER BY cat DESC",
-				params:     []Value{Int64Value(0), Int64Value(1)},
+				table:      check.TbmTable,
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE cat >= $p1 AND has_all(tags, ARRAY[$p2]) ORDER BY cat ASC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + check.TbmTable + " WHERE cat >= $p1 AND has_all(tags, ARRAY[$p2]) ORDER BY cat DESC",
+				params:     []history.Value{history.Int64Value(0), history.Int64Value(1)},
 				tenantOnly: true,
 			}
 		}
@@ -339,31 +335,31 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		switch rng.IntN(3) {
 		case 0:
 			return pageQuerySpec{
-				table:      apTable,
-				sql:        "SELECT g, id, n, d, w FROM " + apTable + " ORDER BY d DESC",
-				altSQL:     "SELECT g, id, n, d, w FROM " + apTable + " ORDER BY d ASC",
+				table:      check.ApTable,
+				sql:        "SELECT g, id, n, d, w FROM " + check.ApTable + " ORDER BY d DESC",
+				altSQL:     "SELECT g, id, n, d, w FROM " + check.ApTable + " ORDER BY d ASC",
 				tenantOnly: true,
 			}
 		case 1:
 			return pageQuerySpec{
-				table:      apTable,
-				sql:        "SELECT g, id, n, d, w FROM " + apTable + " ORDER BY d ASC",
-				altSQL:     "SELECT g, id, n, d, w FROM " + apTable + " ORDER BY d DESC",
+				table:      check.ApTable,
+				sql:        "SELECT g, id, n, d, w FROM " + check.ApTable + " ORDER BY d ASC",
+				altSQL:     "SELECT g, id, n, d, w FROM " + check.ApTable + " ORDER BY d DESC",
 				tenantOnly: true,
 			}
 		default:
 			return pageQuerySpec{
-				table:      apTable,
-				sql:        "SELECT g, id, n, d, w FROM " + apTable + " ORDER BY n ASC",
-				altSQL:     "SELECT g, id, n, d, w FROM " + apTable + " ORDER BY n DESC",
+				table:      check.ApTable,
+				sql:        "SELECT g, id, n, d, w FROM " + check.ApTable + " ORDER BY n ASC",
+				altSQL:     "SELECT g, id, n, d, w FROM " + check.ApTable + " ORDER BY n DESC",
 				tenantOnly: true,
 			}
 		}
 	case 3:
 		return pageQuerySpec{
-			table:      emTable,
-			sql:        "SELECT g, id, m, w FROM " + emTable + " ORDER BY id ASC",
-			altSQL:     "SELECT g, id, m, w FROM " + emTable + " ORDER BY id DESC",
+			table:      check.EmTable,
+			sql:        "SELECT g, id, m, w FROM " + check.EmTable + " ORDER BY id ASC",
+			altSQL:     "SELECT g, id, m, w FROM " + check.EmTable + " ORDER BY id DESC",
 			tenantOnly: true,
 		}
 	case 4, 5:
@@ -372,31 +368,31 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 			return linkSwitchSpec(rng)
 		case 0:
 			return pageQuerySpec{
-				table:      ccTable,
-				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
-				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank DESC NULLS FIRST",
+				table:      check.CcTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank DESC NULLS FIRST",
 				tenantOnly: true,
 			}
 		case 1:
 			return pageQuerySpec{
-				table:      ccTable,
-				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank DESC NULLS FIRST",
-				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
+				table:      check.CcTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank DESC NULLS FIRST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank ASC NULLS LAST",
 				tenantOnly: true,
 			}
 		case 2:
 			return pageQuerySpec{
-				table:      ccTable,
-				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank ASC NULLS FIRST",
-				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s ORDER BY s.l1.rank DESC NULLS LAST",
+				table:      check.CcTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank ASC NULLS FIRST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s ORDER BY s.l1.rank DESC NULLS LAST",
 				tenantOnly: true,
 			}
 		default:
 			return pageQuerySpec{
-				table:      ccTable,
-				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= $p1 ORDER BY s.l1.rank ASC NULLS LAST",
-				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= $p1 ORDER BY s.l1.rank DESC NULLS FIRST",
-				params:     []Value{Int64Value(10)},
+				table:      check.CcTable,
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s WHERE s.l1.rank >= $p1 ORDER BY s.l1.rank ASC NULLS LAST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s WHERE s.l1.rank >= $p1 ORDER BY s.l1.rank DESC NULLS FIRST",
+				params:     []history.Value{history.Int64Value(10)},
 				tenantOnly: true,
 			}
 		}
@@ -437,7 +433,7 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				table:      tbl,
 				sql:        "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC",
 				altSQL:     "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n DESC",
-				params:     []Value{Int64Value(startAmount - 5)},
+				params:     []history.Value{history.Int64Value(startAmount - 5)},
 				tenantOnly: true,
 			}
 		default:
@@ -461,42 +457,42 @@ const linkSwitch = " ORDER BY SWITCH $p1 DEFAULT '%s' WHEN 'by_id' THEN s.id ASC
 // term has its parameter, NULL for IS NOT DISTINCT FROM, or none.
 func linkSwitchSpec(rng *rand.Rand) pageQuerySpec {
 	labels := []string{"by_id", "by_rank"}
-	label := OmittedValue()
+	label := history.OmittedValue()
 	if rng.IntN(3) != 0 {
-		label = StringValue(labels[rng.IntN(len(labels))])
+		label = history.StringValue(labels[rng.IntN(len(labels))])
 	}
-	rank := OmittedValue()
+	rank := history.OmittedValue()
 	switch rng.IntN(4) {
 	case 0:
-		rank = NullValue()
+		rank = history.NullValue()
 	case 1:
-		rank = Int64Value(int64(10 + 5*rng.IntN(4)))
+		rank = history.Int64Value(int64(10 + 5*rng.IntN(4)))
 	}
-	read := "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE OPTIONAL (s.l1.rank >= $p2) AND OPTIONAL (s.l1.rank IS NOT DISTINCT FROM $p3)"
+	read := "SELECT s.id, s.l1.rank, s.w FROM " + check.CcTable + " AS s WHERE OPTIONAL (s.l1.rank >= $p2) AND OPTIONAL (s.l1.rank IS NOT DISTINCT FROM $p3)"
 	def := labels[rng.IntN(len(labels))]
-	params := []Value{label, omitOr(rng, Int64Value(int64(10+5*rng.IntN(3)))), rank}
+	params := []history.Value{label, omitOr(rng, history.Int64Value(int64(10+5*rng.IntN(3)))), rank}
 	return pageQuerySpec{
-		table:      ccTable,
+		table:      check.CcTable,
 		sql:        read + fmt.Sprintf(linkSwitch, def),
 		altSQL:     read + fmt.Sprintf(linkSwitch, labels[1-slices.Index(labels, def)]),
 		params:     params,
 		tenantOnly: true,
-		labelProbe: append([]Value{StringValue(switchLabelMarker)}, params[1:]...),
+		labelProbe: append([]history.Value{history.StringValue(check.SwitchLabelMarker)}, params[1:]...),
 	}
 }
 
 // pageTrailingWrite returns a small write on the target table (or a permanent
 // table in the same tenant scope) executed after a paginated read inside an
 // ExecuteTx or Transaction.
-func (p *planner) pageTrailingWrite(rng *rand.Rand, tn, table string) []Step {
-	if table == npTable || table == apTable || table == emTable || table == bmTable || table == tbmTable || table == ccTable {
+func (p *planner) pageTrailingWrite(rng *rand.Rand, tn, table string) []history.Step {
+	if table == check.NpTable || table == check.ApTable || table == check.EmTable || table == check.BmTable || table == check.TbmTable || table == check.CcTable {
 		// Keep trailing writes on the primary data tables of the scope so they
 		// never fail with CHECK/UNIQUE/REF errors unnecessarily, while still
 		// exercising OCC commit conflict checks on the paginated read range.
 		table = p.tableFor(rng, tn)
 	}
 	s, _ := p.insert(rng, table, 0, tn)
-	return []Step{s}
+	return []history.Step{s}
 }
 
 // sqlCLIPageTarget selects a table and query from the finalReads history of
@@ -508,20 +504,20 @@ type sqlCLIPageTarget struct {
 	tenant   string
 	sql      string
 	pageSize uint32
-	wantRows []map[string]Value
+	wantRows []map[string]history.Value
 }
 
 // pickSQLCLIPageTarget chooses a populated table from the finalReads of life
 // in h: preferring a tenant table or shared data table with >= 3 rows, and
 // falling back to markerTable (which is never truncated or dropped).
-func pickSQLCLIPageTarget(seed Seed, plan txLoad, h []Event, life int) (sqlCLIPageTarget, bool) {
-	ops, err := Ops(h)
+func pickSQLCLIPageTarget(seed Seed, plan txLoad, h []history.Event, life int) (sqlCLIPageTarget, bool) {
+	ops, err := history.Ops(h)
 	if err != nil {
 		return sqlCLIPageTarget{}, false
 	}
-	byTable := map[string]StepResult{}
+	byTable := map[string]history.StepResult{}
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Life != life || op.Request.Method != MethodQuery || op.Outcome != OK || op.Response == nil || len(op.Response.Results) != 1 {
+		if op.Request == nil || op.Request.Life != life || op.Request.Method != history.MethodQuery || op.Outcome != history.OK || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
 		if len(op.Request.Steps) != 1 {
@@ -539,18 +535,18 @@ func pickSQLCLIPageTarget(seed Seed, plan txLoad, h []Event, life int) (sqlCLIPa
 		tenant string
 		cols   []string
 		order  string
-		orderC []sortColumn
+		orderC []string
 	}
 	tn := ""
 	if len(plan.tenants) > 0 {
 		tn = plan.tenants[int(uint64(seed)%uint64(len(plan.tenants)))]
 	}
 	cands := []candidate{
-		{table: plan.tables[0], cols: []string{"k", "n", "w"}, order: "k ASC", orderC: []sortColumn{{name: "k"}}},
-		{table: plan.tenantTables[0], tenant: tn, cols: []string{"k", "n", "w"}, order: "k ASC", orderC: []sortColumn{{name: "k"}}},
-		{table: emTable, tenant: tn, cols: []string{"id", "w"}, order: "id ASC", orderC: []sortColumn{{name: "id"}}},
-		{table: npTable, cols: []string{"id", "c", "w"}, order: "c ASC", orderC: []sortColumn{{name: "c"}, {name: "id"}}},
-		{table: markerTable, cols: []string{"id"}, order: "id ASC", orderC: []sortColumn{{name: "id"}}},
+		{table: plan.tables[0], cols: []string{"k", "n", "w"}, order: "k ASC", orderC: []string{"k"}},
+		{table: plan.tenantTables[0], tenant: tn, cols: []string{"k", "n", "w"}, order: "k ASC", orderC: []string{"k"}},
+		{table: check.EmTable, tenant: tn, cols: []string{"id", "w"}, order: "id ASC", orderC: []string{"id"}},
+		{table: check.NpTable, cols: []string{"id", "c", "w"}, order: "c ASC", orderC: []string{"c", "id"}},
+		{table: check.MarkerTable, cols: []string{"id"}, order: "id ASC", orderC: []string{"id"}},
 	}
 	if seed&1 == 1 {
 		cands[0], cands[1] = cands[1], cands[0]
@@ -566,7 +562,7 @@ func pickSQLCLIPageTarget(seed Seed, plan txLoad, h []Event, life int) (sqlCLIPa
 			colPos[col.Name] = idx
 		}
 		gPos, hasG := colPos["g"]
-		var matched [][]Value
+		var matched [][]history.Value
 		for _, row := range sr.Rows {
 			if c.tenant != "" {
 				if !hasG || row[gPos].String == nil || *row[gPos].String != c.tenant {
@@ -578,19 +574,19 @@ func pickSQLCLIPageTarget(seed Seed, plan txLoad, h []Event, life int) (sqlCLIPa
 		if len(matched) < 3 {
 			continue
 		}
-		slices.SortFunc(matched, func(a, b []Value) int {
-			for _, oc := range c.orderC {
-				pos := colPos[oc.name]
-				cmp, cerr := sortOrderWithNulls(a[pos], b[pos], oc.desc, oc.nullsFirst)
+		slices.SortFunc(matched, func(a, b []history.Value) int {
+			for _, name := range c.orderC {
+				pos := colPos[name]
+				cmp, cerr := sqlmodel.SortOrder(a[pos], b[pos], false, false)
 				if cerr == nil && cmp != 0 {
 					return cmp
 				}
 			}
 			return 0
 		})
-		want := make([]map[string]Value, len(matched))
+		want := make([]map[string]history.Value, len(matched))
 		for i, row := range matched {
-			m := make(map[string]Value, len(c.cols))
+			m := make(map[string]history.Value, len(c.cols))
 			for _, name := range c.cols {
 				m[name] = row[colPos[name]]
 			}
@@ -612,7 +608,7 @@ func pickSQLCLIPageTarget(seed Seed, plan txLoad, h []Event, life int) (sqlCLIPa
 // against addr. When ctl is non-nil, it proxies Query RPCs and advances the
 // server OS clock past the 5-minute SNAPSHOT_EXPIRED limit between every page,
 // verifying exit code 0, exact row equality, and no page_token leak.
-func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target sqlCLIPageTarget) (pastLimit bool, vs []Violation, err error) {
+func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target sqlCLIPageTarget) (pastLimit bool, vs []history.Violation, err error) {
 	connectAddr := addr
 	var queryRPCs atomic.Int32
 	var clockAdvances atomic.Int32
@@ -694,32 +690,32 @@ func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target 
 		return false, nil, cErr
 	}
 	if code != clidefs.ExitCode0 {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-3",
 			Message:   fmt.Sprintf("osmia sql --page-size %d on %s exited with code %d (stderr: %q)", target.pageSize, target.table, code.Code(), strings.TrimSpace(stderr.String())),
 		})
 		return false, vs, nil
 	}
 	if stderr.Len() > 0 {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-3",
 			Message:   fmt.Sprintf("osmia sql --page-size %d on %s wrote unexpected stderr: %q", target.pageSize, target.table, strings.TrimSpace(stderr.String())),
 		})
 	}
 	got, parseErr := parseJSONLinesRows(stdout.Bytes())
 	if parseErr != nil {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-3",
 			Message:   fmt.Sprintf("osmia sql --page-size %d on %s wrote invalid JSON lines: %v", target.pageSize, target.table, parseErr),
 		})
 		return false, vs, nil
 	}
 	if diff := diffCLIJSONRows(target.wantRows, got); diff != "" {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-3",
 			Message:   fmt.Sprintf("osmia sql --page-size %d on %s returned different rows than the final committed state: %s", target.pageSize, target.table, diff),
 		})
@@ -753,7 +749,7 @@ func parseJSONLinesRows(data []byte) ([]map[string]jsontext.Value, error) {
 
 // diffCLIJSONRows compares expected harness rows against JSON Lines rows from
 // osmia sql --format json in exact order.
-func diffCLIJSONRows(want []map[string]Value, got []map[string]jsontext.Value) string {
+func diffCLIJSONRows(want []map[string]history.Value, got []map[string]jsontext.Value) string {
 	if len(want) != len(got) {
 		return fmt.Sprintf("got %d rows, want %d rows", len(got), len(want))
 	}
@@ -768,17 +764,17 @@ func diffCLIJSONRows(want []map[string]Value, got []map[string]jsontext.Value) s
 				return fmt.Sprintf("row %d missing column %q", i, col)
 			}
 			if !jsonValueMatches(wv, raw) {
-				return fmt.Sprintf("row %d column %q = %s, want %s", i, col, string(raw), rowText([]Value{wv}))
+				return fmt.Sprintf("row %d column %q = %s, want %s", i, col, string(raw), history.RowText([]history.Value{wv}))
 			}
 		}
 	}
 	return ""
 }
 
-func jsonValueMatches(want Value, raw jsontext.Value) bool {
+func jsonValueMatches(want history.Value, raw jsontext.Value) bool {
 	s := strings.TrimSpace(string(raw))
 	switch {
-	case want.isNull():
+	case want.IsNull():
 		return s == "null"
 	case want.Int64 != nil:
 		n, err := strconv.ParseInt(s, 10, 64)

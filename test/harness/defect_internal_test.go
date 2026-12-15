@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -21,19 +23,19 @@ import (
 // for the log, and whether a violation is of the kind.
 type violationKind struct {
 	name string
-	is   func(Violation) bool
+	is   func(history.Violation) bool
 }
 
 // ofInvariant returns the kind of the violations of the invariant.
 func ofInvariant(invariant string) violationKind {
-	return violationKind{name: invariant, is: func(v Violation) bool { return v.Invariant == invariant }}
+	return violationKind{name: invariant, is: func(v history.Violation) bool { return v.Invariant == invariant }}
 }
 
 // ofViolation returns the kind of the violations of the invariant whose
 // message holds part, so that a test with a defect names the check that
 // reports it.
 func ofViolation(invariant, part string) violationKind {
-	return violationKind{name: invariant + " that says " + part, is: func(v Violation) bool {
+	return violationKind{name: invariant + " that says " + part, is: func(v history.Violation) bool {
 		return v.Invariant == invariant && strings.Contains(v.Message, part)
 	}}
 }

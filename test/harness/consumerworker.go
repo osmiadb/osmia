@@ -12,6 +12,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -107,103 +111,17 @@ type consumerWorkerSpec struct {
 // of the load alone, one takes ev_gq, one takes the events of the first
 // tenant of h_org of ev_qo alone, one sends the probes of the limits, and
 // one the probes of the unsettled events. The first tenant of the load is
-// firstTenant.
+// check.FirstTenant.
 var consumerWorkerOf = []consumerWorkerSpec{
-	{target: cwWorkName}, {target: cwFanName}, {target: cwFanName},
-	{target: queueName}, {target: queueName, oneTenant: firstTenant},
-	{target: gqueueName}, {target: orgQueueName, oneTenant: "h_org" + tenantRefSep + firstTenant},
-	{target: capQueue, limits: true}, {unsettled: true},
-}
-
-// firstTenant is the first tenant of the load: the first candidate of the
-// tenants, whose shard no tenant before it has.
-const firstTenant = "tenant-0"
-
-// The kinds of the records of the Consumers.
-const (
-	ConsumeDelivery   = "delivery"
-	ConsumeSettle     = "settle"
-	ConsumeDisconnect = "disconnect"
-	ConsumeProbe      = "probe"
-)
-
-// ConsumeRecord is one record of the Consumers: a delivery that a worker of
-// the Consumers got, a settlement or an Extend that it sent in a request of
-// its own (a lone settlement), or an end of a stream of Consume that it
-// made.
-type ConsumeRecord struct {
-	// Index is the place of the record in the record of the Consumers, and
-	// At the number of the events of the history when the worker recorded
-	// it: the record is after event At-1 and before event At.
-	Index int `json:"index"`
-	At    int `json:"at"`
-	// Worker is the worker of the history of the worker of the Consumers,
-	// Life its life, Consumer its Consumer, and Conn the number of its
-	// stream of Consume.
-	Worker   int    `json:"worker"`
-	Life     int    `json:"life"`
-	Kind     string `json:"kind"`
-	Consumer string `json:"consumer"`
-	Conn     int    `json:"conn"`
-	// Delivery is the delivery of a record of a delivery.
-	Delivery *DeliveryRecord `json:"delivery,omitempty"`
-	// Settle is the lone settlement of its record.
-	Settle *SettleRecord `json:"settle,omitempty"`
-	// Unsettled is the number of the deliveries of the stream that the
-	// worker had not settled when it ended the stream.
-	Unsettled int `json:"unsettled,omitempty"`
-	// Probe is the step of the probes of the limits of its record.
-	Probe *ProbeRecord `json:"probe,omitempty"`
-	// Control is the PAUSE or the RESUME of the controller of its record
-	// (consumercontrol.go), whose target Consumer names.
-	Control *ControlRecord `json:"control,omitempty"`
-	// OneTenant is the tenant ref of the tenant of SubscribeInit.tenant of
-	// the stream of a delivery or of an end of a stream, or "" for a stream
-	// of every tenant.
-	OneTenant string `json:"one_tenant,omitempty"`
-	// Walk is the read of the unsettled events of its record, and
-	// Reconcile the read of their counts after the load.
-	Walk      *WalkRecord      `json:"walk,omitempty"`
-	Reconcile *ReconcileRecord `json:"reconcile,omitempty"`
-}
-
-// DeliveryRecord is a delivery of an event, as the server sent it. Tenant is
-// "" for an event of no tenant.
-type DeliveryRecord struct {
-	Receipt       string `json:"receipt"`
-	EventID       string `json:"event_id"`
-	Seq           uint64 `json:"seq"`
-	Type          string `json:"type"`
-	Tenant        string `json:"tenant,omitempty"`
-	OrderingKey   string `json:"ordering_key,omitempty"`
-	DeliverCount  uint64 `json:"deliver_count"`
-	RedriveCount  uint64 `json:"redrive_count,omitempty"`
-	AckWaitMicros int64  `json:"ack_wait_micros"`
-	// Tag is the tag at the start of the payload of the event, or the tag
-	// of a tick of a Schedule (tickTag).
-	Tag string `json:"tag"`
-	// Trigger and ScheduledAt are _trigger and _scheduled_at of a tick of a
-	// Schedule, in microseconds since the Unix epoch.
-	Trigger     string `json:"trigger,omitempty"`
-	ScheduledAt int64  `json:"scheduled_at,omitempty"`
-}
-
-// SettleRecord is a lone settlement that a worker sent: its action, where
-// it started in the history, and its answer. Reasons holds the reason of the
-// failure of the receipt of the action, RECEIPT_INVALID, of a request that
-// ran, or "" for an action that succeeded.
-type SettleRecord struct {
-	Invoked int          `json:"invoked"`
-	Actions []Settlement `json:"actions"`
-	Outcome Outcome      `json:"outcome"`
-	Reasons []string     `json:"reasons,omitempty"`
-	Reason  string       `json:"reason,omitempty"`
-	Error   string       `json:"error,omitempty"`
+	{target: check.CwWorkName}, {target: check.CwFanName}, {target: check.CwFanName},
+	{target: check.QueueName}, {target: check.QueueName, oneTenant: check.FirstTenant},
+	{target: check.GqueueName}, {target: check.OrgQueueName, oneTenant: "h_org" + sqlmodel.TenantRefSep + check.FirstTenant},
+	{target: check.CapQueue, limits: true}, {unsettled: true},
 }
 
 // consume records rc in the record of the Consumers, at its place in the
 // history, and returns its index.
-func (r *recorder) consume(rc ConsumeRecord) int {
+func (r *recorder) consume(rc history.ConsumeRecord) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rc.Index, rc.At = len(r.consumes), len(r.events)
@@ -226,7 +144,7 @@ func (r *recorder) consumeCount() int {
 }
 
 // consumeHistory returns the records of the Consumers so far.
-func (r *recorder) consumeHistory() []ConsumeRecord {
+func (r *recorder) consumeHistory() []history.ConsumeRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.consumes)
@@ -241,9 +159,8 @@ func (r *recorder) consumeHistory() []ConsumeRecord {
 // streams that it opens again, so that a worker ends with a server that
 // delivers without end.
 const (
-	consumerWindow = 4
-	consumerPoll   = time.Millisecond
-	consumerQuiet  = 25 * time.Millisecond
+	consumerPoll  = time.Millisecond
+	consumerQuiet = 25 * time.Millisecond
 	// consumerJump is the move of the clock of the server forward after the
 	// workers of the load, which passes each ack_wait of the Consumers,
 	// consumerJumpQuiet the time without a delivery after a redelivery after
@@ -278,7 +195,7 @@ type consumeConn struct {
 // every tenant for "", with consumerWindow credits, and starts its reader.
 // The stream ends at once when the server does not answer.
 func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int) (*consumeConn, error) {
-	return openConsumeWith(ctx, db, consumer, oneTenant, n, consumerWindow)
+	return openConsumeWith(ctx, db, consumer, oneTenant, n, check.ConsumerWindow)
 }
 
 // openConsumeWith opens a stream of Consume as openConsume does, with
@@ -291,7 +208,7 @@ func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClien
 		return nil, err
 	}
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
-	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: requestTenant(oneTenant)}}}
+	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: check.RequestTenant(oneTenant)}}}
 	if err := stream.Send(init); err == nil {
 		c.credit(credits)
 	}
@@ -424,7 +341,7 @@ func runLoadWorkers(ctx context.Context, addr string, life int, workers []txWork
 // runConsumerWorker runs worker k of the Consumers, the worker w of the
 // history, until stop is set and no delivery came for consumerQuiet.
 func runConsumerWorker(ctx context.Context, addr string, life, w, k int, seed Seed, rec *recorder, stop *atomic.Bool, forward func()) error {
-	client, err := newServerClient(addr, EntryGRPC)
+	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return err
 	}
@@ -524,7 +441,7 @@ func (cw *consumerWorker) end(ctx context.Context) error {
 // wake sends a Query, whose snapshot makes the server run the changes of its
 // Consumers that the time made due.
 func (cw *consumerWorker) wake(ctx context.Context) error {
-	op := txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT _seq FROM " + cwOutStream + " WHERE _seq < 1"}}}
+	op := txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT _seq FROM " + cwOutStream + " WHERE _seq < 1"}}}
 	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
 	return err
 }
@@ -559,7 +476,7 @@ func (cw *consumerWorker) closeConn() error {
 			unsettled++
 		}
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDisconnect, Consumer: cw.consumer, Conn: cw.conn.n, Unsettled: unsettled, OneTenant: cw.oneTenant})
+	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDisconnect, Consumer: cw.consumer, Conn: cw.conn.n, Unsettled: unsettled, OneTenant: cw.oneTenant})
 	cw.conn = nil
 	return err
 }
@@ -603,15 +520,15 @@ func deliveredPayload(msg *osmiav1.DeliveredMessage) []byte {
 
 // record records the delivery msg.
 func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
-	d := &DeliveryRecord{
+	d := &history.DeliveryRecord{
 		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: deliveryTenant(msg),
 		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
-		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: payloadTag(deliveredPayload(msg)),
+		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: check.PayloadTag(deliveredPayload(msg)),
 	}
 	if msg.GetTrigger() != "" {
-		d.Tag, d.Trigger, d.ScheduledAt = tickTag(msg.GetEventId()), msg.GetTrigger(), msg.GetScheduledAt().AsTime().UnixMicro()
+		d.Tag, d.Trigger, d.ScheduledAt = check.TickTag(msg.GetEventId()), msg.GetTrigger(), msg.GetScheduledAt().AsTime().UnixMicro()
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d, OneTenant: cw.oneTenant})
+	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d, OneTenant: cw.oneTenant})
 }
 
 // handle records the delivery msg and settles it, or keeps it.
@@ -628,7 +545,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 	receipt := msg.GetReceipt()
 	typ := deliveredType(msg)
 	if msg.GetRedriveCount() > 0 {
-		typ = cwJobType
+		typ = check.CwJobType
 	}
 	switch typ {
 	case cwDeferType:
@@ -636,27 +553,27 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		// event to the DLQ.
 		switch cw.rng.IntN(3) {
 		case 0:
-			return cw.settleBatch(ctx, msg, SettleDefer, MethodExecuteTx, false)
+			return cw.settleBatch(ctx, msg, history.SettleDefer, history.MethodExecuteTx, false)
 		case 1:
-			return cw.settleCommit(ctx, msg, SettleDefer)
+			return cw.settleCommit(ctx, msg, history.SettleDefer)
 		}
 		return cw.settle(ctx, msg, cw.deferOf(receipt))
 	case cwBigType:
-		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleTerm})
+		return cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleTerm})
 	case cwTermType:
 		switch cw.rng.IntN(3) {
 		case 0:
-			return cw.settleBatch(ctx, msg, SettleTerm, MethodExecuteTx, false)
+			return cw.settleBatch(ctx, msg, history.SettleTerm, history.MethodExecuteTx, false)
 		case 1:
-			return cw.settleCommit(ctx, msg, SettleTerm)
+			return cw.settleCommit(ctx, msg, history.SettleTerm)
 		}
-		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleTerm})
+		return cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleTerm})
 	case cwNakType:
 		switch cw.rng.IntN(3) {
 		case 0:
-			return cw.settleBatch(ctx, msg, SettleNak, MethodExecuteTx, false)
+			return cw.settleBatch(ctx, msg, history.SettleNak, history.MethodExecuteTx, false)
 		case 1:
-			return cw.settleCommit(ctx, msg, SettleNak)
+			return cw.settleCommit(ctx, msg, history.SettleNak)
 		}
 		return cw.settle(ctx, msg, cw.nak(receipt))
 	}
@@ -667,30 +584,30 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 	}
 	switch k := cw.rng.IntN(100); {
 	case k < 32:
-		return cw.settleBatch(ctx, msg, SettleAck, MethodExecuteTx, false)
+		return cw.settleBatch(ctx, msg, history.SettleAck, history.MethodExecuteTx, false)
 	case k < 40:
-		return cw.settleCommit(ctx, msg, SettleAck)
+		return cw.settleCommit(ctx, msg, history.SettleAck)
 	case k < 50:
-		return cw.settleBatch(ctx, msg, SettleAck, MethodTransaction, false)
+		return cw.settleBatch(ctx, msg, history.SettleAck, history.MethodTransaction, false)
 	case k < 55:
 		// The transaction aborts: the delivery stays in process until its
 		// ack_wait passes.
-		if err := cw.settleBatch(ctx, msg, SettleAck, MethodTransaction, true); err != nil {
+		if err := cw.settleBatch(ctx, msg, history.SettleAck, history.MethodTransaction, true); err != nil {
 			return err
 		}
 		keep(true)
 		return nil
 	case k < 70:
-		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleAck})
+		return cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleAck})
 	case k < 75:
-		if err := cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleExtend}); err != nil {
+		if err := cw.settle(ctx, msg, history.Settlement{Receipt: receipt, Action: history.SettleExtend}); err != nil {
 			return err
 		}
 		keep(false)
 		return nil
 	case k < 79:
 		if cw.rng.IntN(2) == 0 {
-			return cw.settleBatch(ctx, msg, SettleDefer, MethodExecuteTx, false)
+			return cw.settleBatch(ctx, msg, history.SettleDefer, history.MethodExecuteTx, false)
 		}
 		return cw.settle(ctx, msg, cw.deferOf(receipt))
 	case k < 83:
@@ -705,8 +622,8 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 
 // nak returns a NAK of the delivery of receipt: with no DELAY, or a DELAY
 // of 0 or of a few milliseconds.
-func (cw *consumerWorker) nak(receipt string) Settlement {
-	s := Settlement{Receipt: receipt, Action: SettleNak, Target: cw.consumer}
+func (cw *consumerWorker) nak(receipt string) history.Settlement {
+	s := history.Settlement{Receipt: receipt, Action: history.SettleNak, Target: cw.consumer}
 	if k := cw.rng.IntN(3); k > 0 {
 		d := int64(k-1) * (3 * time.Millisecond).Microseconds()
 		s.DelayMicros = &d
@@ -716,9 +633,9 @@ func (cw *consumerWorker) nak(receipt string) Settlement {
 
 // deferOf returns a DEFER of the delivery of receipt, with a DELAY of 0 or
 // of a few milliseconds.
-func (cw *consumerWorker) deferOf(receipt string) Settlement {
+func (cw *consumerWorker) deferOf(receipt string) history.Settlement {
 	d := int64(cw.rng.IntN(2)) * (3 * time.Millisecond).Microseconds()
-	return Settlement{Receipt: receipt, Action: SettleDefer, Target: cw.consumer, DelayMicros: &d}
+	return history.Settlement{Receipt: receipt, Action: history.SettleDefer, Target: cw.consumer, DelayMicros: &d}
 }
 
 // settleOneKept settles one kept delivery that the worker does not keep to
@@ -737,7 +654,7 @@ func (cw *consumerWorker) settleOneKept(ctx context.Context) error {
 	i := early[cw.rng.IntN(len(early))]
 	kd := cw.kept[i]
 	cw.kept = slices.Delete(cw.kept, i, i+1)
-	return cw.settle(ctx, kd.msg, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck})
+	return cw.settle(ctx, kd.msg, history.Settlement{Receipt: kd.msg.GetReceipt(), Action: history.SettleAck})
 }
 
 // settleDue settles each kept delivery whose ack_wait passed on the clock
@@ -751,7 +668,7 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 			continue
 		}
 		cw.kept = slices.Delete(cw.kept, i, i+1)
-		if err := cw.settle(ctx, kd.msg, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck}); err != nil {
+		if err := cw.settle(ctx, kd.msg, history.Settlement{Receipt: kd.msg.GetReceipt(), Action: history.SettleAck}); err != nil {
 			return err
 		}
 	}
@@ -762,7 +679,7 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 // worker.
 func (cw *consumerWorker) settleKept(ctx context.Context) error {
 	for _, kd := range cw.kept {
-		if err := cw.settle(ctx, kd.msg, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck}); err != nil {
+		if err := cw.settle(ctx, kd.msg, history.Settlement{Receipt: kd.msg.GetReceipt(), Action: history.SettleAck}); err != nil {
 			return err
 		}
 	}
@@ -775,9 +692,9 @@ func (cw *consumerWorker) settleKept(ctx context.Context) error {
 // target, and records it. A failure that the request answers for s alone,
 // such as RECEIPT_INVALID, is the reason of s in the record, as the answer
 // of a request that ran.
-func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMessage, s Settlement) error {
+func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMessage, s history.Settlement) error {
 	s.Target, s.Tenant = cw.consumer, deliveryTenant(msg)
-	rec := &SettleRecord{Invoked: cw.rec.position(), Actions: []Settlement{s}}
+	rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}}
 	sendErr := sendSettlement(ctx, cw.client.db, s)
 	o, reason, err := settlementOutcome(sendErr)
 	if err != nil {
@@ -787,21 +704,21 @@ func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMess
 	if sendErr != nil {
 		rec.Error = sendErr.Error()
 	}
-	cw.settled = o == OK && reason == ""
-	if o == OK {
+	cw.settled = o == history.OK && reason == ""
+	if o == history.OK {
 		rec.Reasons = []string{reason}
 		if reason == "" {
 			switch s.Action {
-			case SettleAck:
+			case history.SettleAck:
 				cw.acked[ackKey(s.Receipt)]++
-			case SettleTerm:
+			case history.SettleTerm:
 				cw.termed[tenantOfReceipt(s.Receipt)]++
 			}
 		}
 	} else {
 		rec.Reason = reason
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeSettle, Consumer: cw.consumer, Settle: rec})
+	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: cw.consumer, Settle: rec})
 	return nil
 }
 
@@ -810,14 +727,14 @@ func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMess
 // effect. A failure of the receipt alone, RECEIPT_INVALID, is the outcome
 // OK with that reason: the request ran, and the receipt named no delivery
 // in progress.
-func settlementOutcome(err error) (Outcome, string, error) {
+func settlementOutcome(err error) (history.Outcome, string, error) {
 	if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
 		reason, rerr := reasonOf(ce)
 		if rerr != nil {
 			return "", "", rerr
 		}
 		if reason == reasons.ReceiptInvalid.Reason() {
-			return OK, reason, nil
+			return history.OK, reason, nil
 		}
 	}
 	o, _, reason, err := outcomeOf(err)
@@ -832,7 +749,7 @@ func ackKey(receipt string) string {
 	if err != nil {
 		return receipt
 	}
-	return fmt.Sprintf("%s/%d", eventIDText(r.EventID), r.SeekEpoch)
+	return fmt.Sprintf("%s/%d", check.EventIDText(r.EventID), r.SeekEpoch)
 }
 
 // tenantOfReceipt returns the tenant ID of the event of a receipt, or "" for
@@ -846,7 +763,7 @@ func tenantOfReceipt(receipt string) string {
 	if !has {
 		return ""
 	}
-	return tenantRef(r.Tenant.TypeID(), tn)
+	return sqlmodel.TenantRef(r.Tenant.TypeID(), tn)
 }
 
 // settleBatch settles the delivery msg in a transaction of the method
@@ -861,7 +778,7 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 // Transaction whose settlement statement and marker go in CommitTx.steps,
 // after the effect of an ACK.
 func (cw *consumerWorker) settleCommit(ctx context.Context, msg *osmiav1.DeliveredMessage, action string) error {
-	op := cw.settleOp(msg, action, MethodTransaction, false)
+	op := cw.settleOp(msg, action, history.MethodTransaction, false)
 	op.commitSteps = 2
 	return cw.sendSettleOp(ctx, msg, action, op)
 }
@@ -874,10 +791,10 @@ func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.Deliver
 		return err
 	}
 	switch {
-	case o != OK || op.rollback:
-	case action == SettleAck:
+	case o != history.OK || op.rollback:
+	case action == history.SettleAck:
 		cw.acked[ackKey(msg.GetReceipt())]++
-	case action == SettleTerm:
+	case action == history.SettleTerm:
 		cw.termed[op.tenant]++
 	}
 	return nil
@@ -888,23 +805,23 @@ func (cw *consumerWorker) sendSettleOp(ctx context.Context, msg *osmiav1.Deliver
 // insert of the row of the effect into the table of the effects of its
 // tenant type, and an EMIT to a Stream of that tenant type. An event of
 // h_org has no table of the effects.
-func (cw *consumerWorker) effectSteps(msg *osmiav1.DeliveredMessage, tn string, m int64) []Step {
-	key := []Value{StringValue(effectKey(cw.consumer, msg.GetEventId(), msg.GetDeliverCount()))}
-	done := []Value{StringValue("cw.done"), BytesValue([]byte(eventTag(m, 0)))}
-	switch refTypeName(tn) {
-	case tenantTypeName:
+func (cw *consumerWorker) effectSteps(msg *osmiav1.DeliveredMessage, tn string, m int64) []history.Step {
+	key := []history.Value{history.StringValue(check.EffectKey(cw.consumer, msg.GetEventId(), msg.GetDeliverCount()))}
+	done := []history.Value{history.StringValue("cw.done"), history.BytesValue([]byte(check.EventTag(m, 0)))}
+	switch check.RefTypeName(tn) {
+	case sqlmodel.TenantTypeName:
 		if tn == "" {
-			return []Step{
-				{SQL: "INSERT INTO " + cwTable + " (k) VALUES ($p1)", Params: key},
-				{SQL: "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
+			return []history.Step{
+				{SQL: "INSERT INTO " + check.CwTable + " (k) VALUES ($p1)", Params: key},
+				{SQL: "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
 			}
 		}
-		return []Step{
-			{SQL: "INSERT INTO " + cwTenantTable + " (k) VALUES ($p1)", Params: key},
+		return []history.Step{
+			{SQL: "INSERT INTO " + check.CwTenantTable + " (k) VALUES ($p1)", Params: key},
 			{SQL: "EMIT INTO " + cwOutStream + " (type, payload) VALUES ($p1, $p2)", Params: done},
 		}
 	}
-	return []Step{{SQL: "EMIT INTO " + orgStream + " (type, payload) VALUES ($p1, $p2)", Params: done}}
+	return []history.Step{{SQL: "EMIT INTO " + check.OrgStream + " (type, payload) VALUES ($p1, $p2)", Params: done}}
 }
 
 // settleOp returns the transaction of the method method that settles the
@@ -915,45 +832,45 @@ func (cw *consumerWorker) settleOp(msg *osmiav1.DeliveredMessage, action, method
 	cw.markers++
 	m := cw.markers
 	tn := deliveryTenant(msg)
-	receipt := StringValue(msg.GetReceipt())
-	var steps []Step
-	var settlements []Settlement
-	structured := method == MethodExecuteTx && cw.rng.IntN(3) == 0
+	receipt := history.StringValue(msg.GetReceipt())
+	var steps []history.Step
+	var settlements []history.Settlement
+	structured := method == history.MethodExecuteTx && cw.rng.IntN(3) == 0
 	switch action {
-	case SettleAck:
+	case history.SettleAck:
 		steps = append(steps, cw.effectSteps(msg, tn, m)...)
 		if structured {
-			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: cw.consumer})
+			settlements = append(settlements, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: cw.consumer})
 		} else {
-			steps = append(steps, Step{SQL: "ACK ON " + cw.consumer + " $p1", Params: []Value{receipt}})
+			steps = append(steps, history.Step{SQL: "ACK ON " + cw.consumer + " $p1", Params: []history.Value{receipt}})
 		}
-	case SettleNak:
+	case history.SettleNak:
 		s := cw.nak(msg.GetReceipt())
 		switch {
 		case structured:
 			settlements = append(settlements, s)
 		case s.DelayMicros != nil:
 			iv, _ := timeval.IntervalFromMicros(*s.DelayMicros)
-			steps = append(steps, Step{SQL: "NAK ON " + cw.consumer + " $p1 DELAY $p2", Params: []Value{receipt, IntervalValue(iv)}})
+			steps = append(steps, history.Step{SQL: "NAK ON " + cw.consumer + " $p1 DELAY $p2", Params: []history.Value{receipt, sqlmodel.IntervalValue(iv)}})
 		default:
-			steps = append(steps, Step{SQL: "NAK ON " + cw.consumer + " $p1 REASON $p2", Params: []Value{receipt, StringValue("retry later")}})
+			steps = append(steps, history.Step{SQL: "NAK ON " + cw.consumer + " $p1 REASON $p2", Params: []history.Value{receipt, history.StringValue("retry later")}})
 		}
-	case SettleDefer:
+	case history.SettleDefer:
 		s := cw.deferOf(msg.GetReceipt())
 		if structured {
 			settlements = append(settlements, s)
 		} else {
 			iv, _ := timeval.IntervalFromMicros(*s.DelayMicros)
-			steps = append(steps, Step{SQL: "DEFER ON " + cw.consumer + " $p1 DELAY $p2 REASON $p3", Params: []Value{receipt, IntervalValue(iv), StringValue("rate limited")}})
+			steps = append(steps, history.Step{SQL: "DEFER ON " + cw.consumer + " $p1 DELAY $p2 REASON $p3", Params: []history.Value{receipt, sqlmodel.IntervalValue(iv), history.StringValue("rate limited")}})
 		}
-	case SettleTerm:
+	case history.SettleTerm:
 		if structured {
-			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleTerm, Target: cw.consumer})
+			settlements = append(settlements, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleTerm, Target: cw.consumer})
 		} else {
-			steps = append(steps, Step{SQL: "TERM ON " + cw.consumer + " $p1 REASON $p2", Params: []Value{receipt, StringValue("poison")}})
+			steps = append(steps, history.Step{SQL: "TERM ON " + cw.consumer + " $p1 REASON $p2", Params: []history.Value{receipt, history.StringValue("poison")}})
 		}
 	}
-	steps = append(steps, markerStepIn(tn, m))
+	steps = append(steps, check.MarkerStepIn(tn, m))
 	return txOp{method: method, tenant: tn, steps: steps, settlements: settlements, rollback: rollback}
 }
 
@@ -1008,9 +925,9 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 		return nil
 	}
 	cw.probeLooks++
-	look := txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT count(*) AS n FROM dead_letters(" + cwFanName + ")"}}}
+	look := txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT count(*) AS n FROM dead_letters(" + check.CwFanName + ")"}}}
 	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, look, cw.rec)
-	if err != nil || o != OK || len(res.Results) != 1 || len(res.Results[0].Rows) != 1 || res.Results[0].Rows[0][0].Int64 == nil {
+	if err != nil || o != history.OK || len(res.Results) != 1 || len(res.Results[0].Rows) != 1 || res.Results[0].Rows[0][0].Int64 == nil {
 		return err
 	}
 	if *res.Results[0].Rows[0][0].Int64 < redriveProbeEvents {
@@ -1023,14 +940,14 @@ func (cw *consumerWorker) probeRedrive(ctx context.Context) error {
 	}
 	for range redriveProbeDrains {
 		cw.markers++
-		drain := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{
-			{SQL: fmt.Sprintf("REDRIVE FROM dead_letters(%s) LIMIT %d", cwFanName, redriveProbeLimit)}, markerStepIn(tn, cw.markers),
+		drain := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{
+			{SQL: fmt.Sprintf("REDRIVE FROM dead_letters(%s) LIMIT %d", check.CwFanName, redriveProbeLimit)}, check.MarkerStepIn(tn, cw.markers),
 		}}
 		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, drain, cw.rec)
 		if err != nil {
 			return err
 		}
-		if o == OK && len(res.Results) > 0 && res.Results[0].Count == 0 {
+		if o == history.OK && len(res.Results) > 0 && res.Results[0].Count == 0 {
 			return nil
 		}
 	}
@@ -1059,63 +976,43 @@ func (cw *consumerWorker) redriveProbeOp(tn string) txOp {
 		values[rows-1] += extra
 	}
 	values[rows-1] += total - rows*(total/rows)
-	var steps, built, deletes []Step
+	var steps, built, deletes []history.Step
 	for i := 0; i < rows; i += padRowsPerInsert {
 		var tuples []string
-		var params []Value
+		var params []history.Value
 		for j := i; j < min(rows, i+padRowsPerInsert); j++ {
 			n := values[j]
 			if j < padBuiltRows {
 				n /= padRepeat
-				built = append(built, Step{SQL: "UPDATE " + cwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = $p1", Params: []Value{Int64Value(int64(j))}})
+				built = append(built, history.Step{SQL: "UPDATE " + cwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = $p1", Params: []history.Value{history.Int64Value(int64(j))}})
 			}
-			tuples = append(tuples, "("+paramMarks(len(params), 2)+")")
-			params = append(params, Int64Value(int64(j)), BytesValue(make([]byte, n)))
+			tuples = append(tuples, "("+check.ParamMarks(len(params), 2)+")")
+			params = append(params, history.Int64Value(int64(j)), history.BytesValue(make([]byte, n)))
 		}
-		steps = append(steps, Step{SQL: "INSERT INTO " + cwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
-		deletes = append(deletes, Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []Value{Int64Value(int64(i)), Int64Value(int64(i + padRowsPerInsert))}})
+		steps = append(steps, history.Step{SQL: "INSERT INTO " + cwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
+		deletes = append(deletes, history.Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []history.Value{history.Int64Value(int64(i)), history.Int64Value(int64(i + padRowsPerInsert))}})
 	}
 	cw.markers++
-	steps = append(append(steps, built...), Step{SQL: "REDRIVE FROM dead_letters(" + cwFanName + ")"})
-	steps = append(append(steps, deletes...), markerStepIn(tn, cw.markers))
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, redriveProbe: true}
-}
-
-// ProbeRecord is a step of the probes of the limits (limitProbe): its name,
-// the reason of the error with which it fails, or "" for a step that
-// succeeds, with the objectType and the objectName of the metadata of the
-// error, and what the server answered.
-type ProbeRecord struct {
-	Step       string  `json:"step"`
-	Want       string  `json:"want,omitempty"`
-	WantType   string  `json:"want_type,omitempty"`
-	WantName   string  `json:"want_name,omitempty"`
-	Outcome    Outcome `json:"outcome"`
-	Reason     string  `json:"reason,omitempty"`
-	ObjectType string  `json:"object_type,omitempty"`
-	ObjectName string  `json:"object_name,omitempty"`
+	steps = append(append(steps, built...), history.Step{SQL: "REDRIVE FROM dead_letters(" + check.CwFanName + ")"})
+	steps = append(append(steps, deletes...), check.MarkerStepIn(tn, cw.markers))
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps, redriveProbe: true}
 }
 
 // The steps of the probes of the limits, which name their scenes.
 const (
-	ProbeQueueTenantQuota   = "probe_queue_tenant_quota_rejected"
-	ProbeQueueFull          = "probe_queue_full_rejected"
-	ProbeQueueReclaimAck    = "probe_queue_reclaimed_on_ack"
 	ProbeQueueReclaimDLQ    = "probe_queue_reclaimed_on_dlq"
 	ProbeRedriveTenantQuota = "probe_queue_redrive_tenant_quota_rejected"
 	ProbeRedriveFull        = "probe_queue_redrive_full_rejected"
 	ProbeStreamTenantQuota  = "probe_stream_tenant_quota_rejected"
 	ProbeStreamFull         = "probe_stream_full_rejected"
-	ProbeExtendScheduled    = "probe_extend_scheduled"
-	ProbeExtendVisibleAt    = "probe_extend_visible_at_rejected"
 )
 
 // LimitProbeSceneNames are the steps of the probes of the limits, each a
 // scene when the server answered as the step says. Each run on a server
 // without a fault reaches each of them.
 var LimitProbeSceneNames = []string{
-	ProbeQueueTenantQuota, ProbeQueueFull, ProbeQueueReclaimAck, ProbeQueueReclaimDLQ, ProbeRedriveTenantQuota, ProbeRedriveFull,
-	ProbeStreamTenantQuota, ProbeStreamFull, ProbeExtendScheduled, ProbeExtendVisibleAt,
+	check.ProbeQueueTenantQuota, check.ProbeQueueFull, check.ProbeQueueReclaimAck, ProbeQueueReclaimDLQ, ProbeRedriveTenantQuota, ProbeRedriveFull,
+	ProbeStreamTenantQuota, ProbeStreamFull, check.ProbeExtendScheduled, check.ProbeExtendVisibleAt,
 }
 
 // The probes of the limits. probePad is the length of the payload of an
@@ -1137,10 +1034,10 @@ func publicName(name string) string { return "public." + name }
 func probeTenants() [3]string {
 	sm := shardmap.Default()
 	var out [3]string
-	shard := sm.ShardForTenant(tenantType, "cap-0")
+	shard := sm.ShardForTenant(sqlmodel.TenantType, "cap-0")
 	n := 0
 	for i := 0; n < len(out); i++ {
-		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(tenantType, tn) == shard {
+		if tn := fmt.Sprintf("cap-%d", i); sm.ShardForTenant(sqlmodel.TenantType, tn) == shard {
 			out[n] = tn
 			n++
 		}
@@ -1162,55 +1059,59 @@ func probeTenants() [3]string {
 // the objectType STREAM. Extend of a scheduled event of ev_scap with VISIBLE
 // AFTER succeeds, twice, and of one with VISIBLE AT fails with
 // RECEIPT_INVALID. A step whose failure says nothing of the limits
-// (probeOutcome), as when a fault cuts the connection, ends the probes.
+// (check.ProbeOutcome), as when a fault cuts the connection, ends the probes.
 // The worker then deletes the events of the probes.
 func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 	ts := probeTenants()
 	a, b, c := ts[0], ts[1], ts[2]
 	pad := strings.Repeat("p", probePad)
-	emit := func(target string) Step {
+	emit := func(target string) history.Step {
 		cw.markers++
-		return Step{SQL: "EMIT INTO " + target + " (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue("cw.cap"), BytesValue([]byte(eventTag(cw.markers, 0) + pad))}}
+		return history.Step{SQL: "EMIT INTO " + target + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(check.EventTag(cw.markers, 0) + pad))}}
 	}
 	quotaFail, fullFail := reasons.TenantQuotaExceeded.Reason(), reasons.BufferFull.Reason()
 	steps := []func() (bool, error){
-		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(capQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(check.CapQueue)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeQueueTenantQuota, a, emit(capQueue), quotaFail, "QUEUE", publicName(capQueue))
+			return cw.probeFail(ctx, check.ProbeQueueTenantQuota, a, emit(check.CapQueue), quotaFail, "QUEUE", publicName(check.CapQueue))
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(capQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(check.CapQueue)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeQueueFull, c, emit(capQueue), fullFail, "QUEUE", publicName(capQueue))
+			return cw.probeFail(ctx, check.ProbeQueueFull, c, emit(check.CapQueue), fullFail, "QUEUE", publicName(check.CapQueue))
 		},
-		func() (bool, error) { return cw.probeTake(ctx, a, SettleAck) },
-		func() (bool, error) { return cw.probeStep(ctx, ProbeQueueReclaimAck, a, emit(capQueue)) },
-		func() (bool, error) { return cw.probeTake(ctx, a, SettleTerm) },
-		func() (bool, error) { return cw.probeStep(ctx, ProbeQueueReclaimDLQ, a, emit(capQueue)) },
-		func() (bool, error) { return cw.probeTake(ctx, b, SettleAck) },
+		func() (bool, error) { return cw.probeTake(ctx, a, history.SettleAck) },
+		func() (bool, error) { return cw.probeStep(ctx, check.ProbeQueueReclaimAck, a, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeTake(ctx, a, history.SettleTerm) },
+		func() (bool, error) { return cw.probeStep(ctx, ProbeQueueReclaimDLQ, a, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeTake(ctx, b, history.SettleAck) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeRedriveTenantQuota, a, Step{SQL: "REDRIVE FROM dead_letters(" + capQueue + ")"}, quotaFail, "QUEUE", publicName(capQueue))
+			return cw.probeFail(ctx, ProbeRedriveTenantQuota, a, history.Step{SQL: "REDRIVE FROM dead_letters(" + check.CapQueue + ")"}, quotaFail, "QUEUE", publicName(check.CapQueue))
 		},
-		func() (bool, error) { return cw.probeTake(ctx, a, SettleAck) },
-		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(capQueue)) },
-		func() (bool, error) { return cw.probeStep(ctx, "", c, emit(capQueue)) },
+		func() (bool, error) { return cw.probeTake(ctx, a, history.SettleAck) },
+		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(check.CapQueue)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", c, emit(check.CapQueue)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeRedriveFull, a, Step{SQL: "REDRIVE FROM dead_letters(" + capQueue + ")"}, fullFail, "QUEUE", publicName(capQueue))
+			return cw.probeFail(ctx, ProbeRedriveFull, a, history.Step{SQL: "REDRIVE FROM dead_letters(" + check.CapQueue + ")"}, fullFail, "QUEUE", publicName(check.CapQueue))
 		},
-		func() (bool, error) { return cw.probeTake(ctx, b, SettleAck) },
-		func() (bool, error) { return cw.probeTake(ctx, c, SettleAck) },
+		func() (bool, error) { return cw.probeTake(ctx, b, history.SettleAck) },
+		func() (bool, error) { return cw.probeTake(ctx, c, history.SettleAck) },
 		func() (bool, error) {
-			return cw.probeStep(ctx, "", a, Step{SQL: "DELETE FROM dead_letters(" + capQueue + ")"})
+			return cw.probeStep(ctx, "", a, history.Step{SQL: "DELETE FROM dead_letters(" + check.CapQueue + ")"})
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(capStream)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", a, emit(check.CapStream)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeStreamTenantQuota, a, emit(capStream), quotaFail, "STREAM", publicName(capStream))
+			return cw.probeFail(ctx, ProbeStreamTenantQuota, a, emit(check.CapStream), quotaFail, "STREAM", publicName(check.CapStream))
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(capStream)) },
+		func() (bool, error) { return cw.probeStep(ctx, "", b, emit(check.CapStream)) },
 		func() (bool, error) {
-			return cw.probeFail(ctx, ProbeStreamFull, c, emit(capStream), fullFail, "STREAM", publicName(capStream))
+			return cw.probeFail(ctx, ProbeStreamFull, c, emit(check.CapStream), fullFail, "STREAM", publicName(check.CapStream))
 		},
-		func() (bool, error) { return cw.probeStep(ctx, "", a, Step{SQL: "TRUNCATE STREAM " + capStream}) },
-		func() (bool, error) { return cw.probeStep(ctx, "", b, Step{SQL: "TRUNCATE STREAM " + capStream}) },
+		func() (bool, error) {
+			return cw.probeStep(ctx, "", a, history.Step{SQL: "TRUNCATE STREAM " + check.CapStream})
+		},
+		func() (bool, error) {
+			return cw.probeStep(ctx, "", b, history.Step{SQL: "TRUNCATE STREAM " + check.CapStream})
+		},
 		func() (bool, error) { return cw.probeExtend(ctx, a) },
 	}
 	for _, step := range steps {
@@ -1225,57 +1126,18 @@ func (cw *consumerWorker) limitProbe(ctx context.Context) error {
 // of the tenant tn with the next marker of the worker, which succeeds, and
 // records it as the step step, unless step is "". It returns false when the
 // batch did not succeed.
-func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st Step) (bool, error) {
+func (cw *consumerWorker) probeStep(ctx context.Context, step, tn string, st history.Step) (bool, error) {
 	cw.markers++
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{st, markerStepIn(tn, cw.markers)}}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{st, check.MarkerStepIn(tn, cw.markers)}}
 	end, _, err := cw.client.sendOpEnd(ctx, cw.life, cw.w, op, cw.rec)
 	if err != nil {
 		return false, err
 	}
-	pr := stepProbeRecord(step, end)
+	pr := check.StepProbeRecord(step, end)
 	if step != "" {
-		cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: cw.consumer, Probe: pr})
+		cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: cw.consumer, Probe: pr})
 	}
-	return pr.Outcome == OK, nil
-}
-
-// stepProbeRecord returns the record of the step step of the probes of the
-// limits, which succeeds, whose batch ended with end.
-func stepProbeRecord(step string, end Event) *ProbeRecord {
-	return &ProbeRecord{Step: step, Outcome: probeOutcome(Outcome(end.Type), end.Reason, true), Reason: end.Reason}
-}
-
-// extendProbeRecord returns the record of the step step of the probes of
-// the limits, an Extend of a scheduled event, which settlementOutcome gives
-// the outcome o and the reason reason. An Extend that the server answers
-// with a reason, such as RECEIPT_INVALID, fails: the step of an event with
-// VISIBLE AT fails so, and the step of an event with VISIBLE AFTER
-// succeeds.
-func extendProbeRecord(step string, o Outcome, reason string) *ProbeRecord {
-	pr := &ProbeRecord{Step: step, Outcome: probeOutcome(o, reason, false), Reason: reason}
-	if step == ProbeExtendVisibleAt {
-		pr.Want = reasons.ReceiptInvalid.Reason()
-	}
-	if pr.Outcome == OK && reason != "" {
-		pr.Outcome = Fail
-	}
-	return pr
-}
-
-// probeOutcome returns the outcome of a step of the probes of the limits
-// that the server answered with the outcome o and the reason reason. A
-// failure that says nothing of the limits has the outcome Unknown: the
-// server did not answer (noAnswer), did not know the result of the commit,
-// or, for a batch, ran it while other batches kept conflicting with it
-// (keptConflicting).
-func probeOutcome(o Outcome, reason string, batch bool) Outcome {
-	switch {
-	case o != Fail:
-		return o
-	case noAnswer(reason), reason == reasons.CommitResultUnknown.Reason(), batch && reason == reasons.TxConflict.Reason():
-		return Unknown
-	}
-	return o
+	return pr.Outcome == history.OK, nil
 }
 
 // probeFail sends the statement st of the probes of the limits in a batch
@@ -1285,20 +1147,20 @@ func probeOutcome(o Outcome, reason string, batch bool) Outcome {
 // history: when it commits, the checks find a marker that no request of the
 // history inserts. It returns false when the server did not answer it with
 // an error that has a reason.
-func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st Step, want, typ, name string) (bool, error) {
+func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st history.Step, want, typ, name string) (bool, error) {
 	cw.markers++
 	var steps []*osmiav1.SqlStep
-	for _, s := range []Step{st, markerStepIn(tn, cw.markers)} {
+	for _, s := range []history.Step{st, check.MarkerStepIn(tn, cw.markers)} {
 		p, err := protoStep(s)
 		if err != nil {
 			return false, err
 		}
 		steps = append(steps, p)
 	}
-	rec := &ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name, Outcome: OK}
-	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: requestTenant(tn), Steps: steps})
+	rec := &history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name, Outcome: history.OK}
+	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
 	if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
-		rec.Outcome = Fail
+		rec.Outcome = history.Fail
 		for _, d := range ce.Details() {
 			m, derr := connectproto.UnmarshalErrorDetail(d)
 			if derr != nil {
@@ -1310,10 +1172,10 @@ func (cw *consumerWorker) probeFail(ctx context.Context, step, tn string, st Ste
 		}
 	}
 	if err != nil {
-		rec.Outcome = probeOutcome(Fail, rec.Reason, true)
+		rec.Outcome = check.ProbeOutcome(history.Fail, rec.Reason, true)
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: cw.consumer, Probe: rec})
-	return rec.Outcome != Unknown, nil
+	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: cw.consumer, Probe: rec})
+	return rec.Outcome != history.Unknown, nil
 }
 
 // probeTake takes the delivery of the one event of the tenant tn of
@@ -1337,7 +1199,7 @@ func (cw *consumerWorker) probeTake(ctx context.Context, tn, action string) (boo
 			continue
 		}
 		cw.record(msg)
-		if err := cw.settle(ctx, msg, Settlement{Receipt: msg.GetReceipt(), Action: action}); err != nil {
+		if err := cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: action}); err != nil {
 			return false, errors.Join(err, cw.closeConn())
 		}
 		return cw.settled, cw.closeConn()
@@ -1353,18 +1215,18 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 	at := clock.Real{}.Now().Add(24 * time.Hour)
 	for _, vis := range []struct {
 		clause string
-		param  Value
+		param  history.Value
 		step   string
 		times  int
 	}{
-		{" VISIBLE AFTER $p3", periodValue(time.Hour), ProbeExtendScheduled, 2},
-		{" VISIBLE AT $p3", TimestampValue(at.Unix(), int32(at.Nanosecond())), ProbeExtendVisibleAt, 1},
+		{" VISIBLE AFTER $p3", periodValue(time.Hour), check.ProbeExtendScheduled, 2},
+		{" VISIBLE AT $p3", history.TimestampValue(at.Unix(), int32(at.Nanosecond())), check.ProbeExtendVisibleAt, 1},
 	} {
 		cw.markers++
-		st := Step{SQL: "EMIT INTO " + capStream + " (type, payload) VALUES ($p1, $p2)" + vis.clause + " RETURNING _receipt", Params: []Value{StringValue("cw.cap"), BytesValue([]byte(eventTag(cw.markers, 0))), vis.param}}
-		op := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{st, markerStepIn(tn, cw.markers)}}
+		st := history.Step{SQL: "EMIT INTO " + check.CapStream + " (type, payload) VALUES ($p1, $p2)" + vis.clause + " RETURNING _receipt", Params: []history.Value{history.StringValue("cw.cap"), history.BytesValue([]byte(check.EventTag(cw.markers, 0))), vis.param}}
+		op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{st, check.MarkerStepIn(tn, cw.markers)}}
 		o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
-		if err != nil || o != OK {
+		if err != nil || o != history.OK {
 			return false, err
 		}
 		receipt, ok := firstReceipt(res.Results[:1])
@@ -1372,17 +1234,17 @@ func (cw *consumerWorker) probeExtend(ctx context.Context, tn string) (bool, err
 			return false, fmt.Errorf("worker %d: the EMIT of a scheduled event of the probes returned no receipt", cw.w)
 		}
 		for range vis.times {
-			s := Settlement{Receipt: receipt, Action: SettleExtendScheduled, Target: capStream, Tenant: tn}
+			s := history.Settlement{Receipt: receipt, Action: history.SettleExtendScheduled, Target: check.CapStream, Tenant: tn}
 			sendErr := sendSettlement(ctx, cw.client.db, s)
 			o, reason, err := settlementOutcome(sendErr)
 			if err != nil {
 				return false, err
 			}
-			rec := &SettleRecord{Invoked: cw.rec.position(), Actions: []Settlement{s}, Outcome: o, Reasons: []string{reason}}
-			cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeSettle, Consumer: capStream, Settle: rec})
-			pr := extendProbeRecord(vis.step, o, reason)
-			cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeProbe, Consumer: capStream, Probe: pr})
-			if pr.Outcome == Unknown {
+			rec := &history.SettleRecord{Invoked: cw.rec.position(), Actions: []history.Settlement{s}, Outcome: o, Reasons: []string{reason}}
+			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeSettle, Consumer: check.CapStream, Settle: rec})
+			pr := check.ExtendProbeRecord(vis.step, o, reason)
+			cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeProbe, Consumer: check.CapStream, Probe: pr})
+			if pr.Outcome == history.Unknown {
 				return false, nil
 			}
 		}

@@ -9,6 +9,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // TestModelCheckReportsADefectThatEveryStateMachineRepeats runs the load of a
@@ -33,21 +35,21 @@ func TestModelCheckReportsADefectThatEveryStateMachineRepeats(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ops, err := harness.Ops(res.History)
+			ops, err := history.Ops(res.History)
 			if err != nil {
 				t.Fatal(err)
 			}
-			hv, err := harness.CheckHistory(ops, res.Commits, res.Live)
+			hv, err := check.CheckHistory(ops, res.Commits, res.Live)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if len(hv) > 0 {
 				t.Errorf("the history check through the State Machine reported %v", hv)
 			}
-			if rv := harness.CheckReplay(res.Live, res.Replays); len(rv) > 0 {
+			if rv := check.CheckReplay(res.Live, res.Replays); len(rv) > 0 {
 				t.Errorf("the replay check reported %v", rv)
 			}
-			mv := harness.CheckModel(res.Commits, res.Live, res.Layers)
+			mv := history.CheckModel(res.Commits, res.Live.LSN, res.Layers)
 			if len(mv) == 0 {
 				t.Fatal("the model check reported no violation for the defect")
 			}
@@ -57,7 +59,7 @@ func TestModelCheckReportsADefectThatEveryStateMachineRepeats(t *testing.T) {
 				}
 			}
 			for _, v := range res.Violations {
-				if !slices.Contains(mv, v) && (v.Check != harness.CheckNameEngine || v.Invariant != "SE-2") {
+				if !slices.Contains(mv, v) && (v.Check != history.CheckNameEngine || v.Invariant != "SE-2") {
 					t.Errorf("the run found the violation %q, which is neither of the model check nor of the check of the views", v)
 				}
 			}

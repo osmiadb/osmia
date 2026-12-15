@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -28,14 +31,14 @@ const (
 
 // keptRun is the content of fileRun.
 type keptRun struct {
-	Seed       Seed         `json:"seed"`
-	LogLayer   string       `json:"log_layer"`
-	Live       keptState    `json:"live"`
-	Replays    []keptReplay `json:"replays"`
-	Fault      string       `json:"fault,omitempty"`
-	Stop       Stop         `json:"stop"`
-	Scenes     Scenes       `json:"scenes"`
-	Violations []Violation  `json:"violations"`
+	Seed       Seed                `json:"seed"`
+	LogLayer   string              `json:"log_layer"`
+	Live       keptState           `json:"live"`
+	Replays    []keptReplay        `json:"replays"`
+	Fault      string              `json:"fault,omitempty"`
+	Stop       check.Stop          `json:"stop"`
+	Scenes     check.Scenes        `json:"scenes"`
+	Violations []history.Violation `json:"violations"`
 }
 
 type keptState struct {
@@ -53,13 +56,13 @@ type keptReplay struct {
 // keptCommit is one line of fileCommits. Entry is the decoded entry, when
 // the data is an entry. Data is the bytes, in base64.
 type keptCommit struct {
-	LSN   logentry.LSN `json:"lsn"`
-	Entry *EntryRecord `json:"entry,omitempty"`
-	Error string       `json:"error,omitempty"`
-	Data  []byte       `json:"data"`
+	LSN   logentry.LSN         `json:"lsn"`
+	Entry *history.EntryRecord `json:"entry,omitempty"`
+	Error string               `json:"error,omitempty"`
+	Data  []byte               `json:"data"`
 }
 
-func keepState(s State) keptState { return keptState{LSN: s.LSN, Digest: s.Digest.String()} }
+func keepState(s check.State) keptState { return keptState{LSN: s.LSN, Digest: s.Digest.String()} }
 
 // Keep writes the record of the run to the files of dir. The data directory
 // of the run is already in dir.
@@ -75,7 +78,7 @@ func (r *Result) Keep(dir string) error {
 	if err := os.WriteFile(filepath.Join(dir, fileRun), append(b, '\n'), 0o644); err != nil {
 		return fmt.Errorf("keep the record of the run: %w", err)
 	}
-	if err := writeFile(filepath.Join(dir, fileHistory), func(w *bufio.Writer) error { return WriteHistory(w, r.History) }); err != nil {
+	if err := writeFile(filepath.Join(dir, fileHistory), func(w *bufio.Writer) error { return history.WriteHistory(w, r.History) }); err != nil {
 		return err
 	}
 	if err := writeFile(filepath.Join(dir, fileConsumes), func(w *bufio.Writer) error {
@@ -97,7 +100,7 @@ func (r *Result) Keep(dir string) error {
 			kc := keptCommit{LSN: c.LSN, Data: c.Data}
 			if e, err := logentry.DecodeEntry(c.LSN, c.Data); err != nil {
 				kc.Error = err.Error()
-			} else if kc.Entry, err = recordOf(e); err != nil {
+			} else if kc.Entry, err = history.RecordOf(e); err != nil {
 				kc.Error = err.Error()
 			}
 			// A corrupted entry can hold bytes that are not UTF-8.

@@ -23,6 +23,8 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // collector is a State Machine that collects the data of every entry.
@@ -177,7 +179,7 @@ func (l overCheckpointLog) Checkpointed(lsn logentry.LSN) error {
 // more, only the replay from the empty state does, and the replay check finds
 // a violation of TX-1 on the path of the checkpoint.
 func TestRunReplaysFromACheckpoint(t *testing.T) {
-	paths := func(rs []harness.Replay) []string {
+	paths := func(rs []check.Replay) []string {
 		var out []string
 		for _, r := range rs {
 			out = append(out, r.Path)
@@ -189,7 +191,7 @@ func TestRunReplaysFromACheckpoint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := paths(res.Replays), []string{harness.PathEmpty, harness.PathCheckpoint}; !slices.Equal(got, want) {
+		if got, want := paths(res.Replays), []string{check.PathEmpty, check.PathCheckpoint}; !slices.Equal(got, want) {
 			t.Fatalf("the run replayed along %q, want %q", got, want)
 		}
 		for _, r := range res.Replays {
@@ -216,14 +218,14 @@ func TestRunReplaysFromACheckpoint(t *testing.T) {
 		if res.Replays[0].State != res.Live {
 			t.Errorf("the %s built %v, want the state %v", res.Replays[0].Path, res.Replays[0].State, res.Live)
 		}
-		var found []harness.Violation
+		var found []history.Violation
 		for _, v := range res.Violations {
-			if v.Check == harness.CheckNameReplay && v.Invariant == "TX-1" && strings.Contains(v.Message, harness.PathCheckpoint) {
+			if v.Check == history.CheckNameReplay && v.Invariant == "TX-1" && strings.Contains(v.Message, check.PathCheckpoint) {
 				found = append(found, v)
 			}
 		}
 		if len(found) != 1 || len(res.Violations) != 1 {
-			t.Errorf("the run found %v, want one violation of TX-1 on the %s", res.Violations, harness.PathCheckpoint)
+			t.Errorf("the run found %v, want one violation of TX-1 on the %s", res.Violations, check.PathCheckpoint)
 		}
 	})
 }
@@ -237,8 +239,8 @@ func TestRunKeepsTheSeedTheHistoryAndTheDataDirectoryOfARunWithAViolation(t *tes
 	for _, v := range res.Violations {
 		t.Logf("found: %v", v)
 	}
-	if !slices.ContainsFunc(res.Violations, func(v harness.Violation) bool {
-		return v.Check == harness.CheckNameReplay && v.Invariant == "TX-1"
+	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool {
+		return v.Check == history.CheckNameReplay && v.Invariant == "TX-1"
 	}) {
 		t.Errorf("the run that lost a committed entry found %v, want a violation of TX-1 in the replay check", res.Violations)
 	}
@@ -266,7 +268,7 @@ func TestRunKeepsTheSeedTheHistoryAndTheDataDirectoryOfARunWithAViolation(t *tes
 			t.Error(err)
 		}
 	}()
-	h, err := harness.ReadHistory(f)
+	h, err := history.ReadHistory(f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,8 +298,8 @@ func TestRunReportsAStopThatNoFaultCauses(t *testing.T) {
 	if !res.Stop.Stopped || !strings.Contains(res.Stop.Cause, errDiskFailed.Error()) {
 		t.Errorf("the run recorded the stop %+v, want a stop because %v", res.Stop, errDiskFailed)
 	}
-	if !slices.ContainsFunc(res.Violations, func(v harness.Violation) bool {
-		return v.Check == harness.CheckNameStop && v.Invariant == ""
+	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool {
+		return v.Check == history.CheckNameStop && v.Invariant == ""
 	}) {
 		t.Errorf("the run found %v, want a violation of the stop check", res.Violations)
 	}
@@ -375,12 +377,12 @@ func TestRunWaitsForTheEntriesThatNoWorkerWaitsFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops, err := harness.Ops(res.History)
+	ops, err := history.Ops(res.History)
 	if err != nil {
 		t.Fatal(err)
 	}
-	last := slices.MaxFunc(ops, func(a, b harness.Op) int { return cmp.Compare(a.LSN, b.LSN) })
-	if last.Outcome != harness.Unknown {
+	last := slices.MaxFunc(ops, func(a, b history.Op) int { return cmp.Compare(a.LSN, b.LSN) })
+	if last.Outcome != history.Unknown {
 		t.Fatalf("the operation %d with the last LSN %d has the outcome %s, and the test needs a load whose last entry no worker waits for", last.ID, last.LSN, last.Outcome)
 	}
 	for _, v := range res.Violations {
@@ -410,8 +412,8 @@ func TestRunReportsAStopWhenTheLastEntryIsNotCommitted(t *testing.T) {
 	if !res.Stop.Stopped || !strings.Contains(res.Stop.Cause, "the log layer did not commit the entry at LSN") || !strings.Contains(res.Stop.Cause, errDiskFailed.Error()) {
 		t.Errorf("the run recorded the stop %+v, want a stop because the log layer did not commit the last entry: %v", res.Stop, errDiskFailed)
 	}
-	if !slices.ContainsFunc(res.Violations, func(v harness.Violation) bool {
-		return v.Check == harness.CheckNameStop && v.Invariant == ""
+	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool {
+		return v.Check == history.CheckNameStop && v.Invariant == ""
 	}) {
 		t.Errorf("the run found %v, want a violation of the stop check", res.Violations)
 	}

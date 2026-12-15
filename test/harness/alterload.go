@@ -6,6 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -79,7 +83,7 @@ import (
 // which no change renames or drops, or a column that a change added, and
 // the reads of a transaction that writes name their columns. A transaction
 // whose snapshot is before a change then commits as a run in the commit
-// order does, with the names of the snapshot (alterexec.go).
+// order does, with the names of the snapshot (check/alterexec.go).
 //
 // A write of a worker to a column, or to a name of a table, that a change
 // renamed or dropped before it fails with OBJECT_NOT_FOUND. The workers
@@ -88,13 +92,8 @@ import (
 // The tables of the changes of the definitions. altNames are the names of
 // altA, which RENAME TO gives it in turn.
 const (
-	altTypes        = "alty"
-	altParent       = "altp"
-	altChild        = "altr"
-	altGen          = "altq"
-	altTenantA      = tenantTablePrefix + "_alta"
-	altTenantTypes  = "d_alty"
-	altTenantBitmap = tenantTablePrefix + "_altb"
+	altParent  = "altp"
+	altTenantA = check.TenantTablePrefix + "_alta"
 	// altOwnTenant is a dedicated tenant for alterPlan's tenanted straddles
 	// and paginated walks so concurrent PURGE TENANT ops on p.tenants never
 	// race with planned straddle assertions.
@@ -106,13 +105,13 @@ var altNames = [2]string{"alta", "altb"}
 // The statements that create the tables of the changes.
 const (
 	createAltA            = "CREATE TABLE alta (k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT alta_ck CHECK (n > -1000000000), CONSTRAINT alta_u UNIQUE (u))"
-	createAltB            = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
+	createAltB            = "CREATE TABLE " + check.AltTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
 	createAltP            = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
-	createAltR            = "CREATE TABLE " + altChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), INDEX (p), INDEX (q), LINK pl (p) TO " + altParent + " ENFORCED, LINK ql (q) TO " + altParent + " ENFORCED)"
-	createAltQ            = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t TIMESTAMP, u Nullable(STRING), PRIMARY KEY (k))"
+	createAltR            = "CREATE TABLE " + check.AltChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), INDEX (p), INDEX (q), LINK pl (p) TO " + altParent + " ENFORCED, LINK ql (q) TO " + altParent + " ENFORCED)"
+	createAltQ            = "CREATE TABLE " + check.AltGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t TIMESTAMP, u Nullable(STRING), PRIMARY KEY (k))"
 	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g h_tenant, k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u)) TENANT KEY (g)"
-	createAltTenantTypes  = "CREATE TABLE " + altTenantTypes + " (g h_tenant, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0)) TENANT KEY (g)"
-	createAltTenantBitmap = "CREATE TABLE " + altTenantBitmap + " (g h_tenant, k INT64, w STRING, u Nullable(STRING), b1 INT64, b2 STRING, b3 INT64, b4 STRING, PRIMARY KEY (k), INDEX (b1), INDEX (b2), INDEX (b3), INDEX (b4)) TENANT KEY (g)"
+	createAltTenantTypes  = "CREATE TABLE " + check.AltTenantTypes + " (g h_tenant, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0)) TENANT KEY (g)"
+	createAltTenantBitmap = "CREATE TABLE " + check.AltTenantBitmap + " (g h_tenant, k INT64, w STRING, u Nullable(STRING), b1 INT64, b2 STRING, b3 INT64, b4 STRING, PRIMARY KEY (k), INDEX (b1), INDEX (b2), INDEX (b3), INDEX (b4)) TENANT KEY (g)"
 )
 
 // altTime is the time that a write of the TIMESTAMP t of altGen gives as a
@@ -131,38 +130,9 @@ const (
 
 var altStraddled = [4]string{"dk0", "dk1", "dk2", "dk3"}
 
-// The kinds of the interactive transactions that run across a DROP COLUMN,
-// across a DROP INDEX, and across a change of a part of the definition of a
-// column, as Request.Straddle names them.
-const (
-	StraddleReadOnly         = "read_only"
-	StraddleDisjointWrite    = "disjoint_write"
-	StraddleWriteDropped     = "write_dropped"
-	StraddleReadDroppedWrite = "read_dropped_write"
-	// StraddleIndexDisjointWrite reads its row by its key (or scans only
-	// unaffected indexes), and writes another column of the row, across the
-	// drop of a disjoint index of the table.
-	StraddleIndexDisjointWrite = "index_disjoint_write"
-	// StraddleIndexScannedWrite scans a bitmap index and writes a column of
-	// the table across DROP INDEX of the scanned index, expecting TX_CONFLICT.
-	StraddleIndexScannedWrite = "index_scanned_write"
-	// StraddleUsedPartWrite uses a part of the definition of a column that
-	// the change changes, and writes: the DEFAULT of a column that an
-	// INSERT leaves out, the expression of a generated column of a row that
-	// it writes, or the type of a column that it reads or writes.
-	StraddleUsedPartWrite = "used_part_write"
-	// StraddleUnusedPartWrite uses no part that the change changes, and
-	// writes. An insert that used the DEFAULT alone of a column that the
-	// change drops is one too.
-	StraddleUnusedPartWrite = "unused_part_write"
-	// StraddleAddColumnWrite reads the events of a Stream, and emits an
-	// event without a column that ADD COLUMN added across it.
-	StraddleAddColumnWrite = "add_column_write"
-)
-
 // straddleKinds are the kinds of the transactions across a DROP COLUMN, in
 // the order of altStraddled.
-var straddleKinds = [4]string{StraddleReadOnly, StraddleDisjointWrite, StraddleWriteDropped, StraddleReadDroppedWrite}
+var straddleKinds = [4]string{check.StraddleReadOnly, check.StraddleDisjointWrite, check.StraddleWriteDropped, check.StraddleReadDroppedWrite}
 
 // altHot is the number of the hot keys of altA, at which the setup inserts
 // a row, and altOwnKeys the first key of the rows that only the worker of
@@ -188,8 +158,8 @@ const altOpOneIn = 4
 
 // alterCreateSteps returns the statements of the setup that create the
 // tables of the changes.
-func alterCreateSteps() []Step {
-	return []Step{
+func alterCreateSteps() []history.Step {
+	return []history.Step{
 		{SQL: createAltA}, {SQL: createAltB},
 		{SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ},
 		{SQL: createTenantType},
@@ -202,14 +172,14 @@ func alterCreateSteps() []Step {
 // alterTenantSetupSteps returns the statements of the setup that insert the
 // initial rows of the tenanted online-DDL tables (altTenantA, altTenantTypes,
 // and altTenantBitmap) for one tenant.
-func (p *planner) alterTenantSetupSteps(rng *rand.Rand) []Step {
+func (p *planner) alterTenantSetupSteps(rng *rand.Rand) []history.Step {
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for k := range altHot {
-		tuples = append(tuples, "("+paramMarks(len(params), 3)+")")
-		params = append(params, Int64Value(int64(k)), p.writer(), Int64Value(startAmount))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), 3)+")")
+		params = append(params, history.Int64Value(int64(k)), p.writer(), history.Int64Value(startAmount))
 	}
-	return []Step{
+	return []history.Step{
 		{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES " + strings.Join(tuples, ", "), Params: params},
 		p.altTenantTypesInsert(rng, []int64{0, 1}, altStructStart),
 		p.altTenantBitmapInsert([]int64{0, 1}, 1, "hot", 1, "tag"),
@@ -221,20 +191,20 @@ func (p *planner) alterTenantSetupSteps(rng *rand.Rand) []Step {
 // altTypes and altGen with the rows altUsedKey and altUnusedKey, three rows
 // of altParent, and the rows of altChild at its hot keys, which name them,
 // and at altUsedKey and altUnusedKey.
-func (p *planner) alterSetupSteps(rng *rand.Rand) []Step {
+func (p *planner) alterSetupSteps(rng *rand.Rand) []history.Step {
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for k := range altHot {
-		tuples = append(tuples, "("+paramMarks(len(params), 3)+")")
-		params = append(params, Int64Value(int64(k)), p.writer(), Int64Value(startAmount))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), 3)+")")
+		params = append(params, history.Int64Value(int64(k)), p.writer(), history.Int64Value(startAmount))
 	}
-	steps := []Step{{SQL: "INSERT INTO " + altNames[0] + " (k, w, n) VALUES " + strings.Join(tuples, ", "), Params: params}}
+	steps := []history.Step{{SQL: "INSERT INTO " + altNames[0] + " (k, w, n) VALUES " + strings.Join(tuples, ", "), Params: params}}
 	steps = append(steps, p.altTypesInsert(rng, []int64{0, 1, altUsedKey, altUnusedKey}, altStructStart))
 	steps = append(steps,
-		Step{SQL: "INSERT INTO " + altParent + " (k, w) VALUES (0, $p1), (1, $p2), (2, $p3)", Params: []Value{p.writer(), p.writer(), p.writer()}},
-		Step{SQL: "INSERT INTO " + altChild + " (k, p, q) VALUES (0, 0, 1), (1, 1, NULL), ($p1, 0, NULL), ($p2, 0, NULL)", Params: []Value{Int64Value(altUsedKey), Int64Value(altUnusedKey)}},
+		history.Step{SQL: "INSERT INTO " + altParent + " (k, w) VALUES (0, $p1), (1, $p2), (2, $p3)", Params: []history.Value{p.writer(), p.writer(), p.writer()}},
+		history.Step{SQL: "INSERT INTO " + check.AltChild + " (k, p, q) VALUES (0, 0, 1), (1, 1, NULL), ($p1, 0, NULL), ($p2, 0, NULL)", Params: []history.Value{history.Int64Value(altUsedKey), history.Int64Value(altUnusedKey)}},
 		p.altGenInsert(rng, []int64{0, 1, altUsedKey, altUnusedKey}, altStructStart),
-		Step{SQL: "INSERT INTO " + altEvLink + " (k, w) VALUES (0, $p1), (1, $p2), (2, $p3)", Params: []Value{p.writer(), p.writer(), p.writer()}},
+		history.Step{SQL: "INSERT INTO " + altEvLink + " (k, w) VALUES (0, $p1), (1, $p2), (2, $p3)", Params: []history.Value{p.writer(), p.writer(), p.writer()}},
 	)
 	return steps
 }
@@ -254,91 +224,91 @@ const (
 // bt, a TIMESTAMP, which has no DEFAULT then, or v, whose DEFAULT the insert
 // then does not use. The insert leaves out g: after DROP EXPRESSION, a row
 // that it inserts has NULL there.
-func (p *planner) altTypesInsert(rng *rand.Rand, keys []int64, shape int, with ...string) Step {
+func (p *planner) altTypesInsert(rng *rand.Rand, keys []int64, shape int, with ...string) history.Step {
 	cols := append([]string{"k", "w", "p", "s", "u"}, with...)
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for _, k := range keys {
-		tuples = append(tuples, "("+paramMarks(len(params), len(cols))+")")
-		a, b, c := Int64Value(int64(rng.IntN(100))), StringValue(fmt.Sprintf("s%d", k)), Int64Value(int64(rng.IntN(100)))
-		s := StructValue(a, b)
+		tuples = append(tuples, "("+check.ParamMarks(len(params), len(cols))+")")
+		a, b, c := history.Int64Value(int64(rng.IntN(100))), history.StringValue(fmt.Sprintf("s%d", k)), history.Int64Value(int64(rng.IntN(100)))
+		s := history.StructValue(a, b)
 		switch shape {
 		case altStructAdded:
-			s = StructValue(a, b, c)
+			s = history.StructValue(a, b, c)
 		case altStructDropped:
-			s = StructValue(b, c)
+			s = history.StructValue(b, c)
 		}
-		params = append(params, Int64Value(k), p.writer(), DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100))), s, StringValue(fmt.Sprintf("u%d", k)))
+		params = append(params, history.Int64Value(k), p.writer(), history.DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100))), s, history.StringValue(fmt.Sprintf("u%d", k)))
 		for _, col := range with {
 			switch col {
 			case "bt":
-				params = append(params, TimestampValue(clockStart.Unix()+k, 0))
+				params = append(params, history.TimestampValue(check.ClockStart.Unix()+k, 0))
 			case "v":
-				params = append(params, StringValue(fmt.Sprintf("v%d", k)))
+				params = append(params, history.StringValue(fmt.Sprintf("v%d", k)))
 			}
 		}
 	}
-	return Step{SQL: "INSERT INTO " + altTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + check.AltTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // altTenantTypesInsert returns an INSERT of rows at keys into altTenantTypes
 // (d_alty) with Struct shape shape. The insert leaves out g (filled from tenant
 // ID), gen (STORED generated), and v unless named in with.
-func (p *planner) altTenantTypesInsert(rng *rand.Rand, keys []int64, shape int, with ...string) Step {
+func (p *planner) altTenantTypesInsert(rng *rand.Rand, keys []int64, shape int, with ...string) history.Step {
 	cols := append([]string{"k", "w", "p", "s", "u"}, with...)
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for _, k := range keys {
-		tuples = append(tuples, "("+paramMarks(len(params), len(cols))+")")
-		a, b, c := Int64Value(int64(rng.IntN(100))), StringValue(fmt.Sprintf("ts%d", k)), Int64Value(int64(rng.IntN(100)))
-		s := StructValue(a, b)
+		tuples = append(tuples, "("+check.ParamMarks(len(params), len(cols))+")")
+		a, b, c := history.Int64Value(int64(rng.IntN(100))), history.StringValue(fmt.Sprintf("ts%d", k)), history.Int64Value(int64(rng.IntN(100)))
+		s := history.StructValue(a, b)
 		switch shape {
 		case altStructAdded:
-			s = StructValue(a, b, c)
+			s = history.StructValue(a, b, c)
 		case altStructDropped:
-			s = StructValue(b, c)
+			s = history.StructValue(b, c)
 		}
 		params = append(params,
-			Int64Value(k), p.writer(), DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100))),
-			s, StringValue(fmt.Sprintf("tu%d", k)),
+			history.Int64Value(k), p.writer(), history.DecimalValue(fmt.Sprintf("%d.%02d", rng.IntN(1000), rng.IntN(100))),
+			s, history.StringValue(fmt.Sprintf("tu%d", k)),
 		)
 		for _, col := range with {
 			if col == "v" {
-				params = append(params, StringValue(fmt.Sprintf("tv%d", k)))
+				params = append(params, history.StringValue(fmt.Sprintf("tv%d", k)))
 			}
 		}
 	}
-	return Step{SQL: "INSERT INTO " + altTenantTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + check.AltTenantTypes + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // altTenantBitmapInsert returns an INSERT of rows at keys into altTenantBitmap
 // (tn_altb) with bitmap-indexed values (b1, b2, b3, b4).
-func (p *planner) altTenantBitmapInsert(keys []int64, b1 int64, b2 string, b3 int64, b4 string) Step {
+func (p *planner) altTenantBitmapInsert(keys []int64, b1 int64, b2 string, b3 int64, b4 string) history.Step {
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for _, k := range keys {
-		tuples = append(tuples, "("+paramMarks(len(params), 7)+")")
-		params = append(params, Int64Value(k), p.writer(), StringValue(fmt.Sprintf("bu%d", k)), Int64Value(b1), StringValue(b2), Int64Value(b3), StringValue(b4))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), 7)+")")
+		params = append(params, history.Int64Value(k), p.writer(), history.StringValue(fmt.Sprintf("bu%d", k)), history.Int64Value(b1), history.StringValue(b2), history.Int64Value(b3), history.StringValue(b4))
 	}
-	return Step{SQL: "INSERT INTO " + altTenantBitmap + " (k, w, u, b1, b2, b3, b4) VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + check.AltTenantBitmap + " (k, w, u, b1, b2, b3, b4) VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // altGenInsert returns an INSERT of rows at the keys of altGen, with a
 // Struct of the shape shape, altStructStart or altStructAdded, and with
 // altTime as t.
-func (p *planner) altGenInsert(rng *rand.Rand, keys []int64, shape int) Step {
+func (p *planner) altGenInsert(rng *rand.Rand, keys []int64, shape int) history.Step {
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for _, k := range keys {
-		tuples = append(tuples, "("+paramMarks(len(params), 2)+", "+altTime+", "+mark(len(params)+2)+")")
-		a, b := Int64Value(int64(rng.IntN(100))), StringValue(fmt.Sprintf("q%d", k))
-		s := StructValue(a, b)
+		tuples = append(tuples, "("+check.ParamMarks(len(params), 2)+", "+altTime+", "+check.Mark(len(params)+2)+")")
+		a, b := history.Int64Value(int64(rng.IntN(100))), history.StringValue(fmt.Sprintf("q%d", k))
+		s := history.StructValue(a, b)
 		if shape == altStructAdded {
-			s = StructValue(a, b, NullValue())
+			s = history.StructValue(a, b, history.NullValue())
 		}
-		params = append(params, Int64Value(k), s, StringValue(fmt.Sprintf("u%d", k)))
+		params = append(params, history.Int64Value(k), s, history.StringValue(fmt.Sprintf("u%d", k)))
 	}
-	return Step{SQL: "INSERT INTO " + altGen + " (k, s, t, u) VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + check.AltGen + " (k, s, t, u) VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // altOp returns a request of a worker on the tables of the changes, which
@@ -357,39 +327,39 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 		return p.altEventsOp(rng)
 	}
 	name := altNames[rng.IntN(len(altNames))]
-	hot := func() Value { return Int64Value(int64(rng.IntN(altHot))) }
-	var steps []Step
+	hot := func() history.Value { return history.Int64Value(int64(rng.IntN(altHot))) }
+	var steps []history.Step
 	switch k := rng.IntN(100); {
 	case k < 12:
-		steps = []Step{{SQL: "INSERT INTO " + name + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), Int64Value(startAmount)}}}
+		steps = []history.Step{{SQL: "INSERT INTO " + name + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []history.Value{history.Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), history.Int64Value(startAmount)}}}
 	case k < 24:
-		steps = []Step{{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
+		steps = []history.Step{{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
 	case k < 30:
 		col := altAdded
 		if rng.IntN(2) == 0 {
 			col = altRenamed
 		}
-		steps = []Step{{SQL: "UPDATE " + name + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
+		steps = []history.Step{{SQL: "UPDATE " + name + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
 	case k < 36:
 		lo := int64(rng.IntN(altHot))
-		steps = []Step{
-			{SQL: "SELECT k, w, n FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(lo), Int64Value(lo + 2)}},
-			{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []Value{p.writer(), Int64Value(lo)}},
+		steps = []history.Step{
+			{SQL: "SELECT k, w, n FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(lo), history.Int64Value(lo + 2)}},
+			{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.writer(), history.Int64Value(lo)}},
 		}
 	case k < 39:
-		steps = []Step{{SQL: "DELETE FROM " + name + " WHERE k = $p1", Params: []Value{hot()}}}
+		steps = []history.Step{{SQL: "DELETE FROM " + name + " WHERE k = $p1", Params: []history.Value{hot()}}}
 	case k < 42:
-		steps = []Step{{SQL: "INSERT INTO " + name + " (k, w, n, " + altDefault + ") VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), Int64Value(startAmount), Int64Value(int64(rng.IntN(100)))}}}
+		steps = []history.Step{{SQL: "INSERT INTO " + name + " (k, w, n, " + altDefault + ") VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), history.Int64Value(startAmount), history.Int64Value(int64(rng.IntN(100)))}}}
 	case k < 74:
-		return txOp{method: MethodQuery, steps: []Step{selectAll(name)}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{selectAll(name)}}
 	case k < 78:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT k, n FROM " + name + " WHERE n = $p1", Params: []Value{Int64Value(startAmount)}}}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k, n FROM " + name + " WHERE n = $p1", Params: []history.Value{history.Int64Value(startAmount)}}}}
 	case k < 84:
-		return txOp{method: MethodExecuteTx, steps: []Step{{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(0), Int64Value(altHot)}}}}
+		return txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(0), history.Int64Value(altHot)}}}}
 	default:
-		return txOp{method: MethodQuery, steps: []Step{selectAll(altTypes)}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{selectAll(check.AltTypes)}}
 	}
-	return p.altMode(rng, txOp{method: MethodExecuteTx, steps: p.marked(steps)})
+	return p.altMode(rng, txOp{method: history.MethodExecuteTx, steps: p.marked(steps)})
 }
 
 // altPartsOpOneIn says how often a request of a worker on the tables of
@@ -402,30 +372,30 @@ const altPartsOpOneIn = 10
 // scatter-gather Query read on altTenantA while online DDL runs on it.
 func (p *planner) altTenantOp(rng *rand.Rand) txOp {
 	tn := p.tenants[rng.IntN(len(p.tenants))]
-	hot := func() Value { return Int64Value(int64(rng.IntN(altHot))) }
+	hot := func() history.Value { return history.Int64Value(int64(rng.IntN(altHot))) }
 	switch k := rng.IntN(100); {
 	case k < 14:
-		steps := []Step{{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), Int64Value(startAmount)}}}
-		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+		steps := []history.Step{{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []history.Value{history.Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), history.Int64Value(startAmount)}}}
+		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 28:
-		steps := []Step{{SQL: "UPDATE " + altTenantA + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
-		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+		steps := []history.Step{{SQL: "UPDATE " + altTenantA + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
+		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 36:
 		col := altAdded
 		if rng.IntN(2) == 0 {
 			col = altRenamed
 		}
-		steps := []Step{{SQL: "UPDATE " + altTenantA + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
-		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+		steps := []history.Step{{SQL: "UPDATE " + altTenantA + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
+		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 42:
-		steps := []Step{{SQL: "DELETE FROM " + altTenantA + " WHERE k = $p1", Params: []Value{hot()}}}
-		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+		steps := []history.Step{{SQL: "DELETE FROM " + altTenantA + " WHERE k = $p1", Params: []history.Value{hot()}}}
+		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 72:
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY k", Params: []Value{Int64Value(startAmount - 20)}}}}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY k", Params: []history.Value{history.Int64Value(startAmount - 20)}}}}
 	case k < 80:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT g, k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY g, k", Params: []Value{Int64Value(startAmount - 20)}}}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT g, k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY g, k", Params: []history.Value{history.Int64Value(startAmount - 20)}}}}
 	default:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT g, count(*) AS c, sum(n) AS s FROM " + altTenantA + " GROUP BY g ORDER BY g"}}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT SELECT g, count(*) AS c, sum(n) AS s FROM " + altTenantA + " GROUP BY g ORDER BY g"}}}
 	}
 }
 
@@ -437,23 +407,23 @@ func (p *planner) altTenantOp(rng *rand.Rand) txOp {
 // an update of the DECIMAL p of a hot row; or a read of the Struct of a hot
 // row, and an update of u of the row.
 func (p *planner) altTypesOp(rng *rand.Rand) txOp {
-	hot := Int64Value(int64(rng.IntN(altPartsHot)))
-	u := StringValue(fmt.Sprintf("u%d", rng.IntN(100)))
-	var steps []Step
+	hot := history.Int64Value(int64(rng.IntN(altPartsHot)))
+	u := history.StringValue(fmt.Sprintf("u%d", rng.IntN(100)))
+	var steps []history.Step
 	switch rng.IntN(4) {
 	case 0:
-		steps = []Step{p.altTypesInsert(rng, []int64{uniqueKeys + (p.markers+1)*rowsPerBatch}, rng.IntN(altStructShapes))}
+		steps = []history.Step{p.altTypesInsert(rng, []int64{uniqueKeys + (p.markers+1)*rowsPerBatch}, rng.IntN(altStructShapes))}
 	case 1:
-		steps = []Step{{SQL: "UPDATE " + altTypes + " SET u = $p1, w = $p2 WHERE k = $p3", Params: []Value{u, p.writer(), hot}}}
+		steps = []history.Step{{SQL: "UPDATE " + check.AltTypes + " SET u = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{u, p.writer(), hot}}}
 	case 2:
-		steps = []Step{{SQL: "UPDATE " + altTypes + " SET p = p + 1 WHERE k = $p1", Params: []Value{hot}}}
+		steps = []history.Step{{SQL: "UPDATE " + check.AltTypes + " SET p = p + 1 WHERE k = $p1", Params: []history.Value{hot}}}
 	default:
-		steps = []Step{
-			{SQL: "SELECT k, s FROM " + altTypes + " WHERE k = $p1", Params: []Value{hot}},
-			{SQL: "UPDATE " + altTypes + " SET u = $p1 WHERE k = $p2", Params: []Value{u, hot}},
+		steps = []history.Step{
+			{SQL: "SELECT k, s FROM " + check.AltTypes + " WHERE k = $p1", Params: []history.Value{hot}},
+			{SQL: "UPDATE " + check.AltTypes + " SET u = $p1 WHERE k = $p2", Params: []history.Value{u, hot}},
 		}
 	}
-	return p.altMode(rng, txOp{method: MethodExecuteTx, steps: p.marked(steps)})
+	return p.altMode(rng, txOp{method: history.MethodExecuteTx, steps: p.marked(steps)})
 }
 
 // altChildOp returns a request of a worker that writes altChild, which
@@ -461,12 +431,12 @@ func (p *planner) altTypesOp(rng *rand.Rand) txOp {
 // insert of a row at a key of the batch alone that leaves out q. Each names
 // a row of altParent that no request deletes.
 func (p *planner) altChildOp(rng *rand.Rand) txOp {
-	parent := Int64Value(int64(2 * rng.IntN(2)))
-	steps := []Step{{SQL: "UPDATE " + altChild + " SET p = $p1 WHERE k = $p2", Params: []Value{parent, Int64Value(int64(rng.IntN(altPartsHot)))}}}
+	parent := history.Int64Value(int64(2 * rng.IntN(2)))
+	steps := []history.Step{{SQL: "UPDATE " + check.AltChild + " SET p = $p1 WHERE k = $p2", Params: []history.Value{parent, history.Int64Value(int64(rng.IntN(altPartsHot)))}}}
 	if rng.IntN(2) == 0 {
-		steps = []Step{{SQL: "INSERT INTO " + altChild + " (k, p) VALUES ($p1, $p2)", Params: []Value{Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), parent}}}
+		steps = []history.Step{{SQL: "INSERT INTO " + check.AltChild + " (k, p) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), parent}}}
 	}
-	return p.altMode(rng, txOp{method: MethodExecuteTx, steps: p.marked(steps)})
+	return p.altMode(rng, txOp{method: history.MethodExecuteTx, steps: p.marked(steps)})
 }
 
 // altGenOp returns a request of a worker that writes altGen, which reads
@@ -475,17 +445,17 @@ func (p *planner) altChildOp(rng *rand.Rand) txOp {
 // a row at a key of the batch alone with a Struct of one of the shapes of
 // s, and with altTime.
 func (p *planner) altGenOp(rng *rand.Rand) txOp {
-	hot := Int64Value(int64(rng.IntN(altPartsHot)))
-	var steps []Step
+	hot := history.Int64Value(int64(rng.IntN(altPartsHot)))
+	var steps []history.Step
 	switch rng.IntN(3) {
 	case 0:
-		steps = []Step{{SQL: "UPDATE " + altGen + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue(fmt.Sprintf("u%d", rng.IntN(100))), hot}}}
+		steps = []history.Step{{SQL: "UPDATE " + check.AltGen + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue(fmt.Sprintf("u%d", rng.IntN(100))), hot}}}
 	case 1:
-		steps = []Step{{SQL: "UPDATE " + altGen + " SET t = " + altTime + " WHERE k = $p1", Params: []Value{hot}}}
+		steps = []history.Step{{SQL: "UPDATE " + check.AltGen + " SET t = " + altTime + " WHERE k = $p1", Params: []history.Value{hot}}}
 	default:
-		steps = []Step{p.altGenInsert(rng, []int64{uniqueKeys + (p.markers+1)*rowsPerBatch}, rng.IntN(2))}
+		steps = []history.Step{p.altGenInsert(rng, []int64{uniqueKeys + (p.markers+1)*rowsPerBatch}, rng.IntN(2))}
 	}
-	return p.altMode(rng, txOp{method: MethodExecuteTx, steps: p.marked(steps)})
+	return p.altMode(rng, txOp{method: history.MethodExecuteTx, steps: p.marked(steps)})
 }
 
 // altMode returns op, a batch with a marker, as a batch, or, in about one in
@@ -493,7 +463,7 @@ func (p *planner) altGenOp(rng *rand.Rand) txOp {
 // about one in rollbackOneIn.
 func (p *planner) altMode(rng *rand.Rand, op txOp) txOp {
 	if rng.IntN(4) == 0 {
-		op.method, op.rollback = MethodTransaction, rng.IntN(rollbackOneIn) == 0
+		op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
 	}
 	return op
 }
@@ -503,9 +473,9 @@ func (p *planner) altMode(rng *rand.Rand, op txOp) txOp {
 func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	var ops []txOp
 	ddl := func(steps ...string) {
-		var ss []Step
+		var ss []history.Step
 		for _, s := range steps {
-			ss = append(ss, Step{SQL: s})
+			ss = append(ss, history.Step{SQL: s})
 		}
 		op := p.ddlOp(ss)
 		op.planned = true
@@ -522,10 +492,10 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	if rng.IntN(2) == 0 {
 		addDefault = " DEFAULT 3"
 	}
-	own := Int64Value(altOwnKeys + int64(len(altStraddled)) + 1)
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "INSERT INTO " + a + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []Value{own, p.writer(), Int64Value(startAmount)}}})})
+	own := history.Int64Value(altOwnKeys + int64(len(altStraddled)) + 1)
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: "INSERT INTO " + a + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []history.Value{own, p.writer(), history.Int64Value(startAmount)}}})})
 	ddl("ALTER TABLE " + a + " ADD COLUMN " + altAdded + " Nullable(INT64)" + addDefault)
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + a + " SET " + altAdded + " = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(9), p.writer(), own}}})})
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: "UPDATE " + a + " SET " + altAdded + " = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(9), p.writer(), own}}})})
 	ddl("ALTER TABLE " + a + " ADD COLUMN " + altDefault + " INT64 DEFAULT 7")
 	ddl("ALTER TABLE " + a + " RENAME COLUMN " + altAdded + " TO " + altRenamed)
 	order := rng.Perm(len(straddleKinds))
@@ -534,52 +504,52 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	}
 	// altTypes: the changes of the types, between the writes of the worker,
 	// and the Transactions across the changes of the parts of its columns.
-	ddl("ALTER TABLE "+altTypes+" ADD COLUMN bt TIMESTAMP DEFAULT NOW()", "ALTER TABLE "+altTypes+" ALTER COLUMN bt DROP DEFAULT")
-	ddl("ALTER TABLE " + altTypes + " ADD COLUMN bn Nullable(INT64) DEFAULT 5")
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{2}, altStructStart, "bt")})})
-	ddl("ALTER TABLE " + altTypes + " DROP COLUMN bt")
+	ddl("ALTER TABLE "+check.AltTypes+" ADD COLUMN bt TIMESTAMP DEFAULT NOW()", "ALTER TABLE "+check.AltTypes+" ALTER COLUMN bt DROP DEFAULT")
+	ddl("ALTER TABLE " + check.AltTypes + " ADD COLUMN bn Nullable(INT64) DEFAULT 5")
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.altTypesInsert(rng, []int64{2}, altStructStart, "bt")})})
+	ddl("ALTER TABLE " + check.AltTypes + " DROP COLUMN bt")
 	insertKey := int64(altTypesInserts)
-	insert := func(shape int, with ...string) Step {
+	insert := func(shape int, with ...string) history.Step {
 		st := p.altTypesInsert(rng, []int64{insertKey}, shape, with...)
 		insertKey++
 		return st
 	}
-	used, unused := Int64Value(altUsedKey), Int64Value(altUnusedKey)
-	setU := Step{SQL: "UPDATE " + altTypes + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue("su"), unused}}
-	readS := Step{SQL: "SELECT k, s FROM " + altTypes + " WHERE k = $p1", Params: []Value{used}}
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)", "ALTER TABLE " + altTypes + " ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
-		[]Step{{SQL: "UPDATE " + altTypes + " SET p = p + 1 WHERE k = $p1", Params: []Value{used}}}, []Step{setU}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"}, []Step{readS}, []Step{setU}))
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+	used, unused := history.Int64Value(altUsedKey), history.Int64Value(altUnusedKey)
+	setU := history.Step{SQL: "UPDATE " + check.AltTypes + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("su"), unused}}
+	readS := history.Step{SQL: "SELECT k, s FROM " + check.AltTypes + " WHERE k = $p1", Params: []history.Value{used}}
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)", "ALTER TABLE " + check.AltTypes + " ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
+		[]history.Step{{SQL: "UPDATE " + check.AltTypes + " SET p = p + 1 WHERE k = $p1", Params: []history.Value{used}}}, []history.Step{setU}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"}, []history.Step{readS}, []history.Step{setU}))
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{
 		p.altTypesInsert(rng, []int64{3}, altStructAdded),
-		{SQL: "UPDATE " + altTypes + " SET w = NULL, p = p + 1 WHERE k = $p1", Params: []Value{Int64Value(0)}},
+		{SQL: "UPDATE " + check.AltTypes + " SET w = NULL, p = p + 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}},
 	})})
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN s RENAME FIELD b TO bb"}, []Step{readS}, []Step{setU}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN s DROP FIELD a"}, []Step{readS}, []Step{setU}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN g DROP EXPRESSION"},
-		[]Step{{SQL: "UPDATE " + altTypes + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue("g"), used}}},
-		[]Step{{SQL: "SELECT k, g FROM " + altTypes + " WHERE k = $p1", Params: []Value{unused}}}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN v SET DEFAULT 'y'"}, []Step{insert(altStructDropped)}, []Step{insert(altStructDropped, "v")}))
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{4}, altStructDropped)})})
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " ALTER COLUMN v DROP DEFAULT", "ALTER TABLE " + altTypes + " DROP CONSTRAINT alty_ck"}, []Step{insert(altStructDropped)}, []Step{setU}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altTypes + " DROP COLUMN bn"}, nil, []Step{insert(altStructDropped)}))
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altTypesInsert(rng, []int64{5}, altStructDropped)})})
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN s RENAME FIELD b TO bb"}, []history.Step{readS}, []history.Step{setU}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN s DROP FIELD a"}, []history.Step{readS}, []history.Step{setU}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN g DROP EXPRESSION"},
+		[]history.Step{{SQL: "UPDATE " + check.AltTypes + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("g"), used}}},
+		[]history.Step{{SQL: "SELECT k, g FROM " + check.AltTypes + " WHERE k = $p1", Params: []history.Value{unused}}}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN v SET DEFAULT 'y'"}, []history.Step{insert(altStructDropped)}, []history.Step{insert(altStructDropped, "v")}))
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.altTypesInsert(rng, []int64{4}, altStructDropped)})})
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " ALTER COLUMN v DROP DEFAULT", "ALTER TABLE " + check.AltTypes + " DROP CONSTRAINT alty_ck"}, []history.Step{insert(altStructDropped)}, []history.Step{setU}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltTypes + " DROP COLUMN bn"}, nil, []history.Step{insert(altStructDropped)}))
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.altTypesInsert(rng, []int64{5}, altStructDropped)})})
 	// altChild: the links that a change takes away.
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altChild + " DROP LINK pl"},
-		[]Step{{SQL: "UPDATE " + altChild + " SET p = 2 WHERE k = $p1", Params: []Value{used}}},
-		[]Step{{SQL: "UPDATE " + altChild + " SET q = 2 WHERE k = $p1", Params: []Value{unused}}}))
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "INSERT INTO " + altChild + " (k, p, q) VALUES (2, 99, 2)"}})})
-	ddl("ALTER TABLE "+altChild+" DROP LINK ql", "ALTER TABLE "+altChild+" DROP COLUMN q")
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "DELETE FROM " + altParent + " WHERE k = 1"}})})
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltChild + " DROP LINK pl"},
+		[]history.Step{{SQL: "UPDATE " + check.AltChild + " SET p = 2 WHERE k = $p1", Params: []history.Value{used}}},
+		[]history.Step{{SQL: "UPDATE " + check.AltChild + " SET q = 2 WHERE k = $p1", Params: []history.Value{unused}}}))
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: "INSERT INTO " + check.AltChild + " (k, p, q) VALUES (2, 99, 2)"}})})
+	ddl("ALTER TABLE "+check.AltChild+" DROP LINK ql", "ALTER TABLE "+check.AltChild+" DROP COLUMN q")
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{{SQL: "DELETE FROM " + altParent + " WHERE k = 1"}})})
 	// altGen: the type of the Struct that the generated column reads, and the
 	// type of the TIMESTAMP.
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
-		[]Step{{SQL: "UPDATE " + altGen + " SET u = 'j' WHERE k = $p1", Params: []Value{used}}},
-		[]Step{{SQL: "SELECT k, u FROM " + altGen + " WHERE k = $p1", Params: []Value{unused}}}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN t SET DATA TYPE Nullable(TIMESTAMP)"},
-		[]Step{{SQL: "UPDATE " + altGen + " SET t = " + altTime + " WHERE k = $p1", Params: []Value{used}}},
-		[]Step{{SQL: "UPDATE " + altGen + " SET u = 'z' WHERE k = $p1", Params: []Value{unused}}}))
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altGenInsert(rng, []int64{2}, altStructAdded)})})
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltGen + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
+		[]history.Step{{SQL: "UPDATE " + check.AltGen + " SET u = 'j' WHERE k = $p1", Params: []history.Value{used}}},
+		[]history.Step{{SQL: "SELECT k, u FROM " + check.AltGen + " WHERE k = $p1", Params: []history.Value{unused}}}))
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + check.AltGen + " ALTER COLUMN t SET DATA TYPE Nullable(TIMESTAMP)"},
+		[]history.Step{{SQL: "UPDATE " + check.AltGen + " SET t = " + altTime + " WHERE k = $p1", Params: []history.Value{used}}},
+		[]history.Step{{SQL: "UPDATE " + check.AltGen + " SET u = 'z' WHERE k = $p1", Params: []history.Value{unused}}}))
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.altGenInsert(rng, []int64{2}, altStructAdded)})})
 	// altA: the renames, and the drops of the index, the constraint, and
 	// the columns. The batch of two changes fails at its second.
 	b := altNames[1]
@@ -600,12 +570,12 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	// Data Shard.
 	tn := altOwnTenant
 	var tnTuples []string
-	var tnParams []Value
+	var tnParams []history.Value
 	for k := range altHot {
-		tnTuples = append(tnTuples, "("+paramMarks(len(tnParams), 3)+")")
-		tnParams = append(tnParams, Int64Value(int64(k)), p.writer(), Int64Value(startAmount))
+		tnTuples = append(tnTuples, "("+check.ParamMarks(len(tnParams), 3)+")")
+		tnParams = append(tnParams, history.Int64Value(int64(k)), p.writer(), history.Int64Value(startAmount))
 	}
-	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+	dml(txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
 		{SQL: "INSERT INTO " + altTenantA + " (k, w, n) VALUES " + strings.Join(tnTuples, ", "), Params: tnParams},
 	})})
 	ddl("ALTER TABLE " + altTenantA + " ADD COLUMN " + altAdded + " Nullable(INT64) DEFAULT 3")
@@ -622,7 +592,7 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	// straddles (disjoint-index commit via BuildAgain, scanned-index read-only
 	// commit, scanned-index write TX_CONFLICT), and async CatalogSyncer
 	// tenantPartStraddle.
-	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+	dml(txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
 		p.altTenantBitmapInsert([]int64{0, 1, 2, 3, 4, 5}, 1, "hot", 1, "tag"),
 		p.altTenantBitmapInsert([]int64{6, 7}, 2, "cold", 2, "other"),
 		p.altTenantBitmapInsert([]int64{altUsedKey, altUnusedKey}, 0, "part", 0, "part"),
@@ -631,64 +601,64 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ops = append(ops, p.bitmapIndexPageStraddle(tn))
 	ops = append(ops, p.bitmapIndexDisjointTxStraddle(tn))
 	ops = append(ops, p.bitmapIndexScannedTxStraddle(tn))
-	ddl("ALTER TABLE " + altTenantBitmap + " DROP INDEX (b3)")
-	ddl("ALTER TABLE " + altTenantTypes + " ADD COLUMN bn Nullable(INT64) DEFAULT 5")
+	ddl("ALTER TABLE " + check.AltTenantBitmap + " DROP INDEX (b3)")
+	ddl("ALTER TABLE " + check.AltTenantTypes + " ADD COLUMN bn Nullable(INT64) DEFAULT 5")
 	tnInsertKey := int64(altTypesInserts)
-	tnInsert := func(shape int, with ...string) Step {
+	tnInsert := func(shape int, with ...string) history.Step {
 		st := p.altTenantTypesInsert(rng, []int64{tnInsertKey}, shape, with...)
 		tnInsertKey++
 		return st
 	}
-	tnSetU := Step{SQL: "UPDATE " + altTenantTypes + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue("tsu"), unused}}
-	tnReadS := Step{SQL: "SELECT k, s FROM " + altTenantTypes + " WHERE k = $p1", Params: []Value{used}}
+	tnSetU := history.Step{SQL: "UPDATE " + check.AltTenantTypes + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("tsu"), unused}}
+	tnReadS := history.Step{SQL: "SELECT k, s FROM " + check.AltTenantTypes + " WHERE k = $p1", Params: []history.Value{used}}
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)", "ALTER TABLE " + altTenantTypes + " ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
-		[]Step{{SQL: "UPDATE " + altTenantTypes + " SET p = p + 1 WHERE k = $p1", Params: []Value{used}}},
-		[]Step{tnSetU},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN p SET DATA TYPE DECIMAL(12, 2)", "ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
+		[]history.Step{{SQL: "UPDATE " + check.AltTenantTypes + " SET p = p + 1 WHERE k = $p1", Params: []history.Value{used}}},
+		[]history.Step{tnSetU},
 	))
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
-		[]Step{tnReadS},
-		[]Step{tnSetU},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
+		[]history.Step{tnReadS},
+		[]history.Step{tnSetU},
 	))
-	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+	dml(txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
 		p.altTenantTypesInsert(rng, []int64{8}, altStructAdded),
-		{SQL: "UPDATE " + altTenantTypes + " SET w = NULL, p = p + 1 WHERE k = $p1", Params: []Value{Int64Value(0)}},
+		{SQL: "UPDATE " + check.AltTenantTypes + " SET w = NULL, p = p + 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}},
 	})})
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN s RENAME FIELD b TO bb"},
-		[]Step{tnReadS},
-		[]Step{tnSetU},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN s RENAME FIELD b TO bb"},
+		[]history.Step{tnReadS},
+		[]history.Step{tnSetU},
 	))
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN s DROP FIELD a"},
-		[]Step{tnReadS},
-		[]Step{tnSetU},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN s DROP FIELD a"},
+		[]history.Step{tnReadS},
+		[]history.Step{tnSetU},
 	))
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN gen DROP EXPRESSION"},
-		[]Step{{SQL: "UPDATE " + altTenantTypes + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue("tg"), used}}},
-		[]Step{{SQL: "SELECT k, gen FROM " + altTenantTypes + " WHERE k = $p1", Params: []Value{unused}}},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN gen DROP EXPRESSION"},
+		[]history.Step{{SQL: "UPDATE " + check.AltTenantTypes + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("tg"), used}}},
+		[]history.Step{{SQL: "SELECT k, gen FROM " + check.AltTenantTypes + " WHERE k = $p1", Params: []history.Value{unused}}},
 	))
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN v SET DEFAULT 'y'"},
-		[]Step{tnInsert(altStructDropped)},
-		[]Step{tnInsert(altStructDropped, "v")},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN v SET DEFAULT 'y'"},
+		[]history.Step{tnInsert(altStructDropped)},
+		[]history.Step{tnInsert(altStructDropped, "v")},
 	))
-	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+	dml(txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
 		p.altTenantTypesInsert(rng, []int64{9}, altStructDropped),
 	})})
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " ALTER COLUMN v DROP DEFAULT", "ALTER TABLE " + altTenantTypes + " DROP CONSTRAINT d_alty_ck"},
-		[]Step{tnInsert(altStructDropped)},
-		[]Step{tnSetU},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " ALTER COLUMN v DROP DEFAULT", "ALTER TABLE " + check.AltTenantTypes + " DROP CONSTRAINT d_alty_ck"},
+		[]history.Step{tnInsert(altStructDropped)},
+		[]history.Step{tnSetU},
 	))
 	ops = append(ops, p.tenantPartStraddle(tn,
-		[]string{"ALTER TABLE " + altTenantTypes + " DROP COLUMN bn"},
+		[]string{"ALTER TABLE " + check.AltTenantTypes + " DROP COLUMN bn"},
 		nil,
-		[]Step{tnInsert(altStructDropped)},
+		[]history.Step{tnInsert(altStructDropped)},
 	))
-	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
+	dml(txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
 		p.altTenantTypesInsert(rng, []int64{10}, altStructDropped),
 	})})
 	// Nominal types: CREATE TYPE, zero-rewrite multi-table LINK SET DATA TYPE
@@ -699,7 +669,7 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 		"CREATE TABLE alt_nom_p (id INT64, label STRING, PRIMARY KEY (id))",
 		"CREATE TABLE alt_nom_c (id INT64, pid Nullable(INT64), note STRING, PRIMARY KEY (id), INDEX (pid), LINK p (pid) TO alt_nom_p ENFORCED)",
 	)
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{
 		{SQL: "INSERT INTO alt_nom_p (id, label) VALUES (1, 'one'), (2, 'two')"},
 		{SQL: "INSERT INTO alt_nom_c (id, pid, note) VALUES (1, 1, 'a'), (2, NULL, 'b')"},
 	})})
@@ -707,12 +677,12 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 		"ALTER TABLE alt_nom_p ALTER COLUMN id SET DATA TYPE alt_nom",
 		"ALTER TABLE alt_nom_c ALTER COLUMN pid SET DATA TYPE Nullable(alt_nom)",
 	)
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{
 		{SQL: "SELECT c.id, c.p.(id, label) FROM alt_nom_c AS c ORDER BY c.id"},
 		{SQL: "INSERT INTO alt_nom_p (id, label) VALUES (3, 'three')"},
 		{SQL: "INSERT INTO alt_nom_c (id, pid, note) VALUES (3, 3, 'c')"},
 	})})
-	dropInUse := p.ddlOp([]Step{{SQL: "DROP TYPE alt_nom"}})
+	dropInUse := p.ddlOp([]history.Step{{SQL: "DROP TYPE alt_nom"}})
 	dropInUse.planned, dropInUse.failsWith = true, reasons.DependentsExist.Reason()
 	ops = append(ops, dropInUse)
 	ddl(
@@ -729,15 +699,15 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 		"CREATE TABLE alt_cp_c (id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (a), INDEX (b))",
 		"ALTER TABLE alt_cp_c ADD LINK cl (a, b) TO alt_cp_p ENFORCED",
 	)
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
-		{SQL: "INSERT INTO alt_cp_p (a, b, w) VALUES (10, 20, $p1)", Params: []Value{p.writer()}},
-		{SQL: "INSERT INTO alt_cp_c (id, a, b, w) VALUES (1, 10, NULL, $p1), (2, 10, 20, $p2)", Params: []Value{p.writer(), p.writer()}},
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{
+		{SQL: "INSERT INTO alt_cp_p (a, b, w) VALUES (10, 20, $p1)", Params: []history.Value{p.writer()}},
+		{SQL: "INSERT INTO alt_cp_c (id, a, b, w) VALUES (1, 10, NULL, $p1), (2, 10, 20, $p2)", Params: []history.Value{p.writer(), p.writer()}},
 	})})
-	badAddLink := p.ddlOp([]Step{{SQL: "ALTER TABLE alt_cp_c ADD LINK cl2 (a, b) TO alt_cp_p ENFORCED"}})
+	badAddLink := p.ddlOp([]history.Step{{SQL: "ALTER TABLE alt_cp_c ADD LINK cl2 (a, b) TO alt_cp_p ENFORCED"}})
 	badAddLink.planned, badAddLink.probe, badAddLink.failsWith = true, true, reasons.InvalidRequest.Reason()
 	ops = append(ops, badAddLink)
 	ddl("ALTER TABLE alt_cp_c DROP LINK cl")
-	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{
+	dml(txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{
 		{SQL: "DELETE FROM alt_cp_p WHERE a = 10 AND b = 20"},
 	})})
 	ddl("DROP TABLE alt_cp_c", "DROP TABLE alt_cp_p")
@@ -748,50 +718,50 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	// reads sh_cfg (k = shCfgStraddleKey), Shard 0 updates sh_cfg mid-transaction,
 	// tenanted write hits TX_CONFLICT, followed by retry and TX-4 Query check.
 	updShared := txOp{
-		method:           MethodExecuteTx,
+		method:           history.MethodExecuteTx,
 		planned:          true,
 		minLatestCatalog: true,
-		steps: p.marked([]Step{{
-			SQL:    "UPDATE " + shCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3",
-			Params: []Value{StringValue("straddle"), p.writer(), Int64Value(shCfgStraddleKey)},
+		steps: p.marked([]history.Step{{
+			SQL:    "UPDATE " + check.ShCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3",
+			Params: []history.Value{history.StringValue("straddle"), p.writer(), history.Int64Value(shCfgStraddleKey)},
 		}}),
 	}
 	conflictOutKey := p.newKey(0)
-	conflictRest := p.markedIn(tn, []Step{{
-		SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)",
-		Params: []Value{conflictOutKey, Int64Value(shCfgStraddleKey), Int64Value(100), p.writer()},
+	conflictRest := p.markedIn(tn, []history.Step{{
+		SQL:    "INSERT INTO " + check.TnShOutTable + " (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)",
+		Params: []history.Value{conflictOutKey, history.Int64Value(shCfgStraddleKey), history.Int64Value(100), p.writer()},
 	}})
 	ops = append(ops, txOp{
-		method:           MethodTransaction,
+		method:           history.MethodTransaction,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
 		failsWith:        reasons.TxConflict.Reason(),
-		steps:            []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = $p1", Params: []Value{Int64Value(shCfgStraddleKey)}}},
+		steps:            []history.Step{{SQL: "SELECT k, v, tag FROM " + check.ShCfgTable + " WHERE k = $p1", Params: []history.Value{history.Int64Value(shCfgStraddleKey)}}},
 		between:          &updShared,
-		decide: func(res []StepResult) ([]Step, bool) {
-			seenV := Int64Value(100)
+		decide: func(res []history.StepResult) ([]history.Step, bool) {
+			seenV := history.Int64Value(100)
 			if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
-				seenV = Int64Value(*res[0].Rows[0][1].Int64)
+				seenV = history.Int64Value(*res[0].Rows[0][1].Int64)
 			}
-			steps := append([]Step(nil), conflictRest...)
-			steps[0].Params = []Value{conflictOutKey, Int64Value(shCfgStraddleKey), seenV, steps[0].Params[3]}
+			steps := append([]history.Step(nil), conflictRest...)
+			steps[0].Params = []history.Value{conflictOutKey, history.Int64Value(shCfgStraddleKey), seenV, steps[0].Params[3]}
 			return steps, false
 		},
 	})
-	dml(txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
-		{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = $p1", Params: []Value{Int64Value(shCfgStraddleKey)}},
+	dml(txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{
+		{SQL: "SELECT k, v, tag FROM " + check.ShCfgTable + " WHERE k = $p1", Params: []history.Value{history.Int64Value(shCfgStraddleKey)}},
 		{
-			SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + shCfgTable + " WHERE k = $p3",
-			Params: []Value{p.newKey(0), p.writer(), Int64Value(shCfgStraddleKey)},
+			SQL:    "INSERT INTO " + check.TnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + check.ShCfgTable + " WHERE k = $p3",
+			Params: []history.Value{p.newKey(0), p.writer(), history.Int64Value(shCfgStraddleKey)},
 		},
 	})})
 	ops = append(ops, txOp{
-		method:           MethodQuery,
+		method:           history.MethodQuery,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
-		steps:            []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = $p1", Params: []Value{Int64Value(shCfgStraddleKey)}}},
+		steps:            []history.Step{{SQL: "SELECT k, v, tag FROM " + check.ShCfgTable + " WHERE k = $p1", Params: []history.Value{history.Int64Value(shCfgStraddleKey)}}},
 	})
 	return ops
 }
@@ -801,14 +771,14 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 // page_token.
 func (p *planner) pageStraddle(tn, sql string, pageSize uint32, alterSQL string) txOp {
 	p.pageChains++
-	ch := p.ddlOp([]Step{{SQL: alterSQL}})
+	ch := p.ddlOp([]history.Step{{SQL: alterSQL}})
 	ch.planned = true
 	return txOp{
-		method:           MethodQuery,
+		method:           history.MethodQuery,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
-		steps:            []Step{{SQL: sql, PageSize: pageSize}},
+		steps:            []history.Step{{SQL: sql, PageSize: pageSize}},
 		pageWalk: &pageWalk{
 			chainID:  p.pageChains,
 			backward: true,
@@ -822,17 +792,17 @@ func (p *planner) pageStraddle(tn, sql string, pageSize uint32, alterSQL string)
 // altTenantA for tenant tn across ALTER TABLE altTenantA DROP COLUMN tdk0.
 func (p *planner) tenantStraddle(tn string) []txOp {
 	const col = "tdk0"
-	key := Int64Value(altOwnKeys)
-	add := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantA + " ADD COLUMN " + col + " Nullable(INT64)"}})
+	key := history.Int64Value(altOwnKeys)
+	add := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + altTenantA + " ADD COLUMN " + col + " Nullable(INT64)"}})
 	add.planned = true
-	row := txOp{method: MethodExecuteTx, tenant: tn, planned: true, minLatestCatalog: true, steps: p.markedIn(tn, []Step{
-		{SQL: "INSERT INTO " + altTenantA + " (k, w, n, " + col + ") VALUES ($p1, $p2, $p3, $p4)", Params: []Value{key, p.writer(), Int64Value(startAmount), Int64Value(1)}},
+	row := txOp{method: history.MethodExecuteTx, tenant: tn, planned: true, minLatestCatalog: true, steps: p.markedIn(tn, []history.Step{
+		{SQL: "INSERT INTO " + altTenantA + " (k, w, n, " + col + ") VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{key, p.writer(), history.Int64Value(startAmount), history.Int64Value(1)}},
 	})}
-	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantA + " DROP COLUMN " + col}})
+	drop := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + altTenantA + " DROP COLUMN " + col}})
 	drop.planned = true
-	first := []Step{{SQL: "SELECT k, w FROM " + altTenantA + " WHERE k = $p1", Params: []Value{key}}}
-	rest := p.markedIn(tn, []Step{{SQL: "UPDATE " + altTenantA + " SET w = $p1 WHERE k = $p2", Params: []Value{p.writer(), key}}})
-	tx := txOp{method: MethodTransaction, tenant: tn, planned: true, minLatestCatalog: true, straddle: StraddleDisjointWrite, steps: first, between: &drop, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	first := []history.Step{{SQL: "SELECT k, w FROM " + altTenantA + " WHERE k = $p1", Params: []history.Value{key}}}
+	rest := p.markedIn(tn, []history.Step{{SQL: "UPDATE " + altTenantA + " SET w = $p1 WHERE k = $p2", Params: []history.Value{p.writer(), key}}})
+	tx := txOp{method: history.MethodTransaction, tenant: tn, planned: true, minLatestCatalog: true, straddle: check.StraddleDisjointWrite, steps: first, between: &drop, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 	return []txOp{add, row, tx}
 }
 
@@ -841,7 +811,7 @@ func (p *planner) tenantStraddle(tn string) []txOp {
 // within a short VFS recording budget.
 func (p *planner) crashAlterPlan() []txOp {
 	ddl := func(sql string) txOp {
-		op := p.ddlOp([]Step{{SQL: sql}})
+		op := p.ddlOp([]history.Step{{SQL: sql}})
 		op.planned = true
 		return op
 	}
@@ -859,32 +829,32 @@ func (p *planner) crashAlterPlan() []txOp {
 // statements.
 func (p *planner) straddle(a string, k int) []txOp {
 	col, kind := altStraddled[k], straddleKinds[k]
-	key := Int64Value(altOwnKeys + int64(k))
-	add := p.ddlOp([]Step{{SQL: "ALTER TABLE " + a + " ADD COLUMN " + col + " Nullable(INT64)"}})
+	key := history.Int64Value(altOwnKeys + int64(k))
+	add := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + a + " ADD COLUMN " + col + " Nullable(INT64)"}})
 	add.planned = true
-	row := txOp{method: MethodExecuteTx, planned: true, minLatestCatalog: true, steps: p.marked([]Step{{SQL: "INSERT INTO " + a + " (k, w, n, " + col + ") VALUES ($p1, $p2, $p3, $p4)", Params: []Value{key, p.writer(), Int64Value(startAmount), Int64Value(1)}}})}
-	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + a + " DROP COLUMN " + col}})
+	row := txOp{method: history.MethodExecuteTx, planned: true, minLatestCatalog: true, steps: p.marked([]history.Step{{SQL: "INSERT INTO " + a + " (k, w, n, " + col + ") VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{key, p.writer(), history.Int64Value(startAmount), history.Int64Value(1)}}})}
+	drop := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + a + " DROP COLUMN " + col}})
 	drop.planned = true
 	// where names the row of the key, which is the parameter at the index
 	// i of the Params of its statement.
-	where := func(i int) string { return " WHERE k = " + mark(i) }
-	readOwn := Step{SQL: "SELECT k, w FROM " + a + where(0), Params: []Value{key}}
-	var first, rest []Step
+	where := func(i int) string { return " WHERE k = " + check.Mark(i) }
+	readOwn := history.Step{SQL: "SELECT k, w FROM " + a + where(0), Params: []history.Value{key}}
+	var first, rest []history.Step
 	switch kind {
-	case StraddleReadOnly:
-		first = []Step{{SQL: "SELECT k, " + col + " FROM " + a + where(0), Params: []Value{key}}}
-		rest = []Step{readOwn}
-	case StraddleDisjointWrite:
-		first = []Step{readOwn}
-		rest = p.marked([]Step{{SQL: "UPDATE " + a + " SET w = $p1" + where(1), Params: []Value{p.writer(), key}}})
-	case StraddleWriteDropped:
-		first = []Step{readOwn}
-		rest = p.marked([]Step{{SQL: "UPDATE " + a + " SET " + col + " = $p1" + where(1), Params: []Value{Int64Value(2), key}}})
-	case StraddleReadDroppedWrite:
-		first = []Step{{SQL: "SELECT * FROM " + a + where(0), Params: []Value{key}}}
-		rest = p.marked([]Step{{SQL: "UPDATE " + a + " SET w = $p1" + where(1), Params: []Value{p.writer(), key}}})
+	case check.StraddleReadOnly:
+		first = []history.Step{{SQL: "SELECT k, " + col + " FROM " + a + where(0), Params: []history.Value{key}}}
+		rest = []history.Step{readOwn}
+	case check.StraddleDisjointWrite:
+		first = []history.Step{readOwn}
+		rest = p.marked([]history.Step{{SQL: "UPDATE " + a + " SET w = $p1" + where(1), Params: []history.Value{p.writer(), key}}})
+	case check.StraddleWriteDropped:
+		first = []history.Step{readOwn}
+		rest = p.marked([]history.Step{{SQL: "UPDATE " + a + " SET " + col + " = $p1" + where(1), Params: []history.Value{history.Int64Value(2), key}}})
+	case check.StraddleReadDroppedWrite:
+		first = []history.Step{{SQL: "SELECT * FROM " + a + where(0), Params: []history.Value{key}}}
+		rest = p.marked([]history.Step{{SQL: "UPDATE " + a + " SET w = $p1" + where(1), Params: []history.Value{p.writer(), key}}})
 	}
-	tx := txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: first, between: &drop, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	tx := txOp{method: history.MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: first, between: &drop, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 	return []txOp{add, row, tx}
 }
 
@@ -898,22 +868,22 @@ func (p *planner) straddle(a string, k int) []txOp {
 // the markers of the two, so each statement runs before the change, and
 // each Transaction ends after it. Without used, the request is the second
 // Transaction alone.
-func (p *planner) partStraddle(change []string, used, unused []Step) txOp {
-	var steps []Step
+func (p *planner) partStraddle(change []string, used, unused []history.Step) txOp {
+	var steps []history.Step
 	for _, sql := range change {
-		steps = append(steps, Step{SQL: sql})
+		steps = append(steps, history.Step{SQL: sql})
 	}
 	ch := p.ddlOp(steps)
 	ch.planned = true
-	tx := func(kind string, steps []Step, between *txOp) txOp {
+	tx := func(kind string, steps []history.Step, between *txOp) txOp {
 		rest := p.marked(nil)
-		return txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: steps, between: between, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+		return txOp{method: history.MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: steps, between: between, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 	}
-	inner := tx(StraddleUnusedPartWrite, unused, &ch)
+	inner := tx(check.StraddleUnusedPartWrite, unused, &ch)
 	if len(used) == 0 {
 		return inner
 	}
-	return tx(StraddleUsedPartWrite, used, &inner)
+	return tx(check.StraddleUsedPartWrite, used, &inner)
 }
 
 // indexStraddle returns the requests of the worker of the changes for the
@@ -922,12 +892,12 @@ func (p *planner) partStraddle(change []string, used, unused []Step) txOp {
 // reads the row by its key and writes another column of it, and sends the
 // change after its read.
 func (p *planner) indexStraddle(b string) []txOp {
-	key := Int64Value(altOwnKeys + int64(len(altStraddled)))
-	row := txOp{method: MethodExecuteTx, planned: true, minLatestCatalog: true, steps: p.marked([]Step{{SQL: "INSERT INTO " + b + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []Value{key, p.writer(), Int64Value(startAmount)}}})}
-	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + b + " DROP INDEX (n)"}})
+	key := history.Int64Value(altOwnKeys + int64(len(altStraddled)))
+	row := txOp{method: history.MethodExecuteTx, planned: true, minLatestCatalog: true, steps: p.marked([]history.Step{{SQL: "INSERT INTO " + b + " (k, w, n) VALUES ($p1, $p2, $p3)", Params: []history.Value{key, p.writer(), history.Int64Value(startAmount)}}})}
+	drop := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + b + " DROP INDEX (n)"}})
 	drop.planned = true
-	rest := p.marked([]Step{{SQL: "UPDATE " + b + " SET w = $p1 WHERE k = $p2", Params: []Value{p.writer(), key}}})
-	tx := txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: StraddleIndexDisjointWrite, steps: []Step{{SQL: "SELECT k, w FROM " + b + " WHERE k = $p1", Params: []Value{key}}}, between: &drop, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	rest := p.marked([]history.Step{{SQL: "UPDATE " + b + " SET w = $p1 WHERE k = $p2", Params: []history.Value{p.writer(), key}}})
+	tx := txOp{method: history.MethodTransaction, planned: true, minLatestCatalog: true, straddle: check.StraddleIndexDisjointWrite, steps: []history.Step{{SQL: "SELECT k, w FROM " + b + " WHERE k = $p1", Params: []history.Value{key}}}, between: &drop, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 	return []txOp{row, tx}
 }
 
@@ -935,15 +905,15 @@ func (p *planner) indexStraddle(b string) []txOp {
 // after the load, with CROSS TENANT for the tables with a tenant column.
 func altFinalReads() []txOp {
 	var ops []txOp
-	for _, name := range []string{altNames[0], altNames[1], altTypes, altParent, altChild, altGen} {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
+	for _, name := range []string{altNames[0], altNames[1], check.AltTypes, altParent, check.AltChild, check.AltGen} {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{selectAll(name)}})
 	}
-	for _, name := range []string{altTenantA, altTenantTypes, altTenantBitmap} {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
+	for _, name := range []string{altTenantA, check.AltTenantTypes, check.AltTenantBitmap} {
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
-	ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(altEvLink)}})
+	ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{selectAll(altEvLink)}})
 	for _, sql := range altEventsFinalReads {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: sql}}})
+		ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql}}})
 	}
 	return ops
 }
@@ -954,13 +924,13 @@ func altFinalReads() []txOp {
 func (p *planner) catalogSyncBarrier(tn string, ddl *txOp) txOp {
 	rest := p.markedIn(tn, nil)
 	return txOp{
-		method:           MethodTransaction,
+		method:           history.MethodTransaction,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
-		steps:            []Step{{SQL: "SELECT 1"}},
+		steps:            []history.Step{{SQL: "SELECT 1"}},
 		between:          ddl,
-		decide:           func([]StepResult) ([]Step, bool) { return rest, false },
+		decide:           func([]history.StepResult) ([]history.Step, bool) { return rest, false },
 	}
 }
 
@@ -968,31 +938,31 @@ func (p *planner) catalogSyncBarrier(tn string, ddl *txOp) txOp {
 // Data Shard across asynchronous CatalogSyncer propagation: StraddleUsedPartWrite
 // aborts with TX_CONFLICT while StraddleUnusedPartWrite commits cleanly via
 // BuildAgain.
-func (p *planner) tenantPartStraddle(tn string, change []string, used, unused []Step) txOp {
-	var steps []Step
+func (p *planner) tenantPartStraddle(tn string, change []string, used, unused []history.Step) txOp {
+	var steps []history.Step
 	for _, sql := range change {
-		steps = append(steps, Step{SQL: sql})
+		steps = append(steps, history.Step{SQL: sql})
 	}
 	ch := p.ddlOp(steps)
 	ch.planned = true
-	tx := func(kind string, steps []Step, between *txOp) txOp {
+	tx := func(kind string, steps []history.Step, between *txOp) txOp {
 		rest := p.markedIn(tn, nil)
 		return txOp{
-			method:           MethodTransaction,
+			method:           history.MethodTransaction,
 			tenant:           tn,
 			planned:          true,
 			minLatestCatalog: true,
 			straddle:         kind,
 			steps:            steps,
 			between:          between,
-			decide:           func([]StepResult) ([]Step, bool) { return rest, false },
+			decide:           func([]history.StepResult) ([]history.Step, bool) { return rest, false },
 		}
 	}
-	inner := tx(StraddleUnusedPartWrite, unused, &ch)
+	inner := tx(check.StraddleUnusedPartWrite, unused, &ch)
 	if len(used) == 0 {
 		return inner
 	}
-	return tx(StraddleUsedPartWrite, used, &inner)
+	return tx(check.StraddleUsedPartWrite, used, &inner)
 }
 
 // bitmapIndexPageStraddle runs a forward/backward Query pagination walk across
@@ -1002,9 +972,9 @@ func (p *planner) tenantPartStraddle(tn string, change []string, used, unused []
 func (p *planner) bitmapIndexPageStraddle(tn string) txOp {
 	return p.pageStraddle(
 		tn,
-		"SELECT k, w, b1, b2 FROM "+altTenantBitmap+" WHERE b1 = 1 AND b2 = 'hot' ORDER BY k ASC",
+		"SELECT k, w, b1, b2 FROM "+check.AltTenantBitmap+" WHERE b1 = 1 AND b2 = 'hot' ORDER BY k ASC",
 		2,
-		"ALTER TABLE "+altTenantBitmap+" DROP INDEX (b1)",
+		"ALTER TABLE "+check.AltTenantBitmap+" DROP INDEX (b1)",
 	)
 }
 
@@ -1013,25 +983,25 @@ func (p *planner) bitmapIndexPageStraddle(tn string) txOp {
 // (b4) synced to the Data Shard, reading Page 1 on the pinned MVCC snapshot,
 // updating u on a disjoint row, and committing cleanly via BuildAgain.
 func (p *planner) bitmapIndexDisjointTxStraddle(tn string) txOp {
-	q := "SELECT k, w, b2, b3 FROM " + altTenantBitmap + " WHERE b2 = 'hot' AND b3 = 1 ORDER BY k ASC"
-	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantBitmap + " DROP INDEX (b4)"}})
+	q := "SELECT k, w, b2, b3 FROM " + check.AltTenantBitmap + " WHERE b2 = 'hot' AND b3 = 1 ORDER BY k ASC"
+	drop := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + check.AltTenantBitmap + " DROP INDEX (b4)"}})
 	drop.planned = true
 	barrier := p.catalogSyncBarrier(tn, &drop)
 	mark := p.markedIn(tn, nil)
 	return txOp{
-		method:           MethodTransaction,
+		method:           history.MethodTransaction,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
-		straddle:         StraddleIndexDisjointWrite,
-		steps:            []Step{{SQL: q, PageSize: 2, PageDir: PageForward}},
+		straddle:         check.StraddleIndexDisjointWrite,
+		steps:            []history.Step{{SQL: q, PageSize: 2, PageDir: history.PageForward}},
 		between:          &barrier,
-		decide: func(res []StepResult) ([]Step, bool) {
-			var more []Step
+		decide: func(res []history.StepResult) ([]history.Step, bool) {
+			var more []history.Step
 			if len(res) > 0 && res[0].NextPageToken != "" {
-				more = append(more, Step{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: PageForward})
+				more = append(more, history.Step{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: history.PageForward})
 			}
-			more = append(more, Step{SQL: "UPDATE " + altTenantBitmap + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue("bm_disjoint"), Int64Value(altUnusedKey)}})
+			more = append(more, history.Step{SQL: "UPDATE " + check.AltTenantBitmap + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("bm_disjoint"), history.Int64Value(altUnusedKey)}})
 			more = append(more, mark...)
 			return more, false
 		},
@@ -1046,40 +1016,40 @@ func (p *planner) bitmapIndexDisjointTxStraddle(tn string) txOp {
 // (StraddleIndexScannedWrite) because its b2 bitmap read overlaps DROP INDEX
 // (b2)'s TableDeleteRange.
 func (p *planner) bitmapIndexScannedTxStraddle(tn string) txOp {
-	q := "SELECT k, w, b2, b3 FROM " + altTenantBitmap + " WHERE b2 = 'hot' AND b3 = 1 ORDER BY k ASC"
-	drop := p.ddlOp([]Step{{SQL: "ALTER TABLE " + altTenantBitmap + " DROP INDEX (b2)"}})
+	q := "SELECT k, w, b2, b3 FROM " + check.AltTenantBitmap + " WHERE b2 = 'hot' AND b3 = 1 ORDER BY k ASC"
+	drop := p.ddlOp([]history.Step{{SQL: "ALTER TABLE " + check.AltTenantBitmap + " DROP INDEX (b2)"}})
 	drop.planned = true
 	barrier := p.catalogSyncBarrier(tn, &drop)
 	readOnly := txOp{
-		method:           MethodTransaction,
+		method:           history.MethodTransaction,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
-		straddle:         StraddleReadOnly,
-		steps:            []Step{{SQL: q, PageSize: 2, PageDir: PageForward}},
+		straddle:         check.StraddleReadOnly,
+		steps:            []history.Step{{SQL: q, PageSize: 2, PageDir: history.PageForward}},
 		between:          &barrier,
-		decide: func(res []StepResult) ([]Step, bool) {
+		decide: func(res []history.StepResult) ([]history.Step, bool) {
 			if len(res) > 0 && res[0].NextPageToken != "" {
-				return []Step{{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: PageForward}}, false
+				return []history.Step{{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: history.PageForward}}, false
 			}
 			return nil, false
 		},
 	}
 	mark := p.markedIn(tn, nil)
 	return txOp{
-		method:           MethodTransaction,
+		method:           history.MethodTransaction,
 		tenant:           tn,
 		planned:          true,
 		minLatestCatalog: true,
-		straddle:         StraddleIndexScannedWrite,
-		steps:            []Step{{SQL: q, PageSize: 2, PageDir: PageForward}},
+		straddle:         check.StraddleIndexScannedWrite,
+		steps:            []history.Step{{SQL: q, PageSize: 2, PageDir: history.PageForward}},
 		between:          &readOnly,
-		decide: func(res []StepResult) ([]Step, bool) {
-			var more []Step
+		decide: func(res []history.StepResult) ([]history.Step, bool) {
+			var more []history.Step
 			if len(res) > 0 && res[0].NextPageToken != "" {
-				more = append(more, Step{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: PageForward})
+				more = append(more, history.Step{SQL: q, PageSize: 2, PageToken: res[0].NextPageToken, PageDir: history.PageForward})
 			}
-			more = append(more, Step{SQL: "UPDATE " + altTenantBitmap + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue("bm_conflict"), Int64Value(altUsedKey)}})
+			more = append(more, history.Step{SQL: "UPDATE " + check.AltTenantBitmap + " SET u = $p1 WHERE k = $p2", Params: []history.Value{history.StringValue("bm_conflict"), history.Int64Value(altUsedKey)}})
 			more = append(more, mark...)
 			return more, false
 		},
@@ -1088,14 +1058,14 @@ func (p *planner) bitmapIndexScannedTxStraddle(tn string) txOp {
 
 // periodValue returns the INTERVAL of the period d, a parameter of VISIBLE
 // AFTER.
-func periodValue(d time.Duration) Value {
+func periodValue(d time.Duration) history.Value {
 	iv, _ := timeval.IntervalFromMicros(d.Microseconds())
-	return IntervalValue(iv)
+	return sqlmodel.IntervalValue(iv)
 }
 
 // The Streams and the Queues of the changes, whose definitions ALTER STREAM
 // and ALTER QUEUE change while the workers emit to them and read them
-// (alterexec.go). Their names begin with altEventsPrefix:
+// (check/alterexec.go). Their names begin with altEventsPrefix:
 //
 //   - altEvStream is a Stream without TENANT KEY with a Struct, a DECIMAL,
 //     a generated column, a column with a DEFAULT, a CHECK constraint, and a
@@ -1186,14 +1156,14 @@ func (p *planner) altEventsOp(rng *rand.Rand) txOp {
 		stream, queue = altEvStreamR, altEvQueueR
 	}
 	tn := p.tenants[rng.IntN(len(p.tenants))]
-	kw := []Value{Int64Value(int64(rng.IntN(1000))), p.writer()}
+	kw := []history.Value{history.Int64Value(int64(rng.IntN(1000))), p.writer()}
 	emit := func(tn, target string, later bool) txOp {
-		st := Step{SQL: "EMIT INTO " + target + " (k, w) VALUES ($p1, $p2)", Params: kw}
+		st := history.Step{SQL: "EMIT INTO " + target + " (k, w) VALUES ($p1, $p2)", Params: kw}
 		if later {
 			st.SQL += " VISIBLE AFTER $p3"
 			st.Params = append(st.Params, periodValue(altEventsLater))
 		}
-		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{st})})
+		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{st})})
 	}
 	switch rng.IntN(9) {
 	case 0, 1:
@@ -1205,13 +1175,13 @@ func (p *planner) altEventsOp(rng *rand.Rand) txOp {
 	case 4:
 		return emit(tn, altEvTenantQueue, true)
 	case 5:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + stream + " ORDER BY _seq"}}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM " + stream + " ORDER BY _seq"}}}
 	case 6:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM scheduled_events(" + stream + ")"}}}
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM scheduled_events(" + stream + ")"}}}
 	case 7:
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + altEvTenant}}}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: "SELECT * FROM " + altEvTenant}}}
 	}
-	return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM scheduled_events(" + queue + ")"}}}
+	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM scheduled_events(" + queue + ")"}}}
 }
 
 // eventsPlan returns the requests of the worker of the changes on the
@@ -1219,9 +1189,9 @@ func (p *planner) altEventsOp(rng *rand.Rand) txOp {
 func (p *planner) eventsPlan() []txOp {
 	var ops []txOp
 	ddl := func(sqls ...string) *txOp {
-		var steps []Step
+		var steps []history.Step
 		for _, sql := range sqls {
-			steps = append(steps, Step{SQL: sql})
+			steps = append(steps, history.Step{SQL: sql})
 		}
 		op := p.ddlOp(steps)
 		op.planned = true
@@ -1235,49 +1205,51 @@ func (p *planner) eventsPlan() []txOp {
 	tn := altOwnTenant
 	key := int64(0)
 	// row returns the values of k and w of the next event.
-	row := func() []Value {
+	row := func() []history.Value {
 		key++
-		return []Value{Int64Value(key), p.writer()}
+		return []history.Value{history.Int64Value(key), p.writer()}
 	}
 	// emitStep returns an EMIT of the rows of the columns cols to target,
 	// VISIBLE AFTER altEventsLater when later says so.
-	emitStep := func(target string, cols []string, later bool, rows ...[]Value) Step {
+	emitStep := func(target string, cols []string, later bool, rows ...[]history.Value) history.Step {
 		var tuples []string
-		var params []Value
+		var params []history.Value
 		for _, r := range rows {
-			tuples = append(tuples, "("+paramMarks(len(params), len(r))+")")
+			tuples = append(tuples, "("+check.ParamMarks(len(params), len(r))+")")
 			params = append(params, r...)
 		}
 		sql := "EMIT INTO " + target + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", ")
 		if later {
-			sql += " VISIBLE AFTER " + mark(len(params))
+			sql += " VISIBLE AFTER " + check.Mark(len(params))
 			params = append(params, periodValue(altEventsLater))
 		}
-		return Step{SQL: sql, Params: params}
+		return history.Step{SQL: sql, Params: params}
 	}
-	emit := func(tn string, sts ...Step) *txOp {
-		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, planned: true, minLatestCatalog: true, steps: p.markedIn(tn, sts)})
+	emit := func(tn string, sts ...history.Step) *txOp {
+		ops = append(ops, txOp{method: history.MethodExecuteTx, tenant: tn, planned: true, minLatestCatalog: true, steps: p.markedIn(tn, sts)})
 		return &ops[len(ops)-1]
 	}
 	read := func(tn, sql string) {
-		ops = append(ops, txOp{method: MethodQuery, tenant: tn, planned: true, minLatestCatalog: true, steps: []Step{{SQL: sql}}})
+		ops = append(ops, txOp{method: history.MethodQuery, tenant: tn, planned: true, minLatestCatalog: true, steps: []history.Step{{SQL: sql}}})
 	}
 	kw := []string{"k", "w"}
-	sAB := func(a int64, b string) Value { return StructValue(Int64Value(a), StringValue(b)) }
+	sAB := func(a int64, b string) history.Value {
+		return history.StructValue(history.Int64Value(a), history.StringValue(b))
+	}
 	g, te, q, tq := altEvStream, altEvTenant, altEvQueue, altEvTenantQueue
 	alter := func(kind, name, action string) string { return "ALTER " + kind + " " + name + " " + action }
 	stream := func(name, action string) string { return alter("STREAM", name, action) }
 	queue := func(name, action string) string { return alter("QUEUE", name, action) }
-	straddled := []string{StraddleReadOnly, StraddleDisjointWrite, StraddleWriteDropped, StraddleReadDroppedWrite}
+	straddled := []string{check.StraddleReadOnly, check.StraddleDisjointWrite, check.StraddleWriteDropped, check.StraddleReadDroppedWrite}
 
 	// Events before the changes, scheduled ones among them. A batch of ALTER
 	// statements changes several objects at once, so that the requests after
 	// it wait for one change of the catalog.
 	emit("", emitStep(g, []string{"k", "w", "s", "p", "lk"}, false,
-		append(row(), sAB(1, "b1"), DecimalValue("1.50"), Int64Value(0)),
-		append(row(), NullValue(), NullValue(), NullValue())),
+		append(row(), sAB(1, "b1"), history.DecimalValue("1.50"), history.Int64Value(0)),
+		append(row(), history.NullValue(), history.NullValue(), history.NullValue())),
 		emitStep(g, kw, true, row(), row()),
-		emitStep(q, []string{"k", "w", "s"}, true, append(row(), sAB(1, "q1")), append(row(), NullValue())))
+		emitStep(q, []string{"k", "w", "s"}, true, append(row(), sAB(1, "q1")), append(row(), history.NullValue())))
 	emit(tn, emitStep(te, kw, false, row(), row()), emitStep(tq, kw, true, row()))
 	ddl(stream(g, "ADD COLUMN c1 Nullable(INT64) DEFAULT 3"), stream(g, "ADD COLUMN c2 INT64 DEFAULT 7"),
 		stream(g, "ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()"), stream(g, "ALTER COLUMN ct DROP DEFAULT"),
@@ -1288,7 +1260,7 @@ func (p *planner) eventsPlan() []txOp {
 	read(tn, "SELECT * FROM "+te)
 	read("", "SELECT * FROM scheduled_events("+q+")")
 	read(tn, "SELECT * FROM scheduled_events("+tq+")")
-	emit("", emitStep(g, []string{"k", "w", "c1"}, false, append(row(), Int64Value(30))))
+	emit("", emitStep(g, []string{"k", "w", "c1"}, false, append(row(), history.Int64Value(30))))
 	// The columns that the Transactions across a DROP COLUMN drop, which an
 	// event has.
 	change := []string{stream(g, "RENAME COLUMN c1 TO c1r"), queue(q, "RENAME COLUMN c TO cr"), queue(q, "ALTER COLUMN s ADD FIELD c Nullable(INT64)")}
@@ -1297,60 +1269,60 @@ func (p *planner) eventsPlan() []txOp {
 	for n := range straddled {
 		col := fmt.Sprintf("d%d", n)
 		change = append(change, stream(g, "ADD COLUMN "+col+" Nullable(INT64)"))
-		dropped, ds = append(dropped, col), append(ds, Int64Value(int64(n)))
+		dropped, ds = append(dropped, col), append(ds, history.Int64Value(int64(n)))
 	}
 	ddl(change...)
 	read("", "SELECT * FROM "+g)
-	emit("", emitStep(g, dropped, false, ds), emitStep(q, []string{"k", "w", "s"}, true, append(row(), StructValue(Int64Value(2), StringValue("q2"), Int64Value(3)))))
+	emit("", emitStep(g, dropped, false, ds), emitStep(q, []string{"k", "w", "s"}, true, append(row(), history.StructValue(history.Int64Value(2), history.StringValue("q2"), history.Int64Value(3)))))
 	// The Transactions across a DROP COLUMN, and across an ADD COLUMN. Each
 	// read of the events in a Transaction reads the first event alone
 	// (altEvStraddleRead): the workers emit to g while it runs, and a read of
 	// every event would conflict with their EMITs.
-	readK := Step{SQL: "SELECT _event_id, _seq, k FROM " + g + altEvStraddleRead}
+	readK := history.Step{SQL: "SELECT _event_id, _seq, k FROM " + g + altEvStraddleRead}
 	for n, kind := range straddled {
 		col := fmt.Sprintf("d%d", n)
-		var first, rest []Step
+		var first, rest []history.Step
 		switch kind {
-		case StraddleReadOnly:
-			first, rest = []Step{{SQL: "SELECT _event_id, _seq, " + col + " FROM " + g + altEvStraddleRead}}, []Step{readK}
-		case StraddleDisjointWrite:
-			first, rest = []Step{readK}, p.marked([]Step{emitStep(g, kw, false, row())})
-		case StraddleWriteDropped:
-			first, rest = []Step{readK}, p.marked([]Step{emitStep(g, []string{"k", "w", col}, false, append(row(), Int64Value(2)))})
-		case StraddleReadDroppedWrite:
-			first, rest = []Step{{SQL: "SELECT * FROM " + g + altEvStraddleRead}}, p.marked([]Step{emitStep(g, kw, false, row())})
+		case check.StraddleReadOnly:
+			first, rest = []history.Step{{SQL: "SELECT _event_id, _seq, " + col + " FROM " + g + altEvStraddleRead}}, []history.Step{readK}
+		case check.StraddleDisjointWrite:
+			first, rest = []history.Step{readK}, p.marked([]history.Step{emitStep(g, kw, false, row())})
+		case check.StraddleWriteDropped:
+			first, rest = []history.Step{readK}, p.marked([]history.Step{emitStep(g, []string{"k", "w", col}, false, append(row(), history.Int64Value(2)))})
+		case check.StraddleReadDroppedWrite:
+			first, rest = []history.Step{{SQL: "SELECT * FROM " + g + altEvStraddleRead}}, p.marked([]history.Step{emitStep(g, kw, false, row())})
 		}
 		ops = append(ops, p.eventStraddle(kind, first, []string{stream(g, "DROP COLUMN "+col)}, rest))
 	}
-	ops = append(ops, p.eventStraddle(StraddleAddColumnWrite, []Step{readK}, []string{stream(g, "ADD COLUMN ea Nullable(INT64) DEFAULT 11")}, p.marked([]Step{emitStep(g, kw, false, row())})))
+	ops = append(ops, p.eventStraddle(check.StraddleAddColumnWrite, []history.Step{readK}, []string{stream(g, "ADD COLUMN ea Nullable(INT64) DEFAULT 11")}, p.marked([]history.Step{emitStep(g, kw, false, row())})))
 	// The Transactions across the changes of the parts of the columns. A
 	// read of the column s uses the type of the column in every version: an
 	// EMIT of a Struct value names the fields of one version only.
-	readS := Step{SQL: "SELECT _event_id, _seq, s FROM " + g + altEvStraddleRead}
+	readS := history.Step{SQL: "SELECT _event_id, _seq, s FROM " + g + altEvStraddleRead}
 	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN v SET DEFAULT 'y'")},
-		[]Step{emitStep(g, kw, false, row())}, []Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), StringValue("v1")))}))
+		[]history.Step{emitStep(g, kw, false, row())}, []history.Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), history.StringValue("v1")))}))
 	ops = append(ops, p.eventPartStraddle([]string{queue(q, "ALTER COLUMN v SET DEFAULT 'q'")},
-		[]Step{emitStep(q, kw, true, row())}, []Step{emitStep(q, []string{"k", "w", "v"}, true, append(row(), StringValue("qv")))}))
+		[]history.Step{emitStep(q, kw, true, row())}, []history.Step{emitStep(q, []string{"k", "w", "v"}, true, append(row(), history.StringValue("qv")))}))
 	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN p SET DATA TYPE Nullable(DECIMAL(12, 2))")},
-		[]Step{emitStep(g, []string{"k", "w", "p"}, false, append(row(), DecimalValue("2.25")))}, []Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), StringValue("v2")))}))
+		[]history.Step{emitStep(g, []string{"k", "w", "p"}, false, append(row(), history.DecimalValue("2.25")))}, []history.Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), history.StringValue("v2")))}))
 	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s ADD FIELD c Nullable(INT64)")},
-		[]Step{emitStep(g, []string{"k", "w", "s"}, false, append(row(), sAB(2, "b2")))}, []Step{emitStep(g, kw, false, row())}))
-	emit("", emitStep(g, []string{"k", "w", "s"}, true, append(row(), StructValue(Int64Value(3), StringValue("b3"), Int64Value(4)))))
-	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s RENAME FIELD b TO bb")}, []Step{readS}, []Step{emitStep(g, kw, false, row())}))
-	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s DROP FIELD a")}, []Step{readS}, []Step{emitStep(g, kw, false, row())}))
-	emit("", emitStep(g, []string{"k", "w", "s"}, false, append(row(), StructValue(StringValue("b7"), Int64Value(7)))))
+		[]history.Step{emitStep(g, []string{"k", "w", "s"}, false, append(row(), sAB(2, "b2")))}, []history.Step{emitStep(g, kw, false, row())}))
+	emit("", emitStep(g, []string{"k", "w", "s"}, true, append(row(), history.StructValue(history.Int64Value(3), history.StringValue("b3"), history.Int64Value(4)))))
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s RENAME FIELD b TO bb")}, []history.Step{readS}, []history.Step{emitStep(g, kw, false, row())}))
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s DROP FIELD a")}, []history.Step{readS}, []history.Step{emitStep(g, kw, false, row())}))
+	emit("", emitStep(g, []string{"k", "w", "s"}, false, append(row(), history.StructValue(history.StringValue("b7"), history.Int64Value(7)))))
 	ddl(stream(g, "ALTER COLUMN s ADD FIELD a Nullable(INT64)"))
-	emit("", emitStep(g, []string{"k", "w", "s"}, false, append(row(), StructValue(StringValue("b8"), Int64Value(8), Int64Value(9)))))
+	emit("", emitStep(g, []string{"k", "w", "s"}, false, append(row(), history.StructValue(history.StringValue("b8"), history.Int64Value(8), history.Int64Value(9)))))
 	read("", "SELECT * FROM "+g+" ORDER BY _seq")
 	// The emits leave out gx: after DROP EXPRESSION, an event that they emit
 	// has NULL there. A server that runs an EMIT of gx on the definition
 	// before the change rejects it as a write of a generated column.
 	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN gx DROP EXPRESSION")},
-		[]Step{emitStep(g, kw, false, row())}, []Step{{SQL: "SELECT _event_id, _seq, gx FROM " + g + altEvStraddleRead}}))
+		[]history.Step{emitStep(g, kw, false, row())}, []history.Step{{SQL: "SELECT _event_id, _seq, gx FROM " + g + altEvStraddleRead}}))
 	// The links, the constraints, and the defaults.
 	ddl(stream(g, "ALTER COLUMN v DROP DEFAULT"), stream(g, "ADD LINK el2 (k) TO "+altEvLink), stream(g, "DROP LINK el"),
 		stream(g, "DROP CONSTRAINT alt_ev_s_ck"), stream(g, "ADD COLUMN st STRING DEFAULT 'V1'"), stream(g, "ADD CONSTRAINT alt_ev_s_st CHECK (st IN ('V1', 'V2'))"))
-	emit("", emitStep(g, []string{"k", "w", "st"}, false, append(row(), StringValue("V2"))))
+	emit("", emitStep(g, []string{"k", "w", "st"}, false, append(row(), history.StringValue("V2"))))
 	// The changes that the rules forbid.
 	invalid := reasons.InvalidRequest.Reason()
 	probe(reasons.CheckViolation.Reason(), stream(g, "ADD COLUMN sx STRING DEFAULT 'V3'"), stream(g, "ADD CONSTRAINT alt_ev_s_sx CHECK (sx IN ('V1', 'V2'))"))
@@ -1390,10 +1362,10 @@ func (p *planner) eventsPlan() []txOp {
 	// altEvCap and altEvCapQueue: the limits lowered below their bytes. The
 	// events that fill them have a pad of altEventsPad bytes, and the others
 	// a pad of one byte.
-	full, small := StringValue(strings.Repeat("p", altEventsPad)), StringValue("p")
+	full, small := history.StringValue(strings.Repeat("p", altEventsPad)), history.StringValue("p")
 	c, cq := altEvCap, altEvCapQueue
-	capEmit := func(tn, target string, later bool, pad Value, failsWith string) {
-		op := emit(tn, emitStep(target, []string{"k", "pad"}, later, []Value{Int64Value(key + 1), pad}))
+	capEmit := func(tn, target string, later bool, pad history.Value, failsWith string) {
+		op := emit(tn, emitStep(target, []string{"k", "pad"}, later, []history.Value{history.Int64Value(key + 1), pad}))
 		key++
 		op.failsWith = failsWith
 	}
@@ -1420,14 +1392,14 @@ func (p *planner) eventsPlan() []txOp {
 // eventStraddle returns a Transaction of the kind kind of the worker of the
 // changes: it sends the statements first, then the batch of the ALTER
 // statements change, then the statements rest, and commits.
-func (p *planner) eventStraddle(kind string, first []Step, change []string, rest []Step) txOp {
-	var steps []Step
+func (p *planner) eventStraddle(kind string, first []history.Step, change []string, rest []history.Step) txOp {
+	var steps []history.Step
 	for _, sql := range change {
-		steps = append(steps, Step{SQL: sql})
+		steps = append(steps, history.Step{SQL: sql})
 	}
 	ch := p.ddlOp(steps)
 	ch.planned = true
-	return txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: first, between: &ch, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	return txOp{method: history.MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: first, between: &ch, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 }
 
 // eventPartStraddle returns the request of the worker of the changes for a
@@ -1436,8 +1408,8 @@ func (p *planner) eventStraddle(kind string, first []Step, change []string, rest
 // kind StraddleUsedPartWrite with the statements used, and inside it a
 // Transaction of the kind StraddleUnusedPartWrite with the statements
 // unused. Each ends with the insert of its marker after the change.
-func (p *planner) eventPartStraddle(change []string, used, unused []Step) txOp {
-	in := p.eventStraddle(StraddleUnusedPartWrite, unused, change, p.marked(nil))
+func (p *planner) eventPartStraddle(change []string, used, unused []history.Step) txOp {
+	in := p.eventStraddle(check.StraddleUnusedPartWrite, unused, change, p.marked(nil))
 	rest := p.marked(nil)
-	return txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: StraddleUsedPartWrite, steps: used, between: &in, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	return txOp{method: history.MethodTransaction, planned: true, minLatestCatalog: true, straddle: check.StraddleUsedPartWrite, steps: used, between: &in, decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }}
 }

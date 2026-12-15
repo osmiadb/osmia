@@ -139,7 +139,7 @@ func fail(t types.Type, f Failures) outcome { return outcome{t: t, fails: f} }
 func (o outcome) isTrue() bool { return o.ok && o.v.Bool != nil && *o.v.Bool }
 
 // notRunForm returns an error that wraps errNotRun.
-func notRunForm(format string, args ...any) error {
+func NotRunForm(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errNotRun, fmt.Sprintf(format, args...))
 }
 
@@ -153,16 +153,17 @@ type rowScope struct {
 // Volatile gives the values of NOW() and uuidv7(), which the model cannot
 // compute.
 type Volatile interface {
-	// next returns the value of the next call of the function of the kind
+	// Next returns the value of the next call of the function of the kind
 	// kind: types.Timestamp for NOW(), and types.UUID for uuidv7().
-	next(kind types.Kind) Value
+	Next(kind types.Kind) Value
 }
 
-// anyVolatile gives a value of the type of each call, for a check that does
+// AnyVolatile gives a value of the type of each call, for a check that does
 // not compare the values of the calls.
-type anyVolatile struct{}
+type AnyVolatile struct{}
 
-func (anyVolatile) next(kind types.Kind) Value {
+// Next returns the value of the next call of the function of the kind kind.
+func (AnyVolatile) Next(kind types.Kind) Value {
 	if kind == types.UUID {
 		return history.UUIDValue("00000000-0000-7000-8000-000000000000")
 	}
@@ -221,7 +222,7 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 					return x, nil
 				}
 				if err == nil && x.ok && !x.v.IsNull() {
-					return outcome{}, notRunForm("a CAST to INT64 of a %s", kindOf(x.v))
+					return outcome{}, NotRunForm("a CAST to INT64 of a %s", KindOf(x.v))
 				}
 				return withType(x, types.Of(types.Int64)), err
 			}
@@ -230,9 +231,9 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		if _, ok := e.X.(*syntax.Param); ok {
 			return ev.eval(e.X, want)
 		}
-		return outcome{}, notRunForm("the expression %T", e)
+		return outcome{}, NotRunForm("the expression %T", e)
 	case *syntax.Param:
-		p, ok := paramOf(ev.params, e)
+		p, ok := ParamOf(ev.params, e)
 		if !ok {
 			return outcome{}, fmt.Errorf("the statement has %d parameters, and no parameter $%s", len(ev.params), e.Name)
 		}
@@ -281,7 +282,7 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		}
 		f, ok := exprFuncs[strings.ToLower(e.Name.Name)]
 		if !ok {
-			return outcome{}, notRunForm("the function %s", e.Name.Name)
+			return outcome{}, NotRunForm("the function %s", e.Name.Name)
 		}
 		return f(ev, e.Args, want)
 	case *syntax.ArrayLit:
@@ -295,7 +296,7 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 	case *syntax.ArrayQuery:
 		return ev.arrayQuery(e.Query)
 	}
-	return outcome{}, notRunForm("the expression %T", e)
+	return outcome{}, NotRunForm("the expression %T", e)
 }
 
 // lastInserted returns the outcome of last_insert_value(<table>.<column>)
@@ -304,7 +305,7 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 // INVALID_REQUEST when the transaction added no row to the table.
 func (ev *evaluator) lastInserted(ref insertedRef) (outcome, error) {
 	if ev.inserted == nil && !ev.typing {
-		return outcome{}, notRunForm("last_insert_value outside a statement of a transaction")
+		return outcome{}, NotRunForm("last_insert_value outside a statement of a transaction")
 	}
 	typ := ref.table.Columns[ref.pos].Type
 	if ev.typing {
@@ -327,7 +328,7 @@ func (ev *evaluator) lastInserted(ref insertedRef) (outcome, error) {
 // condition is FALSE or NULL gives no error of the argument.
 func (ev *evaluator) filtered(e *syntax.Call) (outcome, error) {
 	if ev.group == nil {
-		return outcome{}, notRunForm("the aggregate function %s outside a grouped query", e.Name.Name)
+		return outcome{}, NotRunForm("the aggregate function %s outside a grouped query", e.Name.Name)
 	}
 	passed := &rowGroup{keys: ev.group.keys}
 	var fails Failures
@@ -401,10 +402,10 @@ var (
 // parameter keeps: the zero type for NULL and for a value of an Array, a
 // Struct, or a Map, which the load sends only into a column.
 func typeOfValue(v Value) types.Type {
-	k := kindOf(v)
+	k := KindOf(v)
 	switch {
 	case k == types.Decimal:
-		return decimalType(scaleOf(*v.Decimal))
+		return decimalType(ScaleOf(*v.Decimal))
 	case k == 0 || k.Composite():
 		return types.Type{}
 	}
@@ -414,19 +415,19 @@ func typeOfValue(v Value) types.Type {
 // decimalType returns DECIMAL(38, s), the type of a result of DECIMAL with s
 // digits after the point.
 func decimalType(s int) types.Type {
-	t, err := types.DecimalOf(maxDecimalDigits, s)
+	t, err := types.DecimalOf(MaxDecimalDigits, s)
 	if err != nil {
-		panic(fmt.Sprintf("harness: DECIMAL(%d, %d): %v", maxDecimalDigits, s, err))
+		panic(fmt.Sprintf("harness: DECIMAL(%d, %d): %v", MaxDecimalDigits, s, err))
 	}
 	return t
 }
 
-// maxDecimalDigits is the most digits of a DECIMAL.
-const maxDecimalDigits = 38
+// MaxDecimalDigits is the most digits of a DECIMAL.
+const MaxDecimalDigits = 38
 
-// scaleOf returns the number of the digits after the point of the text of a
+// ScaleOf returns the number of the digits after the point of the text of a
 // number.
-func scaleOf(text string) int {
+func ScaleOf(text string) int {
 	_, frac, ok := strings.Cut(text, ".")
 	if !ok {
 		return 0
@@ -470,7 +471,7 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 		case types.Timestamp:
 			t, err := timeval.ParseTimestamp(e.Text)
 			if err != nil {
-				return outcome{}, notRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
+				return outcome{}, NotRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
 			}
 			return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
 		case types.UUID, types.Date, types.Interval, types.JSON:
@@ -495,34 +496,34 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 	case types.Int64, types.Uint64:
 		v, ok := intValue(r, want.Kind())
 		if !ok {
-			return outcome{}, notRunForm("the number %s in a place of %s", text, want)
+			return outcome{}, NotRunForm("the number %s in a place of %s", text, want)
 		}
 		return give(v, types.Of(want.Kind())), nil
 	case types.Float64:
 		f, err := strconv.ParseFloat(text, 64)
 		if err != nil {
-			return outcome{}, notRunForm("the number %s in a place of FLOAT64: %v", text, err)
+			return outcome{}, NotRunForm("the number %s in a place of FLOAT64: %v", text, err)
 		}
 		return give(history.Float64Value(f+0), types.Of(types.Float64)), nil
 	}
 	switch {
 	case e.Kind == syntax.LiteralDecimal || e.Kind == syntax.LiteralInt && want.Kind() == types.Decimal:
-		s := scaleOf(text)
+		s := ScaleOf(text)
 		v, ok := decimalValue(r, s)
 		if !ok {
-			return outcome{}, notRunForm("the number %s outside DECIMAL", text)
+			return outcome{}, NotRunForm("the number %s outside DECIMAL", text)
 		}
 		return give(v, decimalType(s)), nil
 	case e.Kind == syntax.LiteralInt:
 		v, ok := intValue(r, types.Int64)
 		if !ok {
-			return outcome{}, notRunForm("the number %s outside INT64", text)
+			return outcome{}, NotRunForm("the number %s outside INT64", text)
 		}
 		return give(v, int64Type), nil
 	}
 	f, err := strconv.ParseFloat(text, 64)
 	if err != nil {
-		return outcome{}, notRunForm("the number %s outside FLOAT64: %v", text, err)
+		return outcome{}, NotRunForm("the number %s outside FLOAT64: %v", text, err)
 	}
 	return give(history.Float64Value(f+0), types.Of(types.Float64)), nil
 }
@@ -541,35 +542,35 @@ func typedLiteral(kind syntax.TypeKind, text string) (outcome, error) {
 	switch kind {
 	case syntax.TypeUUID:
 		if _, err := uuidvalue.Parse(text); err != nil {
-			return outcome{}, notRunForm("the UUID literal %q: %v", text, err)
+			return outcome{}, NotRunForm("the UUID literal %q: %v", text, err)
 		}
 		return give(history.UUIDValue(text), types.Of(types.UUID)), nil
 	case syntax.TypeTimestamp:
 		t, err := timeval.ParseTimestamp(text)
 		if err != nil {
-			return outcome{}, notRunForm("the TIMESTAMP literal %q: %v", text, err)
+			return outcome{}, NotRunForm("the TIMESTAMP literal %q: %v", text, err)
 		}
 		return give(timestampOfMicros(t.Micros()), types.Of(types.Timestamp)), nil
 	case syntax.TypeDate:
 		d, err := timeval.ParseDate(text)
 		if err != nil {
-			return outcome{}, notRunForm("the DATE literal %q: %v", text, err)
+			return outcome{}, NotRunForm("the DATE literal %q: %v", text, err)
 		}
 		return give(DateValue(d), types.Of(types.Date)), nil
 	case syntax.TypeInterval:
 		iv, err := timeval.ParseInterval(text)
 		if err != nil {
-			return outcome{}, notRunForm("the INTERVAL literal %q: %v", text, err)
+			return outcome{}, NotRunForm("the INTERVAL literal %q: %v", text, err)
 		}
 		return give(IntervalValue(iv), types.Of(types.Interval)), nil
 	case syntax.TypeJSON:
 		doc, err := jsonvalue.Parse(text)
 		if err != nil {
-			return outcome{}, notRunForm("the JSON literal %q: %v", text, err)
+			return outcome{}, NotRunForm("the JSON literal %q: %v", text, err)
 		}
 		return give(history.JSONValue(doc), types.Of(types.JSON)), nil
 	}
-	return outcome{}, notRunForm("a typed literal of the type %d", kind)
+	return outcome{}, NotRunForm("a typed literal of the type %d", kind)
 }
 
 // column returns the outcome of the column reference e: the path of its
@@ -597,7 +598,7 @@ func (ev *evaluator) unary(e *syntax.Unary, want types.Type) (outcome, error) {
 	}
 	if e.Op == syntax.OpNot {
 		if x.t.Kind() != types.Bool && x.t.Kind() != 0 {
-			return outcome{}, notRunForm("NOT of %s", x.t)
+			return outcome{}, NotRunForm("NOT of %s", x.t)
 		}
 		return strict(boolType, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 			return give(history.BoolValue(!*vs[0].Bool), boolType)
@@ -645,7 +646,7 @@ func (ev *evaluator) binary(e *syntax.Binary) (outcome, error) {
 		if !l.ok || !r.ok {
 			return fail(boolType, l.fails|r.fails), nil
 		}
-		return l.then(r.then(give(history.BoolValue(sameValue(l.v, r.v) == (e.Op == syntax.OpNotDistinct)), boolType))), nil
+		return l.then(r.then(give(history.BoolValue(SameValue(l.v, r.v) == (e.Op == syntax.OpNotDistinct)), boolType))), nil
 	}
 	var cerr error
 	o := strict(boolType, history.NullValue(), []outcome{l, r}, func(vs []Value) outcome {
@@ -688,11 +689,11 @@ func holdsOrder(op syntax.BinaryOp, c int) bool {
 // [NOT] DISTINCT FROM.
 func comparable(op syntax.BinaryOp, a, b types.Type) error {
 	if a.Kind() != 0 && b.Kind() != 0 && a.Kind() != b.Kind() {
-		return notRunForm("a comparison of %s and %s", a, b)
+		return NotRunForm("a comparison of %s and %s", a, b)
 	}
 	k := max(a.Kind(), b.Kind())
 	if op != syntax.OpDistinct && op != syntax.OpNotDistinct && k != 0 && !k.Ordered() {
-		return notRunForm("the comparison %d of %s", op, k)
+		return NotRunForm("the comparison %d of %s", op, k)
 	}
 	return nil
 }
@@ -817,7 +818,7 @@ func step(op syntax.BinaryOp, x, y outcome) (outcome, error) {
 	case syntax.OpIndex:
 		return index(x, y)
 	}
-	return outcome{}, notRunForm("the operator %d", op)
+	return outcome{}, NotRunForm("the operator %d", op)
 }
 
 // chain returns the outcome of AND, OR, or '||'. AND and OR evaluate their
@@ -836,7 +837,7 @@ func (ev *evaluator) chain(e *syntax.Chain) (outcome, error) {
 			return outcome{}, err
 		}
 		if o.t.Kind() != types.Bool && o.t.Kind() != 0 {
-			return outcome{}, notRunForm("AND or OR of %s", o.t)
+			return outcome{}, NotRunForm("AND or OR of %s", o.t)
 		}
 		out.fails |= o.fails
 		switch {
@@ -863,7 +864,7 @@ func (ev *evaluator) concat(terms []syntax.Expr) (outcome, error) {
 		return outcome{}, err
 	}
 	if k := t.Kind(); k != types.String && k != types.Bytes {
-		return outcome{}, notRunForm("'||' of %s", t)
+		return outcome{}, NotRunForm("'||' of %s", t)
 	}
 	return strict(t, history.NullValue(), args, func(vs []Value) outcome {
 		var b strings.Builder
@@ -901,7 +902,7 @@ func (ev *evaluator) alike(es []syntax.Expr, want types.Type) ([]outcome, types.
 		case t.Kind() == 0:
 			t = et
 		case !alikeTypes(t, et):
-			return nil, types.Type{}, notRunForm("the types %s and %s together", t, et)
+			return nil, types.Type{}, NotRunForm("the types %s and %s together", t, et)
 		}
 	}
 	out := make([]outcome, len(es))
@@ -945,7 +946,7 @@ func (ev *evaluator) between(e *syntax.Between) (outcome, error) {
 		return outcome{}, err
 	}
 	if t.Kind() != 0 && !t.Kind().Ordered() {
-		return outcome{}, notRunForm("BETWEEN of %s", t)
+		return outcome{}, NotRunForm("BETWEEN of %s", t)
 	}
 	x, low, high := args[0], args[1], args[2]
 	outside := func(bound outcome, inside func(int) bool) bool {
@@ -984,7 +985,7 @@ func (ev *evaluator) in(e *syntax.In) (outcome, error) {
 		return outcome{}, err
 	}
 	if t.Kind().Composite() || t.Kind() == types.JSON {
-		return outcome{}, notRunForm("IN of %s", t)
+		return outcome{}, NotRunForm("IN of %s", t)
 	}
 	x, elems := args[0], args[1:]
 	out := outcome{t: boolType, fails: x.fails}
@@ -1032,7 +1033,7 @@ func (ev *evaluator) like(e *syntax.Like) (outcome, error) {
 		return outcome{}, err
 	}
 	if t.Kind() != types.String {
-		return outcome{}, notRunForm("LIKE of %s", t)
+		return outcome{}, NotRunForm("LIKE of %s", t)
 	}
 	return strict(boolType, history.NullValue(), args, func(vs []Value) outcome {
 		escape := ""
@@ -1134,12 +1135,12 @@ func conform(o outcome, t types.Type) (outcome, error) {
 	if !o.ok || o.v.Decimal == nil || t.Kind() != types.Decimal {
 		return o, nil
 	}
-	if scaleOf(*o.v.Decimal) > t.Scale() {
-		return outcome{}, notRunForm("a member with the DECIMAL %s in a place of %s", *o.v.Decimal, t)
+	if ScaleOf(*o.v.Decimal) > t.Scale() {
+		return outcome{}, NotRunForm("a member with the DECIMAL %s in a place of %s", *o.v.Decimal, t)
 	}
 	v, ok := decimalValue(ratOf(*o.v.Decimal), t.Scale())
 	if !ok {
-		return outcome{}, notRunForm("a member with the DECIMAL %s in a place of %s", *o.v.Decimal, t)
+		return outcome{}, NotRunForm("a member with the DECIMAL %s in a place of %s", *o.v.Decimal, t)
 	}
 	o.v = v
 	return o, nil
@@ -1149,7 +1150,7 @@ func conform(o outcome, t types.Type) (outcome, error) {
 // type of each member that is not a literal. A literal takes it.
 func (ev *evaluator) commonType(es []syntax.Expr) (types.Type, error) {
 	te := *ev
-	te.ids, te.typing = anyVolatile{}, true
+	te.ids, te.typing = AnyVolatile{}, true
 	_, t, err := te.alike(es, types.Type{})
 	return t, err
 }
@@ -1167,7 +1168,7 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 	}
 	at, err := types.ArrayOf(t)
 	if err != nil {
-		return outcome{}, notRunForm("an Array of %s: %v", t, err)
+		return outcome{}, NotRunForm("an Array of %s: %v", t, err)
 	}
 	out := outcome{t: at, ok: true}
 	elems := make([]Value, len(args))
@@ -1175,7 +1176,7 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 		out.fails |= a.fails
 		out.ok = out.ok && a.ok
 		if a.ok && a.v.IsNull() {
-			return outcome{}, notRunForm("NULL in an Array")
+			return outcome{}, NotRunForm("NULL in an Array")
 		}
 		elems[i] = a.v
 	}
@@ -1190,7 +1191,7 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 // keys and of the values to their literals.
 func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) {
 	if len(e.Keys) == 0 {
-		return outcome{}, notRunForm("an empty MAP[]")
+		return outcome{}, NotRunForm("an empty MAP[]")
 	}
 	var kw, vw types.Type
 	if want.Kind() == types.Map {
@@ -1206,7 +1207,7 @@ func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) 
 	}
 	mt, err := types.MapOf(kt, vt)
 	if err != nil {
-		return outcome{}, notRunForm("a Map of %s and %s: %v", kt, vt, err)
+		return outcome{}, NotRunForm("a Map of %s and %s: %v", kt, vt, err)
 	}
 	out := outcome{t: mt, ok: true}
 	entries := make([]MapEntry, len(keys))
@@ -1214,7 +1215,7 @@ func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) 
 		out.fails |= keys[i].fails | values[i].fails
 		out.ok = out.ok && keys[i].ok && values[i].ok
 		if keys[i].ok && keys[i].v.IsNull() {
-			return outcome{}, notRunForm("a NULL key in a Map")
+			return outcome{}, NotRunForm("a NULL key in a Map")
 		}
 		entries[i] = MapEntry{Key: keys[i].v, Value: values[i].v}
 	}
@@ -1228,11 +1229,11 @@ func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) 
 		return c
 	})
 	if cerr != nil {
-		return outcome{}, notRunForm("the keys of a Map: %v", cerr)
+		return outcome{}, NotRunForm("the keys of a Map: %v", cerr)
 	}
 	for i := 1; i < len(entries); i++ {
 		if c, _ := CompareValues(entries[i-1].Key, entries[i].Key); c == 0 {
-			return outcome{}, notRunForm("a Map with a key two times")
+			return outcome{}, NotRunForm("a Map with a key two times")
 		}
 	}
 	out.v = history.MapValue(entries...)
@@ -1261,7 +1262,7 @@ func index(x, y outcome) (outcome, error) {
 	switch x.t.Kind() {
 	case types.Array:
 		if y.t.Kind() != types.Int64 && y.t.Kind() != 0 {
-			return outcome{}, notRunForm("an element %s of an Array", y.t)
+			return outcome{}, NotRunForm("an element %s of an Array", y.t)
 		}
 		et := orNull(x.t.Elem())
 		if x.ok && x.v.IsNull() {
@@ -1294,21 +1295,21 @@ func index(x, y outcome) (outcome, error) {
 		})
 		return o, cerr
 	}
-	return outcome{}, notRunForm("a subscript of %s", x.t)
+	return outcome{}, NotRunForm("a subscript of %s", x.t)
 }
 
-// sameValue reports whether a and b are the same value, as IS NOT DISTINCT
+// SameValue reports whether a and b are the same value, as IS NOT DISTINCT
 // FROM says: two NULLs are the same, and so are the NULLs in the fields of
 // Structs and in Arrays and Maps.
-func sameValue(a, b Value) bool {
+func SameValue(a, b Value) bool {
 	switch {
 	case a.IsNull() || b.IsNull():
 		return a.IsNull() && b.IsNull()
-	case kindOf(a) != kindOf(b):
+	case KindOf(a) != KindOf(b):
 		return false
 	}
 	//exhaustive:ignore
-	switch kindOf(a) {
+	switch KindOf(a) {
 	case types.JSON:
 		return jsonvalue.Equal(*a.JSON, *b.JSON)
 	case types.Array:
@@ -1321,7 +1322,7 @@ func sameValue(a, b Value) bool {
 			return false
 		}
 		for i := range x {
-			if !sameValue(x[i].Key, y[i].Key) || !sameValue(x[i].Value, y[i].Value) {
+			if !SameValue(x[i].Key, y[i].Key) || !SameValue(x[i].Value, y[i].Value) {
 				return false
 			}
 		}
@@ -1336,7 +1337,7 @@ func sameValues(a, b []Value) bool {
 		return false
 	}
 	for i := range a {
-		if !sameValue(a[i], b[i]) {
+		if !SameValue(a[i], b[i]) {
 			return false
 		}
 	}

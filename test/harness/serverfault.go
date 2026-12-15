@@ -15,6 +15,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -107,7 +110,7 @@ type scriptServer struct {
 	// run, and scenes holds the scenes that the drive counts.
 	kill   func() error
 	jumped func()
-	scenes Scenes
+	scenes check.Scenes
 }
 
 // serverLife is one life of a run on a server.
@@ -132,7 +135,7 @@ type serverLife struct {
 	// clock holds the jumps of the clock of the operating system, as the
 	// server of a life with load reads it. A jump runs after the event of
 	// the history with its number. They need the test-only build.
-	clock []clockJump
+	clock []check.ClockJump
 	// want is the event of the case where the server stops in this life,
 	// or "" when the life must end without a stop.
 	want string
@@ -249,7 +252,7 @@ const stopWait = 2 * time.Second
 // fillerOp returns batch number i that a life sends after the workers: an
 // insert of its marker, and nothing else.
 func fillerOp(i int) txOp {
-	return txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(fillerMarkers + int64(i))}}}}
+	return txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(fillerMarkers + int64(i))}}}}
 }
 
 // events returns the least number of the events of the history of the
@@ -294,7 +297,7 @@ func runServerFault(ctx context.Context, root string, run serverRun) (*Result, i
 		return nil, 0, fmt.Errorf("run the seed %s on a server, kept in %s: %w", run.seed, dir, err)
 	}
 	injected := res.Killed + jumps
-	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneStreamByteChanged, SceneCpartByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
+	for _, name := range []string{check.SceneStopOnFailedSync, check.SceneStopOnWriteError, check.SceneStopOnChecksum, check.SceneStopOnReadError, check.SceneEngineByteChanged, SceneStreamByteChanged, SceneCpartByteChanged, check.SceneCutInRequest, check.SceneCutAfterCommit} {
 		injected += int(res.Scenes[name])
 	}
 	if len(res.Violations) == 0 {
@@ -328,11 +331,11 @@ type serverLives struct {
 	long bool
 	// scenes holds the scenes of the test-only build that the server
 	// processes of the lives counted, plus CLI pagination scenes.
-	scenes Scenes
+	scenes check.Scenes
 	// cliViolations holds violations reported by osmia sql pagination runs.
-	cliViolations []Violation
+	cliViolations []history.Violation
 	// logLines holds every log line written by every server life for EL-1 checks.
-	logLines []LogLine
+	logLines []check.LogLine
 	// killed says that a kill ended the life before.
 	killed bool
 	// liveChanged holds an in-life file bit-flip applied after server_started.
@@ -369,12 +372,12 @@ func newServerLives(run serverRun, dir string) (*serverLives, error) {
 	if run.script != nil {
 		var p *planner
 		plan, p = newTxLoadWithPlanner(run.seed)
-		plan.workers = []txWorker{{entry: EntryGRPC, ops: run.script(plan, p)}}
+		plan.workers = []txWorker{{entry: history.EntryGRPC, ops: run.script(plan, p)}}
 	}
 	l := &serverLives{
 		run: run, dir: dir, dataDir: filepath.Join(dir, "data"), plan: plan, rec: &recorder{},
 		long:   testport.Enabled && run.seed.Rand(streamLongBatches).IntN(longBatchesOneIn) == 0,
-		scenes: Scenes{},
+		scenes: check.Scenes{},
 	}
 	if run.waits {
 		l.plan = l.plan.withAged()
@@ -393,7 +396,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	if err != nil {
 		return 0, err
 	}
-	res.Scenes = Scenes{}
+	res.Scenes = check.Scenes{}
 	var (
 		// frames are the WAL frames that the first life wrote.
 		frames []frameWrite
@@ -405,7 +408,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		// run, and that SIGTERM stopped it.
 		clean bool
 		// ends is what the lives did that the checks of the run need.
-		ends lifeEnds
+		ends check.LifeEnds
 	)
 	for i, life := range run.lives {
 		if life.flip != nil {
@@ -426,7 +429,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 				return 0, fmt.Errorf("change a bit of a committed file of the storage engine before life %d: %w", i, err)
 			}
 			changed, flipped = &c, &c.change
-			res.Scenes[SceneEngineByteChanged]++
+			res.Scenes[check.SceneEngineByteChanged]++
 		}
 		if life.streamFlip != nil {
 			c, err := flipStream(filepath.Join(l.dataDir, serverShardsDir), *life.streamFlip)
@@ -456,11 +459,11 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		l.logLines = append(l.logLines, stop.Lines...)
 		jumps += made
-		ends.starts = append(ends.starts, life.clockAt)
+		ends.Starts = append(ends.Starts, life.clockAt)
 		res.Scenes.Add(clockScenes(life.clock[:min(made, len(life.clock))], res.History))
 		for _, j := range life.clock[:min(made, len(life.clock))] {
 			if j.By < 0 {
-				ends.back = append(ends.back, j)
+				ends.Back = append(ends.Back, j)
 			}
 		}
 		want := life.want
@@ -468,7 +471,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			want = events.DataCorrupted("").Event()
 		}
 		stop.Want = want
-		sv := lifeViolations(i, CheckStop(stop))
+		sv := lifeViolations(i, check.CheckStop(stop))
 		res.Violations = append(res.Violations, sv...)
 		if len(sv) == 0 && stop.Stopped {
 			for _, name := range stopScenes(Life{Want: want, Disk: life.disk, Flip: life.flip}) {
@@ -490,30 +493,30 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			return 0, fmt.Errorf("life %d: %w", i, err)
 		}
 		if what != "" {
-			res.Violations = append(res.Violations, lifeViolations(i, []Violation{{Check: CheckNameEngine, Invariant: "SE-10", Message: what}})...)
+			res.Violations = append(res.Violations, lifeViolations(i, []history.Violation{{Check: history.CheckNameEngine, Invariant: "SE-10", Message: what}})...)
 		}
 		if cutTornTail(trace) {
-			res.Scenes[SceneTornTailCut]++
+			res.Scenes[check.SceneTornTailCut]++
 		}
-		res.Scenes[SceneSharedSync] += uint64(sharedSyncs(trace))
+		res.Scenes[check.SceneSharedSync] += uint64(sharedSyncs(trace))
 		if stop.Killed {
 			res.Killed++
-			ends.killed = append(ends.killed, i)
+			ends.Killed = append(ends.Killed, i)
 			if killedInGroupCommit(trace) {
-				res.Scenes[SceneKillInGroupCommit]++
+				res.Scenes[check.SceneKillInGroupCommit]++
 			}
 			if killedInCommit(trace) {
-				res.Scenes[SceneKillInCommit]++
+				res.Scenes[check.SceneKillInCommit]++
 			}
 			if killedInCheckpoint(trace) {
-				res.Scenes[SceneKillInCheckpoint]++
+				res.Scenes[check.SceneKillInCheckpoint]++
 			}
 			for _, f := range life.disk {
 				switch {
 				case f.Kill && f.Step == StepFlush:
-					res.Scenes[SceneKillInFlush]++
+					res.Scenes[check.SceneKillInFlush]++
 				case f.Kill && f.Step == StepMerge:
-					res.Scenes[SceneKillInMerge]++
+					res.Scenes[check.SceneKillInMerge]++
 				}
 			}
 			for _, name := range storeKillScenes(life.disk) {
@@ -546,15 +549,15 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends); err != nil {
 		return jumps, err
 	}
-	if ops, oerr := Ops(res.History); oerr == nil {
-		res.Violations = append(res.Violations, checkOutputLeaks(ops, res.Consumes, l.logLines)...)
+	if ops, oerr := history.Ops(res.History); oerr == nil {
+		res.Violations = append(res.Violations, check.CheckOutputLeaks(ops, res.Consumes, l.logLines)...)
 	}
 	return jumps, nil
 }
 
 // life runs life i. It returns how the server ended, the trace of its
 // disk, and the number of the jumps of the clock that it made.
-func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop, _ []traceLine, jumps int, err error) {
+func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check.Stop, _ []traceLine, jumps int, err error) {
 	tracePath := filepath.Join(l.dir, fmt.Sprintf("life-%d.trace", i))
 	injected := filepath.Join(l.dir, fmt.Sprintf("life-%d.injected", i))
 	scenes := filepath.Join(l.dir, fmt.Sprintf("life-%d.scenes", i))
@@ -568,7 +571,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	stopInTerm := false
 	if s := life.selfStop; s != nil {
 		if !testport.Enabled {
-			return Stop{}, nil, 0, errors.New("a stop of a server by itself through the hook of the server process needs the test-only build; run the tests with -tags osmiatest")
+			return check.Stop{}, nil, 0, errors.New("a stop of a server by itself through the hook of the server process needs the test-only build; run the tests with -tags osmiatest")
 		}
 		spec.SelfStop, spec.SelfStopInTerm, stopInTerm = s.file, s.inTerm, s.inTerm
 	}
@@ -584,7 +587,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	var initReqs []controlRequest
 	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm || holdPromotions {
 		if ctl, err = listenControl(); err != nil {
-			return Stop{}, nil, 0, err
+			return check.Stop{}, nil, 0, err
 		}
 		defer func() { err = errors.Join(err, ctl.close()) }()
 	}
@@ -599,7 +602,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
-		return Stop{}, nil, 0, err
+		return check.Stop{}, nil, 0, err
 	}
 	var (
 		loadErr    error
@@ -638,14 +641,14 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			// The trigger writes the marker table, so the life does not read
 			// it: the check of the changed file compares the reads of the
 			// life with those of the life before it.
-			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), []txOp{cpartTrigger(i)}, l.rec)
-			reads = slices.DeleteFunc(reads, func(op txOp) bool { return op.steps[0].SQL == selectAll(markerTable).SQL })
+			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, i, l.driver(), []txOp{cpartTrigger(i)}, l.rec)
+			reads = slices.DeleteFunc(reads, func(op txOp) bool { return op.steps[0].SQL == selectAll(check.MarkerTable).SQL })
 			if loadErr == nil && p.waitExit(cpartStopWait) {
 				reads = nil
 			}
 		}
 		if loadErr == nil && len(reads) > 0 {
-			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), reads, l.rec)
+			loadErr = sendAll(ctx, p.addr, history.EntryHTTPJSON, i, l.driver(), reads, l.rec)
 		}
 		if loadErr == nil && (life.engineFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil || life.cpartFlip != nil) {
 			// A changed bit that no request of the life read can land in the
@@ -672,7 +675,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 				} else {
 					l.cliViolations = append(l.cliViolations, cliVs...)
 					if pastLimit {
-						l.scenes[SceneSQLCLIPaginationPastSnapshotLimit]++
+						l.scenes[check.SceneSQLCLIPaginationPastSnapshotLimit]++
 					}
 				}
 			}
@@ -684,7 +687,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			} else {
 				l.cliViolations = append(l.cliViolations, cliVs...)
 				if interrupted {
-					l.scenes[SceneDLQCLIInterrupted]++
+					l.scenes[check.SceneDLQCLIInterrupted]++
 				}
 			}
 		}
@@ -695,7 +698,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 			} else {
 				l.cliViolations = append(l.cliViolations, cliVs...)
 				if wrote {
-					l.scenes[SceneSkipSQLCLI]++
+					l.scenes[check.SceneSkipSQLCLI]++
 				}
 			}
 		}
@@ -707,7 +710,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		// The life waits for the stop, so that SIGTERM does not begin a stop
 		// before the fault lands. A server that does not stop then gets
 		// SIGTERM, and the stop check reports it.
-		err := sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
+		err := sendAll(ctx, p.addr, history.EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
 		if !p.waitExit(stopWait) {
 			loadErr = err
 		}
@@ -725,16 +728,16 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	}
 	stop, ran, err := endServer(p, l.dir, i, endSig)
 	if err = errors.Join(loadErr, err); err != nil {
-		return Stop{}, nil, 0, err
+		return check.Stop{}, nil, 0, err
 	}
 	stop.Terminated = terminated && ran && stop.Stopped
 	trace, err := readTrace(tracePath)
 	if err != nil {
-		return Stop{}, nil, 0, err
+		return check.Stop{}, nil, 0, err
 	}
 	counted, err := readScenes(scenes)
 	if err != nil {
-		return Stop{}, nil, 0, err
+		return check.Stop{}, nil, 0, err
 	}
 	l.scenes.Add(counted)
 	return stop, trace, jumps, nil
@@ -761,13 +764,13 @@ func readySelfStop(p *serverProcess, s *selfStop) error {
 // the history h while it served: no request of the life has an outcome that
 // is not known, or was refused with LEADER_UNAVAILABLE, as a server that
 // starts or stops refuses a request.
-func answeredAll(h []Event, life int) (bool, error) {
-	ops, err := Ops(h)
+func answeredAll(h []history.Event, life int) (bool, error) {
+	ops, err := history.Ops(h)
 	if err != nil {
 		return false, fmt.Errorf("read the history: %w", err)
 	}
 	for _, op := range ops {
-		if op.Request != nil && op.Request.Life == life && (op.Outcome == Unknown || op.Reason == reasons.LeaderUnavailable.Reason()) {
+		if op.Request != nil && op.Request.Life == life && (op.Outcome == history.Unknown || op.Reason == reasons.LeaderUnavailable.Reason()) {
 			return false, nil
 		}
 	}
@@ -860,7 +863,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}()
 	}
 	setupBefore := len(l.rec.history())
-	if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), l.plan.setup, l.rec); err != nil {
+	if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), l.plan.setup, l.rec); err != nil {
 		return 0, err
 	}
 	// The fault of the life can land during the setup. A jump of the clock
@@ -869,7 +872,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 	stops := fault || len(life.clock) > 0
 	if len(l.run.defects) == 0 {
 		for _, ev := range l.rec.history()[setupBefore:] {
-			if ev.Type != typeInvoke && ev.Type != typeStep && ev.Type != string(OK) && (!stops || !p.waitExit(stopWait)) {
+			if ev.Type != history.TypeInvoke && ev.Type != history.TypeStep && ev.Type != string(history.OK) && (!stops || !p.waitExit(stopWait)) {
 				return 0, fmt.Errorf("the setup of the load did not succeed: %s", ev.Error)
 			}
 		}
@@ -900,18 +903,18 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}
 	}
 	if life.cut != cutNone && !cutLanded(l.rec.history(), life.cut) {
-		if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{cutFiller(l.fillers, life.cut)}, l.rec); err != nil {
 			return 0, err
 		}
 		l.fillers++
 	}
 	if life.streamSeed && !l.exited(p) {
-		if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamSeedOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{streamSeedOp()}, l.rec); err != nil {
 			return 0, err
 		}
 	}
 	if life.compactStream && !l.exited(p) {
-		if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamCompactTruncateOp()}, l.rec); err != nil {
+		if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{streamCompactTruncateOp()}, l.rec); err != nil {
 			return 0, err
 		}
 		stuck, err := driveCompactStreamConsumer(ctx, p.addr, 0, l.driver()+1, l.rec)
@@ -924,12 +927,12 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			// server lose the events of the Consumer, and the checks of the
 			// run report what the defect broke.
 			if len(l.run.defects) == 0 {
-				return 0, fmt.Errorf("the Consumer %s has no event to deliver before %d ACKs succeeded, so no segment of the Stream %s becomes compactable, and the fault of the life cannot land", cwWorkName, compactAcks, cwWorkStream)
+				return 0, fmt.Errorf("the Consumer %s has no event to deliver before %d ACKs succeeded, so no segment of the Stream %s becomes compactable, and the fault of the life cannot land", check.CwWorkName, compactAcks, check.CwWorkStream)
 			}
 			fault = false
 		}
 		if !l.exited(p) {
-			if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
+			if err := sendAll(ctx, p.addr, history.EntryGRPC, 0, l.driver(), []txOp{streamCompactCheckpointOp(0)}, l.rec); err != nil {
 				return 0, err
 			}
 		}
@@ -953,7 +956,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 // which come before the kill, and sends no batch to a process that a kill
 // ended.
 func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLife, injected string) error {
-	c, err := newServerClient(p.addr, EntryGRPC)
+	c, err := newServerClient(p.addr, history.EntryGRPC)
 	if err != nil {
 		return err
 	}
@@ -992,13 +995,13 @@ func (l *serverLives) fillerOpFor(life serverLife, i int) txOp {
 		if f.Step == "" && f.File == ".seg" {
 			m := fillerMarkers + int64(i)
 			return txOp{
-				method: MethodExecuteTx,
-				steps: []Step{
+				method: history.MethodExecuteTx,
+				steps: []history.Step{
 					{
-						SQL:    "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)",
-						Params: []Value{StringValue(eventTypes[0]), BytesValue([]byte(eventTag(m, 0) + strings.Repeat("s", 1600)))},
+						SQL:    "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)",
+						Params: []history.Value{history.StringValue(eventTypes[0]), history.BytesValue([]byte(check.EventTag(m, 0) + strings.Repeat("s", 1600)))},
 					},
-					markerStep(m),
+					check.MarkerStep(m),
 				},
 			}
 		}
@@ -1040,12 +1043,12 @@ const maxForwardJump = vfs.StallLimit / 2
 // the load plan with the seed s: 2 to 6 jumps, after events of the history
 // of the setup and the workers. One jump is forward, and the others go
 // back. A jump back is at least one second.
-func serverClockPlan(s Seed, plan txLoad) []clockJump {
+func serverClockPlan(s Seed, plan txLoad) []check.ClockJump {
 	r := s.Rand(StreamFaults)
 	n := 2 + r.IntN(5)
 	events := plan.events()
 	forward := r.IntN(n)
-	jumps := make([]clockJump, n)
+	jumps := make([]check.ClockJump, n)
 	for i := range jumps {
 		jumps[i].At = 1 + r.IntN(events-1)
 		if i == forward {
@@ -1064,7 +1067,7 @@ func serverClockPlan(s Seed, plan txLoad) []clockJump {
 type serverClock struct {
 	control *control
 	// jumps are the jumps that are not made yet, in order.
-	jumps []clockJump
+	jumps []check.ClockJump
 	// now is the time of the clock after the last jump, or zero before the
 	// first. Before the first jump, the clock of the server is the clock of
 	// the operating system. high is the latest time of the clock so far, from
@@ -1131,15 +1134,15 @@ func (c *serverClock) forward(d time.Duration) {
 // clockScenes returns the scenes of the jumps of the clock made: a jump
 // back after which a request starts, so that the leader reads the clock
 // again, and the reading is before the reading before it.
-func clockScenes(made []clockJump, h []Event) Scenes {
-	s := Scenes{}
+func clockScenes(made []check.ClockJump, h []history.Event) check.Scenes {
+	s := check.Scenes{}
 	for _, j := range made {
 		if j.By >= 0 {
 			continue
 		}
 		for _, ev := range h[min(j.At, len(h)):] {
-			if ev.Type == typeInvoke {
-				s[SceneClockBack]++
+			if ev.Type == history.TypeInvoke {
+				s[check.SceneClockBack]++
 				break
 			}
 		}
@@ -1318,9 +1321,9 @@ const cpartStopWait = 2 * time.Second
 // the markers of fillerOp, and above those of the load.
 func cpartTrigger(life int) txOp {
 	m := fillerMarkers - 1 - int64(life)
-	return txOp{method: MethodExecuteTx, steps: []Step{
+	return txOp{method: history.MethodExecuteTx, steps: []history.Step{
 		{SQL: "UPDATE " + clGlob + " SET n = n WHERE id % 4 = 0"},
-		markerStep(m),
+		check.MarkerStep(m),
 	}}
 }
 
@@ -1329,7 +1332,7 @@ func cpartTrigger(life int) txOp {
 // the header, the directory, or the footer would stop the server at the
 // open of the file, before any rewrite reads a chunk.
 func flipCpart(shardsDir string, f Flip) (engineChange, error) {
-	paths, err := filepath.Glob(filepath.Join(shardsDir, "*", columnarStoreDir, "*"+cpartSuffix))
+	paths, err := filepath.Glob(filepath.Join(shardsDir, "*", check.ColumnarStoreDir, "*"+check.CpartSuffix))
 	if err != nil {
 		return engineChange{}, err
 	}

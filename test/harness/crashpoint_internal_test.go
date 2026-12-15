@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 )
 
@@ -43,7 +45,7 @@ func TestCrashPointRunChecksEveryBoundary(t *testing.T) {
 	if len(res.Violations) > 0 {
 		t.Errorf("the crash points found %v", res.Violations)
 	}
-	if points < 2 || res.Scenes[SceneTableAndStream] == 0 {
+	if points < 2 || res.Scenes[check.SceneTableAndStream] == 0 {
 		t.Errorf("the run checked %d crash points, and counted the scenes %v, want the boundaries of a recording with entries", points, res.Scenes)
 	}
 }

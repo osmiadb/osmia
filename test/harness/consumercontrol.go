@@ -7,9 +7,11 @@ import (
 	"math/rand/v2"
 	"net"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
@@ -45,35 +47,6 @@ import (
 // of the Consumers (ControlRecord). Its batches and Queries go to the
 // history as the other requests do.
 
-// ConsumeControl is the kind of the records of the Consumers of a PAUSE or
-// a RESUME that the controller sent.
-const ConsumeControl = "control"
-
-// The actions and the kinds of the targets of Control.
-const (
-	actionPause  = "PAUSE"
-	actionResume = "RESUME"
-	kindConsumer = "CONSUMER"
-	kindQueue    = "QUEUE"
-)
-
-// ControlRecord is a PAUSE or a RESUME that the controller sent with
-// Control: its action, the kind of its target, when it started, and its
-// answer. Invoked is the number of the events of the history, and Before the
-// number of the records of the Consumers, when the controller sent it. The
-// record itself comes after the answer.
-type ControlRecord struct {
-	Action  string  `json:"action"`
-	Kind    string  `json:"kind"`
-	Invoked int     `json:"invoked"`
-	Before  int     `json:"before"`
-	Outcome Outcome `json:"outcome"`
-	Count   uint64  `json:"count,omitempty"`
-	Changed bool    `json:"changed,omitempty"`
-	Reason  string  `json:"reason,omitempty"`
-	Error   string  `json:"error,omitempty"`
-}
-
 // pauseTarget is a Consumer or a Queue that the controller pauses: the kind
 // and the name of its target, the tenant ref and the Stream of the events
 // that it emits to the target while it is paused, and dlq, which says that
@@ -87,14 +60,14 @@ type pauseTarget struct {
 // c_work, whose Streams have TENANT KEY, ev_q, which has TENANT KEY and two
 // workers, one of them for one tenant, and ev_gq, which has none.
 var pauseTargets = []pauseTarget{
-	{kind: kindConsumer, name: cwFanName, tenant: firstTenant, stream: cwFanStream},
-	{kind: kindConsumer, name: cwWorkName, tenant: firstTenant, stream: cwWorkStream},
-	{kind: kindQueue, name: queueName, tenant: firstTenant, stream: queueName, dlq: true},
-	{kind: kindQueue, name: gqueueName, stream: gqueueName},
+	{kind: check.KindConsumer, name: check.CwFanName, tenant: check.FirstTenant, stream: check.CwFanStream},
+	{kind: check.KindConsumer, name: check.CwWorkName, tenant: check.FirstTenant, stream: check.CwWorkStream},
+	{kind: check.KindQueue, name: check.QueueName, tenant: check.FirstTenant, stream: check.QueueName, dlq: true},
+	{kind: check.KindQueue, name: check.GqueueName, stream: check.GqueueName},
 }
 
 // idleTarget is c_idle, which the controller pauses for the whole load.
-var idleTarget = pauseTarget{kind: kindConsumer, name: cwIdleName}
+var idleTarget = pauseTarget{kind: check.KindConsumer, name: check.CwIdleName}
 
 // The pace of the controller. pauseCycles is the most cycles of a life,
 // pauseHold the shortest time for which a cycle holds its target paused
@@ -112,43 +85,22 @@ const (
 // apart from the streams of the workers of the Consumers.
 const streamPauseControl = streamConsumerWorkers + 1<<16
 
-// The SQL of the reads of the state of a Consumer and of a Queue.
-const (
-	consumerStatsSQL = "SELECT state, paused_at FROM system.consumer_stats WHERE consumer_name = '"
-	queueStatsSQL    = "SELECT state, paused_at FROM system.queue_stats WHERE queue_name = '"
-)
-
 // pauseStatsOp returns the Query of the state and of paused_at of the
 // Consumer or the Queue name of the kind kind.
 func pauseStatsOp(kind, name string) txOp {
-	sql := consumerStatsSQL
-	if kind == kindQueue {
-		sql = queueStatsSQL
-	}
-	return txOp{method: MethodQuery, steps: []Step{{SQL: sql + name + "'"}}}
-}
-
-// pauseStatsTarget returns the Consumer or the Queue whose state the
-// statement sql of pauseStatsOp reads.
-func pauseStatsTarget(sql string) (string, bool) {
-	for _, prefix := range []string{consumerStatsSQL, queueStatsSQL} {
-		if rest, ok := strings.CutPrefix(sql, prefix); ok {
-			return strings.TrimSuffix(rest, "'"), true
-		}
-	}
-	return "", false
+	return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: check.PauseStatsSQL(kind, name)}}}
 }
 
 // pauseStatsReads returns the Queries of the state of each Consumer and
 // each Queue of the load, which the last life reads.
 func pauseStatsReads() []txOp {
 	var ops []txOp
-	for _, c := range consumerSpecs {
-		ops = append(ops, pauseStatsOp(kindConsumer, c.name))
+	for _, c := range check.ConsumerSpecs {
+		ops = append(ops, pauseStatsOp(check.KindConsumer, c.Name))
 	}
-	for _, q := range loadQueues {
-		if q.queue {
-			ops = append(ops, pauseStatsOp(kindQueue, q.name))
+	for _, q := range check.LoadQueues {
+		if q.Queue {
+			ops = append(ops, pauseStatsOp(check.KindQueue, q.Name))
 		}
 	}
 	return ops
@@ -170,7 +122,7 @@ type pauseController struct {
 // the history, against the server at addr, until loadDone is set and it
 // resumed every target.
 func runPauseController(ctx context.Context, addr string, life, w int, seed Seed, rec *recorder, loadDone *atomic.Bool) error {
-	client, err := newServerClient(addr, EntryGRPC)
+	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return err
 	}
@@ -179,7 +131,7 @@ func runPauseController(ctx context.Context, addr string, life, w int, seed Seed
 		w: w, life: life, rng: seed.Rand(streamPauseControl), rec: rec, client: client,
 		p: &planner{markers: consumerMarkers + int64(len(consumerWorkerOf))*consumerMarkerSpan},
 	}
-	if _, err := pc.control(ctx, actionPause, idleTarget); err != nil {
+	if _, err := pc.control(ctx, check.ActionPause, idleTarget); err != nil {
 		return err
 	}
 	for range pauseCycles {
@@ -195,7 +147,7 @@ func runPauseController(ctx context.Context, addr string, life, w int, seed Seed
 		<-clock.NewTimer(clock.Real{}, pauseGap).C()
 	}
 	for _, t := range append(slices.Clone(pauseTargets), idleTarget) {
-		if _, err := pc.control(ctx, actionResume, t); err != nil {
+		if _, err := pc.control(ctx, check.ActionResume, t); err != nil {
 			return err
 		}
 	}
@@ -209,19 +161,19 @@ func (pc *pauseController) wait(d time.Duration) {
 
 // cycle pauses t, sends the requests of a paused target, and resumes it.
 func (pc *pauseController) cycle(ctx context.Context, t pauseTarget) error {
-	r, err := pc.control(ctx, actionPause, t)
-	if err != nil || r.Outcome != OK {
+	r, err := pc.control(ctx, check.ActionPause, t)
+	if err != nil || r.Outcome != history.OK {
 		return err
 	}
 	if pc.rng.IntN(3) == 0 {
-		if _, err := pc.control(ctx, actionPause, t); err != nil {
+		if _, err := pc.control(ctx, check.ActionPause, t); err != nil {
 			return err
 		}
 	}
-	ops := []txOp{pauseStatsOp(t.kind, t.name), pc.p.eventsOf(t.tenant, t.stream, cwJobType, 1+pc.rng.IntN(pauseEvents), 8, "")}
+	ops := []txOp{pauseStatsOp(t.kind, t.name), pc.p.eventsOf(t.tenant, t.stream, check.CwJobType, 1+pc.rng.IntN(pauseEvents), 8, "")}
 	if t.dlq {
-		insert := txOp{method: MethodExecuteTx, tenant: t.tenant, steps: pc.p.markedIn(t.tenant, []Step{pc.p.dlqInsertStep(pc.rng, t.name, 1)})}
-		redrive := txOp{method: MethodExecuteTx, tenant: t.tenant, steps: pc.p.markedIn(t.tenant, []Step{{SQL: "REDRIVE FROM dead_letters(" + t.name + ") WHERE type = '" + cwJobType + "'"}})}
+		insert := txOp{method: history.MethodExecuteTx, tenant: t.tenant, steps: pc.p.markedIn(t.tenant, []history.Step{pc.p.dlqInsertStep(pc.rng, t.name, 1)})}
+		redrive := txOp{method: history.MethodExecuteTx, tenant: t.tenant, steps: pc.p.markedIn(t.tenant, []history.Step{{SQL: "REDRIVE FROM dead_letters(" + t.name + ") WHERE type = '" + check.CwJobType + "'"}})}
 		ops = append(ops, insert, redrive)
 	}
 	if err := pc.send(ctx, ops...); err != nil {
@@ -231,11 +183,11 @@ func (pc *pauseController) cycle(ctx context.Context, t pauseTarget) error {
 	if err := pc.send(ctx, pauseStatsOp(t.kind, t.name)); err != nil {
 		return err
 	}
-	if _, err := pc.control(ctx, actionResume, t); err != nil {
+	if _, err := pc.control(ctx, check.ActionResume, t); err != nil {
 		return err
 	}
 	if pc.rng.IntN(3) == 0 {
-		if _, err := pc.control(ctx, actionResume, t); err != nil {
+		if _, err := pc.control(ctx, check.ActionResume, t); err != nil {
 			return err
 		}
 	}
@@ -253,7 +205,7 @@ func (pc *pauseController) send(ctx context.Context, ops ...txOp) error {
 }
 
 // control sends action of t with Control, and records it.
-func (pc *pauseController) control(ctx context.Context, action string, t pauseTarget) (*ControlRecord, error) {
+func (pc *pauseController) control(ctx context.Context, action string, t pauseTarget) (*history.ControlRecord, error) {
 	return sendControl(ctx, pc.client.db, pc.rec, pc.w, pc.life, action, t.kind, t.name)
 }
 
@@ -261,15 +213,15 @@ func (pc *pauseController) control(ctx context.Context, action string, t pauseTa
 // through db, and records it as the worker w of the life life.
 func sendControl(ctx context.Context, db interface {
 	Control(context.Context, *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error)
-}, rec *recorder, w, life int, action, kind, name string) (*ControlRecord, error) {
-	r := &ControlRecord{Action: action, Kind: kind, Invoked: rec.position(), Before: rec.consumeCount()}
+}, rec *recorder, w, life int, action, kind, name string) (*history.ControlRecord, error) {
+	r := &history.ControlRecord{Action: action, Kind: kind, Invoked: rec.position(), Before: rec.consumeCount()}
 	res, err := db.Control(ctx, &osmiav1.ControlRequest{Sql: action + " " + kind + " " + name})
 	o, _, reason, oerr := outcomeOf(err)
 	if oerr != nil {
 		return nil, fmt.Errorf("worker %d: %s %s %s: %w", w, action, kind, name, oerr)
 	}
 	if dial := (*net.OpError)(nil); errors.As(err, &dial) && dial.Op == "dial" {
-		o = Fail
+		o = history.Fail
 	}
 	r.Outcome, r.Reason = o, reason
 	if err != nil {
@@ -277,6 +229,6 @@ func sendControl(ctx context.Context, db interface {
 	} else {
 		r.Count, r.Changed = res.GetCount(), res.GetChanged()
 	}
-	rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeControl, Consumer: name, Control: r})
+	rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeControl, Consumer: name, Control: r})
 	return r, nil
 }

@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 )
 
@@ -46,7 +48,7 @@ func TestRunFaultsReportsAnIgnoredFailedFsync(t *testing.T) {
 // harness reports SH-4 for the CommitLog, TX-1 for the lost writes, or the
 // stop of the server that finds the break.
 func TestRunFaultsReportsCommitLogDropsSecondShard(t *testing.T) {
-	checkDefect(t, "commitlog_drops_second_shard", violationKind{name: "SH-4, TX-1, or a stop with the exit code 1", is: func(v Violation) bool {
-		return v.Invariant == "SH-4" || v.Invariant == "TX-1" || (v.Check == CheckNameStop && strings.Contains(v.Message, "code 1"))
+	checkDefect(t, "commitlog_drops_second_shard", violationKind{name: "SH-4, TX-1, or a stop with the exit code 1", is: func(v history.Violation) bool {
+		return v.Invariant == "SH-4" || v.Invariant == "TX-1" || (v.Check == history.CheckNameStop && strings.Contains(v.Message, "code 1"))
 	}}, serverScript(setupOnly))
 }

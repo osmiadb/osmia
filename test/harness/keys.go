@@ -6,6 +6,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/history"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -15,7 +19,7 @@ import (
 // statements of a batch. A Transaction that decides its writes from its reads
 // has none, except committing online-ALTER straddles which get a key and a
 // post-commit duplicate replay. Half of the keys have an explicit TTL of
-// longTTLSeconds, and the others the default TTL of an hour.
+// check.LongTTLSeconds, and the others the default TTL of an hour.
 //
 // The client sends a request with a key again, with the same key, the same
 // TTL, and the same statements, as these clients do:
@@ -26,7 +30,7 @@ import (
 //   - two clients send it at about the same time: two workers have it at
 //     the same place among their requests (a twin);
 //   - in about one load in lateOneIn, a client sends a request with the short
-//     TTL of shortTTLSeconds, waits lateWait, sends a clock-advance probe to
+//     TTL of check.ShortTTLSeconds, waits lateWait, sends a clock-advance probe to
 //     the same target shard (tenanted Data Shard, Meta DDL, or shard_0), and
 //     then either resends the same request or reuses the expired key with a
 //     fresh marker, the long TTL, and a duplicate resend (M == 2). The two
@@ -43,23 +47,15 @@ const (
 	twinOneIn        = 4
 	otherTenantOneIn = 4
 	maxResends       = 3
-	longTTLSeconds   = 2 * 60 * 60
-	shortTTLSeconds  = 1
 	lateOneIn        = 8
-	lateWait         = shortTTLSeconds*time.Second + 200*time.Millisecond
+	lateWait         = check.ShortTTLSeconds*time.Second + 200*time.Millisecond
 )
-
-// longTTL is the shortest TTL that outlasts every run: a run lasts seconds
-// of leader time, and a jump of the clock of a server goes forward by at
-// most maxForwardJump. The checks take the record of such a key for valid
-// in the whole run.
-const longTTL = time.Hour
 
 // opMarker returns the marker of op, from a DDL marker idempotency key or from
 // the insert of a marker at the end of op.
 func opMarker(op txOp) (m int64, ok bool) {
 	if op.tenant == "" {
-		if m, ok := parseDDLMarker(op.key); ok {
+		if m, ok := check.ParseDDLMarker(op.key); ok {
 			return m, true
 		}
 	}
@@ -67,7 +63,7 @@ func opMarker(op txOp) (m int64, ok bool) {
 		return 0, false
 	}
 	last := op.steps[len(op.steps)-1]
-	if !isMarkerInsert(last.SQL) || len(last.Params) != 1 || last.Params[0].Int64 == nil {
+	if !check.IsMarkerInsert(last.SQL) || len(last.Params) != 1 || last.Params[0].Int64 == nil {
 		return 0, false
 	}
 	return *last.Params[0].Int64, true
@@ -75,24 +71,24 @@ func opMarker(op txOp) (m int64, ok bool) {
 
 // ttlProbeFor returns a clock-advance probe routed to the same shard as op,
 // waiting lateWait before committing so the target shard's LeaderClock moves
-// past shortTTLSeconds.
+// past check.ShortTTLSeconds.
 func (p *planner) ttlProbeFor(op txOp) txOp {
 	if op.tenant == "" {
-		if _, isDDL := parseDDLMarker(op.key); isDDL {
-			probe := p.ddlOp([]Step{{SQL: "CREATE TABLE IF NOT EXISTS " + markerTable + " (id INT64, PRIMARY KEY (id))"}})
+		if _, isDDL := check.ParseDDLMarker(op.key); isDDL {
+			probe := p.ddlOp([]history.Step{{SQL: "CREATE TABLE IF NOT EXISTS " + check.MarkerTable + " (id INT64, PRIMARY KEY (id))"}})
 			probe.wait = lateWait
 			return probe
 		}
-		return txOp{method: MethodExecuteTx, steps: p.marked(nil), wait: lateWait}
+		return txOp{method: history.MethodExecuteTx, steps: p.marked(nil), wait: lateWait}
 	}
-	return txOp{method: MethodExecuteTx, tenant: op.tenant, steps: p.markedIn(op.tenant, nil), wait: lateWait}
+	return txOp{method: history.MethodExecuteTx, tenant: op.tenant, steps: p.markedIn(op.tenant, nil), wait: lateWait}
 }
 
 // committingStraddle reports whether straddle is a planned interactive
 // Transaction across ALTER TABLE that is expected to commit cleanly.
 func committingStraddle(straddle string) bool {
 	switch straddle {
-	case StraddleDisjointWrite, StraddleIndexDisjointWrite, StraddleUnusedPartWrite:
+	case check.StraddleDisjointWrite, check.StraddleIndexDisjointWrite, check.StraddleUnusedPartWrite:
 		return true
 	}
 	return false
@@ -124,9 +120,9 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 		var ops []txOp
 		for _, op := range l.workers[w].ops {
 			if op.planned {
-				if committingStraddle(op.straddle) && op.method == MethodTransaction && op.key == "" {
+				if committingStraddle(op.straddle) && op.method == history.MethodTransaction && op.key == "" {
 					op.key = fmt.Sprintf("key-straddle-%d-%d", w, len(ops))
-					op.ttlSeconds = longTTLSeconds
+					op.ttlSeconds = check.LongTTLSeconds
 					replay := op
 					replay.between = nil
 					replay.straddle = ""
@@ -138,7 +134,7 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 				continue
 			}
 			m, marked := opMarker(op)
-			_, isDDL := parseDDLMarker(op.key)
+			_, isDDL := check.ParseDDLMarker(op.key)
 			if isDDL && op.tenant != "" {
 				isDDL = false
 			}
@@ -151,20 +147,20 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 			if !isDDL {
 				op.key = keyFor(rng, m, op.tenant, tenants)
 			}
-			if op.method == MethodTransaction && rng.IntN(2) == 0 {
-				op.fingerprint = fingerprintFor(op.key, 0)
+			if op.method == history.MethodTransaction && rng.IntN(2) == 0 {
+				op.fingerprint = check.FingerprintFor(op.key, 0)
 			}
 			tenants[op.key] = append(tenants[op.key], op.tenant)
 			if rng.IntN(2) == 0 {
-				op.ttlSeconds = longTTLSeconds
+				op.ttlSeconds = check.LongTTLSeconds
 			}
 			if late && !op.rollback {
 				late = false
-				op.ttlSeconds = shortTTLSeconds
+				op.ttlSeconds = check.ShortTTLSeconds
 				probe := p.ttlProbeFor(op)
 				if !isDDL && rng.IntN(2) == 0 {
 					// Fresh-marker Epoch-2 reuse + duplicate resend (M == 2).
-					var steps2 []Step
+					var steps2 []history.Step
 					if op.tenant != "" {
 						steps2 = p.markedIn(op.tenant, nil)
 					} else {
@@ -174,7 +170,7 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 						method:     op.method,
 						tenant:     op.tenant,
 						key:        op.key,
-						ttlSeconds: longTTLSeconds,
+						ttlSeconds: check.LongTTLSeconds,
 						steps:      steps2,
 					}
 					ops = append(ops, op, probe, op2, op2)
@@ -217,25 +213,25 @@ func (p *planner) addReuseProbes(rng *rand.Rand, l *txLoad, workers []int) {
 	if len(p.tenants) > 0 && rng.IntN(2) == 0 {
 		sqlTenant = p.tenants[rng.IntN(len(p.tenants))]
 	}
-	var sqlBaseSteps, sqlReuseSteps []Step
+	var sqlBaseSteps, sqlReuseSteps []history.Step
 	if sqlTenant != "" {
 		sqlBaseSteps = p.markedIn(sqlTenant, nil)
-		sqlReuseSteps = p.markedIn(sqlTenant, []Step{{SQL: "SELECT 1"}})
+		sqlReuseSteps = p.markedIn(sqlTenant, []history.Step{{SQL: "SELECT 1"}})
 	} else {
 		sqlBaseSteps = p.marked(nil)
-		sqlReuseSteps = p.marked([]Step{{SQL: "SELECT 1"}})
+		sqlReuseSteps = p.marked([]history.Step{{SQL: "SELECT 1"}})
 	}
 	sqlKey := fmt.Sprintf("key-reuse-sql-%d", p.markers)
 	pairs = append(pairs, []txOp{
-		{method: MethodExecuteTx, tenant: sqlTenant, key: sqlKey, ttlSeconds: longTTLSeconds, steps: sqlBaseSteps},
-		{method: MethodExecuteTx, tenant: sqlTenant, key: sqlKey, ttlSeconds: longTTLSeconds, steps: sqlReuseSteps, failsWith: reused},
+		{method: history.MethodExecuteTx, tenant: sqlTenant, key: sqlKey, ttlSeconds: check.LongTTLSeconds, steps: sqlBaseSteps},
+		{method: history.MethodExecuteTx, tenant: sqlTenant, key: sqlKey, ttlSeconds: check.LongTTLSeconds, steps: sqlReuseSteps, failsWith: reused},
 	})
 
 	// 2. Different TTLSeconds on ExecuteTx (shard_0 marker-only batch).
-	ttlBase := txOp{method: MethodExecuteTx, ttlSeconds: longTTLSeconds, steps: p.marked(nil)}
+	ttlBase := txOp{method: history.MethodExecuteTx, ttlSeconds: check.LongTTLSeconds, steps: p.marked(nil)}
 	ttlBase.key = fmt.Sprintf("key-reuse-ttl-%d", p.markers)
 	ttlReuse := ttlBase
-	ttlReuse.ttlSeconds = longTTLSeconds + 60
+	ttlReuse.ttlSeconds = check.LongTTLSeconds + 60
 	ttlReuse.failsWith = reused
 	pairs = append(pairs, []txOp{ttlBase, ttlReuse})
 
@@ -244,7 +240,7 @@ func (p *planner) addReuseProbes(rng *rand.Rand, l *txLoad, workers []int) {
 	if len(p.tenants) > 0 && rng.IntN(2) == 0 {
 		txTenant = p.tenants[rng.IntN(len(p.tenants))]
 	}
-	var txBaseSteps, txReuseSteps []Step
+	var txBaseSteps, txReuseSteps []history.Step
 	if txTenant != "" {
 		txBaseSteps = p.markedIn(txTenant, nil)
 		txReuseSteps = p.markedIn(txTenant, nil)
@@ -254,19 +250,19 @@ func (p *planner) addReuseProbes(rng *rand.Rand, l *txLoad, workers []int) {
 	}
 	txKey := fmt.Sprintf("key-reuse-tx-%d", p.markers)
 	pairs = append(pairs, []txOp{
-		{method: MethodTransaction, tenant: txTenant, key: txKey, ttlSeconds: longTTLSeconds, steps: txBaseSteps},
-		{method: MethodExecuteTx, tenant: txTenant, key: txKey, ttlSeconds: longTTLSeconds, steps: txReuseSteps, failsWith: reused},
+		{method: history.MethodTransaction, tenant: txTenant, key: txKey, ttlSeconds: check.LongTTLSeconds, steps: txBaseSteps},
+		{method: history.MethodExecuteTx, tenant: txTenant, key: txKey, ttlSeconds: check.LongTTLSeconds, steps: txReuseSteps, failsWith: reused},
 	})
 
 	// 4. Meta-shard DDL key reuse (different TTL or different conditional DDL SQL).
-	ddlBase := p.ddlOp([]Step{{SQL: "CREATE TABLE IF NOT EXISTS " + markerTable + " (id INT64, PRIMARY KEY (id))"}})
-	ddlBase.ttlSeconds = longTTLSeconds
+	ddlBase := p.ddlOp([]history.Step{{SQL: "CREATE TABLE IF NOT EXISTS " + check.MarkerTable + " (id INT64, PRIMARY KEY (id))"}})
+	ddlBase.ttlSeconds = check.LongTTLSeconds
 	ddlReuse := ddlBase
 	ddlReuse.failsWith = reused
 	if rng.IntN(2) == 0 {
-		ddlReuse.ttlSeconds = longTTLSeconds + 60
+		ddlReuse.ttlSeconds = check.LongTTLSeconds + 60
 	} else {
-		ddlReuse.steps = []Step{{SQL: "CREATE TABLE IF NOT EXISTS t0 (k INT64, PRIMARY KEY (k))"}}
+		ddlReuse.steps = []history.Step{{SQL: "CREATE TABLE IF NOT EXISTS t0 (k INT64, PRIMARY KEY (k))"}}
 	}
 	pairs = append(pairs, []txOp{ddlBase, ddlReuse})
 
@@ -277,23 +273,14 @@ func (p *planner) addReuseProbes(rng *rand.Rand, l *txLoad, workers []int) {
 		fpTenant = p.tenants[rng.IntN(len(p.tenants))]
 	}
 	fpKey := fmt.Sprintf("key-reuse-fp-%d", p.markers)
-	fpBase := txOp{method: MethodTransaction, tenant: fpTenant, key: fpKey, ttlSeconds: longTTLSeconds, fingerprint: fingerprintFor(fpKey, 0), steps: p.markedIn(fpTenant, nil)}
-	fpReuse := txOp{method: MethodTransaction, tenant: fpTenant, key: fpKey, ttlSeconds: longTTLSeconds, fingerprint: fingerprintFor(fpKey, 1), steps: p.markedIn(fpTenant, nil), failsWith: reused}
+	fpBase := txOp{method: history.MethodTransaction, tenant: fpTenant, key: fpKey, ttlSeconds: check.LongTTLSeconds, fingerprint: check.FingerprintFor(fpKey, 0), steps: p.markedIn(fpTenant, nil)}
+	fpReuse := txOp{method: history.MethodTransaction, tenant: fpTenant, key: fpKey, ttlSeconds: check.LongTTLSeconds, fingerprint: check.FingerprintFor(fpKey, 1), steps: p.markedIn(fpTenant, nil), failsWith: reused}
 	pairs = append(pairs, []txOp{fpBase, fpReuse})
 
 	for idx, pair := range pairs {
 		w := workers[idx%len(workers)]
 		l.workers[w].ops = append(l.workers[w].ops, pair...)
 	}
-}
-
-// fingerprintMarker begins each idempotency_fingerprint of the load, which
-// EL-1 checks: no error and no log line holds it.
-const fingerprintMarker = "osmia_harness_secret_fp_el1_"
-
-// fingerprintFor returns the idempotency_fingerprint number n of the key.
-func fingerprintFor(key string, n int) string {
-	return fmt.Sprintf("%s%d_%s", fingerprintMarker, n, key)
 }
 
 // keyFor returns the key of the transaction with the marker m and the tenant

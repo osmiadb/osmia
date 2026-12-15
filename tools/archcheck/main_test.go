@@ -437,3 +437,46 @@ func TestLiveRepositoryMatchesEveryRuleWithoutStaleEntries(t *testing.T) {
 		}
 	}
 }
+
+// The checks of the harness run no live server: an import of the binder,
+// the planner, the executor, the Adjudicator, the node, the server, or the
+// harness that runs a server is a finding, in a test file too. The other
+// packages of internal/ that decode what a run kept are allowed.
+func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
+	pkgs := []Package{
+		{
+			ImportPath: module + "/test/harness/check",
+			Imports: []string{
+				prefix + "format/logentry", prefix + "queryprocessor/access", prefix + "queryprocessor/catalog", prefix + "storage/statemachine",
+				prefix + "journal/commitlog", module + "/test/harness/history", module + "/test/harness/sqlmodel", module + "/api/go/osmia/v1",
+				prefix + "node",
+				prefix + "server",
+				prefix + "adjudicator",
+				prefix + "queryprocessor/sql/exec",
+				module + "/test/harness",
+			},
+			TestImports: []string{prefix + "testkit/leakcheck", prefix + "server/api", prefix + "queryprocessor/sql/bind"},
+			XTestImports: []string{
+				prefix + "adjudicator/leader",
+				prefix + "queryprocessor/sql/plan",
+				module + "/test/harness/check",
+				module + "/test/harness/check/other",
+			},
+		},
+	}
+	want := []string{
+		"test/harness/check imports internal/node; " + checkPolicy,
+		"test/harness/check imports internal/server; " + checkPolicy,
+		"test/harness/check imports internal/adjudicator; " + checkPolicy,
+		"test/harness/check imports internal/queryprocessor/sql/exec; " + checkPolicy,
+		"test/harness/check imports internal/server/api; " + checkPolicy,
+		"test/harness/check imports internal/queryprocessor/sql/bind; " + checkPolicy,
+		"test/harness/check imports internal/adjudicator/leader; " + checkPolicy,
+		"test/harness/check imports internal/queryprocessor/sql/plan; " + checkPolicy,
+		"test/harness/check imports test/harness; " + checkModulePolicy,
+		"test/harness/check imports test/harness/check/other; " + checkModulePolicy,
+	}
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
+		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}

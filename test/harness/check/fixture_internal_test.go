@@ -1,0 +1,533 @@
+package check
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+)
+
+// The fixtures of testdata/scripts are the histories and the commits of
+// runs of scripts of requests on a server, which the tests of the runs on a
+// server in test/harness write (TestCheckScriptFixtures). The tests here
+// check the parts of the checks that read them, which need no server.
+
+// scriptFixture is the content of a fixture: the history of the run, its
+// commits in the commit order, and the shard of each commit, or nil for a
+// run on one shard.
+type scriptFixture struct {
+	History []history.Event         `json:"history"`
+	Commits []history.Commit        `json:"commits"`
+	ShardOf map[logentry.LSN]string `json:"shard_of,omitempty"`
+}
+
+// loadScript returns the operations, the commits, and the shards of the
+// commits of the fixture name.
+func loadScript(t *testing.T, name string) ([]history.Op, []history.Commit, map[logentry.LSN]string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "scripts", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f scriptFixture
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatalf("the fixture %s: %v", name, err)
+	}
+	ops, err := history.Ops(f.History)
+	if err != nil {
+		t.Fatalf("the history of the fixture %s: %v", name, err)
+	}
+	return ops, f.Commits, f.ShardOf
+}
+
+// TestSharedLinearizeAcrossUnrelatedMetaDDL verifies that a tenanted
+// Transaction reading a SHARED table whose Data Shard synced an unrelated Meta
+// DDL before commit while a concurrent Shard 0 update committed in the prior
+// epoch linearizes cleanly before the Shard 0 update (and passes checkSerial),
+// while rejecting TX-3 if the Meta DDL touched the SHARED table, if the Meta
+// DDL finished before the Transaction started, or if the Shard 0 update
+// finished before the Transaction started.
+func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
+	i, s := history.Int64Value, history.StringValue
+
+	ops, commits, shardOf := loadScript(t, "shared_linearize_meta_ddl")
+
+	// Build a history with Op 4 returning the pre-G1 sh_cfg row [1, 20, "init"]
+	// and configurable [Invoked, Ended] intervals for G1 (op 2), M2 (op 3), D1 (op 4).
+	withSchedule := func(g1Inv, g1End, m2Inv, m2End, d1Inv, d1End int) []history.Op {
+		mut := slices.Clone(ops)
+		mut[0].Invoked, mut[0].Ended = 0, 2
+		mut[1].Invoked, mut[1].Ended = 4, 6
+		mut[2].Invoked, mut[2].Ended = g1Inv, g1End
+		mut[3].Invoked, mut[3].Ended = m2Inv, m2End
+		d1 := mut[4]
+		d1.Invoked, d1.Ended = d1Inv, d1End
+		res := slices.Clone(d1.Response.Results)
+		res[0] = history.StepResult{
+			Count:   res[0].Count,
+			Columns: res[0].Columns,
+			Rows:    [][]history.Value{{i(1), i(20), s("init")}},
+		}
+		d1.Response = &history.Response{Results: res}
+		mut[4] = d1
+		return mut
+	}
+
+	t.Run("concurrent_unrelated_meta_ddl", func(t *testing.T) {
+		// G1 [10..40], D1 [15..35], M2 [20..30]: all three overlap, M2 only
+		// alters unrelated table alta. D1 linearizes at G0 before G1.
+		validOps := withSchedule(10, 40, 20, 30, 15, 35)
+		c, err := TransactionsOnShards(validOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.violations) > 0 {
+			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", c.violations)
+		}
+		g0LSN := c.committed[1][0]
+		d1LSN := c.committed[4][0]
+		if got := c.sharedLinearize[d1LSN]; got != g0LSN {
+			t.Fatalf("sharedLinearize[D1=%d] = %d, want G0=%d", d1LSN, got, g0LSN)
+		}
+	})
+
+	t.Run("unrelated_meta_ddl_finished_before_tx_while_shard0_concurrent", func(t *testing.T) {
+		// Run an INSERT ... SELECT FROM sh_cfg batch (no standalone SELECT) so
+		// D1 writes seen_v = 20 directly to its WAL entry, then place G1 before
+		// unrelated M2 and D1 after M2. With M2 [11..14] finished before
+		// D1 [15..35] while G1 [10..40] overlapped both, M2 -> D1 -> G1 is
+		// strictly serializable and passes both checkTransactionsMulti and
+		// checkSerial; whereas G1 [10..12] -> M2 [13..14] -> D1 [15..35] fails
+		// with TX-3.
+		isOps, isCommits, isShardOf := loadScript(t, "shared_linearize_insert_select")
+		// Re-order commits into [M1, G0, G1, M2, D1] (re-assigning global LSNs)
+		// to match buildEpochCommits when G1 commits in V1 and D1 commits in V2.
+		c0, err := TransactionsOnShards(isOps, isCommits, isShardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d1OrigLSN := c0.committed[2][0]
+		g1OrigLSN := c0.committed[3][0]
+		m2OrigLSN := c0.committed[4][0]
+		byLSN := make(map[logentry.LSN]history.Commit, len(isCommits))
+		for _, cm := range isCommits {
+			byLSN[cm.LSN] = cm
+		}
+		var rawOrder []logentry.LSN
+		for _, cm := range isCommits {
+			if cm.LSN == d1OrigLSN || cm.LSN == g1OrigLSN || cm.LSN == m2OrigLSN {
+				continue
+			}
+			rawOrder = append(rawOrder, cm.LSN)
+		}
+		rawOrder = append(rawOrder, g1OrigLSN, m2OrigLSN, d1OrigLSN)
+		reCommits := make([]history.Commit, len(rawOrder))
+		reShardOf := make(map[logentry.LSN]string, len(rawOrder))
+		for idx, origLSN := range rawOrder {
+			newLSN := logentry.LSN(idx + 1)
+			reCommits[idx] = history.Commit{LSN: newLSN, Data: byLSN[origLSN].Data}
+			reShardOf[newLSN] = isShardOf[origLSN]
+		}
+		setSched := func(g1Inv, g1End, m2Inv, m2End, d1Inv, d1End int) []history.Op {
+			mut := slices.Clone(isOps)
+			mut[0].Invoked, mut[0].Ended = 0, 2
+			mut[1].Invoked, mut[1].Ended = 4, 6
+			mut[2].Invoked, mut[2].Ended = d1Inv, d1End
+			mut[3].Invoked, mut[3].Ended = g1Inv, g1End
+			mut[4].Invoked, mut[4].Ended = m2Inv, m2End
+			return mut
+		}
+		validOps := setSched(10, 40, 11, 14, 15, 35)
+		c, err := TransactionsOnShards(validOps, reCommits, reShardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.violations) > 0 {
+			t.Fatalf("valid M2 -> D1 -> G1 schedule falsely rejected: %v", c.violations)
+		}
+		// Real-time chain G1 [10..12] -> M2 [13..14] -> D1 [15..35] must still fail TX-3.
+		badOps := setSched(10, 12, 13, 14, 15, 35)
+		cBad, err := TransactionsOnShards(badOps, reCommits, reShardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(cBad.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 for real-time chain G1 -> M2 -> D1, got %v", cBad.violations)
+		}
+	})
+
+	t.Run("realtime_chain_g1_before_m2_before_d1", func(t *testing.T) {
+		// G1 [10..12] finished before M2 [13..14], which finished before D1 [15..35].
+		badOps := withSchedule(10, 12, 13, 14, 15, 35)
+		c, err := TransactionsOnShards(badOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 for real-time chain G1 -> M2 -> D1, got %v", c.violations)
+		}
+	})
+
+	t.Run("shard0_update_finished_before_tx_started", func(t *testing.T) {
+		// G1 [10..14] finished before D1 [15..35] started.
+		badOps := withSchedule(10, 14, 20, 30, 15, 35)
+		c, err := TransactionsOnShards(badOps, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when Shard 0 update finished before tx started, got %v", c.violations)
+		}
+	})
+
+	t.Run("meta_ddl_touches_shared_table", func(t *testing.T) {
+		tOps, tCommits, tShardOf := loadScript(t, "shared_linearize_touch")
+		mut := slices.Clone(tOps)
+		mut[0].Invoked, mut[0].Ended = 0, 2
+		mut[1].Invoked, mut[1].Ended = 4, 6
+		mut[2].Invoked, mut[2].Ended = 10, 40
+		mut[3].Invoked, mut[3].Ended = 20, 30
+		d1 := mut[4]
+		d1.Invoked, d1.Ended = 15, 35
+		res := slices.Clone(d1.Response.Results)
+		res[0] = history.StepResult{
+			Count:   res[0].Count,
+			Columns: res[0].Columns,
+			Rows:    [][]history.Value{{i(1), i(20), s("init")}},
+		}
+		d1.Response = &history.Response{Results: res}
+		mut[4] = d1
+		c, err := TransactionsOnShards(mut, tCommits, tShardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 when Meta DDL touches sh_cfg, got %v", c.violations)
+		}
+	})
+
+	t.Run("meta_schema_cycle_rejected_by_reorder", func(t *testing.T) {
+		// G1 touches alta (before M2 alters alta) -> G1 -> M2.
+		// D0 on tenant-1 starts after M2 ended -> M2 -> D0 -> D1 (same shard).
+		// D1 linearizes before G1 -> D1 -> G1, forming cycle G1 -> M2 -> D0 -> D1 -> G1.
+		sm := shardmap.Default()
+		s1 := sm.ShardForTenant(sqlmodel.TenantType, "tenant-1")
+		const (
+			lsnM1 logentry.LSN = 1
+			lsnG0 logentry.LSN = 2
+			lsnG1 logentry.LSN = 3
+			lsnM2 logentry.LSN = 4
+			lsnD0 logentry.LSN = 5
+			lsnD1 logentry.LSN = 6
+		)
+		synOps := []history.Op{
+			{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+			{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+			{ID: 3, Invoked: 10, Ended: 40, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+			{ID: 4, Invoked: 12, Ended: 18, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+			{ID: 5, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-1"}},
+			{ID: 6, Invoked: 15, Ended: 35, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Tenant: "tenant-1"}},
+		}
+		c := &TxChecker{
+			ops:        synOps,
+			lsns:       []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1},
+			commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnG0: 1, lsnG1: 2, lsnM2: 3, lsnD0: 4, lsnD1: 5},
+			committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnM2}, 4: {lsnD0}, 5: {lsnD1}},
+			group:      []int{-1, -1, -1, -1, -1, -1},
+			marker:     []int64{1, 2, 3, 4, 5, 6},
+			model:      newTxModel(),
+			multiShard: true,
+			metaLSNs:   []logentry.LSN{lsnM1, lsnM2},
+			shardOf: map[logentry.LSN]string{
+				lsnM1: shardmap.MetaID, lsnG0: shardmap.GlobalID, lsnG1: shardmap.GlobalID,
+				lsnM2: shardmap.MetaID, lsnD0: s1, lsnD1: s1,
+			},
+			metaChanged: map[logentry.LSN]*objectScope{
+				lsnM1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true, "alta": true}},
+				lsnM2: {tables: map[string]bool{"alta": true}},
+			},
+			commitScope: map[logentry.LSN]*objectScope{
+				lsnG0: {tables: map[string]bool{"sh_cfg": true}},
+				lsnG1: {tables: map[string]bool{"sh_cfg": true, "alta": true}},
+				lsnD0: {tables: map[string]bool{"tn_sh_out": true}},
+				lsnD1: {tables: map[string]bool{"sh_cfg": true, "tn_sh_out": true}},
+			},
+			sharedLinearize: map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+			sharedSeen:      map[logentry.LSN]logentry.LSN{lsnD1: lsnG0},
+			skipSerial:      map[logentry.LSN]bool{},
+			sendsOf:         map[logentry.LSN][]int{},
+		}
+		if _, ok := c.reorderSharedCommits(c.lsns); ok {
+			t.Fatalf("reorderSharedCommits accepted cycle G1 -> M2 -> D0 -> D1 -> G1")
+		}
+		// Removing alta from G1's scope breaks the G1 -> M2 edge so M2 -> D0 -> D1 -> G1 is valid.
+		c.commitScope[lsnG1] = &objectScope{tables: map[string]bool{"sh_cfg": true}}
+		order, ok := c.reorderSharedCommits(c.lsns)
+		if !ok {
+			t.Fatalf("reorderSharedCommits rejected valid acyclic order after removing alta from G1")
+		}
+		if slices.Index(order, lsnD1) >= slices.Index(order, lsnG1) {
+			t.Fatalf("expected D1 before G1 in reordered commits, got %v", order)
+		}
+		if slices.Index(order, lsnM2) >= slices.Index(order, lsnD0) {
+			t.Fatalf("expected M2 before D0 in reordered commits, got %v", order)
+		}
+	})
+}
+
+// TestSharedLinearizeNominalTypeScope verifies that CREATE TYPE / DROP TYPE
+// are tracked in objectScope.types so commits and read-only ops referencing a
+// nominal type via CAST or unnest column annotations do not reorder across its
+// DDL.
+func TestSharedLinearizeNominalTypeScope(t *testing.T) {
+	parseStmt := func(sql string) syntax.Statement {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		return p.Statement
+	}
+
+	ops, commits, shardOf := loadScript(t, "shared_linearize_nominal_type")
+
+	// Real CREATE TYPE and DROP TYPE commits must both record nom_v in metaChanged.types.
+	cClean, err := TransactionsOnShards(ops, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cClean.violations) > 0 {
+		t.Fatalf("clean nominal type script violations: %v", cClean.violations)
+	}
+	g0LSN := cClean.committed[1][0]
+	createTypeLSN := cClean.committed[3][0]
+	dropTypeLSN := cClean.committed[4][0]
+	if !cClean.metaChanged[createTypeLSN].types["nom_v"] {
+		t.Fatalf("CREATE TYPE metaChanged[%d].types = %v, want nom_v", createTypeLSN, cClean.metaChanged[createTypeLSN].types)
+	}
+	if !cClean.metaChanged[dropTypeLSN].types["nom_v"] {
+		t.Fatalf("DROP TYPE metaChanged[%d].types = %v, want nom_v", dropTypeLSN, cClean.metaChanged[dropTypeLSN].types)
+	}
+
+	// Verify CAST and nested unnest column annotations record nom_v in
+	// objectScope.types and block sharedCommitCandidates from crossing
+	// CREATE TYPE nom_v.
+	readCast := parseStmt("SELECT k, CAST(v AS nom_v) FROM sh_cfg WHERE k = 1")
+	readUnnest := parseStmt("SELECT u.x FROM unnest($p1) AS u(x Nullable(Array(nom_v)))")
+	sm := shardmap.Default()
+	s1 := sm.ShardForTenant(sqlmodel.TenantType, "tenant-1")
+	d1LSN := createTypeLSN + 1
+	for _, tc := range []struct {
+		name string
+		stmt syntax.Statement
+	}{
+		{"cast", readCast},
+		{"unnest_nested_type", readUnnest},
+	} {
+		t.Run("commit_scope_"+tc.name, func(t *testing.T) {
+			probe := &TxChecker{
+				ops:          []history.Op{{ID: 1, Request: &history.Request{Method: history.MethodTransaction, Tenant: "tenant-1"}}},
+				statements:   [][]syntax.Statement{{tc.stmt}},
+				model:        cClean.model,
+				multiShard:   true,
+				metaLSNs:     []logentry.LSN{cClean.committed[0][0], createTypeLSN},
+				shard0LSNs:   cClean.shard0LSNs,
+				maxSharedLSN: map[string]logentry.LSN{s1: g0LSN},
+				metaChanged:  cClean.metaChanged,
+				commitScope:  map[logentry.LSN]*objectScope{},
+			}
+			sc := probe.extractOpScope(0)
+			if sc.all || !sc.types["nom_v"] {
+				t.Fatalf("extractOpScope(%s) = %+v, want types[nom_v]=true and all=false", tc.name, sc)
+			}
+			probe.commitScope[d1LSN] = sc
+			cands := probe.sharedCommitCandidates(s1, d1LSN)
+			for _, cand := range cands {
+				if cand < createTypeLSN {
+					t.Fatalf("sharedCommitCandidates allowed s0=%d < CREATE TYPE LSN %d for %s (cands=%v)", cand, createTypeLSN, tc.name, cands)
+				}
+			}
+			// Without nom_v in the commit scope, G0 (< createTypeLSN) is allowed.
+			probe.commitScope[d1LSN] = &objectScope{tables: map[string]bool{"sh_cfg": true}}
+			if !slices.Contains(probe.sharedCommitCandidates(s1, d1LSN), g0LSN) {
+				t.Fatalf("expected G0=%d in candidates when commit does not reference nom_v", g0LSN)
+			}
+		})
+	}
+
+	// Verify reorderedReadSlots treats CREATE TYPE / DROP TYPE as relevant for
+	// read-only ops referencing nom_v in CAST or nested unnest column types.
+	for _, tc := range []struct {
+		name string
+		stmt syntax.Statement
+	}{
+		{"cast", readCast},
+		{"unnest_nested_type", readUnnest},
+	} {
+		t.Run("reorderedReadSlots_"+tc.name, func(t *testing.T) {
+			const (
+				lsnM1     logentry.LSN = 1
+				lsnCreate logentry.LSN = 2
+				lsnDrop   logentry.LSN = 3
+			)
+			m := newTxModel()
+			m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM1}}
+			roOps := []history.Op{
+				{ID: 1, Invoked: 0, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+				{ID: 2, Invoked: 4, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+				{ID: 3, Invoked: 20, Ended: 22, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+				{ID: 4, Invoked: 10, Ended: 12, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}},
+			}
+			rc := &TxChecker{
+				ops:        roOps,
+				lsns:       []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
+				commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnCreate: 1, lsnDrop: 2},
+				committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnCreate}, 2: {lsnDrop}},
+				group:      []int{-1, -1, -1, -1},
+				statements: [][]syntax.Statement{nil, nil, nil, {tc.stmt}},
+				model:      m,
+				multiShard: true,
+				metaLSNs:   []logentry.LSN{lsnM1, lsnCreate, lsnDrop},
+				shardOf:    map[logentry.LSN]string{lsnM1: shardmap.MetaID, lsnCreate: shardmap.MetaID, lsnDrop: shardmap.MetaID},
+				metaChanged: map[logentry.LSN]*objectScope{
+					lsnM1:     {tables: map[string]bool{"sh_cfg": true}},
+					lsnCreate: {types: map[string]bool{"nom_v": true}},
+					lsnDrop:   {types: map[string]bool{"nom_v": true}},
+				},
+			}
+			slots := rc.reorderedReadSlots(3, []observation{{spec: readSpec{tables: []string{"sh_cfg"}}}}, rc.lsns, []int{0, 1, 2})
+			// Must require slot >= 2 (after lsnCreate, which ended at 6 <= 10) and
+			// cap before lsnDrop (started at 20 > 12), yielding only slot 2.
+			if !slices.Equal(slots, []int{2}) {
+				t.Fatalf("reorderedReadSlots = %v, want [2] (bounded by CREATE TYPE and DROP TYPE)", slots)
+			}
+		})
+	}
+}
+
+func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
+	sm := shardmap.Default()
+	// Pick 4 distinct tenants mapping to 4 distinct Data Shards.
+	byShard := map[string]string{}
+	for idx := range 200 {
+		tn := fmt.Sprintf("tenant-%d", idx)
+		sid := sm.ShardForTenant(sqlmodel.TenantType, tn)
+		if _, ok := byShard[sid]; !ok {
+			byShard[sid] = tn
+		}
+		if len(byShard) == 4 {
+			break
+		}
+	}
+	if len(byShard) < 4 {
+		t.Fatal("failed to find 4 distinct shards")
+	}
+	shards := make([]string, 0, 4)
+	for sid := range byShard {
+		shards = append(shards, sid)
+	}
+	slices.Sort(shards)
+
+	// Start from a real setup commit containing tn0 schema, then append
+	// 11 distinct versions per shard (> 10^4 > 4096 total combinations).
+	setupOps, setupCommits, _ := loadScript(t, "cross_tenant_setup")
+
+	setupShardOf := make(map[logentry.LSN]string, len(setupCommits))
+	for _, cm := range setupCommits {
+		setupShardOf[cm.LSN] = shardmap.MetaID
+	}
+	c, err := TransactionsOnShards(setupOps, setupCommits, setupShardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ops = append(slices.Clone(c.ops), history.Op{
+		ID:      99,
+		Worker:  0,
+		Invoked: setupOps[len(setupOps)-1].Ended + 1,
+		Ended:   setupOps[len(setupOps)-1].Ended + 2,
+		Outcome: history.OK,
+		Request: &history.Request{
+			Method: history.MethodQuery,
+			Steps:  []history.Step{{SQL: "SELECT * FROM tn0 ORDER BY k"}},
+		},
+	})
+	c.marker = make([]int64, len(c.ops))
+	c.byMarker = map[int64]int{}
+	if err := c.readRequests(); err != nil {
+		t.Fatal(err)
+	}
+	lastSetupLSN := setupCommits[len(setupCommits)-1].LSN
+	c.committed[0] = []logentry.LSN{lastSetupLSN}
+	tn0 := c.model.version("tn0", lastSetupLSN).table
+	if tn0 == nil {
+		t.Fatal("tn0 table missing from setup model")
+	}
+
+	var curRows [][]history.Value
+	nextLSN := lastSetupLSN + 1
+	var midTarget map[string]logentry.LSN
+	// Build 11 rounds across the 4 shards; record a snapshot near round 5
+	// with a 1-commit skew on shards[1] and shards[2].
+	var roundLSNs [11][4]logentry.LSN
+	for r := range 11 {
+		for sIdx, sid := range shards {
+			tn := byShard[sid]
+			k := int64(r*10 + sIdx + 1)
+			row := []history.Value{history.StringValue(tn), history.Int64Value(k), history.StringValue(fmt.Sprintf("w-%d-%d", r, sIdx)), history.BoolValue(true), history.Int64Value(100)}
+			curRows = append(slices.Clone(curRows), row)
+			c.lsns = append(c.lsns, nextLSN)
+			c.shardOf[nextLSN] = sid
+			c.model.versions["tn0"] = append(c.model.versions["tn0"], &tableVersion{lsn: nextLSN, table: tn0, rows: slices.Clone(curRows)})
+			roundLSNs[r][sIdx] = nextLSN
+			nextLSN++
+		}
+	}
+	midTarget = map[string]logentry.LSN{
+		shards[0]: roundLSNs[5][0],
+		shards[1]: roundLSNs[6][1], // +1 ahead of pivot
+		shards[2]: roundLSNs[4][2], // -1 behind pivot
+		shards[3]: roundLSNs[5][3],
+	}
+
+	// Build expected rows for midTarget.
+	var wantRows [][]history.Value
+	for _, sid := range shards {
+		sv := c.model.version("tn0", midTarget[sid])
+		for _, row := range sv.rows {
+			if tn, ok := sqlmodel.RowTenant(tn0, row); ok && tn != "" && sqlmodel.ShardOfTenant(sm, tn) == sid {
+				wantRows = append(wantRows, row)
+			}
+		}
+	}
+
+	q, ok := c.statements[1][0].(*syntax.Query)
+	if !ok {
+		t.Fatalf("statement type = %T, want *syntax.Query", c.statements[1][0])
+	}
+	spec := readSpec{q: q, tables: []string{"tn0"}}
+	done := []int{0}
+	matched, err := c.matchCrossTenantIn(1, []observation{{spec: spec, exists: true, rows: history.RowSet(wantRows)}}, done)
+	if err != nil {
+		t.Fatalf("matchCrossTenantIn: %v", err)
+	}
+	if !matched {
+		t.Fatal("matchCrossTenantIn returned false on wide skewed multi-shard snapshot, want true")
+	}
+
+	// A bogus row that never existed on any shard must still return false.
+	bogusRows := append(slices.Clone(wantRows), []history.Value{history.StringValue(byShard[shards[0]]), history.Int64Value(99999), history.StringValue("bogus"), history.BoolValue(false), history.Int64Value(1)})
+	bogusMatched, err := c.matchCrossTenantIn(1, []observation{{spec: spec, exists: true, rows: history.RowSet(bogusRows)}}, done)
+	if err != nil {
+		t.Fatalf("matchCrossTenantIn bogus: %v", err)
+	}
+	if bogusMatched {
+		t.Fatal("matchCrossTenantIn returned true for nonexistent row, want false")
+	}
+}

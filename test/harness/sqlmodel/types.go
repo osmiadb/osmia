@@ -65,7 +65,7 @@ func ParamValue(v Value) (Value, error) {
 	}
 	// The other kinds reach the statement as they are.
 	//exhaustive:ignore
-	switch kindOf(v) {
+	switch KindOf(v) {
 	case types.Float64:
 		f := *v.Float64
 		if math.IsNaN(f) || math.IsInf(f, 0) {
@@ -207,8 +207,8 @@ func StoreValue(v Value, t types.Type) (Value, error) {
 		}
 		return v, nil
 	}
-	if kindOf(v) != t.Kind() {
-		return Value{}, &storeError{fail: FailType, msg: fmt.Sprintf("a value of the kind %s in a place of the type %s", kindOf(v), t)}
+	if KindOf(v) != t.Kind() {
+		return Value{}, &storeError{fail: FailType, msg: fmt.Sprintf("a value of the kind %s in a place of the type %s", KindOf(v), t)}
 	}
 	// The values of the other kinds stay as they are.
 	//exhaustive:ignore
@@ -275,9 +275,9 @@ func StoredParam(v Value, t types.Type) (Value, error) {
 // CompareValues returns the order of a and b, two values of one kind with
 // an order that are not NULL. It fails on other values.
 func CompareValues(a, b Value) (int, error) {
-	k := kindOf(a)
-	if k == 0 || k != kindOf(b) {
-		return 0, fmt.Errorf("the values of the kinds %s and %s have no order", k, kindOf(b))
+	k := KindOf(a)
+	if k == 0 || k != KindOf(b) {
+		return 0, fmt.Errorf("the values of the kinds %s and %s have no order", k, KindOf(b))
 	}
 	// The other kinds have no order: the error after the switch.
 	//exhaustive:ignore
@@ -556,7 +556,7 @@ func TenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	var tv types.Value
 	// A tenant column has one of these kinds.
 	//exhaustive:ignore
-	switch kindOf(v) {
+	switch KindOf(v) {
 	case types.String:
 		tv = types.StringValue(*v.String)
 	case types.Int64:

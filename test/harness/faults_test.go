@@ -8,6 +8,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // restartFromTheCheckpoint is the life after a kill: it replays the data
@@ -23,21 +25,21 @@ func wantKilled(t *testing.T, res *harness.Result) {
 	if res.Killed != 1 || res.Stop.Stopped {
 		t.Errorf("a kill ended %d lives, and the run kept the stop %+v, want 1 kill and no stop", res.Killed, res.Stop)
 	}
-	if len(res.Replays) != 2 || res.Replays[1].Path != harness.PathCheckpoint || res.Replays[1].State != res.Replays[0].State {
-		t.Errorf("the restart built %+v, want the state of the %s again on the path %s", res.Replays, harness.PathEmpty, harness.PathCheckpoint)
+	if len(res.Replays) != 2 || res.Replays[1].Path != check.PathCheckpoint || res.Replays[1].State != res.Replays[0].State {
+		t.Errorf("the restart built %+v, want the state of the %s again on the path %s", res.Replays, check.PathEmpty, check.PathCheckpoint)
 	}
 }
 
 // unknownOps returns the number of the operations whose outcome is unknown.
 func unknownOps(t *testing.T, res *harness.Result) int {
 	t.Helper()
-	ops, err := harness.Ops(res.History)
+	ops, err := history.Ops(res.History)
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := 0
 	for _, op := range ops {
-		if op.Outcome == harness.Unknown {
+		if op.Outcome == history.Unknown {
 			n++
 		}
 	}
@@ -56,8 +58,8 @@ func TestKillAtTheSyncOfAFrame(t *testing.T) {
 			restartFromTheCheckpoint,
 		})
 		wantKilled(t, res)
-		if got := res.Scenes[harness.SceneKillInGroupCommit]; got != 1 {
-			t.Errorf("the kill at the sync of frame %d counted the scene %s %d times, want 1", frame, harness.SceneKillInGroupCommit, got)
+		if got := res.Scenes[check.SceneKillInGroupCommit]; got != 1 {
+			t.Errorf("the kill at the sync of frame %d counted the scene %s %d times, want 1", frame, check.SceneKillInGroupCommit, got)
 		}
 		if unknownOps(t, res) == 0 {
 			t.Errorf("the kill at the sync of frame %d left no operation with an unknown outcome", frame)
@@ -102,8 +104,8 @@ func TestKillAfterTheEndOfTheLife(t *testing.T) {
 	if last := res.Replays[0].State.LSN; last == 0 || res.Replays[1].From != last {
 		t.Errorf("the restart started the State Machine at LSN %d, want the checkpoint at the last entry at LSN %d", res.Replays[1].From, last)
 	}
-	if res.Scenes[harness.SceneKillInGroupCommit] != 0 {
-		t.Errorf("the kill after the end of the life counted the scene %s", harness.SceneKillInGroupCommit)
+	if res.Scenes[check.SceneKillInGroupCommit] != 0 {
+		t.Errorf("the kill after the end of the life counted the scene %s", check.SceneKillInGroupCommit)
 	}
 }
 
@@ -124,8 +126,8 @@ func TestStopCheckOnAChangedBitOfACommittedFrame(t *testing.T) {
 					{Want: "data_corrupted"},
 				})
 				wantStop(t, res, "data_corrupted")
-				if got := res.Scenes[harness.SceneStopOnChecksum]; got != 1 {
-					t.Errorf("the change of a bit of the frame counted the scene %s %d times, want 1", harness.SceneStopOnChecksum, got)
+				if got := res.Scenes[check.SceneStopOnChecksum]; got != 1 {
+					t.Errorf("the change of a bit of the frame counted the scene %s %d times, want 1", check.SceneStopOnChecksum, got)
 				}
 				if got := res.Stop.Lines[len(res.Stop.Lines)-1].Text; !strings.Contains(got, "checksum") {
 					t.Errorf("the line of the stop is %s, want a checksum that does not match", got)
@@ -141,8 +143,8 @@ func TestStopCheckOnAChangedBitOfACommittedFrame(t *testing.T) {
 func TestRunFaultsInjectsTheClockJumps(t *testing.T) {
 	size := harness.Size{ClockJumps: 4}
 	rep := runFaults(t, 7, size)
-	if rep.Injected[harness.FaultClock] != size.ClockJumps || rep.Scenes[harness.SceneClockBack] == 0 {
-		t.Errorf("the run injected %v, and counted the scenes %v, want %d clock jumps and the scene %s", rep.Injected, rep.Scenes, size.ClockJumps, harness.SceneClockBack)
+	if rep.Injected[harness.FaultClock] != size.ClockJumps || rep.Scenes[check.SceneClockBack] == 0 {
+		t.Errorf("the run injected %v, and counted the scenes %v, want %d clock jumps and the scene %s", rep.Injected, rep.Scenes, size.ClockJumps, check.SceneClockBack)
 	}
 }
 
@@ -156,10 +158,10 @@ func TestRunFaultsInjectsTheClockJumps(t *testing.T) {
 func TestRunFaultsInjectsTheCutsOfConnections(t *testing.T) {
 	size := harness.Size{Disconnects: 4}
 	rep := runFaults(t, 11, size)
-	if rep.Injected[harness.FaultDisconnect] != size.Disconnects || rep.Scenes[harness.SceneCutInRequest] == 0 || rep.Scenes[harness.SceneCutAfterCommit] == 0 {
-		t.Errorf("the run injected %v, and counted the scenes %v, want %d cuts and the scenes %s and %s", rep.Injected, rep.Scenes, size.Disconnects, harness.SceneCutInRequest, harness.SceneCutAfterCommit)
+	if rep.Injected[harness.FaultDisconnect] != size.Disconnects || rep.Scenes[check.SceneCutInRequest] == 0 || rep.Scenes[check.SceneCutAfterCommit] == 0 {
+		t.Errorf("the run injected %v, and counted the scenes %v, want %d cuts and the scenes %s and %s", rep.Injected, rep.Scenes, size.Disconnects, check.SceneCutInRequest, check.SceneCutAfterCommit)
 	}
-	want := append([]string{harness.SceneUnsettledReconciled, harness.SceneUnsettledReadOnlyBatch}, harness.RefusalSceneNames...)
+	want := append([]string{check.SceneUnsettledReconciled, check.SceneUnsettledReadOnlyBatch}, check.RefusalSceneNames...)
 	if missing := rep.Scenes.Missing(want); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the unsettled events did not happen in the lives with the cuts", missing)
 	}

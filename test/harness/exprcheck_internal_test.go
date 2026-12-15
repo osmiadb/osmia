@@ -4,6 +4,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -26,7 +30,7 @@ const (
 
 // exprScriptOutcomes are the outcomes of the operations of
 // exprScriptRequests.
-var exprScriptOutcomes = []Outcome{OK, OK, OK, OK, Fail, OK, OK, OK, OK}
+var exprScriptOutcomes = []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.Fail, history.OK, history.OK, history.OK, history.OK}
 
 // exprScriptRequests are requests with expressions that one worker sends
 // one after the other: reads of expressions of the columns of exTable, a
@@ -34,49 +38,49 @@ var exprScriptOutcomes = []Outcome{OK, OK, OK, OK, Fail, OK, OK, OK, OK}
 // inserts of the values of uuidv7() and NOW(), the Query of them, and a
 // batch that only reads expressions.
 func exprScriptRequests() []txOp {
-	batch := func(steps ...Step) txOp { return txOp{method: MethodExecuteTx, steps: steps} }
-	query := func(sql string, params ...Value) txOp {
-		return txOp{method: MethodQuery, steps: []Step{{SQL: sql, Params: params}}}
+	batch := func(steps ...history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
+	query := func(sql string, params ...history.Value) txOp {
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql, Params: params}}}
 	}
-	row := func(k, i int64, d string) []Value {
-		return []Value{
-			Int64Value(k), Int64Value(i), DecimalValue(d), ArrayValue(Int64Value(1), Int64Value(2)),
-			MapValue(MapEntry{Key: StringValue("a"), Value: Int64Value(5)}),
-			StructValue(Int64Value(k), NullValue(), StructValue(DecimalValue("1.25"), ArrayValue(Int64Value(k)))),
-			JSONValue(`{"a":[1,{"b":"x"}],"s":"str"}`),
+	row := func(k, i int64, d string) []history.Value {
+		return []history.Value{
+			history.Int64Value(k), history.Int64Value(i), history.DecimalValue(d), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)),
+			history.MapValue(history.MapEntry{Key: history.StringValue("a"), Value: history.Int64Value(5)}),
+			history.StructValue(history.Int64Value(k), history.NullValue(), history.StructValue(history.DecimalValue("1.25"), history.ArrayValue(history.Int64Value(k)))),
+			history.JSONValue(`{"a":[1,{"b":"x"}],"s":"str"}`),
 		}
 	}
 	read := "SELECT k, i * 2, d / 3, x.st.z.v, m['a'], json_value(j, '$.a[1].b'), CASE WHEN i > 0 THEN d ELSE 0 END FROM ex AS x ORDER BY k"
 	return []txOp{
 		exprOpDDL: {
-			method: MethodExecuteTx,
-			steps:  []Step{{SQL: createMarkerTable}, {SQL: createExTable}, {SQL: createGenTable}},
+			method: history.MethodExecuteTx,
+			steps:  []history.Step{{SQL: createMarkerTable}, {SQL: createExTable}, {SQL: createGenTable}},
 			key:    ddlMarkerKey(10),
 		},
 		exprOpSetup: batch(
-			Step{SQL: "INSERT INTO ex (k, i, d, a, m, st, j) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7), ($p8, $p9, $p10, $p11, $p12, $p13, $p14)", Params: slices.Concat(row(0, 7, "2.5"), row(3, 0, "-1.0001"))},
-			markerStep(1),
+			history.Step{SQL: "INSERT INTO ex (k, i, d, a, m, st, j) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7), ($p8, $p9, $p10, $p11, $p12, $p13, $p14)", Params: slices.Concat(row(0, 7, "2.5"), row(3, 0, "-1.0001"))},
+			check.MarkerStep(1),
 		),
 		exprOpRead:     query(read),
-		exprOpUpdate:   batch(Step{SQL: "UPDATE ex SET i = i + 1, d = round(d * 1.5, 4), st = st WHERE k = $p1", Params: []Value{Int64Value(0)}}, markerStep(2)),
-		exprOpDivision: query("SELECT k, 10 / i FROM ex WHERE k = $p1", Int64Value(3)),
+		exprOpUpdate:   batch(history.Step{SQL: "UPDATE ex SET i = i + 1, d = round(d * 1.5, 4), st = st WHERE k = $p1", Params: []history.Value{history.Int64Value(0)}}, check.MarkerStep(2)),
+		exprOpDivision: query("SELECT k, 10 / i FROM ex WHERE k = $p1", history.Int64Value(3)),
 		exprOpIDs: batch(
-			Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW()), (uuidv7(), $p3, $p4, NOW())", Params: []Value{Int64Value(3), Int64Value(0), Int64Value(3), Int64Value(1)}},
-			markerStep(3),
+			history.Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW()), (uuidv7(), $p3, $p4, NOW())", Params: []history.Value{history.Int64Value(3), history.Int64Value(0), history.Int64Value(3), history.Int64Value(1)}},
+			check.MarkerStep(3),
 		),
 		exprOpIDQuery: query(idQuery),
 		exprOpMoreIDs: batch(
-			Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW())", Params: []Value{Int64Value(4), Int64Value(0)}},
-			markerStep(4),
+			history.Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW())", Params: []history.Value{history.Int64Value(4), history.Int64Value(0)}},
+			check.MarkerStep(4),
 		),
-		exprOpReadOnly: batch(Step{SQL: read}, Step{SQL: "SELECT k, has(a, k), length(a) FROM ex WHERE k BETWEEN $p1 AND $p2 ORDER BY k", Params: []Value{Int64Value(0), Int64Value(5)}}),
+		exprOpReadOnly: batch(history.Step{SQL: read}, history.Step{SQL: "SELECT k, has(a, k), length(a) FROM ex WHERE k BETWEEN $p1 AND $p2 ORDER BY k", Params: []history.Value{history.Int64Value(0), history.Int64Value(5)}}),
 	}
 }
 
 // exprScriptRun runs exprScriptRequests on a server, and returns the
 // history, the commits, and the content of the Table / State layer that the
 // server kept at its stop.
-func exprScriptRun(t *testing.T) ([]Op, []Commit, Model) {
+func exprScriptRun(t *testing.T) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
 	return runScript(t, exprScriptRequests(), exprScriptOutcomes)
 }
@@ -86,11 +90,11 @@ func TestTheChecksFindNoViolationInTheExpressionScript(t *testing.T) {
 	if ops[exprOpDivision].Reason != "DIVISION_BY_ZERO" {
 		t.Fatalf("the read that divides by 0 failed with %q, want DIVISION_BY_ZERO", ops[exprOpDivision].Reason)
 	}
-	vs, err := CheckTransactions(ops, commits)
+	vs, err := check.CheckTransactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs = append(vs, CheckState(state)...)
+	vs = append(vs, check.CheckState(state)...)
 	// The serial run sends the values of uuidv7() and NOW() that the entries
 	// wrote, and writes the same rows of gen.
 	vs = append(vs, runSerialCheck(t, ops, commits, state)...)
@@ -101,14 +105,14 @@ func TestTheChecksFindNoViolationInTheExpressionScript(t *testing.T) {
 
 // withResult returns ops with the value at the row and the column of the
 // result of statement 0 of operation i changed to v.
-func withResult(ops []Op, i, row, col int, v Value) []Op {
+func withResult(ops []history.Op, i, row, col int, v history.Value) []history.Op {
 	ops = slices.Clone(ops)
 	op := ops[i]
 	res := op.Response.Results[0]
 	res.Rows = slices.Clone(res.Rows)
 	res.Rows[row] = slices.Clone(res.Rows[row])
 	res.Rows[row][col] = v
-	op.Response = &Response{Results: []StepResult{res}}
+	op.Response = &history.Response{Results: []history.StepResult{res}}
 	ops[i] = op
 	return ops
 }
@@ -117,11 +121,11 @@ func withResult(ops []Op, i, row, col int, v Value) []Op {
 // committed state.
 func TestCheckTransactionsReportsAReadOfAnotherComputedValue(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
-	if got := rowText(ops[exprOpRead].Response.Results[0].Rows[0]); got != `[{"int64":0},{"int64":14},{"decimal":"0.833333333"},{"decimal":"1.2500"},{"int64":5},{"string":"x"},{"decimal":"2.5000"}]` {
+	if got := history.RowText(ops[exprOpRead].Response.Results[0].Rows[0]); got != `[{"int64":0},{"int64":14},{"decimal":"0.833333333"},{"decimal":"1.2500"},{"int64":5},{"string":"x"},{"decimal":"2.5000"}]` {
 		t.Fatalf("the read of expressions returned %s", got)
 	}
 	// The quotient rounded half to even, and not half away from 0.
-	ops = withResult(ops, exprOpRead, 0, 2, DecimalValue("0.833333334"))
+	ops = withResult(ops, exprOpRead, 0, 2, history.DecimalValue("0.833333334"))
 	checkReports(t, ops, commits, "TX-4", "the reads of operation 2 see no committed state")
 }
 
@@ -168,7 +172,7 @@ func TestCheckTransactionsReportsAnErrorThatNoStateGives(t *testing.T) {
 // ended before it does not grow in the order of the generation.
 func TestCheckTransactionsReportsAUUIDv7ThatDoesNotGrow(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
-	ops = withResult(ops, exprOpIDQuery, 0, 0, UUIDValue("00000000-0000-7000-8000-000000000000"))
+	ops = withResult(ops, exprOpIDQuery, 0, 0, history.UUIDValue("00000000-0000-7000-8000-000000000000"))
 	checkReports(t, ops, commits, "", "operation 6 started after operation 5 ended", "the values of uuidv7() grow in the order of their generation")
 }
 
@@ -179,12 +183,12 @@ func TestCheckTransactionsReportsAUUIDv7ThatDoesNotGrow(t *testing.T) {
 // next gets smaller values.
 func TestCheckTransactionsOrdersNoValueAfterAnEndWithAnUnknownOutcome(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
-	ops = withResult(ops, exprOpIDQuery, 0, 0, UUIDValue("00000000-0000-7000-8000-000000000000"))
-	ops = withResult(ops, exprOpIDQuery, 0, 1, TimestampValue(0, 0))
+	ops = withResult(ops, exprOpIDQuery, 0, 0, history.UUIDValue("00000000-0000-7000-8000-000000000000"))
+	ops = withResult(ops, exprOpIDQuery, 0, 1, history.TimestampValue(0, 0))
 	op := ops[exprOpIDs]
-	op.Outcome, op.Response, op.Error = Unknown, nil, "deadline_exceeded: context deadline exceeded"
+	op.Outcome, op.Response, op.Error = history.Unknown, nil, "deadline_exceeded: context deadline exceeded"
 	ops[exprOpIDs] = op
-	vs, err := CheckTransactions(ops, commits)
+	vs, err := check.CheckTransactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +205,7 @@ func TestCheckTransactionsReportsAUUIDOfAnotherVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	u[6] = u[6]&0x0f | 0x40
-	ops = withResult(ops, exprOpIDQuery, 0, 0, UUIDValue(u.String()))
+	ops = withResult(ops, exprOpIDQuery, 0, 0, history.UUIDValue(u.String()))
 	checkReports(t, ops, commits, "", "operation 6 got the value", "which is not a UUID of the version 7")
 }
 
@@ -209,7 +213,7 @@ func TestCheckTransactionsReportsAUUIDOfAnotherVersion(t *testing.T) {
 // before it goes back with the time of the leader.
 func TestCheckTransactionsReportsANowThatGoesBack(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
-	ops = withResult(ops, exprOpIDQuery, 0, 1, TimestampValue(0, 0))
+	ops = withResult(ops, exprOpIDQuery, 0, 1, history.TimestampValue(0, 0))
 	checkReports(t, ops, commits, "TX-7", "operation 6 started after operation 5 ended", "the time of the leader does not go back")
 }
 
@@ -218,7 +222,7 @@ func TestCheckTransactionsReportsANowThatGoesBack(t *testing.T) {
 func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 	ops, commits, _ := exprScriptRun(t)
 	commits = slices.Clone(commits)
-	gen := tableAfter(t, commits, genTable)
+	gen := tableAfter(t, commits, check.GenTable)
 	c := commitOf(t, commits, 3)
 	commits[c] = editEntry(t, commits[c], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for k, eff := range mutations {

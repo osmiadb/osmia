@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -61,11 +62,93 @@ import (
 // that row.
 var errReadsOuter = errors.New("the subquery reads a row of a level around it")
 
-// walkExpr calls visit with e, which can be nil, and with each expression
+// QueryNames returns the names of the tables that the query q reads, each
+// once, in the order of the text: the names of its FROM items, and of those
+// of its subqueries and of its queries of WITH, but the names of the
+// queries of WITH. It reads the text alone, against no catalog. It returns
+// an error that wraps errNotRun for a form that the model does not run.
+func QueryNames(q *syntax.Query) ([]string, error) {
+	var names []string
+	err := queryNames(q, nil, func(name string) {
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	})
+	return names, err
+}
+
+// queryNames calls add with the name of each table that the query q reads,
+// as QueryNames says. with holds the names of the queries of WITH that q
+// can read.
+func queryNames(q *syntax.Query, with []string, add func(string)) error {
+	for _, c := range q.With {
+		if err := queryNames(c.Query, with, add); err != nil {
+			return err
+		}
+		with = append(slices.Clip(with), c.Name.Name)
+	}
+	var exprs []syntax.Expr
+	for _, s := range q.Selects {
+		if s.From != nil {
+			if s.From.Unnest != nil {
+				return NotRunForm("unnest after a comma in FROM")
+			}
+			switch f := s.From.First.(type) {
+			case *syntax.TableFunc:
+				if !strings.EqualFold(f.Name.Name, "unnest") || len(f.Args) != 1 {
+					return NotRunForm("the FROM table function %s", f.Name.Name)
+				}
+				exprs = append(exprs, f.Args...)
+			case *syntax.TableName:
+				if f.Name.Schema != nil {
+					return NotRunForm("a FROM item of another namespace")
+				}
+				if name := f.Name.Name.Name; !slices.Contains(with, name) {
+					add(name)
+				}
+			default:
+				return NotRunForm("the FROM item %T", f)
+			}
+		}
+		for _, it := range s.Items {
+			exprs = append(exprs, it.Expr)
+		}
+		exprs = append(append(exprs, s.Where, s.Having), s.GroupBy...)
+	}
+	for _, o := range q.OrderBy {
+		exprs = append(exprs, o.Expr)
+	}
+	exprs = append(exprs, q.Limit)
+	for _, e := range exprs {
+		err := WalkExpr(e, func(x syntax.Expr) error {
+			var sub *syntax.Query
+			switch x := x.(type) {
+			case *syntax.In:
+				sub = x.Query
+			case *syntax.Exists:
+				sub = x.Query
+			case *syntax.Subquery:
+				sub = x.Query
+			case *syntax.ArrayQuery:
+				sub = x.Query
+			}
+			if sub == nil {
+				return nil
+			}
+			return queryNames(sub, with, add)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WalkExpr calls visit with e, which can be nil, and with each expression
 // under it, but the expressions of the queries of its subqueries. It
 // returns the first error of visit, and an error that wraps errNotRun for
 // an expression of a form that it does not know.
-func walkExpr(e syntax.Expr, visit func(syntax.Expr) error) error {
+func WalkExpr(e syntax.Expr, visit func(syntax.Expr) error) error {
 	if e == nil {
 		return nil
 	}
@@ -114,10 +197,10 @@ func walkExpr(e syntax.Expr, visit func(syntax.Expr) error) error {
 	case *syntax.MapLit:
 		kids = append(slices.Clone(e.Keys), e.Values...)
 	default:
-		return notRunForm("the expression %T", e)
+		return NotRunForm("the expression %T", e)
 	}
 	for _, k := range kids {
-		if err := walkExpr(k, visit); err != nil {
+		if err := WalkExpr(k, visit); err != nil {
 			return err
 		}
 	}
@@ -241,7 +324,7 @@ func (f *frame) at(up, item int) (*rowScope, error) {
 		}
 	}
 	if l == nil || l.wall || item >= len(l.items) {
-		return nil, notRunForm("a column reference of a level that the evaluation does not have")
+		return nil, NotRunForm("a column reference of a level that the evaluation does not have")
 	}
 	return &l.items[item], nil
 }
@@ -351,7 +434,7 @@ func (qr *queryRun) evaluator(f *frame) evaluator {
 
 // table returns the table id of the state, with its rows that the tenant of
 // qr sees in the layout of the definition of the binding. It fails with
-// errNoTable when the state has no table id, and with errNoColumn when the
+// ErrNoTable when the state has no table id, and with ErrNoColumn when the
 // state no longer has a column, a field of a Struct, or a link that the
 // statement names.
 func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
@@ -367,21 +450,21 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 	}
 	at, ok := qr.src.Def(id)
 	if !ok {
-		return nil, fmt.Errorf("%w: the state has no table %d", errNoTable, id)
+		return nil, fmt.Errorf("%w: the state has no table %d", ErrNoTable, id)
 	}
 	for _, c := range def.Columns {
 		if _, ok := at.ColumnIndex(c.ID); !ok && qr.b.named[id][c.ID] {
-			return nil, fmt.Errorf("%w %s: the state has no column %d of the table %d", errNoColumn, c.Name, c.ID, id)
+			return nil, fmt.Errorf("%w %s: the state has no column %d of the table %d", ErrNoColumn, c.Name, c.ID, id)
 		}
 	}
 	for _, f := range qr.b.fields[id] {
 		if i, ok := at.ColumnIndex(f.col); ok && !hasFields(at.Columns[i].Type, f.ids) {
-			return nil, fmt.Errorf("%w: the state has no field %v of the column %d of the table %d", errNoColumn, f.ids, f.col, id)
+			return nil, fmt.Errorf("%w: the state has no field %v of the column %d of the table %d", ErrNoColumn, f.ids, f.col, id)
 		}
 	}
 	for _, l := range qr.b.links[id] {
 		if _, ok := at.LinkByID(l); !ok {
-			return nil, fmt.Errorf("%w: the state has no link %d of the table %d", errNoColumn, l, id)
+			return nil, fmt.Errorf("%w: the state has no link %d of the table %d", ErrNoColumn, l, id)
 		}
 	}
 	rows, err := qr.src.Rows(id, qr.tenant)
@@ -471,7 +554,7 @@ func (qr *queryRun) query(q *syntax.Query, outer *frame, with *withScope) (relat
 			return relation{}, err
 		}
 		if r.limit >= 0 {
-			return relation{}, notRunForm("a query of WITH with LIMIT and without ORDER BY")
+			return relation{}, NotRunForm("a query of WITH with LIMIT and without ORDER BY")
 		}
 		rows := make([]Row, len(r.rows))
 		for i, row := range r.rows {
@@ -592,7 +675,7 @@ func (qr *queryRun) unnestItem(fb *fromBind, out *relation) (*tableData, error) 
 		case len(cols) == 1 && el.Struct == nil:
 			vals = []Value{el}
 		default:
-			return nil, notRunForm("unnest element does not match %d columns", len(cols))
+			return nil, NotRunForm("unnest element does not match %d columns", len(cols))
 		}
 		for i := range cols {
 			if cols[i].Type.Kind() != 0 {
@@ -625,7 +708,7 @@ func (qr *queryRun) project(s *syntax.Select, sb *selectBind, ev evaluator, out 
 	for i, it := range s.Items {
 		if it.Star {
 			if !sb.stars[i] || ev.frame == nil || len(ev.frame.items) == 0 {
-				return notRunForm("a SELECT whose '*' names no FROM item")
+				return NotRunForm("a SELECT whose '*' names no FROM item")
 			}
 			for _, v := range ev.frame.items[0].row {
 				row = append(row, ResultValue(v))
@@ -644,7 +727,7 @@ func (qr *queryRun) project(s *syntax.Select, sb *selectBind, ev evaluator, out 
 		row = append(row, ResultValue(o.v))
 	}
 	if len(row) != len(out.cols) {
-		return notRunForm("a SELECT of %d values with %d columns", len(row), len(out.cols))
+		return NotRunForm("a SELECT of %d values with %d columns", len(row), len(out.cols))
 	}
 	for _, x := range sb.sorts {
 		o, err := ev.eval(x, types.Type{})
@@ -721,7 +804,7 @@ func (qr *queryRun) candidates(it *tableData, terms []syntax.Expr, f *frame) ([]
 				return nil, err
 			}
 			switch {
-			case !o.ok || kindOf(o.v) != types.Int64 && !o.v.IsNull():
+			case !o.ok || KindOf(o.v) != types.Int64 && !o.v.IsNull():
 			case o.v.IsNull():
 				return nil, nil
 			default:
@@ -795,7 +878,7 @@ func (qr *queryRun) cut(q *syntax.Query, rel relation) (relation, error) {
 	if n >= 0 {
 		to := min(n, len(rows))
 		if to > 0 && to < len(rows) && order(rows[to-1], rows[to]) == 0 {
-			return relation{}, notRunForm("ORDER BY with equal values at the cut of LIMIT")
+			return relation{}, NotRunForm("ORDER BY with equal values at the cut of LIMIT")
 		}
 		rows = rows[:to]
 	}
@@ -822,7 +905,7 @@ func sortRelation(keys []sortKey, in [][]Value) ([][]Value, func(a, b []Value) i
 	var cerr error
 	order := func(a, b []Value) int {
 		for _, k := range keys {
-			c, err := sortOrderWithNulls(a[k.pos], b[k.pos], k.desc, k.nullsFirst)
+			c, err := SortOrder(a[k.pos], b[k.pos], k.desc, k.nullsFirst)
 			if err != nil {
 				cerr = err
 			}
@@ -835,14 +918,14 @@ func sortRelation(keys []sortKey, in [][]Value) ([][]Value, func(a, b []Value) i
 	rows := slices.Clone(in)
 	slices.SortStableFunc(rows, order)
 	if cerr != nil {
-		return nil, nil, notRunForm("ORDER BY of values without an order: %v", cerr)
+		return nil, nil, NotRunForm("ORDER BY of values without an order: %v", cerr)
 	}
 	return rows, order, nil
 }
 
-// sortOrderWithNulls returns the order of the values a and b of one column of
+// SortOrder returns the order of the values a and b of one column of
 // ORDER BY with explicit NULL placement.
-func sortOrderWithNulls(a, b Value, desc, nullsFirst bool) (int, error) {
+func SortOrder(a, b Value, desc, nullsFirst bool) (int, error) {
 	switch {
 	case a.IsNull() && b.IsNull():
 		return 0, nil
@@ -878,7 +961,7 @@ func (qr *queryRun) count(e syntax.Expr, none int) (int, error) {
 		return 0, err
 	}
 	if !o.ok || o.v.Int64 == nil || *o.v.Int64 < 0 {
-		return 0, notRunForm("LIMIT that is not an INT64 from 0")
+		return 0, NotRunForm("LIMIT that is not an INT64 from 0")
 	}
 	n := *o.v.Int64
 	if n > math.MaxInt32 {
@@ -891,7 +974,7 @@ func (qr *queryRun) count(e syntax.Expr, none int) (int, error) {
 // expression that ev evaluates.
 func (ev *evaluator) subqueryOf(q *syntax.Query) (relation, error) {
 	if ev.queries == nil {
-		return relation{}, notRunForm("a subquery outside a statement on a state")
+		return relation{}, NotRunForm("a subquery outside a statement on a state")
 	}
 	return ev.queries.subquery(q, ev.frame)
 }
@@ -916,7 +999,7 @@ func (ev *evaluator) scalar(q *syntax.Query) (outcome, error) {
 		return outcome{}, err
 	}
 	if len(r.cols) == 0 || r.limit >= 0 {
-		return outcome{}, notRunForm("a subquery of one value with %d columns, or with LIMIT and without ORDER BY", len(r.cols))
+		return outcome{}, NotRunForm("a subquery of one value with %d columns, or with LIMIT and without ORDER BY", len(r.cols))
 	}
 	if len(r.cols) == 1 {
 		t := orNull(r.cols[0].Type)
@@ -945,7 +1028,7 @@ func (ev *evaluator) scalar(q *syntax.Query) (outcome, error) {
 	if allTyped {
 		st, err := types.StructOf(fields)
 		if err != nil {
-			return outcome{}, notRunForm("a multi-column scalar subquery struct: %v", err)
+			return outcome{}, NotRunForm("a multi-column scalar subquery struct: %v", err)
 		}
 		t = orNull(st)
 	}
@@ -974,7 +1057,7 @@ func (ev *evaluator) arrayQuery(q *syntax.Query) (outcome, error) {
 		return outcome{}, err
 	}
 	if r.limit >= 0 || len(q.OrderBy) == 0 {
-		return outcome{}, notRunForm("ARRAY(<query>) without ORDER BY, whose elements have no order")
+		return outcome{}, NotRunForm("ARRAY(<query>) without ORDER BY, whose elements have no order")
 	}
 	if qb := ev.queries.b.queries[q]; qb.orderErr != nil {
 		return outcome{}, qb.orderErr
@@ -984,7 +1067,7 @@ func (ev *evaluator) arrayQuery(q *syntax.Query) (outcome, error) {
 		return out, nil
 	}
 	if r.tied {
-		return outcome{}, notRunForm("ARRAY(<query>) whose ORDER BY gives two rows one place")
+		return outcome{}, NotRunForm("ARRAY(<query>) whose ORDER BY gives two rows one place")
 	}
 	elems := make([]Value, len(r.rows))
 	for i, row := range r.rows {
@@ -1016,7 +1099,7 @@ func (ev *evaluator) inQuery(e *syntax.In) (outcome, error) {
 		return outcome{}, err
 	}
 	if len(r.cols) != 1 || r.limit >= 0 {
-		return outcome{}, notRunForm("IN with a subquery of %d columns, or with LIMIT and without ORDER BY", len(r.cols))
+		return outcome{}, NotRunForm("IN with a subquery of %d columns, or with LIMIT and without ORDER BY", len(r.cols))
 	}
 	out.fails |= r.fails
 	if !r.ok {

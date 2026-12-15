@@ -5,6 +5,8 @@ package harness
 import (
 	"math/rand/v2"
 	"testing"
+
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // The defects of the Streams and of the scheduled events run on a server.
@@ -36,7 +38,7 @@ func TestRunFaultsReportsAStreamOverItsLimits(t *testing.T) {
 			events[k].stream = "ev_reject"
 		}
 		steps, emits := p.emitSteps(tn, events)
-		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
 	}))
 }
 
@@ -57,7 +59,7 @@ func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
 func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
 	checkDefect(t, "purge_keeps_stream_events", ofInvariant("TN-2"), serverScript(func(l txLoad, p *planner) []txOp {
 		tn := l.tenants[0]
-		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT"}})}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}}
 	}))
 }
 

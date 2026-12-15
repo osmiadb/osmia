@@ -14,6 +14,9 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -64,13 +67,13 @@ const (
 )
 
 // flipSetupStep returns the insert of the row of flipTable.
-func flipSetupStep() Step {
-	return Step{SQL: "INSERT INTO " + flipTable + " (id, v) VALUES (1, $p1)", Params: []Value{StringValue(flipValue)}}
+func flipSetupStep() history.Step {
+	return history.Step{SQL: "INSERT INTO " + flipTable + " (id, v) VALUES (1, $p1)", Params: []history.Value{history.StringValue(flipValue)}}
 }
 
 // flipFinalRead returns the Query of the row of flipTable.
 func flipFinalRead() txOp {
-	return txOp{method: MethodQuery, steps: []Step{selectAll(flipTable)}}
+	return txOp{method: history.MethodQuery, steps: []history.Step{selectAll(flipTable)}}
 }
 
 // engineFiles returns the paths of the data files in each shard's KV
@@ -81,7 +84,7 @@ func engineFiles(shardsDir string) ([]string, error) {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		if strings.HasSuffix(d.Name(), ".data") && filepath.Base(filepath.Dir(path)) == engineDir {
+		if strings.HasSuffix(d.Name(), ".data") && filepath.Base(filepath.Dir(path)) == check.EngineDir {
 			paths = append(paths, path)
 		}
 		return nil
@@ -173,9 +176,9 @@ func writeEngineChange(path string, data []byte, off int64, bit byte) (engineCha
 // function, such as uuidv7(), gets other values in each life, and a Stream
 // with max_age deletes its old events between the lives, so the check
 // leaves out such Queries.
-func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Violation, error) {
-	se6 := func(format string, args ...any) []Violation {
-		return []Violation{{Check: CheckNameEngine, Invariant: "SE-6", Message: fmt.Sprintf(format, args...)}}
+func checkChangedEngine(c engineChange, stop check.Stop, h []history.Event, life int) ([]history.Violation, error) {
+	se6 := func(format string, args ...any) []history.Violation {
+		return []history.Violation{{Check: history.CheckNameEngine, Invariant: "SE-6", Message: fmt.Sprintf(format, args...)}}
 	}
 	if stop.Stopped {
 		for _, l := range stop.Lines {
@@ -187,14 +190,14 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 			return nil, nil
 		}
 	}
-	ops, err := Ops(h)
+	ops, err := history.Ops(h)
 	if err != nil {
 		return nil, fmt.Errorf("read the history: %w", err)
 	}
 	before := queryResults(ops, life-1)
-	var vs []Violation
+	var vs []history.Violation
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Life != life || op.Request.Method != MethodQuery || op.Outcome == Unknown {
+		if op.Request == nil || op.Request.Life != life || op.Request.Method != history.MethodQuery || op.Outcome == history.Unknown {
 			continue
 		}
 		sql := op.Request.Steps[0].SQL
@@ -209,7 +212,7 @@ func checkChangedEngine(c engineChange, stop Stop, h []Event, life int) ([]Viola
 		if changing || readsAgingStream(sql) {
 			continue
 		}
-		if op.Outcome != OK {
+		if op.Outcome != history.OK {
 			vs = append(vs, se6("after a change of a bit of the committed file %s, the Query %q failed with %s %s, did not stop the server, and succeeded in the life before", c.name, sql, op.Code, op.Reason)...)
 			continue
 		}
@@ -282,15 +285,15 @@ func readsAgingStream(sql string) bool {
 	if err != nil {
 		return false
 	}
-	if _, ok := consumerRead(p.Statement); ok {
+	if _, ok := check.ConsumerRead(p.Statement); ok {
 		return true
 	}
-	name, _, ok := streamRead(p.Statement)
+	name, _, ok := check.StreamRead(p.Statement)
 	if !ok {
 		return false
 	}
-	spec, ok := streamSpecOf(name)
-	return ok && (spec.maxAge > 0 || name == schedStream || isConsumerStreamName(name))
+	spec, ok := check.StreamSpecOf(name)
+	return ok && (spec.MaxAge > 0 || name == check.SchedStream || isConsumerStreamName(name))
 }
 
 // queryKey is a Query of a life: its tenant ID, or "" for none, and its
@@ -301,10 +304,10 @@ type queryKey struct {
 
 // queryResults returns the response of each Query of life that succeeded,
 // by its tenant ID and its SQL.
-func queryResults(ops []Op, life int) map[queryKey]*Response {
-	out := map[queryKey]*Response{}
+func queryResults(ops []history.Op, life int) map[queryKey]*history.Response {
+	out := map[queryKey]*history.Response{}
 	for _, op := range ops {
-		if op.Request == nil || op.Request.Life != life || op.Request.Method != MethodQuery || op.Outcome != OK {
+		if op.Request == nil || op.Request.Life != life || op.Request.Method != history.MethodQuery || op.Outcome != history.OK {
 			continue
 		}
 		out[queryKey{tenant: op.Request.Tenant, sql: op.Request.Steps[0].SQL}] = op.Response
@@ -317,14 +320,14 @@ func queryResults(ops []Op, life int) map[queryKey]*Response {
 // when the storage engine reads a table from another kind of file, so the
 // encoding sorts the rows of each result of such a Query by their own
 // encoding. It does not change resp.
-func encodeQueryResult(sql string, resp *Response) (string, error) {
+func encodeQueryResult(sql string, resp *history.Response) (string, error) {
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		return "", fmt.Errorf("parse the Query %q: %w", sql, perr)
 	}
 	if q, ok := p.Statement.(*syntax.Query); ok && len(q.OrderBy) == 0 && q.OrderSwitch == nil && resp != nil {
 		sorted := *resp
-		sorted.Results = make([]StepResult, len(resp.Results))
+		sorted.Results = make([]history.StepResult, len(resp.Results))
 		for i, r := range resp.Results {
 			var err error
 			if r.Rows, err = sortedRows(r.Rows); err != nil {
@@ -342,13 +345,13 @@ func encodeQueryResult(sql string, resp *Response) (string, error) {
 }
 
 // sortedRows returns a copy of rows, sorted by the encoding of each row.
-func sortedRows(rows [][]Value) ([][]Value, error) {
+func sortedRows(rows [][]history.Value) ([][]history.Value, error) {
 	if len(rows) == 0 {
 		return rows, nil
 	}
 	type keyed struct {
 		key string
-		row []Value
+		row []history.Value
 	}
 	ks := make([]keyed, len(rows))
 	for i, row := range rows {
@@ -359,7 +362,7 @@ func sortedRows(rows [][]Value) ([][]Value, error) {
 		ks[i] = keyed{key: string(b), row: row}
 	}
 	slices.SortStableFunc(ks, func(a, b keyed) int { return strings.Compare(a.key, b.key) })
-	out := make([][]Value, len(ks))
+	out := make([][]history.Value, len(ks))
 	for i, k := range ks {
 		out[i] = k.row
 	}

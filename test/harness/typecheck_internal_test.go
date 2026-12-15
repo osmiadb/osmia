@@ -6,6 +6,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -33,15 +37,15 @@ const (
 // their keys. The table kf has a FLOAT64 key, and the reads of kf are in its
 // order.
 func typeScriptRequests() []txOp {
-	negZero := Float64Value(math.Copysign(0, -1))
-	batch := func(steps ...Step) txOp { return txOp{method: MethodExecuteTx, steps: steps} }
-	query := func(sql string, params ...Value) txOp {
-		return txOp{method: MethodQuery, steps: []Step{{SQL: sql, Params: params}}}
+	negZero := history.Float64Value(math.Copysign(0, -1))
+	batch := func(steps ...history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
+	query := func(sql string, params ...history.Value) txOp {
+		return txOp{method: history.MethodQuery, steps: []history.Step{{SQL: sql, Params: params}}}
 	}
 	return []txOp{
 		typeOpDDL: {
-			method: MethodExecuteTx,
-			steps: []Step{
+			method: history.MethodExecuteTx,
+			steps: []history.Step{
 				{SQL: createMarkerTable},
 				{SQL: "CREATE TABLE kf (k FLOAT64, v INT64, PRIMARY KEY (k))"},
 				{SQL: "CREATE TABLE tv (k INT64, d DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), m Map(FLOAT64, STRING), ts TIMESTAMP, PRIMARY KEY (k))"},
@@ -49,27 +53,27 @@ func typeScriptRequests() []txOp {
 			key: ddlMarkerKey(10),
 		},
 		typeOpSetup: batch(
-			Step{SQL: "INSERT INTO kf (k, v) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6)", Params: []Value{Float64Value(2.5), Int64Value(1), negZero, Int64Value(2), Float64Value(-1.5), Int64Value(3)}},
-			Step{SQL: "INSERT INTO tv (k, d, s, m, ts) VALUES ($p1, $p2, $p3, $p4, $p5)", Params: []Value{
-				Int64Value(1), DecimalValue("1.5"), StructValue(Int64Value(7), NullValue()),
-				MapValue(MapEntry{Key: Float64Value(2.5), Value: StringValue("b")}, MapEntry{Key: negZero, Value: StringValue("a")}),
-				TimestampValue(-1, 999999500),
+			history.Step{SQL: "INSERT INTO kf (k, v) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6)", Params: []history.Value{history.Float64Value(2.5), history.Int64Value(1), negZero, history.Int64Value(2), history.Float64Value(-1.5), history.Int64Value(3)}},
+			history.Step{SQL: "INSERT INTO tv (k, d, s, m, ts) VALUES ($p1, $p2, $p3, $p4, $p5)", Params: []history.Value{
+				history.Int64Value(1), history.DecimalValue("1.5"), history.StructValue(history.Int64Value(7), history.NullValue()),
+				history.MapValue(history.MapEntry{Key: history.Float64Value(2.5), Value: history.StringValue("b")}, history.MapEntry{Key: negZero, Value: history.StringValue("a")}),
+				history.TimestampValue(-1, 999999500),
 			}},
-			markerStep(1),
+			check.MarkerStep(1),
 		),
 		typeOpOrderedRead: query("SELECT * FROM kf ORDER BY k"),
 		typeOpRead:        query("SELECT * FROM tv"),
-		typeOpUpdate:      batch(Step{SQL: "UPDATE tv SET d = $p1 WHERE k = $p2", Params: []Value{DecimalValue("+2.500"), Int64Value(1)}}, markerStep(2)),
-		typeOpRangeRead:   query("SELECT * FROM kf WHERE k >= $p1 AND k < $p2 ORDER BY k", negZero, Float64Value(3)),
+		typeOpUpdate:      batch(history.Step{SQL: "UPDATE tv SET d = $p1 WHERE k = $p2", Params: []history.Value{history.DecimalValue("+2.500"), history.Int64Value(1)}}, check.MarkerStep(2)),
+		typeOpRangeRead:   query("SELECT * FROM kf WHERE k >= $p1 AND k < $p2 ORDER BY k", negZero, history.Float64Value(3)),
 	}
 }
 
 // typeScriptRun runs typeScriptRequests on a server, and returns the
 // history, the commits, and the content of the Table / State layer that the
 // server kept at its stop, with a copy of its map of the tables.
-func typeScriptRun(t *testing.T) ([]Op, []Commit, Model) {
+func typeScriptRun(t *testing.T) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
-	ops, commits, state := runScript(t, typeScriptRequests(), slices.Repeat([]Outcome{OK}, typeScriptLen))
+	ops, commits, state := runScript(t, typeScriptRequests(), slices.Repeat([]history.Outcome{history.OK}, typeScriptLen))
 	state.Tables = maps.Clone(state.Tables)
 	return ops, commits, state
 }
@@ -81,18 +85,18 @@ const typeScriptRow = `[{"int64":1},{"decimal":"1.50"},{"struct":[{"int64":7},{"
 
 func TestTheChecksFindNoViolationInTheTypeScript(t *testing.T) {
 	ops, commits, state := typeScriptRun(t)
-	vs, err := CheckTransactions(ops, commits)
+	vs, err := check.CheckTransactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs = append(vs, CheckState(state)...)
+	vs = append(vs, check.CheckState(state)...)
 	if len(vs) > 0 {
 		t.Errorf("the checks reported %v on the type script, want none", vs)
 	}
-	if got := rowSet(ops[typeOpRead].Response.Results[0].Rows); !slices.Equal(got, []string{typeScriptRow}) {
+	if got := history.RowSet(ops[typeOpRead].Response.Results[0].Rows); !slices.Equal(got, []string{typeScriptRow}) {
 		t.Errorf("the read of tv returned %v, want %s", got, typeScriptRow)
 	}
-	if got, want := rowSet(ops[typeOpRangeRead].Response.Results[0].Rows), []string{`[{"float64":0},{"int64":2}]`, `[{"float64":2.5},{"int64":1}]`}; !slices.Equal(got, want) {
+	if got, want := history.RowSet(ops[typeOpRangeRead].Response.Results[0].Rows), []string{`[{"float64":0},{"int64":2}]`, `[{"float64":2.5},{"int64":1}]`}; !slices.Equal(got, want) {
 		t.Errorf("the read of a range of kf from -0 returned %v, want %v", got, want)
 	}
 }
@@ -107,7 +111,7 @@ func TestCheckTransactionsReportsARowOutOfTheOrderOfOrderBy(t *testing.T) {
 	}
 	res.Rows = slices.Clone(res.Rows)
 	res.Rows[0], res.Rows[1] = res.Rows[1], res.Rows[0]
-	q.Response = &Response{Results: []StepResult{res}}
+	q.Response = &history.Response{Results: []history.StepResult{res}}
 	ops[typeOpOrderedRead] = q
 	checkReports(t, ops, commits, "TX-3", "operation 2 returned its rows out of the order of its ORDER BY", `the row 0 with [{"float64":0}] comes before the row 1 with [{"float64":-1.5}]`)
 }
@@ -119,13 +123,13 @@ func TestCheckTransactionsReportsAReadOfAValueInAnotherForm(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		col   int
-		value Value
+		value history.Value
 	}{
-		{"a DECIMAL without the digits of its scale", 1, DecimalValue("1.5")},
-		{"a field of a Struct that is not NULL", 2, StructValue(Int64Value(7), StringValue(""))},
-		{"a Map out of the order of its keys", 3, MapValue(MapEntry{Key: Float64Value(2.5), Value: StringValue("b")}, MapEntry{Key: Float64Value(0), Value: StringValue("a")})},
-		{"a key of -0", 3, MapValue(MapEntry{Key: Float64Value(math.Copysign(0, -1)), Value: StringValue("a")}, MapEntry{Key: Float64Value(2.5), Value: StringValue("b")})},
-		{"a TIMESTAMP cut toward 0", 4, TimestampValue(0, 0)},
+		{"a DECIMAL without the digits of its scale", 1, history.DecimalValue("1.5")},
+		{"a field of a Struct that is not NULL", 2, history.StructValue(history.Int64Value(7), history.StringValue(""))},
+		{"a Map out of the order of its keys", 3, history.MapValue(history.MapEntry{Key: history.Float64Value(2.5), Value: history.StringValue("b")}, history.MapEntry{Key: history.Float64Value(0), Value: history.StringValue("a")})},
+		{"a key of -0", 3, history.MapValue(history.MapEntry{Key: history.Float64Value(math.Copysign(0, -1)), Value: history.StringValue("a")}, history.MapEntry{Key: history.Float64Value(2.5), Value: history.StringValue("b")})},
+		{"a TIMESTAMP cut toward 0", 4, history.TimestampValue(0, 0)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ops := slices.Clone(ops)
@@ -133,8 +137,8 @@ func TestCheckTransactionsReportsAReadOfAValueInAnotherForm(t *testing.T) {
 			res := q.Response.Results[0]
 			row := slices.Clone(res.Rows[0])
 			row[tc.col] = tc.value
-			res.Rows = [][]Value{row}
-			q.Response = &Response{Results: []StepResult{res}}
+			res.Rows = [][]history.Value{row}
+			q.Response = &history.Response{Results: []history.StepResult{res}}
 			ops[typeOpRead] = q
 			checkReports(t, ops, commits, "TX-4", "the reads of operation 3 see no committed state")
 		})
@@ -200,29 +204,15 @@ func TestCheckStateReportsANullInAFieldOfAStructThatDoesNotAllowNull(t *testing.
 		}
 		state.Tables[key] = string(out)
 	}
-	stateReports(t, CheckState(state), "of the table tv does not decode")
+	stateReports(t, check.CheckState(state), "of the table tv does not decode")
 }
 
 // tableAfter returns the definition of the table name after the commits.
-func tableAfter(t *testing.T, commits []Commit, name string) *catalog.Table {
+func tableAfter(t *testing.T, commits []history.Commit, name string) *catalog.Table {
 	t.Helper()
-	model := newTxModel()
-	for _, c := range commits {
-		e, err := logentry.DecodeEntry(c.LSN, c.Data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ch, err := model.decode(e)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := model.apply(c.LSN, ch); err != nil {
-			t.Fatal(err)
-		}
-	}
-	id, ok := model.names[name]
+	tbl, ok := tablesAfter(t, commits)[name]
 	if !ok {
 		t.Fatalf("the commits have no table %s", name)
 	}
-	return model.tables[id]
+	return tbl
 }

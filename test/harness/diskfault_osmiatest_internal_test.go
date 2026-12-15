@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 )
 
@@ -48,7 +50,7 @@ func TestTheCheckOfSE10EndsTheFailureAtTheBreakOnIt(t *testing.T) {
 				t.Fatal(err)
 			}
 			fsys := vfs.NewFault(vfs.NewMem(), in.inject)
-			dir := filepath.Join("state", engineDir)
+			dir := filepath.Join("state", check.EngineDir)
 			for _, d := range []string{"state", dir} {
 				if err := fsys.Mkdir(d); err != nil {
 					t.Fatal(err)
@@ -104,9 +106,9 @@ func TestSE10CoversBothStores(t *testing.T) {
 	}{
 		{
 			name:    "kv",
-			dirs:    []string{"state", filepath.Join("state", engineDir)},
-			old:     filepath.Join("state", engineDir, "1.value"),
-			failing: filepath.Join("state", engineDir, "2.tmp"),
+			dirs:    []string{"state", filepath.Join("state", check.EngineDir)},
+			old:     filepath.Join("state", check.EngineDir, "1.value"),
+			failing: filepath.Join("state", check.EngineDir, "2.tmp"),
 		},
 		{
 			name:    "stream",

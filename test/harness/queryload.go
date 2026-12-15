@@ -4,6 +4,9 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // The queries of the load of a run on a server read more than one table, or
@@ -44,23 +47,23 @@ func (p *planner) queryOp(rng *rand.Rand) txOp {
 	var op txOp
 	switch k := rng.IntN(100); {
 	case k < 25:
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.query(rng, tn, tn == "")}}
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{p.query(rng, tn, tn == "")}}
 	case k < 40:
-		steps := []Step{p.query(rng, tn, false)}
+		steps := []history.Step{p.query(rng, tn, false)}
 		if rng.IntN(3) == 0 {
 			steps = append(steps, p.query(rng, tn, false))
 		}
 		if rng.IntN(4) > 0 {
 			steps = p.markedIn(tn, steps)
 		}
-		op = txOp{method: MethodExecuteTx, tenant: tn, steps: steps}
+		op = txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
 	case k < 65:
-		op = txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, append([]Step{p.query(rng, tn, false)}, p.writes(rng, tn)...))}
+		op = txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, append([]history.Step{p.query(rng, tn, false)}, p.writes(rng, tn)...))}
 	default:
-		op = txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, p.queryWrites(rng, tn))}
+		op = txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, p.queryWrites(rng, tn))}
 	}
 	if rng.IntN(100) < sameStatementsPercent {
-		op.method, op.rollback = MethodTransaction, rng.IntN(rollbackOneIn) == 0
+		op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
 	}
 	return op
 }
@@ -73,7 +76,7 @@ type queryGen struct {
 	tn        string
 	queryOnly bool
 	sql       strings.Builder
-	params    []Value
+	params    []history.Value
 }
 
 // w writes the texts.
@@ -84,13 +87,13 @@ func (g *queryGen) w(texts ...string) {
 }
 
 // v writes a parameter with the value v.
-func (g *queryGen) v(v Value) {
-	g.sql.WriteString(mark(len(g.params)))
+func (g *queryGen) v(v history.Value) {
+	g.sql.WriteString(check.Mark(len(g.params)))
 	g.params = append(g.params, v)
 }
 
 // step returns the statement.
-func (g *queryGen) step() Step { return Step{SQL: g.sql.String(), Params: g.params} }
+func (g *queryGen) step() history.Step { return history.Step{SQL: g.sql.String(), Params: g.params} }
 
 // any returns a table of the data scoped to the query: tenant tables when
 // g.tn is non-empty, and shared tables when g.tn is "". A Query without a
@@ -133,15 +136,15 @@ func (g *queryGen) narrow(x string) {
 	case 0, 4:
 		lo, hi := g.hotRange()
 		g.w(x, ".k >= ")
-		g.v(Int64Value(lo))
+		g.v(history.Int64Value(lo))
 		g.w(" AND ", x, ".k < ")
-		g.v(Int64Value(hi))
+		g.v(history.Int64Value(hi))
 	case 1:
 		lo := uniqueKeys + int64(g.r.IntN(int(g.p.markers+1)*rowsPerBatch))
 		g.w(x, ".k >= ")
-		g.v(Int64Value(lo))
+		g.v(history.Int64Value(lo))
 		g.w(" AND ", x, ".k < ")
-		g.v(Int64Value(lo + 4*rowsPerBatch))
+		g.v(history.Int64Value(lo + 4*rowsPerBatch))
 	case 2:
 		g.w(x, ".k = ")
 		g.v(g.p.hotKey(g.r))
@@ -165,7 +168,7 @@ func (g *queryGen) where(x string) {
 
 // query returns a query of the load in a request with the tenant ID tn, or
 // with none when tn is "".
-func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
+func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) history.Step {
 	g := &queryGen{p: p, r: rng, tn: tn, queryOnly: queryOnly}
 	switch rng.IntN(21) {
 	case 19:
@@ -174,10 +177,10 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 		// row, and has() over them, with one parameter in two places.
 		g.w("SELECT x.k, CASE WHEN x.b THEN ARRAY[x.n, ")
 		at := len(g.params)
-		g.v(Int64Value(startAmount))
-		g.w("] END AS arr, NULLIF(ARRAY[x.n], ARRAY[x.n + ", mark(at), " - ", mark(at), "]) AS other, CASE WHEN x.b IS NOT NULL THEN MAP['n' => x.n, 'm' => ", mark(at), "] END AS m, (SELECT ARRAY[y.n] FROM ", g.keyed(), " AS y WHERE y.k = x.k + ")
-		g.v(Int64Value(int64(uniqueKeys)))
-		g.w(") AS none, has(CASE WHEN x.b THEN ARRAY[x.n] END, ", mark(at), ") AS found FROM ", g.any(), " AS x")
+		g.v(history.Int64Value(startAmount))
+		g.w("] END AS arr, NULLIF(ARRAY[x.n], ARRAY[x.n + ", check.Mark(at), " - ", check.Mark(at), "]) AS other, CASE WHEN x.b IS NOT NULL THEN MAP['n' => x.n, 'm' => ", check.Mark(at), "] END AS m, (SELECT ARRAY[y.n] FROM ", g.keyed(), " AS y WHERE y.k = x.k + ")
+		g.v(history.Int64Value(int64(uniqueKeys)))
+		g.w(") AS none, has(CASE WHEN x.b THEN ARRAY[x.n] END, ", check.Mark(at), ") AS found FROM ", g.any(), " AS x")
 		g.where("x")
 	case 20:
 		// OPTIONAL terms that the request gives, gives as NULL, or leaves
@@ -216,7 +219,7 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.narrow("x")
 	case 3:
 		g.w("SELECT x.k, (SELECT max(y.n) FROM ", g.any(), " AS y WHERE y.k = x.k AND EXISTS (SELECT 1 FROM ", g.any(), " AS z WHERE z.k = y.k AND z.n > ")
-		g.v(Int64Value(startAmount))
+		g.v(history.Int64Value(startAmount))
 		g.w(")) AS m FROM ", g.any(), " AS x")
 		g.where("x")
 	case 4:
@@ -252,7 +255,7 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 			g.w(")")
 		case 1:
 			g.w("x.k IN (SELECT y.k FROM ", g.any(), " AS y WHERE y.n >= ")
-			g.v(Int64Value(startAmount))
+			g.v(history.Int64Value(startAmount))
 			g.w(")")
 		default:
 			g.narrow("x")
@@ -277,7 +280,7 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 			g.w(") SELECT * FROM c WHERE c.b IS NULL")
 		default:
 			g.w("), d AS (SELECT c.k, c.n FROM c WHERE c.n >= ")
-			g.v(Int64Value(startAmount))
+			g.v(history.Int64Value(startAmount))
 			g.w(") SELECT d.k FROM d UNION SELECT c.k FROM c WHERE c.b")
 		}
 	case 8:
@@ -308,17 +311,17 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 		g.w("SELECT x.k, x.n FROM ", g.any(), " AS x")
 		g.where("x")
 		g.w(" LIMIT ")
-		g.v(Int64Value(int64(rng.IntN(4))))
+		g.v(history.Int64Value(int64(rng.IntN(4))))
 	case 12:
 		g.w("SELECT x.k FROM ", g.any(), " AS x WHERE EXISTS (SELECT 1 FROM ", g.any(), " AS y WHERE y.k = x.k) LIMIT ")
-		g.v(Int64Value(int64(1 + rng.IntN(3))))
+		g.v(history.Int64Value(int64(1 + rng.IntN(3))))
 	case 13:
 		g.w("SELECT x.b, count(*), sum(x.n), min(x.n), max(x.n), avg(x.n) FROM ", g.any(), " AS x")
 		g.where("x")
 		g.w(" GROUP BY x.b")
 		if rng.IntN(2) == 0 {
 			g.w(" HAVING count(*) >= ")
-			g.v(Int64Value(int64(1 + rng.IntN(3))))
+			g.v(history.Int64Value(int64(1 + rng.IntN(3))))
 		}
 	case 14:
 		g.w("SELECT count(*), count(DISTINCT x.b), sum(x.n), min(x.w) FROM ", g.any(), " AS x WHERE x.k IN (SELECT y.k FROM ", g.any(), " AS y)")
@@ -328,14 +331,14 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 	case 16:
 		// Multi-index AND / OR / NOT over indexed columns b and n.
 		g.w("SELECT x.k, x.b, x.n FROM ", g.any(), " AS x WHERE (x.b = true OR x.n >= ")
-		g.v(Int64Value(startAmount - int64(rng.IntN(10))))
+		g.v(history.Int64Value(startAmount - int64(rng.IntN(10))))
 		g.w(") AND NOT (x.b IS NULL)")
 	case 17:
 		g.w("SELECT x.k, x.b, x.n FROM ", g.any(), " AS x WHERE NOT (x.b = false) AND (x.n >= ")
 		lo := startAmount - int64(5+rng.IntN(10))
-		g.v(Int64Value(lo))
+		g.v(history.Int64Value(lo))
 		g.w(" AND x.n < ")
-		g.v(Int64Value(lo + int64(10+rng.IntN(20))))
+		g.v(history.Int64Value(lo + int64(10+rng.IntN(20))))
 		g.w(")")
 	default:
 		if rng.IntN(2) == 0 {
@@ -356,7 +359,7 @@ func (g *queryGen) orderLimit() {
 		g.w(" DESC")
 	}
 	g.w(" LIMIT ")
-	g.v(Int64Value(int64(1 + g.r.IntN(3))))
+	g.v(history.Int64Value(int64(1 + g.r.IntN(3))))
 }
 
 // queryWrites returns one or two statements that write with queries in a
@@ -367,8 +370,8 @@ func (g *queryGen) orderLimit() {
 // that a subquery counts; a DELETE of the hot rows that a subquery finds;
 // or an INSERT, an UPDATE, or a DELETE. The statements
 // without a subquery have RETURNING, and the others in about half of them.
-func (p *planner) queryWrites(rng *rand.Rand, tn string) []Step {
-	var steps []Step
+func (p *planner) queryWrites(rng *rand.Rand, tn string) []history.Step {
+	var steps []history.Step
 	row := 0
 	for range 1 + rng.IntN(2) {
 		g := &queryGen{p: p, r: rng, tn: tn}
@@ -378,7 +381,7 @@ func (p *planner) queryWrites(rng *rand.Rand, tn string) []Step {
 			row += g.insertSelect(row)
 		case k < 55:
 			g.w("UPDATE ", name, " SET n = n + ")
-			g.v(Int64Value(int64(rng.IntN(11) - 5)))
+			g.v(history.Int64Value(int64(rng.IntN(11) - 5)))
 			g.w(", w = ")
 			g.v(p.writer())
 			g.w(" WHERE k = ")
@@ -388,7 +391,7 @@ func (p *planner) queryWrites(rng *rand.Rand, tn string) []Step {
 				g.w("NOT ")
 			}
 			g.w("EXISTS (SELECT 1 FROM ", g.any(), " AS y WHERE y.k = ", name, ".k AND y.n >= ")
-			g.v(Int64Value(startAmount))
+			g.v(history.Int64Value(startAmount))
 			g.w(")")
 		case k < 70:
 			g.w("UPDATE ", name, " SET n = coalesce((SELECT y.n FROM ", g.keyed(), " AS y WHERE y.k = ")
@@ -400,11 +403,11 @@ func (p *planner) queryWrites(rng *rand.Rand, tn string) []Step {
 		case k < 72:
 			lo, hi := g.hotRange()
 			g.w("UPDATE ", name, " SET n = (SELECT count(*) FROM ", g.any(), " AS y WHERE y.k >= ")
-			g.v(Int64Value(lo))
+			g.v(history.Int64Value(lo))
 			g.w(" AND y.k < ")
-			g.v(Int64Value(hi))
+			g.v(history.Int64Value(hi))
 			g.w(") + ")
-			g.v(Int64Value(startAmount))
+			g.v(history.Int64Value(startAmount))
 			g.w(", w = ")
 			g.v(p.writer())
 			g.w(" WHERE k = ")
@@ -412,13 +415,13 @@ func (p *planner) queryWrites(rng *rand.Rand, tn string) []Step {
 		case k < 75:
 			lo, hi := g.hotRange()
 			g.w("DELETE FROM ", name, " WHERE k IN (SELECT y.k FROM ", g.any(), " AS y WHERE y.k >= ")
-			g.v(Int64Value(lo))
+			g.v(history.Int64Value(lo))
 			g.w(" AND y.k < ")
-			g.v(Int64Value(hi))
+			g.v(history.Int64Value(hi))
 			g.w(" AND y.b IS NULL)")
 		case k < 85:
 			g.w("UPDATE ", name, " SET n = n + ")
-			g.v(Int64Value(int64(rng.IntN(11) - 5)))
+			g.v(history.Int64Value(int64(rng.IntN(11) - 5)))
 			g.w(", w = ")
 			g.v(p.writer())
 			g.w(" WHERE k = ")
@@ -463,16 +466,16 @@ func (g *queryGen) insertSelect(row int) int {
 	target := tables[g.r.IntN(len(tables))]
 	g.w("INSERT INTO ", target, " ", insertColumns, " SELECT ")
 	if g.r.IntN(3) == 0 {
-		g.v(Int64Value(base + lo))
+		g.v(history.Int64Value(base + lo))
 		g.w(", ")
 		g.v(p.writer())
 		g.w(", max(x.b), count(*) FROM ", g.any(), " AS x WHERE x.k >= ")
-		g.v(Int64Value(lo))
+		g.v(history.Int64Value(lo))
 		g.w(" AND x.k < ")
-		g.v(Int64Value(lo + int64(n)))
+		g.v(history.Int64Value(lo + int64(n)))
 		return 1
 	}
-	g.v(Int64Value(base))
+	g.v(history.Int64Value(base))
 	g.w(" + x.k, ")
 	g.v(p.writer())
 	y := ""
@@ -483,9 +486,9 @@ func (g *queryGen) insertSelect(row int) int {
 		g.w(", (SELECT y.b FROM ", y, " AS y WHERE y.k = x.k), x.n + (SELECT y.n FROM ", y, " AS y WHERE y.k = x.k) FROM ", g.keyed(), " AS x")
 	}
 	g.w(" WHERE x.k >= ")
-	g.v(Int64Value(lo))
+	g.v(history.Int64Value(lo))
 	g.w(" AND x.k < ")
-	g.v(Int64Value(lo + int64(n)))
+	g.v(history.Int64Value(lo + int64(n)))
 	if y != "" {
 		g.w(" AND EXISTS (SELECT 1 FROM ", y, " AS y WHERE y.k = x.k)")
 	}

@@ -244,14 +244,7 @@ type jsonModel struct {
 // MarshalJSON writes m with the keys and the values of its tables in
 // hexadecimal.
 func (m Model) MarshalJSON() ([]byte, error) {
-	var tables map[string]string
-	if m.Tables != nil {
-		tables = make(map[string]string, len(m.Tables))
-		for k, v := range m.Tables {
-			tables[hex.EncodeToString([]byte(k))] = hex.EncodeToString([]byte(v))
-		}
-	}
-	return json.Marshal(jsonModel{Tables: tables, Streams: m.Streams})
+	return json.Marshal(jsonModel{Tables: HexTables(m.Tables), Streams: m.Streams})
 }
 
 // UnmarshalJSON reads a Model that MarshalJSON wrote.
@@ -260,21 +253,44 @@ func (m *Model) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return err
 	}
-	var tables map[string]string
-	if j.Tables != nil {
-		tables = make(map[string]string, len(j.Tables))
-		for k, v := range j.Tables {
-			key, err := hex.DecodeString(k)
-			if err != nil {
-				return fmt.Errorf("a key of the tables is not hexadecimal: %w", err)
-			}
-			value, err := hex.DecodeString(v)
-			if err != nil {
-				return fmt.Errorf("a value of the tables is not hexadecimal: %w", err)
-			}
-			tables[string(key)] = string(value)
-		}
+	tables, err := UnhexTables(j.Tables)
+	if err != nil {
+		return err
 	}
 	m.Tables, m.Streams = tables, j.Streams
 	return nil
+}
+
+// HexTables returns the keys and the values of the tables of the Table /
+// State layer in hexadecimal, as JSON holds them: a key or a value can hold
+// bytes that are not UTF-8, and a JSON string holds only UTF-8.
+func HexTables(tables map[string]string) map[string]string {
+	if tables == nil {
+		return nil
+	}
+	out := make(map[string]string, len(tables))
+	for k, v := range tables {
+		out[hex.EncodeToString([]byte(k))] = hex.EncodeToString([]byte(v))
+	}
+	return out
+}
+
+// UnhexTables returns the tables that HexTables wrote.
+func UnhexTables(hexed map[string]string) (map[string]string, error) {
+	if hexed == nil {
+		return nil, nil
+	}
+	out := make(map[string]string, len(hexed))
+	for k, v := range hexed {
+		key, err := hex.DecodeString(k)
+		if err != nil {
+			return nil, fmt.Errorf("a key of the tables is not hexadecimal: %w", err)
+		}
+		value, err := hex.DecodeString(v)
+		if err != nil {
+			return nil, fmt.Errorf("a value of the tables is not hexadecimal: %w", err)
+		}
+		out[string(key)] = string(value)
+	}
+	return out, nil
 }

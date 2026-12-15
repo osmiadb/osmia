@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The model runs the rules of the tables on the writes of the statements,
@@ -149,10 +150,37 @@ func positions(t *catalog.Table, ids []catalog.ColumnID, what string) ([]int, er
 	return pos, nil
 }
 
+// Eval returns the value of the expression e in a place of the type want on
+// the row row of the table t, whose columns e reads by their names alone, as
+// the expression of a generated column and the condition of a CHECK
+// constraint read them, or on no row when t is nil, as a DEFAULT reads none.
+// ok is false when the evaluation fails; fails holds the reasons of the
+// errors that it can end with. The values of NOW() and uuidv7() are any
+// values of their types.
+func Eval(t *catalog.Table, row []Value, e syntax.Expr, want types.Type) (v Value, fails Failures, ok bool, err error) {
+	bd := newBinder(NewCatalog(), nil, nil)
+	var sc *scope
+	if t != nil {
+		sc = &scope{items: []scopeItem{{def: t}}}
+	}
+	if err := bd.bindExpr(e, sc); err != nil {
+		return Value{}, 0, false, err
+	}
+	ev := evaluator{b: bd.b, ids: AnyVolatile{}}
+	if t != nil {
+		ev.frame = (*frame)(nil).one(t, row)
+	}
+	o, err := ev.eval(e, want)
+	if err != nil {
+		return Value{}, 0, false, err
+	}
+	return o.v, o.fails, o.ok, nil
+}
+
 // rowEvaluator returns the evaluator of an expression of the rules of the
 // table t on the row row, which reads nothing else.
 func rowEvaluator(b *Bound, t *catalog.Table, row []Value) evaluator {
-	return evaluator{b: b, frame: (*frame)(nil).one(t, row), ids: anyVolatile{}}
+	return evaluator{b: b, frame: (*frame)(nil).one(t, row), ids: AnyVolatile{}}
 }
 
 // generate sets the generated columns of row to the values of their

@@ -39,7 +39,7 @@ Design one milestone, or a contiguous group of coupled milestones whose roadmap 
 * **Architectural replacements in three stages:** When the milestone replaces an internal layer or rewires responsibilities, split it into (a) building and crash-testing the new component in isolation, (b) migrating all callers and deleting the legacy internal API in one change with zero behavior change while earlier milestone checks keep passing, and (c) adding new rules on top. Never mix structural rewiring with behavior changes in one task.
 * **Vertical slices for features:** Follow [/CONTRIBUTING.md](/CONTRIBUTING.md#task-issues). Split large sections by feature scope, never by horizontal layer. Each slice carries its own entry points, OCC ranges, tenant and `DROP` / `TRUNCATE` / `PURGE TENANT` rules, bounds, checkpoints, errors and metrics, and oracle tests.
 * **Oracles with or before features:** Place invariant checkers, reference models, and harness scene checks before or inside the slices they verify, not in a single cleanup task at the end of the milestone.
-* **Disjoint write sets for parallel tasks:** Name the touched packages and files for every task. Run two tasks in parallel only when their write sets do not collide. When several slices would edit one shared switch or registry, restructure that registry in Task 1 so each slice adds its own file or table entry, or serialize the colliding tasks.
+* **Guard conflict boundaries, not every file:** Name the expected touched packages and files for every task as a starting point for the worker, not as an exhaustive allowlist. Do not try to make parallel tasks disjoint file by file; light text conflicts are resolved by rebasing on `origin/main`. Serialize tasks, or order them with `Depends on`, only across hard conflict boundaries: major file splits or package moves, and concurrent edits to one core state machine, `proto` or keyspace numbers, or a shared public contract. When several slices would edit one shared switch or registry, restructure that registry in Task 1 so each slice adds its own file or table entry.
 * **Branch off `main`:** Have independent tasks branch directly from `main` after Task 1 merges. Stack a task on another task's branch only when it directly imports uncommitted types from that task.
 
 ## 4. Align with the maintainer
@@ -52,7 +52,7 @@ Before creating GitHub issues or writing production code, present a concise blue
 2. **Existing assumptions and data shapes:** Every existing invariant in touched code that the new scope invalidates, how the milestone maps onto the four responsibilities, the candidate shapes compared, what state is added, and what obsolete subkeys or old paths are removed.
 3. **Algorithms, bounds, and prototypes:** Complexity targets, internal eviction or flush bounds, any empirical prototype results, and non-obvious behaviors settled under the design principles.
 4. **Spec blockers:** Any genuine `spec` issue that needs a decision before work starts (usually none).
-5. **Task DAG and write sets:** Each proposed task (grouped by milestone when planning a span) with its dependencies, touched paths, parallelizable groups, and one-sentence closing condition.
+5. **Task DAG and conflict boundaries:** Each proposed task (grouped by milestone when planning a span) with its dependencies, expected touched paths, parallelizable groups, the conflict boundaries that serialize tasks, and one-sentence closing condition.
 
 ## 5. Create the GitHub milestone and task issues
 
@@ -97,6 +97,6 @@ Before creating GitHub issues or writing production code, present a concise blue
 * Every item in each planned milestone's "作るもの" list and its implicit cross-cutting scope belongs to a task in the DAG.
 * Broken assumptions in existing touched code are deleted or replaced cleanly, and adjacent coupled milestones were checked so primitives do not force immediate rework.
 * Every error `reason`, RPC, statement class, system-view or table-function column list, and limit in the plan was verified directly against `defs/*.txtpb`, `proto/`, and `docs/design/*.ja.md`.
-* Parallel tasks have disjoint write sets and branch off `main` after Task 1 lands.
+* Parallel tasks cross no hard conflict boundary and branch off `main` after Task 1 lands.
 * No `spec` issue asks the maintainer to make an implementation choice, and empirical questions were settled by running code.
 * Every `task` issue gives a worker enough architectural context to implement the slice cleanly without inventing workarounds.

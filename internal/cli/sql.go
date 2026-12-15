@@ -82,6 +82,7 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			pageSize: pageSize,
 			pager:    newPager(in, sys.Stderr),
 			out:      newResultWriter(opts.format, sys.Stdout),
+			errOut:   sys.Stderr,
 		}
 		return runInteractive(ctx, s, in, sys)
 	}
@@ -118,6 +119,7 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		pageToken:    pageToken,
 		hasPageToken: hasPageToken,
 		out:          newResultWriter(opts.format, sys.Stdout),
+		errOut:       sys.Stderr,
 	}
 	return runStatements(ctx, s, statements, sys)
 }

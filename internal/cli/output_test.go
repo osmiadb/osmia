@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"encoding/json"
+	"maps"
 	"math"
 	"strings"
 	"testing"
@@ -198,5 +200,116 @@ func TestOutputFormatsNominalColumns(t *testing.T) {
 	}
 	if gotJSON := strings.TrimSpace(jb.String()); gotJSON != `{"id":42,"amt":12.55,"tags":["pro"],"info":{"id":7,"amt":null},"m":{"a":9}}` {
 		t.Errorf("JSON nominal output = %s", gotJSON)
+	}
+}
+
+// writeRowErrorsOf returns what writeRowErrors writes of errs in format.
+func writeRowErrorsOf(t *testing.T, format string, errs ...*osmiav1.RowError) string {
+	t.Helper()
+	var b strings.Builder
+	if err := writeRowErrors(&b, format, errs); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// manyKeys returns metadata with n keys, so that the order of a map does
+// not give the byte order of the keys by chance.
+func manyKeys(n int) (map[string]string, []string) {
+	md := make(map[string]string, n)
+	keys := make([]string, n)
+	for i := range n {
+		k := string(rune('z'-i)) + "k"
+		md[k] = "v" + k
+		keys[n-1-i] = k
+	}
+	return md, keys
+}
+
+// --format json writes each RowError as one JSON object on one line, in the
+// order of the RowErrors: metadata is an object, empty when there is no
+// metadata, with its members in the byte order of their keys, and each text
+// is a JSON string with its control characters escaped.
+func TestRowErrorsAsJSONLines(t *testing.T) {
+	errs := []*osmiav1.RowError{
+		{RowIndex: 0, Reason: "DIVISION_BY_ZERO", Message: "division by zero"},
+		{RowIndex: 3, Reason: "CHECK_VIOLATION", Message: "a\nb\t\"c\"\x01 é", Metadata: map[string]string{"objectName": "public.t", "constraint": "k_ok", "Z": "line\nbreak"}},
+		{RowIndex: 4294967295, Reason: "INVALID_VALUE", Message: "", Metadata: map[string]string{}},
+	}
+	got := writeRowErrorsOf(t, formatJSON, errs...)
+	want := `{"row_index":0,"reason":"DIVISION_BY_ZERO","message":"division by zero","metadata":{}}` + "\n" +
+		`{"row_index":3,"reason":"CHECK_VIOLATION","message":"a\nb\t\"c\"\u0001 é","metadata":{"Z":"line\nbreak","constraint":"k_ok","objectName":"public.t"}}` + "\n" +
+		`{"row_index":4294967295,"reason":"INVALID_VALUE","message":"","metadata":{}}` + "\n"
+	if got != want {
+		t.Errorf("the RowErrors are\n%s\nwant\n%s", got, want)
+	}
+	i := 0
+	for line := range strings.Lines(got) {
+		var rec struct {
+			RowIndex uint32            `json:"row_index"`
+			Reason   string            `json:"reason"`
+			Message  string            `json:"message"`
+			Metadata map[string]string `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("the line %q is not a JSON object: %v", line, err)
+		}
+		e := errs[i]
+		if rec.RowIndex != e.GetRowIndex() || rec.Reason != e.GetReason() || rec.Message != e.GetMessage() || rec.Metadata == nil || !maps.Equal(rec.Metadata, e.GetMetadata()) {
+			t.Errorf("the line %q reads as %+v, want %v", line, rec, e)
+		}
+		i++
+	}
+
+	md, keys := manyKeys(20)
+	line := writeRowErrorsOf(t, formatJSON, &osmiav1.RowError{Metadata: md})
+	var members []string
+	for _, k := range keys {
+		members = append(members, `"`+k+`":"v`+k+`"`)
+	}
+	if want := `{"row_index":0,"reason":"","message":"","metadata":{` + strings.Join(members, ",") + "}}\n"; line != want {
+		t.Errorf("the RowError is\n%s\nwant\n%s", line, want)
+	}
+}
+
+// --format table writes each RowError on one line: its position, its
+// reason, its message, and its metadata in the byte order of the keys, with
+// the line breaks and the tabs of the text escaped.
+func TestRowErrorsAsTableLines(t *testing.T) {
+	got := writeRowErrorsOf(t, formatTable,
+		&osmiav1.RowError{RowIndex: 0, Reason: "DIVISION_BY_ZERO", Message: "division by zero"},
+		&osmiav1.RowError{RowIndex: 3, Reason: "CHECK_VIOLATION", Message: "a\nb\r\tc", Metadata: map[string]string{"objectName": "public.t", "constraint": "k_ok", "Z": "line\nbreak"}},
+	)
+	want := "row 0: DIVISION_BY_ZERO: division by zero\n" +
+		`row 3: CHECK_VIOLATION: a\nb\r\tc (Z=line\nbreak, constraint=k_ok, objectName=public.t)` + "\n"
+	if got != want {
+		t.Errorf("the RowErrors are\n%s\nwant\n%s", got, want)
+	}
+
+	md, keys := manyKeys(20)
+	var pairs []string
+	for _, k := range keys {
+		pairs = append(pairs, k+"=v"+k)
+	}
+	if got, want := writeRowErrorsOf(t, formatTable, &osmiav1.RowError{RowIndex: 1, Reason: "R", Message: "m", Metadata: md}), "row 1: R: m ("+strings.Join(pairs, ", ")+")\n"; got != want {
+		t.Errorf("the RowError is\n%s\nwant\n%s", got, want)
+	}
+	if got := writeRowErrorsOf(t, formatTable); got != "" {
+		t.Errorf("no RowError writes %q, want nothing", got)
+	}
+}
+
+// A RowError whose text is not valid UTF-8 has no JSON string, and its write
+// fails.
+func TestRowErrorsRefuseTextThatIsNotUTF8(t *testing.T) {
+	for _, re := range []*osmiav1.RowError{
+		{RowIndex: 2, Reason: "R", Message: "\xff"},
+		{RowIndex: 2, Reason: "R", Metadata: map[string]string{"\xff": "v"}},
+		{RowIndex: 2, Reason: "R", Metadata: map[string]string{"k": "\xff"}},
+	} {
+		var b strings.Builder
+		if err := writeRowErrors(&b, formatJSON, []*osmiav1.RowError{re}); err == nil {
+			t.Errorf("the RowError %q was written as %q", re, b.String())
+		}
 	}
 }

@@ -74,6 +74,10 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // paginate across separate Query RPCs outside a transaction or repeated
 // SqlStep messages on the open Transaction stream inside BEGIN. A statement
 // whose shape takes no pagination with any ORDER BY runs without it.
+//
+// The session writes the results to out, and the errors of the input rows
+// that ON ROW ERROR SKIP skipped to errOut. Such errors do not fail the
+// statement, so they leave an open transaction open.
 type session struct {
 	db           osmiav1connect.DatabaseServiceClient
 	opts         remoteOptions
@@ -82,6 +86,7 @@ type session struct {
 	hasPageToken bool
 	pager        pagerFunc
 	out          resultWriter
+	errOut       io.Writer
 	tx           transaction
 }
 
@@ -705,11 +710,14 @@ func (s *session) execute(ctx context.Context, sql string, pageSize uint32, page
 }
 
 // writeStep writes the result of one statement: its rows, or its count when
-// it returns no rows.
+// it returns no rows, and then the errors of the input rows that it skipped.
 func (s *session) writeStep(r *osmiav1.StepResult, writeEmpty bool) (pageResult, error) {
 	cols := r.GetRows().GetColumns()
 	if len(cols) == 0 {
-		return pageResult{wroteCount: true}, s.out.count(r.GetCount())
+		if err := s.out.count(r.GetCount()); err != nil {
+			return pageResult{}, err
+		}
+		return pageResult{wroteCount: true}, writeRowErrors(s.errOut, s.opts.format, r.GetRowErrors())
 	}
 	if err := s.out.columns(cols); err != nil {
 		return pageResult{}, err
@@ -726,7 +734,7 @@ func (s *session) writeStep(r *osmiav1.StepResult, writeEmpty bool) (pageResult,
 			return pageResult{}, err
 		}
 	}
-	return res, nil
+	return res, writeRowErrors(s.errOut, s.opts.format, r.GetRowErrors())
 }
 
 // stepPosition returns the words that name the statement of sqls at the

@@ -43,6 +43,11 @@ type CatalogSyncer struct {
 	mu          sync.Mutex
 	baseVersion logentry.LSN
 	deltas      []catalogDelta
+	// schedules is the last catalog version that changed the definition of
+	// a Schedule, or a version at or after it: the Global Shard fires the
+	// Schedules of its own catalog, so the pass of the transitions catches
+	// it up to this version, which no request of a client may ask for.
+	schedules logentry.LSN
 }
 
 func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
@@ -59,9 +64,12 @@ func newCatalogSyncer(n *Node, baseVersion logentry.LSN) *CatalogSyncer {
 // definition of a Stream or of a Consumer, which the state of Meta before
 // the entry holds, gets the mutations that delete it from a Data Shard.
 func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.Mutation) error {
-	dropped, err := s.recordDelta(version, mutations)
+	dropped, schedules, err := s.recordDelta(version, mutations)
 	if err != nil {
 		return err
+	}
+	if schedules {
+		s.node.transitions.wake()
 	}
 	for _, id := range dropped {
 		err = errors.Join(err, s.node.consumers.drop(id))
@@ -70,13 +78,14 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 }
 
 // recordDelta records the catalog delta of mutations at version and returns
-// the IDs of any Consumers whose definitions were deleted by the entry.
-func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) ([]uint64, error) {
+// the IDs of any Consumers whose definitions were deleted by the entry, and
+// whether the entry puts or deletes the definition of a Schedule. Such an
+// entry raises the version that the Global Shard needs for the firing.
+func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.Mutation) (droppedConsumers []uint64, schedules bool, err error) {
 	if !slices.ContainsFunc(mutations, logentry.ChangesCatalog) {
-		return nil, nil
+		return nil, false, nil
 	}
 	var kept []logentry.Mutation
-	var droppedConsumers []uint64
 	for _, m := range mutations {
 		switch m := m.(type) {
 		case logentry.TablePut:
@@ -85,17 +94,23 @@ func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.M
 					Key:   bytes.Clone(m.Key),
 					Value: bytes.Clone(m.Value),
 				})
+				put, err := putsSchedule(m)
+				if err != nil {
+					return nil, false, err
+				}
+				schedules = schedules || put
 			}
 		case logentry.TableDelete:
 			if logentry.ChangesCatalog(m) {
 				kept = append(kept, logentry.TableDelete{Key: bytes.Clone(m.Key)})
 				drop, consumerID, err := s.droppedObject(m.Key)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				if consumerID != 0 {
 					droppedConsumers = append(droppedConsumers, consumerID)
 				}
+				schedules = schedules || slices.ContainsFunc(drop, deletesScheduleState)
 				kept = append(kept, drop...)
 			}
 		case logentry.TableDeleteRange:
@@ -110,7 +125,42 @@ func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.M
 	if len(s.deltas) == 0 || s.deltas[len(s.deltas)-1].version < version {
 		s.deltas = append(s.deltas, catalogDelta{version: version, mutations: kept})
 	}
-	return droppedConsumers, nil
+	if schedules {
+		s.schedules = max(s.schedules, version)
+	}
+	return droppedConsumers, schedules, nil
+}
+
+// putsSchedule reports whether m puts the definition of a Schedule.
+func putsSchedule(m logentry.TablePut) (bool, error) {
+	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
+		return false, nil
+	}
+	id, err := catalog.DecodeDescriptorKey(m.Key)
+	if err != nil {
+		return false, err
+	}
+	d, err := catalog.DecodeDescriptor(id, m.Value)
+	if err != nil {
+		return false, err
+	}
+	_, ok := d.(*catalog.Schedule)
+	return ok, nil
+}
+
+// deletesScheduleState reports whether m deletes the state of the firing of
+// a Schedule, as the drop of a Schedule does.
+func deletesScheduleState(m logentry.Mutation) bool {
+	d, ok := m.(logentry.TableDelete)
+	return ok && bytes.HasPrefix(d.Key, keys.ScheduleState.Tag())
+}
+
+// scheduleVersion returns the catalog version that the Global Shard needs
+// to fire the Schedules of the catalog of Meta.
+func (s *CatalogSyncer) scheduleVersion() logentry.LSN {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.schedules
 }
 
 // droppedObject returns the mutations that delete a Stream, a Consumer, a
@@ -206,6 +256,7 @@ func (s *CatalogSyncer) reset(version logentry.LSN) {
 	}
 	s.deltas = slices.Clone(s.deltas[n:])
 	s.baseVersion = version
+	s.schedules = max(s.schedules, version)
 }
 
 // LagVersions returns the number of committed Meta catalog versions after
@@ -394,10 +445,17 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	if err != nil {
 		return err
 	}
+	var liquidations []commitrequest.StreamOp
+	if sh == s.node.global {
+		if liquidations, err = scheduleLiquidations(sh, mutations); err != nil {
+			return err
+		}
+	}
 	req := commitrequest.Request{
 		Snapshot:       sh.log.CommittedLSN(),
 		Writes:         writes,
 		Mutations:      slices.Concat(mutations, rewritten),
+		StreamOps:      liquidations,
 		Catalog:        curCatalog,
 		ChangesCatalog: true,
 		CatalogVersion: version,
@@ -438,6 +496,67 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		s.node.transitions.wake()
 		return nil
 	}
+}
+
+// scheduleLiquidations returns the ScheduleLiquidate operations of the
+// change of the catalog mutations on the Global Shard sh, whose state has
+// the catalog before the change. A Schedule that the state has not paused
+// gets one, with its rule in the state, up to its new anchor when the change
+// gives it a new rule. One that the change pauses gets one with the rule of
+// the change, up to its paused time. So the scheduled times of each rule
+// that passed while it was in force, and that no tick took, are counted in
+// the entry that ends the rule, also when the Global Shard catches up by
+// the difference of two catalogs.
+func scheduleLiquidations(sh *shardUnit, mutations []logentry.Mutation) ([]commitrequest.StreamOp, error) {
+	var v *statemachine.View
+	defer func() {
+		if v != nil {
+			_ = v.Close()
+		}
+	}()
+	var ops []commitrequest.StreamOp
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		d, err := catalog.DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, err
+		}
+		next, ok := d.(*catalog.Schedule)
+		if !ok {
+			continue
+		}
+		if v == nil {
+			if v, err = sh.machine.Views().View(); err != nil {
+				return nil, err
+			}
+		}
+		d, found, err := catalog.Get(v.Get).Descriptor(id)
+		if err != nil {
+			return nil, err
+		}
+		old, ok := d.(*catalog.Schedule)
+		if !found || !ok || old.Paused {
+			continue
+		}
+		if next.AnchorMicros != old.AnchorMicros {
+			ops = append(ops, commitrequest.ScheduleLiquidate{
+				Schedule: uint64(id), OldCron: old.Cron, OldTimeZone: old.TimeZone, OldAnchorMicros: old.AnchorMicros, UpToMicros: next.AnchorMicros,
+			})
+		}
+		if next.Paused {
+			ops = append(ops, commitrequest.ScheduleLiquidate{
+				Schedule: uint64(id), OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: next.AnchorMicros, UpToMicros: next.PausedAtMicros,
+			})
+		}
+	}
+	return ops, nil
 }
 
 // defectAlterRewritesRows is the defect of the test-only build that makes
@@ -511,25 +630,32 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 // before sh applies the entry, and a RESUME sent again syncs nothing. A
 // change of another field of a definition that is not paused wakes the
 // workers too, which costs one delivery request that can find nothing.
+// For the same reason, an entry that puts the definition of a Schedule
+// wakes the pass of the transitions, which fires the Schedules: a RESUME
+// SCHEDULE gives a new next scheduled time, and an ALTER SCHEDULE can give
+// a new rule, or room for a firing that waits.
 func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error {
 	e, err := logentry.DecodeEntry(lsn, data)
 	if err != nil {
 		return err
 	}
-	ids, err := unpausedDeliveries(e.Mutations)
+	ids, schedules, err := unpausedDeliveries(e.Mutations)
 	if err != nil {
 		return err
 	}
 	if len(ids) > 0 {
 		n.consumers.ready(sh, ids)
 	}
+	if schedules {
+		n.transitions.wake()
+	}
 	return nil
 }
 
 // unpausedDeliveries returns the IDs of the Consumers, the Queues, and the
-// Schedules whose definitions mutations put not paused.
-func unpausedDeliveries(mutations []logentry.Mutation) ([]uint64, error) {
-	var ids []uint64
+// Schedules whose definitions mutations put not paused, and whether they
+// put the definition of a Schedule.
+func unpausedDeliveries(mutations []logentry.Mutation) (ids []uint64, schedules bool, err error) {
 	for _, m := range mutations {
 		put, ok := m.(logentry.TablePut)
 		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
@@ -537,17 +663,20 @@ func unpausedDeliveries(mutations []logentry.Mutation) ([]uint64, error) {
 		}
 		id, err := catalog.DecodeDescriptorKey(put.Key)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		d, err := catalog.DecodeDescriptor(id, put.Value)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if paused, ok := deliveryPaused(d); ok && !paused {
 			ids = append(ids, uint64(id))
 		}
+		if _, ok := d.(*catalog.Schedule); ok {
+			schedules = true
+		}
 	}
-	return ids, nil
+	return ids, schedules, nil
 }
 
 // deliveryPaused reports whether d, the definition of a Consumer, a Queue,

@@ -217,10 +217,15 @@ func TestScheduleTicksAreConsumedAndSettled(t *testing.T) {
 		future := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 		cl.emitIn(t, "", sqlStep("TRIGGER SCHEDULE billing"), sqlStep("TRIGGER SCHEDULE billing AT TIMESTAMP '9999-01-01 00:00:00Z'"), sqlStep("TRIGGER SCHEDULE billing"))
 
+		// Each worker takes one credit first, so that each gets one tick of
+		// max_inflight whatever the order in which the credits come.
 		w1, w2 := g.consume(t, "billing"), g.consume(t, "billing")
-		w1.credit(t, 5)
-		w2.credit(t, 5)
-		first := append(w1.take(t, 1), w2.take(t, 1)...)
+		w1.credit(t, 1)
+		first := w1.take(t, 1)
+		w2.credit(t, 1)
+		first = append(first, w2.take(t, 1)...)
+		w1.credit(t, 4)
+		w2.credit(t, 4)
 		w1.quiet(t)
 		w2.quiet(t)
 		var tick2 *osmiav1.DeliveredMessage

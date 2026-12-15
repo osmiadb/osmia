@@ -452,6 +452,46 @@ names {
   description: "A decision of the deliveries of a paused Consumer or Queue delivers its events as if it were not paused"
 }
 names {
+  name: "schedule_fires_before_scheduled_at"
+  port: PORT_DEFECT
+  description: "The automatic firing of a Schedule with no scheduled time that passed adds a tick for the next scheduled time, before it comes"
+}
+names {
+  name: "schedule_replays_last_scheduled_at"
+  port: PORT_DEFECT
+  description: "The automatic firing of a Schedule that adds a tick does not move the last scheduled time that it counted, so the next firing adds a tick for the same scheduled time again"
+}
+names {
+  name: "schedule_fires_overdue_backlog"
+  port: PORT_DEFECT
+  description: "The automatic firing of a Schedule adds a tick for each scheduled time that passed, in place of one tick for the latest and the others counted as `'MISSED'`"
+}
+names {
+  name: "schedule_skips_when_buffer_full"
+  port: PORT_DEFECT
+  description: "The automatic firing of a Schedule whose ticks that are not settled leave no room counts the scheduled times as `'MISSED'`, in place of waiting with `blocked_reason = 'BUFFER_FULL'`"
+}
+names {
+  name: "schedule_fires_past_ticks_on_resume"
+  port: PORT_DEFECT
+  description: "`RESUME SCHEDULE` keeps the anchor from before the pause, so the automatic firing counts the scheduled times that passed while the Schedule was paused"
+}
+names {
+  name: "schedule_fires_while_paused"
+  port: PORT_DEFECT
+  description: "The automatic firing of a paused Schedule adds ticks as if it were not paused"
+}
+names {
+  name: "schedule_fires_while_still_running"
+  port: PORT_DEFECT
+  description: "The automatic firing of a Schedule adds a tick while the tick of its last firing is not settled, in place of counting the scheduled time as `'STILL_RUNNING'`"
+}
+names {
+  name: "schedule_redrive_or_manual_blocks_still_running"
+  port: PORT_DEFECT
+  description: "A tick of `TRIGGER SCHEDULE` or of `REDRIVE` becomes the last tick of the automatic firing, so the next scheduled time is counted as `'STILL_RUNNING'` while that tick is not settled"
+}
+names {
   name: "cpart_seal_drops_a_row"
   port: PORT_DEFECT
   description: "A seal of the Columnar Store leaves the first row of each tenant out of its `.cpart` file, and still raises the sealed watermark over it"

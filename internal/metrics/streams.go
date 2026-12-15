@@ -3,18 +3,20 @@ package metrics
 import "fmt"
 
 // The values of the label object_type of the metrics of the Streams, the
-// Queues, and the Consumers.
+// Queues, the Consumers, and the Schedules.
 const (
 	ObjectStream   = "STREAM"
 	ObjectQueue    = "QUEUE"
 	ObjectConsumer = "CONSUMER"
+	ObjectSchedule = "SCHEDULE"
 )
 
 // Buffer is the numbers of the metrics osmia_buffer_* and
-// osmia_emitted_events_total of one Stream or Queue, summed over the shards
-// that the node leads.
+// osmia_emitted_events_total of one Stream, Queue, or Schedule, summed over
+// the shards that the node leads. The events of a Schedule are its ticks
+// that are not settled.
 type Buffer struct {
-	// ObjectType is ObjectStream or ObjectQueue.
+	// ObjectType is ObjectStream, ObjectQueue, or ObjectSchedule.
 	ObjectType, SchemaName, ObjectName string
 	// Events is the number of the events that the Stream or the Queue
 	// keeps, and SizeBytes their size.

@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ControlResult is the result of a statement of operational control: the
@@ -35,11 +36,17 @@ type ControlResult struct {
 // the Global Shard for an object without TENANT KEY, and also every other
 // Data Shard for an object with it. The shards decide the deliveries with
 // the definition of their catalog version, so no shard delivers an event of
-// a paused object after Control returns. A statement that finds the object
+// a paused object after Control returns. PAUSE and RESUME of a Schedule do
+// the same for its automatic firing, on the Global Shard: PAUSE SCHEDULE
+// writes the commit time as its paused time, and the sync of the catalog
+// counts the times that passed before it and that no tick took, in the
+// same entry; RESUME SCHEDULE writes the commit time as its anchor, so the
+// firing counts no time of the pause. A statement that finds the object
 // in the state that it asks for writes nothing, still waits for the shards,
 // and reports Changed false: a retry of an interrupted call returns only
-// when the state holds on every shard. Each other statement of the class
-// fails with UNIMPLEMENTED.
+// when the state holds on every shard, and a RESUME of a Schedule that runs
+// keeps its anchor. Each other statement of the class fails with
+// UNIMPLEMENTED.
 func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (ControlResult, error) {
 	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params)
 	if err != nil {
@@ -55,7 +62,7 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 	case *syntax.ResumeTarget:
 		t = pauseTarget{object: s.Object, name: s.Name}
 	}
-	if t.object != syntax.ControlConsumer && t.object != syntax.ControlQueue {
+	if t.object != syntax.ControlConsumer && t.object != syntax.ControlQueue && t.object != syntax.ControlSchedule {
 		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as KILL QUERY
 		return ControlResult{}, dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
 	}
@@ -66,8 +73,8 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 	return meta.setPaused(ctx, t)
 }
 
-// pauseTarget is PAUSE or RESUME of a Consumer or a Queue: the kind of the
-// object, its name, and whether the statement pauses it.
+// pauseTarget is PAUSE or RESUME of a Consumer, a Queue, or a Schedule: the
+// kind of the object, its name, and whether the statement pauses it.
 type pauseTarget struct {
 	object syntax.ControlObject
 	name   *syntax.ObjectName
@@ -76,11 +83,20 @@ type pauseTarget struct {
 
 // objectType returns the kind of the object of t, as an error names it.
 func (t pauseTarget) objectType() string {
-	if t.object == syntax.ControlQueue {
+	switch t.object {
+	case syntax.ControlConsumer:
+	case syntax.ControlQueue:
 		return catalog.ObjectQueue
+	case syntax.ControlSchedule:
+		return catalog.ObjectSchedule
 	}
 	return catalog.ObjectConsumer
 }
+
+// defectResumeKeepsAnchor is the defect of the test-only build that makes
+// RESUME SCHEDULE keep the anchor from before the pause, so the firing
+// counts the scheduled times that passed while the Schedule was paused.
+const defectResumeKeepsAnchor = "schedule_fires_past_ticks_on_resume"
 
 // setPaused runs t as a transaction of the catalog on p, the processor of
 // the Meta Shard, which it runs again after a conflict, and then catches the
@@ -127,6 +143,9 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 		paused   bool
 		tenanted bool
 		next     func(at int64) catalog.Descriptor
+		// stamped is true when the definition takes the commit time: the
+		// paused time of a pause, and the anchor of a RESUME SCHEDULE.
+		stamped = t.pause
 	)
 	switch d := d.(type) {
 	case *catalog.Consumer:
@@ -152,6 +171,22 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 			q.Paused, q.PausedAtMicros = t.pause, at
 			return q
 		}
+	case *catalog.Schedule:
+		paused, stamped = d.Paused, true
+		keepAnchor := testport.Enabled && testport.Defect(defectResumeKeepsAnchor)
+		next = func(at int64) catalog.Descriptor {
+			s := d.Clone()
+			switch {
+			case t.pause:
+				s.Paused, s.PausedAtMicros = true, at
+			default:
+				s.Paused, s.PausedAtMicros = false, 0
+				if !keepAnchor {
+					s.AnchorMicros = at
+				}
+			}
+			return s
+		}
 	}
 	shards := []string{shardmap.GlobalID}
 	if tenanted {
@@ -162,7 +197,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	if paused == t.pause {
 		return ControlResult{}, shards, snapCatalog, tx.Close()
 	}
-	if err := putPaused(tx, next, full, t.pause); err != nil {
+	if err := putPaused(tx, next, full, stamped); err != nil {
 		return ControlResult{}, nil, 0, abort(tx, err)
 	}
 	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
@@ -175,12 +210,13 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 // putPaused writes the definition that next gives in tx, after it checks the
 // limits of one definition and of the catalog on it, as a DDL statement
 // checks a definition that it changes. next gives the definition with the
-// paused time at, in microseconds since the Unix epoch. A pause writes the
-// definition with the commit time: until the commit, the transaction holds
+// time at, in microseconds since the Unix epoch: the paused time of a
+// pause, or the anchor of a RESUME SCHEDULE. When stamped is true, the
+// definition gets the commit time: until the commit, the transaction holds
 // the definition with its own time, which encodes to the same length.
-func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, pause bool) error {
+func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, stamped bool) error {
 	var at int64
-	if pause {
+	if stamped {
 		at = tx.Time().UnixMicro()
 	}
 	def := next(at)
@@ -203,7 +239,7 @@ func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, 
 	if err := catalog.CheckGrowth(before, before+int64(len(value)-len(old))); err != nil {
 		return err
 	}
-	if !pause {
+	if !stamped {
 		tx.Put(key, value)
 		return nil
 	}
@@ -213,8 +249,9 @@ func putPaused(tx *txn.Tx, next func(at int64) catalog.Descriptor, full string, 
 	return nil
 }
 
-// controlTarget returns the definition of the object of t, a Consumer or a
-// Queue, and its name with its namespace, which it reads through get. It
+// controlTarget returns the definition of the object of t, a Consumer, a
+// Queue, or a Schedule, and its name with its namespace, which it reads
+// through get. It
 // returns OBJECT_NOT_FOUND when the namespace or the object does not exist,
 // also when the name names an object of another kind.
 func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, string, error) {
@@ -232,8 +269,12 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, string, 
 	}
 	full := nsName + "." + t.name.Name.Name
 	kind := catalog.KindConsumer
-	if t.object == syntax.ControlQueue {
+	switch t.object {
+	case syntax.ControlConsumer:
+	case syntax.ControlQueue:
 		kind = catalog.KindQueue
+	case syntax.ControlSchedule:
+		kind = catalog.KindSchedule
 	}
 	target, found, err := get.Name(ns, t.name.Name.Name)
 	if err != nil {
@@ -247,7 +288,7 @@ func controlTarget(get catalog.Get, t pauseTarget) (catalog.Descriptor, string, 
 		return nil, "", err
 	}
 	switch d.(type) {
-	case *catalog.Consumer, *catalog.Queue:
+	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
 		if found && d.Object().Kind == kind {
 			return d, full, nil
 		}

@@ -765,6 +765,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		n.o.Metrics.ObserveCatalog(metaProc.CatalogVersions, metaProc.CatalogBytes)
 		n.o.Metrics.ObserveBuffers(n.bufferMetrics)
 		n.o.Metrics.ObserveDeliveries(n.deliveryMetrics)
+		n.o.Metrics.ObserveSchedules(n.scheduleMetrics)
 	}
 	n.leader = metaProc
 	r := metaProc.Removal(func() { n.removal.Wake() })
@@ -969,11 +970,12 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
 	var droppedConsumers []uint64
+	var schedules bool
 	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 			var rerr error
-			droppedConsumers, rerr = n.syncer.recordDelta(lsn, e.Mutations)
+			droppedConsumers, schedules, rerr = n.syncer.recordDelta(lsn, e.Mutations)
 			if rerr != nil {
 				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 			}
@@ -1000,6 +1002,11 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		if err := n.consumers.drop(id); err != nil {
 			n.stopOnFailure(err)
 		}
+	}
+	if schedules {
+		// The pass of the transitions catches the Global Shard up with the
+		// change of a Schedule, which Meta applied now.
+		n.transitions.wake()
 	}
 	if catalogChanged && sh != n.meta {
 		if err := n.wakeUnpaused(sh, lsn, data); err != nil {

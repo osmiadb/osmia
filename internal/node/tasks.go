@@ -22,7 +22,8 @@ import (
 //   - The removal of the expired records of the idempotency keys
 //     (Maintenance) reads and removes one chunk of the records each, as the
 //     Removal of the Query Processor says.
-//   - The transitions of the Streams and of their Consumers (Autonomous),
+//   - The transitions of the Streams and of their Consumers, and the
+//     automatic firing of the Schedules (Autonomous),
 //     and the retirement of the positions of the Streams (Maintenance), run
 //     one request each, as streams.go says.
 //   - Each Consumer with workers has a dispatcher (Autonomous), which runs
@@ -90,6 +91,7 @@ const (
 	backfillWork
 	consumerExpireWork
 	retireWork
+	scheduleFireWork
 )
 
 // register registers the task of the pass on n with the class and the step,

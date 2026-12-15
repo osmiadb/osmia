@@ -313,7 +313,7 @@ func (handlers) Schedules(systemviews.View) systemviews.Reader[*Context, systemv
 }
 
 func (handlers) ScheduleStats(systemviews.View) systemviews.Reader[*Context, systemviews.ScheduleStatsRow[types.Value]] {
-	return nil
+	return readScheduleStats
 }
 
 func (handlers) Jobs(systemviews.View) systemviews.Reader[*Context, systemviews.JobsRow[types.Value]] {

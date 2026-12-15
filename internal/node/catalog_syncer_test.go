@@ -370,7 +370,7 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	}
 	schedule := pausedScheduleDef()
 	schedule.ID = 7
-	got, err := unpausedDeliveries([]logentry.Mutation{
+	got, schedules, err := unpausedDeliveries([]logentry.Mutation{
 		put(stream), put(consumer(2, false)), put(consumer(3, true)), put(queue(4, false)), put(queue(5, true)), put(&schedule),
 		logentry.TablePut{Key: catalog.IDCounterKey(), Value: []byte{1}},
 		logentry.TableDelete{Key: catalog.DescriptorKey(6)},
@@ -378,7 +378,10 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []uint64{2, 4, 7}; !slices.Equal(got, want) {
-		t.Fatalf("unpausedDeliveries = %v, want %v", got, want)
+	if want := []uint64{2, 4, 7}; !slices.Equal(got, want) || !schedules {
+		t.Fatalf("unpausedDeliveries = %v, a schedule %v, want %v and a schedule", got, schedules, want)
+	}
+	if _, schedules, err := unpausedDeliveries([]logentry.Mutation{put(stream), put(queue(4, false))}); err != nil || schedules {
+		t.Fatalf("unpausedDeliveries with no schedule says a schedule: %v, %v", schedules, err)
 	}
 }

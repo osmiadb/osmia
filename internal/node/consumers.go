@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cron"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -68,6 +69,9 @@ type consumerSet struct {
 	streams     map[logentry.StreamID]*setStream
 	consumers   map[uint64]adjudicator.Consumer
 	tenantTypes map[catalog.ObjectID]string
+	// schedules are the IDs of the Schedules of the set, in increasing
+	// order. Only the set of the Global Shard has them.
+	schedules []uint64
 }
 
 // setStream is a Stream of a consumerSet: its Consumers in increasing order
@@ -143,9 +147,15 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	}
 	for _, d := range schedules {
 		id := uint64(d.def.ID)
-		set.consumers[id] = adjudicatorSchedule(d.def, d.schema+"."+d.name)
+		c, err := adjudicatorSchedule(d.def, d.schema+"."+d.name)
+		if err != nil {
+			return nil, err
+		}
+		set.consumers[id] = c
 		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}}
+		set.schedules = append(set.schedules, id)
 	}
+	slices.Sort(set.schedules)
 	return set, nil
 }
 
@@ -186,11 +196,15 @@ func listSchedules(v *statemachine.View) ([]scheduleDef, error) {
 }
 
 // adjudicatorSchedule returns the Schedule d, whose name with its namespace
-// is name, as the Adjudicator decides the deliveries of its ticks: a global
-// Queue of ticks with the ID of the Schedule, whose Stream has no column.
-// PAUSE SCHEDULE stops only the automatic firing, so the deliveries of the
-// ticks are never paused.
-func adjudicatorSchedule(d *catalog.Schedule, name string) adjudicator.Consumer {
+// is name, as the Adjudicator decides the deliveries of its ticks and its
+// automatic firing: a global Queue of ticks with the ID of the Schedule,
+// whose Stream has no column. PAUSE SCHEDULE stops only the automatic
+// firing, so the deliveries of the ticks are never paused.
+func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer, error) {
+	rule, err := cron.Parse(d.Cron, d.TimeZone)
+	if err != nil {
+		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
+	}
 	return adjudicator.Consumer{
 		ID: uint64(d.ID), Stream: logentry.StreamID(d.ID), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits:      commitrequest.StreamLimits{HasMaxSize: true, MaxSize: d.MaxSizeBytes, IsQueue: true, IsSchedule: true},
@@ -198,7 +212,8 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) adjudicator.Consumer 
 		RetryDelayMinMicros: d.RetryDelayMinMicros, RetryDelayMaxMicros: d.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: d.HasDeadLetterMaxAge, DeadLetterMaxAge: d.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: d.HasDeadLetterMaxSize, DeadLetterMaxSize: d.DeadLetterMaxSize,
-	}
+		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: d.AnchorMicros},
+	}, nil
 }
 
 // adjudicatorQueue returns the Queue q, whose name with its namespace is

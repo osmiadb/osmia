@@ -132,7 +132,8 @@ const (
 //
 // A Queue is a Consumer too: its one competing delivery state, with the
 // object ID of the Queue as the ID of the Consumer and of its Stream. So is
-// a Schedule, a Queue of ticks whose Limits say IsSchedule.
+// a Schedule, a Queue of ticks whose Limits say IsSchedule, with the
+// automatic firing of Firing.
 type Consumer struct {
 	ID     uint64
 	Stream logentry.StreamID
@@ -168,6 +169,9 @@ type Consumer struct {
 	// deliveries whose ack_wait passed. Every other operation of the
 	// Consumer takes effect as when it is not paused.
 	Paused bool
+	// Firing is the automatic firing of a Schedule. PAUSE SCHEDULE pauses
+	// the firing alone, so the Consumer of a Schedule is never Paused.
+	Firing ScheduleFiring
 }
 
 // ConsumerSet is the Consumers of the Streams of the shard, as one catalog
@@ -1848,6 +1852,9 @@ func (r *streamRun) queueLeave(c *runConsumer, t *runCTenant, ev keyspace.Consum
 		s.deleted = append(s.deleted, ev.Pos)
 	}
 	r.gone(s, st, ev.Pos)
+	if c.def.Limits.IsSchedule {
+		return r.tickLeft(c.id, ev.Seq)
+	}
 	return true
 }
 
@@ -3057,6 +3064,9 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 			}
 			if c.queue {
 				if !r.queueEnter(c, t, d.Event) {
+					return nil
+				}
+				if c.def.Limits.IsSchedule && !r.blockingTick(c.id, it.id, d.Event.Seq) {
 					return nil
 				}
 			} else {

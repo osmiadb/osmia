@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -105,6 +106,9 @@ type streamCache struct {
 	// cons holds the Consumers of the shard. Only the holder of the token
 	// of serial uses it.
 	cons consumers
+	// newID gives the event IDs of the ticks of the automatic firing of the
+	// Schedules: UUIDs of version 7 of the leader clock.
+	newID func() uuid.UUID
 }
 
 type streamItem struct {
@@ -322,13 +326,17 @@ func decodeStreamEnd(value []byte) (uint64, error) {
 	return binary.BigEndian.Uint64(value), nil
 }
 
+// streamKinds are the kinds of the keys of the state of the Streams that the
+// Adjudicator keeps.
+var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState, keys.ScheduleState}
+
 // touchesStreams reports whether m writes the state of the Streams that the
-// Adjudicator keeps: a key of the kinds stream_event, stream_meta,
-// stream_end, or consumer_state, or a stream of the Stream layer.
+// Adjudicator keeps: a key of the kinds of streamKinds, or a stream of the
+// Stream layer.
 func touchesStreams(m logentry.Mutation) bool {
 	streamKind := func(key []byte) bool {
 		k, ok := keys.KindOf(key)
-		return ok && (k == keys.StreamEvent || k == keys.StreamMeta || k == keys.StreamEnd || k == keys.ConsumerState)
+		return ok && slices.Contains(streamKinds, k)
 	}
 	switch m := m.(type) {
 	case logentry.TablePut:
@@ -336,7 +344,7 @@ func touchesStreams(m logentry.Mutation) bool {
 	case logentry.TableDelete:
 		return streamKind(m.Key)
 	case logentry.TableDeleteRange:
-		for _, k := range []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState} {
+		for _, k := range streamKinds {
 			if bytes.Compare(m.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), m.Upper) < 0 {
 				return true
 			}
@@ -380,12 +388,17 @@ func opStream(op commitrequest.StreamOp) logentry.StreamID {
 		return op.Stream
 	case commitrequest.ConsumerInsertDLQ:
 		return op.Stream
+	case commitrequest.ScheduleFire:
+		return logentry.StreamID(op.Schedule)
+	case commitrequest.ScheduleLiquidate:
+		return logentry.StreamID(op.Schedule)
 	}
 	return 0
 }
 
 // consumerOp returns the Consumer of an operation that runs alone in its
-// request: ConsumerDeliver, ConsumerExpire, and ConsumerBackfill.
+// request: ConsumerDeliver, ConsumerExpire, ConsumerBackfill, and the
+// Schedule of ScheduleFire.
 func consumerOp(op commitrequest.StreamOp) (uint64, bool) {
 	switch op := op.(type) {
 	case commitrequest.ConsumerDeliver:
@@ -394,6 +407,8 @@ func consumerOp(op commitrequest.StreamOp) (uint64, bool) {
 		return op.Consumer, true
 	case commitrequest.ConsumerBackfill:
 		return op.Consumer, true
+	case commitrequest.ScheduleFire:
+		return op.Schedule, true
 	}
 	return 0, false
 }
@@ -432,8 +447,12 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 	if len(req.StreamOps) == 0 {
 		return nil
 	}
+	liquidations := !slices.ContainsFunc(req.StreamOps, func(op commitrequest.StreamOp) bool {
+		_, ok := op.(commitrequest.ScheduleLiquidate)
+		return !ok
+	})
 	for i, m := range req.Mutations {
-		if touchesStreams(m) {
+		if touchesStreams(m) && (!liquidations || !req.ChangesCatalog) {
 			return fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
 		}
 	}
@@ -507,8 +526,13 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 			case op.Event.Size() > math.MaxUint32:
 				return fmt.Errorf("stream operation %d of %d puts an event of %d bytes in a DLQ, more than %d", i, len(req.StreamOps), op.Event.Size(), uint64(math.MaxUint32))
 			}
+		case commitrequest.ScheduleFire:
+		case commitrequest.ScheduleLiquidate:
+			if !req.ChangesCatalog {
+				return fmt.Errorf("stream operation %d of %d counts the skipped times of a schedule in a request that does not change the catalog", i, len(req.StreamOps))
+			}
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, ConsumerSeek, and ConsumerInsertDLQ", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, ConsumerSeek, ConsumerInsertDLQ, ScheduleFire, and ScheduleLiquidate", i, len(req.StreamOps), op)
 		}
 		if _, alone := consumerOp(op); alone && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
 			return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
@@ -645,6 +669,11 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 			tenant := tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			wantTenant(uint64(op.Stream), tenant)
 			wantDLQ(l, op.Consumer, tenant, nil)
+		case commitrequest.ScheduleFire:
+			l.wantPoint(keyspace.ScheduleStateKey(op.Schedule))
+			l.wantPoint(keyspace.StreamShardStatsKey(op.Schedule))
+		case commitrequest.ScheduleLiquidate:
+			l.wantPoint(keyspace.ScheduleStateKey(op.Schedule))
 		}
 	}
 	return l
@@ -824,6 +853,13 @@ type streamRun struct {
 	scanned    int
 	next       int64
 	hasNext    bool
+	// firings are the states of the firings of the Schedules that the run
+	// read, by object ID, and skipped the times that the run skipped of
+	// each. tickGone is true when a tick of a Schedule left the ticks that
+	// are not settled.
+	firings  map[uint64]*runFiring
+	skipped  map[uint64]ScheduleSkips
+	tickGone bool
 }
 
 // leave records that the operation of the run left a deadline at, in
@@ -2043,6 +2079,9 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		}
 	}
 	r.emits = append(r.emits, assigned)
+	if ev.Trigger == logentry.TickManual {
+		r.blockingTick(uint64(s.id), ev.EventID, seq)
+	}
 	return nil
 }
 
@@ -2353,6 +2392,10 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			err = r.seek(op)
 		case commitrequest.ConsumerInsertDLQ:
 			err = r.insertDLQ(op)
+		case commitrequest.ScheduleFire:
+			err = r.fire(op)
+		case commitrequest.ScheduleLiquidate:
+			err = r.liquidate(op)
 		}
 		if err != nil {
 			return nil, err
@@ -2465,9 +2508,10 @@ func (r *streamRun) mutations() []logentry.Mutation {
 }
 
 // transitionOnly reports whether req does nothing but the changes over time
-// of the Streams and the Consumers: StreamExpire, StreamPromote,
-// ConsumerDeliver, ConsumerExpire, and ConsumerBackfill. Its entry is empty
-// when no event changes, and then it makes no entry.
+// of the Streams, the Consumers, and the Schedules: StreamExpire,
+// StreamPromote, ConsumerDeliver, ConsumerExpire, ConsumerBackfill, and
+// ScheduleFire. Its entry is empty when nothing changes, and then it makes
+// no entry.
 func transitionOnly(req commitrequest.Request) bool {
 	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
 		req.Finalize != nil || req.ChangesCatalog {
@@ -2476,7 +2520,8 @@ func transitionOnly(req commitrequest.Request) bool {
 	for _, op := range req.StreamOps {
 		switch op.(type) {
 		case commitrequest.StreamExpire, commitrequest.StreamPromote,
-			commitrequest.ConsumerDeliver, commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
+			commitrequest.ConsumerDeliver, commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill,
+			commitrequest.ScheduleFire:
 		default:
 			return false
 		}
@@ -2515,6 +2560,9 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 		if s.emitted > 0 {
 			c.cons.metrics.StreamEmitted(uint64(s.id), s.emitted)
 		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(r.skipped)) {
+		c.cons.metrics.ScheduleSkipped(id, r.skipped[id])
 	}
 	if len(r.streams) == 0 && !slices.ContainsFunc(mutations, touchesStreams) {
 		c.applyConsumers(r)

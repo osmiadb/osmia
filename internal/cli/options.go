@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -26,7 +27,7 @@ func usagef(format string, args ...any) error {
 // builtOptions are the common options that the commands take. A command
 // refuses to start when one of the other common options is given, with a
 // flag or with its environment variable.
-var builtOptions = []clidefs.Option{clidefs.OptionAddr, clidefs.OptionTenant, clidefs.OptionTag, clidefs.OptionFormat}
+var builtOptions = []clidefs.Option{clidefs.OptionAddr, clidefs.OptionTenant, clidefs.OptionFenceToken, clidefs.OptionTag, clidefs.OptionFormat}
 
 // Output formats of the option --format.
 const (
@@ -40,8 +41,11 @@ type remoteOptions struct {
 	// tenant is the tenant of --tenant, with the full name of its type, or
 	// nil without --tenant.
 	tenant *osmiav1.TenantKey
-	tag    string
-	format string
+	// fenceToken is the fence token of --fence-token, in its canonical
+	// form, or "" without one.
+	fenceToken string
+	tag        string
+	format     string
 }
 
 // commandFlag is a flag that one command takes, besides the common options.
@@ -57,9 +61,10 @@ type commandFlag struct {
 // errHelp is returned by parseRemote when the arguments ask for help.
 var errHelp = errors.New("help")
 
-// parseRemote reads the arguments of a remote command: its own flags, the
-// common options of the command, from the flags and then from the
-// environment, and the arguments that are not flags. The command takes
+// parseRemote reads the arguments of a command: its own flags, the common
+// options of the command, from the flags and then from the environment, and
+// the arguments that are not flags. A command of the binary has no common
+// option, so it reads no environment variable for one. The command takes
 // exactly the arguments that are not flags that its definition names, in
 // their order. stdoutTerminal decides the default of --format.
 func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
@@ -148,9 +153,10 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		return remoteOptions{}, nil, usagef("osmia %s takes %d arguments that are not flags, but got %d", cmd.Name(), len(want), len(positional))
 	}
 	opts := remoteOptions{
-		addr:   valueOr(values, clidefs.OptionAddr),
-		tag:    values[clidefs.OptionTag.Name()],
-		format: values[clidefs.OptionFormat.Name()],
+		addr:       valueOr(values, clidefs.OptionAddr),
+		fenceToken: values[clidefs.OptionFenceToken.Name()],
+		tag:        values[clidefs.OptionTag.Name()],
+		format:     values[clidefs.OptionFormat.Name()],
 	}
 	if v, ok := values[clidefs.OptionTenant.Name()]; ok && v != "" {
 		tn, err := parseTenant(v)
@@ -206,11 +212,15 @@ func valueOr(values map[string]string, o clidefs.Option) string {
 	return v
 }
 
-// checkValue checks a value of the option o.
+// checkValue checks a value of the option o. The error of a fence token
+// does not hold the value, which is a secret.
 func checkValue(o clidefs.Option, v string) error {
 	switch {
 	case o == clidefs.OptionAddr:
 		return checkAddr(v)
+	case o == clidefs.OptionFenceToken:
+		_, err := fencetoken.Parse(v)
+		return err
 	case o == clidefs.OptionFormat:
 		if v != formatTable && v != formatJSON {
 			return fmt.Errorf("the format %q is not %q or %q", v, formatTable, formatJSON)

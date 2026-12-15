@@ -63,6 +63,13 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // TENANT query, operational control, DDL and authentication, BEGIN CATALOG,
 // and BEGIN FOR TENANT with another tenant, and sends nothing for them.
 //
+// With --fence-token, the session sends the fence token with each request of
+// one tenant: Query, ExecuteTx, StartJob, and ControlJob with --tenant, and
+// the BeginTx of a transaction with a tenant. It refuses, and sends nothing
+// for, a statement that goes in a request that takes no fence token: a
+// request with no tenant, Control, Extend, and ExecuteCatalogTx. So a fence
+// token never goes with a request to which it does not apply.
+//
 // A statement that fails in a transaction aborts it: the client closes the
 // Transaction stream at once, which releases the snapshot, or drops the
 // statements that it holds. The session then rejects each statement, and
@@ -267,6 +274,13 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.runInTx(ctx, sql)
 	}
+	var stmt syntax.Statement
+	if err == nil {
+		stmt = parsed.Statement
+	}
+	if ferr := s.checkFenced(stmt); ferr != nil {
+		return &statementError{err: ferr}
+	}
 	if extend {
 		return s.extend(ctx, x)
 	}
@@ -289,13 +303,13 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.commitCatalog(ctx, "", []string{sql})
 	case c.Sends(statements.RpcStartJob):
-		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag})
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag, FenceToken: s.opts.fenceToken})
 		if err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
 		return s.out.done("START JOB " + resp.GetJobId())
 	case c.Sends(statements.RpcControlJob):
-		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant}); err != nil {
+		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken}); err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
 		return s.out.done(parsed.Statement.Kind().Name())
@@ -315,6 +329,51 @@ func (s *session) run(ctx context.Context, sql string) error {
 	}
 	pageSize, pageToken, _ := s.pageFor(sql)
 	return s.execute(ctx, sql, pageSize, pageToken)
+}
+
+// checkFenced returns the error of the statement stmt, outside a
+// transaction, when --fence-token is given and the request of stmt takes no
+// fence token. stmt is nil for a statement that does not parse, which goes
+// in an ExecuteTx with the tenant of --tenant.
+func (s *session) checkFenced(stmt syntax.Statement) error {
+	if s.opts.fenceToken == "" {
+		return nil
+	}
+	if stmt != nil {
+		if why := unfenced(stmt); why != "" {
+			return fmt.Errorf("%s, and --fence-token goes only with the requests of one tenant; run it without --fence-token", why)
+		}
+	}
+	if s.opts.tenant == nil {
+		return errors.New("a statement outside a transaction without --tenant goes in a request with no tenant, and --fence-token goes only with the requests of one tenant; give --tenant, or run it in BEGIN FOR TENANT")
+	}
+	return nil
+}
+
+// unfenced returns why the request of stmt takes no fence token, whatever
+// the tenant of the session, or "" when it takes one with a tenant.
+func unfenced(stmt syntax.Statement) string {
+	if crossTenant(stmt) {
+		return "a CROSS TENANT query reads every tenant"
+	}
+	switch st := stmt.(type) {
+	case *syntax.ExtendOn:
+		return "EXTEND ON goes in Extend, which takes no fence token"
+	case *syntax.StartJob:
+		if st.CrossTenant {
+			return "START JOB CROSS TENANT runs on every tenant"
+		}
+		if st.Statement.Kind() == statements.AlterTable {
+			return "START JOB ALTER TABLE changes the definition of a table, which has no tenant"
+		}
+	}
+	switch c := stmt.Kind().Class(); {
+	case c.Sends(statements.RpcExecuteCatalogTx):
+		return "a DDL or authentication statement goes in ExecuteCatalogTx, which takes no fence token"
+	case c.Sends(statements.RpcControl):
+		return "an operational control statement goes in Control, which takes no fence token"
+	}
+	return ""
 }
 
 // extend sends EXTEND ON x with Extend, with the tenant of --tenant. It takes
@@ -453,6 +512,9 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("BEGIN CATALOG: a transaction of DDL and authentication statements has no tenant ID; run it without --tenant")}
 		}
+		if s.opts.fenceToken != "" {
+			return &statementError{err: errors.New("BEGIN CATALOG: the transaction commits in ExecuteCatalogTx, which takes no fence token, and --fence-token goes only with the requests of one tenant; run it without --fence-token")}
+		}
 		s.tx = transaction{state: txCatalogBuffered}
 		return s.out.done("BEGIN")
 	}
@@ -464,7 +526,10 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 		}
 		tn = named
 	}
-	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
+	if tn == nil && s.opts.fenceToken != "" {
+		return &statementError{err: errors.New("BEGIN: a transaction without FOR TENANT and without --tenant has no tenant, and --fence-token goes only with the requests of one tenant; use BEGIN FOR TENANT")}
+	}
+	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, Tag: s.opts.tag, ReadOnly: tc.ReadOnly, FenceToken: s.opts.fenceToken})
 	if err != nil {
 		return &statementError{err: rpcError("BEGIN", err)}
 	}
@@ -646,11 +711,12 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 
 func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
 	stream, err := s.db.Query(ctx, &osmiav1.QueryRequest{
-		Sql:       sql,
-		Tenant:    s.opts.tenant,
-		Tag:       s.opts.tag,
-		PageSize:  pageSize,
-		PageToken: pageToken,
+		Sql:        sql,
+		Tenant:     s.opts.tenant,
+		Tag:        s.opts.tag,
+		PageSize:   pageSize,
+		PageToken:  pageToken,
+		FenceToken: s.opts.fenceToken,
 	})
 	if err != nil {
 		return pageResult{}, &statementError{err: rpcError("", err)}
@@ -700,9 +766,10 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 
 func (s *session) execute(ctx context.Context, sql string, pageSize uint32, pageToken string) error {
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
-		Steps:  []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
-		Tenant: s.opts.tenant,
-		Tag:    s.opts.tag,
+		Steps:      []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
+		Tenant:     s.opts.tenant,
+		Tag:        s.opts.tag,
+		FenceToken: s.opts.fenceToken,
 	})
 	if err != nil {
 		return &statementError{err: rpcError("", err)}

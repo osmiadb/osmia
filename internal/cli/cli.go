@@ -6,6 +6,7 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,8 @@ func Run(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		return runDLQ(ctx, dlqRedrive, rest, sys)
 	case clidefs.CommandDlqDelete.Name():
 		return runDLQ(ctx, dlqDelete, rest, sys)
+	case clidefs.CommandAuthKeygen.Name():
+		return runAuthKeygen(rest, sys, rand.Reader)
 	}
 	return fail(sys, "osmia "+cmd.Name(), usagef("this command is not implemented"))
 }

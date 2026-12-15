@@ -192,6 +192,9 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 	if err != nil {
 		return dlqArgs{}, err
 	}
+	if opts.fenceToken != "" && opts.tenant == nil {
+		return dlqArgs{}, usagef("--fence-token goes only with the requests of one tenant, and osmia %s without --tenant reads the target and its tenants with requests of no tenant; give --tenant", action.cmd.Name())
+	}
 	r := dlqArgs{
 		dlqRun: dlqRun{
 			action:   action,
@@ -406,9 +409,21 @@ func (r *dlqRun) tenants(ctx context.Context, target dlqTarget) ([]*osmiav1.Tena
 // the events with no tenant for nil, for each _dead_letter_reason, and adds
 // them to the plan.
 func (r *dlqRun) summaryOf(ctx context.Context, tn *osmiav1.TenantKey, plan *dlqPlan) error {
-	return r.query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tn, Tag: r.opts.tag}, "read the summary of the DLQ", func(values []*osmiav1.Value) error {
+	req := &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tn, Tag: r.opts.tag, FenceToken: r.fenceTokenOf(tn)}
+	return r.query(ctx, req, "read the summary of the DLQ", func(values []*osmiav1.Value) error {
 		return plan.add(tn, values)
 	})
+}
+
+// fenceTokenOf returns the fence token of a request of the tenant tn: the
+// one of --fence-token, or "" for a request with no tenant. parseDLQ refuses
+// --fence-token without --tenant, so every request with a tenant is of the
+// tenant of --tenant.
+func (r *dlqRun) fenceTokenOf(tn *osmiav1.TenantKey) string {
+	if tn == nil {
+		return ""
+	}
+	return r.opts.fenceToken
 }
 
 // summarySQL returns the Query of the summary of one tenant.
@@ -522,8 +537,9 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 					Sql:    r.action.statement(r.target, r.cond(true), n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
-				Tenant: tn.tenant,
-				Tag:    r.opts.tag,
+				Tenant:     tn.tenant,
+				Tag:        r.opts.tag,
+				FenceToken: r.fenceTokenOf(tn.tenant),
 			})
 			if err != nil {
 				if ctx.Err() != nil {

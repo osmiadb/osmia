@@ -610,6 +610,9 @@ func (c *queryCursor) Close() error {
 // writes in a query.
 func (q *queryRead) Put([]byte, []byte) { q.wroteOnce() }
 
+// PutOnCommit does not write, as Put does not.
+func (q *queryRead) PutOnCommit([]byte, []byte, func(time.Time) ([]byte, error)) { q.wroteOnce() }
+
 // Delete does not write, as Put does not.
 func (q *queryRead) Delete([]byte) { q.wroteOnce() }
 

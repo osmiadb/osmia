@@ -52,7 +52,7 @@ func (a *AlterTable) object() (objectType, word string) {
 		return catalog.ObjectStream, "stream"
 	case catalog.KindQueue:
 		return catalog.ObjectQueue, "queue"
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
 	}
 	return catalog.ObjectTable, "table"
 }

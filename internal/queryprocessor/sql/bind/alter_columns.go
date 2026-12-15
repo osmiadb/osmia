@@ -357,7 +357,7 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 				return err
 			}
 			links = e.Links
-		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
 			t, err := b.peer(a, in.Table, in.TableName)
 			if err != nil {
 				return err

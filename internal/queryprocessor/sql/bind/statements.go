@@ -75,11 +75,13 @@ func (kindBinders) DropQueue(statements.Kind) bindFunc       { return typed((*bi
 func (kindBinders) CreateConsumer(statements.Kind) bindFunc {
 	return typed((*binder).bindCreateConsumer)
 }
-func (kindBinders) AlterConsumer(statements.Kind) bindFunc     { return typed((*binder).bindAlterConsumer) }
-func (kindBinders) DropConsumer(statements.Kind) bindFunc      { return typed((*binder).bindDropConsumer) }
-func (kindBinders) CreateSchedule(statements.Kind) bindFunc    { return unbuilt }
-func (kindBinders) AlterSchedule(statements.Kind) bindFunc     { return unbuilt }
-func (kindBinders) DropSchedule(statements.Kind) bindFunc      { return unbuilt }
+func (kindBinders) AlterConsumer(statements.Kind) bindFunc { return typed((*binder).bindAlterConsumer) }
+func (kindBinders) DropConsumer(statements.Kind) bindFunc  { return typed((*binder).bindDropConsumer) }
+func (kindBinders) CreateSchedule(statements.Kind) bindFunc {
+	return typed((*binder).bindCreateSchedule)
+}
+func (kindBinders) AlterSchedule(statements.Kind) bindFunc     { return typed((*binder).bindAlterSchedule) }
+func (kindBinders) DropSchedule(statements.Kind) bindFunc      { return typed((*binder).bindDropSchedule) }
 func (kindBinders) CreateRole(statements.Kind) bindFunc        { return unbuilt }
 func (kindBinders) DropRole(statements.Kind) bindFunc          { return unbuilt }
 func (kindBinders) Grant(statements.Kind) bindFunc             { return unbuilt }

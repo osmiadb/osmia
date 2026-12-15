@@ -67,6 +67,9 @@ func (m *pageTestTxn) Lookup(key []byte) ([]byte, bool, error) {
 func (m *pageTestTxn) Put(key, value []byte) {
 	m.keys[string(key)] = bytes.Clone(value)
 }
+func (m *pageTestTxn) PutOnCommit(key, placeholder []byte, _ func(time.Time) ([]byte, error)) {
+	m.Put(key, placeholder)
+}
 func (m *pageTestTxn) Delete(key []byte) {
 	delete(m.keys, string(key))
 }

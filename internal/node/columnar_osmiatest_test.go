@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -27,6 +29,25 @@ func TestTheDefectOfASealThatDropsARowIsSeen(t *testing.T) {
 	c.run()
 	if ps := parts(shards[0]); len(ps) != 1 || ps[0].Meta.GetRowCount() != 99 {
 		t.Fatalf("with the defect the shard has the files %v, want one file of 99 rows", ps)
+	}
+}
+
+// TestTheDefectOfASealThatDropsARowDropsOneRowOfATableWithNoTenantColumn
+// turns on the defect cpart_seal_drops_a_row: the file of a seal of 100
+// rows of a table with no tenant column holds 99 rows.
+func TestTheDefectOfASealThatDropsARowDropsOneRowOfATableWithNoTenantColumn(t *testing.T) {
+	c := openColNode(t)
+	c.ddl("CREATE TABLE global_facts (id INT64, v INT64, PRIMARY KEY (id))")
+	var values []string
+	for id := range 100 {
+		values = append(values, fmt.Sprintf("(%d, %d)", id, id))
+	}
+	c.exec(tenant.Key{}, "INSERT INTO global_facts (id, v) VALUES "+strings.Join(values, ", "))
+	testport.SetDefect("cpart_seal_drops_a_row", true)
+	defer testport.SetDefect("cpart_seal_drops_a_row", false)
+	c.run()
+	if ps := parts(c.n.global); len(ps) != 1 || ps[0].Meta.GetRowCount() != 99 {
+		t.Fatalf("with the defect the Global Shard has the files %v, want one file of 99 rows", ps)
 	}
 }
 

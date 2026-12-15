@@ -19,8 +19,9 @@
 // result; and the target of a write with the rules of its table (GENERATED,
 // the primary key, TENANT KEY, AUTO_INCREMENT, CHECK, UNIQUE, and LINK). A
 // name that the catalog does not have fails the binding, also in a part of
-// the statement that reads no row, such as an UPDATE that no row passes or a
-// condition after FALSE AND (MissingName).
+// the statement that reads no row, such as an UPDATE that no row passes, a
+// condition after FALSE AND, or a branch of ORDER BY SWITCH that the
+// parameter does not choose (MissingName).
 //
 // Tx runs bound statements on a state (Tables) by those IDs and positions
 // alone: it resolves no name. The state gives the rows of each table in the
@@ -29,7 +30,9 @@
 // statement bound against the catalog of the snapshot of a transaction
 // reads and writes the same columns, and returns the same names of its
 // columns, on a state after RENAME TABLE, RENAME COLUMN, or a renamed field;
-// and a statement that names a column that the state no longer has fails.
+// and a statement that names a column, a field of a Struct, or a link that
+// the state no longer has fails, also when the state has another one of the
+// same name.
 // Tx gives the rows of a query and of RETURNING, the errors that a statement
 // fails with or can fail with (Failures), the writes of the transaction
 // (Changes), and for a statement whose input rows have positions, the input

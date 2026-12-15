@@ -22,7 +22,11 @@ import (
 //     without AS, or a standalone unnest of an Array; WHERE; GROUP BY,
 //     HAVING, and the aggregate functions (group.go); the items '*',
 //     <name>.*, and expressions with or without AS; and DISTINCT;
-//   - ORDER BY of the names of the columns of the result, and LIMIT;
+//   - ORDER BY, and LIMIT. In a query of one SELECT part, an item of ORDER
+//     BY can be an expression of the level of the items of the SELECT that
+//     is no column of the result: each row carries its value after the
+//     columns of the result until the query sorts them. In a UNION, an item
+//     names a column of the result;
 //   - EXISTS, a subquery that gives one value, and IN with a subquery, in
 //     the expressions. A subquery can read the rows of the levels around
 //     it.
@@ -48,6 +52,9 @@ import (
 // a FROM item at one value of an INT64 column when a term <column> = <value>
 // of WHERE gives that value from the levels around it: the term passes no
 // other row.
+//
+// A query with ORDER BY gives its rows in that order. A query without LIMIT
+// gives the same rows in any order, and the checks compare them as a set.
 
 // errReadsOuter says that a subquery read a row of a level around it, in
 // an evaluation that gives it none, to find whether its rows depend on
@@ -130,6 +137,8 @@ type relation struct {
 	// ORDER BY, which returns that many of rows, or all of them when they
 	// are fewer. It is -1 for a query that returns rows.
 	limit int
+	// tied says that ORDER BY of the query gives two of its rows one place.
+	tied bool
 }
 
 // newRelation returns a relation of no row and no error with the columns
@@ -343,7 +352,8 @@ func (qr *queryRun) evaluator(f *frame) evaluator {
 // table returns the table id of the state, with its rows that the tenant of
 // qr sees in the layout of the definition of the binding. It fails with
 // errNoTable when the state has no table id, and with errNoColumn when the
-// state no longer has a column that the statement names.
+// state no longer has a column, a field of a Struct, or a link that the
+// statement names.
 func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 	if d, ok := qr.tables[id]; ok {
 		return d, nil
@@ -364,6 +374,16 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 			return nil, fmt.Errorf("%w %s: the state has no column %d of the table %d", errNoColumn, c.Name, c.ID, id)
 		}
 	}
+	for _, f := range qr.b.fields[id] {
+		if i, ok := at.ColumnIndex(f.col); ok && !hasFields(at.Columns[i].Type, f.ids) {
+			return nil, fmt.Errorf("%w: the state has no field %v of the column %d of the table %d", errNoColumn, f.ids, f.col, id)
+		}
+	}
+	for _, l := range qr.b.links[id] {
+		if _, ok := at.LinkByID(l); !ok {
+			return nil, fmt.Errorf("%w: the state has no link %d of the table %d", errNoColumn, l, id)
+		}
+	}
 	rows, err := qr.src.Rows(id, qr.tenant)
 	if err != nil {
 		return nil, err
@@ -374,6 +394,31 @@ func (qr *queryRun) table(id catalog.ObjectID) (*tableData, error) {
 	}
 	qr.tables[id] = d
 	return d, nil
+}
+
+// hasFields reports whether a value of the type t has the fields ids, each
+// in the value of the field before it, through the elements of Arrays and
+// the values of Maps.
+func hasFields(t types.Type, ids []types.FieldID) bool {
+	for _, id := range ids {
+		t = t.ValueType().NonNull()
+		for t.Kind() == types.Array || t.Kind() == types.Map {
+			if t.Kind() == types.Array {
+				t = t.Elem().ValueType().NonNull()
+			} else {
+				t = t.Value().ValueType().NonNull()
+			}
+		}
+		if t.Kind() != types.Struct {
+			return false
+		}
+		k := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.ID == id })
+		if k < 0 {
+			return false
+		}
+		t = t.Fields()[k].Type
+	}
+	return true
 }
 
 // readTables reads each table of the binding, so that a query fails when
@@ -572,8 +617,9 @@ func (qr *queryRun) unnestItem(fb *fromBind, out *relation) (*tableData, error) 
 }
 
 // project adds to out the row of the items of the SELECT part s, which ev
-// evaluates in its frame. A column of the result whose binding gives no
-// type takes the type of its first row.
+// evaluates in its frame, and after them the values of the expressions of
+// ORDER BY that are no column of the result. A column of the result whose
+// binding gives no type takes the type of its first row.
 func (qr *queryRun) project(s *syntax.Select, sb *selectBind, ev evaluator, out *relation) error {
 	row := make([]Value, 0, len(out.cols))
 	for i, it := range s.Items {
@@ -599,6 +645,15 @@ func (qr *queryRun) project(s *syntax.Select, sb *selectBind, ev evaluator, out 
 	}
 	if len(row) != len(out.cols) {
 		return notRunForm("a SELECT of %d values with %d columns", len(row), len(out.cols))
+	}
+	for _, x := range sb.sorts {
+		o, err := ev.eval(x, types.Type{})
+		if err != nil {
+			return err
+		}
+		out.fails |= o.fails
+		out.ok = out.ok && o.ok
+		row = append(row, o.v)
 	}
 	out.rows = append(out.rows, row)
 	return nil
@@ -706,40 +761,48 @@ func (qr *queryRun) givenBefore(e syntax.Expr) bool {
 }
 
 // cut returns the rows of the query q after its ORDER BY and LIMIT, from
-// the rows rel. Without ORDER BY, LIMIT marks the rows as any of them, and
-// ORDER BY without LIMIT changes no row.
+// the rows rel: sorted, without the values of ORDER BY after the columns of
+// the result. Without ORDER BY, LIMIT marks the rows as any of them. A
+// UNION whose ORDER BY names no column of the result fails only with LIMIT.
 func (qr *queryRun) cut(q *syntax.Query, rel relation) (relation, error) {
-	if q.Limit == nil {
-		return rel, nil
+	n := -1
+	if q.Limit != nil {
+		var err error
+		if n, err = qr.count(q.Limit, len(rel.rows)); err != nil {
+			return relation{}, err
+		}
+		if len(q.OrderBy) == 0 {
+			rel.limit = n
+			return rel, nil
+		}
 	}
-	n, err := qr.count(q.Limit, len(rel.rows))
-	if err != nil {
-		return relation{}, err
-	}
-	if len(q.OrderBy) == 0 {
-		rel.limit = n
-		return rel, nil
-	}
-	rows, order, err := qr.sorted(q, rel)
-	if err != nil {
-		return relation{}, err
-	}
-	to := min(n, len(rows))
-	if to > 0 && to < len(rows) && order(rows[to-1], rows[to]) == 0 {
-		return relation{}, notRunForm("ORDER BY with equal values at the cut of LIMIT")
-	}
-	rel.rows = rows[:to]
-	return rel, nil
-}
-
-// sorted returns the rows of rel, the rows of the query q, in the order of
-// ORDER BY of q, and the order of two rows by ORDER BY.
-func (qr *queryRun) sorted(q *syntax.Query, rel relation) ([][]Value, func(a, b []Value) int, error) {
 	qb := qr.b.queries[q]
-	if qb.orderErr != nil {
-		return nil, nil, qb.orderErr
+	switch {
+	case len(q.OrderBy) == 0, qb.orderErr != nil && n < 0:
+		return rel, nil
+	case qb.orderErr != nil:
+		return relation{}, qb.orderErr
 	}
-	return sortRelation(qb.order, rel.rows)
+	rows, order, err := sortRelation(qb.order, rel.rows)
+	if err != nil {
+		return relation{}, err
+	}
+	if n >= 0 {
+		to := min(n, len(rows))
+		if to > 0 && to < len(rows) && order(rows[to-1], rows[to]) == 0 {
+			return relation{}, notRunForm("ORDER BY with equal values at the cut of LIMIT")
+		}
+		rows = rows[:to]
+	}
+	for i := 1; i < len(rows); i++ {
+		rel.tied = rel.tied || order(rows[i-1], rows[i]) == 0
+	}
+	w := len(rel.cols)
+	for i, row := range rows {
+		rows[i] = row[:w:w]
+	}
+	rel.rows = rows
+	return rel, nil
 }
 
 // sortRelation returns the rows in the order of the keys, and the order of
@@ -902,19 +965,18 @@ func (ev *evaluator) arrayQuery(q *syntax.Query) (outcome, error) {
 	if r.limit >= 0 || len(q.OrderBy) == 0 {
 		return outcome{}, notRunForm("ARRAY(<query>) without ORDER BY, whose elements have no order")
 	}
+	if qb := ev.queries.b.queries[q]; qb.orderErr != nil {
+		return outcome{}, qb.orderErr
+	}
 	out := outcome{fails: r.fails}
 	if !r.ok {
 		return out, nil
 	}
-	rows, order, err := ev.queries.sorted(q, r)
-	if err != nil {
-		return outcome{}, err
+	if r.tied {
+		return outcome{}, notRunForm("ARRAY(<query>) whose ORDER BY gives two rows one place")
 	}
-	elems := make([]Value, len(rows))
-	for i, row := range rows {
-		if i > 0 && order(rows[i-1], row) == 0 {
-			return outcome{}, notRunForm("ARRAY(<query>) whose ORDER BY gives two rows one place")
-		}
+	elems := make([]Value, len(r.rows))
+	for i, row := range r.rows {
 		if len(row) == 1 {
 			elems[i] = row[0]
 			continue

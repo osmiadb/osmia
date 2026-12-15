@@ -9,6 +9,10 @@ const (
 	// ConsumeControl is the kind of a record of a PAUSE or a RESUME that the
 	// controller sent with Control.
 	ConsumeControl = "control"
+	// ConsumeWalk and ConsumeReconcile are the kinds of the records of a
+	// walk of the unsettled events and of a reconciliation of their counts.
+	ConsumeWalk      = "unsettled_walk"
+	ConsumeReconcile = "unsettled_reconcile"
 )
 
 // ConsumeRecord is one record of the Consumers: a delivery that a worker of

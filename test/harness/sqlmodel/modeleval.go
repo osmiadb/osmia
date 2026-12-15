@@ -96,7 +96,8 @@ type Change struct {
 }
 
 // Result is what a statement gives: the columns and the rows of a query or
-// of RETURNING, or none; Limit, the number of the rows that a query with
+// of RETURNING, or none, the rows of a query with ORDER BY in its order;
+// Limit, the number of the rows that a query with
 // LIMIT and without ORDER BY returns out of Rows, or -1; Fails, the reasons
 // of the errors that the statement can end with instead; and Outcomes, what
 // a statement whose input rows have positions gave for each of them, or

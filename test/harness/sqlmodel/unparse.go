@@ -1,6 +1,7 @@
 package sqlmodel
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -21,13 +22,19 @@ import (
 // RETURNING that is no '*' gets AS with the name of its column of the
 // result at the snapshot, and '*' and <name>.* become the columns of the
 // snapshot, each with AS; a FROM item whose name changed gets AS with the
-// name of the snapshot, so that the references keep their qualifiers; and
-// ORDER BY names the columns of the result. Unparse prints the tree, so a
-// string literal, a keyword, an alias, or the name of a query of WITH that
-// is equal to an old name stays as it is.
+// name of the snapshot, so that the references keep their qualifiers, but
+// for the namespace public, which a FROM item with AS does not have; GROUP
+// BY and HAVING give the expressions of the keys of GROUP BY, and not the
+// names of the items of the SELECT; and ORDER BY names the columns of the
+// result, or gives an expression that is no column of the result with the
+// qualifier of each column, so that no name of the result hides a column of
+// the catalog. Unparse prints the tree, so a string literal, a keyword, an
+// alias, or the name of a query of WITH that is equal to an old name stays
+// as it is.
 //
 // Unparse fails with an error that wraps errNoTable or errNoColumn when cat
-// has no object of an ID of the binding.
+// has no object of an ID of the binding: a table, a column, a link, or a
+// field of a Struct.
 func Unparse(b *Bound, cat *Catalog) (string, error) {
 	tb := b.text
 	u := &unparser{b: tb, cat: cat}
@@ -69,10 +76,14 @@ type uscope struct {
 // uitem is a FROM item: its definition at the binding, and whether it is a
 // table of the catalog. qual, when it is not nil, is the qualifier that a
 // reference to it prints, for a table whose statement gives it no alias.
+// name is the name by which the text names it, and aliased says that the
+// text gives it AS.
 type uitem struct {
 	def     *catalog.Table
 	catalog bool
 	qual    []string
+	name    string
+	aliased bool
 }
 
 func (u *unparser) w(parts ...string) {
@@ -126,81 +137,113 @@ func (u *unparser) columnName(def *catalog.Table, isTable bool, pos int) string 
 	return t.Columns[i].Name
 }
 
-// fieldNames returns the names in the type t of cat of the fields ids, or
-// names, their names at the binding, where t has no field of an ID.
-func fieldNames(t types.Type, ids []types.FieldID, names []string) []string {
+// columnType returns the type in cat of the column at pos of the definition
+// def of the binding, or its type at the binding when cat has no column of
+// its ID, which columnName reports.
+func (u *unparser) columnType(def *catalog.Table, isTable bool, pos int) types.Type {
+	c := def.Columns[pos]
+	if isTable {
+		if t, _, ok := u.cat.TableByID(def.ID); ok {
+			if i, ok := t.ColumnIndex(c.ID); ok {
+				return t.Columns[i].Type.ValueType()
+			}
+		}
+	}
+	return c.Type.ValueType()
+}
+
+// linkName returns the name in cat of the link lnk of the table def of the
+// binding.
+func (u *unparser) linkName(def *catalog.Table, lnk catalog.Link) string {
+	t, _ := u.table(def.ID)
+	if t == nil {
+		return lnk.Name
+	}
+	l, ok := t.LinkByID(lnk.ID)
+	if !ok {
+		u.fail(fmt.Errorf("%w %s: the table %d has no link %d in the catalog", errNoColumn, lnk.Name, def.ID, lnk.ID))
+		return lnk.Name
+	}
+	return l.Name
+}
+
+// fieldNames returns the names in cat of the fields ids, whose names at the
+// binding are names, of a value of the type t in cat, and the type of the
+// last field. A field of the ID 0 is one that no catalog defines, such as a
+// field of a projection, and keeps its name. The zero Type is a type that
+// the unparser does not know, whose fields it cannot name: it fails for one
+// of an ID. It fails with errNoColumn for a field that t does not have.
+func (u *unparser) fieldNames(t types.Type, ids []types.FieldID, names []string) ([]string, types.Type) {
 	out := slices.Clone(names)
 	for i, id := range ids {
-		if t.Kind() != types.Struct {
-			break
+		if t.Kind() == 0 {
+			if id != 0 {
+				u.fail(notRunForm("Unparse of the field %s of a value whose type in the catalog it does not know", names[i]))
+			}
+			continue
 		}
-		k := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.ID == id && id != 0 })
+		st := t.ValueType().NonNull()
+		k := -1
+		if st.Kind() == types.Struct {
+			k = slices.IndexFunc(st.Fields(), func(f types.Field) bool { return id != 0 && f.ID == id || id == 0 && f.Name == names[i] })
+		}
 		if k < 0 {
-			break
+			u.fail(fmt.Errorf("%w %s: the type %s in the catalog has no field %d", errNoColumn, names[i], st, id))
+			return out, types.Type{}
 		}
-		out[i] = t.Fields()[k].Name
-		t = t.Fields()[k].Type.ValueType()
+		out[i] = st.Fields()[k].Name
+		t = st.Fields()[k].Type.ValueType()
 	}
-	return out
+	return out, t
+}
+
+// elemType returns the type of an element of a value of the type t in cat:
+// of an Array, or of a value of a Map. It returns the zero Type for another
+// type.
+func elemType(t types.Type) types.Type {
+	if t.Kind() == 0 {
+		return t
+	}
+	//exhaustive:ignore
+	switch t = t.ValueType().NonNull(); t.Kind() {
+	case types.Array:
+		return t.Elem().ValueType()
+	case types.Map:
+		return t.Value().ValueType()
+	}
+	return types.Type{}
 }
 
 // pathNames returns the names of the path p from a row of the definition
-// def in cat, and the type in cat of the value before its fields.
+// def in cat, and the type in cat of the value before its projection.
 func (u *unparser) pathNames(def *catalog.Table, isTable bool, p *path) ([]string, types.Type) {
 	var names []string
 	var t types.Type
 	if p.col >= 0 {
 		names = append(names, u.columnName(def, isTable, p.col))
-		t = def.Columns[p.col].Type.ValueType()
-		if isTable {
-			if ct, _ := u.table(def.ID); ct != nil {
-				if i, ok := ct.ColumnIndex(def.Columns[p.col].ID); ok {
-					t = ct.Columns[i].Type.ValueType()
-				}
-			}
-		}
+		t = u.columnType(def, isTable, p.col)
 	} else {
 		from := def
 		for _, h := range p.hops {
-			name := h.link.Name
-			if ct, _ := u.table(from.ID); ct != nil {
-				if l, ok := ct.LinkByID(h.link.ID); ok {
-					name = l.Name
-				}
-			}
-			names = append(names, name)
+			names = append(names, u.linkName(from, h.link))
 			from = h.target
 		}
 		if p.last >= 0 {
 			names = append(names, u.columnName(from, true, p.last))
-			t = from.Columns[p.last].Type.ValueType()
-			if ct, _ := u.table(from.ID); ct != nil {
-				if i, ok := ct.ColumnIndex(from.Columns[p.last].ID); ok {
-					t = ct.Columns[i].Type.ValueType()
-				}
-			}
+			t = u.columnType(from, true, p.last)
 		}
 	}
-	names = append(names, fieldNames(t, p.fieldIDs, p.fieldNames)...)
-	if p.col >= 0 || p.last >= 0 {
-		for _, id := range p.fieldIDs {
-			if t.Kind() != types.Struct {
-				break
-			}
-			k := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.ID == id })
-			if k < 0 {
-				break
-			}
-			t = t.Fields()[k].Type.ValueType()
-		}
-	}
-	return names, t
+	fields, t := u.fieldNames(t, p.fieldIDs, p.fieldNames)
+	return append(names, fields...), t
 }
 
 // projection prints the projection proj of a value of the type t in cat, or
-// of the row of its table.
-func (u *unparser) projection(proj *projection, t types.Type) {
+// of the row of its table, and returns the type in cat of its Struct, or the
+// zero Type when it does not know the type of an item.
+func (u *unparser) projection(proj *projection, t types.Type) types.Type {
 	u.w(".(")
+	fields := make([]types.Field, len(proj.items))
+	known := true
 	for i, it := range proj.items {
 		if i > 0 {
 			u.w(", ")
@@ -212,18 +255,7 @@ func (u *unparser) projection(proj *projection, t types.Type) {
 			names, after = u.pathNames(proj.table, true, it.path)
 			sub = it.path.proj
 		} else {
-			names = fieldNames(t.NonNull(), it.fieldIDs, it.fieldNames)
-			after = t.NonNull()
-			for _, id := range it.fieldIDs {
-				if after.Kind() != types.Struct {
-					break
-				}
-				k := slices.IndexFunc(after.Fields(), func(f types.Field) bool { return f.ID == id })
-				if k < 0 {
-					break
-				}
-				after = after.Fields()[k].Type.ValueType()
-			}
+			names, after = u.fieldNames(t, it.fieldIDs, it.fieldNames)
 			sub = it.sub
 		}
 		for k, n := range names {
@@ -233,19 +265,30 @@ func (u *unparser) projection(proj *projection, t types.Type) {
 			u.w(quoteIdent(n))
 		}
 		if sub != nil {
-			u.projection(sub, after)
+			after = u.projection(sub, after)
 		}
 		u.w(" AS ", quoteIdent(it.name))
+		fields[i] = types.Field{Name: it.name, Type: after}
+		known = known && after.Complete()
 	}
 	u.w(")")
+	if !known {
+		return types.Type{}
+	}
+	st, err := types.StructOf(fields)
+	if err != nil {
+		return types.Type{}
+	}
+	return st
 }
 
-// columnRef prints the column reference e in the level sc.
-func (u *unparser) columnRef(e *syntax.ColumnRef, sc *uscope) {
+// columnRef prints the column reference e in the level sc, and returns the
+// type in cat of its value, or the zero Type when it does not know it.
+func (u *unparser) columnRef(e *syntax.ColumnRef, sc *uscope) types.Type {
 	ref, ok := u.b.refs[e]
 	if !ok {
 		u.fail(fmt.Errorf("the column reference %s has no binding", refText(e)))
-		return
+		return types.Type{}
 	}
 	l := sc
 	for range ref.up {
@@ -259,14 +302,19 @@ func (u *unparser) columnRef(e *syntax.ColumnRef, sc *uscope) {
 	if it.qual != nil && ref.qual > 0 {
 		parts[len(parts)-1] = quoteIdent(it.qual[0])
 	}
+	if it.aliased && ref.qual == 2 {
+		// A FROM item with AS has no qualifier with the namespace public.
+		parts = parts[1:]
+	}
 	names, t := u.pathNames(it.def, it.catalog, ref.path)
 	for _, n := range names {
 		parts = append(parts, quoteIdent(n))
 	}
 	u.w(strings.Join(parts, "."))
 	if ref.path.proj != nil {
-		u.projection(ref.path.proj, t)
+		t = u.projection(ref.path.proj, t)
 	}
+	return t
 }
 
 // atomic reports whether e prints as one operand without parentheses.
@@ -308,10 +356,6 @@ var typedNames = map[syntax.TypeKind]string{
 // expr prints the expression e in the level sc.
 func (u *unparser) expr(e syntax.Expr, sc *uscope) {
 	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
-		if ref, isRef := e.(*syntax.ColumnRef); isRef && len(ref.Parts) == 1 && sc.sel.aliases[k] == ref.Parts[0].Name {
-			u.w(ident(ref.Parts[0]))
-			return
-		}
 		u.expr(sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer})
 		return
 	}
@@ -472,17 +516,24 @@ func (u *unparser) exprs(es []syntax.Expr, sc *uscope) {
 	}
 }
 
-// fold prints the Fold e.
+// fold prints the Fold e. It follows the type in cat of the value so far,
+// so that a step .name or .(...) names the fields of cat.
 func (u *unparser) fold(e *syntax.Fold, sc *uscope) {
 	steps := e.Steps
+	var cur types.Type
 	if ref, ok := e.First.(*syntax.ColumnRef); ok && len(steps) > 0 && steps[0].Op == syntax.OpProject && u.b.steps[&e.Steps[0]] == nil {
-		u.columnRef(ref, sc)
+		cur = u.columnRef(ref, sc)
 		steps = steps[1:]
 	} else {
-		u.operand(e.First, sc)
+		cur = u.typedOperand(e.First, sc)
 	}
 	for k, s := range steps {
 		at := &e.Steps[len(e.Steps)-len(steps)+k]
+		sb := u.b.steps[at]
+		if (s.Op == syntax.OpField || s.Op == syntax.OpProject) && sb == nil {
+			u.fail(errors.New("a step .name or .(...) of a Fold has no binding"))
+			return
+		}
 		// The operators of arithmetic take the default.
 		//exhaustive:ignore
 		switch s.Op {
@@ -490,12 +541,13 @@ func (u *unparser) fold(e *syntax.Fold, sc *uscope) {
 			u.w("[")
 			u.expr(s.Y, sc)
 			u.w("]")
+			cur = elemType(cur)
 		case syntax.OpField:
-			u.w(".", ident(s.Name))
+			var names []string
+			names, cur = u.fieldNames(cur, []types.FieldID{sb.fieldID}, []string{s.Name.Name})
+			u.w(".", quoteIdent(names[0]))
 		case syntax.OpProject:
-			if sb := u.b.steps[at]; sb != nil {
-				u.projection(sb.proj, types.Type{})
-			}
+			cur = u.projection(sb.proj, cur)
 		case syntax.OpJSON, syntax.OpJSONText:
 			if s.Op == syntax.OpJSON {
 				u.w("->")
@@ -503,11 +555,27 @@ func (u *unparser) fold(e *syntax.Fold, sc *uscope) {
 				u.w("->>")
 			}
 			u.expr(s.Y, sc)
+			cur = types.Type{}
 		default:
 			u.w(" ", binaryOps[s.Op], " ")
 			u.operand(s.Y, sc)
+			cur = types.Type{}
 		}
 	}
+}
+
+// typedOperand prints e as an operand in the level sc, and returns the type
+// in cat of a column reference, or of the key of GROUP BY that e reads,
+// and the zero Type for another expression.
+func (u *unparser) typedOperand(e syntax.Expr, sc *uscope) types.Type {
+	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
+		e, sc = sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer}
+	}
+	if ref, ok := e.(*syntax.ColumnRef); ok {
+		return u.columnRef(ref, sc)
+	}
+	u.operand(e, sc)
+	return types.Type{}
 }
 
 // call prints the call e.
@@ -591,6 +659,7 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 		}
 		u.w(" ")
 	}
+	var items *uscope
 	for i, s := range q.Selects {
 		if i > 0 {
 			u.w(" UNION ")
@@ -598,20 +667,26 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 				u.w("ALL ")
 			}
 		}
-		u.selectPart(s, outer)
+		if sc := u.selectPart(s, outer); i == 0 {
+			items = sc
+		}
+	}
+	if qb.orderErr != nil && (len(q.OrderBy) > 0 || q.OrderSwitch != nil) {
+		u.fail(qb.orderErr)
+		return
 	}
 	if len(q.OrderBy) > 0 {
 		u.w(" ORDER BY ")
-		u.orderItems(q.OrderBy, qb.cols)
+		u.orderItems(q.OrderBy, qb.order, qb.cols, items)
 	}
 	if sw := q.OrderSwitch; sw != nil {
 		u.w(" ORDER BY SWITCH $", sw.Param.Name)
 		if sw.Default != nil {
 			u.w(" DEFAULT ", quoteString(sw.Default.Text))
 		}
-		for _, br := range sw.Branches {
+		for i, br := range sw.Branches {
 			u.w(" WHEN ", quoteString(br.Label.Text), " THEN ")
-			u.orderItems(br.OrderBy, qb.cols)
+			u.orderItems(br.OrderBy, qb.branches[i], qb.cols, items)
 		}
 		u.w(" END")
 	}
@@ -621,19 +696,21 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 	}
 }
 
-// orderItems prints the items of ORDER BY, which name the columns cols of
-// the result.
-func (u *unparser) orderItems(items []*syntax.OrderItem, cols []catalog.Column) {
+// orderItems prints the items of ORDER BY with the keys keys of a query
+// whose result has the columns cols, and whose first SELECT part has its
+// items in the level sc. A key of a column of the result names it, and
+// another key gives its expression.
+func (u *unparser) orderItems(items []*syntax.OrderItem, keys []sortKey, cols []catalog.Column, sc *uscope) {
 	for i, o := range items {
 		if i > 0 {
 			u.w(", ")
 		}
-		k, err := sortKeyOf(o, cols)
-		if err != nil {
-			u.fail(err)
-			return
+		k := keys[i]
+		if k.pos < len(cols) {
+			u.w(quoteIdent(cols[k.pos].Name))
+		} else {
+			u.sortExpr(o.Expr, sc)
 		}
-		u.w(quoteIdent(cols[k.pos].Name))
 		if k.desc {
 			u.w(" DESC")
 		}
@@ -645,8 +722,36 @@ func (u *unparser) orderItems(items []*syntax.OrderItem, cols []catalog.Column) 
 	}
 }
 
-// selectPart prints the SELECT part s in the level outer around it.
-func (u *unparser) selectPart(s *syntax.Select, outer *uscope) {
+// sortExpr prints the expression e of ORDER BY in the level sc. A column
+// alone gets the qualifier of its FROM item, so that the server does not
+// read it as the name of a column of the result.
+func (u *unparser) sortExpr(e syntax.Expr, sc *uscope) {
+	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
+		e, sc = sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer}
+	}
+	ref, ok := e.(*syntax.ColumnRef)
+	if !ok {
+		u.expr(e, sc)
+		return
+	}
+	if cr := u.b.refs[ref]; cr != nil && cr.qual == 0 {
+		l := sc
+		for range cr.up {
+			l = l.outer
+		}
+		it := l.items[cr.item]
+		if it.qual != nil {
+			u.w(quoteIdent(it.qual[0]), ".")
+		} else {
+			u.w(quoteIdent(it.name), ".")
+		}
+	}
+	u.columnRef(ref, sc)
+}
+
+// selectPart prints the SELECT part s in the level outer around it, and
+// returns the level that its items read.
+func (u *unparser) selectPart(s *syntax.Select, outer *uscope) *uscope {
 	sb := u.b.selects[s]
 	sc := &uscope{outer: outer}
 	from := ""
@@ -673,15 +778,11 @@ func (u *unparser) selectPart(s *syntax.Select, outer *uscope) {
 	}
 	if len(s.GroupBy) > 0 {
 		u.w(" GROUP BY ")
-		for i, e := range s.GroupBy {
+		for i := range s.GroupBy {
 			if i > 0 {
 				u.w(", ")
 			}
-			if sb.aliases[i] != "" {
-				u.w(quoteIdent(sb.aliases[i]))
-				continue
-			}
-			u.expr(e, sc)
+			u.expr(sb.keys[i], sc)
 		}
 	}
 	if f := s.Fill; f != nil {
@@ -701,6 +802,7 @@ func (u *unparser) selectPart(s *syntax.Select, outer *uscope) {
 		u.w(" HAVING ")
 		u.expr(s.Having, items)
 	}
+	return items
 }
 
 // firstName returns the name by which the SELECT names its FROM item, or ""
@@ -729,10 +831,12 @@ func (u *unparser) fromItem(from *syntax.From, fb *fromBind) (uitem, string) {
 	case fb.cte != nil:
 		t := from.First.(*syntax.TableName)
 		text := ident(t.Name.Name)
+		it := uitem{def: fb.def, name: t.Name.Name.Name}
 		if t.Alias != nil {
 			text += " AS " + ident(t.Alias)
+			it.name, it.aliased = t.Alias.Name, true
 		}
-		return uitem{def: fb.def}, text
+		return it, text
 	case fb.unnest != nil:
 		tf := fb.unnest
 		var b strings.Builder
@@ -750,18 +854,22 @@ func (u *unparser) fromItem(from *syntax.From, fb *fromBind) (uitem, string) {
 			}
 		}
 		b.WriteString(")")
-		return uitem{def: fb.def}, b.String()
+		return uitem{def: fb.def, name: tf.Alias.Name, aliased: true}, b.String()
 	}
 	t := from.First.(*syntax.TableName)
 	_, name := u.table(fb.table)
 	text := quoteIdent(name)
+	it := uitem{def: fb.def, catalog: true, name: t.Name.Name.Name, aliased: true}
 	switch {
 	case t.Alias != nil:
 		text += " AS " + ident(t.Alias)
+		it.name = t.Alias.Name
 	case name != t.Name.Name.Name:
 		text += " AS " + ident(t.Name.Name)
+	default:
+		it.aliased = false
 	}
-	return uitem{def: fb.def, catalog: true}, text
+	return it, text
 }
 
 // items prints the items of a SELECT or of RETURNING with the binding sb in

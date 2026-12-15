@@ -97,10 +97,12 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 			return nil, err
 		}
 		p.fields, p.fieldIDs, p.fieldNames, p.t = fields, ids, names[1:], ft
+		b.nameFields(t, i, ids)
 		if items != nil {
 			if p.proj, p.t, err = b.bindStructProjection(ft, items); err != nil {
 				return nil, err
 			}
+			b.nameProjection(t, i, ids, p.proj)
 		}
 		return p, nil
 	}
@@ -162,10 +164,12 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 			ft = orNull(ft)
 		}
 		p.fields, p.fieldIDs, p.fieldNames, p.t = fields, ids, rest, ft
+		b.nameFields(h.target, at, ids)
 		if items != nil {
 			if p.proj, p.t, err = b.bindStructProjection(ft, items); err != nil {
 				return nil, err
 			}
+			b.nameProjection(h.target, at, ids, p.proj)
 		}
 		return p, nil
 	}
@@ -176,6 +180,7 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 // ID in the catalog of the binding.
 func (b *binder) hopOf(t *catalog.Table, lnk catalog.Link, nullable bool) (hop, error) {
 	h := hop{link: lnk, cols: make([]int, len(lnk.Columns)), nullable: nullable || !lnk.Enforced}
+	b.nameLink(t, lnk.ID)
 	for i, id := range lnk.Columns {
 		pos, ok := t.ColumnIndex(id)
 		if !ok {

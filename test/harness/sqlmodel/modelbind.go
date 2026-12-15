@@ -32,6 +32,11 @@ type Bound struct {
 	// each that it names.
 	tables []catalog.ObjectID
 	named  map[catalog.ObjectID]map[catalog.ColumnID]bool
+	// fields holds the fields of Structs that the statement names in the
+	// columns of each table, and links the links of each table that it
+	// follows.
+	fields map[catalog.ObjectID][]fieldPath
+	links  map[catalog.ObjectID][]catalog.LinkID
 	// refs holds the binding of each column reference, steps the binding of
 	// each step .name and .(...) of a Fold that does not start a path, and
 	// keys the key of GROUP BY that each expression of a grouped SELECT
@@ -68,10 +73,20 @@ type colRef struct {
 }
 
 // stepBind is the binding of a step of a Fold: the position of the field of
-// .name, or the projection of .(...).
+// .name and its ID, which is 0 for a field that no catalog defines, or the
+// projection of .(...).
 type stepBind struct {
-	field int
-	proj  *projection
+	field   int
+	fieldID types.FieldID
+	proj    *projection
+}
+
+// fieldPath is a field of a Struct that a statement names in a column: the
+// column, and the IDs of the fields from the value of the column, through
+// the elements of Arrays and the values of Maps.
+type fieldPath struct {
+	col catalog.ColumnID
+	ids []types.FieldID
 }
 
 // insertedRef is the binding of last_insert_value(<table>.<column>): the
@@ -81,17 +96,21 @@ type insertedRef struct {
 	pos   int
 }
 
-// queryBind is the binding of a query: the columns of its result, the
-// positions of the columns of ORDER BY in them, or orderErr when an item of
-// ORDER BY names no single column of the result.
+// queryBind is the binding of a query: the columns of its result, the keys
+// of its ORDER BY and of each branch of its ORDER BY SWITCH, or orderErr
+// when an item of ORDER BY of a UNION names no single column of the result.
 type queryBind struct {
 	cols     []catalog.Column
 	order    []sortKey
+	branches [][]sortKey
 	orderErr error
 }
 
-// sortKey is an item of ORDER BY: the position of its column in the result,
-// whether it sorts in the descending order, and whether NULL comes first.
+// sortKey is an item of ORDER BY: the position of its value in a row of
+// the result, whether it sorts in the descending order, and whether NULL
+// comes first. A position from the number of the columns of the result is
+// that of an expression that is no column of the result, which the rows of
+// the query carry after their columns until it sorts them.
 type sortKey struct {
 	pos              int
 	desc, nullsFirst bool
@@ -106,9 +125,9 @@ type selectBind struct {
 	stars   map[int]bool
 	grouped bool
 	keys    []syntax.Expr
-	// aliases holds the name of the item of the SELECT that each key of
-	// GROUP BY is, or "".
-	aliases []string
+	// sorts are the expressions of ORDER BY that are no column of the
+	// result, whose values each row carries after its columns.
+	sorts []syntax.Expr
 }
 
 // fromBind is the FROM item of a SELECT part: a table, a query of WITH, or
@@ -154,6 +173,9 @@ func (b *Bound) Order() ([]SortKey, error) {
 	}
 	out := make([]SortKey, len(qb.order))
 	for i, k := range qb.order {
+		if k.pos >= len(qb.cols) {
+			return nil, notRunForm("ORDER BY of an expression that is no column of the result")
+		}
 		out[i] = SortKey{Pos: k.pos, Desc: k.desc, NullsFirst: k.nullsFirst}
 	}
 	return out, nil
@@ -215,7 +237,8 @@ func bind(cat *Catalog, s syntax.Statement, params []Value) (*Bound, error) {
 		refs: map[*syntax.ColumnRef]*colRef{}, steps: map[*syntax.Step]*stepBind{}, keys: map[syntax.Expr]int{},
 		selects: map[*syntax.Select]*selectBind{}, queries: map[*syntax.Query]*queryBind{}, ctes: map[*syntax.CTE]*catalog.Table{},
 		inserted: map[*syntax.Call]insertedRef{}, rules: map[*catalog.Table]*tableRules{},
-		named: map[catalog.ObjectID]map[catalog.ColumnID]bool{},
+		named:  map[catalog.ObjectID]map[catalog.ColumnID]bool{},
+		fields: map[catalog.ObjectID][]fieldPath{}, links: map[catalog.ObjectID][]catalog.LinkID{},
 	}
 	switch s := s.(type) {
 	case *syntax.Query:
@@ -266,6 +289,38 @@ func (bd *binder) name(t *catalog.Table, pos int) {
 	bd.b.named[t.ID][t.Columns[pos].ID] = true
 }
 
+// nameFields notes that the statement names the fields ids of the value of
+// the column at pos of the table t.
+func (bd *binder) nameFields(t *catalog.Table, pos int, ids []types.FieldID) {
+	if t.ID == 0 || len(ids) == 0 {
+		return
+	}
+	f := fieldPath{col: t.Columns[pos].ID, ids: slices.Clone(ids)}
+	if !slices.ContainsFunc(bd.b.fields[t.ID], func(g fieldPath) bool { return g.col == f.col && slices.Equal(g.ids, f.ids) }) {
+		bd.b.fields[t.ID] = append(bd.b.fields[t.ID], f)
+	}
+}
+
+// nameProjection notes that the statement names the fields of each item of
+// the projection proj of a Struct, which is the fields ids of the value of
+// the column at pos of the table t.
+func (bd *binder) nameProjection(t *catalog.Table, pos int, ids []types.FieldID, proj *projection) {
+	for _, it := range proj.items {
+		path := append(slices.Clone(ids), it.fieldIDs...)
+		bd.nameFields(t, pos, path)
+		if it.sub != nil {
+			bd.nameProjection(t, pos, path, it.sub)
+		}
+	}
+}
+
+// nameLink notes that the statement follows the link id of the table t.
+func (bd *binder) nameLink(t *catalog.Table, id catalog.LinkID) {
+	if !slices.Contains(bd.b.links[t.ID], id) {
+		bd.b.links[t.ID] = append(bd.b.links[t.ID], id)
+	}
+}
+
 // scope is a level of a statement that a name can read: the FROM items of
 // the level, the level around it, and the queries of WITH that it reads.
 // grouping says that its expressions are those of a grouped SELECT part,
@@ -280,10 +335,13 @@ type scope struct {
 }
 
 // scopeItem is a FROM item: the name by which the statement names it, its
-// alias or its name, and its definition.
+// alias or its name, and its definition. public says that it is a table
+// without an alias, which a reference can also name with the namespace
+// public before its name.
 type scopeItem struct {
-	name string
-	def  *catalog.Table
+	name   string
+	def    *catalog.Table
+	public bool
 }
 
 // cteScope is a query of WITH that a level can read, and the queries of
@@ -325,12 +383,12 @@ func (bd *binder) bindQuery(q *syntax.Query, outer *scope, ctes *cteScope) (*que
 		bd.b.ctes[c] = def
 		ctes = &cteScope{cte: c, next: ctes}
 	}
-	first, err := bd.bindSelect(q.Selects[0], outer, ctes)
+	first, items, err := bd.bindSelect(q.Selects[0], outer, ctes)
 	if err != nil {
 		return nil, err
 	}
 	for _, s := range q.Selects[1:] {
-		part, err := bd.bindSelect(s, outer, ctes)
+		part, _, err := bd.bindSelect(s, outer, ctes)
 		if err != nil {
 			return nil, err
 		}
@@ -339,19 +397,160 @@ func (bd *binder) bindQuery(q *syntax.Query, outer *scope, ctes *cteScope) (*que
 		}
 	}
 	qb := &queryBind{cols: slices.Clone(first.cols)}
-	for _, o := range q.OrderBy {
-		k, err := sortKeyOf(o, qb.cols)
-		if err != nil {
-			qb.orderErr = err
-			break
+	if qb.order, err = bd.orderKeys(q, qb, q.OrderBy, first, items); err != nil {
+		return nil, err
+	}
+	if sw := q.OrderSwitch; sw != nil {
+		qb.branches = make([][]sortKey, len(sw.Branches))
+		for i, br := range sw.Branches {
+			if qb.branches[i], err = bd.orderKeys(q, qb, br.OrderBy, first, items); err != nil {
+				return nil, err
+			}
 		}
-		qb.order = append(qb.order, k)
 	}
 	if err := bd.bindExpr(q.Limit, nil); err != nil {
 		return nil, err
 	}
 	bd.b.queries[q] = qb
 	return qb, nil
+}
+
+// orderKeys binds the items of ORDER BY of the query q, whose first SELECT
+// part has the binding first and the level items of its items. In a query
+// of one SELECT part, as the server binds it, an item that is a name alone
+// names the first item of the SELECT with that name after AS, and another
+// item is an expression of the level of the items of the SELECT, which
+// sorts by the column of the result that gives the same value, or else by
+// its own value. In a UNION, an item names a column of the result by its
+// last name, and orderErr of qb holds the error of an item that names none.
+func (bd *binder) orderKeys(q *syntax.Query, qb *queryBind, items []*syntax.OrderItem, first *selectBind, sc *scope) ([]sortKey, error) {
+	keys := make([]sortKey, 0, len(items))
+	for _, o := range items {
+		if len(q.Selects) > 1 {
+			k, err := sortKeyOf(o, qb.cols)
+			if err != nil {
+				if qb.orderErr == nil {
+					qb.orderErr = err
+				}
+				return nil, nil
+			}
+			keys = append(keys, k)
+			continue
+		}
+		k, err := bd.selectSortKey(o, q.Selects[0], first, sc)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, nil
+}
+
+// selectSortKey returns the key of the item o of ORDER BY of a query whose
+// one SELECT part s has the binding sb and the level sc of its items.
+func (bd *binder) selectSortKey(o *syntax.OrderItem, s *syntax.Select, sb *selectBind, sc *scope) (sortKey, error) {
+	k := sortKey{pos: -1, desc: o.Desc, nullsFirst: nullsFirst(o)}
+	if ref, ok := o.Expr.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 {
+		k.pos = aliasColumn(s, sb, ref.Parts[0].Name)
+	}
+	if k.pos >= 0 {
+		return k, nil
+	}
+	if err := bd.bindExpr(o.Expr, sc); err != nil {
+		return sortKey{}, err
+	}
+	if k.pos = bd.sameColumn(o.Expr, s, sb); k.pos >= 0 {
+		return k, nil
+	}
+	if s.Distinct {
+		return sortKey{}, notRunForm("SELECT DISTINCT with ORDER BY of an expression that is no column of the result")
+	}
+	sb.sorts = append(sb.sorts, o.Expr)
+	k.pos = len(sb.cols) + len(sb.sorts) - 1
+	return k, nil
+}
+
+// itemColumns calls visit with each item of the SELECT s that is no '*',
+// and the position of its column in the result of the binding sb, and
+// returns the position of the first column that visit reports.
+func itemColumns(s *syntax.Select, sb *selectBind, visit func(it *syntax.SelectItem, col int) bool) int {
+	col := 0
+	for i, it := range s.Items {
+		if sb.stars[i] {
+			col += len(sb.from.def.Columns)
+			continue
+		}
+		if visit(it, col) {
+			return col
+		}
+		col++
+	}
+	return -1
+}
+
+// aliasColumn returns the position in the result of the binding sb of the
+// first item of the SELECT s with the name after AS, or -1.
+func aliasColumn(s *syntax.Select, sb *selectBind, name string) int {
+	return itemColumns(s, sb, func(it *syntax.SelectItem, _ int) bool { return it.Alias != nil && it.Alias.Name == name })
+}
+
+// sameColumn returns the position of the column of the result of the
+// binding sb of the SELECT s that gives the value of the bound expression
+// e: a column of '*', or an item, with a name, that reads the same column
+// or the same key of GROUP BY. It returns -1 for none.
+func (bd *binder) sameColumn(e syntax.Expr, s *syntax.Select, sb *selectBind) int {
+	if k, ok := bd.b.keys[e]; ok {
+		return itemColumns(s, sb, func(it *syntax.SelectItem, col int) bool {
+			ik, isKey := bd.b.keys[it.Expr]
+			return isKey && ik == k && sb.cols[col].Name != ""
+		})
+	}
+	ref, ok := e.(*syntax.ColumnRef)
+	if !ok {
+		return -1
+	}
+	cr := plainColumn(bd.b.refs[ref])
+	if cr == nil {
+		return -1
+	}
+	col := 0
+	for i, it := range s.Items {
+		if sb.stars[i] {
+			if cr.up == 0 && cr.item == 0 {
+				return col + cr.path.col
+			}
+			col += len(sb.from.def.Columns)
+			continue
+		}
+		if r, isRef := it.Expr.(*syntax.ColumnRef); isRef && sb.cols[col].Name != "" {
+			if ir := plainColumn(bd.b.refs[r]); ir != nil && ir.up == cr.up && ir.item == cr.item && ir.path.col == cr.path.col {
+				return col
+			}
+		}
+		col++
+	}
+	return -1
+}
+
+// plainColumn returns cr when it reads a column of its FROM item as it is,
+// with no link, field, or projection, and nil otherwise.
+func plainColumn(cr *colRef) *colRef {
+	if cr == nil || cr.path.col < 0 || len(cr.path.fields) > 0 || cr.path.proj != nil {
+		return nil
+	}
+	return cr
+}
+
+// nullsFirst reports whether NULL comes first in the order of the item o
+// of ORDER BY: in the descending order, unless NULLS says where it is.
+func nullsFirst(o *syntax.OrderItem) bool {
+	switch o.Nulls {
+	case syntax.NullsFirst:
+		return true
+	case syntax.NullsLast:
+		return false
+	}
+	return o.Desc
 }
 
 // sortKeyOf returns the key of the item o of ORDER BY, which names a column
@@ -375,52 +574,45 @@ func sortKeyOf(o *syntax.OrderItem, cols []catalog.Column) (sortKey, error) {
 	if pos < 0 {
 		return sortKey{}, notRunForm("ORDER BY of %s, which is no column of the result", name)
 	}
-	nullsFirst := o.Desc
-	switch o.Nulls {
-	case syntax.NullsFirst:
-		nullsFirst = true
-	case syntax.NullsLast:
-		nullsFirst = false
-	}
-	return sortKey{pos: pos, desc: o.Desc, nullsFirst: nullsFirst}, nil
+	return sortKey{pos: pos, desc: o.Desc, nullsFirst: nullsFirst(o)}, nil
 }
 
 // bindSelect binds the SELECT part s in the level outer around it, with the
-// queries of WITH ctes.
-func (bd *binder) bindSelect(s *syntax.Select, outer *scope, ctes *cteScope) (*selectBind, error) {
+// queries of WITH ctes, and returns the level that its items read.
+func (bd *binder) bindSelect(s *syntax.Select, outer *scope, ctes *cteScope) (*selectBind, *scope, error) {
 	sb := &selectBind{stars: map[int]bool{}}
 	sc := &scope{outer: outer, ctes: ctes}
 	if s.From != nil {
 		fb, name, err := bd.bindFrom(s.From, ctes)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sb.from = fb
-		sc.items = []scopeItem{{name: name, def: fb.def}}
+		t, isName := s.From.First.(*syntax.TableName)
+		sc.items = []scopeItem{{name: name, def: fb.def, public: fb.table != 0 && isName && t.Alias == nil}}
 	}
 	if err := bd.bindExpr(s.Where, sc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	grouped, err := isGrouped(s)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sb.grouped = grouped
 	items := sc
 	if grouped {
 		keys, err := bd.groupKeys(s, sc)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, k := range keys {
 			sb.keys = append(sb.keys, k.expr)
-			sb.aliases = append(sb.aliases, k.alias)
 		}
 		if f := s.Fill; f != nil {
 			base := &scope{outer: outer, ctes: ctes}
 			for _, e := range []syntax.Expr{f.From, f.To, f.Step, f.TimeZone} {
 				if err := bd.bindExpr(e, base); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
@@ -429,20 +621,20 @@ func (bd *binder) bindSelect(s *syntax.Select, outer *scope, ctes *cteScope) (*s
 	for _, it := range s.Items {
 		if !it.Star {
 			if err := bd.bindExpr(it.Expr, items); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
 	if err := bd.bindExpr(s.Having, items); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cols, err := bd.selectColumns(s, sb, items)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sb.cols = cols
 	bd.b.selects[s] = sb
-	return sb, nil
+	return sb, items, nil
 }
 
 // bindFrom binds the FROM item of from, with the queries of WITH ctes, and
@@ -801,8 +993,8 @@ func (bd *binder) lookup(e *syntax.ColumnRef, sc *scope) (up, item int, names []
 // from the FROM item it: from the column or the link of its table. ok is
 // false when e names no column or link of it. The first name is the column
 // or link when the table has one of that name. Otherwise it is the table,
-// by the name by which the statement names it, or the namespace public
-// before that name.
+// by the name by which the statement names it, or, for a table without an
+// alias, the namespace public before that name.
 func match(it scopeItem, e *syntax.ColumnRef) (names []string, ok bool, err error) {
 	names = make([]string, len(e.Parts))
 	for i, p := range e.Parts {
@@ -817,7 +1009,7 @@ func match(it scopeItem, e *syntax.ColumnRef) (names []string, ok bool, err erro
 	case isMember:
 	case len(names) > 1 && names[0] == it.name:
 		names = names[1:]
-	case len(names) > 2 && names[0] == catalog.PublicName && names[1] == it.name:
+	case it.public && len(names) > 2 && names[0] == catalog.PublicName && names[1] == it.name:
 		names = names[2:]
 	default:
 		return nil, false, nil
@@ -866,14 +1058,18 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 	steps := e.Steps
 	var cur types.Type
 	known := false
+	var tr *fieldTrack
 	if ref, ok := e.First.(*syntax.ColumnRef); ok && len(steps) > 0 && steps[0].Op == syntax.OpProject {
 		t, err := bd.bindColumnRef(ref, sc, steps[0].Project)
 		if err != nil {
 			return err
 		}
 		cur, known, steps = t, true, steps[1:]
+		tr = bd.trackColumn(ref, sc)
 	} else if err := bd.bindExpr(e.First, sc); err != nil {
 		return err
+	} else if ref, ok := e.First.(*syntax.ColumnRef); ok && bd.b.refs[ref] != nil {
+		tr = bd.trackColumn(ref, sc)
 	}
 	for k, s := range steps {
 		// The operators of arithmetic take the default.
@@ -888,12 +1084,13 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 				cur, known = t, true
 			}
 			if s.Op == syntax.OpField {
-				t, at, _, err := fieldsOf(cur, []string{s.Name.Name})
+				t, at, ids, err := fieldsOf(cur, []string{s.Name.Name})
 				if err != nil {
 					return err
 				}
-				bd.b.steps[&e.Steps[len(e.Steps)-len(steps)+k]] = &stepBind{field: at[0]}
+				bd.b.steps[&e.Steps[len(e.Steps)-len(steps)+k]] = &stepBind{field: at[0], fieldID: ids[0]}
 				cur = t
+				tr = bd.trackField(tr, at[0], ids[0])
 				continue
 			}
 			proj, t, err := bd.bindStructProjection(cur, s.Project)
@@ -902,6 +1099,7 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 			}
 			bd.b.steps[&e.Steps[len(e.Steps)-len(steps)+k]] = &stepBind{proj: proj}
 			cur = t
+			tr = bd.trackProjection(tr, proj)
 		case syntax.OpIndex:
 			if err := bd.bindExpr(s.Y, sc); err != nil {
 				return err
@@ -914,18 +1112,87 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 			default:
 				known = false
 			}
+			if tr != nil && tr.proj != nil {
+				tr = nil
+			}
 		case syntax.OpJSON:
-			cur, known = orNull(types.Of(types.JSON)), true
+			cur, known, tr = orNull(types.Of(types.JSON)), true, nil
 		case syntax.OpJSONText:
-			cur, known = orNull(types.Of(types.String)), true
+			cur, known, tr = orNull(types.Of(types.String)), true, nil
 		default:
 			if err := bd.bindExpr(s.Y, sc); err != nil {
 				return err
 			}
-			known = false
+			known, tr = false, nil
 		}
 	}
 	return nil
+}
+
+// fieldTrack is the column of a table whose value a Fold reads, and the IDs
+// of the fields of its value so far, through the elements of Arrays and the
+// values of Maps. proj, when it is not nil, is the projection of a Struct
+// whose fields the next step reads.
+type fieldTrack struct {
+	t    *catalog.Table
+	pos  int
+	ids  []types.FieldID
+	proj *projection
+}
+
+// trackColumn returns the column whose value the bound column reference e
+// in the level sc reads, or nil when it reads no column of a table as a
+// whole, or a projection of the row of a table.
+func (bd *binder) trackColumn(e *syntax.ColumnRef, sc *scope) *fieldTrack {
+	cr := bd.b.refs[e]
+	l := sc
+	for range cr.up {
+		l = l.outer
+	}
+	p := cr.path
+	tr := &fieldTrack{ids: slices.Clone(p.fieldIDs)}
+	switch {
+	case p.col >= 0:
+		tr.t, tr.pos = l.items[cr.item].def, p.col
+	case p.last >= 0:
+		tr.t, tr.pos = p.hops[len(p.hops)-1].target, p.last
+	default:
+		return nil
+	}
+	if p.proj != nil && p.proj.table == nil {
+		tr.proj = p.proj
+	}
+	return tr
+}
+
+// trackField returns the column of tr after the step to the field at
+// position at of the ID id: the fields of an item of the projection of tr,
+// or the field id. It returns nil for a field that no catalog defines.
+func (bd *binder) trackField(tr *fieldTrack, at int, id types.FieldID) *fieldTrack {
+	switch {
+	case tr == nil:
+		return nil
+	case tr.proj != nil:
+		it := tr.proj.items[at]
+		tr = &fieldTrack{t: tr.t, pos: tr.pos, ids: append(slices.Clone(tr.ids), it.fieldIDs...), proj: it.sub}
+	case id != 0:
+		tr = &fieldTrack{t: tr.t, pos: tr.pos, ids: append(slices.Clone(tr.ids), id)}
+	default:
+		return nil
+	}
+	bd.nameFields(tr.t, tr.pos, tr.ids)
+	return tr
+}
+
+// trackProjection returns the column of tr after the projection proj of its
+// value, whose items name fields of it. It returns nil after a projection of
+// a projection.
+func (bd *binder) trackProjection(tr *fieldTrack, proj *projection) *fieldTrack {
+	if tr == nil || tr.proj != nil {
+		return nil
+	}
+	bd.nameProjection(tr.t, tr.pos, tr.ids, proj)
+	return &fieldTrack{t: tr.t, pos: tr.pos, ids: tr.ids, proj: proj}
 }
 
 // foldType returns the static type of the Fold e up to its step n: the type

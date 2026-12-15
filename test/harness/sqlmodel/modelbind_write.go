@@ -73,7 +73,7 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 		return err
 	}
 	w := &writeBind{def: def, name: name.Name.Name, rules: rules, fill: -1}
-	row := &scope{items: []scopeItem{{name: w.name, def: def}}}
+	row := &scope{items: []scopeItem{{name: w.name, def: def, public: true}}}
 	switch s := s.(type) {
 	case *syntax.Insert:
 		if err := bd.bindInsert(w, s); err != nil {
@@ -199,7 +199,7 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 			}
 		}
 	}
-	both := &scope{items: []scopeItem{{name: w.name, def: def}, {name: "excluded", def: def}}}
+	both := &scope{items: []scopeItem{{name: w.name, def: def, public: true}, {name: "excluded", def: def}}}
 	for _, a := range oc.Set {
 		pos, err := bd.column(w, a.Column)
 		if err != nil {

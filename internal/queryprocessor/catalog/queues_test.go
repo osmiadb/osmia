@@ -62,7 +62,9 @@ func someQueues() []*Queue {
 	}
 	highest := newQueue(9)
 	highest.MaxInflightPerTenant = ConsumerMaxInflightPerTenantMax
-	return []*Queue{newQueue(7), lowest, global, highest}
+	paused := newQueue(10)
+	paused.Paused, paused.PausedAtMicros = true, 1_796_115_600_000_000
+	return []*Queue{newQueue(7), lowest, global, highest, paused}
 }
 
 func TestAQueueDecodesToTheDefinitionThatWasEncoded(t *testing.T) {
@@ -116,6 +118,7 @@ var invalidQueues = []struct {
 	{"a dead_letter_max_age with no dead_letter_max_age", func(q *Queue) { q.DeadLetterMaxAge = DeadLetterMaxAgeMinMicros }},
 	{"a dead_letter_max_size under 1 MiB", func(q *Queue) { q.HasDeadLetterMaxSize, q.DeadLetterMaxSize = true, 1 }},
 	{"events that break a rule", func(q *Queue) { q.Schema.Columns[1].Name = "_invoice_id" }},
+	{"a paused time with no pause", func(q *Queue) { q.PausedAtMicros = 1 }},
 }
 
 func TestTheCatalogRefusesAQueueThatABuildCannotUse(t *testing.T) {

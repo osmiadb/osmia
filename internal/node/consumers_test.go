@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -373,6 +374,103 @@ func TestTheEmittedCounterOfADroppedStreamGoes(t *testing.T) {
 		n.metricsAgg.mu.Unlock()
 		if left != 0 {
 			t.Errorf("after the drop, the node keeps the counters of %d Streams, want none", left)
+		}
+	})
+}
+
+// queuedOf returns the number of the deliveries that wait for w.
+func queuedOf(n *Node, w *Worker) int {
+	n.consumers.mu.Lock()
+	defer n.consumers.mu.Unlock()
+	return len(w.queue)
+}
+
+// A paused Consumer gives no event to a worker with credits, whose stream
+// stays connected: not the events that EMIT adds, and not a delivery whose
+// ack_wait passed, which waits for a redelivery. The RESUME wakes the
+// worker at once: it gets the events that waited, with no new event and no
+// new credit. The executor runs the tasks of the node only when the test
+// asks, so each step of the test sees the node quiet.
+func TestPauseHoldsTheDeliveriesAndResumeWakesTheWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, lead, codes, _ := openMemNodeOn(t, vfs.NewMem(), manualExecutor)
+		defer func() {
+			if err := n.Close(context.Background(), false); err != nil {
+				t.Error(err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("halt codes: %v", *codes)
+			}
+		}()
+		execSQLTenant(t, lead, "",
+			"CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))",
+			"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', retry_delay_min = '1 hour', retry_delay_max = '1 hour')",
+		)
+		w, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(10); err != nil {
+			t.Fatal(err)
+		}
+		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('first')")
+		n.o.Executor.RunUntilQuiet()
+		if got := queuedOf(n, w); got != 1 {
+			t.Fatalf("before the PAUSE the worker has %d deliveries, want 1", got)
+		}
+		if res, err := lead.Control(t.Context(), "PAUSE CONSUMER c", nil); err != nil || !res.Changed {
+			t.Fatalf("PAUSE CONSUMER = %+v, %v, want a change", res, err)
+		}
+		execSQLTenant(t, lead, "", "EMIT INTO s (type) VALUES ('second')", "EMIT INTO s (type) VALUES ('third')")
+		n.o.Executor.RunUntilQuiet()
+		sleepBubble(11 * time.Second)
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if got := queuedOf(n, w); got != 1 {
+			t.Fatalf("while the consumer is paused the worker has %d deliveries, want the 1 from before the PAUSE", got)
+		}
+		var rows collectRows
+		if err := lead.Query(t.Context(), tenant.Key{}, "SELECT state, pending_count, retry_waiting_count FROM system.consumer_stats", nil, &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows.rows) != 1 || rows.rows[0][0].AsString() != "PAUSED" || rows.rows[0][1].AsUint64() != 2 || rows.rows[0][2].AsUint64() != 1 {
+			t.Fatalf("system.consumer_stats of the paused consumer = %v, want PAUSED with 2 pending and 1 waiting for a redelivery", rows.rows)
+		}
+		n.consumers.mu.Lock()
+		closed := w.closed
+		n.consumers.mu.Unlock()
+		if closed {
+			t.Fatal("the PAUSE closed the worker")
+		}
+		pausedMetric := func() bool {
+			t.Helper()
+			ds, err := n.deliveryMetrics()
+			if err != nil || len(ds) != 1 {
+				t.Fatalf("deliveryMetrics = %+v, %v, want the consumer", ds, err)
+			}
+			return ds[0].Paused
+		}
+		if !pausedMetric() {
+			t.Error("the metrics of the paused consumer say that it is not paused")
+		}
+		if res, err := lead.Control(t.Context(), "RESUME CONSUMER c", nil); err != nil || !res.Changed {
+			t.Fatalf("RESUME CONSUMER = %+v, %v, want a change", res, err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if pausedMetric() {
+			t.Error("the metrics of the resumed consumer say that it is paused")
+		}
+		if got := queuedOf(n, w); got != 3 {
+			t.Fatalf("after the RESUME the worker has %d deliveries, want 3: the events that waited", got)
+		}
+		for _, want := range []string{"first", "second", "third"} {
+			d, err := w.Next(t.Context())
+			if err != nil || typeOf(d) != want {
+				t.Fatalf("the worker got %q, %v, want %q", typeOf(d), err, want)
+			}
 		}
 	})
 }

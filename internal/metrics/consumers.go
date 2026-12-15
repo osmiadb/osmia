@@ -11,6 +11,9 @@ import (
 type Delivery struct {
 	// ObjectType is ObjectConsumer or ObjectQueue.
 	ObjectType, SchemaName, ObjectName string
+	// Paused is true while PAUSE holds the deliveries of the Consumer or
+	// the Queue.
+	Paused bool
 	// Workers is the number of the Consume streams connected to it.
 	Workers uint64
 	// PendingEvents is the number of the events that wait for a delivery,
@@ -75,7 +78,8 @@ const (
 // events in process on the shard. One with no event that waits for a
 // delivery has no series of osmia_delivery_oldest_pending_age_seconds, and
 // a Queue has no series of osmia_consumer_dropped_unconsumed_events_total.
-// None is paused. Before the server sets it, the metrics have no series.
+// osmia_delivery_paused is 1 for one that is paused, and 0 for another.
+// Before the server sets it, the metrics have no series.
 // When read fails, /metrics answers 500.
 func (r *Registry) ObserveDeliveries(read func() ([]Delivery, error)) { r.deliveries.Store(&read) }
 
@@ -121,7 +125,12 @@ func (r *Registry) registerDeliveries() error {
 			return d.OldestPendingAge.Seconds(), d.HasOldestPending
 		}},
 		{"osmia_delivery_blocked_ordering_keys", r.reg.RegisterOsmiaDeliveryBlockedOrderingKeysFunc, func(d Delivery) (float64, bool) { return float64(d.BlockedOrderingKeys), true }},
-		{"osmia_delivery_paused", r.reg.RegisterOsmiaDeliveryPausedFunc, func(Delivery) (float64, bool) { return 0, true }},
+		{"osmia_delivery_paused", r.reg.RegisterOsmiaDeliveryPausedFunc, func(d Delivery) (float64, bool) {
+			if d.Paused {
+				return 1, true
+			}
+			return 0, true
+		}},
 		{"osmia_delivered_events_total", r.reg.RegisterOsmiaDeliveredEventsTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Delivered), true }},
 		{"osmia_expired_deliveries_total", r.reg.RegisterOsmiaExpiredDeliveriesTotalFunc, func(d Delivery) (float64, bool) { return float64(d.Expired), true }},
 		{"osmia_dead_letter_events", r.reg.RegisterOsmiaDeadLetterEventsFunc, func(d Delivery) (float64, bool) { return float64(d.DeadLetterEvents), true }},

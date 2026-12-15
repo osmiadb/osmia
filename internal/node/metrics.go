@@ -357,11 +357,13 @@ func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
 }
 
 // deliveryTarget is a Consumer or a Queue of the catalog, whose deliveries
-// the metrics show: its object_type, its names, its ID, and the ID of the
-// Stream that it reads. A Queue is its own Stream.
+// the metrics show: its object_type, its names, its ID, the ID of the
+// Stream that it reads, and whether it is paused. A Queue is its own
+// Stream.
 type deliveryTarget struct {
 	objectType, schema, name string
 	id, stream               catalog.ObjectID
+	paused                   bool
 }
 
 // deliveryTargets returns the Consumers and then the Queues of the catalog
@@ -384,10 +386,10 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	}
 	defs := make([]deliveryTarget, 0, len(consumers)+len(queues))
 	for _, d := range consumers {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.Stream})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.Stream, paused: d.def.Paused})
 	}
 	for _, q := range queues {
-		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.schema, name: q.name, id: q.def.ID, stream: q.def.ID})
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.schema, name: q.name, id: q.def.ID, stream: q.def.ID, paused: q.def.Paused})
 	}
 	return defs, nil
 }
@@ -415,7 +417,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 	for i, d := range defs {
 		counts := n.metricsAgg.counted(d.id)
 		out[i] = metrics.Delivery{
-			ObjectType: d.objectType, SchemaName: d.schema, ObjectName: d.name, Workers: n.consumerWorkers(d.id),
+			ObjectType: d.objectType, SchemaName: d.schema, ObjectName: d.name, Paused: d.paused, Workers: n.consumerWorkers(d.id),
 			Delivered: counts.Delivered, Acked: counts.Acked, Naked: counts.Naked, Deferred: counts.Deferred, Termed: counts.Termed, Expired: counts.Expired,
 			DeadLetteredMaxDeliver: counts.DeadLetteredMaxDeliver, DeadLetteredMaxDefer: counts.DeadLetteredMaxDefer, DeadLetteredTerm: counts.DeadLetteredTerm,
 		}

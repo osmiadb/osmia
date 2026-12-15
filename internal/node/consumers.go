@@ -150,6 +150,7 @@ func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
 		RetryDelayMinMicros: q.RetryDelayMinMicros, RetryDelayMaxMicros: q.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: q.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
+		Paused: q.Paused,
 	}
 }
 
@@ -162,6 +163,7 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 		RetryDelayMinMicros: c.RetryDelayMinMicros, RetryDelayMaxMicros: c.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: c.HasDeadLetterMaxAge, DeadLetterMaxAge: c.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: c.HasDeadLetterMaxSize, DeadLetterMaxSize: c.DeadLetterMaxSize,
+		Paused: c.Paused,
 	}
 	switch c.StartAt {
 	case catalog.StartLatest:

@@ -70,13 +70,14 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 		params ParamMap
 		want   reasons.Error
 	}{
-		{"PAUSE CONSUMER", "PAUSE CONSUMER c", nil, reasons.Unimplemented},
+		{"ALTER CLUSTER", "ALTER CLUSTER", nil, reasons.Unimplemented},
 		{"KILL QUERY with a parameter", "KILL QUERY $p1", id, reasons.Unimplemented},
 		{"a parameter that the request omits", "KILL QUERY $p1", nil, reasons.InvalidRequest},
 		{"a statement of job control", "PAUSE JOB 'j'", nil, reasons.InvalidRequest},
 		{"DDL", "DROP TABLE t", nil, reasons.InvalidRequest},
 	} {
-		wantReason(t, "Control of "+c.name, l.Control(c.sql, c.params), c.want)
+		_, err := l.Control(t.Context(), c.sql, c.params)
+		wantReason(t, "Control of "+c.name, err, c.want)
 	}
 }
 

@@ -24,7 +24,7 @@ func TestRPCThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			controlJob, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB 'j'"})
 			jobControlled := record(t, "ControlJob", controlJob, err)
 			for _, got := range []outcome{
-				cl.control(t, &osmiav1.ControlRequest{Sql: "PAUSE CONSUMER c"}),
+				cl.control(t, &osmiav1.ControlRequest{Sql: "ALTER CLUSTER"}),
 				jobStarted,
 				jobControlled,
 			} {

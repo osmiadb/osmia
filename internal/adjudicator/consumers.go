@@ -89,6 +89,8 @@ func expiryHeld() bool { return testport.Enabled && testport.Fault(testport.Cloc
 //   - defectSeekRequeuesDLQ: a SEEK gives the events in the DLQ again.
 //   - defectRedriveKeepsCount: a REDRIVE moves an event back with the
 //     redrive_count that it had in the DLQ.
+//   - defectDeliversWhilePaused: a decision of the deliveries of a paused
+//     Consumer delivers as if it were not paused.
 const (
 	defectAckAfterExpiry      = "ack_after_expiry"
 	defectCapBlocksRedelivery = "cap_blocks_redelivery"
@@ -102,6 +104,7 @@ const (
 	defectSeekKeepsReceipts   = "seek_accepts_stale_receipt"
 	defectSeekRequeuesDLQ     = "seek_requeues_dlq_events"
 	defectRedriveKeepsCount   = "redrive_keeps_redrive_count"
+	defectDeliversWhilePaused = "consumer_delivers_while_paused"
 )
 
 // consumerDefect reports whether the defect name of the test-only build is
@@ -159,6 +162,11 @@ type Consumer struct {
 	DeadLetterMaxAge     int64
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
+	// Paused is true while PAUSE holds the deliveries of the Consumer: a
+	// decision of the deliveries makes none, and still expires the
+	// deliveries whose ack_wait passed. Every other operation of the
+	// Consumer takes effect as when it is not paused.
+	Paused bool
 }
 
 // ConsumerSet is the Consumers of the Streams of the shard, as one catalog
@@ -4152,7 +4160,8 @@ func (r *streamRun) dueTenants(c *runConsumer, limit int) (parts []string, more,
 	return parts, !c.waitDue.complete && len(entries) > 0, true
 }
 
-// deliver makes the deliveries of op.
+// deliver makes the deliveries of op. For a paused Consumer, it only
+// expires the deliveries whose ack_wait passed, and makes no delivery.
 func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 	c, ok := r.consumerOf(op.Consumer, op.Stream)
 	if !ok || c == nil || c.sched.dropping || !c.metaHas || !c.meta.BackfillDone {
@@ -4170,6 +4179,9 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 		}
 		r.more = true
 		r.expireDeliveries(c, maxConsumerChanges)
+		return
+	}
+	if c.def.Paused && !consumerDefect(defectDeliversWhilePaused) {
 		return
 	}
 	if c.meta.ShardDeliveringCount >= r.c.cons.maxShardInflight {

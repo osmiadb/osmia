@@ -43,7 +43,9 @@ func someConsumers() []*Consumer {
 	global.MaxInflightPerTenant, global.MaxInflight = 0, ConsumerMaxInflightMax
 	globalLowest := newConsumer(10)
 	globalLowest.MaxInflightPerTenant, globalLowest.MaxInflight = 0, ConsumerMaxInflightMin
-	return []*Consumer{newConsumer(7), lowest, highest, global, globalLowest}
+	paused := newConsumer(11)
+	paused.Paused, paused.PausedAtMicros = true, 1_796_115_600_000_000
+	return []*Consumer{newConsumer(7), lowest, highest, global, globalLowest, paused}
 }
 
 // A new Consumer has the default max_defer, and no limit of its DLQ.
@@ -104,6 +106,7 @@ var invalidConsumers = []struct {
 	{"a dead_letter_max_age with no dead_letter_max_age", func(c *Consumer) { c.HasDeadLetterMaxAge = false }},
 	{"a dead_letter_max_size under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = DeadLetterMaxSizeMinBytes - 1 }},
 	{"a dead_letter_max_size with no dead_letter_max_size", func(c *Consumer) { c.HasDeadLetterMaxSize = false }},
+	{"a paused time with no pause", func(c *Consumer) { c.PausedAtMicros = 1 }},
 }
 
 func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {
@@ -207,6 +210,32 @@ func TestTheConsumersOfAStreamCountInTheSizeOfItsDefinition(t *testing.T) {
 		}
 		if e, ok := errors.AsType[*dberr.Error](err); err != nil && (!ok || e.Reason() != reasons.SizeLimitExceeded) {
 			t.Errorf("CheckDefinition of a stream with %d consumers = %v, want SIZE_LIMIT_EXCEEDED", c.n, err)
+		}
+	}
+}
+
+// The paused time of a Consumer and of a Queue has a fixed size in the
+// definition, so the definition of a PAUSE has the same size at any time:
+// the commit writes it with the commit time in place of the time that the
+// statement held.
+func TestThePausedTimeHasAFixedSize(t *testing.T) {
+	sizes := map[string]map[int]bool{"consumer": {}, "queue": {}}
+	for _, at := range []int64{1, 1_796_115_600_000_000, math.MaxInt64, -1} {
+		c := newConsumer(7)
+		c.Paused, c.PausedAtMicros = true, at
+		q := newQueue(7)
+		q.Paused, q.PausedAtMicros = true, at
+		for kind, d := range map[string]Descriptor{"consumer": c, "queue": q} {
+			value, err := EncodeDescriptor(d)
+			if err != nil {
+				t.Fatalf("EncodeDescriptor of a %s paused at %d: %v", kind, at, err)
+			}
+			sizes[kind][len(value)] = true
+		}
+	}
+	for kind, s := range sizes {
+		if len(s) != 1 {
+			t.Errorf("the definitions of a paused %s have the sizes %v, want one size", kind, s)
 		}
 	}
 }

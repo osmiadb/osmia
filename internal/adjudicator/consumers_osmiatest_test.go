@@ -676,3 +676,14 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	}
 	e2.checkConsumer(t, c2)
 }
+
+// The defect consumer_delivers_while_paused makes a paused Consumer deliver
+// the events that wait, and the check of the pause finds it.
+func TestDefectConsumerDeliversWhilePaused(t *testing.T) {
+	testport.SetDefect("consumer_delivers_while_paused", true)
+	t.Cleanup(func() { testport.SetDefect("consumer_delivers_while_paused", false) })
+	e, c, _ := pausedConsumer(t)
+	if got := e.deliver(t, c, 10); len(got) == 0 {
+		t.Fatal("with the defect, the paused consumer delivered nothing, want the event that waits")
+	}
+}

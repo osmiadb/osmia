@@ -383,6 +383,10 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	if err != nil {
 		return err
 	}
+	resumed, err := resumedDeliveries(sh, mutations)
+	if err != nil {
+		return err
+	}
 	req := commitrequest.Request{
 		Snapshot:       sh.log.CommittedLSN(),
 		Writes:         writes,
@@ -425,6 +429,12 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		// The change can add a Consumer, or change where it starts, and
 		// the pass of the transitions backfills it.
 		s.node.transitions.wake()
+		// A resumed Consumer or Queue delivers the events that waited
+		// while it was paused to the workers that are connected already:
+		// no new event and no new credit wakes them.
+		if len(resumed) > 0 {
+			s.node.consumers.ready(sh, resumed)
+		}
 		return nil
 	}
 }
@@ -489,6 +499,67 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 		}
 	}
 	return out, nil
+}
+
+// resumedDeliveries returns the IDs of the Consumers and the Queues that
+// mutations resume on sh: each put of the definition of one that is not
+// paused over a definition in the state of sh that is.
+func resumedDeliveries(sh *shardUnit, mutations []logentry.Mutation) (ids []uint64, err error) {
+	var v *statemachine.View
+	defer func() {
+		if v != nil {
+			err = errors.Join(err, v.Close())
+		}
+	}()
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		d, err := catalog.DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, err
+		}
+		if paused, ok := deliveryPaused(d); !ok || paused {
+			continue
+		}
+		if v == nil {
+			if v, err = sh.machine.Views().View(); err != nil {
+				return nil, err
+			}
+		}
+		old, found, err := v.Get(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		od, err := catalog.DecodeDescriptor(id, old)
+		if err != nil {
+			return nil, err
+		}
+		if paused, _ := deliveryPaused(od); paused {
+			ids = append(ids, uint64(id))
+		}
+	}
+	return ids, nil
+}
+
+// deliveryPaused reports whether d, the definition of a Consumer or a
+// Queue, is paused. ok is false for the definition of another object.
+func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		return d.Paused, true
+	case *catalog.Queue:
+		return d.Paused, true
+	}
+	return false, false
 }
 
 // isDefinition reports whether m puts the definition of a table, a Stream,

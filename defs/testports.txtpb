@@ -447,6 +447,11 @@ names {
   description: "`REDRIVE` moves an event back from the DLQ with the `redrive_count` that it had in the DLQ, so the count misses the `REDRIVE`"
 }
 names {
+  name: "consumer_delivers_while_paused"
+  port: PORT_DEFECT
+  description: "A decision of the deliveries of a paused Consumer or Queue delivers its events as if it were not paused"
+}
+names {
   name: "cpart_seal_drops_a_row"
   port: PORT_DEFECT
   description: "A seal of the Columnar Store leaves the first row of each tenant out of its `.cpart` file, and still raises the sealed watermark over it"

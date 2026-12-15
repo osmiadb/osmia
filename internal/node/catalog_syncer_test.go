@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -330,4 +331,48 @@ func TestDropMutations(t *testing.T) {
 	if got := dropMutations(&catalog.Namespace{ID: 5}); got != nil {
 		t.Errorf("the drop of a namespace gives %v, want nothing", got)
 	}
+}
+
+// The sync of a catalog resumes a Consumer only when the definition that it
+// puts is not paused, and the definition that the shard has is: a new
+// definition, a definition that stays paused, and one that stays active
+// resume nothing.
+func TestTheSyncResumesTheConsumersThatWerePaused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		def := testStream()
+		def.ID = createStream(t, n, "jobs", *def)
+		active := consumerDef()
+		paused := consumerDef()
+		paused.Paused, paused.PausedAtMicros = true, 1
+		ids := map[string]catalog.ObjectID{
+			"active": createConsumer(t, n, "active", def, "jobs", active),
+			"paused": createConsumer(t, n, "paused", def, "jobs", paused),
+			"held":   createConsumer(t, n, "held", def, "jobs", paused),
+		}
+		put := func(name string, c catalog.Consumer) logentry.Mutation {
+			c.ID, c.Stream, c.StreamSchema, c.StreamName = ids[name], def.ID, catalog.PublicName, "jobs"
+			value, err := catalog.EncodeDescriptor(&c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return logentry.TablePut{Key: catalog.DescriptorKey(c.ID), Value: value}
+		}
+		fresh := active
+		fresh.ID, fresh.Stream, fresh.StreamSchema, fresh.StreamName = 999, def.ID, catalog.PublicName, "jobs"
+		value, err := catalog.EncodeDescriptor(&fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := resumedDeliveries(n.global, []logentry.Mutation{
+			put("active", active), put("paused", active), put("held", paused),
+			logentry.TablePut{Key: catalog.DescriptorKey(999), Value: value},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []uint64{uint64(ids["paused"])}; !slices.Equal(got, want) {
+			t.Fatalf("resumedDeliveries = %v, want %v", got, want)
+		}
+	})
 }

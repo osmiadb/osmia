@@ -40,6 +40,12 @@ type Queue struct {
 	DeadLetterMaxAge     int64
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
+	// Paused is true while PAUSE QUEUE holds the deliveries of the Queue.
+	// PausedAtMicros is the commit time of that PAUSE QUEUE, in
+	// microseconds since the Unix epoch, and 0 when the Queue is not
+	// paused.
+	Paused         bool
+	PausedAtMicros int64
 }
 
 // Object returns the kind and the ID of the Queue.
@@ -80,6 +86,8 @@ func (q *Queue) validate() error {
 	}
 	tenant := q.Schema.HasTenant()
 	switch {
+	case !q.Paused && q.PausedAtMicros != 0:
+		return fmt.Errorf("%s is not paused and has the paused time %d", owner, q.PausedAtMicros)
 	case q.HasMaxSizePerTenant && !tenant:
 		return fmt.Errorf("%s has a max_size_per_tenant and no TENANT KEY", owner)
 	case tenant && (q.MaxInflightPerTenant == 0 || q.MaxInflight != 0):
@@ -115,6 +123,8 @@ func queueMessage(q *Queue) *internalv1.QueueDescriptor {
 		DeadLetterMaxAgeMicros: q.DeadLetterMaxAge,
 		HasDeadLetterMaxSize:   q.HasDeadLetterMaxSize,
 		DeadLetterMaxSizeBytes: q.DeadLetterMaxSize,
+		Paused:                 q.Paused,
+		PausedAtMicros:         q.PausedAtMicros,
 	}
 }
 
@@ -143,5 +153,7 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 		DeadLetterMaxAge:      msg.GetDeadLetterMaxAgeMicros(),
 		HasDeadLetterMaxSize:  msg.GetHasDeadLetterMaxSize(),
 		DeadLetterMaxSize:     msg.GetDeadLetterMaxSizeBytes(),
+		Paused:                msg.GetPaused(),
+		PausedAtMicros:        msg.GetPausedAtMicros(),
 	}, nil
 }

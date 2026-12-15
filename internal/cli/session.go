@@ -298,6 +298,11 @@ func (s *session) run(ctx context.Context, sql string) error {
 		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("an operational control statement acts on the whole instance; run it without --tenant")}
 		}
+		if s.hasPageToken {
+			s.pageToken = ""
+			s.hasPageToken = false
+			return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
+		}
 		if _, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql}); err != nil {
 			return &statementError{err: rpcError("", err)}
 		}

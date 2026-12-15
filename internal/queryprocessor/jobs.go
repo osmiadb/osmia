@@ -137,19 +137,3 @@ func (p *Processor) ControlJob(tn tenant.Key, sql string, params ParamMap) error
 	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as PAUSE JOB
 	return dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
 }
-
-// Control runs the statement sql of operational control, such as PAUSE
-// CONSUMER, with the named parameters params. A request of Control has no
-// tenant ID. This server runs no statement of operational control, so a
-// statement whose parameters pass the checks fails with UNIMPLEMENTED.
-func (p *Processor) Control(sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params)
-	if err != nil {
-		return err
-	}
-	if err := checkParamNames(params, parsed.ParamNames); err != nil {
-		return err
-	}
-	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as PAUSE CONSUMER
-	return dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
-}

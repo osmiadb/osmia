@@ -23,8 +23,8 @@ import (
 // SystemLookup. system.queue_tenants reads the tenant of the Query in the
 // mode 1, and every tenant in the mode 3, which access.ReadQueueTenants
 // finds: the tenants with events that the Queue keeps, visible or
-// scheduled, and the tenants whose events it holds. No Queue is paused: the
-// views show each as 'ACTIVE'.
+// scheduled, and the tenants whose events it holds. The state and the
+// paused time of a Queue are in its definition.
 
 // eachQueue calls fn with the name of the namespace, the name, and the
 // definition of each Queue of the catalog of c, by namespace and then by
@@ -124,12 +124,16 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 		if err != nil {
 			return err
 		}
+		state, pausedAt, err := pauseState(q.ID, q.Paused, q.PausedAtMicros)
+		if err != nil {
+			return err
+		}
 		return yield(systemviews.QueueStatsRow[types.Value]{
 			SchemaName:              types.StringValue(schema),
 			QueueName:               types.StringValue(name),
 			Scope:                   types.StringValue(scopeOf(&q.Schema)),
-			State:                   types.StringValue(consumerActive),
-			PausedAt:                types.Null(),
+			State:                   state,
+			PausedAt:                pausedAt,
 			WorkerCount:             types.Uint64Value(workers(c, q.ID)),
 			PendingCount:            types.Uint64Value(counts.pending),
 			InflightCount:           types.Uint64Value(counts.inflight()),

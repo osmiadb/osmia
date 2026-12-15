@@ -37,7 +37,7 @@ func TestTheMetricsOfTheDeliveriesReadTheConsumersAndTheQueues(t *testing.T) {
 			BlockedOrderingKeys: 1, DeadLetterEvents: 6, DeadLetterSizeBytes: 60, Delivered: 7, Acked: 8, Naked: 9, Deferred: 17, Termed: 10, Expired: 11,
 			DeadLetteredMaxDeliver: 12, DeadLetteredMaxDefer: 18, DeadLetteredTerm: 13, DroppedUnconsumed: 14, DeadLetterDropped: 15, Redriven: 16,
 		},
-		{ObjectType: ObjectQueue, SchemaName: "public", ObjectName: "idle"},
+		{ObjectType: ObjectQueue, SchemaName: "public", ObjectName: "idle", Paused: true},
 	}
 	var readErr error
 	r.ObserveDeliveries(func() ([]Delivery, error) { return deliveries, readErr })
@@ -71,6 +71,7 @@ func TestTheMetricsOfTheDeliveriesReadTheConsumersAndTheQueues(t *testing.T) {
 		w("osmia_dead_letter_dropped_events_total", "") + " 15",
 		w("osmia_redriven_events_total", "") + " 16",
 		series("osmia_delivery_workers", ObjectQueue, "idle", "") + " 0",
+		series("osmia_delivery_paused", ObjectQueue, "idle", "") + " 1",
 	} {
 		name := want[:strings.LastIndex(want, " ")]
 		if got := scrapeLine(t, r, name); got != want {

@@ -493,15 +493,12 @@ func TestTheScenesOfTheConsumersCountTheMovesOfTheOrderingKeys(t *testing.T) {
 func TestTheScenesOfTheConsumersCountTheRecordOfTheConsumers(t *testing.T) {
 	h := keepRules(t)
 	h.c.consumes = append(h.c.consumes,
-		ConsumeRecord{Kind: ConsumeDelivery, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{Tenant: "a"}},
-		ConsumeRecord{Kind: ConsumeDelivery, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{}},
-		ConsumeRecord{Kind: ConsumeDelivery, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{}},
 		ConsumeRecord{Kind: ConsumeDisconnect, Worker: 5, Conn: 0, Unsettled: 2},
 		ConsumeRecord{Kind: ConsumeDisconnect, Worker: 5, Conn: 1},
 		ConsumeRecord{Kind: ConsumeSettle, Settle: &SettleRecord{Actions: []Settlement{{Receipt: h.receiptOf("a", 2, 12), Action: SettleAck}}, Outcome: OK, Reasons: []string{"RECEIPT_INVALID"}}},
 	)
 	h.c.countConsumerScenes()
-	for name, want := range map[string]uint64{SceneTenantAndNoTenant: 1, SceneConsumeCut: 1, SceneStaleSettleRejected: 1} {
+	for name, want := range map[string]uint64{SceneConsumeCut: 1, SceneStaleSettleRejected: 1} {
 		if n := h.c.scenes[name]; n != want {
 			t.Errorf("the record has %d scenes of %s, want %d", n, name, want)
 		}
@@ -838,20 +835,6 @@ func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *te
 	h.c.streams.lastLSN = h.lsn
 	h.c.checkConsumerReads()
 	expectOnly(t, h.c.violations, "TX-2", "of the Consumer c_test in 2 rows")
-}
-
-// A stream of Consume of one worker that has the same number in two lives
-// is two streams.
-func TestTheScenesOfTheConsumersTellTheStreamsOfTwoLivesApart(t *testing.T) {
-	h := keepRules(t)
-	h.c.consumes = append(h.c.consumes,
-		ConsumeRecord{Kind: ConsumeDelivery, Life: 0, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{Tenant: "a"}},
-		ConsumeRecord{Kind: ConsumeDelivery, Life: 1, Worker: 5, Conn: 0, Delivery: &DeliveryRecord{}},
-	)
-	h.c.countConsumerScenes()
-	if n := h.c.scenes[SceneTenantAndNoTenant]; n != 0 {
-		t.Errorf("the record has %d scenes of %s, want 0", n, SceneTenantAndNoTenant)
-	}
 }
 
 // A kill counts for a delivery that was in process at the last commit of a

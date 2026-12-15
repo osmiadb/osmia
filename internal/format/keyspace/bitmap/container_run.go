@@ -136,7 +136,7 @@ func (rc *runContainer) forEachRun(fn func(start, lenMinus1 uint16) bool) {
 func (rc *runContainer) rangeCardinality(lo, hi uint16) int {
 	n := 0
 	for _, r := range rc.runs {
-		s, e := max(uint32(r.start), uint32(lo)), min(r.end(), uint32(hi))
+		s, e := max(r.start, lo), min(r.start+r.lenMinus1, hi)
 		if s <= e {
 			n += int(e-s) + 1
 		}

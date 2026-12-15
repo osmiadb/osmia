@@ -532,8 +532,10 @@ func sealFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachin
 	fill := rowFill(def, cols, pos)
 	seq := sealCount.Add(1)
 	var last []byte
+	seen := false
 	return func(r *columnar.Row, key, value []byte) (bool, error) {
-		first := last == nil || !bytes.Equal(last, r.EncTenant)
+		first := !seen || !bytes.Equal(last, r.EncTenant)
+		seen = true
 		last = append(last[:0], r.EncTenant...)
 		if first && defectOn(defectSealDropsARow) {
 			return false, nil

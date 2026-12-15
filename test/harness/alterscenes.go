@@ -252,7 +252,7 @@ func writesRows(op Op, name string) bool {
 		}
 		switch s := p.Statement.(type) {
 		case *syntax.Insert:
-			return s.Table.Name.Name == name
+			return s.Table != nil && s.Table.Name.Name == name
 		case *syntax.Update:
 			return s.Table.Name.Name == name
 		}

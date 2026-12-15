@@ -407,7 +407,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		done := markNow()
 		msg := res.GetMessage()
 		d := &DeliveryRecord{
-			Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: msg.GetTenant().GetId(),
+			Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: deliveryTenant(msg),
 			OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(),
 			Tag: payloadTag(deliveredPayload(msg)),
 		}

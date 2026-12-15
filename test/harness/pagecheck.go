@@ -817,7 +817,7 @@ func opMutatesTable(stmts []syntax.Statement, table string) bool {
 	for _, s := range stmts {
 		switch s := s.(type) {
 		case *syntax.Insert:
-			if s.Table.Name.Name == table {
+			if s.Table != nil && s.Table.Name.Name == table {
 				return true
 			}
 		case *syntax.Update:

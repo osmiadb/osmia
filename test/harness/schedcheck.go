@@ -33,12 +33,18 @@ import (
 //     scheduled before its entry, or that its batch emitted and that is not
 //     visible at its commit, and its entry deletes the event from the
 //     scheduled index; an event that a CANCEL canceled never becomes
-//     visible. A CANCEL whose receipt names an event that became visible,
+//     visible. A CANCEL NAMED deletes the scheduled event of its name, of
+//     its target and of the tenant of its batch. A CANCEL whose receipt
+//     names an event that became visible,
 //     that a CANCEL canceled, or that an entry deleted, does not commit. At
 //     each committed entry, at most one scheduled event of a Stream and a
 //     tenant, or of a Stream and no tenant, has a name, and an EMIT with a
 //     name that a scheduled event holds emits no event. A receipt that a
-//     commit or a read gives names its event.
+//     commit or a read gives names its event. An entry without a batch
+//     writes the key of a scheduled event again only for a lone Extend of
+//     its receipt, which moves its visible_at to the leader time of the entry
+//     plus the period of its VISIBLE AFTER, and each lone Extend that
+//     succeeded extended its event in a committed entry.
 //   - TX-2: an event whose visible_at is after its commit time is scheduled
 //     by its entry, and the others are visible at it; an entry without a
 //     batch deletes a scheduled event only to make it visible. A read of
@@ -83,6 +89,9 @@ func (c *txChecker) putSchedKey(lsn logentry.LSN, i int, shard string, m logentr
 	case ce == nil || ce.stream != logentry.StreamID(stream) || ce.shard != shard:
 		c.add("TX-2", "the committed entry at LSN %d writes the key %x of the scheduled index by event ID, which names no event that an entry appended to stream %d of the shard %q", lsn, m.Key, stream, shard)
 		return
+	case ce.schedAt != 0 && ce.unschedAt == 0 && i < 0 && sc.extended[id] < sc.extends[id]+sc.unknownExtends[id]:
+		c.checkExtended(lsn, ce, v)
+		return
 	case ce.schedAt != 0:
 		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
 		return
@@ -108,6 +117,63 @@ func (c *txChecker) putSchedKey(lsn logentry.LSN, i int, shard string, m logentr
 	}
 }
 
+// readExtends reads the lone extensions with Extend of the scheduled events
+// of the record of the Consumers: those that succeeded, and those whose
+// outcome is unknown.
+func (sc *streamChecker) readExtends(consumes []ConsumeRecord) {
+	sc.extends, sc.unknownExtends, sc.extended = map[[16]byte]int{}, map[[16]byte]int{}, map[[16]byte]int{}
+	for _, rc := range consumes {
+		if rc.Kind != ConsumeSettle || rc.Settle == nil {
+			continue
+		}
+		for k, a := range rc.Settle.Actions {
+			r, err := keyspace.DecodeReceipt(a.Receipt)
+			if a.Action != SettleExtendScheduled || err != nil {
+				continue
+			}
+			switch {
+			case rc.Settle.Outcome == Unknown:
+				sc.unknownExtends[r.EventID]++
+			case rc.Settle.Outcome == OK && k < len(rc.Settle.Reasons) && rc.Settle.Reasons[k] == "":
+				sc.extends[r.EventID]++
+			}
+		}
+	}
+}
+
+// checkExtended checks EV-5 on the entry at lsn, without a batch, that
+// writes the key of the scheduled event ce again with the value v, which
+// a lone Extend explains: the event stays as it was, with its receipt, and
+// its visible_at moves to the leader time of the entry plus the period of
+// its VISIBLE AFTER, which is not before the visible_at that it had.
+func (c *txChecker) checkExtended(lsn logentry.LSN, ce *committedEvent, v keyspace.StreamScheduled) {
+	sc := c.streams
+	sc.extended[ce.event.EventID]++
+	old := ce.sched
+	period := ce.event.VisibleAt - ce.event.EmittedAt
+	want := c.leaderTime[lsn].UnixMicro() + period
+	switch {
+	case v.Pos != old.Pos || v.Seq != old.Seq || v.EmittedAt != old.EmittedAt || v.HasName != old.HasName || v.Name != old.Name || v.Token != old.Token:
+		c.add("EV-5", "the committed entry at LSN %d extends the scheduled event %s with another position, sequence number, time, name, or receipt than the event has", lsn, ce.tag())
+	case v.VisibleAt < old.VisibleAt:
+		c.add("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, before its visible_at %d", lsn, ce.tag(), v.VisibleAt, old.VisibleAt)
+	case v.VisibleAt != want:
+		c.add("EV-5", "the committed entry at LSN %d extends the scheduled event %s to the visible_at %d, and its leader time plus the period %d of its VISIBLE AFTER is %d", lsn, ce.tag(), v.VisibleAt, period, want)
+	}
+	ce.sched, ce.extensions = v, append(ce.extensions, v.VisibleAt)
+}
+
+// checkExtends checks EV-5 after every commit: each lone Extend of a
+// scheduled event that succeeded extended it in a committed entry.
+func (c *txChecker) checkExtends() {
+	sc := c.streams
+	for _, id := range slices.SortedFunc(maps.Keys(sc.extends), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		if sc.extended[id] < sc.extends[id] {
+			c.add("EV-5", "%d lone extensions with Extend of the scheduled event %s succeeded, and %d committed entries extended it", sc.extends[id], c.eventTagOf(id), sc.extended[id])
+		}
+	}
+}
+
 // unschedule removes the event ce of the key key from the scheduled index at
 // the entry at lsn of operation i.
 func (sc *streamChecker) unschedule(ce *committedEvent, key string, lsn logentry.LSN, i int, touched map[heldScope]bool, names map[nameScope]bool) {
@@ -124,8 +190,9 @@ func (sc *streamChecker) unschedule(ce *committedEvent, key string, lsn logentry
 // CANCEL canceled it before. An entry without a batch makes an event visible
 // only when it deletes it from the scheduled index.
 func (c *txChecker) checkVisibleAt(lsn logentry.LSN, ce *committedEvent) {
-	if at, ok := c.leaderTime[lsn]; ok && at.UnixMicro() < ce.event.VisibleAt {
-		c.add("EV-5", "the committed entry at LSN %d, with the leader time %d, makes the event %s visible before its visible_at %d", lsn, at.UnixMicro(), ce.tag(), ce.event.VisibleAt)
+	vis := ce.visibleAt()
+	if at, ok := c.leaderTime[lsn]; ok && at.UnixMicro() < vis {
+		c.add("EV-5", "the committed entry at LSN %d, with the leader time %d, makes the event %s visible before its visible_at %d", lsn, at.UnixMicro(), ce.tag(), vis)
 	}
 	if ce.canceledAt != 0 {
 		c.add("EV-5", "the committed entry at LSN %d makes the event %s visible, which the CANCEL of operation %d canceled at LSN %d", lsn, ce.tag(), c.ops[ce.canceledBy].ID, ce.canceledAt)
@@ -231,7 +298,8 @@ func (c *txChecker) lastBatchBefore(lsn logentry.LSN) logentry.LSN {
 
 // checkEmitted checks the event ce that the entry at lsn of operation i
 // appended with the visibility v: its visible_at (EV-5), whether the entry
-// schedules it or makes it visible (TX-2), and its name (EV-5). cuts are the
+// schedules it or makes it visible, or keeps it out of its Stream for an
+// INSERT INTO dead_letters() (TX-2), and its name (EV-5). cuts are the
 // truncations of the batch.
 func (c *txChecker) checkEmitted(lsn logentry.LSN, i int, ce *committedEvent, v wantVis, cuts []truncation) {
 	op := c.ops[i]
@@ -254,6 +322,11 @@ func (c *txChecker) checkEmitted(lsn logentry.LSN, i int, ce *committedEvent, v 
 	cut := slices.ContainsFunc(cuts, func(t truncation) bool { return t.covers(c.streams.names[ce.stream], ev) })
 	if ev.VisibleAt > ev.EmittedAt && ce.schedAt != lsn && ce.canceledAt != lsn && !cut {
 		add("TX-2", "appends the event %s, whose visible_at is after its commit time, and does not schedule it", ce.tag())
+	}
+	// An event that INSERT INTO dead_letters() puts in a DLQ is in that DLQ
+	// alone, and not a part of its Stream.
+	if ce.dlqOf != "" && (ce.heldAt != 0 || ce.schedAt != 0) {
+		add("TX-2", "puts the event %s in the DLQ of %s with INSERT INTO dead_letters(), and writes its key of the index of its Stream", ce.tag(), ce.dlqOf)
 	}
 	if ev.HasName {
 		if other := c.streams.heldBy(nameOf(ce), lsn-1); other != nil && other.unschedAt != lsn {
@@ -290,6 +363,10 @@ func (c *txChecker) checkCancels(lsn logentry.LSN, i int) {
 	for j, s := range c.statements[i] {
 		cs, ok := s.(*syntax.Cancel)
 		if !ok {
+			continue
+		}
+		if cs.Name != nil {
+			c.checkNamedCancel(lsn, i, j, cs, add)
 			continue
 		}
 		text, ok := cancelOf(cs, op.Request.Steps[j].Params)
@@ -337,6 +414,50 @@ func (c *txChecker) checkCancels(lsn logentry.LSN, i int) {
 	}
 }
 
+// checkNamedCancel checks EV-5 on the CANCEL NAMED cs, statement j of
+// operation i, whose entry at lsn committed: the entry deletes from the
+// scheduled index the event of its target and of the tenant of the batch
+// with its name that is scheduled before the entry, or that the batch
+// emitted before the CANCEL, and makes no such event visible. The load
+// cancels by name only an event that its batch emitted (renameOn), whose
+// CANCEL asserts that it cancels one event.
+func (c *txChecker) checkNamedCancel(lsn logentry.LSN, i, j int, cs *syntax.Cancel, add func(format string, args ...any)) {
+	sc := c.streams
+	op := c.ops[i]
+	p, ok := cs.Name.(*syntax.Param)
+	var v Value
+	if ok {
+		v, ok = paramOf(op.Request.Steps[j].Params, p)
+	}
+	if !ok || v.String == nil {
+		add("has the CANCEL %d, whose name is no string that the checks know", j)
+		return
+	}
+	tn := op.Request.Tenant
+	n := nameScope{stream: sc.ids[cs.Target.Name.Name], hasTenant: tn != "", tenant: tn, name: *v.String}
+	ce := sc.heldBy(n, lsn-1)
+	if ce == nil {
+		// The first event of the name that the batch emitted.
+		for _, e := range sc.appended[lsn] {
+			if nameOf(e) == n && e.canceledAt == 0 && (ce == nil || e.pos < ce.pos) {
+				ce = e
+			}
+		}
+	}
+	if ce == nil {
+		add("has the CANCEL %d of the name of no scheduled event, which asserts that it cancels one", j)
+		return
+	}
+	ce.canceledAt, ce.canceledBy = lsn, i
+	sc.namedCancels++
+	switch {
+	case ce.heldAt == lsn:
+		add("has the CANCEL %d of the event %s by its name, and makes the event visible", j, ce.tag())
+	case ce.schedAt != 0 && ce.unschedAt != lsn:
+		add("has the CANCEL %d of the event %s by its name, and keeps the event in the scheduled index", j, ce.tag())
+	}
+}
+
 // receiptNames returns how the receipt text does not name the event ce, or
 // "".
 func receiptNames(text string, ce *committedEvent) string {
@@ -350,7 +471,7 @@ func receiptNames(text string, ce *committedEvent) string {
 		return "names another event"
 	}
 	id, has := r.Tenant.ID()
-	if has != ce.event.HasTenant || id != ce.event.Tenant {
+	if has != ce.event.HasTenant || has && tenantRef(r.Tenant.TypeID(), id) != ce.event.Tenant {
 		return "names another tenant"
 	}
 	if ce.schedAt != 0 && r.Token != ce.sched.Token {

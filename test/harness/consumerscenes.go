@@ -85,6 +85,32 @@ const (
 	// of the tenant deleted the key of the tenant among the tenants whose
 	// SEEK goes on.
 	SceneSeekBackfilled = "consumer_seek_backfilled"
+	// SceneSeekKeptOutOfStream is a SEEK after whose entry its tenant still
+	// has an event that a REDRIVE moved back out of the Stream: an event
+	// that INSERT INTO dead_letters() put in the DLQ.
+	SceneSeekKeptOutOfStream = "consumer_seek_kept_out_of_stream"
+	// SceneDLQInserted is an event that INSERT INTO dead_letters() put in
+	// the DLQ of a Consumer or a Queue.
+	SceneDLQInserted = "consumer_dlq_inserted"
+	// SceneDLQMaxDefer is a move of an event to the DLQ because a DEFER
+	// came at max_defer.
+	SceneDLQMaxDefer = "consumer_dlq_max_defer"
+	// SceneQueueDelivered is a delivery of an event of a Queue to a worker
+	// of one of the workers that share it.
+	SceneQueueDelivered = "queue_delivered"
+	// SceneTenantSubscription is a delivery to a stream of Consume of one
+	// tenant, which SubscribeInit.tenant names.
+	SceneTenantSubscription = "consume_one_tenant"
+	// SceneDeferredHoldsKey is a first delivery of an event of a tenant
+	// while an event of the tenant waits deferred by a DEFER, and another
+	// event of the ordering key of the deferred event waits: the deferred
+	// event holds its ordering key and its place in the limit of the events
+	// in process.
+	SceneDeferredHoldsKey = "consumer_deferred_holds_key"
+	// SceneBackoffAfterExpiry is an end of a delivery whose ack_wait passed,
+	// after which the event waits for its redelivery from retry_delay_min up
+	// to retry_delay_max.
+	SceneBackoffAfterExpiry = "consumer_backoff_after_expiry"
 )
 
 // ConsumerSceneNames are the scenes of the Consumers. A run of many faults
@@ -94,7 +120,8 @@ var ConsumerSceneNames = []string{
 	SceneConsumeCut, SceneDLQLimitDeleted, SceneAlterWhileDelivering, SceneTenantFlood, SceneTenantAtMaxInflight,
 	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneTenantAndNoTenant, SceneStreamSegmentCompacted,
 	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
-	SceneSeekBackfilled,
+	SceneSeekBackfilled, SceneSeekKeptOutOfStream, SceneDLQInserted, SceneDLQMaxDefer, SceneQueueDelivered,
+	SceneTenantSubscription, SceneDeferredHoldsKey, SceneBackoffAfterExpiry,
 }
 
 // floodPending is the number of the events that a tenant has waiting for

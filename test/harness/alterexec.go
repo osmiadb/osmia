@@ -1041,10 +1041,22 @@ func (c *txChecker) checkEventAlters(lsn logentry.LSN, b *batchRun, ch *entryCha
 	written := slices.Concat(slices.Collect(maps.Keys(ch.queues)), slices.Collect(maps.Keys(ch.streams)))
 	slices.Sort(written)
 	for _, id := range written {
-		if _, isQueue := ch.queues[id]; (isQueue || c.model.events.owns(id)) && !explained[id] {
+		if _, isQueue := ch.queues[id]; (isQueue || c.model.events.owns(id)) && !explained[id] && !createdLoadQueue(b, ch, id) {
 			add("TX-2", "writes the definition of the object %d, which no statement of the batch creates or changes", id)
 		}
 	}
+}
+
+// createdLoadQueue reports whether a CREATE QUEUE of a Queue of the load
+// (streamSpecOf) of the batch b, whose entry has the changes ch, creates the
+// object id: the checks of the Streams compare its definition (sameQueue).
+func createdLoadQueue(b *batchRun, ch *entryChanges, id catalog.ObjectID) bool {
+	for name := range b.createdQueues {
+		if ch.streamNames[name] == id {
+			return true
+		}
+	}
+	return false
 }
 
 // sameCreatedEvents returns an error when d is not the definition that the
@@ -1148,17 +1160,48 @@ func (c *txChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []V
 // that the EMIT gives, the DEFAULT of each column that it leaves out, the
 // tenant ID in the TENANT KEY column that it leaves out, NULL in the
 // others, and the values of the generated columns. The CHECK constraints
-// hold for each row. A row that fails returns a failError.
+// hold for each row. A row that fails returns a failError. The rows are the
+// rows of its VALUES, the rows of its FROM, which reads no table, or one row
+// for an EMIT without columns.
 func (c *txChecker) emitRows(t *catalog.Table, s *syntax.Emit, params []Value, tn string) ([][]Value, error) {
 	rules, err := c.model.rulesOf(t)
 	if err != nil {
 		return nil, err
 	}
-	if s.Columns == nil || s.From != nil {
-		return nil, notRunForm("an EMIT without the names of its columns, or with FROM")
+	var tuples [][]func(types.Type) (outcome, error)
+	switch {
+	case s.Columns == nil && s.From == nil:
+		tuples = [][]func(types.Type) (outcome, error){nil}
+	case s.Columns == nil:
+		return nil, notRunForm("an EMIT with FROM and without the names of its columns")
+	case s.From != nil:
+		if len(s.Values) != 1 {
+			return nil, notRunForm("an EMIT with FROM and %d rows of VALUES", len(s.Values))
+		}
+		items := make([]*syntax.SelectItem, len(s.Values[0]))
+		for k, e := range s.Values[0] {
+			items[k] = &syntax.SelectItem{Expr: e}
+		}
+		ins := &syntax.Insert{Columns: s.Columns, Query: &syntax.Query{Selects: []*syntax.Select{{Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}}
+		qr := newQueryRun(func(name string) (*catalog.Table, []keyedRow, error) {
+			return nil, nil, notRunForm("an EMIT with FROM the table %s", name)
+		}, evaluator{params: params, ids: anyVolatile{}})
+		if tuples, err = insertTuples(t, ins, qr.ev); err != nil {
+			return nil, err
+		}
+	default:
+		for _, tuple := range s.Values {
+			fs := make([]func(types.Type) (outcome, error), len(tuple))
+			for k, e := range tuple {
+				fs[k] = func(want types.Type) (outcome, error) {
+					return (&evaluator{params: params, ids: anyVolatile{}}).eval(e, want)
+				}
+			}
+			tuples = append(tuples, fs)
+		}
 	}
 	var out [][]Value
-	for _, tuple := range s.Values {
+	for _, tuple := range tuples {
 		row := make([]Value, len(t.Columns))
 		given := make([]bool, len(t.Columns))
 		for k := range row {
@@ -1179,7 +1222,7 @@ func (c *txChecker) emitRows(t *catalog.Table, s *syntax.Emit, params []Value, t
 			if _, generated := rules.generated[pos]; generated {
 				return nil, notRunForm("an EMIT of the generated column %s", s.Columns[k].Name)
 			}
-			o, err := (&evaluator{params: params, ids: anyVolatile{}}).eval(e, t.Columns[pos].Type)
+			o, err := e(t.Columns[pos].Type)
 			if err != nil {
 				return nil, err
 			}

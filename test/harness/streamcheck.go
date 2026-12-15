@@ -35,8 +35,14 @@ import (
 // check that the entry that creates the Stream gives it these limits.
 //
 //   - TX-2: the committed entry of a batch appends exactly the events of the
-//     EMIT statements and of the structured EmitMutations of the batch, with
-//     their Streams, types, ordering keys, headers, and payloads. An entry
+//     EMIT statements, of the INSERT INTO dead_letters() statements, and of
+//     the structured EmitMutations of the batch, with their Streams, types,
+//     ordering keys, headers, and payloads, and with the value of each typed
+//     column of the definition of the Stream or the Queue: the value of the
+//     row of VALUES or of FROM, its DEFAULT, or the value of its expression
+//     (emitRows). A failed batch whose EMIT breaks the rules of the columns,
+//     or passes the limit of 365 days of VISIBLE AT or VISIBLE AFTER, can
+//     give its error (emitFails). An entry
 //     without a batch appends no event. After the entry of a TRUNCATE STREAM
 //     or a PURGE TENANT, the Stream holds no event of its tenant, or of no
 //     tenant, that an entry before it appended, or that an EMIT before it in
@@ -50,14 +56,19 @@ import (
 //     at some point between them.
 //   - EV-1: no two committed events have the same event ID, and a read and
 //     the answer of a commit give an event the ID, the sequence number, the
-//     times, and the content that its entry gives it. The sequence numbers
+//     times, the content, and the values of the columns that its entry gives
+//     it. The sequence numbers
 //     of the events of a Stream and a tenant, and of a Stream and no tenant,
 //     grow in the commit order.
 //   - EV-9: after each committed entry, the visible and the scheduled
 //     events of a Stream on a shard have at most its max_size bytes, and
 //     those of each tenant at most its max_size_per_tenant. The size of an
 //     event is the bytes of its payload, and of the name and the value of
-//     each header.
+//     each header. The events of a Queue that wait or are in process are in
+//     the state of the Queue, whose limits the checks of the Consumers
+//     check (consumercheck.go).
+//   - EV-5: no event becomes visible more than 365 days after its commit
+//     time, as VISIBLE AT and VISIBLE AFTER take no later time.
 //   - TN-1: the events that the entry of a batch with a tenant ID appends
 //     have that tenant, and those of a batch without one have no tenant. A
 //     read with a tenant ID returns only events of that tenant.
@@ -67,8 +78,9 @@ import (
 //     Such a read returns no event of the tenant that an entry before the
 //     purge appended.
 //
-// The messages name the events by their tags (eventTag), and hold no
-// payload.
+// The checks name the tenant of an event by its tenant ref (tenantRef), as
+// the requests do. The messages name the events by their tags (eventTag),
+// and hold no payload.
 
 // isStreamKey reports whether key is a key of the state of the Streams: of
 // the kinds stream_event, stream_meta, and stream_end.
@@ -128,15 +140,60 @@ func sameStream(s *syntax.CreateStream, d *catalog.Stream) error {
 }
 
 // sameEventColumns returns an error when e is not the definition of the
-// events of the columns of the Stream spec: g, type, and payload, with
-// TENANT KEY (g) unless spec is global.
+// events of the columns of the Stream or the Queue spec: the columns of its
+// shape, with TENANT KEY when its shape has one.
 func sameEventColumns(spec streamSpec, e catalog.EventSchema) error {
 	var names []string
 	for _, c := range e.Columns {
 		names = append(names, c.Name)
 	}
-	if !slices.Equal(names, []string{"g", "type", "payload"}) || e.HasTenant() == spec.global {
-		return fmt.Errorf("the events have the columns %v and the TENANT KEY %v, and the statement gives g, type, and payload, with TENANT KEY %v", names, e.HasTenant(), !spec.global)
+	if !slices.Equal(names, spec.shape.names) || e.HasTenant() == spec.global() {
+		return fmt.Errorf("the events have the columns %v and the TENANT KEY %v, and the statement gives %v, with TENANT KEY %v", names, e.HasTenant(), spec.shape.names, !spec.global())
+	}
+	return nil
+}
+
+// eventsLinkTo reports whether the batch b, whose entry has the changes ch,
+// creates or drops a Stream or a Queue of the load with a link to the table
+// target, whose definition lists the links that name it.
+func (c *txChecker) eventsLinkTo(b *batchRun, ch *entryChanges, target catalog.ObjectID) bool {
+	links := func(e catalog.EventSchema) bool {
+		return slices.ContainsFunc(e.Links, func(l catalog.Link) bool { return l.TargetTable == target })
+	}
+	for name, id := range ch.streamNames {
+		if d := ch.streams[id]; d != nil && links(d.Schema) {
+			return true
+		}
+		if d := ch.queues[id]; d != nil && !isAlterEventsName(name) && links(d.Schema) {
+			return true
+		}
+	}
+	for name := range b.droppedStreams {
+		if t := c.streams.tables[name]; t != nil && slices.ContainsFunc(t.Links, func(l catalog.Link) bool { return l.TargetTable == target }) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameQueue returns an error when d is not the definition that the
+// statement s of the load gives its Queue.
+func sameQueue(s *syntax.CreateQueue, d *catalog.Queue) error {
+	name := s.Name.Name.Name
+	spec, ok := streamSpecOf(name)
+	if !ok || !spec.queue {
+		return fmt.Errorf("the load has no Queue %s", name)
+	}
+	if d == nil {
+		return errors.New("the entry has no definition of the Queue")
+	}
+	if err := sameEventColumns(spec, d.Schema); err != nil {
+		return err
+	}
+	want := spec.qdef
+	want.ID, want.Schema = d.ID, d.Schema
+	if !reflect.DeepEqual(*d, want) {
+		return fmt.Errorf("the definition has the settings %+v, and the statement gives %+v", *d, want)
 	}
 	return nil
 }
@@ -168,19 +225,41 @@ type committedEvent struct {
 	// counted says that the bytes of the event count in the limits of its
 	// Stream: the event is visible or scheduled.
 	counted bool
+	// dlqOf is the name of the Consumer or the Queue whose DLQ INSERT INTO
+	// dead_letters() put the event in, or "".
+	dlqOf string
+	// extensions are the visible_at that the extensions of the event gave
+	// it while it was scheduled, in the commit order.
+	extensions []int64
 }
 
 // tag returns the tag of the event, which begins its payload, for the
 // messages.
 func (e *committedEvent) tag() string {
-	_, payload := eventText(e.event)
-	return payloadTag([]byte(payload))
+	return payloadTag([]byte(e.payload()))
 }
 
-// payload returns the payload of the event, which its columns hold.
+// visibleAt returns the visible_at of the event: of its entry, or of the
+// last extension of the event while it was scheduled.
+func (e *committedEvent) visibleAt() int64 {
+	if n := len(e.extensions); n > 0 {
+		return e.extensions[n-1]
+	}
+	return e.event.VisibleAt
+}
+
+// payload returns the payload of the event, which its columns hold, or the
+// value of its header tagHeader for an event without columns.
 func (e *committedEvent) payload() string {
-	_, payload := eventText(e.event)
-	return payload
+	if _, payload := eventText(e.event); payload != "" {
+		return payload
+	}
+	for _, h := range e.event.Headers {
+		if h.Name == tagHeader {
+			return h.Value
+		}
+	}
+	return ""
 }
 
 // eventText returns the type and the payload of the event e of the load,
@@ -298,6 +377,19 @@ type streamChecker struct {
 	appended map[logentry.LSN][]*committedEvent
 	// lastLSN is the LSN of the last commit.
 	lastLSN logentry.LSN
+	// tables holds the shape of the events of each Stream and each Queue of
+	// the load by its name, as the last entry that created it gives it
+	// (eventTable), and queues the Queues of the load by their IDs.
+	tables map[string]*catalog.Table
+	queues map[logentry.StreamID]bool
+	// namedCancels counts the committed CANCEL statements with NAMED that
+	// canceled an event.
+	namedCancels uint64
+	// extends holds the number of the lone extensions with Extend of each
+	// scheduled event that succeeded, and the number of those whose outcome
+	// is unknown, which readExtends reads, and extended the number of the
+	// committed entries that extended it.
+	extends, unknownExtends, extended map[[16]byte]int
 }
 
 func newStreamChecker() *streamChecker {
@@ -306,13 +398,16 @@ func newStreamChecker() *streamChecker {
 		byID: map[[16]byte]*committedEvent{}, at: map[eventPlace]*committedEvent{},
 		held: map[string]map[string]*committedEvent{}, sched: map[string]map[string]*committedEvent{}, bytes: map[heldScope]uint64{},
 		named: map[nameScope]map[*committedEvent]bool{}, lastSeq: map[seqScope]seqAt{}, appended: map[logentry.LSN][]*committedEvent{},
+		tables: map[string]*catalog.Table{}, queues: map[logentry.StreamID]bool{},
+		extends: map[[16]byte]int{}, unknownExtends: map[[16]byte]int{}, extended: map[[16]byte]int{},
 	}
 }
 
 // wantEvent is an event that a batch emits, as its statements and its
 // EmitMutations give it. step is the statement of an EMIT, or -1 for an
-// EmitMutation. vis is its visibility, which is not a part of the content of
-// the event.
+// EmitMutation. vis is its visibility, and dlqTarget the Consumer or the
+// Queue whose DLQ an INSERT INTO dead_letters() puts the event in, or "":
+// neither is a part of the content of the event.
 type wantEvent struct {
 	stream      string
 	typ         string
@@ -322,8 +417,12 @@ type wantEvent struct {
 	name        string
 	headers     string
 	payload     string
-	step        int
-	vis         wantVis
+	// cols is the text of the values of the columns of the event
+	// (eventValuesText), or "" for an event of an object of the changes.
+	cols      string
+	step      int
+	vis       wantVis
+	dlqTarget string
 }
 
 // wantVis is the visibility of an event that a batch emits: VISIBLE AFTER
@@ -342,10 +441,10 @@ type wantVis struct {
 // give it a receipt.
 func (v wantVis) given() bool { return v.after || v.at }
 
-// content returns w without its step and its visibility, as eventContent
-// gives an event.
+// content returns w without its step, its visibility, and its DLQ, as
+// eventContent gives an event.
 func (w wantEvent) content() wantEvent {
-	w.step, w.vis = -1, wantVis{}
+	w.step, w.vis, w.dlqTarget = -1, wantVis{}, ""
 	return w
 }
 
@@ -364,10 +463,19 @@ func (v wantVis) visibleAt(emitted int64) int64 {
 }
 
 // eventContent returns the content of the event e of the Stream name in the
-// form of a wantEvent, without its step.
-func eventContent(name string, e logentry.StreamEvent) wantEvent {
+// form of a wantEvent, without its step: with the values of its columns as
+// the definition of the Stream decodes them.
+func (sc *streamChecker) eventContent(name string, e logentry.StreamEvent) wantEvent {
 	typ, payload := eventText(e)
 	w := wantEvent{stream: name, typ: typ, hasKey: e.HasOrderingKey, orderingKey: e.OrderingKey, hasName: e.HasName, name: e.Name, payload: payload, step: -1}
+	if t := sc.tables[name]; t != nil {
+		values, err := decodeEventValues(t.Columns, e.Payload)
+		if err != nil {
+			w.cols = fmt.Sprintf("<columns that do not decode: %v>", err)
+		} else {
+			w.cols = eventValuesText(t.Columns, values)
+		}
+	}
 	m := map[string]string{}
 	for _, h := range e.Headers {
 		m[h.Name] = h.Value
@@ -432,15 +540,15 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 				return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 			}
 			w.step = j
+			emits := c.loadEmits
 			if isAlterEventsName(w.stream) {
-				ws, err := c.alterEmits(i, j, w, s, params)
-				if err != nil {
-					return nil, nil, err
-				}
-				out = append(out, ws...)
-				continue
+				emits = c.alterEmits
 			}
-			out = append(out, w)
+			ws, err := emits(i, j, w, s, params)
+			if err != nil {
+				return nil, nil, err
+			}
+			out = append(out, ws...)
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
 			if op.Request.Tenant != "" {
@@ -455,8 +563,16 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 			cuts = append(cuts, truncation{step: j, hasTenant: true, tenant: tn})
 		}
 	}
+	inserts, err := c.dlqInserts(i)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, d := range inserts {
+		out = append(out, d.w)
+	}
 	for _, e := range op.Request.Emits {
 		w := wantEvent{stream: e.Stream, typ: e.Type, hasKey: e.OrderingKey != "", orderingKey: e.OrderingKey, hasName: e.Name != "", name: e.Name, headers: headersText(e.Headers), payload: string(e.Payload), step: -1}
+		w.cols = c.structuredCols(e, op.Request.Tenant)
 		switch {
 		case e.VisibleAt != nil:
 			w.vis = wantVis{at: true, micros: e.VisibleAt.UnixMicro()}
@@ -469,13 +585,106 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 	return out, cuts, nil
 }
 
-// emitOf returns the event of the EMIT s with the parameters params. The
-// load writes each clause of an EMIT with a parameter, and returns the
-// column _receipt, or the columns of committedReturning.
-func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
-	if s.From != nil {
-		return wantEvent{}, notRunForm("an EMIT with FROM")
+// loadEmits returns the events of the EMIT s of a Stream or a Queue of the
+// load with the parameters params, statement j of operation i, as w gives
+// the clauses of the EMIT: for each row of its VALUES or of its FROM, or for
+// the one event of an EMIT without columns, the values of the columns of the
+// definition of the object (emitRows), with the type and the payload of the
+// row. A statement that fails on that definition gives one event that says
+// so, which no committed event has.
+func (c *txChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []Value) ([]wantEvent, error) {
+	op := c.ops[i]
+	t := c.streams.tables[w.stream]
+	if t == nil {
+		w.payload = fmt.Sprintf("<an EMIT to %s, which has no definition>", w.stream)
+		return []wantEvent{w}, nil
 	}
+	rows, err := c.emitRows(t, s, params, op.Request.Tenant)
+	if errors.Is(err, errNotRun) {
+		return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+	}
+	if err != nil {
+		w.payload = fmt.Sprintf("<an EMIT that fails on the definition of %s: %v>", w.stream, err)
+		return []wantEvent{w}, nil
+	}
+	out := make([]wantEvent, len(rows))
+	for k, row := range rows {
+		out[k] = rowEvent(t, w, row)
+	}
+	return out, nil
+}
+
+// emitFails returns the failError of the EMIT s of a Stream or a Queue of
+// the load with the parameters params in a batch of the tenant ref tn, at a
+// state whose leader time is at: a row that breaks a rule of the columns
+// (emitRows), or a VISIBLE AFTER longer than visibleLimit, or a VISIBLE AT
+// later than visibleLimit after at, which the NOW() of the statement can
+// be. It returns nil for an EMIT that does not fail, or of another object.
+func (c *txChecker) emitFails(s *syntax.Emit, params []Value, tn string, at time.Time) error {
+	t := c.streams.tables[s.Stream.Name.Name]
+	if t == nil {
+		return nil
+	}
+	if _, err := c.emitRows(t, s, params, tn); err != nil {
+		if _, ok := errors.AsType[*failError](err); ok {
+			return err
+		}
+		return nil
+	}
+	w, err := emitOf(s, params)
+	if err != nil {
+		return nil
+	}
+	late := w.vis.after && w.vis.micros > visibleLimit.Microseconds() || w.vis.at && w.vis.micros > at.Add(visibleLimit).UnixMicro()
+	if late {
+		return &failError{fails: failInvalid, what: "the time of VISIBLE AT or VISIBLE AFTER of the EMIT"}
+	}
+	return nil
+}
+
+// rowEvent returns w with the values row of the columns of t: its type, its
+// payload, and the text of the values.
+func rowEvent(t *catalog.Table, w wantEvent, row []Value) wantEvent {
+	if k, ok := t.ColumnIndexByName("type"); ok && row[k].String != nil {
+		w.typ = *row[k].String
+	}
+	if k, ok := t.ColumnIndexByName("payload"); ok && row[k].Bytes != nil {
+		b, err := hex.DecodeString(*row[k].Bytes)
+		if err != nil {
+			b = []byte("<a payload that does not decode>")
+		}
+		w.payload = string(b)
+	}
+	w.cols = eventValuesText(t.Columns, row)
+	return w
+}
+
+// structuredCols returns the text of the values of the columns of the event
+// of the structured EmitMutation e of a batch of the tenant ref tn, which
+// gives the type and the payload alone: the other columns take their
+// DEFAULT, their expression, or NULL.
+func (c *txChecker) structuredCols(e Emit, tn string) string {
+	t := c.streams.tables[e.Stream]
+	if t == nil {
+		return ""
+	}
+	p, perr := syntax.Parse("EMIT INTO " + e.Stream + " (type, payload) VALUES ($p1, $p2)")
+	if perr != nil {
+		return fmt.Sprintf("<%v>", perr)
+	}
+	rows, err := c.emitRows(t, p.Statement.(*syntax.Emit), []Value{StringValue(e.Type), BytesValue(e.Payload)}, tn)
+	if err != nil || len(rows) != 1 {
+		return fmt.Sprintf("<an EmitMutation that fails on the definition of %s: %v>", e.Stream, err)
+	}
+	return eventValuesText(t.Columns, rows[0])
+}
+
+// emitOf returns the clauses of the EMIT s with the parameters params, in
+// the form of a wantEvent without the columns of an event, which loadEmits
+// and alterEmits give. The load writes each clause of an EMIT with a
+// parameter, and returns the column _receipt, or the columns of
+// committedReturning.
+func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	text := func(e syntax.Expr, what string) (string, bool, error) {
 		p, ok := e.(*syntax.Param)
 		var v Value
@@ -501,18 +710,6 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	}
 	w := wantEvent{stream: s.Stream.Name.Name, step: -1}
 	var err error
-	// The columns of an EMIT to an object of the changes are for alterEmits.
-	if !isAlterEventsName(w.stream) {
-		if len(s.Values) != 1 || len(s.Columns) != 2 || s.Columns[0].Name != "type" || s.Columns[1].Name != "payload" {
-			return wantEvent{}, notRunForm("an EMIT of other columns than one row of type and payload")
-		}
-		if w.typ, _, err = text(s.Values[0][0], "type"); err != nil {
-			return wantEvent{}, err
-		}
-		if w.payload, _, err = text(s.Values[0][1], "payload"); err != nil {
-			return wantEvent{}, err
-		}
-	}
 	if s.OrderingKey != nil {
 		if w.orderingKey, w.hasKey, err = text(s.OrderingKey, "ORDERING KEY"); err != nil {
 			return wantEvent{}, err
@@ -596,6 +793,16 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 	for name, id := range ch.streamNames {
 		sc.names[logentry.StreamID(id)] = name
 		sc.ids[name] = logentry.StreamID(id)
+		if isAlterEventsName(name) {
+			continue
+		}
+		switch {
+		case ch.streams[id] != nil:
+			sc.tables[name] = eventTable(id, ch.streams[id].Schema)
+		case ch.queues[id] != nil:
+			sc.tables[name] = eventTable(id, ch.queues[id].Schema)
+			sc.queues[logentry.StreamID(id)] = true
+		}
 	}
 	for _, id := range ch.droppedObjects {
 		if name, ok := sc.names[logentry.StreamID(id)]; ok && sc.ids[name] == logentry.StreamID(id) {
@@ -616,6 +823,11 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 			ev, err := logentry.DecodeStreamEvent(data)
 			if err != nil {
 				return fmt.Errorf("the committed entry at LSN %d appends an event that does not decode: %w", lsn, err)
+			}
+			if ev.HasTenant {
+				// The checks name a tenant by its tenant ref, as the
+				// requests do.
+				ev.Tenant = tenantRef(ev.TenantTypeID, ev.Tenant)
 			}
 			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1}
 			appended = append(appended, ce)
@@ -778,6 +990,19 @@ func (c *txChecker) checkNewEvent(ce *committedEvent) {
 	if last, ok := sc.lastSeq[s]; !ok || ce.event.Seq > last.seq {
 		sc.lastSeq[s] = seqAt{seq: ce.event.Seq, lsn: ce.lsn}
 	}
+	// NOW() of the statement of an EMIT is at or before its commit time.
+	if ahead := ce.event.VisibleAt - ce.event.EmittedAt; ahead > visibleLimit.Microseconds() {
+		c.add("EV-5", "the event %s of the committed entry at LSN %d becomes visible %d microseconds after its commit time, more than the %d that VISIBLE AT and VISIBLE AFTER take", ce.tag(), ce.lsn, ahead, visibleLimit.Microseconds())
+	}
+}
+
+// rawTenant returns the tenant ID of the tenant ref ref, without the name of
+// its tenant type.
+func rawTenant(ref string) string {
+	if _, id, found := strings.Cut(ref, tenantRefSep); found {
+		return id
+	}
+	return ref
 }
 
 // describeTenant returns the tenant of an event for a message.
@@ -824,7 +1049,7 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 	}
 	got := map[wantEvent][]*committedEvent{}
 	for _, ce := range appended {
-		w := eventContent(sc.names[ce.stream], ce.event)
+		w := sc.eventContent(sc.names[ce.stream], ce.event)
 		if isAlterEventsName(w.stream) {
 			w = c.alterEventContent(lsn, ce, w)
 		}
@@ -833,9 +1058,9 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(op.Request.Tenant))
 		}
 	}
-	// byStep holds the event of each EMIT of the batch, and vis the
+	// byStep holds the events of each EMIT of the batch, and vis the
 	// visibility of each event that the batch appended.
-	byStep := map[int]*committedEvent{}
+	byStep := map[int][]*committedEvent{}
 	vis := map[*committedEvent]wantVis{}
 	for _, w := range want {
 		key := w.content()
@@ -849,9 +1074,10 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 		ce := got[key][0]
 		got[key] = got[key][1:]
 		if w.step >= 0 {
-			byStep[w.step] = ce
+			byStep[w.step] = append(byStep[w.step], ce)
 		}
 		vis[ce] = w.vis
+		ce.dlqOf = w.dlqTarget
 	}
 	for _, w := range slices.SortedFunc(maps.Keys(got), func(a, b wantEvent) int { return strings.Compare(a.payload, b.payload) }) {
 		for _, ce := range got[w] {
@@ -872,10 +1098,12 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 				}
 			}
 		}
-		for step, ce := range byStep {
-			live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
-			if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
-				add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], describeTenant(t.hasTenant, t.tenant))
+		for step, ces := range byStep {
+			for _, ce := range ces {
+				live := ce.heldAt != 0 && ce.removedAt == 0 || ce.schedAt != 0 && ce.unschedAt == 0
+				if step < t.step && live && t.covers(sc.names[ce.stream], ce.event) {
+					add("TX-2", "has the EMIT %d of the event %s before the statement %d, which deletes the events of the Stream %s %s, and the Stream holds the event after the entry", step, ce.tag(), t.step, sc.names[ce.stream], describeTenant(t.hasTenant, t.tenant))
+				}
 			}
 		}
 	}
@@ -1030,15 +1258,21 @@ func (c *txChecker) checkReturnedReceipts(done []int) {
 func (c *txChecker) checkReturnedReceiptsAt(i int, lsn logentry.LSN, res []StepResult, add func(invariant, format string, args ...any)) {
 	sc := c.streams
 	op := c.ops[i]
+	want, _, err := c.batchEvents(i)
+	if err != nil {
+		return
+	}
 	for j, s := range c.statements[i] {
 		e, ok := s.(*syntax.Emit)
 		if !ok || len(e.Returning) == 0 {
 			continue
 		}
-		w, err := emitOf(e, op.Request.Steps[j].Params)
-		if err != nil {
+		// The load returns the columns of an EMIT of one event.
+		k := slices.IndexFunc(want, func(w wantEvent) bool { return w.step == j })
+		if k < 0 || slices.IndexFunc(want[k+1:], func(w wantEvent) bool { return w.step == j }) >= 0 {
 			continue
 		}
+		w := want[k]
 		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return ce.payload() == w.payload })
 		rows := res[j].Rows
 		width := 1
@@ -1141,22 +1375,37 @@ type readEvent struct {
 	headers   string
 	payload   string
 	receipt   string
+	// cols is the text of the values of the columns of the definition of
+	// the Stream that the read returned, by their names (namedValuesText).
+	cols string
 }
 
-// readEvents returns the events of the result res of a read of a Stream, with
-// their receipts for a read of its scheduled events.
-func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
+// readEvents returns the events of the result res of a read of a Stream
+// whose events have the columns of t, with their receipts for a read of its
+// scheduled events. A Stream without the columns type, g, and payload gives
+// its events none.
+func readEvents(res StepResult, t *catalog.Table, scheduled bool) ([]readEvent, error) {
 	col := func(name string) int {
 		return slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == name })
 	}
 	idx := map[string]int{}
-	names := []string{"_event_id", "_seq", "_emitted_at", "_visible_at", "type", "g", "_ordering_key", "_name", "_headers", "payload"}
+	names := []string{"_event_id", "_seq", "_emitted_at", "_visible_at", "_ordering_key", "_name", "_headers"}
 	if scheduled {
 		names = append(names, "_receipt")
 	}
 	for _, name := range names {
 		if idx[name] = col(name); idx[name] < 0 {
 			return nil, fmt.Errorf("the result has no column %s", name)
+		}
+	}
+	for _, name := range []string{"type", "g", "payload"} {
+		idx[name] = col(name)
+	}
+	var defined []string
+	if t != nil {
+		for _, c := range t.Columns {
+			defined = append(defined, c.Name)
+			idx[c.Name] = col(c.Name)
 		}
 	}
 	optional := func(v Value) (bool, string, error) {
@@ -1181,7 +1430,12 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 	var out []readEvent
 	for _, row := range res.Rows {
 		var e readEvent
-		get := func(name string) Value { return row[idx[name]] }
+		get := func(name string) Value {
+			if idx[name] < 0 {
+				return NullValue()
+			}
+			return row[idx[name]]
+		}
 		if v := get("_event_id"); v.UUID != nil {
 			id, perr := uuidvalue.Parse(*v.UUID)
 			if perr != nil {
@@ -1205,7 +1459,7 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 		}
 		if v := get("type"); v.String != nil {
 			e.typ = *v.String
-		} else {
+		} else if idx["type"] >= 0 {
 			return nil, errors.New("the type is not a STRING")
 		}
 		if e.hasTenant, e.tenant, err = optional(get("g")); err != nil {
@@ -1237,17 +1491,32 @@ func readEvents(res StepResult, scheduled bool) ([]readEvent, error) {
 				return nil, err
 			}
 			e.payload = string(b)
-		} else {
+		} else if idx["payload"] >= 0 {
 			return nil, errors.New("the payload is not BYTES")
 		}
+		var values []Value
+		for _, name := range defined {
+			values = append(values, get(name))
+		}
+		e.cols = namedValuesText(defined, values)
 		out = append(out, e)
 	}
 	return out, nil
 }
 
+// namedValuesText returns the text of the values of the columns names, by
+// their names, which a read and a committed event compare.
+func namedValuesText(names []string, values []Value) string {
+	var b strings.Builder
+	for k, name := range names {
+		fmt.Fprintf(&b, "%s=%s;", name, rowText([]Value{values[k]}))
+	}
+	return b.String()
+}
+
 // sameEvent reports how the event e that a read returned differs from the
-// committed event ce, or "".
-func sameEvent(e readEvent, ce *committedEvent) string {
+// committed event ce, whose Stream has the columns of t, or "".
+func sameEvent(e readEvent, ce *committedEvent, t *catalog.Table) string {
 	ev := ce.event
 	evType, evPayload := eventText(ev)
 	headers := map[string]string{}
@@ -1257,13 +1526,32 @@ func sameEvent(e readEvent, ce *committedEvent) string {
 	switch {
 	case e.seq != ev.Seq:
 		return fmt.Sprintf("the sequence number %d, and its entry gives it %d", e.seq, ev.Seq)
-	case e.emitted != ev.EmittedAt || e.visible != ev.VisibleAt:
+	case e.emitted != ev.EmittedAt || e.visible != ev.VisibleAt && !slices.Contains(ce.extensions, e.visible):
 		return fmt.Sprintf("the emitted_at %d and the visible_at %d, and its entry gives it %d and %d", e.emitted, e.visible, ev.EmittedAt, ev.VisibleAt)
 	case e.typ != evType, e.hasKey != ev.HasOrderingKey, e.key != ev.OrderingKey, e.hasName != ev.HasName, e.name != ev.Name,
 		e.headers != headersText(headers), e.payload != evPayload:
 		return "another type, ordering key, name, headers, or payload than its entry gives it"
-	case e.hasTenant != ev.HasTenant || e.tenant != ev.Tenant:
+	case e.hasTenant != ev.HasTenant || e.tenant != rawTenant(ev.Tenant):
 		return fmt.Sprintf("%s, and its entry gives it %s", describeTenant(e.hasTenant, e.tenant), describeTenant(ev.HasTenant, ev.Tenant))
+	}
+	if t == nil {
+		return ""
+	}
+	values, err := decodeEventValues(t.Columns, ev.Payload)
+	if err != nil {
+		return fmt.Sprintf("columns that do not decode on the definition of its Stream: %v", err)
+	}
+	var names []string
+	for k, c := range t.Columns {
+		names = append(names, c.Name)
+		if c.Name == "g" && ev.HasTenant {
+			// A read gives the tenant ID of the column g, which the checks
+			// compare above.
+			values[k] = StringValue(rawTenant(ev.Tenant))
+		}
+	}
+	if want := namedValuesText(names, values); e.cols != want {
+		return fmt.Sprintf("the columns %s, and its entry gives it %s", e.cols, want)
 	}
 	return ""
 }
@@ -1292,7 +1580,7 @@ func (c *txChecker) checkStreamReads() error {
 				}
 				continue
 			}
-			read, err := readEvents(res[j], scheduled)
+			read, err := readEvents(res[j], sc.tables[name], scheduled)
 			if err != nil {
 				c.add("", "statement %d of operation %d reads the Stream %s, and its result is not events: %v", j, op.ID, name, err)
 				continue
@@ -1310,7 +1598,7 @@ func (c *txChecker) checkStreamReads() error {
 					continue
 				}
 				seen[ce] = true
-				if diff := sameEvent(e, ce); diff != "" {
+				if diff := sameEvent(e, ce, sc.tables[name]); diff != "" {
 					c.add("EV-1", "statement %d of operation %d reads the event %s of the committed entry at LSN %d with %s", j, op.ID, ce.tag(), ce.lsn, diff)
 				}
 				if sc.names[ce.stream] != name {

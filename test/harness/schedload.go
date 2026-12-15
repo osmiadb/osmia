@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -35,8 +36,9 @@ import (
 //     seq, emitted_at, visible_at, and receipt, which the commit gives,
 //   - a Transaction that emits an event with a name of its own, with ON
 //     CONFLICT IGNORE and RETURNING receipt, and then in CommitTx.steps
-//     cancels it with the receipt and emits an event with the same name,
-//     with ON CONFLICT IGNORE and the RETURNING of the commit,
+//     cancels it with the receipt, or with CANCEL NAMED and its name, and
+//     emits an event with the same name, with ON CONFLICT IGNORE and the
+//     RETURNING of the commit,
 //   - a batch that emits an event with a name, with ON CONFLICT REJECT or
 //     IGNORE, or without ON CONFLICT,
 //   - a Query that reads the scheduled events with scheduled_events(), on
@@ -56,10 +58,13 @@ import (
 // that it emits its event as in the run, and the checks do not compare the
 // result of an EMIT with RETURNING.
 //
-// The setup emits an event with the first name to the Stream of the
+// An event without a name has NAMED NULL now and then, which gives it no
+// name. The setup emits an event with the first name to the Stream of the
 // scheduled events, for each tenant (setupEvents). Before
 // its other requests, worker 0 sends the requests of schedSetupOps, which
-// meet the defects of the scheduled events. In about one load in
+// meet the defects of the scheduled events, cancel scheduled events of
+// ev_q by receipt and by name, and probe the limits of the values of an
+// EMIT (limitProbes). In about one load in
 // dropOneIn, in the second half of the requests of a worker, the load drops
 // the Stream of the scheduled events and creates it again, in one batch or
 // in two.
@@ -106,9 +111,11 @@ type visibility struct {
 	at    time.Time
 	soon  time.Duration
 	// name is the name of NAMED, or "". conflict is the ON CONFLICT of the
-	// name, or 0 for none.
+	// name, or 0 for none. nullName says NAMED NULL, which gives the event no
+	// name, with the ON CONFLICT of conflict.
 	name     string
 	conflict syntax.EmitConflict
+	nullName bool
 	// receipt says RETURNING _receipt, and committed RETURNING _seq,
 	// _emitted_at, _visible_at, _receipt: the columns that the commit gives,
 	// which only a batch and CommitTx.steps return.
@@ -116,9 +123,10 @@ type visibility struct {
 }
 
 // clause writes the clauses of the visibility of an EMIT after its HEADERS,
-// and their parameters. at is the index of the parameter that the client
-// sets at the send, and ok says that there is one.
-func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bool) {
+// and their parameters, and its RETURNING unless the EMIT has FROM, whose
+// clauses come before its RETURNING. at is the index of the parameter that
+// the client sets at the send, and ok says that there is one.
+func (v visibility) clause(sql *strings.Builder, params *[]Value, from bool) (at int, ok bool) {
 	switch v.kind {
 	case visNone:
 	case visAfter:
@@ -133,9 +141,13 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bo
 		at, ok = len(*params), true
 		*params = append(*params, NullValue())
 	}
-	if v.name != "" {
+	if v.name != "" || v.nullName && v.kind != visNone {
 		sql.WriteString(" NAMED " + mark(len(*params)))
-		*params = append(*params, StringValue(v.name))
+		name := StringValue(v.name)
+		if v.name == "" {
+			name = NullValue()
+		}
+		*params = append(*params, name)
 		switch v.conflict {
 		case syntax.ConflictReject:
 			sql.WriteString(" ON CONFLICT REJECT")
@@ -144,6 +156,7 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bo
 		}
 	}
 	switch {
+	case from:
 	case v.committed:
 		sql.WriteString(" RETURNING " + committedReturning)
 	case v.receipt:
@@ -274,8 +287,22 @@ var pastTime = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 const farAfter = 300 * 24 * time.Hour
 
 // schedVisibility returns the visibility of an event without a name, with
-// the random numbers of rng.
+// the random numbers of rng. One in nullNameOneIn has NAMED NULL, which
+// gives it no name.
 func schedVisibility(rng *rand.Rand) visibility {
+	v := schedTime(rng)
+	if v.kind != visSoon && rng.IntN(nullNameOneIn) == 0 {
+		v.nullName, v.conflict = true, syntax.EmitConflict(rng.IntN(3))
+	}
+	return v
+}
+
+// nullNameOneIn says how often an event without a name has NAMED NULL.
+const nullNameOneIn = 6
+
+// schedTime returns the time of the visibility of an event without a name,
+// with the random numbers of rng.
+func schedTime(rng *rand.Rand) visibility {
 	switch k := rng.IntN(100); {
 	case k < 40:
 		return visibility{kind: visAfter, after: time.Millisecond + time.Duration(rng.Int64N(int64(shortAfter)))}
@@ -402,9 +429,14 @@ func (p *planner) cancelKeptOp(tn string) txOp {
 // is visible at the commit has a receipt that is not valid then, so the
 // commit fails.
 func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
+	return p.emitCancelOn(rng, tn, schedStream, vis)
+}
+
+// emitCancelOn is emitCancelOp with the Stream or the Queue target.
+func (p *planner) emitCancelOn(rng *rand.Rand, tn, target string, vis visibility) txOp {
 	events := p.events(rng, tn, 1, false)
 	vis.receipt = true
-	events[0].stream, events[0].structured, events[0].vis = schedStream, false, vis
+	events[0].stream, events[0].structured, events[0].vis, events[0].join = target, false, vis, false
 	steps, _, soon := p.emitStepsSoon(tn, events)
 	p.markers++
 	marker := markerStepIn(tn, p.markers)
@@ -413,7 +445,7 @@ func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(r)}}, marker}, false
+		return []Step{{SQL: "CANCEL ON " + target + " RECEIPT $p1", Params: []Value{StringValue(r)}}, marker}, false
 	}}
 }
 
@@ -443,6 +475,13 @@ func (p *planner) emitCommitOp(rng *rand.Rand, tn string) txOp {
 // CONFLICT IGNORE and RETURNING seq, emitted_at, visible_at, and receipt.
 // The CANCEL releases the name, so the second EMIT emits its event.
 func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
+	return p.renameOn(rng, tn, schedStream, rng.IntN(2) == 0)
+}
+
+// renameOn is renameOp with the Stream or the Queue target. With named, the
+// CANCEL names the event by its name with CANCEL ON <target> NAMED, and
+// asserts that it cancels one event.
+func (p *planner) renameOn(rng *rand.Rand, tn, target string, named bool) txOp {
 	p.markers++
 	name := fmt.Sprintf("%s.own.%d", markerEventName, p.markers)
 	marker := markerStepIn(tn, p.markers)
@@ -454,9 +493,15 @@ func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
 		}
 		vis.name, vis.conflict = name, syntax.ConflictIgnore
 		vis.receipt, vis.committed = k == 0, k == 1
-		events[k].stream, events[k].structured, events[k].vis = schedStream, false, vis
+		events[k].stream, events[k].structured, events[k].vis, events[k].join = target, false, vis, false
 	}
 	steps, _, _ := p.emitStepsSoon(tn, events)
+	if named {
+		cancel := Step{SQL: "CANCEL ON " + target + " NAMED $p1", Params: []Value{StringValue(name)}, Assert: &Assert{Kind: AssertEq, N: 1}}
+		return txOp{method: MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []StepResult) ([]Step, bool) {
+			return []Step{cancel, steps[1], marker}, false
+		}}
+	}
 	return txOp{method: MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []StepResult) ([]Step, bool) {
 		r, ok := firstReceipt(res)
 		if !ok {
@@ -535,12 +580,50 @@ func (p *planner) schedSetupOps(rng *rand.Rand) []txOp {
 	events[0].stream, events[0].structured = schedStream, false
 	events[0].vis = visibility{kind: visAfter, after: time.Hour, name: eventNames[0], conflict: syntax.ConflictIgnore}
 	steps, _ := p.emitSteps(tn, events)
-	return []txOp{
+	return append([]txOp{
 		{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)},
 		p.emitCancelOp(rng, tn, visibility{kind: visAfter, after: time.Hour}),
 		p.emitCancelOp(rng, tn, visibility{kind: visAt, at: pastTime}),
 		p.emitCommitOp(rng, tn),
 		p.renameOp(rng, tn),
+		p.renameOn(rng, tn, schedStream, true),
+		p.renameOn(rng, tn, queueName, true),
+		p.emitCancelOn(rng, tn, queueName, visibility{kind: visAfter, after: time.Hour}),
+	}, p.limitProbes(rng, tn)...)
+}
+
+// visibleLimit is the longest time from NOW() at which VISIBLE AT and
+// VISIBLE AFTER make an event visible.
+const visibleLimit = 365 * 24 * time.Hour
+
+// limitProbes returns the batches of the tenant tn that emit at the limits
+// of the values of an EMIT, with the random numbers of rng: VISIBLE AFTER
+// visibleLimit, which commits, VISIBLE AT a time an hour before the limit
+// of the clock of the client, which commits on a server whose clock is
+// within an hour of it, VISIBLE AFTER a microsecond past the limit and
+// VISIBLE AT a day past it, which fail with INVALID_VALUE, and an event whose
+// n breaks the CHECK constraint of its Stream, which fails with
+// CHECK_VIOLATION. Each that fails has the reason in its failsWith.
+func (p *planner) limitProbes(rng *rand.Rand, tn string) []txOp {
+	probe := func(vis visibility, n int64, failsWith string) txOp {
+		events := p.events(rng, tn, 1, false)
+		e := &events[0]
+		e.stream, e.structured, e.join, e.vis = schedStream, false, false, vis
+		if n < 0 {
+			e.cols = []colValue{{name: "n", v: Int64Value(n)}}
+		}
+		steps, _, soon := p.emitStepsSoon(tn, events)
+		op := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), failsWith: failsWith}
+		op.sched = &schedFill{soon: soon}
+		return op
+	}
+	invalid := reasons.InvalidValue.Reason()
+	return []txOp{
+		probe(visibility{kind: visAfter, after: visibleLimit}, 0, ""),
+		probe(visibility{kind: visSoon, soon: visibleLimit - time.Hour}, 0, ""),
+		probe(visibility{kind: visAfter, after: visibleLimit + time.Microsecond}, 0, invalid),
+		probe(visibility{kind: visSoon, soon: visibleLimit + 24*time.Hour}, 0, invalid),
+		probe(visibility{}, -1, reasons.CheckViolation.Reason()),
 	}
 }
 

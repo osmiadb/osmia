@@ -855,6 +855,9 @@ func writeKindsByTable(steps []Step) map[string]writeKindFlags {
 		var ins, upd, anyUpd, del bool
 		switch st := p.Statement.(type) {
 		case *syntax.Insert:
+			if st.Table == nil {
+				continue
+			}
 			name, ins = st.Table.Name.Name, true
 		case *syntax.Update:
 			name, anyUpd = st.Table.Name.Name, true

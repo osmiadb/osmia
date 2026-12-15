@@ -641,6 +641,7 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 			{SQL: createTenantType},
 			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TYPE " + nomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
 			{SQL: globalKeepSpec.create()},
 		}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{

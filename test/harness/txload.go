@@ -1712,6 +1712,14 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 // statements. After a cut of its connections, the client connects again for
 // its next request.
 func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *recorder) (Outcome, string, *Response, error) {
+	end, ver, err := c.sendOpEnd(ctx, life, w, p, rec)
+	return Outcome(end.Type), ver, end.Response, err
+}
+
+// sendOpEnd sends the request p as sendOp does, and returns the end of the
+// request that it records, with the reason of its error, and the catalog
+// version header.
+func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *recorder) (Event, string, error) {
 	req := &Request{
 		Method:            p.method,
 		EntryPoint:        c.entry,
@@ -1738,7 +1746,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 	}
 	op, err := rec.request(w, req)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("worker %d: record the start of a request: %w", w, err)
+		return Event{}, "", fmt.Errorf("worker %d: record the start of a request: %w", w, err)
 	}
 	var end Event
 	var ver string
@@ -1768,18 +1776,18 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		end, err = c.sendRequest(ctx, req, p)
 	}
 	if err != nil {
-		return "", "", nil, fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+		return Event{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 	}
 	rec.answer(op, w, end)
 	if end.Cut {
 		if err := c.reconnect(); err != nil {
-			return "", "", nil, fmt.Errorf("worker %d, operation %d: %w", w, op, err)
+			return Event{}, "", fmt.Errorf("worker %d, operation %d: %w", w, op, err)
 		}
 	}
 	if end.Response != nil && end.Response.CatalogVersion != "" {
 		ver = end.Response.CatalogVersion
 	}
-	return Outcome(end.Type), ver, end.Response, nil
+	return end, ver, nil
 }
 
 // sendPageWalk executes a multi-page Query walk or a multi-step paginated

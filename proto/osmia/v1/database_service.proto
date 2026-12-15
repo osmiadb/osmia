@@ -120,6 +120,7 @@ message QueryRequest {
   string tag = 4;             // Optional. A name that identifies the operation.
   uint32 page_size = 5;       // Optional. The maximum number of rows in one page. 0 disables pagination.
   string page_token = 6;      // Optional. An opaque token from a previous page response.
+  string fence_token = 8;     // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 
   reserved 2;
 }
@@ -147,6 +148,7 @@ message BeginTx {
   string tag = 4;              // Optional. A name that identifies the operation.
   bool read_only = 5;          // The transaction only reads its snapshot.
   bytes idempotency_fingerprint = 6;  // Optional. 0 to 64 bytes that the record of idempotency_key compares.
+  string fence_token = 7;      // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 }
 
 message CommitTx {
@@ -190,6 +192,10 @@ message ExecuteTxRequest {
 
   // The server checks the steps and commits nothing.
   bool dry_run = 11;
+
+  // Optional. The fence token of the fenced tenant. A request without
+  // tenant must leave it empty.
+  string fence_token = 12;
 
   reserved 3, 4, 5, 8;
 }
@@ -296,6 +302,7 @@ message StartJobRequest {
   google.protobuf.Duration idempotency_ttl = 5;   // If omitted, 1 hour. The maximum is 7 days.
   string tag = 6;                   // Optional. A name that identifies the operation.
   bool dry_run = 7;                 // The server checks the statement and registers no job.
+  string fence_token = 8;           // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 }
 
 message StartJobResponse {
@@ -307,6 +314,7 @@ message ControlJobRequest {
   TenantKey tenant = 1;             // The tenant of a job of one tenant. Omit it for any other job.
   string sql = 2;                   // One statement of the class job_control.
   map<string, Value> params = 3;
+  string fence_token = 4;           // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 }
 
 message ControlJobResponse {

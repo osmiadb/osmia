@@ -422,6 +422,23 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "force")
 		}
 		list("purge-tenant", items...)
+	case *FenceTenant:
+		items := []any{}
+		if n.Replace != nil {
+			items = append(items, "(replace "+dump(n.Replace)+")")
+		}
+		if n.Force {
+			items = append(items, "force")
+		}
+		list("fence-tenant", items...)
+	case *UnfenceTenant:
+		items := []any{}
+		if n.Force {
+			items = append(items, "force")
+		}
+		list("unfence-tenant", items...)
+	case *SetAutoIncrement:
+		list("set-auto-increment", n.Table, n.Column, n.Value)
 	case *CreateStream:
 		list("create-stream", eventItems(n.IfNotExists, n.Name, &n.EventDef)...)
 	case *CreateQueue:

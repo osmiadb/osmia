@@ -700,10 +700,45 @@ func isStreamKind(k keys.Kind) bool {
 	return k == keys.StreamEvent || k == keys.StreamMeta || k == keys.ConsumerState
 }
 
+// isCounterKind reports whether the keys of k are the counters of a table.
+// The counters of a table without a tenant column are on the Global Shard
+// alone: the projection of the SHARED tables holds their rows, and no
+// counter.
+func isCounterKind(k keys.Kind) bool {
+	return k == keys.AutoIncrement || k == keys.RowIdCounter
+}
+
+// noTenantShard returns the snapshot that holds the keys of the kind k of
+// the table tableID, which has no tenant column: the Global Shard for its
+// counters when the view has it, and shared otherwise.
+func (mv *MultiView) noTenantShard(k keys.Kind, tableID uint64) (*shardSnap, error) {
+	if isCounterKind(k) && mv.global != nil {
+		return mv.global, nil
+	}
+	if mv.shared == nil {
+		return nil, fmt.Errorf("no snapshot was opened for the table %d without a tenant column", tableID)
+	}
+	return mv.shared, nil
+}
+
+// fenceShard returns the shard of key, the key of the fence of a tenant:
+// the Data Shard of the tenant, or nil for a view of ShardViews whose shard
+// is another. Every key of a fence has a tenant.
+func (mv *MultiView) fenceShard(key []byte) (*shardSnap, error) {
+	kt, err := keyspace.DecodeTenantFenceKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if !kt.HasTenant() {
+		return nil, fmt.Errorf("a key of the kind %s has no tenant ID", keys.TenantFence.Name())
+	}
+	return mv.viewShard(kt)
+}
+
 // singleTenantRange checks whether [lower, upper) falls strictly within one
-// tenant's span of a TENANT KEY table of the tenant type typeID or of a
-// Stream, returning that tenant in O(1). typeID is 0 for the keys of a
-// Stream, which hold their tenant type.
+// tenant's span of a TENANT KEY table of the tenant type typeID, of a
+// Stream, or of the fences, returning that tenant in O(1). typeID is 0 for
+// the keys of a Stream and of the fences, which hold their tenant type.
 func singleTenantRange(k keys.Kind, lower, upper []byte, typeID uint64) (keyspace.Tenant, bool) {
 	if upper == nil {
 		return keyspace.Tenant{}, false
@@ -773,6 +808,11 @@ func singleTenantRange(k keys.Kind, lower, upper []byte, typeID uint64) (keyspac
 		consumerID, kt, _, err = keyspace.DecodeConsumerStatePrefix(lower)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.ConsumerStateSpan(consumerID, kt.Scope())
+		}
+	case keys.TenantFence:
+		kt, err = keyspace.DecodeTenantFenceKey(lower)
+		if err == nil && kt.HasTenant() {
+			span, err = keyspace.TenantFenceSpan(kt.Scope())
 		}
 	default:
 		return keyspace.Tenant{}, false
@@ -908,6 +948,9 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	if isStreamKind(kind) {
 		return mv.streamShardForKey(kind, key)
 	}
+	if kind == keys.TenantFence {
+		return mv.fenceShard(key)
+	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
 			return mv.global, nil
@@ -923,10 +966,7 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 		return nil, err
 	}
 	if typ == 0 {
-		if mv.shared == nil {
-			return nil, fmt.Errorf("no snapshot was opened for the table %d without a tenant column", tableID)
-		}
-		return mv.shared, nil
+		return mv.noTenantShard(kind, tableID)
 	}
 	var kt keyspace.Tenant
 	switch kind {

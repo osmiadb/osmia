@@ -201,9 +201,9 @@ ORDER BY w._seq ASC;
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
 | `_state` | `STRING` | `'PENDING'`（待機）、`'INFLIGHT'`（配信中）、`'RETRY_WAITING'`（再配信待ち）、または `'DEFERRED'`（先送り待ち） |
-| `_delivered_at` | `Nullable(TIMESTAMP)` | 直近の配信時刻。まだ配信されていない `'PENDING'`（`REDRIVE` や `SEEK CONSUMER` で待機に戻ったものを含む）では `NULL` |
+| `_delivered_at` | `Nullable(TIMESTAMP)` | 直近の配信時刻。`'PENDING'`（まだ配信されていないもの、および `REDRIVE`、`SEEK CONSUMER`、`FENCE TENANT` で待機に戻ったもの）では `NULL` |
 | `_due_at` | `Nullable(TIMESTAMP)` | 現在の状態における時間遷移の予定時刻。`'INFLIGHT'` では現在の `ack_wait` 期限（`EXTEND` 反映後）、`'RETRY_WAITING'` では再配信バックオフまたは `NAK ... DELAY` が明ける時刻、`'DEFERRED'` では `DEFER ... DELAY` が明ける時刻、`'PENDING'` では `NULL` |
-| `_deliver_count` | `UINT64` | これまでに配信した回数（先送り後の再配信を除く。`'PENDING'` では `0`） |
+| `_deliver_count` | `UINT64` | これまでに配信した回数（先送り後の再配信を除く。`'PENDING'` では `0`。ただし `FENCE TENANT` で配信中から待機に戻ったイベントは、戻る前の回数から `1` 減らした値を保つ） |
 | `_defer_count` | `UINT64` | これまでに `DEFER` で先送りした回数（初期値および `REDRIVE`・`SEEK CONSUMER` によるリセット後は `0`） |
 | `_redrive_count` | `UINT64` | これまでに `REDRIVE` で DLQ から戻された回数（`SEEK CONSUMER` で待機に戻ると `0`） |
 | `_last_error` | `Nullable(STRING)` | 直近の `NAK` または `DEFER` で付けた理由（`REDRIVE` 後も保持され、`SEEK CONSUMER` で待機に戻ると `NULL`。一度も付いていなければ `NULL`） |

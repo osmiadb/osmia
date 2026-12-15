@@ -133,7 +133,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
 }
 
 // The kinds of the list, in the order of the list.
@@ -144,64 +144,67 @@ var (
 	Update                 = Kind{4}  // UPDATE
 	Delete                 = Kind{5}  // DELETE
 	TruncateTable          = Kind{6}  // TRUNCATE TABLE
-	Emit                   = Kind{7}  // EMIT
-	Cancel                 = Kind{8}  // CANCEL
-	Ack                    = Kind{9}  // ACK
-	Nak                    = Kind{10} // NAK
-	Defer                  = Kind{11} // DEFER
-	Term                   = Kind{12} // TERM
-	InsertIntoDeadLetters  = Kind{13} // INSERT INTO dead_letters()
-	RedriveFromDeadLetters = Kind{14} // REDRIVE FROM dead_letters()
-	DeleteFromDeadLetters  = Kind{15} // DELETE FROM dead_letters()
-	SeekConsumer           = Kind{16} // SEEK CONSUMER
-	TruncateStream         = Kind{17} // TRUNCATE STREAM
-	TruncateQueue          = Kind{18} // TRUNCATE QUEUE
-	TriggerSchedule        = Kind{19} // TRIGGER SCHEDULE
-	PurgeTenant            = Kind{20} // PURGE TENANT
-	CreateSchema           = Kind{21} // CREATE SCHEMA
-	DropSchema             = Kind{22} // DROP SCHEMA
-	CreateType             = Kind{23} // CREATE TYPE
-	DropType               = Kind{24} // DROP TYPE
-	CreateTable            = Kind{25} // CREATE TABLE
-	AlterTable             = Kind{26} // ALTER TABLE
-	DropTable              = Kind{27} // DROP TABLE
-	CreateStream           = Kind{28} // CREATE STREAM
-	AlterStream            = Kind{29} // ALTER STREAM
-	DropStream             = Kind{30} // DROP STREAM
-	CreateQueue            = Kind{31} // CREATE QUEUE
-	AlterQueue             = Kind{32} // ALTER QUEUE
-	DropQueue              = Kind{33} // DROP QUEUE
-	CreateConsumer         = Kind{34} // CREATE CONSUMER
-	AlterConsumer          = Kind{35} // ALTER CONSUMER
-	DropConsumer           = Kind{36} // DROP CONSUMER
-	CreateSchedule         = Kind{37} // CREATE SCHEDULE
-	AlterSchedule          = Kind{38} // ALTER SCHEDULE
-	DropSchedule           = Kind{39} // DROP SCHEDULE
-	CreateRole             = Kind{40} // CREATE ROLE
-	DropRole               = Kind{41} // DROP ROLE
-	Grant                  = Kind{42} // GRANT
-	Revoke                 = Kind{43} // REVOKE
-	CreateToken            = Kind{44} // CREATE TOKEN
-	DropToken              = Kind{45} // DROP TOKEN
-	CreateTokenIssuer      = Kind{46} // CREATE TOKEN ISSUER
-	AlterTokenIssuer       = Kind{47} // ALTER TOKEN ISSUER
-	DropTokenIssuer        = Kind{48} // DROP TOKEN ISSUER
-	StartJob               = Kind{49} // START JOB
-	PauseJob               = Kind{50} // PAUSE JOB
-	ResumeJob              = Kind{51} // RESUME JOB
-	KillJob                = Kind{52} // KILL JOB
-	PauseConsumer          = Kind{53} // PAUSE CONSUMER
-	ResumeConsumer         = Kind{54} // RESUME CONSUMER
-	PauseQueue             = Kind{55} // PAUSE QUEUE
-	ResumeQueue            = Kind{56} // RESUME QUEUE
-	PauseSchedule          = Kind{57} // PAUSE SCHEDULE
-	ResumeSchedule         = Kind{58} // RESUME SCHEDULE
-	KillQuery              = Kind{59} // KILL QUERY
-	AlterCluster           = Kind{60} // ALTER CLUSTER
-	Begin                  = Kind{61} // BEGIN
-	Commit                 = Kind{62} // COMMIT
-	Rollback               = Kind{63} // ROLLBACK
-	ExtendOn               = Kind{64} // EXTEND ON
+	SetAutoIncrement       = Kind{7}  // SET AUTO_INCREMENT
+	Emit                   = Kind{8}  // EMIT
+	Cancel                 = Kind{9}  // CANCEL
+	Ack                    = Kind{10} // ACK
+	Nak                    = Kind{11} // NAK
+	Defer                  = Kind{12} // DEFER
+	Term                   = Kind{13} // TERM
+	InsertIntoDeadLetters  = Kind{14} // INSERT INTO dead_letters()
+	RedriveFromDeadLetters = Kind{15} // REDRIVE FROM dead_letters()
+	DeleteFromDeadLetters  = Kind{16} // DELETE FROM dead_letters()
+	SeekConsumer           = Kind{17} // SEEK CONSUMER
+	TruncateStream         = Kind{18} // TRUNCATE STREAM
+	TruncateQueue          = Kind{19} // TRUNCATE QUEUE
+	TriggerSchedule        = Kind{20} // TRIGGER SCHEDULE
+	PurgeTenant            = Kind{21} // PURGE TENANT
+	FenceTenant            = Kind{22} // FENCE TENANT
+	UnfenceTenant          = Kind{23} // UNFENCE TENANT
+	CreateSchema           = Kind{24} // CREATE SCHEMA
+	DropSchema             = Kind{25} // DROP SCHEMA
+	CreateType             = Kind{26} // CREATE TYPE
+	DropType               = Kind{27} // DROP TYPE
+	CreateTable            = Kind{28} // CREATE TABLE
+	AlterTable             = Kind{29} // ALTER TABLE
+	DropTable              = Kind{30} // DROP TABLE
+	CreateStream           = Kind{31} // CREATE STREAM
+	AlterStream            = Kind{32} // ALTER STREAM
+	DropStream             = Kind{33} // DROP STREAM
+	CreateQueue            = Kind{34} // CREATE QUEUE
+	AlterQueue             = Kind{35} // ALTER QUEUE
+	DropQueue              = Kind{36} // DROP QUEUE
+	CreateConsumer         = Kind{37} // CREATE CONSUMER
+	AlterConsumer          = Kind{38} // ALTER CONSUMER
+	DropConsumer           = Kind{39} // DROP CONSUMER
+	CreateSchedule         = Kind{40} // CREATE SCHEDULE
+	AlterSchedule          = Kind{41} // ALTER SCHEDULE
+	DropSchedule           = Kind{42} // DROP SCHEDULE
+	CreateRole             = Kind{43} // CREATE ROLE
+	DropRole               = Kind{44} // DROP ROLE
+	Grant                  = Kind{45} // GRANT
+	Revoke                 = Kind{46} // REVOKE
+	CreateToken            = Kind{47} // CREATE TOKEN
+	DropToken              = Kind{48} // DROP TOKEN
+	CreateTokenIssuer      = Kind{49} // CREATE TOKEN ISSUER
+	AlterTokenIssuer       = Kind{50} // ALTER TOKEN ISSUER
+	DropTokenIssuer        = Kind{51} // DROP TOKEN ISSUER
+	StartJob               = Kind{52} // START JOB
+	PauseJob               = Kind{53} // PAUSE JOB
+	ResumeJob              = Kind{54} // RESUME JOB
+	KillJob                = Kind{55} // KILL JOB
+	PauseConsumer          = Kind{56} // PAUSE CONSUMER
+	ResumeConsumer         = Kind{57} // RESUME CONSUMER
+	PauseQueue             = Kind{58} // PAUSE QUEUE
+	ResumeQueue            = Kind{59} // RESUME QUEUE
+	PauseSchedule          = Kind{60} // PAUSE SCHEDULE
+	ResumeSchedule         = Kind{61} // RESUME SCHEDULE
+	KillQuery              = Kind{62} // KILL QUERY
+	AlterCluster           = Kind{63} // ALTER CLUSTER
+	Begin                  = Kind{64} // BEGIN
+	Commit                 = Kind{65} // COMMIT
+	Rollback               = Kind{66} // ROLLBACK
+	ExtendOn               = Kind{67} // EXTEND ON
 )
 
 // Handlers is the code that handles the statements. It has one method for
@@ -219,6 +222,8 @@ type Handlers[H any] interface {
 	Delete(k Kind) H
 	// TruncateTable returns what handles TRUNCATE TABLE.
 	TruncateTable(k Kind) H
+	// SetAutoIncrement returns what handles SET AUTO_INCREMENT.
+	SetAutoIncrement(k Kind) H
 	// Emit returns what handles EMIT.
 	Emit(k Kind) H
 	// Cancel returns what handles CANCEL.
@@ -247,6 +252,10 @@ type Handlers[H any] interface {
 	TriggerSchedule(k Kind) H
 	// PurgeTenant returns what handles PURGE TENANT.
 	PurgeTenant(k Kind) H
+	// FenceTenant returns what handles FENCE TENANT.
+	FenceTenant(k Kind) H
+	// UnfenceTenant returns what handles UNFENCE TENANT.
+	UnfenceTenant(k Kind) H
 	// CreateSchema returns what handles CREATE SCHEMA.
 	CreateSchema(k Kind) H
 	// DropSchema returns what handles DROP SCHEMA.
@@ -346,64 +355,67 @@ func NewTable[H any](impl Handlers[H]) Table[H] {
 	t.h[4] = impl.Update(Update)
 	t.h[5] = impl.Delete(Delete)
 	t.h[6] = impl.TruncateTable(TruncateTable)
-	t.h[7] = impl.Emit(Emit)
-	t.h[8] = impl.Cancel(Cancel)
-	t.h[9] = impl.Ack(Ack)
-	t.h[10] = impl.Nak(Nak)
-	t.h[11] = impl.Defer(Defer)
-	t.h[12] = impl.Term(Term)
-	t.h[13] = impl.InsertIntoDeadLetters(InsertIntoDeadLetters)
-	t.h[14] = impl.RedriveFromDeadLetters(RedriveFromDeadLetters)
-	t.h[15] = impl.DeleteFromDeadLetters(DeleteFromDeadLetters)
-	t.h[16] = impl.SeekConsumer(SeekConsumer)
-	t.h[17] = impl.TruncateStream(TruncateStream)
-	t.h[18] = impl.TruncateQueue(TruncateQueue)
-	t.h[19] = impl.TriggerSchedule(TriggerSchedule)
-	t.h[20] = impl.PurgeTenant(PurgeTenant)
-	t.h[21] = impl.CreateSchema(CreateSchema)
-	t.h[22] = impl.DropSchema(DropSchema)
-	t.h[23] = impl.CreateType(CreateType)
-	t.h[24] = impl.DropType(DropType)
-	t.h[25] = impl.CreateTable(CreateTable)
-	t.h[26] = impl.AlterTable(AlterTable)
-	t.h[27] = impl.DropTable(DropTable)
-	t.h[28] = impl.CreateStream(CreateStream)
-	t.h[29] = impl.AlterStream(AlterStream)
-	t.h[30] = impl.DropStream(DropStream)
-	t.h[31] = impl.CreateQueue(CreateQueue)
-	t.h[32] = impl.AlterQueue(AlterQueue)
-	t.h[33] = impl.DropQueue(DropQueue)
-	t.h[34] = impl.CreateConsumer(CreateConsumer)
-	t.h[35] = impl.AlterConsumer(AlterConsumer)
-	t.h[36] = impl.DropConsumer(DropConsumer)
-	t.h[37] = impl.CreateSchedule(CreateSchedule)
-	t.h[38] = impl.AlterSchedule(AlterSchedule)
-	t.h[39] = impl.DropSchedule(DropSchedule)
-	t.h[40] = impl.CreateRole(CreateRole)
-	t.h[41] = impl.DropRole(DropRole)
-	t.h[42] = impl.Grant(Grant)
-	t.h[43] = impl.Revoke(Revoke)
-	t.h[44] = impl.CreateToken(CreateToken)
-	t.h[45] = impl.DropToken(DropToken)
-	t.h[46] = impl.CreateTokenIssuer(CreateTokenIssuer)
-	t.h[47] = impl.AlterTokenIssuer(AlterTokenIssuer)
-	t.h[48] = impl.DropTokenIssuer(DropTokenIssuer)
-	t.h[49] = impl.StartJob(StartJob)
-	t.h[50] = impl.PauseJob(PauseJob)
-	t.h[51] = impl.ResumeJob(ResumeJob)
-	t.h[52] = impl.KillJob(KillJob)
-	t.h[53] = impl.PauseConsumer(PauseConsumer)
-	t.h[54] = impl.ResumeConsumer(ResumeConsumer)
-	t.h[55] = impl.PauseQueue(PauseQueue)
-	t.h[56] = impl.ResumeQueue(ResumeQueue)
-	t.h[57] = impl.PauseSchedule(PauseSchedule)
-	t.h[58] = impl.ResumeSchedule(ResumeSchedule)
-	t.h[59] = impl.KillQuery(KillQuery)
-	t.h[60] = impl.AlterCluster(AlterCluster)
-	t.h[61] = impl.Begin(Begin)
-	t.h[62] = impl.Commit(Commit)
-	t.h[63] = impl.Rollback(Rollback)
-	t.h[64] = impl.ExtendOn(ExtendOn)
+	t.h[7] = impl.SetAutoIncrement(SetAutoIncrement)
+	t.h[8] = impl.Emit(Emit)
+	t.h[9] = impl.Cancel(Cancel)
+	t.h[10] = impl.Ack(Ack)
+	t.h[11] = impl.Nak(Nak)
+	t.h[12] = impl.Defer(Defer)
+	t.h[13] = impl.Term(Term)
+	t.h[14] = impl.InsertIntoDeadLetters(InsertIntoDeadLetters)
+	t.h[15] = impl.RedriveFromDeadLetters(RedriveFromDeadLetters)
+	t.h[16] = impl.DeleteFromDeadLetters(DeleteFromDeadLetters)
+	t.h[17] = impl.SeekConsumer(SeekConsumer)
+	t.h[18] = impl.TruncateStream(TruncateStream)
+	t.h[19] = impl.TruncateQueue(TruncateQueue)
+	t.h[20] = impl.TriggerSchedule(TriggerSchedule)
+	t.h[21] = impl.PurgeTenant(PurgeTenant)
+	t.h[22] = impl.FenceTenant(FenceTenant)
+	t.h[23] = impl.UnfenceTenant(UnfenceTenant)
+	t.h[24] = impl.CreateSchema(CreateSchema)
+	t.h[25] = impl.DropSchema(DropSchema)
+	t.h[26] = impl.CreateType(CreateType)
+	t.h[27] = impl.DropType(DropType)
+	t.h[28] = impl.CreateTable(CreateTable)
+	t.h[29] = impl.AlterTable(AlterTable)
+	t.h[30] = impl.DropTable(DropTable)
+	t.h[31] = impl.CreateStream(CreateStream)
+	t.h[32] = impl.AlterStream(AlterStream)
+	t.h[33] = impl.DropStream(DropStream)
+	t.h[34] = impl.CreateQueue(CreateQueue)
+	t.h[35] = impl.AlterQueue(AlterQueue)
+	t.h[36] = impl.DropQueue(DropQueue)
+	t.h[37] = impl.CreateConsumer(CreateConsumer)
+	t.h[38] = impl.AlterConsumer(AlterConsumer)
+	t.h[39] = impl.DropConsumer(DropConsumer)
+	t.h[40] = impl.CreateSchedule(CreateSchedule)
+	t.h[41] = impl.AlterSchedule(AlterSchedule)
+	t.h[42] = impl.DropSchedule(DropSchedule)
+	t.h[43] = impl.CreateRole(CreateRole)
+	t.h[44] = impl.DropRole(DropRole)
+	t.h[45] = impl.Grant(Grant)
+	t.h[46] = impl.Revoke(Revoke)
+	t.h[47] = impl.CreateToken(CreateToken)
+	t.h[48] = impl.DropToken(DropToken)
+	t.h[49] = impl.CreateTokenIssuer(CreateTokenIssuer)
+	t.h[50] = impl.AlterTokenIssuer(AlterTokenIssuer)
+	t.h[51] = impl.DropTokenIssuer(DropTokenIssuer)
+	t.h[52] = impl.StartJob(StartJob)
+	t.h[53] = impl.PauseJob(PauseJob)
+	t.h[54] = impl.ResumeJob(ResumeJob)
+	t.h[55] = impl.KillJob(KillJob)
+	t.h[56] = impl.PauseConsumer(PauseConsumer)
+	t.h[57] = impl.ResumeConsumer(ResumeConsumer)
+	t.h[58] = impl.PauseQueue(PauseQueue)
+	t.h[59] = impl.ResumeQueue(ResumeQueue)
+	t.h[60] = impl.PauseSchedule(PauseSchedule)
+	t.h[61] = impl.ResumeSchedule(ResumeSchedule)
+	t.h[62] = impl.KillQuery(KillQuery)
+	t.h[63] = impl.AlterCluster(AlterCluster)
+	t.h[64] = impl.Begin(Begin)
+	t.h[65] = impl.Commit(Commit)
+	t.h[66] = impl.Rollback(Rollback)
+	t.h[67] = impl.ExtendOn(ExtendOn)
 	return t
 }
 
@@ -436,6 +448,7 @@ var kindTable = [...]kindEntry{
 	{name: "UPDATE", class: Class{2}, hasCount: true},
 	{name: "DELETE", class: Class{2}, hasCount: true},
 	{name: "TRUNCATE TABLE", class: Class{2}, hasCount: false},
+	{name: "SET AUTO_INCREMENT", class: Class{2}, hasCount: false},
 	{name: "EMIT", class: Class{3}, hasCount: true},
 	{name: "CANCEL", class: Class{3}, hasCount: true},
 	{name: "ACK", class: Class{3}, hasCount: false},
@@ -450,6 +463,8 @@ var kindTable = [...]kindEntry{
 	{name: "TRUNCATE QUEUE", class: Class{3}, hasCount: false},
 	{name: "TRIGGER SCHEDULE", class: Class{3}, hasCount: true},
 	{name: "PURGE TENANT", class: Class{4}, hasCount: false},
+	{name: "FENCE TENANT", class: Class{4}, hasCount: false},
+	{name: "UNFENCE TENANT", class: Class{4}, hasCount: false},
 	{name: "CREATE SCHEMA", class: Class{5}, hasCount: false},
 	{name: "DROP SCHEMA", class: Class{5}, hasCount: false},
 	{name: "CREATE TYPE", class: Class{5}, hasCount: false},

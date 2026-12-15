@@ -20,8 +20,9 @@ import (
 var statementIdents = []string{"Kind", "Class", "Rpc", "All", "Handlers", "NewTable", "Table"}
 
 // statementNameRE matches the name of a statement: keywords in upper case,
-// separated by one space, and a table function in lower case with "()".
-var statementNameRE = regexp.MustCompile(`^[A-Z]+( ([A-Z]+|[a-z][a-z0-9]*(_[a-z0-9]+)*\(\)))*$`)
+// separated by one space, and a table function in lower case with "()". An
+// underscore joins the words of one keyword, as in AUTO_INCREMENT.
+var statementNameRE = regexp.MustCompile(`^[A-Z]+(_[A-Z]+)*( ([A-Z]+(_[A-Z]+)*|[a-z][a-z0-9]*(_[a-z0-9]+)*\(\)))*$`)
 
 // statementList is the list of the statements that defgen has read and
 // checked.

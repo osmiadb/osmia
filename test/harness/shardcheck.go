@@ -605,6 +605,20 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			if shardID != shardmap.GlobalID {
 				vs = append(vs, shardViolation("SH-1", "schedule_state key %x is on shard %q (%s), want %q", key, shardID, where, shardmap.GlobalID))
 			}
+		case bytes.HasPrefix(key, keys.TenantFence.Tag()):
+			tn, derr := keyspace.DecodeTenantFenceKey(key)
+			if derr != nil {
+				vs = append(vs, shardViolation("SH-1", "shard %q (%s) has the tenant_fence key %x, which does not decode: %v", shardID, where, key, derr))
+				return
+			}
+			tenantID, hasTenant := tn.ID()
+			if !hasTenant {
+				vs = append(vs, shardViolation("SH-1", "the tenant_fence key %x on shard %q (%s) has no tenant", key, shardID, where))
+				return
+			}
+			if want := sm.ShardForTenant(tn.TypeID(), tenantID); shardID != want {
+				vs = append(vs, shardViolation("SH-1", "the tenant_fence key %x of the tenant %q is on shard %q (%s), want %q", key, tenantID, shardID, where, want))
+			}
 		case bytes.HasPrefix(key, keys.ColumnarPart.Tag()), bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()), bytes.HasPrefix(key, keys.ColumnarMark.Tag()):
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
 		}

@@ -92,8 +92,11 @@ func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransaction
 		//msgcheck:allow the message holds the name of a message of the schema of osmia.v1
 		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the first message of the stream is "+action(msg)+"; a stream of Transaction begins with BeginTx")
 	}
-	if b.GetTag() != "" {
+	switch {
+	case b.GetTag() != "":
 		return queryprocessor.Begin{}, nil, unbuilt("tag", "BeginTx")
+	case b.GetFenceToken() != "":
+		return queryprocessor.Begin{}, nil, unbuilt("fence_token", "BeginTx")
 	}
 	if b.GetReadOnly() && (b.GetIdempotencyKey() != "" || b.GetIdempotencyTtl() != nil || len(b.GetIdempotencyFingerprint()) > 0) {
 		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with an idempotency key, TTL, or fingerprint; a read-only transaction commits nothing, so it has no record to replay")

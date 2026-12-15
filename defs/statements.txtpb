@@ -115,6 +115,11 @@ statements {
   result {}
 }
 statements {
+  name: "SET AUTO_INCREMENT"
+  class: "table_dml"
+  result {}
+}
+statements {
   name: "EMIT"
   class: "stream_dml"
   result {
@@ -198,6 +203,16 @@ statements {
 }
 statements {
   name: "PURGE TENANT"
+  class: "tenant"
+  result {}
+}
+statements {
+  name: "FENCE TENANT"
+  class: "tenant"
+  result {}
+}
+statements {
+  name: "UNFENCE TENANT"
   class: "tenant"
   result {}
 }

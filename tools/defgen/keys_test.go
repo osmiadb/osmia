@@ -21,7 +21,7 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 		`= Kind{f: fields{name: "table_row", tag: "\x01", end: "\x02", catalog: false}}`,
 		`= Kind{f: fields{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false}}`,
 		`= Kind{f: fields{name: "descriptor", tag: "\b", end: "\t", catalog: true}}`,
-		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState}",
+		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence}",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q:\n%s", line, src)
@@ -196,7 +196,7 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		"func RowIdMapKey(tableID uint64, tenant Tenant, rowID uint64) ([]byte, error) {",
 		"func DecodeRowIdMapKey(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rowID uint64, err error) {",
 		"func Group(key []byte) int {",
-		"\tcase keys.IdempotencyKey:\n\t\t_, rest, err = decodeTenant(key[tag:])",
+		"\tcase keys.IdempotencyKey, keys.TenantFence:\n\t\t_, rest, err = decodeTenant(key[tag:])",
 		// A bucket range of a kind that always has a tenant part is in one
 		// tenant type, and one of a kind of a table is in the type of the
 		// table, which the key does not hold.

@@ -170,6 +170,17 @@ func otherDataTypes(d decimal.Decimal, ts timeval.Timestamp, dt timeval.Date, iv
 	_ = dberr.New(1, fmt.Sprintf("receipt %d", st.GetReceipt()[0])) // want `is not the data of a value`
 }
 
+func fenceTokens(q *osmiav1.QueryRequest, b *osmiav1.BeginTx, e *osmiav1.ExecuteTxRequest, sj *osmiav1.StartJobRequest, cj *osmiav1.ControlJobRequest) {
+	_ = dberr.New(1, fmt.Sprintf("tag %d, token %d bytes", len(q.GetTag()), len(q.GetFenceToken())))
+	_ = dberr.New(1, fmt.Sprintf("tag %d", q.GetTag()[0]))
+	_ = dberr.New(1, fmt.Sprintf("token %d", q.GetFenceToken()[0]))  // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("token %d", q.FenceToken[0]))       // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("token %d", b.GetFenceToken()[0]))  // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("token %d", e.GetFenceToken()[0]))  // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("token %d", sj.GetFenceToken()[0])) // want `is not the data of a value`
+	_ = dberr.New(1, fmt.Sprintf("token %d", cj.FenceToken[0]))      // want `is not the data of a value`
+}
+
 func logLines(ctx context.Context, l *logging.Logger, name string, n uint64, d time.Duration, attrs []slog.Attr) { // want logLines:"p2:constMsg|safeArg p3:safeArg|safeCause p4:safeArg"
 	l.Debug(ctx, "request ended", slog.Int("n", int(n)), slog.Duration("took", d), slog.Bool("ok", true), slog.String("kind", "read"))
 	l.Debug(ctx, name)                           // want `the message of an error or a log line is a constant`

@@ -40,3 +40,27 @@ type ExtendRequest struct {
 }
 
 func (x *ExtendRequest) GetReceipt() string { return x.Receipt }
+
+type QueryRequest struct {
+	Tag        string
+	FenceToken string
+}
+
+func (x *QueryRequest) GetTag() string        { return x.Tag }
+func (x *QueryRequest) GetFenceToken() string { return x.FenceToken }
+
+type BeginTx struct{ FenceToken string }
+
+func (x *BeginTx) GetFenceToken() string { return x.FenceToken }
+
+type ExecuteTxRequest struct{ FenceToken string }
+
+func (x *ExecuteTxRequest) GetFenceToken() string { return x.FenceToken }
+
+type StartJobRequest struct{ FenceToken string }
+
+func (x *StartJobRequest) GetFenceToken() string { return x.FenceToken }
+
+type ControlJobRequest struct{ FenceToken string }
+
+func (x *ControlJobRequest) GetFenceToken() string { return x.FenceToken }

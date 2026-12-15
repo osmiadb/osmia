@@ -244,8 +244,16 @@ func (handlers) TableTenants(systemviews.View) systemviews.Reader[*Context, syst
 	return readTableTenants
 }
 
+func (handlers) TenantFences(systemviews.View) systemviews.Reader[*Context, systemviews.TenantFencesRow[types.Value]] {
+	return nil
+}
+
 func (handlers) Columns(systemviews.View) systemviews.Reader[*Context, systemviews.ColumnsRow[types.Value]] {
 	return readColumns
+}
+
+func (handlers) AutoIncrements(systemviews.View) systemviews.Reader[*Context, systemviews.AutoIncrementsRow[types.Value]] {
+	return nil
 }
 
 func (handlers) Indexes(systemviews.View) systemviews.Reader[*Context, systemviews.IndexesRow[types.Value]] {

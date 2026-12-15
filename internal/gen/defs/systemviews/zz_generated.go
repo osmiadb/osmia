@@ -103,7 +103,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, Columns, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -117,28 +117,30 @@ var (
 	Tables          = View{7}  // system.tables
 	TableStats      = View{8}  // system.table_stats
 	TableTenants    = View{9}  // system.table_tenants
-	Columns         = View{10} // system.columns
-	Indexes         = View{11} // system.indexes
-	Links           = View{12} // system.links
-	Constraints     = View{13} // system.constraints
-	Streams         = View{14} // system.streams
-	StreamStats     = View{15} // system.stream_stats
-	StreamTenants   = View{16} // system.stream_tenants
-	Queues          = View{17} // system.queues
-	QueueStats      = View{18} // system.queue_stats
-	QueueTenants    = View{19} // system.queue_tenants
-	Consumers       = View{20} // system.consumers
-	ConsumerStats   = View{21} // system.consumer_stats
-	ConsumerTenants = View{22} // system.consumer_tenants
-	Schedules       = View{23} // system.schedules
-	ScheduleStats   = View{24} // system.schedule_stats
-	Jobs            = View{25} // system.jobs
-	Queries         = View{26} // system.queries
-	StatementStats  = View{27} // system.statement_stats
-	Tokens          = View{28} // system.tokens
-	TokenIssuers    = View{29} // system.token_issuers
-	Roles           = View{30} // system.roles
-	Grants          = View{31} // system.grants
+	TenantFences    = View{10} // system.tenant_fences
+	Columns         = View{11} // system.columns
+	AutoIncrements  = View{12} // system.auto_increments
+	Indexes         = View{13} // system.indexes
+	Links           = View{14} // system.links
+	Constraints     = View{15} // system.constraints
+	Streams         = View{16} // system.streams
+	StreamStats     = View{17} // system.stream_stats
+	StreamTenants   = View{18} // system.stream_tenants
+	Queues          = View{19} // system.queues
+	QueueStats      = View{20} // system.queue_stats
+	QueueTenants    = View{21} // system.queue_tenants
+	Consumers       = View{22} // system.consumers
+	ConsumerStats   = View{23} // system.consumer_stats
+	ConsumerTenants = View{24} // system.consumer_tenants
+	Schedules       = View{25} // system.schedules
+	ScheduleStats   = View{26} // system.schedule_stats
+	Jobs            = View{27} // system.jobs
+	Queries         = View{28} // system.queries
+	StatementStats  = View{29} // system.statement_stats
+	Tokens          = View{30} // system.tokens
+	TokenIssuers    = View{31} // system.token_issuers
+	Roles           = View{32} // system.roles
+	Grants          = View{33} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -200,8 +202,12 @@ type Handlers[C, V any] interface {
 	TableStats(v View) Reader[C, TableStatsRow[V]]
 	// TableTenants returns what reads system.table_tenants.
 	TableTenants(v View) Reader[C, TableTenantsRow[V]]
+	// TenantFences returns what reads system.tenant_fences.
+	TenantFences(v View) Reader[C, TenantFencesRow[V]]
 	// Columns returns what reads system.columns.
 	Columns(v View) Reader[C, ColumnsRow[V]]
+	// AutoIncrements returns what reads system.auto_increments.
+	AutoIncrements(v View) Reader[C, AutoIncrementsRow[V]]
 	// Indexes returns what reads system.indexes.
 	Indexes(v View) Reader[C, IndexesRow[V]]
 	// Links returns what reads system.links.
@@ -258,28 +264,30 @@ func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
 	t.r[7] = values(impl.Tables(Tables))
 	t.r[8] = values(impl.TableStats(TableStats))
 	t.r[9] = values(impl.TableTenants(TableTenants))
-	t.r[10] = values(impl.Columns(Columns))
-	t.r[11] = values(impl.Indexes(Indexes))
-	t.r[12] = values(impl.Links(Links))
-	t.r[13] = values(impl.Constraints(Constraints))
-	t.r[14] = values(impl.Streams(Streams))
-	t.r[15] = values(impl.StreamStats(StreamStats))
-	t.r[16] = values(impl.StreamTenants(StreamTenants))
-	t.r[17] = values(impl.Queues(Queues))
-	t.r[18] = values(impl.QueueStats(QueueStats))
-	t.r[19] = values(impl.QueueTenants(QueueTenants))
-	t.r[20] = values(impl.Consumers(Consumers))
-	t.r[21] = values(impl.ConsumerStats(ConsumerStats))
-	t.r[22] = values(impl.ConsumerTenants(ConsumerTenants))
-	t.r[23] = values(impl.Schedules(Schedules))
-	t.r[24] = values(impl.ScheduleStats(ScheduleStats))
-	t.r[25] = values(impl.Jobs(Jobs))
-	t.r[26] = values(impl.Queries(Queries))
-	t.r[27] = values(impl.StatementStats(StatementStats))
-	t.r[28] = values(impl.Tokens(Tokens))
-	t.r[29] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[30] = values(impl.Roles(Roles))
-	t.r[31] = values(impl.Grants(Grants))
+	t.r[10] = values(impl.TenantFences(TenantFences))
+	t.r[11] = values(impl.Columns(Columns))
+	t.r[12] = values(impl.AutoIncrements(AutoIncrements))
+	t.r[13] = values(impl.Indexes(Indexes))
+	t.r[14] = values(impl.Links(Links))
+	t.r[15] = values(impl.Constraints(Constraints))
+	t.r[16] = values(impl.Streams(Streams))
+	t.r[17] = values(impl.StreamStats(StreamStats))
+	t.r[18] = values(impl.StreamTenants(StreamTenants))
+	t.r[19] = values(impl.Queues(Queues))
+	t.r[20] = values(impl.QueueStats(QueueStats))
+	t.r[21] = values(impl.QueueTenants(QueueTenants))
+	t.r[22] = values(impl.Consumers(Consumers))
+	t.r[23] = values(impl.ConsumerStats(ConsumerStats))
+	t.r[24] = values(impl.ConsumerTenants(ConsumerTenants))
+	t.r[25] = values(impl.Schedules(Schedules))
+	t.r[26] = values(impl.ScheduleStats(ScheduleStats))
+	t.r[27] = values(impl.Jobs(Jobs))
+	t.r[28] = values(impl.Queries(Queries))
+	t.r[29] = values(impl.StatementStats(StatementStats))
+	t.r[30] = values(impl.Tokens(Tokens))
+	t.r[31] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[32] = values(impl.Roles(Roles))
+	t.r[33] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -468,6 +476,25 @@ func (r TableTenantsRow[V]) Values() []V {
 	return []V{r.SchemaName, r.TableName, r.TenantType, r.Tenant, r.RowCount, r.SizeBytes}
 }
 
+// TenantFencesRow is a row of system.tenant_fences, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type TenantFencesRow[V any] struct {
+	TenantType      V // tenant_type STRING
+	Tenant          V // tenant STRING
+	FenceId         V // fence_id UUID
+	FencedAt        V // fenced_at TIMESTAMP
+	TokenName       V // token_name Nullable(STRING)
+	TokenIssuerName V // token_issuer_name Nullable(STRING)
+	Subject         V // subject Nullable(STRING)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r TenantFencesRow[V]) Values() []V {
+	return []V{r.TenantType, r.Tenant, r.FenceId, r.FencedAt, r.TokenName, r.TokenIssuerName, r.Subject}
+}
+
 // ColumnsRow is a row of system.columns, with one field for each column. The linter
 // exhaustruct fails on a literal of it that does not set every field.
 //
@@ -488,6 +515,24 @@ type ColumnsRow[V any] struct {
 // Values returns the values of the row, in the order of the columns.
 func (r ColumnsRow[V]) Values() []V {
 	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.ColumnName, r.OrdinalPosition, r.DataType, r.IsNullable, r.DefaultExpr, r.GeneratedExpr, r.AutoIncrement}
+}
+
+// AutoIncrementsRow is a row of system.auto_increments, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type AutoIncrementsRow[V any] struct {
+	SchemaName V // schema_name STRING
+	TableName  V // table_name STRING
+	ColumnName V // column_name STRING
+	TenantType V // tenant_type Nullable(STRING)
+	Tenant     V // tenant Nullable(STRING)
+	LastValue  V // last_value UINT64
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r AutoIncrementsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.TableName, r.ColumnName, r.TenantType, r.Tenant, r.LastValue}
 }
 
 // IndexesRow is a row of system.indexes, with one field for each column. The linter
@@ -1087,6 +1132,15 @@ var viewTable = [...]viewEntry{
 		{name: "row_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the rows (an estimate)"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size, in bytes"},
 	}},
+	{name: "tenant_fences", access: AccessOperator, columns: []Column{
+		{name: "tenant_type", typeName: "STRING", typ: sqltypes.String, description: "The tenant type, as `<schema>.<type>`"},
+		{name: "tenant", typeName: "STRING", typ: sqltypes.String, description: "The tenant ID"},
+		{name: "fence_id", typeName: "UUID", typ: sqltypes.Uuid, description: "The public ID of the current fence. It is the value that `FENCE TENANT REPLACE` compares, and the `fenceId` of `TENANT_FENCED`"},
+		{name: "fenced_at", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The time at which the current fence was set"},
+		{name: "token_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the token issued by the DB that set the fence. `NULL` for a JWT and without authentication"},
+		{name: "token_issuer_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the issuer of the JWT that set the fence. `NULL` when it is not a JWT"},
+		{name: "subject", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `sub` of the JWT that set the fence. `NULL` when it is not a JWT"},
+	}},
 	{name: "columns", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object: `'TABLE'`, `'STREAM'`, or `'QUEUE'`"},
@@ -1098,6 +1152,14 @@ var viewTable = [...]viewEntry{
 		{name: "default_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `DEFAULT` expression. `NULL` when none is given"},
 		{name: "generated_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The expression of a generated column. `NULL` for an ordinary column"},
 		{name: "auto_increment", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `AUTO_INCREMENT` is declared"},
+	}},
+	{name: "auto_increments", access: AccessTenant, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "column_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the `AUTO_INCREMENT` column"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type, as `<schema>.<type>`. `NULL` for a table without `TENANT KEY`"},
+		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID. `NULL` for a table without `TENANT KEY`"},
+		{name: "last_value", typeName: "UINT64", typ: sqltypes.Uint64, description: "The last value that the counter gave"},
 	}},
 	{name: "indexes", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

@@ -725,8 +725,8 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 			types.StringValue(StatePending),
 			types.Null(),
 			types.Null(),
-			types.Uint64Value(0),
-			types.Uint64Value(0),
+			types.Uint64Value(p.DeliverCount),
+			types.Uint64Value(p.DeferCount),
 			types.Uint64Value(p.RedriveCount),
 			optionalString(p.HasLastError, p.LastError),
 		)

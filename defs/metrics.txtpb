@@ -193,6 +193,13 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
+  name: "osmia_fenced_tenants"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The number of the tenants of the shard that `FENCE TENANT` fenced"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
   name: "osmia_table_rows"
   type: METRIC_TYPE_GAUGE
   labels: "schema_name"

@@ -10,7 +10,7 @@
 //     internal package.
 //   - foundation packages: low-level cross-cutting abstractions (errors, logs,
 //     metrics, background execution, environment, time zones, version, memory
-//     limit, and test ports). Any internal package except internal/gen/ may
+//     limit, test ports, and the tokens that clients make). Any internal package except internal/gen/ may
 //     import them, and they import only foundation packages and internal/gen/.
 //   - components: named architectural subtrees with an explicit allowlist of
 //     other components they may import. Components that belong to one of the
@@ -100,6 +100,7 @@ var defaultRules = Rules{
 		"environment/clock",
 		"environment/diskerr",
 		"environment/vfs",
+		"fencetoken",
 		"logging",
 		"metrics",
 		"process/memlimit",

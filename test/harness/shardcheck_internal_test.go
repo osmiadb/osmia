@@ -327,6 +327,66 @@ func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 	}
 }
 
+// The key of the fence of a tenant is on the Data Shard of the tenant, and
+// has a tenant. CheckShardPlacement reports one on another shard, one with
+// no tenant, and one that does not decode.
+func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
+	sm := shardmap.Default()
+	smBytes, err := shardmap.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tn = "tenant-a"
+	right := sm.ShardForTenant(tenantType, tn)
+	wrong := shardmap.GlobalID
+	if wrong == right {
+		wrong = shardmap.DataShardID(1)
+	}
+	layers := func() map[string]Model {
+		m := map[string]Model{shardmap.MetaID: {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
+		for _, id := range []string{shardmap.GlobalID, right, wrong} {
+			m[id] = Model{Tables: map[string]string{}}
+		}
+		return m
+	}
+	key := func(kt keyspace.Tenant) string {
+		k, err := keyspace.TenantFenceKey(kt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(k)
+	}
+	fence := key(keyspace.ForTenant(tenantType, tn))
+	honest := layers()
+	honest[right].Tables[fence] = "x"
+	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
+		t.Fatalf("CheckShardPlacement reported %v for the fence on the shard of its tenant, want none", vs)
+	}
+	for _, tc := range []struct {
+		shard, key, word string
+	}{
+		{shardmap.MetaID, fence, "is on shard"},
+		{wrong, fence, "is on shard"},
+		{right, key(keyspace.NoTenant()), "has no tenant"},
+		{shardmap.GlobalID, key(keyspace.NoTenant()), "has no tenant"},
+		{right, fence + "\x00", "does not decode"},
+	} {
+		l := layers()
+		l[tc.shard].Tables[tc.key] = "x"
+		vs := CheckShardPlacement(l, nil)
+		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "tenant_fence key") || !strings.Contains(vs[0].Message, tc.word) {
+			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a tenant_fence key that %s", tc.key, tc.shard, vs, tc.word)
+		}
+	}
+	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte(fence), Value: []byte("x")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := CheckShardPlacement(layers(), map[string][]Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) == 0 {
+		t.Error("CheckShardPlacement reported nothing for a commit that wrote the fence on another shard")
+	}
+}
+
 func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{

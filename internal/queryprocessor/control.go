@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ControlResult is the result of a statement of operational control: the
@@ -93,11 +92,6 @@ func (t pauseTarget) objectType() string {
 	return catalog.ObjectConsumer
 }
 
-// defectResumeKeepsAnchor is the defect of the test-only build that makes
-// RESUME SCHEDULE keep the anchor from before the pause, so the firing
-// counts the scheduled times that passed while the Schedule was paused.
-const defectResumeKeepsAnchor = "schedule_fires_past_ticks_on_resume"
-
 // setPaused runs t as a transaction of the catalog on p, the processor of
 // the Meta Shard, which it runs again after a conflict, and then catches the
 // Data Shards of the object up with the catalog version that holds the
@@ -173,7 +167,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 		}
 	case *catalog.Schedule:
 		paused, stamped = d.Paused, true
-		keepAnchor := testport.Enabled && testport.Defect(defectResumeKeepsAnchor)
+		keepAnchor := defectOn(defectResumeKeepsAnchor)
 		next = func(at int64) catalog.Descriptor {
 			s := d.Clone()
 			switch {

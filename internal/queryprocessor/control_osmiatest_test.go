@@ -14,8 +14,8 @@ import (
 // the anchor from before the pause, and the check of the anchor finds it:
 // the next scheduled time after the RESUME is one of the pause.
 func TestDefectScheduleFiresPastTicksOnResume(t *testing.T) {
-	testport.SetDefect("schedule_fires_past_ticks_on_resume", true)
-	t.Cleanup(func() { testport.SetDefect("schedule_fires_past_ticks_on_resume", false) })
+	testport.SetDefect(defectResumeKeepsAnchor, true)
+	t.Cleanup(func() { testport.SetDefect(defectResumeKeepsAnchor, false) })
 	c := &fixedClock{t0}
 	l := newEnv(t, true).start(t, c)
 	batch(t, l, step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"))

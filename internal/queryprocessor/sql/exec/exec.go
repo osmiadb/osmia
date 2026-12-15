@@ -65,7 +65,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Txn is the transaction in which a statement runs. The statement reads and
@@ -366,16 +365,10 @@ func newRun(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValu
 	return r, env
 }
 
-// defectNowGoesBack is the defect switch that makes NOW() take the time of
-// the clock of the operating system, as the server reads it, when its
-// statement starts, in place of the transaction time. NOW() then goes back
-// with that clock, while the leader time does not.
-const defectNowGoesBack = "now_goes_back"
-
 // transactionTime returns the transaction time of tx, to the microsecond
 // of a TIMESTAMP.
 func transactionTime(tx Txn) time.Time {
-	if testport.Enabled && testport.Defect(defectNowGoesBack) {
+	if defectOn(defectNowGoesBack) {
 		return clock.Real{}.Now().Truncate(time.Microsecond)
 	}
 	return tx.Time().Truncate(time.Microsecond)

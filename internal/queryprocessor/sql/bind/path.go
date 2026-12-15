@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // Path is a table-reading hop of a LINK path in a statement: the read of the
@@ -1198,7 +1197,7 @@ func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 // of the transaction, as useTable gives a table that a statement names.
 func (b *binder) pathTable(def *catalog.Table, schema, object string) Table {
 	tn := b.tenant
-	if testport.Enabled && testport.Defect(defectIgnoresTenant) {
+	if defectOn(defectIgnoresTenant) {
 		tn = tenant.Key{}
 	}
 	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, Tenant: tn}, Schema: schema, Object: object, As: object}

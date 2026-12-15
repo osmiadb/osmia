@@ -27,6 +27,10 @@ import (
 // definition of a Schedule wakes the pass too, so a RESUME SCHEDULE, or an
 // ALTER SCHEDULE that gives a new rule or more room, takes effect also when
 // its caller stopped waiting for the sync of the catalog.
+//
+// With the defect defectScheduleFiresBeforeScheduledAt, the pass commits a
+// ScheduleFire also for a time after the leader time, once in the pass, so
+// that the Adjudicator adds a tick before its scheduled time.
 
 // syncSchedules catches the Global Shard up with the last catalog version
 // of the Meta Shard that changed the definition of a Schedule. The Global
@@ -66,7 +70,7 @@ func (n *Node) scheduleTransition(ctx context.Context, sh *shardUnit, v *statema
 		next, ok := c.Firing.Next(st)
 		switch {
 		case !ok:
-		case next > now:
+		case next > now && !defectOn(defectScheduleFiresBeforeScheduledAt):
 			p.pend(next)
 		default:
 			if w := (passWork{scheduleFireWork, id}); !p.finished(w) {

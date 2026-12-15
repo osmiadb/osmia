@@ -114,6 +114,7 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 		IdempotencyKey: req.GetIdempotencyKey(),
 		IdempotencyTtl: req.GetIdempotencyTtl(),
 		Tag:            req.GetTag(),
+		FenceToken:     req.GetFenceToken(),
 	}))
 	if err != nil {
 		return nil, err

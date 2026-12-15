@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -62,17 +63,18 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 // commits. The response has the catalog version that the batch read or
 // made final in its header.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	switch {
-	case req.GetTag() != "":
+	if req.GetTag() != "" {
 		return nil, unbuilt("tag", "ExecuteTxRequest")
-	case req.GetFenceToken() != "":
-		return nil, unbuilt("fence_token", "ExecuteTxRequest")
+	}
+	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "ExecuteTxRequest")
+	if err != nil {
+		return nil, err
 	}
 	if err := refuseUncommitted(req.GetReadOnly(), req.GetDryRun(), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
 		return nil, err
 	}
 	var res *osmiav1.ExecuteTxResponse
-	key, err := batchIdempotency(req, &res)
+	key, err := batchIdempotency(req, fence, &res)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +98,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun()})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun(), Fence: fence})
 	if err != nil {
 		return nil, err
 	}
@@ -180,8 +182,10 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 		return nil, unbuilt("tag", "StartJobRequest")
 	case req.GetDryRun():
 		return nil, unbuilt("dry_run", "StartJobRequest")
-	case req.GetFenceToken() != "":
-		return nil, unbuilt("fence_token", "StartJobRequest")
+	}
+	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "StartJobRequest")
+	if err != nil {
+		return nil, err
 	}
 	if _, _, _, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
 		return nil, err
@@ -202,7 +206,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.StartJob(ctx, tn, req.GetSql(), ps)
+	return nil, l.StartJob(ctx, tn, fence, req.GetSql(), ps)
 }
 
 // ControlJob checks the statement of the request, of the class of job
@@ -210,8 +214,9 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 // This server runs no job, so a statement that passes the checks fails with
 // UNIMPLEMENTED.
 func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
-	if req.GetFenceToken() != "" {
-		return nil, unbuilt("fence_token", "ControlJobRequest")
+	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "ControlJobRequest")
+	if err != nil {
+		return nil, err
 	}
 	ps, err := params(req.GetParams(), "the statement")
 	if err != nil {
@@ -225,7 +230,7 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.ControlJob(tn, req.GetSql(), ps)
+	return nil, l.ControlJob(tn, fence, req.GetSql(), ps)
 }
 
 // Control runs the statement of the request, of the class of operational
@@ -349,6 +354,23 @@ func unbuilt(field, message string) error {
 // request here alone, and passes it on as a tenant.Key.
 func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.TenantKey, message string) (tenant.Key, error) {
 	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), "the field tenant of "+message)
+}
+
+// fenceDigest returns the digest of the fence_token raw of a request of the
+// message message, such as ExecuteTxRequest, with the tenant k: the zero
+// Digest for the empty raw. The token goes no further than the digest, so
+// no error and no log line can hold it. A token in a request without a
+// tenant fails with INVALID_REQUEST, as a fence holds one tenant, and a
+// token that is not a fence token fails with INVALID_VALUE.
+func fenceDigest(raw string, k *osmiav1.TenantKey, message string) (fencetoken.Digest, error) {
+	if raw == "" {
+		return fencetoken.Digest{}, nil
+	}
+	if k.GetType() == "" && k.GetId() == "" {
+		//msgcheck:allow message is the name of a message of the schema of osmia.v1
+		return fencetoken.Digest{}, dberr.New(reasons.InvalidRequest, "the field fence_token of "+message+" is set, and the request has no tenant; a fence token passes the fence of one tenant, so set the field tenant")
+	}
+	return fencetoken.Parse(raw)
 }
 
 // running returns the leader. It fails with LEADER_UNAVAILABLE before the

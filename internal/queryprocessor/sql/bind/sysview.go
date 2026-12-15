@@ -27,9 +27,10 @@ func (*SystemView) source() {}
 //
 // catalog.SystemViewSpecOf tells which requests read the view, and a
 // statement in any other request fails with INVALID_REQUEST. A view in a
-// statement of a transaction, and not of Query, fails unless the view
-// allows a transaction: no view records the commits that change its rows,
-// so a transaction cannot check that its read stays true. A Query with a
+// statement of a transaction, and not of Query, fails unless the
+// transaction is read-only and the view allows it: no view records the
+// commits that change its rows, so a transaction that writes cannot check
+// that its read stays true. CROSS TENANT EXCLUDING FENCED reads no view. A Query with a
 // tenant reads the views of the mode 1, a Query without a tenant and
 // without CROSS TENANT the views of the mode 2, and a CROSS TENANT query
 // the views of the mode 3. Each view of the mode 3 is a target of the
@@ -44,9 +45,12 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	if !spec.Built {
 		return nil, notBuilt("this server does not build the view " + v.String())
 	}
-	if !b.query && !spec.AllowReadOnlyTx {
+	if !b.query && (!b.readOnly || !spec.AllowReadOnlyTx) {
 		//msgcheck:allow the name of a view is a constant of the list of the views
 		return nil, dberr.New(reasons.InvalidRequest, "a transaction cannot read the view "+v.String()+", which has no history of conflicts; read it with Query")
+	}
+	if b.excludingFenced {
+		return nil, dberr.New(reasons.InvalidRequest, "CROSS TENANT EXCLUDING FENCED cannot read a view of the namespace system; send the query with CROSS TENANT alone")
 	}
 	b.systemViews = true
 	mode := catalog.ModeNoTenant
@@ -57,7 +61,7 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 		mode = catalog.ModeCrossTenant
 	}
 	if !spec.Allows(mode) {
-		return nil, viewMode(v, mode)
+		return nil, viewMode(v, spec, mode)
 	}
 	if mode == catalog.ModeCrossTenant {
 		b.crossTargets++
@@ -76,8 +80,12 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 }
 
 // viewMode returns the error of a Query of the mode m that names the view
-// v, which the mode does not read.
-func viewMode(v systemviews.View, m catalog.QueryMode) error {
+// v of the spec spec, which the mode does not read.
+func viewMode(v systemviews.View, spec catalog.SystemViewSpec, m catalog.QueryMode) error {
+	if m != catalog.ModeCrossTenant && !spec.AllowMode1 && !spec.AllowMode2 {
+		//msgcheck:allow the name of a view is a constant of the list of the views
+		return dberr.New(reasons.InvalidRequest, "only a CROSS TENANT query reads the view "+v.String()+", which reads every tenant; send it as CROSS TENANT <query> with Query, without a tenant")
+	}
 	switch m {
 	case catalog.ModeTenant:
 		//msgcheck:allow the name of a view is a constant of the list of the views

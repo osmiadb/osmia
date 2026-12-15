@@ -129,6 +129,7 @@ func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value
 	}
 	return nil
 }
+
 // countRanged counts the key k in ranged, when it is not nil.
 func (m *pageTestTxn) countRanged(k string) {
 	if m.ranged != nil {
@@ -172,6 +173,8 @@ func (m *pageTestTxn) Emits() int                                          { ret
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, tenant.Key) {}
 func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, tenant.Key)  {}
 func (m *pageTestTxn) PurgeStreams(tenant.Key)                             {}
+func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error { return nil }
+func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error       { return nil }
 func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++

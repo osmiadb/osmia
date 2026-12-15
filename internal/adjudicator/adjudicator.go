@@ -438,6 +438,14 @@ type Config struct {
 	// ObjectIDs is the highest object ID that the instance gave before the
 	// term.
 	ObjectIDs uint64
+	// Fences are the fences of the tenants of the shard before the term,
+	// which LoadFences reads.
+	Fences map[keyspace.Tenant]keyspace.TenantFence
+	// FenceChanged, when it is not nil, gets the tenant of each entry that
+	// sets or removes a fence, after the Adjudicator appended the entry:
+	// fenced tells whether the tenant is fenced after it. The Adjudicator
+	// calls it while it decides no other request, so it does not block.
+	FenceChanged func(tenant keyspace.Tenant, fenced bool)
 	// Metrics records the metrics. It is nil when no metric is recorded.
 	Metrics Metrics
 	// ReadChunk reads uncached 4,096-bit forward bitmap chunks and keys of
@@ -521,6 +529,10 @@ type Adjudicator struct {
 	// counters holds the counters of the AUTO_INCREMENT columns and internal
 	// row_id_counter keys.
 	counters counters
+	// fences holds the fences of the tenants of the shard, and
+	// fenceChanged is the FenceChanged of the Config.
+	fences       *fences
+	fenceChanged func(tenant keyspace.Tenant, fenced bool)
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
 	bitmaps bitmapCache
@@ -591,6 +603,9 @@ func Start(c Config) *Adjudicator {
 		readChunk:  c.ReadChunk,
 		readRange:  c.ReadRange,
 		waits:      newWaits(),
+
+		fences:       newFences(c.Fences),
+		fenceChanged: c.FenceChanged,
 	}
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
@@ -845,6 +860,10 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // check comes before the check of the catalog, because a request that
 // aborts reads again. A request with no write gets the check only.
 func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, checked bool) (ans commitrequest.Answer, retry bool, err error) {
+	fence, err := a.fences.decide(req)
+	if err != nil {
+		return commitrequest.Answer{}, false, err
+	}
 	now := a.clock.Now()
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
@@ -863,7 +882,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 			return ans, false, nil
 		}
 	}
-	if req.NoWrite() {
+	if req.NoWrite() && !fence.Writes() {
 		return commitrequest.Answer{Kind: commitrequest.Committed}, false, nil
 	}
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
@@ -884,13 +903,30 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
 	}
+	if fence.Fenced {
+		a.streams.cons.onTenantFenced(run, req.Tenant)
+	}
+	if fence.Unfenced {
+		a.streams.cons.onTenantUnfenced(run, req.Tenant)
+	}
 	restored, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
 	if retryCounters {
 		return commitrequest.Answer{}, true, nil
 	}
 	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
+	var token [32]byte
+	if req.FencePrecondition != nil {
+		token = req.FencePrecondition.Token.Sum()
+	}
+	change, fenceMutation, fenceWrites, err := a.fences.prepare(req.Tenant, fence, token, now, a.clock.NewV7)
+	if err != nil {
+		return commitrequest.Answer{}, false, err
+	}
+	if fenceWrites {
+		mutations = append(slices.Clip(mutations), fenceMutation)
+	}
 	streams := run.mutations()
-	if len(streams) == 0 && transitionOnly(req) {
+	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
 		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
 	}
@@ -926,15 +962,24 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	a.bitmaps.commit(lsn, req.Mutations, updates)
 	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
-	if len(updates) > 0 || len(run.kv.writes) > 0 {
-		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(run.kv.writes))
+	if len(updates) > 0 || len(run.kv.writes) > 0 || fenceWrites {
+		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(run.kv.writes)+1)
 		allWrites = append(allWrites, req.Writes...)
 		for _, u := range updates {
 			allWrites = append(allWrites, commitrequest.Point(u.key))
 		}
+		if fenceWrites {
+			allWrites = append(allWrites, commitrequest.Point(change.key))
+		}
 		writes = append(allWrites, run.kv.writes...)
 	}
 	a.history.add(lsn, writes)
+	if fenceWrites {
+		a.fences.commit(change)
+		if a.fenceChanged != nil {
+			a.fenceChanged(change.tenant, !change.unfence)
+		}
+	}
 	if req.ChangesCatalog {
 		a.catalogLSN.Store(uint64(lsn))
 		if req.CatalogVersion > 0 {

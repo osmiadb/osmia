@@ -171,6 +171,10 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if err != nil {
 		return err
 	}
+	fences, err := n.loadFences(sh)
+	if err != nil {
+		return err
+	}
 	var adjM adjudicator.Metrics
 	if sm := n.metricsAgg.forShard(sh.id); sm != nil {
 		adjM = sm
@@ -186,6 +190,8 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		Floor:          st.ReadyLSN,
 		CatalogVersion: sh.catalogVersion(),
 		ObjectIDs:      highest,
+		Fences:         fences,
+		FenceChanged:   n.fenceChanged(sh),
 		Metrics:        adjM,
 		ReadChunk:      queryprocessor.ReadChunk(state),
 		ReadRange:      readRange(views),
@@ -399,4 +405,16 @@ func (a termAdjudicator) WaitAllRefTickets(ctx context.Context) error {
 		return nil
 	}
 	return adj.WaitAllRefTickets(ctx)
+}
+
+// TenantFence returns the fence of the tenant t in the Adjudicator of the
+// term. While the node does not lead the shard, it reports no fence: the
+// term that ended ended the transactions of the shard in progress, and a
+// request reads the leadership before it reads its snapshot.
+func (a termAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool) {
+	adj := a.sh.adj.Load()
+	if adj == nil {
+		return keyspace.TenantFence{}, false
+	}
+	return adj.TenantFence(t)
 }

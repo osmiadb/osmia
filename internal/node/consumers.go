@@ -1470,3 +1470,13 @@ func signal(c chan struct{}) {
 	default:
 	}
 }
+
+// onShardTenantFenced is called when the Adjudicator of sh appended an
+// entry that sets a new fence of the tenant t. It does not block. The
+// workers of the Consumers do not depend on the fences of the tenants, so
+// it changes nothing of them.
+func (n *Node) onShardTenantFenced(_ *shardUnit, _ keyspace.Tenant) {}
+
+// onShardTenantUnfenced is called when the Adjudicator of sh appended an
+// entry that removes the fence of the tenant t, as onShardTenantFenced is.
+func (n *Node) onShardTenantUnfenced(_ *shardUnit, _ keyspace.Tenant) {}

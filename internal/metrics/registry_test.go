@@ -203,3 +203,24 @@ func TestShardMetricsReadObservedValues(t *testing.T) {
 		}
 	}
 }
+
+// osmia_fenced_tenants has no series before the server observes it, and
+// then one series for each shard that the observer returns.
+func TestFencedTenantsReadObservedValues(t *testing.T) {
+	r, err := NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if got := scrapeLine(t, r, `osmia_fenced_tenants{shard_id="shard_1"}`); got != "" {
+		t.Errorf("before ObserveFencedTenants, got %q, want no series", got)
+	}
+	r.ObserveFencedTenants(func() []FencedTenants {
+		return []FencedTenants{{ShardID: "shard_1", Count: 2}, {ShardID: "shard_2", Count: 0}}
+	})
+	for _, line := range []string{`osmia_fenced_tenants{shard_id="shard_1"} 2`, `osmia_fenced_tenants{shard_id="shard_2"} 0`} {
+		name, _, _ := strings.Cut(line, " ")
+		if got := scrapeLine(t, r, name); got != line {
+			t.Errorf("/metrics has %q, want %q", got, line)
+		}
+	}
+}

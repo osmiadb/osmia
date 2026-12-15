@@ -212,3 +212,8 @@ func (r *ReadOnly) TruncateQueue(catalog.ObjectID, string, tenant.Key) { r.wrote
 
 // PurgeStreams deletes no event, because a query writes nothing.
 func (r *ReadOnly) PurgeStreams(tenant.Key) { r.wrote() }
+
+// FenceTenant and UnfenceTenant do not write, and keep the error of the
+// write.
+func (r *ReadOnly) FenceTenant(commitrequest.FenceStep, [16]byte) error { return r.refuse() }
+func (r *ReadOnly) UnfenceTenant(commitrequest.UnfenceStep) error       { return r.refuse() }

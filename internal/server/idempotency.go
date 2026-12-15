@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -72,10 +73,10 @@ func idempotencyKey(key string, ttl *durationpb.Duration, message string) (_ str
 	return key, d, true, nil
 }
 
-// batchIdempotency returns the idempotency key of the batch req, with the
-// hash of req and the functions that record and replay its response res.
+// batchIdempotency returns the idempotency key of the batch req, whose
+// fence_token has the digest fence, with the hash of req and the functions that record and replay its response res.
 // It returns nil when req has no key, and fails as idempotencyKey does.
-func batchIdempotency(req *osmiav1.ExecuteTxRequest, res **osmiav1.ExecuteTxResponse) (*queryprocessor.Idempotency, error) {
+func batchIdempotency(req *osmiav1.ExecuteTxRequest, fence fencetoken.Digest, res **osmiav1.ExecuteTxResponse) (*queryprocessor.Idempotency, error) {
 	key, ttl, ok, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "ExecuteTxRequest")
 	if err != nil || !ok {
 		return nil, err
@@ -83,7 +84,7 @@ func batchIdempotency(req *osmiav1.ExecuteTxRequest, res **osmiav1.ExecuteTxResp
 	return &queryprocessor.Idempotency{
 		Key:  key,
 		TTL:  ttl,
-		Hash: requestHash(req.ProtoReflect(), "tag"),
+		Hash: requestHash(req.ProtoReflect(), fence),
 		Response: func() ([]byte, error) {
 			return recordBytes(*res)
 		},
@@ -110,7 +111,7 @@ func catalogIdempotency(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.Exec
 	return &queryprocessor.Idempotency{
 		Key:  key,
 		TTL:  ttl,
-		Hash: requestHash(req.ProtoReflect(), "tag"),
+		Hash: requestHash(req.ProtoReflect(), fencetoken.Digest{}),
 		Response: func() ([]byte, error) {
 			return recordBytes(*res)
 		},
@@ -135,8 +136,11 @@ func recordBytes(m proto.Message) ([]byte, error) {
 }
 
 // requestHash returns the SHA-256 hash of the canonical bytes of the request
-// m without its field skip. Two requests with the same fields and values
-// have the same hash, so the hash compares two requests.
+// m without its fields tag and fence_token, and then, when fence is the
+// digest of a token, the field fence_token with the digest in place of the
+// token. Two requests with the same fields and values have the same hash,
+// so the hash compares two requests. The hash reads no fence_token: the DB
+// keeps a fence token only as its digest.
 //
 // The canonical bytes are the Protobuf encoding of m with each field in the
 // order of the field numbers, each element of a repeated field as its own
@@ -148,17 +152,23 @@ func recordBytes(m proto.Message) ([]byte, error) {
 // version reads, within the TTL of the record. A field that a later version
 // adds is absent from the requests of the clients that do not set it, and
 // does not change their hash.
-func requestHash(m protoreflect.Message, skip protoreflect.Name) [sha256.Size]byte {
-	return sha256.Sum256(appendCanonical(nil, m, skip))
+func requestHash(m protoreflect.Message, fence fencetoken.Digest) [sha256.Size]byte {
+	b := appendCanonical(nil, m, "tag", "fence_token")
+	if fd := m.Descriptor().Fields().ByName("fence_token"); fd != nil && fence.Has() {
+		sum := fence.Sum()
+		b = protowire.AppendTag(b, fd.Number(), protowire.BytesType)
+		b = protowire.AppendBytes(b, sum[:])
+	}
+	return sha256.Sum256(b)
 }
 
 // appendCanonical appends the canonical bytes of the message m without its
-// field skip to b.
-func appendCanonical(b []byte, m protoreflect.Message, skip protoreflect.Name) []byte {
+// fields skip to b.
+func appendCanonical(b []byte, m protoreflect.Message, skip ...protoreflect.Name) []byte {
 	fields := m.Descriptor().Fields()
 	sorted := make([]protoreflect.FieldDescriptor, 0, fields.Len())
 	for i := range fields.Len() {
-		if fd := fields.Get(i); fd.Name() != skip && m.Has(fd) {
+		if fd := fields.Get(i); !slices.Contains(skip, fd.Name()) && m.Has(fd) {
 			sorted = append(sorted, fd)
 		}
 	}
@@ -266,7 +276,7 @@ func appendField(b []byte, number protoreflect.FieldNumber, fd protoreflect.Fiel
 		return protowire.AppendBytes(b, v.Bytes())
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		b = protowire.AppendTag(b, number, protowire.BytesType)
-		return protowire.AppendBytes(b, appendCanonical(nil, v.Message(), ""))
+		return protowire.AppendBytes(b, appendCanonical(nil, v.Message()))
 	}
 	panic(fmt.Sprintf("the field %s has the kind %s, which the Protobuf wire format does not have", fd.FullName(), fd.Kind()))
 }
@@ -284,7 +294,7 @@ const fingerprintMaxBytes = 64
 // INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST. The
 // messages name the size of the fingerprint alone, as its bytes can be a
 // value of the data of the client.
-func interactiveIdempotency(ctx context.Context, b *osmiav1.BeginTx, replayed, committed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
+func interactiveIdempotency(ctx context.Context, b *osmiav1.BeginTx, fence fencetoken.Digest, replayed, committed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
 	key, ttl, ok, err := idempotencyKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
 	if err != nil {
 		return nil, err
@@ -301,7 +311,7 @@ func interactiveIdempotency(ctx context.Context, b *osmiav1.BeginTx, replayed, c
 	return &queryprocessor.InteractiveKey{
 		Key:  key,
 		TTL:  ttl,
-		Hash: requestHash(b.ProtoReflect(), "tag"),
+		Hash: requestHash(b.ProtoReflect(), fence),
 		Response: func() ([]byte, error) {
 			return recordBytes(*committed)
 		},

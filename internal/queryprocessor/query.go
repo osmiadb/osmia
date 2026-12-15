@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -43,6 +44,14 @@ func (p *Processor) Query(ctx context.Context, tn tenant.Key, sql string, params
 // pageToken), streaming columns and rows to out and returning any
 // next_page_token and prev_page_token.
 func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
+	return p.FencedQueryPage(ctx, tn, fencetoken.Digest{}, sql, params, pageSize, pageToken, out)
+}
+
+// FencedQueryPage runs the query sql as QueryPage does, for a request with
+// the fence_token whose digest is fence, or with none for the zero Digest.
+// A query of a tenant reads only when the fence of the tenant in its
+// snapshot lets it (fences.go).
+func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
 	parsed, err := parse(sql, statements.RpcQuery, tn, params)
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -58,13 +67,16 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 			return exec.PageTokens{}, err
 		}
 		if sp, ok := target.(ShardProcessor); ok && sp.Processor() != nil {
-			return sp.Processor().queryLocalPage(ctx, req, parsed, params, page, target.ID(), out)
+			return sp.Processor().queryLocalPage(ctx, req, fence, parsed, params, page, target.ID(), out)
 		}
 		if err := p.begin(kindQuery); err != nil {
 			return exec.PageTokens{}, err
 		}
 		defer p.end(kindQuery)
 		return p.queryScatterPage(ctx, req, parsed, params, scope, page, out)
+	}
+	if _, ok := tn.Get(); ok {
+		return p.queryLocalPage(ctx, req, fence, parsed, params, page, shardmap.GlobalID, out)
 	}
 	if err := p.begin(kindQuery); err != nil {
 		return exec.PageTokens{}, err
@@ -92,7 +104,10 @@ func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (queryScope, 
 	return scopeGlobal, nil, nil
 }
 
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard string, out exec.Rows) (exec.PageTokens, error) {
+// queryLocalPage runs the query of the request req of a tenant on the shard
+// targetShard of p, after the check of the fence of the tenant in its
+// snapshot with the digest fence of the fence_token of the request.
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard string, out exec.Rows) (exec.PageTokens, error) {
 	if err := p.begin(kindQuery); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -112,6 +127,9 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, pa
 		if err != nil {
 			return exec.PageTokens{}, err
 		}
+	}
+	if err := p.admitRead(s.Get, req.Tenant(), fence); err != nil {
+		return exec.PageTokens{}, errors.Join(err, s.Close(), closeSnapshot(shared))
 	}
 	reportCatalogVersion(ctx, s.Catalog().Version())
 	return p.queryPageOn(s, shared, req, parsed, params, page, out)

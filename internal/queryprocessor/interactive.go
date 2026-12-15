@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -33,6 +34,10 @@ type Begin struct {
 	// carries no statement. It records no read, and its end sends nothing
 	// to the Journal. It has no Key.
 	ReadOnly bool
+	// Fence is the digest of the fence_token of the begin, or the zero
+	// Digest when it has none. A transaction of a tenant passes the fence
+	// of the tenant with it (fences.go).
+	Fence fencetoken.Digest
 }
 
 // InteractiveKey is the idempotency key of an interactive transaction, and
@@ -129,6 +134,7 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 			p.end(kindInteractive)
 			return err
 		}
+		key.fence = b.Fence
 		defer key.release()
 	}
 	// On a Tenant Shard, the transaction waits for the commits of its
@@ -174,7 +180,10 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 	if b.ReadOnly {
 		it.tx.ReadOnly()
 	}
-	if key != nil {
+	if err := it.admit(s, b.Fence); err != nil {
+		return err
+	}
+	if key != nil && !it.takeOver {
 		if done, err := it.recorded(); done || err != nil {
 			return err
 		}
@@ -218,6 +227,10 @@ type Interactive struct {
 	readOnly bool
 	// catalog is the catalog version of the snapshot.
 	catalog logentry.LSN
+	// takeOver is true for a write transaction that the fence of its begin
+	// refuses unless its first statement takes the fence over: it reads the
+	// record of its key after that statement.
+	takeOver bool
 }
 
 // CatalogVersion returns the catalog version of the snapshot of the
@@ -273,7 +286,23 @@ func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 	if err != nil {
 		return exec.Result{}, err
 	}
-	return execute(it.tx, i, parsed, s, page, it.p.lead, it.readOnly, deferred)
+	changes := fenceStatement(parsed.Statement)
+	if !changes {
+		if err := it.checkFence(); err != nil {
+			return exec.Result{}, err
+		}
+	}
+	res, err := execute(it.tx, i, parsed, s, page, it.p.lead, it.readOnly, deferred)
+	if err == nil && changes {
+		err = it.checkFence()
+	}
+	if err == nil && it.takeOver {
+		err = it.recordedAfterTakeOver()
+	}
+	if err != nil {
+		return exec.Result{}, err
+	}
+	return res, nil
 }
 
 // CommitSteps runs steps, the statements that the commit of the transaction
@@ -332,6 +361,10 @@ func (it *Interactive) commit(ctx context.Context) error {
 		return it.err
 	}
 	tx := it.tx
+	if err := it.checkFence(); err != nil {
+		it.end(err)
+		return it.err
+	}
 	wroteBeforeRecord := !tx.WroteNothing()
 	err := it.writeRecord()
 	if err == nil && wroteBeforeRecord && it.p.multiShard && it.p.shardID != "" && it.p.shardID != shardmap.MetaID {

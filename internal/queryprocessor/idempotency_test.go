@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -339,7 +340,7 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	if _, ok := readRecord(t, e, "long"); !ok {
 		t.Error("the removal removed the valid record")
 	}
-	wantRecords(t, metrics, 1, recordSize(longKey, []byte("long")))
+	wantRecords(t, metrics, 1, recordSize(longKey, []byte("long"), fencetoken.Digest{}))
 }
 
 // wantRecords fails the test unless the leader counted n records of bytes
@@ -683,7 +684,7 @@ func TestAKeyedInteractiveTransactionCountsItsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRecords(t, metrics, 1, recordSize(key, []byte("r")))
+	wantRecords(t, metrics, 1, recordSize(key, []byte("r"), fencetoken.Digest{}))
 }
 
 // A removal is not a transaction or a query, so the views that it reads

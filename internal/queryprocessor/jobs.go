@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -26,7 +28,11 @@ import (
 // statement and its parameters on its last committed state, as a statement
 // of a transaction binds. This server runs no job, so a statement that
 // passes the checks fails with UNIMPLEMENTED.
-func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, sql string, params ParamMap) error {
+//
+// fence is the digest of the fence_token of the request, or the zero Digest
+// when it has none. A job of a tenant passes the fence of the tenant in the
+// state that checks the statement first (fences.go).
+func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap) error {
 	parsed, err := parse(sql, statements.RpcStartJob, tn, params)
 	if err != nil {
 		return err
@@ -55,9 +61,9 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, sql string, par
 	}
 	req := newRequest(ctx, tn)
 	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
-		return sp.Processor().checkJob(ctx, req, parsed, params, targetShard)
+		return sp.Processor().checkJob(ctx, req, fence, parsed, params, targetShard)
 	}
-	return p.checkJob(ctx, req, parsed, params, targetShard)
+	return p.checkJob(ctx, req, fence, parsed, params, targetShard)
 }
 
 // metaJob reports whether the Meta Shard registers the job of j.
@@ -88,9 +94,11 @@ func checkJobRequest(j *syntax.StartJob, names []string, tn tenant.Key, params P
 
 // checkJob binds the parsed statement of START JOB with the named
 // parameters params on the last committed state of the shard targetShard,
-// whose processor p is. It fails with the error of the bind, or with
-// UNIMPLEMENTED when the statement binds.
-func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, targetShard string) error {
+// whose processor p is, after it checked the fence of the tenant of req in
+// that state with the digest fence of the fence_token of the request. It
+// fails with the error of the fence or of the bind, or with UNIMPLEMENTED
+// when the statement binds.
+func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fencetoken.Digest, parsed *syntax.Parsed, params ParamMap, targetShard string) error {
 	if err := p.begin(kindQuery); err != nil {
 		return err
 	}
@@ -104,7 +112,10 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *
 	}
 	q := &queryRead{snapshot: s, view: s.View}
 	q.acct = req.Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
-	_, _, err = prepare(q, parsed, params, false, false, false)
+	err = p.admitRead(s.Get, req.Tenant(), fence)
+	if err == nil {
+		_, _, err = prepare(q, parsed, params, false, false, false)
+	}
 	if err == nil {
 		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
 	}
@@ -121,7 +132,13 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *
 // job of one tenant, and the Meta Shard and the Global Shard for any other
 // job. This server runs no job, so a statement whose parameters pass the
 // checks fails with UNIMPLEMENTED.
-func (p *Processor) ControlJob(tn tenant.Key, sql string, params ParamMap) error {
+//
+// fence is the digest of the fence_token of the request, or the zero Digest
+// when it has none. A statement on a job of a tenant passes the fence of
+// the last entry of the shard of the tenant first, except PAUSE JOB and
+// KILL JOB without a token, which stop a job whatever the fence
+// (fences.go).
+func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap) error {
 	parsed, err := parse(sql, statements.RpcControlJob, tn, params)
 	if err != nil {
 		return err
@@ -130,8 +147,21 @@ func (p *Processor) ControlJob(tn tenant.Key, sql string, params ParamMap) error
 		return err
 	}
 	if id, ok := tn.Get(); ok {
-		if _, err := p.router.ShardForTenant(tn.TypeID(), id); err != nil {
+		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
+		if err != nil {
 			return err
+		}
+		kind := parsed.Statement.Kind()
+		stops := kind == statements.PauseJob || kind == statements.KillJob
+		if fence.Has() || !stops {
+			owner := p
+			if sp, ok := sh.(ShardProcessor); ok && sp.Processor() != nil {
+				owner = sp.Processor()
+			}
+			cur, fenced := owner.liveFence(tn)
+			if err := owner.decideFence(tn, cur, fenced, fence, commitrequest.FenceTransition{}); err != nil {
+				return err
+			}
 		}
 	}
 	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as PAUSE JOB

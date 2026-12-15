@@ -122,8 +122,8 @@ type Request struct {
 }
 
 // Statement is a statement after bind: *Select, *Explain, *Insert,
-// *Update, *Delete, *TruncateTable, *PurgeTenant, *CreateSchema,
-// *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream,
+// *Update, *Delete, *TruncateTable, *PurgeTenant, *FenceTenant,
+// *UnfenceTenant, *CreateSchema, *DropSchema, *CreateTable, *AlterTable, *DropTable, *CreateStream,
 // *AlterStream, *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
 // *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
@@ -378,6 +378,9 @@ type binder struct {
 	// system views of the tenants.
 	cross        bool
 	crossTargets int
+	// excludingFenced is true while the binder checks a CROSS TENANT
+	// EXCLUDING FENCED query.
+	excludingFenced bool
 	// systemViews is true when the statement reads a view of the namespace
 	// system.
 	systemViews bool

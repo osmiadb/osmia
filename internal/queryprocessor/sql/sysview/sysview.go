@@ -37,12 +37,15 @@
 // when the request is canceled, or the Query holds its snapshot past its
 // limit. A reader holds no row: it passes each row on as it makes it.
 //
+// The view of the fences (system.tenant_fences) reads the fence of every
+// fenced tenant, in the mode 3 alone.
+//
 // The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the types, the tables, and
 // the columns, indexes, links, and constraints of the tables, the Streams,
 // and the Queues, streams.go the views of the Streams, queues.go the views
-// of the Queues, consumers.go the views of the Consumers, and schedules.go
-// the views of the Schedules.
+// of the Queues, consumers.go the views of the Consumers, schedules.go the
+// views of the Schedules, and tenant_fences.go the view of the fences.
 package sysview
 
 import (
@@ -245,7 +248,7 @@ func (handlers) TableTenants(systemviews.View) systemviews.Reader[*Context, syst
 }
 
 func (handlers) TenantFences(systemviews.View) systemviews.Reader[*Context, systemviews.TenantFencesRow[types.Value]] {
-	return nil
+	return readTenantFences
 }
 
 func (handlers) Columns(systemviews.View) systemviews.Reader[*Context, systemviews.ColumnsRow[types.Value]] {

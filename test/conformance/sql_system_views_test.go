@@ -253,7 +253,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			// as the free space of the disk, differ between the runs.
 			for _, v := range systemviews.All() {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
-				if v.Access() == systemviews.AccessTenant {
+				if v.Access() == systemviews.AccessTenant || crossTenantOnlyViews[v] {
 					sql = "CROSS TENANT " + sql
 				}
 				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
@@ -272,14 +272,19 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 	})
 }
 
+// crossTenantOnlyViews are the views of the operation of every tenant,
+// which a CROSS TENANT query alone reads.
+var crossTenantOnlyViews = map[systemviews.View]bool{systemviews.TenantFences: true}
+
 // Each view answers a Query in the modes that its kind takes, and fails
 // with INVALID_REQUEST in the others. A view of the definitions or of the
 // whole server answers a Query without a tenant alone: a Query with a
 // tenant and a CROSS TENANT query fail, also when the CROSS TENANT query
 // reads a table with TENANT KEY too. A view of the tenants answers a Query
 // with a tenant and a CROSS TENANT query, and a Query without a tenant
-// fails. No transaction reads a view of either kind, also with a tenant and
-// read-only.
+// fails. A view of the operation of every tenant answers a CROSS TENANT
+// query alone. CROSS TENANT EXCLUDING FENCED reads no view. No transaction
+// reads a view of these kinds, also with a tenant and read-only.
 func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -312,15 +317,23 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
 				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Schedules,
 				systemviews.Server, systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
+				systemviews.TenantFences,
 			} {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
 				cross := "CROSS TENANT " + sql
 				// Each pair is a tenant and a query.
 				answers := [][2]string{{"", sql}}
 				fails := [][2]string{{"a", sql}, {"", cross}, {"", "CROSS TENANT SELECT id FROM docs WHERE EXISTS (SELECT 1 FROM " + v.String() + ")"}}
-				if perTenant[v] {
+				switch {
+				case perTenant[v]:
 					answers = [][2]string{{"a", sql}, {"", cross}}
 					fails = [][2]string{{"", sql}}
+				case crossTenantOnlyViews[v]:
+					answers = [][2]string{{"", cross}}
+					fails = [][2]string{{"a", sql}, {"", sql}}
+				}
+				if perTenant[v] || crossTenantOnlyViews[v] {
+					fails = append(fails, [2]string{"", "CROSS TENANT EXCLUDING FENCED " + sql})
 				}
 				for _, a := range answers {
 					cl.checkQueryIn(t, a[0], a[1], viewColumns(v), nil, false)

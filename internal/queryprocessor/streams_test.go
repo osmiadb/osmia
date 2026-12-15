@@ -96,7 +96,7 @@ func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.Key, steps ..
 		}
 		parsed[i] = p
 	}
-	res, err := run(tx, &batchRun{parsed: parsed, steps: steps}, l.lead)
+	res, err := run(tx, &batchRun{parsed: parsed, steps: steps}, l.lead, nil)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}

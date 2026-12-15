@@ -49,6 +49,14 @@ const (
 	markerPageToken      = "mkPageTokenC3m5Yp8"
 )
 
+// markerFenceToken is the marker value of a fence token in its canonical
+// form, and markerMalformedFenceToken of a fence_token that is not a fence
+// token. Each is a secret that a request carries.
+var (
+	markerFenceToken          = "osmia_fence_" + base64.RawURLEncoding.EncodeToString([]byte("mkFenceTokenE2q7Hs4mkFenceTokenE"))
+	markerMalformedFenceToken = "osmia_fence_mkMalformedFenceF5t8Lw1"
+)
+
 // markerInteger is the marker value of an integer: a value of an INT64
 // column, a literal, or a parameter. Its decimal form is the string that the
 // check looks for. The output has no reason to hold these 13 digits in a row.
@@ -63,6 +71,7 @@ var outputMarkers = func() []string {
 		markerAdminToken, markerAuthorization, markerSQLLiteral, markerParameter,
 		markerIdempotencyKey, markerReceipt, markerPayload, markerHeaderValue,
 		markerOrderingKey, markerEventName, markerRequestBody, markerPageToken,
+		markerFenceToken, markerFenceToken[len("osmia_fence_"):], markerMalformedFenceToken,
 		strconv.FormatInt(markerInteger, 10),
 	} {
 		out = append(out, m, base64.StdEncoding.EncodeToString([]byte(m)))

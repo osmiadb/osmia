@@ -48,6 +48,9 @@ type Registry struct {
 	// osmia_shard_split_in_progress, osmia_catalog_version, and
 	// osmia_catalog_sync_lag_versions.
 	shards atomic.Pointer[func() Shards]
+	// fencedTenants gives the values of osmia_fenced_tenants. It is nil
+	// until the server sets it, and the gauge has no series then.
+	fencedTenants atomic.Pointer[func() []FencedTenants]
 	// buffers gives the values of the metrics osmia_buffer_* of the Streams
 	// and the Queues. It is nil until the server sets it, and the metrics
 	// have no series then.

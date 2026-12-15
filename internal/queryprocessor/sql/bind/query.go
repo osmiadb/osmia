@@ -90,7 +90,7 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 // tenants. It reads no GLOBAL table and no other view, as checkTableAccess
 // and systemView check. EXCLUDING FENCED fails with UNIMPLEMENTED, and with
 // INVALID_REQUEST for a query that reads a view, which takes no EXCLUDING
-// FENCED. Each correlated subquery of the query obeys checkCorrelated.
+// FENCED, as systemView checks. Each correlated subquery of the query obeys checkCorrelated.
 func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 	_, tenanted := b.tenant.Get()
 	switch {
@@ -101,15 +101,13 @@ func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 	case b.paginated:
 		return nil, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query cannot be paginated; send it with page_size 0")
 	}
-	b.cross = true
-	defer func() { b.cross = false }()
+	b.cross, b.excludingFenced = true, q.ExcludingFenced
+	defer func() { b.cross, b.excludingFenced = false, false }()
 	bound, err := b.bindQueryAt(q, newScope(nil), true)
 	if err != nil {
 		return nil, err
 	}
 	switch {
-	case q.ExcludingFenced && b.systemViews:
-		return nil, dberr.New(reasons.InvalidRequest, "CROSS TENANT EXCLUDING FENCED cannot read a view of the namespace system; send the query with CROSS TENANT alone")
 	case q.ExcludingFenced:
 		return nil, notBuilt("this server does not build CROSS TENANT EXCLUDING FENCED")
 	case b.crossTargets == 0:

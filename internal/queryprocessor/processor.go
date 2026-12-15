@@ -234,6 +234,9 @@ type Adjudicator interface {
 	// WaitAllRefTickets waits as WaitRefTickets does, for the commits of
 	// every tenant.
 	WaitAllRefTickets(ctx context.Context) error
+	// TenantFence returns the fence of the tenant t as of the last entry
+	// that the Adjudicator appended, and whether t is fenced.
+	TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool)
 }
 
 // Ref is the projection of the SHARED tables of the Global Shard on the

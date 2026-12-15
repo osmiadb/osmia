@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -226,7 +227,7 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	size1 := recordSize(key1, []byte("r"))
+	size1 := recordSize(key1, []byte("r"), fencetoken.Digest{})
 	wantRecords(t, metrics, 1, size1)
 
 	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
@@ -244,5 +245,5 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantRecords(t, metrics, 2, size1+recordSize(key2, []byte("r")))
+	wantRecords(t, metrics, 2, size1+recordSize(key2, []byte("r"), fencetoken.Digest{}))
 }

@@ -44,6 +44,14 @@ type Request struct {
 	// Tenant Shard with SharedReads holds a ticket of the tenant until the
 	// entry is applied, and the snapshots of the tenant wait for it.
 	Tenant keyspace.Tenant
+	// FencePrecondition, when it is not nil, is what the commit needs of
+	// the fence of Tenant, and FenceTransition what the statements did to
+	// it. The Adjudicator decides them with DecideFence on the fence of the
+	// last entry, before it checks the reads, and the request fails with a
+	// FenceRejected when they do not hold. A request of a transaction of a
+	// tenant has a FencePrecondition.
+	FencePrecondition *FencePrecondition
+	FenceTransition   FenceTransition
 	// RefTicket is the number of the ticket of Tenant that the commit
 	// holds, or 0. When the Journal takes the entry of the request, the
 	// ticket gets its LSN, so that the ticket lasts until the entry is

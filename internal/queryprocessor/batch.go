@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -109,6 +110,10 @@ type Batch struct {
 	// committed state, with all their checks, and then drops its writes:
 	// it sends nothing to the Journal.
 	DryRun bool
+	// Fence is the digest of the fence_token of the request, or the zero
+	// Digest when it has none. A batch of a tenant passes the fence of the
+	// tenant with it (fences.go).
+	Fence fencetoken.Digest
 }
 
 // A batch with ReadOnly or DryRun has no Key: the server refuses a key on
@@ -137,6 +142,9 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 		}
 		parsed[i] = ps
 	}
+	if err := checkFencePlace(parsed, b.Fence); err != nil {
+		return nil, TxMeta{}, err
+	}
 	hasDDL := b.Catalog
 	var target Shard
 	targetShard := shardmap.GlobalID
@@ -155,7 +163,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	} else if p.multiShard {
 		target = p.router.Global()
 	}
-	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun}
+	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun, fence: b.Fence}
 	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
 		return sp.Processor().executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 	}
@@ -192,7 +200,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		if hasDDL {
 			kind = recordOfExecuteCatalogTx
 		}
-		b.key = &keyOfBatch{Idempotency: *key, record: k, kind: kind}
+		b.key = &keyOfBatch{Idempotency: *key, record: k, kind: kind, fence: b.fence}
 	}
 	results, err := p.runBatch(ctx, b)
 	if err != nil {
@@ -249,8 +257,18 @@ type batchRun struct {
 	// usesShared is true when a run detected that a statement in the batch
 	// references a SHARED table.
 	usesShared bool
-	// readOnly and dryRun are the ReadOnly and DryRun of the Batch.
+	// readOnly and dryRun are the ReadOnly and DryRun of the Batch, and
+	// fence its Fence.
 	readOnly, dryRun bool
+	fence            fencetoken.Digest
+}
+
+// page returns the page of the step i of b.
+func (b *batchRun) page(i int) exec.PageRequest {
+	if i < len(b.pages) {
+		return b.pages[i]
+	}
+	return exec.PageRequest{}
 }
 
 // runUncommitted runs the batch b of a read-only batch or of a dry run once,
@@ -285,7 +303,11 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 	if b.readOnly {
 		tx.ReadOnly()
 	}
-	results, err := runSteps(tx, b, p.lead, errDryRunDeferred)
+	first, _, err := p.admitBatch(tx, b)
+	if err != nil {
+		return nil, 0, abort(tx, err)
+	}
+	results, err := runSteps(tx, b, p.lead, errDryRunDeferred, first)
 	if err = abort(tx, err); err != nil {
 		return nil, 0, err
 	}
@@ -393,7 +415,11 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, shared, b.req)
-	if done, err := p.recorded(tx, *b); done || err != nil {
+	first, done, err := p.admitBatch(tx, b)
+	if !done && err == nil {
+		done, err = p.recorded(tx, *b)
+	}
+	if done || err != nil {
 		if done && err == nil {
 			b.catalogVersion = snapCatalog
 		}
@@ -406,7 +432,7 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	}
 	b.runs++
 	start := p.wall.Now()
-	results, err := run(tx, b, p.lead)
+	results, err := run(tx, b, p.lead, first)
 	b.took = p.wall.Now().Sub(start)
 	if d, ok := errors.AsType[commitrequest.CounterDeleted](err); ok {
 		// The run took a number of a counter that an entry after its
@@ -541,7 +567,11 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		} else {
 			tx = txn.New(s, leader{p: p, alone: alone}, b.req)
 		}
-		if done, err := p.recorded(tx, *b); done || err != nil {
+		first, done, err := p.admitBatch(tx, b)
+		if !done && err == nil {
+			done, err = p.recorded(tx, *b)
+		}
+		if done || err != nil {
 			if done && err == nil {
 				b.catalogVersion = snapCatalog
 			}
@@ -550,7 +580,7 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err := p.again(s, *b); err != nil {
 			return nil, abort(tx, err)
 		}
-		results, err := run(tx, b, p.lead)
+		results, err := run(tx, b, p.lead, first)
 		if err != nil {
 			return nil, abort(tx, err)
 		}
@@ -575,9 +605,10 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 
 // run runs the steps of the batch b in tx, with the leader lead, and
 // returns the result of each step, as runSteps does. When the batch emits
-// events, the commit of tx completes the results, as complete does.
-func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
-	results, err := runSteps(tx, b, lead, nil)
+// events, the commit of tx completes the results, as complete does. first
+// is the result of the first step when it ran before, or nil.
+func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.Result, error) {
+	results, err := runSteps(tx, b, lead, nil, first)
 	if err != nil {
 		return nil, err
 	}
@@ -590,12 +621,12 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 		txAcct := tx.Statement(-1).Transaction()
 		accounted := len(response)
 		completed := func() ([]byte, error) {
-			return finalizeRecordResponse(txAcct, b.key.record, &accounted, &b.key.size, b.key.Response)
+			return finalizeRecordResponse(txAcct, b.key.record, b.key.fence, &accounted, &b.key.size, b.key.Response)
 		}
-		if err := tx.Record(recordMark(b.key.record, b.key.kind, b.key.Hash, b.key.TTL, response), completed); err != nil {
+		if err := tx.Record(recordMark(b.key.record, b.key.kind, b.key.fence, b.key.Hash, b.key.TTL, response), completed); err != nil {
 			return nil, err
 		}
-		b.key.size = recordSize(b.key.record, response)
+		b.key.size = recordSize(b.key.record, response, b.key.fence)
 	}
 	return results, nil
 }
@@ -605,15 +636,17 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 // transaction of the catalog, and checks the results with the fit of b.
 // When a step fails, runSteps returns its error with the index of the step.
 // deferred is the failure of a RETURNING that reads a value that only the
-// commit gives, or nil when the commit completes the results.
-func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error) ([]exec.Result, error) {
+// commit gives, or nil when the commit completes the results. first is the
+// result of the first step when it ran before, as admitBatch runs FENCE
+// TENANT, or nil.
+func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
 	for i, s := range b.steps {
-		var page exec.PageRequest
-		if i < len(b.pages) {
-			page = b.pages[i]
+		if i == 0 && first != nil {
+			results[0] = *first
+			continue
 		}
-		res, err := execute(tx, i, b.parsed[i], s, page, lead, b.readOnly, deferred)
+		res, err := execute(tx, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -662,6 +695,10 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // events of an EMIT, and a RETURNING that reads them fails with deferred.
 // readOnly is true for a read-only transaction.
 func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error) (exec.Result, error) {
+	if tx.Unfenced() {
+		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
+		return exec.Result{}, dberr.New(reasons.InvalidRequest, parsed.Statement.Kind().Name()+" runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction")
+	}
 	acct := tx.Statement(i)
 	p, values, err := prepare(tx, parsed, s.Params, false, readOnly, page.Size > 0)
 	if err != nil {

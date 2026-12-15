@@ -59,20 +59,6 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tag: "t"}))
 		check("BeginTx.tag", got)
 
-		const token = "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-		check("ExecuteTxRequest.fence_token", cl.executeTx(t, &osmiav1.ExecuteTxRequest{
-			Steps:      []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id) VALUES (1)")},
-			FenceToken: token,
-		}))
-		got, _ = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM t", FenceToken: token})
-		check("QueryRequest.fence_token", got)
-		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{FenceToken: token}))
-		check("BeginTx.fence_token", got)
-		job, err = cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM missing", FenceToken: token})
-		check("StartJobRequest.fence_token", record(t, "StartJob", job, err))
-		control, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "SELECT id FROM t", FenceToken: token})
-		check("ControlJobRequest.fence_token", record(t, "ControlJob", control, err))
-
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
 	}))

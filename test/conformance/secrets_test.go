@@ -187,6 +187,8 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 				t.Errorf("Extend of a marker = %v, want RECEIPT_INVALID", o)
 			}
 
+			secretsFenceTokens(t, s, c.entryPoint, header)
+
 			if code := s.stop(t); code != 0 {
 				t.Fatalf("osmia exited with %d after SIGTERM, want 0", code)
 			}
@@ -202,4 +204,41 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 			secretsCheckLines(t, s.p)
 		},
 	})
+}
+
+// secretsFenceTokens sends each RPC with a fence_token, a fence token in its
+// canonical form and a fence_token that is not one, to s through the entry
+// point e, with the header header, and through gRPC for the streams of
+// Transaction. The canonical token passes the format and fails at the fence
+// of the tenant, which is not fenced; the other fails with INVALID_VALUE. No
+// error holds either token.
+func secretsFenceTokens(t *testing.T, s *osmiaServer, e entryPoint, header http.Header) {
+	t.Helper()
+	cl := secretsClient(t, s, e, header, nil)
+	g := secretsClient(t, s, entryGRPC, header, nil)
+	cl.execDDL(t, sqlStep(createTKString))
+	for _, tc := range []struct{ token, want string }{{markerFenceToken, "TENANT_FENCED"}, {markerMalformedFenceToken, "INVALID_VALUE"}} {
+		token, want := tc.token, tc.want
+		txRes, txErr := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("a"), FenceToken: token, Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
+		queryOut, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("a"), FenceToken: token, Sql: "SELECT 1"})
+		jobRes, jobErr := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey("a"), FenceToken: token, Sql: "START JOB DELETE FROM public.users"})
+		controlRes, controlErr := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey("a"), FenceToken: token, Sql: "RESUME JOB 'j'"})
+		begin, _ := g.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tenant: tenantKey("a"), FenceToken: token, ReadOnly: true}))
+		for _, o := range []outcome{
+			secretsCall(t, "ExecuteTx", txRes, txErr),
+			queryOut,
+			secretsCall(t, "StartJob", jobRes, jobErr),
+			secretsCall(t, "ControlJob", controlRes, controlErr),
+			begin,
+		} {
+			if o.reason != want {
+				t.Errorf("%v with a fence_token, want %s", o, want)
+			}
+			for k, v := range o.metadata {
+				for _, x := range outputLeaks("the metadata of the error of "+o.method, k+"="+v) {
+					t.Error(x)
+				}
+			}
+		}
+	}
 }

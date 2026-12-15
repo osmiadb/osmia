@@ -108,6 +108,29 @@ const (
 	// after which the event waits for its redelivery from retry_delay_min up
 	// to retry_delay_max.
 	SceneBackoffAfterExpiry = "consumer_backoff_after_expiry"
+	// ScenePauseHeld is a first delivery, after the RESUME of a paused
+	// window, of an event that a batch emitted to the target in the window
+	// (consumerpausecheck.go).
+	ScenePauseHeld = "consumer_pause_held"
+	// ScenePauseUnchanged is a PAUSE of a paused target or a RESUME of an
+	// active one, which succeeded with changed false.
+	ScenePauseUnchanged = "consumer_pause_unchanged"
+	// SceneSettleWhilePaused is a lone settlement or an Extend that took
+	// effect in a paused window of its target.
+	SceneSettleWhilePaused = "consumer_settle_while_paused"
+	// SceneRedriveWhilePaused is a REDRIVE that moved events back to its
+	// target in a paused window of the target.
+	SceneRedriveWhilePaused = "consumer_redrive_while_paused"
+	// SceneRedeliveredAfterPause is a redelivery, after the RESUME of a
+	// paused window, of an event whose delivery before came before the
+	// PAUSE: the delivery ended without a settlement that took effect, as
+	// its ack_wait passed, or with a NAK.
+	SceneRedeliveredAfterPause = "consumer_redelivered_after_pause"
+	// ScenePausedAcrossRestart is a read of the state of a target in a
+	// later life of the server than the PAUSE of a window that no RESUME
+	// closed: the target stayed paused through the stop or the kill of the
+	// server.
+	ScenePausedAcrossRestart = "consumer_paused_across_restart"
 )
 
 // ConsumerSceneNames are the scenes of the Consumers. A run of many faults
@@ -119,6 +142,8 @@ var ConsumerSceneNames = []string{
 	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
 	SceneSeekBackfilled, SceneSeekKeptOutOfStream, SceneDLQInserted, SceneDLQMaxDefer, SceneQueueDelivered,
 	SceneTenantSubscription, SceneDeferredHoldsKey, SceneBackoffAfterExpiry,
+	ScenePauseHeld, ScenePauseUnchanged, SceneSettleWhilePaused, SceneRedriveWhilePaused, SceneRedeliveredAfterPause,
+	ScenePausedAcrossRestart,
 }
 
 // floodPending is the number of the events that a tenant has waiting for

@@ -65,7 +65,8 @@ import (
 // third of the requests of their workers, when the DLQs hold events.
 //
 // The workers of the Consumers (consumerworker.go) attach to the Consumers
-// with Consume while the workers of the load run, and settle what they get.
+// with Consume while the workers of the load run, and settle what they get,
+// while the controller (consumercontrol.go) pauses and resumes them.
 //
 // The PURGE TENANT of the load (removal) deletes the state of the Consumers
 // for the tenant too. The last life reads the tables of the effects, the
@@ -641,8 +642,9 @@ func dlqSelection(rng *rand.Rand) string {
 }
 
 // consumerFinalReads returns the Queries that read the tables of the
-// effects, without a tenant ID and with each tenant ID of tenants, and the
-// Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT.
+// effects, without a tenant ID and with each tenant ID of tenants, the
+// Streams of the Consumers and the DLQ of each Consumer with CROSS TENANT,
+// and the state of each Consumer and each Queue (pauseStatsReads).
 func consumerFinalReads(tenants []string) []txOp {
 	ops := []txOp{{method: MethodQuery, steps: []Step{selectAll(cwTable)}}}
 	for _, tn := range tenants {
@@ -664,7 +666,7 @@ func consumerFinalReads(tenants []string) []txOp {
 		}
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: cross + "SELECT * FROM scheduled_events(" + q.name + ")"}}})
 	}
-	return ops
+	return append(ops, pauseStatsReads()...)
 }
 
 // isConsumerStreamName reports whether name is the name of a Stream of the

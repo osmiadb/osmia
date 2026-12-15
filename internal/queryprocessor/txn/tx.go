@@ -708,6 +708,29 @@ func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
 	return t.reads.key(t.step, src, key)
 }
 
+// RecordReadReverseBitmap records the read of the reverse keys of the index
+// indexID of the table tableID and the tenant kt of the rows of rows, through
+// the source src, or with no source for nil, without reading their values. A
+// later commit conflicts with the read only when it writes the reverse key of
+// one of the rows. The reads of one statement of one index through one source
+// make one read, of the union of their rows. It records nothing for a nil or
+// empty rows, and for a transaction that only reads its snapshot. t keeps a
+// copy of rows.
+func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+	if err := t.Failed(); err != nil {
+		return err
+	}
+	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	if err != nil {
+		return err
+	}
+	shared, err := t.isSharedKey(prefix)
+	if err != nil {
+		return err
+	}
+	return t.reads.reverseRows(t.step, src, prefix, rows, shared)
+}
+
 // ReadCursor reads ranges one after another, each as the Scan of a
 // transaction reads it, through one Cursor of the state. The statement that
 // opened it closes it before it ends.

@@ -319,7 +319,7 @@ func (t *Tx) conflictReads() (reads, sharedReads []commitrequest.Range) {
 	}
 	noRows := defectOn(defectNoConflictCheck)
 	for r := range t.requested() {
-		rng := commitrequest.Range{Lower: r.Lower, Upper: r.Upper}
+		rng := commitrequest.Range{Lower: r.Lower, Upper: r.Upper, ReversePrefix: r.prefix, ReverseRows: r.rows}
 		if noRows && tableData(r.Kind) {
 			rng = commitrequest.Range{Lower: r.Lower, Upper: r.Lower}
 		}

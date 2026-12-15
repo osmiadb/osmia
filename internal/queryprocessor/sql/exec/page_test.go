@@ -960,3 +960,7 @@ func paramSlots(vs []types.Value) map[string]bind.ParamSlot {
 	}
 	return m
 }
+
+func (*pageTestTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
+}

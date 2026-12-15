@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -385,6 +386,11 @@ func (q *queryRead) RecordReadRange(catalog.ReadSource, []byte, []byte) error { 
 
 // RecordReadKey is a no-op because a query records no read.
 func (q *queryRead) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
+
+// RecordReadReverseBitmap is a no-op because a query records no read.
+func (q *queryRead) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
+}
 
 // Scan calls fn with each key from lower up to upper and its value. It reads
 // the keys in chunks, and calls fn for the keys of a chunk after it has

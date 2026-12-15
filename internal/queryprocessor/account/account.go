@@ -24,7 +24,8 @@
 //
 // A structure that grows adds to the account and subtracts from it, and
 // holds no count of its own. The account counts encoded bytes, with one
-// function for each rule: WriteSize, KeyReadSize, and RangeReadSize. A row
+// function for each rule: WriteSize, KeyReadSize, RangeReadSize, and
+// ReverseBitmapReadSize. A row
 // that a statement holds counts the bytes of its key and of its value as the
 // table stores them: the size that the scan of the rows gives, or for a row
 // that an UPDATE writes, the size of the encoded row. A
@@ -254,6 +255,20 @@ func KeyReadSize(key []byte) int64 { return int64(len(key)) }
 // upper in the record of the reads: the bytes of its two ends. A nil upper
 // counts no byte.
 func RangeReadSize(lower, upper []byte) int64 { return int64(len(lower) + len(upper)) }
+
+// ReverseBitmapReadSize returns the size of a reverse bitmap read in the
+// record of the reads: the bytes of its reverse prefix, and the bytes of the
+// canonical encoding of its set of row IDs. The size depends on the set
+// alone, and not on how the set is held in memory.
+func ReverseBitmapReadSize(prefix []byte, canonicalBitmapBytes int) int64 {
+	return int64(len(prefix) + canonicalBitmapBytes)
+}
+
+// AddReadRecord changes the size of the record of the reads by delta. A
+// negative delta is the shrink of a read that the record replaced with a
+// smaller one. It refuses a growth over ReadRecordMax as ReadKey does, and
+// then changes nothing.
+func (t *Transaction) AddReadRecord(delta int64) error { return t.addRead(delta) }
 
 // ReadKey counts the read of key alone in the record of the reads. It
 // refuses the read with TX_TOO_LARGE when the record would grow over

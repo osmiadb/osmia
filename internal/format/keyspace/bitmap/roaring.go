@@ -367,6 +367,68 @@ func (b *RoaringBitmap) CountRange(lo, hi uint64) uint64 {
 	return total
 }
 
+// Minimum returns the smallest row ID of b, and false when b is empty.
+func (b *RoaringBitmap) Minimum() (uint64, bool) {
+	if len(b.entries) == 0 {
+		return 0, false
+	}
+	e := b.entries[0]
+	if e.c == nil {
+		return e.high << 16, true
+	}
+	var low uint16
+	e.c.forEach(func(v uint16) bool {
+		low = v
+		return false
+	})
+	return e.high<<16 | uint64(low), true
+}
+
+// Maximum returns the largest row ID of b, and false when b is empty.
+func (b *RoaringBitmap) Maximum() (uint64, bool) {
+	if len(b.entries) == 0 {
+		return 0, false
+	}
+	e := b.entries[len(b.entries)-1]
+	if e.c == nil {
+		return e.end()<<16 - 1, true
+	}
+	var low uint16
+	e.c.forEachReverse(func(v uint16) bool {
+		low = v
+		return false
+	})
+	return e.high<<16 | uint64(low), true
+}
+
+// HasAnyInRange reports whether b holds a row ID from lo up to hi, both in
+// the range. It looks at no more than the entries of the chunks of lo and
+// hi: an entry of a chunk between them is not empty.
+func (b *RoaringBitmap) HasAnyInRange(lo, hi uint64) bool {
+	if lo > hi {
+		return false
+	}
+	hlo, hhi := lo>>16, hi>>16
+	i := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].end() > hlo })
+	for ; i < len(b.entries) && b.entries[i].high <= hhi; i++ {
+		e := b.entries[i]
+		if e.c == nil {
+			return true
+		}
+		l, h := uint16(0), uint16(math.MaxUint16)
+		if e.high == hlo {
+			l = uint16(lo)
+		}
+		if e.high == hhi {
+			h = uint16(hi)
+		}
+		if e.c.rangeCardinality(l, h) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Ranges returns an ascending iterator over the maximal runs of row IDs of
 // b: each is a start, which is in b, and an end, which is not. A run that
 // ends at the last row ID has the end 0. The runs join across the chunks.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -28,6 +29,10 @@ func (mv *MultiView) LookupRangeReverse(lower, upper []byte, fn func(key, value 
 func (mv *MultiView) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
 
 func (mv *MultiView) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
+
+func (mv *MultiView) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
+}
 
 func (mv *MultiView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {

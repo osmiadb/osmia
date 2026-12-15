@@ -402,6 +402,16 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		}
 	}
 	{
+		var rid uint64
+		var ok bool
+		fuzzcheck.Alloc(t, n, func() { rid, ok = keyspace.DecodeBitmapReverseSuffix(data) })
+		if ok {
+			checkCanonicalKey(t, "bitmap reverse suffix", data, func() ([]byte, error) {
+				return keyspace.BitmapReverseRowSpan(nil, rid, rid).Start, nil
+			})
+		}
+	}
+	{
 		var tid uint64
 		var tn keyspace.Tenant
 		var rest []byte

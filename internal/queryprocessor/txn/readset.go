@@ -1,9 +1,11 @@
 package txn
 
 import (
+	"bytes"
 	"encoding/binary"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -14,6 +16,11 @@ import (
 // Upper is after every key. A read of one key has the range of that key
 // alone: Upper is the key with a zero byte after it, the first key after the
 // key.
+//
+// A reverse bitmap read reads the reverse keys of one index and tenant of
+// the rows of a set of row IDs alone, and not the keys between them. Lower
+// and Upper are then the range from the key of the smallest row up to and
+// including the key of the largest, which holds those keys.
 //
 // A read also keeps the statement that read, and the object and the key
 // that it read through: the kind of its keys, and the ID at their start. It
@@ -42,11 +49,19 @@ type Read struct {
 	name int32
 	// shared is true when the read targeted a SHARED table on Shard 0.
 	shared bool
+	// rows is the set of the row IDs of a reverse bitmap read, and prefix
+	// the start of its keys. Both are nil for another read. No one changes it after
+	// the record takes it.
+	prefix []byte
+	rows   *bitmap.RoaringBitmap
 }
 
 // size returns the size of the read in the record of the reads, by the rule
 // of the account.
 func (r Read) size() int64 {
+	if r.rows != nil {
+		return account.ReverseBitmapReadSize(r.prefix, r.rows.EncodedLen())
+	}
 	if r.point {
 		return account.KeyReadSize(r.Lower)
 	}
@@ -72,6 +87,18 @@ func spanRead(step int, name int32, lower, upper []byte) Read {
 		r.Upper = append([]byte(nil), upper...)
 	}
 	return r
+}
+
+// reverseRead returns the reverse bitmap read of the rows of rows, whose
+// reverse keys begin with prefix, by the statement step, whose source has the
+// name at the index name less 1. The read keeps prefix and rows. rows is not
+// empty.
+func reverseRead(step int, name int32, prefix []byte, rows *bitmap.RoaringBitmap) Read {
+	kind, object := readObject(prefix)
+	lo, _ := rows.Minimum()
+	hi, _ := rows.Maximum()
+	span := keyspace.BitmapReverseRowSpan(prefix, lo, hi)
+	return Read{Step: step, Kind: kind, Object: object, Lower: span.Start, Upper: span.End, name: name, prefix: prefix, rows: rows}
 }
 
 // readObject returns the kind of key, and the ID of the object at its start.
@@ -102,6 +129,12 @@ func tableData(kind keys.Kind) bool {
 // statement recorded before adds nothing to the record. The account of the
 // transaction counts the reads.
 //
+// A statement that reads the reverse keys of one index and tenant several
+// times through one source records one reverse bitmap read: the union of the row IDs of
+// its reads. The union replaces the read, and the account counts the change
+// of its size, which is negative when the canonical encoding of the union is
+// smaller.
+//
 // The record keeps the name of the source of each read: once for each
 // statement and source, in names, and the index of the name in each read.
 // So the record holds no string for each read, and a statement that reads
@@ -122,6 +155,10 @@ type readSet struct {
 	spans map[string]struct{}
 	// buf is the buffer of the key of a range.
 	buf []byte
+	// reverseStep is the statement of reverse, and reverse holds the index
+	// in reads of each reverse bitmap read of the statement reverseStep.
+	reverseStep int
+	reverse     map[reverseKey]int
 	// firstStep is the statement of first, the table of the first rows that
 	// it read, which the defect defectFirstTableOnly keeps.
 	firstStep int
@@ -132,6 +169,14 @@ type readSet struct {
 	// records no read, and its reads take nothing of the budget of the
 	// record.
 	off bool
+}
+
+// reverseKey is what a reverse bitmap read of a statement is one of: its
+// source, the prefix of its keys, and whether it read a SHARED table.
+type reverseKey struct {
+	source catalog.ReadSource
+	prefix string
+	shared bool
 }
 
 // sourced is a source of the reads of a statement, and the index of its name
@@ -265,4 +310,45 @@ func spanKey(dst, lower, upper []byte) []byte {
 	dst = binary.AppendUvarint(dst, uint64(len(lower)))
 	dst = append(dst, lower...)
 	return append(dst, upper...)
+}
+
+// reverseRows records the read of the reverse keys under prefix of the rows
+// of rows by the statement step through the source src, or with no source
+// for nil. When the statement recorded such a read before, the union of the
+// two replaces it. It records nothing for an empty rows. It fails as key
+// does, and then changes nothing. The record keeps a copy of rows.
+func (s *readSet) reverseRows(step int, src catalog.ReadSource, prefix []byte, rows *bitmap.RoaringBitmap, shared bool) error {
+	if s.off || rows == nil || rows.IsEmpty() || s.laterTable(step, prefix) {
+		return nil
+	}
+	if s.reverse == nil || s.reverseStep != step {
+		s.reverseStep, s.reverse = step, map[reverseKey]int{}
+	}
+	k := reverseKey{source: src, prefix: string(prefix), shared: shared}
+	if i, ok := s.reverse[k]; ok {
+		old := s.reads[i]
+		merged := old.rows.Clone()
+		merged.Or(rows)
+		merged.RunOptimize()
+		r := reverseRead(step, old.name, old.prefix, merged)
+		r.shared = shared
+		if err := s.acct.AddReadRecord(r.size() - old.size()); err != nil {
+			return err
+		}
+		s.reads[i] = r
+		return nil
+	}
+	own := rows.Clone()
+	own.RunOptimize()
+	if err := s.acct.AddReadRecord(account.ReverseBitmapReadSize(prefix, own.EncodedLen())); err != nil {
+		return err
+	}
+	r := reverseRead(step, s.nameOf(step, src), bytes.Clone(prefix), own)
+	r.shared = shared
+	if shared {
+		s.hasShared = true
+	}
+	s.reverse[k] = len(s.reads)
+	s.reads = append(s.reads, r)
+	return nil
 }

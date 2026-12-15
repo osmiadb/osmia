@@ -3,6 +3,7 @@ package keyspace
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
@@ -305,6 +306,93 @@ func BitmapReverseSpan(tableID, indexID uint64, tenant Tenant) (Span, error) {
 		return Span{}, err
 	}
 	return prefixSpan(append(prefix, bitmapReverseMark)), nil
+}
+
+// BitmapReversePrefix returns the bytes at the start of each reverse (0x01)
+// row-value key of one table, index, and tenant: the index_entry prefix and
+// the reverse direction mark.
+func BitmapReversePrefix(tableID, indexID uint64, tenant Tenant) ([]byte, error) {
+	prefix, err := IndexEntryPrefix(tableID, indexID, tenant)
+	if err != nil {
+		return nil, err
+	}
+	return append(prefix, bitmapReverseMark), nil
+}
+
+// BitmapReverseRowSpan returns the range of the reverse keys under
+// reversePrefix, which BitmapReversePrefix gives, from the key of minRowID up
+// to and including the key of maxRowID.
+func BitmapReverseRowSpan(reversePrefix []byte, minRowID, maxRowID uint64) Span {
+	start := keyenc.AppendUint(slices.Clip(reversePrefix), minRowID)
+	end := keyenc.AppendUint(slices.Clip(reversePrefix), maxRowID)
+	return Span{Start: start, End: append(end, 0)}
+}
+
+// DecodeBitmapReverseSuffix decodes the row ID of a reverse key from the bytes
+// of the key after its reverse prefix. ok is false when suffix is not the
+// encoding of one row ID alone.
+func DecodeBitmapReverseSuffix(suffix []byte) (rowID uint64, ok bool) {
+	rowID, rest, err := keyenc.DecodeUint(suffix)
+	if err != nil || len(rest) != 0 {
+		return 0, false
+	}
+	return rowID, true
+}
+
+// BitmapReverseRowRange returns the row IDs whose reverse keys under
+// reversePrefix are in the range from lower up to upper: lower is in the
+// range, upper is not, and a nil upper is after every key. The row IDs are
+// the ones from lo up to and including hi, because the encoding of the row
+// IDs keeps their order. ok is false when the range holds the reverse key of
+// no row ID. lower and upper can be any bytes, not only keys of rows.
+func BitmapReverseRowRange(reversePrefix, lower, upper []byte) (lo, hi uint64, ok bool) {
+	if bytes.Compare(lower, reversePrefix) > 0 {
+		if !bytes.HasPrefix(lower, reversePrefix) {
+			return 0, 0, false
+		}
+		if lo, ok = firstRowIDAtOrAfter(lower[len(reversePrefix):]); !ok {
+			return 0, 0, false
+		}
+	}
+	hi = math.MaxUint64
+	if upper != nil {
+		if bytes.Compare(upper, reversePrefix) <= 0 {
+			return 0, 0, false
+		}
+		if bytes.HasPrefix(upper, reversePrefix) {
+			if first, found := firstRowIDAtOrAfter(upper[len(reversePrefix):]); found {
+				if first == 0 {
+					return 0, 0, false
+				}
+				hi = first - 1
+			}
+		}
+	}
+	return lo, hi, lo <= hi
+}
+
+// firstRowIDAtOrAfter returns the smallest row ID whose encoding is at or
+// after suffix in the order of the bytes, and false when every encoding is
+// before suffix. It searches the row IDs by halves, which keeps the order of
+// their encodings.
+func firstRowIDAtOrAfter(suffix []byte) (uint64, bool) {
+	var buf [9]byte
+	atOrAfter := func(rowID uint64) bool {
+		return bytes.Compare(keyenc.AppendUint(buf[:0], rowID), suffix) >= 0
+	}
+	if !atOrAfter(math.MaxUint64) {
+		return 0, false
+	}
+	lo, hi := uint64(0), uint64(math.MaxUint64)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if atOrAfter(mid) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo, true
 }
 
 // EncodeBitmapReverseArrayValues encodes the sorted distinct element encodings

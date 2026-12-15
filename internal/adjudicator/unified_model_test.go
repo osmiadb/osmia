@@ -234,7 +234,7 @@ func (m *unifiedAdjModel) recordHistory(lsn logentry.LSN, writes []Range) {
 	m.histLog = append(m.histLog, modelEntry{lsn: lsn, writes: writes})
 	var size int64
 	for _, w := range writes {
-		if !empty(w) {
+		if !empty(keyRangeOf(w)) {
 			size += rangeBytes(w)
 		}
 	}

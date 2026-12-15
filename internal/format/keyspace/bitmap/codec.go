@@ -87,6 +87,38 @@ func (b *RoaringBitmap) Encode() []byte {
 	return out
 }
 
+// EncodedLen returns the number of bytes of the canonical encoding of b, as
+// len(b.Encode()) gives it, without building the encoding.
+func (b *RoaringBitmap) EncodedLen() int {
+	if len(b.entries) == 0 {
+		return 0
+	}
+	n := uvarintLen(uint64(len(b.entries)))
+	var prev uint64
+	for _, e := range b.entries {
+		n += uvarintLen(e.high-prev) + 1
+		prev = e.end()
+		if e.c == nil {
+			n += uvarintLen(e.n - 1)
+			continue
+		}
+		card := e.c.cardinality()
+		runs := e.c.runCount()
+		switch roaringTag(card, runs) {
+		case roaringTagArray:
+			n += uvarintLen(uint64(card-1)) + 2*card
+		case roaringTagBitmap:
+			n += roaringBitsetWords * 8
+		default:
+			n += uvarintLen(uint64(runs-1)) + 4*runs
+		}
+	}
+	return n
+}
+
+// uvarintLen returns the number of bytes of the unsigned varint of v.
+func uvarintLen(v uint64) int { return (bits.Len64(v|1) + 6) / 7 }
+
 // errNotCanonical is in the chain of each error of DecodeRoaring.
 var errNotCanonical = errors.New("the bytes are not the canonical encoding of a roaring bitmap")
 

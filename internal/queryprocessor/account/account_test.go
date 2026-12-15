@@ -77,6 +77,10 @@ var limits = []limit{
 			return tx.ReadRange(make([]byte, n/2), make([]byte, n-n/2))
 		}, tx.ReadRecord
 	}},
+	{"the record of the reads of a transaction by a change of size", ReadRecordMax, reasons.TxTooLarge, "read_record", func(t *testing.T) (func(int) error, func() int64) {
+		tx := newTransaction(t)
+		return func(n int) error { return tx.AddReadRecord(int64(n)) }, tx.ReadRecord
+	}},
 	{"the working memory of a statement", MemoryMax, reasons.SizeLimitExceeded, "statement_memory", func(t *testing.T) (func(int) error, func() int64) {
 		st := newTransaction(t).Statement()
 		return st.Hold, st.Memory
@@ -367,5 +371,28 @@ func TestTheSizeOfARowErrorAndOfAReturnedRowIndex(t *testing.T) {
 	}
 	if got := RowErrorMemorySize(dberr.RowError{Reason: reasons.DivisionByZero}); got != 64+len("DIVISION_BY_ZERO") {
 		t.Errorf("RowErrorMemorySize of an error without message and metadata = %d, want %d", got, 64+len("DIVISION_BY_ZERO"))
+	}
+}
+
+// A reverse bitmap read counts its prefix and the canonical encoding of its
+// row IDs. A change of the size of a read can shrink the record, also at the
+// limit, and then lets the record grow again by as much.
+func TestTheRecordOfTheReadsShrinksByANegativeChange(t *testing.T) {
+	if got := ReverseBitmapReadSize([]byte("prefix"), 11); got != 17 {
+		t.Fatalf("the size of a reverse bitmap read is %d, want 17", got)
+	}
+	tx := newTransaction(t)
+	if err := tx.AddReadRecord(ReadRecordMax); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.AddReadRecord(-100); err != nil || tx.ReadRecord() != ReadRecordMax-100 {
+		t.Fatalf("a shrink of 100 bytes at the limit = %v with the record of %d bytes, want nil and %d", err, tx.ReadRecord(), ReadRecordMax-100)
+	}
+	if err := tx.AddReadRecord(100); err != nil || tx.ReadRecord() != ReadRecordMax {
+		t.Fatalf("a growth of 100 bytes after the shrink = %v with the record of %d bytes, want nil and the limit", err, tx.ReadRecord())
+	}
+	wantLimit(t, "a growth of one byte at the limit", tx.AddReadRecord(1), reasons.TxTooLarge, "read_record")
+	if tx.ReadRecord() != ReadRecordMax {
+		t.Errorf("the record after the refused growth is %d bytes, want the limit", tx.ReadRecord())
 	}
 }

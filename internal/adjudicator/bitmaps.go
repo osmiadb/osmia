@@ -76,7 +76,7 @@ type bitmapCacheEntry struct {
 // bitmapCut is the range of a range delete at lsn, after the put with the
 // number put.
 type bitmapCut struct {
-	rng  commitrequest.Range
+	rng  keyRange
 	lsn  logentry.LSN
 	put  uint64
 	size int64
@@ -174,7 +174,7 @@ func (c *bitmapCache) liveLocked(key []byte) *bitmapCacheEntry {
 		return nil
 	case len(c.cutOrder) == 0 || e.put > c.cutOrder[len(c.cutOrder)-1].put:
 		return e
-	case c.cuts.overlapsAfter(commitrequest.Point(key), e.lsn):
+	case c.cuts.overlapsAfter(keyRangeOf(commitrequest.Point(key)), e.lsn):
 		return nil
 	}
 	return e
@@ -183,12 +183,12 @@ func (c *bitmapCache) liveLocked(key []byte) *bitmapCacheEntry {
 // cutLocked records the range delete of rng at lsn. The cut holds a copy of
 // rng, so that it holds the bytes that it counts.
 func (c *bitmapCache) cutLocked(rng commitrequest.Range, lsn logentry.LSN) {
-	if empty(rng) || c.tail == nil {
+	if empty(keyRangeOf(rng)) || c.tail == nil {
 		return
 	}
-	rng = commitrequest.Range{Lower: bytes.Clone(rng.Lower), Upper: bytes.Clone(rng.Upper)}
-	cut := bitmapCut{rng: rng, lsn: lsn, put: c.puts, size: sizeOfBitmapCut + int64(len(rng.Lower)+len(rng.Upper))}
-	c.cuts.upsert(rng, lsn)
+	k := keyRange{Lower: bytes.Clone(rng.Lower), Upper: bytes.Clone(rng.Upper)}
+	cut := bitmapCut{rng: k, lsn: lsn, put: c.puts, size: sizeOfBitmapCut + int64(len(k.Lower)+len(k.Upper))}
+	c.cuts.upsert(k, lsn)
 	c.cutOrder = append(c.cutOrder, cut)
 	c.bytes += cut.size
 }

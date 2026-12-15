@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -666,8 +667,33 @@ type ReadChunk func(ctx context.Context, key []byte, from logentry.LSN) (value [
 
 // Range is the keys from Lower up to Upper, as opaque bytes. Lower is in the
 // range, and Upper is not. A nil Upper is after every key.
+//
+// A read of Reads or SharedReads can also be a reverse bitmap read: the
+// reverse keys of one index and tenant of the rows of ReverseRows, under
+// ReversePrefix, as keyspace.BitmapReversePrefix gives it. Such a read holds
+// only those keys, and Lower and Upper are the range from the key of the
+// smallest of the rows up to and including the key of the largest, which
+// holds them. ReverseRead makes it. A write into the range conflicts with
+// the read only when it writes the reverse key of one of the rows. The
+// writes of a request and the history hold no reverse bitmap read.
 type Range struct {
 	Lower, Upper []byte
+	// ReversePrefix is the prefix of the reverse keys of a reverse bitmap
+	// read, and nil for another range.
+	ReversePrefix []byte
+	// ReverseRows is the non-empty set of the row IDs of a reverse bitmap
+	// read, and nil for another range. No one changes it after ReverseRead.
+	ReverseRows *bitmap.RoaringBitmap
+}
+
+// ReverseRead returns the reverse bitmap read of the rows of rows under the
+// reverse prefix prefix. rows is not empty, and the read keeps it: the caller
+// does not change it after the call.
+func ReverseRead(prefix []byte, rows *bitmap.RoaringBitmap) Range {
+	lo, _ := rows.Minimum()
+	hi, _ := rows.Maximum()
+	span := keyspace.BitmapReverseRowSpan(prefix, lo, hi)
+	return Range{Lower: span.Start, Upper: span.End, ReversePrefix: prefix, ReverseRows: rows}
 }
 
 // Point returns the range of key alone: Upper is key with a zero byte after

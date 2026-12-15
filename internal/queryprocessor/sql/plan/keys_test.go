@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -256,14 +257,14 @@ func TestBitmapRangeMergingRespectsNot(t *testing.T) {
 
 	pOutside := planOf(t, tbl, "SELECT * FROM t WHERE d >= 1 AND d <= 5", nil)
 	bmOutside := Scans(pOutside)[0].Bitmap
-	if bmOutside == nil || bmOutside.Where.Kind != BitmapRange || len(bmOutside.Where.Lower) != 1 || len(bmOutside.Where.Upper) != 1 {
-		t.Fatalf("outside NOT: got %+v, want single merged BitmapRange", bmOutside)
+	if bmOutside == nil || bmOutside.Where.Kind != scanplan.BitmapRange || len(bmOutside.Where.Lower) != 1 || len(bmOutside.Where.Upper) != 1 {
+		t.Fatalf("outside NOT: got %+v, want single merged scanplan.BitmapRange", bmOutside)
 	}
 
 	pInside := planOf(t, tbl, "SELECT * FROM t WHERE NOT (d BETWEEN 1 AND 5)", nil)
 	bmInside := Scans(pInside)[0].Bitmap
-	if bmInside == nil || bmInside.Where.Kind != BitmapNot || bmInside.Where.Children[0].Kind != BitmapAnd {
-		t.Fatalf("inside NOT BETWEEN: got %+v, want BitmapNot(BitmapAnd(lower, upper))", bmInside)
+	if bmInside == nil || bmInside.Where.Kind != scanplan.BitmapNot || bmInside.Where.Children[0].Kind != scanplan.BitmapAnd {
+		t.Fatalf("inside NOT BETWEEN: got %+v, want scanplan.BitmapNot(scanplan.BitmapAnd(lower, upper))", bmInside)
 	}
 }
 

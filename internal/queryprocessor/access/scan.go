@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -64,15 +65,8 @@ type Interval struct {
 type Column struct {
 	// Equal holds the values of each condition of equality on the column.
 	Equal        [][]types.Value
-	Lower, Upper []Bound
+	Lower, Upper []scanplan.Bound[types.Value]
 	Within       []Interval
-}
-
-// Bound is one end of a range on a column of a key. Inclusive is true when
-// the value itself is in the range.
-type Bound struct {
-	Value     types.Value
-	Inclusive bool
 }
 
 // keyLayout is the way that the keys that a scan reads hold the values of
@@ -95,7 +89,7 @@ type keyLayout interface {
 	// after each bound of lower, and before each bound of upper. Each bound
 	// has a value of the type of the column that the keys hold. The range
 	// can be empty.
-	between(vs []types.Value, lower, upper []Bound) (keyspace.Span, error)
+	between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error)
 }
 
 // layout returns the layout of the keys of the key k of t.
@@ -120,12 +114,12 @@ func (rowKeys) nulls() bool { return false }
 
 func (k rowKeys) span(vs []types.Value) (keyspace.Span, error) { return k.t.keySpan(vs) }
 
-func (k rowKeys) between(vs []types.Value, lower, upper []Bound) (keyspace.Span, error) {
+func (k rowKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error) {
 	s, err := k.t.keySpan(vs)
 	if err != nil {
 		return keyspace.Span{}, err
 	}
-	key := func(b Bound) (keyspace.Span, error) {
+	key := func(b scanplan.Bound[types.Value]) (keyspace.Span, error) {
 		return k.t.keySpan(append(vs[:len(vs):len(vs)], b.Value))
 	}
 	for _, b := range lower {
@@ -312,8 +306,8 @@ func (c Column) within(lay keyLayout, vs []types.Value, i int, reverse bool, fn 
 		if reverse {
 			iv = c.Within[len(c.Within)-1-j]
 		}
-		lower := append(c.Lower[:len(c.Lower):len(c.Lower)], Bound{Value: iv.Lo, Inclusive: true})
-		upper := append(c.Upper[:len(c.Upper):len(c.Upper)], Bound{Value: iv.Hi, Inclusive: true})
+		lower := append(c.Lower[:len(c.Lower):len(c.Lower)], scanplan.Bound[types.Value]{Value: iv.Lo, Inclusive: true})
+		upper := append(c.Upper[:len(c.Upper):len(c.Upper)], scanplan.Bound[types.Value]{Value: iv.Hi, Inclusive: true})
 		s, empty, err := bounded(lay, vs, typ, lower, upper)
 		if err != nil {
 			return err
@@ -456,7 +450,7 @@ func holds(lay keyLayout, typ types.Type, v types.Value) bool {
 // of the next column, NULL too; a bound holds no NULL. empty is true when
 // no key can be in them: a bound is NULL, or the lower end is not before
 // the upper end.
-func bounded(lay keyLayout, vs []types.Value, typ types.Type, lower, upper []Bound) (s keyspace.Span, empty bool, err error) {
+func bounded(lay keyLayout, vs []types.Value, typ types.Type, lower, upper []scanplan.Bound[types.Value]) (s keyspace.Span, empty bool, err error) {
 	if len(lower)+len(upper) == 0 {
 		s, err = lay.span(vs)
 		return s, false, err
@@ -479,7 +473,7 @@ func bounded(lay keyLayout, vs []types.Value, typ types.Type, lower, upper []Bou
 // values a key holds, without the bounds that bound nothing. upper is true
 // for upper bounds. ok is false when no value of the column is in the
 // bounds: a bound is NULL, or every value is past it.
-func keyBounds(t types.Type, bs []Bound, upper bool) (out []Bound, ok bool) {
+func keyBounds(t types.Type, bs []scanplan.Bound[types.Value], upper bool) (out []scanplan.Bound[types.Value], ok bool) {
 	for _, b := range bs {
 		if b.Value.IsNull() {
 			return nil, false
@@ -510,7 +504,7 @@ func keyHolds(t types.Type, v types.Value) bool {
 // two. ok is false when every value of the column is on the side of b that
 // the range has, so that b bounds nothing, and past is true when no value
 // is.
-func keyBound(t types.Type, b Bound, upper bool) (out Bound, ok, past bool) {
+func keyBound(t types.Type, b scanplan.Bound[types.Value], upper bool) (out scanplan.Bound[types.Value], ok, past bool) {
 	if keyHolds(t, b.Value) {
 		return b, true, false
 	}
@@ -526,15 +520,15 @@ func keyBound(t types.Type, b Bound, upper bool) (out Bound, ok, past bool) {
 		r, fits = r.Sub(ulp)
 	}
 	if v := types.DecimalValue(r); fits && keyHolds(t, v) {
-		return Bound{Value: v, Inclusive: true}, true, false
+		return scanplan.Bound[types.Value]{Value: v, Inclusive: true}, true, false
 	}
 	// The integer part of the bound is too large for any value of the
 	// column.
 	positive := d.Compare(decimal.Decimal{}) > 0
 	if upper {
-		return Bound{}, false, !positive
+		return scanplan.Bound[types.Value]{}, false, !positive
 	}
-	return Bound{}, false, positive
+	return scanplan.Bound[types.Value]{}, false, positive
 }
 
 // errRecorded stops the read of a range of a scan at its first key: the

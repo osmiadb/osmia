@@ -7,9 +7,9 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -224,7 +224,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inExpr.Kind != access.BitmapIn || len(inExpr.Values) != 2 || !inExpr.Values[1].IsNull() {
+	if inExpr.Kind != scanplan.BitmapIn || len(inExpr.Values) != 2 || !inExpr.Values[1].IsNull() {
 		t.Fatalf("IN ('x', NULL) = %+v, want BitmapIn preserving NULL element", inExpr)
 	}
 
@@ -232,7 +232,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nullAny.Kind != access.BitmapHasAny || !nullAny.NullOperand {
+	if nullAny.Kind != scanplan.BitmapHasAny || !nullAny.NullOperand {
 		t.Fatalf("has_any(e, NULL) = %+v, want BitmapHasAny with NullOperand=true", nullAny)
 	}
 
@@ -242,7 +242,7 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("evalBitmapExpr(n = 1 / 0) failed instead of falling back: %v", err)
 	}
-	if divZero.Kind != access.BitmapAllRows {
+	if divZero.Kind != scanplan.BitmapAllRows {
 		t.Fatalf("evalBitmapExpr(n = 1 / 0).Kind = %v, want BitmapAllRows", divZero.Kind)
 	}
 }

@@ -2,6 +2,7 @@ package plan
 
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -37,7 +38,7 @@ type DeadLetterKeys struct {
 	EventID, OrderingKey *bind.Expr
 	// Lower and Upper bound _dead_lettered_at, in a read that is not by
 	// event ID.
-	Lower, Upper []Bound
+	Lower, Upper []scanplan.Bound[*bind.Expr]
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
 	// every tenant to the DLQ of one tenant, or nil.
 	Tenant *bind.Expr

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -77,11 +78,11 @@ func randomDocRange(r *rand.Rand, cols []int) Range {
 				if v.IsNull() {
 					continue
 				}
-				c.Lower = append(c.Lower, Bound{Value: v, Inclusive: r.IntN(2) == 0})
+				c.Lower = append(c.Lower, scanplan.Bound[types.Value]{Value: v, Inclusive: r.IntN(2) == 0})
 			}
 			for range r.IntN(2) {
 				if v := value(pos); !v.IsNull() {
-					c.Upper = append(c.Upper, Bound{Value: v, Inclusive: r.IntN(2) == 0})
+					c.Upper = append(c.Upper, scanplan.Bound[types.Value]{Value: v, Inclusive: r.IntN(2) == 0})
 				}
 			}
 			out.Columns = append(out.Columns, c)
@@ -97,7 +98,7 @@ func randomDocRange(r *rand.Rand, cols []int) Range {
 		}
 		if r.IntN(3) == 0 {
 			if v := value(pos); !v.IsNull() {
-				c.Upper = append(c.Upper, Bound{Value: v, Inclusive: true})
+				c.Upper = append(c.Upper, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
 			}
 		}
 		out.Columns = append(out.Columns, c)

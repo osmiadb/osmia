@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -249,7 +250,7 @@ func TestAVolatileExpressionNarrowsNoRange(t *testing.T) {
 }
 
 // boundValues returns the values of the bounds bs.
-func boundValues(bs []Bound) []*bind.Expr {
+func boundValues(bs []scanplan.Bound[*bind.Expr]) []*bind.Expr {
 	out := make([]*bind.Expr, len(bs))
 	for i, b := range bs {
 		out[i] = b.Value

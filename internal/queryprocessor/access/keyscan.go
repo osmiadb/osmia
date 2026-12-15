@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -114,7 +115,7 @@ func (e *entryKeys) span(vs []types.Value) (keyspace.Span, error) {
 	return keyspace.UniqueEntryValuesSpan(uint64(e.t.Def.ID), uint64(e.key.ID), e.kt, values)
 }
 
-func (e *entryKeys) between(vs []types.Value, lower, upper []Bound) (keyspace.Span, error) {
+func (e *entryKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.Value]) (keyspace.Span, error) {
 	values, err := e.values(vs)
 	if err != nil {
 		return keyspace.Span{}, err
@@ -123,7 +124,7 @@ func (e *entryKeys) between(vs []types.Value, lower, upper []Bound) (keyspace.Sp
 		return keyspace.Span{}, fmt.Errorf("the entries of the key %+v of the table %d have %d columns, and a range has bounds on the column %d", e.key, e.t.Def.ID, len(e.columns), len(vs)+1)
 	}
 	typ, _ := e.column(len(vs))
-	ends := func(bs []Bound) ([]keyspace.EntryBound, error) {
+	ends := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
 		out := make([]keyspace.EntryBound, len(bs))
 		for i, b := range bs {
 			v, err := keyValue(typ, b.Value)

@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -665,7 +666,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTo
 	rowSource := bitmapRowSource(bp)
 	baseHasBM := catalog.HasBitmapIndexes(pp.Scan.Table.Def)
 	var (
-		orderLower, orderUpper          []access.Bound
+		orderLower, orderUpper          []scanplan.Bound[types.Value]
 		orderNullOnly, orderExcludeNull bool
 		remExpr                         *access.BitmapExpr
 		empty                           bool
@@ -769,7 +770,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, ha
 	if isPrev {
 		desc, nullsFirst, pkDesc = !desc, !nullsFirst, !pkDesc
 	}
-	hop := r.accessLinkHops([]plan.PlannedLinkHop{clo.Hop})[0]
+	hop := r.accessLinkHop(clo.Hop)
 	opts := access.CrossLinkPageOptions{
 		Hop:              hop,
 		OrderIndexID:     clo.OrderKey.ID,
@@ -1024,19 +1025,19 @@ func (r *run) splitCrossLinkOrderWhere(
 	acct func() *account.Statement,
 	baseRowSource catalog.ReadSource,
 	baseHasBM bool,
-) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, empty bool, err error) {
+) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, empty bool, err error) {
 	if where == nil {
 		return nil, nil, false, false, nil, nil, false, nil
 	}
 	var conjuncts []*plan.BitmapExpr
-	if where.Kind == plan.BitmapAnd {
+	if where.Kind == scanplan.BitmapAnd {
 		conjuncts = where.Children
 	} else {
 		conjuncts = []*plan.BitmapExpr{where}
 	}
 	var remAccess []*access.BitmapExpr
 	for _, ch := range conjuncts {
-		if ch.Kind == plan.BitmapLink && len(ch.Link.Hops) == 1 && ch.Link.Hops[0].Path.Index == clo.Hop.Path.Index && ch.Link.TargetWhere != nil {
+		if ch.Kind == scanplan.BitmapLink && len(ch.Link.Hops) == 1 && ch.Link.Hops[0].Path.Index == clo.Hop.Path.Index && ch.Link.TargetWhere != nil {
 			lo, hi, no, en, remTarget, isEmpty, splitErr := r.splitOrderWhere(ch.Link.TargetWhere, clo.OrderKey, left, env, acct, clo.Hop.TargetPKSource, true)
 			if splitErr != nil {
 				return nil, nil, false, false, nil, nil, false, splitErr
@@ -1050,7 +1051,7 @@ func (r *run) splitCrossLinkOrderWhere(
 			excludeNull = excludeNull || en
 			if remTarget != nil {
 				remAccess = append(remAccess, &access.BitmapExpr{
-					Kind: access.BitmapLink,
+					Kind: scanplan.BitmapLink,
 					Link: &access.BitmapLinkExpr{
 						Hops:       r.accessLinkHops(ch.Link.Hops),
 						TargetExpr: remTarget,
@@ -1073,7 +1074,7 @@ func (r *run) splitCrossLinkOrderWhere(
 	if len(remAccess) == 1 {
 		combined = remAccess[0]
 	} else if len(remAccess) > 1 {
-		combined = &access.BitmapExpr{Kind: access.BitmapAnd, Children: remAccess}
+		combined = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: remAccess}
 	}
 	remWhere, lazyLinks = splitTopLevelAdaptiveLinks(combined)
 	return lower, upper, nullOnly, excludeNull, remWhere, lazyLinks, false, nil
@@ -1084,12 +1085,12 @@ func (r *run) splitCrossLinkOrderWhere(
 // bounds so OCC spans stay page-scoped, leaving all remaining conjuncts in
 // remWhere. A conjunct whose value fails to evaluate narrows nothing: the
 // statement evaluates its term on each row.
-func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, empty bool, err error) {
+func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (lower, upper []scanplan.Bound[types.Value], nullOnly, excludeNull bool, remWhere *access.BitmapExpr, empty bool, err error) {
 	if where == nil {
 		return nil, nil, false, false, nil, false, nil
 	}
 	var conjuncts []*plan.BitmapExpr
-	if where.Kind == plan.BitmapAnd {
+	if where.Kind == scanplan.BitmapAnd {
 		conjuncts = where.Children
 	} else {
 		conjuncts = []*plan.BitmapExpr{where}
@@ -1112,12 +1113,12 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 				rem = append(rem, ch)
 				continue
 			}
-			lower = append(lower, access.Bound{Value: within[0].Lo, Inclusive: true})
-			upper = append(upper, access.Bound{Value: within[0].Hi, Inclusive: true})
+			lower = append(lower, scanplan.Bound[types.Value]{Value: within[0].Lo, Inclusive: true})
+			upper = append(upper, scanplan.Bound[types.Value]{Value: within[0].Hi, Inclusive: true})
 			excludeNull = true
 		}
 		switch ch.Kind {
-		case plan.BitmapEq:
+		case scanplan.BitmapEq:
 			v, evalErr := ch.Value.Eval(left, env)
 			if evalErr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
@@ -1128,10 +1129,10 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			if v.IsNull() {
 				return nil, nil, false, false, nil, true, nil
 			}
-			lower = append(lower, access.Bound{Value: v, Inclusive: true})
-			upper = append(upper, access.Bound{Value: v, Inclusive: true})
+			lower = append(lower, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
+			upper = append(upper, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
 			excludeNull = true
-		case plan.BitmapNotDistinct:
+		case scanplan.BitmapNotDistinct:
 			v, evalErr := ch.Value.Eval(left, env)
 			if evalErr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
@@ -1143,11 +1144,11 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 				nullOnly = true
 				continue
 			}
-			lower = append(lower, access.Bound{Value: v, Inclusive: true})
-			upper = append(upper, access.Bound{Value: v, Inclusive: true})
+			lower = append(lower, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
+			upper = append(upper, scanplan.Bound[types.Value]{Value: v, Inclusive: true})
 			excludeNull = true
-		case plan.BitmapRange:
-			var chLo, chHi []access.Bound
+		case scanplan.BitmapRange:
+			var chLo, chHi []scanplan.Bound[types.Value]
 			failed := false
 			for _, b := range ch.Lower {
 				v, evalErr := b.Value.Eval(left, env)
@@ -1161,7 +1162,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 				if v.IsNull() {
 					return nil, nil, false, false, nil, true, nil
 				}
-				chLo = append(chLo, access.Bound{Value: v, Inclusive: b.Inclusive})
+				chLo = append(chLo, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
 			}
 			if !failed {
 				for _, b := range ch.Upper {
@@ -1176,7 +1177,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 					if v.IsNull() {
 						return nil, nil, false, false, nil, true, nil
 					}
-					chHi = append(chHi, access.Bound{Value: v, Inclusive: b.Inclusive})
+					chHi = append(chHi, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
 				}
 			}
 			if failed {
@@ -1185,11 +1186,12 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			lower = append(lower, chLo...)
 			upper = append(upper, chHi...)
 			excludeNull = true
-		case plan.BitmapIsNull:
+		case scanplan.BitmapIsNull:
 			nullOnly = true
-		case plan.BitmapAnd, plan.BitmapOr, plan.BitmapNot, plan.BitmapIn,
-			plan.BitmapInQuery, plan.BitmapHas, plan.BitmapHasAny, plan.BitmapHasAll,
-			plan.BitmapPK, plan.BitmapLink, plan.BitmapInArray:
+		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapIn,
+			scanplan.BitmapInQuery, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll,
+			scanplan.BitmapPK, scanplan.BitmapLink, scanplan.BitmapInArray,
+			scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 			rem = append(rem, ch)
 		}
 	}
@@ -1210,7 +1212,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			}
 			children[i] = ev
 		}
-		remWhere = &access.BitmapExpr{Kind: access.BitmapAnd, Children: children}
+		remWhere = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: children}
 	}
 	return lower, upper, nullOnly, excludeNull, remWhere, false, nil
 }

@@ -3,6 +3,7 @@ package exec
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -116,7 +117,7 @@ func (c *TenantConstCache) Row() []types.Value { return c.row }
 func (r *run) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct func() *account.Statement) (ts access.Tenants, ok bool, err error) {
 	f := s.Fold
 	cache := NewTenantConstCache(f, tenantKind(s), left, env, r.acct)
-	var lower, upper []access.Bound
+	var lower, upper []scanplan.Bound[types.Value]
 	if c := f.Tenant; c != nil {
 		typeID := s.Table.Def.TenantTypeID()
 		for _, xs := range c.Equal {
@@ -156,8 +157,8 @@ func (r *run) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct 
 				}
 			}
 		}
-		bound := func(bs []plan.Bound) ([]access.Bound, bool) {
-			var out []access.Bound
+		bound := func(bs []scanplan.Bound[*bind.Expr]) ([]scanplan.Bound[types.Value], bool) {
+			var out []scanplan.Bound[types.Value]
 			for _, b := range bs {
 				v, err := b.Value.Eval(left, env)
 				switch {
@@ -166,7 +167,7 @@ func (r *run) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct 
 				case v.IsNull():
 					return nil, false
 				}
-				out = append(out, access.Bound{Value: v, Inclusive: b.Inclusive})
+				out = append(out, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
 			}
 			return out, true
 		}
@@ -213,7 +214,7 @@ func intersectTenants(a, b []tenant.Key) []tenant.Key {
 // inBounds reports whether v is after each bound of lower and before each
 // bound of upper, in the order of its kind. A bound of another kind bounds
 // nothing.
-func inBounds(v types.Value, lower, upper []access.Bound) bool {
+func inBounds(v types.Value, lower, upper []scanplan.Bound[types.Value]) bool {
 	for _, b := range lower {
 		if b.Value.Kind() != v.Kind() {
 			continue
@@ -309,28 +310,28 @@ func intersectIntervals(a, b []plan.Interval) []plan.Interval {
 // when no value meets them. When the comparisons narrow nothing and e has no
 // other bound, the leaf holds each row, with NULL in the column too: the
 // evaluation of a comparison can fail on such a row.
-func arithLeaf(e *plan.BitmapExpr, lo, hi []access.Bound, row []types.Value, env *bind.Env) *access.BitmapExpr {
-	leaf := func(lo, hi []access.Bound) *access.BitmapExpr {
-		return &access.BitmapExpr{Kind: access.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}
+func arithLeaf(e *plan.BitmapExpr, lo, hi []scanplan.Bound[types.Value], row []types.Value, env *bind.Env) *access.BitmapExpr {
+	leaf := func(lo, hi []scanplan.Bound[types.Value]) *access.BitmapExpr {
+		return &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}
 	}
 	within, empty := arithWithin(e.Arith, row, env)
 	switch {
 	case empty:
 		// A NULL bound holds no row.
-		return leaf([]access.Bound{{Value: types.Null()}}, nil)
+		return leaf([]scanplan.Bound[types.Value]{{Value: types.Null()}}, nil)
 	case within == nil && len(lo)+len(hi) == 0:
-		return &access.BitmapExpr{Kind: access.BitmapAllRows, Source: e.Source}
+		return &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: e.Source}
 	case within == nil:
 		return leaf(lo, hi)
 	}
 	children := make([]*access.BitmapExpr, len(within))
 	for i, iv := range within {
 		children[i] = leaf(
-			append(lo[:len(lo):len(lo)], access.Bound{Value: iv.Lo, Inclusive: true}),
-			append(hi[:len(hi):len(hi)], access.Bound{Value: iv.Hi, Inclusive: true}))
+			append(lo[:len(lo):len(lo)], scanplan.Bound[types.Value]{Value: iv.Lo, Inclusive: true}),
+			append(hi[:len(hi):len(hi)], scanplan.Bound[types.Value]{Value: iv.Hi, Inclusive: true}))
 	}
 	if len(children) == 1 {
 		return children[0]
 	}
-	return &access.BitmapExpr{Kind: access.BitmapOr, Children: children}
+	return &access.BitmapExpr{Kind: scanplan.BitmapOr, Children: children}
 }

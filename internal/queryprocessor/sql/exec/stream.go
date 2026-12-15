@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -156,7 +157,7 @@ type indexValue struct {
 // range for a lower bound, and the first value after it for an upper one.
 // ok is false when b narrows nothing. empty is true when no value is in the
 // range: the value is NULL, or no value is after it, or before it.
-func streamBound(b plan.Bound, byTime, lower bool, left []types.Value, env *bind.Env) (v indexValue, ok, empty bool) {
+func streamBound(b scanplan.Bound[*bind.Expr], byTime, lower bool, left []types.Value, env *bind.Env) (v indexValue, ok, empty bool) {
 	x, err := b.Value.Eval(left, env)
 	switch {
 	case err != nil:

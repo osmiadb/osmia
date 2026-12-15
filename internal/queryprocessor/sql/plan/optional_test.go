@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -49,7 +50,7 @@ func TestTheBitmapOfAnOptionalTermStaysApart(t *testing.T) {
 		if tc.items == nil {
 			continue
 		}
-		if bm == nil || bm.Where == nil || bm.Where.Kind != BitmapAnd {
+		if bm == nil || bm.Where == nil || bm.Where.Kind != scanplan.BitmapAnd {
 			t.Fatalf("the bitmap of %s = %+v, want an AND", tc.sql, bm)
 		}
 		var items []int
@@ -74,19 +75,19 @@ func TestIsNotDistinctFromAndHasOfAnArrayNarrowTheirColumn(t *testing.T) {
 		check func(e *BitmapExpr) bool
 	}{
 		{"SELECT * FROM t WHERE d IS NOT DISTINCT FROM $x", "TABLE public.t INDEX d (d)", func(e *BitmapExpr) bool {
-			return e.Kind == BitmapNotDistinct && !e.Exact && e.Children[0].Kind == BitmapEq && e.Children[1].Kind == BitmapIsNull
+			return e.Kind == scanplan.BitmapNotDistinct && !e.Exact && e.Children[0].Kind == scanplan.BitmapEq && e.Children[1].Kind == scanplan.BitmapIsNull
 		}},
-		{"SELECT * FROM t WHERE $x IS NOT DISTINCT FROM d", "TABLE public.t INDEX d (d)", func(e *BitmapExpr) bool { return e.Kind == BitmapNotDistinct }},
+		{"SELECT * FROM t WHERE $x IS NOT DISTINCT FROM d", "TABLE public.t INDEX d (d)", func(e *BitmapExpr) bool { return e.Kind == scanplan.BitmapNotDistinct }},
 		{"SELECT * FROM t WHERE NOT (d IS NOT DISTINCT FROM $x)", "TABLE public.t INDEX d (d)", func(e *BitmapExpr) bool {
-			return e.Kind == BitmapNot && e.Children[0].Kind == BitmapNotDistinct && e.Children[0].Exact
+			return e.Kind == scanplan.BitmapNot && e.Children[0].Kind == scanplan.BitmapNotDistinct && e.Children[0].Exact
 		}},
-		{"SELECT * FROM t WHERE has($x, f)", "TABLE public.t INDEX f (f)", func(e *BitmapExpr) bool { return e.Kind == BitmapInArray }},
+		{"SELECT * FROM t WHERE has($x, f)", "TABLE public.t INDEX f (f)", func(e *BitmapExpr) bool { return e.Kind == scanplan.BitmapInArray }},
 		{"SELECT * FROM t WHERE has($x, a) AND f = 1", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX f (f)", func(e *BitmapExpr) bool {
-			return e.Kind == BitmapAnd && slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool {
-				return ch.Kind == BitmapPK && len(ch.PKRange.Columns) == 1 && len(ch.PKRange.Columns[0].Arrays) == 1
+			return e.Kind == scanplan.BitmapAnd && slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool {
+				return ch.Kind == scanplan.BitmapPK && len(ch.PKRange.Columns) == 1 && len(ch.PKRange.Columns[0].Arrays) == 1
 			})
 		}},
-		{"SELECT * FROM t WHERE has(e, 'x')", "TABLE public.t INDEX e (e)", func(e *BitmapExpr) bool { return e.Kind == BitmapHas }},
+		{"SELECT * FROM t WHERE has(e, 'x')", "TABLE public.t INDEX e (e)", func(e *BitmapExpr) bool { return e.Kind == scanplan.BitmapHas }},
 		{"SELECT * FROM t WHERE g IS NOT DISTINCT FROM $x", "TABLE public.t PRIMARY_KEY ()", nil},
 		{"SELECT * FROM t WHERE has($x, g)", "TABLE public.t PRIMARY_KEY ()", nil},
 	} {
@@ -156,8 +157,8 @@ func TestAPrimaryKeyLeafOutsideTheRangeNarrowsTheRead(t *testing.T) {
 	if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY_KEY ()" {
 		t.Errorf("Reads(OPTIONAL (a = $x)) = %q, want the primary key without narrowing", got)
 	}
-	if bm := Scans(p)[0].Bitmap; bm == nil || bm.Where == nil || bm.Where.Kind != BitmapPK {
-		t.Errorf("the bitmap of OPTIONAL (a = $x) = %+v, want a BitmapPK leaf", bm)
+	if bm := Scans(p)[0].Bitmap; bm == nil || bm.Where == nil || bm.Where.Kind != scanplan.BitmapPK {
+		t.Errorf("the bitmap of OPTIONAL (a = $x) = %+v, want a scanplan.BitmapPK leaf", bm)
 	}
 	for _, sql := range []string{"has(ARRAY[1, 3], a)", "has(NULL, a)"} {
 		has, in := planOf(t, tbl, "SELECT * FROM t WHERE "+sql, nil), planOf(t, tbl, "SELECT * FROM t WHERE a IN (1, 3)", nil)
@@ -170,14 +171,14 @@ func TestAPrimaryKeyLeafOutsideTheRangeNarrowsTheRead(t *testing.T) {
 	}
 	const sql = "SELECT * FROM t WHERE has(ARRAY[1, 3], a) AND a > 0 AND f = 1"
 	bm := Scans(planOf(t, tbl, sql, nil))[0].Bitmap
-	if bm == nil || bm.Where == nil || bm.Where.Kind != BitmapAnd {
+	if bm == nil || bm.Where == nil || bm.Where.Kind != scanplan.BitmapAnd {
 		t.Fatalf("the bitmap of %s = %+v, want an AND", sql, bm)
 	}
-	i := slices.IndexFunc(bm.Where.Children, func(ch *BitmapExpr) bool { return ch.Kind == BitmapPK })
+	i := slices.IndexFunc(bm.Where.Children, func(ch *BitmapExpr) bool { return ch.Kind == scanplan.BitmapPK })
 	if i < 0 {
-		t.Fatalf("the AND of %s has no BitmapPK", sql)
+		t.Fatalf("the AND of %s has no scanplan.BitmapPK", sql)
 	}
 	if col := bm.Where.Children[i].PKRange.Columns[0]; len(col.Arrays) != 1 || len(col.Lower) != 1 {
-		t.Errorf("the BitmapPK of %s has %d arrays and %d lower bounds, want 1 and 1", sql, len(col.Arrays), len(col.Lower))
+		t.Errorf("the scanplan.BitmapPK of %s has %d arrays and %d lower bounds, want 1 and 1", sql, len(col.Arrays), len(col.Lower))
 	}
 }

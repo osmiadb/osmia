@@ -11,17 +11,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
-
-// BitmapOrderCol specifies one scalar/REF single-column bitmap index used to
-// order candidate row IDs via its reverse (0x01) row_id -> value entries.
-type BitmapOrderCol struct {
-	IndexID    uint32
-	Desc       bool
-	NullsFirst bool
-	Source     catalog.ReadSource
-}
 
 // BitmapScanOptions configures ScanBitmap.
 type BitmapScanOptions struct {
@@ -33,7 +25,7 @@ type BitmapScanOptions struct {
 	LazyLinks []AdaptiveLinkPred
 	// OrderBy optionally orders candidate row IDs using 0x01 reverse entries
 	// before fetching table_rows.
-	OrderBy []BitmapOrderCol
+	OrderBy []scanplan.OrderCol[catalog.ReadSource]
 	// OrderByPK scans table_row in PK order (descending when OrderPKDesc is
 	// true) intersecting with the candidate bitmap and lazy link probes.
 	OrderByPK   bool
@@ -169,7 +161,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 
 	var given []uint32
 	for _, oc := range opts.OrderBy {
-		given = append(given, oc.IndexID)
+		given = append(given, oc.Key.ID)
 	}
 	var cover *bitmapCover
 	if len(st.probes) == 0 {
@@ -230,7 +222,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		if len(opts.OrderBy) == 1 {
 			oc := opts.OrderBy[0]
 			_, err := scanBitmapPageWithProbes(tx, acct, t, BitmapPageOptions{
-				OrderIndexID: oc.IndexID,
+				OrderIndexID: oc.Key.ID,
 				Desc:         oc.Desc,
 				NullsFirst:   oc.NullsFirst,
 				ScanLimit:    PageScanNoLimit,
@@ -287,7 +279,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 
 	// Validate ORDER BY index specs.
 	for _, oc := range opts.OrderBy {
-		spec, err := bitmapIndexByID(t.Def, oc.IndexID)
+		spec, err := bitmapIndexByID(t.Def, oc.Key.ID)
 		if err != nil {
 			return err
 		}
@@ -319,7 +311,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		keys := make([][]byte, len(opts.OrderBy))
 		rowMem := account.BitmapOrderEntryOverhead + len(opts.OrderBy)*account.BitmapOrderKeyOverhead
 		for i, oc := range opts.OrderBy {
-			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.IndexID), kt, rowID)
+			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.Key.ID), kt, rowID)
 			if err != nil {
 				gatherErr = err
 				return false
@@ -330,7 +322,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 				return false
 			}
 			if !found {
-				gatherErr = fmt.Errorf("bitmap ORDER BY on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rowID, oc.IndexID)
+				gatherErr = fmt.Errorf("bitmap ORDER BY on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rowID, oc.Key.ID)
 				return false
 			}
 			if err := acct.Pass(len(revKey) + len(val)); err != nil {
@@ -412,7 +404,7 @@ type BitmapPageOptions struct {
 	// OrderLower and OrderUpper optionally clip the non-NULL 0x00 range of
 	// OrderIndexID (excluding NULL when non-empty) so single-column WHERE
 	// bounds on the ORDER BY column stay page-scoped for OCC.
-	OrderLower, OrderUpper []Bound
+	OrderLower, OrderUpper []scanplan.Bound[types.Value]
 	// OrderNullOnly restricts the 0x00 walk to NULL entries only.
 	OrderNullOnly bool
 	// OrderExcludeNull excludes NULL entries from the 0x00 walk.
@@ -1256,7 +1248,7 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 			if !ok {
 				includeNonNull = false
 			}
-			var hi []Bound
+			var hi []scanplan.Bound[types.Value]
 			if includeNonNull {
 				hi, ok = keyBounds(spec.colType, opts.OrderUpper, true)
 				if !ok {
@@ -1264,7 +1256,7 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 				}
 			}
 			if includeNonNull {
-				toKeyBounds := func(bs []Bound) ([]keyspace.EntryBound, error) {
+				toKeyBounds := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
 					out := make([]keyspace.EntryBound, len(bs))
 					for i, eb := range bs {
 						kv, err := keyValue(spec.colType, eb.Value)
@@ -1377,7 +1369,7 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 					}
 				} else {
 					// Out-of-range DECIMAL boundary: clip to closest representable bound.
-					kb, ok, past := keyBound(spec.colType, Bound{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
+					kb, ok, past := keyBound(spec.colType, scanplan.Bound[types.Value]{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
 					if past {
 						includeNonNull = false
 					} else if ok {
@@ -1447,7 +1439,7 @@ func streamLazyLinkOrigin(
 	hop0 := p0.hops[0]
 	tableID := uint64(t.Def.ID)
 
-	keyIdx := slices.IndexFunc(hop0.Cols, func(c LinkColumnAccess) bool { return !c.IsTenantKey })
+	keyIdx := slices.IndexFunc(hop0.Cols, func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenantKey })
 	if hop0.PKPrefix || (keyIdx >= 0 && hop0.Cols[keyIdx].IsSolePK) {
 		fullSpan, err := keyspace.TableRowSpan(tableID, kt.Scope())
 		if err != nil {
@@ -1506,8 +1498,8 @@ func streamLazyLinkOrigin(
 		return fmt.Errorf("stream lazy link on table %d: the link %q has no column other than the tenant column and is not covered by the primary key", t.Def.ID, hop0.Link.Name)
 	}
 	col0 := hop0.Cols[keyIdx]
-	singleKey := !slices.ContainsFunc(hop0.Cols[keyIdx+1:], func(c LinkColumnAccess) bool { return !c.IsTenantKey })
-	spec, err := bitmapIndexByID(t.Def, col0.IndexID)
+	singleKey := !slices.ContainsFunc(hop0.Cols[keyIdx+1:], func(c scanplan.LinkCol[catalog.ReadSource]) bool { return !c.IsTenantKey })
+	spec, err := bitmapIndexByID(t.Def, col0.Key.ID)
 	if err != nil {
 		return err
 	}
@@ -1644,7 +1636,7 @@ func streamLazyMultiOrderBy(
 	tableID := uint64(t.Def.ID)
 	specs := make([]bitmapIndexSpec, len(opts.OrderBy))
 	for i, oc := range opts.OrderBy {
-		sp, err := bitmapIndexByID(t.Def, oc.IndexID)
+		sp, err := bitmapIndexByID(t.Def, oc.Key.ID)
 		if err != nil {
 			return err
 		}
@@ -1758,7 +1750,7 @@ func streamLazyMultiOrderBy(
 					vals := make([]types.Value, len(opts.OrderBy)-1)
 					encs := make([][]byte, len(opts.OrderBy)-1)
 					for k := 1; k < len(opts.OrderBy); k++ {
-						revKey, err := keyspace.BitmapReverseKey(tableID, uint64(opts.OrderBy[k].IndexID), kt, rid)
+						revKey, err := keyspace.BitmapReverseKey(tableID, uint64(opts.OrderBy[k].Key.ID), kt, rid)
 						if err != nil {
 							return err
 						}
@@ -1767,7 +1759,7 @@ func streamLazyMultiOrderBy(
 							return err
 						}
 						if !found {
-							return fmt.Errorf("bitmap scan on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rid, opts.OrderBy[k].IndexID)
+							return fmt.Errorf("bitmap scan on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rid, opts.OrderBy[k].Key.ID)
 						}
 						if err := acct.Pass(len(revKey) + len(enc)); err != nil {
 							return err
@@ -1985,7 +1977,7 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 			evals = append(evals, evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true})
 			continue
 		}
-		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == BitmapAllRows {
+		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == scanplan.BitmapAllRows {
 			continue
 		}
 		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, nil)
@@ -2253,15 +2245,15 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 // CrossLinkPageOptions configures ScanCrossLinkPage for 1-hop key-ordered
 // cursor pagination on ORDER BY s.<link>.<col> [ASC | DESC] [NULLS FIRST | NULLS LAST].
 type CrossLinkPageOptions struct {
-	Hop              BitmapLinkHop
+	Hop              scanplan.LinkHop[Table, catalog.ReadSource]
 	OrderIndexID     uint32
 	Desc             bool
 	NullsFirst       bool
 	PKDesc           bool
 	Reverse          bool
 	Boundary         *BitmapPageBoundary
-	OrderLower       []Bound
-	OrderUpper       []Bound
+	OrderLower       []scanplan.Bound[types.Value]
+	OrderUpper       []scanplan.Bound[types.Value]
 	OrderNullOnly    bool
 	OrderExcludeNull bool
 	Where            *BitmapExpr
@@ -3134,7 +3126,7 @@ func buildCrossLinkPagePhases(
 		boundaryEncVal = encVal
 		hasBSpan = true
 	} else {
-		kb, ok, past := keyBound(spec.colType, Bound{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
+		kb, ok, past := keyBound(spec.colType, scanplan.Bound[types.Value]{Value: b.OrderValue, Inclusive: b.Inclusive}, effDesc)
 		if past {
 			for _, ph := range phases {
 				if ph.isNull && !effNullsFirst {

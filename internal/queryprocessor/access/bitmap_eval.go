@@ -11,77 +11,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
-
-// BitmapExprKind identifies a node in a single-column bitmap predicate tree.
-type BitmapExprKind uint8
-
-const (
-	// BitmapEq matches <col> = Value on a scalar or REF indexed column.
-	BitmapEq BitmapExprKind = iota + 1
-	// BitmapIn matches <col> IN (Values...) on a scalar or REF indexed column.
-	BitmapIn
-	// BitmapRange matches Lower/Upper bounds on a scalar or REF indexed column.
-	BitmapRange
-	// BitmapIsNull matches <col> IS NULL on any indexed column.
-	BitmapIsNull
-	// BitmapIsNotNull matches <col> IS NOT NULL on any indexed column.
-	BitmapIsNotNull
-	// BitmapHas matches has(<col>, Value) on an indexed Array(T) column.
-	BitmapHas
-	// BitmapHasAny matches has_any(<col>, Values) on an indexed Array(T) column.
-	BitmapHasAny
-	// BitmapHasAll matches has_all(<col>, Values) on an indexed Array(T) column.
-	BitmapHasAll
-	// BitmapAnd combines Children with 3-valued SQL AND.
-	BitmapAnd
-	// BitmapOr combines Children with 3-valued SQL OR.
-	BitmapOr
-	// BitmapNot negates Children[0] with 3-valued SQL NOT.
-	BitmapNot
-	// BitmapAllRows returns (LiveRows, LiveRows) as a conservative fallback
-	// when evaluating a fixed bound expression fails at runtime, deferring
-	// short-circuit error semantics to per-row WHERE evaluation.
-	BitmapAllRows
-	// BitmapPK evaluates a PRIMARY_KEY equality, IN, range, or composite PK
-	// prefix condition into a row_id bitmap by scanning matching table_row
-	// spans and reading only the [0x00, uvarint(row_id)] prefix.
-	BitmapPK
-	// BitmapLink evaluates a single- or multi-hop cross-link predicate into a
-	// row_id bitmap on the origin table with 3-valued logic on Nullable links.
-	BitmapLink
-	// BitmapIsTrue is Children[0] IS TRUE: TRUE where Children[0] is TRUE,
-	// and FALSE on every other live row, which it reads under Source.
-	BitmapIsTrue
-)
-
-// LinkColumnAccess describes one constituent column of a LINK on a table:
-// either a single-column bitmap index (IndexID > 0), the sole column of a
-// 1-column PRIMARY KEY (IsSolePK == true), or the tenant column of the table
-// (IsTenantKey == true), whose value in every row of the tenant of the table
-// is that tenant.
-type LinkColumnAccess struct {
-	ColPos      int
-	IndexID     uint32
-	Source      catalog.ReadSource
-	IsSolePK    bool
-	IsTenantKey bool
-	Nullable    bool
-}
-
-// BitmapLinkHop describes one LINK hop from Origin to Target for cross-link
-// WHERE evaluation, adaptive lazy probing, and key-ordered pagination.
-type BitmapLinkHop struct {
-	Link           catalog.Link
-	Origin         Table
-	Target         Table
-	PKPrefix       bool
-	PKSource       catalog.ReadSource
-	Cols           []LinkColumnAccess
-	TargetPKSource catalog.ReadSource
-	Nullable       bool
-}
 
 // UniqueTargetPred evaluates a predicate on a 0-bitmap-index target table using
 // a UNIQUE constraint, yielding exact matching target PK tuples directly.
@@ -97,7 +29,7 @@ type UniqueTargetPred struct {
 // BitmapLinkExpr describes a cross-link predicate along a chain of one or more
 // LINK hops (Hops[0]: S -> T1, ..., Hops[k-1]: T_{k-1} -> Tk).
 type BitmapLinkExpr struct {
-	Hops         []BitmapLinkHop
+	Hops         []scanplan.LinkHop[Table, catalog.ReadSource]
 	TargetExpr   *BitmapExpr
 	TargetUnique *UniqueTargetPred
 	IsNull       bool
@@ -112,7 +44,7 @@ type AdaptiveLinkPred struct {
 
 // BitmapExpr is a node in a 3-valued single-column bitmap predicate tree.
 type BitmapExpr struct {
-	Kind BitmapExprKind
+	Kind scanplan.BitmapExprKind
 	// IndexID is the catalog IndexID for leaf predicates.
 	IndexID uint32
 	// Source names the read for OCC conflict attribution.
@@ -130,7 +62,7 @@ type BitmapExpr struct {
 	// the others.
 	NullUnknown bool
 	// Lower and Upper hold range bounds for BitmapRange.
-	Lower, Upper []Bound
+	Lower, Upper []scanplan.Bound[types.Value]
 	// PKRange, PKEmpty, and PKUnknown configure BitmapPK leaves.
 	PKRange   Range
 	PKEmpty   bool
@@ -463,9 +395,9 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression on table %d: nil child expression", ev.t.Def.ID)
 	}
 	switch e.Kind {
-	case BitmapNot:
+	case scanplan.BitmapNot:
 		if len(e.Children) != 1 {
-			return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapNot: got %d children, want 1", len(e.Children))
+			return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapNot: got %d children, want 1", len(e.Children))
 		}
 		child, err := ev.eval(e.Children[0], needFalse, needTrue)
 		if err != nil {
@@ -473,37 +405,37 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 		}
 		return bitmapEvalPair{trueBM: child.falseBM, falseBM: child.trueBM}, nil
 
-	case BitmapAnd:
+	case scanplan.BitmapAnd:
 		return ev.evalAnd(e.Children, needTrue, needFalse)
 
-	case BitmapOr:
+	case scanplan.BitmapOr:
 		return ev.evalOr(e.Children, needTrue, needFalse)
 
-	case BitmapEq:
+	case scanplan.BitmapEq:
 		return ev.evalEq(e, needTrue, needFalse)
 
-	case BitmapIn:
+	case scanplan.BitmapIn:
 		return ev.evalIn(e, needTrue, needFalse)
 
-	case BitmapRange:
+	case scanplan.BitmapRange:
 		return ev.evalRange(e, needTrue, needFalse)
 
-	case BitmapIsNull:
+	case scanplan.BitmapIsNull:
 		return ev.evalIsNull(e, needTrue, needFalse)
 
-	case BitmapIsNotNull:
+	case scanplan.BitmapIsNotNull:
 		return ev.evalIsNotNull(e, needTrue, needFalse)
 
-	case BitmapHas:
+	case scanplan.BitmapHas:
 		return ev.evalHas(e, needTrue, needFalse)
 
-	case BitmapHasAny:
+	case scanplan.BitmapHasAny:
 		return ev.evalHasAny(e, needTrue, needFalse)
 
-	case BitmapHasAll:
+	case scanplan.BitmapHasAll:
 		return ev.evalHasAll(e, needTrue, needFalse)
 
-	case BitmapAllRows:
+	case scanplan.BitmapAllRows:
 		live, err := ev.getLiveRows(e.Source)
 		if err != nil {
 			return bitmapEvalPair{}, err
@@ -522,14 +454,17 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 		}
 		return pair, nil
 
-	case BitmapPK:
+	case scanplan.BitmapPK:
 		return ev.evalPK(e, needTrue, needFalse)
 
-	case BitmapLink:
+	case scanplan.BitmapLink:
 		return ev.evalLink(e.Link, needTrue, needFalse)
 
-	case BitmapIsTrue:
+	case scanplan.BitmapIsTrue:
 		return ev.evalIsTrue(e, needTrue, needFalse)
+
+	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray:
+		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: kind %d is a planned kind that the executor lowers before the scan", e.Kind)
 
 	default:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: unknown kind %d", e.Kind)
@@ -538,7 +473,7 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 
 func (ev *bitmapEvaluator) evalAnd(children []*BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
 	if len(children) == 0 {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapAnd: no children")
+		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapAnd: no children")
 	}
 	acc, err := ev.eval(children[0], needTrue, needFalse)
 	if err != nil {
@@ -580,7 +515,7 @@ func (ev *bitmapEvaluator) evalAnd(children []*BitmapExpr, needTrue, needFalse b
 
 func (ev *bitmapEvaluator) evalOr(children []*BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
 	if len(children) == 0 {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapOr: no children")
+		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapOr: no children")
 	}
 	acc, err := ev.eval(children[0], needTrue, needFalse)
 	if err != nil {
@@ -637,7 +572,7 @@ func (ev *bitmapEvaluator) evalEq(e *BitmapExpr, needTrue, needFalse bool) (bitm
 		return bitmapEvalPair{}, err
 	}
 	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("BitmapEq cannot target Array index %s", spec.what)
+		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapEq cannot target Array index %s", spec.what)
 	}
 	if e.Value.IsNull() {
 		// col = NULL is UNKNOWN for every row.
@@ -716,7 +651,7 @@ func (ev *bitmapEvaluator) evalIn(e *BitmapExpr, needTrue, needFalse bool) (bitm
 		return bitmapEvalPair{}, err
 	}
 	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("BitmapIn cannot target Array index %s", spec.what)
+		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapIn cannot target Array index %s", spec.what)
 	}
 	if len(e.Values) == 0 && e.NullUnknown {
 		// has(ARRAY[], x) is FALSE where x is not NULL, and UNKNOWN where
@@ -798,7 +733,7 @@ func (ev *bitmapEvaluator) evalRange(e *BitmapExpr, needTrue, needFalse bool) (b
 		return bitmapEvalPair{}, err
 	}
 	if spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("BitmapRange cannot target Array index %s", spec.what)
+		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapRange cannot target Array index %s", spec.what)
 	}
 	// Any NULL bound makes SQL comparison UNKNOWN for every row.
 	for _, b := range e.Lower {
@@ -816,7 +751,7 @@ func (ev *bitmapEvaluator) evalRange(e *BitmapExpr, needTrue, needFalse bool) (b
 	emptyRange := !okLo || !okHi
 	var span keyspace.Span
 	if !emptyRange {
-		toEntryBounds := func(bs []Bound) ([]keyspace.EntryBound, error) {
+		toEntryBounds := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
 			out := make([]keyspace.EntryBound, len(bs))
 			for i, b := range bs {
 				kv, err := keyValue(spec.colType, b.Value)
@@ -920,7 +855,7 @@ func (ev *bitmapEvaluator) evalIsNotNull(e *BitmapExpr, needTrue, needFalse bool
 // rows for which the child is TRUE, and as FALSE the other live rows.
 func (ev *bitmapEvaluator) evalIsTrue(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
 	if len(e.Children) != 1 {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapIsTrue: got %d children, want 1", len(e.Children))
+		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapIsTrue: got %d children, want 1", len(e.Children))
 	}
 	child, err := ev.eval(e.Children[0], true, false)
 	if err != nil {
@@ -957,7 +892,7 @@ func (ev *bitmapEvaluator) evalHas(e *BitmapExpr, needTrue, needFalse bool) (bit
 		return bitmapEvalPair{}, err
 	}
 	if !spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("BitmapHas requires an Array index, got %s", spec.what)
+		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapHas requires an Array index, got %s", spec.what)
 	}
 	if e.Value.IsNull() {
 		return ev.emptyPair(needTrue, needFalse), nil
@@ -1011,7 +946,7 @@ func (ev *bitmapEvaluator) evalHasAny(e *BitmapExpr, needTrue, needFalse bool) (
 		return bitmapEvalPair{}, err
 	}
 	if !spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("BitmapHasAny requires an Array index, got %s", spec.what)
+		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapHasAny requires an Array index, got %s", spec.what)
 	}
 	if e.NullOperand {
 		return ev.emptyPair(needTrue, needFalse), nil
@@ -1063,7 +998,7 @@ func (ev *bitmapEvaluator) evalHasAll(e *BitmapExpr, needTrue, needFalse bool) (
 		return bitmapEvalPair{}, err
 	}
 	if !spec.isArray {
-		return bitmapEvalPair{}, fmt.Errorf("BitmapHasAll requires an Array index, got %s", spec.what)
+		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapHasAll requires an Array index, got %s", spec.what)
 	}
 	if e.NullOperand {
 		return ev.emptyPair(needTrue, needFalse), nil
@@ -1200,7 +1135,7 @@ func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitm
 				return err
 			}
 			if rowID == 0 {
-				return fmt.Errorf("BitmapPK on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
+				return fmt.Errorf("scanplan.BitmapPK on table %d: table_row value has no row ID prefix", ev.t.Def.ID)
 			}
 			trueBM.bm.Add(rowID)
 			return trueBM.sync()
@@ -1312,7 +1247,7 @@ func evalBitmapPairOnTable(tx ReverseTxn, acct, scope *account.Statement, t Tabl
 // (trueBM, falseBM) pair on ev.t using pull-back from the final target table.
 func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
 	if le == nil || len(le.Hops) == 0 {
-		return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapLink on table %d: empty hop chain", ev.t.Def.ID)
+		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapLink on table %d: empty hop chain", ev.t.Def.ID)
 	}
 	lastHop := le.Hops[len(le.Hops)-1]
 	target := lastHop.Target
@@ -1620,7 +1555,7 @@ func encodeLinkTupleKey(encVals [][]byte) string {
 
 // encodeValuesAsBitmapScalars encodes a PK tuple using the same scalar bitmap
 // representation stored in 0x01 reverse entries.
-func encodeValuesAsBitmapScalars(hop BitmapLinkHop, vals []types.Value) ([][]byte, bool, error) {
+func encodeValuesAsBitmapScalars(hop scanplan.LinkHop[Table, catalog.ReadSource], vals []types.Value) ([][]byte, bool, error) {
 	enc := make([][]byte, len(hop.Cols))
 	for i, col := range hop.Cols {
 		if col.IsTenantKey {
@@ -1666,7 +1601,7 @@ func (t Table) tenantValue() (types.Value, error) {
 // to the target row whose primary key has the values vals: the value of each
 // constituent column that is the tenant column of hop.Origin is tenantVal,
 // from tenantValue.
-func linkTenantHolds(hop BitmapLinkHop, tenantVal types.Value, vals []types.Value) bool {
+func linkTenantHolds(hop scanplan.LinkHop[Table, catalog.ReadSource], tenantVal types.Value, vals []types.Value) bool {
 	for i, col := range hop.Cols {
 		if col.IsTenantKey && (vals[i].IsNull() || !types.Equal(vals[i], tenantVal)) {
 			return false
@@ -1679,7 +1614,7 @@ func linkTenantHolds(hop BitmapLinkHop, tenantVal types.Value, vals []types.Valu
 // with PKPrefix, that point to the target row whose primary key has the
 // values vals, and false when no row of the tenant of hop.Origin can point
 // to that row. tenantVal is from tenantValue.
-func linkKeySpan(hop BitmapLinkHop, tenantVal types.Value, vals []types.Value) (keyspace.Span, bool, error) {
+func linkKeySpan(hop scanplan.LinkHop[Table, catalog.ReadSource], tenantVal types.Value, vals []types.Value) (keyspace.Span, bool, error) {
 	def := hop.Origin.Def
 	for i, col := range hop.Cols {
 		if vals[i].IsNull() || !keyHolds(def.Columns[col.ColPos].Type, vals[i]) {
@@ -1706,7 +1641,7 @@ func linkKeySpan(hop BitmapLinkHop, tenantVal types.Value, vals []types.Value) (
 // When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
 // composite tuple equality is verified against targetPKs to eliminate
 // cross-product false positives across constituent columns.
-func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHop, targetPKs [][]types.Value, scannedBytes *int64) (*trackedBitmap, error) {
+func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) (*trackedBitmap, error) {
 	out := newTrackedBitmap(scope)
 	if len(targetPKs) == 0 {
 		return out, nil
@@ -1722,7 +1657,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 		out.release()
 		return nil, err
 	}
-	if slices.ContainsFunc(hop.Cols, func(c LinkColumnAccess) bool { return c.IsTenantKey }) {
+	if slices.ContainsFunc(hop.Cols, func(c scanplan.LinkCol[catalog.ReadSource]) bool { return c.IsTenantKey }) {
 		targetPKs = slices.DeleteFunc(slices.Clone(targetPKs), func(vals []types.Value) bool {
 			return !linkTenantHolds(hop, tenantVal, vals)
 		})
@@ -1901,7 +1836,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 				out.release()
 				return nil, err
 			}
-			sp, err := keyspace.BitmapForwardValueSpan(tableID, uint64(col.IndexID), kt, keyspace.BitmapOf(kv))
+			sp, err := keyspace.BitmapForwardValueSpan(tableID, uint64(col.Key.ID), kt, keyspace.BitmapOf(kv))
 			if err != nil {
 				out.release()
 				return nil, err
@@ -1983,7 +1918,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 				if col.IsTenantKey {
 					continue
 				}
-				revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.IndexID), kt, rowID)
+				revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.Key.ID), kt, rowID)
 				if err != nil {
 					verifyErr = err
 					return false
@@ -1994,7 +1929,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 					return false
 				}
 				if !found {
-					verifyErr = fmt.Errorf("cross-link composite verify on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, rowID, col.IndexID)
+					verifyErr = fmt.Errorf("cross-link composite verify on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, rowID, col.Key.ID)
 					return false
 				}
 				n := len(revKey) + len(val)
@@ -2036,7 +1971,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 
 // unionUnsetLinkRows adds every row_id of hop.Origin where at least one
 // nullable constituent column of hop is NULL into dst.
-func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop BitmapLinkHop, dst *trackedBitmap, scannedBytes *int64) error {
+func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], dst *trackedBitmap, scannedBytes *int64) error {
 	if !hop.Nullable || hop.PKPrefix {
 		return nil
 	}
@@ -2047,7 +1982,7 @@ func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop BitmapLinkHo
 	}
 	tableID := uint64(origin.Def.ID)
 	for _, col := range hop.Cols {
-		if !col.Nullable || col.IndexID == 0 {
+		if !col.Nullable || col.Key.ID == 0 {
 			continue
 		}
 		colType := origin.Def.Columns[col.ColPos].Type
@@ -2055,7 +1990,7 @@ func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop BitmapLinkHo
 		if !ok {
 			return fmt.Errorf("unset link rows on table %d: unsupported column type %s", origin.Def.ID, colType)
 		}
-		span, err := keyspace.BitmapForwardValueSpan(tableID, uint64(col.IndexID), kt, keyspace.BitmapNull())
+		span, err := keyspace.BitmapForwardValueSpan(tableID, uint64(col.Key.ID), kt, keyspace.BitmapNull())
 		if err != nil {
 			return err
 		}
@@ -2091,7 +2026,7 @@ const crossLinkNoLocalPullLimit uint64 = 1024
 // lazyLinkProbe evaluates a cross-link predicate lazily for candidate origin
 // rows using memoized PeekRowID lookups against the pre-evaluated target bitmap.
 type lazyLinkProbe struct {
-	hops         []BitmapLinkHop
+	hops         []scanplan.LinkHop[Table, catalog.ReadSource]
 	targetBM     *trackedBitmap
 	uniqueKeySet map[string]struct{}
 	isNull       bool
@@ -2105,7 +2040,7 @@ type lazyLinkProbe struct {
 	finalMemo    map[string]bool
 }
 
-func newLazyLinkUniqueProbe(scope *account.Statement, hops []BitmapLinkHop, uniquePKs [][]types.Value, isNull, not bool) (*lazyLinkProbe, error) {
+func newLazyLinkUniqueProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], uniquePKs [][]types.Value, isNull, not bool) (*lazyLinkProbe, error) {
 	p, err := newLazyLinkProbe(scope, hops, nil, isNull, not)
 	if err != nil {
 		return nil, err
@@ -2133,7 +2068,7 @@ func newLazyLinkUniqueProbe(scope *account.Statement, hops []BitmapLinkHop, uniq
 // pullBackHopToPKs pulls targetPKs back through a 0-bitmap-index PK-prefix hop
 // by scanning hop.Origin's matching table_row prefix spans and decoding PK
 // tuples directly from keys without touching row_id or row_id_map.
-func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHop, targetPKs [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
+func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
 	if len(targetPKs) == 0 {
 		return nil, nil
 	}
@@ -2199,7 +2134,7 @@ func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapL
 	return out, nil
 }
 
-func newLazyLinkProbe(scope *account.Statement, hops []BitmapLinkHop, targetBM *trackedBitmap, isNull, not bool) (*lazyLinkProbe, error) {
+func newLazyLinkProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], targetBM *trackedBitmap, isNull, not bool) (*lazyLinkProbe, error) {
 	origin := hops[0].Origin
 	originKT, err := keyTenant(origin.Def, origin.Tenant)
 	if err != nil {
@@ -2219,8 +2154,8 @@ func newLazyLinkProbe(scope *account.Statement, hops []BitmapLinkHop, targetBM *
 	}
 	colSpecs := make([]bitmapIndexSpec, len(hops[0].Cols))
 	for i, col := range hops[0].Cols {
-		if col.IndexID > 0 {
-			spec, err := bitmapIndexByID(origin.Def, col.IndexID)
+		if col.Key.ID > 0 {
+			spec, err := bitmapIndexByID(origin.Def, col.Key.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -2348,7 +2283,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			vals[i] = fullRow[col.ColPos]
 			continue
 		}
-		revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.IndexID), p.originKT, originRowID)
+		revKey, err := keyspace.BitmapReverseKey(tableID, uint64(col.Key.ID), p.originKT, originRowID)
 		if err != nil {
 			return false, err
 		}
@@ -2357,7 +2292,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			return false, err
 		}
 		if !found {
-			return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, originRowID, col.IndexID)
+			return false, fmt.Errorf("lazy cross-link probe on table %d: row ID %d missing 0x01 entry in index %d", origin.Def.ID, originRowID, col.Key.ID)
 		}
 		n := len(revKey) + len(enc)
 		if scannedBytes != nil {
@@ -2659,7 +2594,7 @@ func prepareAdaptiveLinks(tx ReverseTxn, acct, scope *account.Statement, t Table
 	return st, nil
 }
 
-func anyHopNullable(hops []BitmapLinkHop) bool {
+func anyHopNullable(hops []scanplan.LinkHop[Table, catalog.ReadSource]) bool {
 	for _, h := range hops {
 		if h.Nullable {
 			return true
@@ -2668,7 +2603,7 @@ func anyHopNullable(hops []BitmapLinkHop) bool {
 	return false
 }
 
-func pullBackChainFromTarget(tx ReverseTxn, acct, scope *account.Statement, hops []BitmapLinkHop, targetBM *trackedBitmap, uniquePKs [][]types.Value, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
+func pullBackChainFromTarget(tx ReverseTxn, acct, scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], targetBM *trackedBitmap, uniquePKs [][]types.Value, includeUnset bool, scannedBytes *int64) (*trackedBitmap, error) {
 	lastHop := hops[len(hops)-1]
 	pks := uniquePKs
 	var err error
@@ -2757,7 +2692,7 @@ func prepareNoBitmapLazyProbes(tx ReverseTxn, acct, scope *account.Statement, la
 			probes = append(probes, p)
 			continue
 		}
-		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == BitmapAllRows {
+		if pred.Link.TargetExpr != nil && pred.Link.TargetExpr.Kind == scanplan.BitmapAllRows {
 			continue
 		}
 		pair, err := evalBitmapPairOnTable(tx, acct, scope, target, pred.Link.TargetExpr, !pred.Not, pred.Not, scannedBytes)

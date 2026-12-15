@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -291,6 +292,9 @@ type runConsumers struct {
 	// Consumers.
 	deliveries []commitrequest.Delivery
 	scanned    int
+	// fence is the change of the fence of a tenant that the run makes, or
+	// nil.
+	fence *runFence
 }
 
 // leave records that the operation of the run left a deadline at, in
@@ -559,9 +563,12 @@ var noStreamRun streamRun
 // returns a nil run and no error when it does not have what it needs; the
 // caller lets go of the token of serial, reads what loads wants, and decides
 // the request again.
-func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time) (*streamRun, error) {
-	if len(ops) == 0 {
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, fence fenceStep) (*streamRun, error) {
+	if len(ops) == 0 && !fence.out.Writes() {
 		return &noStreamRun, nil
+	}
+	if loads == nil {
+		return nil, errors.New("a request that changes the fence of its tenant has no reads of the state of the Streams")
 	}
 	r, ok := c.newRun(loads, now)
 	if !ok {
@@ -631,6 +638,15 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		if r.kv.missing || r.err != nil {
 			return r.result()
 		}
+	}
+	if fence.out.Fenced {
+		r.fenceTenant(fence.tenant)
+	}
+	if fence.out.Unfenced && r.err == nil {
+		r.unfenceTenant(fence.tenant)
+	}
+	if r.kv.missing || r.err != nil {
+		return r.result()
 	}
 	r.finish()
 	return r.result()

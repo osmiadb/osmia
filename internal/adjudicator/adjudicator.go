@@ -609,6 +609,7 @@ func Start(c Config) *Adjudicator {
 	}
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
+	a.streams.cons.fences = a.fences
 	a.streams.newID = lc.NewV7
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
@@ -899,15 +900,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, now)
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence})
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
-	}
-	if fence.Fenced {
-		a.streams.cons.onTenantFenced(run, req.Tenant)
-	}
-	if fence.Unfenced {
-		a.streams.cons.onTenantUnfenced(run, req.Tenant)
 	}
 	restored, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
 	if retryCounters {
@@ -1069,7 +1064,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 	}
 	for _, id := range loads.streams {
 		for {
-			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, loads, now)
+			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, loads, now, fenceStep{})
 			if err != nil || run == nil {
 				return last, run == nil && err == nil, err
 			}

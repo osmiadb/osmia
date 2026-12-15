@@ -65,6 +65,12 @@ type FenceTransition struct {
 	UnfenceAlone bool
 }
 
+// Changes reports whether the statements can change the fence: the
+// transaction has FENCE TENANT or UNFENCE TENANT.
+func (t FenceTransition) Changes() bool {
+	return t.Fence != NoFenceStep || t.Unfence != NoUnfenceStep
+}
+
 // FenceOutcome is what the commit of a transaction does to the fence of
 // its tenant.
 type FenceOutcome struct {

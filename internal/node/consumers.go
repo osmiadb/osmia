@@ -66,6 +66,9 @@ type consumerSet struct {
 	streams     map[logentry.StreamID]*setStream
 	consumers   map[uint64]adjudicator.Consumer
 	tenantTypes map[catalog.ObjectID]string
+	// ofTenantType holds the IDs of the Consumers of each tenant type, in
+	// increasing order.
+	ofTenantType map[uint64][]uint64
 	// schedules are the IDs of the Schedules of the set, in increasing
 	// order. Only the set of the Global Shard has them.
 	schedules []uint64
@@ -97,6 +100,8 @@ func (s *consumerSet) Consumer(id uint64) (adjudicator.Consumer, bool) {
 	return c, ok
 }
 
+func (s *consumerSet) OfTenantType(typeID uint64) []uint64 { return s.ofTenantType[typeID] }
+
 // buildConsumerSet returns the Consumers of the catalog of the state v, and,
 // on the Global Shard (global), its Schedules.
 func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
@@ -121,7 +126,9 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 			if !found || !ok {
 				return nil, fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", d.def.ID, a.ID)
 			}
-			set.consumers[uint64(a.ID)] = adjudicatorConsumer(c)
+			ac := adjudicatorConsumer(c)
+			ac.TenantType = uint64(d.def.Schema.TenantType)
+			set.consumers[uint64(a.ID)] = ac
 			st.ids = append(st.ids, uint64(a.ID))
 		}
 		set.streams[logentry.StreamID(d.def.ID)] = st
@@ -134,6 +141,12 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 		id := uint64(q.def.ID)
 		set.consumers[id] = adjudicatorQueue(q.def, q.schema+"."+q.name)
 		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}, columns: q.def.Schema.Columns}
+	}
+	set.ofTenantType = map[uint64][]uint64{}
+	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
+		if tt := set.consumers[id].TenantType; tt != 0 {
+			set.ofTenantType[tt] = append(set.ofTenantType[tt], id)
+		}
 	}
 	if !global {
 		return set, nil
@@ -219,7 +232,7 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer
 // and holds the size limits of the Queue.
 func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
 	return adjudicator.Consumer{
-		ID: uint64(q.ID), Stream: logentry.StreamID(q.ID), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		ID: uint64(q.ID), Stream: logentry.StreamID(q.ID), TenantType: uint64(q.Schema.TenantType), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: commitrequest.StreamLimits{
 			HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, HasMaxSizePerTenant: q.HasMaxSizePerTenant, MaxSizePerTenant: q.MaxSizePerTenantBytes, IsQueue: true,
 		},
@@ -1126,6 +1139,13 @@ func (sub *subscription) give(ds []Delivered) {
 // the catalog of Meta, so that the operation takes the settings of the
 // Consumers that the last change of the catalog gave them.
 func (n *Node) consumerCommit(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp) (commitrequest.Answer, error) {
+	return n.consumerCommitOf(ctx, sh, op, keyspace.NoTenant())
+}
+
+// consumerCommitOf is consumerCommit of a request of the tenant tn without
+// a fence_token, or of no tenant for NoTenant: the commit of a request of a
+// tenant fails with a FenceRejected when the tenant is fenced.
+func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp, tn keyspace.Tenant) (commitrequest.Answer, error) {
 	if err := n.router.CatchUpCatalog(ctx, 0, sh.id); err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -1133,12 +1153,16 @@ func (n *Node) consumerCommit(ctx context.Context, sh *shardUnit, op commitreque
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
+	req := commitrequest.Request{
+		Snapshot:  sh.log.CommittedLSN(),
+		StreamOps: []commitrequest.StreamOp{op},
+	}
+	if tn.HasTenant() {
+		req.Tenant, req.FencePrecondition = tn, &commitrequest.FencePrecondition{}
+	}
 	for {
-		ans, err := adj.Commit(ctx, commitrequest.Request{
-			Snapshot:  sh.log.CommittedLSN(),
-			StreamOps: []commitrequest.StreamOp{op},
-			Catalog:   sh.catalogVersion(),
-		})
+		req.Snapshot, req.Catalog = sh.log.CommittedLSN(), sh.catalogVersion()
+		ans, err := adj.Commit(ctx, req)
 		if err != nil {
 			return commitrequest.Answer{}, err
 		}
@@ -1197,7 +1221,9 @@ type Lease struct {
 // It checks the target before the receipt: a name that no object of the
 // kinds of the lease has fails with OBJECT_NOT_FOUND, and a tenant that is
 // not in the partition of the events of the target with INVALID_REQUEST.
-// Then a receipt of another partition fails with TENANT_MISMATCH, and a
+// A fenced tenant fails with TENANT_FENCED, both before the receipt and at
+// the commit. Then a receipt of another partition fails with
+// TENANT_MISMATCH, and a
 // receipt that does not decode, of the other kind of lease, of another
 // object, or of a lease that is no longer held with RECEIPT_INVALID.
 func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) error {
@@ -1225,11 +1251,22 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 	if err := n.router.CatchUpCatalog(ctx, minCatalog, sh.id); err != nil {
 		return err
 	}
+	id, has := l.Tenant.Get()
+	tn := keyspace.NoTenant()
+	if has {
+		tn = keyspace.ForTenant(l.Tenant.TypeID(), id)
+		fence, fenced, err := n.LookupTenantFence(tn.TypeID(), id)
+		if err != nil {
+			return err
+		}
+		if fenced {
+			return n.tenantFenced(l.Tenant, fence.FenceID)
+		}
+	}
 	r, ok := settleReceipt(l.Receipt)
 	if !ok {
 		return receiptInvalid()
 	}
-	id, has := l.Tenant.Get()
 	rid, rhas := r.Tenant.ID()
 	if rhas != has || rid != id || (has && r.Tenant.TypeID() != l.Tenant.TypeID()) {
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another partition than the field tenant of the request; send the tenant of the event")
@@ -1256,7 +1293,10 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 	default:
 		return fmt.Errorf("a lease has the kind %d, which has no meaning", l.Kind)
 	}
-	_, err = n.consumerCommit(ctx, sh, op)
+	_, err = n.consumerCommitOf(ctx, sh, op, tn)
+	if rejected, ok := errors.AsType[*commitrequest.FenceRejected](err); ok && rejected.Fenced {
+		return n.tenantFenced(l.Tenant, rejected.FenceID)
+	}
 	return err
 }
 
@@ -1471,12 +1511,12 @@ func signal(c chan struct{}) {
 	}
 }
 
-// onShardTenantFenced is called when the Adjudicator of sh appended an
-// entry that sets a new fence of the tenant t. It does not block. The
-// workers of the Consumers do not depend on the fences of the tenants, so
-// it changes nothing of them.
-func (n *Node) onShardTenantFenced(_ *shardUnit, _ keyspace.Tenant) {}
-
 // onShardTenantUnfenced is called when the Adjudicator of sh appended an
-// entry that removes the fence of the tenant t, as onShardTenantFenced is.
-func (n *Node) onShardTenantUnfenced(_ *shardUnit, _ keyspace.Tenant) {}
+// entry that removes the fence of the tenant t. It does not block. The
+// entry wrote again the keys of the earliest waiting events of the tenant,
+// which the pass of the transitions reads for the next due times of the
+// Consumers, so it wakes the pass. The Adjudicator itself says which
+// Consumers can deliver again.
+func (n *Node) onShardTenantUnfenced(_ *shardUnit, _ keyspace.Tenant) {
+	n.transitions.wake()
+}

@@ -431,7 +431,8 @@ const (
 	paused
 )
 
-// pick delivers at most one event of tenant of c: the candidate with the
+// pick delivers at most one event of tenant of c, and none of a fenced
+// tenant, whose events are blocked: the candidate with the
 // earliest place among its due events that wait for a redelivery or are
 // deferred and, when the tenant has room for one more event in process, its
 // events that wait for a delivery in either band whose ordering key is free.
@@ -439,6 +440,9 @@ const (
 // (unlockedHead). The caller checked that c has room for one more delivery
 // on the shard.
 func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
+	if r.c.cons.fenced(tenant) {
+		return blocked, startSkip, true
+	}
 	t, ok := r.ctenant(c, tenant)
 	if !ok {
 		return 0, nil, false

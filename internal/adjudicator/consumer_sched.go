@@ -241,6 +241,10 @@ type consumers struct {
 	maxShardInflight uint64
 	maxVisits        int
 	maxScan          int
+	// fences are the fences of the tenants of the shard, as of the last
+	// entry. A decision delivers no event of a fenced tenant, and the ring
+	// holds no fenced tenant.
+	fences *fences
 	// metrics counts what the entries did to the events of the Consumers.
 	metrics Metrics
 }
@@ -259,6 +263,25 @@ func newConsumers(source ConsumerSource, ready func([]uint64), catalog logentry.
 		c.set = noConsumers{catalog: catalog}
 	}
 	return c
+}
+
+// fenced reports whether the tenant is fenced as of the last entry.
+func (cs *consumers) fenced(tenant keyspace.Tenant) bool {
+	if cs.fences == nil || !tenant.HasTenant() {
+		return false
+	}
+	_, ok := cs.fences.lookup(tenant)
+	return ok
+}
+
+// fencedPart reports whether the tenant of the tenant part part is fenced
+// as of the last entry.
+func (cs *consumers) fencedPart(part string) bool {
+	if cs.fences == nil || cs.fences.count() == 0 {
+		return false
+	}
+	tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
+	return err == nil && cs.fenced(tenant)
 }
 
 // sched returns the scheduler of the Consumer id.
@@ -515,8 +538,30 @@ func (cs *consumers) setLag(s *consumerSched, part string, lag bool) {
 		cs.leave(s, st)
 		return
 	}
+	if cs.fencedPart(part) {
+		cs.park(s, st)
+		return
+	}
 	cs.enter(s, st)
 	cs.fit(s)
+}
+
+// applyFence takes the tenant of f out of the ring of s when the entry left
+// it fenced, and puts it back when the entry removed its fence.
+func (cs *consumers) applyFence(s *consumerSched, f *runFence) {
+	st := s.members[f.part]
+	if st == nil {
+		return
+	}
+	if !f.unfenced {
+		cs.setSkip(s, st, nil)
+		cs.park(s, st)
+		return
+	}
+	if st.lag {
+		cs.enter(s, st)
+		cs.fit(s)
+	}
 }
 
 // addTimer holds the timer t of s, in place of a timer of the same event.
@@ -674,6 +719,12 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		if rc.backfilled {
 			cs.setBytes(s, &s.backfill, rc.backfill)
 			cs.fit(s)
+		}
+		if f := r.con.fence; f != nil && rc.def.TenantType == f.tenant.TypeID() {
+			cs.applyFence(s, f)
+			if t, ok := rc.byPart[f.part]; ok && t.has && f.unfenced {
+				rc.notify = true
+			}
 		}
 		if rc.notify {
 			cs.wakeWalk(s)

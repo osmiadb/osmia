@@ -43,6 +43,16 @@ func (s *testSet) Consumer(id uint64) (Consumer, bool) {
 	return c, ok
 }
 
+func (s *testSet) OfTenantType(typeID uint64) []uint64 {
+	var out []uint64
+	for _, id := range slices.Sorted(maps.Keys(s.consumers)) {
+		if s.consumers[id].TenantType == typeID {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // add returns a copy of s with the Consumer c.
 func (s *testSet) add(c Consumer) *testSet {
 	n := &testSet{catalog: s.catalog, byStream: map[logentry.StreamID][]uint64{}, consumers: maps.Clone(s.consumers)}
@@ -450,8 +460,8 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 // not come back from the DLQ has its place by visible_at and seq; no place
 // is after the last place of the tenant; and the keys of the oldest events
 // of the DLQ, of the earliest waiting events, and of the lowest held
-// positions name the tenants with a DLQ, with waiting events, or with a
-// held position.
+// positions name the tenants with a DLQ, with waiting events that are not
+// fenced, or with a held position.
 func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	t.Helper()
 	st := e.readConsumer(t, c)
@@ -547,12 +557,13 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		if stats.InStream != counts[0] || stats.OutOfStream != counts[1] {
 			t.Fatalf("consumer %d part %x: the counts %+v %+v of a tenant do not count its events %+v %+v", c.ID, part, stats.InStream, stats.OutOfStream, counts[0], counts[1])
 		}
-		if w, ok := st.waits[part]; ok != (waits > 0) || (ok && (w != waitAt || stats.WaitDueAt != waitAt)) {
-			t.Fatalf("consumer %d: a tenant with %d waiting events, the earliest at %d, has the key of its earliest waiting event %d, %v, and the counts say %d", c.ID, waits, waitAt, w, ok, stats.WaitDueAt)
-		}
 		tenant, err := keyspace.DecodeStreamTenantPart([]byte(part))
 		if err != nil {
 			t.Fatal(err)
+		}
+		_, fenced := e.a.TenantFence(tenant)
+		if w, ok := st.waits[part]; ok != (waits > 0 && !fenced) || (ok && w != waitAt) || (waits > 0 && stats.WaitDueAt != waitAt) {
+			t.Fatalf("consumer %d: a tenant with %d waiting events, the earliest at %d, fenced %v, has the key of its earliest waiting event %d, %v, and the counts say %d", c.ID, waits, waitAt, fenced, w, ok, stats.WaitDueAt)
 		}
 		if limit := c.inflightCap(tenant); stats.InProcess() > limit {
 			t.Fatalf("consumer %d: a tenant has %d events in process, more than %d", c.ID, stats.InProcess(), limit)

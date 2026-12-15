@@ -1162,9 +1162,11 @@ func (sc *serverScenario) recoverShardCrash(ctx context.Context, disk vfs.FS, sl
 	if m.AppliedLSN() < committed {
 		rerr = runUntil(ctx, sl, r)
 	}
-	state, stErr := check.StateOf(m.Machine)
+	// A corrupted .cpart file stops the Machine, so the check of the
+	// projection runs after the read of the layers.
 	layers, lyErr := m.Model()
-	if jerr := errors.Join(stErr, lyErr, m.Close()); jerr != nil {
+	state, stateVs, stErr := shardState(sid, m.Machine)
+	if jerr := errors.Join(stErr, lyErr, closeChecked(m, stateVs)); jerr != nil {
 		return stopped("shard %q state machine failed after the crash: %v", sid, jerr)
 	}
 	if rerr != nil {
@@ -1172,6 +1174,7 @@ func (sc *serverScenario) recoverShardCrash(ctx context.Context, disk vfs.FS, sl
 	}
 	var vs []history.Violation
 	vs = append(vs, r.vs...)
+	vs = append(vs, stateVs...)
 	replayVs := check.CheckReplay(state, []check.Replay{sc.replaysByShard[sid][committed]})
 	replayOK := len(replayVs) == 0
 	vs = append(vs, replayVs...)

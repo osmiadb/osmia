@@ -232,15 +232,21 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 // once: an open right after the close of the same shard can find the lock of
 // its key-value store still held, because a process that the harness forks
 // at that moment shares the locked file until it starts its program.
+// A violation of the check of the projection of a state (shardState) is
+// an error.
 func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]check.State, map[string]history.Model, error) {
-	states, layers, _, err := openStopAllChecked(dataDir, byShard, false)
+	states, layers, vs, err := openStopAllChecked(dataDir, byShard, false)
+	if err == nil && len(vs) > 0 {
+		err = fmt.Errorf("the check of the projection of the state that the server kept at its stop found %d violations, the first: %v", len(vs), vs[0])
+	}
 	return states, layers, err
 }
 
-// openStopAllChecked opens the state of every shard as openStopAll does.
-// With columnar, it also checks the columnar projection of each shard
-// (checkColumnarShard), with the files of its Columnar Store before the
-// open, and returns the violations.
+// openStopAllChecked opens the state of every shard as openStopAll does,
+// reads the state of each shard with shardState, and returns the
+// violations of its projection. With columnar, it also checks the columnar
+// projection of each shard (check.CheckColumnarShard), with the files of
+// its Columnar Store before the open.
 func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, columnar bool) (map[string]check.State, map[string]history.Model, []history.Violation, error) {
 	states := make(map[string]check.State, len(node.AllShardIDs()))
 	layers := make(map[string]history.Model, len(node.AllShardIDs()))
@@ -277,9 +283,12 @@ func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, colum
 			cvs, colErr = check.CheckColumnarShard(sid, m.Machine, files)
 			vs = append(vs, cvs...)
 		}
-		st, serr := check.StateOf(m.Machine)
+		// A corrupted .cpart file stops the Machine, so the check of the
+		// projection runs after the read of the layers.
 		ly, lerr := m.Model()
-		cerr := m.Close()
+		st, svs, serr := shardState(sid, m.Machine)
+		vs = append(vs, svs...)
+		cerr := closeChecked(m, svs)
 		if err := errors.Join(colErr, serr, lerr, cerr); err != nil {
 			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}

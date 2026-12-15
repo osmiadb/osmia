@@ -5,7 +5,9 @@ package harness
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -18,9 +20,11 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/node"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
 // The tests of the columnar projection run scripts on a server. The setup of
@@ -82,6 +86,25 @@ func TestColumnarRunReportsASealThatDropsARow(t *testing.T) {
 // file, and the check of the projection reports CL-1.
 func TestColumnarRunReportsAWriteOfASealedRowWithNoMark(t *testing.T) {
 	checkDefect(t, "cpart_skip_mark_on_write", ofViolation("CL-1", "and the KV Store holds"), serverScript(clScript(clMarkQuarter)))
+}
+
+// TestColumnarStateCheckReportsADefectOfTheProjection runs the defects of
+// TestColumnarRunReportsASealThatDropsARow and
+// TestColumnarRunReportsAWriteOfASealedRowWithNoMark, and names the
+// violation that the check of the state of the node (shardState) reports:
+// the projected tuples of the file of clGlob differ from those of its rows.
+func TestColumnarStateCheckReportsADefectOfTheProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name, defect string
+		then         func(p *planner, rng *rand.Rand, lo int64) []txOp
+	}{
+		{"a seal that drops a row", "cpart_seal_drops_a_row", nil},
+		{"a write of a sealed row with no mark", "cpart_skip_mark_on_write", clMarkQuarter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkDefect(t, tc.defect, ofViolation("CL-1", "projected tuples"), serverScript(clScript(tc.then)))
+		})
+	}
 }
 
 // TestColumnarRunReportsBytesOfASealThatDependOnTheNode runs the seal of the
@@ -324,5 +347,199 @@ func TestColumnarCheckReportsTheFilesOfTheDirectory(t *testing.T) {
 				t.Fatalf("the check of the projection reported %v, want one violation of %s that says %q", vs, tc.inv, tc.word)
 			}
 		})
+	}
+}
+
+// TestColumnarStateCheckReportsAChangedFileAndAStaleRow runs the script of
+// clScript on a server, and reads the state of its stop with openStopAll,
+// which checks the projection of each shard with node.VerifyView: as the
+// server left it, with a changed byte in the middle of the .cpart file of
+// clGlob, and with the values of the rows of clGlob moved each to the row
+// after it in the KV Store, with no mark, so that the file holds rows that
+// the KV Store no longer holds. The state as the server left it has no
+// violation and a file whose rows the check reads; the changed byte fails
+// the scrub of the file (CL-3), and the moved values make the projected
+// tuples of the file differ from those of the rows (CL-1).
+func TestColumnarStateCheckReportsAChangedFileAndAStaleRow(t *testing.T) {
+	dataDir, mr, _ := clServerRun(t, clScript(nil))
+	for _, tc := range []struct {
+		name      string
+		change    func(t *testing.T, shardDir string)
+		inv, word string
+	}{
+		{"none", nil, "", ""},
+		{"a changed byte", clChangeFileByte, "CL-3", "found corrupted data"},
+		{"stale rows", clMoveRowValues, "CL-1", "projected tuples"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := filepath.Join(t.TempDir(), "data")
+			if err := os.CopyFS(data, os.DirFS(dataDir)); err != nil {
+				t.Fatal(err)
+			}
+			shardDir := node.ShardDir(data, shardmap.GlobalID)
+			if tc.change != nil {
+				tc.change(t, shardDir)
+			}
+			_, _, vs, err := openStopAllChecked(data, mr.byShard, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.inv != "" {
+				if len(vs) != 1 || vs[0].Invariant != tc.inv || !strings.Contains(vs[0].Message, tc.word) {
+					t.Fatalf("the check of the state reported %v, want one violation of %s that says %q", vs, tc.inv, tc.word)
+				}
+				if _, _, err := openStopAll(data, mr.byShard); err == nil {
+					t.Fatal("openStopAll returned no error, want the violation of the check of the projection")
+				}
+				return
+			}
+			if len(vs) > 0 {
+				t.Fatalf("the check of the state reported %v on the state of the stop, want none", vs)
+			}
+			m, err := check.OpenMachine(vfs.OS{}, shardDir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, err := m.Views().View()
+			if err != nil {
+				t.Fatal(errors.Join(err, m.Close()))
+			}
+			c, err := node.VerifyView(v)
+			if err = errors.Join(err, v.Close(), m.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if p := c.Projection; p.Files == 0 || p.CpartRows < clRows || p.KVRows != p.CpartRows {
+				t.Fatalf("the check of the Global Shard read %d files with %d rows, and %d rows of the KV Store, want a file with at least %d rows", p.Files, p.CpartRows, p.KVRows, clRows)
+			}
+		})
+	}
+}
+
+// clChangeFileByte changes the byte in the middle of the one .cpart file of
+// the shard in shardDir.
+func clChangeFileByte(t *testing.T, shardDir string) {
+	t.Helper()
+	names, err := filepath.Glob(filepath.Join(shardDir, check.ColumnarStoreDir, "*"+check.CpartSuffix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 {
+		t.Fatalf("the shard holds the .cpart files %v, want one", names)
+	}
+	b, err := os.ReadFile(names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0x10
+	if err := os.WriteFile(names[0], b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// clMoveRowValues moves the value of each row of the table of the .cpart
+// files of the shard in shardDir to the row after it, in the KV Store and
+// with no mark, as a write that sets no mark does. Each row keeps its Row
+// ID.
+func clMoveRowValues(t *testing.T, shardDir string) {
+	t.Helper()
+	m, err := check.OpenMachine(vfs.OS{}, shardDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	parts := m.ColumnarParts()
+	if len(parts) == 0 {
+		t.Fatal("the shard holds no .cpart file")
+	}
+	span := keyspace.TableRowGroupSpan(parts[0].TableID)
+	var keys, values [][]byte
+	err = m.Tables.Scan(span.Start, span.End, func(key, value []byte) error {
+		keys, values = append(keys, slices.Clone(key)), append(values, slices.Clone(value))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) < 2 {
+		t.Fatalf("the table %d has %d rows, want at least 2", parts[0].TableID, len(keys))
+	}
+	// The value of a row is the tag 0, the Row ID as a varint, and the
+	// fields of the columns: the move keeps the Row ID of each row.
+	split := func(value []byte) int {
+		_, n := binary.Uvarint(value[1:])
+		if value[0] != 0 || n <= 0 {
+			t.Fatalf("the value %x of a row has no Row ID", value)
+		}
+		return 1 + n
+	}
+	var b kv.Batch
+	for i, key := range keys {
+		next := values[(i+1)%len(values)]
+		b.Set(key, slices.Concat(values[i][:split(values[i])], next[split(next):]))
+	}
+	if err := m.Tables.Write(&b); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Tables.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestColumnarStateCheckPassesALateInsert runs the script of clScript with
+// a Transaction that inserts a row of clGlob, and commits after a bulk
+// insert of clGlob that its client sends between, and after the seal of the
+// rows of the bulk insert. The Row ID of the row of the Transaction is below
+// those of the bulk insert, so the seal raises the watermark over it before
+// the row is there, and its commit marks it: a late insert. The state of the
+// stop has a mark of clGlob and passes the checks of the projection, with
+// the check of the state of the node.
+func TestColumnarStateCheckPassesALateInsert(t *testing.T) {
+	dataDir, mr, _ := clServerRun(t, clScript(func(p *planner, rng *rand.Rand, lo int64) []txOp {
+		late := lo + clRows
+		w := p.writer()
+		p.markers++
+		m := p.markers
+		bulk := txOp{method: history.MethodExecuteTx, steps: p.marked([]history.Step{p.clRows(rng, late+1)})}
+		settle := clSettle(late + 1)
+		settle.awaitParts = 2
+		return []txOp{{
+			method:      history.MethodTransaction,
+			steps:       []history.Step{{SQL: "INSERT INTO " + clGlob + " (id, n, s, w) VALUES ($p1, 1, 'a', $p2)", Params: []history.Value{history.Int64Value(late), w}}},
+			between:     &bulk,
+			betweenMore: []txOp{settle},
+			decide: func([]history.StepResult) ([]history.Step, bool) {
+				return []history.Step{check.MarkerStep(m)}, false
+			},
+		}, clSettle(lo)}
+	}))
+	_, _, vs, err := openStopAllChecked(dataDir, mr.byShard, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("the checks of the projection reported %v, want none", vs)
+	}
+	m, err := check.OpenMachine(vfs.OS{}, node.ShardDir(dataDir, shardmap.GlobalID), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := m.ColumnarParts()
+	marks := 0
+	if len(parts) > 0 {
+		span := keyspace.ColumnarMarkGroupSpan(parts[0].TableID)
+		err = m.Tables.Scan(span.Start, span.End, func(_, _ []byte) error {
+			marks++
+			return nil
+		})
+	}
+	if err = errors.Join(err, m.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) < 2 || marks == 0 {
+		t.Fatalf("the Global Shard holds %d .cpart files and %d chunks of marks, want 2 files and a mark of the late insert", len(parts), marks)
 	}
 }

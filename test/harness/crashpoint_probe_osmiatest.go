@@ -912,7 +912,12 @@ func probeAtomicWriteAndRecheckpoint(
 			continue
 		}
 		stateLSN := m.AppliedLSN()
-		if cerr := m.Close(); cerr != nil {
+		_, stateVs, serr := shardState(sid, m.Machine)
+		vs = append(vs, stateVs...)
+		if serr != nil {
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read the state of shard %q after re-checkpoint: %v", sid, serr)})...)
+		}
+		if cerr := closeChecked(m, stateVs); cerr != nil {
 			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q state machine after re-checkpoint: %v", sid, cerr)})...)
 		}
 		if stateLSN > committed {

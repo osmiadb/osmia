@@ -108,6 +108,9 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	if err := c.readRequests(); err != nil {
 		return nil, err
 	}
+	if err := c.countRecordCommits(commits); err != nil {
+		return nil, err
+	}
 	c.readSettlements(consumes)
 	for _, cm := range commits {
 		if err := c.apply(cm); err != nil {
@@ -1166,10 +1169,13 @@ func (c *txChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, names 
 
 // committerStart returns the index in the history of the start of the send
 // that made the commit of operation i: the send of its key that ran and
-// committed, when the history shows which one (executor), and otherwise the
-// earliest send of its marker (started), any of which can have made it.
+// committed, when its key commits once in the run and the history shows
+// which send made that commit (executor), and otherwise the earliest send of
+// its marker (started), any of which can have made it. A key that commits
+// again after PURGE TENANT or the end of its TTL has a commit of each of
+// several sends, and the one send that executor gives made only one of them.
 func (c *txChecker) committerStart(i int) int {
-	if g := c.group[i]; g >= 0 {
+	if g := c.group[i]; g >= 0 && c.groups[g].recordCommits == 1 {
 		if e := c.executor(g); e >= 0 {
 			return c.ops[e].Invoked
 		}

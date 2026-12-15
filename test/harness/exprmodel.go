@@ -57,6 +57,9 @@ const (
 	failAssert
 	failSize
 	failRequest
+	// failNamed is NAMED_EVENT_EXISTS, which only a row that ON ROW ERROR
+	// SKIP skips has as a failure of the model (rowFailureOf).
+	failNamed
 )
 
 // failureReasons holds the reason of each failure.
@@ -89,12 +92,24 @@ func failureOf(reason string) failures {
 	return 0
 }
 
+// rowFailureOf returns the failure of the reason of the error of an input
+// row that ON ROW ERROR SKIP skipped, or 0.
+func rowFailureOf(reason string) failures {
+	if reason == reasons.NamedEventExists.Reason() {
+		return failNamed
+	}
+	return failureOf(reason)
+}
+
 func (f failures) String() string {
 	var names []string
 	for _, fr := range failureReasons {
 		if f&fr.f != 0 {
 			names = append(names, fr.reason.Reason())
 		}
+	}
+	if f&failNamed != 0 {
+		names = append(names, reasons.NamedEventExists.Reason())
 	}
 	if len(names) == 0 {
 		return "no error"
@@ -179,6 +194,10 @@ type evaluator struct {
 	// aggregate functions run, or is nil for an expression of no grouped
 	// query.
 	group *rowGroup
+	// inserted returns the table of a name and the last row that the
+	// transaction added to it before the statement, or nil, or is nil for
+	// an expression of no statement of a batch.
+	inserted func(name string) (*catalog.Table, []Value, error)
 	// everyTenant says that the statement reads the rows of every tenant:
 	// its request has no tenant ID. A value that names a row of a tenant
 	// then has the tenant ID of its row.
@@ -202,6 +221,19 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 	}
 	switch e := e.(type) {
 	case *syntax.Cast:
+		if e.Type.Kind == syntax.TypeInt64 {
+			x, err := ev.eval(e.X, types.Type{})
+			if err != nil || !x.ok || x.v.String == nil {
+				if _, param := e.X.(*syntax.Param); err == nil && param && x.ok && !x.v.isNull() {
+					return x, nil
+				}
+				if err == nil && x.ok && !x.v.isNull() {
+					return outcome{}, notRunForm("a CAST to INT64 of a %s", x.v.kind())
+				}
+				return withType(x, types.Of(types.Int64)), err
+			}
+			return x.then(stringToInt64(*x.v.String)), nil
+		}
 		if _, ok := e.X.(*syntax.Param); ok {
 			return ev.eval(e.X, want)
 		}
@@ -308,6 +340,24 @@ func (ev *evaluator) filtered(e *syntax.Call) (outcome, error) {
 	out.fails |= fails
 	out.ok = out.ok && !failed
 	return out, nil
+}
+
+// stringToInt64 returns the outcome of the CAST of the string s to INT64: a
+// number in decimal with a sign + or - at times, and no other character,
+// which fits in an INT64. A number that does not fit fails with
+// VALUE_OUT_OF_RANGE or INVALID_VALUE, and another string with
+// INVALID_VALUE.
+func stringToInt64(s string) outcome {
+	t := types.Of(types.Int64)
+	digits := strings.TrimLeft(s, "+-")
+	if len(s)-len(digits) > 1 || digits == "" || strings.ContainsFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) {
+		return outcome{t: t, fails: failInvalid}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return outcome{t: t, fails: failInvalid | failRange}
+	}
+	return give(Int64Value(n), t)
 }
 
 // withType returns o with the type t.

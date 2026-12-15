@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -2382,6 +2383,46 @@ func TestTheScenesOfTheConsumersCountTheRequestsOfAPausedTarget(t *testing.T) {
 	for _, name := range []string{SceneSettleWhilePaused, SceneRedriveWhilePaused, ScenePausedAcrossRestart} {
 		if n := h.c.consumers.scenes[name]; n != 1 {
 			t.Errorf("the history has %d scenes of %s, want 1", n, name)
+		}
+	}
+}
+
+// An INSERT INTO dead_letters() with ON ROW ERROR SKIP skips each row whose
+// _deliver_count is 0, with INVALID_VALUE, and puts the other rows in the
+// DLQ, with VALUES and from unnest of a parameter: the checks agree with an
+// answer that skips that row, and report an answer that writes it.
+func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
+	c := &txChecker{model: newTxModel(), streams: newStreamChecker()}
+	spec, ok := consumerSpecOf(cwFanName)
+	if !ok {
+		t.Fatalf("the load has no Consumer %s", cwFanName)
+	}
+	c.streams.tables[spec.stream] = testEventTable(keepID)
+	job, b := StringValue(cwJobType), func(s string) Value { return BytesValue([]byte(s)) }
+	head := "INSERT INTO dead_letters(" + cwFanName + ") (type, payload, _deliver_count) "
+	for _, st := range []Step{
+		{SQL: head + "VALUES ($p1, $p2, $p3), ($p4, $p5, $p6), ($p7, $p8, $p9) ON ROW ERROR SKIP RETURNING type", Params: []Value{
+			job, b(eventTag(1, 0)), Uint64Value(1), job, b(eventTag(1, 1)), Uint64Value(0), job, b(eventTag(1, 2)), Uint64Value(2),
+		}},
+		{SQL: head + "SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64) ON ROW ERROR SKIP RETURNING type", Params: []Value{ArrayValue(
+			StructValue(job, b(eventTag(1, 0)), Uint64Value(1)), StructValue(job, b(eventTag(1, 1)), Uint64Value(0)), StructValue(job, b(eventTag(1, 2)), Uint64Value(2)),
+		)}},
+	} {
+		p, perr := syntax.Parse(st.SQL)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		out, err := c.dlqFails(p.Statement.(*syntax.Insert), st.Params, "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		good := StepResult{Count: 2, Rows: [][]Value{{job}, {job}}, ReturnedRowIndices: []uint32{0, 2}, RowErrors: []RowError{{RowIndex: 1, Reason: "INVALID_VALUE", Message: "the _deliver_count is 0"}}}
+		if why := out.diff(good); why != "" {
+			t.Errorf("%s: the answer that skips the row 1 %s", st.SQL, why)
+		}
+		bad := StepResult{Count: 3, Rows: [][]Value{{job}, {job}, {job}}, ReturnedRowIndices: []uint32{0, 1, 2}}
+		if why := out.diff(bad); !strings.Contains(why, "writes the input row 1, which fails with INVALID_VALUE") {
+			t.Errorf("%s: the answer that writes the row 1 gives %q, want a write of the input row 1, which fails with INVALID_VALUE", st.SQL, why)
 		}
 	}
 }

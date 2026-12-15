@@ -51,7 +51,15 @@
 //     CHECK constraints, the unique constraints, and the links, and checks
 //     the entries of the indexes and the counters of the AUTO_INCREMENT
 //     columns that each committed entry writes (TX-2), and that a counter
-//     gives no number twice. A request that failed with the error of an
+//     gives no number twice. It runs the input rows of each INSERT, EMIT,
+//     and INSERT INTO dead_letters() with ON ROW ERROR SKIP one at a time,
+//     and checks the rows that the statement skips, with their reasons
+//     and metadata, and the input row of each row of its RETURNING, against
+//     the result (TX-3); a skipped row writes nothing, and its number of an
+//     AUTO_INCREMENT column no row has. A replay of a key gives the
+//     RowErrors of the first response (TX-6), and a batch with dry_run the
+//     results of its statements on a state that it can have read (TX-4).
+//     A request that failed with the error of an
 //     expression or of a rule of the tables gives that error on a state that
 //     it can read (TX-4). The values of NOW() and uuidv7(), which it cannot
 //     compute, keep the order that their rules promise (TX-7 for NOW()). It

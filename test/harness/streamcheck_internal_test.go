@@ -520,3 +520,25 @@ func TestStreamChecksReportATruncationThatKeepsARowOfAnEarlierEmit(t *testing.T)
 		}
 	}
 }
+
+// TX-2: an EMIT with ON ROW ERROR SKIP appends the event of each row that
+// it does not skip, and no event of a row that its answer skips.
+func TestStreamChecksFollowTheRowsThatAnEmitSkips(t *testing.T) {
+	typ, payload := eventText(eventA1)
+	emit := Step{SQL: "EMIT INTO ev_keep (type, payload) VALUES ($p1, $p2), ($p3, $p4) ON ROW ERROR SKIP", Params: []Value{
+		StringValue(typ), BytesValue([]byte(payload)), NullValue(), BytesValue([]byte(eventTag(1, 1))),
+	}}
+	skipped := RowError{RowIndex: 1, Reason: "NOT_NULL_VIOLATION", Message: "the column type has NULL", Metadata: map[string]string{"column": "type"}}
+	history := func(errs []RowError, events ...streamEventOf) *streamHistory {
+		h := &streamHistory{t: t}
+		h.addOp(MethodExecuteTx, tenantA, OK, &Response{Results: []StepResult{{Count: uint64(2 - len(errs)), RowErrors: errs}}}, emit)
+		h.commits = []streamCommit{{op: 0, shard: shardA, events: events}}
+		return h
+	}
+	if vs := history([]RowError{skipped}, streamEventOf{keepID, eventA1}).check(); len(vs) > 0 {
+		t.Fatalf("the checks reported %v for an EMIT that skips the row that fails", vs)
+	}
+	both := []RowError{{RowIndex: 0, Reason: "CHECK_VIOLATION", Message: "m", Metadata: map[string]string{"constraint": "c"}}, skipped}
+	wantStreamViolation(t, history(both, streamEventOf{keepID, eventA1}).check(), "TX-2", "appends the event e1.0 of the input row 0 of its statement 0, which the answer of the statement skips")
+	wantStreamViolation(t, history([]RowError{skipped}).check(), "TX-2", "does not append the event e1.0")
+}

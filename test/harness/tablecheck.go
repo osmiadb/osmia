@@ -544,7 +544,7 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 	steps := slices.Clone(req.Steps)
 	for j, st := range c.statements[i] {
 		ins, ok := st.(*syntax.Insert)
-		if !ok || ins.Values == nil || ins.Table == nil {
+		if !ok || ins.Values == nil || ins.Table == nil || ins.OnConflict != nil {
 			continue
 		}
 		t := c.model.tables[c.model.names[ins.Table.Name.Name]]
@@ -573,6 +573,19 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 		for _, c := range ins.Columns {
 			cols = append(cols, c.Name)
 		}
+		// A row that ON ROW ERROR SKIP skipped took no number that a row
+		// of the entry has: the serial run gives it 0, which raises no
+		// counter, and the row fails as in the run.
+		skipped := map[int]bool{}
+		if ins.OnRowErrorSkip {
+			res := c.entryResults(i)
+			if j >= len(res) {
+				return req.Steps
+			}
+			for _, re := range res[j].RowErrors {
+				skipped[int(re.RowIndex)] = true
+			}
+		}
 		var b strings.Builder
 		b.WriteString("INSERT INTO " + ins.Table.Name.Name + " (" + strings.Join(cols, ", ") + ") VALUES ")
 		for k, tuple := range ins.Values {
@@ -589,6 +602,10 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 			}
 			b.WriteString("(")
 			for _, pos := range auto {
+				if skipped[k] {
+					b.WriteString("0, ")
+					continue
+				}
 				key, err := counterKey(t, pos, tn)
 				if err != nil || len(left[key]) == 0 {
 					return req.Steps
@@ -597,6 +614,9 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 				left[key] = left[key][1:]
 			}
 			b.WriteString(paramMarks(k*len(tuple), len(tuple)) + ")")
+		}
+		if ins.OnRowErrorSkip {
+			b.WriteString(" ON ROW ERROR SKIP")
 		}
 		if _, ret, ok := strings.Cut(req.Steps[j].SQL, " RETURNING "); ok {
 			b.WriteString(" RETURNING " + ret)

@@ -66,6 +66,9 @@ type Request struct {
 	// ReadOnly says that a batch or a Transaction is read_only: it reads one
 	// snapshot, records no read, and writes nothing.
 	ReadOnly bool `json:"read_only,omitempty"`
+	// DryRun says that a batch has dry_run: it runs its statements and
+	// commits nothing.
+	DryRun bool `json:"dry_run,omitempty"`
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or "" when the request omits it.
 	MinCatalogVersion string `json:"min_catalog_version,omitempty"`

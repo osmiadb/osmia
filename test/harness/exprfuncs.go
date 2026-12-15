@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"math"
 	"math/big"
 	"slices"
@@ -22,40 +23,74 @@ var exprFuncs map[string]exprFunc
 
 func init() {
 	exprFuncs = map[string]exprFunc{
-		"abs":             absFunc,
-		"round":           roundFunc(false),
-		"round_half_even": roundFunc(true),
-		"coalesce":        coalesceFunc,
-		"nullif":          nullifFunc,
-		"non_null":        nonNullFunc,
-		"has":             hasFunc,
-		"has_any":         hasSetFunc(false),
-		"has_all":         hasSetFunc(true),
-		"length":          lengthFunc,
-		"now":             volatileFunc(types.Timestamp),
-		"uuidv7":          volatileFunc(types.UUID),
-		"lower":           mapFunc(unicode.ToLower),
-		"upper":           mapFunc(unicode.ToUpper),
-		"char_length":     lengthOf(types.String),
-		"byte_length":     lengthOf(0),
-		"trim":            trimFunc,
-		"substring":       substringFunc,
-		"json_value":      jsonRead(stringType, jsonValueOf),
-		"json_query":      jsonRead(jsonType, jsonQueryOf),
-		"json_exists":     jsonRead(boolType, jsonExistsOf),
-		"json_contains":   jsonContainsFunc,
-		"json_set":        jsonSetFunc,
-		"json_remove":     jsonRemoveFunc,
-		"json_object":     jsonBuildFunc(true),
-		"json_array":      jsonBuildFunc(false),
-		"date_trunc":      dateTruncFunc,
-		"date_part":       datePartFunc,
-		"time_bucket":     timeBucketFunc,
-		"to_date":         toDateFunc,
-		"to_timestamp":    toTimestampFunc,
-		"parse_timestamp": parseTimestampFunc,
-		"add_months":      addMonthsFunc,
+		"abs":               absFunc,
+		"round":             roundFunc(false),
+		"round_half_even":   roundFunc(true),
+		"coalesce":          coalesceFunc,
+		"nullif":            nullifFunc,
+		"non_null":          nonNullFunc,
+		"has":               hasFunc,
+		"has_any":           hasSetFunc(false),
+		"has_all":           hasSetFunc(true),
+		"length":            lengthFunc,
+		"now":               volatileFunc(types.Timestamp),
+		"uuidv7":            volatileFunc(types.UUID),
+		"lower":             mapFunc(unicode.ToLower),
+		"upper":             mapFunc(unicode.ToUpper),
+		"char_length":       lengthOf(types.String),
+		"byte_length":       lengthOf(0),
+		"trim":              trimFunc,
+		"substring":         substringFunc,
+		"json_value":        jsonRead(stringType, jsonValueOf),
+		"json_query":        jsonRead(jsonType, jsonQueryOf),
+		"json_exists":       jsonRead(boolType, jsonExistsOf),
+		"json_contains":     jsonContainsFunc,
+		"json_set":          jsonSetFunc,
+		"json_remove":       jsonRemoveFunc,
+		"json_object":       jsonBuildFunc(true),
+		"json_array":        jsonBuildFunc(false),
+		"date_trunc":        dateTruncFunc,
+		"date_part":         datePartFunc,
+		"time_bucket":       timeBucketFunc,
+		"to_date":           toDateFunc,
+		"to_timestamp":      toTimestampFunc,
+		"parse_timestamp":   parseTimestampFunc,
+		"add_months":        addMonthsFunc,
+		"last_insert_value": lastInsertFunc,
 	}
+}
+
+// lastInsertFunc is last_insert_value(<table>.<column>): the value of the
+// column in the last row that the transaction added to the table before
+// the call, which fails with INVALID_REQUEST when the transaction added no
+// row to the table.
+func lastInsertFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
+	if len(args) != 1 {
+		return outcome{}, notRunForm("a call of last_insert_value with %d arguments", len(args))
+	}
+	ref, ok := args[0].(*syntax.ColumnRef)
+	if !ok || len(ref.Parts) != 2 {
+		return outcome{}, notRunForm("last_insert_value of another argument than <table>.<column>")
+	}
+	if ev.inserted == nil {
+		return outcome{}, notRunForm("last_insert_value outside a statement of a batch")
+	}
+	t, row, err := ev.inserted(ref.Parts[0].Name)
+	if err != nil {
+		return outcome{}, err
+	}
+	pos, found := t.ColumnIndexByName(ref.Parts[1].Name)
+	if !found {
+		return outcome{}, fmt.Errorf("%w %s", errNoColumn, ref.Parts[1].Name)
+	}
+	typ := t.Columns[pos].Type
+	switch {
+	case row != nil:
+		return give(row[pos], typ), nil
+	case ev.typing:
+		return give(NullValue(), typ), nil
+	}
+	return outcome{t: typ, fails: failRequest}, nil
 }
 
 // evalArgs returns the outcomes of the arguments args, of which there are

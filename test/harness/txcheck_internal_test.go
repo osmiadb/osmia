@@ -1538,3 +1538,252 @@ func TestBitmapMemProbeTripsStatementMemoryInEvalBitmap(t *testing.T) {
 		t.Fatalf("bitmap probe failed with reason=%q limit=%q err=%q, want SIZE_LIMIT_EXCEEDED with limit=statement_memory", ops[3].Reason, ops[3].ErrorLimit, ops[3].Error)
 	}
 }
+
+// The operations of skipRequests, by their numbers in the history.
+const (
+	skDDL = iota
+	skParents
+	skSkipParents
+	skChildren
+	skNumbers
+	skUpsert
+	skTwice
+	skKey
+	skKeyAgain
+	skDryRun
+	skEmit
+	skInteractive
+	skLen
+)
+
+// skipRequests are requests with ON ROW ERROR SKIP, and with ON CONFLICT
+// and RETURNING, on the tables of the rules, which one worker sends one
+// after the other, so that the history and the commits are the same in
+// each run.
+func skipRequests() []txOp {
+	i, s, null := Int64Value, StringValue, NullValue()
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	batch := func(tn string, steps ...Step) txOp { return txOp{method: MethodExecuteTx, tenant: tn, steps: steps} }
+	ddl := []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
+	for _, sql := range createRuleTables {
+		ddl = append(ddl, Step{SQL: sql})
+	}
+	keep, _ := streamSpecOf(keepStream)
+	ddl = append(ddl, Step{SQL: keep.create()})
+	key := txOp{method: MethodExecuteTx, steps: []Step{
+		step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON ROW ERROR SKIP", i(7), null, i(1), s("k"), i(1), null, i(1), s("k")),
+		markerStep(7),
+	}, key: "key-skip", ttlSeconds: longTTLSeconds}
+	return []txOp{
+		skDDL:     {method: MethodExecuteTx, steps: ddl, key: ddlMarkerKey(20)},
+		skParents: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", i(1), i(10), i(0), s("a"), i(2), i(20), i(0), s("a")), markerStep(1)),
+		// The row 1 has the key of a row, the row 2 a value of u that a
+		// row has, and the value of c of the row 3 fails its CAST.
+		skSkipParents: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8), ($p9, $p10, $p11, $p12), ($p13, $p14, CAST(lower($p15) AS INT64), $p16) ON ROW ERROR SKIP RETURNING id",
+			i(3), null, i(1), s("b"), i(1), null, i(1), s("b"), i(4), i(10), i(1), s("b"), i(5), null, s(markerEventName+"-c"), s("b")), markerStep(2)),
+		// The link of the row 1 names no row, and the row 2 names the row
+		// that skSkipParents wrote.
+		skChildren: batch("", step("INSERT INTO nc (id, p, w) SELECT u.id, u.p, u.w FROM unnest($p1) AS u(id INT64, p INT64, w STRING) ON ROW ERROR SKIP RETURNING id",
+			ArrayValue(StructValue(i(10), i(1), s("c")), StructValue(i(11), i(99), s("c")), StructValue(i(12), i(3), s("c")))), markerStep(3)),
+		// The row 1 breaks the CHECK constraint after it took its number.
+		skNumbers: batch("ta",
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6) ON ROW ERROR SKIP RETURNING id, n", i(1), s("n"), i(-1), s("n"), i(2), s("n")),
+			step("INSERT INTO ac (p, k, w) VALUES (last_insert_value(ap.id), $p1, $p2)", i(1), s("n")),
+			markerStepIn("ta", 4)),
+		skUpsert: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO NOTHING RETURNING id", i(1), null, i(5), s("d"), i(6), null, i(5), s("d")), markerStep(5)),
+		skTwice: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w ON ROW ERROR SKIP RETURNING id, c",
+			i(2), null, i(7), s("e"), i(2), null, i(8), s("e")), markerStep(6)),
+		skKey:      key,
+		skKeyAgain: key,
+		skDryRun: {method: MethodExecuteTx, dryRun: true, steps: []Step{
+			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6) ON ROW ERROR SKIP RETURNING id", i(13), i(2), s("f"), i(14), i(98), s("f")),
+		}},
+		skEmit: batch("ta", step("EMIT INTO "+keepStream+" (type, payload, n) VALUES ($p1, $p2, CAST(lower($p3) AS INT64)), ($p4, $p5, CAST(lower($p6) AS INT64)), ($p7, $p8, CAST(lower($p9) AS INT64)) ON ROW ERROR SKIP RETURNING _receipt",
+			s("order.created"), BytesValue([]byte(eventTag(8, 0))), s("1"), s("order.created"), BytesValue([]byte(eventTag(8, 1))), s("-1"),
+			s("order.created"), BytesValue([]byte(eventTag(8, 2))), s(markerEventName+"-n")), markerStepIn("ta", 8)),
+		skInteractive: {method: MethodTransaction, steps: []Step{
+			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6) ON ROW ERROR SKIP RETURNING id", i(15), i(97), s("g"), i(16), i(1), s("g")),
+			markerStep(9),
+		}},
+	}
+}
+
+// skipScript runs skipRequests on a server, and returns the history, the
+// commits, and the content of the Table / State layer that the server kept
+// at its stop.
+func skipScript(t *testing.T) ([]Op, []Commit, Model) {
+	t.Helper()
+	want := make([]Outcome, skLen)
+	for i := range want {
+		want[i] = OK
+	}
+	return runScript(t, skipRequests(), want)
+}
+
+// The checks pass the history of skipRequests, which skips the rows that
+// fail, and returns the input rows of the rows of RETURNING.
+func TestTheChecksFindNoViolationInTheSkipScript(t *testing.T) {
+	ops, commits, state := skipScript(t)
+	for _, k := range []int{skSkipParents, skChildren, skNumbers, skTwice, skKey, skDryRun, skEmit, skInteractive} {
+		if len(ops[k].Response.Results[0].RowErrors) == 0 {
+			t.Errorf("operation %d of the skip script skipped no row: %+v", k, ops[k].Response.Results[0])
+		}
+	}
+	if !ops[skKeyAgain].Response.Replayed {
+		t.Fatalf("the second send of the key of the skip script was not replayed")
+	}
+	c, err := checkTransactions(ops, commits)
+	if err != nil || len(c.violations) > 0 {
+		t.Errorf("CheckTransactions reported %v, %v on the skip script, want none", c.violations, err)
+	}
+	if vs := CheckState(state); len(vs) > 0 {
+		t.Errorf("CheckState reported %v on the state of the skip script, want none", vs)
+	}
+	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
+		t.Errorf("the checks of the serial run reported %v on the skip script, want none", vs)
+	}
+}
+
+// TX-3: a RowError of another input row than the row that fails.
+func TestCheckTransactionsReportsARowErrorOfAnotherRow(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	ops = slices.Clone(ops)
+	res := *ops[skSkipParents].Response
+	res.Results = slices.Clone(res.Results)
+	res.Results[0].RowErrors = slices.Clone(res.Results[0].RowErrors)
+	res.Results[0].RowErrors[0].RowIndex = 0
+	ops[skSkipParents].Response = &res
+	checkReports(t, ops, commits, "TX-3", "skips the input row 0 with UNIQUE_VIOLATION, and the input row passes on the state")
+}
+
+// TX-3: an INSERT ... ON CONFLICT DO NOTHING with RETURNING that gives no
+// input row of its row, or another input row.
+func TestCheckTransactionsReportsTheInputRowsOfAnUpsert(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	for _, idx := range [][]uint32{nil, {0}} {
+		edited := slices.Clone(ops)
+		res := *edited[skUpsert].Response
+		res.Results = slices.Clone(res.Results)
+		res.Results[0].ReturnedRowIndices = idx
+		edited[skUpsert].Response = &res
+		if idx == nil {
+			checkReports(t, edited, commits, "TX-3", fmt.Sprintf("the result of the statement 0 of operation %d gives 0 returned_row_indices for 1 rows", skUpsert))
+			continue
+		}
+		checkReports(t, edited, commits, "TX-3", "returns the rows of the input rows [0], and the state gives [1]")
+	}
+}
+
+// TX-3: a skip of an input row whose link names a row that a commit before
+// wrote: the row of the parent is in the range that the statement read to
+// skip the row, which a conflict of the transaction keeps on the state of
+// the serial run.
+func TestCheckTransactionsReportsASkipOnAReadOfAnOldState(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	ops, commits = slices.Clone(ops), slices.Clone(commits)
+	res := *ops[skChildren].Response
+	res.Results = slices.Clone(res.Results)
+	got := res.Results[0]
+	got.Count--
+	got.Rows = got.Rows[:len(got.Rows)-1]
+	got.ReturnedRowIndices = got.ReturnedRowIndices[:len(got.ReturnedRowIndices)-1]
+	got.RowErrors = append(slices.Clone(got.RowErrors), RowError{RowIndex: 2, Reason: "REFERENCE_VIOLATION", Message: "the link pl names no row", Metadata: map[string]string{"link": "pl"}})
+	res.Results[0] = got
+	ops[skChildren].Response = &res
+	k := commitOf(t, commits, 3)
+	child := rowKeyIn(t, commits, ncTable, Int64Value(12), Int64Value(3), StringValue("c"))
+	commits[k] = editEntry(t, commits[k], func(mutations []logentry.Mutation) []logentry.Mutation {
+		return slices.DeleteFunc(mutations, func(m logentry.Mutation) bool {
+			p, ok := m.(logentry.TablePut)
+			return ok && bytes.Equal(p.Key, child)
+		})
+	})
+	checkReports(t, ops, commits, "TX-3", "skips the input row 2 with REFERENCE_VIOLATION, and the input row passes on the state")
+}
+
+// TX-4: a dry run whose RowErrors no state gives.
+func TestCheckTransactionsReportsADryRunOfNoState(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	ops = slices.Clone(ops)
+	res := *ops[skDryRun].Response
+	res.Results = slices.Clone(res.Results)
+	res.Results[0].RowErrors = nil
+	res.Results[0].Count++
+	ops[skDryRun].Response = &res
+	checkReports(t, ops, commits, "TX-4", fmt.Sprintf("the dry run of operation %d gives results that its statements give on no committed state", skDryRun), "writes the input row 1, which fails with REFERENCE_VIOLATION")
+}
+
+// rowKeyIn returns the key of the row of the table name with the values
+// row, on the definition of the table after the commits.
+func rowKeyIn(t *testing.T, commits []Commit, name string, row ...Value) []byte {
+	t.Helper()
+	model := newTxModel()
+	for _, c := range commits {
+		e, err := logentry.DecodeEntry(c.LSN, c.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := model.decode(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := model.apply(c.LSN, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := rowRawKey(model.tables[model.names[name]], row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// stepResultRules finds each result that breaks a rule of the results of
+// a statement whose input rows have positions, and none in a result that
+// keeps them.
+func TestStepResultRulesFindTheResultsThatBreakTheirRules(t *testing.T) {
+	parse := func(sql string) syntax.Statement {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Statement
+	}
+	skip := parse("INSERT INTO t (id) VALUES ($p1), ($p2), ($p3) ON ROW ERROR SKIP RETURNING id")
+	params := []Value{Int64Value(1), Int64Value(2), Int64Value(3)}
+	unique := RowError{RowIndex: 1, Reason: "UNIQUE_VIOLATION", Message: "m", Metadata: map[string]string{"constraint": "pk"}}
+	good := StepResult{Count: 2, Rows: [][]Value{{Int64Value(1)}, {Int64Value(3)}}, RowErrors: []RowError{unique}, ReturnedRowIndices: []uint32{0, 2}}
+	if why := stepResultRules(skip, params, good); why != "" {
+		t.Fatalf("stepResultRules(%+v) = %q, want none", good, why)
+	}
+	with := func(edit func(*StepResult)) StepResult {
+		r := good
+		r.RowErrors = []RowError{unique}
+		edit(&r)
+		return r
+	}
+	for _, tc := range []struct {
+		s    syntax.Statement
+		got  StepResult
+		want string
+	}{
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = map[string]string{"constraint": "pk", "stepIndex": "0"} }), "whose metadata has stepIndex"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = map[string]string{"constraint": "pk", "rowIndex": "1"} }), "whose metadata has rowIndex"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = map[string]string{"constraint": "pk", "link": "l"} }), "which is no field of UNIQUE_VIOLATION"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = nil }), "which names no constraint"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Message = strings.Repeat("m", 2040) }), "more than 2048"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Reason = "TX_CONFLICT" }), "which ON ROW ERROR SKIP does not catch"},
+		{skip, with(func(r *StepResult) { r.RowErrors = append(r.RowErrors, unique) }), "after the input row 1"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].RowIndex = 3 }), "the statement has 3 input rows"},
+		{skip, with(func(r *StepResult) { r.ReturnedRowIndices = []uint32{0} }), "gives 1 returned_row_indices for 2 rows"},
+		{skip, with(func(r *StepResult) { r.ReturnedRowIndices = []uint32{2, 0} }), "after a row of the input row 2"},
+		{skip, with(func(r *StepResult) { r.ReturnedRowIndices = []uint32{0, 1} }), "which it skips"},
+		{skip, with(func(r *StepResult) { r.Count = 1 }), "each of which it writes or skips"},
+		{parse("INSERT INTO t (id) VALUES ($p1), ($p2), ($p3) RETURNING id"), with(func(*StepResult) {}), "the statement has no ON ROW ERROR SKIP"},
+		{parse("INSERT INTO t (id) SELECT id FROM s RETURNING id"), StepResult{Count: 1, Rows: [][]Value{{Int64Value(1)}}, ReturnedRowIndices: []uint32{0}}, "have no positions, or it has no RETURNING"},
+	} {
+		if why := stepResultRules(tc.s, params, tc.got); !strings.Contains(why, tc.want) {
+			t.Errorf("stepResultRules(%+v) = %q, want %q", tc.got, why, tc.want)
+		}
+	}
+}

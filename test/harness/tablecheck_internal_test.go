@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -410,4 +411,82 @@ func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *tes
 	if vs := CheckState(state); len(vs) > 0 {
 		t.Fatalf("CheckState reported violations: %v", vs)
 	}
+}
+
+// TX-2: an entry that writes a row of an input row that ON ROW ERROR SKIP
+// skipped, with the row ID of a row that it wrote.
+func TestCheckTransactionsReportsARowOfASkippedInputRow(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	commits = slices.Clone(commits)
+	k := commitOf(t, commits, 2)
+	written := rowKeyIn(t, commits, npTable, Int64Value(3), NullValue(), Int64Value(1), StringValue("b"))
+	skipped := rowKeyIn(t, commits, npTable, Int64Value(5), NullValue(), Int64Value(1), StringValue("b"))
+	commits[k] = editEntry(t, commits[k], func(mutations []logentry.Mutation) []logentry.Mutation {
+		for _, m := range mutations {
+			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, written) {
+				return append(mutations, logentry.TablePut{Key: skipped, Value: p.Value})
+			}
+		}
+		t.Fatal("the entry of the skip script writes no row 3 of np")
+		return nil
+	})
+	checkReports(t, ops, commits, "TX-2", fmt.Sprintf("operation %d writes the row [{\"int64\":5}]", skSkipParents), "which no statement of the batch writes")
+}
+
+// TX-2: an entry that gives a row the number of a counter of an
+// AUTO_INCREMENT column that an input row skipped by ON ROW ERROR SKIP took
+// before it: the numbers of the two rows that it wrote leave no number
+// between them for the skipped row.
+func TestCheckTransactionsReportsTheNumberOfASkippedInputRow(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	commits = slices.Clone(commits)
+	rows := ops[skNumbers].Response.Results[0].Rows
+	if len(rows) != 2 || rows[0][0].Int64 == nil || rows[1][0].Int64 == nil {
+		t.Fatalf("the insert into ap of the skip script returned %v, want two rows", rows)
+	}
+	first, second := *rows[0][0].Int64, *rows[1][0].Int64
+	if second < first+2 {
+		t.Fatalf("the insert into ap of the skip script gave the numbers %d and %d, with no number between them for its skipped row", first, second)
+	}
+	model := newTxModel()
+	for _, c := range commits {
+		e, err := logentry.DecodeEntry(c.LSN, c.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := model.decode(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := model.apply(c.LSN, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ap := model.tables[model.names[apTable]]
+	g, err := tenantValue(ap.Columns[0], "ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyOf := func(id int64) []byte {
+		key, err := rowRawKey(ap, []Value{g, Int64Value(id), Int64Value(2), Int64Value(4), StringValue("n")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	from, to := keyOf(second), keyOf(first+1)
+	k := commitOf(t, commits, 4)
+	moved := false
+	commits[k] = editEntry(t, commits[k], func(mutations []logentry.Mutation) []logentry.Mutation {
+		for i, m := range mutations {
+			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, from) {
+				mutations[i], moved = logentry.TablePut{Key: to, Value: p.Value}, true
+			}
+		}
+		return mutations
+	})
+	if !moved {
+		t.Fatal("the entry of the insert into ap of the skip script writes no row of its last number")
+	}
+	checkReports(t, ops, commits, "TX-2", fmt.Sprintf("gives the number %d to a row of the INSERT into the table ap after the number %d, and 1 rows between them took numbers that no row has", first+1, first))
 }

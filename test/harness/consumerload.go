@@ -25,7 +25,8 @@ import (
 // the order in which they become visible. Some of these requests truncate a
 // Stream of the Consumers, some emit events of queueTypes to the Queues of
 // loadQueues, with their typed columns (queueOp), and some put events in the
-// DLQ of c_fan or of ev_q with INSERT INTO dead_letters() (dlqInsertOp).
+// DLQ of c_fan or of ev_q with INSERT INTO dead_letters() (dlqInsertOp),
+// some with ON ROW ERROR SKIP and rows whose _deliver_count of 0 fails them.
 // Each load also has (addConsumerOps):
 //
 //   - before the other requests of the first worker, a batch of each tenant
@@ -404,7 +405,43 @@ func (p *planner) dlqInsertOp(rng *rand.Rand) txOp {
 	if rng.IntN(2) == 0 {
 		target = queueName
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{p.dlqInsertStep(rng, target, 1+rng.IntN(2))})}
+	step := p.dlqInsertStep(rng, target, 1+rng.IntN(2))
+	if rng.IntN(3) == 0 {
+		step = p.dlqSkipStep(rng, target)
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{step})}
+}
+
+// dlqSkipStep returns an INSERT INTO dead_letters() with ON ROW ERROR SKIP
+// of two or three events of the type cw.job into the DLQ of target, with
+// the random numbers of rng, and the tags of the next marker: with VALUES,
+// or from unnest of a parameter. The _deliver_count of an event is 0 at
+// times, which fails its row with INVALID_VALUE. It returns the types of
+// the events at times.
+func (p *planner) dlqSkipStep(rng *rand.Rand, target string) Step {
+	m := p.markers + 1
+	n := 2 + rng.IntN(2)
+	count := func() Value { return Uint64Value(uint64(rng.IntN(3))) }
+	head := "INSERT INTO dead_letters(" + target + ") (type, payload, _deliver_count)"
+	var st Step
+	if rng.IntN(2) == 0 {
+		elems := make([]Value, n)
+		for k := range n {
+			elems[k] = StructValue(StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")), count())
+		}
+		st = Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []Value{ArrayValue(elems...)}}
+	} else {
+		var ts tuples
+		for k := range n {
+			ts.add(StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")), count())
+		}
+		st = ts.step(head)
+	}
+	st.SQL += " ON ROW ERROR SKIP"
+	if rng.IntN(2) == 0 {
+		st.SQL += " RETURNING type"
+	}
+	return st
 }
 
 // dlqInsertStep returns an INSERT INTO dead_letters() of n events of the

@@ -168,11 +168,10 @@ func rowStatement(s syntax.Statement) (names []string, ok bool) {
 func (c *txChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.LSN) (failures, error) {
 	op := c.ops[i]
 	b := newBatchRun(c.model.stateAt(tables, lsn), &entryChanges{}, op.Request.Tenant)
-	b.emitFails = func(s *syntax.Emit, params []Value, tn string) error {
-		return c.emitFails(s, params, tn, c.leaderTime[lsn])
-	}
+	c.outcomeHooks(b, c.leaderTime[lsn])
 	for _, j := range stmts {
 		res, err := b.run(c.statements[i][j], op.Request.Steps[j].Params)
+		rows := b.takeOutcomes()
 		if errors.Is(err, errNotRun) {
 			return 0, fmt.Errorf("statement %d: %w", j, err)
 		}
@@ -183,7 +182,7 @@ func (c *txChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 			break
 		}
 		if a := op.Request.Steps[j].Assert; a != nil {
-			if n, ok := modelCount(res); !ok {
+			if n, ok := modelCount(res, rows); !ok {
 				b.fails |= failAssert
 			} else if !a.holds(n) {
 				return b.fails | failAssert, nil

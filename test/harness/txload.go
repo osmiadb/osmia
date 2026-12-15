@@ -270,8 +270,10 @@ type txOp struct {
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
 	pageWalk *pageWalk
 	// readOnly says that a batch or a Transaction is read_only: it reads
-	// one snapshot, and records no read.
+	// one snapshot, and records no read. dryRun says that a batch has
+	// dry_run: it commits nothing.
 	readOnly bool
+	dryRun   bool
 	// commitSteps is the number of the last statements of a Transaction
 	// that go in CommitTx.steps, or 0 for none. commitOnly says that they
 	// go nowhere else: a cut of the connection in a statement comes before
@@ -1416,7 +1418,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: requestTenant(req.Tenant), IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly}
+		in := &osmiav1.ExecuteTxRequest{Tenant: requestTenant(req.Tenant), IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly, DryRun: req.DryRun}
 		for _, s := range req.Steps {
 			step, err := protoStep(s)
 			if err != nil {
@@ -1736,6 +1738,7 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *
 		Settlements:       p.settlements,
 		Straddle:          p.straddle,
 		ReadOnly:          p.readOnly,
+		DryRun:            p.dryRun,
 		Forced:            p.forced,
 		Planned:           p.planned && p.straddle == "",
 		FailsWith:         p.failsWith,

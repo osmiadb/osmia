@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -712,4 +713,29 @@ func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
 			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.group[2])
 		}
 	})
+}
+
+// TX-6: a replay of a key whose RowErrors, or whose input rows of the rows
+// of RETURNING, are not those of the first response of the key.
+func TestCheckTransactionsReportsAReplayWithOtherRowErrors(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	first := ops[skKey].Response.Results[0]
+	if len(first.RowErrors) != 1 {
+		t.Fatalf("the first send of the key of the skip script skipped %v, want one row", first.RowErrors)
+	}
+	for _, edit := range []func(*StepResult){
+		func(r *StepResult) { r.RowErrors[0].Message = "another message" },
+		func(r *StepResult) { r.RowErrors[0].Metadata = map[string]string{"constraint": "other"} },
+		func(r *StepResult) { r.ReturnedRowIndices = []uint32{0} },
+	} {
+		edited := slices.Clone(ops)
+		res := *edited[skKeyAgain].Response
+		res.Results = slices.Clone(res.Results)
+		got := res.Results[0]
+		got.RowErrors = slices.Clone(got.RowErrors)
+		edit(&got)
+		res.Results[0] = got
+		edited[skKeyAgain].Response = &res
+		checkReports(t, edited, commits, "TX-6", fmt.Sprintf("operation %d got a replayed response of the key \"key-skip\"", skKeyAgain), "for statement 0, and the replay")
+	}
 }

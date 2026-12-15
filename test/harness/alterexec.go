@@ -1164,20 +1164,44 @@ func (c *txChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []V
 // rows of its VALUES, the rows of its FROM, which reads no table, or one row
 // for an EMIT without columns.
 func (c *txChecker) emitRows(t *catalog.Table, s *syntax.Emit, params []Value, tn string) ([][]Value, error) {
+	rows, err := c.emitRowOutcomes(t, s, params, tn)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]Value, 0, len(rows))
+	for _, r := range rows {
+		if r.failed {
+			return nil, &failError{fails: r.fails, what: "a row of the EMIT"}
+		}
+		out = append(out, r.row)
+	}
+	return out, nil
+}
+
+// emitRow is a row of an EMIT, as emitRows gives it, or the reasons of the
+// error of the row when failed, with the column whose NOT NULL the row
+// breaks, or "".
+type emitRow struct {
+	row    []Value
+	fails  failures
+	failed bool
+	column string
+}
+
+// emitRowOutcomes returns each row of the EMIT s with the parameters params
+// in a batch of the tenant ref tn, as emitRows gives it, or the error of the
+// row: of each row of its VALUES, of each element of the array of a
+// standalone unnest of its FROM, whose input rows have positions, or of the
+// one row of an EMIT without columns. An error of the rows of another FROM
+// is the error of the statement.
+func (c *txChecker) emitRowOutcomes(t *catalog.Table, s *syntax.Emit, params []Value, tn string) ([]emitRow, error) {
 	rules, err := c.model.rulesOf(t)
 	if err != nil {
 		return nil, err
 	}
+	var out []emitRow
 	var tuples [][]func(types.Type) (outcome, error)
-	switch {
-	case s.Columns == nil && s.From == nil:
-		tuples = [][]func(types.Type) (outcome, error){nil}
-	case s.Columns == nil:
-		return nil, notRunForm("an EMIT with FROM and without the names of its columns")
-	case s.From != nil:
-		if len(s.Values) != 1 {
-			return nil, notRunForm("an EMIT with FROM and %d rows of VALUES", len(s.Values))
-		}
+	fromTuples := func(params []Value) ([][]func(types.Type) (outcome, error), error) {
 		items := make([]*syntax.SelectItem, len(s.Values[0]))
 		for k, e := range s.Values[0] {
 			items[k] = &syntax.SelectItem{Expr: e}
@@ -1186,7 +1210,40 @@ func (c *txChecker) emitRows(t *catalog.Table, s *syntax.Emit, params []Value, t
 		qr := newQueryRun(func(name string) (*catalog.Table, []keyedRow, error) {
 			return nil, nil, notRunForm("an EMIT with FROM the table %s", name)
 		}, evaluator{params: params, ids: anyVolatile{}})
-		if tuples, err = insertTuples(t, ins, qr.ev); err != nil {
+		return insertTuples(t, ins, qr.ev)
+	}
+	switch _, indexed := rowInputs(s, params); {
+	case s.Columns == nil && s.From == nil:
+		tuples = [][]func(types.Type) (outcome, error){nil}
+	case s.Columns == nil:
+		return nil, notRunForm("an EMIT with FROM and without the names of its columns")
+	case s.From != nil && len(s.Values) != 1:
+		return nil, notRunForm("an EMIT with FROM and %d rows of VALUES", len(s.Values))
+	case s.From != nil && indexed:
+		p := s.From.First.(*syntax.TableFunc).Args[0].(*syntax.Param)
+		k, _ := paramIndex(p.Name, len(params))
+		for _, elem := range *params[k].Array {
+			one := slices.Clone(params)
+			one[k] = ArrayValue(elem)
+			ts, err := fromTuples(one)
+			if fe, ok := errors.AsType[*failError](err); ok {
+				out = append(out, emitRow{fails: fe.fails, failed: true})
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			for _, tuple := range ts {
+				r, err := c.emitRowOf(t, rules, s, tuple, tn)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, r)
+			}
+		}
+		return out, nil
+	case s.From != nil:
+		if tuples, err = fromTuples(params); err != nil {
 			return nil, err
 		}
 	default:
@@ -1200,70 +1257,87 @@ func (c *txChecker) emitRows(t *catalog.Table, s *syntax.Emit, params []Value, t
 			tuples = append(tuples, fs)
 		}
 	}
-	var out [][]Value
 	for _, tuple := range tuples {
-		row := make([]Value, len(t.Columns))
-		given := make([]bool, len(t.Columns))
-		for k := range row {
-			row[k] = NullValue()
-		}
-		if pos, ok := t.ColumnIndex(t.TenantColumn); ok && t.HasTenant() && tn != "" {
-			if row[pos], err = tenantValue(t.Columns[pos], tn); err != nil {
-				return nil, err
-			}
-			given[pos] = true
-		}
-		var fails failures
-		for k, e := range tuple {
-			pos, found := t.ColumnIndexByName(s.Columns[k].Name)
-			if !found {
-				return nil, fmt.Errorf("%w %s", errNoColumn, s.Columns[k].Name)
-			}
-			if _, generated := rules.generated[pos]; generated {
-				return nil, notRunForm("an EMIT of the generated column %s", s.Columns[k].Name)
-			}
-			o, err := e(t.Columns[pos].Type)
-			if err != nil {
-				return nil, err
-			}
-			fails |= o.fails
-			row[pos], given[pos] = o.v, true
-		}
-		for _, pos := range slices.Sorted(maps.Keys(rules.defaults)) {
-			if given[pos] {
-				continue
-			}
-			o, err := (&evaluator{ids: anyVolatile{}}).eval(rules.defaults[pos], t.Columns[pos].Type)
-			if err != nil {
-				return nil, err
-			}
-			fails |= o.fails
-			row[pos] = o.v
-		}
-		if fails != 0 {
-			return nil, &failError{fails: fails, what: "a value of the EMIT"}
-		}
-		for pos, col := range t.Columns {
-			if _, generated := rules.generated[pos]; generated {
-				continue
-			}
-			if row[pos], err = storeValue(row[pos], col.Type); err != nil {
-				if se, ok := errors.AsType[*storeError](err); ok {
-					return nil, &failError{fails: se.fail, what: fmt.Sprintf("the column %s of the EMIT", col.Name)}
-				}
-				return nil, err
-			}
-		}
-		f, failed, err := rules.complete(row)
+		r, err := c.emitRowOf(t, rules, s, tuple, tn)
 		if err != nil {
 			return nil, err
 		}
-		if failed {
-			return nil, &failError{fails: f | failCheck, what: "a row of the EMIT"}
-		}
-		out = append(out, row)
+		out = append(out, r)
 	}
 	return out, nil
+}
+
+// emitRowOf returns the row of the EMIT s into the object of the table t,
+// whose rules are rules, with the values tuple, in a batch of the tenant
+// ref tn, as emitRowOutcomes says.
+func (c *txChecker) emitRowOf(t *catalog.Table, rules *tableRules, s *syntax.Emit, tuple []func(types.Type) (outcome, error), tn string) (emitRow, error) {
+	row := make([]Value, len(t.Columns))
+	given := make([]bool, len(t.Columns))
+	for k := range row {
+		row[k] = NullValue()
+	}
+	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && t.HasTenant() && tn != "" {
+		v, err := tenantValue(t.Columns[pos], tn)
+		if err != nil {
+			return emitRow{}, err
+		}
+		row[pos], given[pos] = v, true
+	}
+	var fails failures
+	for k, e := range tuple {
+		pos, found := t.ColumnIndexByName(s.Columns[k].Name)
+		if !found {
+			return emitRow{}, fmt.Errorf("%w %s", errNoColumn, s.Columns[k].Name)
+		}
+		if _, generated := rules.generated[pos]; generated {
+			return emitRow{}, notRunForm("an EMIT of the generated column %s", s.Columns[k].Name)
+		}
+		o, err := e(t.Columns[pos].Type)
+		if err != nil {
+			return emitRow{}, err
+		}
+		fails |= o.fails
+		row[pos], given[pos] = o.v, true
+	}
+	for _, pos := range slices.Sorted(maps.Keys(rules.defaults)) {
+		if given[pos] {
+			continue
+		}
+		o, err := (&evaluator{ids: anyVolatile{}}).eval(rules.defaults[pos], t.Columns[pos].Type)
+		if err != nil {
+			return emitRow{}, err
+		}
+		fails |= o.fails
+		row[pos] = o.v
+	}
+	if fails != 0 {
+		return emitRow{fails: fails, failed: true}, nil
+	}
+	for pos, col := range t.Columns {
+		if _, generated := rules.generated[pos]; generated {
+			continue
+		}
+		v, err := storeValue(row[pos], col.Type)
+		if se, ok := errors.AsType[*storeError](err); ok {
+			r := emitRow{fails: se.fail, failed: true}
+			if se.fail == failNotNull {
+				r.column = col.Name
+			}
+			return r, nil
+		}
+		if err != nil {
+			return emitRow{}, err
+		}
+		row[pos] = v
+	}
+	f, failed, err := rules.complete(row)
+	if err != nil {
+		return emitRow{}, err
+	}
+	if failed {
+		return emitRow{fails: f | failCheck, failed: true}, nil
+	}
+	return emitRow{row: row}, nil
 }
 
 // eventValuesText returns the text of the values of the columns cols, by

@@ -560,11 +560,13 @@ var dlqSystemColumns = []string{"_ordering_key", "_name", "_headers", "_dead_let
 
 // dlqInserts returns the events that the INSERT INTO dead_letters()
 // statements of operation i put in DLQs, in their order: for each row of
-// VALUES, the event of the Stream of the Consumer, or of the Queue, with the
+// VALUES, or of the elements of the array of a standalone unnest of its
+// query, the event of the Stream of the Consumer, or of the Queue, with the
 // values of its columns of the definition (emitRows), and the values of the
 // DLQ that its system columns give, or their defaults. A row that fails on
-// the definition gives an event that says so, which no committed event has.
-// It returns an error that wraps errNotRun for another form.
+// the definition gives an event that says so, which no committed event has,
+// and a statement with ON ROW ERROR SKIP gives no event of such a row. It
+// returns an error that wraps errNotRun for another form.
 func (c *txChecker) dlqInserts(i int) ([]dlqInsert, error) {
 	op := c.ops[i]
 	var out []dlqInsert
@@ -573,56 +575,193 @@ func (c *txChecker) dlqInserts(i int) ([]dlqInsert, error) {
 		if !ok || s.DeadLetters == nil {
 			continue
 		}
-		col, ok := s.DeadLetters.(*syntax.ColumnRef)
-		if !ok || len(col.Parts) != 1 || s.Query != nil || len(s.Returning) > 0 {
-			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, notRunForm("an INSERT INTO dead_letters() of another form than VALUES"))
+		rows, err := c.dlqRows(i, j, s, op.Request.Steps[j].Params, op.Request.Tenant)
+		if err != nil {
+			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
-		target := col.Parts[0].Name
-		stream := target
-		if spec, ok := consumerSpecOf(target); ok {
-			stream = spec.stream
+		for _, r := range rows {
+			if !r.failed {
+				out = append(out, r.d)
+			}
 		}
-		params := op.Request.Steps[j].Params
-		var cols []*syntax.Ident
-		var sys []int
-		for k, id := range s.Columns {
-			if slices.Contains(dlqSystemColumns, id.Name) {
-				sys = append(sys, k)
+	}
+	return out, nil
+}
+
+// dlqRow is an input row of an INSERT INTO dead_letters(): the event that it
+// puts in a DLQ, or the reasons of its error when failed, with the column
+// whose NOT NULL it breaks, or "".
+type dlqRow struct {
+	d      dlqInsert
+	fails  failures
+	failed bool
+	column string
+}
+
+// dlqRows returns the input rows of the INSERT INTO dead_letters() s, the
+// statement j of operation i, or of no operation for i < 0, with the
+// parameters params in a batch of the tenant ref tn, as dlqInserts says. A
+// _deliver_count of 0 fails its row with INVALID_VALUE. Without ON ROW ERROR
+// SKIP, a row that fails on the definition gives the event that says so,
+// which is not failed.
+func (c *txChecker) dlqRows(i, j int, s *syntax.Insert, params []Value, tn string) ([]dlqRow, error) {
+	col, ok := s.DeadLetters.(*syntax.ColumnRef)
+	if !ok || len(col.Parts) != 1 {
+		return nil, notRunForm("an INSERT INTO dead_letters() of another target than a name")
+	}
+	target := col.Parts[0].Name
+	stream := target
+	if spec, ok := consumerSpecOf(target); ok {
+		stream = spec.stream
+	}
+	tuples, params, err := dlqTuples(s, params)
+	if err != nil {
+		return nil, err
+	}
+	var cols []*syntax.Ident
+	var sys []int
+	for k, id := range s.Columns {
+		if slices.Contains(dlqSystemColumns, id.Name) {
+			sys = append(sys, k)
+			continue
+		}
+		cols = append(cols, id)
+	}
+	var out []dlqRow
+	for row, tuple := range tuples {
+		d := dlqInsert{target: target, dlq: keyspace.ConsumerDeadLetter{Reason: keyspace.DeadLetterTerm, DeliverCount: 1}}
+		w := wantEvent{stream: stream, step: j, headers: headersText(nil), dlqTarget: target}
+		var values []syntax.Expr
+		var sysFails failures
+		for k, e := range tuple {
+			if !slices.Contains(sys, k) {
+				values = append(values, e)
 				continue
 			}
-			cols = append(cols, id)
-		}
-		for _, tuple := range s.Values {
-			d := dlqInsert{target: target, dlq: keyspace.ConsumerDeadLetter{Reason: keyspace.DeadLetterTerm, DeliverCount: 1}}
-			w := wantEvent{stream: stream, step: j, headers: headersText(nil), dlqTarget: target}
-			var values []syntax.Expr
-			for k, e := range tuple {
-				if !slices.Contains(sys, k) {
-					values = append(values, e)
-					continue
-				}
-				p, ok := e.(*syntax.Param)
-				var v Value
-				if ok {
-					v, ok = paramOf(params, p)
-				}
-				if !ok {
-					return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, notRunForm("the column %s of INSERT INTO dead_letters() that is not a parameter", s.Columns[k].Name))
-				}
-				if err := d.set(&w, s.Columns[k].Name, v); err != nil {
-					return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
-				}
+			p, ok := e.(*syntax.Param)
+			var v Value
+			if ok {
+				v, ok = paramOf(params, p)
 			}
-			emit := &syntax.Emit{Stream: &syntax.ObjectName{Name: &syntax.Ident{Name: stream}}, Columns: cols, Values: [][]syntax.Expr{values}}
+			if !ok {
+				return nil, notRunForm("the column %s of INSERT INTO dead_letters() that is not a parameter", s.Columns[k].Name)
+			}
+			if s.Columns[k].Name == "_deliver_count" && v.Uint64 != nil && *v.Uint64 == 0 {
+				sysFails |= failInvalid
+			}
+			if err := d.set(&w, s.Columns[k].Name, v); err != nil {
+				return nil, err
+			}
+		}
+		emit := &syntax.Emit{Stream: &syntax.ObjectName{Name: &syntax.Ident{Name: stream}}, Columns: cols, Values: [][]syntax.Expr{values}}
+		t := c.streams.tables[stream]
+		if !s.OnRowErrorSkip || t == nil {
+			if i < 0 {
+				// The checks of the Streams judge the rows alone.
+				return nil, nil
+			}
 			ws, err := c.loadEmits(i, j, w, emit, params)
 			if err != nil {
 				return nil, err
 			}
 			for _, e := range ws {
 				d.w = e
-				out = append(out, d)
+				out = append(out, dlqRow{d: d})
 			}
+			continue
 		}
+		if sysFails != 0 {
+			out = append(out, dlqRow{fails: sysFails, failed: true})
+			continue
+		}
+		rows, err := c.emitRowOutcomes(t, emit, params, tn)
+		if err != nil {
+			return nil, err
+		}
+		if r := rows[0]; r.failed {
+			out = append(out, dlqRow{fails: r.fails, failed: true, column: r.column})
+			continue
+		}
+		d.w = rowEvent(t, w, rows[0].row)
+		d.w.vis.row, d.w.vis.skips = row, true
+		out = append(out, dlqRow{d: d})
+	}
+	return out, nil
+}
+
+// dlqTuples returns the values of each input row of the INSERT INTO
+// dead_letters() s with the parameters params, as the expressions of a
+// tuple of VALUES with the parameters that they read: the tuples of its
+// VALUES, or for its query that reads a standalone unnest of a parameter
+// AS u(...), whose items are columns of u, a tuple of new parameters with
+// the fields of each element of the array.
+func dlqTuples(s *syntax.Insert, params []Value) ([][]syntax.Expr, []Value, error) {
+	if s.Query == nil {
+		return s.Values, params, nil
+	}
+	if _, indexed := rowInputs(s, params); !indexed {
+		return nil, nil, notRunForm("an INSERT INTO dead_letters() of a query whose rows have no positions")
+	}
+	sel := s.Query.Selects[0]
+	tf := sel.From.First.(*syntax.TableFunc)
+	p := tf.Args[0].(*syntax.Param)
+	k, _ := paramIndex(p.Name, len(params))
+	fields := make([]int, len(sel.Items))
+	for n, item := range sel.Items {
+		ref, ok := item.Expr.(*syntax.ColumnRef)
+		if !ok || len(ref.Parts) != 2 || tf.Alias == nil || ref.Parts[0].Name != tf.Alias.Name {
+			return nil, nil, notRunForm("an INSERT INTO dead_letters() whose query gives another item than a column of unnest")
+		}
+		at := slices.IndexFunc(tf.Columns, func(c *syntax.TableFuncColumn) bool { return c.Name.Name == ref.Parts[1].Name })
+		if at < 0 {
+			return nil, nil, fmt.Errorf("%w %s", errNoColumn, ref.Parts[1].Name)
+		}
+		fields[n] = at
+	}
+	out := slices.Clone(params)
+	var tuples [][]syntax.Expr
+	for _, elem := range *params[k].Array {
+		if elem.Struct == nil {
+			return nil, nil, notRunForm("an element of unnest that is no Struct")
+		}
+		tuple := make([]syntax.Expr, len(fields))
+		for n, at := range fields {
+			out = append(out, (*elem.Struct)[at])
+			tuple[n] = &syntax.Param{Name: fmt.Sprintf("p%d", len(out))}
+		}
+		tuples = append(tuples, tuple)
+	}
+	return tuples, out, nil
+}
+
+// dlqFails returns what the INSERT INTO dead_letters() s with the
+// parameters params in a batch of the tenant ref tn gives for its input
+// rows, which have positions (rowOutcomes), and a failError when a row
+// fails without ON ROW ERROR SKIP. It returns nil for a statement whose
+// rows the checks of the Streams judge alone.
+func (c *txChecker) dlqFails(s *syntax.Insert, params []Value, tn string) (*rowOutcomes, error) {
+	n, indexed := rowInputs(s, params)
+	if !indexed || !s.OnRowErrorSkip {
+		if indexed {
+			out := newRowOutcomes(n, s.Returning != nil)
+			for k := range n {
+				out.wrote(k)
+			}
+			return out, nil
+		}
+		return nil, nil
+	}
+	rows, err := c.dlqRows(-1, 0, s, params, tn)
+	if err != nil || rows == nil {
+		return nil, err
+	}
+	out := newRowOutcomes(n, s.Returning != nil)
+	for k, r := range rows {
+		if r.failed {
+			out.skipped(k, r.fails, "", r.column)
+			continue
+		}
+		out.wrote(k)
 	}
 	return out, nil
 }

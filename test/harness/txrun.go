@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -121,6 +122,10 @@ func runServerLives(ctx context.Context, seed Seed, dir string, res *Result) err
 type lifeEnds struct {
 	killed []int
 	back   []clockJump
+	// starts holds the time at which each life stopped the clock of the
+	// operating system, as the server reads it, before the server opened
+	// its storage, or the zero time for a life that did not.
+	starts []time.Time
 }
 
 // checkServerRun reads the committed entries of the run in the directory
@@ -227,6 +232,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(countAlterScenes(ops, tc, ends.killed))
 	res.Scenes.Add(countLifeScheduledScenes(tc, ends))
 	res.Scenes.Add(countLifeConsumerScenes(tc, ends))
+	res.Scenes.Add(countLifeScheduleScenes(tc, ends))
 	return nil
 }
 

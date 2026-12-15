@@ -954,6 +954,8 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck.go).
 		return nil, nil
+	case *syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule, *syntax.TriggerSchedule:
+		return nil, b.schedule(s)
 	case *syntax.CreateConsumer:
 		name := s.Name.Name.Name
 		if _, ok := b.ch.consumerNames[name]; !ok {

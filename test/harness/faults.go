@@ -152,6 +152,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a flush of the storage engine", []string{SceneKillInFlush}, serverFaultRun(stepKill(StepFlush))},
 				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
+				faultVariant{"a kill of a server right after the firing of a Schedule", scheduleKillScenes, scheduleFaultRun(scheduleKill)},
 			)
 		}
 	case FaultWrite:
@@ -201,7 +202,10 @@ func faultVariants(fault string) []faultVariant {
 	case FaultClock:
 		vs = []faultVariant{{"jumps of the clock under the leader clock of a run in the process", []string{SceneClockBack}, clockRun}}
 		if testport.Enabled {
-			vs = append(vs, faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{SceneClockBack}, serverFaultRun(planServerClock)})
+			vs = append(vs,
+				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{SceneClockBack}, serverFaultRun(planServerClock)},
+				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", scheduleClockScenes, scheduleFaultRun(scheduleClock)},
+			)
 		}
 	case FaultDisconnect:
 		cut := func(kind int) func(Seed) []serverLife {

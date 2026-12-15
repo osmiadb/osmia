@@ -236,6 +236,9 @@ type committedEvent struct {
 // tag returns the tag of the event, which begins its payload, for the
 // messages.
 func (e *committedEvent) tag() string {
+	if e.event.HasTick {
+		return tickTag(eventIDText(e.event.EventID))
+	}
 	return payloadTag([]byte(e.payload()))
 }
 
@@ -419,7 +422,10 @@ type wantEvent struct {
 	payload     string
 	// cols is the text of the values of the columns of the event
 	// (eventValuesText), or "" for an event of an object of the changes.
-	cols      string
+	cols string
+	// tick is the trigger of a tick of a Schedule (tickTrigger), or "" for
+	// an event of a Stream or a Queue.
+	tick      string
 	step      int
 	vis       wantVis
 	dlqTarget string
@@ -470,6 +476,10 @@ func (v wantVis) visibleAt(emitted int64) int64 {
 // form of a wantEvent, without its step: with the values of its columns as
 // the definition of the Stream decodes them.
 func (sc *streamChecker) eventContent(name string, e logentry.StreamEvent) wantEvent {
+	if e.HasTick {
+		// A tick has no column, no header, and no payload.
+		return wantEvent{stream: name, tick: tickTrigger(e.Trigger), step: -1}
+	}
 	typ, payload := eventText(e)
 	w := wantEvent{stream: name, typ: typ, hasKey: e.HasOrderingKey, orderingKey: e.OrderingKey, hasName: e.HasName, name: e.Name, payload: payload, step: -1}
 	if t := sc.tables[name]; t != nil {
@@ -553,6 +563,8 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 				return nil, nil, err
 			}
 			out = append(out, ws...)
+		case *syntax.TriggerSchedule:
+			out = append(out, wantEvent{stream: s.Name.Name.Name, tick: tickTrigger(logentry.TickManual), step: j})
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
 			if op.Request.Tenant != "" {
@@ -855,6 +867,14 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 			sc.queues[logentry.StreamID(id)] = true
 		}
 	}
+	for name, id := range ch.scheduleNames {
+		// A Schedule keeps its ticks as a Queue without columns keeps its
+		// events.
+		sc.names[logentry.StreamID(id)] = name
+		sc.ids[name] = logentry.StreamID(id)
+		sc.tables[name] = eventTable(id, catalog.EventSchema{})
+		sc.queues[logentry.StreamID(id)] = true
+	}
 	for _, id := range ch.droppedObjects {
 		if name, ok := sc.names[logentry.StreamID(id)]; ok && sc.ids[name] == logentry.StreamID(id) {
 			delete(sc.ids, name)
@@ -933,6 +953,10 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 	c.checkLimits(lsn, touched)
 	c.checkNames(lsn, names)
 	if i < 0 {
+		// The automatic firing of a Schedule appends its cron ticks in an
+		// entry of its own; the checks of the Schedules check them
+		// (schedulecheck.go).
+		appended = slices.DeleteFunc(slices.Clone(appended), isCronTick)
 		if len(appended) > 0 {
 			c.add("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
 		}

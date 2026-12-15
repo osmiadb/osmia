@@ -100,7 +100,7 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
-		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), consumes: consumes,
+		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), schedules: newScheduleChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]Step{}, nowOrigins: map[logentry.LSN][]Value{},
 		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
 		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
@@ -169,6 +169,7 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 		return nil, err
 	}
 	c.checkConsumerEnds()
+	c.checkScheduleEnds()
 	c.checkConsumerReads()
 	c.countConsumerScenes()
 	c.countTenantTypeScenes()
@@ -244,6 +245,9 @@ type txChecker struct {
 	streams   *streamChecker
 	consumers *consumerChecker
 	consumes  []ConsumeRecord
+	// schedules holds what the checks of the Schedules read
+	// (schedulecheck.go).
+	schedules *scheduleChecker
 	// boundSteps holds the statements, with the names before the renames
 	// after its start put in place, of each commit of a transaction that
 	// ran across RENAME TO or RENAME COLUMN, and nowOrigins the values of
@@ -527,6 +531,12 @@ func (c *txChecker) apply(cm Commit) error {
 	if err != nil {
 		return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
 	}
+	if e.CatalogVersion > 0 && c.shardOf[cm.LSN] != shardmap.MetaID {
+		// The entry that catches a Data Shard up with a version of the
+		// catalog of Meta, which the checks of the catalog check
+		// (CheckCatalogSync). Only the checks of the Schedules read it.
+		return c.applySchedules(cm.LSN, -1, ch)
+	}
 	if rows := genRows(c.model, ch); len(rows) > 0 {
 		c.genRows[cm.LSN] = rows
 	}
@@ -617,6 +627,9 @@ func (c *txChecker) apply(cm Commit) error {
 		return err
 	}
 	if err := c.applyConsumers(cm.LSN, batch, ch); err != nil {
+		return err
+	}
+	if err := c.applySchedules(cm.LSN, batch, ch); err != nil {
 		return err
 	}
 	if err := c.model.apply(cm.LSN, ch); err != nil {
@@ -1390,12 +1403,16 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 	}
 	c.checkConsumerDefs(b, ch, add)
+	createdSchedule, err := c.checkScheduleDefs(lsn, b, ch, stmts, add)
+	if err != nil {
+		return fmt.Errorf("operation %d: %w", op.ID, err)
+	}
 	for id, d := range ch.streams {
 		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) && !c.model.events.owns(id) {
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdQueues)+len(b.createdConsumers)+len(b.events.created) == 0 {
+	if ch.counter && !createdSchedule && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdQueues)+len(b.createdConsumers)+len(b.events.created) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, or a Stream")
 	}
 	if ch.system {
@@ -2198,6 +2215,9 @@ type txModel struct {
 	// streams holds the object ID of the Stream of each name of the
 	// namespace public.
 	streams map[string]catalog.ObjectID
+	// schedules holds the object ID of the Schedule of each name of the
+	// namespace public.
+	schedules map[string]catalog.ObjectID
 	// events holds the definitions of the Streams and the Queues of the
 	// changes (alterexec.go).
 	events *eventModel
@@ -2246,7 +2266,7 @@ func newTxModel() *txModel {
 		types: map[catalog.ObjectID]*catalog.NominalType{}, typeNames: map[string]catalog.ObjectID{},
 		rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
-		fwdChunks: map[string][]byte{}, streams: map[string]catalog.ObjectID{}, events: newEventModel(),
+		fwdChunks: map[string][]byte{}, streams: map[string]catalog.ObjectID{}, schedules: map[string]catalog.ObjectID{}, events: newEventModel(),
 		linkedTo: map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 	}
 }
@@ -2343,6 +2363,14 @@ type entryChanges struct {
 	consumers     map[catalog.ObjectID]*catalog.Consumer
 	consumerNames map[string]catalog.ObjectID
 	cstate        []logentry.Mutation
+	// schedules holds the definitions of the Schedules that the entry
+	// writes, scheduleNames the Schedule of each name of the namespace
+	// public that it writes, and schedState the writes and the deletes of
+	// the keys of the state of the firing of the Schedules, in the order of
+	// the entry (schedulecheck.go).
+	schedules     map[catalog.ObjectID]*catalog.Schedule
+	scheduleNames map[string]catalog.ObjectID
+	schedState    []logentry.Mutation
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -2355,6 +2383,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
 		streams: map[catalog.ObjectID]*catalog.Stream{}, streamNames: map[string]catalog.ObjectID{}, queues: map[catalog.ObjectID]*catalog.Queue{},
 		consumers: map[catalog.ObjectID]*catalog.Consumer{}, consumerNames: map[string]catalog.ObjectID{},
+		schedules: map[catalog.ObjectID]*catalog.Schedule{}, scheduleNames: map[string]catalog.ObjectID{},
 	}
 	var rowPuts []logentry.TablePut
 	for _, eff := range e.Mutations {
@@ -2381,6 +2410,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 					ch.queues[id] = d
 				case *catalog.Consumer:
 					ch.consumers[id] = d
+				case *catalog.Schedule:
+					ch.schedules[id] = d
 				default:
 					ch.system = true
 				}
@@ -2405,6 +2436,10 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 					ch.consumerNames[name] = target.ID
 					continue
 				}
+				if ns == catalog.PublicID && target.Kind == catalog.KindSchedule {
+					ch.scheduleNames[name] = target.ID
+					continue
+				}
 				if ns != catalog.PublicID || target.Kind != catalog.KindTable {
 					ch.system = true
 					continue
@@ -2427,6 +2462,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.events = append(ch.events, eff)
 			case isConsumerKey(eff.Key):
 				ch.cstate = append(ch.cstate, eff)
+			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
+				ch.schedState = append(ch.schedState, eff)
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -2437,6 +2474,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				continue
 			case isConsumerKey(eff.Key):
 				ch.cstate = append(ch.cstate, eff)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
+				ch.schedState = append(ch.schedState, eff)
 				continue
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
@@ -2646,6 +2686,7 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			if ns == catalog.PublicID {
 				delete(m.streams, name)
 				delete(m.typeNames, name)
+				delete(m.schedules, name)
 			}
 		case bytes.HasPrefix(key, keys.Descriptor.Tag()):
 			id, err := catalog.DecodeDescriptorKey(key)
@@ -2689,6 +2730,9 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 	}
 	for name, id := range ch.streamNames {
 		m.streams[name] = id
+	}
+	for name, id := range ch.scheduleNames {
+		m.schedules[name] = id
 	}
 	for key := range ch.puts {
 		t := ch.rowTables[key]

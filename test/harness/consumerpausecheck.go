@@ -95,7 +95,9 @@ type pauseStream struct{ life, worker, conn int }
 func (c *txChecker) checkPauses() {
 	controls := map[string][]ConsumeRecord{}
 	for _, rc := range c.consumes {
-		if rc.Kind == ConsumeControl && rc.Control != nil {
+		// PAUSE SCHEDULE stops the firing alone, and not the deliveries: the
+		// checks of the Schedules check it (schedulecheck.go).
+		if rc.Kind == ConsumeControl && rc.Control != nil && rc.Control.Kind != kindSchedule {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}

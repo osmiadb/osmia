@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -27,6 +28,10 @@ type schedHist struct {
 	def   catalog.Schedule
 	state keyspace.ScheduleState
 	ticks int
+	// events is the number of the events of the history, and commits the
+	// operation of each entry of an operation.
+	events  int
+	commits map[logentry.LSN]int
 }
 
 const cronSchedID catalog.ObjectID = 900
@@ -34,9 +39,10 @@ const cronSchedID catalog.ObjectID = 900
 func newSchedHist(t *testing.T) *schedHist {
 	c := &txChecker{
 		streams: newStreamChecker(), consumers: newConsumerChecker(), schedules: newScheduleChecker(),
-		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]string{},
+		leaderTime: map[logentry.LSN]time.Time{}, shardOf: map[logentry.LSN]string{}, scenes: Scenes{},
+		multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 	}
-	h := &schedHist{t: t, c: c, base: time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)}
+	h := &schedHist{t: t, c: c, base: time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC), commits: map[logentry.LSN]int{}}
 	h.def = *defaultSchedule(cronSchedID)
 	h.def.Cron = "* * * * *"
 	return h
@@ -52,6 +58,7 @@ func (h *schedHist) at(m, s int) time.Time {
 func (h *schedHist) entry(shard string, at time.Time, i int, ch *entryChanges, appended ...*committedEvent) {
 	h.t.Helper()
 	h.lsn++
+	h.c.lsns = append(h.c.lsns, h.lsn)
 	h.c.leaderTime[h.lsn], h.c.shardOf[h.lsn] = at, shard
 	h.c.streams.appended[h.lsn] = appended
 	for _, ce := range appended {
@@ -160,6 +167,65 @@ func (h *schedHist) pause(at time.Time, last int, missed uint64) {
 		st.LastSkipReason = keyspace.SkipMissed
 	}
 	h.commitDef(at, d, &st)
+}
+
+// pauseMeta pauses the Schedule at the time at on Meta, and the Global
+// Shard does not catch up with it.
+func (h *schedHist) pauseMeta(at time.Time) {
+	h.t.Helper()
+	h.def.Paused, h.def.PausedAtMicros = true, at.UnixMicro()
+	d := h.def
+	h.entry(shardmap.MetaID, at, -1, &entryChanges{schedules: map[catalog.ObjectID]*catalog.Schedule{cronSchedID: &d}})
+}
+
+// op adds an operation that sent req from the next event to the event
+// after it, and succeeded with res.
+func (h *schedHist) op(req *Request, res *Response) int {
+	i := len(h.c.ops)
+	h.c.ops = append(h.c.ops, Op{ID: i, Request: req, Outcome: OK, Response: res, Invoked: h.events + 1, Ended: h.events + 2})
+	h.events += 2
+	return i
+}
+
+// marker adds a batch that inserts a marker, whose entry the Global Shard
+// commits at the time at.
+func (h *schedHist) marker(at time.Time) {
+	h.t.Helper()
+	i := h.op(&Request{Method: MethodExecuteTx, Steps: []Step{markerStep(int64(1 + len(h.c.ops)))}}, &Response{Results: []StepResult{{}}})
+	h.entry(shardmap.GlobalID, at, -1, &entryChanges{})
+	h.commits[h.lsn] = i
+}
+
+// control records action of the Schedule, sent at the next event, which
+// ended with o, count, and changed at the event after it.
+func (h *schedHist) control(action string, o Outcome, count uint64, changed bool) {
+	h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: len(h.c.consumes), At: h.events + 2, Kind: ConsumeControl, Consumer: "s", Control: &ControlRecord{
+		Action: action, Kind: kindSchedule, Invoked: h.events + 1, Before: len(h.c.consumes), Outcome: o, Count: count, Changed: changed,
+	}})
+	h.events += 2
+}
+
+// statsRow returns a row of system.schedule_stats of the Schedule with
+// state, paused_at, next_at, and no counted time.
+func statsRow(state string, pausedAt, next Value) []Value {
+	var n uint64
+	return []Value{StringValue("s"), StringValue(state), pausedAt, next, NullValue(), NullValue(), {Uint64: &n}}
+}
+
+// read adds a read of system.schedule_stats that returned row.
+func (h *schedHist) read(row []Value) {
+	h.op(&Request{Method: MethodQuery, Steps: []Step{{SQL: scheduleStatsSQL}}}, &Response{Results: []StepResult{{Rows: [][]Value{row}}}})
+}
+
+// ends runs the checks of the Schedules that need the whole run.
+func (h *schedHist) ends() {
+	h.t.Helper()
+	h.c.byMarker, h.c.marker, h.c.groups = map[int64]int{}, make([]int64, len(h.c.ops)), nil
+	if err := h.c.readRequests(); err != nil {
+		h.t.Fatal(err)
+	}
+	maps.Copy(h.c.commitOp, h.commits)
+	h.c.checkScheduleEnds()
 }
 
 // resume resumes the Schedule at the time at, with the anchor anchor.
@@ -289,16 +355,183 @@ func TestScheduleCheckReportsAReadOfAStateThatNoEntryWrote(t *testing.T) {
 	h := newSchedHist(t)
 	h.clean()
 	row := func(last string, skipped uint64) []Value {
-		return []Value{StringValue("s"), StringValue(stateActive), NullValue(), NullValue(), {Timestamp: &last}, {Uint64: &skipped}}
+		next := h.at(12, 0).Format(time.RFC3339Nano)
+		return []Value{StringValue("s"), StringValue(stateActive), NullValue(), {Timestamp: &next}, NullValue(), {Timestamp: &last}, {Uint64: &skipped}}
 	}
 	op := Op{ID: 7}
-	h.c.checkStatsRow(op, row(h.at(6, 0).Format(time.RFC3339Nano), 3))
+	h.c.checkStatsRow(op, row(h.at(6, 0).Format(time.RFC3339Nano), 3), nil)
 	if vs := h.violations(""); len(vs) > 0 {
 		t.Fatalf("a read of a committed state got %v", vs)
 	}
-	h.c.checkStatsRow(op, row(h.at(6, 0).Format(time.RFC3339Nano), 4))
+	h.c.checkStatsRow(op, row(h.at(6, 0).Format(time.RFC3339Nano), 4), nil)
 	if vs := h.violations("CR-3"); len(vs) != 1 {
 		t.Fatalf("a read of a state that no entry wrote got %v, want one violation of CR-3", h.violations(""))
+	}
+}
+
+// pausedWithoutGlobal is a history in which a PAUSE answers OK, and the
+// Global Shard never catches up with it: its catalog holds the Schedule
+// active. A batch after the answer, a firing at minute 2 when fire, a batch
+// before the RESUME, and the RESUME follow.
+func (h *schedHist) pausedWithoutGlobal(fire bool) {
+	h.create(h.at(0, 10))
+	first := h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+	h.settle(first[0], false)
+	h.marker(h.at(1, 20))
+	h.pauseMeta(h.at(1, 30))
+	h.control(actionPause, OK, 0, true)
+	h.marker(h.at(1, 40))
+	if fire {
+		h.fire(h.at(2, 5), 2, 0, 0, h.at(2, 0))
+	}
+	h.marker(h.at(2, 10))
+	h.control(actionResume, OK, 0, true)
+}
+
+// A firing that the Global Shard commits after a PAUSE answered and before
+// the RESUME was sent breaks CR-4, also when the catalog of the Global
+// Shard holds the Schedule active.
+func TestScheduleCheckReportsAFiringAfterAPauseAnswered(t *testing.T) {
+	h := newSchedHist(t)
+	h.pausedWithoutGlobal(true)
+	if vs := h.violations(""); len(vs) > 0 {
+		t.Fatalf("the checks of the entries reported %v", vs)
+	}
+	h.ends()
+	vs := h.violations("CR-4")
+	if len(vs) != 1 || !strings.Contains(vs[0].Message, "after the PAUSE SCHEDULE of record 0 of the Consumers answered") {
+		t.Fatalf("the checks reported %v, want one violation of CR-4 of the firing after the PAUSE", h.violations(""))
+	}
+}
+
+// A firing that the Global Shard may have committed before the PAUSE
+// answered, or after the RESUME was sent, keeps CR-4.
+func TestScheduleCheckAcceptsAFiringOutsideAPausedWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(h *schedHist)
+	}{
+		{"before the answer", func(h *schedHist) {
+			h.create(h.at(0, 10))
+			h.marker(h.at(0, 20))
+			h.pauseMeta(h.at(1, 30))
+			h.fire(h.at(1, 35), 1, 0, 0, h.at(1, 0))
+			h.control(actionPause, OK, 0, true)
+			h.marker(h.at(1, 40))
+			h.control(actionResume, OK, 0, true)
+		}},
+		{"after the RESUME was sent", func(h *schedHist) {
+			h.create(h.at(0, 10))
+			h.pauseMeta(h.at(0, 30))
+			h.control(actionPause, OK, 0, true)
+			h.marker(h.at(0, 40))
+			h.control(actionResume, Unknown, 0, false)
+			h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+			h.marker(h.at(1, 10))
+		}},
+		{"with no answer of the PAUSE", func(h *schedHist) {
+			h.create(h.at(0, 10))
+			h.pauseMeta(h.at(0, 30))
+			h.control(actionPause, Unknown, 0, false)
+			h.marker(h.at(0, 40))
+			h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+			h.marker(h.at(1, 10))
+		}},
+		{"with no batch after the answer before it", func(h *schedHist) {
+			h.create(h.at(0, 10))
+			h.pauseMeta(h.at(0, 30))
+			h.control(actionPause, OK, 0, true)
+			h.fire(h.at(1, 5), 1, 0, 0, h.at(1, 0))
+			h.marker(h.at(1, 10))
+			h.control(actionResume, OK, 0, true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSchedHist(t)
+			tc.run(h)
+			h.ends()
+			if vs := h.violations(""); len(vs) > 0 {
+				t.Fatalf("the checks reported %v", vs)
+			}
+		})
+	}
+}
+
+// The answers of PAUSE and RESUME SCHEDULE and the reads of
+// system.schedule_stats between them keep CR-4.
+func TestScheduleCheckReportsEachPauseAnswerAndRead(t *testing.T) {
+	stamp := func(at time.Time) Value {
+		s := at.Format(time.RFC3339Nano)
+		return Value{Timestamp: &s}
+	}
+	for _, tc := range []struct {
+		name, says string
+		run        func(h *schedHist)
+	}{
+		{"a count that is not 0", "with the count 2", func(h *schedHist) {
+			h.control(actionPause, OK, 2, true)
+		}},
+		{"a PAUSE of a paused Schedule that changed it", "succeeded with changed true", func(h *schedHist) {
+			h.control(actionPause, OK, 0, true)
+			h.control(actionPause, OK, 0, true)
+		}},
+		{"a RESUME of an active Schedule that changed it", "succeeded with changed true", func(h *schedHist) {
+			h.control(actionResume, OK, 0, true)
+		}},
+		{"a PAUSE of an active Schedule that did not change it", "succeeded with changed false", func(h *schedHist) {
+			h.control(actionPause, OK, 0, false)
+		}},
+		{"a read of ACTIVE while paused", "which was PAUSED", func(h *schedHist) {
+			h.control(actionPause, OK, 0, true)
+			h.read(statsRow(stateActive, NullValue(), stamp(h.at(1, 0))))
+		}},
+		{"a read of PAUSED with no paused_at", "which was PAUSED", func(h *schedHist) {
+			h.control(actionPause, OK, 0, true)
+			h.read(statsRow(statePaused, NullValue(), NullValue()))
+		}},
+		{"a read of a next time while paused", "a paused Schedule has no next time", func(h *schedHist) {
+			h.control(actionPause, OK, 0, true)
+			h.read(statsRow(statePaused, stamp(h.at(0, 30)), stamp(h.at(1, 0))))
+		}},
+		{"a read of no next time while active", "read no next_at", func(h *schedHist) {
+			h.read(statsRow(stateActive, NullValue(), NullValue()))
+		}},
+		{"two paused times in one window", "in the same paused window", func(h *schedHist) {
+			h.control(actionPause, OK, 0, true)
+			h.read(statsRow(statePaused, stamp(h.at(0, 30)), NullValue()))
+			h.control(actionPause, OK, 0, false)
+			h.read(statsRow(statePaused, stamp(h.at(0, 40)), NullValue()))
+		}},
+		{"a read of PAUSED after the RESUME", "which was ACTIVE", func(h *schedHist) {
+			h.control(actionPause, OK, 0, true)
+			h.control(actionResume, OK, 0, true)
+			h.read(statsRow(statePaused, stamp(h.at(0, 30)), NullValue()))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSchedHist(t)
+			h.create(h.at(0, 10))
+			tc.run(h)
+			h.ends()
+			vs := h.violations("CR-4")
+			if !slices.ContainsFunc(vs, func(v Violation) bool { return strings.Contains(v.Message, tc.says) }) {
+				t.Fatalf("the checks reported %v, want a violation of CR-4 that says %q", h.violations(""), tc.says)
+			}
+		})
+	}
+	h := newSchedHist(t)
+	h.create(h.at(0, 10))
+	h.read(statsRow(stateActive, NullValue(), stamp(h.at(1, 0))))
+	h.control(actionPause, OK, 0, true)
+	h.read(statsRow(statePaused, stamp(h.at(0, 30)), NullValue()))
+	h.control(actionPause, OK, 0, false)
+	h.read(statsRow(statePaused, stamp(h.at(0, 30)), NullValue()))
+	h.control(actionResume, OK, 0, true)
+	h.read(statsRow(stateActive, NullValue(), stamp(h.at(1, 0))))
+	h.control(actionResume, OK, 0, false)
+	h.ends()
+	if vs := h.violations(""); len(vs) > 0 {
+		t.Fatalf("answers and reads by the rules got %v", vs)
 	}
 }
 

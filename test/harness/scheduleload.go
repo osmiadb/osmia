@@ -186,8 +186,12 @@ func scheduleReads() []txOp {
 	return []txOp{scheduleStatsOp(), scheduleDefsOp(), unsettledTicksOp(schedRun), deadTicksOp(schedRun)}
 }
 
-// scheduleStatsSQL reads the state of the firing of each Schedule.
-const scheduleStatsSQL = "SELECT schedule_name, state, next_at, blocked_reason, last_scheduled_at, skipped_count FROM system.schedule_stats ORDER BY schedule_name"
+// scheduleStatsSQL reads the state of the firing of each Schedule, in
+// scheduleStatsColumns columns.
+const (
+	scheduleStatsSQL     = "SELECT schedule_name, state, paused_at, next_at, blocked_reason, last_scheduled_at, skipped_count FROM system.schedule_stats ORDER BY schedule_name"
+	scheduleStatsColumns = 7
+)
 
 func scheduleStatsOp() txOp {
 	return txOp{method: MethodQuery, steps: []Step{{SQL: scheduleStatsSQL}}}
@@ -319,19 +323,19 @@ func (d *scheduleDrive) stats(ctx context.Context) (map[string]scheduleStat, err
 	}
 	out := map[string]scheduleStat{}
 	for _, row := range res.Results[0].Rows {
-		if len(row) != 6 || row[0].String == nil {
+		if len(row) != scheduleStatsColumns || row[0].String == nil {
 			continue
 		}
 		st := scheduleStat{
 			paused: row[1].String != nil && *row[1].String == statePaused,
-			waits:  row[3].String != nil && *row[3].String == "BUFFER_FULL",
+			waits:  row[4].String != nil && *row[4].String == "BUFFER_FULL",
 		}
-		if t, ok := valueTime(row[2]); ok {
+		if t, ok := valueTime(row[3]); ok {
 			st.hasNext, st.next = true, t
 		}
-		st.last, _ = valueTime(row[4])
-		if row[5].Uint64 != nil {
-			st.skipped = *row[5].Uint64
+		st.last, _ = valueTime(row[5])
+		if row[6].Uint64 != nil {
+			st.skipped = *row[6].Uint64
 		}
 		out[*row[0].String] = st
 	}
@@ -371,8 +375,18 @@ func (d *scheduleDrive) settle(ctx context.Context) (map[string]scheduleStat, er
 	return last, nil
 }
 
-// control sends PAUSE or RESUME SCHEDULE name with Control.
+// control sends PAUSE or RESUME SCHEDULE name with Control, with a batch
+// that writes a marker to the Global Shard after a PAUSE and before a
+// RESUME. The checks of the Schedules place the entries of the firing
+// between the PAUSE and the RESUME by these batches, which the Global Shard
+// commits in order with them. A PAUSE goes right after the move of the
+// clock before it, so that it counts the time that passed.
 func (d *scheduleDrive) control(ctx context.Context, action, name string) error {
+	if action == actionResume {
+		if err := d.sendAll(ctx, d.globalMarkerOp()); err != nil {
+			return err
+		}
+	}
 	r, err := sendControl(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, kindSchedule, name)
 	if err != nil {
 		return err
@@ -380,7 +394,16 @@ func (d *scheduleDrive) control(ctx context.Context, action, name string) error 
 	if r.Outcome == OK {
 		d.paused[name] = action == actionPause
 	}
+	if action == actionPause {
+		return d.sendAll(ctx, d.globalMarkerOp())
+	}
 	return nil
+}
+
+// globalMarkerOp returns a batch without a tenant that inserts its marker
+// into a global table.
+func (d *scheduleDrive) globalMarkerOp() txOp {
+	return txOp{method: MethodExecuteTx, steps: d.p.marked(nil)}
 }
 
 // triggerStep returns TRIGGER SCHEDULE name, with AT at when at is not
@@ -424,7 +447,12 @@ func (d *scheduleDrive) take(ctx context.Context, name string, n int, settle fun
 		if err := settle(cw, msg); err != nil {
 			return took, errors.Join(err, cw.closeConn())
 		}
-		cw.conn.credit(1)
+		if took < n {
+			// A credit after the last delivery would let the server deliver
+			// one more tick to the stream that ends, which then stays in
+			// process until its ack_wait passes.
+			cw.conn.credit(1)
+		}
 	}
 	return took, cw.closeConn()
 }
@@ -762,32 +790,54 @@ func (d *scheduleDrive) resumeAll(ctx context.Context) error {
 	return nil
 }
 
-// killDrains is the number of the moves of the clock by killDrainStep, past
-// the ack_wait of sc_run, after each of which killAfterTick takes the ticks
-// that came back.
+// killDrains is the most rounds of killAfterTick that take the ticks of
+// sc_run until it has none that is not settled. A round after the first
+// moves the clock by killDrainStep, past the ack_wait of sc_run, first.
 const (
-	killDrains    = 4
+	killDrains    = 16
 	killDrainStep = 35 * time.Second
 )
 
-// killAfterTick resumes sc_run, takes its ticks, moves the clock past its
-// next time, waits until the firing counted it, and ends the server with
-// SIGKILL. It counts SceneScheduleKillAfterTick when the firing added a
-// tick before the kill.
+// drainAll takes the ticks of name until a read of unsettled_events(name)
+// returns none, so that no tick holds the firing back. The deliveries that
+// the workers kept, deferred, or NAKed come back after their ack_wait or
+// their delay, so each round after the first moves the clock past them
+// before it takes the ticks. A drain can also end before a tick that waits
+// comes, on a busy machine.
+func (d *scheduleDrive) drainAll(ctx context.Context, name string) error {
+	left := -1
+	for round := range killDrains {
+		if round > 0 {
+			if err := d.advance(ctx, killDrainStep); err != nil {
+				return err
+			}
+		}
+		if err := d.drain(ctx, name); err != nil {
+			return err
+		}
+		o, _, res, err := d.send(ctx, unsettledTicksOp(name))
+		if err != nil {
+			return err
+		}
+		if o == OK && res != nil && len(res.Results) == 1 {
+			if left = len(res.Results[0].Rows); left == 0 {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s has %d ticks that are not settled after %d rounds of drains", name, left, killDrains)
+}
+
+// killAfterTick resumes sc_run, takes its ticks until it has none that is
+// not settled, moves the clock past its next time, waits until the firing
+// counted it, and ends the server with SIGKILL. It counts
+// SceneScheduleKillAfterTick when the firing added a tick before the kill.
 func (d *scheduleDrive) killAfterTick(ctx context.Context) error {
 	if err := d.resumeAll(ctx); err != nil {
 		return err
 	}
-	// The deliveries that the workers kept, deferred, or NAKed come back
-	// after their ack_wait or their delay, and the drain takes them, so that
-	// no tick holds the firing back.
-	for range killDrains {
-		if err := d.advance(ctx, killDrainStep); err != nil {
-			return err
-		}
-		if err := d.drain(ctx, schedRun); err != nil {
-			return err
-		}
+	if err := d.drainAll(ctx, schedRun); err != nil {
+		return err
 	}
 	before, err := d.settle(ctx)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,7 +63,10 @@ import (
 //     that passed uncounted, a firing that waits with 'BUFFER_FULL' while
 //     a tick has room, and a batch that counts times.
 //   - CR-4: a cron tick, or a count of times, of a Schedule that the
-//     catalog of the Global Shard holds paused.
+//     catalog of the Global Shard holds paused. Also an entry of the firing
+//     that adds a cron tick or counts times, and that the Global Shard
+//     committed in a paused window of its Schedule, whatever its catalog
+//     holds (checkSchedulePauses).
 //   - CR-5: a cron tick while the cron tick before it of its Schedule is
 //     not settled and was never in the DLQ, and a time counted as
 //     'STILL_RUNNING' while that tick is settled, is in the DLQ, or came
@@ -77,6 +81,28 @@ import (
 // system.schedule_stats that returns, for a Schedule of the checks, no
 // state of its firing that an entry committed: its last_scheduled_at, the
 // sum of its skipped times as skipped_count, and its blocked_reason.
+//
+// The PAUSEs and the RESUMEs of the Schedules go through Control, and the
+// checks place them in the history as the checks of the pauses of the
+// Consumers do (checkControls): a PAUSE that succeeded opens a paused
+// window of its Schedule at its answer, up to the next RESUME that was sent
+// and did not fail without running. The checks place an entry of the
+// firing in the history by the order of the Global Shard, which commits its
+// entries one after the other: the entry committed after each operation
+// whose entry is before it started, and before each operation that
+// succeeded and whose entry is after it ended. They report CR-4:
+//
+//   - for a PAUSE or a RESUME that succeeded with a count that is not 0, or
+//     with changed that does not say whether it changed the state that the
+//     Schedule had,
+//   - for an entry of the firing that adds a cron tick or counts times, and
+//     that committed after the answer of the PAUSE of a window and before
+//     its RESUME was sent,
+//   - for a read of system.schedule_stats that started after a PAUSE or a
+//     RESUME answered and ended before the next one was sent, while the
+//     Schedule has a known state, and that returns another state: PAUSED
+//     with paused_at, no next_at, and no blocked_reason, or ACTIVE with no
+//     paused_at and a next_at. The reads of one window return one paused_at.
 
 // The values of _trigger of the ticks of a Schedule.
 const (
@@ -366,8 +392,17 @@ type scheduleTrack struct {
 	// while the catalog of the Global Shard held the Schedule paused.
 	manualWhilePaused map[[16]byte]bool
 	// fires are the entries of the firing that counted scheduled times, in
-	// their order.
-	fires []scheduleFiring
+	// their order, and autoFires the entries of the firing that added cron
+	// ticks or counted times while the catalog of the Global Shard held the
+	// Schedule active.
+	fires     []scheduleFiring
+	autoFires []autoFire
+}
+
+// autoFire is an entry of the firing at lsn that added cron cron ticks.
+type autoFire struct {
+	lsn  logentry.LSN
+	cron int
 }
 
 // scheduleFiring is an entry of the firing at the leader time at that
@@ -607,6 +642,9 @@ func (c *txChecker) checkFiring(lsn logentry.LSN, i int, at int64, t *scheduleTr
 	case view == nil:
 		add("CR-3", "counts scheduled times or adds cron ticks, and the catalog of the Global Shard has no Schedule")
 	default:
+		if !view.def.Paused {
+			t.autoFires = append(t.autoFires, autoFire{lsn: lsn, cron: len(cron)})
+		}
 		c.checkFire(add, at, t, view, old, st, cron)
 	}
 	if st.BlockedReason == keyspace.BlockedBufferFull && old.BlockedReason != keyspace.BlockedBufferFull && view != nil {
@@ -947,23 +985,97 @@ func (c *txChecker) checkScheduleEnds() {
 		}
 	}
 	c.checkTickReads()
+	spans := c.checkSchedulePauses()
 	for _, op := range c.ops {
 		if op.Request == nil || op.Outcome != OK || len(op.Request.Steps) != 1 || op.Request.Steps[0].SQL != scheduleStatsSQL || op.Response == nil || len(op.Response.Results) != 1 {
 			continue
 		}
 		for _, row := range op.Response.Results[0].Rows {
-			c.checkStatsRow(op, row)
+			if len(row) == scheduleStatsColumns && row[0].String != nil {
+				c.checkStatsRow(op, row, spans[*row[0].String])
+			}
 		}
 	}
 	c.scenes.Add(sc.scenes)
 }
 
-// checkStatsRow checks CR-3 on the row row of system.schedule_stats that
-// the operation op read: its last_scheduled_at, skipped_count, and
+// checkSchedulePauses checks CR-4 on the PAUSEs and the RESUMEs of the
+// Schedules and on the entries of the firing in their paused windows, as
+// the comment of the checks of the Schedules says. It returns the spans in
+// which each Schedule has a known state, by its name.
+func (c *txChecker) checkSchedulePauses() map[string][]settledSpan {
+	controls := map[string][]ConsumeRecord{}
+	for _, rc := range c.consumes {
+		if rc.Kind == ConsumeControl && rc.Control != nil && rc.Control.Kind == kindSchedule {
+			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
+		}
+	}
+	spans := map[string][]settledSpan{}
+	var after, before map[logentry.LSN]int
+	for _, name := range slices.Sorted(maps.Keys(controls)) {
+		windows, ss, _ := c.checkControls("CR-4", name, controls[name])
+		spans[name] = ss
+		tracks := c.schedules.byName[name]
+		if len(tracks) != 1 || len(windows) == 0 {
+			// A DROP and a CREATE of one name can give the windows to
+			// another Schedule.
+			continue
+		}
+		if after == nil {
+			after, before = c.globalBounds()
+		}
+		for _, f := range tracks[0].autoFires {
+			from, okFrom := after[f.lsn]
+			to, okTo := before[f.lsn]
+			for _, w := range windows {
+				if okFrom && okTo && from >= w.fromAt && to < w.toAt {
+					c.add("CR-4", "the committed entry at LSN %d of the Global Shard adds %d cron ticks or counts scheduled times of the Schedule %s, and an operation that started at event %d of the history, after the PAUSE SCHEDULE of record %d of the Consumers answered, committed before it, and an operation that ended at event %d, before the RESUME SCHEDULE after it was sent, committed after it", f.lsn, f.cron, name, from, w.from, to)
+				}
+			}
+		}
+	}
+	return spans
+}
+
+// globalBounds returns, for each entry of the Global Shard, the latest
+// start of an operation whose entry is at it or before it in the order of
+// the Global Shard, or -1, and the earliest end of an operation that
+// succeeded and whose entry is at it or after it, or math.MaxInt: the entry
+// committed after the first, and before the second.
+func (c *txChecker) globalBounds() (after, before map[logentry.LSN]int) {
+	var global []logentry.LSN
+	for _, lsn := range c.lsns {
+		if c.shardOf[lsn] == shardmap.GlobalID {
+			global = append(global, lsn)
+		}
+	}
+	after, before = map[logentry.LSN]int{}, map[logentry.LSN]int{}
+	last := -1
+	for _, lsn := range global {
+		if start, ok := c.commitStart(lsn); ok {
+			last = max(last, start)
+		}
+		after[lsn] = last
+	}
+	first := math.MaxInt
+	for k := len(global) - 1; k >= 0; k-- {
+		if j, ok := c.commitOp[global[k]]; ok && c.ops[j].Outcome == OK && c.ops[j].Ended >= 0 {
+			first = min(first, c.ops[j].Ended)
+		}
+		before[global[k]] = first
+	}
+	return after, before
+}
+
+// checkStatsRow checks the row row of system.schedule_stats that the
+// operation op read, of the Schedule whose known states are in the spans
+// spans. It checks CR-3: its last_scheduled_at, skipped_count, and
 // blocked_reason are those of a state of the firing that an entry wrote,
-// or of no state when no entry wrote one.
-func (c *txChecker) checkStatsRow(op Op, row []Value) {
-	if len(row) != 6 || row[0].String == nil {
+// or of no state when no entry wrote one. And it checks CR-4 on its state,
+// paused_at, next_at, and blocked_reason, as the comment of the checks of
+// the Schedules says.
+func (c *txChecker) checkStatsRow(op Op, row []Value, spans []settledSpan) {
+	if len(row) != scheduleStatsColumns || row[0].String == nil {
 		return
 	}
 	tracks := c.schedules.byName[*row[0].String]
@@ -973,11 +1085,13 @@ func (c *txChecker) checkStatsRow(op Op, row []Value) {
 		return
 	}
 	t := tracks[0]
-	last, hasLast := valueTime(row[4])
-	blocked := row[3].String != nil && *row[3].String == "BUFFER_FULL"
+	state, pausedAt, next, blockedReason, lastAt, count := row[1], row[2], row[3], row[4], row[5], row[6]
+	c.checkStatsPause(op, t.name, state, pausedAt, next, blockedReason, spans)
+	last, hasLast := valueTime(lastAt)
+	blocked := blockedReason.String != nil && *blockedReason.String == "BUFFER_FULL"
 	var n uint64
-	if row[5].Uint64 != nil {
-		n = *row[5].Uint64
+	if count.Uint64 != nil {
+		n = *count.Uint64
 	}
 	matches := func(st keyspace.ScheduleState) bool {
 		return st.HasLastScheduled == hasLast && (!hasLast || st.LastScheduledMicros == last.UnixMicro()) && skipped(st) == n && (st.BlockedReason == keyspace.BlockedBufferFull) == blocked
@@ -985,7 +1099,34 @@ func (c *txChecker) checkStatsRow(op Op, row []Value) {
 	if slices.ContainsFunc(append([]keyspace.ScheduleState{{}}, t.states...), matches) {
 		return
 	}
-	c.add("CR-3", "operation %d read last_scheduled_at %s, skipped_count %d, and blocked_reason %s of the Schedule %s, which no state of its firing that an entry committed has", op.ID, describeValue(row[4]), n, describeValue(row[3]), t.name)
+	c.add("CR-3", "operation %d read last_scheduled_at %s, skipped_count %d, and blocked_reason %s of the Schedule %s, which no state of its firing that an entry committed has", op.ID, describeValue(lastAt), n, describeValue(blockedReason), t.name)
+}
+
+// checkStatsPause checks CR-4 on the state, paused_at, next_at, and
+// blocked_reason of the Schedule name that the operation op read, against
+// the spans spans in which the Schedule has a known state: ACTIVE before
+// its first PAUSE when spans is nil.
+func (c *txChecker) checkStatsPause(op Op, name string, state, pausedAt, next, blockedReason Value, spans []settledSpan) {
+	if spans == nil {
+		spans = []settledSpan{{from: 0, to: math.MaxInt}}
+	}
+	k := slices.IndexFunc(spans, func(s settledSpan) bool { return op.Invoked >= s.from && op.Ended >= 0 && op.Ended < s.to })
+	if k < 0 {
+		return
+	}
+	s := spans[k]
+	switch {
+	case state.String == nil || *state.String != describePause(s.paused) || s.paused == pausedAt.Null:
+		c.add("CR-4", "operation %d read the state %s with paused_at %s of the Schedule %s, which was %s from event %d of the history up to the next PAUSE or RESUME", op.ID, describeValue(state), describeValue(pausedAt), name, describePause(s.paused), s.from)
+	case s.paused && (!next.Null || !blockedReason.Null):
+		c.add("CR-4", "operation %d read next_at %s and blocked_reason %s of the Schedule %s, which was PAUSED from event %d of the history up to the next PAUSE or RESUME: a paused Schedule has no next time and does not wait", op.ID, describeValue(next), describeValue(blockedReason), name, s.from)
+	case !s.paused && next.Null:
+		c.add("CR-4", "operation %d read no next_at of the Schedule %s, which was ACTIVE from event %d of the history up to the next PAUSE or RESUME", op.ID, name, s.from)
+	case s.window != nil && s.window.pausedAt == nil:
+		s.window.pausedAt, s.window.pausedAtReadFrom = &pausedAt, op.ID
+	case s.window != nil && !sameTimestamp(*s.window.pausedAt, pausedAt):
+		c.add("CR-4", "operation %d read paused_at %s of the Schedule %s, and operation %d read %s in the same paused window, which a PAUSE of a paused Schedule keeps", op.ID, describeValue(pausedAt), name, s.window.pausedAtReadFrom, describeValue(*s.window.pausedAt))
+	}
 }
 
 // countLifeScheduleScenes counts SceneScheduleMissedWhileStopped: the first

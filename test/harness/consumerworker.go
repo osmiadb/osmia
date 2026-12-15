@@ -154,8 +154,12 @@ type ConsumeRecord struct {
 	Unsettled int `json:"unsettled,omitempty"`
 	// Probe is the step of the probes of the limits of its record.
 	Probe *ProbeRecord `json:"probe,omitempty"`
+	// Control is the PAUSE or the RESUME of the controller of its record
+	// (consumercontrol.go), whose target Consumer names.
+	Control *ControlRecord `json:"control,omitempty"`
 	// OneTenant is the tenant ref of the tenant of SubscribeInit.tenant of
-	// the stream of a delivery, or "" for a stream of every tenant.
+	// the stream of a delivery or of an end of a stream, or "" for a stream
+	// of every tenant.
 	OneTenant string `json:"one_tenant,omitempty"`
 	// Walk is the read of the unsettled events of its record, and
 	// Reconcile the read of their counts after the load.
@@ -207,6 +211,13 @@ func (r *recorder) position() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.events)
+}
+
+// consumeCount returns the number of the records of the Consumers so far.
+func (r *recorder) consumeCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.consumes)
 }
 
 // consumeHistory returns the records of the Consumers so far.
@@ -359,33 +370,37 @@ type consumerWorker struct {
 	settled bool
 }
 
-// runLoadWorkers runs the workers of the load and the workers of the
-// Consumers against the server at addr, in the life life, and waits for
-// them, and then reads the counts of the unsettled events
-// (reconcileUnsettled). A worker of the Consumers ends after the workers of
-// the load end.
-// The workers of the load are workers 0 to len(workers)-1 of the history,
-// and the workers of the Consumers come after the driver.
+// runLoadWorkers runs the workers of the load, the workers of the
+// Consumers, and the controller of the pauses (consumercontrol.go) against
+// the server at addr, in the life life, and waits for them, and then reads
+// the counts of the unsettled events (reconcileUnsettled). A worker of the
+// Consumers ends after the controller, which ends after the workers of the
+// load, resumed what it paused. The workers of the load are workers 0 to
+// len(workers)-1 of the history, and the workers of the Consumers and then
+// the controller come after the driver.
 //
 // forward, when it is not nil, moves the clock of the server forward by
 // consumerJump, once whatever the number of its calls.
 func runLoadWorkers(ctx context.Context, addr string, life int, workers []txWorker, seed Seed, rec *recorder, forward func()) error {
-	errs := make([]error, len(workers)+len(consumerWorkerOf))
+	errs := make([]error, len(workers)+len(consumerWorkerOf)+1)
 	begin := make(chan struct{})
 	var left atomic.Int64
 	left.Store(int64(len(workers)))
-	var stop atomic.Bool
+	var loadDone, stop atomic.Bool
 	calls := testworkers.Start(len(errs), func(i int) error {
 		<-begin
-		if i < len(workers) {
+		switch k := i - len(workers); {
+		case k < 0:
 			errs[i] = sendAll(ctx, addr, workers[i].entry, life, i, workers[i].ops, rec)
 			if left.Add(-1) == 0 {
-				stop.Store(true)
+				loadDone.Store(true)
 			}
-			return nil
+		case k == len(consumerWorkerOf):
+			errs[i] = runPauseController(ctx, addr, life, len(workers)+1+k, seed, rec, &loadDone)
+			stop.Store(true)
+		default:
+			errs[i] = runConsumerWorker(ctx, addr, life, len(workers)+1+k, k, seed, rec, &stop, forward)
 		}
-		k := i - len(workers)
-		errs[i] = runConsumerWorker(ctx, addr, life, len(workers)+1+k, k, seed, rec, &stop, forward)
 		return nil
 	})
 	close(begin)
@@ -533,7 +548,7 @@ func (cw *consumerWorker) closeConn() error {
 			unsettled++
 		}
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDisconnect, Consumer: cw.consumer, Conn: cw.conn.n, Unsettled: unsettled})
+	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDisconnect, Consumer: cw.consumer, Conn: cw.conn.n, Unsettled: unsettled, OneTenant: cw.oneTenant})
 	cw.conn = nil
 	return err
 }

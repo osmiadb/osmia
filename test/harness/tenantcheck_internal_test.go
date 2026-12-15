@@ -802,6 +802,21 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 		edited, cs := conflicted()
 		checkReports(t, edited, cs, "TX-3", fmt.Sprintf("operation %d, a Transaction with the tenant %s whose client sent a batch without a tenant that wrote only a GLOBAL table", opTTForced, ktForcedTenant))
 	})
+	t.Run("with a PAUSE in its time", func(t *testing.T) {
+		edited, cs := conflicted()
+		tx := edited[opTTForced]
+		for _, o := range []Outcome{Fail, OK} {
+			pause := ConsumeRecord{Kind: ConsumeControl, Consumer: queueName, At: tx.Invoked + 1, Control: &ControlRecord{Action: actionPause, Kind: kindQueue, Invoked: tx.Invoked, Outcome: o}}
+			c, err := checkRunTransactions(edited, cs, nil, []ConsumeRecord{pause})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reported := slices.ContainsFunc(c.violations, func(v Violation) bool { return strings.Contains(v.Message, "wrote only a GLOBAL table") })
+			if reported != (o == Fail) {
+				t.Errorf("with a PAUSE of the outcome %s in the time of the Transaction, CheckTransactions reported the conflict %t, want %t", o, reported, o == Fail)
+			}
+		}
+	})
 	t.Run("with a write of kt_shx in its time", func(t *testing.T) {
 		edited, cs := conflicted()
 		// The batch that wrote kt_shx runs on another worker while the

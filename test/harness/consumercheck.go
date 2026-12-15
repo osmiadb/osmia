@@ -118,6 +118,7 @@ import (
 //     before the PURGE TENANT to a Consumer again, and the entry deletes that
 //     state with at most purgeConsumerWrites writes for each Consumer,
 //     whatever the number of the events.
+//   - EV-10: the checks of the pauses (consumerpausecheck.go).
 //   - TX-3: a REDRIVE or a delete from a DLQ takes as many events as its
 //     result counts, and, for the conditions on the type or the reason of
 //     the events that the load sends, takes the events that it selects: none
@@ -2411,6 +2412,7 @@ func (c *txChecker) checkConsumerEnds() {
 	c.checkUnsettled()
 	c.checkExtends()
 	c.checkSeeksGave()
+	c.checkPauses()
 	effects := map[[2]string]int{}
 	for _, name := range []string{cwTable, cwTenantTable} {
 		id, ok := c.model.names[name]

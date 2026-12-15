@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"testing"
@@ -37,9 +38,17 @@ type consumerDrive struct {
 // consumerRun returns the run on a server that runs drive after the setup
 // of the load, as the comment of the defects of the Consumers says.
 func consumerRun(drive func(ctx context.Context, d *consumerDrive) error) defectRun {
+	return consumerRunIn(serverLife{}, drive)
+}
+
+// consumerRunIn returns the run of consumerRun whose life with the load
+// has the faults of faults.
+func consumerRunIn(faults serverLife, drive func(ctx context.Context, d *consumerDrive) error) defectRun {
 	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
 		d := &consumerDrive{}
-		lives := []serverLife{{load: true, small: true, clockAt: clock.Real{}.Now()}, {small: true}}
+		first := faults
+		first.load, first.small, first.clockAt = true, true, clock.Real{}.Now()
+		lives := []serverLife{first, {small: true}}
 		return runServerFault(ctx, root, serverRun{seed: s, lives: lives, defects: defects,
 			script: func(l txLoad, p *planner) []txOp {
 				d.l, d.p = l, p
@@ -492,4 +501,215 @@ func TestRunFaultsReportsConsumerColdStartIgnoresInflight(t *testing.T) {
 // shard_0, and the harness reports SH-3.
 func TestRunFaultsReportsSyncFromDiffSkipsDroppedSpans(t *testing.T) {
 	checkDefect(t, "sync_from_diff_skips_dropped_spans", ofInvariant("SH-3"), crashPointsOnAServer)
+}
+
+// control sends action of c_fan with Control, as the controller of the
+// pauses does, and records it.
+func (d *consumerDrive) control(ctx context.Context, action string) error {
+	_, err := sendControl(ctx, d.cw.client.db, d.s.rec, d.s.worker, 0, action, kindConsumer, cwFanName)
+	return err
+}
+
+// pollWait is the time for which poll waits for deliveries.
+const pollWait = 300 * time.Millisecond
+
+// poll takes the deliveries of the stream of Consume for pollWait, or until
+// it took n, records them, and gives a credit for each.
+func (d *consumerDrive) poll(n int) []*osmiav1.DeliveredMessage {
+	var got []*osmiav1.DeliveredMessage
+	wall := clock.Real{}
+	for deadline := wall.Now().Add(pollWait); len(got) < n && wall.Now().Before(deadline); {
+		msg, ok, ended := d.cw.conn.take()
+		switch {
+		case ok:
+			d.cw.record(msg)
+			d.cw.conn.credit(1)
+			got = append(got, msg)
+			continue
+		case ended:
+			return got
+		}
+		<-clock.NewTimer(wall, consumerPoll).C()
+	}
+	return got
+}
+
+// TestRunFaultsReportsADeliveryWhilePaused runs a pause of c_fan with a
+// defect of the Adjudicator: a paused Consumer delivers as an active one
+// does. The worker of c_fan attaches, the PAUSE of c_fan answers, and a
+// batch emits events to c_fan after it. The server delivers them before the
+// RESUME, and the check of the pauses reports EV-10 for a delivery of an
+// event that came after the PAUSE. Without the defect, the events wait for
+// the RESUME.
+func TestRunFaultsReportsADeliveryWhilePaused(t *testing.T) {
+	checkDefect(t, "consumer_delivers_while_paused", ofInvariant("EV-10"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
+		const n = 3
+		if err := d.open(ctx); err != nil {
+			return err
+		}
+		if err := d.control(ctx, actionPause); err != nil {
+			return err
+		}
+		if err := d.send(ctx, d.events(d.l.tenants[0], cwJobType, n, 8, "")); err != nil {
+			return err
+		}
+		got := d.poll(n)
+		if err := d.control(ctx, actionResume); err != nil {
+			return err
+		}
+		rest, err := d.take(n - len(got))
+		if err != nil {
+			return err
+		}
+		return d.settle(ctx, SettleAck, append(got, rest...)...)
+	}))
+}
+
+// TestRunFaultsReportsADeliveryWhilePausedPastTheCredits runs a pause of
+// c_fan with the defect of TestRunFaultsReportsADeliveryWhilePaused. Events
+// wait for the worker of c_fan before it attaches, and it takes some of
+// them before the PAUSE answers. After the PAUSE, it ACKs each delivery
+// that it gets, and gives a credit for it. The server delivers more events
+// before the RESUME than the credits that the worker gave before the PAUSE,
+// and the check of the pauses reports EV-10. Without the defect, the worker
+// gets at most the deliveries of those credits.
+func TestRunFaultsReportsADeliveryWhilePausedPastTheCredits(t *testing.T) {
+	checkDefect(t, "consumer_delivers_while_paused", ofInvariant("EV-10"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
+		const n = 4 * consumerWindow
+		if err := d.send(ctx, d.events(d.l.tenants[0], cwJobType, n, 8, "")); err != nil {
+			return err
+		}
+		if err := d.open(ctx); err != nil {
+			return err
+		}
+		got, err := d.take(consumerWindow)
+		if err != nil {
+			return err
+		}
+		if err := d.settle(ctx, SettleAck, got...); err != nil {
+			return err
+		}
+		if err := d.control(ctx, actionPause); err != nil {
+			return err
+		}
+		taken := len(got)
+		for taken < n {
+			got := d.poll(1)
+			if len(got) == 0 {
+				break
+			}
+			if err := d.settle(ctx, SettleAck, got...); err != nil {
+				return err
+			}
+			taken++
+		}
+		if err := d.control(ctx, actionResume); err != nil {
+			return err
+		}
+		// c_fan has at most max_inflight_per_tenant events of the tenant in
+		// process, so the worker ACKs each delivery before the next.
+		for ; taken < n; taken++ {
+			got, err := d.take(1)
+			if err != nil {
+				return err
+			}
+			if err := d.settle(ctx, SettleAck, got...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+// TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill pauses
+// c_fan while its worker holds two deliveries, and checks that the run
+// keeps EV-10 and the other rules of the Consumers, and that it has the
+// scenes of the pauses. While c_fan is paused, the worker extends and ACKs
+// one delivery, the clock passes the ack_wait of the other, a batch emits
+// an event, and another puts an event in the DLQ of c_fan and REDRIVEs it.
+// The RESUME delivers the three events. Then a second PAUSE answers, and a
+// kill ends the server: the next life reads c_fan paused.
+func TestConsumerPauseHoldsTheDeliveriesThroughExpiryRedriveAndKill(t *testing.T) {
+	NeedProcesses(t)
+	seed, err := ResolveDefectSeed(*SeedFlag, NewSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^%s$' -processes -seed=%s", seed, t.Name(), seed)
+	run := consumerRunIn(serverLife{kill: &serverKill{Events: math.MaxInt32}}, func(ctx context.Context, d *consumerDrive) error {
+		tn := d.l.tenants[0]
+		if err := d.send(ctx, d.events(tn, cwJobType, 2, 8, "")); err != nil {
+			return err
+		}
+		if err := d.open(ctx); err != nil {
+			return err
+		}
+		held, err := d.take(2)
+		if err != nil {
+			return err
+		}
+		if err := d.control(ctx, actionPause); err != nil {
+			return err
+		}
+		for _, action := range []string{SettleExtend, SettleAck} {
+			if err := d.settle(ctx, action, held[0]); err != nil {
+				return err
+			}
+			if !d.cw.settled {
+				return fmt.Errorf("%s of a delivery of the paused %s did not take effect", action, cwFanName)
+			}
+		}
+		if err := d.advance(consumerJump); err != nil {
+			return err
+		}
+		if err := d.expired(ctx); err != nil {
+			return err
+		}
+		rng := rand.New(rand.NewPCG(1, 2))
+		insert := txOp{method: MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []Step{d.p.dlqInsertStep(rng, cwFanName, 1)})}
+		redrive := txOp{method: MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + cwFanName + ")"}})}
+		if err := d.send(ctx, d.events(tn, cwJobType, 1, 8, ""), insert, redrive, pauseStatsOp(kindConsumer, cwFanName)); err != nil {
+			return err
+		}
+		if got := d.poll(1); len(got) > 0 {
+			return fmt.Errorf("the paused %s delivered the event %s", cwFanName, payloadTag(deliveredPayload(got[0])))
+		}
+		if err := d.control(ctx, actionPause); err != nil {
+			return err
+		}
+		if err := d.control(ctx, actionResume); err != nil {
+			return err
+		}
+		// The redelivery waits for retry_delay_min after the end of the
+		// delivery, on the clock that stands still.
+		if err := d.advance(time.Second); err != nil {
+			return err
+		}
+		got, err := d.take(3)
+		if err != nil {
+			return err
+		}
+		if err := d.settle(ctx, SettleAck, got...); err != nil {
+			return err
+		}
+		if err := d.control(ctx, actionPause); err != nil {
+			return err
+		}
+		d.s.rec.mu.Lock()
+		d.s.rec.killAt = len(d.s.rec.events) + 1
+		d.s.rec.mu.Unlock()
+		return d.send(ctx, pauseStatsOp(kindConsumer, cwFanName))
+	})
+	res, _, err := run(Context(t), t.TempDir(), seed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range res.Violations {
+		t.Errorf("violation %d: %s", i, v)
+	}
+	for _, name := range []string{ScenePauseHeld, ScenePauseUnchanged, SceneSettleWhilePaused, SceneRedriveWhilePaused, SceneRedeliveredAfterPause, ScenePausedAcrossRestart} {
+		if res.Scenes[name] == 0 {
+			t.Errorf("the run has no scene of %s", name)
+		}
+	}
 }

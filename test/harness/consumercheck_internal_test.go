@@ -2,6 +2,7 @@ package harness
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -2125,5 +2126,262 @@ func TestTheChecksOfTheConsumersFollowTheRedriveCountOfAnInsertIntoTheDLQ(t *tes
 	h.entry(1, h.delDLQ("a", 1, dead), h.redriven("a", 1, h.now, 1, 3))
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks report %v for a REDRIVE of an event that an INSERT INTO dead_letters() put in the DLQ with a redrive_count", vs)
+	}
+}
+
+// pauseHistory is a history of the pauses of c_test that a test writes: the
+// records of the Consumers, each one event of the history after the record
+// before it, and the operations between them.
+type pauseHistory struct {
+	*consumerHistory
+	events int
+	// commits are the commits of the batches that emitted, which the checks
+	// get after the operations, as reading the operations again resets
+	// them.
+	commits map[logentry.LSN]int
+}
+
+func newPauseHistory(t *testing.T) *pauseHistory {
+	return &pauseHistory{consumerHistory: newConsumerHistory(t), events: 100, commits: map[logentry.LSN]int{}}
+}
+
+// record adds rc to the record of the Consumers after the next event.
+func (h *pauseHistory) record(rc ConsumeRecord) {
+	h.events++
+	rc.Index, rc.At = len(h.c.consumes), h.events
+	h.c.consumes = append(h.c.consumes, rc)
+}
+
+// control records action of c_test, which the controller sent at the next
+// event, and which ended with o and changed.
+func (h *pauseHistory) control(action string, o Outcome, changed bool) {
+	h.events++
+	h.record(ConsumeRecord{Kind: ConsumeControl, Consumer: "c_test", Control: &ControlRecord{
+		Action: action, Kind: kindConsumer, Invoked: h.events, Before: len(h.c.consumes), Outcome: o, Changed: changed,
+	}})
+}
+
+// delivered records the delivery count of the event n of the tenant a with
+// the token token, which the stream conn of the worker worker of the
+// tenant oneTenant, or of every tenant for "", got.
+func (h *pauseHistory) delivered(worker, conn int, oneTenant string, n byte, token, count uint64) {
+	h.record(ConsumeRecord{Worker: worker, Kind: ConsumeDelivery, Consumer: "c_test", Conn: conn, OneTenant: oneTenant, Delivery: &DeliveryRecord{
+		Receipt: h.receiptOf("a", n, token), EventID: fmt.Sprint(n), Tenant: "a", Tag: fmt.Sprintf("e%d.0;", n), DeliverCount: count,
+	}})
+}
+
+// ended records the end of the stream conn of the worker worker.
+func (h *pauseHistory) ended(worker, conn int, oneTenant string) {
+	h.record(ConsumeRecord{Worker: worker, Kind: ConsumeDisconnect, Consumer: "c_test", Conn: conn, OneTenant: oneTenant})
+}
+
+// op adds an operation that sent steps from the next event to the event
+// after it, and answered results, in the life life.
+func (h *pauseHistory) op(life int, steps []Step, results ...StepResult) int {
+	h.t.Helper()
+	i := len(h.c.ops)
+	h.addOp(Op{ID: i, Request: &Request{Method: MethodExecuteTx, Life: life, Tenant: "a", Steps: steps}, Outcome: OK, Response: &Response{Results: results}, Invoked: h.events + 1, Ended: h.events + 2})
+	h.events += 2
+	return i
+}
+
+// emitted adds a batch that appended the event n of the tenant a, as op
+// adds it.
+func (h *pauseHistory) emitted(n byte) {
+	h.t.Helper()
+	i := h.op(0, []Step{{SQL: "SELECT 1"}}, StepResult{})
+	h.streamEvent("a", n, "")
+	lsn := logentry.LSN(1000 + i)
+	h.c.streams.byID[consumerEventID(n)].lsn, h.commits[lsn] = lsn, i
+}
+
+// read adds a read of the state of c_test in the life life, which
+// returned state and pausedAt.
+func (h *pauseHistory) read(life int, state string, pausedAt Value) {
+	h.t.Helper()
+	h.op(life, pauseStatsOp(kindConsumer, "c_test").steps, StepResult{Rows: [][]Value{{StringValue(state), pausedAt}}})
+}
+
+// pauseViolations returns the violations of the checks of the pauses.
+func (h *pauseHistory) pauseViolations() []Violation {
+	maps.Copy(h.c.commitOp, h.commits)
+	h.c.checkPauses()
+	return h.c.violations
+}
+
+// keepPauseRules writes a history that keeps the rules of the pauses: two
+// workers share c_test and get deliveries, a PAUSE answers, the workers
+// get the deliveries of their credits from before it, a second PAUSE finds
+// c_test paused, the reads of its state return PAUSED, an event emitted in
+// the window waits, and the RESUME delivers it.
+func keepPauseRules(t *testing.T) *pauseHistory {
+	h := newPauseHistory(t)
+	paused := TimestampValue(1_800_000_000, 0)
+	h.read(0, stateActive, NullValue())
+	h.delivered(1, 0, "", 1, 11, 1)
+	h.control(actionPause, OK, true)
+	h.read(0, statePaused, paused)
+	h.emitted(20)
+	for n := range byte(consumerWindow + 1) {
+		h.delivered(1, 0, "", 2+n, 12, 1)
+	}
+	for n := range byte(consumerWindow - 1) {
+		h.delivered(2, 0, "", 7+n, 13, 1)
+	}
+	h.control(actionPause, OK, false)
+	h.read(0, statePaused, paused)
+	h.control(actionResume, OK, true)
+	h.read(0, stateActive, NullValue())
+	h.delivered(2, 0, "", 20, 14, 1)
+	h.delivered(1, 0, "", 1, 15, 2)
+	return h
+}
+
+func TestTheChecksOfTheConsumersFindNoViolationInPausesThatKeepTheirRules(t *testing.T) {
+	h := keepPauseRules(t)
+	if vs := h.pauseViolations(); len(vs) > 0 {
+		t.Fatalf("the checks of the pauses found violations in a history that keeps their rules: %v", vs)
+	}
+	for _, name := range []string{ScenePauseUnchanged, ScenePauseHeld, SceneRedeliveredAfterPause} {
+		if h.c.consumers.scenes[name] == 0 {
+			t.Errorf("the history has no scene of %s", name)
+		}
+	}
+}
+
+func TestTheChecksOfTheConsumersReportMoreDeliveriesInAPauseThanTheCredits(t *testing.T) {
+	h := newPauseHistory(t)
+	h.delivered(1, 0, "", 1, 11, 1)
+	h.control(actionPause, OK, true)
+	for n := range byte(consumerWindow + 2) {
+		h.delivered(1, 0, "", 2+n, 12, 1)
+	}
+	expectOnly(t, h.pauseViolations(), "EV-10", "sent at most 5 credits before the PAUSE answered")
+}
+
+// A stream that a worker opened after the PAUSE answered sent no credit
+// before it, while one that it opened before sent consumerWindow.
+func TestTheChecksOfTheConsumersReportADeliveryInAPauseOnAStreamOpenedAfterIt(t *testing.T) {
+	for _, endFirst := range []bool{true, false} {
+		h := newPauseHistory(t)
+		if endFirst {
+			h.ended(1, 0, "")
+		}
+		h.control(actionPause, OK, true)
+		if !endFirst {
+			h.ended(1, 0, "")
+		}
+		for n := range byte(consumerWindow + 1) {
+			h.delivered(1, 1, "", 1+n, 11, 1)
+		}
+		vs := h.pauseViolations()
+		if endFirst {
+			if len(vs) > 0 {
+				t.Errorf("the checks of the pauses found %v for a stream that the worker opened before the PAUSE", vs)
+			}
+			continue
+		}
+		expectOnly(t, vs, "EV-10", "sent at most 4 credits")
+	}
+}
+
+// A stream of one tenant shares no decision with the streams of every
+// tenant, so the credits of these streams do not count for it.
+func TestTheChecksOfTheConsumersReportADeliveryInAPauseOfAStreamOfOneTenant(t *testing.T) {
+	h := newPauseHistory(t)
+	h.ended(1, 0, "")
+	h.control(actionPause, OK, true)
+	for n := range byte(consumerWindow + 1) {
+		h.delivered(2, 0, "a", 1+n, 11, 1)
+	}
+	expectOnly(t, h.pauseViolations(), "EV-10", "of the tenant a")
+}
+
+func TestTheChecksOfTheConsumersReportADeliveryInAPauseOfAnEventEmittedAfterIt(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, true)
+	h.emitted(1)
+	h.delivered(1, 0, "", 1, 11, 1)
+	expectOnly(t, h.pauseViolations(), "EV-10", "every send of the batch of the event started after the PAUSE answered")
+}
+
+func TestTheChecksOfTheConsumersReportAPauseWithTheWrongChanged(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, false)
+	expectOnly(t, h.pauseViolations(), "EV-10", "succeeded with changed false, and the target was ACTIVE before it")
+}
+
+func TestTheChecksOfTheConsumersReportAPauseWithACount(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, true)
+	h.c.consumes[0].Control.Count = 1
+	expectOnly(t, h.pauseViolations(), "EV-10", "with the count 1")
+}
+
+// After a RESUME whose outcome is unknown, the state of the target is not
+// known, and the next PAUSE can answer either changed.
+func TestTheChecksOfTheConsumersTakeNoStateAfterAnUnknownResume(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		h := newPauseHistory(t)
+		h.control(actionPause, OK, true)
+		h.control(actionResume, Unknown, false)
+		h.read(0, statePaused, TimestampValue(1, 0))
+		h.control(actionPause, OK, changed)
+		if vs := h.pauseViolations(); len(vs) > 0 {
+			t.Errorf("with changed %t, the checks of the pauses found %v", changed, vs)
+		}
+	}
+}
+
+// A RESUME that did not run keeps the window of the PAUSE before it, and
+// a read in a later life of the server finds the target paused.
+func TestTheChecksOfTheConsumersKeepAPauseThroughAResumeThatDidNotRun(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, true)
+	h.read(0, statePaused, TimestampValue(1, 0))
+	h.control(actionResume, Fail, false)
+	h.emitted(1)
+	h.delivered(1, 0, "", 1, 11, 1)
+	h.read(1, statePaused, TimestampValue(2, 0))
+	vs := h.pauseViolations()
+	expectOnly(t, vs, "EV-10", "every send of the batch of the event started after the PAUSE answered")
+	expectOnly(t, vs, "EV-10", "in the same paused window")
+	if n := h.c.consumers.scenes[ScenePausedAcrossRestart]; n != 1 {
+		t.Errorf("the history has %d scenes of %s, want 1", n, ScenePausedAcrossRestart)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportAReadOfAPausedTargetAsActive(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, true)
+	h.read(0, stateActive, NullValue())
+	expectOnly(t, h.pauseViolations(), "EV-10", "which was PAUSED")
+}
+
+func TestTheChecksOfTheConsumersReportAPauseThatMovesPausedAt(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, true)
+	h.read(0, statePaused, TimestampValue(1, 0))
+	h.control(actionPause, OK, false)
+	h.read(0, statePaused, TimestampValue(2, 0))
+	expectOnly(t, h.pauseViolations(), "EV-10", "in the same paused window")
+}
+
+func TestTheScenesOfTheConsumersCountTheRequestsOfAPausedTarget(t *testing.T) {
+	h := newPauseHistory(t)
+	h.delivered(1, 0, "", 1, 11, 1)
+	h.control(actionPause, OK, true)
+	h.record(ConsumeRecord{Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
+		Invoked: h.events + 1, Actions: []Settlement{{Receipt: h.receiptOf("a", 1, 11), Action: SettleExtend}}, Outcome: OK, Reasons: []string{""},
+	}})
+	h.op(0, []Step{{SQL: "REDRIVE FROM dead_letters(c_test) WHERE type = 'cw.job'"}}, StepResult{Count: 1})
+	h.read(1, statePaused, TimestampValue(1, 0))
+	if vs := h.pauseViolations(); len(vs) > 0 {
+		t.Fatalf("the checks of the pauses found %v", vs)
+	}
+	for _, name := range []string{SceneSettleWhilePaused, SceneRedriveWhilePaused, ScenePausedAcrossRestart} {
+		if n := h.c.consumers.scenes[name]; n != 1 {
+			t.Errorf("the history has %d scenes of %s, want 1", n, name)
+		}
 	}
 }

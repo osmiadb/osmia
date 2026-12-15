@@ -62,8 +62,8 @@ func (kindBinders) TriggerSchedule(statements.Kind) bindFunc {
 	return typed((*binder).bindTriggerSchedule)
 }
 func (kindBinders) PurgeTenant(statements.Kind) bindFunc   { return typed((*binder).bindPurgeTenant) }
-func (kindBinders) FenceTenant(statements.Kind) bindFunc   { return unbuilt }
-func (kindBinders) UnfenceTenant(statements.Kind) bindFunc { return unbuilt }
+func (kindBinders) FenceTenant(statements.Kind) bindFunc   { return typed((*binder).bindFenceTenant) }
+func (kindBinders) UnfenceTenant(statements.Kind) bindFunc { return typed((*binder).bindUnfenceTenant) }
 func (kindBinders) CreateSchema(statements.Kind) bindFunc  { return typed((*binder).bindCreateSchema) }
 func (kindBinders) DropSchema(statements.Kind) bindFunc    { return typed((*binder).bindDropSchema) }
 func (kindBinders) CreateType(statements.Kind) bindFunc    { return typed((*binder).bindCreateType) }

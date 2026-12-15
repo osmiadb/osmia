@@ -244,6 +244,11 @@ type Tx struct {
 	// the last request of tx, which its Finalize fills.
 	putsOnCommit bool
 	stamps       []stamp
+	// fence is what the commit of t needs of the fence of its tenant, or
+	// nil for a transaction that checks no fence, and fenceTr is what the
+	// statements of t did to the fence (fence.go).
+	fence   *commitrequest.FencePrecondition
+	fenceTr commitrequest.FenceTransition
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
@@ -401,9 +406,10 @@ func (t *Tx) Writes() []logentry.Mutation {
 }
 
 // WroteNothing reports whether t wrote nothing, writes no record of an
-// idempotency key, writes no counter, and has no operation on a Stream.
+// idempotency key, writes no counter, has no operation on a Stream, and ran
+// no FENCE TENANT and no UNFENCE TENANT.
 func (t *Tx) WroteNothing() bool {
-	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0 && len(t.streamOps) == 0
+	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.fenceTr == (commitrequest.FenceTransition{})
 }
 
 // Record makes the commit of t write the record of an idempotency key: the

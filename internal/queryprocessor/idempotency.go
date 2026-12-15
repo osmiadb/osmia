@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -48,7 +49,10 @@ type Idempotency struct {
 // client sent. Its bytes are, in order:
 //
 //   - 1 byte, the kind of the RPC whose request wrote it:
-//     recordOfExecuteTx, recordOfTransaction, or recordOfExecuteCatalogTx.
+//     recordOfExecuteTx, recordOfTransaction, or recordOfExecuteCatalogTx,
+//     with recordFencedBit when the request had a fence_token.
+//   - 32 bytes, only with recordFencedBit: the SHA-256 digest of the
+//     fence_token of the request.
 //   - 32 bytes, the SHA-256 hash of the request without its tag. For an
 //     interactive transaction, it is the hash of its BeginTx without its
 //     tag, because its statements are not compared.
@@ -66,10 +70,16 @@ type Idempotency struct {
 // A request with a key whose valid record another kind of RPC wrote fails
 // with IDEMPOTENCY_KEY_REUSED: a record replays only to the kind of RPC
 // that wrote it.
+//
+// The digest of the fence_token lets a request with the token replay its
+// record after the tenant was unfenced, when the fence would refuse it
+// otherwise (fences.go).
 const (
 	recordOfExecuteTx        byte = 1
 	recordOfTransaction      byte = 2
 	recordOfExecuteCatalogTx byte = 3
+
+	recordFencedBit byte = 0x80
 )
 
 // recordRPC returns the name of the RPC of the record kind kind.
@@ -83,12 +93,21 @@ func recordRPC(kind byte) string {
 	return "ExecuteTx"
 }
 
-// recordHeader is the size of a record before its response.
-const recordHeader = 1 + sha256.Size + 2*commitrequest.LeaderTimeBytes
+// recordHeader is the size of a record without recordFencedBit before its
+// response, and recordFenceBytes the size of the digest of the fence_token
+// of a record with it.
+const (
+	recordHeader     = 1 + sha256.Size + 2*commitrequest.LeaderTimeBytes
+	recordFenceBytes = sha256.Size
+)
 
 // record is a decoded record of an idempotency key.
 type record struct {
-	kind      byte
+	kind byte
+	// fenced is true when the request had a fence_token, and fence is then
+	// the digest of the token.
+	fenced    bool
+	fence     [sha256.Size]byte
 	hash      [sha256.Size]byte
 	committed time.Time
 	expires   time.Time
@@ -98,18 +117,37 @@ type record struct {
 // decodeRecord returns the record that value encodes. The record keeps a
 // part of value.
 func decodeRecord(value []byte) (record, error) {
-	if len(value) < recordHeader {
-		return record{}, fmt.Errorf("decode the record of an idempotency key: the value has %d bytes, fewer than the %d bytes before the response", len(value), recordHeader)
+	if len(value) == 0 {
+		return record{}, errors.New("decode the record of an idempotency key: the value is empty")
 	}
-	r := record{kind: value[0], response: value[recordHeader:]}
+	r := record{kind: value[0] &^ recordFencedBit, fenced: value[0]&recordFencedBit != 0}
+	header := recordHeader
+	if r.fenced {
+		header += recordFenceBytes
+	}
+	if len(value) < header {
+		return record{}, fmt.Errorf("decode the record of an idempotency key: the value has %d bytes, fewer than the %d bytes before the response", len(value), header)
+	}
 	if r.kind != recordOfExecuteTx && r.kind != recordOfTransaction && r.kind != recordOfExecuteCatalogTx {
 		return record{}, fmt.Errorf("decode the record of an idempotency key: the record has the kind %d, which no transaction writes", r.kind)
 	}
-	copy(r.hash[:], value[1:])
-	at := 1 + sha256.Size
+	at := 1
+	if r.fenced {
+		copy(r.fence[:], value[at:])
+		at += recordFenceBytes
+	}
+	copy(r.hash[:], value[at:])
+	at += sha256.Size
 	r.committed = time.Unix(0, int64(binary.BigEndian.Uint64(value[at:])))
 	r.expires = time.Unix(0, int64(binary.BigEndian.Uint64(value[at+commitrequest.LeaderTimeBytes:])))
+	r.response = value[header:]
 	return r, nil
+}
+
+// fencedBy reports whether a request with the fence_token whose digest is
+// token wrote r.
+func (r record) fencedBy(token fencetoken.Digest) bool {
+	return r.fenced && token.Has() && r.fence == token.Sum()
 }
 
 // valid reports whether r is valid at the leader time now. With the defect
@@ -136,18 +174,29 @@ func recordKey(tn tenant.Key, name string) ([]byte, error) {
 }
 
 // recordMark returns the mark that writes at key the record of a transaction
-// of the kind kind, whose request has the hash hash, with the TTL ttl and the
-// first response response.
-func recordMark(key []byte, kind byte, hash [sha256.Size]byte, ttl time.Duration, response []byte) commitrequest.Mark {
-	prefix := make([]byte, 0, 1+sha256.Size)
-	prefix = append(append(prefix, kind), hash[:]...)
+// of the kind kind, whose request has the hash hash and the fence_token
+// whose digest is fence, with the TTL ttl and the first response response.
+func recordMark(key []byte, kind byte, fence fencetoken.Digest, hash [sha256.Size]byte, ttl time.Duration, response []byte) commitrequest.Mark {
+	prefix := make([]byte, 0, 1+recordFenceBytes+sha256.Size)
+	if fence.Has() {
+		sum := fence.Sum()
+		prefix = append(append(prefix, kind|recordFencedBit), sum[:]...)
+	} else {
+		prefix = append(prefix, kind)
+	}
+	prefix = append(prefix, hash[:]...)
 	return commitrequest.Mark{Key: key, Prefix: prefix, Value: commitrequest.LeaderTime, Plus: []uint64{uint64(ttl)}, Suffix: response}
 }
 
 // recordSize returns the size of the record of a key key with the response
-// response: the bytes of its key and of its value.
-func recordSize(key, response []byte) int64 {
-	return int64(len(key) + recordHeader + len(response))
+// response, of a request with the fence_token whose digest is fence: the
+// bytes of its key and of its value.
+func recordSize(key, response []byte, fence fencetoken.Digest) int64 {
+	n := len(key) + recordHeader + len(response)
+	if fence.Has() {
+		n += recordFenceBytes
+	}
+	return int64(n)
 }
 
 // keyOfBatch is the idempotency key of a batch that ExecuteTx runs.
@@ -157,6 +206,8 @@ type keyOfBatch struct {
 	record []byte
 	// kind is the record kind of the RPC of the batch.
 	kind byte
+	// fence is the digest of the fence_token of the batch.
+	fence fencetoken.Digest
 	// replaced is the size of the expired record that the last run read at
 	// the key, or 0 when it read none.
 	replaced int64
@@ -647,6 +698,8 @@ type keyOfInteractive struct {
 	record []byte
 	// release releases the key.
 	release func()
+	// fence is the digest of the fence_token of the transaction.
+	fence fencetoken.Digest
 	// replaced is the size of the expired record that the transaction read
 	// at the key, or 0 when it read none.
 	replaced int64
@@ -719,7 +772,7 @@ func (it *Interactive) recorded() (bool, error) {
 // finalizeRecordResponse computes the final response bytes of an idempotency
 // record after stream emits receive their commit-assigned fields, charges any
 // byte delta against txAcct, and records the exact KV byte length in size.
-func finalizeRecordResponse(txAcct *account.Transaction, key []byte, accounted *int, size *int64, next func() ([]byte, error)) ([]byte, error) {
+func finalizeRecordResponse(txAcct *account.Transaction, key []byte, fence fencetoken.Digest, accounted *int, size *int64, next func() ([]byte, error)) ([]byte, error) {
 	final, err := next()
 	if err != nil {
 		return nil, err
@@ -732,7 +785,7 @@ func finalizeRecordResponse(txAcct *account.Transaction, key []byte, accounted *
 		txAcct.UnwriteOfSize(nil, -delta)
 	}
 	*accounted = len(final)
-	*size = recordSize(key, final)
+	*size = recordSize(key, final, fence)
 	return final, nil
 }
 
@@ -750,12 +803,12 @@ func (it *Interactive) writeRecord() error {
 	txAcct := it.tx.Statement(-1).Transaction()
 	accounted := len(response)
 	completed := func() ([]byte, error) {
-		return finalizeRecordResponse(txAcct, k.record, &accounted, &k.size, k.Response)
+		return finalizeRecordResponse(txAcct, k.record, k.fence, &accounted, &k.size, k.Response)
 	}
-	if err := it.tx.Record(recordMark(k.record, recordOfTransaction, k.Hash, k.TTL, response), completed); err != nil {
+	if err := it.tx.Record(recordMark(k.record, recordOfTransaction, k.fence, k.Hash, k.TTL, response), completed); err != nil {
 		return err
 	}
-	k.size = recordSize(k.record, response)
+	k.size = recordSize(k.record, response, k.fence)
 	return nil
 }
 

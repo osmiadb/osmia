@@ -80,6 +80,9 @@ var (
 	totals         = SystemViewSpec{Built: true, Source: SourceAllShards, AllowMode2: true}
 	tenantRows     = SystemViewSpec{Built: true, Source: SourceTenantShards, AllowMode1: true, AllowMode3: true}
 	dualPartitions = SystemViewSpec{Built: true, Source: SourceDualPartition, AllowMode1: true, AllowMode2: true, AllowMode3: true}
+	// crossTenantOnly are the views of the operation of every tenant, which
+	// only a CROSS TENANT query reads.
+	crossTenantOnly = SystemViewSpec{Built: true, Source: SourceTenantShards, AllowMode3: true}
 )
 
 // notBuilt returns s for a view that this server does not read.
@@ -111,7 +114,7 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 	case systemviews.Jobs, systemviews.AutoIncrements:
 		return notBuilt(dualPartitions)
 	case systemviews.TenantFences:
-		return notBuilt(SystemViewSpec{Source: SourceTenantShards, AllowMode3: true})
+		return crossTenantOnly
 	}
 	return SystemViewSpec{}
 }

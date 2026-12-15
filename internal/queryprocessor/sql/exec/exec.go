@@ -177,6 +177,12 @@ type Txn interface {
 	// PurgeStreams deletes the events of the tenant tn in each Stream of the
 	// catalog of the commit.
 	PurgeStreams(tn tenant.Key)
+	// FenceTenant records that the statement is FENCE TENANT in the form
+	// step, with the fence ID replace of REPLACE, and UnfenceTenant that
+	// it is UNFENCE TENANT in the form step. The commit decides the fence
+	// of the tenant of the transaction with them.
+	FenceTenant(step commitrequest.FenceStep, replace [16]byte) error
+	UnfenceTenant(step commitrequest.UnfenceStep) error
 	// Tenant returns the tenant of the transaction, or the zero Key when it
 	// has none.
 	Tenant() tenant.Key
@@ -690,6 +696,10 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.truncateTable(p)
 	case *plan.PurgeTenant:
 		return r.purgeTenant()
+	case *plan.FenceTenant:
+		return r.fenceTenant(p, env)
+	case *plan.UnfenceTenant:
+		return r.unfenceTenant(p)
 	case *plan.CreateSchema:
 		return r.createSchema(p)
 	case *plan.DropSchema:

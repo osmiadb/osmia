@@ -27,11 +27,12 @@ const queryPartBytes = 1 << 20
 // The response has the catalog version of the snapshot of the query in its
 // header.
 func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
-	switch {
-	case req.GetTag() != "":
+	if req.GetTag() != "" {
 		return unbuilt("tag", "QueryRequest")
-	case req.GetFenceToken() != "":
-		return unbuilt("fence_token", "QueryRequest")
+	}
+	fence, err := fenceDigest(req.GetFenceToken(), req.GetTenant(), "QueryRequest")
+	if err != nil {
+		return err
 	}
 	ps, err := params(req.GetParams(), "the query")
 	if err != nil {
@@ -51,7 +52,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	}
 	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver logentry.LSN) { setCatalogVersionHeader(ctx, uint64(ver)) })
 	out := &queryParts{stream: stream}
-	tokens, err := l.QueryPage(ctx, tn, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out)
+	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out)
 	if err != nil {
 		return err
 	}

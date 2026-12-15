@@ -1237,3 +1237,13 @@ func (r *streamRun) detach(id uint64) (done bool) {
 		pos = next
 	}
 }
+
+// onTenantFenced is called in the decision of an entry that sets a new
+// fence of the tenant t, with the run of the entry, before the run gives its
+// mutations. The deliveries of the Consumers of the shard do not depend on
+// the fences of the tenants, so the fence changes no state of them.
+func (cs *consumers) onTenantFenced(_ *streamRun, _ keyspace.Tenant) {}
+
+// onTenantUnfenced is called in the decision of an entry that removes the
+// fence of the tenant t, as onTenantFenced is.
+func (cs *consumers) onTenantUnfenced(_ *streamRun, _ keyspace.Tenant) {}

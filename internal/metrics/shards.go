@@ -32,6 +32,18 @@ type ShardCatalogLag struct {
 // osmia_catalog_sync_lag_versions read from read on each scrape.
 func (r *Registry) ObserveShards(read func() Shards) { r.shards.Store(&read) }
 
+// FencedTenants is the number of the fenced tenants of one Tenant Shard.
+type FencedTenants struct {
+	ShardID string
+	Count   int
+}
+
+// ObserveFencedTenants makes osmia_fenced_tenants read from read on each
+// scrape: one series for each shard that read returns.
+func (r *Registry) ObserveFencedTenants(read func() []FencedTenants) {
+	r.fencedTenants.Store(&read)
+}
+
 func (r *Registry) readShards() (Shards, bool) {
 	read := r.shards.Load()
 	if read == nil {
@@ -84,6 +96,18 @@ func (r *Registry) registerShards() error {
 		return nil
 	}); err != nil {
 		return fmt.Errorf("register osmia_catalog_version: %w", err)
+	}
+	if err := r.reg.RegisterOsmiaFencedTenantsFunc(func(add func(shardID string, n float64)) error {
+		read := r.fencedTenants.Load()
+		if read == nil {
+			return nil
+		}
+		for _, f := range (*read)() {
+			add(f.ShardID, float64(f.Count))
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("register osmia_fenced_tenants: %w", err)
 	}
 	if err := r.reg.RegisterOsmiaCatalogSyncLagVersionsFunc(func(add func(shardID string, n float64)) error {
 		s, ok := r.readShards()

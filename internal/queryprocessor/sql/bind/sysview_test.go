@@ -51,6 +51,7 @@ func TestAQueryReadsASystemViewInItsModes(t *testing.T) {
 		"stream_tenants":   {tenant: true, cross: true},
 		"queue_tenants":    {tenant: true, cross: true},
 		"consumer_tenants": {tenant: true, cross: true},
+		"tenant_fences":    {cross: true},
 	} {
 		sql := "SELECT * FROM system." + view
 		for _, c := range []struct {
@@ -88,7 +89,7 @@ func TestATransactionReadsNoSystemView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, view := range []string{"schemas", "tables", "table_stats", "table_tenants", "consumer_tenants", "queue_tenants", "schedules", "server"} {
+	for _, view := range []string{"schemas", "tables", "table_stats", "table_tenants", "consumer_tenants", "queue_tenants", "schedules", "server", "tenant_fences"} {
 		for _, sql := range []string{
 			"SELECT * FROM system." + view,
 			"SELECT 1 WHERE 1 IN (SELECT 1 FROM system." + view + ")",
@@ -100,7 +101,7 @@ func TestATransactionReadsNoSystemView(t *testing.T) {
 			if perr != nil {
 				t.Fatalf("parse %q: %v", sql, perr)
 			}
-			for _, req := range []Request{{}, {Tenant: tn}} {
+			for _, req := range []Request{{}, {Tenant: tn}, {ReadOnly: true}, {Tenant: tn, ReadOnly: true}} {
 				_, err := Bind(p, Catalog{Uses: cat, Reads: cat}, req)
 				if got := reasonOf(err); got != reasons.InvalidRequest {
 					t.Errorf("bind %q in a transaction with %+v: reason %v, want INVALID_REQUEST", sql, req, got)

@@ -50,9 +50,14 @@ import (
 // Each put of PutOnCommit is a put of the request whose value the Finalize
 // of the request fills with the value of the commit time, as stampOnCommit
 // says.
+//
+// The request has the fence precondition of t and the fence transition of
+// its statements, which the Adjudicator decides on the fence of the last
+// entry (fence.go).
 func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
-	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.record != nil {
+	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.fenceTr == (commitrequest.FenceTransition{}) && t.record != nil {
 		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, Catalog: t.snapshot.Catalog().Version()}
+		req.FencePrecondition, req.FenceTransition = t.fence, t.fenceTr
 		t.addRecord(&req)
 		t.checked, t.onlyRecord = nil, true
 		return req, nil, nil
@@ -64,10 +69,12 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	t.checked, t.onlyRecord = checks, false
 	reads, sharedReads := t.conflictReads()
 	req = commitrequest.Request{
-		Snapshot:    t.snapshot.LSN(),
-		Reads:       reads,
-		SharedReads: sharedReads,
-		Catalog:     t.snapshot.Catalog().Version(),
+		Snapshot:          t.snapshot.LSN(),
+		Reads:             reads,
+		SharedReads:       sharedReads,
+		Catalog:           t.snapshot.Catalog().Version(),
+		FencePrecondition: t.fence,
+		FenceTransition:   t.fenceTr,
 	}
 	if len(sharedReads) > 0 && t.sharedSnapshot != nil {
 		req.SharedSnapshot = t.sharedSnapshot.LSN()

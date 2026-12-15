@@ -171,6 +171,10 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if err != nil {
 		return err
 	}
+	fences, err := n.loadFences(sh)
+	if err != nil {
+		return err
+	}
 	var adjM adjudicator.Metrics
 	if sm := n.metricsAgg.forShard(sh.id); sm != nil {
 		adjM = sm
@@ -186,6 +190,8 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		Floor:          st.ReadyLSN,
 		CatalogVersion: sh.catalogVersion(),
 		ObjectIDs:      highest,
+		Fences:         fences,
+		FenceChanged:   n.fenceChanged(sh),
 		Metrics:        adjM,
 		ReadChunk:      queryprocessor.ReadChunk(state),
 		ReadRange:      readRange(views),
@@ -399,4 +405,16 @@ func (a termAdjudicator) WaitAllRefTickets(ctx context.Context) error {
 		return nil
 	}
 	return adj.WaitAllRefTickets(ctx)
+}
+
+// TenantFence returns the fence of the tenant t in the Adjudicator of the
+// term. It fails with LEADER_UNAVAILABLE while the node does not lead the
+// shard: the node then does not know the fence of the last entry.
+func (a termAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return keyspace.TenantFence{}, false, err
+	}
+	f, ok := adj.TenantFence(t)
+	return f, ok, nil
 }

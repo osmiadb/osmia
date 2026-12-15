@@ -176,6 +176,11 @@ type send func(context.Context, commitrequest.Request) (commitrequest.Answer, er
 // cannot follow without reads, such as the drop of a column that tx read,
 // makes the commit fail with conflictError, as a drop of the table does.
 //
+// When the fence of the tenant of tx moved after the checks of the fence of
+// tx, the Adjudicator refuses the request, and commit fails with
+// TENANT_FENCED, or INVALID_STATE for an UNFENCE TENANT of a tenant that is
+// no longer fenced.
+//
 // The entry joins the group of the entries that the Journal makes durable
 // together, so the commits that arrive together share one sync.
 func (p *Processor) commit(ctx context.Context, tx *txn.Tx, send send) error {
@@ -207,7 +212,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 	for {
 		ans, err := send(ctx, req)
 		if err != nil {
-			return 0, false, err
+			return 0, false, p.fenceError(tx.Tenant(), err)
 		}
 		switch ans.Kind {
 		case commitrequest.Aborted:

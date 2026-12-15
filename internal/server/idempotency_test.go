@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -84,7 +85,7 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 // as its canonical bytes, and the entries of the map in the order a, b, c.
 func TestTheHashOfARequestIsStable(t *testing.T) {
 	const want = "77adea2dfe72c6dd88eb73d5257e271367bfe673467dc489016b797b136476f2"
-	got := requestHash(hashedRequest().ProtoReflect(), "tag")
+	got := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("the hash of the request is %x, want %s", got, want)
 	}
@@ -94,7 +95,7 @@ func TestTheHashOfARequestIsStable(t *testing.T) {
 // of a map, have the same hash. Requests that differ in another field have
 // different hashes.
 func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
-	base := requestHash(hashedRequest().ProtoReflect(), "tag")
+	base := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
 	for _, tc := range []struct {
 		name   string
 		change func(*osmiav1.ExecuteTxRequest)
@@ -131,9 +132,41 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 	} {
 		r := proto.CloneOf(hashedRequest())
 		tc.change(r)
-		if same := requestHash(r.ProtoReflect(), "tag") == base; same != tc.same {
+		if same := requestHash(r.ProtoReflect(), fencetoken.Digest{}) == base; same != tc.same {
 			t.Errorf("%s: the hash is the same: %v, want %v", tc.name, same, tc.same)
 		}
+	}
+}
+
+// The hash of a request with a fence_token has the digest of the token in
+// place of the token: two requests with the same token have the same hash,
+// the hash of another token differs, and so does the hash of a request
+// without a token.
+func TestTheHashHasTheDigestOfTheFenceToken(t *testing.T) {
+	token := func(b byte) (string, fencetoken.Digest) {
+		raw, err := fencetoken.GenerateFenceToken(bytes.NewReader(bytes.Repeat([]byte{b}, 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := fencetoken.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, d
+	}
+	rawA, a := token(1)
+	_, b := token(2)
+	with := func(raw string, d fencetoken.Digest) [32]byte {
+		r := proto.CloneOf(hashedRequest())
+		r.FenceToken = raw
+		return requestHash(r.ProtoReflect(), d)
+	}
+	none := requestHash(hashedRequest().ProtoReflect(), fencetoken.Digest{})
+	if with(rawA, a) != with("", a) {
+		t.Error("the hash reads the text of the fence_token")
+	}
+	if with(rawA, a) == none || with(rawA, a) == with(rawA, b) {
+		t.Error("the hash of a request with a fence_token is the hash of another token, or of no token")
 	}
 }
 
@@ -141,7 +174,7 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 // that does not decode fails the request.
 func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	var res *osmiav1.ExecuteTxResponse
-	key, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, &res)
+	key, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, fencetoken.Digest{}, &res)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +201,7 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
 	committed := &osmiav1.CommitTxResult{}
-	key, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed, &committed)
+	key, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +226,7 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	hash := func(b *osmiav1.BeginTx) [32]byte {
 		t.Helper()
 		var replayed, committed *osmiav1.CommitTxResult
-		key, err := interactiveIdempotency(t.Context(), b, &replayed, &committed)
+		key, err := interactiveIdempotency(t.Context(), b, fencetoken.Digest{}, &replayed, &committed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -217,11 +250,11 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 		t.Error("a fingerprint of 64 bytes has the hash of another begin")
 	}
 	var replayed, committed *osmiav1.CommitTxResult
-	_, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, &replayed, &committed)
+	_, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, fencetoken.Digest{}, &replayed, &committed)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
 		t.Errorf("a fingerprint of 65 bytes = %v, want INVALID_VALUE", err)
 	}
-	_, err = interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, &replayed, &committed)
+	_, err = interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, fencetoken.Digest{}, &replayed, &committed)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("a fingerprint with no key = %v, want INVALID_REQUEST", err)
 	}
@@ -246,7 +279,7 @@ func rowErrorResults() []*osmiav1.StepResult {
 // rows of the first response.
 func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 	var batch *osmiav1.ExecuteTxResponse
-	batchKey, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, &batch)
+	batchKey, err := batchIdempotency(&osmiav1.ExecuteTxRequest{IdempotencyKey: "k"}, fencetoken.Digest{}, &batch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +289,7 @@ func TestTheRecordOfAResponseIsTheSameBytesEachTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	var replayed, committed *osmiav1.CommitTxResult
-	commitKey, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed, &committed)
+	commitKey, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, fencetoken.Digest{}, &replayed, &committed)
 	if err != nil {
 		t.Fatal(err)
 	}

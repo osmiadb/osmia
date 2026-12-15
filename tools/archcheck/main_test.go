@@ -186,6 +186,11 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "node", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "server", Imports: []string{prefix + "commitrequest"}},
+		// The Adjudicator uses its leaf components, and they use neither the
+		// Adjudicator nor each other.
+		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache"}},
+		{ImportPath: prefix + "adjudicator/internal/ring", Imports: []string{prefix + "adjudicator", prefix + "format/keyspace"}},
+		{ImportPath: prefix + "adjudicator/internal/kvcache", Imports: []string{prefix + "commitrequest", prefix + "format/keyspace", prefix + "adjudicator/internal/ring"}},
 		// Pure leaf components inside Query Processor and format.
 		{ImportPath: prefix + "queryprocessor/sql/syntax", Imports: []string{prefix + "queryprocessor/types"}},
 		{ImportPath: prefix + "queryprocessor/types", Imports: []string{prefix + "format/keyspace"}},
@@ -216,6 +221,9 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/storage/kv of Storage imports internal/journal/commitlog of Journal; responsibilities do not import each other",
 		"internal/storage/kv (component storage/kv) imports internal/format/keyspace (component format), which is not in its allowed dependencies",
 		"internal/server (component server) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
+		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/adjudicator (component adjudicator), which is not in its allowed dependencies",
+		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/format/keyspace (component format), which is not in its allowed dependencies",
+		"internal/adjudicator/internal/kvcache (component adjudicator/internal/kvcache) imports internal/adjudicator/internal/ring (component adjudicator/internal/ring), which is not in its allowed dependencies",
 		"internal/queryprocessor/sql/syntax (component queryprocessor/sql/syntax) imports internal/queryprocessor/types (component queryprocessor/types), which is not in its allowed dependencies",
 		"internal/queryprocessor/types (component queryprocessor/types) imports internal/format/keyspace (component format), which is not in its allowed dependencies",
 		"internal/queryprocessor/catalog (component queryprocessor/catalog) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",

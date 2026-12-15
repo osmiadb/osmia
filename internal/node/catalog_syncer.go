@@ -491,6 +491,65 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 	return out, nil
 }
 
+// wakeUnpaused wakes the workers on the Data Shard sh of each Consumer and
+// Queue whose definition the entry at lsn, which changed the catalog of sh,
+// puts not paused. After a RESUME, the workers that are connected already
+// get the events that waited: no new event and no new credit wakes them.
+// The apply wakes them, because the caller of the sync can stop waiting
+// before sh applies the entry, and a RESUME sent again syncs nothing. A
+// change of another field of a definition that is not paused wakes the
+// workers too, which costs one delivery request that can find nothing.
+func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error {
+	e, err := logentry.DecodeEntry(lsn, data)
+	if err != nil {
+		return err
+	}
+	ids, err := unpausedDeliveries(e.Mutations)
+	if err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		n.consumers.ready(sh, ids)
+	}
+	return nil
+}
+
+// unpausedDeliveries returns the IDs of the Consumers and the Queues whose
+// definitions mutations put not paused.
+func unpausedDeliveries(mutations []logentry.Mutation) ([]uint64, error) {
+	var ids []uint64
+	for _, m := range mutations {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
+			continue
+		}
+		id, err := catalog.DecodeDescriptorKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		d, err := catalog.DecodeDescriptor(id, put.Value)
+		if err != nil {
+			return nil, err
+		}
+		if paused, ok := deliveryPaused(d); ok && !paused {
+			ids = append(ids, uint64(id))
+		}
+	}
+	return ids, nil
+}
+
+// deliveryPaused reports whether d, the definition of a Consumer or a
+// Queue, is paused. ok is false for the definition of another object.
+func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		return d.Paused, true
+	case *catalog.Queue:
+		return d.Paused, true
+	}
+	return false, false
+}
+
 // isDefinition reports whether m puts the definition of a table, a Stream,
 // a Consumer, or a nominal type.
 func isDefinition(m logentry.TablePut) (bool, error) {

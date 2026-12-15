@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -315,6 +316,58 @@ func TestSessionSendsExtendOnWithExtend(t *testing.T) {
 	s.pageToken, s.hasPageToken = "tok", true
 	if err := s.run(ctx, "EXTEND ON w DELIVERY 'r'"); err == nil || len(rec.calls) != 0 {
 		t.Fatalf("EXTEND ON with --page-token = %v and the calls %v, want an error and no call", err, rec.calls)
+	}
+}
+
+// PAUSE and RESUME outside a transaction go through Control, and print the
+// kind of the statement. They take no --tenant and no --page-token, and send
+// nothing then. Inside BEGIN and BEGIN CATALOG, they abort the transaction
+// with INVALID_REQUEST.
+func TestSessionSendsPauseAndResumeWithControl(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	var out bytes.Buffer
+	s.out = newResultWriter(formatTable, &out)
+	ctx := t.Context()
+	for _, sql := range []string{"PAUSE CONSUMER c", "RESUME QUEUE billing.jobs"} {
+		if err := s.run(ctx, sql); err != nil {
+			t.Fatalf("run %q: %v", sql, err)
+		}
+	}
+	if want := []string{"Control:PAUSE CONSUMER c", "Control:RESUME QUEUE billing.jobs"}; !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls = %v, want %v", rec.calls, want)
+	}
+	if got, want := out.String(), "PAUSE CONSUMER\nRESUME QUEUE\n"; got != want {
+		t.Fatalf("the output is %q, want %q", got, want)
+	}
+	rec.calls = nil
+	s.opts.tenant = &osmiav1.TenantKey{Type: "public.acme", Id: "tenant_1"}
+	if err := s.run(ctx, "PAUSE CONSUMER c"); err == nil || len(rec.calls) != 0 {
+		t.Fatalf("PAUSE CONSUMER with --tenant = %v and the calls %v, want an error and no call", err, rec.calls)
+	}
+	s.opts.tenant = nil
+	s.pageToken, s.hasPageToken = "tok", true
+	if err := s.run(ctx, "PAUSE CONSUMER c"); err == nil || len(rec.calls) != 0 {
+		t.Fatalf("PAUSE CONSUMER with --page-token = %v and the calls %v, want an error and no call", err, rec.calls)
+	}
+	if s.hasPageToken {
+		t.Fatal("the session keeps --page-token after PAUSE CONSUMER refused it")
+	}
+	for _, begin := range []string{"BEGIN", "BEGIN CATALOG"} {
+		rec.calls = nil
+		if err := s.run(ctx, begin); err != nil {
+			t.Fatalf("run %s: %v", begin, err)
+		}
+		err := s.run(ctx, "RESUME CONSUMER c")
+		se, ok := errors.AsType[*statementError](err)
+		if !ok || !se.aborted || !strings.Contains(err.Error(), "INVALID_REQUEST") || !s.aborted() {
+			t.Fatalf("RESUME CONSUMER after %s = %v, want INVALID_REQUEST that aborts the transaction", begin, err)
+		}
+		if slices.Contains(rec.calls, "Control:RESUME CONSUMER c") {
+			t.Fatalf("RESUME CONSUMER after %s sent it through Control", begin)
+		}
+		if err := s.run(ctx, "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

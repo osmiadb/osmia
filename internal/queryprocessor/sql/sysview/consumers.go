@@ -20,17 +20,34 @@ import (
 // access.ReadConsumerTenants does. system.consumer_tenants reads the tenant
 // of the Query in the mode 1, and every tenant in the mode 3, and skips the
 // events with no tenant. The number of the workers is the state of the
-// node, which the Server of the context gives. No Consumer is paused: the
-// views show each as 'ACTIVE'.
+// node, which the Server of the context gives. The state and the paused
+// time of a Consumer are in its definition.
 //
 // The views of the Consumers and of the Queues take the counts of the events
 // in process in each state from the same counts of the tenants, and give
 // inflight_count as their sum, so that inflight_count is always
 // delivering_count + retry_waiting_count + deferred_count.
 
-// consumerActive is the value of the column state of a Consumer or a Queue
-// that is not paused.
-const consumerActive = "ACTIVE"
+// The values of the column state of a Consumer or a Queue: consumerActive
+// when it is not paused, and consumerPaused when it is.
+const (
+	consumerActive = "ACTIVE"
+	consumerPaused = "PAUSED"
+)
+
+// pauseState returns the values of the columns state and paused_at of the
+// Consumer or the Queue id, which paused says is paused at the time at, in
+// microseconds since the Unix epoch.
+func pauseState(id catalog.ObjectID, paused bool, at int64) (state, pausedAt types.Value, err error) {
+	if !paused {
+		return types.StringValue(consumerActive), types.Null(), nil
+	}
+	ts, ok := timeval.TimestampFromMicros(at)
+	if !ok {
+		return types.Value{}, types.Value{}, fmt.Errorf("the object %d was paused at %d microseconds, outside the range of TIMESTAMP", id, at)
+	}
+	return types.StringValue(consumerPaused), types.TimestampValue(ts), nil
+}
 
 // eachConsumer calls fn with the name of the namespace, the name, and the
 // definition of each Consumer of the catalog of c, by namespace and then by
@@ -214,13 +231,17 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 		if err != nil {
 			return err
 		}
+		state, pausedAt, err := pauseState(d.ID, d.Paused, d.PausedAtMicros)
+		if err != nil {
+			return err
+		}
 		return yield(systemviews.ConsumerStatsRow[types.Value]{
 			SchemaName:              types.StringValue(schema),
 			ConsumerName:            types.StringValue(name),
 			StreamSchema:            types.StringValue(d.StreamSchema),
 			StreamName:              types.StringValue(d.StreamName),
-			State:                   types.StringValue(consumerActive),
-			PausedAt:                types.Null(),
+			State:                   state,
+			PausedAt:                pausedAt,
 			WorkerCount:             types.Uint64Value(workers(c, d.ID)),
 			PendingCount:            types.Uint64Value(counts.pending),
 			InflightCount:           types.Uint64Value(counts.inflight()),

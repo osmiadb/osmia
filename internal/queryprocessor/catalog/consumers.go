@@ -91,6 +91,12 @@ type Consumer struct {
 	DeadLetterMaxAge     int64
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
+	// Paused is true while PAUSE CONSUMER holds the deliveries of the
+	// Consumer. PausedAtMicros is the commit time of that PAUSE CONSUMER, in
+	// microseconds since the Unix epoch, and 0 when the Consumer is not
+	// paused.
+	Paused         bool
+	PausedAtMicros int64
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -141,6 +147,8 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d starts at no time and has the time %d", c.ID, c.StartAtMicros)
 	case (c.MaxInflightPerTenant == 0) == (c.MaxInflight == 0):
 		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, c.MaxInflightPerTenant, c.MaxInflight)
+	case !c.Paused && c.PausedAtMicros != 0:
+		return fmt.Errorf("the consumer %d is not paused and has the paused time %d", c.ID, c.PausedAtMicros)
 	}
 	return delivery{
 		maxInflightPerTenant: c.MaxInflightPerTenant, maxInflight: c.MaxInflight,
@@ -223,6 +231,8 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		DeadLetterMaxAgeMicros: c.DeadLetterMaxAge,
 		HasDeadLetterMaxSize:   c.HasDeadLetterMaxSize,
 		DeadLetterMaxSizeBytes: c.DeadLetterMaxSize,
+		Paused:                 c.Paused,
+		PausedAtMicros:         c.PausedAtMicros,
 	}
 	switch c.StartAt {
 	case StartEarliest:
@@ -255,6 +265,8 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) *Consumer {
 		DeadLetterMaxAge:     msg.GetDeadLetterMaxAgeMicros(),
 		HasDeadLetterMaxSize: msg.GetHasDeadLetterMaxSize(),
 		DeadLetterMaxSize:    msg.GetDeadLetterMaxSizeBytes(),
+		Paused:               msg.GetPaused(),
+		PausedAtMicros:       msg.GetPausedAtMicros(),
 	}
 	switch msg.GetStartAtKind() {
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST:

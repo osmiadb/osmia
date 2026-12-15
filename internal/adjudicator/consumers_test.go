@@ -3382,3 +3382,66 @@ func TestARedriveAfterASeekGoesToTheEndOfTheQueue(t *testing.T) {
 		t.Fatalf("after the SEEK and the REDRIVE the tenant gave %d deliveries, the redriven event at %d, want %d with the redriven event last", len(order), slices.Index(order, ds[n-1].EventID), len(want))
 	}
 }
+
+// pausedConsumer returns an env with the Consumer c of the Stream 1, which
+// delivered three of the events of four tenants, NAKed the first delivery,
+// and then was paused, and the three deliveries.
+func pausedConsumer(t *testing.T) (*consumerEnv, Consumer, []commitrequest.Delivery) {
+	t.Helper()
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c))
+	e.mustCommit(t, e.event(1, "t1", ""), e.event(1, "t2", ""), e.event(1, "t3", ""), e.event(1, "t4", ""))
+	ds := e.deliver(t, c, 3)
+	if len(ds) != 3 {
+		t.Fatalf("the first decision delivered %d events, want 3", len(ds))
+	}
+	if err := e.settle(t, c, ds[0], commitrequest.SettleNak, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	c.Paused = true
+	e.alter(t, c)
+	return e, c, ds
+}
+
+// A paused Consumer delivers no event: neither one that waits nor one that
+// waits for a redelivery that is due. A delivery in process still settles,
+// its ack_wait still passes, and an EMIT adds an event that waits. After the
+// RESUME, the Consumer delivers each event that waited.
+func TestAPausedConsumerDeliversNothing(t *testing.T) {
+	e, c, ds := pausedConsumer(t)
+	if got := e.deliver(t, c, 10); len(got) != 0 {
+		t.Fatalf("the paused consumer delivered %d events, want none", len(got))
+	}
+	if err := e.settle(t, c, ds[1], commitrequest.SettleAck, 0, false); err != nil {
+		t.Fatalf("the ACK of a delivery of the paused consumer = %v", err)
+	}
+	e.mustCommit(t, e.event(1, "t5", ""))
+	e.clk.add(time.Minute)
+	if got := e.deliver(t, c, 10); len(got) != 0 {
+		t.Fatalf("after the ack_wait passed, the paused consumer delivered %d events, want none", len(got))
+	}
+	st := e.checkConsumer(t, c)
+	if st.meta.ShardDeliveringCount != 0 || st.meta.ShardInProcessCount != 2 {
+		t.Fatalf("after the ack_wait passed, the paused consumer has %d events in delivery and %d in process, want 0 and 2", st.meta.ShardDeliveringCount, st.meta.ShardInProcessCount)
+	}
+	c.Paused = false
+	e.alter(t, c)
+	// The expired delivery waits for its retry delay from its expiry.
+	e.clk.add(time.Minute)
+	tenants := map[string]bool{}
+	for {
+		got := e.deliver(t, c, 10)
+		if len(got) == 0 {
+			break
+		}
+		for _, d := range got {
+			tenants[d.Tenant] = true
+		}
+	}
+	want := map[string]bool{"t1": true, "t2": true, "t3": true, "t4": true, "t5": true}
+	delete(want, ds[1].Tenant)
+	if !maps.Equal(tenants, want) {
+		t.Fatalf("after the RESUME the consumer delivered to the tenants %v, want %v", tenants, want)
+	}
+	e.checkConsumer(t, c)
+}

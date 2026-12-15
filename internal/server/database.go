@@ -221,10 +221,9 @@ func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJo
 	return nil, l.ControlJob(tn, req.GetSql(), ps)
 }
 
-// Control checks the statement of the request, of the class of operational
-// control. This server runs no statement of operational control, so a
-// statement that passes the checks fails with UNIMPLEMENTED.
-func (s *databaseService) Control(_ context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
+// Control runs the statement of the request, of the class of operational
+// control, outside any transaction. Its response has no catalog version.
+func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
 	ps, err := params(req.GetParams(), "the statement")
 	if err != nil {
 		return nil, err
@@ -233,7 +232,15 @@ func (s *databaseService) Control(_ context.Context, req *osmiav1.ControlRequest
 	if err != nil {
 		return nil, err
 	}
-	return nil, l.Control(req.GetSql(), ps)
+	ctx, err = withMinCatalogVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := l.Control(ctx, req.GetSql(), ps)
+	if err != nil {
+		return nil, s.failed(ctx, err)
+	}
+	return &osmiav1.ControlResponse{Count: res.Count, Changed: res.Changed}, nil
 }
 
 // toSteps returns the steps sts of a request as the leader runs them, with

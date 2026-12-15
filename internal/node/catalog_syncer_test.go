@@ -331,3 +331,45 @@ func TestDropMutations(t *testing.T) {
 		t.Errorf("the drop of a namespace gives %v, want nothing", got)
 	}
 }
+
+// The definitions that an entry puts not paused are those of the Consumers
+// and the Queues whose definitions are not paused: not one that is paused,
+// not the definition of another object, and not another key.
+func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
+	put := func(d catalog.Descriptor) logentry.Mutation {
+		value, err := catalog.EncodeDescriptor(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logentry.TablePut{Key: catalog.DescriptorKey(d.Object().ID), Value: value}
+	}
+	stream := testStream()
+	stream.ID = 1
+	consumer := func(id catalog.ObjectID, paused bool) *catalog.Consumer {
+		c := consumerDef()
+		c.ID, c.Stream, c.StreamSchema, c.StreamName = id, stream.ID, catalog.PublicName, "jobs"
+		if paused {
+			c.Paused, c.PausedAtMicros = true, 1
+		}
+		return &c
+	}
+	queue := func(id catalog.ObjectID, paused bool) *catalog.Queue {
+		q := testQueueDef()
+		q.ID = id
+		if paused {
+			q.Paused, q.PausedAtMicros = true, 1
+		}
+		return &q
+	}
+	got, err := unpausedDeliveries([]logentry.Mutation{
+		put(stream), put(consumer(2, false)), put(consumer(3, true)), put(queue(4, false)), put(queue(5, true)),
+		logentry.TablePut{Key: catalog.IDCounterKey(), Value: []byte{1}},
+		logentry.TableDelete{Key: catalog.DescriptorKey(6)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []uint64{2, 4}; !slices.Equal(got, want) {
+		t.Fatalf("unpausedDeliveries = %v, want %v", got, want)
+	}
+}

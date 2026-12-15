@@ -162,7 +162,7 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			unbuilt("Query of EXPLAIN START JOB DELETE", queryIn("a", "EXPLAIN START JOB DELETE FROM t"))
 			unbuilt("ControlJob of PAUSE JOB with a tenant ID", controlJob("a", "PAUSE JOB 'j'"))
 			unbuilt("ControlJob of KILL JOB", controlJob("", "KILL JOB 'j'"))
-			unbuilt("Control of PAUSE CONSUMER", control("PAUSE CONSUMER c"))
+			unbuilt("Control of ALTER CLUSTER", control("ALTER CLUSTER"))
 			for _, sql := range []string{
 				"DELETE FROM t IN BACKGROUND",
 				"UPDATE t SET id = id IN BACKGROUND",

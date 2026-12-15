@@ -336,6 +336,9 @@ type Node struct {
 	dueMu        sync.Mutex
 	due          time.Time
 	afterApply   atomic.Pointer[func(logentry.LSN)]
+	// beforeApply, when it is not nil, runs before the State Machine of a
+	// shard applies the entry at an LSN. Only tests set it.
+	beforeApply atomic.Pointer[func(*shardUnit, logentry.LSN)]
 	// beforeTerm, when it is not nil, runs when a term of a shard starts,
 	// before its Adjudicator serves it. Only tests set it.
 	beforeTerm atomic.Pointer[func(*shardUnit)]
@@ -975,14 +978,19 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 			}
 		}
 	}
+	if fn := n.beforeApply.Load(); fn != nil {
+		(*fn)(sh, lsn)
+	}
 	pendingBefore := n.pending()
 	sh.applyMu.Lock()
+	catalogBefore := sh.machine.CatalogVersion()
 	var err error
 	if sh == n.global {
 		err = n.applyGlobal(lsn, data)
 	} else {
 		err = sh.machine.Apply(lsn, data)
 	}
+	catalogChanged := sh.machine.CatalogVersion() != catalogBefore
 	sh.applyMu.Unlock()
 	if err != nil {
 		return err
@@ -990,6 +998,11 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	for _, id := range droppedConsumers {
 		if err := n.consumers.drop(id); err != nil {
 			n.stopOnFailure(err)
+		}
+	}
+	if catalogChanged && sh != n.meta {
+		if err := n.wakeUnpaused(sh, lsn, data); err != nil {
+			return fmt.Errorf("find the Consumers and the Queues that the entry at LSN %d on shard %q puts not paused: %w", lsn, sh.id, err)
 		}
 	}
 	if fn := n.afterApply.Load(); fn != nil {

@@ -1,13 +1,16 @@
 package sysview
 
 import (
+	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -112,5 +115,31 @@ func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 	}
 	if got := read(t, systemviews.ConsumerTenants, ctx("other")); len(got) != 0 {
 		t.Errorf("system.consumer_tenants of another tenant = %q, want no row", got)
+	}
+}
+
+// A paused Consumer is 'PAUSED' in system.consumer_stats, with the time of
+// its PAUSE in paused_at. A paused time outside the range of TIMESTAMP
+// fails the read.
+func TestTheStatsOfAPausedConsumerHaveItsPausedTime(t *testing.T) {
+	s, shard := newState(), newState()
+	now := time.Unix(1000, 0)
+	consumerViews(t, s, shard, now)
+	w := &catalog.Consumer{
+		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest, MaxInflightPerTenant: 4,
+		AckWaitMicros: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 60_000_000,
+		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20, Paused: true, PausedAtMicros: now.Add(-time.Minute).UnixMicro(),
+	}
+	s.object(t, catalog.PublicID, "w", w)
+	c := s.context(t, "")
+	c.Now = now
+	got := read(t, systemviews.ConsumerStats, c)
+	if len(got) != 1 || !strings.HasPrefix(got[0], "'public' | 'w' | 'public' | 'jobs' | 'PAUSED' | TIMESTAMP 940000000 µs | ") {
+		t.Errorf("system.consumer_stats of a paused consumer = %q, want PAUSED at its paused time", got)
+	}
+	w.PausedAtMicros = math.MaxInt64
+	s.object(t, catalog.PublicID, "w", w)
+	if err := Read(systemviews.ConsumerStats, s.context(t, ""), func([]types.Value) error { return nil }); err == nil {
+		t.Error("system.consumer_stats of a consumer paused outside the range of TIMESTAMP has no error")
 	}
 }

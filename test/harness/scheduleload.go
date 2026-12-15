@@ -609,13 +609,51 @@ func (d *scheduleDrive) bufferFull(ctx context.Context) error {
 	if err := d.advance(ctx, 2*time.Minute); err != nil {
 		return err
 	}
-	if _, err := d.take(ctx, schedFull, 1, settleWith(SettleAck)); err != nil {
+	if err := d.room(ctx, schedFull); err != nil {
 		return err
 	}
-	if _, err := d.settle(ctx); err != nil {
+	if err := d.fired(ctx, schedFull); err != nil {
 		return err
 	}
 	return d.sendAll(ctx, d.p.ddlOp([]Step{{SQL: "DROP SCHEDULE " + schedFull}}))
+}
+
+// room takes ticks of name one at a time, each with an ACK, until an ACK
+// takes effect, in up to scheduleRoomTries streams of Consume. A stream
+// can end with no delivery when the server is slow.
+func (d *scheduleDrive) room(ctx context.Context, name string) error {
+	for range scheduleRoomTries {
+		took, err := d.take(ctx, name, 1, settleWith(SettleAck))
+		if err != nil {
+			return err
+		}
+		if took == 1 && d.workers[name].settled {
+			return nil
+		}
+	}
+	return fmt.Errorf("take a tick of %s and ACK it: %d streams of Consume gave no tick that an ACK settled", name, scheduleRoomTries)
+}
+
+// scheduleRoomTries is the most streams of Consume of room.
+const scheduleRoomTries = 20
+
+// fired reads system.schedule_stats until the firing of name took the
+// times that passed up to the clock and does not wait: it has its next
+// time after the clock. The firing that ends a wait for room runs after
+// the ACK that made the room, so settle, which stops at a firing that
+// waits, does not wait for it.
+func (d *scheduleDrive) fired(ctx context.Context, name string) error {
+	for range scheduleSettleTries {
+		st, err := d.stats(ctx)
+		if err != nil {
+			return err
+		}
+		if s, ok := st[name]; ok && !s.waits && s.hasNext && s.next.After(d.now) {
+			return nil
+		}
+		<-clock.NewTimer(clock.Real{}, scheduleSettlePoll).C()
+	}
+	return nil
 }
 
 // clockBack moves the clock of the server back before its leader time,

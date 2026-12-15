@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -151,5 +152,19 @@ func TestALimitOverManyCandidatesHoldsTheRowsOfTheLimit(t *testing.T) {
 				t.Errorf("%s over %d row IDs reads %d rows, want 5", sql, used, points[keys.TableRow])
 			}
 		}
+	}
+}
+
+// CandidateTopK over thousands of candidates checks the cancellation and the
+// snapshot as it takes them, also once its heap is full and a candidate
+// holds no more memory: a snapshot that expired fails the scan.
+func TestCandidateTopKOverManyCandidatesChecksTheSnapshot(t *testing.T) {
+	const n = 3000
+	_, kv := statusTable(t, n, 100*n)
+	errExpired := errors.New("the snapshot expired")
+	sql := "SELECT id, pad FROM t WHERE status = 1 ORDER BY d DESC LIMIT 1"
+	acct := newMemAcct(t, func() error { return errExpired })
+	if _, err := Execute(kv, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{}); !errors.Is(err, errExpired) {
+		t.Fatalf("%s with an expired snapshot: err = %v, want %v", sql, err, errExpired)
 	}
 }

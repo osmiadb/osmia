@@ -35,7 +35,14 @@ import (
 //     the rows of the value. A walk of table_row records the key of each
 //     row of the value that it visits, and no other row: the 0x00 entries
 //     of <col> and of WHERE decide which rows are in the value, and a
-//     primary key does not change.
+//     primary key does not change. When <col> is the first column of the
+//     primary key, or the first after the tenant column, the walk reads the
+//     range of table_row of the value alone. When <col> is a later column
+//     of the primary key, a scan that can stop past ScanLimit orders the
+//     rows of the value by CandidateTopK on the primary key instead: the
+//     walk visits the rows of other values of <col> among them, and the
+//     caller could not resume after such a row, whose primary key holds the
+//     other value.
 //
 // Every row that the scan passes, and every row of the value of <col> that
 // a walk of table_row visits, counts its bytes toward ScanLimit. The scan
@@ -45,7 +52,9 @@ import (
 //
 // The heap of CandidateTopK charges the Want largest sizes of the
 // candidates that it took, each of a fixed part and of the bytes of its
-// encoded values: a value of a fixed width counts its width, NULL too. The
+// encoded values: a value of a fixed width counts its width, NULL too. A
+// heap that orders the rows of one value of <col> by the primary key alone
+// holds the primary key of each candidate, and counts its bytes. The
 // .cpart files can skip a Row Group whose values on the first column that
 // the heap orders by cannot come before the last entry of a full heap only
 // when every such value has a fixed width, so the scan charges the same
@@ -66,6 +75,7 @@ const (
 	sceneGroupSort        = "bitmap_order_group_sort"
 	sceneGroupTopK        = "bitmap_order_group_topk"
 	sceneGroupPKWalk      = "bitmap_order_group_pk_walk"
+	sceneGroupPKTopK      = "bitmap_order_group_pk_topk"
 	sceneGroupRead        = "bitmap_order_cpart_group_read"
 	sceneGroupSkipped     = "bitmap_order_cpart_group_skipped"
 	sceneGroupPruned      = "bitmap_order_cpart_group_pruned"
@@ -81,6 +91,46 @@ type orderCol struct {
 	src        catalog.ReadSource
 }
 
+// keyPlace is the place of <col> in the primary key.
+type keyPlace uint8
+
+const (
+	// keyNone is a <col> that is not a column of the primary key.
+	keyNone keyPlace = iota
+	// keyLeads is a <col> that is the first column of the primary key, or
+	// the first after the tenant column: the rows of one value of <col> are
+	// one range of table_row.
+	keyLeads
+	// keyInner is a <col> that is a later column of the primary key.
+	keyInner
+)
+
+// keyPlaceOf returns the place of the column col in the primary key of t,
+// and the values of the columns of the primary key before it when it leads
+// the key: those of the tenant column.
+func keyPlaceOf(t Table, col catalog.ColumnID) (keyPlace, []types.Value, error) {
+	def := t.Def
+	if !slices.Contains(def.PrimaryKey.Columns, col) {
+		return keyNone, nil, nil
+	}
+	var lead []types.Value
+	for _, id := range def.PrimaryKey.Columns {
+		switch {
+		case id == col:
+			return keyLeads, lead, nil
+		case def.HasTenant() && id == def.TenantColumn:
+			v, err := t.tenantValue()
+			if err != nil {
+				return keyNone, nil, err
+			}
+			lead = append(lead, v)
+		default:
+			return keyInner, nil, nil
+		}
+	}
+	return keyNone, nil, nil
+}
+
 // orderScan is one scan of ScanBitmapPage.
 type orderScan struct {
 	tx           ReverseTxn
@@ -94,8 +144,12 @@ type orderScan struct {
 	fwdPrefixLen int
 	cols         []orderCol
 	pkDesc       bool
-	scanLimit    int64
-	phases       []bitmapPagePhase
+	// key is the place of <col> in the primary key, and keyLead the values
+	// of the columns of the primary key before it when it leads the key.
+	key       keyPlace
+	keyLead   []types.Value
+	scanLimit int64
+	phases    []bitmapPagePhase
 	// bEnc is the encoded boundary value of <col>, bThen those of ThenBy,
 	// and bPK the encoded primary key of the boundary. bEnc is nil when the
 	// boundary skips its value of <col>.
@@ -165,6 +219,9 @@ func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPa
 		}
 	}
 	s.pkDesc = opts.PKDesc != opts.Reverse
+	if s.key, s.keyLead, err = keyPlaceOf(t, t.Def.Columns[s.cols[0].spec.colPos].ID); err != nil {
+		return nil, err
+	}
 	if s.rowPrefix, err = keyspace.TableRowPrefix(s.tableID, kt); err != nil {
 		return nil, err
 	}
@@ -406,6 +463,8 @@ func (s *orderScan) process(g *orderGroup) error {
 		return s.groupByRowID(g)
 	case s.opts.ExtraNullWhere != nil || g.bm.Cardinality() <= SmallCandidateLimit():
 		return s.sortGroup(g)
+	case s.key == keyInner && s.scanLimit > 0:
+		return s.topK(g.bm, g)
 	}
 	return s.walkGroupPK(g)
 }
@@ -480,6 +539,15 @@ func (s *orderScan) probesPass(rid uint64, scanned *int64) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// lookaheadAt tells the caller that the page has more rows when the row
+// rid of g, or the candidate rid, passes the lazy probes.
+func (s *orderScan) lookaheadAt(g *orderGroup, rid uint64) error {
+	if ok, err := s.probesPass(rid, nil); err != nil || !ok {
+		return err
+	}
+	return s.lookahead(g)
 }
 
 // lookahead tells the caller that the page has more rows: a row of g, or
@@ -654,10 +722,10 @@ func (s *orderScan) groupByRowID(g *orderGroup) error {
 	var loopErr error
 	g.bm.ForEach(func(rid uint64) bool {
 		if s.mode == PageLookahead {
-			loopErr = s.lookahead(g)
-			return false
+			loopErr = s.lookaheadAt(g, rid)
+		} else {
+			loopErr = s.visit(g, rid, nil, nil, [][]byte{g.encVal})
 		}
-		loopErr = s.visit(g, rid, nil, nil, [][]byte{g.encVal})
 		return loopErr == nil
 	})
 	return loopErr
@@ -677,6 +745,9 @@ func (s *orderScan) sortGroup(g *orderGroup) error {
 	needPK := s.isBoundary(g.encVal)
 	var loopErr error
 	g.bm.ForEach(func(rid uint64) bool {
+		if loopErr = s.acct.Pass(0); loopErr != nil {
+			return false
+		}
 		mapKey, pk, err := s.lookupPK(rid)
 		if err != nil {
 			loopErr = err
@@ -707,10 +778,13 @@ func (s *orderScan) sortGroup(g *orderGroup) error {
 		return c
 	})
 	for _, tie := range ties {
+		var err error
 		if s.mode == PageLookahead {
-			return s.lookahead(g)
+			err = s.lookaheadAt(g, tie.rid)
+		} else {
+			err = s.visit(g, tie.rid, tie.mapKey, tie.pk, [][]byte{g.encVal})
 		}
-		if err := s.visit(g, tie.rid, tie.mapKey, tie.pk, [][]byte{g.encVal}); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -718,12 +792,19 @@ func (s *orderScan) sortGroup(g *orderGroup) error {
 }
 
 // walkGroupPK passes the rows of g, more than SmallCandidateLimit, by a walk
-// of table_row in the order of the primary key from the boundary. Each row
-// that the walk visits is one unit. It records the key of each row of g that
-// it visits, and of no other row.
+// of table_row in the order of the primary key from the boundary: of the
+// range of the value of g when <col> leads the primary key, and of the whole
+// table otherwise. Each row that the walk visits is one unit. It records the
+// key of each row of g that it visits, and of no other row.
 func (s *orderScan) walkGroupPK(g *orderGroup) error {
 	testport.Scene(sceneGroupPKWalk)
-	span, err := keyspace.TableRowSpan(s.tableID, s.kt.Scope())
+	var span keyspace.Span
+	var err error
+	if s.key == keyLeads {
+		span, err = s.t.keySpan(append(slices.Clip(s.keyLead), g.orderVal))
+	} else {
+		span, err = keyspace.TableRowSpan(s.tableID, s.kt.Scope())
+	}
 	if err != nil {
 		return err
 	}
@@ -731,15 +812,22 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 	if s.isBoundary(g.encVal) && s.bPK != nil {
 		key := append(slices.Clip(s.rowPrefix), s.bPK...)
 		incl := s.opts.Boundary.Inclusive
+		var from, to []byte
 		switch {
 		case !s.pkDesc && incl:
-			lo = key
+			from = key
 		case !s.pkDesc:
-			lo = keyAfter(key)
+			from = keyAfter(key)
 		case incl:
-			hi = keyAfter(key)
+			to = keyAfter(key)
 		default:
-			hi = key
+			to = key
+		}
+		if from != nil && bytes.Compare(from, lo) > 0 {
+			lo = from
+		}
+		if to != nil && bytes.Compare(to, hi) < 0 {
+			hi = to
 		}
 	}
 	visit := func(key, value []byte) error {
@@ -752,10 +840,7 @@ func (s *orderScan) walkGroupPK(g *orderGroup) error {
 			if !member {
 				return nil
 			}
-			if ok, err := s.probesPass(rid, nil); err != nil || !ok {
-				return err
-			}
-			return s.lookahead(g)
+			return s.lookaheadAt(g, rid)
 		}
 		size := int64(len(key) + len(value))
 		if !member {

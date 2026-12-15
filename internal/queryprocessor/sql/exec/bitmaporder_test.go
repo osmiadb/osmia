@@ -287,21 +287,28 @@ func checkOrderedScan(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, rows []
 	// in ascending order.
 	all := expectedOrder(rows, holds, keys, false)
 	paged := expectedOrder(rows, holds, keys, keys[len(keys)-1].desc)
+	checkOrderedSQL(t, tbl, tx, sql, all, paged, len(rows))
+}
 
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, sql, nil, false), nil, &pageTestLeader{})
-	if err != nil {
-		t.Fatalf("%s: %v", sql, err)
-	}
-	if got := ids(res.Rows); !slices.Equal(got, all) {
-		t.Fatalf("%s gives %v, want %v", sql, got, all)
-	}
-	for _, limit := range []int{1, 4} {
-		q := fmt.Sprintf("%s LIMIT %d", sql, limit)
+// checkOrderedSQL checks that the SELECT sql over the n rows of the table
+// tbl gives the ids all without pages and the first of them with LIMIT,
+// unless all is nil, and the ids paged in pages forward and back, with a
+// cutoff after each unit or none.
+func checkOrderedSQL(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, sql string, all, paged []int64, n int) {
+	t.Helper()
+	for _, limit := range []int{0, 1, 4} {
+		if all == nil {
+			break
+		}
+		q, want := sql, all
+		if limit > 0 {
+			q, want = fmt.Sprintf("%s LIMIT %d", sql, limit), all[:min(limit, len(all))]
+		}
 		res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, q, nil, false), nil, &pageTestLeader{})
 		if err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
-		if got, want := ids(res.Rows), all[:min(limit, len(all))]; !slices.Equal(got, want) {
+		if got := ids(res.Rows); !slices.Equal(got, want) {
 			t.Fatalf("%s gives %v, want %v", q, got, want)
 		}
 	}
@@ -321,7 +328,7 @@ func checkOrderedScan(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, rows []
 			// that gave rows, and start the place of its first row.
 			var got []int64
 			token, prev, start := "", "", 0
-			for range 10 * len(rows) {
+			for range 10 * n {
 				rows, tokens := page(size, token, limit)
 				if len(rows) > 0 {
 					prev, start = tokens.Prev, len(got)
@@ -341,7 +348,7 @@ func checkOrderedScan(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, rows []
 			// Back from the last page: the rows before it.
 			var back []int64
 			token = prev
-			for range 10 * len(rows) {
+			for range 10 * n {
 				rows, tokens := page(size, token, limit)
 				back = append(slices.Clone(rows), back...)
 				if tokens.Prev == "" {
@@ -353,5 +360,169 @@ func checkOrderedScan(t *testing.T, tbl *catalog.Table, tx *pageTestTxn, rows []
 				t.Fatalf("%s back in pages of %d (scan limit %d) gives %v, want %v", sql, size, limit, back, want)
 			}
 		}
+	}
+}
+
+// keyOrderRow is a row of the table of keyOrderTable: the columns a, b, and
+// c, and the id that they give.
+type keyOrderRow struct{ a, b, c int64 }
+
+func (r keyOrderRow) id() int64 { return r.a*1000 + r.b*10 + r.c }
+
+func (r keyOrderRow) col(name string) int64 {
+	switch name {
+	case "a":
+		return r.a
+	case "b":
+		return r.b
+	}
+	return r.c
+}
+
+// keyOrderTable returns the table public.t (id INT64, a INT64, b INT64,
+// c INT64), with the primary key pk of the names of its columns, and
+// INDEX (a). The rows of a = 10 are ten, and those of a = 1 and a = 20 come
+// before, between, and after them in the order of the primary key.
+func keyOrderTable(t *testing.T, pk []string) (*catalog.Table, *pageTestTxn, []keyOrderRow) {
+	t.Helper()
+	tbl := catalog.NewTable(43)
+	names := []string{"id", "a", "b", "c"}
+	for _, name := range names {
+		if _, err := tbl.AddColumn(name, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pkCols []catalog.ColumnID
+	for _, name := range pk {
+		pkCols = append(pkCols, catalog.ColumnID(slices.Index(names, name)+1))
+	}
+	if err := tbl.SetPrimaryKey("_pkey", pkCols); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	tx := newPageTestTxn(oneTable{t: tbl})
+	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	var rows []keyOrderRow
+	for b := range int64(10) {
+		for _, a := range []int64{1, 10, 20} {
+			if a != 10 && (a+b)%3 == 0 {
+				continue
+			}
+			rows = append(rows, keyOrderRow{a: a, b: b, c: (a + b*7) % 4})
+		}
+	}
+	rng := rand.New(rand.NewPCG(5, 9))
+	rng.Shuffle(len(rows), func(i, j int) { rows[i], rows[j] = rows[j], rows[i] })
+	for _, r := range rows {
+		row, err := access.Encode(at, []types.Value{types.Int64Value(r.id()), types.Int64Value(r.a), types.Int64Value(r.b), types.Int64Value(r.c)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := access.ApplyBitmap(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tbl, tx, rows
+}
+
+// A scan in the order of an index on a column of the primary key passes
+// the rows of one value of the column, more than SmallCandidateLimit, in the
+// order of the primary key, and resumes inside the value at the right row
+// after a cutoff. When the column leads the key, it walks the range of
+// table_row of the value alone. When it does not, the walk would visit the
+// rows of other values among them, whose primary keys hold the other values,
+// so a scan in pages orders the rows of the value by CandidateTopK on the
+// primary key instead. Paging forward and back, with a cutoff after each
+// unit, gives each row once and ends.
+func TestAScanInTheOrderOfAnIndexOnAColumnOfThePrimaryKeyResumesInsideAValue(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	defer testport.SetSmallThresholds(false)
+	small := testport.Threshold(2, 1) == 1
+	wheres := []struct {
+		sql   string
+		holds func(keyOrderRow) bool
+	}{
+		{"", func(keyOrderRow) bool { return true }},
+		{"a >= 10", func(r keyOrderRow) bool { return r.a >= 10 }},
+		{"a <= 10", func(r keyOrderRow) bool { return r.a <= 10 }},
+		{"c >= 1", func(r keyOrderRow) bool { return r.c >= 1 }},
+		{"a = 10 AND c <> 2", func(r keyOrderRow) bool { return r.a == 10 && r.c != 2 }},
+	}
+	for _, tc := range []struct {
+		pk     []string
+		orders [][]orderKey
+		scene  string
+	}{
+		{[]string{"a", "b"}, [][]orderKey{{{col: "a"}}, {{col: "a", desc: true}}, {{col: "a", desc: true}, {col: "b"}}}, "bitmap_order_group_pk_walk"},
+		{[]string{"b", "a"}, [][]orderKey{{{col: "a"}}, {{col: "a", desc: true}}, {{col: "a"}, {col: "b", desc: true}}}, "bitmap_order_group_pk_topk"},
+		{[]string{"b", "a", "c"}, [][]orderKey{{{col: "a"}}, {{col: "a", desc: true}}, {{col: "a"}, {col: "b"}, {col: "c"}}}, "bitmap_order_group_pk_topk"},
+	} {
+		t.Run(strings.Join(tc.pk, ","), func(t *testing.T) {
+			tbl, tx, rows := keyOrderTable(t, tc.pk)
+			before := testport.SceneCount(tc.scene)
+			for _, keys := range tc.orders {
+				for _, where := range wheres {
+					items := make([]string, len(keys))
+					for i, k := range keys {
+						items[i] = k.col
+						if k.desc {
+							items[i] += " DESC"
+						}
+					}
+					sql := "SELECT id FROM t"
+					if where.sql != "" {
+						sql += " WHERE " + where.sql
+					}
+					sql += " ORDER BY " + strings.Join(items, ", ")
+					order := func(pkDesc bool) []int64 {
+						var keep []keyOrderRow
+						for _, r := range rows {
+							if where.holds(r) {
+								keep = append(keep, r)
+							}
+						}
+						slices.SortFunc(keep, func(x, y keyOrderRow) int {
+							for _, k := range keys {
+								if c := cmp.Compare(x.col(k.col), y.col(k.col)); c != 0 {
+									if k.desc {
+										return -c
+									}
+									return c
+								}
+							}
+							for _, col := range tc.pk {
+								if c := cmp.Compare(x.col(col), y.col(col)); c != 0 {
+									if pkDesc {
+										return -c
+									}
+									return c
+								}
+							}
+							return 0
+						})
+						out := make([]int64, len(keep))
+						for i, r := range keep {
+							out[i] = r.id()
+						}
+						return out
+					}
+					// Without pages, an ORDER BY that does not hold the whole
+					// primary key leaves the order of ties to the plan.
+					var all []int64
+					if !slices.ContainsFunc(tc.pk, func(col string) bool {
+						return !slices.ContainsFunc(keys, func(k orderKey) bool { return k.col == col })
+					}) {
+						all = order(false)
+					}
+					checkOrderedSQL(t, tbl, tx, sql, all, order(keys[len(keys)-1].desc), len(rows))
+				}
+			}
+			if small && testport.SceneCount(tc.scene) == before {
+				t.Errorf("the scene %s did not happen", tc.scene)
+			}
+		})
 	}
 }

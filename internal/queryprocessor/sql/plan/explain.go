@@ -49,11 +49,13 @@ func topSource(p Plan) Node {
 // the branch when it sorts the rows. The other reads come without a label.
 // A read that several branches make comes once: the n-th occurrence of a
 // read in a branch is the n-th occurrence of it in each other branch, so two
-// subqueries of one branch that read alike give two rows. The reads before
-// the first top-level read of a branch come before the top-level reads, and
-// the others after them. A top-level read of an index that WHERE narrows is
-// the filter of WHERE too, which the branches share: the read comes before
-// the top-level reads without a label too. The reads of one path keep the
+// subqueries of one branch that read alike give two rows. The other reads
+// of the base scan, and the reads before the first top-level read of a
+// branch, come before the top-level reads, and the others after them, so
+// the reads of the indexes that WHERE narrows stay together. A top-level
+// read of an index that WHERE narrows is the filter of WHERE too, which the
+// branches share: the read comes before the top-level reads without a label
+// too. The reads of one path keep the
 // order of the keys of its target: the primary key first, and then the
 // indexes in the order of their names, whatever branch reads each.
 func switchReads(s *Select) []Read {
@@ -109,7 +111,7 @@ func switchReads(s *Select) []Read {
 				}
 				r.SortBranch, r.Order = br.Label, order
 				branch = append(branch, r)
-			case len(branch) > 0:
+			case len(branch) > 0 && !r.base:
 				after = add(after, r)
 			default:
 				before = add(before, r)

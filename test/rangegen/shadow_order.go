@@ -548,6 +548,8 @@ func (s *orderShadow) process(g *group) {
 			rows = append(rows, r)
 		}
 		s.run(g, rows, true)
+	case s.t.IsPKCol(s.keys[0].Col) && !s.t.KeyLeads(s.keys[0].Col) && s.req.pageSize > 0:
+		s.topK(g.ids, g)
 	default:
 		s.walkPK(g)
 	}
@@ -555,13 +557,18 @@ func (s *orderShadow) process(g *group) {
 
 // walkPK mirrors the walk of table_row in the order of the primary key for
 // the rows of g: each row that it visits is one unit, and it records the
-// key of each row of g.
+// key of each row of g. When the first ORDER BY column leads the primary
+// key, the walk visits the rows of the value of g alone.
 func (s *orderShadow) walkPK(g *group) {
 	member := map[uint64]bool{}
 	for _, id := range g.ids {
 		member[id] = true
 	}
+	col := s.keys[0].Col
 	rows := slices.Clone(s.db.Table(s.ten, s.t.Name).Rows)
+	if s.t.KeyLeads(col) {
+		rows = slices.DeleteFunc(rows, func(r ShadowRow) bool { return !r.Values[col].Equal(g.val) })
+	}
 	slices.SortFunc(rows, func(a, b ShadowRow) int { return s.cmpPK(ExtractPK(s.t, a.Values), ExtractPK(s.t, b.Values)) })
 	for _, r := range rows {
 		if s.isBoundary(g.val) {

@@ -386,6 +386,8 @@ type Read struct {
 	// of the base scan of the top-level query, by whose values the scan
 	// orders its rows, or 0 for every other read. The first of them is top.
 	sort int
+	// base is true for a read of the base scan of the top-level query.
+	base bool
 	// path is true for a read of a path: a read of the rows of the target
 	// of a link that a path follows.
 	path bool
@@ -450,7 +452,7 @@ func Reads(p Plan) []Read {
 	for _, s := range Scans(p) {
 		for i, r := range s.reads() {
 			if top == Node(s) {
-				r.sort = s.sortRead(i)
+				r.base, r.sort = true, s.sortRead(i)
 				if i == s.topRead() {
 					r.top = true
 					if page != nil {

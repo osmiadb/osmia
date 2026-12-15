@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/colpart"
@@ -43,12 +44,15 @@ func (t *topSel) release() { t.scope.Release() }
 // bounded heap, passes them, and, when the caller dropped some of them and
 // the heap was full, selects the next ones after the last that it passed.
 func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
-	if g != nil {
+	switch {
+	case g != nil && len(s.cols) == 1:
+		testport.Scene(sceneGroupPKTopK)
+	case g != nil:
 		testport.Scene(sceneGroupTopK)
 		if err := s.recordThen(bm); err != nil {
 			return err
 		}
-	} else {
+	default:
 		for _, c := range s.cols {
 			if err := s.tx.RecordReadReverseBitmap(c.src, s.tableID, c.spec.id, s.kt, bm); err != nil {
 				return err
@@ -60,7 +64,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 	for {
 		capacity := 0
 		switch {
-		case s.mode == PageLookahead:
+		case s.mode == PageLookahead && len(s.probes) == 0:
 			capacity = 1
 		case s.opts.Want == 0 || residual && bm.Cardinality() <= SmallCandidateLimit():
 		case residual:
@@ -99,7 +103,10 @@ const maxCapacity = 1 << 30
 func (s *orderScan) passTop(g *orderGroup, out []topEntry) error {
 	for _, e := range out {
 		if s.mode == PageLookahead {
-			return s.lookahead(g)
+			if err := s.lookaheadAt(g, e.rid); err != nil {
+				return err
+			}
+			continue
 		}
 		given := e.vals
 		if g != nil {
@@ -157,7 +164,7 @@ func (s *orderScan) selectTop(bm *bitmap.RoaringBitmap, g *orderGroup, capacity 
 func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 	s := sel.s
 	kv := bm
-	if s.opts.Columnar != nil && !s.t.Def.Shared && bm.Cardinality() > SmallCandidateLimit() {
+	if s.opts.Columnar != nil && !s.t.Def.Shared && len(sel.cols) > 0 && bm.Cardinality() > SmallCandidateLimit() {
 		var err error
 		if kv, err = sel.files(bm); err != nil {
 			return nil, err
@@ -165,6 +172,9 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 	}
 	var loopErr error
 	kv.ForEach(func(rid uint64) bool {
+		if loopErr = s.acct.Pass(0); loopErr != nil {
+			return false
+		}
 		vals := make([][]byte, len(sel.cols))
 		for i, c := range sel.cols {
 			if vals[i], loopErr = s.reverseValue(c, rid); loopErr != nil {
@@ -180,14 +190,27 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 	out := sel.heap
 	sel.heap = nil
 	for i := range out {
-		mapKey, pk, err := s.lookupPK(out[i].rid)
+		e := &out[i]
+		if e.pk != nil {
+			// The heap holds the primary key, and charged it.
+			mapKey, err := keyspace.RowIdMapKey(s.tableID, s.kt, e.rid)
+			if err != nil {
+				return nil, err
+			}
+			if err := sel.scope.Hold(len(mapKey)); err != nil {
+				return nil, err
+			}
+			e.mapKey = mapKey
+			continue
+		}
+		mapKey, pk, err := s.lookupPK(e.rid)
 		if err != nil {
 			return nil, err
 		}
 		if err := sel.scope.Hold(len(mapKey) + len(pk)); err != nil {
 			return nil, err
 		}
-		out[i].mapKey, out[i].pk = mapKey, bytes.Clone(pk)
+		e.mapKey, e.pk = mapKey, bytes.Clone(pk)
 	}
 	slices.SortFunc(out, func(a, b topEntry) int {
 		if c := sel.cmpVals(a.vals, b.vals); c != 0 {
@@ -259,18 +282,19 @@ func (sel *selector) cmp(a, b *topEntry) int {
 func (sel *selector) passes(e *topEntry) bool {
 	s := sel.s
 	var bvals [][]byte
+	bounded := false
 	switch {
 	case sel.g == nil:
 		if !s.inPhases(e.vals[0]) {
 			return false
 		}
 		if s.isBoundary(e.vals[0]) {
-			bvals = append([][]byte{e.vals[0]}, s.bThen...)
+			bvals, bounded = append([][]byte{e.vals[0]}, s.bThen...), true
 		}
 	case s.isBoundary(sel.g.encVal):
-		bvals = s.bThen
+		bvals, bounded = s.bThen, true
 	}
-	if bvals != nil {
+	if bounded {
 		c := sel.cmpVals(e.vals, bvals)
 		if c == 0 {
 			c = s.cmpPK(sel.pkOf(e), s.bPK)
@@ -297,34 +321,45 @@ func (s *orderScan) inPhases(encVal []byte) bool {
 	return false
 }
 
-// size returns the size that the heap charges for a candidate with the
-// encoded values vals.
-func (sel *selector) size(vals [][]byte) int {
-	n := account.BitmapOrderEntryOverhead
+// size returns the size that the heap charges for the candidate e: of its
+// encoded values, and of its primary key when it holds one.
+func (sel *selector) size(e *topEntry) int {
+	n := account.BitmapOrderEntryOverhead + len(e.pk)
 	for i, c := range sel.cols {
 		n += account.BitmapOrderKeyOverhead
 		if w, ok := fixedWidth(c.spec.colType); ok {
 			n += w
 		} else {
-			n += len(vals[i])
+			n += len(e.vals[i])
 		}
 	}
 	return n
 }
 
 // consider keeps the candidate rid with the encoded values vals when it
-// passes and comes before the worst candidate of a full heap.
+// passes and comes before the worst candidate of a full heap. A selection
+// of no ORDER BY column orders the candidates by their primary keys alone,
+// so the heap holds the primary key of each, rather than read it for each
+// comparison.
 func (sel *selector) consider(rid uint64, vals [][]byte) error {
 	e := topEntry{rid: rid, vals: vals}
+	if len(sel.cols) == 0 {
+		_, pk, err := sel.s.lookupPK(rid)
+		if err != nil {
+			return err
+		}
+		e.pk = bytes.Clone(pk)
+	}
 	if !sel.passes(&e) {
 		return sel.err
 	}
-	if err := sel.charge(sel.size(vals)); err != nil {
+	size := sel.size(&e)
+	if err := sel.charge(size); err != nil {
 		return err
 	}
 	switch {
 	case sel.capacity == 0 || len(sel.heap) < sel.capacity:
-		e.size = sel.size(vals)
+		e.size = size
 		sel.heap = append(sel.heap, e)
 		sel.up(len(sel.heap) - 1)
 	case sel.cmp(&e, &sel.heap[0]) < 0:
@@ -416,7 +451,7 @@ func fixedWidth(t types.Type) (int, bool) {
 	case types.Int64:
 		v = types.Int64Value(0)
 	case types.Uint64:
-		v = types.Uint64Value(0)
+		v = types.Uint64Value(math.MaxUint64)
 	case types.Float64:
 		v = types.Float64Value(0)
 	case types.UUID:

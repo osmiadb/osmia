@@ -90,10 +90,10 @@ func TestAnOrderOfSeveralIndexedColumnsReadsInTheOrderOfTheIndexes(t *testing.T)
 				"WHEN 'due_soon' THEN due ASC NULLS LAST, priority DESC WHEN 'newest' THEN created DESC END"
 			explain(sw, map[string]*osmiav1.Value{"s": stringValue("open"), "o": stringValue("due_soon")},
 				keyRead("work", "INDEX", "priority", "priority"),
+				keyRead("work", "INDEX", "status", "status"),
 				paged(branch(keyRead("work", "INDEX", "due"), "due_soon"), true),
 				paged(branch(keyRead("work", "INDEX", "priority", "priority"), "due_soon"), true),
 				paged(branch(keyRead("work", "INDEX", "created"), "newest"), true),
-				keyRead("work", "INDEX", "status", "status"),
 			)
 
 			for _, tc := range []struct {

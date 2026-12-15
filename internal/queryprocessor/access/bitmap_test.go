@@ -1912,13 +1912,16 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		if err := ApplyBitmap(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
-		// grp=1 has 3 rejected items (target 2000) and 2 matched items (targets 1, 2).
+		// grp=1 has 3 rejected items (target 2000), 2 matched items (targets 1, 2),
+		// and 2 more rejected items after them.
 		for _, r := range [][]types.Value{
 			{types.Int64Value(1), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(2), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(3), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(4), types.Int64Value(1), types.Int64Value(1)},
 			{types.Int64Value(5), types.Int64Value(2), types.Int64Value(1)},
+			{types.Int64Value(6), types.Int64Value(2000), types.Int64Value(1)},
+			{types.Int64Value(7), types.Int64Value(2000), types.Int64Value(1)},
 		} {
 			if err := ApplyBitmap(tx, acct, &items, "VALUES", Change{New: encoded(t, items, r)}); err != nil {
 				t.Fatal(err)
@@ -1993,6 +1996,26 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		}
 		if res1.ScannedBytes != resStop.ScannedBytes {
 			t.Fatalf("lookahead ScannedBytes=%d != stop ScannedBytes=%d (lookahead probeBytes leaked into ScannedBytes)", res1.ScannedBytes, resStop.ScannedBytes)
+		}
+
+		// A lookahead after the last item that passes the probes finds no
+		// more: the items after it fail the probes.
+		var passed int
+		resLast, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+			OrderIndexID: uint32(grpIdx),
+			LazyLinks:    lazy,
+			ScanLimit:    64 << 20,
+		}, func(_ Row, _ int) (PageAction, error) {
+			if passed++; passed == 2 {
+				return PageLookahead, nil
+			}
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBitmapPage lookahead after the last item: %v", err)
+		}
+		if resLast.HasMore {
+			t.Fatalf("HasMore=true after the last item that passes the probes, want false")
 		}
 	})
 }

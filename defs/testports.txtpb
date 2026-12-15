@@ -557,6 +557,11 @@ names {
   description: "A scan in the order of one bitmap index orders the rows of one value, more than SmallCandidateLimit, by a walk of table_row in the order of the primary key"
 }
 names {
+  name: "bitmap_order_group_pk_topk"
+  port: PORT_SCENE
+  description: "A scan in pages in the order of one bitmap index on a column of the primary key after its first column orders the rows of one value, more than SmallCandidateLimit, by CandidateTopK on the primary key"
+}
+names {
   name: "bitmap_order_group_topk"
   port: PORT_SCENE
   description: "A scan in the order of two or more bitmap indexes orders the rows of one value of the first index by CandidateTopK"

@@ -2061,14 +2061,13 @@ func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int, sorts 
 
 // switchExplain returns the EXPLAIN rows of the SELECT ps with ORDER BY
 // SWITCH, which reads one table. Each branch plans the scan for its own
-// order. The top-level read of each branch comes once for each branch, with
-// its label, in the order of the branches. The other reads of a branch come
-// before the top-level reads when they come before the top-level read of
-// the branch, and after them otherwise, each read once: the n-th
-// occurrence of a read in one branch is the n-th occurrence of it in each
-// other branch. A branch that sorts its rows and reads them by an index
-// that WHERE narrows reads that index as a filter of WHERE too, without a
-// label.
+// order. The top-level reads of each branch come once for each branch, with
+// its label, in the order of the branches. The other reads of a branch, all
+// of the one table, come before the top-level reads, each read once: the
+// n-th occurrence of a read in one branch is the n-th occurrence of it in
+// each other branch. A branch that sorts its rows and reads them by an
+// index that WHERE narrows reads that index as a filter of WHERE too,
+// without a label.
 func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 	stmt := ps.Spec
 	t := cluster.Tables[stmt.Table]
@@ -2085,7 +2084,7 @@ func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 		}
 		return nil
 	}
-	var before, tops, after []ExplainRow
+	var before, tops []ExplainRow
 	var merged []*count
 	for _, br := range stmt.Switch.Branches {
 		sp := planSelectScan(t, stmt, br.Keys)
@@ -2128,8 +2127,6 @@ func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 				}
 				r.SortBranch, r.KeyOrdered = br.Label, reads[top].KeyOrdered
 				branch = append(branch, placed{row: r, pos: sortPos[i]})
-			case len(branch) > 0:
-				after = add(after, r)
 			default:
 				before = add(before, r)
 			}
@@ -2139,7 +2136,7 @@ func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 			tops = append(tops, p.row)
 		}
 	}
-	return slices.Concat(before, tops, after)
+	return slices.Concat(before, tops)
 }
 
 // keyRangeMatch returns the leading columns of the key cols that the

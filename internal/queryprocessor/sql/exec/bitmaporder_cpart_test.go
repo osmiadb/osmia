@@ -216,7 +216,7 @@ func TestCandidateTopKReadsTheValuesOfSealedCandidatesFromTheFiles(t *testing.T)
 		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY s DESC LIMIT 5", 0},
 		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY s DESC, d", 6},
 	} {
-		pruned, skipped := testport.SceneCount("bitmap_order_cpart_group_pruned"), testport.SceneCount("bitmap_order_cpart_group_skipped")
+		read, pruned, skipped := testport.SceneCount("bitmap_order_cpart_group_read"), testport.SceneCount("bitmap_order_cpart_group_pruned"), testport.SceneCount("bitmap_order_cpart_group_skipped")
 		files := runOrdered(t, tbl, kv, proj, q.sql, q.size, "")
 		kvOnly := runOrdered(t, tbl, kv, empty, q.sql, q.size, "")
 		if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next {
@@ -242,6 +242,9 @@ func TestCandidateTopKReadsTheValuesOfSealedCandidatesFromTheFiles(t *testing.T)
 		// first 16.
 		if files.groups == 0 || files.groups > 16 {
 			t.Errorf("%s reads %d Row Groups of the files, want those of the 16 with candidates that it needs", q.sql, files.groups)
+		}
+		if testport.SceneCount("bitmap_order_cpart_group_read") == read {
+			t.Errorf("%s reads the values of no Row Group", q.sql)
 		}
 		if testport.SceneCount("bitmap_order_cpart_group_skipped") == skipped {
 			t.Errorf("%s skips no Row Group without a candidate", q.sql)

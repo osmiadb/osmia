@@ -43,6 +43,24 @@ message StreamEventRecord {
   //
   // Skip: as tenant_type_id.
   repeated bytes caused_by = 12;
+  // The scheduled time of a tick of a Schedule, in microseconds since the
+  // Unix epoch, and what added the tick. An event that is not a tick has
+  // neither, and a tick has both.
+  //
+  // Skip: as tenant_type_id.
+  optional sfixed64 scheduled_at_micros = 13;
+  // Skip: as tenant_type_id.
+  optional TickTrigger trigger_kind = 14;
+}
+
+// TickTrigger is what added a tick of a Schedule. A build that finds a
+// value that it does not know refuses the event.
+enum TickTrigger {
+  TICK_TRIGGER_UNSPECIFIED = 0;
+  // The automatic firing at a scheduled time of the cron expression.
+  TICK_TRIGGER_CRON = 1;
+  // TRIGGER SCHEDULE.
+  TICK_TRIGGER_MANUAL = 2;
 }
 
 // StreamEventHeader is one header of an event.

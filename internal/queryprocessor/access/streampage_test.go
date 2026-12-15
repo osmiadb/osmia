@@ -140,16 +140,16 @@ func pageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, seq, time Strea
 }
 
 // The scan bound of a page counts the bytes of the payload and of the
-// headers of each event: with events of 12 bytes, a limit of 36 bytes reads
-// three events, and a limit of 35 bytes two. The first event is read
-// whatever its size.
+// headers of each event, and at least 64 bytes: with events of 12 bytes,
+// which count 64 bytes, a limit of 192 bytes reads three events, and a limit
+// of 191 bytes two. The first event is read whatever its size.
 func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 	for _, c := range []struct {
 		limit int64
 		want  []uint64
 	}{
-		{36, []uint64{1, 2, 3}},
-		{35, []uint64{1, 2}},
+		{192, []uint64{1, 2, 3}},
+		{191, []uint64{1, 2}},
 		{1, []uint64{1}},
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
@@ -158,8 +158,8 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
-			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(12*len(c.want)) {
-				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 12*len(c.want))
+			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(64*len(c.want)) {
+				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 64*len(c.want))
 			}
 			if last := res.LastScannedRow[catalog.SeqColumn].AsUint64(); last != c.want[len(c.want)-1] {
 				t.Errorf("the last scanned event = %d, want %d", last, c.want[len(c.want)-1])
@@ -176,12 +176,12 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 // limit exactly still ends with the lookahead, not with a cut off.
 func TestScanStreamPageLookaheadIsNotCounted(t *testing.T) {
 	tx, s := pageStream(t, keyspace.NoTenant(), 6, 10)
-	got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: 24}, 2)
+	got, res := pageOf(t, tx, s, StreamRange{}, StreamRange{Index: catalog.IndexEmittedAt}, StreamPageOptions{ScanLimit: 128}, 2)
 	if !slices.Equal(got, []uint64{1, 2}) {
 		t.Fatalf("the page has the events %v, want [1 2]", got)
 	}
-	if !res.HasMore || res.CutOff || res.ScannedBytes != 24 {
-		t.Errorf("the result = %+v, want more events, no cut off, and 24 bytes", res)
+	if !res.HasMore || res.CutOff || res.ScannedBytes != 128 {
+		t.Errorf("the result = %+v, want more events, no cut off, and 128 bytes", res)
 	}
 	if !slices.Equal(tx.fetched, []uint64{1, 2}) {
 		t.Errorf("the scan read the events %v, want [1 2]", tx.fetched)
@@ -215,7 +215,7 @@ func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
 		{"forward after a boundary", StreamPageOptions{HasBoundary: true, Boundary: 2}, 2, []uint64{3, 4}, key(3), keyAfter(key(5))},
 		{"forward at a boundary", StreamPageOptions{HasBoundary: true, Boundary: 2, Inclusive: true}, 2, []uint64{2, 3}, key(2), keyAfter(key(4))},
 		{"forward to the end", StreamPageOptions{HasBoundary: true, Boundary: 4}, 5, []uint64{5, 6}, key(5), whole.End},
-		{"forward cut off", StreamPageOptions{HasBoundary: true, Boundary: 1, ScanLimit: 24}, 5, []uint64{2, 3}, key(2), keyAfter(key(3))},
+		{"forward cut off", StreamPageOptions{HasBoundary: true, Boundary: 1, ScanLimit: 128}, 5, []uint64{2, 3}, key(2), keyAfter(key(3))},
 		{"reverse before a boundary", StreamPageOptions{Reverse: true, HasBoundary: true, Boundary: 5}, 2, []uint64{4, 3}, key(2), key(5)},
 		{"reverse at a boundary", StreamPageOptions{Reverse: true, HasBoundary: true, Boundary: 5, Inclusive: true}, 2, []uint64{5, 4}, key(3), key(6)},
 		{"reverse to the start", StreamPageOptions{Reverse: true, HasBoundary: true, Boundary: 3}, 5, []uint64{2, 1}, whole.Start, key(3)},
@@ -368,8 +368,9 @@ func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, rng St
 }
 
 // The scan bound of a page of the scheduled events counts the size of each
-// event that its key by event ID holds: with events of 12 bytes, a limit of
-// 36 bytes reads three events, and a limit of 35 bytes two. The first event
+// event that its key by event ID holds, at least 64 bytes: with events of
+// 12 bytes, which count 64 bytes, a limit of 192 bytes reads three events,
+// and a limit of 191 bytes two. The first event
 // is read whatever its size. The page reads the events in the order of
 // visible_at and then of seq, and reads the bytes of no event after the
 // bound.
@@ -378,8 +379,8 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 		limit int64
 		want  []uint64
 	}{
-		{36, []uint64{2, 4, 3}},
-		{35, []uint64{2, 4}},
+		{192, []uint64{2, 4, 3}},
+		{191, []uint64{2, 4}},
 		{1, []uint64{2}},
 	} {
 		t.Run(fmt.Sprint(c.limit), func(t *testing.T) {
@@ -388,8 +389,8 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 			if !slices.Equal(got, c.want) {
 				t.Errorf("the page has the events %v, want %v", got, c.want)
 			}
-			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(12*len(c.want)) {
-				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 12*len(c.want))
+			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(64*len(c.want)) {
+				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 64*len(c.want))
 			}
 			if last := res.LastScannedRow[catalog.SeqColumn].AsUint64(); last != c.want[len(c.want)-1] {
 				t.Errorf("the last scanned event = %d, want %d", last, c.want[len(c.want)-1])
@@ -487,7 +488,7 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 		{"forward after a boundary", all, at(2), 2, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(6))},
 		{"forward at a boundary", all, with(at(4), func(o *StreamPageOptions) { o.Inclusive = true }), 2, []uint64{4, 3}, key(4), keyAfter(key(6))},
 		{"forward to the end", all, at(1), 5, []uint64{5}, keyAfter(key(1)), whole.End},
-		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 24 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
+		{"forward cut off", all, with(at(2), func(o *StreamPageOptions) { o.ScanLimit = 128 }), 5, []uint64{4, 3}, keyAfter(key(2)), keyAfter(key(3))},
 		{"reverse before a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse = true }), 2, []uint64{6, 3}, key(4), key(1)},
 		{"reverse at a boundary", all, with(at(1), func(o *StreamPageOptions) { o.Reverse, o.Inclusive = true, true }), 2, []uint64{1, 6}, key(3), keyAfter(key(1))},
 		{"reverse to the start", all, with(at(3), func(o *StreamPageOptions) { o.Reverse = true }), 5, []uint64{4, 2}, whole.Start, key(3)},

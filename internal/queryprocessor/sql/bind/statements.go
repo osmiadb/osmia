@@ -57,25 +57,29 @@ func (kindBinders) TruncateStream(statements.Kind) bindFunc {
 func (kindBinders) TruncateQueue(statements.Kind) bindFunc {
 	return typed((*binder).bindTruncateQueue)
 }
-func (kindBinders) PurgeTenant(statements.Kind) bindFunc  { return typed((*binder).bindPurgeTenant) }
-func (kindBinders) CreateSchema(statements.Kind) bindFunc { return typed((*binder).bindCreateSchema) }
-func (kindBinders) DropSchema(statements.Kind) bindFunc   { return typed((*binder).bindDropSchema) }
-func (kindBinders) CreateType(statements.Kind) bindFunc   { return typed((*binder).bindCreateType) }
-func (kindBinders) DropType(statements.Kind) bindFunc     { return typed((*binder).bindDropType) }
-func (kindBinders) CreateTable(statements.Kind) bindFunc  { return typed((*binder).bindCreateTable) }
-func (kindBinders) AlterTable(statements.Kind) bindFunc   { return typed((*binder).bindAlterTable) }
-func (kindBinders) DropTable(statements.Kind) bindFunc    { return typed((*binder).bindDropTable) }
-func (kindBinders) CreateStream(statements.Kind) bindFunc { return typed((*binder).bindCreateStream) }
-func (kindBinders) AlterStream(statements.Kind) bindFunc  { return typed((*binder).bindAlterStream) }
-func (kindBinders) DropStream(statements.Kind) bindFunc   { return typed((*binder).bindDropStream) }
-func (kindBinders) CreateQueue(statements.Kind) bindFunc  { return typed((*binder).bindCreateQueue) }
-func (kindBinders) AlterQueue(statements.Kind) bindFunc   { return typed((*binder).bindAlterQueue) }
-func (kindBinders) DropQueue(statements.Kind) bindFunc    { return typed((*binder).bindDropQueue) }
+func (kindBinders) TriggerSchedule(statements.Kind) bindFunc { return unbuilt }
+func (kindBinders) PurgeTenant(statements.Kind) bindFunc     { return typed((*binder).bindPurgeTenant) }
+func (kindBinders) CreateSchema(statements.Kind) bindFunc    { return typed((*binder).bindCreateSchema) }
+func (kindBinders) DropSchema(statements.Kind) bindFunc      { return typed((*binder).bindDropSchema) }
+func (kindBinders) CreateType(statements.Kind) bindFunc      { return typed((*binder).bindCreateType) }
+func (kindBinders) DropType(statements.Kind) bindFunc        { return typed((*binder).bindDropType) }
+func (kindBinders) CreateTable(statements.Kind) bindFunc     { return typed((*binder).bindCreateTable) }
+func (kindBinders) AlterTable(statements.Kind) bindFunc      { return typed((*binder).bindAlterTable) }
+func (kindBinders) DropTable(statements.Kind) bindFunc       { return typed((*binder).bindDropTable) }
+func (kindBinders) CreateStream(statements.Kind) bindFunc    { return typed((*binder).bindCreateStream) }
+func (kindBinders) AlterStream(statements.Kind) bindFunc     { return typed((*binder).bindAlterStream) }
+func (kindBinders) DropStream(statements.Kind) bindFunc      { return typed((*binder).bindDropStream) }
+func (kindBinders) CreateQueue(statements.Kind) bindFunc     { return typed((*binder).bindCreateQueue) }
+func (kindBinders) AlterQueue(statements.Kind) bindFunc      { return typed((*binder).bindAlterQueue) }
+func (kindBinders) DropQueue(statements.Kind) bindFunc       { return typed((*binder).bindDropQueue) }
 func (kindBinders) CreateConsumer(statements.Kind) bindFunc {
 	return typed((*binder).bindCreateConsumer)
 }
 func (kindBinders) AlterConsumer(statements.Kind) bindFunc     { return typed((*binder).bindAlterConsumer) }
 func (kindBinders) DropConsumer(statements.Kind) bindFunc      { return typed((*binder).bindDropConsumer) }
+func (kindBinders) CreateSchedule(statements.Kind) bindFunc    { return unbuilt }
+func (kindBinders) AlterSchedule(statements.Kind) bindFunc     { return unbuilt }
+func (kindBinders) DropSchedule(statements.Kind) bindFunc      { return unbuilt }
 func (kindBinders) CreateRole(statements.Kind) bindFunc        { return unbuilt }
 func (kindBinders) DropRole(statements.Kind) bindFunc          { return unbuilt }
 func (kindBinders) Grant(statements.Kind) bindFunc             { return unbuilt }
@@ -91,6 +95,10 @@ func (kindBinders) ResumeJob(statements.Kind) bindFunc         { return unbuilt 
 func (kindBinders) KillJob(statements.Kind) bindFunc           { return unbuilt }
 func (kindBinders) PauseConsumer(statements.Kind) bindFunc     { return unbuilt }
 func (kindBinders) ResumeConsumer(statements.Kind) bindFunc    { return unbuilt }
+func (kindBinders) PauseQueue(statements.Kind) bindFunc        { return unbuilt }
+func (kindBinders) ResumeQueue(statements.Kind) bindFunc       { return unbuilt }
+func (kindBinders) PauseSchedule(statements.Kind) bindFunc     { return unbuilt }
+func (kindBinders) ResumeSchedule(statements.Kind) bindFunc    { return unbuilt }
 func (kindBinders) KillQuery(statements.Kind) bindFunc         { return unbuilt }
 func (kindBinders) AlterCluster(statements.Kind) bindFunc      { return unbuilt }
 func (kindBinders) Begin(statements.Kind) bindFunc             { return unbuilt }

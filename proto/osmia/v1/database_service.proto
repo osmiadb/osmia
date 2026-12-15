@@ -256,7 +256,7 @@ message ExtendRequest {
   TenantKey tenant = 1;          // The tenant of the target with TENANT KEY. Omit it for a global target.
   string receipt = 2;
   oneof target {
-    string delivery = 3;         // The Consumer or the Queue of the delivery. It extends the deadline of the delivery by its ack_wait.
+    string delivery = 3;         // The Consumer, the Queue, or the Schedule of the delivery. It extends the deadline of the delivery by its ack_wait.
     string scheduled = 4;        // The Stream or the Queue of the VISIBLE AFTER event. It extends its visible_at.
   }
 }
@@ -270,7 +270,10 @@ message ControlRequest {
   reserved 2;
 }
 
-message ControlResponse {}
+message ControlResponse {
+  uint64 count = 1;   // The number of the items that the statement acted on. 0 for a statement that changes a state.
+  bool changed = 2;   // Whether the statement changed the state. false when the target already had the state that the statement asks for.
+}
 
 message ExecuteCatalogTxRequest {
   repeated SqlStep statements = 1;  // DDL and statements of authentication, in order.
@@ -319,7 +322,7 @@ message ConsumeRequest {
 }
 
 message SubscribeInit {
-  string target = 1;             // The name of the Consumer or the Queue, with a namespace or in the default namespace.
+  string target = 1;             // The name of the Consumer, the Queue, or the Schedule, with a namespace or in the default namespace.
   TenantKey tenant = 2;          // Optional. It limits the deliveries to the events of this tenant of a target with TENANT KEY.
 }
 

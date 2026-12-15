@@ -488,6 +488,18 @@ func (p *parser) statement() Statement {
 		return p.alterConsumer()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "CONSUMER"):
 		return p.dropConsumer()
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "SCHEDULE"):
+		return p.createSchedule()
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "SCHEDULE"):
+		return p.alterSchedule()
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "SCHEDULE"):
+		return p.dropSchedule()
+	case isWord(t, "TRIGGER") && isWord(p.peekAt(1), "SCHEDULE"):
+		return p.triggerSchedule()
+	case isWord(t, "PAUSE") && p.controlObject() != 0:
+		return p.pause(p.controlObject())
+	case isWord(t, "RESUME") && p.controlObject() != 0:
+		return p.resume(p.controlObject())
 	}
 	if k, ok := p.otherKind(); ok {
 		// The rest of the statement is not parsed, only split into tokens

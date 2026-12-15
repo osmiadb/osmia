@@ -97,7 +97,8 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 		systemviews.Columns, systemviews.Indexes, systemviews.Links, systemviews.Constraints,
 		systemviews.Streams, systemviews.Queues, systemviews.Consumers:
 		return metaOnly
-	case systemviews.Roles, systemviews.Grants, systemviews.Tokens, systemviews.TokenIssuers:
+	case systemviews.Roles, systemviews.Grants, systemviews.Tokens, systemviews.TokenIssuers,
+		systemviews.Schedules:
 		return notBuilt(metaOnly)
 	case systemviews.Server:
 		return nodeState
@@ -106,6 +107,8 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 		return notBuilt(nodeState)
 	case systemviews.TableStats, systemviews.StreamStats, systemviews.QueueStats, systemviews.ConsumerStats:
 		return totals
+	case systemviews.ScheduleStats:
+		return notBuilt(totals)
 	case systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants:
 		return tenantRows
 	case systemviews.Jobs:

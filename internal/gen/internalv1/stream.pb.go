@@ -21,6 +21,59 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// TickTrigger is what added a tick of a Schedule. A build that finds a
+// value that it does not know refuses the event.
+type TickTrigger int32
+
+const (
+	TickTrigger_TICK_TRIGGER_UNSPECIFIED TickTrigger = 0
+	// The automatic firing at a scheduled time of the cron expression.
+	TickTrigger_TICK_TRIGGER_CRON TickTrigger = 1
+	// TRIGGER SCHEDULE.
+	TickTrigger_TICK_TRIGGER_MANUAL TickTrigger = 2
+)
+
+// Enum value maps for TickTrigger.
+var (
+	TickTrigger_name = map[int32]string{
+		0: "TICK_TRIGGER_UNSPECIFIED",
+		1: "TICK_TRIGGER_CRON",
+		2: "TICK_TRIGGER_MANUAL",
+	}
+	TickTrigger_value = map[string]int32{
+		"TICK_TRIGGER_UNSPECIFIED": 0,
+		"TICK_TRIGGER_CRON":        1,
+		"TICK_TRIGGER_MANUAL":      2,
+	}
+)
+
+func (x TickTrigger) Enum() *TickTrigger {
+	p := new(TickTrigger)
+	*p = x
+	return p
+}
+
+func (x TickTrigger) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TickTrigger) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_v1_stream_proto_enumTypes[0].Descriptor()
+}
+
+func (TickTrigger) Type() protoreflect.EnumType {
+	return &file_internal_v1_stream_proto_enumTypes[0]
+}
+
+func (x TickTrigger) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TickTrigger.Descriptor instead.
+func (TickTrigger) EnumDescriptor() ([]byte, []int) {
+	return file_internal_v1_stream_proto_rawDescGZIP(), []int{0}
+}
+
 // StreamEventRecord is one event as a segment of the Stream layer keeps it:
 // the bytes of one event of a StreamAppend. The leader encodes it with the
 // deterministic encoding, so the same event has the same bytes on every
@@ -60,7 +113,15 @@ type StreamEventRecord struct {
 	// settlements.
 	//
 	// Skip: as tenant_type_id.
-	CausedBy      [][]byte `protobuf:"bytes,12,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"`
+	CausedBy [][]byte `protobuf:"bytes,12,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"`
+	// The scheduled time of a tick of a Schedule, in microseconds since the
+	// Unix epoch, and what added the tick. An event that is not a tick has
+	// neither, and a tick has both.
+	//
+	// Skip: as tenant_type_id.
+	ScheduledAtMicros *int64 `protobuf:"fixed64,13,opt,name=scheduled_at_micros,json=scheduledAtMicros,proto3,oneof" json:"scheduled_at_micros,omitempty"`
+	// Skip: as tenant_type_id.
+	TriggerKind   *TickTrigger `protobuf:"varint,14,opt,name=trigger_kind,json=triggerKind,proto3,enum=internal.v1.TickTrigger,oneof" json:"trigger_kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -172,6 +233,20 @@ func (x *StreamEventRecord) GetCausedBy() [][]byte {
 	return nil
 }
 
+func (x *StreamEventRecord) GetScheduledAtMicros() int64 {
+	if x != nil && x.ScheduledAtMicros != nil {
+		return *x.ScheduledAtMicros
+	}
+	return 0
+}
+
+func (x *StreamEventRecord) GetTriggerKind() TickTrigger {
+	if x != nil && x.TriggerKind != nil {
+		return *x.TriggerKind
+	}
+	return TickTrigger_TICK_TRIGGER_UNSPECIFIED
+}
+
 // StreamEventHeader is one header of an event.
 type StreamEventHeader struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -229,7 +304,7 @@ var File_internal_v1_stream_proto protoreflect.FileDescriptor
 
 const file_internal_v1_stream_proto_rawDesc = "" +
 	"\n" +
-	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xd6\x03\n" +
+	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xf6\x04\n" +
 	"\x11StreamEventRecord\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\fR\aeventId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12*\n" +
@@ -242,14 +317,22 @@ const file_internal_v1_stream_proto_rawDesc = "" +
 	"\apayload\x18\n" +
 	" \x01(\fR\apayload\x12)\n" +
 	"\x0etenant_type_id\x18\v \x01(\x04H\x03R\ftenantTypeId\x88\x01\x01\x12\x1b\n" +
-	"\tcaused_by\x18\f \x03(\fR\bcausedByB\t\n" +
+	"\tcaused_by\x18\f \x03(\fR\bcausedBy\x123\n" +
+	"\x13scheduled_at_micros\x18\r \x01(\x10H\x04R\x11scheduledAtMicros\x88\x01\x01\x12@\n" +
+	"\ftrigger_kind\x18\x0e \x01(\x0e2\x18.internal.v1.TickTriggerH\x05R\vtriggerKind\x88\x01\x01B\t\n" +
 	"\a_tenantB\x0f\n" +
 	"\r_ordering_keyB\a\n" +
 	"\x05_nameB\x11\n" +
-	"\x0f_tenant_type_idJ\x04\b\x05\x10\x06R\x04type\"=\n" +
+	"\x0f_tenant_type_idB\x16\n" +
+	"\x14_scheduled_at_microsB\x0f\n" +
+	"\r_trigger_kindJ\x04\b\x05\x10\x06R\x04type\"=\n" +
 	"\x11StreamEventHeader\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05valueB\x9d\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value*[\n" +
+	"\vTickTrigger\x12\x1c\n" +
+	"\x18TICK_TRIGGER_UNSPECIFIED\x10\x00\x12\x15\n" +
+	"\x11TICK_TRIGGER_CRON\x10\x01\x12\x17\n" +
+	"\x13TICK_TRIGGER_MANUAL\x10\x02B\x9d\x01\n" +
 	"\x0fcom.internal.v1B\vStreamProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 
 var (
@@ -264,18 +347,21 @@ func file_internal_v1_stream_proto_rawDescGZIP() []byte {
 	return file_internal_v1_stream_proto_rawDescData
 }
 
+var file_internal_v1_stream_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_internal_v1_stream_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_internal_v1_stream_proto_goTypes = []any{
-	(*StreamEventRecord)(nil), // 0: internal.v1.StreamEventRecord
-	(*StreamEventHeader)(nil), // 1: internal.v1.StreamEventHeader
+	(TickTrigger)(0),          // 0: internal.v1.TickTrigger
+	(*StreamEventRecord)(nil), // 1: internal.v1.StreamEventRecord
+	(*StreamEventHeader)(nil), // 2: internal.v1.StreamEventHeader
 }
 var file_internal_v1_stream_proto_depIdxs = []int32{
-	1, // 0: internal.v1.StreamEventRecord.headers:type_name -> internal.v1.StreamEventHeader
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	2, // 0: internal.v1.StreamEventRecord.headers:type_name -> internal.v1.StreamEventHeader
+	0, // 1: internal.v1.StreamEventRecord.trigger_kind:type_name -> internal.v1.TickTrigger
+	2, // [2:2] is the sub-list for method output_type
+	2, // [2:2] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_stream_proto_init() }
@@ -289,13 +375,14 @@ func file_internal_v1_stream_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_stream_proto_rawDesc), len(file_internal_v1_stream_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_internal_v1_stream_proto_goTypes,
 		DependencyIndexes: file_internal_v1_stream_proto_depIdxs,
+		EnumInfos:         file_internal_v1_stream_proto_enumTypes,
 		MessageInfos:      file_internal_v1_stream_proto_msgTypes,
 	}.Build()
 	File_internal_v1_stream_proto = out.File

@@ -103,7 +103,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, Columns, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, Columns, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -130,13 +130,15 @@ var (
 	Consumers       = View{20} // system.consumers
 	ConsumerStats   = View{21} // system.consumer_stats
 	ConsumerTenants = View{22} // system.consumer_tenants
-	Jobs            = View{23} // system.jobs
-	Queries         = View{24} // system.queries
-	StatementStats  = View{25} // system.statement_stats
-	Tokens          = View{26} // system.tokens
-	TokenIssuers    = View{27} // system.token_issuers
-	Roles           = View{28} // system.roles
-	Grants          = View{29} // system.grants
+	Schedules       = View{23} // system.schedules
+	ScheduleStats   = View{24} // system.schedule_stats
+	Jobs            = View{25} // system.jobs
+	Queries         = View{26} // system.queries
+	StatementStats  = View{27} // system.statement_stats
+	Tokens          = View{28} // system.tokens
+	TokenIssuers    = View{29} // system.token_issuers
+	Roles           = View{30} // system.roles
+	Grants          = View{31} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -224,6 +226,10 @@ type Handlers[C, V any] interface {
 	ConsumerStats(v View) Reader[C, ConsumerStatsRow[V]]
 	// ConsumerTenants returns what reads system.consumer_tenants.
 	ConsumerTenants(v View) Reader[C, ConsumerTenantsRow[V]]
+	// Schedules returns what reads system.schedules.
+	Schedules(v View) Reader[C, SchedulesRow[V]]
+	// ScheduleStats returns what reads system.schedule_stats.
+	ScheduleStats(v View) Reader[C, ScheduleStatsRow[V]]
 	// Jobs returns what reads system.jobs.
 	Jobs(v View) Reader[C, JobsRow[V]]
 	// Queries returns what reads system.queries.
@@ -265,13 +271,15 @@ func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
 	t.r[20] = values(impl.Consumers(Consumers))
 	t.r[21] = values(impl.ConsumerStats(ConsumerStats))
 	t.r[22] = values(impl.ConsumerTenants(ConsumerTenants))
-	t.r[23] = values(impl.Jobs(Jobs))
-	t.r[24] = values(impl.Queries(Queries))
-	t.r[25] = values(impl.StatementStats(StatementStats))
-	t.r[26] = values(impl.Tokens(Tokens))
-	t.r[27] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[28] = values(impl.Roles(Roles))
-	t.r[29] = values(impl.Grants(Grants))
+	t.r[23] = values(impl.Schedules(Schedules))
+	t.r[24] = values(impl.ScheduleStats(ScheduleStats))
+	t.r[25] = values(impl.Jobs(Jobs))
+	t.r[26] = values(impl.Queries(Queries))
+	t.r[27] = values(impl.StatementStats(StatementStats))
+	t.r[28] = values(impl.Tokens(Tokens))
+	t.r[29] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[30] = values(impl.Roles(Roles))
+	t.r[31] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -554,17 +562,11 @@ type StreamsRow[V any] struct {
 	MaxSizeBytes          V // max_size_bytes Nullable(UINT64)
 	MaxSizePerTenantBytes V // max_size_per_tenant_bytes Nullable(UINT64)
 	OnFull                V // on_full STRING
-	Cron                  V // cron Nullable(STRING)
-	CronTimeZone          V // cron_time_zone STRING
-	CronNextAt            V // cron_next_at Nullable(TIMESTAMP)
-	CronBlockedReason     V // cron_blocked_reason Nullable(STRING)
-	CronLastScheduledAt   V // cron_last_scheduled_at Nullable(TIMESTAMP)
-	CronSkippedCount      V // cron_skipped_count UINT64
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r StreamsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.StreamName, r.Scope, r.TenantType, r.TenantKeyColumn, r.MaxAge, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.OnFull, r.Cron, r.CronTimeZone, r.CronNextAt, r.CronBlockedReason, r.CronLastScheduledAt, r.CronSkippedCount}
+	return []V{r.SchemaName, r.StreamName, r.Scope, r.TenantType, r.TenantKeyColumn, r.MaxAge, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.OnFull}
 }
 
 // StreamStatsRow is a row of system.stream_stats, with one field for each column. The linter
@@ -775,6 +777,64 @@ type ConsumerTenantsRow[V any] struct {
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumerTenantsRow[V]) Values() []V {
 	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DeadLetterCount, r.DeadLetterSizeBytes}
+}
+
+// SchedulesRow is a row of system.schedules, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type SchedulesRow[V any] struct {
+	SchemaName             V // schema_name STRING
+	ScheduleName           V // schedule_name STRING
+	Cron                   V // cron STRING
+	TimeZone               V // time_zone STRING
+	MaxSizeBytes           V // max_size_bytes UINT64
+	MaxInflight            V // max_inflight UINT64
+	AckWait                V // ack_wait INTERVAL
+	MaxDeliver             V // max_deliver UINT64
+	MaxDefer               V // max_defer UINT64
+	RetryDelayMin          V // retry_delay_min INTERVAL
+	RetryDelayMax          V // retry_delay_max INTERVAL
+	DeadLetterMaxAge       V // dead_letter_max_age Nullable(INTERVAL)
+	DeadLetterMaxSizeBytes V // dead_letter_max_size_bytes Nullable(UINT64)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r SchedulesRow[V]) Values() []V {
+	return []V{r.SchemaName, r.ScheduleName, r.Cron, r.TimeZone, r.MaxSizeBytes, r.MaxInflight, r.AckWait, r.MaxDeliver, r.MaxDefer, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes}
+}
+
+// ScheduleStatsRow is a row of system.schedule_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type ScheduleStatsRow[V any] struct {
+	SchemaName             V // schema_name STRING
+	ScheduleName           V // schedule_name STRING
+	State                  V // state STRING
+	PausedAt               V // paused_at Nullable(TIMESTAMP)
+	NextAt                 V // next_at Nullable(TIMESTAMP)
+	BlockedReason          V // blocked_reason Nullable(STRING)
+	LastScheduledAt        V // last_scheduled_at Nullable(TIMESTAMP)
+	SkippedCount           V // skipped_count UINT64
+	LastSkipReason         V // last_skip_reason Nullable(STRING)
+	WorkerCount            V // worker_count UINT64
+	PendingCount           V // pending_count UINT64
+	InflightCount          V // inflight_count UINT64
+	DeliveringCount        V // delivering_count UINT64
+	RetryWaitingCount      V // retry_waiting_count UINT64
+	DeferredCount          V // deferred_count UINT64
+	SizeBytes              V // size_bytes UINT64
+	UtilizationPct         V // utilization_pct FLOAT64
+	OldestPendingAge       V // oldest_pending_age Nullable(INTERVAL)
+	DeadLetterCount        V // dead_letter_count UINT64
+	DeadLetterSizeBytes    V // dead_letter_size_bytes UINT64
+	DeadLetterDroppedCount V // dead_letter_dropped_count UINT64
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r ScheduleStatsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.ScheduleName, r.State, r.PausedAt, r.NextAt, r.BlockedReason, r.LastScheduledAt, r.SkippedCount, r.LastSkipReason, r.WorkerCount, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.SizeBytes, r.UtilizationPct, r.OldestPendingAge, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount}
 }
 
 // JobsRow is a row of system.jobs, with one field for each column. The linter
@@ -1077,12 +1137,6 @@ var viewTable = [...]viewEntry{
 		{name: "max_size_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `max_size`, in bytes. `NULL` when there is no limit"},
 		{name: "max_size_per_tenant_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `max_size_per_tenant`, in bytes. `NULL` when there is no limit"},
 		{name: "on_full", typeName: "STRING", typ: sqltypes.String, description: "`'REJECT'` or `'DROP_OLDEST'`"},
-		{name: "cron", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The setting `cron`. `NULL` when it is not set"},
-		{name: "cron_time_zone", typeName: "STRING", typ: sqltypes.String, description: "The setting `cron_time_zone`"},
-		{name: "cron_next_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which the next tick is due. A time in the past means that the tick waits, because it cannot be emitted. `NULL` when `cron` is not set"},
-		{name: "cron_blocked_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Why the tick waits without being emitted: `'STREAM_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait"},
-		{name: "cron_last_scheduled_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The scheduled time of the last tick that was emitted. `NULL` when none has been emitted"},
-		{name: "cron_skipped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the ticks that were not emitted"},
 	}},
 	{name: "stream_stats", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1213,6 +1267,44 @@ var viewTable = [...]viewEntry{
 		{name: "blocked_ordering_key_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ordering keys that are stopped until the event before is settled"},
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
+	}},
+	{name: "schedules", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "schedule_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Schedule"},
+		{name: "cron", typeName: "STRING", typ: sqltypes.String, description: "The setting `cron`"},
+		{name: "time_zone", typeName: "STRING", typ: sqltypes.String, description: "The setting `time_zone`"},
+		{name: "max_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `max_size`, in bytes"},
+		{name: "max_inflight", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `max_inflight`"},
+		{name: "ack_wait", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `ack_wait`"},
+		{name: "max_deliver", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `max_deliver`"},
+		{name: "max_defer", typeName: "UINT64", typ: sqltypes.Uint64, description: "The setting `max_defer`"},
+		{name: "retry_delay_min", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `retry_delay_min`"},
+		{name: "retry_delay_max", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `retry_delay_max`"},
+		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
+		{name: "dead_letter_max_size_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit"},
+	}},
+	{name: "schedule_stats", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "schedule_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Schedule"},
+		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'ACTIVE'` (firing) or `'PAUSED'` (the automatic firing is paused)"},
+		{name: "paused_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which it was paused. `NULL` when it is not paused"},
+		{name: "next_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The next scheduled time. A time in the past means that the tick waits, because it cannot be added. `NULL` when no scheduled time comes"},
+		{name: "blocked_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Why the tick waits without being added: `'BUFFER_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait"},
+		{name: "last_scheduled_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The last scheduled time that the DB counted. `NULL` when it has counted none"},
+		{name: "skipped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the scheduled times for which no tick was added"},
+		{name: "last_skip_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Why no tick was added for the last skipped time: `'MISSED'` or `'STILL_RUNNING'`. `NULL` when no time was skipped"},
+		{name: "worker_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the connected `Consume` streams"},
+		{name: "pending_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks that wait for a delivery"},
+		{name: "inflight_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks in process: `delivering_count + retry_waiting_count + deferred_count`"},
+		{name: "delivering_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks in delivery (`'INFLIGHT'`)"},
+		{name: "retry_waiting_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks that wait for a redelivery (`'RETRY_WAITING'`)"},
+		{name: "deferred_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks that a `DEFER` made wait (`'DEFERRED'`)"},
+		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the ticks that are not settled, in bytes"},
+		{name: "utilization_pct", typeName: "FLOAT64", typ: sqltypes.Float64, description: "The use relative to `max_size` (0 to 100)"},
+		{name: "oldest_pending_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "How long the oldest tick that waits for a delivery has waited. `NULL` when no tick waits"},
+		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ticks in the DLQ now"},
+		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
+		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ"},
 	}},
 	{name: "jobs", access: AccessOwner, columns: []Column{
 		{name: "id", typeName: "UUID", typ: sqltypes.Uuid, description: "The ID of the job"},

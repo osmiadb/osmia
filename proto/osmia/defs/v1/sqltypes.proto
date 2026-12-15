@@ -126,6 +126,9 @@ enum ArgRule {
   // `Nullable(T)`
   // A type that allows NULL.
   ARG_RULE_NULLABLE = 14;
+  // the name of a Consumer, a Queue, or a Schedule
+  // The name of a Consumer, a Queue, or a Schedule, and not an expression.
+  ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE = 15;
 }
 
 // ResultRule is the type of a result that a rule gives from the arguments.

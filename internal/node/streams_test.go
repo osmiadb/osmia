@@ -656,10 +656,11 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 		series := func(name, objectType, object string) string {
 			return fmt.Sprintf(`%s{object_name=%q,object_type=%q,schema_name="public"}`, name, object, objectType)
 		}
-		// Each payload, "event N" or "later N", has 7 bytes.
-		limitsSize := 6 * len(eventPayload(t, limits.Schema, a, []byte("event 0")))
-		plainSize := 5 * len(eventPayload(t, plain.Schema, "", []byte("event 0")))
-		queueSize := len(eventPayload(t, q.Schema, "", bytes.Repeat([]byte{1}, 10)))
+		// Each payload, "event N" or "later N", has 7 bytes, and each event
+		// counts at least 64 bytes.
+		limitsSize := 6 * max(64, len(eventPayload(t, limits.Schema, a, []byte("event 0"))))
+		plainSize := 5 * max(64, len(eventPayload(t, plain.Schema, "", []byte("event 0"))))
+		queueSize := max(64, len(eventPayload(t, q.Schema, "", bytes.Repeat([]byte{1}, 10))))
 		for _, c := range []struct {
 			name, objectType, object, value string
 		}{

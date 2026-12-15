@@ -1102,7 +1102,7 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	if !deleted[ds[0].Pos] || !deleted[ds[1].Pos] || deleted[ds[2].Pos] || deleted[ds[3].Pos] {
 		t.Fatalf("the deleted positions are %v, want the positions of the 2 dropped events", deleted)
 	}
-	c.DeadLetterMaxSize = 10
+	c.DeadLetterMaxSize = 64
 	e.alter(t, c)
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	st = e.checkConsumer(t, c)

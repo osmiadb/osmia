@@ -126,6 +126,7 @@ func FuzzDecodeStreamEvent(f *testing.F) {
 		Payload:        []byte("payload"),
 	})
 	addValid(logentry.StreamEvent{EventID: [16]byte{0xff}})
+	addValid(logentry.StreamEvent{EventID: [16]byte{0xfe}, Seq: 3, HasTick: true, ScheduledAt: -1, Trigger: logentry.TickManual})
 	f.Add([]byte(nil))
 	f.Add([]byte{0xff, 0xff})
 

@@ -173,12 +173,6 @@ views {
   columns { name: "max_size_bytes" type: "UINT64" nullable: true description: "The setting `max_size`, in bytes. `NULL` when there is no limit" }
   columns { name: "max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
   columns { name: "on_full" type: "STRING" description: "`'REJECT'` or `'DROP_OLDEST'`" }
-  columns { name: "cron" type: "STRING" nullable: true description: "The setting `cron`. `NULL` when it is not set" }
-  columns { name: "cron_time_zone" type: "STRING" description: "The setting `cron_time_zone`" }
-  columns { name: "cron_next_at" type: "TIMESTAMP" nullable: true description: "The time at which the next tick is due. A time in the past means that the tick waits, because it cannot be emitted. `NULL` when `cron` is not set" }
-  columns { name: "cron_blocked_reason" type: "STRING" nullable: true description: "Why the tick waits without being emitted: `'STREAM_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait" }
-  columns { name: "cron_last_scheduled_at" type: "TIMESTAMP" nullable: true description: "The scheduled time of the last tick that was emitted. `NULL` when none has been emitted" }
-  columns { name: "cron_skipped_count" type: "UINT64" description: "The total number of the ticks that were not emitted" }
 }
 views {
   name: "stream_stats"
@@ -325,6 +319,48 @@ views {
   columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
+}
+views {
+  name: "schedules"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
+  columns { name: "cron" type: "STRING" description: "The setting `cron`" }
+  columns { name: "time_zone" type: "STRING" description: "The setting `time_zone`" }
+  columns { name: "max_size_bytes" type: "UINT64" description: "The setting `max_size`, in bytes" }
+  columns { name: "max_inflight" type: "UINT64" description: "The setting `max_inflight`" }
+  columns { name: "ack_wait" type: "INTERVAL" description: "The setting `ack_wait`" }
+  columns { name: "max_deliver" type: "UINT64" description: "The setting `max_deliver`" }
+  columns { name: "max_defer" type: "UINT64" description: "The setting `max_defer`" }
+  columns { name: "retry_delay_min" type: "INTERVAL" description: "The setting `retry_delay_min`" }
+  columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
+  columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
+  columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
+}
+views {
+  name: "schedule_stats"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "schedule_name" type: "STRING" description: "The name of the Schedule" }
+  columns { name: "state" type: "STRING" description: "`'ACTIVE'` (firing) or `'PAUSED'` (the automatic firing is paused)" }
+  columns { name: "paused_at" type: "TIMESTAMP" nullable: true description: "The time at which it was paused. `NULL` when it is not paused" }
+  columns { name: "next_at" type: "TIMESTAMP" nullable: true description: "The next scheduled time. A time in the past means that the tick waits, because it cannot be added. `NULL` when no scheduled time comes" }
+  columns { name: "blocked_reason" type: "STRING" nullable: true description: "Why the tick waits without being added: `'BUFFER_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait" }
+  columns { name: "last_scheduled_at" type: "TIMESTAMP" nullable: true description: "The last scheduled time that the DB counted. `NULL` when it has counted none" }
+  columns { name: "skipped_count" type: "UINT64" description: "The total number of the scheduled times for which no tick was added" }
+  columns { name: "last_skip_reason" type: "STRING" nullable: true description: "Why no tick was added for the last skipped time: `'MISSED'` or `'STILL_RUNNING'`. `NULL` when no time was skipped" }
+  columns { name: "worker_count" type: "UINT64" description: "The number of the connected `Consume` streams" }
+  columns { name: "pending_count" type: "UINT64" description: "The number of the ticks that wait for a delivery" }
+  columns { name: "inflight_count" type: "UINT64" description: "The number of the ticks in process: `delivering_count + retry_waiting_count + deferred_count`" }
+  columns { name: "delivering_count" type: "UINT64" description: "The number of the ticks in delivery (`'INFLIGHT'`)" }
+  columns { name: "retry_waiting_count" type: "UINT64" description: "The number of the ticks that wait for a redelivery (`'RETRY_WAITING'`)" }
+  columns { name: "deferred_count" type: "UINT64" description: "The number of the ticks that a `DEFER` made wait (`'DEFERRED'`)" }
+  columns { name: "size_bytes" type: "UINT64" description: "The size of the ticks that are not settled, in bytes" }
+  columns { name: "utilization_pct" type: "FLOAT64" description: "The use relative to `max_size` (0 to 100)" }
+  columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest tick that waits for a delivery has waited. `NULL` when no tick waits" }
+  columns { name: "dead_letter_count" type: "UINT64" description: "The number of the ticks in the DLQ now" }
+  columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the ticks that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
 }
 views {
   name: "jobs"
@@ -474,3 +510,9 @@ retired: "consumer_stats.blocked_ordering_keys"
 retired: "consumer_tenants.lag_count"
 retired: "consumer_tenants.blocked_ordering_keys"
 retired: "inflight"
+retired: "streams.cron"
+retired: "streams.cron_time_zone"
+retired: "streams.cron_next_at"
+retired: "streams.cron_blocked_reason"
+retired: "streams.cron_last_scheduled_at"
+retired: "streams.cron_skipped_count"

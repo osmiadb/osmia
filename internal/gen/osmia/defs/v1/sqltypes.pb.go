@@ -72,6 +72,9 @@ const (
 	// `Nullable(T)`
 	// A type that allows NULL.
 	ArgRule_ARG_RULE_NULLABLE ArgRule = 14
+	// the name of a Consumer, a Queue, or a Schedule
+	// The name of a Consumer, a Queue, or a Schedule, and not an expression.
+	ArgRule_ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE ArgRule = 15
 )
 
 // Enum value maps for ArgRule.
@@ -92,23 +95,25 @@ var (
 		12: "ARG_RULE_FLOAT64_LITERAL",
 		13: "ARG_RULE_KEY",
 		14: "ARG_RULE_NULLABLE",
+		15: "ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE",
 	}
 	ArgRule_value = map[string]int32{
-		"ARG_RULE_UNSPECIFIED":       0,
-		"ARG_RULE_ANY":               1,
-		"ARG_RULE_EQUALITY":          2,
-		"ARG_RULE_ORDER":             3,
-		"ARG_RULE_INTEGER_LITERAL":   4,
-		"ARG_RULE_ELEMENT":           5,
-		"ARG_RULE_SAME_ARRAY":        6,
-		"ARG_RULE_JSON_VALUE":        7,
-		"ARG_RULE_COLUMN":            8,
-		"ARG_RULE_CONSUMER_OR_QUEUE": 9,
-		"ARG_RULE_STREAM_OR_QUEUE":   10,
-		"ARG_RULE_STRING_LITERAL":    11,
-		"ARG_RULE_FLOAT64_LITERAL":   12,
-		"ARG_RULE_KEY":               13,
-		"ARG_RULE_NULLABLE":          14,
+		"ARG_RULE_UNSPECIFIED":                   0,
+		"ARG_RULE_ANY":                           1,
+		"ARG_RULE_EQUALITY":                      2,
+		"ARG_RULE_ORDER":                         3,
+		"ARG_RULE_INTEGER_LITERAL":               4,
+		"ARG_RULE_ELEMENT":                       5,
+		"ARG_RULE_SAME_ARRAY":                    6,
+		"ARG_RULE_JSON_VALUE":                    7,
+		"ARG_RULE_COLUMN":                        8,
+		"ARG_RULE_CONSUMER_OR_QUEUE":             9,
+		"ARG_RULE_STREAM_OR_QUEUE":               10,
+		"ARG_RULE_STRING_LITERAL":                11,
+		"ARG_RULE_FLOAT64_LITERAL":               12,
+		"ARG_RULE_KEY":                           13,
+		"ARG_RULE_NULLABLE":                      14,
+		"ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE": 15,
 	}
 )
 
@@ -700,7 +705,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x04type\x18\x01 \x01(\tH\x00R\x04type\x12/\n" +
 	"\x04rule\x18\x02 \x01(\x0e2\x19.osmia.defs.v1.ResultRuleH\x00R\x04rule\x12\x1a\n" +
 	"\bnullable\x18\x03 \x01(\bR\bnullableB\x04\n" +
-	"\x02of*\xfd\x02\n" +
+	"\x02of*\xa9\x03\n" +
 	"\aArgRule\x12\x18\n" +
 	"\x14ARG_RULE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fARG_RULE_ANY\x10\x01\x12\x15\n" +
@@ -717,7 +722,8 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x17ARG_RULE_STRING_LITERAL\x10\v\x12\x1c\n" +
 	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f\x12\x10\n" +
 	"\fARG_RULE_KEY\x10\r\x12\x15\n" +
-	"\x11ARG_RULE_NULLABLE\x10\x0e*\xf2\x02\n" +
+	"\x11ARG_RULE_NULLABLE\x10\x0e\x12*\n" +
+	"&ARG_RULE_CONSUMER_OR_QUEUE_OR_SCHEDULE\x10\x0f*\xf2\x02\n" +
 	"\n" +
 	"ResultRule\x12\x1b\n" +
 	"\x17RESULT_RULE_UNSPECIFIED\x10\x00\x12\x18\n" +

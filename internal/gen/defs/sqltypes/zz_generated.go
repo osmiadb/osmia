@@ -142,6 +142,9 @@ const (
 	// `Nullable(T)`
 	// A type that allows NULL.
 	ArgRuleNullable ArgRule = 14
+	// the name of a Consumer, a Queue, or a Schedule
+	// The name of a Consumer, a Queue, or a Schedule, and not an expression.
+	ArgRuleConsumerOrQueueOrSchedule ArgRule = 15
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -176,6 +179,8 @@ func (v ArgRule) String() string {
 		return "key"
 	case ArgRuleNullable:
 		return "nullable"
+	case ArgRuleConsumerOrQueueOrSchedule:
+		return "consumer_or_queue_or_schedule"
 	}
 	return ""
 }

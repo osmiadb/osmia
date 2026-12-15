@@ -3,6 +3,7 @@ package txn
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -57,6 +58,9 @@ type write struct {
 	// to another key, or that a delete removed. It is nil for a row that
 	// the transaction inserted, and for a key that is not the key of a row.
 	origin []byte
+	// onCommit gives the value that the commit writes in place of value,
+	// for a put of Tx.PutOnCommit. It is nil for any other write.
+	onCommit func(commitTime time.Time) ([]byte, error)
 }
 
 // newBuffer returns an empty buffer whose writes acct counts.

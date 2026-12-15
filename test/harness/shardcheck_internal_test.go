@@ -327,7 +327,7 @@ func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 	}
 }
 
-func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
+func TestCheckShardPlacementReportsMisplacedStreamAndScheduleState(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
@@ -374,6 +374,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	}
 	streamEndKey := keyspace.StreamEndKey(uint64(keepID))
 	streamMetaKey := keyspace.StreamShardStatsKey(uint64(keepID))
+	scheduleStateKey := keyspace.ScheduleStateKey(77)
 
 	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: []byte("a")})
 	if err != nil {
@@ -413,6 +414,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	honest[rightTenantShard].Tables[string(consWaitKey)] = ""
 	honest[shardmap.GlobalID].Tables[string(streamEndKey)] = "x"
 	honest[shardmap.GlobalID].Tables[string(streamMetaKey)] = "x"
+	honest[shardmap.GlobalID].Tables[string(scheduleStateKey)] = "x"
 	honest[shardmap.GlobalID].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
 	honest[rightTenantShard].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(tenantEvBytes)}}
 	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
@@ -467,6 +469,14 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 		l2 := baseLayers()
 		l2[shardmap.MetaID].Tables[string(streamMetaKey)] = "x"
 		assertSH1(t, CheckShardPlacement(l2, nil), "stream metadata key")
+	})
+
+	t.Run("schedule_state off the Global Shard", func(t *testing.T) {
+		for _, shard := range []string{shardmap.MetaID, "shard_1"} {
+			l := baseLayers()
+			l[shard].Tables[string(scheduleStateKey)] = "x"
+			assertSH1(t, CheckShardPlacement(l, nil), "schedule_state")
+		}
 	})
 
 	t.Run("misplaced stream events", func(t *testing.T) {

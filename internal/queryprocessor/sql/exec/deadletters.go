@@ -139,14 +139,18 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 }
 
 // insertDeadLetters runs the plan p of an INSERT INTO dead_letters(). It
-// gives the transaction one event for each row of the statement, in the
-// order of the rows: each row of VALUES, or each row of the query. Each
-// event goes to the DLQ of the Consumer or the Queue at the commit, which
-// gives it its sequence number and its times, and to no delivery. No read
-// of the transaction sees it. The count is the number of the events.
+// gives the transaction one event for each input row of the statement, in
+// the order of the rows, as writeEvents says: each row of VALUES, or each
+// row of the query. Each event goes to the DLQ of the Consumer or the Queue
+// at the commit, which gives it its sequence number and its times, and to
+// no delivery. No read of the transaction sees it. The count is the number
+// of the events.
 //
-// An error of the event of a row names the row by rowIndex when
-// p.RowIndexed says so.
+// The use of the definition of the events counts before the first row, so
+// a change of the definition after the snapshot is a conflict of the
+// transaction also when ON ROW ERROR SKIP skips every row. The statement
+// requires the Consumer or the Queue at the commit when it gave the
+// transaction an event.
 //
 // RETURNING gives one row for each event, as for an EMIT: an item that
 // reads _seq, _emitted_at, _visible_at, _dead_lettered_at, or _caused_by
@@ -154,63 +158,32 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 func (r *run) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
 	owner := deadLetterOwner(p.Target)
 	first := r.tx.Emits()
-	var ret eventReturning
+	var ret *eventReturning
 	if p.Items != nil {
-		ret = newEventReturning(p.Items, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct)
+		ret = new(newEventReturning(p.Items, p.Deferred, deadLetterCommitted, deadLetterCommittedValues, r.acct))
 	}
-	n := 0
-	one := func(row []types.Value) error {
+	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
+	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
 		op, values, err := r.deadLetterEvent(p, row, env)
 		if err != nil {
-			return err
+			return nil, false, err
 		}
 		if _, err := r.tx.InsertDeadLetter(owner, op); err != nil {
-			return err
+			return nil, false, err
 		}
-		if p.Items != nil {
-			if err := ret.add(values, env); err != nil {
-				return err
-			}
-		}
-		n++
-		return r.acct.Pass(0)
-	}
-	var err error
-	if p.Source == nil {
-		for _, exprs := range p.Rows {
-			row := make([]types.Value, len(exprs))
-			for j, x := range exprs {
-				if row[j], err = x.Eval(nil, env); err != nil {
-					break
-				}
-			}
-			if err == nil {
-				err = one(row)
-			}
-			if err != nil {
-				break
-			}
-		}
-	} else {
-		err = r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
-			return true, one(row)
-		})
-	}
+		return values, true, nil
+	})
 	if err != nil {
-		if p.RowIndexed {
-			return Result{}, atRow(&access.RowError{Row: n, Err: err})
-		}
 		return Result{}, err
 	}
-	if n > 0 {
+	if res.Count > 0 {
 		access.WroteDeadLetters(r.tx, owner)
 	}
-	if p.Items == nil {
-		return Result{Count: uint64(n)}, nil
-	}
-	res := Result{Count: uint64(n), Columns: p.Columns, Rows: ret.rows}
-	if ret.deferred {
-		res.Complete = ret.complete(first, env)
+	if ret != nil {
+		res.Columns, res.Rows = p.Columns, ret.rows
+		if ret.deferred {
+			res.Complete = ret.complete(first, env)
+		}
 	}
 	return res, nil
 }

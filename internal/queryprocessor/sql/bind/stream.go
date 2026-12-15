@@ -130,11 +130,18 @@ type Emit struct {
 	// _emitted_at, _visible_at, or _caused_by, whose values the commit
 	// gives: the statement evaluates it when the transaction commits.
 	Deferred []bool
-	// RowIndexed says that an error of an event names its row by rowIndex:
-	// a statement with two or more tuples of VALUES, or whose Query gives
-	// one event for each element of the array of a standalone FROM
-	// unnest(<parameter>), in the order of the array.
-	RowIndexed bool
+	// RowIndexed says that each input row of the statement has a position
+	// from 0: the statement has no FROM and one or more tuples of VALUES,
+	// or its Query gives one event for each element of the array of a
+	// standalone FROM unnest(<parameter>), in the order of the array.
+	// ErrorRowIndexed says that an error of an event names its input row by
+	// rowIndex: the statement has no FROM and two or more tuples of VALUES,
+	// or its Query gives the events of a standalone FROM unnest.
+	RowIndexed, ErrorRowIndexed bool
+	// OnRowErrorSkip says that the statement has ON ROW ERROR SKIP: it
+	// skips an input row whose event fails with an error of the row, and
+	// emits the events of the other rows.
+	OnRowErrorSkip bool
 }
 
 // Visible is when the events of an EMIT become visible.
@@ -516,18 +523,20 @@ var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog
 // takes Map(STRING, STRING), VISIBLE AT takes TIMESTAMP, and VISIBLE AFTER
 // takes INTERVAL. ON CONFLICT is REJECT when the statement does not write
 // it.
+//
+// ON ROW ERROR SKIP takes a statement whose input rows have positions
+// (Emit.RowIndexed), and fails with INVALID_REQUEST on another statement.
+// The value of a literal of a tuple of VALUES of a statement with ON ROW
+// ERROR SKIP that fails fails its row, and not the statement.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.Async {
 		return nil, notBuilt("this server does not build EMIT ASYNC INTO")
-	}
-	if s.OnRowErrorSkip {
-		return nil, notBuilt("this server does not build ON ROW ERROR SKIP")
 	}
 	st, err := b.useEvents(s.Stream, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}
-	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil}
+	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip}
 	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name, Tenant: st.Tenant}, Schema: st.Schema, Object: st.Object, As: st.Object, Reads: st.Reads}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
@@ -555,9 +564,15 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		if out.Rows, err = b.emitRows(s, t, targets, parts, partTargets); err != nil {
 			return nil, err
 		}
-		out.RowIndexed = len(s.Values) > 1
-	} else if out.Query, out.RowIndexed, err = b.emitQuery(s, t, targets, parts, partTargets); err != nil {
-		return nil, err
+		out.RowIndexed, out.ErrorRowIndexed = len(s.Values) > 0, len(s.Values) > 1
+	} else {
+		if out.Query, out.RowIndexed, err = b.emitQuery(s, t, targets, parts, partTargets); err != nil {
+			return nil, err
+		}
+		out.ErrorRowIndexed = out.RowIndexed
+	}
+	if s.OnRowErrorSkip && !out.RowIndexed {
+		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes an EMIT with one or more tuples of VALUES and no FROM, or an EMIT whose FROM is a standalone unnest(<parameter>) with no WHERE and no ORDER BY")
 	}
 	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
 		return nil, err
@@ -633,7 +648,10 @@ func (b *binder) emitRows(s *syntax.Emit, t Table, targets []int, parts []syntax
 	if len(s.Values) == 0 {
 		return [][]*Expr{tail}, nil
 	}
+	prev := b.deferRowLiteralErr
+	b.deferRowLiteralErr = s.OnRowErrorSkip
 	values, err := b.insertValues(s.Values, t, targets)
+	b.deferRowLiteralErr = prev
 	if err != nil {
 		return nil, err
 	}

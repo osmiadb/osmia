@@ -274,11 +274,17 @@ type InsertDeadLetters struct {
 	Rows [][]*Expr
 	// Query gives the rows of INSERT ... SELECT, or is nil.
 	Query *Query
-	// RowIndexed says that an error of an event names its row by rowIndex:
-	// a statement with two or more rows of VALUES, or whose Query gives one
-	// row for each element of the array of a standalone FROM
-	// unnest(<parameter>), in the order of the array.
-	RowIndexed bool
+	// RowIndexed says that each input row of the statement has a position
+	// from 0: the statement has VALUES, or its Query gives one row for each
+	// element of the array of a standalone FROM unnest(<parameter>), in the
+	// order of the array. ErrorRowIndexed says that an error of an event
+	// names its input row by rowIndex: the statement has two or more rows of
+	// VALUES, or its Query gives the rows of a standalone FROM unnest.
+	RowIndexed, ErrorRowIndexed bool
+	// OnRowErrorSkip says that the statement has ON ROW ERROR SKIP: it
+	// skips an input row whose event fails with an error of the row, and
+	// puts the events of the other rows in the DLQ.
+	OnRowErrorSkip bool
 	// Returning holds the items of RETURNING, which read the row of the
 	// event in the DLQ: the columns of catalog.DeadLetterSystemColumns and
 	// then the columns of the events.
@@ -316,16 +322,16 @@ var deadLetterCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, cata
 // transaction; it names no generated column. It also writes the system
 // columns of DeadLetterWritable, whose values the statement checks when it
 // runs. Another system column of the DLQ fails with INVALID_REQUEST. ON
-// CONFLICT fails with INVALID_REQUEST, and ON ROW ERROR SKIP with
-// UNIMPLEMENTED.
+// CONFLICT fails with INVALID_REQUEST. ON ROW ERROR SKIP takes a statement
+// whose input rows have positions (InsertDeadLetters.RowIndexed), and fails
+// with INVALID_REQUEST on another statement; the value of a literal of a
+// row of VALUES that fails then fails its row, and not the statement.
 func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	switch {
 	case s.OnConflict != nil:
 		return nil, dberr.New(reasons.InvalidRequest, "INSERT INTO dead_letters() takes no ON CONFLICT; the DLQ gives each event a new event ID")
 	case b.job:
 		return nil, dberr.New(reasons.InvalidRequest, "START JOB takes no INSERT INTO dead_letters(); send the statement with ExecuteTx or Transaction")
-	case s.OnRowErrorSkip:
-		return nil, notBuilt("this server does not build ON ROW ERROR SKIP")
 	}
 	name, err := deadLetterName(s.DeadLetters)
 	if err != nil {
@@ -348,16 +354,24 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &InsertDeadLetters{Target: *src, Table: t}
+	out := &InsertDeadLetters{Target: *src, Table: t, OnRowErrorSkip: s.OnRowErrorSkip}
 	if s.Query != nil {
 		if out.Query, out.RowIndexed, _, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
 			return nil, err
 		}
+		out.ErrorRowIndexed = out.RowIndexed
 	} else {
-		if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
+		prev := b.deferRowLiteralErr
+		b.deferRowLiteralErr = s.OnRowErrorSkip
+		out.Rows, err = b.insertValues(s.Values, t, targets)
+		b.deferRowLiteralErr = prev
+		if err != nil {
 			return nil, err
 		}
-		out.RowIndexed = len(s.Values) > 1
+		out.RowIndexed, out.ErrorRowIndexed = true, len(s.Values) > 1
+	}
+	if s.OnRowErrorSkip && !out.RowIndexed {
+		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes an INSERT INTO dead_letters() with VALUES, or whose SELECT reads a standalone unnest(<parameter>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT")
 	}
 	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
 		return nil, err

@@ -1,0 +1,91 @@
+//go:build osmiatest
+
+package adjudicator
+
+import "github.com/osmiadb/osmia/internal/format/keyspace"
+
+// The breaks of the defect switches that take more than one line. The caller
+// checks the switch, and the release build has a stub of each function.
+
+// forgetQueue deletes only the events of t, a tenant of c, that wait for a
+// delivery in the band in the Stream, as a SEEK with defectSeekKeepsReceipts
+// does: the events in process keep their state and their deadlines.
+func (r *streamRun) forgetQueue(c *runConsumer, t *runCTenant) bool {
+	span, err := keyspace.ConsumerPendingSpan(c.id, t.tenant, keyspace.BandInStream)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	t.pending(keyspace.BandInStream).Truncate()
+	t.scans[pendingWindow] = nil
+	r.kv.clearRange(span)
+	t.stats.InStream.PendingCount, t.stats.InStream.OldestPendingAt = 0, 0
+	part := string(t.part)
+	c.skips[part], c.touched[part], c.notify = nil, true, true
+	return true
+}
+
+// keptInProcess reports whether the event id of t, a tenant of c, is in
+// process, for the backfill of a SEEK with defectSeekKeepsReceipts: the SEEK
+// kept the state of the events in process, so the backfill does not give
+// them again. ok is false when the run does not have the state of the event.
+func (r *streamRun) keptInProcess(c *runConsumer, t *runCTenant, id [16]byte) (held, ok bool, err error) {
+	inflight, err := keyspace.ConsumerInflightKey(c.id, t.tenant, id)
+	if err != nil {
+		return false, false, err
+	}
+	_, held, ok = r.kv.lookup(inflight)
+	return held, ok, nil
+}
+
+// redeliverAcked makes the event id of t, a tenant of c, in process in the
+// band b with the record f, wait for a redelivery that is due at once, in
+// place of the ACK that ends its delivery, with defectRedeliversAcked. old
+// is the record before the settlement.
+func (r *streamRun) redeliverAcked(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight, old *keyspace.ConsumerInflight) {
+	f.State, f.DueAt = keyspace.StateRetryWaiting, r.now
+	r.putActive(c, t, b, id, f, old)
+	c.notify = true
+}
+
+// skipWhenFull counts the times of the firing f of the Schedule id up to
+// latest, count of them, as missed, with defectSkipsWhenBufferFull, when the
+// ticks that are not settled leave no room for a tick. fd is the firing of
+// the catalog.
+func (r *streamRun) skipWhenFull(id uint64, f *runFiring, fd ScheduleFiring, latest int64, count uint64) {
+	r.skip(id, f, latest, count, 0)
+	r.putFiring(f)
+	r.leaveAfter(fd, latest)
+}
+
+// maxBacklogTicks bounds the ticks of one firing with
+// defectFiresOverdueBacklog.
+const maxBacklogTicks = 100
+
+// overdueTicks returns the times of the firing fd after base up to latest,
+// at most maxBacklogTicks of them, as the ticks of one firing with
+// defectFiresOverdueBacklog.
+func overdueTicks(fd ScheduleFiring, base, latest int64) (times []int64) {
+	for at := base; len(times) < maxBacklogTicks; {
+		next, ok := fd.Cron.Next(at)
+		if !ok || next > latest {
+			break
+		}
+		times, at = append(times, next), next
+	}
+	return times
+}
+
+// blockingTick makes the tick id with the sequence number seq, which TRIGGER
+// SCHEDULE or REDRIVE gave the Schedule sched, the last tick of its firing,
+// with defectRedriveOrManualBlocks. It returns false when the run does not
+// have what it needs.
+func (r *streamRun) blockingTick(sched uint64, id [16]byte, seq uint64) bool {
+	f, ok := r.firing(sched)
+	if !ok {
+		return false
+	}
+	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, seq
+	r.putFiring(f)
+	return true
+}

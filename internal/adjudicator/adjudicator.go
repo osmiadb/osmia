@@ -907,7 +907,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		mutations = append(out, streams...)
 	}
 	if req.Finalize != nil {
-		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, Emits: run.emits})
+		more, err := req.Finalize(commitrequest.Finalized{CommitTime: now, Emits: run.str.emits})
 		if err != nil {
 			return commitrequest.Answer{}, false, err
 		}
@@ -926,13 +926,13 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	a.bitmaps.commit(lsn, req.Mutations, updates)
 	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
-	if len(updates) > 0 || len(run.writes) > 0 {
-		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(run.writes))
+	if len(updates) > 0 || len(run.kv.writes) > 0 {
+		allWrites := make([]commitrequest.Range, 0, len(req.Writes)+len(updates)+len(run.kv.writes))
 		allWrites = append(allWrites, req.Writes...)
 		for _, u := range updates {
 			allWrites = append(allWrites, commitrequest.Point(u.key))
 		}
-		writes = append(allWrites, run.writes...)
+		writes = append(allWrites, run.kv.writes...)
 	}
 	a.history.add(lsn, writes)
 	if req.ChangesCatalog {
@@ -944,7 +944,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, Emits: run.emits, Deliveries: run.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off
@@ -978,7 +978,7 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				}
 				a.waits.done(ticket)
 				a.streams.commit(ticket.LSN(), nil, run)
-				a.history.add(ticket.LSN(), run.writes)
+				a.history.add(ticket.LSN(), run.kv.writes)
 				a.metrics.TxHistorySize(a.history.size)
 			}
 			if done {
@@ -1041,7 +1041,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 			}
 			last = ticket
 			a.streams.commit(ticket.LSN(), nil, run)
-			a.history.add(ticket.LSN(), run.writes)
+			a.history.add(ticket.LSN(), run.kv.writes)
 			a.metrics.TxHistorySize(a.history.size)
 		}
 	}

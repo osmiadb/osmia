@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -80,9 +81,7 @@ func (e *consumerEnv) dropStreamCache() {
 	c := &e.a.streams
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items, c.loose = map[string]*streamItem{}, map[string]*streamItem{}
-	c.head, c.tail, c.bytes = nil, nil, 0
-	c.floor = e.j.last
+	c.cache = kvcache.New(e.j.last, c.maxBytes)
 }
 
 // The Adjudicator counts the deliveries, the settlements, the expiries, and

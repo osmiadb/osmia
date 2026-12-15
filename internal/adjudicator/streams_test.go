@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -88,10 +89,7 @@ type streamEnv struct {
 func newStreamEnv(cacheBytes int64) *streamEnv {
 	j := newJournal(0)
 	e := &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}
-	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange})
-	if cacheBytes > 0 {
-		e.a.streams.maxBytes = cacheBytes
-	}
+	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, MaxStreamCacheBytes: cacheBytes})
 	return e
 }
 
@@ -685,8 +683,8 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 				checkEmits(t, ops, ans, fx.ignored)
 				e.check(t, model)
 			}
-			if e.a.streams.bytes > e.a.streams.maxBytes {
-				t.Fatalf("the cache holds %d bytes, more than its budget of %d", e.a.streams.bytes, e.a.streams.maxBytes)
+			if e.a.streams.cache.Bytes() > e.a.streams.maxBytes {
+				t.Fatalf("the cache holds %d bytes, more than its budget of %d", e.a.streams.cache.Bytes(), e.a.streams.maxBytes)
 			}
 			for _, what := range []string{"promotions", "cancel", "ignored", "RECEIPT_INVALID", "NAMED_EVENT_EXISTS", "BUFFER_FULL", "TENANT_QUOTA_EXCEEDED"} {
 				if seen[what] == 0 {
@@ -1005,9 +1003,7 @@ func TestAnExpiryReadsMoreThanOneWindowOfTheOldestEvents(t *testing.T) {
 		e.clk.add(time.Microsecond)
 	}
 	e.a.streams.mu.Lock()
-	e.a.streams.items = map[string]*streamItem{}
-	e.a.streams.head, e.a.streams.tail, e.a.streams.bytes = nil, nil, 0
-	e.a.streams.floor = e.j.last
+	e.a.streams.cache = kvcache.New(e.j.last, e.a.streams.maxBytes)
 	e.a.streams.mu.Unlock()
 	e.clk.add(2 * time.Second)
 	ops := []commitrequest.StreamOp{e.emit(1, "a", 10, lim)}
@@ -1046,12 +1042,12 @@ func TestTheCacheOfTheStreamsKeepsItsBudget(t *testing.T) {
 		e.mustCommit(t, ops...)
 		m = next
 		e.clk.add(10 * time.Millisecond)
-		if e.a.streams.bytes > smallStreamCacheBytes {
-			t.Fatalf("step %d: the cache holds %d bytes, more than %d", i, e.a.streams.bytes, smallStreamCacheBytes)
+		if e.a.streams.cache.Bytes() > smallStreamCacheBytes {
+			t.Fatalf("step %d: the cache holds %d bytes, more than %d", i, e.a.streams.cache.Bytes(), smallStreamCacheBytes)
 		}
 	}
 	e.check(t, m)
-	if e.a.streams.floor == 0 {
+	if e.a.streams.cache.Floor(false) == 0 {
 		t.Fatal("the cache dropped no item")
 	}
 }
@@ -1254,9 +1250,7 @@ func TestAPromotionReadsWhatItNeedsInFewRounds(t *testing.T) {
 		e.mustCommit(t, ops...)
 	}
 	e.a.streams.mu.Lock()
-	e.a.streams.items = map[string]*streamItem{}
-	e.a.streams.head, e.a.streams.tail, e.a.streams.bytes = nil, nil, 0
-	e.a.streams.floor = e.j.last
+	e.a.streams.cache = kvcache.New(e.j.last, e.a.streams.maxBytes)
 	e.a.streams.mu.Unlock()
 	e.clk.add(2 * time.Second)
 	decisions := e.clk.readCount()

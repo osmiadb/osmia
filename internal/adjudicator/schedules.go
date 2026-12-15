@@ -50,33 +50,6 @@ import (
 // and that no tick took, as a ScheduleFire that adds no tick would, and
 // ends a wait.
 
-// The defects of the test-only build in the automatic firing. With
-// defectFiresBeforeScheduledAt, a firing with no time that passed adds a
-// tick for the next time, before it comes. With defectReplaysLastScheduled,
-// a firing that adds a tick does not move the last counted time, so the
-// next firing adds a tick for the same time again. With
-// defectFiresOverdueBacklog, a firing adds a tick for each time that passed,
-// and counts none as missed. With defectSkipsWhenBufferFull, a firing with
-// no room counts the times as missed in place of waiting. With
-// defectFiresWhilePaused, a firing ignores the pause. With
-// defectFiresWhileStillRunning, a firing ignores the last tick that is not
-// settled. With defectRedriveOrManualBlocks, a tick of TRIGGER SCHEDULE or
-// of REDRIVE becomes the last tick of the firing, which holds the next
-// firing back.
-const (
-	defectFiresBeforeScheduledAt = "schedule_fires_before_scheduled_at"
-	defectReplaysLastScheduled   = "schedule_replays_last_scheduled_at"
-	defectFiresOverdueBacklog    = "schedule_fires_overdue_backlog"
-	defectSkipsWhenBufferFull    = "schedule_skips_when_buffer_full"
-	defectFiresWhilePaused       = "schedule_fires_while_paused"
-	defectFiresWhileStillRunning = "schedule_fires_while_still_running"
-	defectRedriveOrManualBlocks  = "schedule_redrive_or_manual_blocks_still_running"
-)
-
-// maxBacklogTicks bounds the ticks of one firing with
-// defectFiresOverdueBacklog.
-const maxBacklogTicks = 100
-
 // ScheduleFiring is the automatic firing of a Schedule, as one catalog
 // version has it: the parsed cron expression in its time zone, whether
 // PAUSE SCHEDULE stopped it, and its anchor in microseconds since the Unix
@@ -114,7 +87,7 @@ func (r *streamRun) firing(id uint64) (*runFiring, bool) {
 		return f, true
 	}
 	key := keyspace.ScheduleStateKey(id)
-	v, found, ok := r.lookup(key)
+	v, found, ok := r.kv.lookup(key)
 	if !ok {
 		return nil, false
 	}
@@ -185,7 +158,7 @@ func (r *streamRun) stillRunning(id uint64, st keyspace.ScheduleState) (running,
 		r.err = err
 		return false, false
 	}
-	v, found, ok := r.lookup(key)
+	v, found, ok := r.kv.lookup(key)
 	if !ok || !found {
 		return false, ok
 	}
@@ -201,12 +174,12 @@ func (r *streamRun) stillRunning(id uint64, st keyspace.ScheduleState) (running,
 // of the run, as the package documentation says. It does nothing when the
 // catalog of the run has no such Schedule.
 func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
-	def, found := r.set.Consumer(op.Schedule)
+	def, found := r.con.set.Consumer(op.Schedule)
 	if !found || !def.Limits.IsSchedule || def.Stream != logentry.StreamID(op.Schedule) {
 		return nil
 	}
 	fd := def.Firing
-	if fd.Paused && !consumerDefect(defectFiresWhilePaused) {
+	if fd.Paused && !defectOn(defectFiresWhilePaused) {
 		return nil
 	}
 	s := r.stream(def.Stream)
@@ -216,7 +189,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	}
 	base := baseline(fd.AnchorMicros, f.state)
 	count, latest := fd.Cron.Advance(base, r.now)
-	if count == 0 && consumerDefect(defectFiresBeforeScheduledAt) {
+	if count == 0 && defectOn(defectFiresBeforeScheduledAt) {
 		if next, ok := fd.Cron.Next(base); ok {
 			count, latest = 1, next
 		}
@@ -231,7 +204,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	if !ok {
 		return nil
 	}
-	if running && !consumerDefect(defectFiresWhileStillRunning) {
+	if running && !defectOn(defectFiresWhileStillRunning) {
 		r.skip(op.Schedule, f, latest, count-1, 1)
 		f.state.BlockedReason = keyspace.BlockedNone
 		r.putFiring(f)
@@ -243,10 +216,8 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	}
 	tick := logentry.StreamEvent{HasTick: true, Trigger: logentry.TickCron}
 	if _, used := s.shard.Events(); !fits(used, tick.Size(), def.Limits.MaxSize) {
-		if consumerDefect(defectSkipsWhenBufferFull) {
-			r.skip(op.Schedule, f, latest, count, 0)
-			r.putFiring(f)
-			r.leaveAfter(fd, latest)
+		if defectOn(defectSkipsWhenBufferFull) {
+			r.skipWhenFull(op.Schedule, f, fd, latest, count)
 			return nil
 		}
 		if f.state.BlockedReason != keyspace.BlockedBufferFull {
@@ -256,27 +227,20 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 		return nil
 	}
 	times := []int64{latest}
-	if consumerDefect(defectFiresOverdueBacklog) && count > 1 {
-		times = times[:0]
-		for at := base; len(times) < maxBacklogTicks; {
-			next, ok := fd.Cron.Next(at)
-			if !ok || next > latest {
-				break
-			}
-			times, at = append(times, next), next
-		}
+	if defectOn(defectFiresOverdueBacklog) && count > 1 {
+		times = overdueTicks(fd, base, latest)
 		count = uint64(len(times))
 	}
 	for _, at := range times {
 		tick.EventID, tick.ScheduledAt = [16]byte(r.c.newID()), at
-		if err := r.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}); err != nil || r.missing || r.err != nil {
+		if err := r.emit(commitrequest.StreamEmit{Stream: def.Stream, Name: def.Name, Limits: def.Limits, Event: tick}); err != nil || r.kv.missing || r.err != nil {
 			return err
 		}
 	}
-	emitted := r.emits[len(r.emits)-1]
+	emitted := r.str.emits[len(r.str.emits)-1]
 	had, last := f.state.HasLastScheduled, f.state.LastScheduledMicros
 	r.skip(op.Schedule, f, latest, count-uint64(len(times)), 0)
-	if consumerDefect(defectReplaysLastScheduled) {
+	if defectOn(defectReplaysLastScheduled) {
 		f.state.HasLastScheduled, f.state.LastScheduledMicros = had, last
 	}
 	f.state.BlockedReason = keyspace.BlockedNone
@@ -341,22 +305,5 @@ func (r *streamRun) tickLeft(id, seq uint64) bool {
 		f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = false, [16]byte{}, 0
 		r.putFiring(f)
 	}
-	return true
-}
-
-// blockingTick makes the tick id with the sequence number seq, which TRIGGER
-// SCHEDULE or REDRIVE gave the Schedule sched, the last tick of its firing,
-// with defectRedriveOrManualBlocks. It returns false when the run does not
-// have what it needs.
-func (r *streamRun) blockingTick(sched uint64, id [16]byte, seq uint64) bool {
-	if !consumerDefect(defectRedriveOrManualBlocks) {
-		return true
-	}
-	f, ok := r.firing(sched)
-	if !ok {
-		return false
-	}
-	f.state.HasLastAutoTick, f.state.LastAutoTickID, f.state.LastAutoTickSeq = true, id, seq
-	r.putFiring(f)
 	return true
 }

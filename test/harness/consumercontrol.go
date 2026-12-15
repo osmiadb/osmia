@@ -2,8 +2,11 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -29,11 +32,14 @@ import (
 //     state once more.
 //
 // The controller also pauses c_idle, which no worker takes, at its start,
-// and never resumes it, so that it stays paused through the kill or the
-// stop at the end of the life and through the recovery of the next life.
-// After the workers of the load end, the controller resumes each target of
-// pauseTargets, so that the workers of the Consumers take what the targets
-// held. The last life reads the state of every Consumer and every Queue.
+// so that it stays paused through a kill of the server in the middle of the
+// load and through the recovery of the next life. After the workers of the
+// load end, the controller resumes each target of pauseTargets, so that the
+// workers of the Consumers take what the targets held, and then c_idle, so
+// that a run without a kill ends with the catalog of the serial run. A
+// PAUSE or a RESUME that found no server to connect to did not run, so a
+// target that a kill left paused stays known as paused. The last life reads
+// the state of every Consumer and every Queue.
 //
 // The controller records each PAUSE and RESUME that it sends in the record
 // of the Consumers (ControlRecord). Its batches and Queries go to the
@@ -87,7 +93,7 @@ var pauseTargets = []pauseTarget{
 	{kind: kindQueue, name: gqueueName, stream: gqueueName},
 }
 
-// idleTarget is c_idle, which the controller pauses for the whole run.
+// idleTarget is c_idle, which the controller pauses for the whole load.
 var idleTarget = pauseTarget{kind: kindConsumer, name: cwIdleName}
 
 // The pace of the controller. pauseCycles is the most cycles of a life,
@@ -188,7 +194,7 @@ func runPauseController(ctx context.Context, addr string, life, w int, seed Seed
 	for !loadDone.Load() {
 		<-clock.NewTimer(clock.Real{}, pauseGap).C()
 	}
-	for _, t := range pauseTargets {
+	for _, t := range append(slices.Clone(pauseTargets), idleTarget) {
 		if _, err := pc.control(ctx, actionResume, t); err != nil {
 			return err
 		}
@@ -261,6 +267,9 @@ func sendControl(ctx context.Context, db interface {
 	o, _, reason, oerr := outcomeOf(err)
 	if oerr != nil {
 		return nil, fmt.Errorf("worker %d: %s %s %s: %w", w, action, kind, name, oerr)
+	}
+	if dial := (*net.OpError)(nil); errors.As(err, &dial) && dial.Op == "dial" {
+		o = Fail
 	}
 	r.Outcome, r.Reason = o, reason
 	if err != nil {

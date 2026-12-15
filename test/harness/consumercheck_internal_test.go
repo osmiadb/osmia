@@ -2333,6 +2333,24 @@ func TestTheChecksOfTheConsumersTakeNoStateAfterAnUnknownResume(t *testing.T) {
 	}
 }
 
+// A RESUME that did not run keeps the window of the PAUSE before it, and
+// a read in a later life of the server finds the target paused.
+func TestTheChecksOfTheConsumersKeepAPauseThroughAResumeThatDidNotRun(t *testing.T) {
+	h := newPauseHistory(t)
+	h.control(actionPause, OK, true)
+	h.read(0, statePaused, TimestampValue(1, 0))
+	h.control(actionResume, Fail, false)
+	h.emitted(1)
+	h.delivered(1, 0, "", 1, 11, 1)
+	h.read(1, statePaused, TimestampValue(2, 0))
+	vs := h.pauseViolations()
+	expectOnly(t, vs, "EV-10", "every send of the batch of the event started after the PAUSE answered")
+	expectOnly(t, vs, "EV-10", "in the same paused window")
+	if n := h.c.consumers.scenes[ScenePausedAcrossRestart]; n != 1 {
+		t.Errorf("the history has %d scenes of %s, want 1", n, ScenePausedAcrossRestart)
+	}
+}
+
 func TestTheChecksOfTheConsumersReportAReadOfAPausedTargetAsActive(t *testing.T) {
 	h := newPauseHistory(t)
 	h.control(actionPause, OK, true)

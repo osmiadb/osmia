@@ -16,8 +16,9 @@ import (
 // checkConsumerEnds. They place each request by its start and its end in the
 // history and in the record of the Consumers, and need no clock. A PAUSE
 // that succeeded opens a paused window of its target, from the record of its
-// answer up to the next RESUME of the target that the controller sent; a
-// RESUME that is in flight when the PAUSE answers opens no window.
+// answer up to the next RESUME of the target that the controller sent and
+// that did not fail without running; a RESUME that is in flight when the
+// PAUSE answers opens no window.
 //
 //   - EV-10: no delivery that a worker got before the RESUME of a window was
 //     sent was decided after the PAUSE answered. The checks know that a
@@ -152,7 +153,7 @@ func (c *txChecker) checkControls(target string, recs []ConsumeRecord) ([]*pause
 		case pause && r.Outcome == OK && open == nil:
 			w := &pauseWindow{target: target, life: rc.Life, from: rc.Index, fromAt: rc.At, to: math.MaxInt, toAt: math.MaxInt}
 			for _, o := range recs[k+1:] {
-				if o.Control.Action == actionResume {
+				if o.Control.Action == actionResume && o.Control.Outcome != Fail {
 					w.to, w.toAt = min(w.to, o.Control.Before), min(w.toAt, o.Control.Invoked)
 				}
 			}
@@ -160,7 +161,7 @@ func (c *txChecker) checkControls(target string, recs []ConsumeRecord) ([]*pause
 				open = w
 				windows = append(windows, w)
 			}
-		case !pause:
+		case !pause && r.Outcome != Fail:
 			open = nil
 		}
 		if known {

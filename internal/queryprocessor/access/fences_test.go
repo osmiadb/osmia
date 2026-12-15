@@ -111,7 +111,8 @@ func tenantOf(values []types.Value, base int) string {
 
 // A read of every tenant leaves out the tenants of its FencedSet: the
 // visible events, which it reads in the ranges between the fenced tenants,
-// the scheduled events, the unsettled events, and the DLQ. A read of one
+// the scheduled events, the unsettled events by sequence number, by state,
+// and by ordering key, and the DLQ. A read of one
 // tenant has no FencedSet.
 func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 	kt := func(id string) keyspace.Tenant { return keyspace.ForTenant(typestest.TenantTypeID, id) }
@@ -161,22 +162,33 @@ func TestAReadOfEveryTenantLeavesTheFencedTenantsOut(t *testing.T) {
 		t.Errorf("the scheduled events of every tenant are of %v, want b", tenants)
 	}
 
-	es := []modelEvent{{seq: 1}, {seq: 2, state: keyspace.StateDelivering, due: 5}}
+	es := []modelEvent{{seq: 1, key: "k"}, {seq: 2, state: keyspace.StateDelivering, due: 5, key: "k"}}
 	un := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	putUnsettled(t, un, kt("acme"), 0, 1000, es)
 	putUnsettled(t, un, kt("beta"), 1, 2000, es)
 	putUnsettled(t, un, kt("cork"), 2, 3000, es)
 	putFences(t, un, typestest.TenantTypeID, "beta")
 	o := UnsettledOwner{ID: unsettledConsumerID, Stream: pageStreamID, Events: testEvents}
-	clear(tenants)
-	if _, err := ScanUnsettled(noReadTxn{streamMemTxn: un, t: t}, pageStatement(t), o, true, keyspace.Tenant{}, UnsettledRange{AllStates: true, Fenced: fencedOf(t, un)}, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
-		tenants[tenantOf(v, len(catalog.UnsettledSystemColumns()))] = true
-		return PageContinue, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(tenants) != 2 || !tenants["acme"] || !tenants["cork"] {
-		t.Errorf("the unsettled events of every tenant are of %v, want acme and cork", tenants)
+	fenced := fencedOf(t, un)
+	for _, rng := range []UnsettledRange{
+		{AllStates: true, Fenced: fenced},
+		{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering}, Fenced: fenced},
+		{Index: UnsettledByOrderingKey, OrderingKeys: []string{"k"}, AllStates: true, Fenced: fenced},
+	} {
+		events := map[string]int{}
+		if _, err := ScanUnsettled(noReadTxn{streamMemTxn: un, t: t}, pageStatement(t), o, true, keyspace.Tenant{}, rng, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
+			events[tenantOf(v, len(catalog.UnsettledSystemColumns()))]++
+			return PageContinue, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := 2
+		if rng.Index == UnsettledByState {
+			want = 1
+		}
+		if len(events) != 2 || events["acme"] != want || events["cork"] != want {
+			t.Errorf("the unsettled events of every tenant by the index %d are of %v, want %d of acme and of cork", rng.Index, events, want)
+		}
 	}
 
 	dlq, d := newDLQTxn(t, 10, kt("a"), kt("b"))

@@ -26,13 +26,10 @@ func init() { register((*run).deadLetterScan) }
 // the scan as its source. A read of every tenant checks the fences of the
 // tenants first, and leaves the fenced tenants out (fenced_tenants.go).
 func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types.Value, out emit) error {
-	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env)
-	if err != nil || !ok {
+	every, kt, tenantOK := deadLetterTenant(n, left, env)
+	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
+	if err != nil || !ok || !tenantOK {
 		return err
-	}
-	every, kt, ok := deadLetterTenant(n, left, env)
-	if !ok || fenced.Fenced(kt) {
-		return nil
 	}
 	rng, ok := deadLetterRange(n.Keys, left, env)
 	if !ok {

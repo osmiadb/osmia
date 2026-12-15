@@ -200,6 +200,40 @@ func TestCrossTenantFencedQueriesReadNoFencedTenant(t *testing.T) {
 	})
 }
 
+// A CROSS TENANT query of the visible, scheduled, and unsettled events, and
+// of the DLQ, whose WHERE lists the tenants with IN, has, or IS NOT
+// DISTINCT FROM gives no event of a fenced tenant that the list leaves out
+// to the rest of the query: a correlated subquery and the other terms of
+// WHERE read the events of the listed tenants alone. Without EXCLUDING FENCED the query reads as if no tenant were
+// fenced, and with it, a term that fails on the events of the fenced
+// tenant b does not run on them.
+func TestCrossTenantFencedListedTenantsGiveNoEventOfAFencedTenant(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("TestCrossTenantFencedQueriesReadNoFencedTenant runs the queries on each entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("a CROSS TENANT query runs with Query alone, and the setup and the fences are batches"),
+		run: func(t *testing.T, c combination) {
+			cl := crossFencedServer(t, c)
+			for _, from := range []string{"cf_s", "scheduled_events(cf_s)", "unsettled_events(cf_q)", "dead_letters(cf_q)"} {
+				for _, list := range []string{"s.tn IN ('a', 'd')", "has(ARRAY['a', 'd'], s.tn)", "s.tn IS NOT DISTINCT FROM 'a'"} {
+					want := cl.rows(t, "CROSS TENANT SELECT s.tn, s.n FROM "+from+" AS s WHERE "+list+" ORDER BY s.tn, s.n")
+					if len(want) == 0 {
+						t.Fatalf("the events of %s WHERE %s are none", from, list)
+					}
+					for _, sql := range []string{
+						// The events of b, whose n is 2 or -2, divide by zero.
+						"CROSS TENANT EXCLUDING FENCED SELECT s.tn, s.n FROM " + from + " AS s WHERE 1 / (s.n * s.n - 4) IS NOT NULL AND " + list + " ORDER BY s.tn, s.n",
+						"CROSS TENANT SELECT s.tn, s.n FROM " + from + " AS s WHERE EXISTS (SELECT 1 FROM cf_t AS i WHERE i.tn = s.tn) AND " + list + " ORDER BY s.tn, s.n",
+					} {
+						t.Run(sql, func(t *testing.T) { sameCrossRows(t, sql, cl.rows(t, sql), want) })
+					}
+				}
+			}
+		},
+	})
+}
+
 // A CROSS TENANT query of a table whose rows a seal moved into .cpart files
 // fails with TENANT_FENCED when it reads a fenced tenant whose rows are in
 // the files, and CROSS TENANT EXCLUDING FENCED gives, in a scan and in a

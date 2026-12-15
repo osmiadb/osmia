@@ -4,6 +4,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -20,9 +21,13 @@ import (
 // subquery runs for each row of the query that encloses it, with the
 // tenant of that row. The fences are those of the transaction of the
 // statement, which holds the snapshot of each Data Shard that the read
-// reads (access.ReadFencedTenants). A read of the tenants of a list reads
-// the fence of each of them, on its Data Shard, and another read reads the
-// fences of every tenant of its type, which the statement then keeps. A
+// reads (access.ReadFencedTenants). A read that reads the tenants of a list
+// alone reads the fence of each of them, on its Data Shard, and another
+// read reads the fences of every tenant of its type, which the statement
+// then keeps. A scan of the events of every tenant is such another read
+// even when WHERE lists the tenants: it reads the events of each tenant
+// that is not fenced, and the terms of WHERE then leave out the tenants
+// that the list does not hold. A
 // query without EXCLUDING FENCED fails with TENANT_FENCED when a fenced
 // tenant is in the TenantRange of the read: the tenants that the terms of
 // WHERE on the tenant column leave, which a fenced tenant without rows or
@@ -242,36 +247,49 @@ func containsTenant(ids []tenant.Key, id tenant.Key) bool {
 }
 
 // admitTenants checks the fences of the tenants ts of a read of every
-// tenant whose tenant column is col, and returns the fenced tenants of its
-// tenant type, which the read leaves out. Without EXCLUDING FENCED, it
-// fails with TENANT_FENCED when ts holds a fenced tenant: for a list of
-// tenants, the first fenced tenant of the list, and otherwise the first in
-// the order of the keys.
+// tenant whose tenant column is col, as admit does, and returns the fenced
+// tenants of its tenant type among ts, which the read leaves out.
 func (r *run) admitTenants(col tenantColumn, ts tenantSet, acct func() *account.Statement) (access.FencedSet, error) {
 	set, err := r.fencedSet(col.typeID, ts, acct)
-	if err != nil || r.fences.excluding || set.Len() == 0 {
-		return set, err
+	if err != nil {
+		return access.FencedSet{}, err
+	}
+	if err := r.admit(col, ts, set); err != nil {
+		return access.FencedSet{}, err
+	}
+	return set, nil
+}
+
+// admit checks the tenants ts of a read of every tenant whose tenant column
+// is col against the fenced tenants set of its tenant type, which holds the
+// fenced tenants among ts at least. Without EXCLUDING FENCED, it fails with
+// TENANT_FENCED when ts holds a fenced tenant: for a list of tenants, the
+// first fenced tenant of the list, and otherwise the first in the order of
+// the keys.
+func (r *run) admit(col tenantColumn, ts tenantSet, set access.FencedSet) error {
+	if r.fences.excluding || set.Len() == 0 {
+		return nil
 	}
 	if ts.listed {
 		for _, id := range ts.ids {
 			raw, _ := id.Get()
 			if f, fenced := set.Fence(raw); fenced && ts.holds(id, col.kind) {
-				return access.FencedSet{}, fencedError(col, raw, f)
+				return fencedError(col, raw, f)
 			}
 		}
-		return set, nil
+		return nil
 	}
 	for _, f := range set.Tenants() {
 		raw, _ := f.Tenant.ID()
 		id, err := tenant.ParseOfKind(col.typeID, col.kind, raw, "the tenant ID of the key of a fence")
 		if err != nil {
-			return access.FencedSet{}, err
+			return err
 		}
 		if ts.holds(id, col.kind) {
-			return access.FencedSet{}, fencedError(col, raw, f)
+			return fencedError(col, raw, f)
 		}
 	}
-	return set, nil
+	return nil
 }
 
 // fencedError returns the TENANT_FENCED of a CROSS TENANT query that would
@@ -288,9 +306,15 @@ func fencedError(col tenantColumn, id string, f access.FencedTenant) error {
 
 // eventTenants checks the fences of a read of every tenant of the events e
 // of a Stream, a Queue, or a DLQ, whose TenantRange is tr, for the row left,
-// in env, as admitTenants does. It returns the fenced tenants that the read
-// leaves out. ok is false when the read reads no tenant.
-func (r *run) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, left []types.Value, env *bind.Env) (fenced access.FencedSet, ok bool, err error) {
+// in env, as admitTenants does. every and kt are the tenants that the read
+// scans: every tenant when every is true, and else the tenant kt alone,
+// which a term = on the tenant column gives. Only that term narrows the
+// keys of the scan, so a scan of every tenant leaves out every fenced
+// tenant of the type, whatever tenants tr leaves: eventTenants then returns
+// every fenced tenant of the type. A scan of kt alone leaves out nothing:
+// eventTenants then returns no tenant, and ok false when kt is fenced. ok
+// is false when the read reads no tenant too.
+func (r *run) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
 	if !e.HasTenant() {
 		return access.FencedSet{}, true, nil
 	}
@@ -298,21 +322,32 @@ func (r *run) eventTenants(e *catalog.EventSchema, tr *plan.TenantRange, left []
 	col := tenantColumnOf(e.Columns[pos])
 	scope := r.acct.Scope()
 	defer scope.Release()
-	set, err := r.evalTenantRange(tr, col, left, env, func() *account.Statement { return scope })
+	acct := func() *account.Statement { return scope }
+	set, err := r.evalTenantRange(tr, col, left, env, acct)
 	if err != nil || set.none {
 		return access.FencedSet{}, false, err
 	}
-	fenced, err = r.admitTenants(col, set, func() *account.Statement { return scope })
-	return fenced, err == nil, err
+	if !every {
+		some, err := r.admitTenants(col, set, acct)
+		return access.FencedSet{}, err == nil && !some.Fenced(kt), err
+	}
+	fenced, err = r.fencedSet(col.typeID, tenantSet{}, nil)
+	if err == nil {
+		err = r.admit(col, set, fenced)
+	}
+	if err != nil {
+		return access.FencedSet{}, false, err
+	}
+	return fenced, true, nil
 }
 
 // ownerFences checks the fences of a read of the events of the Consumer or
 // the Queue o whose TenantRange is tr, as eventTenants does, when the read
 // reads every tenant. A read of one tenant checks no fence: the Query of
 // its tenant does.
-func (r *run) ownerFences(o bind.EventOwner, tr *plan.TenantRange, left []types.Value, env *bind.Env) (fenced access.FencedSet, ok bool, err error) {
+func (r *run) ownerFences(o bind.EventOwner, tr *plan.TenantRange, left []types.Value, env *bind.Env, every bool, kt keyspace.Tenant) (fenced access.FencedSet, ok bool, err error) {
 	if !o.Every {
 		return access.FencedSet{}, true, nil
 	}
-	return r.eventTenants(o.Events, tr, left, env)
+	return r.eventTenants(o.Events, tr, left, env, every, kt)
 }

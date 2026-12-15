@@ -19,13 +19,10 @@ func init() { register((*run).unsettledScan) }
 // every tenant checks the fences of the tenants first, and leaves the
 // fenced tenants out (fenced_tenants.go).
 func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.Value, out emit) error {
-	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env)
-	if err != nil || !ok {
+	every, kt, tenantOK := ownerTenant(n.Source.EventOwner, n.Keys.Tenant, left, env)
+	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
+	if err != nil || !ok || !tenantOK {
 		return err
-	}
-	every, kt, ok := ownerTenant(n.Source.EventOwner, n.Keys.Tenant, left, env)
-	if !ok || fenced.Fenced(kt) {
-		return nil
 	}
 	rng, ok := unsettledRange(n.Keys, false, left, env)
 	if !ok {

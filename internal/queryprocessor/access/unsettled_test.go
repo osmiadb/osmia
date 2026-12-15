@@ -122,7 +122,7 @@ func putUnsettled(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, tn int, ba
 		}
 		if e.state == 0 {
 			key, err := keyspace.ConsumerPendingKey(unsettledConsumerID, kt, e.band, place, id)
-			put(key, err, keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: e.seq}))
+			put(key, err, keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeliverCount: e.seq % 3, DeferCount: e.seq % 2, RedriveCount: e.seq}))
 			continue
 		}
 		key, err = keyspace.ConsumerActiveKey(unsettledConsumerID, kt, e.band, id)
@@ -198,7 +198,8 @@ var unsettledRanges = []UnsettledRange{
 // A read of the unsettled events of a tenant gives the events of the range
 // in the order of its index, forward and in reverse, from both bands, and
 // the values of the state of each event: its state, its times, and its
-// counts, which an event that waits for a delivery does not have. It reads
+// counts. An event that waits for a delivery has no times, and the counts
+// that it keeps for its next delivery. It reads
 // more keys than one chunk, and records no read of the transaction.
 func TestScanUnsettledGivesTheEventsOfTheRangeInTheOrderOfItsIndex(t *testing.T) {
 	for _, seed := range []uint64{1, 2, 3} {
@@ -235,8 +236,8 @@ func checkUnsettledValues(t *testing.T, e modelEvent, v []types.Value) {
 	t.Helper()
 	base := catalog.EventSystemColumnCount
 	if e.state == 0 {
-		if v[base].AsString() != StatePending || !v[base+1].IsNull() || !v[base+2].IsNull() || v[base+3].AsUint64() != 0 || v[base+4].AsUint64() != 0 || v[base+5].AsUint64() != e.seq {
-			t.Errorf("the event %d that waits for a delivery = %v, want PENDING, no times, and the redrive count %d", e.seq, v[base:base+7], e.seq)
+		if v[base].AsString() != StatePending || !v[base+1].IsNull() || !v[base+2].IsNull() || v[base+3].AsUint64() != e.seq%3 || v[base+4].AsUint64() != e.seq%2 || v[base+5].AsUint64() != e.seq {
+			t.Errorf("the event %d that waits for a delivery = %v, want PENDING, no times, the counts %d and %d, and the redrive count %d", e.seq, v[base:base+7], e.seq%3, e.seq%2, e.seq)
 		}
 		return
 	}

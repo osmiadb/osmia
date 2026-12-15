@@ -481,3 +481,46 @@ func TestManyTenantsWithDueRedeliveriesAllComeInTurn(t *testing.T) {
 	}
 	e.checkConsumer(t, c)
 }
+
+// An event that waits for a delivery with the counts of its deliveries and
+// of its DEFERs keeps them: its next delivery counts one delivery more than
+// the event has, and the DEFERs that it has.
+func TestADeliveryCountsOnFromTheCountsOfAPendingEvent(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c))
+	ev := e.event(1, "a", "")
+	e.mustCommit(t, ev)
+	span, err := keyspace.ConsumerPendingSpan(c.ID, keyspace.ForTenant(testTenantType, "a"), keyspace.BandInStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.cs.mu.Lock()
+	e.cs.applyLocked()
+	var key string
+	for k := range e.cs.chunks {
+		if span.Contains([]byte(k)) {
+			key = k
+		}
+	}
+	p, err := keyspace.DecodeConsumerPending(e.cs.chunks[key])
+	if err == nil {
+		p.DeliverCount, p.DeferCount = 2, 5
+		e.cs.put(key, keyspace.EncodeConsumerPending(p))
+	}
+	e.cs.mu.Unlock()
+	if err != nil {
+		t.Fatalf("the pending event %x: %v", key, err)
+	}
+	e.dropStreamCache()
+	got := e.deliver(t, c, 1)
+	if len(got) != 1 || got[0].EventID != ev.Event.EventID || got[0].DeliverCount != 3 || got[0].DeferCount != 5 {
+		t.Fatalf("the delivery is %+v, want the event with 3 deliveries and 5 DEFERs", got)
+	}
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := e.checkConsumer(t, c).tenants[string(part)].inflight[ev.Event.EventID]; f.DeliverCount != 3 || f.DeferCount != 5 {
+		t.Fatalf("the event in process has %d deliveries and %d DEFERs, want 3 and 5", f.DeliverCount, f.DeferCount)
+	}
+}

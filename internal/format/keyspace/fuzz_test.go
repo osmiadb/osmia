@@ -72,6 +72,8 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	f.Add(byte(0), keyspace.NameKey(1, "users"))
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerStatePrefix(4, tenant) })
 	f.Add(byte(0), keyspace.ScheduleStateKey(5))
+	addErr(0, func() ([]byte, error) { return keyspace.TenantFenceKey(tenant) })
+	addErr(0, func() ([]byte, error) { return keyspace.TenantFenceKey(noTenant) })
 	f.Add(byte(0), keyspace.TokenKey(6))
 	f.Add(byte(0), keyspace.StreamEndKey(8))
 	addErr(1, func() ([]byte, error) { return keyspace.RowIdCounterKey(1, tenant) })
@@ -244,6 +246,14 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeScheduleStateKey(data) })
 		if err == nil {
 			fuzzcheck.SameBytes(t, "schedule_state key", data, keyspace.ScheduleStateKey(id))
+		}
+	}
+	{
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { tn, err = keyspace.DecodeTenantFenceKey(data) })
+		if err == nil {
+			checkCanonicalKey(t, "tenant_fence key", data, func() ([]byte, error) { return keyspace.TenantFenceKey(tn) })
 		}
 	}
 	{
@@ -765,6 +775,8 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, InStream: keyspace.ConsumerBandCounts{PendingCount: 2}}))
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -3, HasSeekBackfill: true, SeekBackfillSeq: 4}))
 	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: 1, FromRedrive: true}))
+	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeliverCount: 2, DeferCount: 3, HasLastError: true, LastError: "err"}))
+	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeferCount: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDeferred, DueAt: 5, Place: keyspace.ConsumerQueuePos{QueuedAt: 4, EnqueueSeq: 9}, AckWaitMicros: 10, Token: 3, DeliverCount: 1, DeferCount: 2, HasLastError: true, LastError: "err", FromRedrive: true}))
 	f.Add(byte(0), keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: keyspace.DeadLetterMaxDefer, HasLastError: true, LastError: "err", DeliverCount: 2, DeferCount: 3, RedriveCount: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerTimeValue(math.MinInt64))
@@ -969,6 +981,27 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 			if err == nil {
 				fuzzcheck.SameBytes(t, "consumer held count", data, keyspace.EncodeConsumerHeldCount(v))
 			}
+		}
+	})
+}
+
+// FuzzDecodeTenantFence feeds arbitrary bytes to the decoder of the value of
+// the kind tenant_fence, checking bounded allocation and that a value that
+// it accepts is the encoding of what it returns.
+func FuzzDecodeTenantFence(f *testing.F) {
+	for _, s := range tenantFenceSeeds() {
+		f.Add(keyspace.EncodeTenantFence(s))
+	}
+	f.Add([]byte{})
+	f.Add(make([]byte, 56))
+	f.Add(make([]byte, 58))
+	f.Add(append([]byte{1}, make([]byte, 56)...))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var v keyspace.TenantFence
+		var err error
+		fuzzcheck.Alloc(t, len(data), func() { v, err = keyspace.DecodeTenantFence(data) })
+		if err == nil {
+			fuzzcheck.SameBytes(t, "tenant_fence value", data, keyspace.EncodeTenantFence(v))
 		}
 	})
 }

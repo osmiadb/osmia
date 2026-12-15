@@ -1356,6 +1356,12 @@ type ConsumerPending struct {
 	// the DLQ.
 	RedriveCount uint64
 	FromRedrive  bool
+	// DeliverCount and DeferCount are the counts of the deliveries and of
+	// the DEFERs that the event keeps for its next delivery, as
+	// ConsumerInflight has them. They are 0 for an event that no delivery
+	// gave back.
+	DeliverCount uint64
+	DeferCount   uint64
 	// HasLastError says whether a NAK, a DEFER, or a TERM gave a reason
 	// before the event came back from the DLQ, and LastError is the last
 	// such reason.
@@ -1364,7 +1370,14 @@ type ConsumerPending struct {
 }
 
 // The bits of the flags of the values of the state of a Consumer.
-const consumerFromRedriveFlag byte = 1 << 0
+const (
+	consumerFromRedriveFlag byte = 1 << 0
+	// consumerHasCountsFlag says that the value of a ConsumerPending has its
+	// DeliverCount and its DeferCount. A value whose counts are both 0 has
+	// neither the bit nor the counts, so that each ConsumerPending has one
+	// encoding.
+	consumerHasCountsFlag byte = 1 << 1
+)
 
 // EncodeConsumerPending returns the value of a key of an event that waits
 // for a delivery.
@@ -1375,7 +1388,15 @@ func EncodeConsumerPending(p ConsumerPending) []byte {
 	if p.FromRedrive {
 		flags |= consumerFromRedriveFlag
 	}
-	return appendOptional(append(v, flags), p.HasLastError, p.LastError)
+	counts := p.DeliverCount != 0 || p.DeferCount != 0
+	if counts {
+		flags |= consumerHasCountsFlag
+	}
+	v = append(v, flags)
+	if counts {
+		v = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(v, p.DeliverCount), p.DeferCount)
+	}
+	return appendOptional(v, p.HasLastError, p.LastError)
 }
 
 // DecodeConsumerPending reads a value that EncodeConsumerPending made.
@@ -1383,7 +1404,15 @@ func DecodeConsumerPending(value []byte) (ConsumerPending, error) {
 	r := fieldReader{rest: value, what: "an event that waits for a delivery"}
 	p := ConsumerPending{Event: r.consumerEvent()}
 	p.RedriveCount = binary.BigEndian.Uint64(r.fixed(8))
-	p.FromRedrive = r.flags(consumerFromRedriveFlag)&consumerFromRedriveFlag != 0
+	flags := r.flags(consumerFromRedriveFlag | consumerHasCountsFlag)
+	p.FromRedrive = flags&consumerFromRedriveFlag != 0
+	if flags&consumerHasCountsFlag != 0 {
+		v := r.fixed(16)
+		p.DeliverCount, p.DeferCount = binary.BigEndian.Uint64(v), binary.BigEndian.Uint64(v[8:])
+		if r.err == nil && p.DeliverCount == 0 && p.DeferCount == 0 {
+			r.err = fmt.Errorf("decode the value of %s: it has the counts of its deliveries and of its DEFERs, and both are 0", r.what)
+		}
+	}
 	p.HasLastError, p.LastError = r.optional()
 	if err := r.end(); err != nil {
 		return ConsumerPending{}, err

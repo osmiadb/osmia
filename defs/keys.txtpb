@@ -296,6 +296,15 @@ kinds {
   encodings: "uint"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "tenant_fence"
+  tag: "1e"
+  parts: "tenant ID"
+  value: "The fence, as 57 bytes: the flags, the fence ID, the SHA-256 digest of the fence token, and the time of the fence"
+  description: "The fence of one tenant that `FENCE TENANT` set. A tenant that is not fenced has no key of this kind"
+  encodings: "tenant"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

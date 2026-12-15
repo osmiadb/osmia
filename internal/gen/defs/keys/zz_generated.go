@@ -76,7 +76,8 @@ var (
 	StreamEvent       = Kind{f: fields{name: "stream_event", tag: "\x1b", end: "\x1c", catalog: false}}
 	StreamMeta        = Kind{f: fields{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false}}
 	ScheduleState     = Kind{f: fields{name: "schedule_state", tag: "\x1d", end: "\x1e", catalog: false}}
+	TenantFence       = Kind{f: fields{name: "tenant_fence", tag: "\x1e", end: "\x1f", catalog: false}}
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence}

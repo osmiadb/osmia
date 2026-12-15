@@ -1381,7 +1381,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 		{
 			name: "a CLI option with a default value that is not of its kind",
 			edit: cliEdit(`default_value: "false"`, `default_value: "no"`),
-			want: `defs/cli.txtpb: item 6 of options: the default value "no" of the option "--insecure" is not a value of the kind KIND_BOOL: a bool is "true" or "false"`,
+			want: `defs/cli.txtpb: item 7 of options: the default value "no" of the option "--insecure" is not a value of the kind KIND_BOOL: a bool is "true" or "false"`,
 		},
 		{
 			name: "a CLI exit code that is too large",

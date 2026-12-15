@@ -191,12 +191,12 @@ func (e ExitCode) Meaning() string { return e.f.meaning }
 
 // Commands returns every command, in the order of the list.
 func Commands() []Command {
-	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandVersion}
+	return []Command{CommandSql, CommandMigrateUp, CommandMigrateStatus, CommandSchemaInspect, CommandJobs, CommandJobsWait, CommandDlqRedrive, CommandDlqDelete, CommandClusterAdd, CommandClusterRemove, CommandClusterTransferLeader, CommandClusterPinTenant, CommandClusterUnpinTenant, CommandClusterAddLearner, CommandClusterRemoveLearner, CommandFinalize, CommandStatus, CommandUpgradeCheck, CommandRestore, CommandCreateAdminToken, CommandMigrateDiff, CommandMigrateNew, CommandMigrateRebase, CommandMigrateValidate, CommandAuthKeygen, CommandVersion}
 }
 
 // Options returns every common option, in the order of the list.
 func Options() []Option {
-	return []Option{OptionAddr, OptionToken, OptionTenant, OptionTag, OptionTlsCa, OptionInsecure, OptionFormat, OptionDataDir}
+	return []Option{OptionAddr, OptionToken, OptionTenant, OptionFenceToken, OptionTag, OptionTlsCa, OptionInsecure, OptionFormat, OptionDataDir}
 }
 
 // The commands, in the order of the list.
@@ -225,19 +225,21 @@ var (
 	CommandMigrateNew            = Command{f: commandFields{name: "migrate new", words: []string{"migrate", "new"}, arguments: []string{"<name>"}, kind: CommandKindFiles, serverState: "", description: "Make an empty file to write by hand"}}
 	CommandMigrateRebase         = Command{f: commandFields{name: "migrate rebase", words: []string{"migrate", "rebase"}, arguments: []string{"<version>..."}, kind: CommandKindFiles, serverState: "", description: "Give the files new versions, and move them to the end"}}
 	CommandMigrateValidate       = Command{f: commandFields{name: "migrate validate", words: []string{"migrate", "validate"}, arguments: nil, kind: CommandKindFiles, serverState: "", description: "Check that the files apply to an empty DB, and that the result is the same as the declaration"}}
+	CommandAuthKeygen            = Command{f: commandFields{name: "auth keygen", words: []string{"auth", "keygen"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Generate a static token and its SHA-256 digest, or a fence token with `--fence`"}}
 	CommandVersion               = Command{f: commandFields{name: "version", words: []string{"version"}, arguments: nil, kind: CommandKindBinary, serverState: "", description: "Show the version of the binary"}}
 )
 
 // The common options, in the order of the list.
 var (
-	OptionAddr     = Option{f: optionFields{name: "--addr", env: "OSMIA_ADDR", scope: OptionScopeRemote, kind: OptionKindAddress, def: "127.0.0.1:7600", hasDef: true, defText: "", description: "The address of the server to connect to"}}
-	OptionToken    = Option{f: optionFields{name: "--token", env: "OSMIA_TOKEN", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The authentication token (a token that the DB issued, or a JWT)"}}
-	OptionTenant   = Option{f: optionFields{name: "--tenant", env: "OSMIA_TENANT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The tenant (<type>:<id>) for the operation"}}
-	OptionTag      = Option{f: optionFields{name: "--tag", env: "OSMIA_TAG", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The `tag` to attach to the requests"}}
-	OptionTlsCa    = Option{f: optionFields{name: "--tls-ca", env: "OSMIA_TLS_CA", scope: OptionScopeRemote, kind: OptionKindPath, def: "", hasDef: false, defText: "", description: "The CA certificate that verifies the certificate of the server"}}
-	OptionInsecure = Option{f: optionFields{name: "--insecure", env: "OSMIA_INSECURE", scope: OptionScopeRemote, kind: OptionKindBool, def: "false", hasDef: true, defText: "", description: "Connect without TLS to an address other than `localhost`"}}
-	OptionFormat   = Option{f: optionFields{name: "--format", env: "OSMIA_FORMAT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "`table` on a terminal, `json` otherwise", description: "The output format (`table` or `json`)"}}
-	OptionDataDir  = Option{f: optionFields{name: "--data-dir", env: "OSMIA_DATA_DIR", scope: OptionScopeLocal, kind: OptionKindPath, def: "./osmia-data", hasDef: true, defText: "", description: "The data directory to work on"}}
+	OptionAddr       = Option{f: optionFields{name: "--addr", env: "OSMIA_ADDR", scope: OptionScopeRemote, kind: OptionKindAddress, def: "127.0.0.1:7600", hasDef: true, defText: "", description: "The address of the server to connect to"}}
+	OptionToken      = Option{f: optionFields{name: "--token", env: "OSMIA_TOKEN", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The authentication token (a token that the DB issued, or a JWT)"}}
+	OptionTenant     = Option{f: optionFields{name: "--tenant", env: "OSMIA_TENANT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The tenant (<type>:<id>) for the operation"}}
+	OptionFenceToken = Option{f: optionFields{name: "--fence-token", env: "OSMIA_FENCE_TOKEN", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The `fence_token` to attach to the requests of one tenant that `FENCE TENANT` fenced"}}
+	OptionTag        = Option{f: optionFields{name: "--tag", env: "OSMIA_TAG", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The `tag` to attach to the requests"}}
+	OptionTlsCa      = Option{f: optionFields{name: "--tls-ca", env: "OSMIA_TLS_CA", scope: OptionScopeRemote, kind: OptionKindPath, def: "", hasDef: false, defText: "", description: "The CA certificate that verifies the certificate of the server"}}
+	OptionInsecure   = Option{f: optionFields{name: "--insecure", env: "OSMIA_INSECURE", scope: OptionScopeRemote, kind: OptionKindBool, def: "false", hasDef: true, defText: "", description: "Connect without TLS to an address other than `localhost`"}}
+	OptionFormat     = Option{f: optionFields{name: "--format", env: "OSMIA_FORMAT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "`table` on a terminal, `json` otherwise", description: "The output format (`table` or `json`)"}}
+	OptionDataDir    = Option{f: optionFields{name: "--data-dir", env: "OSMIA_DATA_DIR", scope: OptionScopeLocal, kind: OptionKindPath, def: "./osmia-data", hasDef: true, defText: "", description: "The data directory to work on"}}
 )
 
 // The exit codes that the CLI uses, in the order of the list.

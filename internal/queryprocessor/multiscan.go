@@ -61,6 +61,18 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 		}
 		return mv.scanMerged(shards, lower, upper, fn, getScanner)
 	}
+	// The fence of one tenant is on its Data Shard, and the fences of many
+	// tenants are on the Data Shards.
+	if kind == keys.TenantFence {
+		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
+			sn, err := mv.viewShard(kt)
+			if err != nil || sn == nil {
+				return err
+			}
+			return mv.scanSingleWith(sn, lower, upper, fn, getScanner)
+		}
+		return mv.scanMerged(mv.dataShards, lower, upper, fn, getScanner)
+	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
 			return mv.scanSingleWith(mv.global, lower, upper, fn, getScanner)
@@ -76,10 +88,11 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 		return err
 	}
 	if typ == 0 {
-		if mv.shared == nil {
-			return fmt.Errorf("no snapshot was opened for the table %d without a tenant column", tableID)
+		sn, err := mv.noTenantShard(kind, tableID)
+		if err != nil {
+			return err
 		}
-		return mv.scanSingleWith(mv.shared, lower, upper, fn, getScanner)
+		return mv.scanSingleWith(sn, lower, upper, fn, getScanner)
 	}
 	if kt, single := singleTenantRange(kind, lower, upper, typ); single {
 		sn, err := mv.viewShard(kt)
@@ -115,6 +128,21 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 		}
 		return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
 	}
+	// The fence of one tenant is on its Data Shard, and the fences of many
+	// tenants are on the Data Shards.
+	if kind == keys.TenantFence {
+		if kt, single := singleTenantRange(kind, lower, upper, 0); single {
+			sn, err := mv.viewShard(kt)
+			if err != nil || sn == nil {
+				return err
+			}
+			return mv.scanSingleReverseWith(sn, lower, upper, fn, getScanner)
+		}
+		if len(mv.dataShards) == 1 {
+			return mv.scanSingleReverseWith(mv.dataShards[0], lower, upper, fn, getScanner)
+		}
+		return fmt.Errorf("reverse scan across %d data shards is unsupported", len(mv.dataShards))
+	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
 			return mv.scanSingleReverseWith(mv.global, lower, upper, fn, getScanner)
@@ -130,10 +158,11 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 		return err
 	}
 	if typ == 0 {
-		if mv.shared == nil {
-			return fmt.Errorf("no snapshot was opened for the table %d without a tenant column", tableID)
+		sn, err := mv.noTenantShard(kind, tableID)
+		if err != nil {
+			return err
 		}
-		return mv.scanSingleReverseWith(mv.shared, lower, upper, fn, getScanner)
+		return mv.scanSingleReverseWith(sn, lower, upper, fn, getScanner)
 	}
 	if kt, single := singleTenantRange(kind, lower, upper, typ); single {
 		sn, err := mv.viewShard(kt)

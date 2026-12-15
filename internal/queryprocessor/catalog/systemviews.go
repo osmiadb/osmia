@@ -108,8 +108,10 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 		return totals
 	case systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants:
 		return tenantRows
-	case systemviews.Jobs:
+	case systemviews.Jobs, systemviews.AutoIncrements:
 		return notBuilt(dualPartitions)
+	case systemviews.TenantFences:
+		return notBuilt(SystemViewSpec{Source: SourceTenantShards, AllowMode3: true})
 	}
 	return SystemViewSpec{}
 }

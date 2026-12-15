@@ -1100,6 +1100,63 @@ func DecodeScheduleStateKey(key []byte) (scheduleID uint64, err error) {
 	return scheduleID, nil
 }
 
+// TenantFenceKey returns the key of the kind tenant_fence
+// with the tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func TenantFenceKey(tenant Tenant) ([]byte, error) {
+	key := keys.TenantFence.Tag()
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind tenant_fence: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeTenantFenceKey reads the parts of a key of the kind
+// tenant_fence. It fails when the
+// key has bytes after them.
+func DecodeTenantFenceKey(key []byte) (tenant Tenant, err error) {
+	var rest []byte
+	rest, err = cutTag(key, keys.TenantFence)
+	if err != nil {
+		return Tenant{}, err
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return Tenant{}, fmt.Errorf("decode a tenant_fence key: %w", err)
+	}
+	if len(rest) != 0 {
+		return Tenant{}, fmt.Errorf("decode a tenant_fence key: the key has %d bytes after the tenant ID", len(rest))
+	}
+	return tenant, nil
+}
+
+// TenantFenceSpan returns the range of the keys of the kind tenant_fence in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func TenantFenceSpan(scope Scope) (Span, error) {
+	key := keys.TenantFence.Tag()
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind tenant_fence: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind tenant_fence: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -1126,7 +1183,7 @@ func Group(key []byte) int {
 	switch kind {
 	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
-	case keys.IdempotencyKey:
+	case keys.IdempotencyKey, keys.TenantFence:
 		_, rest, err = decodeTenant(key[tag:])
 	default:
 		return tag

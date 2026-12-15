@@ -62,8 +62,11 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 // commits. The response has the catalog version that the batch read or
 // made final in its header.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	if req.GetTag() != "" {
+	switch {
+	case req.GetTag() != "":
 		return nil, unbuilt("tag", "ExecuteTxRequest")
+	case req.GetFenceToken() != "":
+		return nil, unbuilt("fence_token", "ExecuteTxRequest")
 	}
 	if err := refuseUncommitted(req.GetReadOnly(), req.GetDryRun(), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
 		return nil, err
@@ -177,6 +180,8 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 		return nil, unbuilt("tag", "StartJobRequest")
 	case req.GetDryRun():
 		return nil, unbuilt("dry_run", "StartJobRequest")
+	case req.GetFenceToken() != "":
+		return nil, unbuilt("fence_token", "StartJobRequest")
 	}
 	if _, _, _, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
 		return nil, err
@@ -205,6 +210,9 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 // This server runs no job, so a statement that passes the checks fails with
 // UNIMPLEMENTED.
 func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
+	if req.GetFenceToken() != "" {
+		return nil, unbuilt("fence_token", "ControlJobRequest")
+	}
 	ps, err := params(req.GetParams(), "the statement")
 	if err != nil {
 		return nil, err

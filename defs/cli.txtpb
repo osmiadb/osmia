@@ -143,6 +143,11 @@ commands {
   description: "Check that the files apply to an empty DB, and that the result is the same as the declaration"
 }
 commands {
+  name: "auth keygen"
+  kind: KIND_BINARY
+  description: "Generate a static token and its SHA-256 digest, or a fence token with `--fence`"
+}
+commands {
   name: "version"
   kind: KIND_BINARY
   description: "Show the version of the binary"
@@ -169,6 +174,13 @@ options {
   scope: SCOPE_REMOTE
   kind: KIND_STRING
   description: "The tenant (<type>:<id>) for the operation"
+}
+options {
+  name: "--fence-token"
+  env: "OSMIA_FENCE_TOKEN"
+  scope: SCOPE_REMOTE
+  kind: KIND_STRING
+  description: "The `fence_token` to attach to the requests of one tenant that `FENCE TENANT` fenced"
 }
 options {
   name: "--tag"

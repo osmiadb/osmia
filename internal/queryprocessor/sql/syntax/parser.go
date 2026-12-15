@@ -434,6 +434,12 @@ func (p *parser) statement() Statement {
 		return p.truncateTable()
 	case isWord(t, "PURGE") && isWord(p.peekAt(1), "TENANT"):
 		return p.purgeTenant()
+	case isWord(t, "FENCE") && isWord(p.peekAt(1), "TENANT"):
+		return p.fenceTenant()
+	case isWord(t, "UNFENCE") && isWord(p.peekAt(1), "TENANT"):
+		return p.unfenceTenant()
+	case isWord(t, "SET") && isWord(p.peekAt(1), "AUTO_INCREMENT"):
+		return p.setAutoIncrement()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "TABLE"):
 		return p.createTable()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "TABLE"):

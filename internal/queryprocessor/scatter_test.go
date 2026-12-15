@@ -1510,6 +1510,184 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 }
 
+// The key of the fence of a tenant routes to the Data Shard of the tenant,
+// also in a scan of the range of one tenant, forward and in reverse. A scan
+// of the fences of a tenant type, or of every tenant, reads every Data Shard
+// and not Shard 0. A key of a fence with no tenant has no shard.
+func TestMultiViewRoutesTheFencesOfTheTenants(t *testing.T) {
+	r := newRouting(t)
+	a, b := keyspace.ForTenant(r.typeID, r.tA), keyspace.ForTenant(r.typeID, r.tB)
+	key := func(tn keyspace.Tenant) []byte {
+		k, err := keyspace.TenantFenceKey(tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	r.put(t, r.shA, key(a), []byte("fence-a"))
+	r.put(t, r.shB, key(b), []byte("fence-b"))
+	mv := r.multiView(t)
+	global := r.e.router.global
+	onlyOn := func(what string, sh *instrumentedShard, calls func(*instrumentedShard) int64) {
+		t.Helper()
+		for _, s := range append([]*instrumentedShard{global}, r.e.router.dataShards...) {
+			want := int64(0)
+			if s == sh {
+				want = 1
+			}
+			if got := calls(s); got != want {
+				t.Fatalf("%s: shard %s got %d calls, want %d", what, s.id, got, want)
+			}
+		}
+	}
+	gets := func(s *instrumentedShard) int64 { return s.getsCalled.Load() }
+	scans := func(s *instrumentedShard) int64 { return s.scansCalled.Load() }
+
+	r.e.resetCounters()
+	if v, found, err := mv.Get(nil, key(b)); err != nil || !found || string(v) != "fence-b" {
+		t.Fatalf("Get of the fence of b = %q, %t, %v", v, found, err)
+	}
+	onlyOn("Get of the fence of b", r.shB, gets)
+	if _, _, err := mv.Get(nil, key(keyspace.NoTenant())); err == nil {
+		t.Fatal("Get of a fence with no tenant gave no error")
+	}
+
+	one, err := keyspace.TenantFenceSpan(a.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reverse := range []bool{false, true} {
+		r.e.resetCounters()
+		scan := mv.Scan
+		if reverse {
+			scan = mv.ScanReverse
+		}
+		var vals []string
+		if err := scan(nil, one.Start, one.End, func(_, v []byte) error {
+			vals = append(vals, string(v))
+			return nil
+		}); err != nil || !slices.Equal(vals, []string{"fence-a"}) {
+			t.Fatalf("scan (reverse %t) of the fence of a gave %v, %v", reverse, vals, err)
+		}
+		// The test views count the forward scans alone. A reverse scan of
+		// another shard finds no fence.
+		if !reverse {
+			onlyOn("Scan of the fence of a", r.shA, scans)
+		}
+	}
+
+	typeSpan, err := keyspace.TenantFenceTypeSpan(r.typeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := keyspace.TenantFenceSpan(keyspace.AllTenants())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range []keyspace.Span{typeSpan, all} {
+		r.e.resetCounters()
+		var vals []string
+		if err := mv.Scan(nil, sp.Start, sp.End, func(_, v []byte) error {
+			vals = append(vals, string(v))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(vals)
+		if !slices.Equal(vals, []string{"fence-a", "fence-b"}) {
+			t.Fatalf("Scan of [%x, %x) gave %v, want the fences of a and b", sp.Start, sp.End, vals)
+		}
+		if global.scansCalled.Load() != 0 {
+			t.Fatalf("Scan of [%x, %x) read Shard 0", sp.Start, sp.End)
+		}
+		for _, s := range r.e.router.dataShards {
+			if s.scansCalled.Load() != 1 {
+				t.Fatalf("Scan of [%x, %x): shard %s got %d scans, want 1", sp.Start, sp.End, s.id, s.scansCalled.Load())
+			}
+		}
+		if err := mv.ScanReverse(nil, sp.Start, sp.End, func(_, _ []byte) error { return nil }); err == nil {
+			t.Fatalf("ScanReverse of [%x, %x) across the shards gave no error", sp.Start, sp.End)
+		}
+	}
+}
+
+// The counters of a table without a tenant column are on the Global Shard
+// alone. A view whose tables without a tenant column read another snapshot,
+// the projection of the SHARED tables, reads their rows there, and their
+// counters on the Global Shard, forward and in reverse.
+func TestMultiViewReadsTheCountersOfATableWithoutTenantOnTheGlobalShard(t *testing.T) {
+	r := newRouting(t)
+	none := keyspace.NoTenant()
+	auto, err := keyspace.AutoIncrementKey(r.sharedID, 1, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowID, err := keyspace.RowIdCounterKey(r.sharedID, none)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowMap, err := keyspace.RowIdMapKey(r.sharedID, none, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	global := r.e.router.global
+	// The Data Shard of b stands for the projection of the SHARED tables.
+	projection := r.shB
+	r.put(t, global, auto, []byte("auto"))
+	r.put(t, global, rowID, []byte("row-id"))
+	r.put(t, projection, rowMap, []byte("row-map"))
+	mv := r.multiView(t)
+	for _, sn := range mv.dataShards {
+		if sn.id == projection.id {
+			mv.shared = sn
+		}
+	}
+	if mv.shared == mv.global {
+		t.Fatal("no snapshot stands for the projection")
+	}
+	for _, tc := range []struct {
+		key  []byte
+		on   *instrumentedShard
+		want string
+	}{{auto, global, "auto"}, {rowID, global, "row-id"}, {rowMap, projection, "row-map"}} {
+		r.e.resetCounters()
+		if v, found, err := mv.Get(nil, tc.key); err != nil || !found || string(v) != tc.want {
+			t.Fatalf("Get(%x) = %q, %t, %v, want %q", tc.key, v, found, err, tc.want)
+		}
+		if tc.on.getsCalled.Load() != 1 {
+			t.Fatalf("Get(%x) did not read shard %s", tc.key, tc.on.id)
+		}
+	}
+	autoSpan, err := keyspace.AutoIncrementSpan(r.sharedID, 1, none.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowIDSpan, err := keyspace.RowIdCounterSpan(r.sharedID, none.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		span keyspace.Span
+		want string
+	}{{autoSpan, "auto"}, {rowIDSpan, "row-id"}} {
+		for i, scan := range []func(catalog.ReadSource, []byte, []byte, func(key, value []byte) error) error{mv.Scan, mv.ScanReverse} {
+			r.e.resetCounters()
+			var vals []string
+			if err := scan(nil, tc.span.Start, tc.span.End, func(_, v []byte) error {
+				vals = append(vals, string(v))
+				return nil
+			}); err != nil || !slices.Equal(vals, []string{tc.want}) {
+				t.Fatalf("scan %d of [%x, %x) gave %v, %v, want [%s]", i, tc.span.Start, tc.span.End, vals, err, tc.want)
+			}
+			// The test views count the forward scans alone. A reverse scan
+			// of the projection finds no counter.
+			if i == 0 && (global.scansCalled.Load() != 1 || projection.scansCalled.Load() != 0) {
+				t.Fatalf("scan of [%x, %x): Shard 0 got %d scans and the projection %d, want 1 and 0", tc.span.Start, tc.span.End, global.scansCalled.Load(), projection.scansCalled.Load())
+			}
+		}
+	}
+}
+
 // The keys of the events of a Stream route by their tenants: the keys of a
 // tenant to the Data Shard of the tenant, and the keys of the events with no
 // tenant to Shard 0, also in a scan of the range of one of them. A scan of

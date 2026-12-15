@@ -86,6 +86,12 @@ errors {
   retry: RETRY_NEVER
 }
 errors {
+  name: "TENANT_FENCED"
+  code: FAILED_PRECONDITION
+  situation: "The tenant is fenced by `FENCE TENANT`, and the `fence_token` of the request does not match the current fence. Or, the request has a `fence_token` and the tenant is not fenced with it"
+  retry: RETRY_NEVER
+}
+errors {
   name: "UNIQUE_VIOLATION"
   code: ALREADY_EXISTS
   situation: "A primary key or a unique constraint was violated"
@@ -357,6 +363,21 @@ metadata_fields {
   name: "path"
   description: "Which read of the statement conflicted, as the column `path` of `EXPLAIN` shows it"
   reasons: "TX_CONFLICT"
+}
+metadata_fields {
+  name: "tenantType"
+  description: "The name of the tenant type of the fenced tenant, `<schema>.<type>`"
+  reasons: "TENANT_FENCED"
+}
+metadata_fields {
+  name: "tenant"
+  description: "The tenant ID of the fenced tenant, in the canonical text form of the base type of its tenant type"
+  reasons: "TENANT_FENCED"
+}
+metadata_fields {
+  name: "fenceId"
+  description: "The public ID of the current fence of the tenant, a `UUID`, as the column `fence_id` of `system.tenant_fences` shows it. It is absent when the tenant is not fenced"
+  reasons: "TENANT_FENCED"
 }
 retired: "table"
 retired: "appendIndex"

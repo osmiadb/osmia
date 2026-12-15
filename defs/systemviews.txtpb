@@ -114,6 +114,17 @@ views {
   columns { name: "size_bytes" type: "UINT64" description: "The size, in bytes" }
 }
 views {
+  name: "tenant_fences"
+  access: "operator"
+  columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
+  columns { name: "tenant" type: "STRING" description: "The tenant ID" }
+  columns { name: "fence_id" type: "UUID" description: "The public ID of the current fence. It is the value that `FENCE TENANT REPLACE` compares, and the `fenceId` of `TENANT_FENCED`" }
+  columns { name: "fenced_at" type: "TIMESTAMP" description: "The time at which the current fence was set" }
+  columns { name: "token_name" type: "STRING" nullable: true description: "The name of the token issued by the DB that set the fence. `NULL` for a JWT and without authentication" }
+  columns { name: "token_issuer_name" type: "STRING" nullable: true description: "The name of the issuer of the JWT that set the fence. `NULL` when it is not a JWT" }
+  columns { name: "subject" type: "STRING" nullable: true description: "The `sub` of the JWT that set the fence. `NULL` when it is not a JWT" }
+}
+views {
   name: "columns"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
@@ -126,6 +137,16 @@ views {
   columns { name: "default_expr" type: "STRING" nullable: true description: "The `DEFAULT` expression. `NULL` when none is given" }
   columns { name: "generated_expr" type: "STRING" nullable: true description: "The expression of a generated column. `NULL` for an ordinary column" }
   columns { name: "auto_increment" type: "BOOL" description: "Whether `AUTO_INCREMENT` is declared" }
+}
+views {
+  name: "auto_increments"
+  access: "tenant"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "column_name" type: "STRING" description: "The name of the `AUTO_INCREMENT` column" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type, as `<schema>.<type>`. `NULL` for a table without `TENANT KEY`" }
+  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID. `NULL` for a table without `TENANT KEY`" }
+  columns { name: "last_value" type: "UINT64" description: "The last value that the counter gave" }
 }
 views {
   name: "indexes"

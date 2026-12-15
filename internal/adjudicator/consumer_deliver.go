@@ -82,7 +82,7 @@ func (r *streamRun) deliverPending(c *runConsumer, t *runCTenant, b keyspace.Con
 	f := keyspace.ConsumerInflight{
 		Event: p.Event, State: keyspace.StateDelivering, DueAt: r.now + c.def.AckWaitMicros, Place: pos,
 		AckWaitMicros: c.def.AckWaitMicros, DeliveredAt: r.now, Token: randomUint64(), ReceiptSeekEpoch: t.stats.SeekEpoch,
-		DeliverCount: 1, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, HasLastError: p.HasLastError, LastError: p.LastError,
+		DeliverCount: p.DeliverCount + 1, DeferCount: p.DeferCount, RedriveCount: p.RedriveCount, FromRedrive: p.FromRedrive, HasLastError: p.HasLastError, LastError: p.LastError,
 	}
 	if f.Event.HasOrderingKey {
 		lock := r.lockOf(c, t, b, f.Event.OrderingKey)

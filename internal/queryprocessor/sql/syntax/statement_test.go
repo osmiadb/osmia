@@ -65,6 +65,19 @@ func TestStatements(t *testing.T) {
 		{"PURGE TENANT", "(purge-tenant)"},
 		{"purge tenant force;", "(purge-tenant force)"},
 
+		// FENCE TENANT and UNFENCE TENANT.
+		{"FENCE TENANT", "(fence-tenant)"},
+		{"fence tenant force;", "(fence-tenant force)"},
+		{"FENCE TENANT REPLACE $fence_id", "(fence-tenant (replace $fence_id))"},
+		{"FENCE TENANT REPLACE CAST('0190d9a0-0000-7000-8000-000000000000' AS UUID)", "(fence-tenant (replace (cast '0190d9a0-0000-7000-8000-000000000000' UUID)))"},
+		{"UNFENCE TENANT", "(unfence-tenant)"},
+		{"unfence tenant force;", "(unfence-tenant force)"},
+
+		// SET AUTO_INCREMENT.
+		{"SET AUTO_INCREMENT ON invoices (id) = 1050", "(set-auto-increment invoices id 1050)"},
+		{"set auto_increment on billing.invoices (\"id\") = $last + 1;", "(set-auto-increment billing.invoices \"id\" (+ $last 1))"},
+		{"EXPLAIN SET AUTO_INCREMENT ON t (n) = $p1", "(explain (set-auto-increment t n $p1))"},
+
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
 		{"CREATE TABLE t (id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans ENFORCED)", "(create-table t (column id INT64) (column plan_id INT64) (primary-key (id)) (link plan (plan_id) plans enforced))"},
@@ -325,6 +338,19 @@ func TestStatementErrors(t *testing.T) {
 		{"PURGE TENANT 'a'", 13, "expected the end of the statement, found a string literal"},
 		{"PURGE TENANT $p1", 13, "expected the end of the statement, found a parameter"},
 		{"PURGE TENANT tenant_id", 13, "expected the end of the statement, found a name"},
+		{"FENCE TENANT REPLACE $p1 FORCE", 25, "expected the end of the statement, found a name"},
+		{"FENCE TENANT FORCE REPLACE $p1", 19, "expected the end of the statement, found a name"},
+		{"FENCE TENANT REPLACE", 20, "expected an expression, found the end of the statement"},
+		{"FENCE TENANT 'a'", 13, "expected the end of the statement, found a string literal"},
+		{"FENCE", 5, "expected the kind of the statement, found the end of the statement"},
+		{"UNFENCE TENANT REPLACE $p1", 15, "expected the end of the statement, found a name"},
+		{"UNFENCE TENANT FORCE 'a'", 21, "expected the end of the statement, found a string literal"},
+		{"SET AUTO_INCREMENT invoices (id) = 1", 19, "expected ON, found a name"},
+		{"SET AUTO_INCREMENT ON invoices = 1", 31, "expected '(', found '='"},
+		{"SET AUTO_INCREMENT ON invoices (id, n) = 1", 34, "expected ')', found ','"},
+		{"SET AUTO_INCREMENT ON invoices (id)", 35, "expected '=', found the end of the statement"},
+		{"SET AUTO_INCREMENT ON invoices (id) = 1 FOR TENANT 'a'", 40, "expected the end of the statement, found a reserved word"},
+		{"SET ROLE r", 4, "expected the kind of the statement, found a name"},
 	}
 	for _, tt := range tests {
 		checkError(t, tt.sql, "SQL_SYNTAX", tt.offset, tt.message)
@@ -362,6 +388,9 @@ func TestStatementKinds(t *testing.T) {
 		{"SEEK CONSUMER w TO EARLIEST", statements.SeekConsumer},
 		{"TRUNCATE STREAM s", statements.TruncateStream},
 		{"PURGE TENANT", statements.PurgeTenant},
+		{"FENCE TENANT REPLACE $p1", statements.FenceTenant},
+		{"UNFENCE TENANT FORCE", statements.UnfenceTenant},
+		{"SET AUTO_INCREMENT ON t (n) = 1", statements.SetAutoIncrement},
 		{"CREATE SCHEMA billing", statements.CreateSchema},
 		{"DROP SCHEMA billing CASCADE", statements.DropSchema},
 		{"CREATE TYPE task_id AS UUID", statements.CreateType},
@@ -452,7 +481,7 @@ func TestNodePositions(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT 1", "INSERT INTO t (a) VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t",
 		"CREATE TABLE t (a INT64)", "DROP TABLE t", "EXPLAIN SELECT 1", "TRUNCATE TABLE t",
-		"PURGE TENANT",
+		"PURGE TENANT", "FENCE TENANT", "UNFENCE TENANT", "SET AUTO_INCREMENT ON t (n) = 1",
 	} {
 		parsed, err := Parse(sql)
 		if err != nil {

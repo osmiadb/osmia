@@ -667,10 +667,11 @@ type QueryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Sql           string                 `protobuf:"bytes,1,opt,name=sql,proto3" json:"sql,omitempty"`
 	Params        map[string]*Value      `protobuf:"bytes,7,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Tenant        *TenantKey             `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"`                        // If omitted, the read does not specify a tenant.
-	Tag           string                 `protobuf:"bytes,4,opt,name=tag,proto3" json:"tag,omitempty"`                              // Optional. A name that identifies the operation.
-	PageSize      uint32                 `protobuf:"varint,5,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`   // Optional. The maximum number of rows in one page. 0 disables pagination.
-	PageToken     string                 `protobuf:"bytes,6,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"` // Optional. An opaque token from a previous page response.
+	Tenant        *TenantKey             `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"`                           // If omitted, the read does not specify a tenant.
+	Tag           string                 `protobuf:"bytes,4,opt,name=tag,proto3" json:"tag,omitempty"`                                 // Optional. A name that identifies the operation.
+	PageSize      uint32                 `protobuf:"varint,5,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`      // Optional. The maximum number of rows in one page. 0 disables pagination.
+	PageToken     string                 `protobuf:"bytes,6,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`    // Optional. An opaque token from a previous page response.
+	FenceToken    string                 `protobuf:"bytes,8,opt,name=fence_token,json=fenceToken,proto3" json:"fence_token,omitempty"` // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -743,6 +744,13 @@ func (x *QueryRequest) GetPageSize() uint32 {
 func (x *QueryRequest) GetPageToken() string {
 	if x != nil {
 		return x.PageToken
+	}
+	return ""
+}
+
+func (x *QueryRequest) GetFenceToken() string {
+	if x != nil {
+		return x.FenceToken
 	}
 	return ""
 }
@@ -937,6 +945,7 @@ type BeginTx struct {
 	Tag                    string                 `protobuf:"bytes,4,opt,name=tag,proto3" json:"tag,omitempty"`                                                                     // Optional. A name that identifies the operation.
 	ReadOnly               bool                   `protobuf:"varint,5,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`                                          // The transaction only reads its snapshot.
 	IdempotencyFingerprint []byte                 `protobuf:"bytes,6,opt,name=idempotency_fingerprint,json=idempotencyFingerprint,proto3" json:"idempotency_fingerprint,omitempty"` // Optional. 0 to 64 bytes that the record of idempotency_key compares.
+	FenceToken             string                 `protobuf:"bytes,7,opt,name=fence_token,json=fenceToken,proto3" json:"fence_token,omitempty"`                                     // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -1011,6 +1020,13 @@ func (x *BeginTx) GetIdempotencyFingerprint() []byte {
 		return x.IdempotencyFingerprint
 	}
 	return nil
+}
+
+func (x *BeginTx) GetFenceToken() string {
+	if x != nil {
+		return x.FenceToken
+	}
+	return ""
 }
 
 type CommitTx struct {
@@ -1292,7 +1308,10 @@ type ExecuteTxRequest struct {
 	// The transaction only reads its snapshot.
 	ReadOnly bool `protobuf:"varint,10,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
 	// The server checks the steps and commits nothing.
-	DryRun        bool `protobuf:"varint,11,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	DryRun bool `protobuf:"varint,11,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`
+	// Optional. The fence token of the fenced tenant. A request without
+	// tenant must leave it empty.
+	FenceToken    string `protobuf:"bytes,12,opt,name=fence_token,json=fenceToken,proto3" json:"fence_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1374,6 +1393,13 @@ func (x *ExecuteTxRequest) GetDryRun() bool {
 		return x.DryRun
 	}
 	return false
+}
+
+func (x *ExecuteTxRequest) GetFenceToken() string {
+	if x != nil {
+		return x.FenceToken
+	}
+	return ""
 }
 
 type SqlStep struct {
@@ -2280,6 +2306,7 @@ type StartJobRequest struct {
 	IdempotencyTtl *durationpb.Duration   `protobuf:"bytes,5,opt,name=idempotency_ttl,json=idempotencyTtl,proto3" json:"idempotency_ttl,omitempty"` // If omitted, 1 hour. The maximum is 7 days.
 	Tag            string                 `protobuf:"bytes,6,opt,name=tag,proto3" json:"tag,omitempty"`                                             // Optional. A name that identifies the operation.
 	DryRun         bool                   `protobuf:"varint,7,opt,name=dry_run,json=dryRun,proto3" json:"dry_run,omitempty"`                        // The server checks the statement and registers no job.
+	FenceToken     string                 `protobuf:"bytes,8,opt,name=fence_token,json=fenceToken,proto3" json:"fence_token,omitempty"`             // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2363,6 +2390,13 @@ func (x *StartJobRequest) GetDryRun() bool {
 	return false
 }
 
+func (x *StartJobRequest) GetFenceToken() string {
+	if x != nil {
+		return x.FenceToken
+	}
+	return ""
+}
+
 type StartJobResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"` // The ID of the job. Empty when dry_run is set.
@@ -2420,6 +2454,7 @@ type ControlJobRequest struct {
 	Tenant        *TenantKey             `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"` // The tenant of a job of one tenant. Omit it for any other job.
 	Sql           string                 `protobuf:"bytes,2,opt,name=sql,proto3" json:"sql,omitempty"`       // One statement of the class job_control.
 	Params        map[string]*Value      `protobuf:"bytes,3,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	FenceToken    string                 `protobuf:"bytes,4,opt,name=fence_token,json=fenceToken,proto3" json:"fence_token,omitempty"` // Optional. The fence token of the fenced tenant. A request without tenant must leave it empty.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2473,6 +2508,13 @@ func (x *ControlJobRequest) GetParams() map[string]*Value {
 		return x.Params
 	}
 	return nil
+}
+
+func (x *ControlJobRequest) GetFenceToken() string {
+	if x != nil {
+		return x.FenceToken
+	}
+	return ""
 }
 
 type ControlJobResponse struct {
@@ -2960,7 +3002,7 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value\"/\n" +
 	"\tTenantKey\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\tR\x02id\"\xa9\x02\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\xca\x02\n" +
 	"\fQueryRequest\x12\x10\n" +
 	"\x03sql\x18\x01 \x01(\tR\x03sql\x12:\n" +
 	"\x06params\x18\a \x03(\v2\".osmia.v1.QueryRequest.ParamsEntryR\x06params\x12+\n" +
@@ -2968,7 +3010,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x03tag\x18\x04 \x01(\tR\x03tag\x12\x1b\n" +
 	"\tpage_size\x18\x05 \x01(\rR\bpageSize\x12\x1d\n" +
 	"\n" +
-	"page_token\x18\x06 \x01(\tR\tpageToken\x1aJ\n" +
+	"page_token\x18\x06 \x01(\tR\tpageToken\x12\x1f\n" +
+	"\vfence_token\x18\b \x01(\tR\n" +
+	"fenceToken\x1aJ\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12%\n" +
 	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01J\x04\b\x02\x10\x03\"\xae\x01\n" +
@@ -2982,14 +3026,16 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\aexecute\x18\x02 \x01(\v2\x11.osmia.v1.SqlStepH\x00R\aexecute\x12,\n" +
 	"\x06commit\x18\x03 \x01(\v2\x12.osmia.v1.CommitTxH\x00R\x06commit\x122\n" +
 	"\brollback\x18\x04 \x01(\v2\x14.osmia.v1.RollbackTxH\x00R\brollbackB\b\n" +
-	"\x06action\"\x8b\x02\n" +
+	"\x06action\"\xac\x02\n" +
 	"\aBeginTx\x12+\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12'\n" +
 	"\x0fidempotency_key\x18\x02 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12\x10\n" +
 	"\x03tag\x18\x04 \x01(\tR\x03tag\x12\x1b\n" +
 	"\tread_only\x18\x05 \x01(\bR\breadOnly\x127\n" +
-	"\x17idempotency_fingerprint\x18\x06 \x01(\fR\x16idempotencyFingerprint\"3\n" +
+	"\x17idempotency_fingerprint\x18\x06 \x01(\fR\x16idempotencyFingerprint\x12\x1f\n" +
+	"\vfence_token\x18\a \x01(\tR\n" +
+	"fenceToken\"3\n" +
 	"\bCommitTx\x12'\n" +
 	"\x05steps\x18\x01 \x03(\v2\x11.osmia.v1.SqlStepR\x05steps\"\f\n" +
 	"\n" +
@@ -3002,7 +3048,7 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\rBeginTxResult\"b\n" +
 	"\x0eCommitTxResult\x12.\n" +
 	"\aresults\x18\x03 \x03(\v2\x14.osmia.v1.StepResultR\aresults\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayedJ\x04\b\x01\x10\x02\"\xb5\x02\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayedJ\x04\b\x01\x10\x02\"\xd6\x02\n" +
 	"\x10ExecuteTxRequest\x12'\n" +
 	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12'\n" +
@@ -3011,7 +3057,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x03tag\x18\a \x01(\tR\x03tag\x12\x1b\n" +
 	"\tread_only\x18\n" +
 	" \x01(\bR\breadOnly\x12\x17\n" +
-	"\adry_run\x18\v \x01(\bR\x06dryRunJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\t\"\x8d\x02\n" +
+	"\adry_run\x18\v \x01(\bR\x06dryRun\x12\x1f\n" +
+	"\vfence_token\x18\f \x01(\tR\n" +
+	"fenceTokenJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\t\"\x8d\x02\n" +
 	"\aSqlStep\x12\x10\n" +
 	"\x03sql\x18\x01 \x01(\tR\x03sql\x125\n" +
 	"\x06params\x18\x06 \x03(\v2\x1d.osmia.v1.SqlStep.ParamsEntryR\x06params\x12+\n" +
@@ -3081,7 +3129,7 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\adry_run\x18\x05 \x01(\bR\x06dryRun\"f\n" +
 	"\x18ExecuteCatalogTxResponse\x12.\n" +
 	"\aresults\x18\x01 \x03(\v2\x14.osmia.v1.StepResultR\aresults\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayed\"\xf3\x02\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayed\"\x94\x03\n" +
 	"\x0fStartJobRequest\x12+\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x10\n" +
 	"\x03sql\x18\x02 \x01(\tR\x03sql\x12=\n" +
@@ -3089,17 +3137,21 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x0fidempotency_key\x18\x04 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12\x10\n" +
 	"\x03tag\x18\x06 \x01(\tR\x03tag\x12\x17\n" +
-	"\adry_run\x18\a \x01(\bR\x06dryRun\x1aJ\n" +
+	"\adry_run\x18\a \x01(\bR\x06dryRun\x12\x1f\n" +
+	"\vfence_token\x18\b \x01(\tR\n" +
+	"fenceToken\x1aJ\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12%\n" +
 	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01\"E\n" +
 	"\x10StartJobResponse\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayed\"\xdf\x01\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayed\"\x80\x02\n" +
 	"\x11ControlJobRequest\x12+\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x10\n" +
 	"\x03sql\x18\x02 \x01(\tR\x03sql\x12?\n" +
-	"\x06params\x18\x03 \x03(\v2'.osmia.v1.ControlJobRequest.ParamsEntryR\x06params\x1aJ\n" +
+	"\x06params\x18\x03 \x03(\v2'.osmia.v1.ControlJobRequest.ParamsEntryR\x06params\x12\x1f\n" +
+	"\vfence_token\x18\x04 \x01(\tR\n" +
+	"fenceToken\x1aJ\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12%\n" +
 	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01\"D\n" +

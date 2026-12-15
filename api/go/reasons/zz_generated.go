@@ -113,30 +113,31 @@ var (
 	DependentsExist       = Error{12} // DEPENDENTS_EXIST
 	JobInProgress         = Error{13} // JOB_IN_PROGRESS
 	InvalidState          = Error{14} // INVALID_STATE
-	UniqueViolation       = Error{15} // UNIQUE_VIOLATION
-	NamedEventExists      = Error{16} // NAMED_EVENT_EXISTS
-	ObjectAlreadyExists   = Error{17} // OBJECT_ALREADY_EXISTS
-	ObjectNotFound        = Error{18} // OBJECT_NOT_FOUND
-	SqlSyntax             = Error{19} // SQL_SYNTAX
-	TypeMismatch          = Error{20} // TYPE_MISMATCH
-	TenantMismatch        = Error{21} // TENANT_MISMATCH
-	InvalidRequest        = Error{22} // INVALID_REQUEST
-	InvalidValue          = Error{23} // INVALID_VALUE
-	ValueOutOfRange       = Error{24} // VALUE_OUT_OF_RANGE
-	DivisionByZero        = Error{25} // DIVISION_BY_ZERO
-	BufferFull            = Error{26} // BUFFER_FULL
-	TenantQuotaExceeded   = Error{27} // TENANT_QUOTA_EXCEEDED
-	DiskFull              = Error{28} // DISK_FULL
-	TxTooLarge            = Error{29} // TX_TOO_LARGE
-	SnapshotExpired       = Error{30} // SNAPSHOT_EXPIRED
-	SizeLimitExceeded     = Error{31} // SIZE_LIMIT_EXCEEDED
-	ServerBusy            = Error{32} // SERVER_BUSY
-	DeadlineExceeded      = Error{33} // no reason, DEADLINE_EXCEEDED
-	Cancelled             = Error{34} // no reason, CANCELLED
-	PermissionDenied      = Error{35} // no reason, PERMISSION_DENIED
-	Unauthenticated       = Error{36} // no reason, UNAUTHENTICATED
-	Unimplemented         = Error{37} // no reason, UNIMPLEMENTED
-	Internal              = Error{38} // no reason, INTERNAL
+	TenantFenced          = Error{15} // TENANT_FENCED
+	UniqueViolation       = Error{16} // UNIQUE_VIOLATION
+	NamedEventExists      = Error{17} // NAMED_EVENT_EXISTS
+	ObjectAlreadyExists   = Error{18} // OBJECT_ALREADY_EXISTS
+	ObjectNotFound        = Error{19} // OBJECT_NOT_FOUND
+	SqlSyntax             = Error{20} // SQL_SYNTAX
+	TypeMismatch          = Error{21} // TYPE_MISMATCH
+	TenantMismatch        = Error{22} // TENANT_MISMATCH
+	InvalidRequest        = Error{23} // INVALID_REQUEST
+	InvalidValue          = Error{24} // INVALID_VALUE
+	ValueOutOfRange       = Error{25} // VALUE_OUT_OF_RANGE
+	DivisionByZero        = Error{26} // DIVISION_BY_ZERO
+	BufferFull            = Error{27} // BUFFER_FULL
+	TenantQuotaExceeded   = Error{28} // TENANT_QUOTA_EXCEEDED
+	DiskFull              = Error{29} // DISK_FULL
+	TxTooLarge            = Error{30} // TX_TOO_LARGE
+	SnapshotExpired       = Error{31} // SNAPSHOT_EXPIRED
+	SizeLimitExceeded     = Error{32} // SIZE_LIMIT_EXCEEDED
+	ServerBusy            = Error{33} // SERVER_BUSY
+	DeadlineExceeded      = Error{34} // no reason, DEADLINE_EXCEEDED
+	Cancelled             = Error{35} // no reason, CANCELLED
+	PermissionDenied      = Error{36} // no reason, PERMISSION_DENIED
+	Unauthenticated       = Error{37} // no reason, UNAUTHENTICATED
+	Unimplemented         = Error{38} // no reason, UNIMPLEMENTED
+	Internal              = Error{39} // no reason, INTERNAL
 )
 
 // The fields of the metadata, in the order of the list.
@@ -155,6 +156,9 @@ var (
 	MetadataKeyName      = MetadataField{12} // keyName
 	MetadataRangeColumns = MetadataField{13} // rangeColumns
 	MetadataPath         = MetadataField{14} // path
+	MetadataTenantType   = MetadataField{15} // tenantType
+	MetadataTenant       = MetadataField{16} // tenant
+	MetadataFenceId      = MetadataField{17} // fenceId
 )
 
 type errorEntry struct {
@@ -242,6 +246,12 @@ var errorTable = [...]errorEntry{
 		reason: "INVALID_STATE",
 		code:   9, // FAILED_PRECONDITION
 		retry:  RetryNever,
+	},
+	{
+		reason:   "TENANT_FENCED",
+		code:     9, // FAILED_PRECONDITION
+		retry:    RetryNever,
+		metadata: []MetadataField{MetadataTenantType, MetadataTenant, MetadataFenceId},
 	},
 	{
 		reason:   "UNIQUE_VIOLATION",
@@ -400,4 +410,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "keyName"},
 	{name: "rangeColumns"},
 	{name: "path"},
+	{name: "tenantType"},
+	{name: "tenant"},
+	{name: "fenceId"},
 }

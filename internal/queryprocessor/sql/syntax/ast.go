@@ -860,6 +860,30 @@ type PurgeTenant struct {
 	Force bool
 }
 
+// FenceTenant is FENCE TENANT [REPLACE <expr> | FORCE]. Replace is the
+// fence ID that REPLACE compares, or nil without REPLACE. The tenant of the
+// request is the tenant that the statement fences, so the statement names
+// none.
+type FenceTenant struct {
+	At      int
+	Replace Expr
+	Force   bool
+}
+
+// UnfenceTenant is UNFENCE TENANT [FORCE].
+type UnfenceTenant struct {
+	At    int
+	Force bool
+}
+
+// SetAutoIncrement is SET AUTO_INCREMENT ON <table> (<column>) = <expr>.
+type SetAutoIncrement struct {
+	At     int
+	Table  *ObjectName
+	Column *Ident
+	Value  Expr
+}
+
 // Explain is EXPLAIN <statement>.
 type Explain struct {
 	At        int
@@ -914,6 +938,15 @@ func (n *TruncateTable) Pos() int { return n.At }
 // Pos returns the offset of PURGE.
 func (n *PurgeTenant) Pos() int { return n.At }
 
+// Pos returns the offset of FENCE.
+func (n *FenceTenant) Pos() int { return n.At }
+
+// Pos returns the offset of UNFENCE.
+func (n *UnfenceTenant) Pos() int { return n.At }
+
+// Pos returns the offset of SET.
+func (n *SetAutoIncrement) Pos() int { return n.At }
+
 // Pos returns the offset of EXPLAIN.
 func (n *Explain) Pos() int { return n.At }
 
@@ -964,6 +997,15 @@ func (*TruncateTable) Kind() statements.Kind { return statements.TruncateTable }
 
 // Kind returns statements.PurgeTenant.
 func (*PurgeTenant) Kind() statements.Kind { return statements.PurgeTenant }
+
+// Kind returns statements.FenceTenant.
+func (*FenceTenant) Kind() statements.Kind { return statements.FenceTenant }
+
+// Kind returns statements.UnfenceTenant.
+func (*UnfenceTenant) Kind() statements.Kind { return statements.UnfenceTenant }
+
+// Kind returns statements.SetAutoIncrement.
+func (*SetAutoIncrement) Kind() statements.Kind { return statements.SetAutoIncrement }
 
 // Kind returns statements.Explain.
 func (*Explain) Kind() statements.Kind { return statements.Explain }

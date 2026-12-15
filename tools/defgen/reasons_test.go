@@ -79,7 +79,7 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 		{
 			name: "two errors with no reason and one gRPC code",
 			edit: edit(reasonsPath, "code: PERMISSION_DENIED", "code: CANCELLED"),
-			want: "defs/reasons.txtpb: error 35: the gRPC code CANCELLED has two errors with no reason; error 34 is the other",
+			want: "defs/reasons.txtpb: error 36: the gRPC code CANCELLED has two errors with no reason; error 35 is the other",
 		},
 		{
 			name: "a reason that gives an identifier of the Go code",

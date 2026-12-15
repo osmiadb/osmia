@@ -2,6 +2,7 @@ package keyspace_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"slices"
 	"strings"
@@ -387,9 +388,11 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 				has bool
 				s   string
 			}{{false, ""}, {true, ""}, {true, "payment API timeout"}} {
-				p := keyspace.ConsumerPending{Event: ev, RedriveCount: math.MaxUint64, FromRedrive: redrive, HasLastError: lastErr.has, LastError: lastErr.s}
-				if got, err := keyspace.DecodeConsumerPending(keyspace.EncodeConsumerPending(p)); err != nil || got != p {
-					t.Errorf("pending: %+v, %v, want %+v", got, err, p)
+				for _, counts := range [][2]uint64{{0, 0}, {1, 0}, {0, 1}, {math.MaxUint64, math.MaxUint64 - 1}} {
+					p := keyspace.ConsumerPending{Event: ev, RedriveCount: math.MaxUint64, FromRedrive: redrive, DeliverCount: counts[0], DeferCount: counts[1], HasLastError: lastErr.has, LastError: lastErr.s}
+					if got, err := keyspace.DecodeConsumerPending(keyspace.EncodeConsumerPending(p)); err != nil || got != p {
+						t.Errorf("pending: %+v, %v, want %+v", got, err, p)
+					}
 				}
 				for _, state := range []keyspace.ConsumerDeliveryState{keyspace.StateDelivering, keyspace.StateRetryWaiting, keyspace.StateDeferred} {
 					f := keyspace.ConsumerInflight{
@@ -425,6 +428,37 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 }
 
 func ident16(b byte) [16]byte { return [16]byte{b, 15: b} }
+
+// A pending event whose counts are both 0 has the value that it had before
+// the counts: the counts take 16 bytes only when one of them is not 0. A
+// value with the bit of the counts and two counts of 0 does not decode, so
+// that each value has one encoding.
+func TestThePendingCountsTakeBytesOnlyWhenOneIsNotZero(t *testing.T) {
+	ev := keyspace.ConsumerEvent{Seq: 3, HasOrderingKey: true, OrderingKey: "k"}
+	p := keyspace.ConsumerPending{Event: ev, RedriveCount: 2, FromRedrive: true, HasLastError: true, LastError: "e"}
+	plain := keyspace.EncodeConsumerPending(p)
+	want := binary.BigEndian.AppendUint64(nil, 2)
+	want = append(want, 1, 1, 1, 'e')
+	if !bytes.HasSuffix(plain, want) {
+		t.Errorf("the pending event without counts ends with %x, want %x", plain[len(plain)-len(want):], want)
+	}
+	p.DeferCount = 5
+	counted := keyspace.EncodeConsumerPending(p)
+	if len(counted) != len(plain)+16 {
+		t.Errorf("the pending event with counts has %d bytes, want %d", len(counted), len(plain)+16)
+	}
+	// The flags are the 4 bytes before the end of plain, and the counts
+	// follow them.
+	at := len(plain) - 4
+	if counted[at] != plain[at]|1<<1 {
+		t.Errorf("the flags of the pending event with counts are %#02x, want %#02x", counted[at], plain[at]|1<<1)
+	}
+	zero := bytes.Clone(counted)
+	zero[at+16] = 0
+	if got, err := keyspace.DecodeConsumerPending(zero); err == nil {
+		t.Errorf("the pending event with the bit of the counts and two counts of 0 decoded as %+v", got)
+	}
+}
 
 // The counts of a tenant add the counts of its two bands: the events that
 // wait, the events in process in each state, and the ordering keys that they

@@ -108,7 +108,7 @@ func holds(cond *bind.Expr, row []types.Value, env *bind.Env) (bool, error) {
 
 // limit runs the Limit n: it passes the first rows of its input that LIMIT
 // counts, and then stops its input. It evaluates LIMIT once, before it
-// reads a row.
+// reads a row. A Sort input holds only the rows that LIMIT keeps (sortTop).
 func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) error {
 	limit, err := count(n.Limit, env)
 	if err != nil {
@@ -116,6 +116,9 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 	}
 	if limit == 0 {
 		return nil
+	}
+	if s, ok := n.Input.(*plan.Sort); ok && limit > 0 {
+		return r.sortTop(s, limit, env, left, out)
 	}
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		more, err := out(row, size)

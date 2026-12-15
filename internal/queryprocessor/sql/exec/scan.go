@@ -352,7 +352,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs, NullUnknown: true}, nil
 
 	case scanplan.BitmapPK:
-		rng, empty, unknown, failed, err := r.evalRange3VL(e.PKRange, left, env, acct, false)
+		kr, failed, err := r.evalRange3VL(e.KeyRange, left, env, acct, false)
 		if err != nil {
 			return nil, err
 		}
@@ -360,11 +360,30 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			return fallback(e)
 		}
 		return &access.BitmapExpr{
-			Kind:      scanplan.BitmapPK,
-			Source:    e.Source,
-			PKRange:   rng,
-			PKEmpty:   empty,
-			PKUnknown: unknown,
+			Kind:       scanplan.BitmapPK,
+			Source:     e.Source,
+			KeyRange:   kr.rng,
+			KeyEmpty:   kr.empty,
+			KeyUnknown: kr.unknown,
+		}, nil
+
+	case scanplan.BitmapUnique:
+		// The entries of a UNIQUE constraint hold NULL: IS NULL and IS NOT
+		// DISTINCT FROM NULL read its entries of NULL.
+		kr, failed, err := r.evalRange3VL(e.KeyRange, left, env, acct, true)
+		if err != nil {
+			return nil, err
+		}
+		if failed {
+			return fallback(e)
+		}
+		return &access.BitmapExpr{
+			Kind:        scanplan.BitmapUnique,
+			Source:      e.Source,
+			KeyRange:    kr.rng,
+			KeyEmpty:    kr.empty,
+			KeyUnknown:  kr.unknown,
+			NullUnknown: !kr.nullFalse,
 		}, nil
 
 	case scanplan.BitmapLink:
@@ -383,7 +402,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}
 		if e.Link.TargetUnique != nil {
 			tu := e.Link.TargetUnique
-			rng, empty, unknown, failed, err := r.evalRange3VL(tu.Range, left, env, acct, true)
+			kr, failed, err := r.evalRange3VL(tu.Range, left, env, acct, true)
 			if err != nil {
 				return nil, err
 			}
@@ -398,10 +417,10 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 				return &access.BitmapExpr{Kind: scanplan.BitmapLink, Link: le}, nil
 			}
 			le.TargetUnique = &access.UniqueTargetPred{
-				Range:   rng,
+				Range:   kr.rng,
 				Source:  tu.Source,
-				Empty:   empty,
-				Unknown: unknown,
+				Empty:   kr.empty,
+				Unknown: kr.unknown,
 				IsNull:  tu.IsNull,
 			}
 		}
@@ -413,22 +432,32 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 	return nil, fmt.Errorf("unknown planned bitmap expression kind %d", e.Kind)
 }
 
-func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq bool) (rng access.Range, empty, unknown, failed bool, err error) {
-	rng.Key = pr.Key
+// keyRange3VL is a range of a key that evalRange3VL evaluated. empty is
+// true when the range holds no value, and unknown when a value of a
+// condition is NULL. nullFalse is true when a condition IN (...) or IN
+// (<query>) has no value: it is FALSE, not UNKNOWN, on the rows whose column
+// is NULL.
+type keyRange3VL struct {
+	rng                       access.Range
+	empty, unknown, nullFalse bool
+}
+
+func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq bool) (kr keyRange3VL, failed bool, err error) {
+	kr.rng.Key = pr.Key
 	cols := make([]access.Column, 0, len(pr.Columns))
 	for _, c := range pr.Columns {
 		var col access.Column
 		for _, xs := range c.Equal {
 			if xs == nil {
 				if !allowNullEq {
-					empty = true
+					kr.empty = true
 					continue
 				}
 				col.Equal = append(col.Equal, []types.Value{types.Null()})
 				continue
 			}
 			if len(xs) == 0 {
-				empty = true
+				kr.empty, kr.nullFalse = true, true
 				continue
 			}
 			var nonNull []types.Value
@@ -437,9 +466,9 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				v, evalErr := x.Eval(left, env)
 				if evalErr != nil {
 					if perr := r.acct.Pass(0); perr != nil {
-						return access.Range{}, false, false, false, perr
+						return keyRange3VL{}, false, perr
 					}
-					return access.Range{}, false, false, true, nil
+					return keyRange3VL{}, true, nil
 				}
 				if v.IsNull() {
 					hasNull = true
@@ -448,15 +477,15 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				}
 			}
 			if hasNull {
-				unknown = true
+				kr.unknown = true
 			}
 			if len(nonNull) == 0 {
-				empty = true
+				kr.empty = true
 				continue
 			}
 			if len(nonNull) > 1 {
 				if err := acct().Hold(account.ValuesMemorySize(nonNull)); err != nil {
-					return access.Range{}, false, false, false, err
+					return keyRange3VL{}, false, err
 				}
 			}
 			col.Equal = append(col.Equal, nonNull)
@@ -465,22 +494,22 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			v, evalErr := ax.Eval(left, env)
 			if evalErr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
-					return access.Range{}, false, false, false, perr
+					return keyRange3VL{}, false, perr
 				}
-				return access.Range{}, false, false, true, nil
+				return keyRange3VL{}, true, nil
 			}
 			if v.IsNull() {
-				empty, unknown = true, true
+				kr.empty, kr.unknown = true, true
 				continue
 			}
 			vs := v.Elems()
 			if len(vs) == 0 {
-				empty = true
+				kr.empty = true
 				continue
 			}
 			if len(vs) > 1 {
 				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
-					return access.Range{}, false, false, false, err
+					return keyRange3VL{}, false, err
 				}
 			}
 			col.Equal = append(col.Equal, vs)
@@ -489,12 +518,12 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			v, evalErr := x.Eval(left, env)
 			if evalErr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
-					return access.Range{}, false, false, false, perr
+					return keyRange3VL{}, false, perr
 				}
-				return access.Range{}, false, false, true, nil
+				return keyRange3VL{}, true, nil
 			}
 			if v.IsNull() && !allowNullEq {
-				empty = true
+				kr.empty = true
 				continue
 			}
 			col.Equal = append(col.Equal, []types.Value{v})
@@ -503,20 +532,20 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			vs, hasNull, qerr := qx.ValuesWithNull(env)
 			if qerr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
-					return access.Range{}, false, false, false, perr
+					return keyRange3VL{}, false, perr
 				}
-				return access.Range{}, false, false, true, nil
+				return keyRange3VL{}, true, nil
 			}
 			if hasNull {
-				unknown = true
+				kr.unknown = true
 			}
 			if len(vs) == 0 {
-				empty = true
+				kr.empty, kr.nullFalse = true, kr.nullFalse || !hasNull
 				continue
 			}
 			if len(vs) > 1 {
 				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
-					return access.Range{}, false, false, false, err
+					return keyRange3VL{}, false, err
 				}
 			}
 			col.Equal = append(col.Equal, vs)
@@ -525,13 +554,13 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			v, evalErr := b.Value.Eval(left, env)
 			if evalErr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
-					return access.Range{}, false, false, false, perr
+					return keyRange3VL{}, false, perr
 				}
-				return access.Range{}, false, false, true, nil
+				return keyRange3VL{}, true, nil
 			}
 			if v.IsNull() {
-				empty = true
-				unknown = true
+				kr.empty = true
+				kr.unknown = true
 				continue
 			}
 			col.Lower = append(col.Lower, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
@@ -540,13 +569,13 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			v, evalErr := b.Value.Eval(left, env)
 			if evalErr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
-					return access.Range{}, false, false, false, perr
+					return keyRange3VL{}, false, perr
 				}
-				return access.Range{}, false, false, true, nil
+				return keyRange3VL{}, true, nil
 			}
 			if v.IsNull() {
-				empty = true
-				unknown = true
+				kr.empty = true
+				kr.unknown = true
 				continue
 			}
 			col.Upper = append(col.Upper, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
@@ -554,13 +583,13 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 		if len(c.Arith) > 0 && len(col.Equal) == 0 {
 			var none bool
 			if col.Within, none = arithWithin(c.Arith, left, env); none {
-				empty = true
+				kr.empty = true
 			}
 		}
 		cols = append(cols, col)
 	}
-	rng.Columns = cols
-	return rng, empty, unknown, false, nil
+	kr.rng.Columns = cols
+	return kr, false, nil
 }
 
 // accessLinkHops returns the hops of the scan of each planned hop of hops.
@@ -635,10 +664,10 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 	var rem []*access.BitmapExpr
 	for _, ch := range conjuncts {
 		if ch.Kind == scanplan.BitmapPK && pkRange == nil {
-			if ch.PKEmpty {
+			if ch.KeyEmpty {
 				return nil, true, nil
 			}
-			r := ch.PKRange
+			r := ch.KeyRange
 			pkRange = &r
 			continue
 		}
@@ -653,18 +682,19 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 }
 
 // bitmapRowSource returns the read of the bitmap plan bp under which a scan
-// reads its rows: the first read that no OPTIONAL term alone uses, or the
-// primary key.
+// reads its rows: the first read of a UNIQUE constraint or an index that no
+// OPTIONAL term alone uses, in the order of EXPLAIN, or the primary key.
 func bitmapRowSource(bp *plan.BitmapPlan) *plan.ScanRead {
-	for _, r := range bp.Reads {
+	reads := slices.Concat(bp.Uniques, bp.Reads)
+	for _, r := range reads {
 		if !r.Optional {
 			return r
 		}
 	}
-	if bp.PKSource != nil || len(bp.Reads) == 0 {
+	if bp.PKSource != nil || len(reads) == 0 {
 		return bp.PKSource
 	}
-	return bp.Reads[0]
+	return reads[0]
 }
 
 // usedWhere returns the bitmap predicate where of WHERE without the

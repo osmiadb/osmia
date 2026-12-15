@@ -145,8 +145,8 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where *BitmapExpr
 				out[spec.colPos] = e.Value
 			}
 		case scanplan.BitmapPK:
-			if !e.PKEmpty {
-				for i, col := range e.PKRange.Columns {
+			if !e.KeyEmpty {
+				for i, col := range e.KeyRange.Columns {
 					if i >= len(def.PrimaryKey.Columns) {
 						break
 					}

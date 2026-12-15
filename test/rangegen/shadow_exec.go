@@ -451,17 +451,51 @@ func bmPKSource(sp *ScanPlan) ReadSource {
 	}
 }
 
+// bmUniqueSource returns the read of the UNIQUE constraint name of the
+// bitmap plan sp.
+func bmUniqueSource(sp *ScanPlan, name string) ReadSource {
+	for _, u := range sp.BMUniqueReads {
+		if u.Unique.Name == name {
+			return bmUniqueReadSource(sp, u)
+		}
+	}
+	return bmUniqueReadSource(sp, sp.BMUniqueReads[0])
+}
+
+func bmUniqueReadSource(sp *ScanPlan, u BMUniqueRead) ReadSource {
+	rcols := make([]string, len(u.RangeCols))
+	for i, col := range u.RangeCols {
+		rcols[i] = sp.Table.Columns[col].Name
+	}
+	return ReadSource{
+		Schema:       "public",
+		Object:       sp.Table.Name,
+		KeyType:      "UNIQUE",
+		KeyName:      u.Unique.Name,
+		RangeColumns: rcols,
+		Path:         sp.Path,
+	}
+}
+
 // bmRowSource returns the read of the bitmap plan sp under which a scan
-// reads its rows: the first read that no OPTIONAL term alone uses, or the
-// primary key, or the first read.
+// reads its rows: the first read of a UNIQUE constraint or an index that no
+// OPTIONAL term alone uses, or the primary key, or the first such read.
 func bmRowSource(sp *ScanPlan) ReadSource {
+	for _, u := range sp.BMUniqueReads {
+		if !u.Optional {
+			return bmUniqueReadSource(sp, u)
+		}
+	}
 	for _, r := range sp.BMReads {
 		if !r.Optional {
 			return bmReadSource(sp, r)
 		}
 	}
-	if sp.HasBMPK || len(sp.BMReads) == 0 {
+	switch {
+	case sp.HasBMPK || len(sp.BMUniqueReads)+len(sp.BMReads) == 0:
 		return bmPKSource(sp)
+	case len(sp.BMUniqueReads) > 0:
+		return bmUniqueReadSource(sp, sp.BMUniqueReads[0])
 	}
 	return bmReadSource(sp, sp.BMReads[0])
 }
@@ -508,8 +542,15 @@ func splitPKNode(where *BMNode, outerRow []Value) (pkNode *BMNode, rem *BMNode) 
 // UNKNOWN rather than FALSE, for the outer row outerRow. Bounds that cross
 // leave the range empty too, but a run then still reads the other
 // conjuncts of its WHERE.
-func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty, unknown bool) {
-	for _, term := range n.PKTerms {
+// pkEmptyOf returns whether the ranges of the BitmapPK or BitmapUnique leaf
+// n hold no value, whether a value of its terms is NULL, and whether a term
+// IN (...) or IN (<query>) has no value, which makes the leaf FALSE, not
+// UNKNOWN, on the rows whose column is NULL.
+func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty, unknown, nullFalse bool) {
+	// The entries of a UNIQUE constraint hold NULL, and the primary key
+	// does not.
+	nulls := n.Unique != nil
+	for _, term := range n.KeyTerms {
 		//exhaustive:ignore
 		switch term.Kind {
 		case ExprEq:
@@ -517,7 +558,7 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 				unknown, empty = true, true
 			}
 		case ExprNotDistinct:
-			if term.Op.Eval(outerRow).Null {
+			if term.Op.Eval(outerRow).Null && !nulls {
 				empty = true
 			}
 		case ExprIn:
@@ -531,6 +572,7 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 			}
 			if nonNull == 0 {
 				empty = true
+				nullFalse = nullFalse || len(term.Ops) == 0
 			}
 		case ExprInArray:
 			if term.ArrNull {
@@ -542,12 +584,13 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 			dyn := dynSets[term]
 			if dyn == nil || len(dyn.Vals) == 0 {
 				empty = true
+				nullFalse = nullFalse || dyn == nil || !dyn.HasNull
 			}
 			if dyn != nil && dyn.HasNull {
 				unknown = true
 			}
 		case ExprIsNull:
-			empty = true
+			empty = empty || !nulls
 		case ExprRange, ExprBetween:
 			for _, b := range term.Bounds {
 				if b.Op.Eval(outerRow).Null {
@@ -556,15 +599,16 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 			}
 		}
 	}
-	return empty, unknown
+	return empty, unknown, nullFalse
 }
 
-// pkWhereOf returns the terms of the BitmapPK leaf n as one predicate.
-func pkWhereOf(n *BMNode) *Expr {
-	if len(n.PKTerms) == 1 {
-		return n.PKTerms[0]
+// keyWhereOf returns the terms of the BitmapPK or BitmapUnique leaf n as one
+// predicate.
+func keyWhereOf(n *BMNode) *Expr {
+	if len(n.KeyTerms) == 1 {
+		return n.KeyTerms[0]
 	}
-	return &Expr{Kind: ExprAnd, Children: n.PKTerms}
+	return &Expr{Kind: ExprAnd, Children: n.KeyTerms}
 }
 
 func bmIndexSource(sp *ScanPlan, indexName string) ReadSource {
@@ -923,11 +967,11 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), outerRow)
 			var baseSpans []ReadSpan
 			if pkNode != nil {
-				if empty, _ := pkEmptyOf(pkNode, outerRow, dynSets); empty {
+				if empty, _, _ := pkEmptyOf(pkNode, outerRow, dynSets); empty {
 					return nil, nil
 				}
-				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
-				baseSpans, _ = buildKeyRangeSpans(pkPlan, pkWhereOf(pkNode), outerRow, dynSets, ten, src)
+				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.KeyRangeCols}
+				baseSpans, _ = buildKeyRangeSpans(pkPlan, keyWhereOf(pkNode), outerRow, dynSets, ten, src)
 			} else {
 				baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
 			}
@@ -1361,7 +1405,10 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			var fs map[uint64]bool
 			if needFalse {
 				src := bmPKSource(sp)
-				if !n.Children[0].IsPK {
+				switch {
+				case n.Children[0].Unique != nil:
+					src = bmUniqueSource(sp, n.Children[0].Unique.Name)
+				case !n.Children[0].IsPK:
 					src = bmIndexSource(sp, n.Children[0].Index.Name)
 				}
 				fs = map[uint64]bool{}
@@ -1377,7 +1424,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 		if n.IsPK {
 			src := bmPKSource(sp)
 			// Check 3VL unknown / empty on PK terms, as evalRange3VL does.
-			pkEmpty, pkUnknown := pkEmptyOf(n, outerRow, dynSets)
+			pkEmpty, pkUnknown, _ := pkEmptyOf(n, outerRow, dynSets)
 			if pkEmpty {
 				var fs map[uint64]bool
 				if needFalse {
@@ -1397,9 +1444,9 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				Path:      sp.Path,
 				Kind:      PlanPK,
 				KeyCols:   t.PK,
-				RangeCols: n.PKRangeCols,
+				RangeCols: n.KeyRangeCols,
 			}
-			spans, ok := buildKeyRangeSpans(pkPlan, pkWhereOf(n), outerRow, dynSets, ten, src)
+			spans, ok := buildKeyRangeSpans(pkPlan, keyWhereOf(n), outerRow, dynSets, ten, src)
 			if !ok {
 				spans = nil
 			}
@@ -1445,6 +1492,57 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 					for id := range live {
 						if !tSet[id] {
 							fSet[id] = true
+						}
+					}
+				}
+			}
+			return tSet, fSet
+		}
+
+		if n.Unique != nil {
+			// access/bitmap_unique.go: the leaf scans the entries of the
+			// constraint in its ranges, and reads the Row ID of each from its
+			// row, which it does not record. Under NOT, it reads every entry
+			// of the constraint and the live rows, and its FALSE rows are
+			// those that it does not match whose first column is not NULL. A
+			// term IN (...) or IN (<query>) with no value is FALSE on every
+			// live row, and reads no entry.
+			u := *n.Unique
+			src := bmUniqueSource(sp, u.Name)
+			empty, unknown, nullFalse := pkEmptyOf(n, outerRow, dynSets)
+			var spans []ReadSpan
+			if !empty {
+				uPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanUnique, KeyName: u.Name, KeyCols: u.Columns, RangeCols: n.KeyRangeCols}
+				spans, _ = buildKeyRangeSpans(uPlan, keyWhereOf(n), outerRow, dynSets, ten, src)
+			}
+			tSet := map[uint64]bool{}
+			for _, s := range spans {
+				if rec != nil {
+					rec.add(s)
+				}
+				for _, r := range ts.Rows {
+					if s.MatchesWriteKey(WriteKey{Tenant: ten, Table: t.Name, Kind: KSUnique, IndexName: u.Name, UniqueVals: ExtractUnique(u, r.Values), PK: ExtractPK(t, r.Values)}) {
+						tSet[r.RowID] = true
+					}
+				}
+			}
+			var fSet map[uint64]bool
+			if needFalse {
+				fSet = map[uint64]bool{}
+				switch {
+				case unknown:
+				case empty && nullFalse:
+					for id := range allLive(src) {
+						fSet[id] = true
+					}
+				default:
+					if rec != nil {
+						rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanUniqueRange, IndexName: u.Name, ExcludeNullAtCol: -1})
+					}
+					allLive(src)
+					for _, r := range ts.Rows {
+						if !tSet[r.RowID] && !r.Values[u.Columns[0]].Null {
+							fSet[r.RowID] = true
 						}
 					}
 				}
@@ -2134,11 +2232,11 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 		src = bmPKSource(sp)
 		pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), nil)
 		if pkNode != nil {
-			if empty, _ := pkEmptyOf(pkNode, nil, dynSets); empty {
+			if empty, _, _ := pkEmptyOf(pkNode, nil, dynSets); empty {
 				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
 			}
-			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
-			baseSpans, _ = buildKeyRangeSpans(pkPlan, pkWhereOf(pkNode), nil, dynSets, ten, src)
+			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.KeyRangeCols}
+			baseSpans, _ = buildKeyRangeSpans(pkPlan, keyWhereOf(pkNode), nil, dynSets, ten, src)
 		} else {
 			baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
 		}
@@ -3127,7 +3225,7 @@ func splitShadowOrderWhere(where *BMNode, oc IndexDef) orderSplit {
 		bounds = append(bounds, RangeBound{Op: fixedOp(v.SQL(), v), Lower: lower, Inclusive: true})
 	}
 	for _, ch := range conjuncts {
-		onOrder := !ch.IsPK && ch.Index.Name == oc.Name && (ch.Kind != ExprNotDistinct || ch.Keyed)
+		onOrder := !ch.IsPK && ch.Unique == nil && ch.Index.Name == oc.Name && (ch.Kind != ExprNotDistinct || ch.Keyed)
 		if !onOrder {
 			rem = append(rem, ch)
 			continue

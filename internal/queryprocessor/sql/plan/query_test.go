@@ -297,8 +297,8 @@ func TestAnItemOfFromWithNoFunctionForItsSourceStopsThePlan(t *testing.T) {
 
 // The scan of the top-level query of a SELECT is Unordered when nothing
 // above it needs the order of the keys: the query has no ORDER BY, or sorts
-// its rows, and has no LIMIT, unless the keys of the sort hold each column
-// of the primary key. Its late columns are the columns of a type of
+// its rows. A sort under LIMIT whose keys can tie sorts the rows that tie by
+// the primary key, so its scan is Unordered too. Its late columns are the columns of a type of
 // variable size that only the items read, under a filter or LIMIT, which a
 // Materialize reads.
 func TestTheScanOfAQueryIsUnorderedWhenNothingNeedsItsOrder(t *testing.T) {
@@ -313,9 +313,9 @@ func TestTheScanOfAQueryIsUnorderedWhenNothingNeedsItsOrder(t *testing.T) {
 		{"SELECT a, b FROM t WHERE c = 1", true, []int{1}},
 		{"SELECT a, b FROM t LIMIT 3", false, nil},
 		{"SELECT a, b FROM t WHERE b = 'x'", true, nil},
-		{"SELECT b FROM t ORDER BY c LIMIT 2", false, nil},
-		{"SELECT b FROM t ORDER BY c, a LIMIT 2", false, nil},
-		{"SELECT b FROM t ORDER BY c, b, a + 0 LIMIT 2", false, nil},
+		{"SELECT b FROM t ORDER BY c LIMIT 2", true, nil},
+		{"SELECT b FROM t ORDER BY c, a LIMIT 2", true, nil},
+		{"SELECT b FROM t ORDER BY c, b, a + 0 LIMIT 2", true, nil},
 		{"SELECT b FROM t ORDER BY c, b, a LIMIT 2", true, nil},
 		{"SELECT b FROM t ORDER BY b, a LIMIT 2", true, nil},
 		{"SELECT b FROM t ORDER BY c", true, nil},

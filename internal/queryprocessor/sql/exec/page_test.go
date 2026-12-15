@@ -41,8 +41,10 @@ type pageTestTxn struct {
 	now     time.Time
 	nextNum uint64
 	// points counts the reads of one key, through Get and Lookup, by the
-	// kind of the key, when it is not nil.
+	// kind of the key, when it is not nil. ranged counts the keys that the
+	// reads of ranges visit, by their kind, when it is not nil.
 	points map[keys.Kind]int
+	ranged map[keys.Kind]int
 }
 
 func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
@@ -103,6 +105,7 @@ func (m *pageTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte
 	}
 	slices.Sort(in)
 	for _, k := range in {
+		m.countRanged(k)
 		if err := fn([]byte(k), m.keys[k]); err != nil {
 			return err
 		}
@@ -119,11 +122,19 @@ func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value
 	slices.Sort(in)
 	for i := len(in) - 1; i >= 0; i-- {
 		k := in[i]
+		m.countRanged(k)
 		if err := fn([]byte(k), m.keys[k]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+// countRanged counts the key k in ranged, when it is not nil.
+func (m *pageTestTxn) countRanged(k string) {
+	if m.ranged != nil {
+		kind, _ := keys.KindOf([]byte(k))
+		m.ranged[kind]++
+	}
 }
 func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error { return nil }
 func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error      { return nil }

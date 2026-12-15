@@ -169,7 +169,7 @@ func bitmapReadsRow(e *BitmapExpr, reads func(*bind.Expr) bool) bool {
 	if e == nil {
 		return false
 	}
-	if len(e.Arith) > 0 || reads(e.Value) || slices.ContainsFunc(e.Values, reads) || rangeReadsRow(e.PKRange, reads) {
+	if len(e.Arith) > 0 || reads(e.Value) || slices.ContainsFunc(e.Values, reads) || rangeReadsRow(e.KeyRange, reads) {
 		return true
 	}
 	for _, b := range append(slices.Clip(e.Lower), e.Upper...) {

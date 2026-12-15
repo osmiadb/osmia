@@ -101,9 +101,10 @@ func TestKeySelectionPriorities(t *testing.T) {
 
 		// Priority 1a: single '=' on all PK columns bypasses bitmap indexes.
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND d = 2 AND f = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
-		// Priority 2 beats UNIQUE when bitmap indexes participate in WHERE.
-		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
-		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
+		// Priority 1a: single '=' on all columns of a UNIQUE constraint bypasses bitmap indexes too.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2 AND f = 1", nil, "TABLE public.t UNIQUE uq_c (c)"},
+		{"SELECT * FROM t WHERE a = 1 AND d = 2", nil, "TABLE public.t UNIQUE uq_a (a)"},
+		{"SELECT * FROM t WHERE c = 1 AND d = 2 ORDER BY f", nil, "TABLE public.t UNIQUE uq_c (c)"},
 		// Priority 1b: full equality (= / IN) on PK or UNIQUE when no bitmap index participates.
 		{"SELECT * FROM t WHERE a = 1 AND b = 'x' AND c = 1", nil, "TABLE public.t PRIMARY_KEY (a, b)"},
 		{"SELECT * FROM t WHERE a = 1 AND c = 1", nil, "TABLE public.t UNIQUE uq_a (a)"},
@@ -118,8 +119,15 @@ func TestKeySelectionPriorities(t *testing.T) {
 		// Multi-index AND: EXPLAIN sorted by key_name byte order (d < e < f), regardless of SQL or catalog order.
 		{"SELECT * FROM t WHERE f = 1 AND d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
 		{"SELECT * FROM t WHERE f = 1 AND has(e, 'x') AND d = $p1", []types.Value{types.Int64Value(2)}, "TABLE public.t INDEX d (d); TABLE public.t INDEX e (e); TABLE public.t INDEX f (f)"},
-		// Priority 2 beats Priority 3a (non-full-equality UNIQUE range).
-		{"SELECT * FROM t WHERE c > 1 AND d = 2", nil, "TABLE public.t INDEX d (d)"},
+		// Priority 2 beats Priority 3a, and narrows by the UNIQUE range too (BitmapUnique).
+		{"SELECT * FROM t WHERE c > 1 AND d = 2", nil, "TABLE public.t UNIQUE uq_c (c); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE c IN (1, 2) AND d = 2", nil, "TABLE public.t UNIQUE uq_c (c); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE c = 1 OR d = 2", nil, "TABLE public.t UNIQUE uq_c (c); TABLE public.t INDEX d (d)"},
+		{"SELECT * FROM t WHERE c IN (1, 2) ORDER BY d", nil, "TABLE public.t UNIQUE uq_c (c); TABLE public.t INDEX d ()"},
+		{"SELECT * FROM t WHERE NOT (c = 1)", nil, "TABLE public.t UNIQUE uq_c (c)"},
+		{"SELECT * FROM t WHERE c IS NULL AND d = 2", nil, "TABLE public.t UNIQUE uq_c (c); TABLE public.t INDEX d (d)"},
+		// A column with a single-column index narrows by the index, not by the UNIQUE constraint.
+		{"SELECT * FROM t WHERE a > 1 AND d = 2", nil, "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
 		// Multi-valued Array predicates.
 		{"SELECT * FROM t WHERE has(e, 'x')", nil, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE has_any(e, ARRAY['x', 'y'])", nil, "TABLE public.t INDEX e (e)"},
@@ -196,8 +204,13 @@ func TestPriority3PrefixWithoutSingleColumnUnique(t *testing.T) {
 		// Priority 2 combines BitmapPK with indexed column d.
 		{"SELECT * FROM t WHERE a = 1 AND d = 2", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX d (d)"},
 		{"SELECT * FROM t WHERE a = 1 AND b > 'x' AND d = 2", "TABLE public.t PRIMARY_KEY (a, b); TABLE public.t INDEX d (d)"},
-		// Priority 2 wins over UNIQUE when indexed column d participates in WHERE.
-		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t INDEX d (d)"},
+		// Priority 1a: single '=' on every column of uq_cd.
+		{"SELECT * FROM t WHERE c = 1 AND d = 2", "TABLE public.t UNIQUE uq_cd (c, d)"},
+		// Priority 2 narrows by the composite UNIQUE prefix, over the index of d.
+		{"SELECT * FROM t WHERE c = 1 AND d > 2", "TABLE public.t UNIQUE uq_cd (c, d)"},
+		{"SELECT * FROM t WHERE (c = 1 AND d IN (2, 3)) OR a = 5", "TABLE public.t PRIMARY_KEY (a); TABLE public.t UNIQUE uq_cd (c, d)"},
+		// A single column of uq_cd with an index of its own narrows by the index.
+		{"SELECT * FROM t WHERE c > 1 AND d = 2", "TABLE public.t UNIQUE uq_cd (c); TABLE public.t INDEX d (d)"},
 	} {
 		p := planOf(t, tbl, c.sql, nil)
 		if got := formatReads(Reads(p)); got != c.want {
@@ -269,8 +282,8 @@ func TestBitmapRangeMergingRespectsNot(t *testing.T) {
 }
 
 // A query leaves out its Sort node when the scan gives rows in ORDER BY order:
-// PK / UNIQUE key order, Priority 2 0x01 bitmap order covering all ORDER BY
-// columns, or Priority 3 ORDER BY bitmap index scan.
+// PK / UNIQUE key order, Priority 2 0x01 bitmap order of one indexed ORDER BY
+// column, or Priority 3 ORDER BY bitmap index scan.
 func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 	tbl := keyed(t)
 	for _, c := range []struct {
@@ -291,10 +304,10 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		{"c = 1", "b", true},
 		{"c > 1", "a, b", true},
 		{"c > 1", "c, a, b", false},
-		// Priority 2 with 0x01 pre-sort covering all ORDER BY columns skips Sort.
+		// Priority 2 ordered by one indexed column skips Sort; several need it.
 		{"d > 2", "d", false},
 		{"d > 2", "d DESC NULLS FIRST", false},
-		{"f = 1", "d DESC, f ASC", false},
+		{"f = 1", "d DESC, f ASC", true},
 		// Priority 2 with unindexed trailing ORDER BY column needs Sort.
 		{"f = 1", "d, g", true},
 		// Priority 2 with PK-prefix ORDER BY streams table_row in PK order.

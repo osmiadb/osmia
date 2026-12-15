@@ -75,14 +75,17 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s IS NULL", want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE 'b' < s", want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1", want: rows(keyRead("docs", "INDEX", "n", "n"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND id > 1", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1 AND id > 1", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
+				// u_n_id narrows n and id, which the index of n alone does not.
+				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND id > 1", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n", "id"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1", want: rows(readOf("docs", "id"))},
 				// Priority 1 tie-break: PRIMARY KEY beats UNIQUE and bypasses bitmap index s.
 				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1 AND s = $p1", params: []*osmiav1.Value{str("a")}, want: rows(readOf("docs", "id"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND s IS NULL", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' AND n IN (1, 2)", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1 AND s = 'a'", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE id > 1 AND n IS NULL", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE id > 1 AND s IS NULL", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE id > 1 AND n IS NULL", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n", "id"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 2 AND s >= 'a'", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has_any($p1, tags)", params: []*osmiav1.Value{arr("x", "y")}, want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
@@ -92,7 +95,8 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM docs WHERE NOT (s IS NOT DISTINCT FROM $p1)", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has($p1, s)", params: []*osmiav1.Value{arr("a", "c")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE NOT has($p1, s)", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n = 2", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n > 1", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n = 2", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n", "id"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x'] OR has(tags, 'x')", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x']", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
@@ -342,10 +346,15 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 IN (1, 2) AND k2 = 1 AND s = 'a'",
 					want: rows(readOf("items", "k1", "k2"), keyRead("items", "INDEX", "s", "s")),
 				},
-				// Priority 2: bitmap indexes beat UNIQUE when bitmap predicates participate in WHERE.
+				// Priority 1a: single '=' on all columns of a UNIQUE constraint beats bitmap indexes too.
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1",
-					want: rows(keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
+					want: rows(keyRead("items", "UNIQUE", "a_u", "u1", "u2")),
+				},
+				// Priority 2: a UNIQUE prefix narrows with bitmap indexes (a_u beats z_u by byte order).
+				{
+					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE u1 IN (10, 20) AND u2 > 100 AND s = 'a' AND parent = 1",
+					want: rows(keyRead("items", "UNIQUE", "a_u", "u1", "u2"), keyRead("items", "INDEX", "parent", "parent"), keyRead("items", "INDEX", "s", "s")),
 				},
 				// Priority 2: multi-index AND across INDEX (n, s, tags) and the INDEX of the LINK (parent) in byte order.
 				{
@@ -413,6 +422,7 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 			}{
 				{"WHERE k1 = 1 AND k2 = 1 AND u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1", false},
 				{"WHERE u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1", false},
+				{"WHERE u1 IN (10, 20) AND u2 > 100 AND s = 'a' AND parent = 1", false},
 				{"WHERE s = 'a' AND parent = 1 AND has(tags, 'x') AND n >= 1", false},
 				{"WHERE s = 'c' OR parent = 2 OR has(tags, 'y')", false},
 				{"WHERE NOT (s = 'a' AND n = 1)", false},

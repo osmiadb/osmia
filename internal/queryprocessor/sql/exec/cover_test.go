@@ -228,7 +228,7 @@ func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 		{"SELECT d, s FROM t WHERE d = $p1", []func() types.Value{dec}, true, false, 0},
 		{"SELECT id, d FROM t WHERE d >= $p1 AND n = $p2", []func() types.Value{dec, num}, true, true, 0},
 		{"SELECT id, s FROM t WHERE n = $p1 ORDER BY s", []func() types.Value{num}, true, true, 0},
-		{"SELECT id, s, n FROM t WHERE n >= $p1 ORDER BY s DESC NULLS FIRST, n", []func() types.Value{num}, true, true, 0},
+		{"SELECT id, s, n FROM t WHERE n >= $p1 ORDER BY s DESC NULLS FIRST, n", []func() types.Value{num}, false, false, 0},
 		{"SELECT id, s FROM t ORDER BY s", nil, true, true, 0},
 		{"SELECT n, s FROM t ORDER BY n DESC", nil, true, false, 1},
 		{"SELECT s FROM t ORDER BY s", nil, true, false, 1},

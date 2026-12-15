@@ -38,3 +38,25 @@ func TestTheDefectFiresAScheduleBeforeItsTime(t *testing.T) {
 		}
 	})
 }
+
+// With the defect schedule_fires_while_paused, the pass fires a paused
+// Schedule when its next scheduled time comes: the Schedule has one cron
+// tick of that time.
+func TestTheDefectFiresAPausedSchedule(t *testing.T) {
+	testport.SetDefect("schedule_fires_while_paused", true)
+	t.Cleanup(func() { testport.SetDefect("schedule_fires_while_paused", false) })
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, v, nil)
+		v.Freeze()
+		mustSQL(t, n, "CREATE SCHEDULE tick WITH (cron = '* * * * *')")
+		if _, err := n.leader.Control(t.Context(), "PAUSE SCHEDULE tick", nil); err != nil {
+			t.Fatal(err)
+		}
+		next := v.Now().Truncate(time.Minute).Add(time.Minute)
+		advanceTo(t, n, v, next)
+		if got := mustTicks(t, n.leader, "tick"); len(got) != 1 || !got[0].scheduledAt.Equal(next) || got[0].trigger != "cron" {
+			t.Fatalf("with the defect, the paused schedule has the ticks %v at %v, want one cron tick of that time", got, next)
+		}
+	})
+}

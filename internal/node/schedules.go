@@ -30,7 +30,9 @@ import (
 //
 // With the defect defectScheduleFiresBeforeScheduledAt, the pass commits a
 // ScheduleFire also for a time after the leader time, once in the pass, so
-// that the Adjudicator adds a tick before its scheduled time.
+// that the Adjudicator adds a tick before its scheduled time. With the
+// defect defectScheduleFiresWhilePaused, the pass fires a paused Schedule
+// too, so that the Adjudicator adds a tick while the Schedule is paused.
 
 // syncSchedules catches the Global Shard up with the last catalog version
 // of the Meta Shard that changed the definition of a Schedule. The Global
@@ -60,7 +62,7 @@ func (n *Node) scheduleTransition(ctx context.Context, sh *shardUnit, v *statema
 	}
 	for _, id := range set.schedules {
 		c := set.consumers[id]
-		if c.Firing.Paused {
+		if c.Firing.Paused && !defectOn(defectScheduleFiresWhilePaused) {
 			continue
 		}
 		st, err := readScheduleState(v, id)

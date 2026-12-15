@@ -94,21 +94,21 @@ jobs:
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # The completion run runs in 24 parts. Each part has the same share of
+    # The completion run runs in 32 parts. Each part has the same share of
     # the runs of each variant of each fault. The runs of a part keep the
     # four CPUs of the runner busy, so the time of a part depends on the
     # speed of the runner. Measured in 16 parts, in one run of CI, the
     # parts on fast runners took from 12m46s to 19m00s. On slow runners,
     # the parts reached -timeout 20m with 97% to 99% of their runs done.
-    # In 24 parts, a part has two thirds of that work, so the part on the
+    # In 32 parts, a part has half of that work, so the part on the
     # slowest runner ends well under -timeout 20m.
     strategy:
       fail-fast: false
       max-parallel: 6
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
     env:
-      SHARDS: "24"
+      SHARDS: "32"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

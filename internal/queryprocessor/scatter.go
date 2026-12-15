@@ -28,7 +28,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -455,8 +454,10 @@ type MultiView struct {
 
 	expMu      sync.Mutex
 	expiredErr error
-	writeMu    sync.Mutex
-	writeErr   error
+
+	// ReadOnly gives the methods of exec.Txn that write, and keeps the
+	// error of a write of the executor.
+	exec.ReadOnly
 }
 
 var (
@@ -691,7 +692,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		if err == nil {
 			tokens, err = exec.StreamPage(mv, st, pl, values, p.lead, page, out)
 		}
-		if werr := mv.wrote(); err == nil {
+		if werr := mv.WriteErr(); err == nil {
 			err = werr
 		}
 		if cerr := mv.close(); cerr != nil {
@@ -820,8 +821,9 @@ func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, erro
 	return snaps, nil
 }
 
-// metaBindView is a minimal statementTx used during bind/plan over Meta before
-// data shard snapshots are opened.
+// metaBindView is the bindSource of a query over several shards: it binds
+// the query in the catalog of Meta before the snapshots of the other shards
+// open, and its reads of keys read Meta alone.
 type metaBindView struct {
 	mv *MultiView
 }
@@ -829,116 +831,10 @@ type metaBindView struct {
 func (b *metaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return b.mv.metaGet(key)
 }
-func (b *metaBindView) Lookup(key []byte) ([]byte, bool, error) { return b.mv.metaGet(key) }
-func (b *metaBindView) Catalog() catalog.Reader                 { return b.mv.Catalog() }
-func (b *metaBindView) SnapshotCatalog() catalog.Reader         { return b.mv.Catalog() }
-func (b *metaBindView) Tenant() tenant.Key                      { return b.mv.Tenant() }
-func (b *metaBindView) Time() time.Time                         { return b.mv.Time() }
-func (b *metaBindView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.mv.scanSingle(b.mv.meta, lower, upper, fn)
-}
-func (b *metaBindView) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.mv.scanSingleReverse(b.mv.meta, lower, upper, fn)
-}
-func (b *metaBindView) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.Scan(nil, lower, upper, fn)
-}
-func (b *metaBindView) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	return b.ScanReverse(nil, lower, upper, fn)
-}
-func (b *metaBindView) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
-func (b *metaBindView) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
-func (b *metaBindView) Cursor() (txn.ReadCursor, error)                          { return b.mv.Cursor() }
-func (b *metaBindView) Put([]byte, []byte)                                       { b.mv.wroteOnce() }
-func (b *metaBindView) Delete([]byte)                                            { b.mv.wroteOnce() }
-func (b *metaBindView) PutRow([]byte, []byte, txn.Rows)                          { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRow([]byte, txn.Rows)                               { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRange([]byte, []byte)                               { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRanges(txn.Ranges) error                            { b.mv.wroteOnce(); return b.mv.wrote() }
-func (b *metaBindView) Wrote([]byte) bool                                        { return false }
-func (b *metaBindView) Require(txn.Precondition)                                 { b.mv.wroteOnce() }
-func (b *metaBindView) Truncated(*catalog.Table, tenant.Key)                     { b.mv.wroteOnce() }
-func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.Key) bool           { return false }
-func (b *metaBindView) CatalogBytes() (int64, error)                             { b.mv.wroteOnce(); return 0, b.mv.wrote() }
-func (b *metaBindView) TenantTypes() (int, error)                                { b.mv.wroteOnce(); return 0, b.mv.wrote() }
+func (b *metaBindView) Catalog() catalog.Reader         { return b.mv.Catalog() }
+func (b *metaBindView) SnapshotCatalog() catalog.Reader { return b.mv.Catalog() }
+func (b *metaBindView) Tenant() tenant.Key              { return b.mv.Tenant() }
 
-// PutOnCommit does not write, as Put does not.
-func (b *metaBindView) PutOnCommit([]byte, []byte, func(time.Time) ([]byte, error)) {
-	b.mv.wroteOnce()
-}
-func (b *metaBindView) NewObjectID() (catalog.ObjectID, error) {
-	b.mv.wroteOnce()
-	return 0, b.mv.wrote()
-}
-func (b *metaBindView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
-	b.mv.wroteOnce()
-	return 0, b.mv.wrote()
-}
-func (b *metaBindView) RaiseCounter(commitrequest.Mark, uint64, uint64) error {
-	b.mv.wroteOnce()
-	return b.mv.wrote()
-}
-func (b *metaBindView) Inserted(*catalog.Table, []types.Value) { b.mv.wroteOnce() }
-func (b *metaBindView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	return nil, nil, false
-}
-func (b *metaBindView) UseTable(catalog.ObjectID, string, string)                {}
-func (b *metaBindView) UseType(catalog.ObjectID, string, string)                 {}
-func (b *metaBindView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
-func (b *metaBindView) DeferDDLCheck(func(catalog.Reader) error)                 {}
-func (b *metaBindView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
-}
-func (b *metaBindView) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
-}
-func (b *metaBindView) UseStream(catalog.ObjectID, string, string)   {}
-func (b *metaBindView) UseQueue(catalog.ObjectID, string, string)    {}
-func (b *metaBindView) UseSchedule(catalog.ObjectID, string, string) {}
-func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
-	return nil, errors.New("the bind of a query reads no event")
-}
-func (b *metaBindView) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
-	return nil, errors.New("the bind of a query reads no event")
-}
-func (b *metaBindView) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
-	b.mv.wroteOnce()
-	return txn.Emitted{}, b.mv.wrote()
-}
-func (b *metaBindView) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
-	b.mv.wroteOnce()
-	return txn.Emitted{}, b.mv.wrote()
-}
-func (b *metaBindView) NameReceipt(keyspace.Receipt) error {
-	b.mv.wroteOnce()
-	return b.mv.wrote()
-}
-func (b *metaBindView) Cancel(keyspace.Receipt) error {
-	b.mv.wroteOnce()
-	return b.mv.wrote()
-}
-func (b *metaBindView) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
-	b.mv.wroteOnce()
-	return false, b.mv.wrote()
-}
-func (b *metaBindView) Settle(commitrequest.ConsumerSettle) error {
-	b.mv.wroteOnce()
-	return b.mv.wrote()
-}
-func (b *metaBindView) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
-	b.mv.wroteOnce()
-	return nil, b.mv.wrote()
-}
-func (b *metaBindView) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
-	b.mv.wroteOnce()
-	return 0, b.mv.wrote()
-}
-func (b *metaBindView) Seek(commitrequest.ConsumerSeek, string) error {
-	b.mv.wroteOnce()
-	return b.mv.wrote()
-}
-func (b *metaBindView) Emits() int                                          { return 0 }
-func (b *metaBindView) TruncateStream(catalog.ObjectID, string, tenant.Key) { b.mv.wroteOnce() }
-func (b *metaBindView) TruncateQueue(catalog.ObjectID, string, tenant.Key)  { b.mv.wroteOnce() }
-func (b *metaBindView) PurgeStreams(tenant.Key)                             { b.mv.wroteOnce() }
 func (mv *MultiView) checkExpired() error {
 	mv.expMu.Lock()
 	err := mv.expiredErr
@@ -1588,12 +1484,6 @@ func (mv *MultiView) scanSingle(sn *shardSnap, lower, upper []byte, fn func(key,
 	})
 }
 
-func (mv *MultiView) scanSingleReverse(sn *shardSnap, lower, upper []byte, fn func(key, value []byte) error) error {
-	return mv.scanSingleReverseWith(sn, lower, upper, fn, func(s *shardSnap) (reverseScanner, error) {
-		return s.view, nil
-	})
-}
-
 func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []byte) error, getScanner func(*shardSnap) (reverseScanner, error)) error {
 	if err := mv.acct.Check(); err != nil {
 		return err
@@ -2156,94 +2046,8 @@ func (p *Processor) systemLookup(ctx context.Context, tn tenant.Key, localLook c
 	}
 }
 
-func (mv *MultiView) Put([]byte, []byte)                     { mv.wroteOnce() }
-func (mv *MultiView) Delete([]byte)                          { mv.wroteOnce() }
-func (mv *MultiView) PutRow([]byte, []byte, txn.Rows)        { mv.wroteOnce() }
-func (mv *MultiView) DeleteRow([]byte, txn.Rows)             { mv.wroteOnce() }
-func (mv *MultiView) DeleteRange([]byte, []byte)             { mv.wroteOnce() }
-func (mv *MultiView) DeleteRanges(txn.Ranges) error          { mv.wroteOnce(); return mv.wrote() }
-func (mv *MultiView) CatalogBytes() (int64, error)           { mv.wroteOnce(); return 0, mv.wrote() }
-func (mv *MultiView) TenantTypes() (int, error)              { mv.wroteOnce(); return 0, mv.wrote() }
-func (mv *MultiView) Wrote([]byte) bool                      { return false }
-func (mv *MultiView) NewObjectID() (catalog.ObjectID, error) { mv.wroteOnce(); return 0, mv.wrote() }
-func (mv *MultiView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
-	mv.wroteOnce()
-	return 0, mv.wrote()
-}
-func (mv *MultiView) RaiseCounter(commitrequest.Mark, uint64, uint64) error {
-	mv.wroteOnce()
-	return mv.wrote()
-}
-func (mv *MultiView) Inserted(*catalog.Table, []types.Value) { mv.wroteOnce() }
-func (mv *MultiView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	return nil, nil, false
-}
-func (mv *MultiView) Require(txn.Precondition)             { mv.wroteOnce() }
-func (mv *MultiView) Truncated(*catalog.Table, tenant.Key) { mv.wroteOnce() }
-func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.Key) bool {
-	return false
-}
 func (mv *MultiView) Tenant() tenant.Key                                       { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                                          { return mv.taken }
-func (mv *MultiView) UseTable(catalog.ObjectID, string, string)                {}
-func (mv *MultiView) UseType(catalog.ObjectID, string, string)                 {}
-func (mv *MultiView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
-func (mv *MultiView) DeferDDLCheck(func(catalog.Reader) error)                 {}
-
-// PutOnCommit does not write, as Put does not.
-func (mv *MultiView) PutOnCommit([]byte, []byte, func(time.Time) ([]byte, error)) { mv.wroteOnce() }
-
-// UseColumns records nothing: a query does not commit.
-func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
-}
-
-// UseEventColumns records nothing, as UseColumns.
-func (mv *MultiView) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
-}
-func (mv *MultiView) UseStream(catalog.ObjectID, string, string)   {}
-func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)    {}
-func (mv *MultiView) UseSchedule(catalog.ObjectID, string, string) {}
-func (mv *MultiView) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
-	mv.wroteOnce()
-	return txn.Emitted{}, mv.wrote()
-}
-func (mv *MultiView) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
-	mv.wroteOnce()
-	return txn.Emitted{}, mv.wrote()
-}
-func (mv *MultiView) NameReceipt(keyspace.Receipt) error {
-	mv.wroteOnce()
-	return mv.wrote()
-}
-func (mv *MultiView) Cancel(keyspace.Receipt) error {
-	mv.wroteOnce()
-	return mv.wrote()
-}
-func (mv *MultiView) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
-	mv.wroteOnce()
-	return false, mv.wrote()
-}
-func (mv *MultiView) Settle(commitrequest.ConsumerSettle) error {
-	mv.wroteOnce()
-	return mv.wrote()
-}
-func (mv *MultiView) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
-	mv.wroteOnce()
-	return nil, mv.wrote()
-}
-func (mv *MultiView) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
-	mv.wroteOnce()
-	return 0, mv.wrote()
-}
-func (mv *MultiView) Seek(commitrequest.ConsumerSeek, string) error {
-	mv.wroteOnce()
-	return mv.wrote()
-}
-func (mv *MultiView) Emits() int                                          { return 0 }
-func (mv *MultiView) TruncateStream(catalog.ObjectID, string, tenant.Key) { mv.wroteOnce() }
-func (mv *MultiView) TruncateQueue(catalog.ObjectID, string, tenant.Key)  { mv.wroteOnce() }
-func (mv *MultiView) PurgeStreams(tenant.Key)                             { mv.wroteOnce() }
-
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, from the snapshot of the
 // shard of key: the Data Shard of its tenant, or Shard 0 for an event with
@@ -2306,16 +2110,3 @@ func (mv *MultiView) StreamEventAt(streamID logentry.StreamID, key []byte, pos u
 	return data, err
 }
 
-func (mv *MultiView) wroteOnce() {
-	mv.writeMu.Lock()
-	defer mv.writeMu.Unlock()
-	if mv.writeErr == nil {
-		mv.writeErr = errors.New("the executor wrote in a query, and a query only reads")
-	}
-}
-
-func (mv *MultiView) wrote() error {
-	mv.writeMu.Lock()
-	defer mv.writeMu.Unlock()
-	return mv.writeErr
-}

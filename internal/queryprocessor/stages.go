@@ -3,9 +3,9 @@ package queryprocessor
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // A statement passes through four stages: the parser turns the text into a
@@ -14,13 +14,16 @@ import (
 // plan with the values of the parameters. Only the executor reads the
 // values of the parameters, and only bind reads names.
 
-// statementTx is a transaction in which a statement runs. A statement
-// reads the names and the definitions that it only uses from its Catalog.
-type statementTx interface {
-	exec.Txn
-	// SnapshotCatalog returns the catalog at the snapshot of the
-	// transaction, without its writes.
+// bindSource is what bind reads of the transaction in which a statement
+// runs: the catalog from which the statement takes the names and the
+// definitions that it only uses, the catalog at the snapshot without the
+// writes of the transaction, the reads of the keys of the catalog for the
+// statements that change the definitions, and the tenant.
+type bindSource interface {
+	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+	Catalog() catalog.Reader
 	SnapshotCatalog() catalog.Reader
+	Tenant() tenant.Key
 }
 
 // prepare binds the parsed statement in the catalog of tx using only static
@@ -33,7 +36,7 @@ type statementTx interface {
 // when running via Query RPC, false for ExecuteTx and Transaction. readOnly
 // is true for a request that commits nothing: Query, and a read-only
 // transaction.
-func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, readOnly, paginated bool) (plan.Plan, *bind.ParamValues, error) {
+func prepare(tx bindSource, parsed *syntax.Parsed, params ParamMap, query, readOnly, paginated bool) (plan.Plan, *bind.ParamValues, error) {
 	// The statements that change the definitions read the catalog through
 	// the transaction, and those reads have no source.
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })

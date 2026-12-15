@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -19,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -183,7 +181,7 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 			tokens, err = exec.StreamPage(q, st, p, values, r.lead, page, out)
 		}
 	}
-	if werr := q.wrote(); err == nil {
+	if werr := q.WriteErr(); err == nil {
 		err = werr
 	}
 	if cerr := q.close(); cerr != nil {
@@ -237,9 +235,10 @@ type queryRead struct {
 	// cursors holds the cursors of the query that are open. The close of
 	// the view closes them first.
 	cursors []*queryCursor
-	// write is the error of a write of the executor, which a query does
-	// not make.
-	write error
+
+	// ReadOnly gives the methods of exec.Txn that write, and keeps the
+	// error of a write of the executor.
+	exec.ReadOnly
 }
 
 var _ exec.Txn = (*queryRead)(nil)
@@ -605,84 +604,8 @@ func (c *queryCursor) Close() error {
 	return err
 }
 
-// Put does not write, because a query only reads. Check refuses the
-// statements that write for Query, so the executor calls no method that
-// writes in a query.
-func (q *queryRead) Put([]byte, []byte) { q.wroteOnce() }
-
-// PutOnCommit does not write, as Put does not.
-func (q *queryRead) PutOnCommit([]byte, []byte, func(time.Time) ([]byte, error)) { q.wroteOnce() }
-
-// Delete does not write, as Put does not.
-func (q *queryRead) Delete([]byte) { q.wroteOnce() }
-
-// PutRow does not write, as Put does not.
-func (q *queryRead) PutRow([]byte, []byte, txn.Rows) { q.wroteOnce() }
-
-// DeleteRow does not write, as Put does not.
-func (q *queryRead) DeleteRow([]byte, txn.Rows) { q.wroteOnce() }
-
-// DeleteRange does not write, as Put does not.
-func (q *queryRead) DeleteRange([]byte, []byte) { q.wroteOnce() }
-
-// DeleteRanges does not write, as Put does not.
-func (q *queryRead) DeleteRanges(txn.Ranges) error {
-	q.wroteOnce()
-	return q.wrote()
-}
-
 // Lookup returns the value at key, as Get does: a query records no read.
 func (q *queryRead) Lookup(key []byte) ([]byte, bool, error) { return q.get(key) }
-
-// CatalogBytes gives no size, because a query writes no definition.
-func (q *queryRead) CatalogBytes() (int64, error) {
-	q.wroteOnce()
-	return 0, q.wrote()
-}
-
-// TenantTypes gives no number, because a query writes no definition.
-func (q *queryRead) TenantTypes() (int, error) {
-	q.wroteOnce()
-	return 0, q.wrote()
-}
-
-// Wrote reports false, because a query writes no key.
-func (q *queryRead) Wrote([]byte) bool { return false }
-
-// NewObjectID gives no ID, because a query creates no object.
-func (q *queryRead) NewObjectID() (catalog.ObjectID, error) {
-	q.wroteOnce()
-	return 0, q.wrote()
-}
-
-// TakeNumber gives no number, because a query writes no row.
-func (q *queryRead) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
-	q.wroteOnce()
-	return 0, q.wrote()
-}
-
-// RaiseCounter raises no counter, because a query writes no row.
-func (q *queryRead) RaiseCounter(commitrequest.Mark, uint64, uint64) error {
-	q.wroteOnce()
-	return q.wrote()
-}
-
-// Inserted records nothing, because a query adds no row.
-func (q *queryRead) Inserted(*catalog.Table, []types.Value) { q.wroteOnce() }
-
-// LastInserted returns no row, because a query adds none.
-func (q *queryRead) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
-	return nil, nil, false
-}
-
-// Require adds no condition, because a query does not commit.
-func (q *queryRead) Require(txn.Precondition) { q.wroteOnce() }
-
-// Truncated records nothing, because a query truncates no table.
-func (q *queryRead) Truncated(*catalog.Table, tenant.Key) { q.wroteOnce() }
-
-// HasTruncated reports false, because a query truncates no table.
-func (q *queryRead) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
 
 // Tenant returns the tenant ID of the request of the query.
 func (q *queryRead) Tenant() tenant.Key { return q.acct.Request().Tenant() }
@@ -690,35 +613,6 @@ func (q *queryRead) Tenant() tenant.Key { return q.acct.Request().Tenant() }
 // Time returns the leader time at which the leader took the snapshot of the
 // query.
 func (q *queryRead) Time() time.Time { return q.snapshot.entry.Taken }
-
-// UseTable records nothing, because a query does not commit.
-func (q *queryRead) UseTable(catalog.ObjectID, string, string) {}
-
-// UseType records nothing, because a query does not commit.
-func (q *queryRead) UseType(catalog.ObjectID, string, string) {}
-
-// UseLink records nothing, because a query does not commit.
-func (q *queryRead) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
-
-// DeferDDLCheck records nothing, because a query does not run DDL.
-func (q *queryRead) DeferDDLCheck(func(catalog.Reader) error) {}
-
-// UseColumns records nothing: a query does not commit.
-func (q *queryRead) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
-}
-
-// UseEventColumns records nothing, as UseColumns.
-func (q *queryRead) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
-}
-
-// UseStream records nothing, because a query does not commit.
-func (q *queryRead) UseStream(catalog.ObjectID, string, string) {}
-
-// UseQueue records nothing, as UseStream.
-func (q *queryRead) UseQueue(catalog.ObjectID, string, string) {}
-
-// UseSchedule records nothing, as UseStream.
-func (q *queryRead) UseSchedule(catalog.ObjectID, string, string) {}
 
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, at the snapshot of the
@@ -747,88 +641,6 @@ func (q *queryRead) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint
 		return err
 	})
 	return data, err
-}
-
-// Emit emits no event, because a query writes nothing.
-func (q *queryRead) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
-	q.wroteOnce()
-	return txn.Emitted{}, q.wrote()
-}
-
-// Trigger adds no tick, because a query writes nothing.
-func (q *queryRead) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
-	q.wroteOnce()
-	return txn.Emitted{}, q.wrote()
-}
-
-// NameReceipt names no receipt, because a query writes nothing.
-func (q *queryRead) NameReceipt(keyspace.Receipt) error {
-	q.wroteOnce()
-	return q.wrote()
-}
-
-// Cancel cancels no event, because a query writes nothing.
-func (q *queryRead) Cancel(keyspace.Receipt) error {
-	q.wroteOnce()
-	return q.wrote()
-}
-
-// CancelNamed cancels no event, because a query writes nothing.
-func (q *queryRead) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
-	q.wroteOnce()
-	return false, q.wrote()
-}
-
-// Settle settles no delivery, because a query writes nothing.
-func (q *queryRead) Settle(commitrequest.ConsumerSettle) error {
-	q.wroteOnce()
-	return q.wrote()
-}
-
-// TakeDeadLetters takes no event of a DLQ, because a query writes nothing.
-func (q *queryRead) TakeDeadLetters(txn.DeadLetterOwner, bool) (*txn.DeadLetterTake, error) {
-	q.wroteOnce()
-	return nil, q.wrote()
-}
-
-// InsertDeadLetter puts no event in a DLQ, because a query writes nothing.
-func (q *queryRead) InsertDeadLetter(txn.DeadLetterOwner, commitrequest.ConsumerInsertDLQ) (int, error) {
-	q.wroteOnce()
-	return 0, q.wrote()
-}
-
-// Seek moves no Consumer, because a query writes nothing.
-func (q *queryRead) Seek(commitrequest.ConsumerSeek, string) error {
-	q.wroteOnce()
-	return q.wrote()
-}
-
-// Emits returns 0, because a query emits no event.
-func (q *queryRead) Emits() int { return 0 }
-
-// TruncateStream deletes no event, because a query writes nothing.
-func (q *queryRead) TruncateStream(catalog.ObjectID, string, tenant.Key) { q.wroteOnce() }
-
-// TruncateQueue deletes no event, because a query writes nothing.
-func (q *queryRead) TruncateQueue(catalog.ObjectID, string, tenant.Key) { q.wroteOnce() }
-
-// PurgeStreams deletes no event, because a query writes nothing.
-func (q *queryRead) PurgeStreams(tenant.Key) { q.wroteOnce() }
-
-// wroteOnce keeps the error of a write of the executor in the query.
-func (q *queryRead) wroteOnce() {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.write == nil {
-		q.write = errors.New("the executor wrote in a query, and a query only reads")
-	}
-}
-
-// wrote returns the error of a write of the executor in the query, or nil.
-func (q *queryRead) wrote() error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.write
 }
 
 // expire closes the view of the query, which held its snapshot past the

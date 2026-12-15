@@ -81,7 +81,9 @@ func visibleEvents(objectType, name string) (visible, scheduled string) {
 // name, of the time of visibility, and a name that a scheduled event of the
 // tenant or an earlier row of the statement has. The skipped rows leave no
 // event, and the statement succeeds. RETURNING returns the rows of the
-// events, with the positions of their input rows.
+// events, with the positions of their input rows. The same holds for one
+// tuple of VALUES, and for an unnest without VALUES, whose clauses read the
+// columns of the unnest.
 func TestOnRowErrorSkipOfAnEmitSkipsTheFailingEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -91,10 +93,17 @@ func TestOnRowErrorSkipOfAnEmitSkipsTheFailingEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+skipEvents), sqlStep("CREATE QUEUE q "+skipEvents))
-			for _, target := range []struct{ objectType, name string }{{"STREAM", "ev"}, {"QUEUE", "q"}} {
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+skipEvents), sqlStep("CREATE QUEUE q "+skipEvents),
+				sqlStep("CREATE STREAM bare_ev (ws tk_string) TENANT KEY (ws)"), sqlStep("CREATE QUEUE bare_q (ws tk_string) TENANT KEY (ws)"))
+			for _, target := range []struct{ objectType, name, bare string }{{"STREAM", "ev", "bare_ev"}, {"QUEUE", "q", "bare_q"}} {
 				what := func(s string) string { return s + " into the " + target.objectType + " " + target.name }
 				cl.emitIn(t, "acme", sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (0, 'pre') VISIBLE AFTER INTERVAL '1 hour' NAMED 'pre'"))
+				one := cl.emitIn(t, "acme",
+					sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (5, 'g') ON ROW ERROR SKIP RETURNING k"),
+					sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (-5, 'h') ON ROW ERROR SKIP RETURNING k"),
+				)
+				checkSkipped(t, what("an EMIT of one tuple of VALUES that succeeds"), one[0], []int64{5}, []uint32{0}, nil)
+				checkSkipped(t, what("an EMIT of one tuple of VALUES that fails"), one[1], nil, nil, []string{"0 CHECK_VIOLATION"})
 				res := cl.emitIn(t, "acme",
 					sqlStep("EMIT INTO "+target.name+" (ws, k, note) VALUES ('acme', 1, 'a'), ('acme', 1 / 0, 'b'), ('acme', -1, 'c'), ('acme', 2, NULL), ('acme', 9223372036854775807 + 1, 'd'), ('beta', 3, 'e'), ('acme', 4, 'f') ON ROW ERROR SKIP RETURNING k"),
 					sqlStep("EMIT INTO "+target.name+" (k, note) VALUES (u.k, 'x') HEADERS u.h VISIBLE AFTER u.d NAMED u.n FROM unnest($p1) AS u(k INT64, h Map(STRING, STRING), d INTERVAL, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING k",
@@ -121,8 +130,24 @@ func TestOnRowErrorSkipOfAnEmitSkipsTheFailingEvents(t *testing.T) {
 					t.Errorf("%s: the RowError of the CHECK constraint has the metadata %v, want its constraint", what("an EMIT ... VALUES"), re[1].GetMetadata())
 				}
 				visible, scheduled := visibleEvents(target.objectType, target.name)
-				cl.checkQueryIn(t, "acme", visible, kColumn, int64Rows(1, 4, 17), true)
+				cl.checkQueryIn(t, "acme", visible, kColumn, int64Rows(1, 4, 5, 17), true)
 				cl.checkQueryIn(t, "acme", scheduled, kColumn, int64Rows(0, 10, 30), true)
+
+				bare := cl.emitIn(t, "acme", sqlStep("EMIT INTO "+target.bare+" ORDERING KEY u.o HEADERS u.h VISIBLE AFTER u.d NAMED u.n FROM unnest($p1) AS u(o STRING, h Map(STRING, STRING), d INTERVAL, n Nullable(STRING)) ON ROW ERROR SKIP RETURNING _ordering_key",
+					arrayValue(
+						structValue(stringValue("a"), manyHeaders(1, 1), intervalValue(3600, 0), stringValue("x")),
+						structValue(stringValue("b"), manyHeaders(65, 1), intervalValue(3600, 0), nullValue()),
+						structValue(stringValue("c"), manyHeaders(0, 0), intervalValue(3600, 0), stringValue("a\x01b")),
+						structValue(stringValue("d"), manyHeaders(0, 0), intervalValue(366*24*3600, 0), nullValue()),
+						structValue(stringValue("e"), manyHeaders(0, 0), intervalValue(3600, 0), stringValue("x")),
+						structValue(stringValue("f"), manyHeaders(0, 0), intervalValue(3600, 0), nullValue()),
+					)))[0]
+				keyColumn := []*osmiav1.Column{{Name: "_ordering_key", Type: "Nullable(STRING)"}}
+				checkResult(t, what("an EMIT without VALUES from an unnest"), bare, keyColumn, []*osmiav1.Row{values(stringValue("a")), values(stringValue("f"))}, true)
+				if !slices.Equal(bare.GetReturnedRowIndices(), []uint32{0, 5}) || !slices.Equal(skippedRows(bare), []string{"1 INVALID_VALUE", "2 INVALID_VALUE", "3 INVALID_VALUE", "4 NAMED_EVENT_EXISTS"}) {
+					t.Errorf("%s returned the positions %v and the RowErrors %v, want [0 5] and the rows 1 to 4", what("an EMIT without VALUES from an unnest"), bare.GetReturnedRowIndices(), skippedRows(bare))
+				}
+				cl.checkQueryIn(t, "acme", "SELECT _ordering_key FROM scheduled_events("+target.bare+") ORDER BY _ordering_key", keyColumn, []*osmiav1.Row{values(stringValue("a")), values(stringValue("f"))}, true)
 			}
 		},
 	})
@@ -178,7 +203,9 @@ func TestOnRowErrorSkipTakesAnEmitWithPositions(t *testing.T) {
 // belong to the row of the event. dry_run returns the same RowErrors and
 // positions, and commits nothing, and the replay of an idempotency key
 // returns the same result. osmia_emitted_events_total counts the events
-// that the EMITs emitted, and no skipped row.
+// that the EMITs emitted, and no skipped row. An INSERT INTO dead_letters()
+// of a Consumer or of a Queue, with ON ROW ERROR SKIP and without it,
+// emits no event, and does not add to it.
 func TestTheRowsOfAnEmitReturnTheirInputPositions(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -188,7 +215,8 @@ func TestTheRowsOfAnEmitReturnTheirInputPositions(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM strict (k INT64)"), sqlStep("CREATE STREAM skip (k INT64)"), sqlStep("CREATE STREAM dry (k INT64)"))
+			cl.execDDL(t, sqlStep("CREATE STREAM strict (k INT64)"), sqlStep("CREATE STREAM skip (k INT64)"), sqlStep("CREATE STREAM dry (k INT64)"),
+				sqlStep("CREATE CONSUMER strict_w ON strict"), sqlStep("CREATE CONSUMER skip_w ON skip"), sqlStep("CREATE QUEUE dq (k INT64)"))
 			for _, name := range []string{"strict", "skip"} {
 				cl.emitIn(t, "", sqlStep("EMIT INTO "+name+" (k) VALUES (0) VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'"))
 			}
@@ -226,12 +254,24 @@ func TestTheRowsOfAnEmitReturnTheirInputPositions(t *testing.T) {
 			checkFailure(t, "an EMIT with dry_run that returns _seq", cl.executeTx(t, dry), failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{"stepIndex": "0"}})
 			cl.checkQueryIn(t, "", "SELECT k FROM scheduled_events(dry)", kColumn, nil, true)
 
+			cl.emitIn(t, "", sqlStep("EMIT INTO dq (k) VALUES (1)"))
+			dlq := cl.emitIn(t, "",
+				sqlStep("INSERT INTO dead_letters(strict_w) (k) VALUES (20), (21)"),
+				sqlStep("INSERT INTO dead_letters(skip_w) (k, _deliver_count) VALUES (22, 1), (23, 0) ON ROW ERROR SKIP"),
+				sqlStep("INSERT INTO dead_letters(dq) (k) VALUES (24)"),
+				sqlStep("INSERT INTO dead_letters(dq) (k, _deliver_count) SELECT u.k, u.c FROM unnest($p1) AS u(k INT64, c UINT64) ON ROW ERROR SKIP",
+					arrayValue(structValue(int64Value(25), uint64Value(1)), structValue(int64Value(26), uint64Value(0)))),
+			)
+			for i, want := range []uint64{2, 1, 1, 1} {
+				checkCount(t, fmt.Sprintf("the INSERT INTO dead_letters() %d", i), dlq[i], want)
+			}
+
 			families := endpointsScrape(t, s)
 			for _, x := range []struct {
-				name string
-				want float64
-			}{{"strict", 4}, {"skip", 4}} {
-				if got := consumerSeries(families, "osmia_emitted_events_total", map[string]string{"object_type": "STREAM", "schema_name": "public", "object_name": x.name}); !mapsEqual(got, map[string]float64{"": x.want}) {
+				objectType, name string
+				want             float64
+			}{{"STREAM", "strict", 4}, {"STREAM", "skip", 4}, {"QUEUE", "dq", 1}} {
+				if got := consumerSeries(families, "osmia_emitted_events_total", map[string]string{"object_type": x.objectType, "schema_name": "public", "object_name": x.name}); !mapsEqual(got, map[string]float64{"": x.want}) {
 					t.Errorf("osmia_emitted_events_total of public.%s = %v, want %v", x.name, got, x.want)
 				}
 			}
@@ -360,8 +400,9 @@ func TestOnRowErrorSkipOfAnInsertIntoDeadLettersSkipsTheFailingEvents(t *testing
 }
 
 // An error of a limit or of a condition of the transaction is no error of
-// one input row: with ON ROW ERROR SKIP, BUFFER_FULL of the commit and
-// ASSERTION_FAILED fail the transaction, which emits no event. An event over
+// one input row: with ON ROW ERROR SKIP, BUFFER_FULL of the commit,
+// ASSERTION_FAILED, and TX_TOO_LARGE of the writes of the transaction fail
+// the transaction, which emits no event. An event over
 // the limit of an event, and an expression that computes a value over its
 // limit, are errors of their rows, which the statement skips.
 func TestOnRowErrorSkipDoesNotSkipTheErrorsOfTheTransaction(t *testing.T) {
@@ -381,6 +422,22 @@ func TestOnRowErrorSkipDoesNotSkipTheErrorsOfTheTransaction(t *testing.T) {
 			checkFailure(t, "an EMIT with ON ROW ERROR SKIP whose assert fails", cl.executeTx(t, inTenant("", &osmiav1.SqlStep{Sql: "EMIT INTO full (k, payload) VALUES (1, X'01'), (1 / 0, X'02') ON ROW ERROR SKIP", Assert: countEq(2)})),
 				failure{code: connect.CodeFailedPrecondition, reason: "ASSERTION_FAILED", metadata: map[string]string{"stepIndex": "0"}})
 			cl.checkQueryIn(t, "", "SELECT k FROM full ORDER BY k", kColumn, nil, true)
+
+			cl.execDDL(t, sqlStep("CREATE STREAM wide (k INT64, payload STRING, CHECK (k >= 0))"))
+			var ks []*osmiav1.Value
+			for k := range int64(72) {
+				if k == 1 {
+					ks = append(ks, int64Value(-1))
+					continue
+				}
+				ks = append(ks, int64Value(k))
+			}
+			got := cl.executeTx(t, inTenant("", sqlStep("EMIT INTO wide (k, payload) VALUES (u.k, $p2) FROM unnest($p1) AS u(k INT64) ON ROW ERROR SKIP", arrayValue(ks...), stringValue(strings.Repeat("p", 960<<10)))))
+			if got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || got.metadata["limit"] != "writes" {
+				t.Errorf("an EMIT with ON ROW ERROR SKIP of events over the writes of a transaction = %v, want TX_TOO_LARGE with the limit writes", got)
+			}
+			cl.checkQueryIn(t, "", "SELECT k FROM wide", kColumn, nil, true)
+
 			res := cl.emitIn(t, "", sqlStep("EMIT INTO full (k, payload) VALUES (1, $p1), (2, CASE WHEN byte_length(CAST($p2 AS STRING) || CAST($p2 AS STRING)) > 0 THEN X'02' END), (3, X'03') ON ROW ERROR SKIP RETURNING k",
 				bytesValue(make([]byte, 1<<20)...), stringValue(strings.Repeat("a", computedMaxBytes/2))))[0]
 			checkSkipped(t, "an EMIT with ON ROW ERROR SKIP of values over their limits", res, []int64{3}, []uint32{2}, []string{"0 SIZE_LIMIT_EXCEEDED", "1 SIZE_LIMIT_EXCEEDED"})

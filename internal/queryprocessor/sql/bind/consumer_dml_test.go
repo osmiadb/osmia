@@ -386,6 +386,75 @@ func TestTheInputRowsOfAnEventWriteHavePositions(t *testing.T) {
 	}
 }
 
+// An EMIT without VALUES from a standalone unnest(<parameter>) into a Stream
+// or a Queue has the positions of the elements of the unnest, and its
+// clauses read the columns of the unnest. With WHERE or ORDER BY, its input
+// rows have no positions, and ON ROW ERROR SKIP fails with INVALID_REQUEST.
+func TestAnEmitWithoutValuesFromAnUnnestHasPositions(t *testing.T) {
+	acme, err := tenant.Of(9, types.StringValue("acme"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rows = " FROM unnest($events) AS u(k INT64, h Map(STRING, STRING), d INTERVAL, n Nullable(STRING))"
+	for _, target := range []struct {
+		name string
+		tn   tenant.Key
+	}{{"ev", tenant.Key{}}, {"q", acme}} {
+		for _, c := range []struct {
+			clauses, tail string
+			rowIndexed    bool
+		}{
+			{"", "", true},
+			{" HEADERS u.h", "", true},
+			{" ORDERING KEY u.n HEADERS u.h VISIBLE AFTER u.d NAMED u.n", "", true},
+			{" VISIBLE AT NOW() + u.d NAMED u.n ON CONFLICT IGNORE", "", true},
+			{" HEADERS u.h", " WHERE u.k > 0", false},
+			{" HEADERS u.h", " ORDER BY u.k", false},
+		} {
+			for _, skip := range []bool{false, true} {
+				sql := "EMIT INTO " + target.name + c.clauses + rows + c.tail
+				if skip {
+					sql += " ON ROW ERROR SKIP"
+				}
+				b, err := bindSettleSQL(t, sql, target.tn)
+				if skip && !c.rowIndexed {
+					if reasonOf(err) != reasons.InvalidRequest {
+						t.Errorf("bind %q = %v, want INVALID_REQUEST", sql, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("bind %q: %v", sql, err)
+					continue
+				}
+				e := b.Statement.(*Emit)
+				if e.Query == nil || len(e.Rows) != 0 || e.RowIndexed != c.rowIndexed || e.ErrorRowIndexed != c.rowIndexed || e.OnRowErrorSkip != skip {
+					t.Errorf("%q: a query %v with %d rows, row-indexed %v, error row-indexed %v, ON ROW ERROR SKIP %v; want a query with no rows, %v, %v, and %v",
+						sql, e.Query != nil, len(e.Rows), e.RowIndexed, e.ErrorRowIndexed, e.OnRowErrorSkip, c.rowIndexed, c.rowIndexed, skip)
+				}
+			}
+		}
+	}
+}
+
+// An EMIT from an unnest, with VALUES and without them, and an INSERT INTO
+// dead_letters() from an unnest take no ORDER BY SWITCH: it fails with
+// INVALID_REQUEST, with ON ROW ERROR SKIP and without it.
+func TestAnEventWriteFromAnUnnestTakesNoOrderBySwitch(t *testing.T) {
+	const order = " FROM unnest($rows) AS u(id INT64, h Map(STRING, STRING)) ORDER BY SWITCH $s WHEN 'id' THEN u.id END"
+	for _, sql := range []string{
+		"EMIT INTO jobs (id) VALUES (u.id)" + order,
+		"EMIT INTO ev HEADERS u.h" + order,
+		"INSERT INTO dead_letters(c) (id) SELECT u.id" + order,
+	} {
+		for _, tail := range []string{"", " ON ROW ERROR SKIP"} {
+			if _, err := bindDLQSQL(t, sql+tail, tenant.Key{}); reasonOf(err) != reasons.InvalidRequest {
+				t.Errorf("bind %q = %v, want INVALID_REQUEST", sql+tail, err)
+			}
+		}
+	}
+}
+
 // With ON ROW ERROR SKIP, a literal of a tuple of VALUES of an EMIT or of an
 // INSERT INTO dead_letters() whose value fails binds to an expression that
 // fails with the error, so the statement skips its row. Without it, the

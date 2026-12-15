@@ -409,9 +409,17 @@ func (c *txChecker) checkForced() {
 // sharedConflictCause reports whether a request other than operation i, a
 // Transaction of Request.Forced, and its batch can make it conflict: a
 // request in the time of the Transaction that changes a definition, that
-// writes ktShx, which the Transaction reads, or that has its tenant.
+// writes ktShx, which the Transaction reads, or that has its tenant. A
+// PAUSE or a RESUME of the controller of the pauses (consumercontrol.go)
+// that can have run in that time changes a definition too: Control commits
+// the catalog and catches the Data Shards up.
 func (c *txChecker) sharedConflictCause(i int) bool {
 	tx := c.ops[i]
+	if slices.ContainsFunc(c.consumes, func(rc ConsumeRecord) bool {
+		return rc.Kind == ConsumeControl && rc.Control != nil && rc.Control.Outcome != Fail && (tx.Ended < 0 || rc.Control.Invoked < tx.Ended) && rc.At > tx.Invoked
+	}) {
+		return true
+	}
 	for j, op := range c.ops {
 		if j == i || op.Request == nil || op.Invoked >= tx.Ended || (op.Ended >= 0 && op.Ended <= tx.Invoked) {
 			continue

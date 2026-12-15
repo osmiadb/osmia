@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -90,11 +91,11 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 			if kept == nil || kept.Error() != want {
 				t.Fatalf("WriteErr after %s = %v, want %q", name, kept, want)
 			}
-			if returnsError[name] && err != kept {
+			if returnsError[name] && !errors.Is(err, kept) {
 				t.Errorf("%s returned %v, want the kept error %v", name, err, kept)
 			}
 			_, again := writes["CatalogBytes"](&r)
-			if again != kept || r.WriteErr() != kept {
+			if !errors.Is(again, kept) || !errors.Is(r.WriteErr(), kept) {
 				t.Errorf("a later write returned %v and kept %v, want the first error %v", again, r.WriteErr(), kept)
 			}
 		})

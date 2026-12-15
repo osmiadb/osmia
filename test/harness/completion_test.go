@@ -201,6 +201,12 @@ func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string
 	if missing := scenes.Missing(harness.ConsumerSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Consumers did not happen", missing)
 	}
+	if missing := scenes.Missing(harness.LimitProbeSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the probes of the limits did not happen", missing)
+	}
+	if missing := scenes.Missing(harness.UnsettledSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the probes of the unsettled events did not happen", missing)
+	}
 	if missing := scenes.Missing(harness.TenantTypeSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the tenant types did not happen", missing)
 	}

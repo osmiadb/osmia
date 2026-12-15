@@ -262,18 +262,13 @@ func useEvents(tx Txn, s bind.Stream) {
 const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 
 // emit runs the plan p of an EMIT. It gives the transaction one event for
-// each row of the statement, in the order of the rows, through EmitEvent:
-// each tuple of VALUES of a statement without FROM, or each row of the
-// query of a statement with FROM. The events show in no read of the
-// transaction: the commit adds them, and gives them their sequence numbers
-// and times. The count is the number of the events that the transaction
-// emits: an event whose name conflicts, with ON CONFLICT IGNORE, does not
-// count.
-//
-// An error of the event of a row names the row by rowIndex, when the
-// statement has two or more tuples of VALUES, or gives one event for each
-// element of the array of a standalone FROM unnest(<parameter>)
-// (plan.Emit.RowIndexed).
+// each input row of the statement, in the order of the rows, through
+// EmitEvent: each tuple of VALUES of a statement without FROM, or each row of
+// the query of a statement with FROM, as writeEvents says. The events show
+// in no read of the transaction: the commit adds them, and gives them their
+// sequence numbers and times. The count is the number of the events that the
+// transaction emits: an event whose name conflicts, with ON CONFLICT IGNORE,
+// does not count.
 //
 // RETURNING gives one row for each event that the transaction emits. An
 // item that reads _seq, _emitted_at, _visible_at, or _caused_by gets its
@@ -284,32 +279,116 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	s := p.Stream
 	useEvents(r.tx, s)
 	first := r.tx.Emits()
-	var ret eventReturning
+	var ret *eventReturning
 	if p.Items != nil {
-		ret = newEmitReturning(p, r.acct)
+		ret = new(newEmitReturning(p, r.acct))
 	}
-	n, at := 0, 0
-	one := func(row []types.Value) error {
+	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
+	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
 		e, v, err := r.event(p, row, env)
 		if err != nil {
-			return err
+			return nil, false, err
+		}
+		var values []types.Value
+		if p.Items != nil {
+			if values, err = access.EventValues(e, s.Events.Columns, types.Null()); err != nil {
+				return nil, false, err
+			}
 		}
 		done, err := EmitEvent(r.tx, r.lead, s.StreamRef, e, v)
-		if err != nil {
-			return err
+		if err != nil || done.Ignored {
+			return nil, false, err
 		}
-		if !done.Ignored {
+		if done.Receipt != "" && values != nil {
+			values[catalog.ReceiptColumn] = types.StringValue(done.Receipt)
+		}
+		return values, true, nil
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if res.Count > 0 {
+		access.WroteStream(r.tx, s.StreamRef)
+	}
+	if ret != nil {
+		res.Columns, res.Rows = p.Columns, ret.rows
+		if ret.deferred {
+			res.Complete = ret.complete(first, env)
+		}
+	}
+	return res, nil
+}
+
+// eventInput is the input of a statement that writes one event for each of
+// its input rows: an EMIT, or an INSERT INTO dead_letters().
+type eventInput struct {
+	// rows holds the expressions of the input rows of a statement without a
+	// query, and source gives the input rows of a statement with one.
+	rows   [][]*bind.Expr
+	source plan.Node
+	// indexed, errorIndexed, and skip are RowIndexed, ErrorRowIndexed, and
+	// OnRowErrorSkip of the statement.
+	indexed, errorIndexed, skip bool
+}
+
+// eventSink gives the transaction the event of the input row row. It
+// returns the row of the event that RETURNING reads, and ok false when the
+// transaction takes no event for the row without an error: an EMIT ... ON
+// CONFLICT IGNORE of a name that a scheduled event has. When it fails, the
+// transaction holds nothing of the event, so ON ROW ERROR SKIP can skip the
+// row.
+type eventSink func(row []types.Value) (values []types.Value, ok bool, err error)
+
+// writeEvents runs the statement whose input is in, which writes events:
+// it gives sink the values of each input row, in the order of the rows, and
+// ret, when it is not nil, the row of each event that the transaction
+// takes. The result has the count of those events, and, when ret is not nil
+// and the input rows have positions, the position of the input row of each
+// row of RETURNING.
+//
+// Without ON ROW ERROR SKIP, the first error fails the statement, and names
+// its input row by rowIndex when in.errorIndexed says so. With it, an error
+// of the values of an input row, or of its event, that isRowCatchableError
+// holds for skips the row: the result records it in RowErrors, and the
+// statement goes on with the next row. The statement then evaluates the
+// items of a query, which gives one row for each element of the array of a
+// standalone unnest, for each element itself, so that an error of an item
+// fails the row of its element alone. An error of RETURNING fails the
+// statement: the transaction took the event before RETURNING reads it.
+func (r *run) writeEvents(in eventInput, ret *eventReturning, env *bind.Env, sink eventSink) (Result, error) {
+	var skipped *rowErrorCollector
+	if in.skip {
+		skipped = &rowErrorCollector{acct: r.acct}
+	}
+	var returned *returnedIndicesCollector
+	if in.indexed && ret != nil {
+		returned = &returnedIndicesCollector{acct: r.acct}
+	}
+	n, at := 0, 0
+	// one writes the input row at with the values row, or skips it with
+	// rowErr, the failure of its values.
+	one := func(row []types.Value, rowErr error) error {
+		var values []types.Value
+		ok, err := false, rowErr
+		if err == nil {
+			values, ok, err = sink(row)
+		}
+		switch {
+		case err != nil && skipped == nil:
+			return err
+		case err != nil:
+			if err := skipped.Add(uint32(at), err); err != nil {
+				return err
+			}
+		case ok:
 			n++
-			if p.Items != nil {
-				rv := types.Null()
-				if done.Receipt != "" {
-					rv = types.StringValue(done.Receipt)
-				}
-				values, err := access.EventValues(e, s.Events.Columns, rv)
-				if err != nil {
+			if ret != nil {
+				if err := ret.add(values, env); err != nil {
 					return err
 				}
-				if err := ret.add(values, env); err != nil {
+			}
+			if returned != nil {
+				if err := returned.Add(uint32(at)); err != nil {
 					return err
 				}
 			}
@@ -321,43 +400,56 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		return nil
 	}
 	var err error
-	if p.Source == nil {
-		for _, exprs := range p.Rows {
-			row := make([]types.Value, len(exprs))
-			for j, x := range exprs {
-				if row[j], err = x.Eval(nil, env); err != nil {
-					break
-				}
-			}
-			if err == nil {
-				err = one(row)
-			}
-			if err != nil {
+	switch {
+	case in.source == nil:
+		for _, exprs := range in.rows {
+			row, rowErr := evalRow(exprs, nil, env)
+			if err = one(row, rowErr); err != nil {
 				break
 			}
 		}
-	} else {
-		err = r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
-			return true, one(row)
+	case in.skip:
+		proj, ok := in.source.(*plan.Project)
+		if !ok {
+			return Result{}, fmt.Errorf("the query of a statement with ON ROW ERROR SKIP is the node %T, and not a Project of the elements of an unnest", in.source)
+		}
+		err = r.rows(proj.Input, env, nil, func(elem []types.Value, _ int) (bool, error) {
+			row, rowErr := evalRow(proj.Items, elem, env)
+			return true, one(row, rowErr)
+		})
+	default:
+		err = r.rows(in.source, env, nil, func(row []types.Value, _ int) (bool, error) {
+			return true, one(row, nil)
 		})
 	}
 	if err != nil {
-		if p.RowIndexed {
-			return Result{}, atRow(&access.RowError{Row: at, Err: err})
+		if in.errorIndexed {
+			return Result{}, bind.AtRow(err, at)
 		}
 		return Result{}, err
 	}
-	if n > 0 {
-		access.WroteStream(r.tx, s.StreamRef)
+	res := Result{Count: uint64(n)}
+	if skipped != nil {
+		res.RowErrors = skipped.recorded
 	}
-	if p.Items == nil {
-		return Result{Count: uint64(n)}, nil
-	}
-	res := Result{Count: uint64(n), Columns: p.Columns, Rows: ret.rows}
-	if ret.deferred {
-		res.Complete = ret.complete(first, env)
+	if returned != nil {
+		res.ReturnedRowIndices = returned.indices
 	}
 	return res, nil
+}
+
+// evalRow returns the values of the expressions exprs for the row row, or
+// the first error of them.
+func evalRow(exprs []*bind.Expr, row []types.Value, env *bind.Env) ([]types.Value, error) {
+	out := make([]types.Value, len(exprs))
+	for j, x := range exprs {
+		v, err := x.Eval(row, env)
+		if err != nil {
+			return nil, err
+		}
+		out[j] = v
+	}
+	return out, nil
 }
 
 // event returns the event of the EMIT p that the row row gives, with an ID
@@ -443,8 +535,12 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is NULL; write an INTERVAL, or no VISIBLE AFTER for an event that is visible at the commit")
 		}
 		vis.After = v.AsInterval()
-		if vis.After.Micros() > visibleMaxMicros {
+		d := vis.After.Micros()
+		if d > visibleMaxMicros {
 			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the period of VISIBLE AFTER is more than the limit of 365 days")
+		}
+		if d > 0 && r.tx.Time().UnixMicro() > timeval.MaxTimestampMicros-d {
+			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.ValueOutOfRange, "the transaction time plus the period of VISIBLE AFTER is after the last instant of TIMESTAMP")
 		}
 	}
 	var name types.Value

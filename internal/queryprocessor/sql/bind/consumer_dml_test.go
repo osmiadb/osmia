@@ -323,17 +323,93 @@ func TestAnInsertIntoDeadLettersBindsItsColumns(t *testing.T) {
 	}
 }
 
-// This server does not build ON ROW ERROR SKIP on EMIT and on INSERT INTO
-// dead_letters(): it returns UNIMPLEMENTED.
-func TestOnRowErrorSkipOfAnEventWriteIsUnimplemented(t *testing.T) {
-	var n int
-	c := oneTable{t: items(t), reads: &n}
-	for _, sql := range []string{
-		"INSERT INTO dead_letters(w) (id) VALUES (1) ON ROW ERROR SKIP",
-		"EMIT INTO s (id) VALUES (e) FROM unnest($events) AS e ON ROW ERROR SKIP",
+// Each input row of an EMIT and of an INSERT INTO dead_letters() has a
+// position with one or more tuples of VALUES and no FROM, and with a
+// standalone unnest(<parameter>) and no WHERE, ORDER BY, or aggregate
+// function. An error of an input row names it by rowIndex with two or more
+// tuples of VALUES, and with the unnest. ON ROW ERROR SKIP takes only a
+// statement whose input rows have positions, and fails with INVALID_REQUEST
+// on another statement.
+func TestTheInputRowsOfAnEventWriteHavePositions(t *testing.T) {
+	const rows = " FROM unnest($rows) AS u(id INT64)"
+	for _, c := range []struct {
+		sql                         string
+		rowIndexed, errorRowIndexed bool
+	}{
+		{"EMIT INTO jobs (id) VALUES (1)", true, false},
+		{"EMIT INTO jobs (id) VALUES (1), (2)", true, true},
+		{"EMIT INTO jobs (id) VALUES (1) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'", true, false},
+		{"EMIT INTO ev", false, false},
+		{"EMIT INTO jobs (id) VALUES (u.id)" + rows, true, true},
+		{"EMIT INTO jobs (id) VALUES (u.id) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'" + rows, true, true},
+		{"EMIT INTO jobs (id) VALUES (u.id)" + rows + " WHERE u.id > 0", false, false},
+		{"EMIT INTO jobs (id) VALUES (u.id)" + rows + " ORDER BY u.id", false, false},
+		{"EMIT INTO jobs (id) VALUES (max(u.id))" + rows, false, false},
+		{"EMIT INTO jobs (id) VALUES (j.id) FROM jobs AS j", false, false},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1)", true, false},
+		{"INSERT INTO dead_letters(c) (id) VALUES (1), (2)", true, true},
+		{"INSERT INTO dead_letters(c) (id) SELECT u.id" + rows, true, true},
+		{"INSERT INTO dead_letters(c) (id) SELECT u.id" + rows + " WHERE u.id > 0", false, false},
+		{"INSERT INTO dead_letters(c) (id) SELECT u.id" + rows + " ORDER BY u.id", false, false},
+		{"INSERT INTO dead_letters(c) (id) SELECT DISTINCT u.id" + rows, false, false},
+		{"INSERT INTO dead_letters(c) (id) SELECT u.id" + rows + " LIMIT 1", false, false},
+		{"INSERT INTO dead_letters(c) (id) SELECT max(u.id)" + rows, false, false},
+		{"INSERT INTO dead_letters(c) (id) SELECT j.id FROM jobs AS j", false, false},
 	} {
-		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
-			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
+		for _, skip := range []bool{false, true} {
+			sql := c.sql
+			if skip {
+				sql += " ON ROW ERROR SKIP"
+			}
+			b, err := bindDLQSQL(t, sql, tenant.Key{})
+			if skip && !c.rowIndexed {
+				if reasonOf(err) != reasons.InvalidRequest {
+					t.Errorf("bind %q = %v, want INVALID_REQUEST", sql, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("bind %q: %v", sql, err)
+				continue
+			}
+			var rowIndexed, errorRowIndexed, onSkip bool
+			switch s := b.Statement.(type) {
+			case *Emit:
+				rowIndexed, errorRowIndexed, onSkip = s.RowIndexed, s.ErrorRowIndexed, s.OnRowErrorSkip
+			case *InsertDeadLetters:
+				rowIndexed, errorRowIndexed, onSkip = s.RowIndexed, s.ErrorRowIndexed, s.OnRowErrorSkip
+			}
+			if rowIndexed != c.rowIndexed || errorRowIndexed != c.errorRowIndexed || onSkip != skip {
+				t.Errorf("%q: row-indexed %v, error row-indexed %v, ON ROW ERROR SKIP %v; want %v, %v, and %v", sql, rowIndexed, errorRowIndexed, onSkip, c.rowIndexed, c.errorRowIndexed, skip)
+			}
+		}
+	}
+}
+
+// With ON ROW ERROR SKIP, a literal of a tuple of VALUES of an EMIT or of an
+// INSERT INTO dead_letters() whose value fails binds to an expression that
+// fails with the error, so the statement skips its row. Without it, the
+// literal fails the statement. A literal of a clause of an EMIT, which every
+// row shares, fails the statement in both.
+func TestALiteralOfARowOfAnEventWriteFailsItsRow(t *testing.T) {
+	for _, c := range []struct {
+		sql      string
+		deferred bool
+	}{
+		{"EMIT INTO jobs (id) VALUES (1), (99999999999999999999)", true},
+		{"INSERT INTO dead_letters(c) (id, _deliver_count) VALUES (1, 1), (2, -1)", true},
+		{"EMIT INTO jobs (id) VALUES (1) VISIBLE AT '2024-13-01'", false},
+	} {
+		if _, err := bindDLQSQL(t, c.sql, tenant.Key{}); err == nil {
+			t.Errorf("bind %q without ON ROW ERROR SKIP succeeded", c.sql)
+		}
+		sql := c.sql + " ON ROW ERROR SKIP"
+		_, err := bindDLQSQL(t, sql, tenant.Key{})
+		if c.deferred && err != nil {
+			t.Errorf("bind %q: %v", sql, err)
+		}
+		if !c.deferred && reasonOf(err) != reasons.InvalidValue {
+			t.Errorf("bind %q = %v, want INVALID_VALUE", sql, err)
 		}
 	}
 }

@@ -366,9 +366,9 @@ func TestAnOmittedOptionalTermReadsNoRange(t *testing.T) {
 }
 
 // A run that leaves out an OPTIONAL term reads no column for the term: a
-// write that changes a column that only the term reads conflicts with the
-// run exactly when it conflicts with the statement without the term. The
-// column can have an index or none.
+// write that changes a column that only the term reads does not conflict
+// with the run, as it does not conflict with the statement without the term.
+// The column can have an index or none.
 func TestAnOmittedOptionalTermReadsNoColumn(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -397,8 +397,8 @@ func TestAnOmittedOptionalTermReadsNoColumn(t *testing.T) {
 			{"SELECT count(*) FROM tasks WHERE assignee = 20 AND OPTIONAL (title = $title)", "SELECT count(*) FROM tasks WHERE assignee = 20", "UPDATE tasks SET title = $p1 WHERE id = 5"},
 		} {
 			omitted, without := conflicts(named(tc.sql, nil), tc.write), conflicts(sqlStep(tc.without), tc.write)
-			if omitted != without {
-				t.Errorf("commit of %s with no parameter after %s conflicts: %v, and of %s: %v", tc.sql, tc.write, omitted, tc.without, without)
+			if omitted || without {
+				t.Errorf("commit of %s with no parameter after %s conflicts: %v, and of %s: %v, want no conflict for both", tc.sql, tc.write, omitted, tc.without, without)
 			}
 		}
 	}))

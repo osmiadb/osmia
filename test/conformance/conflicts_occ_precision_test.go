@@ -963,3 +963,132 @@ func TestNullSafeAndArrayReadsOfAKeyConflictOnlyWithTheirValues(t *testing.T) {
 		}
 	}))
 }
+
+// IS NOT DISTINCT FROM and has(<array>, <column>) on the columns of a
+// primary key narrow its range together with the other conditions on its
+// columns, as '=' and IN do, also when a single-column index takes part in
+// the read. EXPLAIN shows the primary key with the columns of the
+// conditions, and no index of a column of the key. The read takes the keys
+// of the values alone: a commit of a row out of the range of the key does
+// not conflict with the read, and a commit that changes a row that the read
+// returns does.
+func TestNullSafeAndArrayConditionsNarrowAPrimaryKeyWithAnIndex(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE ab (a INT64, b INT64, c STRING, PRIMARY KEY (a, b), INDEX (c))"),
+			sqlStep("CREATE TABLE abi (a INT64, b INT64, c STRING, PRIMARY KEY (a, b), INDEX (b), INDEX (c))"),
+			sqlStep("CREATE TABLE one (a INT64, c STRING, PRIMARY KEY (a), INDEX (c))"),
+			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
+		)
+		cl.batch(t,
+			sqlStep("INSERT INTO ab (a, b, c) VALUES (1, 2, 'x'), (1, 3, 'x')"),
+			sqlStep("INSERT INTO abi (a, b, c) VALUES (1, 2, 'x'), (1, 3, 'x'), (2, 2, 'x')"),
+			sqlStep("INSERT INTO one (a, c) VALUES (1, 'x'), (2, 'x')"),
+		)
+		reads := func(table string, cols ...string) []*osmiav1.Row {
+			return []*osmiav1.Row{readOf(table, cols...), keyRead(table, "INDEX", "c", "c")}
+		}
+		next := int64(100)
+		for _, tc := range []struct {
+			read     string
+			explain  []*osmiav1.Row
+			rows     []int64
+			write    string
+			conflict bool
+		}{
+			{"SELECT b FROM ab WHERE a IS NOT DISTINCT FROM 1 AND b = 2 AND c = 'x'", reads("ab", "a", "b"), []int64{2}, "INSERT INTO ab (a, b, c) VALUES (1, $p1, 'y')", false},
+			{"SELECT b FROM ab WHERE a IS NOT DISTINCT FROM 1 AND b = 2 AND c = 'x'", reads("ab", "a", "b"), []int64{2}, "UPDATE ab SET c = 'z' WHERE a = 1 AND b = 2", true},
+			{"SELECT b FROM abi WHERE a = 1 AND b IS NOT DISTINCT FROM 2 AND c = 'x'", reads("abi", "a", "b"), []int64{2}, "INSERT INTO abi (a, b, c) VALUES ($p1, 2, 'y')", false},
+			{"SELECT b FROM abi WHERE a = 1 AND has(ARRAY[2, 3], b) AND c = 'x'", reads("abi", "a", "b"), []int64{2, 3}, "INSERT INTO abi (a, b, c) VALUES ($p1, 3, 'y')", false},
+			{"SELECT b FROM abi WHERE a = 1 AND has(ARRAY[2, 3], b) AND c = 'x'", reads("abi", "a", "b"), []int64{2, 3}, "UPDATE abi SET c = 'z' WHERE a = 1 AND b = 3", true},
+			{"SELECT a FROM one WHERE a IS NOT DISTINCT FROM 1 AND a > 0 AND c = 'x'", reads("one", "a"), []int64{1}, "INSERT INTO one (a, c) VALUES ($p1, 'y')", false},
+			{"SELECT a FROM one WHERE a IS NOT DISTINCT FROM 1 AND a > 0 AND c = 'x'", reads("one", "a"), []int64{1}, "UPDATE one SET c = 'z' WHERE a = 1", true},
+		} {
+			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read})
+			if got.code != 0 {
+				t.Fatalf("Query of EXPLAIN %s = %v, want the rows", tc.read, got)
+			}
+			checkRowSet(t, "EXPLAIN "+tc.read, res.GetColumns(), res.GetRows(), explainColumns, tc.explain, false)
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			if rows := rowInt64s(tx.run(t, sqlStep(tc.read)).GetRows().GetRows(), 0); !slices.Equal(rows, tc.rows) {
+				t.Errorf("%s = %v, want %v", tc.read, rows, tc.rows)
+			}
+			next++
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
+			write := sqlStep(tc.write)
+			if strings.Contains(tc.write, "$p1") {
+				write = sqlStep(tc.write, int64Value(next))
+			}
+			cl.batch(t, write)
+			got = tx.commit(t)
+			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
+				t.Errorf("commit of %s after %s = %v, want a conflict: %v", tc.read, tc.write, got, tc.conflict)
+			}
+		}
+	}))
+}
+
+// IS NOT DISTINCT FROM gives its column one value, as '=' and IS NULL do.
+// So a read by a key whose next columns give the order of ORDER BY is a
+// read in the order of the key: EXPLAIN with page_size > 0 shows
+// key_ordered = TRUE, and a page reads the keys up to its last row. A commit
+// of a row after the page does not conflict with the read of the page, and
+// a commit of a row before its first row does.
+func TestNullSafeConditionGivesAReadInTheOrderOfTheKey(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE plain (id INT64, u Nullable(STRING), PRIMARY KEY (id), CONSTRAINT plain_u UNIQUE (u))"),
+			sqlStep("CREATE TABLE pair (a INT64, b INT64, PRIMARY KEY (a, b))"),
+			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
+		)
+		cl.batch(t,
+			sqlStep("INSERT INTO plain (id, u) VALUES (1, NULL), (2, NULL), (3, 'a')"),
+			sqlStep("INSERT INTO pair (a, b) VALUES (1, 1), (1, 2), (1, 3), (2, 1)"),
+		)
+		const byU = "SELECT id FROM plain WHERE u IS NOT DISTINCT FROM $p1 ORDER BY id"
+		const byA = "SELECT b FROM pair WHERE a IS NOT DISTINCT FROM $p1 ORDER BY b"
+		unique, pk := paged(keyRead("plain", "UNIQUE", "plain_u", "u"), true), paged(readOf("pair", "a"), true)
+		next := int64(100)
+		for _, tc := range []struct {
+			read     string
+			param    *osmiav1.Value
+			explain  *osmiav1.Row
+			rows     []int64
+			write    string
+			conflict bool
+		}{
+			{byU, nullValue(), unique, []int64{1}, "INSERT INTO plain (id, u) VALUES ($p1, NULL)", false},
+			{byU, nullValue(), unique, []int64{1}, "INSERT INTO plain (id, u) VALUES (0, NULL)", true},
+			{byU, stringValue("a"), unique, []int64{3}, "INSERT INTO plain (id, u) VALUES ($p1, 'b')", false},
+			{byA, int64Value(1), pk, []int64{1}, "INSERT INTO pair (a, b) VALUES (1, $p1)", false},
+			{byA, int64Value(1), pk, []int64{1}, "INSERT INTO pair (a, b) VALUES (1, 0)", true},
+		} {
+			got, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read, Params: paramsOf(tc.param), PageSize: 1})
+			if got.code != 0 {
+				t.Fatalf("EXPLAIN %s with page_size = 1 = %v, want the rows", tc.read, got)
+			}
+			checkRowSet(t, "EXPLAIN "+tc.read+" with page_size = 1", res.GetColumns(), res.GetRows(), explainColumns, []*osmiav1.Row{tc.explain}, true)
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			if rows := rowInt64s(tx.run(t, pageStep(tc.read, 1, "", tc.param)).GetRows().GetRows(), 0); !slices.Equal(rows, tc.rows) {
+				t.Errorf("the first page of %s with %v = %v, want %v", tc.read, tc.param, rows, tc.rows)
+			}
+			next++
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
+			write := sqlStep(tc.write)
+			if strings.Contains(tc.write, "$p1") {
+				write = sqlStep(tc.write, int64Value(next))
+			}
+			cl.batch(t, write)
+			got = tx.commit(t)
+			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
+				t.Errorf("commit of the first page of %s with %v after %s = %v, want a conflict: %v", tc.read, tc.param, tc.write, got, tc.conflict)
+			}
+		}
+	}))
+}

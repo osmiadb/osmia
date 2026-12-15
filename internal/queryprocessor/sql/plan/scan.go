@@ -477,7 +477,7 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 	k := keys[i]
 	one = make([]bool, len(t.Def.Columns))
 	for j, c := range s.Range.Columns {
-		if slices.ContainsFunc(c.Equal, func(xs []*bind.Expr) bool { return len(xs) <= 1 }) {
+		if len(c.Same) > 0 || slices.ContainsFunc(c.Equal, func(xs []*bind.Expr) bool { return len(xs) <= 1 }) {
 			one[k.columns[j].pos] = true
 		}
 	}
@@ -2037,7 +2037,10 @@ func extractLinkHas(kind BitmapExprKind, lc *bind.LinkColumn, val *bind.Expr, t 
 
 // foldCompositePK folds direct primary-key conjuncts of a non-negated AND into
 // a single BitmapPK when a multi-column PK prefix matches or multiple single-
-// column BitmapPK leaves share the leading PK column.
+// column BitmapPK leaves share the leading PK column. The children are the
+// leaves of the required terms of args, so the range of the conditions of
+// args holds the condition of each leaf on a column of the folded prefix, and
+// the fold drops the leaf.
 func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, at Place, pkKey keyDef) []*BitmapExpr {
 	c := conditionsOf(args, t, at)
 	r, _ := c.rangeOf(pkKey)
@@ -2047,7 +2050,7 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 	if len(r.Columns) == 1 {
 		pkCount := 0
 		for _, ch := range children {
-			if ch.Kind == BitmapPK {
+			if onLeadingPK(ch) {
 				pkCount++
 			}
 		}
@@ -2066,10 +2069,10 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 	r.Columns = slices.Clone(r.Columns)
 	filtered := make([]*BitmapExpr, 0, len(children)+1)
 	for _, ch := range children {
-		if ch.Kind == BitmapPK {
+		if onLeadingPK(ch) {
 			continue
 		}
-		if len(r.Columns) > 1 && inPKPrefix(ch.Pos) && (ch.Kind == BitmapEq || ch.Kind == BitmapRange || ch.Kind == BitmapIn || ch.Kind == BitmapInQuery || ch.Kind == BitmapIsNull) {
+		if pos, ok := indexLeafPos(ch); ok && len(r.Columns) > 1 && inPKPrefix(pos) {
 			continue
 		}
 		filtered = append(filtered, ch)
@@ -2080,6 +2083,30 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 		PKRangeCols: len(r.Columns),
 	})
 	return filtered
+}
+
+// onLeadingPK reports whether e is a leaf of the leading column of the
+// primary key: a BitmapPK, or the BitmapNotDistinct of two BitmapPK leaves.
+func onLeadingPK(e *BitmapExpr) bool {
+	if e.Kind == BitmapNotDistinct {
+		return e.Children[0].Kind == BitmapPK && e.Children[1].Kind == BitmapPK
+	}
+	return e.Kind == BitmapPK
+}
+
+// indexLeafPos returns the column of e when e is the leaf of one condition
+// on a column with a bitmap index, which conditionsOf takes as a condition
+// of the column too.
+func indexLeafPos(e *BitmapExpr) (int, bool) {
+	switch e.Kind {
+	case BitmapEq, BitmapRange, BitmapIn, BitmapInQuery, BitmapIsNull, BitmapInArray:
+		return e.Pos, true
+	case BitmapNotDistinct:
+		eq, null := e.Children[0], e.Children[1]
+		return eq.Pos, eq.Kind == BitmapEq && null.Kind == BitmapIsNull && eq.Key == null.Key
+	case BitmapAnd, BitmapOr, BitmapNot, BitmapHas, BitmapHasAny, BitmapHasAll, BitmapPK, BitmapLink:
+	}
+	return 0, false
 }
 
 func sameLinkPath(a, b []PlannedLinkHop) bool {

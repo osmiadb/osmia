@@ -138,24 +138,22 @@ func (w *Window) Peek(n int) []commitrequest.KeyValue {
 // truncated. holds is false when the base has no key at pos or after it and
 // the range goes on.
 func (w *Window) From(pos []byte, n int) (entries []commitrequest.KeyValue, next []byte, holds bool) {
-	all := w.Peek(n)
-	done := w.complete || w.truncated
-	var last []byte
-	if len(w.base) > 0 {
-		last = w.base[len(w.base)-1].Key
+	if !w.complete && !w.truncated {
+		if len(w.base) == 0 {
+			return nil, nil, false
+		}
+		last := w.base[len(w.base)-1].Key
+		if pos != nil && bytes.Compare(pos, last) > 0 {
+			return nil, nil, false
+		}
+		next = append(bytes.Clone(last), 0)
 	}
-	if !done && pos != nil && (last == nil || bytes.Compare(pos, last) > 0) {
-		return nil, nil, false
-	}
-	for _, e := range all {
+	for _, e := range w.Peek(n) {
 		if pos == nil || bytes.Compare(e.Key, pos) >= 0 {
 			entries = append(entries, e)
 		}
 	}
-	if done {
-		return entries, nil, true
-	}
-	return entries, append(bytes.Clone(last), 0), true
+	return entries, next, true
 }
 
 // Remove deletes key from the range.

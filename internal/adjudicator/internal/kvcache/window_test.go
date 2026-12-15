@@ -37,20 +37,13 @@ func (m *windowModel) view() []commitrequest.KeyValue {
 	return out
 }
 
-func (m *windowModel) lastBase() []byte {
-	if len(m.base) == 0 {
-		return nil
-	}
-	return []byte(m.base[len(m.base)-1])
-}
-
 type windowCoverage struct {
-	unheld, empty, wrapped, unbounded, cut int
+	unheld, emptyBase, empty, wrapped, unbounded, cut int
 }
 
 func runWindowModel(src *choice.Source, steps int) (cov windowCoverage, err error) {
-	keys := modelKeys[:12]
-	sp := span("k00", "k30")
+	keys := append([]string{""}, modelKeys[:12]...)
+	sp := span("", "k30")
 	m := &windowModel{truth: state{}, removed: map[string]bool{}, inserted: map[string]bool{}}
 	for _, k := range keys {
 		if src.Bool() {
@@ -67,7 +60,11 @@ func runWindowModel(src *choice.Source, steps int) (cov windowCoverage, err erro
 		m.base, m.loaded, m.complete = all[:n], true, n == len(all)
 		var base []commitrequest.KeyValue
 		for _, k := range m.base {
-			base = append(base, commitrequest.KeyValue{Key: []byte(k), Value: []byte(m.truth[k])})
+			var key []byte
+			if k != "" {
+				key = []byte(k)
+			}
+			base = append(base, commitrequest.KeyValue{Key: key, Value: []byte(m.truth[k])})
 		}
 		w.Load(base, m.complete)
 	}
@@ -152,26 +149,28 @@ func (m *windowModel) checkFrom(w *Window, pos []byte, n int, cov *windowCoverag
 	cut := len(all) > n
 	all = all[:min(n, len(all))]
 	done := m.complete || m.truncated
-	last := m.lastBase()
-	if !done && pos != nil && (last == nil || bytes.Compare(pos, last) > 0) {
-		if holds {
-			return fmt.Errorf("From(%q) holds past the last key %q of a base that is not complete", pos, last)
-		}
-		cov.unheld++
-		return nil
+	wantHolds := done
+	var wantNext []byte
+	if !done && len(m.base) > 0 {
+		last := m.base[len(m.base)-1]
+		wantHolds = pos == nil || string(pos) <= last
+		wantNext = []byte(last + "\x00")
+	}
+	if holds != wantHolds {
+		return fmt.Errorf("From(%q, %d) holds = %v, want %v; the base is %q", pos, n, holds, wantHolds, m.base)
 	}
 	if !holds {
-		return fmt.Errorf("From(%q, %d) does not hold", pos, n)
+		cov.unheld++
+		if len(m.base) == 0 {
+			cov.emptyBase++
+		}
+		return nil
 	}
 	var want []commitrequest.KeyValue
 	for _, e := range all {
 		if pos == nil || bytes.Compare(e.Key, pos) >= 0 {
 			want = append(want, e)
 		}
-	}
-	var wantNext []byte
-	if !done {
-		wantNext = append(slices.Clone(last), 0)
 	}
 	if !sameEntries(entries, want) || !bytes.Equal(next, wantNext) {
 		return fmt.Errorf("From(%q, %d) = %q, %q; want %q, %q", pos, n, entries, next, want, wantNext)
@@ -213,10 +212,9 @@ func (m *windowModel) checkTruth(w *Window) error {
 	if !m.loaded && !m.truncated {
 		return nil
 	}
-	got := w.Peek(len(modelKeys))
-	last := m.lastBase()
+	got := w.Peek(len(modelKeys) + 1)
 	for _, k := range slices.Sorted(maps.Keys(m.truth)) {
-		if m.complete || m.truncated || (last != nil && k <= string(last)) {
+		if m.complete || m.truncated || (len(m.base) > 0 && k <= m.base[len(m.base)-1]) {
 			i := slices.IndexFunc(got, func(e commitrequest.KeyValue) bool { return string(e.Key) == k })
 			if i < 0 || string(got[i].Value) != m.truth[k] {
 				return fmt.Errorf("the window lacks the key %q of the state, or holds another value", k)
@@ -252,13 +250,15 @@ func TestWindowMatchesAModel(t *testing.T) {
 			})
 		}
 		total.unheld += cov.unheld
+		total.emptyBase += cov.emptyBase
 		total.empty += cov.empty
 		total.wrapped += cov.wrapped
 		total.unbounded += cov.unbounded
 		total.cut += cov.cut
 	}
 	for name, n := range map[string]int{
-		"read past the base": total.unheld, "empty range": total.empty, "From with an inserted key past the base": total.wrapped,
+		"read past the base": total.unheld, "From on an empty base that is not complete": total.emptyBase,
+		"empty range": total.empty, "From with an inserted key past the base": total.wrapped,
 		"From to the end of the range": total.unbounded, "From cut by its count": total.cut,
 	} {
 		if n == 0 {
@@ -276,4 +276,30 @@ func FuzzWindow(f *testing.F) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// From holds only where the base reaches: an empty base that is not complete
+// reaches no key, not even the empty key, and a base whose last key is the
+// empty key, as a nil slice, reaches the empty key.
+func TestWindowFromHoldsWhereTheBaseReaches(t *testing.T) {
+	w := NewWindow(span("", "k30"))
+	w.Load(nil, false)
+	w.Insert([]byte("k01"), []byte("v1"))
+	for _, pos := range [][]byte{nil, {}, []byte("k00")} {
+		if entries, next, holds := w.From(pos, 4); holds || entries != nil || next != nil {
+			t.Errorf("From(%q) on an empty base that is not complete = %q, %q, %v; want no hold", pos, entries, next, holds)
+		}
+	}
+
+	w = NewWindow(span("", "k30"))
+	w.Load([]commitrequest.KeyValue{{Key: nil, Value: []byte("v0")}}, false)
+	for _, pos := range [][]byte{nil, {}} {
+		entries, next, holds := w.From(pos, 4)
+		if !holds || len(entries) != 1 || len(entries[0].Key) != 0 || !bytes.Equal(next, []byte{0}) {
+			t.Errorf("From(%q) on the base of the empty key = %q, %q, %v; want the empty key before %q", pos, entries, next, holds, []byte{0})
+		}
+	}
+	if _, _, holds := w.From([]byte("k00"), 4); holds {
+		t.Errorf("From(%q) holds past the base of the empty key", "k00")
+	}
 }

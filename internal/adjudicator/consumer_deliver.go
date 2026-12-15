@@ -440,7 +440,7 @@ const (
 // (unlockedHead). The caller checked that c has room for one more delivery
 // on the shard.
 func (r *streamRun) pick(c *runConsumer, tenant keyspace.Tenant, startSkip []byte) (res pickResult, nextSkip []byte, ok bool) {
-	if r.c.cons.fenced(tenant) {
+	if r.fenced(tenant) {
 		return blocked, startSkip, true
 	}
 	t, ok := r.ctenant(c, tenant)

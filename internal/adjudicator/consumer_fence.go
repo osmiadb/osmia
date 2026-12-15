@@ -78,6 +78,21 @@ func (r *streamRun) unfenceTenant(tenant keyspace.Tenant) {
 	})
 }
 
+// fenced reports whether the tenant is fenced at this point of the run: the
+// run sets a new fence before its operations, and removes a fence after
+// them.
+func (r *streamRun) fenced(tenant keyspace.Tenant) bool {
+	if f := r.con.fence; f != nil && f.tenant == tenant {
+		if f.unfenced {
+			return false
+		}
+		if f.fenced {
+			return true
+		}
+	}
+	return r.c.cons.fenced(tenant)
+}
+
 // noteFence records the change of the fence of the tenant in the run.
 func (r *streamRun) noteFence(tenant keyspace.Tenant, fenced bool) bool {
 	part, err := keyspace.EncodeStreamTenantPart(tenant)
@@ -193,7 +208,8 @@ func (r *streamRun) giveBack(c *runConsumer, t *runCTenant, b keyspace.ConsumerB
 
 // undeliver makes the event id of t, a tenant of c, with the record f in
 // delivery in the band b wait for a delivery again at its place, with one
-// delivery less. It does not write the counts.
+// delivery less. Its place may be before the cursor of the scan of the
+// tenant, which noteInserted moves back. It does not write the counts.
 func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight) bool {
 	n := t.stats.Band(b)
 	if f.DeliverCount == 0 || n.DeliveringCount == 0 || c.meta.ShardInProcessCount == 0 || c.meta.ShardDeliveringCount == 0 {
@@ -228,6 +244,7 @@ func (r *streamRun) undeliver(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	})
 	r.cput(pkey, value)
 	t.pending(b).Insert(pkey, value)
+	r.noteInserted(c, t, pkey)
 	if n.PendingCount == 0 || f.Place.QueuedAt < n.OldestPendingAt {
 		n.OldestPendingAt = f.Place.QueuedAt
 	}

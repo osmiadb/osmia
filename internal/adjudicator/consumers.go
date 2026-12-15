@@ -499,15 +499,8 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 	if !r.putUnsettled(c, t, b, id, p.Event, pos) {
 		return false
 	}
-	part := string(t.part)
-	at := t.atBand(keyspace.BandInStream, key)
-	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
-		c.inserted[part] = at
-	}
-	if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
-		c.skips[part] = nil
-	}
-	c.unparkInPlan(part)
+	r.noteInserted(c, t, key)
+	c.unparkInPlan(string(t.part))
 	n := t.stats.Band(b)
 	if n.PendingCount == 0 || pos.QueuedAt < n.OldestPendingAt {
 		n.OldestPendingAt = pos.QueuedAt
@@ -516,6 +509,20 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 	r.putCStats(c, t)
 	c.notify = true
 	return true
+}
+
+// noteInserted records that the run added the key key of an event of t, a
+// tenant of c, that waits for a delivery in either band, so that the scan
+// of the tenant starts again before it when its cursor is after it.
+func (r *streamRun) noteInserted(c *runConsumer, t *runCTenant, key []byte) {
+	part := string(t.part)
+	at := t.atBand(keyspace.BandInStream, key)
+	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
+		c.inserted[part] = at
+	}
+	if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
+		c.skips[part] = nil
+	}
 }
 
 // putUnsettled writes the keys of the event ev of t, a tenant of c, with the
@@ -845,7 +852,7 @@ func (r *streamRun) moveWait(c *runConsumer, t *runCTenant, had, has bool, at in
 		return true
 	}
 	t.stats.WaitDueAt = at
-	if r.c.cons.fenced(t.tenant) {
+	if r.fenced(t.tenant) {
 		return true
 	}
 	return r.putWait(c, t)

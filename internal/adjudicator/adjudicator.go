@@ -955,6 +955,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	a.shared.appended(lsn, sharedDelta)
 	a.counters.appended(ticket, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
+	if fenceWrites {
+		a.fences.commit(change)
+	}
 	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
 	if len(updates) > 0 || len(run.kv.writes) > 0 || fenceWrites {
@@ -970,7 +973,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	a.history.add(lsn, writes)
 	if fenceWrites {
-		a.fences.commit(change)
 		if a.fenceChanged != nil {
 			a.fenceChanged(change.tenant, !change.unfence)
 		}

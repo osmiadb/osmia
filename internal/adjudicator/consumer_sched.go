@@ -422,9 +422,11 @@ func (cs *consumers) park(s *consumerSched, st *schedTenant) {
 	st.parked = true
 }
 
+// unparkAll puts each parked member of s back in the ring, but a member of
+// a fenced tenant.
 func (cs *consumers) unparkAll(s *consumerSched) {
 	for _, part := range slices.Sorted(maps.Keys(s.members)) {
-		if st := s.members[part]; st.parked {
+		if st := s.members[part]; st.parked && !cs.fencedPart(part) {
 			cs.enter(s, st)
 		}
 	}
@@ -547,14 +549,18 @@ func (cs *consumers) setLag(s *consumerSched, part string, lag bool) {
 }
 
 // applyFence takes the tenant of f out of the ring of s when the entry left
-// it fenced, and puts it back when the entry removed its fence.
+// it fenced, and puts it back when the entry removed its fence. An entry
+// that set a new fence gave back the deliveries of the tenant, so the scan
+// of the tenant starts again from its first event.
 func (cs *consumers) applyFence(s *consumerSched, f *runFence) {
 	st := s.members[f.part]
 	if st == nil {
 		return
 	}
-	if !f.unfenced {
+	if f.fenced {
 		cs.setSkip(s, st, nil)
+	}
+	if !f.unfenced {
 		cs.park(s, st)
 		return
 	}

@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 	"time"
@@ -294,5 +295,217 @@ func TestAFencedTenantGetsNoKeyOfItsWaitingEvents(t *testing.T) {
 	st = e.checkConsumer(t, c)
 	if at, ok := st.waits[string(tenantPart(t, "a"))]; !ok || at != ts.stats.WaitDueAt {
 		t.Fatalf("after UNFENCE TENANT the key of the earliest waiting event is at %d, %v, want %d", at, ok, ts.stats.WaitDueAt)
+	}
+}
+
+// scanCursor returns the cursor of the scan of the tenant in the scheduler
+// of c: the cursor of its member in the ring, or the cursor of the walk
+// when it is in the tenant.
+func (e *consumerEnv) scanCursor(t *testing.T, c Consumer, tenant string) []byte {
+	t.Helper()
+	s := e.a.streams.cons.scheds[c.ID]
+	if s == nil {
+		return nil
+	}
+	part := string(tenantPart(t, tenant))
+	if s.overflow {
+		if _, curPart, ok := pendingCursor(s.id, s.cursor); ok && curPart == part && !bytes.Equal(s.cursor, tenantStartCursor(s.id, part)) {
+			return s.cursor
+		}
+		return nil
+	}
+	if st := s.members[part]; st != nil {
+		return st.skip
+	}
+	return nil
+}
+
+// A FENCE TENANT and an UNFENCE TENANT in one transaction give back an
+// event without an ordering key at a place before the cursor of the scan of
+// its tenant, which events with a held ordering key moved past it. The scan
+// starts again before the event, which the next decision delivers. The budget of
+// the walking scheduler holds no member, and it reads two keys in a
+// decision, so that its cursor stops among the held events.
+func TestAFenceAndAnUnfenceInOneTransactionDeliverAnEventBeforeTheScan(t *testing.T) {
+	for _, walking := range []bool{false, true} {
+		t.Run(fmt.Sprint("walking=", walking), func(t *testing.T) {
+			c := fencedConsumer(10)
+			c.AckWaitMicros = (2 * time.Hour).Microseconds()
+			budget := int64(0)
+			if walking {
+				budget = 64
+			}
+			e := newConsumerEnvWithBudget(newTestSet().add(c), budget)
+			e1, e2 := e.event(1, "a", ""), e.event(1, "a", "k")
+			ops := []commitrequest.StreamOp{e1, e2}
+			for range 10 {
+				ops = append(ops, e.event(1, "a", "k"))
+			}
+			e.mustCommit(t, ops...)
+			ds := e.deliverAll(t, c, 3, 10)
+			if len(ds) != 2 || ds[0].EventID != e1.Event.EventID || ds[1].EventID != e2.Event.EventID {
+				t.Fatalf("the first deliveries are %+v, want e1 and e2", ds)
+			}
+			if err := e.settle(t, c, ds[1], commitrequest.SettleDefer, time.Hour, true); err != nil {
+				t.Fatal(err)
+			}
+			if walking {
+				e.a.streams.cons.maxScan = 2
+				if ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 10}); len(ans.Deliveries) != 0 {
+					t.Fatalf("the deliveries while e2 holds its ordering key are %+v, want none", ans.Deliveries)
+				}
+			} else if got := e.deliverAll(t, c, 3, 10); len(got) != 0 {
+				t.Fatalf("the deliveries while e2 holds its ordering key are %+v, want none", got)
+			}
+			if s := e.a.streams.cons.scheds[c.ID]; s == nil || s.overflow != walking {
+				t.Fatalf("the scheduler walks %v, want %v", s != nil && s.overflow, walking)
+			}
+			if len(e.scanCursor(t, c, "a")) == 0 {
+				t.Fatal("the scan of the tenant has no cursor past e1")
+			}
+			e.fenceTx(t, "a", fenceToken(t, 1), commitrequest.FenceTransition{Fence: commitrequest.FencePlain, Unfence: commitrequest.UnfencePlain})
+			got := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 10}).Deliveries
+			if len(got) != 1 || got[0].EventID != e1.Event.EventID || got[0].DeliverCount != 1 {
+				t.Fatalf("the deliveries of the decision after the transaction are %+v, want e1 with one delivery", got)
+			}
+			e.checkConsumer(t, c)
+		})
+	}
+}
+
+// An ACK, a NAK, a DEFER, or a TERM in the transaction of a FENCE TENANT
+// finds the delivery before the fence given back, and fails with
+// RECEIPT_INVALID. The transaction changes nothing.
+func TestASettleInTheTransactionOfAFenceFindsTheDeliveryGivenBack(t *testing.T) {
+	actions := []struct {
+		name   string
+		action commitrequest.SettleAction
+	}{{"ACK", commitrequest.SettleAck}, {"NAK", commitrequest.SettleNak}, {"DEFER", commitrequest.SettleDefer}, {"TERM", commitrequest.SettleTerm}}
+	for _, a := range actions {
+		action := a.action
+		t.Run(a.name, func(t *testing.T) {
+			c := fencedConsumer(10)
+			e := newConsumerEnv(newTestSet().add(c))
+			x := e.event(1, "a", "")
+			e.mustCommit(t, x)
+			ds := e.deliver(t, c, 10)
+			if len(ds) != 1 {
+				t.Fatalf("the deliveries are %+v, want x", ds)
+			}
+			r, err := keyspace.DecodeReceipt(ds[0].Receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			settle := commitrequest.ConsumerSettle{
+				Stream: c.Stream, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Action: action, HasDelay: action == commitrequest.SettleNak || action == commitrequest.SettleDefer, DelayMicros: time.Hour.Microseconds(), LatestMicros: latestMicros,
+			}
+			_, err = e.a.Commit(t.Context(), Request{
+				Snapshot: e.j.last, Catalog: e.a.catalog, StreamOps: []commitrequest.StreamOp{settle},
+				Tenant: tenantKey("a"), FencePrecondition: &commitrequest.FencePrecondition{Token: fenceToken(t, 1)}, FenceTransition: fenceStepPlain,
+			})
+			if !hasReason(err, reasons.ReceiptInvalid) {
+				t.Fatalf("the settle in the transaction of FENCE TENANT = %v, want RECEIPT_INVALID", err)
+			}
+			if _, fenced := e.a.TenantFence(tenantKey("a")); fenced {
+				t.Fatal("the failed transaction fenced the tenant")
+			}
+			st := e.checkConsumer(t, c)
+			if f, ok := tenantOfTest(t, st, "a").inflight[x.Event.EventID]; !ok || f.State != keyspace.StateDelivering {
+				t.Fatalf("after the failed transaction x is %+v, %v, want it in delivery", f, ok)
+			}
+			if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); err != nil {
+				t.Fatalf("an ACK after the failed transaction = %v, want the delivery settled", err)
+			}
+		})
+	}
+}
+
+// FENCE TENANT gives back an event in delivery that came back from the
+// DLQ after max_age deleted it from the Stream: it waits again in the band out of the Stream, and UNFENCE TENANT
+// lets it be delivered again.
+func TestAFenceGivesBackARedrivenDelivery(t *testing.T) {
+	c := fencedConsumer(10)
+	c.MaxDeliver = 1
+	e := newConsumerEnv(newTestSet().add(c))
+	x := e.event(1, "a", "")
+	e.mustCommit(t, x)
+	dead := e.deliver(t, c, 10)
+	if len(dead) != 1 {
+		t.Fatalf("the deliveries are %+v, want x", dead)
+	}
+	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
+	e.clk.add(time.Hour)
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, e.redriveOf(t, c, dead...))
+	ds := e.deliver(t, c, 10)
+	if len(ds) != 1 || ds[0].EventID != x.Event.EventID {
+		t.Fatalf("the deliveries after the REDRIVE are %+v, want x", ds)
+	}
+	if st := e.checkConsumer(t, c); tenantOfTest(t, st, "a").bandOf[x.Event.EventID] != keyspace.BandOutOfStream {
+		t.Fatal("the redriven delivery is not in the band out of the Stream")
+	}
+	token := fenceToken(t, 1)
+	e.fenceTx(t, "a", token, fenceStepPlain)
+	st := e.checkConsumer(t, c)
+	ts := tenantOfTest(t, st, "a")
+	if _, ok := ts.pending[x.Event.EventID]; !ok || ts.bandOf[x.Event.EventID] != keyspace.BandOutOfStream || st.meta.ShardDeliveringCount != 0 {
+		t.Fatalf("after FENCE TENANT x waits %v in the band %d, and the shard %+v, want it waiting out of the Stream", ok, ts.bandOf[x.Event.EventID], st.meta)
+	}
+	if err := e.settle(t, c, ds[0], commitrequest.SettleAck, 0, false); !hasReason(err, reasons.ReceiptInvalid) {
+		t.Fatalf("an ACK of the redriven delivery before the fence = %v, want RECEIPT_INVALID", err)
+	}
+	e.fenceTx(t, "a", token, unfenceStepPlain)
+	got := e.deliver(t, c, 10)
+	if len(got) != 1 || got[0].EventID != x.Event.EventID {
+		t.Fatalf("the deliveries after UNFENCE TENANT are %+v, want x", got)
+	}
+	e.checkConsumer(t, c)
+}
+
+// A SEEK in the transaction of a FENCE TENANT finds the tenant fenced: the
+// change of its waiting events writes no key of its earliest waiting
+// event, and UNFENCE TENANT writes it. The waiting event that stays is a
+// redriven event out of the Stream, which the SEEK keeps.
+func TestASeekInTheTransactionOfAFenceWritesNoKeyOfTheWaitingEvents(t *testing.T) {
+	c := fencedConsumer(10)
+	c.MaxDeliver = 1
+	e := newConsumerEnv(newTestSet().add(c))
+	x := e.event(1, "a", "")
+	e.mustCommit(t, x)
+	dead := e.deliver(t, c, 10)
+	if len(dead) != 1 {
+		t.Fatalf("the deliveries are %+v, want x", dead)
+	}
+	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
+	e.clk.add(time.Hour)
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, e.redriveOf(t, c, dead...))
+	y := e.event(1, "a", "")
+	e.mustCommit(t, y)
+	ds := e.deliver(t, c, 10)
+	if len(ds) != 2 || ds[0].EventID != x.Event.EventID || ds[1].EventID != y.Event.EventID {
+		t.Fatalf("the deliveries after the REDRIVE are %+v, want x and y", ds)
+	}
+	if err := e.settle(t, c, ds[0], commitrequest.SettleDefer, 2*time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settle(t, c, ds[1], commitrequest.SettleDefer, time.Hour, true); err != nil {
+		t.Fatal(err)
+	}
+	xDue := e.clk.now.Add(2 * time.Hour).UnixMicro()
+	token := fenceToken(t, 1)
+	e.fenceTx(t, "a", token, fenceStepPlain, seekOf(c, "a", commitrequest.SeekLatest, 0, 0))
+	st := e.checkConsumer(t, c)
+	if at, ok := st.waits[string(tenantPart(t, "a"))]; ok {
+		t.Fatalf("the fenced tenant has the key of its earliest waiting event at %d", at)
+	}
+	if ts := tenantOfTest(t, st, "a"); ts.stats.WaitDueAt != xDue {
+		t.Fatalf("the counts of the fenced tenant hold the wait %d, want %d of x", ts.stats.WaitDueAt, xDue)
+	}
+	e.fenceTx(t, "a", token, unfenceStepPlain)
+	st = e.checkConsumer(t, c)
+	if at, ok := st.waits[string(tenantPart(t, "a"))]; !ok || at != xDue {
+		t.Fatalf("after UNFENCE TENANT the key of the earliest waiting event is at %d, %v, want %d", at, ok, xDue)
 	}
 }

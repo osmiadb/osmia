@@ -213,8 +213,9 @@ func (m *pageTestTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	}
 	return nil
 }
-func (m *pageTestTxn) RaiseCounter(commitrequest.Mark, uint64, uint64) error { return nil }
-func (m *pageTestTxn) Inserted(*catalog.Table, []types.Value)                {}
+func (m *pageTestTxn) RaiseCounter(commitrequest.Mark, uint64, uint64) error  { return nil }
+func (m *pageTestTxn) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error { return nil }
+func (m *pageTestTxn) Inserted(*catalog.Table, []types.Value)                 {}
 func (m *pageTestTxn) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }

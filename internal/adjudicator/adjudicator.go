@@ -695,6 +695,9 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkMarks(req.Marks); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkRaises(req.CounterRaises, req.Marks); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	if err := checkBitmapEdits(req.BitmapEdits, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -704,7 +707,7 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	}
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
-		if err := a.preload(ctx, req, &pre); err != nil {
+		if err := a.preload(ctx, req, &pre, a.locked(ctx)); err != nil {
 			return commitrequest.Answer{}, err
 		}
 		if a.afterPreload != nil {
@@ -777,6 +780,9 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err := checkMarks(req.Marks); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkRaises(req.CounterRaises, req.Marks); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	if err := checkBitmapEdits(req.BitmapEdits, r.a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -791,7 +797,7 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	}
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
-		if err := r.a.preload(ctx, req, &pre); err != nil {
+		if err := r.a.preload(ctx, req, &pre, r.held(ctx)); err != nil {
 			return commitrequest.Answer{}, err
 		}
 		ans, retry, err := r.a.decide(ctx, req, &pre, true)
@@ -829,14 +835,19 @@ type preloaded struct {
 }
 
 // preload reads the bitmap chunks, any evicted counters deleted in the same
-// batch, and the state of the Streams of req that the caches do not hold.
-func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pre *preloaded) error {
+// batch, and the state of the Streams of req that the caches do not hold,
+// and makes the Adjudicator hold the counters that req raises, which makes
+// room with flush.
+func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pre *preloaded, flush flusher) error {
 	chunks, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
 	if err != nil {
 		return err
 	}
 	counters, err := a.counters.preloadDeleted(ctx, req.Marks, req.Mutations, a.readChunk)
 	if err != nil {
+		return err
+	}
+	if err := a.counters.hold(req.CounterRaises, req.Marks, a.readCounter(ctx), flush); err != nil {
 		return err
 	}
 	pre.chunks, pre.counters = chunks, counters
@@ -913,7 +924,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if retryCounters {
 		return commitrequest.Answer{}, true, nil
 	}
-	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
 	var token [32]byte
 	if req.FencePrecondition != nil {
 		token = req.FencePrecondition.Token.Sum()
@@ -922,6 +932,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
+	if !a.counters.raiseHeld(req.CounterRaises) {
+		return commitrequest.Answer{}, true, nil
+	}
+	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
 	if fenceWrites {
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}

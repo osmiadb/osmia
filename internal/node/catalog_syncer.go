@@ -900,8 +900,8 @@ func (a *metaAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	return ans, err
 }
 
-func (a *metaAlone) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
-	return a.alone.TakeNumber(ctx, mark, limit, snapshot, read)
+func (a *metaAlone) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	return a.alone.TakeNumber(ctx, mark, limit, floor, snapshot, read)
 }
 
 func (a *metaAlone) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {

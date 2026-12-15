@@ -658,7 +658,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					if mc.deletedAt > 0 && rng.IntN(2) == 0 {
 						snap = mc.deletedAt - 1
 					}
-					n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, snap, m.readCounterFn(ck))
+					n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, 0, snap, m.readCounterFn(ck))
 					if m.j.last > beforeLSN {
 						seenCounterFlush++
 					}
@@ -725,14 +725,14 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					mc.deletedAt = ans.LSN
 					m.recordHistory(ans.LSN, req.Writes)
 					// Immediately probe stale snapshot < deletedAt to verify CounterDeleted.
-					if _, derr := m.a.TakeNumber(t.Context(), mk, 1_000_000, ans.LSN-1, m.readCounterFn(ck)); derr != nil {
+					if _, derr := m.a.TakeNumber(t.Context(), mk, 1_000_000, 0, ans.LSN-1, m.readCounterFn(ck)); derr != nil {
 						if _, isDel := errors.AsType[commitrequest.CounterDeleted](derr); isDel {
 							seenCounterDeleted++
 						}
 					}
 				case 3:
 					// Same-batch delete & restore: TableDelete(ck) + Counter Mark(ck) in one Request.
-					n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, m.j.last, m.readCounterFn(ck))
+					n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, 0, m.j.last, m.readCounterFn(ck))
 					if err != nil {
 						t.Fatalf("TakeNumber before delete+restore: %v", err)
 					}
@@ -955,7 +955,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			for i := range 5 {
 				ck := ctrKeys[i]
 				mk := Mark{Key: ck, Value: commitrequest.Counter}
-				n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, m.j.last, m.readCounterFn(ck))
+				n, err := m.a.TakeNumber(t.Context(), mk, 1_000_000, 0, m.j.last, m.readCounterFn(ck))
 				if err != nil {
 					t.Fatalf("seed %d dirty flush TakeNumber(%d): %v", seed, i, err)
 				}
@@ -1612,7 +1612,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		// Advance counter floor via TakeNumber flush across 4 counters.
 		for i := range 4 {
 			ck, _ := keyspace.AutoIncrementKey(uint64(810+i), 1, keyspace.NoTenant())
-			if _, err := m.a.TakeNumber(t.Context(), Mark{Key: ck, Value: commitrequest.Counter}, 1000, m.j.last, m.readCounterFn(ck)); err != nil {
+			if _, err := m.a.TakeNumber(t.Context(), Mark{Key: ck, Value: commitrequest.Counter}, 1000, 0, m.j.last, m.readCounterFn(ck)); err != nil {
 				t.Fatalf("TakeNumber during W1: %v", err)
 			}
 		}
@@ -1710,7 +1710,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			t.Fatalf("W2a: expected promoteDue to append WAL entry before W2 pause (lsn=%d <= %d)", m.j.last, lsnBeforeDecide)
 		}
 		// Interleave another commit on bm1 and counter ctr0 while paused at W2.
-		if _, err := m.a.TakeNumber(t.Context(), Mark{Key: ctr0, Value: commitrequest.Counter}, 1000, m.j.last, m.readCounterFn(ctr0)); err != nil {
+		if _, err := m.a.TakeNumber(t.Context(), Mark{Key: ctr0, Value: commitrequest.Counter}, 1000, 0, m.j.last, m.readCounterFn(ctr0)); err != nil {
 			t.Fatalf("TakeNumber during W2a: %v", err)
 		}
 		midAns, err := m.a.Commit(t.Context(), Request{

@@ -1,6 +1,7 @@
 package txn
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -26,12 +27,13 @@ type Leader interface {
 	// NewObjectID returns an object ID that the instance never gave.
 	NewObjectID() (uint64, error)
 	// TakeNumber returns the next number of the counter that the mark m
-	// writes, a number that the counter never gave, or 0 when the counter
-	// gave limit, its highest number, to a transaction whose snapshot is at
-	// the LSN snapshot. It fails with commitrequest.CounterDeleted when an
-	// entry after snapshot deleted the counter, and when ctx ends before it
-	// reads a counter that the leader does not hold.
-	TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN) (uint64, error)
+	// writes, a number that the counter never gave and that is above
+	// floor, or 0 when that number would be above limit, the highest number
+	// of the counter, to a transaction whose snapshot is at the LSN
+	// snapshot. It fails with commitrequest.CounterDeleted when an entry
+	// after snapshot deleted the counter, and when ctx ends before it reads
+	// a counter that the leader does not hold.
+	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN) (uint64, error)
 	// RaiseCounter raises the counter of the mark m to n, when the counter
 	// gave no number as high as n, so that it gives the numbers after n. It
 	// fails as TakeNumber does.
@@ -46,11 +48,22 @@ type counterUse struct {
 	// taken is the highest number that the transaction took from the
 	// counter, and saved the highest one of those that Unsaved returned.
 	taken, saved uint64
+	// raised is true when a statement raised the counter through the
+	// leader, as a value that it wrote does.
+	raised bool
+	// floor is the number to which the commit raises the counter, or 0, and
+	// limit the highest number of the counter when floor is not 0.
+	floor, limit uint64
 	// internal is true for internal row_id_counter uses whose numbers never
 	// leave the DB and therefore do not require SaveNumbers on interactive
 	// transactions.
 	internal bool
 }
+
+// idle reports whether the commit writes nothing for u: the transaction took
+// no number, raised nothing, and raises nothing at the commit, such as after
+// a PURGE TENANT that deleted the counter took its floor away.
+func (u *counterUse) idle() bool { return u.taken == 0 && !u.raised && u.floor == 0 }
 
 // inserted is the last row that a transaction added to a table, with the
 // definition of the table that the row has.
@@ -61,7 +74,8 @@ type inserted struct {
 
 // TakeNumber returns the next number of the counter of the mark m, which
 // writes a counter with the value commitrequest.Counter, or 0 when the
-// counter gave limit, its highest number. The number is not a read of t.
+// counter gave limit, its highest number. The number is above the floor to
+// which t raises the counter at its commit. The number is not a read of t.
 // The commit of t writes the counter with m, so the counter in the state
 // after the commit is at the number or above it. The account counts the
 // mark as a write of the key of m once. TakeNumber fails when t failed
@@ -77,7 +91,7 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, limit, t.snapshot.LSN())
+	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, limit, u.floor, t.snapshot.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the counter of an AUTO_INCREMENT column, whose numbers the rows of its snapshot can still have; run the transaction again from its begin"), err)
 	}
@@ -92,10 +106,60 @@ func (t *Tx) TakeNumber(m commitrequest.Mark, limit uint64) (uint64, error) {
 // does. A statement of t writes the number n itself. The commit of t writes
 // the counter with m, as for TakeNumber.
 func (t *Tx) RaiseCounter(m commitrequest.Mark, limit, n uint64) error {
-	if _, err := t.counter(m); err != nil {
+	u, err := t.counter(m)
+	if err != nil {
 		return err
 	}
+	u.raised = true
 	return t.lead.RaiseCounter(t.acct.Request().Context(), m, limit, n)
+}
+
+// RaiseOnCommit raises the counter of the mark m, whose highest number is
+// limit, to n at the commit of t, when the counter gave no number as high as
+// n: SET AUTO_INCREMENT. n is from 1 up to limit. The counter of the leader
+// stays as it is until the commit, so a transaction that does not commit
+// raises nothing. The numbers that t takes from the counter after it are
+// above n. The commit of t writes the counter with m, as for TakeNumber.
+func (t *Tx) RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error {
+	if n == 0 || n > limit {
+		return fmt.Errorf("raise a counter to %d, outside 1 to its highest number %d", n, limit)
+	}
+	u, err := t.counter(m)
+	if err != nil {
+		return err
+	}
+	u.floor, u.limit = max(u.floor, n), limit
+	return nil
+}
+
+// dropFloors takes away the floor of each counter whose key is in the
+// ranges of the deletes deletes: the entry deletes the counter, so the
+// commit does not raise it. A delete of PURGE TENANT deletes the counters of
+// its tenant, and a TRUNCATE TABLE deletes no counter.
+func (t *Tx) dropFloors(deletes []logentry.TableDeleteRange) {
+	for _, u := range t.counterOrder {
+		if u.floor == 0 {
+			continue
+		}
+		for _, d := range deletes {
+			if bytes.Compare(d.Lower, u.mark.Key) <= 0 && (d.Upper == nil || bytes.Compare(u.mark.Key, d.Upper) < 0) {
+				u.floor = 0
+				break
+			}
+		}
+	}
+}
+
+// counterRaises returns the raise of each counter that t raises at its
+// commit, in the order of the first uses of the counters.
+func (t *Tx) counterRaises() []commitrequest.CounterRaise {
+	var raises []commitrequest.CounterRaise
+	for _, u := range t.counterOrder {
+		if u.floor > 0 {
+			raises = append(raises, commitrequest.CounterRaise{Key: u.mark.Key, Limit: u.limit, Floor: u.floor})
+		}
+	}
+	return raises
 }
 
 var rowIDCounterPrefix = func() []byte {
@@ -124,7 +188,7 @@ func (t *Tx) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) (uint64, e
 		return 0, err
 	}
 	u.internal = true
-	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, t.snapshot.LSN())
+	n, err := t.lead.TakeNumber(t.acct.Request().Context(), m, math.MaxUint64, 0, t.snapshot.LSN())
 	if _, deleted := errors.AsType[commitrequest.CounterDeleted](err); deleted {
 		return 0, errors.Join(dberr.New(reasons.TxConflict, "the transaction committed nothing, because an entry after its snapshot deleted the row ID counter of the table; run the transaction again from its begin"), err)
 	}
@@ -188,11 +252,14 @@ func (t *Tx) Unsaved() []commitrequest.Save {
 }
 
 // counterMarks returns the mark of each counter that t used, in the order of
-// their first uses.
+// their first uses, without the counters for which the commit writes
+// nothing.
 func (t *Tx) counterMarks() []commitrequest.Mark {
-	marks := make([]commitrequest.Mark, len(t.counterOrder))
-	for i, u := range t.counterOrder {
-		marks[i] = u.mark
+	marks := make([]commitrequest.Mark, 0, len(t.counterOrder))
+	for _, u := range t.counterOrder {
+		if !u.idle() {
+			marks = append(marks, u.mark)
+		}
 	}
 	return marks
 }

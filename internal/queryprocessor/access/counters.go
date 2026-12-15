@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // The functions of this file build the counters of the AUTO_INCREMENT
@@ -37,6 +38,24 @@ func Counter(t Table, col catalog.Column, row []types.Value) (commitrequest.Mark
 	if err != nil {
 		return commitrequest.Mark{}, err
 	}
+	return counterOf(t, col, id)
+}
+
+// TenantCounter returns the mark of the counter of the AUTO_INCREMENT column
+// col of t that a statement of the tenant of t raises: the counter of the
+// tenant of t in a table with a tenant column, and the counter of the table
+// otherwise.
+func TenantCounter(t Table, col catalog.Column) (commitrequest.Mark, error) {
+	id := t.Tenant
+	if !t.Def.HasTenant() {
+		id = tenant.Key{}
+	}
+	return counterOf(t, col, id)
+}
+
+// counterOf returns the mark of the counter of the AUTO_INCREMENT column col
+// of t for the tenant ID id.
+func counterOf(t Table, col catalog.Column, id tenant.Key) (commitrequest.Mark, error) {
 	kt, err := keyTenant(t.Def, id)
 	if err != nil {
 		return commitrequest.Mark{}, err
@@ -88,6 +107,27 @@ func Raises(col catalog.Column, v types.Value) (uint64, bool) {
 	}
 	n := v.AsUint64()
 	return n, n > 0
+}
+
+// Floor returns the number to which SET AUTO_INCREMENT on the
+// AUTO_INCREMENT column col of the table t raises its counter for the value
+// v of its expression, which has the type of col. It fails with
+// INVALID_VALUE when v is NULL, and with VALUE_OUT_OF_RANGE when v is
+// negative.
+func Floor(t Table, col catalog.Column, v types.Value) (uint64, error) {
+	switch {
+	case v.IsNull():
+		//msgcheck:allow the message holds the names of a column and a table, which the rule allows
+		return 0, dberr.New(reasons.InvalidValue, fmt.Sprintf("SET AUTO_INCREMENT on the column %s of the table %s has the value NULL; write the number to which the counter goes", col.Name, t.Name))
+	case col.Type.ValueType().Kind() == types.Int64:
+		n := v.AsInt64()
+		if n < 0 {
+			//msgcheck:allow the message holds the names of a column and a table, which the rule allows
+			return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("SET AUTO_INCREMENT on the column %s of the table %s has a negative value; the counter takes a number from 0", col.Name, t.Name))
+		}
+		return uint64(n), nil
+	}
+	return v.AsUint64(), nil
 }
 
 // CounterFull returns the VALUE_OUT_OF_RANGE error of an INSERT into the

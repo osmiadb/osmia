@@ -5,7 +5,10 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // An AUTO_INCREMENT column has the type INT64 or UINT64, does not allow
@@ -80,5 +83,86 @@ func TestLastInsertValueNamesAColumnOfATable(t *testing.T) {
 		if got := s.(*Select).Items[0].typ; !got.Equal(wantType) {
 			t.Errorf("%s: the call has the type %s, want %s", sql, got, wantType)
 		}
+	}
+}
+
+// counted returns the table t of the tests of SET AUTO_INCREMENT: n, u, and
+// q are AUTO_INCREMENT columns of the types INT64, UINT64, and the nominal
+// type seq_no over UINT64, and name is not one.
+func counted(t *testing.T) *catalog.Table {
+	t.Helper()
+	seq := types.NominalOf(types.NominalTarget{ID: 104, Schema: "public", Name: "seq_no"}, types.Of(types.Uint64))
+	tbl := catalog.NewTable(7)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "n", Type: types.Of(types.Int64), AutoIncrement: true},
+		{Name: "u", Type: types.Of(types.Uint64), AutoIncrement: true},
+		{Name: "q", Type: seq, AutoIncrement: true},
+		{Name: "name", Type: types.Of(types.String)},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+		tbl.Columns[len(tbl.Columns)-1].AutoIncrement = c.AutoIncrement
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	return tbl
+}
+
+// SET AUTO_INCREMENT names an AUTO_INCREMENT column of a table. Its
+// expression has the type of the column: a literal, NULL, and a bare
+// parameter take the type, also a nominal type, and an expression of
+// another type fails with TYPE_MISMATCH, also the base type of a nominal
+// type. A column without AUTO_INCREMENT, a view of the namespace system,
+// and a request with a tenant on a table without a tenant column fail with
+// INVALID_REQUEST, and a table or a column that does not exist with
+// OBJECT_NOT_FOUND.
+func TestSetAutoIncrementTakesAValueOfTheTypeOfTheColumn(t *testing.T) {
+	var n int
+	cat := oneTable{t: counted(t), reads: &n}
+	for _, c := range []struct {
+		sql   string
+		want  reasons.Error
+		param string
+	}{
+		{"SET AUTO_INCREMENT ON t (n) = 5", reasons.Error{}, ""},
+		{"SET AUTO_INCREMENT ON public.t (n) = NULL", reasons.Error{}, ""},
+		{"SET AUTO_INCREMENT ON t (n) = $p", reasons.Error{}, "INT64"},
+		{"SET AUTO_INCREMENT ON t (u) = $p", reasons.Error{}, "UINT64"},
+		{"SET AUTO_INCREMENT ON t (q) = 5", reasons.Error{}, ""},
+		{"SET AUTO_INCREMENT ON t (q) = $p", reasons.Error{}, "public.seq_no"},
+		{"SET AUTO_INCREMENT ON t (q) = CAST(5 AS UINT64)", reasons.TypeMismatch, ""},
+		{"SET AUTO_INCREMENT ON t (n) = CAST(5 AS UINT64)", reasons.TypeMismatch, ""},
+		{"SET AUTO_INCREMENT ON t (u) = CAST(5 AS INT64)", reasons.TypeMismatch, ""},
+		{"SET AUTO_INCREMENT ON t (n) = 'x'", reasons.TypeMismatch, ""},
+		{"SET AUTO_INCREMENT ON t (name) = 5", reasons.InvalidRequest, ""},
+		{"SET AUTO_INCREMENT ON t (nope) = 5", reasons.ObjectNotFound, ""},
+		{"SET AUTO_INCREMENT ON nope (n) = 5", reasons.ObjectNotFound, ""},
+		{"SET AUTO_INCREMENT ON system.tables (n) = 5", reasons.InvalidRequest, ""},
+	} {
+		b, err := bindInBound(t, c.sql, cat, cat)
+		if got := reasonOf(err); got != c.want {
+			t.Errorf("%s: %v, want %q", c.sql, err, c.want.Reason())
+			continue
+		}
+		if err != nil || c.param == "" {
+			continue
+		}
+		if len(b.Params) != 1 || b.Params[0].Type.NonNull().String() != c.param {
+			t.Errorf("%s: the parameters are %+v, want one of the type %s", c.sql, b.Params, c.param)
+		}
+	}
+	tn, err := tenant.Of(900, types.StringValue("a"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, perr := syntax.Parse("SET AUTO_INCREMENT ON t (n) = 5")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	if _, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: tn}); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("SET AUTO_INCREMENT with a tenant on a table without a tenant column: %v, want INVALID_REQUEST", err)
 	}
 }

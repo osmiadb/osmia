@@ -145,15 +145,16 @@ func (c *counter) NewObjectID() (uint64, error) {
 	return c.highest, nil
 }
 
-func (c *counter) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+func (c *counter) TakeNumber(_ context.Context, m commitrequest.Mark, limit, floor uint64, _ logentry.LSN) (uint64, error) {
 	if c.numbers == nil {
 		c.numbers = map[string]uint64{}
 	}
-	if c.numbers[string(m.Key)] == limit {
+	n := max(c.numbers[string(m.Key)], floor)
+	if n >= limit {
 		return 0, nil
 	}
-	c.numbers[string(m.Key)]++
-	return c.numbers[string(m.Key)], nil
+	c.numbers[string(m.Key)] = n + 1
+	return n + 1, nil
 }
 
 func (c *counter) RaiseCounter(_ context.Context, m commitrequest.Mark, _, n uint64) error {

@@ -53,10 +53,10 @@ type SystemViewSpec struct {
 	// reads the view. In another mode, the statement fails with
 	// INVALID_REQUEST.
 	AllowMode1, AllowMode2, AllowMode3 bool
-	// AllowReadOnlyTx tells whether a statement of a transaction reads the
-	// view, besides Query. The binder does not tell a read-only transaction
-	// from another one, so a view with AllowReadOnlyTx would be read in
-	// each transaction. No view has it.
+	// AllowReadOnlyTx tells whether a statement of a read-only transaction
+	// reads the view, besides Query, in the modes of a Query that the view
+	// allows without CROSS TENANT. The view then reads the snapshot of the
+	// one shard of the transaction alone.
 	AllowReadOnlyTx bool
 }
 
@@ -111,7 +111,11 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 		return totals
 	case systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants:
 		return tenantRows
-	case systemviews.Jobs, systemviews.AutoIncrements:
+	case systemviews.AutoIncrements:
+		s := dualPartitions
+		s.AllowReadOnlyTx = true
+		return s
+	case systemviews.Jobs:
 		return notBuilt(dualPartitions)
 	case systemviews.TenantFences:
 		return crossTenantOnly

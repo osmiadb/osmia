@@ -581,7 +581,7 @@ func (l *directLeader) NewObjectID() (uint64, error) {
 	l.nextRowID++
 	return l.nextRowID, nil
 }
-func (l *directLeader) TakeNumber(_ context.Context, _ commitrequest.Mark, _ uint64, _ logentry.LSN) (uint64, error) {
+func (l *directLeader) TakeNumber(_ context.Context, _ commitrequest.Mark, _, _ uint64, _ logentry.LSN) (uint64, error) {
 	l.nextRowID++
 	return l.nextRowID, nil
 }

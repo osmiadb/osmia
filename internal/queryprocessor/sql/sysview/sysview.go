@@ -40,12 +40,20 @@
 // The view of the fences (system.tenant_fences) reads the fence of every
 // fenced tenant, in the mode 3 alone.
 //
+// The view of the counters of the AUTO_INCREMENT columns
+// (system.auto_increments) reads the counters of the tenant of the Query in
+// the mode 1, the counters without a tenant in the mode 2, and both, with
+// every tenant, in the mode 3. It is the one view that a read-only
+// transaction reads too, in the modes 1 and 2: the counters are keys of the
+// one shard of the transaction, so the view reads them at its snapshot.
+//
 // The readers are in files by area: server.go reads system.server,
 // definitions.go the views of the namespaces, the types, the tables, and
 // the columns, indexes, links, and constraints of the tables, the Streams,
 // and the Queues, streams.go the views of the Streams, queues.go the views
 // of the Queues, consumers.go the views of the Consumers, schedules.go the
-// views of the Schedules, and tenant_fences.go the view of the fences.
+// views of the Schedules, tenant_fences.go the view of the fences, and
+// auto_increments.go the view of the counters.
 package sysview
 
 import (
@@ -256,7 +264,7 @@ func (handlers) Columns(systemviews.View) systemviews.Reader[*Context, systemvie
 }
 
 func (handlers) AutoIncrements(systemviews.View) systemviews.Reader[*Context, systemviews.AutoIncrementsRow[types.Value]] {
-	return nil
+	return readAutoIncrements
 }
 
 func (handlers) Indexes(systemviews.View) systemviews.Reader[*Context, systemviews.IndexesRow[types.Value]] {

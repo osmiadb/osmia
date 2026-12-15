@@ -1617,7 +1617,7 @@ func (c accessTestCursor) Close() error { return nil }
 type accessTestLeader struct{ counters map[string]uint64 }
 
 func (l *accessTestLeader) NewObjectID() (uint64, error) { return 1, nil }
-func (l *accessTestLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+func (l *accessTestLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, _ uint64, _ logentry.LSN) (uint64, error) {
 	cur := l.counters[string(m.Key)]
 	if cur >= limit {
 		return 0, nil

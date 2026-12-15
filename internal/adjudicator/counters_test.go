@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -49,7 +50,7 @@ func counterMark(key string) Mark {
 // limit, and fails the test on an error.
 func take(t *testing.T, a *Adjudicator, s *state, key string, limit uint64) uint64 {
 	t.Helper()
-	n, err := a.TakeNumber(t.Context(), counterMark(key), limit, fresh, s.read(key))
+	n, err := a.TakeNumber(t.Context(), counterMark(key), limit, 0, fresh, s.read(key))
 	if err != nil {
 		t.Fatalf("TakeNumber of %s: %v", key, err)
 	}
@@ -109,7 +110,7 @@ func TestACounterGivesEachNumberOnceInIncreasingOrder(t *testing.T) {
 		t.Fatalf("TakeNumber after the highest number gave %d, want 0", n)
 	}
 	s.err = errors.New("the state stopped")
-	if _, err := a.TakeNumber(t.Context(), counterMark("d"), 100, fresh, s.read("d")); !errors.Is(err, s.err) {
+	if _, err := a.TakeNumber(t.Context(), counterMark("d"), 100, 0, fresh, s.read("d")); !errors.Is(err, s.err) {
 		t.Fatalf("TakeNumber of a counter whose read fails = %v, want the error of the read", err)
 	}
 }
@@ -174,7 +175,7 @@ func TestAnEntryThatDeletesACounterMakesTheAdjudicatorReadItAgain(t *testing.T) 
 		}
 		return 0, alone.LSN, nil
 	}
-	if n, err := a.TakeNumber(t.Context(), counterMark("d"), 100, fresh, read); err != nil || n != 1 {
+	if n, err := a.TakeNumber(t.Context(), counterMark("d"), 100, 0, fresh, read); err != nil || n != 1 {
 		t.Fatalf("TakeNumber after the delete of the key alone = %d, %v, want 1", n, err)
 	}
 	if got := s.from[reads:]; !slices.Equal(got, []logentry.LSN{alone.LSN, alone.LSN}) {
@@ -250,7 +251,7 @@ func TestTheAdjudicatorHoldsNoMoreCountersThanItsLimit(t *testing.T) {
 	last := map[string]uint64{}
 	for round := 0; round < 4; round++ {
 		for _, key := range []string{"a", "b", "c", "d", "e"} {
-			n, err := a.TakeNumber(t.Context(), counterMark(key), 100, fresh, s.read(key))
+			n, err := a.TakeNumber(t.Context(), counterMark(key), 100, 0, fresh, s.read(key))
 			if err != nil {
 				t.Fatalf("TakeNumber of %s: %v", key, err)
 			}
@@ -279,7 +280,7 @@ func TestARunAloneMakesRoomForItsCounters(t *testing.T) {
 		a := Start(Config{Journal: j, Clock: fixedClock{}, Closed: errClosed})
 		a.counters.max = 1
 		s := logState{j: j, t: t}
-		if _, err := a.TakeNumber(t.Context(), counterMark("a"), 100, fresh, s.read("a")); err != nil {
+		if _, err := a.TakeNumber(t.Context(), counterMark("a"), 100, 0, fresh, s.read("a")); err != nil {
 			t.Fatal(err)
 		}
 		alone, err := a.Alone(t.Context())
@@ -288,10 +289,10 @@ func TestARunAloneMakesRoomForItsCounters(t *testing.T) {
 		}
 		ended, cancel := context.WithCancel(t.Context())
 		cancel()
-		if _, err := a.TakeNumber(ended, counterMark("b"), 100, fresh, s.read("b")); !errors.Is(err, context.Canceled) {
+		if _, err := a.TakeNumber(ended, counterMark("b"), 100, 0, fresh, s.read("b")); !errors.Is(err, context.Canceled) {
 			t.Fatalf("a take outside the run alone that must make room = %v, want the end of its context", err)
 		}
-		if n, err := alone.TakeNumber(t.Context(), counterMark("b"), 100, fresh, s.read("b")); err != nil || n != 1 {
+		if n, err := alone.TakeNumber(t.Context(), counterMark("b"), 100, 0, fresh, s.read("b")); err != nil || n != 1 {
 			t.Fatalf("the take of the run alone = %d, %v, want 1", n, err)
 		}
 		if j.count() != 1 || len(a.counters.held) != 1 {
@@ -306,14 +307,14 @@ func TestARunAloneMakesRoomForItsCounters(t *testing.T) {
 		}
 		a.Release(ans.Ticket)
 
-		if _, err := a.TakeNumber(t.Context(), counterMark("c"), 100, fresh, s.read("c")); err != nil {
+		if _, err := a.TakeNumber(t.Context(), counterMark("c"), 100, 0, fresh, s.read("c")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := alone.TakeNumber(t.Context(), counterMark("d"), 100, fresh, s.read("d")); err == nil {
+		if _, err := alone.TakeNumber(t.Context(), counterMark("d"), 100, 0, fresh, s.read("d")); err == nil {
 			t.Fatal("a take of the run alone after its end made room")
 		}
 		j.appendErr = errClosed
-		_, err = a.TakeNumber(t.Context(), counterMark("d"), 100, fresh, s.read("d"))
+		_, err = a.TakeNumber(t.Context(), counterMark("d"), 100, 0, fresh, s.read("d"))
 		wantReason(t, "a take whose entry the journal does not take", err, reasons.LeaderUnavailable)
 		if len(a.counters.held) > a.counters.max {
 			t.Fatalf("the Adjudicator holds %d counters, over its limit of %d", len(a.counters.held), a.counters.max)
@@ -391,7 +392,7 @@ func TestSaveNumbersOfACounterBeforeTheTermWaitsForNoEntry(t *testing.T) {
 // snapshot is at the LSN snapshot.
 func takeAt(t *testing.T, a *Adjudicator, s *state, key string, snapshot logentry.LSN) (uint64, error) {
 	t.Helper()
-	return a.TakeNumber(t.Context(), counterMark(key), 100, snapshot, s.read(key))
+	return a.TakeNumber(t.Context(), counterMark(key), 100, 0, snapshot, s.read(key))
 }
 
 // An entry that deletes a counter, by a range or alone, makes a take of a
@@ -532,15 +533,15 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 	a.counters.flush = 1
 
 	// Allocate 1, 2 from counter "c".
-	if n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, fresh, readCounter("c")); err != nil || n != 1 {
+	if n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, 0, fresh, readCounter("c")); err != nil || n != 1 {
 		t.Fatalf("first TakeNumber(c) = %d, %v, want 1", n, err)
 	}
-	if n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, fresh, readCounter("c")); err != nil || n != 2 {
+	if n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, 0, fresh, readCounter("c")); err != nil || n != 2 {
 		t.Fatalf("second TakeNumber(c) = %d, %v, want 2", n, err)
 	}
 	// Trigger flush + eviction of "c" by taking from other counters.
 	for _, k := range []string{"d", "e", "f"} {
-		if _, err := a.TakeNumber(t.Context(), counterMark(k), 100, fresh, readCounter(k)); err != nil {
+		if _, err := a.TakeNumber(t.Context(), counterMark(k), 100, 0, fresh, readCounter(k)); err != nil {
 			t.Fatalf("TakeNumber(%s): %v", k, err)
 		}
 	}
@@ -575,7 +576,7 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 	}
 	applyAll()
 	// A subsequent TakeNumber must resume at 3, never resetting to 1.
-	if next, err := a.TakeNumber(t.Context(), counterMark("c"), 100, ans.LSN, readCounter("c")); err != nil || next != 3 {
+	if next, err := a.TakeNumber(t.Context(), counterMark("c"), 100, 0, ans.LSN, readCounter("c")); err != nil || next != 3 {
 		t.Fatalf("TakeNumber(c) after purge+insert commit = %d, %v, want 3", next, err)
 	}
 }
@@ -638,11 +639,11 @@ func TestUnwrittenSortsDirtyCountersDeterministically(t *testing.T) {
 		}
 	}
 	for _, k := range []string{"d", "c", "b", "a"} {
-		if _, err := a.TakeNumber(t.Context(), counterMark(k), 100, fresh, readAt(k)); err != nil {
+		if _, err := a.TakeNumber(t.Context(), counterMark(k), 100, 0, fresh, readAt(k)); err != nil {
 			t.Fatalf("TakeNumber(%s): %v", k, err)
 		}
 	}
-	if _, err := a.TakeNumber(t.Context(), counterMark("e"), 100, fresh, readAt("e")); err != nil {
+	if _, err := a.TakeNumber(t.Context(), counterMark("e"), 100, 0, fresh, readAt("e")); err != nil {
 		t.Fatalf("TakeNumber(e): %v", err)
 	}
 	var flushedKeys []string
@@ -653,5 +654,160 @@ func TestUnwrittenSortsDirtyCountersDeterministically(t *testing.T) {
 	}
 	if !slices.Equal(flushedKeys, []string{"b", "c"}) {
 		t.Fatalf("flush entry wrote keys %v, want [b c]", flushedKeys)
+	}
+}
+
+// A floor of TakeNumber raises the number that the counter gives. A floor
+// at the highest number of the counter gives 0, and leaves the counter as it
+// was: a later TakeNumber without the floor gives the next number.
+func TestTakeNumberGivesANumberAboveTheFloorWithinTheLimit(t *testing.T) {
+	a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+	s := &state{values: map[string]uint64{"c": 5}}
+	for _, tc := range []struct{ floor, want uint64 }{{100, 0}, {0, 6}, {50, 51}, {10, 52}} {
+		n, err := a.TakeNumber(t.Context(), counterMark("c"), 100, tc.floor, fresh, s.read("c"))
+		if err != nil || n != tc.want {
+			t.Fatalf("TakeNumber with the floor %d = %d, %v, want %d", tc.floor, n, err, tc.want)
+		}
+	}
+}
+
+// appliedState is the state of the entries of a journal, which reads apply
+// in the order of their LSNs.
+type appliedState struct {
+	j       *journal
+	kv      map[string][]byte
+	applied logentry.LSN
+}
+
+// apply applies each entry of the journal after the last one that s applied.
+func (s *appliedState) apply(t *testing.T) {
+	for next := s.applied + 1; ; next++ {
+		raw, ok := s.j.entries[next]
+		if !ok {
+			return
+		}
+		e, err := logentry.DecodeEntry(next, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range e.Mutations {
+			switch m := m.(type) {
+			case logentry.TablePut:
+				s.kv[string(m.Key)] = slices.Clone(m.Value)
+			case logentry.TableDelete:
+				delete(s.kv, string(m.Key))
+			}
+		}
+		s.applied = next
+	}
+}
+
+// readChunk reads key in s after it applied the journal.
+func (s *appliedState) readChunk(t *testing.T) commitrequest.ReadChunk {
+	return func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+		s.apply(t)
+		return slices.Clone(s.kv[string(key)]), max(s.applied, from), nil
+	}
+}
+
+// readCounter reads the counter at key in s after it applied the journal.
+func (s *appliedState) readCounter(t *testing.T, key []byte) commitrequest.ReadCounter {
+	return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+		s.apply(t)
+		raw := s.kv[string(key)]
+		if len(raw) == 0 {
+			return 0, max(s.applied, from), nil
+		}
+		v, _ := binary.Uvarint(raw[1:])
+		return v, max(s.applied, from), nil
+	}
+}
+
+// autoIncrementKey returns the key of the counter of the column column of
+// the table 7, which has no tenant column.
+func autoIncrementKey(t *testing.T, column uint64) []byte {
+	t.Helper()
+	key, err := keyspace.AutoIncrementKey(7, column, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+// The commit of a request raises the counters of its CounterRaises, also a
+// counter that the Adjudicator does not hold, which it reads from the
+// state: the mark of the counter writes the floor, and the counter gives the
+// numbers after it. A raise below the counter leaves it. A request that
+// aborts raises nothing.
+func TestACommitRaisesItsCounters(t *testing.T) {
+	j := newJournal(0)
+	s := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t)})
+	key := autoIncrementKey(t, 1)
+	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+	first := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}}})
+	if n, ok := written(t, j, first.LSN, string(key)); !ok || n != 40 {
+		t.Fatalf("the entry of the raise to 40 wrote %d (%v), want 40", n, ok)
+	}
+	second := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 10}}})
+	if n, ok := written(t, j, second.LSN, string(key)); !ok || n != 40 {
+		t.Fatalf("the entry of the raise to 10 wrote %d (%v), want 40", n, ok)
+	}
+	write := commit(t, a, Request{Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte("row"), Value: []byte("v")}}, Writes: points("row")})
+	aborted := commit(t, a, Request{
+		Snapshot:      write.LSN - 1,
+		Reads:         points("row"),
+		Marks:         []Mark{mark},
+		CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 90}},
+	})
+	if aborted.Kind != Aborted {
+		t.Fatalf("the raise that read a row that a later entry wrote = %v, want aborted", aborted)
+	}
+	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key)); err != nil || n != 41 {
+		t.Fatalf("TakeNumber after the raises = %d, %v, want 41", n, err)
+	}
+	for _, tc := range []struct {
+		what  string
+		raise commitrequest.CounterRaise
+		marks []Mark
+	}{
+		{"a raise to 0", commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 0}, []Mark{mark}},
+		{"a raise above its limit", commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 101}, []Mark{mark}},
+		{"a raise without the mark of its counter", commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 5}, nil},
+		{"a raise of a key of another kind", commitrequest.CounterRaise{Key: []byte("c"), Limit: 100, Floor: 5}, []Mark{counterMark("c")}},
+	} {
+		if _, err := a.Commit(t.Context(), Request{Marks: tc.marks, CounterRaises: []commitrequest.CounterRaise{tc.raise}}); err == nil {
+			t.Errorf("Commit of %s succeeded, want an error", tc.what)
+		}
+	}
+}
+
+// When the Adjudicator lets go of a counter that a request raises after the
+// preload of the request, the request holds the counter again, and its
+// commit still raises it.
+func TestARaiseOfACounterThatTheAdjudicatorLetGoDecidesAgain(t *testing.T) {
+	j := newJournal(0)
+	s := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1})
+	key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
+	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
+	otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
+	retries := 0
+	a.afterPreload = func(ctx context.Context) {
+		a.afterPreload = nil
+		if _, err := a.TakeNumber(ctx, otherMark, 100, 0, fresh, s.readCounter(t, other)); err != nil {
+			t.Error(err)
+		}
+	}
+	a.afterRetry = func(context.Context) { retries++ }
+	ans := commit(t, a, Request{Marks: []Mark{mark}, CounterRaises: []commitrequest.CounterRaise{{Key: key, Limit: 100, Floor: 40}}})
+	if n, ok := written(t, j, ans.LSN, string(key)); !ok || n != 40 {
+		t.Fatalf("the entry of the raise wrote %d (%v), want 40", n, ok)
+	}
+	if retries != 1 {
+		t.Errorf("the commit decided again %d times, want once", retries)
+	}
+	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key)); err != nil || n != 41 {
+		t.Fatalf("TakeNumber after the raise = %d, %v, want 41", n, err)
 	}
 }

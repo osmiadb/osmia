@@ -37,7 +37,8 @@ func pointReads() []*osmiav1.SqlStep {
 // it. It returns the catalog version of its snapshot in its header. Any
 // other statement fails with INVALID_REQUEST at its step, and read_only
 // with dry_run or with an idempotency key or TTL fails with
-// INVALID_REQUEST.
+// INVALID_REQUEST. A read-only batch reads system.auto_increments, with a
+// tenant and without one, and EXPLAIN of such a SELECT shows no read.
 func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -92,6 +93,25 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 			}
 			wantIDs(t, "after the read-only batches", cl, 1, 2, 3)
 
+			cl.execDDL(t, sqlStep(createNumberedOrders), sqlStep(createTKString), sqlStep(createNumberedNotes))
+			cl.batch(t, sqlStep("SET AUTO_INCREMENT ON orders (id) = 5"))
+			cl.batchIn(t, "a", sqlStep("SET AUTO_INCREMENT ON notes (id) = 3"))
+			const view = "SELECT table_name, tenant, last_value FROM system.auto_increments"
+			for _, tc := range []struct {
+				tenant string
+				want   *osmiav1.Row
+			}{{"", autoIncrementRow("orders", "", 5)}, {"a", autoIncrementRow("notes", "a", 3)}} {
+				req := &osmiav1.ExecuteTxRequest{Tenant: tenantKey(tc.tenant), ReadOnly: true, Steps: sqlSteps(view, "EXPLAIN "+view)}
+				got, res := cl.executeTxResponse(t, req)
+				if got.code != 0 || len(res.GetResults()) != 2 {
+					t.Fatalf("the read-only batch of the tenant %q that reads system.auto_increments = %v, want 2 results", tc.tenant, got)
+				}
+				checkResult(t, "system.auto_increments in the read-only batch of the tenant "+tc.tenant, res.GetResults()[0], counterColumns, []*osmiav1.Row{tc.want}, false)
+				if rows := res.GetResults()[1].GetRows().GetRows(); len(rows) != 0 {
+					t.Errorf("EXPLAIN of system.auto_increments in the read-only batch of the tenant %q has the reads %v, want none", tc.tenant, rows)
+				}
+			}
+
 			for _, tc := range []struct {
 				what string
 				req  *osmiav1.ExecuteTxRequest
@@ -113,14 +133,38 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 // has the catalog version of its snapshot in its header. A statement other
 // than SELECT and EXPLAIN of a SELECT, and a step in CommitTx, fail with
 // INVALID_REQUEST and abort it. BeginTx with read_only and an idempotency
-// key, TTL, or fingerprint fails with INVALID_REQUEST.
+// key, TTL, or fingerprint fails with INVALID_REQUEST. system.auto_increments
+// in a read-only transaction shows the counters of its snapshot, with a
+// tenant and without one.
 func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"))
-		cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"),
+			sqlStep(createNumberedOrders), sqlStep(createTKString), sqlStep(createNumberedNotes))
+		cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1)"), sqlStep("SET AUTO_INCREMENT ON orders (id) = 5"))
+		cl.batchIn(t, "a", sqlStep("SET AUTO_INCREMENT ON notes (id) = 3"))
+
+		const view = "SELECT table_name, tenant, last_value FROM system.auto_increments"
+		for _, tc := range []struct {
+			tenant      string
+			raise       string
+			before, now *osmiav1.Row
+		}{
+			{"", "SET AUTO_INCREMENT ON orders (id) = 9", autoIncrementRow("orders", "", 5), autoIncrementRow("orders", "", 9)},
+			{"a", "SET AUTO_INCREMENT ON notes (id) = 4", autoIncrementRow("notes", "a", 3), autoIncrementRow("notes", "a", 4)},
+		} {
+			tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tc.tenant), ReadOnly: true})
+			checkResult(t, "system.auto_increments at the begin of the tenant "+tc.tenant, tx.run(t, sqlStep(view)), counterColumns, []*osmiav1.Row{tc.before}, false)
+			cl.batchIn(t, tc.tenant, sqlStep(tc.raise))
+			checkResult(t, "system.auto_increments after the raise of another client of the tenant "+tc.tenant, tx.run(t, sqlStep(view)), counterColumns, []*osmiav1.Row{tc.before}, false)
+			tx.run(t, sqlStep("EXPLAIN "+view))
+			if got := tx.commit(t); got.code != 0 {
+				t.Fatalf("the commit of the read-only transaction of the tenant %q = %v, want committed", tc.tenant, got)
+			}
+			cl.checkQueryIn(t, tc.tenant, view, counterColumns, []*osmiav1.Row{tc.now}, false)
+		}
 
 		ctx, info := connect.NewClientContext(t.Context())
 		stream, err := cl.db.Transaction(ctx)
@@ -176,11 +220,14 @@ func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
 	}))
 }
 
-// A view of the namespace system is for Query alone. A statement that reads
-// one in a transaction fails with INVALID_REQUEST: in a batch that writes,
-// in a dry run, and in a read-only batch, in the FROM of the statement, of
-// a subquery, of a WITH, of INSERT ... SELECT, or of EMIT ... FROM, and in
-// EXPLAIN of such a SELECT, whatever the view reads. Query reads the view.
+// A view of the namespace system is for Query alone, but
+// system.auto_increments, which a read-only transaction reads too. A
+// statement that reads one in a transaction fails with INVALID_REQUEST: in
+// a batch that writes, in a dry run, and in a read-only batch, in the FROM
+// of the statement, of a subquery, of a WITH, of INSERT ... SELECT, or of
+// EMIT ... FROM, and in EXPLAIN of such a SELECT, whatever the view reads.
+// system.auto_increments fails in the same places of a batch that writes
+// and of a dry run. Query reads the view.
 func TestATransactionCannotReadASystemView(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -215,13 +262,30 @@ func TestATransactionCannotReadASystemView(t *testing.T) {
 					checkFailure(t, tc.what+" with "+sql, cl.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
 				}
 			}
+			for _, sql := range []string{
+				"SELECT count(*) FROM system.auto_increments",
+				"SELECT id FROM t WHERE id IN (SELECT 1 FROM system.auto_increments)",
+				"EXPLAIN SELECT count(*) FROM system.auto_increments",
+				"INSERT INTO t (id) SELECT count(*) FROM system.auto_increments",
+			} {
+				for _, tc := range []struct {
+					what string
+					req  *osmiav1.ExecuteTxRequest
+				}{
+					{"a batch", sqlBatch("SELECT id FROM t", sql)},
+					{"a dry run", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t", sql), DryRun: true}},
+				} {
+					checkFailure(t, tc.what+" with "+sql, cl.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
+				}
+			}
 		},
 	})
 }
 
 // A statement of an interactive transaction that reads a view of the
 // namespace system fails with INVALID_REQUEST, in a transaction that may
-// write and in a read-only one.
+// write and in a read-only one. A statement that reads
+// system.auto_increments fails in a transaction that may write.
 func TestAnInteractiveTransactionCannotReadASystemView(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -231,6 +295,11 @@ func TestAnInteractiveTransactionCannotReadASystemView(t *testing.T) {
 			tx := cl.begin(t, b)
 			got, _ := tx.execute(t, sqlStep("SELECT count(*) FROM system.tables"))
 			checkFailure(t, fmt.Sprintf("SELECT of system.tables in the transaction of %v", b), got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		}
+		for _, sql := range []string{"SELECT count(*) FROM system.auto_increments", "EXPLAIN SELECT count(*) FROM system.auto_increments"} {
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			got, _ := tx.execute(t, sqlStep(sql))
+			checkFailure(t, sql+" in a transaction that may write", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 		}
 	}))
 }

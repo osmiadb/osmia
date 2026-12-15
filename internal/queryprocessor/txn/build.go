@@ -708,3 +708,16 @@ func survivingMarks(c catalog.Reader, b Builder, marks []commitrequest.Mark) ([]
 	}
 	return out, nil
 }
+
+// survivingRaises returns the raises of raises whose counters marks still
+// writes, after survivingMarks dropped the marks of the counters that the
+// catalog does not keep.
+func survivingRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark) []commitrequest.CounterRaise {
+	out := raises[:0:0]
+	for _, r := range raises {
+		if slices.ContainsFunc(marks, func(m commitrequest.Mark) bool { return bytes.Equal(m.Key, r.Key) }) {
+			out = append(out, r)
+		}
+	}
+	return out
+}

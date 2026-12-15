@@ -157,7 +157,7 @@ func TestSmallThresholdsEvictAndReloadBitmapsAndCounters(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctrKeys[i] = k
-		n, err := a.TakeNumber(t.Context(), commitrequest.Mark{Key: k, Value: commitrequest.Counter}, 1000, applied, readCounter(k))
+		n, err := a.TakeNumber(t.Context(), commitrequest.Mark{Key: k, Value: commitrequest.Counter}, 1000, 0, applied, readCounter(k))
 		if err != nil || n != 1 {
 			t.Fatalf("TakeNumber(%d) = %d, %v, want 1", i, n, err)
 		}
@@ -168,7 +168,7 @@ func TestSmallThresholdsEvictAndReloadBitmapsAndCounters(t *testing.T) {
 	// Reload every counter to verify monotonicity across eviction and flush.
 	readsBeforeReload := counterReads
 	for i, k := range ctrKeys {
-		n, err := a.TakeNumber(t.Context(), commitrequest.Mark{Key: k, Value: commitrequest.Counter}, 1000, applied, readCounter(k))
+		n, err := a.TakeNumber(t.Context(), commitrequest.Mark{Key: k, Value: commitrequest.Counter}, 1000, 0, applied, readCounter(k))
 		if err != nil || n != 2 {
 			t.Fatalf("TakeNumber(%d) second = %d, %v, want 2", i, n, err)
 		}

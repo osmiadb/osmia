@@ -195,11 +195,13 @@ type Adjudicator interface {
 	// TakeNumber returns the next number of the counter of an
 	// AUTO_INCREMENT column that the mark m writes, a number that the
 	// counter never gave, or 0 when the counter gave limit, its highest
-	// number, to a transaction whose snapshot is at the LSN snapshot. It
-	// fails with commitrequest.CounterDeleted when an entry after snapshot
-	// deleted the counter. It reads a counter that it does not hold with
-	// read. A statement of a run alone takes its numbers through the run.
-	TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
+	// number, to a transaction whose snapshot is at the LSN snapshot. The
+	// number is above floor, the number to which the transaction raises the
+	// counter at its commit. It fails with commitrequest.CounterDeleted
+	// when an entry after snapshot deleted the counter. It reads a counter
+	// that it does not hold with read. A statement of a run alone takes its
+	// numbers through the run.
+	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
 	// RaiseCounter raises the counter of the mark m to n, when the counter
 	// gave no number as high as n. It reads the counter as TakeNumber does.
 	RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error
@@ -269,7 +271,7 @@ type Alone interface {
 	Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error)
 	// TakeNumber and RaiseCounter are those of the Adjudicator, for a
 	// statement of the run.
-	TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
+	TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error)
 	RaiseCounter(ctx context.Context, m commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error
 	// End ends the run. A call after the end does nothing.
 	End()

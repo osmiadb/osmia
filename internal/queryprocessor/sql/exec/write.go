@@ -652,6 +652,32 @@ func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
 	return Result{}, nil
 }
 
+// setAutoIncrement runs the plan p of a SET AUTO_INCREMENT. It raises the
+// counter of the column of the tenant of the transaction, or of the table
+// without a tenant column, to the value of the expression at the commit:
+// the counter of the leader stays as it is until then, so a transaction
+// that does not commit raises nothing. The value 0 raises no counter. It
+// reads no row and no counter, and uses the definition of the table, so it
+// conflicts with a change of the table. The statement has no count.
+func (r *run) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
+	t := r.table(p.Table.TableRef)
+	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
+	col := t.Def.Columns[p.Pos]
+	v, err := p.Value.Eval(nil, env)
+	if err != nil {
+		return Result{}, err
+	}
+	n, err := access.Floor(t, col, v)
+	if err != nil || n == 0 {
+		return Result{}, err
+	}
+	m, err := access.TenantCounter(t, col)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{}, r.tx.RaiseOnCommit(m, access.CounterLimit(col), n)
+}
+
 // purgeTenant runs a PURGE TENANT. It removes the rows of the tenant of the
 // transaction in each table of its tenant type with a tenant column that
 // exists at the commit, as ranges of keys, and the events of the tenant in

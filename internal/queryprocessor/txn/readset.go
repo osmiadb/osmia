@@ -58,6 +58,10 @@ type Read struct {
 
 // size returns the size of the read in the record of the reads, by the rule
 // of the account.
+// ReverseRows returns the row IDs of a reverse bitmap read, or nil for
+// another read.
+func (r Read) ReverseRows() *bitmap.RoaringBitmap { return r.rows }
+
 func (r Read) size() int64 {
 	if r.rows != nil {
 		return account.ReverseBitmapReadSize(r.prefix, r.rows.EncodedLen())

@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"maps"
 	"runtime"
@@ -82,11 +83,12 @@ func wantBitmapMemoryLimit(t *testing.T, label string, err error) {
 	}
 }
 
-// ScanBitmap with ORDER BY must not preallocate a slice of size Cardinality()
-// before checking statement_memory. A 512-chunk contiguous Roaring span holds
-// 2,097,152 row IDs in ~32 bytes of bitmap memory; without capping initial
-// capacity, make([]sortCandidate, 0, card) allocates 64 MiB before the first
-// Hold call fires.
+// CandidateTopK with no Want must not preallocate a slice of size
+// Cardinality() before checking statement_memory. A 512-chunk contiguous
+// Roaring span holds 2,097,152 row IDs in ~32 bytes of bitmap memory, and is
+// sparse among the row IDs that the tenant used; without capping initial
+// capacity, a heap of card entries allocates 64 MiB before the first Hold
+// call fires.
 func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing.T) {
 	tbl, idxA, idxB := bitmapMemoryTestTable(t)
 	tx := newBitmapMemTxn()
@@ -102,8 +104,13 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 		}
 		tx.keys[string(k)] = fullChunk
 	}
-	// Populate reverse 0x01 entries for the first 32 row IDs so the gather loop
-	// reaches sortScope.Hold cleanly before running out of reverse entries.
+	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.keys[string(counter)] = binary.AppendUvarint([]byte{0x08}, numChunks*bitmap.ChunkBits*SparseOrderDenom+1)
+	// Populate reverse 0x01 entries for the first 32 row IDs so the heap
+	// reaches its Hold cleanly before running out of reverse entries.
 	encVal, err := keyspace.EncodeBitmapValue(valOne)
 	if err != nil {
 		t.Fatal(err)
@@ -127,29 +134,30 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	err = ScanBitmap(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapScanOptions{
+	err = scanOrdered(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, orderedScan{
 		Where:   &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(1)},
 		OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
 	}, func(Row, int) (bool, error) { return true, nil })
 
 	runtime.ReadMemStats(&after)
-	wantBitmapMemoryLimit(t, "ScanBitmap ORDER BY over 2M-row span", err)
+	wantBitmapMemoryLimit(t, "CandidateTopK over 2M-row span", err)
 	if acct.Memory() != int64(pre) {
-		t.Fatalf("ScanBitmap ORDER BY leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory()-int64(pre))
+		t.Fatalf("CandidateTopK leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory()-int64(pre))
 	}
 
 	allocDelta := after.TotalAlloc - before.TotalAlloc
-	t.Logf("ScanBitmap ORDER BY 2M-row span abort: TotalAlloc delta = %d B", allocDelta)
-	// Uncapped make([]sortCandidate, 0, 2_097_152) allocates >= 64 MiB.
+	t.Logf("CandidateTopK 2M-row span abort: TotalAlloc delta = %d B", allocDelta)
+	// An uncapped heap of 2,097,152 entries allocates >= 64 MiB.
 	const maxAllowedAlloc = 16 << 20
 	if allocDelta > maxAllowedAlloc {
 		t.Fatalf("ScanBitmap ORDER BY allocated %d B before statement_memory abort (want <= %d B)", allocDelta, maxAllowedAlloc)
 	}
 }
 
-// ScanBitmapPage.processGroup must charge statement_memory incrementally while
-// decoding matching row IDs in a tie group rather than materializing the full
-// matchingIDs and ties slices upfront.
+// A tie group of 2,097,152 rows holds its 0x00 chunks and the bitmap of its
+// rows, and no entry for each row: the scan passes its first row within the
+// memory of its chunks and a little more, and allocates no slice of the rows
+// of the group.
 func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 	tbl, idxA, _ := bitmapMemoryTestTable(t)
 	tx := newBitmapMemTxn()
@@ -167,9 +175,9 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 	}
 
 	acct := newBitmapAcct(t)
-	// Leave enough headroom for the 512 tiny chunk payloads (~3.5 KiB) plus
-	// 128 bytes so processGroup fails early inside matchingIDs collection.
-	chunkBudget := numChunks*len(fullChunk) + 128
+	// Leave headroom for the 512 tiny chunk payloads (~3.5 KiB) and the
+	// bitmap of the group.
+	chunkBudget := numChunks*len(fullChunk) + 1024
 	pre := account.MemoryMax - chunkBudget
 	if err := acct.Hold(pre); err != nil {
 		t.Fatal(err)
@@ -183,17 +191,20 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 		OrderIndexID: uint32(idxA),
 		ScanLimit:    PageScanNoLimit,
 		Columns:      []int{1}, // covering (a only) -> byRowID=true
-	}, func(Row, int) (PageAction, error) { return PageContinue, nil })
+	}, func(Row, int) (PageAction, error) { return PageStop, nil })
 
 	runtime.ReadMemStats(&after)
-	wantBitmapMemoryLimit(t, "ScanBitmapPage 2M-row tie group", err)
+	if err != nil {
+		t.Fatalf("ScanBitmapPage 2M-row tie group: %v", err)
+	}
 	if acct.Memory() != int64(pre) {
-		t.Fatalf("ScanBitmapPage leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory()-int64(pre))
+		t.Fatalf("ScanBitmapPage leaked %d bytes", acct.Memory()-int64(pre))
 	}
 
 	allocDelta := after.TotalAlloc - before.TotalAlloc
-	t.Logf("ScanBitmapPage 2M-row tie group abort: TotalAlloc delta = %d B", allocDelta)
-	// Uncapped matchingIDs (16+ MiB) + make([]tieEntry, 0, 2M) (128 MiB) allocates > 140 MiB.
+	t.Logf("ScanBitmapPage 2M-row tie group first row: TotalAlloc delta = %d B", allocDelta)
+	// A slice of the 2M row IDs (16+ MiB), or an entry for each (128 MiB),
+	// allocates far more.
 	const maxAllowedAlloc = 16 << 20
 	if allocDelta > maxAllowedAlloc {
 		t.Fatalf("ScanBitmapPage tie group allocated %d B before statement_memory abort (want <= %d B)", allocDelta, maxAllowedAlloc)
@@ -378,7 +389,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			acct := newBitmapAcct(t)
 			var held int64
 			count := 0
-			err := ScanBitmap(tx, acct, at, BitmapScanOptions{
+			err := scanOrdered(tx, acct, at, orderedScan{
 				Where:   &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
 				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
 			}, func(Row, int) (bool, error) {
@@ -404,7 +415,7 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		// Mid-stream error must leave zero leaked bytes.
 		boom := errors.New("stop scan")
 		acct := newBitmapAcct(t)
-		err := ScanBitmap(tx, acct, at, BitmapScanOptions{
+		err := scanOrdered(tx, acct, at, orderedScan{
 			Where:   &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
 			OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
 		}, func(Row, int) (bool, error) { return false, boom })

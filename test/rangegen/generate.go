@@ -413,7 +413,7 @@ func genNoBitmap(cluster *Cluster, src *choice.Source, variant int) *StmtSpec {
 
 // switchBranches returns the branches that genSwitch draws from for t: the
 // primary key both ways, an indexed column both ways, an unindexed column,
-// and an indexed column then an unindexed one.
+// an indexed column then an unindexed one, and two indexed columns.
 func switchBranches(t *TableDef) []SwitchBranch {
 	id, z, x := t.PK[0], t.ColPos("z"), t.ColPos("x")
 	return []SwitchBranch{
@@ -423,6 +423,7 @@ func switchBranches(t *TableDef) []SwitchBranch {
 		{Label: "by_z_desc", Keys: []SortKey{{Col: z, Desc: true, NullsFirst: true}}},
 		{Label: "by_v", Keys: []SortKey{{Col: t.VCol}}},
 		{Label: "by_x_v", Keys: []SortKey{{Col: x}, {Col: t.VCol, Desc: true, NullsFirst: true}}},
+		{Label: "by_x_z", Keys: []SortKey{{Col: x, NullsFirst: true, ExplicitNF: true}, {Col: z, Desc: true, NullsFirst: true}}},
 	}
 }
 

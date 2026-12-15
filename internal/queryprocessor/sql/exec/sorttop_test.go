@@ -82,10 +82,10 @@ func TestAHeapPageReadsNoIndexValueOfItsOrder(t *testing.T) {
 	const n = 3000
 	tbl, tx := orderTable(t, n, 0)
 	for _, sql := range []string{
-		"SELECT id FROM t WHERE n >= 0 ORDER BY s, n",
-		"SELECT id FROM t WHERE n >= 0 ORDER BY s DESC, n + 0",
-		"SELECT id FROM t ORDER BY s, n",
-		"SELECT id FROM t WHERE id IN (1, 2, 3, 4) ORDER BY s, n",
+		"SELECT id FROM t WHERE n >= 0 ORDER BY s, n + 0",
+		"SELECT id FROM t WHERE n >= 0 ORDER BY s DESC, n + 0 DESC",
+		"SELECT id FROM t ORDER BY s, n + 0",
+		"SELECT id FROM t WHERE id IN (1, 2, 3, 4) ORDER BY s, n + 0",
 	} {
 		p, fp := compilePaginated(t, tbl, sql, nil)
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
@@ -138,7 +138,7 @@ func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 		sql  string
 		want []int64
 	}{
-		{"SELECT id, pad FROM t WHERE n >= 0 ORDER BY s, n LIMIT 3", []int64{399, 392, 385}},
+		{"SELECT id, pad FROM t WHERE n >= 0 ORDER BY s, n + 0 LIMIT 3", []int64{399, 392, 385}},
 		{"SELECT id, pad FROM t WHERE n >= 0 ORDER BY s DESC, pad LIMIT 3", []int64{6, 13, 20}},
 		{"SELECT id, pad FROM t ORDER BY s DESC, id + 0 DESC LIMIT 2", []int64{398, 391}},
 		{"SELECT id, pad FROM t WHERE s = 3 ORDER BY n + 0 LIMIT 1", []int64{395}},

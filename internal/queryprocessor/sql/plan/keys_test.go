@@ -304,10 +304,10 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		{"c = 1", "b", true},
 		{"c > 1", "a, b", true},
 		{"c > 1", "c, a, b", false},
-		// Priority 2 ordered by one indexed column skips Sort; several need it.
+		// Priority 2 ordered by indexed columns skips Sort.
 		{"d > 2", "d", false},
 		{"d > 2", "d DESC NULLS FIRST", false},
-		{"f = 1", "d DESC, f ASC", true},
+		{"f = 1", "d DESC, f ASC", false},
 		// Priority 2 with unindexed trailing ORDER BY column needs Sort.
 		{"f = 1", "d, g", true},
 		// Priority 2 with PK-prefix ORDER BY streams table_row in PK order.

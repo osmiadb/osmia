@@ -113,14 +113,14 @@ func allSingleEq(c conditions, k keyDef) bool {
 }
 
 // matchesRemainingPK checks whether rest matches the primary key columns of
-// def (excluding firstPos if it is part of the primary key) in definition order
+// def (excluding the columns at the positions prefix) in definition order
 // with a uniform sort direction. When exactLen is true, rest must cover every
 // remaining primary key column.
-func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, firstPos int, at Place, exactLen bool) (pkDesc bool, ok bool) {
+func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, prefix []int, at Place, exactLen bool) (pkDesc bool, ok bool) {
 	rem := make([]int, 0, len(def.PrimaryKey.Columns))
 	for _, id := range def.PrimaryKey.Columns {
 		pos, found := def.ColumnIndex(id)
-		if !found || pos == firstPos {
+		if !found || slices.Contains(prefix, pos) {
 			continue
 		}
 		rem = append(rem, pos)

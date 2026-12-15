@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"maps"
 	"math"
@@ -42,6 +43,8 @@ type bitmapMemTxn struct {
 	lookupCounts map[string]int
 	puts         map[string]int
 	bitmapOps    map[string]int
+	// reverseRows counts the row IDs of the reverse bitmap reads.
+	reverseRows uint64
 }
 
 func newBitmapMemTxn() *bitmapMemTxn {
@@ -62,6 +65,7 @@ func (m *bitmapMemTxn) resetCounters() {
 	m.lookupCounts = map[string]int{}
 	m.puts = map[string]int{}
 	m.bitmapOps = map[string]int{}
+	m.reverseRows = 0
 }
 
 func (m *bitmapMemTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
@@ -199,7 +203,7 @@ func (m *bitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) 
 	}
 	cur++
 	m.counters[string(k)] = cur
-	m.keys[string(k)] = []byte{0x08, byte(cur)} // placeholder encoded value
+	m.keys[string(k)] = binary.AppendUvarint([]byte{0x08}, cur) // the field of the row_id_counter
 	return cur, nil
 }
 
@@ -1103,10 +1107,11 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}
 }
 
-// TestBitmapReverseOrderBySortsBeforeFetchingRows verifies ScanBitmap reads
-// 0x01 reverse entries under the ORDER BY index source, sorts candidate row IDs
-// across ASC/DESC and NULLS FIRST/LAST before fetching table_rows, and stops
-// fetching table_rows as soon as fn returns false.
+// TestBitmapReverseOrderBySortsBeforeFetchingRows verifies that CandidateTopK
+// records the 0x01 reverse entries of the candidates under the ORDER BY index
+// source, sorts candidate row IDs across ASC/DESC and NULLS FIRST/LAST before
+// fetching table_rows, and stops fetching table_rows as soon as fn returns
+// false.
 func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	tbl := bitmapItemsTable(t, 25, false)
 	m := newBitmapMemTxn()
@@ -1149,7 +1154,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	} {
 		m.resetCounters()
 		var got []int64
-		err := ScanBitmap(m, statement(t), tbl, BitmapScanOptions{
+		err := scanOrdered(m, statement(t), tbl, orderedScan{
 			Where:     whereOpen,
 			OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: tc.desc, NullsFirst: tc.nullsFirst, Source: orderSrc}},
 			RowSource: rowSrc,
@@ -1179,7 +1184,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	// Early stop (LIMIT 2): must sort all 5 candidates by 0x01 and fetch ONLY 2 table_rows!
 	m.resetCounters()
 	var top2 []int64
-	err := ScanBitmap(m, statement(t), tbl, BitmapScanOptions{
+	err := scanOrdered(m, statement(t), tbl, orderedScan{
 		Where:     whereOpen,
 		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: true, NullsFirst: false, Source: orderSrc}},
 		RowSource: rowSrc,
@@ -1194,7 +1199,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 		t.Fatalf("LIMIT 2 got %v, want [1, 5]", top2)
 	}
 	fetchedTableRows := 0
-	for k, n := range m.getCounts {
+	for k, n := range m.lookupCounts {
 		if kind, ok := keys.KindOf([]byte(k)); ok && kind == keys.TableRow {
 			fetchedTableRows += n
 		}
@@ -1531,7 +1536,7 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 
 	// Read our own uncommitted bitmap writes via ScanBitmap with 0x01 ORDER BY!
 	var got []int64
-	err := ScanBitmap(tx, acct, tbl, BitmapScanOptions{
+	err := scanOrdered(tx, acct, tbl, orderedScan{
 		Where:     &BitmapExpr{Kind: scanplan.BitmapHas, IndexID: 3, Source: namedSource("tags"), Value: types.StringValue("t2")},
 		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: false, NullsFirst: false, Source: namedSource("score")}},
 		RowSource: namedSource("rows"),
@@ -1907,13 +1912,16 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		if err := ApplyBitmap(tx, acct, &targets, "VALUES", Change{New: encoded(t, targets, []types.Value{types.Int64Value(2000), types.Int64Value(0)})}); err != nil {
 			t.Fatal(err)
 		}
-		// grp=1 has 3 rejected items (target 2000) and 2 matched items (targets 1, 2).
+		// grp=1 has 3 rejected items (target 2000), 2 matched items (targets 1, 2),
+		// and 2 more rejected items after them.
 		for _, r := range [][]types.Value{
 			{types.Int64Value(1), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(2), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(3), types.Int64Value(2000), types.Int64Value(1)},
 			{types.Int64Value(4), types.Int64Value(1), types.Int64Value(1)},
 			{types.Int64Value(5), types.Int64Value(2), types.Int64Value(1)},
+			{types.Int64Value(6), types.Int64Value(2000), types.Int64Value(1)},
+			{types.Int64Value(7), types.Int64Value(2000), types.Int64Value(1)},
 		} {
 			if err := ApplyBitmap(tx, acct, &items, "VALUES", Change{New: encoded(t, items, r)}); err != nil {
 				t.Fatal(err)
@@ -1989,9 +1997,31 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		if res1.ScannedBytes != resStop.ScannedBytes {
 			t.Fatalf("lookahead ScannedBytes=%d != stop ScannedBytes=%d (lookahead probeBytes leaked into ScannedBytes)", res1.ScannedBytes, resStop.ScannedBytes)
 		}
+
+		// A lookahead after the last item that passes the probes finds no
+		// more: the items after it fail the probes.
+		var passed int
+		resLast, err := ScanBitmapPage(tx, acct, items, BitmapPageOptions{
+			OrderIndexID: uint32(grpIdx),
+			LazyLinks:    lazy,
+			ScanLimit:    64 << 20,
+		}, func(_ Row, _ int) (PageAction, error) {
+			if passed++; passed == 2 {
+				return PageLookahead, nil
+			}
+			return PageContinue, nil
+		})
+		if err != nil {
+			t.Fatalf("ScanBitmapPage lookahead after the last item: %v", err)
+		}
+		if resLast.HasMore {
+			t.Fatalf("HasMore=true after the last item that passes the probes, want false")
+		}
 	})
 }
 
-func (*bitmapMemTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+func (m *bitmapMemTxn) RecordReadReverseBitmap(src catalog.ReadSource, _, _ uint64, _ keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+	m.readSources = append(m.readSources, src)
+	m.reverseRows += rows.Cardinality()
 	return nil
 }

@@ -117,9 +117,8 @@ func TestAUniqueConstraintNarrowsAReadOfIndexes(t *testing.T) {
 }
 
 // A scan whose rows a Sort or a heap page orders reads no index of ORDER
-// BY: only an order by one indexed column, or by such a column and the rest
-// of the primary key when paginated, takes the rows in the order of the
-// index.
+// BY: only an order by indexed columns, followed by the rest of the primary
+// key when paginated, takes the rows in the order of the indexes.
 func TestAScanThatIsNotInTheOrderOfAnIndexReadsNoIndexOfTheOrder(t *testing.T) {
 	tbl := uniques(t)
 	for _, c := range []struct {
@@ -129,11 +128,11 @@ func TestAScanThatIsNotInTheOrderOfAnIndexReadsNoIndexOfTheOrder(t *testing.T) {
 		keyOrdered bool
 	}{
 		{"SELECT * FROM t WHERE w = 1 ORDER BY x", false, 1, true},
-		{"SELECT * FROM t WHERE w = 1 ORDER BY x, w", false, 0, false},
+		{"SELECT * FROM t WHERE w = 1 ORDER BY x, w", false, 2, true},
 		{"SELECT * FROM t WHERE w = 1 ORDER BY x, v", false, 0, false},
 		{"SELECT * FROM t WHERE w = 1 ORDER BY x + 0", false, 0, false},
 		{"SELECT * FROM t WHERE w = 1 ORDER BY x", true, 1, true},
-		{"SELECT * FROM t WHERE w = 1 ORDER BY x, w", true, 0, false},
+		{"SELECT * FROM t WHERE w = 1 ORDER BY x, w", true, 2, true},
 		{"SELECT * FROM t WHERE w = 1 ORDER BY x DESC, id ASC", true, 1, true},
 		{"SELECT * FROM t WHERE w = 1 ORDER BY x, v", true, 0, false},
 	} {

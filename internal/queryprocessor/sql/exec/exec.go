@@ -319,6 +319,16 @@ type statement struct {
 	// bucketsMade is the number of the buckets that the runs of the Groups
 	// with FILL of the statement made, which MaxFillBuckets bounds.
 	bucketsMade int
+	// wants holds the rows that a Limit takes from each scan in the order
+	// of bitmap indexes under it, while the Limit runs.
+	wants map[*plan.Scan]scanWant
+}
+
+// scanWant is the most rows that a Limit takes from a scan under it, and
+// whether a Filter between them drops some of the rows of the scan.
+type scanWant struct {
+	n        uint64
+	residual bool
 }
 
 // newStatement returns the statement that runs in tx, with the leader
@@ -329,6 +339,7 @@ func newStatement(tx Txn, lead Leader, subqueries []plan.Node) *statement {
 		kept: map[int]any{}, followed: map[int]*followed{}, cursors: map[any]*cursor{},
 		runs: make([]*subRun, len(subqueries)), sorts: map[*plan.Sort]*sortBuffer{},
 		tables: map[*catalog.Table]access.Table{},
+		wants:  map[*plan.Scan]scanWant{},
 	}
 }
 

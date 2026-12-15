@@ -182,7 +182,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, bp.PKSource, localWhere, lazyLinks, boundary, page), hasTok, tok, page, env, out)
 					}
 				}
-			} else if len(bp.OrderBy) == 1 {
+			} else if len(bp.OrderBy) >= 1 {
 				return r.runBitmapKeyOrderPage(pp, left, hasTok, tok, page, env, out)
 			}
 		} else if !hasTok || !tok.skipValue {
@@ -636,100 +636,113 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 		pos, _ := def.ColumnIndex(id)
 		pkVals[i] = valByPos[pos]
 	}
+	var then []types.Value
+	if bp := pp.Scan.Bitmap; bp != nil && len(bp.OrderBy) > 1 {
+		then = tok.values[1:len(bp.OrderBy)]
+	}
 	return &access.BitmapPageBoundary{
 		OrderValue: tok.values[0],
+		ThenValues: then,
 		PKValues:   pkVals,
 		Inclusive:  tok.inclusive,
 	}
 }
 
-// runBitmapKeyOrderPage executes key-order pagination over a single-column
-// scalar bitmap index via access.ScanBitmapPage, extracting direct WHERE
-// bounds on the ORDER BY column so OCC spans stay page-scoped.
+// runBitmapKeyOrderPage executes key-order pagination over scalar bitmap
+// indexes via access.ScanBitmapPage, extracting direct WHERE bounds on the
+// first ORDER BY column so OCC spans stay page-scoped.
 func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
-	bp := pp.Scan.Bitmap
-	oc := bp.OrderBy[0]
-
-	var scope *account.Statement
-	defer func() {
-		if scope != nil {
-			scope.Release()
-		}
-	}()
-	getAcct := func() *account.Statement {
-		if scope == nil {
-			scope = r.acct.Scope()
-		}
-		return scope
+	var boundary *access.BitmapPageBoundary
+	if hasTok {
+		boundary = buildBitmapPageBoundary(pp, tok)
 	}
+	opts, scope, empty, err := r.bitmapOrderOptions(pp.Scan, left, env, hasTok && tok.isPrev)
+	defer scope.release()
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
+	if empty {
+		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+	}
+	opts.Boundary = boundary
+	opts.ScanLimit = page.ScanLimit
+	opts.Want = uint64(page.Size) + 1
+	opts.Residual = pp.Where != nil && !pp.Scan.Bitmap.Exact
+	return r.driveBitmapPage(pp, func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error) {
+		return access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
+	}, hasTok, tok, page, env, out)
+}
 
+// lazyScope is a scope of the account of a run that the run takes when it
+// first needs it.
+type lazyScope struct {
+	acct  *account.Statement
+	scope *account.Statement
+}
+
+func (l *lazyScope) get() *account.Statement {
+	if l.scope == nil {
+		l.scope = l.acct.Scope()
+	}
+	return l.scope
+}
+
+func (l *lazyScope) release() {
+	if l.scope != nil {
+		l.scope.Release()
+	}
+}
+
+// bitmapOrderOptions returns the options of access.ScanBitmapPage for the
+// scan s in the order of its bitmap indexes, in the reverse order when
+// reverse is true, with the bounds of WHERE on the first ORDER BY column
+// split from WHERE, and the scope that holds the values of WHERE. empty is
+// true when WHERE holds for no row.
+func (r *run) bitmapOrderOptions(s *plan.Scan, left []types.Value, env *bind.Env, reverse bool) (opts access.BitmapPageOptions, scope *lazyScope, empty bool, err error) {
+	scope = &lazyScope{acct: r.acct}
+	bp := s.Bitmap
+	oc := bp.OrderBy[0]
 	rowSource := bitmapRowSource(bp)
-	baseHasBM := catalog.HasBitmapIndexes(pp.Scan.Table.Def)
-	var (
-		orderLower, orderUpper          []scanplan.Bound[types.Value]
-		orderNullOnly, orderExcludeNull bool
-		remExpr                         *access.BitmapExpr
-		empty                           bool
-		err                             error
-	)
+	baseHasBM := catalog.HasBitmapIndexes(s.Table.Def)
+	var remExpr *access.BitmapExpr
 	if bp.ExtraNullWhere != nil {
 		// Nullable composite PK-shortcut ORDER BY: keep WHERE predicates on
 		// oc.Key in remWhere so rows with (p_id = X, m_id IS NULL) are still
 		// visited in the merged NULL phase.
 		if where := usedWhere(bp.Where, env); where != nil {
-			remExpr, err = r.evalBitmapExpr(where, left, env, getAcct, rowSource, baseHasBM)
-			if err != nil {
-				return 0, PageTokens{}, err
+			if remExpr, err = r.evalBitmapExpr(where, left, env, scope.get, rowSource, baseHasBM); err != nil {
+				return opts, scope, false, err
 			}
 		}
+		if opts.ExtraNullWhere, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, scope.get, rowSource, baseHasBM); err != nil {
+			return opts, scope, false, err
+		}
 	} else {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remExpr, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, left, env, getAcct, rowSource, baseHasBM)
-		if err != nil {
-			return 0, PageTokens{}, err
-		}
-		if empty {
-			return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+		opts.OrderLower, opts.OrderUpper, opts.OrderNullOnly, opts.OrderExcludeNull, remExpr, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, left, env, scope.get, rowSource, baseHasBM)
+		if err != nil || empty {
+			return opts, scope, empty, err
 		}
 	}
-	remWhere, lazyLinks := splitTopLevelAdaptiveLinks(remExpr)
-	var extraNull *access.BitmapExpr
-	if bp.ExtraNullWhere != nil {
-		extraNull, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
-		if err != nil {
-			return 0, PageTokens{}, err
+	opts.Where, opts.LazyLinks = splitTopLevelAdaptiveLinks(remExpr)
+	flip := func(desc, nullsFirst bool) (bool, bool) {
+		if reverse {
+			return !desc, !nullsFirst
 		}
+		return desc, nullsFirst
 	}
-
-	var boundary *access.BitmapPageBoundary
-	if hasTok {
-		boundary = buildBitmapPageBoundary(pp, tok)
+	opts.OrderIndexID = oc.Key.ID
+	opts.Desc, opts.NullsFirst = flip(oc.Desc, oc.NullsFirst)
+	opts.PKDesc = bp.OrderPKDesc != reverse
+	for _, then := range bp.OrderBy[1:] {
+		c := scanplan.MapOrderCol(then, readSource)
+		c.Desc, c.NullsFirst = flip(c.Desc, c.NullsFirst)
+		opts.ThenBy = append(opts.ThenBy, c)
 	}
-
-	isPrev := hasTok && tok.isPrev
-	desc, nullsFirst, pkDesc := oc.Desc, oc.NullsFirst, bp.OrderPKDesc
-	if isPrev {
-		desc, nullsFirst, pkDesc = !desc, !nullsFirst, !pkDesc
+	opts.OrderSource, opts.RowSource = oc.Source, oc.Source
+	if col := r.columnar(); col != nil && !s.Table.Def.Shared && r.projected(col, s) {
+		opts.Columnar = col
 	}
-	opts := access.BitmapPageOptions{
-		OrderIndexID:     oc.Key.ID,
-		Desc:             desc,
-		NullsFirst:       nullsFirst,
-		PKDesc:           pkDesc,
-		Boundary:         boundary,
-		OrderLower:       orderLower,
-		OrderUpper:       orderUpper,
-		OrderNullOnly:    orderNullOnly,
-		OrderExcludeNull: orderExcludeNull,
-		Where:            remWhere,
-		LazyLinks:        lazyLinks,
-		ExtraNullWhere:   extraNull,
-		ScanLimit:        page.ScanLimit,
-		OrderSource:      oc.Source,
-		RowSource:        oc.Source,
-	}
-	return r.driveBitmapPage(pp, func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error) {
-		return access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
-	}, hasTok, tok, page, env, out)
+	return opts, scope, false, nil
 }
 
 // runCrossLinkKeyOrderPage executes key-order pagination over a 1-hop link

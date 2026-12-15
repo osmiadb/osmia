@@ -2,7 +2,6 @@ package access
 
 import (
 	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -23,10 +22,6 @@ type BitmapScanOptions struct {
 	// LazyLinks holds top-level AND cross-link predicates evaluated adaptively
 	// by comparing |B_local| vs |B_target|.
 	LazyLinks []AdaptiveLinkPred
-	// OrderBy optionally holds the one index by whose order the scan gives
-	// its rows: it orders the candidate row IDs by their 0x01 reverse
-	// entries before it fetches their table_rows.
-	OrderBy []scanplan.OrderCol[catalog.ReadSource]
 	// OrderByPK scans table_row in PK order (descending when OrderPKDesc is
 	// true) intersecting with the candidate bitmap and lazy link probes.
 	OrderByPK   bool
@@ -42,8 +37,7 @@ type BitmapScanOptions struct {
 	// reads no table_row (cover.go).
 	Columns []int
 	// Columnar, when it is not nil, reads the rows of the candidates from
-	// the columnar projection, for a scan without OrderBy that reads the
-	// rows (colscan.go). Its Columns are the Columns of the scan.
+	// the columnar projection, for a scan that reads the rows (colscan.go). Its Columns are the Columns of the scan.
 	Columnar *ColumnarScan
 	// Unordered is true when the caller does not need the rows in the order
 	// of their Row IDs: the scan can then read many candidates of the KV
@@ -79,9 +73,10 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 	return c
 }
 
-// ScanBitmap evaluates opts.Where via EvalBitmap, optionally sorts the
-// candidate row IDs using 0x01 reverse entries on opts.OrderBy before fetching
-// table_rows, and maps row_id -> pk -> table_row via row_id_map. When the keys
+// ScanBitmap evaluates opts.Where via EvalBitmap, and maps the candidate row
+// IDs row_id -> pk -> table_row via row_id_map, in the order of the row IDs,
+// or of the primary key for OrderByPK. A scan in the order of bitmap
+// indexes reads through ScanBitmapPage. When the keys
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
 func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
@@ -90,9 +85,6 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	}
 	if t.EveryTenant() {
 		return fmt.Errorf("bitmap scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
-	}
-	if len(opts.OrderBy) > 1 {
-		return fmt.Errorf("bitmap scan on table %d: the scan orders by %d indexes, and a scan orders by one", t.Def.ID, len(opts.OrderBy))
 	}
 	// Source table without bitmap indexes (e.g., PK-prefix LINK cross-link WHERE):
 	// handle OrderByPK via ScanPage (with 0-bitmap lazy probes) or pull back small
@@ -163,20 +155,16 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		return nil
 	}
 
-	var given []uint32
-	for _, oc := range opts.OrderBy {
-		given = append(given, oc.Key.ID)
-	}
 	var cover *bitmapCover
 	if len(st.probes) == 0 {
-		cover, err = newBitmapCover(t, kt, opts.Columns, opts.Where, given)
+		cover, err = newBitmapCover(t, kt, opts.Columns, opts.Where, nil)
 		if err != nil {
 			return err
 		}
 	}
-	fetchAndEmit := func(rowID uint64, keys [][]byte) (bool, error) {
+	fetchAndEmit := func(rowID uint64) (bool, error) {
 		if cover != nil {
-			row, size, err := cover.row(tx, opts.RowSource, rowID, nil, keys)
+			row, size, err := cover.row(tx, opts.RowSource, rowID, nil, nil)
 			if err != nil {
 				return false, err
 			}
@@ -220,27 +208,9 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 
 	// No local candidate bitmap (S had no local filter and all cross-links chose
 	// the lazy-probe branch because |B_target| > crossLinkNoLocalPullLimit):
-	// stream from ORDER BY index (if single-column) or from the first probe's
-	// own link key so physical KV reads match static EXPLAIN and stop at LIMIT.
+	// stream from the first probe's own link key so physical KV reads match
+	// static EXPLAIN and stop at LIMIT.
 	if st.localBM == nil {
-		if len(opts.OrderBy) == 1 {
-			oc := opts.OrderBy[0]
-			_, err := scanBitmapPageWithProbes(tx, acct, t, BitmapPageOptions{
-				OrderIndexID: oc.Key.ID,
-				Desc:         oc.Desc,
-				NullsFirst:   oc.NullsFirst,
-				ScanLimit:    PageScanNoLimit,
-				OrderSource:  oc.Source,
-				RowSource:    opts.RowSource,
-			}, nil, st.probes, 0, func(row Row, size int) (PageAction, error) {
-				more, err := fn(row, size)
-				if err != nil || !more {
-					return PageStop, err
-				}
-				return PageContinue, nil
-			})
-			return err
-		}
 		return streamLazyLinkOrigin(tx, acct, t, kt, st.probes, fetchAndEmit, fn)
 	}
 
@@ -254,117 +224,27 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		return true, nil
 	}
 
-	if len(opts.OrderBy) == 0 {
-		if cover == nil && opts.Columnar != nil {
-			return scanBitmapColumnar(tx, acct, t, kt, opts, st.localBM.bm, probesMatchRowID, func(rowID uint64) (bool, error) { return fetchAndEmit(rowID, nil) }, fn)
-		}
-		var loopErr error
-		st.localBM.bm.ForEach(func(rowID uint64) bool {
-			ok, err := probesMatchRowID(rowID)
-			if err != nil {
-				loopErr = err
-				return false
-			}
-			if !ok {
-				return true
-			}
-			more, err := fetchAndEmit(rowID, nil)
-			if err != nil {
-				loopErr = err
-				return false
-			}
-			return more
-		})
-		return loopErr
+	if cover == nil && opts.Columnar != nil {
+		return scanBitmapColumnar(tx, acct, t, kt, opts, st.localBM.bm, probesMatchRowID, fetchAndEmit, fn)
 	}
-
-	// Validate ORDER BY index specs.
-	for _, oc := range opts.OrderBy {
-		spec, err := bitmapIndexByID(t.Def, oc.Key.ID)
-		if err != nil {
-			return err
-		}
-		if spec.isArray {
-			return fmt.Errorf("bitmap ORDER BY on table %d: index %s is an Array column", t.Def.ID, spec.what)
-		}
-	}
-
-	// Read 0x01 reverse entries for every candidate row ID and sort before
-	// fetching table_rows.
-	sortScope := acct.Scope()
-	defer sortScope.Release()
-
-	type sortCandidate struct {
-		rowID uint64
-		keys  [][]byte
-	}
-	candidates := make([]sortCandidate, 0, min(st.localBM.bm.Cardinality(), 1024))
-	var gatherErr error
+	var loopErr error
 	st.localBM.bm.ForEach(func(rowID uint64) bool {
 		ok, err := probesMatchRowID(rowID)
 		if err != nil {
-			gatherErr = err
+			loopErr = err
 			return false
 		}
 		if !ok {
 			return true
 		}
-		keys := make([][]byte, len(opts.OrderBy))
-		rowMem := account.BitmapOrderEntryOverhead + len(opts.OrderBy)*account.BitmapOrderKeyOverhead
-		for i, oc := range opts.OrderBy {
-			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.Key.ID), kt, rowID)
-			if err != nil {
-				gatherErr = err
-				return false
-			}
-			val, found, err := tx.Get(oc.Source, revKey)
-			if err != nil {
-				gatherErr = err
-				return false
-			}
-			if !found {
-				gatherErr = fmt.Errorf("bitmap ORDER BY on table %d: row ID %d missing 0x01 entry in index %d", t.Def.ID, rowID, oc.Key.ID)
-				return false
-			}
-			if err := acct.Pass(len(revKey) + len(val)); err != nil {
-				gatherErr = err
-				return false
-			}
-			keys[i] = bytes.Clone(val)
-			rowMem += len(val)
-		}
-		if err := sortScope.Hold(rowMem); err != nil {
-			gatherErr = err
+		more, err := fetchAndEmit(rowID)
+		if err != nil {
+			loopErr = err
 			return false
 		}
-		candidates = append(candidates, sortCandidate{rowID: rowID, keys: keys})
-		return true
+		return more
 	})
-	if gatherErr != nil {
-		return gatherErr
-	}
-	// Release the candidate bitmap and probes before sorting and fetching base rows.
-	st.release()
-
-	slices.SortFunc(candidates, func(a, b sortCandidate) int {
-		for i, oc := range opts.OrderBy {
-			if c := compareEncodedBitmapValues(a.keys[i], b.keys[i], oc.Desc, oc.NullsFirst); c != 0 {
-				return c
-			}
-		}
-		return cmp.Compare(a.rowID, b.rowID)
-	})
-
-	for _, c := range candidates {
-		more, err := fetchAndEmit(c.rowID, c.keys)
-		if err != nil {
-			return err
-		}
-		if !more {
-			return nil
-		}
-	}
-	return nil
+	return loopErr
 }
 
 // streamLazyLinkOrigin streams candidate rows of table t directly from the
@@ -380,7 +260,7 @@ func streamLazyLinkOrigin(
 	t Table,
 	kt keyspace.Tenant,
 	probes []*lazyLinkProbe,
-	fetchAndEmit func(rowID uint64, keys [][]byte) (bool, error),
+	fetchAndEmit func(rowID uint64) (bool, error),
 	fn func(row Row, size int) (bool, error),
 ) error {
 	p0 := probes[0]
@@ -533,7 +413,7 @@ func streamLazyLinkOrigin(
 						return true
 					}
 				}
-				more, err := fetchAndEmit(rid, nil)
+				more, err := fetchAndEmit(rid)
 				if err != nil {
 					loopErr = err
 					return false

@@ -120,6 +120,10 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 	if s, ok := n.Input.(*plan.Sort); ok && limit > 0 {
 		return r.sortTop(s, limit, env, left, out)
 	}
+	if s, residual := orderedScanUnder(n.Input); s != nil && limit > 0 {
+		r.wants[s] = scanWant{n: uint64(limit), residual: residual}
+		defer delete(r.wants, s)
+	}
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
 		more, err := out(row, size)
 		if err != nil || !more {
@@ -130,6 +134,28 @@ func (r *run) limit(n *plan.Limit, env *bind.Env, left []types.Value, out emit) 
 		}
 		return limit != 0, nil
 	})
+}
+
+// orderedScanUnder returns the scan in the order of bitmap indexes whose
+// rows the node n passes one for one, or nil when n has none, and whether a
+// Filter of n can drop some of them: one whose condition the bitmap of the
+// scan does not hold exactly.
+func orderedScanUnder(n plan.Node) (s *plan.Scan, residual bool) {
+	for {
+		switch x := n.(type) {
+		case *plan.Project:
+			n = x.Input
+		case *plan.Filter:
+			n, residual = x.Input, true
+		case *plan.Scan:
+			if x.Bitmap == nil || len(x.Bitmap.OrderBy) == 0 {
+				return nil, false
+			}
+			return x, residual && !x.Bitmap.Exact
+		default:
+			return nil, false
+		}
+	}
 }
 
 // count returns the value of the expression x of LIMIT, or -1 when x is

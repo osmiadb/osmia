@@ -34,16 +34,20 @@
 // and the metrics show.
 //
 // Single-column bitmap indexes and internal monotonic row IDs are maintained
-// through BitmapTxn (ApplyBitmap), evaluated with 3-valued (True, False)
-// RoaringBitmap algebra (EvalBitmap), ordered via 0x01 reverse entries
-// (ScanBitmap), and key-order paginated over 0x00 chunks with row_id_map PK
-// tie-breaking and a 64 MiB per-page scanned-byte cutoff (ScanBitmapPage).
-// bitmap_eval.go evaluates the bitmap predicate of one table, and
-// bitmap_link.go pulls the rows of a cross-link predicate back along its
-// hops, or probes them row by row (lazyLinkProbe). bitmap_scan.go scans the
-// candidates without pages, bitmap_page.go reads a page in the order of a
-// key of one table, and bitmap_link_page.go a page in the order of a column
-// of the target of a LINK (ScanCrossLinkPage).
+// through BitmapTxn (ApplyBitmap), and evaluated with 3-valued (True, False)
+// RoaringBitmap algebra (EvalBitmap). A scan in the order of one or more
+// indexes, with pages or without, reads through ScanBitmapPage, which stops
+// a page past a 64 MiB scanned-byte cutoff: it orders few or sparse
+// candidates of WHERE by their 0x01 reverse entries (CandidateTopK), and
+// otherwise walks the 0x00 chunks of the first index one value at a time
+// (bitmap_order.go). bitmap_eval.go evaluates the bitmap predicate of one
+// table, and bitmap_link.go pulls the rows of a cross-link predicate back
+// along its hops, or probes them row by row (lazyLinkProbe). bitmap_scan.go
+// scans the candidates in the order of their row IDs or of the primary key,
+// bitmap_page.go walks the values of the first index of a page,
+// bitmap_order.go orders the rows of each value, bitmap_topk.go is
+// CandidateTopK, and bitmap_link_page.go reads a page in the order of a
+// column of the target of a LINK (ScanCrossLinkPage).
 // Every table that is not SHARED gives each row an internal row ID, with or
 // without bitmap indexes: the table_row row ID tag, the row_id_counter of
 // each tenant, and the row_id_map. An UPDATE keeps the row ID, a DELETE

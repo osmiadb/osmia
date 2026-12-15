@@ -193,11 +193,15 @@ type BitmapPlan struct {
 	// Where is the extracted 3-valued bitmap predicate, or nil when the bitmap
 	// plan is used solely for Priority 3 ORDER BY scanning.
 	Where *BitmapExpr
-	// OrderBy holds the scalar single-column bitmap index of the first
-	// column of ORDER BY, by whose order the scan gives its rows. It is
-	// empty when the scan does not give its rows in the order of an index:
+	// OrderBy holds the scalar single-column bitmap indexes of the first
+	// columns of ORDER BY, by whose values the scan gives its rows. It is
+	// empty when the scan does not give its rows in the order of indexes:
 	// a Sort or a heap page above the scan orders them.
 	OrderBy []scanplan.OrderCol[*ScanRead]
+	// Exact is true when the rows of Where, or every row for a nil Where,
+	// are the rows for which the terms of WHERE that the scan does not
+	// settle once hold: the bitmap drops and widens none of them.
+	Exact bool
 	// OrderByPK is true when ORDER BY matches a uniform-direction prefix of
 	// PRIMARY KEY (all PK columns for paginated SELECT).
 	OrderByPK bool
@@ -386,6 +390,29 @@ func (s *Scan) topRead() int {
 	return i
 }
 
+// sortRead returns the place plus one in the ORDER BY of the scan s of the
+// index whose read is the i-th read of s, or 0 when s does not order its rows
+// by the values of that index.
+func (s *Scan) sortRead(i int) int {
+	b := s.Bitmap
+	if b == nil {
+		return 0
+	}
+	i -= len(b.Uniques)
+	if b.PKSource != nil {
+		i--
+	}
+	if i < 0 || i >= len(b.Reads) {
+		return 0
+	}
+	for j, oc := range b.OrderBy {
+		if oc.Source == b.Reads[i] {
+			return j + 1
+		}
+	}
+	return 0
+}
+
 // ReadName returns the name of the read of a non-bitmap scan s, as EXPLAIN
 // shows it. A scan is the source of its reads.
 func (s *Scan) ReadName() catalog.ReadName {
@@ -437,11 +464,17 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	bmCols := bitmapColumns(t.Def)
 	hasBM := catalog.HasBitmapIndexes(t.Def)
 	var bmWhere *BitmapExpr
-	if rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x) }); len(rest) == 1 {
+	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x) })
+	if len(rest) == 1 {
 		bmWhere = extractBitmapExpr(rest[0], &t, at, bmCols, hasBM, pkKey, false)
 	} else {
 		bmWhere = extractAnd(rest, &t, at, bmCols, hasBM, pkKey, false)
 	}
+	// Each term that extracts as under NOT holds exactly on the rows of its
+	// bitmap.
+	exact := !slices.ContainsFunc(rest, func(x *bind.Expr) bool {
+		return extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, true) == nil
+	})
 	hasOrderBM := orderUsesBitmap(&t, order, at, bmCols, paginated)
 
 	// Priority 1b: when no bitmap index (nor cross-link predicate) participates
@@ -466,6 +499,7 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	// its range in Priority 3a.
 	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || keyOnlyInBitmap(bmWhere, false) || indexInWhere(bmWhere) && keysCombined(bmWhere)) {
 		scan.Bitmap = buildBitmapPlan(&t, bmWhere, order, paginated, at, bmCols)
+		scan.Bitmap.Exact = exact
 		return scan
 	}
 
@@ -489,6 +523,7 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	// or 1-hop cross-link ORDER BY index if present.
 	if len(order) > 0 {
 		if bp := buildOrderOnlyBitmapPlan(&t, order, paginated, at, bmCols); bp != nil {
+			bp.Exact = len(rest) == 0
 			scan.Bitmap = bp
 			return scan
 		}

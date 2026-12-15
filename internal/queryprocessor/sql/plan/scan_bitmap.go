@@ -60,22 +60,12 @@ func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated boo
 	if len(order) == 0 {
 		return nil
 	}
-	// 1. Local scalar single-column bitmap index (including non-nullable 1-hop
-	// PK shortcut), alone or followed by the rest of the primary key.
-	if pos, ok := directColPos(order[0].Value, t, at); ok {
-		if bm, ok := bmCols[pos]; ok && !bm.isArray {
-			pkDesc, matchesPK := matchesRemainingPK(order[1:], t.Def, pos, at, paginated)
-			if !matchesPK && (paginated || len(order) != 1) {
-				return nil
-			}
-			bp := &BitmapPlan{
-				OrderBy:     []scanplan.OrderCol[*ScanRead]{indexOrderCol(bm, pos, order[0])},
-				OrderPKDesc: pkDesc,
-				KeyOrdered:  true,
-			}
-			finalizeBitmapReads(t, bp)
-			return bp
-		}
+	// 1. Local scalar single-column bitmap indexes (including non-nullable
+	// 1-hop PK shortcut), alone or followed by the rest of the primary key.
+	if cols, pkDesc, ok := indexOrder(t, order, paginated, at, bmCols); ok {
+		bp := &BitmapPlan{OrderBy: cols, OrderPKDesc: pkDesc, KeyOrdered: true}
+		finalizeBitmapReads(t, bp)
+		return bp
 	}
 	// 2. 1-hop cross-link ORDER BY s.<link>.<col> (target bitmap index or
 	// nullable composite PK-shortcut leading column).
@@ -93,34 +83,52 @@ func indexOrderCol(bm bitmapCol, pos int, k bind.SortKey) scanplan.OrderCol[*Sca
 	return scanplan.OrderCol[*ScanRead]{Key: bm.key, Pos: pos, Desc: k.Desc, NullsFirst: k.NullsFirst}
 }
 
-// whereIndexOrder returns the order of the scalar single-column bitmap index
-// of the first column of order by which a Priority 2 scan gives its rows in
-// the order of order, and the direction of the primary key that breaks the
-// ties of the index: ORDER BY <column>, <rest of the primary key> for a
-// paginated scan, and ORDER BY <column> alone for another. ok is false for
-// any other order, and for a non-paginated ORDER BY of the first column of
-// the primary key, which the scan gives in the order of the primary key.
-func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (oc scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
-	if len(order) == 0 || !paginated && len(order) != 1 {
-		return oc, false, false
-	}
-	if _, byPK := matchesPKPrefix(order, t.Def, at, false); !paginated && byPK {
-		return oc, false, false
-	}
-	pos, ok := directColPos(order[0].Value, t, at)
-	if !ok {
-		return oc, false, false
-	}
-	bm, ok := bmCols[pos]
-	if !ok || bm.isArray {
-		return oc, false, false
-	}
-	if paginated {
-		if pkDesc, ok = matchesRemainingPK(order[1:], t.Def, pos, at, true); !ok {
-			return oc, false, false
+// indexOrder returns the orders of the scalar single-column bitmap indexes
+// of the first columns of order by which a scan gives its rows in the order
+// of order, and the direction of the primary key that breaks their ties:
+// ORDER BY <column>, ..., <rest of the primary key>. The rest of the primary
+// key is every column of the primary key that the indexed columns do not
+// hold for a paginated scan, and a prefix of them, or none, for another.
+// It takes the fewest indexed columns after which the rest of order is the
+// rest of the primary key. ok is false for any other order.
+func indexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (cols []scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
+	var prefix []int
+	for m, k := range order {
+		pos, ok := directColPos(k.Value, t, at)
+		if !ok {
+			return nil, false, false
+		}
+		bm, ok := bmCols[pos]
+		if !ok || bm.isArray || slices.Contains(prefix, pos) {
+			return nil, false, false
+		}
+		prefix = append(prefix, pos)
+		cols = append(cols, indexOrderCol(bm, pos, k))
+		rest := order[m+1:]
+		if !paginated && len(rest) == 0 {
+			return cols, false, true
+		}
+		if pkDesc, ok := matchesRemainingPK(rest, t.Def, prefix, at, paginated); ok {
+			return cols, pkDesc, true
 		}
 	}
-	return indexOrderCol(bm, pos, order[0]), pkDesc, true
+	return nil, false, false
+}
+
+// whereIndexOrder returns the orders of the scalar single-column bitmap
+// indexes by which a Priority 2 scan gives its rows in the order of order,
+// as indexOrder says, and the direction of the primary key that breaks
+// their ties. ok is false for any other order, and for a non-paginated
+// ORDER BY of the first columns of the primary key, which the scan gives in
+// the order of the primary key.
+func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (cols []scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
+	if len(order) == 0 {
+		return nil, false, false
+	}
+	if _, byPK := matchesPKPrefix(order, t.Def, at, false); !paginated && byPK {
+		return nil, false, false
+	}
+	return indexOrder(t, order, paginated, at, bmCols)
 }
 
 func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) {
@@ -131,10 +139,9 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	if attachCrossLinkOrder(t, bp, order, paginated, at, bmCols) {
 		return
 	}
-	// Subcase B: ORDER BY <indexed scalar>, <remaining PK...> when
-	// paginated, ORDER BY <indexed scalar> alone otherwise.
-	if oc, pkDesc, ok := whereIndexOrder(t, order, paginated, at, bmCols); ok {
-		bp.OrderBy, bp.OrderPKDesc, bp.KeyOrdered = []scanplan.OrderCol[*ScanRead]{oc}, pkDesc, true
+	// Subcase B: ORDER BY <indexed scalar>, ..., <remaining PK...>.
+	if cols, pkDesc, ok := whereIndexOrder(t, order, paginated, at, bmCols); ok {
+		bp.OrderBy, bp.OrderPKDesc, bp.KeyOrdered = cols, pkDesc, true
 		return
 	}
 	// Subcase C: uniform-direction PRIMARY KEY prefix (all PK columns when
@@ -521,8 +528,8 @@ func isCompoundBitmapPK(e *BitmapExpr) bool {
 }
 
 // orderUsesBitmap reports whether attachBitmapOrder reads in the order of
-// a bitmap index for order: the index of a link, or the index of the first
-// column of order.
+// a bitmap index for order: the index of a link, or the indexes of the
+// first columns of order.
 func orderUsesBitmap(t *bind.Table, order []bind.SortKey, at Place, bmCols map[int]bitmapCol, paginated bool) bool {
 	if _, _, ok := whereIndexOrder(t, order, paginated, at, bmCols); ok {
 		return true

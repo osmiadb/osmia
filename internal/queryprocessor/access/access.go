@@ -38,6 +38,12 @@
 // RoaringBitmap algebra (EvalBitmap), ordered via 0x01 reverse entries
 // (ScanBitmap), and key-order paginated over 0x00 chunks with row_id_map PK
 // tie-breaking and a 64 MiB per-page scanned-byte cutoff (ScanBitmapPage).
+// bitmap_eval.go evaluates the bitmap predicate of one table, and
+// bitmap_link.go pulls the rows of a cross-link predicate back along its
+// hops, or probes them row by row (lazyLinkProbe). bitmap_scan.go scans the
+// candidates without pages, bitmap_page.go reads a page in the order of a
+// key of one table, and bitmap_link_page.go a page in the order of a column
+// of the target of a LINK (ScanCrossLinkPage).
 // Every table that is not SHARED gives each row an internal row ID, with or
 // without bitmap indexes: the table_row row ID tag, the row_id_counter of
 // each tenant, and the row_id_map. An UPDATE keeps the row ID, a DELETE

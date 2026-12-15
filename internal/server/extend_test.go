@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -209,4 +210,75 @@ func connectErrorMetadata(t *testing.T, err error) map[string]string {
 		}
 	}
 	return nil
+}
+
+// Extend of a lease of a fenced tenant fails with TENANT_FENCED, with the
+// tenant type, the tenant, and the fence ID in its metadata, before its
+// receipt: the receipt of a delivery and a receipt that names no scheduled
+// event fail the same way. The fence gives back the delivery, so after
+// UNFENCE TENANT the receipt names no delivery in progress, and the
+// delivery after it extends again.
+func TestExtendOfAFencedTenantFailsWithTenantFenced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := startTestServer(t, nil)
+		defer func() {
+			if err := env.stop(); err != nil {
+				t.Errorf("stop server: %v", err)
+			}
+		}()
+		mustCatalogTx(t, env.client, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE STREAM s (tn tk_string, kind STRING) TENANT KEY (tn)", "CREATE CONSUMER c ON s")
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("a"), Steps: []*osmiav1.SqlStep{{Sql: "EMIT INTO s (tn, kind) VALUES ('a', 'e')"}}})
+		msg, stream := consumeOne(t, env, "c", tenantKey("a"))
+		defer func() { _ = stream.Close() }()
+		raw, err := fencetoken.GenerateFenceToken(bytes.NewReader(bytes.Repeat([]byte{1}, 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("a"), FenceToken: raw, Steps: []*osmiav1.SqlStep{{Sql: "FENCE TENANT"}}})
+		_, err = env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("a"), Steps: []*osmiav1.SqlStep{{Sql: "SELECT 1"}}})
+		fenceID := connectErrorMetadata(t, err)["fenceId"]
+		if fenceID == "" {
+			t.Fatalf("a transaction without the token = %v, want TENANT_FENCED with the fence ID", err)
+		}
+		for _, c := range []struct {
+			name string
+			req  *osmiav1.ExtendRequest
+		}{
+			{"the delivery", &osmiav1.ExtendRequest{Tenant: tenantKey("a"), Receipt: msg.GetReceipt(), Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}},
+			{"a receipt that names no delivery", &osmiav1.ExtendRequest{Tenant: tenantKey("a"), Receipt: "nope", Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}},
+			{"a receipt that names no scheduled event", &osmiav1.ExtendRequest{Tenant: tenantKey("a"), Receipt: "nope", Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: "s"}}},
+		} {
+			_, err := env.client.Extend(t.Context(), c.req)
+			if got := connectErrorReason(t, err); got != reasons.TenantFenced.Reason() {
+				t.Fatalf("Extend of %s of a fenced tenant = %v, want TENANT_FENCED", c.name, err)
+			}
+			md := connectErrorMetadata(t, err)
+			if md["tenantType"] != "public.tk_string" || md["tenant"] != "a" || md["fenceId"] != fenceID {
+				t.Fatalf("Extend of %s of a fenced tenant has the metadata %v, want the tenant and the fence ID %s", c.name, md, fenceID)
+			}
+		}
+		if _, err := env.client.Extend(t.Context(), &osmiav1.ExtendRequest{Tenant: tenantKey("b"), Receipt: "nope", Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}); connectErrorReason(t, err) != reasons.ReceiptInvalid.Reason() {
+			t.Fatalf("Extend of another tenant = %v, want RECEIPT_INVALID", err)
+		}
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("a"), FenceToken: raw, Steps: []*osmiav1.SqlStep{{Sql: "UNFENCE TENANT"}}})
+		_, err = env.client.Extend(t.Context(), &osmiav1.ExtendRequest{Tenant: tenantKey("a"), Receipt: msg.GetReceipt(), Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}})
+		if connectErrorReason(t, err) != reasons.ReceiptInvalid.Reason() {
+			t.Fatalf("Extend of the delivery before the fence = %v, want RECEIPT_INVALID", err)
+		}
+		if err := stream.Send(&osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}); err != nil {
+			t.Fatal(err)
+		}
+		env.runBackground()
+		res, err := stream.Receive()
+		if err != nil {
+			t.Fatalf("receive the delivery after UNFENCE TENANT: %v", err)
+		}
+		again := res.GetMessage()
+		if again.GetEventId() != msg.GetEventId() || again.GetDeliverCount() != 1 {
+			t.Fatalf("the delivery after UNFENCE TENANT is %v, want the event again with one delivery", again)
+		}
+		if _, err := env.client.Extend(t.Context(), &osmiav1.ExtendRequest{Tenant: tenantKey("a"), Receipt: again.GetReceipt(), Target: &osmiav1.ExtendRequest_Delivery{Delivery: "c"}}); err != nil {
+			t.Fatalf("Extend of the delivery after UNFENCE TENANT: %v", err)
+		}
+	})
 }

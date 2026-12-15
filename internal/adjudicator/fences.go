@@ -26,8 +26,8 @@ import (
 // the last entry, before every other check of the request: a request whose
 // fence moved after its snapshot fails with a FenceRejected, and not with a
 // conflict. When the request commits, its entry puts the new fence, or
-// deletes the fence of the tenant, and the Consumers of the shard learn of
-// the change in the same decision (onTenantFenced, onTenantUnfenced). A new
+// deletes the fence of the tenant, and changes the state of the Consumers of
+// the tenant in the same decision (fenceTenant, unfenceTenant). A new
 // fence takes a fence ID of the leader clock, a UUID of version 7, and the
 // leader time of the entry.
 

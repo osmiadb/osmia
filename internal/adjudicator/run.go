@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -291,6 +292,9 @@ type runConsumers struct {
 	// Consumers.
 	deliveries []commitrequest.Delivery
 	scanned    int
+	// fence is the change of the fence of a tenant that the run makes, or
+	// nil.
+	fence *runFence
 }
 
 // leave records that the operation of the run left a deadline at, in
@@ -554,18 +558,29 @@ func (k *kvStage) commit(cache *kvcache.Cache, lsn logentry.LSN, ranges []commit
 var noStreamRun streamRun
 
 // prepare decides the operations ops at the leader time now, without
-// changing the cache: it deletes the events that are too old in each stream
-// that gets an event, and then runs the operations in their order. It
+// changing the cache: it sets the new fence of fence first, so that the
+// operations find the deliveries of the tenant given back, deletes the
+// events that are too old in each stream that gets an event, runs the
+// operations in their order, and removes the fence of fence last. It
 // returns a nil run and no error when it does not have what it needs; the
 // caller lets go of the token of serial, reads what loads wants, and decides
 // the request again.
-func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time) (*streamRun, error) {
-	if len(ops) == 0 {
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, fence fenceStep) (*streamRun, error) {
+	if len(ops) == 0 && !fence.out.Writes() {
 		return &noStreamRun, nil
+	}
+	if loads == nil {
+		return nil, errors.New("a request that changes the fence of its tenant has no reads of the state of the Streams")
 	}
 	r, ok := c.newRun(loads, now)
 	if !ok {
 		return nil, nil
+	}
+	if fence.out.Fenced {
+		r.fenceTenant(fence.tenant)
+		if r.kv.missing || r.err != nil {
+			return r.result()
+		}
 	}
 	for _, op := range ops {
 		e, ok := op.(commitrequest.StreamEmit)
@@ -631,6 +646,12 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		if r.kv.missing || r.err != nil {
 			return r.result()
 		}
+	}
+	if fence.out.Unfenced {
+		r.unfenceTenant(fence.tenant)
+	}
+	if r.kv.missing || r.err != nil {
+		return r.result()
 	}
 	r.finish()
 	return r.result()

@@ -311,7 +311,7 @@ func checkEmit(e commitrequest.StreamEmit) error {
 // counts of each tenant, the oldest visible events where a limit can delete
 // them, and the scheduled events that a name or a CANCEL names.
 func initialWants(req commitrequest.Request, streams []logentry.StreamID) *streamLoads {
-	if dropped, _ := droppedConsumers(req.Mutations); len(streams) == 0 && len(dropped) == 0 {
+	if dropped, _ := droppedConsumers(req.Mutations); len(streams) == 0 && len(dropped) == 0 && !req.FenceTransition.Changes() {
 		return nil
 	}
 	l := newStreamLoads()

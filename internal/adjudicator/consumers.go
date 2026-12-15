@@ -40,7 +40,10 @@ const (
 type Consumer struct {
 	ID     uint64
 	Stream logentry.StreamID
-	Start  ConsumerStart
+	// TenantType is the tenant type of the events of the Stream, or 0 for a
+	// Stream without TENANT KEY.
+	TenantType uint64
+	Start      ConsumerStart
 	// StartAtMicros is the time of ConsumerStartTime, in microseconds since
 	// the Unix epoch.
 	StartAtMicros int64
@@ -90,6 +93,9 @@ type ConsumerSet interface {
 	// Consumer returns the Consumer id. found is false when the catalog has
 	// no such Consumer.
 	Consumer(id uint64) (c Consumer, found bool)
+	// OfTenantType returns the Consumers whose events have the tenant type
+	// typeID, in increasing order of their IDs.
+	OfTenantType(typeID uint64) []uint64
 }
 
 // noConsumers is the set of a shard with no source of Consumers.
@@ -98,6 +104,7 @@ type noConsumers struct{ catalog logentry.LSN }
 func (n noConsumers) Catalog() logentry.LSN                   { return n.catalog }
 func (noConsumers) Stream(logentry.StreamID) ([]uint64, bool) { return nil, false }
 func (noConsumers) Consumer(uint64) (Consumer, bool)          { return Consumer{}, false }
+func (noConsumers) OfTenantType(uint64) []uint64              { return nil }
 
 // inflightCap returns the most events in process of the tenant tenant of c:
 // MaxInflightPerTenant for a tenant, and MaxInflight for the events with no
@@ -492,15 +499,8 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 	if !r.putUnsettled(c, t, b, id, p.Event, pos) {
 		return false
 	}
-	part := string(t.part)
-	at := t.atBand(keyspace.BandInStream, key)
-	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
-		c.inserted[part] = at
-	}
-	if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
-		c.skips[part] = nil
-	}
-	c.unparkInPlan(part)
+	r.noteInserted(c, t, key)
+	c.unparkInPlan(string(t.part))
 	n := t.stats.Band(b)
 	if n.PendingCount == 0 || pos.QueuedAt < n.OldestPendingAt {
 		n.OldestPendingAt = pos.QueuedAt
@@ -509,6 +509,20 @@ func (r *streamRun) queue(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 	r.putCStats(c, t)
 	c.notify = true
 	return true
+}
+
+// noteInserted records that the run added the key key of an event of t, a
+// tenant of c, that waits for a delivery in either band, so that the scan
+// of the tenant starts again before it when its cursor is after it.
+func (r *streamRun) noteInserted(c *runConsumer, t *runCTenant, key []byte) {
+	part := string(t.part)
+	at := t.atBand(keyspace.BandInStream, key)
+	if low, ok := c.inserted[part]; !ok || bytes.Compare(at, low) < 0 {
+		c.inserted[part] = at
+	}
+	if skip, ok := c.skips[part]; ok && len(skip) > 0 && bytes.Compare(at, skip) < 0 {
+		c.skips[part] = nil
+	}
 }
 
 // putUnsettled writes the keys of the event ev of t, a tenant of c, with the
@@ -735,29 +749,8 @@ func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.Consu
 		return false
 	}
 	stateKey := r.stateKey(c, t, b, f)
-	if stateKey == nil {
+	if stateKey == nil || !r.releaseKey(c, t, b, id, f.Event) {
 		return false
-	}
-	if f.Event.HasOrderingKey {
-		lock, err := keyspace.ConsumerOrderingKey(c.id, t.tenant, b, f.Event.OrderingKey)
-		if err != nil {
-			r.err = err
-			return false
-		}
-		v, found, ok := r.kv.lookup(lock)
-		if !ok {
-			return false
-		}
-		if found && bytes.Equal(v, id[:]) {
-			if n.BlockedKeyCount == 0 {
-				r.err = fmt.Errorf("consumer %d releases an ordering key, and its counts hold none", c.id)
-				return false
-			}
-			r.cdel(lock)
-			n.BlockedKeyCount--
-			c.released[string(t.part)] = true
-			c.skips[string(t.part)] = nil
-		}
 	}
 	wasWaiting := t.stats.Waiting() > 0
 	r.cdel(key)
@@ -784,6 +777,35 @@ func (r *streamRun) removeActive(c *runConsumer, t *runCTenant, b keyspace.Consu
 	r.putCStats(c, t)
 	c.unparkInPlan(string(t.part))
 	c.notify = true
+	return true
+}
+
+// releaseKey releases the ordering key of the event ev of t, a tenant of
+// c, with the event ID id in the band b, when the event holds it.
+func (r *streamRun) releaseKey(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, ev keyspace.ConsumerEvent) bool {
+	if !ev.HasOrderingKey {
+		return true
+	}
+	lock := r.lockOf(c, t, b, ev.OrderingKey)
+	if lock == nil {
+		return false
+	}
+	v, found, ok := r.kv.lookup(lock)
+	if !ok {
+		return false
+	}
+	if !found || !bytes.Equal(v, id[:]) {
+		return true
+	}
+	n := t.stats.Band(b)
+	if n.BlockedKeyCount == 0 {
+		r.err = fmt.Errorf("consumer %d releases an ordering key, and its counts hold none", c.id)
+		return false
+	}
+	r.cdel(lock)
+	n.BlockedKeyCount--
+	c.released[string(t.part)] = true
+	c.skips[string(t.part)] = nil
 	return true
 }
 
@@ -816,30 +838,47 @@ func (r *streamRun) syncWait(c *runConsumer, t *runCTenant, wasWaiting bool, rem
 
 // moveWait deletes the key of t, a tenant of c, among the earliest waiting
 // events, when it had one, and writes its key at the time at, when it has
-// waiting events.
+// waiting events. A fenced tenant has no such key: its waiting events wait
+// for the end of the fence, and the time at stays in its counts alone.
 func (r *streamRun) moveWait(c *runConsumer, t *runCTenant, had, has bool, at int64) bool {
 	if had && has && at == t.stats.WaitDueAt {
 		return true
 	}
-	if had {
-		key, err := keyspace.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
-		if err != nil {
-			r.err = err
-			return false
-		}
-		r.cdel(key)
-		c.waitDue.Remove(key)
+	if had && !r.dropWait(c, t) {
+		return false
 	}
 	t.stats.WaitDueAt = 0
 	if !has {
 		return true
 	}
-	key, err := keyspace.ConsumerWaitDueKey(c.id, at, t.tenant)
+	t.stats.WaitDueAt = at
+	if r.fenced(t.tenant) {
+		return true
+	}
+	return r.putWait(c, t)
+}
+
+// dropWait deletes the key of t, a tenant of c with waiting events, among
+// the earliest waiting events.
+func (r *streamRun) dropWait(c *runConsumer, t *runCTenant) bool {
+	key, err := keyspace.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
 	if err != nil {
 		r.err = err
 		return false
 	}
-	t.stats.WaitDueAt = at
+	r.cdel(key)
+	c.waitDue.Remove(key)
+	return true
+}
+
+// putWait writes the key of t, a tenant of c with waiting events, among the
+// earliest waiting events, at the time of its earliest waiting event.
+func (r *streamRun) putWait(c *runConsumer, t *runCTenant) bool {
+	key, err := keyspace.ConsumerWaitDueKey(c.id, t.stats.WaitDueAt, t.tenant)
+	if err != nil {
+		r.err = err
+		return false
+	}
 	r.cput(key, []byte{})
 	c.waitDue.Insert(key, []byte{})
 	return true
@@ -1237,13 +1276,3 @@ func (r *streamRun) detach(id uint64) (done bool) {
 		pos = next
 	}
 }
-
-// onTenantFenced is called in the decision of an entry that sets a new
-// fence of the tenant t, with the run of the entry, before the run gives its
-// mutations. The deliveries of the Consumers of the shard do not depend on
-// the fences of the tenants, so the fence changes no state of them.
-func (cs *consumers) onTenantFenced(_ *streamRun, _ keyspace.Tenant) {}
-
-// onTenantUnfenced is called in the decision of an entry that removes the
-// fence of the tenant t, as onTenantFenced is.
-func (cs *consumers) onTenantUnfenced(_ *streamRun, _ keyspace.Tenant) {}

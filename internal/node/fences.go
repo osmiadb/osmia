@@ -1,19 +1,31 @@
 package node
 
 import (
+	"errors"
+	"uuid"
+
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // The fences of the tenants (FENCE TENANT) are keys of the State Machine of
 // the shard of each tenant. The Adjudicator of a term holds them in memory:
 // startTerm reads them from the state that the term starts on, and the
 // Adjudicator changes them as it appends the entries that change them, and
-// tells the node of each change (onShardTenantFenced,
-// onShardTenantUnfenced). The node reads them through the Adjudicator of
-// the shard, so it knows the fences of the shards that it leads alone.
+// tells the node of each change. The node reads them through the
+// Adjudicator of the shard, so it knows the fences of the shards that it
+// leads alone.
+//
+// The Adjudicator keeps the deliveries of the Consumers from a fenced
+// tenant itself. Extend extends no lease of a fenced tenant: it checks the
+// fence before the receipt, and its commit fails when the tenant is fenced
+// at the commit.
 
 // LookupTenantFence returns the fence of the tenant of the tenant type
 // typeID and the ID tenantID, and whether the tenant is fenced, as of the
@@ -65,9 +77,7 @@ func (n *Node) tenantShardUnits() []*shardUnit {
 // fenceChanged returns the FenceChanged of the Adjudicator of a term of sh.
 func (n *Node) fenceChanged(sh *shardUnit) func(keyspace.Tenant, bool) {
 	return func(t keyspace.Tenant, fenced bool) {
-		if fenced {
-			n.onShardTenantFenced(sh, t)
-		} else {
+		if !fenced {
 			n.onShardTenantUnfenced(sh, t)
 		}
 	}
@@ -88,4 +98,30 @@ func (n *Node) loadFences(sh *shardUnit) (map[keyspace.Tenant]keyspace.TenantFen
 		err = cerr
 	}
 	return fences, err
+}
+
+// tenantFenced returns the TENANT_FENCED error of a request without a
+// fence_token of the tenant tn, which is fenced with the fence ID fenceID,
+// with the name of the tenant type of tn in the last catalog of Meta.
+func (n *Node) tenantFenced(tn tenant.Key, fenceID [16]byte) error {
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		return dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+	}
+	names, err := catalog.Scan(v.Scan).TenantTypeNames()
+	if err = errors.Join(err, v.Close()); err != nil {
+		return err
+	}
+	typeName, ok := names[catalog.ObjectID(tn.TypeID())]
+	if !ok {
+		return errors.New("the tenant type of a fenced tenant has no name in the catalog")
+	}
+	id, _ := tn.Get()
+	return dberr.New(reasons.TenantFenced, "the tenant is fenced, so the request runs only with the fence_token of the fence, which it cannot carry; send it again after UNFENCE TENANT",
+		//msgcheck:allow the name of a tenant type is the name of an object
+		dberr.Field(reasons.MetadataTenantType, typeName),
+		//msgcheck:allow the metadata tenant holds the tenant ID of the request
+		dberr.Field(reasons.MetadataTenant, id),
+		//msgcheck:allow the fence ID is the public ID of a fence, which system.tenant_fences shows
+		dberr.Field(reasons.MetadataFenceId, uuid.UUID(fenceID).String()))
 }

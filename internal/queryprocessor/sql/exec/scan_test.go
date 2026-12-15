@@ -214,7 +214,7 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 
 // evalBitmapExpr preserves NULL elements in IN lists (for 3-valued NOT), sets
 // NullOperand for NULL has_any/has_all arguments, and falls back to
-// access.BitmapAllRows when evaluating a fixed expression fails at runtime.
+// scanplan.BitmapAllRows when evaluating a fixed expression fails at runtime.
 func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	r := &run{acct: acct}

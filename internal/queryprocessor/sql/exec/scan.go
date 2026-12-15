@@ -202,7 +202,7 @@ func arrayValues(x *bind.Expr, left []types.Value, env *bind.Env, acct func() *a
 // evalBitmapExpr evaluates all fixed bound expressions in a planned BitmapExpr
 // tree into an access.BitmapExpr ready for access.EvalBitmap. If evaluating a
 // fixed expression fails at runtime (and the statement account has not failed),
-// that leaf falls back to access.BitmapAllRows so per-row WHERE evaluation
+// that leaf falls back to scanplan.BitmapAllRows so per-row WHERE evaluation
 // preserves short-circuit error semantics.
 func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (*access.BitmapExpr, error) {
 	fallback := func(leaf *plan.BitmapExpr) (*access.BitmapExpr, error) {

@@ -432,6 +432,11 @@ type MultiView struct {
 	cross bool
 	byID  map[string]*shardSnap
 	all   []*shardSnap
+	// taken is the time of the query: the latest leader time that a
+	// snapshot of all was taken at. Each shard reads its leader time after
+	// it opens its view, so taken is at or after the time of each commit
+	// and of each visible event that the query reads.
+	taken time.Time
 
 	snapshots *Snapshots
 	snapEntry *Snapshot
@@ -477,7 +482,7 @@ func (mv *MultiView) ShardViews() []exec.ShardView {
 			router: mv.router, ctx: mv.ctx, cancel: mv.cancel,
 			meta: mv.meta, global: mv.global, shared: mv.shared,
 			dataShards: []*shardSnap{sn}, only: sn, cross: mv.cross,
-			byID: mv.byID, all: mv.all,
+			byID: mv.byID, all: mv.all, taken: mv.taken,
 			snapshots: mv.snapshots, catalog: mv.catalog, catalogs: mv.catalogs,
 			tableType: maps.Clone(mv.tableType),
 			acct:      acct,
@@ -527,6 +532,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			meta:      metaSnap,
 			byID:      map[string]*shardSnap{metaSnap.id: metaSnap},
 			all:       []*shardSnap{metaSnap},
+			taken:     metaSnap.taken,
 			snapshots: p.snapshots,
 			catalog:   catVer,
 			catalogs:  p.catalogs,
@@ -647,6 +653,11 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		if ref != nil {
 			mv.all = append(mv.all, ref)
 			mv.shared = ref
+		}
+		for _, snap := range mv.all {
+			if snap.taken.After(mv.taken) {
+				mv.taken = snap.taken
+			}
 		}
 		if global, ok := mv.byID[p.router.Global().ID()]; ok {
 			mv.global = global
@@ -2163,7 +2174,7 @@ func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 	return false
 }
 func (mv *MultiView) Tenant() tenant.Key                                       { return mv.acct.Request().Tenant() }
-func (mv *MultiView) Time() time.Time                                          { return mv.meta.taken }
+func (mv *MultiView) Time() time.Time                                          { return mv.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string)                {}
 func (mv *MultiView) UseType(catalog.ObjectID, string, string)                 {}
 func (mv *MultiView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}

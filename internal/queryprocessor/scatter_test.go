@@ -308,12 +308,26 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 
 func newMultiEnv(t testing.TB) *multiEnv {
 	t.Helper()
+	return newMultiEnvClocks(t, nil)
+}
+
+// newMultiEnvClocks returns a multiEnv whose shard with the ID id runs on
+// the clock clocks[id], and on the clock of the env when clocks has none.
+// Meta and the Processor of the queries run on the clock of the env.
+func newMultiEnvClocks(t testing.TB, clocks map[string]clock.Clock) *multiEnv {
+	t.Helper()
 	clk := &fixedClock{t0}
+	clockOf := func(id string) clock.Clock {
+		if c, ok := clocks[id]; ok {
+			return c
+		}
+		return clk
+	}
 	m := newRecordedMetrics()
 	catalogs := catalog.NewVersions()
 
 	meta := openShardNode(t, shardmap.MetaID, clk, nil, catalogs)
-	global := openShardNode(t, shardmap.GlobalID, clk, nil, nil)
+	global := openShardNode(t, shardmap.GlobalID, clockOf(shardmap.GlobalID), nil, nil)
 	dataIDs := shardmap.DefaultDataShardIDs()
 	dataShards := make([]*instrumentedShard, len(dataIDs))
 	byID := map[string]*instrumentedShard{
@@ -322,7 +336,7 @@ func newMultiEnv(t testing.TB) *multiEnv {
 	}
 	allShards := []*instrumentedShard{meta, global}
 	for i, id := range dataIDs {
-		sh := openShardNode(t, id, clk, nil, nil)
+		sh := openShardNode(t, id, clockOf(id), nil, nil)
 		dataShards[i] = sh
 		byID[id] = sh
 		allShards = append(allShards, sh)
@@ -2249,6 +2263,129 @@ func TestACrossTenantQueryOfASharedTableTakesItsSnapshotsAgainAfterAWrite(t *tes
 		}
 		if n := e.router.global.viewsOpened.Load(); n != 0 {
 			t.Errorf("the CROSS TENANT query opened %d snapshots of the Global Shard, want none", n)
+		}
+	}
+}
+
+// queryNow runs sql, whose first column is NOW(), and whose other columns
+// are BOOL, and returns the NOW() of the first row. It fails t when a row
+// has another NOW(), or a column that is not true.
+func queryNow(t *testing.T, e *multiEnv, tn tenant.Key, sql string) time.Time {
+	t.Helper()
+	got, err := runQueryResult(t.Context(), e.query, tn, sql)
+	if err != nil {
+		t.Fatalf("query %q: %v", sql, err)
+	}
+	if len(got.Rows) == 0 {
+		t.Fatalf("query %q gives no row", sql)
+	}
+	now := got.Rows[0][0].AsTimestamp().Micros()
+	for _, row := range got.Rows {
+		if m := row[0].AsTimestamp().Micros(); m != now {
+			t.Fatalf("query %q gives NOW() %v and %v in one result", sql, time.UnixMicro(now).UTC(), time.UnixMicro(m).UTC())
+		}
+		for i, v := range row[1:] {
+			if !v.AsBool() {
+				t.Errorf("query %q gives false in the column %d of the row %v", sql, i+2, row)
+			}
+		}
+	}
+	return time.UnixMicro(now).UTC()
+}
+
+// A Query without a tenant over Meta and the Global Shard takes its time
+// from the clock of the Global Shard when that clock is ahead of the clock of
+// Meta: NOW() is at or after the commit of each event that it reads.
+func TestAQueryOverShardsTakesTheTimeOfTheGlobalShardWhenItIsAhead(t *testing.T) {
+	global := &fixedClock{t0.Add(time.Hour)}
+	e := newMultiEnvClocks(t, map[string]clock.Clock{shardmap.GlobalID: global})
+	e.ddl(step("CREATE STREAM ev (n INT64)"))
+	e.execShared(step("EMIT INTO ev (n) VALUES (1), (2)"))
+	now := queryNow(t, e, tenant.Key{}, "SELECT NOW(), _emitted_at <= NOW(), _visible_at <= NOW() FROM ev")
+	if leader := e.router.global.LeaderTime(); now.Before(leader) {
+		t.Errorf("NOW() is %v, before the leader time %v of the Global Shard", now, leader)
+	}
+}
+
+// A Query with a tenant over Meta and the Data Shard of the tenant takes its
+// time from the clock of that shard when that clock is ahead of the clock of
+// Meta.
+func TestAQueryOverShardsTakesTheTimeOfTheTenantShardWhenItIsAhead(t *testing.T) {
+	data := &fixedClock{t0.Add(time.Hour)}
+	const sid = "shard_2"
+	e := newMultiEnvClocks(t, map[string]clock.Clock{sid: data})
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE STREAM tev (tn tk_string, n INT64) TENANT KEY (tn)"))
+	tnStr := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)[sid][0]
+	e.execTenant(tnStr, step("EMIT INTO tev (n) VALUES (1), (2)"))
+	tn, err := tkString(e.query, tnStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := queryNow(t, e, tn, "SELECT NOW(), _emitted_at <= NOW(), _visible_at <= NOW() FROM tev")
+	if leader := e.router.byID[sid].LeaderTime(); now.Before(leader) {
+		t.Errorf("NOW() is %v, before the leader time %v of the Data Shard %s", now, leader, sid)
+	}
+}
+
+// A CROSS TENANT query over Data Shards whose clocks are ahead of the clock
+// of Meta by different times takes the latest leader time of its snapshots
+// in each row, also in an aggregate that runs on the views of ShardViews.
+func TestACrossTenantQueryTakesTheLatestTimeOfItsShards(t *testing.T) {
+	e := newMultiEnvClocks(t, map[string]clock.Clock{
+		"shard_1": &fixedClock{t0.Add(time.Hour)},
+		"shard_2": &fixedClock{t0.Add(2 * time.Hour)},
+	})
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE STREAM tev (tn tk_string, n INT64) TENANT KEY (tn)"))
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
+	var latest time.Time
+	for i, sh := range e.router.dataShards {
+		e.execTenant(byShard[sh.id][0], step(fmt.Sprintf("INSERT INTO items (id) VALUES (%d)", i+1)), step("EMIT INTO tev (n) VALUES (1)"))
+		if lt := sh.LeaderTime(); lt.After(latest) {
+			latest = lt
+		}
+	}
+	for _, sql := range []string{
+		"CROSS TENANT SELECT NOW(), _emitted_at <= NOW(), _visible_at <= NOW() FROM tev",
+		"CROSS TENANT SELECT NOW() FROM items",
+		"CROSS TENANT SELECT MIN(NOW()), MAX(NOW()) = MIN(NOW()), COUNT(*) = 8 FROM items",
+		"CROSS TENANT SELECT MIN(NOW()), MAX(NOW()) = MIN(NOW()) FROM items GROUP BY tn",
+	} {
+		if now := queryNow(t, e, tenant.Key{}, sql); !now.Equal(latest) {
+			t.Errorf("query %q gives NOW() %v, want the latest leader time %v of the Data Shards", sql, now, latest)
+		}
+	}
+}
+
+// Each view of ShardViews has the time of the MultiView that returns it, so
+// each shard of a CROSS TENANT query runs at one time.
+func TestShardViewsHaveTheTimeOfTheirQuery(t *testing.T) {
+	e := newMultiEnv(t)
+	var snaps []*shardSnap
+	byID := map[string]*shardSnap{}
+	for _, sh := range e.router.DataShards() {
+		sn, err := openShardSnapshot(t.Context(), sh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sn.closeView(errQueryEnded)
+		byID[sh.ID()] = sn
+		snaps = append(snaps, sn)
+	}
+	mv := &MultiView{
+		router: e.router, ctx: t.Context(), cross: true, byID: byID, dataShards: snaps, all: snaps,
+		taken: t0.Add(time.Hour), tableType: map[catalog.ObjectID]uint64{},
+		acct: account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }),
+	}
+	views := mv.ShardViews()
+	if len(views) != len(snaps) {
+		t.Fatalf("ShardViews gives %d views, want %d", len(views), len(snaps))
+	}
+	for i, v := range views {
+		if got := v.Txn.Time(); !got.Equal(mv.Time()) {
+			t.Errorf("the view of %s has the time %v, want the time %v of the query", snaps[i].id, got, mv.Time())
 		}
 	}
 }

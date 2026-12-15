@@ -95,15 +95,18 @@ type pauseStream struct{ life, worker, conn int }
 func (c *txChecker) checkPauses() {
 	controls := map[string][]ConsumeRecord{}
 	for _, rc := range c.consumes {
-		if rc.Kind == ConsumeControl && rc.Control != nil {
+		// PAUSE SCHEDULE stops the firing alone, and not the deliveries: the
+		// checks of the Schedules check it (checkSchedulePauses).
+		if rc.Kind == ConsumeControl && rc.Control != nil && rc.Control.Kind != kindSchedule {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}
 	spans := map[string][]settledSpan{}
 	var windows []*pauseWindow
 	for _, target := range slices.Sorted(maps.Keys(controls)) {
-		ws, ss := c.checkControls(target, controls[target])
+		ws, ss, unchanged := c.checkControls("EV-10", target, controls[target])
 		windows, spans[target] = append(windows, ws...), ss
+		c.consumers.scenes[ScenePauseUnchanged] += unchanged
 	}
 	c.checkPauseStats(spans)
 	if len(windows) == 0 {
@@ -114,17 +117,19 @@ func (c *txChecker) checkPauses() {
 }
 
 // checkControls checks the answers of the PAUSEs and the RESUMEs recs of the
-// target target, in the order of their records, and returns the windows of
-// the target and the spans in which it has a known state.
-func (c *txChecker) checkControls(target string, recs []ConsumeRecord) ([]*pauseWindow, []settledSpan) {
+// target target, in the order of their records, and reports each answer
+// that breaks the rules of the comment of the checks of the pauses as a
+// violation of inv. It returns the windows of the target, the spans in
+// which it has a known state, and the number of the answers with changed
+// false that the rules expect.
+func (c *txChecker) checkControls(inv, target string, recs []ConsumeRecord) (windows []*pauseWindow, spans []settledSpan, unchanged uint64) {
 	known, paused := true, false
-	var windows []*pauseWindow
 	var open *pauseWindow
 	first := settledSpan{to: math.MaxInt}
 	for _, rc := range recs {
 		first.to = min(first.to, rc.Control.Invoked)
 	}
-	spans := []settledSpan{first}
+	spans = []settledSpan{first}
 	for k, rc := range recs {
 		r := rc.Control
 		overlaps := false
@@ -135,13 +140,13 @@ func (c *txChecker) checkControls(target string, recs []ConsumeRecord) ([]*pause
 		switch r.Outcome {
 		case OK:
 			if r.Count != 0 {
-				c.add("EV-10", "record %d of the Consumers is %s %s %s, which succeeded with the count %d, and a statement that changes a state has the count 0", rc.Index, r.Action, r.Kind, target, r.Count)
+				c.add(inv, "record %d of the Consumers is %s %s %s, which succeeded with the count %d, and a statement that changes a state has the count 0", rc.Index, r.Action, r.Kind, target, r.Count)
 			}
 			if known && !overlaps {
 				if want := paused != pause; r.Changed != want {
-					c.add("EV-10", "record %d of the Consumers is %s %s %s, which succeeded with changed %t, and the target was %s before it", rc.Index, r.Action, r.Kind, target, r.Changed, describePause(paused))
+					c.add(inv, "record %d of the Consumers is %s %s %s, which succeeded with changed %t, and the target was %s before it", rc.Index, r.Action, r.Kind, target, r.Changed, describePause(paused))
 				} else if !r.Changed {
-					c.consumers.scenes[ScenePauseUnchanged]++
+					unchanged++
 				}
 			}
 			known, paused = !overlaps, pause
@@ -175,7 +180,7 @@ func (c *txChecker) checkControls(target string, recs []ConsumeRecord) ([]*pause
 			spans = append(spans, s)
 		}
 	}
-	return windows, spans
+	return windows, spans, unchanged
 }
 
 // describePause returns the state of a target that paused says.

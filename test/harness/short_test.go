@@ -3,6 +3,7 @@ package harness_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -180,6 +181,9 @@ func checkShortRunScenes(t *testing.T, servers, all harness.Scenes) {
 	}
 	if missing := servers.Missing(harness.SkipSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the fixed seeds on a server", missing)
+	}
+	if missing := all.Missing(slices.Concat(harness.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
+		t.Errorf("the scenes %v of the Schedules did not happen in the runs of the faults of the fixed seeds", missing)
 	}
 }
 

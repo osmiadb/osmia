@@ -1077,6 +1077,15 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	for id, q := range ch.queues {
 		cc.queues[uint64(id)], cc.defs[uint64(id)] = q, queueAsConsumer(q)
 	}
+	for name, id := range ch.scheduleNames {
+		cc.names[uint64(id)] = name
+	}
+	for id, d := range ch.schedules {
+		// The ticks of a Schedule wait for their deliveries as the events of
+		// a Queue without TENANT KEY do.
+		q := scheduleQueue(d)
+		cc.queues[uint64(id)], cc.defs[uint64(id)] = q, queueAsConsumer(q)
+	}
 	if i >= 0 {
 		c.countAlterScene(i)
 	}
@@ -2692,6 +2701,11 @@ func consumerRead(s syntax.Statement) (consumer string, ok bool) {
 		return "", false
 	}
 	if f, isFunc := q.Selects[0].From.First.(*syntax.TableFunc); isFunc {
+		if f.Name.Name == "unsettled_events" && len(f.Args) == 1 {
+			// The checks of the Schedules check the reads of the ticks
+			// (checkTickReads).
+			return "", true
+		}
 		if f.Name.Name != "dead_letters" || len(f.Args) != 1 {
 			return "", false
 		}

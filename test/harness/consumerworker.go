@@ -179,8 +179,13 @@ type DeliveryRecord struct {
 	DeliverCount  uint64 `json:"deliver_count"`
 	RedriveCount  uint64 `json:"redrive_count,omitempty"`
 	AckWaitMicros int64  `json:"ack_wait_micros"`
-	// Tag is the tag at the start of the payload of the event.
+	// Tag is the tag at the start of the payload of the event, or the tag
+	// of a tick of a Schedule (tickTag).
 	Tag string `json:"tag"`
+	// Trigger and ScheduledAt are _trigger and _scheduled_at of a tick of a
+	// Schedule, in microseconds since the Unix epoch.
+	Trigger     string `json:"trigger,omitempty"`
+	ScheduledAt int64  `json:"scheduled_at,omitempty"`
 }
 
 // SettleRecord is a lone settlement that a worker sent: its action, where
@@ -273,6 +278,12 @@ type consumeConn struct {
 // every tenant for "", with consumerWindow credits, and starts its reader.
 // The stream ends at once when the server does not answer.
 func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int) (*consumeConn, error) {
+	return openConsumeWith(ctx, db, consumer, oneTenant, n, consumerWindow)
+}
+
+// openConsumeWith opens a stream of Consume as openConsume does, with
+// credits credits in place of consumerWindow.
+func openConsumeWith(ctx context.Context, db osmiav1connect.DatabaseServiceClient, consumer, oneTenant string, n int, credits uint32) (*consumeConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	stream, err := db.Consume(ctx)
 	if err != nil {
@@ -282,7 +293,7 @@ func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, c
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
 	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer, Tenant: requestTenant(oneTenant)}}}
 	if err := stream.Send(init); err == nil {
-		c.credit(consumerWindow)
+		c.credit(credits)
 	}
 	c.reader = testworkers.Start(1, func(int) error {
 		for {
@@ -596,6 +607,9 @@ func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: deliveryTenant(msg),
 		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
 		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: payloadTag(deliveredPayload(msg)),
+	}
+	if msg.GetTrigger() != "" {
+		d.Tag, d.Trigger, d.ScheduledAt = tickTag(msg.GetEventId()), msg.GetTrigger(), msg.GetScheduledAt().AsTime().UnixMicro()
 	}
 	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d, OneTenant: cw.oneTenant})
 }

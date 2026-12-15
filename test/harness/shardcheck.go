@@ -651,6 +651,12 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				case logentry.TablePut:
 					checkKey(sid, mut.Key, where)
 				case logentry.TableDelete:
+					if e.CatalogVersion > 0 && bytes.HasPrefix(mut.Key, keys.ScheduleState.Tag()) {
+						// The sync of the drop of a Schedule deletes the state
+						// of its firing on every Data Shard; a shard that does
+						// not hold the key keeps nothing.
+						continue
+					}
 					checkKey(sid, mut.Key, where)
 				case logentry.StreamAppend:
 					for _, raw := range mut.Events {
@@ -668,7 +674,9 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 //   - Data Shard catalog sync entries carry strictly increasing CatalogVersion <= metaCatalogVer
 //     and mutate only catalog keys, the TableDeleteRange spans of dropped
 //     tables and of the keys that a change of a definition takes away, the
-//     and the StreamDelete of a dropped Stream.
+//     StreamDelete of a dropped Stream, the delete of the state of the
+//     firing of a dropped Schedule, and the state of the firing of a
+//     Schedule on the Global Shard.
 //   - A Data Shard op starting after a CREATE TABLE succeeded, or carrying
 //     x-osmia-min-catalog-version, never fails with OBJECT_NOT_FOUND of a
 //     table unless a DROP TABLE, or an ALTER TABLE ... RENAME TO that took the
@@ -714,11 +722,17 @@ func CheckCatalogSync(frames []commitlog.FrameEntry, ops []Op) []Violation {
 			for _, mut := range e.Mutations {
 				switch m := mut.(type) {
 				case logentry.TablePut:
-					if !logentry.ChangesCatalog(m) {
+					// The sync of a change that ends the rule of a Schedule, or
+					// pauses it, counts the scheduled times of the rule on the
+					// Global Shard.
+					liquidates := fe.ShardID == shardmap.GlobalID && bytes.HasPrefix(m.Key, keys.ScheduleState.Tag())
+					if !logentry.ChangesCatalog(m) && !liquidates {
 						vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d wrote non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
 				case logentry.TableDelete:
-					if !logentry.ChangesCatalog(m) {
+					// The sync of the drop of a Schedule deletes the state of
+					// its firing.
+					if !logentry.ChangesCatalog(m) && !bytes.HasPrefix(m.Key, keys.ScheduleState.Tag()) {
 						vs = append(vs, shardViolation("SH-3", "catalog sync entry on %q at LSN %d deleted non-catalog key %x", fe.ShardID, fe.LSN, m.Key))
 					}
 				case logentry.TableDeleteRange:
@@ -995,6 +1009,13 @@ func buildEpochCommits(frames []commitlog.FrameEntry) (commits []Commit, shardOf
 		}
 		if e.CatalogVersion > 0 {
 			shardCatalog[fe.ShardID] = e.CatalogVersion
+			if fe.ShardID == shardmap.GlobalID && changesSchedules(e) {
+				// The Global Shard fires the Schedules of its own copy of the
+				// catalog, and the entry that catches it up counts the
+				// scheduled times of a rule that the change ends: the checks
+				// of the Schedules read it (schedulecheck.go).
+				dataItems = append(dataItems, tagged{epoch: e.CatalogVersion, order: idx, fe: fe})
+			}
 			continue
 		}
 		dataItems = append(dataItems, tagged{epoch: shardCatalog[fe.ShardID], order: idx, fe: fe})

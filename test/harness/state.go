@@ -86,6 +86,9 @@ func ruleViolations(m Model) []Violation {
 			case *catalog.Queue:
 				// A Queue keeps its events as a Stream does.
 				streams[id] = &catalog.Stream{ID: d.ID, Schema: d.Schema}
+			case *catalog.Schedule:
+				// A Schedule keeps its ticks as a Queue keeps its events.
+				streams[id] = &catalog.Stream{ID: d.ID}
 			case *catalog.NominalType:
 				nomTypes[id] = d
 			}
@@ -703,7 +706,7 @@ func decodeState(m Model) (decodedState, []Violation) {
 				continue
 			}
 			switch d.(type) {
-			case *catalog.Stream, *catalog.Queue:
+			case *catalog.Stream, *catalog.Queue, *catalog.Schedule:
 				streams[id] = value
 				continue
 			}
@@ -726,16 +729,18 @@ func decodeState(m Model) (decodedState, []Violation) {
 				typeNames[target.ID] = name
 				continue
 			}
-			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue) {
+			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule) {
 				streamNames[target.ID] = name
 				continue
 			}
-		case isStreamKey(k), isConsumerKey(k):
+		case isStreamKey(k), isConsumerKey(k), bytes.HasPrefix(k, keys.ScheduleState.Tag()):
 			// The keys of the events hold the times and the positions that
 			// the server gives the events when it commits them, and the keys
 			// of the Consumers the deliveries, which only the run makes. The
-			// checks of the Streams and of the Consumers follow them through
-			// the entries.
+			// state of the firing of a Schedule holds the times that the
+			// clock of the run passed. The checks of the Streams, of the
+			// Consumers, and of the Schedules follow them through the
+			// entries.
 			continue
 		case isColumnarKey(k):
 			// The keys of the projection of the tables are local to each

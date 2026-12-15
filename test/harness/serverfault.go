@@ -88,6 +88,9 @@ type serverRun struct {
 	// Consumer, settle them, and move the clock of the server one step at a
 	// time.
 	drive func(ctx context.Context, s scriptServer) error
+	// reads, when it is not nil, gives more requests that each life without
+	// load sends after the reads of every table of the load.
+	reads func() []txOp
 }
 
 // scriptServer is the server of the life with the load of a run with a
@@ -99,6 +102,12 @@ type scriptServer struct {
 	ctl    *control
 	rec    *recorder
 	worker int
+	// kill ends the server process with SIGKILL. jumped counts a jump of
+	// the clock of the server that the drive made, as a clock fault of the
+	// run, and scenes holds the scenes that the drive counts.
+	kill   func() error
+	jumped func()
+	scenes Scenes
 }
 
 // serverLife is one life of a run on a server.
@@ -328,6 +337,9 @@ type serverLives struct {
 	killed bool
 	// liveChanged holds an in-life file bit-flip applied after server_started.
 	liveChanged *engineChange
+	// driveJumps is the number of the jumps of the clock that the drive of
+	// the run made.
+	driveJumps int
 }
 
 // reads returns the reads of the life life after the load. After a kill, a
@@ -336,6 +348,9 @@ func (l *serverLives) reads(life int) []txOp {
 	ops := l.plan.finalReads()
 	if l.killed {
 		ops = append(ops, promoteOps(life, l.plan.tenants)...)
+	}
+	if l.run.reads != nil {
+		ops = append(ops, l.run.reads()...)
 	}
 	return ops
 }
@@ -441,6 +456,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 		}
 		l.logLines = append(l.logLines, stop.Lines...)
 		jumps += made
+		ends.starts = append(ends.starts, life.clockAt)
 		res.Scenes.Add(clockScenes(life.clock[:min(made, len(life.clock))], res.History))
 		for _, j := range life.clock[:min(made, len(life.clock))] {
 			if j.By < 0 {
@@ -870,7 +886,11 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			return 0, err
 		}
 		if l.run.drive != nil && !l.exited(p) {
-			if err := l.run.drive(ctx, scriptServer{addr: p.addr, ctl: p.control, rec: l.rec, worker: l.driver() + 1}); err != nil {
+			srv := scriptServer{
+				addr: p.addr, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
+				kill: func() error { return p.signal(syscall.SIGKILL) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
+			}
+			if err := l.run.drive(ctx, srv); err != nil {
 				return 0, err
 			}
 		}
@@ -915,9 +935,9 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 		}
 	}
 	if !fault {
-		return 0, nil
+		return l.driveJumps, nil
 	}
-	return 0, l.fill(ctx, p, life, injected)
+	return l.driveJumps, l.fill(ctx, p, life, injected)
 }
 
 // fill sends the batches after the workers of the load to the server

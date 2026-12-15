@@ -38,7 +38,7 @@ func syntaxErrors() []syntaxError {
 		{what: "a statement that ends after WHERE", sql: "SELECT * FROM accounts WHERE", at: len("SELECT * FROM accounts WHERE")},
 		{what: "a token after the end of the statement", sql: head + " '" + markerSQLLiteral + "'", at: len(head) + 1},
 		{what: "a lock of the rows", sql: "SELECT * FROM accounts FOR UPDATE", at: len("SELECT * FROM accounts ")},
-		{what: "a choice of an isolation level", sql: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", at: 0},
+		{what: "a choice of an isolation level", sql: "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", at: len("SET ")},
 		{what: "a word that is not a statement", sql: "SELEC * FROM accounts", at: 0},
 		{what: "two comparisons without parentheses", sql: "SELECT * FROM accounts WHERE id < 1 < 2", at: len("SELECT * FROM accounts WHERE id < 1 ")},
 	}

@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // ErrClosed is in the chain of the error of Views after the Machine closed.
@@ -388,7 +387,7 @@ func (v *Views) heldView(lsn logentry.LSN) (*View, error) {
 // holds storeMu for reading, and mu.
 func (v *Views) holdFiles() colpart.Snapshot {
 	snap := v.cols.Snapshot()
-	if testport.Enabled && testport.Defect(defectUnlinkedWhilePinned) {
+	if defectOn(defectUnlinkedWhilePinned) {
 		snap.Close()
 	}
 	return snap

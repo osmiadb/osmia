@@ -40,6 +40,7 @@ func TestAQueryReadsASystemViewInItsModes(t *testing.T) {
 		"streams":          {none: true},
 		"queues":           {none: true},
 		"consumers":        {none: true},
+		"schedules":        {none: true},
 		"server":           {none: true},
 		"table_stats":      {none: true},
 		"stream_stats":     {none: true},
@@ -86,7 +87,7 @@ func TestATransactionReadsNoSystemView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, view := range []string{"schemas", "tables", "table_stats", "table_tenants", "consumer_tenants", "queue_tenants", "server"} {
+	for _, view := range []string{"schemas", "tables", "table_stats", "table_tenants", "consumer_tenants", "queue_tenants", "schedules", "server"} {
 		for _, sql := range []string{
 			"SELECT * FROM system." + view,
 			"SELECT 1 WHERE 1 IN (SELECT 1 FROM system." + view + ")",

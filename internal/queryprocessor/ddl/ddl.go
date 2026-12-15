@@ -1,7 +1,7 @@
 // Package ddl writes the changes of the catalog that the DDL statements
 // make: the definitions and the names of the namespaces, the nominal types,
-// the tables, the Streams, the Queues, and the Consumers, in the keys of the
-// catalog.
+// the tables, the Streams, the Queues, the Consumers, and the Schedules, in
+// the keys of the catalog.
 //
 // Each function reads and writes through a Txn: the transaction of the
 // statement, which records the reads that decide its conflicts. A statement
@@ -23,6 +23,8 @@
 package ddl
 
 import (
+	"time"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -48,6 +50,11 @@ type Txn interface {
 	// Put writes value at key. The transaction keeps key and value, so the
 	// caller does not change them after the call.
 	Put(key, value []byte)
+	// PutOnCommit writes placeholder at key, as Put does, and makes the
+	// commit write the value that encode gives from the commit time in its
+	// place. encode gives a value of the length of placeholder. The
+	// statements of the transaction read placeholder.
+	PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error))
 	// Delete removes key.
 	Delete(key []byte)
 	// DeleteRange removes every key from lower up to upper: the keys at the
@@ -154,6 +161,11 @@ func checkColumnTypes(t *catalog.Table) error {
 // catalog, which grows by the change of the size of the definition, as
 // catalog.CheckGrowth checks. putDefinition writes nothing when a limit
 // fails.
+//
+// A Schedule with a time of catalog.AtCommitMicros goes through
+// PutOnCommit: the commit writes the definition with its commit time in
+// that time. The time is a fixed-size field, so the definition has the
+// size that the limits checked.
 func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	descriptor, err := catalog.EncodeDescriptor(d)
 	if err != nil {
@@ -177,6 +189,13 @@ func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	}
 	if err := catalog.CheckGrowth(before, after); err != nil {
 		return err
+	}
+	if s, ok := d.(*catalog.Schedule); ok && s.StampsAtCommit() {
+		s = s.Clone()
+		tx.PutOnCommit(key, descriptor, func(commitTime time.Time) ([]byte, error) {
+			return catalog.EncodeDescriptor(s.AtCommit(commitTime))
+		})
+		return nil
 	}
 	tx.Put(key, descriptor)
 	return nil

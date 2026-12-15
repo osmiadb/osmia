@@ -15,8 +15,8 @@ import (
 )
 
 // ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
-// Consumer, or token. The instance gives the IDs from 1 up, and never gives
-// an ID twice, also after the object is dropped. 0 is no object.
+// Consumer, Schedule, or token. The instance gives the IDs from 1 up, and
+// never gives an ID twice, also after the object is dropped. 0 is no object.
 type ObjectID uint64
 
 // NoNamespace is the namespace ID in the name key of a namespace. A namespace
@@ -41,6 +41,7 @@ const (
 	KindConsumer
 	KindType
 	KindQueue
+	KindSchedule
 )
 
 // String returns the name of the kind, such as "table".
@@ -58,6 +59,8 @@ func (k ObjectKind) String() string {
 		return "type"
 	case KindQueue:
 		return "queue"
+	case KindSchedule:
+		return "schedule"
 	}
 	return fmt.Sprintf("ObjectKind(%d)", uint8(k))
 }
@@ -123,6 +126,8 @@ func objectKindMessage(k ObjectKind) internalv1.ObjectKind {
 		return internalv1.ObjectKind_OBJECT_KIND_TYPE
 	case KindQueue:
 		return internalv1.ObjectKind_OBJECT_KIND_QUEUE
+	case KindSchedule:
+		return internalv1.ObjectKind_OBJECT_KIND_SCHEDULE
 	}
 	return internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED
 }
@@ -143,7 +148,9 @@ func objectKind(msg internalv1.ObjectKind) ObjectKind {
 		return KindType
 	case internalv1.ObjectKind_OBJECT_KIND_QUEUE:
 		return KindQueue
-	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED, internalv1.ObjectKind_OBJECT_KIND_SCHEDULE:
+	case internalv1.ObjectKind_OBJECT_KIND_SCHEDULE:
+		return KindSchedule
+	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
 	}
 	return 0
 }
@@ -178,7 +185,7 @@ func DecodeNameTarget(value []byte) (NameTarget, error) {
 
 func (t NameTarget) validate() error {
 	switch {
-	case t.Kind < KindNamespace || t.Kind > KindQueue:
+	case t.Kind < KindNamespace || t.Kind > KindSchedule:
 		return fmt.Errorf("the object has a kind that this build does not know")
 	case t.ID == 0:
 		return fmt.Errorf("the %s has the object ID 0", t.Kind)

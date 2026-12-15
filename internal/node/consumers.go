@@ -622,7 +622,7 @@ func kindName(k catalog.ObjectKind) string {
 		return "consumer"
 	case catalog.KindQueue:
 		return "queue"
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindSchedule:
 	}
 	return "stream"
 }

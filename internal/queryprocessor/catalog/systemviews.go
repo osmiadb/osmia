@@ -95,10 +95,9 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 	switch v {
 	case systemviews.Schemas, systemviews.Types, systemviews.Tables,
 		systemviews.Columns, systemviews.Indexes, systemviews.Links, systemviews.Constraints,
-		systemviews.Streams, systemviews.Queues, systemviews.Consumers:
+		systemviews.Streams, systemviews.Queues, systemviews.Consumers, systemviews.Schedules:
 		return metaOnly
-	case systemviews.Roles, systemviews.Grants, systemviews.Tokens, systemviews.TokenIssuers,
-		systemviews.Schedules:
+	case systemviews.Roles, systemviews.Grants, systemviews.Tokens, systemviews.TokenIssuers:
 		return notBuilt(metaOnly)
 	case systemviews.Server:
 		return nodeState

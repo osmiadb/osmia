@@ -9,7 +9,7 @@ import (
 )
 
 // Descriptor is the definition of one object: a *Namespace, a *NominalType, a
-// *Table, a *Stream, a *Queue, or a *Consumer.
+// *Table, a *Stream, a *Queue, a *Consumer, or a *Schedule.
 type Descriptor interface {
 	// Object returns the kind and the ID of the object.
 	Object() NameTarget
@@ -437,8 +437,10 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 		msg.Kind = &internalv1.Descriptor_NominalType{NominalType: nominalTypeMessage(d)}
 	case *Queue:
 		msg.Kind = &internalv1.Descriptor_Queue{Queue: queueMessage(d)}
+	case *Schedule:
+		msg.Kind = &internalv1.Descriptor_Schedule{Schedule: scheduleMessage(d)}
 	default:
-		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *NominalType, *Table, *Stream, *Queue, and *Consumer", d)
+		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *NominalType, *Table, *Stream, *Queue, *Consumer, and *Schedule", d)
 	}
 	value, err := marshal(&msg)
 	if err != nil {
@@ -754,6 +756,8 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 		d = q
 	case *internalv1.Descriptor_Consumer:
 		d = consumer(id, kind.Consumer)
+	case *internalv1.Descriptor_Schedule:
+		d = schedule(id, kind.Schedule)
 	case *internalv1.Descriptor_NominalType:
 		nt, err := nominalType(id, kind.NominalType)
 		if err != nil {

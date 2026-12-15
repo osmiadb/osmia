@@ -745,6 +745,12 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return Result{}, ddl.AlterConsumer(tx, p.Full, p.Def)
 	case *plan.DropConsumer:
 		return Result{}, ddl.DropConsumer(tx, p.Namespace, p.Name, p.ID)
+	case *plan.CreateSchedule:
+		return r.createSchedule(p)
+	case *plan.AlterSchedule:
+		return Result{}, ddl.AlterSchedule(tx, p.Full, p.Def)
+	case *plan.DropSchedule:
+		return Result{}, ddl.DropSchedule(tx, p.Namespace, p.Name, p.ID)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

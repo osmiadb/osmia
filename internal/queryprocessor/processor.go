@@ -1027,7 +1027,7 @@ func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error
 		if c, ok := desc.(*catalog.Consumer); ok {
 			return reachesShared(c.Stream, cat)
 		}
-	case catalog.KindNamespace, catalog.KindType:
+	case catalog.KindNamespace, catalog.KindType, catalog.KindSchedule:
 	}
 	return false, nil
 }

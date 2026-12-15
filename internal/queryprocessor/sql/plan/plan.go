@@ -44,7 +44,8 @@ import (
 // *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
 // *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
-// *CreateConsumer, *AlterConsumer, *DropConsumer, or *Nothing.
+// *CreateConsumer, *AlterConsumer, *DropConsumer, *CreateSchedule,
+// *AlterSchedule, *DropSchedule, or *Nothing.
 type Plan interface {
 	planned()
 }
@@ -341,6 +342,12 @@ func build(s bind.Statement) Plan {
 		return &AlterConsumer{*s}
 	case *bind.DropConsumer:
 		return &DropConsumer{*s}
+	case *bind.CreateSchedule:
+		return &CreateSchedule{*s}
+	case *bind.AlterSchedule:
+		return &AlterSchedule{*s}
+	case *bind.DropSchedule:
+		return &DropSchedule{*s}
 	case *bind.Nothing:
 		return &Nothing{}
 	}

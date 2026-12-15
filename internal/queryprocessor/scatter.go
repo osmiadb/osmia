@@ -861,6 +861,11 @@ func (b *metaBindView) Truncated(*catalog.Table, tenant.Key)                    
 func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.Key) bool           { return false }
 func (b *metaBindView) CatalogBytes() (int64, error)                             { b.mv.wroteOnce(); return 0, b.mv.wrote() }
 func (b *metaBindView) TenantTypes() (int, error)                                { b.mv.wroteOnce(); return 0, b.mv.wrote() }
+
+// PutOnCommit does not write, as Put does not.
+func (b *metaBindView) PutOnCommit([]byte, []byte, func(time.Time) ([]byte, error)) {
+	b.mv.wroteOnce()
+}
 func (b *metaBindView) NewObjectID() (catalog.ObjectID, error) {
 	b.mv.wroteOnce()
 	return 0, b.mv.wrote()
@@ -2179,6 +2184,9 @@ func (mv *MultiView) UseTable(catalog.ObjectID, string, string)                {
 func (mv *MultiView) UseType(catalog.ObjectID, string, string)                 {}
 func (mv *MultiView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
 func (mv *MultiView) DeferDDLCheck(func(catalog.Reader) error)                 {}
+
+// PutOnCommit does not write, as Put does not.
+func (mv *MultiView) PutOnCommit([]byte, []byte, func(time.Time) ([]byte, error)) { mv.wroteOnce() }
 
 // UseColumns records nothing: a query does not commit.
 func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {

@@ -41,7 +41,8 @@
 // definitions.go the views of the namespaces, the types, the tables, and
 // the columns, indexes, links, and constraints of the tables, the Streams,
 // and the Queues, streams.go the views of the Streams, queues.go the views
-// of the Queues, and consumers.go the views of the Consumers.
+// of the Queues, consumers.go the views of the Consumers, and schedules.go
+// the views of the Schedules.
 package sysview
 
 import (
@@ -308,7 +309,7 @@ func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, s
 }
 
 func (handlers) Schedules(systemviews.View) systemviews.Reader[*Context, systemviews.SchedulesRow[types.Value]] {
-	return nil
+	return readSchedules
 }
 
 func (handlers) ScheduleStats(systemviews.View) systemviews.Reader[*Context, systemviews.ScheduleStatsRow[types.Value]] {

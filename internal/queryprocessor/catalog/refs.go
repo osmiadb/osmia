@@ -187,7 +187,7 @@ func (s StreamRef) ObjectType() string {
 		return ObjectQueue
 	case KindConsumer:
 		return ObjectConsumer
-	case KindNamespace, KindTable, KindStream, KindType:
+	case KindNamespace, KindTable, KindStream, KindType, KindSchedule:
 	}
 	return ObjectStream
 }

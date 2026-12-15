@@ -274,6 +274,18 @@ var defaultRules = Rules{
 		},
 		"adjudicator": {
 			Responsibility: Adjudicator,
+			MayUse: []string{
+				"adjudicator/internal/ring",
+				"adjudicator/internal/kvcache",
+				"commitrequest",
+				"format",
+			},
+		},
+		"adjudicator/internal/ring": {
+			Responsibility: Adjudicator,
+		},
+		"adjudicator/internal/kvcache": {
+			Responsibility: Adjudicator,
 			MayUse:         []string{"commitrequest", "format"},
 		},
 		"journal": {

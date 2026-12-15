@@ -1006,8 +1006,8 @@ func (r *smRun) beginSeal(ti int) error {
 		return nil
 	}
 	t := r.tables[ti]
-	if err := r.m.TrackProjection(t.id, t.typeID); err != nil {
-		return err
+	if ok, err := r.m.TrackProjection(t.id, t.typeID); err != nil || !ok {
+		return errors.Join(err, fmt.Errorf("TrackProjection of the table %d = %t, want it tracked", t.id, ok))
 	}
 	v, err := r.m.Views().View()
 	if err != nil {

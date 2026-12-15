@@ -229,3 +229,73 @@ func TestTheLatticeHashIsASumOfItems(t *testing.T) {
 		t.Fatal("the sums of different items are the same")
 	}
 }
+
+// TestTheCheckHoldsAfterAChangeOfTheColumns seals rows, and changes the
+// columns of the table: ADD COLUMN, DROP COLUMN, and ADD FIELD and DROP
+// FIELD of a Struct column. The sizes that the files hold are then not the
+// sizes of the rows now, and the projection still holds the rows. More rows
+// and a seal of them after the change keep the summary at one LSN, as on
+// two replicas that sealed different rows.
+func TestTheCheckHoldsAfterAChangeOfTheColumns(t *testing.T) {
+	const (
+		factsRow  = "INSERT INTO facts (id, v, s, d, ts) VALUES %s"
+		structRow = "INSERT INTO sfacts (id, v, st) VALUES %s"
+	)
+	for _, tc := range []struct {
+		name, alter string
+		// insert and row make the insert of rows before the change, and
+		// after make the insert after it, of the ID %[1]d.
+		insert, row, afterInsert, afterRow string
+	}{
+		{"add column", "ALTER TABLE facts ADD COLUMN w Nullable(INT64)",
+			factsRow, "(%[1]d, %[1]d, 's%[1]d', %[1]d.25, TIMESTAMP '2026-01-01T00:00:00Z')",
+			"INSERT INTO facts (id, v, s, d, ts, w) VALUES %s", "(%[1]d, %[1]d, 's%[1]d', %[1]d.25, TIMESTAMP '2026-01-01T00:00:00Z', %[1]d)"},
+		{"drop column", "ALTER TABLE facts DROP COLUMN s",
+			factsRow, "(%[1]d, %[1]d, 's%[1]d', %[1]d.25, TIMESTAMP '2026-01-01T00:00:00Z')",
+			"INSERT INTO facts (id, v, d, ts) VALUES %s", "(%[1]d, %[1]d, %[1]d.25, TIMESTAMP '2026-01-01T00:00:00Z')"},
+		{"add field", "ALTER TABLE sfacts ALTER COLUMN st ADD FIELD c Nullable(INT64)",
+			structRow, "(%[1]d, %[1]d, STRUCT(%[1]d AS a, %[1]d AS b))",
+			structRow, "(%[1]d, %[1]d, CAST(STRUCT(%[1]d AS a, %[1]d AS b, %[1]d AS c) AS Struct(a INT64, b Nullable(INT64), c Nullable(INT64))))"},
+		{"drop field", "ALTER TABLE sfacts ALTER COLUMN st DROP FIELD b",
+			structRow, "(%[1]d, %[1]d, STRUCT(%[1]d AS a, %[1]d AS b))",
+			structRow, "(%[1]d, %[1]d, STRUCT(%[1]d AS a))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := openColNode(t)
+			c.ddl("CREATE TABLE sfacts (tn tk_string, id INT64, v INT64, st Struct(a INT64, b Nullable(INT64)), PRIMARY KEY (id)) TENANT KEY (tn)")
+			tns, shards := c.tenants(1, true)
+			tn, sh := tns[0], shards[0]
+			insert := func(stmt, row string, lo, hi int) {
+				t.Helper()
+				var values []string
+				for id := lo; id < hi; id++ {
+					values = append(values, fmt.Sprintf(row, id))
+				}
+				c.exec(tn, fmt.Sprintf(stmt, strings.Join(values, ", ")))
+			}
+			insert(tc.insert, tc.row, 0, 100)
+			c.run()
+			if ps := parts(sh); len(ps) != 1 {
+				t.Fatalf("the shard has the files %v, want one", ps)
+			}
+			c.checkSummary("before the change", sh)
+			c.ddl(tc.alter)
+			if err := c.syncCatalog(); err != nil {
+				t.Fatal(err)
+			}
+			if check := c.checkSummary("after the change", sh); check.Projection.CpartRows != 100 {
+				t.Fatalf("after the change the files give %d rows, want 100", check.Projection.CpartRows)
+			}
+			insert(tc.afterInsert, tc.afterRow, 100, 200)
+			before := c.checkSummary("after more rows", sh)
+			c.run()
+			after := c.checkSummary("after a seal of more rows", sh)
+			if after.LSN != before.LSN || after.Summary != before.Summary {
+				t.Fatalf("a seal changed the summary at LSN %d (then %d)", after.LSN, before.LSN)
+			}
+			if after.Projection.CpartRows != 200 {
+				t.Fatalf("after the seal the files give %d rows, want 200", after.Projection.CpartRows)
+			}
+		})
+	}
+}

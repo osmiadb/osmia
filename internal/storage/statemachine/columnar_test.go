@@ -229,8 +229,8 @@ func (c *colModel) view() *statemachine.View {
 // of each tenant up to its highest Row ID.
 func (c *colModel) beginSeal(tenants ...string) *colStep {
 	c.t.Helper()
-	if err := c.m.TrackProjection(colTable, colType); err != nil {
-		c.t.Fatalf("TrackProjection: %v", err)
+	if ok, err := c.m.TrackProjection(colTable, colType); err != nil || !ok {
+		c.t.Fatalf("TrackProjection = %t, %v, want the table tracked", ok, err)
 	}
 	return &colStep{v: c.view(), targets: c.targets(tenants...)}
 }
@@ -1249,8 +1249,8 @@ func TestBuildsAndReadsRunWithApply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newColModel(t, vfs.NewMem())
 		c.put("a", 1, pks("r", 40)...)
-		if err := c.m.TrackProjection(colTable, colType); err != nil {
-			t.Fatal(err)
+		if ok, err := c.m.TrackProjection(colTable, colType); err != nil || !ok {
+			t.Fatalf("TrackProjection = %t, %v, want the table tracked", ok, err)
 		}
 		builds := make(chan *colStep)
 		stop := make(chan struct{})

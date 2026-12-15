@@ -82,7 +82,11 @@ import (
 // tenant and each chunk of 4,096 Row IDs, the LSN of the last entry that
 // wrote a Row ID of the chunk, from the LSN since which the table is
 // tracked. Apply writes no key for it. The install of a build reads it to
-// find the rows that changed after the View of the build.
+// find the rows that changed after the View of the build. It holds at most
+// maxChangedChunks chunks of a table: a write of one more chunk forgets them,
+// and tracks the writes of the table from that entry, so the install of a
+// build of a View before the entry reads each row of the build. A purge of
+// a tenant forgets the chunks of the tenant.
 //
 // A range deletion of all the rows of a table (DROP TABLE, or TRUNCATE
 // TABLE of every tenant) deletes the keys of the projection of the table,
@@ -181,10 +185,18 @@ type colTable struct {
 	parts   map[[sha256.Size]byte]*colPart
 	// changed holds, for each chunk of Row IDs of a tenant part, the LSN of
 	// the last entry after since that wrote a Row ID of the chunk. A chunk
-	// that it does not hold has no write after since.
+	// that it does not hold has no write after since. It holds at most
+	// maxChangedChunks chunks.
 	since   logentry.LSN
 	changed map[chunkRef]logentry.LSN
 }
+
+// maxChangedChunks is the most chunks that colTable.changed holds. A write of
+// one more chunk empties it and moves since to the entry of the write: an
+// install of a build of a View before that entry then reads each row of the
+// build, as for a table that is tracked from after the View. That read costs
+// about as much as the build itself.
+const maxChangedChunks = 4096
 
 // chunkRef names a chunk of 4,096 Row IDs of a tenant part.
 type chunkRef struct {
@@ -379,19 +391,24 @@ func newColTable(id, typeID uint64, since logentry.LSN) *colTable {
 // Apply tracks the writes of its rows, so that the install of a build of a
 // View after the call reads only the rows that changed after the View. The
 // owner calls it before it takes the View of the first seal of a table, and
-// as Apply. It fails when the Machine keeps the table with another tenant
-// type.
-func (m *Machine) TrackProjection(tableID, typeID uint64) error {
+// as Apply. It returns false, and keeps nothing, when the state has no
+// descriptor of the table: a DROP TABLE came before the call. It fails when
+// the Machine keeps the table with another tenant type.
+func (m *Machine) TrackProjection(tableID, typeID uint64) (bool, error) {
 	c := m.col
 	t := c.tables[tableID]
 	if t == nil {
+		_, found, err := m.tables.Get(keyspace.DescriptorKey(tableID))
+		if err != nil || !found {
+			return false, err
+		}
 		c.tables[tableID] = newColTable(tableID, typeID, m.applied)
-		return nil
+		return true, nil
 	}
 	if t.typeID != typeID {
-		return fmt.Errorf("track the projection of the table %d with the tenant type %d: the machine keeps it with the tenant type %d", tableID, typeID, t.typeID)
+		return false, fmt.Errorf("track the projection of the table %d with the tenant type %d: the machine keeps it with the tenant type %d", tableID, typeID, t.typeID)
 	}
-	return nil
+	return true, nil
 }
 
 // snapViews returns the files of the table id in snap, by their hashes.
@@ -499,9 +516,17 @@ func (ct *colTenant) claimOf(rowID uint64) *colPart {
 }
 
 // touch records that the entry at lsn wrote the Row ID rowID of the tenant
-// part enc of t.
+// part enc of t. When t.changed holds maxChangedChunks other chunks, it
+// empties t.changed instead, and tracks the writes from lsn: a View at lsn
+// or after it holds the write.
 func (t *colTable) touch(enc string, rowID uint64, lsn logentry.LSN) {
-	t.changed[chunkRef{enc: enc, chunk: keyspace.BitmapChunkID(rowID)}] = lsn
+	ref := chunkRef{enc: enc, chunk: keyspace.BitmapChunkID(rowID)}
+	if _, ok := t.changed[ref]; !ok && len(t.changed) >= maxChangedChunks {
+		clear(t.changed)
+		t.since = max(t.since, lsn)
+		return
+	}
+	t.changed[ref] = lsn
 }
 
 // watermarkValue returns the value of the watermark of ct, or nil when the
@@ -731,6 +756,13 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 		return err
 	}
 	x.changed[t.id] = true
+	// The purge makes each build of a View before it stale, so the writes
+	// of the tenant before it need no record.
+	for _, ref := range slices.SortedFunc(maps.Keys(t.changed), compareChunkRefs) {
+		if ref.enc == enc {
+			delete(t.changed, ref)
+		}
+	}
 	span, err := keyspace.ColumnarMarkSpan(t.id, tn.Scope())
 	if err != nil {
 		return err

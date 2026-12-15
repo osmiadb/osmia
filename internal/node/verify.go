@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
@@ -30,7 +31,8 @@ import (
 // takes from the files (not marked, above purged_up_to_row_id, and up to
 // sealed_row_id) adds its projected tuple, made from the row, to the sum
 // H_kv_sealed. The projected tuple is the table, the tenant part, the Row
-// ID, the primary key, the size of the row, and the values of the columns
+// ID, the primary key, the size of the row while the table has the columns
+// of its CREATE TABLE (access.SealedSizes), and the values of the columns
 // of the projection that the file holds for the row. The check also reads
 // each live .cpart file from the disk again, and checks the SHA-256 of its
 // bytes against its name and the checksum of each part of it.
@@ -174,12 +176,20 @@ type verifyFile struct {
 
 // verifyTable adds the tuples of the table id in the state of v to out.
 func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
-	def, err := tableDef(v, id)
+	def, found, err := tableDef(v, id)
+	if err == nil && !found {
+		err = errors.New("the table has no descriptor")
+	}
 	if err != nil {
 		return diskerr.Corrupted(fmt.Errorf("the projection names a table that has no definition: %w", err))
 	}
 	cols, pos := projected(def)
 	fill := rowFill(def, cols, pos)
+	// The size that a file holds for a row is the size of the row in the
+	// state of the table when the seal or the rewrite ran. After a change of
+	// the columns it is not the size that the row has now, and a reader
+	// does not use it, so the tuples leave it out.
+	sizes := access.SealedSizes(def)
 	typeID := def.TenantTypeID()
 	rowsStart := keyspace.TableRowGroupSpan(id).Start
 	tenants := map[string]*verifyTenant{}
@@ -237,7 +247,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 			if r.RowID <= t.purged || t.marks.Contains(r.RowID) {
 				return nil
 			}
-			buf = appendTuple(buf[:0], id, r, cols, present)
+			buf = appendTuple(buf[:0], id, r, sizes, cols, present)
 			out.Cpart.AddItem(buf)
 			out.CpartRows++
 			return nil
@@ -298,7 +308,7 @@ func verifyTable(v *statemachine.View, id uint64, out *ProjectionCheck) error {
 				return err
 			}
 			t.mask(rowID, cols, r.Values, present)
-			buf = appendTuple(buf[:0], id, &r, cols, present)
+			buf = appendTuple(buf[:0], id, &r, sizes, cols, present)
 			out.KVSealed.AddItem(buf)
 			out.KVRows++
 			return nil
@@ -341,14 +351,17 @@ const (
 
 // appendTuple appends to b the projected tuple of the row r of the table id
 // with the columns cols, of which present names those that the tuple holds.
-func appendTuple(b []byte, id uint64, r *columnar.Row, cols []columnar.Column, present []bool) []byte {
+// The tuple holds the size of the row when sizes is true.
+func appendTuple(b []byte, id uint64, r *columnar.Row, sizes bool, cols []columnar.Column, present []bool) []byte {
 	b = binary.AppendUvarint(b, id)
 	b = binary.AppendUvarint(b, uint64(len(r.EncTenant)))
 	b = append(b, r.EncTenant...)
 	b = binary.AppendUvarint(b, r.RowID)
 	b = binary.AppendUvarint(b, uint64(len(r.PK)))
 	b = append(b, r.PK...)
-	b = binary.AppendUvarint(b, uint64(r.KVBytes))
+	if sizes {
+		b = binary.AppendUvarint(b, uint64(r.KVBytes))
+	}
 	for j, c := range cols {
 		b = binary.AppendUvarint(b, c.ID)
 		v := &r.Values[j]

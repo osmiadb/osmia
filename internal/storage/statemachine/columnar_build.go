@@ -532,24 +532,32 @@ func (m *Machine) prepareInstall(b *ProjectionBuild) (*projInstall, error) {
 
 // changedRows returns the rows of the tenant bt of the build that an entry
 // after the View of the build changed. It reads only the rows of the
-// chunks that such an entry wrote.
+// chunks that such an entry wrote, or each row of the build when the table
+// is tracked from after the View.
 func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, error) {
 	out := bitmap.NewRoaring()
 	lo := max(bt.from, bt.purged) + 1
 	if lo > bt.to {
 		return out, nil
 	}
-	for _, chunk := range in.dirtyChunks(bt.enc, lo, bt.to) {
-		first := max(lo, keyspace.BitmapRowID(chunk, 0))
-		last := min(bt.to, keyspace.BitmapRowID(chunk, 0)+keyspace.BitmapChunkBits-1)
+	var spans [][2]uint64
+	if in.t.since > in.b.view.LSN() {
+		spans = [][2]uint64{{lo, bt.to}}
+	} else {
+		for _, chunk := range in.dirtyChunks(bt.enc, lo, bt.to) {
+			first := keyspace.BitmapRowID(chunk, 0)
+			spans = append(spans, [2]uint64{max(lo, first), min(bt.to, first+keyspace.BitmapChunkBits-1)})
+		}
+	}
+	for _, span := range spans {
 		var rows *bitmap.RoaringBitmap
 		if in.b.seal {
 			var err error
-			if rows, err = in.mappedRows(bt, first, last); err != nil {
+			if rows, err = in.mappedRows(bt, span[0], span[1]); err != nil {
 				return nil, err
 			}
 		} else {
-			rows = bt.marks.CloneRange(first, last+1)
+			rows = bt.marks.CloneRange(span[0], span[1]+1)
 		}
 		for rowID := range rows.All() {
 			changed, err := in.rowChanged(bt, rowID)
@@ -566,17 +574,11 @@ func (in *projInstall) changedRows(bt *buildTenant) (*bitmap.RoaringBitmap, erro
 
 // dirtyChunks returns, in increasing order, the chunks of the Row IDs from
 // lo up to hi of the tenant part enc that an entry after the View of the
-// build wrote: each chunk when the table is tracked from after the View.
+// build wrote. The table is tracked from the View or before it.
 func (in *projInstall) dirtyChunks(enc string, lo, hi uint64) []uint64 {
 	t, lsn := in.t, in.b.view.LSN()
 	first, last := keyspace.BitmapChunkID(lo), keyspace.BitmapChunkID(hi)
 	var out []uint64
-	if t.since > lsn {
-		for chunk := first; chunk <= last; chunk++ {
-			out = append(out, chunk)
-		}
-		return out
-	}
 	if last-first < uint64(len(t.changed)) {
 		for chunk := first; chunk <= last; chunk++ {
 			if t.changed[chunkRef{enc: enc, chunk: chunk}] > lsn {

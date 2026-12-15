@@ -106,8 +106,8 @@ func itInsert(t *testing.T, pk string, rowID uint64, v int64) []logentry.Mutatio
 // seal seals the rows of the tenant up to the Row ID upTo.
 func (it *itMachine) seal(upTo uint64) {
 	it.t.Helper()
-	if err := it.m.TrackProjection(itTable, itType); err != nil {
-		it.t.Fatal(err)
+	if ok, err := it.m.TrackProjection(itTable, itType); err != nil || !ok {
+		it.t.Fatalf("TrackProjection = %t, %v, want the table tracked", ok, err)
 	}
 	v, err := it.m.Views().View()
 	if err != nil {
@@ -268,5 +268,169 @@ func TestApplyReadsNoRowToMarkTheProjection(t *testing.T) {
 	}
 	if counted != 4 {
 		t.Errorf("the file counts %d marked rows, want 4: the claim of the file holds the late Row ID", counted)
+	}
+}
+
+var itOther = keyspace.ForTenant(itType, "b")
+
+// touchChunks returns the mutations of the row ID map of the tenant tn that
+// write n chunks of Row IDs, one Row ID of each from the chunk first.
+func touchChunks(t *testing.T, tn keyspace.Tenant, first uint64, n int) []logentry.Mutation {
+	t.Helper()
+	var muts []logentry.Mutation
+	for i := range uint64(n) {
+		key, err := keyspace.RowIdMapKey(itTable, tn, keyspace.BitmapRowID(first+i, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts, logentry.TablePut{Key: key, Value: []byte("pk")})
+	}
+	return muts
+}
+
+// itFill fills a row of a build from the value of its row.
+func itFill(r *columnar.Row, _, value []byte) (bool, error) {
+	r.KVBytes = uint32(len(value))
+	r.Values = append(r.Values[:0], columnar.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
+	return true, nil
+}
+
+// TestTheChangedChunksStayBounded writes, after a seal, the rows of more
+// chunks than the record of the written chunks holds, with no install
+// after them: the record never holds more than maxChangedChunks chunks, and
+// tracks the writes from a later entry instead.
+func TestTheChangedChunksStayBounded(t *testing.T) {
+	it := newItMachine(t)
+	var muts []logentry.Mutation
+	for i := range 40 {
+		muts = append(muts, itInsert(t, fmt.Sprintf("r%02d", i), uint64(i+1), int64(i))...)
+	}
+	it.apply(muts...)
+	it.seal(40)
+	tbl := it.m.col.tables[itTable]
+	since := tbl.since
+	const perEntry = 1000
+	for k := range uint64(3 * maxChangedChunks / perEntry) {
+		it.apply(touchChunks(t, itOther, 1+k*perEntry, perEntry)...)
+		if n := len(tbl.changed); n > maxChangedChunks {
+			t.Fatalf("after %d entries the record holds %d chunks, want at most %d", k+1, n, maxChangedChunks)
+		}
+	}
+	if tbl.since <= since {
+		t.Fatalf("after the writes of %d chunks the table is tracked from LSN %d, want after LSN %d", 3*maxChangedChunks, tbl.since, since)
+	}
+}
+
+// TestAPurgeForgetsTheChangedChunksOfTheTenant writes rows of two tenants of
+// a sealed table and purges one: the record of the written chunks keeps
+// only the chunks of the other tenant.
+func TestAPurgeForgetsTheChangedChunksOfTheTenant(t *testing.T) {
+	it := newItMachine(t)
+	it.apply(itInsert(t, "r00", 1, 0)...)
+	it.seal(1)
+	it.apply(append(touchChunks(t, itOther, 1, 50), touchChunks(t, itTenant, 1, 5)...)...)
+	tbl := it.m.col.tables[itTable]
+	other, err := tbl.encTenant(itOther)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func() (int, int) {
+		var a, b int
+		for ref := range tbl.changed {
+			if ref.enc == other {
+				b++
+			} else {
+				a++
+			}
+		}
+		return a, b
+	}
+	if a, b := count(); a != 5 || b != 50 {
+		t.Fatalf("before the purge the record holds %d and %d chunks of the tenants, want 5 and 50", a, b)
+	}
+	rows, err := keyspace.TableRowSpan(itTable, itOther.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	it.apply(logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End})
+	if a, b := count(); a != 5 || b != 0 {
+		t.Fatalf("after the purge the record holds %d and %d chunks of the tenants, want 5 and none of the purged tenant", a, b)
+	}
+}
+
+// TestAnInstallAfterAFullRecordReadsEachRow changes a row after the View of
+// a seal and after the View of a rewrite, and then writes more chunks than
+// the record of the written chunks holds, which forgets the change: the
+// install still finds the row that changed, marks it for a seal, and keeps
+// its mark for a rewrite.
+func TestAnInstallAfterAFullRecordReadsEachRow(t *testing.T) {
+	setup := func(t *testing.T) *itMachine {
+		it := newItMachine(t)
+		var muts []logentry.Mutation
+		for i := range 40 {
+			muts = append(muts, itInsert(t, fmt.Sprintf("r%02d", i), uint64(i+1), int64(i))...)
+		}
+		it.apply(muts...)
+		return it
+	}
+	cols := []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}
+	install := func(t *testing.T, it *itMachine, v *View, b *ProjectionBuild, err error) {
+		t.Helper()
+		if err == nil {
+			// A row of a sealed chunk changes, and then the writes of
+			// other chunks fill the record.
+			it.apply(logentry.TablePut{Key: itRowKey(t, "r03"), Value: itValue(4, 99)})
+			it.apply(touchChunks(t, itOther, 1, maxChangedChunks+1)...)
+			if since := it.m.col.tables[itTable].since; since <= v.LSN() {
+				t.Fatalf("the table is tracked from LSN %d, want after the View at LSN %d", since, v.LSN())
+			}
+			err = it.m.InstallProjection(b)
+		}
+		if cerr := v.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := it.marked(); !slices.Equal(got, []uint64{4}) {
+			t.Fatalf("after the install the state marks the Row IDs %v, want [4]: the row changed after the View", got)
+		}
+	}
+	t.Run("seal", func(t *testing.T) {
+		it := setup(t)
+		if ok, err := it.m.TrackProjection(itTable, itType); err != nil || !ok {
+			t.Fatalf("TrackProjection = %t, %v", ok, err)
+		}
+		v, err := it.m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := v.BuildSeal(itTable, itType, []SealTarget{{Tenant: itTenant, RowID: 40}}, cols, itFill)
+		install(t, it, v, b, err)
+	})
+	t.Run("rewrite", func(t *testing.T) {
+		it := setup(t)
+		it.seal(40)
+		it.apply(logentry.TablePut{Key: itRowKey(t, "r03"), Value: itValue(4, 50)})
+		v, err := it.m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := v.BuildRewrite(itTable, itType, it.m.ColumnarParts()[0].Hash, cols, itFill)
+		install(t, it, v, b, err)
+	})
+}
+
+// TestTrackingADroppedTableKeepsNothing tracks the projection of a table
+// whose definition an entry deleted: the Machine keeps no projection of it.
+func TestTrackingADroppedTableKeepsNothing(t *testing.T) {
+	it := newItMachine(t)
+	it.apply(logentry.TableDelete{Key: keyspace.DescriptorKey(itTable)})
+	ok, err := it.m.TrackProjection(itTable, itType)
+	if err != nil || ok {
+		t.Fatalf("TrackProjection of a dropped table = %t, %v, want false", ok, err)
+	}
+	if tbl := it.m.col.tables[itTable]; tbl != nil {
+		t.Fatal("the Machine keeps a projection of a dropped table")
 	}
 }

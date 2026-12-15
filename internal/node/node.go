@@ -351,6 +351,10 @@ type Node struct {
 	// afterBuild, when it is not nil, runs after a step of the Columnar
 	// Store built its files, before it installs them. Only tests set it.
 	afterBuild atomic.Pointer[func(*shardUnit)]
+	// beforeView, when it is not nil, runs after a step of the Columnar
+	// Store chose its work, before it tracks the table and opens the View
+	// of its build. Only tests set it.
+	beforeView atomic.Pointer[func(*shardUnit)]
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines

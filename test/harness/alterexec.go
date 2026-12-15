@@ -1122,7 +1122,8 @@ func eventStreamName(id catalog.ObjectID) string { return fmt.Sprintf("%s#%d", a
 // clauses of the EMIT: for each row of VALUES, the values of the columns of
 // the definition of the object before the commit of the operation, in the
 // payload. A statement that fails on that definition gives one event that
-// says so, which no committed event has.
+// says so, which no committed event has. A statement with ON ROW ERROR SKIP
+// gives no event of a row that fails on that definition.
 func (c *txChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []Value) ([]wantEvent, error) {
 	op := c.ops[i]
 	at := logentry.LSN(math.MaxUint64 - 1)
@@ -1137,6 +1138,23 @@ func (c *txChecker) alterEmits(i, j int, w wantEvent, s *syntax.Emit, params []V
 	if !ok {
 		w.payload = fmt.Sprintf("<an EMIT to %s, which no definition at LSN %d names>", w.stream, at)
 		return []wantEvent{w}, nil
+	}
+	if s.OnRowErrorSkip {
+		rows, err := c.emitRowOutcomes(v.table, s, params, op.Request.Tenant)
+		if err != nil {
+			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+		}
+		var out []wantEvent
+		for k, r := range rows {
+			if r.failed {
+				continue
+			}
+			e := w
+			e.stream, e.typ, e.payload = eventStreamName(v.def.id()), "", eventValuesText(v.table.Columns, r.row)
+			e.vis.row, e.vis.skips = k, true
+			out = append(out, e)
+		}
+		return out, nil
 	}
 	rows, err := c.emitRows(v.table, s, params, op.Request.Tenant)
 	if errors.Is(err, errNotRun) {

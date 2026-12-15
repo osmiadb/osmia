@@ -181,6 +181,9 @@ type serverLife struct {
 	// dlqCLI runs osmia dlq redrive after the reads of a life without load,
 	// with an interrupt after its first chunk, and again (dlqcli.go).
 	dlqCLI bool
+	// sqlSkipCLI runs osmia sql with statements with ON ROW ERROR SKIP
+	// after the reads of a life without load (sqlskipcli.go).
+	sqlSkipCLI bool
 	// selfStop makes the server of a life with a changed file stop by
 	// itself, through a hook of the server process, at a point that fixes
 	// the order of the stop and SIGTERM. Tests set it. It needs the
@@ -666,6 +669,17 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 				l.cliViolations = append(l.cliViolations, cliVs...)
 				if interrupted {
 					l.scenes[SceneDLQCLIInterrupted]++
+				}
+			}
+		}
+		if loadErr == nil && life.sqlSkipCLI {
+			wrote, cliVs, cliErr := runSQLSkipCLI(ctx, p.addr, l.plan, l.rec, i)
+			if cliErr != nil {
+				loadErr = cliErr
+			} else {
+				l.cliViolations = append(l.cliViolations, cliVs...)
+				if wrote {
+					l.scenes[SceneSkipSQLCLI]++
 				}
 			}
 		}
@@ -1256,14 +1270,15 @@ func planServerCut(kind int) []serverLife {
 // planServerClock returns the lives of a run of jumps of the clock of a
 // server: a life with the load, in which the clock jumps, and a life that
 // reads every table, runs osmia sql --page-size across clock advances
-// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages, and runs
-// osmia dlq redrive with an interrupt. The second life holds the steps of
+// exceeding the 5-minute SNAPSHOT_EXPIRED limit between pages, runs osmia
+// dlq redrive with an interrupt, and runs osmia sql with ON ROW ERROR SKIP.
+// The second life holds the steps of
 // the storage engine, so that no write of a step is in flight across an
 // advance, where it would look stalled. So it has the release thresholds.
 func planServerClock(s Seed) []serverLife {
 	return []serverLife{
 		{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))},
-		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true},
+		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true, sqlSkipCLI: true},
 	}
 }
 

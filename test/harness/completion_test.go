@@ -210,6 +210,9 @@ func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string
 	if missing := scenes.Missing(harness.TenantTypeSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the tenant types did not happen", missing)
 	}
+	if missing := scenes.Missing(harness.SkipSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen", missing)
+	}
 }
 
 func measureCompletionPurgeCost(t *testing.T) {

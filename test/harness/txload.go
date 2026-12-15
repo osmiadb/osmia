@@ -1448,12 +1448,10 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			results = results[:len(req.Steps)]
 		}
 		for _, r := range results {
-			sr, err := resultOf(r.GetCount(), r.GetRows().GetColumns(), r.GetRows().GetRows())
+			sr, err := stepResultOf(r)
 			if err != nil {
 				return nil, err
 			}
-			sr.NextPageToken = r.GetNextPageToken()
-			sr.PrevPageToken = r.GetPrevPageToken()
 			res.Results = append(res.Results, sr)
 		}
 		return res, nil

@@ -188,3 +188,41 @@ func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 		}
 	}
 }
+
+// This server does not build ON ROW ERROR SKIP on an INSERT into a table: it
+// returns UNIMPLEMENTED.
+func TestOnRowErrorSkipOfATableInsertIsUnimplemented(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	if _, err := bindIn(t, "INSERT INTO t (id) VALUES (1) ON ROW ERROR SKIP", c, c); reasonOf(err) != reasons.Unimplemented {
+		t.Errorf("bind = %v, want UNIMPLEMENTED", err)
+	}
+}
+
+// Each input row of an INSERT ... VALUES and of an INSERT ... SELECT from a
+// standalone unnest has a position. An error of a row names it by rowIndex
+// with two or more rows of VALUES, and with the unnest. An INSERT ... SELECT
+// from a table has no position of an input row.
+func TestTheInputRowsOfAnInsertHavePositions(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, tc := range []struct {
+		sql                         string
+		rowIndexed, errorRowIndexed bool
+	}{
+		{"INSERT INTO t (id) VALUES (1)", true, false},
+		{"INSERT INTO t (id) VALUES (1), (2)", true, true},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64)", true, true},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) WHERE u.id > 0", false, false},
+		{"INSERT INTO t (id) SELECT id + 100 FROM t", false, false},
+	} {
+		s, err := bindIn(t, tc.sql, c, c)
+		if err != nil {
+			t.Errorf("bind %q: %v", tc.sql, err)
+			continue
+		}
+		if ins := s.(*Insert); ins.RowIndexed != tc.rowIndexed || ins.ErrorRowIndexed != tc.errorRowIndexed {
+			t.Errorf("%q: row-indexed %v, error row-indexed %v, want %v and %v", tc.sql, ins.RowIndexed, ins.ErrorRowIndexed, tc.rowIndexed, tc.errorRowIndexed)
+		}
+	}
+}

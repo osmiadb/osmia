@@ -410,6 +410,33 @@ type StepResult struct {
 	Rows          [][]Value `json:"rows,omitempty"`
 	NextPageToken string    `json:"next_page_token,omitempty"`
 	PrevPageToken string    `json:"prev_page_token,omitempty"`
+	// RowErrors holds the input rows that ON ROW ERROR SKIP skipped, and
+	// ReturnedRowIndices the input row of each row of Rows.
+	RowErrors          []RowError `json:"row_errors,omitempty"`
+	ReturnedRowIndices []uint32   `json:"returned_row_indices,omitempty"`
+}
+
+// RowError is the failure of one input row that ON ROW ERROR SKIP skipped.
+type RowError struct {
+	RowIndex uint32            `json:"row_index"`
+	Reason   string            `json:"reason"`
+	Message  string            `json:"message,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// stepResultOf returns the result r of a statement of osmia.v1.
+func stepResultOf(r *osmiav1.StepResult) (StepResult, error) {
+	sr, err := resultOf(r.GetCount(), r.GetRows().GetColumns(), r.GetRows().GetRows())
+	if err != nil {
+		return StepResult{}, err
+	}
+	sr.NextPageToken = r.GetNextPageToken()
+	sr.PrevPageToken = r.GetPrevPageToken()
+	for _, re := range r.GetRowErrors() {
+		sr.RowErrors = append(sr.RowErrors, RowError{RowIndex: re.GetRowIndex(), Reason: re.GetReason(), Message: re.GetMessage(), Metadata: re.GetMetadata()})
+	}
+	sr.ReturnedRowIndices = r.GetReturnedRowIndices()
+	return sr, nil
 }
 
 // Column is a column of a result.

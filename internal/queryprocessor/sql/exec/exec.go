@@ -214,6 +214,13 @@ type Result struct {
 	// commit calls it with what the Adjudicator gave each event of the
 	// transaction, in the order of the events, before the result returns.
 	Complete func(emits []commitrequest.AssignedEmit) error
+	// RowErrors holds the failure of each input row that the statement
+	// skipped with ON ROW ERROR SKIP, in the order of the rows.
+	RowErrors []dberr.RowError
+	// ReturnedRowIndices holds the position of the input row of each row of
+	// Rows, counted from 0, when each input row of the statement has a
+	// position. It is nil for another statement.
+	ReturnedRowIndices []uint32
 }
 
 // Rows receives the rows of a query as the executor makes them.

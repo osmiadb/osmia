@@ -85,7 +85,7 @@ func batchIdempotency(req *osmiav1.ExecuteTxRequest, res **osmiav1.ExecuteTxResp
 		TTL:  ttl,
 		Hash: requestHash(req.ProtoReflect(), "tag"),
 		Response: func() ([]byte, error) {
-			return proto.Marshal(*res)
+			return recordBytes(*res)
 		},
 		Replay: func(response []byte) error {
 			r := &osmiav1.ExecuteTxResponse{}
@@ -112,7 +112,7 @@ func catalogIdempotency(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.Exec
 		TTL:  ttl,
 		Hash: requestHash(req.ProtoReflect(), "tag"),
 		Response: func() ([]byte, error) {
-			return proto.Marshal(*res)
+			return recordBytes(*res)
 		},
 		Replay: func(response []byte) error {
 			r := &osmiav1.ExecuteCatalogTxResponse{}
@@ -124,6 +124,14 @@ func catalogIdempotency(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.Exec
 			return nil
 		},
 	}, nil
+}
+
+// recordBytes returns the Protobuf encoding of the response m that the record
+// of an idempotency key keeps. The encoding writes the entries of a map,
+// such as the metadata of a RowError, in the order of their keys, so that
+// the bytes of the record depend only on the response.
+func recordBytes(m proto.Message) ([]byte, error) {
+	return proto.MarshalOptions{Deterministic: true}.Marshal(m)
 }
 
 // requestHash returns the SHA-256 hash of the canonical bytes of the request
@@ -295,7 +303,7 @@ func interactiveIdempotency(ctx context.Context, b *osmiav1.BeginTx, replayed, c
 		TTL:  ttl,
 		Hash: requestHash(b.ProtoReflect(), "tag"),
 		Response: func() ([]byte, error) {
-			return proto.Marshal(*committed)
+			return recordBytes(*committed)
 		},
 		Replay: func(response []byte, catalogVersion logentry.LSN) error {
 			r := &osmiav1.CommitTxResult{}

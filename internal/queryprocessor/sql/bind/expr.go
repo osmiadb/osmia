@@ -290,9 +290,9 @@ func (b *binder) compilePlace(e syntax.Expr, sc *scope, want expect) (*Expr, err
 func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, error) {
 	switch e := e.(type) {
 	case *syntax.Literal:
-		return literal(e, false, want)
+		return b.rowLiteral(literal(e, false, want))
 	case *syntax.TypedLiteral:
-		return textLiteral(e.At, e.Text, typedLiterals[e.Type], want)
+		return b.rowLiteral(textLiteral(e.At, e.Text, typedLiterals[e.Type], want))
 	case *syntax.ArrayLit:
 		return b.compileArray(e, sc, want)
 	case *syntax.StructLit:
@@ -303,7 +303,7 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 		if l, ok := negativeNumber(e); ok {
 			// The literal is read with its sign, so that the smallest INT64
 			// can be written.
-			return literal(l, true, want)
+			return b.rowLiteral(literal(l, true, want))
 		}
 		if e.Op == syntax.OpNot {
 			return b.compileNot(e, sc)

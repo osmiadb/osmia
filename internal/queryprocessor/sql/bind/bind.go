@@ -243,10 +243,19 @@ type Insert struct {
 	// Query is the query of INSERT ... SELECT, or nil. Each row of its
 	// result has one value for each target, as a row of Rows does.
 	Query *Query
-	// RowIndexed says that Query gives one row for each element of the
-	// array of a standalone FROM unnest(<parameter>), in the order of the
-	// array: an error of a row names its element by rowIndex.
+	// RowIndexed says that each input row of the statement has a position
+	// from 0: the statement has VALUES, or Query gives one row for each
+	// element of the array of a standalone FROM unnest(<parameter>), in the
+	// order of the array.
 	RowIndexed bool
+	// ErrorRowIndexed says that an error of an input row names the row by
+	// rowIndex: the statement has VALUES with two or more rows, or Query
+	// gives the rows of a standalone FROM unnest(<parameter>).
+	ErrorRowIndexed bool
+	// OnRowErrorSkip says that the statement has ON ROW ERROR SKIP: it
+	// skips an input row whose write fails with an error of the row, and
+	// writes the other rows.
+	OnRowErrorSkip bool
 	// StreamDirect says that Query is RowIndexed and reads no table: the
 	// statement writes each row as Query gives it.
 	StreamDirect bool
@@ -399,6 +408,10 @@ type binder struct {
 	volatile int
 	// job is true while the binder checks the statement of START JOB.
 	job bool
+	// deferRowLiteralErr is true while the binder checks the expressions of
+	// an input row of a statement with ON ROW ERROR SKIP: the failure of the
+	// value of a literal there fails the row, and not the statement.
+	deferRowLiteralErr bool
 	// paramIDs holds the number of each '$<name>' by its name, in the order
 	// in which the binder meets the names, paramNames the names by their
 	// numbers, and occurrences the indexes of the occurrences of each name

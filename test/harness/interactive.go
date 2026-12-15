@@ -345,7 +345,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		// the send that committed.
 		run.replayed = true
 		for _, st := range res.GetCommitted().GetResults() {
-			sr, err := resultOf(st.GetCount(), st.GetRows().GetColumns(), st.GetRows().GetRows())
+			sr, err := stepResultOf(st)
 			if err != nil {
 				return run, err
 			}
@@ -436,12 +436,10 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 			return run, outOfOrder("a SqlStep", "its result", res)
 		}
 		st := res.GetStep()
-		sr, err := resultOf(st.GetCount(), st.GetRows().GetColumns(), st.GetRows().GetRows())
+		sr, err := stepResultOf(st)
 		if err != nil {
 			return run, err
 		}
-		sr.NextPageToken = st.GetNextPageToken()
-		sr.PrevPageToken = st.GetPrevPageToken()
 		run.results = append(run.results, sr)
 		if at {
 			return c.cutRun(run)
@@ -528,7 +526,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		return run, outOfOrder("CommitTx", "committed", res)
 	}
 	for _, st := range res.GetCommitted().GetResults() {
-		sr, err := resultOf(st.GetCount(), st.GetRows().GetColumns(), st.GetRows().GetRows())
+		sr, err := stepResultOf(st)
 		if err != nil {
 			return run, err
 		}

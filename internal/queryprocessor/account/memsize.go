@@ -1,6 +1,9 @@
 package account
 
-import "github.com/osmiadb/osmia/internal/queryprocessor/types"
+import (
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
 
 // Deterministic in-memory byte costs for statement working memory and
 // computed-value bounds. These constants mirror Go's 64-bit struct and
@@ -40,7 +43,26 @@ const (
 	// BitmapOrderKeyOverhead is the fixed per-ORDER-BY-column slice header
 	// overhead of a bitmap ORDER BY sort candidate.
 	BitmapOrderKeyOverhead = 24
+
+	// RowErrorOverhead is the fixed in-memory size of one RowError that a
+	// statement holds for its result.
+	RowErrorOverhead = 64
+
+	// ReturnedRowIndexBytes is the in-memory size of the input position
+	// that a statement holds for each row of its result.
+	ReturnedRowIndexBytes = 4
 )
+
+// RowErrorMemorySize returns the working-memory size of the RowError re:
+// RowErrorOverhead, plus the bytes of its reason, of its message, and of
+// each key and value of its metadata.
+func RowErrorMemorySize(re dberr.RowError) int {
+	n := RowErrorOverhead + len(re.Reason.Reason()) + len(re.Message)
+	for k, v := range re.Metadata {
+		n += len(k) + len(v)
+	}
+	return n
+}
 
 // BytesMemorySize returns the deterministic in-memory size of a STRING, BYTES,
 // or JSON value of n payload bytes.

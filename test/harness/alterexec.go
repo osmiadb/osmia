@@ -1449,10 +1449,22 @@ func (c *txChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 	if !matched {
 		c.add("EV-1", "statement %d of operation %d reads the events of %s with values that no definition of it from LSN %d to LSN %d gives: %s", j, op.ID, name, lower, upper, why)
 	}
-	if !wholeRead(q, op.Request.Steps[j]) {
+	seq, bySeq := seqEqualRead(q, op.Request.Steps[j])
+	bySeq = bySeq && !scheduled
+	if bySeq {
+		for _, ce := range read {
+			if ce.event.Seq != seq {
+				c.add("TX-3", "statement %d of operation %d reads the event of the sequence number %d of %s, and returns the event %s of the sequence number %d", j, op.ID, seq, name, eventIDText(ce.event.EventID), ce.event.Seq)
+			}
+		}
+	}
+	if !bySeq && !wholeRead(q, op.Request.Steps[j]) {
 		return
 	}
 	for _, ce := range m.byObject[id] {
+		if bySeq && ce.event.Seq != seq {
+			continue
+		}
 		held := ce.heldThrough(lower, upper)
 		if scheduled {
 			held = ce.scheduledThrough(lower, upper)
@@ -1461,6 +1473,27 @@ func (c *txChecker) checkAlterEventRead(i, j int, name string, scheduled bool, q
 			c.add("TX-2", "statement %d of operation %d reads %s, and does not return its event %s of the committed entry at LSN %d, which it held from LSN %d to LSN %d", j, op.ID, name, eventIDText(ce.event.EventID), ce.lsn, lower, upper)
 		}
 	}
+}
+
+// seqEqualRead returns the sequence number of the statement q of the step
+// when it reads the events of one sequence number on one page: its WHERE is
+// _seq = <integer>, and it has no LIMIT, no parameter, and no page size.
+// ok is false for another statement.
+func seqEqualRead(q *syntax.Query, step Step) (seq uint64, ok bool) {
+	if q.Limit != nil || len(step.Params) != 0 || step.PageSize != 0 {
+		return 0, false
+	}
+	b, isBinary := q.Selects[0].Where.(*syntax.Binary)
+	if !isBinary || b.Op != syntax.OpEq {
+		return 0, false
+	}
+	ref, isRef := b.L.(*syntax.ColumnRef)
+	lit, isLit := b.R.(*syntax.Literal)
+	if !isRef || len(ref.Parts) != 1 || ref.Parts[0].Name != "_seq" || !isLit || lit.Kind != syntax.LiteralInt {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(lit.Text, 10, 64)
+	return seq, err == nil
 }
 
 // readEventOf returns the committed event of the event ID v that a read

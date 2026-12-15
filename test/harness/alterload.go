@@ -1156,6 +1156,13 @@ const altEventsLater = 300 * 24 * time.Hour
 // limit, 1 MiB.
 const altEventsPad = 520 << 10
 
+// altEvStraddleRead is the WHERE of the reads of the events of altEvStream
+// in the Transactions across its changes: the event of the sequence number
+// 1 alone. The plan emits events to it before these Transactions, and the
+// EMITs of the workers append events after it, so a read of it conflicts
+// with none of them.
+const altEvStraddleRead = " WHERE _seq = 1"
+
 // altEventsFinalReads are the reads of the objects of the changes after the
 // load, in the next life of the server.
 var altEventsFinalReads = []string{
@@ -1295,20 +1302,23 @@ func (p *planner) eventsPlan() []txOp {
 	ddl(change...)
 	read("", "SELECT * FROM "+g)
 	emit("", emitStep(g, dropped, false, ds), emitStep(q, []string{"k", "w", "s"}, true, append(row(), StructValue(Int64Value(2), StringValue("q2"), Int64Value(3)))))
-	// The Transactions across a DROP COLUMN, and across an ADD COLUMN.
-	readK := Step{SQL: "SELECT _event_id, _seq, k FROM " + g}
+	// The Transactions across a DROP COLUMN, and across an ADD COLUMN. Each
+	// read of the events in a Transaction reads the first event alone
+	// (altEvStraddleRead): the workers emit to g while it runs, and a read of
+	// every event would conflict with their EMITs.
+	readK := Step{SQL: "SELECT _event_id, _seq, k FROM " + g + altEvStraddleRead}
 	for n, kind := range straddled {
 		col := fmt.Sprintf("d%d", n)
 		var first, rest []Step
 		switch kind {
 		case StraddleReadOnly:
-			first, rest = []Step{{SQL: "SELECT _event_id, _seq, " + col + " FROM " + g}}, []Step{readK}
+			first, rest = []Step{{SQL: "SELECT _event_id, _seq, " + col + " FROM " + g + altEvStraddleRead}}, []Step{readK}
 		case StraddleDisjointWrite:
 			first, rest = []Step{readK}, p.marked([]Step{emitStep(g, kw, false, row())})
 		case StraddleWriteDropped:
 			first, rest = []Step{readK}, p.marked([]Step{emitStep(g, []string{"k", "w", col}, false, append(row(), Int64Value(2)))})
 		case StraddleReadDroppedWrite:
-			first, rest = []Step{{SQL: "SELECT * FROM " + g}}, p.marked([]Step{emitStep(g, kw, false, row())})
+			first, rest = []Step{{SQL: "SELECT * FROM " + g + altEvStraddleRead}}, p.marked([]Step{emitStep(g, kw, false, row())})
 		}
 		ops = append(ops, p.eventStraddle(kind, first, []string{stream(g, "DROP COLUMN "+col)}, rest))
 	}
@@ -1316,7 +1326,7 @@ func (p *planner) eventsPlan() []txOp {
 	// The Transactions across the changes of the parts of the columns. A
 	// read of the column s uses the type of the column in every version: an
 	// EMIT of a Struct value names the fields of one version only.
-	readS := Step{SQL: "SELECT _event_id, _seq, s FROM " + g}
+	readS := Step{SQL: "SELECT _event_id, _seq, s FROM " + g + altEvStraddleRead}
 	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN v SET DEFAULT 'y'")},
 		[]Step{emitStep(g, kw, false, row())}, []Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), StringValue("v1")))}))
 	ops = append(ops, p.eventPartStraddle([]string{queue(q, "ALTER COLUMN v SET DEFAULT 'q'")},
@@ -1336,7 +1346,7 @@ func (p *planner) eventsPlan() []txOp {
 	// has NULL there. A server that runs an EMIT of gx on the definition
 	// before the change rejects it as a write of a generated column.
 	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN gx DROP EXPRESSION")},
-		[]Step{emitStep(g, kw, false, row())}, []Step{{SQL: "SELECT _event_id, _seq, gx FROM " + g}}))
+		[]Step{emitStep(g, kw, false, row())}, []Step{{SQL: "SELECT _event_id, _seq, gx FROM " + g + altEvStraddleRead}}))
 	// The links, the constraints, and the defaults.
 	ddl(stream(g, "ALTER COLUMN v DROP DEFAULT"), stream(g, "ADD LINK el2 (k) TO "+altEvLink), stream(g, "DROP LINK el"),
 		stream(g, "DROP CONSTRAINT alt_ev_s_ck"), stream(g, "ADD COLUMN st STRING DEFAULT 'V1'"), stream(g, "ADD CONSTRAINT alt_ev_s_st CHECK (st IN ('V1', 'V2'))"))

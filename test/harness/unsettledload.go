@@ -181,9 +181,9 @@ func unsettledTargetOf(name string) (unsettledTarget, bool) {
 
 // The pace of the reads: unsettledRounds is the most rounds of a worker, each
 // one read and at most one request of refusalSteps, and unsettledPace the
-// wait between two rounds. A path reads at most queryPages pages with
-// Query, and walkPages in a read_only Transaction, which follows at most
-// walkLinks links.
+// wait between two rounds while the load runs. A path reads at most
+// queryPages pages with Query, and walkPages in a read_only Transaction,
+// which follows at most walkLinks links.
 const (
 	unsettledRounds = 400
 	unsettledPace   = 25 * time.Millisecond
@@ -286,8 +286,13 @@ func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool)
 			}
 			staleWaits = !sent
 		}
-		if stop.Load() && next == len(steps) && (staleLeft == 0 || staleWaits) && round >= len(walkTargets)*len(methods) {
-			break
+		if stop.Load() {
+			if next == len(steps) && (staleLeft == 0 || staleWaits) && round >= len(walkTargets)*len(methods) {
+				break
+			}
+			// The workers of the load ended, so the rounds left run
+			// without a wait between them.
+			continue
 		}
 		<-clock.NewTimer(clock.Real{}, unsettledPace).C()
 	}
@@ -1033,8 +1038,8 @@ type ServerGauges struct {
 // The reads of reconcileUnsettled: reconcileReads is the most reads of all
 // the counts, and reconcileWait the wait between two of them.
 const (
-	reconcileReads = 40
-	reconcileWait  = 25 * time.Millisecond
+	reconcileReads = 60
+	reconcileWait  = 10 * time.Millisecond
 )
 
 // reconcileUnsettled reads the counts of the unsettled events of each target

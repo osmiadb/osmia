@@ -1293,14 +1293,17 @@ func eventsScriptRequests() []txOp {
 		{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM alt_ev_s2 ORDER BY _seq"}}},
 		{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM scheduled_events(alt_ev_s2)"}}},
 		{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM scheduled_events(alt_ev_q)"}}},
+		{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM alt_ev_s2" + altEvStraddleRead}}},
 	}
 }
 
-// The operations of eventsScriptRequests: the entry of ADD COLUMN c, and
-// the read of the events after the changes.
+// The operations of eventsScriptRequests: the entry of ADD COLUMN c, the
+// read of the events after the changes, and the read of the first event
+// alone.
 const (
-	eventsOpAdd  = 4
-	eventsOpRead = 10
+	eventsOpAdd     = 4
+	eventsOpRead    = 10
+	eventsOpReadSeq = 13
 )
 
 // TestCheckTransactionsFollowsTheEventsScript runs eventsScriptRequests on a
@@ -1370,6 +1373,30 @@ func TestCheckTransactionsFollowsTheEventsScript(t *testing.T) {
 		res.Rows = res.Rows[1:]
 		resp.Results = []StepResult{res}
 		edited[eventsOpRead].Response = &resp
+		checkReports(t, edited, commits, "TX-2", "does not return its event")
+	})
+	// The read of the first event alone returns that event, and the checks
+	// hold it to that event: another event, or none, is a violation.
+	seqRead := ops[eventsOpReadSeq].Response.Results[0]
+	if len(seqRead.Rows) != 1 || rowText(seqRead.Rows[0]) != rowText(read.Rows[0]) {
+		t.Fatalf("the read of the event of _seq 1 returned the rows %v, want the first event %v", seqRead.Rows, read.Rows[0])
+	}
+	t.Run("another sequence number", func(t *testing.T) {
+		edited := slices.Clone(ops)
+		resp := *ops[eventsOpReadSeq].Response
+		res := resp.Results[0]
+		res.Rows = [][]Value{read.Rows[1]}
+		resp.Results = []StepResult{res}
+		edited[eventsOpReadSeq].Response = &resp
+		checkReports(t, edited, commits, "TX-3", "reads the event of the sequence number 1")
+	})
+	t.Run("the event of the sequence number left out", func(t *testing.T) {
+		edited := slices.Clone(ops)
+		resp := *ops[eventsOpReadSeq].Response
+		res := resp.Results[0]
+		res.Rows = nil
+		resp.Results = []StepResult{res}
+		edited[eventsOpReadSeq].Response = &resp
 		checkReports(t, edited, commits, "TX-2", "does not return its event")
 	})
 	t.Run("another value of ADD COLUMN", func(t *testing.T) {
@@ -1450,13 +1477,13 @@ func TestEventStraddlesOnAServer(t *testing.T) {
 	straddle := func(kind string, first []Step, change txOp, rest []Step) txOp {
 		return txOp{method: MethodTransaction, straddle: kind, steps: first, between: &change, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
 	}
-	read := Step{SQL: "SELECT _event_id, _seq, k FROM alt_ev_s"}
+	read := Step{SQL: "SELECT _event_id, _seq, k FROM alt_ev_s" + altEvStraddleRead}
 	reqs := []txOp{
 		ddl(1, createTenantType, createMarkerTable, "CREATE STREAM alt_ev_s (k INT64, v Nullable(STRING) DEFAULT 'x', d0 Nullable(INT64), d1 Nullable(INT64), d2 Nullable(INT64), d3 Nullable(INT64))"),
-		straddle(StraddleReadOnly, []Step{{SQL: "SELECT _event_id, d0 FROM alt_ev_s"}}, ddl(2, "ALTER STREAM alt_ev_s DROP COLUMN d0"), []Step{read}),
+		straddle(StraddleReadOnly, []Step{{SQL: "SELECT _event_id, d0 FROM alt_ev_s" + altEvStraddleRead}}, ddl(2, "ALTER STREAM alt_ev_s DROP COLUMN d0"), []Step{read}),
 		straddle(StraddleDisjointWrite, []Step{read}, ddl(3, "ALTER STREAM alt_ev_s DROP COLUMN d1"), []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (1)"}, markerStep(4)}),
 		straddle(StraddleWriteDropped, []Step{read}, ddl(5, "ALTER STREAM alt_ev_s DROP COLUMN d2"), []Step{{SQL: "EMIT INTO alt_ev_s (k, d2) VALUES (2, 2)"}, markerStep(6)}),
-		straddle(StraddleReadDroppedWrite, []Step{{SQL: "SELECT * FROM alt_ev_s"}}, ddl(7, "ALTER STREAM alt_ev_s DROP COLUMN d3"), []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (3)"}, markerStep(8)}),
+		straddle(StraddleReadDroppedWrite, []Step{{SQL: "SELECT * FROM alt_ev_s" + altEvStraddleRead}}, ddl(7, "ALTER STREAM alt_ev_s DROP COLUMN d3"), []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (3)"}, markerStep(8)}),
 		straddle(StraddleAddColumnWrite, []Step{read}, ddl(9, "ALTER STREAM alt_ev_s ADD COLUMN c Nullable(INT64) DEFAULT 11"), []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (4)"}, markerStep(10)}),
 		straddle(StraddleUsedPartWrite, []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES (5)"}}, ddl(11, "ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'y'"), []Step{markerStep(12)}),
 		straddle(StraddleUnusedPartWrite, []Step{{SQL: "EMIT INTO alt_ev_s (k, v) VALUES (6, 'v')"}}, ddl(13, "ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'z'"), []Step{markerStep(14)}),
@@ -1477,6 +1504,85 @@ func TestEventStraddlesOnAServer(t *testing.T) {
 		if c.scenes[scene] != 1 {
 			t.Errorf("the scene %s of the Transaction of the kind %s happened %d times, want once", scene, kind, c.scenes[scene])
 		}
+	}
+}
+
+// TestAReadOfOneEventCommitsAcrossAnEmit runs two Transactions on a server
+// that read the events of a Stream, and between their statements an EMIT to
+// the Stream that commits: the Transaction that reads the event of _seq 1
+// alone, as altEvStraddleRead does, commits, and the one that reads every
+// event fails with TX_CONFLICT.
+func TestAReadOfOneEventCommitsAcrossAnEmit(t *testing.T) {
+	emit := func(m, k int64) txOp {
+		return txOp{method: MethodExecuteTx, steps: []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES ($p1)", Params: []Value{Int64Value(k)}}, markerStep(m)}}
+	}
+	tx := func(read string, m, k int64) txOp {
+		between := emit(m, k)
+		rest := []Step{{SQL: "EMIT INTO alt_ev_s (k) VALUES ($p1)", Params: []Value{Int64Value(k + 1)}}, markerStep(m + 1)}
+		return txOp{method: MethodTransaction, steps: []Step{{SQL: read}}, between: &between, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+	}
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: "CREATE STREAM alt_ev_s (k INT64)"}}},
+		emit(2, 0),
+		tx("SELECT _event_id, _seq, k FROM alt_ev_s"+altEvStraddleRead, 3, 1),
+		tx("SELECT _event_id, _seq, k FROM alt_ev_s", 5, 3),
+	}
+	// Each Transaction is an operation before the EMIT that its client
+	// sends between its statements.
+	ops, commits, _ := runScript(t, reqs, []Outcome{OK, OK, OK, OK, Fail, OK})
+	if got := ops[4].Reason; got != reasons.TxConflict.Reason() {
+		t.Fatalf("the Transaction that reads every event across an EMIT failed with %q (%s), want %s", got, ops[4].Error, reasons.TxConflict.Reason())
+	}
+	c, err := checkTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("CheckTransactions reported %v on the Transactions across an EMIT, want none", c.violations)
+	}
+}
+
+// TestEventsPlanReadsOneEventInItsTransactions checks that each read of the
+// visible events of altEvStream in a Transaction of the worker of the
+// changes reads the event of one sequence number: the workers emit to the
+// Stream while the Transaction runs, and a read of every event would
+// conflict with their EMITs.
+func TestEventsPlanReadsOneEventInItsTransactions(t *testing.T) {
+	l := newTxLoad(Seed(1))
+	reads := 0
+	var visit func(op txOp, inTx bool)
+	visit = func(op txOp, inTx bool) {
+		inTx = inTx || op.method == MethodTransaction
+		steps := slices.Clone(op.steps)
+		if op.straddle != "" && op.decide != nil {
+			rest, _ := op.decide(nil)
+			steps = append(steps, rest...)
+		}
+		for _, st := range steps {
+			p, err := syntax.Parse(st.SQL)
+			if err != nil {
+				continue
+			}
+			name, scheduled, ok := streamRead(p.Statement)
+			if !inTx || !ok || scheduled || name != altEvStream {
+				continue
+			}
+			reads++
+			if seq, ok := seqEqualRead(p.Statement.(*syntax.Query), st); !ok || seq != 1 {
+				t.Errorf("a Transaction of the kind %q reads the events of %s with %q, want the event of _seq 1 alone", op.straddle, altEvStream, st.SQL)
+			}
+		}
+		if op.between != nil {
+			visit(*op.between, inTx)
+		}
+	}
+	for _, w := range l.workers {
+		for _, op := range w.ops {
+			visit(op, false)
+		}
+	}
+	if reads == 0 {
+		t.Fatalf("no Transaction of the plan reads the events of %s", altEvStream)
 	}
 }
 

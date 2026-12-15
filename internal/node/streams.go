@@ -333,10 +333,18 @@ func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
 // shardTransition runs the next transition that is due on sh at the leader
 // time and that the pass did not finish, and reports true. When sh has
 // none, it sets the time of the next transition of sh, and reports false.
-// It skips sh, and reports false, while the node does not lead sh.
+// It skips sh, and reports false, while the node does not lead sh: sh then
+// has no next transition, so a time that it set while it led sh does not
+// make the pass run again and again once that time passed.
 func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error) {
 	if sh.adj.Load() == nil {
+		sh.nextTransition.Store(noTransition)
 		return false, nil
+	}
+	if sh == n.global {
+		if err := n.syncSchedules(ctx); err != nil {
+			return false, err
+		}
 	}
 	if err := waitShardApplied(ctx, sh); err != nil {
 		return false, err
@@ -357,6 +365,9 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 	}
 	if err == nil && !ran {
 		ran, err = n.consumerTransition(ctx, sh, v, now)
+	}
+	if err == nil && !ran {
+		ran, err = n.scheduleTransition(ctx, sh, v, now)
 	}
 	if err == nil && !ran {
 		err = setNextTransition(sh, v, defs, now, n.transitions.pending)
@@ -537,11 +548,16 @@ func (n *Node) wakeTransitions(sh *shardUnit) {
 // wakeForWork wakes a pass when req, which committed with the answer ans
 // and the error err, leaves work that only the pass does and that no time
 // drives: a SEEK leaves the backfill of the events after the ones that its
-// entry gives to the pass of the transitions, and TRUNCATE STREAM and PURGE
-// TENANT leave positions to the pass of the retirement. It does not wait.
+// entry gives to the pass of the transitions, a tick that left the ticks of
+// a Schedule that are not settled leaves room for the firing that waits,
+// and TRUNCATE STREAM and PURGE TENANT leave positions to the pass of the
+// retirement. It does not wait.
 func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, err error) {
 	if err != nil || ans.Kind != commitrequest.Committed {
 		return
+	}
+	if ans.TickLeft {
+		n.transitions.wake()
 	}
 	for _, op := range req.StreamOps {
 		switch op.(type) {

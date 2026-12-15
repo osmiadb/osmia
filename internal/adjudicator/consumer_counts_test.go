@@ -17,6 +17,27 @@ type countMetrics struct {
 	mu      sync.Mutex
 	counts  map[uint64]ConsumerCounts
 	emitted map[uint64]uint64
+	skipped map[uint64]ScheduleSkips
+}
+
+func (m *countMetrics) ScheduleSkipped(id uint64, n ScheduleSkips) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.skipped == nil {
+		m.skipped = map[uint64]ScheduleSkips{}
+	}
+	s := m.skipped[id]
+	s.Missed += n.Missed
+	s.StillRunning += n.StillRunning
+	m.skipped[id] = s
+}
+
+// skippedOf returns the skipped times of the Schedule id that the entries
+// reported.
+func (m *countMetrics) skippedOf(id uint64) ScheduleSkips {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.skipped[id]
 }
 
 func (m *countMetrics) StreamEmitted(id uint64, n uint64) {

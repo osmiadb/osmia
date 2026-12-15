@@ -46,6 +46,7 @@ func TestAQueryReadsASystemViewInItsModes(t *testing.T) {
 		"stream_stats":     {none: true},
 		"queue_stats":      {none: true},
 		"consumer_stats":   {none: true},
+		"schedule_stats":   {none: true},
 		"table_tenants":    {tenant: true, cross: true},
 		"stream_tenants":   {tenant: true, cross: true},
 		"queue_tenants":    {tenant: true, cross: true},

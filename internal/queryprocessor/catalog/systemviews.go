@@ -104,10 +104,8 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 	case systemviews.Settings, systemviews.Cluster, systemviews.Shards,
 		systemviews.StatementStats, systemviews.Queries:
 		return notBuilt(nodeState)
-	case systemviews.TableStats, systemviews.StreamStats, systemviews.QueueStats, systemviews.ConsumerStats:
+	case systemviews.TableStats, systemviews.StreamStats, systemviews.QueueStats, systemviews.ConsumerStats, systemviews.ScheduleStats:
 		return totals
-	case systemviews.ScheduleStats:
-		return notBuilt(totals)
 	case systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants:
 		return tenantRows
 	case systemviews.Jobs:

@@ -136,6 +136,8 @@ func (m *recordedMetrics) ConsumerCounted(uint64, adjudicator.ConsumerCounts) {}
 
 func (m *recordedMetrics) StreamEmitted(uint64, uint64) {}
 
+func (m *recordedMetrics) ScheduleSkipped(uint64, adjudicator.ScheduleSkips) {}
+
 func (m *recordedMetrics) TxHistorySize(bytes int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

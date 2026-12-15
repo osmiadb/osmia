@@ -35,6 +35,9 @@ type nodeMetricsAgg struct {
 	// emitted holds the number of the events emitted into each Stream or
 	// Queue, by its ID, since the node began to lead.
 	emitted map[uint64]uint64
+	// skipped holds the scheduled times that the firing of each Schedule
+	// skipped, by its ID, since the node began to lead.
+	skipped map[uint64]adjudicator.ScheduleSkips
 }
 
 func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
@@ -46,6 +49,7 @@ func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
 		idemRecordByte: make(map[string]int64),
 		consumerCounts: make(map[uint64]adjudicator.ConsumerCounts),
 		emitted:        make(map[uint64]uint64),
+		skipped:        make(map[uint64]adjudicator.ScheduleSkips),
 	}
 }
 
@@ -198,8 +202,9 @@ func (n *Node) shardMetrics() metrics.Shards {
 }
 
 // bufferMetrics returns the numbers of the metrics of the events that the
-// Streams and the Queues keep, summed over the Data Shards. A Queue keeps its
-// events as a Stream of its own ID.
+// Streams, the Queues, and the Schedules keep, summed over the Data Shards.
+// A Queue keeps its events as a Stream of its own ID, and a Schedule its
+// ticks that are not settled.
 func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	// The highest object ID before the catalog: a Stream or a Queue at or
 	// below it that the catalog does not have was dropped.
@@ -216,14 +221,18 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	if err == nil {
 		queues, err = listQueues(meta)
 	}
+	var schedules []scheduleDef
+	if err == nil {
+		schedules, err = listSchedules(meta)
+	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return nil, err
 	}
-	out := make([]metrics.Buffer, 0, len(streams)+len(queues))
-	ids := make([]uint64, 0, len(streams)+len(queues))
+	out := make([]metrics.Buffer, 0, len(streams)+len(queues)+len(schedules))
+	ids := make([]uint64, 0, len(streams)+len(queues)+len(schedules))
 	for _, d := range streams {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectStream, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: d.def.HasMaxSize, MaxSizeBytes: d.def.MaxSizeBytes})
 		ids = append(ids, uint64(d.def.ID))
@@ -231,6 +240,10 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	for _, q := range queues {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.schema, ObjectName: q.name, HasMaxSize: q.def.HasMaxSize, MaxSizeBytes: q.def.MaxSizeBytes})
 		ids = append(ids, uint64(q.def.ID))
+	}
+	for _, d := range schedules {
+		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectSchedule, SchemaName: d.schema, ObjectName: d.name, HasMaxSize: true, MaxSizeBytes: d.def.MaxSizeBytes})
+		ids = append(ids, uint64(d.def.ID))
 	}
 	n.metricsAgg.forgetDroppedStreams(ids, highest)
 	for i, id := range ids {
@@ -366,8 +379,9 @@ type deliveryTarget struct {
 	paused                   bool
 }
 
-// deliveryTargets returns the Consumers and then the Queues of the catalog
-// of the Meta Shard.
+// deliveryTargets returns the Consumers, then the Queues, and then the
+// Schedules of the catalog of the Meta Shard. A Schedule is never paused:
+// PAUSE SCHEDULE holds no delivery.
 func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	meta, err := n.meta.machine.Views().View()
 	if err != nil {
@@ -378,20 +392,94 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 	if err == nil {
 		queues, err = listQueues(meta)
 	}
+	var schedules []scheduleDef
+	if err == nil {
+		schedules, err = listSchedules(meta)
+	}
 	if cerr := meta.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return nil, err
 	}
-	defs := make([]deliveryTarget, 0, len(consumers)+len(queues))
+	defs := make([]deliveryTarget, 0, len(consumers)+len(queues)+len(schedules))
 	for _, d := range consumers {
 		defs = append(defs, deliveryTarget{objectType: metrics.ObjectConsumer, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.Stream, paused: d.def.Paused})
 	}
 	for _, q := range queues {
 		defs = append(defs, deliveryTarget{objectType: metrics.ObjectQueue, schema: q.schema, name: q.name, id: q.def.ID, stream: q.def.ID, paused: q.def.Paused})
 	}
+	for _, d := range schedules {
+		defs = append(defs, deliveryTarget{objectType: metrics.ObjectSchedule, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.ID})
+	}
 	return defs, nil
+}
+
+// ScheduleSkipped adds the scheduled times that an entry of the shard
+// skipped of the firing of the Schedule id to the counters of the node.
+func (m *shardMetrics) ScheduleSkipped(id uint64, n adjudicator.ScheduleSkips) {
+	a := m.agg
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.skipped[id]
+	s.Missed += n.Missed
+	s.StillRunning += n.StillRunning
+	a.skipped[id] = s
+}
+
+// scheduleMetrics returns the numbers of the metrics of the firing of the
+// Schedules: how long each has waited for its next scheduled time, from
+// the catalog of the Meta Shard and the state of its firing on the Global
+// Shard, and the times that the entries of the node skipped. The counters
+// of a Schedule start at 0 when the node starts, and on the node that
+// begins to lead the Global Shard, while the state of its firing keeps the
+// totals.
+func (n *Node) scheduleMetrics() ([]metrics.Schedule, error) {
+	highest, err := queryprocessor.HighestObjectID(stateViews{n.meta.machine.Views()})
+	if err != nil {
+		return nil, err
+	}
+	meta, err := n.meta.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	defs, err := listSchedules(meta)
+	if cerr := meta.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	live := make(map[uint64]bool, len(defs))
+	for _, d := range defs {
+		live[uint64(d.def.ID)] = true
+	}
+	n.metricsAgg.mu.Lock()
+	forgetDropped(n.metricsAgg.skipped, live, highest)
+	n.metricsAgg.mu.Unlock()
+	v, err := n.global.machine.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	now := n.o.Clock.Now()
+	out := make([]metrics.Schedule, 0, len(defs))
+	for _, d := range defs {
+		c, err := adjudicatorSchedule(d.def, d.schema+"."+d.name)
+		if err != nil {
+			return nil, errors.Join(err, v.Close())
+		}
+		st, err := readScheduleState(v, uint64(d.def.ID))
+		if err != nil {
+			return nil, errors.Join(err, v.Close())
+		}
+		s := metrics.Schedule{SchemaName: d.schema, ScheduleName: d.name, Overdue: overdue(c, st, now)}
+		n.metricsAgg.mu.Lock()
+		skips := n.metricsAgg.skipped[uint64(d.def.ID)]
+		n.metricsAgg.mu.Unlock()
+		s.SkippedMissed, s.SkippedStillRunning = skips.Missed, skips.StillRunning
+		out = append(out, s)
+	}
+	return out, v.Close()
 }
 
 // deliveryMetrics returns the numbers of the metrics of the deliveries of

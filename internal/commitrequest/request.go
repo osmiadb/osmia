@@ -78,7 +78,9 @@ type Request struct {
 	// ConsumerSettle, a ConsumerRedrive, a ConsumerDeleteDLQ, a
 	// ConsumerInsertDLQ, or a ConsumerSeek, or the one
 	// operation of its request on a Consumer: a ConsumerDeliver, a
-	// ConsumerExpire, or a ConsumerBackfill. The Adjudicator applies them
+	// ConsumerExpire, or a ConsumerBackfill, or an operation on a Schedule:
+	// the one ScheduleFire of its request, or the ScheduleLiquidates of a
+	// change of the catalog. The Adjudicator applies them
 	// when it decides the commit, so it gives the events their sequence
 	// numbers and times in the order of the LSNs, and checks the limits of
 	// the Streams on the state of the commit. The entry has their writes
@@ -123,8 +125,11 @@ func (r Request) NoWrite() bool {
 // StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream or
 // on a Queue: a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a
 // ConsumerBackfill, a ConsumerRedrive, a ConsumerDeleteDLQ, a
-// ConsumerInsertDLQ, or a ConsumerSeek. A Queue is a Stream and its one
-// Consumer with the object ID of the Queue: StreamLimits.IsQueue says it.
+// ConsumerInsertDLQ, or a ConsumerSeek, or an operation on the automatic
+// firing of a Schedule: a ScheduleFire or a ScheduleLiquidate. A Queue is a
+// Stream and its one Consumer with the object ID of the Queue:
+// StreamLimits.IsQueue says it. So is a Schedule, whose Stream holds its
+// ticks: StreamLimits.IsSchedule says it.
 type StreamOp interface {
 	isStreamOp()
 }
@@ -531,6 +536,33 @@ type ConsumerInsertDLQ struct {
 	RedriveCount uint64
 }
 
+// ScheduleFire runs the automatic firing of the Schedule Schedule at the
+// leader time of the entry: when a scheduled time of its cron expression
+// passed after the last one that the state of its firing counted, it adds
+// one tick for the latest of them, counts the others as skipped, or counts
+// them all as skipped when the tick of its last firing is not settled. It
+// adds nothing and waits while the ticks that are not settled leave no room
+// for a tick, and it does nothing while the Schedule is paused. The answer
+// has the next scheduled time in NextDue, when the firing does not wait. A
+// request of ScheduleFire has no other operation, and makes no entry when it
+// changes nothing.
+type ScheduleFire struct {
+	Schedule uint64
+}
+
+// ScheduleLiquidate counts as skipped the scheduled times of the cron
+// expression OldCron in the zone OldTimeZone that passed after the anchor
+// OldAnchorMicros and the last time that the state of the firing of the
+// Schedule Schedule counted, up to UpToMicros, and ends its wait for room.
+// A change of the catalog that pauses the Schedule, or that gives it a new
+// cron expression or time zone, has it: the times before the change that no
+// tick took are counted once, with the rule that the Schedule had.
+type ScheduleLiquidate struct {
+	Schedule                    uint64
+	OldCron, OldTimeZone        string
+	OldAnchorMicros, UpToMicros int64
+}
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
@@ -546,6 +578,8 @@ func (ConsumerRedrive) isStreamOp()   {}
 func (ConsumerDeleteDLQ) isStreamOp() {}
 func (ConsumerSeek) isStreamOp()      {}
 func (ConsumerInsertDLQ) isStreamOp() {}
+func (ScheduleFire) isStreamOp()      {}
+func (ScheduleLiquidate) isStreamOp() {}
 
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.
@@ -794,12 +828,17 @@ type Answer struct {
 	// next request of the same operation does now.
 	More bool
 	// HasNextDue and NextDue are, for Committed, the earliest deadline that
-	// the ConsumerExpire, the StreamPromote, or the StreamExpire of the
-	// request left, after the leader time of the request, in microseconds
+	// the ConsumerExpire, the StreamPromote, the StreamExpire, or the
+	// ScheduleFire of the request left, after the leader time of the request, in microseconds
 	// since the Unix epoch: the time at which the oldest event left in the
 	// DLQ of the Consumer passes its dead_letter_max_age, the visible_at of
 	// the next scheduled event of the Stream, or the time at which its
-	// oldest visible event passes max_age.
+	// oldest visible event passes max_age, or the next scheduled time of
+	// the Schedule.
 	HasNextDue bool
 	NextDue    int64
+	// TickLeft is, for Committed, true when the request settled a tick of
+	// a Schedule or moved one to its DLQ: the ticks that are not settled
+	// have room for another tick.
+	TickLeft bool
 }

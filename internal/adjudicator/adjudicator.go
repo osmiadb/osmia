@@ -386,6 +386,9 @@ type Metrics interface {
 	// dead_letters() puts in a DLQ is not emitted, though it takes a
 	// position of the stream.
 	StreamEmitted(streamID uint64, n uint64)
+	// ScheduleSkipped records that an appended entry skipped the scheduled
+	// times n of the automatic firing of the Schedule scheduleID.
+	ScheduleSkipped(scheduleID uint64, n ScheduleSkips)
 }
 
 // ConsumerCounts is what entries did to the events of one Consumer.
@@ -591,6 +594,7 @@ func Start(c Config) *Adjudicator {
 	}
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
+	a.streams.newID = lc.NewV7
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
 	}
@@ -620,6 +624,7 @@ type noMetrics struct{}
 func (noMetrics) TxHistorySize(int64)                    {}
 func (noMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
 func (noMetrics) StreamEmitted(uint64, uint64)           {}
+func (noMetrics) ScheduleSkipped(uint64, ScheduleSkips)  {}
 
 // LeaderTime returns the leader time now. It does not go back: the leader
 // time of an entry that the Adjudicator appends later is at it or after it.
@@ -887,7 +892,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
@@ -939,7 +944,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, Emits: run.emits, Deliveries: run.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, Emits: run.emits, Deliveries: run.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off

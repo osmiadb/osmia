@@ -1,10 +1,13 @@
 package sysview
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
@@ -42,5 +45,67 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 	}
 	if got := read(t, systemviews.Schedules, s.context(t, "")); !slices.Equal(got, want) {
 		t.Errorf("system.schedules has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// system.schedule_stats shows the state of the firing of each Schedule,
+// which the Global Shard holds, with the counts of its ticks. The next
+// scheduled time is the first after the anchor and the last counted time;
+// a firing that waits shows its reason and a next time in the past. A
+// paused Schedule shows when it was paused, and no next time and no wait.
+// A Schedule with no state of its firing counted nothing.
+func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
+	s := newState()
+	eventCatalog(t, s)
+	start := time.Date(2026, time.December, 1, 9, 0, 30, 0, time.UTC)
+	schedule := func(id catalog.ObjectID, name string, paused bool) {
+		d := &catalog.Schedule{
+			ID: id, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20,
+			MaxInflight: 1, AckWaitMicros: 1_000_000, MaxDeliver: 1, MaxDefer: 1,
+			RetryDelayMinMicros: 1_000, RetryDelayMaxMicros: 1_000, AnchorMicros: start.UnixMicro(),
+		}
+		if paused {
+			d.Paused, d.PausedAtMicros = true, start.Add(10*time.Minute).UnixMicro()
+		}
+		s.object(t, catalog.PublicID, name, d)
+	}
+	schedule(51, "a_wait", false)
+	schedule(52, "b_paused", true)
+	schedule(53, "c_new", false)
+	state := func(id catalog.ObjectID, st keyspace.ScheduleState) {
+		s.Put(keyspace.ScheduleStateKey(uint64(id)), keyspace.EncodeScheduleState(st))
+	}
+	state(51, keyspace.ScheduleState{
+		HasLastScheduled: true, LastScheduledMicros: start.Add(150 * time.Second).UnixMicro(),
+		SkippedMissedCount: 3, SkippedStillRunningCount: 1, LastSkipReason: keyspace.SkipStillRunning, BlockedReason: keyspace.BlockedBufferFull,
+	})
+	state(52, keyspace.ScheduleState{
+		HasLastScheduled: true, LastScheduledMicros: start.Add(90 * time.Second).UnixMicro(),
+		SkippedMissedCount: 1, LastSkipReason: keyspace.SkipMissed, BlockedReason: keyspace.BlockedBufferFull,
+	})
+	ticks := events{visible: 2, visibleBytes: 1 << 19, oldest: start.Add(time.Minute).UnixMicro()}
+	putShard(s, 51, ticks)
+	if err := putTenant(s, 51, keyspace.NoTenant(), 0, ticks); err != nil {
+		t.Fatal(err)
+	}
+	key, err := keyspace.ConsumerTenantStatsKey(51, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Put(key, keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{
+		PendingCount: 1, DeliveringCount: 1, OldestPendingAt: start.Add(time.Minute).UnixMicro(),
+	}}))
+	s.Put(keyspace.ConsumerShardMetaKey(51), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardDLQCount: 2, ShardDLQBytes: 128, DLQDroppedCount: 3}))
+	c := s.context(t, "")
+	c.Now = start.Add(4 * time.Minute)
+	c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 50 }
+	at := func(d time.Duration) string { return fmt.Sprintf("TIMESTAMP %d µs", start.Add(d).UnixMicro()) }
+	want := []string{
+		"'public' | 'a_wait' | 'ACTIVE' | NULL | " + at(210*time.Second) + " | 'BUFFER_FULL' | " + at(150*time.Second) + " | 4 | 'STILL_RUNNING' | 1 | 1 | 1 | 1 | 0 | 0 | 524288 | 50 | INTERVAL 180000000 µs | 2 | 128 | 3",
+		"'public' | 'b_paused' | 'PAUSED' | " + at(10*time.Minute) + " | NULL | NULL | " + at(90*time.Second) + " | 1 | 'MISSED' | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0",
+		"'public' | 'c_new' | 'ACTIVE' | NULL | " + at(30*time.Second) + " | NULL | NULL | 0 | NULL | 3 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | NULL | 0 | 0 | 0",
+	}
+	if got := read(t, systemviews.ScheduleStats, c); !slices.Equal(got, want) {
+		t.Errorf("system.schedule_stats has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }

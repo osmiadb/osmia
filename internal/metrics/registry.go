@@ -56,6 +56,9 @@ type Registry struct {
 	// Consumers and the Queues. It is nil until the server sets it, and the
 	// metrics have no series then.
 	deliveries atomic.Pointer[func() ([]Delivery, error)]
+	// schedules gives the values of the metrics osmia_schedule_*. It is nil
+	// until the server sets it, and the metrics have no series then.
+	schedules atomic.Pointer[func() ([]Schedule, error)]
 	// consumeStreams gives the value of osmia_consume_streams_active. It is
 	// nil until the server sets it, and the gauge is 0 then.
 	consumeStreams atomic.Pointer[func() int]
@@ -171,6 +174,9 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerDeliveries(); err != nil {
+		return nil, err
+	}
+	if err := r.registerSchedules(); err != nil {
 		return nil, err
 	}
 	if err := r.registerColumnar(); err != nil {

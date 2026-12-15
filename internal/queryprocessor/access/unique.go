@@ -25,7 +25,9 @@ import (
 // entry of another row with the same values. Apply removes the entries of
 // all its changes before it writes any, so a statement that moves values
 // among its rows, such as UPDATE t SET n = n + 1, meets only the state at
-// its end.
+// its end. ApplyRow, which writes one row at a time and leaves no write of
+// a row that fails, reads the span of each entry before it writes the row:
+// a key in the span is then the entry of another row.
 //
 // The read of the span is a read of the transaction. A transaction that
 // commits an entry with the same values after the snapshot of this one

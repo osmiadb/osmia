@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -189,13 +190,42 @@ func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 	}
 }
 
-// This server does not build ON ROW ERROR SKIP on an INSERT into a table: it
-// returns UNIMPLEMENTED.
-func TestOnRowErrorSkipOfATableInsertIsUnimplemented(t *testing.T) {
+// ON ROW ERROR SKIP binds on an INSERT whose input rows have positions:
+// VALUES, and a standalone SELECT from unnest of a parameter. On another
+// INSERT ... SELECT, it fails with INVALID_REQUEST. A literal of a row of
+// VALUES without a value of its type fails the row with ON ROW ERROR SKIP,
+// and the statement without it.
+func TestOnRowErrorSkipNeedsInputRowsWithPositions(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
-	if _, err := bindIn(t, "INSERT INTO t (id) VALUES (1) ON ROW ERROR SKIP", c, c); reasonOf(err) != reasons.Unimplemented {
-		t.Errorf("bind = %v, want UNIMPLEMENTED", err)
+	for _, tc := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"INSERT INTO t (id) VALUES (1) ON ROW ERROR SKIP", reasons.Error{}},
+		{"INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'b') ON ROW ERROR SKIP RETURNING id", reasons.Error{}},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) ON ROW ERROR SKIP", reasons.Error{}},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) ON CONFLICT (id) DO UPDATE SET name = 'x' ON ROW ERROR SKIP", reasons.Error{}},
+		{"INSERT INTO t (id, name) VALUES (1, CAST('9999999999999999999999' AS STRING)), (99999999999999999999, 'b') ON ROW ERROR SKIP", reasons.Error{}},
+		{"INSERT INTO t (id) VALUES (99999999999999999999)", reasons.ValueOutOfRange},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) WHERE u.id > 0 ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) ORDER BY u.id ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) LIMIT 1 ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT DISTINCT u.id FROM unnest($rows) AS u(id INT64) ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT max(u.id) FROM unnest($rows) AS u(id INT64) ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) GROUP BY u.id ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($a) AS u(id INT64) UNION ALL SELECT v.id FROM unnest($b) AS v(id INT64) ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) WITH w AS (SELECT 1 AS id) SELECT u.id FROM unnest($rows) AS u(id INT64) ON ROW ERROR SKIP", reasons.InvalidRequest},
+		{"INSERT INTO t (id) SELECT id + 100 FROM t ON ROW ERROR SKIP", reasons.InvalidRequest},
+	} {
+		s, err := bindIn(t, tc.sql, c, c)
+		if reasonOf(err) != tc.want {
+			t.Errorf("bind %q = %v, want %v", tc.sql, err, tc.want)
+			continue
+		}
+		if err == nil && strings.Contains(tc.sql, "SKIP") && !s.(*Insert).OnRowErrorSkip {
+			t.Errorf("bind %q: OnRowErrorSkip is false", tc.sql)
+		}
 	}
 }
 
@@ -215,6 +245,8 @@ func TestTheInputRowsOfAnInsertHavePositions(t *testing.T) {
 		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64)", true, true},
 		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) WHERE u.id > 0", false, false},
 		{"INSERT INTO t (id) SELECT id + 100 FROM t", false, false},
+		{"INSERT INTO t (id) SELECT u.id FROM unnest($rows) AS u(id INT64) ORDER BY u.id", false, false},
+		{"INSERT INTO t (id) SELECT max(u.id) FROM unnest($rows) AS u(id INT64)", false, false},
 	} {
 		s, err := bindIn(t, tc.sql, c, c)
 		if err != nil {

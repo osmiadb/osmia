@@ -258,31 +258,17 @@ func (cw *changeWriter) removeEntries(c Change) error {
 	return nil
 }
 
-// addEntries writes the entries of the unique constraints of the table of
-// cw that the change c gives to its row, and appends to written the entries
-// of the sets with a check, for verifyEntries. It fails with INVALID_VALUE
-// when the key of an entry is larger than keyMaxBytes. which says which row
-// it is, for the error.
-func (cw *changeWriter) addEntries(c Change, which string, written [][]writtenEntry) error {
-	if len(cw.sets) == 0 || c.New == nil {
-		return nil
-	}
-	held := cw.scope()
-	defer held.release()
-	changes, err := entryChanges(*cw.t, cw.sets, c, cw.acct, held.acct)
-	if err != nil {
-		return err
-	}
-	for i, ch := range changes {
+// addEntries writes the entries of ec, which a change gives to its row in
+// the sets of the table of cw, and appends to written the entries of the
+// sets with a check, for verifyEntries, when written is not nil.
+func (cw *changeWriter) addEntries(ec []entryChange, written [][]writtenEntry) error {
+	for i, ch := range ec {
 		for _, e := range ch.added {
-			if err := cw.sets[i].checkSize(*cw.t, e, which); err != nil {
-				return err
-			}
 			cw.w.Put(e.key, nil)
 			if err := cw.pass(len(e.key)); err != nil {
 				return err
 			}
-			if cw.sets[i].verify != nil && cw.acct != nil {
+			if written != nil && cw.sets[i].verify != nil && cw.acct != nil {
 				if err := cw.acct.Hold(len(e.key)); err != nil {
 					return err
 				}
@@ -363,6 +349,6 @@ func (t Table) UniqueKeys(values []types.Value) ([][]byte, error) {
 	return out, nil
 }
 
-// rowName returns the name of the row n of of, counted from 0, for the
+// RowName returns the name of the row n of of, counted from 0, for the
 // errors, such as "the row 2 of VALUES".
-func rowName(n int, of string) string { return "the row " + strconv.Itoa(n+1) + " of " + of }
+func RowName(n int, of string) string { return "the row " + strconv.Itoa(n+1) + " of " + of }

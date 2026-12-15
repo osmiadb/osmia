@@ -1,10 +1,15 @@
 package access
 
 import (
+	"bytes"
 	"errors"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -70,5 +75,114 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 		if !errors.Is(err, end) || c.writes(w) != 1024 {
 			t.Errorf("Apply of %d %s = %v after %d writes, want the end after 1024", len(rows), c.name, err, c.writes(w))
 		}
+	}
+}
+
+// selfLinked returns a table with a unique constraint, a bitmap index, and
+// an ENFORCED link to itself:
+//
+//	id INT64 (1), code STRING (2), name STRING (3), parent Nullable(INT64) (4),
+//	PRIMARY KEY (id), UNIQUE (code), INDEX (name), INDEX (parent),
+//	LINK p (parent) TO the table itself ENFORCED
+func selfLinked(t *testing.T) Table {
+	t.Helper()
+	def := catalog.NewTable(30)
+	for _, c := range []catalog.Column{{Name: "id", Type: int64Type}, {Name: "code", Type: stringType}, {Name: "name", Type: stringType}, {Name: "parent", Type: nullInt64}} {
+		if _, err := def.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddUnique("code_key", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []catalog.ColumnID{3, 4} {
+		if _, err := def.AddIndex(col); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := def.AddLink("p", []catalog.ColumnID{4}, 30, "public", "nodes", true); err != nil {
+		t.Fatal(err)
+	}
+	return Prepare(catalog.TableRef{Def: def, Name: "public.nodes", Links: &catalog.Links{
+		TableTargets: []catalog.TableTarget{{Def: def, Name: "public.nodes", Link: def.Links[0], Columns: []int{3}}},
+	}})
+}
+
+// node returns the row of selfLinked with the values, and no parent for a
+// parent of 0.
+func node(t *testing.T, tbl Table, id int64, code, name string, parent int64) *Row {
+	p := types.Null()
+	if parent != 0 {
+		p = types.Int64Value(parent)
+	}
+	return encoded(t, tbl, []types.Value{types.Int64Value(id), types.StringValue(code), types.StringValue(name), p})
+}
+
+// ApplyRow checks the row before it writes it. A row that fails a check of
+// its primary key, of its unique constraint, of the size of a key of its
+// index or of its constraint, or of its link leaves every key, every bit of
+// the bitmaps, and the row ID counter as they were, and the row is not
+// half written. The reads that decided the failure stay reads of the
+// transaction. A row whose link names the row itself, or a row that an
+// earlier call wrote, passes.
+func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
+	tbl := selfLinked(t)
+	m := newBitmapMemTxn()
+	acct := statement(t)
+	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 1, "a", "n", 0)}); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", keyMaxBytes)
+	for _, c := range []struct {
+		name string
+		row  *Row
+		want reasons.Error
+		read []byte
+	}{
+		{"the primary key of another row", node(t, tbl, 1, "b", "n", 0), reasons.UniqueViolation, node(t, tbl, 1, "b", "n", 0).key},
+		{"the code of another row", node(t, tbl, 2, "a", "n", 0), reasons.UniqueViolation, nil},
+		{"a code over the limit of a key", node(t, tbl, 2, long, "n", 0), reasons.InvalidValue, nil},
+		{"a name over the limit of a key", node(t, tbl, 2, "b", long, 0), reasons.InvalidValue, nil},
+		{"a parent that does not exist", node(t, tbl, 2, "b", "n", 9), reasons.ReferenceViolation, node(t, tbl, 9, "z", "n", 0).key},
+	} {
+		keys, counters := maps.Clone(m.keys), maps.Clone(m.counters)
+		m.resetCounters()
+		err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: c.row, N: 3})
+		wantReason(t, c.name, err, c.want)
+		if !maps.EqualFunc(keys, m.keys, bytes.Equal) || !maps.Equal(counters, m.counters) || len(m.puts) != 0 || len(m.bitmapOps) != 0 {
+			t.Errorf("%s: ApplyRow wrote %d keys and %d bits, and the counters went from %v to %v", c.name, len(m.puts), len(m.bitmapOps), counters, m.counters)
+		}
+		if c.read != nil && !m.readsOverlapKey(c.read) {
+			t.Errorf("%s: the transaction did not read the key %x that decided the failure", c.name, c.read)
+		}
+	}
+	// A change of a row that would take the code of another row leaves the
+	// row with its entries and its bits.
+	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 2, "b", "n", 0)}); err != nil {
+		t.Fatal(err)
+	}
+	keys := maps.Clone(m.keys)
+	m.resetCounters()
+	old := storedRow(t, m, tbl, node(t, tbl, 2, "b", "n", 0).Values)
+	wantReason(t, "a change to the code of another row", ApplyRow(m, acct, &tbl, "VALUES", Change{Old: old, New: node(t, tbl, 2, "a", "m", 0)}), reasons.UniqueViolation)
+	if !maps.EqualFunc(keys, m.keys, bytes.Equal) || len(m.bitmapOps) != 0 {
+		t.Errorf("a change that failed edited %d bits, and the keys changed: %v", len(m.bitmapOps), !maps.EqualFunc(keys, m.keys, bytes.Equal))
+	}
+	for _, c := range []struct {
+		name string
+		row  *Row
+	}{
+		{"a row that names itself", node(t, tbl, 5, "e", "n", 5)},
+		{"a row that names an earlier row", node(t, tbl, 6, "f", "n", 1)},
+	} {
+		if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: c.row}); err != nil {
+			t.Errorf("%s: ApplyRow = %v, want nil", c.name, err)
+		}
+	}
+	if got := m.counters; len(got) != 1 || slices.Collect(maps.Values(got))[0] != 4 {
+		t.Errorf("the row ID counter is %v after 4 rows that passed, want 4", got)
 	}
 }

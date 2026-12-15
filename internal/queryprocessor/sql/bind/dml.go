@@ -50,10 +50,17 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 		}
 		out.ErrorRowIndexed = out.RowIndexed
 	} else {
-		if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
+		prev := b.deferRowLiteralErr
+		b.deferRowLiteralErr = s.OnRowErrorSkip
+		out.Rows, err = b.insertValues(s.Values, t, targets)
+		b.deferRowLiteralErr = prev
+		if err != nil {
 			return nil, err
 		}
 		out.RowIndexed, out.ErrorRowIndexed = true, len(s.Values) > 1
+	}
+	if s.OnRowErrorSkip && !out.RowIndexed {
+		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes the input rows of VALUES or of a standalone SELECT ... FROM unnest($<name>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT, so that each input row has a position")
 	}
 	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
 		return nil, err

@@ -121,7 +121,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		if c.New == nil {
 			continue
 		}
-		if err := cw.add(c, prep[i], rebuiltRow, written); err != nil {
+		if err := cw.rebuilt(c, prep[i], written); err != nil {
 			return err
 		}
 	}
@@ -265,4 +265,16 @@ func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 		return found && def.Columns[pos].AutoIncrement, nil
 	}
 	return true, nil
+}
+
+// rebuilt checks the new row of the change c, which keeps its row ID, as
+// sized does, and writes what c gives it.
+func (cw *changeWriter) rebuilt(c Change, pc preparedChange, written [][]writtenEntry) error {
+	held := cw.scope()
+	defer held.release()
+	ec, err := cw.sized(c, pc, rebuiltRow, held)
+	if err != nil {
+		return err
+	}
+	return cw.add(c, pc, ec, written)
 }

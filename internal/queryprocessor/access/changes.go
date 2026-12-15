@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"math"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -219,7 +220,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 			if c.New != nil && cw.keepOnUpdate {
 				continue
 			}
-			if err := cw.editBits(spec, pc.oldKt, pc.oldEnc[j].fwdVals, chunkID, offset, false, ""); err != nil {
+			if err := cw.editBits(spec, pc.oldKt, pc.oldEnc[j].fwdVals, chunkID, offset, false); err != nil {
 				return err
 			}
 		}
@@ -233,20 +234,83 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 		if bytes.Equal(pc.oldEnc[j].revVal, pc.newEnc[j].revVal) {
 			continue
 		}
-		if err := cw.editBits(spec, pc.oldKt, diffSortedBytes(pc.oldEnc[j].fwdVals, pc.newEnc[j].fwdVals), chunkID, offset, false, ""); err != nil {
+		if err := cw.editBits(spec, pc.oldKt, diffSortedBytes(pc.oldEnc[j].fwdVals, pc.newEnc[j].fwdVals), chunkID, offset, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// sized returns what the change c does to the entries of the unique
+// constraints, and checks the size of every key that c gives its new row
+// before any write of c: each entry of a unique constraint and each forward
+// chunk key of a bitmap index. It fails with INVALID_VALUE when one is
+// larger than keyMaxBytes. which says which row it is, for the error. It
+// counts the entries in held, which holds them until the caller releases it.
+//
+// The key of a forward chunk ends with the chunk of the row ID, whose
+// encoding is shorter for a small row ID. The check counts the chunk of the
+// largest row ID, so a value fits in an index or does not whatever row ID
+// its row takes, and the check runs before the row takes one.
+func (cw *changeWriter) sized(c Change, pc preparedChange, which string, held heldScope) ([]entryChange, error) {
+	var ec []entryChange
+	if len(cw.sets) > 0 {
+		var err error
+		if ec, err = entryChanges(*cw.t, cw.sets, c, cw.acct, held.acct); err != nil {
+			return nil, err
+		}
+		for i, ch := range ec {
+			for _, e := range ch.added {
+				if err := cw.sets[i].checkSize(*cw.t, e, which); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if !cw.ids {
+		return ec, nil
+	}
+	for j, spec := range cw.specs {
+		vals, _ := cw.setBits(c, pc, j)
+		for _, encVal := range vals {
+			fwdKey, err := keyspace.BitmapForwardKeyEncoded(uint64(cw.t.Def.ID), spec.id, pc.newKt, encVal, lastBitmapChunk)
+			if err != nil {
+				return nil, err
+			}
+			if err := checkBitmapKeySize(*cw.t, spec.what, fwdKey, which); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return ec, nil
+}
+
+// lastBitmapChunk is the chunk of the largest row ID, whose forward chunk
+// keys are the longest.
+var lastBitmapChunk = keyspace.BitmapChunkID(math.MaxUint64)
+
+// setBits returns the encoded values of the bitmap index j whose bits the
+// change c sets for its new row, and whether it writes the reverse entry
+// of the new row: every value of an inserted row and of a row that moves to
+// another tenant, and the values that an UPDATE in one tenant adds.
+func (cw *changeWriter) setBits(c Change, pc preparedChange, j int) ([][]byte, bool) {
+	if c.Old == nil || !pc.sameTen {
+		return pc.newEnc[j].fwdVals, true
+	}
+	if !bytes.Equal(pc.oldEnc[j].revVal, pc.newEnc[j].revVal) {
+		return diffSortedBytes(pc.newEnc[j].fwdVals, pc.oldEnc[j].fwdVals), true
+	}
+	return nil, false
+}
+
 // add writes what the change c gives its new row, whose row ID is set in a
 // table with row IDs: the put of the row, and in a table with row IDs the
 // row ID map of an inserted or a moved row, and the bits and the reverse
-// entries of the values that c changes, and the entries of the unique
-// constraints that the old row does not have, which it appends to written
-// for the checks of their sets. which says which row it is, for the errors.
-func (cw *changeWriter) add(c Change, pc preparedChange, which string, written [][]writtenEntry) error {
+// entries of the values that c changes, and the entries of ec, the entries
+// of the unique constraints that the old row does not have, which sized
+// checked. It appends to written the entries of the sets with a check, for
+// verifyEntries, when written is not nil.
+func (cw *changeWriter) add(c Change, pc preparedChange, ec []entryChange, written [][]writtenEntry) error {
 	_, put, _ := writes(c)
 	value := put.value
 	if cw.ids {
@@ -257,16 +321,16 @@ func (cw *changeWriter) add(c Change, pc preparedChange, which string, written [
 		return err
 	}
 	if cw.ids {
-		if err := cw.addRowID(c, pc, put.rowID, which); err != nil {
+		if err := cw.addRowID(c, pc, put.rowID); err != nil {
 			return err
 		}
 	}
-	return cw.addEntries(c, which, written)
+	return cw.addEntries(ec, written)
 }
 
 // addRowID writes the row ID map, the bits, and the reverse entries that
 // the change c gives its new row with the row ID rowID.
-func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64, which string) error {
+func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64) error {
 	tableID := uint64(cw.t.Def.ID)
 	// The row ID map changes for an INSERT, a move to another tenant, and
 	// a change of the primary key. An UPDATE that keeps the key keeps it.
@@ -283,14 +347,8 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64, whic
 	chunkID := keyspace.BitmapChunkID(rowID)
 	offset := keyspace.BitmapChunkOffset(rowID)
 	for j, spec := range cw.specs {
-		var toSet [][]byte
-		writeRev := false
-		if c.Old == nil || !pc.sameTen {
-			toSet, writeRev = pc.newEnc[j].fwdVals, true
-		} else if !bytes.Equal(pc.oldEnc[j].revVal, pc.newEnc[j].revVal) {
-			toSet, writeRev = diffSortedBytes(pc.newEnc[j].fwdVals, pc.oldEnc[j].fwdVals), true
-		}
-		if err := cw.editBits(spec, pc.newKt, toSet, chunkID, offset, true, which); err != nil {
+		toSet, writeRev := cw.setBits(c, pc, j)
+		if err := cw.editBits(spec, pc.newKt, toSet, chunkID, offset, true); err != nil {
 			return err
 		}
 		if writeRev {
@@ -308,10 +366,8 @@ func (cw *changeWriter) addRowID(c Change, pc preparedChange, rowID uint64, whic
 }
 
 // editBits sets or clears the bit at offset in the forward chunk chunkID of
-// each encoded value of vals of the index spec, of the tenant part kt. A
-// set checks the size of the key of the chunk; which says which row it is,
-// for the error.
-func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals [][]byte, chunkID uint64, offset uint16, set bool, which string) error {
+// each encoded value of vals of the index spec, of the tenant part kt.
+func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals [][]byte, chunkID uint64, offset uint16, set bool) error {
 	tableID := uint64(cw.t.Def.ID)
 	for _, encVal := range vals {
 		fwdKey, err := keyspace.BitmapForwardKeyEncoded(tableID, spec.id, kt, encVal, chunkID)
@@ -319,9 +375,6 @@ func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals 
 			return err
 		}
 		if set {
-			if err := checkBitmapKeySize(*cw.t, spec.what, fwdKey, which); err != nil {
-				return err
-			}
 			err = cw.bm.SetBitmapBit(fwdKey, offset)
 		} else {
 			err = cw.bm.ClearBitmapBit(fwdKey, offset)
@@ -339,10 +392,10 @@ func (cw *changeWriter) editBits(spec bitmapIndexSpec, kt keyspace.Tenant, vals 
 // apply writes the changes as Apply does, with the sets of entries sets of
 // the definition of t, in two steps. It first writes what each change takes
 // from its old row. Then, for each change in the order of changes, it
-// checks that no other row has the primary key of a row that the change
-// inserts or moves, gives the row of a table with row IDs its row ID, and
-// writes what the change gives its new row. Last, it checks the entries
-// that it wrote by the checks of their sets.
+// checks the new row of the change as sized and free do, gives the row of a
+// table with row IDs its row ID, and writes what the change gives its new
+// row. Last, it checks the entries that it wrote by the checks of their
+// sets.
 func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet, changes []Change) error {
 	cw, err := newChangeWriter(tx, acct, t, sets)
 	if err != nil {
@@ -359,30 +412,115 @@ func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet
 	}
 	written := make([][]writtenEntry, len(sets))
 	for i, c := range changes {
-		_, put, free := writes(c)
-		if put == nil {
+		if c.New == nil {
 			continue
 		}
-		which := rowName(c.N, of)
-		if free {
-			_, found, err := tx.Get(keyOf(*t, catalog.Key{Kind: catalog.PrimaryKeyKind}), put.key)
-			if err != nil {
-				return err
-			}
-			if found {
-				return duplicateKey(*t, which)
-			}
-		}
-		if cw.ids {
-			if err := takeRowID(tx, t, c, prep[i], put); err != nil {
-				return err
-			}
-		}
-		if err := cw.add(c, prep[i], which, written); err != nil {
+		if err := cw.put(tx, c, prep[i], RowName(c.N, of), written); err != nil {
 			return err
 		}
 	}
 	return verifyEntries(tx, acct, *t, sets, written)
+}
+
+// put checks the new row of the change c, gives it its row ID in a table
+// with row IDs, and writes what c gives it, as apply says.
+func (cw *changeWriter) put(tx Txn, c Change, pc preparedChange, which string, written [][]writtenEntry) error {
+	held := cw.scope()
+	defer held.release()
+	ec, err := cw.sized(c, pc, which, held)
+	if err != nil {
+		return err
+	}
+	if err := cw.free(tx, c, which); err != nil {
+		return err
+	}
+	if cw.ids {
+		if err := takeRowID(tx, cw.t, c, pc, c.New); err != nil {
+			return err
+		}
+	}
+	return cw.add(c, pc, ec, written)
+}
+
+// free fails with UNIQUE_VIOLATION when another row has the primary key of
+// the new row of the change c, which the change inserts or moves. It reads
+// the key, so a transaction that commits a row at the key after the
+// snapshot conflicts with this one. which says which row it is, for the
+// error.
+func (cw *changeWriter) free(tx Txn, c Change, which string) error {
+	if _, _, free := writes(c); !free {
+		return nil
+	}
+	_, found, err := tx.Get(keyOf(*cw.t, catalog.Key{Kind: catalog.PrimaryKeyKind}), c.New.key)
+	if err != nil {
+		return err
+	}
+	if found {
+		return duplicateKey(*cw.t, which)
+	}
+	return nil
+}
+
+// ApplyRow writes the change ch of one row of the table t, as Apply does
+// with the one change, and checks the row before it writes it: every check
+// that can fail for the row runs before ch writes a key or takes a row ID,
+// so a failure leaves the transaction as it was before the call. ApplyRow
+// checks the unique constraints and the ENFORCED links of the new row at
+// once, on the state of the transaction before the change, and not after
+// the last row of the statement as Apply and Checks do: a row that names a
+// row that a later row of the statement writes fails. A link of the new row
+// that names the row itself holds. ch keeps the primary key of its row, as
+// an INSERT and an ON CONFLICT DO UPDATE do, so ch takes no key away that a
+// link can point to. of names the rows of the statement in the errors. The
+// reads of the checks are reads of the transaction.
+func ApplyRow(tx Txn, acct *account.Statement, t *Table, of string, ch Change) error {
+	if ch.moves() {
+		return fmt.Errorf("apply a change of a row of the table %d one row at a time: the change moves the row", t.Def.ID)
+	}
+	sets, err := uniqueEntrySets(t.Def)
+	if err != nil {
+		return err
+	}
+	cw, err := newChangeWriter(tx, acct, t, sets)
+	if err != nil {
+		return err
+	}
+	prep, err := cw.prepare([]Change{ch})
+	if err != nil {
+		return err
+	}
+	pc, which := prep[0], RowName(ch.N, of)
+	held := cw.scope()
+	defer held.release()
+	ec, err := cw.sized(ch, pc, which, held)
+	if err != nil {
+		return err
+	}
+	if err := cw.free(tx, ch, which); err != nil {
+		return err
+	}
+	for i, x := range ec {
+		if sets[i].verify == nil {
+			continue
+		}
+		for _, e := range x.added {
+			if err := sets[i].verify(tx, acct, *t, e); err != nil {
+				return err
+			}
+		}
+	}
+	if err := checkTargetsNow(tx, acct, *t, ch); err != nil {
+		return err
+	}
+	if err := cw.remove(ch, pc); err != nil {
+		return err
+	}
+	if cw.ids {
+		if err := takeRowID(tx, t, ch, pc, ch.New); err != nil {
+			return err
+		}
+	}
+	return cw.add(ch, pc, ec, nil)
 }
 
 // takeRowID gives put, the new row of the change c of a row of the table

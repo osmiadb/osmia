@@ -1,6 +1,7 @@
 package access
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -33,6 +34,11 @@ import (
 //     changes, takes its key away. When no row has the key at the end of the
 //     statement, the check verifies that no incoming LINK still points to it.
 //     When one does, the statement fails with DEPENDENTS_EXIST.
+//
+// ApplyRow checks the target rows of a row at once instead, before it
+// writes the row, on the state with the rows that the statement wrote
+// before: a row of a statement with ON ROW ERROR SKIP that fails leaves no
+// write and no check behind.
 //
 // Both reads are reads of the transaction, so concurrent conflicting writes
 // abort and retry.
@@ -110,50 +116,20 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 	if c.tableNamed == nil {
 		c.tableNamed, c.gone = map[string]bool{}, map[string]bool{}
 	}
-	if ch.New != nil {
-		id, err := rowTenant(t.Def, t.Name, ch.New.Values)
-		if err != nil {
+	targets, err := ownedTargets(t, ch)
+	if err != nil {
+		return err
+	}
+	for _, o := range targets {
+		dedup := string(o.key)
+		if c.tableNamed[dedup] {
+			continue
+		}
+		if err := acct.Hold(len(o.key)); err != nil {
 			return err
 		}
-		var oldID tenant.Key
-		if ch.Old != nil {
-			if oldID, err = rowTenant(t.Def, t.Name, ch.Old.Values); err != nil {
-				return err
-			}
-		}
-		for i := range t.Links.TableTargets {
-			target := &t.Links.TableTargets[i]
-			vals := make([]types.Value, len(target.Columns))
-			hasNull := false
-			sameAsOld := ch.Old != nil && oldID == id
-			for j, pos := range target.Columns {
-				v := ch.New.Values[pos]
-				if v.IsNull() {
-					hasNull = true
-					break
-				}
-				vals[j] = v
-				if sameAsOld && (ch.Old.Values[pos].IsNull() || !types.Equal(ch.Old.Values[pos], v)) {
-					sameAsOld = false
-				}
-			}
-			if hasNull || sameAsOld {
-				continue
-			}
-			key, err := tableTargetKey(*target, id, vals)
-			if err != nil {
-				return err
-			}
-			dedup := string(key)
-			if c.tableNamed[dedup] {
-				continue
-			}
-			if err := acct.Hold(len(key)); err != nil {
-				return err
-			}
-			c.tableNamed[dedup] = true
-			c.tableTargets = append(c.tableTargets, tableTargetCheck{t: t, target: target, key: key, row: ch.N})
-		}
+		c.tableNamed[dedup] = true
+		c.tableTargets = append(c.tableTargets, tableTargetCheck{t: t, target: o.target, key: o.key, row: ch.N})
 	}
 	if len(t.Links.TableIncoming) == 0 || !ch.moves() || c.gone[string(ch.Old.key)] {
 		return nil
@@ -180,6 +156,88 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 	}
 	c.gone[string(ch.Old.key)] = true
 	c.removed = append(c.removed, removedKey{t: t, key: ch.Old.key, id: id, tenant: tenantVal, values: pkVals})
+	return nil
+}
+
+// ownedTarget is the target row that a row names through an ENFORCED
+// table-level LINK: the link, and the key of the row.
+type ownedTarget struct {
+	target *catalog.TableTarget
+	key    []byte
+}
+
+// ownedTargets returns the target rows that the change ch of a row of t
+// owes: for each ENFORCED table-level LINK of t whose constituent columns
+// are all non-NULL in the new row, and which names another row than the
+// old row of ch in its tenant, the row that it names.
+func ownedTargets(t Table, ch Change) ([]ownedTarget, error) {
+	if ch.New == nil || t.Links == nil {
+		return nil, nil
+	}
+	id, err := rowTenant(t.Def, t.Name, ch.New.Values)
+	if err != nil {
+		return nil, err
+	}
+	var oldID tenant.Key
+	if ch.Old != nil {
+		if oldID, err = rowTenant(t.Def, t.Name, ch.Old.Values); err != nil {
+			return nil, err
+		}
+	}
+	var out []ownedTarget
+	for i := range t.Links.TableTargets {
+		target := &t.Links.TableTargets[i]
+		vals := make([]types.Value, len(target.Columns))
+		hasNull := false
+		sameAsOld := ch.Old != nil && oldID == id
+		for j, pos := range target.Columns {
+			v := ch.New.Values[pos]
+			if v.IsNull() {
+				hasNull = true
+				break
+			}
+			vals[j] = v
+			if sameAsOld && (ch.Old.Values[pos].IsNull() || !types.Equal(ch.Old.Values[pos], v)) {
+				sameAsOld = false
+			}
+		}
+		if hasNull || sameAsOld {
+			continue
+		}
+		key, err := tableTargetKey(*target, id, vals)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ownedTarget{target: target, key: key})
+	}
+	return out, nil
+}
+
+// checkTargetsNow checks the target rows that the change ch of a row of t
+// owes, as Finish does, on the state of the transaction before ch writes
+// its row. A target that is the new row of ch itself holds. It fails with
+// REFERENCE_VIOLATION when a target does not exist. The read of the key of
+// a target is a read of the transaction, with the target as its source.
+func checkTargetsNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
+	targets, err := ownedTargets(t, ch)
+	if err != nil {
+		return err
+	}
+	for _, o := range targets {
+		if o.target.Def.ID == t.Def.ID && bytes.Equal(o.key, ch.New.key) {
+			continue
+		}
+		_, found, err := tx.Get(o.target, o.key)
+		if err != nil {
+			return err
+		}
+		if err := acct.Pass(len(o.key)); err != nil {
+			return err
+		}
+		if !found {
+			return tableReferenceViolation(tableTargetCheck{t: t, target: o.target, key: o.key, row: ch.N})
+		}
+	}
 	return nil
 }
 

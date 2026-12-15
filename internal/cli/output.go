@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -354,6 +356,90 @@ func (j *jsonWriter) count(n uint64) error {
 }
 
 func (j *jsonWriter) done(string) error { return nil }
+
+// writeRowErrors writes to w the errors of the input rows that ON ROW ERROR
+// SKIP skipped, one line for each, in their order. With the format json, a
+// line is a JSON object with the members row_index, reason, message, and
+// metadata, whose members are in the byte order of their keys. With the
+// format table, a line is "row <row_index>: <reason>: <message>", and
+// " (<key>=<value>, ...)" in the byte order of the keys when the metadata is
+// not empty. oneLine keeps the line breaks and tabs of the text on the line.
+func writeRowErrors(w io.Writer, format string, errs []*osmiav1.RowError) error {
+	var b []byte
+	for _, re := range errs {
+		var err error
+		if format == formatJSON {
+			b, err = appendRowErrorJSON(b[:0], re)
+		} else {
+			b = appendRowErrorText(b[:0], re)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendRowErrorJSON(b []byte, re *osmiav1.RowError) ([]byte, error) {
+	b = append(b, `{"row_index":`...)
+	b = strconv.AppendUint(b, uint64(re.GetRowIndex()), 10)
+	quote := func(key, s string) error {
+		b = append(b, key...)
+		var err error
+		if b, err = jsontext.AppendQuote(b, s); err != nil {
+			return fmt.Errorf("the error of the input row %d is not valid UTF-8", re.GetRowIndex())
+		}
+		return nil
+	}
+	if err := quote(`,"reason":`, re.GetReason()); err != nil {
+		return nil, err
+	}
+	if err := quote(`,"message":`, re.GetMessage()); err != nil {
+		return nil, err
+	}
+	b = append(b, `,"metadata":{`...)
+	md := re.GetMetadata()
+	for i, k := range slices.Sorted(maps.Keys(md)) {
+		sep := ","
+		if i == 0 {
+			sep = ""
+		}
+		if err := quote(sep, k); err != nil {
+			return nil, err
+		}
+		if err := quote(":", md[k]); err != nil {
+			return nil, err
+		}
+	}
+	return append(b, "}}\n"...), nil
+}
+
+func appendRowErrorText(b []byte, re *osmiav1.RowError) []byte {
+	b = append(b, "row "...)
+	b = strconv.AppendUint(b, uint64(re.GetRowIndex()), 10)
+	b = append(b, ": "...)
+	b = append(b, oneLine(re.GetReason())...)
+	b = append(b, ": "...)
+	b = append(b, oneLine(re.GetMessage())...)
+	md := re.GetMetadata()
+	for i, k := range slices.Sorted(maps.Keys(md)) {
+		if i == 0 {
+			b = append(b, " ("...)
+		} else {
+			b = append(b, ", "...)
+		}
+		b = append(b, oneLine(k)...)
+		b = append(b, '=')
+		b = append(b, oneLine(md[k])...)
+	}
+	if len(md) > 0 {
+		b = append(b, ')')
+	}
+	return append(b, '\n')
+}
 
 // text returns v, a value of the type t, as text for a person: NULL, the
 // text form of its type, x” with the hexadecimal digits of a BYTES, and the

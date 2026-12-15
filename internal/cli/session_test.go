@@ -19,6 +19,7 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -56,7 +57,36 @@ func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest
 		sqls[i] = st.GetSql()
 	}
 	d.record(withTenant("ExecuteTx", req.GetTenant()) + ":" + strings.Join(sqls, " | "))
-	return &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetSteps()))}, nil
+	results := make([]*osmiav1.StepResult, len(sqls))
+	for i, sql := range sqls {
+		results[i] = stepResultOf(sql)
+	}
+	return &osmiav1.ExecuteTxResponse{Results: results}, nil
+}
+
+// stepResultOf returns the result that the recording server gives the
+// statement sql. A statement with ON ROW ERROR SKIP takes the input rows 0
+// and 2, which RETURNING returns as id 1 and 3, and skips the rows 1 and 3.
+// Any other statement returns nothing.
+func stepResultOf(sql string) *osmiav1.StepResult {
+	if !strings.Contains(sql, "ON ROW ERROR SKIP") {
+		return &osmiav1.StepResult{}
+	}
+	r := &osmiav1.StepResult{
+		Count: 2,
+		RowErrors: []*osmiav1.RowError{
+			{RowIndex: 1, Reason: "CHECK_VIOLATION", Message: "a\nb", Metadata: map[string]string{"objectName": "public.t", "constraint": "k_ok"}},
+			{RowIndex: 3, Reason: "DIVISION_BY_ZERO", Message: "division by zero"},
+		},
+	}
+	if strings.Contains(sql, "RETURNING") {
+		r.Rows = &osmiav1.ResultSet{
+			Columns: []*osmiav1.Column{{Name: "id", Type: "INT64"}},
+			Rows:    []*osmiav1.Row{{Values: []*osmiav1.Value{int64Value(1)}}, {Values: []*osmiav1.Value{int64Value(3)}}},
+		}
+		r.ReturnedRowIndices = []uint32{0, 2}
+	}
+	return r
 }
 
 func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
@@ -135,7 +165,7 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 				}
 				return ce
 			}
-			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Step{Step: &osmiav1.StepResult{}}}); err != nil {
+			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Step{Step: stepResultOf(sql)}}); err != nil {
 				return err
 			}
 		case *osmiav1.TransactionRequest_Commit:
@@ -612,5 +642,97 @@ func TestTenantFlagTakesATypeAndAnID(t *testing.T) {
 				t.Errorf("--tenant %q (from the environment %t): exit code %d, stdout %q, stderr %q; want 3 and an error", v, viaEnv, code.Code(), stdout.String(), stderr.String())
 			}
 		}
+	}
+}
+
+// The rows of RETURNING, or the count, go to the standard output, and the
+// RowErrors of a statement with ON ROW ERROR SKIP go to the standard error
+// after them, with or without RETURNING, and without returned_row_indices.
+// The statement succeeds: an open transaction stays open, and the
+// statements after it run.
+func TestSessionWritesRowErrorsToTheStandardError(t *testing.T) {
+	const (
+		insert          = "INSERT INTO t (id) VALUES (1), (1 / 0), (3), (-4) ON ROW ERROR SKIP"
+		insertReturning = insert + " RETURNING id"
+		emit            = "EMIT INTO ev (k) VALUES (1), (-2), (3), (1 / 0) ON ROW ERROR SKIP"
+	)
+	rowErrors := map[string]string{
+		formatJSON: `{"row_index":1,"reason":"CHECK_VIOLATION","message":"a\nb","metadata":{"constraint":"k_ok","objectName":"public.t"}}` + "\n" +
+			`{"row_index":3,"reason":"DIVISION_BY_ZERO","message":"division by zero","metadata":{}}` + "\n",
+		formatTable: `row 1: CHECK_VIOLATION: a\nb (constraint=k_ok, objectName=public.t)` + "\n" +
+			"row 3: DIVISION_BY_ZERO: division by zero\n",
+	}
+	type step struct {
+		sql    string
+		state  txState
+		stdout map[string]string
+		skips  bool
+	}
+	script := []step{
+		{insert, txNone, map[string]string{formatJSON: `{"count":2}` + "\n", formatTable: "count 2\n"}, true},
+		{insertReturning, txNone, map[string]string{formatJSON: `{"id":1}` + "\n" + `{"id":3}` + "\n", formatTable: "id\n--\n1\n3\n(2 rows)\n"}, true},
+		{"BEGIN", txDataOpen, map[string]string{formatJSON: "", formatTable: "BEGIN\n"}, false},
+		{insertReturning, txDataOpen, map[string]string{formatJSON: `{"id":1}` + "\n" + `{"id":3}` + "\n", formatTable: "id\n--\n1\n3\n(2 rows)\n"}, true},
+		{emit, txDataOpen, map[string]string{formatJSON: `{"count":2}` + "\n", formatTable: "count 2\n"}, true},
+		{"COMMIT", txNone, map[string]string{formatJSON: "", formatTable: "COMMIT\n"}, false},
+		{"BEGIN", txDataOpen, map[string]string{formatJSON: "", formatTable: "BEGIN\n"}, false},
+		{insert, txDataOpen, map[string]string{formatJSON: `{"count":2}` + "\n", formatTable: "count 2\n"}, true},
+		{"ROLLBACK", txNone, map[string]string{formatJSON: "", formatTable: "ROLLBACK\n"}, false},
+		{"DELETE FROM t", txNone, map[string]string{formatJSON: `{"count":0}` + "\n", formatTable: "count 0\n"}, false},
+	}
+	for _, format := range []string{formatJSON, formatTable} {
+		t.Run(format, func(t *testing.T) {
+			s, rec := startRecordingSession(t)
+			var stdout, stderr strings.Builder
+			s.opts.format = format
+			s.out = newResultWriter(format, &stdout)
+			s.errOut = &stderr
+			for _, st := range script {
+				stdout.Reset()
+				stderr.Reset()
+				if err := s.run(t.Context(), st.sql); err != nil {
+					t.Fatalf("run %q: %v", st.sql, err)
+				}
+				if s.tx.state != st.state {
+					t.Errorf("after %q, the session is in the state %d, want %d", st.sql, s.tx.state, st.state)
+				}
+				if got := stdout.String(); got != st.stdout[format] {
+					t.Errorf("%q wrote to the standard output\n%s\nwant\n%s", st.sql, got, st.stdout[format])
+				}
+				want := ""
+				if st.skips {
+					want = rowErrors[format]
+				}
+				if got := stderr.String(); got != want {
+					t.Errorf("%q wrote to the standard error\n%s\nwant\n%s", st.sql, got, want)
+				}
+			}
+			want := []string{
+				"ExecuteTx:" + insert, "ExecuteTx:" + insertReturning,
+				"Transaction:BEGIN", "Transaction:" + insertReturning, "Transaction:" + emit, "Transaction:COMMIT",
+				"Transaction:BEGIN", "Transaction:" + insert, "Transaction:ROLLBACK",
+				"ExecuteTx:DELETE FROM t",
+			}
+			if !slices.Equal(rec.calls, want) {
+				t.Errorf("the calls are %v, want %v", rec.calls, want)
+			}
+
+			sqls := make([]string, len(script))
+			for i, st := range script {
+				sqls[i] = st.sql
+			}
+			rec.calls = nil
+			stdout.Reset()
+			stderr.Reset()
+			if code := runStatements(t.Context(), s, sqls, IO{Stdout: &stdout, Stderr: &stderr}); code != clidefs.ExitCode0 {
+				t.Errorf("the script exited with %v, want 0\nstderr:\n%s", code, stderr.String())
+			}
+			if !slices.Equal(rec.calls, want) {
+				t.Errorf("the script made the calls %v, want %v", rec.calls, want)
+			}
+			if got, want := stderr.String(), strings.Repeat(rowErrors[format], 5); got != want {
+				t.Errorf("the script wrote to the standard error\n%s\nwant\n%s", got, want)
+			}
+		})
 	}
 }

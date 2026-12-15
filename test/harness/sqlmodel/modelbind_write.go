@@ -1,0 +1,221 @@
+package sqlmodel
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// writeBind is the binding of an INSERT, an UPDATE, or a DELETE of a table:
+// the definition of the table, the name by which the statement names it,
+// its rules, and the positions of the columns that the statement names.
+type writeBind struct {
+	def   *catalog.Table
+	name  string
+	rules *tableRules
+	// cols are the positions of the columns of an INSERT, or nil when it
+	// names none, and fill the position of the tenant column that it leaves
+	// out, which a batch of a tenant fills, or -1.
+	cols []int
+	fill int
+	// set are the positions of the columns of SET of an UPDATE.
+	set []int
+	// conflict is ON CONFLICT of an INSERT, or nil.
+	conflict *conflictBind
+	// returning is RETURNING as a SELECT of the row of the table, or nil.
+	returning *syntax.Select
+}
+
+// conflictBind is the binding of ON CONFLICT: the key that its columns
+// name, the primary key or the unique constraint unique of the rules, or
+// every key in their order when the statement names no column; and the
+// positions of the columns of DO UPDATE SET.
+type conflictBind struct {
+	any    bool
+	pk     bool
+	unique int
+	set    []int
+	// cols are the positions of the columns of ON CONFLICT.
+	cols []int
+}
+
+// bindWrite binds the INSERT, UPDATE, or DELETE s of a table. A write of a
+// generated column, and DO UPDATE SET of a column of the primary key, of an
+// AUTO_INCREMENT column, or of a generated column, are forms that the model
+// does not run.
+func (bd *binder) bindWrite(s syntax.Statement) error {
+	var (
+		name      *syntax.ObjectName
+		where     syntax.Expr
+		returning []*syntax.SelectItem
+	)
+	switch s := s.(type) {
+	case *syntax.Insert:
+		name, returning = s.Table, s.Returning
+	case *syntax.Update:
+		name, where, returning = s.Table, s.Where, s.Returning
+	case *syntax.Delete:
+		name, where, returning = s.Table, s.Where, s.Returning
+	}
+	if name == nil {
+		return notRunForm("a write of dead_letters(), which Bind does not bind")
+	}
+	def, ok := bd.cat.Table(name.Name.Name)
+	if !ok {
+		return fmt.Errorf("%w %s", errNoTable, name.Name.Name)
+	}
+	bd.read(def.ID)
+	rules, err := bd.rulesOf(def)
+	if err != nil {
+		return err
+	}
+	w := &writeBind{def: def, name: name.Name.Name, rules: rules, fill: -1}
+	row := &scope{items: []scopeItem{{name: w.name, def: def}}}
+	switch s := s.(type) {
+	case *syntax.Insert:
+		if err := bd.bindInsert(w, s); err != nil {
+			return err
+		}
+	case *syntax.Update:
+		for _, a := range s.Set {
+			pos, err := bd.column(w, a.Column)
+			if err != nil {
+				return err
+			}
+			if _, generated := rules.generated[pos]; generated {
+				return notRunForm("an UPDATE of the generated column %s", a.Column.Name)
+			}
+			w.set = append(w.set, pos)
+			if err := bd.bindExpr(a.Value, row); err != nil {
+				return err
+			}
+		}
+	}
+	if err := bd.bindExpr(where, row); err != nil {
+		return err
+	}
+	if returning != nil {
+		w.returning = &syntax.Select{Items: returning}
+		sb := &selectBind{from: &fromBind{def: def, table: def.ID}, stars: map[int]bool{}}
+		for _, it := range returning {
+			if !it.Star {
+				if err := bd.bindExpr(it.Expr, row); err != nil {
+					return err
+				}
+			}
+		}
+		if sb.cols, err = bd.selectColumns(w.returning, sb, row); err != nil {
+			return err
+		}
+		bd.b.selects[w.returning] = sb
+		bd.b.columns = sb.cols
+	}
+	bd.b.write = w
+	return nil
+}
+
+// column returns the position of the column c of the table of w. It fails
+// with errNoColumn when the table has no such column.
+func (bd *binder) column(w *writeBind, c *syntax.Ident) (int, error) {
+	pos, ok := w.def.ColumnIndexByName(c.Name)
+	if !ok {
+		return 0, fmt.Errorf("%w %s: the table %s has no column of the name", errNoColumn, c.Name, w.name)
+	}
+	bd.name(w.def, pos)
+	return pos, nil
+}
+
+// bindInsert binds the columns, the input rows, and ON CONFLICT of the
+// INSERT s.
+func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
+	def := w.def
+	var colTypes []types.Type
+	if s.Columns != nil {
+		for _, c := range s.Columns {
+			pos, err := bd.column(w, c)
+			if err != nil {
+				return err
+			}
+			if _, generated := w.rules.generated[pos]; generated {
+				return notRunForm("an INSERT of the generated column %s", c.Name)
+			}
+			w.cols = append(w.cols, pos)
+			colTypes = append(colTypes, def.Columns[pos].Type)
+		}
+		if pos, ok := def.ColumnIndex(def.TenantColumn); ok && def.HasTenant() && !slices.Contains(w.cols, pos) {
+			w.fill = pos
+		}
+	} else {
+		for _, c := range def.Columns {
+			colTypes = append(colTypes, c.Type)
+		}
+	}
+	if s.Query != nil {
+		bd.unnestTypes = colTypes
+		_, err := bd.bindQuery(s.Query, nil, nil)
+		bd.unnestTypes = nil
+		if err != nil {
+			return err
+		}
+	}
+	for _, tuple := range s.Values {
+		for _, e := range tuple {
+			if err := bd.bindExpr(e, nil); err != nil {
+				return err
+			}
+		}
+	}
+	oc := s.OnConflict
+	if oc == nil {
+		return nil
+	}
+	cb := &conflictBind{unique: -1}
+	if oc.Columns == nil {
+		cb.any = true
+	} else {
+		var at []int
+		for _, c := range oc.Columns {
+			pos, err := bd.column(w, c)
+			if err != nil {
+				return err
+			}
+			at = append(at, pos)
+		}
+		same := func(pos []int) bool {
+			return slices.Equal(slices.Sorted(slices.Values(at)), slices.Sorted(slices.Values(pos)))
+		}
+		pk, err := positions(def, def.PrimaryKey.Columns, "the primary key")
+		if err != nil {
+			return err
+		}
+		cb.pk, cb.cols = same(pk), at
+		if !cb.pk {
+			cb.unique = slices.IndexFunc(w.rules.uniques, same)
+			if cb.unique < 0 {
+				return notRunForm("ON CONFLICT on columns that are no key of the table")
+			}
+		}
+	}
+	both := &scope{items: []scopeItem{{name: w.name, def: def}, {name: "excluded", def: def}}}
+	for _, a := range oc.Set {
+		pos, err := bd.column(w, a.Column)
+		if err != nil {
+			return err
+		}
+		if _, generated := w.rules.generated[pos]; generated || def.Columns[pos].AutoIncrement || slices.Contains(def.PrimaryKey.Columns, def.Columns[pos].ID) || a.Optional {
+			return notRunForm("DO UPDATE SET of the column %s", a.Column.Name)
+		}
+		cb.set = append(cb.set, pos)
+		if err := bd.bindExpr(a.Value, both); err != nil {
+			return err
+		}
+	}
+	if err := bd.bindExpr(oc.Where, both); err != nil {
+		return err
+	}
+	w.conflict = cb
+	return nil
+}

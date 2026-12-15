@@ -1,0 +1,225 @@
+package sqlmodel
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/functions"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// errNotRun says that the model cannot run a statement or an expression,
+// because the load does not send its form. It is a defect in the harness.
+var errNotRun = errors.New("the model does not run this form, which the load does not send")
+
+// NotRun reports whether err says that the model does not run a form of a
+// statement or of an expression.
+func NotRun(err error) bool { return errors.Is(err, errNotRun) }
+
+// FailError says that a statement fails on a state, with an error of one of
+// the reasons of Fails.
+type FailError struct {
+	Fails Failures
+	// What says what fails.
+	What string
+}
+
+func (e *FailError) Error() string { return fmt.Sprintf("%s: %s", e.What, e.Fails) }
+
+// storeError says that a place does not hold a value: NULL where its type
+// allows none, a DECIMAL with more digits than its type holds, and a value
+// of another type, such as a Struct with other fields.
+type storeError struct {
+	fail Failures
+	msg  string
+}
+
+func (e *storeError) Error() string { return e.msg }
+
+// keyTerms returns the terms of the condition where on the rows of the FROM
+// item of the level of the evaluation, of the table t, that give the range
+// of the primary key that the server reads, as its planner builds the range:
+// the terms of the top AND (andTerms) that compare a column of the key with
+// '=', '<', '<=', '>', or '>=', or that put it BETWEEN, IN a list, or IS
+// NULL, against expressions that are fixed for the scan (fixedFor). The range
+// takes the columns of the key in their order, up to the first column
+// without such a term, and stops after the first column without a term of
+// equality: '=', IN, or IS NULL.
+//
+// The server can read fewer rows through a UNIQUE key, a bitmap index, a
+// TIME INDEX, a subquery of IN, or a link column. keyTerms leaves those out,
+// so on such a table an error on a row can be certain in the model and not
+// happen on the server. The server can also read more rows: through a
+// UNIQUE key that it takes in place of the primary key, and past a column of
+// the key whose value of '=' or IN fails, which ends the range there.
+// keyTerms leaves those out too, so there an error on a row that the server
+// reads can be only possible in the model. pick leaves out the range for a
+// read of every tenant of a table with a tenant column, which reads every
+// row, as the server does.
+func (ev *evaluator) keyTerms(t *catalog.Table, where syntax.Expr) []syntax.Expr {
+	keyColumn := func(e syntax.Expr) (catalog.ColumnID, bool) {
+		pos, ok := ev.scanned(e)
+		if !ok || !slices.Contains(t.PrimaryKey.Columns, t.Columns[pos].ID) {
+			return 0, false
+		}
+		return t.Columns[pos].ID, true
+	}
+	fixed := func(es ...syntax.Expr) bool {
+		return !slices.ContainsFunc(es, func(e syntax.Expr) bool { return !ev.fixedFor(e) })
+	}
+	terms := map[catalog.ColumnID][]syntax.Expr{}
+	equal := map[catalog.ColumnID]bool{}
+	add := func(id catalog.ColumnID, term syntax.Expr, eq bool) {
+		terms[id] = append(terms[id], term)
+		equal[id] = equal[id] || eq
+	}
+	for _, term := range andTerms(where) {
+		switch e := term.(type) {
+		case *syntax.Binary:
+			if !slices.Contains(rangeOps, e.Op) {
+				continue
+			}
+			if id, ok := keyColumn(e.L); ok && fixed(e.R) {
+				add(id, term, e.Op == syntax.OpEq)
+			} else if id, ok := keyColumn(e.R); ok && fixed(e.L) {
+				add(id, term, e.Op == syntax.OpEq)
+			}
+		case *syntax.Between:
+			if id, ok := keyColumn(e.X); ok && !e.Not && fixed(e.Low, e.High) {
+				add(id, term, false)
+			}
+		case *syntax.In:
+			if id, ok := keyColumn(e.X); ok && !e.Not && e.Query == nil && fixed(e.List...) {
+				add(id, term, true)
+			}
+		case *syntax.IsNull:
+			if id, ok := keyColumn(e.X); ok && !e.Not {
+				add(id, term, true)
+			}
+		}
+	}
+	var out []syntax.Expr
+	for _, id := range t.PrimaryKey.Columns {
+		if len(terms[id]) == 0 {
+			break
+		}
+		out = append(out, terms[id]...)
+		if !equal[id] {
+			break
+		}
+	}
+	return out
+}
+
+// rangeOps are the comparisons of a column of a key that give a range of
+// the key.
+var rangeOps = []syntax.BinaryOp{syntax.OpEq, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe}
+
+// scanned returns the position of the column of the scanned row that the
+// expression e reads as a whole: a column reference whose binding is a
+// column of the FROM item of the level of the evaluation, without a path
+// after it.
+func (ev *evaluator) scanned(e syntax.Expr) (int, bool) {
+	ref, ok := e.(*syntax.ColumnRef)
+	if !ok {
+		return 0, false
+	}
+	cr := ev.b.refs[ref]
+	if cr == nil || cr.up != 0 || cr.path.col < 0 || len(cr.path.fields) > 0 || cr.path.proj != nil {
+		return 0, false
+	}
+	return cr.path.col, true
+}
+
+// fixedFor reports whether the expression e has one value for every row of
+// the scan, as the planner of the server takes it for a range: it reads no
+// column of the level of the scan, calls no function whose value changes
+// at each call, and has no subquery, which the planner can take as fixed
+// and keyTerms does not.
+func (ev *evaluator) fixedFor(e syntax.Expr) bool {
+	errNotFixed := errors.New("not fixed")
+	err := walkExpr(e, func(x syntax.Expr) error {
+		switch x := x.(type) {
+		case *syntax.ColumnRef:
+			if cr := ev.b.refs[x]; cr == nil || cr.up == 0 {
+				return errNotFixed
+			}
+		case *syntax.Call:
+			if f, ok := functions.Lookup(strings.ToLower(x.Name.Name)); ok && f.Dependence() == functions.DependenceCall {
+				return errNotFixed
+			}
+		case *syntax.Exists, *syntax.Subquery, *syntax.ArrayQuery:
+			return errNotFixed
+		case *syntax.In:
+			if x.Query != nil {
+				return errNotFixed
+			}
+		}
+		return nil
+	})
+	return err == nil
+}
+
+// keyInside reports whether the row of the frame of ev is in the range of
+// the key that the terms, which keyTerms gives, read, and returns the
+// reasons of the errors that the terms can end with. A term that fails
+// leaves the row in the range.
+func (ev evaluator) keyInside(terms []syntax.Expr) (inside bool, fails Failures, err error) {
+	inside = true
+	for _, term := range terms {
+		o, err := ev.eval(term, boolType)
+		if err != nil {
+			return false, 0, err
+		}
+		fails |= o.fails
+		inside = inside && (!o.ok || o.isTrue())
+	}
+	return inside, fails, nil
+}
+
+// pick returns the rows of the table t that the condition where passes, in
+// their order, and the reasons of the errors that the evaluation of where on
+// the rows can end with. A nil condition passes each row. failed says that
+// an evaluation that the statement needs fails. A row outside the range of
+// the key that a term of where gives does not pass, and its errors can
+// happen or not; a read of every tenant (everyTenant) of a table with a
+// tenant column reads every row. The frame of ev, which can be nil, gives
+// the level around the rows and its queries of WITH.
+func (ev evaluator) pick(t *catalog.Table, where syntax.Expr, rows []Row, everyTenant bool) (pass []Row, fails Failures, failed bool, err error) {
+	if where == nil {
+		return rows, 0, false, nil
+	}
+	var terms []syntax.Expr
+	if !everyTenant || !t.HasTenant() {
+		terms = ev.keyTerms(t, where)
+	}
+	base := ev.frame
+	for _, r := range rows {
+		ev.frame = base.one(t, r.Values)
+		inside, keyFails, err := ev.keyInside(terms)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		fails |= keyFails
+		o, err := ev.eval(where, boolType)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if o.t.Kind() != types.Bool && o.t.Kind() != 0 {
+			return nil, 0, false, notRunForm("a condition of %s", o.t)
+		}
+		fails |= o.fails
+		switch {
+		case !inside:
+		case !o.ok:
+			failed = true
+		case o.isTrue():
+			pass = append(pass, r)
+		}
+	}
+	return pass, fails, failed, nil
+}

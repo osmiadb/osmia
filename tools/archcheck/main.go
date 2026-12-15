@@ -18,8 +18,14 @@
 //     never import components of another responsibility.
 //
 // Outside internal/, archcheck also checks that production code under cmd/
-// imports no test-only helper, that test/conformance stays black-box, and that
-// test/boundary depends only on the Journal boundary and its test helpers.
+// imports no test-only helper, that test/conformance stays black-box, that
+// test/boundary depends only on the Journal boundary and its test helpers,
+// and that the data and the SQL model of test/harness stay independent of
+// the code that they check: test/harness/history imports only the API, the
+// byte formats, and the generated definitions, and test/harness/sqlmodel
+// imports only those, test/harness/history, the syntax, the catalog, and the
+// types of SQL, and none of the binder, the planner, the executor, the
+// access layer, the Adjudicator, the node, or the server.
 //
 // archcheck inspects both the release build and the osmiatest build:
 //
@@ -530,6 +536,16 @@ func check(r Rules, pkgs []Package) []string {
 			)...)
 			continue
 		}
+		if isUnder(p.ImportPath, "test/harness/history") {
+			findings = append(findings, checkSuiteImports(p, historyAllowedInternal, historyPolicy)...)
+			findings = append(findings, checkModuleImports(p, historyAllowedModule, historyModulePolicy)...)
+			continue
+		}
+		if isUnder(p.ImportPath, "test/harness/sqlmodel") {
+			findings = append(findings, checkSuiteImports(p, sqlmodelAllowedInternal, sqlmodelPolicy)...)
+			findings = append(findings, checkModuleImports(p, sqlmodelAllowedModule, sqlmodelModulePolicy)...)
+			continue
+		}
 
 		from, ok := strings.CutPrefix(p.ImportPath, prefix)
 		if !ok {
@@ -619,6 +635,70 @@ func checkSuiteImports(p Package, allowed func(string) bool, policy string) []st
 		}
 	}
 	return findings
+}
+
+// checkModuleImports returns a finding for each import of p of a package of
+// the module, outside internal/, that allowed does not take. allowed takes
+// the path of the package in the module.
+func checkModuleImports(p Package, allowed func(string) bool, policy string) []string {
+	var findings []string
+	pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
+	seen := map[string]bool{}
+	for _, imports := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+		for _, imp := range imports {
+			to, ok := strings.CutPrefix(imp, module+"/")
+			if !ok || strings.HasPrefix(imp, prefix) || to == pkgName || seen[to] {
+				continue
+			}
+			seen[to] = true
+			if !allowed(to) {
+				findings = append(findings, fmt.Sprintf("%s imports %s; %s", pkgName, to, policy))
+			}
+		}
+	}
+	return findings
+}
+
+// The rules of test/harness/history and test/harness/sqlmodel.
+const (
+	historyPolicy        = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
+	historyModulePolicy  = "test/harness/history may import of the module only api/go/..."
+	sqlmodelPolicy       = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
+	sqlmodelModulePolicy = "test/harness/sqlmodel may import of the module only test/harness/history and api/go/..."
+)
+
+// historyAllowedInternal reports whether test/harness/history may import
+// internal/<to>: the byte formats and the generated definitions, which a
+// history holds, and the check of the goroutines of its tests.
+func historyAllowedInternal(to string) bool {
+	return under(to, []string{"format", "gen", "testkit/leakcheck"})
+}
+
+// historyAllowedModule reports whether test/harness/history may import the
+// package <to> of the module: the API of the server.
+func historyAllowedModule(to string) bool { return under(to, []string{"api/go"}) }
+
+// sqlmodelAllowedInternal reports whether test/harness/sqlmodel may import
+// internal/<to>. The model computes what a statement gives from the rules
+// of SQL, so it reads the syntax tree, the definitions of the catalog, and
+// the values of the types, and never imports the code of the server that
+// binds, plans, runs, and stores the statements, whose defects it must see.
+func sqlmodelAllowedInternal(to string) bool {
+	return under(to, []string{"queryprocessor/sql/syntax", "queryprocessor/types", "format", "gen", "testkit/leakcheck"}) || to == "queryprocessor/catalog"
+}
+
+// sqlmodelAllowedModule reports whether test/harness/sqlmodel may import the
+// package <to> of the module: test/harness/history and the API of the
+// server.
+func sqlmodelAllowedModule(to string) bool {
+	return under(to, []string{"api/go", "test/harness/history"})
+}
+
+// isUnder reports whether the package importPath is the package rel of the
+// module or a package under it.
+func isUnder(importPath, rel string) bool {
+	p := module + "/" + rel
+	return importPath == p || strings.HasPrefix(importPath, p+"/")
 }
 
 // isTestOnly reports whether internal/<rel> is a test-only helper package.

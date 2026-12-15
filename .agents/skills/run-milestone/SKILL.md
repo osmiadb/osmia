@@ -21,10 +21,10 @@ Drive the open issues of a milestone from foundation to green CI and completion 
   * **Orca `orchestration` available** (the `orchestration` skill is present or `ORCA_CLI_COMMAND` is set): load and follow the `orchestration` skill first (`skills get orchestration`, plus `references/coordinator-loop.md` and `references/parallel-start.md` as needed). Give each parallel writer `--worktree new-child --name <short-name>`, pass briefs via `--spec-file`, never create git worktrees by hand, never poll, and end your turn after starting a wave so Orca wakes you reactively.
   * **Otherwise:** use the harness's subagent tool with isolated git worktrees branched off `main`.
 
-## 2. Sequence waves by dependencies and disjoint write sets
+## 2. Sequence waves by dependencies and conflict boundaries
 
 * **Foundation wave first:** Run blocking foundation tasks (such as Task 1's shared types, interfaces, and `defs/`) before fanning out slices that build on them. Do not start downstream tasks until the foundation lands on `main`.
-* **Parallelize only disjoint write sets:** Within a wave, run up to 4 ready tasks in parallel only when their `Touched paths` do not overlap. Serialize tasks that touch the same shared file or registry, or let one land on `main` before rebasing or starting the other.
+* **Serialize only across hard conflict boundaries:** Within a wave, run up to 4 ready tasks in parallel. Overlapping `Touched paths` or minor adjacent-file edits do not block a task; workers resolve light text conflicts by rebasing on `origin/main`. Serialize tasks, or let one land on `main` before starting the other, only when they would both make a major file split or package move, or edit one core state machine, `proto` or keyspace numbers, or a shared public contract.
 * **Branch from `main`:** Every worker branches directly from current `main` unless its `Depends on` explicitly requires an unmerged branch.
 
 ## 3. Brief each worker with `work-task`
@@ -54,7 +54,7 @@ Include in each self-contained brief:
 Never trust a worker's summary alone. Before approving or merging any worker PR:
 
 * Read `git diff` against `main` and check CI status at the exact PR head SHA.
-* **Prove or drop findings:** Block or send back a PR only for (a) a defect proven by a failing command or test at its head, (b) a broken specification promise, (c) a missing falsifiability check or harness scene required by the issue, or (d) a clear violation of `Design`, `Touched paths`, [/AGENTS.md](/AGENTS.md), or the architectural hygiene checks below. Ignore subjective style nitpicks and pre-existing issues on `main` outside the diff. "No findings" is a valid verdict.
+* **Prove or drop findings:** Block or send back a PR only for (a) a defect proven by a failing command or test at its head, (b) a broken specification promise, (c) a missing falsifiability check or harness scene required by the issue, or (d) a clear violation of `Design`, its scope (unrelated cleanup or a crossed conflict boundary), [/AGENTS.md](/AGENTS.md), or the architectural hygiene checks below. Ignore subjective style nitpicks and pre-existing issues on `main` outside the diff. "No findings" is a valid verdict.
 * **Audit architectural hygiene:** Cross-check the diff against [/docs/design/architecture.ja.md](/docs/design/architecture.ja.md) (including `参考` reference sections) and adjacent coupled milestones in [/docs/roadmap.ja.md](/docs/roadmap.ja.md). Flag PRs that bolt workarounds or compatibility shims onto superseded pre-release internals, collapse distinct domain concepts merely because their values coincide in the current milestone, or add dead, untested code for future milestones.
 * **Check `main` drift right before merge:** Fetch `main` and check whether `main` changed overlapping files, callers, dependencies, or CI checks since the PR's base. Rebase and re-run verification only when the merge result would otherwise land untested code.
 
@@ -65,7 +65,7 @@ Never trust a worker's summary alone. Before approving or merging any worker PR:
 
 ## What done looks like
 
-* Every wave ran with disjoint write sets, with Task 1 landed on `main` before parallel fan-out.
+* No two parallel tasks crossed a hard conflict boundary, and Task 1 landed on `main` before parallel fan-out.
 * Design conflicts were solved by updating `Design` from first principles rather than patching workarounds into worker branches.
 * Every merged PR passed adversarial diff audit and green CI on the code that landed.
 * No open issue remains in the GitHub milestone, every completion condition of the milestone holds, and CI passes on `main`.

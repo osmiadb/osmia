@@ -467,13 +467,6 @@ func (c *txChecker) commitEndedBy(commitLSN logentry.LSN, start int) bool {
 	return false
 }
 
-// lowerShard0Before returns the highest Shard 0 commit LSN seen so far whose
-// operation (or any retried send of its key group) succeeded before operation
-// opIdx started.
-func (c *txChecker) lowerShard0Before(opIdx int) logentry.LSN {
-	return c.lowerShard0By(c.started(opIdx))
-}
-
 // lowerShard0By returns the highest Shard 0 commit LSN seen so far whose
 // operation (or any retried send of its key group) succeeded at or before the
 // index start of the history.
@@ -596,8 +589,9 @@ func (c *txChecker) opReadsShared(i int) bool {
 
 // sharedCommitCandidates returns candidate Shard 0 state LSNs strictly before
 // lsn that respect per-shard causality (c.maxSharedLSN[sid], which includes
-// lowerShard0Before(opIdx)) and every catalog-changing Meta commit before lsn
-// that modified a catalog object touched by commit lsn. Real-time ordering
+// the last Shard 0 commit that ended before the send that made the commit
+// started) and every catalog-changing Meta commit before lsn that modified a
+// catalog object touched by commit lsn. Real-time ordering
 // against unrelated Meta commits is enforced in reorderSharedCommits so a
 // transaction that began before an unrelated Meta DDL synced can still
 // linearize cleanly before a concurrent Shard 0 commit. Candidates are ordered
@@ -641,16 +635,16 @@ func (c *txChecker) sharedFloor(sid string, lsn logentry.LSN) logentry.LSN {
 }
 
 // recordSharedSeen updates cross-shard Shard 0 lower bounds and linearization
-// metadata after commit lsn of operation i succeeded on Data Shard sid with
-// the statements stmts: those of operation i, or those with the names after
-// the renames that the transaction ran across (boundSteps). A commit that
+// metadata after commit lsn succeeded on Data Shard sid with the statements
+// stmts: those of its operation, or those with the names after the renames
+// that the transaction ran across (boundSteps). A commit that
 // ran on the latest Shard 0 state (sharedLSN zero) has as its lower bound
 // the earliest Shard 0 state on which fits reports the same results
 // (earliestSharedFit), so that a change of a row of a SHARED table that its
 // reads do not see does not raise the bound. A statement whose tables
 // stmtReadTables cannot list keeps the bound at the latest version of the
 // SHARED tables that the commit reads.
-func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
+func (c *txChecker) recordSharedSeen(lsn logentry.LSN, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
 	if !c.multiShard {
 		return nil
 	}
@@ -684,7 +678,7 @@ func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, stmts []syntax.Sta
 	if !complete {
 		names = nil
 	}
-	seen, err := c.earliestSharedFit(sid, lsn, i, seen, names, fits)
+	seen, err := c.earliestSharedFit(sid, lsn, seen, names, fits)
 	if err != nil {
 		return err
 	}

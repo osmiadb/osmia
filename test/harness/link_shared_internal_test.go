@@ -1826,77 +1826,87 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 // the Shard 0 state of a commit of an idempotency key with two sends. Send
 // A starts before G2 ends, and its outcome is unknown. Send B starts after
 // G2 ended, and runs the batch D, which reads the row 0 of sh_cfg, which G2
-// does not change. D2 reads the row that D wrote, and the row 1 of sh_cfg
-// from before G2. When B succeeded without a replay, B made the commit, so
-// D comes after G2 and D2 after D, and no order gives the results: the
-// check reports TX-3. When the outcome of B is unknown too, A can have made
-// the commit before G2, and the order G1, D, D2, G2 gives every result.
+// does not change, or reads no SHARED table. D2 reads the row that D wrote,
+// and the row 1 of sh_cfg from before G2. When B succeeded without a
+// replay, B made the commit, so D comes after G2 and D2 after D, and no
+// order gives the results: the check reports TX-3. When the outcome of B is
+// unknown too, A can have made the commit before G2, and the order G1, D,
+// D2, G2 gives every result.
 func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 	i := Int64Value
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
-	reqs := []txOp{
-		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createTenantType},
-			{SQL: createMarkerTable},
-			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
-			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
-		}},
-		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
-			markerStep(2),
-		}},
-		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
-			markerStep(3),
-		}},
-		{method: MethodExecuteTx, tenant: "ta", key: "key-d", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
-			markerStepIn("ta", 4),
-		}},
-		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
-			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
-			markerStepIn("ta", 5),
-		}},
-	}
-	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
-	for _, tc := range []struct {
-		name      string
-		bKnown    bool
-		violation bool
+	for _, dc := range []struct {
+		name  string
+		reads []Step
 	}{
-		{"B succeeded without a replay", true, true},
-		{"the outcomes of both sends are unknown", false, false},
+		{"D reads a row of sh_cfg", []Step{step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0))}},
+		{"D reads no SHARED table", nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const g1, g2, a, b, d2 = 1, 2, 3, 4, 5
-			// The history: ..., G1, A, G2, B, D2, with A and D2 starting
-			// after G1 ended and before G2 ended, and B after G2 ended.
-			sendA := ops[b-1]
-			sendA.ID = len(ops)
-			sendA.Outcome, sendA.Response, sendA.Cut, sendA.Error = Unknown, nil, true, "the client cut its connection"
-			sendA.Invoked, sendA.Ended = ops[g1].Ended, -1
-			hist := slices.Insert(slices.Clone(ops), a, sendA)
-			if !tc.bKnown {
-				hist[b].Outcome, hist[b].Response, hist[b].Cut, hist[b].Error = Unknown, nil, true, "the client cut its connection"
+		t.Run(dc.name, func(t *testing.T) {
+			reqs := []txOp{
+				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+					{SQL: createTenantType},
+					{SQL: createMarkerTable},
+					{SQL: createTenantMarkerTable},
+					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
+				}},
+				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
+					markerStep(2),
+				}},
+				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+					step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
+					markerStep(3),
+				}},
+				{method: MethodExecuteTx, tenant: "ta", key: "key-d", minLatestCatalog: true, steps: append(slices.Clone(dc.reads),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
+					markerStepIn("ta", 4),
+				)},
+				{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+					step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
+					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
+					markerStepIn("ta", 5),
+				}},
 			}
-			if hist[b].Invoked <= hist[g2].Ended {
-				t.Fatalf("B starts at %d, before G2 ends at %d", hist[b].Invoked, hist[g2].Ended)
-			}
-			hist[d2].Invoked = hist[g1].Ended
-			r := hist[d2].Response.Results
-			hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Count: 1, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
+			ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+			for _, tc := range []struct {
+				name      string
+				bKnown    bool
+				violation bool
+			}{
+				{"B succeeded without a replay", true, true},
+				{"the outcomes of both sends are unknown", false, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					const g1, g2, a, b, d2 = 1, 2, 3, 4, 5
+					// The history: ..., G1, A, G2, B, D2, with A and D2 starting
+					// after G1 ended and before G2 ended, and B after G2 ended.
+					sendA := ops[b-1]
+					sendA.ID = len(ops)
+					sendA.Outcome, sendA.Response, sendA.Cut, sendA.Error = Unknown, nil, true, "the client cut its connection"
+					sendA.Invoked, sendA.Ended = ops[g1].Ended, -1
+					hist := slices.Insert(slices.Clone(ops), a, sendA)
+					if !tc.bKnown {
+						hist[b].Outcome, hist[b].Response, hist[b].Cut, hist[b].Error = Unknown, nil, true, "the client cut its connection"
+					}
+					if hist[b].Invoked <= hist[g2].Ended {
+						t.Fatalf("B starts at %d, before G2 ends at %d", hist[b].Invoked, hist[g2].Ended)
+					}
+					hist[d2].Invoked = hist[g1].Ended
+					r := hist[d2].Response.Results
+					hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Count: 1, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
 
-			c, err := checkTransactionsMulti(hist, commits, shardOf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
-			if got != tc.violation || !tc.violation && len(c.violations) > 0 {
-				t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+					c, err := checkTransactionsMulti(hist, commits, shardOf)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
+					if got != tc.violation || !tc.violation && len(c.violations) > 0 {
+						t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+					}
+				})
 			}
 		})
 	}

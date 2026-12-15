@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // testSet is a ConsumerSet of the tests.
@@ -1115,9 +1116,10 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 // the events from before it, delivers nothing until it took them all, and a
 // backfill that a new leader runs again adds no event twice.
 func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
+	useSmallThresholds(t)
 	e := newConsumerEnv(newTestSet())
 	e.set.byStream[1] = nil
-	const n = commitrequest.MaxBackfilledEvents + 300
+	n := commitrequest.MaxBackfilledEvents() + 300
 	for i := 0; i < n; i += 500 {
 		var ops []commitrequest.StreamOp
 		for j := i; j < min(n, i+500); j++ {
@@ -2855,13 +2857,14 @@ func (e *consumerEnv) lowestLivePos(t *testing.T, stream logentry.StreamID) (uin
 // event that was in the DLQ at the SEEK is not given, also when a REDRIVE
 // or a deletion takes it from the DLQ before the backfill reaches it.
 func TestASeekGivesTheRestOfItsEventsInBackfillSteps(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
 	c.AckWaitMicros = (2 * time.Hour).Microseconds()
 	e := newConsumerEnv(newTestSet().add(c))
 	var all [][16]byte
 	var ops []commitrequest.StreamOp
-	n := commitrequest.MaxSeekEvents + commitrequest.MaxBackfilledEvents + 10
+	n := commitrequest.MaxSeekEvents() + commitrequest.MaxBackfilledEvents() + 10
 	for range n {
 		ops = append(ops, e.event(1, "a", ""))
 	}
@@ -2878,8 +2881,8 @@ func TestASeekGivesTheRestOfItsEventsInBackfillSteps(t *testing.T) {
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
 	st := e.checkConsumer(t, c)
 	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
-	if ts := st.tenants[string(part)]; len(ts.pending) != commitrequest.MaxSeekEvents || !ts.stats.HasSeekBackfill {
-		t.Fatalf("the entry of the SEEK gave %d events and a backfill %v, want %d and a backfill", len(ts.pending), ts.stats.HasSeekBackfill, commitrequest.MaxSeekEvents)
+	if ts := st.tenants[string(part)]; len(ts.pending) != commitrequest.MaxSeekEvents() || !ts.stats.HasSeekBackfill {
+		t.Fatalf("the entry of the SEEK gave %d events and a backfill %v, want %d and a backfill", len(ts.pending), ts.stats.HasSeekBackfill, commitrequest.MaxSeekEvents())
 	}
 	// An event of the same microsecond as the SEEK is ahead of the cursor.
 	same := e.event(1, "a", "")
@@ -2932,10 +2935,11 @@ func TestTheBackfillOfTheStartSkipsATenantWithASeek(t *testing.T) {
 // TRUNCATE STREAM ends the backfill of a SEEK of the tenant with the state
 // of the tenant, and a second SEEK replaces the backfill of the first.
 func TestTruncateAndASecondSeekEndTheBackfillOfASeek(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
-	for range commitrequest.MaxSeekEvents + 5 {
+	for range commitrequest.MaxSeekEvents() + 5 {
 		ops = append(ops, e.event(1, "a", ""))
 	}
 	e.commitMany(t, ops)
@@ -3009,6 +3013,7 @@ func (e *consumerEnv) neededPositions(t *testing.T, stream logentry.StreamID, cs
 // events of the Stream, below which the node retires the positions. The
 // rules of the state of each Consumer hold after each step too.
 func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
+	useSmallThresholds(t)
 	seen := map[string]int{}
 	for seed := range uint64(6) {
 		rng := rand.New(rand.NewPCG(seed, 0x5eec))
@@ -3092,7 +3097,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			if step == 50 {
 				// A burst that a SEEK gives in more than one entry.
 				var ops []commitrequest.StreamOp
-				for range commitrequest.MaxSeekEvents + 20 {
+				for range commitrequest.MaxSeekEvents() + 20 {
 					ev := e.event(1, "x", "")
 					ev.Limits = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: (10 * time.Second).Microseconds()}
 					ops = append(ops, ev)
@@ -3227,10 +3232,11 @@ func consumerOfReceipt(t *testing.T, d commitrequest.Delivery) uint64 {
 // visible: an event of the key that becomes visible after the SEEK comes
 // after every event that the SEEK gives.
 func TestASeekKeepsTheOrderOfAnOrderingKey(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
 	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents + 10
+	n := commitrequest.MaxSeekEvents() + 10
 	var ops []commitrequest.StreamOp
 	for range n {
 		ops = append(ops, e.event(1, "a", "k"))
@@ -3273,10 +3279,11 @@ func TestASeekKeepsTheOrderOfAnOrderingKey(t *testing.T) {
 // not wait. The tenant delivers again once a step of the backfill gives it
 // more events.
 func TestASeekKeepsTheOrderOfItsTenant(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
 	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents + 10
+	n := commitrequest.MaxSeekEvents() + 10
 	var ops []commitrequest.StreamOp
 	for range n {
 		ops = append(ops, e.event(1, "a", ""))
@@ -3291,7 +3298,7 @@ func TestASeekKeepsTheOrderOfItsTenant(t *testing.T) {
 	newer := e.event(1, "a", "")
 	e.mustCommit(t, newer, e.redriveOf(t, c, ds[n-1]))
 	first := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	if want := emitIDs(ops[:commitrequest.MaxSeekEvents]...); !slices.Equal(ids(first), want) {
+	if want := emitIDs(ops[:commitrequest.MaxSeekEvents()]...); !slices.Equal(ids(first), want) {
 		t.Fatalf("before the backfill the tenant gave %d deliveries, want the %d events of the entry of the SEEK in order", len(first), len(want))
 	}
 	e.settleAll(t, c, commitrequest.SettleNak, first[0])
@@ -3304,7 +3311,7 @@ func TestASeekKeepsTheOrderOfItsTenant(t *testing.T) {
 		t.Fatal("the backfill of the SEEK did not say that the Consumer can deliver more")
 	}
 	rest := e.deliverAll(t, c, 2, commitrequest.MaxDeliveredEvents)
-	want := append(emitIDs(ops[commitrequest.MaxSeekEvents:n-1]...), newer.Event.EventID, ds[n-1].EventID)
+	want := append(emitIDs(ops[commitrequest.MaxSeekEvents():n-1]...), newer.Event.EventID, ds[n-1].EventID)
 	if !slices.Equal(ids(rest), want) {
 		t.Fatalf("after the backfill the tenant gave %d deliveries, want the rest of the SEEK, the newer event, and the redriven event: %d", len(rest), len(want))
 	}
@@ -3314,11 +3321,12 @@ func TestASeekKeepsTheOrderOfItsTenant(t *testing.T) {
 // A new leader in the middle of the backfill of a SEEK reads the keys of the
 // events that left the DLQ ahead of the cursor, and does not give them.
 func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
 	c.AckWaitMicros = (2 * time.Hour).Microseconds()
 	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents + 20
+	n := commitrequest.MaxSeekEvents() + 20
 	var ops []commitrequest.StreamOp
 	for range n {
 		ops = append(ops, e.event(1, "a", ""))
@@ -3356,10 +3364,11 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 // A REDRIVE after a SEEK puts its event at the end of the queue of the
 // tenant, after the events that the SEEK gives in later entries.
 func TestARedriveAfterASeekGoesToTheEndOfTheQueue(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
 	e := newConsumerEnv(newTestSet().add(c))
-	n := commitrequest.MaxSeekEvents + 10
+	n := commitrequest.MaxSeekEvents() + 10
 	var ops []commitrequest.StreamOp
 	for range n {
 		ops = append(ops, e.event(1, "a", ""))
@@ -3444,4 +3453,14 @@ func TestAPausedConsumerDeliversNothing(t *testing.T) {
 		t.Fatalf("after the RESUME the consumer delivered to the tenants %v, want %v", tenants, want)
 	}
 	e.checkConsumer(t, c)
+}
+
+// useSmallThresholds turns on the small thresholds of the test-only build
+// for the test t, so that a SEEK and a backfill of tens of events take
+// several entries, and at the end of t turns them back to what they were.
+func useSmallThresholds(t *testing.T) {
+	t.Helper()
+	prev := testport.Threshold(0, 1) == 1
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(prev) })
 }

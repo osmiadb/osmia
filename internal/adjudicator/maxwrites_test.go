@@ -138,11 +138,12 @@ func TestTheEntryOfASettlementOfARedrivenEventWritesAtMostItsBound(t *testing.T)
 // ahead of the cursor of the backfill write the keys of the events that the
 // backfill skips within their bounds.
 func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
+	useSmallThresholds(t)
 	c := testConsumer(10, 1)
 	c.Start, c.MaxInflightPerTenant, c.MaxInflight = ConsumerStartEarliest, 5000, 5000
 	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
-	n := commitrequest.MaxSeekEvents + 20
+	n := commitrequest.MaxSeekEvents() + 20
 	for i := range n {
 		key := fmt.Sprintf("%03d", i) + longKey('k')[3:]
 		ops = append(ops, e.event(1, longTenant, key))

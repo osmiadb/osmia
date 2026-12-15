@@ -69,23 +69,6 @@ const (
 // time.
 const columnarChunkRows = 1024
 
-// The defects of the steps of the Columnar Store.
-const (
-	// defectSealDropsARow leaves the first row of each tenant out of a
-	// seal.
-	defectSealDropsARow = "cpart_seal_drops_a_row"
-	// defectNonDeterministicBytes writes the count of the seals of the
-	// process as the size of each row.
-	defectNonDeterministicBytes = "cpart_non_deterministic_bytes"
-	// defectReadSkipsChecksums retires a file whose read failed its
-	// checksum, and does not stop the process.
-	defectReadSkipsChecksums = "cpart_read_skips_checksums"
-)
-
-// sealCount counts the seals of the process, for the defect
-// cpart_non_deterministic_bytes.
-var sealCount atomic.Uint32
-
 // columnarSteps is the task of the steps of the Columnar Store.
 type columnarSteps struct {
 	task *background.Task
@@ -504,7 +487,7 @@ func (n *Node) buildSeal(step *statemachine.ColumnarStep, def *catalog.Table, te
 	if len(tenants) > 0 {
 		at = tenants[0].from
 	}
-	dropNext := testport.Enabled && testport.Defect(defectSealDropsARow)
+	dropNext := defectOn(defectSealDropsARow)
 	seq := sealCount.Add(1)
 	// load reads the next rows of the row ID map of the tenant ti after
 	// the Row ID at.
@@ -547,7 +530,7 @@ func (n *Node) buildSeal(step *statemachine.ColumnarStep, def *catalog.Table, te
 				if ti < len(tenants) {
 					at = tenants[ti].from
 				}
-				dropNext = testport.Enabled && testport.Defect(defectSealDropsARow)
+				dropNext = defectOn(defectSealDropsARow)
 			}
 		}
 		return nil
@@ -579,7 +562,7 @@ func (n *Node) buildSeal(step *statemachine.ColumnarStep, def *catalog.Table, te
 			}
 			r.EncTenant, r.RowID, r.PK = p.enc, p.rowID, p.key[p.pkStart:]
 			r.KVBytes = uint32(access.RowMemorySize(len(p.key)+len(value), row))
-			if testport.Enabled && testport.Defect(defectNonDeterministicBytes) {
+			if defectOn(defectNonDeterministicBytes) {
 				r.KVBytes = seq
 			}
 			return true, fill(r, cols, pos, row)
@@ -681,7 +664,7 @@ func (n *Node) rewrite(m *statemachine.Machine, tableID uint64, hash [sha256.Siz
 		return true, fill(r, cols, pos, row)
 	}
 	parts, err := step.Rewrite(cols, keep)
-	if err != nil && testport.Enabled && testport.Defect(defectReadSkipsChecksums) && errors.Is(err, diskerr.ErrDataCorrupted) {
+	if err != nil && defectOn(defectReadSkipsChecksums) && errors.Is(err, diskerr.ErrDataCorrupted) {
 		parts, err = nil, nil
 	}
 	if err != nil {
@@ -698,7 +681,7 @@ func (n *Node) rewrite(m *statemachine.Machine, tableID uint64, hash [sha256.Siz
 // node call with a read of corrupted data: it stops the process with stop.
 func onColumnarCorrupt(stop func(error)) func(error) {
 	return func(err error) {
-		if testport.Enabled && testport.Defect(defectReadSkipsChecksums) {
+		if defectOn(defectReadSkipsChecksums) {
 			return
 		}
 		stop(err)

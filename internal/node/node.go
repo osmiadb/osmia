@@ -897,7 +897,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 				syncStopped = false
 			}
 		}
-		if err == nil && checkpoint && n.durable && !syncStopped && (!testport.Enabled || !testport.Defect(defectIgnoreMinCatalogVer)) {
+		if err == nil && checkpoint && n.durable && !syncStopped && !defectOn(defectIgnoreMinCatalogVer) {
 			if metaVer, merr := n.router.MetaCatalogVersion(ctx); merr == nil {
 				if serr := n.syncer.SyncAllTo(ctx, metaVer); serr != nil {
 					err = errors.Join(err, serr)

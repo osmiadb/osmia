@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The Journal of a shard asks the node for a snapshot of the state of the
@@ -43,11 +42,6 @@ import (
 //     Streams of its catalog, the ends of its streams for the counters of
 //     the emitted events, and the count of the records of its idempotency
 //     keys.
-
-// defectNodeKeepsStaleState is the defect switch that makes an install of a
-// snapshot keep the history of the writes of the SHARED tables and the
-// catalog changes of the CatalogSyncer from before the snapshot.
-const defectNodeKeepsStaleState = "node_keeps_stale_state_on_snapshot"
 
 // machineSnapshot is a snapshot of a State Machine as a Journal reads it.
 type machineSnapshot struct {
@@ -131,7 +125,7 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, error) {
 	lsn := v.LSN()
 	var gone []*subscription
-	stale := testport.Enabled && testport.Defect(defectNodeKeepsStaleState)
+	stale := defectOn(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
 		if err := n.ref.rebuild(v, !stale); err != nil {

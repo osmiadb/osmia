@@ -70,8 +70,8 @@ func TestTheBoundOfASeekCountsItsEvents(t *testing.T) {
 		return n
 	}
 	short, long := bound("a"), bound("ab")
-	if short <= 0 || long-short <= commitrequest.MaxSeekEvents {
-		t.Errorf("the bounds of a SEEK of the tenant IDs a and ab are %d and %d, want a step of more than %d", short, long, commitrequest.MaxSeekEvents)
+	if short <= 0 || long-short <= commitrequest.MaxSeekEvents() {
+		t.Errorf("the bounds of a SEEK of the tenant IDs a and ab are %d and %d, want a step of more than %d", short, long, commitrequest.MaxSeekEvents())
 	}
 	if _, err := (commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a\x00b"}).MaxWrites(); err == nil {
 		t.Error("the bound of a SEEK of a tenant ID with the byte 0 has no error")

@@ -26,10 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
-
-const defectConsumerColdStartIgnoresInflight = "consumer_cold_start_ignores_inflight"
 
 // The Consumers of the node. Each Data Shard decides the deliveries and the
 // settlements of its events in its Adjudicator, which keeps the state of
@@ -1378,7 +1375,7 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		case waiting:
 			p.pend(waitAt)
 		}
-		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
+		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && !defectOn(defectConsumerColdStartIgnoresInflight)
 		if w := (passWork{consumerExpireWork, id}); !p.finished(w) && (st.Due || dlqDue || coldInflight) {
 			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
 		}

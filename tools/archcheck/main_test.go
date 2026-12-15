@@ -238,12 +238,18 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 
 // The sub-components of the Query Processor import each other in one
 // direction only: the binder and the planner reach no storage access, DDL and
-// row access do not import each other, and nothing below the executor
-// imports it.
+// row access do not import each other, the descriptors of a scan that the
+// planner and row access share reach neither of them, and nothing below the
+// executor imports it.
 func TestCheckRejectsReverseEdgesInsideQueryProcessor(t *testing.T) {
 	edges := [][2]string{
 		{"queryprocessor/sql/bind", "queryprocessor/access"},
 		{"queryprocessor/sql/plan", "queryprocessor/txn"},
+		{"queryprocessor/sql/plan", "queryprocessor/access"},
+		{"queryprocessor/scanplan", "queryprocessor/access"},
+		{"queryprocessor/scanplan", "queryprocessor/sql/plan"},
+		{"queryprocessor/scanplan", "queryprocessor/sql/bind"},
+		{"queryprocessor/scanplan", "queryprocessor/account"},
 		{"queryprocessor/ddl", "queryprocessor/access"},
 		{"queryprocessor/ddl", "queryprocessor/txn"},
 		{"queryprocessor/access", "queryprocessor/ddl"},

@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The functions of this file encode and decode the rows of a table. They take
@@ -625,7 +624,7 @@ func valueColumns(t *catalog.Table) []int {
 // test-only build has the defect that writes NULL in a column that does not
 // allow NULL.
 func allowsNull(c catalog.Column) bool {
-	return c.Type.Nullable() || (testport.Enabled && testport.Defect(defectNullInNotNull))
+	return c.Type.Nullable() || defectOn(defectNullInNotNull)
 }
 
 // checkValue checks that v fits the column c of t: v is NULL and c takes

@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // A change of a row gives all the writes of the row: the delete of its old
@@ -81,7 +80,7 @@ type changeWriter struct {
 // newChangeWriter returns the changeWriter of the changes of t to w, with
 // the account acct, or nil. w edits the bitmaps when t has bitmap indexes.
 func newChangeWriter(w rowWriter, acct *account.Statement, t *Table, sets []entrySet) (*changeWriter, error) {
-	cw := &changeWriter{w: w, ids: catalog.HasRowIDs(t.Def), t: t, sets: sets, acct: acct, keepOnUpdate: testport.Enabled && testport.Defect(defectEntryKeptOnUpdate)}
+	cw := &changeWriter{w: w, ids: catalog.HasRowIDs(t.Def), t: t, sets: sets, acct: acct, keepOnUpdate: defectOn(defectEntryKeptOnUpdate)}
 	if !catalog.HasBitmapIndexes(t.Def) {
 		return cw, nil
 	}

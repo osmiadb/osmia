@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -797,23 +798,23 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 			}
 		}
 		switch e.Kind {
-		case BitmapAllRows:
+		case scanplan.BitmapAllRows:
 			return trTrue
-		case BitmapNot:
+		case scanplan.BitmapNot:
 			return notT(evalOracle(e.Children[0], r))
-		case BitmapAnd:
+		case scanplan.BitmapAnd:
 			acc := evalOracle(e.Children[0], r)
 			for _, c := range e.Children[1:] {
 				acc = andT(acc, evalOracle(c, r))
 			}
 			return acc
-		case BitmapOr:
+		case scanplan.BitmapOr:
 			acc := evalOracle(e.Children[0], r)
 			for _, c := range e.Children[1:] {
 				acc = orT(acc, evalOracle(c, r))
 			}
 			return acc
-		case BitmapEq:
+		case scanplan.BitmapEq:
 			v := colVal(e.IndexID)
 			if v.IsNull() || e.Value.IsNull() {
 				return trUnknown
@@ -822,12 +823,12 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				return trTrue
 			}
 			return trFalse
-		case BitmapIsTrue:
+		case scanplan.BitmapIsTrue:
 			if evalOracle(e.Children[0], r) == trTrue {
 				return trTrue
 			}
 			return trFalse
-		case BitmapIn:
+		case scanplan.BitmapIn:
 			v := colVal(e.IndexID)
 			if e.NullUnknown && len(e.Values) == 0 && v.IsNull() {
 				return trUnknown
@@ -841,7 +842,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return acc
-		case BitmapRange:
+		case scanplan.BitmapRange:
 			v := colVal(e.IndexID)
 			acc := trTrue
 			for _, b := range e.Lower {
@@ -869,17 +870,17 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return acc
-		case BitmapIsNull:
+		case scanplan.BitmapIsNull:
 			if colVal(e.IndexID).IsNull() {
 				return trTrue
 			}
 			return trFalse
-		case BitmapIsNotNull:
+		case scanplan.BitmapIsNotNull:
 			if colVal(e.IndexID).IsNull() {
 				return trFalse
 			}
 			return trTrue
-		case BitmapHas:
+		case scanplan.BitmapHas:
 			arr := colVal(e.IndexID)
 			if arr.IsNull() || e.Value.IsNull() {
 				return trUnknown
@@ -890,7 +891,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return trFalse
-		case BitmapHasAny:
+		case scanplan.BitmapHasAny:
 			arr := colVal(e.IndexID)
 			if arr.IsNull() || e.NullOperand {
 				return trUnknown
@@ -903,7 +904,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return trFalse
-		case BitmapHasAll:
+		case scanplan.BitmapHasAll:
 			arr := colVal(e.IndexID)
 			if arr.IsNull() || e.NullOperand {
 				return trUnknown
@@ -921,7 +922,8 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				}
 			}
 			return trTrue
-		case BitmapPK, BitmapLink:
+		case scanplan.BitmapPK, scanplan.BitmapLink,
+			scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray:
 			panic("unexpected kind in single-column bitmap oracle")
 		default:
 			panic("unknown kind")
@@ -930,49 +932,49 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 
 	s1, s2, s3 := namedSource("status"), namedSource("score"), namedSource("tags")
 	exprs := map[string]*BitmapExpr{
-		"eq":                 {Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")},
-		"eq_null":            {Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.Null()},
-		"not_eq":             {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}},
-		"double_not_eq":      {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}}},
-		"in":                 {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.StringValue("pending")}},
-		"not_in":             {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.StringValue("pending")}}}},
-		"in_with_null":       {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}},
-		"not_in_with_null":   {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}}}},
-		"in_empty":           {Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil},
-		"in_array_empty":     {Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil, NullUnknown: true},
-		"not_in_array_empty": {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil, NullUnknown: true}}},
-		"in_array_null":      {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.Null()}, NullUnknown: true},
-		"not_in_array_null":  {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.Null()}, NullUnknown: true}}},
-		"is_true_eq":         {Kind: BitmapIsTrue, Source: s1, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}},
-		"not_is_true_eq":     {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIsTrue, Source: s1, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}}},
-		"not_is_true_range":  {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIsTrue, Source: s2, Children: []*BitmapExpr{{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: true}}}}}}},
-		"not_in_empty":       {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil}}},
-		"range_lt":           {Kind: BitmapRange, IndexID: 2, Source: s2, Upper: []Bound{{Value: types.Int64Value(10), Inclusive: false}}},
-		"range_between":      {Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(10), Inclusive: true}}},
-		"not_range":          {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: false}}, Upper: []Bound{{Value: types.Int64Value(20), Inclusive: false}}}}},
-		"range_impossible":   {Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(0), Inclusive: true}}},
-		"not_range_imp":      {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(0), Inclusive: true}}}}},
-		"is_null":            {Kind: BitmapIsNull, IndexID: 1, Source: s1},
-		"is_not_null_scalar": {Kind: BitmapIsNotNull, IndexID: 1, Source: s1},
-		"is_not_null_array":  {Kind: BitmapIsNotNull, IndexID: 3, Source: s3}, // must include ARRAY[]!
-		"has":                {Kind: BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("x")},
-		"not_has":            {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("x")}}},
-		"has_any":            {Kind: BitmapHasAny, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("z")}},
-		"has_any_empty":      {Kind: BitmapHasAny, IndexID: 3, Source: s3, Values: nil},
-		"not_has_any_empty":  {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapHasAny, IndexID: 3, Source: s3, Values: nil}}},
-		"has_all":            {Kind: BitmapHasAll, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("y")}},
-		"not_has_all":        {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapHasAll, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("y")}}}},
-		"has_all_empty":      {Kind: BitmapHasAll, IndexID: 3, Source: s3, Values: nil},
-		"has_all_null":       {Kind: BitmapHasAll, IndexID: 3, Source: s3, NullOperand: true},
+		"eq":                 {Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")},
+		"eq_null":            {Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.Null()},
+		"not_eq":             {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}},
+		"double_not_eq":      {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}}},
+		"in":                 {Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.StringValue("pending")}},
+		"not_in":             {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.StringValue("pending")}}}},
+		"in_with_null":       {Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}},
+		"not_in_with_null":   {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}}}},
+		"in_empty":           {Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: nil},
+		"in_array_empty":     {Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: nil, NullUnknown: true},
+		"not_in_array_empty": {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: nil, NullUnknown: true}}},
+		"in_array_null":      {Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.Null()}, NullUnknown: true},
+		"not_in_array_null":  {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.Null()}, NullUnknown: true}}},
+		"is_true_eq":         {Kind: scanplan.BitmapIsTrue, Source: s1, Children: []*BitmapExpr{{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}},
+		"not_is_true_eq":     {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIsTrue, Source: s1, Children: []*BitmapExpr{{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}}},
+		"not_is_true_range":  {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIsTrue, Source: s2, Children: []*BitmapExpr{{Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}}}}}},
+		"not_in_empty":       {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapIn, IndexID: 1, Source: s1, Values: nil}}},
+		"range_lt":           {Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(10), Inclusive: false}}},
+		"range_between":      {Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(10), Inclusive: true}}},
+		"not_range":          {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: false}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(20), Inclusive: false}}}}},
+		"range_impossible":   {Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}},
+		"not_range_imp":      {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(20), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}}}},
+		"is_null":            {Kind: scanplan.BitmapIsNull, IndexID: 1, Source: s1},
+		"is_not_null_scalar": {Kind: scanplan.BitmapIsNotNull, IndexID: 1, Source: s1},
+		"is_not_null_array":  {Kind: scanplan.BitmapIsNotNull, IndexID: 3, Source: s3}, // must include ARRAY[]!
+		"has":                {Kind: scanplan.BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("x")},
+		"not_has":            {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("x")}}},
+		"has_any":            {Kind: scanplan.BitmapHasAny, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("z")}},
+		"has_any_empty":      {Kind: scanplan.BitmapHasAny, IndexID: 3, Source: s3, Values: nil},
+		"not_has_any_empty":  {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapHasAny, IndexID: 3, Source: s3, Values: nil}}},
+		"has_all":            {Kind: scanplan.BitmapHasAll, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("y")}},
+		"not_has_all":        {Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapHasAll, IndexID: 3, Source: s3, Values: []types.Value{types.StringValue("x"), types.StringValue("y")}}}},
+		"has_all_empty":      {Kind: scanplan.BitmapHasAll, IndexID: 3, Source: s3, Values: nil},
+		"has_all_null":       {Kind: scanplan.BitmapHasAll, IndexID: 3, Source: s3, NullOperand: true},
 		"and_or_not_3vl": {
-			Kind: BitmapNot,
+			Kind: scanplan.BitmapNot,
 			Children: []*BitmapExpr{{
-				Kind: BitmapAnd,
+				Kind: scanplan.BitmapAnd,
 				Children: []*BitmapExpr{
-					{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")},
-					{Kind: BitmapOr, Children: []*BitmapExpr{
-						{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(10), Inclusive: true}}},
-						{Kind: BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("z")},
+					{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")},
+					{Kind: scanplan.BitmapOr, Children: []*BitmapExpr{
+						{Kind: scanplan.BitmapRange, IndexID: 2, Source: s2, Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(10), Inclusive: true}}},
+						{Kind: scanplan.BitmapHas, IndexID: 3, Source: s3, Value: types.StringValue("z")},
 					}},
 				},
 			}},
@@ -1032,17 +1034,24 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	resAll, err := EvalBitmap(m, statement(t), notNullArrTbl, &BitmapExpr{Kind: BitmapHasAll, IndexID: 1, Source: s3, Values: nil})
+	resAll, err := EvalBitmap(m, statement(t), notNullArrTbl, &BitmapExpr{Kind: scanplan.BitmapHasAll, IndexID: 1, Source: s3, Values: nil})
 	if err != nil || resAll.Rows.Cardinality() != 5 {
 		t.Fatalf("has_all(not_null, ARRAY[]) = card %d, err %v, want 5, nil", resAll.Rows.Cardinality(), err)
 	}
 	resAll.Release()
 
+	// The kinds that the executor lowers before the scan are not evaluated.
+	for _, kind := range []scanplan.BitmapExprKind{scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray} {
+		if _, err := EvalBitmap(m, statement(t), tbl, &BitmapExpr{Kind: kind, IndexID: 1, Source: s1}); err == nil {
+			t.Errorf("EvalBitmap of kind %d succeeded, want an error", kind)
+		}
+	}
+
 	// Verify complementary 0x00 OCC reads under NOT (TX-3):
 	// NOT (status = 'open') must record complementary 0x00 spans covering
 	// 'closed' (< 'open') and 'pending' (> 'open'), plus NULL and row_id_map.
 	m.resetCounters()
-	notOpen := &BitmapExpr{Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}
+	notOpen := &BitmapExpr{Kind: scanplan.BitmapNot, Children: []*BitmapExpr{{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}
 	resNot, err := EvalBitmap(m, statement(t), tbl, notOpen)
 	if err != nil {
 		t.Fatal(err)
@@ -1067,7 +1076,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	// Verify 64 MiB statement_memory limit (SIZE_LIMIT_EXCEEDED, limit=statement_memory)
 	// charged on RoaringBitmap containers.
 	probeAcct := statement(t)
-	probeRes, err := EvalBitmap(m, probeAcct, tbl, &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")})
+	probeRes, err := EvalBitmap(m, probeAcct, tbl, &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1082,7 +1091,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 		if err := acct.Hold(int(account.MemoryMax - needBytes + over)); err != nil {
 			t.Fatal(err)
 		}
-		res, err := EvalBitmap(m, acct, tbl, &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")})
+		res, err := EvalBitmap(m, acct, tbl, &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")})
 		if over == 0 {
 			if err != nil {
 				t.Fatalf("EvalBitmap at exact MemoryMax failed: %v", err)
@@ -1123,7 +1132,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 		rowKeys[rd.id] = r.key
 	}
 
-	whereOpen := &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")}
+	whereOpen := &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")}
 	orderSrc := namedSource("score_order")
 	rowSrc := namedSource("rows")
 
@@ -1142,7 +1151,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 		var got []int64
 		err := ScanBitmap(m, statement(t), tbl, BitmapScanOptions{
 			Where:     whereOpen,
-			OrderBy:   []BitmapOrderCol{{IndexID: 2, Desc: tc.desc, NullsFirst: tc.nullsFirst, Source: orderSrc}},
+			OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: tc.desc, NullsFirst: tc.nullsFirst, Source: orderSrc}},
 			RowSource: rowSrc,
 		}, func(row Row, _ int) (bool, error) {
 			got = append(got, row.Values[0].AsInt64())
@@ -1172,7 +1181,7 @@ func TestBitmapReverseOrderBySortsBeforeFetchingRows(t *testing.T) {
 	var top2 []int64
 	err := ScanBitmap(m, statement(t), tbl, BitmapScanOptions{
 		Where:     whereOpen,
-		OrderBy:   []BitmapOrderCol{{IndexID: 2, Desc: true, NullsFirst: false, Source: orderSrc}},
+		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: true, NullsFirst: false, Source: orderSrc}},
 		RowSource: rowSrc,
 	}, func(row Row, _ int) (bool, error) {
 		top2 = append(top2, row.Values[0].AsInt64())
@@ -1280,7 +1289,7 @@ func TestScanBitmapPageForwardBackwardTiesCutoffLookaheadOCC(t *testing.T) {
 		return out
 	}
 
-	whereOpen := &BitmapExpr{Kind: BitmapEq, IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")}
+	whereOpen := &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: 1, Source: namedSource("status"), Value: types.StringValue("open")}
 	var openItems []item
 	for _, x := range dataset {
 		if x.status == "open" {
@@ -1523,8 +1532,8 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 	// Read our own uncommitted bitmap writes via ScanBitmap with 0x01 ORDER BY!
 	var got []int64
 	err := ScanBitmap(tx, acct, tbl, BitmapScanOptions{
-		Where:     &BitmapExpr{Kind: BitmapHas, IndexID: 3, Source: namedSource("tags"), Value: types.StringValue("t2")},
-		OrderBy:   []BitmapOrderCol{{IndexID: 2, Desc: false, NullsFirst: false, Source: namedSource("score")}},
+		Where:     &BitmapExpr{Kind: scanplan.BitmapHas, IndexID: 3, Source: namedSource("tags"), Value: types.StringValue("t2")},
+		OrderBy:   []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 2}, Desc: false, NullsFirst: false, Source: namedSource("score")}},
 		RowSource: namedSource("rows"),
 	}, func(row Row, _ int) (bool, error) {
 		got = append(got, row.Values[0].AsInt64())
@@ -1714,13 +1723,13 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 	}
 
 	linkPred := BitmapLinkExpr{
-		Hops: []BitmapLinkHop{
+		Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{
 			{
 				Origin: tasks,
 				Target: milestones,
-				Cols: []LinkColumnAccess{
-					{ColPos: 1, IndexID: uint32(projIdx)},
-					{ColPos: 2, IndexID: uint32(msIdx)},
+				Cols: []scanplan.LinkCol[catalog.ReadSource]{
+					{ColPos: 1, Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(projIdx)}},
+					{ColPos: 2, Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(msIdx)}},
 				},
 			},
 			{
@@ -1728,18 +1737,18 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 				Origin:   milestones,
 				Target:   projects,
 				PKPrefix: true,
-				Cols:     []LinkColumnAccess{{ColPos: 0}},
+				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0}},
 			},
 		},
 		TargetExpr: &BitmapExpr{
-			Kind:    BitmapEq,
+			Kind:    scanplan.BitmapEq,
 			IndexID: uint32(statusIdx),
 			Value:   types.StringValue("ACTIVE"),
 		},
 	}
 
 	// 1. Direct EvalBitmap (evalLink pull-back path).
-	res, err := EvalBitmap(tx, acct, tasks, &BitmapExpr{Kind: BitmapLink, Link: &linkPred})
+	res, err := EvalBitmap(tx, acct, tasks, &BitmapExpr{Kind: scanplan.BitmapLink, Link: &linkPred})
 	if err != nil {
 		t.Fatalf("EvalBitmap: %v", err)
 	}
@@ -1819,12 +1828,12 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 		}
 
 		opts := CrossLinkPageOptions{
-			Hop: BitmapLinkHop{
+			Hop: scanplan.LinkHop[Table, catalog.ReadSource]{
 				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
 				Origin:   milestones,
 				Target:   projects,
 				PKPrefix: true,
-				Cols:     []LinkColumnAccess{{ColPos: 0}},
+				Cols:     []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 0}},
 			},
 			OrderIndexID: uint32(nameIdx),
 			ScanLimit:    2600,
@@ -1913,13 +1922,13 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 
 		lazy := []AdaptiveLinkPred{{
 			Link: BitmapLinkExpr{
-				Hops: []BitmapLinkHop{{
+				Hops: []scanplan.LinkHop[Table, catalog.ReadSource]{{
 					Origin: items,
 					Target: targets,
-					Cols:   []LinkColumnAccess{{ColPos: 1, IndexID: uint32(tidIdx)}},
+					Cols:   []scanplan.LinkCol[catalog.ReadSource]{{ColPos: 1, Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(tidIdx)}}},
 				}},
 				TargetExpr: &BitmapExpr{
-					Kind:    BitmapEq,
+					Kind:    scanplan.BitmapEq,
 					IndexID: uint32(flagIdx),
 					Value:   types.Int64Value(1),
 				},

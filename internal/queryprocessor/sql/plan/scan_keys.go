@@ -1,0 +1,258 @@
+package plan
+
+import (
+	"cmp"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// keyDef is a primary key or UNIQUE key of a table that a scan can read with:
+// the key, its kind and its name as EXPLAIN shows them, and the positions of
+// its columns in the table, in the order of the key.
+type keyDef struct {
+	key     catalog.Key
+	kind    string
+	name    string
+	columns []keyColumn
+}
+
+// keyColumn is a column of a key: its position in the table.
+type keyColumn struct {
+	pos int
+}
+
+// pkAndUniqueKeyDefs returns the primary key and UNIQUE constraints of def in
+// tie-break order: the primary key first, then UNIQUE constraints ordered by
+// constraint name in byte order.
+func pkAndUniqueKeyDefs(def *catalog.Table) []keyDef {
+	columns := func(ids ...catalog.ColumnID) []keyColumn {
+		out := make([]keyColumn, len(ids))
+		for i, id := range ids {
+			pos, _ := def.ColumnIndex(id)
+			out[i] = keyColumn{pos: pos}
+		}
+		return out
+	}
+	keys := []keyDef{{
+		key:     catalog.Key{Kind: catalog.PrimaryKeyKind},
+		kind:    catalog.KeyTypePrimaryKey,
+		columns: columns(def.PrimaryKey.Columns...),
+	}}
+	var uniques []keyDef
+	for _, u := range def.Uniques {
+		uniques = append(uniques, keyDef{
+			key:     catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)},
+			kind:    catalog.KeyTypeUnique,
+			name:    u.Name,
+			columns: columns(u.Columns...),
+		})
+	}
+	slices.SortFunc(uniques, func(a, b keyDef) int { return cmp.Compare(a.name, b.name) })
+	return append(keys, uniques...)
+}
+
+// flipped holds the operator that compares b with a, for each operator that
+// compares a with b.
+var flipped = map[syntax.BinaryOp]syntax.BinaryOp{
+	syntax.OpEq: syntax.OpEq,
+	syntax.OpLt: syntax.OpGt,
+	syntax.OpLe: syntax.OpGe,
+	syntax.OpGt: syntax.OpLt,
+	syntax.OpGe: syntax.OpLe,
+}
+
+// lowerOps holds the operators of the conditions that give the lower end of
+// a range, with whether the end is in the range. The other operators of
+// flipped, but '=', give the upper end.
+var lowerOps = map[syntax.BinaryOp]bool{syntax.OpGt: false, syntax.OpGe: true}
+
+// matchesPKPrefix checks whether order matches a uniform-direction prefix of
+// def's primary key (all PK columns when exactLen is true, 1..len(PK) columns
+// when exactLen is false).
+func matchesPKPrefix(order []bind.SortKey, def *catalog.Table, at Place, exactLen bool) (pkDesc bool, ok bool) {
+	if len(order) == 0 || len(def.PrimaryKey.Columns) == 0 {
+		return false, false
+	}
+	if exactLen {
+		if len(order) != len(def.PrimaryKey.Columns) {
+			return false, false
+		}
+	} else if len(order) > len(def.PrimaryKey.Columns) {
+		return false, false
+	}
+	for i, k := range order {
+		pkPos, found := def.ColumnIndex(def.PrimaryKey.Columns[i])
+		if !found {
+			return false, false
+		}
+		pos, valid := directColPos(k.Value, &bind.Table{Def: def}, at)
+		if !valid || pos != pkPos {
+			return false, false
+		}
+		if i == 0 {
+			pkDesc = k.Desc
+		} else if k.Desc != pkDesc {
+			return false, false
+		}
+	}
+	return pkDesc, true
+}
+
+func allSingleEq(c conditions, k keyDef) bool {
+	for _, kc := range k.columns {
+		col := c.byColumn[kc.pos]
+		if col == nil || !col.SingleEq {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesRemainingPK checks whether rest matches the primary key columns of
+// def (excluding firstPos if it is part of the primary key) in definition order
+// with a uniform sort direction. When exactLen is true, rest must cover every
+// remaining primary key column.
+func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, firstPos int, at Place, exactLen bool) (pkDesc bool, ok bool) {
+	rem := make([]int, 0, len(def.PrimaryKey.Columns))
+	for _, id := range def.PrimaryKey.Columns {
+		pos, found := def.ColumnIndex(id)
+		if !found || pos == firstPos {
+			continue
+		}
+		rem = append(rem, pos)
+	}
+	if exactLen {
+		if len(rest) != len(rem) {
+			return false, false
+		}
+	} else {
+		if len(rest) == 0 || len(rest) > len(rem) {
+			return false, false
+		}
+	}
+	for i, k := range rest {
+		pos, valid := directColPos(k.Value, &bind.Table{Def: def}, at)
+		if !valid || pos != rem[i] {
+			return false, false
+		}
+		if i == 0 {
+			pkDesc = k.Desc
+		} else if k.Desc != pkDesc {
+			return false, false
+		}
+		if def.Columns[pos].Type.Nullable() && k.NullsFirst != pkDesc {
+			return false, false
+		}
+	}
+	return pkDesc, true
+}
+
+// conditions holds the top-level AND conditions that narrow a primary key or
+// UNIQUE constraint scan, keyed by column position in the table.
+type conditions struct {
+	byColumn map[int]*Column
+}
+
+// conditionsOf returns the top-level AND conditions of conds that narrow a
+// primary key or UNIQUE scan of table t at place at.
+func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
+	c := conditions{byColumn: map[int]*Column{}}
+	on := func(pos int) *Column {
+		if c.byColumn[pos] == nil {
+			c.byColumn[pos] = &Column{}
+		}
+		return c.byColumn[pos]
+	}
+	compare := func(pos int, op syntax.BinaryOp, value *bind.Expr) {
+		col := on(pos)
+		inclusive, lower := lowerOps[op]
+		switch {
+		case op == syntax.OpEq:
+			col.Equal = append(col.Equal, []*bind.Expr{value})
+			col.SingleEq = true
+		case lower:
+			col.Lower = append(col.Lower, scanplan.Bound[*bind.Expr]{Value: value, Inclusive: inclusive})
+		default:
+			col.Upper = append(col.Upper, scanplan.Bound[*bind.Expr]{Value: value, Inclusive: op == syntax.OpLe})
+		}
+	}
+	for _, x := range conds {
+		switch x.Form {
+		case bind.FormBetween:
+			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
+				compare(pos, syntax.OpGe, x.Args[1])
+				compare(pos, syntax.OpLe, x.Args[2])
+			}
+		case bind.FormIn:
+			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
+				col := on(pos)
+				col.Equal = append(col.Equal, x.Args[1:])
+			}
+		case bind.FormInQuery:
+			if pos, ok := directColPos(x.Args[0], t, at); ok && x.Query.Fixed() {
+				col := on(pos)
+				col.Queries = append(col.Queries, x)
+			}
+		case bind.FormIsNull:
+			if pos, ok := directColPos(x.Args[0], t, at); ok {
+				col := on(pos)
+				col.Equal = append(col.Equal, nil)
+			}
+		case bind.FormHas:
+			if pos, ok := directColPos(x.Args[1], t, at); ok && fixedExprs(at, x.Args[0]) {
+				col := on(pos)
+				col.Arrays = append(col.Arrays, x.Args[0])
+			}
+		case bind.FormCompare:
+			l, rt := x.Args[0], x.Args[1]
+			if x.Op == syntax.OpNotDistinct {
+				if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
+					on(pos).Same = append(on(pos).Same, rt)
+				} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
+					on(pos).Same = append(on(pos).Same, l)
+				}
+				continue
+			}
+			op, ok := flipped[x.Op]
+			if !ok {
+				continue
+			}
+			if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
+				compare(pos, x.Op, rt)
+			} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
+				compare(pos, op, l)
+			} else if pos, ab, ok := arithBound(x, t, at); ok {
+				col := on(pos)
+				col.Arith = append(col.Arith, ab)
+			}
+		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot,
+			bind.FormHasAny, bind.FormHasAll, bind.FormOptional:
+		}
+	}
+	return c
+}
+
+// rangeOf returns the ranges of the key k that the conditions c give, and the
+// number of their columns with a condition of equality.
+func (c conditions) rangeOf(k keyDef) (r Range, equal int) {
+	r.Key = k.key
+	for _, kc := range k.columns {
+		col := c.byColumn[kc.pos]
+		if col == nil {
+			break
+		}
+		r.Columns = append(r.Columns, *col)
+		if len(col.Equal)+len(col.Queries)+len(col.Arrays)+len(col.Same) == 0 {
+			break
+		}
+		equal++
+	}
+	if len(r.Columns) == 0 {
+		return Range{}, 0
+	}
+	return r, equal
+}

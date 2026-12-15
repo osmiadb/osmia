@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -70,8 +71,10 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 		return [2][]byte{s.Start, s.End}
 	}
 	i, s, null := types.Int64Value, types.StringValue, types.Null()
-	after := func(v types.Value) Bound { return Bound{Value: v} }
-	from := func(v types.Value) Bound { return Bound{Value: v, Inclusive: true} }
+	after := func(v types.Value) scanplan.Bound[types.Value] { return scanplan.Bound[types.Value]{Value: v} }
+	from := func(v types.Value) scanplan.Bound[types.Value] {
+		return scanplan.Bound[types.Value]{Value: v, Inclusive: true}
+	}
 	is := func(vs ...types.Value) []types.Value { return vs }
 	eq := func(vss ...[]types.Value) Column { return Column{Equal: vss} }
 	keys := func(spans ...[2][]byte) [][2][]byte { return spans }
@@ -84,23 +87,23 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 		{name: "no condition", want: keys(all)},
 		{name: "a = 1", r: Range{Columns: []Column{eq(is(i(1)))}}, want: keys(span(i(1)))},
 		{name: "a = 1, b = 'x'", r: Range{Columns: []Column{eq(is(i(1))), eq(is(s("x")))}}, want: keys(span(i(1), s("x")))},
-		{name: "a = 1, b > 'x'", r: Range{Columns: []Column{eq(is(i(1))), {Lower: []Bound{after(s("x"))}}}}, want: keys(pair(span(i(1), s("x"))[1], span(i(1))[1]))},
-		{name: "a = 1, 'x' <= b < 'z'", r: Range{Columns: []Column{eq(is(i(1))), {Lower: []Bound{from(s("x"))}, Upper: []Bound{after(s("z"))}}}}, want: keys(pair(span(i(1), s("x"))[0], span(i(1), s("z"))[0]))},
-		{name: "1 < a <= 5", r: Range{Columns: []Column{{Lower: []Bound{after(i(1))}, Upper: []Bound{from(i(5))}}}}, want: keys(pair(span(i(1))[1], span(i(5))[1]))},
-		{name: "a > 1 and a > 3", r: Range{Columns: []Column{{Lower: []Bound{after(i(1)), after(i(3))}}}}, want: keys(pair(span(i(3))[1], all[1]))},
-		{name: "a < 5 and a <= 3", r: Range{Columns: []Column{{Upper: []Bound{after(i(5)), from(i(3))}}}}, want: keys(pair(all[0], span(i(3))[1]))},
-		{name: "a > 5 and a < 3", r: Range{Columns: []Column{{Lower: []Bound{after(i(5))}, Upper: []Bound{after(i(3))}}}}},
-		{name: "a >= 5 and a < 5", r: Range{Columns: []Column{{Lower: []Bound{from(i(5))}, Upper: []Bound{after(i(5))}}}}},
+		{name: "a = 1, b > 'x'", r: Range{Columns: []Column{eq(is(i(1))), {Lower: []scanplan.Bound[types.Value]{after(s("x"))}}}}, want: keys(pair(span(i(1), s("x"))[1], span(i(1))[1]))},
+		{name: "a = 1, 'x' <= b < 'z'", r: Range{Columns: []Column{eq(is(i(1))), {Lower: []scanplan.Bound[types.Value]{from(s("x"))}, Upper: []scanplan.Bound[types.Value]{after(s("z"))}}}}, want: keys(pair(span(i(1), s("x"))[0], span(i(1), s("z"))[0]))},
+		{name: "1 < a <= 5", r: Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{after(i(1))}, Upper: []scanplan.Bound[types.Value]{from(i(5))}}}}, want: keys(pair(span(i(1))[1], span(i(5))[1]))},
+		{name: "a > 1 and a > 3", r: Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{after(i(1)), after(i(3))}}}}, want: keys(pair(span(i(3))[1], all[1]))},
+		{name: "a < 5 and a <= 3", r: Range{Columns: []Column{{Upper: []scanplan.Bound[types.Value]{after(i(5)), from(i(3))}}}}, want: keys(pair(all[0], span(i(3))[1]))},
+		{name: "a > 5 and a < 3", r: Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{after(i(5))}, Upper: []scanplan.Bound[types.Value]{after(i(3))}}}}},
+		{name: "a >= 5 and a < 5", r: Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{from(i(5))}, Upper: []scanplan.Bound[types.Value]{after(i(5))}}}}},
 		{name: "a = NULL", r: Range{Columns: []Column{eq(is(null))}}},
-		{name: "a = 1, b < NULL", r: Range{Columns: []Column{eq(is(i(1))), {Upper: []Bound{after(null)}}}}},
-		{name: "a > NULL", r: Range{Columns: []Column{{Lower: []Bound{after(null)}}}}},
+		{name: "a = 1, b < NULL", r: Range{Columns: []Column{eq(is(i(1))), {Upper: []scanplan.Bound[types.Value]{after(null)}}}}},
+		{name: "a > NULL", r: Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{after(null)}}}}},
 		{name: "a IS NULL", r: Range{Columns: []Column{eq(is())}}},
 		{name: "a IN (3, 1, 3)", r: Range{Columns: []Column{eq(is(i(3), i(1), i(3)))}}, want: keys(span(i(1)), span(i(3)))},
 		{name: "a IN (1, NULL)", r: Range{Columns: []Column{eq(is(i(1), null))}}, want: keys(span(i(1)))},
 		{name: "a IN (1, 2) and a = 2", r: Range{Columns: []Column{eq(is(i(1), i(2)), is(i(2)))}}, want: keys(span(i(2)))},
 		{name: "a = 1 and a = 2", r: Range{Columns: []Column{eq(is(i(1)), is(i(2)))}}},
-		{name: "a IN (1, 5) and a > 3", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1), i(5))}, Lower: []Bound{after(i(3))}}}}, want: keys(span(i(5)))},
-		{name: "a IN (1, 5) and a <= 1", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1), i(5))}, Upper: []Bound{from(i(1))}}}}, want: keys(span(i(1)))},
+		{name: "a IN (1, 5) and a > 3", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1), i(5))}, Lower: []scanplan.Bound[types.Value]{after(i(3))}}}}, want: keys(span(i(5)))},
+		{name: "a IN (1, 5) and a <= 1", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1), i(5))}, Upper: []scanplan.Bound[types.Value]{from(i(1))}}}}, want: keys(span(i(1)))},
 		{
 			name: "a IN (2, 1), b IN ('y', 'x')",
 			r:    Range{Columns: []Column{eq(is(i(2), i(1))), eq(is(s("y"), s("x")))}},
@@ -108,7 +111,7 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 		},
 		{
 			name: "a IN (2, 1), b > 'x'",
-			r:    Range{Columns: []Column{eq(is(i(2), i(1))), {Lower: []Bound{after(s("x"))}}}},
+			r:    Range{Columns: []Column{eq(is(i(2), i(1))), {Lower: []scanplan.Bound[types.Value]{after(s("x"))}}}},
 			want: keys(pair(span(i(1), s("x"))[1], span(i(1))[1]), pair(span(i(2), s("x"))[1], span(i(2))[1])),
 		},
 		{name: "a IN (2, 1), b = NULL", r: Range{Columns: []Column{eq(is(i(2), i(1))), eq(is(null))}}},
@@ -119,10 +122,10 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 		},
 		{
 			name: "a > 2 and a in [1, 3] or [7, 9]",
-			r:    Range{Columns: []Column{{Lower: []Bound{after(i(2))}, Within: []Interval{{Lo: i(1), Hi: i(3)}, {Lo: i(7), Hi: i(9)}}}}},
+			r:    Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{after(i(2))}, Within: []Interval{{Lo: i(1), Hi: i(3)}, {Lo: i(7), Hi: i(9)}}}}},
 			want: keys(pair(span(i(2))[1], span(i(3))[1]), pair(span(i(7))[0], span(i(9))[1])),
 		},
-		{name: "a > 3 and a in [1, 3]", r: Range{Columns: []Column{{Lower: []Bound{after(i(3))}, Within: []Interval{{Lo: i(1), Hi: i(3)}}}}}},
+		{name: "a > 3 and a in [1, 3]", r: Range{Columns: []Column{{Lower: []scanplan.Bound[types.Value]{after(i(3))}, Within: []Interval{{Lo: i(1), Hi: i(3)}}}}}},
 		{
 			name: "a = 1, b in ['a', 'b']",
 			r:    Range{Columns: []Column{eq(is(i(1))), {Within: []Interval{{Lo: s("a"), Hi: s("b")}}}}},
@@ -136,8 +139,8 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 	}
 	for name, r := range map[string]Range{
 		"a STRING value of an INT64 column":                {Columns: []Column{eq(is(s("1")))}},
-		"a bound of a STRING column of the wrong kind":     {Columns: []Column{eq(is(i(1))), {Lower: []Bound{after(i(2))}}}},
-		"more columns than the primary key has":            {Columns: []Column{eq(is(i(1))), eq(is(s("x"))), {Lower: []Bound{after(i(2))}}}},
+		"a bound of a STRING column of the wrong kind":     {Columns: []Column{eq(is(i(1))), {Lower: []scanplan.Bound[types.Value]{after(i(2))}}}},
+		"more columns than the primary key has":            {Columns: []Column{eq(is(i(1))), eq(is(s("x"))), {Lower: []scanplan.Bound[types.Value]{after(i(2))}}}},
 		"a value of the wrong kind in a second condition":  {Columns: []Column{eq(is(i(1)), is(s("1")))}},
 		"a value of the wrong kind in the list of a value": {Columns: []Column{eq(is(i(1), s("1")))}},
 	} {

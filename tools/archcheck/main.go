@@ -171,6 +171,7 @@ var defaultRules = Rules{
 				"queryprocessor/sql/sysview",
 				"queryprocessor/ddl",
 				"queryprocessor/access",
+				"queryprocessor/scanplan",
 				"queryprocessor/txn",
 				"queryprocessor/catalog",
 				"queryprocessor/account",
@@ -192,6 +193,7 @@ var defaultRules = Rules{
 		"queryprocessor/access": {
 			Responsibility: QueryProcessor,
 			MayUse: []string{
+				"queryprocessor/scanplan",
 				"queryprocessor/txn",
 				"queryprocessor/catalog",
 				"queryprocessor/account",
@@ -224,8 +226,17 @@ var defaultRules = Rules{
 			MayUse: []string{
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/syntax",
+				"queryprocessor/scanplan",
 				"queryprocessor/catalog",
 				"queryprocessor/types",
+			},
+		},
+		"queryprocessor/scanplan": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+				"format",
 			},
 		},
 		"queryprocessor/sql/bind": {

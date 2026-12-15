@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // TruncateTable removes the rows of t that the statement writes, with the
@@ -88,7 +87,7 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 		return nil, err
 	}
 	spans := []keyspace.Span{idempotency}
-	keepLater := testport.Enabled && testport.Defect(defectPurgeKeepsLaterTables)
+	keepLater := defectOn(defectPurgeKeepsLaterTables)
 	for _, t := range tables {
 		if t.TenantTypeID() != id.TypeID() {
 			continue
@@ -125,11 +124,6 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 	return PurgeTenantSpans(tables, p.id)
 }
-
-// defectPurgeKeepsLaterTables is the defect of the test-only build that
-// makes PURGE TENANT remove the rows of the tenant only from the first table
-// with a tenant column.
-const defectPurgeKeepsLaterTables = "purge_keeps_later_tables"
 
 // deleteSpans removes the keys of each span of spans.
 func deleteSpans(tx Txn, spans []keyspace.Span) {

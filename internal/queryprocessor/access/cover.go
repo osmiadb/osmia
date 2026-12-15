@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -131,19 +132,19 @@ func fixedColumns(def *catalog.Table, specs []bitmapIndexSpec, where *BitmapExpr
 		// The other kinds give their rows several values, or none.
 		//exhaustive:ignore
 		switch e.Kind {
-		case BitmapAnd:
+		case scanplan.BitmapAnd:
 			for _, ch := range e.Children {
 				walk(ch)
 			}
-		case BitmapIsNull:
+		case scanplan.BitmapIsNull:
 			if spec, ok := specByID(specs, e.IndexID); ok {
 				out[spec.colPos] = types.Null()
 			}
-		case BitmapEq:
+		case scanplan.BitmapEq:
 			if spec, ok := specByID(specs, e.IndexID); ok && !spec.isArray {
 				out[spec.colPos] = e.Value
 			}
-		case BitmapPK:
+		case scanplan.BitmapPK:
 			if !e.PKEmpty {
 				for i, col := range e.PKRange.Columns {
 					if i >= len(def.PrimaryKey.Columns) {

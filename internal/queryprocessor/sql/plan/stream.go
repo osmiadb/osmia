@@ -2,6 +2,7 @@ package plan
 
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -51,7 +52,7 @@ type StreamScan struct {
 	// value of the one key of a read by name or by event ID. Each is fixed
 	// for the scan.
 	Index        catalog.EventIndex
-	Lower, Upper []Bound
+	Lower, Upper []scanplan.Bound[*bind.Expr]
 	Key          *bind.Expr
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
 	// every tenant to the events of one tenant, or nil.
@@ -161,17 +162,17 @@ func streamKey(conds []*bind.Expr, place Place, pos int) *bind.Expr {
 // streamBounds returns the bounds that the terms conds give the column pos
 // of the events at place: the terms that compare the column with a value
 // that is fixed for the scan, and BETWEEN.
-func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []Bound) {
+func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []scanplan.Bound[*bind.Expr]) {
 	add := func(op syntax.BinaryOp, v *bind.Expr) {
 		inclusive, isLower := lowerOps[op]
 		switch {
 		case op == syntax.OpEq:
-			lower = append(lower, Bound{Value: v, Inclusive: true})
-			upper = append(upper, Bound{Value: v, Inclusive: true})
+			lower = append(lower, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: true})
+			upper = append(upper, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: true})
 		case isLower:
-			lower = append(lower, Bound{Value: v, Inclusive: inclusive})
+			lower = append(lower, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: inclusive})
 		default:
-			upper = append(upper, Bound{Value: v, Inclusive: op == syntax.OpLe})
+			upper = append(upper, scanplan.Bound[*bind.Expr]{Value: v, Inclusive: op == syntax.OpLe})
 		}
 	}
 	for _, x := range conds {
@@ -219,7 +220,7 @@ type StreamPage struct {
 	// events by sequence number, and visible_at, when Scan reads the
 	// scheduled events. When Scan reads the visible events by time, its own
 	// bounds bound emitted_at.
-	TimeLower, TimeUpper []Bound
+	TimeLower, TimeUpper []scanplan.Bound[*bind.Expr]
 	// SeqKey is the position of the item seq in the ORDER BY, and
 	// VisibleKey the position of the item visible_at in the ORDER BY of a
 	// read of the scheduled events, or -1.

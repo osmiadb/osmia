@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -496,7 +497,7 @@ func TestAColumnarScanGivesTheRowsOfAScanOfTheKVStore(t *testing.T) {
 // row_id_map and no row. An unordered scan reads many candidates of the KV
 // Store in the order of their keys, with no read of the row_id_map.
 func TestABitmapScanReadsTheSealedRowsFromTheFiles(t *testing.T) {
-	where := &access.BitmapExpr{Kind: access.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []access.Bound{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []access.Bound{{Value: types.Int64Value(700)}}}
+	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
 	var cols []int
 	scan := func(tx *txn.Tx, tbl access.Table, col bool, unordered bool) []scanned {
 		t.Helper()
@@ -703,7 +704,7 @@ func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
 	tbl := w.tbl
 	tbl.Tenant = a
 	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
-	where := &access.BitmapExpr{Kind: access.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []access.Bound{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []access.Bound{{Value: types.Int64Value(700)}}}
+	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []scanplan.Bound[types.Value]{{Value: types.Int64Value(700)}}}
 	sealed := w.proj.Sealed(uint64(w.tbl.Def.ID), w.kt(a))
 	// update sets the score of the first sealed row of a whose score is in
 	// the range to 500.
@@ -786,7 +787,7 @@ func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
 	tbl := w.tbl
 	tbl.Tenant = b
 	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
-	where := &access.BitmapExpr{Kind: access.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []access.Bound{{Value: types.Int64Value(0), Inclusive: true}}}
+	where := &access.BitmapExpr{Kind: scanplan.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(0), Inclusive: true}}}
 	scan := func(tx *txn.Tx, col bool) []scanned {
 		t.Helper()
 		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Columns: cols}

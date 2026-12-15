@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -223,9 +224,9 @@ func TestARangeOnADecimalHoldsTheKeysOfItsValues(t *testing.T) {
 			var c Column
 			switch op {
 			case ">", ">=":
-				c.Lower = []Bound{{Value: bv, Inclusive: op == ">="}}
+				c.Lower = []scanplan.Bound[types.Value]{{Value: bv, Inclusive: op == ">="}}
 			case "<", "<=":
-				c.Upper = []Bound{{Value: bv, Inclusive: op == "<="}}
+				c.Upper = []scanplan.Bound[types.Value]{{Value: bv, Inclusive: op == "<="}}
 			default:
 				c.Equal = [][]types.Value{{bv}}
 			}

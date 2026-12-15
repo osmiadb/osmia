@@ -3,6 +3,7 @@ package exec
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
@@ -11,10 +12,12 @@ import (
 // omits: the whole predicate, or the children of its top-level AND, and
 // gives nil when the run omits each of them.
 func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
-	req := &plan.BitmapExpr{Kind: plan.BitmapEq}
-	opt1 := &plan.BitmapExpr{Kind: plan.BitmapEq, Optional: 1}
-	opt2 := &plan.BitmapExpr{Kind: plan.BitmapRange, Optional: 2}
-	and := func(chs ...*plan.BitmapExpr) *plan.BitmapExpr { return &plan.BitmapExpr{Kind: plan.BitmapAnd, Children: chs} }
+	req := &plan.BitmapExpr{Kind: scanplan.BitmapEq}
+	opt1 := &plan.BitmapExpr{Kind: scanplan.BitmapEq, Optional: 1}
+	opt2 := &plan.BitmapExpr{Kind: scanplan.BitmapRange, Optional: 2}
+	and := func(chs ...*plan.BitmapExpr) *plan.BitmapExpr {
+		return &plan.BitmapExpr{Kind: scanplan.BitmapAnd, Children: chs}
+	}
 	omit := func(items ...int) *bind.Env {
 		var m bind.OptionalMask = make([]uint64, 1)
 		for _, i := range items {
@@ -40,7 +43,7 @@ func TestUsedWhereLeavesOutTheOmittedOptionalSubtrees(t *testing.T) {
 		var terms []*plan.BitmapExpr
 		switch {
 		case got == nil:
-		case got.Kind == plan.BitmapAnd:
+		case got.Kind == scanplan.BitmapAnd:
 			terms = got.Children
 		default:
 			terms = []*plan.BitmapExpr{got}

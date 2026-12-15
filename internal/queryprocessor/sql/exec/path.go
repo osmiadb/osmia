@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -316,13 +317,13 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 				return
 			}
 			switch e.Kind {
-			case plan.BitmapAnd:
+			case scanplan.BitmapAnd:
 				for _, ch := range e.Children {
 					walk(ch)
 				}
-			case plan.BitmapEq:
+			case scanplan.BitmapEq:
 				addSlot(e.Value)
-			case plan.BitmapPK:
+			case scanplan.BitmapPK:
 				for _, col := range e.PKRange.Columns {
 					for _, eq := range col.Equal {
 						if len(eq) == 1 {
@@ -330,9 +331,10 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 						}
 					}
 				}
-			case plan.BitmapOr, plan.BitmapNot, plan.BitmapIn, plan.BitmapInQuery,
-				plan.BitmapRange, plan.BitmapIsNull, plan.BitmapHas, plan.BitmapHasAny,
-				plan.BitmapHasAll, plan.BitmapLink, plan.BitmapNotDistinct, plan.BitmapInArray:
+			case scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapIn, scanplan.BitmapInQuery,
+				scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
+				scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapNotDistinct, scanplan.BitmapInArray,
+				scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 			}
 		}
 		walk(s.Bitmap.Where)

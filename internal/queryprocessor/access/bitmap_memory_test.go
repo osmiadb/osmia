@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -127,8 +128,8 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 	runtime.ReadMemStats(&before)
 
 	err = ScanBitmap(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapScanOptions{
-		Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(1)},
-		OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
+		Where:   &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(1)},
+		OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
 	}, func(Row, int) (bool, error) { return true, nil })
 
 	runtime.ReadMemStats(&after)
@@ -341,10 +342,10 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		}
 		amp := heldAmplification(t, calls, func(i int, next func()) int64 {
 			res, err := EvalBitmap(tx, accts[i], at, &BitmapExpr{
-				Kind: BitmapAnd,
+				Kind: scanplan.BitmapAnd,
 				Children: []*BitmapExpr{
-					{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
-					{Kind: BitmapRange, IndexID: uint32(idxB), Lower: []Bound{{Value: types.Int64Value(1), Inclusive: true}}},
+					{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
+					{Kind: scanplan.BitmapRange, IndexID: uint32(idxB), Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(1), Inclusive: true}}},
 				},
 			})
 			if err != nil {
@@ -378,8 +379,8 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 			var held int64
 			count := 0
 			err := ScanBitmap(tx, acct, at, BitmapScanOptions{
-				Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
-				OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
+				Where:   &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
+				OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
 			}, func(Row, int) (bool, error) {
 				if count == 0 {
 					held = acct.Memory()
@@ -404,8 +405,8 @@ func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 		boom := errors.New("stop scan")
 		acct := newBitmapAcct(t)
 		err := ScanBitmap(tx, acct, at, BitmapScanOptions{
-			Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
-			OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
+			Where:   &BitmapExpr{Kind: scanplan.BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(0)},
+			OrderBy: []scanplan.OrderCol[catalog.ReadSource]{{Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(idxB)}}},
 		}, func(Row, int) (bool, error) { return false, boom })
 		if !errors.Is(err, boom) || acct.Memory() != 0 {
 			t.Fatalf("ScanBitmap mid-stream error: err=%v memory=%d, want %v and 0", err, acct.Memory(), boom)

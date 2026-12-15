@@ -22,6 +22,9 @@
 //   - from.go: the items of FROM, their joins, and WHERE. The file of each
 //     kind of source of an item registers the function that gives its node.
 //   - scan.go: the scan of a table, and the choice of its range.
+//     scan_keys.go derives the ranges of a primary key or a UNIQUE key,
+//     scan_bitmap.go the bitmap predicate of one table and its reads, and
+//     scan_link.go the hops of a cross-link predicate or ORDER BY.
 //   - cover.go: the columns that a scan gives.
 //   - stream.go: the scan of a Stream, and the choice of its index and
 //     range.

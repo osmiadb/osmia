@@ -2,6 +2,7 @@ package plan
 
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -69,8 +70,8 @@ type UnsettledKeys struct {
 	NotPending bool
 	// DueLower and DueUpper bound _due_at in a read by state, and SeqLower
 	// and SeqUpper bound _seq in every read.
-	DueLower, DueUpper []Bound
-	SeqLower, SeqUpper []Bound
+	DueLower, DueUpper []scanplan.Bound[*bind.Expr]
+	SeqLower, SeqUpper []scanplan.Bound[*bind.Expr]
 	// InProcess is true for a read by state whose terms leave no event that
 	// waits for a delivery, whatever the values of the parameters.
 	InProcess bool

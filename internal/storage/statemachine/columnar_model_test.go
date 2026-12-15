@@ -23,12 +23,14 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // The model test of the projection drives a Machine that seals and rewrites
@@ -76,6 +78,13 @@ type smTable struct {
 	rows     map[string]map[string]smRow
 	counter  map[string]uint64
 	reserved map[string][]uint64
+	// written holds, for each tenant, the Row ID of each primary key that
+	// an insert wrote since the last purge or truncate of the tenant,
+	// deleted or not. No file may hold any other row of the tenant after
+	// the rewrites, and no mark may name any other Row ID. Each insert
+	// takes a new primary key, so the key of a row that a purge or a
+	// truncate erased is in no later set.
+	written map[string]map[string]uint64
 }
 
 // clone returns a copy of t that later writes do not change.
@@ -139,6 +148,7 @@ type smCoverage struct {
 	seals, rewrites, aborts, staleInstalls, staleBegins, purgedBegins   int
 	purges, truncates, tenantTruncates, drops, evolves, holds, releases int
 	checkpoints, reopens, snapshots, failovers, quiesces                int
+	overInstalls                                                        int
 	pruned, rangeReads, oversized, multiFile                            int
 }
 
@@ -146,29 +156,37 @@ type smCoverage struct {
 type smRun struct {
 	t   *testing.T
 	src *choice.Source
-	// fault breaks the rewrites on purpose, for the test of the test: they
-	// copy the stale values of the marked rows from the old file, and still
-	// report the rows as read again.
-	fault bool
+	// fault breaks the run on purpose, for the test of the test.
+	fault smFault
 
 	fs      *vfs.Mem
 	m       *statemachine.Machine
 	replica *statemachine.Machine
-	ex      *background.Executor
-	opts    statemachine.Options
-	at      time.Time
-	log     [][]byte
-	tables  []*smTable
-	nextID  uint64
-	steps   map[int]*smStep
-	held    []*smHeld
-	cov     smCoverage
+	// standby is a Machine of an earlier state on the disk standbyFS, into
+	// which a snapshot installs: at first an empty Machine, and then one
+	// with the files of the state of an earlier snapshot.
+	standby   *statemachine.Machine
+	standbyFS *vfs.Mem
+	ex        *background.Executor
+	opts      statemachine.Options
+	at        time.Time
+	log       [][]byte
+	tables    []*smTable
+	nextID    uint64
+	steps     map[int]*smStep
+	held      []*smHeld
+	cov       smCoverage
 	// rangeDels counts the entries with a range deletion, and catalog is
 	// the LSN of the last change of a definition, as the basis of a seal
 	// sees them.
 	rangeDels int
 	catalog   logentry.LSN
-	step      int
+	// pks counts the inserts, and gives each a new primary key.
+	pks int
+	// dropped holds the IDs of the tables that a drop deleted: no key of
+	// the projection and no file may name them after the rewrites.
+	dropped []uint64
+	step    int
 	// trace holds a line for each step, for the message of a failure.
 	trace    []string
 	maxSteps int
@@ -179,14 +197,33 @@ func (r *smRun) note(format string, args ...any) {
 	r.trace = append(r.trace, fmt.Sprintf("%d: ", r.step)+fmt.Sprintf(format, args...))
 }
 
-// smMaxSteps is the most steps of a run of TestProjectionModel and
-// FuzzProjectionModel.
+// smFault is a fault of a run of the model test on purpose, for the test of
+// the test.
+type smFault int
+
+const (
+	smNoFault smFault = iota
+	// smFaultStaleRewrite makes the rewrites copy the stale values of the
+	// marked rows from the old file, and still report the rows as read
+	// again.
+	smFaultStaleRewrite
+	// smFaultDropKeepsFiles makes a drop delete the rows of the table one
+	// by one, and keep its definition: the Machine keeps the projection of
+	// the table, and the model forgets the table.
+	smFaultDropKeepsFiles
+	// smFaultEraseKeepsMarked makes a purge and a truncate delete the rows
+	// one by one: the files keep the erased rows, which the deletes mark,
+	// and no rewrite is due for them.
+	smFaultEraseKeepsMarked
+)
+
+// smMaxSteps is the most steps of a run of TestProjectionModel.
 const smMaxSteps = 100
 
 // runProjectionModel runs the model test with the choices of src in a
 // bubble of testing/synctest, and returns the first difference from the
 // model.
-func runProjectionModel(t *testing.T, src *choice.Source, maxSteps int, fault bool) (res smResult, err error) {
+func runProjectionModel(t *testing.T, src *choice.Source, maxSteps int, fault smFault) (res smResult, err error) {
 	synctest.Test(t, func(t *testing.T) {
 		res, err = runProjectionModelInBubble(t, src, maxSteps, fault)
 	})
@@ -200,7 +237,7 @@ type smResult struct {
 	trace []string
 }
 
-func runProjectionModelInBubble(t *testing.T, src *choice.Source, maxSteps int, fault bool) (smResult, error) {
+func runProjectionModelInBubble(t *testing.T, src *choice.Source, maxSteps int, fault smFault) (smResult, error) {
 	r := &smRun{t: t, src: src, fault: fault, at: t0, steps: map[int]*smStep{}, nextID: smFirstTable, maxSteps: maxSteps}
 	r.ex = backgroundtest.New(t, clock.Real{})
 	r.opts = statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: r.ex}, Columnar: columnar.Options{TargetFileBytes: choice.Pick(src, []int64{0, 1, 2048})}}
@@ -220,6 +257,10 @@ func (r *smRun) run() error {
 		return err
 	}
 	if r.replica, err = statemachine.Open(vfs.NewMem(), "state", r.opts); err != nil {
+		return err
+	}
+	r.standbyFS = vfs.NewMem()
+	if r.standby, err = statemachine.Open(r.standbyFS, "state", r.opts); err != nil {
 		return err
 	}
 	for _, typeID := range smTypes {
@@ -248,7 +289,7 @@ func (r *smRun) run() error {
 		return runErr
 	}
 	if err := r.quiesce(); err != nil {
-		return fmt.Errorf("at the end: %w", err)
+		return fmt.Errorf("after step %d: %w\n%s", r.step, err, strings.Join(r.trace, "\n"))
 	}
 	return nil
 }
@@ -264,7 +305,7 @@ func (r *smRun) close() error {
 		errs = append(errs, h.v.Close())
 	}
 	r.held = nil
-	for _, m := range []*statemachine.Machine{r.m, r.replica} {
+	for _, m := range []*statemachine.Machine{r.m, r.replica, r.standby} {
 		if m != nil {
 			errs = append(errs, m.Close())
 		}
@@ -279,7 +320,7 @@ func (r *smRun) create(t *smTable) error {
 	r.nextID++
 	t.schema = []columnar.Column{{ID: 1, Kind: colpart.KindInt64}, {ID: 2, Kind: colpart.KindString}, {ID: 3, Kind: colpart.KindFloat64}}
 	t.defaults = map[uint64]columnar.Value{1: {Null: true}, 2: {Null: true}, 3: {Null: true}}
-	t.rows, t.counter, t.reserved = map[string]map[string]smRow{}, map[string]uint64{}, map[string][]uint64{}
+	t.rows, t.counter, t.reserved, t.written = map[string]map[string]smRow{}, map[string]uint64{}, map[string][]uint64{}, map[string]map[string]uint64{}
 	return r.define(t)
 }
 
@@ -472,10 +513,14 @@ const (
 	smHold
 	smRelease
 	smLayers
+	// smSnapshot is a snapshot, which smLayers takes too: a run then often
+	// takes two snapshots, and installs the second over the files of the
+	// first.
+	smSnapshot
 	smKindCount
 )
 
-var smWeights = [smKindCount]int{smPut: 6, smUpdate: 3, smDelete: 2, smReserve: 2, smLateInsert: 2, smBeginSeal: 4, smBeginRewrite: 3, smBuild: 2, smFinish: 4, smRangeDelete: 1, smEvolve: 1, smHold: 1, smRelease: 1, smLayers: 1}
+var smWeights = [smKindCount]int{smPut: 6, smUpdate: 3, smDelete: 2, smReserve: 2, smLateInsert: 2, smBeginSeal: 4, smBeginRewrite: 3, smBuild: 2, smFinish: 4, smRangeDelete: 1, smEvolve: 1, smHold: 1, smRelease: 1, smLayers: 1, smSnapshot: 1}
 
 // smKinds holds each kind of step as many times as its weight.
 var smStepKinds = func() []int {
@@ -570,6 +615,8 @@ func (r *smRun) runStep() error {
 		r.cov.checkpoints++
 		r.note("checkpoint")
 		return errors.Join(r.m.Checkpoint(), r.replica.Checkpoint())
+	case smSnapshot:
+		return r.snapshot()
 	}
 	return nil
 }
@@ -608,7 +655,7 @@ func (r *smRun) putIn(t *smTable, tn string) error {
 		t.counter[tn]++
 		row := smRow{rowID: t.counter[tn], vals: r.drawValues(t)}
 		var m []logentry.Mutation
-		m, err = r.insertMuts(t, tn, fmt.Sprintf("p%04d", row.rowID), row)
+		m, err = r.insertMuts(t, tn, r.newPK("p"), row)
 		muts = append(muts, m...)
 	})
 	if err != nil {
@@ -621,6 +668,12 @@ func (r *smRun) putIn(t *smTable, tn string) error {
 	r.note("insert into %d/%q up to the Row ID %d", t.id, tn, t.counter[tn])
 	muts = append(muts, logentry.TablePut{Key: key, Value: marshal(r.t, &internalv1.RowIdCounter{HighestRowId: t.counter[tn]})})
 	return r.apply(muts...)
+}
+
+// newPK returns a primary key that no insert of the run took before.
+func (r *smRun) newPK(prefix string) string {
+	r.pks++
+	return fmt.Sprintf("%s%05d", prefix, r.pks)
 }
 
 // insertMuts returns the mutations of an insert of the row pk of tn, and
@@ -638,6 +691,10 @@ func (r *smRun) insertMuts(t *smTable, tn, pk string, row smRow) ([]logentry.Mut
 		t.rows[tn] = map[string]smRow{}
 	}
 	t.rows[tn][pk] = row
+	if t.written[tn] == nil {
+		t.written[tn] = map[string]uint64{}
+	}
+	t.written[tn][pk] = row.rowID
 	if hasOversized(row.vals) {
 		r.cov.oversized++
 	}
@@ -755,19 +812,25 @@ func (r *smRun) lateInsert() error {
 		r.cov.lateSealed++
 	}
 	r.note("late insert %d/%q at the Row ID %d", t.id, tn, rowID)
-	muts, err := r.insertMuts(t, tn, fmt.Sprintf("q%04d", rowID), smRow{rowID: rowID, vals: r.drawValues(t)})
+	muts, err := r.insertMuts(t, tn, r.newPK("q"), smRow{rowID: rowID, vals: r.drawValues(t)})
 	if err != nil {
 		return err
 	}
 	return r.apply(muts...)
 }
 
-// rangeDelete applies an entry of the range deletions, and makes the steps
-// of the tables stale.
+// rangeDelete applies an entry that deletes rows of the tables, and makes
+// the steps of the tables stale when it has a range deletion.
 func (r *smRun) rangeDelete(tables []*smTable, muts ...logentry.Mutation) error {
+	if len(muts) == 0 {
+		return nil
+	}
+	if !slices.ContainsFunc(muts, func(m logentry.Mutation) bool { _, ok := m.(logentry.TableDeleteRange); return ok }) {
+		return r.apply(muts...)
+	}
 	r.rangeDels++
-	for i, t := range r.tables {
-		if s := r.steps[i]; s != nil && slices.Contains(tables, t) {
+	for _, s := range r.steps {
+		if slices.ContainsFunc(tables, func(t *smTable) bool { return t.id == s.table.id }) {
 			s.stale = true
 		}
 	}
@@ -785,7 +848,7 @@ func (r *smRun) purge(tn string) error {
 		if t.typeID == 0 {
 			continue
 		}
-		m, err := tenantDeletes(t, tn)
+		m, err := t.tenantDeletes(tn, r.fault == smFaultEraseKeepsMarked)
 		if err != nil {
 			return err
 		}
@@ -796,52 +859,103 @@ func (r *smRun) purge(tn string) error {
 }
 
 // tenantDeletes returns the mutations that delete the rows of tn of t, and
-// removes them from the model.
-func tenantDeletes(t *smTable, tn string) ([]logentry.Mutation, error) {
-	rows, err := keyspace.TableRowSpan(t.id, t.tenant(tn).Scope())
-	if err != nil {
-		return nil, err
-	}
-	ids, err := keyspace.RowIdMapSpan(t.id, t.tenant(tn).Scope())
-	if err != nil {
-		return nil, err
-	}
+// removes them from the model: range deletions, or a delete of each row
+// when byRows is true.
+func (t *smTable) tenantDeletes(tn string, byRows bool) ([]logentry.Mutation, error) {
 	counter, err := t.counterKey(tn)
 	if err != nil {
 		return nil, err
 	}
+	var muts []logentry.Mutation
+	if byRows {
+		if muts, err = t.rowDeletes(tn); err != nil {
+			return nil, err
+		}
+	} else {
+		rows, err := keyspace.TableRowSpan(t.id, t.tenant(tn).Scope())
+		if err != nil {
+			return nil, err
+		}
+		ids, err := keyspace.RowIdMapSpan(t.id, t.tenant(tn).Scope())
+		if err != nil {
+			return nil, err
+		}
+		muts = []logentry.Mutation{logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}, logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End}}
+	}
 	delete(t.rows, tn)
 	delete(t.counter, tn)
 	delete(t.reserved, tn)
-	return []logentry.Mutation{logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}, logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End}, logentry.TableDelete{Key: counter}}, nil
+	delete(t.written, tn)
+	return append(muts, logentry.TableDelete{Key: counter}), nil
+}
+
+// rowDeletes returns a delete of each row of tn of t, and of its Row ID.
+func (t *smTable) rowDeletes(tn string) ([]logentry.Mutation, error) {
+	var muts []logentry.Mutation
+	for _, pk := range slices.Sorted(maps.Keys(t.rows[tn])) {
+		key, err := t.rowKey(tn, pk)
+		if err != nil {
+			return nil, err
+		}
+		idKey, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), t.rows[tn][pk].rowID)
+		if err != nil {
+			return nil, err
+		}
+		muts = append(muts, logentry.TableDelete{Key: key}, logentry.TableDelete{Key: idKey})
+	}
+	return muts, nil
 }
 
 // tableDeletes returns the mutations that delete every row of t, and
-// removes them from the model.
-func tableDeletes(t *smTable) []logentry.Mutation {
-	rows, ids, counters := keyspace.TableRowGroupSpan(t.id), keyspace.RowIdMapGroupSpan(t.id), keyspace.RowIdCounterGroupSpan(t.id)
-	t.rows, t.counter, t.reserved = map[string]map[string]smRow{}, map[string]uint64{}, map[string][]uint64{}
-	return []logentry.Mutation{
-		logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End},
-		logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End},
-		logentry.TableDeleteRange{Lower: counters.Start, Upper: counters.End},
+// removes them from the model: range deletions, or a delete of each row
+// when byRows is true.
+func (t *smTable) tableDeletes(byRows bool) ([]logentry.Mutation, error) {
+	var muts []logentry.Mutation
+	if byRows {
+		tenants := slices.Sorted(maps.Keys(t.rows))
+		for _, tn := range slices.Sorted(maps.Keys(t.counter)) {
+			if !slices.Contains(tenants, tn) {
+				tenants = append(tenants, tn)
+			}
+		}
+		for _, tn := range tenants {
+			m, err := t.tenantDeletes(tn, true)
+			if err != nil {
+				return nil, err
+			}
+			muts = append(muts, m...)
+		}
+	} else {
+		rows, ids, counters := keyspace.TableRowGroupSpan(t.id), keyspace.RowIdMapGroupSpan(t.id), keyspace.RowIdCounterGroupSpan(t.id)
+		muts = []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End},
+			logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End},
+			logentry.TableDeleteRange{Lower: counters.Start, Upper: counters.End},
+		}
 	}
+	t.rows, t.counter, t.reserved, t.written = map[string]map[string]smRow{}, map[string]uint64{}, map[string][]uint64{}, map[string]map[string]uint64{}
+	return muts, nil
 }
 
 // truncate deletes the rows of one tenant of t, or every row of t, as
 // TRUNCATE TABLE does.
 func (r *smRun) truncate(t *smTable, oneTenant bool) error {
 	r.note("truncate %d (one tenant %v)", t.id, oneTenant)
+	byRows := r.fault == smFaultEraseKeepsMarked
 	if oneTenant && t.typeID != 0 {
 		r.cov.tenantTruncates++
-		muts, err := tenantDeletes(t, choice.Pick(r.src, smTenants))
+		muts, err := t.tenantDeletes(choice.Pick(r.src, smTenants), byRows)
 		if err != nil {
 			return err
 		}
 		return r.rangeDelete([]*smTable{t}, muts...)
 	}
 	r.cov.truncates++
-	return r.rangeDelete([]*smTable{t}, tableDeletes(t)...)
+	muts, err := t.tableDeletes(byRows)
+	if err != nil {
+		return err
+	}
+	return r.rangeDelete([]*smTable{t}, muts...)
 }
 
 // drop deletes every row and the definition of t, as DROP TABLE does, and
@@ -849,7 +963,15 @@ func (r *smRun) truncate(t *smTable, oneTenant bool) error {
 func (r *smRun) drop(t *smTable) error {
 	r.cov.drops++
 	r.note("drop %d", t.id)
-	muts := append(tableDeletes(t), logentry.TableDelete{Key: keyspace.DescriptorKey(t.id)})
+	r.dropped = append(r.dropped, t.id)
+	keep := r.fault == smFaultDropKeepsFiles
+	muts, err := t.tableDeletes(keep)
+	if err != nil {
+		return err
+	}
+	if !keep {
+		muts = append(muts, logentry.TableDelete{Key: keyspace.DescriptorKey(t.id)})
+	}
 	if err := r.rangeDelete([]*smTable{t}, muts...); err != nil {
 		return err
 	}
@@ -1114,7 +1236,7 @@ func (r *smRun) buildRewrite(t *smTable, s *smStep) ([]columnar.PartInfo, map[st
 			return false, fmt.Errorf("the unmarked row %d of the tenant %q of a file is not in the state", row.RowID, tn)
 		}
 		for j, c := range s.cols {
-			if !present[j] || marked && !r.fault {
+			if !present[j] || marked && r.fault != smFaultStaleRewrite {
 				row.Values[j] = t.valueOf(vals, c)
 			}
 		}
@@ -1208,9 +1330,13 @@ func (r *smRun) reopen() error {
 }
 
 // snapshot takes a snapshot of the Machine, applies more entries, and
-// installs the snapshot into a new Machine: it must read the state at the
-// snapshot. Then the new Machine applies the later entries and takes the
-// place of the Machine, or closes.
+// installs the snapshot into the standby, or into a new Machine when the
+// standby is at the LSN of the snapshot. The standby has the files of an
+// earlier state, and can have a step that runs. The target must read the
+// state at the snapshot, and its disk must hold the files of that state and
+// no other. Then the target applies the later entries and takes the place
+// of the Machine, which becomes the standby, or the target becomes the
+// standby.
 func (r *smRun) snapshot() error {
 	r.cov.snapshots++
 	r.note("snapshot")
@@ -1229,13 +1355,20 @@ func (r *smRun) snapshot() error {
 	if err != nil {
 		return errors.Join(err, snap.Close())
 	}
-	fs := vfs.NewMem()
-	m, err := statemachine.Open(fs, "state", r.opts)
-	if err != nil {
-		return errors.Join(err, snap.Close())
+	var m *statemachine.Machine
+	var fs *vfs.Mem
+	if r.standby.AppliedLSN() < snap.LSN() {
+		m, fs = r.standby, r.standbyFS
+		r.standby, r.standbyFS = nil, nil
+		err = r.installOver(m, snap)
+	} else {
+		fs = vfs.NewMem()
+		if m, err = statemachine.Open(fs, "state", r.opts); err == nil {
+			err = m.InstallSnapshot(snap)
+		}
 	}
-	err = m.InstallSnapshot(snap)
 	err = errors.Join(err, snap.Close())
+	synctest.Wait()
 	if err == nil {
 		var v *statemachine.View
 		if v, err = m.Views().View(); err == nil {
@@ -1243,8 +1376,17 @@ func (r *smRun) snapshot() error {
 			err = errors.Join(r.checkHeld(at, fs), v.Close())
 		}
 	}
-	if err != nil || !r.src.Bool() {
-		return errors.Join(err, m.Close())
+	if err == nil {
+		err = checkDisk(m, fs)
+	}
+	if err != nil {
+		if m != nil {
+			err = errors.Join(err, m.Close())
+		}
+		return err
+	}
+	if !r.src.Bool() {
+		return r.keepStandby(m, fs)
 	}
 	r.cov.failovers++
 	for lsn := m.AppliedLSN() + 1; int(lsn) <= len(r.log); lsn++ {
@@ -1255,9 +1397,45 @@ func (r *smRun) snapshot() error {
 	if err := r.endAll(); err != nil {
 		return errors.Join(err, m.Close())
 	}
-	old := r.m
+	old, oldFS := r.m, r.fs
 	r.m, r.fs = m, fs
-	return old.Close()
+	return r.keepStandby(old, oldFS)
+}
+
+// installOver installs snap into the standby m. When m has a file, a
+// rewrite of a file runs on m: the install makes it stale, and waits until
+// its Install fails and closes its View.
+func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot) error {
+	parts := m.ColumnarParts()
+	r.note("install the snapshot over the standby at LSN %d with %d files", m.AppliedLSN(), len(parts))
+	if len(parts) == 0 {
+		return m.InstallSnapshot(snap)
+	}
+	r.cov.overInstalls++
+	p := choice.Pick(r.src, parts)
+	step, err := m.BeginRewrite(p.TableID, p.Hash)
+	if err != nil {
+		return fmt.Errorf("BeginRewrite on the standby: %w", err)
+	}
+	w := testworkers.Start(1, func(int) error { return m.InstallSnapshot(snap) })
+	// The install made the step stale, and waits for its View.
+	synctest.Wait()
+	stepErr := step.Install(nil, nil)
+	err = w.Wait()
+	if !errors.Is(stepErr, statemachine.ErrStepStale) {
+		err = errors.Join(err, fmt.Errorf("Install of a step during an install of a snapshot = %w, want ErrStepStale", stepErr))
+	}
+	return err
+}
+
+// keepStandby makes m on fs the standby, and closes the standby before it.
+func (r *smRun) keepStandby(m *statemachine.Machine, fs *vfs.Mem) error {
+	var err error
+	if r.standby != nil {
+		err = r.standby.Close()
+	}
+	r.standby, r.standbyFS = m, fs
+	return err
 }
 
 // quiesce ends the steps and closes the held Views, rewrites each file
@@ -1303,20 +1481,64 @@ func (r *smRun) quiesce() error {
 	return r.checkErased()
 }
 
-// checkErased checks the files and the stats of a Machine with no step, no
-// View, and no snapshot, whose state is durable.
+// checkErased checks the files, the keys of the projection, and the stats
+// of a Machine with no step, no View, and no snapshot, whose state is
+// durable. No file and no key of the projection names a table that the
+// model does not have, such as a table that a drop deleted. A file holds
+// only rows that inserts wrote since the last purge or truncate of their
+// tenant, marked or not, and a mark names only such a row at the watermark
+// or below it.
 func (r *smRun) checkErased() error {
-	parts := r.m.ColumnarParts()
+	for _, p := range r.m.ColumnarParts() {
+		if r.slotOf(p.TableID) < 0 {
+			return fmt.Errorf("the state names the file %x of the table %d, %s", p.Hash, p.TableID, r.gone(p.TableID))
+		}
+		if p.Meta.GetOldestDeletedAtMicros() != 0 {
+			return fmt.Errorf("after the rewrites the file %x holds deleted rows", p.Hash)
+		}
+	}
+	if err := checkDisk(r.m, r.fs); err != nil {
+		return err
+	}
+	if st := r.m.ColumnarStats(); st.DeletedDataParts != 0 {
+		return fmt.Errorf("after the rewrites the stats count %d files with deleted rows", st.DeletedDataParts)
+	}
+	v, err := r.m.Views().View()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = v.Close() }()
+	for _, kind := range []keys.Kind{keys.ColumnarPart, keys.ColumnarWatermark, keys.ColumnarMark} {
+		err := v.Scan(kind.Tag(), kind.End(), func(key, _ []byte) error {
+			if _, id, ok := keyspace.GroupID(key); !ok || r.slotOf(id) < 0 {
+				return fmt.Errorf("the state holds the %s key %x of the table %d, %s", kind.Name(), key, id, r.gone(id))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, t := range r.tables {
+		if err := r.checkErasedTable(v, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkDisk checks that the disk fs of m, with no step and no View, holds
+// the files of the state of m and no other, and that the stats count them
+// and no pinned byte.
+func checkDisk(m *statemachine.Machine, fs vfs.FS) error {
+	parts := m.ColumnarParts()
 	var size uint64
 	want := map[string]bool{}
 	for _, p := range parts {
 		size += p.Meta.GetSizeBytes()
 		want[fmt.Sprintf("%x.cpart", p.Hash)] = true
-		if p.Meta.GetOldestDeletedAtMicros() != 0 {
-			return fmt.Errorf("after the rewrites the file %x holds deleted rows", p.Hash)
-		}
 	}
-	names, err := r.fs.List(path.Join("state", "columnar"))
+	names, err := fs.List(path.Join("state", "columnar"))
 	if err != nil {
 		return err
 	}
@@ -1328,41 +1550,63 @@ func (r *smRun) checkErased() error {
 	if len(names) != len(want) {
 		return fmt.Errorf("the disk holds %d files, and the state names %d", len(names), len(want))
 	}
-	st := r.m.ColumnarStats()
-	if st.PinnedBytes != 0 || st.SizeBytes != int64(size) || st.Parts != len(parts) || st.DeletedDataParts != 0 {
-		return fmt.Errorf("the stats are %+v, want %d bytes of %d files, none pinned or with deleted rows", st, size, len(parts))
+	st := m.ColumnarStats()
+	if st.PinnedBytes != 0 || st.SizeBytes != int64(size) || st.Parts != len(parts) {
+		return fmt.Errorf("the stats are %+v, want %d bytes of %d files, none pinned", st, size, len(parts))
 	}
-	v, err := r.m.Views().View()
-	if err != nil {
-		return err
+	return nil
+}
+
+// gone describes the table id, which the model does not have, for a
+// message.
+func (r *smRun) gone(id uint64) string {
+	if slices.Contains(r.dropped, id) {
+		return "which a drop deleted"
 	}
-	defer func() { _ = v.Close() }()
-	for _, t := range r.tables {
-		state := newSMState(v, t)
-		for _, tn := range t.tenants() {
-			wm, _, err := state.get(tn)
-			if err != nil {
-				return err
-			}
-			if wm.GetPurgedUpToRowId() != 0 {
-				return fmt.Errorf("after the rewrites the tenant %q of the table %d has the watermark %v", tn, t.id, wm)
-			}
-		}
-		rows, err := readFileRows(v, t, []columnar.Column{})
+	return "which the model never had"
+}
+
+// checkErasedTable checks the watermarks, the marks, and the rows of the
+// files of t in v for checkErased.
+func (r *smRun) checkErasedTable(v *statemachine.View, t *smTable) error {
+	state := newSMState(v, t)
+	for _, tn := range t.tenants() {
+		wm, marks, err := state.get(tn)
 		if err != nil {
 			return err
 		}
-		for _, row := range rows {
-			_, marks, err := state.get(row.tenant)
-			if err != nil {
-				return err
+		if wm.GetPurgedUpToRowId() != 0 {
+			return fmt.Errorf("after the rewrites the tenant %q of the table %d has the watermark %v", tn, t.id, wm)
+		}
+		written := map[uint64]bool{}
+		for _, id := range t.written[tn] {
+			written[id] = true
+		}
+		for lo, hi := range marks.Ranges() {
+			for id := lo; id != hi; id++ {
+				if id > wm.GetSealedRowId() || !written[id] {
+					return fmt.Errorf("the tenant %q of the table %d marks the Row ID %d, which no insert wrote since the last purge or truncate of the tenant at the watermark %v or below it", tn, t.id, id, wm)
+				}
 			}
-			if marks.Contains(row.rowID) {
-				continue
-			}
-			if m, ok := t.rows[row.tenant][row.pk]; !ok || m.rowID != row.rowID {
-				return fmt.Errorf("a file of the table %d holds the row %d %q of the tenant %q, which the state deleted, with no mark", t.id, row.rowID, row.pk, row.tenant)
-			}
+		}
+	}
+	rows, err := readFileRows(v, t, []columnar.Column{})
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if id, ok := t.written[row.tenant][row.pk]; !ok || id != row.rowID {
+			return fmt.Errorf("a file of the table %d holds the row %d %q of the tenant %q, which no insert wrote since the last purge or truncate of the tenant", t.id, row.rowID, row.pk, row.tenant)
+		}
+		_, marks, err := state.get(row.tenant)
+		if err != nil {
+			return err
+		}
+		if marks.Contains(row.rowID) {
+			continue
+		}
+		if m, ok := t.rows[row.tenant][row.pk]; !ok || m.rowID != row.rowID {
+			return fmt.Errorf("a file of the table %d holds the row %d %q of the tenant %q, which the state deleted, with no mark", t.id, row.rowID, row.pk, row.tenant)
 		}
 	}
 	return nil
@@ -1855,13 +2099,13 @@ func TestProjectionModel(t *testing.T) {
 	var total smCoverage
 	for seed := range uint64(projectionModelSeeds) {
 		src := choice.FromSeed(seed)
-		res, err := runProjectionModel(t, src, smMaxSteps, false)
+		res, err := runProjectionModel(t, src, smMaxSteps, smNoFault)
 		if err != nil {
 			shrunk := choice.Shrink(src.Encode(), 2000, func(s *choice.Source) bool {
-				_, err := runProjectionModel(t, s, smMaxSteps, false)
+				_, err := runProjectionModel(t, s, smMaxSteps, smNoFault)
 				return err != nil
 			})
-			_, small := runProjectionModel(t, choice.FromBytes(shrunk.Input), smMaxSteps, false)
+			_, small := runProjectionModel(t, choice.FromBytes(shrunk.Input), smMaxSteps, smNoFault)
 			t.Fatalf("seed %d: %v\nit shrinks in %d runs to the input %x, which fails with: %v", seed, err, shrunk.Runs, shrunk.Input, small)
 		}
 		total.add(res.cov)
@@ -1875,7 +2119,8 @@ func TestProjectionModel(t *testing.T) {
 		"purge": total.purges, "truncate": total.truncates, "truncate of a tenant": total.tenantTruncates, "drop": total.drops,
 		"change of a definition": total.evolves, "held View": total.holds, "released View": total.releases,
 		"checkpoint": total.checkpoints, "open": total.reopens, "snapshot": total.snapshots, "failover": total.failovers,
-		"quiesce": total.quiesces, "pruned Row Group": total.pruned, "range read": total.rangeReads,
+		"install over a Machine with files": total.overInstalls,
+		"quiesce":                           total.quiesces, "pruned Row Group": total.pruned, "range read": total.rangeReads,
 		"oversized value": total.oversized, "build of many files": total.multiFile,
 	} {
 		if n == 0 {
@@ -1909,21 +2154,29 @@ func (c *smCoverage) add(o smCoverage) {
 	c.snapshots += o.snapshots
 	c.failovers += o.failovers
 	c.quiesces += o.quiesces
+	c.overInstalls += o.overInstalls
 	c.pruned += o.pruned
 	c.rangeReads += o.rangeReads
 	c.oversized += o.oversized
 	c.multiFile += o.multiFile
 }
 
-// TestProjectionModelFindsAFault runs the model test with rewrites that copy
-// the stale values of the marked rows and still clear their marks. The
-// model test must see the difference, and shrink it to a run of a few
-// steps. Its runs are short, so that the shrinker runs fast.
+// TestProjectionModelFindsAFault runs the model test with each fault on
+// purpose: rewrites that copy the stale values of the marked rows and still
+// clear their marks, a drop that keeps the files and the keys of the
+// projection of the table, and purges and truncates that keep the erased
+// rows in the files with marks. The model test must see the difference,
+// and shrink it to a run of a few steps. Its runs are short, so that the
+// shrinker runs fast.
 func TestProjectionModelFindsAFault(t *testing.T) {
-	findsAFault(t, func(s *choice.Source) error {
-		_, err := runProjectionModel(t, s, 30, true)
-		return err
-	})
+	for name, fault := range map[string]smFault{"stale rewrite": smFaultStaleRewrite, "drop keeps files": smFaultDropKeepsFiles, "erase keeps marked rows": smFaultEraseKeepsMarked} {
+		t.Run(name, func(t *testing.T) {
+			findsAFault(t, func(s *choice.Source) error {
+				_, err := runProjectionModel(t, s, 50, fault)
+				return err
+			})
+		})
+	}
 }
 
 // findsAFault checks that run fails from some seed, and that the failure
@@ -1941,7 +2194,11 @@ func findsAFault(t *testing.T, run func(*choice.Source) error) {
 		if err == nil {
 			t.Fatalf("the shrunk input %x does not fail", res.Input)
 		}
-		if _, serr := fmt.Sscanf(err.Error(), "step %d:", &step); serr != nil || step > 12 {
+		_, serr := fmt.Sscanf(err.Error(), "step %d:", &step)
+		if serr != nil {
+			_, serr = fmt.Sscanf(err.Error(), "after step %d:", &step)
+		}
+		if serr != nil || step > 12 {
 			t.Fatalf("seed %d shrinks in %d runs to the input %x, which fails after more than 12 steps: %v", seed, res.Runs, res.Input, err)
 		}
 		t.Logf("seed %d shrinks in %d runs to the input %x: %v", seed, res.Runs, res.Input, err)
@@ -1956,12 +2213,12 @@ func findsAFault(t *testing.T, run func(*choice.Source) error) {
 func TestProjectionModelRunsTheSameEachTime(t *testing.T) {
 	for seed := range uint64(2) {
 		src := choice.FromSeed(seed)
-		first, err := runProjectionModel(t, src, smMaxSteps, false)
+		first, err := runProjectionModel(t, src, smMaxSteps, smNoFault)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, again := range []*choice.Source{choice.FromSeed(seed), choice.FromBytes(src.Encode())} {
-			res, err := runProjectionModel(t, again, smMaxSteps, false)
+			res, err := runProjectionModel(t, again, smMaxSteps, smNoFault)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1972,24 +2229,26 @@ func TestProjectionModelRunsTheSameEachTime(t *testing.T) {
 	}
 }
 
+// smFuzzSteps is the most steps of a run of FuzzProjectionModel. The
+// minimizer of the fuzzer runs each new input many times, so the runs are
+// shorter than the runs of TestProjectionModel.
+const smFuzzSteps = 40
+
 // FuzzProjectionModel runs the model test of the projection with the
 // choices of the fuzz input.
-// A run takes milliseconds, and the minimizer of the fuzzer runs a new input
-// many times before it counts it: -fuzzminimizetime=20x keeps the fuzzer
-// fast.
 func FuzzProjectionModel(f *testing.F) {
 	// Any bytes are a valid input. Random bytes make runs of many steps of
 	// each kind, from which the fuzzer starts.
 	for seed := range uint64(2) {
 		r := rand.New(rand.NewPCG(seed, 0x636f6c))
-		in := make([]byte, 600)
+		in := make([]byte, 240)
 		for i := range in {
 			in[i] = byte(r.Uint32())
 		}
 		f.Add(in)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		if _, err := runProjectionModel(t, choice.FromBytes(data), smMaxSteps, false); err != nil {
+		if _, err := runProjectionModel(t, choice.FromBytes(data), smFuzzSteps, smNoFault); err != nil {
 			t.Fatal(err)
 		}
 	})

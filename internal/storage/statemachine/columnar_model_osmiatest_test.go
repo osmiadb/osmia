@@ -18,7 +18,7 @@ func TestProjectionModelFindsEachDefect(t *testing.T) {
 			testport.SetDefect(defect, true)
 			defer testport.SetDefect(defect, false)
 			findsAFault(t, func(s *choice.Source) error {
-				_, err := runProjectionModel(t, s, 50, false)
+				_, err := runProjectionModel(t, s, 50, smNoFault)
 				return err
 			})
 		})

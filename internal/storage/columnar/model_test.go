@@ -365,8 +365,18 @@ func (r *cmRun) splitRows(cols []Column, rows []Row, infos []PartInfo) ([]*cmFil
 		}
 		return nil, nil
 	}
-	if r.target == 0 && len(infos) != 1 {
-		return nil, fmt.Errorf("a build of %d rows below the default target wrote %d files", len(rows), len(infos))
+	if len(infos) == 0 {
+		return nil, fmt.Errorf("a build of %d rows wrote no file", len(rows))
+	}
+	// A build starts the next file only after a file has the target bytes.
+	target := r.target
+	if target == 0 {
+		target = DefaultTargetFileBytes
+	}
+	for _, in := range infos[:len(infos)-1] {
+		if int64(in.SizeBytes) < target {
+			return nil, fmt.Errorf("a build started a file after a file of %d bytes, below the target of %d bytes", in.SizeBytes, target)
+		}
 	}
 	if len(infos) > 1 {
 		r.cov.multiFile++
@@ -781,8 +791,9 @@ func (r *cmRun) checkTable(snap colpart.Snapshot, t *cmTable, exact bool) error 
 		return err
 	}
 	h := mix(uint64(r.step) ^ t.id)
-	// A projection: every other column, from an offset, in reverse order,
-	// with a column that no file holds.
+	// A projection: every other column of the schema, from an offset, in
+	// reverse order. A column that a change of the table added after a file
+	// is a column that the file does not hold.
 	var cols []Column
 	for j := int(h % 2); j < len(t.schema); j += 2 {
 		cols = append(cols, t.schema[j])

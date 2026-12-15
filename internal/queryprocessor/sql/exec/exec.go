@@ -476,6 +476,11 @@ func useTables(tx Txn, p plan.Plan) {
 				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 			}
 		}
+	case *plan.SetAutoIncrement:
+		def := p.Table.Def
+		written := []catalog.ColumnID{def.Columns[p.Pos].ID}
+		tx.UseColumns(def, p.Table.Schema, p.Table.Object, txn.ColumnUse{Written: written})
+		useColumnNominalTypes(tx, def.Columns, written)
 	case *plan.Emit:
 		s, def := p.Stream, p.Table.Def
 		useEventColumns(tx, s.ID, s.Events, s.Schema, s.Object, txn.ColumnUse{

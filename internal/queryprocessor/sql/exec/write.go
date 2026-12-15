@@ -657,11 +657,13 @@ func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
 // without a tenant column, to the value of the expression at the commit:
 // the counter of the leader stays as it is until then, so a transaction
 // that does not commit raises nothing. The value 0 raises no counter. It
-// reads no row and no counter, and uses the definition of the table, so it
-// conflicts with a change of the table. The statement has no count.
+// reads no row and no counter. It writes the column, also with the value 0,
+// so a change of the table that drops the table or the column fails it with
+// OBJECT_NOT_FOUND. The statement has no count.
 func (r *run) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
+	access.Wrote(r.tx, t)
 	col := t.Def.Columns[p.Pos]
 	v, err := p.Value.Eval(nil, env)
 	if err != nil {

@@ -783,7 +783,7 @@ func TestACommitRaisesItsCounters(t *testing.T) {
 }
 
 // When the Adjudicator lets go of a counter that a request raises after the
-// preload of the request, the request holds the counter again, and its
+// preload of the request, the request reads the counter again, and its
 // commit still raises it.
 func TestARaiseOfACounterThatTheAdjudicatorLetGoDecidesAgain(t *testing.T) {
 	j := newJournal(0)
@@ -792,6 +792,12 @@ func TestARaiseOfACounterThatTheAdjudicatorLetGoDecidesAgain(t *testing.T) {
 	key, other := autoIncrementKey(t, 1), autoIncrementKey(t, 2)
 	mark := Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter}
 	otherMark := Mark{Key: other, Prefix: []byte{8}, Value: commitrequest.Counter}
+	// The Adjudicator holds the counter, which gave a number, so the preload
+	// does not read it. The take of the other counter writes the counter and
+	// lets go of it.
+	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key)); err != nil || n != 1 {
+		t.Fatalf("TakeNumber before the raise = %d, %v, want 1", n, err)
+	}
 	retries := 0
 	a.afterPreload = func(ctx context.Context) {
 		a.afterPreload = nil
@@ -809,5 +815,68 @@ func TestARaiseOfACounterThatTheAdjudicatorLetGoDecidesAgain(t *testing.T) {
 	}
 	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, key)); err != nil || n != 41 {
 		t.Fatalf("TakeNumber after the raise = %d, %v, want 41", n, err)
+	}
+}
+
+// A request raises more counters than the Adjudicator holds, through Commit
+// and through a run alone. Each commit raises each counter once, and the
+// counters give the numbers after their floors. The state reads each
+// counter a bounded number of times, so the commit does not decide again
+// without end.
+func TestACommitRaisesMoreCountersThanTheAdjudicatorHolds(t *testing.T) {
+	for _, alone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Commit", true: "Alone"}[alone], func(t *testing.T) {
+			j := newJournal(0)
+			s := &appliedState{j: j, kv: map[string][]byte{}}
+			reads := 0
+			read := s.readChunk(t)
+			a := Start(Config{Journal: j, Clock: fixedClock{}, MaxHeldCounters: 1, ReadChunk: func(ctx context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+				if reads++; reads > 20 {
+					return nil, 0, errors.New("the commit read the counters 20 times")
+				}
+				return read(ctx, key, from)
+			}})
+			var marks []Mark
+			var raises []commitrequest.CounterRaise
+			for col := range uint64(3) {
+				key := autoIncrementKey(t, col+1)
+				marks = append(marks, Mark{Key: key, Prefix: []byte{8}, Value: commitrequest.Counter})
+				raises = append(raises, commitrequest.CounterRaise{Key: key, Limit: 100, Floor: 10 * (col + 1)})
+			}
+			// The first counter gave a number, so the Adjudicator holds it.
+			if n, err := a.TakeNumber(t.Context(), marks[0], 100, 0, fresh, s.readCounter(t, marks[0].Key)); err != nil || n != 1 {
+				t.Fatalf("TakeNumber before the raises = %d, %v, want 1", n, err)
+			}
+			req := Request{Marks: marks, CounterRaises: raises}
+			var ans Answer
+			if alone {
+				r, err := a.Alone(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ans, err = r.Commit(t.Context(), req); err != nil {
+					t.Fatalf("the commit of the run alone: %v", err)
+				}
+			} else {
+				var err error
+				if ans, err = a.Commit(t.Context(), req); err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+			}
+			if ans.Kind != Committed {
+				t.Fatalf("the commit of the raises = %+v, want Committed", ans)
+			}
+			a.Release(ans.Ticket)
+			for i, r := range raises {
+				if n, ok := written(t, j, ans.LSN, string(r.Key)); !ok || n != r.Floor {
+					t.Errorf("the entry of the raises wrote %d (%v) for the counter %d, want %d", n, ok, i, r.Floor)
+				}
+			}
+			for i, r := range raises {
+				if n, err := a.TakeNumber(t.Context(), marks[i], 100, 0, fresh, s.readCounter(t, r.Key)); err != nil || n != r.Floor+1 {
+					t.Errorf("TakeNumber of the counter %d after the raises = %d, %v, want %d", i, n, err, r.Floor+1)
+				}
+			}
+		})
 	}
 }

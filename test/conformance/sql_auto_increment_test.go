@@ -46,7 +46,7 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep(createNumberedOrders),
 				sqlStep(createNumberedLines),
-				sqlStep(createTKString), sqlStep(createNumberedNotes),
+				sqlStep(createTKString), sqlStep(createNumberedNotes), sqlStep(createSharedCodes),
 			)
 			r := cl.batch(t,
 				sqlStep("INSERT INTO orders (item) VALUES ('a'), ('b') RETURNING id"),
@@ -160,10 +160,12 @@ func TestNoNumberIsGivenAgainAfterTheServerStops(t *testing.T) {
 }
 
 // The tables of the tests of SET AUTO_INCREMENT: tickets numbers its rows
-// with the nominal type seq_no over UINT64.
+// with the nominal type seq_no over UINT64, and the SHARED table codes
+// numbers its rows.
 const (
-	createSeqNo   = "CREATE TYPE seq_no AS UINT64"
-	createTickets = "CREATE TABLE tickets (id seq_no AUTO_INCREMENT, note STRING, PRIMARY KEY (id))"
+	createSeqNo       = "CREATE TYPE seq_no AS UINT64"
+	createTickets     = "CREATE TABLE tickets (id seq_no AUTO_INCREMENT, note STRING, PRIMARY KEY (id))"
+	createSharedCodes = "CREATE TABLE codes (id INT64 AUTO_INCREMENT, code STRING, PRIMARY KEY (id)) SHARED"
 )
 
 // counterView is the query of the counter of the column id of a table in
@@ -187,8 +189,10 @@ func autoIncrementRow(table, tenant string, last uint64) *osmiav1.Row {
 // it, and 0, leave the counter. The value is an expression of the type of
 // the column, also of a nominal type, and a parameter takes that type. A
 // table with TENANT KEY has a counter for each tenant, which a transaction
-// with the tenant raises. The statement has no rows and no count, and
-// EXPLAIN of it reads nothing. After a raise to the largest value of the
+// with the tenant raises. A request without a tenant raises the counter of
+// a SHARED table, which the queries without a tenant and the CROSS TENANT
+// queries show. The statement has no rows and no count, and EXPLAIN of it
+// reads nothing. After a raise to the largest value of the
 // type, an INSERT that needs a number fails with VALUE_OUT_OF_RANGE.
 func TestSetAutoIncrementRaisesTheCounter(t *testing.T) {
 	parallel(t)
@@ -201,7 +205,7 @@ func TestSetAutoIncrementRaisesTheCounter(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep(createNumberedOrders), sqlStep(createSeqNo), sqlStep(createTickets),
-				sqlStep(createTKString), sqlStep(createNumberedNotes),
+				sqlStep(createTKString), sqlStep(createNumberedNotes), sqlStep(createSharedCodes),
 			)
 			r := cl.batch(t,
 				sqlStep("SET AUTO_INCREMENT ON orders (id) = 100"),
@@ -228,6 +232,13 @@ func TestSetAutoIncrementRaisesTheCounter(t *testing.T) {
 			r = cl.batchIn(t, "t2", sqlStep("INSERT INTO notes (body) VALUES ('n') RETURNING id"))
 			checkResult(t, "the INSERT of another tenant", r[0], idColumn, int64Rows(1), true)
 
+			cl.batch(t, sqlStep("SET AUTO_INCREMENT ON codes (id) = 70"))
+			codes := []*osmiav1.Row{autoIncrementRow("codes", "", 70)}
+			cl.checkQueryParamsIn(t, "", counterView, []*osmiav1.Value{stringValue("codes")}, counterColumns, codes, false)
+			cl.checkQueryParamsIn(t, "", "CROSS TENANT "+counterView, []*osmiav1.Value{stringValue("codes")}, counterColumns, codes, false)
+			r = cl.batch(t, sqlStep("INSERT INTO codes (code) VALUES ('c') RETURNING id"))
+			checkResult(t, "the INSERT of the raised SHARED table", r[0], idColumn, int64Rows(71), true)
+
 			cl.batch(t, sqlStep("SET AUTO_INCREMENT ON tickets (id) = $p1", uint64Value(math.MaxUint64-1)), sqlStep("INSERT INTO tickets (note) VALUES ('last')"))
 			cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}, sqlStep("INSERT INTO tickets (note) VALUES ('over')"))
 			full := cl.executeTx(t, sqlBatch("SET AUTO_INCREMENT ON orders (id) = 9223372036854775807", "INSERT INTO orders (item) VALUES ('over')"))
@@ -248,8 +259,9 @@ func TestSetAutoIncrementRaisesTheCounter(t *testing.T) {
 
 // SET AUTO_INCREMENT fails with INVALID_REQUEST in a read-only transaction,
 // on a column without AUTO_INCREMENT, on a view of the namespace system, on
-// a table with TENANT KEY without a tenant, and on a table without TENANT
-// KEY with a tenant. A table or a column that does not exist fails with
+// a table with TENANT KEY without a tenant or with a tenant of another
+// tenant type, and on a table without TENANT KEY with a tenant, also a
+// SHARED table. A table or a column that does not exist fails with
 // OBJECT_NOT_FOUND. A value of another type than the column fails with
 // TYPE_MISMATCH, also the base type of a nominal type. NULL fails with
 // INVALID_VALUE, and a negative value with VALUE_OUT_OF_RANGE.
@@ -264,7 +276,7 @@ func TestSetAutoIncrementRejectsWhatIsNotACounter(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep(createNumberedOrders), sqlStep(createSeqNo), sqlStep(createTickets),
-				sqlStep(createTKString), sqlStep(createNumberedNotes),
+				sqlStep(createTKString), sqlStep(createNumberedNotes), sqlStep(createTKInt64), sqlStep(createSharedCodes),
 			)
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			ro := &osmiav1.ExecuteTxRequest{ReadOnly: true, Steps: sqlSteps("SET AUTO_INCREMENT ON orders (id) = 5")}
@@ -277,6 +289,8 @@ func TestSetAutoIncrementRejectsWhatIsNotACounter(t *testing.T) {
 				{"", "SET AUTO_INCREMENT ON system.tables (id) = 5", invalid},
 				{"", "SET AUTO_INCREMENT ON notes (id) = 5", invalid},
 				{"t1", "SET AUTO_INCREMENT ON orders (id) = 5", invalid},
+				{"t1", "SET AUTO_INCREMENT ON codes (id) = 5", invalid},
+				{ofType("tk_int64", "7"), "SET AUTO_INCREMENT ON notes (id) = 5", invalid},
 				{"", "SET AUTO_INCREMENT ON nope (id) = 5", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.nope"}}},
 				{"", "SET AUTO_INCREMENT ON orders (nope) = 5", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.orders.nope"}}},
 				{"", "SET AUTO_INCREMENT ON orders (id) = NULL", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
@@ -336,4 +350,34 @@ func TestSetAutoIncrementThatDoesNotCommitRaisesNothing(t *testing.T) {
 		r = cl.batch(t, sqlStep("INSERT INTO orders (item) VALUES ('after the raises') RETURNING id"))
 		checkResult(t, "the INSERT after both raises", r[0], idColumn, int64Rows(31), true)
 	}))
+}
+
+// A request of a fenced tenant raises the counter of the tenant only with
+// the fence_token of the fence: without it, SET AUTO_INCREMENT fails with
+// TENANT_FENCED, and raises nothing.
+func TestSetAutoIncrementOfAFencedTenantNeedsItsFenceToken(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := fenceClient{newClient(t, s, c.entryPoint)}
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createNumberedNotes))
+			token := fenceToken("a")
+			cl.ok(t, "FENCE TENANT", token, sqlStep("FENCE TENANT"))
+			fences := cl.fences(t)
+			if len(fences) != 1 {
+				t.Fatalf("system.tenant_fences has the fences %v after FENCE TENANT, want one", fences)
+			}
+			wantFenced(t, "SET AUTO_INCREMENT without a fence_token", cl.tx(t, "", sqlStep("SET AUTO_INCREMENT ON notes (id) = 30")), fences[0])
+			cl.ok(t, "SET AUTO_INCREMENT with the fence_token", token, sqlStep("SET AUTO_INCREMENT ON notes (id) = 20"))
+			got, res := cl.sendResponse(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("a"), FenceToken: token, Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO notes (body) VALUES ('n') RETURNING id")}})
+			if got.code != 0 {
+				t.Fatalf("the INSERT with the fence_token = %v, want a commit", got)
+			}
+			checkResult(t, "the INSERT after the raise with the fence_token", res.GetResults()[0], idColumn, int64Rows(21), true)
+		},
+	})
 }

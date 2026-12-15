@@ -334,10 +334,14 @@ func (cs *counters) raise(m commitrequest.Mark, limit, n uint64, read commitrequ
 // The commit of a request raises the counters of its CounterRaises, as SET
 // AUTO_INCREMENT asks: a request that aborts, and a run that commits
 // nothing, raise no counter. Before the request takes the token of serial,
-// hold makes the Adjudicator hold each such counter, as TakeNumber does.
-// Under the token, raiseHeld raises the counters right before the marks of
-// the entry write them. When the Adjudicator let go of one of them
-// meanwhile, the request holds them again, and decides again.
+// preloadRaised reads each such counter that the Adjudicator does not hold.
+// Under the token, raiseFloors raises the counters right before the marks
+// of the entry write them, and holds the counters that it read. It holds
+// them beyond maxHeldCounters, as the raises of one request are few, and
+// their entry writes their values, so the next counter that needs room lets
+// go of them. When the floor rose above the state of a read meanwhile, or
+// the Adjudicator let go of a counter that it held at the preload, the
+// request reads again, and decides again.
 
 // checkRaises fails when a raise of raises cannot be made: it is not of a
 // counter of an AUTO_INCREMENT column, its floor is not from 1 up to its
@@ -365,41 +369,72 @@ func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark
 	return nil
 }
 
-// hold makes cs hold the counter of each raise of raises, whose marks are
-// among marks, as TakeNumber does: it reads a counter that cs does not hold
-// with the read that readFor returns for its key, and makes room with
-// flush.
-func (cs *counters) hold(raises []commitrequest.CounterRaise, marks []commitrequest.Mark, readFor func(key []byte) commitrequest.ReadCounter, flush flusher) error {
+// preloadRaised returns the value of the counter of each raise of raises
+// that cs does not hold, which it reads with the read that readFor returns
+// for its key, from a state at the floor or after it.
+func (cs *counters) preloadRaised(raises []commitrequest.CounterRaise, readFor func(key []byte) commitrequest.ReadCounter) (map[string]loadedCounter, error) {
+	var out map[string]loadedCounter
 	for _, r := range raises {
-		i := slices.IndexFunc(marks, func(m commitrequest.Mark) bool {
-			return m.Value == commitrequest.Counter && string(m.Key) == string(r.Key)
-		})
-		if i < 0 {
-			return errors.New("a raise of a counter has no mark that writes the counter")
+		k := string(r.Key)
+		if _, done := out[k]; done {
+			continue
 		}
-		if err := cs.use(marks[i], r.Limit, readFor(r.Key), flush, func(*counter) {}); err != nil {
-			return err
+		cs.mu.Lock()
+		_, held := cs.held[k]
+		floor := cs.floor
+		cs.mu.Unlock()
+		if held {
+			continue
 		}
+		value, at, err := readFor(r.Key)(floor)
+		if err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = make(map[string]loadedCounter)
+		}
+		out[k] = loadedCounter{value: value, at: at}
 	}
-	return nil
+	return out, nil
 }
 
-// raiseHeld raises the counter of each raise of raises to its floor, so that
-// it gives the numbers after the floor, and reports true, when cs holds each
-// of the counters. Otherwise it changes no counter, and reports false.
-func (cs *counters) raiseHeld(raises []commitrequest.CounterRaise) bool {
+// loadedCounter is the value of a counter in the state at the LSN at.
+type loadedCounter struct {
+	value uint64
+	at    logentry.LSN
+}
+
+// raiseFloors raises the counter of each raise of raises to its floor, so
+// that it gives the numbers after the floor, and reports true. A counter that cs
+// does not hold has its value in pre, read from a state at the floor or
+// after it, and cs holds it from then on, with the mark among marks that
+// writes it. When pre has no such value of a counter, raiseFloors changes no
+// counter, and reports false.
+func (cs *counters) raiseFloors(raises []commitrequest.CounterRaise, marks []commitrequest.Mark, pre map[string]loadedCounter) bool {
 	if len(raises) == 0 {
 		return true
 	}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	for _, r := range raises {
-		if _, ok := cs.held[string(r.Key)]; !ok {
+		if _, ok := cs.held[string(r.Key)]; ok {
+			continue
+		}
+		if lc, ok := pre[string(r.Key)]; !ok || lc.at < cs.floor {
 			return false
 		}
 	}
 	for _, r := range raises {
-		c := cs.held[string(r.Key)]
+		k := string(r.Key)
+		c, ok := cs.held[k]
+		if !ok {
+			i := slices.IndexFunc(marks, func(m commitrequest.Mark) bool {
+				return m.Value == commitrequest.Counter && string(m.Key) == k
+			})
+			lc := pre[k]
+			c = &counter{mark: marks[i], taken: lc.value, limit: r.Limit, written: lc.value, at: lc.at}
+			cs.held[k] = c
+		}
 		c.taken = max(c.taken, min(r.Floor, c.limit))
 	}
 	return true

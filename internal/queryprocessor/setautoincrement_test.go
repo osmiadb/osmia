@@ -208,9 +208,9 @@ func TestSystemAutoIncrementsShowsTheCountersOfTheModeOfTheQuery(t *testing.T) {
 
 // SET AUTO_INCREMENT reads no row and no counter: two transactions that
 // raise one counter at the same time, and a transaction that inserts
-// meanwhile, all commit, and the counter takes the highest raise. It uses
-// the definition of the table, so a DROP TABLE after its snapshot makes its
-// commit fail with TX_CONFLICT.
+// meanwhile, all commit, and the counter takes the highest raise. It writes
+// the column, so a DROP TABLE after its snapshot makes its commit fail with
+// OBJECT_NOT_FOUND.
 func TestSetAutoIncrementReadsNoKey(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t, true)
@@ -231,7 +231,7 @@ func TestSetAutoIncrementReadsNoKey(t *testing.T) {
 		dropped := openInteractive(t, l)
 		dropped.execute(t, "SET AUTO_INCREMENT ON counted (id) = 40")
 		batch(t, l, step("DROP TABLE counted"))
-		wantReason(t, "the commit after DROP TABLE", dropped.end(Commit), reasons.TxConflict)
+		wantReason(t, "the commit after DROP TABLE", dropped.end(Commit), reasons.ObjectNotFound)
 	})
 }
 
@@ -263,4 +263,65 @@ func TestABatchThatRunsAloneRaisesItsCounter(t *testing.T) {
 	}
 	batch(t, l, step("SET AUTO_INCREMENT ON counted (id) = 600"))
 	wantCounterRows(t, "after the raises", counterRows(t, l, tenant.Key{}, false), [][]types.Value{counterRow("counted", "", "", 600)})
+}
+
+// SET AUTO_INCREMENT writes the counter of its column, so a change of the
+// table after its snapshot fails it with OBJECT_NOT_FOUND, as it fails a
+// write of the column: an ALTER TABLE that drops the column, and a DROP
+// TABLE, also one that creates the table again. An interactive transaction
+// fails at its commit, and a batch fails after one run, and does not run
+// again into the table created again. No counter shows a raise of them.
+func TestSetAutoIncrementAcrossAChangeOfItsTableFails(t *testing.T) {
+	p := newEnv(t, true).start(t, &fixedClock{t0})
+	const create = "CREATE TABLE seqs (k INT64, seq INT64 AUTO_INCREMENT, PRIMARY KEY (k))"
+	raise := step("SET AUTO_INCREMENT ON seqs (seq) = 40")
+	for _, tc := range []struct {
+		changes []Step
+		// kept is true when the table exists after the changes.
+		kept bool
+	}{
+		{[]Step{step("ALTER TABLE seqs DROP COLUMN seq")}, true},
+		{[]Step{step("DROP TABLE seqs")}, false},
+		{[]Step{step("DROP TABLE seqs"), step(create)}, true},
+	} {
+		what := tc.changes[0].SQL
+		reset := func() {
+			if tc.kept {
+				batch(t, p, step("DROP TABLE seqs"))
+			}
+			batch(t, p, step(create))
+		}
+		batch(t, p, step(create))
+		err := p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
+			if _, err := it.Execute(raise); err != nil {
+				return Rollback, err
+			}
+			batch(t, p, tc.changes...)
+			return Commit, nil
+		})
+		wantReason(t, "an interactive SET AUTO_INCREMENT across "+what, err, reasons.ObjectNotFound)
+		if got := counterRows(t, p, tenant.Key{}, false); len(got) != 0 {
+			t.Errorf("the counters after an interactive SET AUTO_INCREMENT across %s = %v, want none", what, got)
+		}
+		reset()
+		runs := 0
+		_, _, err = p.ExecuteBatch(t.Context(), Batch{
+			Steps: []Step{raise},
+			Fit: func([]exec.Result) error {
+				if runs++; runs == 1 {
+					batch(t, p, tc.changes...)
+				}
+				return nil
+			},
+		})
+		if errorReason(err) != reasons.ObjectNotFound || runs != 1 {
+			t.Errorf("a batch SET AUTO_INCREMENT across %s = %v after %d runs, want OBJECT_NOT_FOUND after one", what, err, runs)
+		}
+		if got := counterRows(t, p, tenant.Key{}, false); len(got) != 0 {
+			t.Errorf("the counters after a batch SET AUTO_INCREMENT across %s = %v, want none", what, got)
+		}
+		if tc.kept {
+			batch(t, p, step("DROP TABLE seqs"))
+		}
+	}
 }

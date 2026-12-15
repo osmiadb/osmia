@@ -639,7 +639,7 @@ func TestASnapshotKeepsARetiredFile(t *testing.T) {
 			}
 		}
 		return string(r.EncTenant) != "tenant-000", nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +750,7 @@ func TestRewriteFillsAndChangesRows(t *testing.T) {
 		}
 		want = append(want, Row{EncTenant: bytes.Clone(r.EncTenant), RowID: r.RowID, PK: bytes.Clone(r.PK), KVBytes: r.KVBytes, Values: cloneValues(r.Values)})
 		return true, nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -766,7 +766,7 @@ func TestRewriteFillsAndChangesRows(t *testing.T) {
 	}
 
 	// A rewrite that keeps no row writes no file.
-	none, err := s.BuildRewrite(10, cols, hashesOf(infos), func(*Row, []bool) (bool, error) { return false, nil })
+	none, err := s.BuildRewrite(10, cols, hashesOf(infos), func(*Row, []bool) (bool, error) { return false, nil }, nil)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("a rewrite that keeps no row gives %d files and %v", len(none), err)
 	}
@@ -1192,7 +1192,7 @@ func TestARewriteGivesBytesOfItsOwn(t *testing.T) {
 			}
 		}
 		return false, nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1214,7 +1214,7 @@ func TestARewriteDropsADecimalOfAnotherScale(t *testing.T) {
 			return false, fmt.Errorf("the DECIMAL value %+v of the scale 2 is present at the scale 4", r.Values[0])
 		}
 		return false, nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1224,7 +1224,7 @@ func TestARewriteDropsADecimalOfAnotherScale(t *testing.T) {
 			return false, errors.New("a DECIMAL value of the same scale is not present")
 		}
 		return false, nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1276,13 +1276,13 @@ func TestARewriteReadsOnlyItsColumns(t *testing.T) {
 	s = openStore(t, disk, []LivePart{{TableID: 10, Hash: old[0].Hash}}, h.options())
 	cols := []Column{allColumns[0], allColumns[1], allColumns[3]}
 	n := 0
-	if _, err := s.BuildRewrite(10, cols, hashesOf(old), func(*Row, []bool) (bool, error) { n++; return false, nil }); err != nil {
+	if _, err := s.BuildRewrite(10, cols, hashesOf(old), func(*Row, []bool) (bool, error) { n++; return false, nil }, nil); err != nil {
 		t.Fatalf("a rewrite without the damaged column fails: %v", err)
 	}
 	if c, f := h.counts(); n != len(rows) || c != 0 || f != 0 {
 		t.Errorf("the rewrite gave %d rows of %d, and called OnCorrupt %d times and OnFatalIO %d times", n, len(rows), c, f)
 	}
-	if _, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(*Row, []bool) (bool, error) { return false, nil }); !errors.Is(err, diskerr.ErrDataCorrupted) {
+	if _, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(*Row, []bool) (bool, error) { return false, nil }, nil); !errors.Is(err, diskerr.ErrDataCorrupted) {
 		t.Errorf("a rewrite with the damaged column gives %v, want ErrDataCorrupted", err)
 	}
 }

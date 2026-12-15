@@ -97,6 +97,8 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	sh := a.sh
 	lsn := snap.LSN()
 	var gone []*subscription
+	sh.colTurn <- struct{}{}
+	defer func() { <-sh.colTurn }()
 	sh.applyMu.Lock()
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn

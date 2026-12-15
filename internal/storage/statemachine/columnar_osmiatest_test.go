@@ -113,12 +113,12 @@ func TestAPurgeKeepsTheFileOfItsTenantUntilThePurgeIsDurable(t *testing.T) {
 	}
 }
 
-// TestAStepThatBeginsDuringAnInstallIsStale begins a seal and a rewrite
-// while the Machine installs a snapshot and waits for its Views: each fails
-// at once with ErrStepStale, and does not wait for the install while it
-// holds the lock of the Columnar Store, which the install takes before it
-// ends. Then the install ends, and a seal of the installed state installs.
-func TestAStepThatBeginsDuringAnInstallIsStale(t *testing.T) {
+// TestABuildOfAViewBeforeAnInstallIsStale builds a seal from a View, and
+// installs a snapshot while the View is open: the install of the snapshot
+// waits until the View closes, and the install of the seal after it fails
+// with ErrProjectionStale, as the snapshot replaced the Columnar Store.
+// Then a seal of the installed state installs.
+func TestABuildOfAViewBeforeAnInstallIsStale(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := newColModel(t, vfs.NewMem())
 		src.put("a", 1, pks("r", 20)...)
@@ -135,33 +135,81 @@ func TestAStepThatBeginsDuringAnInstallIsStale(t *testing.T) {
 		}()
 		dst := newColModel(t, vfs.NewMem())
 		dst.put("a", 1, pks("r", 20)...)
-		dst.seal("a")
-		basis, targets, part := dst.basis(), dst.targets("a"), dst.parts()[0].Hash
+		step := dst.beginSeal("a")
+		dst.buildSeal(step)
 
 		gate := newStageGate(statemachine.StageInstallDrain)
 		statemachine.SetCommitHook(gate.hook)
 		defer statemachine.SetCommitHook(nil)
 		gate.armed.Store(true)
-		var sealErr, rewriteErr error
+		var closeErr error
 		err = testworkers.Start(2, func(i int) error {
 			if i == 0 {
 				return dst.m.InstallSnapshot(snap)
 			}
 			<-gate.entered
 			defer close(gate.release)
-			_, sealErr = dst.m.BeginSeal(basis, colTable, colType, targets)
-			_, rewriteErr = dst.m.BeginRewrite(colTable, part)
+			closeErr = step.v.Close()
 			return nil
 		}).Wait()
-		if err != nil {
+		if err = errors.Join(err, closeErr); err != nil {
 			t.Fatal(err)
 		}
-		if !errors.Is(sealErr, statemachine.ErrStepStale) || !errors.Is(rewriteErr, statemachine.ErrStepStale) {
-			t.Fatalf("during an install BeginSeal = %v and BeginRewrite = %v, want ErrStepStale", sealErr, rewriteErr)
+		if err := dst.m.InstallProjection(step.b); !errors.Is(err, statemachine.ErrProjectionStale) {
+			t.Fatalf("InstallProjection of a build from before an install of a snapshot = %v, want ErrProjectionStale", err)
 		}
 		dst.rows, dst.counter, dst.at = src.rows, src.counter, src.at
 		dst.check("after the install")
 		dst.seal("a", "b")
 		dst.check("after a seal of the installed state")
+	})
+}
+
+// TestColumnarStatsDoesNotWaitForACheckpoint holds the writes of the flush
+// of a snapshot of a Machine with sealed rows: the numbers of the Columnar
+// Store come while the checkpoint of the snapshot waits.
+func TestColumnarStatsDoesNotWaitForACheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var held atomic.Bool
+		gate := make(chan struct{})
+		fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, name string) error {
+			if held.Load() && class == vfs.ClassWrite && strings.HasPrefix(name, path.Join("state", "kv")+"/") {
+				<-gate
+			}
+			return nil
+		})
+		var once sync.Once
+		release := func() { once.Do(func() { close(gate) }) }
+		c := newColModel(t, fsys)
+		t.Cleanup(release)
+		c.put("a", 1, pks("r", 20)...)
+		c.seal("a")
+		c.put("a", 2, "r0001")
+		held.Store(true)
+		var parts int
+		var taken, during atomic.Bool
+		err := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				snap, err := c.m.TakeSnapshot()
+				taken.Store(true)
+				if err != nil {
+					return err
+				}
+				return snap.Close()
+			}
+			// The snapshot waits in its checkpoint.
+			synctest.Wait()
+			parts = c.m.ColumnarStats().Parts
+			during.Store(!taken.Load())
+			held.Store(false)
+			release()
+			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !during.Load() || parts != 1 {
+			t.Errorf("ColumnarStats gave %d files, during the checkpoint %v, want 1 file during it", parts, during.Load())
+		}
 	})
 }

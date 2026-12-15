@@ -549,7 +549,7 @@ func (r *cmRun) rewrite(t *cmTable) error {
 				}
 			}
 			return true, nil
-		})
+		}, nil)
 	})
 	if err != nil {
 		return fmt.Errorf("rewrite %d files of the table %d: %w", len(olds), t.id, err)

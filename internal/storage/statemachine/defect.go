@@ -29,6 +29,10 @@ const (
 	defectSkipMarkOnWrite = "cpart_skip_mark_on_write"
 	// defectUnlinkedWhilePinned lets a View not hold the files of its state.
 	defectUnlinkedWhilePinned = "cpart_unlinked_while_pinned"
+	// defectReadSkipsChecksums makes a rewrite whose read of its file
+	// failed its checksum write no file, so that its install retires the
+	// file. The node turns off the stop of the process with it.
+	defectReadSkipsChecksums = "cpart_read_skips_checksums"
 )
 
 // defectOn reports whether the defect switch name is on. It is false in the

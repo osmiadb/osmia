@@ -22,8 +22,9 @@ const (
 	// defectNonDeterministicBytes writes the count of the seals of the
 	// process as the size of each row.
 	defectNonDeterministicBytes = "cpart_non_deterministic_bytes"
-	// defectReadSkipsChecksums retires a file whose read failed its
-	// checksum, and does not stop the process.
+	// defectReadSkipsChecksums makes a read of a .cpart file that failed
+	// its checksum not stop the process, and the State Machine then retires
+	// the file in a rewrite.
 	defectReadSkipsChecksums = "cpart_read_skips_checksums"
 	// defectConsumerColdStartIgnoresInflight makes the pass of the
 	// transitions skip the expiry of the deliveries of a Consumer whose

@@ -3,12 +3,15 @@ package node
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -22,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // limitedDisk is an FS whose disk has the free space avail.
@@ -625,4 +629,117 @@ func TestAMarkThatComesDueDuringAPassKeepsTheTaskAwake(t *testing.T) {
 	if cs.inPass || !next.More {
 		t.Fatalf("after a pass with a due mark the step returned %+v (in a pass: %v), want more work", next, cs.inPass)
 	}
+}
+
+// TestARewriteLetsGoOfItsOldFileWithNoNewEntry rewrites a file after a
+// checkpoint, and then applies no entry. The old file stays on the disk
+// until a flush makes the rewrite durable, and the checkpoint by time
+// flushes it, though the shard applied no entry since the last checkpoint.
+func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
+	c := openColNode(t)
+	tns, shards := c.tenants(1, true)
+	tn, sh := tns[0], shards[0]
+	c.insert(tn, 0, 100)
+	c.run()
+	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
+	c.n.checkpointNow(t)
+	old := parts(sh)[0].Hash
+	c.run()
+	if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
+		t.Fatalf("after the rewrite the shard has the files %v, want one new file", ps)
+	}
+	name := filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
+	exists := func() bool {
+		_, err := c.disk.Stat(name)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	if !exists() || !sh.machine.HasPendingRetired() {
+		t.Fatal("the old file is gone before a flush made the rewrite durable")
+	}
+	if _, err := c.vc.Advance(checkpointTime); err != nil {
+		t.Fatal(err)
+	}
+	c.n.o.Executor.RunUntilQuiet()
+	if exists() || sh.machine.HasPendingRetired() {
+		t.Fatal("the old file stays after the checkpoint by time, with no entry after the rewrite")
+	}
+
+	// On a full disk the rewrite makes the checkpoint at once.
+	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
+	c.n.checkpointNow(t)
+	old = parts(sh)[0].Hash
+	name = filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
+	c.disk.avail.Store(sealRoomBytes - 1)
+	c.run()
+	if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
+		t.Fatalf("after the rewrite on a full disk the shard has the files %v, want one new file", ps)
+	}
+	if exists() || sh.machine.HasPendingRetired() {
+		t.Error("the old file stays after a rewrite on a full disk, with no entry after the rewrite")
+	}
+}
+
+// TestASnapshotInstallsWhileAStepBuilds holds a seal of a shard after it
+// built its files, with its View open, and installs a snapshot of another
+// node into the shard meanwhile: the install waits for the turn of the
+// Columnar Store of the shard, the seal installs nothing, as the snapshot
+// came after its View, and then the install ends.
+func TestASnapshotInstallsWhileAStepBuilds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src, dst := openColNode(t), openColNode(t)
+		tns, shards := dst.tenants(1, true)
+		tn, id := tns[0], shards[0].id
+		src.insert(tn, 0, 30)
+		src.insert(tn, 30, 60)
+		src.insert(tn, 60, 90)
+		dst.insert(tn, 0, 100)
+		snap, err := shardApplier{n: src.n, sh: src.n.byID[id]}.TakeSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := snap.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		sh := dst.n.byID[id]
+		if snap.LSN() <= sh.machine.AppliedLSN() {
+			t.Fatalf("the snapshot is at LSN %d, and the shard applied up to LSN %d", snap.LSN(), sh.machine.AppliedLSN())
+		}
+		built, proceed := make(chan struct{}), make(chan struct{})
+		hook := func(*shardUnit) {
+			close(built)
+			<-proceed
+		}
+		dst.n.afterBuild.Store(&hook)
+		workers := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				if _, err := dst.vc.Advance(columnarPassInterval); err != nil {
+					return err
+				}
+				dst.n.columnar.task.Wake()
+				dst.n.o.Executor.RunUntilQuiet()
+				return nil
+			}
+			<-built
+			return shardApplier{n: dst.n, sh: sh}.InstallSnapshot(snap)
+		})
+		// The seal waits with its View open, and the install waits for the
+		// turn.
+		synctest.Wait()
+		close(proceed)
+		if err := workers.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		dst.n.afterBuild.Store(nil)
+		if got := sh.machine.AppliedLSN(); got != snap.LSN() {
+			t.Fatalf("after the install the shard is at LSN %d, want %d", got, snap.LSN())
+		}
+		if ps := parts(sh); len(ps) != 0 {
+			t.Fatalf("after the install the shard has the files %v of a seal of the state before it", ps)
+		}
+	})
 }

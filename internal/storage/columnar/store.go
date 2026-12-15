@@ -130,9 +130,12 @@ type Store struct {
 	mu     sync.Mutex
 	parts  map[[sha256.Size]byte]*part
 	tables []*tableParts
-	stats  Stats
 	broken error
 	closed bool
+	// sizeBytes, parts, and pinnedBytes are the numbers of Stats. They
+	// change under mu, and Stats reads them without it, so that a removal
+	// of a file under mu does not hold up a reader of the numbers.
+	sizeBytes, partCount, pinnedBytes atomic.Int64
 }
 
 // tableParts is the files of one table, in increasing order of the tenant
@@ -203,7 +206,7 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 			p.s, p.live = s, true
 			s.parts[h] = p
 			s.addLive(table, p)
-			s.stats.SizeBytes += p.size
+			s.sizeBytes.Add(p.size)
 			continue
 		default:
 			return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the name %q is no file of a columnar store", dir, name))))
@@ -333,7 +336,7 @@ func (s *Store) addLive(id uint64, p *part) {
 	parts := append(slices.Clone(t.parts), p)
 	slices.SortFunc(parts, compareFirstRows)
 	t.parts, t.views = parts, viewsOf(parts)
-	s.stats.Parts++
+	s.partCount.Add(1)
 }
 
 func compareFirstRows(a, b *part) int {
@@ -400,8 +403,8 @@ func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p.f, p.h, p.rgs, p.info = opened.f, opened.h, opened.rgs, opened.info
-	s.stats.SizeBytes += p.size
-	s.stats.PinnedBytes += p.size
+	s.sizeBytes.Add(p.size)
+	s.pinnedBytes.Add(p.size)
 	return nil
 }
 
@@ -421,8 +424,8 @@ func (s *Store) release(p *part) error {
 // caller holds mu.
 func (s *Store) remove(p *part) error {
 	delete(s.parts, p.hash)
-	s.stats.SizeBytes -= p.size
-	s.stats.PinnedBytes -= p.size
+	s.sizeBytes.Add(-p.size)
+	s.pinnedBytes.Add(-p.size)
 	var errs []error
 	if p.f != nil {
 		if err := p.f.Close(); err != nil {
@@ -477,7 +480,7 @@ func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
 		p := s.parts[h]
 		p.live = true
 		p.builds--
-		s.stats.PinnedBytes -= p.size
+		s.pinnedBytes.Add(-p.size)
 		s.addLive(tableID, p)
 	}
 	if len(gone) > 0 {
@@ -491,8 +494,8 @@ func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
 	var errs []error
 	for _, p := range gone {
 		p.live = false
-		s.stats.Parts--
-		s.stats.PinnedBytes += p.size
+		s.partCount.Add(-1)
+		s.pinnedBytes.Add(p.size)
 		if p.unused() {
 			errs = append(errs, s.remove(p))
 		}
@@ -520,11 +523,25 @@ func (s *Store) Discard(hashes [][sha256.Size]byte) error {
 	return errors.Join(errs...)
 }
 
-// Stats returns the sizes of the files of the Store.
+// Stats returns the sizes of the files of the Store. It takes no lock, so
+// it does not wait for a change of the files: each number is one that the
+// Store had, and the numbers can be of two moments next to each other.
 func (s *Store) Stats() Stats {
+	return Stats{SizeBytes: s.sizeBytes.Load(), Parts: int(s.partCount.Load()), PinnedBytes: s.pinnedBytes.Load()}
+}
+
+// Part returns the file hash of the Store, when the Store holds it: a file
+// of a table, or a file that a build returned and that Install or Discard
+// did not end. The file does not change, and the caller reads it only while
+// a Snapshot or the pin of a build holds it.
+func (s *Store) Part(hash [sha256.Size]byte) (colpart.PartView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.stats
+	p, ok := s.parts[hash]
+	if !ok || p.f == nil {
+		return nil, false
+	}
+	return p, true
 }
 
 // Snapshot pins the files that the tables hold now. They stay on the disk
@@ -653,10 +670,17 @@ func (s *Store) BuildSeal(tableID uint64, cols []Column, next func(r *Row) (bool
 // not that of the file, and keep sets it. keep may change any value, and
 // returns false to leave the row out. The bytes of r belong to the rewrite,
 // and are valid until keep returns: they share no memory with the file, the
-// cache, or a Snapshot. BuildRewrite returns the files that it wrote, none
-// when it kept no row, each pinned until Install or Discard. It installs
-// nothing, and retires nothing.
-func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]byte, keep func(r *Row, present []bool) (bool, error)) ([]PartInfo, error) {
+// cache, or a Snapshot.
+//
+// extra, when it is not nil, gives more rows to write, as next of
+// BuildSeal does, in increasing order of their tenant part and their Row
+// ID. BuildRewrite merges them with the rows of olds in that order: a row
+// of olds and a row of extra with the same tenant part and Row ID are one
+// row twice, and the build fails unless keep leaves out the row of olds.
+// BuildRewrite returns the files that it wrote, none when it kept no row,
+// each pinned until Install or Discard. It installs nothing, and retires
+// nothing.
+func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]byte, keep func(r *Row, present []bool) (bool, error), extra func(r *Row) (bool, error)) ([]PartInfo, error) {
 	var srcs []*rewriteSource
 	s.mu.Lock()
 	err := s.check()
@@ -689,8 +713,11 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 		return nil, err
 	}
 	present := make([]bool, len(cols))
-	var r Row
+	var r, x Row
 	var buf []byte
+	// hasX is true when x holds the next row of extra, and xDone after its
+	// last row.
+	hasX, xDone := false, extra == nil
 	for {
 		var cur *rewriteSource
 		for _, src := range srcs {
@@ -704,8 +731,23 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 				cur = src
 			}
 		}
-		if cur == nil {
+		if !hasX && !xDone {
+			x = Row{Values: x.Values[:0]}
+			ok, err := extra(&x)
+			if err != nil {
+				return nil, errors.Join(err, w.abort())
+			}
+			hasX, xDone = ok, !ok
+		}
+		if cur == nil && !hasX {
 			break
+		}
+		if hasX && (cur == nil || cur.compareRow(x.EncTenant, x.RowID) > 0) {
+			hasX = false
+			if err := w.add(&x); err != nil {
+				return nil, errors.Join(err, w.abort())
+			}
+			continue
 		}
 		buf = cur.row(&r, present, buf)
 		cur.i++
@@ -778,10 +820,16 @@ func (r *rewriteSource) tenant() []byte {
 
 // compare compares the next rows of r and o.
 func (r *rewriteSource) compare(o *rewriteSource) int {
-	if c := bytes.Compare(r.tenant(), o.tenant()); c != 0 {
+	return r.compareRow(o.tenant(), o.sys[0].u64[o.i])
+}
+
+// compareRow compares the next row of r with the row of the tenant part enc
+// and the Row ID rowID.
+func (r *rewriteSource) compareRow(enc []byte, rowID uint64) int {
+	if c := bytes.Compare(r.tenant(), enc); c != 0 {
 		return c
 	}
-	return cmp.Compare(r.sys[0].u64[r.i], o.sys[0].u64[o.i])
+	return cmp.Compare(r.sys[0].u64[r.i], rowID)
 }
 
 // row fills out with the next row for the columns want, and returns buf. It

@@ -254,7 +254,13 @@ type shardUnit struct {
 	applyMu  sync.Mutex
 	saved    logentry.LSN
 	syncGate chan struct{}
-	node     *Node
+	// colTurn holds a token while a step of the Columnar Store runs on the
+	// shard, from its View to its install, or a snapshot installs. A step
+	// waits for the lock of the apply with its View open, and an install of
+	// a snapshot waits for the Views to close with that lock, so the install
+	// takes the turn before the lock.
+	colTurn chan struct{}
+	node    *Node
 	// adj holds the Adjudicator of the term that the node leads on the
 	// shard, or nil while the node does not lead the shard or is not
 	// ready.
@@ -342,6 +348,9 @@ type Node struct {
 	// beforeTerm, when it is not nil, runs when a term of a shard starts,
 	// before its Adjudicator serves it. Only tests set it.
 	beforeTerm atomic.Pointer[func(*shardUnit)]
+	// afterBuild, when it is not nil, runs after a step of the Columnar
+	// Store built its files, before it installs them. Only tests set it.
+	afterBuild atomic.Pointer[func(*shardUnit)]
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
@@ -506,6 +515,7 @@ func open(o Options) (*Node, error) {
 			machine:   machines[i],
 			saved:     saved,
 			syncGate:  make(chan struct{}, 1),
+			colTurn:   make(chan struct{}, 1),
 			consumers: shardConsumers{global: id == shardmap.GlobalID},
 		})
 	}
@@ -1079,7 +1089,9 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 			defer sh.applyMu.Unlock()
 		}
 		target := sh.machine.AppliedLSN()
-		if target <= sh.saved {
+		// A flush also lets go of the .cpart files that an install of the
+		// Columnar Store retired, which wait for it while no entry comes.
+		if target <= sh.saved && !sh.machine.HasPendingRetired() {
 			return
 		}
 		if err := sh.machine.Checkpoint(); err != nil {

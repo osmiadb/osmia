@@ -4,8 +4,17 @@
 // PrecisionOracle) verifying the duality between EXPLAIN contracts, physical
 // read-sets, and serializable minimal OCC conflict boundaries.
 //
-// It shares no implementation code with the server and imports only the Go
-// standard library so black-box conformance tests can use it directly.
+// It shares no implementation code with the server. It imports only the Go
+// standard library and internal/testkit/choice, which holds no code of the
+// server either, so black-box conformance tests can use it directly.
+//
+// Each generated scenario draws every random choice, of its statement and
+// then of its probes, from one choice.Source. A test that finds a scenario
+// and a probe that disagree with the node shrinks the recorded choices with
+// choice.Shrink to the smallest statement and probe that still disagree.
+// Lists, such as the terms of a WHERE, the values of an IN, and the
+// branches of ORDER BY SWITCH, come from Repeat, so that the shrinker can
+// drop one part and keep the others.
 package rangegen
 
 import (

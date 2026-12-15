@@ -3,8 +3,7 @@ package rangegen_test
 import (
 	"bytes"
 	"context"
-	"errors"
-	"math/rand/v2"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -23,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -153,303 +151,6 @@ func TestATableWithoutAnIndexWritesItsRowIDs(t *testing.T) {
 	}
 }
 
-// TestExactPhysicalExplainReadSetOCCDuality executes the full EXPLAIN,
-// physical read-set, and OCC conflict duality suite across ModeShared and
-// ModeTenanted over multiple seeds:
-//   - Exact 8-column EXPLAIN agreement against ShadowExplain,
-//   - Direct tx.Reads() keyspace & conflict isomorphism (including PageByteCutoff
-//     via ScanLimit=1 and multi-step StepIndex attribution),
-//   - Layer 1 SoundnessOracle (100% of non-conflicting commits verified serially
-//     for both returned rows and final DB state — zero skips!),
-//   - Layer 2 PrecisionOracle in ExactPhysical mode (zero MayConflict, 0% false
-//     positives, 0% false negatives across all BoundaryRoles, ProjModes,
-//     PageModes, and MutationKinds).
-func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
-	roleCounts := map[rangegen.BoundaryRole]int{}
-	projCounts := map[rangegen.ProjMode]int{}
-	pageCounts := map[rangegen.PageMode]int{}
-	mutCounts := map[rangegen.MutationKind]int{}
-	var totalExplain, totalSoundness, totalConflicts, totalClean, totalIsomorphism, totalReadOnly int
-
-	type runCfg struct {
-		mode rangegen.Mode
-		seed uint64
-		rand int
-	}
-	runs := []runCfg{
-		{mode: rangegen.ModeShared, seed: 0, rand: 14},
-		{mode: rangegen.ModeShared, seed: 1, rand: 10},
-		{mode: rangegen.ModeShared, seed: 2, rand: 10},
-		{mode: rangegen.ModeTenanted, seed: 0, rand: 12},
-		{mode: rangegen.ModeTenanted, seed: 1, rand: 8},
-	}
-
-	for _, rc := range runs {
-		t.Run(rc.mode.String()+"_seed"+strconv.FormatUint(rc.seed, 10), func(t *testing.T) {
-			env := openTestNode(t)
-			env.execDDL(t, "CREATE TENANT TYPE IF NOT EXISTS "+rangegen.TenantType+" AS STRING")
-			cluster := rangegen.NewCluster(rc.seed, rc.mode, env.tenant(t, "x").TypeID())
-			r := rand.New(rand.NewPCG(rc.seed+101, rc.seed*17+503))
-
-			// Create relational schema and seed gapped rows across all tenants.
-			env.execDDL(t, cluster.CreateDDL()...)
-			s0, seedBatches := cluster.SeedDB(r)
-			for _, sb := range seedBatches {
-				env.execBatch(t, sb.Tenant, sb.SQLs...)
-			}
-			// Keep a map of tenant -> seed SQLs so any destructive probe can
-			// cleanly reset that tenant to S0 in ~1ms.
-			seedByTenant := map[string][]string{}
-			for _, sb := range seedBatches {
-				seedByTenant[sb.Tenant] = sb.SQLs
-			}
-			resetTenant := func(ten string) {
-				t.Helper()
-				env.execBatch(t, ten, "TRUNCATE TABLE c_ref", "TRUNCATE TABLE c_lead", "TRUNCATE TABLE p")
-				if sqls := seedByTenant[ten]; len(sqls) > 0 {
-					env.execBatch(t, ten, sqls...)
-				}
-			}
-
-			suite := rangegen.BuildSuite(cluster, s0, r, rc.rand)
-			var logSeq int64
-
-			for _, sc := range suite {
-				stmt := sc.Target.Spec
-				if stmt.Kind == rangegen.StmtSelect || stmt.Kind == rangegen.StmtSelectCorrSub {
-					projCounts[stmt.Proj]++
-				}
-				if sc.PageMode != rangegen.PageNone {
-					pageCounts[sc.PageMode]++
-				}
-
-				// 1. Verify exact 8-column EXPLAIN match against ShadowExplain.
-				gotExplain := env.explain(t, sc.Tenant, stmt.SQL, stmt.Params, sc.PageSize)
-				if len(gotExplain) != len(sc.Target.Explain) {
-					t.Fatalf("%s: EXPLAIN %q returned %d rows (%+v), want %d (%+v)",
-						sc.Name, stmt.SQL, len(gotExplain), gotExplain, len(sc.Target.Explain), sc.Target.Explain)
-				}
-				for i := range gotExplain {
-					if !gotExplain[i].Equal(sc.Target.Explain[i]) {
-						t.Fatalf("%s: EXPLAIN %q row %d = %+v, want %+v",
-							sc.Name, stmt.SQL, i, gotExplain[i], sc.Target.Explain[i])
-					}
-				}
-				totalExplain++
-
-				// 2. Compute ShadowPageReq (advancing PrimePages on S0 for Follow/ReversePrev)
-				// and run ShadowExecuteTx on S0.
-				pageReq, realPageToken := env.preparePage(t, s0, &sc)
-				txARes, err := rangegen.ShadowExecuteTx(s0, sc.Tenant, sc.AllSteps(), pageReq)
-				if err != nil {
-					t.Fatalf("%s: ShadowExecuteTx failed: %v", sc.Name, err)
-				}
-
-				// 3. Direct tx.Reads() keyspace isomorphism check on owning shard!
-				directTxA, directTargetRes := env.runDirectTx(t, sc.Tenant, sc.AllSteps(), pageReq, realPageToken)
-				verifyDirectKeyspaceIsomorphism(t, cluster, &sc, txARes, directTxA)
-				totalIsomorphism++
-
-				// Verify PageByteCutoff actually hit cutoff with ScanLimit=1.
-				if sc.PageMode == rangegen.PageByteCutoff {
-					if !txARes.Steps[len(txARes.Steps)-1].CutOff {
-						t.Fatalf("%s: shadow PageByteCutoff did not hit cutoff", sc.Name)
-					}
-					if directTargetRes.NextPageToken == "" {
-						t.Fatalf("%s: direct ExecutePage(ScanLimit=1) returned empty NextPageToken", sc.Name)
-					}
-				}
-
-				// 4. Synthesize targeted BoundaryProbes for this scenario.
-				probes := rangegen.SynthesizeProbes(cluster, s0, &sc, txARes, r)
-				if len(probes) == 0 {
-					_ = directTxA.Close()
-					continue
-				}
-
-				for _, probe := range probes {
-					roleCounts[probe.Role]++
-					mutCounts[probe.Mutation.Kind]++
-
-					// Compute Tx B physical write footprint on S0.
-					txBWrites, err := s0.Clone().ApplyMutation(probe.Mutation)
-					if err != nil {
-						t.Fatalf("%s [%s]: invalid probe mutation %v: %v", sc.Name, probe.Role, probe.Mutation.SQLs, err)
-					}
-
-					// Layer 2 PrecisionOracle in ExactPhysical mode: ZERO MayConflict allowed!
-					pred := rangegen.PredictConflict(txARes, txBWrites, probe.Role, rangegen.ExactPhysical, false)
-					if pred.Verdict == rangegen.MayConflict {
-						t.Fatalf("%s [%s]: ExactPhysical oracle returned MayConflict (forbidden)", sc.Name, probe.Role)
-					}
-					wantConflict := pred.Verdict == rangegen.MustConflict
-
-					// 4a. Direct tx.Reads() vs direct txB.Writes() isomorphism (including PageByteCutoff
-					// and exact StepIndex attribution!). Open fresh directTxA + txB on the same
-					// current snapshot so RowIDs match after any prior resetTenant!
-					if probe.Mutation.Tenant == sc.Tenant {
-						probeTxA, _ := env.runDirectTx(t, sc.Tenant, sc.AllSteps(), pageReq, realPageToken)
-						directConflict, directStep, directMeta := env.checkDirectConflict(t, sc.Tenant, probeTxA, probe.Mutation)
-						_ = probeTxA.Close()
-						if directConflict != wantConflict {
-							t.Errorf("%s [%s] (%s): direct tx.Reads() conflict=%v, want %v (SQL=%q, TxB=%v)",
-								sc.Name, probe.Role, probe.Desc, directConflict, wantConflict, stmt.SQL, probe.Mutation.SQLs)
-						}
-						if directConflict && wantConflict {
-							predWithStep := rangegen.PredictConflict(txARes, txBWrites, probe.Role, rangegen.ExactPhysical, true)
-							if directStep != predWithStep.MinStep {
-								t.Errorf("%s [%s]: direct Conflicted step=%d, want MinStep=%d",
-									sc.Name, probe.Role, directStep, predWithStep.MinStep)
-							}
-							if !predWithStep.MatchesMeta(directMeta) {
-								t.Errorf("%s [%s]: direct Conflicted meta=%v not in allowed=%v",
-									sc.Name, probe.Role, directMeta, predWithStep.AllowedMetas)
-							}
-						}
-					}
-
-					// For PageByteCutoff, ScanLimit=1 is tested via direct ExecutePage above
-					// (QueryProcessor.Step does not expose ScanLimit); skip interactive Commit.
-					if sc.PageMode == rangegen.PageByteCutoff {
-						if wantConflict {
-							totalConflicts++
-						} else {
-							totalClean++
-						}
-						continue
-					}
-
-					// 4b. Full end-to-end interactive Tx A + concurrent batch Tx B!
-					logSeq++
-					tenID := env.tenant(t, sc.Tenant)
-					var gotTargetRows [][]rangegen.Value
-					commitErr := env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
-						for _, ov := range sc.OverlaySteps {
-							if _, err := tx.Execute(queryprocessor.Step{
-								SQL:    ov.Spec.SQL,
-								Params: toParamMap(t, ov.Spec.Params),
-							}); err != nil {
-								return queryprocessor.Rollback, err
-							}
-						}
-						tStep := queryprocessor.Step{
-							SQL:       stmt.SQL,
-							Params:    toParamMap(t, stmt.Params),
-							PageSize:  sc.PageSize,
-							PageToken: realPageToken,
-						}
-						res, err := tx.Execute(tStep)
-						if err != nil {
-							return queryprocessor.Rollback, err
-						}
-						if stmt.Kind == rangegen.StmtSelect || stmt.Kind == rangegen.StmtSelectCorrSub {
-							gotTargetRows = fromResultRows(t, res)
-						}
-						if !txARes.WroteAny {
-							if _, err := tx.Execute(queryprocessor.Step{
-								SQL:    "INSERT INTO log (id) VALUES ($p1)",
-								Params: queryprocessor.ParamMap{"p1": {State: bind.ParamValue, Value: types.Int64Value(logSeq)}},
-							}); err != nil {
-								return queryprocessor.Rollback, err
-							}
-						}
-						// Execute concurrent Tx B and commit before Tx A commits.
-						env.execBatch(t, probe.Mutation.Tenant, probe.Mutation.SQLs...)
-						return queryprocessor.Commit, nil
-					})
-
-					var ce *dberr.Error
-					gotConflict := commitErr != nil && errors.As(commitErr, &ce) && ce.Reason() == reasons.TxConflict
-					if commitErr != nil && !gotConflict {
-						t.Fatalf("%s [%s] (%s): unexpected Commit error: %v (SQL=%q, TxB=%v)",
-							sc.Name, probe.Role, probe.Desc, commitErr, stmt.SQL, probe.Mutation.SQLs)
-					}
-					if gotConflict != wantConflict {
-						t.Errorf("%s [%s] (%s): interactive conflict=%v, want %v (SQL=%q, TxB=%v)",
-							sc.Name, probe.Role, probe.Desc, gotConflict, wantConflict, stmt.SQL, probe.Mutation.SQLs)
-					}
-					if gotConflict && wantConflict {
-						totalConflicts++
-						meta := errorMetadata(t, ce)
-						if _, hasStep := meta["stepIndex"]; hasStep {
-							t.Errorf("%s [%s]: interactive TX_CONFLICT unexpectedly included stepIndex: %v", sc.Name, probe.Role, meta)
-						}
-						if !pred.MatchesMeta(meta) {
-							t.Errorf("%s [%s]: interactive TX_CONFLICT meta=%v not in allowed=%v (SQL=%q, TxB=%v)",
-								sc.Name, probe.Role, meta, pred.AllowedMetas, stmt.SQL, probe.Mutation.SQLs)
-						}
-					}
-
-					// Layer 1 SoundnessOracle: 100% of non-conflicting commits — ZERO skips!
-					if !gotConflict {
-						totalClean++
-						actualFinalDB := env.loadShadowDB(t, cluster)
-						if err := rangegen.VerifySerialSoundness(s0, sc.Tenant, sc.AllSteps(), pageReq, probe.Mutation, gotTargetRows, actualFinalDB); err != nil {
-							t.Errorf("%s [%s] (%s): %v", sc.Name, probe.Role, probe.Desc, err)
-						}
-						totalSoundness++
-					}
-
-					// Read-only Query & read-only Transaction never conflict!
-					if sc.IsReadOnly && wantConflict && sc.PageMode == rangegen.PageNone {
-						var qSink sink
-						if err := env.p.Query(t.Context(), tenID, stmt.SQL, toParamMap(t, stmt.Params), &qSink); err != nil {
-							t.Errorf("%s: read-only Query failed: %v", sc.Name, err)
-						}
-						if err := env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
-							if _, err := tx.Execute(queryprocessor.Step{SQL: stmt.SQL, Params: toParamMap(t, stmt.Params)}); err != nil {
-								return queryprocessor.Rollback, err
-							}
-							return queryprocessor.Commit, nil
-						}); err != nil {
-							t.Errorf("%s: read-only Transaction failed: %v", sc.Name, err)
-						}
-						totalReadOnly++
-					}
-
-					// Restore mutated tenant(s) back to clean S0 for the next probe.
-					resetTenant(probe.Mutation.Tenant)
-					if !gotConflict && !sc.IsReadOnly && probe.Mutation.Tenant != sc.Tenant {
-						resetTenant(sc.Tenant)
-					}
-				}
-				_ = directTxA.Close()
-			}
-		})
-	}
-
-	// Assert EVERY BoundaryRole counter > 0!
-	for _, role := range rangegen.AllBoundaryRoles() {
-		if roleCounts[role] == 0 {
-			t.Errorf("BoundaryRole %s was never exercised (count == 0)", role)
-		}
-	}
-	// Assert EVERY ProjMode counter > 0!
-	for _, pm := range rangegen.AllProjModes() {
-		if projCounts[pm] == 0 {
-			t.Errorf("ProjMode %s was never exercised (count == 0)", pm)
-		}
-	}
-	// Assert EVERY PageMode counter > 0!
-	for _, pg := range rangegen.AllPageModes() {
-		if pageCounts[pg] == 0 {
-			t.Errorf("PageMode %s was never exercised (count == 0)", pg)
-		}
-	}
-	// Assert EVERY MutationKind counter > 0!
-	for _, mk := range rangegen.AllMutationKinds() {
-		if mutCounts[mk] == 0 {
-			t.Errorf("MutationKind %s was never exercised (count == 0)", mk)
-		}
-	}
-	if totalExplain == 0 || totalSoundness == 0 || totalConflicts == 0 || totalClean == 0 || totalIsomorphism == 0 || totalReadOnly == 0 {
-		t.Fatalf("insufficient totals: explain=%d soundness=%d conflicts=%d clean=%d iso=%d readOnly=%d",
-			totalExplain, totalSoundness, totalConflicts, totalClean, totalIsomorphism, totalReadOnly)
-	}
-	t.Logf("ExactPhysical duality summary: explain=%d iso=%d conflicts=%d clean=%d soundness=%d readOnly=%d roles=%d/%d",
-		totalExplain, totalIsomorphism, totalConflicts, totalClean, totalSoundness, totalReadOnly, len(roleCounts), len(rangegen.AllBoundaryRoles()))
-}
-
 // --- Test Harness Plumbing (in-process Node + direct txn.Tx inspection) ---
 
 type testNodeEnv struct {
@@ -507,63 +208,74 @@ func (e *testNodeEnv) execBatch(t *testing.T, ten string, sqls ...string) {
 	}
 }
 
-func (e *testNodeEnv) explain(t *testing.T, ten, sql string, params []rangegen.Value, pageSize uint32) []rangegen.ExplainRow {
+// explain returns the rows of EXPLAIN of the statement spec in the tenant
+// ten, run with the page size pageSize.
+func (e *testNodeEnv) explain(t *testing.T, ten string, spec *rangegen.StmtSpec, pageSize uint32) ([]rangegen.ExplainRow, error) {
 	t.Helper()
 	var sk sink
 	tenID := e.tenant(t, ten)
-	tvs := toParamMap(t, params)
+	tvs := toParamMap(t, spec)
 	if pageSize > 0 {
-		if _, err := e.p.QueryPage(t.Context(), tenID, "EXPLAIN "+sql, tvs, pageSize, "", &sk); err != nil {
-			t.Fatalf("EXPLAIN(pageSize=%d) %q: %v", pageSize, sql, err)
+		if _, err := e.p.QueryPage(t.Context(), tenID, "EXPLAIN "+spec.SQL, tvs, pageSize, "", &sk); err != nil {
+			return nil, fmt.Errorf("EXPLAIN(pageSize=%d) %q: %w", pageSize, spec.SQL, err)
 		}
-	} else {
-		if err := e.p.Query(t.Context(), tenID, "EXPLAIN "+sql, tvs, &sk); err != nil {
-			t.Fatalf("EXPLAIN %q: %v", sql, err)
-		}
+	} else if err := e.p.Query(t.Context(), tenID, "EXPLAIN "+spec.SQL, tvs, &sk); err != nil {
+		return nil, fmt.Errorf("EXPLAIN %q: %w", spec.SQL, err)
 	}
 	out := make([]rangegen.ExplainRow, len(sk.rows))
 	for i, row := range sk.rows {
-		kn := ""
-		if !row[4].IsNull() {
-			kn = row[4].AsString()
-		}
-		path := ""
-		if !row[6].IsNull() {
-			path = row[6].AsString()
+		str := func(v types.Value) string {
+			if v.IsNull() {
+				return ""
+			}
+			return v.AsString()
 		}
 		rcols := make([]string, len(row[5].Elems()))
 		for j, el := range row[5].Elems() {
 			rcols[j] = el.AsString()
+		}
+		keyOrdered := rangegen.KeyOrderedNull
+		if !row[9].IsNull() {
+			keyOrdered = rangegen.KeyOrderedFalse
+			if row[9].AsBool() {
+				keyOrdered = rangegen.KeyOrderedTrue
+			}
 		}
 		out[i] = rangegen.ExplainRow{
 			ObjectType:   row[0].AsString(),
 			SchemaName:   row[1].AsString(),
 			ObjectName:   row[2].AsString(),
 			KeyType:      row[3].AsString(),
-			KeyName:      kn,
+			KeyName:      str(row[4]),
 			RangeColumns: rcols,
-			Path:         path,
+			Path:         str(row[6]),
+			Optional:     row[7].AsBool(),
+			SortBranch:   str(row[8]),
+			KeyOrdered:   keyOrdered,
 		}
 	}
-	return out
+	return out, nil
 }
 
-func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *rangegen.Scenario) (*rangegen.ShadowPageReq, string) {
+// preparePage returns the page request of the shadow for the page of sc,
+// and the page token of the node for it: it reads the pages before it on
+// both.
+func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *rangegen.Scenario) (*rangegen.ShadowPageReq, string, error) {
 	t.Helper()
 	if sc.PageMode == rangegen.PageNone {
-		return nil, ""
+		return nil, "", nil
 	}
 	stmt := sc.Target.Spec
 	if sc.PageMode == rangegen.PageByteCutoff {
-		return &rangegen.ShadowPageReq{PageSize: sc.PageSize, CutoffAfter: 1}, ""
+		return &rangegen.ShadowPageReq{PageSize: sc.PageSize, CutoffAfter: 1}, "", nil
 	}
 	if sc.PageMode == rangegen.PageForwardFirst || sc.PageMode == rangegen.PageNonKeyOrderHeap {
-		return &rangegen.ShadowPageReq{PageSize: sc.PageSize}, ""
+		return &rangegen.ShadowPageReq{PageSize: sc.PageSize}, "", nil
 	}
 	// Advance PrimePages forward on both ShadowDB and real Processor to obtain
 	// synchronized logical boundary and real opaque page_token.
 	tenID := e.tenant(t, sc.Tenant)
-	tvs := toParamMap(t, stmt.Params)
+	tvs := toParamMap(t, stmt)
 	var tok string
 	var bound *rangegen.ShadowPageBoundary
 	var prevBound *rangegen.ShadowPageBoundary
@@ -572,11 +284,11 @@ func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *range
 		var sk sink
 		tokens, err := e.p.QueryPage(t.Context(), tenID, stmt.SQL, tvs, sc.PageSize, tok, &sk)
 		if err != nil {
-			t.Fatalf("%s: prime page %d QueryPage: %v", sc.Name, pIdx, err)
+			return nil, "", fmt.Errorf("prime page %d QueryPage: %w", pIdx, err)
 		}
 		shRes, err := rangegen.ShadowExecuteTx(s0, sc.Tenant, sc.AllSteps(), &rangegen.ShadowPageReq{PageSize: sc.PageSize, Boundary: bound})
 		if err != nil {
-			t.Fatalf("%s: prime page %d shadow: %v", sc.Name, pIdx, err)
+			return nil, "", fmt.Errorf("prime page %d shadow: %w", pIdx, err)
 		}
 		pt := shRes.Steps[len(shRes.Steps)-1].Page
 		prevTok = tokens.Prev
@@ -585,11 +297,13 @@ func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *range
 		bound = pt.NextBoundary
 	}
 	if sc.PageMode == rangegen.PageReversePrev {
-		return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Reverse: true, Boundary: prevBound}, prevTok
+		return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Reverse: true, Boundary: prevBound}, prevTok, nil
 	}
-	return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Boundary: bound}, tok
+	return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Boundary: bound}, tok, nil
 }
 
+// shardMachine returns the State Machine of the shard of the tenant ten,
+// or of Shard 0 for an empty ten.
 func (e *testNodeEnv) shardMachine(t *testing.T, ten string) *statemachine.Machine {
 	if ten == "" {
 		return e.n.Machine()
@@ -598,12 +312,15 @@ func (e *testNodeEnv) shardMachine(t *testing.T, ten string) *statemachine.Machi
 	return e.n.ShardMachine(shardID)
 }
 
-func (e *testNodeEnv) openDirectTx(t *testing.T, ten string) *txn.Tx {
+// openDirectTx opens a transaction of the tenant ten on the shard of the
+// tenant shardOf: for a CROSS TENANT query, ten is empty and shardOf names
+// the tenant whose shard it reads.
+func (e *testNodeEnv) openDirectTx(t *testing.T, ten, shardOf string) *txn.Tx {
 	t.Helper()
-	m := e.shardMachine(t, ten)
+	m := e.shardMachine(t, shardOf)
 	view, err := m.Views().View()
 	if err != nil {
-		t.Fatalf("open shard view for %q: %v", ten, err)
+		t.Fatalf("open shard view for %q: %v", shardOf, err)
 	}
 	catVers := catalog.NewVersions()
 	cv := catVers.Take(view.CatalogVersion())
@@ -612,29 +329,42 @@ func (e *testNodeEnv) openDirectTx(t *testing.T, ten string) *txn.Tx {
 	return txn.New(snap, &directLeader{nextRowID: 10000}, req)
 }
 
-func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.PlannedStmt, pageReq *rangegen.ShadowPageReq, pageToken string) (*txn.Tx, exec.Result) {
+// runDirectTx runs steps in a transaction of its own of the tenant ten, on
+// the shard of the tenant shardOf, with the page of pageReq for the last
+// step. query is true for a statement of the Query RPC.
+func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []rangegen.PlannedStmt, pageReq *rangegen.ShadowPageReq, pageToken string, query bool) (*txn.Tx, exec.Result, error) {
 	t.Helper()
-	tx := e.openDirectTx(t, ten)
+	tx := e.openDirectTx(t, ten, shardOf)
 	var lastRes exec.Result
 	for i, st := range steps {
 		acct := tx.Statement(i)
 		parsed, parseErr := syntax.Parse(st.Spec.SQL)
 		if parseErr != nil {
-			t.Fatalf("direct parse %q: %v", st.Spec.SQL, parseErr)
+			_ = tx.Close()
+			return nil, exec.Result{}, fmt.Errorf("direct parse %q: %w", st.Spec.SQL, parseErr)
 		}
-		params := toParamMap(t, st.Spec.Params)
+		params := toParamMap(t, st.Spec)
 		isLast := i == len(steps)-1
 		paginated := isLast && pageReq != nil && pageReq.PageSize > 0
 		reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 		cat := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-		bound, err := bind.Bind(parsed, cat, bind.Request{Tenant: tx.Tenant(), Paginated: paginated})
+		bound, err := bind.Bind(parsed, cat, bind.Request{Tenant: tx.Tenant(), Paginated: paginated, Query: query, ReadOnly: query})
 		if err != nil {
-			t.Fatalf("direct bind %q: %v", st.Spec.SQL, err)
+			_ = tx.Close()
+			return nil, exec.Result{}, fmt.Errorf("direct bind %q: %w", st.Spec.SQL, err)
 		}
 		p := plan.Build(bound.Statement)
 		values := make([]types.Value, len(bound.Params))
 		for id, e := range bound.Params {
-			values[id] = params[e.Name].Value
+			values[id] = types.Null()
+			if slot := params[e.Name]; slot.State != bind.ParamOmitted {
+				values[id] = slot.Value
+			}
+		}
+		omitted, err := bind.MaskOf(bound.Optionals, bound.Params, func(id int) bool { return params[bound.Params[id].Name].State == bind.ParamOmitted })
+		if err != nil {
+			_ = tx.Close()
+			return nil, exec.Result{}, fmt.Errorf("direct params %q: %w", st.Spec.SQL, err)
 		}
 		var pr exec.PageRequest
 		if paginated {
@@ -647,38 +377,42 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.Pla
 				pr.ScanLimit = 1
 			}
 		}
-		res, err := exec.ExecutePage(tx, acct, p, bind.Values(values...), directExecLeader{}, pr)
+		res, err := exec.ExecutePage(tx, acct, p, &bind.ParamValues{Values: values, Omitted: omitted}, directExecLeader{}, pr)
 		if err != nil {
-			t.Fatalf("direct exec %q: %v", st.Spec.SQL, err)
+			_ = tx.Close()
+			return nil, exec.Result{}, fmt.Errorf("direct exec %q: %w", st.Spec.SQL, err)
 		}
 		lastRes = res
 	}
-	return tx, lastRes
+	return tx, lastRes, nil
 }
 
-func (e *testNodeEnv) checkDirectConflict(t *testing.T, ten string, txA *txn.Tx, mut rangegen.Mutation) (conflict bool, step int, meta map[string]string) {
+// checkDirectConflict runs the mutation mut in a transaction of its tenant,
+// and reports whether a read of txA overlaps one of its writes, with the
+// step and the metadata of the first such read.
+func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangegen.Mutation) (conflict bool, step int, meta map[string]string, err error) {
 	t.Helper()
-	txB := e.openDirectTx(t, ten)
+	txB := e.openDirectTx(t, mut.Tenant, mut.Tenant)
 	defer func() { _ = txB.Close() }()
 	for i, sql := range mut.SQLs {
 		acct := txB.Statement(i)
 		parsed, parseErr := syntax.Parse(sql)
 		if parseErr != nil {
-			t.Fatalf("direct TxB parse %q: %v", sql, parseErr)
+			return false, -1, nil, fmt.Errorf("direct TxB parse %q: %w", sql, parseErr)
 		}
 		reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return txB.Get(nil, key) })
 		cat := bind.Catalog{Uses: txB.Catalog(), Reads: reads, Snapshot: txB.SnapshotCatalog()}
 		bound, err := bind.Bind(parsed, cat, bind.Request{Tenant: txB.Tenant()})
 		if err != nil {
-			t.Fatalf("direct TxB bind %q: %v", sql, err)
+			return false, -1, nil, fmt.Errorf("direct TxB bind %q: %w", sql, err)
 		}
 		if _, err := exec.Execute(txB, acct, plan.Build(bound.Statement), nil, directExecLeader{}); err != nil {
-			t.Fatalf("direct TxB exec %q: %v", sql, err)
+			return false, -1, nil, fmt.Errorf("direct TxB exec %q: %w", sql, err)
 		}
 	}
 	reqB, _, err := txB.Request()
 	if err != nil {
-		t.Fatalf("txB.Request: %v", err)
+		return false, -1, nil, fmt.Errorf("txB.Request: %w", err)
 	}
 	// Adjudicator checks both reqB.Writes and reqB.BitmapEdits (each ChunkKey is a point write).
 	allWrites := slices.Clone(reqB.Writes)
@@ -687,17 +421,17 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, ten string, txA *txn.Tx,
 	}
 	reqA, _, err := txA.Request()
 	if err != nil {
-		t.Fatalf("txA.Request: %v", err)
+		return false, -1, nil, fmt.Errorf("txA.Request: %w", err)
 	}
 	for ri, rr := range reqA.Reads {
 		for _, wr := range allWrites {
 			if rangesOverlap(rr.Lower, rr.Upper, wr.Lower, wr.Upper) {
 				conf := txA.Conflicted(ri)
-				return true, conf.Step, readNameToMeta(conf.Name, conf.Step)
+				return true, conf.Step, readNameToMeta(conf.Name, conf.Step), nil
 			}
 		}
 	}
-	return false, -1, nil
+	return false, -1, nil, nil
 }
 
 func rangesOverlap(aLo, aHi, bLo, bHi []byte) bool {
@@ -727,10 +461,11 @@ func readNameToMeta(n catalog.ReadName, step int) map[string]string {
 	return m
 }
 
-// verifyDirectKeyspaceIsomorphism checks that the exact physical keyspaces
-// recorded in tx.Reads() (TableRow, UniqueEntry, IndexEntry, RowIdMap) match
-// ShadowExecution's predicted symbolic ReadSpans per table.
-func verifyDirectKeyspaceIsomorphism(t *testing.T, cluster *rangegen.Cluster, sc *rangegen.Scenario, txARes *rangegen.TxShadowResult, txA *txn.Tx) {
+// directKeyspaceMismatches returns a finding for each physical keyspace
+// that tx.Reads() of txA records (TableRow, UniqueEntry, IndexEntry,
+// RowIdMap) and ShadowExecution does not predict, per table, and for each
+// that it predicts and txA does not record.
+func directKeyspaceMismatches(t *testing.T, cluster *rangegen.Cluster, txARes *rangegen.TxShadowResult, txA *txn.Tx) []string {
 	t.Helper()
 	// Resolve table ObjectID -> table name from txA's catalog.
 	idToName := map[uint64]string{}
@@ -776,18 +511,19 @@ func verifyDirectKeyspaceIsomorphism(t *testing.T, cluster *rangegen.Cluster, sc
 		wantKS[tblKS{rs.Table, rs.KeySpace()}] = true
 	}
 
+	var out []string
 	for k := range wantKS {
 		if !gotKS[k] {
-			t.Errorf("%s: tx.Reads() missing predicted keyspace (%s, %s); got=%v want=%v",
-				sc.Name, k.table, k.kind, gotKS, wantKS)
+			out = append(out, fmt.Sprintf("tx.Reads() misses the predicted keyspace (%s, %s); got=%v want=%v", k.table, k.kind, gotKS, wantKS))
 		}
 	}
 	for k := range gotKS {
 		if !wantKS[k] {
-			t.Errorf("%s: tx.Reads() recorded unexpected keyspace (%s, %s); got=%v want=%v",
-				sc.Name, k.table, k.kind, gotKS, wantKS)
+			out = append(out, fmt.Sprintf("tx.Reads() records the unexpected keyspace (%s, %s); got=%v want=%v", k.table, k.kind, gotKS, wantKS))
 		}
 	}
+	slices.Sort(out)
+	return out
 }
 
 func (e *testNodeEnv) loadShadowDB(t *testing.T, cluster *rangegen.Cluster) *rangegen.ShadowDB {
@@ -862,10 +598,14 @@ func (directExecLeader) Server() sysview.Server { return sysview.Server{} }
 // --- Value & Metadata Conversion Helpers ---
 
 type sink struct {
+	cols []bind.Column
 	rows [][]types.Value
 }
 
-func (*sink) Columns([]bind.Column) error { return nil }
+func (s *sink) Columns(cols []bind.Column) error {
+	s.cols = slices.Clone(cols)
+	return nil
+}
 func (s *sink) Row(v []types.Value) error {
 	s.rows = append(s.rows, slices.Clone(v))
 	return nil
@@ -886,14 +626,18 @@ func (e *testNodeEnv) tenant(t *testing.T, id string) tenant.Key {
 }
 
 // toParamMap returns the named parameters of a request that sends the
-// values vs as $p1, $p2, and so on: NULL for a NULL value.
-func toParamMap(t *testing.T, vs []rangegen.Value) queryprocessor.ParamMap {
+// parameters of spec as $p1, $p2, and so on: NULL for a NULL value, and none
+// for a parameter of spec.Absent.
+func toParamMap(t *testing.T, spec *rangegen.StmtSpec) queryprocessor.ParamMap {
 	t.Helper()
-	if len(vs) == 0 {
+	if len(spec.Params) == 0 {
 		return nil
 	}
-	out := make(queryprocessor.ParamMap, len(vs))
-	for i, v := range vs {
+	out := make(queryprocessor.ParamMap, len(spec.Params))
+	for i, v := range spec.Params {
+		if spec.Absent[i] {
+			continue
+		}
 		tv := toTypesValue(t, v)
 		slot := bind.ParamSlot{State: bind.ParamValue, Value: tv}
 		if tv.IsNull() {

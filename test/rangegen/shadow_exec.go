@@ -451,11 +451,120 @@ func bmPKSource(sp *ScanPlan) ReadSource {
 	}
 }
 
+// bmRowSource returns the read of the bitmap plan sp under which a scan
+// reads its rows: the first read that no OPTIONAL term alone uses, or the
+// primary key, or the first read.
 func bmRowSource(sp *ScanPlan) ReadSource {
-	if len(sp.BMReads) > 0 {
-		return bmReadSource(sp, sp.BMReads[0])
+	for _, r := range sp.BMReads {
+		if !r.Optional {
+			return bmReadSource(sp, r)
+		}
 	}
-	return bmPKSource(sp)
+	if sp.HasBMPK || len(sp.BMReads) == 0 {
+		return bmPKSource(sp)
+	}
+	return bmReadSource(sp, sp.BMReads[0])
+}
+
+// splitPKNode returns the first BitmapPK conjunct of the top-level AND of
+// where, as the run evaluates it for the outer row outerRow, and the other
+// conjuncts. A run evaluates an IS NOT DISTINCT FROM that is not under NOT
+// as its leaf of equality, or of IS NULL for NULL.
+func splitPKNode(where *BMNode, outerRow []Value) (pkNode *BMNode, rem *BMNode) {
+	if where == nil {
+		return nil, nil
+	}
+	cs := []*BMNode{where}
+	if where.Kind == ExprAnd {
+		cs = where.Children
+	}
+	var remNodes []*BMNode
+	for _, ch := range cs {
+		if ch.Kind == ExprNotDistinct && !ch.Exact {
+			if ch.Leaf.Op.Eval(outerRow).Null {
+				ch = ch.Children[1]
+			} else {
+				ch = ch.Children[0]
+			}
+		}
+		if ch.IsPK && pkNode == nil {
+			pkNode = ch
+		} else {
+			remNodes = append(remNodes, ch)
+		}
+	}
+	switch len(remNodes) {
+	case 0:
+	case 1:
+		rem = remNodes[0]
+	default:
+		rem = &BMNode{Kind: ExprAnd, Children: remNodes}
+	}
+	return pkNode, rem
+}
+
+// pkEmptyOf reports whether a NULL, an IS NULL, or an empty list of values
+// leaves the range of the BitmapPK leaf n empty, and whether a NULL makes it
+// UNKNOWN rather than FALSE, for the outer row outerRow. Bounds that cross
+// leave the range empty too, but a run then still reads the other
+// conjuncts of its WHERE.
+func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty, unknown bool) {
+	for _, term := range n.PKTerms {
+		//exhaustive:ignore
+		switch term.Kind {
+		case ExprEq:
+			if term.Op.Eval(outerRow).Null {
+				unknown, empty = true, true
+			}
+		case ExprNotDistinct:
+			if term.Op.Eval(outerRow).Null {
+				empty = true
+			}
+		case ExprIn:
+			nonNull := 0
+			for _, o := range term.Ops {
+				if o.Eval(outerRow).Null {
+					unknown = true
+				} else {
+					nonNull++
+				}
+			}
+			if nonNull == 0 {
+				empty = true
+			}
+		case ExprInArray:
+			if term.ArrNull {
+				empty, unknown = true, true
+			} else if len(term.Ops) == 0 {
+				empty = true
+			}
+		case ExprInQuery:
+			dyn := dynSets[term]
+			if dyn == nil || len(dyn.Vals) == 0 {
+				empty = true
+			}
+			if dyn != nil && dyn.HasNull {
+				unknown = true
+			}
+		case ExprIsNull:
+			empty = true
+		case ExprRange, ExprBetween:
+			for _, b := range term.Bounds {
+				if b.Op.Eval(outerRow).Null {
+					unknown, empty = true, true
+				}
+			}
+		}
+	}
+	return empty, unknown
+}
+
+// pkWhereOf returns the terms of the BitmapPK leaf n as one predicate.
+func pkWhereOf(n *BMNode) *Expr {
+	if len(n.PKTerms) == 1 {
+		return n.PKTerms[0]
+	}
+	return &Expr{Kind: ExprAnd, Children: n.PKTerms}
 }
 
 func bmIndexSource(sp *ScanPlan, indexName string) ReadSource {
@@ -811,43 +920,16 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 		// Priority 2 OrderByPK: ScanPage over table_row intersected with remaining bitmap WHERE.
 		if sp.OrderByPK {
 			src := bmPKSource(sp)
-			var pkNode *BMNode
-			var remNodes []*BMNode
-			var cs []*BMNode
-			if sp.BMWhere.Kind == ExprAnd {
-				cs = sp.BMWhere.Children
-			} else {
-				cs = []*BMNode{sp.BMWhere}
-			}
-			for _, ch := range cs {
-				if ch.IsPK && pkNode == nil {
-					pkNode = ch
-				} else {
-					remNodes = append(remNodes, ch)
-				}
-			}
+			pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), outerRow)
 			var baseSpans []ReadSpan
 			if pkNode != nil {
-				var pkWhere *Expr
-				if len(pkNode.PKTerms) == 1 {
-					pkWhere = pkNode.PKTerms[0]
-				} else {
-					pkWhere = &Expr{Kind: ExprAnd, Children: pkNode.PKTerms}
-				}
-				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
-				var ok bool
-				baseSpans, ok = buildKeyRangeSpans(pkPlan, pkWhere, outerRow, dynSets, ten, src)
-				if !ok {
+				if empty, _ := pkEmptyOf(pkNode, outerRow, dynSets); empty {
 					return nil, nil
 				}
+				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
+				baseSpans, _ = buildKeyRangeSpans(pkPlan, pkWhereOf(pkNode), outerRow, dynSets, ten, src)
 			} else {
 				baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
-			}
-			var remWhere *BMNode
-			if len(remNodes) == 1 {
-				remWhere = remNodes[0]
-			} else if len(remNodes) > 1 {
-				remWhere = &BMNode{Kind: ExprAnd, Children: remNodes}
 			}
 			var whereSet map[uint64]bool
 			if remWhere != nil {
@@ -909,7 +991,11 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			return out, nil
 		}
 		// Priority 2: EvalBitmap -> optional 0x01 OrderBy sort -> fetchAndEmit.
-		candIDs := evalShadowBitmap(db, ten, sp, sp.BMWhere, outerRow, dynSets, rec)
+		root := usedBM(sp.BMWhere)
+		if root == nil {
+			root = &BMNode{AllRows: true}
+		}
+		candIDs := evalShadowBitmap(db, ten, sp, root, outerRow, dynSets, rec)
 		if len(candIDs) == 0 {
 			return nil, nil
 		}
@@ -1203,6 +1289,17 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 
 	var eval func(n *BMNode, needTrue, needFalse bool) (tSet, fSet map[uint64]bool)
 	eval = func(n *BMNode, needTrue, needFalse bool) (map[uint64]bool, map[uint64]bool) {
+		if n.AllRows {
+			live := allLive(bmRowSource(sp))
+			var tSet, fSet map[uint64]bool
+			if needTrue {
+				tSet = live
+			}
+			if needFalse {
+				fSet = live
+			}
+			return tSet, fSet
+		}
 		//exhaustive:ignore
 		switch n.Kind {
 		case ExprNot:
@@ -1250,62 +1347,37 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				}
 			}
 			return tAcc, fAcc
+		case ExprNotDistinct:
+			if n.Leaf.Op.Eval(outerRow).Null {
+				return eval(n.Children[1], needTrue, needFalse)
+			}
+			if !n.Exact {
+				return eval(n.Children[0], needTrue, needFalse)
+			}
+			// Under NOT, the rows for which the equality is UNKNOWN are rows
+			// for which IS NOT DISTINCT FROM is FALSE: the live rows of the
+			// read of the leaf of equality, but those for which it is TRUE.
+			ct, _ := eval(n.Children[0], true, false)
+			var fs map[uint64]bool
+			if needFalse {
+				src := bmPKSource(sp)
+				if !n.Children[0].IsPK {
+					src = bmIndexSource(sp, n.Children[0].Index.Name)
+				}
+				fs = map[uint64]bool{}
+				for id := range allLive(src) {
+					if !ct[id] {
+						fs[id] = true
+					}
+				}
+			}
+			return ct, fs
 		}
 
 		if n.IsPK {
 			src := bmPKSource(sp)
-			var pkWhere *Expr
-			if len(n.PKTerms) == 1 {
-				pkWhere = n.PKTerms[0]
-			} else {
-				pkWhere = &Expr{Kind: ExprAnd, Children: n.PKTerms}
-			}
-			// Check 3VL unknown / empty on PK terms.
-			pkUnknown := false
-			pkEmpty := false
-			for _, term := range n.PKTerms {
-				//exhaustive:ignore
-				switch term.Kind {
-				case ExprEq:
-					if term.Op.Eval(outerRow).Null {
-						pkUnknown = true
-						pkEmpty = true
-					}
-				case ExprIn:
-					if len(term.Ops) == 0 {
-						pkEmpty = true
-					} else {
-						nonNull := 0
-						for _, o := range term.Ops {
-							if o.Eval(outerRow).Null {
-								pkUnknown = true
-							} else {
-								nonNull++
-							}
-						}
-						if nonNull == 0 {
-							pkEmpty = true
-						}
-					}
-				case ExprInQuery:
-					dyn := dynSets[term]
-					if dyn == nil || len(dyn.Vals) == 0 {
-						pkEmpty = true
-					}
-					if dyn != nil && dyn.HasNull {
-						pkUnknown = true
-					}
-				case ExprIsNull:
-					pkEmpty = true
-				case ExprRange, ExprBetween:
-					for _, b := range term.Bounds {
-						if b.Op.Eval(outerRow).Null {
-							pkUnknown = true
-							pkEmpty = true
-						}
-					}
-				}
-			}
+			// Check 3VL unknown / empty on PK terms, as evalRange3VL does.
+			pkEmpty, pkUnknown := pkEmptyOf(n, outerRow, dynSets)
 			if pkEmpty {
 				var fs map[uint64]bool
 				if needFalse {
@@ -1327,7 +1399,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 				KeyCols:   t.PK,
 				RangeCols: n.PKRangeCols,
 			}
-			spans, ok := buildKeyRangeSpans(pkPlan, pkWhere, outerRow, dynSets, ten, src)
+			spans, ok := buildKeyRangeSpans(pkPlan, pkWhereOf(n), outerRow, dynSets, ten, src)
 			if !ok {
 				spans = nil
 			}
@@ -1412,10 +1484,25 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			}
 			return tsSet, fs
 
+		case ExprInArray:
+			if n.Leaf.ArrNull {
+				// has(NULL, <col>) is UNKNOWN for each row.
+				return map[uint64]bool{}, map[uint64]bool{}
+			}
+			if len(n.Leaf.Ops) == 0 {
+				// has([], <col>) is FALSE where <col> is not NULL, and
+				// UNKNOWN where it is.
+				var fs map[uint64]bool
+				if needFalse {
+					fs = deriveFalse(ix, src, nil, nil)
+				}
+				return map[uint64]bool{}, fs
+			}
+			fallthrough
 		case ExprIn, ExprInQuery:
 			var vals []Value
 			hasNull := false
-			if n.Kind == ExprIn {
+			if n.Kind == ExprIn || n.Kind == ExprInArray {
 				for _, o := range n.Leaf.Ops {
 					v := o.Eval(outerRow)
 					if v.Null {
@@ -1695,7 +1782,7 @@ func buildKeyRangeSpans(sp *ScanPlan, where *Expr, outerRow []Value, dynSets map
 		return []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanUniqueRange, IndexName: sp.KeyName, ExcludeNullAtCol: -1}}, true
 	}
 
-	terms := topLevelTerms(where)
+	terms := requiredTerms(where)
 	var eqLists [][]Value
 	var boundCol = -1
 	var loVal, hiVal *Value
@@ -1718,6 +1805,17 @@ func buildKeyRangeSpans(sp *ScanPlan, where *Expr, outerRow []Value, dynSets map
 				eqGroups = append(eqGroups, []Value{v})
 			case ExprIsNull:
 				eqGroups = append(eqGroups, []Value{NullVal(t.Columns[col].Kind)})
+			case ExprNotDistinct:
+				eqGroups = append(eqGroups, []Value{term.Op.Eval(outerRow)})
+			case ExprInArray:
+				if term.ArrNull || len(term.Ops) == 0 {
+					return nil, false
+				}
+				vs := make([]Value, len(term.Ops))
+				for i, o := range term.Ops {
+					vs[i] = o.Eval(outerRow)
+				}
+				eqGroups = append(eqGroups, vs)
 			case ExprIn:
 				var vs []Value
 				for _, o := range term.Ops {
@@ -2034,44 +2132,15 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 
 	if sp.Kind == PlanBitmap && sp.OrderByPK {
 		src = bmPKSource(sp)
-		var pkNode *BMNode
-		var remNodes []*BMNode
-		if sp.BMWhere != nil {
-			var cs []*BMNode
-			if sp.BMWhere.Kind == ExprAnd {
-				cs = sp.BMWhere.Children
-			} else {
-				cs = []*BMNode{sp.BMWhere}
-			}
-			for _, ch := range cs {
-				if ch.IsPK && pkNode == nil {
-					pkNode = ch
-				} else {
-					remNodes = append(remNodes, ch)
-				}
-			}
-		}
+		pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), nil)
 		if pkNode != nil {
-			var pkWhere *Expr
-			if len(pkNode.PKTerms) == 1 {
-				pkWhere = pkNode.PKTerms[0]
-			} else {
-				pkWhere = &Expr{Kind: ExprAnd, Children: pkNode.PKTerms}
-			}
-			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
-			var ok bool
-			baseSpans, ok = buildKeyRangeSpans(pkPlan, pkWhere, nil, dynSets, ten, src)
-			if !ok {
+			if empty, _ := pkEmptyOf(pkNode, nil, dynSets); empty {
 				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
 			}
+			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.PKRangeCols}
+			baseSpans, _ = buildKeyRangeSpans(pkPlan, pkWhereOf(pkNode), nil, dynSets, ten, src)
 		} else {
 			baseSpans = []ReadSpan{{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowRange}}
-		}
-		var remWhere *BMNode
-		if len(remNodes) == 1 {
-			remWhere = remNodes[0]
-		} else if len(remNodes) > 1 {
-			remWhere = &BMNode{Kind: ExprAnd, Children: remNodes}
 		}
 		if remWhere != nil {
 			ids := evalShadowBitmap(db, ten, sp, remWhere, nil, dynSets, rec)
@@ -2331,17 +2400,21 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 	oc := sp.BMOrderCols[0]
 	sk := sp.BMOrderKeys[0]
 	order := sp.CompletedOrder
+	// The walk of the index reads the rows of its entries under the read of
+	// the index.
 	orderSrc := bmIndexSource(sp, oc.Name)
 	rowSrc := orderSrc
-	if len(sp.BMReads) > 0 {
-		rowSrc = bmReadSource(sp, sp.BMReads[0])
-	}
 
+	emptyPage := StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderIndexName: oc.Name, OrderCol: oc.Col, KeyOrder: sp.KeyOrder}}
+	split := splitShadowOrderWhere(usedBM(sp.BMWhere), oc)
+	if split.empty {
+		return emptyPage, nil
+	}
 	var whereSet map[uint64]bool
-	if sp.BMWhere != nil {
-		ids := evalShadowBitmap(db, ten, sp, sp.BMWhere, nil, dynSets, rec)
+	if split.rem != nil {
+		ids := evalShadowBitmap(db, ten, sp, split.rem, nil, dynSets, rec)
 		if len(ids) == 0 {
-			return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderIndexName: oc.Name, OrderCol: oc.Col, KeyOrder: sp.KeyOrder}}, nil
+			return emptyPage, nil
 		}
 		whereSet = map[uint64]bool{}
 		for _, id := range ids {
@@ -2362,47 +2435,62 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 		isNull bool
 		desc   bool
 		lo     *Value
+		loIncl bool
 		hi     *Value
+		hiIncl bool
 	}
-	includeNull := true
-	includeNonNull := true
-	var nonNullLo, nonNullHi *Value
+	includeNull := !split.excludeNull
+	includeNonNull := !split.nullOnly
+	nonNullLo, nonNullLoIncl := split.lo, split.loIncl
+	nonNullHi, nonNullHiIncl := split.hi, split.hiIncl
+	if includeNonNull && split.bounded {
+		includeNull = false
+		includeNonNull = !split.noValue
+	}
 	var boundaryVal *Value
 	var boundaryPK []Value
 	if pageReq.Boundary != nil {
 		b := pageReq.Boundary
 		boundaryPK = b.PK
+		v := b.OrderVal
+		boundaryVal = &v
 		if b.OrderVal.Null {
 			if !effNullsFirst {
 				includeNonNull = false
 			}
-			v := b.OrderVal
-			boundaryVal = &v
 		} else {
 			if effNullsFirst {
 				includeNull = false
 			}
-			v := b.OrderVal
-			boundaryVal = &v
 			if !effDesc {
-				nonNullLo = &v
+				if nonNullLo == nil || Compare(v, *nonNullLo) > 0 || Compare(v, *nonNullLo) == 0 && nonNullLoIncl {
+					nonNullLo, nonNullLoIncl = &v, true
+				}
 			} else {
-				nonNullHi = &v
+				if nonNullHi == nil || Compare(v, *nonNullHi) < 0 || Compare(v, *nonNullHi) == 0 && nonNullHiIncl {
+					nonNullHi, nonNullHiIncl = &v, true
+				}
 			}
 		}
 	}
+	if nonNullLo != nil && nonNullHi != nil {
+		if c := Compare(*nonNullLo, *nonNullHi); c > 0 || c == 0 && (!nonNullLoIncl || !nonNullHiIncl) {
+			includeNonNull = false
+		}
+	}
 
+	nonNull := phase{isNull: false, desc: effDesc, lo: nonNullLo, loIncl: nonNullLoIncl, hi: nonNullHi, hiIncl: nonNullHiIncl}
 	var phases []phase
 	if effNullsFirst {
 		if includeNull {
 			phases = append(phases, phase{isNull: true})
 		}
 		if includeNonNull {
-			phases = append(phases, phase{isNull: false, desc: effDesc, lo: nonNullLo, hi: nonNullHi})
+			phases = append(phases, nonNull)
 		}
 	} else {
 		if includeNonNull {
-			phases = append(phases, phase{isNull: false, desc: effDesc, lo: nonNullLo, hi: nonNullHi})
+			phases = append(phases, nonNull)
 		}
 		if includeNull {
 			phases = append(phases, phase{isNull: true})
@@ -2458,13 +2546,8 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 			if v.Null != ph.isNull {
 				continue
 			}
-			if !ph.isNull {
-				if ph.lo != nil && Compare(v, *ph.lo) < 0 {
-					continue
-				}
-				if ph.hi != nil && Compare(v, *ph.hi) > 0 {
-					continue
-				}
+			if !ph.isNull && !withinBounds(v, ph.lo, ph.loIncl, ph.hi, ph.hiIncl) {
+				continue
 			}
 			phaseRows = append(phaseRows, r)
 		}
@@ -2611,15 +2694,15 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 				if ph.isNull {
 					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdValue, IndexName: oc.Name, FwdVal: NullVal(t.Columns[oc.Col].Kind)})
 				} else {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: ph.lo, LoFwdIncl: true, HiFwd: ph.hi, HiFwdIncl: true})
+					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: ph.lo, LoFwdIncl: ph.loIncl, HiFwd: ph.hi, HiFwdIncl: ph.hiIncl})
 				}
 			} else if occBound != nil {
 				if ph.isNull {
 					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdValue, IndexName: oc.Name, FwdVal: NullVal(t.Columns[oc.Col].Kind)})
 				} else if !ph.desc {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: ph.lo, LoFwdIncl: true, HiFwd: occBound, HiFwdIncl: true})
+					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: ph.lo, LoFwdIncl: ph.loIncl, HiFwd: occBound, HiFwdIncl: true})
 				} else {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: occBound, LoFwdIncl: true, HiFwd: ph.hi, HiFwdIncl: true})
+					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: occBound, LoFwdIncl: true, HiFwd: ph.hi, HiFwdIncl: ph.hiIncl})
 				}
 			}
 		}
@@ -3008,4 +3091,135 @@ func uniqueColNames(t *TableDef, u UniqueDef) []string {
 		out[i] = t.Columns[c].Name
 	}
 	return out
+}
+
+// orderSplit is the part of the predicate of a page in the order of an
+// index that narrows the walk of the index: the bounds of its non-NULL
+// values, NULL alone, or no NULL, and the other conjuncts, which filter the
+// rows of the walk.
+type orderSplit struct {
+	bounded        bool
+	lo, hi         *Value
+	loIncl, hiIncl bool
+	noValue        bool
+	nullOnly       bool
+	excludeNull    bool
+	empty          bool
+	rem            *BMNode
+}
+
+// splitShadowOrderWhere separates the conjuncts of the top-level AND of
+// where on the index oc that narrow its walk: '=', IS NOT DISTINCT FROM,
+// a range, and IS NULL. The other conjuncts stay in rem. empty is true when
+// no row can meet them.
+func splitShadowOrderWhere(where *BMNode, oc IndexDef) orderSplit {
+	var out orderSplit
+	if where == nil {
+		return out
+	}
+	conjuncts := []*BMNode{where}
+	if where.Kind == ExprAnd {
+		conjuncts = where.Children
+	}
+	var rem []*BMNode
+	var bounds []RangeBound
+	bound := func(v Value, lower bool) {
+		bounds = append(bounds, RangeBound{Op: fixedOp(v.SQL(), v), Lower: lower, Inclusive: true})
+	}
+	for _, ch := range conjuncts {
+		onOrder := !ch.IsPK && ch.Index.Name == oc.Name && (ch.Kind != ExprNotDistinct || ch.Keyed)
+		if !onOrder {
+			rem = append(rem, ch)
+			continue
+		}
+		//exhaustive:ignore
+		switch ch.Kind {
+		case ExprEq:
+			v := ch.Leaf.Op.Eval(nil)
+			if v.Null {
+				return orderSplit{empty: true}
+			}
+			bound(v, true)
+			bound(v, false)
+			out.excludeNull = true
+		case ExprNotDistinct:
+			v := ch.Leaf.Op.Eval(nil)
+			if v.Null {
+				out.nullOnly = true
+				continue
+			}
+			bound(v, true)
+			bound(v, false)
+			out.excludeNull = true
+		case ExprRange, ExprBetween:
+			bs := ch.MergedBounds
+			if bs == nil {
+				bs = ch.Leaf.Bounds
+			}
+			for _, b := range bs {
+				v := b.Op.Eval(nil)
+				if v.Null {
+					return orderSplit{empty: true}
+				}
+				bounds = append(bounds, RangeBound{Op: fixedOp(v.SQL(), v), Lower: b.Lower, Inclusive: b.Inclusive})
+			}
+			out.excludeNull = true
+		case ExprIsNull:
+			out.nullOnly = true
+		default:
+			rem = append(rem, ch)
+		}
+	}
+	if out.nullOnly && out.excludeNull {
+		return orderSplit{empty: true}
+	}
+	switch len(rem) {
+	case 0:
+	case 1:
+		out.rem = rem[0]
+	default:
+		out.rem = &BMNode{Kind: ExprAnd, Children: rem}
+	}
+	out.bounded = len(bounds) > 0
+	out.loIncl, out.hiIncl = true, true
+	for _, b := range bounds {
+		v := b.Op.Eval(nil)
+		nb, nIncl, ok, past := NormalizeDecimalBound(v, !b.Lower, b.Inclusive)
+		if past {
+			out.noValue = true
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if b.Lower {
+			if out.lo == nil || Compare(nb, *out.lo) > 0 || Compare(nb, *out.lo) == 0 && !nIncl {
+				out.lo, out.loIncl = &nb, nIncl
+			}
+		} else if out.hi == nil || Compare(nb, *out.hi) < 0 || Compare(nb, *out.hi) == 0 && !nIncl {
+			out.hi, out.hiIncl = &nb, nIncl
+		}
+	}
+	if out.lo != nil && out.hi != nil {
+		if c := Compare(*out.lo, *out.hi); c > 0 || c == 0 && (!out.loIncl || !out.hiIncl) {
+			out.noValue = true
+		}
+	}
+	return out
+}
+
+// withinBounds reports whether v is after lo and before hi, each of which is
+// in the range when its Incl is true. A nil bound bounds nothing.
+func withinBounds(v Value, lo *Value, loIncl bool, hi *Value, hiIncl bool) bool {
+	if lo != nil {
+		if c := Compare(v, *lo); c < 0 || c == 0 && !loIncl {
+			return false
+		}
+	}
+	if hi != nil {
+		if c := Compare(v, *hi); c > 0 || c == 0 && !hiIncl {
+			return false
+		}
+	}
+	return true
 }

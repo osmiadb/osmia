@@ -2,10 +2,9 @@ package rangegen
 
 import (
 	"fmt"
-	"math/rand/v2"
 	"slices"
-	"strconv"
-	"strings"
+
+	"github.com/osmiadb/osmia/internal/testkit/choice"
 )
 
 // Scenario is a self-contained test case for the EXPLAIN <-> Read-Set <-> OCC
@@ -14,6 +13,7 @@ import (
 // BoundaryProbes for Tx B.
 type Scenario struct {
 	Name         string
+	Feature      Feature
 	Tenant       string
 	OverlaySteps []PlannedStmt
 	Target       PlannedStmt
@@ -24,6 +24,8 @@ type Scenario struct {
 	// forward pages to advance on the same snapshot/state before running Target
 	// (1 for ForwardFollow -> page 2; 2 for ReversePrev -> prev from page 2).
 	PrimePages int
+	// src gives the choices of the probes of the scenario.
+	src *choice.Source
 }
 
 // AllSteps returns OverlaySteps followed by Target.
@@ -42,11 +44,13 @@ type BoundaryProbe struct {
 	Mutation Mutation
 }
 
-// Suite builds the deterministic comprehensive suite of Scenarios covering all
+// BuildSuite builds the deterministic comprehensive suite of Scenarios covering all
 // 8 ProjModes, all 5 PageModes, all 6 MutationKinds, uncommitted OverlaySteps,
 // REF multi-hop & terminal .id, checkNoLink (REF + PK-leading), UNIQUE
-// multi-NULL / collision / ON CONFLICT, and randomized multi-index predicates.
-func BuildSuite(cluster *Cluster, db *ShadowDB, r *rand.Rand, randomCount int) []Scenario {
+// multi-NULL / collision / ON CONFLICT, and randomCount randomized
+// multi-index statements. Each scenario draws its choices from a Source of
+// its own, from seed.
+func BuildSuite(cluster *Cluster, db *ShadowDB, seed uint64, randomCount int) []Scenario {
 	ten := cluster.TargetTenant()
 	pTbl := cluster.Tables["p"]
 	cRefTbl := cluster.Tables["c_ref"]
@@ -61,6 +65,11 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, r *rand.Rand, randomCount int) [
 	pxVal := pRows[5].Values[pTbl.ColPos("x")]   // row id=40 (no dependents)
 	pu1Val := pRows[2].Values[pTbl.ColPos("u1")] // row id=10 (always non-null u1)
 
+	sources := 0
+	nextSource := func() *choice.Source {
+		sources++
+		return choice.FromSeed(seed*1_000_003 + uint64(sources))
+	}
 	makeSel := func(name string, s *StmtSpec, overlays ...*StmtSpec) Scenario {
 		if s.SQL == "" {
 			s.SQL = RenderSelectSQL(cluster, s)
@@ -83,6 +92,7 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, r *rand.Rand, randomCount int) [
 			PageMode:     s.PageMode,
 			PageSize:     s.PageSize,
 			IsReadOnly:   isReadOnly,
+			src:          nextSource(),
 		}
 	}
 
@@ -341,7 +351,7 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, r *rand.Rand, randomCount int) [
 
 	// --- 7. Randomized multi-index statements (AND/OR/NOT, Array, IN-subquery, Correlated subquery, DML) ---
 	for i := range randomCount {
-		suite = append(suite, generateRandomScenario(cluster, db, r, i))
+		suite = append(suite, GenerateScenario(cluster, FeatureRandom, i, nextSource(), fmt.Sprintf("rand_%02d", i)))
 	}
 
 	return suite
@@ -365,405 +375,16 @@ func makeFreshPRow(pTbl *TableDef, ten string, id int64, u1, u2 Value) []Value {
 	return row
 }
 
-// generateRandomScenario generates a randomized multi-index statement across p,
-// c_ref, and c_lead (covering AND, OR, NOT, Array has/has_any/has_all,
-// uncorrelated IN (SELECT ...), correlated subqueries, ORDER BY, LIMIT, UPDATE,
-// DELETE, covering projections, and optional overlay step).
-func generateRandomScenario(cluster *Cluster, db *ShadowDB, r *rand.Rand, idx int) Scenario {
-	ten := cluster.TargetTenant()
-	tables := []string{"p", "c_ref", "c_lead"}
-	tName := tables[r.IntN(len(tables))]
-	t := cluster.Tables[tName]
-
-	var stmt *StmtSpec
-	switch r.IntN(7) {
-	case 0, 1, 2, 3:
-		// Single-table SELECT / UPDATE / DELETE with rich boolean/array/index WHERE.
-		stmt = &StmtSpec{Table: tName}
-		if r.IntN(8) > 0 {
-			stmt.Where = genWhere(cluster, t, "", stmt, r, nil)
-		}
-		switch r.IntN(6) {
-		case 0:
-			stmt.Kind = StmtUpdate
-			stmt.IncV = true
-			stmt.SQL = "UPDATE " + tName + " SET v = v + 1"
-			if stmt.Where != nil {
-				stmt.SQL += " WHERE " + stmt.Where.SQL
-			}
-		case 1:
-			// Delete only on c_ref or c_lead so random deletes don't violate p's dependents.
-			if tName == "p" {
-				tName = "c_ref"
-				t = cluster.Tables[tName]
-				stmt = &StmtSpec{Table: tName}
-				if r.IntN(4) > 0 {
-					stmt.Where = genWhere(cluster, t, "", stmt, r, nil)
-				}
-			}
-			stmt.Kind = StmtDelete
-			stmt.SQL = "DELETE FROM " + tName
-			if stmt.Where != nil {
-				stmt.SQL += " WHERE " + stmt.Where.SQL
-			}
-		default:
-			stmt.Kind = StmtSelect
-			switch r.IntN(5) {
-			case 0:
-				stmt.Proj = ProjCount
-			case 1:
-				stmt.Proj = ProjPKOnly
-				stmt.ProjCols = slices.Clone(t.PK)
-			case 2:
-				stmt.Proj = ProjCoveredReverseOrUnique
-				stmt.ProjCols = []int{t.ExtraScalars[0]}
-			default:
-				stmt.Proj = ProjAll
-			}
-			// Optional ORDER BY on PK or indexed scalar column.
-			switch r.IntN(4) {
-			case 0:
-				ordCol := t.ExtraScalars[r.IntN(len(t.ExtraScalars))]
-				desc := r.IntN(2) == 0
-				nf := desc
-				explicitNF := r.IntN(2) == 0
-				if explicitNF {
-					nf = r.IntN(2) == 0
-				}
-				stmt.OrderBy = []SortKey{{Col: ordCol, Desc: desc, NullsFirst: nf, ExplicitNF: explicitNF}}
-			case 1:
-				if t.Columns[t.PK[0]].RefTarget == "" {
-					stmt.OrderBy = []SortKey{{Col: t.PK[0]}}
-				}
-			}
-			if stmt.Where != nil && stmt.Proj != ProjCount && r.IntN(3) == 0 {
-				stmt.Limit = 1 + r.IntN(2)
-			}
-			stmt.SQL = RenderSelectSQL(cluster, stmt)
-		}
-
-	case 4:
-		// Uncorrelated col IN (SELECT ...) dynamic bitmap narrowing on p or c_ref.
-		aName := "p"
-		if r.IntN(2) == 0 {
-			aName = "c_ref"
-		}
-		aTbl := cluster.Tables[aName]
-		bName := "p"
-		if r.IntN(2) == 0 {
-			bName = "c_ref"
-		}
-		bTbl := cluster.Tables[bName]
-		// Find matching scalar column kind pair between aTbl indexed scalar and bTbl.
-		aCol, bCol := -1, -1
-		for _, ac := range aTbl.ExtraScalars {
-			for bc, col := range bTbl.Columns {
-				if col.IsTenant || col.Kind == StringArray || col.RefTarget != "" {
-					continue
-				}
-				if aTbl.Columns[ac].Kind == col.Kind && aTbl.Columns[ac].NominalType == col.NominalType {
-					aCol, bCol = ac, bc
-					break
-				}
-			}
-			if aCol >= 0 {
-				break
-			}
-		}
-		if aCol < 0 {
-			aTbl, bTbl = cluster.Tables["p"], cluster.Tables["p"]
-			aName, bName = "p", "p"
-			aCol, bCol = aTbl.ColPos("x"), bTbl.ColPos("x")
-		}
-		stmt = &StmtSpec{Kind: StmtSelect, Table: aName, Alias: "a", Proj: ProjAll}
-		subWhere := genWhere(cluster, bTbl, "b", stmt, r, nil)
-		inSQL := "a." + aTbl.Columns[aCol].Name + " IN (SELECT b." + bTbl.Columns[bCol].Name + " FROM " + bName + " AS b WHERE " + subWhere.SQL + ")"
-		inExpr := &Expr{
-			Kind: ExprInQuery,
-			Col:  aCol,
-			InQuery: &InQuerySpec{
-				SubTable: bName,
-				SubAlias: "b",
-				SubCol:   bCol,
-				SubWhere: subWhere,
-			},
-			SQL: inSQL,
-		}
-		if r.IntN(3) == 0 {
-			inExpr = &Expr{Kind: ExprNot, Children: []*Expr{inExpr}, SQL: "NOT (" + inSQL + ")"}
-		}
-		if aTbl.TagsCol >= 0 && r.IntN(2) == 0 {
-			arrExpr := genArrayLeaf(aTbl, "a", stmt, r)
-			inExpr = &Expr{Kind: ExprAnd, Children: []*Expr{inExpr, arrExpr}, SQL: inExpr.SQL + " AND " + arrExpr.SQL}
-		}
-		stmt.Where = inExpr
-		stmt.SQL = RenderSelectSQL(cluster, stmt)
-
-	case 5:
-		// Correlated subquery SELECT * FROM a AS a WHERE <outer> AND (SELECT count(*) FROM b AS b WHERE <sub>) >= 0.
-		aTbl := cluster.Tables["p"]
-		bTbl := cluster.Tables["c_ref"]
-		if r.IntN(2) == 0 {
-			aTbl, bTbl = bTbl, aTbl
-		}
-		stmt = &StmtSpec{
-			Kind:     StmtSelectCorrSub,
-			Table:    aTbl.Name,
-			Alias:    "a",
-			Proj:     ProjAll,
-			SubTable: bTbl.Name,
-			SubAlias: "b",
-		}
-		stmt.Where = genWhere(cluster, aTbl, "a", stmt, r, nil)
-		stmt.SubWhere = genWhere(cluster, bTbl, "b", stmt, r, aTbl)
-		stmt.SQL = RenderSelectSQL(cluster, stmt)
-
-	default:
-		// Array(STRING) bitmap predicate with AND / OR / NOT.
-		aName := "p"
-		if r.IntN(2) == 0 {
-			aName = "c_ref"
-		}
-		aTbl := cluster.Tables[aName]
-		stmt = &StmtSpec{Kind: StmtSelect, Table: aName, Proj: ProjPKOnly, ProjCols: slices.Clone(aTbl.PK)}
-		arr := genArrayLeaf(aTbl, "", stmt, r)
-		if r.IntN(3) == 0 {
-			arr = &Expr{Kind: ExprNot, Children: []*Expr{arr}, SQL: "NOT (" + arr.SQL + ")"}
-		}
-		if r.IntN(2) == 0 {
-			other := genScalarLeaf(aTbl, "", stmt, r, nil)
-			if r.IntN(2) == 0 {
-				arr = &Expr{Kind: ExprAnd, Children: []*Expr{arr, other}, SQL: "(" + arr.SQL + " AND " + other.SQL + ")"}
-			} else {
-				arr = &Expr{Kind: ExprOr, Children: []*Expr{arr, other}, SQL: "(" + arr.SQL + " OR " + other.SQL + ")"}
-			}
-		}
-		stmt.Where = arr
-		stmt.SQL = RenderSelectSQL(cluster, stmt)
-	}
-
-	_ = db
-	return Scenario{
-		Name:       fmt.Sprintf("rand_%02d_%s", idx, stmt.Table),
-		Tenant:     ten,
-		Target:     *PlanStmt(cluster, stmt),
-		IsReadOnly: stmt.Kind == StmtSelect || stmt.Kind == StmtSelectCorrSub,
-	}
-}
-
-func genWhere(cluster *Cluster, t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand, outerTbl *TableDef) *Expr {
-	_ = cluster
-	n := 1 + r.IntN(2)
-	if r.IntN(4) == 0 {
-		return genBoolExpr(t, alias, stmt, r, outerTbl, 2)
-	}
-	if n == 1 {
-		return genBoolExpr(t, alias, stmt, r, outerTbl, 1)
-	}
-	left := genBoolExpr(t, alias, stmt, r, outerTbl, 1)
-	right := genBoolExpr(t, alias, stmt, r, outerTbl, 1)
-	return chainExpr(ExprAnd, left, right)
-}
-
-func chainExpr(kind ExprKind, a, b *Expr) *Expr {
-	op := " AND "
-	if kind == ExprOr {
-		op = " OR "
-	}
-	var chs []*Expr
-	if a.Kind == kind {
-		chs = append(chs, a.Children...)
-	} else {
-		chs = append(chs, a)
-	}
-	if b.Kind == kind {
-		chs = append(chs, b.Children...)
-	} else {
-		chs = append(chs, b)
-	}
-	return &Expr{Kind: kind, Children: chs, SQL: "(" + a.SQL + op + b.SQL + ")"}
-}
-
-func genBoolExpr(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand, outerTbl *TableDef, depth int) *Expr {
-	if depth > 0 {
-		switch n := r.IntN(10); {
-		case n < 2:
-			sub := genBoolExpr(t, alias, stmt, r, outerTbl, depth-1)
-			return &Expr{Kind: ExprNot, Children: []*Expr{sub}, SQL: "NOT (" + sub.SQL + ")"}
-		case n < 4:
-			l := genBoolExpr(t, alias, stmt, r, outerTbl, depth-1)
-			rt := genBoolExpr(t, alias, stmt, r, outerTbl, depth-1)
-			return chainExpr(ExprOr, l, rt)
-		case n < 6:
-			l := genBoolExpr(t, alias, stmt, r, outerTbl, depth-1)
-			rt := genBoolExpr(t, alias, stmt, r, outerTbl, depth-1)
-			return chainExpr(ExprAnd, l, rt)
-		}
-	}
-	if t.TagsCol >= 0 && r.IntN(5) == 0 {
-		return genArrayLeaf(t, alias, stmt, r)
-	}
-	return genScalarLeaf(t, alias, stmt, r, outerTbl)
-}
-
-func genScalarLeaf(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand, outerTbl *TableDef) *Expr {
-	qual := func(c int) string {
-		if alias != "" {
-			return alias + "." + t.Columns[c].Name
-		}
-		return t.Columns[c].Name
-	}
-	// Candidate scalar columns (PK, indexed scalars, uniques, unindexed v; skip REF for range ops).
-	var cols []int
-	for i, c := range t.Columns {
-		if c.IsTenant || c.Kind == StringArray || i == t.PadCol || c.RefTarget != "" {
-			continue
-		}
-		cols = append(cols, i)
-	}
-	// Bias toward indexed scalars and PK/unique columns.
-	col := cols[r.IntN(len(cols))]
-	if len(t.ExtraScalars) > 0 && r.IntN(2) == 0 {
-		col = t.ExtraScalars[r.IntN(len(t.ExtraScalars))]
-	}
-	k := t.Columns[col].Kind
-	cname := qual(col)
-
-	pickOp := func() Operand {
-		if outerTbl != nil && r.IntN(3) == 0 {
-			var match []int
-			for oc, c := range outerTbl.Columns {
-				if !c.IsTenant && c.Kind == k && oc != outerTbl.PadCol && c.RefTarget == "" && c.NominalType == t.Columns[col].NominalType {
-					match = append(match, oc)
-				}
-			}
-			if len(match) > 0 {
-				oc := match[r.IntN(len(match))]
-				return corrOp("a."+outerTbl.Columns[oc].Name, oc)
-			}
-		}
-		switch r.IntN(16) {
-		case 0:
-			return fixedOp("NULL", NullVal(k))
-		case 1, 2:
-			v := SeedDomains[k][r.IntN(len(SeedDomains[k]))]
-			stmt.Params = append(stmt.Params, v)
-			return fixedOp("$p"+strconv.Itoa(len(stmt.Params)), v)
-		case 3, 4, 5:
-			v := ProbeConstants[k][r.IntN(len(ProbeConstants[k]))]
-			return fixedOp(v.SQL(), v)
-		default:
-			v := SeedDomains[k][r.IntN(len(SeedDomains[k]))]
-			return fixedOp(v.SQL(), v)
-		}
-	}
-
-	switch r.IntN(12) {
-	case 0, 1, 2:
-		o := pickOp()
-		return &Expr{Kind: ExprEq, Col: col, Op: o, SQL: cname + " = " + o.SQL}
-	case 3, 4:
-		n := 1 + r.IntN(3)
-		ops := make([]Operand, n)
-		ss := make([]string, n)
-		for i := range n {
-			ops[i] = pickOp()
-			ss[i] = ops[i].SQL
-		}
-		return &Expr{Kind: ExprIn, Col: col, Ops: ops, SQL: cname + " IN (" + strings.Join(ss, ", ") + ")"}
-	case 5, 6, 7:
-		type rop struct {
-			sym   string
-			lower bool
-			incl  bool
-		}
-		rops := []rop{{"<", false, false}, {"<=", false, true}, {">", true, false}, {">=", true, true}}
-		ch := rops[r.IntN(len(rops))]
-		o := pickOp()
-		return &Expr{
-			Kind:   ExprRange,
-			Col:    col,
-			Bounds: []RangeBound{{Op: o, Lower: ch.lower, Inclusive: ch.incl}},
-			SQL:    cname + " " + ch.sym + " " + o.SQL,
-		}
-	case 8:
-		lo, hi := pickOp(), pickOp()
-		return &Expr{
-			Kind: ExprBetween,
-			Col:  col,
-			Bounds: []RangeBound{
-				{Op: lo, Lower: true, Inclusive: true},
-				{Op: hi, Lower: false, Inclusive: true},
-			},
-			SQL: cname + " BETWEEN " + lo.SQL + " AND " + hi.SQL,
-		}
-	case 9:
-		return &Expr{Kind: ExprIsNull, Col: col, SQL: cname + " IS NULL"}
-	case 10:
-		o := pickOp()
-		return &Expr{Kind: ExprNeq, Col: col, Op: o, SQL: cname + " != " + o.SQL}
-	default:
-		return &Expr{Kind: ExprIsNotNull, Col: col, SQL: cname + " IS NOT NULL"}
-	}
-}
-
-func genArrayLeaf(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand) *Expr {
-	col := t.TagsCol
-	cname := t.Columns[col].Name
-	if alias != "" {
-		cname = alias + "." + cname
-	}
-	pickElem := func() Operand {
-		if r.IntN(8) == 0 {
-			return fixedOp("NULL", NullVal(String))
-		}
-		v := StrVal(TagConstants[r.IntN(len(TagConstants))])
-		if r.IntN(4) == 0 {
-			stmt.Params = append(stmt.Params, v)
-			return fixedOp("$p"+strconv.Itoa(len(stmt.Params)), v)
-		}
-		return fixedOp(v.SQL(), v)
-	}
-	pickArr := func() Operand {
-		var v Value
-		switch r.IntN(4) {
-		case 0:
-			v = ArrVal()
-		case 1:
-			v = ArrVal(TagConstants[r.IntN(len(TagConstants))])
-		default:
-			v = ArrVal(TagConstants[r.IntN(len(TagConstants))], TagConstants[r.IntN(len(TagConstants))])
-		}
-		if r.IntN(4) == 0 {
-			stmt.Params = append(stmt.Params, v)
-			return fixedOp("$p"+strconv.Itoa(len(stmt.Params)), v)
-		}
-		return fixedOp(v.SQL(), v)
-	}
-
-	switch r.IntN(4) {
-	case 0:
-		o := pickElem()
-		return &Expr{Kind: ExprHas, Col: col, Op: o, SQL: "has(" + cname + ", " + o.SQL + ")"}
-	case 1:
-		o := pickArr()
-		return &Expr{Kind: ExprHasAny, Col: col, Op: o, SQL: "has_any(" + cname + ", " + o.SQL + ")"}
-	case 2:
-		o := pickArr()
-		return &Expr{Kind: ExprHasAll, Col: col, Op: o, SQL: "has_all(" + cname + ", " + o.SQL + ")"}
-	default:
-		o := pickArr()
-		return &Expr{Kind: ExprArrEq, Col: col, Op: o, SQL: cname + " = " + o.SQL}
-	}
-}
-
 // SynthesizeProbes generates targeted BoundaryProbes for sc against db given
 // Tx A's shadow execution txARes, systematically covering every applicable
 // BoundaryRole (covering scans, PK-move with/without PK proj, 4-point page
 // boundaries + UNIQUE lookahead non-key update, REF visited/unvisited/NULL/
 // terminal-PK, checkNoLink match/±1/NULL, UNIQUE multi-NULL/collision/upsert,
 // empty-chunk phantom, TRUNCATE, all 5 adjacent tenants, and general in/out).
-func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxShadowResult, r *rand.Rand) []BoundaryProbe {
+//
+// It draws its choices from the Source of sc, after the choices of the
+// statement of sc.
+func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxShadowResult) []BoundaryProbe {
 	ten := sc.Tenant
 	target := sc.Target
 	stmt := target.Spec
@@ -914,6 +535,29 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		if pt.PastStopRow != nil {
 			addProbe(RolePagePastStop, "update existing row past page stop", makeUnindexedUpdate(t, ten, *pt.PastStopRow))
 		}
+		// A page in the order of an index whose WHERE narrows the column of
+		// the index reads the entries of the narrowed values alone: a row
+		// whose value of the column moves between two values out of them
+		// does not conflict.
+		if pt.PlanKind == PlanBitmap && !pt.OrderByPK && pt.OrderIndexName != "" {
+			for _, row := range db.Table(ten, t.Name).Rows {
+				next := slices.Clone(row.Values)
+				next[pt.OrderCol] = OutOfDomainValue(t.Columns[pt.OrderCol].Kind, 6)
+				oldPK := ExtractPK(t, row.Values)
+				m := Mutation{
+					Kind: MutUpdateIndexedCol, Tenant: ten, Table: t.Name,
+					SQLs: []string{BuildUpdateSQL(t, oldPK, []int{pt.OrderCol}, next)}, OldPK: oldPK, NewValues: next,
+				}
+				fp, err := db.Clone().ApplyMutation(m)
+				if err != nil {
+					continue
+				}
+				if PredictConflict(txARes, fp, RoleRangeOut, ExactPhysical, false).Verdict == MustNotConflict {
+					addProbe(RoleRangeOut, "update the order column of a row out of the page", m)
+					break
+				}
+			}
+		}
 		// Also synthesize a dense +1 key past lookahead on PK/UNIQUE!
 		if pt.PlanKind == PlanPK && pt.LookaheadRow != nil && t.Name == "p" && !pt.Reverse && pt.KeyOrder == KeyOrderForward {
 			lpk := ExtractPK(t, pt.LookaheadRow.Values)[0]
@@ -1041,7 +685,7 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 	}
 
 	// --- 8. All 5 Adversarial Adjacent-Tenant probes (ModeTenanted) ---
-	if cluster.Mode == ModeTenanted && (sc.Name == "proj_all_bitmap" || sc.Name == "page_pk_fwd_first" || sc.Name == "proj_ref_1hop" || sc.Name == "clead_pk_prefix" || sc.Name == "unique_nonnull_insert") {
+	if cluster.Mode == ModeTenanted && (stmt.CrossTenant || sc.Name == "proj_all_bitmap" || sc.Name == "page_pk_fwd_first" || sc.Name == "proj_ref_1hop" || sc.Name == "clead_pk_prefix" || sc.Name == "unique_nonnull_insert") {
 		for _, nt := range cluster.Tenants.Neighbors() {
 			nRows := db.Table(nt.ID, t.Name).Rows
 			if len(nRows) > 0 {
@@ -1051,9 +695,53 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		}
 	}
 
-	// --- 9. General RangeIn / RangeOut / Delete probes (for randomized & multi-index scenarios) ---
-	if len(probes) == 0 || strings.HasPrefix(sc.Name, "rand_") || sc.Name == "overlay_min_step_attr" || sc.Name == "clead_pk_prefix" {
-		synthGeneralProbes(cluster, db, sc, txARes, r, addProbe)
+	// --- 9. Columns that only the omitted OPTIONAL items read ---
+	if cols := omittedOnlyCols(t, stmt); len(cols) > 0 {
+		// Update a row that the statement returns, or else the first row.
+		rows := db.Table(ten, t.Name).Rows
+		var row *ShadowRow
+		for i := range rows {
+			if stmt.Where.Eval(rows[i].Values, nil, nil) == TruthTrue {
+				row = &rows[i]
+				break
+			}
+		}
+		if row == nil && len(rows) > 0 {
+			row = &rows[0]
+		}
+		for _, col := range cols {
+			if row == nil {
+				break
+			}
+			next := slices.Clone(row.Values)
+			kind := MutUpdateUnindexed
+			_, indexed := t.BitmapIndexOn(col)
+			switch {
+			case col == t.TagsCol:
+				next[col] = ArrVal("z_none")
+				kind = MutUpdateIndexedCol
+			case indexed:
+				next[col] = OutOfDomainValue(t.Columns[col].Kind, 4)
+				kind = MutUpdateIndexedCol
+			case slices.ContainsFunc(t.Uniques, func(u UniqueDef) bool { return slices.Contains(u.Columns, col) }):
+				next[col] = OutOfDomainValue(t.Columns[col].Kind, 4)
+				kind = MutUpdateUniqueCol
+			case t.Columns[col].Kind == Int64:
+				next[col] = IntVal(row.Values[col].Int + 1)
+			default:
+				next[col] = OutOfDomainValue(t.Columns[col].Kind, 4)
+			}
+			oldPK := ExtractPK(t, row.Values)
+			addProbe(RoleOptionalOmittedColumn, "update "+t.Columns[col].Name+", which only omitted OPTIONAL items read", Mutation{
+				Kind: kind, Tenant: ten, Table: t.Name,
+				SQLs: []string{BuildUpdateSQL(t, oldPK, []int{col}, next)}, OldPK: oldPK, NewValues: next,
+			})
+		}
+	}
+
+	// --- 10. General RangeIn / RangeOut / Delete probes (for randomized & multi-index scenarios) ---
+	if len(probes) == 0 || sc.Feature != FeatureFixed || sc.Name == "overlay_min_step_attr" || sc.Name == "clead_pk_prefix" {
+		synthGeneralProbes(cluster, db, sc, txARes, addProbe)
 	}
 
 	return probes
@@ -1064,9 +752,9 @@ func synthGeneralProbes(
 	db *ShadowDB,
 	sc *Scenario,
 	txARes *TxShadowResult,
-	r *rand.Rand,
 	addProbe func(BoundaryRole, string, Mutation),
 ) {
+	src := sc.src
 	ten := sc.Tenant
 	t := cluster.Tables[sc.Target.Spec.Table]
 	rows := db.Table(ten, t.Name).Rows
@@ -1084,10 +772,9 @@ func synthGeneralProbes(
 		})
 		// 2. Update one indexed scalar col (x/y/z) or tags.
 		if len(t.ExtraScalars) > 0 {
-			col := t.ExtraScalars[r.IntN(len(t.ExtraScalars))]
+			col := choice.Pick(src, t.ExtraScalars)
 			nextI := slices.Clone(row.Values)
-			dom := SeedDomains[t.Columns[col].Kind]
-			nv := dom[r.IntN(len(dom))]
+			nv := choice.Pick(src, SeedDomains[t.Columns[col].Kind])
 			if nv.Equal(row.Values[col]) {
 				nv = OutOfDomainValue(t.Columns[col].Kind, 7)
 			}
@@ -1097,9 +784,30 @@ func synthGeneralProbes(
 				SQLs: []string{BuildUpdateSQL(t, oldPK, []int{col}, nextI)}, OldPK: oldPK, NewValues: nextI,
 			})
 		}
+		// 2b. Update the UNIQUE column and the unindexed w of a table
+		// without a bitmap index.
+		if len(t.Indexes) == 0 && len(t.Uniques) > 0 {
+			col := t.Uniques[0].Columns[0]
+			nextU := slices.Clone(row.Values)
+			nextU[col] = OutOfDomainValue(t.Columns[col].Kind, 7)
+			cands = append(cands, Mutation{
+				Kind: MutUpdateUniqueCol, Tenant: ten, Table: t.Name,
+				SQLs: []string{BuildUpdateSQL(t, oldPK, []int{col}, nextU)}, OldPK: oldPK, NewValues: nextU,
+			})
+			if w := t.ColPos("w"); w >= 0 {
+				nextW := slices.Clone(row.Values)
+				nextW[w] = choice.Pick(src, SeedDomains[t.Columns[w].Kind])
+				if !nextW[w].Equal(row.Values[w]) {
+					cands = append(cands, Mutation{
+						Kind: MutUpdateUnindexed, Tenant: ten, Table: t.Name,
+						SQLs: []string{BuildUpdateSQL(t, oldPK, []int{w}, nextW)}, OldPK: oldPK, NewValues: nextW,
+					})
+				}
+			}
+		}
 		if t.TagsCol >= 0 {
 			nextT := slices.Clone(row.Values)
-			nextT[t.TagsCol] = randomTagArray(r, TagConstants)
+			nextT[t.TagsCol] = drawTagArray(src, TagConstants)
 			if !nextT[t.TagsCol].Equal(row.Values[t.TagsCol]) {
 				cands = append(cands, Mutation{
 					Kind: MutUpdateIndexedCol, Tenant: ten, Table: t.Name,
@@ -1123,12 +831,17 @@ func synthGeneralProbes(
 			ins = makeFreshCRefRow(t, ten, OutOfDomainValue(t.Columns[t.ColPos("k0")].Kind, 8+attempt), OutOfDomainValue(t.Columns[t.ColPos("k1")].Kind, 8+attempt), NullVal(Int64))
 		case "c_lead":
 			ins = makeFreshCLeadRow(t, ten, 50, 80+int64(attempt))
+		case "nb":
+			u := NullVal(t.Columns[t.ColPos("u")].Kind)
+			if attempt == 1 {
+				u = OutOfDomainValue(u.Kind, 9)
+			}
+			ins = makeFreshNBRow(t, ten, 80+int64(attempt), u)
 		}
 		if ins != nil {
 			for _, col := range t.ExtraScalars {
 				if attempt == 0 {
-					dom := SeedDomains[t.Columns[col].Kind]
-					ins[col] = dom[r.IntN(len(dom))]
+					ins[col] = choice.Pick(src, SeedDomains[t.Columns[col].Kind])
 				} else {
 					ins[col] = OutOfDomainValue(t.Columns[col].Kind, 9)
 				}
@@ -1146,23 +859,30 @@ func synthGeneralProbes(
 		}
 	}
 
-	// Pick up to 1 conflicting and 1 non-conflicting probe from candidates.
-	var gotIn, gotOut bool
+	// Pick up to 1 conflicting and 1 non-conflicting probe from the
+	// candidates that write a key or an index entry of the scan, and as many
+	// from the others.
+	type group struct{ in, out bool }
+	var groups [2]group
 	for _, m := range cands {
-		if gotIn && gotOut {
-			break
+		g := &groups[0]
+		if m.Kind == MutUpdateIndexedCol || m.Kind == MutUpdateUniqueCol || m.Kind == MutInsert {
+			g = &groups[1]
+		}
+		if g.in && g.out {
+			continue
 		}
 		fp, err := db.Clone().ApplyMutation(m)
 		if err != nil {
 			continue
 		}
 		pred := PredictConflict(txARes, fp, RoleRangeIn, ExactPhysical, false)
-		if pred.Verdict == MustConflict && !gotIn {
+		if pred.Verdict == MustConflict && !g.in {
 			addProbe(RoleRangeIn, "general in-range "+m.Kind.String(), m)
-			gotIn = true
-		} else if pred.Verdict == MustNotConflict && !gotOut {
+			g.in = true
+		} else if pred.Verdict == MustNotConflict && !g.out {
 			addProbe(RoleRangeOut, "general out-of-range "+m.Kind.String(), m)
-			gotOut = true
+			g.out = true
 		}
 	}
 }
@@ -1195,4 +915,52 @@ func makeFreshCLeadRow(t *TableDef, ten string, parent, seq int64) []Value {
 	row[t.ColPos("v")] = IntVal(1)
 	row[t.ColPos("pad")] = StrVal("clead")
 	return row
+}
+
+func makeFreshNBRow(t *TableDef, ten string, id int64, u Value) []Value {
+	row := make([]Value, len(t.Columns))
+	if t.HasTenant {
+		row[t.TenantCol] = StrVal(ten)
+	}
+	row[t.ColPos("id")] = IntVal(id)
+	row[t.ColPos("u")] = u
+	row[t.ColPos("w")] = NullVal(t.Columns[t.ColPos("w")].Kind)
+	row[t.ColPos("v")] = IntVal(1)
+	row[t.ColPos("pad")] = StrVal("nb")
+	return row
+}
+
+// omittedOnlyCols returns the columns of t, outside its key, that only the
+// OPTIONAL items of the WHERE of stmt that the request omits read.
+func omittedOnlyCols(t *TableDef, stmt *StmtSpec) []int {
+	omitted := map[int]bool{}
+	for _, x := range topLevelTerms(stmt.Where) {
+		if x.Kind == ExprOptional && x.Omitted {
+			x.Children[0].usedCols(omitted)
+		}
+	}
+	if len(omitted) == 0 || stmt.Proj == ProjAll {
+		return nil
+	}
+	read := map[int]bool{}
+	stmt.Where.usedCols(read)
+	for _, c := range stmt.ProjCols {
+		read[c] = true
+	}
+	if stmt.Proj == ProjGroupByBarrier {
+		read[stmt.GroupCol] = true
+	}
+	for _, k := range stmt.OrderBy {
+		if k.Col >= 0 {
+			read[k.Col] = true
+		}
+	}
+	var out []int
+	for col := range omitted {
+		if !read[col] && !t.IsPKCol(col) && col != t.TenantCol {
+			out = append(out, col)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

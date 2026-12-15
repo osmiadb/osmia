@@ -252,12 +252,14 @@ func (t *TableDef) SelectAllSQL() string {
 //   - c_lead: PK-leading REF child (composite PK (parent, seq) with KeyLeads==true
 //     -> checkNoLink uses key_type='PRIMARY_KEY', INDEX(x), v, pad)
 //   - log:    write-anchor table (id INT64)
+//   - nb:     a table without a bitmap index (PRIMARY KEY (id), Nullable
+//     UNIQUE u_nb(u), unindexed Nullable w, v, pad)
 type Cluster struct {
 	Seed       uint64
 	Mode       Mode
 	Tenants    TenantCluster
 	Tables     map[string]*TableDef
-	TableOrder []string // creation order: p, c_ref, c_lead, log
+	TableOrder []string // creation order: p, c_ref, c_lead, log, nb
 }
 
 // NewCluster builds a deterministic relational Cluster for seed and mode.
@@ -401,6 +403,29 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 		PadCol:    -1,
 	}
 
+	// 5. Table nb without a bitmap index: a PRIMARY KEY and a UNIQUE
+	// constraint alone narrow its reads.
+	nbCols, nbTen := addTenant([]ColumnDef{
+		{Name: "id", Kind: Int64},
+		{Name: "u", Kind: kU1, Nullable: true},
+		{Name: "w", Kind: kZ, Nullable: true},
+		{Name: "v", Kind: Int64},
+		{Name: "pad", Kind: String},
+	})
+	nbTbl := &TableDef{
+		Name:      "nb",
+		HasTenant: hasTenant,
+		TenantCol: nbTen,
+		Columns:   nbCols,
+		PK:        []int{off + 0},
+		Uniques: []UniqueDef{
+			{Name: "u_nb", Columns: []int{off + 1}},
+		},
+		TagsCol: -1,
+		VCol:    off + 3,
+		PadCol:  off + 4,
+	}
+
 	// Incoming links on p in table-creation order (p -> c_ref -> c_lead), matching
 	// catalog.Table.IncomingLinks sorted by (Table ObjectID, Column ID).
 	pTbl.Incoming = []IncomingLinkDef{
@@ -418,8 +443,9 @@ func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 			"c_ref":  cRefTbl,
 			"c_lead": cLeadTbl,
 			"log":    logTbl,
+			"nb":     nbTbl,
 		},
-		TableOrder: []string{"p", "c_ref", "c_lead", "log"},
+		TableOrder: []string{"p", "c_ref", "c_lead", "log", "nb"},
 	}
 }
 
@@ -480,7 +506,7 @@ type SeedSQL struct {
 // (e.g. 20 -> 10 -> 0 -> NULL), at least one parent row (50) has zero
 // incoming dependents (ready for checkNoLink DELETE/PK-move probes), and both
 // NULL and non-NULL UNIQUE values exist.
-func (c *Cluster) SeedDB(r *rand.Rand) (*ShadowDB, []SeedSQL) {
+func (c *Cluster) SeedDB() (*ShadowDB, []SeedSQL) {
 	db := NewShadowDB(c)
 	var batches []SeedSQL
 
@@ -506,12 +532,11 @@ func (c *Cluster) SeedDB(r *rand.Rand) (*ShadowDB, []SeedSQL) {
 		return StrVal(strings.Repeat(string(rune('a'+i%6)), 8+(i%4)*12))
 	}
 
-	for ti, ten := range c.AllTenants() {
+	for _, ten := range c.AllTenants() {
 		var sqls []string
 		// Keep identical logical keys across Target and all 5 neighbor tenants so
 		// adversarial neighbor-tenant probes hit exact same keys in adjacent buckets/prefixes!
 		tr := rand.New(rand.NewPCG(c.Seed+1001, 42))
-		_ = ti
 
 		// Seed p rows.
 		u1Domain := SeedDomains[pTbl.Columns[pTbl.ColPos("u1")].Kind]
@@ -633,8 +658,36 @@ func (c *Cluster) SeedDB(r *rand.Rand) (*ShadowDB, []SeedSQL) {
 			sqls = append(sqls, cLeadTbl.InsertSQL(row))
 		}
 
+		// Seed nb rows: gapped keys, NULL and distinct UNIQUE values, and
+		// NULL and repeated values of the unindexed w.
+		nbTbl := c.Tables["nb"]
+		nbUDom := SeedDomains[nbTbl.Columns[nbTbl.ColPos("u")].Kind]
+		nbWDom := SeedDomains[nbTbl.Columns[nbTbl.ColPos("w")].Kind]
+		for i, id := range []int64{-10, 0, 10, 20, 30} {
+			row := make([]Value, len(nbTbl.Columns))
+			if nbTbl.HasTenant {
+				row[nbTbl.TenantCol] = StrVal(ten)
+			}
+			row[nbTbl.ColPos("id")] = IntVal(id)
+			if i == 1 || i == 3 {
+				row[nbTbl.ColPos("u")] = NullVal(nbUDom[0].Kind)
+			} else {
+				row[nbTbl.ColPos("u")] = nbUDom[i/2]
+			}
+			if i%2 == 0 {
+				row[nbTbl.ColPos("w")] = nbWDom[(i/2)%2]
+			} else {
+				row[nbTbl.ColPos("w")] = NullVal(nbWDom[0].Kind)
+			}
+			row[nbTbl.ColPos("v")] = IntVal(int64(i * 7))
+			row[nbTbl.ColPos("pad")] = makePad(i + 1)
+			if _, err := db.InsertRow(ten, "nb", row); err != nil {
+				panic(fmt.Sprintf("seed nb row %d: %v", i, err))
+			}
+			sqls = append(sqls, nbTbl.InsertSQL(row))
+		}
+
 		batches = append(batches, SeedSQL{Tenant: ten, SQLs: sqls})
 	}
-	_ = r
 	return db, batches
 }

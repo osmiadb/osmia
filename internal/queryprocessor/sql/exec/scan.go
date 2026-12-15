@@ -847,69 +847,18 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	}
 
-	if bp.Where == nil {
-		// Priority 3b ORDER BY-only bitmap scan walks 0x00 in order without a
-		// per-page byte cutoff.
-		oc := bp.OrderBy[0]
-		var extraNull *access.BitmapExpr
-		if bp.ExtraNullWhere != nil {
-			extraNull, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
-			if err != nil {
-				return err
-			}
-		}
-		opts := access.BitmapPageOptions{
-			OrderIndexID:   oc.Key.ID,
-			Desc:           oc.Desc,
-			NullsFirst:     oc.NullsFirst,
-			PKDesc:         bp.OrderPKDesc,
-			ExtraNullWhere: extraNull,
-			ScanLimit:      access.PageScanNoLimit,
-			OrderSource:    oc.Source,
-			RowSource:      oc.Source,
-			Columns:        s.ColumnsIn(env),
-		}
-		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
-			more, err := fn(row, size)
-			if err != nil || !more {
-				return access.PageStop, err
-			}
-			if err := r.acct.Pass(0); err != nil {
-				return access.PageStop, err
-			}
-			return access.PageContinue, nil
-		})
-		return err
-	}
-
-	if bp.ExtraNullWhere != nil && len(bp.OrderBy) == 1 {
-		// Nullable composite PK-shortcut ORDER BY (e.g. ORDER BY s.ms.p_id):
-		// keep WHERE predicates on oc.Key in remWhere so rows with
-		// (p_id = X, m_id IS NULL) are still visited in the merged NULL phase.
-		oc := bp.OrderBy[0]
-		var whereExpr *access.BitmapExpr
-		if where != nil {
-			if whereExpr, err = r.evalBitmapExpr(where, left, env, getAcct, rowSource, baseHasBM); err != nil {
-				return err
-			}
-		}
-		remWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
-		extraNull, err := r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
-		if err != nil {
+	if len(bp.OrderBy) > 0 {
+		// A scan in the order of bitmap indexes, without a per-page byte
+		// cutoff, taking the rows that a Limit above it wants.
+		opts, scope, empty, err := r.bitmapOrderOptions(s, left, env, false)
+		defer scope.release()
+		if err != nil || empty {
 			return err
 		}
-		opts := access.BitmapPageOptions{
-			OrderIndexID:   oc.Key.ID,
-			Desc:           oc.Desc,
-			NullsFirst:     oc.NullsFirst,
-			PKDesc:         bp.OrderPKDesc,
-			Where:          remWhere,
-			LazyLinks:      lazyLinks,
-			ExtraNullWhere: extraNull,
-			ScanLimit:      access.PageScanNoLimit,
-			OrderSource:    oc.Source,
-			RowSource:      oc.Source,
-			Columns:        s.ColumnsIn(env),
+		opts.ScanLimit = access.PageScanNoLimit
+		opts.Columns = s.ColumnsIn(env)
+		if w, ok := r.wants[s]; ok {
+			opts.Want, opts.Residual = w.n, w.residual
 		}
 		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
@@ -944,10 +893,6 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		localWhere = rest
 	}
 
-	orderCols := make([]scanplan.OrderCol[catalog.ReadSource], len(bp.OrderBy))
-	for i, oc := range bp.OrderBy {
-		orderCols[i] = scanplan.MapOrderCol(oc, readSource)
-	}
 	if localWhere == nil && len(lazyLinks) == 0 && !bp.OrderByPK {
 		// A run that omits each term of WHERE reads every live row.
 		localWhere = &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: rowSource}
@@ -955,7 +900,6 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	opts := access.BitmapScanOptions{
 		Where:       localWhere,
 		LazyLinks:   lazyLinks,
-		OrderBy:     orderCols,
 		OrderByPK:   bp.OrderByPK,
 		OrderPKDesc: bp.OrderPKDesc,
 		PKRange:     pkRangeVal,

@@ -60,6 +60,9 @@ const (
 	SpanBitmapRevPoint
 	SpanRowIDMapPoint
 	SpanRowIDMapAll
+	// SpanBitmapRevSet is the reverse bitmap read of the 0x01 entries of
+	// the rows of RowIDs.
+	SpanBitmapRevSet
 )
 
 // UniqueBound represents a prefix or full entry key bound (Vals, optional PK)
@@ -106,6 +109,9 @@ type ReadSpan struct {
 	// SpanBitmapRevPoint / SpanRowIDMapPoint:
 	RowID uint64
 
+	// SpanBitmapRevSet:
+	RowIDs map[uint64]bool
+
 	// IsLookaheadEntry is true when this span was extended specifically for a
 	// 1-entry raw pagination lookahead.
 	IsLookaheadEntry bool
@@ -120,7 +126,7 @@ func (rs ReadSpan) KeySpace() KeySpaceKind {
 		return KSUnique
 	case SpanBitmapFwdValue, SpanBitmapFwdRange:
 		return KSBitmapFwd
-	case SpanBitmapRevPoint:
+	case SpanBitmapRevPoint, SpanBitmapRevSet:
 		return KSBitmapRev
 	case SpanRowIDMapPoint, SpanRowIDMapAll:
 		return KSRowIDMap
@@ -214,6 +220,9 @@ func (rs ReadSpan) MatchesWriteKey(wk WriteKey) bool {
 
 	case SpanBitmapRevPoint:
 		return rs.IndexName == wk.IndexName && rs.RowID == wk.RowID
+
+	case SpanBitmapRevSet:
+		return rs.IndexName == wk.IndexName && rs.RowIDs[wk.RowID]
 
 	case SpanRowIDMapPoint:
 		return rs.RowID == wk.RowID
@@ -355,7 +364,7 @@ func (rr *readRecorder) add(rs ReadSpan) {
 	rs.StepIndex = rr.step
 	// Point reads are never deduplicated in txn.readSet; range reads are deduplicated
 	// per statement. Keeping exact key signature mirrors txn.readSet.span.
-	if rs.Kind != SpanTableRowPoint && rs.Kind != SpanBitmapRevPoint && rs.Kind != SpanRowIDMapPoint {
+	if rs.Kind != SpanTableRowPoint && rs.Kind != SpanBitmapRevPoint && rs.Kind != SpanRowIDMapPoint && rs.Kind != SpanBitmapRevSet {
 		sig := spanSignature(rs)
 		if rr.seen == nil {
 			rr.seen = map[string]bool{}
@@ -954,12 +963,19 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 		return out, nil
 
 	case PlanBitmap:
-		// Priority 3b: ORDER BY-only bitmap scan (ScanBitmapPage with PageScanNoLimit).
-		if sp.BMWhere == nil {
-			oc := sp.BMOrderCols[0]
-			ok := sp.BMOrderKeys[0]
-			src := bmReadSource(sp, sp.BMReads[0])
-			return execOrderOnlyBitmapScan(db, ten, sp, oc, ok, src, where, outerRow, dynSets, limit, rec, filterResidual)
+		// A scan in the order of bitmap indexes (ScanBitmapPage with
+		// PageScanNoLimit), which takes the rows that a LIMIT wants.
+		if len(sp.BMOrderCols) > 0 && !sp.OrderByPK {
+			res := shadowOrderScan(db, ten, sp, orderScanReq{
+				where:    where,
+				outerRow: outerRow,
+				dynSets:  dynSets,
+				filter:   filterResidual,
+				residual: limit > 0 && where != nil && !sp.BMExact,
+				want:     limit,
+				limit:    limit,
+			}, rec)
+			return res.rows, nil
 		}
 		// Priority 2 OrderByPK: ScanPage over table_row intersected with remaining bitmap WHERE.
 		if sp.OrderByPK {
@@ -1047,35 +1063,6 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 		for _, r := range ts.Rows {
 			rowByID[r.RowID] = r
 		}
-		// Order candidate rowIDs.
-		if len(sp.BMOrderCols) > 0 {
-			// ScanBitmap reads 0x01 reverse entry for EVERY candidate rowID before sorting!
-			for _, rid := range candIDs {
-				if rec != nil {
-					for _, oc := range sp.BMOrderCols {
-						rec.add(ReadSpan{
-							Source:    bmIndexSource(sp, oc.Name),
-							Tenant:    ten,
-							Table:     t.Name,
-							Kind:      SpanBitmapRevPoint,
-							IndexName: oc.Name,
-							RowID:     rid,
-						})
-					}
-				}
-			}
-			slices.SortFunc(candIDs, func(a, b uint64) int {
-				ra, rb := rowByID[a], rowByID[b]
-				for i, oc := range sp.BMOrderCols {
-					k := sp.BMOrderKeys[i]
-					if c := CompareNullable(ra.Values[oc.Col], rb.Values[oc.Col], k.Desc, k.NullsFirst); c != 0 {
-						return c
-					}
-				}
-				return cmp.Compare(a, b)
-			})
-		}
-
 		rowSrc := bmRowSource(sp)
 		var out []ShadowRow
 		for _, rid := range candIDs {
@@ -1104,100 +1091,6 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 		return out, nil
 	}
 	return nil, nil
-}
-
-func execOrderOnlyBitmapScan(db *ShadowDB, ten string, sp *ScanPlan, oc IndexDef, sk SortKey, src ReadSource, where *Expr, outerRow []Value, dynSets map[*Expr]*DynInSet, limit int, rec *readRecorder, filterResidual bool) ([]ShadowRow, error) {
-	t := sp.Table
-	ts := db.Table(ten, t.Name)
-	byRowID := sp.Cover.Covered && !sp.Cover.NeedsPK
-
-	type phase struct {
-		isNull bool
-		desc   bool
-	}
-	var phases []phase
-	if sk.NullsFirst {
-		phases = []phase{{isNull: true}, {isNull: false, desc: sk.Desc}}
-	} else {
-		phases = []phase{{isNull: false, desc: sk.Desc}, {isNull: true}}
-	}
-
-	var out []ShadowRow
-	for _, ph := range phases {
-		// Group rows in this phase by oc.Col value.
-		var rows []ShadowRow
-		for _, r := range ts.Rows {
-			if r.Values[oc.Col].Null == ph.isNull {
-				rows = append(rows, r)
-			}
-		}
-		slices.SortFunc(rows, func(a, b ShadowRow) int {
-			if !ph.isNull {
-				if c := CompareNullable(a.Values[oc.Col], b.Values[oc.Col], ph.desc, false); c != 0 {
-					return c
-				}
-			}
-			if byRowID {
-				return cmp.Compare(a.RowID, b.RowID)
-			}
-			c := CompareTuple(ExtractPK(t, a.Values), ExtractPK(t, b.Values))
-			if sp.OrderPKDesc {
-				return -c
-			}
-			return c
-		})
-
-		stopped := false
-		var lastVal Value
-		hasLastVal := false
-		for _, r := range rows {
-			lastVal = r.Values[oc.Col]
-			hasLastVal = true
-			if rec != nil {
-				if !byRowID {
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanRowIDMapPoint, RowID: r.RowID})
-				}
-				if sp.Cover.Covered {
-					for _, revIx := range sp.Cover.ReverseCols {
-						rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanBitmapRevPoint, IndexName: revIx.Name, RowID: r.RowID})
-					}
-				} else {
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanTableRowPoint, PointPK: ExtractPK(t, r.Values)})
-				}
-			}
-			if filterResidual && where != nil && where.Eval(r.Values, outerRow, dynSets) != TruthTrue {
-				continue
-			}
-			out = append(out, r.Clone())
-			if limit > 0 && len(out) >= limit {
-				stopped = true
-				break
-			}
-		}
-		if rec != nil {
-			if !stopped {
-				if ph.isNull {
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdValue, IndexName: oc.Name, FwdVal: NullVal(t.Columns[oc.Col].Kind)})
-				} else {
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name})
-				}
-			} else if hasLastVal {
-				if ph.isNull {
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdValue, IndexName: oc.Name, FwdVal: NullVal(t.Columns[oc.Col].Kind)})
-				} else if !ph.desc {
-					hi := lastVal
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, HiFwd: &hi, HiFwdIncl: true})
-				} else {
-					lo := lastVal
-					rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: &lo, LoFwdIncl: true})
-				}
-			}
-		}
-		if stopped {
-			break
-		}
-	}
-	return out, nil
 }
 
 // evalShadowBitmap mirrors access/bitmap_eval.go exactly, returning sorted
@@ -2489,7 +2382,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 }
 
 // execBitmapKeyOrderPage models access.ScanBitmapPage + exec.runBitmapKeyOrderPage
-// for ORDER BY <indexed_col>, <pk...>.
+// for a page of a scan in the order of bitmap indexes.
 func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[*Expr]*DynInSet, pageReq *ShadowPageReq, rec *readRecorder) (StepResult, error) {
 	stmt := ps.Spec
 	sp := ps.MainScan
@@ -2498,116 +2391,19 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 	oc := sp.BMOrderCols[0]
 	sk := sp.BMOrderKeys[0]
 	order := sp.CompletedOrder
-	// The walk of the index reads the rows of its entries under the read of
-	// the index.
-	orderSrc := bmIndexSource(sp, oc.Name)
-	rowSrc := orderSrc
 
-	emptyPage := StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderIndexName: oc.Name, OrderCol: oc.Col, KeyOrder: sp.KeyOrder}}
-	split := splitShadowOrderWhere(usedBM(sp.BMWhere), oc)
-	if split.empty {
-		return emptyPage, nil
-	}
-	var whereSet map[uint64]bool
-	if split.rem != nil {
-		ids := evalShadowBitmap(db, ten, sp, split.rem, nil, dynSets, rec)
-		if len(ids) == 0 {
-			return emptyPage, nil
-		}
-		whereSet = map[uint64]bool{}
-		for _, id := range ids {
-			whereSet[id] = true
-		}
-	}
-
-	effDesc := sk.Desc
-	effNullsFirst := sk.NullsFirst
-	effPKDesc := sp.OrderPKDesc
-	if pageReq.Reverse {
-		effDesc = !effDesc
-		effNullsFirst = !effNullsFirst
-		effPKDesc = !effPKDesc
-	}
-
-	type phase struct {
-		isNull bool
-		desc   bool
-		lo     *Value
-		loIncl bool
-		hi     *Value
-		hiIncl bool
-	}
-	includeNull := !split.excludeNull
-	includeNonNull := !split.nullOnly
-	nonNullLo, nonNullLoIncl := split.lo, split.loIncl
-	nonNullHi, nonNullHiIncl := split.hi, split.hiIncl
-	if includeNonNull && split.bounded {
-		includeNull = false
-		includeNonNull = !split.noValue
-	}
-	var boundaryVal *Value
-	var boundaryPK []Value
-	if pageReq.Boundary != nil {
-		b := pageReq.Boundary
-		boundaryPK = b.PK
-		v := b.OrderVal
-		boundaryVal = &v
-		if b.OrderVal.Null {
-			if !effNullsFirst {
-				includeNonNull = false
-			}
-		} else {
-			if effNullsFirst {
-				includeNull = false
-			}
-			if !effDesc {
-				if nonNullLo == nil || Compare(v, *nonNullLo) > 0 || Compare(v, *nonNullLo) == 0 && nonNullLoIncl {
-					nonNullLo, nonNullLoIncl = &v, true
-				}
-			} else {
-				if nonNullHi == nil || Compare(v, *nonNullHi) < 0 || Compare(v, *nonNullHi) == 0 && nonNullHiIncl {
-					nonNullHi, nonNullHiIncl = &v, true
-				}
-			}
-		}
-	}
-	if nonNullLo != nil && nonNullHi != nil {
-		if c := Compare(*nonNullLo, *nonNullHi); c > 0 || c == 0 && (!nonNullLoIncl || !nonNullHiIncl) {
-			includeNonNull = false
-		}
-	}
-
-	nonNull := phase{isNull: false, desc: effDesc, lo: nonNullLo, loIncl: nonNullLoIncl, hi: nonNullHi, hiIncl: nonNullHiIncl}
-	var phases []phase
-	if effNullsFirst {
-		if includeNull {
-			phases = append(phases, phase{isNull: true})
-		}
-		if includeNonNull {
-			phases = append(phases, nonNull)
-		}
-	} else {
-		if includeNonNull {
-			phases = append(phases, nonNull)
-		}
-		if includeNull {
-			phases = append(phases, phase{isNull: true})
-		}
-	}
-
-	pkPasses := func(pk []Value) bool {
-		if pageReq.Boundary == nil || boundaryPK == nil {
-			return true
-		}
-		c := CompareTuple(pk, boundaryPK)
-		if effPKDesc {
-			c = -c
-		}
-		if pageReq.Boundary.Inclusive {
-			return c >= 0
-		}
-		return c > 0
-	}
+	res := shadowOrderScan(db, ten, sp, orderScanReq{
+		where:       stmt.Where,
+		dynSets:     dynSets,
+		filter:      true,
+		residual:    stmt.Where != nil && !sp.BMExact,
+		want:        int(pageReq.PageSize) + 1,
+		pageSize:    int(pageReq.PageSize),
+		reverse:     pageReq.Reverse,
+		boundary:    pageReq.Boundary,
+		cutoffAfter: pageReq.CutoffAfter,
+	}, rec)
+	emitted := res.rows
 
 	// Find a row strictly before the start boundary for RolePageBeforeStart.
 	var beforeStart *ShadowRow
@@ -2621,191 +2417,6 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 			}
 		}
 	}
-
-	var emitted []ShadowRow
-	var lookaheadRow, cutoffRow, pastStopRow *ShadowRow
-	hasMore, cutOff := false, false
-	inLookahead := false
-	processedUnits := 0
-	stopped := false
-
-	for _, ph := range phases {
-		if stopped {
-			break
-		}
-		// Group rows in phase by oc.Col value.
-		type group struct {
-			val  Value
-			rows []ShadowRow
-		}
-		var phaseRows []ShadowRow
-		for _, r := range ts.Rows {
-			v := r.Values[oc.Col]
-			if v.Null != ph.isNull {
-				continue
-			}
-			if !ph.isNull && !withinBounds(v, ph.lo, ph.loIncl, ph.hi, ph.hiIncl) {
-				continue
-			}
-			phaseRows = append(phaseRows, r)
-		}
-		slices.SortFunc(phaseRows, func(a, b ShadowRow) int {
-			if !ph.isNull {
-				if c := CompareNullable(a.Values[oc.Col], b.Values[oc.Col], ph.desc, false); c != 0 {
-					return c
-				}
-			}
-			c := CompareTuple(ExtractPK(t, a.Values), ExtractPK(t, b.Values))
-			if effPKDesc {
-				return -c
-			}
-			return c
-		})
-		var groups []group
-		for _, r := range phaseRows {
-			v := r.Values[oc.Col]
-			if len(groups) == 0 || !groups[len(groups)-1].val.Equal(v) {
-				groups = append(groups, group{val: v, rows: []ShadowRow{r}})
-			} else {
-				groups[len(groups)-1].rows = append(groups[len(groups)-1].rows, r)
-			}
-		}
-
-		var occBound *Value
-		phaseStopped := false
-		for _, g := range groups {
-			isBoundVal := boundaryVal != nil && boundaryVal.Equal(g.val)
-			if phaseStopped {
-				if pastStopRow == nil && len(g.rows) > 0 {
-					cp := g.rows[0].Clone()
-					pastStopRow = &cp
-				}
-				continue
-			}
-			if inLookahead {
-				// Lookahead scans chunk and checks whereBM (+ boundary PK if boundaryVal).
-				for _, r := range g.rows {
-					if whereSet != nil && !whereSet[r.RowID] {
-						continue
-					}
-					if isBoundVal {
-						if rec != nil {
-							rec.add(ReadSpan{Source: rowSrc, Tenant: ten, Table: t.Name, Kind: SpanRowIDMapPoint, RowID: r.RowID})
-						}
-						if !pkPasses(ExtractPK(t, r.Values)) {
-							continue
-						}
-					}
-					hasMore = true
-					cp := r.Clone()
-					lookaheadRow = &cp
-					vv := g.val
-					occBound = &vv
-					phaseStopped = true
-					stopped = true
-					break
-				}
-				continue
-			}
-
-			// Cutoff before starting this group (bitmap_scan.go:562).
-			if pageReq.CutoffAfter > 0 && processedUnits >= pageReq.CutoffAfter {
-				hasMore = true
-				cutOff = true
-				if len(g.rows) > 0 {
-					cp := g.rows[0].Clone()
-					cutoffRow = &cp
-				}
-				phaseStopped = true
-				stopped = true
-				continue
-			}
-
-			// Collect matching ties in this group.
-			var ties []ShadowRow
-			for _, r := range g.rows {
-				if whereSet != nil && !whereSet[r.RowID] {
-					continue
-				}
-				if isBoundVal && !pkPasses(ExtractPK(t, r.Values)) {
-					if rec != nil {
-						rec.add(ReadSpan{Source: rowSrc, Tenant: ten, Table: t.Name, Kind: SpanRowIDMapPoint, RowID: r.RowID})
-					}
-					continue
-				}
-				ties = append(ties, r)
-			}
-			if len(ties) == 0 {
-				vv := g.val
-				occBound = &vv
-				processedUnits++
-				continue
-			}
-
-			for ti, r := range ties {
-				if inLookahead {
-					vv := g.val
-					occBound = &vv
-					if rec != nil {
-						rec.add(ReadSpan{Source: rowSrc, Tenant: ten, Table: t.Name, Kind: SpanRowIDMapPoint, RowID: r.RowID})
-					}
-					hasMore = true
-					cp := r.Clone()
-					lookaheadRow = &cp
-					phaseStopped = true
-					stopped = true
-					break
-				}
-				if pageReq.CutoffAfter > 0 && processedUnits >= pageReq.CutoffAfter {
-					if ti > 0 {
-						vv := g.val
-						occBound = &vv
-					}
-					hasMore = true
-					cutOff = true
-					cp := r.Clone()
-					cutoffRow = &cp
-					phaseStopped = true
-					stopped = true
-					break
-				}
-				vv := g.val
-				occBound = &vv
-				if rec != nil {
-					rec.add(ReadSpan{Source: rowSrc, Tenant: ten, Table: t.Name, Kind: SpanRowIDMapPoint, RowID: r.RowID})
-					rec.add(ReadSpan{Source: rowSrc, Tenant: ten, Table: t.Name, Kind: SpanTableRowPoint, PointPK: ExtractPK(t, r.Values)})
-				}
-				processedUnits++
-				if stmt.Where != nil && stmt.Where.Eval(r.Values, nil, dynSets) != TruthTrue {
-					continue
-				}
-				emitted = append(emitted, r.Clone())
-				if uint32(len(emitted)) >= pageReq.PageSize {
-					inLookahead = true
-				}
-			}
-		}
-
-		// Record exact page-scoped OCC span on OrderIndexID (bitmap_scan.go:841-885).
-		if rec != nil {
-			if !phaseStopped {
-				if ph.isNull {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdValue, IndexName: oc.Name, FwdVal: NullVal(t.Columns[oc.Col].Kind)})
-				} else {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: ph.lo, LoFwdIncl: ph.loIncl, HiFwd: ph.hi, HiFwdIncl: ph.hiIncl})
-				}
-			} else if occBound != nil {
-				if ph.isNull {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdValue, IndexName: oc.Name, FwdVal: NullVal(t.Columns[oc.Col].Kind)})
-				} else if !ph.desc {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: ph.lo, LoFwdIncl: ph.loIncl, HiFwd: occBound, HiFwdIncl: true})
-				} else {
-					rec.add(ReadSpan{Source: orderSrc, Tenant: ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: oc.Name, LoFwd: occBound, LoFwdIncl: true, HiFwd: ph.hi, HiFwdIncl: ph.hiIncl})
-				}
-			}
-		}
-	}
-
 	if pageReq.Reverse {
 		slices.Reverse(emitted)
 	}
@@ -2834,25 +2445,25 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 		PKDesc:          sp.OrderPKDesc,
 		KeyOrder:        sp.KeyOrder,
 		Reverse:         pageReq.Reverse,
-		CutOff:          cutOff,
-		HasMore:         hasMore,
+		CutOff:          res.cutOff,
+		HasMore:         res.hasMore,
 		StartBoundary:   pageReq.Boundary,
 		BeforeStartRow:  beforeStart,
 		WindowRows:      emitted,
-		LookaheadRow:    lookaheadRow,
-		CutoffRow:       cutoffRow,
-		PastStopRow:     pastStopRow,
+		LookaheadRow:    res.lookahead,
+		CutoffRow:       res.cutoffRow,
+		PastStopRow:     res.pastStopRow,
 	}
 	if len(emitted) > 0 {
 		if !pageReq.Reverse {
-			if hasMore {
+			if res.hasMore {
 				trace.NextBoundary = makeBound(emitted[len(emitted)-1])
 			}
 			if pageReq.Boundary != nil {
 				trace.PrevBoundary = makeBound(emitted[0])
 			}
 		} else {
-			if hasMore {
+			if res.hasMore {
 				trace.PrevBoundary = makeBound(emitted[0])
 			}
 			trace.NextBoundary = makeBound(emitted[len(emitted)-1])
@@ -2874,8 +2485,8 @@ func execBitmapKeyOrderPage(db *ShadowDB, ten string, ps *PlannedStmt, dynSets m
 	return StepResult{
 		Rows:          out,
 		AffectedCount: uint64(len(out)),
-		HasMore:       hasMore,
-		CutOff:        cutOff,
+		HasMore:       res.hasMore,
+		CutOff:        res.cutOff,
 		Page:          trace,
 	}, nil
 }

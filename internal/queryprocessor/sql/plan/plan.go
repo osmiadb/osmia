@@ -382,6 +382,10 @@ type Read struct {
 	// top is true for the top-level read of the statement: the read whose
 	// order gives the rows of the base scan of its top-level query.
 	top bool
+	// sort is the place plus one of the read among the indexes of ORDER BY
+	// of the base scan of the top-level query, by whose values the scan
+	// orders its rows, or 0 for every other read. The first of them is top.
+	sort int
 	// path is true for a read of a path: a read of the rows of the target
 	// of a link that a path follows.
 	path bool
@@ -445,10 +449,13 @@ func Reads(p Plan) []Read {
 	optional := optionalScans(p)
 	for _, s := range Scans(p) {
 		for i, r := range s.reads() {
-			if top == Node(s) && i == s.topRead() {
-				r.top = true
-				if page != nil {
-					r.Order = page.order()
+			if top == Node(s) {
+				r.sort = s.sortRead(i)
+				if i == s.topRead() {
+					r.top = true
+					if page != nil {
+						r.Order = page.order()
+					}
 				}
 			}
 			r.Optional = r.Optional || optional[s]

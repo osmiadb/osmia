@@ -2040,7 +2040,8 @@ func sortParam(label string) queryprocessor.ParamMap {
 
 // switchBranchOrders returns the values of key_ordered of the rows of
 // EXPLAIN of the paginated query sql, sent with $sort label, that have a
-// sort_branch, by the label.
+// sort_branch, by the label. A branch that reads in the order of several
+// indexes has a row for each, and each has the same key_ordered.
 func switchBranchOrders(t *testing.T, p *queryprocessor.Processor, sql, label string) map[string]bool {
 	t.Helper()
 	sink := &querySink{}
@@ -2065,8 +2066,8 @@ func switchBranchOrders(t *testing.T, p *queryprocessor.Processor, sql, label st
 			continue
 		}
 		label := row[branch].AsString()
-		if _, dup := out[label]; dup {
-			t.Fatalf("EXPLAIN %q: two rows of the branch %s", sql, label)
+		if prev, dup := out[label]; dup && (!prev || !row[ordered].AsBool()) {
+			t.Fatalf("EXPLAIN %q: two rows of the branch %s, not each of an index of its order", sql, label)
 		}
 		out[label] = row[ordered].AsBool()
 	}

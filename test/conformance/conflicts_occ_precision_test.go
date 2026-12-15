@@ -290,9 +290,10 @@ func TestPaginatedForwardAndReverseOCCBoundariesAcrossKeyTypes(t *testing.T) {
 
 // Multi-bitmap key-ordered pagination (WHERE a = 1 AND b = 2 ORDER BY ord ASC,
 // forward and reverse; WHERE a = 1 AND ord >= 10 ORDER BY ord ASC; and
-// WHERE a = 1 ORDER BY id ASC with page_size > 0) keeps the ORDER BY read
-// scoped to the scanned page window while preserving full OCC on the WHERE
-// bitmap indexes.
+// WHERE a = 1 ORDER BY id ASC with page_size > 0) keeps full OCC on the WHERE
+// bitmap indexes: a write of a row that WHERE matches, and a change of the
+// ORDER BY value of a candidate into the page, conflict, and a write of a row
+// that WHERE does not match outside the page commits.
 func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -345,7 +346,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 		}{
 			{"matching a", "INSERT INTO mb (id, a, b, ord) VALUES (102, 1, 99, 999)", readMetadata("public.mb", "INDEX", "a", "a", "mb")},
 			{"matching b", "INSERT INTO mb (id, a, b, ord) VALUES (103, 99, 2, 999)", readMetadata("public.mb", "INDEX", "b", "b", "mb")},
-			{"inside ord prefix", "INSERT INTO mb (id, a, b, ord) VALUES (104, 99, 99, 25)", readMetadata("public.mb", "INDEX", "ord", "", "mb")},
+			{"inside ord prefix", "UPDATE mb SET ord = 15 WHERE id = 5", readMetadata("public.mb", "INDEX", "ord", "", "mb")},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
 			tx.run(t, pageStep(mbSQL, 2, ""))
@@ -383,7 +384,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 		txRevConf := cl.begin(t, &osmiav1.BeginTx{})
 		txRevConf.run(t, pageStep(mbSQL, 2, prevTok))
 		txRevConf.run(t, nextLog())
-		cl.batch(t, sqlStep("INSERT INTO mb (id, a, b, ord) VALUES (203, 99, 99, 75)"))
+		cl.batch(t, sqlStep("UPDATE mb SET ord = 75 WHERE id = 3"))
 		wantError(t, "multi-bitmap reverse conflict inside ord window", txRevConf.commit(t),
 			connect.CodeAborted, "TX_CONFLICT", readMetadata("public.mb", "INDEX", "ord", "", "mb"))
 
@@ -411,7 +412,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 			insert string
 			want   map[string]string
 		}{
-			{"inside ord window", "INSERT INTO mbs (id, a, ord) VALUES (103, 99, 15)", readMetadata("public.mbs", "INDEX", "ord", "ord", "mbs")},
+			{"inside ord window", "UPDATE mbs SET ord = 15 WHERE id = 4", readMetadata("public.mbs", "INDEX", "ord", "ord", "mbs")},
 			{"matching a", "INSERT INTO mbs (id, a, ord) VALUES (104, 1, 99)", readMetadata("public.mbs", "INDEX", "a", "a", "mbs")},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
@@ -531,11 +532,12 @@ func TestPaginatedScanCutoffOCCPrecision(t *testing.T) {
 			t.Fatalf("multi-bitmap cutoff commit after write past cutoff cursor = %v, want committed", got)
 		}
 
-		// Write inside scanned ord prefix (ord=25) conflicts on INDEX ord.
+		// A candidate whose ord moves into the scanned prefix (ord=25)
+		// conflicts on INDEX ord.
 		txBMOrd := cl.begin(t, &osmiav1.BeginTx{})
 		txBMOrd.run(t, pageStep(bmSQL, 10, ""))
 		txBMOrd.run(t, sqlStep("INSERT INTO log (id) VALUES (5)"))
-		cl.batch(t, sqlStep("INSERT INTO bmcut (id, a, ord, keep, pad) VALUES (102, 99, 25, TRUE, 'small')"))
+		cl.batch(t, sqlStep("UPDATE bmcut SET ord = 25 WHERE id = 5"))
 		wantError(t, "multi-bitmap cutoff conflict inside ord prefix", txBMOrd.commit(t),
 			connect.CodeAborted, "TX_CONFLICT", readMetadata("public.bmcut", "INDEX", "ord", "", "bmcut"))
 

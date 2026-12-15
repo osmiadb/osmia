@@ -589,14 +589,17 @@ type BMNode struct {
 
 // ScanPlan is the independently predicted access plan for one table scan.
 type ScanPlan struct {
-	Table          *TableDef
-	Path           string
-	Kind           PlanKind
-	KeyName        string  // "" for PK, constraint name for UNIQUE
-	KeyCols        []int   // column positions of PK or UNIQUE
-	RangeCols      []int   // narrowed prefix column positions (for PK/UNIQUE)
-	EqPrefixLen    int     // number of leading equality columns (for PK/UNIQUE)
-	BMWhere        *BMNode // non-nil for Priority 2 bitmap scan
+	Table       *TableDef
+	Path        string
+	Kind        PlanKind
+	KeyName     string  // "" for PK, constraint name for UNIQUE
+	KeyCols     []int   // column positions of PK or UNIQUE
+	RangeCols   []int   // narrowed prefix column positions (for PK/UNIQUE)
+	EqPrefixLen int     // number of leading equality columns (for PK/UNIQUE)
+	BMWhere     *BMNode // non-nil for Priority 2 bitmap scan
+	// BMExact is true when the rows of BMWhere, or every row for a nil
+	// BMWhere, are the rows of WHERE, as plan.BitmapPlan.Exact says.
+	BMExact        bool
 	BMOrderCols    []IndexDef
 	BMOrderKeys    []SortKey
 	OrderByPK      bool
@@ -756,7 +759,7 @@ func buildShadowExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 	}
 	var rows []ExplainRow
 	if ps.MainScan != nil {
-		main, _ := scanReads(ps.MainScan, ps.Spec.PageMode != PageNone && (ps.Spec.Kind == StmtSelect || ps.Spec.Kind == StmtSelectCorrSub))
+		main, _, _ := scanReads(ps.MainScan, ps.Spec.PageMode != PageNone && (ps.Spec.Kind == StmtSelect || ps.Spec.Kind == StmtSelectCorrSub))
 		rows = append(rows, main...)
 	}
 	for _, hop := range ps.PathHops {
@@ -771,7 +774,7 @@ func buildShadowExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 		})
 	}
 	if ps.SubScan != nil {
-		sub, _ := scanReads(ps.SubScan, false)
+		sub, _, _ := scanReads(ps.SubScan, false)
 		rows = append(rows, sub...)
 	}
 	for _, ch := range ps.Checks {
@@ -973,7 +976,10 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 	if where != nil && len(t.Indexes) > 0 {
 		bm = extractBMTree(t, where, false)
 	}
-	_, _, hasOrderBM := whereShadowIndexOrder(t, order, paginated)
+	_, _, _, hasOrderBM := whereShadowIndexOrder(t, order, paginated)
+	// Each term that extracts as under NOT holds exactly on the rows of its
+	// bitmap.
+	exact := !slices.ContainsFunc(terms, func(term *Expr) bool { return extractBMTree(t, term, true) == nil })
 
 	// Priority 1b: full equality on PK or UNIQUE when no bitmap index
 	// participates, a folded one included.
@@ -997,7 +1003,9 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 	// Priority 2: single-column bitmap combination, BitmapPK, and BitmapUnique
 	// across AND, OR, NOT.
 	if bm != nil && (hasNonPKBMLeaf(bm) || hasOrderBM || isCompoundShadowPK(bm) || keyOnlyInBitmap(bm, false) || shadowIndexInWhere(bm) && shadowKeysCombined(bm)) {
-		return assembleBitmapPlan(t, path, bm, order, paginated)
+		sp := assembleBitmapPlan(t, path, bm, order, paginated)
+		sp.BMExact = exact
+		return sp
 	}
 
 	// Priority 3a: longest matching prefix of PK or UNIQUE (tie-break: eqCount, PK, UNIQUE byte order).
@@ -1025,24 +1033,27 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 		}
 	}
 
-	// Priority 3b: leading ORDER BY column has a scalar/REF bitmap index, and
-	// the scan in its order gives the rows in the order of ORDER BY.
-	if len(order) > 0 && order[0].Col >= 0 {
-		if ix, ok := t.BitmapIndexOn(order[0].Col); ok && !ix.IsArray {
-			pkDesc, matchesPK := matchesRemPK(t, order[1:], order[0].Col, paginated)
-			if matchesPK || !paginated && len(order) == 1 {
-				return &ScanPlan{
-					Table:       t,
-					Path:        path,
-					Kind:        PlanBitmap,
-					BMOrderCols: []IndexDef{ix},
-					BMOrderKeys: []SortKey{order[0]},
-					OrderPKDesc: pkDesc,
-					KeyOrdered:  true,
-					BMReads:     []BMReadInfo{{Index: ix, Narrows: false}},
-				}
+	// Priority 3b: the first ORDER BY columns have scalar/REF bitmap
+	// indexes, and the scan in their order gives the rows in the order of
+	// ORDER BY.
+	if ixs, keys, pkDesc, ok := shadowIndexOrder(t, order, paginated); ok {
+		sp := &ScanPlan{
+			Table:       t,
+			Path:        path,
+			Kind:        PlanBitmap,
+			BMExact:     len(terms) == 0,
+			BMOrderCols: ixs,
+			BMOrderKeys: keys,
+			OrderPKDesc: pkDesc,
+			KeyOrdered:  true,
+		}
+		for _, ix := range ixs {
+			if !slices.ContainsFunc(sp.BMReads, func(r BMReadInfo) bool { return r.Index.Name == ix.Name }) {
+				sp.BMReads = append(sp.BMReads, BMReadInfo{Index: ix})
 			}
 		}
+		slices.SortFunc(sp.BMReads, func(a, b BMReadInfo) int { return cmp.Compare(a.Index.Name, b.Index.Name) })
+		return sp
 	}
 
 	// Priority 3c: full PRIMARY KEY scan.
@@ -1183,27 +1194,45 @@ func shadowKeysCombined(n *BMNode) bool {
 	return len(keys) > 1
 }
 
-// whereShadowIndexOrder mirrors plan.whereIndexOrder: the scalar index of
-// the first column of order orders a Priority 2 scan when ORDER BY is that
-// column alone, or, paginated, that column and the rest of the primary key.
-// The primary key orders a non-paginated scan by its first column.
-func whereShadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ix IndexDef, pkDesc, ok bool) {
-	if len(order) == 0 || order[0].Col < 0 || !paginated && len(order) != 1 {
-		return ix, false, false
-	}
-	if _, byPK := matchesShadowPKPrefix(t, order, false); !paginated && byPK {
-		return ix, false, false
-	}
-	ix, ok = t.BitmapIndexOn(order[0].Col)
-	if !ok || ix.IsArray {
-		return ix, false, false
-	}
-	if paginated {
-		if pkDesc, ok = matchesRemPK(t, order[1:], order[0].Col, true); !ok {
-			return ix, false, false
+// shadowIndexOrder mirrors plan.indexOrder: the scalar indexes of the
+// fewest first columns of order after which the rest of order is the rest
+// of the primary key, all of it for a paginated scan, and a prefix of it, or
+// none, for another.
+func shadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ixs []IndexDef, keys []SortKey, pkDesc, ok bool) {
+	var prefix []int
+	for m, k := range order {
+		if k.Col < 0 || slices.Contains(prefix, k.Col) {
+			return nil, nil, false, false
+		}
+		ix, found := t.BitmapIndexOn(k.Col)
+		if !found || ix.IsArray {
+			return nil, nil, false, false
+		}
+		prefix = append(prefix, k.Col)
+		ixs, keys = append(ixs, ix), append(keys, k)
+		rest := order[m+1:]
+		if !paginated && len(rest) == 0 {
+			return ixs, keys, false, true
+		}
+		if pkDesc, ok := matchesRemPK(t, rest, prefix, paginated); ok {
+			return ixs, keys, pkDesc, true
 		}
 	}
-	return ix, pkDesc, true
+	return nil, nil, false, false
+}
+
+// whereShadowIndexOrder mirrors plan.whereIndexOrder: the scalar indexes of
+// the first columns of order order a Priority 2 scan as shadowIndexOrder
+// says, apart from a non-paginated ORDER BY of the first columns of the
+// primary key, which the primary key gives.
+func whereShadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ixs []IndexDef, keys []SortKey, pkDesc, ok bool) {
+	if len(order) == 0 {
+		return nil, nil, false, false
+	}
+	if _, byPK := matchesShadowPKPrefix(t, order, false); !paginated && byPK {
+		return nil, nil, false, false
+	}
+	return shadowIndexOrder(t, order, paginated)
 }
 
 func isCompoundShadowPK(n *BMNode) bool {
@@ -1427,9 +1456,9 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 	if len(order) > 0 && order[0].Col >= 0 {
 		// Any order that neither an index nor the primary key gives leaves
 		// BMOrderCols empty, and a Sort or a heap page orders the rows.
-		if ix, pkDesc, indexed := whereShadowIndexOrder(t, order, paginated); indexed {
-			sp.BMOrderCols = []IndexDef{ix}
-			sp.BMOrderKeys = []SortKey{order[0]}
+		if ixs, keys, pkDesc, indexed := whereShadowIndexOrder(t, order, paginated); indexed {
+			sp.BMOrderCols = ixs
+			sp.BMOrderKeys = keys
 			sp.OrderPKDesc = pkDesc
 			sp.KeyOrdered = true
 		} else if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
@@ -1562,10 +1591,10 @@ func matchesShadowPKPrefix(t *TableDef, order []SortKey, exactLen bool) (pkDesc 
 	return pkDesc, true
 }
 
-func matchesRemPK(t *TableDef, rest []SortKey, firstCol int, exactLen bool) (pkDesc bool, ok bool) {
+func matchesRemPK(t *TableDef, rest []SortKey, prefix []int, exactLen bool) (pkDesc bool, ok bool) {
 	var rem []int
 	for _, c := range t.PK {
-		if c != firstCol {
+		if !slices.Contains(prefix, c) {
 			rem = append(rem, c)
 		}
 	}
@@ -1969,8 +1998,10 @@ func planSelectScan(t *TableDef, stmt *StmtSpec, orderBy []SortKey) *ScanPlan {
 // them of its top-level read: the read whose order gives the rows of sc in
 // the order of ORDER BY, or else the read of the primary key, or else the
 // first read. When paginated is true, the top-level read tells whether the
-// read gives the rows of a page in the order of its key.
-func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int) {
+// read gives the rows of a page in the order of its key. sorts holds, for
+// each row, its place plus one among the indexes by whose values sc orders
+// its rows, or 0.
+func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int, sorts []int) {
 	row := func(keyType, keyName string, rangeCols []int, optional bool) ExplainRow {
 		rcols := make([]string, len(rangeCols))
 		for i, col := range rangeCols {
@@ -1999,19 +2030,25 @@ func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int) {
 		for _, u := range sc.BMUniqueReads {
 			rows = append(rows, row("UNIQUE", u.Unique.Name, u.RangeCols, u.Optional))
 		}
-		for i, r := range sc.BMReads {
+		sorts = make([]int, len(rows), len(rows)+len(sc.BMReads))
+		for _, r := range sc.BMReads {
 			var rc []int
 			if r.Narrows {
 				rc = []int{r.Index.Col}
 			}
-			rows = append(rows, row(r.Index.KeyType, r.Index.Name, rc, r.Optional))
-			if !sc.OrderByPK && len(sc.BMOrderCols) > 0 && r.Index.Name == sc.BMOrderCols[0].Name {
-				top = i + len(sc.BMUniqueReads)
-				if sc.HasBMPK {
-					top++
-				}
+			pos := 0
+			if !sc.OrderByPK {
+				pos = slices.IndexFunc(sc.BMOrderCols, func(ix IndexDef) bool { return ix.Name == r.Index.Name }) + 1
 			}
+			if pos == 1 {
+				top = len(rows)
+			}
+			sorts = append(sorts, pos)
+			rows = append(rows, row(r.Index.KeyType, r.Index.Name, rc, r.Optional))
 		}
+	}
+	if len(sorts) < len(rows) {
+		sorts = append(sorts, make([]int, len(rows)-len(sorts))...)
 	}
 	if paginated {
 		rows[top].KeyOrdered = KeyOrderedTrue
@@ -2019,7 +2056,7 @@ func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int) {
 			rows[top].KeyOrdered = KeyOrderedFalse
 		}
 	}
-	return rows, top
+	return rows, top, sorts
 }
 
 // switchExplain returns the EXPLAIN rows of the SELECT ps with ORDER BY
@@ -2052,7 +2089,7 @@ func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 	var merged []*count
 	for _, br := range stmt.Switch.Branches {
 		sp := planSelectScan(t, stmt, br.Keys)
-		reads, top := scanReads(sp, paginated)
+		reads, top, sortPos := scanReads(sp, paginated)
 		sorts := sp.KeyOrder == KeyOrderNone
 		if !paginated {
 			sorts = !isScanInOrder(sp, br.Keys, stmt.Where)
@@ -2076,22 +2113,30 @@ func switchExplain(cluster *Cluster, ps *PlannedStmt) []ExplainRow {
 			m.n++
 			return append(list, r)
 		}
-		seen := false
+		type placed struct {
+			row ExplainRow
+			pos int
+		}
+		var branch []placed
 		for i, r := range reads {
 			switch {
-			case i == top:
-				if sorts && r.KeyType == "INDEX" && len(r.RangeColumns) > 0 {
+			case i == top || sortPos[i] > 0:
+				if r.KeyType == "INDEX" && len(r.RangeColumns) > 0 && (sorts || sortPos[i] > 0) {
 					filter := r
 					filter.KeyOrdered = KeyOrderedNull
 					before = add(before, filter)
 				}
-				r.SortBranch, seen = br.Label, true
-				tops = append(tops, r)
-			case seen:
+				r.SortBranch, r.KeyOrdered = br.Label, reads[top].KeyOrdered
+				branch = append(branch, placed{row: r, pos: sortPos[i]})
+			case len(branch) > 0:
 				after = add(after, r)
 			default:
 				before = add(before, r)
 			}
+		}
+		slices.SortStableFunc(branch, func(a, b placed) int { return cmp.Compare(a.pos, b.pos) })
+		for _, p := range branch {
+			tops = append(tops, p.row)
 		}
 	}
 	return slices.Concat(before, tops, after)

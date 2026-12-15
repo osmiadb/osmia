@@ -1016,7 +1016,7 @@ func Materialize(tx Txn, t Table, row []types.Value, late []int) error {
 const wideKVRows = 64
 
 // scanBitmapColumnar reads the rows of the candidates bm of a bitmap scan of
-// the tenant kt of t, as ScanBitmap does without an order: it calls probe
+// the tenant kt of t, as ScanBitmap does: it calls probe
 // with each candidate, and fetch or fn with each that probe keeps. It reads
 // the candidates whose rows the files hold from the files, and records the
 // keys of their row_id_map and of their rows, as fetch reads them. It reads

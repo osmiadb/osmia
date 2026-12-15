@@ -5,7 +5,9 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -152,4 +154,35 @@ func indexed(t *testing.T, id catalog.ObjectID) *catalog.Table {
 		t.Fatal(err)
 	}
 	return tbl
+}
+
+// orderedScan is a scan of the candidates of Where in the order of the
+// bitmap indexes OrderBy, as a SELECT without pages reads them.
+type orderedScan struct {
+	Where     *BitmapExpr
+	OrderBy   []scanplan.OrderCol[catalog.ReadSource]
+	RowSource catalog.ReadSource
+}
+
+// scanOrdered runs the scan o through ScanBitmapPage with no byte cutoff,
+// and calls fn with each row until it returns false.
+func scanOrdered(tx ReverseTxn, acct *account.Statement, t Table, o orderedScan, fn func(row Row, size int) (bool, error)) error {
+	oc := o.OrderBy[0]
+	_, err := ScanBitmapPage(tx, acct, t, BitmapPageOptions{
+		OrderIndexID: oc.Key.ID,
+		Desc:         oc.Desc,
+		NullsFirst:   oc.NullsFirst,
+		ThenBy:       o.OrderBy[1:],
+		Where:        o.Where,
+		OrderSource:  oc.Source,
+		RowSource:    o.RowSource,
+		ScanLimit:    PageScanNoLimit,
+	}, func(row Row, size int) (PageAction, error) {
+		more, err := fn(row, size)
+		if err != nil || !more {
+			return PageStop, err
+		}
+		return PageContinue, nil
+	})
+	return err
 }

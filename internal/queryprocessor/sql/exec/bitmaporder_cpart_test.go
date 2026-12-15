@@ -1,0 +1,276 @@
+package exec
+
+import (
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"google.golang.org/protobuf/proto"
+)
+
+// readsTxn records the reads of a transaction as text: the point reads, the
+// ranges, and the reverse bitmap reads, which it merges by prefix as the
+// transaction does.
+type readsTxn struct {
+	*colTestTxn
+	points, ranges []string
+	reverse        map[string]*bitmap.RoaringBitmap
+}
+
+func (r *readsTxn) RecordReadKey(_ catalog.ReadSource, key []byte) error {
+	r.points = append(r.points, hex.EncodeToString(key))
+	return nil
+}
+
+func (r *readsTxn) RecordReadRange(_ catalog.ReadSource, lower, upper []byte) error {
+	r.ranges = append(r.ranges, hex.EncodeToString(lower)+"-"+hex.EncodeToString(upper))
+	return nil
+}
+
+func (r *readsTxn) RecordReadReverseBitmap(_ catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	if err != nil {
+		return err
+	}
+	k := hex.EncodeToString(prefix)
+	if r.reverse[k] == nil {
+		r.reverse[k] = bitmap.NewRoaring()
+	}
+	r.reverse[k].Or(rows)
+	return nil
+}
+
+// record returns the reads of r in one text, in a fixed order.
+func (r *readsTxn) record() string {
+	points, ranges := slices.Sorted(slices.Values(r.points)), slices.Sorted(slices.Values(r.ranges))
+	var rev []string
+	for k, rows := range r.reverse {
+		var ids []string
+		rows.ForEach(func(id uint64) bool {
+			ids = append(ids, fmt.Sprint(id))
+			return true
+		})
+		rev = append(rev, k+":"+strings.Join(ids, ","))
+	}
+	slices.Sort(rev)
+	return strings.Join(points, " ") + "|" + strings.Join(ranges, " ") + "|" + strings.Join(rev, " ")
+}
+
+// projectedTable returns the table public.t (id INT64, p INT64, d INT64,
+// pad STRING, s STRING), PRIMARY KEY (id), INDEX (p), INDEX (d), INDEX (s),
+// with n rows written in the order of id, whose d is their id, and whose s
+// starts with their id and has a tail of a length that varies: p is 1 for every 20th row of the first half,
+// and another value for the others. The projection holds the rows in Row
+// Groups of 64 rows, apart from the rows of ids changed, whose d moved after
+// the seal to n + their id: they are marked.
+func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *pageTestTxn, *accesstest.Projection) {
+	t.Helper()
+	tbl := catalog.NewTable(43)
+	for _, c := range []string{"id", "p", "d"} {
+		if _, err := tbl.AddColumn(c, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []string{"pad", "s"} {
+		if _, err := tbl.AddColumn(c, types.Of(types.String)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []catalog.ColumnID{2, 3, 5} {
+		if _, err := tbl.AddIndex(col); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kv := newPageTestTxn(oneTable{t: tbl})
+	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	row := func(id, d int64) *access.Row {
+		p := id%7 + 2
+		if id%20 == 0 && id < int64(n)/2 {
+			p = 1
+		}
+		r, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(p), types.Int64Value(d), types.StringValue("pad"), types.StringValue(fmt.Sprintf("%05d", d) + strings.Repeat("x", int(id*37%61)))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &r
+	}
+	for id := range int64(n) {
+		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: row(id, id)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: kv.nextNum})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv.keys[string(counter)] = value
+	proj := accesstest.New()
+	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, 64, colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range changed {
+		var old access.Row
+		if err := access.Scan(kv, acct, at, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, nil, func(r access.Row, _ int) (bool, error) {
+			if r.Values[0].AsInt64() == id {
+				old = r
+				return false, nil
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{Old: &old, New: row(id, int64(n)+id)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := proj.MarkChanged(at, keyspace.NoTenant(), colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	return tbl, kv, proj
+}
+
+// orderRun is the outcome of a statement over one transaction: its rows,
+// its tokens, the peak of its working memory, its reads, and the rows of
+// the table that it read from the KV Store.
+type orderRun struct {
+	rows    []int64
+	next    string
+	peak    int64
+	reads   string
+	kvRows  int
+	groups  int
+	batches int
+}
+
+func runOrdered(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesstest.Projection, sql string, size uint32, token string) orderRun {
+	t.Helper()
+	tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: proj}, reverse: map[string]*bitmap.RoaringBitmap{}}
+	acct := newMemAcct(t, nil)
+	kv.points = map[keys.Kind]int{}
+	defer func() { kv.points = nil }()
+	groups, batches := proj.RowGroups, proj.Batches
+	var out orderRun
+	if size == 0 {
+		res, err := Execute(tx, acct, planSQL(t, kv, sql, nil, false), nil, &pageTestLeader{})
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		out.rows = ids(res.Rows)
+	} else {
+		p, fp := compilePaginated(t, tbl, sql, nil)
+		sink := &pageStreamSink{}
+		tokens, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		out.rows, out.next = ids(sink.rows), tokens.Next
+	}
+	out.peak, out.reads, out.kvRows = acct.PeakMemory(), tx.record(), kv.points[keys.TableRow]
+	out.groups, out.batches = proj.RowGroups-groups, proj.Batches-batches
+	return out
+}
+
+// CandidateTopK reads the values of the ORDER BY columns of the sealed
+// candidates from the .cpart files: it skips the Row Groups that hold no
+// candidate and the Row Groups whose ZoneMap shows no value before the worst
+// candidate of a full heap, reads the marked rows from the KV Store, and
+// reads only the rows that it passes from the KV Store. With or without the
+// files, it gives the same rows, holds the same working memory, and records
+// the same reads, so the same writes conflict with it.
+func TestCandidateTopKReadsTheValuesOfSealedCandidatesFromTheFiles(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	defer testport.SetSmallThresholds(false)
+	const n = 2000
+	tbl, kv, proj := projectedTable(t, n, []int64{100, 400})
+	empty := accesstest.New()
+	small := testport.Threshold(2, 1) == 1
+	for _, q := range []struct {
+		sql  string
+		size uint32
+	}{
+		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY d DESC LIMIT 5", 0},
+		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY d DESC", 5},
+		{"SELECT id, pad FROM t WHERE p = 1 AND d < 900 ORDER BY d DESC", 4},
+		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY d ASC", 3},
+		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY s DESC LIMIT 5", 0},
+		{"SELECT id, pad FROM t WHERE p = 1 ORDER BY s DESC, d", 6},
+	} {
+		pruned, skipped := testport.SceneCount("bitmap_order_cpart_group_pruned"), testport.SceneCount("bitmap_order_cpart_group_skipped")
+		files := runOrdered(t, tbl, kv, proj, q.sql, q.size, "")
+		kvOnly := runOrdered(t, tbl, kv, empty, q.sql, q.size, "")
+		if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next {
+			t.Errorf("%s gives %v (next %q) with the files, and %v (next %q) without", q.sql, files.rows, files.next, kvOnly.rows, kvOnly.next)
+		}
+		if files.peak != kvOnly.peak {
+			t.Errorf("%s holds %d bytes with the files, and %d without", q.sql, files.peak, kvOnly.peak)
+		}
+		if files.reads != kvOnly.reads {
+			t.Errorf("%s records other reads with the files:\n%s\nwithout:\n%s", q.sql, files.reads, kvOnly.reads)
+		}
+		want := int(q.size)
+		if q.size == 0 {
+			want = 5
+		}
+		if files.kvRows != want || kvOnly.kvRows != want {
+			t.Errorf("%s reads %d and %d rows from the KV Store, want %d", q.sql, files.kvRows, kvOnly.kvRows, want)
+		}
+		if !small {
+			continue
+		}
+		// The files hold 32 Row Groups, of which the candidates are in the
+		// first 16.
+		if files.groups == 0 || files.groups > 16 {
+			t.Errorf("%s reads %d Row Groups of the files, want those of the 16 with candidates that it needs", q.sql, files.groups)
+		}
+		if testport.SceneCount("bitmap_order_cpart_group_skipped") == skipped {
+			t.Errorf("%s skips no Row Group without a candidate", q.sql)
+		}
+		// A heap whose entries have values of other widths reads each Row
+		// Group with a candidate, so that it charges the same sizes.
+		if byZone := testport.SceneCount("bitmap_order_cpart_group_pruned") > pruned; byZone != strings.Contains(q.sql, "BY d") {
+			t.Errorf("%s skips Row Groups by its ZoneMap: %v", q.sql, byZone)
+		}
+	}
+	// A page after the first resumes after its boundary with the files too.
+	sql := "SELECT id, pad FROM t WHERE p = 1 ORDER BY d DESC"
+	var all, allKV []int64
+	for token, tokenKV := "", ""; ; {
+		files := runOrdered(t, tbl, kv, proj, sql, 7, token)
+		kvOnly := runOrdered(t, tbl, kv, empty, sql, 7, tokenKV)
+		all, allKV = append(all, files.rows...), append(allKV, kvOnly.rows...)
+		if files.reads != kvOnly.reads || files.peak != kvOnly.peak {
+			t.Fatalf("%s after %q reads or holds other bytes with the files", sql, token)
+		}
+		if files.next == "" || kvOnly.next == "" {
+			if files.next != kvOnly.next {
+				t.Fatalf("%s ends with the files at %q and without at %q", sql, files.next, kvOnly.next)
+			}
+			break
+		}
+		token, tokenKV = files.next, kvOnly.next
+	}
+	if len(all) != 50 || !slices.Equal(all, allKV) || all[0] != 400 || all[1] != 100 {
+		t.Errorf("%s in pages gives %v with the files and %v without, want 50 rows from 400 and 100", sql, all, allKV)
+	}
+}

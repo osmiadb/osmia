@@ -349,6 +349,33 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, seed uint64, randomCount int) []
 		Kind: StmtSelect, Table: "c_lead", Proj: ProjAll, Where: cLeadParentEq,
 	}))
 
+	// --- 6b. Scans in the order of indexes over a value of x with many rows,
+	// and over the few rows of a narrow WHERE among many row IDs. The
+	// overlays add rows whose x is NULL, the first value of the order; the resets of the tenants after
+	// the probes of the scenarios before use many row IDs. The overlays of a
+	// scan whose reads name row IDs would take the row IDs that a direct
+	// run of a probe takes too.
+	var tieRows []*StmtSpec
+	for i := range 5 {
+		row := makeFreshPRow(pTbl, ten, int64(101+i), NullVal(pTbl.Columns[u1Col].Kind), NullVal(pTbl.Columns[pTbl.ColPos("u2")].Kind))
+		tieRows = append(tieRows, &StmtSpec{Kind: StmtInsert, Table: "p", InsertRow: row, SQL: pTbl.InsertSQL(row)})
+	}
+	geID := &Expr{Kind: ExprRange, Col: idCol, Bounds: []RangeBound{{Op: fixedOp("0", IntVal(0)), Lower: true, Inclusive: true}}, SQL: "id >= 0"}
+	for _, pm := range []PageMode{PageNone, PageForwardFirst, PageByteCutoff} {
+		size := uint32(0)
+		if pm != PageNone {
+			size = 2
+		}
+		suite = append(suite, makeSel("order_tie_group_"+pm.String(), &StmtSpec{
+			Kind: StmtSelect, Table: "p", Proj: ProjPKOnly, ProjCols: []int{idCol, xCol, vCol},
+			OrderBy: []SortKey{{Col: xCol, NullsFirst: true, ExplicitNF: true}}, PageMode: pm, PageSize: size,
+		}, tieRows...))
+		suite = append(suite, makeSel("order_sparse_"+pm.String(), &StmtSpec{
+			Kind: StmtSelect, Table: "p", Proj: ProjPKOnly, ProjCols: []int{idCol, xCol, zCol},
+			Where: geID, OrderBy: []SortKey{{Col: xCol}, {Col: zCol, Desc: true, NullsFirst: true}}, PageMode: pm, PageSize: size,
+		}))
+	}
+
 	// --- 7. Randomized multi-index statements (AND/OR/NOT, Array, IN-subquery, Correlated subquery, DML) ---
 	for i := range randomCount {
 		suite = append(suite, GenerateScenario(cluster, FeatureRandom, i, nextSource(), fmt.Sprintf("rand_%02d", i)))

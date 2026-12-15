@@ -536,6 +536,46 @@ names {
   port: PORT_SCENE
   description: "A step of the Columnar Store retires a `.cpart` file while a view of the state is open"
 }
+names {
+  name: "bitmap_order_candidates_small"
+  port: PORT_SCENE
+  description: "A scan in the order of bitmap indexes takes CandidateTopK because WHERE narrows the candidates to SmallCandidateLimit row IDs or fewer"
+}
+names {
+  name: "bitmap_order_candidates_sparse"
+  port: PORT_SCENE
+  description: "A scan in the order of bitmap indexes takes CandidateTopK because the candidates of WHERE are fewer than one in SparseOrderDenom of the row IDs that the tenant used"
+}
+names {
+  name: "bitmap_order_group_sort"
+  port: PORT_SCENE
+  description: "A scan in the order of one bitmap index orders the rows of one value by their primary keys from row_id_map"
+}
+names {
+  name: "bitmap_order_group_pk_walk"
+  port: PORT_SCENE
+  description: "A scan in the order of one bitmap index orders the rows of one value, more than SmallCandidateLimit, by a walk of table_row in the order of the primary key"
+}
+names {
+  name: "bitmap_order_group_topk"
+  port: PORT_SCENE
+  description: "A scan in the order of two or more bitmap indexes orders the rows of one value of the first index by CandidateTopK"
+}
+names {
+  name: "bitmap_order_cpart_group_read"
+  port: PORT_SCENE
+  description: "CandidateTopK reads the values of the ORDER BY columns of a Row Group of a `.cpart` file"
+}
+names {
+  name: "bitmap_order_cpart_group_skipped"
+  port: PORT_SCENE
+  description: "CandidateTopK skips a Row Group of a `.cpart` file that holds no candidate"
+}
+names {
+  name: "bitmap_order_cpart_group_pruned"
+  port: PORT_SCENE
+  description: "CandidateTopK skips a Row Group of a `.cpart` file whose ZoneMap shows that no row comes before the boundary or the worst candidate of a full heap"
+}
 retired: "reclaim_hold"
 retired: "alter_appends_built_again"
 retired: "columnar_flush_drops_a_row"

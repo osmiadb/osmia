@@ -8,12 +8,16 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/rangegen"
 )
 
@@ -48,19 +52,61 @@ const featureRounds = 4
 // statement and probe that still fail the same check.
 func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 	cov := newCoverage()
-	type runCfg struct {
-		mode rangegen.Mode
-		seed uint64
-		rand int
-	}
-	runs := []runCfg{
+	runDuality(t, []dualityRun{
 		{mode: rangegen.ModeShared, seed: 0, rand: 10},
 		{mode: rangegen.ModeShared, seed: 1, rand: 6},
 		{mode: rangegen.ModeShared, seed: 2, rand: 6},
 		{mode: rangegen.ModeTenanted, seed: 0, rand: 8},
 		{mode: rangegen.ModeTenanted, seed: 1, rand: 4},
-	}
+	}, cov)
+	cov.assert(t)
+}
 
+// With the small thresholds, the scans in the order of bitmap indexes of
+// the scenarios take each of their ways on the few rows of the seed: few
+// candidates and sparse candidates by CandidateTopK, and the values of the
+// first ORDER BY column by row_id_map, by a walk of table_row, and by
+// CandidateTopK. The shadow mirrors each, with the cutoff of PageByteCutoff
+// in each.
+func TestExactPhysicalDualityAtSmallThresholds(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	defer testport.SetSmallThresholds(false)
+	if testport.Threshold(2, 1) != 1 {
+		t.Skip("the build has no small thresholds")
+	}
+	scenes := []string{"bitmap_order_candidates_small", "bitmap_order_candidates_sparse", "bitmap_order_group_sort", "bitmap_order_group_pk_walk", "bitmap_order_group_topk"}
+	before := make([]uint64, len(scenes))
+	for i, name := range scenes {
+		before[i] = testport.SceneCount(name)
+	}
+	cov := newCoverage()
+	runDuality(t, []dualityRun{
+		{mode: rangegen.ModeShared, seed: 0, rand: 10},
+		{mode: rangegen.ModeShared, seed: 3, rand: 6},
+		{mode: rangegen.ModeTenanted, seed: 0, rand: 8},
+	}, cov)
+	for i, name := range scenes {
+		if testport.SceneCount(name) == before[i] {
+			t.Errorf("the scene %s did not happen", name)
+		}
+	}
+	if cov.pages[rangegen.PageByteCutoff] == 0 {
+		t.Errorf("no scenario cut a page off")
+	}
+}
+
+// dualityRun is one cluster of a duality test: its mode, its seed, and the
+// number of its random scenarios.
+type dualityRun struct {
+	mode rangegen.Mode
+	seed uint64
+	rand int
+}
+
+// runDuality checks the suite and the generated scenarios of each run
+// against the shadow, and counts what they ran in cov.
+func runDuality(t *testing.T, runs []dualityRun, cov *coverage) {
+	t.Helper()
 	for _, rc := range runs {
 		t.Run(rc.mode.String()+"_seed"+strconv.FormatUint(rc.seed, 10), func(t *testing.T) {
 			h := newHarness(t, rc.mode, rc.seed)
@@ -97,7 +143,6 @@ func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 			}
 		})
 	}
-	cov.assert(t)
 }
 
 // coverage counts what the scenarios of a test ran.
@@ -204,6 +249,48 @@ func newHarness(t *testing.T, mode rangegen.Mode, seed uint64) *harness {
 	return h
 }
 
+// syncRowIDs sets the next row ID of each table of the tenant ten in s0 to
+// that of the node, and reports whether one changed. The rows of s0 keep
+// their row IDs: a reset of the tenant gives its rows new row IDs in the
+// same order.
+func (h *harness) syncRowIDs(ten string) bool {
+	t := h.t
+	t.Helper()
+	tx := h.env.openDirectTx(t, ten, ten)
+	defer func() { _ = tx.Close() }()
+	changed := false
+	for _, name := range h.cluster.TableOrder {
+		if name == "log" {
+			continue
+		}
+		def, found, err := tx.Catalog().Name(catalog.PublicID, name)
+		if err != nil || !found {
+			t.Fatalf("lookup table %s: found=%v err=%v", name, found, err)
+		}
+		kt := keyspace.NoTenant()
+		if h.cluster.Tables[name].HasTenant {
+			kt = keyspace.ForTenant(h.env.tenant(t, ten).TypeID(), ten)
+		}
+		key, err := keyspace.RowIdCounterKey(uint64(def.ID), kt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var used uint64
+		if value, found, err := tx.Lookup(key); err != nil {
+			t.Fatal(err)
+		} else if found {
+			if used, err = access.DecodeRowIDCounter(value); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ts := h.s0.Table(ten, name)
+		if ts.NextRowID != used+1 {
+			ts.NextRowID, changed = used+1, true
+		}
+	}
+	return changed
+}
+
 // resetTenant returns the tenant ten to its seed rows.
 func (h *harness) resetTenant(ten string) {
 	h.t.Helper()
@@ -286,7 +373,8 @@ func (h *harness) check(sc *rangegen.Scenario, cov *coverage) []mismatch {
 	}
 
 	// 2. Compute ShadowPageReq (advancing PrimePages on S0 for Follow/ReversePrev)
-	// and run ShadowExecuteTx on S0.
+	// and run ShadowExecuteTx on S0, with the row IDs that the node used.
+	h.syncRowIDs(sc.Tenant)
 	pageReq, realPageToken, err := h.env.preparePage(t, h.s0, sc)
 	if err != nil {
 		fail("page_error", nil, "%v", err)
@@ -342,6 +430,18 @@ func (h *harness) checkProbe(sc *rangegen.Scenario, txARes *rangegen.TxShadowRes
 	if cov != nil {
 		cov.roles[probe.Role]++
 		cov.mutations[probe.Mutation.Kind]++
+	}
+
+	// A reset of a tenant after an earlier probe used more row IDs on the
+	// node, and the share of the row IDs that the candidates of WHERE hold
+	// chooses the way of a scan in the order of indexes.
+	if h.syncRowIDs(sc.Tenant) {
+		res, err := rangegen.ShadowExecuteTx(h.s0, sc.Tenant, sc.AllSteps(), pageReq)
+		if err != nil {
+			fail("shadow_error", "ShadowExecuteTx: %v", err)
+			return out
+		}
+		txARes = res
 	}
 
 	// Compute Tx B physical write footprint on S0.

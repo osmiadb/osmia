@@ -425,13 +425,34 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangege
 	}
 	for ri, rr := range reqA.Reads {
 		for _, wr := range allWrites {
-			if rangesOverlap(rr.Lower, rr.Upper, wr.Lower, wr.Upper) {
+			if readOverlaps(rr, wr) {
 				conf := txA.Conflicted(ri)
 				return true, conf.Step, readNameToMeta(conf.Name, conf.Step), nil
 			}
 		}
 	}
 	return false, -1, nil, nil
+}
+
+// readOverlaps reports whether the write wr conflicts with the read rr: it
+// writes into the range of rr, and, for a reverse bitmap read, writes the
+// reverse key of one of its rows or deletes a range.
+func readOverlaps(rr, wr commitrequest.Range) bool {
+	if !rangesOverlap(rr.Lower, rr.Upper, wr.Lower, wr.Upper) {
+		return false
+	}
+	if rr.ReverseRows == nil {
+		return true
+	}
+	point := len(wr.Upper) == len(wr.Lower)+1 && wr.Upper[len(wr.Lower)] == 0 && bytes.HasPrefix(wr.Upper, wr.Lower)
+	if !point {
+		return true
+	}
+	if !bytes.HasPrefix(wr.Lower, rr.ReversePrefix) {
+		return false
+	}
+	rowID, ok := keyspace.DecodeBitmapReverseSuffix(wr.Lower[len(rr.ReversePrefix):])
+	return ok && rr.ReverseRows.Contains(rowID)
 }
 
 func rangesOverlap(aLo, aHi, bLo, bHi []byte) bool {
@@ -495,10 +516,9 @@ func directKeyspaceMismatches(t *testing.T, cluster *rangegen.Cluster, txARes *r
 		case keys.RowIdMap:
 			gotKS[tblKS{name, rangegen.KSRowIDMap}] = true
 		case keys.IndexEntry:
-			// Distinguish 0x00 forward vs 0x01 reverse by whether it's a point read
-			// of length matching reverse key or a range read (all 0x00 are range scans,
-			// all 0x01 are point Get reads!).
-			if len(rd.Upper) == len(rd.Lower)+1 && rd.Upper[len(rd.Lower)] == 0 {
+			// A 0x01 read is a point read or a reverse bitmap read, and a
+			// 0x00 read a range.
+			if rd.ReverseRows() != nil || len(rd.Upper) == len(rd.Lower)+1 && rd.Upper[len(rd.Lower)] == 0 {
 				gotKS[tblKS{name, rangegen.KSBitmapRev}] = true
 			} else {
 				gotKS[tblKS{name, rangegen.KSBitmapFwd}] = true

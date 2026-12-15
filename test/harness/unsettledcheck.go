@@ -67,7 +67,7 @@ func (c *txChecker) checkWalk(rc ConsumeRecord) {
 	var all *WalkPath
 	for i := range w.Paths {
 		p := &w.Paths[i]
-		c.checkWalkPath(what, t, p, w.Links)
+		c.checkWalkPath(what, t, p, w.Links, w.Method != MethodQuery || p.Pages <= 1)
 		if len(p.Rows) > 0 {
 			cc.scenes[pathScenes[p.Path]]++
 		}
@@ -108,13 +108,18 @@ var pathScenes = map[string]string{
 
 // checkWalkPath checks the rows of the path p of the read what of the target
 // t, with the rows of the table of its link that links holds, which its
-// snapshot read, or nil.
-func (c *txChecker) checkWalkPath(what string, t unsettledTarget, p *WalkPath, links map[int64]*string) {
+// snapshot read, or nil. oneSnapshot is whether all the pages of p read one
+// snapshot.
+func (c *txChecker) checkWalkPath(what string, t unsettledTarget, p *WalkPath, links map[int64]*string, oneSnapshot bool) {
 	seen := map[uint64]bool{}
 	for k, r := range p.Rows {
-		if seen[r.Seq] && p.Path == PathDeliveryState {
+		if seen[r.Seq] && p.Path == PathDeliveryState && oneSnapshot {
 			// The order of _due_at does not find an event that comes again
-			// with a later _due_at.
+			// with a later _due_at. Each page of a Query reads a later
+			// snapshot, and the event can move to a later _due_at between
+			// two pages, so a Query of several pages can return it again
+			// after the cursor. _seq does not change, so the other paths
+			// never return an event twice.
 			c.add("TX-3", "%s returned on the path %s the event %d twice", what, p.Path, r.Seq)
 		}
 		seen[r.Seq] = true

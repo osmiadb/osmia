@@ -181,16 +181,34 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 	}
 }
 
-// The path DELIVERY_STATE returns each event once: an event that comes
-// again with a later _due_at keeps the order of _due_at and _seq.
+// The path DELIVERY_STATE of one snapshot returns each event once: an event
+// that comes again with a later _due_at keeps the order of _due_at and _seq.
+// A Query of several pages reads a snapshot for each page, so it can return
+// an event again with a later _due_at, but not out of that order.
 func TestTheChecksOfTheUnsettledEventsReportAnEventTwiceByItsDeadline(t *testing.T) {
-	w := keptWalk()
-	w.Method, w.Paths = MethodQuery, w.Paths[1:2]
-	again := w.Paths[0].Rows[0]
-	again.Due = intPtr(60)
-	w.Paths[0].Rows = append(w.Paths[0].Rows, again)
-	vs, _ := walkViolations(t, w)
-	expectOnly(t, vs, "TX-3", "the event 3 twice")
+	again := func(method string, pages int, due int64) *WalkRecord {
+		w := keptWalk()
+		w.Method, w.Paths = method, w.Paths[1:2]
+		w.Paths[0].Pages = pages
+		r := w.Paths[0].Rows[0]
+		r.Due = intPtr(due)
+		w.Paths[0].Rows = append(w.Paths[0].Rows, r)
+		return w
+	}
+	for _, tc := range []struct {
+		method string
+		pages  int
+	}{{MethodExecuteTx, 1}, {MethodTransaction, 2}, {MethodQuery, 1}} {
+		vs, _ := walkViolations(t, again(tc.method, tc.pages, 60))
+		expectOnly(t, vs, "TX-3", "the event 3 twice")
+	}
+	// Each page of a Query reads a later snapshot, where the event can have
+	// a later _due_at.
+	if vs, _ := walkViolations(t, again(MethodQuery, 2, 60)); len(vs) > 0 {
+		t.Errorf("the checks report %v for an event that a later page of a Query returns with a later _due_at", vs)
+	}
+	vs, _ := walkViolations(t, again(MethodQuery, 2, 40))
+	expectOnly(t, vs, "TX-3", "out of the order of _due_at and _seq")
 }
 
 // A read that a fault ended says nothing of the rules, a Query of a

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // The load of the Streams of a run on a server. The setup creates the
@@ -44,6 +45,8 @@ import (
 //     columns, whose events have their tags in their headers,
 //   - a batch that emits events with one EMIT with FROM unnest of a
 //     parameter (fromEmitOp),
+//   - a batch that emits events with one EMIT with ON ROW ERROR SKIP, some
+//     of whose rows fail (skipEmitOp),
 //   - a batch that truncates the events of a Stream of its tenant, sometimes
 //     with an EMIT before or after the truncate, in the same transaction,
 //   - a Query that reads the events of a Stream of its tenant.
@@ -335,6 +338,8 @@ type loadEvent struct {
 	join, from bool
 	// vis is when the event becomes visible, and its name (schedload.go).
 	vis visibility
+	// skip says that the EMIT of the event has ON ROW ERROR SKIP.
+	skip bool
 }
 
 // colValue is the value of a typed column of an event.
@@ -374,6 +379,8 @@ func (p *planner) streamOp(rng *rand.Rand) txOp {
 		return p.otherEmitOp(rng)
 	case k < 66:
 		return p.fromEmitOp(rng, tn)
+	case k < 69:
+		return p.skipEmitOp(rng, tn)
 	case k < 76:
 		return batch(p.markedIn(tn, p.truncateStream(rng, tn)), nil)
 	}
@@ -498,7 +505,7 @@ func joins(group []loadEvent, e loadEvent) bool {
 	}
 	h := group[0]
 	return h.stream == e.stream && h.orderingKey == e.orderingKey && h.nullKey == e.nullKey && maps.Equal(h.headers, e.headers) &&
-		h.vis == e.vis && h.from == e.from && slices.Equal(colNames(h.cols), colNames(e.cols)) && h.typ != "" && e.typ != ""
+		h.vis == e.vis && h.from == e.from && h.skip == e.skip && slices.Equal(colNames(h.cols), colNames(e.cols)) && h.typ != "" && e.typ != ""
 }
 
 // emitStepsSoon returns what emitSteps returns, and the parameters of VISIBLE
@@ -578,7 +585,17 @@ func emitStatement(group []loadEvent) (st Step, at int, ok bool) {
 		sql.WriteString(" HEADERS " + mark(len(params)))
 		params = append(params, Value{Map: &headers})
 	}
-	at, ok = h.vis.clause(&sql, &params, h.from)
+	var vis strings.Builder
+	at, ok = h.vis.clause(&vis, &params, h.from)
+	clauses := vis.String()
+	if h.skip {
+		if head, ret, found := strings.Cut(clauses, " RETURNING "); found {
+			clauses = head + " ON ROW ERROR SKIP RETURNING " + ret
+		} else {
+			clauses += " ON ROW ERROR SKIP"
+		}
+	}
+	sql.WriteString(clauses)
 	if h.from {
 		rows := make([]Value, len(group))
 		for k, e := range group {
@@ -837,4 +854,59 @@ func promoteOps(life int, tenants []string) []txOp {
 		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{read, markerStepIn(tn, m)}})
 	}
 	return ops
+}
+
+// skipEmitOp returns a batch with the tenant ID tn that emits two to four
+// events to a Stream of loadStreams with one EMIT with ON ROW ERROR SKIP,
+// with the random numbers of rng: with VALUES, or with FROM unnest of a
+// parameter without ORDER BY, whose rows have positions. The value of n of
+// a row breaks the CHECK constraint of the Stream at times, or is a CAST of
+// the marker of the names of the events, which fails with INVALID_VALUE and
+// which no error may hold. An EMIT with VALUES has a VISIBLE AFTER longer
+// than visibleLimit at times, which fails every row. The EMIT returns the
+// receipts at times.
+func (p *planner) skipEmitOp(rng *rand.Rand, tn string) txOp {
+	m := p.markers + 1
+	stream := loadStreams[rng.IntN(len(loadStreams))].name
+	n := 2 + rng.IntN(3)
+	amount := func() string {
+		switch rng.IntN(4) {
+		case 0:
+			return "-1"
+		case 1:
+			return markerEventName + "-n"
+		}
+		return fmt.Sprint(rng.IntN(10))
+	}
+	payload := func(k int) Value { return BytesValue([]byte(eventTag(m, k) + "skip")) }
+	typ := StringValue(eventTypes[rng.IntN(len(eventTypes))])
+	var sql strings.Builder
+	var params []Value
+	add := func(v Value) string {
+		params = append(params, v)
+		return mark(len(params) - 1)
+	}
+	sql.WriteString("EMIT INTO " + stream + " (type, payload, n)")
+	if rng.IntN(2) == 0 {
+		rows := make([]Value, n)
+		for k := range n {
+			rows[k] = StructValue(typ, payload(k), StringValue(amount()))
+		}
+		sql.WriteString(" VALUES (u.type, u.payload, CAST(u.n AS INT64)) FROM unnest(" + add(ArrayValue(rows...)) + ") AS u(type STRING, payload BYTES, n STRING)")
+	} else {
+		var tuples []string
+		for k := range n {
+			tuples = append(tuples, "("+add(typ)+", "+add(payload(k))+", CAST(lower("+add(StringValue(amount()))+") AS INT64))")
+		}
+		sql.WriteString(" VALUES " + strings.Join(tuples, ", "))
+		if rng.IntN(4) == 0 {
+			iv, _ := timeval.IntervalFromMicros((visibleLimit + time.Hour).Microseconds())
+			sql.WriteString(" VISIBLE AFTER " + add(IntervalValue(iv)))
+		}
+	}
+	sql.WriteString(" ON ROW ERROR SKIP")
+	if rng.IntN(2) == 0 {
+		sql.WriteString(" RETURNING _receipt")
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: sql.String(), Params: params}})}
 }

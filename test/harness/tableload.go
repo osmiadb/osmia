@@ -41,6 +41,16 @@ import (
 //     with ARRAY(<query>) and with a count, narrow a read with IN (<query>),
 //     and narrow a read with an index or a unique constraint.
 //
+// Some writes have ON ROW ERROR SKIP (skipOp): inserts into npTable of rows
+// that conflict on their keys, take a contended value of u, or fail in an
+// expression, with ON CONFLICT DO NOTHING or DO UPDATE at times, inserts
+// into ncTable from unnest of a parameter of rows whose links name no row,
+// and inserts into apTable of rows that break its CHECK constraints after
+// they took their numbers, followed by an insert into acTable of a child of
+// the last row that the insert wrote, through last_insert_value(). Others
+// have ON CONFLICT and RETURNING without ON ROW ERROR SKIP, and some go with
+// dry_run.
+//
 // The writes often fail: a value of u that a row has fails with
 // UNIQUE_VIOLATION, an amount that takes n or d out of its CHECK fails with
 // CHECK_VIOLATION, a link to a row that does not exist fails with
@@ -374,6 +384,8 @@ func (p *planner) ruleOp(rng *rand.Rand) txOp {
 			steps = p.markedIn(tn, steps)
 		}
 		op = txOp{method: MethodExecuteTx, tenant: tn, steps: steps}
+	case k < 48:
+		return p.skipOp(rng, tn)
 	default:
 		var steps []Step
 		row := 0
@@ -874,4 +886,189 @@ func ruleFinalReads() []txOp {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{step}})
 	}
 	return ops
+}
+
+// skipOp returns a batch with the tenant ID tn, or with none when tn is "",
+// that writes the tables of the rules with ON ROW ERROR SKIP, or with ON
+// CONFLICT and RETURNING, with the random numbers of rng. A batch without a
+// tenant ID goes with dry_run at times, and then has no marker.
+func (p *planner) skipOp(rng *rand.Rand, tn string) txOp {
+	var steps []Step
+	switch {
+	case tn != "":
+		steps = p.apSkip(rng)
+	case rng.IntN(3) == 0:
+		steps = []Step{p.ncSkip(rng)}
+	case rng.IntN(3) == 0:
+		steps = []Step{p.npUpsert(rng)}
+	default:
+		steps = []Step{p.npSkip(rng)}
+	}
+	if tn == "" && rng.IntN(4) == 0 {
+		return txOp{method: MethodExecuteTx, steps: steps, dryRun: true}
+	}
+	op := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
+	if rng.IntN(100) < sameStatementsPercent {
+		op.method, op.rollback = MethodTransaction, rng.IntN(rollbackOneIn) == 0
+	}
+	return op
+}
+
+// npSkip returns an INSERT into npTable with ON ROW ERROR SKIP of two to four
+// rows: at keys of the batch alone, at hot keys, or at the key of the row
+// before it, with contended values of u, and a value of c that is a
+// parameter, a CAST of a string that is a number or the marker of the names
+// of the events, which fails with INVALID_VALUE and which no error may
+// hold, a NULLIF that gives NULL, a division by 0, or a count of the rows of
+// npTable at the key of the row before it, which reads the state before the
+// statement. It has ON CONFLICT DO NOTHING or DO UPDATE at times, and
+// RETURNING at times.
+func (p *planner) npSkip(rng *rand.Rand) Step {
+	w := p.writer()
+	n := 2 + rng.IntN(3)
+	var params []Value
+	add := func(v Value) string {
+		params = append(params, v)
+		return mark(len(params) - 1)
+	}
+	var rows []string
+	ids := make([]Value, n)
+	for j := range n {
+		ids[j] = p.newKey(j)
+		switch r := rng.IntN(6); {
+		case r < 2:
+			ids[j] = p.npHot(rng)
+		case r == 2 && j > 0:
+			ids[j] = ids[j-1]
+		}
+		var c string
+		switch rng.IntN(7) {
+		case 0:
+			c = "CAST(lower(" + add(StringValue(fmt.Sprint(rng.IntN(3)))) + ") AS INT64)"
+		case 1:
+			c = "CAST(lower(" + add(StringValue(markerEventName+"-c")) + ") AS INT64)"
+		case 2:
+			v := Int64Value(int64(rng.IntN(3)))
+			c = "NULLIF(CAST(" + add(v) + " AS INT64), CAST(" + add(v) + " AS INT64))"
+		case 3:
+			c = "CAST(" + add(Int64Value(2)) + " AS INT64) / CAST(" + add(Int64Value(int64(rng.IntN(2)))) + " AS INT64)"
+		case 4:
+			at := ids[max(j-1, 0)]
+			c = "(SELECT count(*) FROM " + npTable + " AS x WHERE x.id = " + add(at) + ")"
+		default:
+			c = add(Int64Value(int64(rng.IntN(3))))
+		}
+		rows = append(rows, "("+add(ids[j])+", "+add(p.uniqueValue(rng))+", "+c+", "+add(w)+")")
+	}
+	sql := "INSERT INTO " + npTable + " (id, u, c, w) VALUES " + strings.Join(rows, ", ")
+	switch rng.IntN(4) {
+	case 1:
+		sql += " ON CONFLICT (id) DO NOTHING"
+	case 2:
+		sql += " ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w"
+	case 3:
+		sql += " ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w WHERE " + npTable + ".c <> excluded.c"
+	}
+	sql += " ON ROW ERROR SKIP"
+	if rng.IntN(2) == 0 {
+		sql += " RETURNING id, u, c"
+	}
+	return Step{SQL: sql, Params: params}
+}
+
+// npUpsert returns an INSERT ... ON CONFLICT with RETURNING and without ON
+// ROW ERROR SKIP into npTable of two or three rows at distinct keys, of the
+// batch alone or hot, with no value of u: DO NOTHING leaves the rows at
+// keys that rows hold, and DO UPDATE with WHERE the rows whose c it would
+// not change, so the rows that it returns can leave out input rows.
+func (p *planner) npUpsert(rng *rand.Rand) Step {
+	w := p.writer()
+	var ts tuples
+	hot := rng.Perm(p.rules.hot)
+	for j := range 2 + rng.IntN(2) {
+		id := p.newKey(j)
+		if j < len(hot) && rng.IntN(2) == 0 {
+			id = Int64Value(int64(hot[j]))
+		}
+		ts.add(id, NullValue(), Int64Value(int64(rng.IntN(3))), w)
+	}
+	st := ts.step("INSERT INTO " + npTable + " (id, u, c, w)")
+	if rng.IntN(2) == 0 {
+		st.SQL += " ON CONFLICT (id) DO NOTHING RETURNING id"
+	} else {
+		st.SQL += " ON CONFLICT (id) DO UPDATE SET c = excluded.c, w = excluded.w WHERE " + npTable + ".c <> excluded.c RETURNING id, c"
+	}
+	return st
+}
+
+// ncSkip returns an INSERT into ncTable with ON ROW ERROR SKIP from unnest
+// of a parameter of two to four rows, whose link is a CAST of a string: a
+// hot key of npTable, which a row can hold or not, a key that no row holds,
+// or the marker of the names of the events, which fails with INVALID_VALUE.
+// A row can have the key of the row before it. It has RETURNING at times.
+func (p *planner) ncSkip(rng *rand.Rand) Step {
+	w := p.writer()
+	n := 2 + rng.IntN(3)
+	elems := make([]Value, n)
+	for j := range n {
+		id := p.newKey(j)
+		if j > 0 && rng.IntN(5) == 0 {
+			id = p.newKey(j - 1)
+		}
+		ref := StringValue(fmt.Sprint(*p.npHot(rng).Int64))
+		switch rng.IntN(5) {
+		case 0:
+			ref = StringValue(fmt.Sprint(-1 - rng.IntN(3)))
+		case 1:
+			ref = StringValue(markerEventName + "-p")
+		}
+		elems[j] = StructValue(id, ref, w)
+	}
+	sql := "INSERT INTO " + ncTable + " (id, p, w) SELECT u.id, CAST(u.p AS INT64), u.w FROM unnest($p1) AS u(id INT64, p STRING, w STRING) ON ROW ERROR SKIP"
+	if rng.IntN(2) == 0 {
+		sql += " RETURNING id, p"
+	}
+	return Step{SQL: sql, Params: []Value{ArrayValue(elems...)}}
+}
+
+// apSkip returns the statements of a batch with a tenant ID that insert two
+// or three rows into apTable with ON ROW ERROR SKIP: the first with the
+// amount startAmount, and the others with startAmount or an amount that
+// breaks a CHECK constraint after the row took its number. It has RETURNING
+// or an assert at times. Then, at times, an insert into acTable of a child
+// of the last row that the insert wrote, which last_insert_value() gives.
+func (p *planner) apSkip(rng *rand.Rand) []Step {
+	w := p.writer()
+	var ts tuples
+	n := 2 + rng.IntN(2)
+	failing := 0
+	for j := range n {
+		amount := int64(startAmount)
+		if j > 0 {
+			switch rng.IntN(3) {
+			case 0:
+				amount, failing = -1, failing+1
+			case 1:
+				amount, failing = apMaxAmount+1, failing+1
+			}
+		}
+		ts.add(Int64Value(amount), w)
+	}
+	st := ts.step("INSERT INTO " + apTable + " (n, w)")
+	st.SQL += " ON ROW ERROR SKIP"
+	switch rng.IntN(4) {
+	case 0:
+		st.SQL += " RETURNING id, n, d"
+	case 1:
+		st.Assert = &Assert{Kind: AssertMax, N: uint64(n - failing)}
+	case 2:
+		if rng.IntN(2) == 0 {
+			st.Assert = &Assert{Kind: AssertEq, N: uint64(n)}
+		}
+	}
+	steps := []Step{st}
+	if rng.IntN(2) == 0 {
+		steps = append(steps, Step{SQL: "INSERT INTO " + acTable + " (p, k, w) VALUES (last_insert_value(" + apTable + ".id), $p1, $p2)", Params: []Value{p.newKey(0), w}})
+	}
+	return steps
 }

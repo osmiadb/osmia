@@ -1115,7 +1115,11 @@ func (qr *queryRun) count(e syntax.Expr, none int) (int, error) {
 	if !o.ok || o.v.Int64 == nil || *o.v.Int64 < 0 {
 		return 0, notRunForm("LIMIT that is not an INT64 from 0")
 	}
-	return int(min(*o.v.Int64, math.MaxInt32)), nil
+	n := *o.v.Int64
+	if n > math.MaxInt32 {
+		return math.MaxInt32, nil
+	}
+	return int(n), nil
 }
 
 // returning returns the rows of RETURNING with the items list of a

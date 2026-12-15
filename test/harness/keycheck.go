@@ -668,9 +668,24 @@ func (c *txChecker) mustReadRecord(i int, e keyEpoch, shard string, lower, upper
 
 // diffReplay compares a replayed response got against want, the response
 // that a replay of the key gives (replayOf), as the end of a sentence about
-// the replayed send.
+// the replayed send: the results, with the RowErrors and the input rows of
+// the rows of each statement, verbatim.
 func diffReplay(want, got *Response) string {
-	return diffResponses(want, got, nil)
+	if d := diffResponses(want, got, nil); d != "" {
+		return d
+	}
+	for j, w := range want.Results {
+		g := got.Results[j]
+		if !slices.EqualFunc(w.RowErrors, g.RowErrors, func(a, b RowError) bool {
+			return a.RowIndex == b.RowIndex && a.Reason == b.Reason && a.Message == b.Message && maps.Equal(a.Metadata, b.Metadata)
+		}) {
+			return fmt.Sprintf("gives the RowErrors %v for statement %d, and the replay %v", w.RowErrors, j, g.RowErrors)
+		}
+		if !slices.Equal(w.ReturnedRowIndices, g.ReturnedRowIndices) {
+			return fmt.Sprintf("gives returned_row_indices %v for statement %d, and the replay %v", w.ReturnedRowIndices, j, g.ReturnedRowIndices)
+		}
+	}
+	return ""
 }
 
 // replayOf returns the response that a replay of the key of op, a send that

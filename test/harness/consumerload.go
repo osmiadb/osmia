@@ -24,8 +24,10 @@ import (
 // AFTER a few milliseconds, so that a Consumer delivers scheduled events in
 // the order in which they become visible. Some of these requests truncate a
 // Stream of the Consumers, some emit events of queueTypes to the Queues of
-// loadQueues, with their typed columns (queueOp), and some put events in the
-// DLQ of c_fan or of ev_q with INSERT INTO dead_letters() (dlqInsertOp).
+// loadQueues, with their typed columns (queueOp), some with ON ROW ERROR
+// SKIP and rows that break a CHECK constraint, and some put events in the
+// DLQ of c_fan or of ev_q with INSERT INTO dead_letters() (dlqInsertOp),
+// some with ON ROW ERROR SKIP and rows whose _deliver_count of 0 fails them.
 // Each load also has (addConsumerOps):
 //
 //   - before the other requests of the first worker, a batch of each tenant
@@ -356,7 +358,9 @@ const cwDeferType = "cw.defer"
 // the random numbers of rng: to ev_q with a tenant of the load, to ev_gq
 // with none, or to ev_qo with a tenant of h_org, mostly the tenant of the
 // worker of ev_qo, with the typed columns of the Queue, ordering keys, and
-// some with VISIBLE AFTER a few milliseconds.
+// some with VISIBLE AFTER a few milliseconds. Some batches emit with ON ROW
+// ERROR SKIP, and a value of n of -1 breaks the CHECK constraint of the
+// Queue at times.
 func (p *planner) queueOp(rng *rand.Rand) txOp {
 	spec := loadQueues[rng.IntN(3)]
 	tn := ""
@@ -370,11 +374,12 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 		}
 	}
 	events := p.events(rng, tn, 1+rng.IntN(3), false)
+	skip := rng.IntN(4) == 0
 	for k := range events {
 		e := &events[k]
 		// The serial run leaves out the events of the Queues, which a
 		// structured EmitMutation would send.
-		e.stream, e.typ, e.structured = spec.name, queueTypes[rng.IntN(len(queueTypes))], false
+		e.stream, e.typ, e.structured, e.skip = spec.name, queueTypes[rng.IntN(len(queueTypes))], false, skip
 		switch {
 		case !e.join:
 			e.cols = typedCols(rng, spec.shape)
@@ -387,6 +392,9 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 			}
 		default:
 			e.orderingKey, e.cols, e.vis = events[k-1].orderingKey, typedColsFor(rng, colNames(events[k-1].cols)), events[k-1].vis
+		}
+		if at := slices.IndexFunc(e.cols, func(c colValue) bool { return c.name == "n" }); skip && at >= 0 && rng.IntN(3) == 0 {
+			e.cols[at].v = Int64Value(-1)
 		}
 	}
 	steps, emits := p.emitSteps(tn, events)
@@ -404,7 +412,43 @@ func (p *planner) dlqInsertOp(rng *rand.Rand) txOp {
 	if rng.IntN(2) == 0 {
 		target = queueName
 	}
-	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{p.dlqInsertStep(rng, target, 1+rng.IntN(2))})}
+	step := p.dlqInsertStep(rng, target, 1+rng.IntN(2))
+	if rng.IntN(3) == 0 {
+		step = p.dlqSkipStep(rng, target)
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{step})}
+}
+
+// dlqSkipStep returns an INSERT INTO dead_letters() with ON ROW ERROR SKIP
+// of two or three events of the type cw.job into the DLQ of target, with
+// the random numbers of rng, and the tags of the next marker: with VALUES,
+// or from unnest of a parameter. The _deliver_count of an event is 0 at
+// times, which fails its row with INVALID_VALUE. It returns the types of
+// the events at times.
+func (p *planner) dlqSkipStep(rng *rand.Rand, target string) Step {
+	m := p.markers + 1
+	n := 2 + rng.IntN(2)
+	count := func() Value { return Uint64Value(uint64(rng.IntN(3))) }
+	head := "INSERT INTO dead_letters(" + target + ") (type, payload, _deliver_count)"
+	var st Step
+	if rng.IntN(2) == 0 {
+		elems := make([]Value, n)
+		for k := range n {
+			elems[k] = StructValue(StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")), count())
+		}
+		st = Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []Value{ArrayValue(elems...)}}
+	} else {
+		var ts tuples
+		for k := range n {
+			ts.add(StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")), count())
+		}
+		st = ts.step(head)
+	}
+	st.SQL += " ON ROW ERROR SKIP"
+	if rng.IntN(2) == 0 {
+		st.SQL += " RETURNING type"
+	}
+	return st
 }
 
 // dlqInsertStep returns an INSERT INTO dead_letters() of n events of the

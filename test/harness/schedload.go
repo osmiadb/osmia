@@ -40,7 +40,8 @@ import (
 //     emits an event with the same name, with ON CONFLICT IGNORE and the
 //     RETURNING of the commit,
 //   - a batch that emits an event with a name, with ON CONFLICT REJECT or
-//     IGNORE, or without ON CONFLICT,
+//     IGNORE, or without ON CONFLICT, and with ON ROW ERROR SKIP at times,
+//     which skips the event of a name that a scheduled event holds,
 //   - a Query that reads the scheduled events with scheduled_events(), on
 //     one page, or a page at a time of its tenant, or that
 //     reads the visible events.
@@ -381,6 +382,9 @@ func (p *planner) schedOp(rng *rand.Rand) []txOp {
 		events := p.events(rng, tn, 1, false)
 		events[0].stream, events[0].vis = schedStream, namedVisibility(rng)
 		events[0].structured = rng.IntN(4) == 0
+		// With ON ROW ERROR SKIP, a name that a scheduled event holds
+		// skips the event with NAMED_EVENT_EXISTS, and fails no batch.
+		events[0].skip = !events[0].structured && events[0].vis.conflict != syntax.ConflictIgnore && rng.IntN(2) == 0
 		steps, emits := p.emitSteps(tn, events)
 		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}}
 	case k < 92:

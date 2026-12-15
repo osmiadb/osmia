@@ -541,7 +541,7 @@ func (c *txChecker) serialSteps() ([]SerialStep, error) {
 	reads := make([][]SerialStep, len(commits)+1)
 	done := c.done()
 	for i, op := range c.ops {
-		if op.Request.Method == MethodQuery || c.marker[i] != 0 || op.Outcome != OK || onlyStreamReads(c.statements[i]) {
+		if op.Request.Method == MethodQuery || op.Request.DryRun || c.marker[i] != 0 || op.Outcome != OK || onlyStreamReads(c.statements[i]) {
 			continue
 		}
 		obs, err := c.observations(i)

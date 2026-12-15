@@ -12,7 +12,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -135,6 +137,10 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	c.checkForced()
 	c.checkReadOnly()
 	c.checkAsserts()
+	c.checkStepResults()
+	if err := c.checkDryRuns(); err != nil {
+		return nil, err
+	}
 	c.checkKeys(c.done())
 	if err := c.checkReads(); err != nil {
 		return nil, err
@@ -659,6 +665,9 @@ type entryReadCheck struct {
 	step int
 	what string
 	res  *relation
+	// rows is what the model gives for the input rows of a statement whose
+	// input rows have positions, or nil.
+	rows *rowOutcomes
 }
 
 // countMismatch reports whether got, the result of a statement of a request
@@ -676,9 +685,13 @@ func countMismatch(method string, got StepResult, res *relation) (uint64, bool) 
 }
 
 // modelCount returns the count that the statement whose result on the
-// model is res has, and false when the model does not give it: a statement
-// without rows.
-func modelCount(res *relation) (uint64, bool) {
+// model is res, with the outcomes rows of its input rows, has, and false
+// when the model does not give it: a statement without rows and without
+// such outcomes.
+func modelCount(res *relation, rows *rowOutcomes) (uint64, bool) {
+	if rows != nil {
+		return rows.count, true
+	}
 	if res == nil {
 		return 0, false
 	}
@@ -1006,12 +1019,8 @@ func (c *txChecker) checkEntryReads() {
 		if !ok || rc.step >= len(got) {
 			continue
 		}
-		if seen := resultSet(got[rc.step].Rows); !rc.res.gives(seen) {
-			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned other rows than the state before the entry has: %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, describeRowDiff("the "+rc.what, seen, "the state", rowSet(rc.res.rows)))
-			continue
-		}
-		if n, ok := countMismatch(c.ops[opIdx].Request.Method, got[rc.step], rc.res); ok {
-			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned the count %d, and the state before the entry gives %d rows", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, got[rc.step].Count, n)
+		if why := entryReadDiff(c.ops[opIdx].Request.Method, rc, got[rc.step]); why != "" {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, why)
 		}
 	}
 	stepBoundsByLSN := map[logentry.LSN]map[string]pageBoundary{}
@@ -1042,6 +1051,26 @@ func (c *txChecker) checkEntryReads() {
 			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has paginated read %d, which disagrees with the state before the entry: %s", pc.lsn, c.ops[opIdx].ID, pc.step, mismatch)
 		}
 	}
+}
+
+// entryReadDiff says how got, the result of the statement of rc in a
+// request of the method, differs from what the model gives for it on the
+// state before the entry, or "".
+func entryReadDiff(method string, rc entryReadCheck, got StepResult) string {
+	if rc.rows != nil {
+		if why := rc.rows.diff(got); why != "" {
+			return "which " + why + " before the entry"
+		}
+	}
+	if rc.res != nil {
+		if seen := resultSet(got.Rows); !rc.res.gives(seen) {
+			return "which returned other rows than the state before the entry has: " + describeRowDiff("the "+rc.what, seen, "the state", rowSet(rc.res.rows))
+		}
+		if n, ok := countMismatch(method, got, rc.res); ok {
+			return fmt.Sprintf("which returned the count %d, and the state before the entry gives %d rows", got.Count, n)
+		}
+	}
+	return ""
 }
 
 // checkEntry checks the entry at lsn with the changes ch against the
@@ -1121,7 +1150,9 @@ func (c *txChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 		if err := c.checkEntryAs(lsn, i, ch, stmts, steps, sharedLSN); err != nil {
 			return false, err
 		}
-		sameRead := func(a, b entryReadCheck) bool { return a.step == b.step && reflect.DeepEqual(a.res, b.res) }
+		sameRead := func(a, b entryReadCheck) bool {
+			return a.step == b.step && reflect.DeepEqual(a.res, b.res) && reflect.DeepEqual(a.rows, b.rows)
+		}
 		samePage := func(a, b entryPageCheck) bool { return a.step == b.step && reflect.DeepEqual(a.ps, b.ps) }
 		return c.clean(found) &&
 			slices.EqualFunc(c.entryReads[before.reads:found.reads], c.entryReads[found.reads:], sameRead) &&
@@ -1224,6 +1255,7 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	b.sharedLSN = sharedLSN
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers = maps.Clone(c.numbers[lsn])
+	c.outcomeHooks(b, c.leaderTime[lsn])
 	for j, s := range stmts {
 		if steps[j].PageSize > 0 {
 			if q, ok := s.(*syntax.Query); ok {
@@ -1242,6 +1274,7 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			}
 		}
 		res, err := b.run(s, steps[j].Params)
+		rows := b.takeOutcomes()
 		if errors.Is(err, errNotRun) {
 			return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 		}
@@ -1249,17 +1282,17 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
 			return nil
 		}
-		if n, ok := modelCount(res); ok && steps[j].Assert != nil && !steps[j].Assert.holds(n) {
+		if n, ok := modelCount(res, rows); ok && steps[j].Assert != nil && !steps[j].Assert.holds(n) {
 			add("TX-3", "has its statement %d, whose count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, n, steps[j].Assert.Kind, steps[j].Assert.N)
 			return nil
 		}
-		if res != nil {
+		if res != nil || rows != nil {
 			what := "read"
 			if _, read := s.(*syntax.Query); !read {
 				what = "statement with RETURNING"
 			}
 			c.entryReads = append(c.entryReads, entryReadCheck{
-				lsn: lsn, op: i, step: j, what: what, res: res,
+				lsn: lsn, op: i, step: j, what: what, res: res, rows: rows,
 			})
 		}
 	}
@@ -1476,12 +1509,16 @@ func describeRow(ref rowRef) string {
 
 // insertRow is a row that a statement writes, with the text of its key, or
 // why the statement cannot write it, and the reasons of the errors that the
-// evaluation of its values can end with.
+// evaluation of its values can end with. column is the column whose NOT NULL
+// the row breaks, or "", and numbered says that the row took a number of an
+// AUTO_INCREMENT column before it failed.
 type insertRow struct {
-	key   string
-	row   []Value
-	err   error
-	fails failures
+	key      string
+	row      []Value
+	err      error
+	fails    failures
+	column   string
+	numbered bool
 }
 
 // insertRows returns the rows that the insert s writes into t with the
@@ -1510,111 +1547,124 @@ func (b *batchRun) rowsOfTuples(t *catalog.Table, columns []*syntax.Ident, tuple
 	if err != nil {
 		return nil, err
 	}
-	var out []insertRow
+	out := make([]insertRow, 0, len(tuples))
+	for _, tuple := range tuples {
+		out = append(out, b.rowOfTuple(t, rules, columns, tuple))
+	}
+	return out, nil
+}
+
+// rowOfTuple returns the row that a statement writes into t, whose rules
+// are rules, with the tuple of the columns columns, as insertRows says. The
+// row takes the numbers of its AUTO_INCREMENT columns after its values,
+// its tenant, and its defaults, and before its checks: a row whose value
+// fails takes no number.
+func (b *batchRun) rowOfTuple(t *catalog.Table, rules *tableRules, columns []*syntax.Ident, tuple []func(types.Type) (outcome, error)) insertRow {
 	fill := -1
 	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && b.tenant != "" && t.HasTenant() && columns != nil &&
 		!slices.ContainsFunc(columns, func(c *syntax.Ident) bool { return c.Name == t.Columns[pos].Name }) {
 		fill = pos
 	}
-	for _, tuple := range tuples {
-		r, err := insertRow{}, error(nil)
-		r.row = make([]Value, len(t.Columns))
-		given := make([]bool, len(t.Columns))
-		for i := range r.row {
-			r.row[i] = NullValue()
-		}
-		if fill >= 0 {
-			r.row[fill], err = tenantValue(t.Columns[fill], b.tenant)
-			given[fill] = true
-		}
-		var failed failures
-		for k, e := range tuple {
-			if err != nil {
-				break
-			}
-			col := k
-			if columns != nil {
-				pos, found := t.ColumnIndexByName(columns[k].Name)
-				if !found {
-					err = fmt.Errorf("the table has no column %s", columns[k].Name)
-					break
-				}
-				col = pos
-			}
-			if _, generated := rules.generated[col]; generated {
-				err = fmt.Errorf("%w: an INSERT of the generated column %s", errNotRun, t.Columns[col].Name)
-				break
-			}
-			given[col] = true
-			var o outcome
-			if o, err = e(t.Columns[col].Type); err != nil {
-				break
-			}
-			r.fails |= o.fails
-			if !o.ok {
-				failed |= o.fails
-				continue
-			}
-			r.row[col] = o.v
-		}
-		for _, pos := range slices.Sorted(maps.Keys(rules.defaults)) {
-			if err != nil || given[pos] {
-				continue
-			}
-			// A column that the insert leaves out takes its DEFAULT, which
-			// the statement evaluates as its own expressions.
-			ev := evaluator{ids: b.ids}
-			var o outcome
-			if o, err = ev.eval(rules.defaults[pos], t.Columns[pos].Type); err != nil {
-				break
-			}
-			r.fails |= o.fails
-			if !o.ok {
-				failed |= o.fails
-				continue
-			}
-			r.row[pos] = o.v
-		}
-		for _, pos := range rules.auto {
-			if err == nil && !given[pos] {
-				r.row[pos], err = b.number(t, pos, r.row)
-			}
-		}
-		for i, c := range t.Columns {
-			if _, generated := rules.generated[i]; err != nil || failed != 0 || generated {
-				continue
-			}
-			var serr error
-			r.row[i], serr = storeValue(r.row[i], c.Type)
-			if se, ok := errors.AsType[*storeError](serr); ok {
-				r.fails |= se.fail
-				failed |= se.fail
-				continue
-			}
-			if serr != nil {
-				err = fmt.Errorf("the column %s: %w", c.Name, serr)
-			}
-		}
-		if err == nil && failed == 0 {
-			f, ruleFailed, cerr := rules.complete(r.row)
-			r.fails, err = r.fails|f, cerr
-			if ruleFailed {
-				failed |= f | failCheck
-			}
-		}
-		if err == nil && failed != 0 {
-			err = &failError{fails: r.fails, what: fmt.Sprintf("a row of the insert into the table %d", t.ID)}
-		}
-		if err == nil && b.tenant != "" && !rowTenantIs(t, r.row, b.tenant) {
-			err = fmt.Errorf("a row of the table %d has another tenant than the batch", t.ID)
-		}
-		if err == nil {
-			r.key, err = rowKey(t, r.row)
-		}
-		r.err = err
-		out = append(out, r)
+	r, err := insertRow{}, error(nil)
+	r.row = make([]Value, len(t.Columns))
+	given := make([]bool, len(t.Columns))
+	for i := range r.row {
+		r.row[i] = NullValue()
 	}
-	return out, nil
+	if fill >= 0 {
+		r.row[fill], err = tenantValue(t.Columns[fill], b.tenant)
+		given[fill] = true
+	}
+	var failed failures
+	for k, e := range tuple {
+		if err != nil {
+			break
+		}
+		col := k
+		if columns != nil {
+			pos, found := t.ColumnIndexByName(columns[k].Name)
+			if !found {
+				err = fmt.Errorf("the table has no column %s", columns[k].Name)
+				break
+			}
+			col = pos
+		}
+		if _, generated := rules.generated[col]; generated {
+			err = fmt.Errorf("%w: an INSERT of the generated column %s", errNotRun, t.Columns[col].Name)
+			break
+		}
+		given[col] = true
+		var o outcome
+		if o, err = e(t.Columns[col].Type); err != nil {
+			break
+		}
+		r.fails |= o.fails
+		if !o.ok {
+			failed |= o.fails
+			continue
+		}
+		r.row[col] = o.v
+	}
+	for _, pos := range slices.Sorted(maps.Keys(rules.defaults)) {
+		if err != nil || given[pos] {
+			continue
+		}
+		// A column that the insert leaves out takes its DEFAULT, which
+		// the statement evaluates as its own expressions.
+		ev := evaluator{ids: b.ids}
+		var o outcome
+		if o, err = ev.eval(rules.defaults[pos], t.Columns[pos].Type); err != nil {
+			break
+		}
+		r.fails |= o.fails
+		if !o.ok {
+			failed |= o.fails
+			continue
+		}
+		r.row[pos] = o.v
+	}
+	for _, pos := range rules.auto {
+		if err == nil && failed == 0 && !given[pos] {
+			r.row[pos], err = b.number(t, pos, r.row)
+			r.numbered = true
+		}
+	}
+	for i, c := range t.Columns {
+		if _, generated := rules.generated[i]; err != nil || failed != 0 || generated {
+			continue
+		}
+		var serr error
+		r.row[i], serr = storeValue(r.row[i], c.Type)
+		if se, ok := errors.AsType[*storeError](serr); ok {
+			r.fails |= se.fail
+			failed |= se.fail
+			if se.fail == failNotNull {
+				r.column = c.Name
+			}
+			continue
+		}
+		if serr != nil {
+			err = fmt.Errorf("the column %s: %w", c.Name, serr)
+		}
+	}
+	if err == nil && failed == 0 {
+		f, ruleFailed, cerr := rules.complete(r.row)
+		r.fails, err = r.fails|f, cerr
+		if ruleFailed {
+			failed |= f | failCheck
+		}
+	}
+	if err == nil && failed != 0 {
+		err = &failError{fails: r.fails, what: fmt.Sprintf("a row of the insert into the table %d", t.ID)}
+	}
+	if err == nil && b.tenant != "" && !rowTenantIs(t, r.row, b.tenant) {
+		err = fmt.Errorf("a row of the table %d has another tenant than the batch", t.ID)
+	}
+	if err == nil {
+		r.key, err = rowKey(t, r.row)
+	}
+	r.err = err
+	return r
 }
 
 // insertTuples returns the values of each row that the insert s writes, as
@@ -3258,4 +3308,389 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 		slices.SortFunc(combined, func(a, b keyedRow) int { return strings.Compare(a.key, b.key) })
 		return mv.table, combined, nil
 	}
+}
+
+// rowOutcomes is what the model gives for the input rows of a statement
+// whose input rows have positions (rowInputs): which input rows the
+// statement skips with ON ROW ERROR SKIP, and the input row of each row of
+// its RETURNING.
+type rowOutcomes struct {
+	// n is the number of the input rows, and count the number of the rows
+	// that the statement wrote.
+	n     int
+	count uint64
+	// failed holds the reasons of the errors with which each input row
+	// that the statement skips can fail, by its position. link and column
+	// hold the link of a REFERENCE_VIOLATION and the column of a
+	// NOT_NULL_VIOLATION of a skipped row, where one rule decides it.
+	failed map[int]failures
+	link   map[int]string
+	column map[int]string
+	// maybe holds the input rows that the statement can skip or write, with
+	// the reasons with which it can skip each: the state of the scheduled
+	// names decides them, which the checks of the Streams judge.
+	maybe map[int]failures
+	// returned holds the input row of each row of RETURNING, or is nil for
+	// a statement without RETURNING.
+	returned []uint32
+}
+
+// newRowOutcomes returns the outcomes of a statement with n input rows,
+// which skips no row yet.
+func newRowOutcomes(n int, returning bool) *rowOutcomes {
+	o := &rowOutcomes{n: n, failed: map[int]failures{}, link: map[int]string{}, column: map[int]string{}, maybe: map[int]failures{}}
+	if returning {
+		o.returned = []uint32{}
+	}
+	return o
+}
+
+// wrote notes that the statement wrote the input row i.
+func (o *rowOutcomes) wrote(i int) {
+	o.count++
+	if o.returned != nil {
+		o.returned = append(o.returned, uint32(i))
+	}
+}
+
+// skipped notes that the statement skips the input row i, which fails with
+// a reason of f, and the link or the column of the rule that it breaks.
+func (o *rowOutcomes) skipped(i int, f failures, link, column string) {
+	o.failed[i] = f
+	if link != "" {
+		o.link[i] = link
+	}
+	if column != "" {
+		o.column[i] = column
+	}
+}
+
+// diff says how got, the result of the statement, differs from what the
+// model gives, or "".
+func (o *rowOutcomes) diff(got StepResult) string {
+	seen := map[int]bool{}
+	for _, re := range got.RowErrors {
+		i := int(re.RowIndex)
+		seen[i] = true
+		f, failed := o.failed[i]
+		if !failed {
+			f, failed = o.maybe[i]
+		}
+		if !failed {
+			return fmt.Sprintf("skips the input row %d with %s, and the input row passes on the state", i, re.Reason)
+		}
+		if rowFailureOf(re.Reason)&f == 0 {
+			return fmt.Sprintf("skips the input row %d with %s, and the input row fails with %s on the state", i, re.Reason, f)
+		}
+		if link := o.link[i]; link != "" && re.Reason == reasons.ReferenceViolation.Reason() && re.Metadata[reasons.MetadataLink.Name()] != link {
+			return fmt.Sprintf("skips the input row %d with the link %q, and the input row breaks the link %s", i, re.Metadata[reasons.MetadataLink.Name()], link)
+		}
+		if column := o.column[i]; column != "" && re.Reason == reasons.NotNullViolation.Reason() && re.Metadata[reasons.MetadataColumn.Name()] != column {
+			return fmt.Sprintf("skips the input row %d with the column %q, and the input row has NULL in the column %s", i, re.Metadata[reasons.MetadataColumn.Name()], column)
+		}
+	}
+	for _, i := range slices.Sorted(maps.Keys(o.failed)) {
+		if !seen[i] {
+			return fmt.Sprintf("writes the input row %d, which fails with %s on the state", i, o.failed[i])
+		}
+	}
+	if len(o.maybe) > 0 {
+		return ""
+	}
+	if got.Count != o.count {
+		return fmt.Sprintf("gives the count %d, and the state gives %d", got.Count, o.count)
+	}
+	if o.returned != nil && !slices.Equal(got.ReturnedRowIndices, o.returned) {
+		return fmt.Sprintf("returns the rows of the input rows %v, and the state gives %v", got.ReturnedRowIndices, o.returned)
+	}
+	return ""
+}
+
+// rowInputs returns the number of the input rows of the statement s with
+// the parameters params, and true when its input rows have positions: an
+// INSERT, into a table or into dead_letters(), with VALUES or with a query
+// that reads a standalone unnest of a parameter, and an EMIT with VALUES
+// and no FROM, or whose FROM is a standalone unnest of a parameter, without
+// WHERE and ORDER BY. The load sends no aggregate function in such a query.
+func rowInputs(s syntax.Statement, params []Value) (int, bool) {
+	unnestOf := func(from *syntax.From) (int, bool) {
+		if from == nil || from.Unnest != nil {
+			return 0, false
+		}
+		tf, ok := from.First.(*syntax.TableFunc)
+		if !ok || !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 {
+			return 0, false
+		}
+		p, ok := tf.Args[0].(*syntax.Param)
+		if !ok {
+			return 0, false
+		}
+		v, ok := paramOf(params, p)
+		if !ok || v.Array == nil {
+			return 0, false
+		}
+		return len(*v.Array), true
+	}
+	switch s := s.(type) {
+	case *syntax.Insert:
+		if s.Query == nil {
+			return len(s.Values), len(s.Values) > 0
+		}
+		q := s.Query
+		if len(q.With) > 0 || len(q.Selects) != 1 || len(q.OrderBy) > 0 || q.OrderSwitch != nil || q.Limit != nil {
+			return 0, false
+		}
+		sel := q.Selects[0]
+		if sel.Distinct || sel.Where != nil || len(sel.GroupBy) > 0 || sel.Having != nil {
+			return 0, false
+		}
+		return unnestOf(sel.From)
+	case *syntax.Emit:
+		if s.From == nil {
+			return len(s.Values), len(s.Values) > 0
+		}
+		if s.Where != nil || len(s.OrderBy) > 0 || s.OrderSwitch != nil {
+			return 0, false
+		}
+		return unnestOf(s.From)
+	}
+	return 0, false
+}
+
+// skipsRows reports whether the statement s has ON ROW ERROR SKIP, and
+// returns whether it has RETURNING, and whether it can leave out an input
+// row without an error: ON CONFLICT DO NOTHING, DO UPDATE with WHERE, and
+// ON CONFLICT IGNORE of an EMIT.
+func skipsRows(s syntax.Statement) (skip, returning, leaves bool) {
+	switch s := s.(type) {
+	case *syntax.Insert:
+		oc := s.OnConflict
+		return s.OnRowErrorSkip, s.Returning != nil, oc != nil && (oc.DoNothing || oc.Where != nil)
+	case *syntax.Emit:
+		return s.OnRowErrorSkip, s.Returning != nil, s.Visibility != nil && s.Visibility.OnConflict == syntax.ConflictIgnore
+	}
+	return false, false, false
+}
+
+// rowErrorReasons holds the reasons of the errors that ON ROW ERROR SKIP
+// catches, the errors of one input row, by their names.
+var rowErrorReasons = func() map[string]reasons.Error {
+	out := map[string]reasons.Error{}
+	for _, r := range []reasons.Error{
+		reasons.InvalidValue, reasons.ValueOutOfRange, reasons.DivisionByZero, reasons.SizeLimitExceeded, reasons.TenantMismatch,
+		reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.ReferenceViolation, reasons.NamedEventExists,
+	} {
+		out[r.Reason()] = r
+	}
+	return out
+}()
+
+// checkStepResults checks the rows of the RowErrors and of
+// returned_row_indices of each result that the history holds, by the rules
+// of the results of a statement, on every request: a statement without ON
+// ROW ERROR SKIP skips no row; a statement with it skips each input row at
+// most once, in the order of the rows, with an error that ON ROW ERROR SKIP
+// catches, whose metadata names no step and no row, whose fields are those
+// of its reason in valid UTF-8, and which fits in its limit; and a statement whose
+// input rows have positions and that has RETURNING gives the input row of
+// each row that it returns, in their order, and no other statement gives
+// one. A statement that writes each input row that it does not skip counts
+// the rows that it does not skip. A result that breaks a rule is no result
+// of a run of the statement: a violation of TX-3. A replayed response of a
+// batch holds the results of the send of the key that ran, whose own
+// response can be lost, so the rules check it too.
+func (c *txChecker) checkStepResults() {
+	for i, op := range c.ops {
+		res := results(op)
+		if replayed(op) && op.Outcome == OK && op.Request.Method == MethodExecuteTx {
+			res = op.Response.Results
+		}
+		for j, got := range res {
+			if j >= len(c.statements[i]) {
+				break
+			}
+			if why := stepResultRules(c.statements[i][j], op.Request.Steps[j].Params, got); why != "" {
+				c.add("TX-3", "the result of the statement %d of operation %d %s", j, op.ID, why)
+			}
+		}
+	}
+}
+
+// stepResultRules says how got, the result of the statement s with the
+// parameters params, breaks a rule of checkStepResults, or "".
+func stepResultRules(s syntax.Statement, params []Value, got StepResult) string {
+	n, indexed := rowInputs(s, params)
+	skip, returning, leaves := skipsRows(s)
+	if !skip && len(got.RowErrors) > 0 {
+		return fmt.Sprintf("has %d RowErrors, and the statement has no ON ROW ERROR SKIP", len(got.RowErrors))
+	}
+	skippedRows := map[uint32]bool{}
+	for k, re := range got.RowErrors {
+		switch {
+		case int(re.RowIndex) >= n:
+			return fmt.Sprintf("skips the input row %d, and the statement has %d input rows", re.RowIndex, n)
+		case k > 0 && re.RowIndex <= got.RowErrors[k-1].RowIndex:
+			return fmt.Sprintf("skips the input row %d after the input row %d", re.RowIndex, got.RowErrors[k-1].RowIndex)
+		case rowErrorReasons[re.Reason] == (reasons.Error{}):
+			return fmt.Sprintf("skips the input row %d with %s, which ON ROW ERROR SKIP does not catch", re.RowIndex, re.Reason)
+		}
+		if why := rowErrorFields(re); why != "" {
+			return fmt.Sprintf("has the RowError of the input row %d, %s", re.RowIndex, why)
+		}
+		skippedRows[re.RowIndex] = true
+	}
+	if !indexed || !returning {
+		if len(got.ReturnedRowIndices) > 0 {
+			return fmt.Sprintf("gives returned_row_indices %v, and the input rows of the statement have no positions, or it has no RETURNING", got.ReturnedRowIndices)
+		}
+	} else {
+		if len(got.ReturnedRowIndices) != len(got.Rows) {
+			return fmt.Sprintf("gives %d returned_row_indices for %d rows", len(got.ReturnedRowIndices), len(got.Rows))
+		}
+		for k, r := range got.ReturnedRowIndices {
+			switch {
+			case int(r) >= n:
+				return fmt.Sprintf("returns a row of the input row %d, and the statement has %d input rows", r, n)
+			case k > 0 && r <= got.ReturnedRowIndices[k-1]:
+				return fmt.Sprintf("returns a row of the input row %d after a row of the input row %d", r, got.ReturnedRowIndices[k-1])
+			case skippedRows[r]:
+				return fmt.Sprintf("returns a row of the input row %d, which it skips", r)
+			}
+		}
+	}
+	if indexed && !leaves && got.Count+uint64(len(got.RowErrors)) != uint64(n) {
+		return fmt.Sprintf("gives the count %d with %d RowErrors, and the statement has %d input rows, each of which it writes or skips", got.Count, len(got.RowErrors), n)
+	}
+	return ""
+}
+
+// rowLimits holds the limits of a SIZE_LIMIT_EXCEEDED that ON ROW ERROR
+// SKIP catches: those of the values of one input row. The limits of the
+// statement, of the request, and of the response fail the statement.
+var rowLimits = []string{"computed_value", "row", "event"}
+
+// rowErrorFields says how the RowError re breaks the rules of its fields,
+// or "": its metadata has no stepIndex and no rowIndex, each of its fields is
+// a field of its reason, with a value of the list of the field where the
+// field has one, a CHECK_VIOLATION and a UNIQUE_VIOLATION name their
+// constraint, a SIZE_LIMIT_EXCEEDED names a limit of rowLimits, its message
+// and metadata are valid UTF-8, and they fit in dberr.MaxBytes.
+func rowErrorFields(re RowError) string {
+	if !utf8.ValidString(re.Message) {
+		return "whose message is not valid UTF-8"
+	}
+	size := len(re.Message)
+	reason := rowErrorReasons[re.Reason]
+	fields := reason.Metadata()
+	for _, k := range slices.Sorted(maps.Keys(re.Metadata)) {
+		v := re.Metadata[k]
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return fmt.Sprintf("whose metadata has the key %q with the value %q, which are not valid UTF-8", k, v)
+		}
+		size += len(k) + len(v)
+		if k == reasons.MetadataStepIndex.Name() || k == reasons.MetadataRowIndex.Name() {
+			return fmt.Sprintf("whose metadata has %s", k)
+		}
+		at := slices.IndexFunc(fields, func(f reasons.MetadataField) bool { return f.Name() == k })
+		if at < 0 {
+			return fmt.Sprintf("whose metadata has %s, which is no field of %s", k, re.Reason)
+		}
+		if listed := fields[at].Values(); len(listed) > 0 && !slices.Contains(listed, v) {
+			return fmt.Sprintf("whose metadata has %s = %q, which is not in the list of the field", k, v)
+		}
+	}
+	if (re.Reason == reasons.CheckViolation.Reason() || re.Reason == reasons.UniqueViolation.Reason()) && re.Metadata[reasons.MetadataConstraint.Name()] == "" {
+		return "which names no constraint"
+	}
+	if limit := re.Metadata[reasons.MetadataLimit.Name()]; re.Reason == reasons.SizeLimitExceeded.Reason() && !slices.Contains(rowLimits, limit) {
+		return fmt.Sprintf("whose limit %q is no limit of the values of one input row", limit)
+	}
+	if size > dberr.MaxBytes {
+		return fmt.Sprintf("whose message and metadata have %d bytes, more than %d", size, dberr.MaxBytes)
+	}
+	return ""
+}
+
+// outcomeHooks gives b the checks of the EMIT statements and of the INSERT
+// INTO dead_letters() statements of a batch at a state whose leader time is
+// at: the errors with which they fail, and what they give for their input
+// rows.
+func (c *txChecker) outcomeHooks(b *batchRun, at time.Time) {
+	b.emitFails = func(s *syntax.Emit, params []Value, tn string) (*rowOutcomes, error) {
+		return c.emitFails(s, params, tn, at)
+	}
+	b.dlqFails = c.dlqFails
+}
+
+// checkDryRuns checks each batch with dry_run that succeeded. It commits
+// nothing: it has no marker, so an entry of it is an entry without a
+// marker, which the checks of the entries report. Its results are those of
+// its statements on one committed state that it can have read: the rows of
+// RETURNING, the count, the RowErrors, and the input rows of the rows of
+// each statement (entryReadDiff). Results of no such state are a violation
+// of TX-4.
+func (c *txChecker) checkDryRuns() error {
+	done := c.done()
+	for i, op := range c.ops {
+		if !op.Request.DryRun || op.Outcome != OK || op.Response == nil || replayed(op) || c.refused[i] {
+			continue
+		}
+		names := map[string]bool{}
+		for j, s := range c.statements[i] {
+			tables, ok := rowStatement(s)
+			if !ok {
+				return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, notRunForm("a dry run of a statement that reads or writes no rows"))
+			}
+			for _, name := range tables {
+				names[name] = true
+			}
+		}
+		lower, upper, _ := c.window(i, done)
+		tables := slices.Sorted(maps.Keys(names))
+		var first string
+		matched := false
+		for _, lsn := range c.model.tableChanges(tables, lower, upper) {
+			why, err := c.dryRunAt(i, tables, lsn)
+			if err != nil {
+				return fmt.Errorf("operation %d: %w", op.ID, err)
+			}
+			if why == "" {
+				matched = true
+				break
+			}
+			if first == "" {
+				first = why
+			}
+		}
+		if !matched {
+			c.add("TX-4", "the dry run of operation %d gives results that its statements give on no committed state from LSN %d to LSN %d: on the first, %s", op.ID, lower, upper, first)
+		}
+	}
+	return nil
+}
+
+// dryRunAt says how the results of the dry run of operation i differ from
+// those of its statements on the state at lsn of the tables, or "".
+func (c *txChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, error) {
+	op := c.ops[i]
+	b := newBatchRun(c.model.stateAt(tables, lsn), &entryChanges{}, op.Request.Tenant)
+	c.outcomeHooks(b, c.leaderTime[lsn])
+	got := op.Response.Results
+	for j, s := range c.statements[i] {
+		res, err := b.run(s, op.Request.Steps[j].Params)
+		rows := b.takeOutcomes()
+		if errors.Is(err, errNotRun) {
+			return "", fmt.Errorf("statement %d: %w", j, err)
+		}
+		if err != nil {
+			return fmt.Sprintf("its statement %d fails: %v", j, err), nil
+		}
+		if j >= len(got) {
+			return fmt.Sprintf("it has no result of its statement %d", j), nil
+		}
+		if why := entryReadDiff(op.Request.Method, entryReadCheck{step: j, what: "statement", res: res, rows: rows}, got[j]); why != "" {
+			return fmt.Sprintf("its statement %d, %s", j, why), nil
+		}
+	}
+	return "", nil
 }

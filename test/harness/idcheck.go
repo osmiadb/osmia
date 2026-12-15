@@ -332,7 +332,7 @@ func (c *txChecker) serialValues(s SerialStep) Request {
 		return req
 	}
 	if numbers := c.numbers[s.Commit]; s.Commit != 0 && len(numbers) > 0 {
-		req.Steps = c.serialNumbers(s.Op, req, numbers)
+		req.Steps = c.serialNumbers(s.Op, s.Commit, req, numbers)
 	}
 	rows := c.genRows[s.Commit]
 	if s.Commit == 0 || len(rows) == 0 {

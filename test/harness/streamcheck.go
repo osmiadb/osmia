@@ -435,6 +435,10 @@ type wantVis struct {
 	ignore    bool
 	receipt   bool
 	committed bool
+	// skips says that the EMIT has ON ROW ERROR SKIP, and row is the input
+	// row of the event.
+	skips bool
+	row   int
 }
 
 // given reports whether the event has VISIBLE AT or VISIBLE AFTER, which
@@ -591,13 +595,33 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 // the one event of an EMIT without columns, the values of the columns of the
 // definition of the object (emitRows), with the type and the payload of the
 // row. A statement that fails on that definition gives one event that says
-// so, which no committed event has.
+// so, which no committed event has. A statement with ON ROW ERROR SKIP
+// gives no event of a row that fails, or of any row when its VISIBLE AFTER
+// is longer than visibleLimit; with NAMED, an event of it can be missing
+// when a scheduled event holds its name, as with ON CONFLICT IGNORE.
 func (c *txChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []Value) ([]wantEvent, error) {
 	op := c.ops[i]
 	t := c.streams.tables[w.stream]
 	if t == nil {
 		w.payload = fmt.Sprintf("<an EMIT to %s, which has no definition>", w.stream)
 		return []wantEvent{w}, nil
+	}
+	if s.OnRowErrorSkip {
+		rows, err := c.emitRowOutcomes(t, s, params, op.Request.Tenant)
+		if err != nil {
+			return nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
+		}
+		var out []wantEvent
+		for k, r := range rows {
+			if r.failed || w.vis.after && w.vis.micros > visibleLimit.Microseconds() {
+				continue
+			}
+			e := rowEvent(t, w, r.row)
+			e.vis.row, e.vis.skips = k, true
+			e.vis.ignore = e.vis.ignore || e.hasName
+			out = append(out, e)
+		}
+		return out, nil
 	}
 	rows, err := c.emitRows(t, s, params, op.Request.Tenant)
 	if errors.Is(err, errNotRun) {
@@ -619,27 +643,54 @@ func (c *txChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []Va
 // state whose leader time is at: a row that breaks a rule of the columns
 // (emitRows), or a VISIBLE AFTER longer than visibleLimit, or a VISIBLE AT
 // later than visibleLimit after at, which the NOW() of the statement can
-// be. It returns nil for an EMIT that does not fail, or of another object.
-func (c *txChecker) emitFails(s *syntax.Emit, params []Value, tn string, at time.Time) error {
+// be. With ON ROW ERROR SKIP, such a row is skipped and fails no
+// statement. It also returns what the EMIT gives for its input rows when
+// they have positions (rowOutcomes): with NAMED, a row can be skipped with
+// NAMED_EVENT_EXISTS, and with ON CONFLICT IGNORE left out, by the state of
+// the scheduled names, which the checks of the Streams judge. It returns
+// nil and no error for an EMIT of another object.
+func (c *txChecker) emitFails(s *syntax.Emit, params []Value, tn string, at time.Time) (*rowOutcomes, error) {
 	t := c.streams.tables[s.Stream.Name.Name]
-	if t == nil {
-		return nil
+	if t == nil || isAlterEventsName(s.Stream.Name.Name) {
+		return nil, nil
 	}
-	if _, err := c.emitRows(t, s, params, tn); err != nil {
+	rows, err := c.emitRowOutcomes(t, s, params, tn)
+	if err != nil {
 		if _, ok := errors.AsType[*failError](err); ok {
-			return err
+			return nil, err
 		}
-		return nil
+		return nil, nil
 	}
 	w, err := emitOf(s, params)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	late := w.vis.after && w.vis.micros > visibleLimit.Microseconds() || w.vis.at && w.vis.micros > at.Add(visibleLimit).UnixMicro()
-	if late {
-		return &failError{fails: failInvalid, what: "the time of VISIBLE AT or VISIBLE AFTER of the EMIT"}
+	var out *rowOutcomes
+	if n, indexed := rowInputs(s, params); indexed {
+		out = newRowOutcomes(n, s.Returning != nil)
 	}
-	return nil
+	for k, r := range rows {
+		f, failed := r.fails, r.failed
+		if late {
+			// The rules do not say which error of a row comes first.
+			f, failed = f|failInvalid, true
+		}
+		switch {
+		case failed && !s.OnRowErrorSkip:
+			return nil, &failError{fails: f, what: "a row or the time of VISIBLE AT or VISIBLE AFTER of the EMIT"}
+		case out == nil:
+		case failed:
+			out.skipped(k, f, "", r.column)
+		case w.hasName && w.vis.ignore:
+			out.maybe[k] = 0
+		case w.hasName && s.OnRowErrorSkip:
+			out.maybe[k] = failNamed
+		default:
+			out.wrote(k)
+		}
+	}
+	return out, nil
 }
 
 // rowEvent returns w with the values row of the columns of t: its type, its
@@ -1073,6 +1124,9 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 		}
 		ce := got[key][0]
 		got[key] = got[key][1:]
+		if res := c.entryResults(i); w.vis.skips && w.step < len(res) && slices.ContainsFunc(res[w.step].RowErrors, func(re RowError) bool { return int(re.RowIndex) == w.vis.row }) {
+			add("TX-2", "appends the event %s of the input row %d of its statement %d, which the answer of the statement skips", ce.tag(), w.vis.row, w.step)
+		}
 		if w.step >= 0 {
 			byStep[w.step] = append(byStep[w.step], ce)
 		}

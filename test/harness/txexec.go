@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -20,9 +21,10 @@ import (
 // committed entries build, as the server runs them, to know the writes of a
 // batch and the rows of a read. They run only the forms that the load sends:
 // CREATE TABLE, DROP TABLE, TRUNCATE TABLE,
-// PURGE TENANT, INSERT ... VALUES and INSERT ... SELECT, UPDATE and DELETE
-// with WHERE, each with RETURNING or without it, and the queries of
-// querymodel.go. The expressions are those of exprmodel.go, and the
+// PURGE TENANT, INSERT ... VALUES and INSERT ... SELECT, with ON CONFLICT
+// DO NOTHING or DO UPDATE and with ON ROW ERROR SKIP when its input rows
+// have positions, UPDATE and DELETE with WHERE, each with RETURNING or
+// without it, and the queries of querymodel.go. The expressions are those of exprmodel.go, and the
 // subqueries of querymodel.go. A statement of a batch with a tenant ID sees
 // only the rows of that tenant of a table with a tenant column, and an
 // insert into such a table that leaves out the tenant column gives it the
@@ -287,9 +289,13 @@ type batchRun struct {
 	// load (streamSpecOf).
 	createdQueues map[string]*syntax.CreateQueue
 	// emitFails, when it is not nil, returns the failError of an EMIT of a
-	// Stream or a Queue of the load on the state of the batch, or nil
-	// (txChecker.emitFails).
-	emitFails func(s *syntax.Emit, params []Value, tn string) error
+	// Stream or a Queue of the load on the state of the batch, or what it
+	// gives for its input rows (txChecker.emitFails).
+	emitFails func(s *syntax.Emit, params []Value, tn string) (*rowOutcomes, error)
+	// dlqFails, when it is not nil, returns what an INSERT INTO
+	// dead_letters() gives for its input rows on the state of the batch
+	// (txChecker.dlqFails).
+	dlqFails func(s *syntax.Insert, params []Value, tn string) (*rowOutcomes, error)
 	// createdConsumers holds the statements that create a Consumer, and
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
@@ -343,6 +349,11 @@ type batchRun struct {
 	// that RENAME TO gives (alterexec.go).
 	altered map[catalog.ObjectID]*alteredTable
 	renamed map[string]catalog.ObjectID
+	// outcomes holds what the last statement that ran gave for its input
+	// rows, or nil (takeOutcomes), and inserted the last row that the
+	// statements added to each table, which last_insert_value() reads.
+	outcomes *rowOutcomes
+	inserted map[catalog.ObjectID][]Value
 	// sharedLSN, when non-zero, pins reads of SHARED tables to their committed
 	// Shard 0 state at sharedLSN while keeping Data Shard tables at live state.
 	sharedLSN    logentry.LSN
@@ -403,7 +414,7 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
 		newRowIDs: map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
 		altered: map[catalog.ObjectID]*alteredTable{}, renamed: map[string]catalog.ObjectID{},
-		events: newEventBatch(),
+		events: newEventBatch(), inserted: map[catalog.ObjectID][]Value{},
 	}
 }
 
@@ -489,7 +500,13 @@ func (b *batchRun) queries(params []Value) *queryRun {
 			return nil, nil, err
 		}
 		return t, b.rows(t), nil
-	}, evaluator{params: params, ids: b.ids, everyTenant: b.tenant == ""})
+	}, evaluator{params: params, ids: b.ids, everyTenant: b.tenant == "", inserted: func(name string) (*catalog.Table, []Value, error) {
+		t, err := b.table(name)
+		if err != nil {
+			return nil, nil, err
+		}
+		return t, b.inserted[t.ID], nil
+	}})
 	qr.resolveType = b.resolveType
 	return qr
 }
@@ -928,7 +945,9 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).
 		if e, ok := s.(*syntax.Emit); ok && b.emitFails != nil {
-			return nil, b.emitFails(e, params, b.tenant)
+			out, err := b.emitFails(e, params, b.tenant)
+			b.outcomes = out
+			return nil, err
 		}
 		return nil, nil
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
@@ -996,11 +1015,23 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			// An insert into dead_letters(), which the checks of the
 			// Streams and of the Consumers compare with the events of the
 			// entry.
-			return nil, nil
+			if b.dlqFails == nil {
+				return nil, nil
+			}
+			out, err := b.dlqFails(s, params, b.tenant)
+			b.outcomes = out
+			return nil, err
 		}
 		t, err := b.table(s.Table.Name.Name)
 		if err != nil {
 			return nil, err
+		}
+		n, indexed := rowInputs(s, params)
+		if s.OnConflict != nil || s.OnRowErrorSkip {
+			if !indexed {
+				return nil, notRunForm("an INSERT with ON CONFLICT or ON ROW ERROR SKIP whose input rows have no positions")
+			}
+			return b.insertRowwise(t, s, params)
 		}
 		qr := b.queries(params)
 		inserted, err := b.insertRows(t, s, qr.ev)
@@ -1034,6 +1065,15 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		}
 		if fails |= f; fails != 0 {
 			return nil, &failError{fails: fails | b.fails, what: "the INSERT into the table " + s.Table.Name.Name}
+		}
+		if len(written) > 0 {
+			b.inserted[t.ID] = written[len(written)-1]
+		}
+		if indexed {
+			b.outcomes = newRowOutcomes(n, s.Returning != nil)
+			for i := range n {
+				b.outcomes.wrote(i)
+			}
 		}
 		return b.returning(qr, s.Returning, t, s.Table.Name.Name, written)
 	case *syntax.Update:
@@ -1284,4 +1324,560 @@ func requestTenant(ref string) *osmiav1.TenantKey {
 		return &osmiav1.TenantKey{Type: tenantTypeName, Id: ref}
 	}
 	return &osmiav1.TenantKey{Type: name, Id: id}
+}
+
+// takeOutcomes returns what the last statement that ran gave for its input
+// rows (rowOutcomes), or nil, and forgets it.
+func (b *batchRun) takeOutcomes() *rowOutcomes {
+	o := b.outcomes
+	b.outcomes = nil
+	return o
+}
+
+// inputTuple is the values of one input row of an INSERT, which the
+// statement evaluated before it wrote a row, or the reasons of the error of
+// the evaluation of the row, when failed.
+type inputTuple struct {
+	values []func(types.Type) (outcome, error)
+	fails  failures
+	failed bool
+}
+
+// inputTuples returns the values of each input row of the INSERT s into t
+// with the parameters params, whose input rows have positions: each tuple of
+// VALUES, or the row of each element of the array of the standalone unnest
+// of its query. It evaluates every value on the state before the
+// statement, as the server does for a statement whose expressions read a
+// subquery or a path; for another statement, a value reads no state, so
+// the time of its evaluation does not change it.
+func (b *batchRun) inputTuples(t *catalog.Table, s *syntax.Insert, params []Value, qr *queryRun) ([]inputTuple, error) {
+	colTypes := make([]types.Type, 0, len(s.Columns))
+	for _, c := range s.Columns {
+		pos, ok := t.ColumnIndexByName(c.Name)
+		if !ok {
+			return nil, fmt.Errorf("%w %s", errNoColumn, c.Name)
+		}
+		colTypes = append(colTypes, t.Columns[pos].Type)
+	}
+	held := func(fs []func(types.Type) (outcome, error)) (inputTuple, error) {
+		in := inputTuple{values: make([]func(types.Type) (outcome, error), len(fs))}
+		for k, f := range fs {
+			if k >= len(colTypes) {
+				return inputTuple{}, notRunForm("an INSERT with more values than columns")
+			}
+			o, err := f(colTypes[k])
+			if err != nil {
+				return inputTuple{}, err
+			}
+			if !o.ok {
+				in.failed, in.fails = true, in.fails|o.fails
+			}
+			in.values[k] = func(types.Type) (outcome, error) { return o, nil }
+		}
+		return in, nil
+	}
+	var out []inputTuple
+	if s.Query == nil {
+		tuples, err := insertTuples(t, s, qr.ev)
+		if err != nil {
+			return nil, err
+		}
+		for _, fs := range tuples {
+			in, err := held(fs)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, in)
+		}
+		return out, nil
+	}
+	tf := s.Query.Selects[0].From.First.(*syntax.TableFunc)
+	p := tf.Args[0].(*syntax.Param)
+	k, ok := paramIndex(p.Name, len(params))
+	if !ok || params[k].Array == nil {
+		return nil, notRunForm("an INSERT ... SELECT from unnest of no array parameter")
+	}
+	for _, elem := range *params[k].Array {
+		one := slices.Clone(params)
+		one[k] = ArrayValue(elem)
+		tuples, err := insertTuples(t, s, b.queries(one).ev)
+		var fe *failError
+		switch {
+		case errors.As(err, &fe):
+			out = append(out, inputTuple{fails: fe.fails, failed: true})
+			continue
+		case err != nil:
+			return nil, err
+		case len(tuples) != 1:
+			return nil, fmt.Errorf("an element of unnest gives %d rows", len(tuples))
+		}
+		in, err := held(tuples[0])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, in)
+	}
+	return out, nil
+}
+
+// rowAt returns the row of t whose text of its key is ref on the state of
+// the batch.
+func (b *batchRun) rowAt(t *catalog.Table, ref string) ([]Value, bool) {
+	if w, ok := b.writes[rowRef{table: t.ID, key: ref}]; ok {
+		return w.row, !w.deleted
+	}
+	key, ok := b.m.keys[t.ID][ref]
+	if !ok || b.removed(t.ID, key, ref) {
+		return nil, false
+	}
+	return b.m.rows[t.ID][key].values, true
+}
+
+// uniqueRow returns the text of the key of the row of t, other than the row
+// whose key is self, that has the values of row in the columns pos of a
+// unique constraint, in the tenant of row, on the state of the batch, or ""
+// for none. A NULL in the columns matches no row.
+func (b *batchRun) uniqueRow(t *catalog.Table, pos []int, row []Value, self string) string {
+	tn, _ := rowTenant(t, row)
+	for _, i := range pos {
+		if row[i].isNull() {
+			return ""
+		}
+	}
+	for _, kr := range b.rowsOf(t, "") {
+		if kr.key == self {
+			continue
+		}
+		if other, _ := rowTenant(t, kr.row); other != tn {
+			continue
+		}
+		if !slices.ContainsFunc(pos, func(i int) bool { return !sameValue(kr.row[i], row[i]) }) {
+			return kr.key
+		}
+	}
+	return ""
+}
+
+// conflictRow returns the text of the key of the row of t that the row row
+// of an INSERT ... ON CONFLICT oc conflicts with, and its values, on the
+// state of the batch: a row with the same values in the columns of ON
+// CONFLICT, which are the primary key or the columns of a unique
+// constraint. Without columns, ON CONFLICT takes the primary key and then
+// each unique constraint, in their order, and the first row that one holds.
+func (b *batchRun) conflictRow(t *catalog.Table, rules *tableRules, oc *syntax.OnConflict, row []Value, key string) (string, []Value, bool, error) {
+	pk := make([]int, len(t.PrimaryKey.Columns))
+	for k, id := range t.PrimaryKey.Columns {
+		pos, _ := t.ColumnIndex(id)
+		pk[k] = pos
+	}
+	byPK := func() (string, []Value, bool) {
+		old, ok := b.rowAt(t, key)
+		return key, old, ok
+	}
+	byUnique := func(pos []int) (string, []Value, bool) {
+		ref := b.uniqueRow(t, pos, row, "")
+		if ref == "" {
+			return "", nil, false
+		}
+		old, ok := b.rowAt(t, ref)
+		return ref, old, ok
+	}
+	if oc.Columns == nil {
+		if ref, old, ok := byPK(); ok {
+			return ref, old, true, nil
+		}
+		for _, pos := range rules.uniques {
+			if ref, old, ok := byUnique(pos); ok {
+				return ref, old, true, nil
+			}
+		}
+		return "", nil, false, nil
+	}
+	var at []int
+	for _, c := range oc.Columns {
+		pos, ok := t.ColumnIndexByName(c.Name)
+		if !ok {
+			return "", nil, false, fmt.Errorf("%w %s", errNoColumn, c.Name)
+		}
+		at = append(at, pos)
+	}
+	same := func(pos []int) bool {
+		a, b := slices.Sorted(slices.Values(at)), slices.Sorted(slices.Values(pos))
+		return slices.Equal(a, b)
+	}
+	if same(pk) {
+		ref, old, ok := byPK()
+		return ref, old, ok, nil
+	}
+	for _, pos := range rules.uniques {
+		if same(pos) {
+			ref, old, ok := byUnique(pos)
+			return ref, old, ok, nil
+		}
+	}
+	return "", nil, false, notRunForm("ON CONFLICT on columns that are no key of the table")
+}
+
+// doUpdate returns the row that DO UPDATE of oc makes of the row old of t,
+// which the INSERT names name, with the row excluded, and false when its
+// WHERE does not hold. fails holds the reasons of the errors of the row
+// when failed: of an expression of SET or of WHERE, of the value of a
+// column, whose NOT NULL column names, or of a CHECK constraint.
+func (b *batchRun) doUpdate(t *catalog.Table, rules *tableRules, name string, oc *syntax.OnConflict, old, excluded []Value, qr *queryRun) (next []Value, keep bool, fails failures, failed bool, column string, err error) {
+	ev := qr.ev
+	ev.frame = &frame{items: []rowScope{{t: t, name: name, row: old}, {t: t, name: "excluded", row: excluded}}}
+	if oc.Where != nil {
+		o, err := ev.eval(oc.Where, boolType)
+		if err != nil {
+			return nil, false, 0, false, "", err
+		}
+		if !o.ok {
+			return nil, false, o.fails, true, "", nil
+		}
+		fails |= o.fails
+		if !o.isTrue() {
+			return nil, false, fails, false, "", nil
+		}
+	}
+	next = slices.Clone(old)
+	for _, a := range oc.Set {
+		pos, ok := t.ColumnIndexByName(a.Column.Name)
+		if !ok {
+			return nil, false, 0, false, "", fmt.Errorf("%w %s", errNoColumn, a.Column.Name)
+		}
+		if _, generated := rules.generated[pos]; generated || t.Columns[pos].AutoIncrement || slices.Contains(t.PrimaryKey.Columns, t.Columns[pos].ID) || a.Optional {
+			return nil, false, 0, false, "", notRunForm("DO UPDATE SET of the column %s", a.Column.Name)
+		}
+		o, err := ev.eval(a.Value, t.Columns[pos].Type)
+		if err != nil {
+			return nil, false, 0, false, "", err
+		}
+		if fails |= o.fails; !o.ok {
+			return nil, false, fails, true, "", nil
+		}
+		v, err := storeValue(o.v, t.Columns[pos].Type)
+		if se, ok := errors.AsType[*storeError](err); ok {
+			if se.fail == failNotNull {
+				column = a.Column.Name
+			}
+			return nil, false, fails | se.fail, true, column, nil
+		}
+		if err != nil {
+			return nil, false, 0, false, "", err
+		}
+		next[pos] = v
+	}
+	f, ruleFailed, err := rules.complete(next)
+	if err != nil {
+		return nil, false, 0, false, "", err
+	}
+	if fails |= f; ruleFailed {
+		return nil, false, fails | failCheck, true, "", nil
+	}
+	return next, true, fails, false, "", nil
+}
+
+// rowFails returns the reasons of the errors with which the change ch of a
+// row of t, whose key is key, fails at once, as a statement with ON ROW
+// ERROR SKIP checks each row when it writes it, on the state of the batch:
+// a new row at a key that a row holds, a value of a unique constraint that
+// another row of its tenant holds, and a link that names no row of its
+// target. The target can be the row itself. link is the name of the link
+// that the row breaks.
+func (b *batchRun) rowFails(t *catalog.Table, rules *tableRules, ch rowChange, key string) (failures, string, error) {
+	if ch.old == nil && b.exists(t, key) {
+		return failUnique, "", nil
+	}
+	for _, pos := range rules.uniques {
+		if b.uniqueRow(t, pos, ch.new, key) != "" {
+			return failUnique, "", nil
+		}
+	}
+	for _, lr := range rules.links {
+		changed := ch.old == nil
+		for _, pos := range lr.pos {
+			if ch.new[pos].isNull() {
+				changed = false
+				break
+			}
+			if ch.old != nil && !sameValue(ch.old[pos], ch.new[pos]) {
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		target, err := b.targetOf(lr.link)
+		if err != nil {
+			return 0, "", err
+		}
+		if target.ID == t.ID {
+			tn, _ := rowTenant(t, ch.new)
+			vals := make([]Value, len(lr.pos))
+			for i, pos := range lr.pos {
+				vals[i] = ch.new[pos]
+			}
+			ref, err := refKey(target, tn, vals)
+			if err != nil {
+				return 0, "", err
+			}
+			if ref == key {
+				continue
+			}
+		}
+		found, err := b.named(t, lr, ch.new)
+		if err != nil {
+			return 0, "", err
+		}
+		if !found {
+			return failReference, lr.link.Name, nil
+		}
+	}
+	return 0, "", nil
+}
+
+// numberGap is what a statement with ON ROW ERROR SKIP knows of the numbers
+// of a counter of an AUTO_INCREMENT column: the last number that a row that
+// it wrote took, and the number of the rows after that row that took a
+// number and then failed, whose numbers no row has.
+type numberGap struct {
+	last    Value
+	hasLast bool
+	gaps    int
+}
+
+// insertRowwise runs the INSERT s into t, which has ON CONFLICT or ON ROW
+// ERROR SKIP and whose input rows have positions, with the parameters
+// params, on the state of the batch, as the server runs it: it evaluates the
+// values of the input rows, and then decides each input row in their
+// order, on the state after the rows before it. A row conflicts with a row
+// of ON CONFLICT on that state; DO NOTHING leaves it, and DO UPDATE changes
+// the row of the table, once in the statement, when its WHERE holds. With ON
+// ROW ERROR SKIP, a row whose evaluation, values, constraints, or links
+// fail is skipped and leaves no write: each row checks its unique
+// constraints and its links when the statement writes it. Without it, the
+// first such error fails the statement, which checks its links at its end.
+// A row that took a number of an AUTO_INCREMENT column and then failed
+// leaves the number unused: the rows after it take the numbers after it.
+func (b *batchRun) insertRowwise(t *catalog.Table, s *syntax.Insert, params []Value) (*relation, error) {
+	name := s.Table.Name.Name
+	rules, err := b.m.rulesOf(t)
+	if err != nil {
+		return nil, err
+	}
+	qr := b.queries(params)
+	tuples, err := b.inputTuples(t, s, params, qr)
+	if err != nil {
+		return nil, err
+	}
+	out := newRowOutcomes(len(tuples), s.Returning != nil)
+	what := "the INSERT into the table " + name
+	var stmtFails failures
+	var written [][]Value
+	var changes []rowChange
+	var last []Value
+	touched := map[string]bool{}
+	gaps := map[string]*numberGap{}
+	numbers := func(row []Value, wrote bool) error {
+		for _, pos := range rules.auto {
+			tn, _ := rowTenant(t, row)
+			key, err := counterKey(t, pos, tn)
+			if err != nil {
+				return err
+			}
+			g := gaps[key]
+			if g == nil {
+				g = &numberGap{}
+				gaps[key] = g
+			}
+			if !wrote {
+				g.gaps++
+				continue
+			}
+			if g.hasLast {
+				a, _ := counterUint64(g.last)
+				z, _ := counterUint64(row[pos])
+				if z < a+uint64(g.gaps)+1 {
+					b.wrong = append(b.wrong, fmt.Sprintf("gives the number %d to a row of %s after the number %d, and %d rows between them took numbers that no row has", z, what, a, g.gaps))
+				}
+			}
+			g.last, g.hasLast, g.gaps = row[pos], true, 0
+		}
+		return nil
+	}
+	for i, in := range tuples {
+		fail := func(f failures, link, column string) {
+			if s.OnRowErrorSkip {
+				out.skipped(i, f, link, column)
+				return
+			}
+			stmtFails |= f
+		}
+		if in.failed {
+			fail(in.fails, "", "")
+			if !s.OnRowErrorSkip {
+				break
+			}
+			continue
+		}
+		before := maps.Clone(b.numbers)
+		r := b.rowOfTuple(t, rules, s.Columns, in.values)
+		// unused gives back the numbers that the row took, which no row of
+		// the entry has.
+		unused := func() error {
+			if !r.numbered {
+				return nil
+			}
+			b.numbers = before
+			return numbers(r.row, false)
+		}
+		var fe *failError
+		if errors.As(r.err, &fe) {
+			if err := unused(); err != nil {
+				return nil, err
+			}
+			fail(fe.fails, "", r.column)
+			if !s.OnRowErrorSkip {
+				break
+			}
+			continue
+		}
+		if r.err != nil {
+			return nil, r.err
+		}
+		if !s.OnRowErrorSkip {
+			b.fails |= r.fails
+		}
+		ch := rowChange{new: r.row}
+		key := r.key
+		if s.OnConflict != nil {
+			ref, old, found, err := b.conflictRow(t, rules, s.OnConflict, r.row, r.key)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				if err := unused(); err != nil {
+					return nil, err
+				}
+				if s.OnConflict.DoNothing {
+					continue
+				}
+				if touched[ref] {
+					if s.OnRowErrorSkip {
+						fail(failUnique, "", "")
+						continue
+					}
+					stmtFails |= failRequest
+					break
+				}
+				next, keep, f, failed, column, err := b.doUpdate(t, rules, name, s.OnConflict, old, r.row, qr)
+				if err != nil {
+					return nil, err
+				}
+				if failed {
+					fail(f, "", column)
+					if !s.OnRowErrorSkip {
+						break
+					}
+					continue
+				}
+				if !s.OnRowErrorSkip {
+					b.fails |= f
+				}
+				if !keep {
+					continue
+				}
+				nextKey, err := rowKey(t, next)
+				if err != nil {
+					return nil, err
+				}
+				if nextKey != ref {
+					return nil, notRunForm("DO UPDATE that moves the key of a row")
+				}
+				ch, key = rowChange{old: old, new: next}, ref
+			}
+		}
+		if s.OnRowErrorSkip {
+			f, link, err := b.rowFails(t, rules, ch, key)
+			if err != nil {
+				return nil, err
+			}
+			if f != 0 {
+				if ch.old == nil {
+					if err := unused(); err != nil {
+						return nil, err
+					}
+				}
+				fail(f, link, "")
+				continue
+			}
+		} else if ch.old == nil && b.exists(t, key) {
+			stmtFails |= failUnique
+			break
+		}
+		b.writes[rowRef{table: t.ID, key: key}] = batchWrite{row: ch.new}
+		if s.OnRowErrorSkip {
+			f, err := b.applyRules(t, []rowChange{ch})
+			if err != nil {
+				return nil, err
+			}
+			if f != 0 {
+				return nil, fmt.Errorf("the rules of the table %s fail a row that passed its checks: %s", name, f)
+			}
+		} else {
+			changes = append(changes, ch)
+		}
+		if ch.old == nil {
+			if r.numbered {
+				if err := numbers(ch.new, true); err != nil {
+					return nil, err
+				}
+			}
+			last = ch.new
+			if s.Query == nil {
+				b.inserted[t.ID] = ch.new
+			}
+		}
+		touched[key] = true
+		written = append(written, ch.new)
+		out.wrote(i)
+	}
+	if stmtFails != 0 {
+		return nil, &failError{fails: stmtFails | b.fails, what: what}
+	}
+	if !s.OnRowErrorSkip {
+		f, err := b.applyRules(t, changes)
+		if err != nil {
+			return nil, err
+		}
+		if f != 0 {
+			return nil, &failError{fails: f | b.fails, what: what}
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(gaps)) {
+		g := gaps[key]
+		if g.gaps == 0 {
+			continue
+		}
+		raw, ok := b.ch.counters[key]
+		if !ok {
+			continue
+		}
+		highest, err := access.DecodeCounter(raw)
+		if err != nil {
+			return nil, err
+		}
+		if a, _ := counterUint64(g.last); g.hasLast && highest < a+uint64(g.gaps) {
+			b.wrong = append(b.wrong, fmt.Sprintf("writes the counter %x at %d, and %s took the number %d and then %d numbers that no row has", key, highest, what, a, g.gaps))
+		}
+	}
+	if last != nil {
+		b.inserted[t.ID] = last
+	}
+	res, err := b.returning(qr, s.Returning, t, name, written)
+	if err != nil {
+		return nil, err
+	}
+	b.outcomes = out
+	return res, nil
 }

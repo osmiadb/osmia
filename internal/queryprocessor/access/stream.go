@@ -21,7 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The events of a Stream are not keys of the transaction. An EMIT gives its
@@ -47,17 +46,12 @@ import (
 // Stream s emits: the tenant ID of the transaction, or none when the
 // transaction has no tenant ID.
 func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID string) {
-	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
+	if defectOn(defectStreamIgnoresTenant) {
 		return false, 0, ""
 	}
 	tenantID, hasTenant = s.Tenant.Get()
 	return hasTenant, s.Tenant.TypeID(), tenantID
 }
-
-// defectStreamIgnoresTenant is the defect of the test-only build that gives
-// an event no tenant, whatever the tenant ID of the transaction, and that
-// makes a read of one tenant read the events of every tenant of its shard.
-const defectStreamIgnoresTenant = "stream_ignores_tenant"
 
 // WroteStream adds to the transaction the condition that the Stream or the
 // Queue s still exists at the commit. A statement calls it once, after it
@@ -444,7 +438,7 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 // in them.
 func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := uint64(s.ID)
-	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
+	if defectOn(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}
 	}
 	lower, upper, ok, err := r.span(id)

@@ -162,11 +162,6 @@ const rowMaxBytes = 32 << 20
 // row with a larger key fails with INVALID_VALUE.
 const keyMaxBytes = 4 << 10
 
-// defectNullInNotNull is the defect of the test-only build that makes a
-// statement write a row with NULL in a column that does not allow NULL,
-// instead of failing with NOT_NULL_VIOLATION.
-const defectNullInNotNull = "null_in_not_null_column"
-
 // Row is a row of a table: its values, one for each column of the table in
 // the order of its columns, and its key. A Row from Encode also has the
 // value that the table stores. rowID is the internal monotonic row ID for

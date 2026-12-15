@@ -33,11 +33,6 @@ import (
 // definition of the table changed after the snapshot, the commit builds the
 // rows and their entries again with the new definition (changes.go).
 
-// defectEntryKeptOnUpdate is the defect of the test-only build that makes a
-// change of a row keep the entries of the old row that the new row does not
-// have.
-const defectEntryKeptOnUpdate = "entry_kept_on_update"
-
 // entrySet is the entries of one unique constraint of a table.
 type entrySet struct {
 	// what names the constraint in the errors, such as "the constraint _email_key".

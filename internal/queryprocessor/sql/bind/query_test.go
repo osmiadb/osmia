@@ -446,7 +446,7 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 	}
 	if defScope, lvl, m, _, err := second.resolveMember(ref("o", "name")); err != nil {
 		t.Errorf("the sibling scope resolves o.name: %v", err)
-	} else if x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, 0); err != nil || !x.Deps.Outer || first.level.outer != (Deps{Items: 1}) {
+	} else if x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, 0, 0); err != nil || !x.Deps.Outer || first.level.outer != (Deps{Items: 1}) {
 		t.Errorf("the sibling scope resolves o.name to %+v, %v, and the level reads %+v; want a column of the level outside, and its first item", x, err, first.level.outer)
 	}
 }

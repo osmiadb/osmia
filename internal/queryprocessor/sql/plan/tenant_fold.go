@@ -148,7 +148,7 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 		if len(c.Arith) > 0 {
 			return true
 		}
-		for _, xs := range c.Equal {
+		for _, xs := range append(slices.Clip(c.Equal), c.Arrays, c.Same) {
 			if slices.ContainsFunc(xs, reads) {
 				return true
 			}

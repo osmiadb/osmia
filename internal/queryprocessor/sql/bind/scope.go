@@ -87,10 +87,12 @@ type memberRef struct {
 
 // expr returns the expression that reads the column c from the row of the
 // query level that is level levels out. 0 is the level of the expression.
-func (c columnRef) expr(level int) *Expr {
+// The read belongs to the OPTIONAL item item - 1, or to no item when item
+// is 0.
+func (c columnRef) expr(level, item int) *Expr {
 	col := c.rel.columns[c.pos]
 	if pos := c.pos - c.rel.eventBase; pos >= 0 {
-		c.rel.reads.add(pos)
+		c.rel.reads.add(pos, item)
 	}
 	if level > 0 {
 		return outerColumn(level, c.rel.offset+c.pos, col.Name, col.Type)
@@ -260,17 +262,18 @@ func columnNotFound(name string, at int) error {
 }
 
 // read returns the expression that reads the column c of the level of s
-// from the level that is level levels in from it, as columnRef.expr does. A
-// scope of a grouped query reads it from the row of a group, where it can
-// fail at the offset at.
-func (s *scope) read(c columnRef, level, at int) (*Expr, error) {
+// from the level that is level levels in from it, as columnRef.expr does,
+// for the OPTIONAL item item - 1, or for no item when item is 0. A scope of
+// a grouped query reads it from the row of a group, where it can fail at
+// the offset at.
+func (s *scope) read(c columnRef, level, at, item int) (*Expr, error) {
 	if s.level.reads != nil {
 		s.level.reads[c.rel.offset+c.pos] = true
 	}
 	if s.group != nil {
 		return s.group.column(c, level, at)
 	}
-	return c.expr(level), nil
+	return c.expr(level, item), nil
 }
 
 // matchesQualifier reports whether parts (1 or 2 identifiers) directly names
@@ -407,7 +410,7 @@ func (b *binder) resolveRef(ref *syntax.ColumnRef, sc *scope) (*Expr, *linkHandl
 		x.name = ref.Parts[len(ref.Parts)-1].Name
 		return x, nil, nil
 	}
-	x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, ref.Parts[0].At)
+	x, err := defScope.read(columnRef{rel: m.rel, pos: m.pos}, lvl, ref.Parts[0].At, b.optional)
 	if err != nil {
 		return nil, nil, err
 	}

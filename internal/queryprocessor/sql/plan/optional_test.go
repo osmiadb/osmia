@@ -100,23 +100,28 @@ func TestIsNotDistinctFromAndHasOfAnArrayNarrowTheirColumn(t *testing.T) {
 	}
 }
 
-// A primary key leaf that the range of the top-level AND cannot hold, of
-// has(<array>, <column>) or of an OPTIONAL term, narrows the read of the
-// primary key through the bitmap plan. A folded range of the primary key
-// keeps the arrays of has(<array>, <column>).
+// A primary key leaf of an OPTIONAL term, which the range of the top-level
+// AND cannot hold, narrows the read of the primary key through the bitmap
+// plan, and the read claims no narrowing: a run that omits the term reads
+// every row by the primary key. has(<array>, <column>) on a column of a key
+// reads the key as IN does. A folded range of the primary key keeps the
+// arrays of has(<array>, <column>).
 func TestAPrimaryKeyLeafOutsideTheRangeNarrowsTheRead(t *testing.T) {
 	tbl := keyed(t)
-	for _, sql := range []string{
-		"SELECT * FROM t WHERE has(ARRAY[1, 3], a)",
-		"SELECT * FROM t WHERE has(NULL, a)",
-		"SELECT * FROM t WHERE OPTIONAL (a = $x)",
-	} {
-		p := planOf(t, tbl, sql, nil)
-		if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY_KEY (a)" {
-			t.Errorf("Reads(%s) = %q, want the primary key by a", sql, got)
+	p := planOf(t, tbl, "SELECT * FROM t WHERE OPTIONAL (a = $x)", nil)
+	if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY_KEY ()" {
+		t.Errorf("Reads(OPTIONAL (a = $x)) = %q, want the primary key without narrowing", got)
+	}
+	if bm := Scans(p)[0].Bitmap; bm == nil || bm.Where == nil || bm.Where.Kind != BitmapPK {
+		t.Errorf("the bitmap of OPTIONAL (a = $x) = %+v, want a BitmapPK leaf", bm)
+	}
+	for _, sql := range []string{"has(ARRAY[1, 3], a)", "has(NULL, a)"} {
+		has, in := planOf(t, tbl, "SELECT * FROM t WHERE "+sql, nil), planOf(t, tbl, "SELECT * FROM t WHERE a IN (1, 3)", nil)
+		if got, want := formatReads(Reads(has)), formatReads(Reads(in)); got != want {
+			t.Errorf("Reads(%s) = %q, want %q as for IN", sql, got, want)
 		}
-		if bm := Scans(p)[0].Bitmap; bm == nil || bm.Where == nil || bm.Where.Kind != BitmapPK {
-			t.Errorf("the bitmap of %s = %+v, want a BitmapPK leaf", sql, bm)
+		if s := Scans(has)[0]; s.Bitmap != nil || len(s.Range.Columns) != 1 || len(s.Range.Columns[0].Arrays) != 1 {
+			t.Errorf("the scan of %s = %+v, want a range of the array", sql, s)
 		}
 	}
 	const sql = "SELECT * FROM t WHERE has(ARRAY[1, 3], a) AND a > 0 AND f = 1"

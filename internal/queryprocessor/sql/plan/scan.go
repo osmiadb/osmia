@@ -21,9 +21,11 @@ import (
 //     a. Single '=' on every column of PRIMARY KEY in the outermost AND of
 //        WHERE always reads directly from PRIMARY KEY.
 //     b. Otherwise, when no bitmap index or cross-link predicate participates
-//        in WHERE or ORDER BY, full equality (= / IN) on every column of
-//        PRIMARY KEY or any UNIQUE constraint reads directly from that key
-//        (tie-break: primary key, then UNIQUE name in UTF-8 byte order).
+//        in WHERE or ORDER BY, full equality on every column of PRIMARY KEY
+//        or any UNIQUE constraint reads directly from that key (tie-break:
+//        primary key, then UNIQUE name in UTF-8 byte order). A condition of
+//        equality is '=', IN, IS NULL, IS NOT DISTINCT FROM, or
+//        has(<array>, <col>).
 //  2. Otherwise, single-column bitmap indexes (INDEX (<column>)),
 //     primary-key ranges (BitmapPK, including composite PK
 //     prefixes when the table has bitmap indexes), and cross-link predicates
@@ -44,13 +46,15 @@ import (
 // Its bitmap subtree joins the top-level AND whole, apart from the required
 // terms, and carries the index of its item, so a run that omits the item
 // leaves the subtree out without another plan. The reads that only such
-// subtrees make are Optional, and a plan whose run can omit each of its
-// terms reads the primary key too, under which an unfiltered run reads its
-// rows.
+// subtrees make are Optional, and their narrowing shows on no read that a
+// required term or ORDER BY also makes. A plan whose run can omit each of
+// its terms reads the primary key too, under which an unfiltered run reads
+// its rows, unless the order of an index gives its rows.
 //
 // <col> IS NOT DISTINCT FROM <expr> narrows by the equality leaf of the
 // column for a value, and by its IS NULL leaf for NULL. has(<array>, <col>)
-// narrows as <col> IN the elements of the Array.
+// narrows as <col> IN the elements of the Array. Both are conditions of
+// equality on a column of a primary key or UNIQUE key too.
 //
 // A statement that reads the rows of every tenant of a table with a tenant
 // column reads the table by its primary key, tenant by tenant, with no
@@ -75,7 +79,8 @@ type Scan struct {
 	// as the table stores them, and is nil otherwise: then each row holds
 	// every column. A scan through keys that hold each of these columns gives
 	// rows with their values alone, and NULL in each other column, without
-	// reading the rows (cover.go).
+	// reading the rows (cover.go). A run reads ColumnsIn: not the columns
+	// that only the OPTIONAL items that it omits read.
 	Columns []int
 	// Fold holds what the scan settles once for each tenant whose rows it
 	// reads, or is nil when the scan settles nothing.
@@ -354,10 +359,13 @@ type Column struct {
 	// bind.FormInQuery: the values of its query are the values of the
 	// condition. Arrays holds each condition has(<array>, <column>): the
 	// elements of the Array are the values of the condition, and a NULL
-	// Array makes it UNKNOWN.
+	// Array makes it UNKNOWN. Same holds the value of each condition
+	// <column> IS NOT DISTINCT FROM <expr>, which is its one value, NULL
+	// included.
 	Equal        [][]*bind.Expr
 	Queries      []*bind.Expr
 	Arrays       []*bind.Expr
+	Same         []*bind.Expr
 	Lower, Upper []Bound
 	// Arith holds the comparisons of arithmetic that bound the column.
 	Arith []*ArithBound
@@ -874,13 +882,16 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 // each link hop.
 func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	// optional is true while the reads come from an OPTIONAL term. A read
-	// stays optional while only such terms use it.
+	// stays optional while only such terms use it. The columns that the
+	// uses of a read narrow are those of its required uses once it has one:
+	// a run that omits the OPTIONAL terms reads it with those alone.
 	optional := false
-	use := func(r *ScanRead, created bool) *ScanRead {
-		if created {
-			r.Optional = optional
-		} else {
-			r.Optional = r.Optional && optional
+	use := func(r *ScanRead, created bool, rangeCols int) *ScanRead {
+		switch {
+		case created || r.Optional && !optional:
+			r.Optional, r.RangeCols = optional, rangeCols
+		case r.Optional == optional:
+			r.RangeCols = max(r.RangeCols, rangeCols)
 		}
 		return r
 	}
@@ -888,21 +899,17 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	getBasePK := func(rangeCols int) *ScanRead {
 		created := bp.PKSource == nil
 		if created {
-			bp.PKSource = &ScanRead{Table: *t, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, RangeCols: rangeCols}
-		} else if rangeCols > bp.PKSource.RangeCols {
-			bp.PKSource.RangeCols = rangeCols
+			bp.PKSource = &ScanRead{Table: *t, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
 		}
-		return use(bp.PKSource, created)
+		return use(bp.PKSource, created, rangeCols)
 	}
 	getBaseIdx := func(k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := baseByKey[k]
 		if !ok {
-			r = &ScanRead{Table: *t, Key: k, RangeCols: rangeCols}
+			r = &ScanRead{Table: *t, Key: k}
 			baseByKey[k] = r
-		} else if rangeCols > r.RangeCols {
-			r.RangeCols = rangeCols
 		}
-		return use(r, !ok)
+		return use(r, !ok, rangeCols)
 	}
 
 	type hopCollector struct {
@@ -915,18 +922,19 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	hopsByPath := map[int]*hopCollector{}
 	var hopOrder []int
 	getHop := func(p *bind.Path, target bind.Table) *hopCollector {
+		pkCols := len(target.Def.PrimaryKey.Columns)
 		if hc, ok := hopsByPath[p.Index]; ok {
-			use(hc.pk, false)
+			use(hc.pk, false, pkCols)
 			return hc
 		}
 		hc := &hopCollector{
 			path:    p,
 			target:  target,
-			pk:      &ScanRead{Table: target, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Path: p.Name, RangeCols: len(target.Def.PrimaryKey.Columns)},
+			pk:      &ScanRead{Table: target, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Path: p.Name},
 			uniques: map[catalog.Key]*ScanRead{},
 			indexes: map[catalog.Key]*ScanRead{},
 		}
-		use(hc.pk, true)
+		use(hc.pk, true, pkCols)
 		hopsByPath[p.Index] = hc
 		hopOrder = append(hopOrder, p.Index)
 		return hc
@@ -934,22 +942,18 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	getHopUnique := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := hc.uniques[k]
 		if !ok {
-			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, RangeCols: rangeCols}
+			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name}
 			hc.uniques[k] = r
-		} else if rangeCols > r.RangeCols {
-			r.RangeCols = rangeCols
 		}
-		return use(r, !ok)
+		return use(r, !ok, rangeCols)
 	}
 	getHopIdx := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := hc.indexes[k]
 		if !ok {
-			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, RangeCols: rangeCols}
+			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name}
 			hc.indexes[k] = r
-		} else if rangeCols > r.RangeCols {
-			r.RangeCols = rangeCols
 		}
-		return use(r, !ok)
+		return use(r, !ok, rangeCols)
 	}
 
 	attachHopCols := func(hop *PlannedLinkHop, prevHop *hopCollector) *hopCollector {
@@ -1050,9 +1054,9 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		getBasePK(0)
 	}
 	attachWhere(bp.Where)
-	if omittable(bp.Where) {
+	if omittable(bp.Where) && len(bp.OrderBy) == 0 && bp.CrossLinkOrder == nil {
 		// A run that omits every term of WHERE reads every row of the table
-		// by its primary key.
+		// by its primary key, unless the order of an index gives the rows.
 		getBasePK(0)
 	}
 	attachWhere(bp.ExtraNullWhere)
@@ -1184,16 +1188,15 @@ func hasNonPKBitmapLeaf(e *BitmapExpr) bool {
 }
 
 // pkOnlyInBitmap reports whether e has a BitmapPK leaf that the range of
-// the conditions of the top-level AND cannot hold: a leaf of has(<array>,
-// <column>), or a leaf of an OPTIONAL term, which optional tells for the
-// subtree e.
+// the conditions of the top-level AND cannot hold: a leaf of an OPTIONAL
+// term, which optional tells for the subtree e.
 func pkOnlyInBitmap(e *BitmapExpr, optional bool) bool {
 	if e == nil {
 		return false
 	}
 	optional = optional || e.Optional > 0
 	if e.Kind == BitmapPK {
-		return optional || slices.ContainsFunc(e.PKRange.Columns, func(c Column) bool { return len(c.Arrays) > 0 })
+		return optional
 	}
 	return slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool { return pkOnlyInBitmap(ch, optional) })
 }
@@ -1724,7 +1727,9 @@ func extractInArrayLeaf(pos int, arr *bind.Expr, bmCols map[int]bitmapCol, hasBM
 // scan: the equality leaf of the column for a value that is not NULL, and
 // its IS NULL leaf for NULL. A column of the table also takes an <expr>
 // that bounds a range of the scan. A column of a link takes the leaves of
-// the link.
+// the link. When both leaves are leaves of one single-column bitmap index,
+// the leaf has its Key and Pos, so that a scan in the order of the index
+// reads the span of the value alone.
 func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef, exact bool) *BitmapExpr {
 	for _, side := range [][2]*bind.Expr{{x.Args[0], x.Args[1]}, {x.Args[1], x.Args[0]}} {
 		col, val := side[0], side[1]
@@ -1739,7 +1744,11 @@ func extractNotDistinct(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bi
 		if eq == nil || null == nil {
 			return nil
 		}
-		return &BitmapExpr{Kind: BitmapNotDistinct, Value: val, Exact: exact, Children: []*BitmapExpr{eq, null}}
+		nd := &BitmapExpr{Kind: BitmapNotDistinct, Value: val, Exact: exact, Children: []*BitmapExpr{eq, null}}
+		if eq.Kind == BitmapEq && null.Kind == BitmapIsNull && eq.Key == null.Key {
+			nd.Key, nd.Pos = eq.Key, eq.Pos
+		}
+		return nd
 	}
 	return nil
 }
@@ -2058,11 +2067,6 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 	filtered := make([]*BitmapExpr, 0, len(children)+1)
 	for _, ch := range children {
 		if ch.Kind == BitmapPK {
-			// The conditions of the AND give no has(<array>, <column>),
-			// so the folded range keeps the arrays of the leaf.
-			for i, col := range ch.PKRange.Columns[:min(len(ch.PKRange.Columns), len(r.Columns))] {
-				r.Columns[i].Arrays = append(slices.Clip(r.Columns[i].Arrays), col.Arrays...)
-			}
 			continue
 		}
 		if len(r.Columns) > 1 && inPKPrefix(ch.Pos) && (ch.Kind == BitmapEq || ch.Kind == BitmapRange || ch.Kind == BitmapIn || ch.Kind == BitmapInQuery || ch.Kind == BitmapIsNull) {
@@ -2209,12 +2213,25 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 				col := on(pos)
 				col.Equal = append(col.Equal, nil)
 			}
+		case bind.FormHas:
+			if pos, ok := directColPos(x.Args[1], t, at); ok && fixedExprs(at, x.Args[0]) {
+				col := on(pos)
+				col.Arrays = append(col.Arrays, x.Args[0])
+			}
 		case bind.FormCompare:
+			l, rt := x.Args[0], x.Args[1]
+			if x.Op == syntax.OpNotDistinct {
+				if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
+					on(pos).Same = append(on(pos).Same, rt)
+				} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
+					on(pos).Same = append(on(pos).Same, l)
+				}
+				continue
+			}
 			op, ok := flipped[x.Op]
 			if !ok {
 				continue
 			}
-			l, rt := x.Args[0], x.Args[1]
 			if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
 				compare(pos, x.Op, rt)
 			} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
@@ -2224,7 +2241,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 				col.Arith = append(col.Arith, ab)
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot,
-			bind.FormHas, bind.FormHasAny, bind.FormHasAll, bind.FormOptional:
+			bind.FormHasAny, bind.FormHasAll, bind.FormOptional:
 		}
 	}
 	return c
@@ -2240,7 +2257,7 @@ func (c conditions) rangeOf(k keyDef) (r Range, equal int) {
 			break
 		}
 		r.Columns = append(r.Columns, *col)
-		if len(col.Equal) == 0 && len(col.Queries) == 0 {
+		if len(col.Equal)+len(col.Queries)+len(col.Arrays)+len(col.Same) == 0 {
 			break
 		}
 		equal++

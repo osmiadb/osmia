@@ -34,7 +34,7 @@ func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []
 			}
 			for _, r := range rels {
 				for pos, c := range r.columns {
-					x, err := sc.read(columnRef{rel: r, pos: pos}, 0, item.At)
+					x, err := sc.read(columnRef{rel: r, pos: pos}, 0, item.At, b.optional)
 					if err != nil {
 						return nil, nil, nil, err
 					}

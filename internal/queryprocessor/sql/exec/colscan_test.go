@@ -454,7 +454,9 @@ func TestASortAfterAChangeOfTheColumnsHoldsTheSizeOfTheKVStore(t *testing.T) {
 // A scan of sealed rows reads no row of the KV Store for a column that no
 // node reads, under ORDER BY too, and for a column that only an OPTIONAL
 // item that the run omits reads: by a scan of every row and through the
-// candidates of a bitmap.
+// candidates of a bitmap. When the keys of the bitmap hold the other
+// columns, the run reads those keys alone, as the statement without the
+// item does: no file and no row.
 func TestAScanOfSealedRowsLeavesOutTheColumnsThatTheRunDoesNotRead(t *testing.T) {
 	kv, col := colWorld(t, 5000, 7, 64, 0)
 	omitted := &bind.ParamValues{Values: []types.Value{types.Null()}, Omitted: bind.OptionalMask{1}}
@@ -463,17 +465,18 @@ func TestAScanOfSealedRowsLeavesOutTheColumnsThatTheRunDoesNotRead(t *testing.T)
 		sql    string
 		params *bind.ParamValues
 		reads  bool
+		cover  bool
 	}{
-		{"SELECT id FROM t WHERE v > 99 ORDER BY v DESC, id LIMIT 5", nil, false},
-		{"SELECT id FROM t WHERE k = 5 ORDER BY v DESC, id LIMIT 5", nil, false},
-		{"SELECT id FROM t WHERE k = 5 ORDER BY v DESC, id", nil, false},
-		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", omitted, false},
-		{"SELECT id FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false},
-		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", sent, true},
-		{"SELECT count(*) AS c FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false},
-		{"SELECT k, sum(v + 1) AS s FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) GROUP BY k", omitted, false},
-		{"SELECT k, sum(v + 1) AS s FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) GROUP BY k", sent, true},
-		{"SELECT k, sum(v + 1) AS s FROM t GROUP BY k HAVING OPTIONAL (count(j->>'k') > $p)", omitted, false},
+		{"SELECT id FROM t WHERE v > 99 ORDER BY v DESC, id LIMIT 5", nil, false, false},
+		{"SELECT id FROM t WHERE k = 5 ORDER BY v DESC, id LIMIT 5", nil, false, false},
+		{"SELECT id FROM t WHERE k = 5 ORDER BY v DESC, id", nil, false, false},
+		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", omitted, false, false},
+		{"SELECT id FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false, true},
+		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", sent, true, false},
+		{"SELECT count(*) AS c FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false, true},
+		{"SELECT k, sum(v + 1) AS s FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) GROUP BY k", omitted, false, false},
+		{"SELECT k, sum(v + 1) AS s FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k) GROUP BY k", sent, true, false},
+		{"SELECT k, sum(v + 1) AS s FROM t GROUP BY k HAVING OPTIONAL (count(j->>'k') > $p)", omitted, false, false},
 	} {
 		params := q.params
 		if params == nil {
@@ -485,6 +488,12 @@ func TestAScanOfSealedRowsLeavesOutTheColumnsThatTheRunDoesNotRead(t *testing.T)
 		got := runColParams(t, col, q.sql, params)
 		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
 			t.Errorf("%s gives %d rows and holds %d bytes over the projection, and %d rows and %d bytes over the KV Store", q.sql, len(got.rows), got.peak, len(want.rows), want.peak)
+		}
+		if q.cover {
+			if col.proj.Batches != batches || col.kvRows() > 0 {
+				t.Errorf("%s reads %d batches of the files and %d rows of the KV Store, want the keys of its bitmap alone", q.sql, col.proj.Batches-batches, col.kvRows())
+			}
+			continue
 		}
 		if col.proj.Batches == batches {
 			t.Errorf("%s reads no batch of the files", q.sql)

@@ -208,7 +208,7 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 		if !ok {
 			return nil, dberr.Internal(fmt.Errorf("the link %s of %s.%s references missing column %d", lnk.Name, rel.schema, rel.object, colID))
 		}
-		x, err := defScope.read(columnRef{rel: rel, pos: pos}, lvl, at)
+		x, err := defScope.read(columnRef{rel: rel, pos: pos}, lvl, at, b.optional)
 		if err != nil {
 			return nil, err
 		}
@@ -259,7 +259,7 @@ func (b *binder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, erro
 	if h.rel.tenant <= 0 {
 		return nil, dberr.Internal(fmt.Errorf("the path %s reads the TENANT KEY table %s across tenants from a relation without a tenant column", h.pathName, target.Name))
 	}
-	txExpr, err := h.relScope.read(columnRef{rel: h.rel, pos: h.rel.tenant - 1}, h.relLevel, at)
+	txExpr, err := h.relScope.read(columnRef{rel: h.rel, pos: h.rel.tenant - 1}, h.relLevel, at, b.optional)
 	if err != nil {
 		return nil, err
 	}

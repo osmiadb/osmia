@@ -843,9 +843,9 @@ func TestUncorrelatedInSubqueryDynamicBitmapOCCPrecision(t *testing.T) {
 
 // A read by IS NOT DISTINCT FROM or by has(<array>, <column>) on an indexed
 // column reads the entries of its values alone: the entries of the value,
-// or of NULL, or of each element of the Array. A commit of a row with
-// another value does not conflict with it, and a commit of a row with one
-// of its values does.
+// or of NULL, or of each element of the Array. So does a page of a read in
+// the order of the index. A commit of a row with another value does not
+// conflict with it, and a commit of a row with one of its values does.
 func TestNullSafeAndArrayReadsConflictOnlyWithTheirValues(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -857,12 +857,18 @@ func TestNullSafeAndArrayReadsConflictOnlyWithTheirValues(t *testing.T) {
 		)
 		cl.batch(t, sqlStep("INSERT INTO d (id, s) VALUES (1, 'a'), (2, NULL), (3, 'b')"))
 		next := int64(100)
+		const paged = "SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1 ORDER BY s, id"
 		for _, tc := range []struct {
 			read     string
 			params   []*osmiav1.Value
 			write    string
 			conflict bool
 		}{
+			{paged, []*osmiav1.Value{stringValue("b")}, "'a'", false},
+			{paged, []*osmiav1.Value{stringValue("b")}, "'c'", false},
+			{paged, []*osmiav1.Value{stringValue("b")}, "'b'", true},
+			{paged, []*osmiav1.Value{nullValue()}, "'c'", false},
+			{paged, []*osmiav1.Value{nullValue()}, "NULL", true},
 			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{stringValue("a")}, "'c'", false},
 			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{stringValue("a")}, "'a'", true},
 			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{nullValue()}, "'a'", false},
@@ -872,13 +878,87 @@ func TestNullSafeAndArrayReadsConflictOnlyWithTheirValues(t *testing.T) {
 			{"SELECT id FROM d WHERE has($p1, s)", []*osmiav1.Value{arrayValue()}, "'a'", false},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
-			tx.run(t, sqlStep(tc.read, tc.params...))
+			step := sqlStep(tc.read, tc.params...)
+			if tc.read == paged {
+				step = pageStep(tc.read, 5, "", tc.params...)
+			}
+			tx.run(t, step)
 			next++
 			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
 			cl.batch(t, sqlStep("INSERT INTO d (id, s) VALUES ($p1, "+tc.write+")", int64Value(next)))
 			got := tx.commit(t)
 			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
 				t.Errorf("commit of %s with %v after an insert of %s = %v, want a conflict: %v", tc.read, tc.params, tc.write, got, tc.conflict)
+			}
+		}
+	}))
+}
+
+// On a table without single-column indexes, IS NOT DISTINCT FROM and
+// has(<array>, <column>) on the column of the primary key or of a unique
+// constraint read by that key, as '=' and IN do: EXPLAIN shows the key
+// with the column, and the read takes the keys of its values alone. IS NOT
+// DISTINCT FROM with NULL takes the rows whose column is NULL, which the
+// primary key has none of. A commit of a row with another value does not
+// conflict with the read, and a commit of a row with one of its values
+// does.
+func TestNullSafeAndArrayReadsOfAKeyConflictOnlyWithTheirValues(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE k (id INT64, u Nullable(STRING), PRIMARY KEY (id), CONSTRAINT k_u UNIQUE (u))"),
+			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
+		)
+		cl.batch(t, sqlStep("INSERT INTO k (id, u) VALUES (1, 'a'), (2, NULL), (3, 'b')"))
+		ids := func(vs ...int64) *osmiav1.Value {
+			out := make([]*osmiav1.Value, len(vs))
+			for i, v := range vs {
+				out[i] = int64Value(v)
+			}
+			return arrayValue(out...)
+		}
+		pk, unique := readOf("k", "id"), keyRead("k", "UNIQUE", "k_u", "u")
+		next := int64(100)
+		for _, tc := range []struct {
+			read     string
+			param    *osmiav1.Value
+			explain  *osmiav1.Row
+			rows     []int64
+			write    string
+			conflict bool
+		}{
+			{"SELECT id FROM k WHERE id IS NOT DISTINCT FROM $p1", int64Value(1), pk, []int64{1}, "INSERT INTO k (id, u) VALUES ($p1, 'p1')", false},
+			{"SELECT id FROM k WHERE $p1 IS NOT DISTINCT FROM id", int64Value(1), pk, []int64{1}, "UPDATE k SET u = 'a1' WHERE id = 1", true},
+			{"SELECT id FROM k WHERE id IS NOT DISTINCT FROM $p1", nullValue(), pk, nil, "INSERT INTO k (id, u) VALUES ($p1, 'p2')", false},
+			{"SELECT id FROM k WHERE has($p1, id)", ids(1, 3), pk, []int64{1, 3}, "INSERT INTO k (id, u) VALUES ($p1, 'p3')", false},
+			{"SELECT id FROM k WHERE has($p1, id)", ids(1, 3), pk, []int64{1, 3}, "UPDATE k SET u = 'b1' WHERE id = 3", true},
+			{"SELECT id FROM k WHERE u IS NOT DISTINCT FROM $p1", stringValue("b1"), unique, []int64{3}, "INSERT INTO k (id, u) VALUES ($p1, 'c')", false},
+			{"SELECT id FROM k WHERE $p1 IS NOT DISTINCT FROM u", nullValue(), unique, []int64{2}, "INSERT INTO k (id, u) VALUES ($p1, 'd')", false},
+			{"SELECT id FROM k WHERE u IS NOT DISTINCT FROM $p1", nullValue(), unique, []int64{2}, "INSERT INTO k (id, u) VALUES ($p1, NULL)", true},
+			{"SELECT id FROM k WHERE has($p1, u)", arrayValue(stringValue("a1"), stringValue("z")), unique, []int64{1}, "INSERT INTO k (id, u) VALUES ($p1, 'e')", false},
+			{"SELECT id FROM k WHERE has($p1, u)", arrayValue(stringValue("a1"), stringValue("f")), unique, []int64{1}, "INSERT INTO k (id, u) VALUES ($p1, 'f')", true},
+		} {
+			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read, Params: paramsOf(tc.param)})
+			if got.code != 0 {
+				t.Fatalf("Query of EXPLAIN %s = %v, want the rows", tc.read, got)
+			}
+			checkRowSet(t, "EXPLAIN "+tc.read, res.GetColumns(), res.GetRows(), explainColumns, []*osmiav1.Row{tc.explain}, true)
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			if rows := rowInt64s(tx.run(t, sqlStep(tc.read, tc.param)).GetRows().GetRows(), 0); !slices.Equal(rows, tc.rows) {
+				t.Errorf("%s with %v = %v, want %v", tc.read, tc.param, rows, tc.rows)
+			}
+			next++
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
+			write := sqlStep(tc.write)
+			if strings.Contains(tc.write, "$p1") {
+				write = sqlStep(tc.write, int64Value(next))
+			}
+			cl.batch(t, write)
+			got = tx.commit(t)
+			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
+				t.Errorf("commit of %s with %v after %s = %v, want a conflict: %v", tc.read, tc.param, tc.write, got, tc.conflict)
 			}
 		}
 	}))

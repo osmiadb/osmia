@@ -10,6 +10,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -88,7 +91,7 @@ func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err
 			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))
 		}
 	}()
-	m, err := openMachine(disk, crashState, nil)
+	m, err := check.OpenMachine(disk, crashState, nil)
 	if err != nil {
 		return nil, fmt.Errorf("open the state machine: %w", err)
 	}
@@ -115,14 +118,14 @@ func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err
 
 // prefix returns the events whose marks are at most m. They are the first
 // events of the history, because the marks do not go down.
-func (r *recorder) prefix(m int) []Event {
+func (r *recorder) prefix(m int) []history.Event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := 0
 	for n < len(r.marks) && r.marks[n] <= m {
 		n++
 	}
-	return append([]Event(nil), r.events[:n]...)
+	return append([]history.Event(nil), r.events[:n]...)
 }
 
 // crashFate is what a crash keeps of the operations that were not durable.
@@ -190,8 +193,8 @@ func runCrashPointsOf(ctx context.Context, root string, s Seed, parallel int, ru
 	ops := sc.disk.Ops()
 	points := len(ops) + 1
 	type outcome struct {
-		vs     []Violation
-		scenes Scenes
+		vs     []history.Violation
+		scenes check.Scenes
 	}
 	outs := make([]outcome, points)
 	prog := newProgress(ctx, points, fmt.Sprintf("crash points of the recording of the seed %s in the test binary", s))
@@ -213,7 +216,7 @@ func runCrashPointsOf(ctx context.Context, root string, s Seed, parallel int, ru
 		return nil, 0, err
 	}
 
-	res := &Result{Seed: s, LogLayer: crashLogLayer, History: sc.rec.history(), Scenes: Scenes{}}
+	res := &Result{Seed: s, LogLayer: crashLogLayer, History: sc.rec.history(), Scenes: check.Scenes{}}
 	for _, o := range outs {
 		res.Violations = append(res.Violations, o.vs...)
 		res.Scenes.Add(o.scenes)
@@ -247,7 +250,7 @@ func opBefore(ops []vfs.Op, b int) string {
 // leaves, with the fate f, starts the WAL and the State Machine on it, and
 // checks them. It returns the violations and the scenes. It returns an error
 // only when it cannot check the crash, which is a defect in the harness.
-func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Violation, _ Scenes, err error) {
+func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []history.Violation, _ check.Scenes, err error) {
 	crashed, err := sc.disk.Crash(b, f.crash())
 	if err != nil {
 		return nil, nil, err
@@ -255,8 +258,8 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 	// The start runs on a recording of the disk after the crash, so that
 	// the harness sees the cut of a torn tail.
 	disk := vfs.NewRecording(crashed)
-	stopped := func(format string, args ...any) ([]Violation, Scenes, error) {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}), Scenes{}, nil
+	stopped := func(format string, args ...any) ([]history.Violation, check.Scenes, error) {
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf(format, args...)}), check.Scenes{}, nil
 	}
 	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize})
 	if err != nil {
@@ -275,17 +278,17 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 			err = errors.Join(err, fmt.Errorf("close the CommitLog: %w", cerr))
 		}
 	}()
-	scenes := Scenes{}
+	scenes := check.Scenes{}
 	for _, op := range disk.Ops() {
 		if op.Kind == vfs.OpTruncate && strings.HasSuffix(op.Path, ".wal") {
-			scenes[SceneTornTailCut]++
+			scenes[check.SceneTornTailCut]++
 		}
 	}
 	c := &collector{}
 	if err := runUntil(ctx, l, c); err != nil {
 		return stopped("the WAL did not pass its committed entries after the crash: %v", err)
 	}
-	m, err := openMachine(disk, crashState, nil)
+	m, err := check.OpenMachine(disk, crashState, nil)
 	if err != nil {
 		return stopped("the state machine did not open after the crash: %v", err)
 	}
@@ -298,7 +301,7 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 		}
 		return stopped("the state holds the entries up to LSN %d after the crash, past the end of the WAL at LSN %d, and the start stops with data_corrupted", state, committed)
 	}
-	opened, err := readOpened(m.tables, m.streams)
+	opened, err := check.ReadOpened(m.Tables, m.Streams)
 	if err != nil {
 		return stopped("the table / state layer could not be read after the crash: %v", errors.Join(err, m.Close()))
 	}
@@ -307,8 +310,8 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 	if m.AppliedLSN() < l.CommittedLSN() {
 		rerr = runUntil(ctx, l, r)
 	}
-	state, serr := stateOf(m.Machine)
-	layers, lerr := m.layers()
+	state, serr := check.StateOf(m.Machine)
+	layers, lerr := m.Model()
 	if err := errors.Join(serr, lerr, m.Close()); err != nil {
 		return stopped("the state machine failed after the crash: %v", err)
 	}
@@ -316,18 +319,18 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 		return stopped("the state machine did not apply the committed entries after the crash: %v", rerr)
 	}
 	h := sc.rec.prefix(b)
-	ops, err := Ops(h)
+	ops, err := history.Ops(h)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the history: %w", err)
 	}
-	vs, err := CheckHistory(ops, c.commits, state)
+	vs, err := check.CheckHistory(ops, c.commits, state)
 	if err != nil {
 		return nil, nil, fmt.Errorf("check the history: %w", err)
 	}
-	vs = append(vs, CheckModel(c.commits, state, layers)...)
-	vs = append(vs, CheckOpened(c.commits, opened)...)
-	vs = append(vs, CheckLeaderTime(c.commits)...)
-	scenes.Add(CountScenes(h, c.commits))
+	vs = append(vs, history.CheckModel(c.commits, state.LSN, layers)...)
+	vs = append(vs, check.CheckOpened(c.commits, opened)...)
+	vs = append(vs, check.CheckLeaderTime(c.commits)...)
+	scenes.Add(check.CountScenes(h, c.commits))
 	return vs, scenes, nil
 }
 
@@ -339,13 +342,13 @@ type collector struct {
 	// The goroutine of Run writes these fields. The run reads them after Run
 	// returns.
 	applied logentry.LSN
-	commits []Commit
+	commits []history.Commit
 }
 
 func (c *collector) AppliedLSN() logentry.LSN { return c.applied }
 
 func (c *collector) Apply(lsn logentry.LSN, data []byte) error {
-	c.commits = append(c.commits, Commit{LSN: lsn, Data: append([]byte(nil), data...)})
+	c.commits = append(c.commits, history.Commit{LSN: lsn, Data: append([]byte(nil), data...)})
 	c.applied = lsn
 	return nil
 }

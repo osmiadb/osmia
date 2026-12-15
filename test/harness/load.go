@@ -9,6 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -91,10 +94,7 @@ func newLoad(seed Seed) load {
 	return l
 }
 
-// clockStart is the time at which the clock of every run starts.
-var clockStart = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
-
-// seedClock is the clock of the leader of a run. It starts at clockStart.
+// seedClock is the clock of the leader of a run. It starts at check.ClockStart.
 // Each reading moves it forward by 0 to 2 milliseconds, by the seed. So its
 // times depend only on the seed and on the number of readings.
 type seedClock struct {
@@ -106,7 +106,7 @@ type seedClock struct {
 var _ clock.Clock = (*seedClock)(nil)
 
 func newSeedClock(seed Seed) *seedClock {
-	return &seedClock{now: clockStart, rng: seed.Rand(streamClock)}
+	return &seedClock{now: check.ClockStart, rng: seed.Rand(streamClock)}
 }
 
 // Now returns the time, and then moves the clock.
@@ -229,14 +229,14 @@ func runWorker(ctx context.Context, ld *leader, w int, ops []plannedOp) error {
 		case err != nil:
 			return err
 		case appendErr != nil:
-			ld.history.end(op, w, Fail, 0, appendErr)
+			ld.history.end(op, w, history.Fail, 0, appendErr)
 		case p.noWait:
-			ld.history.end(op, w, Unknown, lsn, errNoWait)
+			ld.history.end(op, w, history.Unknown, lsn, errNoWait)
 		default:
 			if err := ld.log.WaitCommitted(opCtx, ticket); err != nil {
-				ld.history.end(op, w, Unknown, lsn, err)
+				ld.history.end(op, w, history.Unknown, lsn, err)
 			} else {
-				ld.history.end(op, w, OK, lsn, nil)
+				ld.history.end(op, w, history.OK, lsn, nil)
 			}
 		}
 	}

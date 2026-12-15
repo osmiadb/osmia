@@ -50,16 +50,17 @@ func (e *storeError) Error() string { return e.msg }
 // without such a term, and stops after the first column without a term of
 // equality: '=', IN, or IS NULL.
 //
-// The server can read fewer rows through a UNIQUE key, a bitmap index, a
-// TIME INDEX, a subquery of IN, or a link column. keyTerms leaves those out,
-// so on such a table an error on a row can be certain in the model and not
-// happen on the server. The server can also read more rows: through a
-// UNIQUE key that it takes in place of the primary key, and past a column of
-// the key whose value of '=' or IN fails, which ends the range there.
-// keyTerms leaves those out too, so there an error on a row that the server
-// reads can be only possible in the model. pick leaves out the range for a
-// read of every tenant of a table with a tenant column, which reads every
-// row, as the server does.
+// The server can also read fewer rows through another path: a UNIQUE key, a
+// bitmap index, a link column, or a subquery of IN. The model does not
+// follow the choice of the planner among the paths: when a term of the
+// condition can take another path (otherPaths), an error on a row is only
+// possible, as on a row outside the range. The server can also read more
+// rows: through a UNIQUE key that it takes in place of the primary key, and
+// past a column of the key whose value of '=' or IN fails, which ends the
+// range there. Then an error on a row that the server reads is only
+// possible in the model too. pick leaves out the range for a read of every
+// tenant of a table with a tenant column, which reads every row, as the
+// server does.
 func (ev *evaluator) keyTerms(t *catalog.Table, where syntax.Expr) []syntax.Expr {
 	keyColumn := func(e syntax.Expr) (catalog.ColumnID, bool) {
 		pos, ok := ev.scanned(e)
@@ -115,6 +116,60 @@ func (ev *evaluator) keyTerms(t *catalog.Table, where syntax.Expr) []syntax.Expr
 	return out
 }
 
+// otherPaths reports whether a term of the top AND of the condition where on
+// the rows of the table t can narrow the rows that the server reads through
+// another path than the primary key: a comparison with '=', '<', '<=', '>',
+// or '>=', BETWEEN, IN a list, or IS NULL on a column of a unique
+// constraint, of an index, or of a link, against expressions that are fixed
+// for the scan, and IN a subquery.
+func (ev *evaluator) otherPaths(t *catalog.Table, where syntax.Expr) bool {
+	paths := map[catalog.ColumnID]bool{}
+	for _, u := range t.Uniques {
+		for _, id := range u.Columns {
+			paths[id] = true
+		}
+	}
+	for _, ix := range t.Indexes {
+		paths[ix.Column] = true
+	}
+	for _, l := range t.Links {
+		for _, id := range l.Columns {
+			paths[id] = true
+		}
+	}
+	onPath := func(e syntax.Expr) bool {
+		pos, ok := ev.scanned(e)
+		return ok && paths[t.Columns[pos].ID]
+	}
+	fixed := func(es ...syntax.Expr) bool {
+		return !slices.ContainsFunc(es, func(e syntax.Expr) bool { return !ev.fixedFor(e) })
+	}
+	for _, term := range andTerms(where) {
+		switch e := term.(type) {
+		case *syntax.Binary:
+			if slices.Contains(rangeOps, e.Op) && (onPath(e.L) && fixed(e.R) || onPath(e.R) && fixed(e.L)) {
+				return true
+			}
+		case *syntax.Between:
+			if !e.Not && onPath(e.X) && fixed(e.Low, e.High) {
+				return true
+			}
+		case *syntax.In:
+			if !e.Not && e.Query != nil {
+				return true
+			}
+			if !e.Not && onPath(e.X) && fixed(e.List...) {
+				return true
+			}
+		case *syntax.IsNull:
+			if !e.Not && onPath(e.X) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // rangeOps are the comparisons of a column of a key that give a range of
 // the key.
 var rangeOps = []syntax.BinaryOp{syntax.OpEq, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe}
@@ -142,7 +197,7 @@ func (ev *evaluator) scanned(e syntax.Expr) (int, bool) {
 // and keyTerms does not.
 func (ev *evaluator) fixedFor(e syntax.Expr) bool {
 	errNotFixed := errors.New("not fixed")
-	err := walkExpr(e, func(x syntax.Expr) error {
+	err := WalkExpr(e, func(x syntax.Expr) error {
 		switch x := x.(type) {
 		case *syntax.ColumnRef:
 			if cr := ev.b.refs[x]; cr == nil || cr.up == 0 {
@@ -186,8 +241,9 @@ func (ev evaluator) keyInside(terms []syntax.Expr) (inside bool, fails Failures,
 // the rows can end with. A nil condition passes each row. failed says that
 // an evaluation that the statement needs fails. A row outside the range of
 // the key that a term of where gives does not pass, and its errors can
-// happen or not; a read of every tenant (everyTenant) of a table with a
-// tenant column reads every row. The frame of ev, which can be nil, gives
+// happen or not, as the errors of every row can when a term can take
+// another path (otherPaths); a read of every tenant (everyTenant) of a table
+// with a tenant column reads every row. The frame of ev, which can be nil, gives
 // the level around the rows and its queries of WITH.
 func (ev evaluator) pick(t *catalog.Table, where syntax.Expr, rows []Row, everyTenant bool) (pass []Row, fails Failures, failed bool, err error) {
 	if where == nil {
@@ -197,6 +253,7 @@ func (ev evaluator) pick(t *catalog.Table, where syntax.Expr, rows []Row, everyT
 	if !everyTenant || !t.HasTenant() {
 		terms = ev.keyTerms(t, where)
 	}
+	other := ev.otherPaths(t, where)
 	base := ev.frame
 	for _, r := range rows {
 		ev.frame = base.one(t, r.Values)
@@ -210,13 +267,13 @@ func (ev evaluator) pick(t *catalog.Table, where syntax.Expr, rows []Row, everyT
 			return nil, 0, false, err
 		}
 		if o.t.Kind() != types.Bool && o.t.Kind() != 0 {
-			return nil, 0, false, notRunForm("a condition of %s", o.t)
+			return nil, 0, false, NotRunForm("a condition of %s", o.t)
 		}
 		fails |= o.fails
 		switch {
 		case !inside:
 		case !o.ok:
-			failed = true
+			failed = failed || !other
 		case o.isTrue():
 			pass = append(pass, r)
 		}

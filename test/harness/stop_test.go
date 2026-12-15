@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // stopSeed is the seed of the load of the stop checks.
@@ -121,12 +122,12 @@ func TestStopCheckDoesNotStopOnATornTail(t *testing.T) {
 	if res.Stop.Stopped {
 		t.Errorf("the run kept the stop %+v, want no stop", res.Stop)
 	}
-	ops, err := harness.Ops(res.History)
+	ops, err := history.Ops(res.History)
 	if err != nil {
 		t.Fatal(err)
 	}
 	last := ops[len(ops)-1]
-	if last.Outcome != harness.Unknown || !strings.Contains(last.Error, "cuts the write") || last.LSN != res.Live.LSN+1 {
+	if last.Outcome != history.Unknown || !strings.Contains(last.Error, "cuts the write") || last.LSN != res.Live.LSN+1 {
 		t.Fatalf("the last operation is %+v, want the entry of the torn tail at LSN %d, with an unknown outcome", last, res.Live.LSN+1)
 	}
 	if got := res.Replays[0].State.LSN; got != res.Live.LSN {
@@ -151,8 +152,8 @@ func TestRunProcessReportsAStopThatTheFaultsDoNotExplain(t *testing.T) {
 	var missed, unexplained bool
 	for _, v := range res.Violations {
 		t.Logf("found: %v", v)
-		missed = missed || v.Check == harness.CheckNameStop && v.Invariant == "EL-3" && strings.Contains(v.Message, "life 0: the DB did not stop")
-		unexplained = unexplained || v.Check == harness.CheckNameStop && v.Invariant == "" && strings.Contains(v.Message, "life 1: the DB stopped by itself")
+		missed = missed || v.Check == history.CheckNameStop && v.Invariant == "EL-3" && strings.Contains(v.Message, "life 0: the DB did not stop")
+		unexplained = unexplained || v.Check == history.CheckNameStop && v.Invariant == "" && strings.Contains(v.Message, "life 1: the DB stopped by itself")
 	}
 	if !missed || !unexplained {
 		t.Errorf("the run found %v, want a violation of EL-3 for life 0, which did not stop, and a stop that no fault explains in life 1", res.Violations)

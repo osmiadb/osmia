@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -74,7 +77,7 @@ func TestRunFaultsReportsASnapshotThatReadsLaterBatches(t *testing.T) {
 // memtable, so CheckViews catches snapshot_reads_later_batches even when
 // checkpointEvery equals viewEvery.
 func TestLiveMachineReportsSE2WhenCheckpointMatchesView(t *testing.T) {
-	lm, err := openMachine(vfs.NewMem(), "state", nil)
+	lm, err := check.OpenMachine(vfs.NewMem(), "state", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +90,7 @@ func TestLiveMachineReportsSE2WhenCheckpointMatchesView(t *testing.T) {
 	t.Cleanup(func() { testport.SetDefect("snapshot_reads_later_batches", false) })
 
 	live := &liveMachine{m: lm.Machine, every: viewEvery, hold: true}
-	var commits []Commit
+	var commits []history.Commit
 	for i := 1; i <= viewEvery+1; i++ {
 		lsn := logentry.LSN(i)
 		data, err := logentry.EncodeEntry(logentry.Entry{
@@ -101,13 +104,13 @@ func TestLiveMachineReportsSE2WhenCheckpointMatchesView(t *testing.T) {
 		if err := live.Apply(lsn, data); err != nil {
 			t.Fatalf("apply LSN %d: %v", lsn, err)
 		}
-		commits = append(commits, Commit{LSN: lsn, Data: data})
+		commits = append(commits, history.Commit{LSN: lsn, Data: data})
 	}
 	views, err := live.readViews()
 	if err != nil {
 		t.Fatal(err)
 	}
-	vs := CheckViews(commits, views)
+	vs := check.CheckViews(commits, views)
 	if !slices.ContainsFunc(vs, ofInvariant("SE-2").is) {
 		t.Fatalf("with every=%d and snapshot_reads_later_batches, CheckViews reported %v, want an SE-2 violation", viewEvery, vs)
 	}

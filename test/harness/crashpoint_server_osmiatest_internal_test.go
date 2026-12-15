@@ -9,6 +9,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
@@ -245,7 +248,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	if badIdx < 0 {
 		t.Fatalf("shard %q not in shardIDs", badSID)
 	}
-	badCommitsByShard := make(map[string][]Commit, len(sc.commitsByShard))
+	badCommitsByShard := make(map[string][]history.Commit, len(sc.commitsByShard))
 	for sid, cs := range sc.commitsByShard {
 		badCommitsByShard[sid] = cs
 	}
@@ -300,7 +303,7 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	if !maps.Equal(gotSH4Scenes, wantSH4Scenes) {
 		t.Fatalf("SH-4 scenes differ: got %v, want %v", gotSH4Scenes, wantSH4Scenes)
 	}
-	if !slices.ContainsFunc(gotSH4Vs, func(v Violation) bool { return v.Invariant == "SH-4" }) {
+	if !slices.ContainsFunc(gotSH4Vs, func(v history.Violation) bool { return v.Invariant == "SH-4" }) {
 		t.Fatalf("expected SH-4 violation, got %v", gotSH4Vs)
 	}
 	sh4Cached.shardMu.Lock()
@@ -332,17 +335,17 @@ func TestCheckServerCrashShardCacheEquivalenceAndRaceSafety(t *testing.T) {
 	stopSc := &serverScenario{
 		disk:              stopRec,
 		rec:               &recorder{},
-		commitsByShard:    map[string][]Commit{},
+		commitsByShard:    map[string][]history.Commit{},
 		shardIDs:          sc.shardIDs,
-		replaysByShard:    map[string][]Replay{},
-		leaderTimeByShard: map[string][][]Violation{},
+		replaysByShard:    map[string][]check.Replay{},
+		leaderTimeByShard: map[string][][]history.Violation{},
 		histCache:         make(map[histMemoKey]*histMemoEntry),
 		stateCache:        make(map[crashLSNs]*stateMemoEntry),
 		shardCache:        make(map[shardCrashKey]*shardCrashEntry),
 	}
 	for _, sid := range sc.shardIDs {
-		stopSc.replaysByShard[sid] = []Replay{{Path: PathEmpty}}
-		stopSc.leaderTimeByShard[sid] = [][]Violation{{}}
+		stopSc.replaysByShard[sid] = []check.Replay{{Path: check.PathEmpty}}
+		stopSc.leaderTimeByShard[sid] = [][]history.Violation{{}}
 	}
 	stopBoundary := len(stopRec.Ops())
 	wantStopVs, _, err := checkServerCrash(Context(t), stopSc, stopBoundary, keepFate)

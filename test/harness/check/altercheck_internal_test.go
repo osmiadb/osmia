@@ -1,0 +1,755 @@
+package check
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+)
+
+// TestProjectValueMovesFieldsByTheirIDs projects a Struct through the drop
+// of a field and the add of a field of the same name, which takes a new ID:
+// the old value does not appear in the new field.
+func TestProjectValueMovesFieldsByTheirIDs(t *testing.T) {
+	from, err := types.StructOf([]types.Field{{Name: "a", ID: 1, Type: types.Of(types.Int64)}, {Name: "b", ID: 2, Type: types.Of(types.String)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullable, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := types.StructOf([]types.Field{{Name: "bb", ID: 2, Type: types.Of(types.String)}, {Name: "a", ID: 3, Type: nullable}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sqlmodel.ProjectValue(history.StructValue(history.Int64Value(1), history.StringValue("x")), from, to)
+	if want := history.StructValue(history.StringValue("x"), history.NullValue()); history.RowText([]history.Value{got}) != history.RowText([]history.Value{want}) {
+		t.Fatalf("projectValue = %s, want %s", history.RowText([]history.Value{got}), history.RowText([]history.Value{want}))
+	}
+}
+
+// TestRenameSnapshotsFollowTheRenamesAfterTheStart checks the states whose
+// catalogs a transaction can have bound its statements against: the state
+// before each rename after the start of the transaction, from the latest.
+func TestRenameSnapshotsFollowTheRenamesAfterTheStart(t *testing.T) {
+	c := &TxChecker{
+		ops:       []history.Op{{ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1}, {ID: 1, Invoked: 2, Ended: 9}},
+		committed: map[int][]logentry.LSN{0: {3}},
+		model:     &txModel{renames: []rename{{lsn: 2, from: "x", to: "y"}, {lsn: 5, from: "a", to: "b"}, {lsn: 5, from: "c", to: "e"}, {lsn: 6, from: "b", to: "a"}, {lsn: 7, from: "c", to: "d"}}},
+	}
+	if got, want := c.renameSnapshots(1, 8), []logentry.LSN{6, 5, 4}; !slices.Equal(got, want) {
+		t.Fatalf("renameSnapshots = %v, want %v", got, want)
+	}
+}
+
+// TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState checks
+// that a statement that names a table and a column before RENAME TO and
+// RENAME COLUMN is sent with the names of the state, and that a column of
+// its result keeps the name of the snapshot.
+func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.T) {
+	before := catalog.NewTable(10)
+	k, err := before.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := before.AddColumn("c", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.SetPrimaryKey("b_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	after := before.Clone()
+	after.Columns[1].Name = "d"
+	m := newTxModel()
+	m.versions["b"] = []*tableVersion{{lsn: 1, table: before}, {lsn: 5}}
+	m.versions["a"] = []*tableVersion{{lsn: 5, table: after}}
+	m.names, m.tables = map[string]catalog.ObjectID{"a": 10}, map[catalog.ObjectID]*catalog.Table{10: after}
+	if err := m.buildCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Steps: []history.Step{
+		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
+		{SQL: "SELECT c FROM b WHERE k = 2"},
+	}}}}, model: m}
+	steps, stmts, ok, err := c.renamedSteps(0, 4)
+	if err != nil || !ok {
+		t.Fatalf("renamedSteps = %v, %v", ok, err)
+	}
+	if len(stmts) != 2 || !strings.Contains(steps[0].SQL, `UPDATE "a" SET "d" = 1`) || !strings.Contains(steps[1].SQL, `"d" AS "c"`) || !strings.Contains(steps[1].SQL, `FROM "a"`) {
+		t.Fatalf("renamedSteps = %q, want the names of the state and the name c of the result", []string{steps[0].SQL, steps[1].SQL})
+	}
+	if _, _, ok, err := c.renamedSteps(0, 6); err != nil || ok {
+		t.Fatalf("renamedSteps at the state after the renames = %v, %v, want no binding", ok, err)
+	}
+}
+
+// TestUpperStopsAtACommitThatAnOperationCannotRead checks the last LSN that
+// operation 0, which failed, can read: a commit of an operation that started
+// after it ended stops it, and an entry that no operation committed after
+// that does not count. In a run on more than one shard, a commit on a Data
+// Shard does not stop it, as the order of the LSNs can put an entry of
+// another shard that came before it after it, and a commit on Meta does.
+func TestUpperStopsAtACommitThatAnOperationCannotRead(t *testing.T) {
+	c := &TxChecker{
+		ops:       []history.Op{{ID: 0, Outcome: history.Fail, Invoked: 0, Ended: 3}, {ID: 1, Outcome: history.OK, Invoked: 4, Ended: 5}, {ID: 2, Outcome: history.OK, Invoked: 6, Ended: 7}},
+		group:     []int{-1, -1, -1},
+		committed: map[int][]logentry.LSN{1: {12}, 2: {14}},
+		commitOp:  map[logentry.LSN]int{12: 1, 14: 2},
+		lsns:      []logentry.LSN{10, 11, 12, 13, 14, 15},
+	}
+	if got := c.upper(0); got != 11 {
+		t.Errorf("upper = %d in a run on one shard, want 11, before the commit of operation 1", got)
+	}
+	c.multiShard = true
+	c.shardOf = map[logentry.LSN]string{10: shardmap.GlobalID, 11: shardmap.GlobalID, 12: shardmap.GlobalID, 13: shardmap.GlobalID, 14: shardmap.MetaID, 15: shardmap.GlobalID}
+	if got := c.upper(0); got != 13 {
+		t.Errorf("upper = %d in a run on more than one shard, want 13, before the commit of operation 2 on Meta", got)
+	}
+}
+
+// altEvLinkID is the object ID of the table that the links of the events of
+// the unit tests name.
+const altEvLinkID catalog.ObjectID = 100
+
+// eventsDefOf returns the definition with the object ID id that the CREATE
+// STREAM or the CREATE QUEUE sql gives, as the server gives it: the columns
+// take the IDs from 1 in their order, the fields of each Struct the IDs
+// from 1, the CHECK constraints the IDs from 1, the links the IDs from 1,
+// and each link names altEvLinkID.
+func eventsDefOf(t *testing.T, id catalog.ObjectID, sql string) eventDef {
+	t.Helper()
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ed *syntax.EventDef
+	d := eventDef{}
+	switch s := p.Statement.(type) {
+	case *syntax.CreateStream:
+		ed, d.stream = &s.EventDef, catalog.NewStream(id)
+	case *syntax.CreateQueue:
+		ed, d.queue = &s.EventDef, &catalog.Queue{ID: id}
+	default:
+		t.Fatalf("%q creates no Stream and no Queue", sql)
+	}
+	var e catalog.EventSchema
+	for k, cd := range ed.Columns {
+		typ, err := sqlmodel.TypeOf(cd.Type)
+		if err != nil {
+			t.Fatal(err)
+		}
+		typ, maxField, err := typ.GiveFieldIDs(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := catalog.Column{ID: catalog.ColumnID(k + 1), Name: cd.Name.Name, Type: typ, MaxFieldID: maxField}
+		if cd.Default != nil {
+			c.Default = &catalog.Expression{SQL: cd.DefaultText}
+		}
+		if cd.Generated != nil {
+			c.Generated = &catalog.Expression{SQL: cd.GeneratedText}
+		}
+		e.Columns = append(e.Columns, c)
+		if ed.TenantKey != nil && cd.Name.Name == ed.TenantKey.Name {
+			e.TenantColumn = c.ID
+		}
+	}
+	e.MaxColumnID = catalog.ColumnID(len(e.Columns))
+	for _, ck := range ed.Constraints {
+		e.MaxConstraintID++
+		e.Checks = append(e.Checks, catalog.Check{ID: e.MaxConstraintID, Name: ck.Name.Name, Condition: catalog.Expression{SQL: ck.CheckText}})
+	}
+	for _, ld := range ed.Links {
+		e.MaxLinkID++
+		l := catalog.Link{ID: e.MaxLinkID, Name: ld.Name.Name, TargetTable: altEvLinkID, TargetSchema: "public", TargetName: ld.Target.Name.Name}
+		for _, col := range ld.Columns {
+			pos := slices.IndexFunc(e.Columns, func(c catalog.Column) bool { return c.Name == col.Name })
+			l.Columns = append(l.Columns, e.Columns[pos].ID)
+		}
+		e.Links = append(e.Links, l)
+	}
+	if d.stream != nil {
+		d.stream.Schema = e
+	} else {
+		d.queue.Schema = e
+	}
+	if err := applyEventSettings(d, ed.Settings); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// The definitions of the unit tests of the changes of the events: a Stream
+// with the parts that the changes change, and a Queue.
+const (
+	evTestStream = "CREATE STREAM alt_ev_s (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p Nullable(DECIMAL(10, 2)), gx Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', lk Nullable(INT64), CONSTRAINT ck CHECK (k >= 0), LINK el (lk) TO alt_lnk) WITH (max_size = '64 MiB', max_size_per_tenant = '8 MiB')"
+	evTestQueue  = "CREATE QUEUE alt_ev_q (k INT64, w STRING) WITH (max_size = '4 MiB', max_inflight = 4)"
+)
+
+// evTestID is the object ID of the definitions of the unit tests.
+const evTestID catalog.ObjectID = 50
+
+// eventsBatch returns a batch on a model whose state has the definition d of
+// the object of the changes name from the LSN 1 on, and the table alt_lnk.
+func eventsBatch(t *testing.T, name string, d eventDef) *batchRun {
+	t.Helper()
+	m := newTxModel()
+	lnk := catalog.NewTable(altEvLinkID)
+	lnk.Columns = []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "w", Type: types.Of(types.String)}}
+	lnk.MaxColumnID, lnk.PrimaryKey = 2, catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}
+	m.tables[altEvLinkID], m.names["alt_lnk"] = lnk, altEvLinkID
+	if err := m.buildCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	id := d.id()
+	m.events.versions[id] = []eventVersion{{lsn: 1, def: d, table: sqlmodel.EventTable(id, d.schema())}}
+	m.events.names[name] = id
+	m.events.named = append(m.events.named, eventName{name: name, id: id, from: 1})
+	return newBatchRun(m, &entryChanges{streamNames: map[string]catalog.ObjectID{}}, "")
+}
+
+// runEvents runs the statements sqls in the batch b.
+func runEvents(b *batchRun, sqls ...string) error {
+	for _, sql := range sqls {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			return err
+		}
+		if _, err := b.run(p.Statement, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkEventsEntry runs checkEventAlters on an entry at the LSN 2 whose
+// leader time is at, which writes the definition got with the names names,
+// after the statements of the batch b, and returns the violations.
+func checkEventsEntry(b *batchRun, got eventDef, names map[string]catalog.ObjectID, at time.Time) []string {
+	ch := &entryChanges{streams: map[catalog.ObjectID]*catalog.Stream{}, queues: map[catalog.ObjectID]*catalog.Queue{}, streamNames: names}
+	if got.stream != nil {
+		ch.streams[got.id()] = got.stream
+	} else {
+		ch.queues[got.id()] = got.queue
+	}
+	c := &TxChecker{model: b.m, leaderTime: map[logentry.LSN]time.Time{2: at}, nowOrigins: map[logentry.LSN][]history.Value{}}
+	var vs []string
+	c.checkEventAlters(2, b, ch, func(invariant, format string, args ...any) {
+		vs = append(vs, invariant+": "+fmt.Sprintf(format, args...))
+	})
+	return vs
+}
+
+// withOrigin returns the column c with the value v of the events from
+// before it, as ADD COLUMN gives it.
+func withOrigin(t *testing.T, c catalog.Column, v types.Value) catalog.Column {
+	t.Helper()
+	b, err := access.OriginDefault(catalog.ObjectStream, "public.alt_ev_s", c, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.HasOriginDefault, c.OriginDefault = true, b
+	return c
+}
+
+// mustType returns the type of the text sql.
+func mustType(t *testing.T, sql string) types.Type {
+	t.Helper()
+	p, err := syntax.Parse("CREATE TABLE x (c " + sql + ", PRIMARY KEY (c))")
+	if err != nil {
+		t.Fatal(err)
+	}
+	typ, terr := sqlmodel.TypeOf(p.Statement.(*syntax.CreateTable).Columns[0].Type)
+	if terr != nil {
+		t.Fatal(terr)
+	}
+	return typ
+}
+
+// structOf returns the type Nullable(Struct(...)) of the fields.
+func structOf(t *testing.T, fields ...types.Field) types.Type {
+	t.Helper()
+	st, err := types.StructOf(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := types.NullableOf(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// eventsCase is a batch of ALTER STREAM or ALTER QUEUE statements of a unit
+// test, and edit, which makes the definition that the batch gives from the
+// definition before it, as the server writes it. names are the names that
+// the entry writes, and breaks are edits of that definition that the checks
+// report, each with a text of the violation.
+type eventsCase struct {
+	name   string
+	base   string
+	stmts  []string
+	edit   func(t *testing.T, d eventDef)
+	names  map[string]catalog.ObjectID
+	breaks map[string]func(t *testing.T, d eventDef)
+}
+
+// column returns the column name of d.
+func column(t *testing.T, d eventDef, name string) *catalog.Column {
+	t.Helper()
+	e := schemaOf(d)
+	pos := slices.IndexFunc(e.Columns, func(c catalog.Column) bool { return c.Name == name })
+	if pos < 0 {
+		t.Fatalf("the definition has no column %s", name)
+	}
+	return &e.Columns[pos]
+}
+
+// schemaOf returns the definition of the events of d, which the caller can
+// change.
+func schemaOf(d eventDef) *catalog.EventSchema {
+	if d.stream != nil {
+		return &d.stream.Schema
+	}
+	return &d.queue.Schema
+}
+
+// addColumn adds the column name of the type sql to d with the DEFAULT def,
+// or none for "", and the value v of the events from before it.
+func addColumn(t *testing.T, d eventDef, name, sql, def string, v types.Value) {
+	t.Helper()
+	e := schemaOf(d)
+	e.MaxColumnID++
+	c := catalog.Column{ID: e.MaxColumnID, Name: name, Type: mustType(t, sql)}
+	if def != "" {
+		c.Default = &catalog.Expression{SQL: def}
+	}
+	e.Columns = append(e.Columns, withOrigin(t, c, v))
+}
+
+// eventsCases are the batches of each instant change of a Stream and of a
+// Queue that the load sends.
+func eventsCases() []eventsCase {
+	int64Field := func(name string, id types.FieldID) types.Field {
+		n, _ := types.NullableOf(types.Of(types.Int64))
+		return types.Field{Name: name, ID: id, Type: n}
+	}
+	stringField := func(name string, id types.FieldID) types.Field {
+		n, _ := types.NullableOf(types.Of(types.String))
+		return types.Field{Name: name, ID: id, Type: n}
+	}
+	otherSize := func(_ *testing.T, d eventDef) {
+		if d.stream != nil {
+			d.stream.MaxSizeBytes++
+		} else {
+			d.queue.MaxSizeBytes++
+		}
+	}
+	setOrigin := func(name string, v types.Value) func(t *testing.T, d eventDef) {
+		return func(t *testing.T, d eventDef) {
+			c := column(t, d, name)
+			*c = withOrigin(t, *c, v)
+		}
+	}
+	return []eventsCase{
+		{name: "lower max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size = '1 MiB')"},
+			edit:   func(_ *testing.T, d eventDef) { d.stream.MaxSizeBytes = 1 << 20 },
+			breaks: map[string]func(*testing.T, eventDef){"settings": otherSize}},
+		{name: "lower max_size_per_tenant and DROP_OLDEST", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"},
+			edit: func(_ *testing.T, d eventDef) {
+				d.stream.MaxSizePerTenantBytes, d.stream.OnFull = 1<<20, catalog.OnFullDropOldest
+			},
+			breaks: map[string]func(*testing.T, eventDef){"settings": func(_ *testing.T, d eventDef) { d.stream.OnFull = catalog.OnFullReject }}},
+		{name: "max_age and no max_size", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s SET (max_age = '720 hours', max_size = NULL)"},
+			edit: func(_ *testing.T, d eventDef) {
+				d.stream.HasMaxAge, d.stream.MaxAgeMicros = true, (720 * time.Hour).Microseconds()
+				d.stream.HasMaxSize, d.stream.MaxSizeBytes = false, 0
+			},
+			breaks: map[string]func(*testing.T, eventDef){"settings": func(_ *testing.T, d eventDef) { d.stream.HasMaxAge = false }}},
+		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5, max_size = '1 MiB')"},
+			edit: func(_ *testing.T, d eventDef) {
+				d.queue.MaxInflight, d.queue.AckWaitMicros, d.queue.MaxDeliver, d.queue.MaxSizeBytes = 8, (10 * time.Second).Microseconds(), 5, 1<<20
+			},
+			breaks: map[string]func(*testing.T, eventDef){"settings": otherSize}},
+		{name: "ADD COLUMN Nullable", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c1 Nullable(INT64)"},
+			edit:   func(t *testing.T, d eventDef) { addColumn(t, d, "c1", "Nullable(INT64)", "", types.Null()) },
+			breaks: map[string]func(*testing.T, eventDef){"value from before it": setOrigin("c1", types.Int64Value(1))}},
+		{name: "ADD COLUMN with a constant DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c2 INT64 DEFAULT 7"},
+			edit: func(t *testing.T, d eventDef) { addColumn(t, d, "c2", "INT64", "7", types.Int64Value(7)) },
+			breaks: map[string]func(*testing.T, eventDef){
+				"value from before it": setOrigin("c2", types.Int64Value(8)),
+				"highest column ID": func(t *testing.T, d eventDef) {
+					schemaOf(d).MaxColumnID++
+					column(t, d, "c2").ID++
+				},
+			}},
+		{name: "ADD COLUMN with the DEFAULT NOW() and DROP DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()", "ALTER STREAM alt_ev_s ALTER COLUMN ct DROP DEFAULT"},
+			edit: func(t *testing.T, d eventDef) {
+				addColumn(t, d, "ct", "Nullable(TIMESTAMP)", "", timestampAt(ClockStart))
+			},
+			breaks: map[string]func(*testing.T, eventDef){"after the leader time": setOrigin("ct", timestampAt(ClockStart.Add(time.Hour)))}},
+		{name: "DROP COLUMN", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s DROP COLUMN v"},
+			edit: func(t *testing.T, d eventDef) {
+				e := schemaOf(d)
+				e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "v" })
+			},
+			breaks: map[string]func(*testing.T, eventDef){"in place of": func(t *testing.T, d eventDef) { column(t, d, "lk").Name = "v" }}},
+		{name: "RENAME COLUMN", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s RENAME COLUMN w TO w2"},
+			edit:   func(t *testing.T, d eventDef) { column(t, d, "w").Name = "w2" },
+			breaks: map[string]func(*testing.T, eventDef){"in place of": func(t *testing.T, d eventDef) { column(t, d, "w2").Name = "w" }}},
+		{name: "RENAME TO", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s RENAME TO alt_ev_s2"},
+			edit:  func(*testing.T, eventDef) {},
+			names: map[string]catalog.ObjectID{"alt_ev_s2": evTestID}},
+		{name: "SET DEFAULT and DROP DEFAULT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN v SET DEFAULT 'y'", "ALTER STREAM alt_ev_s ALTER COLUMN w SET DEFAULT 'z'", "ALTER STREAM alt_ev_s ALTER COLUMN w DROP DEFAULT"},
+			edit:   func(t *testing.T, d eventDef) { column(t, d, "v").Default = &catalog.Expression{SQL: "'y'"} },
+			breaks: map[string]func(*testing.T, eventDef){"DEFAULT": func(t *testing.T, d eventDef) { column(t, d, "v").Default = &catalog.Expression{SQL: "'x'"} }}},
+		{name: "SET DATA TYPE", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN p SET DATA TYPE Nullable(DECIMAL(12, 2))", "ALTER STREAM alt_ev_s ALTER COLUMN w SET DATA TYPE Nullable(STRING)"},
+			edit: func(t *testing.T, d eventDef) {
+				column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(12, 2))")
+				column(t, d, "w").Type = mustType(t, "Nullable(STRING)")
+			},
+			breaks: map[string]func(*testing.T, eventDef){"DECIMAL(10, 2)": func(t *testing.T, d eventDef) { column(t, d, "p").Type = mustType(t, "Nullable(DECIMAL(10, 2))") }}},
+		{name: "DROP EXPRESSION", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN gx DROP EXPRESSION"},
+			edit:   func(t *testing.T, d eventDef) { column(t, d, "gx").Generated = nil },
+			breaks: map[string]func(*testing.T, eventDef){"k * 10": func(t *testing.T, d eventDef) { column(t, d, "gx").Generated = &catalog.Expression{SQL: "k * 10"} }}},
+		{name: "ADD, RENAME, and DROP FIELD", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ALTER COLUMN s ADD FIELD c Nullable(INT64)", "ALTER STREAM alt_ev_s ALTER COLUMN s RENAME FIELD b TO bb", "ALTER STREAM alt_ev_s ALTER COLUMN s DROP FIELD a", "ALTER STREAM alt_ev_s ALTER COLUMN s ADD FIELD a Nullable(INT64)"},
+			edit: func(t *testing.T, d eventDef) {
+				c := column(t, d, "s")
+				c.Type, c.MaxFieldID = structOf(t, stringField("bb", 2), int64Field("c", 3), int64Field("a", 4)), 4
+			},
+			breaks: map[string]func(*testing.T, eventDef){"a#1": func(t *testing.T, d eventDef) {
+				c := column(t, d, "s")
+				c.Type = structOf(t, stringField("bb", 2), int64Field("c", 3), types.Field{Name: "a", ID: 1, Type: int64Field("a", 1).Type})
+			}}},
+		{name: "ADD LINK and DROP LINK", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD LINK el2 (k) TO alt_lnk", "ALTER STREAM alt_ev_s DROP LINK el"},
+			edit: func(_ *testing.T, d eventDef) {
+				e := schemaOf(d)
+				e.MaxLinkID++
+				e.Links = []catalog.Link{{ID: e.MaxLinkID, Name: "el2", Columns: []catalog.ColumnID{1}, TargetTable: altEvLinkID, TargetSchema: "public", TargetName: "alt_lnk"}}
+			},
+			breaks: map[string]func(*testing.T, eventDef){"links": func(_ *testing.T, d eventDef) { schemaOf(d).Links = nil }}},
+		{name: "DROP CONSTRAINT", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s DROP CONSTRAINT ck"},
+			edit: func(_ *testing.T, d eventDef) { schemaOf(d).Checks = nil },
+			breaks: map[string]func(*testing.T, eventDef){"CHECK constraints": func(_ *testing.T, d eventDef) {
+				schemaOf(d).Checks = []catalog.Check{{ID: 1, Name: "ck", Condition: catalog.Expression{SQL: "k >= 0"}}}
+			}}},
+		{name: "ADD COLUMN and ADD CHECK", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN st STRING DEFAULT 'V1'", "ALTER STREAM alt_ev_s ADD CONSTRAINT st_ck CHECK (st IN ('V1', 'V2'))"},
+			edit: func(t *testing.T, d eventDef) {
+				addColumn(t, d, "st", "STRING", "'V1'", types.StringValue("V1"))
+				e := schemaOf(d)
+				e.MaxConstraintID++
+				e.Checks = append(e.Checks, catalog.Check{ID: e.MaxConstraintID, Name: "st_ck", Condition: catalog.Expression{SQL: "st IN ('V1', 'V2')"}})
+			},
+			breaks: map[string]func(*testing.T, eventDef){"CHECK constraints": func(_ *testing.T, d eventDef) { schemaOf(d).Checks = schemaOf(d).Checks[:1] }}},
+		{name: "queue ADD COLUMN, RENAME COLUMN, and DROP COLUMN", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q ADD COLUMN c Nullable(INT64) DEFAULT 6", "ALTER QUEUE alt_ev_q RENAME COLUMN c TO cr", "ALTER QUEUE alt_ev_q DROP COLUMN w"},
+			edit: func(t *testing.T, d eventDef) {
+				addColumn(t, d, "cr", "Nullable(INT64)", "6", types.Int64Value(6))
+				e := schemaOf(d)
+				e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "w" })
+			},
+			breaks: map[string]func(*testing.T, eventDef){"value from before it": setOrigin("cr", types.Null())}},
+		{name: "queue RENAME TO", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q RENAME TO alt_ev_q2"},
+			edit:  func(*testing.T, eventDef) {},
+			names: map[string]catalog.ObjectID{"alt_ev_q2": evTestID}},
+	}
+}
+
+// TestEventAltersReplayEachChange runs each batch of eventsCases on the
+// model of the events, and checks it against the definition that the
+// server writes for it, which it accepts, and against each edit of that
+// definition, which it reports as a violation of TX-2 or of TX-7. A RENAME
+// TO whose entry does not move the name is a violation too.
+func TestEventAltersReplayEachChange(t *testing.T) {
+	at := ClockStart.Add(time.Minute)
+	for _, tc := range eventsCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "alt_ev_s"
+			if strings.HasPrefix(tc.base, "CREATE QUEUE") {
+				name = "alt_ev_q"
+			}
+			base := eventsDefOf(t, evTestID, tc.base)
+			run := func(edit func(*testing.T, eventDef), names map[string]catalog.ObjectID) []string {
+				b := eventsBatch(t, name, base)
+				if err := runEvents(b, tc.stmts...); err != nil {
+					t.Fatalf("the batch %q fails on the model: %v", tc.stmts, err)
+				}
+				got := base.clone()
+				tc.edit(t, got)
+				if edit != nil {
+					edit(t, got)
+				}
+				return checkEventsEntry(b, got, names, at)
+			}
+			if vs := run(nil, tc.names); len(vs) > 0 {
+				t.Fatalf("the checks report %q on the definition of the batch %q, want none", vs, tc.stmts)
+			}
+			for text, edit := range tc.breaks {
+				vs := run(edit, tc.names)
+				if len(vs) != 1 || !strings.Contains(vs[0], text) {
+					t.Errorf("the checks report %q on the definition with the edit %q, want one violation that says %q", vs, text, text)
+				}
+			}
+			if len(tc.names) > 0 {
+				if vs := run(nil, map[string]catalog.ObjectID{}); len(vs) != 1 || !strings.Contains(vs[0], "RENAME TO") {
+					t.Errorf("the checks report %q on an entry that keeps the name, want a violation of the RENAME TO", vs)
+				}
+			}
+		})
+	}
+}
+
+// TestEventAltersFailTheCheckOnTheValuesFromBefore runs ADD COLUMN and ADD
+// CHECK in one batch whose condition is FALSE on the DEFAULT of the column:
+// the statement fails with CHECK_VIOLATION on the model, as the server
+// fails it.
+func TestEventAltersFailTheCheckOnTheValuesFromBefore(t *testing.T) {
+	b := eventsBatch(t, "alt_ev_s", eventsDefOf(t, evTestID, evTestStream))
+	err := runEvents(b, "ALTER STREAM alt_ev_s ADD COLUMN sx STRING DEFAULT 'V3'", "ALTER STREAM alt_ev_s ADD CONSTRAINT sx_ck CHECK (sx IN ('V1', 'V2'))")
+	fe, ok := errors.AsType[*sqlmodel.FailError](err)
+	if !ok || fe.Fails&sqlmodel.FailCheck == 0 {
+		t.Fatalf("the batch fails with %v, want a failure of CHECK_VIOLATION", err)
+	}
+	b = eventsBatch(t, "alt_ev_s", eventsDefOf(t, evTestID, evTestStream))
+	if err := runEvents(b, "ALTER STREAM alt_ev_s ADD COLUMN sx STRING DEFAULT 'V1'", "ALTER STREAM alt_ev_s ADD CONSTRAINT sx_ck CHECK (sx IN ('V1', 'V2'))"); err != nil {
+		t.Fatalf("the batch whose DEFAULT holds fails with %v, want none", err)
+	}
+}
+
+// TestEventAltersReportAWriteThatNoStatementGives checks the definitions that
+// an entry writes and that no statement of its batch gives: of a Queue, and
+// a name of an object of the changes.
+func TestEventAltersReportAWriteThatNoStatementGives(t *testing.T) {
+	b := eventsBatch(t, "alt_ev_q", eventsDefOf(t, evTestID, evTestQueue))
+	vs := checkEventsEntry(b, eventsDefOf(t, evTestID, evTestQueue), map[string]catalog.ObjectID{"alt_ev_q9": evTestID}, ClockStart)
+	if len(vs) != 2 || !strings.Contains(vs[0], "the name alt_ev_q9") || !strings.Contains(vs[1], "no statement of the batch creates or changes") {
+		t.Fatalf("the checks report %q, want the name and the definition that no statement gives", vs)
+	}
+}
+
+// TestEventCreateFollowsItsStatement checks the definition of a CREATE
+// STREAM of the load: its columns, TENANT KEY, and settings.
+func TestEventCreateFollowsItsStatement(t *testing.T) {
+	p, err := syntax.Parse(evTestStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := eventsDefOf(t, evTestID, evTestStream)
+	if err := sameCreatedEvents(p.Statement, d); err != nil {
+		t.Fatalf("sameCreatedEvents = %v on the definition of the statement, want nil", err)
+	}
+	other := d.clone()
+	other.stream.MaxSizePerTenantBytes = 1
+	if err := sameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "settings") {
+		t.Errorf("sameCreatedEvents = %v on other settings, want an error of the settings", err)
+	}
+	other = d.clone()
+	other.stream.Schema.Columns[1].Name = "w2"
+	if err := sameCreatedEvents(p.Statement, other); err == nil || !strings.Contains(err.Error(), "columns") {
+		t.Errorf("sameCreatedEvents = %v on other columns, want an error of the columns", err)
+	}
+}
+
+// timestampAt returns the TIMESTAMP of the time at.
+func timestampAt(at time.Time) types.Value {
+	ts, _ := timeval.TimestampFromMicros(at.UnixMicro())
+	return types.TimestampValue(ts)
+}
+
+// TestEventStraddlesEndAsTheChangesSay gives checkEventStraddles a
+// Transaction of each kind across an ALTER STREAM of the same worker. Each
+// that ends as the rules of the changes say counts its scene, a commit that
+// the change forbids breaks TX-3, and another error OP-1. A Transaction
+// across an ALTER TABLE is no Transaction across a change of the events.
+func TestEventStraddlesEndAsTheChangesSay(t *testing.T) {
+	change := history.Op{ID: 1, Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "ALTER STREAM alt_ev_s DROP COLUMN d0"}}}}
+	tx := func(kind string, outcome history.Outcome, reason string) history.Op {
+		return history.Op{ID: 0, Worker: 0, Invoked: 1, Ended: 4, Outcome: outcome, Reason: reason, Request: &history.Request{Method: history.MethodTransaction, Straddle: kind}}
+	}
+	conflict, notFound := reasons.TxConflict.Reason(), reasons.ObjectNotFound.Reason()
+	for _, tc := range []struct {
+		kind              string
+		outcome           history.Outcome
+		reason, invariant string
+	}{
+		{kind: StraddleReadOnly, outcome: history.OK},
+		{kind: StraddleDisjointWrite, outcome: history.OK},
+		{kind: StraddleAddColumnWrite, outcome: history.OK},
+		{kind: StraddleUnusedPartWrite, outcome: history.OK},
+		{kind: StraddleWriteDropped, outcome: history.Fail, reason: notFound},
+		{kind: StraddleReadDroppedWrite, outcome: history.Fail, reason: conflict},
+		{kind: StraddleUsedPartWrite, outcome: history.Fail, reason: conflict},
+		{kind: StraddleUsedPartWrite, outcome: history.OK, invariant: "TX-3"},
+		{kind: StraddleWriteDropped, outcome: history.OK, invariant: "TX-3"},
+		{kind: StraddleReadDroppedWrite, outcome: history.OK, invariant: "TX-3"},
+		{kind: StraddleDisjointWrite, outcome: history.Fail, reason: conflict, invariant: "OP-1"},
+		{kind: StraddleUsedPartWrite, outcome: history.Fail, reason: reasons.LeaderUnavailable.Reason()},
+	} {
+		t.Run(tc.kind+"/"+string(tc.outcome)+tc.reason, func(t *testing.T) {
+			c := &TxChecker{ops: []history.Op{tx(tc.kind, tc.outcome, tc.reason), change}, scenes: Scenes{}}
+			c.checkEventStraddles()
+			scene := EventStraddleScenes[tc.kind]
+			switch {
+			case tc.invariant != "":
+				if len(c.violations) != 1 || c.violations[0].Invariant != tc.invariant || c.scenes[scene] != 0 {
+					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want one violation of %s and no scene", c.violations, c.scenes, tc.invariant)
+				}
+			case NoAnswer(tc.reason) && tc.outcome == history.Fail:
+				if len(c.violations) > 0 || c.scenes[scene] != 0 {
+					t.Fatalf("checkEventStraddles reported %v and the scenes %v on a failure without an answer, want neither", c.violations, c.scenes)
+				}
+			default:
+				if len(c.violations) > 0 || c.scenes[scene] != 1 {
+					t.Fatalf("checkEventStraddles reported %v and the scenes %v, want the scene %s alone", c.violations, c.scenes, scene)
+				}
+			}
+		})
+	}
+	table := change
+	table.Request = &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "ALTER TABLE alta DROP COLUMN dk0"}}}
+	c := &TxChecker{ops: []history.Op{tx(StraddleWriteDropped, history.OK, ""), table}, scenes: Scenes{}}
+	c.checkEventStraddles()
+	if len(c.violations) > 0 {
+		t.Fatalf("checkEventStraddles reported %v on a Transaction across an ALTER TABLE, want none", c.violations)
+	}
+}
+
+// TestCountAlterScenesCountsEventProbesAndLimits counts the scenes of the
+// requests of the worker of the changes that failed by their plans: an
+// ALTER STREAM that the rules forbid, and an EMIT over a lowered limit. A
+// failure with another reason than the plan, and a failure of a request out
+// of the plan, count no scene.
+func TestCountAlterScenesCountsEventProbesAndLimits(t *testing.T) {
+	planned := func(reason, failsWith, sql string) history.Op {
+		return history.Op{Outcome: history.Fail, Reason: reason, Request: &history.Request{Method: history.MethodExecuteTx, Planned: true, FailsWith: failsWith, Steps: []history.Step{{SQL: sql}}}}
+	}
+	invalid, full, quota := reasons.InvalidRequest.Reason(), reasons.BufferFull.Reason(), reasons.TenantQuotaExceeded.Reason()
+	emit := "EMIT INTO alt_ev_cap (k, pad) VALUES ($p1, $p2)"
+	ops := []history.Op{
+		planned(invalid, invalid, "ALTER STREAM alt_ev_s ADD INDEX (k)"),
+		planned(reasons.CheckViolation.Reason(), reasons.CheckViolation.Reason(), "ALTER QUEUE alt_ev_q ADD COLUMN sx STRING DEFAULT 'V3'"),
+		planned(full, full, emit),
+		planned(quota, quota, emit),
+		planned(full, quota, emit),
+		planned(invalid, "", "ALTER STREAM alt_ev_s ADD INDEX (k)"),
+	}
+	ops = append(ops, history.Op{Outcome: history.Fail, Reason: full, Request: &history.Request{Method: history.MethodExecuteTx, FailsWith: full, Steps: []history.Step{{SQL: emit}}}})
+	c := &TxChecker{statements: make([][]syntax.Statement, len(ops))}
+	s := CountAlterScenes(ops, c, nil)
+	if s[SceneEventsAlterProbe] != 2 || s[SceneEventsLimitRejected] != 2 {
+		t.Fatalf("countAlterScenes = %v, want 2 probes and 2 rejections of a limit", s)
+	}
+	for _, name := range EventAlterSceneNames {
+		if _, ok := s[name]; !ok {
+			t.Errorf("countAlterScenes has no count of the scene %s", name)
+		}
+	}
+}
+
+// TestReadValuesFollowTheChangesOfTheEvents projects an event through ADD
+// COLUMN, DROP COLUMN, SET DATA TYPE, and the changes of the fields of a
+// Struct: a read with the definition after them returns the value of ADD
+// COLUMN in the added column, the fields by their IDs, and no dropped
+// column, and counts the scenes of a read of an event from before a column
+// and of a dropped column. Another value, a dropped column, and a column out
+// of the order of the definition are differences.
+func TestReadValuesFollowTheChangesOfTheEvents(t *testing.T) {
+	before := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_s (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p DECIMAL(10, 2))")
+	after := before.clone()
+	e := schemaOf(after)
+	e.Columns = slices.DeleteFunc(e.Columns, func(c catalog.Column) bool { return c.Name == "w" })
+	n, _ := types.NullableOf(types.Of(types.Int64))
+	sn, _ := types.NullableOf(types.Of(types.String))
+	column(t, after, "s").Type = structOf(t, types.Field{Name: "bb", ID: 2, Type: sn}, types.Field{Name: "a", ID: 3, Type: n})
+	column(t, after, "p").Type = mustType(t, "DECIMAL(12, 2)")
+	addColumn(t, after, "c", "Nullable(INT64)", "3", types.Int64Value(3))
+	ce := &committedEvent{event: logentry.StreamEvent{EventID: [16]byte{1}}, lsn: 5}
+	c := &TxChecker{model: newTxModel(), scenes: Scenes{}, commitOp: map[logentry.LSN]int{}}
+	before.stream.Schema.Columns[2].Type = structOf(t, types.Field{Name: "a", ID: 1, Type: types.Of(types.Int64)}, types.Field{Name: "b", ID: 2, Type: sn})
+	c.model.events.values[ce.event.EventID] = eventValues{cols: before.schema().Columns, values: []history.Value{history.Int64Value(1), history.StringValue("w1"), history.StructValue(history.Int64Value(2), history.StringValue("b1")), history.DecimalValue("1.50")}}
+	tbl := sqlmodel.EventTable(evTestID, after.schema())
+	res := history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}, {Name: "s"}, {Name: "p"}, {Name: "c"}}}
+	rc := readColumnsOf(res)
+	row := []history.Value{history.UUIDValue("x"), history.Int64Value(1), history.StructValue(history.StringValue("b1"), history.NullValue()), history.DecimalValue("1.50"), history.Int64Value(3)}
+	if d := c.readValuesDiff(tbl, rc, [][]history.Value{row}, []*committedEvent{ce}, true); d != "" {
+		t.Fatalf("readValuesDiff = %q on the projection of the event, want none", d)
+	}
+	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, rc, true, []*committedEvent{ce}, false)
+	if c.scenes[SceneEventsOriginRead] != 1 || c.scenes[SceneEventsDroppedHidden] != 1 {
+		t.Fatalf("countReadScenes = %v, want a read of an event from before a column and of a dropped column", c.scenes)
+	}
+	// A read of other columns than the added one, and not of every column,
+	// shows neither the value of ADD COLUMN nor the drop of a column.
+	c.scenes = Scenes{}
+	c.countReadScenes(history.Op{Request: &history.Request{}}, tbl, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "k"}}}), false, []*committedEvent{ce}, false)
+	if len(c.scenes) != 0 {
+		t.Fatalf("countReadScenes = %v on a read of the column k, want no scene", c.scenes)
+	}
+	for name, edit := range map[string]func(r []history.Value) ([]history.Value, readColumns){
+		"in the column c": func(r []history.Value) ([]history.Value, readColumns) {
+			r[4] = history.Int64Value(5)
+			return r, rc
+		},
+		"in the column s": func(r []history.Value) ([]history.Value, readColumns) {
+			r[2] = history.StructValue(history.StringValue("b1"), history.Int64Value(2))
+			return r, rc
+		},
+		"no column w": func(r []history.Value) ([]history.Value, readColumns) {
+			return append(r, history.StringValue("w1")), readColumnsOf(history.StepResult{Columns: append(slices.Clone(res.Columns), history.Column{Name: "w"})})
+		},
+		"not in the order": func(r []history.Value) ([]history.Value, readColumns) {
+			return r, readColumnsOf(history.StepResult{Columns: []history.Column{{Name: "_event_id"}, {Name: "s"}, {Name: "k"}, {Name: "p"}, {Name: "c"}}})
+		},
+	} {
+		r, cols := edit(slices.Clone(row))
+		if d := c.readValuesDiff(tbl, cols, [][]history.Value{r}, []*committedEvent{ce}, true); !strings.Contains(d, name) {
+			t.Errorf("readValuesDiff = %q with the edit of %s, want a difference that says it", d, name)
+		}
+	}
+}
+
+// TestEventLimitsHoldAtTheAppends checks EV-9 on an append to an object of
+// the changes after a change that lowered its limits: the bytes of the
+// object and of the tenant of the event are at most the limits of the
+// definition before the entry.
+func TestEventLimitsHoldAtTheAppends(t *testing.T) {
+	d := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_cap (k INT64) WITH (max_size = '1 MiB', max_size_per_tenant = '1 MiB')")
+	ce := &committedEvent{event: logentry.StreamEvent{HasTenant: true, Tenant: "a"}, stream: logentry.StreamID(evTestID), shard: "s"}
+	for _, tc := range []struct {
+		name          string
+		all, ofTenant uint64
+		want          string
+	}{
+		{name: "within the limits", all: 1 << 20, ofTenant: 1 << 20},
+		{name: "over max_size", all: 1<<20 + 1, ofTenant: 1, want: "max_size of"},
+		{name: "over max_size_per_tenant", all: 1, ofTenant: 1<<20 + 1, want: "max_size_per_tenant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &TxChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}}
+			c.model.events.versions[evTestID] = []eventVersion{{lsn: 1, def: d, table: sqlmodel.EventTable(evTestID, d.schema())}}
+			scopes := scopesOf(ce)
+			c.streams.bytes[scopes[0]], c.streams.bytes[scopes[1]] = tc.all, tc.ofTenant
+			c.checkEventLimits(3, []*committedEvent{ce})
+			switch {
+			case tc.want == "" && len(c.violations) > 0:
+				t.Fatalf("checkEventLimits reported %v, want none", c.violations)
+			case tc.want != "" && (len(c.violations) != 1 || c.violations[0].Invariant != "EV-9" || !strings.Contains(c.violations[0].Message, tc.want)):
+				t.Fatalf("checkEventLimits reported %v, want a violation of EV-9 of the %s", c.violations, tc.want)
+			}
+		})
+	}
+}

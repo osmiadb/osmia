@@ -32,9 +32,9 @@ func DateValue(d timeval.Date) Value { return history.DateText(d.Format()) }
 // IntervalValue returns the INTERVAL iv.
 func IntervalValue(iv timeval.Interval) Value { return history.IntervalText(iv.Format()) }
 
-// kindOf returns the kind of v, or 0 for NULL and for a value without exactly
+// KindOf returns the kind of v, or 0 for NULL and for a value without exactly
 // one member.
-func kindOf(v Value) types.Kind {
+func KindOf(v Value) types.Kind {
 	if v.Members() != 1 {
 		return 0
 	}
@@ -84,7 +84,7 @@ func ProtoValue(v Value) (*osmiav1.Value, error) {
 	}
 	// A Value holds the value of a key for a REF.
 	//exhaustive:ignore
-	switch kindOf(v) {
+	switch KindOf(v) {
 	case types.Bool:
 		return &osmiav1.Value{Kind: &osmiav1.Value_BoolValue{BoolValue: *v.Bool}}, nil
 	case types.Int64:
@@ -275,8 +275,8 @@ func ValuesOfProto(vs []*osmiav1.Value) ([]Value, error) {
 	return out, nil
 }
 
-// microsPerSecond is the number of microseconds in a second.
-const microsPerSecond = int64(time.Second / time.Microsecond)
+// MicrosPerSecond is the number of microseconds in a second.
+const MicrosPerSecond = int64(time.Second / time.Microsecond)
 
 // durationMicros returns the microseconds of the duration d. It fails when
 // d has a part of a microsecond, or more microseconds than an INT64 holds.
@@ -285,10 +285,10 @@ func durationMicros(d *durationpb.Duration) (int64, error) {
 	if nanos%1000 != 0 {
 		return 0, errors.New("an INTERVAL of the server has a part of a microsecond")
 	}
-	if sec > math.MaxInt64/microsPerSecond || sec < math.MinInt64/microsPerSecond {
+	if sec > math.MaxInt64/MicrosPerSecond || sec < math.MinInt64/MicrosPerSecond {
 		return 0, errors.New("an INTERVAL of the server has more microseconds than an INT64 holds")
 	}
-	micros, extra := sec*microsPerSecond, nanos/1000
+	micros, extra := sec*MicrosPerSecond, nanos/1000
 	if extra > 0 && micros > math.MaxInt64-extra || extra < 0 && micros < math.MinInt64-extra {
 		return 0, errors.New("an INTERVAL of the server has more microseconds than an INT64 holds")
 	}

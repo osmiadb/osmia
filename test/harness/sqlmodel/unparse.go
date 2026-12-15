@@ -32,7 +32,7 @@ import (
 // Unparse prints the tree, so a string literal, a keyword, an alias, or the
 // name of a query of WITH that is equal to an old name stays as it is.
 //
-// Unparse fails with an error that wraps errNoTable or errNoColumn when cat
+// Unparse fails with an error that wraps ErrNoTable or ErrNoColumn when cat
 // has no object of an ID of the binding: a table, a column, a link, or a
 // field of a Struct.
 func Unparse(b *Bound, cat *Catalog) (string, error) {
@@ -48,7 +48,7 @@ func Unparse(b *Bound, cat *Catalog) (string, error) {
 	case *syntax.Delete:
 		u.delete(s)
 	default:
-		return "", notRunForm("Unparse of the statement %T", s)
+		return "", NotRunForm("Unparse of the statement %T", s)
 	}
 	if u.err != nil {
 		return "", u.err
@@ -112,7 +112,7 @@ func ident(id *syntax.Ident) string { return quoteIdent(id.Name) }
 func (u *unparser) table(id catalog.ObjectID) (*catalog.Table, string) {
 	t, name, ok := u.cat.TableByID(id)
 	if !ok {
-		u.fail(fmt.Errorf("%w: the catalog has no table %d", errNoTable, id))
+		u.fail(fmt.Errorf("%w: the catalog has no table %d", ErrNoTable, id))
 		return nil, ""
 	}
 	return t, name
@@ -131,7 +131,7 @@ func (u *unparser) columnName(def *catalog.Table, isTable bool, pos int) string 
 	}
 	i, ok := t.ColumnIndex(c.ID)
 	if !ok {
-		u.fail(fmt.Errorf("%w %s: the table %d has no column %d in the catalog", errNoColumn, c.Name, def.ID, c.ID))
+		u.fail(fmt.Errorf("%w %s: the table %d has no column %d in the catalog", ErrNoColumn, c.Name, def.ID, c.ID))
 		return c.Name
 	}
 	return t.Columns[i].Name
@@ -161,7 +161,7 @@ func (u *unparser) linkName(def *catalog.Table, lnk catalog.Link) string {
 	}
 	l, ok := t.LinkByID(lnk.ID)
 	if !ok {
-		u.fail(fmt.Errorf("%w %s: the table %d has no link %d in the catalog", errNoColumn, lnk.Name, def.ID, lnk.ID))
+		u.fail(fmt.Errorf("%w %s: the table %d has no link %d in the catalog", ErrNoColumn, lnk.Name, def.ID, lnk.ID))
 		return lnk.Name
 	}
 	return l.Name
@@ -172,13 +172,13 @@ func (u *unparser) linkName(def *catalog.Table, lnk catalog.Link) string {
 // last field. A field of the ID 0 is one that no catalog defines, such as a
 // field of a projection, and keeps its name. The zero Type is a type that
 // the unparser does not know, whose fields it cannot name: it fails for one
-// of an ID. It fails with errNoColumn for a field that t does not have.
+// of an ID. It fails with ErrNoColumn for a field that t does not have.
 func (u *unparser) fieldNames(t types.Type, ids []types.FieldID, names []string) ([]string, types.Type) {
 	out := slices.Clone(names)
 	for i, id := range ids {
 		if t.Kind() == 0 {
 			if id != 0 {
-				u.fail(notRunForm("Unparse of the field %s of a value whose type in the catalog it does not know", names[i]))
+				u.fail(NotRunForm("Unparse of the field %s of a value whose type in the catalog it does not know", names[i]))
 			}
 			continue
 		}
@@ -188,7 +188,7 @@ func (u *unparser) fieldNames(t types.Type, ids []types.FieldID, names []string)
 			k = slices.IndexFunc(st.Fields(), func(f types.Field) bool { return id != 0 && f.ID == id || id == 0 && f.Name == names[i] })
 		}
 		if k < 0 {
-			u.fail(fmt.Errorf("%w %s: the type %s in the catalog has no field %d", errNoColumn, names[i], st, id))
+			u.fail(fmt.Errorf("%w %s: the type %s in the catalog has no field %d", ErrNoColumn, names[i], st, id))
 			return out, types.Type{}
 		}
 		out[i] = st.Fields()[k].Name
@@ -503,7 +503,7 @@ func (u *unparser) expr(e syntax.Expr, sc *uscope) {
 		}
 		u.w("]")
 	default:
-		u.fail(notRunForm("Unparse of the expression %T", e))
+		u.fail(NotRunForm("Unparse of the expression %T", e))
 	}
 }
 

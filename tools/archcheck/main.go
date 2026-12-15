@@ -25,7 +25,10 @@
 // byte formats, and the generated definitions, and test/harness/sqlmodel
 // imports only those, test/harness/history, the syntax, the catalog, and the
 // types of SQL, and none of the binder, the planner, the executor, the
-// access layer, the Adjudicator, the node, or the server.
+// access layer, the Adjudicator, the node, or the server; and that the
+// checks of test/harness (test/harness/check) import none of the binder, the
+// planner, the executor, the Adjudicator, the node, or the server that run a
+// live server, and not the harness that runs one (test/harness).
 //
 // archcheck inspects both the release build and the osmiatest build:
 //
@@ -547,6 +550,11 @@ func check(r Rules, pkgs []Package) []string {
 			findings = append(findings, checkModuleImports(p, sqlmodelAllowedModule, sqlmodelModulePolicy)...)
 			continue
 		}
+		if isUnder(p.ImportPath, "test/harness/check") {
+			findings = append(findings, checkSuiteImports(p, checkAllowedInternal, checkPolicy)...)
+			findings = append(findings, checkModuleImports(p, checkAllowedModule, checkModulePolicy)...)
+			continue
+		}
 
 		from, ok := strings.CutPrefix(p.ImportPath, prefix)
 		if !ok {
@@ -660,8 +668,11 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 	return findings
 }
 
-// The rules of test/harness/history and test/harness/sqlmodel.
+// The rules of test/harness/history, test/harness/sqlmodel, and
+// test/harness/check.
 const (
+	checkPolicy          = "test/harness/check may import no internal/queryprocessor/sql/bind, internal/queryprocessor/sql/plan, internal/queryprocessor/sql/exec, internal/adjudicator, internal/node, or internal/server"
+	checkModulePolicy    = "test/harness/check may import of the module only test/harness/history, test/harness/sqlmodel, and api/go/..."
 	historyPolicy        = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
 	historyModulePolicy  = "test/harness/history may import of the module only api/go/..."
 	sqlmodelPolicy       = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
@@ -693,6 +704,23 @@ func sqlmodelAllowedInternal(to string) bool {
 // server.
 func sqlmodelAllowedModule(to string) bool {
 	return under(to, []string{"api/go", "test/harness/history"})
+}
+
+// checkAllowedInternal reports whether test/harness/check may import
+// internal/<to>. The checks read the histories, the commits, and the layers
+// that a run kept, with the byte formats, the catalog, the access layer, and
+// the storage that decode them, and with the model of SQL; they run no live
+// server and no code that binds, plans, and runs the statements, whose
+// defects they must see.
+func checkAllowedInternal(to string) bool {
+	return !under(to, []string{"queryprocessor/sql/bind", "queryprocessor/sql/plan", "queryprocessor/sql/exec", "adjudicator", "node", "server"})
+}
+
+// checkAllowedModule reports whether test/harness/check may import the
+// package <to> of the module: the history, the model of SQL, and the API of
+// the server, and not the harness that runs a server.
+func checkAllowedModule(to string) bool {
+	return under(to, []string{"api/go", "test/harness/history", "test/harness/sqlmodel"})
 }
 
 // isUnder reports whether the package importPath is the package rel of the

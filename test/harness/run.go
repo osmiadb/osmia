@@ -15,6 +15,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -88,27 +91,27 @@ type Config struct {
 type Result struct {
 	Seed     Seed
 	LogLayer string
-	History  []Event
+	History  []history.Event
 	// Consumes is the record of the Consumers of a run on a server.
-	Consumes []ConsumeRecord
+	Consumes []history.ConsumeRecord
 	// Commits are the committed entries in LSN order, as the data directory
 	// holds them after the load.
-	Commits []Commit
+	Commits []history.Commit
 	// Live is the state that the State Machine of the run built while the
 	// load ran.
-	Live State
+	Live check.State
 	// Layers is the content of the two layers of the State Machine of the
 	// run, in the state Live.
-	Layers  Model
-	Replays []Replay
-	Stop    Stop
+	Layers  history.Model
+	Replays []check.Replay
+	Stop    check.Stop
 	// Killed is the number of lives that a kill ended.
 	Killed int
-	Scenes Scenes
+	Scenes check.Scenes
 	// Fault describes the fault of a run of the faults.
 	Fault string
 	// Violations are what the checkers found.
-	Violations []Violation
+	Violations []history.Violation
 	// Kept is the directory that keeps the run, or "" when the run found no
 	// violation and removed its directory.
 	Kept string
@@ -178,7 +181,7 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 
 	memDisk := vfs.NewMem()
 	sfs := newSectionFS(memDisk, "state")
-	lm, err := openMachine(sfs, "state", nil)
+	lm, err := check.OpenMachine(sfs, "state", nil)
 	if err != nil {
 		return fmt.Errorf("open the state machine of the run: %w", err)
 	}
@@ -217,20 +220,20 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 			stops = append(stops, fmt.Errorf("the log layer did not commit the entry at LSN %d: %w", last.LSN(), err))
 		}
 	}
-	var lag *Violation
+	var lag *history.Violation
 	target := l.CommittedLSN()
 	switch err := liveRun.WaitApplied(ctx, target); {
 	case errors.Is(err, journaltest.ErrStopped):
 	case err != nil:
-		lag = &Violation{Check: CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("the log layer did not pass the committed entries up to LSN %d to the state machine of the run: %v", target, err)}
+		lag = &history.Violation{Check: history.CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("the log layer did not pass the committed entries up to LSN %d to the state machine of the run: %v", target, err)}
 	}
 	if err := stopRun(liveRun); err != nil {
 		stops = append(stops, fmt.Errorf("the state machine of the run stopped: %w", err))
 	}
-	if res.Live, err = stateOf(live.m); err != nil {
+	if res.Live, err = check.StateOf(live.m); err != nil {
 		return fmt.Errorf("read the state of the state machine of the run: %w", err)
 	}
-	if res.Layers, err = lm.layers(); err != nil {
+	if res.Layers, err = lm.Model(); err != nil {
 		return fmt.Errorf("read the layers of the state machine of the run: %w", err)
 	}
 	views, err := live.readViews()
@@ -254,7 +257,7 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		open = reopened
 	}
 	if open != nil {
-		replayed, err := newMachine()
+		replayed, err := check.NewMachine()
 		if err != nil {
 			return fmt.Errorf("open the state machine of the replay: %w", err)
 		}
@@ -262,19 +265,19 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		if rerr != nil {
 			stops = append(stops, fmt.Errorf("the replay of the data directory stopped: %w", rerr))
 		}
-		state, err := stateOf(replayed.Machine)
+		state, err := check.StateOf(replayed.Machine)
 		if cerr := replayed.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 		if err != nil {
 			return fmt.Errorf("read the state of the replay: %w", err)
 		}
-		replay := Replay{Path: PathEmpty, State: state}
+		replay := check.Replay{Path: check.PathEmpty, State: state}
 		if t.refused != nil {
 			replay.Error = t.refused.Error()
 		}
 		res.Commits = t.commits
-		res.Replays = []Replay{replay}
+		res.Replays = []check.Replay{replay}
 		if len(t.commits) > 0 {
 			fromCheckpoint, err := replayFromCheckpoint(ctx, open, t.commits)
 			if err != nil {
@@ -290,7 +293,7 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		}
 	}
 
-	res.Stop = Stop{Want: cfg.Faults.Stop(), Stopped: len(stops) > 0}
+	res.Stop = check.Stop{Want: cfg.Faults.Stop(), Stopped: len(stops) > 0}
 	if err := errors.Join(stops...); err != nil {
 		res.Stop.Cause = err.Error()
 	}
@@ -298,7 +301,7 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		return err
 	}
 	if len(res.Commits) > 0 {
-		res.Violations = append(res.Violations, CheckViews(res.Commits, views)...)
+		res.Violations = append(res.Violations, check.CheckViews(res.Commits, views)...)
 		if !res.Stop.Stopped && res.Stop.Want == "" {
 			secVs, err := checkSectionReplays(res.Commits, res.Live, sfs.snapshotList())
 			if err != nil {
@@ -316,28 +319,28 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 // sceneCounter is a Faults that counts the scenes of what it injects.
 type sceneCounter interface {
 	// Scenes returns the scenes of the run, after the run.
-	Scenes() Scenes
+	Scenes() check.Scenes
 }
 
 // check runs the checkers on the record, and counts the scenes.
-func (res *Result) check(lag *Violation) error {
+func (res *Result) check(lag *history.Violation) error {
 	if lag != nil {
 		res.Violations = append(res.Violations, *lag)
 	}
-	ops, err := Ops(res.History)
+	ops, err := history.Ops(res.History)
 	if err != nil {
 		return fmt.Errorf("read the history: %w", err)
 	}
-	hv, err := CheckHistory(ops, res.Commits, res.Live)
+	hv, err := check.CheckHistory(ops, res.Commits, res.Live)
 	if err != nil {
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, hv...)
-	res.Violations = append(res.Violations, CheckModel(res.Commits, res.Live, res.Layers)...)
-	res.Violations = append(res.Violations, CheckReplay(res.Live, res.Replays)...)
-	res.Violations = append(res.Violations, CheckLeaderTime(res.Commits)...)
-	res.Violations = append(res.Violations, CheckStop(res.Stop)...)
-	res.Scenes = CountScenes(res.History, res.Commits)
+	res.Violations = append(res.Violations, history.CheckModel(res.Commits, res.Live.LSN, res.Layers)...)
+	res.Violations = append(res.Violations, check.CheckReplay(res.Live, res.Replays)...)
+	res.Violations = append(res.Violations, check.CheckLeaderTime(res.Commits)...)
+	res.Violations = append(res.Violations, check.CheckStop(res.Stop)...)
+	res.Scenes = check.CountScenes(res.History, res.Commits)
 	return nil
 }
 
@@ -359,7 +362,7 @@ type liveMachine struct {
 	hold        bool
 	anchor      *statemachine.View
 	views       []*statemachine.View
-	closedViews []TableState
+	closedViews []check.TableState
 	seenStreams map[logentry.StreamID]bool
 }
 
@@ -465,7 +468,7 @@ type tap struct {
 	// The goroutine of Run writes these fields. The run reads them after Run
 	// returns.
 	applied logentry.LSN
-	commits []Commit
+	commits []history.Commit
 	// refused says why the Machine refused an entry, or is nil.
 	refused error
 }
@@ -473,7 +476,7 @@ type tap struct {
 func (t *tap) AppliedLSN() logentry.LSN { return t.applied }
 
 func (t *tap) Apply(lsn logentry.LSN, data []byte) error {
-	t.commits = append(t.commits, Commit{LSN: lsn, Data: append([]byte(nil), data...)})
+	t.commits = append(t.commits, history.Commit{LSN: lsn, Data: append([]byte(nil), data...)})
 	if t.refused == nil {
 		if err := t.m.Apply(lsn, data); err != nil {
 			t.refused = err
@@ -516,10 +519,10 @@ func runTap(ctx context.Context, l journal.Log, t *tap) error {
 // only when it cannot build the checkpoint, which is a defect in the
 // harness. The commits are in the order in which the Journal passed them
 // from the empty state.
-func replayFromCheckpoint(ctx context.Context, l journal.Log, commits []Commit) (_ Replay, err error) {
-	replay := Replay{Path: PathCheckpoint}
+func replayFromCheckpoint(ctx context.Context, l journal.Log, commits []history.Commit) (_ check.Replay, err error) {
+	replay := check.Replay{Path: check.PathCheckpoint}
 	disk := vfs.NewMem()
-	source, err := openMachine(disk, "state", nil)
+	source, err := check.OpenMachine(disk, "state", nil)
 	if err != nil {
 		return replay, err
 	}
@@ -538,7 +541,7 @@ func replayFromCheckpoint(ctx context.Context, l journal.Log, commits []Commit) 
 		replay.Error = fmt.Sprintf("the log layer did not take the checkpoint at LSN %d: %v", at, err)
 		return replay, nil
 	}
-	m, err := openMachine(disk, "state", nil)
+	m, err := check.OpenMachine(disk, "state", nil)
 	if err != nil {
 		return replay, err
 	}
@@ -550,7 +553,7 @@ func replayFromCheckpoint(ctx context.Context, l journal.Log, commits []Commit) 
 	replay.From = m.AppliedLSN()
 	t := &tap{m: m.Machine, applied: m.AppliedLSN()}
 	rerr := runTap(ctx, l, t)
-	if replay.State, err = stateOf(m.Machine); err != nil {
+	if replay.State, err = check.StateOf(m.Machine); err != nil {
 		return replay, err
 	}
 	switch {
@@ -573,7 +576,7 @@ func stopRun(r *journaltest.Run) error {
 
 // readViews reads each remaining view that the Machine of the run holds,
 // closes it, and returns all mid-run and end-of-run view snapshots.
-func (s *liveMachine) readViews() ([]TableState, error) {
+func (s *liveMachine) readViews() ([]check.TableState, error) {
 	out := slices.Clone(s.closedViews)
 	var errs []error
 	ids := s.seenStreamIDs()
@@ -598,13 +601,13 @@ func (s *liveMachine) readViews() ([]TableState, error) {
 // readAndCloseView reads KV, StreamRoot/StreamEvent (including
 // ErrNoEvent probes at deleted, past-end, and unborn/dropped endpoints),
 // CatalogVersion, and View.Digest() from v, and closes v.
-func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (TableState, error) {
+func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (check.TableState, error) {
 	var errs []error
-	ts := TableState{
+	ts := check.TableState{
 		LSN:            v.LSN(),
 		CatalogVersion: v.CatalogVersion(),
 		Tables:         map[string]string{},
-		Streams:        map[logentry.StreamID][]StreamEvent{},
+		Streams:        map[logentry.StreamID][]history.StreamEvent{},
 		HasDigest:      true,
 	}
 	streamIDs := map[logentry.StreamID]bool{999999: true}
@@ -640,7 +643,7 @@ func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (Ta
 			}
 			continue
 		}
-		events := []StreamEvent{}
+		events := []history.StreamEvent{}
 		for pos := range root.End {
 			if root.Deleted.Contains(pos) {
 				if _, eerr := v.StreamEvent(id, pos); !errors.Is(eerr, statemachine.ErrNoEvent) {
@@ -657,7 +660,7 @@ func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (Ta
 				}
 				continue
 			}
-			events = append(events, StreamEvent{Pos: pos, Data: string(ev)})
+			events = append(events, history.StreamEvent{Pos: pos, Data: string(ev)})
 		}
 		if _, eerr := v.StreamEvent(id, root.End); !errors.Is(eerr, statemachine.ErrNoEvent) {
 			if ts.StreamError == "" {
@@ -708,7 +711,7 @@ func newSectionFS(mem *vfs.Mem, rootDir string) *sectionFS {
 		FS:    mem,
 		mem:   mem,
 		root:  filepath.Clean(rootDir),
-		kvDir: filepath.Clean(filepath.Join(rootDir, engineDir)),
+		kvDir: filepath.Clean(filepath.Join(rootDir, check.EngineDir)),
 		stDir: filepath.Clean(filepath.Join(rootDir, streamDir)),
 		seen:  map[[sha256.Size]byte]bool{},
 	}
@@ -827,15 +830,15 @@ func hashMemTree(fsys *vfs.Mem, root string) [sha256.Size]byte {
 
 // checkSectionReplays reopens every captured CoW sectionFS flush, replays the
 // trailing commits, and checks exact state digest parity against live.
-func checkSectionReplays(commits []Commit, live State, sections []sectionSnap) ([]Violation, error) {
+func checkSectionReplays(commits []history.Commit, live check.State, sections []sectionSnap) ([]history.Violation, error) {
 	if len(sections) == 0 {
 		return nil, nil
 	}
-	replays := make([]Replay, 0, len(sections))
+	replays := make([]check.Replay, 0, len(sections))
 	for _, sec := range sections {
 		snap := sec.disk.Clone()
-		rp := Replay{Path: PathCheckpoint}
-		m, err := openMachine(snap, "state", nil)
+		rp := check.Replay{Path: check.PathCheckpoint}
+		m, err := check.OpenMachine(snap, "state", nil)
 		if err != nil {
 			rp.Error = fmt.Sprintf("open cross-section %s: %v", sec.label, err)
 			replays = append(replays, rp)
@@ -852,7 +855,7 @@ func checkSectionReplays(commits []Commit, live State, sections []sectionSnap) (
 				break
 			}
 		}
-		st, serr := stateOf(m.Machine)
+		st, serr := check.StateOf(m.Machine)
 		cerr := m.Close()
 		if applyErr != nil {
 			rp.Error = applyErr.Error()
@@ -863,5 +866,5 @@ func checkSectionReplays(commits []Commit, live State, sections []sectionSnap) (
 		}
 		replays = append(replays, rp)
 	}
-	return CheckReplay(live, replays), nil
+	return check.CheckReplay(live, replays), nil
 }

@@ -86,7 +86,7 @@ type projItem struct {
 
 // bindPath binds the names names, which a reference reads from a row of t,
 // and the projection items after them, or nil for none. It returns an error
-// that wraps errNoColumn when t has no column or link of the first name.
+// that wraps ErrNoColumn when t has no column or link of the first name.
 func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.ProjectItem) (*path, error) {
 	p := &path{col: -1, last: -1, pk: -1}
 	if i, ok := t.ColumnIndexByName(names[0]); ok {
@@ -108,10 +108,10 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 	}
 	lnk, ok := t.LinkByName(names[0])
 	if !ok {
-		return nil, fmt.Errorf("%w %s: the table %d has no column or link of the name", errNoColumn, names[0], t.ID)
+		return nil, fmt.Errorf("%w %s: the table %d has no column or link of the name", ErrNoColumn, names[0], t.ID)
 	}
 	if len(names) == 1 && items == nil {
-		return nil, notRunForm("bare link %s without a target column", lnk.Name)
+		return nil, NotRunForm("bare link %s without a target column", lnk.Name)
 	}
 	cur, nullable := t, false
 	rest := names[1:]
@@ -138,14 +138,14 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 		rest = rest[1:]
 		if next, isLink := h.target.LinkByName(name); isLink {
 			if len(rest) == 0 && items == nil {
-				return nil, notRunForm("bare link %s without a target column", name)
+				return nil, NotRunForm("bare link %s without a target column", name)
 			}
 			cur, lnk = h.target, next
 			continue
 		}
 		at, ok := h.target.ColumnIndexByName(name)
 		if !ok {
-			return nil, fmt.Errorf("%w %s: the target %d of the link %s has no column or link of the name", errNoColumn, name, h.target.ID, h.link.Name)
+			return nil, fmt.Errorf("%w %s: the target %d of the link %s has no column or link of the name", ErrNoColumn, name, h.target.ID, h.link.Name)
 		}
 		p.last = at
 		b.name(h.target, at)
@@ -184,7 +184,7 @@ func (b *binder) hopOf(t *catalog.Table, lnk catalog.Link, nullable bool) (hop, 
 	for i, id := range lnk.Columns {
 		pos, ok := t.ColumnIndex(id)
 		if !ok {
-			return hop{}, notRunForm("link %s column %d not found", lnk.Name, id)
+			return hop{}, NotRunForm("link %s column %d not found", lnk.Name, id)
 		}
 		h.cols[i] = pos
 		b.name(t, pos)
@@ -192,7 +192,7 @@ func (b *binder) hopOf(t *catalog.Table, lnk catalog.Link, nullable bool) (hop, 
 	}
 	target, _, ok := b.cat.TableByID(lnk.TargetTable)
 	if !ok {
-		return hop{}, fmt.Errorf("%w %s: the target %d of the link %s", errNoTable, lnk.TargetName, lnk.TargetTable, lnk.Name)
+		return hop{}, fmt.Errorf("%w %s: the target %d of the link %s", ErrNoTable, lnk.TargetName, lnk.TargetTable, lnk.Name)
 	}
 	h.target = target
 	b.read(target.ID)
@@ -206,11 +206,11 @@ func fieldsOf(t types.Type, names []string) (types.Type, []int, []types.FieldID,
 	var ids []types.FieldID
 	for _, name := range names {
 		if t.Kind() != types.Struct {
-			return types.Type{}, nil, nil, notRunForm("the field %s of %s", name, t)
+			return types.Type{}, nil, nil, NotRunForm("the field %s of %s", name, t)
 		}
 		i := slices.IndexFunc(t.Fields(), func(f types.Field) bool { return f.Name == name })
 		if i < 0 {
-			return types.Type{}, nil, nil, fmt.Errorf("%w %s: the type %s has no field of the name", errNoColumn, name, t)
+			return types.Type{}, nil, nil, fmt.Errorf("%w %s: the type %s has no field of the name", ErrNoColumn, name, t)
 		}
 		out = append(out, i)
 		ids = append(ids, t.Fields()[i].ID)
@@ -227,7 +227,7 @@ func fieldsOf(t types.Type, names []string) (types.Type, []int, []types.FieldID,
 // type st, and returns its type.
 func (b *binder) bindStructProjection(st types.Type, items []*syntax.ProjectItem) (*projection, types.Type, error) {
 	if st.Kind() != types.Struct {
-		return nil, types.Type{}, notRunForm("projection on %s", st)
+		return nil, types.Type{}, NotRunForm("projection on %s", st)
 	}
 	proj := &projection{}
 	fields := make([]types.Field, len(items))
@@ -255,7 +255,7 @@ func (b *binder) bindStructProjection(st types.Type, items []*syntax.ProjectItem
 	}
 	t, err := types.StructOf(fields)
 	if err != nil {
-		return nil, types.Type{}, notRunForm("projection struct: %v", err)
+		return nil, types.Type{}, NotRunForm("projection struct: %v", err)
 	}
 	if st.Nullable() {
 		t = orNull(t)
@@ -287,7 +287,7 @@ func (b *binder) bindTableProjection(t *catalog.Table, items []*syntax.ProjectIt
 	}
 	st, err := types.StructOf(fields)
 	if err != nil {
-		return nil, types.Type{}, notRunForm("projection struct: %v", err)
+		return nil, types.Type{}, NotRunForm("projection struct: %v", err)
 	}
 	return proj, st, nil
 }
@@ -312,7 +312,7 @@ func (ev *evaluator) evalPath(r *rowScope, p *path) (outcome, error) {
 		return projectStruct(o, p.proj)
 	}
 	if ev.queries == nil {
-		return outcome{}, notRunForm("a path outside a statement on a state")
+		return outcome{}, NotRunForm("a path outside a statement on a state")
 	}
 	cur := r
 	for k, h := range p.hops {
@@ -384,7 +384,7 @@ func (ev *evaluator) targetRow(cur *rowScope, h hop, vals []Value) ([]Value, boo
 		return nil, false, err
 	}
 	tn, _ := RowTenant(cur.t, cur.row)
-	key, err := refKey(target.t, tn, vals)
+	key, err := RefKey(target.t, tn, vals)
 	if err != nil {
 		return nil, false, err
 	}
@@ -433,7 +433,7 @@ func (ev *evaluator) projectLink(cur *rowScope, h hop, vals []Value, anyNull boo
 	}
 	st, err := types.StructOf(fields)
 	if err != nil {
-		return outcome{}, notRunForm("projection struct: %v", err)
+		return outcome{}, NotRunForm("projection struct: %v", err)
 	}
 	if h.nullable {
 		st = orNull(st)
@@ -448,7 +448,7 @@ func (ev *evaluator) projectLink(cur *rowScope, h hop, vals []Value, anyNull boo
 // the outcome o: NULL of the type of the field when the Struct is NULL.
 func fieldAt(o outcome, i int) (outcome, error) {
 	if o.t.Kind() != types.Struct || i >= len(o.t.Fields()) {
-		return outcome{}, notRunForm("the field %d of %s", i, o.t)
+		return outcome{}, NotRunForm("the field %d of %s", i, o.t)
 	}
 	ft := o.t.Fields()[i].Type
 	if o.t.Nullable() {
@@ -478,7 +478,7 @@ func fieldsAt(o outcome, at []int) (outcome, error) {
 // (or Nullable(Struct)) of the outcome o.
 func projectStruct(o outcome, proj *projection) (outcome, error) {
 	if o.t.Kind() != types.Struct {
-		return outcome{}, notRunForm("projection on %s", o.t)
+		return outcome{}, NotRunForm("projection on %s", o.t)
 	}
 	st, err := projectStructType(o.t, proj)
 	if err != nil {
@@ -525,7 +525,7 @@ func projectStructType(st types.Type, proj *projection) (types.Type, error) {
 		ft := st.NonNull()
 		for _, at := range item.fields {
 			if ft.Kind() != types.Struct || at >= len(ft.Fields()) {
-				return types.Type{}, notRunForm("the field %d of %s", at, ft)
+				return types.Type{}, NotRunForm("the field %d of %s", at, ft)
 			}
 			null := ft.Nullable()
 			ft = ft.Fields()[at].Type.ValueType()

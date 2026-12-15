@@ -4,6 +4,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -20,12 +23,12 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := filepath.Join(dir, "data")
 	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
-		return sendAll(Context(t), addr, EntryGRPC, 0, 0, scriptRequests()[:opInsertA+1], &recorder{})
+		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, scriptRequests()[:opInsertA+1], &recorder{})
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
 	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
@@ -34,7 +37,7 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	}
 	sb := mr.byShard[shardmap.GlobalID]
 	last := sb.commits[len(sb.commits)-1]
-	checkpoint, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, shardmap.GlobalID), nil)
+	checkpoint, err := check.OpenMachine(vfs.OS{}, node.ShardDir(dataDir, shardmap.GlobalID), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +58,7 @@ func TestTheStateOfAStopHasTheCommitsAfterItsCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sb.commits = append(sb.commits, Commit{LSN: last.LSN + 1, Data: tail})
+	sb.commits = append(sb.commits, history.Commit{LSN: last.LSN + 1, Data: tail})
 	states, _, err := openStopAll(dataDir, mr.byShard)
 	if err != nil {
 		t.Fatal(err)

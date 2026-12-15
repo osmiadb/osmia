@@ -1,0 +1,307 @@
+package harness
+
+import (
+	"encoding/json/v2"
+	"flag"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+)
+
+// updateCheckFixtures writes the fixtures of the tests of the checks
+// (checkFixtures) from new runs of their scripts.
+var updateCheckFixtures = flag.Bool("update-check-fixtures", false, "write the fixtures of test/harness/check/testdata/scripts from new runs of their scripts")
+
+// checkFixture is a script of requests whose run on a server gives a
+// fixture of the tests of the checks in test/harness/check: its history,
+// its commits, and the shards of the commits.
+type checkFixture struct {
+	name string
+	reqs []txOp
+	want []history.Outcome
+}
+
+// scriptFixture is the content of a fixture, as the tests of the checks
+// read it.
+type scriptFixture struct {
+	History []history.Event         `json:"history"`
+	Commits []history.Commit        `json:"commits"`
+	ShardOf map[logentry.LSN]string `json:"shard_of,omitempty"`
+}
+
+// sharedLinearizeRequests returns the requests of the script of the
+// linearization of SHARED reads across an unrelated change of Meta: the
+// setup, G0, G1, M2 on an unrelated table, and D1, which reads sh_cfg.
+func sharedLinearizeRequests() []txOp {
+	i, s := history.Int64Value, history.StringValue
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	return []txOp{
+		{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
+			{SQL: createTenantType},
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
+			{SQL: "CREATE TABLE alta (k INT64, w STRING, PRIMARY KEY (k))"},
+		}},
+		{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+			step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
+			check.MarkerStep(2),
+		}},
+		{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+			step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
+			check.MarkerStep(3),
+		}},
+		{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+			{SQL: "ALTER TABLE alta ADD COLUMN dk3 Nullable(INT64)"},
+		}},
+		{method: history.MethodTransaction, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+			step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(100), i(20)),
+			check.MarkerStepIn("tenant-1", 5),
+		}},
+	}
+}
+
+// checkFixtures returns the scripts of the fixtures of the tests of the
+// checks.
+func checkFixtures() []checkFixture {
+	i, s := history.Int64Value, history.StringValue
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	_ = s
+	reqs := sharedLinearizeRequests()
+	five := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
+	return []checkFixture{
+		{name: "shared_linearize_meta_ddl", reqs: reqs, want: five},
+		{name: "shared_linearize_insert_select", reqs: []txOp{
+			reqs[0],
+			reqs[1],
+			{method: history.MethodExecuteTx, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+				step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg WHERE k = $p2", i(100), i(1)),
+				check.MarkerStepIn("tenant-1", 5),
+			}},
+			reqs[2],
+			reqs[3],
+		}, want: five},
+		{name: "shared_linearize_touch", reqs: []txOp{
+			reqs[0],
+			reqs[1],
+			reqs[2],
+			{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+				{SQL: "ALTER TABLE sh_cfg ADD COLUMN extra Nullable(INT64)"},
+			}},
+			reqs[4],
+		}, want: five},
+		{name: "shared_linearize_nominal_type", reqs: []txOp{
+			{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
+				{SQL: createTenantType},
+				{SQL: createMarkerTable},
+				{SQL: createTenantMarkerTable},
+				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
+				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
+			}},
+			{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+				step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
+				check.MarkerStep(2),
+			}},
+			{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
+				step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
+				check.MarkerStep(3),
+			}},
+			{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
+				{SQL: "CREATE TYPE nom_v AS INT64"},
+			}},
+			{method: history.MethodExecuteTx, key: ddlMarkerKey(5), steps: []history.Step{
+				{SQL: "DROP TYPE nom_v"},
+			}},
+		}, want: five},
+		{name: "cross_tenant_setup", reqs: []txOp{
+			{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
+		}, want: []history.Outcome{history.OK}},
+	}
+}
+
+// TestCheckScriptFixtures runs the script of each fixture of the tests of
+// the checks on a server. With -update-check-fixtures, it writes the
+// fixture; otherwise it checks that the fixture holds the requests of the
+// script, with their outcomes.
+func TestCheckScriptFixtures(t *testing.T) {
+	NeedProcesses(t)
+	for _, f := range checkFixtures() {
+		t.Run(f.name, func(t *testing.T) {
+			path := filepath.Join("check", "testdata", "scripts", f.name+".json")
+			if !*updateCheckFixtures {
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got scriptFixture
+				if err := json.Unmarshal(b, &got); err != nil {
+					t.Fatal(err)
+				}
+				ops, err := history.Ops(got.History)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ops) != len(f.reqs) {
+					t.Fatalf("the fixture has %d operations, and the script %d requests", len(ops), len(f.reqs))
+				}
+				for k, op := range ops {
+					if !slices.EqualFunc(op.Request.Steps, f.reqs[k].steps, func(a, b history.Step) bool {
+						return a.SQL == b.SQL && history.RowText(a.Params) == history.RowText(b.Params)
+					}) || op.Outcome != f.want[k] {
+						t.Fatalf("operation %d of the fixture is not request %d of the script: run the test with -update-check-fixtures", k, k)
+					}
+				}
+				return
+			}
+			events, commits, shardOf := runFixtureScript(t, f.reqs, f.want)
+			b, err := json.Marshal(scriptFixture{History: events, Commits: commits, ShardOf: shardOf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// runFixtureScript runs the requests reqs on a server, and returns the
+// history, the commits, and the shards of the commits.
+func runFixtureScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]history.Event, []history.Commit, map[logentry.LSN]string) {
+	t.Helper()
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	rec := &recorder{}
+	stop, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
+		return sendAll(Context(t), addr, history.EntryGRPC, 0, 0, reqs, rec)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := check.CheckStop(stop); len(vs) > 0 {
+		t.Fatalf("the server of the script stopped by itself: %v", vs)
+	}
+	events := rec.history()
+	ops, err := history.Ops(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, op := range ops {
+		if op.Outcome != want[k] {
+			t.Fatalf("operation %d of the script ended with %s (%s), want %s", k, op.Outcome, op.Error, want[k])
+		}
+	}
+	mr, err := readMultiCommits(Context(t), filepath.Join(dataDir, serverWALDir), filepath.Join(dir, removedWALDir), filepath.Join(dir, "readback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits, shardOf, _, _, err := check.BuildEpochCommits(mr.frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events, commits, shardOf
+}
+
+// TestSharedLinearizeSchedulesPassTheSerialRun checks that the serial run of
+// the schedules of the script of sharedLinearizeRequests that the checks
+// take (the tests of check on the fixtures of the script) gives the results
+// of the run: D1 reads the state of G0 while G1 and the unrelated change M2
+// overlap it, and, with D1 as an INSERT ... SELECT, M2 finished before D1
+// while G1 overlapped both.
+func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
+	i, s := history.Int64Value, history.StringValue
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	five := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
+	t.Run("concurrent_unrelated_meta_ddl", func(t *testing.T) {
+		ops, commits, shardOf, layers, _, _ := runMultiScript(t, sharedLinearizeRequests(), five)
+		mut := slices.Clone(ops)
+		mut[0].Invoked, mut[0].Ended = 0, 2
+		mut[1].Invoked, mut[1].Ended = 4, 6
+		mut[2].Invoked, mut[2].Ended = 10, 40
+		mut[3].Invoked, mut[3].Ended = 20, 30
+		d1 := mut[4]
+		d1.Invoked, d1.Ended = 15, 35
+		res := slices.Clone(d1.Response.Results)
+		res[0] = history.StepResult{Count: res[0].Count, Columns: res[0].Columns, Rows: [][]history.Value{{i(1), i(20), s("init")}}}
+		d1.Response = &history.Response{Results: res}
+		mut[4] = d1
+		c, err := check.TransactionsOnShards(mut, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vs := c.Violations(); len(vs) > 0 {
+			t.Fatalf("valid cross-unrelated-Meta-DDL SHARED race falsely rejected: %v", vs)
+		}
+		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
+		if err != nil {
+			t.Fatalf("checkSerial: %v", err)
+		}
+		if len(serialVs) > 0 {
+			t.Fatalf("checkSerial violations: %v", serialVs)
+		}
+	})
+	t.Run("unrelated_meta_ddl_finished_before_tx_while_shard0_concurrent", func(t *testing.T) {
+		reqs := sharedLinearizeRequests()
+		isReqs := []txOp{
+			reqs[0],
+			reqs[1],
+			{method: history.MethodExecuteTx, tenant: "tenant-1", minLatestCatalog: true, steps: []history.Step{
+				step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg WHERE k = $p2", i(100), i(1)),
+				check.MarkerStepIn("tenant-1", 5),
+			}},
+			reqs[2],
+			reqs[3],
+		}
+		isOps, isCommits, isShardOf, isLayers, _, _ := runMultiScript(t, isReqs, five)
+		c0, err := check.TransactionsOnShards(isOps, isCommits, isShardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d1, g1, m2 := c0.Committed()[2][0], c0.Committed()[3][0], c0.Committed()[4][0]
+		byLSN := make(map[logentry.LSN]history.Commit, len(isCommits))
+		var order []logentry.LSN
+		for _, cm := range isCommits {
+			byLSN[cm.LSN] = cm
+			if cm.LSN != d1 && cm.LSN != g1 && cm.LSN != m2 {
+				order = append(order, cm.LSN)
+			}
+		}
+		order = append(order, g1, m2, d1)
+		commits := make([]history.Commit, len(order))
+		shardOf := make(map[logentry.LSN]string, len(order))
+		for k, lsn := range order {
+			commits[k] = history.Commit{LSN: logentry.LSN(k + 1), Data: byLSN[lsn].Data}
+			shardOf[logentry.LSN(k+1)] = isShardOf[lsn]
+		}
+		mut := slices.Clone(isOps)
+		mut[0].Invoked, mut[0].Ended = 0, 2
+		mut[1].Invoked, mut[1].Ended = 4, 6
+		mut[2].Invoked, mut[2].Ended = 15, 35
+		mut[3].Invoked, mut[3].Ended = 10, 40
+		mut[4].Invoked, mut[4].Ended = 11, 14
+		c, err := check.TransactionsOnShards(mut, commits, shardOf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if vs := c.Violations(); len(vs) > 0 {
+			t.Fatalf("valid M2 -> D1 -> G1 schedule falsely rejected: %v", vs)
+		}
+		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, isLayers)
+		if err != nil {
+			t.Fatalf("checkSerial: %v", err)
+		}
+		if len(serialVs) > 0 {
+			t.Fatalf("checkSerial violations on M2 -> D1 -> G1: %v", serialVs)
+		}
+	})
+}

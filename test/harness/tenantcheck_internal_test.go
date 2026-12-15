@@ -7,13 +7,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // The tenants of tenantRequests.
@@ -61,37 +63,39 @@ const (
 // tenantRequests are requests that one worker sends one after the other, on
 // the table t0 without a tenant column and the table tn0 with one.
 func tenantRequests() []txOp {
-	in := func(tn string, steps ...Step) txOp { return txOp{method: MethodExecuteTx, tenant: tn, steps: steps} }
-	marker := func(m int64) Step { return markerStep(m) }
-	markerIn := func(tn string, m int64) Step { return markerStepIn(tn, m) }
-	row := func(k int64, m int64) []Value {
-		return []Value{Int64Value(k), StringValue(fmt.Sprintf("m%d", m)), NullValue(), Int64Value(startAmount)}
+	in := func(tn string, steps ...history.Step) txOp {
+		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: steps}
 	}
-	insert := func(table string, rows ...[]Value) Step {
-		s := Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + paramTuples(len(rows), 4)}
+	marker := func(m int64) history.Step { return check.MarkerStep(m) }
+	markerIn := func(tn string, m int64) history.Step { return check.MarkerStepIn(tn, m) }
+	row := func(k int64, m int64) []history.Value {
+		return []history.Value{history.Int64Value(k), history.StringValue(fmt.Sprintf("m%d", m)), history.NullValue(), history.Int64Value(startAmount)}
+	}
+	insert := func(table string, rows ...[]history.Value) history.Step {
+		s := history.Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + check.ParamTuples(len(rows), 4)}
 		for _, r := range rows {
 			s.Params = append(s.Params, r...)
 		}
 		return s
 	}
-	key := Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(0), Int64Value(10)}}
+	key := history.Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []history.Value{history.Int64Value(0), history.Int64Value(10)}}
 	return []txOp{
-		opTenantDDL:        {method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
+		opTenantDDL:        {method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("t0", false)}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
 		opTenantSetupPlain: in("", insert("t0", row(1, markerTenantSetupPlain)), marker(markerTenantSetupPlain)),
 		opTenantSetupA:     in(tenantA, insert("tn0", row(1, markerTenantSetupA), row(2, markerTenantSetupA)), markerIn(tenantA, markerTenantSetupA)),
 		opTenantSetupB:     in(tenantB, insert("tn0", row(1, markerTenantSetupB), row(2, markerTenantSetupB)), markerIn(tenantB, markerTenantSetupB)),
 		opInsertInA:        in(tenantA, insert("tn0", row(3, markerInsertInA)), markerIn(tenantA, markerInsertInA)),
-		opQueryInA:         {method: MethodQuery, tenant: tenantA, steps: []Step{selectAll("tn0")}},
-		opUpdateInB:        in(tenantB, Step{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(5), StringValue(fmt.Sprintf("m%d", markerUpdateInB)), Int64Value(1)}}, markerIn(tenantB, markerUpdateInB)),
-		opDeleteInB:        in(tenantB, Step{SQL: "DELETE FROM tn0 WHERE k = $p1", Params: []Value{Int64Value(2)}}, markerIn(tenantB, markerDeleteInB)),
-		opTruncateInA:      in(tenantA, Step{SQL: "TRUNCATE TABLE tn0"}, insert("tn0", row(5, markerTruncateInA)), markerIn(tenantA, markerTruncateInA)),
+		opQueryInA:         {method: history.MethodQuery, tenant: tenantA, steps: []history.Step{selectAll("tn0")}},
+		opUpdateInB:        in(tenantB, history.Step{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(5), history.StringValue(fmt.Sprintf("m%d", markerUpdateInB)), history.Int64Value(1)}}, markerIn(tenantB, markerUpdateInB)),
+		opDeleteInB:        in(tenantB, history.Step{SQL: "DELETE FROM tn0 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}}, markerIn(tenantB, markerDeleteInB)),
+		opTruncateInA:      in(tenantA, history.Step{SQL: "TRUNCATE TABLE tn0"}, insert("tn0", row(5, markerTruncateInA)), markerIn(tenantA, markerTruncateInA)),
 		opReadInB:          in(tenantB, key),
-		opTruncatePlain:    in("", Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
-		opQueryEveryTenant: {method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
+		opTruncatePlain:    in("", history.Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
+		opQueryEveryTenant: {method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
 		opInsertInB:        in(tenantB, insert("tn0", row(6, markerInsertInB)), markerIn(tenantB, markerInsertInB)),
-		opTruncateForB:     in(tenantB, Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
-		opPurgeA:           in(tenantA, Step{SQL: "PURGE TENANT"}, markerIn(tenantA, markerPurgeA)),
-		opQueryAfterPurge:  {method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
+		opTruncateForB:     in(tenantB, history.Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
+		opPurgeA:           in(tenantA, history.Step{SQL: "PURGE TENANT"}, markerIn(tenantA, markerPurgeA)),
+		opQueryAfterPurge:  {method: history.MethodQuery, steps: []history.Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
 	}
 }
 
@@ -99,20 +103,20 @@ func tenantRequests() []txOp {
 // returns the history, the commits, the state of the server at its stop, and
 // the content of its Table / State layer, with a copy of its map of the
 // tables.
-func tenantScript(t *testing.T) ([]Op, []Commit, State, Model) {
+func tenantScript(t *testing.T) ([]history.Op, []history.Commit, check.State, history.Model) {
 	t.Helper()
 	reqs := tenantRequests()
-	want := make([]Outcome, len(reqs))
+	want := make([]history.Outcome, len(reqs))
 	for i := range want {
-		want[i] = OK
+		want[i] = history.OK
 	}
 	ops, commits, m := runScript(t, reqs, want)
 	m.Tables = maps.Clone(m.Tables)
-	return ops, commits, State{LSN: commits[len(commits)-1].LSN}, m
+	return ops, commits, check.State{LSN: commits[len(commits)-1].LSN}, m
 }
 
 // tableIDOf returns the ID of the table name after the commits.
-func tableIDOf(t *testing.T, commits []Commit, name string) catalog.ObjectID {
+func tableIDOf(t *testing.T, commits []history.Commit, name string) catalog.ObjectID {
 	t.Helper()
 	id, _, _, err := keyspace.DecodeTableRowPrefix(rowSpanOf(t, commits, name).Start, 0)
 	if err != nil {
@@ -123,9 +127,9 @@ func tableIDOf(t *testing.T, commits []Commit, name string) catalog.ObjectID {
 
 // tenantRowKey returns the key of the row of the tenant tn with the key k of
 // the table name, after the commits.
-func tenantRowKey(t *testing.T, commits []Commit, name, tn string, k int64) []byte {
+func tenantRowKey(t *testing.T, commits []history.Commit, name, tn string, k int64) []byte {
 	t.Helper()
-	key, err := keyspace.TableRowKey(uint64(tableIDOf(t, commits, name)), keyspace.ForTenant(tenantType, tn), []keyspace.Value{keyspace.Int64(k)})
+	key, err := keyspace.TableRowKey(uint64(tableIDOf(t, commits, name)), keyspace.ForTenant(sqlmodel.TenantType, tn), []keyspace.Value{keyspace.Int64(k)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,8 +138,8 @@ func tenantRowKey(t *testing.T, commits []Commit, name, tn string, k int64) []by
 
 // withRow returns op with the row row added to the result of its statement
 // j.
-func withRow(op Op, j int, row []Value) Op {
-	res := &Response{Results: slices.Clone(op.Response.Results)}
+func withRow(op history.Op, j int, row []history.Value) history.Op {
+	res := &history.Response{Results: slices.Clone(op.Response.Results)}
 	res.Results[j].Rows = append(slices.Clone(res.Results[j].Rows), row)
 	op.Response = res
 	return op
@@ -143,13 +147,13 @@ func withRow(op Op, j int, row []Value) Op {
 
 func TestTheChecksFindNoViolationInTheTenantScript(t *testing.T) {
 	ops, commits, state, layers := tenantScript(t)
-	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the tenant script, want none", vs, err)
 	}
-	if vs := CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the tenant script, want none", vs)
 	}
-	if vs := CheckRemovedKeys(commits, state, layers); len(vs) > 0 {
+	if vs := check.CheckRemovedKeys(commits, state, layers); len(vs) > 0 {
 		t.Errorf("CheckRemovedKeys reported %v on the tenant script, want none", vs)
 	}
 	if vs := runSerialCheck(t, ops, commits, layers); len(vs) > 0 {
@@ -171,7 +175,7 @@ func TestTheChecksFindNoViolationInTheTenantScript(t *testing.T) {
 
 func TestCheckTransactionsReportsAReadOfAnotherTenant(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	other := []Value{StringValue(tenantB), Int64Value(2), StringValue("m1"), NullValue(), Int64Value(startAmount)}
+	other := []history.Value{history.StringValue(tenantB), history.Int64Value(2), history.StringValue("m1"), history.NullValue(), history.Int64Value(startAmount)}
 	for _, tc := range []struct {
 		name string
 		op   int
@@ -184,7 +188,7 @@ func TestCheckTransactionsReportsAReadOfAnotherTenant(t *testing.T) {
 			edited := slices.Clone(ops)
 			row := slices.Clone(other)
 			if tc.tn == tenantB {
-				row[0] = StringValue(tenantA)
+				row[0] = history.StringValue(tenantA)
 			}
 			edited[tc.op] = withRow(edited[tc.op], 0, row)
 			checkReports(t, edited, commits, "TN-1", fmt.Sprintf("statement 0 of operation %d with the tenant %s reads 1 rows of other tenants of the table tn0", tc.op, tc.tn))
@@ -265,9 +269,9 @@ func TestCheckRemovedKeysReportsARowThatATruncateLeaves(t *testing.T) {
 		{"a row of a table without a tenant column", rowT0, valueT0, truncatePlain.LSN},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
+			m := history.Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
 			m.Tables[tc.key] = tc.value
-			vs := CheckRemovedKeys(commits, state, m)
+			vs := check.CheckRemovedKeys(commits, state, m)
 			want := fmt.Sprintf("has the key %x, which the range", tc.key)
 			at := fmt.Sprintf("of the committed entry at LSN %d deleted, and no later entry puts", tc.at)
 			if len(vs) != 1 || vs[0].Invariant != "TX-2" || !strings.Contains(vs[0].Message, want) || !strings.Contains(vs[0].Message, at) {
@@ -277,53 +281,10 @@ func TestCheckRemovedKeysReportsARowThatATruncateLeaves(t *testing.T) {
 	}
 }
 
-func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
-	parse := func(sql string) *syntax.CreateTable {
-		p, err := syntax.Parse(sql)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p.Statement.(*syntax.CreateTable)
-	}
-	withTenant := parse(createData("tn0", false))
-	without := parse(createData("t0", false))
-	table := func(tenant bool) *catalog.Table {
-		cols := []catalog.Column{
-			{ID: 1, Name: "g", Type: types.NominalOf(types.NominalTarget{ID: 900, Schema: catalog.PublicName, Name: "h_tenant", IsTenant: true}, types.Of(types.String))},
-			{ID: 2, Name: "k", Type: types.Of(types.Int64)},
-			{ID: 3, Name: "w", Type: types.Of(types.String)},
-			{ID: 4, Name: "b", Type: typestest.Nullable(types.Of(types.Bool))},
-			{ID: 5, Name: "n", Type: types.Of(types.Int64)},
-		}
-		t := &catalog.Table{ID: 9, Columns: cols, MaxColumnID: 5, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{2}}}
-		if tenant {
-			t.TenantColumn, t.TenantType = 1, 900
-		} else {
-			t.Columns = cols[1:]
-			t.PrimaryKey.Columns = []catalog.ColumnID{2}
-		}
-		return t
-	}
-	sameDefinition := func(s *syntax.CreateTable, t *catalog.Table) error {
-		return sameDefinitionWith(s, nil, t, testTenantType)
-	}
-	if err := sameDefinition(withTenant, table(true)); err != nil {
-		t.Errorf("sameDefinition of a table with the tenant column of its statement: %v", err)
-	}
-	if err := sameDefinition(without, table(false)); err != nil {
-		t.Errorf("sameDefinition of a table without a tenant column: %v", err)
-	}
-	noTenant := table(true)
-	noTenant.TenantColumn = 0
-	if err := sameDefinition(withTenant, noTenant); err == nil || !strings.Contains(err.Error(), `the tenant column is "" in the descriptor, and "g" in the statement`) {
-		t.Errorf("sameDefinition of a table without the tenant column of its statement returned %v", err)
-	}
-}
-
 // rowOfA5 is the row 5 of the tenant A of tn0, which the truncate of A
 // inserted, and the purge of A removed.
-func rowOfA5() []Value {
-	return []Value{StringValue(tenantA), Int64Value(5), StringValue(fmt.Sprintf("m%d", markerTruncateInA)), NullValue(), Int64Value(startAmount)}
+func rowOfA5() []history.Value {
+	return []history.Value{history.StringValue(tenantA), history.Int64Value(5), history.StringValue(fmt.Sprintf("m%d", markerTruncateInA)), history.NullValue(), history.Int64Value(startAmount)}
 }
 
 func TestCheckTransactionsReportsARowOfAPurgedTenant(t *testing.T) {
@@ -338,7 +299,7 @@ func TestCheckTransactionsReportsARowOfAPurgedTenant(t *testing.T) {
 	})
 	t.Run("a read in a later life than a purge with an unknown outcome", func(t *testing.T) {
 		edited := slices.Clone(ops)
-		edited[opPurgeA].Outcome, edited[opPurgeA].Response = Unknown, nil
+		edited[opPurgeA].Outcome, edited[opPurgeA].Response = history.Unknown, nil
 		q := withRow(edited[opQueryAfterPurge], 0, rowOfA5())
 		req := *q.Request
 		req.Life = 1
@@ -353,9 +314,9 @@ func TestCheckTransactionsReportsNothingForAReadThatCanPrecedeThePurge(t *testin
 	edited := slices.Clone(ops)
 	// The purge has an unknown outcome, so the read in the same life can see
 	// the state before it, which has the row 5 of A.
-	edited[opPurgeA].Outcome, edited[opPurgeA].Response = Unknown, nil
+	edited[opPurgeA].Outcome, edited[opPurgeA].Response = history.Unknown, nil
 	edited[opQueryAfterPurge] = withRow(edited[opQueryAfterPurge], 0, rowOfA5())
-	vs, err := CheckTransactions(edited, commits)
+	vs, err := check.CheckTransactions(edited, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +327,7 @@ func TestCheckTransactionsReportsNothingForAReadThatCanPrecedeThePurge(t *testin
 
 func TestCheckTransactionsReportsAPurgeThatTheEntryDoesNotDo(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	span, err := keyspace.TableRowSpan(uint64(tableIDOf(t, commits, "tn0")), keyspace.ForTenant(tenantType, tenantA).Scope())
+	span, err := keyspace.TableRowSpan(uint64(tableIDOf(t, commits, "tn0")), keyspace.ForTenant(sqlmodel.TenantType, tenantA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,9 +346,9 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 	_, commits, state, layers := tenantScript(t)
 	key := tenantRowKey(t, commits, "tn0", tenantA, 5)
 	_, value := putIn(t, commits[commitOf(t, commits, markerTruncateInA)], keySpan(key))
-	m := Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
+	m := history.Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
 	m.Tables[string(key)] = value
-	vs := CheckRemovedKeys(commits, state, m)
+	vs := check.CheckRemovedKeys(commits, state, m)
 	at := fmt.Sprintf("of the committed entry at LSN %d deleted, and no later entry puts", commits[commitOf(t, commits, markerPurgeA)].LSN)
 	if len(vs) != 1 || vs[0].Invariant != "TX-2" || !strings.Contains(vs[0].Message, fmt.Sprintf("has the key %x", key)) || !strings.Contains(vs[0].Message, at) {
 		t.Errorf("CheckRemovedKeys reported %v, want one violation of TX-2 for the key %x that says %q", vs, key, at)
@@ -396,22 +357,22 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 
 func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
-		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
-			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []Value{Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("a")}},
-			markerStepIn(tenantA, 2),
+		{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
+		{method: history.MethodExecuteTx, tenant: tenantA, steps: []history.Step{
+			{SQL: "INSERT INTO " + check.TbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []history.Value{history.Int64Value(1), history.Int64Value(10), history.BoolValue(true), history.ArrayValue(history.Int64Value(1), history.Int64Value(2)), history.NullValue(), history.StringValue("a")}},
+			check.MarkerStepIn(tenantA, 2),
 		}},
-		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
+		{method: history.MethodExecuteTx, tenant: tenantA, steps: []history.Step{
 			{SQL: "PURGE TENANT"},
-			markerStepIn(tenantA, 3),
+			check.MarkerStepIn(tenantA, 3),
 		}},
 	}
-	_, commits, layers := runScript(t, reqs, []Outcome{OK, OK, OK})
-	state := State{LSN: commits[len(commits)-1].LSN}
+	_, commits, layers := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK})
+	state := check.State{LSN: commits[len(commits)-1].LSN}
 	ins := commits[commitOf(t, commits, 2)]
 	purgeLSN := commits[commitOf(t, commits, 3)].LSN
-	tid := uint64(tableIDOf(t, commits, tbmTable))
-	kt := keyspace.ForTenant(tenantType, tenantA)
+	tid := uint64(tableIDOf(t, commits, check.TbmTable))
+	kt := keyspace.ForTenant(sqlmodel.TenantType, tenantA)
 	mapSpan, err := keyspace.RowIdMapSpan(tid, kt.Scope())
 	if err != nil {
 		t.Fatal(err)
@@ -432,9 +393,9 @@ func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 		{"leftover row_id_counter", ctrKey, ctrVal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
+			m := history.Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
 			m.Tables[string(tc.key)] = tc.val
-			vs := CheckRemovedKeys(commits, state, m)
+			vs := check.CheckRemovedKeys(commits, state, m)
 			if len(vs) != 1 || vs[0].Invariant != "TX-2" || !strings.Contains(vs[0].Message, fmt.Sprintf("has the key %x", tc.key)) || !strings.Contains(vs[0].Message, at) {
 				t.Errorf("CheckRemovedKeys reported %v, want one violation of TX-2 for %x saying %q", vs, tc.key, at)
 			}
@@ -444,7 +405,7 @@ func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 
 func TestCountKillsAfterPurgeCountsALifeWhoseLastBatchPurged(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	c, err := checkTransactions(ops, commits)
+	c, err := check.Transactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,16 +418,16 @@ func TestCountKillsAfterPurgeCountsALifeWhoseLastBatchPurged(t *testing.T) {
 		{"no kill", nil, 0},
 		{"a kill of a life without batches", []int{1}, 0},
 	} {
-		if got := countKillsAfterPurge(c, tc.killed); got != tc.want {
+		if got := check.CountKillsAfterPurge(c, tc.killed); got != tc.want {
 			t.Errorf("%s: countKillsAfterPurge = %d, want %d", tc.name, got, tc.want)
 		}
 	}
 	// The last batch is the truncate of B, without the purge.
-	c, err = checkTransactions(ops[:opPurgeA], commits[:commitOf(t, commits, markerPurgeA)])
+	c, err = check.Transactions(ops[:opPurgeA], commits[:commitOf(t, commits, markerPurgeA)])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := countKillsAfterPurge(c, []int{0}); got != 0 {
+	if got := check.CountKillsAfterPurge(c, []int{0}); got != 0 {
 		t.Errorf("countKillsAfterPurge of a life whose last batch truncates = %d, want 0", got)
 	}
 }
@@ -532,63 +493,63 @@ const (
 // of ForcedGlobalBeforeRead, and the PURGE TENANT of the tenant 42 of
 // h_acct.
 func tenantTypeRequests() []txOp {
-	w := func(m int64) Value { return StringValue(fmt.Sprintf("m%d", m)) }
-	in := func(tn string, m int64, steps ...Step) txOp {
-		return txOp{method: MethodExecuteTx, tenant: tn, steps: append(steps, markerStepIn(tn, m))}
+	w := func(m int64) history.Value { return history.StringValue(fmt.Sprintf("m%d", m)) }
+	in := func(tn string, m int64, steps ...history.Step) txOp {
+		return txOp{method: history.MethodExecuteTx, tenant: tn, steps: append(steps, check.MarkerStepIn(tn, m))}
 	}
-	query := func(tn, sql string, params ...Value) txOp {
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: sql, Params: params}}}
+	query := func(tn, sql string, params ...history.Value) txOp {
+		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: sql, Params: params}}}
 	}
 	refused := func(op txOp) txOp {
 		op.refusal = true
 		return op
 	}
-	ddl := slices.Concat(tenantTypeCreateSteps(), []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}, ktCreateSteps())
-	between := txOp{method: MethodExecuteTx, steps: []Step{
-		{SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []Value{w(markerTTForcedBetween), Int64Value(ktForcedKey)}},
-		markerStep(markerTTForcedBetween),
+	ddl := slices.Concat(tenantTypeCreateSteps(), []history.Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}, ktCreateSteps())
+	between := txOp{method: history.MethodExecuteTx, steps: []history.Step{
+		{SQL: "UPDATE " + ktGlob + " SET v = v + 1, w = $p1 WHERE k = $p2", Params: []history.Value{w(markerTTForcedBetween), history.Int64Value(ktForcedKey)}},
+		check.MarkerStep(markerTTForcedBetween),
 	}}
-	rest := []Step{
-		{SQL: "SELECT k, v, w FROM " + ktShx + " WHERE k = 0"},
-		{SQL: "UPDATE " + ktDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []Value{w(markerTTForced)}},
-		markerStepIn(ktForcedTenant, markerTTForced),
+	rest := []history.Step{
+		{SQL: "SELECT k, v, w FROM " + check.KtShx + " WHERE k = 0"},
+		{SQL: "UPDATE " + ktDev + " SET n = n + 1, w = $p1 WHERE k = 1", Params: []history.Value{w(markerTTForced)}},
+		check.MarkerStepIn(ktForcedTenant, markerTTForced),
 	}
 	return []txOp{
-		opTTDDL: {method: MethodExecuteTx, steps: ddl, key: ddlMarkerKey(markerTTDDL)},
+		opTTDDL: {method: history.MethodExecuteTx, steps: ddl, key: ddlMarkerKey(markerTTDDL)},
 		opTTShared: in("", markerTTShared,
-			Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES (0, 0, 'L0', $p1), (1, 10, 'L1', $p1)", Params: []Value{w(markerTTShared)}},
-			Step{SQL: "INSERT INTO " + ktShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p1)", Params: []Value{w(markerTTShared)}},
-			Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES (0, 0, $p1), ($p2, 0, $p1)", Params: []Value{w(markerTTShared), Int64Value(ktForcedKey)}}),
+			history.Step{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES (0, 0, 'L0', $p1), (1, 10, 'L1', $p1)", Params: []history.Value{w(markerTTShared)}},
+			history.Step{SQL: "INSERT INTO " + check.KtShx + " (k, v, w) VALUES (0, 0, $p1), (1, 0, $p1)", Params: []history.Value{w(markerTTShared)}},
+			history.Step{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES (0, 0, $p1), ($p2, 0, $p1)", Params: []history.Value{w(markerTTShared), history.Int64Value(ktForcedKey)}}),
 		opTTOrg: in(ttOrg, markerTTOrg,
-			Step{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []Value{w(markerTTOrg)}},
-			Step{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, 9, $p1), (3, NULL, $p1)", Params: []Value{w(markerTTOrg)}}),
+			history.Step{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', $p1)", Params: []history.Value{w(markerTTOrg)}},
+			history.Step{SQL: "INSERT INTO " + ktDoc + " (k, cfg, w) VALUES (1, 0, $p1), (2, 9, $p1), (3, NULL, $p1)", Params: []history.Value{w(markerTTOrg)}}),
 		opTTAcct: in(ttAcct, markerTTAcct,
-			Step{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1)", Params: []Value{w(markerTTAcct)}},
-			Step{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1)", Params: []Value{w(markerTTAcct)}},
-			Step{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES (1, 0, 1, $p1), (2, NULL, 1, $p1)", Params: []Value{w(markerTTAcct)}}),
+			history.Step{SQL: "INSERT INTO " + ktAcctP + " (x, y, label, w) VALUES (0, 0, 'p00', $p1), (0, 1, 'p01', $p1)", Params: []history.Value{w(markerTTAcct)}},
+			history.Step{SQL: "INSERT INTO " + ktAcctC + " (x, y, seq, w) VALUES (0, 0, 1, $p1)", Params: []history.Value{w(markerTTAcct)}},
+			history.Step{SQL: "INSERT INTO " + ktAcctI + " (id, x, y, w) VALUES (1, 0, 1, $p1), (2, NULL, 1, $p1)", Params: []history.Value{w(markerTTAcct)}}),
 		opTTMember: in(ttMember, markerTTMember,
-			Step{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES (1, 'a', $p1)", Params: []Value{w(markerTTMember)}},
-			Step{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1)", Params: []Value{w(markerTTMember)}}),
+			history.Step{SQL: "INSERT INTO " + ktMemP + " (k, label, w) VALUES (1, 'a', $p1)", Params: []history.Value{w(markerTTMember)}},
+			history.Step{SQL: "INSERT INTO " + ktMemT + " (k, p, n, w) VALUES (1, 1, 10, $p1), (2, 3, 20, $p1), (3, NULL, 30, $p1)", Params: []history.Value{w(markerTTMember)}}),
 		opTTPlain: in(ttPlain, markerTTPlain,
-			Step{SQL: "INSERT INTO " + ktHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []Value{w(markerTTPlain)}}),
+			history.Step{SQL: "INSERT INTO " + ktHten + " (k, n, w) VALUES (1, 1, $p1), (2, 2, $p1)", Params: []history.Value{w(markerTTPlain)}}),
 		opTTForcedSetup: in(ktForcedTenant, markerTTForcedSetup,
-			Step{SQL: "INSERT INTO " + ktDev + " (k, n, w) VALUES (1, 1, $p1)", Params: []Value{w(markerTTForcedSetup)}}),
+			history.Step{SQL: "INSERT INTO " + ktDev + " (k, n, w) VALUES (1, 1, $p1)", Params: []history.Value{w(markerTTForcedSetup)}}),
 		opTTReadOrg:         query(ttOrg, "SELECT d.o, d.k, d.cfg, d.cf.v, d.cf.label, d.w FROM "+ktDoc+" AS d ORDER BY d.k"),
 		opTTReadMemberNull:  query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t WHERE t.pl.label IS NULL ORDER BY t.k"),
-		opTTReadMemberLabel: query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t WHERE t.pl.label = $p1 ORDER BY t.pl.label, t.k", StringValue("a")),
+		opTTReadMemberLabel: query(ttMember, "SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t WHERE t.pl.label = $p1 ORDER BY t.pl.label, t.k", history.StringValue("a")),
 		opTTCrossAcct:       query("", ktCrossReads[2]),
 		opTTRefusedType:     refused(query(ttOrg, "SELECT a, x, y, label, w FROM "+ktAcctP+" ORDER BY x, y")),
 		opTTRefusedCross:    refused(query("", ktCrossRefused[1])),
 		opTTRefusedPlain:    refused(query("", "SELECT o, k, cfg, w FROM "+ktDoc+" ORDER BY k")),
-		opTTRefusedKey:      refused(in(ttAcct, markerTTRefusedKey, Step{SQL: "UPDATE " + ktAcctP + " SET y = 5 WHERE x = 0 AND y = 0"})),
-		opTTDeleteParent:    in(ttAcct, markerTTDeleteParent, Step{SQL: "DELETE FROM " + ktAcctP + " WHERE x = 0 AND y = 0"}),
+		opTTRefusedKey:      refused(in(ttAcct, markerTTRefusedKey, history.Step{SQL: "UPDATE " + ktAcctP + " SET y = 5 WHERE x = 0 AND y = 0"})),
+		opTTDeleteParent:    in(ttAcct, markerTTDeleteParent, history.Step{SQL: "DELETE FROM " + ktAcctP + " WHERE x = 0 AND y = 0"}),
 		opTTDeleteMemberParent: in(ttMember, markerTTDeleteMemberParent,
-			Step{SQL: "DELETE FROM " + ktMemP + " WHERE k = 1"}),
-		opTTForced: {method: MethodTransaction, tenant: ktForcedTenant, forced: ForcedGlobalBeforeRead,
-			steps: []Step{{SQL: "SELECT d, k, n, w FROM " + ktDev + " WHERE k = 1"}}, between: &between,
-			decide: func([]StepResult) ([]Step, bool) { return rest, false }},
-		opTTForcedRead:     query(ktForcedTenant, "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM "+ktShx+" AS s WHERE s.k = 0) AS v FROM "+ktDev+" AS x WHERE x.k = 1"),
-		opTTPurgeAcct:      in(ttAcct, markerTTPurgeAcct, Step{SQL: "PURGE TENANT"}),
+			history.Step{SQL: "DELETE FROM " + ktMemP + " WHERE k = 1"}),
+		opTTForced: {method: history.MethodTransaction, tenant: ktForcedTenant, forced: check.ForcedGlobalBeforeRead,
+			steps: []history.Step{{SQL: "SELECT d, k, n, w FROM " + ktDev + " WHERE k = 1"}}, between: &between,
+			decide: func([]history.StepResult) ([]history.Step, bool) { return rest, false }},
+		opTTForcedRead:     query(ktForcedTenant, "SELECT x.d, x.k, x.n, x.w, (SELECT s.v FROM "+check.KtShx+" AS s WHERE s.k = 0) AS v FROM "+ktDev+" AS x WHERE x.k = 1"),
+		opTTPurgeAcct:      in(ttAcct, markerTTPurgeAcct, history.Step{SQL: "PURGE TENANT"}),
 		opTTCrossPlain:     query("", "CROSS TENANT SELECT g, k, n, w FROM "+ktHten+" ORDER BY g, k"),
 		opTTCrossAcctAfter: query("", "CROSS TENANT SELECT a, x, y, label, w FROM "+ktAcctP+" ORDER BY a, x, y"),
 		opTTCrossMember:    query("", "CROSS TENANT SELECT t.m, t.k, t.p, t.pl.label, t.w FROM "+ktMemT+" AS t ORDER BY t.m, t.k"),
@@ -601,19 +562,19 @@ func tenantTypeRequests() []txOp {
 // staticRefusal refuse fail, and so does the delete of a row of ktAcctP
 // that a link with ENFORCED names. The batch between the statements of the
 // Transaction makes the history one operation longer than the requests.
-func tenantTypeScript(t *testing.T) ([]Op, []Commit, State, Model) {
+func tenantTypeScript(t *testing.T) ([]history.Op, []history.Commit, check.State, history.Model) {
 	t.Helper()
 	reqs := tenantTypeRequests()
-	want := make([]Outcome, len(reqs)+1)
+	want := make([]history.Outcome, len(reqs)+1)
 	for i := range want {
-		want[i] = OK
+		want[i] = history.OK
 	}
 	for _, i := range []int{opTTRefusedType, opTTRefusedCross, opTTRefusedPlain, opTTRefusedKey, opTTDeleteParent} {
-		want[ttHistoryIndex(i)] = Fail
+		want[ttHistoryIndex(i)] = history.Fail
 	}
 	ops, commits, m := runScript(t, reqs, want)
 	m.Tables = maps.Clone(m.Tables)
-	return ops, commits, State{LSN: commits[len(commits)-1].LSN}, m
+	return ops, commits, check.State{LSN: commits[len(commits)-1].LSN}, m
 }
 
 // ttHistoryIndex returns the index in the history of the operation of the
@@ -628,13 +589,13 @@ func ttHistoryIndex(i int) int {
 
 func TestTheChecksFindNoViolationInTheTenantTypeScript(t *testing.T) {
 	ops, commits, state, layers := tenantTypeScript(t)
-	if vs, err := CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
+	if vs, err := check.CheckTransactions(ops, commits); err != nil || len(vs) > 0 {
 		t.Errorf("CheckTransactions reported %v, %v on the tenant type script, want none", vs, err)
 	}
-	if vs := CheckState(layers); len(vs) > 0 {
+	if vs := check.CheckState(layers); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on the tenant type script, want none", vs)
 	}
-	if vs := CheckRemovedKeys(commits, state, layers); len(vs) > 0 {
+	if vs := check.CheckRemovedKeys(commits, state, layers); len(vs) > 0 {
 		t.Errorf("CheckRemovedKeys reported %v on the tenant type script, want none", vs)
 	}
 	if vs := runSerialCheck(t, ops, commits, layers); len(vs) > 0 {
@@ -656,28 +617,14 @@ func TestTheChecksFindNoViolationInTheTenantTypeScript(t *testing.T) {
 			t.Errorf("operation %d read %d rows, want %d", tc.op, got, tc.rows)
 		}
 	}
-	if got := ops[ttHistoryIndex(opTTReadOrg)].Response.Results[0].Rows[1][4]; !got.isNull() {
+	if got := ops[ttHistoryIndex(opTTReadOrg)].Response.Results[0].Rows[1][4]; !got.IsNull() {
 		t.Errorf("the path of the doc 2 to a row of kt_sh that does not exist gave %v, want NULL", got)
 	}
 	// No key of the tenant 42 of h_acct remains in its tables, and the keys
 	// of the tenant 42 of h_tenant do.
-	c := &txChecker{model: newTxModel()}
-	for _, cm := range commits {
-		e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ch, err := c.model.decode(e)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := c.model.apply(cm.LSN, ch); err != nil {
-			t.Fatal(err)
-		}
-	}
+	tables := tablesAfter(t, commits)
 	keysIn := func(name, tn string) int {
-		tbl := c.model.tables[c.model.names[name]]
-		spans, err := tenantSpans(tbl, tn)
+		spans, err := check.TenantSpans(tables[name], tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -712,21 +659,7 @@ func TestCheckTransactionsReportsAPurgeThatDeletesATenantOfAnotherType(t *testin
 		{ktDoc, ttOrg},
 	} {
 		t.Run(tc.tn, func(t *testing.T) {
-			c := &txChecker{model: newTxModel()}
-			for _, cm := range commits[:purge] {
-				e, err := logentry.DecodeEntry(cm.LSN, cm.Data)
-				if err != nil {
-					t.Fatal(err)
-				}
-				ch, err := c.model.decode(e)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := c.model.apply(cm.LSN, ch); err != nil {
-					t.Fatal(err)
-				}
-			}
-			spans, err := tenantSpans(c.model.tables[c.model.names[tc.table]], tc.tn)
+			spans, err := check.TenantSpans(tablesAfter(t, commits[:purge])[tc.table], tc.tn)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -757,8 +690,8 @@ func TestCheckTransactionsReportsASuccessThatTheRulesOfTheModesRefuse(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			i := ttHistoryIndex(tc.op)
 			edited := slices.Clone(ops)
-			edited[i].Outcome, edited[i].Reason, edited[i].Code, edited[i].Error = OK, "", "", ""
-			edited[i].Response = &Response{Results: []StepResult{{}, {}}}
+			edited[i].Outcome, edited[i].Reason, edited[i].Code, edited[i].Error = history.OK, "", "", ""
+			edited[i].Response = &history.Response{Results: []history.StepResult{{}, {}}}
 			checkReports(t, edited, commits, tc.invariant, fmt.Sprintf("operation %d succeeded, and the server refuses it with INVALID_REQUEST", i), tc.words)
 		})
 	}
@@ -783,7 +716,7 @@ func TestCheckTransactionsReportsAReadThatLosesARowOfAMissingLinkTarget(t *testi
 	// does not exist, so its path is NULL, and IS NULL holds for it.
 	i := ttHistoryIndex(opTTReadMemberNull)
 	edited := slices.Clone(ops)
-	res := &Response{Results: slices.Clone(edited[i].Response.Results)}
+	res := &history.Response{Results: slices.Clone(edited[i].Response.Results)}
 	res.Results[0].Rows = res.Results[0].Rows[1:]
 	edited[i].Response = res
 	checkReports(t, edited, commits, "TX-4", fmt.Sprintf("the reads of operation %d see no committed state", i))
@@ -793,9 +726,9 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 	ops, commits, _, _ := tenantTypeScript(t)
 	// The Transaction of ForcedGlobalBeforeRead fails with TX_CONFLICT, and
 	// commits nothing, after its batch wrote only kt_glob.
-	conflicted := func() ([]Op, []Commit) {
+	conflicted := func() ([]history.Op, []history.Commit) {
 		edited := slices.Clone(ops)
-		edited[opTTForced].Outcome, edited[opTTForced].Reason = Fail, reasons.TxConflict.Reason()
+		edited[opTTForced].Outcome, edited[opTTForced].Reason = history.Fail, reasons.TxConflict.Reason()
 		return edited, slices.Delete(slices.Clone(commits), commitOf(t, commits, markerTTForced), commitOf(t, commits, markerTTForced)+1)
 	}
 	t.Run("alone", func(t *testing.T) {
@@ -805,15 +738,15 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 	t.Run("with a PAUSE in its time", func(t *testing.T) {
 		edited, cs := conflicted()
 		tx := edited[opTTForced]
-		for _, o := range []Outcome{Fail, OK} {
-			pause := ConsumeRecord{Kind: ConsumeControl, Consumer: queueName, At: tx.Invoked + 1, Control: &ControlRecord{Action: actionPause, Kind: kindQueue, Invoked: tx.Invoked, Outcome: o}}
-			c, err := checkRunTransactions(edited, cs, nil, []ConsumeRecord{pause})
+		for _, o := range []history.Outcome{history.Fail, history.OK} {
+			pause := history.ConsumeRecord{Kind: history.ConsumeControl, Consumer: check.QueueName, At: tx.Invoked + 1, Control: &history.ControlRecord{Action: check.ActionPause, Kind: check.KindQueue, Invoked: tx.Invoked, Outcome: o}}
+			c, err := check.CheckRunTransactions(edited, cs, nil, []history.ConsumeRecord{pause})
 			if err != nil {
 				t.Fatal(err)
 			}
-			reported := slices.ContainsFunc(c.violations, func(v Violation) bool { return strings.Contains(v.Message, "wrote only a GLOBAL table") })
-			if reported != (o == Fail) {
-				t.Errorf("with a PAUSE of the outcome %s in the time of the Transaction, CheckTransactions reported the conflict %t, want %t", o, reported, o == Fail)
+			reported := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return strings.Contains(v.Message, "wrote only a GLOBAL table") })
+			if reported != (o == history.Fail) {
+				t.Errorf("with a PAUSE of the outcome %s in the time of the Transaction, CheckTransactions reported the conflict %t, want %t", o, reported, o == history.Fail)
 			}
 		}
 	})
@@ -823,7 +756,7 @@ func TestCheckTransactionsReportsAConflictOfAGlobalWrite(t *testing.T) {
 		// Transaction runs.
 		edited[opTTShared].Worker = 1
 		edited[opTTShared].Ended = edited[opTTForced].Invoked + 1
-		vs, err := CheckTransactions(edited, cs)
+		vs, err := check.CheckTransactions(edited, cs)
 		if err != nil {
 			t.Fatal(err)
 		}

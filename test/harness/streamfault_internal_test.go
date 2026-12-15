@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -68,18 +70,18 @@ func (s *compactServer) receive() (*osmiav1.ConsumeResponse, error) {
 	return &osmiav1.ConsumeResponse{Message: &osmiav1.DeliveredMessage{Receipt: receipt, EventId: ev}}, nil
 }
 
-func (s *compactServer) settle(_ context.Context, a Settlement) (settleAnswer, error) {
+func (s *compactServer) settle(_ context.Context, a history.Settlement) (settleAnswer, error) {
 	d, ok := s.inProcess[a.Receipt]
 	delete(s.inProcess, a.Receipt)
 	switch {
 	case !ok:
-		return settleAnswer{outcome: OK, reason: reasons.ReceiptInvalid.Reason()}, nil
+		return settleAnswer{outcome: history.OK, reason: reasons.ReceiptInvalid.Reason()}, nil
 	case s.late[d.n]:
 		s.pending = append([]string{d.event}, s.pending...)
-		return settleAnswer{outcome: OK, reason: reasons.ReceiptInvalid.Reason()}, nil
+		return settleAnswer{outcome: history.OK, reason: reasons.ReceiptInvalid.Reason()}, nil
 	}
 	s.acked = append(s.acked, d.event)
-	return settleAnswer{outcome: OK}, nil
+	return settleAnswer{outcome: history.OK}, nil
 }
 
 func (s *compactServer) close() { s.closed = true }

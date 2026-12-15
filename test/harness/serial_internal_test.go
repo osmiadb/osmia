@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -19,25 +23,25 @@ const opReadOnly = scriptLen
 // serialRequests are the requests of scriptRequests, and then a batch that
 // only reads two tables.
 func serialRequests() []txOp {
-	return append(scriptRequests(), txOp{method: MethodExecuteTx, steps: []Step{selectAll("t0"), selectAll("t1")}})
+	return append(scriptRequests(), txOp{method: history.MethodExecuteTx, steps: []history.Step{selectAll("t0"), selectAll("t1")}})
 }
 
 // serialScript runs serialRequests on a server, and returns the history,
 // the commits, and the content of the Table / State layer that the server
 // kept at its stop.
-func serialScript(t *testing.T) ([]Op, []Commit, Model) {
+func serialScript(t *testing.T) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
-	return runScript(t, serialRequests(), append(slices.Clone(scriptOutcomes), OK))
+	return runScript(t, serialRequests(), append(slices.Clone(scriptOutcomes), history.OK))
 }
 
 // serialReports runs the serial run of the history ops with the commits, and
 // checks it against the state. It fails the test unless the checks report a
 // violation of TX-3 whose message has each of words.
-func serialReports(t *testing.T, ops []Op, commits []Commit, state Model, words ...string) {
+func serialReports(t *testing.T, ops []history.Op, commits []history.Commit, state history.Model, words ...string) {
 	t.Helper()
 	vs := runSerialCheck(t, ops, commits, state)
 	for _, v := range vs {
-		found := v.Invariant == "TX-3" && v.Check == CheckNameSerial
+		found := v.Invariant == "TX-3" && v.Check == history.CheckNameSerial
 		for _, w := range words {
 			found = found && strings.Contains(v.Message, w)
 		}
@@ -50,9 +54,9 @@ func serialReports(t *testing.T, ops []Op, commits []Commit, state Model, words 
 
 // runSerialCheck runs the serial run of the history ops with the commits,
 // and returns what the checks of the serial run report against the state.
-func runSerialCheck(t *testing.T, ops []Op, commits []Commit, state Model) []Violation {
+func runSerialCheck(t *testing.T, ops []history.Op, commits []history.Commit, state history.Model) []history.Violation {
 	t.Helper()
-	c, err := checkTransactions(ops, commits)
+	c, err := check.Transactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +78,7 @@ func TestCheckSerialReportsACommittedBatchWithAnotherResult(t *testing.T) {
 	ops, commits, state := serialScript(t)
 	ops = slices.Clone(ops)
 	op := ops[opInsertA]
-	res := &Response{Results: slices.Clone(op.Response.Results)}
+	res := &history.Response{Results: slices.Clone(op.Response.Results)}
 	res.Results[0].Count++
 	op.Response = res
 	ops[opInsertA] = op
@@ -98,8 +102,8 @@ func TestCheckSerialReportsABatchThatOnlyReadsWithResultsOfNoState(t *testing.T)
 	ops, commits, state := serialScript(t)
 	ops = slices.Clone(ops)
 	op := ops[opReadOnly]
-	res := &Response{Results: slices.Clone(op.Response.Results)}
-	res.Results[1].Rows = append(slices.Clone(res.Results[1].Rows), []Value{Int64Value(99), StringValue("x"), NullValue(), Int64Value(startAmount)})
+	res := &history.Response{Results: slices.Clone(op.Response.Results)}
+	res.Results[1].Rows = append(slices.Clone(res.Results[1].Rows), []history.Value{history.Int64Value(99), history.StringValue("x"), history.NullValue(), history.Int64Value(startAmount)})
 	op.Response = res
 	ops[opReadOnly] = op
 	serialReports(t, ops, commits, state, "the transaction of operation 24, which only reads, gives its results in the serial run on no state of the run", "gives other rows for statement 1 than the serial run: rows only in the run: 1, such as")
@@ -111,7 +115,7 @@ func TestCheckSerialReportsACommittedInteractiveTransactionWithAnotherResult(t *
 	ops, commits, state := serialScript(t)
 	ops = slices.Clone(ops)
 	op := ops[opDecideG]
-	res := &Response{Results: slices.Clone(op.Response.Results)}
+	res := &history.Response{Results: slices.Clone(op.Response.Results)}
 	res.Results[1].Count++
 	op.Response = res
 	ops[opDecideG] = op
@@ -131,18 +135,18 @@ const (
 // key again. The purge removes the row of the key and the record of the
 // key, so the second send runs again and updates no row.
 func purgedKeyRequests() []txOp {
-	key := txOp{method: MethodExecuteTx, tenant: "a", key: "key-p", steps: []Step{
-		{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3 RETURNING k, n", Params: []Value{Int64Value(1), StringValue("p"), Int64Value(1)}},
-		markerStepIn("a", 3),
+	key := txOp{method: history.MethodExecuteTx, tenant: "a", key: "key-p", steps: []history.Step{
+		{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3 RETURNING k, n", Params: []history.Value{history.Int64Value(1), history.StringValue("p"), history.Int64Value(1)}},
+		check.MarkerStepIn("a", 3),
 	}}
 	return []txOp{
 		opPurgedKeySetup: scriptRequests()[opSetup],
-		opPurgedKeyRow: {method: MethodExecuteTx, tenant: "a", steps: []Step{
-			{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(1), StringValue("r"), NullValue(), Int64Value(startAmount)}},
-			markerStepIn("a", 2),
+		opPurgedKeyRow: {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{
+			{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(1), history.StringValue("r"), history.NullValue(), history.Int64Value(startAmount)}},
+			check.MarkerStepIn("a", 2),
 		}},
 		opPurgedKeyFirst:  key,
-		opPurgedKeyPurge:  {method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT"}, markerStepIn("a", 4)}},
+		opPurgedKeyPurge:  {method: history.MethodExecuteTx, tenant: "a", steps: []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn("a", 4)}},
 		opPurgedKeySecond: key,
 	}
 }
@@ -153,9 +157,9 @@ func purgedKeyRequests() []txOp {
 // returns, the two sends of the key and the purge overlap: the first send,
 // the purge, and the second send start, and then end in the same order. So
 // the history does not tell which send made which commit of the key.
-func purgedKeyScript(t *testing.T) ([]Op, []Commit, Model) {
+func purgedKeyScript(t *testing.T) ([]history.Op, []history.Commit, history.Model) {
 	t.Helper()
-	ops, commits, state := runScript(t, purgedKeyRequests(), []Outcome{OK, OK, OK, OK, OK})
+	ops, commits, state := runScript(t, purgedKeyRequests(), []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK})
 	overlap := []int{opPurgedKeyFirst, opPurgedKeyPurge, opPurgedKeySecond}
 	var at []int
 	for _, i := range overlap {
@@ -174,10 +178,10 @@ func purgedKeyScript(t *testing.T) ([]Op, []Commit, Model) {
 func TestCheckSerialMatchesTheSendsOfAKeyToItsCommits(t *testing.T) {
 	ops, commits, state := purgedKeyScript(t)
 	first, second := ops[opPurgedKeyFirst].Response, ops[opPurgedKeySecond].Response
-	if d := diffResponses(first, second, nil); d == "" {
+	if d := check.DiffResponses(first, second, nil); d == "" {
 		t.Fatal("the two sends of the key got the same results, want other results")
 	}
-	vs, err := CheckTransactions(ops, commits)
+	vs, err := check.CheckTransactions(ops, commits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,98 +227,31 @@ func TestCheckSerialStateReportsAKeyThatTheSerialRunDoesNotWrite(t *testing.T) {
 
 func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{
+		{method: history.MethodExecuteTx, steps: []history.Step{
 			{SQL: createMarkerTable},
-			{SQL: "CREATE TYPE " + nomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
-			{SQL: globalKeepSpec.create()},
+			{SQL: "CREATE TYPE " + check.NomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
+			{SQL: check.GlobalKeepSpec.Create()},
 		}, key: ddlMarkerKey(1)},
-		{method: MethodExecuteTx, steps: []Step{
-			{SQL: "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
-			{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(2)}},
+		{method: history.MethodExecuteTx, steps: []history.Step{
+			{SQL: "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []history.Value{history.StringValue("order.created"), history.BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + check.MarkerTable + " (id) VALUES ($p1)", Params: []history.Value{history.Int64Value(2)}},
 		}},
 	}
-	ops, commits, state := runScript(t, reqs, []Outcome{OK, OK})
+	ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK})
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
 		t.Fatalf("runSerialCheck on a clean script reported %v, want none", vs)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, globalKeepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, check.GlobalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}
 	keepID := logentry.StreamID(keepTarget.ID)
 
 	t.Run("missing stream event", func(t *testing.T) {
-		m := Model{
+		m := history.Model{
 			Tables:  maps.Clone(state.Tables),
-			Streams: map[logentry.StreamID][]StreamEvent{keepID: nil},
+			Streams: map[logentry.StreamID][]history.StreamEvent{keepID: nil},
 		}
-		serialReports(t, ops, commits, m, "the Stream "+globalKeepStream+" has other events")
+		serialReports(t, ops, commits, m, "the Stream "+check.GlobalKeepStream+" has other events")
 	})
-}
-
-func TestDiffSerialAndResponsesVerifyEmits(t *testing.T) {
-	const (
-		id1 = "0194f000-0000-7000-8000-000000000001"
-		id2 = "0194f000-0000-7000-8000-000000000002"
-		v4  = "0194f000-0000-4000-8000-000000000001"
-	)
-	base := func() *Response {
-		return &Response{
-			Emits: []EmitResult{
-				{EventID: id1, Seq: 1, Receipt: "rcpt-run-1"},
-				{Ignored: true},
-			},
-		}
-	}
-	serialMatch := func() *Response {
-		return &Response{
-			Emits: []EmitResult{
-				{EventID: id2, Seq: 1, Receipt: "rcpt-serial-1"},
-				{Ignored: true},
-			},
-		}
-	}
-
-	if d := diffResponses(base(), base(), nil); d != "" {
-		t.Fatalf("diffResponses on identical response = %q, want empty", d)
-	}
-	if d := diffSerial(base(), serialMatch(), nil); d != "" {
-		t.Fatalf("diffSerial on valid regenerated EventID/Receipt = %q, want empty", d)
-	}
-	if d := diffResponses(base(), serialMatch(), nil); !strings.Contains(d, "event_id") {
-		t.Fatalf("diffResponses on regenerated EventID = %q, want event_id mismatch", d)
-	}
-	sameIDDiffRcpt := base()
-	sameIDDiffRcpt.Emits[0].Receipt = "rcpt-other"
-	if d := diffResponses(base(), sameIDDiffRcpt, nil); !strings.Contains(d, "receipt") {
-		t.Fatalf("diffResponses on different Receipt = %q, want receipt mismatch", d)
-	}
-
-	for _, tc := range []struct {
-		name   string
-		mutate func(*Response)
-		want   string
-	}{
-		{"tampered emit count", func(r *Response) { r.Emits = r.Emits[:1] }, "emits"},
-		{"tampered Seq", func(r *Response) { r.Emits[0].Seq = 2 }, "seq"},
-		{"tampered Ignored", func(r *Response) { r.Emits[1] = EmitResult{EventID: id2, Seq: 2} }, "ignored"},
-		{"missing Receipt", func(r *Response) { r.Emits[0].Receipt = "" }, "receipt"},
-		{"spurious Receipt", func(r *Response) { r.Emits[1].Receipt = "extra" }, "receipt"},
-		{"non-v7 EventID", func(r *Response) { r.Emits[0].EventID = v4 }, "UUIDv7"},
-		{"empty EventID on non-ignored", func(r *Response) { r.Emits[0].EventID = "" }, "UUIDv7"},
-		{"non-empty EventID on ignored", func(r *Response) { r.Emits[1].EventID = id2 }, "ignored emit"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := serialMatch()
-			tc.mutate(got)
-			if d := diffSerial(base(), got, nil); !strings.Contains(d, tc.want) {
-				t.Errorf("diffSerial(%s) = %q, want substring %q", tc.name, d, tc.want)
-			}
-			gotExact := base()
-			tc.mutate(gotExact)
-			if d := diffResponses(base(), gotExact, nil); d == "" {
-				t.Errorf("diffResponses(%s) = empty, want mismatch", tc.name)
-			}
-		})
-	}
 }

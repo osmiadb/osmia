@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -94,7 +96,7 @@ func processRun(plan func(s Seed) []Life) func(context.Context, string, Seed, []
 			return nil, 0, err
 		}
 		injected := res.Killed
-		for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError} {
+		for _, name := range []string{check.SceneStopOnFailedSync, check.SceneStopOnWriteError, check.SceneStopOnChecksum, check.SceneStopOnReadError} {
 			injected += int(res.Scenes[name])
 		}
 		return res, min(1, injected), nil
@@ -134,11 +136,11 @@ func faultVariants(fault string) []faultVariant {
 	switch fault {
 	case FaultKill:
 		vs = []faultVariant{
-			{"a kill of a child process at the sync of a WAL frame", []string{SceneKillInGroupCommit}, processRun(kill(0))},
+			{"a kill of a child process at the sync of a WAL frame", []string{check.SceneKillInGroupCommit}, processRun(kill(0))},
 			{"a kill of a child process at an event of the history", nil, processRun(kill(1))},
 			{"a kill of a child process at a time", nil, processRun(kill(2))},
 			{"a kill of a server at a time", nil, serverFaultRun(serverKill(serverKillAtTime))},
-			{"a kill of a server at the sync of a WAL frame, in the middle of a commit", []string{SceneKillInGroupCommit}, serverFaultRun(serverKill(serverKillAtFrameSync))},
+			{"a kill of a server at the sync of a WAL frame, in the middle of a commit", []string{check.SceneKillInGroupCommit}, serverFaultRun(serverKill(serverKillAtFrameSync))},
 			{"a kill of a server at an event of the history", nil, serverFaultRun(serverKill(serverKillAtEvent))},
 		}
 		// The server makes checkpoints while the load runs only with the
@@ -148,11 +150,11 @@ func faultVariants(fault string) []faultVariant {
 				return func(s Seed) []serverLife { return planServerStepKill(s, step) }
 			}
 			vs = append(vs,
-				faultVariant{"a kill of a server in the middle of a checkpoint", []string{SceneKillInCheckpoint}, serverFaultRun(serverKill(serverKillInCheckpoint))},
-				faultVariant{"a kill of a server in the middle of a flush of the storage engine", []string{SceneKillInFlush}, serverFaultRun(stepKill(StepFlush))},
-				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
+				faultVariant{"a kill of a server in the middle of a checkpoint", []string{check.SceneKillInCheckpoint}, serverFaultRun(serverKill(serverKillInCheckpoint))},
+				faultVariant{"a kill of a server in the middle of a flush of the storage engine", []string{check.SceneKillInFlush}, serverFaultRun(stepKill(StepFlush))},
+				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{check.SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
-				faultVariant{"a kill of a server right after the firing of a Schedule", scheduleKillScenes, scheduleFaultRun(scheduleKill)},
+				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, scheduleFaultRun(scheduleKill)},
 			)
 		}
 	case FaultWrite:
@@ -167,12 +169,12 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerStepWrite(s, step) }
 		}
 		vs = []faultVariant{
-			{"a failed sync in a child process", []string{SceneStopOnFailedSync}, processRun(write(0))},
-			{"a write with an I/O error in a child process", []string{SceneStopOnWriteError}, processRun(write(1))},
-			{"a failed sync of a server", []string{SceneStopOnFailedSync}, serverFaultRun(serverWrite(true))},
-			{"a write with an I/O error of a server", []string{SceneStopOnWriteError}, serverFaultRun(serverWrite(false))},
-			{"a failed write or sync of a server in the middle of a flush of the storage engine", []string{SceneStopOnFlushFailure}, serverFaultRun(stepWrite(StepFlush))},
-			{"a failed write or sync of a server in the middle of a merge of the storage engine", []string{SceneStopOnMergeFailure}, serverFaultRun(stepWrite(StepMerge))},
+			{"a failed sync in a child process", []string{check.SceneStopOnFailedSync}, processRun(write(0))},
+			{"a write with an I/O error in a child process", []string{check.SceneStopOnWriteError}, processRun(write(1))},
+			{"a failed sync of a server", []string{check.SceneStopOnFailedSync}, serverFaultRun(serverWrite(true))},
+			{"a write with an I/O error of a server", []string{check.SceneStopOnWriteError}, serverFaultRun(serverWrite(false))},
+			{"a failed write or sync of a server in the middle of a flush of the storage engine", []string{check.SceneStopOnFlushFailure}, serverFaultRun(stepWrite(StepFlush))},
+			{"a failed write or sync of a server in the middle of a merge of the storage engine", []string{check.SceneStopOnMergeFailure}, serverFaultRun(stepWrite(StepMerge))},
 			{"a failed write or sync of a server to a segment of the Stream Store", []string{SceneStopOnStreamWriteFailure}, serverFaultRun(planServerStreamWrite)},
 			{"a failed write or sync of a server in the middle of a compaction of the Stream Store", []string{SceneStopOnStreamCompactFailure}, serverFaultRun(planServerStreamCompactWrite)},
 		}
@@ -182,29 +184,29 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerFlip(s, last) }
 		}
 		vs = []faultVariant{
-			{"a changed bit of a committed WAL frame before the last frame, in a child process", []string{SceneStopOnChecksum}, processRun(corrupt(0))},
-			{"a changed bit of the last committed WAL frame, in a child process", []string{SceneStopOnChecksum}, processRun(corrupt(1))},
-			{"a changed bit of a committed WAL frame before the last frame, of a server", []string{SceneStopOnChecksum}, serverFaultRun(serverFlip(false))},
-			{"a changed bit of the last committed WAL frame, of a server", []string{SceneStopOnChecksum}, serverFaultRun(serverFlip(true))},
+			{"a changed bit of a committed WAL frame before the last frame, in a child process", []string{check.SceneStopOnChecksum}, processRun(corrupt(0))},
+			{"a changed bit of the last committed WAL frame, in a child process", []string{check.SceneStopOnChecksum}, processRun(corrupt(1))},
+			{"a changed bit of a committed WAL frame before the last frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(false))},
+			{"a changed bit of the last committed WAL frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(true))},
 		}
 		if diskFaultsBuilt {
 			vs = append(vs,
-				faultVariant{"a read with an I/O error in a child process", []string{SceneStopOnReadError}, processRun(corrupt(2))},
-				faultVariant{"a read with an I/O error of a server", []string{SceneStopOnReadError}, serverFaultRun(planServerRead)},
-				faultVariant{"a changed bit of a committed file of the storage engine of a server", []string{SceneEngineByteChanged}, serverFaultRun(planServerEngineFlip)},
-				faultVariant{"a changed bit of a value of a row that each life reads, in a committed file of the storage engine of a server", []string{SceneEngineByteChanged}, serverFaultRun(planServerEngineValueFlip)},
-				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{SceneStopOnReadError}, serverFaultRun(planServerEngineRead)},
+				faultVariant{"a read with an I/O error in a child process", []string{check.SceneStopOnReadError}, processRun(corrupt(2))},
+				faultVariant{"a read with an I/O error of a server", []string{check.SceneStopOnReadError}, serverFaultRun(planServerRead)},
+				faultVariant{"a changed bit of a committed file of the storage engine of a server", []string{check.SceneEngineByteChanged}, serverFaultRun(planServerEngineFlip)},
+				faultVariant{"a changed bit of a value of a row that each life reads, in a committed file of the storage engine of a server", []string{check.SceneEngineByteChanged}, serverFaultRun(planServerEngineValueFlip)},
+				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{check.SceneStopOnReadError}, serverFaultRun(planServerEngineRead)},
 				faultVariant{"a changed bit of a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamFlip)},
 				faultVariant{"a changed bit of an event payload in a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamReadFlip)},
 				faultVariant{"a changed bit of a .cpart file of the Columnar Store of a server", []string{SceneCpartByteChanged}, serverFaultRun(planServerCpartFlip)},
 			)
 		}
 	case FaultClock:
-		vs = []faultVariant{{"jumps of the clock under the leader clock of a run in the process", []string{SceneClockBack}, clockRun}}
+		vs = []faultVariant{{"jumps of the clock under the leader clock of a run in the process", []string{check.SceneClockBack}, clockRun}}
 		if testport.Enabled {
 			vs = append(vs,
-				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{SceneClockBack}, serverFaultRun(planServerClock)},
-				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", scheduleClockScenes, scheduleFaultRun(scheduleClock)},
+				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRun(planServerClock)},
+				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
 			)
 		}
 	case FaultDisconnect:
@@ -212,8 +214,8 @@ func faultVariants(fault string) []faultVariant {
 			return func(s Seed) []serverLife { return planServerCut(kind) }
 		}
 		vs = []faultVariant{
-			{"cuts of the connections of clients of a server in the middle of their requests", []string{SceneCutInRequest}, serverFaultRun(cut(cutInRequest))},
-			{"cuts of the connections of clients of a server after they sent CommitTx", []string{SceneCutAfterCommit}, serverFaultRun(cut(cutAfterCommit))},
+			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, serverFaultRun(cut(cutInRequest))},
+			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(cutAfterCommit))},
 		}
 	}
 	return vs
@@ -261,7 +263,7 @@ func (s Size) check() error {
 // Scenes returns the scenes that a run of the faults of the size aims at.
 // Each one must happen at least once.
 func (s Size) Scenes() []string {
-	out := []string{SceneTableAndStream, SceneUnknown}
+	out := []string{check.SceneTableAndStream, check.SceneUnknown}
 	add := func(name string) {
 		if !slices.Contains(out, name) {
 			out = append(out, name)
@@ -279,7 +281,7 @@ func (s Size) Scenes() []string {
 		}
 	}
 	if s.CrashPoints > 0 {
-		add(SceneTornTailCut)
+		add(check.SceneTornTailCut)
 	}
 	return out
 }
@@ -376,7 +378,7 @@ type FaultReport struct {
 	// Injected holds the number of times that the run injected each fault.
 	Injected map[string]int
 	// Scenes holds the scenes of all the runs.
-	Scenes Scenes
+	Scenes check.Scenes
 	// Runs is the number of runs.
 	Runs int
 	// Failed holds the runs that found a violation. Each one is kept in its
@@ -481,7 +483,7 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 	if parallel == 0 {
 		parallel = runtime.GOMAXPROCS(0)
 	}
-	rep := &FaultReport{Seed: cfg.Seed, Injected: map[string]int{}, Scenes: Scenes{}}
+	rep := &FaultReport{Seed: cfg.Seed, Injected: map[string]int{}, Scenes: check.Scenes{}}
 	for _, name := range FaultNames {
 		rep.Injected[name] = 0
 	}
@@ -737,22 +739,15 @@ func (l load) operations() int {
 	return n
 }
 
-// clockJump is a jump of the clock under the leader clock: from the reading
-// with the number At on, the clock is By later than before.
-type clockJump struct {
-	At int
-	By time.Duration
-}
-
 // clockPlan returns the jumps of the clock of a run of the load plan with
 // the seed s: 2 to 6 jumps, at least one forward and one back. A jump back
 // is at least one second, so that the reading after it is before the
 // reading before it.
-func clockPlan(s Seed, plan load) []clockJump {
+func clockPlan(s Seed, plan load) []check.ClockJump {
 	r := s.Rand(StreamFaults)
 	n := 2 + r.IntN(5)
 	readings := max(2, plan.operations())
-	jumps := make([]clockJump, n)
+	jumps := make([]check.ClockJump, n)
 	back := r.IntN(2)
 	for i := range jumps {
 		jumps[i].At = 1 + r.IntN(readings-1)
@@ -775,7 +770,7 @@ type jumpClock struct {
 
 	mu sync.Mutex
 	// jumps are the jumps that the clock did not make yet, in order.
-	jumps  []clockJump
+	jumps  []check.ClockJump
 	reads  int
 	offset time.Duration
 	last   time.Time
@@ -808,7 +803,7 @@ func (c *jumpClock) Now() time.Time {
 // and back.
 type clockFaults struct {
 	NoFaults
-	jumps []clockJump
+	jumps []check.ClockJump
 	clock *jumpClock
 }
 
@@ -817,7 +812,7 @@ func newClockFaults(s Seed) *clockFaults {
 }
 
 func (f *clockFaults) Clock(c clock.Clock) clock.Clock {
-	f.clock = &jumpClock{base: c, jumps: append([]clockJump(nil), f.jumps...)}
+	f.clock = &jumpClock{base: c, jumps: append([]check.ClockJump(nil), f.jumps...)}
 	return f.clock
 }
 
@@ -832,11 +827,11 @@ func (f *clockFaults) jumped() int {
 }
 
 // Scenes returns the scenes of the clock of the run.
-func (f *clockFaults) Scenes() Scenes {
+func (f *clockFaults) Scenes() check.Scenes {
 	if f.clock == nil {
-		return Scenes{SceneClockBack: 0}
+		return check.Scenes{check.SceneClockBack: 0}
 	}
 	f.clock.mu.Lock()
 	defer f.clock.mu.Unlock()
-	return Scenes{SceneClockBack: uint64(f.clock.back)}
+	return check.Scenes{check.SceneClockBack: uint64(f.clock.back)}
 }

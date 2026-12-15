@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -163,7 +166,7 @@ func runLife(path string) error {
 		// time, or now when the life did not reach its point.
 		kill.wait()
 	}
-	out.Scenes = engineScenes()
+	out.Scenes = check.EngineScenes()
 	b, err = json.Marshal(out, jsontext.WithIndent("  "))
 	if err != nil {
 		return fmt.Errorf("encode the record of the life: %w", err)
@@ -257,11 +260,11 @@ func (sm stateMachines) onBroken(err error) {
 }
 
 // open opens a State Machine with the empty state.
-func (sm stateMachines) open(ctx context.Context) (*machine, error) {
-	open := newMachine
+func (sm stateMachines) open(ctx context.Context) (*check.Machine, error) {
+	open := check.NewMachine
 	if sm.dir != "" {
-		open = func() (*machine, error) {
-			return openMachine(sm.disk, sm.dir, sm.onBroken)
+		open = func() (*check.Machine, error) {
+			return check.OpenMachine(sm.disk, sm.dir, sm.onBroken)
 		}
 	}
 	m, err := open()
@@ -276,27 +279,27 @@ func (sm stateMachines) open(ctx context.Context) (*machine, error) {
 // state and the layers are those of a Machine that opens the layers again at
 // that checkpoint, as a restart does, so that the layers are read back from
 // the disk.
-func (sm stateMachines) finish(ctx context.Context, m *machine) (State, Model, error) {
+func (sm stateMachines) finish(ctx context.Context, m *check.Machine) (check.State, history.Model, error) {
 	if sm.dir != "" {
 		lsn := m.AppliedLSN()
 		if err := m.Close(); err != nil {
-			return State{}, Model{}, sm.stop(ctx, "close the state machine", err)
+			return check.State{}, history.Model{}, sm.stop(ctx, "close the state machine", err)
 		}
 		var err error
-		if m, err = openMachine(sm.disk, sm.dir, sm.onBroken); err != nil {
-			return State{}, Model{}, sm.stop(ctx, fmt.Sprintf("open the state machine again at LSN %d", lsn), err)
+		if m, err = check.OpenMachine(sm.disk, sm.dir, sm.onBroken); err != nil {
+			return check.State{}, history.Model{}, sm.stop(ctx, fmt.Sprintf("open the state machine again at LSN %d", lsn), err)
 		}
 	}
-	state, err := stateOf(m.Machine)
+	state, err := check.StateOf(m.Machine)
 	if err != nil {
-		return State{}, Model{}, errors.Join(sm.stop(ctx, "read the state of the state machine", err), m.Close())
+		return check.State{}, history.Model{}, errors.Join(sm.stop(ctx, "read the state of the state machine", err), m.Close())
 	}
-	layers, err := m.layers()
+	layers, err := m.Model()
 	if err != nil {
-		return State{}, Model{}, errors.Join(sm.stop(ctx, "read the layers of the state machine", err), m.Close())
+		return check.State{}, history.Model{}, errors.Join(sm.stop(ctx, "read the layers of the state machine", err), m.Close())
 	}
 	if err := m.Close(); err != nil {
-		return State{}, Model{}, sm.stop(ctx, "close the state machine", err)
+		return check.State{}, history.Model{}, sm.stop(ctx, "close the state machine", err)
 	}
 	return state, layers, nil
 }
@@ -417,7 +420,7 @@ func tornTail(ctx context.Context, dir string, ld *leader, w int) (*tailCut, err
 	if err := ld.log.WaitCommitted(ctx, ticket); err != nil {
 		return nil, fmt.Errorf("wait for the commit of the entry of the torn tail: %w", err)
 	}
-	ld.history.end(op, w, Unknown, ticket.LSN(), errCut)
+	ld.history.end(op, w, history.Unknown, ticket.LSN(), errCut)
 	after, err := fileSizes(dir)
 	if err != nil {
 		return nil, err
@@ -465,7 +468,7 @@ func readLife(ctx context.Context, l journal.Log, machines stateMachines) (*life
 	if err != nil {
 		return nil, err
 	}
-	out := &lifeRecord{Commits: r.commits, Replay: &Replay{Path: PathEmpty, State: state}, Layers: &layers}
+	out := &lifeRecord{Commits: r.commits, Replay: &check.Replay{Path: check.PathEmpty, State: state}, Layers: &layers}
 	if machines.dir == "" {
 		return out, nil
 	}
@@ -473,7 +476,7 @@ func readLife(ctx context.Context, l journal.Log, machines stateMachines) (*life
 	if err != nil {
 		return nil, err
 	}
-	out.Checkpoint = &Replay{Path: PathCheckpoint, From: r.from, State: state}
+	out.Checkpoint = &check.Replay{Path: check.PathCheckpoint, From: r.from, State: state}
 	out.CheckpointLayers = &layers
 	out.Opened = r.opened
 	return out, nil
@@ -482,10 +485,10 @@ func readLife(ctx context.Context, l journal.Log, machines stateMachines) (*life
 // replayLife opens a State Machine of machines, runs l on it up to the last
 // committed entry, and returns what it applied, its state, and its layers,
 // as finish returns them.
-func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *restart, _ State, _ Model, err error) {
+func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *restart, _ check.State, _ history.Model, err error) {
 	m, err := machines.open(ctx)
 	if err != nil {
-		return nil, State{}, Model{}, err
+		return nil, check.State{}, history.Model{}, err
 	}
 	finished := false
 	defer func() {
@@ -498,9 +501,9 @@ func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *
 	}()
 	r := &restart{m: m.Machine, from: m.AppliedLSN()}
 	if machines.dir != "" {
-		opened, err := readOpened(m.tables, m.streams)
+		opened, err := check.ReadOpened(m.Tables, m.Streams)
 		if err != nil {
-			return nil, State{}, Model{}, machines.stop(ctx, "read the table / state layer that the start opened", err)
+			return nil, check.State{}, history.Model{}, machines.stop(ctx, "read the table / state layer that the start opened", err)
 		}
 		r.opened = &opened
 	}
@@ -509,16 +512,16 @@ func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *
 		run := journaltest.Start(ctx, l, r)
 		werr := run.WaitApplied(ctx, target)
 		if err := stopRun(run); err != nil {
-			return nil, State{}, Model{}, fmt.Errorf("the replay of the data directory stopped: %w", err)
+			return nil, check.State{}, history.Model{}, fmt.Errorf("the replay of the data directory stopped: %w", err)
 		}
 		if werr != nil {
-			return nil, State{}, Model{}, fmt.Errorf("read the committed entries up to LSN %d: %w", target, werr)
+			return nil, check.State{}, history.Model{}, fmt.Errorf("read the committed entries up to LSN %d: %w", target, werr)
 		}
 	}
 	finished = true
 	state, layers, err := machines.finish(ctx, m)
 	if err != nil {
-		return nil, State{}, Model{}, err
+		return nil, check.State{}, history.Model{}, err
 	}
 	return r, state, layers, nil
 }
@@ -534,15 +537,15 @@ type restart struct {
 	// opened is the Table / State layer that it opened from the disk, or
 	// nil for layers in memory.
 	from   logentry.LSN
-	opened *TableState
+	opened *check.TableState
 	// The goroutine of Run writes commits. The life reads it after Run
 	// returns.
-	commits []Commit
+	commits []history.Commit
 }
 
 func (r *restart) AppliedLSN() logentry.LSN { return r.m.AppliedLSN() }
 
 func (r *restart) Apply(lsn logentry.LSN, data []byte) error {
-	r.commits = append(r.commits, Commit{LSN: lsn, Data: append([]byte(nil), data...)})
+	r.commits = append(r.commits, history.Commit{LSN: lsn, Data: append([]byte(nil), data...)})
 	return r.m.Apply(lsn, data)
 }

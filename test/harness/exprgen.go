@@ -6,6 +6,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // exprGen makes expressions of the load at random, with the parameters
@@ -17,7 +22,7 @@ import (
 // of its value.
 type exprGen struct {
 	r      *rand.Rand
-	params []Value
+	params []history.Value
 	// cols says that the expressions can read the columns of exTable.
 	cols bool
 	// qualify, when it is not "", is the name by which a column reference
@@ -154,7 +159,7 @@ func init() {
 		func(g *exprGen, d int) (string, int) {
 			x, s := g.dec(d - 1)
 			lit := []string{"1.5", "0.001", "100", "-2.25"}[g.r.IntN(4)]
-			return "(" + x + " * " + lit + ")", min(s+scaleOf(lit), maxDecimalDigits)
+			return "(" + x + " * " + lit + ")", min(s+sqlmodel.ScaleOf(lit), sqlmodel.MaxDecimalDigits)
 		},
 		func(g *exprGen, d int) (string, int) {
 			x, s := g.dec(d - 1)
@@ -333,7 +338,7 @@ func decOp(op string) exprForm {
 		s := max(s1, s2)
 		switch op {
 		case "*":
-			s = min(s1+s2, maxDecimalDigits)
+			s = min(s1+s2, sqlmodel.MaxDecimalDigits)
 		case "/":
 			s = max(s1, s2, 9)
 		}
@@ -482,23 +487,23 @@ var paramSQLTypes = map[gkind]string{
 // param returns a parameter of the kind k, which is not NULL, and adds its
 // value to the parameters.
 func (g *exprGen) param(k gkind) string {
-	var v Value
+	var v history.Value
 	switch {
 	case k == gBool:
-		v = BoolValue(g.r.IntN(2) == 0)
+		v = history.BoolValue(g.r.IntN(2) == 0)
 	case k == gInt && g.r.IntN(2) == 0:
-		v = Int64Value(int64(g.r.IntN(9) - 4))
+		v = history.Int64Value(int64(g.r.IntN(9) - 4))
 	default:
 		col, ok := paramColumns[k]
 		if !ok {
 			panic(fmt.Sprintf("harness: no parameter of the kind %d", k))
 		}
 		ev := exValues{r: g.r}
-		for v = ev.of(col); v.isNull(); v = ev.of(col) {
+		for v = ev.of(col); v.IsNull(); v = ev.of(col) {
 		}
 	}
 	g.params = append(g.params, v)
-	return "CAST(" + mark(len(g.params)-1) + " AS " + paramSQLTypes[k] + ")"
+	return "CAST(" + check.Mark(len(g.params)-1) + " AS " + paramSQLTypes[k] + ")"
 }
 
 // column returns an expression for the column c of exTable in an INSERT or
@@ -513,7 +518,7 @@ func (g *exprGen) column(c string, d int) string {
 		ev := exValues{r: g.r}
 		v := ev.of(c)
 		g.params = append(g.params, v)
-		return mark(len(g.params) - 1)
+		return check.Mark(len(g.params) - 1)
 	case "d":
 		if g.r.IntN(4) == 0 {
 			return g.expr(gDec, d)
@@ -523,4 +528,23 @@ func (g *exprGen) column(c string, d int) string {
 		return g.decOf(2, d)
 	}
 	return g.expr(gkind(exprColumns[c][0]), d)
+}
+
+// exZones are the time zones that the expression load sends to the
+// calendar functions: UTC, a zone without daylight saving time, a zone with
+// it, and a zone with an offset of 45 minutes. The others had an offset
+// with seconds before their first change.
+var exZones = []string{"UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"}
+
+// exLocalTimes are the texts that the expression load sends to
+// parse_timestamp: each form of a date, a time, and an offset, the ends of
+// the range of TIMESTAMP, local times that America/New_York skips or reads
+// twice, and texts of no form or of no day of the calendar.
+var exLocalTimes = []string{
+	"2026-01-15", "2026/1/5", " 2026-01-15 09:00 ", "2026-01-15t09:00:05", "2026-01-15T9:00:05.1234567",
+	"2026-01-15 09:00 Z", "2026-01-15T09:00:00+09:00", "2026-01-15 09:00 -0530", "2026-01-15 09:00+05",
+	"0001-01-01", "0001-01-01T00:00:00Z", "9999-12-31 23:59:59.999999", "9999-12-31T23:59:59.999999-01",
+	"2026-03-08 02:30", "2026-11-01 01:30", "2026-03-08", "2026-11-01",
+	"2026-02-30", "2026-01-15 24:00", "2026-01-15 23:59:60", "01/15/2026", "26-01-15", "2026-01-15 09:00 PST",
+	"2026-01/15", "2026-01-15Z", "2026-01-15 09:00 +09:00:00",
 }

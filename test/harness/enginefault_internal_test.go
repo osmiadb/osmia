@@ -7,6 +7,9 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
 )
 
 // The harness changes a bit of a data file of the storage engine before a
@@ -18,7 +21,7 @@ import (
 func TestTheChangeOfABitOfADataFileThatTheEngineRemovedHasNothingToUndo(t *testing.T) {
 	dir := t.TempDir()
 	original := bytes.Repeat([]byte{0x5a}, 64)
-	path := filepath.Join(dir, "shard_0", engineDir, "1.data")
+	path := filepath.Join(dir, "shard_0", check.EngineDir, "1.data")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -54,14 +57,14 @@ func TestTheChangeOfABitOfADataFileThatTheEngineRemovedHasNothingToUndo(t *testi
 
 // queryHistory returns a history of one Query in each life, from 1, with
 // sql and the value of its one row in that life.
-func queryHistory(sql string, values ...Value) []Event {
-	var h []Event
+func queryHistory(sql string, values ...history.Value) []history.Event {
+	var h []history.Event
 	for i, v := range values {
-		req := &Request{Method: MethodQuery, Life: i + 1, Steps: []Step{{SQL: sql}}}
-		res := &Response{Results: []StepResult{{Rows: [][]Value{{v}}}}}
+		req := &history.Request{Method: history.MethodQuery, Life: i + 1, Steps: []history.Step{{SQL: sql}}}
+		res := &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{v}}}}}
 		h = append(h,
-			Event{Index: len(h), Op: i, Type: typeInvoke, Request: req},
-			Event{Index: len(h) + 1, Op: i, Type: string(OK), Response: res},
+			history.Event{Index: len(h), Op: i, Type: history.TypeInvoke, Request: req},
+			history.Event{Index: len(h) + 1, Op: i, Type: string(history.OK), Response: res},
 		)
 	}
 	return h
@@ -79,7 +82,7 @@ func TestTheCheckOfAChangedFileComparesOnlyTheRowsThatDoNotChangeByThemselves(t 
 		"SELECT now() AS t",
 		"SELECT k FROM ex WHERE k < 3 AND uuidv4() IS NOT NULL",
 	} {
-		vs, err := checkChangedEngine(c, Stop{}, queryHistory(sql, StringValue("a"), StringValue("b")), 2)
+		vs, err := checkChangedEngine(c, check.Stop{}, queryHistory(sql, history.StringValue("a"), history.StringValue("b")), 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +91,7 @@ func TestTheCheckOfAChangedFileComparesOnlyTheRowsThatDoNotChangeByThemselves(t 
 		}
 	}
 	sql := "SELECT k FROM ex ORDER BY k"
-	vs, err := checkChangedEngine(c, Stop{}, queryHistory(sql, StringValue("a"), StringValue("b")), 2)
+	vs, err := checkChangedEngine(c, check.Stop{}, queryHistory(sql, history.StringValue("a"), history.StringValue("b")), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,14 +102,14 @@ func TestTheCheckOfAChangedFileComparesOnlyTheRowsThatDoNotChangeByThemselves(t 
 
 // rowsHistory returns a history of one Query in each life, from 1, with sql
 // and the rows of its result in that life.
-func rowsHistory(sql string, lives ...[][]Value) []Event {
-	var h []Event
+func rowsHistory(sql string, lives ...[][]history.Value) []history.Event {
+	var h []history.Event
 	for i, rows := range lives {
-		req := &Request{Method: MethodQuery, Life: i + 1, Steps: []Step{{SQL: sql}}}
-		res := &Response{Results: []StepResult{{Rows: rows}}}
+		req := &history.Request{Method: history.MethodQuery, Life: i + 1, Steps: []history.Step{{SQL: sql}}}
+		res := &history.Response{Results: []history.StepResult{{Rows: rows}}}
 		h = append(h,
-			Event{Index: len(h), Op: i, Type: typeInvoke, Request: req},
-			Event{Index: len(h) + 1, Op: i, Type: string(OK), Response: res},
+			history.Event{Index: len(h), Op: i, Type: history.TypeInvoke, Request: req},
+			history.Event{Index: len(h) + 1, Op: i, Type: string(history.OK), Response: res},
 		)
 	}
 	return h
@@ -120,30 +123,32 @@ func rowsHistory(sql string, lives ...[][]Value) []Event {
 // responses of the history.
 func TestTheCheckOfAChangedFileComparesTheRowsOfAQueryWithoutOrderByInAnyOrder(t *testing.T) {
 	c := engineChange{name: "1.cpart"}
-	row := func(g string, id int64) []Value { return []Value{StringValue(g), Int64Value(id)} }
-	rows := [][]Value{row("tenant-2", 213), row("42", 13), row("tenant-2", 331)}
-	reordered := [][]Value{row("42", 13), row("tenant-2", 331), row("tenant-2", 213)}
-	changed := [][]Value{row("42", 13), row("tenant-2", 331), row("tenant-2", 214)}
+	row := func(g string, id int64) []history.Value {
+		return []history.Value{history.StringValue(g), history.Int64Value(id)}
+	}
+	rows := [][]history.Value{row("tenant-2", 213), row("42", 13), row("tenant-2", 331)}
+	reordered := [][]history.Value{row("42", 13), row("tenant-2", 331), row("tenant-2", 213)}
+	changed := [][]history.Value{row("42", 13), row("tenant-2", 331), row("tenant-2", 214)}
 	unordered := "CROSS TENANT SELECT * FROM tn_marker"
 	ordered := "SELECT * FROM t ORDER BY id"
 	for _, tc := range []struct {
 		name         string
 		sql          string
-		life1, life2 [][]Value
+		life1, life2 [][]history.Value
 		want         int
 	}{
 		{"the same rows in another order without ORDER BY", unordered, rows, reordered, 0},
 		{"another row without ORDER BY", unordered, rows, changed, 1},
 		{"a missing row without ORDER BY", unordered, rows, reordered[:2], 1},
 		{"an extra row without ORDER BY", unordered, rows, append(slices.Clone(reordered), row("42", 14)), 1},
-		{"a row twice without ORDER BY", unordered, rows, [][]Value{rows[0], rows[0], rows[1]}, 1},
+		{"a row twice without ORDER BY", unordered, rows, [][]history.Value{rows[0], rows[0], rows[1]}, 1},
 		{"the same rows in another order with ORDER BY", ordered, rows, reordered, 1},
 		{"the same rows in the same order with ORDER BY", ordered, rows, slices.Clone(rows), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := rowsHistory(tc.sql, tc.life1, tc.life2)
 			kept := slices.Clone(tc.life2)
-			vs, err := checkChangedEngine(c, Stop{}, h, 2)
+			vs, err := checkChangedEngine(c, check.Stop{}, h, 2)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,30 +170,30 @@ func TestTheCheckOfAChangedFileComparesTheRowsOfAQueryWithoutOrderByInAnyOrder(t
 func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 	c := engineChange{name: "1.data"}
 	sql := "SELECT * FROM ev_keep"
-	var h []Event
+	var h []history.Event
 	for life := 1; life <= 2; life++ {
 		for _, tn := range []string{"", tenantA} {
 			op := len(h) / 2
-			req := &Request{Method: MethodQuery, Life: life, Tenant: tn, Steps: []Step{{SQL: sql}}}
-			res := &Response{Results: []StepResult{{Rows: [][]Value{{StringValue("rows of " + tn)}}}}}
+			req := &history.Request{Method: history.MethodQuery, Life: life, Tenant: tn, Steps: []history.Step{{SQL: sql}}}
+			res := &history.Response{Results: []history.StepResult{{Rows: [][]history.Value{{history.StringValue("rows of " + tn)}}}}}
 			h = append(h,
-				Event{Index: len(h), Op: op, Type: typeInvoke, Request: req},
-				Event{Index: len(h) + 1, Op: op, Type: string(OK), Response: res},
+				history.Event{Index: len(h), Op: op, Type: history.TypeInvoke, Request: req},
+				history.Event{Index: len(h) + 1, Op: op, Type: string(history.OK), Response: res},
 			)
 		}
 	}
-	vs, err := checkChangedEngine(c, Stop{}, h, 2)
+	vs, err := checkChangedEngine(c, check.Stop{}, h, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(vs) != 0 {
 		t.Errorf("the check of the reads of each tenant reported %v, want no violation", vs)
 	}
-	spec, _ := streamSpecOf("ev_drop")
-	if spec.maxAge == 0 {
+	spec, _ := check.StreamSpecOf("ev_drop")
+	if spec.MaxAge == 0 {
 		t.Fatal("the Stream ev_drop of the load has no max_age")
 	}
-	vs, err = checkChangedEngine(c, Stop{}, queryHistory("SELECT * FROM ev_drop", StringValue("a"), StringValue("b")), 2)
+	vs, err = checkChangedEngine(c, check.Stop{}, queryHistory("SELECT * FROM ev_drop", history.StringValue("a"), history.StringValue("b")), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,20 +210,20 @@ func TestTheCheckOfAChangedFileComparesTheQueriesOfOneTenant(t *testing.T) {
 // file.
 func TestTheCheckOfAChangedFileComparesTheReadsBeforeAStopThatSIGTERMBegan(t *testing.T) {
 	c := engineChange{name: "1.data"}
-	stop := func(file string) Stop {
+	stop := func(file string) check.Stop {
 		text := `{"level":"error","event":"data_corrupted","error":"read the block at the offset 5652 of the data file ` + file + `"}`
-		return Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: []LogLine{{Level: "error", Event: "data_corrupted", Text: text}}}
+		return check.Stop{Want: "data_corrupted", Terminated: true, Stopped: true, ExitCode: 1, Lines: []check.LogLine{{Level: "error", Event: "data_corrupted", Text: text}}}
 	}
 	sql := "SELECT k FROM ex ORDER BY k"
 	for _, tc := range []struct {
 		name string
-		stop Stop
-		h    []Event
+		stop check.Stop
+		h    []history.Event
 		want int
 	}{
-		{"the same rows", stop(c.name), queryHistory(sql, StringValue("a"), StringValue("a")), 0},
-		{"other rows", stop(c.name), queryHistory(sql, StringValue("a"), StringValue("b")), 1},
-		{"a stop at another file", stop("2.data"), queryHistory(sql, StringValue("a"), StringValue("a")), 1},
+		{"the same rows", stop(c.name), queryHistory(sql, history.StringValue("a"), history.StringValue("a")), 0},
+		{"other rows", stop(c.name), queryHistory(sql, history.StringValue("a"), history.StringValue("b")), 1},
+		{"a stop at another file", stop("2.data"), queryHistory(sql, history.StringValue("a"), history.StringValue("a")), 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs, err := checkChangedEngine(c, tc.stop, tc.h, 2)
@@ -238,7 +243,7 @@ func TestTheCheckOfAChangedFileComparesTheReadsBeforeAStopThatSIGTERMBegan(t *te
 // a read can then return the value that the change missed.
 func TestTheChangeOfABitOfTheValueLandsInTheValue(t *testing.T) {
 	dir := t.TempDir()
-	kv := filepath.Join(dir, "shard_0", engineDir)
+	kv := filepath.Join(dir, "shard_0", check.EngineDir)
 	if err := os.MkdirAll(kv, 0o700); err != nil {
 		t.Fatal(err)
 	}

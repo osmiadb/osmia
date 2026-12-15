@@ -17,6 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 )
 
@@ -239,36 +242,36 @@ type childKill struct {
 // lifeRecord is the record of a life that ended without a stop.
 type lifeRecord struct {
 	// Live is the state that the State Machine of a life with Load built.
-	Live *State `json:"live,omitempty"`
+	Live *check.State `json:"live,omitempty"`
 	// Commits and Replay are what a life without Load read back.
-	Commits []Commit `json:"commits,omitempty"`
-	Replay  *Replay  `json:"replay,omitempty"`
+	Commits []history.Commit `json:"commits,omitempty"`
+	Replay  *check.Replay    `json:"replay,omitempty"`
 	// Layers is the content of the two layers of the State Machine of the
 	// life, in the state Live or in the state of Replay.
-	Layers *Model `json:"layers,omitempty"`
+	Layers *history.Model `json:"layers,omitempty"`
 	// Checkpoint is the state of the State Machine on the disk of a life
 	// without Load and with StateOnDisk, and CheckpointLayers is the content
 	// of its layers.
-	Checkpoint       *Replay `json:"checkpoint,omitempty"`
-	CheckpointLayers *Model  `json:"checkpoint_layers,omitempty"`
+	Checkpoint       *check.Replay  `json:"checkpoint,omitempty"`
+	CheckpointLayers *history.Model `json:"checkpoint_layers,omitempty"`
 	// Cut is where the harness cuts the write of the last entry of a life
 	// with TornTail.
 	Cut *tailCut `json:"cut,omitempty"`
 	// Opened is the Table / State layer that a life without Load and with
 	// StateOnDisk opened from the disk, before it applied an entry.
-	Opened *TableState `json:"opened,omitempty"`
+	Opened *check.TableState `json:"opened,omitempty"`
 	// Views are the reads of the views of the state that a life with Load
 	// held while it applied later entries.
-	Views []TableState `json:"views,omitempty"`
+	Views []check.TableState `json:"views,omitempty"`
 	// Scenes are the scenes of the storage engine that the test-only build
 	// counted in the process of the life.
-	Scenes Scenes `json:"scenes,omitempty"`
+	Scenes check.Scenes `json:"scenes,omitempty"`
 }
 
 // lifeTables is the Table / State layer that the life opened.
 type lifeTables struct {
 	life   int
-	tables TableState
+	tables check.TableState
 }
 
 // tailCut is the place of a write that the harness cuts: the size to which
@@ -301,7 +304,7 @@ func (cfg ProcessConfig) check() error {
 		if len(life.Disk) > 0 && !diskFaultsBuilt {
 			return fmt.Errorf("life %d has faults of the disk, which need the test-only build; run the tests with -tags osmiatest", i)
 		}
-		if life.Want != "" && !stopEvents[life.Want] {
+		if life.Want != "" && !check.StopEvents[life.Want] {
 			return fmt.Errorf("life %d expects a stop with the event %q, which is not the event of a case where the DB stops", i, life.Want)
 		}
 		if life.KeepState && (i == 0 || !life.StateOnDisk || !cfg.Lives[i-1].StateOnDisk) {
@@ -377,12 +380,12 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 		return fmt.Errorf("make the data directory: %w", err)
 	}
 	historyPath := filepath.Join(dir, fileHistory)
-	res.Scenes = Scenes{}
+	res.Scenes = check.Scenes{}
 	var (
 		// live is the state of the life with Load, when it ended, and
 		// liveLayers is the content of its layers.
-		live       *State
-		liveLayers *Model
+		live       *check.State
+		liveLayers *history.Model
 		liveLife   int
 		// read is the record of the last life that read back the entries
 		// and ended.
@@ -399,7 +402,7 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 		// opened holds the Table / State layer that each life opened from
 		// the disk, and views the views of the life with Load.
 		opened    []lifeTables
-		views     []TableState
+		views     []check.TableState
 		viewsLife int
 	)
 	for i, life := range cfg.Lives {
@@ -432,7 +435,7 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 			return err
 		}
 		stop.Want = life.Want
-		sv := lifeViolations(i, CheckStop(stop))
+		sv := lifeViolations(i, check.CheckStop(stop))
 		res.Violations = append(res.Violations, sv...)
 		if len(sv) == 0 && stop.Stopped {
 			for _, name := range stopScenes(life) {
@@ -444,13 +447,13 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 			return fmt.Errorf("life %d: %w", i, err)
 		}
 		if cutTornTail(trace) {
-			res.Scenes[SceneTornTailCut]++
+			res.Scenes[check.SceneTornTailCut]++
 		}
 		if stop.Killed {
 			killed = true
 			res.Killed++
 			if killedInGroupCommit(trace) {
-				res.Scenes[SceneKillInGroupCommit]++
+				res.Scenes[check.SceneKillInGroupCommit]++
 			}
 		}
 		if i == 0 {
@@ -488,7 +491,7 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 	}
 	if read != nil {
 		res.Commits = read.Commits
-		res.Replays = []Replay{*read.Replay}
+		res.Replays = []check.Replay{*read.Replay}
 		if read.Checkpoint != nil {
 			res.Replays = append(res.Replays, *read.Checkpoint)
 		}
@@ -498,35 +501,35 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 		if live != nil {
 			res.Live, state = *live, *live
 		}
-		ops, err := Ops(res.History)
+		ops, err := history.Ops(res.History)
 		if err != nil {
 			return fmt.Errorf("read the history: %w", err)
 		}
-		hv, err := CheckHistory(ops, res.Commits, state)
+		hv, err := check.CheckHistory(ops, res.Commits, state)
 		if err != nil {
 			return fmt.Errorf("check the history: %w", err)
 		}
 		res.Violations = append(res.Violations, hv...)
 		if live != nil {
-			res.Violations = append(res.Violations, CheckReplay(*live, res.Replays)...)
+			res.Violations = append(res.Violations, check.CheckReplay(*live, res.Replays)...)
 			res.Layers = *liveLayers
-			res.Violations = append(res.Violations, lifeViolations(liveLife, CheckModel(res.Commits, *live, *liveLayers))...)
+			res.Violations = append(res.Violations, lifeViolations(liveLife, history.CheckModel(res.Commits, live.LSN, *liveLayers))...)
 		} else {
-			res.Violations = append(res.Violations, CheckReplay(state, res.Replays[1:])...)
+			res.Violations = append(res.Violations, check.CheckReplay(state, res.Replays[1:])...)
 		}
-		res.Violations = append(res.Violations, lifeViolations(readLife, CheckModel(res.Commits, read.Replay.State, *read.Layers))...)
+		res.Violations = append(res.Violations, lifeViolations(readLife, history.CheckModel(res.Commits, read.Replay.State.LSN, *read.Layers))...)
 		if read.Checkpoint != nil {
-			res.Violations = append(res.Violations, lifeViolations(readLife, CheckModel(res.Commits, read.Checkpoint.State, *read.CheckpointLayers))...)
+			res.Violations = append(res.Violations, lifeViolations(readLife, history.CheckModel(res.Commits, read.Checkpoint.State.LSN, *read.CheckpointLayers))...)
 		}
-		res.Violations = append(res.Violations, CheckLeaderTime(res.Commits)...)
+		res.Violations = append(res.Violations, check.CheckLeaderTime(res.Commits)...)
 		for _, o := range opened {
-			res.Violations = append(res.Violations, lifeViolations(o.life, CheckOpened(res.Commits, o.tables))...)
+			res.Violations = append(res.Violations, lifeViolations(o.life, check.CheckOpened(res.Commits, o.tables))...)
 		}
-		res.Violations = append(res.Violations, lifeViolations(viewsLife, CheckViews(res.Commits, views))...)
+		res.Violations = append(res.Violations, lifeViolations(viewsLife, check.CheckViews(res.Commits, views))...)
 	} else if live != nil {
 		res.Live, res.Layers = *live, *liveLayers
 	}
-	res.Scenes.Add(CountScenes(res.History, res.Commits))
+	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
 	return nil
 }
 
@@ -546,25 +549,25 @@ func stopScenes(life Life) []string {
 		for _, f := range life.Disk {
 			switch {
 			case f.Op == DiskSync:
-				add(SceneStopOnFailedSync)
+				add(check.SceneStopOnFailedSync)
 			case f.Op == DiskWrite && f.Errno == syscall.EIO:
-				add(SceneStopOnWriteError)
+				add(check.SceneStopOnWriteError)
 			}
 			switch f.Step {
 			case StepFlush:
-				add(SceneStopOnFlushFailure)
+				add(check.SceneStopOnFlushFailure)
 			case StepMerge:
-				add(SceneStopOnMergeFailure)
+				add(check.SceneStopOnMergeFailure)
 			}
 		}
 	case events.DataCorrupted("").Event():
 		for _, f := range life.Disk {
 			if f.Op == DiskRead {
-				add(SceneStopOnReadError)
+				add(check.SceneStopOnReadError)
 			}
 		}
 		if life.Flip != nil {
-			add(SceneStopOnChecksum)
+			add(check.SceneStopOnChecksum)
 		}
 	}
 	return out
@@ -667,7 +670,7 @@ func crashExplains(frame []byte, off int64) bool {
 }
 
 // lifeViolations returns vs with the life i named in each message.
-func lifeViolations(i int, vs []Violation) []Violation {
+func lifeViolations(i int, vs []history.Violation) []history.Violation {
 	for k := range vs {
 		vs[k].Message = fmt.Sprintf("life %d: %s", i, vs[k].Message)
 	}
@@ -680,7 +683,7 @@ func lifeViolations(i int, vs []Violation) []Violation {
 // without its end. A start that it drops is of an operation that did not
 // append its entry, because the life writes the start before it appends the
 // entry. An end that it drops leaves the outcome of its operation unknown.
-func readHistoryFile(path string, killed bool) ([]Event, error) {
+func readHistoryFile(path string, killed bool) ([]history.Event, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -691,7 +694,7 @@ func readHistoryFile(path string, killed bool) ([]Event, error) {
 	if killed {
 		data = data[:bytes.LastIndexByte(data, '\n')+1]
 	}
-	h, err := ReadHistory(bytes.NewReader(data))
+	h, err := history.ReadHistory(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("read the history of the run: %w", err)
 	}
@@ -721,9 +724,9 @@ func childCommand(ctx context.Context, specPath string) (*exec.Cmd, error) {
 // runChild runs life i of spec in a child process, and returns how it ended,
 // and its record when it ended without a stop. It keeps the output of the
 // child process in dir.
-func runChild(ctx context.Context, dir string, i int, spec childSpec) (Stop, *lifeRecord, error) {
-	fail := func(format string, args ...any) (Stop, *lifeRecord, error) {
-		return Stop{}, nil, fmt.Errorf("life %d: %s", i, fmt.Sprintf(format, args...))
+func runChild(ctx context.Context, dir string, i int, spec childSpec) (check.Stop, *lifeRecord, error) {
+	fail := func(format string, args ...any) (check.Stop, *lifeRecord, error) {
+		return check.Stop{}, nil, fmt.Errorf("life %d: %s", i, fmt.Sprintf(format, args...))
 	}
 	specPath := filepath.Join(dir, fmt.Sprintf("life-%d.spec.json", i))
 	b, err := json.Marshal(spec, jsontext.WithIndent("  "))
@@ -776,17 +779,17 @@ func runChild(ctx context.Context, dir string, i int, spec childSpec) (Stop, *li
 	if code == childFailed {
 		return fail("the child process could not run the life: %s", strings.TrimSpace(stderr.String()))
 	}
-	lines, err := ParseLogLines(stdout.Bytes())
+	lines, err := check.ParseLogLines(stdout.Bytes())
 	if err != nil {
 		return fail("the stdout of the child process is not log lines; the TestMain of the test binary must call harness.ChildMain: %v", err)
 	}
 	if killed {
-		return Stop{Killed: true, Lines: lines}, nil, nil
+		return check.Stop{Killed: true, Lines: lines}, nil, nil
 	}
 	if code == 0 && spec.Kill != nil {
 		return fail("the child process of a life with a kill exited with the code 0, and such a life does not end by itself")
 	}
-	stop := Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
+	stop := check.Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
 	if code != 0 {
 		stop.Cause = fmt.Sprintf("the child process of life %d exited with the code %d; its stderr: %s", i, code, strings.TrimSpace(stderr.String()))
 		return stop, nil, nil

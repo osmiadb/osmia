@@ -6,38 +6,22 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // skipKinds returns the kinds of the statements of steps (skipKindOf).
-func skipKinds(steps []Step) []int {
+func skipKinds(steps []history.Step) []int {
 	var out []int
 	for _, st := range steps {
-		if k := skipKindOf(st.SQL); k != skipNone {
+		if k := check.SkipKindOf(st.SQL); k != check.SkipNone {
 			out = append(out, k)
 		}
 	}
 	return out
-}
-
-// skipAnswer returns the results of the statements of steps that a server
-// gives when each statement with ON ROW ERROR SKIP writes and returns its
-// input row 0 and skips its input row 1, with or without errs.
-func skipAnswer(steps []Step, errs bool) []StepResult {
-	res := make([]StepResult, len(steps))
-	for j, st := range steps {
-		res[j].Count = 1
-		if skipKindOf(st.SQL) == skipNone {
-			continue
-		}
-		res[j].Rows, res[j].ReturnedRowIndices = [][]Value{{Int64Value(1)}}, []uint32{0}
-		if errs {
-			res[j].RowErrors = []RowError{{RowIndex: 1, Reason: reasons.CheckViolation.Reason(), Metadata: map[string]string{reasons.MetadataConstraint.Name(): "c"}}}
-		}
-	}
-	return res
 }
 
 // TestSkipMixOpsCombineATableAnEventAndADeadLetter checks the combined
@@ -51,7 +35,7 @@ func skipAnswer(steps []Step, errs bool) []StepResult {
 func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 	combined := func(op txOp) bool {
 		kinds := skipKinds(op.steps)
-		return len(kinds) >= 3 && slices.Equal(kinds[:3], []int{skipTable, skipEvent, skipDeadLetter})
+		return len(kinds) >= 3 && slices.Equal(kinds[:3], []int{check.SkipTable, check.SkipEvent, check.SkipDeadLetter})
 	}
 	for _, seed := range []Seed{1, 2, 3, 37} {
 		l := newTxLoad(seed)
@@ -74,7 +58,7 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 						t.Errorf("seed %d: the dry run %v has a marker", seed, op.steps)
 					}
 				case op.commitSteps > 0:
-					if skipKindOf(op.steps[len(op.steps)-op.commitSteps].SQL) == skipNone && skipKindOf(op.steps[len(op.steps)-2].SQL) == skipNone {
+					if check.SkipKindOf(op.steps[len(op.steps)-op.commitSteps].SQL) == check.SkipNone && check.SkipKindOf(op.steps[len(op.steps)-2].SQL) == check.SkipNone {
 						t.Errorf("seed %d: the Transaction has no statement with ON ROW ERROR SKIP in CommitTx.steps", seed)
 					}
 					modes[skipMixCommitSteps]++
@@ -111,70 +95,6 @@ func TestSkipMixOpsCombineATableAnEventAndADeadLetter(t *testing.T) {
 	}
 }
 
-// TestCountSkipScenesCountsTheSkipsOfTheHistory checks the scenes of ON ROW
-// ERROR SKIP that countSkipScenes counts from the answers of the combined
-// requests of a load, and that it counts none for requests that skipped no
-// row, that rolled back, or that failed otherwise.
-func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
-	_, p := newTxLoadWithPlanner(Seed(1))
-	rng := rand.New(rand.NewPCG(1, 2))
-	keyed := p.skipMixOp(rng, skipMixKeyed)[0]
-	tx := p.skipMixOp(rng, skipMixCommitSteps)[0]
-	dry := p.skipMixOp(rng, skipMixDryRun)[0]
-	opOf := func(op txOp, method string, o Outcome, reason string, errs bool, edit func(*Request, *Response)) Op {
-		req := &Request{Method: method, Tenant: op.tenant, Steps: op.steps, DryRun: op.dryRun, CommitSteps: op.commitSteps}
-		res := &Response{Results: skipAnswer(op.steps, errs)}
-		if edit != nil {
-			edit(req, res)
-		}
-		if o != OK {
-			res = nil
-		}
-		return Op{Request: req, Outcome: o, Reason: reason, Response: res}
-	}
-	rowScenes := map[int]string{skipTable: SceneSkipTableRows, skipEvent: SceneSkipEventRows, skipDeadLetter: SceneSkipDeadLetterRows}
-	rowsOf := func(op txOp, extra Scenes) Scenes {
-		s := Scenes{SceneSkipCombined: 1}
-		for _, st := range op.steps {
-			if k := skipKindOf(st.SQL); k != skipNone && strings.Contains(st.SQL, " RETURNING ") {
-				s[rowScenes[k]]++
-			}
-		}
-		s.Add(extra)
-		return s
-	}
-	for _, tc := range []struct {
-		name string
-		op   Op
-		want Scenes
-	}{
-		{"a committed batch", opOf(keyed, MethodExecuteTx, OK, "", true, nil), rowsOf(keyed, nil)},
-		{"a replayed answer", opOf(keyed, MethodExecuteTx, OK, "", true, func(_ *Request, res *Response) { res.Replayed = true }), rowsOf(keyed, Scenes{SceneSkipReplayed: 1})},
-		{"a Transaction with CommitTx.steps", opOf(tx, MethodTransaction, OK, "", true, nil), rowsOf(tx, Scenes{SceneSkipCommitSteps: 1})},
-		{"a dry run", opOf(dry, MethodExecuteTx, OK, "", true, nil), Scenes{SceneSkipDryRun: 1}},
-		{"a batch that skipped no row", opOf(keyed, MethodExecuteTx, OK, "", false, nil), Scenes{}},
-		{"a batch without RETURNING", opOf(keyed, MethodExecuteTx, OK, "", true, func(_ *Request, res *Response) {
-			for j := range res.Results {
-				res.Results[j].ReturnedRowIndices = nil
-			}
-		}), Scenes{SceneSkipCombined: 1}},
-		{"a Transaction that rolled back", func() Op {
-			op := opOf(tx, MethodTransaction, OK, "", true, nil)
-			op.Finish = FinishRollback
-			return op
-		}(), Scenes{}},
-		{"a batch that failed with ASSERTION_FAILED", opOf(keyed, MethodExecuteTx, Fail, reasons.AssertionFailed.Reason(), false, nil), Scenes{SceneSkipAssertionFailed: 1}},
-		{"a batch that failed otherwise", opOf(keyed, MethodExecuteTx, Fail, reasons.BufferFull.Reason(), false, nil), Scenes{}},
-	} {
-		got := countSkipScenes([]Op{tc.op})
-		for _, name := range SkipSceneNames {
-			if name != SceneSkipSQLCLI && got[name] != tc.want[name] {
-				t.Errorf("%s: the scene %s counted %d times, want %d", tc.name, name, got[name], tc.want[name])
-			}
-		}
-	}
-}
-
 // TestSQLSkipStatementsAreATableAnEventAndADeadLetter checks the statements
 // of the run of osmia sql: each parses, has ON ROW ERROR SKIP, and they are
 // an INSERT into a table, an EMIT, and an INSERT INTO dead_letters(), whose
@@ -186,9 +106,9 @@ func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
 		if _, err := syntax.Parse(sql); err != nil {
 			t.Errorf("the statement %q does not parse: %v", sql, err)
 		}
-		kinds = append(kinds, skipKindOf(sql))
+		kinds = append(kinds, check.SkipKindOf(sql))
 	}
-	if want := []int{skipTable, skipEvent, skipDeadLetter}; !slices.Equal(kinds, want) {
+	if want := []int{check.SkipTable, check.SkipEvent, check.SkipDeadLetter}; !slices.Equal(kinds, want) {
 		t.Errorf("the statements are of the kinds %v, want %v", kinds, want)
 	}
 	p, err := syntax.Parse(sqls[0])
@@ -201,52 +121,90 @@ func TestSQLSkipStatementsAreATableAnEventAndADeadLetter(t *testing.T) {
 		if !ok {
 			t.Fatalf("the INSERT writes w = %v, want a literal", row[1])
 		}
-		if m, ok := writerMarker(lit.Text); !ok || m != sqlSkipCLIMarkers+1 {
+		if m, ok := check.WriterMarker(lit.Text); !ok || m != sqlSkipCLIMarkers+1 {
 			t.Errorf("the INSERT writes w = %q, want the writer of the marker %d", lit.Text, sqlSkipCLIMarkers+1)
 		}
 	}
 }
 
-// TestAlterEmitsLeaveOutTheRowsThatSkipFails checks the events that the
-// checks want of an EMIT with ON ROW ERROR SKIP to an object of the changes:
-// the event of each row that the definition before the commit allows, and
-// none of a row that fails on it, here a CAST of the marker of the names of
-// the events. Without ON ROW ERROR SKIP, the failing row fails the whole
-// EMIT.
-func TestAlterEmitsLeaveOutTheRowsThatSkipFails(t *testing.T) {
-	d := eventsDefOf(t, evTestID, "CREATE STREAM alt_ev_t (k INT64, w STRING, v Nullable(STRING) DEFAULT 'x')")
-	params := []Value{Int64Value(7), StringValue("m1"), StringValue(markerEventName + "-k"), StringValue("m1")}
+// skipAnswer returns the results of the statements of steps that a server
+// gives when each statement with ON ROW ERROR SKIP writes and returns its
+// input row 0 and skips its input row 1, with or without errs.
+func skipAnswer(steps []history.Step, errs bool) []history.StepResult {
+	res := make([]history.StepResult, len(steps))
+	for j, st := range steps {
+		res[j].Count = 1
+		if check.SkipKindOf(st.SQL) == check.SkipNone {
+			continue
+		}
+		res[j].Rows, res[j].ReturnedRowIndices = [][]history.Value{{history.Int64Value(1)}}, []uint32{0}
+		if errs {
+			res[j].RowErrors = []history.RowError{{RowIndex: 1, Reason: reasons.CheckViolation.Reason(), Metadata: map[string]string{reasons.MetadataConstraint.Name(): "c"}}}
+		}
+	}
+	return res
+}
+
+// TestCountSkipScenesCountsTheSkipsOfTheHistory checks the scenes of ON ROW
+// ERROR SKIP that countSkipScenes counts from the answers of the combined
+// requests of a load, and that it counts none for requests that skipped no
+// row, that rolled back, or that failed otherwise.
+func TestCountSkipScenesCountsTheSkipsOfTheHistory(t *testing.T) {
+	_, p := newTxLoadWithPlanner(Seed(1))
+	rng := rand.New(rand.NewPCG(1, 2))
+	keyed := p.skipMixOp(rng, skipMixKeyed)[0]
+	tx := p.skipMixOp(rng, skipMixCommitSteps)[0]
+	dry := p.skipMixOp(rng, skipMixDryRun)[0]
+	opOf := func(op txOp, method string, o history.Outcome, reason string, errs bool, edit func(*history.Request, *history.Response)) history.Op {
+		req := &history.Request{Method: method, Tenant: op.tenant, Steps: op.steps, DryRun: op.dryRun, CommitSteps: op.commitSteps}
+		res := &history.Response{Results: skipAnswer(op.steps, errs)}
+		if edit != nil {
+			edit(req, res)
+		}
+		if o != history.OK {
+			res = nil
+		}
+		return history.Op{Request: req, Outcome: o, Reason: reason, Response: res}
+	}
+	rowScenes := map[int]string{check.SkipTable: check.SceneSkipTableRows, check.SkipEvent: check.SceneSkipEventRows, check.SkipDeadLetter: check.SceneSkipDeadLetterRows}
+	rowsOf := func(op txOp, extra check.Scenes) check.Scenes {
+		s := check.Scenes{check.SceneSkipCombined: 1}
+		for _, st := range op.steps {
+			if k := check.SkipKindOf(st.SQL); k != check.SkipNone && strings.Contains(st.SQL, " RETURNING ") {
+				s[rowScenes[k]]++
+			}
+		}
+		s.Add(extra)
+		return s
+	}
 	for _, tc := range []struct {
-		sql      string
-		payloads int
-		fails    bool
+		name string
+		op   history.Op
+		want check.Scenes
 	}{
-		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP", 1, false},
-		{"EMIT INTO alt_ev_t (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4)", 1, true},
+		{"a committed batch", opOf(keyed, history.MethodExecuteTx, history.OK, "", true, nil), rowsOf(keyed, nil)},
+		{"a replayed answer", opOf(keyed, history.MethodExecuteTx, history.OK, "", true, func(_ *history.Request, res *history.Response) { res.Replayed = true }), rowsOf(keyed, check.Scenes{check.SceneSkipReplayed: 1})},
+		{"a Transaction with CommitTx.steps", opOf(tx, history.MethodTransaction, history.OK, "", true, nil), rowsOf(tx, check.Scenes{check.SceneSkipCommitSteps: 1})},
+		{"a dry run", opOf(dry, history.MethodExecuteTx, history.OK, "", true, nil), check.Scenes{check.SceneSkipDryRun: 1}},
+		{"a batch that skipped no row", opOf(keyed, history.MethodExecuteTx, history.OK, "", false, nil), check.Scenes{}},
+		{"a batch without RETURNING", opOf(keyed, history.MethodExecuteTx, history.OK, "", true, func(_ *history.Request, res *history.Response) {
+			for j := range res.Results {
+				res.Results[j].ReturnedRowIndices = nil
+			}
+		}), check.Scenes{check.SceneSkipCombined: 1}},
+		{"a Transaction that rolled back", func() history.Op {
+			op := opOf(tx, history.MethodTransaction, history.OK, "", true, nil)
+			op.Finish = history.FinishRollback
+			return op
+		}(), check.Scenes{}},
+		{"a batch that failed with ASSERTION_FAILED", opOf(keyed, history.MethodExecuteTx, history.Fail, reasons.AssertionFailed.Reason(), false, nil), check.Scenes{check.SceneSkipAssertionFailed: 1}},
+		{"a batch that failed otherwise", opOf(keyed, history.MethodExecuteTx, history.Fail, reasons.BufferFull.Reason(), false, nil), check.Scenes{}},
 	} {
-		c := &txChecker{model: newTxModel(), streams: newStreamChecker(), scenes: Scenes{}, committed: map[int][]logentry.LSN{0: {3}}}
-		c.model.events.versions[evTestID] = []eventVersion{{lsn: 1, def: d, table: eventTable(evTestID, d.schema())}}
-		c.model.events.named = []eventName{{name: "alt_ev_t", id: evTestID, from: 1}}
-		c.ops = []Op{{Request: &Request{Method: MethodExecuteTx, Steps: []Step{{SQL: tc.sql, Params: params}}}}}
-		p, perr := syntax.Parse(tc.sql)
-		if perr != nil {
-			t.Fatal(perr)
-		}
-		s := p.Statement.(*syntax.Emit)
-		w, err := emitOf(s, params)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := c.alterEmits(0, 0, w, s, params)
-		if err != nil {
-			t.Fatalf("%s: %v", tc.sql, err)
-		}
-		if len(got) != tc.payloads {
-			t.Fatalf("%s: alterEmits gives %d events, want %d", tc.sql, len(got), tc.payloads)
-		}
-		failed := strings.HasPrefix(got[0].payload, "<an EMIT that fails")
-		if failed != tc.fails || !tc.fails && (!got[0].vis.skips || got[0].vis.row != 0 || !strings.Contains(got[0].payload, "m1")) {
-			t.Errorf("%s: alterEmits gives the event %+v, want one that fails: %t", tc.sql, got[0], tc.fails)
+		got := check.CountSkipScenes([]history.Op{tc.op})
+		for _, name := range check.SkipSceneNames {
+			if name != check.SceneSkipSQLCLI && got[name] != tc.want[name] {
+				t.Errorf("%s: the scene %s counted %d times, want %d", tc.name, name, got[name], tc.want[name])
+			}
 		}
 	}
 }

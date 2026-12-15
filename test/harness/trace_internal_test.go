@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -96,7 +98,7 @@ func TestRecorderReportsAFailedWriteOfTheHistory(t *testing.T) {
 	if _, err := r.start(0, logentry.Entry{}); !errors.Is(err, errSink) {
 		t.Errorf("start with a sink that fails returned %v, want %v", err, errSink)
 	}
-	r.end(0, 0, OK, 1, nil)
+	r.end(0, 0, history.OK, 1, nil)
 	if err := r.err(); !errors.Is(err, errSink) {
 		t.Errorf("the recorder kept %v, want %v", err, errSink)
 	}

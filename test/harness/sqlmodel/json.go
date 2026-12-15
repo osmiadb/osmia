@@ -324,7 +324,7 @@ func jsonOf(v Value) (*jnode, error) {
 		}
 		return &jnode{kind: 'f', raw: "false"}, nil
 	}
-	return nil, notRunForm("a JSON value of the kind %s", kindOf(v))
+	return nil, NotRunForm("a JSON value of the kind %s", KindOf(v))
 }
 
 // The types of the results of JSON.
@@ -338,7 +338,7 @@ var (
 // arguments.
 func (ev *evaluator) jsonArgs(args []syntax.Expr, n int) ([]outcome, error) {
 	if len(args) != n {
-		return nil, notRunForm("a function of JSON with %d arguments, and it takes %d", len(args), n)
+		return nil, NotRunForm("a function of JSON with %d arguments, and it takes %d", len(args), n)
 	}
 	out := make([]outcome, n)
 	for i, a := range args {
@@ -355,7 +355,7 @@ func (ev *evaluator) jsonArgs(args []syntax.Expr, n int) ([]outcome, error) {
 		}
 	}
 	if k := out[0].t.Kind(); k != types.JSON && k != 0 {
-		return nil, notRunForm("a function of JSON on %s", out[0].t)
+		return nil, NotRunForm("a function of JSON on %s", out[0].t)
 	}
 	return out, nil
 }
@@ -502,7 +502,7 @@ func jsonRemoveFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, e
 // jsonContainsFunc is json_contains(doc, candidate).
 func jsonContainsFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) != 2 {
-		return outcome{}, notRunForm("json_contains with %d arguments", len(args))
+		return outcome{}, NotRunForm("json_contains with %d arguments", len(args))
 	}
 	xs := make([]outcome, 2)
 	for i, a := range args {
@@ -511,7 +511,7 @@ func jsonContainsFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome,
 			return outcome{}, err
 		}
 		if k := xs[i].t.Kind(); k != types.JSON && k != 0 {
-			return outcome{}, notRunForm("json_contains of %s", xs[i].t)
+			return outcome{}, NotRunForm("json_contains of %s", xs[i].t)
 		}
 	}
 	return strict(boolType, history.NullValue(), xs, func(vs []Value) outcome {
@@ -533,7 +533,7 @@ func jsonContainsFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome,
 func jsonBuildFunc(object bool) exprFunc {
 	return func(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		if object && len(args)%2 != 0 {
-			return outcome{}, notRunForm("json_object with %d arguments", len(args))
+			return outcome{}, NotRunForm("json_object with %d arguments", len(args))
 		}
 		out := outcome{t: jsonType, ok: true}
 		vs := make([]Value, len(args))
@@ -591,10 +591,10 @@ func jsonBuildFunc(object bool) exprFunc {
 func (ev *evaluator) jsonStep(x outcome, s syntax.Step) (outcome, error) {
 	lit, ok := s.Y.(*syntax.Literal)
 	if !ok || lit.Kind != syntax.LiteralString {
-		return outcome{}, notRunForm("a right operand of -> that is not a string literal")
+		return outcome{}, NotRunForm("a right operand of -> that is not a string literal")
 	}
 	if k := x.t.Kind(); k != types.JSON && k != 0 {
-		return outcome{}, notRunForm("-> of %s", x.t)
+		return outcome{}, NotRunForm("-> of %s", x.t)
 	}
 	return jsonKey(x, lit.Text, s.Op == syntax.OpJSONText), nil
 }

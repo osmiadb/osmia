@@ -14,6 +14,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
@@ -63,7 +67,7 @@ type sqlFront struct {
 	// each statement that the server answered, in their order, and err the
 	// failure of the harness while it sent a statement.
 	markers int64
-	errs    [][]RowError
+	errs    [][]history.RowError
 	err     error
 }
 
@@ -73,19 +77,19 @@ type sqlFront struct {
 func (f *sqlFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	steps := make([]Step, 0, len(req.GetSteps())+1)
+	steps := make([]history.Step, 0, len(req.GetSteps())+1)
 	for _, st := range req.GetSteps() {
-		steps = append(steps, Step{SQL: st.GetSql()})
+		steps = append(steps, history.Step{SQL: st.GetSql()})
 	}
 	f.markers++
 	tn := dlqTenantRef(req.GetTenant())
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: append(steps, markerStepIn(tn, f.markers))}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: append(steps, check.MarkerStepIn(tn, f.markers))}
 	o, reason, res, err := f.client.sendOp(f.ctx, f.life, sqlSkipCLIWorker, op, f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)
 		return nil, connect.NewError(connect.CodeInternal, err.Error())
 	}
-	if o != OK || res == nil || len(res.Results) != len(op.steps) {
+	if o != history.OK || res == nil || len(res.Results) != len(op.steps) {
 		return nil, connect.NewError(connect.CodeUnavailable, fmt.Sprintf("the statement ended with the outcome %s and the reason %q", o, reason))
 	}
 	out := &osmiav1.ExecuteTxResponse{}
@@ -110,12 +114,12 @@ func sqlSkipStatements(base int64, table string) []string {
 	w := func(k int64) string { return *writerValue(base + k).String }
 	key := func(k int64, row int) int64 { return uniqueKeys + (base+k)*rowsPerBatch + int64(row) }
 	payload := func(k int64, n int) string {
-		return fmt.Sprintf("X'%x'", eventTag(base+k, n)+"cli")
+		return fmt.Sprintf("X'%x'", check.EventTag(base+k, n)+"cli")
 	}
 	return []string{
 		fmt.Sprintf("INSERT INTO %s %s VALUES (%d, '%s', NULL, %d), (%d, '%s', NULL, NULL) ON ROW ERROR SKIP", table, insertColumns, key(1, 0), w(1), startAmount, key(1, 1), w(1)),
 		fmt.Sprintf("EMIT INTO ev_keep (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", eventTypes[0], payload(2, 0), eventTypes[0], payload(2, 1)),
-		fmt.Sprintf("INSERT INTO dead_letters(%s) (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", cwFanName, cwJobType, payload(3, 0), cwJobType, payload(3, 1)),
+		fmt.Sprintf("INSERT INTO dead_letters(%s) (type, payload, n) VALUES ('%s', %s, 1), ('%s', %s, -1) ON ROW ERROR SKIP", check.CwFanName, check.CwJobType, payload(3, 0), check.CwJobType, payload(3, 1)),
 	}
 }
 
@@ -133,8 +137,8 @@ type cliRowError struct {
 // front server that records its statements in rec. It returns whether the
 // command wrote a RowError, the violations of its exit code and of the
 // lines of its standard error, and an error when the harness failed.
-func runSQLSkipCLI(ctx context.Context, addr string, plan txLoad, rec *recorder, life int) (wrote bool, vs []Violation, err error) {
-	client, err := newServerClient(addr, EntryGRPC)
+func runSQLSkipCLI(ctx context.Context, addr string, plan txLoad, rec *recorder, life int) (wrote bool, vs []history.Violation, err error) {
+	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return false, nil, err
 	}
@@ -151,7 +155,7 @@ func runSQLSkipCLI(ctx context.Context, addr string, plan txLoad, rec *recorder,
 	srv.Config.Protocols = &protocols
 	srv.Start()
 	defer srv.Close()
-	args := []string{"sql", "--addr", srv.Listener.Addr().String(), "--format", "json", "--tenant", tenantTypeName + ":" + plan.tenants[0], "-c", strings.Join(sqlSkipStatements(base, plan.tenantTables[0]), "; ")}
+	args := []string{"sql", "--addr", srv.Listener.Addr().String(), "--format", "json", "--tenant", sqlmodel.TenantTypeName + ":" + plan.tenants[0], "-c", strings.Join(sqlSkipStatements(base, plan.tenantTables[0]), "; ")}
 	var stdout, stderr bytes.Buffer
 	code := cli.Run(ctx, args, cli.IO{
 		Stdin: strings.NewReader(""), Stdout: &stdout, Stderr: &stderr,
@@ -164,26 +168,26 @@ func runSQLSkipCLI(ctx context.Context, addr string, plan txLoad, rec *recorder,
 		return false, nil, ferr
 	}
 	add := func(format string, args ...any) {
-		vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-3", Message: fmt.Sprintf(format, args...)})
+		vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-3", Message: fmt.Sprintf(format, args...)})
 	}
 	if code != clidefs.ExitCode0 {
 		add("osmia sql with ON ROW ERROR SKIP exited with the code %d, want 0 (stderr: %q)", code.Code(), strings.TrimSpace(stderr.String()))
 		return false, vs, nil
 	}
-	var want []RowError
+	var want []history.RowError
 	for _, es := range errs {
 		want = append(want, es...)
 	}
-	var got []RowError
+	var got []history.RowError
 	for line := range strings.Lines(stderr.String()) {
 		var re cliRowError
 		if err := json.Unmarshal([]byte(line), &re); err != nil {
 			add("osmia sql with ON ROW ERROR SKIP wrote a line on its standard error that is no RowError: %q: %v", strings.TrimSpace(line), err)
 			return false, vs, nil
 		}
-		got = append(got, RowError(re))
+		got = append(got, history.RowError(re))
 	}
-	if !slices.EqualFunc(got, want, func(a, b RowError) bool {
+	if !slices.EqualFunc(got, want, func(a, b history.RowError) bool {
 		return a.RowIndex == b.RowIndex && a.Reason == b.Reason && a.Message == b.Message && maps.Equal(a.Metadata, b.Metadata)
 	}) {
 		add("osmia sql with ON ROW ERROR SKIP wrote the RowErrors %+v on its standard error, and the server answered the RowErrors %+v", got, want)

@@ -13,6 +13,10 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -96,7 +100,7 @@ type probeStats struct {
 // with a rewound clock (-5s behind maxLeaderTime), calls Lead, runs all five
 // post-recovery continuation probes, closes with a clean re-checkpoint, and
 // verifies AppliedLSN <= CommittedLSN across all shards.
-func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *vfs.Mem, lsns crashLSNs, liveLayers map[string]Model) ([]Violation, probeStats) {
+func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *vfs.Mem, lsns crashLSNs, liveLayers map[string]history.Model) ([]history.Violation, probeStats) {
 	var stats probeStats
 	stats.runs = 1
 	probeDisk := baseDisk.Clone()
@@ -126,7 +130,7 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 		Stop:  stopFn,
 	})
 	if err != nil {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("node.Open failed after crash: %v", err)}), stats
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Open failed after crash: %v", err)}), stats
 	}
 	closed := false
 	defer func() {
@@ -152,10 +156,10 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 
 	lead, err := n.Lead(ctx)
 	if err != nil {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("node.Lead failed after crash: %v", err)}), stats
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Lead failed after crash: %v", err)}), stats
 	}
 
-	var vs []Violation
+	var vs []history.Violation
 
 	// Probe 1: Meta-ahead checkpoint -> CatalogSyncer.syncFromDiff convergence,
 	// dropped table/column/index/stream/consumer span absence, and post-restart
@@ -199,18 +203,18 @@ func probeCatalogConvergence(
 	n *node.Node,
 	lead *queryprocessor.Processor,
 	sc *serverScenario,
-	liveLayers map[string]Model,
-) (logentry.LSN, map[catalog.ObjectID]catalog.Descriptor, map[string]catalog.ObjectID, []Violation) {
-	var vs []Violation
+	liveLayers map[string]history.Model,
+) (logentry.LSN, map[catalog.ObjectID]catalog.Descriptor, map[string]catalog.ObjectID, []history.Violation) {
+	var vs []history.Violation
 	metaV, err := n.ShardMachine(shardmap.MetaID).Views().View()
 	if err != nil {
-		return 0, nil, nil, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open meta view after node.Lead: %v", err)})
+		return 0, nil, nil, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open meta view after node.Lead: %v", err)})
 	}
 	metaVer := metaV.CatalogVersion()
 	metaDescs, metaNames, err := readCatalogFromView(metaV)
 	err = errors.Join(err, metaV.Close())
 	if err != nil {
-		return metaVer, nil, nil, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("read meta catalog after node.Lead: %v", err)})
+		return metaVer, nil, nil, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("read meta catalog after node.Lead: %v", err)})
 	}
 
 	for _, sid := range sc.shardIDs {
@@ -219,11 +223,11 @@ func probeCatalogConvergence(
 		}
 		v, verr := n.ShardMachine(sid).Views().View()
 		if verr != nil {
-			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open shard %q view after node.Lead: %v", sid, verr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open shard %q view after node.Lead: %v", sid, verr)})...)
 			continue
 		}
 		if gotVer := v.CatalogVersion(); gotVer != metaVer {
-			vs = append(vs, shardViolation("SH-3", "after node.Lead shard %q catalog version is %d, want meta version %d", sid, gotVer, metaVer))
+			vs = append(vs, check.ShardViolation("SH-3", "after node.Lead shard %q catalog version is %d, want meta version %d", sid, gotVer, metaVer))
 		}
 
 		// Compare every pre-crash descriptor present on sid against Meta's
@@ -241,50 +245,50 @@ func probeCatalogConvergence(
 			if okOld && okNew {
 				dropped, derr := catalog.DroppedSpans(oldTbl, newTbl)
 				if derr != nil {
-					vs = append(vs, shardViolation("SH-3", "compute dropped spans for altered table %d on shard %q: %v", newTbl.ID, sid, derr))
+					vs = append(vs, check.ShardViolation("SH-3", "compute dropped spans for altered table %d on shard %q: %v", newTbl.ID, sid, derr))
 					continue
 				}
 				for _, sp := range dropped {
 					has, herr := viewHasKeyInSpan(v, sp)
 					if herr != nil {
-						vs = append(vs, shardViolation("SH-3", "scan dropped span of table %d on shard %q: %v", newTbl.ID, sid, herr))
+						vs = append(vs, check.ShardViolation("SH-3", "scan dropped span of table %d on shard %q: %v", newTbl.ID, sid, herr))
 					} else if has {
-						vs = append(vs, shardViolation("SH-3", "shard %q still holds key in dropped column/index span of altered table %d after node.Lead", sid, newTbl.ID))
+						vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds key in dropped column/index span of altered table %d after node.Lead", sid, newTbl.ID))
 					}
 				}
 			}
 		}
 
 		if cerr := v.Close(); cerr != nil {
-			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q view after Probe 1: %v", sid, cerr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q view after Probe 1: %v", sid, cerr)})...)
 		}
 	}
 
 	if _, ok := metaNames["t0"]; ok {
 		var rows probeRows
 		if err := lead.Query(ctx, tenant.Key{}, "SELECT count(*) FROM t0", nil, &rows); err != nil {
-			vs = append(vs, shardViolation("SH-3", "post-restart SELECT on t0 failed: %v", err))
+			vs = append(vs, check.ShardViolation("SH-3", "post-restart SELECT on t0 failed: %v", err))
 		}
 		if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900001, 'probe1', true, 1)"},
 		}, nil, nil); err != nil {
-			vs = append(vs, shardViolation("SH-3", "post-restart INSERT on t0 failed: %v", err))
+			vs = append(vs, check.ShardViolation("SH-3", "post-restart INSERT on t0 failed: %v", err))
 		}
 	}
 
 	return metaVer, metaDescs, metaNames, vs
 }
 
-func checkDroppedObjectAbsent(v *statemachine.View, sid string, d catalog.Descriptor) []Violation {
-	var vs []Violation
+func checkDroppedObjectAbsent(v *statemachine.View, sid string, d catalog.Descriptor) []history.Violation {
+	var vs []history.Violation
 	switch obj := d.(type) {
 	case *catalog.Table:
 		for _, sp := range catalog.TableSpans(obj.ID) {
 			has, err := viewHasKeyInSpan(v, sp)
 			if err != nil {
-				vs = append(vs, shardViolation("SH-3", "scan dropped table %d span on shard %q: %v", obj.ID, sid, err))
+				vs = append(vs, check.ShardViolation("SH-3", "scan dropped table %d span on shard %q: %v", obj.ID, sid, err))
 			} else if has {
-				vs = append(vs, shardViolation("SH-3", "shard %q still holds data for dropped table %d after node.Lead", sid, obj.ID))
+				vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds data for dropped table %d after node.Lead", sid, obj.ID))
 				break
 			}
 		}
@@ -296,23 +300,23 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid string, d catalog.Descri
 		for _, sp := range spans {
 			has, err := viewHasKeyInSpan(v, sp)
 			if err != nil {
-				vs = append(vs, shardViolation("SH-3", "scan dropped stream %d span on shard %q: %v", obj.ID, sid, err))
+				vs = append(vs, check.ShardViolation("SH-3", "scan dropped stream %d span on shard %q: %v", obj.ID, sid, err))
 			} else if has {
-				vs = append(vs, shardViolation("SH-3", "shard %q still holds KV keys for dropped stream %d after node.Lead", sid, obj.ID))
+				vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds KV keys for dropped stream %d after node.Lead", sid, obj.ID))
 				break
 			}
 		}
 		if _, ok, err := v.StreamRoot(logentry.StreamID(obj.ID)); err != nil {
-			vs = append(vs, shardViolation("SH-3", "read StreamRoot for dropped stream %d on shard %q: %v", obj.ID, sid, err))
+			vs = append(vs, check.ShardViolation("SH-3", "read StreamRoot for dropped stream %d on shard %q: %v", obj.ID, sid, err))
 		} else if ok {
-			vs = append(vs, shardViolation("SH-3", "shard %q still holds Stream Store root for dropped stream %d after node.Lead", sid, obj.ID))
+			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds Stream Store root for dropped stream %d after node.Lead", sid, obj.ID))
 		}
 	case *catalog.Consumer:
 		sp := keyspace.ConsumerStateGroupSpan(uint64(obj.ID))
 		if has, err := viewHasKeyInSpan(v, sp); err != nil {
-			vs = append(vs, shardViolation("SH-3", "scan dropped consumer %d span on shard %q: %v", obj.ID, sid, err))
+			vs = append(vs, check.ShardViolation("SH-3", "scan dropped consumer %d span on shard %q: %v", obj.ID, sid, err))
 		} else if has {
-			vs = append(vs, shardViolation("SH-3", "shard %q still holds state for dropped consumer %d after node.Lead", sid, obj.ID))
+			vs = append(vs, check.ShardViolation("SH-3", "shard %q still holds state for dropped consumer %d after node.Lead", sid, obj.ID))
 		}
 	}
 	return vs
@@ -358,7 +362,7 @@ func readCatalogFromView(v *statemachine.View) (map[catalog.ObjectID]catalog.Des
 	return descs, names, nil
 }
 
-func decodeModelDescriptors(m Model) map[catalog.ObjectID]catalog.Descriptor {
+func decodeModelDescriptors(m history.Model) map[catalog.ObjectID]catalog.Descriptor {
 	tag := keys.Descriptor.Tag()
 	out := map[catalog.ObjectID]catalog.Descriptor{}
 	for k, val := range m.Tables {
@@ -385,8 +389,8 @@ func probeMultiShardRecovery(
 	lead *queryprocessor.Processor,
 	sc *serverScenario,
 	metaNames map[string]catalog.ObjectID,
-) []Violation {
-	var vs []Violation
+) []history.Violation {
+	var vs []history.Violation
 	if _, hasT0 := metaNames["t0"]; !hasT0 {
 		return nil
 	}
@@ -395,23 +399,23 @@ func probeMultiShardRecovery(
 	}
 	var cross probeRows
 	if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT count(*) FROM tn0", nil, &cross); err != nil {
-		vs = append(vs, shardViolation("SH-3", "cross-shard Query on tn0 failed after restart: %v", err))
+		vs = append(vs, check.ShardViolation("SH-3", "cross-shard Query on tn0 failed after restart: %v", err))
 	}
 	if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 		{SQL: "SELECT count(*) FROM t0"},
 		{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900002, 'probe2', false, 2)"},
 	}, nil, nil); err != nil {
-		vs = append(vs, shardViolation("SH-3", "shard_0 read/write ExecuteTx failed after restart: %v", err))
+		vs = append(vs, check.ShardViolation("SH-3", "shard_0 read/write ExecuteTx failed after restart: %v", err))
 	}
-	tn, err := tenant.Parse(tenantType, sc.tenants[0], "the tenant ID")
+	tn, err := tenant.Parse(sqlmodel.TenantType, sc.tenants[0], "the tenant ID")
 	if err != nil {
-		return append(vs, shardViolation("SH-3", "parse probe tenant %q: %v", sc.tenants[0], err))
+		return append(vs, check.ShardViolation("SH-3", "parse probe tenant %q: %v", sc.tenants[0], err))
 	}
 	if _, err := executeTx(lead, ctx, tn, []queryprocessor.Step{
 		{SQL: "SELECT count(*) FROM tn0"},
 		{SQL: "INSERT INTO tn0 (k, w, b, n) VALUES (900002, 'probe2', true, 2)"},
 	}, nil, nil); err != nil {
-		vs = append(vs, shardViolation("SH-3", "tenant-shard read/write ExecuteTx on tn0 failed after restart: %v", err))
+		vs = append(vs, check.ShardViolation("SH-3", "tenant-shard read/write ExecuteTx on tn0 failed after restart: %v", err))
 	}
 	return vs
 }
@@ -426,29 +430,29 @@ func probeMonotonicityAndCounters(
 	lead *queryprocessor.Processor,
 	sc *serverScenario,
 	maxLT time.Time,
-	liveLayers map[string]Model,
+	liveLayers map[string]history.Model,
 	metaDescs map[catalog.ObjectID]catalog.Descriptor,
 	metaNames map[string]catalog.ObjectID,
-) []Violation {
-	var vs []Violation
+) []history.Violation {
+	var vs []history.Violation
 
 	// 1. NOW() and uuidv7() under rewound clock.
 	res, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 		{SQL: "SELECT NOW(), uuidv7(), uuidv7()"},
 	}, nil, nil)
 	if err != nil {
-		return append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("probe SELECT NOW(), uuidv7(), uuidv7() failed: %v", err)})
+		return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("probe SELECT NOW(), uuidv7(), uuidv7() failed: %v", err)})
 	}
 	if len(res) != 1 || len(res[0].Rows) != 1 || len(res[0].Rows[0]) != 3 {
-		return append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: "probe SELECT NOW(), uuidv7(), uuidv7() returned unexpected row shape"})
+		return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-7", Message: "probe SELECT NOW(), uuidv7(), uuidv7() returned unexpected row shape"})
 	}
 	row := res[0].Rows[0]
 	gotNowMicros := row[0].AsTimestamp().Micros()
 	u1 := row[1].AsUUID()
 	u2 := row[2].AsUUID()
 	if !maxLT.IsZero() && gotNowMicros < maxLT.UnixMicro() {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-7",
 			Message:   fmt.Sprintf("post-restart NOW() went backwards under rewound clock: got %d us, want >= %d us", gotNowMicros, maxLT.UnixMicro()),
 		})
@@ -457,30 +461,30 @@ func probeMonotonicityAndCounters(
 		u1Millis := uuidV7Millis(u1)
 		wantMillis := uint64(maxLT.UnixMilli())
 		if u1Millis <= wantMillis {
-			vs = append(vs, Violation{
-				Check:     CheckNameHistory,
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
 				Invariant: "TX-7",
 				Message:   fmt.Sprintf("post-restart uuidv7() millisecond %d did not advance past maxLeaderTime millisecond %d", u1Millis, wantMillis),
 			})
 		}
 	}
 	if bytes.Compare(u2[:], u1[:]) <= 0 {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-7",
 			Message:   fmt.Sprintf("consecutive post-restart uuidv7() values not strictly increasing: %s <= %s", u2, u1),
 		})
 	}
 	if maxPreUUID, hasPreUUID := maxPreCrashUUIDv7(liveLayers); hasPreUUID && bytes.Compare(u1[:], maxPreUUID[:]) <= 0 {
-		vs = append(vs, Violation{
-			Check:     CheckNameHistory,
+		vs = append(vs, history.Violation{
+			Check:     history.CheckNameHistory,
 			Invariant: "TX-7",
 			Message:   fmt.Sprintf("post-restart uuidv7() %s did not exceed pre-crash max UUIDv7 %s", u1, maxPreUUID),
 		})
 	}
 
 	// 2. AUTO_INCREMENT counter non-reuse on apTable (tenanted).
-	if apID, ok := metaNames[apTable]; ok && len(sc.tenants) > 0 {
+	if apID, ok := metaNames[check.ApTable]; ok && len(sc.tenants) > 0 {
 		if apDef, ok := metaDescs[apID].(*catalog.Table); ok {
 			var autoColID catalog.ColumnID
 			for _, col := range apDef.Columns {
@@ -491,22 +495,22 @@ func probeMonotonicityAndCounters(
 			}
 			if autoColID != 0 {
 				tnStr := sc.tenants[0]
-				tnShard := shardmap.Default().ShardForTenant(tenantType, tnStr)
-				preMax := preCrashAutoInc(liveLayers[tnShard], uint64(apID), uint64(autoColID), keyspace.ForTenant(tenantType, tnStr))
-				tn, terr := tenant.Parse(tenantType, tnStr, "the tenant ID")
+				tnShard := shardmap.Default().ShardForTenant(sqlmodel.TenantType, tnStr)
+				preMax := preCrashAutoInc(liveLayers[tnShard], uint64(apID), uint64(autoColID), keyspace.ForTenant(sqlmodel.TenantType, tnStr))
+				tn, terr := tenant.Parse(sqlmodel.TenantType, tnStr, "the tenant ID")
 				if terr == nil {
 					apRes, aerr := executeTx(lead, ctx, tn, []queryprocessor.Step{
-						{SQL: "INSERT INTO " + apTable + " (n, w) VALUES (1, 'probe3') RETURNING id"},
+						{SQL: "INSERT INTO " + check.ApTable + " (n, w) VALUES (1, 'probe3') RETURNING id"},
 					}, nil, nil)
 					if aerr != nil {
-						vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("post-restart AUTO_INCREMENT insert into %s failed: %v", apTable, aerr)})
+						vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("post-restart AUTO_INCREMENT insert into %s failed: %v", check.ApTable, aerr)})
 					} else if len(apRes) == 1 && len(apRes[0].Rows) == 1 && len(apRes[0].Rows[0]) == 1 {
 						gotID := uint64(apRes[0].Rows[0][0].AsInt64())
 						if gotID <= preMax {
-							vs = append(vs, Violation{
-								Check:     CheckNameHistory,
+							vs = append(vs, history.Violation{
+								Check:     history.CheckNameHistory,
 								Invariant: "TX-7",
-								Message:   fmt.Sprintf("post-restart AUTO_INCREMENT on %s reused id %d <= pre-crash max %d", apTable, gotID, preMax),
+								Message:   fmt.Sprintf("post-restart AUTO_INCREMENT on %s reused id %d <= pre-crash max %d", check.ApTable, gotID, preMax),
 							})
 						}
 					}
@@ -516,42 +520,42 @@ func probeMonotonicityAndCounters(
 	}
 
 	// 3. Internal row_id counter non-reuse on bmTable (shared, shard_0).
-	if bmID, ok := metaNames[bmTable]; ok {
+	if bmID, ok := metaNames[check.BmTable]; ok {
 		preMaxRowID := preCrashRowID(liveLayers[shardmap.GlobalID], uint64(bmID), keyspace.NoTenant())
 		if _, berr := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
-			{SQL: "INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w) VALUES (9000001, 1, true, ARRAY['probe3'], NULL, 'probe3')"},
+			{SQL: "INSERT INTO " + check.BmTable + " (id, cat, flag, tags, p, w) VALUES (9000001, 1, true, ARRAY['probe3'], NULL, 'probe3')"},
 		}, nil, nil); berr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("post-restart bitmap insert into %s failed: %v", bmTable, berr)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("post-restart bitmap insert into %s failed: %v", check.BmTable, berr)})
 		} else {
 			postMaxRowID, rerr := readViewRowIDCounter(n.ShardMachine(shardmap.GlobalID), uint64(bmID), keyspace.NoTenant())
 			if rerr != nil {
-				vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("read post-restart row_id counter of %s: %v", bmTable, rerr)})
+				vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("read post-restart row_id counter of %s: %v", check.BmTable, rerr)})
 			} else if postMaxRowID <= preMaxRowID {
-				vs = append(vs, Violation{
-					Check:     CheckNameHistory,
+				vs = append(vs, history.Violation{
+					Check:     history.CheckNameHistory,
 					Invariant: "TX-7",
-					Message:   fmt.Sprintf("post-restart row_id counter on %s did not advance: got %d <= pre-crash %d", bmTable, postMaxRowID, preMaxRowID),
+					Message:   fmt.Sprintf("post-restart row_id counter on %s did not advance: got %d <= pre-crash %d", check.BmTable, postMaxRowID, preMaxRowID),
 				})
 			}
 		}
 	}
 
 	// 4. Stream seq counter non-reuse on ev_gkeep (shared, shard_0).
-	if evID, ok := metaNames[globalKeepStream]; ok {
+	if evID, ok := metaNames[check.GlobalKeepStream]; ok {
 		preMaxSeq := preCrashStreamSeq(liveLayers[shardmap.GlobalID], uint64(evID))
 		evRes, eerr := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{
-				SQL:    "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ('probe.check', $p1) RETURNING _seq",
+				SQL:    "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ('probe.check', $p1) RETURNING _seq",
 				Params: paramsOf(types.BytesValue("probe3")),
 			},
 		}, nil, nil)
 		if eerr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-1", Message: fmt.Sprintf("post-restart EMIT into ev_gkeep failed: %v", eerr)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-1", Message: fmt.Sprintf("post-restart EMIT into ev_gkeep failed: %v", eerr)})
 		} else if len(evRes) == 1 && len(evRes[0].Rows) == 1 && len(evRes[0].Rows[0]) == 1 {
 			gotSeq := evRes[0].Rows[0][0].AsUint64()
 			if gotSeq <= preMaxSeq {
-				vs = append(vs, Violation{
-					Check:     CheckNameHistory,
+				vs = append(vs, history.Violation{
+					Check:     history.CheckNameHistory,
 					Invariant: "EV-1",
 					Message:   fmt.Sprintf("post-restart Stream seq on ev_gkeep reused %d <= pre-crash max %d", gotSeq, preMaxSeq),
 				})
@@ -566,7 +570,7 @@ func uuidV7Millis(u uuid.UUID) uint64 {
 	return binenc.BigEndian.Uint64(u[:8]) >> 16
 }
 
-func maxPreCrashUUIDv7(liveLayers map[string]Model) (uuid.UUID, bool) {
+func maxPreCrashUUIDv7(liveLayers map[string]history.Model) (uuid.UUID, bool) {
 	var maxID uuid.UUID
 	found := false
 	for _, m := range liveLayers {
@@ -589,7 +593,7 @@ func maxPreCrashUUIDv7(liveLayers map[string]Model) (uuid.UUID, bool) {
 	return maxID, found
 }
 
-func preCrashAutoInc(m Model, tableID, colID uint64, kt keyspace.Tenant) uint64 {
+func preCrashAutoInc(m history.Model, tableID, colID uint64, kt keyspace.Tenant) uint64 {
 	k, err := keyspace.AutoIncrementKey(tableID, colID, kt)
 	if err != nil {
 		return 0
@@ -605,7 +609,7 @@ func preCrashAutoInc(m Model, tableID, colID uint64, kt keyspace.Tenant) uint64 
 	return n
 }
 
-func preCrashRowID(m Model, tableID uint64, kt keyspace.Tenant) uint64 {
+func preCrashRowID(m history.Model, tableID uint64, kt keyspace.Tenant) uint64 {
 	var best uint64
 	if k, err := keyspace.RowIdCounterKey(tableID, kt); err == nil {
 		if raw, ok := m.Tables[string(k)]; ok {
@@ -645,7 +649,7 @@ func readViewRowIDCounter(m *statemachine.Machine, tableID uint64, kt keyspace.T
 	return access.DecodeRowIDCounter(raw)
 }
 
-func preCrashStreamSeq(m Model, streamID uint64) uint64 {
+func preCrashStreamSeq(m history.Model, streamID uint64) uint64 {
 	var best uint64
 	if raw, ok := m.Tables[string(keyspace.StreamShardStatsKey(streamID))]; ok {
 		if st, err := keyspace.DecodeStreamShardStats([]byte(raw)); err == nil && st.NextSeq > 1 {
@@ -678,9 +682,9 @@ func probeScheduledAndConsumer(
 	clk *probeClock,
 	maxLT time.Time,
 	metaNames map[string]catalog.ObjectID,
-) (vs []Violation, promoted bool, redelivered bool) {
-	schedID, hasSchedStream := metaNames[schedStream]
-	cWorkID, hasCWork := metaNames[cwWorkName]
+) (vs []history.Violation, promoted bool, redelivered bool) {
+	schedID, hasSchedStream := metaNames[check.SchedStream]
+	cWorkID, hasCWork := metaNames[check.CwWorkName]
 	if !hasSchedStream && !hasCWork {
 		return nil, false, false
 	}
@@ -693,10 +697,10 @@ func probeScheduledAndConsumer(
 
 	var hasDueSched bool
 	var activeInflightBefore int
-	shard := shardmap.Default().ShardForTenant(tenantType, compactTenant)
+	shard := shardmap.Default().ShardForTenant(sqlmodel.TenantType, compactTenant)
 	v, err := n.ShardMachine(shard).Views().View()
 	if err != nil {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s before Probe 4: %v", shard, err)}), false, false
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s before Probe 4: %v", shard, err)}), false, false
 	}
 	if hasSchedStream {
 		sp := keyspace.StreamShardSchedSpan(uint64(schedID))
@@ -720,7 +724,7 @@ func probeScheduledAndConsumer(
 	}
 	err = errors.Join(err, v.Close())
 	if err != nil {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("inspect %s before Probe 4: %v", shard, err)}), false, false
+		return check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("inspect %s before Probe 4: %v", shard, err)}), false, false
 	}
 	if !hasDueSched && activeInflightBefore == 0 {
 		return nil, false, false
@@ -728,12 +732,12 @@ func probeScheduledAndConsumer(
 
 	clk.Advance(advanceBy)
 	if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
-		return append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("AdvanceTransitions after clock advance failed: %v", err)}), false, false
+		return append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("AdvanceTransitions after clock advance failed: %v", err)}), false, false
 	}
 
 	v2, err := n.ShardMachine(shard).Views().View()
 	if err != nil {
-		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s after AdvanceTransitions: %v", shard, err)})...), false, false
+		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s after AdvanceTransitions: %v", shard, err)})...), false, false
 	}
 	if hasDueSched {
 		remainingDue := false
@@ -753,9 +757,9 @@ func probeScheduledAndConsumer(
 			serr = nil
 		}
 		if serr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("scan scheduled events after promotion: %v", serr)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("scan scheduled events after promotion: %v", serr)})
 		} else if remainingDue {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("due scheduled event on %s was not promoted after AdvanceTransitions", schedStream)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("due scheduled event on %s was not promoted after AdvanceTransitions", check.SchedStream)})
 		} else {
 			promoted = true
 		}
@@ -766,19 +770,19 @@ func probeScheduledAndConsumer(
 		var ierr error
 		activeInflightAfter, ierr = countActiveConsumerInflight(v2, uint64(cWorkID))
 		if ierr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("scan consumer %s inflight after AdvanceTransitions: %v", cwWorkName, ierr)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("scan consumer %s inflight after AdvanceTransitions: %v", check.CwWorkName, ierr)})
 		}
 	}
 	if cerr := v2.Close(); cerr != nil {
-		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("close the view of %s after Probe 4: %v", shard, cerr)})...)
+		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close the view of %s after Probe 4: %v", shard, cerr)})...)
 	}
 
 	if activeInflightBefore > 0 {
 		if activeInflightAfter >= activeInflightBefore {
-			vs = append(vs, Violation{
-				Check:     CheckNameHistory,
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
 				Invariant: "EV-2",
-				Message:   fmt.Sprintf("consumer %s cold-start did not expire in-flight deliveries after ack_wait: active inflight remained %d (before %d)", cwWorkName, activeInflightAfter, activeInflightBefore),
+				Message:   fmt.Sprintf("consumer %s cold-start did not expire in-flight deliveries after ack_wait: active inflight remained %d (before %d)", check.CwWorkName, activeInflightAfter, activeInflightBefore),
 			})
 			return vs, promoted, false
 		}
@@ -786,17 +790,17 @@ func probeScheduledAndConsumer(
 		// Advance past retry_delay_max (20ms) and verify redelivery with DeliverCount >= 2.
 		clk.Advance(100 * time.Millisecond)
 		if err := n.AdvanceTransitions(ctx, clk.Now()); err != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("second AdvanceTransitions for consumer redelivery failed: %v", err)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("second AdvanceTransitions for consumer redelivery failed: %v", err)})
 			return vs, promoted, false
 		}
-		w, serr := n.Subscribe(ctx, cwWorkName, tenant.Key{}, 0)
+		w, serr := n.Subscribe(ctx, check.CwWorkName, tenant.Key{}, 0)
 		if serr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("Subscribe(%s) after restart failed: %v", cwWorkName, serr)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("Subscribe(%s) after restart failed: %v", check.CwWorkName, serr)})
 			return vs, promoted, false
 		}
 		defer w.Close()
 		if cerr := w.AddCredits(4); cerr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("AddCredits(%s) after restart failed: %v", cwWorkName, cerr)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "EV-2", Message: fmt.Sprintf("AddCredits(%s) after restart failed: %v", check.CwWorkName, cerr)})
 			return vs, promoted, false
 		}
 		//testcheck:allow bounded wait for consumer redelivery after AdvanceTransitions
@@ -813,10 +817,10 @@ func probeScheduledAndConsumer(
 			}
 		}
 		if !redelivered {
-			vs = append(vs, Violation{
-				Check:     CheckNameHistory,
+			vs = append(vs, history.Violation{
+				Check:     history.CheckNameHistory,
 				Invariant: "EV-2",
-				Message:   fmt.Sprintf("consumer %s did not redeliver pre-crash unacked event with DeliverCount >= 2", cwWorkName),
+				Message:   fmt.Sprintf("consumer %s did not redeliver pre-crash unacked event with DeliverCount >= 2", check.CwWorkName),
 			})
 		}
 	}
@@ -825,7 +829,7 @@ func probeScheduledAndConsumer(
 }
 
 func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, error) {
-	sp, err := keyspace.ConsumerInflightSpan(consumerID, keyspace.ForTenant(tenantType, compactTenant), keyspace.BandInStream)
+	sp, err := keyspace.ConsumerInflightSpan(consumerID, keyspace.ForTenant(sqlmodel.TenantType, compactTenant), keyspace.BandInStream)
 	if err != nil {
 		return 0, err
 	}
@@ -857,17 +861,17 @@ func probeAtomicWriteAndRecheckpoint(
 	closed *bool,
 	stopMu *sync.Mutex,
 	stopErr *error,
-) ([]Violation, bool) {
-	var vs []Violation
+) ([]history.Violation, bool) {
+	var vs []history.Violation
 	didAtomicWrite := false
 	_, hasT0 := metaNames["t0"]
-	_, hasKeep := metaNames[globalKeepStream]
+	_, hasKeep := metaNames[check.GlobalKeepStream]
 	if hasT0 && hasKeep {
 		if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900005, 'probe5', false, 5)"},
-			{SQL: "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ('probe.tx5', $p1)", Params: paramsOf(types.BytesValue("probe5"))},
+			{SQL: "EMIT INTO " + check.GlobalKeepStream + " (type, payload) VALUES ('probe.tx5', $p1)", Params: paramsOf(types.BytesValue("probe5"))},
 		}, nil, nil); err != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("post-restart atomic ExecuteTx of a row and an event failed: %v", err)})
+			vs = append(vs, history.Violation{Check: history.CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("post-restart atomic ExecuteTx of a row and an event failed: %v", err)})
 		} else {
 			didAtomicWrite = true
 		}
@@ -875,44 +879,44 @@ func probeAtomicWriteAndRecheckpoint(
 
 	*closed = true
 	if err := n.Close(ctx, true); err != nil {
-		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("node.Close(checkpoint=true) failed after probes: %v", err)})...)
+		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node.Close(checkpoint=true) failed after probes: %v", err)})...)
 		return vs, didAtomicWrite
 	}
 	stopMu.Lock()
 	se := *stopErr
 	stopMu.Unlock()
 	if se != nil {
-		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("node triggered stop callback during probes: %v", se)})...)
+		vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("node triggered stop callback during probes: %v", se)})...)
 		return vs, didAtomicWrite
 	}
 
 	// Reopen CommitLog and every shard's State Machine to verify AppliedLSN <= CommittedLSN.
 	cl, err := commitlog.Open(probeDisk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
 	if err != nil {
-		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)})...), didAtomicWrite
+		return append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)})...), didAtomicWrite
 	}
 	defer func() { _ = cl.Close() }()
 
 	for _, sid := range sc.shardIDs {
 		sl, serr := cl.Shard(sid)
 		if serr != nil {
-			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q log after re-checkpoint: %v", sid, serr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q log after re-checkpoint: %v", sid, serr)})...)
 			continue
 		}
 		committed := sl.CommittedLSN()
 		_ = sl.Close()
 
-		m, merr := openMachine(probeDisk, node.ShardDir(crashDataDir, sid), nil)
+		m, merr := check.OpenMachine(probeDisk, node.ShardDir(crashDataDir, sid), nil)
 		if merr != nil {
-			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q state machine after re-checkpoint: %v", sid, merr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q state machine after re-checkpoint: %v", sid, merr)})...)
 			continue
 		}
 		stateLSN := m.AppliedLSN()
 		if cerr := m.Close(); cerr != nil {
-			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q state machine after re-checkpoint: %v", sid, cerr)})...)
+			vs = append(vs, check.CheckStop(check.Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q state machine after re-checkpoint: %v", sid, cerr)})...)
 		}
 		if stateLSN > committed {
-			vs = append(vs, CheckStop(Stop{
+			vs = append(vs, check.CheckStop(check.Stop{
 				Stopped: true,
 				Cause:   fmt.Sprintf("after re-checkpoint shard %q AppliedLSN %d > CommittedLSN %d", sid, stateLSN, committed),
 			})...)

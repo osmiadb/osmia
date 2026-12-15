@@ -164,11 +164,11 @@ func filledGroups(groups []*rowGroup, starts []int64) []*rowGroup {
 func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 	name := strings.ToLower(e.Name.Name)
 	if ev.group == nil {
-		return outcome{}, notRunForm("the aggregate function %s outside a grouped query", name)
+		return outcome{}, NotRunForm("the aggregate function %s outside a grouped query", name)
 	}
 	if e.Star {
 		if name != "count" || e.Distinct {
-			return outcome{}, notRunForm("%s(*)", name)
+			return outcome{}, NotRunForm("%s(*)", name)
 		}
 		return give(history.Int64Value(int64(len(ev.group.rows))), int64Type), nil
 	}
@@ -186,7 +186,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 		args = args[:1]
 	}
 	if len(args) != 1 || name == "percentile" && p == nil {
-		return outcome{}, notRunForm("the aggregate function %s with %d arguments", name, len(e.Args))
+		return outcome{}, NotRunForm("the aggregate function %s with %d arguments", name, len(e.Args))
 	}
 	var t types.Type
 	var vs []Value
@@ -218,7 +218,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 	switch name {
 	case "approx_count_distinct", "approx_percentile":
 		if e.Distinct {
-			return outcome{}, notRunForm("%s with DISTINCT", name)
+			return outcome{}, NotRunForm("%s with DISTINCT", name)
 		}
 		var err error
 		if out, err = sketchOf(name, vs, quantile); err != nil {
@@ -228,7 +228,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 		out = give(history.Int64Value(int64(len(vs))), int64Type)
 	case "percentile":
 		if t.Kind() != types.Int64 && t.Kind() != 0 {
-			return outcome{}, notRunForm("percentile of %s", t)
+			return outcome{}, NotRunForm("percentile of %s", t)
 		}
 		out = percentileOf(vs, p)
 	case "min", "max":
@@ -248,7 +248,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 		}
 	default:
 		if t.Kind() != types.Int64 && t.Kind() != 0 {
-			return outcome{}, notRunForm("%s of %s", name, t)
+			return outcome{}, NotRunForm("%s of %s", name, t)
 		}
 		sum := new(big.Int)
 		for _, v := range vs {

@@ -10,14 +10,17 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/test/harness/check"
 )
 
 // runDefectScript executes reqs on a child server process configured with
 // defects, returning the recorded ops, global commits, shard map, and merged
 // final state.
-func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commit, map[logentry.LSN]string, Model) {
+func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]history.Op, []history.Commit, map[logentry.LSN]string, history.Model) {
 	t.Helper()
 	NeedProcesses(t)
 	dir := t.TempDir()
@@ -39,16 +42,16 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commi
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
-		loadErr = sendAll(Context(t), p.addr, EntryGRPC, 0, 0, reqs, rec)
+		loadErr = sendAll(Context(t), p.addr, history.EntryGRPC, 0, 0, reqs, rec)
 	}
 	stop, _, stopErr := endServer(p, dir, 0, syscall.SIGTERM)
 	if err := errors.Join(loadErr, stopErr); err != nil {
 		t.Fatal(err)
 	}
-	if vs := CheckStop(stop); len(vs) > 0 {
+	if vs := check.CheckStop(stop); len(vs) > 0 {
 		t.Fatalf("the server stopped by itself: %v", vs)
 	}
-	ops, err := Ops(rec.history())
+	ops, err := history.Ops(rec.history())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +59,7 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commi
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalCommits, shardOf, _, _, err := buildEpochCommits(mr.frames)
+	globalCommits, shardOf, _, _, err := check.BuildEpochCommits(mr.frames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +67,7 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commi
 	if err != nil {
 		t.Fatal(err)
 	}
-	layers, mergeVs := mergeShardLayers(byShard)
+	layers, mergeVs := check.MergeShardLayers(byShard)
 	if len(mergeVs) > 0 {
 		t.Fatalf("mergeShardLayers: %v", mergeVs)
 	}
@@ -79,8 +82,8 @@ func runDefectScript(t *testing.T, reqs []txOp, defects []string) ([]Op, []Commi
 // the defect, the Transaction fails with TX_CONFLICT and zero violations.
 func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 	buildScript := func() []txOp {
-		i, s := Int64Value, StringValue
-		step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+		i, s := history.Int64Value, history.StringValue
+		step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 
 		// While the interactive tenanted Transaction T holds its snapshot
 		// (having read sh_cfg k=0 -> v=10), between + betweenMore run:
@@ -88,53 +91,53 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 		// 2. Data Shard barrier write on tenant "ta" starting strictly after
 		//    the Shard 0 update ended, advancing maxSharedLSN past Shard 0's commit.
 		updOnShard0 := txOp{
-			method:           MethodExecuteTx,
+			method:           history.MethodExecuteTx,
 			minLatestCatalog: true,
-			steps: []Step{
+			steps: []history.Step{
 				step("UPDATE sh_cfg SET v = $p1, tag = $p2, w = $p3 WHERE k = $p4", i(20), s("v2"), s("s0"), i(0)),
-				markerStep(3),
+				check.MarkerStep(3),
 			},
 		}
 		barrier := txOp{
-			method:           MethodExecuteTx,
+			method:           history.MethodExecuteTx,
 			tenant:           "ta",
 			minLatestCatalog: true,
-			steps: []Step{
+			steps: []history.Step{
 				step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)", i(99), i(0), i(20), s("barrier")),
-				markerStepIn("ta", 4),
+				check.MarkerStepIn("ta", 4),
 			},
 		}
 
 		straddle := txOp{
-			method:           MethodTransaction,
+			method:           history.MethodTransaction,
 			tenant:           "ta",
 			minLatestCatalog: true,
-			steps:            []Step{step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(0))},
+			steps:            []history.Step{step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(0))},
 			between:          &updOnShard0,
 			betweenMore:      []txOp{barrier},
-			decide: func(res []StepResult) ([]Step, bool) {
+			decide: func(res []history.StepResult) ([]history.Step, bool) {
 				seenV := i(0)
 				if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
 					seenV = i(*res[0].Rows[0][1].Int64)
 				}
-				return []Step{
+				return []history.Step{
 					step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)", i(1), i(0), seenV, s("stale")),
-					markerStepIn("ta", 5),
+					check.MarkerStepIn("ta", 5),
 				}, false
 			},
 		}
 
 		return []txOp{
-			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
 				{SQL: createTenantType},
 				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k)) SHARED"},
 				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
 			}},
-			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			{method: history.MethodExecuteTx, minLatestCatalog: true, steps: []history.Step{
 				step("INSERT INTO sh_cfg (k, v, tag, w) VALUES ($p1, $p2, $p3, $p4)", i(0), i(10), s("v1"), s("setup")),
-				markerStep(2),
+				check.MarkerStep(2),
 			}},
 			straddle,
 		}
@@ -143,10 +146,10 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 	t.Run("healthy_server_conflicts", func(t *testing.T) {
 		ops, commits, shardOf, layers := runDefectScript(t, buildScript(), nil)
 		// Find the straddle op (reads sh_cfg and writes tn_sh_out k=1).
-		var straddleOp Op
+		var straddleOp history.Op
 		found := false
 		for _, op := range ops {
-			if op.Request != nil && op.Request.Method == MethodTransaction && op.Request.Tenant == "ta" && opReadsTable(op, "sh_cfg") {
+			if op.Request != nil && op.Request.Method == history.MethodTransaction && op.Request.Tenant == "ta" && check.OpReadsTable(op, "sh_cfg") {
 				straddleOp, found = op, true
 				break
 			}
@@ -154,29 +157,29 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 		if !found {
 			t.Fatalf("straddle op not found in %d ops", len(ops))
 		}
-		if straddleOp.Outcome != Fail || straddleOp.Reason != reasons.TxConflict.Reason() {
+		if straddleOp.Outcome != history.Fail || straddleOp.Reason != reasons.TxConflict.Reason() {
 			t.Fatalf("healthy server straddle ended with %s (%q), want Fail TX_CONFLICT", straddleOp.Outcome, straddleOp.Reason)
 		}
-		c, err := checkTransactionsMulti(ops, commits, shardOf)
+		c, err := check.TransactionsOnShards(ops, commits, shardOf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(c.violations) > 0 {
-			t.Fatalf("healthy server violations: %v", c.violations)
+		if len(c.Violations()) > 0 {
+			t.Fatalf("healthy server violations: %v", c.Violations())
 		}
-		if vs := CheckState(layers); len(vs) > 0 {
+		if vs := check.CheckState(layers); len(vs) > 0 {
 			t.Fatalf("healthy server CheckState violations: %v", vs)
 		}
 	})
 
 	t.Run("defect_bypassed_occ_caught", func(t *testing.T) {
 		ops, commits, shardOf, _ := runDefectScript(t, buildScript(), []string{"commit_without_conflict_check"})
-		c, err := checkTransactionsMulti(ops, commits, shardOf)
+		c, err := check.TransactionsOnShards(ops, commits, shardOf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
-			t.Fatalf("expected TX-3 violation when Shard 0 SHARED OCC is bypassed, got %v", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 violation when Shard 0 SHARED OCC is bypassed, got %v", c.Violations())
 		}
 	})
 }
@@ -189,42 +192,42 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 // and zero violations.
 func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 	buildScript := func() []txOp {
-		i, s := Int64Value, StringValue
-		step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+		i, s := history.Int64Value, history.StringValue
+		step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 
 		// Concurrent child INSERT into cc referencing composite parent (1, 2)
 		// runs while the parent DELETE interactive Transaction holds its snapshot.
 		insertChild := txOp{
-			method:           MethodExecuteTx,
+			method:           history.MethodExecuteTx,
 			tenant:           "ta",
 			minLatestCatalog: true,
-			steps: []Step{
+			steps: []history.Step{
 				step("INSERT INTO cc (id, a, b, w) VALUES ($p1, $p2, $p3, $p4)", i(10), i(1), i(2), s("child")),
-				markerStepIn("ta", 3),
+				check.MarkerStepIn("ta", 3),
 			},
 		}
 		deleteParent := txOp{
-			method:           MethodTransaction,
+			method:           history.MethodTransaction,
 			tenant:           "ta",
 			minLatestCatalog: true,
-			steps:            []Step{step("DELETE FROM cp WHERE a = $p1 AND b = $p2", i(1), i(2))},
+			steps:            []history.Step{step("DELETE FROM cp WHERE a = $p1 AND b = $p2", i(1), i(2))},
 			between:          &insertChild,
-			decide: func([]StepResult) ([]Step, bool) {
-				return []Step{markerStepIn("ta", 4)}, false
+			decide: func([]history.StepResult) ([]history.Step, bool) {
+				return []history.Step{check.MarkerStepIn("ta", 4)}, false
 			},
 		}
 
 		return []txOp{
-			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
 				{SQL: createTenantType},
 				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, w STRING, PRIMARY KEY (a, b)) TENANT KEY (g)"},
 				{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), LINK l1 (a, b) TO cp ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (g)"},
 			}},
-			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			{method: history.MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []history.Step{
 				step("INSERT INTO cp (a, b, w) VALUES ($p1, $p2, $p3)", i(1), i(2), s("parent")),
-				markerStepIn("ta", 2),
+				check.MarkerStepIn("ta", 2),
 			}},
 			deleteParent,
 		}
@@ -232,10 +235,10 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 
 	t.Run("healthy_server_conflicts", func(t *testing.T) {
 		ops, commits, shardOf, layers := runDefectScript(t, buildScript(), nil)
-		var delOp Op
+		var delOp history.Op
 		found := false
 		for _, op := range ops {
-			if op.Request != nil && op.Request.Method == MethodTransaction && op.Request.Tenant == "ta" {
+			if op.Request != nil && op.Request.Method == history.MethodTransaction && op.Request.Tenant == "ta" {
 				delOp, found = op, true
 				break
 			}
@@ -243,32 +246,32 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 		if !found {
 			t.Fatalf("delete parent op not found in %d ops", len(ops))
 		}
-		if delOp.Outcome != Fail || delOp.Reason != reasons.TxConflict.Reason() {
+		if delOp.Outcome != history.Fail || delOp.Reason != reasons.TxConflict.Reason() {
 			t.Fatalf("healthy server delete ended with %s (%q), want Fail TX_CONFLICT", delOp.Outcome, delOp.Reason)
 		}
-		c, err := checkTransactionsMulti(ops, commits, shardOf)
+		c, err := check.TransactionsOnShards(ops, commits, shardOf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(c.violations) > 0 {
-			t.Fatalf("healthy server violations: %v", c.violations)
+		if len(c.Violations()) > 0 {
+			t.Fatalf("healthy server violations: %v", c.Violations())
 		}
-		if vs := CheckState(layers); len(vs) > 0 {
+		if vs := check.CheckState(layers); len(vs) > 0 {
 			t.Fatalf("healthy server CheckState violations: %v", vs)
 		}
 	})
 
 	t.Run("defect_bypassed_delete_check_caught", func(t *testing.T) {
 		ops, commits, shardOf, layers := runDefectScript(t, buildScript(), []string{"commit_without_conflict_check"})
-		c, err := checkTransactionsMulti(ops, commits, shardOf)
+		c, err := check.TransactionsOnShards(ops, commits, shardOf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
-			t.Fatalf("expected TX-3 violation when composite LINK delete check is bypassed, got %v", c.violations)
+		if !slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+			t.Fatalf("expected TX-3 violation when composite LINK delete check is bypassed, got %v", c.Violations())
 		}
-		stateVs := CheckState(layers)
-		if !slices.ContainsFunc(stateVs, func(v Violation) bool { return v.Invariant == "TX-5" }) {
+		stateVs := check.CheckState(layers)
+		if !slices.ContainsFunc(stateVs, func(v history.Violation) bool { return v.Invariant == "TX-5" }) {
 			t.Fatalf("expected TX-5 dangling composite LINK violation in CheckState, got %v", stateVs)
 		}
 	})

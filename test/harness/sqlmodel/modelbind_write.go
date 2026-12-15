@@ -61,11 +61,11 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 		name, where, returning = s.Table, s.Where, s.Returning
 	}
 	if name == nil {
-		return notRunForm("a write of dead_letters(), which Bind does not bind")
+		return NotRunForm("a write of dead_letters(), which Bind does not bind")
 	}
 	def, ok := bd.cat.Table(name.Name.Name)
 	if !ok {
-		return fmt.Errorf("%w %s", errNoTable, name.Name.Name)
+		return fmt.Errorf("%w %s", ErrNoTable, name.Name.Name)
 	}
 	bd.read(def.ID)
 	rules, err := bd.rulesOf(def)
@@ -86,7 +86,7 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 				return err
 			}
 			if _, generated := rules.generated[pos]; generated {
-				return notRunForm("an UPDATE of the generated column %s", a.Column.Name)
+				return NotRunForm("an UPDATE of the generated column %s", a.Column.Name)
 			}
 			w.set = append(w.set, pos)
 			if err := bd.bindExpr(a.Value, row); err != nil {
@@ -118,11 +118,11 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 }
 
 // column returns the position of the column c of the table of w. It fails
-// with errNoColumn when the table has no such column.
+// with ErrNoColumn when the table has no such column.
 func (bd *binder) column(w *writeBind, c *syntax.Ident) (int, error) {
 	pos, ok := w.def.ColumnIndexByName(c.Name)
 	if !ok {
-		return 0, fmt.Errorf("%w %s: the table %s has no column of the name", errNoColumn, c.Name, w.name)
+		return 0, fmt.Errorf("%w %s: the table %s has no column of the name", ErrNoColumn, c.Name, w.name)
 	}
 	bd.name(w.def, pos)
 	return pos, nil
@@ -140,7 +140,7 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 				return err
 			}
 			if _, generated := w.rules.generated[pos]; generated {
-				return notRunForm("an INSERT of the generated column %s", c.Name)
+				return NotRunForm("an INSERT of the generated column %s", c.Name)
 			}
 			w.cols = append(w.cols, pos)
 			colTypes = append(colTypes, def.Columns[pos].Type)
@@ -195,7 +195,7 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 		if !cb.pk {
 			cb.unique = slices.IndexFunc(w.rules.uniques, same)
 			if cb.unique < 0 {
-				return notRunForm("ON CONFLICT on columns that are no key of the table")
+				return NotRunForm("ON CONFLICT on columns that are no key of the table")
 			}
 		}
 	}
@@ -206,7 +206,7 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 			return err
 		}
 		if _, generated := w.rules.generated[pos]; generated || def.Columns[pos].AutoIncrement || slices.Contains(def.PrimaryKey.Columns, def.Columns[pos].ID) || a.Optional {
-			return notRunForm("DO UPDATE SET of the column %s", a.Column.Name)
+			return NotRunForm("DO UPDATE SET of the column %s", a.Column.Name)
 		}
 		cb.set = append(cb.set, pos)
 		if err := bd.bindExpr(a.Value, both); err != nil {
@@ -218,4 +218,51 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 	}
 	w.conflict = cb
 	return nil
+}
+
+// bindEmit binds the EMIT s as the INSERT into the table of the name of its
+// target that gives the rows of its events (emitInsert). A column of the
+// tenant that the EMIT leaves out takes the tenant ID of the transaction.
+func (bd *binder) bindEmit(s *syntax.Emit) error {
+	ins, err := emitInsert(s)
+	if err != nil {
+		return err
+	}
+	if err := bd.bindWrite(ins); err != nil {
+		return err
+	}
+	w := bd.b.write
+	if pos, ok := w.def.ColumnIndex(w.def.TenantColumn); ok && w.def.HasTenant() && !slices.Contains(w.cols, pos) {
+		w.fill = pos
+	}
+	bd.b.emit = ins
+	return nil
+}
+
+// emitInsert returns the INSERT that gives the rows of the EMIT s: of each
+// row of its VALUES, of each row of its FROM, which reads no table but
+// unnest, or one row for an EMIT without columns, which takes the DEFAULT
+// of each column.
+func emitInsert(s *syntax.Emit) (*syntax.Insert, error) {
+	ins := &syntax.Insert{Table: s.Stream, Columns: s.Columns}
+	switch {
+	case s.Columns == nil && s.From == nil:
+		ins.Values = [][]syntax.Expr{{}}
+	case s.Columns == nil:
+		return nil, NotRunForm("an EMIT with FROM and without the names of its columns")
+	case s.From == nil:
+		ins.Values = s.Values
+	case len(s.Values) != 1:
+		return nil, NotRunForm("an EMIT with FROM and %d rows of VALUES", len(s.Values))
+	default:
+		if _, ok := s.From.First.(*syntax.TableFunc); !ok || s.From.Unnest != nil {
+			return nil, NotRunForm("an EMIT with FROM that reads a table")
+		}
+		items := make([]*syntax.SelectItem, len(s.Values[0]))
+		for k, e := range s.Values[0] {
+			items[k] = &syntax.SelectItem{Expr: e}
+		}
+		ins.Query = &syntax.Query{Selects: []*syntax.Select{{Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}
+	}
+	return ins, nil
 }

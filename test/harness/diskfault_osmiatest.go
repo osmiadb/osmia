@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -131,7 +133,7 @@ func (in *injector) inject(class vfs.Class, path string) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	root, kind, isStore := storeRoot(path)
-	isEngine := isStore && kind == engineDir
+	isEngine := isStore && kind == check.EngineDir
 	changes := class != vfs.ClassRead && isStore
 	for i, f := range in.faults {
 		if class != in.classes[i] || !strings.Contains(filepath.Base(path), f.File) {

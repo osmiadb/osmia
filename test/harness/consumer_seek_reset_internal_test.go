@@ -12,6 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"connectrpc.com/connect/v2"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -63,7 +67,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	c, err := newServerClient(p.addr, EntryGRPC)
+	c, err := newServerClient(p.addr, history.EntryGRPC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,11 +75,11 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	ctx := Context(t)
 	for _, sql := range []string{
 		createTenantType,
-		"CREATE STREAM " + resetStream + " " + loadEventColumns,
+		"CREATE STREAM " + resetStream + " " + check.LoadEventColumns,
 		"CREATE CONSUMER " + resetConsumer + " ON " + resetStream + " START AT EARLIEST WITH (ack_wait = '1 minute', max_inflight_per_tenant = 100)",
 		"CREATE TABLE " + resetTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 	} {
-		mustExec(ctx, t, c, "", Step{SQL: sql})
+		mustExec(ctx, t, c, "", history.Step{SQL: sql})
 	}
 	emitResetEvents(ctx, t, c, resetTenant)
 
@@ -114,10 +118,10 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 
 	waitForRows(ctx, t, c, resetTenant, resetEvents/2)
 	mustExec(ctx, t, c, resetTenant,
-		Step{SQL: "DELETE FROM " + resetTable},
-		Step{SQL: "SEEK CONSUMER " + resetConsumer + " TO EARLIEST"},
+		history.Step{SQL: "DELETE FROM " + resetTable},
+		history.Step{SQL: "SEEK CONSUMER " + resetConsumer + " TO EARLIEST"},
 	)
-	_, err = c.send(ctx, &Request{Method: MethodExecuteTx, Tenant: resetTenant, Steps: applySteps(held, "holder")})
+	_, err = c.send(ctx, &history.Request{Method: history.MethodExecuteTx, Tenant: resetTenant, Steps: applySteps(held, "holder")})
 	if reason := reasonOfErr(t, err); reason != reasons.ReceiptInvalid.Reason() {
 		t.Errorf("the transaction that applies the delivery from before the SEEK ended with %v, want RECEIPT_INVALID", err)
 	}
@@ -141,9 +145,9 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 // them.
 func emitResetEvents(ctx context.Context, t *testing.T, c *serverClient, tn string) {
 	t.Helper()
-	var steps []Step
+	var steps []history.Step
 	for k := range resetEvents {
-		steps = append(steps, Step{SQL: "EMIT INTO " + resetStream + " (type, payload) VALUES ('job', $p1)", Params: []Value{BytesValue([]byte(fmt.Sprintf("%s-%d", tn, k)))}})
+		steps = append(steps, history.Step{SQL: "EMIT INTO " + resetStream + " (type, payload) VALUES ('job', $p1)", Params: []history.Value{history.BytesValue([]byte(fmt.Sprintf("%s-%d", tn, k)))}})
 	}
 	mustExec(ctx, t, c, tn, steps...)
 }
@@ -168,7 +172,7 @@ func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bo
 			continue
 		}
 		n++
-		_, err := c.send(ctx, &Request{Method: MethodExecuteTx, Tenant: msg.GetTenant().GetId(), Steps: applySteps(msg, fmt.Sprintf("w%d-%d", w, n))})
+		_, err := c.send(ctx, &history.Request{Method: history.MethodExecuteTx, Tenant: msg.GetTenant().GetId(), Steps: applySteps(msg, fmt.Sprintf("w%d-%d", w, n))})
 		if err != nil && !isRemoteReason(err, reasons.ReceiptInvalid.Reason()) {
 			return fmt.Errorf("worker %d: apply a delivery: %w", w, err)
 		}
@@ -179,10 +183,10 @@ func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bo
 
 // applySteps returns the statements that apply the delivery msg to the
 // projection, as the application app, and ACK it.
-func applySteps(msg *osmiav1.DeliveredMessage, app string) []Step {
-	return []Step{
-		{SQL: "INSERT INTO " + resetTable + " (k) VALUES ($p1)", Params: []Value{StringValue(string(deliveredPayload(msg)) + "/" + app)}},
-		{SQL: "ACK ON " + resetConsumer + " $p1", Params: []Value{StringValue(msg.GetReceipt())}},
+func applySteps(msg *osmiav1.DeliveredMessage, app string) []history.Step {
+	return []history.Step{
+		{SQL: "INSERT INTO " + resetTable + " (k) VALUES ($p1)", Params: []history.Value{history.StringValue(string(deliveredPayload(msg)) + "/" + app)}},
+		{SQL: "ACK ON " + resetConsumer + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
 	}
 }
 
@@ -194,7 +198,7 @@ func waitForRows(ctx context.Context, t *testing.T, c *serverClient, tn string, 
 	quiet := 0
 	var last int
 	for range resetMaxPolls {
-		res, err := c.send(ctx, &Request{Method: MethodQuery, Tenant: tn, Steps: []Step{{SQL: "SELECT k FROM " + resetTable}}})
+		res, err := c.send(ctx, &history.Request{Method: history.MethodQuery, Tenant: tn, Steps: []history.Step{{SQL: "SELECT k FROM " + resetTable}}})
 		if err != nil {
 			t.Fatalf("read the projection of the tenant %s: %v", tn, err)
 		}
@@ -221,9 +225,9 @@ func waitForRows(ctx context.Context, t *testing.T, c *serverClient, tn string, 
 
 // mustExec runs the batch of steps with the tenant tn, and fails the test
 // when it does not commit.
-func mustExec(ctx context.Context, t *testing.T, c *serverClient, tn string, steps ...Step) {
+func mustExec(ctx context.Context, t *testing.T, c *serverClient, tn string, steps ...history.Step) {
 	t.Helper()
-	if _, err := c.send(ctx, &Request{Method: MethodExecuteTx, Tenant: tn, Steps: steps}); err != nil {
+	if _, err := c.send(ctx, &history.Request{Method: history.MethodExecuteTx, Tenant: tn, Steps: steps}); err != nil {
 		t.Fatalf("the batch %v: %v", steps, err)
 	}
 }
@@ -233,7 +237,7 @@ func mustExec(ctx context.Context, t *testing.T, c *serverClient, tn string, ste
 // failure, or "" when it took effect.
 func settleOne(ctx context.Context, t *testing.T, c *serverClient, consumer string, msg *osmiav1.DeliveredMessage) string {
 	t.Helper()
-	return reasonOfErr(t, sendSettlement(ctx, c.db, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: consumer, Tenant: deliveryTenant(msg)}))
+	return reasonOfErr(t, sendSettlement(ctx, c.db, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck, Target: consumer, Tenant: deliveryTenant(msg)}))
 }
 
 // reasonOfErr returns the reason of the error err of the server, or "" for

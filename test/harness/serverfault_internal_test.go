@@ -9,6 +9,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"connectrpc.com/connect/v2"
 )
 
@@ -24,11 +27,11 @@ func TestOutcomeOfAnErrorThatTheClientMadeIsUnknown(t *testing.T) {
 		code string
 	}{
 		{connect.NewError(connect.CodeInternal, "protocol error: incomplete envelope: unexpected EOF"), ""},
-		{connect.NewError(connect.CodeInternal, "a defect").WithRemote(), codeInternal},
+		{connect.NewError(connect.CodeInternal, "a defect").WithRemote(), check.CodeInternal},
 	} {
 		o, code, reason, err := outcomeOf(tc.err)
-		if err != nil || o != Unknown || code != tc.code || reason != "" {
-			t.Errorf("outcomeOf(%v, remote %t) = %s, %q, %q, %v, want %s, %q, no reason, no error", tc.err, tc.err.IsRemote(), o, code, reason, err, Unknown, tc.code)
+		if err != nil || o != history.Unknown || code != tc.code || reason != "" {
+			t.Errorf("outcomeOf(%v, remote %t) = %s, %q, %q, %v, want %s, %q, no reason, no error", tc.err, tc.err.IsRemote(), o, code, reason, err, history.Unknown, tc.code)
 		}
 	}
 }
@@ -119,13 +122,13 @@ func wantServerRecovered(t *testing.T, res *Result) {
 // after the workers of the load.
 func fillers(t *testing.T, res *Result) int {
 	t.Helper()
-	ops, err := Ops(res.History)
+	ops, err := history.Ops(res.History)
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := 0
 	for _, op := range ops {
-		if slices.ContainsFunc(op.Request.Steps, func(s Step) bool {
+		if slices.ContainsFunc(op.Request.Steps, func(s history.Step) bool {
 			return len(s.Params) == 1 && s.Params[0].Int64 != nil && *s.Params[0].Int64 >= fillerMarkers
 		}) {
 			n++
@@ -183,9 +186,9 @@ func TestKillsOfAServer(t *testing.T) {
 		{name: "at a time", kill: serverKill{After: serverKillWindow / 2}},
 		{name: "at an event of the history", kill: serverKill{Events: 40}},
 		{name: "at an event of the history, with the exit seen late", kill: serverKill{Events: 40}, lateExit: true},
-		{name: "at the sync of a WAL frame", kill: serverKill{FrameSync: 8}, scene: SceneKillInGroupCommit},
-		{name: "at the sync of a WAL frame, with the exit seen late", kill: serverKill{FrameSync: 8}, scene: SceneKillInGroupCommit, lateExit: true},
-		{name: "at the sync of a WAL frame after the load", kill: serverKill{FrameSync: 2000}, scene: SceneKillInGroupCommit, fillers: true},
+		{name: "at the sync of a WAL frame", kill: serverKill{FrameSync: 8}, scene: check.SceneKillInGroupCommit},
+		{name: "at the sync of a WAL frame, with the exit seen late", kill: serverKill{FrameSync: 8}, scene: check.SceneKillInGroupCommit, lateExit: true},
+		{name: "at the sync of a WAL frame after the load", kill: serverKill{FrameSync: 2000}, scene: check.SceneKillInGroupCommit, fillers: true},
 	})
 }
 
@@ -199,8 +202,8 @@ func TestStopCheckOnAChangedBitOfAFrameOfAServer(t *testing.T) {
 		if res.Stop.Want != "data_corrupted" || !res.Stop.Stopped {
 			t.Errorf("last %t: the run kept the stop %+v, want a stop with data_corrupted", last, res.Stop)
 		}
-		if got := res.Scenes[SceneStopOnChecksum]; got != 1 {
-			t.Errorf("last %t: the run counted the scene %s %d times, want 1", last, SceneStopOnChecksum, got)
+		if got := res.Scenes[check.SceneStopOnChecksum]; got != 1 {
+			t.Errorf("last %t: the run counted the scene %s %d times, want 1", last, check.SceneStopOnChecksum, got)
 		}
 		wantServerRecovered(t, res)
 	}
@@ -302,7 +305,7 @@ func TestAKillWhileTheScenesAreWrittenLeavesNoPartOfTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := len(batchScenes); len(got) != want {
+	if want := len(check.BatchScenes); len(got) != want {
 		t.Errorf("readScenes after the write = %v, want the %d counts of batchScenes", got, want)
 	}
 	if _, err := os.Stat(path + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
@@ -316,7 +319,7 @@ func TestAKillWhileTheScenesAreWrittenLeavesNoPartOfTheFile(t *testing.T) {
 // before SIGTERM, and a server that stops refuses a request with
 // LEADER_UNAVAILABLE. The requests of the other lives do not count.
 func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testing.T) {
-	answered := func(h []Event, life int) bool {
+	answered := func(h []history.Event, life int) bool {
 		t.Helper()
 		ok, err := answeredAll(h, life)
 		if err != nil {
@@ -324,28 +327,28 @@ func TestTheServerAnsweredEveryRequestOfALifeOnlyWhenNoOutcomeIsUnknown(t *testi
 		}
 		return ok
 	}
-	h := queryHistory("SELECT k FROM ex ORDER BY k", StringValue("a"), StringValue("b"))
+	h := queryHistory("SELECT k FROM ex ORDER BY k", history.StringValue("a"), history.StringValue("b"))
 	if !answered(h, 2) {
 		t.Error("a life whose requests all succeeded has a request without an answer")
 	}
-	failed := &Request{Method: MethodQuery, Life: 2, Steps: []Step{{SQL: "SELECT * FROM d0"}}}
+	failed := &history.Request{Method: history.MethodQuery, Life: 2, Steps: []history.Step{{SQL: "SELECT * FROM d0"}}}
 	h = append(h,
-		Event{Index: len(h), Op: 2, Type: typeInvoke, Request: failed},
-		Event{Index: len(h) + 1, Op: 2, Type: string(Fail), Code: "not_found", Reason: "OBJECT_NOT_FOUND"},
+		history.Event{Index: len(h), Op: 2, Type: history.TypeInvoke, Request: failed},
+		history.Event{Index: len(h) + 1, Op: 2, Type: string(history.Fail), Code: "not_found", Reason: "OBJECT_NOT_FOUND"},
 	)
 	if !answered(h, 2) {
 		t.Error("a request that failed with an answer of the server has no answer")
 	}
-	refused := &Request{Method: MethodQuery, Life: 3, Steps: []Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
+	refused := &history.Request{Method: history.MethodQuery, Life: 3, Steps: []history.Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
 	h3 := append(slices.Clone(h),
-		Event{Index: len(h), Op: 3, Type: typeInvoke, Request: refused},
-		Event{Index: len(h) + 1, Op: 3, Type: string(Fail), Code: "unavailable", Reason: "LEADER_UNAVAILABLE"},
+		history.Event{Index: len(h), Op: 3, Type: history.TypeInvoke, Request: refused},
+		history.Event{Index: len(h) + 1, Op: 3, Type: string(history.Fail), Code: "unavailable", Reason: "LEADER_UNAVAILABLE"},
 	)
 	if answered(h3, 3) {
 		t.Error("a request that a stopping server refused with LEADER_UNAVAILABLE has an answer of a server that serves")
 	}
-	cut := &Request{Method: MethodQuery, Life: 2, Steps: []Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
-	h = append(h, Event{Index: len(h), Op: 3, Type: typeInvoke, Request: cut})
+	cut := &history.Request{Method: history.MethodQuery, Life: 2, Steps: []history.Step{{SQL: "SELECT k FROM ex ORDER BY k"}}}
+	h = append(h, history.Event{Index: len(h), Op: 3, Type: history.TypeInvoke, Request: cut})
 	if answered(h, 2) {
 		t.Error("a request without an end has an answer")
 	}

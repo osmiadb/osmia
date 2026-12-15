@@ -26,9 +26,11 @@ var (
 	maxUint64Big = new(big.Int).SetUint64(math.MaxUint64)
 )
 
+// MaxIntervalMicros is the most microseconds of an INTERVAL, and
+// MicrosPerDay the microseconds of a day.
 const (
-	maxIntervalMicros = 315_576_000_000 * microsPerSecond
-	microsPerDay      = 86_400 * microsPerSecond
+	MaxIntervalMicros = 315_576_000_000 * MicrosPerSecond
+	MicrosPerDay      = 86_400 * MicrosPerSecond
 )
 
 var (
@@ -84,7 +86,7 @@ func decimalValue(r *big.Rat, s int) (Value, bool) {
 		return Value{}, false
 	}
 	n := scaled.Num()
-	if new(big.Int).Abs(n).Cmp(pow10(maxDecimalDigits)) >= 0 {
+	if new(big.Int).Abs(n).Cmp(pow10(MaxDecimalDigits)) >= 0 {
 		return Value{}, false
 	}
 	digits := new(big.Int).Abs(n).String()
@@ -159,7 +161,7 @@ func arithType(op syntax.BinaryOp, a, b types.Type) (types.Type, error) {
 		case syntax.OpAdd, syntax.OpSub:
 			return decimalType(max(s1, s2)), nil
 		case syntax.OpMul:
-			return decimalType(min(s1+s2, maxDecimalDigits)), nil
+			return decimalType(min(s1+s2, MaxDecimalDigits)), nil
 		case syntax.OpDiv:
 			return decimalType(max(s1, s2, 9)), nil
 		}
@@ -176,7 +178,7 @@ func arithType(op syntax.BinaryOp, a, b types.Type) (types.Type, error) {
 	case ka == types.Interval && kb == types.Int64 && (op == syntax.OpMul || op == syntax.OpDiv):
 		return types.Of(types.Interval), nil
 	}
-	return types.Type{}, notRunForm("the operator %d on %s and %s", op, a, b)
+	return types.Type{}, NotRunForm("the operator %d on %s and %s", op, a, b)
 }
 
 // arithValue returns the outcome of op on a and b, which are not NULL, with
@@ -257,13 +259,13 @@ func arithValue(op syntax.BinaryOp, a, b Value, t types.Type) outcome {
 		return give(intervalOfMicros(timestampMicros(a)-timestampMicros(b)), t)
 	case a.Date != nil && b.Interval != nil:
 		iv := intervalMicros(b)
-		if iv%microsPerDay != 0 {
+		if iv%MicrosPerDay != 0 {
 			return fail(t, FailInvalid)
 		}
 		if op == syntax.OpSub {
 			iv = -iv
 		}
-		days := dateDays(a) + iv/microsPerDay
+		days := dateDays(a) + iv/MicrosPerDay
 		d, ok := timeval.DateFromDays(days)
 		if !ok || days < minDateDay || days > maxDateDay {
 			return fail(t, FailRange)
@@ -306,7 +308,7 @@ func negate(x outcome) (outcome, error) {
 	switch x.t.Kind() {
 	case 0, types.Int64, types.Float64, types.Decimal:
 	default:
-		return outcome{}, notRunForm("the unary - of %s", x.t)
+		return outcome{}, NotRunForm("the unary - of %s", x.t)
 	}
 	return strict(x.t, history.NullValue(), []outcome{x}, func(vs []Value) outcome {
 		v := vs[0]
@@ -375,7 +377,7 @@ func intervalOfMicros(micros int64) Value {
 // intervalOutcome returns the INTERVAL of micros microseconds, which fails
 // outside the range of INTERVAL.
 func intervalOutcome(micros *big.Int, t types.Type) outcome {
-	if micros.CmpAbs(big.NewInt(maxIntervalMicros)) > 0 {
+	if micros.CmpAbs(big.NewInt(MaxIntervalMicros)) > 0 {
 		return fail(t, FailRange)
 	}
 	return give(intervalOfMicros(micros.Int64()), t)

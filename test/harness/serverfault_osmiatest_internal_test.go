@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 )
 
@@ -23,9 +26,9 @@ import (
 // after the workers end.
 func TestKillOfAServerInTheMiddleOfACheckpoint(t *testing.T) {
 	testKills(t, 20261201, []killCase{
-		{name: "at the sixth operation", kill: serverKill{Checkpoint: 6}, scene: SceneKillInCheckpoint},
-		{name: "at the eleventh operation", kill: serverKill{Checkpoint: 11}, scene: SceneKillInCheckpoint},
-		{name: "at the eleventh operation, with the exit seen late", kill: serverKill{Checkpoint: 11}, scene: SceneKillInCheckpoint, lateExit: true},
+		{name: "at the sixth operation", kill: serverKill{Checkpoint: 6}, scene: check.SceneKillInCheckpoint},
+		{name: "at the eleventh operation", kill: serverKill{Checkpoint: 11}, scene: check.SceneKillInCheckpoint},
+		{name: "at the eleventh operation, with the exit seen late", kill: serverKill{Checkpoint: 11}, scene: check.SceneKillInCheckpoint, lateExit: true},
 	})
 }
 
@@ -93,7 +96,7 @@ func TestStopCheckOnAReadOfADataFileAfterTheStart(t *testing.T) {
 	if res.Stop.Want != corrupted || !res.Stop.Stopped {
 		t.Fatalf("the run kept the stop %+v, want a stop with %s", res.Stop, corrupted)
 	}
-	if !slices.ContainsFunc(res.Stop.Lines, func(l LogLine) bool { return l.Event == "server_started" }) {
+	if !slices.ContainsFunc(res.Stop.Lines, func(l check.LogLine) bool { return l.Event == "server_started" }) {
 		t.Fatalf("the server stopped before it served, with the lines %+v; the fault must land after the start", res.Stop.Lines)
 	}
 	wantServerRecovered(t, res)
@@ -110,7 +113,7 @@ func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Stop.Killed || !slices.ContainsFunc(res.Violations, func(v Violation) bool { return v.Invariant == "EL-3" }) {
+	if !res.Stop.Killed || !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "EL-3" }) {
 		t.Errorf("the run kept the stop %+v and found %v, want a kill and a violation of EL-3", res.Stop, res.Violations)
 	}
 }
@@ -122,12 +125,12 @@ func TestStopCheckReportsAServerThatDoesNotStopAfterAFailedSync(t *testing.T) {
 func TestClockJumpsOfAServer(t *testing.T) {
 	const seed = 11
 	plan := serverClockPlan(seed, newTxLoad(seed))
-	if !slices.ContainsFunc(plan, func(j clockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j clockJump) bool { return j.By <= -time.Second }) {
+	if !slices.ContainsFunc(plan, func(j check.ClockJump) bool { return j.By > 0 && j.By <= vfs.StallLimit/2 }) || !slices.ContainsFunc(plan, func(j check.ClockJump) bool { return j.By <= -time.Second }) {
 		t.Fatalf("the plan %+v has no jump forward within half the limit of a stall, or no jump back by a second", plan)
 	}
 	res := runServerFaultLives(t, serverRun{seed: seed, lives: []serverLife{{load: true, small: true, clock: plan}, {small: true}}})
-	if res.Scenes[SceneClockBack] == 0 {
-		t.Errorf("the run counted no scene %s", SceneClockBack)
+	if res.Scenes[check.SceneClockBack] == 0 {
+		t.Errorf("the run counted no scene %s", check.SceneClockBack)
 	}
 	wantServerRecovered(t, res)
 }
@@ -154,15 +157,15 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	ops := []txOp{{method: MethodExecuteTx, steps: []Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
+	ops := []txOp{{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
 	for k := range rows {
-		ops = append(ops, txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []Value{Int64Value(int64(k)), StringValue(strings.Repeat("w", 4<<10))}}}})
+		ops = append(ops, txOp{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []history.Value{history.Int64Value(int64(k)), history.StringValue(strings.Repeat("w", 4<<10))}}}})
 	}
-	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT k FROM wide"}}})
+	ops = append(ops, txOp{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT k FROM wide"}}})
 	rec := &recorder{}
 	var loadErr error
 	if p.addr != "" {
-		loadErr = sendAll(Context(t), p.addr, EntryGRPC, 0, 0, ops, rec)
+		loadErr = sendAll(Context(t), p.addr, history.EntryGRPC, 0, 0, ops, rec)
 	}
 	stop, _, err := endServer(p, dir, 0, syscall.SIGTERM)
 	if err := errors.Join(loadErr, err); err != nil {
@@ -171,12 +174,12 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	if p.addr == "" || stop.Stopped || stop.Killed {
 		t.Fatalf("the server ended with %+v, want a server that served and stopped at SIGTERM", stop)
 	}
-	done, err := Ops(rec.history())
+	done, err := history.Ops(rec.history())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, op := range done {
-		if op.Outcome != OK {
+		if op.Outcome != history.OK {
 			t.Fatalf("the request %+v ended with %s: %s", op.Request, op.Outcome, op.Error)
 		}
 	}
@@ -209,12 +212,12 @@ func TestAServerProcessDoesNotHoldTheStepsWithTheSmallThresholds(t *testing.T) {
 // an error.
 func TestClockJumpBackInTheSetupOfAServerWithADefect(t *testing.T) {
 	NeedProcesses(t)
-	lives := []serverLife{{load: true, small: true, clock: []clockJump{{At: 1, By: -time.Hour}}}, {small: true}}
+	lives := []serverLife{{load: true, small: true, clock: []check.ClockJump{{At: 1, By: -time.Hour}}}, {small: true}}
 	res, _, err := runServerFault(Context(t), t.TempDir(), serverRun{seed: 5, lives: lives, defects: []string{"leader_time_goes_back"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(res.Violations, func(v Violation) bool { return v.Invariant == "TX-7" }) {
+	if !slices.ContainsFunc(res.Violations, func(v history.Violation) bool { return v.Invariant == "TX-7" }) {
 		t.Errorf("the run kept the stop %+v and found %v, want a violation of TX-7", res.Stop, res.Violations)
 	}
 }
@@ -301,8 +304,8 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 		}
 	}
 	lose := crashFate{name: "lose what is not durable", crash: func() vfs.Crash { return vfs.LoseUnsynced }}
-	pastTheWAL := func(v Violation) bool {
-		return v.Check == CheckNameStop && strings.Contains(v.Message, "past the end of its WAL") && strings.Contains(v.Message, "data_corrupted")
+	pastTheWAL := func(v history.Violation) bool {
+		return v.Check == history.CheckNameStop && strings.Contains(v.Message, "past the end of its WAL") && strings.Contains(v.Message, "data_corrupted")
 	}
 	for b := setupEnd; b <= loadEnd; b++ {
 		vs, _, err := checkServerCrash(Context(t), sc, b, lose)
@@ -310,7 +313,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 			t.Fatalf("check crash at boundary %d: %v", b, err)
 		}
 		for _, v := range vs {
-			if v.Check == CheckNameStop && !pastTheWAL(v) {
+			if v.Check == history.CheckNameStop && !pastTheWAL(v) {
 				t.Fatalf("LoseUnsynced crash at boundary %d stopped before TX-1 checks: %s", b, v)
 			}
 		}
@@ -319,7 +322,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 	if err != nil {
 		t.Fatalf("check crash at load end boundary %d: %v", loadEnd, err)
 	}
-	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "TX-1" || pastTheWAL(v) }) {
+	if !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-1" || pastTheWAL(v) }) {
 		t.Errorf("LoseUnsynced crash at load end boundary %d reported %v, want TX-1, or a stop with data_corrupted of a state past the end of the WAL", loadEnd, vs)
 	}
 }
@@ -337,7 +340,7 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *testing.T) {
 	NeedProcesses(t)
 	const file = "1.data"
-	run := func(t *testing.T, s *selfStop, defects ...string) Stop {
+	run := func(t *testing.T, s *selfStop, defects ...string) check.Stop {
 		t.Helper()
 		l, err := newServerLives(serverRun{seed: 5, defects: defects}, t.TempDir())
 		if err != nil {
@@ -373,7 +376,7 @@ func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *tes
 		if !stop.Terminated {
 			t.Errorf("the stop %+v is not Terminated, want a stop that SIGTERM began", stop)
 		}
-		if vs := CheckStop(stop); len(vs) != 0 {
+		if vs := check.CheckStop(stop); len(vs) != 0 {
 			t.Errorf("the stop check reported %v, want no violation", vs)
 		}
 	})
@@ -382,7 +385,7 @@ func TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt(t *tes
 		if stop.Terminated {
 			t.Errorf("the stop %+v is Terminated, want a stop by itself before SIGTERM", stop)
 		}
-		if vs := CheckStop(stop); len(vs) != 1 || vs[0].Invariant != "EL-3" {
+		if vs := check.CheckStop(stop); len(vs) != 1 || vs[0].Invariant != "EL-3" {
 			t.Errorf("the stop check reported %v, want one violation of EL-3", vs)
 		}
 	})

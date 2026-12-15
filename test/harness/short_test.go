@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
 )
 
 var seedFlag = harness.SeedFlag
@@ -93,7 +94,7 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 func TestShortRun(t *testing.T) {
 	harness.NeedProcesses(t)
 	seeds := shortRunSeeds(t)
-	total := harness.Scenes{}
+	total := check.Scenes{}
 	for _, ll := range logLayers {
 		for _, seed := range seeds {
 			t.Run(ll.Name+"/seed="+seed.String(), func(t *testing.T) {
@@ -107,7 +108,7 @@ func TestShortRun(t *testing.T) {
 			})
 		}
 	}
-	servers := harness.Scenes{}
+	servers := check.Scenes{}
 	for _, seed := range seeds {
 		t.Run(harness.ServerLogLayer+"/seed="+seed.String(), func(t *testing.T) {
 			res, err := harness.RunServer(harness.Context(t), harness.ServerConfig{Seed: seed, Root: keepRoot()})
@@ -115,7 +116,7 @@ func TestShortRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("%d events, %d commits, state at %s, scenes %v", len(res.History), len(res.Commits), res.Live, res.Scenes)
-			if missing := res.Scenes.Missing(harness.SkipRowSceneNames); len(missing) > 0 {
+			if missing := res.Scenes.Missing(check.SkipRowSceneNames); len(missing) > 0 {
 				t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the run on a server", missing)
 			}
 			servers.Add(res.Scenes)
@@ -124,7 +125,7 @@ func TestShortRun(t *testing.T) {
 		})
 	}
 	size := harness.ShortSize()
-	faults := harness.Scenes{}
+	faults := check.Scenes{}
 	injected := map[string]int{}
 	for _, seed := range seeds {
 		t.Run("faults/seed="+seed.String(), func(t *testing.T) {
@@ -139,10 +140,10 @@ func TestShortRun(t *testing.T) {
 	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults)
 	t.Logf("faults that the short run injected: %v", injected)
 	checkFaults(t, size, len(seeds), injected, faults)
-	if missing := faults.Missing(harness.SkipRowSceneNames); len(missing) > 0 {
+	if missing := faults.Missing(check.SkipRowSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the faults", missing)
 	}
-	all := harness.Scenes{}
+	all := check.Scenes{}
 	all.Add(total)
 	all.Add(faults)
 	if testport.Enabled && *seedFlag == "" {
@@ -153,36 +154,36 @@ func TestShortRun(t *testing.T) {
 // checkShortRunScenes fails the test unless each scene that the runs of the
 // fixed seeds reach happened: servers holds the scenes of the runs on a
 // server, and all those of every run and of the faults.
-func checkShortRunScenes(t *testing.T, servers, all harness.Scenes) {
+func checkShortRunScenes(t *testing.T, servers, all check.Scenes) {
 	t.Helper()
-	if missing := servers.Missing(harness.StreamSceneNames); len(missing) > 0 {
+	if missing := servers.Missing(check.StreamSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Streams did not happen in the runs of the fixed seeds on a server", missing)
 	}
-	if missing := all.Missing(harness.AlterSceneNames); len(missing) > 0 {
+	if missing := all.Missing(check.AlterSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen in the runs of the fixed seeds", missing)
 	}
-	if missing := all.Missing(harness.LinkSharedSceneNames); len(missing) > 0 {
+	if missing := all.Missing(check.LinkSharedSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of composite LINKs and SHARED tables did not happen in the runs of the fixed seeds", missing)
 	}
-	if missing := all.Missing(harness.TenantTypeSceneNames); len(missing) > 0 {
+	if missing := all.Missing(check.TenantTypeSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the tenant types did not happen in the runs of the fixed seeds", missing)
 	}
-	if missing := all.Missing(harness.DynamicSceneNames); len(missing) > 0 {
+	if missing := all.Missing(check.DynamicSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the dynamic SQL and of CommitTx.steps did not happen in the runs of the fixed seeds", missing)
 	}
-	if missing := servers.Missing(harness.ColumnarSceneNames); len(missing) > 0 {
+	if missing := servers.Missing(check.ColumnarSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the columnar projection did not happen in the runs of the fixed seeds on a server", missing)
 	}
 	if missing := servers.Missing(harness.LimitProbeSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the limits did not happen in the runs of the fixed seeds on a server", missing)
 	}
-	if missing := servers.Missing(harness.UnsettledSceneNames); len(missing) > 0 {
+	if missing := servers.Missing(check.UnsettledSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the unsettled events did not happen in the runs of the fixed seeds on a server", missing)
 	}
-	if missing := servers.Missing(harness.SkipSceneNames); len(missing) > 0 {
+	if missing := servers.Missing(check.SkipSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the fixed seeds on a server", missing)
 	}
-	if missing := all.Missing(slices.Concat(harness.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
+	if missing := all.Missing(slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Schedules did not happen in the runs of the faults of the fixed seeds", missing)
 	}
 }
@@ -228,7 +229,7 @@ func runFaultsPart(t *testing.T, seed harness.Seed, size harness.Size, part harn
 // checkFaults fails the test unless the runs of the faults of size with n
 // seeds injected each fault of the size n times, and unless each scene of
 // the faults of the size happened.
-func checkFaults(t *testing.T, size harness.Size, n int, injected map[string]int, scenes harness.Scenes) {
+func checkFaults(t *testing.T, size harness.Size, n int, injected map[string]int, scenes check.Scenes) {
 	t.Helper()
 	want := map[string]int{
 		harness.FaultKill:       size.Kills,

@@ -1,0 +1,585 @@
+package check
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// countKeyScenes counts a resend after an unknown outcome, sends of one key
+// at once by two workers, a begin that waits for a Transaction of its key,
+// and a key of two tenants that the server answered.
+func TestCountKeyScenes(t *testing.T) {
+	send := func(w, invoked, ended int, method, tn string, o history.Outcome) history.Op {
+		return history.Op{Worker: w, Invoked: invoked, Ended: ended, Outcome: o, Request: &history.Request{Method: method, Tenant: tn, Key: "k"}}
+	}
+	for _, tc := range []struct {
+		name string
+		ops  []history.Op
+		want Scenes
+	}{
+		{"a resend after an unknown outcome", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "", history.Unknown), send(0, 2, 3, history.MethodExecuteTx, "", history.OK)}, Scenes{SceneResendUnknown: 1}},
+		{"two batches of two workers at once", []history.Op{send(0, 0, 3, history.MethodExecuteTx, "", history.OK), send(1, 1, 2, history.MethodExecuteTx, "", history.OK)}, Scenes{SceneSameKeyAtOnce: 1}},
+		{"a begin while a Transaction of the key runs", []history.Op{send(0, 0, -1, history.MethodTransaction, "", history.Unknown), send(1, 1, 2, history.MethodTransaction, "", history.OK)}, Scenes{SceneSameKeyAtOnce: 1, SceneBeginWaitsForKey: 1}},
+		{"one key of two tenants", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "a", history.OK), send(0, 2, 3, history.MethodExecuteTx, "", history.Fail)}, Scenes{SceneSameKeyOtherTenant: 1}},
+		{"no scene: one after the other, and a key of a tenant with no answer", []history.Op{send(0, 0, 1, history.MethodExecuteTx, "", history.OK), send(1, 2, 3, history.MethodExecuteTx, "", history.OK), send(0, 4, -1, history.MethodExecuteTx, "a", history.Unknown)}, Scenes{}},
+	} {
+		c := &TxChecker{ops: tc.ops, marker: make([]int64, len(tc.ops)), byMarker: map[int64]int{}, committed: map[int][]logentry.LSN{}}
+		for i := range c.ops {
+			c.ops[i].ID = i
+		}
+		if err := c.groupKeys(); err != nil {
+			t.Fatal(err)
+		}
+		c.checkKeys(nil)
+		for _, name := range []string{SceneResendUnknown, SceneSameKeyAtOnce, SceneBeginWaitsForKey, SceneSameKeyOtherTenant} {
+			if c.scenes[name] != tc.want[name] {
+				t.Errorf("%s: the scene %s has the count %d, want %d", tc.name, name, c.scenes[name], tc.want[name])
+			}
+		}
+	}
+}
+
+func makeSyntheticChecker(ops []history.Op, commits map[int][]logentry.LSN, commitOp map[logentry.LSN]int, lsns []logentry.LSN, times map[logentry.LSN]time.Time, shardOf map[logentry.LSN]string) *TxChecker {
+	c := &TxChecker{
+		ops:           ops,
+		model:         newTxModel(),
+		statements:    make([][]syntax.Statement, len(ops)),
+		marker:        make([]int64, len(ops)),
+		byMarker:      map[int64]int{},
+		committed:     commits,
+		commitOp:      commitOp,
+		multiAssigned: map[logentry.LSN]bool{},
+		sendsOf:       map[logentry.LSN][]int{},
+		lsns:          lsns,
+		leaderTime:    times,
+		multiShard:    shardOf != nil,
+		shardOf:       shardOf,
+		scenes:        Scenes{},
+	}
+	for i := range c.ops {
+		c.ops[i].ID = i
+	}
+	return c
+}
+
+func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const (
+		id1 = "0194f000-0000-7000-8000-000000000001"
+		id2 = "0194f000-0000-7000-8000-000000000002"
+	)
+
+	t.Run("M=0 unmarked Transaction replay is TX-6", func(t *testing.T) {
+		ops := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "k0"}, Response: &history.Response{Replayed: true}},
+		}
+		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, map[logentry.LSN]int{}, nil, map[logentry.LSN]time.Time{}, nil)
+		if err := c.groupKeys(); err != nil {
+			t.Fatal(err)
+		}
+		c.checkKeys(c.done())
+		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("violations = %v, want TX-6 for M=0 replay", c.violations)
+		}
+	})
+
+	t.Run("M=1 dead-zone replay before first commit is TX-6", func(t *testing.T) {
+		ops := []history.Op{
+			// op 0: replay ends BEFORE op 1 even starts!
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k1"}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
+			// op 1: commits key k1 at LSN 10
+			{Worker: 1, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k1"}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+		}
+		c := makeSyntheticChecker(ops,
+			map[int][]logentry.LSN{0: {10}, 1: {10}},
+			map[logentry.LSN]int{10: 1},
+			[]logentry.LSN{10},
+			map[logentry.LSN]time.Time{10: base},
+			nil,
+		)
+		c.marker[0], c.marker[1] = 1, 1
+		if err := c.groupKeys(); err != nil {
+			t.Fatal(err)
+		}
+		c.checkKeys(c.done())
+		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" && v.Message != "" }) {
+			t.Fatalf("violations = %v, want TX-6 for pre-commit dead-zone replay", c.violations)
+		}
+	})
+
+	t.Run("M=1 replayed Transaction gives the results of CommitTx.steps", func(t *testing.T) {
+		read := history.StepResult{Count: 2, Rows: [][]history.Value{{history.Int64Value(1)}, {history.Int64Value(2)}}}
+		marker := history.StepResult{Count: 1}
+		for _, tc := range []struct {
+			name        string
+			commitSteps int
+			replay      []history.StepResult
+			want        bool
+		}{
+			{"the tail", 1, []history.StepResult{marker}, false},
+			{"no statement in CommitTx", 0, nil, false},
+			{"missing", 1, nil, true},
+			{"wrong count", 1, []history.StepResult{{Count: 2}}, true},
+			{"every result", 1, []history.StepResult{read, marker}, true},
+			{"a result without CommitTx.steps", 0, []history.StepResult{marker}, true},
+		} {
+			ops := []history.Op{
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx", CommitSteps: tc.commitSteps, Steps: []history.Step{{SQL: "SELECT k FROM t0"}, MarkerStep(1)}}, Response: &history.Response{Results: []history.StepResult{read, marker}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx"}, Response: &history.Response{Replayed: true, Results: tc.replay}},
+			}
+			c := makeSyntheticChecker(ops,
+				map[int][]logentry.LSN{0: {10}, 1: {10}},
+				nil,
+				[]logentry.LSN{10},
+				map[logentry.LSN]time.Time{10: base},
+				nil,
+			)
+			if err := c.readRequests(); err != nil {
+				t.Fatal(err)
+			}
+			c.commitOp = map[logentry.LSN]int{10: 0}
+			c.checkKeys(c.done())
+			got := slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" })
+			if got != tc.want {
+				t.Errorf("%s: violations = %v, want TX-6: %t", tc.name, c.violations, tc.want)
+			}
+		}
+	})
+
+	t.Run("M=1 tampered Transaction Emits on replay is TX-6", func(t *testing.T) {
+		ops := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx", Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{Emits: []history.EmitResult{{EventID: id1, Seq: 1, Receipt: "r1"}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Key: "ktx"}, Response: &history.Response{Replayed: true, Emits: []history.EmitResult{{EventID: id2, Seq: 1, Receipt: "r1"}}}},
+		}
+		c := makeSyntheticChecker(ops,
+			map[int][]logentry.LSN{0: {10}, 1: {10}},
+			nil,
+			[]logentry.LSN{10},
+			map[logentry.LSN]time.Time{10: base},
+			nil,
+		)
+		if err := c.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		c.commitOp = map[logentry.LSN]int{10: 0}
+		c.checkKeys(c.done())
+		if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("violations = %v, want TX-6 for tampered Transaction Emits on replay", c.violations)
+		}
+	})
+
+	t.Run("M=2 TTL-separated fresh-marker reuse: clean, stale replay, dead-zone, and SceneResendAfterTTL", func(t *testing.T) {
+		build := func(replayRes *history.Response, deadZone bool) *TxChecker {
+			ops := []history.Op{
+				// op 0: Epoch 1 commit (m=1, TTL=1s) at LSN 10, t=0s
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2", TTLSeconds: 1, Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}},
+				// op 1: TTL probe at LSN 11, t=2s
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{MarkerStep(99)}}, Response: &history.Response{}},
+				// op 2: Epoch 2 commit (m=2, TTL=7200s) at LSN 12, t=2.1s
+				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}},
+				// op 3: Epoch 2 duplicate replay
+				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}, Response: replayRes},
+			}
+			commits := map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {12}, 3: {12}}
+			if deadZone {
+				// Place op 3 in the dead zone after probe (t=2s) and before op 2 starts!
+				ops[3].Invoked, ops[3].Ended = 4, 5
+			}
+			c := makeSyntheticChecker(ops,
+				commits,
+				nil,
+				[]logentry.LSN{10, 11, 12},
+				map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(2100 * time.Millisecond)},
+				nil,
+			)
+			if err := c.readRequests(); err != nil {
+				t.Fatal(err)
+			}
+			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}
+			c.checkKeys(c.done())
+			return c
+		}
+
+		// Clean M=2: op 3 replays Epoch 2 response.
+		clean := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}, Emits: []history.EmitResult{{EventID: id2, Seq: 2}}}, false)
+		if len(clean.violations) > 0 {
+			t.Fatalf("clean M=2 violations = %v, want none", clean.violations)
+		}
+		if clean.scenes[SceneResendAfterTTL] != 1 {
+			t.Errorf("clean M=2 SceneResendAfterTTL = %d, want 1", clean.scenes[SceneResendAfterTTL])
+		}
+
+		// Stale replay: op 3 returns Epoch 1 response instead of Epoch 2 response.
+		stale := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}, Emits: []history.EmitResult{{EventID: id1, Seq: 1}}}, false)
+		if !slices.ContainsFunc(stale.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("stale M=2 replay violations = %v, want TX-6", stale.violations)
+		}
+
+		// Dead-zone replay: op 3 replays between Epoch 1 expiry and Epoch 2 commit.
+		dz := build(&history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}, true)
+		if !slices.ContainsFunc(dz.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("dead-zone M=2 replay violations = %v, want TX-6", dz.violations)
+		}
+
+		// Early Epoch-2 commit before Epoch-1 TTL expiry is caught as TX-6.
+		opsEarly := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2e", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "k2e", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}, Response: &history.Response{}},
+		}
+		cEarly := makeSyntheticChecker(opsEarly,
+			map[int][]logentry.LSN{0: {10}, 1: {11}},
+			nil,
+			[]logentry.LSN{10, 11},
+			map[logentry.LSN]time.Time{10: base, 11: base.Add(time.Second)},
+			nil,
+		)
+		if err := cEarly.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		cEarly.commitOp = map[logentry.LSN]int{10: 0, 11: 1}
+		cEarly.checkKeys(cEarly.done())
+		if !slices.ContainsFunc(cEarly.violations, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("early Epoch-2 commit violations = %v, want TX-6", cEarly.violations)
+		}
+	})
+
+	t.Run("M=2 PURGE TENANT-separated dead-zone replay and stale replay are TX-6", func(t *testing.T) {
+		runPurged := func(deadZone, stale bool) []history.Violation {
+			ops := []history.Op{
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []history.Step{MarkerStepIn("t1", 1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Steps: []history.Step{{SQL: "PURGE TENANT"}, MarkerStepIn("t1", 2)}}, Response: &history.Response{}},
+				{Worker: 0, Invoked: 6, Ended: 7, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []history.Step{MarkerStepIn("t1", 1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 2}}}},
+				{Worker: 0, Invoked: 8, Ended: 9, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []history.Step{MarkerStepIn("t1", 1)}}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 2}}}},
+			}
+			if deadZone {
+				ops[3].Invoked, ops[3].Ended = 4, 5
+			}
+			if stale {
+				ops[3].Response.Results[0].Count = 1
+			}
+			c := makeSyntheticChecker(ops,
+				map[int][]logentry.LSN{0: {10, 12}, 1: {11}, 2: {10, 12}, 3: {10, 12}},
+				nil,
+				[]logentry.LSN{10, 11, 12},
+				map[logentry.LSN]time.Time{10: base, 11: base.Add(time.Millisecond), 12: base.Add(2 * time.Millisecond)},
+				nil,
+			)
+			if err := c.readRequests(); err != nil {
+				t.Fatal(err)
+			}
+			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}
+			c.multiAssigned[10] = true
+			c.multiAssigned[12] = true
+			c.checkKeys(c.done())
+			return c.violations
+		}
+		if vs := runPurged(false, false); len(vs) > 0 {
+			t.Fatalf("clean PURGE M=2 violations = %v, want none", vs)
+		}
+		if vs := runPurged(true, false); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("post-PURGE dead-zone replay violations = %v, want TX-6", vs)
+		}
+		if vs := runPurged(false, true); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("post-PURGE stale Epoch-1 replay violations = %v, want TX-6", vs)
+		}
+	})
+
+	t.Run("cross-shard clock skew does not mix shard clocks", func(t *testing.T) {
+		shardA := shardmap.Default().ShardForTenant(sqlmodel.TenantType, "tenant-0")
+		shardB := shardmap.GlobalID
+		if shardA == shardB {
+			t.Fatal("expected distinct shards")
+		}
+		// Op 0 commits on shardA at t=0s (TTL=1s, expiry=1s).
+		// Op 1 commits on shardB at t=10s (skewed ahead of shardA!) before Op 2 starts.
+		// Op 2 replays Op 0 on shardA, followed by Op 3 committing on shardA at t=0.5s (still within shardA's TTL!).
+		ops := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 1, Invoked: 1, Ended: 2, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx}, Response: &history.Response{}},
+			{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}, Response: &history.Response{Replayed: true, Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 5, Ended: 6, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0"}, Response: &history.Response{}},
+		}
+		shardOf := map[logentry.LSN]string{10: shardA, 11: shardB, 12: shardA}
+		times := map[logentry.LSN]time.Time{
+			10: base,
+			11: base.Add(10 * time.Second), // shardB ahead by 10s
+			12: base.Add(500 * time.Millisecond),
+		}
+		c := makeSyntheticChecker(ops,
+			map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {10}, 3: {12}},
+			map[logentry.LSN]int{10: 0, 11: 1, 12: 3},
+			[]logentry.LSN{10, 11, 12},
+			times,
+			shardOf,
+		)
+		c.marker[0], c.marker[1], c.marker[2], c.marker[3] = 1, 2, 1, 3
+		if err := c.groupKeys(); err != nil {
+			t.Fatal(err)
+		}
+		c.checkKeys(c.done())
+		if len(c.violations) > 0 {
+			t.Fatalf("valid shardA replay with skewed shardB clock reported violations %v, want none", c.violations)
+		}
+		if c.scenes[SceneResendAfterTTL] != 0 {
+			t.Errorf("skewed shardB clock falsely incremented SceneResendAfterTTL to %d", c.scenes[SceneResendAfterTTL])
+		}
+
+		// Conversely, if Op 2 ran again on shardA after shardA expired (t=2s),
+		// a lagging shardB commit (t=0.2s) after Op 2 must NOT falsely trigger TX-6.
+		opsLag := slices.Clone(ops)
+		opsLag[2] = history.Op{Worker: 0, Invoked: 3, Ended: 4, Outcome: history.Fail, Reason: reasons.UniqueViolation.Reason(), Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "tenant-0", Key: "kskew", TTLSeconds: 1}}
+		// Op 1 commits on shardA at t=2s (advancing shardA past expiry!), Op 3 commits on shardB at t=0.2s (lagging!).
+		cLag := makeSyntheticChecker(opsLag,
+			map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {10}, 3: {12}},
+			map[logentry.LSN]int{10: 0, 11: 1, 12: 3},
+			[]logentry.LSN{10, 11, 12},
+			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(200 * time.Millisecond)},
+			map[logentry.LSN]string{10: shardA, 11: shardA, 12: shardB},
+		)
+		cLag.marker[0], cLag.marker[1], cLag.marker[2], cLag.marker[3] = 1, 2, 1, 3
+		if err := cLag.groupKeys(); err != nil {
+			t.Fatal(err)
+		}
+		cLag.checkKeys(cLag.done())
+		if len(cLag.violations) > 0 {
+			t.Fatalf("post-TTL shardA re-execution with lagging shardB clock reported false violations %v, want none", cLag.violations)
+		}
+	})
+
+	t.Run("KeyReuseProbe verifies IDEMPOTENCY_KEY_REUSED and catches violations", func(t *testing.T) {
+		runProbe := func(outcome history.Outcome, reason string, replayedResp bool, probeCommitted bool) (*TxChecker, []history.Violation) {
+			probe := history.Op{
+				Worker: 0, Invoked: 2, Ended: 3, Outcome: outcome, Reason: reason,
+				Request: &history.Request{Method: history.MethodExecuteTx, Key: "kr", KeyReuseProbe: true},
+			}
+			if replayedResp {
+				probe.Response = &history.Response{Replayed: true}
+			}
+			ops := []history.Op{
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "kr"}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+				probe,
+			}
+			commits := map[int][]logentry.LSN{0: {10}}
+			commitOp := map[logentry.LSN]int{10: 0}
+			lsns := []logentry.LSN{10}
+			times := map[logentry.LSN]time.Time{10: base}
+			if probeCommitted {
+				commits[1] = []logentry.LSN{11}
+				commitOp[11] = 1
+				lsns = append(lsns, 11)
+				times[11] = base.Add(time.Millisecond)
+			}
+			c := makeSyntheticChecker(ops, commits, commitOp, lsns, times, nil)
+			c.marker[0], c.marker[1] = 1, 2
+			if err := c.groupKeys(); err != nil {
+				t.Fatal(err)
+			}
+			c.checkKeys(c.done())
+			return c, c.violations
+		}
+
+		cOK, vsOK := runProbe(history.Fail, reasons.IdempotencyKeyReused.Reason(), false, false)
+		if len(vsOK) > 0 {
+			t.Fatalf("clean KeyReuseProbe reported violations %v, want none", vsOK)
+		}
+		if cOK.scenes[SceneIdempotencyKeyReused] != 1 {
+			t.Errorf("clean KeyReuseProbe SceneIdempotencyKeyReused = %d, want 1", cOK.scenes[SceneIdempotencyKeyReused])
+		}
+		if _, vs := runProbe(history.OK, "", false, true); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("committed KeyReuseProbe violations = %v, want TX-6", vs)
+		}
+		if _, vs := runProbe(history.OK, "", true, false); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("replayed KeyReuseProbe violations = %v, want TX-6", vs)
+		}
+		if _, vs := runProbe(history.Fail, reasons.IdempotencyKeyReused.Reason(), false, true); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "TX-6" }) {
+			t.Fatalf("IDEMPOTENCY_KEY_REUSED with committed marker violations = %v, want TX-6", vs)
+		}
+
+		// Resent fresh-marker KeyReuseProbe whose base tx never committed: sends()
+		// attributes the commit to both resends and picks the OK resend in byMarker.
+		opsCut := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Cut: true, Request: &history.Request{Method: history.MethodTransaction, Key: "krcut", Steps: []history.Step{MarkerStep(1)}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Method: history.MethodExecuteTx, Key: "krcut", KeyReuseProbe: true, Steps: []history.Step{MarkerStep(2)}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "krcut", KeyReuseProbe: true, Steps: []history.Step{MarkerStep(2)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+		}
+		cCut := makeSyntheticChecker(opsCut, map[int][]logentry.LSN{}, nil, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
+		if err := cCut.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cCut.byMarker[2]; got != 2 {
+			t.Fatalf("byMarker[2] = %d, want 2 (OK resend)", got)
+		}
+		if got := cCut.sends(2); !slices.Equal(got, []int{1, 2}) {
+			t.Fatalf("sends(2) = %v, want [1 2]", got)
+		}
+
+		// A Transaction probe with another idempotency_fingerprint whose base
+		// failed: its first send commits its marker, and its client cuts
+		// after CommitTx. The resend gets the first response of the probe
+		// replayed at BeginTx, and sends no marker. It takes the marker of
+		// the first send, so the commit is its own, and no violation.
+		fp0, fp1 := FingerprintFor("krfp", 0), FingerprintFor("krfp", 1)
+		opsFp := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.Fail, Reason: reasons.TxConflict.Reason(), Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: LongTTLSeconds, Fingerprint: fp0, Steps: []history.Step{MarkerStepIn("t1", 1)}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Unknown, Cut: true, Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: LongTTLSeconds, Fingerprint: fp1, FailsWith: reasons.IdempotencyKeyReused.Reason(), Steps: []history.Step{MarkerStepIn("t1", 2)}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: LongTTLSeconds, Fingerprint: fp1, FailsWith: reasons.IdempotencyKeyReused.Reason()}, Response: &history.Response{Replayed: true}},
+		}
+		cFp := makeSyntheticChecker(opsFp, map[int][]logentry.LSN{1: {10}}, map[logentry.LSN]int{10: 1}, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
+		if err := cFp.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cFp.sends(1); !slices.Equal(got, []int{1, 2}) {
+			t.Fatalf("sends(1) = %v, want [1 2]", got)
+		}
+		if got := cFp.byMarker[2]; got != 1 {
+			t.Fatalf("byMarker[2] = %d, want 1, the send that sent the marker", got)
+		}
+		cFp.checkKeys(cFp.done())
+		if len(cFp.violations) > 0 {
+			t.Fatalf("replay of the own commit of a probe reported violations %v, want none", cFp.violations)
+		}
+
+		// Fresh-marker Epoch-2 op arriving before Epoch-1 expires (e.g. backward
+		// clock jump) legitimately receives IDEMPOTENCY_KEY_REUSED with zero violations.
+		opsBack := []history.Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Key: "kback", TTLSeconds: 1, Steps: []history.Step{MarkerStep(1)}}, Response: &history.Response{Results: []history.StepResult{{Count: 1}}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.Fail, Reason: reasons.IdempotencyKeyReused.Reason(), Request: &history.Request{Method: history.MethodExecuteTx, Key: "kback", TTLSeconds: LongTTLSeconds, Steps: []history.Step{MarkerStep(2)}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{MarkerStep(3)}}, Response: &history.Response{}},
+		}
+		cBack := makeSyntheticChecker(opsBack,
+			map[int][]logentry.LSN{0: {10}, 2: {11}},
+			nil,
+			[]logentry.LSN{10, 11},
+			map[logentry.LSN]time.Time{10: base, 11: base.Add(200 * time.Millisecond)},
+			nil,
+		)
+		if err := cBack.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		cBack.commitOp = map[logentry.LSN]int{10: 0, 11: 2}
+		cBack.checkKeys(cBack.done())
+		if len(cBack.violations) > 0 {
+			t.Fatalf("fresh-marker Epoch-2 rejected before expiry reported violations %v, want none", cBack.violations)
+		}
+	})
+
+	t.Run("M=2 streamcheck checkEmitResults catches tampered Seq/EventID without skipping", func(t *testing.T) {
+		var ev1ID, ev2ID [16]byte
+		ev1ID[6], ev1ID[8], ev1ID[15] = 0x70, 0x80, 1
+		ev2ID[6], ev2ID[8], ev2ID[15] = 0x70, 0x80, 2
+		emitMut := []history.Emit{{Stream: KeepStream, Type: "e", Payload: []byte("m2p")}}
+		runEmitCheck := func(tamperSeq bool) []history.Violation {
+			e2Seq := uint64(2)
+			if tamperSeq {
+				e2Seq = 99
+			}
+			ops := []history.Op{
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "ke", Steps: []history.Step{MarkerStepIn("t1", 1)}, Emits: emitMut}, Response: &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(ev1ID), Seq: 1}}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Steps: []history.Step{{SQL: "PURGE TENANT"}, MarkerStepIn("t1", 2)}}, Response: &history.Response{}},
+				{Worker: 0, Invoked: 4, Ended: 5, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Key: "ke", Steps: []history.Step{MarkerStepIn("t1", 1)}, Emits: emitMut}, Response: &history.Response{Emits: []history.EmitResult{{EventID: EventIDText(ev2ID), Seq: e2Seq}}}},
+			}
+			c := makeSyntheticChecker(ops,
+				map[int][]logentry.LSN{0: {10, 12}, 1: {11}, 2: {10, 12}},
+				nil,
+				[]logentry.LSN{10, 11, 12},
+				map[logentry.LSN]time.Time{10: base, 11: base.Add(time.Millisecond), 12: base.Add(2 * time.Millisecond)},
+				nil,
+			)
+			c.streams = newStreamChecker()
+			c.streams.appended[10] = []*committedEvent{{lsn: 10, event: logentry.StreamEvent{EventID: ev1ID, Seq: 1, Payload: loadEventBytes("e", "m2p")}}}
+			c.streams.appended[12] = []*committedEvent{{lsn: 12, event: logentry.StreamEvent{EventID: ev2ID, Seq: 2, Payload: loadEventBytes("e", "m2p")}}}
+			if err := c.readRequests(); err != nil {
+				t.Fatal(err)
+			}
+			c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 2}
+			c.multiAssigned[10] = true
+			c.multiAssigned[12] = true
+			if err := c.checkEmitResults(); err != nil {
+				t.Fatal(err)
+			}
+			return c.violations
+		}
+		if vs := runEmitCheck(false); len(vs) > 0 {
+			t.Fatalf("clean M=2 checkEmitResults violations = %v, want none", vs)
+		}
+		if vs := runEmitCheck(true); !slices.ContainsFunc(vs, func(v history.Violation) bool { return v.Invariant == "EV-1" }) {
+			t.Fatalf("tampered M=2 checkEmitResults violations = %v, want EV-1", vs)
+		}
+	})
+}
+
+// A Transaction that ends before it sends the insert of its marker sends no
+// marker, and it can be the first send of its logical request: a kill of the
+// server refuses its connection. The logical requests of one key differ in
+// TTL, so such a send joins the group of its TTL, in any order of the starts.
+func TestGroupKeysPutsASendWithoutAMarkerInTheGroupOfItsTTL(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tx := func(invoked int, ttl int64, o history.Outcome, steps ...history.Step) history.Op {
+		op := history.Op{Worker: 0, Invoked: invoked, Ended: invoked + 1, Outcome: o, Request: &history.Request{Method: history.MethodTransaction, Tenant: "t1", Key: "k", TTLSeconds: ttl, Steps: steps}}
+		if o == history.OK {
+			op.Response = &history.Response{}
+		} else {
+			op.Error = "unavailable: connect: connection refused"
+		}
+		return op
+	}
+
+	t.Run("the first send of the reuse after the TTL sent no marker", func(t *testing.T) {
+		ops := []history.Op{
+			tx(0, ShortTTLSeconds, history.OK, MarkerStepIn("t1", 1)),
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: history.OK, Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "t1", Steps: []history.Step{MarkerStepIn("t1", 99)}}, Response: &history.Response{}},
+			tx(4, LongTTLSeconds, history.Fail),
+			tx(6, LongTTLSeconds, history.OK, MarkerStepIn("t1", 2)),
+		}
+		c := makeSyntheticChecker(ops,
+			map[int][]logentry.LSN{0: {10}, 1: {11}, 2: {12}, 3: {12}},
+			nil,
+			[]logentry.LSN{10, 11, 12},
+			map[logentry.LSN]time.Time{10: base, 11: base.Add(2 * time.Second), 12: base.Add(2100 * time.Millisecond)},
+			nil,
+		)
+		if err := c.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if c.group[2] != c.group[3] || c.group[2] == c.group[0] || c.marker[2] != 2 {
+			t.Fatalf("operation 2 is in the group %d with the marker %d, operation 0 in the group %d, and operation 3 in the group %d: want operation 2 in the group of operation 3, with the marker 2", c.group[2], c.marker[2], c.group[0], c.group[3])
+		}
+		c.commitOp = map[logentry.LSN]int{10: 0, 11: 1, 12: 3}
+		c.checkKeys(c.done())
+		if len(c.violations) > 0 {
+			t.Fatalf("violations = %v, want none", c.violations)
+		}
+	})
+
+	t.Run("no send of either request sent a marker", func(t *testing.T) {
+		ops := []history.Op{tx(0, ShortTTLSeconds, history.Fail), tx(2, LongTTLSeconds, history.Fail), tx(4, LongTTLSeconds, history.Fail)}
+		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
+		if err := c.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if want := []int{0, 1, 1}; !slices.Equal(c.group, want) {
+			t.Fatalf("groups = %v, want %v", c.group, want)
+		}
+	})
+
+	t.Run("a send without a marker whose TTL two markers of the key have is a load error", func(t *testing.T) {
+		ops := []history.Op{
+			tx(0, LongTTLSeconds, history.OK, MarkerStepIn("t1", 1)),
+			tx(2, LongTTLSeconds, history.OK, MarkerStepIn("t1", 2)),
+			tx(4, LongTTLSeconds, history.Fail),
+		}
+		c := makeSyntheticChecker(ops, map[int][]logentry.LSN{}, nil, nil, map[logentry.LSN]time.Time{}, nil)
+		if err := c.readRequests(); err == nil {
+			t.Fatalf("readRequests grouped operation 2 into the group %d, want an error", c.group[2])
+		}
+	})
+}

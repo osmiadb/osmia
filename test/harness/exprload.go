@@ -8,6 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -38,8 +42,7 @@ import (
 
 // The tables of the load of the expressions.
 const (
-	exTable  = "ex"
-	genTable = "gen"
+	exTable = "ex"
 )
 
 // The statements that create the tables of the load of the expressions. The
@@ -51,7 +54,7 @@ const (
 		"d Nullable(DECIMAL(12, 4)), e Nullable(DECIMAL(38, 2)), s Nullable(STRING), y Nullable(BYTES), " +
 		"ts Nullable(TIMESTAMP), dt Nullable(DATE), iv Nullable(INTERVAL), a Array(INT64), m Map(STRING, INT64), " +
 		"st Nullable(Struct(x INT64, w Nullable(STRING), z Struct(v DECIMAL(12, 4), a Array(INT64)))), j Nullable(JSON), PRIMARY KEY (k))"
-	createGenTable = "CREATE TABLE " + genTable + " (u UUID, m INT64, i INT64, t TIMESTAMP, PRIMARY KEY (u))"
+	createGenTable = "CREATE TABLE " + check.GenTable + " (u UUID, m INT64, i INT64, t TIMESTAMP, PRIMARY KEY (u))"
 )
 
 // exColumns are the columns of exTable after its key, which an insert
@@ -71,22 +74,22 @@ const idQuery = "SELECT uuidv7() AS u, NOW() AS t"
 
 // exprCreateSteps returns the statements that create the tables of the load
 // of the expressions.
-func exprCreateSteps() []Step {
-	return []Step{{SQL: createExTable}, {SQL: createGenTable}}
+func exprCreateSteps() []history.Step {
+	return []history.Step{{SQL: createExTable}, {SQL: createGenTable}}
 }
 
 // exprInsertSteps returns the statement that inserts the rows at the hot
 // keys of exTable.
-func exprInsertSteps(r *rand.Rand) []Step {
+func exprInsertSteps(r *rand.Rand) []history.Step {
 	g := exValues{r: r}
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for k := range exHot {
-		tuples = append(tuples, "("+paramMarks(len(params), len(exColumns)+1)+")")
-		params = append(params, Int64Value(int64(k)))
+		tuples = append(tuples, "("+check.ParamMarks(len(params), len(exColumns)+1)+")")
+		params = append(params, history.Int64Value(int64(k)))
 		params = append(params, g.row()...)
 	}
-	return []Step{
+	return []history.Step{
 		{SQL: "INSERT INTO " + exTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params},
 	}
 }
@@ -95,37 +98,37 @@ func exprInsertSteps(r *rand.Rand) []Step {
 // the expressions after the load, and the Query of uuidv7() and NOW().
 func exprFinalReads() []txOp {
 	return []txOp{
-		{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + exTable + " ORDER BY k"}}},
-		{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + genTable + " ORDER BY u"}}},
-		{method: MethodQuery, steps: []Step{{SQL: idQuery}}},
+		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM " + exTable + " ORDER BY k"}}},
+		{method: history.MethodQuery, steps: []history.Step{{SQL: "SELECT * FROM " + check.GenTable + " ORDER BY u"}}},
+		{method: history.MethodQuery, steps: []history.Step{{SQL: idQuery}}},
 	}
 }
 
 // exprOp returns the next request of a worker with expressions, which reads
 // its random numbers from rng.
 func (p *planner) exprOp(rng *rand.Rand) txOp {
-	batch := func(steps []Step) txOp { return txOp{method: MethodExecuteTx, steps: steps} }
+	batch := func(steps []history.Step) txOp { return txOp{method: history.MethodExecuteTx, steps: steps} }
 	var op txOp
 	switch k := rng.IntN(100); {
 	case k < 25:
-		op = txOp{method: MethodQuery, steps: []Step{exprRead(rng)}}
+		op = txOp{method: history.MethodQuery, steps: []history.Step{exprRead(rng)}}
 	case k < 35:
-		op = batch(p.marked([]Step{exprRead(rng)}))
+		op = batch(p.marked([]history.Step{exprRead(rng)}))
 	case k < 60:
-		op = batch(p.marked([]Step{exprUpdate(rng)}))
+		op = batch(p.marked([]history.Step{exprUpdate(rng)}))
 	case k < 75:
-		op = batch(p.marked([]Step{p.exprInsert(rng)}))
+		op = batch(p.marked([]history.Step{p.exprInsert(rng)}))
 	case k < 88:
-		steps := []Step{p.idInsert(rng, 0)}
+		steps := []history.Step{p.idInsert(rng, 0)}
 		if rng.IntN(3) == 0 {
 			steps = append(steps, p.idInsert(rng, int64(len(steps[0].Params)/2)))
 		}
 		op = batch(p.marked(steps))
 	default:
-		op = txOp{method: MethodQuery, steps: []Step{{SQL: idQuery}}}
+		op = txOp{method: history.MethodQuery, steps: []history.Step{{SQL: idQuery}}}
 	}
-	if op.method == MethodExecuteTx && rng.IntN(100) < sameStatementsPercent {
-		op.method, op.rollback = MethodTransaction, rng.IntN(rollbackOneIn) == 0
+	if op.method == history.MethodExecuteTx && rng.IntN(100) < sameStatementsPercent {
+		op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
 	}
 	return op
 }
@@ -133,7 +136,7 @@ func (p *planner) exprOp(rng *rand.Rand) txOp {
 // exprRead returns a read of exTable whose items are expressions: of every
 // row, of a range of the keys, or of the rows that a condition passes, in
 // the order of the key.
-func exprRead(rng *rand.Rand) Step {
+func exprRead(rng *rand.Rand) history.Step {
 	g := &exprGen{r: rng, cols: true}
 	name := exTable
 	from := exTable
@@ -154,54 +157,54 @@ func exprRead(rng *rand.Rand) Step {
 	switch rng.IntN(4) {
 	case 0:
 		lo := rng.IntN(exHot)
-		where = " WHERE k >= " + mark(len(g.params)) + " AND k < " + mark(len(g.params)+1)
-		g.params = append(g.params, Int64Value(int64(lo)), Int64Value(int64(lo+1+rng.IntN(exHot))))
+		where = " WHERE k >= " + check.Mark(len(g.params)) + " AND k < " + check.Mark(len(g.params)+1)
+		g.params = append(g.params, history.Int64Value(int64(lo)), history.Int64Value(int64(lo+1+rng.IntN(exHot))))
 		if rng.IntN(2) == 0 {
 			where += " AND " + g.boolean(2)
 		}
 	case 1:
 		where = " WHERE " + g.boolean(2)
 	case 2:
-		where = " WHERE k = " + mark(len(g.params)) + " AND "
-		g.params = append(g.params, Int64Value(int64(rng.IntN(exHot))))
+		where = " WHERE k = " + check.Mark(len(g.params)) + " AND "
+		g.params = append(g.params, history.Int64Value(int64(rng.IntN(exHot))))
 		where += g.boolean(1)
 	}
-	return Step{SQL: "SELECT " + strings.Join(items, ", ") + " FROM " + from + where + " ORDER BY k", Params: g.params}
+	return history.Step{SQL: "SELECT " + strings.Join(items, ", ") + " FROM " + from + where + " ORDER BY k", Params: g.params}
 }
 
 // exprUpdate returns a statement that sets one to three columns of the row
 // at a hot key of exTable to expressions of the row.
-func exprUpdate(rng *rand.Rand) Step {
+func exprUpdate(rng *rand.Rand) history.Step {
 	g := &exprGen{r: rng, cols: true}
 	var sets []string
 	for _, i := range rng.Perm(len(exColumns))[:1+rng.IntN(3)] {
 		sets = append(sets, exColumns[i]+" = "+g.column(exColumns[i], 2))
 	}
-	cond := "k = " + mark(len(g.params))
-	g.params = append(g.params, Int64Value(int64(rng.IntN(exHot))))
+	cond := "k = " + check.Mark(len(g.params))
+	g.params = append(g.params, history.Int64Value(int64(rng.IntN(exHot))))
 	if rng.IntN(3) == 0 {
 		cond += " AND " + g.boolean(1)
 	}
-	return Step{SQL: "UPDATE " + exTable + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: g.params}
+	return history.Step{SQL: "UPDATE " + exTable + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: g.params}
 }
 
 // exprInsert returns a statement that inserts one or two rows into exTable,
 // at keys of the batch alone, or now and then at a hot key, which can have a
 // row. Its values are parameters, and expressions of parameters and literals.
-func (p *planner) exprInsert(rng *rand.Rand) Step {
+func (p *planner) exprInsert(rng *rand.Rand) history.Step {
 	g := &exprGen{r: rng}
 	var tuples []string
 	for range 1 + rng.IntN(2) {
-		k := Int64Value(p.exKey())
+		k := history.Int64Value(p.exKey())
 		if rng.IntN(10) == 0 {
-			k = Int64Value(int64(rng.IntN(exHot)))
+			k = history.Int64Value(int64(rng.IntN(exHot)))
 		}
-		values := []string{mark(len(g.params))}
+		values := []string{check.Mark(len(g.params))}
 		g.params = append(g.params, k)
 		ev := exValues{r: rng}
 		for _, c := range exColumns {
 			if rng.IntN(2) == 0 {
-				values = append(values, mark(len(g.params)))
+				values = append(values, check.Mark(len(g.params)))
 				g.params = append(g.params, ev.of(c))
 				continue
 			}
@@ -209,7 +212,7 @@ func (p *planner) exprInsert(rng *rand.Rand) Step {
 		}
 		tuples = append(tuples, "("+strings.Join(values, ", ")+")")
 	}
-	return Step{SQL: "INSERT INTO " + exTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: g.params}
+	return history.Step{SQL: "INSERT INTO " + exTable + " (k, " + strings.Join(exColumns, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: g.params}
 }
 
 // exKey returns a key of exTable for a row that only the next batch
@@ -227,14 +230,14 @@ func (p *planner) exKey() int64 {
 // idInsert returns a statement that inserts one to three rows into
 // genTable, with the values of uuidv7() and NOW(), the marker of the next
 // batch, and the numbers of the rows from first.
-func (p *planner) idInsert(rng *rand.Rand, first int64) Step {
+func (p *planner) idInsert(rng *rand.Rand, first int64) history.Step {
 	var tuples []string
-	var params []Value
+	var params []history.Value
 	for i := range 1 + rng.IntN(3) {
-		tuples = append(tuples, "(uuidv7(), "+paramMarks(len(params), 2)+", NOW())")
-		params = append(params, Int64Value(p.markers+1), Int64Value(first+int64(i)))
+		tuples = append(tuples, "(uuidv7(), "+check.ParamMarks(len(params), 2)+", NOW())")
+		params = append(params, history.Int64Value(p.markers+1), history.Int64Value(first+int64(i)))
 	}
-	return Step{SQL: "INSERT INTO " + genTable + " (u, m, i, t) VALUES " + strings.Join(tuples, ", "), Params: params}
+	return history.Step{SQL: "INSERT INTO " + check.GenTable + " (u, m, i, t) VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // exValues makes the values of the columns of exTable, which go in through
@@ -242,8 +245,8 @@ func (p *planner) idInsert(rng *rand.Rand, first int64) Step {
 type exValues struct{ r *rand.Rand }
 
 // row returns a value for each column of exColumns.
-func (g exValues) row() []Value {
-	out := make([]Value, len(exColumns))
+func (g exValues) row() []history.Value {
+	out := make([]history.Value, len(exColumns))
 	for i, c := range exColumns {
 		out[i] = g.of(c)
 	}
@@ -264,40 +267,40 @@ var (
 )
 
 // of returns a value of the column c of exTable.
-func (g exValues) of(c string) Value {
+func (g exValues) of(c string) history.Value {
 	r := g.r
 	if c != "a" && c != "m" && r.IntN(6) == 0 {
-		return NullValue()
+		return history.NullValue()
 	}
 	edge := r.IntN(5) == 0
 	switch c {
 	case "i":
 		if edge {
-			return Int64Value(exIntEdges[r.IntN(len(exIntEdges))])
+			return history.Int64Value(exIntEdges[r.IntN(len(exIntEdges))])
 		}
-		return Int64Value(int64(r.IntN(2001) - 1000))
+		return history.Int64Value(int64(r.IntN(2001) - 1000))
 	case "u":
 		if edge {
-			return Uint64Value(exUintEdges[r.IntN(len(exUintEdges))])
+			return history.Uint64Value(exUintEdges[r.IntN(len(exUintEdges))])
 		}
-		return Uint64Value(uint64(r.IntN(1001)))
+		return history.Uint64Value(uint64(r.IntN(1001)))
 	case "f":
 		if edge {
-			return Float64Value(exFloatEdges[r.IntN(len(exFloatEdges))])
+			return history.Float64Value(exFloatEdges[r.IntN(len(exFloatEdges))])
 		}
-		return Float64Value(math.Round(r.NormFloat64()*1e4) / 100)
+		return history.Float64Value(math.Round(r.NormFloat64()*1e4) / 100)
 	case "d":
-		return DecimalValue(g.decimal(12, 4, edge))
+		return history.DecimalValue(g.decimal(12, 4, edge))
 	case "e":
-		return DecimalValue(g.decimal(38, 2, edge))
+		return history.DecimalValue(g.decimal(38, 2, edge))
 	case "s":
-		return StringValue(exStrings[r.IntN(len(exStrings))])
+		return history.StringValue(exStrings[r.IntN(len(exStrings))])
 	case "y":
 		b := make([]byte, r.IntN(4))
 		for i := range b {
 			b[i] = byte(r.Uint32())
 		}
-		return BytesValue(b)
+		return history.BytesValue(b)
 	case "ts":
 		return g.timestamp(edge)
 	case "dt":
@@ -305,34 +308,34 @@ func (g exValues) of(c string) Value {
 	case "iv":
 		return g.interval(edge)
 	case "a":
-		return ArrayValue(g.ints()...)
+		return history.ArrayValue(g.ints()...)
 	case "m":
-		var entries []MapEntry
+		var entries []history.MapEntry
 		for _, k := range exMapKeys {
 			if r.IntN(2) == 0 {
-				entries = append(entries, MapEntry{Key: StringValue(k), Value: Int64Value(int64(r.IntN(201) - 100))})
+				entries = append(entries, history.MapEntry{Key: history.StringValue(k), Value: history.Int64Value(int64(r.IntN(201) - 100))})
 			}
 		}
-		return MapValue(entries...)
+		return history.MapValue(entries...)
 	case "j":
-		return JSONValue(exDocs[r.IntN(len(exDocs))])
+		return history.JSONValue(exDocs[r.IntN(len(exDocs))])
 	case "st":
-		w := NullValue()
+		w := history.NullValue()
 		if r.IntN(2) == 0 {
-			w = StringValue(exStrings[r.IntN(len(exStrings))])
+			w = history.StringValue(exStrings[r.IntN(len(exStrings))])
 		}
-		return StructValue(Int64Value(int64(r.IntN(201)-100)), w, StructValue(DecimalValue(g.decimal(12, 4, edge)), ArrayValue(g.ints()...)))
+		return history.StructValue(history.Int64Value(int64(r.IntN(201)-100)), w, history.StructValue(history.DecimalValue(g.decimal(12, 4, edge)), history.ArrayValue(g.ints()...)))
 	}
 	panic("harness: exTable has no column " + c)
 }
 
 // ints returns the elements of an Array(INT64): none to three, often small.
-func (g exValues) ints() []Value {
-	out := make([]Value, g.r.IntN(4))
+func (g exValues) ints() []history.Value {
+	out := make([]history.Value, g.r.IntN(4))
 	for i := range out {
-		out[i] = Int64Value(int64(g.r.IntN(7) - 3))
+		out[i] = history.Int64Value(int64(g.r.IntN(7) - 3))
 		if g.r.IntN(8) == 0 {
-			out[i] = Int64Value(exIntEdges[g.r.IntN(len(exIntEdges))])
+			out[i] = history.Int64Value(exIntEdges[g.r.IntN(len(exIntEdges))])
 		}
 	}
 	return out
@@ -356,18 +359,18 @@ func (g exValues) decimal(p, s int, edge bool) string {
 
 // timestamp returns a TIMESTAMP: within some years of 2026, or with edge at
 // an end of the range.
-func (g exValues) timestamp(edge bool) Value {
+func (g exValues) timestamp(edge bool) history.Value {
 	if edge {
 		e := [][2]int64{{minTimestampSecond, 0}, {maxTimestampSecond, 999999000}, {0, 0}}[g.r.IntN(3)]
-		return TimestampValue(e[0], int32(e[1]))
+		return history.TimestampValue(e[0], int32(e[1]))
 	}
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-	return TimestampValue(base+g.r.Int64N(10*365*86400)-5*365*86400, int32(g.r.IntN(1e6))*1000)
+	return history.TimestampValue(base+g.r.Int64N(10*365*86400)-5*365*86400, int32(g.r.IntN(1e6))*1000)
 }
 
 // date returns a DATE: within some years of 2026, or with edge at an end of
 // the range.
-func (g exValues) date(edge bool) Value {
+func (g exValues) date(edge bool) history.Value {
 	days := int64(20454 + g.r.IntN(3650) - 1825)
 	if edge {
 		days = []int64{minDateDay, maxDateDay}[g.r.IntN(2)]
@@ -376,20 +379,20 @@ func (g exValues) date(edge bool) Value {
 	if !ok {
 		panic(fmt.Sprintf("harness: the load makes a DATE of %d days, outside the range of DATE", days))
 	}
-	return DateValue(d)
+	return sqlmodel.DateValue(d)
 }
 
 // interval returns an INTERVAL: of whole days, of hours, of microseconds, or
 // with edge at an end of the range.
-func (g exValues) interval(edge bool) Value {
+func (g exValues) interval(edge bool) history.Value {
 	if edge {
-		return intervalValue([]int64{maxIntervalMicros, -maxIntervalMicros, 0}[g.r.IntN(3)])
+		return intervalValue([]int64{sqlmodel.MaxIntervalMicros, -sqlmodel.MaxIntervalMicros, 0}[g.r.IntN(3)])
 	}
 	switch g.r.IntN(3) {
 	case 0:
-		return intervalValue(int64(g.r.IntN(61)-30) * microsPerDay)
+		return intervalValue(int64(g.r.IntN(61)-30) * sqlmodel.MicrosPerDay)
 	case 1:
-		return intervalValue(int64(g.r.IntN(49)-24) * 3600 * microsPerSecond)
+		return intervalValue(int64(g.r.IntN(49)-24) * 3600 * sqlmodel.MicrosPerSecond)
 	}
-	return intervalValue(g.r.Int64N(2*microsPerDay) - microsPerDay)
+	return intervalValue(g.r.Int64N(2*sqlmodel.MicrosPerDay) - sqlmodel.MicrosPerDay)
 }

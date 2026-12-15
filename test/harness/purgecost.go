@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -111,12 +113,12 @@ var purgeTenants = func() []string {
 	names := make([]string, 0, want)
 	for i := 0; len(names) < want; i++ {
 		cand := fmt.Sprintf("k%03d", i)
-		if sm.ShardForTenant(tenantType, cand) == purgeTargetShard {
+		if sm.ShardForTenant(sqlmodel.TenantType, cand) == purgeTargetShard {
 			names = append(names, cand)
 		}
 	}
 	slices.SortFunc(names, func(a, b string) int {
-		return cmp.Or(cmp.Compare(keyspace.BucketOf(tenantType, a), keyspace.BucketOf(tenantType, b)), strings.Compare(a, b))
+		return cmp.Or(cmp.Compare(keyspace.BucketOf(sqlmodel.TenantType, a), keyspace.BucketOf(sqlmodel.TenantType, b)), strings.Compare(a, b))
 	})
 	return names
 }()
@@ -244,7 +246,7 @@ func (m *purgeCostRun) fill() error {
 	}
 	r := rand.New(rand.NewPCG(7, 8))
 	insert := func(g string, rows int) error {
-		tn, err := tenant.Parse(tenantType, g, "the tenant ID")
+		tn, err := tenant.Parse(sqlmodel.TenantType, g, "the tenant ID")
 		if err != nil {
 			return err
 		}
@@ -305,7 +307,7 @@ func (m *purgeCostRun) run(sql string, params ...types.Value) error {
 
 // runIn runs the statement sql in a batch with the tenant ID name.
 func (m *purgeCostRun) runIn(name, sql string, params ...types.Value) error {
-	tn, err := tenant.Parse(tenantType, name, "the tenant ID")
+	tn, err := tenant.Parse(sqlmodel.TenantType, name, "the tenant ID")
 	if err != nil {
 		return err
 	}
@@ -345,7 +347,7 @@ func (m *purgeCostRun) waitMerged() error {
 // purge runs PURGE TENANT for the tenant name, and waits until the storage
 // engine flushed the deletion.
 func (m *purgeCostRun) purge(name string) error {
-	tn, err := tenant.Parse(tenantType, name, "the tenant ID")
+	tn, err := tenant.Parse(sqlmodel.TenantType, name, "the tenant ID")
 	if err != nil {
 		return err
 	}
@@ -428,7 +430,7 @@ func (m *purgeCostRun) timeScans() (time.Duration, error) {
 // their mean time. query returns the query i, its values, and the number
 // of its rows.
 func (m *purgeCostRun) time(n int, query func(i int) (string, []types.Value, int)) (time.Duration, error) {
-	tn, err := tenant.Parse(tenantType, measuredTenant, "the tenant ID")
+	tn, err := tenant.Parse(sqlmodel.TenantType, measuredTenant, "the tenant ID")
 	if err != nil {
 		return 0, err
 	}

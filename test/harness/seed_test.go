@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
 )
 
 func TestSeedSelection(t *testing.T) {
@@ -186,7 +187,7 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 				Seed:     wantSeed,
 				Runs:     k + 1,
 				Injected: map[string]int{harness.FaultKill: 10 * (k + 1)},
-				Scenes:   harness.Scenes{harness.SceneUnknown: uint64(k + 1)},
+				Scenes:   check.Scenes{check.SceneUnknown: uint64(k + 1)},
 			}
 			err := writeCompletionPartReport(filepath.Join(dir, fmt.Sprintf("part-%d.json", k)), wantSeed, harness.FaultPart{Index: k, Total: 3}, rep)
 			if err != nil {
@@ -197,7 +198,7 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || merged.Scenes[harness.SceneUnknown] != 6 {
+		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || merged.Scenes[check.SceneUnknown] != 6 {
 			t.Fatalf("unexpected merged report: total=%d seed=%s runs=%d injected=%v scenes=%v", total, merged.Seed, merged.Runs, merged.Injected, merged.Scenes)
 		}
 	})
@@ -208,7 +209,7 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		}
 
 		missingDir := t.TempDir()
-		rep := &harness.FaultReport{Seed: 1, Runs: 1, Injected: map[string]int{harness.FaultKill: 1}, Scenes: harness.Scenes{}}
+		rep := &harness.FaultReport{Seed: 1, Runs: 1, Injected: map[string]int{harness.FaultKill: 1}, Scenes: check.Scenes{}}
 		if err := writeCompletionPartReport(filepath.Join(missingDir, "p0.json"), 1, harness.FaultPart{Index: 0, Total: 2}, rep); err != nil {
 			t.Fatal(err)
 		}

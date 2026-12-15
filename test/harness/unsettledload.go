@@ -13,6 +13,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -60,125 +64,6 @@ import (
 // DEPENDENTS_EXIST. The worker emits an event to that Queue, ev_tpq, which
 // no worker takes, whose link the first read_only Transaction follows.
 
-// The kinds of the records of the Consumers of the probes of the unsettled
-// events.
-const (
-	ConsumeWalk      = "unsettled_walk"
-	ConsumeRefusal   = "refusal"
-	ConsumeReconcile = "unsettled_reconcile"
-)
-
-// The paths of the scan of unsettled_events().
-const (
-	PathOrderingKey   = "ORDERING_KEY"
-	PathDeliveryState = "DELIVERY_STATE"
-	PathEventSeq      = "EVENT_SEQ"
-)
-
-// The states of an unsettled event.
-const (
-	StatePending      = "PENDING"
-	StateInflight     = "INFLIGHT"
-	StateRetryWaiting = "RETRY_WAITING"
-	StateDeferred     = "DEFERRED"
-)
-
-// WalkRecord is a read of the unsettled events of a Consumer or a Queue: its
-// target, the tenant ref of its request, or "" for none, its method, and
-// what each path read. Start is the number of the events of the history
-// when the read started, and the record of the Consumers holds it where it
-// ended. A read whose outcome is not OK has the reason of its error.
-type WalkRecord struct {
-	Start   int        `json:"start"`
-	Target  string     `json:"target"`
-	Tenant  string     `json:"tenant,omitempty"`
-	Method  string     `json:"method"`
-	Outcome Outcome    `json:"outcome"`
-	Reason  string     `json:"reason,omitempty"`
-	Code    string     `json:"code,omitempty"`
-	Paths   []WalkPath `json:"paths,omitempty"`
-	// Links holds the rows of the table of the link that a read_only
-	// Transaction read on its snapshot, by their key: the value of w, or nil
-	// for no row.
-	Links map[int64]*string `json:"links,omitempty"`
-}
-
-// WalkPath is what one path of a read returned: its key, the ordering key of
-// ORDERING_KEY, the number of its pages, and its rows in their order.
-// Truncated says that the read stopped before the last page.
-type WalkPath struct {
-	Path      string         `json:"path"`
-	Key       string         `json:"key,omitempty"`
-	Pages     int            `json:"pages"`
-	Truncated bool           `json:"truncated,omitzero"`
-	Rows      []UnsettledRow `json:"rows"`
-}
-
-// UnsettledRow is a row of unsettled_events(). Due is _due_at in
-// microseconds since the Unix epoch, or nil for NULL, and Delivered says
-// that _delivered_at is not NULL. Visible is _visible_at <= NOW(). LK is
-// the column lk, and LinkW the column w of the row of the table of the link
-// that its link names, for a target whose events have the link; HasLink
-// says that the read has them.
-type UnsettledRow struct {
-	Seq          uint64  `json:"seq"`
-	State        string  `json:"state"`
-	Key          *string `json:"key,omitempty"`
-	Delivered    bool    `json:"delivered,omitzero"`
-	Due          *int64  `json:"due,omitempty"`
-	DeliverCount uint64  `json:"deliver_count,omitzero"`
-	DeferCount   uint64  `json:"defer_count,omitzero"`
-	RedriveCount uint64  `json:"redrive_count,omitzero"`
-	Visible      bool    `json:"visible"`
-	HasLink      bool    `json:"has_link,omitzero"`
-	LK           *int64  `json:"lk,omitempty"`
-	LinkW        *string `json:"link_w,omitempty"`
-}
-
-// unsettledTarget is a Consumer or a Queue whose unsettled events the probes
-// read: its name, the tenant type of its events, or "" for a target
-// without TENANT KEY, whether it is a Queue, and the table of the link el
-// of its events and the key of that table, or "" for no link. Each table of
-// a link has the column w. A Queue has the limits of its events in process,
-// of its deliveries, and of its DEFERs, which no ALTER changes.
-type unsettledTarget struct {
-	name, tenantType string
-	queue            bool
-	linkTable        string
-	linkKey          string
-	maxInflight      uint64
-	maxDeliver       uint64
-	maxDefer         uint64
-	// view names the system views of its kind: consumer or queue.
-	view string
-}
-
-// walkTargets are the targets of the reads while the load runs, and
-// reconcileTargets those of the reads after it.
-var (
-	walkTargets = []unsettledTarget{
-		{name: queueName, tenantType: tenantTypeName, queue: true, linkTable: apTable, linkKey: "id", maxInflight: 3, maxDeliver: 3, maxDefer: 2, view: "queue"},
-		{name: gqueueName, queue: true, maxInflight: 4, maxDeliver: 3, maxDefer: 2, view: "queue"},
-		{name: cwFanName, tenantType: tenantTypeName, linkTable: apTable, linkKey: "id", view: "consumer"},
-		{name: cwWorkName, tenantType: tenantTypeName, view: "consumer"},
-		{name: tpqQueue, queue: true, linkTable: shCfgTable, linkKey: "k", maxInflight: 2, maxDeliver: 3, maxDefer: 2, view: "queue"},
-	}
-	reconcileTargets = slices.Concat(walkTargets, []unsettledTarget{
-		{name: cwIdleName, tenantType: tenantTypeName, view: "consumer"},
-		{name: orgQueueName, tenantType: "h_org", queue: true, maxInflight: 2, maxDeliver: 3, maxDefer: 2, view: "queue"},
-		{name: capQueue, tenantType: tenantTypeName, queue: true, maxInflight: 2, maxDeliver: 3, maxDefer: 2, view: "queue"},
-	})
-)
-
-// unsettledTargetOf returns the target of the probes with the name name.
-func unsettledTargetOf(name string) (unsettledTarget, bool) {
-	i := slices.IndexFunc(reconcileTargets, func(t unsettledTarget) bool { return t.name == name })
-	if i < 0 {
-		return unsettledTarget{}, false
-	}
-	return reconcileTargets[i], true
-}
-
 // The pace of the reads: unsettledRounds is the most rounds of a worker, each
 // one read and at most one request of refusalSteps, and unsettledPace the
 // wait between two rounds while the load runs. A path reads at most
@@ -201,16 +86,16 @@ const unsettledColumns = "_seq, _state, _ordering_key, _delivered_at, _due_at, _
 
 // walkSQL returns the read of the path path of the target t, with the
 // ordering key as its parameter $p1 for ORDERING_KEY.
-func walkSQL(t unsettledTarget, path string) string {
+func walkSQL(t check.UnsettledTarget, path string) string {
 	cols := unsettledColumns
-	if t.linkTable != "" {
+	if t.LinkTable != "" {
 		cols += ", lk, u.el.w AS lw"
 	}
-	from := "SELECT " + cols + " FROM unsettled_events(" + t.name + ") AS u"
+	from := "SELECT " + cols + " FROM unsettled_events(" + t.Name + ") AS u"
 	switch path {
-	case PathOrderingKey:
+	case check.PathOrderingKey:
 		return from + " WHERE _ordering_key = $p1 ORDER BY _seq"
-	case PathDeliveryState:
+	case check.PathDeliveryState:
 		return from + " WHERE _state != 'PENDING' ORDER BY _due_at"
 	}
 	return from + " ORDER BY _seq"
@@ -218,11 +103,11 @@ func walkSQL(t unsettledTarget, path string) string {
 
 // walkTenant returns the tenant ref of the reads of the target t: the first
 // tenant of the load, or "" for a target without TENANT KEY.
-func walkTenant(t unsettledTarget) string {
-	if t.tenantType == "" {
+func walkTenant(t check.UnsettledTarget) string {
+	if t.TenantType == "" {
 		return ""
 	}
-	return firstTenant
+	return check.FirstTenant
 }
 
 // unsettledProbe runs the probes of the unsettled events until stop is set,
@@ -242,17 +127,17 @@ func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool)
 	steps := cw.refusalSteps()
 	next, tries := 0, 0
 	staleLeft, staleWaits := refusalTries, false
-	methods := []string{MethodQuery, MethodExecuteTx, MethodTransaction}
-	linked := slices.DeleteFunc(slices.Clone(walkTargets), func(t unsettledTarget) bool { return t.linkTable == "" })
+	methods := []string{history.MethodQuery, history.MethodExecuteTx, history.MethodTransaction}
+	linked := slices.DeleteFunc(slices.Clone(check.WalkTargets), func(t check.UnsettledTarget) bool { return t.LinkTable == "" })
 	for round := range unsettledRounds {
 		method := methods[round%len(methods)]
-		t := walkTargets[cw.rng.IntN(len(walkTargets))]
+		t := check.WalkTargets[cw.rng.IntN(len(check.WalkTargets))]
 		switch {
 		case round == len(methods)-1:
 			// The first read_only Transaction reads ev_tpq, which keeps the
 			// event of emitLinked: no worker takes it.
-			t, _ = unsettledTargetOf(tpqQueue)
-		case method == MethodTransaction:
+			t, _ = check.UnsettledTargetOf(check.TpqQueue)
+		case method == history.MethodTransaction:
 			// A read_only Transaction follows the link of the events.
 			t = linked[cw.rng.IntN(len(linked))]
 		}
@@ -287,7 +172,7 @@ func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool)
 			staleWaits = !sent
 		}
 		if stop.Load() {
-			if next == len(steps) && (staleLeft == 0 || staleWaits) && round >= len(walkTargets)*len(methods) {
+			if next == len(steps) && (staleLeft == 0 || staleWaits) && round >= len(check.WalkTargets)*len(methods) {
 				break
 			}
 			// The workers of the load ended, so the rounds left run
@@ -305,8 +190,8 @@ func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool)
 // link.
 func (cw *consumerWorker) emitLinked(ctx context.Context) error {
 	cw.markers++
-	st := Step{SQL: "EMIT INTO " + tpqQueue + " (t, type, payload, lk) VALUES ($p1, $p2, $p3, 1)", Params: []Value{Int64Value(7), StringValue(cwJobType), BytesValue([]byte(eventTag(cw.markers, 0)))}}
-	op := txOp{method: MethodExecuteTx, steps: []Step{st, markerStep(cw.markers)}}
+	st := history.Step{SQL: "EMIT INTO " + check.TpqQueue + " (t, type, payload, lk) VALUES ($p1, $p2, $p3, 1)", Params: []history.Value{history.Int64Value(7), history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(cw.markers, 0)))}}
+	op := txOp{method: history.MethodExecuteTx, steps: []history.Step{st, check.MarkerStep(cw.markers)}}
 	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
 	return err
 }
@@ -316,17 +201,17 @@ func (cw *consumerWorker) emitLinked(ctx context.Context) error {
 // error when the client cannot read the answer of the server as an answer
 // of the read: the server answered out of its protocol, or the harness
 // failed.
-func (cw *consumerWorker) unsettledWalk(ctx context.Context, t unsettledTarget, method string) (bool, error) {
+func (cw *consumerWorker) unsettledWalk(ctx context.Context, t check.UnsettledTarget, method string) (bool, error) {
 	tn := walkTenant(t)
-	wr := &WalkRecord{Start: cw.rec.position(), Target: t.name, Tenant: tn, Method: method, Outcome: OK}
+	wr := &history.WalkRecord{Start: cw.rec.position(), Target: t.Name, Tenant: tn, Method: method, Outcome: history.OK}
 	var err error
 	switch method {
-	case MethodQuery:
-		path := []string{PathOrderingKey, PathDeliveryState, PathEventSeq}[cw.rng.IntN(3)]
-		var p WalkPath
+	case history.MethodQuery:
+		path := []string{check.PathOrderingKey, check.PathDeliveryState, check.PathEventSeq}[cw.rng.IntN(3)]
+		var p history.WalkPath
 		p, err = cw.queryPath(ctx, t, tn, path, walkOrderingKeys[cw.rng.IntN(len(walkOrderingKeys))])
-		wr.Paths = []WalkPath{p}
-	case MethodExecuteTx:
+		wr.Paths = []history.WalkPath{p}
+	case history.MethodExecuteTx:
 		wr.Paths, err = cw.batchPaths(ctx, t, tn, walkOrderingKeys[cw.rng.IntN(len(walkOrderingKeys))])
 	default:
 		wr.Paths, wr.Links, err = cw.transactionPaths(ctx, t, tn)
@@ -335,11 +220,11 @@ func (cw *consumerWorker) unsettledWalk(ctx context.Context, t unsettledTarget, 
 		var oerr error
 		wr.Outcome, wr.Code, wr.Reason, oerr = walkOutcome(err)
 		if oerr != nil {
-			return false, fmt.Errorf("read unsettled_events(%s) with %s: %w", t.name, method, oerr)
+			return false, fmt.Errorf("read unsettled_events(%s) with %s: %w", t.Name, method, oerr)
 		}
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeWalk, Consumer: t.name, Walk: wr})
-	return wr.Outcome != Unknown || !noAnswer(wr.Reason), nil
+	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: history.ConsumeWalk, Consumer: t.Name, Walk: wr})
+	return wr.Outcome != history.Unknown || !check.NoAnswer(wr.Reason), nil
 }
 
 // walkOutcome returns the outcome of a read of unsettled_events() that
@@ -348,7 +233,7 @@ func (cw *consumerWorker) unsettledWalk(ctx context.Context, t unsettledTarget, 
 // it serves, which checkWalk reports. walkOutcome returns err itself when
 // it is not an error of a request: the client read an answer that does not
 // fit the read.
-func walkOutcome(err error) (o Outcome, code, reason string, _ error) {
+func walkOutcome(err error) (o history.Outcome, code, reason string, _ error) {
 	ce, ok := errors.AsType[*connect.Error](err)
 	if !ok {
 		return "", "", "", err
@@ -359,7 +244,7 @@ func walkOutcome(err error) (o Outcome, code, reason string, _ error) {
 			return "", "", "", rerr
 		}
 		if r == reasons.InvalidRequest.Reason() {
-			return Fail, ce.Code().String(), r, nil
+			return history.Fail, ce.Code().String(), r, nil
 		}
 	}
 	return outcomeOf(err)
@@ -367,13 +252,13 @@ func walkOutcome(err error) (o Outcome, code, reason string, _ error) {
 
 // queryPath reads the path path of t with Query, page by page, with the
 // tenant ref tn, and the ordering key key for ORDERING_KEY.
-func (cw *consumerWorker) queryPath(ctx context.Context, t unsettledTarget, tn, path, key string) (WalkPath, error) {
-	p := WalkPath{Path: path}
-	var params []Value
-	if path == PathOrderingKey {
-		p.Key, params = key, []Value{StringValue(key)}
+func (cw *consumerWorker) queryPath(ctx context.Context, t check.UnsettledTarget, tn, path, key string) (history.WalkPath, error) {
+	p := history.WalkPath{Path: path}
+	var params []history.Value
+	if path == check.PathOrderingKey {
+		p.Key, params = key, []history.Value{history.StringValue(key)}
 	}
-	pm, err := protoParams(params)
+	pm, err := sqlmodel.ProtoParams(params)
 	if err != nil {
 		return p, err
 	}
@@ -384,7 +269,7 @@ func (cw *consumerWorker) queryPath(ctx context.Context, t unsettledTarget, tn, 
 			p.Truncated = true
 			break
 		}
-		cols, rows, next, err := queryAll(ctx, cw.client.db, &osmiav1.QueryRequest{Sql: walkSQL(t, path), Params: pm, Tenant: requestTenant(tn), PageSize: size, PageToken: token})
+		cols, rows, next, err := queryAll(ctx, cw.client.db, &osmiav1.QueryRequest{Sql: walkSQL(t, path), Params: pm, Tenant: check.RequestTenant(tn), PageSize: size, PageToken: token})
 		if err != nil {
 			return p, err
 		}
@@ -404,13 +289,13 @@ func (cw *consumerWorker) queryPath(ctx context.Context, t unsettledTarget, tn, 
 
 // batchPaths reads the three paths of t in one read_only batch of the
 // tenant ref tn, with the ordering key key, on one snapshot.
-func (cw *consumerWorker) batchPaths(ctx context.Context, t unsettledTarget, tn, key string) ([]WalkPath, error) {
-	paths := []WalkPath{{Path: PathEventSeq}, {Path: PathDeliveryState}, {Path: PathOrderingKey, Key: key}}
+func (cw *consumerWorker) batchPaths(ctx context.Context, t check.UnsettledTarget, tn, key string) ([]history.WalkPath, error) {
+	paths := []history.WalkPath{{Path: check.PathEventSeq}, {Path: check.PathDeliveryState}, {Path: check.PathOrderingKey, Key: key}}
 	var steps []*osmiav1.SqlStep
 	for _, p := range paths {
-		st := Step{SQL: walkSQL(t, p.Path)}
-		if p.Path == PathOrderingKey {
-			st.Params = []Value{StringValue(key)}
+		st := history.Step{SQL: walkSQL(t, p.Path)}
+		if p.Path == check.PathOrderingKey {
+			st.Params = []history.Value{history.StringValue(key)}
 		}
 		ps, err := protoStep(st)
 		if err != nil {
@@ -418,7 +303,7 @@ func (cw *consumerWorker) batchPaths(ctx context.Context, t unsettledTarget, tn,
 		}
 		steps = append(steps, ps)
 	}
-	res, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: requestTenant(tn), Steps: steps, ReadOnly: true})
+	res, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps, ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +325,7 @@ func (cw *consumerWorker) batchPaths(ctx context.Context, t unsettledTarget, tn,
 // rows of the table of the link that the events name, on the snapshot of
 // the Transaction. The ordering key of ORDERING_KEY is one that EVENT_SEQ
 // read, when it read one.
-func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarget, tn string) (_ []WalkPath, _ map[int64]*string, err error) {
+func (cw *consumerWorker) transactionPaths(ctx context.Context, t check.UnsettledTarget, tn string) (_ []history.WalkPath, _ map[int64]*string, err error) {
 	stream, err := cw.client.db.Transaction(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -454,7 +339,7 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 		}
 	}()
 	ts := txStream{stream: stream}
-	res, end, err := ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: requestTenant(tn), ReadOnly: true}}})
+	res, end, err := ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: check.RequestTenant(tn), ReadOnly: true}}})
 	switch {
 	case err != nil:
 		return nil, nil, err
@@ -462,7 +347,7 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 		return nil, nil, outOfOrder("BeginTx", "begun", res)
 	}
 	size := uint32(2 + cw.rng.IntN(3))
-	page := func(st Step) (walkPage, error) {
+	page := func(st history.Step) (walkPage, error) {
 		ps, err := protoStep(st)
 		if err != nil {
 			return walkPage{}, err
@@ -477,11 +362,11 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 		r := res.GetStep()
 		return walkPage{cols: protoColumnNames(r.GetRows().GetColumns()), rows: r.GetRows().GetRows(), next: r.GetNextPageToken()}, nil
 	}
-	walk := func(path, key string) (WalkPath, error) {
-		p := WalkPath{Path: path, Key: key}
-		st := Step{SQL: walkSQL(t, path), PageSize: size}
-		if path == PathOrderingKey {
-			st.Params = []Value{StringValue(key)}
+	walk := func(path, key string) (history.WalkPath, error) {
+		p := history.WalkPath{Path: path, Key: key}
+		st := history.Step{SQL: walkSQL(t, path), PageSize: size}
+		if path == check.PathOrderingKey {
+			st.Params = []history.Value{history.StringValue(key)}
 		}
 		for {
 			if p.Pages == walkPages {
@@ -505,18 +390,18 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 		}
 		return p, nil
 	}
-	all, err := walk(PathEventSeq, "")
+	all, err := walk(check.PathEventSeq, "")
 	if err != nil {
 		return nil, nil, err
 	}
 	key := walkOrderingKeys[cw.rng.IntN(len(walkOrderingKeys))]
-	if i := slices.IndexFunc(all.Rows, func(r UnsettledRow) bool { return r.Key != nil && r.State != StatePending }); i >= 0 {
+	if i := slices.IndexFunc(all.Rows, func(r history.UnsettledRow) bool { return r.Key != nil && r.State != check.StatePending }); i >= 0 {
 		key = *all.Rows[i].Key
-	} else if i := slices.IndexFunc(all.Rows, func(r UnsettledRow) bool { return r.Key != nil }); i >= 0 {
+	} else if i := slices.IndexFunc(all.Rows, func(r history.UnsettledRow) bool { return r.Key != nil }); i >= 0 {
 		key = *all.Rows[i].Key
 	}
-	paths := []WalkPath{all}
-	for _, path := range []string{PathDeliveryState, PathOrderingKey} {
+	paths := []history.WalkPath{all}
+	for _, path := range []string{check.PathDeliveryState, check.PathOrderingKey} {
 		p, err := walk(path, key)
 		if err != nil {
 			return nil, nil, err
@@ -524,7 +409,7 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 		paths = append(paths, p)
 	}
 	var links map[int64]*string
-	if t.linkTable != "" {
+	if t.LinkTable != "" {
 		links = map[int64]*string{}
 		for _, r := range all.Rows {
 			if r.LK == nil || len(links) >= walkLinks {
@@ -533,7 +418,7 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 			if _, ok := links[*r.LK]; ok {
 				continue
 			}
-			got, err := page(Step{SQL: "SELECT w FROM " + t.linkTable + " WHERE " + t.linkKey + " = $p1", Params: []Value{Int64Value(*r.LK)}})
+			got, err := page(history.Step{SQL: "SELECT w FROM " + t.LinkTable + " WHERE " + t.LinkKey + " = $p1", Params: []history.Value{history.Int64Value(*r.LK)}})
 			if err != nil {
 				return nil, nil, err
 			}
@@ -605,7 +490,7 @@ func queryAll(ctx context.Context, db osmiav1connect.DatabaseServiceClient, req 
 
 // unsettledRows returns the rows of a read of unsettled_events() of
 // walkSQL, whose columns have the names cols.
-func unsettledRows(cols []string, rows []*osmiav1.Row) ([]UnsettledRow, error) {
+func unsettledRows(cols []string, rows []*osmiav1.Row) ([]history.UnsettledRow, error) {
 	at := map[string]int{}
 	for i, c := range cols {
 		at[c] = i
@@ -616,14 +501,14 @@ func unsettledRows(cols []string, rows []*osmiav1.Row) ([]UnsettledRow, error) {
 		}
 	}
 	_, link := at["lw"]
-	out := make([]UnsettledRow, 0, len(rows))
+	out := make([]history.UnsettledRow, 0, len(rows))
 	for _, row := range rows {
 		vs := row.GetValues()
 		if len(vs) != len(cols) {
 			return nil, fmt.Errorf("a row of a read of unsettled_events() has %d values, and the read %d columns", len(vs), len(cols))
 		}
 		get := func(name string) *osmiav1.Value { return vs[at[name]] }
-		r := UnsettledRow{
+		r := history.UnsettledRow{
 			Seq: get("_seq").GetUint64Value(), State: get("_state").GetStringValue(),
 			Delivered:    !isNullProto(get("_delivered_at")),
 			DeliverCount: get("_deliver_count").GetUint64Value(), DeferCount: get("_defer_count").GetUint64Value(),
@@ -659,79 +544,16 @@ func isNullProto(v *osmiav1.Value) bool {
 	return ok || v.GetKind() == nil
 }
 
-// The requests of the probes of the refusals, refusalSteps and
-// refuseStaleExtend, which name their scenes. Each fails with its reason.
-const (
-	RefusalUnsettledInBatch       = "refused_unsettled_events_in_write_batch"
-	RefusalUnsettledInTransaction = "refused_unsettled_events_in_write_transaction"
-	RefusalBareQueue              = "refused_bare_from_queue"
-	RefusalBareConsumer           = "refused_bare_from_consumer"
-	RefusalExtendSQL              = "refused_extend_on_in_sql"
-	RefusalDropStreamType         = "refused_drop_type_of_stream"
-	RefusalDropQueueType          = "refused_drop_type_of_queue"
-	RefusalEmitNotNull            = "refused_emit_not_null"
-	RefusalEmitCheck              = "refused_emit_check"
-	RefusalEmitTenant             = "refused_emit_tenant_mismatch"
-	RefusalEmitVisible            = "refused_emit_visible_after_365_days"
-	RefusalDLQNotNull             = "refused_dlq_insert_not_null"
-	RefusalDLQCheck               = "refused_dlq_insert_check"
-	RefusalDLQTenant              = "refused_dlq_insert_tenant_mismatch"
-	RefusalDLQReason              = "refused_dlq_insert_invalid_reason"
-	RefusalExtendStale            = "refused_extend_of_acked_delivery"
-	RefusalExtendTenant           = "refused_extend_of_another_tenant"
-	RefusalExtendTarget           = "refused_extend_of_scheduled_as_delivery"
-)
-
-// RefusalSceneNames are the requests of the probes of the refusals, each a
-// scene when the server answered as the request says.
-var RefusalSceneNames = []string{
-	RefusalUnsettledInBatch, RefusalUnsettledInTransaction, RefusalBareQueue, RefusalBareConsumer, RefusalExtendSQL,
-	RefusalDropStreamType, RefusalDropQueueType, RefusalEmitNotNull, RefusalEmitCheck, RefusalEmitTenant, RefusalEmitVisible,
-	RefusalDLQNotNull, RefusalDLQCheck, RefusalDLQTenant, RefusalDLQReason,
-	RefusalExtendStale, RefusalExtendTenant, RefusalExtendTarget,
-}
-
-// refusalInvariant is the invariant that a request of the probes checks
-// when the server does not answer as it says.
-var refusalInvariant = map[string]string{
-	RefusalUnsettledInBatch: "TX-3", RefusalUnsettledInTransaction: "TX-3", RefusalBareQueue: "TX-3", RefusalBareConsumer: "TX-3",
-	RefusalExtendSQL: "TX-2", RefusalDropStreamType: "TX-5", RefusalDropQueueType: "TX-5",
-	RefusalEmitNotNull: "TX-5", RefusalEmitCheck: "TX-5", RefusalEmitTenant: "TN-1", RefusalEmitVisible: "EV-5",
-	RefusalDLQNotNull: "TX-5", RefusalDLQCheck: "TX-5", RefusalDLQTenant: "TN-1", RefusalDLQReason: "TX-5",
-	RefusalExtendStale: "EV-4", RefusalExtendTenant: "TN-1", RefusalExtendTarget: "EV-4",
-	RefusalScheduleEmit: "CR-1", RefusalScheduleCancel: "CR-1", RefusalScheduleRead: "TX-3",
-	RefusalScheduleTriggerTenant: "TN-1", RefusalScheduleTriggerNull: "CR-1",
-}
-
 // refusalTries is the most sends of a request of the probes whose answer
-// says nothing of its rule (probeOutcome).
+// says nothing of its rule (check.ProbeOutcome).
 const refusalTries = 3
-
-// The objects that only the probes use: the tenant type tpsType, which only
-// the Stream tpsStream uses, for its TENANT KEY, and tpqType, which only the
-// Queue tpqQueue uses, for a column of its events. tpqQueue has no TENANT
-// KEY, the columns type and payload, which the checks read (eventColumns),
-// and a link to sh_cfg. No worker takes its events.
-const (
-	tpsType   = "h_tps"
-	tpsStream = "ev_tps"
-	tpqType   = "h_tpq"
-	tpqQueue  = "ev_tpq"
-)
-
-// typeProbeObjects are the Stream and the Queue of the probes of DROP
-// TYPE, which no request emits to.
-var typeProbeObjects = []streamSpec{
-	{name: tpsStream, shape: eventShape{cols: "(g " + tpsType + ", n INT64) TENANT KEY (g)", names: []string{"g", "n"}, tenantType: tpsType}},
-	{name: tpqQueue, shape: eventShape{cols: "(t " + tpqType + ", type STRING, payload BYTES, lk Nullable(INT64), LINK el (lk) TO " + shCfgTable + ")", names: []string{"t", "type", "payload", "lk"}}, queue: true, settings: "max_inflight = 2, " + queueSettings, qdef: queueDef(0, 2, 0)},
-}
 
 // unsettledCreateSteps returns the statements of the setup that create the
 // tenant types, the Stream, and the Queue of the probes of DROP TYPE.
-func unsettledCreateSteps() []Step {
-	out := []Step{{SQL: "CREATE TENANT TYPE " + tpsType + " AS STRING"}, {SQL: "CREATE TENANT TYPE " + tpqType + " AS INT64"}}
-	for _, s := range typeProbeObjects {
-		out = append(out, Step{SQL: s.create()})
+func unsettledCreateSteps() []history.Step {
+	out := []history.Step{{SQL: "CREATE TENANT TYPE " + check.TpsType + " AS STRING"}, {SQL: "CREATE TENANT TYPE " + check.TpqType + " AS INT64"}}
+	for _, s := range check.TypeProbeObjects {
+		out = append(out, history.Step{SQL: s.Create()})
 	}
 	return out
 }
@@ -748,14 +570,14 @@ type refusalStep func(context.Context) (bool, error)
 // refusalSteps returns the requests of the probes of the refusals, in their
 // order.
 func (cw *consumerWorker) refusalSteps() []refusalStep {
-	tn := firstTenant
-	invalid, notNull, check := reasons.InvalidRequest.Reason(), reasons.NotNullViolation.Reason(), reasons.CheckViolation.Reason()
+	tn := check.FirstTenant
+	invalid, notNull, checkViolation := reasons.InvalidRequest.Reason(), reasons.NotNullViolation.Reason(), reasons.CheckViolation.Reason()
 	mismatch, invalidValue := reasons.TenantMismatch.Reason(), reasons.InvalidValue.Reason()
-	pad := func() Value {
+	pad := func() history.Value {
 		cw.markers++
-		return BytesValue([]byte(eventTag(cw.markers, 0)))
+		return history.BytesValue([]byte(check.EventTag(cw.markers, 0)))
 	}
-	batch := func(step string, want, typ, name string, st func() Step) refusalStep {
+	batch := func(step string, want, typ, name string, st func() history.Step) refusalStep {
 		return func(ctx context.Context) (bool, error) {
 			return cw.refuseBatch(ctx, step, tn, st(), want, typ, name)
 		}
@@ -768,51 +590,51 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 	}
 	var sched scheduledProbe
 	return []refusalStep{
-		batch(RefusalUnsettledInBatch, invalid, "", "", func() Step {
-			return Step{SQL: "SELECT count(*) FROM unsettled_events(" + queueName + ")"}
+		batch(check.RefusalUnsettledInBatch, invalid, "", "", func() history.Step {
+			return history.Step{SQL: "SELECT count(*) FROM unsettled_events(" + check.QueueName + ")"}
 		}),
 		func(ctx context.Context) (bool, error) { return cw.refuseInTransaction(ctx, tn) },
 		func(ctx context.Context) (bool, error) {
-			return cw.refuseQuery(ctx, RefusalBareQueue, tn, "SELECT _seq FROM "+queueName, "QUEUE", publicName(queueName))
+			return cw.refuseQuery(ctx, check.RefusalBareQueue, tn, "SELECT _seq FROM "+check.QueueName, "QUEUE", publicName(check.QueueName))
 		},
 		func(ctx context.Context) (bool, error) {
-			return cw.refuseQuery(ctx, RefusalBareConsumer, tn, "SELECT _seq FROM "+cwFanName, "CONSUMER", publicName(cwFanName))
+			return cw.refuseQuery(ctx, check.RefusalBareConsumer, tn, "SELECT _seq FROM "+check.CwFanName, "CONSUMER", publicName(check.CwFanName))
 		},
-		batch(RefusalExtendSQL, invalid, "", "", func() Step {
-			return Step{SQL: "EXTEND ON " + queueName + " DELIVERY 'r'"}
+		batch(check.RefusalExtendSQL, invalid, "", "", func() history.Step {
+			return history.Step{SQL: "EXTEND ON " + check.QueueName + " DELIVERY 'r'"}
 		}),
-		ddl(RefusalDropStreamType, "DROP TYPE "+tpsType, publicName(tpsStream)+".g"),
-		ddl(RefusalDropQueueType, "DROP TYPE "+tpqType, publicName(tpqQueue)+".t"),
-		batch(RefusalEmitNotNull, notNull, "QUEUE", publicName(queueName), func() Step {
-			return Step{SQL: "EMIT INTO " + queueName + " (payload) VALUES ($p1)", Params: []Value{pad()}}
+		ddl(check.RefusalDropStreamType, "DROP TYPE "+check.TpsType, publicName(check.TpsStream)+".g"),
+		ddl(check.RefusalDropQueueType, "DROP TYPE "+check.TpqType, publicName(check.TpqQueue)+".t"),
+		batch(check.RefusalEmitNotNull, notNull, "QUEUE", publicName(check.QueueName), func() history.Step {
+			return history.Step{SQL: "EMIT INTO " + check.QueueName + " (payload) VALUES ($p1)", Params: []history.Value{pad()}}
 		}),
-		batch(RefusalEmitCheck, check, "QUEUE", publicName(queueName), func() Step {
-			return Step{SQL: "EMIT INTO " + queueName + " (type, payload, n) VALUES ($p1, $p2, -1)", Params: []Value{StringValue(cwJobType), pad()}}
+		batch(check.RefusalEmitCheck, checkViolation, "QUEUE", publicName(check.QueueName), func() history.Step {
+			return history.Step{SQL: "EMIT INTO " + check.QueueName + " (type, payload, n) VALUES ($p1, $p2, -1)", Params: []history.Value{history.StringValue(check.CwJobType), pad()}}
 		}),
-		batch(RefusalEmitTenant, mismatch, "", "", func() Step {
-			return Step{SQL: "EMIT INTO " + queueName + " (g, type, payload) VALUES ($p1, $p2, $p3)", Params: []Value{StringValue(otherTenant), StringValue(cwJobType), pad()}}
+		batch(check.RefusalEmitTenant, mismatch, "", "", func() history.Step {
+			return history.Step{SQL: "EMIT INTO " + check.QueueName + " (g, type, payload) VALUES ($p1, $p2, $p3)", Params: []history.Value{history.StringValue(otherTenant), history.StringValue(check.CwJobType), pad()}}
 		}),
-		batch(RefusalEmitVisible, invalidValue, "", "", func() Step {
-			return Step{SQL: "EMIT INTO " + queueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER INTERVAL '366 days'", Params: []Value{StringValue(cwJobType), pad()}}
+		batch(check.RefusalEmitVisible, invalidValue, "", "", func() history.Step {
+			return history.Step{SQL: "EMIT INTO " + check.QueueName + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER INTERVAL '366 days'", Params: []history.Value{history.StringValue(check.CwJobType), pad()}}
 		}),
-		batch(RefusalDLQNotNull, notNull, "QUEUE", publicName(queueName), func() Step {
-			return Step{SQL: "INSERT INTO dead_letters(" + queueName + ") (payload) VALUES ($p1)", Params: []Value{pad()}}
+		batch(check.RefusalDLQNotNull, notNull, "QUEUE", publicName(check.QueueName), func() history.Step {
+			return history.Step{SQL: "INSERT INTO dead_letters(" + check.QueueName + ") (payload) VALUES ($p1)", Params: []history.Value{pad()}}
 		}),
-		batch(RefusalDLQCheck, check, "CONSUMER", publicName(cwFanName), func() Step {
-			return Step{SQL: "INSERT INTO dead_letters(" + cwFanName + ") (type, payload, n) VALUES ($p1, $p2, -1)", Params: []Value{StringValue(cwJobType), pad()}}
+		batch(check.RefusalDLQCheck, checkViolation, "CONSUMER", publicName(check.CwFanName), func() history.Step {
+			return history.Step{SQL: "INSERT INTO dead_letters(" + check.CwFanName + ") (type, payload, n) VALUES ($p1, $p2, -1)", Params: []history.Value{history.StringValue(check.CwJobType), pad()}}
 		}),
-		batch(RefusalDLQTenant, mismatch, "", "", func() Step {
-			return Step{SQL: "INSERT INTO dead_letters(" + cwFanName + ") (g, type, payload) VALUES ($p1, $p2, $p3)", Params: []Value{StringValue(otherTenant), StringValue(cwJobType), pad()}}
+		batch(check.RefusalDLQTenant, mismatch, "", "", func() history.Step {
+			return history.Step{SQL: "INSERT INTO dead_letters(" + check.CwFanName + ") (g, type, payload) VALUES ($p1, $p2, $p3)", Params: []history.Value{history.StringValue(otherTenant), history.StringValue(check.CwJobType), pad()}}
 		}),
-		batch(RefusalDLQReason, invalidValue, "", "", func() Step {
-			return Step{SQL: "INSERT INTO dead_letters(" + queueName + ") (type, payload, _dead_letter_reason) VALUES ($p1, $p2, 'EXPIRED')", Params: []Value{StringValue(cwJobType), pad()}}
+		batch(check.RefusalDLQReason, invalidValue, "", "", func() history.Step {
+			return history.Step{SQL: "INSERT INTO dead_letters(" + check.QueueName + ") (type, payload, _dead_letter_reason) VALUES ($p1, $p2, 'EXPIRED')", Params: []history.Value{history.StringValue(check.CwJobType), pad()}}
 		}),
 		func(ctx context.Context) (bool, error) { return cw.scheduleForExtend(ctx, tn, &sched) },
 		func(ctx context.Context) (bool, error) {
-			return cw.refuseExtend(ctx, RefusalExtendTenant, &sched, Settlement{Action: SettleExtendScheduled, Target: keepStream, Tenant: otherTenant}, mismatch)
+			return cw.refuseExtend(ctx, check.RefusalExtendTenant, &sched, history.Settlement{Action: history.SettleExtendScheduled, Target: check.KeepStream, Tenant: otherTenant}, mismatch)
 		},
 		func(ctx context.Context) (bool, error) {
-			return cw.refuseExtend(ctx, RefusalExtendTarget, &sched, Settlement{Action: SettleExtend, Target: queueName, Tenant: tn}, reasons.ReceiptInvalid.Reason())
+			return cw.refuseExtend(ctx, check.RefusalExtendTarget, &sched, history.Settlement{Action: history.SettleExtend, Target: check.QueueName, Tenant: tn}, reasons.ReceiptInvalid.Reason())
 		},
 	}
 }
@@ -822,9 +644,9 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 // name in its metadata, unless typ is "". It returns whether the answer says
 // whether the rule holds.
 func (cw *consumerWorker) recordRefusal(step, want, typ, name string, sendErr error, batch bool) (bool, error) {
-	rec := &ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name, Outcome: OK}
+	rec := &history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name, Outcome: history.OK}
 	if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
-		rec.Outcome = Fail
+		rec.Outcome = history.Fail
 		for _, d := range ce.Details() {
 			m, derr := connectproto.UnmarshalErrorDetail(d)
 			if derr != nil {
@@ -836,27 +658,27 @@ func (cw *consumerWorker) recordRefusal(step, want, typ, name string, sendErr er
 		}
 	}
 	if sendErr != nil {
-		rec.Outcome = probeOutcome(Fail, rec.Reason, batch)
+		rec.Outcome = check.ProbeOutcome(history.Fail, rec.Reason, batch)
 	}
-	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeRefusal, Consumer: cw.consumer, Probe: rec})
-	return rec.Outcome != Unknown, nil
+	cw.rec.consume(history.ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: check.ConsumeRefusal, Consumer: cw.consumer, Probe: rec})
+	return rec.Outcome != history.Unknown, nil
 }
 
 // refuseBatch sends the statement st in a batch of the tenant ref tn, with
 // the next marker of the worker, and records its answer as the step step.
 // The batch is not in the history: when it commits, the checks find a
 // marker that no request of the history inserts.
-func (cw *consumerWorker) refuseBatch(ctx context.Context, step, tn string, st Step, want, typ, name string) (bool, error) {
+func (cw *consumerWorker) refuseBatch(ctx context.Context, step, tn string, st history.Step, want, typ, name string) (bool, error) {
 	cw.markers++
 	var steps []*osmiav1.SqlStep
-	for _, s := range []Step{st, markerStepIn(tn, cw.markers)} {
+	for _, s := range []history.Step{st, check.MarkerStepIn(tn, cw.markers)} {
 		p, err := protoStep(s)
 		if err != nil {
 			return false, err
 		}
 		steps = append(steps, p)
 	}
-	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: requestTenant(tn), Steps: steps})
+	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
 	return cw.recordRefusal(step, want, typ, name, err, true)
 }
 
@@ -864,7 +686,7 @@ func (cw *consumerWorker) refuseBatch(ctx context.Context, step, tn string, st S
 // INVALID_REQUEST and the object typ and name, and records its answer as
 // the step step.
 func (cw *consumerWorker) refuseQuery(ctx context.Context, step, tn, sql, typ, name string) (bool, error) {
-	_, _, _, err := queryAll(ctx, cw.client.db, &osmiav1.QueryRequest{Sql: sql, Tenant: requestTenant(tn)})
+	_, _, _, err := queryAll(ctx, cw.client.db, &osmiav1.QueryRequest{Sql: sql, Tenant: check.RequestTenant(tn)})
 	return cw.recordRefusal(step, reasons.InvalidRequest.Reason(), typ, name, err, false)
 }
 
@@ -876,7 +698,7 @@ func (cw *consumerWorker) refuseQuery(ctx context.Context, step, tn, sql, typ, n
 func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_ bool, err error) {
 	stream, err := cw.client.db.Transaction(ctx)
 	if err != nil {
-		return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+		return cw.recordRefusal(check.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
 	}
 	// clean says that the stream ended with no error after RollbackTx, so
 	// that its close does not fail.
@@ -887,14 +709,14 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 		}
 	}()
 	ts := txStream{stream: stream}
-	res, end, err := ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: requestTenant(tn)}}})
+	res, end, err := ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: check.RequestTenant(tn)}}})
 	switch {
 	case err != nil:
-		return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+		return cw.recordRefusal(check.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
 	case end || res.GetBegun() == nil:
 		return false, outOfOrder("BeginTx", "begun", res)
 	}
-	ps, err := protoStep(Step{SQL: "SELECT count(*) FROM unsettled_events(" + cwFanName + ")"})
+	ps, err := protoStep(history.Step{SQL: "SELECT count(*) FROM unsettled_events(" + check.CwFanName + ")"})
 	if err != nil {
 		return false, err
 	}
@@ -904,17 +726,17 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 		res, end, err = ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}})
 		switch {
 		case err != nil:
-			return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+			return cw.recordRefusal(check.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
 		case !end:
 			return false, outOfOrder("RollbackTx", "the end of the stream", res)
 		}
 		clean = true
-		return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", nil, false)
+		return cw.recordRefusal(check.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", nil, false)
 	}
 	if err == nil {
 		return false, outOfOrder("a statement", "its result or an error", res)
 	}
-	return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+	return cw.recordRefusal(check.RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
 }
 
 // refuseStaleExtend extends a delivery that a worker of the Consumers ACKed
@@ -923,10 +745,10 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 // the answer says whether the rule holds. It sends nothing while no such
 // ACK is in the record of the Consumers.
 func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (sent, done bool, err error) {
-	var acked *Settlement
+	var acked *history.Settlement
 	for _, rc := range cw.rec.consumeHistory() {
 		s := rc.Settle
-		if rc.Kind != ConsumeSettle || s == nil || s.Outcome != OK || len(s.Actions) != 1 || len(s.Reasons) != 1 || s.Reasons[0] != "" || s.Actions[0].Action != SettleAck {
+		if rc.Kind != history.ConsumeSettle || s == nil || s.Outcome != history.OK || len(s.Actions) != 1 || len(s.Reasons) != 1 || s.Reasons[0] != "" || s.Actions[0].Action != history.SettleAck {
 			continue
 		}
 		a := s.Actions[0]
@@ -936,8 +758,8 @@ func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (sent, done boo
 	if acked == nil {
 		return false, false, nil
 	}
-	serr := sendSettlement(ctx, cw.client.db, Settlement{Receipt: acked.Receipt, Action: SettleExtend, Target: acked.Target, Tenant: acked.Tenant})
-	done, err = cw.recordRefusal(RefusalExtendStale, reasons.ReceiptInvalid.Reason(), "", "", serr, false)
+	serr := sendSettlement(ctx, cw.client.db, history.Settlement{Receipt: acked.Receipt, Action: history.SettleExtend, Target: acked.Target, Tenant: acked.Tenant})
+	done, err = cw.recordRefusal(check.RefusalExtendStale, reasons.ReceiptInvalid.Reason(), "", "", serr, false)
 	return true, done, err
 }
 
@@ -952,10 +774,10 @@ type scheduledProbe struct {
 // AFTER a day, in a batch of the history, and keeps its receipt in sched.
 func (cw *consumerWorker) scheduleForExtend(ctx context.Context, tn string, sched *scheduledProbe) (bool, error) {
 	cw.markers++
-	st := Step{SQL: "EMIT INTO " + keepStream + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 RETURNING _receipt", Params: []Value{StringValue(cwJobType), BytesValue([]byte(eventTag(cw.markers, 0))), periodValue(24 * time.Hour)}}
-	op := txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{st, markerStepIn(tn, cw.markers)}}
+	st := history.Step{SQL: "EMIT INTO " + check.KeepStream + " (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 RETURNING _receipt", Params: []history.Value{history.StringValue(check.CwJobType), history.BytesValue([]byte(check.EventTag(cw.markers, 0))), periodValue(24 * time.Hour)}}
+	op := txOp{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{st, check.MarkerStepIn(tn, cw.markers)}}
 	o, _, res, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
-	if err != nil || o != OK {
+	if err != nil || o != history.OK {
 		return true, err
 	}
 	if r, ok := firstReceipt(res.Results[:1]); ok {
@@ -967,74 +789,13 @@ func (cw *consumerWorker) scheduleForExtend(ctx context.Context, tn string, sche
 // refuseExtend sends the Extend s of the receipt of the scheduled event of
 // sched, which fails with the reason want, and records the answer as the
 // step step. It sends nothing when the EMIT of the event did not succeed.
-func (cw *consumerWorker) refuseExtend(ctx context.Context, step string, sched *scheduledProbe, s Settlement, want string) (bool, error) {
+func (cw *consumerWorker) refuseExtend(ctx context.Context, step string, sched *scheduledProbe, s history.Settlement, want string) (bool, error) {
 	if sched.receipt == "" {
 		return true, nil
 	}
 	s.Receipt = sched.receipt
 	err := sendSettlement(ctx, cw.client.db, s)
 	return cw.recordRefusal(step, want, "", "", err, false)
-}
-
-// ReconcileRecord is a read of the counts of the unsettled events of a
-// Consumer or a Queue after the load (reconcileUnsettled): by tenant, from
-// unsettled_events() and from the system view of the tenants, and in all,
-// from the system view of the stats and from the metrics of the server.
-// The key of a tenant is its tenant ID, or "" for a target without TENANT
-// KEY, which no view of the tenants has.
-type ReconcileRecord struct {
-	Target    string                    `json:"target"`
-	Queue     bool                      `json:"queue,omitzero"`
-	Global    bool                      `json:"global,omitzero"`
-	Unsettled map[string]DeliveryCounts `json:"unsettled"`
-	Tenants   map[string]DeliveryCounts `json:"tenants,omitempty"`
-	Stats     DeliveryCounts            `json:"stats"`
-	Metrics   DeliveryCounts            `json:"metrics"`
-	// Workers is worker_count of the view of the stats, and MetricWorkers
-	// osmia_delivery_workers.
-	Workers       uint64 `json:"workers"`
-	MetricWorkers uint64 `json:"metric_workers"`
-	// Scheduled is scheduled_event_count of a Queue, and Buffer
-	// osmia_buffer_events of a Queue.
-	Scheduled uint64 `json:"scheduled,omitzero"`
-	Buffer    uint64 `json:"buffer,omitzero"`
-	// Server holds the metrics of the server as a whole: the streams of
-	// Consume, the running Queries and transactions, and the age of the
-	// oldest snapshot.
-	Server ServerGauges `json:"server"`
-	// Quiet says that the metrics of the deliveries were the same before
-	// and after the reads, so that no event changed its state between them.
-	Quiet bool `json:"quiet,omitzero"`
-}
-
-// DeliveryCounts are the counts of the unsettled events of a Consumer or a
-// Queue: by state, and the ordering keys that the events in process hold.
-type DeliveryCounts struct {
-	Pending      uint64 `json:"pending"`
-	Delivering   uint64 `json:"delivering"`
-	RetryWaiting uint64 `json:"retry_waiting"`
-	Deferred     uint64 `json:"deferred"`
-	BlockedKeys  uint64 `json:"blocked_keys"`
-}
-
-// add adds the counts of o to d.
-func (d *DeliveryCounts) add(o DeliveryCounts) {
-	d.Pending += o.Pending
-	d.Delivering += o.Delivering
-	d.RetryWaiting += o.RetryWaiting
-	d.Deferred += o.Deferred
-	d.BlockedKeys += o.BlockedKeys
-}
-
-// total returns the number of the unsettled events of d.
-func (d DeliveryCounts) total() uint64 { return d.Pending + d.Delivering + d.RetryWaiting + d.Deferred }
-
-// ServerGauges are the gauges of the server as a whole that a server with
-// no client open holds at 0.
-type ServerGauges struct {
-	ConsumeStreams  float64 `json:"consume_streams"`
-	Queries         float64 `json:"queries"`
-	OldestSnapshotS float64 `json:"oldest_snapshot_s"`
 }
 
 // The reads of reconcileUnsettled: reconcileReads is the most reads of all
@@ -1050,19 +811,19 @@ const (
 // or the last read when no read settles. It records nothing when a read
 // fails: a fault can have ended the server.
 func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *recorder) error {
-	client, err := newServerClient(addr, EntryGRPC)
+	client, err := newServerClient(addr, history.EntryGRPC)
 	if err != nil {
 		return err
 	}
 	defer client.close()
-	var last []ReconcileRecord
+	var last []history.ReconcileRecord
 	for range reconcileReads {
 		before, err := readMetrics(ctx, addr)
 		if err != nil {
 			return nil
 		}
-		var got []ReconcileRecord
-		for _, t := range reconcileTargets {
+		var got []history.ReconcileRecord
+		for _, t := range check.ReconcileTargets {
 			r, err := readReconcile(ctx, client, t)
 			if err != nil {
 				return nil
@@ -1074,7 +835,7 @@ func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *reco
 			return nil
 		}
 		server := after.server()
-		if server == (ServerGauges{}) {
+		if server == (history.ServerGauges{}) {
 			// A stream that closed during the reads was open at their start.
 			server = before.server()
 		}
@@ -1090,7 +851,7 @@ func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *reco
 		<-clock.NewTimer(clock.Real{}, reconcileWait).C()
 	}
 	for i := range last {
-		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeReconcile, Consumer: last[i].Target, Reconcile: &last[i]})
+		rec.consume(history.ConsumeRecord{Worker: w, Life: life, Kind: history.ConsumeReconcile, Consumer: last[i].Target, Reconcile: &last[i]})
 	}
 	return nil
 }
@@ -1102,75 +863,75 @@ func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *reco
 // no target had a worker in the view of the stats or in the metrics. A
 // stream of Consume that a client closed can end on the server after the
 // client: its worker stays until then.
-func reconcileSettled(got []ReconcileRecord) bool {
-	return !slices.ContainsFunc(got, func(r ReconcileRecord) bool {
-		return !r.Quiet || r.Server != (ServerGauges{}) || r.Workers != 0 || r.MetricWorkers != 0
+func reconcileSettled(got []history.ReconcileRecord) bool {
+	return !slices.ContainsFunc(got, func(r history.ReconcileRecord) bool {
+		return !r.Quiet || r.Server != (history.ServerGauges{}) || r.Workers != 0 || r.MetricWorkers != 0
 	})
 }
 
 // readReconcile reads the counts of the target t through the client.
-func readReconcile(ctx context.Context, client *serverClient, t unsettledTarget) (ReconcileRecord, error) {
-	r := ReconcileRecord{Target: t.name, Queue: t.queue, Global: t.tenantType == "", Unsettled: map[string]DeliveryCounts{}}
+func readReconcile(ctx context.Context, client *serverClient, t check.UnsettledTarget) (history.ReconcileRecord, error) {
+	r := history.ReconcileRecord{Target: t.Name, Queue: t.Queue, Global: t.TenantType == "", Unsettled: map[string]history.DeliveryCounts{}}
 	cross, g := "CROSS TENANT ", "g"
 	if r.Global {
 		cross, g = "", "''"
 	}
-	_, rows, _, err := queryAll(ctx, client.db, &osmiav1.QueryRequest{Sql: cross + "SELECT " + g + " AS tn, _state, _ordering_key FROM unsettled_events(" + t.name + ")"})
+	_, rows, _, err := queryAll(ctx, client.db, &osmiav1.QueryRequest{Sql: cross + "SELECT " + g + " AS tn, _state, _ordering_key FROM unsettled_events(" + t.Name + ")"})
 	if err != nil {
 		return r, err
 	}
 	for _, row := range rows {
 		vs := row.GetValues()
 		if len(vs) != 3 {
-			return r, fmt.Errorf("a read of the unsettled events of %s returned a row of %d values", t.name, len(vs))
+			return r, fmt.Errorf("a read of the unsettled events of %s returned a row of %d values", t.Name, len(vs))
 		}
 		tn := vs[0].GetStringValue()
 		c := r.Unsettled[tn]
 		switch vs[1].GetStringValue() {
-		case StatePending:
+		case check.StatePending:
 			c.Pending++
-		case StateInflight:
+		case check.StateInflight:
 			c.Delivering++
-		case StateRetryWaiting:
+		case check.StateRetryWaiting:
 			c.RetryWaiting++
-		case StateDeferred:
+		case check.StateDeferred:
 			c.Deferred++
 		}
-		if vs[1].GetStringValue() != StatePending && !isNullProto(vs[2]) {
+		if vs[1].GetStringValue() != check.StatePending && !isNullProto(vs[2]) {
 			c.BlockedKeys++
 		}
 		r.Unsettled[tn] = c
 	}
 	counts := "pending_count, delivering_count, retry_waiting_count, deferred_count, blocked_ordering_key_count"
-	where := " WHERE " + t.view + "_name = '" + t.name + "'"
+	where := " WHERE " + t.View + "_name = '" + t.Name + "'"
 	if !r.Global {
-		r.Tenants = map[string]DeliveryCounts{}
-		_, rows, _, err := queryAll(ctx, client.db, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT tenant, " + counts + " FROM system." + t.view + "_tenants" + where})
+		r.Tenants = map[string]history.DeliveryCounts{}
+		_, rows, _, err := queryAll(ctx, client.db, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT tenant, " + counts + " FROM system." + t.View + "_tenants" + where})
 		if err != nil {
 			return r, err
 		}
 		for _, row := range rows {
 			vs := row.GetValues()
 			if len(vs) != 6 {
-				return r, fmt.Errorf("a read of system.%s_tenants returned a row of %d values", t.view, len(vs))
+				return r, fmt.Errorf("a read of system.%s_tenants returned a row of %d values", t.View, len(vs))
 			}
 			r.Tenants[vs[0].GetStringValue()] = countsOf(vs[1:])
 		}
 	}
 	sql := "SELECT " + counts + ", worker_count"
-	if t.queue {
+	if t.Queue {
 		sql += ", scheduled_event_count"
 	}
-	_, rows, _, err = queryAll(ctx, client.db, &osmiav1.QueryRequest{Sql: sql + " FROM system." + t.view + "_stats" + where})
+	_, rows, _, err = queryAll(ctx, client.db, &osmiav1.QueryRequest{Sql: sql + " FROM system." + t.View + "_stats" + where})
 	if err != nil {
 		return r, err
 	}
 	if len(rows) != 1 || len(rows[0].GetValues()) < 6 {
-		return r, fmt.Errorf("a read of system.%s_stats of %s returned %d rows", t.view, t.name, len(rows))
+		return r, fmt.Errorf("a read of system.%s_stats of %s returned %d rows", t.View, t.Name, len(rows))
 	}
 	vs := rows[0].GetValues()
 	r.Stats, r.Workers = countsOf(vs[:5]), vs[5].GetUint64Value()
-	if t.queue && len(vs) == 7 {
+	if t.Queue && len(vs) == 7 {
 		r.Scheduled = vs[6].GetUint64Value()
 	}
 	return r, nil
@@ -1179,8 +940,8 @@ func readReconcile(ctx context.Context, client *serverClient, t unsettledTarget)
 // countsOf returns the counts of the values vs of the columns pending_count,
 // delivering_count, retry_waiting_count, deferred_count, and
 // blocked_ordering_key_count.
-func countsOf(vs []*osmiav1.Value) DeliveryCounts {
-	return DeliveryCounts{Pending: vs[0].GetUint64Value(), Delivering: vs[1].GetUint64Value(), RetryWaiting: vs[2].GetUint64Value(), Deferred: vs[3].GetUint64Value(), BlockedKeys: vs[4].GetUint64Value()}
+func countsOf(vs []*osmiav1.Value) history.DeliveryCounts {
+	return history.DeliveryCounts{Pending: vs[0].GetUint64Value(), Delivering: vs[1].GetUint64Value(), RetryWaiting: vs[2].GetUint64Value(), Deferred: vs[3].GetUint64Value(), BlockedKeys: vs[4].GetUint64Value()}
 }
 
 // metricSample is a sample of a metric: its name, its labels, and its value.
@@ -1285,7 +1046,7 @@ func (m serverMetrics) sum(name string, want map[string]string) float64 {
 // delivery returns the counts of the metrics of the delivery of the Consumer
 // or the Queue name, osmia_delivery_workers of it, and osmia_buffer_events
 // of a Queue.
-func (m serverMetrics) delivery(name string, queue bool) (DeliveryCounts, uint64, uint64) {
+func (m serverMetrics) delivery(name string, queue bool) (history.DeliveryCounts, uint64, uint64) {
 	kind := "CONSUMER"
 	if queue {
 		kind = "QUEUE"
@@ -1294,9 +1055,9 @@ func (m serverMetrics) delivery(name string, queue bool) (DeliveryCounts, uint64
 	state := func(s string) uint64 {
 		return uint64(m.sum("osmia_delivery_inflight_events", map[string]string{"object_type": kind, "schema_name": "public", "object_name": name, "state": s}))
 	}
-	c := DeliveryCounts{
-		Pending: uint64(m.sum("osmia_delivery_pending_events", obj)), Delivering: state(StateInflight), RetryWaiting: state(StateRetryWaiting),
-		Deferred: state(StateDeferred), BlockedKeys: uint64(m.sum("osmia_delivery_blocked_ordering_keys", obj)),
+	c := history.DeliveryCounts{
+		Pending: uint64(m.sum("osmia_delivery_pending_events", obj)), Delivering: state(check.StateInflight), RetryWaiting: state(check.StateRetryWaiting),
+		Deferred: state(check.StateDeferred), BlockedKeys: uint64(m.sum("osmia_delivery_blocked_ordering_keys", obj)),
 	}
 	var buffer uint64
 	if queue {
@@ -1306,8 +1067,8 @@ func (m serverMetrics) delivery(name string, queue bool) (DeliveryCounts, uint64
 }
 
 // server returns the gauges of the server as a whole.
-func (m serverMetrics) server() ServerGauges {
-	return ServerGauges{
+func (m serverMetrics) server() history.ServerGauges {
+	return history.ServerGauges{
 		ConsumeStreams: m.sum("osmia_consume_streams_active", nil), Queries: m.sum("osmia_queries_active", nil),
 		OldestSnapshotS: m.sum("osmia_snapshot_oldest_age_seconds", nil),
 	}

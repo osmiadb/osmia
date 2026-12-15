@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -252,8 +254,8 @@ func writeScenes(path string) {
 	if path == "" {
 		return
 	}
-	s := Scenes{}
-	for _, name := range batchScenes {
+	s := check.Scenes{}
+	for _, name := range check.BatchScenes {
 		s[name] = testport.SceneCount(name)
 	}
 	b, err := json.Marshal(s)
@@ -274,15 +276,15 @@ func writeScenes(path string) {
 // readScenes reads the counts of the scenes that a server process wrote to
 // the file at path. A process that a kill ended wrote no file, and has no
 // counts.
-func readScenes(path string) (Scenes, error) {
+func readScenes(path string) (check.Scenes, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return Scenes{}, nil
+		return check.Scenes{}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read the counts of the scenes of the server: %w", err)
 	}
-	var s Scenes
+	var s check.Scenes
 	if err := json.Unmarshal(b, &s, json.RejectUnknownMembers(true)); err != nil {
 		return nil, fmt.Errorf("decode the counts of the scenes of the server: %w", err)
 	}

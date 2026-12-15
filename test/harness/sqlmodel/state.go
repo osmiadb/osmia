@@ -154,9 +154,9 @@ func RowKey(t *catalog.Table, row []Value) (string, error) {
 	return string(b), nil
 }
 
-// refKey returns the text of the key, as RowKey returns it, of the row of
+// RefKey returns the text of the key, as RowKey returns it, of the row of
 // target that the values vs of a link name in the tenant tn.
-func refKey(target *catalog.Table, tn string, vs []Value) (string, error) {
+func RefKey(target *catalog.Table, tn string, vs []Value) (string, error) {
 	if len(target.PrimaryKey.Columns) != len(vs) {
 		return "", fmt.Errorf("the target %d of a link has a primary key of %d columns, got %d", target.ID, len(target.PrimaryKey.Columns), len(vs))
 	}
@@ -213,18 +213,18 @@ func RowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
 	return id, true
 }
 
-// errNoTable says that a statement names a table that its catalog does not
-// have, and errNoColumn a column that its table does not have, or that the
+// ErrNoTable says that a statement names a table that its catalog does not
+// have, and ErrNoColumn a column that its table does not have, or that the
 // state that the statement runs on no longer has.
 var (
-	errNoTable  = errors.New("no table has the name")
-	errNoColumn = errors.New("no column has the name")
+	ErrNoTable  = errors.New("no table has the name")
+	ErrNoColumn = errors.New("no column has the name")
 )
 
 // MissingName reports whether err says that a statement names a table or a
 // column that its catalog does not have, or whose column the state that it
 // runs on no longer has.
-func MissingName(err error) bool { return errors.Is(err, errNoTable) || errors.Is(err, errNoColumn) }
+func MissingName(err error) bool { return errors.Is(err, ErrNoTable) || errors.Is(err, ErrNoColumn) }
 
 // ProjectRow returns the row row of the definition from as the definition
 // to of the same table gives it, by the IDs of the columns and of the

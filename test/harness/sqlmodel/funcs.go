@@ -63,7 +63,7 @@ func init() {
 // n, each in a place that expects no type.
 func (ev *evaluator) evalArgs(args []syntax.Expr, n int) ([]outcome, error) {
 	if len(args) != n {
-		return nil, notRunForm("a call with %d arguments, and the function takes %d", len(args), n)
+		return nil, NotRunForm("a call with %d arguments, and the function takes %d", len(args), n)
 	}
 	out := make([]outcome, n)
 	for i, a := range args {
@@ -87,7 +87,7 @@ func absFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	switch x.t.Kind() {
 	case 0, types.Int64, types.Uint64, types.Float64, types.Decimal:
 	default:
-		return outcome{}, notRunForm("abs of %s", x.t)
+		return outcome{}, NotRunForm("abs of %s", x.t)
 	}
 	return strict(x.t, history.NullValue(), xs, func(vs []Value) outcome {
 		v := vs[0]
@@ -116,22 +116,22 @@ func absFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 func roundFunc(halfEven bool) exprFunc {
 	return func(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		if len(args) != 2 {
-			return outcome{}, notRunForm("a round with %d arguments", len(args))
+			return outcome{}, NotRunForm("a round with %d arguments", len(args))
 		}
 		lit, ok := args[1].(*syntax.Literal)
 		if !ok || lit.Kind != syntax.LiteralInt {
-			return outcome{}, notRunForm("a round to a scale that is not an integer literal")
+			return outcome{}, NotRunForm("a round to a scale that is not an integer literal")
 		}
 		s, err := strconv.Atoi(lit.Text)
-		if err != nil || s > maxDecimalDigits {
-			return outcome{}, notRunForm("a round to the scale %s", lit.Text)
+		if err != nil || s > MaxDecimalDigits {
+			return outcome{}, NotRunForm("a round to the scale %s", lit.Text)
 		}
 		x, err := ev.eval(args[0], decimalType(0))
 		if err != nil {
 			return outcome{}, err
 		}
 		if k := x.t.Kind(); k != types.Decimal && k != 0 {
-			return outcome{}, notRunForm("a round of %s", x.t)
+			return outcome{}, NotRunForm("a round of %s", x.t)
 		}
 		//msgcheck:allow s is a validated ROUND scale in 0..38, not row data
 		t := decimalType(s)
@@ -149,7 +149,7 @@ func roundFunc(halfEven bool) exprFunc {
 // NULL, from the left. It does not evaluate the arguments after it.
 func coalesceFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) == 0 {
-		return outcome{}, notRunForm("COALESCE without arguments")
+		return outcome{}, NotRunForm("COALESCE without arguments")
 	}
 	t, err := ev.commonType(args)
 	if err != nil {
@@ -179,7 +179,7 @@ func coalesceFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, err
 // needed then.
 func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) != 2 {
-		return outcome{}, notRunForm("NULLIF with %d arguments", len(args))
+		return outcome{}, NotRunForm("NULLIF with %d arguments", len(args))
 	}
 	xs, t, err := ev.alike(args, types.Type{})
 	if err != nil {
@@ -187,7 +187,7 @@ func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 	}
 	array := t.Kind() == types.Array && t.Elem().Kind().Ordered()
 	if !t.Kind().Ordered() && t.Kind() != 0 && !array {
-		return outcome{}, notRunForm("NULLIF of %s", t)
+		return outcome{}, NotRunForm("NULLIF of %s", t)
 	}
 	rt := orNull(t)
 	a, b := xs[0], xs[1]
@@ -204,7 +204,7 @@ func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 	if array {
 		// The elements of an Array are not NULL, so = is TRUE when the
 		// Arrays are the same.
-		if sameValue(a.v, b.v) {
+		if SameValue(a.v, b.v) {
 			return a.then(b.then(give(history.NullValue(), rt))), nil
 		}
 		return a.then(b.then(give(a.v, rt))), nil
@@ -241,7 +241,7 @@ func nonNullFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, erro
 // them: an element matches when = is TRUE. A literal x takes the type of the elements.
 func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) != 2 {
-		return outcome{}, notRunForm("has with %d arguments", len(args))
+		return outcome{}, NotRunForm("has with %d arguments", len(args))
 	}
 	arr, err := ev.eval(args[0], types.Type{})
 	if err != nil {
@@ -256,7 +256,7 @@ func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		// the elements of the type of x. has of NULL is UNKNOWN for every
 		// x.
 	default:
-		return outcome{}, notRunForm("has of %s", arr.t)
+		return outcome{}, NotRunForm("has of %s", arr.t)
 	}
 	x, err := ev.eval(args[1], want)
 	if err != nil {
@@ -278,7 +278,7 @@ func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 func hasSetFunc(all bool) exprFunc {
 	return func(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		if len(args) != 2 {
-			return outcome{}, notRunForm("has_any or has_all with %d arguments", len(args))
+			return outcome{}, NotRunForm("has_any or has_all with %d arguments", len(args))
 		}
 		a, b, err := ev.operands(args[0], args[1], same)
 		if err != nil {
@@ -295,7 +295,7 @@ func hasSetFunc(all bool) exprFunc {
 			}
 		}
 		if a.t.Kind() != types.Array || b.t.Kind() != types.Array {
-			return outcome{}, notRunForm("has_any or has_all of %s and %s", a.t, b.t)
+			return outcome{}, NotRunForm("has_any or has_all of %s and %s", a.t, b.t)
 		}
 		return strict(boolType, history.NullValue(), []outcome{a, b}, func(vs []Value) outcome {
 			for _, x := range *vs[1].Array {
@@ -319,7 +319,7 @@ func lengthFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 		return outcome{}, err
 	}
 	if xs[0].t.Kind() != types.Array {
-		return outcome{}, notRunForm("length of %s", xs[0].t)
+		return outcome{}, NotRunForm("length of %s", xs[0].t)
 	}
 	return strict(int64Type, history.NullValue(), xs, func(vs []Value) outcome {
 		return give(history.Int64Value(int64(len(*vs[0].Array))), int64Type)
@@ -332,19 +332,19 @@ func lengthFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 func volatileFunc(kind types.Kind) exprFunc {
 	return func(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 		if len(args) != 0 {
-			return outcome{}, notRunForm("a call with %d arguments, and the function takes none", len(args))
+			return outcome{}, NotRunForm("a call with %d arguments, and the function takes none", len(args))
 		}
 		ids := ev.ids
 		if ev.typing || ids == nil {
-			ids = anyVolatile{}
+			ids = AnyVolatile{}
 		}
-		return give(ids.next(kind), types.Of(kind)), nil
+		return give(ids.Next(kind), types.Of(kind)), nil
 	}
 }
 
 // eqTrue reports whether a = b is TRUE: the values are the same, and no
 // part of them is NULL, which makes = UNKNOWN or FALSE.
-func eqTrue(a, b Value) bool { return sameValue(a, b) && !holdsNull(a) }
+func eqTrue(a, b Value) bool { return SameValue(a, b) && !holdsNull(a) }
 
 // holdsNull reports whether v is NULL, or has NULL in a field of a Struct,
 // an element of an Array, or a key or a value of a Map.

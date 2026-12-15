@@ -1,0 +1,331 @@
+package check
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+func TestCheckCatalogSyncAllowsUnknownDropCommittedAfterCreate(t *testing.T) {
+	const (
+		dropSQL   = "DROP TABLE IF EXISTS d0"
+		createSQL = "CREATE TABLE IF NOT EXISTS d0 (k INT64, PRIMARY KEY (k))"
+		insertSQL = "INSERT INTO d0 (k) VALUES (1)"
+	)
+
+	makeDDLOp := func(id int, sql string, outcome history.Outcome, invoked, ended int) history.Op {
+		return history.Op{
+			ID: id,
+			Request: &history.Request{
+				Method: history.MethodExecuteTx,
+				Life:   0,
+				Steps:  []history.Step{{SQL: sql}},
+			},
+			Outcome: outcome,
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+
+	makeNotFoundInsertOp := func(id, invoked, ended int) history.Op {
+		return history.Op{
+			ID: id,
+			Request: &history.Request{
+				Method: history.MethodExecuteTx,
+				Life:   0,
+				Steps:  []history.Step{{SQL: insertSQL}},
+			},
+			Outcome: history.Fail,
+			Reason:  reasons.ObjectNotFound.Reason(),
+			Error:   "the table d0 does not exist",
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+
+	t.Run("unknown drop before create", func(t *testing.T) {
+		ops := []history.Op{
+			makeDDLOp(0, dropSQL, history.Unknown, 0, 1),
+			makeDDLOp(1, createSQL, history.OK, 2, 3),
+			makeNotFoundInsertOp(2, 4, 5),
+		}
+		vs := CheckCatalogSync(nil, ops)
+		if len(vs) != 0 {
+			t.Fatalf("got %d violations %v, want 0", len(vs), vs)
+		}
+	})
+
+	t.Run("ok drop before create", func(t *testing.T) {
+		ops := []history.Op{
+			makeDDLOp(0, dropSQL, history.OK, 0, 1),
+			makeDDLOp(1, createSQL, history.OK, 2, 3),
+			makeNotFoundInsertOp(2, 4, 5),
+		}
+		vs := CheckCatalogSync(nil, ops)
+		if len(vs) != 1 || vs[0].Invariant != "SH-3" {
+			t.Fatalf("got violations %v, want 1 SH-3 violation", vs)
+		}
+	})
+
+	t.Run("unknown drop invoked after failed insert", func(t *testing.T) {
+		ops := []history.Op{
+			makeDDLOp(0, createSQL, history.OK, 0, 1),
+			makeNotFoundInsertOp(1, 2, 3),
+			makeDDLOp(2, dropSQL, history.Unknown, 4, 5),
+		}
+		vs := CheckCatalogSync(nil, ops)
+		if len(vs) != 1 || vs[0].Invariant != "SH-3" {
+			t.Fatalf("got violations %v, want 1 SH-3 violation", vs)
+		}
+	})
+}
+
+func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
+	const (
+		createSQL = "CREATE TABLE d0 (k INT64, PRIMARY KEY (k))"
+		dropSQL   = "DROP TABLE d0"
+		selectSQL = "SELECT * FROM d0"
+		key       = "ddl-10"
+	)
+
+	makeKeyedDDL := func(id int, sql, k string, outcome history.Outcome, replayedResp bool, invoked, ended int) history.Op {
+		var res *history.Response
+		if outcome == history.OK {
+			res = &history.Response{Replayed: replayedResp}
+		}
+		return history.Op{
+			ID: id,
+			Request: &history.Request{
+				Method: history.MethodExecuteTx,
+				Life:   0,
+				Key:    k,
+				Steps:  []history.Step{{SQL: sql}},
+			},
+			Outcome:  outcome,
+			Response: res,
+			Invoked:  invoked,
+			Ended:    ended,
+		}
+	}
+
+	makeNotFoundSelect := func(id, invoked, ended int) history.Op {
+		return history.Op{
+			ID: id,
+			Request: &history.Request{
+				Method: history.MethodQuery,
+				Life:   0,
+				Steps:  []history.Step{{SQL: selectSQL}},
+			},
+			Outcome: history.Fail,
+			Reason:  reasons.ObjectNotFound.Reason(),
+			Error:   "the table d0 does not exist",
+			Invoked: invoked,
+			Ended:   ended,
+		}
+	}
+
+	t.Run("ok create then drop then replayed create allows OBJECT_NOT_FOUND", func(t *testing.T) {
+		ops := []history.Op{
+			makeKeyedDDL(0, createSQL, key, history.OK, false, 0, 1),
+			makeKeyedDDL(1, dropSQL, "", history.OK, false, 2, 3),
+			makeKeyedDDL(2, createSQL, key, history.OK, true, 4, 5),
+			makeNotFoundSelect(3, 6, 7),
+		}
+		if vs := CheckCatalogSync(nil, ops); len(vs) != 0 {
+			t.Fatalf("got %d violations %v, want 0", len(vs), vs)
+		}
+	})
+
+	t.Run("unknown create then drop then replayed create allows OBJECT_NOT_FOUND", func(t *testing.T) {
+		ops := []history.Op{
+			makeKeyedDDL(0, createSQL, key, history.Unknown, false, 0, 1),
+			makeKeyedDDL(1, dropSQL, "", history.OK, false, 2, 3),
+			makeKeyedDDL(2, createSQL, key, history.OK, true, 4, 5),
+			makeNotFoundSelect(3, 6, 7),
+		}
+		if vs := CheckCatalogSync(nil, ops); len(vs) != 0 {
+			t.Fatalf("got %d violations %v, want 0", len(vs), vs)
+		}
+	})
+
+	t.Run("unknown create confirmed by replay without drop reports SH-3", func(t *testing.T) {
+		ops := []history.Op{
+			makeKeyedDDL(0, createSQL, key, history.Unknown, false, 0, 1),
+			makeKeyedDDL(1, createSQL, key, history.OK, true, 2, 3),
+			makeNotFoundSelect(2, 4, 5),
+		}
+		vs := CheckCatalogSync(nil, ops)
+		if len(vs) != 1 || vs[0].Invariant != "SH-3" {
+			t.Fatalf("got violations %v, want 1 SH-3 violation", vs)
+		}
+	})
+}
+
+// TestCheckCatalogSyncAllowsTheDropOfAStream gives CheckCatalogSync the
+// catalog sync entry of a Data Shard after a DROP STREAM, which deletes the
+// stream from the Stream layer, and one that deletes positions of a stream
+// without dropping it, which no sync does.
+func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
+	frames := func(d logentry.StreamDelete) []commitlog.FrameEntry {
+		meta, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(9)}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), CatalogVersion: 1, Mutations: []logentry.Mutation{d}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []commitlog.FrameEntry{{ShardID: shardmap.MetaID, LSN: 1, Data: meta}, {ShardID: shardmap.GlobalID, LSN: 1, Data: data}}
+	}
+	if vs := CheckCatalogSync(frames(logentry.StreamDelete{Stream: 9, Drop: true}), nil); len(vs) != 0 {
+		t.Fatalf("the sync of a dropped Stream: got the violations %v, want none", vs)
+	}
+	vs := CheckCatalogSync(frames(logentry.StreamDelete{Stream: 9, Ranges: []logentry.StreamPosRange{{Start: 0, End: 1}}}), nil)
+	if len(vs) != 1 || vs[0].Invariant != "SH-3" || !strings.Contains(vs[0].Message, "deletes positions of stream 9 without dropping it") {
+		t.Fatalf("the sync of positions of a stream: got the violations %v, want one of SH-3", vs)
+	}
+}
+
+func TestMergeShardLayersReportsStreamSH1Violations(t *testing.T) {
+	t.Run("meta stream rejected", func(t *testing.T) {
+		_, vs := MergeShardLayers(map[string]history.Model{
+			shardmap.MetaID: {
+				Tables:  map[string]string{},
+				Streams: map[logentry.StreamID][]history.StreamEvent{9: {{Pos: 0, Data: "x"}}},
+			},
+		})
+		if len(vs) != 1 {
+			t.Fatalf("mergeShardLayers on meta with a stream reported %v, want 1 SH-1 violation", vs)
+		}
+	})
+
+	t.Run("per-shard ConsumerShardMetaKey allowed on multiple shards", func(t *testing.T) {
+		metaKey := string(keyspace.ConsumerShardMetaKey(99))
+		_, vs := MergeShardLayers(map[string]history.Model{
+			shardmap.MetaID:   {Tables: map[string]string{}},
+			shardmap.GlobalID: {Tables: map[string]string{metaKey: "a"}},
+			"shard_1":         {Tables: map[string]string{metaKey: "b"}},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("mergeShardLayers with ConsumerShardMetaKey on shard_0 and shard_1 reported %v, want none", vs)
+		}
+	})
+}
+
+// TestMergeShardLayersSkipsTheProjectionOfADroppedTable merges a Data Shard
+// that holds the keys of the projection of a table whose drop committed on
+// meta and has not synced to the shard: the merged state has none of them,
+// and it keeps the keys of the projection of a table that meta has.
+func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
+	const dropped, kept = catalog.ObjectID(300), catalog.ObjectID(301)
+	projection := func(id catalog.ObjectID) []string {
+		t.Helper()
+		var hash [32]byte
+		hash[0] = byte(id)
+		wm, err := keyspace.ColumnarWatermarkKey(uint64(id), keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mark, err := keyspace.ColumnarMarkKey(uint64(id), keyspace.NoTenant(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []string{string(keyspace.ColumnarPartKey(uint64(id), hash)), string(wm), string(mark)}
+	}
+	data := map[string]string{
+		string(catalog.DescriptorKey(dropped)): "d",
+		string(catalog.DescriptorKey(kept)):    "k",
+	}
+	for _, id := range []catalog.ObjectID{dropped, kept} {
+		for _, k := range projection(id) {
+			data[k] = "v"
+		}
+	}
+	merged, vs := MergeShardLayers(map[string]history.Model{
+		shardmap.MetaID: {Tables: map[string]string{string(catalog.DescriptorKey(kept)): "k"}},
+		"shard_1":       {Tables: data},
+	})
+	if len(vs) != 0 {
+		t.Fatalf("mergeShardLayers reported %v, want none", vs)
+	}
+	for _, k := range projection(dropped) {
+		if _, ok := merged.Tables[k]; ok {
+			t.Errorf("the merged state has the key %x of the projection of the dropped table", k)
+		}
+	}
+	for _, k := range projection(kept) {
+		if _, ok := merged.Tables[k]; !ok {
+			t.Errorf("the merged state has no key %x of the projection of the table on meta", k)
+		}
+	}
+}
+
+// The key of the fence of a tenant is on the Data Shard of the tenant, and
+// has a tenant. CheckShardPlacement reports one on another shard, one with
+// no tenant, and one that does not decode.
+func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
+	sm := shardmap.Default()
+	smBytes, err := shardmap.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tn = "tenant-a"
+	right := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	wrong := shardmap.GlobalID
+	if wrong == right {
+		wrong = shardmap.DataShardID(1)
+	}
+	layers := func() map[string]history.Model {
+		m := map[string]history.Model{shardmap.MetaID: {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
+		for _, id := range []string{shardmap.GlobalID, right, wrong} {
+			m[id] = history.Model{Tables: map[string]string{}}
+		}
+		return m
+	}
+	key := func(kt keyspace.Tenant) string {
+		k, err := keyspace.TenantFenceKey(kt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(k)
+	}
+	fence := key(keyspace.ForTenant(sqlmodel.TenantType, tn))
+	honest := layers()
+	honest[right].Tables[fence] = "x"
+	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
+		t.Fatalf("CheckShardPlacement reported %v for the fence on the shard of its tenant, want none", vs)
+	}
+	for _, tc := range []struct {
+		shard, key, word string
+	}{
+		{shardmap.MetaID, fence, "is on shard"},
+		{wrong, fence, "is on shard"},
+		{right, key(keyspace.NoTenant()), "has no tenant"},
+		{shardmap.GlobalID, key(keyspace.NoTenant()), "has no tenant"},
+		{right, fence + "\x00", "does not decode"},
+	} {
+		l := layers()
+		l[tc.shard].Tables[tc.key] = "x"
+		vs := CheckShardPlacement(l, nil)
+		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "tenant_fence key") || !strings.Contains(vs[0].Message, tc.word) {
+			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a tenant_fence key that %s", tc.key, tc.shard, vs, tc.word)
+		}
+	}
+	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte(fence), Value: []byte("x")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := CheckShardPlacement(layers(), map[string][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) == 0 {
+		t.Error("CheckShardPlacement reported nothing for a commit that wrote the fence on another shard")
+	}
+}

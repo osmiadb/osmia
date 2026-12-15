@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/osmiadb/osmia/test/harness/check"
+
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -24,7 +26,7 @@ func storeRoot(path string) (root, kind string, ok bool) {
 	cur := filepath.Clean(path)
 	for {
 		base := filepath.Base(cur)
-		if base == engineDir || base == streamDir {
+		if base == check.EngineDir || base == streamDir {
 			return cur, base, true
 		}
 		parent := filepath.Dir(cur)

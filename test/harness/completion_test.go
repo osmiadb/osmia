@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/test/harness"
+	"github.com/osmiadb/osmia/test/harness/check"
 )
 
 var (
@@ -29,7 +30,7 @@ type completionPartReport struct {
 	PartTotal int            `json:"part_total"`
 	Runs      int            `json:"runs"`
 	Injected  map[string]int `json:"injected"`
-	Scenes    harness.Scenes `json:"scenes"`
+	Scenes    check.Scenes   `json:"scenes"`
 }
 
 func resolveCompletionConfig(seedVal, partVal string, newSeed func() harness.Seed) (harness.Seed, harness.FaultPart, error) {
@@ -141,7 +142,7 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 			merged = &harness.FaultReport{
 				Seed:     seed,
 				Injected: map[string]int{},
-				Scenes:   harness.Scenes{},
+				Scenes:   check.Scenes{},
 			}
 			for _, fault := range harness.FaultNames {
 				merged.Injected[fault] = 0
@@ -177,43 +178,43 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 	return merged, wantTotal, nil
 }
 
-func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string]int, scenes harness.Scenes) {
+func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string]int, scenes check.Scenes) {
 	t.Helper()
 	checkFaults(t, size, 1, injected, scenes)
-	if missing := scenes.Missing(harness.TxSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.TxSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the load of batches and interactive transactions on a server did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.RuleSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.RuleSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the load of the rules of the tables did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.EngineSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.EngineSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the storage engine did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.StreamSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.StreamSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Streams did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.ScheduledSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.ScheduledSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the scheduled events did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.AlterSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.AlterSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.ConsumerSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.ConsumerSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Consumers did not happen", missing)
 	}
 	if missing := scenes.Missing(harness.LimitProbeSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the limits did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.UnsettledSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.UnsettledSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the unsettled events did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.TenantTypeSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.TenantTypeSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the tenant types did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.SkipSceneNames); len(missing) > 0 {
+	if missing := scenes.Missing(check.SkipSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen", missing)
 	}
-	if missing := scenes.Missing(slices.Concat(harness.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
+	if missing := scenes.Missing(slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Schedules did not happen", missing)
 	}
 }

@@ -7,13 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
-
-// defectFirstTableOnly is the defect of the test-only build that makes a
-// statement record the reads of the rows of only the first table whose rows
-// it reads.
-const defectFirstTableOnly = "statement_records_first_table_only"
 
 // Read is one read of a transaction that decides its conflicts: the keys
 // from Lower up to Upper. Lower is in the range, and Upper is not. A nil
@@ -182,7 +176,7 @@ func (s *readSet) named(r Read) (catalog.ReadName, bool) {
 // table other than the first table whose rows or entries the statement
 // read.
 func (s *readSet) laterTable(step int, key []byte) bool {
-	if !testport.Enabled || !testport.Defect(defectFirstTableOnly) {
+	if !defectOn(defectFirstTableOnly) {
 		return false
 	}
 	kind, object := readObject(key)

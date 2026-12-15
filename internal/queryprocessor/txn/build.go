@@ -412,13 +412,6 @@ func (t *Tx) definitionRead(id catalog.ObjectID, step int) Conflicted {
 	return Conflicted{Step: step, InStep: step >= 0}
 }
 
-// defectUsedPartKept is the defect of the test-only build that makes a
-// change of a part of the definition of a column that a statement used no
-// conflict: the commit builds the writes again with the new definition, as
-// for a change of a part that no statement used. A column that a statement
-// read or wrote by its name, and that a change dropped, still conflicts.
-const defectUsedPartKept = "used_column_part_kept"
-
 // changedUse returns the conflict of the first use of a column by a
 // statement of t that the catalog c breaks, and false when c breaks none: a
 // column of a table, a Stream, or a Queue that a statement read or wrote by
@@ -427,7 +420,7 @@ const defectUsedPartKept = "used_column_part_kept"
 // object that c does not have is the drop of the object, which conflicts on
 // its definition.
 func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
-	kept := testport.Enabled && testport.Defect(defectUsedPartKept)
+	kept := defectOn(defectUsedPartKept)
 	for _, u := range t.columnUses {
 		d, found, err := c.Descriptor(u.table)
 		if err != nil {

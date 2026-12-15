@@ -83,7 +83,19 @@
 // the bound query (Meta for the catalog, Shard 0 for shared tables, and the
 // Data Shards for TENANT KEY tables or system.table_tenants), fans out range
 // scans in bounded chunks with a key-ordered k-way merge, and routes point
-// reads and REF path hops in O(1) to the owning shard.
+// reads and REF path hops in O(1) to the owning shard. router.go holds the
+// routing of the shards, the catch-up of the catalog to
+// min_catalog_version, and the shards that a plan reads. multiview.go holds
+// the lifecycle of the snapshots of MultiView, opened in parallel, and the
+// routing of each key to its shard. multiscan.go holds the scans over
+// several shards: a heap merge of the forward scans, and a reverse scan in
+// chunks. multicol.go holds the columnar projection over the shards.
+//
+// A query only reads. queryRead and MultiView give the reads of exec.Txn
+// themselves, and embed exec.ReadOnly for its methods that write, so a
+// write of the executor in a query fails the query. bind reads a narrower
+// bindSource, so the bind of a query over several shards reads the catalog
+// of Meta through metaBindView before the other snapshots open.
 //
 // Each batch, interactive transaction, and query has the account of its
 // request, of the class account.User. Each run of a batch, an interactive

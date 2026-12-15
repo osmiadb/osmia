@@ -933,10 +933,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	if !a.counters.raiseFloors(req.CounterRaises, req.Marks, pre.raised) {
+	raises, ok := a.counters.prepareRaises(req.CounterRaises, pre.raised)
+	if !ok {
 		return commitrequest.Answer{}, true, nil
 	}
-	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
+	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored, raises)
 	if fenceWrites {
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
@@ -1113,8 +1114,9 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 // counter that the Adjudicator no longer holds writes nothing. fill also
 // returns the value that each other mark of a counter writes. The caller
 // holds the token of serial, so the values of the marks follow the order of
-// the LSNs.
-func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, restored map[string][]byte) ([]logentry.Mutation, []filled) {
+// the LSNs. A mark of a counter of raises writes the value raised, also when
+// the Adjudicator does not hold the counter.
+func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, restored map[string][]byte, raises map[string]raising) ([]logentry.Mutation, []filled) {
 	if len(marks) == 0 {
 		return mutations, nil
 	}
@@ -1132,6 +1134,12 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 			v = uint64(now.UnixNano())
 			appendNumber = binary.BigEndian.AppendUint64
 		case commitrequest.Counter:
+			if r, ok := raises[string(m.Key)]; ok {
+				var c *counter
+				c, v = a.counters.raised(m.Key, r)
+				counters = append(counters, filled{c: c, value: v, raise: &r, mark: m})
+				break
+			}
 			c, high := a.counters.value(m.Key)
 			if c == nil {
 				if raw, ok := restored[string(m.Key)]; ok {

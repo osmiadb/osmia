@@ -334,6 +334,70 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 	}
 }
 
+// The data and the SQL model of the harness import nothing of the code that
+// they check: an import of the binder, the planner, the executor, the access
+// layer, the Adjudicator, the node, the server, a layer of Storage, or the
+// harness that runs the server is a finding, in a test file too.
+func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
+	pkgs := []Package{
+		{
+			ImportPath: module + "/test/harness/history",
+			Imports: []string{
+				prefix + "format/logentry", prefix + "format/keyspace/bitmap", prefix + "gen/defs/keys",
+				module + "/api/go/osmia/v1",
+				prefix + "storage/statemachine",
+				prefix + "queryprocessor/types",
+			},
+			XTestImports: []string{
+				prefix + "testkit/leakcheck",
+				module + "/test/harness/history",
+				module + "/test/harness/sqlmodel",
+			},
+		},
+		{
+			ImportPath: module + "/test/harness/sqlmodel",
+			Imports: []string{
+				prefix + "queryprocessor/sql/syntax", prefix + "queryprocessor/catalog", prefix + "queryprocessor/types/timeval",
+				prefix + "format/keyspace", prefix + "gen/defs/reasons", module + "/test/harness/history", module + "/api/go/osmia/v1",
+				prefix + "queryprocessor/sql/bind",
+				prefix + "queryprocessor/sql/plan",
+				prefix + "queryprocessor/sql/exec",
+				prefix + "queryprocessor/access",
+				prefix + "queryprocessor/catalog/catalogtest",
+				prefix + "adjudicator",
+				module + "/test/harness",
+			},
+			TestImports: []string{prefix + "node", prefix + "testkit/leakcheck"},
+			XTestImports: []string{
+				prefix + "server",
+				module + "/test/harness/sqlmodel",
+			},
+		},
+		{
+			ImportPath: module + "/test/harness/sqlmodel/deeper",
+			Imports:    []string{prefix + "queryprocessor"},
+		},
+	}
+	want := []string{
+		"test/harness/history imports internal/storage/statemachine; " + historyPolicy,
+		"test/harness/history imports internal/queryprocessor/types; " + historyPolicy,
+		"test/harness/history imports test/harness/sqlmodel; " + historyModulePolicy,
+		"test/harness/sqlmodel imports internal/queryprocessor/sql/bind; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/queryprocessor/sql/plan; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/queryprocessor/sql/exec; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/queryprocessor/access; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/queryprocessor/catalog/catalogtest; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/adjudicator; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/node; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports internal/server; " + sqlmodelPolicy,
+		"test/harness/sqlmodel imports test/harness; " + sqlmodelModulePolicy,
+		"test/harness/sqlmodel/deeper imports internal/queryprocessor; " + sqlmodelPolicy,
+	}
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
+		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
 func TestLiveRepositoryMatchesEveryRuleWithoutStaleEntries(t *testing.T) {
 	matchedFoundation := map[string]bool{}
 	matchedComponents := map[string]bool{}

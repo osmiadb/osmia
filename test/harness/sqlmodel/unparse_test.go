@@ -1,0 +1,184 @@
+package sqlmodel_test
+
+import (
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+)
+
+// idY is the object ID of the table y of the linked fixture.
+const idY catalog.ObjectID = 103
+
+// linkedSnapshot returns the catalog of nestedSnapshot with the table y (k,
+// xk), whose link xr of xk names a row of x.
+func linkedSnapshot(t *testing.T) *sqlmodel.Catalog {
+	t.Helper()
+	c := nestedSnapshot(t)
+	y := catalog.NewTable(idY)
+	k := must(y.AddColumn("k", types.Of(types.Int64)))
+	xk := must(y.AddColumn("xk", nullable(t, types.Of(types.Int64))))
+	if err := y.SetPrimaryKey("y_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	must(y.AddLink("xr", []catalog.ColumnID{xk}, idX, catalog.PublicName, "x", false))
+	if err := c.PutTable("y", y); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// linkedState returns nestedState of c with two rows of y, which name the
+// rows of x in the other order.
+func linkedState(t *testing.T, c *sqlmodel.Catalog) *sqlmodel.State {
+	t.Helper()
+	s := nestedState(t, c)
+	for _, row := range [][]sqlmodel.Value{{history.Int64Value(1), history.Int64Value(2)}, {history.Int64Value(2), history.Int64Value(1)}} {
+		if err := s.Put(idY, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func TestUnparseParenthesizesTheKeyOfAnAliasOfGroupBy(t *testing.T) {
+	snap := snapshot(t)
+	cur := renamed(t, snap)
+	st := state(t, cur)
+	checkUnparse(t, snap, cur, st, "SELECT k + 1 AS w, count(*) AS n FROM t GROUP BY w HAVING -w < 0 ORDER BY w", nil,
+		`SELECT "k" + 1 AS "w", count(*) AS "n" FROM "u" AS "t" GROUP BY "k" + 1 HAVING (-("k" + 1)) < 0 ORDER BY "w" NULLS LAST`)
+	// Without the parentheses, 2 * "k" + 1 > 5 passes only the key 4.
+	checkUnparse(t, snap, cur, st, "SELECT k + 1 AS w, count(*) AS n FROM t GROUP BY w HAVING 2 * w > 5 ORDER BY w", nil,
+		`SELECT "k" + 1 AS "w", count(*) AS "n" FROM "u" AS "t" GROUP BY "k" + 1 HAVING (2 * ("k" + 1)) > 5 ORDER BY "w" NULLS LAST`)
+	b := must(sqlmodel.Bind(snap, parse(t, "SELECT k + 1 AS w, count(*) AS n FROM t GROUP BY w HAVING 2 * w > 5 ORDER BY w"), nil))
+	i64 := history.Int64Value
+	if got, want := run(t, b, st).rows, [][]sqlmodel.Value{{i64(3), i64(1)}, {i64(4), i64(1)}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Run = %v, want %v", got, want)
+	}
+}
+
+func TestOrderByKeepsTheFailureOfItsValues(t *testing.T) {
+	snap := snapshot(t)
+	st := state(t, snap)
+	for _, sql := range []string{
+		"SELECT v FROM t ORDER BY 1 / 0",
+		"SELECT 1 / 0 AS x FROM t ORDER BY x",
+		"SELECT k FROM t ORDER BY k / 0 DESC LIMIT 2",
+	} {
+		b := must(sqlmodel.Bind(snap, parse(t, sql), nil))
+		res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b)
+		var fe *sqlmodel.FailError
+		if !errors.As(err, &fe) || fe.Fails&sqlmodel.FailZero == 0 {
+			t.Errorf("Run %q = %+v, %v, want a failure of a division by zero", sql, res, err)
+		}
+	}
+}
+
+func TestUnparseOrdersByTheColumnThatANameOfTwoColumnsHides(t *testing.T) {
+	snap := snapshot(t)
+	cur := renamed(t, snap)
+	st := state(t, cur)
+	i64, null := history.Int64Value, history.NullValue()
+	for _, tc := range []struct {
+		sql, want string
+		rows      [][]sqlmodel.Value
+	}{{
+		// The first column a is o, and the key is v.
+		sql:  "SELECT o AS a, v AS a FROM t ORDER BY v",
+		want: `SELECT "o" AS "a", "w" AS "a" FROM "u" AS "t" ORDER BY "t"."w" NULLS LAST`,
+		rows: [][]sqlmodel.Value{{i64(1), i64(10)}, {null, i64(30)}, {i64(2), null}},
+	}, {
+		sql:  "SELECT o AS v, v FROM t ORDER BY t.v",
+		want: `SELECT "o" AS "v", "w" AS "v" FROM "u" AS "t" ORDER BY "t"."w" NULLS LAST`,
+		rows: [][]sqlmodel.Value{{i64(1), i64(10)}, {null, i64(30)}, {i64(2), null}},
+	}, {
+		// The name v alone is the item with AS v, which is o.
+		sql:  "SELECT v, o AS v FROM t ORDER BY v",
+		want: `SELECT "w" AS "v", "o" AS "v" FROM "u" AS "t" ORDER BY "t"."o" NULLS LAST`,
+		rows: [][]sqlmodel.Value{{i64(10), i64(1)}, {null, i64(2)}, {i64(30), null}},
+	}} {
+		b := must(sqlmodel.Bind(snap, parse(t, tc.sql), nil))
+		if got := run(t, b, st).rows; !reflect.DeepEqual(got, tc.rows) {
+			t.Errorf("Run %q = %v, want the rows %v in their order", tc.sql, got, tc.rows)
+		}
+		checkUnparse(t, snap, cur, st, tc.sql, nil, tc.want)
+	}
+}
+
+func TestUnparseOrderByOfAKeyOfGroupByWritesTheKey(t *testing.T) {
+	nested := nestedSnapshot(t)
+	renamedA := withFields(t, nested, idX, renameFields(map[string]string{"a": "aa"}))
+	// A key of a column and its fields has no qualifier, as GROUP BY writes
+	// it: the server finds such a key by its text.
+	checkUnparse(t, nested, renamedA, nestedState(t, renamedA), "SELECT count(*) AS n FROM x GROUP BY s.a ORDER BY s.a DESC", nil,
+		`SELECT count(*) AS "n" FROM "x" GROUP BY "s"."aa" ORDER BY "s"."aa" DESC NULLS FIRST`)
+	snap := snapshot(t)
+	cur := withKK(t, snap)
+	checkUnparse(t, snap, cur, state(t, cur), "SELECT k AS v, count(*) AS n FROM t GROUP BY k ORDER BY k", nil,
+		`SELECT "kk" AS "v", count(*) AS "n" FROM "u" AS "t" GROUP BY "kk" ORDER BY "v" NULLS LAST`)
+}
+
+func TestUnparseNamesTheFieldsOfAFoldOfAFold(t *testing.T) {
+	snap := linkedSnapshot(t)
+	cur := withFields(t, snap, idX, renameFields(map[string]string{"a": "aa", "c": "cc"}))
+	st := linkedState(t, cur)
+	for _, tc := range []struct{ sql, want string }{{
+		sql:  "SELECT (xs[1]).a AS r FROM x",
+		want: `SELECT ("xs"[1])."aa" AS "r" FROM "x"`,
+	}, {
+		sql:  "SELECT ((s).b).c AS r FROM x",
+		want: `SELECT ("s"."b")."cc" AS "r" FROM "x"`,
+	}, {
+		sql:  "SELECT xs[1].a AS r, count(*) AS n FROM x GROUP BY xs",
+		want: `SELECT "xs"[1]."aa" AS "r", count(*) AS "n" FROM "x" GROUP BY "xs"`,
+	}, {
+		sql:  "SELECT xr.(s).s.a AS r FROM y",
+		want: `SELECT "xr".("s" AS "s")."s"."aa" AS "r" FROM "y"`,
+	}, {
+		sql:  "SELECT s.(b).(b).b.c AS r FROM x",
+		want: `SELECT "s".("b" AS "b").("b" AS "b")."b"."cc" AS "r" FROM "x"`,
+	}} {
+		checkUnparse(t, snap, cur, st, tc.sql, nil, tc.want)
+	}
+}
+
+func TestADroppedFieldAfterAFoldOrAProjectionIsAMissingName(t *testing.T) {
+	snap := linkedSnapshot(t)
+	for _, tc := range []struct {
+		name string
+		cur  *sqlmodel.Catalog
+		sql  []string
+	}{{
+		name: "DROP FIELD a",
+		cur:  withFields(t, snap, idX, dropField("a")),
+		sql: []string{
+			"SELECT (xs[1]).a AS r FROM x",
+			"SELECT xs[1].a AS r, count(*) AS n FROM x GROUP BY xs",
+			"SELECT xr.(s).s.a AS r FROM y",
+			"SELECT xr.(s).(s).s.a AS r FROM y",
+		},
+	}, {
+		name: "DROP FIELD c",
+		cur:  withFields(t, snap, idX, dropField("c")),
+		sql:  []string{"SELECT ((s).b).c AS r FROM x", "SELECT s.(b).(b).b.c AS r FROM x", "SELECT s.(b).(b.(c)).b AS r FROM x"},
+	}, {
+		name: "DROP FIELD a, ADD FIELD a",
+		cur:  withFields(t, snap, idX, replaceField("a")),
+		sql:  []string{"SELECT (xs[1]).a AS r FROM x", "SELECT xs[1].a AS r, count(*) AS n FROM x GROUP BY xs", "SELECT xr.(s).s.a AS r FROM y"},
+	}} {
+		st := linkedState(t, tc.cur)
+		for _, sql := range tc.sql {
+			b := must(sqlmodel.Bind(snap, parse(t, sql), nil))
+			if text, err := sqlmodel.Unparse(b, tc.cur); !sqlmodel.MissingName(err) {
+				t.Errorf("%s: Unparse %q = %q, %v, want an error of a missing name", tc.name, sql, text, err)
+			}
+			if res, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.MissingName(err) {
+				t.Errorf("%s: Run %q = %+v, %v, want an error of a missing name", tc.name, sql, res, err)
+			}
+		}
+	}
+}

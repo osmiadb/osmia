@@ -1,0 +1,228 @@
+package sqlmodel_test
+
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+)
+
+// The object IDs of the tables of the tests of the writes.
+const (
+	idW   catalog.ObjectID = 300
+	idPar catalog.ObjectID = 301
+	idTen catalog.ObjectID = 302
+)
+
+// rulesState returns a state of the table par (id), with the row 1, and of
+// the table w (k, x, n, g, r): x does not allow NULL and has CHECK (x >= 0),
+// n is UNIQUE, g is generated as x * 2, and r has a link with ENFORCED to
+// par. It also has the table ten of the tenant type h_tenant (g, k).
+func rulesState(t *testing.T) *sqlmodel.State {
+	t.Helper()
+	par := catalog.NewTable(idPar)
+	pid := must(par.AddColumn("id", types.Of(types.Int64)))
+	if err := par.SetPrimaryKey("par_pk", []catalog.ColumnID{pid}); err != nil {
+		t.Fatal(err)
+	}
+	w := catalog.NewTable(idW)
+	k := must(w.AddColumn("k", types.Of(types.Int64)))
+	must(w.AddColumn("x", types.Of(types.Int64)))
+	n := must(w.AddColumn("n", nullable(t, types.Of(types.Int64))))
+	must(w.AddColumn("g", nullable(t, types.Of(types.Int64))))
+	w.Columns[3].Generated = &catalog.Expression{SQL: "x * 2"}
+	r := must(w.AddColumn("r", nullable(t, types.Of(types.Int64))))
+	if err := w.SetPrimaryKey("w_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	must(w.AddUnique("w_n", []catalog.ColumnID{n}))
+	must(w.AddCheck("w_x", catalog.Expression{SQL: "x >= 0"}))
+	must(w.AddLink("parent", []catalog.ColumnID{r}, idPar, catalog.PublicName, "par", true))
+	ten := catalog.NewTable(idTen)
+	tenantType := types.NominalOf(types.NominalTarget{ID: sqlmodel.TenantType, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
+	g := must(ten.AddColumn("g", tenantType))
+	tk := must(ten.AddColumn("k", types.Of(types.Int64)))
+	if err := ten.SetPrimaryKey("ten_pk", []catalog.ColumnID{tk}); err != nil {
+		t.Fatal(err)
+	}
+	ten.TenantColumn, ten.TenantType = g, catalog.ObjectID(sqlmodel.TenantType)
+	c := sqlmodel.NewCatalog()
+	for name, tbl := range map[string]*catalog.Table{"par": par, "w": w, "ten": ten} {
+		if err := c.PutTable(name, tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := sqlmodel.NewState(c)
+	if err := st.Put(idPar, []sqlmodel.Value{history.Int64Value(1)}); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// exec binds sql with params against the catalog of the state of tx, and
+// runs it.
+func exec(t *testing.T, tx *sqlmodel.Tx, st *sqlmodel.State, sql string, params ...sqlmodel.Value) (*sqlmodel.Result, error) {
+	t.Helper()
+	b, err := sqlmodel.Bind(st.Catalog(), parse(t, sql), params)
+	if err != nil {
+		t.Fatalf("Bind %q: %v", sql, err)
+	}
+	return tx.Run(b)
+}
+
+func failsOf(err error) sqlmodel.Failures {
+	var fe *sqlmodel.FailError
+	if !errors.As(err, &fe) {
+		return 0
+	}
+	return fe.Fails
+}
+
+func TestOnRowErrorSkipSkipsEachRowThatBreaksARule(t *testing.T) {
+	st := rulesState(t)
+	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	i64 := history.Int64Value
+	res, err := exec(t, tx, st, "INSERT INTO w (k, x, n, r) VALUES "+
+		"(1, 1, NULL, NULL), (2, NULL, NULL, NULL), (1, 5, NULL, NULL), (3, -1, NULL, NULL), (4, 2, NULL, 9), (5, 3, 7, 1), (6, 4, 7, NULL) "+
+		"ON ROW ERROR SKIP RETURNING k, g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := res.Outcomes
+	if !slices.Equal(o.Returned, []uint32{0, 5}) || o.Count != 2 {
+		t.Errorf("the statement wrote the input rows %v, %d of them, want 0 and 5", o.Returned, o.Count)
+	}
+	want := map[int]sqlmodel.Failures{1: sqlmodel.FailNotNull, 2: sqlmodel.FailUnique, 3: sqlmodel.FailCheck, 4: sqlmodel.FailReference, 6: sqlmodel.FailUnique}
+	if !reflect.DeepEqual(o.Failed, want) {
+		t.Errorf("the skipped rows = %v, want %v", o.Failed, want)
+	}
+	if o.Column[1] != "x" || o.Link[4] != "parent" {
+		t.Errorf("the column of the NOT NULL row is %q and the link of the reference %q, want x and parent", o.Column[1], o.Link[4])
+	}
+	if wantRows := [][]sqlmodel.Value{{i64(1), i64(2)}, {i64(5), i64(6)}}; !reflect.DeepEqual(res.Rows, wantRows) {
+		t.Errorf("RETURNING gives %v, want the generated column of the written rows %v", res.Rows, wantRows)
+	}
+	got := history.StepResult{Count: 2, ReturnedRowIndices: []uint32{0, 5}, RowErrors: []history.RowError{
+		{RowIndex: 1, Reason: reasons.NotNullViolation.Reason(), Metadata: map[string]string{reasons.MetadataColumn.Name(): "x"}},
+		{RowIndex: 2, Reason: reasons.UniqueViolation.Reason()},
+		{RowIndex: 3, Reason: reasons.CheckViolation.Reason()},
+		{RowIndex: 4, Reason: reasons.ReferenceViolation.Reason(), Metadata: map[string]string{reasons.MetadataLink.Name(): "parent"}},
+		{RowIndex: 6, Reason: reasons.UniqueViolation.Reason()},
+	}}
+	if d := o.Diff(got); d != "" {
+		t.Errorf("the result of the server that the model gives differs: %s", d)
+	}
+	got.ReturnedRowIndices = []uint32{5, 0}
+	if d := o.Diff(got); d == "" {
+		t.Error("returned_row_indices in another order passes")
+	}
+	got.ReturnedRowIndices, got.RowErrors = []uint32{0, 5}, got.RowErrors[1:]
+	if d := o.Diff(got); d == "" {
+		t.Error("a result that writes the row of NULL passes")
+	}
+}
+
+func TestAStatementWithoutSkipFailsWithTheErrorOfARow(t *testing.T) {
+	st := rulesState(t)
+	for sql, want := range map[string]sqlmodel.Failures{
+		"INSERT INTO w (k, x) VALUES (1, 1), (1, 2)":          sqlmodel.FailUnique,
+		"INSERT INTO w (k, x) VALUES (1, -1)":                 sqlmodel.FailCheck,
+		"INSERT INTO w (k, x, r) VALUES (1, 1, 9)":            sqlmodel.FailReference,
+		"INSERT INTO w (k, x, n) VALUES (1, 1, 5), (2, 1, 5)": sqlmodel.FailUnique,
+	} {
+		_, err := exec(t, sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}), st, sql)
+		if failsOf(err)&want == 0 {
+			t.Errorf("%s = %v, want an error of %s", sql, err, want)
+		}
+	}
+	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	if _, err := exec(t, tx, st, "INSERT INTO w (k, x, r) VALUES (1, 1, 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec(t, tx, st, "DELETE FROM par WHERE id = 1"); failsOf(err)&sqlmodel.FailDependents == 0 {
+		t.Errorf("a DELETE of a row that a link names = %v, want DEPENDENTS_EXIST", err)
+	}
+}
+
+func TestTheWritesOfATransactionReadEachOther(t *testing.T) {
+	st := rulesState(t)
+	tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+	i64 := history.Int64Value
+	if _, err := exec(t, tx, st, "INSERT INTO w (k, x) VALUES (1, 1), (2, 2)"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := exec(t, tx, st, "UPDATE w SET x = x + 10 WHERE k = $p1 RETURNING g", i64(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]sqlmodel.Value{{i64(22)}}; !reflect.DeepEqual(res.Rows, want) {
+		t.Errorf("UPDATE ... RETURNING g = %v, want the generated column of the new row %v", res.Rows, want)
+	}
+	res, err = exec(t, tx, st, "INSERT INTO w (k, x) VALUES (2, 5), (3, 6) ON CONFLICT (k) DO UPDATE SET x = excluded.x + w.x RETURNING k, x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]sqlmodel.Value{{i64(2), i64(7)}, {i64(3), i64(6)}}; !reflect.DeepEqual(res.Rows, want) {
+		t.Errorf("ON CONFLICT DO UPDATE ... RETURNING = %v, want %v", res.Rows, want)
+	}
+	if _, err := exec(t, tx, st, "DELETE FROM w WHERE x > 6"); err != nil {
+		t.Fatal(err)
+	}
+	res, err = exec(t, tx, st, "SELECT k, x, last_insert_value(w.k) AS l FROM w ORDER BY k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]sqlmodel.Value{{i64(3), i64(6), i64(3)}}; !reflect.DeepEqual(res.Rows, want) {
+		t.Errorf("the rows after the writes = %v, want %v", res.Rows, want)
+	}
+	if err := st.Apply(tx.Changes()); err != nil {
+		t.Fatal(err)
+	}
+	if rows := must(st.Rows(idW, "")); len(rows) != 1 {
+		t.Errorf("the state after the changes has %d rows of w, want 1", len(rows))
+	}
+}
+
+func TestBindRefusesTheWritesThatTheRulesOfTheTableForbid(t *testing.T) {
+	st := rulesState(t)
+	for _, sql := range []string{
+		"INSERT INTO w (k, x, g) VALUES (1, 1, 2)",
+		"UPDATE w SET g = 1",
+		"INSERT INTO w (k, x) VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET k = 2",
+		"INSERT INTO w (k, x) VALUES (1, 1) ON CONFLICT (x) DO NOTHING",
+	} {
+		if _, err := sqlmodel.Bind(st.Catalog(), parse(t, sql), nil); !sqlmodel.NotRun(err) {
+			t.Errorf("Bind %q = %v, want a form that the model does not run", sql, err)
+		}
+	}
+}
+
+func TestATenantFillsTheTenantColumnThatAnInsertLeavesOut(t *testing.T) {
+	st := rulesState(t)
+	tx := sqlmodel.NewTx(st, "tenant-a", sqlmodel.TxOptions{})
+	if _, err := exec(t, tx, st, "INSERT INTO ten (k) VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	other := sqlmodel.NewTx(tx, "tenant-b", sqlmodel.TxOptions{})
+	res, err := exec(t, other, st, "SELECT k FROM ten")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rows) != 0 {
+		t.Errorf("another tenant reads %v, want no row", res.Rows)
+	}
+	every := sqlmodel.NewTx(tx, "", sqlmodel.TxOptions{})
+	res, err = exec(t, every, st, "SELECT g, k FROM ten")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]sqlmodel.Value{{history.StringValue("tenant-a"), history.Int64Value(1)}}; !reflect.DeepEqual(res.Rows, want) {
+		t.Errorf("a read of every tenant = %v, want the row of the tenant %v", res.Rows, want)
+	}
+}

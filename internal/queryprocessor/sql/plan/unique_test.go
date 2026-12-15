@@ -206,3 +206,143 @@ func TestASortUnderALimitSortsTiesByThePrimaryKey(t *testing.T) {
 		}
 	}
 }
+
+// Two or more conditions on the first column of a UNIQUE constraint alone
+// fold into one BitmapUnique, as two bounds of an index merge into one
+// range: the leaf reads the entries between both bounds, not those after
+// one and before the other.
+func TestTheConditionsOnTheColumnOfAUniqueConstraintFoldIntoOneLeaf(t *testing.T) {
+	tbl := uniques(t)
+	for _, c := range []struct {
+		sql          string
+		lower, upper int
+		same         int
+	}{
+		{"SELECT * FROM t WHERE u2 >= 10 AND u2 <= 20 AND w = 1", 1, 1, 0},
+		{"SELECT * FROM t WHERE u2 > 10 AND u2 < 5 AND w = 1", 1, 1, 0},
+		{"SELECT * FROM t WHERE u2 IS NOT DISTINCT FROM 4 AND u2 > 1 AND w = 3", 1, 0, 1},
+	} {
+		bp := Scans(planOf(t, tbl, c.sql, nil))[0].Bitmap
+		if bp == nil || bp.Where.Kind != scanplan.BitmapAnd {
+			t.Fatalf("%s reads by %+v, want the AND of a bitmap plan", c.sql, bp)
+		}
+		var leaves []*BitmapExpr
+		for _, ch := range bp.Where.Children {
+			if k, ok := keyOfLeaf(ch); ok && k.Kind == catalog.UniqueKeyKind {
+				leaves = append(leaves, ch)
+			}
+		}
+		if len(leaves) != 1 || leaves[0].Kind != scanplan.BitmapUnique || len(leaves[0].KeyRange.Columns) != 1 {
+			t.Fatalf("%s has the UNIQUE leaves %+v, want one BitmapUnique of one column", c.sql, leaves)
+		}
+		col := leaves[0].KeyRange.Columns[0]
+		if len(col.Lower) != c.lower || len(col.Upper) != c.upper || len(col.Same) != c.same {
+			t.Errorf("%s narrows u2 by %+v, want %d lower, %d upper, and %d IS NOT DISTINCT FROM", c.sql, col, c.lower, c.upper, c.same)
+		}
+	}
+}
+
+// foldTable returns the table public.t (id INT64, a INT64, b INT64, n INT64,
+// s INT64, u Nullable(INT64)), PRIMARY KEY (id), UNIQUE u_ab (a, b), UNIQUE
+// u_n_id (n, id), UNIQUE uq_u (u), INDEX (a), INDEX (n), INDEX (s).
+func foldTable(t *testing.T) *catalog.Table {
+	t.Helper()
+	tbl := catalog.NewTable(13)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "a", Type: types.Of(types.Int64)},
+		{Name: "b", Type: types.Of(types.Int64)},
+		{Name: "n", Type: types.Of(types.Int64)},
+		{Name: "s", Type: types.Of(types.Int64)},
+		{Name: "u", Type: nullable(t, types.Of(types.Int64))},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []struct {
+		name string
+		cols []catalog.ColumnID
+	}{{"u_ab", []catalog.ColumnID{2, 3}}, {"u_n_id", []catalog.ColumnID{4, 1}}, {"uq_u", []catalog.ColumnID{6}}} {
+		if _, err := tbl.AddUnique(u.name, u.cols); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, col := range []catalog.ColumnID{2, 4, 5} {
+		if _, err := tbl.AddIndex(col); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return tbl
+}
+
+// A condition on a column with an index takes part in WHERE when the fold
+// of a UNIQUE prefix holds it: the primary key does not read alone by its
+// equality, and the keys of the folds combine in the bitmap plan. With no
+// index in WHERE, the keys read by the longest prefix. A UNIQUE prefix that
+// narrows the columns of a BitmapPK holds it, and the plan does not read
+// the primary key for it.
+func TestAFoldedIndexTakesPartInWhere(t *testing.T) {
+	tbl := foldTable(t)
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT * FROM t WHERE id IN (1, 2) AND a = 1 AND b > 5", "TABLE public.t PRIMARY_KEY (id); TABLE public.t UNIQUE u_ab (a, b)"},
+		{"SELECT * FROM t WHERE id > 10 AND a = 1 AND b > 5", "TABLE public.t PRIMARY_KEY (id); TABLE public.t UNIQUE u_ab (a, b)"},
+		{"SELECT * FROM t WHERE id IN (1, 2) AND a = 1", "TABLE public.t PRIMARY_KEY (id); TABLE public.t INDEX a (a)"},
+		{"SELECT * FROM t WHERE id IN (1, 2) AND a = 1 AND b > 5 AND u > 3", "TABLE public.t PRIMARY_KEY (id); TABLE public.t UNIQUE u_ab (a, b); TABLE public.t UNIQUE uq_u (u)"},
+		{"SELECT * FROM t WHERE has(ARRAY[2, 5], id) AND n = 2", "TABLE public.t UNIQUE u_n_id (n, id)"},
+		{"SELECT * FROM t WHERE n = 1 AND id > 1", "TABLE public.t UNIQUE u_n_id (n, id)"},
+		{"SELECT * FROM t WHERE n = 1 AND id > 1 AND s = 3", "TABLE public.t UNIQUE u_n_id (n, id); TABLE public.t INDEX s (s)"},
+		// No index takes part in WHERE.
+		{"SELECT * FROM t WHERE id IN (1, 2) AND u > 3", "TABLE public.t PRIMARY_KEY (id)"},
+		{"SELECT * FROM t WHERE id > 10 AND u > 3", "TABLE public.t PRIMARY_KEY (id)"},
+	} {
+		if got := formatReads(Reads(planOf(t, tbl, c.sql, nil))); got != c.want {
+			t.Errorf("Reads(%q) = %q, want %q", c.sql, got, c.want)
+		}
+	}
+}
+
+// A scan reads by an index of ORDER BY only when the scan in its order
+// gives the rows in the order of ORDER BY. Otherwise the keys of WHERE
+// choose the read, as for a query with no ORDER BY, and a Sort or a heap
+// page orders the rows.
+func TestAnOrderThatNoIndexGivesLeavesTheReadToWhere(t *testing.T) {
+	tbl := uniques(t)
+	for _, c := range []struct {
+		sql       string
+		paginated bool
+		want      string
+		bitmap    bool
+	}{
+		{"SELECT * FROM t ORDER BY x, v", false, "TABLE public.t PRIMARY_KEY ()", false},
+		{"SELECT * FROM t ORDER BY x, v", true, "TABLE public.t PRIMARY_KEY ()", false},
+		{"SELECT * FROM t WHERE id IN (1, 2) ORDER BY x, v", false, "TABLE public.t PRIMARY_KEY (id)", false},
+		{"SELECT * FROM t WHERE id > 10 ORDER BY x, v", false, "TABLE public.t PRIMARY_KEY (id)", false},
+		{"SELECT * FROM t WHERE u2 IN (1, 2) ORDER BY x, v", true, "TABLE public.t UNIQUE mm_u2 (u2)", false},
+		{"SELECT * FROM t ORDER BY x", false, "TABLE public.t INDEX x ()", true},
+		{"SELECT * FROM t ORDER BY x, id", false, "TABLE public.t INDEX x ()", true},
+		{"SELECT * FROM t ORDER BY x DESC, id DESC", true, "TABLE public.t INDEX x ()", true},
+		{"SELECT * FROM t WHERE id > 10 ORDER BY x", false, "TABLE public.t PRIMARY_KEY (id); TABLE public.t INDEX x ()", true},
+	} {
+		parsed, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		cat := oneTable{t: tbl}
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Paginated: c.paginated})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := Build(bound.Statement)
+		if got := formatReads(Reads(p)); got != c.want {
+			t.Errorf("Reads(%q, paginated %v) = %q, want %q", c.sql, c.paginated, got, c.want)
+		}
+		bp := Scans(p)[0].Bitmap
+		if (bp != nil) != c.bitmap || bp != nil && !bp.KeyOrdered {
+			t.Errorf("%s (paginated %v) reads by the bitmap plan %+v, want a key-ordered one: %v", c.sql, c.paginated, bp, c.bitmap)
+		}
+	}
+}

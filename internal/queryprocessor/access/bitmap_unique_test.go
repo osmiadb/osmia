@@ -64,10 +64,12 @@ func uniqueKey(t *testing.T, tbl Table, name string) catalog.Key {
 
 // A BitmapUnique leaf matches the rows of the entries of its ranges, NULL
 // for IS NULL too, and under NOT the rows that it does not match whose
-// first column is not NULL: the same rows as the 3-valued value of its
-// condition on each row, written before the statement or by it. It reads
-// the entries of the constraint, and no key of a row: under NOT, every
-// entry of the constraint for the tenant, and the live rows.
+// first column is not NULL, or every row for IN (<query>) with no value:
+// the same rows as the 3-valued value of its condition on each row, written
+// before the statement or by it. It reads the entries of the constraint,
+// and no key of a row: under NOT, every entry of the constraint for the
+// tenant once, and the live rows, and for IN (<query>) with no value the
+// live rows alone.
 func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	tbl := uniqueTable(t)
 	m := newBitmapMemTxn()
@@ -108,10 +110,13 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 		name  string
 		rng   Range
 		empty bool
+		// nullFalse is true for a condition that is FALSE on the rows whose
+		// u is NULL when it has no value.
+		nullFalse bool
 		// holds is the 3-valued value of the condition on a row.
 		holds func(r row) truth
 	}{
-		{"u = 50", Range{Key: uq, Columns: []Column{{Equal: [][]types.Value{{i64(50)}}}}}, false, func(r row) truth {
+		{"u = 50", Range{Key: uq, Columns: []Column{{Equal: [][]types.Value{{i64(50)}}}}}, false, false, func(r row) truth {
 			if r.u.IsNull() {
 				return isUnknown
 			}
@@ -120,7 +125,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 			}
 			return isFalse
 		}},
-		{"u IN (10, 70, 999)", Range{Key: uq, Columns: []Column{{Equal: [][]types.Value{{i64(10), i64(70), i64(999)}}}}}, false, func(r row) truth {
+		{"u IN (10, 70, 999)", Range{Key: uq, Columns: []Column{{Equal: [][]types.Value{{i64(10), i64(70), i64(999)}}}}}, false, false, func(r row) truth {
 			if r.u.IsNull() {
 				return isUnknown
 			}
@@ -129,7 +134,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 			}
 			return isFalse
 		}},
-		{"u IS NULL", Range{Key: uq, Columns: []Column{{Equal: [][]types.Value{{types.Null()}}}}}, false, func(r row) truth {
+		{"u IS NULL", Range{Key: uq, Columns: []Column{{Equal: [][]types.Value{{types.Null()}}}}}, false, false, func(r row) truth {
 			if r.u.IsNull() {
 				return isTrue
 			}
@@ -138,7 +143,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 		{"u > 100 AND u <= 190", Range{Key: uq, Columns: []Column{{
 			Lower: []scanplan.Bound[types.Value]{{Value: i64(100)}},
 			Upper: []scanplan.Bound[types.Value]{{Value: i64(190), Inclusive: true}},
-		}}}, false, func(r row) truth {
+		}}}, false, false, func(r row) truth {
 			if r.u.IsNull() {
 				return isUnknown
 			}
@@ -147,14 +152,17 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 			}
 			return isFalse
 		}},
-		{"has([], u)", Range{Key: uq, Columns: []Column{{}}}, true, func(r row) truth {
+		{"has([], u)", Range{Key: uq, Columns: []Column{{}}}, true, false, func(r row) truth {
 			if r.u.IsNull() {
 				return isUnknown
 			}
 			return isFalse
 		}},
+		{"u IN (<query with no row>)", Range{Key: uq, Columns: []Column{{}}}, true, true, func(row) truth {
+			return isFalse
+		}},
 	} {
-		leaf := &BitmapExpr{Kind: scanplan.BitmapUnique, Source: namedSource("uq_u"), KeyRange: c.rng, KeyEmpty: c.empty}
+		leaf := &BitmapExpr{Kind: scanplan.BitmapUnique, Source: namedSource("uq_u"), KeyRange: c.rng, KeyEmpty: c.empty, NullUnknown: !c.nullFalse}
 		for _, not := range []bool{false, true} {
 			e, want := leaf, isTrue
 			if not {
@@ -176,15 +184,22 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 			if !slices.Equal(got, exp) {
 				t.Errorf("%s (NOT %v) gives the rows %v, want %v", c.name, not, got, exp)
 			}
-			if c.empty && !not {
+			switch {
+			case c.empty && !not:
 				// An empty range reads nothing for TRUE.
 				if len(m.reads) != 0 {
 					t.Errorf("%s reads %v, want nothing", c.name, m.reads)
 				}
-			} else {
+			case c.nullFalse:
+				// FALSE is every live row, whatever the entries hold.
+				if len(m.reads) != 1 || !isKind(m.reads[0], keys.RowIdMap) {
+					t.Errorf("%s (NOT %v) reads %v, want row_id_map alone", c.name, not, m.reads)
+				}
+			default:
 				checkUniqueReads(t, fmt.Sprintf("%s (NOT %v)", c.name, not), m, not)
+				checkReadOnce(t, fmt.Sprintf("%s (NOT %v)", c.name, not), m)
 			}
-			if not {
+			if not && !c.nullFalse {
 				all, err := keyspace.UniqueEntryValuesSpan(41, uint64(uq.ID), keyspace.NoTenant(), nil)
 				if err != nil {
 					t.Fatal(err)
@@ -258,6 +273,36 @@ func checkUniqueReads(t *testing.T, what string, m *bitmapMemTxn, not bool) {
 	if len(m.getCounts) != 0 {
 		t.Errorf("%s gets %d keys, which adds them to the reads", what, len(m.getCounts))
 	}
+}
+
+// checkReadOnce checks that the ranges of the entries that m reads do not
+// overlap, and that m looks up the row of each entry once: the leaf scans
+// no entry twice.
+func checkReadOnce(t *testing.T, what string, m *bitmapMemTxn) {
+	t.Helper()
+	var rs []commitrequest.Range
+	for _, r := range m.reads {
+		if isKind(r, keys.UniqueEntry) {
+			rs = append(rs, r)
+		}
+	}
+	slices.SortFunc(rs, func(a, b commitrequest.Range) int { return bytes.Compare(a.Lower, b.Lower) })
+	for i := 1; i < len(rs); i++ {
+		if rs[i-1].Upper == nil || bytes.Compare(rs[i-1].Upper, rs[i].Lower) > 0 {
+			t.Errorf("%s reads the overlapping ranges %v and %v", what, rs[i-1], rs[i])
+		}
+	}
+	for key, n := range m.lookupCounts {
+		if n > 1 {
+			t.Errorf("%s looks up the row %x %d times", what, key, n)
+		}
+	}
+}
+
+// isKind reports whether the range r begins with a key of the kind k.
+func isKind(r commitrequest.Range, k keys.Kind) bool {
+	got, _ := keys.KindOf(r.Lower)
+	return got == k
 }
 
 // coversSpan reports whether the union of the ranges reads holds each key

@@ -96,7 +96,7 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has($p1, s)", params: []*osmiav1.Value{arr("a", "c")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE NOT has($p1, s)", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n > 1", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n = 2", want: rows(readOf("docs", "id"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n = 2", want: rows(keyRead("docs", "UNIQUE", "u_n_id", "n", "id"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x'] OR has(tags, 'x')", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x']", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},

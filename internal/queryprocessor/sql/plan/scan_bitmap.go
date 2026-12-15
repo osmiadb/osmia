@@ -53,28 +53,25 @@ func buildBitmapPlan(t *bind.Table, where *BitmapExpr, order []bind.SortKey, pag
 
 // buildOrderOnlyBitmapPlan builds a Priority 3b BitmapPlan driven solely by
 // ORDER BY (local scalar bitmap index, 1-hop cross-link bitmap index, or 1-hop
-// nullable composite PK-shortcut link index).
+// nullable composite PK-shortcut link index). It is nil when the scan would
+// not give its rows in the order of ORDER BY: a scan of the primary key and a
+// Sort or a heap page above it then order them.
 func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) *BitmapPlan {
 	if len(order) == 0 {
 		return nil
 	}
-	// 1. Local scalar single-column bitmap index (including non-nullable 1-hop PK shortcut).
+	// 1. Local scalar single-column bitmap index (including non-nullable 1-hop
+	// PK shortcut), alone or followed by the rest of the primary key.
 	if pos, ok := directColPos(order[0].Value, t, at); ok {
 		if bm, ok := bmCols[pos]; ok && !bm.isArray {
 			pkDesc, matchesPK := matchesRemainingPK(order[1:], t.Def, pos, at, paginated)
-			keyOrdered := matchesPK
-			if !paginated && len(order) == 1 {
-				keyOrdered = true
+			if !matchesPK && (paginated || len(order) != 1) {
+				return nil
 			}
 			bp := &BitmapPlan{
-				OrderBy: []scanplan.OrderCol[*ScanRead]{{
-					Key:        bm.key,
-					Pos:        pos,
-					Desc:       order[0].Desc,
-					NullsFirst: order[0].NullsFirst,
-				}},
+				OrderBy:     []scanplan.OrderCol[*ScanRead]{indexOrderCol(bm, pos, order[0])},
 				OrderPKDesc: pkDesc,
-				KeyOrdered:  keyOrdered,
+				KeyOrdered:  true,
 			}
 			finalizeBitmapReads(t, bp)
 			return bp
@@ -90,6 +87,38 @@ func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated boo
 	return nil
 }
 
+// indexOrderCol returns the order of the scalar single-column bitmap index
+// bm of the column at pos for the ORDER BY key k.
+func indexOrderCol(bm bitmapCol, pos int, k bind.SortKey) scanplan.OrderCol[*ScanRead] {
+	return scanplan.OrderCol[*ScanRead]{Key: bm.key, Pos: pos, Desc: k.Desc, NullsFirst: k.NullsFirst}
+}
+
+// whereIndexOrder returns the order of the scalar single-column bitmap index
+// of the first column of order by which a Priority 2 scan gives its rows in
+// the order of order, and the direction of the primary key that breaks the
+// ties of the index: ORDER BY <column>, <rest of the primary key> for a
+// paginated scan, and ORDER BY <column> alone for another. ok is false for
+// any other order.
+func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (oc scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
+	if len(order) == 0 || !paginated && len(order) != 1 {
+		return oc, false, false
+	}
+	pos, ok := directColPos(order[0].Value, t, at)
+	if !ok {
+		return oc, false, false
+	}
+	bm, ok := bmCols[pos]
+	if !ok || bm.isArray {
+		return oc, false, false
+	}
+	if paginated {
+		if pkDesc, ok = matchesRemainingPK(order[1:], t.Def, pos, at, true); !ok {
+			return oc, false, false
+		}
+	}
+	return indexOrderCol(bm, pos, order[0]), pkDesc, true
+}
+
 func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) {
 	if len(order) == 0 {
 		return
@@ -98,23 +127,11 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	if attachCrossLinkOrder(t, bp, order, paginated, at, bmCols) {
 		return
 	}
-	if paginated {
-		// Subcase B (paginated): ORDER BY <indexed scalar>, <remaining PK...>.
-		if pos, ok := directColPos(order[0].Value, t, at); ok {
-			if bm, ok := bmCols[pos]; ok && !bm.isArray {
-				if pkDesc, ok := matchesRemainingPK(order[1:], t.Def, pos, at, true); ok {
-					bp.OrderBy = []scanplan.OrderCol[*ScanRead]{{
-						Key:        bm.key,
-						Pos:        pos,
-						Desc:       order[0].Desc,
-						NullsFirst: order[0].NullsFirst,
-					}}
-					bp.OrderPKDesc = pkDesc
-					bp.KeyOrdered = true
-					return
-				}
-			}
-		}
+	oc, pkDesc, indexed := whereIndexOrder(t, order, paginated, at, bmCols)
+	// Subcase B (paginated): ORDER BY <indexed scalar>, <remaining PK...>.
+	if paginated && indexed {
+		bp.OrderBy, bp.OrderPKDesc, bp.KeyOrdered = []scanplan.OrderCol[*ScanRead]{oc}, pkDesc, true
+		return
 	}
 	// Subcase C (paginated and non-paginated): uniform-direction PRIMARY KEY
 	// prefix (all PK columns when paginated, 1+ leading PK columns when
@@ -129,19 +146,8 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	// order leaves OrderBy empty: a Sort or a heap page above the scan
 	// orders the rows that the scan gives, so the scan reads no value of an
 	// index of ORDER BY for them.
-	if paginated || len(order) != 1 {
-		return
-	}
-	if pos, ok := directColPos(order[0].Value, t, at); ok {
-		if bm, ok := bmCols[pos]; ok && !bm.isArray {
-			bp.OrderBy = []scanplan.OrderCol[*ScanRead]{{
-				Key:        bm.key,
-				Pos:        pos,
-				Desc:       order[0].Desc,
-				NullsFirst: order[0].NullsFirst,
-			}}
-			bp.KeyOrdered = true
-		}
+	if indexed {
+		bp.OrderBy, bp.KeyOrdered = []scanplan.OrderCol[*ScanRead]{oc}, true
 	}
 }
 
@@ -435,6 +441,55 @@ func hasNonPKBitmapLeaf(e *BitmapExpr) bool {
 	return false
 }
 
+// indexInWhere reports whether a single-column bitmap index or a link takes
+// part in the conditions of e: e has a leaf of one, or the leaf of a key
+// prefix that a fold made from one.
+func indexInWhere(e *BitmapExpr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == scanplan.BitmapPK || e.Kind == scanplan.BitmapUnique {
+		return e.FoldsIndex
+	}
+	return hasNonPKBitmapLeaf(e) || slices.ContainsFunc(e.Children, indexInWhere)
+}
+
+// keysCombined reports whether the top-level AND e intersects the leaves of
+// two or more keys: the primary key and UNIQUE constraints, each of which
+// a range of the scan of Priority 3a reads alone.
+func keysCombined(e *BitmapExpr) bool {
+	if e == nil || e.Kind != scanplan.BitmapAnd {
+		return false
+	}
+	keys := map[catalog.Key]bool{}
+	for _, ch := range e.Children {
+		if k, ok := keyOfLeaf(ch); ok && ch.Optional == 0 {
+			keys[k] = true
+		}
+	}
+	return len(keys) > 1
+}
+
+// keyOfLeaf returns the key of e when e is a leaf of the primary key or of a
+// UNIQUE constraint: a BitmapPK, a BitmapUnique, or the BitmapNotDistinct of
+// two such leaves.
+func keyOfLeaf(e *BitmapExpr) (catalog.Key, bool) {
+	if e.Kind == scanplan.BitmapNotDistinct {
+		e = e.Children[0]
+	}
+	switch e.Kind {
+	case scanplan.BitmapPK:
+		return catalog.Key{Kind: catalog.PrimaryKeyKind}, true
+	case scanplan.BitmapUnique:
+		return e.Key, true
+	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapEq, scanplan.BitmapIn,
+		scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
+		scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray,
+		scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
+	}
+	return catalog.Key{}, false
+}
+
 // keyOnlyInBitmap reports whether e has a BitmapPK or BitmapUnique leaf
 // that the range of the conditions of the top-level AND cannot hold: a leaf
 // of an OPTIONAL term, which optional tells for the subtree e.
@@ -467,17 +522,15 @@ func isCompoundBitmapPK(e *BitmapExpr) bool {
 	return false
 }
 
+// orderUsesBitmap reports whether attachBitmapOrder reads in the order of
+// a bitmap index for order: the index of a link, or the index of the first
+// column of order.
 func orderUsesBitmap(t *bind.Table, order []bind.SortKey, at Place, bmCols map[int]bitmapCol, paginated bool) bool {
-	if len(order) == 0 {
-		return false
-	}
-	if pos, ok := directColPos(order[0].Value, t, at); ok {
-		if bm, ok := bmCols[pos]; ok && !bm.isArray {
-			return true
-		}
+	if _, _, ok := whereIndexOrder(t, order, paginated, at, bmCols); ok {
+		return true
 	}
 	var tmp BitmapPlan
-	return attachCrossLinkOrder(t, &tmp, order, paginated, at, bmCols)
+	return len(order) > 0 && attachCrossLinkOrder(t, &tmp, order, paginated, at, bmCols)
 }
 
 // extractBitmapExpr recursively extracts a 3-valued bitmap predicate from x
@@ -976,22 +1029,21 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 		return false
 	}
 	r.Columns = slices.Clone(r.Columns)
+	folded := &BitmapExpr{
+		Kind:         scanplan.BitmapPK,
+		KeyRange:     r,
+		KeyRangeCols: len(r.Columns),
+	}
 	filtered := make([]*BitmapExpr, 0, len(children)+1)
 	for _, ch := range children {
-		if onLeadingPK(ch) {
-			continue
-		}
-		if pos, ok := leafPos(ch); ok && len(r.Columns) > 1 && inPKPrefix(pos) {
+		pos, ok := leafPos(ch)
+		if onLeadingPK(ch) || ok && len(r.Columns) > 1 && inPKPrefix(pos) {
+			folded.FoldsIndex = folded.FoldsIndex || indexInWhere(ch)
 			continue
 		}
 		filtered = append(filtered, ch)
 	}
-	filtered = append(filtered, &BitmapExpr{
-		Kind:         scanplan.BitmapPK,
-		KeyRange:     r,
-		KeyRangeCols: len(r.Columns),
-	})
-	return filtered
+	return append(filtered, folded)
 }
 
 // onLeadingPK reports whether e is a leaf of the leading column of the
@@ -1026,11 +1078,13 @@ func leafPos(e *BitmapExpr) (int, bool) {
 
 // foldCompositeUniques folds the leaves of the conditions of args on the
 // first columns of a UNIQUE constraint of t into one BitmapUnique when they
-// narrow two or more of its columns, as foldCompositePK does for the primary
-// key. Of the constraints that narrow a column, the one that narrows the
-// most columns takes it, and of those the first in the UTF-8 byte order of
-// the names. A constraint whose narrowed columns a BitmapPK of children
-// narrows takes no leaf: the BitmapPK holds them.
+// narrow two or more of its columns, or when two or more leaves narrow its
+// first column alone, as foldCompositePK does for the primary key. Of the
+// constraints that narrow a column, the one that narrows the most columns
+// takes it, and of those the first in the UTF-8 byte order of the names. A
+// constraint whose narrowed columns a BitmapPK of children narrows takes no
+// leaf: the BitmapPK holds them. A BitmapPK whose narrowed columns the
+// constraint narrows folds into it.
 func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, at Place) []*BitmapExpr {
 	keys := pkAndUniqueKeyDefs(t.Def)
 	if len(keys) == 1 {
@@ -1052,7 +1106,7 @@ func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Tab
 	var folds []fold
 	for _, k := range keys[1:] {
 		r, _ := c.rangeOf(k)
-		if len(r.Columns) < 2 {
+		if len(r.Columns) == 0 || len(r.Columns) == 1 && uniqueLeavesOn(children, k.columns[0].pos) < 2 {
 			continue
 		}
 		cols := make([]int, len(r.Columns))
@@ -1073,19 +1127,43 @@ func foldCompositeUniques(children []*BitmapExpr, args []*bind.Expr, t *bind.Tab
 		for _, pos := range f.cols {
 			taken[pos] = true
 		}
-		children = slices.DeleteFunc(children, func(ch *BitmapExpr) bool {
-			pos, ok := leafPos(ch)
-			return ok && slices.Contains(f.cols, pos)
-		})
-		children = append(children, &BitmapExpr{
+		folded := &BitmapExpr{
 			Kind:         scanplan.BitmapUnique,
 			Key:          f.r.Key,
 			Pos:          f.cols[0],
 			KeyRange:     f.r,
 			KeyRangeCols: len(f.cols),
+		}
+		children = slices.DeleteFunc(children, func(ch *BitmapExpr) bool {
+			pkCols := 0
+			switch {
+			case ch.Kind == scanplan.BitmapPK:
+				pkCols = ch.KeyRangeCols
+			case onLeadingPK(ch):
+				pkCols = 1
+			}
+			pos, ok := leafPos(ch)
+			in := ok && slices.Contains(f.cols, pos) ||
+				pkCols > 0 && !slices.ContainsFunc(keys[0].columns[:pkCols], func(kc keyColumn) bool { return !slices.Contains(f.cols, kc.pos) })
+			folded.FoldsIndex = folded.FoldsIndex || in && indexInWhere(ch)
+			return in
 		})
+		children = append(children, folded)
 	}
 	return children
+}
+
+// uniqueLeavesOn returns the number of the leaves of children that narrow
+// the column at pos alone by a UNIQUE constraint whose first column it is.
+func uniqueLeavesOn(children []*BitmapExpr, pos int) int {
+	n := 0
+	for _, ch := range children {
+		k, isKey := keyOfLeaf(ch)
+		if p, ok := leafPos(ch); ok && p == pos && isKey && k.Kind == catalog.UniqueKeyKind {
+			n++
+		}
+	}
+	return n
 }
 
 // mergeRangeChildren combines sibling BitmapRange leaves targeting the same

@@ -570,7 +570,10 @@ type BMNode struct {
 	Unique       *UniqueDef   // the constraint of a BitmapUnique leaf, or nil
 	KeyRangeCols []int        // narrowed leading key column positions for BitmapPK and BitmapUnique
 	KeyTerms     []*Expr      // direct key terms folded into BitmapPK and BitmapUnique
-	Children     []*BMNode
+	// FoldsIndex is true for a BitmapPK or BitmapUnique folded from the leaf
+	// of a single-column bitmap index, among others.
+	FoldsIndex bool
+	Children   []*BMNode
 	// Optional is 1 + the item of the OPTIONAL term of the subtree, or 0.
 	// OptOmitted is true when the request omits that item.
 	Optional   int
@@ -970,14 +973,11 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 	if where != nil && len(t.Indexes) > 0 {
 		bm = extractBMTree(t, where, false)
 	}
-	hasOrderBM := len(order) > 0 && order[0].Col >= 0
-	if hasOrderBM {
-		ix, ok := t.BitmapIndexOn(order[0].Col)
-		hasOrderBM = ok && !ix.IsArray
-	}
+	_, _, hasOrderBM := whereShadowIndexOrder(t, order, paginated)
 
-	// Priority 1b: full equality on PK or UNIQUE when no bitmap index participates.
-	if len(terms) > 0 && !hasNonPKBMLeaf(bm) && !hasOrderBM {
+	// Priority 1b: full equality on PK or UNIQUE when no bitmap index
+	// participates, a folded one included.
+	if len(terms) > 0 && !shadowIndexInWhere(bm) && !hasOrderBM {
 		for _, k := range keys {
 			rc, eq := rangeMatch(k)
 			if eq == len(k.cols) {
@@ -996,7 +996,7 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 
 	// Priority 2: single-column bitmap combination, BitmapPK, and BitmapUnique
 	// across AND, OR, NOT.
-	if bm != nil && (hasNonPKBMLeaf(bm) || hasOrderBM || isCompoundShadowPK(bm) || keyOnlyInBitmap(bm, false)) {
+	if bm != nil && (hasNonPKBMLeaf(bm) || hasOrderBM || isCompoundShadowPK(bm) || keyOnlyInBitmap(bm, false) || shadowIndexInWhere(bm) && shadowKeysCombined(bm)) {
 		return assembleBitmapPlan(t, path, bm, order, paginated)
 	}
 
@@ -1025,23 +1025,22 @@ func planTableScan(t *TableDef, path string, where *Expr, order []SortKey, pagin
 		}
 	}
 
-	// Priority 3b: leading ORDER BY column has a scalar/REF bitmap index.
+	// Priority 3b: leading ORDER BY column has a scalar/REF bitmap index, and
+	// the scan in its order gives the rows in the order of ORDER BY.
 	if len(order) > 0 && order[0].Col >= 0 {
 		if ix, ok := t.BitmapIndexOn(order[0].Col); ok && !ix.IsArray {
 			pkDesc, matchesPK := matchesRemPK(t, order[1:], order[0].Col, paginated)
-			keyOrdered := matchesPK
-			if !paginated && len(order) == 1 {
-				keyOrdered = true
-			}
-			return &ScanPlan{
-				Table:       t,
-				Path:        path,
-				Kind:        PlanBitmap,
-				BMOrderCols: []IndexDef{ix},
-				BMOrderKeys: []SortKey{order[0]},
-				OrderPKDesc: pkDesc,
-				KeyOrdered:  keyOrdered,
-				BMReads:     []BMReadInfo{{Index: ix, Narrows: false}},
+			if matchesPK || !paginated && len(order) == 1 {
+				return &ScanPlan{
+					Table:       t,
+					Path:        path,
+					Kind:        PlanBitmap,
+					BMOrderCols: []IndexDef{ix},
+					BMOrderKeys: []SortKey{order[0]},
+					OrderPKDesc: pkDesc,
+					KeyOrdered:  true,
+					BMReads:     []BMReadInfo{{Index: ix, Narrows: false}},
+				}
 			}
 		}
 	}
@@ -1149,6 +1148,60 @@ func hasNonPKBMLeaf(n *BMNode) bool {
 	}
 }
 
+// shadowIndexInWhere mirrors plan.indexInWhere.
+func shadowIndexInWhere(n *BMNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.IsPK || n.Unique != nil {
+		return n.FoldsIndex
+	}
+	return hasNonPKBMLeaf(n) || slices.ContainsFunc(n.Children, shadowIndexInWhere)
+}
+
+// shadowKeysCombined mirrors plan.keysCombined: the top-level AND n
+// intersects the required leaves of two or more of the primary key and the
+// UNIQUE constraints.
+func shadowKeysCombined(n *BMNode) bool {
+	if n == nil || n.Kind != ExprAnd {
+		return false
+	}
+	keys := map[string]bool{}
+	for _, ch := range n.Children {
+		leaf := ch
+		if ch.Kind == ExprNotDistinct {
+			leaf = ch.Children[0]
+		}
+		switch {
+		case ch.Optional > 0:
+		case leaf.IsPK:
+			keys[""] = true
+		case leaf.Unique != nil:
+			keys["u:"+leaf.Unique.Name] = true
+		}
+	}
+	return len(keys) > 1
+}
+
+// whereShadowIndexOrder mirrors plan.whereIndexOrder: the scalar index of
+// the first column of order orders a Priority 2 scan when ORDER BY is that
+// column alone, or, paginated, that column and the rest of the primary key.
+func whereShadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ix IndexDef, pkDesc, ok bool) {
+	if len(order) == 0 || order[0].Col < 0 || !paginated && len(order) != 1 {
+		return ix, false, false
+	}
+	ix, ok = t.BitmapIndexOn(order[0].Col)
+	if !ok || ix.IsArray {
+		return ix, false, false
+	}
+	if paginated {
+		if pkDesc, ok = matchesRemPK(t, order[1:], order[0].Col, true); !ok {
+			return ix, false, false
+		}
+	}
+	return ix, pkDesc, true
+}
+
 func isCompoundShadowPK(n *BMNode) bool {
 	if n == nil {
 		return false
@@ -1209,24 +1262,23 @@ func foldShadowCompositePK(t *TableDef, chs []*BMNode, directTerms []*Expr) []*B
 			return chs
 		}
 	}
-	out := make([]*BMNode, 0, len(chs)+1)
-	for _, ch := range chs {
-		if onLeadingPK(ch) {
-			continue
-		}
-		if col, ok := leafCol(ch); ok && len(pkCols) > 1 && slices.Contains(pkCols, col) {
-			continue
-		}
-		out = append(out, ch)
-	}
-	out = append(out, &BMNode{
+	folded := &BMNode{
 		Kind:         ExprRange,
 		Col:          t.PK[0],
 		IsPK:         true,
 		KeyRangeCols: pkCols,
 		KeyTerms:     pkTerms,
-	})
-	return out
+	}
+	out := make([]*BMNode, 0, len(chs)+1)
+	for _, ch := range chs {
+		col, ok := leafCol(ch)
+		if onLeadingPK(ch) || ok && len(pkCols) > 1 && slices.Contains(pkCols, col) {
+			folded.FoldsIndex = folded.FoldsIndex || shadowIndexInWhere(ch)
+			continue
+		}
+		out = append(out, ch)
+	}
+	return append(out, folded)
 }
 
 // keyRangeTerms returns the narrowed leading columns of the key cols that
@@ -1263,9 +1315,11 @@ func keyRangeTerms(cols []int, directTerms []*Expr) (rangeCols []int, rangeTerms
 }
 
 // foldShadowCompositeUniques mirrors plan.foldCompositeUniques: the leaves
-// of conditions on two or more leading columns of a UNIQUE constraint fold
-// into one BitmapUnique; the longest prefix wins, then the name, and a
-// constraint whose narrowed columns a BitmapPK narrows takes no leaf.
+// of conditions on two or more leading columns of a UNIQUE constraint, or
+// two or more leaves on its first column alone, fold into one BitmapUnique;
+// the longest prefix wins, then the name, a constraint whose narrowed
+// columns a BitmapPK narrows takes no leaf, and a BitmapPK whose narrowed
+// columns the constraint narrows folds into it.
 func foldShadowCompositeUniques(t *TableDef, chs []*BMNode, directTerms []*Expr) []*BMNode {
 	byPK := map[int]bool{}
 	for _, ch := range chs {
@@ -1283,7 +1337,7 @@ func foldShadowCompositeUniques(t *TableDef, chs []*BMNode, directTerms []*Expr)
 	var folds []fold
 	for _, u := range t.SortedUniques() {
 		cols, terms := keyRangeTerms(u.Columns, directTerms)
-		if len(cols) < 2 || !slices.ContainsFunc(cols, func(c int) bool { return !byPK[c] }) {
+		if len(cols) == 0 || len(cols) == 1 && shadowUniqueLeavesOn(chs, cols[0]) < 2 || !slices.ContainsFunc(cols, func(c int) bool { return !byPK[c] }) {
 			continue
 		}
 		folds = append(folds, fold{u: u, cols: cols, terms: terms})
@@ -1297,14 +1351,41 @@ func foldShadowCompositeUniques(t *TableDef, chs []*BMNode, directTerms []*Expr)
 		for _, c := range f.cols {
 			taken[c] = true
 		}
-		chs = slices.DeleteFunc(chs, func(ch *BMNode) bool {
-			col, ok := leafCol(ch)
-			return ok && slices.Contains(f.cols, col)
-		})
 		u := f.u
-		chs = append(chs, &BMNode{Kind: ExprRange, Col: f.cols[0], Unique: &u, KeyRangeCols: f.cols, KeyTerms: f.terms})
+		folded := &BMNode{Kind: ExprRange, Col: f.cols[0], Unique: &u, KeyRangeCols: f.cols, KeyTerms: f.terms}
+		chs = slices.DeleteFunc(chs, func(ch *BMNode) bool {
+			var pkCols []int
+			switch {
+			case ch.IsPK:
+				pkCols = ch.KeyRangeCols
+			case onLeadingPK(ch):
+				pkCols = t.PK[:1]
+			}
+			col, ok := leafCol(ch)
+			in := ok && slices.Contains(f.cols, col) ||
+				len(pkCols) > 0 && !slices.ContainsFunc(pkCols, func(c int) bool { return !slices.Contains(f.cols, c) })
+			folded.FoldsIndex = folded.FoldsIndex || in && shadowIndexInWhere(ch)
+			return in
+		})
+		chs = append(chs, folded)
 	}
 	return chs
+}
+
+// shadowUniqueLeavesOn mirrors plan.uniqueLeavesOn: the number of the leaves
+// of chs that narrow the column col alone by a UNIQUE constraint.
+func shadowUniqueLeavesOn(chs []*BMNode, col int) int {
+	n := 0
+	for _, ch := range chs {
+		leaf := ch
+		if ch.Kind == ExprNotDistinct {
+			leaf = ch.Children[0]
+		}
+		if c, ok := leafCol(ch); ok && c == col && leaf.Unique != nil {
+			n++
+		}
+	}
+	return n
 }
 
 func mergeSiblingBMRanges(chs []*BMNode) []*BMNode {
@@ -1340,15 +1421,12 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 		BMWhere: bm,
 	}
 	if len(order) > 0 && order[0].Col >= 0 {
-		if paginated {
-			if ix, ok := t.BitmapIndexOn(order[0].Col); ok && !ix.IsArray {
-				if pkDesc, ok := matchesRemPK(t, order[1:], order[0].Col, true); ok {
-					sp.BMOrderCols = []IndexDef{ix}
-					sp.BMOrderKeys = []SortKey{order[0]}
-					sp.OrderPKDesc = pkDesc
-					sp.KeyOrdered = true
-				}
-			}
+		ix, pkDesc, indexed := whereShadowIndexOrder(t, order, paginated)
+		if paginated && indexed {
+			sp.BMOrderCols = []IndexDef{ix}
+			sp.BMOrderKeys = []SortKey{order[0]}
+			sp.OrderPKDesc = pkDesc
+			sp.KeyOrdered = true
 		}
 		if !sp.KeyOrdered {
 			if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
@@ -1360,12 +1438,10 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 		// Only ORDER BY <indexed scalar> alone orders a non-paginated scan
 		// by its index: any other order leaves BMOrderCols empty, and a Sort
 		// or a heap page orders the rows.
-		if !sp.KeyOrdered && !paginated && len(order) == 1 {
-			if ix, ok := t.BitmapIndexOn(order[0].Col); ok && !ix.IsArray {
-				sp.BMOrderCols = []IndexDef{ix}
-				sp.BMOrderKeys = []SortKey{order[0]}
-				sp.KeyOrdered = true
-			}
+		if !sp.KeyOrdered && indexed {
+			sp.BMOrderCols = []IndexDef{ix}
+			sp.BMOrderKeys = []SortKey{order[0]}
+			sp.KeyOrdered = true
 		}
 	}
 

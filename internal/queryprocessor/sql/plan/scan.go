@@ -252,8 +252,13 @@ type BitmapExpr struct {
 	// BitmapUnique, and Pos the first column of that key.
 	KeyRange     Range
 	KeyRangeCols int
-	Link         *PlannedLinkExpr
-	Children     []*BitmapExpr
+	// FoldsIndex is true for a BitmapPK or BitmapUnique that a fold of a
+	// key prefix made from the leaf of a single-column bitmap index, among
+	// others: the index takes part in WHERE, though the scan does not read
+	// it.
+	FoldsIndex bool
+	Link       *PlannedLinkExpr
+	Children   []*BitmapExpr
 }
 
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,
@@ -442,7 +447,7 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	// Priority 1b: when no bitmap index (nor cross-link predicate) participates
 	// in WHERE or ORDER BY, full equality (= / IN) on every column of PRIMARY
 	// KEY or any UNIQUE constraint reads directly from that key.
-	if len(conds) > 0 && !hasNonPKBitmapLeaf(bmWhere) && !hasOrderBM {
+	if len(conds) > 0 && !indexInWhere(bmWhere) && !hasOrderBM {
 		for _, k := range keys {
 			if len(k.columns) == 0 {
 				continue
@@ -456,8 +461,10 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	}
 
 	// Priority 2: single-column bitmap indexes, BitmapPK, BitmapUnique, and
-	// cross-link WHERE.
-	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || keyOnlyInBitmap(bmWhere, false)) {
+	// cross-link WHERE. The keys combine when an index takes part in WHERE,
+	// though the folds of key prefixes hold its leaves. A key alone reads by
+	// its range in Priority 3a.
+	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || keyOnlyInBitmap(bmWhere, false) || indexInWhere(bmWhere) && keysCombined(bmWhere)) {
 		scan.Bitmap = buildBitmapPlan(&t, bmWhere, order, paginated, at, bmCols)
 		return scan
 	}

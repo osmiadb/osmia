@@ -30,7 +30,9 @@ type BitmapExpr struct {
 	NullOperand bool
 	// NullUnknown is true for a BitmapIn of has(<array>, <col>): with no
 	// value, it is UNKNOWN on the rows whose <col> is NULL, and FALSE on
-	// the others.
+	// the others. It is true for a BitmapUnique too, but for one whose
+	// condition IN (...) or IN (<query>) has no value, which is FALSE on
+	// every row.
 	NullUnknown bool
 	// Lower and Upper hold range bounds for BitmapRange.
 	Lower, Upper []scanplan.Bound[types.Value]

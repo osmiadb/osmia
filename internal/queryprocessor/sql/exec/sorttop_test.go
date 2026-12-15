@@ -77,25 +77,30 @@ func ids(rows [][]types.Value) []int64 {
 // A page of a query whose order no index gives holds page_size + 1 rows,
 // whatever the number of the rows that WHERE matches: its scan reads no
 // value of an index of ORDER BY for the rows, and gives them to the heap of
-// the page as it reads them.
+// the page as it reads them. With no WHERE, the scan reads no index at all.
 func TestAHeapPageReadsNoIndexValueOfItsOrder(t *testing.T) {
 	const n = 3000
 	tbl, tx := orderTable(t, n, 0)
 	for _, sql := range []string{
 		"SELECT id FROM t WHERE n >= 0 ORDER BY s, n",
 		"SELECT id FROM t WHERE n >= 0 ORDER BY s DESC, n + 0",
+		"SELECT id FROM t ORDER BY s, n",
+		"SELECT id FROM t WHERE id IN (1, 2, 3, 4) ORDER BY s, n",
 	} {
 		p, fp := compilePaginated(t, tbl, sql, nil)
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		sink := &pageStreamSink{}
-		tx.points = map[keys.Kind]int{}
+		tx.points, tx.ranged = map[keys.Kind]int{}, map[keys.Kind]int{}
 		if _, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink); err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		points := tx.points
-		tx.points = nil
+		points, ranged := tx.points, tx.ranged
+		tx.points, tx.ranged = nil, nil
 		if points[keys.IndexEntry] != 0 {
 			t.Errorf("%s reads %d keys of the indexes, want 0", sql, points[keys.IndexEntry])
+		}
+		if !strings.Contains(sql, "WHERE n") && ranged[keys.IndexEntry]+ranged[keys.RowIdMap] != 0 {
+			t.Errorf("%s reads %d keys of the indexes and row_id_map, want 0", sql, ranged[keys.IndexEntry]+ranged[keys.RowIdMap])
 		}
 		if got := len(sink.rows); got != 3 {
 			t.Fatalf("%s gives %d rows, want 3", sql, got)
@@ -115,15 +120,17 @@ func TestAHeapPageReadsNoIndexValueOfItsOrder(t *testing.T) {
 func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 	const n = 400
 	_, tx := orderTable(t, n, 64<<10)
+	var ranged map[keys.Kind]int
 	run := func(sql string) (Result, *account.Statement, map[keys.Kind]int) {
 		t.Helper()
 		acct := newMemAcct(t, nil)
-		tx.points = map[keys.Kind]int{}
-		defer func() { tx.points = nil }()
+		tx.points, tx.ranged = map[keys.Kind]int{}, map[keys.Kind]int{}
+		defer func() { tx.points, tx.ranged = nil, nil }()
 		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), nil, &pageTestLeader{})
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
+		ranged = tx.ranged
 		return res, acct, tx.points
 	}
 	// Every row is 64 KiB: a sort of each of the 400 rows holds 25 MiB.
@@ -145,6 +152,11 @@ func TestASortUnderALimitHoldsTheRowsOfTheLimit(t *testing.T) {
 		}
 		if points[keys.IndexEntry] != 0 {
 			t.Errorf("%s reads %d keys of the indexes, want 0", q.sql, points[keys.IndexEntry])
+		}
+		// With no WHERE, the scan reads the rows by the primary key, and no
+		// index, so that the projection can give them.
+		if !strings.Contains(q.sql, "WHERE") && ranged[keys.IndexEntry]+ranged[keys.RowIdMap] != 0 {
+			t.Errorf("%s reads %d keys of the indexes and row_id_map, want 0", q.sql, ranged[keys.IndexEntry]+ranged[keys.RowIdMap])
 		}
 	}
 	// LIMIT 0 reads no row: a key of the Sort that fails on each row does

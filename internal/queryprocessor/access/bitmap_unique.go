@@ -3,6 +3,7 @@ package access
 import (
 	"bytes"
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -20,8 +21,9 @@ import (
 // FALSE rows are the live rows that it does not match and whose first column
 // is not NULL, and none when a value of its condition is NULL. Such a leaf
 // reads every entry of the constraint for the tenant: the entries in its
-// ranges, the entries of NULL, and the others as a range that it does not
-// scan.
+// ranges, and the others as a range that it scans only for the entries of
+// NULL. A leaf whose condition IN (...) or IN (<query>) has no value is
+// FALSE on every live row, NULL or not, and reads no entry.
 
 // evalUnique evaluates the BitmapUnique leaf e into its TRUE and FALSE rows.
 func (ev *bitmapEvaluator) evalUnique(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
@@ -37,7 +39,7 @@ func (ev *bitmapEvaluator) evalUnique(e *BitmapExpr, needTrue, needFalse bool) (
 	if !e.KeyEmpty {
 		err := e.KeyRange.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
 			covered = append(covered, span)
-			return ev.uniqueRowsInto(ent, e.Source, span, trueBM)
+			return ev.tx.Scan(e.Source, span.Start, span.End, ev.uniqueRowsInto(ent, trueBM))
 		})
 		if err != nil {
 			trueBM.release()
@@ -46,9 +48,15 @@ func (ev *bitmapEvaluator) evalUnique(e *BitmapExpr, needTrue, needFalse bool) (
 	}
 	var falseBM *trackedBitmap
 	if needFalse {
-		if e.KeyUnknown {
+		switch {
+		case e.KeyUnknown:
 			falseBM = newTrackedBitmap(ev.scope)
-		} else if falseBM, err = ev.uniqueFalseRows(ent, e.Source, trueBM, covered); err != nil {
+		case e.KeyEmpty && !e.NullUnknown:
+			falseBM, err = ev.liveRowsCopy(e.Source)
+		default:
+			falseBM, err = ev.uniqueFalseRows(ent, e.Source, trueBM, covered)
+		}
+		if err != nil {
 			trueBM.release()
 			return bitmapEvalPair{}, err
 		}
@@ -60,10 +68,20 @@ func (ev *bitmapEvaluator) evalUnique(e *BitmapExpr, needTrue, needFalse bool) (
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
 }
 
+// liveRowsCopy returns a copy of the live rows under src.
+func (ev *bitmapEvaluator) liveRowsCopy(src catalog.ReadSource) (*trackedBitmap, error) {
+	live, err := ev.getLiveRows(src)
+	if err != nil {
+		return nil, err
+	}
+	return live.cloneInto(ev.scope)
+}
+
 // uniqueFalseRows returns the live rows that are not in trueBM and whose
 // first column of the constraint ent is not NULL. It reads every entry of
 // ent for the tenant under src: the spans covered, which the caller scanned,
-// the entries of NULL, and the others.
+// and the others, of which it scans the entries of NULL when the first
+// column can be NULL and covered does not hold them.
 func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSource, trueBM *trackedBitmap, covered []keyspace.Span) (*trackedBitmap, error) {
 	tableID, constraintID := uint64(ev.t.Def.ID), uint64(ent.key.ID)
 	all, err := keyspace.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, nil)
@@ -86,20 +104,25 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 			return nil, err
 		}
 	}
-	nullSpan, err := keyspace.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, []keyspace.EntryValue{keyspace.EntryNull(false)})
-	if err != nil {
-		return nil, err
-	}
 	nulls := newTrackedBitmap(ev.scope)
 	defer nulls.release()
-	if err := ev.uniqueRowsInto(ent, src, nullSpan, nulls); err != nil {
-		return nil, err
+	if typ, _ := ent.column(0); typ.Nullable() {
+		nullSpan, err := keyspace.UniqueEntryValuesSpan(tableID, constraintID, ev.kt, []keyspace.EntryValue{keyspace.EntryNull(false)})
+		if err != nil {
+			return nil, err
+		}
+		inTrue := slices.ContainsFunc(covered, func(cs keyspace.Span) bool {
+			return bytes.Compare(cs.Start, nullSpan.Start) <= 0 && bytes.Compare(nullSpan.End, cs.End) <= 0
+		})
+		// The read of the span is in the reads already: covered holds it, or
+		// the ranges recorded above do.
+		if !inTrue {
+			if err := ev.tx.LookupRange(nullSpan.Start, nullSpan.End, ev.uniqueRowsInto(ent, nulls)); err != nil {
+				return nil, err
+			}
+		}
 	}
-	live, err := ev.getLiveRows(src)
-	if err != nil {
-		return nil, err
-	}
-	out, err := live.cloneInto(ev.scope)
+	out, err := ev.liveRowsCopy(src)
 	if err != nil {
 		return nil, err
 	}
@@ -112,10 +135,10 @@ func (ev *bitmapEvaluator) uniqueFalseRows(ent *entryKeys, src catalog.ReadSourc
 	return out, nil
 }
 
-// uniqueRowsInto scans the entries of the constraint ent in span under src,
-// and adds the Row ID of the row of each entry to dst.
-func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, src catalog.ReadSource, span keyspace.Span, dst *trackedBitmap) error {
-	return ev.tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
+// uniqueRowsInto returns the function of a scan of the entries of the
+// constraint ent that adds the Row ID of the row of each entry to dst.
+func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, dst *trackedBitmap) func(key, value []byte) error {
+	return func(key, value []byte) error {
 		rowKey, err := ent.rowKey(key)
 		if err != nil {
 			return err
@@ -141,5 +164,5 @@ func (ev *bitmapEvaluator) uniqueRowsInto(ent *entryKeys, src catalog.ReadSource
 		}
 		dst.bm.Add(rowID)
 		return dst.sync()
-	})
+	}
 }

@@ -542,7 +542,11 @@ func splitPKNode(where *BMNode, outerRow []Value) (pkNode *BMNode, rem *BMNode) 
 // UNKNOWN rather than FALSE, for the outer row outerRow. Bounds that cross
 // leave the range empty too, but a run then still reads the other
 // conjuncts of its WHERE.
-func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty, unknown bool) {
+// pkEmptyOf returns whether the ranges of the BitmapPK or BitmapUnique leaf
+// n hold no value, whether a value of its terms is NULL, and whether a term
+// IN (...) or IN (<query>) has no value, which makes the leaf FALSE, not
+// UNKNOWN, on the rows whose column is NULL.
+func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty, unknown, nullFalse bool) {
 	// The entries of a UNIQUE constraint hold NULL, and the primary key
 	// does not.
 	nulls := n.Unique != nil
@@ -568,6 +572,7 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 			}
 			if nonNull == 0 {
 				empty = true
+				nullFalse = nullFalse || len(term.Ops) == 0
 			}
 		case ExprInArray:
 			if term.ArrNull {
@@ -579,6 +584,7 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 			dyn := dynSets[term]
 			if dyn == nil || len(dyn.Vals) == 0 {
 				empty = true
+				nullFalse = nullFalse || dyn == nil || !dyn.HasNull
 			}
 			if dyn != nil && dyn.HasNull {
 				unknown = true
@@ -593,7 +599,7 @@ func pkEmptyOf(n *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet) (empty,
 			}
 		}
 	}
-	return empty, unknown
+	return empty, unknown, nullFalse
 }
 
 // keyWhereOf returns the terms of the BitmapPK or BitmapUnique leaf n as one
@@ -961,7 +967,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), outerRow)
 			var baseSpans []ReadSpan
 			if pkNode != nil {
-				if empty, _ := pkEmptyOf(pkNode, outerRow, dynSets); empty {
+				if empty, _, _ := pkEmptyOf(pkNode, outerRow, dynSets); empty {
 					return nil, nil
 				}
 				pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.KeyRangeCols}
@@ -1418,7 +1424,7 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 		if n.IsPK {
 			src := bmPKSource(sp)
 			// Check 3VL unknown / empty on PK terms, as evalRange3VL does.
-			pkEmpty, pkUnknown := pkEmptyOf(n, outerRow, dynSets)
+			pkEmpty, pkUnknown, _ := pkEmptyOf(n, outerRow, dynSets)
 			if pkEmpty {
 				var fs map[uint64]bool
 				if needFalse {
@@ -1498,10 +1504,12 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			// constraint in its ranges, and reads the Row ID of each from its
 			// row, which it does not record. Under NOT, it reads every entry
 			// of the constraint and the live rows, and its FALSE rows are
-			// those that it does not match whose first column is not NULL.
+			// those that it does not match whose first column is not NULL. A
+			// term IN (...) or IN (<query>) with no value is FALSE on every
+			// live row, and reads no entry.
 			u := *n.Unique
 			src := bmUniqueSource(sp, u.Name)
-			empty, unknown := pkEmptyOf(n, outerRow, dynSets)
+			empty, unknown, nullFalse := pkEmptyOf(n, outerRow, dynSets)
 			var spans []ReadSpan
 			if !empty {
 				uPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanUnique, KeyName: u.Name, KeyCols: u.Columns, RangeCols: n.KeyRangeCols}
@@ -1521,7 +1529,13 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			var fSet map[uint64]bool
 			if needFalse {
 				fSet = map[uint64]bool{}
-				if !unknown {
+				switch {
+				case unknown:
+				case empty && nullFalse:
+					for id := range allLive(src) {
+						fSet[id] = true
+					}
+				default:
 					if rec != nil {
 						rec.add(ReadSpan{Source: src, Tenant: ten, Table: t.Name, Kind: SpanUniqueRange, IndexName: u.Name, ExcludeNullAtCol: -1})
 					}
@@ -2218,7 +2232,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 		src = bmPKSource(sp)
 		pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), nil)
 		if pkNode != nil {
-			if empty, _ := pkEmptyOf(pkNode, nil, dynSets); empty {
+			if empty, _, _ := pkEmptyOf(pkNode, nil, dynSets); empty {
 				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
 			}
 			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.KeyRangeCols}

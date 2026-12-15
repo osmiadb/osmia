@@ -385,7 +385,7 @@ func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 			return err
 		}
 		kt, err := keyspace.DecodeStreamTenantPart(value)
-		if err != nil || !kt.HasTenant() {
+		if err != nil || !kt.HasTenant() || r.Fenced.Fenced(kt) {
 			return err
 		}
 		return scanScheduled(tx, src, acct, id, s.Events.Columns, StreamRange{Tenant: kt, Index: catalog.IndexVisibleAt}, fn)

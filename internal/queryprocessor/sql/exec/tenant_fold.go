@@ -110,81 +110,51 @@ func (c *TenantConstCache) Settle(id tenant.Key) (TenantVerdict, error) {
 func (c *TenantConstCache) Row() []types.Value { return c.row }
 
 // foldTenants returns the tenants that a scan of every tenant of the table
-// of s reads: the tenants of the conditions of s on the tenant column, and
-// the tenants that the terms of s keep. It evaluates the conditions on the
-// row left, in env, and counts a list of tenants in the account that acct
-// gives. ok is false when the scan reads no tenant.
+// of s reads: the tenants of the TenantRange of s, but the fenced tenants,
+// which the scan leaves out, and the tenants that the terms of s keep. It
+// evaluates the range on the row left, in env, and counts a list of tenants
+// in the account that acct gives. Without EXCLUDING FENCED, it fails with
+// TENANT_FENCED when a fenced tenant is in the range. ok is false when the
+// scan reads no tenant.
 func (r *run) foldTenants(s *plan.Scan, left []types.Value, env *bind.Env, acct func() *account.Statement) (ts access.Tenants, ok bool, err error) {
-	f := s.Fold
-	cache := NewTenantConstCache(f, tenantKind(s), left, env, r.acct)
-	var lower, upper []scanplan.Bound[types.Value]
-	if c := f.Tenant; c != nil {
-		typeID := s.Table.Def.TenantTypeID()
-		for _, xs := range c.Equal {
-			var ids []tenant.Key
-			failed := false
-			for _, x := range xs {
-				v, err := x.Eval(left, env)
-				if err != nil {
-					if err := r.acct.Pass(0); err != nil {
-						return access.Tenants{}, false, err
-					}
-					failed = true
-					break
-				}
-				if v.IsNull() {
-					continue
-				}
-				// A value that is no tenant ID, such as a STRING that breaks
-				// the rule of tenant IDs, equals the tenant column of no row.
-				if id, err := tenant.Of(typeID, v, "a value of the tenant column"); err == nil {
-					ids = append(ids, id)
-				}
-			}
-			if failed {
-				continue
-			}
-			if ts.Listed {
-				ids = intersectTenants(ts.Keys, ids)
-			}
-			ts.Listed, ts.Keys = true, ids
-			if len(ids) == 0 {
-				return access.Tenants{}, false, nil
-			}
-			if len(ids) > 1 {
-				if err := acct().Hold(len(ids) * tenantKeySize); err != nil {
-					return access.Tenants{}, false, err
-				}
-			}
-		}
-		bound := func(bs []scanplan.Bound[*bind.Expr]) ([]scanplan.Bound[types.Value], bool) {
-			var out []scanplan.Bound[types.Value]
-			for _, b := range bs {
-				v, err := b.Value.Eval(left, env)
-				switch {
-				case err != nil:
-					continue
-				case v.IsNull():
-					return nil, false
-				}
-				out = append(out, scanplan.Bound[types.Value]{Value: v, Inclusive: b.Inclusive})
-			}
-			return out, true
-		}
-		if lower, ok = bound(c.Lower); !ok {
-			return access.Tenants{}, false, nil
-		}
-		if upper, ok = bound(c.Upper); !ok {
-			return access.Tenants{}, false, nil
-		}
+	def := s.Table.Def
+	pos, _ := def.ColumnIndex(def.TenantColumn)
+	col := tenantColumnOf(def.Columns[pos])
+	var tr *plan.TenantRange
+	if s.Fold != nil {
+		tr = s.Fold.Tenant
 	}
-	kind := tenantKind(s)
+	set, err := r.evalTenantRange(tr, col, left, env, acct)
+	if err != nil || set.none {
+		return access.Tenants{}, false, err
+	}
+	fenced, err := r.admitTenants(col, set, acct)
+	if err != nil {
+		return access.Tenants{}, false, err
+	}
+	ts.Listed, ts.Keys = set.listed, set.ids
+	var cache *TenantConstCache
+	if s.Fold != nil && len(s.Fold.Filter) > 0 {
+		cache = NewTenantConstCache(s.Fold, col.kind, left, env, r.acct)
+	}
+	bounded := len(set.lower)+len(set.upper) > 0
+	if cache == nil && !bounded && fenced.Len() == 0 {
+		return ts, true, nil
+	}
 	ts.Keep = func(id tenant.Key) (bool, error) {
-		if len(lower)+len(upper) > 0 {
-			v, ok := id.Value(kind)
-			if !ok || !inBounds(v, lower, upper) {
+		if bounded {
+			v, ok := id.Value(col.kind)
+			if !ok || !inBounds(v, set.lower, set.upper) {
 				return false, nil
 			}
+		}
+		if raw, _ := id.Get(); fenced.Len() > 0 {
+			if _, f := fenced.Fence(raw); f {
+				return false, nil
+			}
+		}
+		if cache == nil {
+			return true, nil
 		}
 		verdict, err := cache.Settle(id)
 		return verdict != TenantSkip, err

@@ -88,9 +88,9 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 // a tenant and without pagination. The query reads at least one target
 // across tenants: a TENANT KEY table, a Stream, a DLQ, or a view of the
 // tenants. It reads no GLOBAL table and no other view, as checkTableAccess
-// and systemView check. EXCLUDING FENCED fails with UNIMPLEMENTED, and with
-// INVALID_REQUEST for a query that reads a view, which takes no EXCLUDING
-// FENCED, as systemView checks. Each correlated subquery of the query obeys checkCorrelated.
+// and systemView check. EXCLUDING FENCED fails with INVALID_REQUEST for a
+// query that reads a view, which takes no EXCLUDING FENCED, as systemView
+// checks. Each correlated subquery of the query obeys checkCorrelated.
 func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 	_, tenanted := b.tenant.Get()
 	switch {
@@ -107,10 +107,7 @@ func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case q.ExcludingFenced:
-		return nil, notBuilt("this server does not build CROSS TENANT EXCLUDING FENCED")
-	case b.crossTargets == 0:
+	if b.crossTargets == 0 {
 		return nil, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query reads no TENANT KEY table, Stream, DLQ, or view of the tenants; send a query that reads no tenant without CROSS TENANT")
 	}
 	for _, sq := range b.subqueries {
@@ -118,7 +115,7 @@ func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 			return nil, err
 		}
 	}
-	return &Select{Query: *bound}, nil
+	return &Select{Query: *bound, ExcludingFenced: q.ExcludingFenced}, nil
 }
 
 // checkCorrelated checks a subquery sq of a CROSS TENANT query. When sq is

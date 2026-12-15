@@ -753,20 +753,19 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 		return scope
 	}
 	var tenants access.Tenants
-	if s.Fold != nil {
-		if s.Table.EveryTenant() {
-			ts, ok, err := r.foldTenants(s, left, env, getAcct)
-			if err != nil || !ok {
-				return err
-			}
-			tenants = ts
-		} else {
-			row, skip, err := r.foldRow(s, left, env)
-			if err != nil || skip {
-				return err
-			}
-			left = row
+	switch {
+	case s.Table.EveryTenant():
+		ts, ok, err := r.foldTenants(s, left, env, getAcct)
+		if err != nil || !ok {
+			return err
 		}
+		tenants = ts
+	case s.Fold != nil:
+		row, skip, err := r.foldRow(s, left, env)
+		if err != nil || skip {
+			return err
+		}
+		left = row
 	}
 	if s.Bitmap != nil {
 		return r.scanBitmap(s, c, env, left, getAcct, hook, fn)

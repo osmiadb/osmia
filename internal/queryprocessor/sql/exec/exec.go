@@ -24,7 +24,8 @@
 // are in node.go (the function of a node, and the nodes that no area owns),
 // scan.go, stream.go, join.go, and sort.go. stream.go also runs the
 // statements on the Streams, consumer_dml.go the settlements of the
-// deliveries.
+// deliveries. fenced_tenants.go checks the fences of the tenants that a read
+// of every tenant reads.
 //
 // A statement counts the rows that it holds in the account of the
 // statement: the rows that it sorts, the changes of an UPDATE, the rows that
@@ -322,6 +323,9 @@ type statement struct {
 	// wants holds the rows that a Limit takes from each scan in the order
 	// of bitmap indexes under it, while the Limit runs.
 	wants map[*plan.Scan]scanWant
+	// fences is what the reads of every tenant of the statement know of
+	// the fences of the tenants.
+	fences *fences
 }
 
 // scanWant is the most rows that a Limit takes from a scan under it, and
@@ -340,6 +344,7 @@ func newStatement(tx Txn, lead Leader, subqueries []plan.Node) *statement {
 		runs: make([]*subRun, len(subqueries)), sorts: map[*plan.Sort]*sortBuffer{},
 		tables: map[*catalog.Table]access.Table{},
 		wants:  map[*plan.Scan]scanWant{},
+		fences: &fences{},
 	}
 }
 
@@ -375,6 +380,7 @@ type run struct {
 func newRun(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
 	useTables(tx, p)
 	r := &run{statement: newStatement(tx, lead, plan.Subqueries(p)), acct: acct}
+	r.fences.setPlan(p, acct)
 	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: tx}
 	if params != nil {
 		env.Params, env.Omitted = params.Values, params.Omitted

@@ -380,6 +380,8 @@ type StreamRange struct {
 	// of the event of a read by event ID.
 	Name    string
 	EventID [16]byte
+	// Fenced holds the tenants that a read of every tenant leaves out.
+	Fenced FencedSet
 }
 
 // bounded returns the range of the index whole of the range r, whose keys
@@ -435,7 +437,8 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 // source src. The values are in the order of StreamColumns. It records the
 // read of the range, and passes each event through acct. The events are
 // those at the snapshot of the transaction: no write of the transaction is
-// in them.
+// in them. A read of every tenant reads the ranges of the keys between the
+// tenants of r.Fenced, and none of their keys.
 func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := uint64(s.ID)
 	if defectOn(defectStreamIgnoresTenant) {
@@ -448,7 +451,7 @@ func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement
 	// tenantSpan and seqSpan are the keys of the tenant of the last key of a
 	// read of every tenant, and of its index by sequence number.
 	var tenantSpan, seqSpan keyspace.Span
-	return tx.Scan(src, lower, upper, func(key, value []byte) error {
+	visit := func(key, value []byte) error {
 		if r.Every {
 			// The whole Stream holds the keys of every index and the counts
 			// of each tenant. Only the keys of the visible events by
@@ -499,6 +502,14 @@ func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement
 			return err
 		}
 		return fn(values)
+	}
+	if !r.Every || r.Fenced.Len() == 0 {
+		return tx.Scan(src, lower, upper, visit)
+	}
+	return r.Fenced.outside(lower, upper, func(kt keyspace.Tenant) (keyspace.Span, error) {
+		return keyspace.StreamEventSpan(id, kt.Scope())
+	}, func(lower, upper []byte) error {
+		return tx.Scan(src, lower, upper, visit)
 	})
 }
 

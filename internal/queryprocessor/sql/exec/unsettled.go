@@ -15,17 +15,24 @@ func init() { register((*run).unsettledScan) }
 
 // unsettledScan runs the UnsettledScan n: it reads the unsettled events of
 // its Consumer or Queue, of the tenant of the read, in the range that its
-// keys give for the row left, and passes each event as a row.
+// keys give for the row left, and passes each event as a row. A read of
+// every tenant checks the fences of the tenants first, and leaves the
+// fenced tenants out (fenced_tenants.go).
 func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.Value, out emit) error {
+	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env)
+	if err != nil || !ok {
+		return err
+	}
 	every, kt, ok := ownerTenant(n.Source.EventOwner, n.Keys.Tenant, left, env)
-	if !ok {
+	if !ok || fenced.Fenced(kt) {
 		return nil
 	}
 	rng, ok := unsettledRange(n.Keys, false, left, env)
 	if !ok {
 		return nil
 	}
-	_, err := access.ScanUnsettled(r.tx, r.acct, unsettledOwner(n), every, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
+	rng.Fenced = fenced
+	_, err = access.ScanUnsettled(r.tx, r.acct, unsettledOwner(n), every, kt, rng, access.UnsettledPageOptions{}, func(values []types.Value, _ int) (access.PageAction, error) {
 		more, err := out(values, access.ValuesSize(values))
 		if err != nil || !more {
 			return access.PageStop, err

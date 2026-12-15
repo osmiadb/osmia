@@ -33,15 +33,26 @@ func init() { register((*run).streamScan) }
 
 // streamScan runs the StreamScan n: it reads the events of its Stream in
 // the range that the values of its bounds give for the row left of the
-// items of FROM before it, and passes each event as a row. A bound whose
+// items of FROM before it, and passes each event as a row. A read of every
+// tenant checks the fences of the tenants first, and leaves the fenced
+// tenants out (fenced_tenants.go). A bound whose
 // value is NULL leaves no event, and a bound whose evaluation fails, or
 // whose value has another type than its column, narrows nothing: the
 // statement then evaluates its term on each event.
 func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, out emit) error {
+	var fenced access.FencedSet
+	if n.Stream.Every {
+		var ok bool
+		var err error
+		if fenced, ok, err = r.eventTenants(n.Stream.Events, n.Tenants, left, env); err != nil || !ok {
+			return err
+		}
+	}
 	rng, ok, err := streamRange(n, left, env)
-	if err != nil || !ok {
+	if err != nil || !ok || fenced.Fenced(rng.Tenant) {
 		return err
 	}
+	rng.Fenced = fenced
 	err = r.scanEvents(n, rng, func(values []types.Value) error {
 		more, err := out(values, account.ValuesMemorySize(values))
 		switch {

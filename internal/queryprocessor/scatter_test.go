@@ -599,14 +599,15 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 	// 4. O(1) REF path routing: following mgr.mgr on a single row belonging to
 	// targetTn (shard_2) performs the REF hops on ONLY shard_2, with zero extra
-	// REF hop scans on sibling Data Shards.
+	// REF hop scans on sibling Data Shards. The scan reads the fence of
+	// targetTn alone, on its shard.
 	e.resetCounters()
 	gotPath := assertSameQuery(t, e, "CROSS TENANT SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u WHERE u.id = $p1 AND u.tn = $p2", i64(targetID), types.StringValue(targetTn))
 	if len(gotPath.Rows) != 1 || gotPath.Rows[0][1].AsString() != "u_2_2" || gotPath.Rows[0][2].AsString() != "u_2_1" {
 		t.Fatalf("REF path result = %v, want [[33, 'u_2_2', 'u_2_1']]", gotPath.Rows)
 	}
-	if got := e.router.byID["shard_2"].scansCalled.Load(); got != 3 {
-		t.Errorf("shard_2 scansCalled = %d, want 3 (1 table scan + 2 O(1) REF hops)", got)
+	if got := e.router.byID["shard_2"].scansCalled.Load(); got != 4 {
+		t.Errorf("shard_2 scansCalled = %d, want 4 (1 read of the fence of targetTn + 1 table scan + 2 O(1) REF hops)", got)
 	}
 	for _, sid := range []string{"shard_1", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"} {
 		if got := e.router.byID[sid].scansCalled.Load(); got != 0 {

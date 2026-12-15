@@ -76,8 +76,10 @@ type UnsettledKeys struct {
 	// waits for a delivery, whatever the values of the parameters.
 	InProcess bool
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
-	// every tenant to the events of one tenant, or nil.
-	Tenant *bind.Expr
+	// every tenant to the events of one tenant, or nil. Tenants is the
+	// TenantRange of a read of every tenant, or nil.
+	Tenant  *bind.Expr
+	Tenants *TenantRange
 }
 
 // unsettledKeys returns the terms conds of WHERE that choose and narrow the
@@ -88,6 +90,7 @@ func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) Unse
 	if u.Every {
 		if slot := tenantSlot(u.Events, len(u.UnsettledColumns())); slot >= 0 {
 			k.Tenant = streamKey(conds, place, slot)
+			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
 	}
 	shift := u.TickShift()

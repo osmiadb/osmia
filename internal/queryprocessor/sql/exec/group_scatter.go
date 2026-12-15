@@ -99,6 +99,7 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, all *
 	background.ForkJoin(len(views), func(i int) {
 		acct := views[i].Account.Statement()
 		sr := &run{statement: newStatement(views[i].Txn, r.lead, nil), acct: acct}
+		sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
 		senv := &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: views[i].Txn}
 		parts[i] = newGroups(acct)
 		errs[i] = errors.Join(sr.feed(n, senv, nil, &parts[i]), sr.closeCursors())

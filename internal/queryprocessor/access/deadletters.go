@@ -68,7 +68,7 @@ func ScanDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Stat
 			return err
 		}
 		_, _, t, err := keyspace.DecodeConsumerDLQAgeKey(key)
-		if err != nil || !t.HasTenant() {
+		if err != nil || !t.HasTenant() || rng.Fenced.Fenced(t) {
 			return err
 		}
 		return scanTenantDeadLetters(tx, src, acct, d, t, rng, fn)
@@ -124,6 +124,8 @@ type DeadLetterRange struct {
 	Lower, Upper       int64
 	EventID            [16]byte
 	OrderingKey        string
+	// Fenced holds the tenants that a read of every tenant leaves out.
+	Fenced FencedSet
 }
 
 // keys returns the keys of the index of rng that the read of the DLQ of the

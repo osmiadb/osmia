@@ -426,8 +426,9 @@ func modeTables(t *testing.T) tables {
 // writes the GLOBAL and SHARED tables. A CROSS TENANT query, which only
 // Query without a tenant and without pagination sends, reads the TENANT KEY
 // tables of every tenant type and the SHARED tables, at least one TENANT KEY
-// table or other target across tenants. Each other access fails with
-// INVALID_REQUEST, and EXCLUDING FENCED with UNIMPLEMENTED.
+// table or other target across tenants, and so does a CROSS TENANT
+// EXCLUDING FENCED query, which reads no view of the namespace system
+// anywhere in it. Each other access fails with INVALID_REQUEST.
 func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 	cat := modeTables(t)
 	ofA, err := tenant.Parse(uint64(testTenantTypes["tk_string"].ID), "x", "the tenant ID")
@@ -478,8 +479,21 @@ func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 		{"CROSS TENANT SELECT 1", Request{Query: true}, reasons.InvalidRequest},
 		{"CROSS TENANT SELECT * FROM ta WHERE k IN (SELECT 1 FROM system.tables)", Request{Query: true}, reasons.InvalidRequest},
 		{"CROSS TENANT SELECT * FROM system.table_tenants", Request{Query: true}, none},
-		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true}, reasons.Unimplemented},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true}, none},
+		{"EXPLAIN CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true}, none},
+		{"CROSS TENANT EXCLUDING FENCED SELECT a.k FROM ta AS a WHERE a.k IN (SELECT b.k FROM tb AS b)", Request{Query: true}, none},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true, Paginated: true}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM s", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta WHERE k IN (SELECT k FROM g)", Request{Query: true}, reasons.InvalidRequest},
 		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM system.table_tenants", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT WITH v AS (SELECT 1 AS n FROM system.tenant_fences) SELECT k FROM ta WHERE k IN (SELECT n FROM v)", Request{Query: true}, none},
+		{"CROSS TENANT SELECT k FROM ta UNION ALL SELECT 1 FROM system.table_tenants", Request{Query: true}, none},
+		{"CROSS TENANT SELECT * FROM ta WHERE EXISTS (SELECT 1 FROM system.tenant_fences)", Request{Query: true}, none},
+		{"CROSS TENANT EXCLUDING FENCED WITH v AS (SELECT 1 AS n FROM system.tenant_fences) SELECT k FROM ta WHERE k IN (SELECT n FROM v)", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT k FROM ta UNION ALL SELECT 1 FROM system.table_tenants", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta WHERE EXISTS (SELECT 1 FROM system.tenant_fences)", Request{Query: true}, reasons.InvalidRequest},
 	} {
 		if got := bindReq(c.sql, c.req); got != c.want {
 			t.Errorf("bind %q with %+v: reason %v, want %v", c.sql, c.req, got, c.want)

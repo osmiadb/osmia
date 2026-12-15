@@ -1352,7 +1352,7 @@ Row-Indexed な `INSERT INTO <テーブル>`、`INSERT INTO dead_letters(<consum
 **完了の条件**
 
 * 列投影の照合：同じ行を入れたテーブルについて、封印の前後、封印済みの区間の行の `UPDATE`・`DELETE` の後、Hot Tail と封印済みの区間の混在、書き直しの前後、および自分のトランザクションの未コミットの書き込みを含む読み取りで、列投影を使う読み取りの結果が KV Store だけを読む読み取りの結果と常に一致する。列投影の有無で、文の受理・拒否と `TX_CONFLICT` が変わらない（TX-3、TX-4、TX-5、CL-1、CL-2）。
-* `8,192` 行に満たないテーブルと `SHARED` テーブルには `.cpart` ができない。同じ操作列で `.cpart` の SHA-256 ファイル名の一覧が一致する（CL-3）。
+* `8,192` 行に満たないテーブルと `SHARED` テーブルには `.cpart` ができない。同じ行の組とスキーマから作った `.cpart` のバイト列と SHA-256 ファイル名が一致する（CL-3）。
 * `.cpart` の CRC32C 破損の注入で、誤った集計結果を返さず `data_corrupted` で停止する。
 * 畳み込みの照合：先頭のリンクが `TENANT KEY` の列だけのリンクの連鎖をたどる条件（`SHARED` テーブルへの連鎖、リンク先がない場合の `NULL`、境界の値とオーバーフローを含む）の結果が、畳み込みをしない評価と常に一致する（TX-5）。
 * 規模の検査：
@@ -1774,7 +1774,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 * 起動と、ノードの間の通信（[起動と通信](design/high-availability.ja.md#起動と通信)）。
 * クライアントからの接続、API / Router 層による透過プロキシ、リーダーの交代（[クライアントからの接続](design/high-availability.ja.md#クライアントからの接続)、[リーダーが替わるとき](design/high-availability.ja.md#リーダーが替わるとき)）。
 * 読み取りの一貫性、フォロワー／Read-only Learner による `ReadIndex` 読み取り（単一シャード `Query`、ならびに `read_only = true` の読み取り専用 `ExecuteTx` と `Transaction`）、単一 Global Shard から全ノードの `RefKV`（および `RefCommitHistory` `128 MiB`）への `SHARED` テーブル差分投影（値ファイル解決済み論理 `RefSnapshot` と `RefDelta` `128 MiB` リング、`RefReadIndex(min_catalog_version)`、Adjudicator ロック外のテナント別世代付き単調 `inflight_ref_ticket` と当該テナントの全スナップショット開始点におけるチケット完了待ちおよび混合読み取りの同時存在確認、対話型 `Transaction` の `local_ref_floor` 先行記録と全参照 `SHARED` テーブルに対する `(local_ref_floor, g_fix]` 無更新検証、24 時間全ノード状態照合での `ref_digest` LtHash 検証）、全シャード別リーダー監視指標への `shard_id` ラベル付与とノード共有メモリプール管理、遅れたフォロワー／Learner 向けのチェックポイント済み Raft ログ保持上限（`min(4 GiB, 1 時間)`、`InstallSnapshot` フォールバック、`osmia_wal_retained_bytes`、`osmia_raft_peer_lag_bytes`）、フォロワー／Read-only Learner 上の `Watch`（担当シャード・Meta Shard・Global Shard リーダー疎通喪失時の `LEADER_UNAVAILABLE` 即時切断と `InstallSnapshot` / `RefSnapshot` 適用時の安全側 `WATCH_STATE_CHANGED` 完了を含む）、単一テナント限定および複数シャード横断 `Consume`（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)、[`SHARED` テーブルの参照投影（`RefKV`）](design/architecture.ja.md#shared-テーブルの参照投影refkv)、[メンバー変更とリーダー移譲](design/high-availability.ja.md#メンバー変更とリーダー移譲)）。
-* シャードリーダーが行うバックアップ送信と、**LtHash**（Lattice Hash）を用いたシャードごとの状態の照合（KV Store・Stream Store・Columnar Store の並列物理スクラブと順不同集約、および検証ハーネスの再生の照合との統一）（[バックアップとアップグレード](design/high-availability.ja.md#バックアップとアップグレード)、[状態の照合](design/high-availability.ja.md#状態の照合)、[Raft の Journal](design/architecture.ja.md#raft-の-journal)）。
+* シャードリーダーが行うバックアップ送信と、**LtHash**（Lattice Hash）を用いたシャードごとの状態の照合（KV Store と Stream Store の論理の要約、`.cpart` のチェックサムの全数検査、および列投影と KV Store の行の照合の、並列の物理スクラブと順不同の集約、ならびに検証ハーネスの再生の照合との統一）（[バックアップとアップグレード](design/high-availability.ja.md#バックアップとアップグレード)、[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)、[状態の照合](design/high-availability.ja.md#状態の照合)、[Raft の Journal](design/architecture.ja.md#raft-の-journal)）。
 * 公式 SDK の `min_catalog_version` 伝播（[接続・認証・機能レベル](design/sdk.ja.md#接続認証機能レベル)）。
 * クラスタとシャードの状態（[`system.cluster`](design/system-views.ja.md#systemcluster)、[`system.shards`](design/system-views.ja.md#systemshards)）。
 
@@ -1783,7 +1783,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 * 境界のテストが、Multi-Raft の Journal で、そのまま通る。
 * 適合テストが、高可用性構成（複数ノード・複数シャード）で通る。時刻に依存する筋書きは、時計の注入で流す。
 * 検証ハーネスに、ノードの停止と、ネットワークの分断を加える。これまでのすべての不変条件を Multi-Raft 構成で照合する。OP-3 の照合を始め、SH-1、SH-3、SH-4 を複数ノードで確かめる。
-* 状態の照合で、物理ファイル配置や併合状態が異なるレプリカ間でも論理状態が一致すれば LtHash の要約が一致し、任意の 1 バイト改変・欠損・ビット反転を検知して不一致ノードが停止すること（OP-3）を確かめる。
+* 状態の照合で、物理ファイル配置、併合状態、および `.cpart` の封印と書き直しの区切りが異なるレプリカ間でも論理状態が一致すれば LtHash の要約が一致し、KV・`.seg`・`.cpart` の任意の 1 バイト改変・欠損・ビット反転と、付け忘れた削除と変更の印を検知して不一致ノードが停止すること（OP-3、CL-1）を確かめる。`InstallSnapshot` で追いついたレプリカの `.cpart` が送ったレプリカと同じファイル名を保つ（CL-3）。
 * 複数ノードにシャードリーダーを分散させたとき、異なるシャード宛ての書き込みスループットがノード数とともに増える。
 * フォロワー／Read-only Learner 上の、列投影を使うテーブルの集計 `Query` が線形化可能性（TX-4）を守りつつ実行でき、文の統計とテナントの統計が担当シャードのリーダーへ二重計上なく合算される。
 * 成功を返したコミットが、そのシャードの過半数のレプリカに残っている。リーダーでなくなったノードが古い状態を返さない（TX-4）。

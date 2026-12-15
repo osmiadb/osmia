@@ -1,11 +1,17 @@
 package harness
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 func strPtr(s string) *string { return &s }
@@ -105,7 +111,11 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 		{"snapshot values", "TX-3", "on one snapshot the event 2", func(w *WalkRecord) {
 			w.Paths[2].Rows[0].DeliverCount = 3
 		}},
-		{"link", "TX-3", `whose link el gives w "w8"`, func(w *WalkRecord) {
+		{"link", "TX-3", `whose link el gives w "w8", and the row of ap on the snapshot`, func(w *WalkRecord) {
+			w.Paths[0].Rows[2].LinkW = strPtr("w8")
+		}},
+		{"link of another table", "TX-3", `whose link el gives w "w8", and the row of sh_cfg on the snapshot`, func(w *WalkRecord) {
+			w.Target, w.Tenant = tpqQueue, ""
 			w.Paths[0].Rows[2].LinkW = strPtr("w8")
 		}},
 		{"missing link", "TX-3", `whose link el gives w "w9"`, func(w *WalkRecord) {
@@ -169,6 +179,18 @@ func TestTheChecksOfTheUnsettledEventsReportTheFaultsOfARead(t *testing.T) {
 			expectOnly(t, vs, tc.invariant, tc.want)
 		})
 	}
+}
+
+// The path DELIVERY_STATE returns each event once: an event that comes
+// again with a later _due_at keeps the order of _due_at and _seq.
+func TestTheChecksOfTheUnsettledEventsReportAnEventTwiceByItsDeadline(t *testing.T) {
+	w := keptWalk()
+	w.Method, w.Paths = MethodQuery, w.Paths[1:2]
+	again := w.Paths[0].Rows[0]
+	again.Due = intPtr(60)
+	w.Paths[0].Rows = append(w.Paths[0].Rows, again)
+	vs, _ := walkViolations(t, w)
+	expectOnly(t, vs, "TX-3", "the event 3 twice")
 }
 
 // A read that a fault ended says nothing of the rules, a Query of a
@@ -341,6 +363,7 @@ func TestTheMetricsOfTheDeliveriesSumTheirSamples(t *testing.T) {
 		`osmia_delivery_pending_events{object_type="CONSUMER",schema_name="public",object_name="ev_q",shard_id="shard_2"} 5`,
 		`osmia_delivery_inflight_events{object_type="QUEUE",schema_name="public",object_name="ev_q",shard_id="shard_1",state="DEFERRED"} 1`,
 		`osmia_buffer_events{object_type="QUEUE",schema_name="public",object_name="ev_q",shard_id="shard_1"} 9`,
+		`osmia_delivery_workers{object_type="QUEUE",schema_name="public",object_name="ev_q"} 0`,
 		`osmia_consume_streams_active 0`,
 		`osmia_queries_active{kind="QUERY"} 1`,
 	}
@@ -363,6 +386,36 @@ func TestTheMetricsOfTheDeliveriesSumTheirSamples(t *testing.T) {
 	other[0].value = 3
 	if m.deliveryEqual(m) == false || m.deliveryEqual(other) {
 		t.Error("two reads of the metrics agree when a sample of a delivery changed, or disagree when none did")
+	}
+	worker := append(serverMetrics{}, m...)
+	worker[5].value = 1
+	if _, workers, _ := worker.delivery(queueName, true); workers != 1 || m.deliveryEqual(worker) {
+		t.Errorf("the metrics give %d workers, and two reads agree when a worker came", workers)
+	}
+}
+
+// The reads of the counts after the load settle only when the metrics of
+// the deliveries did not change around them, the server had nothing open,
+// and no target had a worker.
+func TestTheReadsOfTheCountsSettleWithNoWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(r *ReconcileRecord)
+		settled bool
+	}{
+		{"kept", func(*ReconcileRecord) {}, true},
+		{"changing", func(r *ReconcileRecord) { r.Quiet = false }, false},
+		{"stream of Consume", func(r *ReconcileRecord) { r.Server.ConsumeStreams = 1 }, false},
+		{"worker in the view", func(r *ReconcileRecord) { r.Workers = 1 }, false},
+		{"worker in the metrics", func(r *ReconcileRecord) { r.MetricWorkers = 1 }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := keptReconcile()
+			tc.change(r)
+			if got := reconcileSettled([]ReconcileRecord{*keptReconcile(), *r}); got != tc.settled {
+				t.Errorf("the reads settled: %v, want %v", got, tc.settled)
+			}
+		})
 	}
 }
 
@@ -387,5 +440,29 @@ func TestARowOfUnsettledEventsGivesItsColumns(t *testing.T) {
 	}
 	if _, err := unsettledRows(cols[:3], []*osmiav1.Row{row}); err == nil || !strings.Contains(err.Error(), "without _delivered_at") {
 		t.Errorf("a read without a column gives %v", err)
+	}
+}
+
+// A read of unsettled_events() that the server refuses with INVALID_REQUEST
+// fails, so that checkWalk reports it, an error of the transport has an
+// unknown outcome, and an answer that the client cannot read as a read
+// fails the probes.
+func TestTheOutcomeOfAReadOfUnsettledEventsKeepsTheErrorsOfTheClient(t *testing.T) {
+	refused := connect.NewError(connect.CodeInvalidArgument, "refused")
+	det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reasons.InvalidRequest.Reason()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused = refused.WithDetail(det).WithRemote()
+	o, code, reason, err := walkOutcome(refused)
+	if err != nil || o != Fail || code != connect.CodeInvalidArgument.String() || reason != reasons.InvalidRequest.Reason() {
+		t.Errorf("a refused read gives %s, %q, %q, %v, want %s, %q, %q, no error", o, code, reason, err, Fail, connect.CodeInvalidArgument, reasons.InvalidRequest.Reason())
+	}
+	if o, _, _, err := walkOutcome(connect.NewError(connect.CodeUnavailable, "connection reset")); err != nil || o != Unknown {
+		t.Errorf("an error of the transport gives %s, %v, want %s, no error", o, err, Unknown)
+	}
+	local := errors.New("a row has 3 values, and the read 9 columns")
+	if _, _, _, err := walkOutcome(local); !errors.Is(err, local) {
+		t.Errorf("an answer that the client cannot read gives %v, want %v", err, local)
 	}
 }

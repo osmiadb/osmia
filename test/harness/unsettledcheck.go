@@ -25,7 +25,7 @@ import (
 //   - the paths of one snapshot, of a read_only batch or Transaction, return
 //     the same rows: the events in process and those of the ordering key
 //     are those of every event (TX-3), and the link of each event gives the
-//     row of ap that the Transaction reads (TX-3),
+//     row of the table of the link that the Transaction reads (TX-3),
 //   - on one snapshot of a Queue, an ordering key has at most one event in
 //     process (EV-6), the events in process stay within max_inflight_per_tenant
 //     or max_inflight (EV-7), and no count passes max_deliver or max_defer,
@@ -107,9 +107,17 @@ var pathScenes = map[string]string{
 }
 
 // checkWalkPath checks the rows of the path p of the read what of the target
-// t, with the rows of ap links that its snapshot read, or nil.
+// t, with the rows of the table of its link that links holds, which its
+// snapshot read, or nil.
 func (c *txChecker) checkWalkPath(what string, t unsettledTarget, p *WalkPath, links map[int64]*string) {
+	seen := map[uint64]bool{}
 	for k, r := range p.Rows {
+		if seen[r.Seq] && p.Path == PathDeliveryState {
+			// The order of _due_at does not find an event that comes again
+			// with a later _due_at.
+			c.add("TX-3", "%s returned on the path %s the event %d twice", what, p.Path, r.Seq)
+		}
+		seen[r.Seq] = true
 		if msg := unsettledRowFault(r, t); msg != "" {
 			inv := "EV-2"
 			if !r.Visible {
@@ -129,7 +137,7 @@ func (c *txChecker) checkWalkPath(what string, t unsettledTarget, p *WalkPath, l
 				want, read = links[*r.LK]
 			}
 			if read && !equalStringPtr(want, r.LinkW) {
-				c.add("TX-3", "%s returned on the path %s the event %d, whose link el gives w %s, and the row of ap on the snapshot of the read has w %s", what, p.Path, r.Seq, ptrText(r.LinkW), ptrText(want))
+				c.add("TX-3", "%s returned on the path %s the event %d, whose link el gives w %s, and the row of %s on the snapshot of the read has w %s", what, p.Path, r.Seq, ptrText(r.LinkW), t.linkTable, ptrText(want))
 			}
 		}
 		if k == 0 {

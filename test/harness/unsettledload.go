@@ -39,7 +39,8 @@ import (
 //     page on its snapshot, and the rows of the table that the link el of
 //     the events names, which the reads of the events follow.
 //
-// Between the reads, it sends each request of refusalSteps once, as a
+// Between the reads, it sends each request of refusalSteps once, and an
+// Extend of a delivery that a lone ACK settled (refuseStaleExtend), as a
 // request that is not in the history: requests that the server refuses, and
 // Extends that fail. It records each read (WalkRecord) and each answer
 // (ProbeRecord) in the record of the Consumers. Two Extends need a scheduled
@@ -96,8 +97,9 @@ type WalkRecord struct {
 	Reason  string     `json:"reason,omitempty"`
 	Code    string     `json:"code,omitempty"`
 	Paths   []WalkPath `json:"paths,omitempty"`
-	// Links holds the rows of ap that a read_only Transaction read on its
-	// snapshot, by their id: the value of w, or nil for no row.
+	// Links holds the rows of the table of the link that a read_only
+	// Transaction read on its snapshot, by their key: the value of w, or nil
+	// for no row.
 	Links map[int64]*string `json:"links,omitempty"`
 }
 
@@ -115,9 +117,9 @@ type WalkPath struct {
 // UnsettledRow is a row of unsettled_events(). Due is _due_at in
 // microseconds since the Unix epoch, or nil for NULL, and Delivered says
 // that _delivered_at is not NULL. Visible is _visible_at <= NOW(). LK is
-// the column lk, and LinkW the column w of the row of ap that its link
-// names, for a target whose events have the link; HasLink says that the
-// read has them.
+// the column lk, and LinkW the column w of the row of the table of the link
+// that its link names, for a target whose events have the link; HasLink
+// says that the read has them.
 type UnsettledRow struct {
 	Seq          uint64  `json:"seq"`
 	State        string  `json:"state"`
@@ -227,12 +229,19 @@ func walkTenant(t unsettledTarget) string {
 // each method read, and each request of refusalSteps went, or for
 // unsettledRounds rounds. After stop, it ends when the server does not
 // answer a read.
+//
+// The Extend of an ACKed delivery (refuseStaleExtend) needs a lone ACK of a
+// worker of the Consumers, which can come late in a life, or never. Each
+// round tries it, beside the request of refusalSteps, until it sends it
+// refusalTries times or the server answers it. A round that finds no lone
+// ACK does not count. After stop, the probes do not wait for a lone ACK.
 func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool) error {
 	if err := cw.emitLinked(ctx); err != nil {
 		return err
 	}
 	steps := cw.refusalSteps()
 	next, tries := 0, 0
+	staleLeft, staleWaits := refusalTries, false
 	methods := []string{MethodQuery, MethodExecuteTx, MethodTransaction}
 	linked := slices.DeleteFunc(slices.Clone(walkTargets), func(t unsettledTarget) bool { return t.linkTable == "" })
 	for round := range unsettledRounds {
@@ -264,7 +273,20 @@ func (cw *consumerWorker) unsettledProbe(ctx context.Context, stop *atomic.Bool)
 				next, tries = next+1, 0
 			}
 		}
-		if stop.Load() && next == len(steps) && round >= len(walkTargets)*len(methods) {
+		if staleLeft > 0 {
+			sent, done, err := cw.refuseStaleExtend(ctx)
+			if err != nil {
+				return err
+			}
+			switch {
+			case done:
+				staleLeft = 0
+			case sent:
+				staleLeft--
+			}
+			staleWaits = !sent
+		}
+		if stop.Load() && next == len(steps) && (staleLeft == 0 || staleWaits) && round >= len(walkTargets)*len(methods) {
 			break
 		}
 		<-clock.NewTimer(clock.Real{}, unsettledPace).C()
@@ -285,7 +307,10 @@ func (cw *consumerWorker) emitLinked(ctx context.Context) error {
 }
 
 // unsettledWalk reads the unsettled events of t with the method method, and
-// records the read. It returns whether the server answered.
+// records the read. It returns whether the server answered. It returns an
+// error when the client cannot read the answer of the server as an answer
+// of the read: the server answered out of its protocol, or the harness
+// failed.
 func (cw *consumerWorker) unsettledWalk(ctx context.Context, t unsettledTarget, method string) (bool, error) {
 	tn := walkTenant(t)
 	wr := &WalkRecord{Start: cw.rec.position(), Target: t.name, Tenant: tn, Method: method, Outcome: OK}
@@ -302,20 +327,37 @@ func (cw *consumerWorker) unsettledWalk(ctx context.Context, t unsettledTarget, 
 		wr.Paths, wr.Links, err = cw.transactionPaths(ctx, t, tn)
 	}
 	if err != nil {
-		var o Outcome
 		var oerr error
-		o, wr.Code, wr.Reason, oerr = outcomeOf(err)
+		wr.Outcome, wr.Code, wr.Reason, oerr = walkOutcome(err)
 		if oerr != nil {
-			return false, oerr
-		}
-		wr.Outcome = o
-		if o == OK {
-			// The client failed to read an answer that it got.
-			wr.Outcome = Unknown
+			return false, fmt.Errorf("read unsettled_events(%s) with %s: %w", t.name, method, oerr)
 		}
 	}
 	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeWalk, Consumer: t.name, Walk: wr})
 	return wr.Outcome != Unknown || !noAnswer(wr.Reason), nil
+}
+
+// walkOutcome returns the outcome of a read of unsettled_events() that
+// ended with the error err, and the code and the reason of the error. A
+// read fails with INVALID_REQUEST only when the server refuses a read that
+// it serves, which checkWalk reports. walkOutcome returns err itself when
+// it is not an error of a request: the client read an answer that does not
+// fit the read.
+func walkOutcome(err error) (o Outcome, code, reason string, _ error) {
+	ce, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		return "", "", "", err
+	}
+	if ce.IsRemote() {
+		r, rerr := reasonOf(ce)
+		if rerr != nil {
+			return "", "", "", rerr
+		}
+		if r == reasons.InvalidRequest.Reason() {
+			return Fail, ce.Code().String(), r, nil
+		}
+	}
+	return outcomeOf(err)
 }
 
 // queryPath reads the path path of t with Query, page by page, with the
@@ -390,15 +432,19 @@ func (cw *consumerWorker) batchPaths(ctx context.Context, t unsettledTarget, tn,
 
 // transactionPaths reads the three paths of t page by page in a read_only
 // Transaction of the tenant ref tn, and, for a target with the link, the
-// rows of ap that the events name, on the snapshot of the Transaction. The
-// ordering key of ORDERING_KEY is one that EVENT_SEQ read, when it read one.
+// rows of the table of the link that the events name, on the snapshot of
+// the Transaction. The ordering key of ORDERING_KEY is one that EVENT_SEQ
+// read, when it read one.
 func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarget, tn string) (_ []WalkPath, _ map[int64]*string, err error) {
 	stream, err := cw.client.db.Transaction(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	// clean says that the stream ended with no error after RollbackTx, so
+	// that its close does not fail.
+	clean := false
 	defer func() {
-		if cerr := stream.Close(); err == nil && cerr != nil && !errors.Is(cerr, io.EOF) {
+		if cerr := stream.Close(); err == nil && clean && cerr != nil && !errors.Is(cerr, io.EOF) {
 			err = cerr
 		}
 	}()
@@ -494,9 +540,14 @@ func (cw *consumerWorker) transactionPaths(ctx context.Context, t unsettledTarge
 			}
 		}
 	}
-	if _, _, err := ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}}); err != nil {
+	res, end, err = ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}})
+	switch {
+	case err != nil:
 		return nil, nil, err
+	case !end:
+		return nil, nil, outOfOrder("RollbackTx", "the end of the stream", res)
 	}
+	clean = true
 	return paths, links, nil
 }
 
@@ -603,8 +654,8 @@ func isNullProto(v *osmiav1.Value) bool {
 	return ok || v.GetKind() == nil
 }
 
-// The requests of refusalSteps, which name their scenes. Each fails with
-// its reason (refusalWant).
+// The requests of the probes of the refusals, refusalSteps and
+// refuseStaleExtend, which name their scenes. Each fails with its reason.
 const (
 	RefusalUnsettledInBatch       = "refused_unsettled_events_in_write_batch"
 	RefusalUnsettledInTransaction = "refused_unsettled_events_in_write_transaction"
@@ -626,8 +677,8 @@ const (
 	RefusalExtendTarget           = "refused_extend_of_scheduled_as_delivery"
 )
 
-// RefusalSceneNames are the requests of refusalSteps, each a scene when
-// the server answered as the request says.
+// RefusalSceneNames are the requests of the probes of the refusals, each a
+// scene when the server answered as the request says.
 var RefusalSceneNames = []string{
 	RefusalUnsettledInBatch, RefusalUnsettledInTransaction, RefusalBareQueue, RefusalBareConsumer, RefusalExtendSQL,
 	RefusalDropStreamType, RefusalDropQueueType, RefusalEmitNotNull, RefusalEmitCheck, RefusalEmitTenant, RefusalEmitVisible,
@@ -635,7 +686,7 @@ var RefusalSceneNames = []string{
 	RefusalExtendStale, RefusalExtendTenant, RefusalExtendTarget,
 }
 
-// refusalInvariant is the invariant that a request of refusalSteps checks
+// refusalInvariant is the invariant that a request of the probes checks
 // when the server does not answer as it says.
 var refusalInvariant = map[string]string{
 	RefusalUnsettledInBatch: "TX-3", RefusalUnsettledInTransaction: "TX-3", RefusalBareQueue: "TX-3", RefusalBareConsumer: "TX-3",
@@ -645,7 +696,7 @@ var refusalInvariant = map[string]string{
 	RefusalExtendStale: "EV-4", RefusalExtendTenant: "TN-1", RefusalExtendTarget: "EV-4",
 }
 
-// refusalTries is the most sends of a request of refusalSteps whose answer
+// refusalTries is the most sends of a request of the probes whose answer
 // says nothing of its rule (probeOutcome).
 const refusalTries = 3
 
@@ -749,7 +800,6 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 		batch(RefusalDLQReason, invalidValue, "", "", func() Step {
 			return Step{SQL: "INSERT INTO dead_letters(" + queueName + ") (type, payload, _dead_letter_reason) VALUES ($p1, $p2, 'EXPIRED')", Params: []Value{StringValue(cwJobType), pad()}}
 		}),
-		func(ctx context.Context) (bool, error) { return cw.refuseStaleExtend(ctx) },
 		func(ctx context.Context) (bool, error) { return cw.scheduleForExtend(ctx, tn, &sched) },
 		func(ctx context.Context) (bool, error) {
 			return cw.refuseExtend(ctx, RefusalExtendTenant, &sched, Settlement{Action: SettleExtendScheduled, Target: keepStream, Tenant: otherTenant}, mismatch)
@@ -813,14 +863,19 @@ func (cw *consumerWorker) refuseQuery(ctx context.Context, step, tn, sql, typ, n
 
 // refuseInTransaction reads unsettled_events() in a Transaction of the
 // tenant ref tn that may write, which fails with INVALID_REQUEST, and
-// records the answer. The Transaction commits nothing.
+// records the answer. The Transaction commits nothing. An error that
+// ended the stream is the answer, so the close of the stream fails the
+// probe only after a RollbackTx that ended the stream with no error.
 func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_ bool, err error) {
 	stream, err := cw.client.db.Transaction(ctx)
 	if err != nil {
 		return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
 	}
+	// clean says that the stream ended with no error after RollbackTx, so
+	// that its close does not fail.
+	clean := false
 	defer func() {
-		if cerr := stream.Close(); err == nil && cerr != nil && !errors.Is(cerr, io.EOF) {
+		if cerr := stream.Close(); err == nil && clean && cerr != nil && !errors.Is(cerr, io.EOF) {
 			err = cerr
 		}
 	}()
@@ -839,10 +894,14 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 	res, end, err = ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: ps}})
 	if err == nil && !end && res.GetStep() != nil {
 		// The read succeeded: the Transaction ends without a commit.
-		_, _, err = ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}})
-		if err != nil {
+		res, end, err = ts.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Rollback{Rollback: &osmiav1.RollbackTx{}}})
+		switch {
+		case err != nil:
 			return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", err, false)
+		case !end:
+			return false, outOfOrder("RollbackTx", "the end of the stream", res)
 		}
+		clean = true
 		return cw.recordRefusal(RefusalUnsettledInTransaction, reasons.InvalidRequest.Reason(), "", "", nil, false)
 	}
 	if err == nil {
@@ -853,9 +912,10 @@ func (cw *consumerWorker) refuseInTransaction(ctx context.Context, tn string) (_
 
 // refuseStaleExtend extends a delivery that a worker of the Consumers ACKed
 // with a lone ACK that succeeded, which fails with RECEIPT_INVALID, and
-// records the answer. It records nothing while no such ACK is in the
-// record of the Consumers.
-func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (bool, error) {
+// records the answer. It returns whether it sent the Extend, and whether
+// the answer says whether the rule holds. It sends nothing while no such
+// ACK is in the record of the Consumers.
+func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (sent, done bool, err error) {
 	var acked *Settlement
 	for _, rc := range cw.rec.consumeHistory() {
 		s := rc.Settle
@@ -867,10 +927,11 @@ func (cw *consumerWorker) refuseStaleExtend(ctx context.Context) (bool, error) {
 		break
 	}
 	if acked == nil {
-		return false, nil
+		return false, false, nil
 	}
-	err := sendSettlement(ctx, cw.client.db, Settlement{Receipt: acked.Receipt, Action: SettleExtend, Target: acked.Target, Tenant: acked.Tenant})
-	return cw.recordRefusal(RefusalExtendStale, reasons.ReceiptInvalid.Reason(), "", "", err, false)
+	serr := sendSettlement(ctx, cw.client.db, Settlement{Receipt: acked.Receipt, Action: SettleExtend, Target: acked.Target, Tenant: acked.Tenant})
+	done, err = cw.recordRefusal(RefusalExtendStale, reasons.ReceiptInvalid.Reason(), "", "", serr, false)
+	return true, done, err
 }
 
 // scheduledProbe is the scheduled event of ev_keep of the Extends of the
@@ -978,11 +1039,9 @@ const (
 
 // reconcileUnsettled reads the counts of the unsettled events of each target
 // of reconcileTargets, from the server at addr, as worker w in the life
-// life, until two reads of the metrics around the reads of the counts
-// agree, and the server has no stream of Consume, no running Query or
-// transaction, and no snapshot. It then records each, or the last read
-// when no read is quiet. It records nothing when a read fails: a fault
-// can have ended the server.
+// life, until the reads settle (reconcileSettled). It then records each,
+// or the last read when no read settles. It records nothing when a read
+// fails: a fault can have ended the server.
 func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *recorder) error {
 	client, err := newServerClient(addr, EntryGRPC)
 	if err != nil {
@@ -1007,13 +1066,18 @@ func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *reco
 		if err != nil {
 			return nil
 		}
-		server, quiet := after.server(), before.deliveryEqual(after)
+		server := after.server()
+		if server == (ServerGauges{}) {
+			// A stream that closed during the reads was open at their start.
+			server = before.server()
+		}
+		quiet := before.deliveryEqual(after)
 		for i := range got {
 			got[i].Metrics, got[i].MetricWorkers, got[i].Buffer = after.delivery(got[i].Target, got[i].Queue)
 			got[i].Server, got[i].Quiet = server, quiet
 		}
 		last = got
-		if quiet && server == (ServerGauges{}) {
+		if reconcileSettled(got) {
 			break
 		}
 		<-clock.NewTimer(clock.Real{}, reconcileWait).C()
@@ -1022,6 +1086,19 @@ func reconcileUnsettled(ctx context.Context, addr string, life, w int, rec *reco
 		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeReconcile, Consumer: last[i].Target, Reconcile: &last[i]})
 	}
 	return nil
+}
+
+// reconcileSettled reports whether the reads got of the counts settled: the
+// metrics of the deliveries, osmia_delivery_workers among them, were the
+// same before and after the reads, the server had no stream of Consume, no
+// running Query or transaction, and no snapshot before or after them, and
+// no target had a worker in the view of the stats or in the metrics. A
+// stream of Consume that a client closed can end on the server after the
+// client: its worker stays until then.
+func reconcileSettled(got []ReconcileRecord) bool {
+	return !slices.ContainsFunc(got, func(r ReconcileRecord) bool {
+		return !r.Quiet || r.Server != (ServerGauges{}) || r.Workers != 0 || r.MetricWorkers != 0
+	})
 }
 
 // readReconcile reads the counts of the target t through the client.
@@ -1230,11 +1307,12 @@ func (m serverMetrics) server() ServerGauges {
 }
 
 // deliveryNames are the metrics whose samples change when an event of a
-// Consumer or a Queue changes its state.
+// Consumer or a Queue changes its state, or when a worker of one comes or
+// goes.
 var deliveryNames = []string{
 	"osmia_delivery_pending_events", "osmia_delivery_inflight_events", "osmia_delivery_blocked_ordering_keys", "osmia_buffer_events",
 	"osmia_delivered_events_total", "osmia_settled_events_total", "osmia_expired_deliveries_total", "osmia_dead_lettered_events_total",
-	"osmia_redriven_events_total", "osmia_emitted_events_total",
+	"osmia_redriven_events_total", "osmia_emitted_events_total", "osmia_delivery_workers",
 }
 
 // deliveryEqual reports whether the samples of deliveryNames of m and o are

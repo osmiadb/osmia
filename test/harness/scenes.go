@@ -389,7 +389,7 @@ const (
 	SceneUnsettledDeliveryState = "unsettled_delivery_state_path"
 	SceneUnsettledEventSeq      = "unsettled_event_seq_path"
 	// SceneUnsettledLink is a read_only Transaction that followed the link
-	// of an event of unsettled_events() to the row of ap that it read.
+	// of an event of unsettled_events() to the row that it read.
 	SceneUnsettledLink = "unsettled_link_followed"
 	// SceneUnsettledOverlapsSettle is a read of unsettled_events() while a
 	// worker of the Consumers got a delivery or settled one.

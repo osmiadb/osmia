@@ -63,7 +63,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 		return end, err
 	})
 	if err != nil {
-		return s.failed(ctx, err)
+		return err
 	}
 	if replayed != nil {
 		return stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: replayed}})

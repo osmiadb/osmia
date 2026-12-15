@@ -50,7 +50,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	out := &queryParts{stream: stream}
 	tokens, err := l.QueryPage(ctx, tn, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out)
 	if err != nil {
-		return s.failed(ctx, err)
+		return err
 	}
 	out.setTokens(tokens)
 	return out.flush()

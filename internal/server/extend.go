@@ -48,7 +48,7 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 		return nil, err
 	}
 	if err := n.Extend(ctx, lease, logentry.LSN(minVer)); err != nil {
-		return nil, s.failed(ctx, err)
+		return nil, err
 	}
 	return &osmiav1.ExtendResponse{}, nil
 }

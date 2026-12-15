@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
-	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -96,7 +95,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun()})
 	if err != nil {
-		return nil, s.failed(ctx, err)
+		return nil, err
 	}
 	setCatalogVersionHeader(ctx, uint64(meta.CatalogVersion))
 	return res, nil
@@ -162,7 +161,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	}
 	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, Catalog: true, DryRun: req.GetDryRun()})
 	if err != nil {
-		return nil, s.failed(ctx, err)
+		return nil, err
 	}
 	setCatalogVersionHeader(ctx, uint64(meta.CatalogVersion))
 	return res, nil
@@ -198,7 +197,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
-	return nil, s.failed(ctx, l.StartJob(ctx, tn, req.GetSql(), ps))
+	return nil, l.StartJob(ctx, tn, req.GetSql(), ps)
 }
 
 // ControlJob checks the statement of the request, of the class of job
@@ -238,7 +237,7 @@ func (s *databaseService) Control(ctx context.Context, req *osmiav1.ControlReque
 	}
 	res, err := l.Control(ctx, req.GetSql(), ps)
 	if err != nil {
-		return nil, s.failed(ctx, err)
+		return nil, err
 	}
 	return &osmiav1.ControlResponse{Count: res.Count, Changed: res.Changed}, nil
 }
@@ -362,14 +361,4 @@ func (s *databaseService) consumers() (*node.Node, error) {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
 	return n, nil
-}
-
-// failed returns err, the failure of a transaction or a query. When err is
-// a write that could not be made durable, or committed data that could not
-// be read correctly, it stops the process first.
-func (s *databaseService) failed(ctx context.Context, err error) error {
-	if halt.Fatal(err) {
-		return s.d.Halt.Stop(ctx, err)
-	}
-	return err
 }

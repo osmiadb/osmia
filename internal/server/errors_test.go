@@ -1,9 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -11,7 +17,10 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/process/halt"
 )
 
 func TestToListed(t *testing.T) {
@@ -82,5 +91,52 @@ func TestSizedErrorHasTheSize(t *testing.T) {
 	}
 	if got := wireSize(t, over.Wire("t")); got > dberr.MaxBytes {
 		t.Errorf("the error over the limit has %d bytes on the wire, want at most %d", got, dberr.MaxBytes)
+	}
+}
+
+// TestFatalErrorOfAHandlerStopsTheProcess checks that a handler error that
+// halt.Fatal reports stops the process with the line of its case, and that
+// the log gets no line of internal_error for it. The read of the catalog for
+// the tenant of a request joins the error of the read and the error of the
+// close of its view, and both can be corrupted data.
+func TestFatalErrorOfAHandlerStopsTheProcess(t *testing.T) {
+	corrupted := func(what string) error {
+		return fmt.Errorf("%s the block at the offset 9578 of the data file 1.data: %w", what, diskerr.Corrupted(errors.New("checksum")))
+	}
+	for _, tc := range []struct {
+		name  string
+		err   error
+		event string
+	}{
+		{"corrupted data", errors.Join(corrupted("read"), corrupted("close the view of")), "data_corrupted"},
+		{"a failed write", diskerr.WriteFailed(errors.New("sync the file 1.wal")), "write_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var log bytes.Buffer
+				logger := logging.New(&log, slog.LevelInfo)
+				var codes []int
+				d := Deps{Logger: logger, Halt: halt.New(logger, func(code int) { codes = append(codes, code) })}
+				next := func(context.Context, connect.Spec, connect.ServerStream) error { return tc.err }
+				spec := connect.Spec{Procedure: "/osmia.v1.DatabaseService/Query", StreamType: connect.StreamTypeServer}
+				if err := errorsInterceptor(d)(next)(t.Context(), spec, nil); err == nil {
+					t.Fatalf("the interceptor returned nil, want an error")
+				}
+				var events []any
+				for line := range strings.Lines(log.String()) {
+					var fields map[string]any
+					if err := json.Unmarshal([]byte(line), &fields); err != nil {
+						t.Fatalf("the log line %q is not a JSON object: %v", line, err)
+					}
+					events = append(events, fields["event"])
+				}
+				if len(events) != 1 || events[0] != tc.event {
+					t.Errorf("the log has the lines of %v, want only the line of %s:\n%s", events, tc.event, log.String())
+				}
+				if len(codes) != 1 || codes[0] != 1 {
+					t.Errorf("the exit codes are %v, want [1]", codes)
+				}
+			})
+		})
 	}
 }

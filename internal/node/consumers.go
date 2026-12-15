@@ -96,8 +96,9 @@ func (s *consumerSet) Consumer(id uint64) (adjudicator.Consumer, bool) {
 	return c, ok
 }
 
-// buildConsumerSet returns the Consumers of the catalog of the state v.
-func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
+// buildConsumerSet returns the Consumers of the catalog of the state v, and,
+// on the Global Shard (global), its Schedules.
+func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	defs, err := listStreams(v)
 	if err != nil {
 		return nil, err
@@ -133,7 +134,71 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 		set.consumers[id] = adjudicatorQueue(q.def, q.schema+"."+q.name)
 		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}, columns: q.def.Schema.Columns}
 	}
+	if !global {
+		return set, nil
+	}
+	schedules, err := listSchedules(v)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range schedules {
+		id := uint64(d.def.ID)
+		set.consumers[id] = adjudicatorSchedule(d.def, d.schema+"."+d.name)
+		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}}
+	}
 	return set, nil
+}
+
+// scheduleDef is a Schedule of a catalog, with the name of its namespace
+// and its name.
+type scheduleDef struct {
+	schema, name string
+	def          *catalog.Schedule
+}
+
+// listSchedules returns the Schedules of the catalog of v, by namespace and
+// then by name.
+func listSchedules(v *statemachine.View) ([]scheduleDef, error) {
+	names := catalog.Scan(v.Scan)
+	get := catalog.Get(v.Get)
+	var defs []scheduleDef
+	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
+		if ns.Kind != catalog.KindNamespace {
+			return nil
+		}
+		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
+			if target.Kind != catalog.KindSchedule {
+				return nil
+			}
+			d, found, err := get.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			sc, ok := d.(*catalog.Schedule)
+			if !found || !ok {
+				return fmt.Errorf("the name of the schedule %d names no definition of a schedule", target.ID)
+			}
+			defs = append(defs, scheduleDef{schema: schema, name: name, def: sc})
+			return nil
+		})
+	})
+	return defs, err
+}
+
+// adjudicatorSchedule returns the Schedule d, whose name with its namespace
+// is name, as the Adjudicator decides the deliveries of its ticks: a global
+// Queue of ticks with the ID of the Schedule, whose Stream has no column.
+// PAUSE SCHEDULE stops only the automatic firing, so the deliveries of the
+// ticks are never paused.
+func adjudicatorSchedule(d *catalog.Schedule, name string) adjudicator.Consumer {
+	return adjudicator.Consumer{
+		ID: uint64(d.ID), Stream: logentry.StreamID(d.ID), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		Limits:      commitrequest.StreamLimits{HasMaxSize: true, MaxSize: d.MaxSizeBytes, IsQueue: true, IsSchedule: true},
+		MaxInflight: d.MaxInflight, AckWaitMicros: d.AckWaitMicros, MaxDeliver: d.MaxDeliver, MaxDefer: d.MaxDefer,
+		RetryDelayMinMicros: d.RetryDelayMinMicros, RetryDelayMaxMicros: d.RetryDelayMaxMicros,
+		HasDeadLetterMaxAge: d.HasDeadLetterMaxAge, DeadLetterMaxAge: d.DeadLetterMaxAge,
+		HasDeadLetterMaxSize: d.HasDeadLetterMaxSize, DeadLetterMaxSize: d.DeadLetterMaxSize,
+	}
 }
 
 // adjudicatorQueue returns the Queue q, whose name with its namespace is
@@ -177,10 +242,12 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 }
 
 // shardConsumers keeps the last consumerSet of a shard, so that a set is
-// built once for each catalog version.
+// built once for each catalog version. global is true on the Global Shard,
+// whose set also has the Schedules.
 type shardConsumers struct {
-	mu   sync.Mutex
-	last *consumerSet
+	global bool
+	mu     sync.Mutex
+	last   *consumerSet
 }
 
 // at returns the consumerSet of the catalog of the state v.
@@ -190,7 +257,7 @@ func (c *shardConsumers) at(v *statemachine.View) (*consumerSet, error) {
 	if c.last != nil && c.last.catalog == v.CatalogVersion() {
 		return c.last, nil
 	}
-	set, err := buildConsumerSet(v)
+	set, err := buildConsumerSet(v, c.global)
 	if err != nil {
 		return nil, err
 	}
@@ -362,8 +429,10 @@ type subscription struct {
 	stream logentry.StreamID
 	name   string
 	// tenant is the tenant of the workers, or the zero Key for the workers
-	// of every tenant.
-	tenant tenant.Key
+	// of every tenant. schedule is true for a Schedule, whose events are on
+	// the Global Shard alone.
+	tenant   tenant.Key
+	schedule bool
 	// task is the dispatcher, or nil for a subscription that attached after
 	// the engine stopped.
 	task *background.Task
@@ -473,15 +542,21 @@ type Delivered struct {
 	// none.
 	OrderingKey string
 	AckWait     time.Duration
+	// HasTick is true for a tick of a Schedule, with its scheduled time
+	// ScheduledAt and what added it, Trigger.
+	HasTick     bool
+	ScheduledAt time.Time
+	Trigger     logentry.TickTrigger
 }
 
-// Subscribe attaches a worker to the Consumer or the Queue name: a name
-// with its namespace, or a name in the namespace public. With a tenant, the
-// worker takes only the events of the tenant, from the shard of the
-// tenant; with the zero Key, the events of every shard. The shards first
-// catch up with the catalog of Meta, and at least with the catalog version
-// minCatalog. It fails with OBJECT_NOT_FOUND when no Consumer or Queue has
-// the name, with INVALID_REQUEST when tn is a tenant that is not in the
+// Subscribe attaches a worker to the Consumer, the Queue, or the Schedule
+// name: a name with its namespace, or a name in the namespace public. With a
+// tenant, the worker takes only the events of the tenant, from the shard of
+// the tenant; with the zero Key, the events of every shard, or the ticks of
+// the Global Shard for a Schedule. The shards first catch up with the
+// catalog of Meta, and at least with the catalog version minCatalog. It
+// fails with OBJECT_NOT_FOUND when no Consumer, Queue, or Schedule has the
+// name, with INVALID_REQUEST when tn is a tenant that is not in the
 // partition of its events, and with LEADER_UNAVAILABLE when the node does not
 // lead every shard.
 func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog logentry.LSN) (*Worker, error) {
@@ -491,7 +566,7 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 	if err := n.router.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return nil, err
 	}
-	t, err := n.eventTarget(name, catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue)
+	t, err := n.eventTarget(name, catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +586,7 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 	if err := n.router.CatchUpCatalog(ctx, minCatalog, ids...); err != nil {
 		return nil, err
 	}
-	w := n.consumers.attach(uint64(t.id), logentry.StreamID(t.stream), t.qualified, tn)
+	w := n.consumers.attach(uint64(t.id), logentry.StreamID(t.stream), t.qualified, tn, t.kind == catalog.KindSchedule)
 	// A term that ended before the attach did not detach the worker.
 	for _, sh := range n.shards {
 		if _, err := sh.leading(); err != nil {
@@ -560,8 +635,8 @@ func (n *Node) partitionShard(tn tenant.Key) (*shardUnit, error) {
 	return sh.(nodeShard).unit, nil
 }
 
-// consumerExists reports whether the descriptor id of a Consumer or a Queue
-// exists in Meta.
+// consumerExists reports whether the descriptor id of a Consumer, a Queue,
+// or a Schedule exists in Meta.
 func (n *Node) consumerExists(id catalog.ObjectID) (bool, error) {
 	v, err := n.meta.machine.Views().View()
 	if err != nil {
@@ -571,22 +646,22 @@ func (n *Node) consumerExists(id catalog.ObjectID) (bool, error) {
 	return consumerIn(v, id)
 }
 
-// consumerIn reports whether the descriptor id of a Consumer or a Queue
-// exists in the catalog of the state v of Meta.
+// consumerIn reports whether the descriptor id of a Consumer, a Queue, or a
+// Schedule exists in the catalog of the state v of Meta.
 func consumerIn(v *statemachine.View, id catalog.ObjectID) (bool, error) {
 	d, found, err := catalog.Get(v.Get).Descriptor(id)
 	if err != nil || !found {
 		return false, err
 	}
 	switch d.(type) {
-	case *catalog.Consumer, *catalog.Queue:
+	case *catalog.Consumer, *catalog.Queue, *catalog.Schedule:
 		return true, nil
 	}
 	return false, nil
 }
 
-// eventTarget is a Consumer, a Queue, or a Stream that a request names, as
-// the catalog of Meta has it.
+// eventTarget is a Consumer, a Queue, a Stream, or a Schedule that a request
+// names, as the catalog of Meta has it.
 type eventTarget struct {
 	kind catalog.ObjectKind
 	// id is the object ID of the target, and stream the object ID of its
@@ -624,7 +699,9 @@ func kindName(k catalog.ObjectKind) string {
 		return "consumer"
 	case catalog.KindQueue:
 		return "queue"
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindSchedule:
+	case catalog.KindSchedule:
+		return "schedule"
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
 	}
 	return "stream"
 }
@@ -685,20 +762,27 @@ func (n *Node) eventTarget(name, notFound string, kinds ...catalog.ObjectKind) (
 			out.schema = &d.Schema
 			return out, nil
 		}
+	case *catalog.Schedule:
+		if found {
+			out.schema = d.Events()
+			return out, nil
+		}
 	}
-	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)
+	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 }
 
 // attach adds a worker to the subscription of the Consumer id of the Stream
 // stream for the tenant tn, or for every tenant with the zero Key, and
-// registers its dispatcher when it has none. Every shard can then have
-// events to deliver. After the engine stopped, the worker is detached.
-func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string, tn tenant.Key) *Worker {
+// registers its dispatcher when it has none. schedule is true for a
+// Schedule, whose ticks are on the Global Shard alone. Every shard of the
+// subscription can then have events to deliver. After the engine stopped,
+// the worker is detached.
+func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string, tn tenant.Key, schedule bool) *Worker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	sub, ok := e.subs[id][tn]
 	if !ok {
-		sub = &subscription{e: e, id: id, stream: stream, name: name, tenant: tn, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}}
+		sub = &subscription{e: e, id: id, stream: stream, name: name, tenant: tn, schedule: schedule, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}}
 		if e.ctx.Err() != nil {
 			return &Worker{sub: sub, closed: true, signal: make(chan struct{}, 1)}
 		}
@@ -729,7 +813,11 @@ func (e *consumerEngine) drop(id uint64) error {
 	e.mu.Unlock()
 	var err error
 	for _, sub := range subs {
-		err = errors.Join(err, sub.end(catalog.NotFound(catalog.ObjectConsumer, sub.name)))
+		objectType := catalog.ObjectConsumer
+		if sub.schedule {
+			objectType = catalog.ObjectSchedule
+		}
+		err = errors.Join(err, sub.end(catalog.NotFound(objectType, sub.name)))
 	}
 	return err
 }
@@ -836,8 +924,12 @@ func (sub *subscription) credits() uint64 {
 }
 
 // shards returns the shards of the events of sub: the shard of its tenant,
-// or every Data Shard for the subscription of every tenant.
+// the Global Shard for a Schedule, or every Data Shard for the subscription
+// of every tenant.
 func (sub *subscription) shards() ([]*shardUnit, error) {
+	if sub.schedule {
+		return []*shardUnit{sub.e.n.global}, nil
+	}
 	return sub.e.n.tenantShards(sub.tenant)
 }
 
@@ -981,6 +1073,7 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
 			OrderingKey: d.OrderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
+			HasTick: ev.HasTick, ScheduledAt: time.UnixMicro(ev.ScheduledAt).UTC(), Trigger: ev.Trigger,
 		})
 	}
 	if err := v.Close(); err != nil {
@@ -1062,7 +1155,7 @@ type LeaseKind uint8
 // The leases of Extend.
 const (
 	// LeaseDelivery is the deadline of a delivery in progress of a
-	// Consumer or a Queue.
+	// Consumer, a Queue, or a Schedule.
 	LeaseDelivery LeaseKind = iota + 1
 	// LeaseScheduled is the visible_at of a VISIBLE AFTER event of a Stream
 	// or a Queue.
@@ -1072,9 +1165,9 @@ const (
 // Lease is one lease that Extend extends.
 type Lease struct {
 	Kind LeaseKind
-	// Target is the name of the Consumer or the Queue of the delivery, or
-	// of the Stream or the Queue of the scheduled event: a name with its
-	// namespace, or a name in the namespace public.
+	// Target is the name of the Consumer, the Queue, or the Schedule of the
+	// delivery, or of the Stream or the Queue of the scheduled event: a name
+	// with its namespace, or a name in the namespace public.
 	Target string
 	// Tenant is the partition of the request: a tenant of a target with
 	// TENANT KEY, or the zero Key for a global target.
@@ -1102,7 +1195,7 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 	if err := n.router.CatchUpCatalog(ctx, minCatalog); err != nil {
 		return err
 	}
-	notFound, kinds, receiptKind := catalog.ObjectConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue}, keyspace.ReceiptDelivery
+	notFound, kinds, receiptKind := catalog.ObjectConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule}, keyspace.ReceiptDelivery
 	if l.Kind == LeaseScheduled {
 		notFound, kinds, receiptKind = catalog.ObjectStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, keyspace.ReceiptScheduled
 	}

@@ -56,6 +56,14 @@ type Schedule struct {
 	AnchorMicros int64
 }
 
+// noEvents is the definition of the events of every Schedule: its ticks
+// have no column and no tenant.
+var noEvents EventSchema
+
+// Events returns the definition of the ticks of s, which have no column and
+// no tenant. It is shared, so the caller does not change it.
+func (*Schedule) Events() *EventSchema { return &noEvents }
+
 // Object returns the kind and the ID of the Schedule.
 func (s *Schedule) Object() NameTarget { return NameTarget{Kind: KindSchedule, ID: s.ID} }
 

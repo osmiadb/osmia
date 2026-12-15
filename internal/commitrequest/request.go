@@ -158,6 +158,10 @@ type StreamEmit struct {
 	// Schedule is when the event becomes visible. The zero Schedule makes
 	// it visible at the commit.
 	Schedule Schedule
+	// TickAtCommit says that the event is a tick (Event.HasTick) whose
+	// scheduled time is the commit time: the Adjudicator sets its
+	// ScheduledAt to its emitted_at.
+	TickAtCommit bool
 }
 
 // Schedule is when the event of a StreamEmit becomes visible, and what a
@@ -221,6 +225,11 @@ type StreamLimits struct {
 	// they are settled or move to its DLQ. A Queue has no max_age and
 	// rejects an EMIT that a size limit has no room for.
 	IsQueue bool
+	// IsSchedule says that the Queue is a Schedule (IsQueue is then true):
+	// its events are ticks, with no tenant, no column, no ordering key, no
+	// name, no headers, and no schedule, and each event that the Stream
+	// takes is a tick.
+	IsSchedule bool
 }
 
 // StreamTruncate deletes the events of one tenant of a Stream, or the events

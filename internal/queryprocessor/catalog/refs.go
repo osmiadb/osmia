@@ -180,24 +180,27 @@ type StreamRef struct {
 }
 
 // ObjectType returns the type of the object of s, as an error names it:
-// STREAM, QUEUE, or CONSUMER.
+// STREAM, QUEUE, CONSUMER, or SCHEDULE.
 func (s StreamRef) ObjectType() string {
 	switch s.Kind {
 	case KindQueue:
 		return ObjectQueue
 	case KindConsumer:
 		return ObjectConsumer
-	case KindNamespace, KindTable, KindStream, KindType, KindSchedule:
+	case KindSchedule:
+		return ObjectSchedule
+	case KindNamespace, KindTable, KindStream, KindType:
 	}
 	return ObjectStream
 }
 
-// DeadLetters is the DLQ of one Consumer or one Queue, as one statement
-// reads it.
+// DeadLetters is the DLQ of one Consumer, one Queue, or one Schedule, as
+// one statement reads it.
 type DeadLetters struct {
-	// Kind is KindConsumer or KindQueue, ID the object ID of the Consumer or
-	// the Queue, and Stream the object ID of the Stream of its events: the
-	// Stream of a Consumer, and the Queue itself.
+	// Kind is KindConsumer, KindQueue, or KindSchedule, ID the object ID of
+	// the Consumer, the Queue, or the Schedule, and Stream the object ID of
+	// the Stream of its events: the Stream of a Consumer, and the Queue or
+	// the Schedule itself.
 	Kind   ObjectKind
 	ID     ObjectID
 	Stream ObjectID

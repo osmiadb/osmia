@@ -1079,6 +1079,12 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 		{"two limits of one stream", Request{StreamOps: []commitrequest.StreamOp{ok, bad(func(o *commitrequest.StreamEmit) { o.Limits.DropOldest = true })}}, "differ"},
 		{"a mutation of the state of the streams", Request{StreamOps: []commitrequest.StreamOp{ok}, Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.StreamShardStatsKey(1)}}}, "writes the state of the streams"},
 		{"no operation", Request{StreamOps: []commitrequest.StreamOp{nil}}, "the operations are the types"},
+		{"a tick to a stream", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.HasTick, o.Event.Trigger = true, logentry.TickManual })}}, "a tick: true"},
+		{"a schedule that is no queue", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Limits.IsSchedule = true })}}, "not a queue"},
+		{"a commit time of an event that is no tick", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.TickAtCommit = true })}}, "is no tick"},
+		{"a tick with a tenant", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) {
+			o.Limits.IsQueue, o.Limits.IsSchedule, o.Event.HasTick, o.Event.Trigger = true, true, true, logentry.TickManual
+		})}}, "a tick with a tenant"},
 	} {
 		if _, err := e.a.Commit(t.Context(), c.req); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: Commit error = %v, want one that says %q", c.name, err, c.want)

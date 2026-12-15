@@ -33,7 +33,10 @@ type catalogDelta struct {
 // The deletion of the definition of a Stream also deletes, on each Data
 // Shard, the keys of its events and of its counts, and drops it from the
 // Stream layer. The deletion of the definition of a Consumer also deletes,
-// on each Data Shard, the keys of its state.
+// on each Data Shard, the keys of its state, and the deletion of the
+// definition of a Queue or a Schedule both, with the state of the automatic
+// firing of a Schedule; the workers of the object end with
+// OBJECT_NOT_FOUND.
 type CatalogSyncer struct {
 	node *Node
 
@@ -110,9 +113,10 @@ func (s *CatalogSyncer) recordDelta(version logentry.LSN, mutations []logentry.M
 	return droppedConsumers, nil
 }
 
-// droppedObject returns the mutations that delete a Stream or a Consumer
-// from a Data Shard when key is the descriptor key of one in the state of
-// Meta, plus the Consumer's object ID when key is a Consumer descriptor.
+// droppedObject returns the mutations that delete a Stream, a Consumer, a
+// Queue, or a Schedule from a Data Shard when key is the descriptor key of
+// one in the state of Meta, plus the object ID of the workers to detach
+// when key is the descriptor of a Consumer, a Queue, or a Schedule.
 func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, uint64, error) {
 	if !bytes.HasPrefix(key, keys.Descriptor.Tag()) {
 		return nil, 0, nil
@@ -138,14 +142,17 @@ func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, uint64, 
 		consumerID = uint64(d.ID)
 	case *catalog.Queue:
 		consumerID = uint64(d.ID)
+	case *catalog.Schedule:
+		consumerID = uint64(d.ID)
 	}
 	return dropMutations(d), consumerID, nil
 }
 
 // dropMutations returns the mutations that delete the keys of the Stream,
-// the Consumer, or the Queue d from a Data Shard when its definition is
-// deleted, or none for another object. A Queue has the keys of a Stream and
-// of a Consumer, both with its object ID.
+// the Consumer, the Queue, or the Schedule d from a Data Shard when its
+// definition is deleted, or none for another object. A Queue has the keys
+// of a Stream and of a Consumer, both with its object ID, and a Schedule
+// also the state of its automatic firing.
 func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 	switch d := d.(type) {
 	case *catalog.Stream:
@@ -154,6 +161,9 @@ func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 		return consumerDropMutations(d.ID)
 	case *catalog.Queue:
 		return append(streamDropMutations(d.ID), consumerDropMutations(d.ID)...)
+	case *catalog.Schedule:
+		return slices.Concat(streamDropMutations(d.ID), consumerDropMutations(d.ID),
+			[]logentry.Mutation{logentry.TableDelete{Key: keyspace.ScheduleStateKey(uint64(d.ID))}})
 	}
 	return nil
 }
@@ -348,7 +358,8 @@ func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target log
 // version on the Data Shard sh. The ranges that the entry writes, which
 // decide the conflicts of the transactions of the shard, are the keys that
 // it puts and deletes and the ranges that it deletes, except the put of the
-// definition of a table, a Stream, a Queue, a Consumer, or a nominal type. A
+// definition of a table, a Stream, a Queue, a Consumer, a Schedule, or a
+// nominal type. A
 // transaction that used such a definition does not conflict with a change
 // of it: when the catalog changed after its snapshot, its commit builds its writes again with the new definitions, as
 // txn.Tx.BuildAgain says. The drop of a table deletes its definition, which
@@ -493,7 +504,8 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 
 // wakeUnpaused wakes the workers on the Data Shard sh of each Consumer and
 // Queue whose definition the entry at lsn, which changed the catalog of sh,
-// puts not paused. After a RESUME, the workers that are connected already
+// puts not paused, and of each Schedule whose definition it puts. After a
+// RESUME, the workers that are connected already
 // get the events that waited: no new event and no new credit wakes them.
 // The apply wakes them, because the caller of the sync can stop waiting
 // before sh applies the entry, and a RESUME sent again syncs nothing. A
@@ -514,8 +526,8 @@ func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error 
 	return nil
 }
 
-// unpausedDeliveries returns the IDs of the Consumers and the Queues whose
-// definitions mutations put not paused.
+// unpausedDeliveries returns the IDs of the Consumers, the Queues, and the
+// Schedules whose definitions mutations put not paused.
 func unpausedDeliveries(mutations []logentry.Mutation) ([]uint64, error) {
 	var ids []uint64
 	for _, m := range mutations {
@@ -538,20 +550,24 @@ func unpausedDeliveries(mutations []logentry.Mutation) ([]uint64, error) {
 	return ids, nil
 }
 
-// deliveryPaused reports whether d, the definition of a Consumer or a
-// Queue, is paused. ok is false for the definition of another object.
+// deliveryPaused reports whether d, the definition of a Consumer, a Queue,
+// or a Schedule, holds its deliveries. PAUSE SCHEDULE stops only the
+// automatic firing, so the ticks of a Schedule are never held. ok is false
+// for the definition of another object.
 func deliveryPaused(d catalog.Descriptor) (paused, ok bool) {
 	switch d := d.(type) {
 	case *catalog.Consumer:
 		return d.Paused, true
 	case *catalog.Queue:
 		return d.Paused, true
+	case *catalog.Schedule:
+		return false, true
 	}
 	return false, false
 }
 
 // isDefinition reports whether m puts the definition of a table, a Stream,
-// a Consumer, or a nominal type.
+// a Queue, a Consumer, a Schedule, or a nominal type.
 func isDefinition(m logentry.TablePut) (bool, error) {
 	if !bytes.HasPrefix(m.Key, keys.Descriptor.Tag()) {
 		return false, nil
@@ -565,7 +581,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 		return false, err
 	}
 	switch d.(type) {
-	case *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.NominalType:
+	case *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.Schedule, *catalog.NominalType:
 		return true, nil
 	}
 	return false, nil

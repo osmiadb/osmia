@@ -346,8 +346,8 @@ func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error)
 }
 
 // bareEvents fails with INVALID_REQUEST for the item name of FROM, which
-// names a Queue or a Consumer, of the kind kind: their events have a state
-// of delivery, which the table functions of the object read.
+// names a Queue, a Consumer, or a Schedule, of the kind kind: their events
+// have a state of delivery, which the table functions of the object read.
 func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reader) error {
 	_, nsName, _, err := lookupObject(name.Name, c)
 	if err != nil {
@@ -355,8 +355,12 @@ func bareEvents(name *syntax.TableName, kind catalog.ObjectKind, c catalog.Reade
 	}
 	full := nsName + "." + name.Name.Name.Name
 	objectType, word := catalog.ObjectQueue, "queue"
-	if kind == catalog.KindConsumer {
+	switch kind {
+	case catalog.KindConsumer:
 		objectType, word = catalog.ObjectConsumer, "consumer"
+	case catalog.KindSchedule:
+		objectType, word = catalog.ObjectSchedule, "schedule"
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType, catalog.KindQueue:
 	}
 	//msgcheck:allow the message and the metadata hold the kind and the name of an object, which the rule allows
 	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("FROM %s names the %s %s, whose events FROM does not read; read them with unsettled_events(%s) or dead_letters(%s)", name.Name.Name.Name, word, full, name.Name.Name.Name, name.Name.Name.Name),
@@ -531,6 +535,9 @@ var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.Async {
 		return nil, notBuilt("this server does not build EMIT ASYNC INTO")
+	}
+	if err := b.noScheduleEvents(s.Stream, "EMIT"); err != nil {
+		return nil, err
 	}
 	st, err := b.useEvents(s.Stream, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
@@ -750,6 +757,9 @@ func headersType() types.Type { return catalog.EventSystemColumns()[catalog.Head
 // The target is a Stream or a Queue whose events are in the partition of
 // the transaction. The receipt and the name take STRING.
 func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
+	if err := b.noScheduleEvents(s.Target, "CANCEL"); err != nil {
+		return nil, err
+	}
 	target, err := b.eventTarget(s.Target, "CANCEL", catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err

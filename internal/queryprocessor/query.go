@@ -717,6 +717,9 @@ func (q *queryRead) UseStream(catalog.ObjectID, string, string) {}
 // UseQueue records nothing, as UseStream.
 func (q *queryRead) UseQueue(catalog.ObjectID, string, string) {}
 
+// UseSchedule records nothing, as UseStream.
+func (q *queryRead) UseSchedule(catalog.ObjectID, string, string) {}
+
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, at the snapshot of the
 // query.
@@ -748,6 +751,12 @@ func (q *queryRead) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint
 
 // Emit emits no event, because a query writes nothing.
 func (q *queryRead) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+	q.wroteOnce()
+	return txn.Emitted{}, q.wrote()
+}
+
+// Trigger adds no tick, because a query writes nothing.
+func (q *queryRead) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	q.wroteOnce()
 	return txn.Emitted{}, q.wrote()
 }

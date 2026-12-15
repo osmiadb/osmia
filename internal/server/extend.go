@@ -12,9 +12,10 @@ import (
 )
 
 // Extend extends one lease outside a transaction: the deadline of a
-// delivery of the Consumer or the Queue delivery, or the visible_at of a
-// VISIBLE AFTER event of the Stream or the Queue scheduled, in the
-// partition of the field tenant. The node checks the target and the
+// delivery of the Consumer, the Queue, or the Schedule delivery, or the
+// visible_at of a VISIBLE AFTER event of the Stream or the Queue scheduled,
+// in the partition of the field tenant. A Schedule has no scheduled events,
+// so scheduled that names one fails with OBJECT_NOT_FOUND. The node checks the target and the
 // partition before the receipt, as node.Extend says. An empty receipt fails
 // with INVALID_VALUE, and a request that sets neither delivery nor
 // scheduled with INVALID_REQUEST.
@@ -33,7 +34,7 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	case *osmiav1.ExtendRequest_Scheduled:
 		lease.Kind, lease.Target = node.LeaseScheduled, t.Scheduled
 	default:
-		return nil, dberr.New(reasons.InvalidRequest, "ExtendRequest sets no target; set delivery to a consumer or a queue, or scheduled to a stream or a queue")
+		return nil, dberr.New(reasons.InvalidRequest, "ExtendRequest sets no target; set delivery to a consumer, a queue, or a schedule, or scheduled to a stream or a queue")
 	}
 	l, err := s.running()
 	if err != nil {

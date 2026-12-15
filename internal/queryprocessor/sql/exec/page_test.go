@@ -131,11 +131,15 @@ func (m *pageTestTxn) CatalogBytes() (int64, error)                            {
 func (m *pageTestTxn) TenantTypes() (int, error)                               { return 0, nil }
 func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)              {}
 func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string)               {}
+func (m *pageTestTxn) UseSchedule(catalog.ObjectID, string, string)            {}
 func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }
 func (m *pageTestTxn) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+	return txn.Emitted{}, nil
+}
+func (m *pageTestTxn) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
 func (m *pageTestTxn) NameReceipt(keyspace.Receipt) error { return nil }

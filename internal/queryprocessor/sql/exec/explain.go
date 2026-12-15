@@ -30,6 +30,8 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 		useEvents(tx, of.Stream)
 	case *plan.Cancel:
 		useTarget(tx, of.Target)
+	case *plan.TriggerSchedule:
+		tx.UseSchedule(of.Schedule.ID, of.Schedule.Schema, of.Schedule.Object)
 	case *plan.TruncateStream:
 		useEvents(tx, of.Stream)
 	case *plan.TruncateQueue:

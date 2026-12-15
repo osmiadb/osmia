@@ -193,12 +193,16 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 	return n, rows, err
 }
 
-// deadLetterOwner returns the Consumer or the Queue of the DLQ d, as the
-// transaction names it.
+// deadLetterOwner returns the Consumer, the Queue, or the Schedule of the
+// DLQ d, as the transaction names it.
 func deadLetterOwner(d bind.DeadLetters) txn.DeadLetterOwner {
 	objectType := catalog.ObjectConsumer
-	if d.Kind == catalog.KindQueue {
+	switch d.Kind {
+	case catalog.KindQueue:
 		objectType = catalog.ObjectQueue
+	case catalog.KindSchedule:
+		objectType = catalog.ObjectSchedule
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
 	}
 	return txn.DeadLetterOwner{ID: d.ID, Stream: d.Stream, ObjectType: objectType, Name: d.Name}
 }

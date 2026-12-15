@@ -35,11 +35,12 @@ func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.V
 	return err
 }
 
-// unsettledOwner returns the Consumer or the Queue whose unsettled events
-// the scan n reads.
+// unsettledOwner returns the Consumer, the Queue, or the Schedule whose
+// unsettled events the scan n reads.
 func unsettledOwner(n *plan.UnsettledScan) access.UnsettledOwner {
 	s := n.Source
-	return access.UnsettledOwner{ID: s.ID, Stream: s.Stream, Queue: s.Kind == catalog.KindQueue, Events: s.Events}
+	ticks := s.Kind == catalog.KindSchedule
+	return access.UnsettledOwner{ID: s.ID, Stream: s.Stream, Queue: s.Kind == catalog.KindQueue || ticks, Ticks: ticks, Events: s.Events}
 }
 
 // unsettledStates are the values of _state of the unsettled events.

@@ -350,8 +350,10 @@ type deadLetterReader struct {
 	consumer uint64
 	tenant   keyspace.Tenant
 	index    DeadLetterIndex
-	// cols are the columns of the EventSchema of the events.
-	cols []catalog.Column
+	// cols are the columns of the EventSchema of the events, and ticks is
+	// true for the DLQ of a Schedule, whose events are ticks.
+	cols  []catalog.Column
+	ticks bool
 	// key, at, id, and d are the key in the DLQ, the dead_lettered_at, the
 	// event ID, and the value of the event of the last call of size.
 	key []byte
@@ -363,7 +365,7 @@ type deadLetterReader struct {
 // newDeadLetterReader returns the reader of the keys of the index index of
 // the DLQ of d for the tenant kt.
 func newDeadLetterReader(tx StreamReader, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, index DeadLetterIndex) *deadLetterReader {
-	return &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.Stream), consumer: uint64(d.ID), tenant: kt, index: index, cols: d.Events.Columns}
+	return &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.Stream), consumer: uint64(d.ID), tenant: kt, index: index, cols: d.Events.Columns, ticks: d.Kind == catalog.KindSchedule}
 }
 
 // size reads the event of the key key of the index of r, whose value is
@@ -449,7 +451,7 @@ func (r *deadLetterReader) values() ([]types.Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("the event %d moved to the DLQ with the reason %d, which has no name", e.Seq, r.d.Reason)
 	}
-	return EventValues(e, r.cols,
+	return ownerEventValues(e, r.ticks, r.cols,
 		types.TimestampValue(at),
 		types.StringValue(reason),
 		types.Uint64Value(r.d.DeliverCount),

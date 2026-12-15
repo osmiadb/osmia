@@ -57,21 +57,23 @@ func (kindBinders) TruncateStream(statements.Kind) bindFunc {
 func (kindBinders) TruncateQueue(statements.Kind) bindFunc {
 	return typed((*binder).bindTruncateQueue)
 }
-func (kindBinders) TriggerSchedule(statements.Kind) bindFunc { return unbuilt }
-func (kindBinders) PurgeTenant(statements.Kind) bindFunc     { return typed((*binder).bindPurgeTenant) }
-func (kindBinders) CreateSchema(statements.Kind) bindFunc    { return typed((*binder).bindCreateSchema) }
-func (kindBinders) DropSchema(statements.Kind) bindFunc      { return typed((*binder).bindDropSchema) }
-func (kindBinders) CreateType(statements.Kind) bindFunc      { return typed((*binder).bindCreateType) }
-func (kindBinders) DropType(statements.Kind) bindFunc        { return typed((*binder).bindDropType) }
-func (kindBinders) CreateTable(statements.Kind) bindFunc     { return typed((*binder).bindCreateTable) }
-func (kindBinders) AlterTable(statements.Kind) bindFunc      { return typed((*binder).bindAlterTable) }
-func (kindBinders) DropTable(statements.Kind) bindFunc       { return typed((*binder).bindDropTable) }
-func (kindBinders) CreateStream(statements.Kind) bindFunc    { return typed((*binder).bindCreateStream) }
-func (kindBinders) AlterStream(statements.Kind) bindFunc     { return typed((*binder).bindAlterStream) }
-func (kindBinders) DropStream(statements.Kind) bindFunc      { return typed((*binder).bindDropStream) }
-func (kindBinders) CreateQueue(statements.Kind) bindFunc     { return typed((*binder).bindCreateQueue) }
-func (kindBinders) AlterQueue(statements.Kind) bindFunc      { return typed((*binder).bindAlterQueue) }
-func (kindBinders) DropQueue(statements.Kind) bindFunc       { return typed((*binder).bindDropQueue) }
+func (kindBinders) TriggerSchedule(statements.Kind) bindFunc {
+	return typed((*binder).bindTriggerSchedule)
+}
+func (kindBinders) PurgeTenant(statements.Kind) bindFunc  { return typed((*binder).bindPurgeTenant) }
+func (kindBinders) CreateSchema(statements.Kind) bindFunc { return typed((*binder).bindCreateSchema) }
+func (kindBinders) DropSchema(statements.Kind) bindFunc   { return typed((*binder).bindDropSchema) }
+func (kindBinders) CreateType(statements.Kind) bindFunc   { return typed((*binder).bindCreateType) }
+func (kindBinders) DropType(statements.Kind) bindFunc     { return typed((*binder).bindDropType) }
+func (kindBinders) CreateTable(statements.Kind) bindFunc  { return typed((*binder).bindCreateTable) }
+func (kindBinders) AlterTable(statements.Kind) bindFunc   { return typed((*binder).bindAlterTable) }
+func (kindBinders) DropTable(statements.Kind) bindFunc    { return typed((*binder).bindDropTable) }
+func (kindBinders) CreateStream(statements.Kind) bindFunc { return typed((*binder).bindCreateStream) }
+func (kindBinders) AlterStream(statements.Kind) bindFunc  { return typed((*binder).bindAlterStream) }
+func (kindBinders) DropStream(statements.Kind) bindFunc   { return typed((*binder).bindDropStream) }
+func (kindBinders) CreateQueue(statements.Kind) bindFunc  { return typed((*binder).bindCreateQueue) }
+func (kindBinders) AlterQueue(statements.Kind) bindFunc   { return typed((*binder).bindAlterQueue) }
+func (kindBinders) DropQueue(statements.Kind) bindFunc    { return typed((*binder).bindDropQueue) }
 func (kindBinders) CreateConsumer(statements.Kind) bindFunc {
 	return typed((*binder).bindCreateConsumer)
 }

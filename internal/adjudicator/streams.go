@@ -534,6 +534,14 @@ func checkEmit(e commitrequest.StreamEmit) error {
 		return errors.New("which has a limit that is not more than 0")
 	case l.IsQueue && (l.HasMaxAge || l.DropOldest):
 		return errors.New("which is a queue with max_age or DROP_OLDEST")
+	case l.IsSchedule && !l.IsQueue:
+		return errors.New("which is a schedule and not a queue")
+	case l.IsSchedule != e.Event.HasTick:
+		return fmt.Errorf("an event that is a tick: %v, to a stream that is a schedule: %v", e.Event.HasTick, l.IsSchedule)
+	case e.TickAtCommit && !e.Event.HasTick:
+		return errors.New("an event that takes the commit time as its scheduled time, and is no tick")
+	case l.IsSchedule && (e.Event.HasTenant || e.Event.HasOrderingKey || e.Event.HasName || len(e.Event.Headers) > 0 || len(e.Event.Payload) > 0 || s.Kind != commitrequest.ScheduleNone):
+		return errors.New("a tick with a tenant, an ordering key, a name, headers, columns, or a schedule")
 	case e.Event.Size() > math.MaxUint32:
 		return fmt.Errorf("an event of %d bytes, more than %d", e.Event.Size(), uint64(math.MaxUint32))
 	case s.Kind > commitrequest.ScheduleAfter:
@@ -1876,6 +1884,18 @@ func (r *streamRun) visibleAt(sch commitrequest.Schedule) (int64, bool, error) {
 	return r.now, false, nil
 }
 
+// limitsKind returns the kind of the object of the events whose limits are
+// l, as the message and the metadata of an error name it.
+func limitsKind(l commitrequest.StreamLimits) (kind, objectType string) {
+	switch {
+	case l.IsSchedule:
+		return "schedule", "SCHEDULE"
+	case l.IsQueue:
+		return "queue", "QUEUE"
+	}
+	return "stream", "STREAM"
+}
+
 // emit adds the event of e, after it makes room for it within the limits of
 // its stream. It fails with NAMED_EVENT_EXISTS when e has a name that a
 // scheduled event of its tenant has, unless e ignores the conflict, with
@@ -1888,18 +1908,15 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	if !r.shardStats(s) || !r.streamEnd(s) {
 		return nil
 	}
-	if _, queue := queueOf(r.set, s.id); queue != e.Limits.IsQueue {
-		return fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, e.Limits.IsQueue, queue)
+	if c, queue := queueOf(r.set, s.id); queue != e.Limits.IsQueue || c.Limits.IsSchedule != e.Limits.IsSchedule {
+		return fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule)
 	}
 	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
 	t, ok := r.tenant(s, tenant)
 	if !ok {
 		return nil
 	}
-	kind, objectType := "stream", "STREAM"
-	if e.Limits.IsQueue {
-		kind, objectType = "queue", "QUEUE"
-	}
+	kind, objectType := limitsKind(e.Limits)
 	//msgcheck:allow the type and the name of an object are allowed in an error
 	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, e.Name)}
 	ev := e.Event
@@ -1972,6 +1989,9 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		return fmt.Errorf("stream %d has given every position of the stream layer", s.id)
 	}
 	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, visibleAt
+	if e.TickAtCommit {
+		ev.ScheduledAt = r.now
+	}
 	record, err := logentry.EncodeStreamEvent(ev)
 	if err != nil {
 		return err

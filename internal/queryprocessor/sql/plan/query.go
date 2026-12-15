@@ -160,7 +160,7 @@ func switchSelect(s *bind.Select) *Select {
 		root, page := selectRoot(&q, s.Paginated)
 		sw.Branches[i] = SwitchBranchPlan{Label: br.Label, Root: root, Page: page}
 	}
-	return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Switch: sw}
+	return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Switch: sw, ExcludingFenced: s.ExcludingFenced}
 }
 
 // pagedRoot returns the node of the rows of the paginated top-level query q

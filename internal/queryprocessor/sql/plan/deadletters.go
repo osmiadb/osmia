@@ -40,8 +40,10 @@ type DeadLetterKeys struct {
 	// event ID.
 	Lower, Upper []scanplan.Bound[*bind.Expr]
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
-	// every tenant to the DLQ of one tenant, or nil.
-	Tenant *bind.Expr
+	// every tenant to the DLQ of one tenant, or nil. Tenants is the
+	// TenantRange of a read of every tenant, or nil.
+	Tenant  *bind.Expr
+	Tenants *TenantRange
 }
 
 // deadLetterKeys returns the values of the terms conds of WHERE that narrow
@@ -52,6 +54,7 @@ func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLet
 	if d.Every {
 		if slot := tenantSlot(d.Events, len(d.DeadLetterColumns())); slot >= 0 {
 			k.Tenant = streamKey(conds, place, slot)
+			k.Tenants = tenantRange(conds, place, place.Offset+slot)
 		}
 	}
 	if k.EventID = streamKey(conds, place, catalog.EventIDColumn); k.EventID != nil {

@@ -63,6 +63,9 @@
 // columnar projection of the table from its .cpart files, and the other
 // rows from the KV Store, with the reads of a scan of the KV Store
 // (colscan.go).
+//
+// A read of every tenant of a CROSS TENANT query leaves out the fenced
+// tenants that the reader gives it (fences.go).
 package access
 
 import (

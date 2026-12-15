@@ -145,6 +145,8 @@ type UnsettledRange struct {
 	SeqLower, SeqUpper       uint64
 	HasDueLower, HasDueUpper bool
 	DueLower, DueUpper       int64
+	// Fenced holds the tenants that a read of every tenant leaves out.
+	Fenced FencedSet
 }
 
 // takes reports whether rng takes an event in the state state: an event in
@@ -243,6 +245,10 @@ func ScanUnsettled(tx StreamReader, acct *account.Statement, o UnsettledOwner, e
 		span, err := keyspace.ConsumerStateSpan(id, t.Scope())
 		if err != nil {
 			return PageScanResult{}, err
+		}
+		if rng.Fenced.Fenced(t) {
+			from = span.End
+			continue
 		}
 		if err := p.tenant(tx, acct, o, t, rng, opts, fn); err != nil {
 			if errors.Is(err, errPageStop) {

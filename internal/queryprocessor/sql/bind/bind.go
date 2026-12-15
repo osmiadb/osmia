@@ -217,6 +217,11 @@ type Select struct {
 	Nested
 	// Paginated is true when bound for a paginated request (page_size > 0).
 	Paginated bool
+	// ExcludingFenced is true for a CROSS TENANT EXCLUDING FENCED query,
+	// whose reads of every tenant leave out the fenced tenants. The reads
+	// of every tenant of a CROSS TENANT query without it fail when they
+	// would read a fenced tenant.
+	ExcludingFenced bool
 }
 
 // SortKey is an item of ORDER BY. NullsFirst is true when NULL comes

@@ -40,9 +40,9 @@ type TenantFold struct {
 	// WHERE.
 	Filter []*bind.Expr
 	// Tenant holds the conditions of WHERE on the tenant column, for a scan
-	// of the rows of every tenant, or is nil. Equal holds the conditions of
-	// '=' and of IN with a list. The conditions read no column of the table.
-	Tenant *Column
+	// of the rows of every tenant, or is nil. The conditions read no column
+	// of the table.
+	Tenant *TenantRange
 }
 
 // tenantConstant reports whether x has one value for each tenant in a scan
@@ -109,17 +109,7 @@ func tenantFold(t *bind.Table, at Place, conds []*bind.Expr) *TenantFold {
 		}
 	}
 	if t.EveryTenant() {
-		if c := conditionsOf(conds, t, at).byColumn[f.TenantPos]; c != nil {
-			tc := &Column{Lower: c.Lower, Upper: c.Upper}
-			for _, xs := range c.Equal {
-				if xs != nil {
-					tc.Equal = append(tc.Equal, xs)
-				}
-			}
-			if len(tc.Equal)+len(tc.Lower)+len(tc.Upper) > 0 {
-				f.Tenant = tc
-			}
-		}
+		f.Tenant = tenantRange(conds, at, at.Offset+f.TenantPos)
 	}
 	return f
 }

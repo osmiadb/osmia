@@ -55,8 +55,10 @@ type StreamScan struct {
 	Lower, Upper []scanplan.Bound[*bind.Expr]
 	Key          *bind.Expr
 	// Tenant is the value of the column of TENANT KEY that narrows a read of
-	// every tenant to the events of one tenant, or nil.
-	Tenant *bind.Expr
+	// every tenant to the events of one tenant, or nil. Tenants is the
+	// TenantRange of a read of every tenant, or nil.
+	Tenant  *bind.Expr
+	Tenants *TenantRange
 }
 
 // Inputs returns no node.
@@ -101,6 +103,7 @@ func buildStreamScan(s bind.Stream, scheduled bool, at int, where *bind.Expr, pl
 		if slot < 0 {
 			return scan
 		}
+		scan.Tenants = tenantRange(conds, place, place.Offset+slot)
 		if scan.Tenant = streamKey(conds, place, slot); scan.Tenant == nil {
 			return scan
 		}

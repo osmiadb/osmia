@@ -28,6 +28,7 @@
 //   - cover.go: the columns that a scan gives.
 //   - stream.go: the scan of a Stream, and the choice of its index and
 //     range.
+//   - tenant_range.go: the tenants that a read of every tenant reads.
 //   - group.go: GROUP BY and HAVING. distinct.go: DISTINCT.
 //   - union.go: UNION.
 //   - node.go: the nodes that no area owns.
@@ -67,13 +68,15 @@ type Select struct {
 	// has no Root and no Page: each branch of Switch has its own, and a run
 	// takes the plan of one branch with Branch.
 	Switch *SwitchPlan
+	// ExcludingFenced is true for a CROSS TENANT EXCLUDING FENCED query.
+	ExcludingFenced bool
 }
 
 // Branch returns the plan of the SELECT s with ORDER BY SWITCH that takes
 // the branch i: a SELECT without Switch, with the subplans of s.
 func (s *Select) Branch(i int) *Select {
 	br := s.Switch.Branches[i]
-	return &Select{Subplans: s.Subplans, Columns: s.Columns, Root: br.Root, Page: br.Page}
+	return &Select{Subplans: s.Subplans, Columns: s.Columns, Root: br.Root, Page: br.Page, ExcludingFenced: s.ExcludingFenced}
 }
 
 // Runs returns the plans that a run of the SELECT s can take: s itself, or
@@ -269,7 +272,7 @@ func build(s bind.Statement) Plan {
 		if s.Switch != nil {
 			return switchSelect(s)
 		}
-		out := &Select{Subplans: nested(s.Nested), Columns: s.Columns}
+		out := &Select{Subplans: nested(s.Nested), Columns: s.Columns, ExcludingFenced: s.ExcludingFenced}
 		out.Root, out.Page = selectRoot(&s.Query, s.Paginated)
 		return out
 	case *bind.Explain:

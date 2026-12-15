@@ -33,15 +33,27 @@ func init() { register((*run).streamScan) }
 
 // streamScan runs the StreamScan n: it reads the events of its Stream in
 // the range that the values of its bounds give for the row left of the
-// items of FROM before it, and passes each event as a row. A bound whose
+// items of FROM before it, and passes each event as a row. A read of every
+// tenant checks the fences of the tenants first, and leaves the fenced
+// tenants out (fenced_tenants.go). A bound whose
 // value is NULL leaves no event, and a bound whose evaluation fails, or
 // whose value has another type than its column, narrows nothing: the
 // statement then evaluates its term on each event.
 func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, out emit) error {
+	var fenced access.FencedSet
+	if n.Stream.Every {
+		every, kt, _ := streamTenant(n, left, env)
+		var ok bool
+		var err error
+		if fenced, ok, err = r.eventTenants(n.Stream.Events, n.Tenants, left, env, every, kt); err != nil || !ok {
+			return err
+		}
+	}
 	rng, ok, err := streamRange(n, left, env)
 	if err != nil || !ok {
 		return err
 	}
+	rng.Fenced = fenced
 	err = r.scanEvents(n, rng, func(values []types.Value) error {
 		more, err := out(values, account.ValuesMemorySize(values))
 		switch {
@@ -76,31 +88,15 @@ func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(val
 // by name or by event ID whose evaluation fails or whose value has another
 // type than its column.
 func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng access.StreamRange, ok bool, err error) {
-	s := n.Stream
-	rng.Index = n.Index
+	every, kt, ok := streamTenant(n, left, env)
 	switch {
-	case s.Every && n.Tenant != nil:
-		v, err := n.Tenant.Eval(left, env)
-		if err != nil {
-			return access.StreamRange{Every: true}, true, nil
-		}
-		if v.IsNull() {
-			return rng, false, nil
-		}
-		typeID := uint64(s.Events.TenantType)
-		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
-		if err != nil {
-			return rng, false, nil
-		}
-		id, _ := tn.Get()
-		rng.Tenant = keyspace.ForTenant(typeID, id)
-	case s.Every:
+	case !ok:
+		return rng, false, nil
+	case every:
 		return access.StreamRange{Every: true}, true, nil
-	default:
-		if id, ok := s.Tenant.Get(); ok {
-			rng.Tenant = keyspace.ForTenant(s.Tenant.TypeID(), id)
-		}
 	}
+	rng.Index = n.Index
+	rng.Tenant = kt
 	if n.Key != nil {
 		v, err := n.Key.Eval(left, env)
 		switch {
@@ -143,6 +139,36 @@ func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng acc
 		}
 	}
 	return rng, true, nil
+}
+
+// streamTenant returns the tenant whose events the scan n reads for the
+// row left, or every true for a read of every tenant, as ownerTenant says.
+// A Stream with no tenant gives no tenant.
+func streamTenant(n *plan.StreamScan, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+	s := n.Stream
+	switch {
+	case s.Every && n.Tenant != nil:
+		v, err := n.Tenant.Eval(left, env)
+		if err != nil {
+			return true, keyspace.Tenant{}, true
+		}
+		if v.IsNull() {
+			return false, keyspace.Tenant{}, false
+		}
+		typeID := uint64(s.Events.TenantType)
+		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
+		if err != nil {
+			return false, keyspace.Tenant{}, false
+		}
+		id, _ := tn.Get()
+		return false, keyspace.ForTenant(typeID, id), true
+	case s.Every:
+		return true, keyspace.Tenant{}, true
+	}
+	if id, has := s.Tenant.Get(); has {
+		return false, keyspace.ForTenant(s.Tenant.TypeID(), id), true
+	}
+	return false, keyspace.Tenant{}, true
 }
 
 // indexValue is a value of an index of a Stream or a Queue: a sequence

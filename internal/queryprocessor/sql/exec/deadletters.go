@@ -23,17 +23,20 @@ func init() { register((*run).deadLetterScan) }
 // deadLetterScan runs the DeadLetterScan n: it reads the events of the DLQ
 // of its Consumer or Queue, of the tenant of the read, in the range that its
 // keys give for the row left, and passes each event as a row. The read has
-// the scan as its source.
+// the scan as its source. A read of every tenant checks the fences of the
+// tenants first, and leaves the fenced tenants out (fenced_tenants.go).
 func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types.Value, out emit) error {
-	every, kt, ok := deadLetterTenant(n, left, env)
-	if !ok {
-		return nil
+	every, kt, tenantOK := deadLetterTenant(n, left, env)
+	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
+	if err != nil || !ok || !tenantOK {
+		return err
 	}
 	rng, ok := deadLetterRange(n.Keys, left, env)
 	if !ok {
 		return nil
 	}
-	err := access.ScanDeadLetters(r.tx, n, r.acct, n.Source.DeadLetters, every, kt, rng, func(values []types.Value) error {
+	rng.Fenced = fenced
+	err = access.ScanDeadLetters(r.tx, n, r.acct, n.Source.DeadLetters, every, kt, rng, func(values []types.Value) error {
 		more, err := out(values, access.ValuesSize(values))
 		switch {
 		case err != nil:

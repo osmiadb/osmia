@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -65,7 +66,9 @@ func sizedError(n int) *dberr.Error {
 // errors of the list, with the reasons and the metadata fields of the list.
 // An error that is not of the list is a defect in the DB: the client gets
 // INTERNAL with the trace ID of the request, and the log gets the line
-// internal_error with the details.
+// internal_error with the details. An error that halt.Fatal reports, such as
+// committed data that could not be read correctly, stops the process through
+// d.Halt instead, so its line is the last line of the log.
 func errorsInterceptor(d Deps) connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
@@ -76,6 +79,9 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 			}
 			if err == nil {
 				return nil
+			}
+			if halt.Fatal(err) {
+				err = d.Halt.Stop(ctx, err)
 			}
 			traceID, _ := logging.TraceID(ctx)
 			if ce, ok := errors.AsType[*connect.Error](err); ok && ce.Code() == connect.CodeUnimplemented {

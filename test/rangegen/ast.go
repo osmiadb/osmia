@@ -1186,8 +1186,12 @@ func shadowKeysCombined(n *BMNode) bool {
 // whereShadowIndexOrder mirrors plan.whereIndexOrder: the scalar index of
 // the first column of order orders a Priority 2 scan when ORDER BY is that
 // column alone, or, paginated, that column and the rest of the primary key.
+// The primary key orders a non-paginated scan by its first column.
 func whereShadowIndexOrder(t *TableDef, order []SortKey, paginated bool) (ix IndexDef, pkDesc, ok bool) {
 	if len(order) == 0 || order[0].Col < 0 || !paginated && len(order) != 1 {
+		return ix, false, false
+	}
+	if _, byPK := matchesShadowPKPrefix(t, order, false); !paginated && byPK {
 		return ix, false, false
 	}
 	ix, ok = t.BitmapIndexOn(order[0].Col)
@@ -1421,26 +1425,16 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 		BMWhere: bm,
 	}
 	if len(order) > 0 && order[0].Col >= 0 {
-		ix, pkDesc, indexed := whereShadowIndexOrder(t, order, paginated)
-		if paginated && indexed {
+		// Any order that neither an index nor the primary key gives leaves
+		// BMOrderCols empty, and a Sort or a heap page orders the rows.
+		if ix, pkDesc, indexed := whereShadowIndexOrder(t, order, paginated); indexed {
 			sp.BMOrderCols = []IndexDef{ix}
 			sp.BMOrderKeys = []SortKey{order[0]}
 			sp.OrderPKDesc = pkDesc
 			sp.KeyOrdered = true
-		}
-		if !sp.KeyOrdered {
-			if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
-				sp.OrderByPK = true
-				sp.OrderPKDesc = pkDesc
-				sp.KeyOrdered = true
-			}
-		}
-		// Only ORDER BY <indexed scalar> alone orders a non-paginated scan
-		// by its index: any other order leaves BMOrderCols empty, and a Sort
-		// or a heap page orders the rows.
-		if !sp.KeyOrdered && indexed {
-			sp.BMOrderCols = []IndexDef{ix}
-			sp.BMOrderKeys = []SortKey{order[0]}
+		} else if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
+			sp.OrderByPK = true
+			sp.OrderPKDesc = pkDesc
 			sp.KeyOrdered = true
 		}
 	}

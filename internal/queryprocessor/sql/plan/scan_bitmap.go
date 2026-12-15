@@ -98,9 +98,13 @@ func indexOrderCol(bm bitmapCol, pos int, k bind.SortKey) scanplan.OrderCol[*Sca
 // the order of order, and the direction of the primary key that breaks the
 // ties of the index: ORDER BY <column>, <rest of the primary key> for a
 // paginated scan, and ORDER BY <column> alone for another. ok is false for
-// any other order.
+// any other order, and for a non-paginated ORDER BY of the first column of
+// the primary key, which the scan gives in the order of the primary key.
 func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) (oc scanplan.OrderCol[*ScanRead], pkDesc, ok bool) {
 	if len(order) == 0 || !paginated && len(order) != 1 {
+		return oc, false, false
+	}
+	if _, byPK := matchesPKPrefix(order, t.Def, at, false); !paginated && byPK {
 		return oc, false, false
 	}
 	pos, ok := directColPos(order[0].Value, t, at)
@@ -127,27 +131,21 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	if attachCrossLinkOrder(t, bp, order, paginated, at, bmCols) {
 		return
 	}
-	oc, pkDesc, indexed := whereIndexOrder(t, order, paginated, at, bmCols)
-	// Subcase B (paginated): ORDER BY <indexed scalar>, <remaining PK...>.
-	if paginated && indexed {
+	// Subcase B: ORDER BY <indexed scalar>, <remaining PK...> when
+	// paginated, ORDER BY <indexed scalar> alone otherwise.
+	if oc, pkDesc, ok := whereIndexOrder(t, order, paginated, at, bmCols); ok {
 		bp.OrderBy, bp.OrderPKDesc, bp.KeyOrdered = []scanplan.OrderCol[*ScanRead]{oc}, pkDesc, true
 		return
 	}
-	// Subcase C (paginated and non-paginated): uniform-direction PRIMARY KEY
-	// prefix (all PK columns when paginated, 1+ leading PK columns when
-	// non-paginated).
+	// Subcase C: uniform-direction PRIMARY KEY prefix (all PK columns when
+	// paginated, 1+ leading PK columns when non-paginated). Any other order
+	// leaves OrderBy empty: a Sort or a heap page above the scan orders the
+	// rows that the scan gives, so the scan reads no value of an index of
+	// ORDER BY for them.
 	if pkDesc, ok := matchesPKPrefix(order, t.Def, at, paginated); ok {
 		bp.OrderByPK = true
 		bp.OrderPKDesc = pkDesc
 		bp.KeyOrdered = true
-		return
-	}
-	// Subcase D (non-paginated): ORDER BY <indexed scalar> alone. Any other
-	// order leaves OrderBy empty: a Sort or a heap page above the scan
-	// orders the rows that the scan gives, so the scan reads no value of an
-	// index of ORDER BY for them.
-	if indexed {
-		bp.OrderBy, bp.KeyOrdered = []scanplan.OrderCol[*ScanRead]{oc}, true
 	}
 }
 

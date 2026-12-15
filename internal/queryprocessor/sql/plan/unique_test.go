@@ -346,3 +346,42 @@ func TestAnOrderThatNoIndexGivesLeavesTheReadToWhere(t *testing.T) {
 		}
 	}
 }
+
+// A scan that is not paginated gives its rows by the first column of the
+// primary key in the order of the primary key, not of the index of that
+// column. Such an order uses no index, and the keys of WHERE choose the
+// read: a UNIQUE constraint reads alone by its equality or its range.
+func TestAnOrderByTheFirstColumnOfThePrimaryKeyLeavesTheReadToWhere(t *testing.T) {
+	tbl := catalog.NewTable(14)
+	for _, c := range []catalog.Column{
+		{Name: "a", Type: types.Of(types.Int64)},
+		{Name: "b", Type: types.Of(types.Int64)},
+		{Name: "u", Type: nullable(t, types.Of(types.Int64))},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddUnique("uq_u", []catalog.ColumnID{3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(1); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"SELECT * FROM t WHERE u IN (1, 2) ORDER BY a",
+		"SELECT * FROM t WHERE u > 5 ORDER BY a",
+		"SELECT * FROM t WHERE u > 5 ORDER BY a DESC",
+	} {
+		p := planOf(t, tbl, sql, nil)
+		if got, want := formatReads(Reads(p)), "TABLE public.t UNIQUE uq_u (u)"; got != want {
+			t.Errorf("Reads(%q) = %q, want %q", sql, got, want)
+		}
+		if bp := Scans(p)[0].Bitmap; bp != nil {
+			t.Errorf("%s reads by the bitmap plan %+v, want the range of uq_u", sql, bp)
+		}
+	}
+}

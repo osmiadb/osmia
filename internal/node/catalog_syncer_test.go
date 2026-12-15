@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"slices"
 	"testing"
-	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -333,46 +332,44 @@ func TestDropMutations(t *testing.T) {
 	}
 }
 
-// The sync of a catalog resumes a Consumer only when the definition that it
-// puts is not paused, and the definition that the shard has is: a new
-// definition, a definition that stays paused, and one that stays active
-// resume nothing.
-func TestTheSyncResumesTheConsumersThatWerePaused(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := testStream()
-		def.ID = createStream(t, n, "jobs", *def)
-		active := consumerDef()
-		paused := consumerDef()
-		paused.Paused, paused.PausedAtMicros = true, 1
-		ids := map[string]catalog.ObjectID{
-			"active": createConsumer(t, n, "active", def, "jobs", active),
-			"paused": createConsumer(t, n, "paused", def, "jobs", paused),
-			"held":   createConsumer(t, n, "held", def, "jobs", paused),
-		}
-		put := func(name string, c catalog.Consumer) logentry.Mutation {
-			c.ID, c.Stream, c.StreamSchema, c.StreamName = ids[name], def.ID, catalog.PublicName, "jobs"
-			value, err := catalog.EncodeDescriptor(&c)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return logentry.TablePut{Key: catalog.DescriptorKey(c.ID), Value: value}
-		}
-		fresh := active
-		fresh.ID, fresh.Stream, fresh.StreamSchema, fresh.StreamName = 999, def.ID, catalog.PublicName, "jobs"
-		value, err := catalog.EncodeDescriptor(&fresh)
+// The definitions that an entry puts not paused are those of the Consumers
+// and the Queues whose definitions are not paused: not one that is paused,
+// not the definition of another object, and not another key.
+func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
+	put := func(d catalog.Descriptor) logentry.Mutation {
+		value, err := catalog.EncodeDescriptor(d)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := resumedDeliveries(n.global, []logentry.Mutation{
-			put("active", active), put("paused", active), put("held", paused),
-			logentry.TablePut{Key: catalog.DescriptorKey(999), Value: value},
-		})
-		if err != nil {
-			t.Fatal(err)
+		return logentry.TablePut{Key: catalog.DescriptorKey(d.Object().ID), Value: value}
+	}
+	stream := testStream()
+	stream.ID = 1
+	consumer := func(id catalog.ObjectID, paused bool) *catalog.Consumer {
+		c := consumerDef()
+		c.ID, c.Stream, c.StreamSchema, c.StreamName = id, stream.ID, catalog.PublicName, "jobs"
+		if paused {
+			c.Paused, c.PausedAtMicros = true, 1
 		}
-		if want := []uint64{uint64(ids["paused"])}; !slices.Equal(got, want) {
-			t.Fatalf("resumedDeliveries = %v, want %v", got, want)
+		return &c
+	}
+	queue := func(id catalog.ObjectID, paused bool) *catalog.Queue {
+		q := testQueueDef()
+		q.ID = id
+		if paused {
+			q.Paused, q.PausedAtMicros = true, 1
 		}
+		return &q
+	}
+	got, err := unpausedDeliveries([]logentry.Mutation{
+		put(stream), put(consumer(2, false)), put(consumer(3, true)), put(queue(4, false)), put(queue(5, true)),
+		logentry.TablePut{Key: catalog.IDCounterKey(), Value: []byte{1}},
+		logentry.TableDelete{Key: catalog.DescriptorKey(6)},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []uint64{2, 4}; !slices.Equal(got, want) {
+		t.Fatalf("unpausedDeliveries = %v, want %v", got, want)
+	}
 }

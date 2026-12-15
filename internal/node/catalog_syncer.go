@@ -383,10 +383,6 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	if err != nil {
 		return err
 	}
-	resumed, err := resumedDeliveries(sh, mutations)
-	if err != nil {
-		return err
-	}
 	req := commitrequest.Request{
 		Snapshot:       sh.log.CommittedLSN(),
 		Writes:         writes,
@@ -429,12 +425,6 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		// The change can add a Consumer, or change where it starts, and
 		// the pass of the transitions backfills it.
 		s.node.transitions.wake()
-		// A resumed Consumer or Queue delivers the events that waited
-		// while it was paused to the workers that are connected already:
-		// no new event and no new credit wakes them.
-		if len(resumed) > 0 {
-			s.node.consumers.ready(sh, resumed)
-		}
 		return nil
 	}
 }
@@ -501,16 +491,33 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 	return out, nil
 }
 
-// resumedDeliveries returns the IDs of the Consumers and the Queues that
-// mutations resume on sh: each put of the definition of one that is not
-// paused over a definition in the state of sh that is.
-func resumedDeliveries(sh *shardUnit, mutations []logentry.Mutation) (ids []uint64, err error) {
-	var v *statemachine.View
-	defer func() {
-		if v != nil {
-			err = errors.Join(err, v.Close())
-		}
-	}()
+// wakeUnpaused wakes the workers on the Data Shard sh of each Consumer and
+// Queue whose definition the entry at lsn, which changed the catalog of sh,
+// puts not paused. After a RESUME, the workers that are connected already
+// get the events that waited: no new event and no new credit wakes them.
+// The apply wakes them, because the caller of the sync can stop waiting
+// before sh applies the entry, and a RESUME sent again syncs nothing. A
+// change of another field of a definition that is not paused wakes the
+// workers too, which costs one delivery request that can find nothing.
+func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error {
+	e, err := logentry.DecodeEntry(lsn, data)
+	if err != nil {
+		return err
+	}
+	ids, err := unpausedDeliveries(e.Mutations)
+	if err != nil {
+		return err
+	}
+	if len(ids) > 0 {
+		n.consumers.ready(sh, ids)
+	}
+	return nil
+}
+
+// unpausedDeliveries returns the IDs of the Consumers and the Queues whose
+// definitions mutations put not paused.
+func unpausedDeliveries(mutations []logentry.Mutation) ([]uint64, error) {
+	var ids []uint64
 	for _, m := range mutations {
 		put, ok := m.(logentry.TablePut)
 		if !ok || !bytes.HasPrefix(put.Key, keys.Descriptor.Tag()) {
@@ -524,26 +531,7 @@ func resumedDeliveries(sh *shardUnit, mutations []logentry.Mutation) (ids []uint
 		if err != nil {
 			return nil, err
 		}
-		if paused, ok := deliveryPaused(d); !ok || paused {
-			continue
-		}
-		if v == nil {
-			if v, err = sh.machine.Views().View(); err != nil {
-				return nil, err
-			}
-		}
-		old, found, err := v.Get(put.Key)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			continue
-		}
-		od, err := catalog.DecodeDescriptor(id, old)
-		if err != nil {
-			return nil, err
-		}
-		if paused, _ := deliveryPaused(od); paused {
+		if paused, ok := deliveryPaused(d); ok && !paused {
 			ids = append(ids, uint64(id))
 		}
 	}

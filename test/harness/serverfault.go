@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/testports"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -1289,8 +1290,9 @@ func cpartTrigger(life int) txOp {
 }
 
 // flipCpart changes one bit of a .cpart file of a shard under shardsDir, as
-// f picks it, in the middle half of the file, where the chunks of its rows
-// are, and returns the change.
+// f picks it, in a chunk of its rows, and returns the change. A change of
+// the header, the directory, or the footer would stop the server at the
+// open of the file, before any rewrite reads a chunk.
 func flipCpart(shardsDir string, f Flip) (engineChange, error) {
 	paths, err := filepath.Glob(filepath.Join(shardsDir, "*", columnarStoreDir, "*"+cpartSuffix))
 	if err != nil {
@@ -1306,10 +1308,11 @@ func flipCpart(shardsDir string, f Flip) (engineChange, error) {
 	if err != nil {
 		return engineChange{}, err
 	}
-	if len(data) < 4 {
-		return engineChange{}, fmt.Errorf("the .cpart file %s has %d bytes", path, len(data))
+	start, end, err := columnar.ChunkBytes(data)
+	if err != nil {
+		return engineChange{}, fmt.Errorf("find the chunks of the .cpart file %s: %w", path, err)
 	}
-	return writeEngineChange(path, data, int64(len(data)/4)+r.Int64N(int64(len(data)/2)), 1<<r.IntN(8))
+	return writeEngineChange(path, data, start+r.Int64N(end-start), 1<<r.IntN(8))
 }
 
 // planServerCpartFlip returns the lives of a run with a changed bit of a

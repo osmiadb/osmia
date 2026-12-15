@@ -901,7 +901,8 @@ func TestOpenRemovesTemporaryAndOrphanFiles(t *testing.T) {
 // TestACorruptedFileStopsTheRead flips one bit at each byte of a file, and
 // cuts it at many lengths. Each change must fail Open or the read of a
 // chunk with ErrDataCorrupted and one call of OnCorrupt, and never give
-// rows.
+// rows. A flip in the bytes that ChunkBytes names fails the read of a
+// chunk, and a flip in any other byte fails Open.
 func TestACorruptedFileStopsTheRead(t *testing.T) {
 	rows := genRows(rand.New(rand.NewPCG(1, 3)), genOptions{tenants: 2, perTenant: 40, longEvery: 10})
 	disk := vfs.NewMem()
@@ -920,11 +921,11 @@ func TestACorruptedFileStopsTheRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	live := []LivePart{{TableID: 10, Hash: infos[0].Hash}}
-	try := func(data []byte) error {
+	try := func(data []byte) (opened bool, err error) {
 		write(t, disk, name, data)
 		var h halts
 		s, err := Open(disk, testDir, live, h.options())
-		if err == nil {
+		if opened = err == nil; opened {
 			snap := s.Snapshot()
 			err = readAllErr(snap, 10, columnIDs(allColumns))
 			snap.Close()
@@ -935,20 +936,31 @@ func TestACorruptedFileStopsTheRead(t *testing.T) {
 		if c, f := h.counts(); err != nil && (c != 1 || f != 0) {
 			t.Fatalf("a corrupted file called OnCorrupt %d times and OnFatalIO %d times, want 1 and 0", c, f)
 		}
-		return err
+		return opened, err
 	}
-	if err := try(good); err != nil {
+	if _, err := try(good); err != nil {
 		t.Fatalf("the good file fails: %v", err)
+	}
+	start, end, err := ChunkBytes(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if start <= 0 || end <= start || end >= int64(len(good)) {
+		t.Fatalf("ChunkBytes of a file of %d bytes gives the chunks from %d to %d", len(good), start, end)
 	}
 	for i := range good {
 		bad := bytes.Clone(good)
 		bad[i] ^= 1 << (i % 8)
-		if err := try(bad); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		opened, err := try(bad)
+		if !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("a flip of a bit of the byte %d of %d gives %v, want ErrDataCorrupted", i, len(good), err)
+		}
+		if inChunk := int64(i) >= start && int64(i) < end; opened != inChunk {
+			t.Fatalf("a flip of a bit of the byte %d of %d, with the chunks from %d to %d, opens the file: %t, want %t", i, len(good), start, end, opened, inChunk)
 		}
 	}
 	for cut := 0; cut < len(good); cut += 1 + cut/8 {
-		if err := try(good[:cut]); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		if _, err := try(good[:cut]); !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("the file cut to %d of %d bytes gives %v, want ErrDataCorrupted", cut, len(good), err)
 		}
 	}

@@ -87,9 +87,9 @@ const PurgeCostFactor = 10
 // rows: of its row ID counter and its row ID map entries, of its
 // idempotency keys, and of the rows and the row ID counter of u. Each purge
 // keeps the same number of range deletions, 6 in all. The second file gets
-// more than DataFileSlicesMax slices. Its rewrite waits for the background
-// speed, which the stopped clock never gives after the merge of fill, so
-// the measure keeps it as it is.
+// more than DataFileSlicesMax slices. The measure pauses the maintenance
+// tasks after the merge of fill, so no rewrite runs, and the measure keeps
+// both files as they are.
 const (
 	purgeCostGaps      = PurgeCostFactor
 	purgeCostValue     = 4000
@@ -134,9 +134,10 @@ const measuredKept = 2
 var measuredTenant = purgeKept(measuredKept)
 
 // stoppedClock is a clock whose time does not move, and whose timers never
-// fire. On it, the storage engine has no range deletion that grows old, and
-// runs a step that waits for the background speed only when a write waits
-// for it.
+// fire. On it, the storage engine has no range deletion that grows old. In
+// the stepped mode of the executor, the storage engine runs a step that
+// waits for the background speed only when a write waits for it; in the free
+// mode, such a step waits on the monotonic clock, which moves.
 type stoppedClock struct{ now time.Time }
 
 func (c stoppedClock) Now() time.Time                     { return c.now }
@@ -159,9 +160,11 @@ type Executors func(c clock.Clock) *background.Executor
 // background work runs on an executor of ex. It
 // purges one tenant, measures, purges until the storage engine keeps
 // PurgeCostFactor times as many range deletions as after that purge, and
-// measures again. After each purge it waits for the flush of the deletion,
-// and the storage engine then runs no step. So what it runs is the same in
-// each call; only the times change.
+// measures again. After fill, it pauses the maintenance tasks of the
+// executor, and after each purge it waits for the flush of the deletion: so
+// the storage engine runs no step after fill, in either mode of the
+// executor, and what it runs is the same in each call; only the times
+// change.
 func MeasurePurgeCost(ctx context.Context, ex Executors) (_ PurgeCost, err error) {
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -220,7 +223,9 @@ type purgeCostRun struct {
 // files. Then TRUNCATE TABLE u, which removes no key, flushes no item, and
 // so lets the storage engine run the merge of level 0 at once. The merge
 // writes the rows, the catalog, and the row ID keys of t into the base
-// level, in data files of DataFileSizeTarget bytes.
+// level, in data files of DataFileSizeTarget bytes. At the end, fill pauses
+// the maintenance tasks, whose steps include the rewrites of the storage
+// engine; the flushes of the storage engine are not tasks, and go on.
 func (m *purgeCostRun) fill() error {
 	if err := m.run(createTenantType); err != nil {
 		return err
@@ -283,7 +288,11 @@ func (m *purgeCostRun) fill() error {
 	if err := m.flush(); err != nil {
 		return err
 	}
-	return m.waitMerged()
+	if err := m.waitMerged(); err != nil {
+		return err
+	}
+	m.ex.Pause(background.Maintenance)
+	return nil
 }
 
 // run runs the statement sql in a batch with no tenant ID.

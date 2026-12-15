@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // LeaderClock is the clock of the leader time: the commit timestamp of each
@@ -49,11 +48,6 @@ func NewLeaderClock(base clock.Clock, floor time.Time) *LeaderClock {
 	return &LeaderClock{base: base, last: wall(floor), ids: v7Start(floor)}
 }
 
-// defectLeaderTimeGoesBack is the defect switch that makes Now return the
-// time of the clock under the LeaderClock, also when that time is before the
-// last time that Now returned. The leader time then goes back with that clock.
-const defectLeaderTimeGoesBack = "leader_time_goes_back"
-
 // Now returns the time of the clock under the LeaderClock, or the last
 // leader time when that time is later. The last leader time is the last time
 // that Now returned, or the start of the millisecond of the last UUID of
@@ -68,7 +62,7 @@ func (l *LeaderClock) Now() time.Time {
 // now is Now for a caller that holds mu.
 func (l *LeaderClock) now() time.Time {
 	t := wall(l.base.Now())
-	goesBack := testport.Enabled && testport.Defect(defectLeaderTimeGoesBack)
+	goesBack := defectOn(defectLeaderTimeGoesBack)
 	if t.Before(l.last) && !goesBack {
 		return l.last
 	}

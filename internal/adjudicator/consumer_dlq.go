@@ -1,0 +1,608 @@
+package adjudicator
+
+import (
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+)
+
+// toDLQ moves the event id of t, a tenant of c, in process in the band b
+// with the record f, to the DLQ of c. The DLQ holds its position: an event
+// of the band out of the Stream holds it already. An event of a Queue
+// leaves the Queue.
+func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, id [16]byte, f keyspace.ConsumerInflight, reason keyspace.DeadLetterReason) bool {
+	if !r.removeActive(c, t, b, id, f) {
+		return false
+	}
+	switch {
+	case b == keyspace.BandOutOfStream:
+		size := uint64(f.Event.Size)
+		if t.stats.OutOfStreamBytes < size || c.meta.ShardOutOfStreamBytes < size {
+			r.err = fmt.Errorf("consumer %d moves an event out of the Stream of %d bytes to its DLQ, and its counts do not hold it", c.id, size)
+			return false
+		}
+		t.stats.OutOfStreamBytes -= size
+		c.meta.ShardOutOfStreamBytes -= size
+		if !r.moveHold(c, t, keyspace.HeldByOutOfStream, keyspace.HeldByDLQ, f.Event.Pos) {
+			return false
+		}
+	case !r.hold(c, t, keyspace.HeldByDLQ, f.Event.Pos):
+		return false
+	case c.queue:
+		if !r.queueLeave(c, t, f.Event, false) {
+			return false
+		}
+	case f.FromRedrive:
+		if !r.dropMarker(c, t, f.Event.Pos) {
+			return false
+		}
+	}
+	d := keyspace.ConsumerDeadLetter{
+		Event: f.Event, Reason: reason, HasLastError: f.HasLastError, LastError: f.LastError,
+		DeliverCount: f.DeliverCount, DeferCount: f.DeferCount, RedriveCount: f.RedriveCount,
+	}
+	if !r.putDeadLetter(c, t, id, d) {
+		return false
+	}
+	switch reason {
+	case keyspace.DeadLetterTerm:
+		c.counts.DeadLetteredTerm++
+	case keyspace.DeadLetterMaxDefer:
+		c.counts.DeadLetteredMaxDefer++
+	case keyspace.DeadLetterMaxDeliver:
+		c.counts.DeadLetteredMaxDeliver++
+	}
+	return r.enforceDLQSize(c, maxConsumerChanges)
+}
+
+// putDeadLetter writes the event id of t, a tenant of c, with the record d
+// in the DLQ at the leader time, whose position the DLQ holds: its key, its
+// keys by event ID and by ordering key, and the key of the oldest event of
+// the DLQ of t when it is the first, and counts it.
+func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d keyspace.ConsumerDeadLetter) bool {
+	at := r.now
+	key, err := keyspace.ConsumerDLQKey(c.id, t.tenant, at, id)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	byID, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, id)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	value := keyspace.EncodeConsumerDeadLetter(d)
+	r.cput(key, value)
+	t.dlq().Insert(key, value)
+	r.cput(byID, keyspace.EncodeConsumerTimeValue(at))
+	if d.Event.HasOrderingKey {
+		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, d.Event.OrderingKey, at, id)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		r.cput(byOrd, []byte{})
+	}
+	if t.stats.DLQCount == 0 {
+		t.stats.OldestDLQAt = at
+		age, err := keyspace.ConsumerDLQAgeKey(c.id, at, t.tenant)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		r.cput(age, []byte{})
+		c.dlqAge.Insert(age, []byte{})
+	}
+	size := uint64(d.Event.Size)
+	t.stats.DLQCount++
+	t.stats.DLQBytes += size
+	c.meta.ShardDLQCount++
+	c.meta.ShardDLQBytes += size
+	r.putMeta(c)
+	r.putCStats(c, t)
+	return true
+}
+
+// evictDLQ deletes the oldest event of the DLQ of c, of all its tenants on
+// the shard, for a limit of the DLQ. found is false when the DLQ is empty.
+func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
+	kv, found, ok := r.kv.first(c.dlqAge)
+	if !ok || !found {
+		return 0, false, ok
+	}
+	_, at, tenant, err := keyspace.DecodeConsumerDLQAgeKey(kv.Key)
+	if err != nil {
+		r.err = err
+		return 0, false, false
+	}
+	t, ok := r.ctenant(c, tenant)
+	if !ok {
+		return 0, false, false
+	}
+	first, found, ok := r.kv.first(t.dlq())
+	if !ok {
+		return 0, false, false
+	}
+	if !found || t.stats.DLQCount == 0 || t.stats.OldestDLQAt != at {
+		r.err = fmt.Errorf("consumer %d has an oldest event in the DLQ of a tenant that the counts of the tenant do not name", c.id)
+		return 0, false, false
+	}
+	if !r.dropDLQ(c, t, first) {
+		return 0, false, false
+	}
+	c.meta.DLQDroppedCount++
+	r.putMeta(c)
+	r.putCStats(c, t)
+	return at, true, true
+}
+
+// leaveDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
+// the value of kv, and returns its record. It moves the key of the oldest
+// event of the DLQ of t when the event was the oldest. The last SEEK of t
+// left the event in the DLQ, so when that SEEK gives the event in a later
+// entry, it records that the event is not to be given. The caller writes
+// the counts of c and of t.
+func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) (d keyspace.ConsumerDeadLetter, ok bool) {
+	_, _, at, id, err := keyspace.DecodeConsumerDLQKey(kv.Key)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	d, err = keyspace.DecodeConsumerDeadLetter(kv.Value)
+	if err != nil {
+		r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+		return d, false
+	}
+	byID, err := keyspace.ConsumerDLQByIDKey(c.id, t.tenant, id)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	size := uint64(d.Event.Size)
+	if t.stats.DLQCount == 0 || t.stats.DLQBytes < size || c.meta.ShardDLQCount == 0 || c.meta.ShardDLQBytes < size {
+		r.err = fmt.Errorf("consumer %d deletes an event of %d bytes from its DLQ, and its counts do not hold it", c.id, size)
+		return d, false
+	}
+	r.cdel(kv.Key)
+	t.dlq().Remove(kv.Key)
+	r.cdel(byID)
+	if d.Event.HasOrderingKey {
+		byOrd, err := keyspace.ConsumerDLQByOrdKey(c.id, t.tenant, d.Event.OrderingKey, at, id)
+		if err != nil {
+			r.err = err
+			return d, false
+		}
+		r.cdel(byOrd)
+	}
+	if seekAhead(t.stats, d.Event.VisibleAt, d.Event.Seq) {
+		skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
+		if err != nil {
+			r.err = err
+			return d, false
+		}
+		r.cput(skip, []byte{})
+	}
+	t.stats.DLQCount--
+	t.stats.DLQBytes -= size
+	c.meta.ShardDLQCount--
+	c.meta.ShardDLQBytes -= size
+	if at != t.stats.OldestDLQAt {
+		return d, true
+	}
+	age, err := keyspace.ConsumerDLQAgeKey(c.id, at, t.tenant)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	r.cdel(age)
+	c.dlqAge.Remove(age)
+	t.stats.OldestDLQAt = 0
+	if t.stats.DLQCount == 0 {
+		return d, true
+	}
+	next, found, ok := r.kv.first(t.dlq())
+	if !ok {
+		return d, false
+	}
+	if !found {
+		r.err = fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount)
+		return d, false
+	}
+	_, _, nat, _, err := keyspace.DecodeConsumerDLQKey(next.Key)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	t.stats.OldestDLQAt = nat
+	nage, err := keyspace.ConsumerDLQAgeKey(c.id, nat, t.tenant)
+	if err != nil {
+		r.err = err
+		return d, false
+	}
+	r.cput(nage, []byte{})
+	c.dlqAge.Insert(nage, []byte{})
+	return d, true
+}
+
+// dropDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
+// the value of kv, as leaveDLQ does, and the position of the event in the
+// Stream layer when nothing holds it any longer. The caller writes the
+// counts of c and of t.
+func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyValue) bool {
+	d, ok := r.leaveDLQ(c, t, kv)
+	if !ok {
+		return false
+	}
+	free, ok := r.release(c, t, keyspace.HeldByDLQ, d.Event.Pos)
+	if !ok {
+		return false
+	}
+	return !free || r.freePos(c, t, d.Event)
+}
+
+// enforceDLQSize deletes the oldest events of the DLQ of c until the DLQ and
+// the events of the band out of the Stream fit its dead_letter_max_size, at
+// most limit of them. The events out of the Stream are not settled, so the
+// limit deletes none of them.
+func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
+	if defectOn(defectIgnoresDLQMaxSize) {
+		return true
+	}
+	over := func() bool {
+		used, carry := c.meta.ShardDLQBytes+c.meta.ShardOutOfStreamBytes, c.meta.ShardDLQBytes+c.meta.ShardOutOfStreamBytes < c.meta.ShardDLQBytes
+		return c.def.HasDeadLetterMaxSize && c.meta.ShardDLQCount > 0 && (carry || used > c.def.DeadLetterMaxSize)
+	}
+	for n := 0; over(); n++ {
+		if n == limit {
+			r.more = true
+			return true
+		}
+		_, found, ok := r.evictDLQ(c)
+		if !ok {
+			return false
+		}
+		if !found {
+			r.err = fmt.Errorf("consumer %d has %d events in its DLQ on the shard and no oldest event", c.id, c.meta.ShardDLQCount)
+			return false
+		}
+	}
+	return true
+}
+
+// enforceDLQAge deletes the events of the DLQ of c that are older than its
+// dead_letter_max_age, at most limit of them. It leaves the time at which
+// the oldest event that stays becomes that old. Before the run, a reader of
+// the first key of the ages sees only the oldest age of all the tenants.
+// The DLQ keeps the age of the oldest event of each tenant only, so the age
+// of the next event of a tenant whose oldest event the run deletes enters
+// the state only with the run.
+func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
+	if !c.def.HasDeadLetterMaxAge || r.now < math.MinInt64+c.def.DeadLetterMaxAge {
+		return true
+	}
+	cutoff := r.now - c.def.DeadLetterMaxAge
+	for n := 0; ; n++ {
+		kv, found, ok := r.kv.first(c.dlqAge)
+		if !ok || !found {
+			return ok
+		}
+		_, at, _, err := keyspace.DecodeConsumerDLQAgeKey(kv.Key)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		if at > cutoff {
+			if at <= math.MaxInt64-c.def.DeadLetterMaxAge {
+				r.leave(at + c.def.DeadLetterMaxAge)
+			}
+			return true
+		}
+		if n == limit {
+			r.more = true
+			return true
+		}
+		if _, _, ok := r.evictDLQ(c); !ok {
+			return false
+		}
+	}
+}
+
+// deadLetters returns the key and the value of each event items names in
+// the DLQ of t, a tenant of c, in the order of items, or an empty KeyValue
+// for an event that is not there. It reads every key before it returns, so
+// that a run that misses keys reads them all at once. ok is false when the
+// run does not have them.
+func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitrequest.DeadLetter) (kvs []commitrequest.KeyValue, ok bool) {
+	kvs = make([]commitrequest.KeyValue, len(items))
+	missing := false
+	for i, it := range items {
+		key, err := keyspace.ConsumerDLQKey(c.id, t.tenant, it.DeadLetteredAt, it.EventID)
+		if err != nil {
+			r.err = err
+			return nil, false
+		}
+		v, found, ok := r.kv.lookup(key)
+		switch {
+		case !ok:
+			missing = true
+		case found:
+			kvs[i] = commitrequest.KeyValue{Key: key, Value: v}
+		}
+	}
+	return kvs, !missing
+}
+
+// redrive moves the events of op from the DLQ back to the events that wait
+// for a delivery, as one REDRIVE does. They take places after every event of
+// the tenant that waits for a delivery, in the order of seq: the effective
+// visible time of the commit, or the last place of the tenant when that is
+// later, with the next enqueue_seqs after the places at that time. Their
+// deliveries and DEFERs start again from 0, and they keep the last reason.
+//
+// An event whose Stream still has it goes to the band in the Stream, which
+// a SEEK replaces, and the key of its position among the events that came
+// back from the DLQ says so. An event that the Stream no longer has, or that
+// the DLQ took with no delivery, goes to the band out of the Stream, holds
+// its position, and counts in the dead_letter_max_size of the Consumer. The
+// events of a Queue count in its size limits again: the REDRIVE fails with
+// BUFFER_FULL or TENANT_QUOTA_EXCEEDED when they have no room.
+func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
+	if !ok {
+		return nil
+	}
+	kvs, ok := r.deadLetters(c, t, op.Items)
+	if !ok || !r.prefetchHolds(c, t, kvs, false) {
+		return nil
+	}
+	type item struct {
+		kv commitrequest.KeyValue
+		id [16]byte
+		d  keyspace.ConsumerDeadLetter
+	}
+	var items []item
+	var size uint64
+	for i, kv := range kvs {
+		if kv.Key == nil {
+			continue
+		}
+		d, err := keyspace.DecodeConsumerDeadLetter(kv.Value)
+		if err != nil {
+			return fmt.Errorf("consumer %d: %w", c.id, err)
+		}
+		items = append(items, item{kv: kv, id: op.Items[i].EventID, d: d})
+		size += uint64(d.Event.Size)
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		switch {
+		case a.d.Event.Seq < b.d.Event.Seq:
+			return -1
+		case a.d.Event.Seq > b.d.Event.Seq:
+			return 1
+		}
+		return 0
+	})
+	if c.queue && len(items) > 0 {
+		ok, err := r.queueFits(c, t, size)
+		if !ok || err != nil {
+			return err
+		}
+	}
+	at, next := r.now, uint64(0)
+	if at <= t.stats.LastQueuedAt {
+		at, next = t.stats.LastQueuedAt, t.stats.NextEnqueueSeq
+	}
+	if uint64(len(items)) > math.MaxUint64-next {
+		return fmt.Errorf("consumer %d has given every enqueue_seq at the time %d", c.id, at)
+	}
+	for _, it := range items {
+		d, ok := r.leaveDLQ(c, t, it.kv)
+		if !ok {
+			return nil
+		}
+		band, ok := r.redriveBand(c, t, d.Event)
+		if !ok {
+			return nil
+		}
+		switch band {
+		case keyspace.BandOutOfStream:
+			if !r.moveHold(c, t, keyspace.HeldByDLQ, keyspace.HeldByOutOfStream, d.Event.Pos) {
+				return nil
+			}
+			n := uint64(d.Event.Size)
+			t.stats.OutOfStreamBytes += n
+			c.meta.ShardOutOfStreamBytes += n
+		case keyspace.BandInStream:
+			if _, ok := r.release(c, t, keyspace.HeldByDLQ, d.Event.Pos); !ok {
+				return nil
+			}
+			if c.queue {
+				if !r.queueEnter(c, t, d.Event) {
+					return nil
+				}
+				if c.def.Limits.IsSchedule && defectOn(defectRedriveOrManualBlocks) && !r.blockingTick(c.id, it.id, d.Event.Seq) {
+					return nil
+				}
+			} else {
+				marker, err := keyspace.ConsumerRedrivePosKey(c.id, t.tenant, d.Event.Pos)
+				if err != nil {
+					return err
+				}
+				r.cput(marker, []byte{})
+			}
+		}
+		p := keyspace.ConsumerPending{
+			Event: d.Event, RedriveCount: d.RedriveCount + 1, FromRedrive: true, HasLastError: d.HasLastError, LastError: d.LastError,
+		}
+		if defectOn(defectRedriveKeepsCount) {
+			p.RedriveCount = d.RedriveCount
+		}
+		pos := keyspace.ConsumerQueuePos{QueuedAt: at, EnqueueSeq: next}
+		next++
+		notePlace(&t.stats, pos)
+		if !r.queue(c, t, band, it.id, pos, p) {
+			return nil
+		}
+		c.meta.RedrivenCount++
+	}
+	r.putMeta(c)
+	r.putCStats(c, t)
+	return nil
+}
+
+// redriveBand returns the band of the event ev of t, a tenant of c, that
+// comes back from the DLQ: the band in the Stream for an event of a Queue,
+// and for an event that the Stream still has, and else the band out of the
+// Stream.
+func (r *streamRun) redriveBand(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) (keyspace.ConsumerBand, bool) {
+	if c.queue {
+		return keyspace.BandInStream, true
+	}
+	bySeq, err := keyspace.StreamBySeqKey(uint64(c.s.id), t.tenant, ev.Seq)
+	if err != nil {
+		r.err = err
+		return 0, false
+	}
+	_, found, ok := r.kv.lookup(bySeq)
+	if !ok {
+		return 0, false
+	}
+	if found {
+		return keyspace.BandInStream, true
+	}
+	return keyspace.BandOutOfStream, true
+}
+
+// insertDLQ puts the event of op in the DLQ of its Consumer, as one row of
+// INSERT INTO dead_letters() does: the event gets the next sequence number
+// and the next position of the Stream, the commit time as its times, and
+// the DLQ alone holds its position. No index of the Stream has it, so no
+// Consumer delivers it, a SEEK does not give it, and a Queue does not count
+// it in its size limits. It fails with VALUE_OUT_OF_RANGE when the stream
+// has given every sequence number.
+func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
+	s := r.stream(op.Stream)
+	if !r.shardStats(s) || !r.streamEnd(s) {
+		return nil
+	}
+	c, ok := r.consumerOf(op.Consumer, op.Stream)
+	if !ok {
+		return nil
+	}
+	if c == nil || c.sched.dropping {
+		return fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", op.Consumer, op.Stream)
+	}
+	if c.def.Limits.IsSchedule || op.Event.HasTick {
+		return fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule)
+	}
+	ev := op.Event
+	t, ok := r.ctenant(c, tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant))
+	if !ok {
+		return nil
+	}
+	seq := s.shard.NextSeq
+	if seq == math.MaxUint64 {
+		return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
+	}
+	if s.end == math.MaxUint64 {
+		return fmt.Errorf("stream %d has given every position of the stream layer", s.id)
+	}
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, r.now
+	record, err := logentry.EncodeStreamEvent(ev)
+	if err != nil {
+		return err
+	}
+	r.ensureMeta(c)
+	pos := s.end
+	s.end++
+	s.events = append(s.events, record)
+	s.shard.NextSeq = seq + 1
+	s.shardDirty = true
+	d := keyspace.ConsumerDeadLetter{
+		Event: keyspace.ConsumerEvent{
+			StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, Seq: seq, EmittedAt: r.now, VisibleAt: r.now,
+			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		},
+		Reason: op.Reason, HasLastError: op.HasLastError, LastError: op.LastError,
+		DeliverCount: op.DeliverCount, DeferCount: op.DeferCount, RedriveCount: op.RedriveCount,
+	}
+	if !r.hold(c, t, keyspace.HeldByDLQ, pos) || !r.putDeadLetter(c, t, ev.EventID, d) {
+		return nil
+	}
+	r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at})
+	r.enforceDLQSize(c, maxConsumerChanges)
+	return nil
+}
+
+// deleteDLQ deletes the events of op from the DLQ, as one DELETE FROM
+// dead_letters() does, with the position of each event in the Stream layer
+// that nothing holds any longer.
+func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) {
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
+	if !ok {
+		return
+	}
+	kvs, ok := r.deadLetters(c, t, op.Items)
+	if !ok || !r.prefetchHolds(c, t, kvs, true) {
+		return
+	}
+	for _, kv := range kvs {
+		if kv.Key != nil && !r.dropDLQ(c, t, kv) {
+			return
+		}
+	}
+	r.putMeta(c)
+	r.putCStats(c, t)
+}
+
+// prefetchHolds reads the keys that moveHold or release read for the
+// events of the DLQ of t, a tenant of c, with the keys and the values of
+// kvs: the counts of each position, whether the Stream has the event, and,
+// when free is true, whether another Consumer holds it. It reads every key
+// before it returns, as deadLetters does.
+func (r *streamRun) prefetchHolds(c *runConsumer, t *runCTenant, kvs []commitrequest.KeyValue, free bool) bool {
+	missing := false
+	look := func(key []byte, err error) {
+		if err != nil {
+			r.err = err
+			return
+		}
+		if _, _, ok := r.kv.lookup(key); !ok {
+			missing = true
+		}
+	}
+	for _, kv := range kvs {
+		if kv.Key == nil {
+			continue
+		}
+		d, err := keyspace.DecodeConsumerDeadLetter(kv.Value)
+		if err != nil {
+			r.err = fmt.Errorf("consumer %d: %w", c.id, err)
+			return false
+		}
+		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, keyspace.HeldByDLQ, d.Event.Pos))
+		look(keyspace.ConsumerHeldPosKey(c.id, t.tenant, keyspace.HeldByOutOfStream, d.Event.Pos))
+		if c.queue {
+			continue
+		}
+		look(keyspace.StreamBySeqKey(uint64(c.s.id), t.tenant, d.Event.Seq))
+		if !free {
+			continue
+		}
+		consumers, _ := r.con.set.Stream(c.s.id)
+		for _, id := range consumers {
+			if id != c.id {
+				look(keyspace.ConsumerShardMetaKey(id), nil)
+				look(keyspace.ConsumerHeldPosKey(id, t.tenant, keyspace.HeldByDLQ, d.Event.Pos))
+				look(keyspace.ConsumerHeldPosKey(id, t.tenant, keyspace.HeldByOutOfStream, d.Event.Pos))
+			}
+		}
+	}
+	return r.err == nil && !missing
+}

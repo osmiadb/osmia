@@ -5,8 +5,6 @@ import (
 	"encoding/binary"
 	"time"
 	"uuid"
-
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The UUIDs of version 7 come from the LeaderClock, which keeps them in the
@@ -48,12 +46,6 @@ const (
 	// 10889. An entry holds a leader time up to the year 9999.
 	v7MaxMillis = 1<<48 - 1
 )
-
-// defectUUIDv7GoesBack is the defect switch that makes NewV7 take the
-// millisecond of the clock under the LeaderClock, with a random counter, at
-// each call. The UUIDs then go back with that clock, and do not follow the
-// order of the calls inside a millisecond.
-const defectUUIDv7GoesBack = "uuidv7_goes_back"
 
 // v7State is the millisecond and the counter of the last UUID of version 7.
 type v7State struct {
@@ -105,7 +97,7 @@ func (l *LeaderClock) NewV7() uuid.UUID {
 // nextV7 moves the state of the UUIDs to the next UUID, and returns it. A
 // counter that starts a millisecond is seed. The caller holds mu.
 func (l *LeaderClock) nextV7(seed uint64) v7State {
-	if testport.Enabled && testport.Defect(defectUUIDv7GoesBack) {
+	if defectOn(defectUUIDv7GoesBack) {
 		return v7State{millis: v7Millis(l.base.Now()), counter: seed}
 	}
 	now := v7Millis(l.now())

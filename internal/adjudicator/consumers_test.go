@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -645,9 +647,9 @@ func checkSchedulerBudget(t *testing.T, cs *consumers) {
 	}
 	var total int64
 	for id, s := range cs.scheds {
-		want := int64(len(s.walk)+len(s.cursor)+len(s.idle)+len(s.backfill)) + int64(s.ring.nodes)*sizeOfRingNode
-		if s.overflow && (len(s.members) != 0 || s.ring.count != 0 || s.ring.nodes != 0) {
-			t.Fatalf("consumer %d: walking scheduler still holds %d members and %d/%d ring entries/nodes", id, len(s.members), s.ring.count, s.ring.nodes)
+		want := int64(len(s.walk)+len(s.cursor)+len(s.idle)+len(s.backfill)) + s.ring.Bytes()
+		if s.overflow && (len(s.members) != 0 || s.ring.Len() != 0 || s.ring.Bytes() != 0) {
+			t.Fatalf("consumer %d: walking scheduler still holds %d members and %d ring entries and %d ring bytes", id, len(s.members), s.ring.Len(), s.ring.Bytes())
 		}
 		inRing := 0
 		for part, st := range s.members {
@@ -656,8 +658,8 @@ func checkSchedulerBudget(t *testing.T, cs *consumers) {
 				inRing++
 			}
 		}
-		if inRing != s.ring.count {
-			t.Fatalf("consumer %d: %d members marked inRing, ring count = %d", id, inRing, s.ring.count)
+		if inRing != s.ring.Len() {
+			t.Fatalf("consumer %d: %d members marked inRing, ring count = %d", id, inRing, s.ring.Len())
 		}
 		if s.bytes != want {
 			t.Fatalf("consumer %d: scheduler bytes = %d, want exact %d", id, s.bytes, want)
@@ -1346,8 +1348,8 @@ func TestADueRedeliveryAtTheShardInflightLimitWaitsForItsTurn(t *testing.T) {
 		ops = append(ops, e.event(1, fmt.Sprintf("a-%05d", i), ""))
 	}
 	e.commitMany(t, ops)
-	if s := e.a.streams.cons.scheds[c.ID]; s.overflow || s.ring.count != waiting {
-		t.Fatalf("scheduler overflow=%v ring=%d, want ring mode with %d waiting tenants", s.overflow, s.ring.count, waiting)
+	if s := e.a.streams.cons.scheds[c.ID]; s.overflow || s.ring.Len() != waiting {
+		t.Fatalf("scheduler overflow=%v ring=%d, want ring mode with %d waiting tenants", s.overflow, s.ring.Len(), waiting)
 	}
 	if err := e.settle(t, c, all[0], commitrequest.SettleNak, 0, true); err != nil {
 		t.Fatal(err)
@@ -1433,12 +1435,12 @@ func TestARedeliveryFollowsVisibleOrderWithPendingAndOtherDueRedeliveries(t *tes
 	e.checkConsumer(t, c)
 }
 
-// ringTree keeps its members in increasing order of their tenant parts and
-// collects them in cyclic order from any turn position across splits,
+// The ring of a scheduler keeps its members in increasing order of their
+// tenant parts and collects them in cyclic order from any turn position across splits,
 // borrows, and merges.
 func TestTheRingTreeOrdersAndWrapsTheTenants(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(11, 29))
-	var tree ringTree
+	var tree ring.Tree[*schedTenant]
 	held := map[string]*schedTenant{}
 	all := make([]string, 300)
 	for i := range all {
@@ -1447,11 +1449,11 @@ func TestTheRingTreeOrdersAndWrapsTheTenants(t *testing.T) {
 	check := func(turn string, limit int) {
 		t.Helper()
 		keys := slices.Sorted(maps.Keys(held))
-		if tree.count != len(keys) {
-			t.Fatalf("ring count = %d, want %d", tree.count, len(keys))
+		if tree.Len() != len(keys) {
+			t.Fatalf("ring count = %d, want %d", tree.Len(), len(keys))
 		}
-		if (tree.count == 0) != (tree.nodes == 0) {
-			t.Fatalf("ring count = %d with %d nodes", tree.count, tree.nodes)
+		if (tree.Len() == 0) != (tree.Bytes() == 0) {
+			t.Fatalf("ring count = %d with %d bytes of nodes", tree.Len(), tree.Bytes())
 		}
 		idx, _ := slices.BinarySearch(keys, turn)
 		var want []string
@@ -1461,30 +1463,36 @@ func TestTheRingTreeOrdersAndWrapsTheTenants(t *testing.T) {
 		for j := 0; j < idx && len(want) < limit; j++ {
 			want = append(want, keys[j])
 		}
-		got := tree.collectFrom(turn, limit)
+		got := tree.CollectFrom(turn, limit)
 		gotParts := make([]string, len(got))
 		for i, st := range got {
 			gotParts[i] = st.part
 		}
 		if !slices.Equal(gotParts, want) {
-			t.Fatalf("collectFrom(%q, %d) = %v, want %v", turn, limit, gotParts, want)
+			t.Fatalf("CollectFrom(%q, %d) = %v, want %v", turn, limit, gotParts, want)
 		}
 	}
 	for range 1500 {
 		part := all[rnd.IntN(len(all))]
 		if st, ok := held[part]; ok && rnd.IntN(2) == 0 {
-			tree.remove(st)
+			if !tree.Remove(st.part) {
+				t.Fatalf("Remove(%q) found no member", st.part)
+			}
 			delete(held, part)
 		} else if !ok {
 			st := &schedTenant{part: part}
-			tree.insert(st)
+			if !tree.Insert(st) {
+				t.Fatalf("Insert(%q) found a member with its part", part)
+			}
 			held[part] = st
 		}
 		check(all[rnd.IntN(len(all))], 1+rnd.IntN(40))
 		check("", len(held)+5)
 	}
 	for _, part := range slices.Sorted(maps.Keys(held)) {
-		tree.remove(held[part])
+		if !tree.Remove(part) {
+			t.Fatalf("Remove(%q) found no member", part)
+		}
 		delete(held, part)
 		check("", 10)
 	}
@@ -2155,8 +2163,8 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			if err != nil {
 				t.Fatal(err)
 			}
-			if it := e.a.streams.items[pointID(skey)]; it != nil {
-				t.Fatalf("step %d: after truncate of %q, streamCache still holds statsKey (lsn=%d)", step, tn, it.lsn)
+			if it := e.a.streams.cache.Get(kvcache.PointID(skey)); it != nil {
+				t.Fatalf("step %d: after truncate of %q, streamCache still holds statsKey (lsn=%d)", step, tn, it.LSN())
 			}
 		default:
 			limit := 1 + uint64(rnd.IntN(5))

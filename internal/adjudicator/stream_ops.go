@@ -1,0 +1,328 @@
+package adjudicator
+
+import (
+	"fmt"
+	"math"
+	"math/bits"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// fits reports whether size more bytes fit with used bytes in limit.
+func fits(used, size, limit uint64) bool { return size <= limit && used <= limit-size }
+
+// visibleAt returns the visible_at of an event with the schedule sch that
+// commits at the leader time of the run, and whether the event is scheduled:
+// its visible_at is after the commit time. It fails with
+// VALUE_OUT_OF_RANGE when the commit time plus the period of VISIBLE AFTER
+// is after the end of the range of TIMESTAMP.
+func (r *streamRun) visibleAt(sch commitrequest.Schedule) (int64, bool, error) {
+	switch sch.Kind {
+	case commitrequest.ScheduleNone:
+	case commitrequest.ScheduleAt:
+		if sch.AtMicros > r.now {
+			return sch.AtMicros, true, nil
+		}
+	case commitrequest.ScheduleAfter:
+		if sch.AfterMicros > 0 {
+			at, overflow := bits.Add64(uint64(r.now)^1<<63, uint64(sch.AfterMicros), 0)
+			if overflow != 0 || int64(at^1<<63) > sch.LatestMicros {
+				return 0, false, dberr.New(reasons.ValueOutOfRange, "the commit time plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at")
+			}
+			return int64(at ^ 1<<63), true, nil
+		}
+	}
+	return r.now, false, nil
+}
+
+// limitsKind returns the kind of the object of the events whose limits are
+// l, as the message and the metadata of an error name it.
+func limitsKind(l commitrequest.StreamLimits) (kind, objectType string) {
+	switch {
+	case l.IsSchedule:
+		return "schedule", "SCHEDULE"
+	case l.IsQueue:
+		return "queue", "QUEUE"
+	}
+	return "stream", "STREAM"
+}
+
+// emit adds the event of e, after it makes room for it within the limits of
+// its stream. It fails with NAMED_EVENT_EXISTS when e has a name that a
+// scheduled event of its tenant has, unless e ignores the conflict, with
+// VALUE_OUT_OF_RANGE when its visible_at is outside the range of TIMESTAMP,
+// with TENANT_QUOTA_EXCEEDED or BUFFER_FULL when a limit has no room and the
+// stream rejects the event, and with VALUE_OUT_OF_RANGE when the stream has
+// given every sequence number.
+func (r *streamRun) emit(e commitrequest.StreamEmit) error {
+	s := r.stream(e.Stream)
+	if !r.shardStats(s) || !r.streamEnd(s) {
+		return nil
+	}
+	if c, queue := queueOf(r.con.set, s.id); queue != e.Limits.IsQueue || c.Limits.IsSchedule != e.Limits.IsSchedule {
+		return fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and a schedule: %v, and the catalog of the request says %v and %v", s.id, e.Limits.IsQueue, e.Limits.IsSchedule, queue, c.Limits.IsSchedule)
+	}
+	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
+	t, ok := r.tenant(s, tenant)
+	if !ok {
+		return nil
+	}
+	kind, objectType := limitsKind(e.Limits)
+	//msgcheck:allow the type and the name of an object are allowed in an error
+	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, e.Name)}
+	ev := e.Event
+	if ev.HasName {
+		key, err := keyspace.StreamSchedByNameKey(uint64(s.id), tenant, ev.Name)
+		if err != nil {
+			return err
+		}
+		_, found, ok := r.kv.lookup(key)
+		switch {
+		case !ok:
+			return nil
+		case found && e.Schedule.IgnoreConflict:
+			r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Ignored: true})
+			return nil
+		case found:
+			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+			return dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant has a scheduled event with the same name in the %s %s, so the event is not emitted; write ON CONFLICT IGNORE to emit no event then", kind, e.Name), meta...)
+		}
+	}
+	visibleAt, scheduled, err := r.visibleAt(e.Schedule)
+	if err != nil {
+		return err
+	}
+	size, lim := ev.Size(), e.Limits
+	ignore := defectOn(defectIgnoresMaxSize)
+	tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
+	if !ignore && lim.HasMaxSizePerTenant && tenant.HasTenant() && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+		for lim.DropOldest && t.stats.VisibleCount > 0 && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+			if !r.removeOldest(s, t) {
+				return nil
+			}
+			r.str.dropped = true
+		}
+		if !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+			testport.Scene(sceneTenantQuotaRejected)
+			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+			return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the %s %s, and an event of %d bytes would pass the max_size_per_tenant of %d bytes", tenantBytes(), kind, e.Name, size, lim.MaxSizePerTenant), meta...)
+		}
+	}
+	shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
+	if !ignore && lim.HasMaxSize && !fits(shardBytes(), size, lim.MaxSize) {
+		for lim.DropOldest && s.shard.VisibleCount > 0 && !fits(shardBytes(), size, lim.MaxSize) {
+			u, _, found, ok := r.oldestTenant(s)
+			if !ok {
+				return nil
+			}
+			if !found {
+				return fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount)
+			}
+			if !r.removeOldest(s, u) {
+				return nil
+			}
+			r.str.dropped = true
+		}
+		if !fits(shardBytes(), size, lim.MaxSize) {
+			testport.Scene(sceneStreamFullRejected)
+			//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+			return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, lim.MaxSize), meta...)
+		}
+	}
+	seq := s.shard.NextSeq
+	if seq > 1 && defectOn(defectSeqNotMonotonic) {
+		seq--
+	}
+	if seq == math.MaxUint64 {
+		return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
+	}
+	if s.end == math.MaxUint64 {
+		return fmt.Errorf("stream %d has given every position of the stream layer", s.id)
+	}
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, visibleAt
+	if e.TickAtCommit {
+		ev.ScheduledAt = r.now
+	}
+	record, err := logentry.EncodeStreamEvent(ev)
+	if err != nil {
+		return err
+	}
+	pos := s.end
+	s.end++
+	s.events = append(s.events, record)
+	s.emitted++
+	s.shard.NextSeq = seq + 1
+	s.shardDirty = true
+	wasLive := t.live()
+
+	ref := keyspace.StreamEventRef{Pos: pos, Size: uint32(size)}
+	if scheduled {
+		after := int64(0)
+		if e.Schedule.Kind == commitrequest.ScheduleAfter {
+			after = e.Schedule.AfterMicros
+		}
+		sched := keyspace.StreamScheduled{
+			StreamEventRef: ref, Seq: seq, EmittedAt: r.now, VisibleAt: visibleAt, AfterMicros: after, Token: e.Schedule.Token,
+			HasName: ev.HasName, Name: ev.Name, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		}
+		if !r.addScheduled(s, t, ev.EventID, sched) {
+			return nil
+		}
+	} else {
+		visible := keyspace.StreamByVisibleAtValue{
+			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
+			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		}
+		if !r.becomeVisible(s, t, seq, visibleAt, visible) {
+			return nil
+		}
+	}
+	if !wasLive {
+		t.has, t.stats.MinLivePos = true, pos
+		r.kv.put(minPosKey(s, t), t.part, false)
+	}
+	r.putStats(t)
+	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at}
+	if scheduled {
+		assigned.VisibleAt = time.UnixMicro(visibleAt).In(r.at.Location())
+	}
+	if e.Schedule.Kind != commitrequest.ScheduleNone {
+		if assigned.Receipt, err = keyspace.EncodeReceipt(keyspace.Receipt{
+			Kind: keyspace.ReceiptScheduled, ObjectID: uint64(s.id), EventID: ev.EventID, Token: e.Schedule.Token, Tenant: tenant,
+		}); err != nil {
+			return err
+		}
+	}
+	r.str.emits = append(r.str.emits, assigned)
+	if ev.Trigger == logentry.TickManual && defectOn(defectRedriveOrManualBlocks) {
+		r.blockingTick(uint64(s.id), ev.EventID, seq)
+	}
+	return nil
+}
+
+// cancel deletes the scheduled event that c names. It fails with
+// RECEIPT_INVALID when the tenant of c has no such scheduled event, or the
+// token of c is not the token of its receipt.
+func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
+	s := r.stream(c.Stream)
+	if !r.shardStats(s) {
+		return nil
+	}
+	t, ok := r.tenant(s, tenantOf(c.HasTenant, c.TenantTypeID, c.Tenant))
+	if !ok {
+		return nil
+	}
+	ev, found, ok := r.scheduledEvent(s, t, c.EventID)
+	switch {
+	case !ok:
+		return nil
+	case !found && defectOn(defectCancelAfterVisible):
+		return nil
+	case !found || ev.Token != c.Token:
+		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of the stream: the event became visible, was canceled or deleted, or the receipt is not a receipt of a scheduled event")
+	}
+	if !r.unschedule(s, t, c.EventID, ev) {
+		return nil
+	}
+	if defectOn(defectCancelMakesVisible) {
+		byVisible := keyspace.StreamByVisibleAtValue{
+			StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: c.EventID,
+			HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		}
+		if r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
+			r.putStats(t)
+		}
+		return nil
+	}
+	s.deleted = append(s.deleted, ev.Pos)
+	r.gone(s, t, ev.Pos)
+	return nil
+}
+
+// extend moves the visible_at of the scheduled event that e names to the
+// leader time plus the period of its VISIBLE AFTER. It fails with
+// RECEIPT_INVALID when the tenant of e has no such scheduled event, the
+// token of e is not the token of its receipt, or the event came from VISIBLE
+// AT, and with VALUE_OUT_OF_RANGE when the new visible_at is after the end
+// of the range of TIMESTAMP.
+func (r *streamRun) extend(e commitrequest.StreamExtend) error {
+	s := r.stream(e.Stream)
+	if !r.shardStats(s) {
+		return nil
+	}
+	t, ok := r.tenant(s, tenantOf(e.HasTenant, e.TenantTypeID, e.Tenant))
+	if !ok {
+		return nil
+	}
+	ev, found, ok := r.scheduledEvent(s, t, e.EventID)
+	switch {
+	case !ok:
+		return nil
+	case !found || ev.Token != e.Token || ev.AfterMicros <= 0:
+		return dberr.New(reasons.ReceiptInvalid, "the receipt names no scheduled event of VISIBLE AFTER of the stream: the event became visible, was canceled or deleted, came from VISIBLE AT, or the receipt is not a receipt of a scheduled event")
+	}
+	at, overflow := bits.Add64(uint64(r.now)^1<<63, uint64(ev.AfterMicros), 0)
+	if overflow != 0 || int64(at^1<<63) > e.LatestMicros {
+		return dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the period of VISIBLE AFTER is after the end of the range of TIMESTAMP, so the event has no visible_at")
+	}
+	if !r.unschedule(s, t, e.EventID, ev) {
+		return nil
+	}
+	ev.VisibleAt = int64(at ^ 1<<63)
+	if r.addScheduled(s, t, e.EventID, ev) {
+		r.putStats(t)
+	}
+	return nil
+}
+
+// truncate deletes the events of the tenant of s, and every key of its
+// range. It keeps the next sequence number of s. With keepConsumers, it
+// keeps the state of the Consumers for the tenant.
+func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepConsumers bool) {
+	s := r.stream(id)
+	if !r.shardStats(s) {
+		return
+	}
+	t, ok := r.tenant(s, tenant)
+	if !ok {
+		return
+	}
+	if !keepConsumers && !r.truncateConsumers(s, t) {
+		return
+	}
+	if t.has {
+		st := t.stats
+		if s.shard.VisibleCount < st.VisibleCount || s.shard.VisibleBytes < st.VisibleBytes || s.shard.ScheduledCount < st.ScheduledCount || s.shard.ScheduledBytes < st.ScheduledBytes {
+			r.err = fmt.Errorf("stream %d has fewer events on the shard than a tenant has", s.id)
+			return
+		}
+		s.shard.VisibleCount -= st.VisibleCount
+		s.shard.VisibleBytes -= st.VisibleBytes
+		s.shard.ScheduledCount -= st.ScheduledCount
+		s.shard.ScheduledBytes -= st.ScheduledBytes
+		s.shardDirty = true
+		// The events of a Queue wait in the Queue, with no key among the
+		// oldest visible events.
+		if _, queue := queueOf(r.con.set, s.id); st.VisibleCount > 0 && !queue {
+			r.dropAge(s, t)
+		}
+		if st.ScheduledCount > 0 {
+			r.dropSched(s, t)
+		}
+		r.kv.del(minPosKey(s, t))
+	}
+	r.kv.unstage(t.keys)
+	t.keys = nil
+	for _, w := range []*kvcache.Window{t.byVisible(), t.bySeq(), t.schedByTime(), t.schedBySeq()} {
+		w.Truncate()
+	}
+	t.has, t.minPosDirty, t.stats, t.statsDirty = false, false, keyspace.StreamTenantStats{}, true
+	r.kv.truncateRange(t.eventKeys.Span())
+}

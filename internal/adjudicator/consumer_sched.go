@@ -1,0 +1,686 @@
+package adjudicator
+
+import (
+	"bytes"
+	"container/heap"
+	"maps"
+	"reflect"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// The bounds of the deliveries of the Consumers of one Adjudicator.
+const (
+	// maxSchedBytes is the memory budget of the tenants that the schedulers
+	// of the deliveries of all the Consumers of the shard hold, and
+	// smallSchedBytes the budget with the small thresholds of the test-only
+	// build.
+	maxSchedBytes   = 16 << 20
+	smallSchedBytes = 64 << 10
+	// MaxShardInflight is the most events of one Consumer on one shard in
+	// delivery ('INFLIGHT'). Every delivery counts against it: a first
+	// delivery, and the delivery of an event that waited for a redelivery
+	// or was deferred. The events that wait for a redelivery or are
+	// deferred do not count.
+	MaxShardInflight = 10_000
+	// walkWindow is the number of the keys of one read of the walk over the
+	// tenants of a Consumer or of a Stream, and walkReads the most such reads
+	// of one decision.
+	walkWindow = 256
+	walkReads  = 8
+	// maxVisits is the most tenants that one decision of the deliveries
+	// visits, and maxScan the most keys of the events that one decision of
+	// the deliveries or of a backfill reads before it stops. A decision of
+	// the deliveries reads all the due waiting events of a tenant that it
+	// visits, and one key of the scan of the tenant at least, past
+	// maxScan.
+	maxVisits = 4096
+	maxScan   = 4096
+	// maxConsumerChanges is the most events that one ConsumerExpire or one
+	// step of the drop of a Consumer changes.
+	maxConsumerChanges = 1000
+)
+
+// consumerSched is what the Adjudicator holds in memory to decide the
+// deliveries of one Consumer: its turn cursor, its active tenants while they
+// fit in the shard memory budget, and the deadlines of the events in
+// delivery.
+//
+// While !overflow, members holds each tenant with events that wait for a
+// delivery, and ring holds the unparked members in the order of their
+// tenant parts. A decision parks a member that has nothing to deliver now,
+// and an entry puts it back in the ring.
+//
+// The events that wait for a redelivery or are deferred have no state in
+// memory: the key of each tenant among the earliest waiting events
+// (keyspace.ConsumerWaitDueKey) says which tenants have such events that
+// are due, and a decision visits those tenants with the members of the
+// ring, in the order of their tenant parts. So the memory of the scheduler
+// does not grow with them, though max_inflight_per_tenant alone bounds them.
+//
+// When the scheduler memory budget cannot hold the members, overflow becomes
+// true, all members and ring nodes are dropped, and decisions walk the
+// tenants in KV from cursor in the same key order. Every member, scan cursor,
+// and walk cursor is accounted in bytes within consumers.maxBytes. The timers
+// are the deadlines of the deliveries, which MaxShardInflight bounds for each
+// Consumer, so the scheduler always holds them once loaded.
+type consumerSched struct {
+	id uint64
+	// loaded is true when the loader walk ended. walk is the next key of
+	// that walk while !loaded.
+	loaded bool
+	walk   []byte
+	// overflow is true when members are dropped and decisions walk KV.
+	// cursor is the next position on the key circle in both modes, and
+	// after a decision that walks the tenants also holds a cursor of the
+	// scan of a tenant (a 0x02 pending key) when the scan stopped at maxScan
+	// inside the tenant.
+	overflow bool
+	cursor   []byte
+	// idle is where an unbroken run of zero-delivery walks began,
+	// idleWrapped whether those walks wrapped past the end of the keys, and
+	// woken whether a catalog change made the Consumer able to deliver more.
+	idle        []byte
+	idleWrapped bool
+	woken       bool
+	members     map[string]*schedTenant
+	ring        ring.Tree[*schedTenant]
+	// timers holds each event in delivery. pending holds the timers whose
+	// deadline is after the last classified time, and expired the
+	// deliveries whose ack_wait passed.
+	timers  map[[16]byte]*timer
+	pending timerHeap
+	expired []*timer
+	bytes   int64
+	// backfill is the next key of the walk of the backfill over the
+	// tenants of the Stream, or nil before it began.
+	backfill []byte
+	// dropping is true while the drop of the Consumer returns its events.
+	dropping bool
+}
+
+// schedTenant is an active tenant held in memory while !consumerSched.overflow.
+type schedTenant struct {
+	part string
+	// skip is the cursor of the scan for the oldest event that a delivery
+	// can take, a key of the band in the Stream, or nil: every pending event
+	// of the tenant in either band whose place is below skip has an
+	// ordering key that an event in process holds.
+	skip   []byte
+	lag    bool
+	parked bool
+	inRing bool
+}
+
+// Key returns the tenant part of st, the key of st in the ring.
+func (st *schedTenant) Key() string { return st.part }
+
+// timer is the deadline of an event in delivery.
+type timer struct {
+	id    [16]byte
+	part  string
+	band  keyspace.ConsumerBand
+	due   int64
+	seq   uint64
+	index int
+}
+
+// timerHeap orders the timers by their deadlines, then by seq and event ID.
+type timerHeap []*timer
+
+func (h timerHeap) Len() int { return len(h) }
+func (h timerHeap) Less(i, j int) bool {
+	return timerBefore(h[i], h[j])
+}
+func (h timerHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *timerHeap) Push(x any) {
+	t := x.(*timer)
+	t.index = len(*h)
+	*h = append(*h, t)
+}
+func (h *timerHeap) Pop() any {
+	old := *h
+	t := old[len(old)-1]
+	old[len(old)-1] = nil
+	*h = old[:len(old)-1]
+	t.index = -1
+	return t
+}
+
+func timerBefore(a, b *timer) bool {
+	if a.due != b.due {
+		return a.due < b.due
+	}
+	if a.seq != b.seq {
+		return a.seq < b.seq
+	}
+	return bytes.Compare(a.id[:], b.id[:]) < 0
+}
+
+var (
+	sizeOfSchedTenant = int64(reflect.TypeFor[schedTenant]().Size() + 2*reflect.TypeFor[string]().Size())
+)
+
+const noTenantPart = "\xff\xfe"
+
+// tenantStartCursor returns the key at the start of the state of the tenant
+// part of the Consumer id (its 0x01 stats key).
+func tenantStartCursor(id uint64, part string) []byte {
+	start := keyspace.ConsumerStateGroupSpan(id).Start
+	out := make([]byte, 0, len(start)+len(part)+1)
+	return append(append(append(out, start...), part...), 0x01)
+}
+
+// tenantAfterCursor returns the first key after every key of the tenant part
+// of the Consumer id, still within ConsumerStateGroupSpan(id).
+func tenantAfterCursor(id uint64, part string) []byte {
+	if part == noTenantPart {
+		return keyspace.ConsumerShardTailSpan(id).End
+	}
+	start := keyspace.ConsumerStateGroupSpan(id).Start
+	out := make([]byte, 0, len(start)+len(part)+1)
+	return append(append(append(out, start...), part...), keyspace.ConsumerTenantEndMark)
+}
+
+// ringTurn returns the lower bound on schedTenant.part for the next turn of
+// ring mode given cursor.
+func ringTurn(id uint64, cursor []byte) string {
+	if len(cursor) == 0 {
+		return ""
+	}
+	cid, tenant, rest, err := keyspace.DecodeConsumerStatePrefix(cursor)
+	if err != nil || cid != id {
+		return ""
+	}
+	part, err := keyspace.EncodeStreamTenantPart(tenant)
+	if err != nil {
+		return ""
+	}
+	if len(rest) > 0 && rest[0] >= keyspace.ConsumerTenantEndMark {
+		return string(part) + "\x00"
+	}
+	return string(part)
+}
+
+// pendingCursor reports whether cursor is a 0x02 pending-scan cursor of a
+// tenant of the Consumer id, and returns that tenant and its encoded part.
+func pendingCursor(id uint64, cursor []byte) (tenant keyspace.Tenant, part string, ok bool) {
+	if len(cursor) == 0 {
+		return keyspace.Tenant{}, "", false
+	}
+	cid, tn, rest, err := keyspace.DecodeConsumerStatePrefix(cursor)
+	if err != nil || cid != id || len(rest) == 0 || rest[0] != 0x02 {
+		return keyspace.Tenant{}, "", false
+	}
+	p, err := keyspace.EncodeStreamTenantPart(tn)
+	if err != nil {
+		return keyspace.Tenant{}, "", false
+	}
+	return tn, string(p), true
+}
+
+// consumers holds the Consumers of the shard: their set, its source, and the
+// schedulers of their deliveries. Only the holder of the token of serial
+// uses it, except the set, which preload reads under the lock of the cache.
+type consumers struct {
+	source ConsumerSource
+	ready  func([]uint64)
+	set    ConsumerSet
+	scheds map[uint64]*consumerSched
+	// bytes is the memory of all the schedulers (their members, ring
+	// nodes, and cursors), and maxBytes its hard bound.
+	bytes            int64
+	maxBytes         int64
+	maxShardInflight uint64
+	maxVisits        int
+	maxScan          int
+	// metrics counts what the entries did to the events of the Consumers.
+	metrics Metrics
+}
+
+func newConsumers(source ConsumerSource, ready func([]uint64), catalog logentry.LSN) consumers {
+	c := consumers{
+		source:           source,
+		ready:            ready,
+		scheds:           map[uint64]*consumerSched{},
+		maxBytes:         testport.Threshold(int64(maxSchedBytes), int64(smallSchedBytes)),
+		maxShardInflight: MaxShardInflight,
+		maxVisits:        maxVisits,
+		maxScan:          maxScan,
+	}
+	if source == nil {
+		c.set = noConsumers{catalog: catalog}
+	}
+	return c
+}
+
+// sched returns the scheduler of the Consumer id.
+func (cs *consumers) sched(id uint64) *consumerSched {
+	s, ok := cs.scheds[id]
+	if !ok {
+		s = &consumerSched{id: id, members: map[string]*schedTenant{}, timers: map[[16]byte]*timer{}}
+		cs.scheds[id] = s
+	}
+	return s
+}
+
+// adopt takes set, and lets go of the schedulers of the Consumers that it
+// does not have. A Consumer whose max_inflight_per_tenant or max_inflight
+// changed puts its parked tenants back in the ring and wakes any idle walk.
+func (cs *consumers) adopt(set ConsumerSet) {
+	old := cs.set
+	cs.set = set
+	for _, id := range slices.Sorted(maps.Keys(cs.scheds)) {
+		c, ok := set.Consumer(id)
+		if !ok {
+			cs.forget(id)
+			continue
+		}
+		if old == nil {
+			continue
+		}
+		if prev, ok := old.Consumer(id); ok && (prev.MaxInflightPerTenant != c.MaxInflightPerTenant || prev.MaxInflight != c.MaxInflight) {
+			s := cs.scheds[id]
+			cs.unparkAll(s)
+			cs.wakeWalk(s)
+			if c.MaxInflightPerTenant > prev.MaxInflightPerTenant || c.MaxInflight > prev.MaxInflight {
+				s.woken = true
+			}
+		}
+	}
+}
+
+// forget lets go of the scheduler of the Consumer id.
+func (cs *consumers) forget(id uint64) {
+	if s, ok := cs.scheds[id]; ok {
+		cs.bytes -= s.bytes
+		delete(cs.scheds, id)
+	}
+}
+
+// setBytes stores a copy of val (or nil when empty) at *dst and accounts the
+// byte difference in s and cs.
+func (cs *consumers) setBytes(s *consumerSched, dst *[]byte, val []byte) {
+	if len(val) == 0 {
+		val = nil
+	} else {
+		val = bytes.Clone(val)
+	}
+	n := int64(len(val) - len(*dst))
+	*dst = val
+	s.bytes += n
+	cs.bytes += n
+}
+
+func (cs *consumers) setIdle(s *consumerSched, idle []byte, wrapped bool) {
+	cs.setBytes(s, &s.idle, idle)
+	s.idleWrapped = wrapped && len(idle) > 0
+}
+
+func (cs *consumers) wakeWalk(s *consumerSched) {
+	cs.setIdle(s, nil, false)
+}
+
+// ringInsert puts the member st of s in the ring, and ringRemove takes it
+// out. Each counts the change of the memory of the nodes of the ring.
+func (cs *consumers) ringInsert(s *consumerSched, st *schedTenant) {
+	before := s.ring.Bytes()
+	st.inRing = s.ring.Insert(st)
+	cs.addRingBytes(s, before)
+}
+
+func (cs *consumers) ringRemove(s *consumerSched, st *schedTenant) {
+	before := s.ring.Bytes()
+	s.ring.Remove(st.part)
+	st.inRing = false
+	cs.addRingBytes(s, before)
+}
+
+func (cs *consumers) addRingBytes(s *consumerSched, before int64) {
+	delta := s.ring.Bytes() - before
+	s.bytes += delta
+	cs.bytes += delta
+}
+
+// member returns the member part of s, adding it when add is true and s holds
+// its members. It returns nil when s is in walking mode, or part is no member
+// and add is false.
+func (cs *consumers) member(s *consumerSched, part string, add bool) *schedTenant {
+	if st, ok := s.members[part]; ok {
+		return st
+	}
+	if !add || s.overflow {
+		return nil
+	}
+	st := &schedTenant{part: part}
+	s.members[part] = st
+	n := sizeOfSchedTenant + int64(len(part))
+	s.bytes += n
+	cs.bytes += n
+	return st
+}
+
+// leave removes the member st of s when it has no pending events.
+func (cs *consumers) leave(s *consumerSched, st *schedTenant) {
+	if st.lag {
+		return
+	}
+	cs.setSkip(s, st, nil)
+	if st.inRing {
+		cs.ringRemove(s, st)
+	}
+	delete(s.members, st.part)
+	n := sizeOfSchedTenant + int64(len(st.part))
+	s.bytes -= n
+	cs.bytes -= n
+}
+
+// enter puts the member st of s in the key-ordered ring, unless it is there
+// already.
+func (cs *consumers) enter(s *consumerSched, st *schedTenant) {
+	st.parked = false
+	if !st.inRing {
+		cs.ringInsert(s, st)
+	}
+}
+
+// park takes the member st of s out of the ring.
+func (cs *consumers) park(s *consumerSched, st *schedTenant) {
+	if st.inRing {
+		cs.ringRemove(s, st)
+	}
+	st.parked = true
+}
+
+func (cs *consumers) unparkAll(s *consumerSched) {
+	for _, part := range slices.Sorted(maps.Keys(s.members)) {
+		if st := s.members[part]; st.parked {
+			cs.enter(s, st)
+		}
+	}
+}
+
+// overflowed drops all members and ring nodes of s so decisions walk KV from
+// cursor. If cursor sat at the start of a member that had a pending-scan
+// cursor, cursor advances to that pending-scan cursor before dropping the
+// member.
+func (cs *consumers) overflowed(s *consumerSched) {
+	if len(s.cursor) > 0 {
+		if cid, tn, rest, err := keyspace.DecodeConsumerStatePrefix(s.cursor); err == nil && cid == s.id && len(rest) > 0 && rest[0] == 0x01 {
+			if p, err := keyspace.EncodeStreamTenantPart(tn); err == nil {
+				if st := s.members[string(p)]; st != nil && len(st.skip) > 0 {
+					cs.setBytes(s, &s.cursor, st.skip)
+				}
+			}
+		}
+	}
+	s.overflow = true
+	for _, part := range slices.Sorted(maps.Keys(s.members)) {
+		st := s.members[part]
+		st.lag = false
+		cs.leave(s, st)
+	}
+}
+
+// setSkip sets the pending-scan cursor of the member st of s.
+func (cs *consumers) setSkip(s *consumerSched, st *schedTenant, skip []byte) {
+	cs.setBytes(s, &st.skip, skip)
+}
+
+// fit enforces the hard memory bound cs.bytes <= cs.maxBytes by dropping
+// cached members (first on active, then on other Consumers in ID order) and,
+// if needed, idle walk cursors on other Consumers.
+func (cs *consumers) fit(active *consumerSched) {
+	if cs.bytes <= cs.maxBytes {
+		return
+	}
+	if active != nil && !active.overflow && len(active.members) > 0 {
+		cs.overflowed(active)
+		if cs.bytes <= cs.maxBytes {
+			return
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(cs.scheds)) {
+		other := cs.scheds[id]
+		if !other.overflow && len(other.members) > 0 {
+			cs.overflowed(other)
+			if cs.bytes <= cs.maxBytes {
+				return
+			}
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(cs.scheds)) {
+		other := cs.scheds[id]
+		if other == active {
+			continue
+		}
+		cs.wakeWalk(other)
+		cs.setBytes(other, &other.cursor, nil)
+		if cs.bytes <= cs.maxBytes {
+			return
+		}
+	}
+}
+
+// resetSkip clears the pending-scan cursor of the tenant part of s when an
+// event below the cursor (or any event when below is nil) may now be
+// delivered: an entry released an ordering key of the tenant, or added an
+// event below the cursor.
+func (cs *consumers) resetSkip(s *consumerSched, part string, below []byte) {
+	reset := func(skip []byte) bool {
+		return len(skip) > 0 && (below == nil || bytes.Compare(below, skip) < 0)
+	}
+	if st := s.members[part]; st != nil && reset(st.skip) {
+		cs.setSkip(s, st, nil)
+	}
+	if _, curPart, ok := pendingCursor(s.id, s.cursor); ok && curPart == part && reset(s.cursor) {
+		cs.setBytes(s, &s.cursor, tenantStartCursor(s.id, part))
+		cs.wakeWalk(s)
+		cs.fit(s)
+	}
+}
+
+// truncateCursor advances cursor past part when cursor was mid-scan inside
+// part and part was deleted.
+func (cs *consumers) truncateCursor(s *consumerSched, part string) {
+	if _, curPart, ok := pendingCursor(s.id, s.cursor); ok && curPart == part {
+		cs.setBytes(s, &s.cursor, tenantAfterCursor(s.id, part))
+		cs.wakeWalk(s)
+		cs.fit(s)
+	}
+}
+
+// setLag records whether the tenant part of s has events that wait for a
+// delivery, after a change of its state.
+func (cs *consumers) setLag(s *consumerSched, part string, lag bool) {
+	if s.overflow {
+		if !lag {
+			cs.resetSkip(s, part, nil)
+		}
+		return
+	}
+	st := cs.member(s, part, lag)
+	if st == nil {
+		return
+	}
+	st.lag = lag
+	if !lag {
+		cs.leave(s, st)
+		return
+	}
+	cs.enter(s, st)
+	cs.fit(s)
+}
+
+// addTimer holds the timer t of s, in place of a timer of the same event.
+func (cs *consumers) addTimer(s *consumerSched, t *timer) {
+	cs.removeTimer(s, t.id)
+	s.timers[t.id] = t
+	heap.Push(&s.pending, t)
+}
+
+// removeTimer lets go of the timer of the event id of s.
+func (cs *consumers) removeTimer(s *consumerSched, id [16]byte) {
+	t, ok := s.timers[id]
+	if !ok {
+		return
+	}
+	delete(s.timers, id)
+	if t.index >= 0 {
+		heap.Remove(&s.pending, t.index)
+		return
+	}
+	s.expired = slices.DeleteFunc(s.expired, func(x *timer) bool { return x == t })
+}
+
+// removeTenantTimers lets go of the timers of the tenant part of s, of the
+// band in the Stream alone when inStream is true.
+func (cs *consumers) removeTenantTimers(s *consumerSched, part string, inStream bool) {
+	for _, id := range slices.SortedFunc(maps.Keys(s.timers), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+		if t := s.timers[id]; t.part == part && (!inStream || t.band == keyspace.BandInStream) {
+			cs.removeTimer(s, id)
+		}
+	}
+}
+
+// classify moves the deliveries of s whose ack_wait passed at now out of
+// pending to expired, and wakes the walk when it moved one.
+func (cs *consumers) classify(s *consumerSched, now int64) {
+	for s.pending.Len() > 0 && s.pending[0].due <= now {
+		t := heap.Pop(&s.pending).(*timer)
+		cs.wakeWalk(s)
+		s.expired = append(s.expired, t)
+	}
+}
+
+// nextDue returns the earliest deadline of the deliveries of s that did not
+// expire, or false when it has none.
+func (s *consumerSched) nextDue() (int64, bool) {
+	if s.pending.Len() == 0 {
+		return 0, false
+	}
+	return s.pending[0].due, true
+}
+
+// applyConsumers applies what the run r did to the schedulers of the
+// Consumers, after its entry or when it made none: the steps of the walks,
+// the changes of the state of the tenants and of the deadlines, and the
+// changes of the rings and cursors. Then it tells the source which Consumers
+// can deliver more.
+func (c *streamCache) applyConsumers(r *streamRun) {
+	cs := &c.cons
+	readySet := map[uint64]bool{}
+	for _, id := range slices.Sorted(maps.Keys(cs.scheds)) {
+		if s := cs.scheds[id]; s.woken {
+			s.woken = false
+			readySet[id] = true
+		}
+	}
+	for _, rc := range r.con.consList {
+		if rc.counts != (ConsumerCounts{}) {
+			cs.metrics.ConsumerCounted(rc.id, rc.counts)
+		}
+		s, ok := cs.scheds[rc.id]
+		if !ok {
+			continue
+		}
+		if w := rc.walk; w != nil {
+			for _, obs := range w.tenants {
+				cs.removeTenantTimers(s, obs.part, false)
+				for _, t := range obs.timers {
+					cs.addTimer(s, t)
+				}
+				cs.setLag(s, obs.part, obs.lag)
+			}
+			cs.setBytes(s, &s.walk, w.next)
+			if w.done {
+				s.loaded = true
+				cs.setBytes(s, &s.walk, nil)
+				rc.notify = true
+			}
+			cs.fit(s)
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.truncated)) {
+			cs.removeTenantTimers(s, part, false)
+			if st := cs.member(s, part, false); st != nil {
+				st.lag = false
+				cs.leave(s, st)
+			}
+			cs.truncateCursor(s, part)
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.forgotten)) {
+			cs.removeTenantTimers(s, part, true)
+			cs.truncateCursor(s, part)
+			cs.resetSkip(s, part, nil)
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.released)) {
+			cs.resetSkip(s, part, nil)
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.inserted)) {
+			cs.resetSkip(s, part, rc.inserted[part])
+		}
+		for _, op := range rc.timers {
+			if op.t == nil {
+				if tm := s.timers[op.id]; tm != nil && tm.band == op.band {
+					cs.removeTimer(s, op.id)
+				}
+			} else {
+				cs.addTimer(s, op.t)
+			}
+		}
+		for _, part := range slices.Sorted(maps.Keys(rc.touched)) {
+			lag := false
+			if t, ok := rc.byPart[part]; ok {
+				lag = t.has && t.stats.PendingCount() > 0
+			}
+			cs.setLag(s, part, lag)
+		}
+		if p := rc.plan; p != nil {
+			if p.hasCursor {
+				cs.setBytes(s, &s.cursor, p.cursor)
+			}
+			if s.overflow {
+				cs.setIdle(s, p.idle, p.idleWrapped)
+			} else {
+				for _, part := range slices.Sorted(maps.Keys(rc.skips)) {
+					if rc.released[part] || rc.truncated[part] || rc.forgotten[part] {
+						continue
+					}
+					st := s.members[part]
+					if st == nil || !st.lag {
+						continue
+					}
+					skip := rc.skips[part]
+					if ins, ok := rc.inserted[part]; ok && len(skip) > 0 && bytes.Compare(ins, skip) < 0 {
+						skip = nil
+					}
+					cs.setSkip(s, st, skip)
+				}
+				for _, st := range p.parked {
+					if s.members[st.part] == st && !p.unparked[st.part] {
+						cs.park(s, st)
+					}
+				}
+			}
+			cs.fit(s)
+		}
+		if rc.backfilled {
+			cs.setBytes(s, &s.backfill, rc.backfill)
+			cs.fit(s)
+		}
+		if rc.notify {
+			cs.wakeWalk(s)
+			readySet[rc.id] = true
+		}
+	}
+	if len(readySet) > 0 && cs.ready != nil {
+		cs.ready(slices.Sorted(maps.Keys(readySet)))
+	}
+}

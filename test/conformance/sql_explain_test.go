@@ -1,7 +1,6 @@
 package conformance
 
 import (
-	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -334,7 +333,7 @@ const generatedRandomScenarios = 10
 // relational Cluster generator (parent/self-REF, non-leading REF child,
 // PK-leading REF child, single & composite nullable UNIQUE constraints,
 // scalar & Array(STRING) bitmap indexes), this test verifies:
-//   - exact 8-column EXPLAIN agreement (including pagination, multi-hop REF
+//   - exact EXPLAIN agreement (including pagination, multi-hop REF
 //     paths with terminal .id elision, forward/incoming link checks),
 //   - Layer 1 SoundnessOracle on 100% of non-conflicting commits (zero skips:
 //     Tx A results and final DB state match serial S0 -> Tx B -> Tx A),
@@ -368,7 +367,6 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 		var logSeq int64
 
 		for _, mode := range []rangegen.Mode{rangegen.ModeShared, rangegen.ModeTenanted} {
-			r := rand.New(rand.NewPCG(seed+uint64(mode)+1, seed*19+uint64(mode)*7+31))
 			// The test cannot read the object ID of the tenant type, so the
 			// tenants of the cluster are in buckets of another tenant type.
 			cluster := rangegen.NewCluster(seed, mode, 1)
@@ -386,7 +384,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 			}
 			cl.execDDL(t, ddlSteps...)
 
-			s0, seedBatches := cluster.SeedDB(r)
+			s0, seedBatches := cluster.SeedDB()
 			seedByTenant := map[string][]*osmiav1.SqlStep{}
 			for _, sb := range seedBatches {
 				steps := make([]*osmiav1.SqlStep, len(sb.SQLs))
@@ -402,13 +400,14 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					sqlStep("TRUNCATE TABLE c_ref"),
 					sqlStep("TRUNCATE TABLE c_lead"),
 					sqlStep("TRUNCATE TABLE p"),
+					sqlStep("TRUNCATE TABLE nb"),
 				)
 				if steps := seedByTenant[ten]; len(steps) > 0 {
 					batchInOrShared(t, cl, ten, steps...)
 				}
 			}
 
-			suite := rangegen.BuildSuite(cluster, s0, r, generatedRandomScenarios)
+			suite := rangegen.BuildSuite(cluster, s0, seed+uint64(mode), generatedRandomScenarios)
 			for _, sc := range suite {
 				// PageByteCutoff uses internal ScanLimit=1 and is verified in test/rangegen.
 				if sc.PageMode == rangegen.PageByteCutoff {
@@ -417,7 +416,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 				stmt := sc.Target.Spec
 				params := rangeParams(stmt.Params)
 
-				// 1. Verify exact 8-column EXPLAIN match.
+				// 1. Verify the exact EXPLAIN match.
 				gotExplain := explainRowsFor(t, cl, sc.Tenant, stmt.SQL, params, sc.PageSize)
 				if len(gotExplain) != len(sc.Target.Explain) {
 					t.Fatalf("%s/%s: EXPLAIN %q returned %d rows (%+v), want %d (%+v)",
@@ -448,7 +447,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 				}
 
 				// 3. Synthesize and run boundary probes.
-				probes := rangegen.SynthesizeProbes(cluster, s0, &sc, txARes, r)
+				probes := rangegen.SynthesizeProbes(cluster, s0, &sc, txARes)
 				for _, probe := range probes {
 					txBWrites, err := s0.Clone().ApplyMutation(probe.Mutation)
 					if err != nil {
@@ -651,6 +650,17 @@ func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1
 		for _, c := range v[5].GetArrayValue().GetValues() {
 			rcols = append(rcols, c.GetStringValue())
 		}
+		sortBranch := ""
+		if !isNull(v[8]) {
+			sortBranch = v[8].GetStringValue()
+		}
+		keyOrdered := rangegen.KeyOrderedNull
+		if !isNull(v[9]) {
+			keyOrdered = rangegen.KeyOrderedFalse
+			if v[9].GetBoolValue() {
+				keyOrdered = rangegen.KeyOrderedTrue
+			}
+		}
 		out[i] = rangegen.ExplainRow{
 			ObjectType:   v[0].GetStringValue(),
 			SchemaName:   v[1].GetStringValue(),
@@ -659,6 +669,9 @@ func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1
 			KeyName:      kn,
 			RangeColumns: rcols,
 			Path:         path,
+			Optional:     v[7].GetBoolValue(),
+			SortBranch:   sortBranch,
+			KeyOrdered:   keyOrdered,
 		}
 	}
 	return out

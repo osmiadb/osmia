@@ -36,6 +36,9 @@ const (
 	RoleTenantNextBucket
 	RoleRangeIn
 	RoleRangeOut
+	// RoleOptionalOmittedColumn updates a column that only the OPTIONAL
+	// items that the request omits read.
+	RoleOptionalOmittedColumn
 )
 
 // String returns the canonical name of r.
@@ -65,8 +68,9 @@ func (r BoundaryRole) String() string {
 		RoleTenantNextBucket:          "TenantNextBucket",
 		RoleRangeIn:                   "RangeIn",
 		RoleRangeOut:                  "RangeOut",
+		RoleOptionalOmittedColumn:     "OptionalOmittedColumn",
 	}
-	if int(r) < len(names) {
+	if r >= 0 && int(r) < len(names) {
 		return names[r]
 	}
 	return fmt.Sprintf("BoundaryRole(%d)", r)
@@ -99,6 +103,7 @@ func AllBoundaryRoles() []BoundaryRole {
 		RoleTenantNextBucket,
 		RoleRangeIn,
 		RoleRangeOut,
+		RoleOptionalOmittedColumn,
 	}
 }
 
@@ -272,6 +277,21 @@ func VerifySerialSoundness(
 			return fmt.Errorf("soundness: final DB mismatch vs serial (S0 -> Tx B -> Tx A) for %q after %v: %s",
 				targetStmt.SQL, txBMut.SQLs, diff)
 		}
+	}
+	return nil
+}
+
+// VerifyRows checks that got holds the rows that the last step of txA
+// returns on s0, in their order when the statement orders them.
+func VerifyRows(s0 *ShadowDB, ten string, txA []PlannedStmt, pageReq *ShadowPageReq, got [][]Value) error {
+	res, err := ShadowExecuteTx(s0, ten, txA, pageReq)
+	if err != nil {
+		return err
+	}
+	stmt := txA[len(txA)-1].Spec
+	ordered := len(stmt.OrderBy) > 0 || stmt.PageMode != PageNone || stmt.Proj == ProjCount
+	if diff := compareResultRows(got, res.Steps[len(txA)-1].Rows, ordered); diff != "" {
+		return fmt.Errorf("rows of %q: %s", stmt.SQL, diff)
 	}
 	return nil
 }

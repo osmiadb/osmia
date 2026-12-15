@@ -68,13 +68,14 @@ func TestTheEncodingRefusesAStreamDeleteThatNoBuildCanApply(t *testing.T) {
 // The bytes of an event do not depend on the order of its headers, and an
 // event decodes to itself with its headers in the order of their names.
 func FuzzStreamEvent(f *testing.F) {
-	f.Add([]byte("payload"), "invoice.paid", "b", "2", "a", "1", true, "tenant", int64(-5), uint64(9))
-	f.Add([]byte{}, "", "", "", "\xff", "", false, "", int64(0), uint64(0))
-	f.Add([]byte{0}, "t", "same", "x", "same", "y", true, "", int64(1)<<62, ^uint64(0))
-	f.Fuzz(func(t *testing.T, payload []byte, typ, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
+	f.Add([]byte("payload"), true, "b", "2", "a", "1", true, "tenant", int64(-5), uint64(9))
+	f.Add([]byte{}, true, "", "", "\xff", "", false, "", int64(0), uint64(0))
+	f.Add([]byte{0}, false, "same", "x", "same", "y", true, "", int64(1)<<62, ^uint64(0))
+	f.Add([]byte("0"), false, "0", "0", "1", "0", false, "\xec", int64(-5), uint64(9))
+	f.Fuzz(func(t *testing.T, payload []byte, hasOrderingKey bool, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
 		e := logentry.StreamEvent{
 			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
-			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: len(typ)%2 == 0, OrderingKey: n1,
+			HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: hasOrderingKey, OrderingKey: n1,
 			HasName: hasTenant && len(payload)%2 == 1, Name: v2,
 			Headers: []logentry.StreamHeader{{Name: n1, Value: v1}, {Name: n2, Value: v2}},
 			Payload: payload,
@@ -92,11 +93,7 @@ func FuzzStreamEvent(f *testing.F) {
 			e.Name = ""
 		}
 		data, err := logentry.EncodeStreamEvent(e)
-		valid := true
-		for _, s := range []string{typ, n1, v1, n2, v2, e.Tenant} {
-			valid = valid && utf8.ValidString(s)
-		}
-		if !valid {
+		if !streamEventStringsAreUTF8(e) {
 			// Every string of the DB is valid UTF-8, and the encoding
 			// refuses one that is not.
 			if err == nil {
@@ -136,6 +133,52 @@ func FuzzStreamEvent(f *testing.F) {
 			t.Fatalf("Size = %d, want %d", e.Size(), size)
 		}
 	})
+}
+
+// streamEventStringsAreUTF8 reports whether every string that
+// EncodeStreamEvent puts into the bytes of e is valid UTF-8.
+func streamEventStringsAreUTF8(e logentry.StreamEvent) bool {
+	for _, s := range []string{e.Tenant, e.OrderingKey, e.Name} {
+		if !utf8.ValidString(s) {
+			return false
+		}
+	}
+	for _, h := range e.Headers {
+		if !utf8.ValidString(h.Name) || !utf8.ValidString(h.Value) {
+			return false
+		}
+	}
+	return true
+}
+
+// The encoding refuses an event with a string that is not UTF-8 in each
+// field that it encodes, and takes the same event with the string made valid.
+func TestTheEncodingRefusesAnEventWithAStringThatIsNotUTF8(t *testing.T) {
+	const bad = "\xec"
+	for _, c := range []struct {
+		name string
+		set  func(e *logentry.StreamEvent, s string)
+	}{
+		{"tenant", func(e *logentry.StreamEvent, s string) { e.Tenant = s }},
+		{"ordering key", func(e *logentry.StreamEvent, s string) { e.OrderingKey = s }},
+		{"name", func(e *logentry.StreamEvent, s string) { e.Name = s }},
+		{"header name", func(e *logentry.StreamEvent, s string) { e.Headers[0].Name = s }},
+		{"header value", func(e *logentry.StreamEvent, s string) { e.Headers[0].Value = s }},
+	} {
+		for _, s := range []string{"ok", bad} {
+			e := logentry.StreamEvent{
+				EventID: [16]byte{0x01}, Seq: 1, EmittedAt: 5, VisibleAt: 6,
+				HasTenant: true, TenantTypeID: testTenantType, Tenant: "t",
+				HasOrderingKey: true, OrderingKey: "k", HasName: true, Name: "n",
+				Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}},
+			}
+			c.set(&e, s)
+			_, err := logentry.EncodeStreamEvent(e)
+			if valid := s != bad; streamEventStringsAreUTF8(e) != valid || (err == nil) != valid {
+				t.Errorf("%s %q: EncodeStreamEvent error = %v, UTF-8 = %v", c.name, s, err, streamEventStringsAreUTF8(e))
+			}
+		}
+	}
 }
 
 func TestDecodeStreamEventRefusesBytesThatAreNotAnEvent(t *testing.T) {

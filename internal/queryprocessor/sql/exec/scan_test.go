@@ -245,6 +245,13 @@ func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
 	if divZero.Kind != scanplan.BitmapAllRows {
 		t.Fatalf("evalBitmapExpr(n = 1 / 0).Kind = %v, want BitmapAllRows", divZero.Kind)
 	}
+
+	// The kinds that only the executor emits are not planned kinds.
+	for _, kind := range []scanplan.BitmapExprKind{scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue} {
+		if _, err := r.evalBitmapExpr(&plan.BitmapExpr{Kind: kind}, nil, env, func() *account.Statement { return acct }, nil, true); err == nil {
+			t.Errorf("evalBitmapExpr of kind %d succeeded, want an error", kind)
+		}
+	}
 }
 
 // The elements of has_any count in the working memory of the statement, as

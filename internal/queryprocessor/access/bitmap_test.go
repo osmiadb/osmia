@@ -1040,6 +1040,13 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}
 	resAll.Release()
 
+	// The kinds that the executor lowers before the scan are not evaluated.
+	for _, kind := range []scanplan.BitmapExprKind{scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray} {
+		if _, err := EvalBitmap(m, statement(t), tbl, &BitmapExpr{Kind: kind, IndexID: 1, Source: s1}); err == nil {
+			t.Errorf("EvalBitmap of kind %d succeeded, want an error", kind)
+		}
+	}
+
 	// Verify complementary 0x00 OCC reads under NOT (TX-3):
 	// NOT (status = 'open') must record complementary 0x00 spans covering
 	// 'closed' (< 'open') and 'pending' (> 'open'), plus NULL and row_id_map.

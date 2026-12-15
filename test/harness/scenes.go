@@ -229,6 +229,137 @@ var DynamicSceneNames = []string{
 	SceneCommitEmitReturning, SceneCommitCancelRename,
 }
 
+// The scenes of ON ROW ERROR SKIP on a server. The harness counts them from
+// the history (countSkipScenes), and from the runs of osmia sql
+// (runSQLSkipCLI).
+const (
+	// SceneSkipTableRows is a committed INSERT into a table with ON ROW
+	// ERROR SKIP and RETURNING that returned the row of an input row, and
+	// skipped another input row.
+	SceneSkipTableRows = "skip_table_rows_returned_and_skipped"
+	// SceneSkipEventRows is a committed EMIT with ON ROW ERROR SKIP and
+	// RETURNING that returned the receipt of an input row, and skipped
+	// another input row.
+	SceneSkipEventRows = "skip_event_rows_returned_and_skipped"
+	// SceneSkipDeadLetterRows is a committed INSERT INTO dead_letters() with
+	// ON ROW ERROR SKIP and RETURNING that returned the row of an input row,
+	// and skipped another input row.
+	SceneSkipDeadLetterRows = "skip_dead_letter_rows_returned_and_skipped"
+	// SceneSkipCombined is a committed transaction whose INSERT into a
+	// table, EMIT, and INSERT INTO dead_letters() each skipped an input row
+	// with ON ROW ERROR SKIP.
+	SceneSkipCombined = "skip_table_event_dead_letter_in_one_transaction"
+	// SceneSkipCommitSteps is a committed Transaction whose statement in
+	// CommitTx.steps skipped an input row with ON ROW ERROR SKIP.
+	SceneSkipCommitSteps = "skip_in_commit_steps"
+	// SceneSkipReplayed is a send of an idempotency key that got the answer
+	// of an earlier send, with the RowErrors of a statement with ON ROW
+	// ERROR SKIP.
+	SceneSkipReplayed = "skip_replayed_for_key"
+	// SceneSkipDryRun is a batch with dry_run that succeeded, whose
+	// statement skipped an input row with ON ROW ERROR SKIP.
+	SceneSkipDryRun = "skip_dry_run"
+	// SceneSkipAssertionFailed is a request with a statement with ON ROW
+	// ERROR SKIP that failed with ASSERTION_FAILED.
+	SceneSkipAssertionFailed = "skip_assertion_failed"
+	// SceneSkipSQLCLI is a run of osmia sql whose statement skipped an input
+	// row with ON ROW ERROR SKIP, and that wrote the error of the row.
+	SceneSkipSQLCLI = "skip_sql_cli_row_errors"
+)
+
+// SkipRowSceneNames are the scenes of the input rows that ON ROW ERROR SKIP
+// writes and skips in one statement, of each kind of statement, and in one
+// transaction. Each run of a load on a server aims at each of them.
+var SkipRowSceneNames = []string{SceneSkipTableRows, SceneSkipEventRows, SceneSkipDeadLetterRows, SceneSkipCombined}
+
+// SkipSceneNames are the scenes of ON ROW ERROR SKIP on a server.
+var SkipSceneNames = slices.Concat(SkipRowSceneNames, []string{
+	SceneSkipCommitSteps, SceneSkipReplayed, SceneSkipDryRun, SceneSkipAssertionFailed, SceneSkipSQLCLI,
+})
+
+// The kinds of the statements with ON ROW ERROR SKIP (skipKindOf).
+const (
+	skipNone = iota
+	skipTable
+	skipEvent
+	skipDeadLetter
+)
+
+// skipKindOf returns the kind of the statement sql: an INSERT into a table,
+// an EMIT, or an INSERT INTO dead_letters() with ON ROW ERROR SKIP, or
+// skipNone.
+func skipKindOf(sql string) int {
+	switch {
+	case !strings.Contains(sql, " ON ROW ERROR SKIP"):
+		return skipNone
+	case strings.HasPrefix(sql, "EMIT INTO "):
+		return skipEvent
+	case strings.HasPrefix(sql, "INSERT INTO dead_letters("):
+		return skipDeadLetter
+	case strings.HasPrefix(sql, "INSERT INTO "):
+		return skipTable
+	}
+	return skipNone
+}
+
+// countSkipScenes counts the scenes of ON ROW ERROR SKIP of ops
+// (SkipSceneNames), except SceneSkipSQLCLI.
+func countSkipScenes(ops []Op) Scenes {
+	s := Scenes{}
+	for _, name := range SkipSceneNames {
+		if name != SceneSkipSQLCLI {
+			s[name] = 0
+		}
+	}
+	rowScenes := map[int]string{skipTable: SceneSkipTableRows, skipEvent: SceneSkipEventRows, skipDeadLetter: SceneSkipDeadLetterRows}
+	for _, op := range ops {
+		req := op.Request
+		if req == nil || req.Method == MethodQuery {
+			continue
+		}
+		skips := false
+		for _, st := range req.Steps {
+			skips = skips || skipKindOf(st.SQL) != skipNone
+		}
+		if !skips {
+			continue
+		}
+		if op.Reason == reasons.AssertionFailed.Reason() {
+			s[SceneSkipAssertionFailed]++
+		}
+		if op.Outcome != OK || op.Response == nil || len(op.Response.Results) != len(req.Steps) || op.Finish == FinishRollback {
+			continue
+		}
+		skipped := map[int]bool{}
+		inCommit := false
+		for j, st := range req.Steps {
+			kind, res := skipKindOf(st.SQL), op.Response.Results[j]
+			if kind == skipNone || len(res.RowErrors) == 0 {
+				continue
+			}
+			skipped[kind] = true
+			inCommit = inCommit || j >= len(req.Steps)-req.CommitSteps
+			if !req.DryRun && strings.Contains(st.SQL, " RETURNING ") && len(res.ReturnedRowIndices) > 0 {
+				s[rowScenes[kind]]++
+			}
+		}
+		switch {
+		case len(skipped) == 0:
+		case req.DryRun:
+			s[SceneSkipDryRun]++
+		case op.Response.Replayed:
+			s[SceneSkipReplayed]++
+		}
+		if !req.DryRun && len(skipped) == 3 {
+			s[SceneSkipCombined]++
+		}
+		if !req.DryRun && inCommit && req.CommitSteps > 0 {
+			s[SceneSkipCommitSteps]++
+		}
+	}
+	return s
+}
+
 // forcedRunOf returns the end of ops[i], a Transaction of a kind of
 // Request.Forced: a commit, or the reason of its error. ok is false when its
 // outcome is unknown, when its client cut its connection, when no server
@@ -744,6 +875,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 		}
 	}
 	s.Add(countDynamicScenes(ops))
+	s.Add(countSkipScenes(ops))
 	return s
 }
 

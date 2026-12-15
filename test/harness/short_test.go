@@ -82,10 +82,13 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // happens in the runs on a server: an EMIT that max_size rejects, one that
 // max_size_per_tenant rejects, the delete of the oldest events to make room
 // for an event, the delete of the events older than max_age, and a new
-// segment of the Stream layer. The runs of the fixed seeds also reach each
-// scene of the online changes of the definitions of tables, and the runs on
-// a server each scene of the probes of the limits and of the unsettled
-// events.
+// segment of the Stream layer. Each run on a server, and the runs of the
+// faults, reach each scene of SkipRowSceneNames: INSERT into a table, EMIT,
+// and INSERT INTO dead_letters() with ON ROW ERROR SKIP that return a row
+// and skip another, and the three in one transaction. The runs of the fixed
+// seeds also reach each scene of the online changes of the definitions of tables, and the runs on
+// a server each scene of the probes of the limits, of the unsettled events,
+// and of ON ROW ERROR SKIP.
 func TestShortRun(t *testing.T) {
 	harness.NeedProcesses(t)
 	seeds := shortRunSeeds(t)
@@ -111,6 +114,9 @@ func TestShortRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("%d events, %d commits, state at %s, scenes %v", len(res.History), len(res.Commits), res.Live, res.Scenes)
+			if missing := res.Scenes.Missing(harness.SkipRowSceneNames); len(missing) > 0 {
+				t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the run on a server", missing)
+			}
 			servers.Add(res.Scenes)
 			total.Add(res.Scenes)
 			reportViolations(t, res)
@@ -132,6 +138,9 @@ func TestShortRun(t *testing.T) {
 	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults)
 	t.Logf("faults that the short run injected: %v", injected)
 	checkFaults(t, size, len(seeds), injected, faults)
+	if missing := faults.Missing(harness.SkipRowSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the faults", missing)
+	}
 	all := harness.Scenes{}
 	all.Add(total)
 	all.Add(faults)
@@ -168,6 +177,9 @@ func checkShortRunScenes(t *testing.T, servers, all harness.Scenes) {
 	}
 	if missing := servers.Missing(harness.UnsettledSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the probes of the unsettled events did not happen in the runs of the fixed seeds on a server", missing)
+	}
+	if missing := servers.Missing(harness.SkipSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the fixed seeds on a server", missing)
 	}
 }
 

@@ -544,6 +544,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		}
 		l.workers = append(l.workers, tw)
 	}
+	p.addSkipMixOps(seed.Rand(streamSkipMix), &l)
 	if len(l.workers) >= 2 && len(p.tenants) > 0 {
 		// Pair concurrent composite-LINK parent delete vs child insert and
 		// cross-link ORDER BY pagination vs concurrent mutations across workers
@@ -716,6 +717,7 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	)
 
 	// Regular worker 1: first 2 ops + Data Shard atomic table and Stream op +
+	// a combined transaction of ON ROW ERROR SKIP, sent twice with its key +
 	// PURGE TENANT of a tenant with a row on the same Data Shard.
 	var w1 txWorker
 	if len(l.workers) > 1 {
@@ -723,8 +725,9 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 		w1.ops = keepNonWorkQueue(w1.ops, 2)
 	}
 	tn := p.tenants[0]
+	w1.ops = append(w1.ops, p.rowsAndEventOp(rng, modes, tn))
+	w1.ops = append(w1.ops, p.skipMixOp(rng, skipMixKeyed)...)
 	w1.ops = append(w1.ops,
-		p.rowsAndEventOp(rng, modes, tn),
 		txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
 			{SQL: "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + shCfgTable + " WHERE k = $p3", Params: []Value{p.newKey(0), p.writer(), Int64Value(0)}},
 			{SQL: "INSERT INTO " + ccTable + " (id, a, b, c, w) VALUES ($p1, 0, NULL, 0, $p2)", Params: []Value{p.newKey(1), p.writer()}},
@@ -2396,4 +2399,183 @@ func (p *planner) forcedOptional(rng *rand.Rand) []txOp {
 	}})
 	tx.decide = func([]StepResult) ([]Step, bool) { return rest, false }
 	return []txOp{insert, tx}
+}
+
+// skipMixOps is the number of the combined requests of ON ROW ERROR SKIP
+// (skipMixOp) that each load has.
+const skipMixOps = 6
+
+// The ways in which the load sends a combined request of ON ROW ERROR SKIP.
+const (
+	// skipMixKeyed is a batch with an idempotency key, which its worker
+	// sends twice, so that the second send gets the answer of the first.
+	skipMixKeyed = iota
+	// skipMixCommitSteps is a Transaction whose last statements go in
+	// CommitTx.steps.
+	skipMixCommitSteps
+	// skipMixDryRun is a batch with dry_run and without a marker.
+	skipMixDryRun
+	// skipMixAborted is a batch whose assert on the INSERT into apTable
+	// fails it with ASSERTION_FAILED, or a Transaction that ends with
+	// RollbackTx.
+	skipMixAborted
+	skipMixModes
+)
+
+// addSkipMixOps adds skipMixOps combined requests of ON ROW ERROR SKIP to
+// the workers of l, with the random numbers of rng: in the ways of
+// skipMixModes in turn, at a random place among the requests of a worker.
+func (p *planner) addSkipMixOps(rng *rand.Rand, l *txLoad) {
+	for k := range skipMixOps {
+		w := k % len(l.workers)
+		ops := l.workers[w].ops
+		l.workers[w].ops = slices.Insert(ops, rng.IntN(len(ops)+1), p.skipMixOp(rng, k%skipMixModes)...)
+	}
+}
+
+// skipMixOp returns the requests of one combined transaction of ON ROW ERROR
+// SKIP with a tenant of the load, sent in the way mode, with the random
+// numbers of rng. The transaction inserts rows into apTable, emits events
+// to a Stream of loadStreams or to the Queue ev_q, and puts events in the
+// DLQ of c_fan or of ev_q, each with ON ROW ERROR SKIP and RETURNING, and
+// each with an input row that it writes and one that it skips. Then, at
+// times, it inserts into acTable a child of the last row that the INSERT
+// into apTable wrote, through last_insert_value(). At times, it ends with
+// an EMIT with ON ROW ERROR SKIP to altEvTenant, whose definition the worker
+// of the changes changes, of an event and of one whose k is a CAST of the
+// marker of the names of the events, which fails with INVALID_VALUE.
+func (p *planner) skipMixOp(rng *rand.Rand, mode int) []txOp {
+	tn := p.tenants[rng.IntN(len(p.tenants))]
+	m := p.markers + 1
+	w := p.writer()
+	steps := []Step{p.skipMixTable(rng, w, mode)}
+	if rng.IntN(2) == 0 {
+		steps = append(steps, Step{SQL: "INSERT INTO " + acTable + " (p, k, w) VALUES (last_insert_value(" + apTable + ".id), $p1, $p2)", Params: []Value{p.newKey(0), w}})
+	}
+	steps = append(steps, skipMixEmit(rng, m, mode == skipMixKeyed || mode == skipMixCommitSteps), skipMixDLQ(rng, m))
+	if rng.IntN(2) == 0 {
+		steps = append(steps, Step{
+			SQL:    "EMIT INTO " + altEvTenant + " (k, w) VALUES ($p1, $p2), (CAST(lower($p3) AS INT64), $p4) ON ROW ERROR SKIP",
+			Params: []Value{Int64Value(int64(rng.IntN(1000))), w, StringValue(markerEventName + "-k"), w},
+		})
+	}
+	switch mode {
+	case skipMixDryRun:
+		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: steps, dryRun: true}}
+	case skipMixCommitSteps:
+		steps = p.markedIn(tn, steps)
+		return []txOp{{method: MethodTransaction, tenant: tn, steps: steps, commitSteps: len(steps) - rng.IntN(2)}}
+	case skipMixAborted:
+		if rng.IntN(2) == 0 {
+			steps[0].Assert = nil
+			return []txOp{{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), rollback: true}}
+		}
+		return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}}
+	}
+	steps = p.markedIn(tn, steps)
+	op := txOp{method: MethodExecuteTx, tenant: tn, steps: steps, key: fmt.Sprintf("key-skip-%d", p.markers), ttlSeconds: longTTLSeconds}
+	return []txOp{op, op}
+}
+
+// skipMixTable returns an INSERT into apTable with ON ROW ERROR SKIP and
+// RETURNING of two or three rows with the writer w, for a request sent in
+// the way mode: the first with the amount startAmount, the second with an
+// amount that breaks a CHECK constraint after the row took its number, and
+// the third with either. For skipMixAborted, it has an assert that its count
+// is the number of its rows, which the skipped row fails. For skipMixDryRun,
+// it does not return the key, whose number the checks read from the
+// committed entries.
+func (p *planner) skipMixTable(rng *rand.Rand, w Value, mode int) Step {
+	amounts := []int64{startAmount, -1}
+	if rng.IntN(2) == 0 {
+		amounts[1] = apMaxAmount + 1
+	}
+	if rng.IntN(2) == 0 {
+		amounts = append(amounts, []int64{startAmount, -1}[rng.IntN(2)])
+	}
+	var ts tuples
+	for _, a := range amounts {
+		ts.add(Int64Value(a), w)
+	}
+	st := ts.step("INSERT INTO " + apTable + " (n, w)")
+	switch mode {
+	case skipMixDryRun:
+		st.SQL += " ON ROW ERROR SKIP RETURNING n, d"
+	case skipMixAborted:
+		st.SQL += " ON ROW ERROR SKIP RETURNING id, n, d"
+		st.Assert = &Assert{Kind: AssertEq, N: uint64(len(amounts))}
+	default:
+		st.SQL += " ON ROW ERROR SKIP RETURNING id, n, d"
+	}
+	return st
+}
+
+// skipMixEmit returns an EMIT with ON ROW ERROR SKIP and RETURNING of two
+// or three events with the tags of the marker m, to a Stream of loadStreams
+// or to the Queue ev_q, with the random numbers of rng. With room, the
+// Stream is one that makes room for its events, so that the EMIT does not
+// fail for want of room, and the load does not drop it. The first event has
+// a value of n that the CHECK constraint of the Stream allows, the second
+// one that it does not allow, or a CAST of the marker of the names of the
+// events, which fails with INVALID_VALUE, and the third either.
+func skipMixEmit(rng *rand.Rand, m int64, room bool) Step {
+	target, typ := queueName, queueTypes[rng.IntN(len(queueTypes))]
+	if rng.IntN(2) == 0 {
+		streams := loadStreams
+		if room {
+			streams = slices.DeleteFunc(slices.Clone(loadStreams), func(s streamSpec) bool { return !s.dropOldest })
+		}
+		target, typ = streams[rng.IntN(len(streams))].name, eventTypes[rng.IntN(len(eventTypes))]
+	}
+	amounts := []string{fmt.Sprint(rng.IntN(10)), "-1"}
+	if rng.IntN(2) == 0 {
+		amounts[1] = markerEventName + "-n"
+	}
+	if rng.IntN(2) == 0 {
+		amounts = append(amounts, []string{"1", "-1"}[rng.IntN(2)])
+	}
+	var params []Value
+	add := func(v Value) string {
+		params = append(params, v)
+		return mark(len(params) - 1)
+	}
+	tuples := make([]string, len(amounts))
+	for k, a := range amounts {
+		tuples[k] = "(" + add(StringValue(typ)) + ", " + add(BytesValue([]byte(eventTag(m, k)+"mix"))) + ", CAST(lower(" + add(StringValue(a)) + ") AS INT64))"
+	}
+	return Step{SQL: "EMIT INTO " + target + " (type, payload, n) VALUES " + strings.Join(tuples, ", ") + " ON ROW ERROR SKIP RETURNING _receipt", Params: params}
+}
+
+// skipMixDLQ returns an INSERT INTO dead_letters() with ON ROW ERROR SKIP
+// and RETURNING of two or three events of the type cw.job with the tags of
+// the marker m, into the DLQ of c_fan or of ev_q, with the random numbers of
+// rng: from VALUES, or from unnest of a parameter. The first event has a
+// _deliver_count of 1 or more, the second one of 0, which fails its row with
+// INVALID_VALUE, and the third either.
+func skipMixDLQ(rng *rand.Rand, m int64) Step {
+	target := cwFanName
+	if rng.IntN(2) == 0 {
+		target = queueName
+	}
+	counts := []uint64{uint64(1 + rng.IntN(2)), 0}
+	if rng.IntN(2) == 0 {
+		counts = append(counts, uint64(rng.IntN(2)))
+	}
+	head := "INSERT INTO dead_letters(" + target + ") (type, payload, _deliver_count)"
+	var st Step
+	if rng.IntN(2) == 0 {
+		elems := make([]Value, len(counts))
+		for k, c := range counts {
+			elems[k] = StructValue(StringValue(cwJobType), BytesValue([]byte(eventTag(m, len(counts)+k)+"dlq")), Uint64Value(c))
+		}
+		st = Step{SQL: head + " SELECT u.t, u.p, u.c FROM unnest($p1) AS u(t STRING, p BYTES, c UINT64)", Params: []Value{ArrayValue(elems...)}}
+	} else {
+		var ts tuples
+		for k, c := range counts {
+			ts.add(StringValue(cwJobType), BytesValue([]byte(eventTag(m, len(counts)+k)+"dlq")), Uint64Value(c))
+		}
+		st = ts.step(head)
+	}
+	st.SQL += " ON ROW ERROR SKIP RETURNING type"
+	return st
 }

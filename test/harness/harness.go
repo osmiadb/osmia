@@ -270,6 +270,10 @@ const streamPages uint64 = 1 << 38
 // working-memory limit probe alongside concurrent worker traffic.
 const streamBitmapMemProbe uint64 = 1 << 39
 
+// streamSkipMix decides the combined requests of ON ROW ERROR SKIP of the
+// load of a run on a server (addSkipMixOps).
+const streamSkipMix uint64 = 1 << 42
+
 // streamEvents is the stream of the requests of worker 0 of a run on a
 // server on the Streams: worker w reads streamEvents + w, so that these
 // requests leave the other streams of the worker as they are.

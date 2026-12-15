@@ -736,9 +736,11 @@ func dlqTuples(s *syntax.Insert, params []Value) ([][]syntax.Expr, []Value, erro
 
 // dlqFails returns what the INSERT INTO dead_letters() s with the
 // parameters params in a batch of the tenant ref tn gives for its input
-// rows, which have positions (rowOutcomes), and a failError when a row
-// fails without ON ROW ERROR SKIP. It returns nil for a statement whose
-// rows the checks of the Streams judge alone.
+// rows, which have positions (rowOutcomes). Without ON ROW ERROR SKIP, the
+// statement writes each input row: the checks of the Streams judge a row
+// that fails. With it, a row that fails is skipped. It returns nil for a
+// statement whose input rows have no positions, and for one whose rows the
+// checks of the Streams judge alone.
 func (c *txChecker) dlqFails(s *syntax.Insert, params []Value, tn string) (*rowOutcomes, error) {
 	n, indexed := rowInputs(s, params)
 	if !indexed || !s.OnRowErrorSkip {

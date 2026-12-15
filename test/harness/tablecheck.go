@@ -531,6 +531,25 @@ func counterUint64(v Value) (uint64, bool) {
 	return 0, false
 }
 
+// entrySkips returns the input rows that the statement j of the
+// transaction of the committed entry at lsn skipped, as the model gives
+// them on the state before the entry: the model has them also when the
+// response of the transaction is lost. It returns false when the model
+// has no outcomes of the statement.
+func (c *txChecker) entrySkips(lsn logentry.LSN, j int) (map[int]bool, bool) {
+	for _, rc := range c.entryReads {
+		if rc.lsn != lsn || rc.step != j || rc.rows == nil {
+			continue
+		}
+		skipped := map[int]bool{}
+		for k := range rc.rows.failed {
+			skipped[k] = true
+		}
+		return skipped, true
+	}
+	return nil, false
+}
+
 // serialNumbers returns the statements of the request req of operation i
 // for the serial run, with the numbers that its committed entry gave to the
 // AUTO_INCREMENT columns, by the keys of their counters: each INSERT ...
@@ -538,8 +557,8 @@ func counterUint64(v Value) (uint64, bool) {
 // the run gave to each of its rows, in the order of the rows. An explicit
 // number raises the counter of the serial run to it, so the serial run
 // writes the rows of the run. Each value of such an insert of the load is a
-// parameter.
-func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value) []Step {
+// parameter. lsn is the LSN of the committed entry.
+func (c *txChecker) serialNumbers(i int, lsn logentry.LSN, req Request, numbers map[string][]Value) []Step {
 	left := maps.Clone(numbers)
 	steps := slices.Clone(req.Steps)
 	for j, st := range c.statements[i] {
@@ -578,12 +597,9 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 		// counter, and the row fails as in the run.
 		skipped := map[int]bool{}
 		if ins.OnRowErrorSkip {
-			res := c.entryResults(i)
-			if j >= len(res) {
+			var ok bool
+			if skipped, ok = c.entrySkips(lsn, j); !ok {
 				return req.Steps
-			}
-			for _, re := range res[j].RowErrors {
-				skipped[int(re.RowIndex)] = true
 			}
 		}
 		var b strings.Builder

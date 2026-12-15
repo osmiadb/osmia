@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -3489,18 +3490,20 @@ var rowErrorReasons = func() map[string]reasons.Error {
 // of the results of a statement, on every request: a statement without ON
 // ROW ERROR SKIP skips no row; a statement with it skips each input row at
 // most once, in the order of the rows, with an error that ON ROW ERROR SKIP
-// catches, whose metadata names no step and no row and whose fields are
-// those of its reason, and which fits in its limit; and a statement whose
+// catches, whose metadata names no step and no row, whose fields are those
+// of its reason in valid UTF-8, and which fits in its limit; and a statement whose
 // input rows have positions and that has RETURNING gives the input row of
 // each row that it returns, in their order, and no other statement gives
 // one. A statement that writes each input row that it does not skip counts
 // the rows that it does not skip. A result that breaks a rule is no result
-// of a run of the statement: a violation of TX-3.
+// of a run of the statement: a violation of TX-3. A replayed response of a
+// batch holds the results of the send of the key that ran, whose own
+// response can be lost, so the rules check it too.
 func (c *txChecker) checkStepResults() {
 	for i, op := range c.ops {
 		res := results(op)
-		if replayed(op) {
-			continue
+		if replayed(op) && op.Outcome == OK && op.Request.Method == MethodExecuteTx {
+			res = op.Response.Results
 		}
 		for j, got := range res {
 			if j >= len(c.statements[i]) {
@@ -3561,17 +3564,29 @@ func stepResultRules(s syntax.Statement, params []Value, got StepResult) string 
 	return ""
 }
 
+// rowLimits holds the limits of a SIZE_LIMIT_EXCEEDED that ON ROW ERROR
+// SKIP catches: those of the values of one input row. The limits of the
+// statement, of the request, and of the response fail the statement.
+var rowLimits = []string{"computed_value", "row", "event"}
+
 // rowErrorFields says how the RowError re breaks the rules of its fields,
 // or "": its metadata has no stepIndex and no rowIndex, each of its fields is
 // a field of its reason, with a value of the list of the field where the
 // field has one, a CHECK_VIOLATION and a UNIQUE_VIOLATION name their
-// constraint, and its message and metadata fit in dberr.MaxBytes.
+// constraint, a SIZE_LIMIT_EXCEEDED names a limit of rowLimits, its message
+// and metadata are valid UTF-8, and they fit in dberr.MaxBytes.
 func rowErrorFields(re RowError) string {
+	if !utf8.ValidString(re.Message) {
+		return "whose message is not valid UTF-8"
+	}
 	size := len(re.Message)
 	reason := rowErrorReasons[re.Reason]
 	fields := reason.Metadata()
 	for _, k := range slices.Sorted(maps.Keys(re.Metadata)) {
 		v := re.Metadata[k]
+		if !utf8.ValidString(k) || !utf8.ValidString(v) {
+			return fmt.Sprintf("whose metadata has the key %q with the value %q, which are not valid UTF-8", k, v)
+		}
 		size += len(k) + len(v)
 		if k == reasons.MetadataStepIndex.Name() || k == reasons.MetadataRowIndex.Name() {
 			return fmt.Sprintf("whose metadata has %s", k)
@@ -3586,6 +3601,9 @@ func rowErrorFields(re RowError) string {
 	}
 	if (re.Reason == reasons.CheckViolation.Reason() || re.Reason == reasons.UniqueViolation.Reason()) && re.Metadata[reasons.MetadataConstraint.Name()] == "" {
 		return "which names no constraint"
+	}
+	if limit := re.Metadata[reasons.MetadataLimit.Name()]; re.Reason == reasons.SizeLimitExceeded.Reason() && !slices.Contains(rowLimits, limit) {
+		return fmt.Sprintf("whose limit %q is no limit of the values of one input row", limit)
 	}
 	if size > dberr.MaxBytes {
 		return fmt.Sprintf("whose message and metadata have %d bytes, more than %d", size, dberr.MaxBytes)

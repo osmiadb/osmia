@@ -1553,6 +1553,7 @@ const (
 	skDryRun
 	skEmit
 	skInteractive
+	skAllSkipped
 	skLen
 )
 
@@ -1605,6 +1606,8 @@ func skipRequests() []txOp {
 			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6) ON ROW ERROR SKIP RETURNING id", i(15), i(97), s("g"), i(16), i(1), s("g")),
 			markerStep(9),
 		}},
+		// Each input row has the key of a row.
+		skAllSkipped: batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8) ON ROW ERROR SKIP", i(1), null, i(1), s("h"), i(2), null, i(1), s("h")), markerStep(10)),
 	}
 }
 
@@ -1624,7 +1627,7 @@ func skipScript(t *testing.T) ([]Op, []Commit, Model) {
 // fail, and returns the input rows of the rows of RETURNING.
 func TestTheChecksFindNoViolationInTheSkipScript(t *testing.T) {
 	ops, commits, state := skipScript(t)
-	for _, k := range []int{skSkipParents, skChildren, skNumbers, skTwice, skKey, skDryRun, skEmit, skInteractive} {
+	for _, k := range []int{skSkipParents, skChildren, skNumbers, skTwice, skKey, skDryRun, skEmit, skInteractive, skAllSkipped} {
 		if len(ops[k].Response.Results[0].RowErrors) == 0 {
 			t.Errorf("operation %d of the skip script skipped no row: %+v", k, ops[k].Response.Results[0])
 		}
@@ -1654,6 +1657,20 @@ func TestCheckTransactionsReportsARowErrorOfAnotherRow(t *testing.T) {
 	res.Results[0].RowErrors[0].RowIndex = 0
 	ops[skSkipParents].Response = &res
 	checkReports(t, ops, commits, "TX-3", "skips the input row 0 with UNIQUE_VIOLATION, and the input row passes on the state")
+}
+
+// TX-3: a replayed response of a key whose send that ran lost its
+// response, with a RowError that breaks the rules of its fields.
+func TestCheckTransactionsReportsARowErrorOfAReplayAfterALostResponse(t *testing.T) {
+	ops, commits, _ := skipScript(t)
+	ops = slices.Clone(ops)
+	ops[skKey].Outcome, ops[skKey].Response = Unknown, nil
+	res := *ops[skKeyAgain].Response
+	res.Results = slices.Clone(res.Results)
+	res.Results[0].RowErrors = slices.Clone(res.Results[0].RowErrors)
+	res.Results[0].RowErrors[0].Metadata = map[string]string{"stepIndex": "0"}
+	ops[skKeyAgain].Response = &res
+	checkReports(t, ops, commits, "TX-3", fmt.Sprintf("the result of the statement 0 of operation %d", skKeyAgain), "whose metadata has stepIndex")
 }
 
 // TX-3: an INSERT ... ON CONFLICT DO NOTHING with RETURNING that gives no
@@ -1756,6 +1773,13 @@ func TestStepResultRulesFindTheResultsThatBreakTheirRules(t *testing.T) {
 	if why := stepResultRules(skip, params, good); why != "" {
 		t.Fatalf("stepResultRules(%+v) = %q, want none", good, why)
 	}
+	for _, limit := range []string{"computed_value", "row", "event"} {
+		r := good
+		r.RowErrors = []RowError{{RowIndex: 1, Reason: "SIZE_LIMIT_EXCEEDED", Message: "m", Metadata: map[string]string{"limit": limit}}}
+		if why := stepResultRules(skip, params, r); why != "" {
+			t.Errorf("stepResultRules(%+v) = %q, want none", r, why)
+		}
+	}
 	with := func(edit func(*StepResult)) StepResult {
 		r := good
 		r.RowErrors = []RowError{unique}
@@ -1773,6 +1797,12 @@ func TestStepResultRulesFindTheResultsThatBreakTheirRules(t *testing.T) {
 		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = nil }), "which names no constraint"},
 		{skip, with(func(r *StepResult) { r.RowErrors[0].Message = strings.Repeat("m", 2040) }), "more than 2048"},
 		{skip, with(func(r *StepResult) { r.RowErrors[0].Reason = "TX_CONFLICT" }), "which ON ROW ERROR SKIP does not catch"},
+		{skip, with(func(r *StepResult) {
+			r.RowErrors[0] = RowError{RowIndex: 1, Reason: "SIZE_LIMIT_EXCEEDED", Message: "m", Metadata: map[string]string{"limit": "statement_memory"}}
+		}), `whose limit "statement_memory" is no limit of the values of one input row`},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Message = "m\xff" }), "whose message is not valid UTF-8"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = map[string]string{"constraint": "pk\xff"} }), "which are not valid UTF-8"},
+		{skip, with(func(r *StepResult) { r.RowErrors[0].Metadata = map[string]string{"constraint": "pk", "\xff": "v"} }), "which are not valid UTF-8"},
 		{skip, with(func(r *StepResult) { r.RowErrors = append(r.RowErrors, unique) }), "after the input row 1"},
 		{skip, with(func(r *StepResult) { r.RowErrors[0].RowIndex = 3 }), "the statement has 3 input rows"},
 		{skip, with(func(r *StepResult) { r.ReturnedRowIndices = []uint32{0} }), "gives 1 returned_row_indices for 2 rows"},

@@ -292,9 +292,9 @@ type batchRun struct {
 	// Stream or a Queue of the load on the state of the batch, or what it
 	// gives for its input rows (txChecker.emitFails).
 	emitFails func(s *syntax.Emit, params []Value, tn string) (*rowOutcomes, error)
-	// dlqFails, when it is not nil, returns the failError of an INSERT INTO
-	// dead_letters() on the state of the batch, or what it gives for its
-	// input rows (txChecker.dlqFails).
+	// dlqFails, when it is not nil, returns what an INSERT INTO
+	// dead_letters() gives for its input rows on the state of the batch
+	// (txChecker.dlqFails).
 	dlqFails func(s *syntax.Insert, params []Value, tn string) (*rowOutcomes, error)
 	// createdConsumers holds the statements that create a Consumer, and
 	// alteredConsumers the ALTER CONSUMER statements, in their order.

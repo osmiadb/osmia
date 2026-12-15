@@ -24,7 +24,8 @@ import (
 // AFTER a few milliseconds, so that a Consumer delivers scheduled events in
 // the order in which they become visible. Some of these requests truncate a
 // Stream of the Consumers, some emit events of queueTypes to the Queues of
-// loadQueues, with their typed columns (queueOp), and some put events in the
+// loadQueues, with their typed columns (queueOp), some with ON ROW ERROR
+// SKIP and rows that break a CHECK constraint, and some put events in the
 // DLQ of c_fan or of ev_q with INSERT INTO dead_letters() (dlqInsertOp),
 // some with ON ROW ERROR SKIP and rows whose _deliver_count of 0 fails them.
 // Each load also has (addConsumerOps):
@@ -357,7 +358,9 @@ const cwDeferType = "cw.defer"
 // the random numbers of rng: to ev_q with a tenant of the load, to ev_gq
 // with none, or to ev_qo with a tenant of h_org, mostly the tenant of the
 // worker of ev_qo, with the typed columns of the Queue, ordering keys, and
-// some with VISIBLE AFTER a few milliseconds.
+// some with VISIBLE AFTER a few milliseconds. Some batches emit with ON ROW
+// ERROR SKIP, and a value of n of -1 breaks the CHECK constraint of the
+// Queue at times.
 func (p *planner) queueOp(rng *rand.Rand) txOp {
 	spec := loadQueues[rng.IntN(3)]
 	tn := ""
@@ -371,11 +374,12 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 		}
 	}
 	events := p.events(rng, tn, 1+rng.IntN(3), false)
+	skip := rng.IntN(4) == 0
 	for k := range events {
 		e := &events[k]
 		// The serial run leaves out the events of the Queues, which a
 		// structured EmitMutation would send.
-		e.stream, e.typ, e.structured = spec.name, queueTypes[rng.IntN(len(queueTypes))], false
+		e.stream, e.typ, e.structured, e.skip = spec.name, queueTypes[rng.IntN(len(queueTypes))], false, skip
 		switch {
 		case !e.join:
 			e.cols = typedCols(rng, spec.shape)
@@ -388,6 +392,9 @@ func (p *planner) queueOp(rng *rand.Rand) txOp {
 			}
 		default:
 			e.orderingKey, e.cols, e.vis = events[k-1].orderingKey, typedColsFor(rng, colNames(events[k-1].cols)), events[k-1].vis
+		}
+		if at := slices.IndexFunc(e.cols, func(c colValue) bool { return c.name == "n" }); skip && at >= 0 && rng.IntN(3) == 0 {
+			e.cols[at].v = Int64Value(-1)
 		}
 	}
 	steps, emits := p.emitSteps(tn, events)

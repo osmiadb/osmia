@@ -408,13 +408,13 @@ func (a termAdjudicator) WaitAllRefTickets(ctx context.Context) error {
 }
 
 // TenantFence returns the fence of the tenant t in the Adjudicator of the
-// term. While the node does not lead the shard, it reports no fence: the
-// term that ended ended the transactions of the shard in progress, and a
-// request reads the leadership before it reads its snapshot.
-func (a termAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool) {
-	adj := a.sh.adj.Load()
-	if adj == nil {
-		return keyspace.TenantFence{}, false
+// term. It fails with LEADER_UNAVAILABLE while the node does not lead the
+// shard: the node then does not know the fence of the last entry.
+func (a termAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return keyspace.TenantFence{}, false, err
 	}
-	return adj.TenantFence(t)
+	f, ok := adj.TenantFence(t)
+	return f, ok, nil
 }

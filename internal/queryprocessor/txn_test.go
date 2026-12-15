@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -228,6 +229,19 @@ type testAdjudicator struct {
 	// beforeTake, when it is not nil, runs once, before the first number
 	// that a statement that does not run alone takes.
 	beforeTake func()
+	// fenceErr, when it is not nil, is the failure of each TenantFence, as
+	// on a node that does not lead the shard.
+	fenceErr error
+}
+
+// TenantFence fails with fenceErr when it is not nil, and returns the fence
+// of the Adjudicator otherwise.
+func (a *testAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, bool, error) {
+	if a.fenceErr != nil {
+		return keyspace.TenantFence{}, false, a.fenceErr
+	}
+	f, ok := a.Adjudicator.TenantFence(t)
+	return f, ok, nil
 }
 
 // TakeNumber runs beforeTake before it takes the number.

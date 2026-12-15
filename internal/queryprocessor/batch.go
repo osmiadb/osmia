@@ -416,9 +416,6 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 	snapCatalog := s.Catalog().Version()
 	tx := p.newTxWithShared(s, shared, b.req)
 	first, done, err := p.admitBatch(tx, b)
-	if !done && err == nil {
-		done, err = p.recorded(tx, *b)
-	}
 	if done || err != nil {
 		if done && err == nil {
 			b.catalogVersion = snapCatalog
@@ -568,9 +565,6 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 			tx = txn.New(s, leader{p: p, alone: alone}, b.req)
 		}
 		first, done, err := p.admitBatch(tx, b)
-		if !done && err == nil {
-			done, err = p.recorded(tx, *b)
-		}
 		if done || err != nil {
 			if done && err == nil {
 				b.catalogVersion = snapCatalog

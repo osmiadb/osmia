@@ -63,6 +63,19 @@ func (f *fenceTest) ok(what string, token fencetoken.Digest, steps ...Step) {
 	}
 }
 
+// send runs the steps as one batch of the tenant of f with the token token
+// and the idempotency key key, whose request has a hash with the first byte
+// hash and the first response "first". It returns the response that the
+// batch replayed, or nil when it replayed none.
+func (f *fenceTest) send(key string, token fencetoken.Digest, hash byte, steps ...Step) ([]byte, error) {
+	var replay []byte
+	k := &Idempotency{Key: key, TTL: time.Hour, Hash: [sha256.Size]byte{hash},
+		Response: func() ([]byte, error) { return []byte("first"), nil },
+		Replay:   func(r []byte) error { replay = bytes.Clone(r); return nil }}
+	_, _, err := f.l.ExecuteBatch(f.t.Context(), Batch{Tenant: f.tn, Steps: steps, Key: k, Fence: token})
+	return replay, err
+}
+
 // fences returns the fence ID of each row of system.tenant_fences.
 func (f *fenceTest) fences() []string {
 	f.t.Helper()
@@ -197,12 +210,7 @@ func TestARecordOfAFencedRequestReplaysAfterTheUnfence(t *testing.T) {
 	f := newFenceTest(t)
 	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
 	send := func(token fencetoken.Digest, hash byte, steps ...Step) ([]byte, error) {
-		var replay []byte
-		key := &Idempotency{Key: "k", TTL: time.Hour, Hash: [sha256.Size]byte{hash},
-			Response: func() ([]byte, error) { return []byte("first"), nil },
-			Replay:   func(r []byte) error { replay = bytes.Clone(r); return nil }}
-		_, _, err := f.l.ExecuteBatch(t.Context(), Batch{Tenant: f.tn, Steps: steps, Key: key, Fence: token})
-		return replay, err
+		return f.send("k", token, hash, steps...)
 	}
 	fenceAndWrite := []Step{step("FENCE TENANT"), step("INSERT INTO r (k) VALUES (1)")}
 	if replay, err := send(ta, 1, fenceAndWrite...); err != nil || replay != nil {
@@ -227,6 +235,140 @@ func TestARecordOfAFencedRequestReplaysAfterTheUnfence(t *testing.T) {
 		t.Fatalf("a REPLACE of another fence ID replayed %q", replay)
 	}
 	f.wantFenced("a REPLACE of another fence ID with the key", err, fenceID)
+}
+
+// A batch that committed replays when it comes again, also when the fence
+// that its commit made refuses its own statements: a FENCE TENANT REPLACE
+// of the fence ID that it replaced, or an UNFENCE TENANT FORCE of a tenant
+// that it unfenced.
+func TestABatchThatChangedTheFenceReplaysWhenItComesAgain(t *testing.T) {
+	f := newFenceTest(t)
+	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
+	var none fencetoken.Digest
+	f.ok("FENCE TENANT with the token a", ta, step("FENCE TENANT"))
+	old := f.fences()[0]
+	replace := []Step{step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.MustParse(old))), step("PURGE TENANT")}
+	if replay, err := f.send("replace-1", tb, 1, replace...); err != nil || replay != nil {
+		t.Fatalf("the REPLACE = %q, %v, want a commit", replay, err)
+	}
+	if fences := f.fences(); len(fences) != 1 || fences[0] == old {
+		t.Fatalf("the fences after the REPLACE are %v, want a new fence in place of %s", fences, old)
+	}
+	if replay, err := f.send("replace-1", tb, 1, replace...); err != nil || string(replay) != "first" {
+		t.Fatalf("the REPLACE again = %q, %v, want the first response", replay, err)
+	}
+
+	if replay, err := f.send("uf-1", none, 2, step("UNFENCE TENANT FORCE")); err != nil || replay != nil {
+		t.Fatalf("UNFENCE TENANT FORCE = %q, %v, want a commit", replay, err)
+	}
+	if replay, err := f.send("uf-1", none, 2, step("UNFENCE TENANT FORCE")); err != nil || string(replay) != "first" {
+		t.Fatalf("UNFENCE TENANT FORCE again = %q, %v, want the first response", replay, err)
+	}
+	_, err := f.send("uf-2", none, 3, step("UNFENCE TENANT FORCE"))
+	wantReason(t, "UNFENCE TENANT FORCE with a new key", err, reasons.InvalidState)
+}
+
+// An interactive transaction with a token of a tenant that is not fenced
+// reads the record of its key at its begin only when a request with the
+// same token wrote it. The record of another request fails it with
+// IDEMPOTENCY_KEY_REUSED only after its first statement FENCE TENANT, and
+// a transaction whose first statement is not FENCE TENANT fails with
+// TENANT_FENCED.
+func TestAnInteractiveTransactionWithATokenReadsOnlyTheRecordOfItsToken(t *testing.T) {
+	f := newFenceTest(t)
+	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
+	var none fencetoken.Digest
+	begin := func(name string, token fencetoken.Digest, hash byte) (Begin, *replayed) {
+		k, r := interactiveKey(name, "first")
+		k.Hash = [sha256.Size]byte{hash}
+		return Begin{Tenant: f.tn, Key: k, Fence: token}, r
+	}
+	b, _ := begin("k1", none, 1)
+	if err := f.l.Transaction(t.Context(), b, func(it *Interactive) (End, error) {
+		_, err := it.Execute(step("INSERT INTO r (k) VALUES (1)"))
+		return Commit, err
+	}); err != nil {
+		t.Fatalf("the transaction without a token: %v", err)
+	}
+	f.ok("FENCE TENANT of the token b", tb, step("FENCE TENANT"))
+	if replay, err := f.send("k2", tb, 2, step("INSERT INTO r (k) VALUES (2)")); err != nil || replay != nil {
+		t.Fatalf("the batch of the token b = %q, %v, want a commit", replay, err)
+	}
+	f.ok("UNFENCE TENANT", tb, step("UNFENCE TENANT"))
+
+	for _, name := range []string{"k1", "k2"} {
+		for what, first := range map[string]func(it *Interactive) (End, error){
+			"SELECT": func(it *Interactive) (End, error) {
+				_, err := it.Execute(step("SELECT 1"))
+				return Rollback, err
+			},
+			"FENCE TENANT REPLACE": func(it *Interactive) (End, error) {
+				_, err := it.Execute(step("FENCE TENANT REPLACE $p1", types.UUIDValue(uuid.Max())))
+				return Rollback, err
+			},
+			"an empty commit": func(*Interactive) (End, error) { return Commit, nil },
+		} {
+			b, r := begin(name, ta, 3)
+			f.wantFenced(name+": "+what+" with the token a", f.l.Transaction(t.Context(), b, first), "")
+			if r.got {
+				t.Fatalf("%s: %s with the token a replayed %q", name, what, r.response)
+			}
+		}
+		b, _ := begin(name, ta, 3)
+		err := f.l.Transaction(t.Context(), b, func(it *Interactive) (End, error) {
+			_, err := it.Execute(step("FENCE TENANT"))
+			return Commit, err
+		})
+		wantReason(t, name+": FENCE TENANT with the token a", err, reasons.IdempotencyKeyReused)
+		if fences := f.fences(); len(fences) != 0 {
+			t.Fatalf("%s: the fences after the FENCE TENANT that failed are %v", name, fences)
+		}
+	}
+
+	b, _ = begin("k3", ta, 4)
+	if err := f.l.Transaction(t.Context(), b, func(it *Interactive) (End, error) {
+		_, err := it.Execute(step("FENCE TENANT"))
+		return Commit, err
+	}); err != nil {
+		t.Fatalf("FENCE TENANT with the token a: %v", err)
+	}
+	f.ok("UNFENCE TENANT", ta, step("UNFENCE TENANT"))
+	b, r := begin("k3", ta, 4)
+	if err := f.l.Transaction(t.Context(), b, func(*Interactive) (End, error) {
+		t.Fatal("the transaction ran, and did not replay at its begin")
+		return Rollback, nil
+	}); err != nil || r.response != "first" {
+		t.Fatalf("the transaction of the token a again = %q, %v, want the first response", r.response, err)
+	}
+	b, _ = begin("k3", ta, 5)
+	err := f.l.Transaction(t.Context(), b, func(*Interactive) (End, error) {
+		t.Fatal("the transaction ran, and did not fail at its begin")
+		return Rollback, nil
+	})
+	wantReason(t, "another transaction of the token a", err, reasons.IdempotencyKeyReused)
+}
+
+// The checks of the fence of the last entry fail with the error of the
+// Adjudicator when the node does not lead the shard, and not with
+// TENANT_FENCED: ControlJob, and the statements of an interactive
+// transaction.
+func TestTheFenceOfTheLastEntryFailsWithoutTheLeadership(t *testing.T) {
+	f := newFenceTest(t)
+	ta := testFenceToken(t, 1)
+	adj := f.l.adj.(*testAdjudicator)
+	lost := dberr.New(reasons.LeaderUnavailable, "the test node does not lead the shard")
+	err := f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(it *Interactive) (End, error) {
+		if _, err := it.Execute(step("INSERT INTO r (k) VALUES (1)")); err != nil {
+			return Rollback, err
+		}
+		adj.fenceErr = lost
+		_, err := it.Execute(step("SELECT k FROM r"))
+		return Rollback, err
+	})
+	wantReason(t, "a statement without the leadership", err, reasons.LeaderUnavailable)
+	err = f.l.Transaction(t.Context(), Begin{Tenant: f.tn}, func(*Interactive) (End, error) { return Commit, nil })
+	wantReason(t, "a commit without the leadership", err, reasons.LeaderUnavailable)
+	wantReason(t, "RESUME JOB without the leadership", f.l.ControlJob(f.tn, ta, "RESUME JOB 'j'", nil), reasons.LeaderUnavailable)
 }
 
 // An interactive transaction checks the fence of the last entry at each

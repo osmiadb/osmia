@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -97,5 +98,17 @@ func TestTheNodeKnowsTheFencesOfTheTenantsAcrossARestart(t *testing.T) {
 	_, err = executeTx(lead, t.Context(), tn, []queryprocessor.Step{{SQL: "SELECT 1"}, {SQL: "UNFENCE TENANT FORCE"}}, nil, nil)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TenantFenced {
 		t.Fatalf("a batch without a token after the restart = %v, want TENANT_FENCED", err)
+	}
+}
+
+// The Adjudicator of a term reads no fence while the node does not lead
+// the shard: TenantFence fails with LEADER_UNAVAILABLE, so a check of the
+// fence of the last entry does not take the end of the leadership for a
+// tenant that is not fenced.
+func TestTheFenceOfATenantNeedsTheLeadership(t *testing.T) {
+	a := termAdjudicator{sh: &shardUnit{id: "shard_1"}}
+	_, fenced, err := a.TenantFence(keyspace.ForTenant(1, "a"))
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.LeaderUnavailable || fenced {
+		t.Fatalf("TenantFence of a shard that the node does not lead = %t, %v, want LEADER_UNAVAILABLE", fenced, err)
 	}
 }

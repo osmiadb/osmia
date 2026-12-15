@@ -25,7 +25,7 @@ import (
 // SharedHistory conflict on the first failTimes calls to Commit/Alone.Commit
 // (even during runAloneBatch), returning Data Shard's LSN and SharedConflict=true.
 type sharedConflictAdjudicator struct {
-	*adjudicator.Adjudicator
+	*testAdjudicator
 	remaining atomic.Int32
 	reason    commitrequest.Reason
 	calls     atomic.Int32
@@ -307,7 +307,7 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 	// Case 1: Fail all 3 concurrent runs + 1 runAloneBatch run -> 2nd runAloneBatch succeeds!
 	var wrapper *sharedConflictAdjudicator
 	_, tProc, _ := startTwoShardHarness(t, func(a *adjudicator.Adjudicator) Adjudicator {
-		wrapper = &sharedConflictAdjudicator{Adjudicator: a, reason: commitrequest.Conflict}
+		wrapper = &sharedConflictAdjudicator{testAdjudicator: &testAdjudicator{Adjudicator: a}, reason: commitrequest.Conflict}
 		wrapper.remaining.Store(concurrentRuns + 1)
 		return wrapper
 	})

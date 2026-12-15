@@ -228,8 +228,8 @@ type Interactive struct {
 	// catalog is the catalog version of the snapshot.
 	catalog logentry.LSN
 	// takeOver is true for a write transaction that the fence of its begin
-	// refuses unless its first statement takes the fence over: it reads the
-	// record of its key after that statement.
+	// refuses unless its first statement passes the fence, and that reads
+	// the record of its key only after that statement.
 	takeOver bool
 }
 

@@ -381,9 +381,6 @@ type binder struct {
 	// excludingFenced is true while the binder checks a CROSS TENANT
 	// EXCLUDING FENCED query.
 	excludingFenced bool
-	// systemViews is true when the statement reads a view of the namespace
-	// system.
-	systemViews bool
 	// returning is true while binding a RETURNING list, which has no UNION.
 	returning bool
 	// deferred holds bare '?' SELECT items keyed by query level until

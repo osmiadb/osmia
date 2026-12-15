@@ -158,7 +158,10 @@ func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql strin
 			if sp, ok := sh.(ShardProcessor); ok && sp.Processor() != nil {
 				owner = sp.Processor()
 			}
-			cur, fenced := owner.liveFence(tn)
+			cur, fenced, err := owner.liveFence(tn)
+			if err != nil {
+				return err
+			}
 			if err := owner.decideFence(tn, cur, fenced, fence, commitrequest.FenceTransition{}); err != nil {
 				return err
 			}

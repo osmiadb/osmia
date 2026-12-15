@@ -131,7 +131,6 @@
 //     file of the storage engine, and SE-10 after a failed write to a file
 //     of the engine.
 //
-//
 // CheckRunTransactions runs the checks of the transactions in three passes,
 // each of which reads only what the passes before it finished:
 //

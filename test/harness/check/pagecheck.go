@@ -474,11 +474,15 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 			continue
 		}
 		// Determine the snapshot for this single-snapshot transaction.
+		// A snapshot that checkReads matched is the state that the statements
+		// of the operation read as sent. A snapshot from the commit is the
+		// state before the commit, whose names are those of snapshotStatement.
 		snapLSN, hasSnap := c.matchedLSN[i]
 		snapShared, hasSharedSnap := c.matchedSharedSnap[i]
+		fromCommit := false
 		if !hasSnap && !hasSharedSnap {
 			if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
-				snapLSN, hasSnap = c.prevLSN(at[0]), true
+				snapLSN, hasSnap, fromCommit = c.prevLSN(at[0]), true, true
 			}
 		}
 		if !hasSnap && !hasSharedSnap {
@@ -492,9 +496,12 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		if firstStep.PageToken != "" {
 			continue
 		}
-		stmt, err := c.snapshotStatement(i, firstIdx)
-		if err != nil {
-			return err
+		stmt := c.statements[i][firstIdx]
+		if fromCommit {
+			var err error
+			if stmt, err = c.snapshotStatement(i, firstIdx); err != nil {
+				return err
+			}
 		}
 		q, ok := stmt.(*syntax.Query)
 		if !ok {

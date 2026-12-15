@@ -71,13 +71,10 @@ type batchRun struct {
 	// the IDs and the definitions that the entry gives them, and nil for a
 	// name whose table the batch drops.
 	names map[string]*catalog.Table
-	// tx runs the statements of the model, and cat is the catalog that they
-	// bind against: the catalog of the state of the batch, or bind, the
-	// catalog of the snapshot of a transaction across a rename, when it is
-	// not nil.
-	tx   *sqlmodel.Tx
-	cat  *sqlmodel.Catalog
-	bind *sqlmodel.Catalog
+	// tx runs the statements of the model, and cat is the catalog of the
+	// state of the batch.
+	tx  *sqlmodel.Tx
+	cat *sqlmodel.Catalog
 	// keyDeletes holds the keys of the catalog that the statements delete:
 	// the names and the descriptors of the tables that they drop.
 	keyDeletes map[string]bool
@@ -862,14 +859,10 @@ func fromless(q *syntax.Query) bool {
 }
 
 // runModel binds the statement s with the parameters params against the
-// catalog of the batch, or of the snapshot of the batch, and runs it on the
-// state of the batch with the model.
+// catalog of the batch, and runs it on the state of the batch with the
+// model.
 func (b *batchRun) runModel(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
-	cat := b.catalog()
-	if b.bind != nil {
-		cat = b.bind
-	}
-	bound, err := sqlmodel.Bind(cat, s, params)
+	bound, err := sqlmodel.Bind(b.catalog(), s, params)
 	if err != nil {
 		return nil, err
 	}
@@ -929,11 +922,7 @@ func (b *batchRun) checkCounters(what string) error {
 // readPaged returns every row of the paginated query q with the parameters
 // params on the state of the batch, in the order of its pages.
 func (b *batchRun) readPaged(q *syntax.Query, params []history.Value) (*sqlmodel.Paged, error) {
-	cat := b.catalog()
-	if b.bind != nil {
-		cat = b.bind
-	}
-	bound, err := sqlmodel.Bind(cat, q, params)
+	bound, err := sqlmodel.Bind(b.catalog(), q, params)
 	if err != nil {
 		return nil, err
 	}

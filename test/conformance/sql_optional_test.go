@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -211,9 +212,12 @@ func optionalRead(r *osmiav1.Row) *osmiav1.Row {
 
 // EXPLAIN gives every read of the OPTIONAL terms of a statement, whatever
 // parameters the request sends. A read that only OPTIONAL terms make has
-// optional TRUE, and the other reads FALSE. A read of a statement whose
-// request can leave out each term of WHERE reads the whole table by its
-// primary key.
+// optional TRUE, and the other reads FALSE. A read with optional FALSE
+// shows the columns that its required terms narrow alone: a request that
+// leaves out the OPTIONAL terms reads it with no other narrowing. A read of
+// a statement whose request can leave out each term of WHERE reads the
+// whole table by its primary key, unless it reads the rows in the order of
+// an index of ORDER BY.
 func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -227,6 +231,7 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				sqlStep("CREATE TABLE owners (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
 				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (kind), INDEX (owner_id))"),
 				sqlStep("CREATE TABLE notes (id INT64, owner_id INT64, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (owner_id))"),
+				sqlStep("CREATE TABLE items (owner_id INT64, n INT64, PRIMARY KEY (owner_id, n), LINK owner (owner_id) TO owners ENFORCED)"),
 				sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"),
 			)
 			for _, tc := range []struct {
@@ -279,14 +284,30 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				}},
 				{"EXPLAIN WITH x AS (SELECT id FROM log) SELECT id FROM tasks WHERE OPTIONAL (id IN (SELECT id FROM x WHERE id = $n))", nil, []*osmiav1.Row{
 					optionalRead(readOf("log")),
-					readOf("tasks", "id"),
+					readOf("tasks"),
 				}},
 				{"EXPLAIN WITH x AS (SELECT id FROM log) SELECT id FROM tasks WHERE OPTIONAL (id IN (SELECT id FROM x WHERE id = $n)) AND EXISTS (SELECT 1 FROM x)", nil, []*osmiav1.Row{
 					readOf("log"),
-					readOf("tasks", "id"),
+					readOf("tasks"),
 				}},
 				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (id = $id)", nil, []*osmiav1.Row{
-					readOf("tasks", "id"),
+					readOf("tasks"),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (id = $id) AND OPTIONAL (status = $status)", nil, []*osmiav1.Row{
+					readOf("tasks"),
+					optionalRead(keyRead("tasks", "INDEX", "status", "status")),
+				}},
+				{"EXPLAIN SELECT i.n FROM items AS i WHERE OPTIONAL (i.owner.name = $n)", nil, []*osmiav1.Row{
+					readAs("i", "items"),
+					optionalRead(readAs("i.owner", "owners", "id")),
+					optionalRead(keyReadAs("i.owner", "owners", "INDEX", "name", "name")),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (assignee = $a) ORDER BY status, id", nil, []*osmiav1.Row{
+					optionalRead(keyRead("tasks", "INDEX", "assignee", "assignee")),
+					keyRead("tasks", "INDEX", "status"),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (status = $s) ORDER BY status", nil, []*osmiav1.Row{
+					keyRead("tasks", "INDEX", "status"),
 				}},
 				{"EXPLAIN SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, []*osmiav1.Row{
 					readOf("tasks", "id"),
@@ -339,6 +360,45 @@ func TestAnOmittedOptionalTermReadsNoRange(t *testing.T) {
 			got := tx.commit(t)
 			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
 				t.Errorf("commit of %s with %v after %s = %v, want a conflict: %v", q, tc.params, tc.write, got, tc.conflict)
+			}
+		}
+	}))
+}
+
+// A run that leaves out an OPTIONAL term reads no column for the term: a
+// write that changes a column that only the term reads does not conflict
+// with the run, as it does not conflict with the statement without the term.
+// The column can have an index or none.
+func TestAnOmittedOptionalTermReadsNoColumn(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep(createTasks), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep(insertTasks))
+		next := int64(0)
+		// conflicts runs step in a transaction, commits write after its
+		// snapshot with a new value, and reports whether the commit of the
+		// transaction conflicted.
+		conflicts := func(step *osmiav1.SqlStep, write string) bool {
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			tx.run(t, step)
+			next++
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
+			cl.batch(t, sqlStep(write, stringValue(fmt.Sprint("v", next))))
+			got := tx.commit(t)
+			if got.code != 0 && got.reason != "TX_CONFLICT" {
+				t.Fatalf("commit of %s after %s = %v, want a commit or TX_CONFLICT", step.GetSql(), write, got)
+			}
+			return got.reason == "TX_CONFLICT"
+		}
+		for _, tc := range []struct{ sql, without, write string }{
+			{"SELECT id FROM tasks WHERE assignee = 20 AND OPTIONAL (status = $status)", "SELECT id FROM tasks WHERE assignee = 20", "UPDATE tasks SET status = $p1 WHERE id = 5"},
+			{"SELECT count(*) FROM tasks WHERE assignee = 20 AND OPTIONAL (title = $title)", "SELECT count(*) FROM tasks WHERE assignee = 20", "UPDATE tasks SET title = $p1 WHERE id = 5"},
+		} {
+			omitted, without := conflicts(named(tc.sql, nil), tc.write), conflicts(sqlStep(tc.without), tc.write)
+			if omitted || without {
+				t.Errorf("commit of %s with no parameter after %s conflicts: %v, and of %s: %v, want no conflict for both", tc.sql, tc.write, omitted, tc.without, without)
 			}
 		}
 	}))

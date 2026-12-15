@@ -80,7 +80,7 @@ func (r *run) colScan(s *plan.Scan, hook *colHook, every bool, env *bind.Env) *a
 // colOpts returns the columns that the scan s reads from the projection of
 // col in a run in env.
 func colOpts(col access.Columnar, s *plan.Scan, env *bind.Env) *access.ColumnarScan {
-	opts := &access.ColumnarScan{Columnar: col, Columns: s.Columns, Late: s.LateIn(env), Whole: s.Columns == nil}
+	opts := &access.ColumnarScan{Columnar: col, Columns: s.ColumnsIn(env), Late: s.LateIn(env), Whole: s.Columns == nil}
 	if needed, ok := s.Needed(env); ok {
 		opts.Columns = needed
 		opts.Late = slices.DeleteFunc(opts.Late, func(pos int) bool { return !slices.Contains(needed, pos) })

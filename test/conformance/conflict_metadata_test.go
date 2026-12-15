@@ -105,6 +105,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"the name of an event that an EMIT finds absent", []string{"EMIT INTO ev (type) VALUES ('a') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, []string{"EMIT INTO ev (type) VALUES ('b') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"}, eventNameMetadata},
 			{"the name of an event that a CANCEL finds", []string{"CANCEL ON ev NAMED 'taken'"}, []string{"CANCEL ON ev NAMED 'taken'"}, eventNameMetadata},
 			{"the name of an event that a CANCEL finds absent", []string{"CANCEL ON ev NAMED 'none'"}, []string{"EMIT INTO ev (type) VALUES ('b') VISIBLE AFTER INTERVAL '1 hour' NAMED 'none'"}, eventNameMetadata},
+			{"a bitmap read of NOT (IS NOT DISTINCT FROM) hitting the INDEX of its column", []string{"SELECT id FROM bm WHERE a = 1 AND NOT (b IS NOT DISTINCT FROM 99)"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (15, 77, 5, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "b", "b", "bm")},
 			{"an ORDER BY-only bitmap index read", []string{"SELECT id FROM bm ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (14, 99, 99, 5, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "ord", "", "bm")},
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})

@@ -438,7 +438,7 @@ func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
 			continue
 		}
 		order = append(order, SortKey{
-			Value:      columnRef{rel: rel, pos: pos}.expr(0),
+			Value:      columnRef{rel: rel, pos: pos}.expr(0, 0),
 			Desc:       lastDesc,
 			NullsFirst: lastDesc,
 		})

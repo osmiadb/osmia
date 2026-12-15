@@ -20,7 +20,9 @@ func init() { register((*run).scanRows) }
 // row can be in the ranges: a condition of equality has no value but NULL,
 // or a bound is NULL. The values after it are not evaluated. A NULL of '='
 // and of IN equals no value, so the ranges leave it out, and IS NULL takes
-// the NULL of its column.
+// the NULL of its column. IS NOT DISTINCT FROM takes its value, NULL too,
+// and has(<array>, <column>) takes the elements of its Array that are not
+// NULL: a NULL Array is UNKNOWN for each row, and gives no row.
 //
 // A value of the ranges only skips rows for which a condition of the
 // statement does not hold: the statement evaluates its conditions on each
@@ -34,8 +36,9 @@ func init() { register((*run).scanRows) }
 // not. The planner takes no Volatile expression for a value of a range, so
 // its evaluation here leaves no trace.
 //
-// The values of the list of an IN grow with the statement, and the scan holds
-// them until it ends, so values counts them in the account that acct gives,
+// The values of the list of an IN and of the Array of a has grow with the
+// statement, and the scan holds them until it ends, so values counts them in
+// the account that acct gives,
 // which the scan releases at its end. So does the set of the values of the
 // query of an IN (<query>): the statement keeps the set for the IN, and the
 // scan holds the ranges of its values too. A condition of one value holds one
@@ -73,6 +76,27 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 				}
 			}
 			buf.equal = append(buf.equal, vs)
+		}
+		for _, x := range c.Arrays {
+			vs, ok, err := arrayValues(x, left, env, acct, buf)
+			switch {
+			case err != nil:
+				return access.Range{}, false, err
+			case !ok:
+				continue
+			case len(vs) == 0:
+				return access.Range{}, false, nil
+			}
+			buf.equal = append(buf.equal, vs)
+		}
+		for _, x := range c.Same {
+			v, err := x.Eval(left, env)
+			if err != nil {
+				continue
+			}
+			at := len(buf.values)
+			buf.values = append(buf.values, v)
+			buf.equal = append(buf.equal, buf.values[at:len(buf.values):len(buf.values)])
 		}
 		if n := len(buf.equal); n > first {
 			col.Equal = buf.equal[first:n:n]
@@ -142,6 +166,31 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 	}
 	vs = buf.values[first:len(buf.values):len(buf.values)]
 	if len(xs) > 1 {
+		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+			return nil, false, err
+		}
+	}
+	return vs, true, nil
+}
+
+// arrayValues returns the values of the condition has(x, <column>) for the
+// row left, in the environment env, as equalValues does for IN: the elements
+// of the Array that are not NULL, and no value for a NULL Array.
+func arrayValues(x *bind.Expr, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (vs []types.Value, ok bool, err error) {
+	v, err := x.Eval(left, env)
+	if err != nil {
+		return nil, false, nil
+	}
+	first := len(buf.values)
+	if !v.IsNull() {
+		for _, e := range v.Elems() {
+			if !e.IsNull() {
+				buf.values = append(buf.values, e)
+			}
+		}
+	}
+	vs = buf.values[first:len(buf.values):len(buf.values)]
+	if len(vs) > 1 {
 		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 			return nil, false, err
 		}
@@ -286,8 +335,15 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			return eq, err
 		}
 		// Under NOT, the rows for which the equality is UNKNOWN are rows for
-		// which IS NOT DISTINCT FROM is FALSE.
-		return &access.BitmapExpr{Kind: access.BitmapIsTrue, Source: baseRowSource, Children: []*access.BitmapExpr{eq}}, nil
+		// which IS NOT DISTINCT FROM is FALSE. The rows of the table come
+		// under the read of the column, as for NOT (<col> = <value>), and
+		// under the read of the rows for a leaf of a link, which reads the
+		// table through no read of its own.
+		src := eq.Source
+		if src == nil {
+			src = baseRowSource
+		}
+		return &access.BitmapExpr{Kind: access.BitmapIsTrue, Source: src, Children: []*access.BitmapExpr{eq}}, nil
 
 	case plan.BitmapInArray:
 		v, err := e.Value.Eval(left, env)
@@ -435,6 +491,20 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				}
 			}
 			col.Equal = append(col.Equal, vs)
+		}
+		for _, x := range c.Same {
+			v, evalErr := x.Eval(left, env)
+			if evalErr != nil {
+				if perr := r.acct.Pass(0); perr != nil {
+					return access.Range{}, false, false, false, perr
+				}
+				return access.Range{}, false, false, true, nil
+			}
+			if v.IsNull() && !allowNullEq {
+				empty = true
+				continue
+			}
+			col.Equal = append(col.Equal, []types.Value{v})
 		}
 		for _, qx := range c.Queries {
 			vs, hasNull, qerr := qx.ValuesWithNull(env)
@@ -711,7 +781,7 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 	if err != nil {
 		return err
 	}
-	return access.Scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.Columns, s, func(row access.Row, size int) (bool, error) {
+	return access.Scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -785,7 +855,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			ScanLimit:      access.PageScanNoLimit,
 			OrderSource:    oc.Source,
 			RowSource:      oc.Source,
-			Columns:        s.Columns,
+			Columns:        s.ColumnsIn(env),
 		}
 		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
@@ -827,7 +897,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			ScanLimit:      access.PageScanNoLimit,
 			OrderSource:    oc.Source,
 			RowSource:      oc.Source,
-			Columns:        s.Columns,
+			Columns:        s.ColumnsIn(env),
 		}
 		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
@@ -884,7 +954,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		PKRange:     pkRangeVal,
 		PKSource:    bp.PKSource,
 		RowSource:   rowSource,
-		Columns:     s.Columns,
+		Columns:     s.ColumnsIn(env),
 		Columnar:    r.colBitmap(s, s.Unordered || hook != nil && hook.unordered, env),
 		Unordered:   s.Unordered || hook != nil && hook.unordered,
 	}

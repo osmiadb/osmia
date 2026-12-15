@@ -1080,8 +1080,10 @@ func (r *run) splitCrossLinkOrderWhere(
 }
 
 // splitOrderWhere separates top-level AND conjuncts on orderKey (equality,
-// range, IS NULL) into direct ScanBitmapPage span bounds so OCC spans stay
-// page-scoped, leaving all remaining conjuncts in remWhere.
+// IS NOT DISTINCT FROM, range, IS NULL) into direct ScanBitmapPage span
+// bounds so OCC spans stay page-scoped, leaving all remaining conjuncts in
+// remWhere. A conjunct whose value fails to evaluate narrows nothing: the
+// statement evaluates its term on each row.
 func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, empty bool, err error) {
 	if where == nil {
 		return nil, nil, false, false, nil, false, nil
@@ -1129,6 +1131,21 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			lower = append(lower, access.Bound{Value: v, Inclusive: true})
 			upper = append(upper, access.Bound{Value: v, Inclusive: true})
 			excludeNull = true
+		case plan.BitmapNotDistinct:
+			v, evalErr := ch.Value.Eval(left, env)
+			if evalErr != nil {
+				if perr := r.acct.Pass(0); perr != nil {
+					return nil, nil, false, false, nil, false, perr
+				}
+				continue
+			}
+			if v.IsNull() {
+				nullOnly = true
+				continue
+			}
+			lower = append(lower, access.Bound{Value: v, Inclusive: true})
+			upper = append(upper, access.Bound{Value: v, Inclusive: true})
+			excludeNull = true
 		case plan.BitmapRange:
 			var chLo, chHi []access.Bound
 			failed := false
@@ -1172,7 +1189,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			nullOnly = true
 		case plan.BitmapAnd, plan.BitmapOr, plan.BitmapNot, plan.BitmapIn,
 			plan.BitmapInQuery, plan.BitmapHas, plan.BitmapHasAny, plan.BitmapHasAll,
-			plan.BitmapPK, plan.BitmapLink, plan.BitmapNotDistinct, plan.BitmapInArray:
+			plan.BitmapPK, plan.BitmapLink, plan.BitmapInArray:
 			rem = append(rem, ch)
 		}
 	}

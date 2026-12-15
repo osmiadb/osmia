@@ -78,6 +78,8 @@
 package bind
 
 import (
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -148,17 +150,34 @@ type Table struct {
 	Reads *ColumnSet
 }
 
-// ColumnSet is a set of the positions of the columns of a table.
-type ColumnSet struct{ in []bool }
+// ColumnSet is a set of the positions of the columns of a table. For each
+// column, it holds whether the statement reads the column outside every
+// OPTIONAL item, and else the OPTIONAL items that read it: a run that omits
+// each of these items does not read the column.
+type ColumnSet struct {
+	// required holds the columns that the statement reads outside every
+	// OPTIONAL item, and items holds 1 + the index of each OPTIONAL item
+	// that reads a column.
+	required []bool
+	items    [][]int
+}
 
 // newColumnSet returns the empty set of the columns of a table of n
 // columns.
-func newColumnSet(n int) *ColumnSet { return &ColumnSet{in: make([]bool, n)} }
+func newColumnSet(n int) *ColumnSet {
+	return &ColumnSet{required: make([]bool, n), items: make([][]int, n)}
+}
 
-// add adds the position pos to s, when s is not nil.
-func (s *ColumnSet) add(pos int) {
-	if s != nil {
-		s.in[pos] = true
+// add adds the position pos to s, when s is not nil, as a column that the
+// OPTIONAL item item - 1 reads, or that the statement reads outside every
+// item when item is 0.
+func (s *ColumnSet) add(pos, item int) {
+	switch {
+	case s == nil:
+	case item == 0:
+		s.required[pos] = true
+	case !slices.Contains(s.items[pos], item):
+		s.items[pos] = append(s.items[pos], item)
 	}
 }
 
@@ -169,12 +188,22 @@ func (s *ColumnSet) Positions() []int {
 		return nil
 	}
 	out := []int{}
-	for pos, in := range s.in {
-		if in {
+	for pos, required := range s.required {
+		if required || len(s.items[pos]) > 0 {
 			out = append(out, pos)
 		}
 	}
 	return out
+}
+
+// Omits reports whether a run reads the column at pos of s only in OPTIONAL
+// items that it omits: omitted reports whether the run omits the item of an
+// index. A nil s holds every column, outside every item.
+func (s *ColumnSet) Omits(pos int, omitted func(item int) bool) bool {
+	if s == nil || s.required[pos] || len(s.items[pos]) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(s.items[pos], func(item int) bool { return !omitted(item - 1) })
 }
 
 // Column is a column of the rows of a result.

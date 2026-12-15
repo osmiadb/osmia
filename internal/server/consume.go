@@ -18,15 +18,17 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 )
 
-// Consume attaches the stream to a Consumer or a Queue as a worker. The
-// client sends SubscribeInit first, with the name of the target and
-// optionally a tenant, and then PullCredit messages, each of which adds
+// Consume attaches the stream to a Consumer, a Queue, or a Schedule as a
+// worker. The client sends SubscribeInit first, with the name of the target
+// and optionally a tenant, and then PullCredit messages, each of which adds
 // credits: the server sends one event for each credit. With a tenant, the
-// stream takes only the events of that tenant. A first message that is not
+// stream takes only the events of that tenant. A tick of a Schedule has its
+// scheduled time and its trigger. A first message that is not
 // SubscribeInit, a second SubscribeInit, a message with no action, credits
 // whose sum passes the largest uint64, and a tenant of a target whose events
-// are not in its partition fail with INVALID_REQUEST. A target that is no
-// Consumer and no Queue fails with OBJECT_NOT_FOUND. The end of the stream
+// are not in its partition, such as any tenant of a Schedule, fail with
+// INVALID_REQUEST. A target that is no Consumer, no Queue, and no Schedule
+// fails with OBJECT_NOT_FOUND. The end of the stream
 // leaves the deliveries in progress until their ack_wait passes. When the
 // server stops, it ends the stream with LEADER_UNAVAILABLE after the
 // requests that are not Consume streams ended, also a stream that has not
@@ -198,6 +200,13 @@ func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
 	}
 	if d.HasTenant {
 		m.Tenant = &osmiav1.TenantKey{Type: d.TenantType, Id: d.Tenant}
+	}
+	if d.HasTick {
+		trigger := "cron"
+		if d.Trigger == logentry.TickManual {
+			trigger = "manual"
+		}
+		m.ScheduledAt, m.Trigger = timestamppb.New(d.ScheduledAt), &trigger
 	}
 	if len(d.Headers) > 0 {
 		m.Headers = make(map[string]string, len(d.Headers))

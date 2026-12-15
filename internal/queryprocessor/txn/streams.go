@@ -18,11 +18,12 @@ import (
 )
 
 // A transaction keeps its operations on the Streams until its commit, in the
-// order of its statements: the events of EMIT, the scheduled events that
-// CANCEL deletes, the settlements of ACK, NAK, and TERM, the events that
-// REDRIVE moves, DELETE FROM dead_letters() deletes, and INSERT INTO
-// dead_letters() puts in a DLQ, the deletions of
-// TRUNCATE STREAM, and the deletions of PURGE TENANT in each Stream. They are
+// order of its statements: the events of EMIT and the ticks of TRIGGER
+// SCHEDULE, the scheduled events that CANCEL deletes, the settlements of
+// ACK, NAK, and TERM, the events that REDRIVE moves, DELETE FROM
+// dead_letters() deletes, and INSERT INTO dead_letters() puts in a DLQ, the
+// deletions of TRUNCATE STREAM, and the deletions of PURGE TENANT in each
+// Stream. They are
 // no writes of keys: the Adjudicator applies them when it decides the
 // commit, so that it gives the events their sequence numbers and times in
 // the order of the commits, and checks the limits of the Streams and the
@@ -120,6 +121,9 @@ type streamOp struct {
 	event    logentry.StreamEvent
 	schedule commitrequest.Schedule
 	def      catalog.Descriptor
+	// tickAtCommit says that the event of an EMIT is a tick of TRIGGER
+	// SCHEDULE whose scheduled time is the commit time.
+	tickAtCommit bool
 	// cancel is the scheduled event that a CANCEL deletes, and settle the
 	// settlement of an ACK, a NAK, or a TERM.
 	cancel commitrequest.StreamCancel
@@ -135,9 +139,10 @@ type streamOp struct {
 	// zero Key for its events with no tenant, and the tenant of a PURGE
 	// TENANT.
 	tenant tenant.Key
-	// objectType is the type of the object of a TRUNCATE, as an error names
-	// it: STREAM or QUEUE, or of the owner of the DLQ of an operation on a
-	// DLQ: CONSUMER or QUEUE.
+	// objectType is the type of the object of an EMIT: STREAM, QUEUE, or
+	// SCHEDULE for a tick, of a TRUNCATE, as an error names it: STREAM or
+	// QUEUE, or of the owner of the DLQ of an operation on a DLQ: CONSUMER,
+	// QUEUE, or SCHEDULE.
 	objectType string
 }
 
@@ -232,6 +237,25 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 	t.emits++
 	t.streamBytes += int64(size)
 	return Emitted{Index: t.emits - 1, Receipt: receipt}, nil
+}
+
+// Trigger adds the tick e to the Schedule id, whose name with its namespace
+// is name, at the commit of t, as Emit adds an event that becomes visible
+// at the commit. atCommit says that the scheduled time of the tick is the
+// commit time, which the Adjudicator sets. size is the size of the tick
+// that the writes of t count, as for Emit. The tick reads nothing, so it
+// conflicts with nothing: the Adjudicator checks max_size at the commit.
+func (t *Tx) Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (Emitted, error) {
+	if !e.HasTick {
+		return Emitted{}, fmt.Errorf("a TRIGGER SCHEDULE of the schedule %d adds an event that is no tick", id)
+	}
+	if err := t.acct.WriteOfSize(nil, size); err != nil {
+		return Emitted{}, err
+	}
+	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectType: catalog.ObjectSchedule, event: e, tickAtCommit: atCommit})
+	t.emits++
+	t.streamBytes += int64(size)
+	return Emitted{Index: t.emits - 1}, nil
 }
 
 // mayBeScheduled reports whether an event with the schedule sch can still be
@@ -447,6 +471,13 @@ func (t *Tx) UseQueue(id catalog.ObjectID, schema, object string) {
 	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectQueue, Schema: schema, Object: object})
 }
 
+// UseSchedule records that a statement of t used the definition of the
+// Schedule id, as UseStream does for a Stream. The conflict names the
+// Schedule.
+func (t *Tx) UseSchedule(id catalog.ObjectID, schema, object string) {
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectSchedule, Schema: schema, Object: object})
+}
+
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, at the snapshot of t. The
 // writes of t hold no event, so the event is the one at the snapshot. It
@@ -502,7 +533,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitre
 			if err != nil {
 				return nil, err
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule})
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
 		case opCancel:
 			ops = append(ops, op.cancel)
 		case opSettle:
@@ -589,6 +620,10 @@ func eventLimits(c catalog.Reader, id catalog.ObjectID, objectType, name string)
 			if objectType == catalog.ObjectQueue {
 				return eventDef{def: d, events: &d.Schema, limits: queueLimits(d), same: map[catalog.Descriptor]bool{}}, nil
 			}
+		case *catalog.Schedule:
+			if objectType == catalog.ObjectSchedule {
+				return eventDef{def: d, events: d.Events(), limits: scheduleLimits(d), same: map[catalog.Descriptor]bool{}}, nil
+			}
 		}
 	}
 	return eventDef{}, catalog.NotFound(objectType, name)
@@ -631,6 +666,12 @@ func (t *Tx) eventDefAt(op *streamOp, ev *logentry.StreamEvent, limits map[catal
 func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Builder) error {
 	if op.def == nil {
 		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", strings.ToLower(op.objectType), op.name)
+	}
+	if _, ok := d.def.(*catalog.Schedule); ok {
+		// A tick has no column, so a change of the Schedule builds it the
+		// same.
+		op.def = d.def
+		return nil
 	}
 	same, known := d.same[op.def]
 	if !known {
@@ -705,6 +746,10 @@ func eventsExist(c catalog.Reader, id catalog.ObjectID, objectType, name string)
 			if objectType == catalog.ObjectQueue {
 				return nil
 			}
+		case *catalog.Schedule:
+			if objectType == catalog.ObjectSchedule {
+				return nil
+			}
 		}
 	}
 	return catalog.NotFound(objectType, name)
@@ -759,6 +804,12 @@ func queueLimits(q *catalog.Queue) commitrequest.StreamLimits {
 		MaxSizePerTenant:    q.MaxSizePerTenantBytes,
 		IsQueue:             true,
 	}
+}
+
+// scheduleLimits returns the limits of the ticks of s, as the Adjudicator
+// takes them: a Schedule is a Queue of ticks with a max_size.
+func scheduleLimits(s *catalog.Schedule) commitrequest.StreamLimits {
+	return commitrequest.StreamLimits{HasMaxSize: true, MaxSize: s.MaxSizeBytes, IsQueue: true, IsSchedule: true}
 }
 
 // hasEmit reports whether ops has an event: of an EMIT, or of an INSERT

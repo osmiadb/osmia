@@ -501,11 +501,12 @@ func open(o Options) (*Node, error) {
 			saved = machines[i].AppliedLSN()
 		}
 		shards = append(shards, &shardUnit{
-			id:       id,
-			log:      StopOnFailure(logs[i], o.Stop),
-			machine:  machines[i],
-			saved:    saved,
-			syncGate: make(chan struct{}, 1),
+			id:        id,
+			log:       StopOnFailure(logs[i], o.Stop),
+			machine:   machines[i],
+			saved:     saved,
+			syncGate:  make(chan struct{}, 1),
+			consumers: shardConsumers{global: id == shardmap.GlobalID},
 		})
 	}
 	if firstErr != nil {

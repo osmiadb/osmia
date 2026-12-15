@@ -12,8 +12,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// EventTarget is the object that a settlement or a CANCEL names: a Consumer
-// or a Queue for a settlement, and a Stream or a Queue for a CANCEL.
+// EventTarget is the object that a settlement or a CANCEL names: a
+// Consumer, a Queue, or a Schedule for a settlement, and a Stream or a Queue
+// for a CANCEL.
 type EventTarget struct {
 	Kind catalog.ObjectKind
 	// ID is the object ID of the target, and Stream the object ID of its
@@ -25,7 +26,8 @@ type EventTarget struct {
 }
 
 // Settle is an ACK, a NAK, a DEFER, or a TERM, which settles at the commit
-// the delivery of the Consumer or the Queue Target that the receipt names.
+// the delivery of the Consumer, the Queue, or the Schedule Target that the
+// receipt names.
 type Settle struct {
 	Nested
 	// Action is statements.Ack, statements.Nak, statements.Defer, or
@@ -44,12 +46,13 @@ type Settle struct {
 
 func (*Settle) bound() {}
 
-// bindSettle binds ACK, NAK, DEFER, and TERM. The target is a Consumer or a
-// Queue whose events are in the partition of the transaction. The receipt
+// bindSettle binds ACK, NAK, DEFER, and TERM. The target is a Consumer, a
+// Queue, or a Schedule whose events are in the partition of the
+// transaction. The receipt
 // and REASON take STRING, and DELAY takes INTERVAL. Each also takes NULL,
 // which the statement checks when it runs.
 func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
-	target, err := b.eventTarget(s.Target, s.Action.Name(), catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue)
+	target, err := b.eventTarget(s.Target, s.Action.Name(), catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue, catalog.KindSchedule)
 	if err != nil {
 		return nil, err
 	}
@@ -115,9 +118,11 @@ func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string,
 		schema = &d.Schema
 	case *catalog.Stream:
 		schema = &d.Schema
+	case *catalog.Schedule:
+		schema = d.Events()
 	}
 	if !found || schema == nil {
-		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)
+		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 	}
 	_, has := b.tenant.Get()
 	if !schema.TakesTenant(has, catalog.ObjectID(b.tenant.TypeID())) {
@@ -316,7 +321,9 @@ var deadLetterCommitted = []int{catalog.SeqColumn, catalog.EmittedAtColumn, cata
 // bindInsertDeadLetters binds INSERT INTO dead_letters(<consumer|queue>)
 // (<column>, ...) { VALUES (...), ... | <query> } [RETURNING <item>, ...].
 // The target is a Consumer or a Queue, and the request is in the partition
-// of its events, as for a read of its DLQ. The statement writes the columns
+// of its events, as for a read of its DLQ. A Schedule takes only ticks, so
+// its name fails with OBJECT_NOT_FOUND, as the name of another object
+// does. The statement writes the columns
 // of the events by the rules of an INSERT: a column that it does not name
 // gets its DEFAULT, or NULL, and the tenant column the tenant ID of the
 // transaction; it names no generated column. It also writes the system
@@ -340,6 +347,9 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	src, err := b.deadLetters(name, s.DeadLetters.Pos())
 	if err != nil {
 		return nil, err
+	}
+	if src.Kind == catalog.KindSchedule {
+		return nil, at(notFound(catalog.ObjectConsumer, src.Name), s.DeadLetters.Pos())
 	}
 	t := deadLetterTable(src)
 	if t.Checks, err = b.rowChecks(t); err != nil {

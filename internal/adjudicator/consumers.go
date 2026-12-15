@@ -131,7 +131,8 @@ const (
 // does not have has its Has field false.
 //
 // A Queue is a Consumer too: its one competing delivery state, with the
-// object ID of the Queue as the ID of the Consumer and of its Stream.
+// object ID of the Queue as the ID of the Consumer and of its Stream. So is
+// a Schedule, a Queue of ticks whose Limits say IsSchedule.
 type Consumer struct {
 	ID     uint64
 	Stream logentry.StreamID
@@ -1895,15 +1896,16 @@ func (r *streamRun) queueFits(c *runConsumer, t *runCTenant, size uint64) (ok bo
 		return false, nil
 	}
 	lim := c.def.Limits
-	//msgcheck:allow the name of the queue names an object, which an error can hold
-	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, "QUEUE"), dberr.Field(reasons.MetadataObjectName, c.def.Name)}
+	kind, objectType := limitsKind(lim)
+	//msgcheck:allow the type and the name of the queue or the schedule name an object, which an error can hold
+	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, c.def.Name)}
 	if _, b := st.stats.Events(); lim.HasMaxSizePerTenant && t.tenant.HasTenant() && !fits(b, size, lim.MaxSizePerTenant) {
 		//msgcheck:allow the name of the queue names an object, which an error can hold
 		return true, dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the tenant has %d bytes of events in the queue %s, and %d bytes more would pass its max_size_per_tenant of %d bytes", b, c.def.Name, size, lim.MaxSizePerTenant), meta...)
 	}
 	if _, b := s.shard.Events(); lim.HasMaxSize && !fits(b, size, lim.MaxSize) {
-		//msgcheck:allow the name of the queue names an object, which an error can hold
-		return true, dberr.New(reasons.BufferFull, fmt.Sprintf("the queue %s has %d bytes of events on the shard, and %d bytes more would pass its max_size of %d bytes", c.def.Name, b, size, lim.MaxSize), meta...)
+		//msgcheck:allow the kind and the name of the queue or the schedule name an object, which an error can hold
+		return true, dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and %d bytes more would pass its max_size of %d bytes", kind, c.def.Name, b, size, lim.MaxSize), meta...)
 	}
 	return true, nil
 }
@@ -3125,6 +3127,9 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	}
 	if c == nil || c.sched.dropping {
 		return fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", op.Consumer, op.Stream)
+	}
+	if c.def.Limits.IsSchedule || op.Event.HasTick {
+		return fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule)
 	}
 	ev := op.Event
 	t, ok := r.ctenant(c, tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant))

@@ -42,7 +42,7 @@ import (
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
 // *Delete, *TruncateTable, *PurgeTenant, *CreateSchema, *DropSchema,
 // *CreateTable, *AlterTable, *DropTable, *CreateStream, *AlterStream,
-// *DropStream, *TruncateStream, *Emit, *Cancel, *Settle,
+// *DropStream, *TruncateStream, *Emit, *Cancel, *TriggerSchedule, *Settle,
 // *InsertDeadLetters, *Redrive, *DeleteDeadLetters, *SeekConsumer,
 // *CreateConsumer, *AlterConsumer, *DropConsumer, *CreateSchedule,
 // *AlterSchedule, *DropSchedule, or *Nothing.
@@ -322,6 +322,8 @@ func build(s bind.Statement) Plan {
 		return e
 	case *bind.Cancel:
 		return &Cancel{Subplans: nested(s.Nested), Cancel: *s}
+	case *bind.TriggerSchedule:
+		return &TriggerSchedule{Subplans: nested(s.Nested), TriggerSchedule: *s}
 	case *bind.Settle:
 		return &Settle{Subplans: nested(s.Nested), Settle: *s}
 	case *bind.InsertDeadLetters:

@@ -890,8 +890,9 @@ func (b *metaBindView) UseColumns(*catalog.Table, string, string, txn.ColumnUse)
 }
 func (b *metaBindView) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
 }
-func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
-func (b *metaBindView) UseQueue(catalog.ObjectID, string, string)  {}
+func (b *metaBindView) UseStream(catalog.ObjectID, string, string)   {}
+func (b *metaBindView) UseQueue(catalog.ObjectID, string, string)    {}
+func (b *metaBindView) UseSchedule(catalog.ObjectID, string, string) {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
 }
@@ -899,6 +900,10 @@ func (b *metaBindView) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte,
 	return nil, errors.New("the bind of a query reads no event")
 }
 func (b *metaBindView) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+	b.mv.wroteOnce()
+	return txn.Emitted{}, b.mv.wrote()
+}
+func (b *metaBindView) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	b.mv.wroteOnce()
 	return txn.Emitted{}, b.mv.wrote()
 }
@@ -2195,9 +2200,14 @@ func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 // UseEventColumns records nothing, as UseColumns.
 func (mv *MultiView) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
 }
-func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
-func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)  {}
+func (mv *MultiView) UseStream(catalog.ObjectID, string, string)   {}
+func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)    {}
+func (mv *MultiView) UseSchedule(catalog.ObjectID, string, string) {}
 func (mv *MultiView) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+	mv.wroteOnce()
+	return txn.Emitted{}, mv.wrote()
+}
+func (mv *MultiView) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	mv.wroteOnce()
 	return txn.Emitted{}, mv.wrote()
 }

@@ -5,11 +5,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
-// dead_letters(<consumer|queue>) reads the DLQ of a Consumer or a Queue. A
-// read of every tenant, which a CROSS TENANT query makes, reads the DLQ of
-// each tenant, unless a term compares the column of TENANT KEY with a value
-// that is fixed for the read: then it reads the DLQ of that tenant. Its row
-// of EXPLAIN names the Consumer or the Queue, with the key DEAD_LETTERED_AT.
+// dead_letters(<consumer|queue|schedule>) reads the DLQ of a Consumer, a
+// Queue, or a Schedule. A read of every tenant, which a CROSS TENANT query
+// makes, reads the DLQ of each tenant, unless a term compares the column of
+// TENANT KEY with a value that is fixed for the read: then it reads the DLQ
+// of that tenant. Its row of EXPLAIN names the Consumer, the Queue, or the
+// Schedule, with the key DEAD_LETTERED_AT.
 //
 // The terms of the outermost AND of WHERE narrow the read of the DLQ of a
 // tenant by one of its three indexes, in this order of preference: a term
@@ -48,7 +49,7 @@ type DeadLetterKeys struct {
 func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLetterKeys {
 	var k DeadLetterKeys
 	if d.Every {
-		if slot := tenantSlot(d.Events, len(catalog.DeadLetterSystemColumns())); slot >= 0 {
+		if slot := tenantSlot(d.Events, len(d.DeadLetterColumns())); slot >= 0 {
 			k.Tenant = streamKey(conds, place, slot)
 		}
 	}
@@ -56,7 +57,7 @@ func deadLetterKeys(d bind.DeadLetters, conds []*bind.Expr, place Place) DeadLet
 		return k
 	}
 	k.OrderingKey = streamKey(conds, place, catalog.OrderingKeyColumn)
-	k.Lower, k.Upper = streamBounds(conds, place, catalog.DeadLetteredAtColumn)
+	k.Lower, k.Upper = streamBounds(conds, place, catalog.DeadLetteredAtColumn+d.TickShift())
 	return k
 }
 
@@ -80,9 +81,9 @@ func (k DeadLetterKeys) rangeColumns(e *catalog.EventSchema) []string {
 	return out
 }
 
-// DeadLetterScan gives the events of the DLQ of a Consumer or a Queue, each
-// with the columns of catalog.DeadLetterSystemColumns and then the columns
-// of the events.
+// DeadLetterScan gives the events of the DLQ of a Consumer, a Queue, or a
+// Schedule, each with the columns of its DeadLetterColumns and then the
+// columns of the events.
 type DeadLetterScan struct {
 	Source bind.DeadLetters
 	// At is the offset of the item in the text of the statement.
@@ -96,7 +97,7 @@ func (*DeadLetterScan) Inputs() []Node { return nil }
 
 // Width returns the number of the columns of the events of a DLQ.
 func (s *DeadLetterScan) Width() int {
-	return len(catalog.DeadLetterSystemColumns()) + len(s.Source.Events.Columns)
+	return len(s.Source.DeadLetterColumns()) + len(s.Source.Events.Columns)
 }
 
 func init() {
@@ -117,11 +118,21 @@ func (s *DeadLetterScan) ReadName() catalog.ReadName {
 // deadLetterReadName returns the name of a read of the DLQ d, with no range
 // and no path.
 func deadLetterReadName(d bind.DeadLetters) catalog.ReadName {
-	objectType := catalog.ObjectConsumer
-	if d.Kind == catalog.KindQueue {
-		objectType = catalog.ObjectQueue
+	return catalog.ReadName{ObjectType: ownerType(d.Kind), Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
+}
+
+// ownerType returns the type of the object of the kind kind whose DLQ or
+// unsettled events a statement reads, as EXPLAIN names it: CONSUMER, QUEUE,
+// or SCHEDULE.
+func ownerType(kind catalog.ObjectKind) string {
+	switch kind {
+	case catalog.KindQueue:
+		return catalog.ObjectQueue
+	case catalog.KindSchedule:
+		return catalog.ObjectSchedule
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
 	}
-	return catalog.ReadName{ObjectType: objectType, Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
+	return catalog.ObjectConsumer
 }
 
 // DeadLetterPage is the read of the events of a DLQ by a paginated SELECT,
@@ -139,9 +150,10 @@ type DeadLetterPage struct {
 // and whose ORDER BY, with event_id at its end or before, is order.
 func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 	p := &DeadLetterPage{Scan: s, AtKey: -1, IDKey: -1}
+	at := catalog.DeadLetteredAtColumn + s.Source.TickShift()
 	for k, key := range order {
 		switch slot := key.Value.Slot; {
-		case slot == catalog.DeadLetteredAtColumn && p.AtKey < 0:
+		case slot == at && p.AtKey < 0:
 			p.AtKey = k
 		case slot == catalog.EventIDColumn && p.IDKey < 0:
 			p.IDKey = k
@@ -156,8 +168,9 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 // the other items are _dead_lettered_at and then _event_id, in one
 // direction.
 func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
-	keys := orderBesideTenant(order, p.Scan.Source.Events, len(catalog.DeadLetterSystemColumns()))
-	index := []int{catalog.DeadLetteredAtColumn, catalog.EventIDColumn}
+	src := p.Scan.Source
+	keys := orderBesideTenant(order, src.Events, len(src.DeadLetterColumns()))
+	index := []int{catalog.DeadLetteredAtColumn + src.TickShift(), catalog.EventIDColumn}
 	if len(keys) != len(index) {
 		return NoKeyOrder
 	}

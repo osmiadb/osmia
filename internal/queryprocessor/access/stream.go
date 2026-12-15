@@ -551,6 +551,40 @@ func EventValues(e logentry.StreamEvent, cols []catalog.Column, extra ...types.V
 	return values, nil
 }
 
+// TickValues returns the values of _scheduled_at and _trigger of the tick
+// e of a Schedule, in this order, for the system columns of a read of the
+// unsettled events or of the DLQ of a Schedule. An event of a Schedule that
+// is no tick is a defect of the state.
+func TickValues(e logentry.StreamEvent) ([]types.Value, error) {
+	if !e.HasTick {
+		return nil, fmt.Errorf("the event %d of a schedule is no tick", e.Seq)
+	}
+	at, ok := timeval.TimestampFromMicros(e.ScheduledAt)
+	if !ok {
+		return nil, fmt.Errorf("the tick %d has a scheduled time outside the range of TIMESTAMP", e.Seq)
+	}
+	trigger := "cron"
+	if e.Trigger == logentry.TickManual {
+		trigger = "manual"
+	}
+	return []types.Value{types.TimestampValue(at), types.StringValue(trigger)}, nil
+}
+
+// ownerEventValues returns the values of the event e of a read of the
+// unsettled events or of the DLQ of an object, as EventValues does with the
+// values state of the columns of the read after EventSystemColumns: after
+// the values of TickValues for a Schedule, whose events are ticks.
+func ownerEventValues(e logentry.StreamEvent, ticks bool, cols []catalog.Column, state ...types.Value) ([]types.Value, error) {
+	if !ticks {
+		return EventValues(e, cols, state...)
+	}
+	tick, err := TickValues(e)
+	if err != nil {
+		return nil, err
+	}
+	return EventValues(e, cols, append(tick, state...)...)
+}
+
 // causedByValue returns the event IDs ids as an Array(UUID) value.
 func causedByValue(ids [][16]byte) types.Value {
 	elems := make([]types.Value, len(ids))

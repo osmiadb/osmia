@@ -125,10 +125,11 @@ type Txn interface {
 	// commit when the catalog changed after the snapshot.
 	DeleteRanges(r txn.Ranges) error
 	// UseStream records that a statement used the definition of the Stream
-	// id, as UseTable does for a table, and UseQueue the definition of the
-	// Queue id.
+	// id, as UseTable does for a table, UseQueue the definition of the
+	// Queue id, and UseSchedule the definition of the Schedule id.
 	UseStream(id catalog.ObjectID, schema, object string)
 	UseQueue(id catalog.ObjectID, schema, object string)
+	UseSchedule(id catalog.ObjectID, schema, object string)
 	// Emit adds the event e to the Stream or the Queue id, of the type
 	// objectType, whose name with its namespace is name, at the commit, to become visible as sch says, and counts
 	// size in the writes of the transaction. It returns what it did with the
@@ -137,6 +138,11 @@ type Txn interface {
 	// sch ignores the conflict. Emits returns the number of the events of
 	// the transaction.
 	Emit(id catalog.ObjectID, objectType, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
+	// Trigger adds the tick e to the Schedule id, whose name with its
+	// namespace is name, at the commit, as Emit adds an event that becomes
+	// visible at the commit. atCommit says that the commit time is the
+	// scheduled time of the tick.
+	Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
 	Emits() int
 	// NameReceipt records that a statement names the receipt r: a CANCEL or
 	// a settlement names it before it reads what kind of receipt r is. It
@@ -516,14 +522,17 @@ func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, s
 }
 
 // useDeadLetterColumns records that the statement uses the definition of
-// the object of the events of the Consumer or the Queue d, whose DLQ or
-// unsettled events it reads or writes: the Stream of its Consumer, or its
-// Queue, the columns of the events that it reads, and the columns that use
-// writes or computes.
+// the object of the events of the Consumer, the Queue, or the Schedule d,
+// whose DLQ or unsettled events it reads or writes: the Stream of its
+// Consumer, or its Queue or Schedule, the columns of the events that it
+// reads, and the columns that use writes or computes.
 func useDeadLetterColumns(tx Txn, d *bind.EventOwner, use txn.ColumnUse) {
-	if d.Kind == catalog.KindQueue {
+	switch d.Kind {
+	case catalog.KindQueue:
 		tx.UseQueue(d.Stream, d.EventsSchema, d.EventsObject)
-	} else {
+	case catalog.KindSchedule:
+		tx.UseSchedule(d.Stream, d.EventsSchema, d.EventsObject)
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
 		tx.UseStream(d.Stream, d.EventsSchema, d.EventsObject)
 	}
 	use.Read = readEventColumns(d.Events, d.Reads)
@@ -721,6 +730,8 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.emit(p, env)
 	case *plan.Cancel:
 		return r.cancel(p, env)
+	case *plan.TriggerSchedule:
+		return r.triggerSchedule(p, env)
 	case *plan.Settle:
 		return Result{}, r.settle(p, env)
 	case *plan.InsertDeadLetters:

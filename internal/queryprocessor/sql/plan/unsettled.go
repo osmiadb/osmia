@@ -7,10 +7,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// unsettled_events(<consumer|queue>) reads the unsettled events of a
-// Consumer or a Queue by one of three indexes, which the terms of the
-// outermost AND of WHERE choose, in this order of preference, from the text
-// of the statement alone:
+// unsettled_events(<consumer|queue|schedule>) reads the unsettled events of
+// a Consumer, a Queue, or a Schedule by one of three indexes, which the
+// terms of the outermost AND of WHERE choose, in this order of preference,
+// from the text of the statement alone:
 //
 //  1. ORDERING_KEY: a term that compares _ordering_key with = to a value, IN
 //     with a list of values, or has(<array>, _ordering_key) reads the events
@@ -85,18 +85,19 @@ type UnsettledKeys struct {
 func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) UnsettledKeys {
 	var k UnsettledKeys
 	if u.Every {
-		if slot := tenantSlot(u.Events, len(catalog.UnsettledSystemColumns())); slot >= 0 {
+		if slot := tenantSlot(u.Events, len(u.UnsettledColumns())); slot >= 0 {
 			k.Tenant = streamKey(conds, place, slot)
 		}
 	}
+	shift := u.TickShift()
 	k.SeqLower, k.SeqUpper = streamBounds(conds, place, catalog.SeqColumn)
 	if sets := keySets(conds, place, catalog.OrderingKeyColumn); len(sets) > 0 {
 		k.KeyType, k.OrderingKeys = catalog.KeyTypeOrderingKey, sets[0]
 		return k
 	}
-	k.States = keySets(conds, place, catalog.UnsettledStateColumn)
-	k.NotPending = notPending(conds, place)
-	k.DueLower, k.DueUpper = streamBounds(conds, place, catalog.UnsettledDueAtColumn)
+	k.States = keySets(conds, place, catalog.UnsettledStateColumn+shift)
+	k.NotPending = notPending(conds, place, catalog.UnsettledStateColumn+shift)
+	k.DueLower, k.DueUpper = streamBounds(conds, place, catalog.UnsettledDueAtColumn+shift)
 	byDue := len(k.DueLower)+len(k.DueUpper) > 0
 	if len(k.States) == 0 && !k.NotPending && !byDue {
 		k.KeyType = catalog.KeyTypeEventSeq
@@ -142,17 +143,17 @@ func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 }
 
 // notPending reports whether a term of conds is _state != 'PENDING' for the
-// item at place.
-func notPending(conds []*bind.Expr, place Place) bool {
+// item at place, whose _state is at the position state.
+func notPending(conds []*bind.Expr, place Place, state int) bool {
 	for _, x := range conds {
 		if x.Form != bind.FormCompare || x.Op != syntax.OpNe {
 			continue
 		}
 		l, r := x.Args[0], x.Args[1]
-		if streamColumn(r, place, catalog.UnsettledStateColumn) {
+		if streamColumn(r, place, state) {
 			l, r = r, l
 		}
-		if streamColumn(l, place, catalog.UnsettledStateColumn) && isConstant(r, statePending) {
+		if streamColumn(l, place, state) && isConstant(r, statePending) {
 			return true
 		}
 	}
@@ -205,9 +206,9 @@ func (k UnsettledKeys) rangeColumns(e *catalog.EventSchema) []string {
 	return out
 }
 
-// UnsettledScan gives the unsettled events of a Consumer or a Queue, each
-// with the columns of catalog.UnsettledSystemColumns and then the columns
-// of the events.
+// UnsettledScan gives the unsettled events of a Consumer, a Queue, or a
+// Schedule, each with the columns of its UnsettledColumns and then the
+// columns of the events.
 type UnsettledScan struct {
 	Source bind.UnsettledEvents
 	// At is the offset of the item in the text of the statement.
@@ -221,7 +222,7 @@ func (*UnsettledScan) Inputs() []Node { return nil }
 
 // Width returns the number of the columns of the unsettled events.
 func (s *UnsettledScan) Width() int {
-	return len(catalog.UnsettledSystemColumns()) + len(s.Source.Events.Columns)
+	return len(s.Source.UnsettledColumns()) + len(s.Source.Events.Columns)
 }
 
 func init() {
@@ -233,12 +234,8 @@ func init() {
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *UnsettledScan) ReadName() catalog.ReadName {
-	objectType := catalog.ObjectConsumer
-	if s.Source.Kind == catalog.KindQueue {
-		objectType = catalog.ObjectQueue
-	}
 	return catalog.ReadName{
-		ObjectType: objectType, Schema: s.Source.Schema, Object: s.Source.Object, Path: s.Source.As,
+		ObjectType: ownerType(s.Source.Kind), Schema: s.Source.Schema, Object: s.Source.Object, Path: s.Source.As,
 		KeyType: s.Keys.KeyType, RangeColumns: s.Keys.rangeColumns(s.Source.Events),
 	}
 }
@@ -263,11 +260,12 @@ type UnsettledPage struct {
 // and whose ORDER BY, with _seq at its end or before, is order.
 func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 	p := &UnsettledPage{Scan: s, SeqKey: -1, DueKey: -1}
+	dueAt := catalog.UnsettledDueAtColumn + s.Source.TickShift()
 	for k, key := range order {
 		switch slot := key.Value.Slot; {
 		case slot == catalog.SeqColumn && p.SeqKey < 0:
 			p.SeqKey = k
-		case slot == catalog.UnsettledDueAtColumn && p.DueKey < 0:
+		case slot == dueAt && p.DueKey < 0:
 			p.DueKey = k
 		}
 	}
@@ -284,13 +282,14 @@ func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 // _due_at and then _seq, in one direction.
 func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
 	k := p.Scan.Keys
-	keys := orderBesideTenant(order, p.Scan.Source.Events, len(catalog.UnsettledSystemColumns()))
+	src := p.Scan.Source
+	keys := orderBesideTenant(order, src.Events, len(src.UnsettledColumns()))
 	var index []int
 	switch {
 	case len(keys) == 1 && (k.KeyType != catalog.KeyTypeOrderingKey || len(k.OrderingKeys.Values) == 1):
 		index = []int{catalog.SeqColumn}
 	case len(keys) == 2 && k.KeyType == catalog.KeyTypeDeliveryState && k.InProcess:
-		index = []int{catalog.UnsettledDueAtColumn, catalog.SeqColumn}
+		index = []int{catalog.UnsettledDueAtColumn + src.TickShift(), catalog.SeqColumn}
 		p.ByDue = true
 	default:
 		return NoKeyOrder

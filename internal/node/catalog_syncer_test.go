@@ -311,8 +311,8 @@ func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 
 // TestDropMutations checks that the deletion of the definition of a
 // Consumer deletes the keys of its state on a Data Shard, that of a Queue
-// the keys of its Stream and of its state, and that of a namespace nothing
-// more.
+// the keys of its Stream and of its state, that of a Schedule also the
+// state of its automatic firing, and that of a namespace nothing more.
 func TestDropMutations(t *testing.T) {
 	got := dropMutations(testConsumer(11, 10))
 	span := keyspace.ConsumerStateGroupSpan(11)
@@ -327,14 +327,21 @@ func TestDropMutations(t *testing.T) {
 	if !reflect.DeepEqual(q, want) {
 		t.Errorf("the drop of a queue gives %v, want the drop of its Stream and of its state %v", q, want)
 	}
+	sc := dropMutations(&catalog.Schedule{ID: 13})
+	want = append(streamDropMutations(13), logentry.TableDeleteRange{Lower: keyspace.ConsumerStateGroupSpan(13).Start, Upper: keyspace.ConsumerStateGroupSpan(13).End},
+		logentry.TableDelete{Key: keyspace.ScheduleStateKey(13)})
+	if !reflect.DeepEqual(sc, want) {
+		t.Errorf("the drop of a schedule gives %v, want the drop of its Stream, of its state, and of the state of its firing %v", sc, want)
+	}
 	if got := dropMutations(&catalog.Namespace{ID: 5}); got != nil {
 		t.Errorf("the drop of a namespace gives %v, want nothing", got)
 	}
 }
 
 // The definitions that an entry puts not paused are those of the Consumers
-// and the Queues whose definitions are not paused: not one that is paused,
-// not the definition of another object, and not another key.
+// and the Queues whose definitions are not paused, and of each Schedule,
+// whose PAUSE SCHEDULE holds no delivery: not one that is paused, not the
+// definition of another object, and not another key.
 func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 	put := func(d catalog.Descriptor) logentry.Mutation {
 		value, err := catalog.EncodeDescriptor(d)
@@ -361,15 +368,17 @@ func TestTheUnpausedDeliveriesAreTheConsumersAndQueuesNotPaused(t *testing.T) {
 		}
 		return &q
 	}
+	schedule := pausedScheduleDef()
+	schedule.ID = 7
 	got, err := unpausedDeliveries([]logentry.Mutation{
-		put(stream), put(consumer(2, false)), put(consumer(3, true)), put(queue(4, false)), put(queue(5, true)),
+		put(stream), put(consumer(2, false)), put(consumer(3, true)), put(queue(4, false)), put(queue(5, true)), put(&schedule),
 		logentry.TablePut{Key: catalog.IDCounterKey(), Value: []byte{1}},
 		logentry.TableDelete{Key: catalog.DescriptorKey(6)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []uint64{2, 4}; !slices.Equal(got, want) {
+	if want := []uint64{2, 4, 7}; !slices.Equal(got, want) {
 		t.Fatalf("unpausedDeliveries = %v, want %v", got, want)
 	}
 }

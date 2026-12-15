@@ -33,16 +33,28 @@ const (
 // events, after the columns of EventSystemColumns.
 const ReceiptColumn = EventSystemColumnCount
 
+// The positions of the columns of a tick of a Schedule in a read of its
+// unsettled events or of its DLQ, after the columns of EventSystemColumns.
+// The columns of the read of a Schedule that follow EventSystemColumns in
+// the read of a Queue come TickColumnCount positions later.
+const (
+	ScheduledAtColumn = EventSystemColumnCount + iota
+	TriggerColumn
+	// TickColumnCount is the number of the columns of a tick.
+	TickColumnCount = iota
+)
+
 // The positions of the columns of the state of a delivery in a read of the
-// unsettled events, after the columns of EventSystemColumns.
+// unsettled events of a Consumer or a Queue, after the columns of
+// EventSystemColumns.
 const (
 	UnsettledStateColumn = EventSystemColumnCount + iota
 	UnsettledDeliveredAtColumn
 	UnsettledDueAtColumn
 )
 
-// The positions of the columns of a DLQ in a read of a DLQ, after the
-// columns of EventSystemColumns.
+// The positions of the columns of a DLQ in a read of the DLQ of a Consumer
+// or a Queue, after the columns of EventSystemColumns.
 const (
 	DeadLetteredAtColumn = EventSystemColumnCount + iota
 	DeadLetterReasonColumn
@@ -104,7 +116,28 @@ var (
 		StreamColumn{Name: "_redrive_count", Type: types.Of(types.Uint64)},
 		StreamColumn{Name: "_last_error", Type: mustNullable(types.Of(types.String))},
 	)
+	// tickColumns are the two columns of a tick of a Schedule.
+	tickColumns = []StreamColumn{
+		{Name: "_scheduled_at", Type: types.Of(types.Timestamp)},
+		{Name: "_trigger", Type: types.Of(types.String)},
+	}
+	// tickReturningColumns are eventSystemColumns and then tickColumns, for
+	// RETURNING of TRIGGER SCHEDULE.
+	tickReturningColumns = append(slices.Clip(eventSystemColumns), tickColumns...)
+	// tickUnsettledColumns and tickDeadLetterColumns are the system columns
+	// of a read of the unsettled events and of the DLQ of a Schedule:
+	// eventSystemColumns, tickColumns, and then the columns of the state.
+	tickUnsettledColumns  = withTick(unsettledSystemColumns)
+	tickDeadLetterColumns = withTick(deadLetterSystemColumns)
 )
+
+// withTick returns the columns cols, which start with eventSystemColumns,
+// with tickColumns after eventSystemColumns.
+func withTick(cols []StreamColumn) []StreamColumn {
+	out := slices.Clone(cols[:EventSystemColumnCount])
+	out = append(out, tickColumns...)
+	return append(out, cols[EventSystemColumnCount:]...)
+}
 
 // mustNullable returns Nullable(t) for a type t that can be Nullable.
 func mustNullable(t types.Type) types.Type {
@@ -135,3 +168,41 @@ func UnsettledSystemColumns() []StreamColumn { return unsettledSystemColumns }
 // of a Consumer or a Queue: those of EventSystemColumns, and then the
 // columns of the DLQ. The caller does not change them.
 func DeadLetterSystemColumns() []StreamColumn { return deadLetterSystemColumns }
+
+// TickReturningColumns returns the columns that RETURNING of TRIGGER
+// SCHEDULE reads: those of EventSystemColumns, and then _scheduled_at and
+// _trigger. The caller does not change them.
+func TickReturningColumns() []StreamColumn { return tickReturningColumns }
+
+// TickShift returns the number of the columns of a tick that a read of the
+// unsettled events or of the DLQ of d has after EventSystemColumns:
+// TickColumnCount for a Schedule, and 0 for a Consumer or a Queue. A
+// position after EventSystemColumns in the read of a Queue, such as
+// DeadLetteredAtColumn, is that much later in the read of d.
+func (d DeadLetters) TickShift() int {
+	if d.Kind == KindSchedule {
+		return TickColumnCount
+	}
+	return 0
+}
+
+// UnsettledColumns returns the system columns of a read of the unsettled
+// events of d: those of UnsettledSystemColumns, with _scheduled_at and
+// _trigger after EventSystemColumns for a Schedule. The caller does not
+// change them.
+func (d DeadLetters) UnsettledColumns() []StreamColumn {
+	if d.Kind == KindSchedule {
+		return tickUnsettledColumns
+	}
+	return unsettledSystemColumns
+}
+
+// DeadLetterColumns returns the system columns of a read of the DLQ of d:
+// those of DeadLetterSystemColumns, with _scheduled_at and _trigger after
+// EventSystemColumns for a Schedule. The caller does not change them.
+func (d DeadLetters) DeadLetterColumns() []StreamColumn {
+	if d.Kind == KindSchedule {
+		return tickDeadLetterColumns
+	}
+	return deadLetterSystemColumns
+}

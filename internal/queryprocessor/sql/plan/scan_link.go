@@ -313,16 +313,7 @@ func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Ex
 		}
 		return &BitmapExpr{Kind: scanplan.BitmapLink, Link: &PlannedLinkExpr{Hops: hops, TargetWhere: tw}}
 	}
-	var col Column
-	if colOp == syntax.OpEq {
-		col.Equal = [][]*bind.Expr{{val}}
-		col.SingleEq = true
-	} else if inclusive, lower := lowerOps[colOp]; lower {
-		col.Lower = []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: inclusive}}
-	} else {
-		col.Upper = []scanplan.Bound[*bind.Expr]{{Value: val, Inclusive: colOp == syntax.OpLe}}
-	}
-	tu := extractTargetUnique(&target, targetPos, col, false, exact)
+	tu := extractTargetUnique(&target, targetPos, compareColumn(colOp, val), false, exact)
 	if tu == nil {
 		return nil
 	}

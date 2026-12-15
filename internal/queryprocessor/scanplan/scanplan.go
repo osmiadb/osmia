@@ -53,6 +53,10 @@ const (
 	// BitmapPK matches an equality, IN, range, or composite prefix condition
 	// on the primary key, through the row IDs of the matching rows.
 	BitmapPK
+	// BitmapUnique matches an equality, IN, range, IS NULL, or composite
+	// prefix condition on a UNIQUE constraint, through the row IDs of the
+	// rows of the matching entries of the constraint.
+	BitmapUnique
 	// BitmapLink matches a single- or multi-hop cross-link predicate on the
 	// origin table, with 3-valued logic on Nullable links.
 	BitmapLink

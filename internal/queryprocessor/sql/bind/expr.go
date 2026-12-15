@@ -377,6 +377,13 @@ func column(slot, item int, name string, t types.Type) *Expr {
 	}
 }
 
+// ColumnAt returns the expression that reads the column name of the type t
+// at the slot slot of the row of its query level, from the item item of
+// FROM, as a reference to the column does.
+func ColumnAt(slot, item int, name string, t types.Type) *Expr {
+	return column(slot, item, name, t)
+}
+
 // outerColumn returns the expression that reads the column name of the type
 // t at the slot slot of the row of the query level that is level levels out
 // from the level of the expression: 1 is the level that encloses it.

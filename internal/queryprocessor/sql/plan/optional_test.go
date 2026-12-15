@@ -84,7 +84,7 @@ func TestIsNotDistinctFromAndHasOfAnArrayNarrowTheirColumn(t *testing.T) {
 		{"SELECT * FROM t WHERE has($x, f)", "TABLE public.t INDEX f (f)", func(e *BitmapExpr) bool { return e.Kind == scanplan.BitmapInArray }},
 		{"SELECT * FROM t WHERE has($x, a) AND f = 1", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX f (f)", func(e *BitmapExpr) bool {
 			return e.Kind == scanplan.BitmapAnd && slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool {
-				return ch.Kind == scanplan.BitmapPK && len(ch.PKRange.Columns) == 1 && len(ch.PKRange.Columns[0].Arrays) == 1
+				return ch.Kind == scanplan.BitmapPK && len(ch.KeyRange.Columns) == 1 && len(ch.KeyRange.Columns[0].Arrays) == 1
 			})
 		}},
 		{"SELECT * FROM t WHERE has(e, 'x')", "TABLE public.t INDEX e (e)", func(e *BitmapExpr) bool { return e.Kind == scanplan.BitmapHas }},
@@ -178,7 +178,7 @@ func TestAPrimaryKeyLeafOutsideTheRangeNarrowsTheRead(t *testing.T) {
 	if i < 0 {
 		t.Fatalf("the AND of %s has no scanplan.BitmapPK", sql)
 	}
-	if col := bm.Where.Children[i].PKRange.Columns[0]; len(col.Arrays) != 1 || len(col.Lower) != 1 {
+	if col := bm.Where.Children[i].KeyRange.Columns[0]; len(col.Arrays) != 1 || len(col.Lower) != 1 {
 		t.Errorf("the scanplan.BitmapPK of %s has %d arrays and %d lower bounds, want 1 and 1", sql, len(col.Arrays), len(col.Lower))
 	}
 }

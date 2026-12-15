@@ -34,10 +34,14 @@ type BitmapExpr struct {
 	NullUnknown bool
 	// Lower and Upper hold range bounds for BitmapRange.
 	Lower, Upper []scanplan.Bound[types.Value]
-	// PKRange, PKEmpty, and PKUnknown configure BitmapPK leaves.
-	PKRange   Range
-	PKEmpty   bool
-	PKUnknown bool
+	// KeyRange, KeyEmpty, and KeyUnknown configure BitmapPK and
+	// BitmapUnique leaves: the ranges of the key that the leaf matches,
+	// whether the ranges hold no value, and whether a value of the
+	// condition is NULL, which makes the leaf UNKNOWN on each row that it
+	// does not match.
+	KeyRange   Range
+	KeyEmpty   bool
+	KeyUnknown bool
 	// Link configures BitmapLink leaves.
 	Link *BitmapLinkExpr
 	// Children holds child expressions for BitmapAnd, BitmapOr, and BitmapNot.
@@ -427,6 +431,9 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 
 	case scanplan.BitmapPK:
 		return ev.evalPK(e, needTrue, needFalse)
+
+	case scanplan.BitmapUnique:
+		return ev.evalUnique(e, needTrue, needFalse)
 
 	case scanplan.BitmapLink:
 		return ev.evalLink(e.Link, needTrue, needFalse)
@@ -1056,13 +1063,13 @@ func (ev *bitmapEvaluator) evalHasAll(e *BitmapExpr, needTrue, needFalse bool) (
 // evalPK evaluates a BitmapPK leaf into a 3-valued (trueBM, falseBM) pair by
 // scanning matching table_row spans and reading only [0x00, uvarint(row_id)].
 func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
-	if e.PKEmpty {
+	if e.KeyEmpty {
 		var p bitmapEvalPair
 		if needTrue {
 			p.trueBM = newTrackedBitmap(ev.scope)
 		}
 		if needFalse {
-			if e.PKUnknown {
+			if e.KeyUnknown {
 				p.falseBM = newTrackedBitmap(ev.scope)
 			} else {
 				fullSpan, err := keyspace.TableRowSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
@@ -1091,8 +1098,8 @@ func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitm
 
 	trueBM := newTrackedBitmap(ev.scope)
 	var covered []keyspace.Span
-	err := e.PKRange.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
-		if needFalse && !e.PKUnknown {
+	err := e.KeyRange.ranges(ev.t, ev.acct, func(span keyspace.Span) error {
+		if needFalse && !e.KeyUnknown {
 			covered = append(covered, span)
 		}
 		return ev.tx.Scan(e.Source, span.Start, span.End, func(key, value []byte) error {
@@ -1119,7 +1126,7 @@ func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitm
 
 	var falseBM *trackedBitmap
 	if needFalse {
-		if e.PKUnknown {
+		if e.KeyUnknown {
 			falseBM = newTrackedBitmap(ev.scope)
 		} else {
 			if err := ev.recordComplementaryTableRowSpans(e.Source, covered); err != nil {

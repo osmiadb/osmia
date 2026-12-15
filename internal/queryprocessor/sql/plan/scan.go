@@ -16,8 +16,11 @@ import (
 // Key selection follows three priorities:
 //
 //  1. Direct PK or UNIQUE lookup without bitmap indexes:
-//     a. Single '=' on every column of PRIMARY KEY in the outermost AND of
-//        WHERE always reads directly from PRIMARY KEY.
+//     a. Single '=' on every column of PRIMARY KEY or of a UNIQUE
+//        constraint in the outermost AND of WHERE always reads directly
+//        from that key (tie-break: primary key, then UNIQUE name in UTF-8
+//        byte order). '=' never matches NULL, so such a read gives at most
+//        one row.
 //     b. Otherwise, when no bitmap index or cross-link predicate participates
 //        in WHERE or ORDER BY, full equality on every column of PRIMARY KEY
 //        or any UNIQUE constraint reads directly from that key (tie-break:
@@ -26,12 +29,13 @@ import (
 //        has(<array>, <col>).
 //  2. Otherwise, single-column bitmap indexes (INDEX (<column>)),
 //     primary-key ranges (BitmapPK, including composite PK
-//     prefixes when the table has bitmap indexes), and cross-link predicates
-//     (t.<link>...<col>) are combined across AND, OR, and NOT into a
+//     prefixes when the table has bitmap indexes), UNIQUE constraint ranges
+//     (BitmapUnique, including composite prefixes), and cross-link
+//     predicates (t.<link>...<col>) are combined across AND, OR, and NOT into a
 //     BitmapPlan (an OR with any non-narrowable branch stays residual),
 //     optionally ordering via a uniform-direction PK prefix (OrderByPK), a
-//     1-hop cross-link index (CrossLinkOrder), or scalar bitmap ORDER BY
-//     indexes.
+//     1-hop cross-link index (CrossLinkOrder), or a scalar bitmap ORDER BY
+//     index.
 //  3. Otherwise, the longest matching prefix of PRIMARY KEY or a UNIQUE
 //     constraint is scanned (tie-break: equality column count, primary key,
 //     UNIQUE name in UTF-8 byte order). If no prefix matches, a leading
@@ -189,10 +193,10 @@ type BitmapPlan struct {
 	// Where is the extracted 3-valued bitmap predicate, or nil when the bitmap
 	// plan is used solely for Priority 3 ORDER BY scanning.
 	Where *BitmapExpr
-	// OrderBy lists scalar single-column bitmap indexes used to order
-	// candidate rows. For Priority 3 ORDER BY and paginated key-order scans it
-	// has length 1; for Priority 2 0x01 pre-sort it holds the maximal leading
-	// prefix of ORDER BY columns that have scalar bitmap indexes.
+	// OrderBy holds the scalar single-column bitmap index of the first
+	// column of ORDER BY, by whose order the scan gives its rows. It is
+	// empty when the scan does not give its rows in the order of an index:
+	// a Sort or a heap page above the scan orders them.
 	OrderBy []scanplan.OrderCol[*ScanRead]
 	// OrderByPK is true when ORDER BY matches a uniform-direction prefix of
 	// PRIMARY KEY (all PK columns for paginated SELECT).
@@ -212,6 +216,9 @@ type BitmapPlan struct {
 	// Reads lists every unique single-column index used on the base table (in
 	// key_name UTF-8 byte order) for EXPLAIN and OCC attribution.
 	Reads []*ScanRead
+	// Uniques lists every UNIQUE constraint that a BitmapUnique reads on the
+	// base table, in key_name UTF-8 byte order.
+	Uniques []*ScanRead
 	// PKSource attributes primary-key reads on the base table when BitmapPK,
 	// OrderByPK, or a PK-prefix/sole-PK link read is used.
 	PKSource *ScanRead
@@ -239,11 +246,14 @@ type BitmapExpr struct {
 	Upper  []scanplan.Bound[*bind.Expr]
 	// Arith holds the comparisons of arithmetic that bound a BitmapRange,
 	// besides Lower and Upper.
-	Arith       []*ArithBound
-	PKRange     Range
-	PKRangeCols int
-	Link        *PlannedLinkExpr
-	Children    []*BitmapExpr
+	Arith []*ArithBound
+	// KeyRange holds the ranges of a BitmapPK or a BitmapUnique on the
+	// first KeyRangeCols columns of its key. Key is the key of a
+	// BitmapUnique, and Pos the first column of that key.
+	KeyRange     Range
+	KeyRangeCols int
+	Link         *PlannedLinkExpr
+	Children     []*BitmapExpr
 }
 
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,
@@ -320,16 +330,17 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 	return cols, one
 }
 
-// reads returns all EXPLAIN Read rows for s.
+// reads returns all EXPLAIN Read rows for s: of a bitmap scan, the primary
+// key first, then the UNIQUE constraints, and then the indexes.
 func (s *Scan) reads() []Read {
 	if s.Bitmap == nil {
 		return []Read{{ReadName: s.ReadName()}}
 	}
-	out := make([]Read, 0, len(s.Bitmap.Reads)+1)
+	out := make([]Read, 0, len(s.Bitmap.Uniques)+len(s.Bitmap.Reads)+1)
 	if s.Bitmap.PKSource != nil {
 		out = append(out, Read{ReadName: s.Bitmap.PKSource.ReadName(), Optional: s.Bitmap.PKSource.Optional})
 	}
-	for _, r := range s.Bitmap.Reads {
+	for _, r := range slices.Concat(s.Bitmap.Uniques, s.Bitmap.Reads) {
 		out = append(out, Read{ReadName: r.ReadName(), Optional: r.Optional})
 	}
 	return out
@@ -363,6 +374,7 @@ func (s *Scan) topRead() int {
 	if i < 0 {
 		return 0
 	}
+	i += len(b.Uniques)
 	if b.PKSource != nil {
 		i++
 	}
@@ -405,12 +417,16 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	keys := pkAndUniqueKeyDefs(t.Def)
 	pkKey := keys[0]
 
-	// Priority 1a: single '=' on every column of PRIMARY KEY in top-level AND
-	// always reads directly by PRIMARY KEY without bitmap indexes.
-	if len(conds) > 0 && len(pkKey.columns) > 0 && allSingleEq(c, pkKey) {
-		r, _ := c.rangeOf(pkKey)
-		scan.Range = r
-		return scan
+	// Priority 1a: single '=' on every column of PRIMARY KEY or of a UNIQUE
+	// constraint in top-level AND always reads directly by that key without
+	// bitmap indexes.
+	if len(conds) > 0 {
+		for _, k := range keys {
+			if len(k.columns) > 0 && allSingleEq(c, k) {
+				scan.Range, _ = c.rangeOf(k)
+				return scan
+			}
+		}
 	}
 
 	bmCols := bitmapColumns(t.Def)
@@ -439,8 +455,9 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 		}
 	}
 
-	// Priority 2: single-column bitmap indexes, BitmapPK, and cross-link WHERE.
-	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || pkOnlyInBitmap(bmWhere, false)) {
+	// Priority 2: single-column bitmap indexes, BitmapPK, BitmapUnique, and
+	// cross-link WHERE.
+	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || keyOnlyInBitmap(bmWhere, false)) {
 		scan.Bitmap = buildBitmapPlan(&t, bmWhere, order, paginated, at, bmCols)
 		return scan
 	}

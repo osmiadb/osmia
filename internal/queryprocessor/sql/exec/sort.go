@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"container/heap"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -117,6 +118,178 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 		return err
 	}
 	for _, h := range b.all {
+		row := h.row
+		if n.Store {
+			row = slices.Concat(h.row, h.keys)
+		}
+		more, err := out(row, h.size)
+		if err != nil || !more {
+			return err
+		}
+		if err := r.acct.Pass(0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// topRow is a row that sortTop holds: the row as sort holds it, and its
+// place in the input.
+type topRow struct {
+	held
+	seq int64
+}
+
+// largest is a min-heap of the k largest sizes of the rows that a sortTop
+// read, which the working memory of the statement counts.
+type largest []int
+
+func (h largest) Len() int           { return len(h) }
+func (h largest) Less(i, j int) bool { return h[i] < h[j] }
+func (h largest) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *largest) Push(x any)        { *h = append(*h, x.(int)) }
+func (h *largest) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// sortTop runs the Sort n under a LIMIT of k rows, for k above 0: it passes
+// the first k rows of the order of sort, in that order. Rows with equal keys
+// keep the order of the input, as sort gives them. It evaluates the keys of
+// each row of the input, and holds at most k rows: a max-heap of the first k
+// rows of the order of the rows that it read. A row after the last row of
+// the heap leaves it at once, and a row before it takes the place of that
+// row.
+//
+// The working memory of the statement counts the k largest rows that it
+// read, by the size that sort counts for a row: at least the rows of the
+// heap. The rows of the heap at a time depend on the order of the input,
+// which a scan of a columnar projection changes, and the k largest rows do
+// not: the count only grows, and ends at the same bytes for each order, so
+// the statement fails at the limit for each order of its rows or for none.
+func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, out emit) error {
+	scope := r.acct.Scope()
+	defer scope.Release()
+	var sizes largest
+	count := func(size int) error {
+		if int64(len(sizes)) < k {
+			heap.Push(&sizes, size)
+			return scope.Hold(size)
+		}
+		if size <= sizes[0] {
+			return nil
+		}
+		grow := size - sizes[0]
+		sizes[0] = size
+		heap.Fix(&sizes, 0)
+		return scope.Hold(grow)
+	}
+	cmpKeys := func(a, b []types.Value) int {
+		for i, key := range n.Keys {
+			if c := compareSorted(a[i], b[i], key.Desc, key.NullsFirst); c != 0 {
+				return c
+			}
+		}
+		return 0
+	}
+	// after reports whether the row a comes after the row b in the order of
+	// the sort.
+	after := func(a, b *topRow) (bool, error) {
+		if err := r.acct.Pass(0); err != nil {
+			return false, err
+		}
+		c := cmpKeys(a.keys, b.keys)
+		return c > 0 || c == 0 && a.seq > b.seq, nil
+	}
+	var rows []topRow
+	down := func(i int) error {
+		for {
+			top, l := i, 2*i+1
+			for _, c := range []int{l, l + 1} {
+				if c >= len(rows) {
+					continue
+				}
+				later, err := after(&rows[c], &rows[top])
+				if err != nil {
+					return err
+				}
+				if later {
+					top = c
+				}
+			}
+			if top == i {
+				return nil
+			}
+			rows[i], rows[top] = rows[top], rows[i]
+			i = top
+		}
+	}
+	up := func(i int) error {
+		for i > 0 {
+			p := (i - 1) / 2
+			later, err := after(&rows[i], &rows[p])
+			if err != nil || !later {
+				return err
+			}
+			rows[i], rows[p] = rows[p], rows[i]
+			i = p
+		}
+		return nil
+	}
+	keys := make([]types.Value, len(n.Keys))
+	var seq int64
+	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
+		seq++
+		keySize, computedKeySize := 0, 0
+		for i, key := range n.Keys {
+			v, err := key.Value.Eval(row, env)
+			if err != nil {
+				return false, err
+			}
+			if key.Value.Slot < 0 {
+				s := account.ValueMemorySize(v)
+				keySize += s
+				computedKeySize += s
+			} else {
+				keySize += account.ValueSlotBytes
+			}
+			keys[i] = v
+		}
+		rowSize := account.RowMemorySize(size, row)
+		if err := count(account.SortRowOverhead + rowSize + keySize); err != nil {
+			return false, err
+		}
+		next := topRow{held: held{row: row, keys: keys, size: rowSize + computedKeySize}, seq: seq}
+		if int64(len(rows)) == k {
+			later, err := after(&next, &rows[0])
+			if err != nil || later {
+				return err == nil, err
+			}
+			next.keys = append(rows[0].keys[:0], keys...)
+			rows[0] = next
+			return true, down(0)
+		}
+		next.keys = slices.Clone(keys)
+		rows = append(rows, next)
+		return true, up(len(rows) - 1)
+	})
+	if err != nil {
+		return err
+	}
+	// Taking the last row of the heap to the end, one row at a time, leaves
+	// the rows in the order of the sort.
+	for end := len(rows) - 1; end > 0; end-- {
+		rows[0], rows[end] = rows[end], rows[0]
+		all := rows
+		rows = rows[:end]
+		if err := down(0); err != nil {
+			return err
+		}
+		rows = all
+	}
+	for _, h := range rows {
 		row := h.row
 		if n.Store {
 			row = slices.Concat(h.row, h.keys)

@@ -237,6 +237,12 @@ func TestAQueryOverTheProjectionGivesTheResultOfTheKVStore(t *testing.T) {
 		{"SELECT id, s, j FROM t WHERE v BETWEEN 100 AND 200", false, true},
 		{"SELECT id, s FROM t WHERE k = 4 AND v > 500", false, true},
 		{"SELECT id, j FROM t WHERE v > 990 ORDER BY v DESC, id LIMIT 5", true, true},
+		// Keys that tie: the sort orders the rows that tie by the primary
+		// key, and the items read the late columns and fail on those rows
+		// alone.
+		{"SELECT id, j FROM t WHERE v > 900 ORDER BY v % 7, k + 0 LIMIT 7", true, true},
+		{"SELECT id, s, 1000 / (v % 10) AS q FROM t WHERE v >= 0 ORDER BY f IS NULL, k + 0 LIMIT 9", true, true},
+		{"SELECT id, 1000 / (v % 50) AS q FROM t WHERE v >= 0 ORDER BY v % 50 LIMIT 3", true, true},
 		{"SELECT id, s FROM t ORDER BY id LIMIT 3", true, false},
 		{"SELECT id FROM t LIMIT 0", true, false},
 	}
@@ -404,8 +410,8 @@ func arrWorld(t *testing.T, n, elems int) (*pageTestTxn, *colTestTxn) {
 func TestASortOfSealedArraysFailsAtTheLimitOfTheKVStore(t *testing.T) {
 	kv, col := arrWorld(t, 2500, 500)
 	for _, sql := range []string{
-		"SELECT id, arr FROM t WHERE v >= 0 ORDER BY v DESC, id LIMIT 5",
-		"SELECT id FROM t WHERE v >= 0 ORDER BY v DESC, id LIMIT 5",
+		"SELECT id, arr FROM t WHERE v >= 0 ORDER BY v DESC, id",
+		"SELECT id FROM t WHERE v >= 0 ORDER BY v DESC, id",
 	} {
 		want := runCol(t, kv, sql, true)
 		batches := col.proj.Batches
@@ -637,11 +643,11 @@ func arrivalWorld(t *testing.T, tbl *catalog.Table, vals ...[]types.Value) (*pag
 
 // LIMIT keeps the first rows of the order of the keys, and the statement
 // evaluates WHERE and the items of the SELECT on those rows alone. So a
-// query with LIMIT, and no ORDER BY or an ORDER BY whose keys can tie,
-// reads the rows in the order of the keys, and gives the rows and the
-// error of the KV Store, also when the order of the Row IDs of the files
-// is another. A query whose keys of ORDER BY hold the primary key reads the
-// files.
+// query with LIMIT and no ORDER BY reads the rows in the order of the keys,
+// and gives the rows and the error of the KV Store, also when the order of
+// the Row IDs of the files is another. A query with ORDER BY reads the
+// files: a sort whose keys can tie sorts the rows that tie by the primary
+// key, and so gives the rows and the error of the KV Store too.
 func TestALimitGivesTheRowsAndTheErrorOfTheKVStore(t *testing.T) {
 	row := func(id, k int64) []types.Value {
 		return []types.Value{types.Int64Value(id), types.Int64Value(k), types.Int64Value(10), types.Null(), types.Null(), types.Null()}
@@ -656,8 +662,8 @@ func TestALimitGivesTheRowsAndTheErrorOfTheKVStore(t *testing.T) {
 		{"SELECT id FROM t WHERE v > 0 AND 1 / k > 0 LIMIT 1", false},
 		{"SELECT id, 1 / k FROM t WHERE v > 0 LIMIT 1", false},
 		{"SELECT id FROM t WHERE v > 0 LIMIT 1", false},
-		{"SELECT id, 1 / k FROM t WHERE v > 0 ORDER BY v LIMIT 1", false},
-		{"SELECT id FROM t WHERE v > 0 ORDER BY v LIMIT 1", false},
+		{"SELECT id, 1 / k FROM t WHERE v > 0 ORDER BY v LIMIT 1", true},
+		{"SELECT id FROM t WHERE v > 0 ORDER BY v LIMIT 1", true},
 		{"SELECT id, 1 / k FROM t WHERE v > 0 ORDER BY v DESC, id LIMIT 5", true},
 	} {
 		want := runCol(t, kv, q.sql, true)

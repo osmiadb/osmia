@@ -323,8 +323,8 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 				}
 			case scanplan.BitmapEq:
 				addSlot(e.Value)
-			case scanplan.BitmapPK:
-				for _, col := range e.PKRange.Columns {
+			case scanplan.BitmapPK, scanplan.BitmapUnique:
+				for _, col := range e.KeyRange.Columns {
 					for _, eq := range col.Equal {
 						if len(eq) == 1 {
 							addSlot(eq[0])

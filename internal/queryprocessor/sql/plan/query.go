@@ -280,7 +280,8 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 // order of the rows without ORDER BY, and of the rows whose keys of ORDER
 // BY are equal, is not a promise. With LIMIT, the keys of the Sort must
 // give an order with no ties, so that the scan gives the rows of the KV
-// Store (columnar). A Group whose result does not depend on
+// Store: a Sort whose keys can tie sorts the rows that tie by the primary
+// key too (columnar). A Group whose result does not depend on
 // the order of its rows reads its scan in any order too, which the run
 // decides (colgroup.go).
 //
@@ -320,7 +321,10 @@ func (n *Materialize) Width() int { return n.Input.Width() }
 // gives them an order with no ties: LIMIT keeps the first rows of the
 // order of the key, and the statement evaluates WHERE and the items of the
 // SELECT on those rows alone, so another order could give other rows, or
-// an error that the read of the KV Store does not give.
+// an error that the read of the KV Store does not give. A Sort under LIMIT
+// whose keys can tie takes the columns of the primary key as its last keys,
+// in ascending order, so that its order has no ties whatever order the scan
+// gives the rows in. They are not keys of ORDER BY: no item reads them.
 func columnar(root Node, q *bind.Query) Node {
 	groupUses(root)
 	proj, ok := root.(*Project)
@@ -345,8 +349,11 @@ func columnar(root Node, q *bind.Query) Node {
 		where, n = f.Cond, f.Input
 	}
 	s, ok := n.(*Scan)
-	if !ok || lim != nil && !uniqueOrder(s, srt.Keys) {
+	if !ok {
 		return root
+	}
+	if lim != nil && !uniqueOrder(s, srt.Keys) {
+		srt.Keys = slices.Concat(srt.Keys, primaryKeyOrder(s, srt.Keys))
 	}
 	s.Unordered = true
 	var keys []*bind.Expr
@@ -374,6 +381,27 @@ func columnar(root Node, q *bind.Query) Node {
 	m := &Materialize{Input: proj.Input, Scan: s, Late: late}
 	proj.Input = m
 	return root
+}
+
+// primaryKeyOrder returns the keys of the columns of the primary key of the
+// table of the scan s that keys do not hold as columns, in ascending order.
+// A scan of one tenant needs no key of the tenant column.
+func primaryKeyOrder(s *Scan, keys []bind.SortKey) []bind.SortKey {
+	def := s.Table.Def
+	var out []bind.SortKey
+	for _, id := range def.PrimaryKey.Columns {
+		if def.HasTenant() && id == def.TenantColumn && !s.Table.EveryTenant() {
+			continue
+		}
+		pos, _ := def.ColumnIndex(id)
+		slot := s.at.Offset + pos
+		if slices.ContainsFunc(keys, func(k bind.SortKey) bool { return k.Value.Slot == slot }) {
+			continue
+		}
+		col := def.Columns[pos]
+		out = append(out, bind.SortKey{Value: bind.ColumnAt(slot, s.at.Item, col.Name, col.Type)})
+	}
+	return out
 }
 
 // uniqueOrder reports whether the keys give the rows of the scan s an order

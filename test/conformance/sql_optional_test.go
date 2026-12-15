@@ -303,8 +303,8 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 					optionalRead(keyReadAs("i.owner", "owners", "INDEX", "name", "name")),
 				}},
 				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (assignee = $a) ORDER BY status, id", nil, []*osmiav1.Row{
+					readOf("tasks"),
 					optionalRead(keyRead("tasks", "INDEX", "assignee", "assignee")),
-					keyRead("tasks", "INDEX", "status"),
 				}},
 				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (status = $s) ORDER BY status", nil, []*osmiav1.Row{
 					keyRead("tasks", "INDEX", "status"),

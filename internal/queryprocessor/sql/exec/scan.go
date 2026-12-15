@@ -352,7 +352,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs, NullUnknown: true}, nil
 
 	case scanplan.BitmapPK:
-		rng, empty, unknown, failed, err := r.evalRange3VL(e.PKRange, left, env, acct, false)
+		rng, empty, unknown, failed, err := r.evalRange3VL(e.KeyRange, left, env, acct, false)
 		if err != nil {
 			return nil, err
 		}
@@ -360,11 +360,29 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			return fallback(e)
 		}
 		return &access.BitmapExpr{
-			Kind:      scanplan.BitmapPK,
-			Source:    e.Source,
-			PKRange:   rng,
-			PKEmpty:   empty,
-			PKUnknown: unknown,
+			Kind:       scanplan.BitmapPK,
+			Source:     e.Source,
+			KeyRange:   rng,
+			KeyEmpty:   empty,
+			KeyUnknown: unknown,
+		}, nil
+
+	case scanplan.BitmapUnique:
+		// The entries of a UNIQUE constraint hold NULL: IS NULL and IS NOT
+		// DISTINCT FROM NULL read its entries of NULL.
+		rng, empty, unknown, failed, err := r.evalRange3VL(e.KeyRange, left, env, acct, true)
+		if err != nil {
+			return nil, err
+		}
+		if failed {
+			return fallback(e)
+		}
+		return &access.BitmapExpr{
+			Kind:       scanplan.BitmapUnique,
+			Source:     e.Source,
+			KeyRange:   rng,
+			KeyEmpty:   empty,
+			KeyUnknown: unknown,
 		}, nil
 
 	case scanplan.BitmapLink:
@@ -635,10 +653,10 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 	var rem []*access.BitmapExpr
 	for _, ch := range conjuncts {
 		if ch.Kind == scanplan.BitmapPK && pkRange == nil {
-			if ch.PKEmpty {
+			if ch.KeyEmpty {
 				return nil, true, nil
 			}
-			r := ch.PKRange
+			r := ch.KeyRange
 			pkRange = &r
 			continue
 		}
@@ -653,18 +671,19 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 }
 
 // bitmapRowSource returns the read of the bitmap plan bp under which a scan
-// reads its rows: the first read that no OPTIONAL term alone uses, or the
-// primary key.
+// reads its rows: the first read of a UNIQUE constraint or an index that no
+// OPTIONAL term alone uses, in the order of EXPLAIN, or the primary key.
 func bitmapRowSource(bp *plan.BitmapPlan) *plan.ScanRead {
-	for _, r := range bp.Reads {
+	reads := slices.Concat(bp.Uniques, bp.Reads)
+	for _, r := range reads {
 		if !r.Optional {
 			return r
 		}
 	}
-	if bp.PKSource != nil || len(bp.Reads) == 0 {
+	if bp.PKSource != nil || len(reads) == 0 {
 		return bp.PKSource
 	}
-	return bp.Reads[0]
+	return reads[0]
 }
 
 // usedWhere returns the bitmap predicate where of WHERE without the

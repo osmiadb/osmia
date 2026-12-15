@@ -96,8 +96,7 @@ type Machine struct {
 	views *Views
 	// failed holds the first error of a write to a layer that failed. The
 	// layers can then hold a part of an entry, so the Machine applies no
-	// more entries. A step of the Columnar Store sets it from the goroutine
-	// of the step.
+	// more entries.
 	failed atomic.Pointer[error]
 	// broken holds the first error with which a layer broke, which another
 	// goroutine can see first, as a read of a View. The Machine then writes
@@ -264,7 +263,7 @@ func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
 	if err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close())
 	}
-	if err := m.col.load(m, tables, m.dir); err != nil {
+	if err := m.col.load(m, tables, m.dir, r.lsn); err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close(), streams.Close())
 	}
 	return tables, streams, r, nil
@@ -414,9 +413,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	streams := m.streams.Load()
 	// changed holds each stream that e appends to or deletes from.
 	changed := map[logentry.StreamID]bool{}
-	m.col.mu.Lock()
-	defer m.col.mu.Unlock()
-	x := m.col.beginTx(m.tables, e.LeaderTime.UnixMicro())
+	x := m.col.beginTx(m.tables, r.lsn, e.LeaderTime.UnixMicro())
 	var b kv.Batch
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {
@@ -448,7 +445,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 			if dropTables {
 				continue
 			}
-			m.col.rangeDels++
+			m.col.rangeDeleted(eff.Lower, eff.Upper, r.lsn)
 			if x != nil {
 				if err := x.deleteRange(eff.Lower, eff.Upper); err != nil {
 					return err
@@ -656,8 +653,6 @@ func (m *Machine) Close() error {
 	if streams := m.streams.Load(); streams != nil {
 		err = errors.Join(err, streams.Close())
 	}
-	m.col.mu.Lock()
-	defer m.col.mu.Unlock()
 	// A file that a batch that is not durable retired stays on the disk.
 	m.col.drop()
 	if m.col.store != nil {

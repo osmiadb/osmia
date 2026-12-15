@@ -45,12 +45,13 @@ import (
 // layers once to check that they hold a whole state at the LSN of the
 // snapshot, with each .cpart file that it names. Until then
 // the Machine runs on, and a failure removes the copies. Then the install
-// makes each step of the Columnar Store stale, waits until every View is
-// closed, closes the layers, and writes and syncs the file .installing: from
-// that point a crash finishes the install. It renames each layer to its
-// retiring name, and each copy to the name of its layer. Each rename stays in the directory of the Machine,
-// so a sync of that directory makes the old and the new name durable at
-// once. It removes .installing, and then the old layers. Open finishes an
+// waits until every View is closed, closes the layers, and writes and syncs
+// the file .installing: from that point a crash finishes the install. A
+// build of the Columnar Store from a View before the install is stale. The
+// install renames each layer to its retiring name, and each copy to the
+// name of its layer. Each rename stays in the directory of the Machine, so
+// a sync of that directory makes the old and the new name durable at once.
+// It removes .installing, and then the old layers. Open finishes an
 // install that .installing names in the same steps, and removes the copies
 // and the old layers that an install left without .installing.
 
@@ -237,21 +238,16 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 	if m.closed {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, ErrClosed)
 	}
-	// No step of the Columnar Store installs between the checkpoint and
-	// the hold of the files, so the durable state names the files that
-	// the Store holds.
-	m.col.mu.Lock()
+	// The owner installs no build between the checkpoint and the hold of
+	// the files, so the durable state names the files that the Store holds.
 	if err := m.Checkpoint(); err != nil {
-		m.col.mu.Unlock()
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 	}
 	tables, err := m.tables.HoldDurable()
 	if err != nil {
-		m.col.mu.Unlock()
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 	}
 	cols, files := m.col.store.Snapshot(), m.col.files()
-	m.col.mu.Unlock()
 	s, err := m.takeSnapshot(tables, cols, files)
 	if err != nil {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
@@ -259,8 +255,7 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 	return s, nil
 }
 
-// files returns the name and the size of each live .cpart file. The caller
-// holds mu.
+// files returns the name and the size of each live .cpart file.
 func (c *colState) files() []SnapshotFile {
 	var out []SnapshotFile
 	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
@@ -389,18 +384,12 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
 	m.views.endSnapshots()
-	m.views.drain(func() {
-		m.col.mu.Lock()
-		m.col.gen++
-		m.col.mu.Unlock()
-	})
+	m.views.drain()
 	err := m.tables.Close()
 	err = errors.Join(err, m.streams.Load().Close())
 	m.streams.Store(nil)
-	m.col.mu.Lock()
 	m.col.drop()
 	err = errors.Join(err, m.col.store.Close())
-	m.col.mu.Unlock()
 	if err == nil {
 		err = m.swap()
 	}
@@ -408,9 +397,7 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		m.fail(err)
 		return err
 	}
-	m.col.mu.Lock()
 	tables, streams, r, err := m.openLayers()
-	m.col.mu.Unlock()
 	if err == nil && r.lsn != src.LSN() {
 		err = fmt.Errorf("the installed table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, src.LSN())
 		err = errors.Join(err, tables.Close(), streams.Close(), m.col.store.Close())

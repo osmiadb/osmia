@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -51,20 +53,40 @@ import (
 // # Apply
 //
 // The Machine keeps in memory the tables that have a projection: a
-// watermark, a .cpart file, or a step that seals them. Apply reads and
-// writes no more key for a row of any other table. For a row of such a
-// table, a put or a delete of a row whose Row ID is at the watermark or
-// below it sets the mark of the row in the same batch as the row, and counts
-// it in the manifest record of its file. The first mark of a chunk records
-// the leader time of the entry. The entries do not take the Row IDs in
-// their order: an entry can put a row with a new Row ID at the watermark or
-// below it, which no file holds. The put sets the mark of that Row ID too,
-// so a reader reads the row from the Table / State layer. No file counts
-// that mark, and no rewrite clears it. A put or a delete of a row above the
-// watermark, at the Row ID up to which a running seal copies the rows or
-// below it, sets no key: the seal keeps the mark in memory, and its install
-// sets it with the watermark that covers the row. So no mark names a row
-// above the watermark, also when the seal does not install.
+// watermark or a .cpart file, or a table that TrackProjection named. Apply
+// reads and writes no more key for a row of any other table. For a row of
+// such a table, Apply takes the Row IDs that an entry changes from the
+// entry alone, and reads no row: a put or a delete of the row ID map names
+// the Row ID of a row that the entry inserts, deletes, moves to another
+// tenant, or gives another primary key, and the Row ID at the start of the
+// value of a put of a row names the row that it writes. An UPDATE that keeps
+// the key puts only the row, and a DELETE deletes the row and its key of the
+// row ID map. A write of a Row ID at the watermark or below it sets the mark
+// of the row in the same batch as the row, and counts it in the manifest
+// record of the file whose claim holds the Row ID. The first mark of a chunk
+// records the leader time of the entry. The entries do not take the Row IDs
+// in their order: an entry can insert a row with a new Row ID at the
+// watermark or below it, which no file holds. The insert sets the mark of
+// that Row ID too, so a reader reads the row from the Table / State layer,
+// and the rewrite of the file whose claim holds it copies the row into the
+// new files and clears the mark. A write of a row above the watermark sets
+// no key, and reads no key. So no mark names a row above the watermark.
+//
+// The claim of a file for a tenant is the Row IDs from the highest Row ID of
+// the tenant in the file before it, or 0, up to its own highest Row ID of
+// the tenant, and for the last file of the tenant up to the watermark. The
+// claims of the files of a tenant so cover each Row ID up to the watermark
+// once.
+//
+// For each table with a projection, Apply also keeps in memory, for each
+// tenant and each chunk of 4,096 Row IDs, the LSN of the last entry that
+// wrote a Row ID of the chunk, from the LSN since which the table is
+// tracked. Apply writes no key for it. The install of a build reads it to
+// find the rows that changed after the View of the build. It holds at most
+// maxChangedChunks chunks of a table: a write of one more chunk forgets them,
+// and tracks the writes of the table from that entry, so the install of a
+// build of a View before the entry reads each row of the build. A purge of
+// a tenant forgets the chunks of the tenant.
 //
 // A range deletion of all the rows of a table (DROP TABLE, or TRUNCATE
 // TABLE of every tenant) deletes the keys of the projection of the table,
@@ -81,9 +103,33 @@ import (
 // drops the projection of the table, as a DROP TABLE does: the rows are
 // then all rows of the hot tail.
 //
+// # Builds and installs
+//
+// A build writes new .cpart files from a View, and changes no state: the
+// Machine keeps nothing of a build that runs. A seal copies the rows of
+// some tenants of a table from their watermarks up to a target Row ID. A
+// rewrite copies the rows of one file, and the rows of the claim of the file
+// that are marked in the View: the rows that changed after the file, and the
+// rows that the entries inserted late. It leaves out the rows that a purge
+// deleted. InstallProjection installs the files of a build from the owner of
+// the Machine, which applies the entries, so one goroutine changes the
+// Machine. It fails with ErrProjectionStale, and installs nothing, when the
+// state that the build read is gone: an entry after the View deleted a
+// range of rows of a table, a snapshot replaced the state, the watermark of
+// a tenant of a seal moved, or the file of a rewrite is gone. Else it finds
+// the rows of the build that changed after the View: the rows of the chunks
+// that an entry after the View wrote, whose row in the View is not the row
+// now. A seal marks those rows and raises the watermarks. A rewrite retires
+// its old file, and clears the marks of the rows that it copied from the
+// View, except those that changed after the View. The install then counts
+// the marks of the files of the table again, by their claims. It reads the
+// keys before it takes the store lock of the Views, and holds that lock
+// only to change the Store and to write its batch, so a View waits for no
+// read of the disk.
+//
 // # Files on the disk
 //
-// A file that a step adds is on the disk before the batch that names it. A
+// A file that a build adds is on the disk before the batch that names it. A
 // file that a batch retires stays on the disk until the Table / State layer
 // made that batch durable, so that no crash leaves a durable state that
 // names a file that is gone. A View holds the files of its state until it
@@ -98,24 +144,21 @@ const columnarDir = "columnar"
 const sceneSingleTenantUnlinked = "cpart_single_tenant_unlinked"
 
 // colState is the Columnar Store of a Machine, and the projection of each
-// table that has one.
+// table that has one. Only the owner of the Machine uses its fields, but
+// those that their comments name.
 type colState struct {
-	// mu guards the fields below, and orders Apply, the begins and the
-	// installs of the steps, and the take of a snapshot.
-	mu    sync.Mutex
 	store *columnar.Store
-	// gen counts the installs of snapshots. A step of an earlier gen is
-	// stale.
-	gen uint64
-	// epochs gives each change of a table that makes a step stale a new
-	// epoch.
-	epochs uint64
-	// rangeDels counts the range deletions that Apply applied, of every
-	// table, with a projection or not.
-	rangeDels uint64
-	tables    map[uint64]*colTable
-	// steps holds the step that runs for each table.
-	steps map[uint64]*ColumnarStep
+	// live is store, for ColumnarStats, which reads it from any goroutine.
+	live atomic.Pointer[columnar.Store]
+	// rowsDeletedAt is the LSN of the last entry that deleted a range of
+	// rows of a table, or the LSN at which the Machine opened or installed a
+	// snapshot. A build of a View before it is stale.
+	rowsDeletedAt logentry.LSN
+	tables        map[uint64]*colTable
+	// deletedParts and deletedOldest are the numbers of DeletedDataParts
+	// and DeletedDataOldestMicros of ColumnarStats, which reads them from
+	// any goroutine.
+	deletedParts, deletedOldest atomic.Int64
 
 	// pendMu guards pending.
 	pendMu sync.Mutex
@@ -135,12 +178,30 @@ type pendingRetire struct {
 type colTable struct {
 	id     uint64
 	typeID uint64
-	epoch  uint64
 	// prefix is the bytes of each key of a row of the table before its
 	// tenant part.
 	prefix  []byte
 	tenants map[string]*colTenant
 	parts   map[[sha256.Size]byte]*colPart
+	// changed holds, for each chunk of Row IDs of a tenant part, the LSN of
+	// the last entry after since that wrote a Row ID of the chunk. A chunk
+	// that it does not hold has no write after since. It holds at most
+	// maxChangedChunks chunks.
+	since   logentry.LSN
+	changed map[chunkRef]logentry.LSN
+}
+
+// maxChangedChunks is the most chunks that colTable.changed holds. A write of
+// one more chunk empties it and moves since to the entry of the write: an
+// install of a build of a View before that entry then reads each row of the
+// build, as for a table that is tracked from after the View. That read costs
+// about as much as the build itself.
+const maxChangedChunks = 4096
+
+// chunkRef names a chunk of 4,096 Row IDs of a tenant part.
+type chunkRef struct {
+	enc   string
+	chunk uint64
 }
 
 // colTenant is the projection of the rows of one tenant of a table, by the
@@ -176,10 +237,10 @@ type colPart struct {
 }
 
 // load opens the Columnar Store in the directory dir, with the files that
-// the state of tables names, and loads the projection of each table. The
-// caller holds mu, or no other goroutine has c yet.
-func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string) error {
-	c.tables, c.steps = map[uint64]*colTable{}, map[uint64]*ColumnarStep{}
+// the state of tables names, and loads the projection of each table, which
+// the state at lsn holds.
+func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string, lsn logentry.LSN) error {
+	c.tables, c.rowsDeletedAt = map[uint64]*colTable{}, lsn
 	descs := map[uint64]*internalv1.TableDescriptor{}
 	table := func(id uint64) (*colTable, error) {
 		if t := c.tables[id]; t != nil {
@@ -193,7 +254,7 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string) error {
 			}
 			descs[id] = d
 		}
-		t := c.newTable(id, d.GetTenantTypeId())
+		t := newColTable(id, d.GetTenantTypeId(), lsn)
 		c.tables[id] = t
 		return t, nil
 	}
@@ -246,11 +307,12 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string) error {
 		return err
 	}
 	c.store = store
+	c.live.Store(store)
 	snap := c.store.Snapshot()
 	defer snap.Close()
 	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
 		t := c.tables[id]
-		if err := t.addRanges(snap, sortedHashes(t.parts)); err != nil {
+		if err := t.addRanges(snapViews(snap, id), sortedHashes(t.parts)); err != nil {
 			return errors.Join(diskerr.Corrupted(err), c.store.Close())
 		}
 	}
@@ -272,10 +334,8 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string) error {
 		if err != nil {
 			return err
 		}
-		// A file with no counted mark has no oldest mark: a mark of a row
-		// that no file holds can be in its range, and no rewrite clears it.
 		chunk.ForEach(func(off uint16) bool {
-			if p := ct.partOf(keyspace.BitmapRowID(chunkID, off)); p != nil && p.meta.GetMarkedRows() > 0 && (p.oldestMark == 0 || at < p.oldestMark) {
+			if p := ct.claimOf(keyspace.BitmapRowID(chunkID, off)); p != nil && (p.oldestMark == 0 || at < p.oldestMark) {
 				p.oldestMark = at
 			}
 			return true
@@ -285,6 +345,7 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string) error {
 	if err != nil {
 		return errors.Join(diskerr.Corrupted(fmt.Errorf("load the marks of the projection of the tables: %w", err)), c.store.Close())
 	}
+	c.publishDeleted()
 	return nil
 }
 
@@ -313,15 +374,50 @@ func readTableDescriptor(r kv.Reader, id uint64) (*internalv1.TableDescriptor, e
 	return t, nil
 }
 
-// newTable returns the projection of the table id with no tenant, file, or
-// step, with a new epoch. The caller holds mu.
-func (c *colState) newTable(id, typeID uint64) *colTable {
-	c.epochs++
+// newColTable returns the projection of the table id with no tenant and no
+// file, which tracks the writes of its rows from the LSN since.
+func newColTable(id, typeID uint64, since logentry.LSN) *colTable {
 	return &colTable{
-		id: id, typeID: typeID, epoch: c.epochs,
+		id: id, typeID: typeID,
 		prefix:  keyspace.TableRowGroupSpan(id).Start,
 		tenants: map[string]*colTenant{}, parts: map[[sha256.Size]byte]*colPart{},
+		since: since, changed: map[chunkRef]logentry.LSN{},
 	}
+}
+
+// TrackProjection makes the Machine keep the projection of the table
+// tableID, whose rows have the tenant type typeID, or 0 for a table with no
+// tenant column, also while the table has no watermark and no file. Then
+// Apply tracks the writes of its rows, so that the install of a build of a
+// View after the call reads only the rows that changed after the View. The
+// owner calls it before it takes the View of the first seal of a table, and
+// as Apply. It returns false, and keeps nothing, when the state has no
+// descriptor of the table: a DROP TABLE came before the call. It fails when
+// the Machine keeps the table with another tenant type.
+func (m *Machine) TrackProjection(tableID, typeID uint64) (bool, error) {
+	c := m.col
+	t := c.tables[tableID]
+	if t == nil {
+		_, found, err := m.tables.Get(keyspace.DescriptorKey(tableID))
+		if err != nil || !found {
+			return false, err
+		}
+		c.tables[tableID] = newColTable(tableID, typeID, m.applied)
+		return true, nil
+	}
+	if t.typeID != typeID {
+		return false, fmt.Errorf("track the projection of the table %d with the tenant type %d: the machine keeps it with the tenant type %d", tableID, typeID, t.typeID)
+	}
+	return true, nil
+}
+
+// snapViews returns the files of the table id in snap, by their hashes.
+func snapViews(snap colpart.Snapshot, id uint64) func([sha256.Size]byte) colpart.PartView {
+	views := map[[sha256.Size]byte]colpart.PartView{}
+	for _, v := range snap.TableProjection(id).Parts() {
+		views[v.Hash()] = v
+	}
+	return func(h [sha256.Size]byte) colpart.PartView { return views[h] }
 }
 
 // encTenant returns the tenant part of the keys of the rows of t for tn.
@@ -359,15 +455,11 @@ func (t *colTable) rowTenant(key []byte) (keyspace.Tenant, string, error) {
 }
 
 // addRanges adds the ranges of the rows of each tenant of the files hashes
-// of t, as snap holds them.
-func (t *colTable) addRanges(snap colpart.Snapshot, hashes [][sha256.Size]byte) error {
-	views := map[[sha256.Size]byte]colpart.PartView{}
-	for _, v := range snap.TableProjection(t.id).Parts() {
-		views[v.Hash()] = v
-	}
+// of t, which view gives.
+func (t *colTable) addRanges(view func([sha256.Size]byte) colpart.PartView, hashes [][sha256.Size]byte) error {
 	slices.SortFunc(hashes, func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
 	for _, h := range hashes {
-		p, v := t.parts[h], views[h]
+		p, v := t.parts[h], view(h)
 		if p == nil || v == nil {
 			return fmt.Errorf("the .cpart file %x of the table %d is not in the columnar store", h, t.id)
 		}
@@ -412,34 +504,29 @@ func (t *colTable) dropPart(p *colPart) {
 	delete(t.parts, p.hash)
 }
 
-// partOf returns the file that holds the row rowID of the tenant, or nil.
-func (ct *colTenant) partOf(rowID uint64) *colPart {
-	i, _ := slices.BinarySearchFunc(ct.ranges, rowID, func(r colRange, id uint64) int {
-		switch {
-		case r.max < id:
-			return -1
-		case r.min > id:
-			return 1
-		}
-		return 0
-	})
-	if i < len(ct.ranges) && ct.ranges[i].min <= rowID && rowID <= ct.ranges[i].max {
-		return ct.ranges[i].part
+// claimOf returns the file whose claim holds the Row ID rowID of the
+// tenant, or nil when the tenant has no file or rowID is above the
+// watermark.
+func (ct *colTenant) claimOf(rowID uint64) *colPart {
+	if len(ct.ranges) == 0 || rowID > max(ct.sealed, ct.ranges[len(ct.ranges)-1].max) {
+		return nil
 	}
-	return nil
+	i, _ := slices.BinarySearchFunc(ct.ranges, rowID, func(r colRange, id uint64) int { return cmp.Compare(r.max, id) })
+	return ct.ranges[min(i, len(ct.ranges)-1)].part
 }
 
-// maxWatermark returns the highest Row ID of the tenant enc of t whose rows
-// a file holds, or a running seal copies. The caller holds mu.
-func (c *colState) maxWatermark(t *colTable, enc string) uint64 {
-	var wm uint64
-	if ct := t.tenants[enc]; ct != nil {
-		wm = ct.sealed
+// touch records that the entry at lsn wrote the Row ID rowID of the tenant
+// part enc of t. When t.changed holds maxChangedChunks other chunks, it
+// empties t.changed instead, and tracks the writes from lsn: a View at lsn
+// or after it holds the write.
+func (t *colTable) touch(enc string, rowID uint64, lsn logentry.LSN) {
+	ref := chunkRef{enc: enc, chunk: keyspace.BitmapChunkID(rowID)}
+	if _, ok := t.changed[ref]; !ok && len(t.changed) >= maxChangedChunks {
+		clear(t.changed)
+		t.since = max(t.since, lsn)
+		return
 	}
-	if s := c.steps[t.id]; s != nil && s.seal {
-		wm = max(wm, s.targets[enc])
-	}
-	return wm
+	t.changed[ref] = lsn
 }
 
 // watermarkValue returns the value of the watermark of ct, or nil when the
@@ -469,6 +556,7 @@ func rowIDOf(value []byte) uint64 {
 type colTx struct {
 	c      *colState
 	tables kv.Reader
+	lsn    logentry.LSN
 	at     int64
 	// ranges holds the range deletions of the entry so far: a key in one
 	// of them holds no row of the state before the entry.
@@ -486,6 +574,8 @@ type colTx struct {
 	retire map[uint64][][sha256.Size]byte
 	// singleTenant is true when the entry retired a file of one tenant.
 	singleTenant bool
+	// changed holds the tables whose files or watermarks the entry changed.
+	changed map[uint64]bool
 }
 
 // pendingMark is a chunk of marks that the entry changes.
@@ -496,23 +586,26 @@ type pendingMark struct {
 	chunk bitmap.Chunk
 }
 
-// beginTx returns the changes of the projection of an entry with the
-// leader time at, in microseconds since the Unix epoch, or nil when no
-// table has a projection. The caller holds mu.
-func (c *colState) beginTx(r kv.Reader, at int64) *colTx {
+// beginTx returns the changes of the projection of the entry at lsn with
+// the leader time at, in microseconds since the Unix epoch, or nil when no
+// table has a projection.
+func (c *colState) beginTx(r kv.Reader, lsn logentry.LSN, at int64) *colTx {
 	if len(c.tables) == 0 {
 		return nil
 	}
-	return &colTx{c: c, tables: r, at: at, marks: map[string]*pendingMark{}, parts: map[*colPart]*colTable{}, wms: map[*colTenant]*colTable{}, retire: map[uint64][][sha256.Size]byte{}}
+	return &colTx{c: c, tables: r, lsn: lsn, at: at, marks: map[string]*pendingMark{}, parts: map[*colPart]*colTable{}, wms: map[*colTenant]*colTable{}, retire: map[uint64][][sha256.Size]byte{}, changed: map[uint64]bool{}}
 }
 
 // write records the put of the value value, or the delete when value is
-// nil, of the key of a row: it marks the row of the state before the entry
-// when its Row ID is sealed, and the row of value when its Row ID is another
-// one that is sealed.
+// nil, of a key of a row or of the row ID map. It reads no key of a row: the
+// key of the row ID map, or the Row ID at the start of the value of a row,
+// names the Row ID that the write changes. A delete of a row names none:
+// the entry deletes the key of its Row ID in the row ID map, or puts it
+// with another primary key, with it. write marks the Row ID when it is at
+// the watermark or below it.
 func (x *colTx) write(key, value []byte) error {
 	kind, id, ok := keyspace.GroupID(key)
-	if !ok || kind != keys.TableRow {
+	if !ok || (kind != keys.TableRow && kind != keys.RowIdMap) {
 		return nil
 	}
 	t := x.c.tables[id]
@@ -524,59 +617,41 @@ func (x *colTx) write(key, value []byte) error {
 			return nil
 		}
 	}
-	tn, enc, err := t.rowTenant(key)
-	if err != nil {
-		return fmt.Errorf("mark the row of the key %x: %w", key, err)
-	}
-	wm := x.c.maxWatermark(t, enc)
-	if wm == 0 {
-		return nil
-	}
-	old, found, err := x.tables.Get(key)
-	if err != nil {
-		return err
-	}
-	var oldID uint64
-	if found {
-		oldID = rowIDOf(old)
-	}
-	if oldID != 0 && oldID <= wm {
-		if err := x.markRow(t, tn, enc, oldID, true); err != nil {
+	var tn keyspace.Tenant
+	var enc string
+	var rowID uint64
+	var err error
+	if kind == keys.TableRow {
+		if value == nil {
+			return nil
+		}
+		if tn, enc, err = t.rowTenant(key); err != nil {
+			return fmt.Errorf("mark the row of the key %x: %w", key, err)
+		}
+		rowID = rowIDOf(value)
+	} else {
+		if _, tn, rowID, err = keyspace.DecodeRowIdMapKey(key, t.typeID); err != nil {
+			return fmt.Errorf("mark the row of the row ID map key %x: %w", key, err)
+		}
+		if enc, err = t.encTenant(tn); err != nil {
 			return err
 		}
 	}
-	// The entries do not take the Row IDs in their order: a new row can
-	// come with a Row ID that a seal covers already, and no file holds it.
-	if newID := rowIDOf(value); newID != 0 && newID != oldID && newID <= wm {
-		return x.markRow(t, tn, enc, newID, false)
-	}
-	return nil
-}
-
-// markRow marks the row rowID of the tenant tn of t, whose part is enc.
-// inFile is false for a row that no file holds: no file counts its mark. A
-// row that is marked already keeps its mark as it is, so a later write of a
-// row that no file holds counts in no file either.
-func (x *colTx) markRow(t *colTable, tn keyspace.Tenant, enc string, rowID uint64, inFile bool) error {
-	s := x.c.steps[t.id]
-	if s != nil && !s.seal && inFile {
-		s.dirtied(enc, rowID, x.at)
-	}
-	if defectOn(defectSkipMarkOnWrite) {
+	if rowID == 0 {
 		return nil
 	}
-	if s != nil && s.seal {
-		if ct := t.tenants[enc]; ct == nil || rowID > ct.sealed {
-			s.deferMark(enc, rowID, x.at, inFile)
-			return nil
-		}
+	t.touch(enc, rowID, x.lsn)
+	ct := t.tenants[enc]
+	if ct == nil || rowID > ct.sealed || defectOn(defectSkipMarkOnWrite) {
+		return nil
 	}
-	return x.mark(t, tn, enc, rowID, inFile)
+	return x.mark(t, tn, enc, rowID)
 }
 
 // mark sets the mark of the row rowID of the tenant tn of t, and counts it
-// in the file that holds the row when inFile is true.
-func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64, inFile bool) error {
+// in the file whose claim holds the row. A row that is marked already keeps
+// its mark as it is.
+func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64) error {
 	chunkID := keyspace.BitmapChunkID(rowID)
 	key, err := keyspace.ColumnarMarkKey(t.id, tn, chunkID)
 	if err != nil {
@@ -601,11 +676,8 @@ func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64, 
 		return nil
 	}
 	pm.chunk.Set(off)
-	if !inFile {
-		return nil
-	}
 	if ct := t.tenants[enc]; ct != nil {
-		if p := ct.partOf(rowID); p != nil {
+		if p := ct.claimOf(rowID); p != nil {
 			p.meta.MarkedRows++
 			if p.oldestMark == 0 || pm.at < p.oldestMark {
 				p.oldestMark = pm.at
@@ -675,7 +747,6 @@ func (x *colTx) dropTable(t *colTable) {
 	}
 	x.retire[t.id] = append(x.retire[t.id], sortedHashes(t.parts)...)
 	delete(x.c.tables, t.id)
-	t.epoch = 0
 }
 
 // purgeTenant deletes the rows of the tenant tn of t from the projection.
@@ -684,8 +755,14 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 	if err != nil {
 		return err
 	}
-	x.c.epochs++
-	t.epoch = x.c.epochs
+	x.changed[t.id] = true
+	// The purge makes each build of a View before it stale, so the writes
+	// of the tenant before it need no record.
+	for _, ref := range slices.SortedFunc(maps.Keys(t.changed), compareChunkRefs) {
+		if ref.enc == enc {
+			delete(t.changed, ref)
+		}
+	}
 	span, err := keyspace.ColumnarMarkSpan(t.id, tn.Scope())
 	if err != nil {
 		return err
@@ -704,7 +781,7 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 	// holds is a row that the purge deleted.
 	unmark := func(chunkID uint64, chunk *bitmap.Chunk) {
 		chunk.ForEach(func(off uint16) bool {
-			if p := ct.partOf(keyspace.BitmapRowID(chunkID, off)); p != nil && p.meta.MarkedRows > 0 {
+			if p := ct.claimOf(keyspace.BitmapRowID(chunkID, off)); p != nil && p.meta.MarkedRows > 0 {
 				p.meta.MarkedRows--
 				x.parts[p] = t
 			}
@@ -741,7 +818,7 @@ func (x *colTx) purgeTenant(t *colTable, tn keyspace.Tenant) error {
 		unmark(chunkID, &pm.chunk)
 		delete(x.marks, key)
 	}
-	upTo := x.c.maxWatermark(t, enc)
+	upTo := ct.sealed
 	for _, r := range slices.Clone(ct.ranges) {
 		p := r.part
 		if p.meta.GetSingleTenant() {
@@ -815,14 +892,24 @@ func (x *colTx) finish(b *kv.Batch) error {
 		}
 		b.Set(key, value)
 	}
-	if len(x.wms) > 0 || len(x.retire) > 0 {
-		for _, id := range slices.Sorted(maps.Keys(x.c.tables)) {
-			if t := x.c.tables[id]; len(t.tenants) == 0 && len(t.parts) == 0 && x.c.steps[id] == nil {
-				delete(x.c.tables, id)
-			}
+	for _, id := range slices.Sorted(maps.Keys(x.changed)) {
+		if t := x.c.tables[id]; t != nil && len(t.tenants) == 0 && len(t.parts) == 0 {
+			delete(x.c.tables, id)
 		}
 	}
+	if len(x.changed) > 0 || len(x.retire) > 0 {
+		x.c.publishDeleted()
+	}
 	return nil
+}
+
+// rangeDeleted records that the entry at lsn deleted the keys from lower up
+// to upper, of any table: a range of rows makes the builds of the Views
+// before it stale.
+func (c *colState) rangeDeleted(lower, upper []byte, lsn logentry.LSN) {
+	if bytes.Compare(lower, keys.TableRow.End()) < 0 && bytes.Compare(keys.TableRow.Tag(), upper) < 0 {
+		c.rowsDeletedAt = lsn
+	}
 }
 
 // changesStore reports whether the entry retires a file.
@@ -844,7 +931,7 @@ func (x *colTx) installRetired() error {
 }
 
 // hold keeps on the disk each file of the Store until the Table / State
-// layer made the batch with the number batch durable. The caller holds mu.
+// layer made the batch with the number batch durable.
 func (c *colState) hold(batch uint64) {
 	c.pendMu.Lock()
 	defer c.pendMu.Unlock()
@@ -876,6 +963,17 @@ func (c *colState) drop() {
 	c.pending = nil
 }
 
+// HasPendingRetired reports whether a file that a batch retired stays on
+// the disk until the Table / State layer makes the batch durable. Then a
+// Checkpoint removes it, also when the Machine applied no entry since the
+// last Checkpoint. It is safe for concurrent use.
+func (m *Machine) HasPendingRetired() bool {
+	c := m.col
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	return len(c.pending) > 0
+}
+
 // ColumnarStats describes the Columnar Store of a Machine.
 type ColumnarStats struct {
 	columnar.Stats
@@ -886,29 +984,39 @@ type ColumnarStats struct {
 	DeletedDataOldestMicros int64
 }
 
-// ColumnarStats returns the numbers of the Columnar Store of m.
+// ColumnarStats returns the numbers of the Columnar Store of m. It is safe
+// for concurrent use, and takes no lock that Apply, an install, or a
+// checkpoint holds: each number is one that the Machine had, and the numbers
+// can be of two moments next to each other.
 func (m *Machine) ColumnarStats() ColumnarStats {
 	c := m.col
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s := ColumnarStats{Stats: c.store.Stats()}
-	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
-		t := c.tables[id]
-		for _, h := range sortedHashes(t.parts) {
-			p := t.parts[h]
-			if at := p.meta.GetOldestDeletedAtMicros(); at > 0 {
-				s.DeletedDataParts++
-				if s.DeletedDataOldestMicros == 0 || at < s.DeletedDataOldestMicros {
-					s.DeletedDataOldestMicros = at
-				}
-			}
-		}
+	s := ColumnarStats{DeletedDataParts: int(c.deletedParts.Load()), DeletedDataOldestMicros: c.deletedOldest.Load()}
+	if store := c.live.Load(); store != nil {
+		s.Stats = store.Stats()
 	}
 	return s
 }
 
-// ColumnarPart is a live .cpart file of a table, as RewriteCandidates gives
-// it.
+// publishDeleted counts the files that hold rows that a purge or a truncate
+// deleted, for ColumnarStats.
+func (c *colState) publishDeleted() {
+	var n, oldest int64
+	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
+		t := c.tables[id]
+		for _, h := range sortedHashes(t.parts) {
+			if at := t.parts[h].meta.GetOldestDeletedAtMicros(); at > 0 {
+				n++
+				if oldest == 0 || at < oldest {
+					oldest = at
+				}
+			}
+		}
+	}
+	c.deletedParts.Store(n)
+	c.deletedOldest.Store(oldest)
+}
+
+// ColumnarPart is a live .cpart file of a table, as ColumnarParts gives it.
 type ColumnarPart struct {
 	TableID uint64
 	Hash    [sha256.Size]byte
@@ -920,11 +1028,10 @@ type ColumnarPart struct {
 }
 
 // ColumnarParts returns a copy of the live files of each table of m, in
-// increasing order of the table and of the hash.
+// increasing order of the table and of the hash. The owner calls it, as
+// Apply.
 func (m *Machine) ColumnarParts() []ColumnarPart {
 	c := m.col
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	var out []ColumnarPart
 	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
 		t := c.tables[id]

@@ -1,7 +1,6 @@
 package statemachine_test
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
@@ -30,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+	"google.golang.org/protobuf/proto"
 )
 
 // The table of the tests of the Columnar Store: a table with a tenant
@@ -196,17 +196,13 @@ func pks(prefix string, n int) []string {
 	return out
 }
 
-// basis returns the basis of a seal at the state of the Machine.
-func (c *colModel) basis() statemachine.SealBasis {
-	c.t.Helper()
-	v, basis, err := c.m.SealView()
-	if err != nil {
-		c.t.Fatalf("SealView: %v", err)
-	}
-	if err := v.Close(); err != nil {
-		c.t.Fatal(err)
-	}
-	return basis
+// colStep is a seal or a rewrite of the tests: its View, the targets of a
+// seal or the file of a rewrite, and its build once it built.
+type colStep struct {
+	v       *statemachine.View
+	targets []statemachine.SealTarget
+	old     [sha256.Size]byte
+	b       *statemachine.ProjectionBuild
 }
 
 // targets returns the targets of a seal of each tenant up to its highest
@@ -219,78 +215,69 @@ func (c *colModel) targets(tenants ...string) []statemachine.SealTarget {
 	return targets
 }
 
-// beginSeal begins a seal of each tenant up to its highest Row ID.
-func (c *colModel) beginSeal(tenants ...string) *statemachine.ColumnarStep {
+// view returns a View of the state.
+func (c *colModel) view() *statemachine.View {
 	c.t.Helper()
-	step, err := c.m.BeginSeal(c.basis(), colTable, colType, c.targets(tenants...))
+	v, err := c.m.Views().View()
 	if err != nil {
-		c.t.Fatalf("BeginSeal: %v", err)
+		c.t.Fatal(err)
 	}
-	return step
+	return v
 }
 
-// buildSeal builds the files of the seal step of the tenants, from the
-// sealed watermark of each tenant up to its target, from the View of step.
-func (c *colModel) buildSeal(step *statemachine.ColumnarStep, tenants ...string) []columnar.PartInfo {
+// beginSeal tracks the projection of the table, and takes the View of a seal
+// of each tenant up to its highest Row ID.
+func (c *colModel) beginSeal(tenants ...string) *colStep {
 	c.t.Helper()
-	v := step.View()
-	var rows []columnar.Row
-	slices.SortFunc(tenants, func(a, b string) int { return bytes.Compare(encOf(c.t, a), encOf(c.t, b)) })
-	for _, tn := range tenants {
-		wm, err := v.ColumnarWatermark(colTable, tenantOf(tn))
-		if err != nil {
-			c.t.Fatal(err)
-		}
-		lower, _ := keyspace.RowIdMapKey(colTable, tenantOf(tn), wm.GetSealedRowId()+1)
-		upper, _ := keyspace.RowIdMapKey(colTable, tenantOf(tn), c.counter[tn]+1)
-		err = v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, colType)
-			if err != nil {
-				return err
-			}
-			value, found, err := v.Get(colRowKey(c.t, tn, string(pk)))
-			if err != nil || !found {
-				return fmt.Errorf("the row %d has no value: %w", rowID, err)
-			}
-			rows = append(rows, columnar.Row{EncTenant: encOf(c.t, tn), RowID: rowID, PK: slices.Clone(pk), KVBytes: uint32(len(value)), Values: []columnar.Value{{Int64: valueOf(value)}}})
-			return nil
-		})
-		if err != nil {
-			c.t.Fatal(err)
-		}
+	if ok, err := c.m.TrackProjection(colTable, colType); err != nil || !ok {
+		c.t.Fatalf("TrackProjection = %t, %v, want the table tracked", ok, err)
 	}
-	i := 0
-	parts, err := step.Seal(colCols, func(r *columnar.Row) (bool, error) {
-		if i == len(rows) {
-			return false, nil
-		}
-		*r = rows[i]
-		i++
-		return true, nil
-	})
+	return &colStep{v: c.view(), targets: c.targets(tenants...)}
+}
+
+// fill fills a row of a build of the tests from its value.
+func fill(r *columnar.Row, _, value []byte) (bool, error) {
+	if id := rowIDOfValue(value); id != r.RowID {
+		return false, fmt.Errorf("the row has the Row ID %d, and the build names %d", id, r.RowID)
+	}
+	r.KVBytes = uint32(len(value))
+	r.Values = append(r.Values[:0], columnar.Value{Int64: valueOf(value)})
+	return true, nil
+}
+
+// buildSeal builds the files of the seal s from its View, and returns them.
+func (c *colModel) buildSeal(s *colStep) []columnar.PartInfo {
+	c.t.Helper()
+	b, err := s.v.BuildSeal(colTable, colType, s.targets, colCols, fill)
 	if err != nil {
-		c.t.Fatalf("Seal: %v", err)
+		c.t.Fatalf("BuildSeal: %v", err)
 	}
-	return parts
+	s.b = b
+	return b.Parts()
+}
+
+// install installs the build of s, and closes its View.
+func (c *colModel) install(s *colStep) error {
+	return errors.Join(c.m.InstallProjection(s.b), s.v.Close())
+}
+
+// abort drops the build of s, and closes its View.
+func (c *colModel) abort(s *colStep) error {
+	var err error
+	if s.b != nil {
+		err = s.b.Discard()
+	}
+	return errors.Join(err, s.v.Close())
 }
 
 // seal seals the rows of the tenants up to the highest Row ID of each.
 func (c *colModel) seal(tenants ...string) {
 	c.t.Helper()
-	step := c.beginSeal(tenants...)
-	if err := step.Install(c.buildSeal(step, tenants...), nil); err != nil {
+	s := c.beginSeal(tenants...)
+	c.buildSeal(s)
+	if err := c.install(s); err != nil {
 		c.t.Fatalf("Install the seal: %v", err)
 	}
-}
-
-// encOf returns the tenant part of the keys of the rows of the tenant.
-func encOf(t *testing.T, tenant string) []byte {
-	t.Helper()
-	prefix, err := keyspace.TableRowPrefix(colTable, tenantOf(tenant))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return prefix[len(keyspace.TableRowGroupSpan(colTable).Start):]
 }
 
 // valueOf returns the value of the column of the value of a row.
@@ -309,46 +296,22 @@ func tenantByEnc(enc []byte) string {
 	return id
 }
 
-// buildRewrite builds the files of the rewrite step: it leaves out the rows
-// that a purge deleted and the rows that are gone, and reads each marked
-// row again from the View. It returns the rows that it read again.
-func (c *colModel) buildRewrite(step *statemachine.ColumnarStep) ([]columnar.PartInfo, map[string]*bitmap.RoaringBitmap) {
+// beginRewrite takes the View of a rewrite of the file h.
+func (c *colModel) beginRewrite(h [sha256.Size]byte) *colStep {
 	c.t.Helper()
-	v := step.View()
-	copied := map[string]*bitmap.RoaringBitmap{}
-	marks := map[string]*bitmap.RoaringBitmap{}
-	parts, err := step.Rewrite(colCols, func(r *columnar.Row, present []bool) (bool, error) {
-		tn := tenantByEnc(r.EncTenant)
-		wm, err := v.ColumnarWatermark(colTable, tenantOf(tn))
-		if err != nil {
-			return false, err
-		}
-		if r.RowID <= wm.GetPurgedUpToRowId() {
-			return false, nil
-		}
-		if marks[tn] == nil {
-			if marks[tn], err = v.ColumnarMarks(colTable, tenantOf(tn)); err != nil {
-				return false, err
-			}
-		}
-		if !marks[tn].Contains(r.RowID) {
-			return true, nil
-		}
-		if copied[string(r.EncTenant)] == nil {
-			copied[string(r.EncTenant)] = bitmap.NewRoaring()
-		}
-		copied[string(r.EncTenant)].Add(r.RowID)
-		value, found, err := v.Get(colRowKey(c.t, tn, string(r.PK)))
-		if err != nil || !found || rowIDOfValue(value) != r.RowID {
-			return false, err
-		}
-		r.Values[0] = columnar.Value{Int64: valueOf(value)}
-		return true, nil
-	})
+	return &colStep{v: c.view(), old: h}
+}
+
+// buildRewrite builds the files of the rewrite s from its View, and returns
+// them.
+func (c *colModel) buildRewrite(s *colStep) []columnar.PartInfo {
+	c.t.Helper()
+	b, err := s.v.BuildRewrite(colTable, colType, s.old, colCols, fill)
 	if err != nil {
-		c.t.Fatalf("Rewrite: %v", err)
+		c.t.Fatalf("BuildRewrite: %v", err)
 	}
-	return parts, copied
+	s.b = b
+	return b.Parts()
 }
 
 // rowIDOfValue returns the Row ID of the value of a row.
@@ -360,12 +323,9 @@ func rowIDOfValue(value []byte) uint64 {
 // rewrite rewrites the file h.
 func (c *colModel) rewrite(h [sha256.Size]byte) {
 	c.t.Helper()
-	step, err := c.m.BeginRewrite(colTable, h)
-	if err != nil {
-		c.t.Fatalf("BeginRewrite: %v", err)
-	}
-	parts, copied := c.buildRewrite(step)
-	if err := step.Install(parts, copied); err != nil {
+	s := c.beginRewrite(h)
+	c.buildRewrite(s)
+	if err := c.install(s); err != nil {
 		c.t.Fatalf("Install the rewrite: %v", err)
 	}
 }
@@ -555,8 +515,8 @@ func TestASealCopiesTheRowsAndAWriteMarksThem(t *testing.T) {
 	// values of the rows.
 	c.put("a", 10, "r0003")
 	c.del("b", "r0007")
-	parts := c.buildSeal(step, "a", "b")
-	if err := step.Install(parts, nil); err != nil {
+	c.buildSeal(step)
+	if err := c.install(step); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
 	if got := c.markedRows(); got != 2 {
@@ -604,14 +564,11 @@ func TestARewriteKeepsTheMarksOfTheWritesAfterItsView(t *testing.T) {
 		t.Fatalf("the file has %d marked rows, want 12", got)
 	}
 	old := c.parts()[0].Hash
-	step, err := c.m.BeginRewrite(colTable, old)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step := c.beginRewrite(old)
 	c.put("a", 3, "r0001") // marked before the View
 	c.put("a", 4, "r0020") // not marked before the View
-	parts, copied := c.buildRewrite(step)
-	if err := step.Install(parts, copied); err != nil {
+	c.buildRewrite(step)
+	if err := c.install(step); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
 	if got := len(c.parts()); got != 1 || c.parts()[0].Hash == old {
@@ -692,8 +649,13 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 		t.Errorf("the new rows of b have %d marks, want none", got)
 	}
 	c.check("after new rows of the purged tenant")
-	if _, err := c.m.BeginSeal(c.basis(), colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("b"), RowID: 5}}); !errors.Is(err, statemachine.ErrStepStale) {
-		t.Fatalf("BeginSeal of a tenant whose purged rows a file holds = %v, want ErrStepStale", err)
+	v := c.view()
+	_, err := v.BuildSeal(colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("b"), RowID: 5}}, colCols, fill)
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(err, statemachine.ErrProjectionStale) {
+		t.Fatalf("BuildSeal of a tenant whose purged rows a file holds = %v, want ErrProjectionStale", err)
 	}
 
 	c.rewrite(mixed)
@@ -704,10 +666,7 @@ func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
 	if st := c.m.ColumnarStats(); st.DeletedDataParts != 0 || st.DeletedDataOldestMicros != 0 {
 		t.Errorf("after the rewrite the stats are %+v, want no file with deleted data", st)
 	}
-	v, err := c.m.Views().View()
-	if err != nil {
-		t.Fatal(err)
-	}
+	v = c.view()
 	wm, err := v.ColumnarWatermark(colTable, tenantOf("b"))
 	if err != nil {
 		t.Fatal(err)
@@ -785,18 +744,18 @@ func TestADropRetiresTheFilesAfterTheViewsAndTheCheckpoint(t *testing.T) {
 }
 
 // TestAStepIsStaleAfterAPurgeOfItsTable purges a tenant during a seal and
-// during a rewrite: the install of each fails with ErrStepStale, and leaves
-// no file on the disk.
+// during a rewrite: the install of each fails with ErrProjectionStale, and
+// leaves no file on the disk.
 func TestAStepIsStaleAfterAPurgeOfItsTable(t *testing.T) {
 	fsys := vfs.NewMem()
 	c := newColModel(t, fsys)
 	c.put("a", 1, pks("r", 20)...)
 	c.put("b", 2, pks("r", 20)...)
 	step := c.beginSeal("a", "b")
-	parts := c.buildSeal(step, "a", "b")
+	parts := c.buildSeal(step)
 	c.purge("b")
-	if err := step.Install(parts, nil); !errors.Is(err, statemachine.ErrStepStale) {
-		t.Fatalf("Install after a purge = %v, want ErrStepStale", err)
+	if err := c.install(step); !errors.Is(err, statemachine.ErrProjectionStale) {
+		t.Fatalf("Install after a purge = %v, want ErrProjectionStale", err)
 	}
 	for _, p := range parts {
 		if fileExists(t, fsys, p.Hash) {
@@ -811,14 +770,11 @@ func TestAStepIsStaleAfterAPurgeOfItsTable(t *testing.T) {
 	c.seal("a")
 	old := c.parts()[0].Hash
 	c.put("a", 2, pks("r", 10)...)
-	step, err := c.m.BeginRewrite(colTable, old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parts, copied := c.buildRewrite(step)
+	step = c.beginRewrite(old)
+	c.buildRewrite(step)
 	c.purge("c")
-	if err := step.Install(parts, copied); !errors.Is(err, statemachine.ErrStepStale) {
-		t.Fatalf("Install of a rewrite after a purge = %v, want ErrStepStale", err)
+	if err := c.install(step); !errors.Is(err, statemachine.ErrProjectionStale) {
+		t.Fatalf("Install of a rewrite after a purge = %v, want ErrProjectionStale", err)
 	}
 	if got := c.parts(); len(got) != 1 || got[0].Hash != old {
 		t.Errorf("after a stale rewrite the files are %v, want the old file", got)
@@ -1027,7 +983,7 @@ func TestAWriteDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
 	dst.rows, dst.counter, dst.at = c.rows, c.counter, c.at
 	dst.check("after the install of a snapshot during a first seal")
 
-	if err := step.Abort(nil); err != nil {
+	if err := c.abort(step); err != nil {
 		t.Fatal(err)
 	}
 	c.reopen(fsys)
@@ -1042,7 +998,8 @@ func TestAWriteDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
 	if n := c.markKeys(); n != 0 {
 		t.Fatalf("during a first seal the state has %d columnar_mark keys, want none", n)
 	}
-	if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+	c.buildSeal(step)
+	if err := c.install(step); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
 	if got, marked := c.marks("a"), c.markedRows(); got != 2 || marked != 2 {
@@ -1055,28 +1012,34 @@ func TestAWriteDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
 	c.check("after the install of a seal with writes after its View")
 }
 
-// TestASealOfAStateThatChangedIsStale chooses the targets of a seal from a
-// View, and changes the state before BeginSeal: a drop of the table, a
-// purge of a tenant with no file and with a file, and a change of the
-// definition of the table. BeginSeal fails with ErrStepStale, and the
-// projection stays as it was. An insert in the same place does not make
-// the seal stale.
+// TestASealOfAStateThatChangedIsStale builds a seal from a View, and changes
+// the state before the install: a drop of the table, a purge of a tenant
+// with no file and with a file, and a truncate of another table delete a
+// range of rows, so the install fails with ErrProjectionStale, and the
+// projection stays as it was. A change of the definition of the table and
+// an insert do not make the seal stale.
 func TestASealOfAStateThatChangedIsStale(t *testing.T) {
 	changes := []struct {
 		name   string
 		sealed bool
+		stale  bool
 		change func(c *colModel)
 	}{
-		{"a drop of the table", false, func(c *colModel) {
+		{"a drop of the table", false, true, func(c *colModel) {
 			c.drop()
 			c.apply(logentry.TableDelete{Key: keyspace.DescriptorKey(colTable)})
 		}},
-		{"a purge of a tenant with no file", false, func(c *colModel) { c.purge("a") }},
-		{"a purge of a tenant with a file", true, func(c *colModel) { c.purge("a") }},
-		{"a change of the definition", false, func(c *colModel) {
+		{"a purge of a tenant with no file", false, true, func(c *colModel) { c.purge("a") }},
+		{"a purge of a tenant with a file", true, true, func(c *colModel) { c.purge("a") }},
+		{"a truncate of another table", false, true, func(c *colModel) {
+			rows := keyspace.TableRowGroupSpan(colTable + 1)
+			c.apply(logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End})
+		}},
+		{"a change of the definition", false, false, func(c *colModel) {
 			desc := &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{TenantTypeId: colType, MaxColumnId: 2}}}
 			c.apply(logentry.TablePut{Key: keyspace.DescriptorKey(colTable), Value: marshal(c.t, desc)})
 		}},
+		{"an insert", false, false, func(c *colModel) { c.put("b", 2, pks("s", 5)...) }},
 	}
 	for _, ch := range changes {
 		t.Run(ch.name, func(t *testing.T) {
@@ -1090,77 +1053,30 @@ func TestASealOfAStateThatChangedIsStale(t *testing.T) {
 				c.put("a", 2, pks("s", 10)...)
 			}
 			parts := c.parts()
-			basis, targets := c.basis(), c.targets("a")
+			step := c.beginSeal("a")
+			built := c.buildSeal(step)
 			ch.change(c)
-			if _, err := c.m.BeginSeal(basis, colTable, colType, targets); !errors.Is(err, statemachine.ErrStepStale) {
-				t.Fatalf("BeginSeal after %s = %v, want ErrStepStale", ch.name, err)
+			err := c.install(step)
+			switch {
+			case ch.stale && !errors.Is(err, statemachine.ErrProjectionStale):
+				t.Fatalf("Install after %s = %v, want ErrProjectionStale", ch.name, err)
+			case !ch.stale && err != nil:
+				t.Fatalf("Install after %s: %v", ch.name, err)
 			}
-			if got := c.parts(); len(got) > len(parts) {
-				t.Fatalf("after a stale BeginSeal the table has the files %v, want at most %v", got, parts)
+			if ch.stale {
+				if got := c.parts(); len(got) > len(parts) {
+					t.Fatalf("after a stale install the table has the files %v, want at most %v", got, parts)
+				}
+				for _, p := range built {
+					if fileExists(t, fsys, p.Hash) {
+						t.Errorf("the file %x of a stale seal stays", p.Hash)
+					}
+				}
 			}
 			c.reopen(fsys)
-			c.check("after a stale BeginSeal")
+			c.check("after the install")
 		})
 	}
-	t.Run("an insert", func(t *testing.T) {
-		c := newColModel(t, vfs.NewMem())
-		c.put("a", 1, pks("r", 20)...)
-		basis, targets := c.basis(), c.targets("a")
-		c.put("b", 2, pks("s", 5)...)
-		step, err := c.m.BeginSeal(basis, colTable, colType, targets)
-		if err != nil {
-			t.Fatalf("BeginSeal after an insert: %v", err)
-		}
-		if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
-			t.Fatalf("Install: %v", err)
-		}
-		c.check("after a seal with an insert before BeginSeal")
-	})
-}
-
-// TestAFailedInstallStopsTheMachineForTheOtherGoroutines fails the install
-// of a seal on one goroutine, and computes the digest on another one later,
-// with no lock between them: the digest fails, as the failed install
-// stopped the Machine. The race detector checks that the two goroutines
-// share the failure safely. The goroutine of the digest waits on the
-// virtual time of a bubble, which orders nothing between the two.
-func TestAFailedInstallStopsTheMachineForTheOtherGoroutines(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		fsys := vfs.NewMem()
-		c := newColModel(t, fsys)
-		c.put("a", 1, pks("r", 20)...)
-		step := c.beginSeal("a")
-		var installErr, digestErr error
-		err := testworkers.Start(2, func(i int) error {
-			if i == 0 {
-				// A file that no build returned fails the install in
-				// the Columnar Store.
-				installErr = step.Install([]columnar.PartInfo{{Hash: [sha256.Size]byte{1}}}, nil)
-				return nil
-			}
-			<-clock.NewTimer(clock.Real{}, time.Second).C()
-			_, digestErr = c.m.Digest()
-			return nil
-		}).Wait()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if installErr == nil || digestErr == nil {
-			t.Fatalf("the install failed with %v, and the digest after it with %v, want both to fail", installErr, digestErr)
-		}
-		if err := c.m.Apply(c.m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: c.at.Add(time.Second)})); err == nil {
-			t.Fatal("Apply after a failed install succeeded")
-		}
-		if err := c.m.Close(); err == nil {
-			t.Fatal("Close after a failed install returned no error")
-		}
-		m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: c.ex}})
-		if err != nil {
-			t.Fatalf("Open after a failed install: %v", err)
-		}
-		c.m = m
-		c.check("after a failed install")
-	})
 }
 
 // reserve takes the next Row ID of the tenant, as a statement takes it when
@@ -1185,9 +1101,8 @@ func (c *colModel) insertAt(tenant, pk string, rowID uint64, value int64) {
 	c.apply(logentry.TablePut{Key: key, Value: []byte(pk)}, logentry.TablePut{Key: colRowKey(c.t, tenant, pk), Value: rowValue(rowID, value)})
 }
 
-// checkNoRewriteDue fails the test when a file has marked rows other than
-// marked, or an oldest mark with no marked row: no rewrite clears the
-// mark of a row that no file holds, so such a file would stay due.
+// checkNoRewriteDue fails the test when the files have marked rows other
+// than marked, or a file has an oldest mark with no marked row.
 func (c *colModel) checkNoRewriteDue(what string, marked uint64) {
 	c.t.Helper()
 	if got := c.markedRows(); got != marked {
@@ -1200,37 +1115,67 @@ func (c *colModel) checkNoRewriteDue(what string, marked uint64) {
 	}
 }
 
-// TestALateInsertOfASealedRowIDMarksTheRow inserts a row whose Row ID a
-// statement took before the rows that a seal then copied. The file covers
-// the Row ID, but holds no row of it. The insert marks the Row ID, so a
-// reader reads the row from the Table / State layer. No file counts the
-// mark, so no rewrite becomes due for it, and the mark stays after a
-// rewrite and an open.
-func TestALateInsertOfASealedRowIDMarksTheRow(t *testing.T) {
+// fileRows returns the number of the rows of the files of the tenant.
+func (c *colModel) fileRows(tenant string) int {
+	c.t.Helper()
+	_, files := c.readProjection()
+	n := 0
+	for _, r := range files {
+		if r.tenant == tenant {
+			n++
+		}
+	}
+	return n
+}
+
+// TestALateInsertOfASealedRowIDIsAbsorbedByARewrite inserts rows whose Row
+// IDs statements took before the rows that a seal then copied: one below
+// the rows of the file, and one among them. The claim of the file holds
+// each Row ID, but the file holds no row of it. The insert marks the Row
+// ID, so a reader reads the row from the Table / State layer, and the file
+// counts the mark. A rewrite of the file copies the late rows into the new
+// file, and clears their marks, but the mark of a late row that a write
+// changed after the View of the rewrite.
+func TestALateInsertOfASealedRowIDIsAbsorbedByARewrite(t *testing.T) {
 	fsys := vfs.NewMem()
 	c := newColModel(t, fsys)
+	first := c.reserve("a")
 	c.put("a", 1, pks("r", 20)...)
 	late := c.reserve("a")
 	c.put("a", 1, pks("s", 10)...)
 	c.seal("a")
-	c.insertAt("a", "late", late, 5)
-	if got := c.marks("a"); got != 1 {
-		t.Fatalf("after a late insert the tenant has %d marks, want 1", got)
+	if got := c.fileRows("a"); got != 30 {
+		t.Fatalf("the file holds %d rows, want 30", got)
 	}
-	c.checkNoRewriteDue("after a late insert", 0)
-	c.check("after a late insert")
+	c.insertAt("a", "first", first, 4)
+	c.insertAt("a", "late", late, 5)
+	if got := c.marks("a"); got != 2 {
+		t.Fatalf("after the late inserts the tenant has %d marks, want 2", got)
+	}
+	c.checkNoRewriteDue("after the late inserts", 2)
+	c.check("after the late inserts")
 
+	step := c.beginRewrite(c.parts()[0].Hash)
 	c.put("a", 6, "late")
-	c.put("a", 2, "r0001")
-	c.checkNoRewriteDue("after an update of the late row and of a sealed row", 1)
-	c.check("after an update of the late row and of a sealed row")
+	c.buildRewrite(step)
+	if err := c.install(step); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := c.marks("a"); got != 1 {
+		t.Fatalf("after a rewrite with a write of a late row after its View the tenant has %d marks, want 1", got)
+	}
+	if got := c.fileRows("a"); got != 32 {
+		t.Fatalf("after the rewrite the file holds %d rows, want the 32 rows with the late rows", got)
+	}
+	c.checkNoRewriteDue("after a rewrite", 1)
+	c.check("after a rewrite")
 
 	c.rewrite(c.parts()[0].Hash)
-	if got := c.marks("a"); got != 1 {
-		t.Fatalf("after a rewrite the tenant has %d marks, want the mark of the late row", got)
+	if got := c.marks("a"); got != 0 {
+		t.Fatalf("after a second rewrite the tenant has %d marks, want none", got)
 	}
-	c.checkNoRewriteDue("after a rewrite", 0)
-	c.check("after a rewrite")
+	c.checkNoRewriteDue("after a second rewrite", 0)
+	c.check("after a second rewrite")
 
 	c.reopen(fsys)
 	c.checkNoRewriteDue("after an open", 0)
@@ -1240,8 +1185,8 @@ func TestALateInsertOfASealedRowIDMarksTheRow(t *testing.T) {
 // TestALateInsertDuringAFirstSealMarksTheRowAtItsInstall inserts a row
 // whose Row ID a statement took before the rows of a first seal, after the
 // View of the seal, and updates it and a copied row. The install sets the
-// mark of the late row, and counts only the mark of the copied row. The
-// projection keeps the digest of a Machine that never sealed.
+// marks of both rows, and counts them in its file. The projection keeps the
+// digest of a Machine that never sealed, and a rewrite clears both marks.
 func TestALateInsertDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
 	fsys := vfs.NewMem()
 	c := newColModel(t, fsys)
@@ -1261,13 +1206,14 @@ func TestALateInsertDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
 	if n := c.markKeys(); n != 0 {
 		t.Fatalf("during a first seal the state has %d columnar_mark keys, want none", n)
 	}
-	if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+	c.buildSeal(step)
+	if err := c.install(step); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
 	if got := c.marks("a"); got != 2 {
 		t.Fatalf("after the install the tenant has %d marks, want 2", got)
 	}
-	c.checkNoRewriteDue("after the install", 1)
+	c.checkNoRewriteDue("after the install", 2)
 	c.check("after the install")
 	got, err := c.m.Digest()
 	if err != nil {
@@ -1282,14 +1228,136 @@ func TestALateInsertDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
 	}
 
 	c.reopen(fsys)
-	c.checkNoRewriteDue("after an open", 1)
+	c.checkNoRewriteDue("after an open", 2)
 	c.check("after an open")
 
 	c.rewrite(c.parts()[0].Hash)
-	if got := c.marks("a"); got != 1 {
-		t.Fatalf("after a rewrite the tenant has %d marks, want the mark of the late row", got)
+	if got := c.marks("a"); got != 0 {
+		t.Fatalf("after a rewrite the tenant has %d marks, want none", got)
 	}
 	c.reopen(fsys)
 	c.checkNoRewriteDue("after a rewrite and an open", 0)
 	c.check("after a rewrite and an open")
+}
+
+// TestBuildsAndReadsRunWithApply runs, at once, the owner of a Machine,
+// which applies entries, installs builds, and makes checkpoints, a builder
+// that seals and rewrites from Views, and a reader of Views and of
+// ColumnarStats. Each View holds its files, the builds install or are
+// stale, and after the run the projection reads the rows of the model.
+func TestBuildsAndReadsRunWithApply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newColModel(t, vfs.NewMem())
+		c.put("a", 1, pks("r", 40)...)
+		if ok, err := c.m.TrackProjection(colTable, colType); err != nil || !ok {
+			t.Fatalf("TrackProjection = %t, %v, want the table tracked", ok, err)
+		}
+		builds := make(chan *colStep)
+		stop := make(chan struct{})
+		const buildCount = 12
+		workers := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				defer close(builds)
+				for k := range buildCount {
+					s, err := buildFromView(c.m, k%3 == 2)
+					if err != nil {
+						return err
+					}
+					if s != nil {
+						builds <- s
+					}
+				}
+				return nil
+			}
+			for {
+				select {
+				case <-stop:
+					return nil
+				default:
+				}
+				v, err := c.m.Views().View()
+				if err != nil {
+					return err
+				}
+				for _, p := range v.TableProjection(colTable).Parts() {
+					if _, err := p.RowGroup(0); err != nil {
+						return errors.Join(err, v.Close())
+					}
+				}
+				_ = c.m.ColumnarStats()
+				if err := v.Close(); err != nil {
+					return err
+				}
+			}
+		})
+		installed, stale := 0, 0
+		round := 0
+		for s := range builds {
+			round++
+			c.put("a", int64(round), pks(fmt.Sprintf("n%02d", round), 8)...)
+			c.put("a", int64(-round), fmt.Sprintf("r%04d", round%40))
+			if round%5 == 0 {
+				c.del("a", fmt.Sprintf("r%04d", (round+20)%40))
+			}
+			err := c.install(s)
+			switch {
+			case errors.Is(err, statemachine.ErrProjectionStale):
+				stale++
+			case err != nil:
+				t.Fatalf("Install: %v", err)
+			default:
+				installed++
+			}
+			if round%4 == 0 {
+				if err := c.m.Checkpoint(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		close(stop)
+		if err := workers.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if installed == 0 {
+			t.Fatalf("no build of %d installed, and %d were stale", buildCount, stale)
+		}
+		c.check("after the run")
+	})
+}
+
+// buildFromView builds a seal of the tenant a up to its highest Row ID, or a
+// rewrite of its first file when rewrite is true, from a new View of m, and
+// returns it with its View, or nil when there is nothing to build.
+func buildFromView(m *statemachine.Machine, rewrite bool) (*colStep, error) {
+	v, err := m.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	s := &colStep{v: v}
+	if rewrite {
+		ps := v.TableProjection(colTable).Parts()
+		if len(ps) == 0 {
+			return nil, v.Close()
+		}
+		s.old = ps[0].Hash()
+		s.b, err = v.BuildRewrite(colTable, colType, s.old, colCols, fill)
+	} else {
+		key, kerr := keyspace.RowIdCounterKey(colTable, tenantOf("a"))
+		if kerr != nil {
+			return nil, errors.Join(kerr, v.Close())
+		}
+		value, _, gerr := v.Get(key)
+		counter := &internalv1.RowIdCounter{}
+		if gerr == nil {
+			gerr = proto.Unmarshal(value, counter)
+		}
+		if gerr != nil {
+			return nil, errors.Join(gerr, v.Close())
+		}
+		s.b, err = v.BuildSeal(colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("a"), RowID: counter.GetHighestRowId()}}, colCols, fill)
+	}
+	if err != nil {
+		return nil, errors.Join(err, v.Close())
+	}
+	return s, nil
 }

@@ -45,8 +45,11 @@ var ErrNoEvent = errors.New("the state holds no event at the position")
 type View struct {
 	tables  kv.View
 	streams *stream.Store
-	// cols holds the .cpart files of the state of v until Close.
+	// cols holds the .cpart files of the state of v until Close, and
+	// store is the Columnar Store that they are of, in which a build from v
+	// writes its files.
 	cols  colpart.Snapshot
+	store *columnar.Store
 	views *Views
 	// record names the entry whose state v reads. v reads it from the
 	// applied record of the same state of the layer as its keys.
@@ -377,7 +380,7 @@ func (v *Views) heldView(lsn logentry.LSN) (*View, error) {
 		var r record
 		if r, err = decodeRecord(data); err == nil {
 			v.pins[lsn]++
-			return &View{tables: tables, streams: v.streams, cols: v.holdFiles(), views: v, record: r, pin: lsn}, nil
+			return &View{tables: tables, streams: v.streams, cols: v.holdFiles(), store: v.cols, views: v, record: r, pin: lsn}, nil
 		}
 	}
 	return nil, errors.Join(err, tables.Close())
@@ -403,19 +406,7 @@ func (v *Views) openViews() bool {
 // View fails after the Machine stopped after a failed write, and after the
 // Machine closed, with ErrClosed in the chain.
 func (v *Views) View() (*View, error) {
-	view, err := v.view(true)
-	if err != nil {
-		return nil, fmt.Errorf("take a view of the state: %w", err)
-	}
-	return view, nil
-}
-
-// stepView returns a View, as View does, for a step of the Columnar Store
-// that begins. While the Machine installs a snapshot, it fails at once with
-// ErrStepStale: the caller holds the lock of the Columnar Store, which the
-// install takes before it ends, so the caller must not wait for the install.
-func (v *Views) stepView() (*View, error) {
-	view, err := v.view(false)
+	view, err := v.view()
 	if err != nil {
 		return nil, fmt.Errorf("take a view of the state: %w", err)
 	}
@@ -427,17 +418,11 @@ func (v *Views) stepView() (*View, error) {
 // Machine publishes the LSN after it wrote the batch. So the published LSN
 // is at that LSN or before it, and the view holds it, so that the Stream
 // layer keeps what the view reads. While the Machine installs a snapshot,
-// it waits for the install when wait is true, and fails with ErrStepStale
-// otherwise.
-func (v *Views) view(wait bool) (*View, error) {
-	// The wait for an install holds no storeMu, which the steps of the
-	// Columnar Store take to end before the install.
+// it waits for the install.
+func (v *Views) view() (*View, error) {
+	// The wait for an install holds no storeMu.
 	for {
 		v.mu.Lock()
-		if !wait && v.installing && v.stopped == nil {
-			v.mu.Unlock()
-			return nil, ErrStepStale
-		}
 		for v.installing && v.stopped == nil {
 			v.cond.Wait()
 		}
@@ -464,7 +449,7 @@ func (v *Views) view(wait bool) (*View, error) {
 		var r record
 		if r, err = decodeRecord(data); err == nil {
 			v.pins[v.published]++
-			return &View{tables: tables, streams: v.streams, cols: v.holdFiles(), views: v, record: r, pin: v.published}, nil
+			return &View{tables: tables, streams: v.streams, cols: v.holdFiles(), store: v.cols, views: v, record: r, pin: v.published}, nil
 		}
 	}
 	if cerr := tables.Close(); cerr != nil {
@@ -553,16 +538,13 @@ func (v *Views) stop(err error) {
 	v.cond.Broadcast()
 }
 
-// drain makes View wait, then calls stale, and then waits until every View
-// is closed and no release runs, so that the Machine can close its layers.
-// It returns at once after the Machine stopped. A step of the Columnar Store
-// that begins after View waits gets no View, so stale makes the steps that
-// began before it stale.
-func (v *Views) drain(stale func()) {
+// drain makes View wait, and then waits until every View is closed and no
+// release runs, so that the Machine can close its layers. It returns at
+// once after the Machine stopped.
+func (v *Views) drain() {
 	v.mu.Lock()
 	v.installing = true
 	v.mu.Unlock()
-	stale()
 	commitStage(StageInstallDrain)
 	v.mu.Lock()
 	defer v.mu.Unlock()

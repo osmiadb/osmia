@@ -124,28 +124,42 @@ type smHeld struct {
 	digest statemachine.Digest
 }
 
-// smStep is a step of the Columnar Store that runs.
+// smStep is a step of the Columnar Store that runs: a View, and the build
+// from it once it built.
 type smStep struct {
-	step *statemachine.ColumnarStep
+	view  *statemachine.View
+	build *statemachine.ProjectionBuild
 	// table is the table of the step as it was when the step began: a drop
 	// gives the table of the model a new ID.
-	table  smTable
-	seal   bool
-	cols   []columnar.Column
-	enc    map[string]string
-	target map[string]uint64
-	built  bool
-	parts  []columnar.PartInfo
-	copied map[string]*bitmap.RoaringBitmap
-	// stale is true when a range deletion of the rows of the table came
-	// after the View of the step, so that its install fails.
+	table   smTable
+	seal    bool
+	cols    []columnar.Column
+	enc     map[string]string
+	target  map[string]uint64
+	targets []statemachine.SealTarget
+	old     [32]byte
+	built   bool
+	// purged is true when a target of a seal is a tenant whose purged rows
+	// a file holds, so that its build fails.
+	purged bool
+	// stale is true when a range deletion of rows came after the View of
+	// the step, so that its install fails.
 	stale bool
+}
+
+// end discards the build of s, and closes its View.
+func (s *smStep) end() error {
+	var err error
+	if s.build != nil {
+		err = s.build.Discard()
+	}
+	return errors.Join(err, s.view.Close())
 }
 
 // smCoverage counts what a run reached.
 type smCoverage struct {
 	puts, updates, deletes, lateInserts, lateSealed, midStepWrites      int
-	seals, rewrites, aborts, staleInstalls, staleBegins, purgedBegins   int
+	seals, rewrites, aborts, staleInstalls, purgedBuilds, absorbed      int
 	purges, truncates, tenantTruncates, drops, evolves, holds, releases int
 	checkpoints, reopens, snapshots, failovers, quiesces                int
 	overInstalls                                                        int
@@ -298,7 +312,7 @@ func (r *smRun) run() error {
 func (r *smRun) close() error {
 	var errs []error
 	for _, s := range r.steps {
-		errs = append(errs, s.step.Abort(s.parts))
+		errs = append(errs, s.end())
 	}
 	r.steps = nil
 	for _, h := range r.held {
@@ -576,8 +590,13 @@ func (r *smRun) runStep() error {
 		case 0, 1:
 			err := r.purge(choice.Pick(src, smTenants))
 			if err == nil {
-				// A seal after a purge can target the purged tenant.
-				src.Maybe("seal after a purge", func() { err = r.beginSeal(src.IntN(2)) })
+				// A seal after a purge can target the purged tenant: its
+				// build fails.
+				ti := src.IntN(2)
+				err = r.beginSeal(ti)
+				if s := r.steps[ti]; err == nil && s != nil && s.purged && !s.built {
+					err = r.build(ti, s)
+				}
 			}
 			return err
 		case 2:
@@ -829,10 +848,9 @@ func (r *smRun) rangeDelete(tables []*smTable, muts ...logentry.Mutation) error 
 		return r.apply(muts...)
 	}
 	r.rangeDels++
+	// A range deletion of rows of any table makes each build stale.
 	for _, s := range r.steps {
-		if slices.ContainsFunc(tables, func(t *smTable) bool { return t.id == s.table.id }) {
-			s.stale = true
-		}
+		s.stale = true
 	}
 	return r.apply(muts...)
 }
@@ -980,22 +998,22 @@ func (r *smRun) drop(t *smTable) error {
 }
 
 // beginSeal begins a seal of random tenants of the table ti, up to a Row
-// ID at or near the highest Row ID of each. The targets come from the View
-// of SealView, and a write can come between that View and BeginSeal.
+// ID at or near the highest Row ID of each: it tracks the projection of the
+// table, and takes the View from which the seal builds its files.
 func (r *smRun) beginSeal(ti int) error {
 	src := r.src
 	if r.steps[ti] != nil {
 		return nil
 	}
 	t := r.tables[ti]
-	v, basis, err := r.m.SealView()
+	if ok, err := r.m.TrackProjection(t.id, t.typeID); err != nil || !ok {
+		return errors.Join(err, fmt.Errorf("TrackProjection of the table %d = %t, want it tracked", t.id, ok))
+	}
+	v, err := r.m.Views().View()
 	if err != nil {
 		return err
 	}
-	rangeDels, catalog := r.rangeDels, r.catalog
-	purged := false
-	s := &smStep{seal: true, enc: map[string]string{}, target: map[string]uint64{}}
-	var targets []statemachine.SealTarget
+	s := &smStep{view: v, seal: true, enc: map[string]string{}, target: map[string]uint64{}}
 	for _, tn := range t.tenants() {
 		wm, err := v.ColumnarWatermark(t.id, t.tenant(tn))
 		if err != nil {
@@ -1003,10 +1021,10 @@ func (r *smRun) beginSeal(ti int) error {
 		}
 		// An owner leaves out a tenant whose purged rows a file holds.
 		if wm.GetPurgedUpToRowId() > 0 {
-			if src.Bool() {
+			if src.IntN(4) == 0 {
 				continue
 			}
-			purged = true
+			s.purged = true
 		} else if t.counter[tn] <= wm.GetSealedRowId() || src.IntN(4) == 0 {
 			continue
 		}
@@ -1015,45 +1033,7 @@ func (r *smRun) beginSeal(ti int) error {
 			return errors.Join(err, v.Close())
 		}
 		s.target[tn] = target
-		targets = append(targets, statemachine.SealTarget{Tenant: t.tenant(tn), RowID: target})
-	}
-	if err := v.Close(); err != nil {
-		return err
-	}
-	var between error
-	src.Scope("between", func() {
-		if src.IntN(8) != 0 {
-			return
-		}
-		switch src.IntN(4) {
-		case 0:
-			between = r.put(choice.Pick(src, r.tables))
-		case 1:
-			between = r.purge(choice.Pick(src, smTenants))
-		case 2:
-			between = r.truncate(choice.Pick(src, r.tables), src.Bool())
-		case 3:
-			r.cov.evolves++
-			between = r.define(choice.Pick(src, r.tables))
-		}
-	})
-	if between != nil {
-		return between
-	}
-	stale := rangeDels != r.rangeDels || catalog != r.catalog || purged
-	s.step, err = r.m.BeginSeal(basis, t.id, t.typeID, targets)
-	switch {
-	case stale && errors.Is(err, statemachine.ErrStepStale):
-		if purged {
-			r.cov.purgedBegins++
-		} else {
-			r.cov.staleBegins++
-		}
-		return nil
-	case stale:
-		return fmt.Errorf("BeginSeal of a state that changed after its basis = %w, want ErrStepStale", err)
-	case err != nil:
-		return fmt.Errorf("BeginSeal: %w", err)
+		s.targets = append(s.targets, statemachine.SealTarget{Tenant: t.tenant(tn), RowID: target})
 	}
 	s.cols, s.table = slices.Clone(t.schema), *t
 	r.steps[ti] = s
@@ -1062,7 +1042,7 @@ func (r *smRun) beginSeal(ti int) error {
 }
 
 // beginRewrite begins a rewrite of a random live file of a table with no
-// step.
+// step: it takes the View from which the rewrite builds its files.
 func (r *smRun) beginRewrite() error {
 	var parts []statemachine.ColumnarPart
 	for _, p := range r.m.ColumnarParts() {
@@ -1083,11 +1063,11 @@ func (r *smRun) beginRewrite() error {
 	p := parts[r.src.IntN(len(parts))]
 	ti := r.slotOf(p.TableID)
 	t := r.tables[ti]
-	step, err := r.m.BeginRewrite(t.id, p.Hash)
+	v, err := r.m.Views().View()
 	if err != nil {
-		return fmt.Errorf("BeginRewrite: %w", err)
+		return err
 	}
-	r.steps[ti] = &smStep{step: step, cols: slices.Clone(t.schema), table: *t}
+	r.steps[ti] = &smStep{view: v, old: p.Hash, cols: slices.Clone(t.schema), table: *t}
 	r.note("begin a rewrite of %d of the file %x", t.id, p.Hash[:4])
 	return nil
 }
@@ -1097,21 +1077,58 @@ func (r *smRun) slotOf(id uint64) int {
 	return slices.IndexFunc(r.tables, func(t *smTable) bool { return t.id == id })
 }
 
-// build builds the files of the step s of the table ti from its View.
+// build builds the files of the step s of the table ti from its View. A
+// seal of a tenant whose purged rows a file holds fails as stale, and ends
+// the step.
 func (r *smRun) build(ti int, s *smStep) error {
 	t := &s.table
 	r.note("build the step of %d", t.id)
 	s.built = true
 	var err error
 	if s.seal {
-		s.parts, err = r.buildSeal(t, s)
+		s.build, err = s.view.BuildSeal(t.id, t.typeID, s.targets, s.cols, r.fill(t, s, false))
+		if s.purged {
+			delete(r.steps, ti)
+			if !errors.Is(err, statemachine.ErrProjectionStale) {
+				return errors.Join(fmt.Errorf("BuildSeal of a purged tenant = %w, want ErrProjectionStale", err), s.end())
+			}
+			r.cov.purgedBuilds++
+			return s.end()
+		}
 	} else {
-		s.parts, s.copied, err = r.buildRewrite(t, s)
+		s.build, err = s.view.BuildRewrite(t.id, t.typeID, s.old, s.cols, r.fill(t, s, r.fault == smFaultStaleRewrite))
 	}
-	if len(s.parts) > 1 {
+	if err != nil {
+		return err
+	}
+	if len(s.build.Parts()) > 1 {
 		r.cov.multiFile++
 	}
-	return err
+	return nil
+}
+
+// fill returns the function that fills a row of a build of the step s of
+// t from its value in the Table / State layer. wrong fills a wrong value
+// of each INT64 column that is not NULL, for the test of the test.
+func (r *smRun) fill(t *smTable, s *smStep, wrong bool) statemachine.RowFill {
+	return func(row *columnar.Row, key, value []byte) (bool, error) {
+		rowID, vals, err := decodeRow(value)
+		if err != nil {
+			return false, err
+		}
+		if rowID != row.RowID {
+			return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the build names %d", key, rowID, row.RowID)
+		}
+		row.KVBytes = uint32(len(value))
+		row.Values = slices.Grow(row.Values[:0], len(s.cols))[:len(s.cols)]
+		for j, c := range s.cols {
+			row.Values[j] = t.valueOf(vals, c)
+			if wrong && c.Kind == colpart.KindInt64 && !row.Values[j].Null {
+				row.Values[j].Int64++
+			}
+		}
+		return true, nil
+	}
 }
 
 // readRow reads the row pk of tn from v, and returns its Row ID and its
@@ -1137,114 +1154,6 @@ func (t *smTable) valueOf(vals map[uint64]columnar.Value, c columnar.Column) col
 	return t.defaults[c.ID]
 }
 
-// buildSeal builds the files of the seal s: the rows of each target tenant
-// after its watermark up to its target, as the View of s holds them.
-func (r *smRun) buildSeal(t *smTable, s *smStep) ([]columnar.PartInfo, error) {
-	v := s.step.View()
-	tenants := slices.SortedFunc(maps.Keys(s.target), func(a, b string) int { return cmp.Compare(s.enc[a], s.enc[b]) })
-	var rows []columnar.Row
-	for _, tn := range tenants {
-		wm, err := v.ColumnarWatermark(t.id, t.tenant(tn))
-		if err != nil {
-			return nil, err
-		}
-		if s.target[tn] <= wm.GetSealedRowId() {
-			continue
-		}
-		lower, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), wm.GetSealedRowId()+1)
-		if err != nil {
-			return nil, err
-		}
-		upper, err := keyspace.RowIdMapKey(t.id, t.tenant(tn), s.target[tn]+1)
-		if err != nil {
-			return nil, err
-		}
-		err = v.Scan(lower, upper, func(key, pk []byte) error {
-			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, t.typeID)
-			if err != nil {
-				return err
-			}
-			id, vals, value, found, err := readRow(v, t, tn, pk)
-			if err != nil || !found || id != rowID {
-				return fmt.Errorf("the Row ID %d of the primary key %q has the row %d (found %v): %w", rowID, pk, id, found, err)
-			}
-			row := columnar.Row{EncTenant: []byte(s.enc[tn]), RowID: rowID, PK: slices.Clone(pk), KVBytes: uint32(len(value)), Values: make([]columnar.Value, len(s.cols))}
-			for j, c := range s.cols {
-				row.Values[j] = t.valueOf(vals, c)
-			}
-			rows = append(rows, row)
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	i := 0
-	return s.step.Seal(s.cols, func(row *columnar.Row) (bool, error) {
-		if i == len(rows) {
-			return false, nil
-		}
-		*row = rows[i]
-		i++
-		return true, nil
-	})
-}
-
-// buildRewrite builds the files of the rewrite s: it leaves out the rows
-// that a purge deleted and the rows that are gone, reads each marked row
-// again from the View of s, and fills each value that the old file does not
-// hold from the View. It returns the marked rows that it read.
-func (r *smRun) buildRewrite(t *smTable, s *smStep) ([]columnar.PartInfo, map[string]*bitmap.RoaringBitmap, error) {
-	v := s.step.View()
-	copied := map[string]*bitmap.RoaringBitmap{}
-	wms := map[string]*internalv1.ColumnarWatermark{}
-	marks := map[string]*bitmap.RoaringBitmap{}
-	parts, err := s.step.Rewrite(s.cols, func(row *columnar.Row, present []bool) (bool, error) {
-		tn, err := t.tenantOfEnc(row.EncTenant)
-		if err != nil {
-			return false, err
-		}
-		if wms[tn] == nil {
-			if wms[tn], err = v.ColumnarWatermark(t.id, t.tenant(tn)); err != nil {
-				return false, err
-			}
-			if marks[tn], err = v.ColumnarMarks(t.id, t.tenant(tn)); err != nil {
-				return false, err
-			}
-		}
-		if row.RowID <= wms[tn].GetPurgedUpToRowId() {
-			return false, nil
-		}
-		marked := marks[tn].Contains(row.RowID)
-		if !marked && !slices.Contains(present, false) {
-			return true, nil
-		}
-		id, vals, _, found, err := readRow(v, t, tn, row.PK)
-		if err != nil {
-			return false, err
-		}
-		if marked {
-			enc := string(row.EncTenant)
-			if copied[enc] == nil {
-				copied[enc] = bitmap.NewRoaring()
-			}
-			copied[enc].Add(row.RowID)
-			if !found || id != row.RowID {
-				return false, nil
-			}
-		} else if !found || id != row.RowID {
-			return false, fmt.Errorf("the unmarked row %d of the tenant %q of a file is not in the state", row.RowID, tn)
-		}
-		for j, c := range s.cols {
-			if !present[j] || marked && r.fault != smFaultStaleRewrite {
-				row.Values[j] = t.valueOf(vals, c)
-			}
-		}
-		return true, nil
-	})
-	return parts, copied, err
-}
-
 // finish installs the step of the table ti when install is true and it
 // built its files, or aborts it.
 func (r *smRun) finish(ti int, install bool) error {
@@ -1256,17 +1165,24 @@ func (r *smRun) finish(ti int, install bool) error {
 	r.note("end the step of %d: install %v, stale %v", s.table.id, install && s.built, s.stale)
 	if !install || !s.built {
 		r.cov.aborts++
-		return s.step.Abort(s.parts)
+		return s.end()
 	}
-	err := s.step.Install(s.parts, s.copied)
+	var marks uint64
+	if !s.seal {
+		marks = r.lateMarks(&s.table, s.view)
+	}
+	err := errors.Join(r.m.InstallProjection(s.build), s.end())
 	switch {
-	case s.stale && errors.Is(err, statemachine.ErrStepStale):
+	case s.stale && errors.Is(err, statemachine.ErrProjectionStale):
 		r.cov.staleInstalls++
 		return nil
 	case s.stale:
-		return fmt.Errorf("Install of a step after a range deletion of its table = %w, want ErrStepStale", err)
+		return fmt.Errorf("InstallProjection of a build after a range deletion of rows = %w, want ErrProjectionStale", err)
 	case err != nil:
-		return fmt.Errorf("Install: %w", err)
+		return fmt.Errorf("InstallProjection: %w", err)
+	}
+	if marks > 0 && r.lateMarks(&s.table, nil) < marks {
+		r.cov.absorbed++
 	}
 	if s.seal {
 		r.cov.seals++
@@ -1413,17 +1329,27 @@ func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot
 	}
 	r.cov.overInstalls++
 	p := choice.Pick(r.src, parts)
-	step, err := m.BeginRewrite(p.TableID, p.Hash)
+	v, err := m.Views().View()
 	if err != nil {
-		return fmt.Errorf("BeginRewrite on the standby: %w", err)
+		return err
+	}
+	ti := r.slotOf(p.TableID)
+	if ti < 0 {
+		return errors.Join(fmt.Errorf("the standby has a file of the table %d, which the model does not have", p.TableID), v.Close())
+	}
+	t := r.tables[ti]
+	s := &smStep{view: v, cols: slices.Clone(t.schema), table: *t}
+	b, err := v.BuildRewrite(p.TableID, t.typeID, p.Hash, s.cols, r.fill(t, s, false))
+	if err != nil {
+		return errors.Join(fmt.Errorf("BuildRewrite on the standby: %w", err), v.Close())
 	}
 	w := testworkers.Start(1, func(int) error { return m.InstallSnapshot(snap) })
-	// The install made the step stale, and waits for its View.
+	// The install waits for the View of the build.
 	synctest.Wait()
-	stepErr := step.Install(nil, nil)
-	err = w.Wait()
-	if !errors.Is(stepErr, statemachine.ErrStepStale) {
-		err = errors.Join(err, fmt.Errorf("Install of a step during an install of a snapshot = %w, want ErrStepStale", stepErr))
+	err = v.Close()
+	err = errors.Join(err, w.Wait())
+	if installErr := m.InstallProjection(b); !errors.Is(installErr, statemachine.ErrProjectionStale) {
+		err = errors.Join(err, fmt.Errorf("InstallProjection of a build from before an install of a snapshot = %w, want ErrProjectionStale", installErr))
 	}
 	return err
 }
@@ -1461,11 +1387,11 @@ func (r *smRun) quiesce() error {
 			if due == nil {
 				break
 			}
-			step, err := r.m.BeginRewrite(t.id, due.Hash)
+			v, err := r.m.Views().View()
 			if err != nil {
-				return fmt.Errorf("BeginRewrite: %w", err)
+				return err
 			}
-			s := &smStep{step: step, cols: slices.Clone(t.schema), table: *t}
+			s := &smStep{view: v, old: due.Hash, cols: slices.Clone(t.schema), table: *t}
 			r.steps[ti] = s
 			if err := r.build(ti, s); err != nil {
 				return err
@@ -2059,6 +1985,9 @@ func (r *smRun) check() error {
 		return err
 	}
 	err = r.checkView("the last View", v, r.tables)
+	if err == nil {
+		err = r.checkCounts(v)
+	}
 	err = errors.Join(err, v.Close())
 	if err != nil {
 		return err
@@ -2070,7 +1999,7 @@ func (r *smRun) check() error {
 	}
 	for _, ti := range slices.Sorted(maps.Keys(r.steps)) {
 		s := r.steps[ti]
-		if err := filesOnDisk(r.fs, s.step.View(), []*smTable{&s.table}); err != nil {
+		if err := filesOnDisk(r.fs, s.view, []*smTable{&s.table}); err != nil {
 			return fmt.Errorf("the View of a step: %w", err)
 		}
 	}
@@ -2115,7 +2044,7 @@ func TestProjectionModel(t *testing.T) {
 		"insert": total.puts, "update": total.updates, "delete": total.deletes, "late insert": total.lateInserts,
 		"late insert of a sealed Row ID": total.lateSealed, "write during a step": total.midStepWrites,
 		"installed seal": total.seals, "installed rewrite": total.rewrites, "aborted step": total.aborts,
-		"stale install": total.staleInstalls, "stale BeginSeal": total.staleBegins, "BeginSeal of a purged tenant": total.purgedBegins,
+		"stale install": total.staleInstalls, "seal of a purged tenant": total.purgedBuilds, "rewrite that absorbed a late insert": total.absorbed,
 		"purge": total.purges, "truncate": total.truncates, "truncate of a tenant": total.tenantTruncates, "drop": total.drops,
 		"change of a definition": total.evolves, "held View": total.holds, "released View": total.releases,
 		"checkpoint": total.checkpoints, "open": total.reopens, "snapshot": total.snapshots, "failover": total.failovers,
@@ -2140,8 +2069,8 @@ func (c *smCoverage) add(o smCoverage) {
 	c.rewrites += o.rewrites
 	c.aborts += o.aborts
 	c.staleInstalls += o.staleInstalls
-	c.staleBegins += o.staleBegins
-	c.purgedBegins += o.purgedBegins
+	c.purgedBuilds += o.purgedBuilds
+	c.absorbed += o.absorbed
 	c.purges += o.purges
 	c.truncates += o.truncates
 	c.tenantTruncates += o.tenantTruncates
@@ -2252,4 +2181,101 @@ func FuzzProjectionModel(f *testing.F) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// lateMarks returns the number of the marks of t in v, or in a new View
+// when v is nil, that name a live row that a late insert wrote.
+func (r *smRun) lateMarks(t *smTable, v *statemachine.View) uint64 {
+	if v == nil {
+		var err error
+		if v, err = r.m.Views().View(); err != nil {
+			return 0
+		}
+		defer func() { _ = v.Close() }()
+	}
+	var n uint64
+	for _, tn := range t.tenants() {
+		marks, err := v.ColumnarMarks(t.id, t.tenant(tn))
+		if err != nil {
+			return 0
+		}
+		for pk, row := range t.rows[tn] {
+			if strings.HasPrefix(pk, "q") && marks.Contains(row.rowID) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// checkCounts checks the marked rows of each file in the state of v, the
+// state of the Machine: the marks of each tenant whose Row ID the claim of
+// the file holds. The claim of a file for a tenant is the Row IDs after the
+// highest Row ID of the tenant in the file before it, up to its own highest
+// Row ID of the tenant, and for the last file up to the watermark.
+func (r *smRun) checkCounts(v *statemachine.View) error {
+	metas := map[[32]byte]uint64{}
+	for _, p := range r.m.ColumnarParts() {
+		metas[p.Hash] = p.Meta.GetMarkedRows()
+	}
+	for _, t := range r.tables {
+		type span struct {
+			hash     [32]byte
+			min, max uint64
+		}
+		spans := map[string][]span{}
+		want := map[[32]byte]uint64{}
+		for _, p := range v.TableProjection(t.id).Parts() {
+			want[p.Hash()] = 0
+			byEnc := map[string]span{}
+			for rg := range p.RowGroups() {
+				for _, ts := range p.Tenants(rg) {
+					sp, ok := byEnc[string(ts.EncTenant)]
+					if !ok {
+						sp = span{hash: p.Hash(), min: ts.MinRowID, max: ts.MaxRowID}
+					}
+					sp.min, sp.max = min(sp.min, ts.MinRowID), max(sp.max, ts.MaxRowID)
+					byEnc[string(ts.EncTenant)] = sp
+				}
+			}
+			for enc, sp := range byEnc {
+				spans[enc] = append(spans[enc], sp)
+			}
+		}
+		for _, tn := range t.tenants() {
+			enc, err := t.encTenant(tn)
+			if err != nil {
+				return err
+			}
+			ss := spans[enc]
+			slices.SortFunc(ss, func(a, b span) int { return cmp.Compare(a.min, b.min) })
+			wm, err := v.ColumnarWatermark(t.id, t.tenant(tn))
+			if err != nil {
+				return err
+			}
+			marks, err := v.ColumnarMarks(t.id, t.tenant(tn))
+			if err != nil {
+				return err
+			}
+			for rowID := range marks.All() {
+				if rowID > wm.GetSealedRowId() {
+					return fmt.Errorf("the mark of the Row ID %d of %d/%q is above the watermark %d", rowID, t.id, tn, wm.GetSealedRowId())
+				}
+				if len(ss) == 0 || rowID > max(wm.GetSealedRowId(), ss[len(ss)-1].max) {
+					continue
+				}
+				i := slices.IndexFunc(ss, func(sp span) bool { return rowID <= sp.max })
+				if i < 0 {
+					i = len(ss) - 1
+				}
+				want[ss[i].hash]++
+			}
+		}
+		for h, n := range want {
+			if metas[h] != n {
+				return fmt.Errorf("the file %x of the table %d counts %d marked rows, and its claims hold %d marks", h[:4], t.id, metas[h], n)
+			}
+		}
+	}
+	return nil
 }

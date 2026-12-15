@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -26,10 +26,16 @@ import (
 
 // The steps of the Columnar Store run as one task of the executor, which
 // goes over the Data Shards of the node. So the node builds at most one
-// .cpart file at a time. Each step takes the turn of the KV Pool, as a step
-// of the storage engine that is not urgent does, so a step waits for the
-// pace of the bytes of the steps before it, and the flushes and the merges
-// of level 0 of the KV Stores go before it. On a shard, a step does one of
+// .cpart file at a time. A step builds its files from a View, with no lock
+// of the shard, and installs them under the lock of the apply of the shard,
+// so the goroutine that applies the entries is the one that changes the
+// State Machine. A rewrite that retires a file makes the checkpoint due, or
+// makes it at once while the disk is full, so that the flush of the Table /
+// State layer lets the file go, also when the shard applies no entry. Each
+// step takes the turn of the KV Pool, as a step of the storage engine that
+// is not urgent does, so a step waits for the pace of the bytes of the steps
+// before it, and the flushes and the merges of level 0 of the KV Stores go
+// before it. On a shard, a step does one of
 // these, in this order:
 //
 //   - A rewrite of a .cpart file that holds rows that a purge or a truncate
@@ -64,10 +70,6 @@ const (
 	columnarPassInterval = 10 * time.Second
 	smallPassInterval    = 100 * time.Millisecond
 )
-
-// columnarChunkRows is the number of rows that a seal reads from a View at a
-// time.
-const columnarChunkRows = 1024
 
 // columnarSteps is the task of the steps of the Columnar Store.
 type columnarSteps struct {
@@ -186,8 +188,11 @@ func (n *Node) columnarWork(ctx context.Context, sh *shardUnit) (written uint64,
 	if ctx.Err() != nil {
 		return 0, false, ctx.Err()
 	}
-	m := sh.machine
-	parts := m.ColumnarParts()
+	sh.colTurn <- struct{}{}
+	defer func() { <-sh.colTurn }()
+	sh.applyMu.Lock()
+	parts := sh.machine.ColumnarParts()
+	sh.applyMu.Unlock()
 	for _, p := range parts {
 		if p.OldestMarkMicros > 0 {
 			due := time.UnixMicro(p.OldestMarkMicros).Add(markRewriteAge)
@@ -197,7 +202,7 @@ func (n *Node) columnarWork(ctx context.Context, sh *shardUnit) (written uint64,
 		}
 	}
 	if p, ok := rewriteCandidate(parts, n.o.Clock.Now()); ok {
-		written, err = n.rewrite(m, p.TableID, p.Hash)
+		written, err = n.rewrite(sh, p.TableID, p.Hash)
 		n.columnar.rewriteBytes.Add(written)
 		return written, true, ignoreStale(err)
 	}
@@ -205,7 +210,7 @@ func (n *Node) columnarWork(ctx context.Context, sh *shardUnit) (written uint64,
 	if err != nil || full {
 		return 0, false, err
 	}
-	written, did, err = n.sealNext(m)
+	written, did, err = n.sealNext(sh)
 	n.columnar.sealBytes.Add(written)
 	return written, did, ignoreStale(err)
 }
@@ -213,10 +218,34 @@ func (n *Node) columnarWork(ctx context.Context, sh *shardUnit) (written uint64,
 // ignoreStale returns nil for an error of a step that a change of its table
 // made stale, and err otherwise.
 func ignoreStale(err error) error {
-	if errors.Is(err, statemachine.ErrStepStale) {
+	if errors.Is(err, statemachine.ErrProjectionStale) {
 		return nil
 	}
 	return err
+}
+
+// install installs the files of the build b on the shard sh, under the lock
+// of the apply of the shard, and closes the View of b, v. A rewrite that
+// retired a file makes the checkpoint due, and makes it at once while the
+// disk is full, so that the rewrite frees its space.
+func (n *Node) install(sh *shardUnit, v *statemachine.View, b *statemachine.ProjectionBuild) error {
+	if fn := n.afterBuild.Load(); fn != nil {
+		(*fn)(sh)
+	}
+	sh.applyMu.Lock()
+	err := sh.machine.InstallProjection(b)
+	pending := sh.machine.HasPendingRetired()
+	sh.applyMu.Unlock()
+	err = errors.Join(err, v.Close())
+	if err != nil || !pending {
+		return err
+	}
+	full, err := n.diskFull(sh)
+	if err != nil || full {
+		return errors.Join(err, n.checkpoint())
+	}
+	n.setDue()
+	return nil
 }
 
 // rewriteCandidate returns the first file of parts that needs a rewrite at
@@ -346,46 +375,74 @@ type sealTenant struct {
 	from, to uint64
 }
 
-// sealNext seals the first table of the shard of m that has enough unsealed
-// live rows, and returns the bytes of its files.
-func (n *Node) sealNext(m *statemachine.Machine) (uint64, bool, error) {
-	v, basis, err := m.SealView()
+// sealNext seals the first table of the shard sh that has enough unsealed
+// live rows, and returns the bytes of its files. It tracks the projection of
+// the table before the View of the seal, so that the install reads only the
+// rows that changed after the View. The entries can change the table between
+// the View that chose it and the View of the seal, so the seal reads the
+// definition of the table from its own View.
+func (n *Node) sealNext(sh *shardUnit) (uint64, bool, error) {
+	m := sh.machine
+	chosen, err := n.sealable(m)
+	if err != nil || chosen == nil {
+		return 0, false, err
+	}
+	n.beforeStepView(sh)
+	id, typeID := uint64(chosen.ID), chosen.TenantTypeID()
+	sh.applyMu.Lock()
+	tracked, err := m.TrackProjection(id, typeID)
+	sh.applyMu.Unlock()
+	if err != nil || !tracked {
+		return 0, false, err
+	}
+	v, err := m.Views().View()
 	if err != nil {
 		return 0, false, err
 	}
-	defs, err := tablesOf(v)
-	var def *catalog.Table
-	var tenants []sealTenant
-	for _, d := range defs {
-		if err != nil {
-			break
-		}
-		if tenants, err = sealable(v, d, n.columnar.sealRows); err == nil && tenants != nil {
-			def = d
-			break
-		}
+	def, err := stepTableDef(v, id)
+	if err != nil {
+		return 0, false, errors.Join(err, v.Close())
 	}
-	err = errors.Join(err, v.Close())
-	if err != nil || def == nil {
-		return 0, false, err
+	tenants, err := sealable(v, def, n.columnar.sealRows)
+	if err != nil || tenants == nil {
+		return 0, false, errors.Join(err, v.Close())
 	}
 	targets := make([]statemachine.SealTarget, len(tenants))
 	for i, tn := range tenants {
 		targets[i] = statemachine.SealTarget{Tenant: tn.tenant, RowID: tn.to}
 	}
-	step, err := m.BeginSeal(basis, uint64(def.ID), def.TenantTypeID(), targets)
+	cols, pos := projected(def)
+	b, err := v.BuildSeal(id, typeID, targets, cols, sealFill(def, cols, pos))
 	if err != nil {
-		return 0, false, err
-	}
-	parts, err := n.buildSeal(step, def, tenants)
-	if err != nil {
-		return 0, true, errors.Join(err, step.Abort(parts))
+		return 0, true, errors.Join(err, v.Close())
 	}
 	var written uint64
-	for _, p := range parts {
+	for _, p := range b.Parts() {
 		written += p.SizeBytes
 	}
-	return written, true, step.Install(parts, nil)
+	return written, true, n.install(sh, v, b)
+}
+
+// sealable returns the first table of the shard of m that has enough
+// unsealed live rows, or nil.
+func (n *Node) sealable(m *statemachine.Machine) (*catalog.Table, error) {
+	v, err := m.Views().View()
+	if err != nil {
+		return nil, err
+	}
+	defs, err := tablesOf(v)
+	var def *catalog.Table
+	for _, d := range defs {
+		if err != nil {
+			break
+		}
+		var tenants []sealTenant
+		if tenants, err = sealable(v, d, n.columnar.sealRows); err == nil && tenants != nil {
+			def = d
+			break
+		}
+	}
+	return def, errors.Join(err, v.Close())
 }
 
 // tablesOf returns the tables of the catalog of v that are not SHARED, in
@@ -469,212 +526,102 @@ func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]seal
 	return nil, nil
 }
 
-// buildSeal writes the rows of the tenants of def from the View of step
-// into new files.
-func (n *Node) buildSeal(step *statemachine.ColumnarStep, def *catalog.Table, tenants []sealTenant) ([]columnar.PartInfo, error) {
-	v := step.View()
-	id := uint64(def.ID)
-	cols, pos := projected(def)
-	tbl := access.Prepare(catalog.TableRef{Def: def})
-	type pending struct {
-		rowID   uint64
-		key     []byte
-		enc     []byte
-		pkStart int
-	}
-	var buf []pending
-	ti, at := 0, uint64(0)
-	if len(tenants) > 0 {
-		at = tenants[0].from
-	}
-	dropNext := defectOn(defectSealDropsARow)
+// sealFill returns the function that fills a row of a seal of the table
+// def with the columns cols at the positions pos.
+func sealFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine.RowFill {
+	fill := rowFill(def, cols, pos)
 	seq := sealCount.Add(1)
-	// load reads the next rows of the row ID map of the tenant ti after
-	// the Row ID at.
-	load := func() error {
-		if len(buf) == 0 && step.Stale() {
-			return statemachine.ErrStepStale
-		}
-		for len(buf) == 0 && ti < len(tenants) {
-			tn := tenants[ti]
-			prefix, err := keyspace.TableRowPrefix(id, tn.tenant)
-			if err != nil {
-				return err
-			}
-			lower, err := keyspace.RowIdMapKey(id, tn.tenant, at+1)
-			if err != nil {
-				return err
-			}
-			end, err := keyspace.RowIdMapKey(id, tn.tenant, tn.to+1)
-			if err != nil {
-				return err
-			}
-			err = v.Scan(lower, end, func(key, pk []byte) error {
-				_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, def.TenantTypeID())
-				if err != nil {
-					return err
-				}
-				at = rowID
-				rowKey := append(slices.Clip(prefix), pk...)
-				buf = append(buf, pending{rowID: rowID, key: rowKey, enc: prefix[len(keyspace.TableRowGroupSpan(id).Start):], pkStart: len(prefix)})
-				if len(buf) >= columnarChunkRows {
-					return errEnough
-				}
-				return nil
-			})
-			if err != nil && !errors.Is(err, errEnough) {
-				return err
-			}
-			if !errors.Is(err, errEnough) {
-				ti++
-				if ti < len(tenants) {
-					at = tenants[ti].from
-				}
-				dropNext = defectOn(defectSealDropsARow)
-			}
-		}
-		return nil
-	}
-	next := func(r *columnar.Row) (bool, error) {
-		for {
-			if err := load(); err != nil {
-				return false, err
-			}
-			if len(buf) == 0 {
-				return false, nil
-			}
-			p := buf[0]
-			buf = buf[1:]
-			value, found, err := v.Get(p.key)
-			if err != nil {
-				return false, err
-			}
-			if !found {
-				return false, fmt.Errorf("seal the table %d: the row ID map names the row %d, whose key %x has no row", id, p.rowID, p.key)
-			}
-			if dropNext {
-				dropNext = false
-				continue
-			}
-			row, _, err := tbl.DecodeRowWithID(p.key, value)
-			if err != nil {
-				return false, err
-			}
-			r.EncTenant, r.RowID, r.PK = p.enc, p.rowID, p.key[p.pkStart:]
-			r.KVBytes = uint32(access.RowMemorySize(len(p.key)+len(value), row))
-			if defectOn(defectNonDeterministicBytes) {
-				r.KVBytes = seq
-			}
-			return true, fill(r, cols, pos, row)
-		}
-	}
-	return step.Seal(cols, next)
-}
-
-// rewriteTenant is what a rewrite knows of a tenant of its file.
-type rewriteTenant struct {
-	prefix []byte
-	purged uint64
-	marks  *bitmap.RoaringBitmap
-}
-
-// rewrite rewrites the file hash of the table tableID on the shard of m,
-// and returns the bytes of its new files.
-func (n *Node) rewrite(m *statemachine.Machine, tableID uint64, hash [sha256.Size]byte) (uint64, error) {
-	step, err := m.BeginRewrite(tableID, hash)
-	if err != nil {
-		return 0, err
-	}
-	v := step.View()
-	value, found, err := v.Get(keyspace.DescriptorKey(tableID))
-	if err == nil && !found {
-		err = fmt.Errorf("rewrite a file of the table %d: the table has no descriptor", tableID)
-	}
-	var def *catalog.Table
-	if err == nil {
-		var d catalog.Descriptor
-		if d, err = catalog.DecodeDescriptor(catalog.ObjectID(tableID), value); err == nil {
-			var ok bool
-			if def, ok = d.(*catalog.Table); !ok {
-				err = fmt.Errorf("rewrite a file of the table %d: the descriptor is not of a table", tableID)
-			}
-		}
-	}
-	if err != nil {
-		return 0, errors.Join(err, step.Abort(nil))
-	}
-	cols, pos := projected(def)
-	tbl := access.Prepare(catalog.TableRef{Def: def})
-	tenants := map[string]*rewriteTenant{}
-	copied := map[string]*bitmap.RoaringBitmap{}
-	tenantOf := func(enc []byte) (*rewriteTenant, error) {
-		if t := tenants[string(enc)]; t != nil {
-			return t, nil
-		}
-		prefix := append(slices.Clip(keyspace.TableRowGroupSpan(tableID).Start), enc...)
-		_, tn, _, err := keyspace.DecodeTableRowPrefix(prefix, def.TenantTypeID())
-		if err != nil {
-			return nil, err
-		}
-		wm, err := v.ColumnarWatermark(tableID, tn)
-		if err != nil {
-			return nil, err
-		}
-		marks, err := v.ColumnarMarks(tableID, tn)
-		if err != nil {
-			return nil, err
-		}
-		t := &rewriteTenant{prefix: prefix, purged: wm.GetPurgedUpToRowId(), marks: marks}
-		tenants[string(enc)] = t
-		return t, nil
-	}
-	keep := func(r *columnar.Row, present []bool) (bool, error) {
-		t, err := tenantOf(r.EncTenant)
-		if err != nil {
-			return false, err
-		}
-		if r.RowID <= t.purged {
+	var last []byte
+	return func(r *columnar.Row, key, value []byte) (bool, error) {
+		first := last == nil || !bytes.Equal(last, r.EncTenant)
+		last = append(last[:0], r.EncTenant...)
+		if first && defectOn(defectSealDropsARow) {
 			return false, nil
 		}
-		marked := t.marks.Contains(r.RowID)
-		if marked {
-			c := copied[string(r.EncTenant)]
-			if c == nil {
-				c = bitmap.NewRoaring()
-				copied[string(r.EncTenant)] = c
-			}
-			c.Add(r.RowID)
+		keep, err := fill(r, key, value)
+		if defectOn(defectNonDeterministicBytes) {
+			r.KVBytes = seq
 		}
-		if !marked && !slices.Contains(present, false) {
-			return true, nil
-		}
-		key := append(slices.Clip(t.prefix), r.PK...)
-		value, found, err := v.Get(key)
-		if err != nil || !found {
-			return false, err
-		}
+		return keep, err
+	}
+}
+
+// rowFill returns the function that fills a row of a build of the table
+// def with the columns cols at the positions pos, from its key and value.
+func rowFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine.RowFill {
+	tbl := access.Prepare(catalog.TableRef{Def: def})
+	return func(r *columnar.Row, key, value []byte) (bool, error) {
 		row, rowID, err := tbl.DecodeRowWithID(key, value)
 		if err != nil {
 			return false, err
 		}
 		if rowID != r.RowID {
-			return false, nil
+			return false, fmt.Errorf("the row of the key %x has the Row ID %d, and the row ID map names %d", key, rowID, r.RowID)
 		}
 		r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
 		return true, fill(r, cols, pos, row)
 	}
-	parts, err := step.Rewrite(cols, keep)
-	if err != nil && defectOn(defectReadSkipsChecksums) && errors.Is(err, diskerr.ErrDataCorrupted) {
-		parts, err = nil, nil
-	}
+}
+
+// rewrite rewrites the file hash of the table tableID on the shard sh, and
+// returns the bytes of its new files.
+func (n *Node) rewrite(sh *shardUnit, tableID uint64, hash [sha256.Size]byte) (uint64, error) {
+	n.beforeStepView(sh)
+	v, err := sh.machine.Views().View()
 	if err != nil {
-		return 0, errors.Join(err, step.Abort(parts))
+		return 0, err
+	}
+	def, err := stepTableDef(v, tableID)
+	if err != nil {
+		return 0, errors.Join(err, v.Close())
+	}
+	cols, pos := projected(def)
+	b, err := v.BuildRewrite(tableID, def.TenantTypeID(), hash, cols, rowFill(def, cols, pos))
+	if err != nil {
+		return 0, errors.Join(err, v.Close())
 	}
 	var written uint64
-	for _, p := range parts {
+	for _, p := range b.Parts() {
 		written += p.SizeBytes
 	}
-	return written, step.Install(parts, copied)
+	return written, n.install(sh, v, b)
+}
+
+// beforeStepView runs the hook beforeView of n, when a test set it.
+func (n *Node) beforeStepView(sh *shardUnit) {
+	if fn := n.beforeView.Load(); fn != nil {
+		(*fn)(sh)
+	}
+}
+
+// stepTableDef returns the definition of the table tableID in the state of
+// v, for a step of the Columnar Store. It fails with
+// statemachine.ErrProjectionStale when the state has no table tableID: a
+// DROP TABLE came after the step chose its work.
+func stepTableDef(v *statemachine.View, tableID uint64) (*catalog.Table, error) {
+	def, found, err := tableDef(v, tableID)
+	if err == nil && !found {
+		err = fmt.Errorf("the table %d has no descriptor: %w", tableID, statemachine.ErrProjectionStale)
+	}
+	return def, err
+}
+
+// tableDef returns the definition of the table tableID in the state of v,
+// and false when the state has no descriptor of it.
+func tableDef(v *statemachine.View, tableID uint64) (*catalog.Table, bool, error) {
+	value, found, err := v.Get(keyspace.DescriptorKey(tableID))
+	if err != nil || !found {
+		return nil, false, err
+	}
+	d, err := catalog.DecodeDescriptor(catalog.ObjectID(tableID), value)
+	if err != nil {
+		return nil, false, err
+	}
+	def, ok := d.(*catalog.Table)
+	if !ok {
+		return nil, false, fmt.Errorf("the descriptor of the object %d is not of a table", tableID)
+	}
+	return def, true, nil
 }
 
 // onColumnarCorrupt returns the function that the Columnar Stores of the

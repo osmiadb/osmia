@@ -764,6 +764,8 @@ func (qr *queryRun) givenBefore(e syntax.Expr) bool {
 // the rows rel: sorted, without the values of ORDER BY after the columns of
 // the result. Without ORDER BY, LIMIT marks the rows as any of them. A
 // UNION whose ORDER BY names no column of the result fails only with LIMIT.
+// The rows of a query that fails are not sorted: a value that failed has
+// no order.
 func (qr *queryRun) cut(q *syntax.Query, rel relation) (relation, error) {
 	n := -1
 	if q.Limit != nil {
@@ -782,6 +784,9 @@ func (qr *queryRun) cut(q *syntax.Query, rel relation) (relation, error) {
 		return rel, nil
 	case qb.orderErr != nil:
 		return relation{}, qb.orderErr
+	case !rel.ok:
+		rel.rows = columnsOf(rel.rows, len(rel.cols))
+		return rel, nil
 	}
 	rows, order, err := sortRelation(qb.order, rel.rows)
 	if err != nil {
@@ -797,12 +802,18 @@ func (qr *queryRun) cut(q *syntax.Query, rel relation) (relation, error) {
 	for i := 1; i < len(rows); i++ {
 		rel.tied = rel.tied || order(rows[i-1], rows[i]) == 0
 	}
-	w := len(rel.cols)
-	for i, row := range rows {
-		rows[i] = row[:w:w]
-	}
-	rel.rows = rows
+	rel.rows = columnsOf(rows, len(rel.cols))
 	return rel, nil
+}
+
+// columnsOf returns the rows without the values of ORDER BY after their
+// first w values, the columns of the result.
+func columnsOf(rows [][]Value, w int) [][]Value {
+	out := make([][]Value, len(rows))
+	for i, row := range rows {
+		out[i] = row[:w:w]
+	}
+	return out
 }
 
 // sortRelation returns the rows in the order of the keys, and the order of

@@ -110,10 +110,14 @@ type queryBind struct {
 // the result, whether it sorts in the descending order, and whether NULL
 // comes first. A position from the number of the columns of the result is
 // that of an expression that is no column of the result, which the rows of
-// the query carry after their columns until it sorts them.
+// the query carry after their columns until it sorts them. expr is the
+// expression of its value in the level of the items of the SELECT: the
+// expression of the item that a name alone names, or the item of ORDER BY.
+// It is nil in a UNION, whose items name columns of the result.
 type sortKey struct {
 	pos              int
 	desc, nullsFirst bool
+	expr             syntax.Expr
 }
 
 // selectBind is the binding of a SELECT part: its FROM item, the columns of
@@ -231,7 +235,7 @@ func Bind(cat *Catalog, s syntax.Statement, params []Value) (*Bound, error) {
 
 // bind binds the statement s with the parameters params against cat.
 func bind(cat *Catalog, s syntax.Statement, params []Value) (*Bound, error) {
-	bd := &binder{cat: cat, seen: map[catalog.ObjectID]bool{}}
+	bd := &binder{cat: cat, seen: map[catalog.ObjectID]bool{}, folds: map[*syntax.Fold]*fieldTrack{}}
 	bd.b = &Bound{
 		stmt: s, cat: cat, params: params,
 		refs: map[*syntax.ColumnRef]*colRef{}, steps: map[*syntax.Step]*stepBind{}, keys: map[syntax.Expr]int{},
@@ -268,6 +272,9 @@ type binder struct {
 	// unnestTypes are the types of the columns of an INSERT ... SELECT whose
 	// unnest in FROM gives its columns no types.
 	unnestTypes []types.Type
+	// folds holds the column whose value each bound Fold reads, when it
+	// reads one.
+	folds map[*syntax.Fold]*fieldTrack
 }
 
 // read notes that the statement reads the table id.
@@ -449,9 +456,15 @@ func (bd *binder) orderKeys(q *syntax.Query, qb *queryBind, items []*syntax.Orde
 // selectSortKey returns the key of the item o of ORDER BY of a query whose
 // one SELECT part s has the binding sb and the level sc of its items.
 func (bd *binder) selectSortKey(o *syntax.OrderItem, s *syntax.Select, sb *selectBind, sc *scope) (sortKey, error) {
-	k := sortKey{pos: -1, desc: o.Desc, nullsFirst: nullsFirst(o)}
+	k := sortKey{pos: -1, desc: o.Desc, nullsFirst: nullsFirst(o), expr: o.Expr}
 	if ref, ok := o.Expr.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 {
-		k.pos = aliasColumn(s, sb, ref.Parts[0].Name)
+		k.pos = itemColumns(s, sb, func(it *syntax.SelectItem, _ int) bool {
+			if it.Alias != nil && it.Alias.Name == ref.Parts[0].Name {
+				k.expr = it.Expr
+				return true
+			}
+			return false
+		})
 	}
 	if k.pos >= 0 {
 		return k, nil
@@ -486,12 +499,6 @@ func itemColumns(s *syntax.Select, sb *selectBind, visit func(it *syntax.SelectI
 		col++
 	}
 	return -1
-}
-
-// aliasColumn returns the position in the result of the binding sb of the
-// first item of the SELECT s with the name after AS, or -1.
-func aliasColumn(s *syntax.Select, sb *selectBind, name string) int {
-	return itemColumns(s, sb, func(it *syntax.SelectItem, _ int) bool { return it.Alias != nil && it.Alias.Name == name })
 }
 
 // sameColumn returns the position of the column of the result of the
@@ -1053,7 +1060,8 @@ func (bd *binder) bindColumnRef(e *syntax.ColumnRef, sc *scope, items []*syntax.
 // bindFold binds the Fold e in the level sc. A projection right after a
 // column reference ends the path of the reference. A step .name or .(...)
 // after another operand reads the fields of the static type of the
-// operand so far.
+// operand so far, and names the fields of the column that the operand
+// reads: a column reference, a Fold, or a key of GROUP BY of one.
 func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 	steps := e.Steps
 	var cur types.Type
@@ -1068,8 +1076,8 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 		tr = bd.trackColumn(ref, sc)
 	} else if err := bd.bindExpr(e.First, sc); err != nil {
 		return err
-	} else if ref, ok := e.First.(*syntax.ColumnRef); ok && bd.b.refs[ref] != nil {
-		tr = bd.trackColumn(ref, sc)
+	} else {
+		tr = bd.track(e.First, sc)
 	}
 	for k, s := range steps {
 		// The operators of arithmetic take the default.
@@ -1126,73 +1134,108 @@ func (bd *binder) bindFold(e *syntax.Fold, sc *scope) error {
 			known, tr = false, nil
 		}
 	}
+	bd.folds[e] = tr
 	return nil
 }
 
 // fieldTrack is the column of a table whose value a Fold reads, and the IDs
 // of the fields of its value so far, through the elements of Arrays and the
-// values of Maps. proj, when it is not nil, is the projection of a Struct
-// whose fields the next step reads.
+// values of Maps. When proj is not nil, the value is the projection proj,
+// whose fields the next step reads: of the row of the table of proj, or of
+// the value of base.
 type fieldTrack struct {
 	t    *catalog.Table
 	pos  int
 	ids  []types.FieldID
 	proj *projection
+	base *fieldTrack
+}
+
+// track returns the column whose value the bound expression e in the level
+// sc reads: a column reference, a Fold, or the key of GROUP BY of one that
+// e reads. It returns nil for another expression.
+func (bd *binder) track(e syntax.Expr, sc *scope) *fieldTrack {
+	if k, ok := bd.b.keys[e]; ok && sc != nil && sc.grouping {
+		e, sc = sc.keys[k].expr, &scope{items: sc.items, outer: sc.outer, ctes: sc.ctes}
+	}
+	switch e := e.(type) {
+	case *syntax.ColumnRef:
+		if bd.b.refs[e] != nil {
+			return bd.trackColumn(e, sc)
+		}
+	case *syntax.Fold:
+		return bd.folds[e]
+	}
+	return nil
 }
 
 // trackColumn returns the column whose value the bound column reference e
-// in the level sc reads, or nil when it reads no column of a table as a
-// whole, or a projection of the row of a table.
+// in the level sc reads.
 func (bd *binder) trackColumn(e *syntax.ColumnRef, sc *scope) *fieldTrack {
 	cr := bd.b.refs[e]
 	l := sc
 	for range cr.up {
 		l = l.outer
 	}
-	p := cr.path
-	tr := &fieldTrack{ids: slices.Clone(p.fieldIDs)}
+	return trackPath(l.items[cr.item].def, cr.path)
+}
+
+// trackPath returns the column whose value the path p from a row of the
+// table def reads, with the projection at its end.
+func trackPath(def *catalog.Table, p *path) *fieldTrack {
+	var tr *fieldTrack
 	switch {
 	case p.col >= 0:
-		tr.t, tr.pos = l.items[cr.item].def, p.col
+		tr = &fieldTrack{t: def, pos: p.col, ids: slices.Clone(p.fieldIDs)}
 	case p.last >= 0:
-		tr.t, tr.pos = p.hops[len(p.hops)-1].target, p.last
+		tr = &fieldTrack{t: p.hops[len(p.hops)-1].target, pos: p.last, ids: slices.Clone(p.fieldIDs)}
 	default:
-		return nil
+		// A projection of the row of the last target.
+		return &fieldTrack{proj: p.proj}
 	}
-	if p.proj != nil && p.proj.table == nil {
-		tr.proj = p.proj
+	if p.proj != nil {
+		return &fieldTrack{proj: p.proj, base: tr}
 	}
 	return tr
 }
 
 // trackField returns the column of tr after the step to the field at
-// position at of the ID id: the fields of an item of the projection of tr,
-// or the field id. It returns nil for a field that no catalog defines.
+// position at of the ID id: the item at of the projection of tr, or the
+// field id. It returns nil for a field that no catalog defines.
 func (bd *binder) trackField(tr *fieldTrack, at int, id types.FieldID) *fieldTrack {
 	switch {
 	case tr == nil:
 		return nil
+	case tr.proj != nil && tr.proj.table != nil:
+		return trackPath(tr.proj.table, tr.proj.items[at].path)
 	case tr.proj != nil:
 		it := tr.proj.items[at]
-		tr = &fieldTrack{t: tr.t, pos: tr.pos, ids: append(slices.Clone(tr.ids), it.fieldIDs...), proj: it.sub}
+		cur := tr.base
+		for i, f := range it.fields {
+			cur = bd.trackField(cur, f, it.fieldIDs[i])
+		}
+		if it.sub != nil {
+			cur = bd.trackProjection(cur, it.sub)
+		}
+		return cur
 	case id != 0:
 		tr = &fieldTrack{t: tr.t, pos: tr.pos, ids: append(slices.Clone(tr.ids), id)}
-	default:
-		return nil
+		bd.nameFields(tr.t, tr.pos, tr.ids)
+		return tr
 	}
-	bd.nameFields(tr.t, tr.pos, tr.ids)
-	return tr
+	return nil
 }
 
 // trackProjection returns the column of tr after the projection proj of its
-// value, whose items name fields of it. It returns nil after a projection of
-// a projection.
+// value, and notes the fields that the items of proj name.
 func (bd *binder) trackProjection(tr *fieldTrack, proj *projection) *fieldTrack {
-	if tr == nil || tr.proj != nil {
+	if tr == nil {
 		return nil
 	}
-	bd.nameProjection(tr.t, tr.pos, tr.ids, proj)
-	return &fieldTrack{t: tr.t, pos: tr.pos, ids: tr.ids, proj: proj}
+	for i := range proj.items {
+		bd.trackField(&fieldTrack{proj: proj, base: tr}, i, 0)
+	}
+	return &fieldTrack{proj: proj, base: tr}
 }
 
 // foldType returns the static type of the Fold e up to its step n: the type

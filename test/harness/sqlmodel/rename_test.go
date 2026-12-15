@@ -276,7 +276,7 @@ func TestUnparseGivesTheKeysOfGroupByAndNotTheirAliases(t *testing.T) {
 	checkUnparse(t, snap, cur, state(t, cur), "SELECT k AS w, count(*) AS n FROM t GROUP BY w HAVING w > 0 ORDER BY w", nil,
 		`SELECT "k" AS "w", count(*) AS "n" FROM "u" AS "t" GROUP BY "k" HAVING "k" > 0 ORDER BY "w" NULLS LAST`)
 	checkUnparse(t, snap, cur, state(t, cur), "SELECT k + 1 AS w, count(*) AS n FROM t GROUP BY w HAVING w > 1 ORDER BY w", nil,
-		`SELECT "k" + 1 AS "w", count(*) AS "n" FROM "u" AS "t" GROUP BY "k" + 1 HAVING "k" + 1 > 1 ORDER BY "w" NULLS LAST`)
+		`SELECT "k" + 1 AS "w", count(*) AS "n" FROM "u" AS "t" GROUP BY "k" + 1 HAVING ("k" + 1) > 1 ORDER BY "w" NULLS LAST`)
 }
 
 // withKK returns the renamed catalog of snap after RENAME COLUMN k TO kk.

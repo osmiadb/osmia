@@ -25,12 +25,12 @@ import (
 // name of the snapshot, so that the references keep their qualifiers, but
 // for the namespace public, which a FROM item with AS does not have; GROUP
 // BY and HAVING give the expressions of the keys of GROUP BY, and not the
-// names of the items of the SELECT; and ORDER BY names the columns of the
-// result, or gives an expression that is no column of the result with the
-// qualifier of each column, so that no name of the result hides a column of
-// the catalog. Unparse prints the tree, so a string literal, a keyword, an
-// alias, or the name of a query of WITH that is equal to an old name stays
-// as it is.
+// names of the items of the SELECT; and ORDER BY names a column of the
+// result whose name no column before it has, or else gives its expression,
+// with the qualifier of each column that it names alone, so that no name of
+// the result hides a column of the catalog or another column of the result.
+// Unparse prints the tree, so a string literal, a keyword, an alias, or the
+// name of a query of WITH that is equal to an old name stays as it is.
 //
 // Unparse fails with an error that wraps errNoTable or errNoColumn when cat
 // has no object of an ID of the binding: a table, a column, a link, or a
@@ -327,8 +327,20 @@ func atomic(e syntax.Expr) bool {
 	return false
 }
 
-// operand prints e, in parentheses when it is not atomic.
+// key returns the key of GROUP BY that the expression e in the level sc
+// reads, with the level of the FROM items that the key reads, or e and sc
+// when e reads no key.
+func (u *unparser) key(e syntax.Expr, sc *uscope) (syntax.Expr, *uscope) {
+	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
+		return sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer}
+	}
+	return e, sc
+}
+
+// operand prints e, in parentheses when it, or the key of GROUP BY that it
+// reads, is not atomic.
 func (u *unparser) operand(e syntax.Expr, sc *uscope) {
+	e, sc = u.key(e, sc)
 	if atomic(e) {
 		u.expr(e, sc)
 		return
@@ -355,10 +367,7 @@ var typedNames = map[syntax.TypeKind]string{
 
 // expr prints the expression e in the level sc.
 func (u *unparser) expr(e syntax.Expr, sc *uscope) {
-	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
-		u.expr(sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer})
-		return
-	}
+	e, sc = u.key(e, sc)
 	switch e := e.(type) {
 	case *syntax.Literal:
 		switch e.Kind {
@@ -516,9 +525,10 @@ func (u *unparser) exprs(es []syntax.Expr, sc *uscope) {
 	}
 }
 
-// fold prints the Fold e. It follows the type in cat of the value so far,
-// so that a step .name or .(...) names the fields of cat.
-func (u *unparser) fold(e *syntax.Fold, sc *uscope) {
+// fold prints the Fold e, and returns the type in cat of its value, or the
+// zero Type when it does not know it. It follows the type in cat of the
+// value so far, so that a step .name or .(...) names the fields of cat.
+func (u *unparser) fold(e *syntax.Fold, sc *uscope) types.Type {
 	steps := e.Steps
 	var cur types.Type
 	if ref, ok := e.First.(*syntax.ColumnRef); ok && len(steps) > 0 && steps[0].Op == syntax.OpProject && u.b.steps[&e.Steps[0]] == nil {
@@ -532,7 +542,7 @@ func (u *unparser) fold(e *syntax.Fold, sc *uscope) {
 		sb := u.b.steps[at]
 		if (s.Op == syntax.OpField || s.Op == syntax.OpProject) && sb == nil {
 			u.fail(errors.New("a step .name or .(...) of a Fold has no binding"))
-			return
+			return types.Type{}
 		}
 		// The operators of arithmetic take the default.
 		//exhaustive:ignore
@@ -562,17 +572,22 @@ func (u *unparser) fold(e *syntax.Fold, sc *uscope) {
 			cur = types.Type{}
 		}
 	}
+	return cur
 }
 
 // typedOperand prints e as an operand in the level sc, and returns the type
-// in cat of a column reference, or of the key of GROUP BY that e reads,
-// and the zero Type for another expression.
+// in cat of a column reference or of a Fold, or of the key of GROUP BY that
+// e reads, and the zero Type for another expression.
 func (u *unparser) typedOperand(e syntax.Expr, sc *uscope) types.Type {
-	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
-		e, sc = sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer}
-	}
-	if ref, ok := e.(*syntax.ColumnRef); ok {
-		return u.columnRef(ref, sc)
+	e, sc = u.key(e, sc)
+	switch e := e.(type) {
+	case *syntax.ColumnRef:
+		return u.columnRef(e, sc)
+	case *syntax.Fold:
+		u.w("(")
+		t := u.fold(e, sc)
+		u.w(")")
+		return t
 	}
 	u.operand(e, sc)
 	return types.Type{}
@@ -677,7 +692,7 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 	}
 	if len(q.OrderBy) > 0 {
 		u.w(" ORDER BY ")
-		u.orderItems(q.OrderBy, qb.order, qb.cols, items)
+		u.orderItems(qb.order, qb.cols, items)
 	}
 	if sw := q.OrderSwitch; sw != nil {
 		u.w(" ORDER BY SWITCH $", sw.Param.Name)
@@ -686,7 +701,7 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 		}
 		for i, br := range sw.Branches {
 			u.w(" WHEN ", quoteString(br.Label.Text), " THEN ")
-			u.orderItems(br.OrderBy, qb.branches[i], qb.cols, items)
+			u.orderItems(qb.branches[i], qb.cols, items)
 		}
 		u.w(" END")
 	}
@@ -698,18 +713,19 @@ func (u *unparser) query(q *syntax.Query, outer *uscope) {
 
 // orderItems prints the items of ORDER BY with the keys keys of a query
 // whose result has the columns cols, and whose first SELECT part has its
-// items in the level sc. A key of a column of the result names it, and
-// another key gives its expression.
-func (u *unparser) orderItems(items []*syntax.OrderItem, keys []sortKey, cols []catalog.Column, sc *uscope) {
-	for i, o := range items {
+// items in the level sc. A key of a column of the result names it when the
+// name is of no column before it: the server reads a name alone as the
+// first item of the SELECT with that name after AS, and the text gives
+// each named item AS. Another key gives its expression.
+func (u *unparser) orderItems(keys []sortKey, cols []catalog.Column, sc *uscope) {
+	for i, k := range keys {
 		if i > 0 {
 			u.w(", ")
 		}
-		k := keys[i]
-		if k.pos < len(cols) {
+		if k.pos < len(cols) && slices.IndexFunc(cols, func(c catalog.Column) bool { return c.Name == cols[k.pos].Name }) == k.pos {
 			u.w(quoteIdent(cols[k.pos].Name))
 		} else {
-			u.sortExpr(o.Expr, sc)
+			u.sortExpr(k.expr, sc)
 		}
 		if k.desc {
 			u.w(" DESC")
@@ -722,19 +738,18 @@ func (u *unparser) orderItems(items []*syntax.OrderItem, keys []sortKey, cols []
 	}
 }
 
-// sortExpr prints the expression e of ORDER BY in the level sc. A column
+// sortExpr prints the expression e of ORDER BY in the level sc. A name
 // alone gets the qualifier of its FROM item, so that the server does not
-// read it as the name of a column of the result.
+// read it as the name of a column of the result. A path of more names keeps
+// its text, which the server reads as the key of GROUP BY of the same text.
 func (u *unparser) sortExpr(e syntax.Expr, sc *uscope) {
-	if k, ok := u.b.keys[e]; ok && sc != nil && sc.sel != nil {
-		e, sc = sc.sel.keys[k], &uscope{items: sc.items, outer: sc.outer}
-	}
+	e, sc = u.key(e, sc)
 	ref, ok := e.(*syntax.ColumnRef)
 	if !ok {
 		u.expr(e, sc)
 		return
 	}
-	if cr := u.b.refs[ref]; cr != nil && cr.qual == 0 {
+	if cr := u.b.refs[ref]; cr != nil && cr.qual == 0 && len(ref.Parts) == 1 {
 		l := sc
 		for range cr.up {
 			l = l.outer

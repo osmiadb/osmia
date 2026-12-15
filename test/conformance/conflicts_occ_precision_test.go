@@ -1036,7 +1036,9 @@ func TestNullSafeAndArrayConditionsNarrowAPrimaryKeyWithAnIndex(t *testing.T) {
 // read in the order of the key: EXPLAIN with page_size > 0 shows
 // key_ordered = TRUE, and a page reads the keys up to its last row. A commit
 // of a row after the page does not conflict with the read of the page, and
-// a commit of a row before its first row does.
+// a commit of a row before its first row does. An index on another column
+// of the table does not change the read. The next page of IS NOT DISTINCT
+// FROM NULL reads the rows after the last row of the page before.
 func TestNullSafeConditionGivesAReadInTheOrderOfTheKey(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -1045,15 +1047,19 @@ func TestNullSafeConditionGivesAReadInTheOrderOfTheKey(t *testing.T) {
 		cl.execDDL(t,
 			sqlStep("CREATE TABLE plain (id INT64, u Nullable(STRING), PRIMARY KEY (id), CONSTRAINT plain_u UNIQUE (u))"),
 			sqlStep("CREATE TABLE pair (a INT64, b INT64, PRIMARY KEY (a, b))"),
+			sqlStep("CREATE TABLE indexed (a INT64, b INT64, c STRING, PRIMARY KEY (a, b), INDEX (c))"),
 			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 		)
 		cl.batch(t,
 			sqlStep("INSERT INTO plain (id, u) VALUES (1, NULL), (2, NULL), (3, 'a')"),
 			sqlStep("INSERT INTO pair (a, b) VALUES (1, 1), (1, 2), (1, 3), (2, 1)"),
+			sqlStep("INSERT INTO indexed (a, b, c) VALUES (1, 1, 'x'), (1, 2, 'x'), (1, 3, 'x'), (2, 1, 'x')"),
 		)
 		const byU = "SELECT id FROM plain WHERE u IS NOT DISTINCT FROM $p1 ORDER BY id"
 		const byA = "SELECT b FROM pair WHERE a IS NOT DISTINCT FROM $p1 ORDER BY b"
+		const byIndexedA = "SELECT b FROM indexed WHERE a IS NOT DISTINCT FROM $p1 ORDER BY b"
 		unique, pk := paged(keyRead("plain", "UNIQUE", "plain_u", "u"), true), paged(readOf("pair", "a"), true)
+		indexedPK := paged(readOf("indexed", "a"), true)
 		next := int64(100)
 		for _, tc := range []struct {
 			read     string
@@ -1068,6 +1074,8 @@ func TestNullSafeConditionGivesAReadInTheOrderOfTheKey(t *testing.T) {
 			{byU, stringValue("a"), unique, []int64{3}, "INSERT INTO plain (id, u) VALUES ($p1, 'b')", false},
 			{byA, int64Value(1), pk, []int64{1}, "INSERT INTO pair (a, b) VALUES (1, $p1)", false},
 			{byA, int64Value(1), pk, []int64{1}, "INSERT INTO pair (a, b) VALUES (1, 0)", true},
+			{byIndexedA, int64Value(1), indexedPK, []int64{1}, "INSERT INTO indexed (a, b, c) VALUES (1, $p1, 'y')", false},
+			{byIndexedA, int64Value(1), indexedPK, []int64{1}, "INSERT INTO indexed (a, b, c) VALUES (1, 0, 'y')", true},
 		} {
 			got, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read, Params: paramsOf(tc.param), PageSize: 1})
 			if got.code != 0 {
@@ -1088,6 +1096,31 @@ func TestNullSafeConditionGivesAReadInTheOrderOfTheKey(t *testing.T) {
 			got = tx.commit(t)
 			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
 				t.Errorf("commit of the first page of %s with %v after %s = %v, want a conflict: %v", tc.read, tc.param, tc.write, got, tc.conflict)
+			}
+		}
+		// The rows of u IS NULL are now 0, 1, 2, and 101.
+		for _, tc := range []struct {
+			write    *osmiav1.SqlStep
+			conflict bool
+		}{
+			{sqlStep("INSERT INTO plain (id, u) VALUES (200, NULL)"), false},
+			{sqlStep("DELETE FROM plain WHERE id = 1"), true},
+		} {
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			first := tx.run(t, pageStep(byU, 1, "", nullValue()))
+			if rows := rowInt64s(first.GetRows().GetRows(), 0); !slices.Equal(rows, []int64{0}) || first.GetNextPageToken() == "" {
+				t.Fatalf("the first page of %s with NULL = %v next=%q, want [0] with next", byU, rows, first.GetNextPageToken())
+			}
+			second := tx.run(t, pageStep(byU, 1, first.GetNextPageToken(), nullValue()))
+			if rows := rowInt64s(second.GetRows().GetRows(), 0); !slices.Equal(rows, []int64{1}) {
+				t.Errorf("the second page of %s with NULL = %v, want [1]", byU, rows)
+			}
+			next++
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
+			cl.batch(t, tc.write)
+			got := tx.commit(t)
+			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
+				t.Errorf("commit of two pages of %s with NULL after %s = %v, want a conflict: %v", byU, tc.write.GetSql(), got, tc.conflict)
 			}
 		}
 	}))

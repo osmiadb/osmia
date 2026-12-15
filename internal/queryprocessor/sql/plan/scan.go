@@ -1206,12 +1206,13 @@ func isCompoundBitmapPK(e *BitmapExpr) bool {
 		return false
 	}
 	switch e.Kind {
-	case BitmapOr, BitmapNot, BitmapNotDistinct:
+	case BitmapOr, BitmapNot:
 		return true
 	case BitmapAnd:
 		return slices.ContainsFunc(e.Children, isCompoundBitmapPK)
 	case BitmapEq, BitmapIn, BitmapInQuery, BitmapRange, BitmapIsNull,
-		BitmapHas, BitmapHasAny, BitmapHasAll, BitmapPK, BitmapLink, BitmapInArray:
+		BitmapHas, BitmapHasAny, BitmapHasAll, BitmapPK, BitmapLink, BitmapInArray,
+		BitmapNotDistinct:
 		return false
 	}
 	return false

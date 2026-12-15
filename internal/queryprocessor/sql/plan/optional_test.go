@@ -3,6 +3,9 @@ package plan
 import (
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // optionalReads returns, for each read of p in its order, whether only
@@ -96,6 +99,47 @@ func TestIsNotDistinctFromAndHasOfAnArrayNarrowTheirColumn(t *testing.T) {
 		}
 		if bm := Scans(p)[0].Bitmap; bm == nil || !tc.check(bm.Where) {
 			t.Errorf("the bitmap of %s = %+v, which is not the planned form", tc.sql, bm)
+		}
+	}
+}
+
+// IS NOT DISTINCT FROM on the leading column of the primary key of a table
+// with an index on another column narrows the range of the key, as on a
+// table without indexes: the longest prefix of a key wins. Under OPTIONAL,
+// the range cannot hold it, and the bitmap plan reads it.
+func TestIsNotDistinctFromOnTheLeadingKeyColumnNarrowsTheRange(t *testing.T) {
+	tbl := catalog.NewTable(7)
+	for _, name := range []string{"a", "b", "u1", "u2", "c"} {
+		if _, err := tbl.AddColumn(name, types.Of(types.Int64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddUnique("u_12", []catalog.ColumnID{3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(5); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sql    string
+		reads  string
+		bitmap bool
+	}{
+		{"SELECT * FROM t WHERE a IS NOT DISTINCT FROM $x", "TABLE public.t PRIMARY_KEY (a)", false},
+		{"SELECT * FROM t WHERE a IS NOT DISTINCT FROM $x AND b > 1", "TABLE public.t PRIMARY_KEY (a, b)", false},
+		{"SELECT * FROM t WHERE a IS NOT DISTINCT FROM 1 AND u1 = 2 AND u2 > 3", "TABLE public.t UNIQUE u_12 (u1, u2)", false},
+		{"SELECT * FROM t WHERE OPTIONAL (a IS NOT DISTINCT FROM $x)", "TABLE public.t PRIMARY_KEY ()", true},
+		{"SELECT * FROM t WHERE a IS NOT DISTINCT FROM $x AND c = 1", "TABLE public.t PRIMARY_KEY (a); TABLE public.t INDEX c (c)", true},
+	} {
+		p := planOf(t, tbl, tc.sql, nil)
+		if got := formatReads(Reads(p)); got != tc.reads {
+			t.Errorf("Reads(%s) = %q, want %q", tc.sql, got, tc.reads)
+		}
+		if bm := Scans(p)[0].Bitmap; (bm != nil) != tc.bitmap {
+			t.Errorf("the bitmap of %s = %+v, want a bitmap plan: %v", tc.sql, bm, tc.bitmap)
 		}
 	}
 }

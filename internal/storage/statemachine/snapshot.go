@@ -21,7 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
-	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // A snapshot is the durable state of the three layers at one LSN, as a set
@@ -73,10 +72,6 @@ var layerDirs = []string{tablesDir, streamsDir, columnarDir}
 
 // crcTable is the table of CRC-32C.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
-
-// defectSnapshotKeepsStaleState keeps the leader time and the catalog
-// version of the Machine from before an install of a snapshot.
-const defectSnapshotKeepsStaleState = "snapshot_keeps_stale_state"
 
 // SnapshotFile is a file of a snapshot.
 type SnapshotFile struct {
@@ -424,7 +419,7 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		m.fail(err)
 		return err
 	}
-	if testport.Enabled && testport.Defect(defectSnapshotKeepsStaleState) {
+	if defectOn(defectSnapshotKeepsStaleState) {
 		r.leaderTime, r.catalog = m.leaderTime, m.catalog
 	}
 	m.tables, m.applied, m.leaderTime, m.catalog = tables, r.lsn, r.leaderTime, r.catalog

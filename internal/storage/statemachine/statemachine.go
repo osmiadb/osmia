@@ -1,7 +1,8 @@
 // Package statemachine is the State Machine. It applies the committed
 // entries that the Journal passes to it, in LSN order, to the Table / State
 // layer and to the Stream layer. A third layer, the Columnar Store, holds a
-// copy of the sealed rows of the tables by column, as columnar.go says.
+// copy of the sealed rows of the tables by column, as columnar_state.go
+// says.
 //
 // The State Machine is deterministic. The same entries in the same order
 // build the same state on every node and in every run, so the package reads
@@ -82,7 +83,7 @@ type Machine struct {
 	colOpts     columnar.Options
 	tables      *kv.EngineStore
 	// col is the Columnar Store, and the projection of the tables, as
-	// columnar.go says.
+	// columnar_state.go says.
 	col *colState
 	// streams is the Stream layer. The owner goroutine of the Table / State
 	// layer reads it to sync it before each flush.
@@ -401,22 +402,6 @@ func (m *Machine) stopped() error {
 	return fmt.Errorf("the state machine stopped after a failed write or a broken layer: %w", m.failure())
 }
 
-// The defect switches of the State Machine. Each one makes every Machine of
-// the process write the same wrong state, so a replay through a Machine
-// builds that wrong state too, and only a check that does not use a Machine
-// sees it.
-const (
-	// defectWrongTableValue writes each value of a TablePut with one more
-	// byte at its end.
-	defectWrongTableValue = "wrong_table_value"
-	// defectWrongStreamEvent writes each event of a StreamAppend with one
-	// more byte at its end.
-	defectWrongStreamEvent = "wrong_stream_event"
-	// defectEventsWithoutTableChanges writes only the events of an entry
-	// that has an event, and drops the table changes of the entry.
-	defectEventsWithoutTableChanges = "events_without_table_changes"
-)
-
 // wrong returns b with one more byte at its end, in a new slice.
 func wrong(b []byte) []byte { return append(append([]byte{}, b...), 0) }
 
@@ -425,7 +410,7 @@ func wrong(b []byte) []byte { return append(append([]byte{}, b...), 0) }
 // batch of the table changes, which carries the end and the deleted
 // positions of each stream that e changes, and the record.
 func (m *Machine) write(e logentry.Entry, r record) error {
-	dropTables := testport.Enabled && testport.Defect(defectEventsWithoutTableChanges) && hasEvent(e)
+	dropTables := defectOn(defectEventsWithoutTableChanges) && hasEvent(e)
 	streams := m.streams.Load()
 	// changed holds each stream that e appends to or deletes from.
 	changed := map[logentry.StreamID]bool{}
@@ -445,7 +430,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 				}
 			}
 			value := eff.Value
-			if testport.Enabled && testport.Defect(defectWrongTableValue) {
+			if defectOn(defectWrongTableValue) {
 				value = wrong(value)
 			}
 			b.Set(eff.Key, value)
@@ -473,7 +458,7 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 		case logentry.StreamAppend:
 			if len(eff.Events) > 0 {
 				events := eff.Events
-				if testport.Enabled && testport.Defect(defectWrongStreamEvent) {
+				if defectOn(defectWrongStreamEvent) {
 					events = make([][]byte, len(eff.Events))
 					for i, ev := range eff.Events {
 						events[i] = wrong(ev)

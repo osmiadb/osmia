@@ -71,7 +71,7 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	f.Add(byte(0), keyspace.DescriptorKey(11))
 	f.Add(byte(0), keyspace.NameKey(1, "users"))
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerStatePrefix(4, tenant) })
-	f.Add(byte(0), keyspace.StreamStateKey(5))
+	f.Add(byte(0), keyspace.ScheduleStateKey(5))
 	f.Add(byte(0), keyspace.TokenKey(6))
 	f.Add(byte(0), keyspace.StreamEndKey(8))
 	addErr(1, func() ([]byte, error) { return keyspace.RowIdCounterKey(1, tenant) })
@@ -241,9 +241,9 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 	{
 		var id uint64
 		var err error
-		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeStreamStateKey(data) })
+		fuzzcheck.Alloc(t, n, func() { id, err = keyspace.DecodeScheduleStateKey(data) })
 		if err == nil {
-			fuzzcheck.SameBytes(t, "stream_state key", data, keyspace.StreamStateKey(id))
+			fuzzcheck.SameBytes(t, "schedule_state key", data, keyspace.ScheduleStateKey(id))
 		}
 	}
 	{
@@ -959,6 +959,26 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 			if err == nil {
 				fuzzcheck.SameBytes(t, "consumer held count", data, keyspace.EncodeConsumerHeldCount(v))
 			}
+		}
+	})
+}
+
+// FuzzDecodeScheduleState feeds arbitrary bytes to the decoder of the value
+// of the kind schedule_state, checking bounded allocation and that a value
+// that it accepts is the encoding of what it returns.
+func FuzzDecodeScheduleState(f *testing.F) {
+	for _, s := range scheduleStateSeeds() {
+		f.Add(keyspace.EncodeScheduleState(s))
+	}
+	f.Add([]byte{})
+	f.Add(make([]byte, 51))
+	f.Add(make([]byte, 53))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var s keyspace.ScheduleState
+		var err error
+		fuzzcheck.Alloc(t, len(data), func() { s, err = keyspace.DecodeScheduleState(data) })
+		if err == nil {
+			fuzzcheck.SameBytes(t, "schedule_state value", data, keyspace.EncodeScheduleState(s))
 		}
 	})
 }

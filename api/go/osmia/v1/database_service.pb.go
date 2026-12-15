@@ -1992,7 +1992,7 @@ type isExtendRequest_Target interface {
 }
 
 type ExtendRequest_Delivery struct {
-	Delivery string `protobuf:"bytes,3,opt,name=delivery,proto3,oneof"` // The Consumer or the Queue of the delivery. It extends the deadline of the delivery by its ack_wait.
+	Delivery string `protobuf:"bytes,3,opt,name=delivery,proto3,oneof"` // The Consumer, the Queue, or the Schedule of the delivery. It extends the deadline of the delivery by its ack_wait.
 }
 
 type ExtendRequest_Scheduled struct {
@@ -2093,6 +2093,8 @@ func (x *ControlRequest) GetParams() map[string]*Value {
 
 type ControlResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Count         uint64                 `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"`     // The number of the items that the statement acted on. 0 for a statement that changes a state.
+	Changed       bool                   `protobuf:"varint,2,opt,name=changed,proto3" json:"changed,omitempty"` // Whether the statement changed the state. false when the target already had the state that the statement asks for.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2125,6 +2127,20 @@ func (x *ControlResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ControlResponse.ProtoReflect.Descriptor instead.
 func (*ControlResponse) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ControlResponse) GetCount() uint64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+func (x *ControlResponse) GetChanged() bool {
+	if x != nil {
+		return x.Changed
+	}
+	return false
 }
 
 type ExecuteCatalogTxRequest struct {
@@ -2595,7 +2611,7 @@ func (*ConsumeRequest_Credit) isConsumeRequest_Action() {}
 
 type SubscribeInit struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"` // The name of the Consumer or the Queue, with a namespace or in the default namespace.
+	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"` // The name of the Consumer, the Queue, or the Schedule, with a namespace or in the default namespace.
 	Tenant        *TenantKey             `protobuf:"bytes,2,opt,name=tenant,proto3" json:"tenant,omitempty"` // Optional. It limits the deliveries to the events of this tenant of a target with TENANT KEY.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3051,8 +3067,10 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x06params\x18\x03 \x03(\v2$.osmia.v1.ControlRequest.ParamsEntryR\x06params\x1aJ\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12%\n" +
-	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01J\x04\b\x02\x10\x03\"\x11\n" +
-	"\x0fControlResponse\"\xe4\x01\n" +
+	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01J\x04\b\x02\x10\x03\"A\n" +
+	"\x0fControlResponse\x12\x14\n" +
+	"\x05count\x18\x01 \x01(\x04R\x05count\x12\x18\n" +
+	"\achanged\x18\x02 \x01(\bR\achanged\"\xe4\x01\n" +
 	"\x17ExecuteCatalogTxRequest\x121\n" +
 	"\n" +
 	"statements\x18\x01 \x03(\v2\x11.osmia.v1.SqlStepR\n" +

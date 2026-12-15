@@ -601,6 +601,10 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			if shardID == shardmap.MetaID {
 				vs = append(vs, shardViolation("SH-1", "stream metadata key %x placed on %q (%s)", key, shardID, where))
 			}
+		case bytes.HasPrefix(key, keys.ScheduleState.Tag()):
+			if shardID != shardmap.GlobalID {
+				vs = append(vs, shardViolation("SH-1", "schedule_state key %x is on shard %q (%s), want %q", key, shardID, where, shardmap.GlobalID))
+			}
 		case bytes.HasPrefix(key, keys.ColumnarPart.Tag()), bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()), bytes.HasPrefix(key, keys.ColumnarMark.Tag()):
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
 		}

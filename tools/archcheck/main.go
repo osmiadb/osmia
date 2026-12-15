@@ -89,6 +89,7 @@ var defaultRules = Rules{
 	},
 	Foundation: []string{
 		"background",
+		"cron",
 		"dberr",
 		"environment/clock",
 		"environment/diskerr",

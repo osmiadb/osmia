@@ -311,13 +311,13 @@ func (e *committedEvent) scheduledIn(lo, hi logentry.LSN) bool {
 
 // eventSize returns the size of the event e that the limits of a Stream
 // count: the bytes of its columns, and of the name and the value of each of
-// its headers.
+// its headers, and at least 64 bytes.
 func eventSize(e logentry.StreamEvent) uint64 {
 	n := uint64(len(e.Payload))
 	for _, h := range e.Headers {
 		n += uint64(len(h.Name) + len(h.Value))
 	}
-	return n
+	return max(n, 64)
 }
 
 // eventPlace is a position of a Stream of the Stream layer of a shard.

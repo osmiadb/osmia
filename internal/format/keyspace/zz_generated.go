@@ -544,33 +544,6 @@ func ConsumerStateGroupSpan(consumerID uint64) Span {
 	return prefixSpan(key)
 }
 
-// StreamStateKey returns the key of the kind stream_state
-// with the stream ID.
-func StreamStateKey(streamID uint64) []byte {
-	key := keys.StreamState.Tag()
-	key = keyenc.AppendUint(key, streamID)
-	return key
-}
-
-// DecodeStreamStateKey reads the parts of a key of the kind
-// stream_state. It fails when the
-// key has bytes after them.
-func DecodeStreamStateKey(key []byte) (streamID uint64, err error) {
-	var rest []byte
-	rest, err = cutTag(key, keys.StreamState)
-	if err != nil {
-		return 0, err
-	}
-	streamID, rest, err = keyenc.DecodeUint(rest)
-	if err != nil {
-		return 0, fmt.Errorf("decode a stream_state key: %w", err)
-	}
-	if len(rest) != 0 {
-		return 0, fmt.Errorf("decode a stream_state key: the key has %d bytes after the stream ID", len(rest))
-	}
-	return streamID, nil
-}
-
 // RolePrefix returns the bytes at the start of each key of the kind role.
 func RolePrefix() []byte {
 	key := keys.Role.Tag()
@@ -1100,6 +1073,33 @@ func StreamMetaGroupSpan(streamID uint64) Span {
 	return prefixSpan(key)
 }
 
+// ScheduleStateKey returns the key of the kind schedule_state
+// with the schedule ID.
+func ScheduleStateKey(scheduleID uint64) []byte {
+	key := keys.ScheduleState.Tag()
+	key = keyenc.AppendUint(key, scheduleID)
+	return key
+}
+
+// DecodeScheduleStateKey reads the parts of a key of the kind
+// schedule_state. It fails when the
+// key has bytes after them.
+func DecodeScheduleStateKey(key []byte) (scheduleID uint64, err error) {
+	var rest []byte
+	rest, err = cutTag(key, keys.ScheduleState)
+	if err != nil {
+		return 0, err
+	}
+	scheduleID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, fmt.Errorf("decode a schedule_state key: %w", err)
+	}
+	if len(rest) != 0 {
+		return 0, fmt.Errorf("decode a schedule_state key: the key has %d bytes after the schedule ID", len(rest))
+	}
+	return scheduleID, nil
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -1124,7 +1124,7 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
 	case keys.IdempotencyKey:
 		_, rest, err = decodeTenant(key[tag:])
@@ -1147,7 +1147,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.StreamState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

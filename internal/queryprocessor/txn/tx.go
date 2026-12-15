@@ -239,6 +239,11 @@ type Tx struct {
 	// dlq is what the statements of tx took from the DLQs of the Consumers
 	// (consumers.go).
 	dlq dlqTaken
+	// putsOnCommit is true when a statement of tx called PutOnCommit.
+	// stamps are the values of the puts of PutOnCommit in the mutations of
+	// the last request of tx, which its Finalize fills.
+	putsOnCommit bool
+	stamps       []stamp
 	// step is the index of the statement that runs, in its batch, or -1
 	// before the first statement.
 	step int
@@ -974,6 +979,21 @@ func (t *Tx) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 // the failure, and the next read returns it.
 func (t *Tx) Put(key, value []byte) {
 	if t.writes.put(key, value) == nil {
+		t.wrote(logentry.TablePut{Key: key})
+	}
+}
+
+// PutOnCommit writes placeholder at key, as Put does, and makes the commit
+// write the value that encode gives from the commit time there in its place:
+// a value of the catalog that holds the commit time, such as the time at
+// which a statement paused an object. The statements of t read placeholder,
+// and the account counts it. encode gives a value of the length of
+// placeholder, so that the limits that the writes of t checked hold for the
+// value that the commit writes. When it does not, the commit fails. A later
+// Put, PutOnCommit, or Delete of key replaces the write.
+func (t *Tx) PutOnCommit(key, placeholder []byte, encode func(commitTime time.Time) ([]byte, error)) {
+	if t.writes.set(key, write{value: placeholder, onCommit: encode}) == nil {
+		t.putsOnCommit = true
 		t.wrote(logentry.TablePut{Key: key})
 	}
 }

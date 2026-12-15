@@ -97,7 +97,7 @@ func TestTheViewsOfTheDefinitionsListTheStreamsAndTheQueues(t *testing.T) {
 			"'public' | 'TABLE' | 'accounts' | '_pkey' | 'PRIMARY_KEY' | ['id'] | NULL | 1",
 		}},
 		{systemviews.Streams, []string{
-			"'public' | 'audit' | 'GLOBAL' | NULL | NULL | INTERVAL 3600000000 µs | NULL | NULL | 'REJECT' | NULL | 'UTC' | NULL | NULL | NULL | 0",
+			"'public' | 'audit' | 'GLOBAL' | NULL | NULL | INTERVAL 3600000000 µs | NULL | NULL | 'REJECT'",
 		}},
 		{systemviews.Queues, []string{
 			"'public' | 'jobs' | 'TENANT' | 'public.tk_string' | 'tn' | 2097152 | 1048576 | 4 | NULL | INTERVAL 30000000 µs | 20 | 100 | INTERVAL 1000000 µs | INTERVAL 300000000 µs | INTERVAL 86400000000 µs | NULL",

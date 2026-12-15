@@ -60,7 +60,6 @@ var (
 	Name              = Kind{f: fields{name: "name", tag: "\t", end: "\n", catalog: true}}
 	IdCounter         = Kind{f: fields{name: "id_counter", tag: "\n", end: "\v", catalog: true}}
 	ConsumerState     = Kind{f: fields{name: "consumer_state", tag: "\v", end: "\f", catalog: false}}
-	StreamState       = Kind{f: fields{name: "stream_state", tag: "\f", end: "\r", catalog: false}}
 	Role              = Kind{f: fields{name: "role", tag: "\r", end: "\x0e", catalog: true}}
 	Grant             = Kind{f: fields{name: "grant", tag: "\x0e", end: "\x0f", catalog: true}}
 	Token             = Kind{f: fields{name: "token", tag: "\x0f", end: "\x10", catalog: true}}
@@ -76,7 +75,8 @@ var (
 	ColumnarMark      = Kind{f: fields{name: "columnar_mark", tag: "\x1a", end: "\x1b", catalog: false}}
 	StreamEvent       = Kind{f: fields{name: "stream_event", tag: "\x1b", end: "\x1c", catalog: false}}
 	StreamMeta        = Kind{f: fields{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false}}
+	ScheduleState     = Kind{f: fields{name: "schedule_state", tag: "\x1d", end: "\x1e", catalog: false}}
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, StreamState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState}

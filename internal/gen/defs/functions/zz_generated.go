@@ -472,11 +472,11 @@ func AggregateKernels[K any](impl Aggregate[K]) Kernels[K] {
 type Table[K any] interface {
 	// Unnest returns the kernel of unnest(Array).
 	Unnest(s Signature) K
-	// DeadLetters returns the kernel of dead_letters(consumer_or_queue).
+	// DeadLetters returns the kernel of dead_letters(consumer_or_queue_or_schedule).
 	DeadLetters(s Signature) K
 	// ScheduledEvents returns the kernel of scheduled_events(stream_or_queue).
 	ScheduledEvents(s Signature) K
-	// UnsettledEvents returns the kernel of unsettled_events(consumer_or_queue).
+	// UnsettledEvents returns the kernel of unsettled_events(consumer_or_queue_or_schedule).
 	UnsettledEvents(s Signature) K
 }
 
@@ -624,9 +624,9 @@ var formTable = [...]formEntry{
 	{function: Function{42}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{61}}, empty: EmptyResultZero},
 	{function: Function{43}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{62}, {63}, {64}, {65}}, empty: EmptyResultNull},
 	{function: Function{44}, params: []Param{{name: "arr", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{66}}},
-	{function: Function{45}, params: []Param{{name: "<consumer|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
+	{function: Function{45}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
 	{function: Function{46}, params: []Param{{name: "<stream|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
-	{function: Function{47}, params: []Param{{name: "<consumer|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{69}}},
+	{function: Function{47}, params: []Param{{name: "<consumer|queue|schedule>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{69}}},
 }
 
 // signatureTable holds the signatures. Its first entry is the zero value of
@@ -699,9 +699,9 @@ var signatureTable = [...]signatureEntry{
 	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
 	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
 	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Array)}},
-	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueue)}},
+	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
 	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStreamOrQueue)}},
-	{form: Form{50}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueue)}},
+	{form: Form{50}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueueOrSchedule)}},
 }
 
 // byName holds each function by its name.

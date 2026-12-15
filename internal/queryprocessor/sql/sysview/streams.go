@@ -26,9 +26,6 @@ import (
 // event_count, size_bytes, and utilization_pct count both, because both
 // take room in the Stream, and scheduled_event_count and next_scheduled_at
 // the scheduled ones alone.
-//
-// No Schedule exists: the columns of cron have the values of a Stream with
-// no cron.
 
 // The values of the columns of the views of the Streams and the Queues.
 const (
@@ -36,8 +33,6 @@ const (
 	onFullDropOldest = "DROP_OLDEST"
 	scopeTenant      = "TENANT"
 	scopeGlobal      = "GLOBAL"
-	// noCronTimeZone is the cron_time_zone of a Stream with no cron.
-	noCronTimeZone = "UTC"
 )
 
 // eachStream calls fn with the name of the namespace, the name, and the
@@ -92,12 +87,6 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			MaxSizeBytes:          types.Null(),
 			MaxSizePerTenantBytes: types.Null(),
 			OnFull:                types.StringValue(onFull(s)),
-			Cron:                  types.Null(),
-			CronTimeZone:          types.StringValue(noCronTimeZone),
-			CronNextAt:            types.Null(),
-			CronBlockedReason:     types.Null(),
-			CronLastScheduledAt:   types.Null(),
-			CronSkippedCount:      types.Uint64Value(0),
 		}
 		if s.HasMaxAge {
 			age, ok := timeval.IntervalFromMicros(s.MaxAgeMicros)

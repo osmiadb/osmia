@@ -150,8 +150,8 @@ func (c *client) queryNotRecorded(t *testing.T, tenant, sql string, params ...*o
 // streamsColumns are the columns of system.streams.
 var streamsColumns = viewColumns(systemviews.Streams)
 
-// streamRow returns a row of system.streams of the Stream public.name with
-// no cron, whose TENANT KEY column is tenantKey of the tenant type
+// streamRow returns a row of system.streams of the Stream public.name,
+// whose TENANT KEY column is tenantKey of the tenant type
 // public.tk_string, or which has no TENANT KEY when tenantKey is empty. A
 // nil value is NULL.
 func streamRow(name, tenantKey string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
@@ -165,8 +165,7 @@ func streamRow(name, tenantKey string, maxAge, maxSize, maxSizePerTenant *osmiav
 	if tenantKey != "" {
 		scope, tenantType, column = stringValue("TENANT"), stringValue("public.tk_string"), stringValue(tenantKey)
 	}
-	return values(stringValue("public"), stringValue(name), scope, tenantType, column, orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull),
-		nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0))
+	return values(stringValue("public"), stringValue(name), scope, tenantType, column, orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull))
 }
 
 // streamsQuery selects every column of system.streams.
@@ -250,8 +249,7 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			cl.checkBoth(t, "SELECT "+eventColumns+" FROM s.x", nil, eventColumnsOf, nil, false)
 			cl.checkView(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns, []*osmiav1.Row{
 				streamRow("b", "ws", nil, uint64Value(1<<20), nil, "REJECT"),
-				values(stringValue("s"), stringValue("x"), stringValue("GLOBAL"), nullValue(), nullValue(), nullValue(), nullValue(), nullValue(), stringValue("REJECT"),
-					nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0)),
+				values(stringValue("s"), stringValue("x"), stringValue("GLOBAL"), nullValue(), nullValue(), nullValue(), nullValue(), nullValue(), stringValue("REJECT")),
 			}, true)
 		},
 	})

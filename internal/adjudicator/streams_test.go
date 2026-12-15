@@ -572,8 +572,8 @@ func checkEmits(t *testing.T, ops []commitrequest.StreamOp, ans Answer, ignored 
 // at its limits and after 5 seconds, and one that rejects an event at its
 // limits.
 var (
-	dropLimits   = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 5_000_000, HasMaxSize: true, MaxSize: 400, HasMaxSizePerTenant: true, MaxSizePerTenant: 150, DropOldest: true}
-	rejectLimits = commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 500, HasMaxSizePerTenant: true, MaxSizePerTenant: 200}
+	dropLimits   = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 5_000_000, HasMaxSize: true, MaxSize: 4000, HasMaxSizePerTenant: true, MaxSizePerTenant: 1500, DropOldest: true}
+	rejectLimits = commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 5000, HasMaxSizePerTenant: true, MaxSizePerTenant: 2000}
 )
 
 // Random requests of EMIT, scheduled EMIT with and without a name, CANCEL,
@@ -612,9 +612,9 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 					tenant := tenants[rng.IntN(len(tenants))]
 					switch r := rng.IntN(30); {
 					case r < 14:
-						ops = append(ops, e.emit(stream, tenant, 10+rng.IntN(60), lim))
+						ops = append(ops, e.emit(stream, tenant, 10*(10+rng.IntN(60)), lim))
 					case r < 20:
-						op := e.emit(stream, tenant, 10+rng.IntN(30), lim)
+						op := e.emit(stream, tenant, 10*(10+rng.IntN(30)), lim)
 						d := time.Duration(rng.IntN(12000)-2000) * time.Millisecond
 						if rng.IntN(2) == 0 {
 							op = at(op, now+d.Microseconds(), rng.Uint64())
@@ -787,17 +787,17 @@ func TestTheWritesOfTheStreamsConflictWithTheirReaders(t *testing.T) {
 // limit of a tenant.
 func TestRejectRefusesTheEventBeforeTheEntry(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 100, HasMaxSizePerTenant: true, MaxSizePerTenant: 60}
-	e.mustCommit(t, e.emit(1, "a", 50, lim), e.emit(1, "", 40, lim))
+	lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1000, HasMaxSizePerTenant: true, MaxSizePerTenant: 600}
+	e.mustCommit(t, e.emit(1, "a", 500, lim), e.emit(1, "", 400, lim))
 	before := e.j.count()
 	for _, c := range []struct {
 		name   string
 		op     commitrequest.StreamEmit
 		reason reasons.Error
 	}{
-		{"past both limits", e.emit(1, "a", 20, lim), reasons.TenantQuotaExceeded},
-		{"past the limit of the stream", e.emit(1, "b", 20, lim), reasons.BufferFull},
-		{"no tenant past the limit of the stream", e.emit(1, "", 20, lim), reasons.BufferFull},
+		{"past both limits", e.emit(1, "a", 200, lim), reasons.TenantQuotaExceeded},
+		{"past the limit of the stream", e.emit(1, "b", 200, lim), reasons.BufferFull},
+		{"no tenant past the limit of the stream", e.emit(1, "", 200, lim), reasons.BufferFull},
 	} {
 		if ans, err := e.commitOps(t, c.op); !hasReason(err, c.reason) {
 			t.Errorf("%s: the request = %+v, %v, want %s", c.name, ans, err, c.reason.Reason())
@@ -806,7 +806,7 @@ func TestRejectRefusesTheEventBeforeTheEntry(t *testing.T) {
 	if e.j.count() != before {
 		t.Errorf("the rejected requests wrote %d entries", e.j.count()-before)
 	}
-	if ans := e.mustCommit(t, e.emit(1, "", 10, lim)); ans.Emits[0].Seq != 3 {
+	if ans := e.mustCommit(t, e.emit(1, "", 100, lim)); ans.Emits[0].Seq != 3 {
 		t.Errorf("the next event got the sequence number %d, want 3", ans.Emits[0].Seq)
 	}
 }
@@ -827,18 +827,18 @@ func TestAStreamThatGaveEverySequenceNumberRejectsAnEvent(t *testing.T) {
 // EMIT that a full stream would reject commits once the old events expire.
 func TestMaxAgeDeletesTheOldEventsBeforeTheLimits(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 10_000_000, HasMaxSize: true, MaxSize: 100}
-	e.mustCommit(t, e.emit(1, "a", 60, lim))
+	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 10_000_000, HasMaxSize: true, MaxSize: 1000}
+	e.mustCommit(t, e.emit(1, "a", 600, lim))
 	e.clk.add(5 * time.Second)
-	e.mustCommit(t, e.emit(1, "b", 30, lim))
-	if _, err := e.commitOps(t, e.emit(1, "c", 30, lim)); !hasReason(err, reasons.BufferFull) {
+	e.mustCommit(t, e.emit(1, "b", 300, lim))
+	if _, err := e.commitOps(t, e.emit(1, "c", 300, lim)); !hasReason(err, reasons.BufferFull) {
 		t.Fatalf("an EMIT to the full stream = %v, want BUFFER_FULL", err)
 	}
 	e.clk.add(5 * time.Second)
-	e.mustCommit(t, e.emit(1, "c", 30, lim))
+	e.mustCommit(t, e.emit(1, "c", 300, lim))
 	m := streamModel{1: {nextSeq: 4, end: 3, emitted: true, deleted: []uint64{0}, events: []modelEvent{
-		visibleEvent(2, "b", 2, t0.Add(5*time.Second).UnixMicro(), 1, 30),
-		visibleEvent(4, "c", 3, t0.Add(10*time.Second).UnixMicro(), 2, 30),
+		visibleEvent(2, "b", 2, t0.Add(5*time.Second).UnixMicro(), 1, 300),
+		visibleEvent(4, "c", 3, t0.Add(10*time.Second).UnixMicro(), 2, 300),
 	}}}
 	e.check(t, m)
 }
@@ -892,25 +892,25 @@ func TestStreamExpireDeletesABoundedNumberOfEvents(t *testing.T) {
 // stream.
 func TestDropOldestDeletesTheOldestEventsOfTheTenantAndThenOfTheShard(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 100, HasMaxSizePerTenant: true, MaxSizePerTenant: 50, DropOldest: true}
+	lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1000, HasMaxSizePerTenant: true, MaxSizePerTenant: 500, DropOldest: true}
 	at := func(s int) int64 { return t0.Add(time.Duration(s) * time.Second).UnixMicro() }
 	for _, tenant := range []string{"x", "a", "a", "y"} {
 		e.clk.add(time.Second)
-		e.mustCommit(t, e.emit(1, tenant, 20, lim))
+		e.mustCommit(t, e.emit(1, tenant, 200, lim))
 	}
-	// "a" has 40 bytes; 20 more pass its limit of 50, so its oldest event
+	// "a" has 400 bytes; 200 more pass its limit of 500, so its oldest event
 	// goes, and not the older event of "x".
 	e.clk.add(time.Second)
-	e.mustCommit(t, e.emit(1, "a", 20, lim))
-	// The shard has 80 bytes; 45 more pass its limit of 100, so the oldest
+	e.mustCommit(t, e.emit(1, "a", 200, lim))
+	// The shard has 800 bytes; 450 more pass its limit of 1000, so the oldest
 	// event of the shard, of "x", goes, and then the oldest of the shard
 	// after it, of "a".
 	e.clk.add(time.Second)
-	e.mustCommit(t, e.emit(1, "b", 45, lim))
+	e.mustCommit(t, e.emit(1, "b", 450, lim))
 	e.check(t, streamModel{1: {nextSeq: 7, end: 6, emitted: true, deleted: []uint64{1, 0, 2}, events: []modelEvent{
-		visibleEvent(4, "y", 4, at(4), 3, 20),
-		visibleEvent(5, "a", 5, at(5), 4, 20),
-		visibleEvent(6, "b", 6, at(6), 5, 45),
+		visibleEvent(4, "y", 4, at(4), 3, 200),
+		visibleEvent(5, "a", 5, at(5), 4, 200),
+		visibleEvent(6, "b", 6, at(6), 5, 450),
 	}}})
 }
 
@@ -920,16 +920,16 @@ func TestDropOldestDeletesTheOldestEventsOfTheTenantAndThenOfTheShard(t *testing
 func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
-	e.mustCommit(t, e.emit(1, "a", 10, none), e.emit(1, "b", 10, none))
-	e.mustCommit(t, e.emit(1, "a", 10, none), commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
-	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "b"}, e.emit(1, "b", 12, none))
+	e.mustCommit(t, e.emit(1, "a", 100, none), e.emit(1, "b", 100, none))
+	e.mustCommit(t, e.emit(1, "a", 100, none), commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
+	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "b"}, e.emit(1, "b", 120, none))
 	if ans.Emits[0].Seq != 4 {
 		t.Fatalf("the event after the TRUNCATE got the sequence number %d, want 4", ans.Emits[0].Seq)
 	}
 	at := t0.UnixMicro()
-	e.check(t, streamModel{1: {nextSeq: 5, end: 4, emitted: true, events: []modelEvent{visibleEvent(4, "b", 4, at, 3, 12)}}})
+	e.check(t, streamModel{1: {nextSeq: 5, end: 4, emitted: true, events: []modelEvent{visibleEvent(4, "b", 4, at, 3, 120)}}})
 
-	e.mustCommit(t, e.emit(1, "a", 10, none), e.emit(2, "a", 10, none))
+	e.mustCommit(t, e.emit(1, "a", 100, none), e.emit(2, "a", 100, none))
 	e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: "a"}, commitrequest.StreamPurgeTenant{Stream: 2, TenantTypeID: testTenantType, Tenant: "a"})
 	for k := range e.streamKeys() {
 		if kind, _ := keys.KindOf([]byte(k)); kind == keys.StreamEvent {
@@ -942,7 +942,7 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 			}
 		}
 	}
-	if ans := e.mustCommit(t, e.emit(2, "a", 10, none)); ans.Emits[0].Seq != 2 {
+	if ans := e.mustCommit(t, e.emit(2, "a", 100, none)); ans.Emits[0].Seq != 2 {
 		t.Errorf("the event after the PURGE TENANT got the sequence number %d, want 2", ans.Emits[0].Seq)
 	}
 }
@@ -1474,7 +1474,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 // or BUFFER_FULL.
 func TestTheLimitsKeepTheScheduledEvents(t *testing.T) {
 	e := newStreamEnv(0)
-	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 1_000_000, HasMaxSize: true, MaxSize: 150, HasMaxSizePerTenant: true, MaxSizePerTenant: 100, DropOldest: true}
+	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 1_000_000, HasMaxSize: true, MaxSize: 1500, HasMaxSizePerTenant: true, MaxSizePerTenant: 1000, DropOldest: true}
 	m := streamModel{}
 	step := func(ops ...commitrequest.StreamOp) {
 		t.Helper()
@@ -1484,26 +1484,26 @@ func TestTheLimitsKeepTheScheduledEvents(t *testing.T) {
 	}
 	// The scheduled event of a sits at the position 0, before its visible
 	// events.
-	step(at(e.emit(1, "a", 60, lim), micros(time.Hour), 1))
-	step(e.emit(1, "a", 30, lim))
+	step(at(e.emit(1, "a", 600, lim), micros(time.Hour), 1))
+	step(e.emit(1, "a", 300, lim))
 	e.clk.add(2 * time.Second)
 	// max_age deletes the visible event of a, and not the scheduled one.
-	step(e.emit(1, "b", 30, lim))
+	step(e.emit(1, "b", 300, lim))
 	if got := m[1].events; len(got) != 2 || !got[0].scheduled {
 		t.Fatalf("after the expiry, the model has %+v, want the scheduled event and the event of b", got)
 	}
-	// a has 60 bytes; 30 more fit, and 50 more need the scheduled bytes.
-	step(e.emit(1, "a", 30, lim))
-	// DROP_OLDEST deletes the visible event of 30 bytes for 20 more.
-	step(e.emit(1, "a", 20, lim))
+	// a has 600 bytes; 300 more fit, and 500 more need the scheduled bytes.
+	step(e.emit(1, "a", 300, lim))
+	// DROP_OLDEST deletes the visible event of 300 bytes for 200 more.
+	step(e.emit(1, "a", 200, lim))
 	if got := m[1].deleted; len(got) != 2 {
 		t.Fatalf("the model deleted the positions %v, want the expired event and the oldest visible event of a", got)
 	}
-	if _, err := e.commitOps(t, e.emit(1, "a", 50, lim)); !hasReason(err, reasons.TenantQuotaExceeded) {
+	if _, err := e.commitOps(t, e.emit(1, "a", 500, lim)); !hasReason(err, reasons.TenantQuotaExceeded) {
 		t.Fatalf("an EMIT that the scheduled event leaves no room for = %v, want TENANT_QUOTA_EXCEEDED", err)
 	}
-	step(at(e.emit(1, "c", 60, lim), micros(time.Hour), 2))
-	if _, err := e.commitOps(t, e.emit(1, "d", 40, lim)); !hasReason(err, reasons.BufferFull) {
+	step(at(e.emit(1, "c", 600, lim), micros(time.Hour), 2))
+	if _, err := e.commitOps(t, e.emit(1, "d", 400, lim)); !hasReason(err, reasons.BufferFull) {
 		t.Fatalf("an EMIT that the scheduled events leave no room for on the shard = %v, want BUFFER_FULL", err)
 	}
 	for _, ev := range m[1].events {

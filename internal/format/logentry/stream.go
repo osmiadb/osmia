@@ -102,7 +102,35 @@ type StreamEvent struct {
 	// the event settled, without duplicates, in the order of their
 	// settlements.
 	CausedBy [][16]byte
+	// HasTick says whether the event is a tick of a Schedule. ScheduledAt is
+	// then its scheduled time, in microseconds since the Unix epoch, and
+	// Trigger what added it. Both are zero for another event.
+	HasTick     bool
+	ScheduledAt int64
+	Trigger     TickTrigger
 }
+
+// TickTrigger is what added a tick of a Schedule.
+type TickTrigger uint8
+
+// The triggers of a tick.
+const (
+	// TickCron is the automatic firing at a scheduled time.
+	TickCron TickTrigger = iota + 1
+	// TickManual is TRIGGER SCHEDULE.
+	TickManual
+)
+
+// tickTriggers maps each TickTrigger to its value in the bytes of an event.
+var tickTriggers = [...]internalv1.TickTrigger{
+	TickCron:   internalv1.TickTrigger_TICK_TRIGGER_CRON,
+	TickManual: internalv1.TickTrigger_TICK_TRIGGER_MANUAL,
+}
+
+// minEventSize is the least size that Size gives an event. Each event that
+// a Stream, a Queue, or a Schedule keeps takes room for its keys and its
+// system columns, also a tick with no columns.
+const minEventSize = 64
 
 // StreamHeader is one header of an event.
 type StreamHeader struct {
@@ -110,20 +138,21 @@ type StreamHeader struct {
 }
 
 // Size returns the size of e that the limits of a Stream count: the bytes of
-// its payload, and of the name and the value of each of its headers.
+// its payload, and of the name and the value of each of its headers, and at
+// least minEventSize.
 func (e StreamEvent) Size() uint64 {
 	n := uint64(len(e.Payload))
 	for _, h := range e.Headers {
 		n += uint64(len(h.Name)) + uint64(len(h.Value))
 	}
-	return n
+	return max(n, minEventSize)
 }
 
 // EncodeStreamEvent returns the bytes of e in a segment. The bytes of one
 // event are the same on every build: the headers are in increasing order
 // of the bytes of their names, and the encoding is deterministic. It fails
-// when two headers have the same name, or when the event has a tenant with
-// the tenant type ID 0.
+// when two headers have the same name, when the event has a tenant with the
+// tenant type ID 0, or when it is a tick with no known trigger.
 func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 	headers := slices.Clone(e.Headers)
 	slices.SortStableFunc(headers, func(a, b StreamHeader) int { return strings.Compare(a.Name, b.Name) })
@@ -147,6 +176,14 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 	}
 	if e.HasName {
 		msg.Name = &e.Name
+	}
+	if e.HasTick {
+		if e.Trigger != TickCron && e.Trigger != TickManual {
+			return nil, fmt.Errorf("encode the event %d: it is a tick with the trigger %d, which is no trigger", e.Seq, e.Trigger)
+		}
+		trigger := tickTriggers[e.Trigger]
+		msg.ScheduledAtMicros = &e.ScheduledAt
+		msg.TriggerKind = &trigger
 	}
 	for j, h := range headers {
 		if j > 0 && h.Name == headers[j-1].Name {
@@ -175,8 +212,10 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 // DecodeStreamEvent decodes the bytes of an event that EncodeStreamEvent
 // made. It fails when data is not such bytes: the event ID or a causing
 // event ID does not have 16 bytes, a causing event ID is there twice, the
-// tenant ID and the tenant type ID are not both there or both absent, or the
-// headers are not in increasing order of their names.
+// tenant ID and the tenant type ID are not both there or both absent, the
+// scheduled time and the trigger of a tick are not both there or both
+// absent, the trigger is not known, or the headers are not in increasing
+// order of their names.
 func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 	var msg internalv1.StreamEventRecord
 	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, &msg); err != nil {
@@ -202,6 +241,22 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		Payload:        msg.GetPayload(),
 	}
 	copy(e.EventID[:], msg.GetEventId())
+	if (msg.ScheduledAtMicros != nil) != (msg.TriggerKind != nil) {
+		return StreamEvent{}, fmt.Errorf("decode the event %d: its scheduled time and its trigger do not agree", e.Seq)
+	}
+	if msg.TriggerKind != nil {
+		switch msg.GetTriggerKind() {
+		case internalv1.TickTrigger_TICK_TRIGGER_CRON:
+			e.Trigger = TickCron
+		case internalv1.TickTrigger_TICK_TRIGGER_MANUAL:
+			e.Trigger = TickManual
+		case internalv1.TickTrigger_TICK_TRIGGER_UNSPECIFIED:
+		}
+		if e.Trigger == 0 {
+			return StreamEvent{}, fmt.Errorf("decode the event %d: it is a tick with the trigger %d, which is no trigger", e.Seq, msg.GetTriggerKind())
+		}
+		e.HasTick, e.ScheduledAt = true, msg.GetScheduledAtMicros()
+	}
 	if hs := msg.GetHeaders(); len(hs) > 0 {
 		e.Headers = make([]StreamHeader, len(hs))
 		for j, h := range hs {

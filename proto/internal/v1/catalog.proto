@@ -31,6 +31,8 @@ message Descriptor {
     TypeDescriptor nominal_type = 5;
     // Skip: as stream, for a Queue.
     QueueDescriptor queue = 6;
+    // Skip: as stream, for a Schedule.
+    ScheduleDescriptor schedule = 7;
   }
 }
 
@@ -260,6 +262,15 @@ message QueueDescriptor {
   // The most bytes of events that the DLQ keeps on one shard.
   bool has_dead_letter_max_size = 15;
   uint64 dead_letter_max_size_bytes = 16;
+  // Whether PAUSE QUEUE stopped the deliveries of the Queue, and the commit
+  // time of that PAUSE QUEUE, in microseconds since the Unix epoch. It is 0
+  // when the Queue is not paused.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  bool paused = 17;
+  // Skip: as paused.
+  sfixed64 paused_at_micros = 18;
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -314,6 +325,47 @@ message ConsumerDescriptor {
   //
   // Skip: as max_inflight.
   uint64 max_defer = 17;
+  // Whether PAUSE CONSUMER stopped the deliveries of the Consumer, and the
+  // commit time of that PAUSE CONSUMER, in microseconds since the Unix
+  // epoch. It is 0 when the Consumer is not paused.
+  //
+  // Skip: as max_inflight.
+  bool paused = 18;
+  // Skip: as max_inflight.
+  sfixed64 paused_at_micros = 19;
+}
+
+// ScheduleDescriptor is the definition of a Schedule. A limit that the
+// Schedule does not have has its has_ field false and its value 0. The
+// times are in microseconds.
+message ScheduleDescriptor {
+  // The cron expression and the IANA name of the zone in which it reads
+  // the wall clock.
+  string cron = 1;
+  string time_zone = 2;
+  // The most bytes of the ticks that are not settled.
+  uint64 max_size_bytes = 3;
+  uint64 max_inflight = 4;
+  int64 ack_wait_micros = 5;
+  uint64 max_deliver = 6;
+  uint64 max_defer = 7;
+  int64 retry_delay_min_micros = 8;
+  int64 retry_delay_max_micros = 9;
+  // How long the DLQ keeps a tick.
+  bool has_dead_letter_max_age = 10;
+  int64 dead_letter_max_age_micros = 11;
+  // The most bytes of the ticks that the DLQ keeps.
+  bool has_dead_letter_max_size = 12;
+  uint64 dead_letter_max_size_bytes = 13;
+  // Whether PAUSE SCHEDULE stopped the automatic firing, and the commit
+  // time of that PAUSE SCHEDULE since the Unix epoch. paused_at_micros is
+  // 0 when the Schedule is not paused.
+  bool paused = 14;
+  sfixed64 paused_at_micros = 15;
+  // The commit time of the CREATE SCHEDULE, of the last ALTER SCHEDULE that
+  // changed cron or time_zone, or of the last RESUME SCHEDULE, since the
+  // Unix epoch. The automatic firing counts the scheduled times after it.
+  sfixed64 anchor_micros = 16;
 }
 
 // ConsumerStartAt is where a Consumer starts to receive the events. A build
@@ -534,6 +586,7 @@ enum ObjectKind {
   OBJECT_KIND_CONSUMER = 4;
   OBJECT_KIND_TYPE = 5;
   OBJECT_KIND_QUEUE = 6;
+  OBJECT_KIND_SCHEDULE = 7;
 }
 
 // IdCounter is the value of the id_counter key.

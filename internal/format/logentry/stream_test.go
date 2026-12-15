@@ -8,6 +8,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -129,7 +130,7 @@ func FuzzStreamEvent(f *testing.F) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("DecodeStreamEvent = %+v, want %+v", got, want)
 		}
-		if size := uint64(len(payload) + len(n1) + len(v1) + len(n2) + len(v2)); e.Size() != size {
+		if size := max(uint64(len(payload)+len(n1)+len(v1)+len(n2)+len(v2)), 64); e.Size() != size {
 			t.Fatalf("Size = %d, want %d", e.Size(), size)
 		}
 	})
@@ -252,5 +253,66 @@ func TestAnEventKeepsItsCausingEventsInTheirOrder(t *testing.T) {
 	twice.CausedBy = [][16]byte{{9}, {3}, {9}}
 	if _, err := logentry.EncodeStreamEvent(twice); err == nil || !strings.Contains(err.Error(), "causing event 2 is there twice") {
 		t.Errorf("EncodeStreamEvent error = %v, want one about the causing event 2", err)
+	}
+}
+
+// An event counts the bytes of its columns and its headers, and at least 64
+// bytes, so that a tick with no columns takes room in a Schedule.
+func TestTheSizeOfAnEventIsAtLeast64Bytes(t *testing.T) {
+	for _, c := range []struct {
+		e    logentry.StreamEvent
+		want uint64
+	}{
+		{logentry.StreamEvent{HasTick: true, ScheduledAt: 1, Trigger: logentry.TickCron}, 64},
+		{logentry.StreamEvent{Payload: make([]byte, 63)}, 64},
+		{logentry.StreamEvent{Payload: make([]byte, 60), Headers: []logentry.StreamHeader{{Name: "ab", Value: "cd"}}}, 64},
+		{logentry.StreamEvent{Payload: make([]byte, 61), Headers: []logentry.StreamHeader{{Name: "ab", Value: "cd"}}}, 65},
+		{logentry.StreamEvent{Payload: make([]byte, 1<<20)}, 1 << 20},
+	} {
+		if got := c.e.Size(); got != c.want {
+			t.Errorf("Size of an event with %d bytes of columns and %d headers = %d, want %d", len(c.e.Payload), len(c.e.Headers), got, c.want)
+		}
+	}
+}
+
+func TestATickKeepsItsScheduledTimeAndItsTrigger(t *testing.T) {
+	for _, e := range []logentry.StreamEvent{
+		{Seq: 1, HasTick: true, ScheduledAt: -5, Trigger: logentry.TickCron, CausedBy: nil},
+		{Seq: 2, HasTick: true, ScheduledAt: 1 << 50, Trigger: logentry.TickManual, CausedBy: [][16]byte{{1}}},
+		{Seq: 3, HasTick: true, Trigger: logentry.TickManual},
+	} {
+		data, err := logentry.EncodeStreamEvent(e)
+		if err != nil {
+			t.Fatalf("EncodeStreamEvent(%+v): %v", e, err)
+		}
+		got, err := logentry.DecodeStreamEvent(data)
+		if err != nil || !reflect.DeepEqual(got, e) {
+			t.Fatalf("DecodeStreamEvent = %+v, %v, want %+v", got, err, e)
+		}
+	}
+	for _, trigger := range []logentry.TickTrigger{0, 3} {
+		if _, err := logentry.EncodeStreamEvent(logentry.StreamEvent{HasTick: true, Trigger: trigger}); err == nil {
+			t.Errorf("EncodeStreamEvent took a tick with the trigger %d", trigger)
+		}
+	}
+}
+
+func TestDecodeStreamEventRefusesAPartOfATick(t *testing.T) {
+	at := int64(7)
+	cron := internalv1.TickTrigger_TICK_TRIGGER_CRON
+	for name, msg := range map[string]*internalv1.StreamEventRecord{
+		"a scheduled time with no trigger": {ScheduledAtMicros: &at},
+		"a trigger with no scheduled time": {TriggerKind: &cron},
+		"an unspecified trigger":           {ScheduledAtMicros: &at, TriggerKind: internalv1.TickTrigger_TICK_TRIGGER_UNSPECIFIED.Enum()},
+		"an unknown trigger":               {ScheduledAtMicros: &at, TriggerKind: internalv1.TickTrigger(9).Enum()},
+	} {
+		msg.EventId = make([]byte, 16)
+		data, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, err := logentry.DecodeStreamEvent(data); err == nil {
+			t.Errorf("%s: DecodeStreamEvent = %+v, want an error", name, e)
+		}
 	}
 }

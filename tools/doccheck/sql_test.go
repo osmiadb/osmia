@@ -42,7 +42,7 @@ CREATE TABLE t ( ... );
 balance INT64 AS (balance * 100) STORED,
 ` + "```\n\n" + "```sql\n" + `-- A statement that the parser knows only by its first keywords is not
 -- checked.
-PAUSE CONSUMER w TO 1;
+ALTER CLUSTER TO 1;
 PAUSE JOB ?;
 PAUSE JOB ? ? @;
 ` + "```\n\n" + "```go\nSELECT FROM;\n```\n",
@@ -146,6 +146,16 @@ func TestParsedInFull(t *testing.T) {
 		statements.CreateConsumer:         true,
 		statements.AlterConsumer:          true,
 		statements.DropConsumer:           true,
+		statements.TriggerSchedule:        true,
+		statements.CreateSchedule:         true,
+		statements.AlterSchedule:          true,
+		statements.DropSchedule:           true,
+		statements.PauseConsumer:          true,
+		statements.ResumeConsumer:         true,
+		statements.PauseQueue:             true,
+		statements.ResumeQueue:            true,
+		statements.PauseSchedule:          true,
+		statements.ResumeSchedule:         true,
 	}
 	for _, k := range statements.All() {
 		if got := parsedInFull(k); got != full[k] {

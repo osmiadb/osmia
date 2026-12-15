@@ -143,7 +143,7 @@ func objectKind(msg internalv1.ObjectKind) ObjectKind {
 		return KindType
 	case internalv1.ObjectKind_OBJECT_KIND_QUEUE:
 		return KindQueue
-	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
+	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED, internalv1.ObjectKind_OBJECT_KIND_SCHEDULE:
 	}
 	return 0
 }

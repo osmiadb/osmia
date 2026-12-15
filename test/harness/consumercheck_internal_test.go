@@ -1887,19 +1887,19 @@ func (h *consumerHistory) scheduleQueueEvent(tn string, n byte, payload int) {
 // The scheduled events of a Queue count in its limits, also after an entry
 // that schedules an event and changes no state of a Consumer.
 func TestTheChecksOfTheQueuesReportAScheduledEventOverTheLimits(t *testing.T) {
-	for _, payload := range []int{50, 51} {
+	for _, payload := range []int{100, 101} {
 		h := newConsumerHistory(t)
-		h.asQueue(0, 150, 0)
+		h.asQueue(0, 200, 0)
 		h.queueEvent("a", 1, 1)
 		h.entry(-1, h.pending("a", 1, ""))
 		h.scheduleQueueEvent("a", 2, payload)
 		h.entry(-1)
 		vs := h.violations()
-		if payload == 50 && len(vs) > 0 {
+		if payload == 100 && len(vs) > 0 {
 			t.Errorf("the checks of the Queues report %v for a Queue at its max_size_per_tenant", vs)
 		}
-		if payload == 51 {
-			expectOnly(t, vs, "EV-9", "holds 151 bytes of events of the tenant a that are not settled, more than its max_size_per_tenant of 150 bytes")
+		if payload == 101 {
+			expectOnly(t, vs, "EV-9", "holds 201 bytes of events of the tenant a that are not settled, more than its max_size_per_tenant of 200 bytes")
 		}
 	}
 }

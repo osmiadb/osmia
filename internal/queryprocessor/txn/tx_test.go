@@ -3,6 +3,7 @@ package txn
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -828,5 +829,98 @@ func TestScanReverseMergesBufferedWritesAndRecordsReads(t *testing.T) {
 	}
 	if len(req.Reads) != 1 || string(req.Reads[0].Lower) != "c" || string(req.Reads[0].Upper) != "e" {
 		t.Fatalf("RecordReadRange recorded %+v, want [c, e)", req.Reads)
+	}
+}
+
+// A put of PutOnCommit reads as its placeholder in the transaction, counts
+// the size of its placeholder, and gives the entry one put of the key whose
+// value the Finalize of the request fills with the value of the commit time.
+func TestAPutOnCommitWritesTheValueOfTheCommitTime(t *testing.T) {
+	key, other := catalog.DescriptorKey(9), catalog.DescriptorKey(10)
+	placeholder := []byte("12345678")
+	encode := func(at time.Time) ([]byte, error) {
+		return binary.BigEndian.AppendUint64(nil, uint64(at.UnixMicro())), nil
+	}
+	tx := New(newSnapshot(1), &counter{}, request(t))
+	tx.PutOnCommit(key, placeholder, encode)
+	tx.Put(other, []byte("v"))
+	if v, ok, err := tx.Lookup(key); err != nil || !ok || !bytes.Equal(v, placeholder) {
+		t.Fatalf("Lookup of the put = %q, %v, %v, want the placeholder", v, ok, err)
+	}
+	if got, want := tx.acct.Writes(), int64(len(key)+len(placeholder)+len(other)+1); got != want {
+		t.Errorf("the size of the writes is %d, want %d", got, want)
+	}
+	recount(t, "a put on the commit", tx)
+	req, failure, err := tx.Request()
+	if err != nil || failure != nil || req.Finalize == nil {
+		t.Fatalf("Request = %v, %v, with Finalize %v, want a Finalize", failure, err, req.Finalize != nil)
+	}
+	if !req.ChangesCatalog {
+		t.Error("the request of a put of a descriptor does not change the catalog")
+	}
+	at := time.UnixMicro(1_700_000_000_123_456)
+	more, err := req.Finalize(commitrequest.Finalized{CommitTime: at})
+	if err != nil || len(more) != 0 {
+		t.Fatalf("Finalize = %v, %v, want no mutation", more, err)
+	}
+	want, _ := encode(at)
+	var puts int
+	for _, m := range req.Mutations {
+		if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, key) {
+			puts++
+			if !bytes.Equal(p.Value, want) {
+				t.Errorf("the put of the key has %x after Finalize, want %x", p.Value, want)
+			}
+		}
+	}
+	if puts != 1 {
+		t.Errorf("the request has %d puts of the key, want 1", puts)
+	}
+	if v, _, _ := tx.Lookup(key); !bytes.Equal(v, placeholder) {
+		t.Errorf("Finalize changed the write of the transaction to %q", v)
+	}
+}
+
+// A later write of the key replaces a put of PutOnCommit, and a value of
+// another length at the commit fails the commit.
+func TestAPutOnCommitKeepsItsSize(t *testing.T) {
+	key := catalog.DescriptorKey(9)
+	tx := New(newSnapshot(1), &counter{}, request(t))
+	tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("x"), nil })
+	tx.Put(key, []byte("v"))
+	if req, _, err := tx.Request(); err != nil || req.Finalize != nil {
+		t.Fatalf("Request after a put over the put on the commit = %v, with Finalize %v, want none", err, req.Finalize != nil)
+	}
+
+	tx = New(newSnapshot(1), &counter{}, request(t))
+	tx.PutOnCommit(key, []byte("1234"), func(time.Time) ([]byte, error) { return []byte("12345"), nil })
+	req, _, err := tx.Request()
+	if err != nil || req.Finalize == nil {
+		t.Fatalf("Request = %v, with Finalize %v", err, req.Finalize != nil)
+	}
+	if _, err := req.Finalize(commitrequest.Finalized{CommitTime: time.Unix(1, 0)}); err == nil {
+		t.Error("Finalize took a value longer than its placeholder")
+	}
+}
+
+// The Finalize of a request fills the puts of PutOnCommit of the mutations
+// that BuildAgain built again.
+func TestAPutOnCommitFillsTheMutationsBuiltAgain(t *testing.T) {
+	key := []byte("\x7fk")
+	tx := New(newSnapshot(3), &counter{}, request(t))
+	tx.PutOnCommit(key, []byte("....."), func(at time.Time) ([]byte, error) { return []byte(at.UTC().Format("05.00")), nil })
+	req, _, err := tx.Request()
+	if err != nil || req.Finalize == nil {
+		t.Fatalf("Request = %v, with Finalize %v", err, req.Finalize != nil)
+	}
+	again, err := tx.BuildAgain(req, newSnapshot(9), catalog.NewVersions().Take(6), shapes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := again.Finalize(commitrequest.Finalized{CommitTime: time.Unix(7, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Mutations) != 1 || !bytes.Equal(again.Mutations[0].(logentry.TablePut).Value, []byte("07.00")) {
+		t.Errorf("the mutations built again are %+v after Finalize, want the put of 07.00", again.Mutations)
 	}
 }

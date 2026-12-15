@@ -56,30 +56,31 @@ func (e *consumerEnv) queueBytes(t *testing.T, c Consumer) (uint64, int) {
 // at once: its bytes leave the max_size, and its position is deleted. A
 // move to the DLQ takes its bytes out of the max_size too, and the DLQ holds
 // its position. A REDRIVE counts the events in the max_size again, and
-// fails with BUFFER_FULL, naming the Queue, when they have no room.
+// fails with BUFFER_FULL, naming the Queue, when they have no room. Each
+// event counts 64 bytes, the least size of an event.
 func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
-	c := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 30})
+	c := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 192})
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.queueEvent(c, ""), e.queueEvent(c, ""), e.queueEvent(c, ""))
 	if _, err := e.commitOps(t, e.queueEvent(c, "")); !hasReason(err, reasons.BufferFull) {
 		t.Fatalf("an EMIT over the max_size of the queue = %v, want BUFFER_FULL", err)
 	}
-	if bytes, visible := e.queueBytes(t, c); bytes != 30 || visible != 0 {
-		t.Fatalf("the queue has %d bytes and %d visible keys, want 30 bytes and none", bytes, visible)
+	if bytes, visible := e.queueBytes(t, c); bytes != 192 || visible != 0 {
+		t.Fatalf("the queue has %d bytes and %d visible keys, want 192 bytes and none", bytes, visible)
 	}
 	ds := e.deliver(t, c, 3)
 	if len(ds) != 3 {
 		t.Fatalf("the queue delivered %d events, want 3", len(ds))
 	}
 	e.settleAll(t, c, commitrequest.SettleAck, ds[0])
-	if bytes, _ := e.queueBytes(t, c); bytes != 20 || !e.deletedPositions(c.Stream)[ds[0].Pos] {
-		t.Fatalf("after an ACK the queue has %d bytes and the position deleted %v, want 20 and deleted", bytes, e.deletedPositions(c.Stream)[ds[0].Pos])
+	if bytes, _ := e.queueBytes(t, c); bytes != 128 || !e.deletedPositions(c.Stream)[ds[0].Pos] {
+		t.Fatalf("after an ACK the queue has %d bytes and the position deleted %v, want 128 and deleted", bytes, e.deletedPositions(c.Stream)[ds[0].Pos])
 	}
 	e.mustCommit(t, e.queueEvent(c, ""))
 	e.settleAll(t, c, commitrequest.SettleTerm, ds[1])
 	st := e.checkConsumer(t, c)
-	if bytes, _ := e.queueBytes(t, c); bytes != 20 || st.meta.ShardDLQBytes != 10 || len(st.owners) != 1 || e.deletedPositions(c.Stream)[ds[1].Pos] {
-		t.Fatalf("after a TERM the queue has %d bytes, its DLQ %d bytes and %d owner keys, want 20, 10, and the DLQ holding the position", bytes, st.meta.ShardDLQBytes, len(st.owners))
+	if bytes, _ := e.queueBytes(t, c); bytes != 128 || st.meta.ShardDLQBytes != 64 || len(st.owners) != 1 || e.deletedPositions(c.Stream)[ds[1].Pos] {
+		t.Fatalf("after a TERM the queue has %d bytes, its DLQ %d bytes and %d owner keys, want 128, 64, and the DLQ holding the position", bytes, st.meta.ShardDLQBytes, len(st.owners))
 	}
 	e.mustCommit(t, e.queueEvent(c, ""))
 	_, err := e.commitOps(t, e.redriveOf(t, c, ds[1]))
@@ -93,8 +94,8 @@ func TestAQueueFreesItsRoomAtAnACKAndAtTheDLQ(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleAck, ds[2])
 	e.mustCommit(t, e.redriveOf(t, c, ds[1]))
 	st = e.checkConsumer(t, c)
-	if bytes, _ := e.queueBytes(t, c); bytes != 30 || st.meta.ShardDLQCount != 0 || len(st.owners) != 0 {
-		t.Fatalf("after the REDRIVE the queue has %d bytes, %d events in the DLQ, and %d owner keys, want 30, none, and none", bytes, st.meta.ShardDLQCount, len(st.owners))
+	if bytes, _ := e.queueBytes(t, c); bytes != 192 || st.meta.ShardDLQCount != 0 || len(st.owners) != 0 {
+		t.Fatalf("after the REDRIVE the queue has %d bytes, %d events in the DLQ, and %d owner keys, want 192, none, and none", bytes, st.meta.ShardDLQCount, len(st.owners))
 	}
 	if lowest, ok := e.lowestLivePos(t, c.Stream); !ok || lowest != ds[1].Pos {
 		t.Fatalf("after the REDRIVE the lowest live position is %d, %v, want the redriven event at %d", lowest, ok, ds[1].Pos)
@@ -118,7 +119,7 @@ func TestASeekOfAQueueFails(t *testing.T) {
 // A REDRIVE of a Queue with TENANT KEY fails with TENANT_QUOTA_EXCEEDED
 // when the tenant has no room for its events in max_size_per_tenant.
 func TestARedriveOfAQueueChecksTheRoomOfTheTenant(t *testing.T) {
-	c := testQueue(5, commitrequest.StreamLimits{HasMaxSizePerTenant: true, MaxSizePerTenant: 20})
+	c := testQueue(5, commitrequest.StreamLimits{HasMaxSizePerTenant: true, MaxSizePerTenant: 128})
 	e := newConsumerEnv(newTestSet().add(c))
 	e.mustCommit(t, e.queueEvent(c, "a"), e.queueEvent(c, "a"))
 	ds := e.deliver(t, c, 1)

@@ -1,8 +1,11 @@
 package txn
 
 import (
+	"bytes"
+	"fmt"
 	"iter"
 	"slices"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -51,6 +54,10 @@ const defectNoConflictCheck = "commit_without_conflict_check"
 // and the key of the record is a write of the request. When t wrote nothing
 // else, the key of the record is the only read of the request, and t checks
 // no precondition, as a transaction that only reads commits nothing to check.
+//
+// Each put of PutOnCommit is a put of the request whose value the Finalize
+// of the request fills with the value of the commit time, as stampOnCommit
+// says.
 func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.record != nil {
 		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, Catalog: t.snapshot.Catalog().Version()}
@@ -86,9 +93,69 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req)
+	if t.stampOnCommit(req.Mutations) {
+		req.Finalize = t.fillStamps(req.Finalize)
+	}
 	req.ChangesCatalog = slices.ContainsFunc(req.Mutations, logentry.ChangesCatalog) ||
 		slices.ContainsFunc(req.Marks, func(m commitrequest.Mark) bool { return logentry.ChangesCatalog(logentry.TablePut{Key: m.Key}) })
 	return req, nil, nil
+}
+
+// stamp is the value of a put of PutOnCommit in the mutations of a request,
+// and what gives its value at the commit.
+type stamp struct {
+	value  []byte
+	encode func(commitTime time.Time) ([]byte, error)
+}
+
+// stampOnCommit gives each put of PutOnCommit in mutations a value of its
+// own, a copy of its placeholder, and keeps those values in the stamps of
+// t, so that the Finalize of the request fills them in place. The entry then
+// has each such key once, with the value of the commit time, and has the
+// size that the account of t counted. stampOnCommit reports whether
+// mutations have such a put.
+func (t *Tx) stampOnCommit(mutations []logentry.Mutation) bool {
+	t.stamps = t.stamps[:0]
+	if !t.putsOnCommit {
+		return false
+	}
+	for i, m := range mutations {
+		p, ok := m.(logentry.TablePut)
+		if !ok {
+			continue
+		}
+		encode := t.writes.writes[string(p.Key)].onCommit
+		if encode == nil {
+			continue
+		}
+		p.Value = bytes.Clone(p.Value)
+		mutations[i] = p
+		t.stamps = append(t.stamps, stamp{value: p.Value, encode: encode})
+	}
+	return len(t.stamps) > 0
+}
+
+// fillStamps returns the Finalize that writes the value of the commit time
+// into each stamp of t, and then runs next, when it is not nil. It reads
+// the stamps of t when it runs, so that it fills those of the mutations
+// that BuildAgain built again.
+func (t *Tx) fillStamps(next func(commitrequest.Finalized) ([]logentry.Mutation, error)) func(commitrequest.Finalized) ([]logentry.Mutation, error) {
+	return func(f commitrequest.Finalized) ([]logentry.Mutation, error) {
+		for i, s := range t.stamps {
+			v, err := s.encode(f.CommitTime)
+			if err != nil {
+				return nil, err
+			}
+			if len(v) != len(s.value) {
+				return nil, fmt.Errorf("the value of put %d at the commit has %d bytes, and its placeholder %d", i, len(v), len(s.value))
+			}
+			copy(s.value, v)
+		}
+		if next == nil {
+			return nil, nil
+		}
+		return next(f)
+	}
 }
 
 // BuildAgain returns req, the request that Request gave, with the writes of
@@ -212,6 +279,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	}
 	req.Marks = marks
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
+	t.stampOnCommit(req.Mutations)
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.record != nil {
 		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))

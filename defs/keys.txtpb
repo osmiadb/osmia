@@ -137,15 +137,6 @@ kinds {
   class: KEY_CLASS_DATA
 }
 kinds {
-  name: "stream_state"
-  tag: "0c"
-  parts: "stream ID"
-  value: "The last scheduled time of the cron that the DB counted"
-  description: "The state of one Stream that the KV Store keeps"
-  encodings: "uint"
-  class: KEY_CLASS_DATA
-}
-kinds {
   name: "role"
   tag: "0d"
   parts: "unspecified parts"
@@ -296,7 +287,17 @@ kinds {
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "schedule_state"
+  tag: "1d"
+  parts: "schedule ID"
+  value: "The state of the automatic firing, as 52 bytes: the last scheduled time that the DB counted, the counts of the skipped times by reason, the reason of the last skip, the reason that the firing waits, and the last tick that the automatic firing added"
+  description: "The state of the automatic firing of one Schedule. Only the Global Shard has keys of this kind"
+  encodings: "uint"
+  class: KEY_CLASS_DATA
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"
 retired: "columnar_table"
+retired: "stream_state"

@@ -598,6 +598,38 @@ func dumpTo(b *strings.Builder, n any) {
 		} else {
 			list("start-job", n.Statement)
 		}
+	case *CreateSchedule:
+		items := []any{}
+		if n.IfNotExists {
+			items = append(items, "if-not-exists")
+		}
+		items = append(items, n.Name)
+		if n.Settings != nil {
+			items = append(items, "(with "+settings(n.Settings)+")")
+		}
+		list("create-schedule", items...)
+	case *AlterSchedule:
+		list("alter-schedule", n.Name, settings(n.Settings))
+	case *DropSchedule:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		items = append(items, n.Name)
+		if n.Cascade {
+			items = append(items, "cascade")
+		}
+		list("drop-schedule", items...)
+	case *TriggerSchedule:
+		items := []any{n.Name}
+		if n.Time != nil {
+			items = append(items, "(at "+dump(n.Time)+")")
+		}
+		list("trigger-schedule", appendTail(items, n.Returning)...)
+	case *PauseTarget:
+		list("pause", controlWords[n.Object], n.Name)
+	case *ResumeTarget:
+		list("resume", controlWords[n.Object], n.Name)
 	case *Unparsed:
 		w("(unparsed %s)", n.Kind())
 	default:
@@ -801,6 +833,9 @@ func assignments(list []*Assignment) string {
 	}
 	return "(set " + strings.Join(s, ", ") + ")"
 }
+
+// controlWords names each kind of the object of PAUSE and RESUME in a dump.
+var controlWords = map[ControlObject]string{ControlConsumer: "consumer", ControlQueue: "queue", ControlSchedule: "schedule"}
 
 func appendTail(items []any, returning []*SelectItem) []any {
 	if returning != nil {

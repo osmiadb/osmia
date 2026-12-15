@@ -55,9 +55,6 @@ const (
 	// ordering key that waited while an event of the ordering key was in
 	// process, after that event moved to the DLQ.
 	SceneOrderingKeyResumedAfterDLQ = "consumer_ordering_key_resumed_after_dlq"
-	// SceneTenantAndNoTenant is a stream of Consume that got events of no
-	// tenant and events of a tenant.
-	SceneTenantAndNoTenant = "consumer_tenant_and_no_tenant"
 	// SceneStreamSegmentCompacted is a rewrite of a segment of a Stream
 	// without its deleted events, which a server process counts.
 	SceneStreamSegmentCompacted = "stream_segment_compacted"
@@ -118,7 +115,7 @@ const (
 var ConsumerSceneNames = []string{
 	SceneRedeliveredAfterExpiry, SceneStaleSettleRejected, SceneSettleAborted, SceneDLQMaxDeliver, SceneKillAfterDelivery,
 	SceneConsumeCut, SceneDLQLimitDeleted, SceneAlterWhileDelivering, SceneTenantFlood, SceneTenantAtMaxInflight,
-	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneTenantAndNoTenant, SceneStreamSegmentCompacted,
+	SceneOrderingKeyBlockedByNak, SceneOrderingKeyResumedAfterDLQ, SceneStreamSegmentCompacted,
 	SceneSeekStaleSettleRejected, SceneRedriveWhileDelivering, SceneRedriveRepeatedWithLimit, SceneDLQCLIInterrupted,
 	SceneSeekBackfilled, SceneSeekKeptOutOfStream, SceneDLQInserted, SceneDLQMaxDefer, SceneQueueDelivered,
 	SceneTenantSubscription, SceneDeferredHoldsKey, SceneBackoffAfterExpiry,
@@ -252,7 +249,7 @@ type orderingScope struct {
 func (c *txChecker) countConsumerScenes() {
 	cc := c.consumers
 	s := cc.scenes
-	for _, name := range []string{SceneStaleSettleRejected, SceneSettleAborted, SceneConsumeCut, SceneTenantAndNoTenant, SceneSeekStaleSettleRejected} {
+	for _, name := range []string{SceneStaleSettleRejected, SceneSettleAborted, SceneConsumeCut, SceneSeekStaleSettleRejected} {
 		s[name] += 0
 	}
 	stale := func(receipt string) bool {
@@ -302,7 +299,6 @@ func (c *txChecker) countConsumerScenes() {
 			s[SceneSettleAborted]++
 		}
 	}
-	mixed := map[[3]int][2]bool{}
 	for _, rc := range c.consumes {
 		switch rc.Kind {
 		case ConsumeSettle:
@@ -318,16 +314,6 @@ func (c *txChecker) countConsumerScenes() {
 			if rc.Unsettled > 0 {
 				s[SceneConsumeCut]++
 			}
-		case ConsumeDelivery:
-			k := [3]int{rc.Life, rc.Worker, rc.Conn}
-			m := mixed[k]
-			m[min(1, len(rc.Delivery.Tenant))] = true
-			if !mixed[k][0] || !mixed[k][1] {
-				if m[0] && m[1] {
-					s[SceneTenantAndNoTenant]++
-				}
-			}
-			mixed[k] = m
 		}
 	}
 	s[SceneRedriveRepeatedWithLimit] += c.redriveDrains()

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -156,20 +157,25 @@ type counter struct {
 func (c *counter) high() uint64 { return max(c.taken, c.reserved) }
 
 // filled is the value that a mark of the value Counter wrote to a counter.
+// When the entry raises the counter, raise is the raise, mark is the mark,
+// and c is nil when the Adjudicator did not hold the counter at the fill.
 type filled struct {
 	c     *counter
 	value uint64
+	raise *raising
+	mark  commitrequest.Mark
 }
 
 // TakeNumber returns the next number of the counter of the mark m, of the
 // value Counter, to a transaction whose snapshot is at the LSN snapshot: one
 // more than the highest number that the counter gave or that a writer raised
-// it to. The counter never gives the number again. It fails with
+// it to, and than floor, the number to which the transaction raises the
+// counter at its commit. The counter never gives the number again. It fails with
 // commitrequest.CounterDeleted when an entry after snapshot deleted the
 // counter, or when the deletes that the Adjudicator keeps begin after
 // snapshot.
 // TakeNumber returns 0 when that number would be above limit, the highest
-// number of the counter. When the Adjudicator does not hold the counter,
+// number of the counter, and then leaves the counter as it was. When the Adjudicator does not hold the counter,
 // TakeNumber reads it with read. When it holds maxHeldCounters counters, and
 // none of them has its value in an entry, it first appends an entry that
 // writes some of them, and waits for the token of serial to append it. A
@@ -178,8 +184,8 @@ type filled struct {
 //
 // TakeNumber fails with the error of read, with the error of ctx when ctx
 // ends before the token, and as append does.
-func (a *Adjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
-	return a.counters.take(m, limit, snapshot, read, a.locked(ctx))
+func (a *Adjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	return a.counters.take(m, limit, floor, snapshot, read, a.locked(ctx))
 }
 
 // RaiseCounter raises the counter of the mark m to n when the counter gave
@@ -195,8 +201,8 @@ func (a *Adjudicator) RaiseCounter(ctx context.Context, m commitrequest.Mark, li
 // TakeNumber is Adjudicator.TakeNumber for a statement of the run alone r.
 // The run holds the token of serial, so an entry that makes room is
 // appended at once. It fails after the end of the run.
-func (r *Alone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
-	return r.a.counters.take(m, limit, snapshot, read, r.held(ctx))
+func (r *Alone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	return r.a.counters.take(m, limit, floor, snapshot, read, r.held(ctx))
 }
 
 // RaiseCounter is Adjudicator.RaiseCounter for a statement of the run alone
@@ -227,7 +233,7 @@ func (a *Adjudicator) TakeRowID(ctx context.Context, key []byte, snapshot logent
 	if kind, ok := keys.KindOf(key); !ok || kind != keys.RowIdCounter {
 		return 0, fmt.Errorf("take a row ID: the key is not of kind %s", keys.RowIdCounter.Name())
 	}
-	return a.counters.take(RowIDCounterMark(key), math.MaxUint64, snapshot, read, a.locked(ctx))
+	return a.counters.take(RowIDCounterMark(key), math.MaxUint64, 0, snapshot, read, a.locked(ctx))
 }
 
 // TakeRowID is Adjudicator.TakeRowID for a statement of the run alone r.
@@ -235,7 +241,7 @@ func (r *Alone) TakeRowID(ctx context.Context, key []byte, snapshot logentry.LSN
 	if kind, ok := keys.KindOf(key); !ok || kind != keys.RowIdCounter {
 		return 0, fmt.Errorf("take a row ID: the key is not of kind %s", keys.RowIdCounter.Name())
 	}
-	return r.a.counters.take(RowIDCounterMark(key), math.MaxUint64, snapshot, read, r.held(ctx))
+	return r.a.counters.take(RowIDCounterMark(key), math.MaxUint64, 0, snapshot, read, r.held(ctx))
 }
 
 // flusher appends the entry of the marks marks, which write counters that
@@ -270,7 +276,7 @@ func (r *Alone) held(ctx context.Context) flusher {
 // writes no key that a request reads, so it does not join the history.
 func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) error {
 	now := a.clock.Now()
-	mutations, filled := a.fill(nil, marks, now, nil)
+	mutations, filled := a.fill(nil, marks, now, nil, nil)
 	if len(mutations) == 0 {
 		return nil
 	}
@@ -283,16 +289,18 @@ func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) err
 	return nil
 }
 
-// take is TakeNumber on the counters cs, which make room with flush.
-func (cs *counters) take(m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter, flush flusher) (uint64, error) {
+// take is TakeNumber on the counters cs, which make room with flush. It
+// checks the limit before it changes the counter, so a floor at the limit
+// gives no number and leaves the counter below it.
+func (cs *counters) take(m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter, flush flusher) (uint64, error) {
 	var n uint64
 	var deleted logentry.LSN
 	err := cs.use(m, limit, read, flush, func(c *counter) {
 		if deleted = cs.deletedAfter(m.Key, snapshot); deleted != 0 {
 			return
 		}
-		if c.taken < c.limit {
-			c.taken++
+		if from := max(c.taken, floor); from < c.limit {
+			c.taken = from + 1
 			n = c.taken
 		}
 	})
@@ -327,6 +335,162 @@ func (cs *counters) raise(m commitrequest.Mark, limit, n uint64, read commitrequ
 	return cs.use(m, limit, read, flush, func(c *counter) { c.taken = max(c.taken, min(n, c.limit)) })
 }
 
+// The commit of a request raises the counters of its CounterRaises, as SET
+// AUTO_INCREMENT asks: a request that aborts, a request that fails before
+// the Journal takes its entry, and a run that commits nothing, raise no
+// counter. Before the request takes the token of serial, preloadRaised reads
+// each such counter that the Adjudicator does not hold. Under the token,
+// prepareRaises checks the reads and changes no counter, and the marks of
+// the entry write the raised values. Only after the Journal took the entry
+// does appended raise the counters, and hold the counters that it read. It
+// holds them beyond maxHeldCounters, as the raises of one request are few,
+// and their entry writes their values, so the next counter that needs room
+// lets go of them. When the floor rose above the state of a read meanwhile,
+// or the Adjudicator let go of a counter that it held at the preload, the
+// request reads again, and decides again.
+
+// checkRaises fails when a raise of raises cannot be made: it is not of a
+// counter of an AUTO_INCREMENT column, its floor is not from 1 up to its
+// limit, or marks has no mark of the value Counter that writes its counter.
+func checkRaises(raises []commitrequest.CounterRaise, marks []commitrequest.Mark) error {
+	if len(raises) == 0 {
+		return nil
+	}
+	written := make(map[string]bool, len(marks))
+	for _, m := range marks {
+		if m.Value == commitrequest.Counter {
+			written[string(m.Key)] = true
+		}
+	}
+	for _, r := range raises {
+		switch kind, ok := keys.KindOf(r.Key); {
+		case !ok || kind != keys.AutoIncrement:
+			return fmt.Errorf("a raise of a counter has a key that is not of the kind %s", keys.AutoIncrement.Name())
+		case r.Floor == 0 || r.Floor > r.Limit:
+			return fmt.Errorf("a raise of a counter has the floor %d, outside 1 to its limit %d", r.Floor, r.Limit)
+		case !written[string(r.Key)]:
+			return errors.New("a raise of a counter has no mark that writes the counter")
+		}
+	}
+	return nil
+}
+
+// preloadRaised returns the value of the counter of each raise of raises
+// that cs does not hold, which it reads with the read that readFor returns
+// for its key, from a state at the floor or after it.
+func (cs *counters) preloadRaised(raises []commitrequest.CounterRaise, readFor func(key []byte) commitrequest.ReadCounter) (map[string]loadedCounter, error) {
+	var out map[string]loadedCounter
+	for _, r := range raises {
+		k := string(r.Key)
+		if _, done := out[k]; done {
+			continue
+		}
+		cs.mu.Lock()
+		_, held := cs.held[k]
+		floor := cs.floor
+		cs.mu.Unlock()
+		if held {
+			continue
+		}
+		value, at, err := readFor(r.Key)(floor)
+		if err != nil {
+			return nil, err
+		}
+		if out == nil {
+			out = make(map[string]loadedCounter)
+		}
+		out[k] = loadedCounter{value: value, at: at}
+	}
+	return out, nil
+}
+
+// loadedCounter is the value of a counter in the state at the LSN at.
+type loadedCounter struct {
+	value uint64
+	at    logentry.LSN
+}
+
+// raising is the raise of one counter by the entry of a request.
+type raising struct {
+	// to is the number to which the entry raises the counter, and limit is
+	// the highest number of the counter.
+	to, limit uint64
+	// base is the value of the counter when the Adjudicator lets go of it
+	// before the fill: the value that the last entry of the counter wrote,
+	// or the value that the preload read.
+	base uint64
+}
+
+// prepareRaises returns the raise of the counter of each raise of raises,
+// by its key, and reports true. A counter that cs does not hold has its
+// value in pre, read from a state at the floor or after it. When pre has no
+// such value of a counter, prepareRaises reports false. It changes no
+// counter: appended raises them after the Journal took the entry.
+//
+// The caller holds the token of serial, so no entry writes a counter until
+// the fill. A counter that cs lets go of before the fill had its value in
+// an entry, which base holds.
+func (cs *counters) prepareRaises(raises []commitrequest.CounterRaise, pre map[string]loadedCounter) (map[string]raising, bool) {
+	if len(raises) == 0 {
+		return nil, true
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	out := make(map[string]raising, len(raises))
+	for _, r := range raises {
+		k := string(r.Key)
+		ra := raising{to: min(r.Floor, r.Limit), limit: r.Limit}
+		if c, ok := cs.held[k]; ok {
+			ra.base = c.written
+		} else if lc, ok := pre[k]; ok && lc.at >= cs.floor {
+			ra.base = lc.value
+		} else {
+			return nil, false
+		}
+		if prev, ok := out[k]; ok {
+			ra.to = max(ra.to, prev.to)
+		}
+		out[k] = ra
+	}
+	return out, true
+}
+
+// raised returns the counter at key and the value that a mark of the counter
+// writes now, raised by r: the counter is nil when the Adjudicator does not
+// hold it.
+func (cs *counters) raised(key []byte, r raising) (*counter, uint64) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	c, ok := cs.held[string(key)]
+	if !ok {
+		return nil, max(r.base, r.to)
+	}
+	return c, max(c.high(), min(r.to, c.limit))
+}
+
+// readCounter returns the read of the counter of an AUTO_INCREMENT column at
+// key, from the state through ReadChunk: the number of its message
+// AutoIncrementCounter, or 0 when the state has no counter. It fails when
+// the Adjudicator has no ReadChunk, or the value does not decode.
+func (a *Adjudicator) readCounter(ctx context.Context) func(key []byte) commitrequest.ReadCounter {
+	return func(key []byte) commitrequest.ReadCounter {
+		return func(from logentry.LSN) (uint64, logentry.LSN, error) {
+			if a.readChunk == nil {
+				return 0, 0, errors.New("the Adjudicator reads no state, so it cannot read a counter that it does not hold")
+			}
+			value, at, err := a.readChunk(ctx, key, from)
+			if err != nil || value == nil {
+				return 0, at, err
+			}
+			var msg internalv1.AutoIncrementCounter
+			if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, &msg); err != nil {
+				return 0, at, fmt.Errorf("decode the value of the key of a counter: %w", err)
+			}
+			return msg.GetHighestNumber(), at, nil
+		}
+	}
+}
+
 // SaveNumbers returns when a committed entry holds the counter of each save
 // at the number of the save or above it, so that no later term gives the
 // number again, and the caller can show the number. When the Adjudicator
@@ -352,7 +516,7 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			return err
 		}
 		now := a.clock.Now()
-		mutations, filled := a.fill(nil, marks, now, nil)
+		mutations, filled := a.fill(nil, marks, now, nil, nil)
 		if len(mutations) == 0 {
 			own = false
 			wait = laterTicket(wait, a.counters.floorTicketOf())
@@ -590,6 +754,7 @@ func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logen
 
 // appended records that the entry of ticket, which the Journal took, wrote
 // each counter of filled with its value, and had the mutations mutations.
+// It raises each counter that the entry raises, and holds it.
 // Then the Adjudicator lets go of each counter whose key a mutation
 // deletes, and raises the floor to the entry when a mutation deletes keys.
 func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations []logentry.Mutation) {
@@ -597,7 +762,19 @@ func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	for _, f := range filled {
-		f.c.written, f.c.at, f.c.atTicket = f.value, lsn, ticket
+		c := f.c
+		if f.raise != nil {
+			// The Adjudicator can let go of the counter, and read it again,
+			// after the fill: the entry is the last one that wrote it.
+			k := string(f.mark.Key)
+			var ok bool
+			if c, ok = cs.held[k]; !ok {
+				c = &counter{mark: f.mark, taken: f.value, limit: f.raise.limit}
+				cs.held[k] = c
+			}
+			c.taken = max(c.taken, min(f.raise.to, c.limit))
+		}
+		c.written, c.at, c.atTicket = f.value, lsn, ticket
 	}
 	var ranges, keys []commitrequest.Range
 	for _, m := range mutations {

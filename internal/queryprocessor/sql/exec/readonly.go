@@ -128,6 +128,9 @@ func (r *ReadOnly) TakeNumber(commitrequest.Mark, uint64) (uint64, error) { retu
 // RaiseCounter raises no counter, because a query writes no row.
 func (r *ReadOnly) RaiseCounter(commitrequest.Mark, uint64, uint64) error { return r.refuse() }
 
+// RaiseOnCommit raises no counter, because a query does not commit.
+func (r *ReadOnly) RaiseOnCommit(commitrequest.Mark, uint64, uint64) error { return r.refuse() }
+
 // Inserted records nothing, because a query adds no row.
 func (r *ReadOnly) Inserted(*catalog.Table, []types.Value) { r.wrote() }
 

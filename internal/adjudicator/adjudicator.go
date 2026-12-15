@@ -696,6 +696,9 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkMarks(req.Marks); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkRaises(req.CounterRaises, req.Marks); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	if err := checkBitmapEdits(req.BitmapEdits, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -778,6 +781,9 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err := checkMarks(req.Marks); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	if err := checkRaises(req.CounterRaises, req.Marks); err != nil {
+		return commitrequest.Answer{}, err
+	}
 	if err := checkBitmapEdits(req.BitmapEdits, r.a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
@@ -826,11 +832,13 @@ func checkMarks(marks []commitrequest.Mark) error {
 type preloaded struct {
 	chunks   map[string]loadedChunk
 	counters map[string]loadedChunk
+	raised   map[string]loadedCounter
 	streams  *streamLoads
 }
 
 // preload reads the bitmap chunks, any evicted counters deleted in the same
-// batch, and the state of the Streams of req that the caches do not hold.
+// batch, the counters that req raises, and the state of the Streams of req
+// that the caches do not hold.
 func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pre *preloaded) error {
 	chunks, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
 	if err != nil {
@@ -840,7 +848,11 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 	if err != nil {
 		return err
 	}
-	pre.chunks, pre.counters = chunks, counters
+	raised, err := a.counters.preloadRaised(req.CounterRaises, a.readCounter(ctx))
+	if err != nil {
+		return err
+	}
+	pre.chunks, pre.counters, pre.raised = chunks, counters, raised
 	return a.streams.preload(ctx, pre.streams, a.readChunk, a.readRange)
 }
 
@@ -908,7 +920,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if retryCounters {
 		return commitrequest.Answer{}, true, nil
 	}
-	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
 	var token [32]byte
 	if req.FencePrecondition != nil {
 		token = req.FencePrecondition.Token.Sum()
@@ -917,6 +928,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
+	raises, ok := a.counters.prepareRaises(req.CounterRaises, pre.raised)
+	if !ok {
+		return commitrequest.Answer{}, true, nil
+	}
+	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored, raises)
 	if fenceWrites {
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
@@ -1095,8 +1111,9 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 // counter that the Adjudicator no longer holds writes nothing. fill also
 // returns the value that each other mark of a counter writes. The caller
 // holds the token of serial, so the values of the marks follow the order of
-// the LSNs.
-func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, restored map[string][]byte) ([]logentry.Mutation, []filled) {
+// the LSNs. A mark of a counter of raises writes the value raised, also when
+// the Adjudicator does not hold the counter.
+func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, restored map[string][]byte, raises map[string]raising) ([]logentry.Mutation, []filled) {
 	if len(marks) == 0 {
 		return mutations, nil
 	}
@@ -1114,6 +1131,12 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 			v = uint64(now.UnixNano())
 			appendNumber = binary.BigEndian.AppendUint64
 		case commitrequest.Counter:
+			if r, ok := raises[string(m.Key)]; ok {
+				var c *counter
+				c, v = a.counters.raised(m.Key, r)
+				counters = append(counters, filled{c: c, value: v, raise: &r, mark: m})
+				break
+			}
 			c, high := a.counters.value(m.Key)
 			if c == nil {
 				if raw, ok := restored[string(m.Key)]; ok {

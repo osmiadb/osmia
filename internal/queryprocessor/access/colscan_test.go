@@ -367,7 +367,7 @@ func (c colCursor) Close() error { return nil }
 type colLeader struct{ counters map[string]uint64 }
 
 func (l *colLeader) NewObjectID() (uint64, error) { return 1, nil }
-func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+func (l *colLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, _ uint64, _ logentry.LSN) (uint64, error) {
 	if l.counters[string(m.Key)] >= limit {
 		return 0, nil
 	}

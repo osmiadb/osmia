@@ -75,6 +75,10 @@ type Request struct {
 	// Marks are the writes of the values that the commit order fixes. The
 	// entry has them after Mutations.
 	Marks []Mark
+	// CounterRaises are the raises of the counters of AUTO_INCREMENT
+	// columns that the commit makes, such as those of SET AUTO_INCREMENT.
+	// The mark of each counter is among Marks.
+	CounterRaises []CounterRaise
 	// BitmapEdits are bit set and clear deltas against 4,096-bit forward bitmap
 	// index chunks. The Adjudicator merges them onto the current chunk state
 	// when deciding the commit, emits canonical TablePut or TableDelete
@@ -773,6 +777,18 @@ func (e CounterDeleted) Error() string {
 // value of the counter, which is 0 when the state has no counter, and the
 // LSN of the state that it read.
 type ReadCounter func(from logentry.LSN) (value uint64, at logentry.LSN, err error)
+
+// CounterRaise is a raise of the counter of an AUTO_INCREMENT column at the
+// commit of a request: Key is the key of the counter, whose mark of the value
+// Counter is among the Marks of the request, Limit is the highest number of
+// the counter, and Floor, from 1 up to Limit, is the number to which the
+// commit raises the counter. When the request commits, the counter gives
+// only numbers above Floor after it, and the mark of the counter writes
+// Floor or more. A request that does not commit raises no counter.
+type CounterRaise struct {
+	Key          []byte
+	Limit, Floor uint64
+}
 
 // Save is a number that the counter of a mark must hold in a committed entry
 // before the caller shows the number: the mark of the counter, of the value

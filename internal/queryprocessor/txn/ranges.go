@@ -122,6 +122,7 @@ func build(r Ranges, tables []*catalog.Table) ([]logentry.TableDeleteRange, erro
 func (t *Tx) DeleteRange(lower, upper []byte) {
 	r := logentry.TableDeleteRange{Lower: lower, Upper: upper}
 	t.writes.delRanges(deletion{ranges: []logentry.TableDeleteRange{r}})
+	t.dropFloors([]logentry.TableDeleteRange{r})
 	t.wrote(r)
 }
 
@@ -131,7 +132,9 @@ func (t *Tx) DeleteRange(lower, upper []byte) {
 // the ranges again in the catalog of the commit, and deletes those: so the
 // delete reaches a table that another transaction created after the
 // snapshot. A key that t writes after the call stays, also in a range that
-// the commit builds. It fails when t failed before, or when r does not
+// the commit builds. A counter that a range deletes, as PURGE TENANT
+// deletes the counters of its tenant, loses the raise of RaiseOnCommit
+// before the call. It fails when t failed before, or when r does not
 // build.
 func (t *Tx) DeleteRanges(r Ranges) error {
 	if err := t.Failed(); err != nil {
@@ -146,6 +149,7 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 		return err
 	}
 	t.writes.delRanges(deletion{ranges: ranges, of: r})
+	t.dropFloors(ranges)
 	for _, m := range ranges {
 		t.wrote(m)
 	}

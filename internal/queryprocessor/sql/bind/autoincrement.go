@@ -150,3 +150,48 @@ func (scalars) LastInsertValue(functions.Signature) scalarKernel {
 		}), nil
 	}
 }
+
+// SetAutoIncrement is a SET AUTO_INCREMENT: it raises the counter of the
+// AUTO_INCREMENT column at the position Pos of Table, of the tenant of the
+// request, to the value of Value at the commit. Value has the type of the
+// column.
+type SetAutoIncrement struct {
+	Nested
+	Table Table
+	Pos   int
+	Value *Expr
+}
+
+func (*SetAutoIncrement) bound() {}
+
+// bindSetAutoIncrement binds SET AUTO_INCREMENT ON <table> (<column>) =
+// <expr>. The request reaches the table as a statement that writes it does:
+// a request with a tenant raises the counter of its tenant in a TENANT KEY
+// table of its tenant type, and a request without a tenant the counter of a
+// GLOBAL or SHARED table. The column is an AUTO_INCREMENT column, and the
+// expression has its type, as a value that an INSERT writes to the column
+// does: a literal and a bare parameter take the type of the column, also a
+// nominal type, and an expression of another type fails with TYPE_MISMATCH.
+func (b *binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
+	if err := b.checkTableWriteTarget(s.Table); err != nil {
+		return nil, err
+	}
+	t, err := b.useTable(s.Table)
+	if err != nil {
+		return nil, err
+	}
+	pos, ok := t.Def.ColumnIndexByName(s.Column.Name)
+	if !ok {
+		return nil, notFound(catalog.ObjectColumn, t.Name+"."+s.Column.Name)
+	}
+	col := t.Def.Columns[pos]
+	if !col.AutoIncrement {
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is not an AUTO_INCREMENT column, so it has no counter that SET AUTO_INCREMENT raises", col.Name, t.Name))
+	}
+	value, err := b.assigned(s.Value, col, &scope{})
+	if err != nil {
+		return nil, err
+	}
+	return &SetAutoIncrement{Table: t, Pos: pos, Value: value}, nil
+}

@@ -332,9 +332,9 @@ type uncommittedLeader struct {
 
 func (l *uncommittedLeader) NewObjectID() (uint64, error) { return l.ids.NewObjectID() }
 
-func (l *uncommittedLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+func (l *uncommittedLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit, floor uint64, _ logentry.LSN) (uint64, error) {
 	n, err := l.number(m.Key)
-	if err != nil || n >= limit {
+	if n = max(n, floor); err != nil || n >= limit {
 		return 0, err
 	}
 	l.numbers[string(m.Key)] = n + 1

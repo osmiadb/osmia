@@ -44,7 +44,10 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 			return n == 0, err
 		},
 		"RaiseCounter": func(r *ReadOnly) (bool, error) { return true, r.RaiseCounter(commitrequest.Mark{}, 0, 0) },
-		"Inserted":     func(r *ReadOnly) (bool, error) { r.Inserted(nil, nil); return true, nil },
+		"RaiseOnCommit": func(r *ReadOnly) (bool, error) {
+			return true, r.RaiseOnCommit(commitrequest.Mark{}, 0, 0)
+		},
+		"Inserted": func(r *ReadOnly) (bool, error) { r.Inserted(nil, nil); return true, nil },
 		"Emit": func(r *ReadOnly) (bool, error) {
 			e, err := r.Emit(0, "", "", logentry.StreamEvent{}, commitrequest.Schedule{}, 0)
 			return e == (txn.Emitted{}), err
@@ -75,7 +78,7 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 	}
 	returnsError := map[string]bool{
 		"DeleteRanges": true, "CatalogBytes": true, "TenantTypes": true, "NewObjectID": true,
-		"TakeNumber": true, "RaiseCounter": true, "Emit": true, "Trigger": true,
+		"TakeNumber": true, "RaiseCounter": true, "RaiseOnCommit": true, "Emit": true, "Trigger": true,
 		"NameReceipt": true, "Cancel": true, "CancelNamed": true, "Settle": true,
 		"TakeDeadLetters": true, "InsertDeadLetter": true, "Seek": true,
 	}

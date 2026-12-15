@@ -284,7 +284,10 @@ var crossTenantOnlyViews = map[systemviews.View]bool{systemviews.TenantFences: t
 // with a tenant and a CROSS TENANT query, and a Query without a tenant
 // fails. A view of the operation of every tenant answers a CROSS TENANT
 // query alone. CROSS TENANT EXCLUDING FENCED reads no view. No transaction
-// reads a view of these kinds, also with a tenant and read-only.
+// reads a view of these kinds, also with a tenant and read-only. The view of
+// the counters, system.auto_increments, answers a Query in each mode, and a
+// read-only transaction with a tenant and without one, but no transaction
+// that may write.
 func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -342,6 +345,35 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 					cl.queryFailsIn(t, f[0], f[1], invalid)
 				}
 				inTx(v)
+			}
+
+			counters := systemviews.AutoIncrements
+			sql := "SELECT * FROM " + counters.String() + " LIMIT 0"
+			for _, a := range [][2]string{{"a", sql}, {"", sql}, {"", "CROSS TENANT " + sql}} {
+				cl.checkQueryIn(t, a[0], a[1], viewColumns(counters), nil, false)
+			}
+			cl.queryFailsIn(t, "", "CROSS TENANT EXCLUDING FENCED "+sql, invalid)
+			for _, tenant := range []string{"", "a"} {
+				for _, readOnly := range []bool{false, true} {
+					res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey(tenant), ReadOnly: readOnly, Steps: []*osmiav1.SqlStep{sqlStep(sql)}})
+					got := record(t, "ExecuteTx", res, err)
+					what := fmt.Sprintf("a batch with the tenant %q and read_only %v of %s", tenant, readOnly, sql)
+					if readOnly {
+						if got.code != 0 {
+							t.Errorf("%s = %v, want its result", what, got)
+						}
+						continue
+					}
+					checkFailure(t, what, got, stepFailure(invalid, 1))
+				}
+				tx := g.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tenant), ReadOnly: true})
+				tx.run(t, sqlStep(sql))
+				if got := tx.commit(t); got.code != 0 {
+					t.Errorf("the commit of a read-only transaction of the tenant %q that read %s = %v, want committed", tenant, sql, got)
+				}
+				tx = g.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tenant)})
+				got, _ := tx.execute(t, sqlStep(sql))
+				checkFailure(t, fmt.Sprintf("a transaction of the tenant %q that may write of %s", tenant, sql), got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}})
 			}
 		},
 	})
@@ -440,4 +472,40 @@ func TestSystemIndexesOrderingAndLinkIndexes(t *testing.T) {
 func (c *client) checkView(t *testing.T, sql string, params []*osmiav1.Value, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool) {
 	t.Helper()
 	c.checkQueryParamsIn(t, "", sql, params, columns, want, ordered)
+}
+
+// system.auto_increments shows a row for each counter that gave a number:
+// the counters of the tenant of a Query with a tenant, the counters of the
+// tables without TENANT KEY to a Query without a tenant, and both, of every
+// tenant, also a fenced one, to a CROSS TENANT query. A counter that gave
+// no number has no row.
+func TestSystemViewsShowTheCountersOfTheModeOfTheQuery(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test reads the view with Query; the batches only raise the counters"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createNumberedOrders), sqlStep(createNumberedLines), sqlStep(createTKString), sqlStep(createNumberedNotes))
+			cl.batch(t, sqlStep("SET AUTO_INCREMENT ON orders (id) = 7"))
+			cl.batchIn(t, "a", sqlStep("SET AUTO_INCREMENT ON notes (id) = 3"))
+			cl.batchIn(t, "b", sqlStep("SET AUTO_INCREMENT ON notes (id) = 5"))
+			cl.batchIn(t, "c", sqlStep("SET AUTO_INCREMENT ON notes (id) = 0"))
+			fence := &osmiav1.ExecuteTxRequest{Tenant: tenantKey("b"), FenceToken: fenceToken("counters"), Steps: sqlSteps("FENCE TENANT")}
+			if res, err := cl.rawTx(t.Context(), fence); record(t, "ExecuteTx", res, err).code != 0 {
+				t.Fatalf("FENCE TENANT of the tenant b: %v", err)
+			}
+			const view = "SELECT table_name, tenant, last_value FROM system.auto_increments"
+			cl.checkQueryIn(t, "a", view, counterColumns, []*osmiav1.Row{autoIncrementRow("notes", "a", 3)}, false)
+			cl.checkQueryIn(t, "c", view, counterColumns, nil, false)
+			cl.checkQueryIn(t, "", view, counterColumns, []*osmiav1.Row{autoIncrementRow("orders", "", 7)}, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT "+view, counterColumns, []*osmiav1.Row{
+				autoIncrementRow("orders", "", 7), autoIncrementRow("notes", "a", 3), autoIncrementRow("notes", "b", 5),
+			}, false)
+			tenantType := []*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "tenant_type", Type: "Nullable(STRING)"}}
+			cl.checkQueryIn(t, "a", "SELECT column_name, tenant_type FROM system.auto_increments", tenantType, []*osmiav1.Row{values(stringValue("id"), stringValue("public.tk_string"))}, false)
+		},
+	})
 }

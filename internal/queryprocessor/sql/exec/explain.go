@@ -26,6 +26,8 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
 	case *plan.TruncateTable:
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
+	case *plan.SetAutoIncrement:
+		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
 	case *plan.Emit:
 		useEvents(tx, of.Stream)
 	case *plan.Cancel:

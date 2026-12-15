@@ -245,12 +245,12 @@ func (a *testAdjudicator) TenantFence(t keyspace.Tenant) (keyspace.TenantFence, 
 }
 
 // TakeNumber runs beforeTake before it takes the number.
-func (a *testAdjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+func (a *testAdjudicator) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	if f := a.beforeTake; f != nil {
 		a.beforeTake = nil
 		f()
 	}
-	return a.Adjudicator.TakeNumber(ctx, m, limit, snapshot, read)
+	return a.Adjudicator.TakeNumber(ctx, m, limit, floor, snapshot, read)
 }
 
 func (a *testAdjudicator) Alone(ctx context.Context) (Alone, error) {
@@ -270,9 +270,9 @@ type testAlone struct {
 
 // TakeNumber counts the numbers that statements of runs alone take through
 // the run.
-func (r *testAlone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+func (r *testAlone) TakeNumber(ctx context.Context, m commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	r.a.aloneNumbers.Add(1)
-	return r.Alone.TakeNumber(ctx, m, limit, snapshot, read)
+	return r.Alone.TakeNumber(ctx, m, limit, floor, snapshot, read)
 }
 
 func (r *testAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {

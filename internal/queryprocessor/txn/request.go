@@ -39,8 +39,9 @@ import (
 // request has the mark of the counter of the object IDs, so that the counter
 // holds the highest ID at the commit. The request has the mark of each
 // counter of an AUTO_INCREMENT column that t took a number from or raised,
-// so that the counter holds each number of t at the commit. The key of a
-// counter is no write of the request: no transaction reads it.
+// so that the counter holds each number of t at the commit, and the raise
+// of each counter that t raises at the commit. The key of a counter is no
+// write of the request: no transaction reads it.
 //
 // When t writes the record of an idempotency key, the request has its mark,
 // and the key of the record is a write of the request. When t wrote nothing
@@ -88,6 +89,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
 	}
 	req.Marks = append(req.Marks, t.counterMarks()...)
+	req.CounterRaises = t.counterRaises()
 	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
@@ -277,6 +279,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		return commitrequest.Request{}, err
 	}
 	req.Marks = marks
+	req.CounterRaises = survivingRaises(req.CounterRaises, marks)
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
 	t.stampOnCommit(req.Mutations)
 	req.BitmapEdits = t.writes.bitmapEdits()

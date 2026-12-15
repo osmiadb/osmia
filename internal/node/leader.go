@@ -299,12 +299,12 @@ func (a termAdjudicator) NewObjectID() (uint64, error) {
 	return adj.NewObjectID()
 }
 
-func (a termAdjudicator) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+func (a termAdjudicator) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit, floor uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
 	adj, err := a.sh.leading()
 	if err != nil {
 		return 0, err
 	}
-	return adj.TakeNumber(ctx, mark, limit, snapshot, read)
+	return adj.TakeNumber(ctx, mark, limit, floor, snapshot, read)
 }
 
 func (a termAdjudicator) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {

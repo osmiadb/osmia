@@ -87,6 +87,12 @@ type Txn interface {
 	// RaiseCounter raises the counter of the mark m to n, when the counter
 	// gave no number as high as n, as TakeNumber takes a number.
 	RaiseCounter(m commitrequest.Mark, limit, n uint64) error
+	// RaiseOnCommit raises the counter of the mark m to n at the commit of
+	// the transaction, when the counter gave no number as high as n. n is
+	// from 1 up to limit, the highest number of the counter. The numbers
+	// that the transaction takes from the counter after it are above n. A
+	// transaction that does not commit raises nothing.
+	RaiseOnCommit(m commitrequest.Mark, limit, n uint64) error
 	// Inserted records that a statement added the row values to the table
 	// def, for last_insert_value().
 	Inserted(def *catalog.Table, values []types.Value)
@@ -481,6 +487,11 @@ func useTables(tx Txn, p plan.Plan) {
 				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 			}
 		}
+	case *plan.SetAutoIncrement:
+		def := p.Table.Def
+		written := []catalog.ColumnID{def.Columns[p.Pos].ID}
+		tx.UseColumns(def, p.Table.Schema, p.Table.Object, txn.ColumnUse{Written: written})
+		useColumnNominalTypes(tx, def.Columns, written)
 	case *plan.Emit:
 		s, def := p.Stream, p.Table.Def
 		useEventColumns(tx, s.ID, s.Events, s.Schema, s.Object, txn.ColumnUse{
@@ -705,6 +716,8 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 		return r.delete(p, env)
 	case *plan.TruncateTable:
 		return r.truncateTable(p)
+	case *plan.SetAutoIncrement:
+		return r.setAutoIncrement(p, env)
 	case *plan.PurgeTenant:
 		return r.purgeTenant()
 	case *plan.FenceTenant:

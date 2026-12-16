@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -208,8 +209,8 @@ func (r *runner) close() error {
 	if err := r.drain(); err != nil {
 		return err
 	}
-	for n, v := range r.views {
-		if err := v.c.Close(); err != nil {
+	for _, n := range slices.Sorted(maps.Keys(r.views)) {
+		if err := r.views[n].c.Close(); err != nil {
 			return fmt.Errorf("close the cursor of view %d: %w", n, err)
 		}
 	}

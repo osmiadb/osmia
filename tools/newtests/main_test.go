@@ -50,10 +50,10 @@ func added(t *testing.T, before, after map[string]string) string {
 
 func TestATestOfTheHeadThatTheBaseDoesNotHaveIsAdded(t *testing.T) {
 	before := map[string]string{
-		"a/a_test.go": testFile("a", "func TestOld(t *testing.T) {}"),
+		"a/a_test.go": testFile("a", "func TestOld(t *testing.T) {}", "func FuzzOld(f *testing.F) {}"),
 	}
 	after := map[string]string{
-		"a/a_test.go":      testFile("a", "func TestOld(t *testing.T) {}", "func TestNew(t *testing.T) {}"),
+		"a/a_test.go":      testFile("a", "func TestOld(t *testing.T) {}", "func FuzzOld(f *testing.F) {}", "func TestNew(t *testing.T) {}", "func FuzzNew(f *testing.F) {}"),
 		"a/more_test.go":   testFile("a_test", "func TestAnother(t *testing.T) {}"),
 		"b/c/c_test.go":    testFile("c", "func TestInANewPackage(t *testing.T) {}"),
 		"root_test.go":     testFile("root", "func TestAtTheRoot(t *testing.T) {}"),
@@ -63,7 +63,7 @@ func TestATestOfTheHeadThatTheBaseDoesNotHaveIsAdded(t *testing.T) {
 		"a/a_internal.txt": "func TestNotGo(t *testing.T) {}",
 	}
 	want := ".\tTestAtTheRoot\n" +
-		"./a\tTestAnother|TestNew\n" +
+		"./a\tFuzzNew|TestAnother|TestNew\n" +
 		"./b/c\tTestInANewPackage\n" +
 		"./e\tTestOld\n"
 	if got := added(t, before, after); got != want {
@@ -144,17 +144,22 @@ func TestOnlyTheFunctionsThatGoTestRunsAreTests(t *testing.T) {
 			"func TestResult(t *testing.T) error { return nil }",
 			"func BenchmarkX(b *testing.B) {}",
 			"func FuzzX(f *testing.F) {}",
+			"func Fuzz(f *testing.F) {}",
+			"func Fuzzlower(f *testing.F) {}",
+			"func FuzzOfT(t *testing.T) {}",
+			"func TestOfF(f *testing.F) {}",
+			"func FuzzResult(f *testing.F) error { return nil }",
 			"func ExampleX() {}",
 			"type s struct{}",
 			"func (s) TestMethod(t *testing.T) {}",
 			"var TestVar = 1",
 		),
-		"b/b_test.go": "package b\n\nimport tt \"testing\"\n\nfunc TestOfAnAlias(t *tt.T) {}\n",
+		"b/b_test.go": "package b\n\nimport tt \"testing\"\n\nfunc TestOfAnAlias(t *tt.T) {}\n\nfunc FuzzOfAnAlias(f *tt.F) {}\n",
 		"c/c_test.go": "package c\n\nimport . \"testing\"\n\nfunc TestOfADotImport(t *T) {}\n",
 		"d/d_test.go": "package d\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) { m.Run() }\n",
 	}
-	want := "./a\tTest|TestMain|TestUnnamed|Test_underscore|TestÄ\n" +
-		"./b\tTestOfAnAlias\n" +
+	want := "./a\tFuzz|FuzzX|Test|TestMain|TestUnnamed|Test_underscore|TestÄ\n" +
+		"./b\tFuzzOfAnAlias|TestOfAnAlias\n" +
 		"./c\tTestOfADotImport\n"
 	if got := added(t, nil, after); got != want {
 		t.Errorf("newtests printed\n%s\nwant\n%s", got, want)

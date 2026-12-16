@@ -42,7 +42,6 @@ func used(t *testing.T, fsys *vfs.Mem) uint64 {
 
 // sleep waits for d of the virtual time of the bubble of t.
 func sleep(t *testing.T, d time.Duration) {
-	//testcheck:allow only tests in a bubble of testing/synctest call sleep, so the limit is virtual time
 	ctx, cancel := context.WithTimeout(t.Context(), d)
 	defer cancel()
 	<-ctx.Done()

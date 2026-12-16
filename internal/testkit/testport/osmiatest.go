@@ -35,12 +35,11 @@ func checkName(p PortKind, what, name string) error {
 		return nil
 	}
 	var known []string
-	for n, port := range names {
-		if port == p {
+	for _, n := range slices.Sorted(maps.Keys(names)) {
+		if names[n] == p {
 			known = append(known, n)
 		}
 	}
-	slices.Sort(known)
 	if len(known) == 0 {
 		return fmt.Errorf("%s %q is not in the list of names; that port takes no name", what, name)
 	}
@@ -133,7 +132,8 @@ func OSClock(now time.Time) time.Time {
 // no timer of the operating system, so a goroutine that waits on such a
 // timer for a time of that clock calls OnOSClockMove to read the clock again
 // at each move. f runs on the goroutine of the request, with no lock of the
-// ports held, and must not wait.
+// ports held, and must not wait. A move calls the functions in the order in
+// which OnOSClockMove got them.
 func OnOSClockMove(f func()) (remove func()) {
 	clockMu.Lock()
 	defer clockMu.Unlock()
@@ -160,7 +160,10 @@ func moveClock(set, advance string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	clockMu.Lock()
-	calls := slices.Collect(maps.Values(moved))
+	var calls []func()
+	for _, id := range slices.Sorted(maps.Keys(moved)) {
+		calls = append(calls, moved[id])
+	}
 	clockMu.Unlock()
 	for _, f := range calls {
 		f()
@@ -393,7 +396,9 @@ func Start() error {
 	}
 	resumed := make(chan struct{})
 	ended := make(chan error, 1)
+	//detcheck:allow the connection serves the requests of the test while the server runs
 	go func() { ended <- serve(conn, resumed) }()
+	//detcheck:allow Start returns at the resume request or at the end of the connection, and either end is an answer
 	select {
 	case <-resumed:
 		return nil

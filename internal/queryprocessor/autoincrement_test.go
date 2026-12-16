@@ -370,7 +370,6 @@ func openInteractive(t *testing.T, l *Processor) *openTx {
 
 func openInteractiveIn(t *testing.T, l *Processor, tn tenant.Key) *openTx {
 	o := &openTx{in: make(chan openStep), out: make(chan openResult), done: make(chan error, 1)}
-	//testcheck:allow each caller runs in a bubble of testing/synctest, which waits for the goroutine
 	go func() {
 		o.done <- l.Transaction(t.Context(), Begin{Tenant: tn}, func(it *Interactive) (End, error) {
 			for s := range o.in {

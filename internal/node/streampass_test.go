@@ -93,7 +93,6 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 		t.Fatal(err)
 	}
 	ran := make(chan string, 1)
-	//testcheck:allow the callers run in a bubble of testing/synctest, and the step waits for the Alone of the test on this goroutine
 	go func() {
 		name, _ := ex.Step()
 		ran <- name

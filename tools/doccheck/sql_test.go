@@ -81,6 +81,8 @@ func TestSQLExamplesFailAtTheirLines(t *testing.T) {
 			">   b);\n" +
 			"> SELECT '{' FROM;\n" +
 			"> SELECT '[FORCE]' FROM;\n" +
+			"> SELECT '...' FROM;\n" +
+			"> SELECT 1 FROM /* ... */;\n" +
 			"> ```\n",
 	})
 	code, stdout, _ := runDoccheck("-sql", root)
@@ -90,7 +92,7 @@ func TestSQLExamplesFailAtTheirLines(t *testing.T) {
 		kind, _, _ := strings.Cut(strings.TrimPrefix(rest, "the "), " example")
 		got = append(got, file+" "+kind)
 	}
-	want := []string{"docs/a.md:8 INSERT", "docs/a.md:13 CREATE TABLE", "docs/a.md:14 SELECT", "docs/a.md:15 SELECT"}
+	want := []string{"docs/a.md:8 INSERT", "docs/a.md:13 CREATE TABLE", "docs/a.md:14 SELECT", "docs/a.md:15 SELECT", "docs/a.md:16 SELECT", "docs/a.md:17 SELECT"}
 	if code != exitBroken || strings.Join(got, ", ") != strings.Join(want, ", ") {
 		t.Errorf("doccheck = %d, stdout %q; want %d and the problems %q", code, stdout, exitBroken, want)
 	}
@@ -234,7 +236,7 @@ func TestRepositoryDocumentsHaveValidSQLExamples(t *testing.T) {
 		}
 		for _, b := range sqlBlocks(data) {
 			for _, s := range splitStatements(b.text) {
-				if strings.Contains(s.text, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") || hasOptionalClause(s.code) {
+				if unchecked(s) {
 					continue
 				}
 				p, perr := syntax.Parse(s.text)

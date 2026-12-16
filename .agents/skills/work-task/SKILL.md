@@ -58,6 +58,15 @@ Check each axis that applies to this slice:
   * `go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go run ./tools/msgcheck ./...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go test -count=2 -shuffle=on` on affected packages, plus the relevant `test/conformance` and `test/harness` suites.
+  * `go test -count=1 ./tools/...` (default and `-tags osmiatest`) when the change touches `tools/`, `defs/`, or the documents.
+* **Answer each gate mechanically, never with a workaround:**
+  * `archcheck`: Give a new package under `internal/format`, `internal/queryprocessor/types`, or `internal/storage/kv/internal` a component of its own. Add a new import between components to `MayUse`, and a new import of a test file to `MayUse` or `MayTestUse`, only when `Design` allows the edge. Add a new import of `test/harness/check` to its list; the test of the list fails on a missing or stale entry.
+  * `detcheck`: Give each goroutine, and each `select` with two or more channel cases, of a test helper (`internal/testkit`, a `*test` package) a `//detcheck:allow` with the reason. Draw randomness in a helper from a `rand.Rand` that the seed of the test makes.
+  * `testcheck`: A function of a test runs in a bubble only when every use of it does. Remove each `//testcheck:allow` that `testcheck` reports as stale.
+  * `msgcheck`: Fix the message, not the check.
+  * **Fuzz targets:** Run each new or changed `Fuzz` function with its seed corpus (`go test -run '^FuzzX$'`) and with `-fuzz '^FuzzX$' -fuzztime 30s`. CI repeats the seed corpus of each added `Fuzz` function.
+  * **`BGFREE`:** When the change touches background work, run the tests in the free mode of the executor on the packages whose test binary links `internal/testkit/backgroundtest`, and on no other package, whose binary rejects the flag: `go test -race -count=1 -tags osmiatest <packages> -args -background-free`. List the packages with `go list -tags osmiatest -test -f '{{if not .ForTest}}{{.ImportPath}} {{join .Deps " "}}{{end}}' ./... | awk '$1 ~ /\.test$/ && / github.com\/osmiadb\/osmia\/internal\/testkit\/backgroundtest( |$)/ {sub(/\.test$/, "", $1); print $1}'`.
+  * **`SHORTRUN-FIXED`:** When the change touches the server, a fault, a scene, or a checker of `test/harness`, run all fixed seeds and the audit of the scenes: `go test -tags osmiatest -timeout 60m -count=1 -run '^TestShortRun$' ./test/harness -args -processes`.
 * **Open the PR ready for review (`draft: false`), under 40 lines**, using these `##` headings in order (drop empty ones):
   * `## Why`: start with the goal and `Closes #<issue>`.
   * `## What changed`: concise summary of the change.

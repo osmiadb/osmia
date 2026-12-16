@@ -149,6 +149,9 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 
+	only := bubbleOnly(pass, insp)
+	inBubble := func(stack []ast.Node) bool { return inBubble(pass, only, stack) }
+
 	filter := []ast.Node{(*ast.GoStmt)(nil), (*ast.SelectStmt)(nil), (*ast.Ident)(nil)}
 	insp.WithStack(filter, func(n ast.Node, push bool, stack []ast.Node) bool {
 		if !push {
@@ -156,7 +159,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		switch n := n.(type) {
 		case *ast.GoStmt:
-			if !inBubble(pass, stack) {
+			if !inBubble(stack) {
 				report(n, noGoroutine)
 			}
 		case *ast.SelectStmt:
@@ -184,7 +187,7 @@ func run(pass *analysis.Pass) (any, error) {
 			case isMethod(pass, n, "testing", "M", "Run"):
 				report(n, "test code runs the tests through "+helper+", because it checks that no goroutine remains after them")
 			}
-			if msg != "" && !inBubble(pass, stack) {
+			if msg != "" && !inBubble(stack) {
 				report(n, msg)
 			}
 		}
@@ -370,20 +373,126 @@ func position(pass *analysis.Pass, pos token.Pos) token.Position {
 	return pass.Fset.PositionFor(pos, false)
 }
 
-// inBubble reports whether the node at the top of the stack is in a function
-// literal that is an argument of a function that runs it in a bubble.
-func inBubble(pass *analysis.Pass, stack []ast.Node) bool {
-	for i := 1; i < len(stack); i++ {
-		lit, ok := stack[i].(*ast.FuncLit)
-		if !ok {
-			continue
+// inBubble reports whether the node at the top of the stack runs only in a
+// bubble: it is in the function literal that a function that runs a bubble
+// runs, it names the function that such a function runs, or it is in the
+// body of a function of only.
+func inBubble(pass *analysis.Pass, only map[*types.Func]bool, stack []ast.Node) bool {
+	for i := range stack {
+		if fd, ok := stack[i].(*ast.FuncDecl); ok {
+			if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok && only[fn] {
+				return true
+			}
 		}
-		call, ok := stack[i-1].(*ast.CallExpr)
-		if ok && isFunc(pass, funcIdent(call.Fun), "testing/synctest", bubbles) && slices.Contains(call.Args, ast.Expr(lit)) {
+		if i > 0 && isBubbleArg(pass, stack[i-1], stack[i]) {
 			return true
 		}
 	}
 	return false
+}
+
+// isBubbleArg reports whether arg is the function that the call parent runs
+// in a bubble: the last argument of the call, when it is a function literal
+// or a name. The other arguments, and any other expression that makes the
+// function, run before the bubble starts.
+func isBubbleArg(pass *analysis.Pass, parent, arg ast.Node) bool {
+	call, ok := parent.(*ast.CallExpr)
+	if !ok || len(call.Args) == 0 || !isFunc(pass, funcIdent(call.Fun), "testing/synctest", bubbles) {
+		return false
+	}
+	if arg != call.Args[len(call.Args)-1] {
+		return false
+	}
+	switch arg.(type) {
+	case *ast.FuncLit, *ast.Ident:
+		return true
+	}
+	return false
+}
+
+// bubbleOnly returns the functions of the package that run only in a bubble.
+// Such a function is unexported, so no other package calls it, and is not a
+// method, which an interface can call with no use of its name. Each use of
+// it is in a bubble: in a function literal that runs in a bubble, the
+// function that a bubble runs, or the body of another such function. A function that only such functions use, with no use from a
+// bubble at the end of the chain, is not one: nothing runs it in a bubble.
+func bubbleOnly(pass *analysis.Pass, insp *inspector.Inspector) map[*types.Func]bool {
+	decls := map[*types.Func]bool{}
+	for _, f := range pass.Files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil || fd.Recv != nil || ast.IsExported(fd.Name.Name) {
+				continue
+			}
+			if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok {
+				decls[fn] = true
+			}
+		}
+	}
+	// use is one use of a function: in a bubble, or in the body of the
+	// function by, or outside both when by is nil.
+	type use struct {
+		bubble bool
+		by     *types.Func
+	}
+	uses := map[*types.Func][]use{}
+	insp.WithStack([]ast.Node{(*ast.Ident)(nil)}, func(n ast.Node, push bool, stack []ast.Node) bool {
+		if !push {
+			return true
+		}
+		fn, ok := pass.TypesInfo.Uses[n.(*ast.Ident)].(*types.Func)
+		if !ok || !decls[fn.Origin()] {
+			return true
+		}
+		u := use{bubble: inBubble(pass, nil, stack)}
+		if !u.bubble {
+			for _, a := range stack {
+				if fd, ok := a.(*ast.FuncDecl); ok {
+					u.by, _ = pass.TypesInfo.Defs[fd.Name].(*types.Func)
+					break
+				}
+			}
+		}
+		uses[fn.Origin()] = append(uses[fn.Origin()], u)
+		return true
+	})
+	// The largest set of used functions whose uses are all in a bubble or in
+	// the set.
+	only := map[*types.Func]bool{}
+	for fn := range uses {
+		only[fn] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for fn := range only {
+			for _, u := range uses[fn] {
+				if !u.bubble && !only[u.by] {
+					delete(only, fn)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	// Keep the functions that a bubble runs, directly or through others of
+	// the set.
+	reached := map[*types.Func]bool{}
+	for changed := true; changed; {
+		changed = false
+		for fn := range only {
+			if reached[fn] {
+				continue
+			}
+			for _, u := range uses[fn] {
+				if u.bubble || reached[u.by] {
+					reached[fn] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return reached
 }
 
 // funcIdent returns the identifier that names the function of a call: f in

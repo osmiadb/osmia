@@ -52,6 +52,7 @@ func EachOn(workers, n int, f func(i int) error) error {
 	var next atomic.Int64 // the next i to start
 	c := newCalls(n)
 	for range min(n, max(1, workers)) {
+		//detcheck:allow the workers run the calls at the same time, which is what the helper is for
 		c.wg.Go(func() {
 			for !c.failed.Load() {
 				i := int(next.Add(1) - 1)
@@ -71,6 +72,7 @@ func EachOn(workers, n int, f func(i int) error) error {
 func Start(n int, f func(i int) error) *Calls {
 	c := newCalls(n)
 	for i := range n {
+		//detcheck:allow Start runs each call on a goroutine of its own, so that the calls run at the same time
 		c.wg.Go(func() { c.call(f, i) })
 	}
 	return c

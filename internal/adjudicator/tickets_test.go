@@ -110,7 +110,6 @@ type result struct {
 // channel of its result.
 func commitIn(a *Adjudicator, ctx context.Context, req Request) <-chan result {
 	out := make(chan result, 1)
-	//testcheck:allow each caller runs in a bubble of testing/synctest, which waits for the goroutine
 	go func() {
 		ans, err := a.Commit(ctx, req)
 		out <- result{ans, err}
@@ -234,7 +233,6 @@ func TestTheErrorsOfTheJournalTellWhetherTheTransactionCommitted(t *testing.T) {
 // channel of its error.
 func saveIn(a *Adjudicator, ctx context.Context, saves []commitrequest.Save) <-chan error {
 	out := make(chan error, 1)
-	//testcheck:allow each caller runs in a bubble of testing/synctest, which waits for the goroutine
 	go func() { out <- a.SaveNumbers(ctx, saves) }()
 	return out
 }

@@ -904,4 +904,7 @@ type Answer struct {
 	// OutboxDeliver is, for Committed, what the OutboxDeliver of the
 	// request did with each of its events, in the order of its events.
 	OutboxDeliver []OutboxDeliverOutcome
+	// OutboxDiscarded is, for Committed, the number of the events that the
+	// OutboxDiscard and the OutboxDrop of the request discarded.
+	OutboxDiscarded uint64
 }

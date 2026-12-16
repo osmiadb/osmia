@@ -137,7 +137,8 @@ type OutboxClearPendingRetire struct {
 
 // OutboxDiscard discards without delivery up to Max events of one group at
 // the head of its order, because the target was dropped. Cause is the cause
-// that the metrics and the logs record.
+// that the metrics and the logs record. The OutboxDiscarded of the Answer
+// is the number of the events that it discarded.
 type OutboxDiscard struct {
 	Group keyspace.OutboxGroup
 	Cause string
@@ -147,12 +148,18 @@ type OutboxDiscard struct {
 // OutboxDrop discards without delivery up to Max events of the outbox of
 // the shard for DROP OUTBOX: the events of the sender Tenant for FROM, or
 // the events for the receiver Tenant for TO (To is true), and only those
-// to the target Target when HasTarget is true.
+// to the target Target when HasTarget is true. When HasCutoff is true, it
+// discards only the events at or before Cutoff: the events whose epoch of
+// the ShardMap is before Cutoff.Epoch, or is Cutoff.Epoch with an LSN at or
+// before Cutoff.LSN. The OutboxDiscarded of the Answer is the number of the
+// events that it discarded.
 type OutboxDrop struct {
 	To        bool
 	Tenant    keyspace.Tenant
 	HasTarget bool
 	Target    uint64
+	HasCutoff bool
+	Cutoff    keyspace.OutboxCutoff
 	Max       int
 }
 

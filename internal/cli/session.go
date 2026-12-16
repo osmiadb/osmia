@@ -855,16 +855,18 @@ func rpcError(word string, err error, sqls ...string) error {
 // errorPlace returns the words that place an error with the metadata md in
 // the statements sqls, and deletes from md the entries that the words show.
 // The statement is the one at the stepIndex of md, or the only statement
-// when md has no stepIndex. The words name the statement by its number and
-// its text when named is true, and give the line and the column of the
-// sqlOffset of md, such as "statement 2 (CREATE TABLE ...) at line 1,
+// when md has no stepIndex and has a sqlOffset in it. Without either, the
+// words are empty. The words name the statement by its number and its text
+// when named is true, and give the line and the column of the sqlOffset of
+// md, such as "statement 2 (CREATE TABLE ...) at line 1,
 // column 8: " or "line 1, column 8: ". The line and the column count bytes
 // from 1. A statement that is not named is the one that the person just
 // gave, so its text, with its literals, stays out of the error.
 func errorPlace(md map[string]string, sqls []string, named bool) string {
 	stepKey, offsetKey := reasons.MetadataStepIndex.Name(), reasons.MetadataSqlOffset.Name()
 	i := 0
-	if v, ok := md[stepKey]; ok {
+	v, hasStep := md[stepKey]
+	if hasStep {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 || n >= len(sqls) {
 			return ""
@@ -873,13 +875,18 @@ func errorPlace(md map[string]string, sqls []string, named bool) string {
 	} else if len(sqls) != 1 {
 		return ""
 	}
-	delete(md, stepKey)
 	sql := sqls[i]
+	off, err := strconv.Atoi(md[offsetKey])
+	hasOffset := err == nil && off >= 0 && off <= len(sql)
+	if !hasStep && !hasOffset {
+		return ""
+	}
+	delete(md, stepKey)
 	var where []string
 	if named {
 		where = append(where, fmt.Sprintf("statement %d (%s)", i+1, strings.Join(strings.Fields(sql), " ")))
 	}
-	if off, err := strconv.Atoi(md[offsetKey]); err == nil && off >= 0 && off <= len(sql) {
+	if hasOffset {
 		delete(md, offsetKey)
 		line := strings.Count(sql[:off], "\n") + 1
 		col := off - strings.LastIndexByte(sql[:off], '\n')

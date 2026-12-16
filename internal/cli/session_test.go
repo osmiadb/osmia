@@ -964,8 +964,9 @@ func TestSessionPrintsTheCountOfDropOutbox(t *testing.T) {
 
 // failingDB is a server that fails every statement with failure. The
 // sqlOffset of the error is the byte offset of the word FAIL in the
-// statement. The errors of ExecuteTx, ExecuteCatalogTx, and of a statement
-// on a Transaction stream have the stepIndex 0, as the statement of a step.
+// statement. The errors of ExecuteTx and ExecuteCatalogTx have the
+// stepIndex 0, as the statement of a step. The error of a statement on a
+// Transaction stream has no stepIndex, as the server sends it.
 type failingDB struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 
@@ -1033,7 +1034,7 @@ func (d *failingDB) Transaction(_ context.Context, stream osmiav1connect.Databas
 				return err
 			}
 		case *osmiav1.TransactionRequest_Execute:
-			return d.failure("Transaction", a.Execute.GetSql(), true)
+			return d.failure("Transaction", a.Execute.GetSql(), false)
 		case *osmiav1.TransactionRequest_Commit, *osmiav1.TransactionRequest_Rollback:
 			return nil
 		}
@@ -1086,7 +1087,8 @@ func TestSessionShowsThePlaceAndTheMetadataOfAnError(t *testing.T) {
 }
 
 // An error keeps a stepIndex or a sqlOffset that does not place it in the
-// statements that the call sent, as metadata. An error of a call without
+// statements that the call sent, as metadata. An error that neither places
+// does not name a statement, even the only one. An error of a call without
 // statements shows all its metadata, and an error without an ErrorInfo
 // shows its code and its message.
 func TestRPCErrorKeepsTheMetadataThatPlacesNoStatement(t *testing.T) {
@@ -1112,6 +1114,10 @@ func TestRPCErrorKeepsTheMetadataThatPlacesNoStatement(t *testing.T) {
 		{"", withInfo(map[string]string{"sqlOffset": "1"}), []string{"SELECT 1", "SELECT 2"}, "TX_CONFLICT (aborted): the call fails (sqlOffset=1)"},
 		{"COMMIT", withInfo(map[string]string{"stepIndex": "1", "sqlOffset": "7", "objectName": "public.t"}), []string{"SELECT 1", "SELECT\n 2"}, "COMMIT: statement 2 (SELECT 2) at line 2, column 1: TX_CONFLICT (aborted): the call fails (objectName=public.t)"},
 		{"COMMIT", withInfo(map[string]string{"stepIndex": "0"}), []string{"SELECT 1"}, "COMMIT: statement 1 (SELECT 1): TX_CONFLICT (aborted): the call fails"},
+		{"COMMIT", withInfo(map[string]string{"sqlOffset": "7"}), []string{"SELECT 1"}, "COMMIT: statement 1 (SELECT 1) at line 1, column 8: TX_CONFLICT (aborted): the call fails"},
+		{"COMMIT", withInfo(map[string]string{"sqlOffset": "99"}), []string{"SELECT 1"}, "COMMIT: TX_CONFLICT (aborted): the call fails (sqlOffset=99)"},
+		{"COMMIT", withInfo(map[string]string{"objectName": "public.t"}), []string{"SELECT 1"}, "COMMIT: TX_CONFLICT (aborted): the call fails (objectName=public.t)"},
+		{"COMMIT", connect.NewError(connect.CodeUnavailable, "down"), []string{"CREATE TABLE t (id INT64, v STRING DEFAULT 'secret', PRIMARY KEY (id))"}, "COMMIT: unavailable: down"},
 		{"BEGIN", withInfo(map[string]string{"stepIndex": "0", "sqlOffset": "0"}), nil, "BEGIN: TX_CONFLICT (aborted): the call fails (sqlOffset=0, stepIndex=0)"},
 		{"", connect.NewError(connect.CodeUnavailable, "down"), []string{"SELECT 1"}, "unavailable: down"},
 		{"ROLLBACK", errors.New("closed"), nil, "ROLLBACK: closed"},

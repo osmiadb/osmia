@@ -89,11 +89,19 @@ func (r *nodeRouter) DataShards() []queryprocessor.Shard {
 }
 
 func (r *nodeRouter) ShardForTenant(typeID uint64, tenantID string) (queryprocessor.Shard, error) {
-	m := r.currentMap()
+	sh, err := r.shardForTenantIn(r.currentMap(), typeID, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	return sh, nil
+}
+
+// shardForTenantIn returns the shard that the ShardMap m gives the tenant.
+func (r *nodeRouter) shardForTenantIn(m shardmap.Map, typeID uint64, tenantID string) (nodeShard, error) {
 	id := m.ShardForTenant(typeID, tenantID)
 	sh, ok := r.byID[id]
 	if !ok {
-		return nil, fmt.Errorf("shard %q for a tenant is not open on this node", id)
+		return nodeShard{}, fmt.Errorf("shard %q for a tenant is not open on this node", id)
 	}
 	if defectOn(defectRouteWrongShard) && len(r.data) > 1 {
 		for i, cand := range r.data {

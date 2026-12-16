@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -317,4 +319,111 @@ func TestPauseOutboxWaitsForEveryDataShard(t *testing.T) {
 	if !outboxPausedOf(t, e.query) {
 		t.Error("RESUME OUTBOX that failed resumed the outbox")
 	}
+}
+
+// DROP OUTBOX binds in the catalog of the Meta Shard: the tenant type, the
+// tenant ID of a constant or a named parameter, and the Stream or the Queue
+// of ON. The router discards what the statement names, and the count is
+// the sum of the counts of the shards. Each statement that does not bind
+// reaches no router.
+func TestDropOutboxChecksItsStatement(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TENANT TYPE tk_int64 AS INT64"), step("CREATE TYPE plain AS STRING"))
+	e.ddl(
+		step("CREATE STREAM ev (ws tk_string, n INT64) TENANT KEY (ws)"),
+		step("CREATE QUEUE q (ws tk_string, n INT64) TENANT KEY (ws)"),
+		step("CREATE STREAM ints (ik tk_int64, n INT64) TENANT KEY (ik)"),
+		step("CREATE STREAM g (n INT64)"),
+		step("CREATE TABLE tbl (id INT64, PRIMARY KEY (id))"),
+		step("CREATE SCHEDULE tick WITH (cron = '0 * * * *')"),
+	)
+	ev, q, g := metaObjectID(t, e, "ev"), metaObjectID(t, e, "q"), metaObjectID(t, e, "g")
+	tenantOf := func(typ, id string) keyspace.Tenant {
+		k, err := e.query.ResolveTenant(t.Context(), typ, id, "the tenant of the test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return keyspace.ForTenant(k.TypeID(), id)
+	}
+	e.router.dropped = []ShardDiscardCount{{ShardID: "shard_1", Count: 2}, {ShardID: "global", Count: 3}}
+	for _, c := range []struct {
+		sql    string
+		params ParamMap
+		want   OutboxDrop
+	}{
+		{"DROP OUTBOX TO TENANT tk_string 'acme'", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme")}},
+		{"DROP OUTBOX TO TENANT public.tk_string 'acme' ON ev", nil, OutboxDrop{To: true, Tenant: tenantOf("tk_string", "acme"), HasTarget: true, Target: ev}},
+		{"DROP OUTBOX FROM TENANT tk_int64 $p1 ON q", paramsOf(types.Int64Value(7)), OutboxDrop{Tenant: tenantOf("tk_int64", "7"), HasTarget: true, Target: q}},
+		{"DROP OUTBOX FROM TENANT tk_string CAST('ac' || 'me' AS tk_string)", nil, OutboxDrop{Tenant: tenantOf("tk_string", "acme")}},
+		{"DROP OUTBOX TO GLOBAL ON g", nil, OutboxDrop{To: true, HasTarget: true, Target: g}},
+		{"DROP OUTBOX FROM GLOBAL", nil, OutboxDrop{}},
+	} {
+		e.router.drops = nil
+		res, err := e.query.Control(t.Context(), c.sql, c.params)
+		if err != nil || res != (ControlResult{Count: 5, Changed: true}) {
+			t.Errorf("%s = %+v, %v, want the count 5", c.sql, res, err)
+		}
+		if len(e.router.drops) != 1 || e.router.drops[0] != c.want {
+			t.Errorf("%s discarded %+v, want %+v", c.sql, e.router.drops, c.want)
+		}
+	}
+	e.router.dropped = nil
+	if res := control(t, e.query, "DROP OUTBOX TO GLOBAL"); res != (ControlResult{}) {
+		t.Errorf("DROP OUTBOX that discarded nothing = %+v, want no change", res)
+	}
+
+	e.router.drops = nil
+	for _, c := range []struct {
+		sql    string
+		params ParamMap
+		want   reasons.Error
+	}{
+		{"DROP OUTBOX TO TENANT nope 'a'", nil, reasons.ObjectNotFound},
+		{"DROP OUTBOX TO TENANT no_such_schema.STRING 'a'", nil, reasons.ObjectNotFound},
+		{"DROP OUTBOX TO TENANT plain 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT STRING 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX FROM TENANT public.string 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT UUID 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT tk_string 1", nil, reasons.TypeMismatch},
+		{"DROP OUTBOX TO TENANT tk_string 'ac' || 'me'", nil, reasons.TypeMismatch},
+		{"DROP OUTBOX TO TENANT tk_string NULL", nil, reasons.InvalidValue},
+		{"DROP OUTBOX TO TENANT tk_string $p1", paramsOf(types.Null()), reasons.InvalidValue},
+		{"DROP OUTBOX TO TENANT tk_string ''", nil, reasons.InvalidValue},
+		{"DROP OUTBOX TO TENANT tk_string (SELECT 'a')", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT tk_string 'a' ON nope", nil, reasons.ObjectNotFound},
+		{"DROP OUTBOX TO TENANT tk_string 'a' ON tbl", nil, reasons.ObjectNotFound},
+		{"DROP OUTBOX FROM GLOBAL ON tick", nil, reasons.ObjectNotFound},
+		{"DROP OUTBOX TO TENANT tk_string 'a' ON g", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT tk_string 'a' ON ints", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO GLOBAL ON ev", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO GLOBAL", paramsOf(types.Int64Value(1)), reasons.InvalidRequest},
+	} {
+		_, err := e.query.Control(t.Context(), c.sql, c.params)
+		wantReason(t, c.sql, err, c.want)
+	}
+	if len(e.router.drops) != 0 {
+		t.Errorf("the statements that failed discarded %+v", e.router.drops)
+	}
+
+	broken := dberr.New(reasons.CommitResultUnknown, "a shard lost its answer")
+	e.router.dropErr = broken
+	if _, err := e.query.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil); !errors.Is(err, broken) {
+		t.Errorf("DROP OUTBOX whose router failed = %v, want its error", err)
+	}
+}
+
+// metaObjectID returns the object ID of the name name in the namespace
+// public of the catalog of the Meta Shard of e.
+func metaObjectID(t *testing.T, e *multiEnv, name string) uint64 {
+	t.Helper()
+	v, err := e.router.meta.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	target, found, err := catalog.Get(v.Get).Name(catalog.PublicID, name)
+	if err != nil || !found {
+		t.Fatalf("the name %s = %+v, %t, %v", name, target, found, err)
+	}
+	return uint64(target.ID)
 }

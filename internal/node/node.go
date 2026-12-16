@@ -312,6 +312,9 @@ type Node struct {
 	clock   *adjudicator.LeaderClock
 	// consumers holds the workers of the Consumers.
 	consumers *consumerEngine
+	// outboxGate orders the sends of the events of EMIT ASYNC INTO with the
+	// discards that must see no send in flight.
+	outboxGate *outboxSendGate
 
 	durable   bool
 	amount    int64
@@ -355,6 +358,10 @@ type Node struct {
 	// Store chose its work, before it tracks the table and opens the View
 	// of its build. Only tests set it.
 	beforeView atomic.Pointer[func(*shardUnit)]
+	// beforeOutboxDrop, when it is not nil, runs before DROP OUTBOX commits
+	// each of its requests on a shard, with the request, which it can
+	// change. Only tests set it.
+	beforeOutboxDrop atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
@@ -593,6 +600,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkC
 		o:           o,
 		transitions: shardPass{name: "stream transitions"},
 		retirement:  shardPass{name: "position retirement"},
+		outboxGate:  newOutboxSendGate(),
 	}
 	for _, sh := range shards {
 		sh.node = n

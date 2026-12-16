@@ -2,13 +2,17 @@ package check
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // A counter that gives a number of a committed row again breaks the rule
@@ -79,6 +83,130 @@ func TestCountRuleScenesCountsTheScenesOfTheHistory(t *testing.T) {
 			if got[name] != tc.want[name] {
 				t.Errorf("%s: the scene %s has the count %d, want %d", tc.name, name, got[name], tc.want[name])
 			}
+		}
+	}
+}
+
+// TestCheckAutoIncrementsReportsTheBreaks checks the checks of SET
+// AUTO_INCREMENT and of the reads of system.auto_increments on the fixture
+// fence_tenant: a read of a value that the counter never had, a read
+// without a tenant with a counter of apTable, a read of another tenant, a
+// read of no row or of two rows of the counter, a SET AUTO_INCREMENT above
+// the counter that the entry writes, and the numbers after it, are
+// violations.
+func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
+	ops, commits, shardOf := loadScript(t, "fence_tenant")
+	row := func(ops []history.Op) []history.Value { return ops[fenceOpCounters].Response.Results[0].Rows[0] }
+	if got := row(ops); len(got) != autoIncrementsColumns || got[4].Uint64 == nil {
+		t.Fatalf("the read of system.auto_increments of the fixture has the row %v", got)
+	}
+	withRead := func(change func(ops []history.Op, r []history.Value)) []history.Op {
+		out := slices.Clone(ops)
+		op := out[fenceOpCounters]
+		r := slices.Clone(row(ops))
+		res := op.Response.Results[0]
+		res.Rows = [][]history.Value{r}
+		op.Response = &history.Response{Results: []history.StepResult{res}}
+		out[fenceOpCounters] = op
+		change(out, r)
+		return out
+	}
+	cases := []struct {
+		name string
+		ops  []history.Op
+		inv  string
+		part string
+	}{
+		{"a value that the counter never had", withRead(func(_ []history.Op, r []history.Value) { r[4] = history.Uint64Value(*r[4].Uint64 + 1) }), "TX-3", "last_value"},
+		{"a counter of apTable without a tenant", withRead(func(ops []history.Op, _ []history.Value) {
+			req := *ops[fenceOpCounters].Request
+			req.Tenant = ""
+			ops[fenceOpCounters].Request = &req
+		}), "TX-3", "without a tenant"},
+		{"a counter of another tenant", withRead(func(_ []history.Op, r []history.Value) { r[3] = history.StringValue("fence-z") }), "TN-1", "reads the counter of the tenant"},
+		{"no row of the counter of the tenant", withRead(func(ops []history.Op, _ []history.Value) {
+			ops[fenceOpCounters].Response.Results[0].Rows = nil
+		}), "TX-3", "reads no row"},
+		{"two rows of the counter of the tenant", withRead(func(ops []history.Op, r []history.Value) {
+			ops[fenceOpCounters].Response.Results[0].Rows = [][]history.Value{r, r}
+		}), "TX-3", "reads two rows"},
+	}
+	for _, tc := range cases {
+		wantViolation(t, tc.name, checkFenceFixture(t, tc.ops, commits, shardOf).Violations(), tc.inv, tc.part)
+	}
+	raised := slices.Clone(ops)
+	req := *raised[fenceOpFence].Request
+	req.Steps = slices.Clone(req.Steps)
+	req.Steps[1].Params = []history.Value{history.Int64Value(1 << 20)}
+	raised[fenceOpFence].Request = &req
+	vs := checkFenceFixture(t, raised, commits, shardOf).Violations()
+	wantViolation(t, "a SET AUTO_INCREMENT above the counter of its entry", vs, "TX-2", "raises it to 1048576")
+	wantViolation(t, "a number below the SET AUTO_INCREMENT before it", vs, "TX-3", "after its SET AUTO_INCREMENT")
+}
+
+// TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt runs a batch of
+// SET AUTO_INCREMENT = 10, an INSERT, SET AUTO_INCREMENT = 20, and an
+// INSERT: the number of the first INSERT is above 10 and need not be above
+// 20, and the number of the second INSERT is above 20.
+func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
+	tbl := &catalog.Table{ID: 7, Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}
+	cat := sqlmodel.NewCatalog()
+	if err := cat.PutTable("t", tbl); err != nil {
+		t.Fatal(err)
+	}
+	key, err := CounterKey(tbl, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raise := func(b *batchRun, n int) {
+		t.Helper()
+		p, err := syntax.Parse(fmt.Sprintf("SET AUTO_INCREMENT ON t (id) = %d", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.setAutoIncrement(p.Statement.(*syntax.SetAutoIncrement), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert := func(b *batchRun) {
+		t.Helper()
+		if _, ok, err := b.number(tbl, 0, []history.Value{{}}); err != nil || !ok {
+			t.Fatalf("number returned %v and %v", ok, err)
+		}
+	}
+	check := func(first, second int64) []history.Violation {
+		b := newBatchRun(nil, nil, "")
+		b.cat = cat
+		recorded := []history.Value{history.Int64Value(first), history.Int64Value(second)}
+		b.recorded = map[string][]history.Value{key: recorded}
+		b.numbers[key] = slices.Clone(recorded)
+		raise(b, 10)
+		insert(b)
+		raise(b, 20)
+		insert(b)
+		c := &TxChecker{counterLog: map[string][]counterAt{key: {{lsn: 1, value: uint64(second)}}}, scenes: Scenes{}}
+		c.checkRaises(1, b, &entryChanges{}, func(inv, format string, args ...any) { c.add(inv, format, args...) })
+		return c.violations
+	}
+	if vs := check(11, 21); len(vs) > 0 {
+		t.Errorf("checkRaises reported %v on the numbers 11 and 21, want none", vs)
+	}
+	wantViolation(t, "a number of the second INSERT below the second SET AUTO_INCREMENT", check(11, 15), "TX-3", "the number 15")
+	wantViolation(t, "a number of the first INSERT below the first SET AUTO_INCREMENT", check(9, 21), "TX-3", "the number 9")
+}
+
+// TestRowStatementRunsTheStatementsWithoutRows checks that the checks of
+// the errors run a batch with SET AUTO_INCREMENT, FENCE TENANT, or UNFENCE
+// TENANT: a failure of another statement of such a batch, such as
+// NOT_NULL_VIOLATION, is an error that the checks compute.
+func TestRowStatementRunsTheStatementsWithoutRows(t *testing.T) {
+	for _, sql := range []string{"SET AUTO_INCREMENT ON " + ApTable + " (id) = $p1", "FENCE TENANT REPLACE $p1", "FENCE TENANT FORCE", "UNFENCE TENANT"} {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names, ok := rowStatement(p.Statement); !ok || len(names) > 0 {
+			t.Errorf("rowStatement of %q returned %v and %v, want no table and true", sql, names, ok)
 		}
 	}
 }

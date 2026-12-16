@@ -336,7 +336,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(history.S
 		}
 	}()
 	t := txStream{stream: stream}
-	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), IdempotencyKey: p.key, IdempotencyTtl: protoTTL(p.ttlSeconds), ReadOnly: p.readOnly, IdempotencyFingerprint: []byte(p.fingerprint)}
+	begin := &osmiav1.BeginTx{Tenant: check.RequestTenant(p.tenant), FenceToken: p.fenceToken, IdempotencyKey: p.key, IdempotencyTtl: protoTTL(p.ttlSeconds), ReadOnly: p.readOnly, IdempotencyFingerprint: []byte(p.fingerprint)}
 	res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}})
 	switch {
 	case err != nil:

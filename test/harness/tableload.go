@@ -35,6 +35,8 @@ import (
 //     its hot rows, sometimes after the deletes of their children, and
 //     inserts of children that name its hot rows;
 //   - inserts into apTable, whose rows take the numbers of their tenants,
+//     sometimes after a SET AUTO_INCREMENT of the counter of the tenant to
+//     0, to a small value, or above every number so far (setAutoIncrement),
 //     updates of n of its rows at small keys, which move d with n, and
 //     deletes of such rows, sometimes after the deletes of their children,
 //     and inserts of children that name such rows;
@@ -42,7 +44,10 @@ import (
 //     and the rows that name it;
 //   - reads that follow the links with paths, read the children of a row
 //     with ARRAY(<query>) and with a count, narrow a read with IN (<query>),
-//     and narrow a read with an index or a unique constraint.
+//     and narrow a read with an index or a unique constraint;
+//   - reads of the counters of apTable in system.auto_increments in the
+//     three modes of a request, and in a read_only batch
+//     (autoIncrementsRead).
 //
 // Some writes have ON ROW ERROR SKIP (skipOp): inserts into npTable of rows
 // that conflict on their keys, take a contended value of u, or fail in an
@@ -122,6 +127,10 @@ const (
 	bmSentinelKey = -1
 )
 
+// apRaiseStep is the least step between two values of SET AUTO_INCREMENT
+// above the counters of apTable.
+const apRaiseStep = 1000
+
 // apMaxAmount is the largest n of a row of apTable that its CHECK on d
 // allows. A new row of apTable has the amount startAmount.
 const apMaxAmount = 300
@@ -140,6 +149,9 @@ type ruleLoad struct {
 	// hot is the number of the hot rows of npTable, at the keys from 0, and
 	// of each tenant in apTable, at the keys from 1.
 	hot int
+	// raise is the last value above the counters of apTable that a SET
+	// AUTO_INCREMENT of the load gave (setAutoIncrement).
+	raise int64
 }
 
 // newRuleLoad returns the shape of the load of the rules that the random
@@ -317,6 +329,8 @@ func (p *planner) ruleOp(rng *rand.Rand) txOp {
 	}
 	var op txOp
 	switch k := rng.IntN(100); {
+	case k < 3:
+		return autoIncrementsRead(rng, tn)
 	case k < 24:
 		return txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{p.ruleRead(rng, tn, tn == "")}}
 	case tn != "" && k < 28:
@@ -380,6 +394,37 @@ func (p *planner) ruleOp(rng *rand.Rand) txOp {
 	}
 	if rng.IntN(100) < sameStatementsPercent {
 		op.method, op.rollback = history.MethodTransaction, rng.IntN(rollbackOneIn) == 0
+	}
+	return op
+}
+
+// setAutoIncrement returns a SET AUTO_INCREMENT of the key of apTable for
+// the tenant of its batch: to 0, which changes nothing, to a small value,
+// which the counter of a tenant soon passes, or to the next of the values
+// that grow by apRaiseStep and more, which a counter has not reached.
+func (p *planner) setAutoIncrement(rng *rand.Rand) history.Step {
+	var n int64
+	switch rng.IntN(4) {
+	case 0:
+	case 1:
+		n = int64(1 + rng.IntN(2*p.rules.hot))
+	default:
+		p.rules.raise += apRaiseStep + int64(rng.IntN(apRaiseStep))
+		n = p.rules.raise
+	}
+	return history.Step{SQL: "SET AUTO_INCREMENT ON " + check.ApTable + " (id) = $p1", Params: []history.Value{history.Int64Value(n)}}
+}
+
+// autoIncrementsRead returns a read of the counters of apTable in
+// system.auto_increments with the tenant tn, or without one for "": in a
+// Query, in a read_only batch, or, without a tenant, after CROSS TENANT.
+func autoIncrementsRead(rng *rand.Rand, tn string) txOp {
+	op := txOp{method: history.MethodQuery, tenant: tn, steps: []history.Step{{SQL: check.AutoIncrementsSQL}}}
+	switch {
+	case tn != "" && rng.IntN(2) == 0:
+		op.method, op.readOnly = history.MethodExecuteTx, true
+	case tn == "" && rng.IntN(3) > 0:
+		op.steps[0].SQL = "CROSS TENANT " + op.steps[0].SQL
 	}
 	return op
 }
@@ -568,6 +613,9 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]history.Step,
 		s := insert(check.ApTable, "n, w", 1+rng.IntN(2), func(int) []history.Value { return []history.Value{history.Int64Value(startAmount), w} })
 		if rng.IntN(2) == 0 {
 			s.SQL += " RETURNING id, n, d"
+		}
+		if rng.IntN(3) == 0 {
+			return []history.Step{p.setAutoIncrement(rng), s}, 0
 		}
 		return []history.Step{s}, 0
 	case k < 114:

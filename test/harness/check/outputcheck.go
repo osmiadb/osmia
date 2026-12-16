@@ -19,9 +19,10 @@ import (
 // PageTokenMarker, MarkerReceipt, MarkerEventName, with which each name of
 // an event of the load begins, SwitchLabelMarker, the label of ORDER BY
 // SWITCH that no branch has, and FingerprintMarker, with which each
-// idempotency_fingerprint begins. An idempotency_fingerprint is bytes, so
-// the checks also look for the hex and the standard base64 of each, and of
-// FingerprintMarker. It also checks the errors of the lone settlements of
+// idempotency_fingerprint begins, and each fence_token that the history
+// sent, and the 43 characters after its prefix. An idempotency_fingerprint
+// is bytes, so the checks also look for the hex and the standard base64 of
+// each, and of FingerprintMarker. It also checks the errors of the lone settlements of
 // the record of the Consumers consumes, with the receipts of its
 // deliveries.
 func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines []LogLine) []history.Violation {
@@ -43,6 +44,9 @@ func CheckOutputLeaks(ops []history.Op, consumes []history.ConsumeRecord, lines 
 		keep(base64.StdEncoding.EncodeToString([]byte(v[:len(v)-len(v)%3])), "an idempotency_fingerprint in base64")
 	}
 	keepBytes(FingerprintMarker)
+	for v, what := range fenceTokenTexts(ops) {
+		keep(v, what)
+	}
 	for _, rc := range consumes {
 		if rc.Delivery != nil {
 			keep(rc.Delivery.Receipt, "a receipt")

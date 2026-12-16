@@ -103,8 +103,9 @@ func (c *TxChecker) checkErrors() error {
 // rowStatement returns the names of the tables of a statement that reads
 // or writes rows: the table that it writes, first, and the tables that it
 // reads. A read without FROM has none, a TRUNCATE TABLE has its table, and a
-// PURGE TENANT, an EMIT, and a TRUNCATE STREAM have none. ok is false for another statement, and for a
-// statement of a form that the checks do not run.
+// PURGE TENANT, an EMIT, a TRUNCATE STREAM, a SET AUTO_INCREMENT, a FENCE
+// TENANT, and an UNFENCE TENANT have none. ok is false for another
+// statement, and for a statement of a form that the checks do not run.
 func rowStatement(s syntax.Statement) (names []string, ok bool) {
 	var target string
 	var exprs []syntax.Expr
@@ -137,7 +138,7 @@ func rowStatement(s syntax.Statement) (names []string, ok bool) {
 		target, exprs = s.Table.Name.Name, []syntax.Expr{s.Where}
 	case *syntax.TruncateTable:
 		return []string{s.Table.Name.Name}, true
-	case *syntax.PurgeTenant, *syntax.Emit, *syntax.TruncateStream:
+	case *syntax.PurgeTenant, *syntax.Emit, *syntax.TruncateStream, *syntax.SetAutoIncrement, *syntax.FenceTenant, *syntax.UnfenceTenant:
 		return nil, true
 	default:
 		return nil, false

@@ -48,6 +48,22 @@ const (
 	// key, which the counter of its tenant gave, is the key of a row of
 	// another tenant.
 	SceneEqualNumbers = "equal_auto_increment_keys_in_two_tenants"
+	// SceneSetAutoIncrementRaised is a committed SET AUTO_INCREMENT of the
+	// counter of apTable to a value above 0, and SceneSetAutoIncrementKept
+	// one whose counter was already at that value or above it, which it
+	// kept. SceneNumberAfterRaise is a number that a batch took from such a
+	// counter after its SET AUTO_INCREMENT.
+	SceneSetAutoIncrementRaised = "set_auto_increment_raised"
+	SceneSetAutoIncrementKept   = "set_auto_increment_kept"
+	SceneNumberAfterRaise       = "number_after_set_auto_increment"
+	// The reads of system.auto_increments (AutoIncrementsSQL) that
+	// succeeded: with a tenant in a Query and in a read_only batch, each
+	// with a row of a counter; without a tenant, with no row; and with CROSS
+	// TENANT, with a row of a counter.
+	SceneAutoIncrementsTenant   = "auto_increments_read_of_a_tenant"
+	SceneAutoIncrementsReadOnly = "auto_increments_read_in_read_only_batch"
+	SceneAutoIncrementsGlobal   = "auto_increments_read_without_tenant"
+	SceneAutoIncrementsCross    = "auto_increments_read_cross_tenant"
 )
 
 // RuleSceneNames are the names of the scenes of the load of the rules of the
@@ -57,6 +73,8 @@ var RuleSceneNames = []string{
 	SceneUniqueContention, SceneIndexedUpdates, SceneGeneratedUpdates, SceneTenantNumbers,
 	SceneParentDeleteChildInsert, SceneParentDeleteChildInsertNoTenant, SceneManagerAndReports,
 	ScenePathsWithoutTenant, SceneEqualNumbers,
+	SceneSetAutoIncrementRaised, SceneSetAutoIncrementKept, SceneNumberAfterRaise,
+	SceneAutoIncrementsTenant, SceneAutoIncrementsReadOnly, SceneAutoIncrementsGlobal, SceneAutoIncrementsCross,
 }
 
 // ruleTarget names a row of a table of the rules by the text of its key in

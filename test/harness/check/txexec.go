@@ -127,6 +127,10 @@ type batchRun struct {
 	// by the key of the counter, and counters the counters that it used.
 	numbers  map[string][]history.Value
 	counters map[string]bool
+	// raises holds the SET AUTO_INCREMENT statements of the batch that raise
+	// each counter, by the key of the counter, in the order in which they
+	// ran.
+	raises map[string][]counterRaise
 	// recorded holds the numbers of each counter that the committed entry
 	// recorded, which unused gives back.
 	recorded map[string][]history.Value
@@ -216,7 +220,7 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, keyDeletes: map[string]bool{},
 		created: map[string]*syntax.CreateTable{}, createdAlters: map[string][]*syntax.AlterTable{}, createdTypes: map[string]*syntax.CreateType{}, droppedTypes: map[string]bool{}, batchTypes: map[string]*catalog.NominalType{},
 		createdStreams: map[string]*syntax.CreateStream{}, createdQueues: map[string]*syntax.CreateQueue{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: sqlmodel.AnyVolatile{},
-		numbers: map[string][]history.Value{}, counters: map[string]bool{}, entries: map[string]bool{},
+		numbers: map[string][]history.Value{}, counters: map[string]bool{}, raises: map[string][]counterRaise{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
 		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
@@ -761,6 +765,13 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 			return nil, err
 		}
 		return nil, nil
+	case *syntax.FenceTenant, *syntax.UnfenceTenant:
+		// The checks of the fences compare the fence of the tenant of the
+		// batch that the entry writes with these statements
+		// (fencecheck.go).
+		return nil, nil
+	case *syntax.SetAutoIncrement:
+		return nil, b.setAutoIncrement(s, params)
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
 		// The checks of the Consumers compare the moves of the events of the
 		// entry with these statements (consumercheck.go).

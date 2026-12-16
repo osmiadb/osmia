@@ -90,7 +90,8 @@ func shortRunSeeds(t *testing.T) []harness.Seed {
 // and skip another, and the three in one transaction. The runs of the fixed
 // seeds also reach each scene of the online changes of the definitions of tables, and the runs on
 // a server each scene of the probes of the limits, of the unsettled events,
-// and of ON ROW ERROR SKIP.
+// and of ON ROW ERROR SKIP. Each run of the fences (harness.FenceRun) of a
+// seed reaches each scene of harness.FenceRunSceneNames.
 func TestShortRun(t *testing.T) {
 	harness.NeedProcesses(t)
 	seeds := shortRunSeeds(t)
@@ -120,6 +121,19 @@ func TestShortRun(t *testing.T) {
 				t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the run on a server", missing)
 			}
 			servers.Add(res.Scenes)
+			total.Add(res.Scenes)
+			reportViolations(t, res)
+		})
+	}
+	for _, seed := range seeds {
+		t.Run("fences/seed="+seed.String(), func(t *testing.T) {
+			res, err := harness.FenceRun(harness.Context(t), keepRoot(), seed, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if missing := res.Scenes.Missing(harness.FenceRunSceneNames); len(missing) > 0 {
+				t.Errorf("the scenes %v of the fences did not happen in the run of the fences", missing)
+			}
 			total.Add(res.Scenes)
 			reportViolations(t, res)
 		})

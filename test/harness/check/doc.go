@@ -83,6 +83,20 @@
 //     Consumers for its tenant, with writes that do not grow with its
 //     events (TN-2). A read of dead_letters() after the load returns what
 //     the entries hold (TX-2).
+//     It follows the fence of each tenant through the committed entries
+//     (fencecheck.go): a request of a tenant commits, and succeeds, only on
+//     a fence that passes its fence_token, and fails with TENANT_FENCED only
+//     on one that refuses it, FENCE TENANT and UNFENCE TENANT write the
+//     fences that their requests give, no entry delivers an event of a
+//     fenced tenant, and the entry of a new fence gives back each delivery
+//     of the tenant with one delivery less (TN-4). Two tenants of which one
+//     is fenced do not count for EV-8. The reads of the fences, and the reads
+//     with CROSS TENANT and EXCLUDING FENCED, return the fences and the rows
+//     of a state of their window (TX-3). A SET AUTO_INCREMENT raises its
+//     counter in its entry, and the numbers after it in the batch are above
+//     its value, and a read of system.auto_increments returns the values of
+//     the counters in the scope of its mode at a state of its window
+//     (tablecheck.go).
 //   - CheckSerial and CheckSerialState check TX-3 on a serial run: the
 //     batches of a run on a server, sent again one at a time, in the commit
 //     order, to a new server, with the values of NOW() and uuidv7(), and the
@@ -122,8 +136,9 @@
 //     engine of the test-only build found a violation of one of its
 //     invariants (SE-3, SE-4, SE-5, SE-7, SE-11) is a violation of it.
 //   - CheckOutputLeaks checks EL-1 on errors and server log lines so no
-//     page_token, receipt, or name of an event of the load appears in
-//     either.
+//     page_token, receipt, name of an event, or fence_token of the load
+//     appears in either, and CheckFenceTokenLeaks checks that no committed
+//     entry and no state that a server kept holds a fence_token.
 //   - CheckOpened checks SE-1 on the Table / State layer that a start opens
 //     after a crash, and CheckViews checks SE-2 on the views that a life
 //     held while it applied later entries.

@@ -949,3 +949,169 @@ func TestOutboxDeliveryToAQueue(t *testing.T) {
 		t.Fatalf("the Queue delivered %+v, want the two stored events with the emitted_at of the sender", got)
 	}
 }
+
+// A delivery that PAUSE OUTBOX or a fence of the receiver holds back
+// commits no entry and changes no key: neither the expiry by max_age of
+// the old events of its target nor the promotion of its scheduled events
+// that are due.
+func TestOutboxHeldDeliveryCommitsNothing(t *testing.T) {
+	for _, hold := range []string{"paused", "fenced"} {
+		for _, due := range []string{"expiry", "promotion"} {
+			t.Run(hold+"/"+due, func(t *testing.T) {
+				rcv := newOutboxEnv("shard_2", 0)
+				var lim commitrequest.StreamLimits
+				if due == "expiry" {
+					lim = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: (10 * time.Second).Microseconds()}
+				}
+				e := rcv.emit(outboxTarget, "shop-1", 100, lim)
+				e.Event.TenantTypeID = shopT.TypeID()
+				if due == "promotion" {
+					e = at(e, t0.Add(10*time.Second).UnixMicro(), 1)
+				}
+				rcv.mustCommit(t, e)
+				rcv.clk.add(20 * time.Second)
+				if hold == "paused" {
+					set := newTestSet()
+					set.outboxPaused = true
+					rcv.a.streams.cons.set = set
+					rcv.a.streams.cons.source = nil
+				} else {
+					rcv.a.fences.commit(fenceChange{tenant: shopT, fence: keyspace.TenantFence{FenceID: [16]byte{1}}})
+				}
+				id, _ := shopT.ID()
+				d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: []commitrequest.OutboxDeliverEvent{{
+					OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: rcv.clk.now.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id},
+				}}}
+				last, before := rcv.j.last, rcv.allKeys()
+				got, err := rcv.do(t, global, time.Time{}, d)
+				switch {
+				case hold == "paused" && (err != nil || got.OutboxDeliver[0].Kind != commitrequest.OutboxDeferredAfterPrefix):
+					t.Fatalf("a delivery while paused = %+v, %v, want the event to wait", got, err)
+				case hold == "fenced" && !hasReason(err, reasons.TenantFenced):
+					t.Fatalf("a delivery to a fenced receiver = %v, want TENANT_FENCED", err)
+				}
+				if rcv.j.last != last || !maps.EqualFunc(before, rcv.allKeys(), bytes.Equal) {
+					t.Fatalf("a held delivery moved the journal from %d to %d, or changed the state", last, rcv.j.last)
+				}
+			})
+		}
+	}
+}
+
+// A delivery finds the record of an event that the receiver retired in any
+// hour that the sweep has not removed yet, also hours after the sweep would
+// have removed it: the event is a duplicate with the commit time of its
+// first store.
+func TestOutboxDeliveryFindsTheRetiredRecordsThatTheSweepLeft(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64), snd.emitTo(shopT, outboxTarget, 64))
+	d := deliverOf(t, snd, g, 2, commitrequest.StreamLimits{})
+	first := rcv.must(t, global, floorOf(d), d)
+	ack := snd.must(t, acme, first.CommitTime.Add(time.Microsecond), ackOf(d, first))
+	ids := pendingRetire(t, snd.state())
+	if len(ids) != 2 {
+		t.Fatalf("the ack kept %d events to retire, want 2", len(ids))
+	}
+	// The two records go to two hours, which the delivery finds one after
+	// the other.
+	rcv.must(t, global, ack.CommitTime, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[:1]})
+	rcv.clk.add(time.Hour)
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[1:]})
+	for _, later := range []time.Duration{4 * time.Hour, 30 * time.Hour} {
+		rcv.clk.add(later)
+		again := rcv.must(t, global, time.Time{}, d)
+		for i, o := range again.OutboxDeliver {
+			if o.Kind != commitrequest.OutboxDuplicate || !o.CommittedAt.Equal(first.CommitTime) {
+				t.Fatalf("the delivery %s later decided the event %d as %+v, want a duplicate stored at %s", later, i, o, first.CommitTime)
+			}
+		}
+	}
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if again := rcv.must(t, global, time.Time{}, d); again.OutboxDeliver[0].Kind != commitrequest.OutboxStored {
+		t.Fatalf("a delivery after the sweep of the records decided %+v, want the events stored", again.OutboxDeliver)
+	}
+}
+
+// An OutboxAck with two events at one position fails and changes nothing,
+// so the other events of the group still wait, and the counts agree with
+// them.
+func TestOutboxAckOfOnePositionTwiceFails(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 100), snd.emitTo(shopT, outboxTarget, 100))
+	d := deliverOf(t, snd, g, 1, commitrequest.StreamLimits{})
+	got := rcv.must(t, global, floorOf(d), d)
+	a := ackOf(d, got)
+	twice := commitrequest.OutboxAck{Group: g, Events: []commitrequest.OutboxAckEvent{a.Events[0], a.Events[0]}}
+	last, before := snd.j.last, snd.allKeys()
+	if ans, err := snd.do(t, acme, got.CommitTime.Add(time.Microsecond), twice); err == nil {
+		t.Fatalf("an ack of one position twice = %+v, want an error", ans)
+	}
+	if snd.j.last != last || !maps.EqualFunc(before, snd.allKeys(), bytes.Equal) {
+		t.Fatalf("an ack that failed moved the journal from %d to %d, or changed the state", last, snd.j.last)
+	}
+	snd.must(t, acme, got.CommitTime.Add(time.Microsecond), a)
+	if held := checkOutbox(t, snd.state()); len(held) != 1 {
+		t.Fatalf("the outbox holds %d events after the ack of 1 of 2, want 1", len(held))
+	}
+}
+
+// A sweep removes each past hour with no live event, also when an older
+// hour with live events has more runs of removed events than one sweep
+// deletes: the older hour does not hold it back, and the sweep ends with
+// no More.
+func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
+	const groups = maxOutboxSweepRanges + 4
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	var emits []commitrequest.StreamOp
+	for target := uint64(1); target <= groups; target++ {
+		emits = append(emits, snd.emitTo(shopT, target, 64), snd.emitTo(shopT, target, 64))
+	}
+	snd.must(t, acme, time.Time{}, emits...)
+	h1, _ := keyspace.OutboxHour(snd.clk.now.UnixMicro())
+	snd.clk.add(time.Hour)
+	gB := keyspace.OutboxGroup{Src: beta, Dst: shopT, Target: 1}
+	var later []commitrequest.StreamOp
+	for range 10 {
+		later = append(later, snd.emitTo(shopT, 1, 64))
+	}
+	snd.must(t, beta, time.Time{}, later...)
+	deliverAck := func(g keyspace.OutboxGroup, n int) {
+		d := deliverOf(t, snd, g, n, commitrequest.StreamLimits{})
+		got := rcv.must(t, global, floorOf(d), d)
+		snd.must(t, g.Src, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
+	}
+	deliverAck(gB, 10)
+	for target := uint64(1); target <= groups; target++ {
+		deliverAck(keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: target}, 1)
+	}
+	snd.clk.add(19 * time.Hour)
+	if now, _ := keyspace.OutboxHour(snd.clk.now.UnixMicro()); now != h1+commitrequest.OutboxPartialSweepHours {
+		t.Fatalf("the sweep runs in the hour %d, want %d", now, h1+commitrequest.OutboxPartialSweepHours)
+	}
+	for i := range 2 {
+		sweep := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+		if sweep.More {
+			t.Fatalf("the sweep %d left more work", i)
+		}
+		ranges := 0
+		for _, m := range snd.entryOf(t, sweep.LSN) {
+			if _, ok := m.(logentry.TableDeleteRange); ok {
+				ranges++
+			}
+		}
+		if ranges != maxOutboxSweepRanges {
+			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, maxOutboxSweepRanges)
+		}
+		if _, found := snd.state()[string(keyspace.OutboxHourRefKey(h1+1))]; found {
+			t.Fatalf("the sweep %d kept the count of the hour with no live event", i)
+		}
+		if _, found := snd.state()[string(keyspace.OutboxHourRefKey(h1))]; !found {
+			t.Fatalf("the sweep %d removed the count of the hour with live events", i)
+		}
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != groups {
+		t.Fatalf("the outbox holds %d events after the sweeps, want %d", len(held), groups)
+	}
+}

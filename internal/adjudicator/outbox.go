@@ -169,7 +169,19 @@ func checkOutboxOp(op commitrequest.StreamOp) error {
 		if err := checkGroup(op.Group); err != nil {
 			return err
 		}
-		return count(len(op.Events), commitrequest.MaxOutboxEvents)
+		if err := count(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
+			return err
+		}
+		// An event removed twice would leave the counts of its group short
+		// of the events that the group still holds.
+		seen := make(map[keyspace.OutboxPos]bool, len(op.Events))
+		for i, e := range op.Events {
+			if seen[e.Pos] {
+				return fmt.Errorf("has the event %d at the position of an event before it", i)
+			}
+			seen[e.Pos] = true
+		}
+		return nil
 	case commitrequest.OutboxRetireDedup:
 		if err := checkTenant(op.Dst); err != nil {
 			return err
@@ -713,28 +725,52 @@ func (r *streamRun) obFlushRetire() {
 	o.retire, o.retireOrder = nil, nil
 }
 
+// heldDelivery returns the outcomes of the OutboxDeliver of ops, when ops
+// is one, that PAUSE OUTBOX or a fence of its receiver holds back: each
+// event waits while PAUSE OUTBOX pauses the delivery, and the delivery fails
+// with TENANT_FENCED while the receiver is fenced. held is false for other
+// operations, and retry true when the cache does not hold the ConsumerSet
+// of loads. decide answers a held delivery before anything else, so that
+// it commits no entry: neither the promotion of the scheduled events of its
+// target nor the expiry of its old events.
+func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time) (outcomes []commitrequest.OutboxDeliverOutcome, held, retry bool, err error) {
+	if len(ops) != 1 {
+		return nil, false, false, nil
+	}
+	d, ok := ops[0].(commitrequest.OutboxDeliver)
+	if !ok {
+		return nil, false, false, nil
+	}
+	r, ok := c.newRun(loads, now)
+	if !ok {
+		return nil, false, true, nil
+	}
+	if r.con.set.OutboxPaused() {
+		outcomes = make([]commitrequest.OutboxDeliverOutcome, len(d.Events))
+		for i := range outcomes {
+			outcomes[i].Kind = commitrequest.OutboxDeferredAfterPrefix
+		}
+		return outcomes, true, false, nil
+	}
+	if c.cons.fences != nil {
+		if _, fenced := c.cons.fences.lookup(d.Group.Dst); fenced {
+			return nil, true, false, dberr.New(reasons.TenantFenced, "the receiver tenant of the events of EMIT ASYNC INTO is fenced, so they wait in the outbox of the sender")
+		}
+	}
+	return nil, false, false, nil
+}
+
 // outboxDeliver stores the events of d in their target, at the commit time
 // of the run: each event that the receiver has no record of and that no
 // cutoff of DROP OUTBOX TO covers, up to the first one that the limits of
-// the target have no room for. It stores nothing while PAUSE OUTBOX pauses
-// the delivery. It fails with TENANT_FENCED when the receiver is fenced,
-// and with TENANT_QUOTA_EXCEEDED or BUFFER_FULL when the limits of the
-// target have no room for the first event.
+// the target have no room for. It fails with TENANT_QUOTA_EXCEEDED or
+// BUFFER_FULL when the limits of the target have no room for the first
+// event. A delivery that PAUSE OUTBOX or a fence holds back does not come
+// here: heldDelivery answers it.
 func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 	o := &r.ob
 	o.deliver = make([]commitrequest.OutboxDeliverOutcome, len(d.Events))
-	if r.con.set.OutboxPaused() {
-		for i := range o.deliver {
-			o.deliver[i].Kind = commitrequest.OutboxDeferredAfterPrefix
-		}
-		return nil
-	}
 	dst := d.Group.Dst
-	if r.c.cons.fences != nil {
-		if _, fenced := r.c.cons.fences.lookup(dst); fenced {
-			return dberr.New(reasons.TenantFenced, "the receiver tenant of the events of EMIT ASYNC INTO is fenced, so they wait in the outbox of the sender")
-		}
-	}
 	s := r.stream(logentry.StreamID(d.Group.Target))
 	if !r.shardStats(s) || !r.streamEnd(s) {
 		return nil
@@ -806,6 +842,9 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 			}
 		}
 	}
+	if !r.oldRetired(dst, hour, d.Events, dup, committed) {
+		return nil
+	}
 	if r.kv.missing || r.err != nil {
 		return nil
 	}
@@ -857,6 +896,48 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 		}
 	}
 	return nil
+}
+
+// oldRetired finds the records that the receiver dst has of the events of
+// a delivery in the hour hour among the records of the hours retired before
+// the hours that a delivery reads by their keys: each such hour that
+// OutboxSweep has not removed yet. It sets dup and committed of each event
+// that it finds, as the reads of the delivery do. It reads the hours one
+// after another, because only the first key after an hour tells the next
+// hour, and it returns false when the run has an error.
+func (r *streamRun) oldRetired(dst keyspace.Tenant, hour uint64, events []commitrequest.OutboxDeliverEvent, dup []bool, committed []int64) bool {
+	if hour < commitrequest.OutboxRetiredHours {
+		return true
+	}
+	end := keyspace.RetiredDedupGroupSpan(hour - commitrequest.OutboxRetiredHours).Start
+	from := keys.RetiredDedup.Tag()
+	for {
+		first, _, ok := r.obScan(keyspace.Span{Start: from, End: end}, 1)
+		if !ok || len(first) == 0 {
+			return true
+		}
+		h, _, _, err := keyspace.DecodeRetiredDedupKey(first[0].Key)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		for i, e := range events {
+			if dup[i] {
+				continue
+			}
+			key, err := keyspace.RetiredDedupKey(h, dst, e.Event.EventID)
+			v, found, ok := r.obLookup(key, err)
+			if !ok || !found {
+				continue
+			}
+			if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+				r.err = err
+				return false
+			}
+			dup[i] = true
+		}
+		from = keyspace.RetiredDedupGroupSpan(h + 1).Start
+	}
 }
 
 // deliveryFits returns how many of the events of the sizes sizes, which a
@@ -1193,6 +1274,13 @@ func (r *streamRun) outboxDrop(d commitrequest.OutboxDrop) {
 // retired events that are old enough, the payloads of each past hour that
 // has no live event, and the payloads of the removed events of the hours
 // at least commitrequest.OutboxPartialSweepHours old.
+//
+// The past hours with no live event come first, so that the hours with
+// live events do not hold them back. When it has no deletion left for such
+// an hour, it sets More: each request then removes the key of the count of
+// at least one hour, so the requests that follow end. The hours with live
+// events take the deletions that are left, and never set More: a later
+// request deletes their runs again.
 func (r *streamRun) outboxSweep() {
 	now, ok := keyspace.OutboxHour(r.now)
 	if !ok {
@@ -1216,6 +1304,7 @@ func (r *streamRun) outboxSweep() {
 	if !ok {
 		return
 	}
+	var partial []uint64
 	for _, kv := range refs {
 		k, err := keyspace.DecodeOutboxShardMetaKey(kv.Key)
 		if err != nil {
@@ -1230,35 +1319,41 @@ func (r *streamRun) outboxSweep() {
 		if k.Hour >= now {
 			break
 		}
-		if left == 0 && (n == 0 || k.Hour+commitrequest.OutboxPartialSweepHours <= now) {
-			r.more = n == 0
-			return
-		}
 		switch {
+		case n == 0 && left == 0:
+			r.more = true
+			return
 		case n == 0:
 			r.kv.truncateRange(keyspace.OutboxPayloadGroupSpan(k.Hour))
 			r.kv.del(kv.Key)
 			left--
 		case k.Hour+commitrequest.OutboxPartialSweepHours <= now:
-			if left, ok = r.sweepPartial(k.Hour, left); !ok {
-				return
-			}
+			partial = append(partial, k.Hour)
+		}
+	}
+	for _, hour := range partial {
+		if left == 0 {
+			return
+		}
+		if left, ok = r.sweepPartial(hour, left); !ok {
+			return
 		}
 	}
 }
 
 // sweepPartial deletes, with at most left deletions of ranges, the runs of
 // the keys of the payloads of the hour hour between the events of the hour
-// that wait. It returns the deletions that it has left.
+// that wait, the first ones in the order of the keys. It returns the
+// deletions that it has left.
 func (r *streamRun) sweepPartial(hour uint64, left int) (int, bool) {
 	// A group whose oldest event is in an earlier hour holds each event that
 	// it has in the hour, because a group loses its events from its head.
 	// A group whose oldest event is in the hour holds its events of the
 	// hour from that event on.
-	end := int64(hour+1) * keyspace.MicrosPerHour
-	if hour+1 > uint64(1<<63-1)/keyspace.MicrosPerHour {
+	if hour >= math.MaxInt64/keyspace.MicrosPerHour {
 		return left, true
 	}
+	end := int64(hour+1) * keyspace.MicrosPerHour
 	ages, ok := r.obScanAll(keyspace.Span{Start: keyspace.OutboxGroupAgeSpan().Start, End: keyspace.OutboxGroupAgeFrom(end)})
 	if !ok {
 		return left, false

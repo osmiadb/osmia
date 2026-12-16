@@ -80,6 +80,9 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	p := e.Payload
 	p.OriginShardID = strings.Repeat("s", maxShardIDBytes)
 	p.EmittedAtMicros = -1
+	// The request gets the catalog version of its build, which a statement
+	// does not know yet.
+	p.CatalogVersion = math.MaxUint64
 	payload, err := keyspace.EncodeOutboxPayload(p)
 	if err != nil {
 		return 0, err
@@ -221,8 +224,17 @@ type OutboxRetireDedup struct {
 }
 
 // OutboxClearPendingRetire forgets the IDs of the stored events of the
-// receiver Dst that the OutboxAck at AckLSN kept, after the receiver retired
-// their records. It changes nothing when the IDs are gone.
+// receiver Dst that the OutboxAck, the OutboxDiscard, or the OutboxDrop at
+// AckLSN kept, after the receiver retired their records. It changes nothing
+// when the IDs are gone.
+//
+// The IDs that one request keeps for one receiver can be more than the
+// MaxOutboxEvents of one OutboxRetireDedup: an OutboxAck keeps at most
+// MaxOutboxEvents of them, and an OutboxDiscard or an OutboxDrop keeps the
+// first MaxOutboxEvents events of each group that it discards from, so at
+// most MaxOutboxDiscardEvents in all. The receiver retires them with
+// OutboxRetireDedups of at most MaxOutboxEvents IDs each, and the sender
+// sends the OutboxClearPendingRetire after the last of them.
 type OutboxClearPendingRetire struct {
 	Dst    keyspace.Tenant
 	AckLSN uint64
@@ -273,7 +285,10 @@ type OutboxRecordCutoff struct {
 // at least OutboxPartialSweepHours old whose other events wait, and the
 // records of the events that receivers stored and retired
 // OutboxRetiredHours hours or more before the hour of the commit time. The
-// More of the Answer is true when it left such work for another request.
+// More of the Answer is true when it left past hours with no live event for
+// another request. The deletions of the payloads of the removed events of
+// the hours whose other events wait never set More, and each OutboxSweep
+// starts them from the first key of the hour.
 type OutboxSweep struct{}
 
 // The hours after which OutboxSweep removes what it removes.

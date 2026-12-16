@@ -374,12 +374,23 @@
 // removal: the records of the receiver then retire, as after an OutboxAck,
 // instead of staying.
 //
-// OutboxSweep removes at most maxOutboxSweepRanges ranges in one entry. An
-// hour at least commitrequest.OutboxPartialSweepHours old whose events do
-// not all wait gets one range for each run of the keys of its payloads
-// between the events that wait; when the hour has more such runs, the
-// first maxOutboxSweepRanges of them go, and the others stay until the
-// events between them go.
+// An OutboxDeliver that PAUSE OUTBOX or a fence of its receiver holds back
+// commits no entry: decide answers it before the scheduled events of its
+// target become visible, and before its old events expire. A delivery
+// finds the record of an event in each hour of retired_dedup that
+// OutboxSweep has not removed: by its key in the last
+// commitrequest.OutboxRetiredHours+1 hours, and in each older hour that the
+// shard still has, which it finds one after another.
+//
+// OutboxSweep removes at most maxOutboxSweepRanges ranges in one entry.
+// The past hours with no live event come first, each with one range, and
+// only they set More, so the requests that follow remove at least one of
+// them each and end. An hour at least
+// commitrequest.OutboxPartialSweepHours old whose events do not all wait
+// gets one range for each run of the keys of its payloads between the
+// events that wait, with the ranges that are left; when the hour has more
+// such runs, the first of them go, and the others stay until the events
+// between them go.
 package adjudicator
 
 import (
@@ -924,9 +935,11 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // the Streams: the caller lets go of the token, preloads again, and decides
 // again.
 //
-// decide first makes visible the scheduled events of the Streams that req
-// references whose visible_at is at or before the leader time of req, in
-// entries of their own, as promoteDue does. Then it checks the reads of req
+// decide first answers an OutboxDeliver that PAUSE OUTBOX or a fence of its
+// receiver holds back, with no entry, as heldDelivery says. Then it makes
+// visible the scheduled events of the Streams that req references whose
+// visible_at is at or before the leader time of req, in entries of their
+// own, as promoteDue does. Then it checks the reads of req
 // against the history, unless checked is true: a run alone checks them
 // before, as conflict does.
 //
@@ -942,6 +955,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	now := a.clock.NowAtLeast(req.MinCommitTime)
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
+	}
+	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, now); err != nil || retry {
+		return commitrequest.Answer{}, retry, err
+	} else if held {
+		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes}, false, nil
 	}
 	var promoted logentry.Ticket
 	defer func() {

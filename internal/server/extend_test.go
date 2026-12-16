@@ -120,7 +120,7 @@ func TestExtendServesGRPCAndHTTP(t *testing.T) {
 // open streams. The end of a stream frees its place.
 func TestConsumeStreamsPastTheLimitFailWithServerBusy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		env := startTestServerWith(t, nil, func(d *Deps) { d.MaxConsumeStreams = 2 })
+		env := startTestServerWith(t, nil, func(d *Deps) { d.MaxConsumeStreams = 2 }, nil)
 		defer func() {
 			if err := env.stop(); err != nil {
 				t.Errorf("stop server: %v", err)

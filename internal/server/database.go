@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -35,6 +36,43 @@ type databaseService struct {
 	// maxConsumeStreams.
 	consumeStreams    atomic.Int64
 	maxConsumeStreams int
+	// creditReaders are the goroutines that read the credits of the streams
+	// of Consume.
+	creditReaders creditReaders
+}
+
+// creditReaders runs the goroutines that read the credits of the streams of
+// Consume, and lets the stop of the server wait for them. A reader can
+// outlive the handler of its stream: the read of the stream ends only after
+// the handler returns. So the handler does not wait for its reader, and the
+// stop of the server waits for every reader after the handlers ended.
+type creditReaders struct {
+	mu      sync.Mutex
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+// start runs read on a goroutine of rs, and reports true. After wait began,
+// it runs nothing, and reports false.
+func (rs *creditReaders) start(read func()) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.stopped {
+		return false
+	}
+	//detcheck:allow the receive of the credits of a Consume stream, which the stop of the server waits for
+	rs.wg.Go(read)
+	return true
+}
+
+// wait starts no more reader, and waits until each reader returned. The
+// caller ends the handlers of the streams first, because a reader waits for
+// the end of its handler.
+func (rs *creditReaders) wait() {
+	rs.mu.Lock()
+	rs.stopped = true
+	rs.mu.Unlock()
+	rs.wg.Wait()
 }
 
 // defaultMaxConsumeStreams is the most streams of Consume that one node has

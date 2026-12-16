@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -529,23 +528,7 @@ func sealable(v *statemachine.View, def *catalog.Table, threshold int64) ([]seal
 // sealFill returns the function that fills a row of a seal of the table
 // def with the columns cols at the positions pos.
 func sealFill(def *catalog.Table, cols []columnar.Column, pos []int) statemachine.RowFill {
-	fill := rowFill(def, cols, pos)
-	seq := sealCount.Add(1)
-	var last []byte
-	seen := false
-	return func(r *columnar.Row, key, value []byte) (bool, error) {
-		first := !seen || !bytes.Equal(last, r.EncTenant)
-		seen = true
-		last = append(last[:0], r.EncTenant...)
-		if first && defectOn(defectSealDropsARow) {
-			return false, nil
-		}
-		keep, err := fill(r, key, value)
-		if defectOn(defectNonDeterministicBytes) {
-			r.KVBytes = seq
-		}
-		return keep, err
-	}
+	return sealDefects(rowFill(def, cols, pos))
 }
 
 // rowFill returns the function that fills a row of a build of the table

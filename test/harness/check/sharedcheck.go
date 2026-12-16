@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -118,8 +119,10 @@ func (c *TxChecker) extractMetaScope(ch *entryChanges) *objectScope {
 	for name := range ch.names {
 		s.tables[name] = true
 	}
-	for id := range ch.tables {
-		addTableID(id)
+	for id, t := range ch.tables {
+		if !renamesLinksOnly(c.model.tables[id], t) {
+			addTableID(id)
+		}
 	}
 	for name := range ch.streamNames {
 		s.streams[name] = true
@@ -638,7 +641,7 @@ func (c *TxChecker) linearizesBefore(lsn logentry.LSN, i int, sid string, at log
 	}
 	own := &objectScope{tables: map[string]bool{}, streams: cs.streams, types: cs.types, hasStream: cs.hasStream, hasConsumer: cs.hasConsumer}
 	for name := range cs.tables {
-		if v := c.model.version(name, at); v.table == nil || !v.table.Shared {
+		if !c.model.sharedName(name, at) {
 			own.tables[name] = true
 		}
 	}
@@ -661,13 +664,21 @@ func (c *TxChecker) linearizesBefore(lsn logentry.LSN, i int, sid string, at log
 }
 
 // followsMeta reports whether the commit at x must come after the Meta
-// commit at m: m ended before the operation of x started, x touches an
-// object that m changes, or x read a Shard 0 state after m.
+// commit at m, as the serial order puts them (reorderSharedCommits): m
+// ended before the operation of x started, x read a Shard 0 state after m,
+// or x touches an object that m changes and does not come before m with the
+// names of a snapshot before m (linearizesBefore).
 func (c *TxChecker) followsMeta(m, x logentry.LSN) bool {
 	if op, ok := c.commitOp[x]; ok && c.commitEndedBefore(m, op) {
 		return true
 	}
-	return scopesOverlap(c.commitScope[x], c.metaChanged[m]) || c.shardCausalFloor[x] > m || c.sharedSeen[x] > m
+	if c.shardCausalFloor[x] > m || c.sharedSeen[x] > m {
+		return true
+	}
+	if at, ok := c.beforeMeta[x]; ok && m > at {
+		return false
+	}
+	return scopesOverlap(c.commitScope[x], c.metaChanged[m])
 }
 
 // shard0States returns the Shard 0 states from floor to before below,
@@ -1118,19 +1129,68 @@ func (m *txModel) sharedAt(s0 logentry.LSN) map[catalog.ObjectID]*sharedRows {
 		if t == nil || !t.Shared {
 			continue
 		}
-		v := &tableVersion{}
-		for name := range m.named[id] {
-			if at := m.version(name, s0); at.table != nil && at.table.ID == id {
-				v = at
-				break
-			}
-		}
+		v := m.versionOf(id, s0)
 		if v.table != nil && !v.table.Shared {
 			continue
 		}
 		out[id] = &sharedRows{v: v, def: t}
 	}
 	return out
+}
+
+// renamesLinksOnly reports whether the definition after of a table differs
+// from its definition before only in the names of the tables of its links,
+// which RENAME TO of one of those tables gives them (batchRun.renamedPeer).
+// Such a write changes nothing that a statement on the table binds or
+// reads: the links name their tables by their IDs.
+func renamesLinksOnly(before, after *catalog.Table) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	named := after.Clone()
+	for k, l := range named.Links {
+		if old, ok := before.LinkByID(l.ID); ok {
+			named.Links[k].TargetSchema, named.Links[k].TargetName = old.TargetSchema, old.TargetName
+		}
+	}
+	for k, in := range named.IncomingTableLinks {
+		if j := slices.IndexFunc(before.IncomingTableLinks, func(o catalog.IncomingTableLink) bool { return o.Table == in.Table && o.Link == in.Link }); j >= 0 {
+			named.IncomingTableLinks[k].TableName = before.IncomingTableLinks[j].TableName
+		}
+	}
+	return reflect.DeepEqual(before, named)
+}
+
+// versionOf returns the state of the table id at lsn, under the name that
+// it had there.
+func (m *txModel) versionOf(id catalog.ObjectID, lsn logentry.LSN) *tableVersion {
+	for name := range m.named[id] {
+		if v := m.version(name, lsn); v.table != nil && v.table.ID == id {
+			return v
+		}
+	}
+	return &tableVersion{}
+}
+
+// sharedName reports whether the name of a statement or of a table that it
+// reads through a link (txModel.linked) is of a SHARED table at at: the
+// table of the name at at, or, when the name names no table at at, each
+// table that the name named so far, under the name that it had at at. Such
+// a name is a later name of a SHARED table that a rename after at gave it.
+// A table that the state at at does not have is not SHARED there.
+func (m *txModel) sharedName(name string, at logentry.LSN) bool {
+	if v := m.version(name, at); v.table != nil {
+		return v.table.Shared
+	}
+	if len(m.ids[name]) == 0 {
+		return false
+	}
+	for id := range m.ids[name] {
+		if v := m.versionOf(id, at); v.table == nil || !v.table.Shared {
+			return false
+		}
+	}
+	return true
 }
 
 // tenantSharedSource returns a table source serving SHARED tables from s0LSN

@@ -291,13 +291,37 @@ func (b *batchRun) addedLinks(id catalog.ObjectID, ch *entryChanges) []catalog.I
 	return out
 }
 
+// renamedPeer reports whether a RENAME TO of the batch b gives a new name
+// to a table that the table before links to, or that links to it. The
+// definitions keep the names of the tables of their links, so the entry
+// writes the definition of the table with the new name, in the same shape.
+func (b *batchRun) renamedPeer(before *catalog.Table) bool {
+	if before == nil {
+		return false
+	}
+	for _, rid := range b.renamed {
+		if rid == before.ID {
+			continue
+		}
+		if slices.ContainsFunc(before.Links, func(l catalog.Link) bool { return l.TargetTable == rid }) ||
+			slices.ContainsFunc(before.IncomingTableLinks, func(in catalog.IncomingTableLink) bool { return in.Table == rid }) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkUnlinked checks the definition after of a table that the entry writes
 // because the statements of its batch took the links unlinked to the table
-// away or added links to it. add adds a violation about the entry.
+// away, added links to it, or, with neither, renamed a table of its links
+// (renamedPeer). add adds a violation about the entry.
 func checkUnlinked(before, after *catalog.Table, unlinked, added []catalog.IncomingTableLink, add func(invariant, format string, args ...any)) {
 	verb := "take away"
-	if len(added) > 0 {
+	switch {
+	case len(added) > 0:
 		verb = "change"
+	case len(unlinked) == 0:
+		verb = "rename the tables of"
 	}
 	if before == nil {
 		add("TX-2", "writes the definition of the table %d, whose links the statements of the batch %s, and which the state before the entry does not have", after.ID, verb)

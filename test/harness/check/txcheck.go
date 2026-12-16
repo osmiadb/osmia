@@ -1517,7 +1517,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		// An ALTER TABLE that drops or adds a link writes the definition of the
 		// target, which lists the links that name it.
 		unlinked, added := b.unlinked(id, ch), b.addedLinks(id, ch)
-		if len(unlinked) > 0 || len(added) > 0 {
+		if len(unlinked) > 0 || len(added) > 0 || b.renamedPeer(c.model.tables[id]) {
 			checkUnlinked(c.model.tables[id], t, unlinked, added, add)
 			continue
 		}

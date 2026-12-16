@@ -1006,6 +1006,13 @@ type ConsumerShardMeta struct {
 	RedrivenCount uint64
 }
 
+// Takes reports whether a Consumer of a Stream with the state m on the
+// shard takes an event that becomes visible at visibleAt, when no SEEK
+// decides it.
+func (m ConsumerShardMeta) Takes(visibleAt int64) bool {
+	return m.LatestMode || visibleAt >= m.StartVisibleAt
+}
+
 // The bits of the flags of a ConsumerShardMeta.
 const (
 	consumerLatestModeFlag   byte = 1 << 0
@@ -1222,6 +1229,44 @@ func (s ConsumerTenantStats) OldestPendingAt() int64 {
 		return s.InStream.OldestPendingAt
 	}
 	return min(s.InStream.OldestPendingAt, s.OutOfStream.OldestPendingAt)
+}
+
+// SeekAhead reports whether the last SEEK of a tenant with the counts s
+// gives in a later entry the visible event with the visible_at at and the
+// sequence number seq: an event after the cursor of its backfill, and with
+// a visible_at at or before the commit time of the SEEK.
+func (s ConsumerTenantStats) SeekAhead(at int64, seq uint64) bool {
+	if !s.HasSeekBackfill || at > s.SeekBackfillUntil {
+		return false
+	}
+	return at > s.SeekBackfillAt || (at == s.SeekBackfillAt && seq > s.SeekBackfillSeq)
+}
+
+// SeekTakes reports whether the last SEEK of a tenant with the counts s
+// takes the event with the visible_at at and the sequence number seq: an
+// event at the place of the SEEK or after it.
+func (s ConsumerTenantStats) SeekTakes(at int64, seq uint64) bool {
+	switch s.SeekFloor {
+	case SeekFloorTime:
+		return at >= s.SeekFloorAt
+	case SeekFloorSeq:
+		return seq >= s.SeekFloorSeq
+	case SeekFloorNone:
+	}
+	return true
+}
+
+// TakesVisible reports whether a Consumer of a Stream with the state m on
+// the shard takes for a tenant with the counts s the event with the
+// visible_at at and the sequence number seq that becomes visible: from the
+// place of the last SEEK of the tenant when it had one, and else from the
+// start of the Consumer. An event that the SEEK gives in a later entry
+// waits for that entry instead.
+func (s ConsumerTenantStats) TakesVisible(m ConsumerShardMeta, at int64, seq uint64) bool {
+	if s.SeekEpoch == 0 {
+		return m.Takes(at)
+	}
+	return s.SeekTakes(at, seq) && !s.SeekAhead(at, seq)
 }
 
 // ConsumerSeekFloor is the kind of the bound below which the last SEEK of a

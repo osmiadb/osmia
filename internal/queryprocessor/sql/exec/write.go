@@ -682,21 +682,28 @@ func (r *run) setAutoIncrement(p *plan.SetAutoIncrement, env *bind.Env) (Result,
 	return Result{}, r.tx.RaiseOnCommit(m, access.CounterLimit(col), n)
 }
 
-// purgeTenant runs a PURGE TENANT. It removes the rows of the tenant of the
-// transaction in each table of its tenant type with a tenant column that
-// exists at the commit, as ranges of keys, and the events of the tenant in
-// each Stream that exists at the commit, so it reads no row and no event,
-// and uses no table. The rows that the transaction writes after it stay.
+// purgeTenant runs the plan p of a PURGE TENANT. It removes the rows of the
+// tenant of the transaction in each table of its tenant type with a tenant
+// column that exists at the commit, as ranges of keys, and the events and
+// the outbox of the tenant, so it reads no row and no event, and uses no
+// table. The rows that the transaction writes after it stay. Without FORCE,
+// it first fails with TENANT_NOT_DRAINED when the tenant has events that
+// are not finished, as Tx.CheckDrained says; the commit checks them again.
 // The statement has no count.
-func (r *run) purgeTenant() (Result, error) {
+func (r *run) purgeTenant(p *plan.PurgeTenant) (Result, error) {
 	id := r.tx.Tenant()
 	if _, ok := id.Get(); !ok {
 		return Result{}, errors.New("PURGE TENANT runs in a transaction without a tenant")
 	}
+	if !p.Force {
+		if err := r.tx.CheckDrained(id); err != nil {
+			return Result{}, err
+		}
+	}
 	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
 		return Result{}, err
 	}
-	r.tx.PurgeStreams(id)
+	r.tx.PurgeStreams(id, p.Force)
 	return Result{}, nil
 }
 

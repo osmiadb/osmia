@@ -189,7 +189,7 @@ func TestCrossTenantFencedQueriesReadNoFencedTenant(t *testing.T) {
 				t.Errorf("the rows of a and b after UNFENCE TENANT are %v, want 4", rows)
 			}
 			cl.wantCrossFenced(t, "CROSS TENANT SELECT tn, k FROM cf_t", "e")
-			if got := cl.send1(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("d"), FenceToken: fenceToken("d"), Steps: []*osmiav1.SqlStep{sqlStep("FENCE TENANT"), sqlStep("PURGE TENANT")}}); got.code != 0 {
+			if got := cl.send1(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("d"), FenceToken: fenceToken("d"), Steps: []*osmiav1.SqlStep{sqlStep("FENCE TENANT"), sqlStep("PURGE TENANT FORCE")}}); got.code != 0 {
 				t.Fatalf("FENCE TENANT and PURGE TENANT of d = %v, want a commit", got)
 			}
 			cl.wantCrossFenced(t, "CROSS TENANT SELECT tn, k FROM cf_t WHERE tn = 'd'", "d")

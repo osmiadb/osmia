@@ -11,40 +11,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 )
 
-// seekAhead reports whether the last SEEK of a tenant with the counts st
-// gives in a later entry the visible event with the visible_at at and the
-// sequence number seq: an event after the cursor of its backfill, and with
-// a visible_at at or before the commit time of the SEEK.
-func seekAhead(st keyspace.ConsumerTenantStats, at int64, seq uint64) bool {
-	if !st.HasSeekBackfill || at > st.SeekBackfillUntil {
-		return false
-	}
-	return at > st.SeekBackfillAt || (at == st.SeekBackfillAt && seq > st.SeekBackfillSeq)
-}
-
-// seekTakes reports whether the last SEEK of a tenant with the counts st
-// takes the event with the visible_at at and the sequence number seq: an
-// event at the place of the SEEK or after it.
-func seekTakes(st keyspace.ConsumerTenantStats, at int64, seq uint64) bool {
-	switch st.SeekFloor {
-	case keyspace.SeekFloorTime:
-		return at >= st.SeekFloorAt
-	case keyspace.SeekFloorSeq:
-		return seq >= st.SeekFloorSeq
-	case keyspace.SeekFloorNone:
-	}
-	return true
-}
-
 // takesVisible reports whether c takes for t, one of its tenants, the event
-// ev that becomes visible: from the place of the last SEEK of t when t had
-// one, and else from the start_at of c. An event that the SEEK gives in a
-// later entry waits for that entry instead.
+// ev that becomes visible (keyspace.ConsumerTenantStats.TakesVisible).
 func (c *runConsumer) takesVisible(t *runCTenant, ev keyspace.ConsumerEvent) bool {
-	if t.stats.SeekEpoch == 0 {
-		return c.takes(ev.VisibleAt)
-	}
-	return seekTakes(t.stats, ev.VisibleAt, ev.Seq) && !seekAhead(t.stats, ev.VisibleAt, ev.Seq)
+	return c.queue || t.stats.TakesVisible(c.meta, ev.VisibleAt, ev.Seq)
 }
 
 // seek moves the Consumer of op for its tenant to the place of op, as one
@@ -238,7 +208,7 @@ func (r *streamRun) seekFill(c *runConsumer, t *runCTenant, limit int) (done, ok
 				r.err = fmt.Errorf("stream %d: %w", s.id, err)
 				return false, false
 			}
-			if seekTakes(t.stats, at, seq) {
+			if t.stats.SeekTakes(at, seq) {
 				if x.ev, err = consumerEvent(e.Key, v); err != nil {
 					r.err = err
 					return false, false

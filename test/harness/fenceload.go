@@ -311,7 +311,7 @@ func (d *fenceDrive) script(_ txLoad, p *planner) []txOp {
 	pl.tenantAfter = batch(f, "", insert())
 	pl.orgRefused = batch(org, "")
 	pl.unfenceKill = unfence(f, t4)
-	pl.purgeFence = fence(f, t4, "", history.Step{SQL: "PURGE TENANT"}, raise(), insert())
+	pl.purgeFence = fence(f, t4, "", history.Step{SQL: "PURGE TENANT FORCE"}, raise(), insert())
 	pl.purgeUnfence = pl.unfenceKill
 	pl.orgFence = fence(org, t5, "")
 	pl.orgReplace = fence(org, t6, " REPLACE $p1", history.Step{SQL: "PURGE TENANT"})

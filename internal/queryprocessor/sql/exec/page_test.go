@@ -175,7 +175,8 @@ func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
 func (m *pageTestTxn) Emits() int                                          { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, tenant.Key) {}
 func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, tenant.Key)  {}
-func (m *pageTestTxn) PurgeStreams(tenant.Key)                             {}
+func (m *pageTestTxn) PurgeStreams(tenant.Key, bool)                       {}
+func (m *pageTestTxn) CheckDrained(tenant.Key) error                       { return nil }
 func (m *pageTestTxn) FenceTenant(commitrequest.FenceStep, [16]byte) error { return nil }
 func (m *pageTestTxn) UnfenceTenant(commitrequest.UnfenceStep) error       { return nil }
 func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }

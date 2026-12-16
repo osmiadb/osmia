@@ -76,9 +76,9 @@ func TestCountTxScenesCountsTheScenesOfTheHistory(t *testing.T) {
 // that the history shows: batches of two tenants that overlap, a batch that
 // succeeded and wrote rows of a table with a tenant column and of a table
 // without one, and a purge that overlaps a batch that writes rows of its
-// tenant. Batches of one tenant, a batch without a tenant ID, a write that
-// changed no row, a batch that failed, and a purge that overlaps writes of
-// another tenant do not count.
+// tenant, with or without FORCE. Batches of one tenant, a batch without a
+// tenant ID, a write that changed no row, a batch that failed, and a purge
+// that overlaps writes of another tenant do not count.
 func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 	const (
 		tenantUpdate = "UPDATE tn0 SET n = n + 1 WHERE k = 1"
@@ -89,6 +89,9 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 	// gives it.
 	purge := func(w, invoked, ended int) history.Op {
 		return txOpOf(w, 0, invoked, ended, history.OK, "", "PURGE TENANT", marker)
+	}
+	purgeForce := func(w, invoked, ended int) history.Op {
+		return txOpOf(w, 0, invoked, ended, history.OK, "", "PURGE TENANT FORCE", marker)
 	}
 	// in returns the batch of txOpOf with the tenant ID tn, and the counts
 	// counts of its statements when it succeeded.
@@ -127,6 +130,10 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 		}, Scenes{SceneTenantSharedRejected: 1}},
 		{"a purge that overlaps writes of its tenant", []history.Op{
 			in("a", nil, purge(0, 0, 3)),
+			in("a", []uint64{1, 1}, txOpOf(1, 0, 1, 2, history.OK, "", tenantUpdate, marker)),
+		}, Scenes{ScenePurgeAndWrites: 1}},
+		{"a PURGE TENANT FORCE that overlaps writes of its tenant", []history.Op{
+			in("a", nil, purgeForce(0, 0, 3)),
 			in("a", []uint64{1, 1}, txOpOf(1, 0, 1, 2, history.OK, "", tenantUpdate, marker)),
 		}, Scenes{ScenePurgeAndWrites: 1}},
 		{"no purge and writes of one tenant: another tenant, and one after the other", []history.Op{

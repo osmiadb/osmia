@@ -59,7 +59,7 @@ func TestRunFaultsReportsAStreamThatIgnoresItsTenant(t *testing.T) {
 func TestRunFaultsReportsAPurgeThatKeepsTheEventsOfItsTenant(t *testing.T) {
 	checkDefect(t, "purge_keeps_stream_events", ofInvariant("TN-2"), serverScript(func(l txLoad, p *planner) []txOp {
 		tn := l.tenants[0]
-		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}}
+		return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
 	}))
 }
 

@@ -190,8 +190,9 @@ func TestPurgeTenantNeedsAWriteTransactionWithATenant(t *testing.T) {
 	wantReason(t, "PURGE TENANT in a read-only transaction", err, reasons.InvalidRequest)
 	err = l.Query(t.Context(), a, "PURGE TENANT", nil, &queryRows{})
 	wantReason(t, "PURGE TENANT with Query", err, reasons.InvalidRequest)
-	_, err = executeTx(l, t.Context(), a, []Step{step("PURGE TENANT FORCE")}, nil, nil)
-	wantReason(t, "PURGE TENANT FORCE", err, reasons.Unimplemented)
+	if _, err = executeTx(l, t.Context(), a, []Step{step("PURGE TENANT FORCE")}, nil, nil); err != nil {
+		t.Fatalf("PURGE TENANT FORCE: %v", err)
+	}
 }
 
 // A request with a tenant reads and writes its TENANT KEY tables and reads

@@ -183,7 +183,7 @@ func TestDeleteFromDeadLettersDeletesTheEvents(t *testing.T) {
 		cl.checkTx(t, "beta", "SELECT type FROM dead_letters(b) ORDER BY _dead_lettered_at", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
 		cl.checkTx(t, "beta", "SELECT type FROM jobs", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
 
-		counted(t, "a DELETE after a PURGE TENANT", cl.emitIn(t, "acme", sqlStep("PURGE TENANT"), sqlStep("DELETE FROM dead_letters(public.a)"))[1:], 0)
+		counted(t, "a DELETE after a PURGE TENANT", cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"), sqlStep("DELETE FROM dead_letters(public.a)"))[1:], 0)
 		cl.checkTx(t, "acme", "SELECT type FROM dead_letters(a)", typeColumn, nil, true)
 		counted(t, "the DELETE with no WHERE", cl.emitIn(t, "beta", sqlStep("DELETE FROM dead_letters(a)")), 1)
 		counted(t, "the DELETE of an empty DLQ", cl.emitIn(t, "beta", sqlStep("DELETE FROM dead_letters(a)")), 0)

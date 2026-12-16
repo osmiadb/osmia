@@ -218,8 +218,11 @@ func (r *ReadOnly) TruncateStream(catalog.ObjectID, string, tenant.Key) { r.wrot
 // TruncateQueue deletes no event, because a query writes nothing.
 func (r *ReadOnly) TruncateQueue(catalog.ObjectID, string, tenant.Key) { r.wrote() }
 
+// CheckDrained checks nothing, because a query purges nothing.
+func (r *ReadOnly) CheckDrained(tenant.Key) error { return r.refuse() }
+
 // PurgeStreams deletes no event, because a query writes nothing.
-func (r *ReadOnly) PurgeStreams(tenant.Key) { r.wrote() }
+func (r *ReadOnly) PurgeStreams(tenant.Key, bool) { r.wrote() }
 
 // FenceTenant and UnfenceTenant do not write, and keep the error of the
 // write.

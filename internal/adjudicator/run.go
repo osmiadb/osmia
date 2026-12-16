@@ -626,6 +626,8 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			err = r.emit(op)
 		case commitrequest.StreamTruncate:
 			r.truncate(op.Stream, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant), false)
+		case commitrequest.TenantPurge:
+			err = r.tenantPurge(op, purgedStreams(ops, op))
 		case commitrequest.StreamPurgeTenant:
 			if !defectOn(defectPurgeKeepsEvents) {
 				r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState))

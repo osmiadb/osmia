@@ -128,7 +128,7 @@ func TestSQLCLIFenceMaintainsATenant(t *testing.T) {
 	f.ok(nil, "SELECT id FROM invoices", withToken(1)...)
 	f.ok(nil, "FENCE TENANT FORCE", withToken(2)...)
 	f.fenced(nil, "SELECT id FROM invoices", withToken(1)...)
-	f.ok(nil, "PURGE TENANT", withToken(2)...)
+	f.ok(nil, "PURGE TENANT FORCE", withToken(2)...)
 	if got := f.ok(nil, "SELECT id FROM invoices", withToken(2)...); len(got) != 0 {
 		t.Fatalf("SELECT after PURGE TENANT gave %v, want no row", got)
 	}

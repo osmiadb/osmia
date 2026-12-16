@@ -453,7 +453,7 @@ func (r *streamRun) ensureMeta(c *runConsumer) {
 
 // takes reports whether c takes an event that becomes visible at visibleAt.
 func (c *runConsumer) takes(visibleAt int64) bool {
-	return c.meta.LatestMode || c.queue || visibleAt >= c.meta.StartVisibleAt
+	return c.queue || c.meta.Takes(visibleAt)
 }
 
 // consumerEvent returns what the state of a Consumer keeps of the visible

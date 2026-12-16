@@ -66,8 +66,8 @@ type runOutbox struct {
 	delivered, discarded uint64
 	cause                string
 	// retire holds, by the tenant part of each receiver, the IDs of the
-	// events whose records the receiver retires, in the order of the
-	// receivers in retireOrder.
+	// events of the run whose records the receiver retires, in the order
+	// of the receivers in retireOrder.
 	retire      map[string]*outboxRetire
 	retireOrder []string
 }
@@ -88,6 +88,13 @@ func isOutboxOp(op commitrequest.StreamOp) bool {
 		return true
 	}
 	return false
+}
+
+// usesOutbox reports whether op reads or writes the state of EMIT ASYNC
+// INTO: an operation of EMIT ASYNC INTO, or a TenantPurge.
+func usesOutbox(op commitrequest.StreamOp) bool {
+	_, purge := op.(commitrequest.TenantPurge)
+	return purge || isOutboxOp(op)
 }
 
 // outboxAlone reports whether op is an operation of EMIT ASYNC INTO that
@@ -257,6 +264,12 @@ func wantOutbox(l *streamLoads, op commitrequest.StreamOp) {
 				l.wantPoint(key)
 			}
 		}
+	case commitrequest.TenantPurge:
+		tn := keyspace.ForTenant(op.TenantTypeID, op.Tenant)
+		if key, err := keyspace.OutboxSenderStatsKey(tn); err == nil {
+			l.wantPoint(key)
+		}
+		l.wantPoint(keyspace.OutboxShardStatsKey())
 	}
 }
 
@@ -704,7 +717,9 @@ func (r *streamRun) obRetire(dst keyspace.Tenant, ids [][16]byte) bool {
 }
 
 // obFlushRetire writes the key of the events to retire of each receiver
-// that the run noted, under the LSN of the entry.
+// that the run noted, under the LSN of the entry. The key holds every event
+// that the run noted for the receiver: two TenantPurge of one request write
+// the same key, and the second keeps the events of the first.
 func (r *streamRun) obFlushRetire() {
 	o := &r.ob
 	for _, part := range o.retireOrder {
@@ -722,7 +737,6 @@ func (r *streamRun) obFlushRetire() {
 		r.kv.put(key, v, true)
 		o.usedLSN = true
 	}
-	o.retire, o.retireOrder = nil, nil
 }
 
 // heldDelivery returns the outcomes of the OutboxDeliver of ops, when ops

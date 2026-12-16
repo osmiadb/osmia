@@ -180,7 +180,7 @@ func (r *streamRun) leaveDLQ(c *runConsumer, t *runCTenant, kv commitrequest.Key
 		}
 		r.cdel(byOrd)
 	}
-	if seekAhead(t.stats, d.Event.VisibleAt, d.Event.Seq) {
+	if t.stats.SeekAhead(d.Event.VisibleAt, d.Event.Seq) {
 		skip, err := keyspace.ConsumerSeekSkipKey(c.id, t.tenant, d.Event.VisibleAt, d.Event.Seq)
 		if err != nil {
 			r.err = err

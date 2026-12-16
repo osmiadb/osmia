@@ -187,9 +187,14 @@ type Txn interface {
 	// and TruncateQueue the events of the Queue id.
 	TruncateStream(id catalog.ObjectID, name string, tn tenant.Key)
 	TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key)
-	// PurgeStreams deletes the events of the tenant tn in each Stream of the
-	// catalog of the commit.
-	PurgeStreams(tn tenant.Key)
+	// CheckDrained fails with TENANT_NOT_DRAINED when the tenant tn has
+	// events that are not finished, as the statement sees them.
+	CheckDrained(tn tenant.Key) error
+	// PurgeStreams deletes the events and the outbox of the tenant tn in
+	// each Stream and Queue of its tenant type in the catalog of the
+	// commit. Without force, the commit fails with TENANT_NOT_DRAINED when
+	// the tenant has events that are not finished.
+	PurgeStreams(tn tenant.Key, force bool)
 	// FenceTenant records that the statement is FENCE TENANT in the form
 	// step, with the fence ID replace of REPLACE, and UnfenceTenant that
 	// it is UNFENCE TENANT in the form step. The commit decides the fence
@@ -731,7 +736,7 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.SetAutoIncrement:
 		return r.setAutoIncrement(p, env)
 	case *plan.PurgeTenant:
-		return r.purgeTenant()
+		return r.purgeTenant(p)
 	case *plan.FenceTenant:
 		return r.fenceTenant(p, env)
 	case *plan.UnfenceTenant:

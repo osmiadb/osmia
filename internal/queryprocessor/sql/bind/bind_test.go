@@ -187,7 +187,7 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 }
 
 // PURGE TENANT names no tenant: it binds to the purge of the tenant of the
-// request. PURGE TENANT FORCE fails with UNIMPLEMENTED.
+// request.
 func TestPurgeTenantNamesNoTenant(t *testing.T) {
 	tn, err := tenant.Parse(typestest.TenantTypeID, "tenant_42", "the tenant ID")
 	if err != nil {
@@ -195,21 +195,18 @@ func TestPurgeTenantNamesNoTenant(t *testing.T) {
 	}
 	var n int
 	cat := oneTable{t: items(t), reads: &n}
-	for sql, want := range map[string]reasons.Error{
-		"PURGE TENANT":       {},
-		"PURGE TENANT FORCE": reasons.Unimplemented,
-	} {
+	for sql, force := range map[string]bool{"PURGE TENANT": false, "PURGE TENANT FORCE": true} {
 		p, perr := syntax.Parse(sql)
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
 		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: tn})
-		if reasonOf(err) != want {
-			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
+		if err != nil {
+			t.Errorf("bind %q: %v", sql, err)
 			continue
 		}
-		if _, ok := b.Statement.(*PurgeTenant); err == nil && !ok {
-			t.Errorf("bind %q = %#v, want a PurgeTenant", sql, b.Statement)
+		if s, ok := b.Statement.(*PurgeTenant); !ok || s.Force != force {
+			t.Errorf("bind %q = %#v, want a PurgeTenant with Force %v", sql, b.Statement, force)
 		}
 	}
 }
@@ -368,12 +365,11 @@ func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 }
 
 // The statements and the forms that this server does not build, such as
-// PURGE TENANT FORCE, return UNIMPLEMENTED.
+// completed_events(), return UNIMPLEMENTED.
 func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
 	for _, sql := range []string{
-		"PURGE TENANT FORCE",
 		"SELECT * FROM completed_events(w)",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",

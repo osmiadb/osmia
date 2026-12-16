@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,9 +33,9 @@ import (
 //
 // The request of the commit builds the operations with its catalog: an
 // event takes the limits of its Stream, and PURGE TENANT deletes the events
-// of its tenant in each Stream of the catalog. The commit builds them again
-// with the catalog of the commit when the catalog changed after the
-// snapshot, as it builds the rows. An event whose Stream or Queue has
+// of its tenant in each Stream and Queue of its tenant type in the catalog.
+// The commit builds them again with the catalog of the commit when the
+// catalog changed after the snapshot, as it builds the rows. An event whose Stream or Queue has
 // another definition of its events in the catalog of the commit is built
 // again with that definition, as a row of a table is, as Builder.Event
 // says: it loses the values of the columns that a change dropped, and has
@@ -138,8 +139,9 @@ type streamOp struct {
 	seek      commitrequest.ConsumerSeek
 	// tenant is the tenant of a TRUNCATE STREAM or a TRUNCATE QUEUE, the
 	// zero Key for its events with no tenant, and the tenant of a PURGE
-	// TENANT.
+	// TENANT. force is true for a PURGE TENANT FORCE.
 	tenant tenant.Key
+	force  bool
 	// dst is the receiver of the event of an EMIT ASYNC INTO, and schema and
 	// object the namespace and the name of its target.
 	dst            keyspace.Tenant
@@ -454,9 +456,13 @@ func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, objectTyp
 
 // PurgeStreams deletes the events of the tenant tn, and every key of each
 // Stream or Queue that holds the tenant, in each Stream and each Queue of
-// the catalog of the commit of t.
-func (t *Tx) PurgeStreams(tn tenant.Key) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tn})
+// its tenant type in the catalog of the commit of t, and the state of EMIT
+// ASYNC INTO of the tenant: its outbox, and the records of the events that
+// it received. Without force, the commit fails with TENANT_NOT_DRAINED when
+// the tenant has events that are not finished in the state of the commit
+// after the operations of t before the PURGE TENANT.
+func (t *Tx) PurgeStreams(tn tenant.Key, force bool) {
+	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tn, force: force})
 	if t.dlq.purged == nil {
 		t.dlq.purged = map[keyspace.Tenant]struct{}{}
 	}
@@ -528,7 +534,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 	}
 	ops := make([]commitrequest.StreamOp, 0, len(t.streamOps))
 	limits := map[catalog.ObjectID]eventDef{}
-	var all []catalog.ObjectID
+	var all catalogObjects
 	listed := false
 	for i := range t.streamOps {
 		op := &t.streamOps[i]
@@ -584,14 +590,16 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 		case opPurge:
 			if !listed {
 				var err error
-				if _, all, err = objects(view, c); err != nil {
+				if all, err = objects(view, c); err != nil {
 					return nil, err
 				}
 				listed = true
 			}
-			for _, ev := range all {
-				id, _ := op.tenant.Get()
-				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(ev), TenantTypeID: op.tenant.TypeID(), Tenant: id})
+			id, _ := op.tenant.Get()
+			typeID := op.tenant.TypeID()
+			ops = append(ops, commitrequest.TenantPurge{TenantTypeID: typeID, Tenant: id, RequireDrained: !op.force})
+			for _, ev := range all.tenantEvents(typeID) {
+				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(ev), TenantTypeID: typeID, Tenant: id})
 			}
 		}
 	}
@@ -880,11 +888,19 @@ func fillTime(m commitrequest.Mark, at time.Time, suffix []byte) []byte {
 	return append(value, suffix...)
 }
 
-// objects returns the definition of each table of the catalog c, and the ID
-// of each Stream and each Queue, in the order of their IDs. It finds the IDs
-// in the descriptor keys of view, the state of c. Its reads are not reads of
-// a transaction.
-func objects(view State, c catalog.Reader) ([]*catalog.Table, []catalog.ObjectID, error) {
+// catalogObjects is the definitions of the tables, the Streams, the Queues,
+// and the Consumers of a catalog, each in the order of their IDs.
+type catalogObjects struct {
+	tables    []*catalog.Table
+	streams   []*catalog.Stream
+	queues    []*catalog.Queue
+	consumers []*catalog.Consumer
+}
+
+// objects returns the definition of each table, each Stream, each Queue,
+// and each Consumer of the catalog c. It finds their IDs in the descriptor
+// keys of view, the state of c. Its reads are not reads of a transaction.
+func objects(view State, c catalog.Reader) (catalogObjects, error) {
 	var ids []catalog.ObjectID
 	err := view.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, _ []byte) error {
 		id, err := catalog.DecodeDescriptorKey(key)
@@ -895,24 +911,45 @@ func objects(view State, c catalog.Reader) ([]*catalog.Table, []catalog.ObjectID
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return catalogObjects{}, err
 	}
-	var tabs []*catalog.Table
-	var events []catalog.ObjectID
+	var o catalogObjects
 	for _, id := range ids {
 		d, found, err := c.Descriptor(id)
 		if err != nil {
-			return nil, nil, err
+			return catalogObjects{}, err
 		}
 		if !found {
-			return nil, nil, fmt.Errorf("the object %d has a descriptor key, and the catalog has no definition of it", id)
+			return catalogObjects{}, fmt.Errorf("the object %d has a descriptor key, and the catalog has no definition of it", id)
 		}
 		switch d := d.(type) {
 		case *catalog.Table:
-			tabs = append(tabs, d)
-		case *catalog.Stream, *catalog.Queue:
-			events = append(events, d.Object().ID)
+			o.tables = append(o.tables, d)
+		case *catalog.Stream:
+			o.streams = append(o.streams, d)
+		case *catalog.Queue:
+			o.queues = append(o.queues, d)
+		case *catalog.Consumer:
+			o.consumers = append(o.consumers, d)
 		}
 	}
-	return tabs, events, nil
+	return o, nil
+}
+
+// tenantEvents returns the IDs of the Streams and the Queues of o whose
+// events have the tenant type typeID, in increasing order.
+func (o catalogObjects) tenantEvents(typeID uint64) []catalog.ObjectID {
+	var ids []catalog.ObjectID
+	for _, s := range o.streams {
+		if uint64(s.Schema.TenantType) == typeID {
+			ids = append(ids, s.ID)
+		}
+	}
+	for _, q := range o.queues {
+		if uint64(q.Schema.TenantType) == typeID {
+			ids = append(ids, q.ID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }

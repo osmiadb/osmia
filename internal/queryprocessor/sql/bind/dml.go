@@ -270,12 +270,8 @@ func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 
 // bindPurgeTenant binds PURGE TENANT [FORCE]. The statement removes the
 // tenant of the request, which exec.Check requires, and names none itself.
-// PURGE TENANT FORCE fails with UNIMPLEMENTED.
 func (b *binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
-	if s.Force {
-		return nil, notBuilt("this server does not build PURGE TENANT FORCE")
-	}
-	return &PurgeTenant{}, nil
+	return &PurgeTenant{Force: s.Force}, nil
 }
 
 // paramUnnest reports whether the query q gives one row for each element of

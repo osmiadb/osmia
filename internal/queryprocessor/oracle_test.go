@@ -849,7 +849,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 
 		// PURGE TENANT + re-insert within one transaction on t1 across MultiCluster and Ref.
 		purgeSteps := []Step{
-			step("PURGE TENANT"),
+			step("PURGE TENANT FORCE"),
 			step(fmt.Sprintf("INSERT INTO %s (tn, id, name, tier) VALUES ('%s', 901, 'reborn', 1)", w.TableName("t_orgs", querygen.RepIndexed), t1)),
 			step(fmt.Sprintf("INSERT INTO %s (tn, id, name, tier) VALUES ('%s', 901, 'reborn', 1)", w.TableName("t_orgs", querygen.RepPlain), t1)),
 		}

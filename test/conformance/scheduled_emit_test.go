@@ -389,7 +389,7 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 
 			cl.emitIn(t, "", sqlStep("TRUNCATE STREAM ev"))
 			checkFailure(t, "a CANCEL after TRUNCATE STREAM", cl.executeTx(t, inTenant("", cancel("truncated"))), invalid)
-			cl.emitIn(t, "acme", sqlStep("PURGE TENANT"))
+			cl.emitIn(t, "acme", sqlStep("PURGE TENANT FORCE"))
 			checkFailure(t, "a CANCEL after PURGE TENANT", cl.executeTx(t, inTenant("acme", tenantCancel("purged"))), invalid)
 			cl.failsIn(t, "", invalid, cancel("dropped"))
 			cl.execDDL(t, sqlStep("DROP STREAM dropped"))

@@ -87,6 +87,10 @@ const (
 	// as stored in a later life: the sender sent it again after the
 	// restart, and the receiver did not store it twice.
 	SceneOutboxRedeliveredAfterKill = "outbox_redelivered_after_kill"
+	// SceneOutboxClockBack is a committed EMIT ASYNC INTO whose commit time
+	// is after the clock of the server, which a jump moved back before the
+	// leader time. The drive counts it.
+	SceneOutboxClockBack = "outbox_emitted_while_clock_back"
 )
 
 // OutboxSceneNames are the scenes of the events of EMIT ASYNC INTO that the

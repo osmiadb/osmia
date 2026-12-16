@@ -67,6 +67,11 @@ names {
   description: "Each batch waits after its reads and before the check of its conflicts, as batches whose reads are slow would"
 }
 names {
+  name: "outbox_ack_hold"
+  port: PORT_DISK_FAULT
+  description: "The delivery of the outboxes waits after the receiver stored a group of events of `EMIT ASYNC INTO` and before the sender removes them from its outbox, while the fault is on, as a sender whose disk stalls there would"
+}
+names {
   name: "serve_twice"
   port: PORT_DEFECT
   description: "The server begins to serve a second time after it began to serve"
@@ -495,6 +500,36 @@ names {
   name: "schedule_redrive_or_manual_blocks_still_running"
   port: PORT_DEFECT
   description: "A tick of `TRIGGER SCHEDULE` or of `REDRIVE` becomes the last tick of the automatic firing, so the next scheduled time is counted as `'STILL_RUNNING'` while that tick is not settled"
+}
+names {
+  name: "outbox_skips_inbox_dedup"
+  port: PORT_DEFECT
+  description: "A delivery of `EMIT ASYNC INTO` does not read the records of the events that the receiver stored and has not retired, so it stores an event that the receiver stored before again"
+}
+names {
+  name: "outbox_reorders_group_events"
+  port: PORT_DEFECT
+  description: "A delivery of `EMIT ASYNC INTO` sends the events that it reads of a group in the reverse order of the group"
+}
+names {
+  name: "outbox_skips_hlc_advance"
+  port: PORT_DEFECT
+  description: "A delivery of `EMIT ASYNC INTO` does not ask for a commit time after the commit times of its events, and the receiver stores events whose commit time is not before the time of the store"
+}
+names {
+  name: "outbox_delivers_while_paused"
+  port: PORT_DEFECT
+  description: "A delivery of `EMIT ASYNC INTO` stores its events while `PAUSE OUTBOX` pauses the delivery"
+}
+names {
+  name: "outbox_delivers_to_fenced_tenant"
+  port: PORT_DEFECT
+  description: "A delivery of `EMIT ASYNC INTO` stores its events for a receiver that is fenced"
+}
+names {
+  name: "purge_keeps_outbox_or_dedup"
+  port: PORT_DEFECT
+  description: "`PURGE TENANT` keeps the records of the events of `EMIT ASYNC INTO` that the tenant stored as a receiver: its keys of `inbox_dedup` and of `retired_dedup`"
 }
 names {
   name: "cpart_seal_drops_a_row"

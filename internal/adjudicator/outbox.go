@@ -759,14 +759,14 @@ func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLo
 	if !ok {
 		return nil, false, true, nil
 	}
-	if r.con.set.OutboxPaused() {
+	if r.con.set.OutboxPaused() && !defectOn(defectOutboxDeliversWhilePaused) {
 		outcomes = make([]commitrequest.OutboxDeliverOutcome, len(d.Events))
 		for i := range outcomes {
 			outcomes[i].Kind = commitrequest.OutboxDeferredAfterPrefix
 		}
 		return outcomes, true, false, nil
 	}
-	if c.cons.fences != nil {
+	if c.cons.fences != nil && !defectOn(defectDeliversToFenced) {
 		if _, fenced := c.cons.fences.lookup(d.Group.Dst); fenced {
 			return nil, true, false, dberr.New(reasons.TenantFenced, "the receiver tenant of the events of EMIT ASYNC INTO is fenced, so they wait in the outbox of the sender")
 		}
@@ -812,12 +812,12 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 	committed := make([]int64, len(d.Events))
 	dup := make([]bool, len(d.Events))
 	for i, e := range d.Events {
-		if e.Event.EmittedAt >= r.now {
+		if e.Event.EmittedAt >= r.now && !defectOn(defectSkipsHLCAdvance) {
 			return fmt.Errorf("an event of EMIT ASYNC INTO committed at %d is delivered at %d, which is not after it", e.Event.EmittedAt, r.now)
 		}
 		key, err := keyspace.InboxDedupEventKey(dst, e.Event.EventID)
 		v, found, ok := r.obLookup(key, err)
-		if ok && found {
+		if ok && found && !defectOn(defectSkipsInboxDedup) {
 			if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
 				r.err = err
 				return nil

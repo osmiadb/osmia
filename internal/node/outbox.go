@@ -121,6 +121,11 @@ const (
 // it moves the clock.
 var sceneOutboxUpkeepQuiet = testports.OutboxUpkeepQuiet.Name()
 
+// faultOutboxAckHold is the disk fault of the test-only build that holds a
+// send after the receiver stored its events and before the sender removes
+// them, so that a test ends the process between the two commits.
+var faultOutboxAckHold = testports.OutboxAckHold.Name()
+
 // outboxEngine runs the delivery and the upkeep of the outboxes of the Data
 // Shards of a node, as the package documentation says.
 type outboxEngine struct {
@@ -660,6 +665,12 @@ func (e *outboxEngine) send(ctx context.Context, sh *shardUnit, g keyspace.Outbo
 	if err = errors.Join(err, v.Close()); err != nil || !found {
 		return err
 	}
+	if defectOn(defectReordersGroupEvents) {
+		reverseBatch(&b)
+	}
+	if defectOn(defectSkipsHLCAdvance) {
+		b.after = time.Time{}
+	}
 	name := b.meta.TargetSchema + "." + b.meta.TargetName
 	rcpt, err := e.t.deliver(ctx, outboxSend{group: g, kind: b.meta.TargetKind, name: name, catalog: b.catalog, after: b.after, events: b.events})
 	if err != nil {
@@ -695,6 +706,7 @@ outcomes:
 	if !t3.IsZero() {
 		after = t3.Add(time.Microsecond)
 	}
+	testport.Stall(testport.Disk, faultOutboxAckHold)
 	_, err = commitOutbox(ctx, sh, after, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return commitrequest.OutboxAck{Group: g, Events: acks}, true, nil
 	})

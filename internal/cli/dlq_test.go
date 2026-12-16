@@ -31,7 +31,6 @@ type dlqCall struct {
 	sql    string
 	tenant string
 	fence  string
-	tag    string
 	params map[string]*osmiav1.Value
 }
 
@@ -68,7 +67,7 @@ func keyText(tn *osmiav1.TenantKey) string {
 
 func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), tag: req.GetTag(), params: req.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), params: req.GetParams()})
 	f.mu.Unlock()
 	str := func(s string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s}} }
 	scope := "GLOBAL"
@@ -103,7 +102,7 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 func (f *fakeDLQ) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	st := req.GetSteps()[0]
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), tag: req.GetTag(), params: st.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), params: st.GetParams()})
 	f.execs++
 	n := f.execs
 	f.mu.Unlock()
@@ -306,10 +305,10 @@ func TestDLQHelp(t *testing.T) {
 }
 
 // sameCalls says whether the calls are want, by their RPC, statement,
-// tenant, fence token, tag, and parameters.
+// tenant, fence token, and parameters.
 func sameCalls(got, want []dlqCall) bool {
 	return slices.EqualFunc(got, want, func(a, b dlqCall) bool {
-		if a.rpc != b.rpc || a.sql != b.sql || a.tenant != b.tenant || a.fence != b.fence || a.tag != b.tag || len(a.params) != len(b.params) {
+		if a.rpc != b.rpc || a.sql != b.sql || a.tenant != b.tenant || a.fence != b.fence || len(a.params) != len(b.params) {
 			return false
 		}
 		for k, v := range b.params {
@@ -338,7 +337,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 		group("public.tk:beta", "TERM", 4, 40),
 	)
 	addr := startFakeDLQ(t, f)
-	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--limit", "3", "--where", "type = 'x' -- a comment", "--format", "json", "--tag", "ops", "--tenant", "tk:acme", "--addr", addr}, "", false, nil)
+	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--limit", "3", "--where", "type = 'x' -- a comment", "--format", "json", "--tenant", "tk:acme", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	want := `{"target":"app.w","action":"redrive","dry_run":true,"matched":4,"total":3,"breakdown":[` +
 		`{"tenant":"public.tk:acme","dead_letter_reason":"MAX_DELIVER","count":3},{"tenant":"public.tk:acme","dead_letter_reason":"TERM","count":1}]}` + "\n"
@@ -346,12 +345,12 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 		t.Errorf("the JSON summary is\n%s\nwant\n%s", r.stdout, want)
 	}
 	summary := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w\n) WHERE (type = 'x' -- a comment\n) GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
-	if want := []dlqCall{{rpc: "Query", sql: summary, tenant: "public.tk:acme", tag: "ops"}}; !sameCalls(f.calls, want) {
+	if want := []dlqCall{{rpc: "Query", sql: summary, tenant: "public.tk:acme"}}; !sameCalls(f.calls, want) {
 		t.Errorf("the calls are %+v, want %+v", f.calls, want)
 	}
 
 	f.calls = nil
-	r = runDLQCommand(t.Context(), []string{"dlq", "delete", "app.w", "--dry-run", "--limit", "5", "--where", "type = 'x' -- a comment", "--format", "table", "--tag", "ops", "--addr", addr}, "", false, nil)
+	r = runDLQCommand(t.Context(), []string{"dlq", "delete", "app.w", "--dry-run", "--limit", "5", "--where", "type = 'x' -- a comment", "--format", "table", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	wantTable := "target:    app.w\naction:    delete\ndry_run:   true\nmatched:   9\ntotal:     5\n" +
 		"tenant         | dead_letter_reason | count\n" +
@@ -368,12 +367,12 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	names := map[string]*osmiav1.Value{"schema": str("app"), "name": str("w")}
 	jobs := map[string]*osmiav1.Value{"schema": str("app"), "name": str("jobs")}
 	wantCalls := []dlqCall{
-		{rpc: "Query", sql: consumerStreamSQL, tag: "ops", params: names},
-		{rpc: "Query", sql: streamScopeSQL, tag: "ops", params: jobs},
-		{rpc: "Query", sql: consumerTenantsSQL, tag: "ops", params: names},
-		{rpc: "Query", sql: summary, tenant: "public.tj:z", tag: "ops"},
-		{rpc: "Query", sql: summary, tenant: "public.tk:acme", tag: "ops"},
-		{rpc: "Query", sql: summary, tenant: "public.tk:beta", tag: "ops"},
+		{rpc: "Query", sql: consumerStreamSQL, params: names},
+		{rpc: "Query", sql: streamScopeSQL, params: jobs},
+		{rpc: "Query", sql: consumerTenantsSQL, params: names},
+		{rpc: "Query", sql: summary, tenant: "public.tj:z"},
+		{rpc: "Query", sql: summary, tenant: "public.tk:acme"},
+		{rpc: "Query", sql: summary, tenant: "public.tk:beta"},
 	}
 	if !sameCalls(f.calls, wantCalls) {
 		t.Errorf("the calls are %+v, want %+v", f.calls, wantCalls)
@@ -384,29 +383,29 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 
 	f.calls = nil
 	f.set(group("", "TERM", 2, 10))
-	r = runDLQCommand(t.Context(), []string{"dlq", "delete", "app.w", "--dry-run", "--where", "type = 'x' -- a comment", "--format", "json", "--tag", "ops", "--addr", addr}, "", false, nil)
+	r = runDLQCommand(t.Context(), []string{"dlq", "delete", "app.w", "--dry-run", "--where", "type = 'x' -- a comment", "--format", "json", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	if want := `"breakdown":[{"tenant":null,"dead_letter_reason":"TERM","count":2}]`; !strings.Contains(r.stdout, want) {
 		t.Errorf("the summary of a consumer without TENANT KEY is\n%s\nwant %s", r.stdout, want)
 	}
-	if want := []dlqCall{{rpc: "Query", sql: consumerStreamSQL, tag: "ops", params: names}, {rpc: "Query", sql: streamScopeSQL, tag: "ops", params: jobs}, {rpc: "Query", sql: summary, tag: "ops"}}; !sameCalls(f.calls, want) {
+	if want := []dlqCall{{rpc: "Query", sql: consumerStreamSQL, params: names}, {rpc: "Query", sql: streamScopeSQL, params: jobs}, {rpc: "Query", sql: summary}}; !sameCalls(f.calls, want) {
 		t.Errorf("the calls are %+v, want %+v", f.calls, want)
 	}
 
 	// A queue: its own scope, and the tenants of its DLQ.
 	f.calls, f.queue = nil, true
 	f.set(group("public.tk:acme", "TERM", 2, 10))
-	r = runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--format", "json", "--tag", "ops", "--addr", addr}, "", false, nil)
+	r = runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--format", "json", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	if want := `"breakdown":[{"tenant":"public.tk:acme","dead_letter_reason":"TERM","count":2}]`; !strings.Contains(r.stdout, want) {
 		t.Errorf("the summary of a queue with TENANT KEY is\n%s\nwant %s", r.stdout, want)
 	}
 	queueSummary := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w\n) GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
 	wantCalls = []dlqCall{
-		{rpc: "Query", sql: consumerStreamSQL, tag: "ops", params: names},
-		{rpc: "Query", sql: queueScopeSQL, tag: "ops", params: names},
-		{rpc: "Query", sql: queueTenantsSQL, tag: "ops", params: names},
-		{rpc: "Query", sql: queueSummary, tenant: "public.tk:acme", tag: "ops"},
+		{rpc: "Query", sql: consumerStreamSQL, params: names},
+		{rpc: "Query", sql: queueScopeSQL, params: names},
+		{rpc: "Query", sql: queueTenantsSQL, params: names},
+		{rpc: "Query", sql: queueSummary, tenant: "public.tk:acme"},
 	}
 	if !sameCalls(f.calls, wantCalls) {
 		t.Errorf("the calls of a queue are %+v, want %+v", f.calls, wantCalls)
@@ -414,7 +413,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 }
 
 // A run sends chunks of at most 1000 events, with the tenant of the events,
-// the latest dead_lettered_at of the tenant as the parameter, and --tag. It
+// the latest dead_lettered_at of the tenant as the parameter. It
 // takes at most the events of the summary, also when the server always
 // finds more events, as when a worker fails redriven events again at once.
 // A chunk that takes fewer events than its LIMIT ends its tenant. The name
@@ -434,7 +433,7 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 		return limit, nil
 	}
 	addr := startFakeDLQ(t, f)
-	r := runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--yes", "--where", "type = 'x'", "--tag", "ops", "--format", "json", "--addr", addr}, "", false, nil)
+	r := runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--yes", "--where", "type = 'x'", "--format", "json", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	if got, want := f.execCalls(t), []string{"public.tk:acme:1000", "public.tk:acme:1000", "public.tk:acme:500", "public.tk:beta:3", "public.tk:gamma:1000"}; !slices.Equal(got, want) {
 		t.Fatalf("the chunks are %v, want %v", got, want)
@@ -444,8 +443,8 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 	}
 	for _, c := range f.execOnly() {
 		wantSQL := "DELETE FROM dead_letters(w\n) WHERE _dead_lettered_at <= $cutoff AND (type = 'x'\n) LIMIT "
-		if !strings.HasPrefix(c.sql, wantSQL) || c.tag != "ops" || len(c.params) != 1 {
-			t.Fatalf("the chunk %+v is not %q with the tag and one parameter", c, wantSQL)
+		if !strings.HasPrefix(c.sql, wantSQL) || len(c.params) != 1 {
+			t.Fatalf("the chunk %+v is not %q with one parameter", c, wantSQL)
 		}
 		want := map[string]int64{"public.tk:acme": 15, "public.tk:beta": 20, "public.tk:gamma": 30}[c.tenant]
 		if got := c.params["cutoff"].GetTimestampValue().GetSeconds(); got != want {

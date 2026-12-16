@@ -11,9 +11,6 @@ import (
 	"strconv"
 	"strings"
 
-	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connectproto"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -322,7 +319,7 @@ const (
 // KEY.
 func (r *dlqRun) scope(ctx context.Context) (dlqTarget, error) {
 	var stream []string
-	err := r.query(ctx, &osmiav1.QueryRequest{Sql: consumerStreamSQL, Params: r.nameParams(), Tag: r.opts.tag}, "read the consumer", func(values []*osmiav1.Value) error {
+	err := r.query(ctx, &osmiav1.QueryRequest{Sql: consumerStreamSQL, Params: r.nameParams()}, "read the consumer", func(values []*osmiav1.Value) error {
 		var err error
 		stream, err = stringsOf(values, 2, "the server returned a row of the consumer that is not the name of a stream")
 		return err
@@ -335,10 +332,10 @@ func (r *dlqRun) scope(ctx context.Context) (dlqTarget, error) {
 			"schema": {Kind: &osmiav1.Value_StringValue{StringValue: stream[0]}},
 			"name":   {Kind: &osmiav1.Value_StringValue{StringValue: stream[1]}},
 		}
-		perTenant, err := r.tenantScope(ctx, &osmiav1.QueryRequest{Sql: streamScopeSQL, Params: params, Tag: r.opts.tag}, "read the stream of the consumer")
+		perTenant, err := r.tenantScope(ctx, &osmiav1.QueryRequest{Sql: streamScopeSQL, Params: params}, "read the stream of the consumer")
 		return dlqTarget{perTenant: perTenant}, err
 	}
-	perTenant, err := r.tenantScope(ctx, &osmiav1.QueryRequest{Sql: queueScopeSQL, Params: r.nameParams(), Tag: r.opts.tag}, "read the queue")
+	perTenant, err := r.tenantScope(ctx, &osmiav1.QueryRequest{Sql: queueScopeSQL, Params: r.nameParams()}, "read the queue")
 	return dlqTarget{queue: true, perTenant: perTenant}, err
 }
 
@@ -395,7 +392,7 @@ func (r *dlqRun) tenants(ctx context.Context, target dlqTarget) ([]*osmiav1.Tena
 		sql = queueTenantsSQL
 	}
 	var tenants []*osmiav1.TenantKey
-	err := r.query(ctx, &osmiav1.QueryRequest{Sql: sql, Params: r.nameParams(), Tag: r.opts.tag}, "read the tenants of the DLQ", func(values []*osmiav1.Value) error {
+	err := r.query(ctx, &osmiav1.QueryRequest{Sql: sql, Params: r.nameParams()}, "read the tenants of the DLQ", func(values []*osmiav1.Value) error {
 		tn, err := stringsOf(values, 2, "the server returned a row of the tenants of the DLQ that is not a tenant type and a tenant ID")
 		if err == nil {
 			tenants = append(tenants, &osmiav1.TenantKey{Type: tn[0], Id: tn[1]})
@@ -409,7 +406,7 @@ func (r *dlqRun) tenants(ctx context.Context, target dlqTarget) ([]*osmiav1.Tena
 // the events with no tenant for nil, for each _dead_letter_reason, and adds
 // them to the plan.
 func (r *dlqRun) summaryOf(ctx context.Context, tn *osmiav1.TenantKey, plan *dlqPlan) error {
-	req := &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tn, Tag: r.opts.tag, FenceToken: r.fenceTokenOf(tn)}
+	req := &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tn, FenceToken: r.fenceTokenOf(tn)}
 	return r.query(ctx, req, "read the summary of the DLQ", func(values []*osmiav1.Value) error {
 		return plan.add(tn, values)
 	})
@@ -538,7 +535,6 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
 				Tenant:     tn.tenant,
-				Tag:        r.opts.tag,
 				FenceToken: r.fenceTokenOf(tn.tenant),
 			})
 			if err != nil {
@@ -655,16 +651,5 @@ func writeDLQHelp(w io.Writer, action dlqAction) error {
 
 // reasonOf returns the reason of the error of a call, or "".
 func reasonOf(err error) string {
-	ce, ok := errors.AsType[*connect.Error](err)
-	if !ok {
-		return ""
-	}
-	for _, d := range ce.Details() {
-		if m, derr := connectproto.UnmarshalErrorDetail(d); derr == nil {
-			if info, ok := m.(*errdetails.ErrorInfo); ok {
-				return info.GetReason()
-			}
-		}
-	}
-	return ""
+	return errorInfo(err).GetReason()
 }

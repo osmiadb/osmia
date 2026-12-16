@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -303,14 +304,14 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.commitCatalog(ctx, "", []string{sql})
 	case c.Sends(statements.RpcStartJob):
-		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag, FenceToken: s.opts.fenceToken})
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken})
 		if err != nil {
-			return &statementError{err: rpcError("", err)}
+			return &statementError{err: rpcError("", err, sql)}
 		}
 		return s.out.done("START JOB " + resp.GetJobId())
 	case c.Sends(statements.RpcControlJob):
 		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken}); err != nil {
-			return &statementError{err: rpcError("", err)}
+			return &statementError{err: rpcError("", err, sql)}
 		}
 		return s.out.done(parsed.Statement.Kind().Name())
 	case c.Sends(statements.RpcControl):
@@ -324,7 +325,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		res, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql})
 		if err != nil {
-			return &statementError{err: rpcError("", err)}
+			return &statementError{err: rpcError("", err, sql)}
 		}
 		if kind := parsed.Statement.Kind(); !kind.HasCount() {
 			return s.out.done(kind.Name())
@@ -533,7 +534,7 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 	if tn == nil && s.opts.fenceToken != "" {
 		return &statementError{err: errors.New("BEGIN: a transaction without FOR TENANT and without --tenant has no tenant, and --fence-token goes only with the requests of one tenant; use BEGIN FOR TENANT")}
 	}
-	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, Tag: s.opts.tag, ReadOnly: tc.ReadOnly, FenceToken: s.opts.fenceToken})
+	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, ReadOnly: tc.ReadOnly, FenceToken: s.opts.fenceToken})
 	if err != nil {
 		return &statementError{err: rpcError("BEGIN", err)}
 	}
@@ -610,14 +611,9 @@ func (s *session) commitCatalog(ctx context.Context, word string, sqls []string)
 	for i, sql := range sqls {
 		steps[i] = &osmiav1.SqlStep{Sql: sql}
 	}
-	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps, Tag: s.opts.tag})
+	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps})
 	if err != nil {
-		if word != "" {
-			err = fmt.Errorf("%s: %s%w", word, stepPosition(err, sqls), rpcError("", err))
-		} else {
-			err = rpcError("", err)
-		}
-		return &statementError{err: err, aborted: word != ""}
+		return &statementError{err: rpcError(word, err, sqls...), aborted: word != ""}
 	}
 	if len(resp.GetResults()) != len(steps) {
 		return &statementError{err: fmt.Errorf("the server returned %d results for %d statements", len(resp.GetResults()), len(steps))}
@@ -701,7 +697,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 	}
 	if err != nil {
 		s.tx = transaction{state: txAborted, tenant: s.tx.tenant}
-		return pageResult{}, &statementError{err: rpcError("", closeStream(stream, err)), aborted: true}
+		return pageResult{}, &statementError{err: rpcError("", closeStream(stream, err), sql), aborted: true}
 	}
 	step := resp.GetStep()
 	res, err := s.writeStep(step, writeEmpty)
@@ -717,13 +713,12 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 	stream, err := s.db.Query(ctx, &osmiav1.QueryRequest{
 		Sql:        sql,
 		Tenant:     s.opts.tenant,
-		Tag:        s.opts.tag,
 		PageSize:   pageSize,
 		PageToken:  pageToken,
 		FenceToken: s.opts.fenceToken,
 	})
 	if err != nil {
-		return pageResult{}, &statementError{err: rpcError("", err)}
+		return pageResult{}, &statementError{err: rpcError("", err, sql)}
 	}
 	var res pageResult
 	started := false
@@ -734,7 +729,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 		}
 		if err != nil {
 			_ = stream.Close() // the error of the stream is the failure
-			return pageResult{}, &statementError{err: rpcError("", err)}
+			return pageResult{}, &statementError{err: rpcError("", err, sql)}
 		}
 		if !started {
 			started = true
@@ -753,7 +748,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 		res.prevToken = resp.GetPrevPageToken()
 	}
 	if err := stream.Close(); err != nil {
-		return pageResult{}, &statementError{err: rpcError("", err)}
+		return pageResult{}, &statementError{err: rpcError("", err, sql)}
 	}
 	if !started {
 		if err := s.out.columns(nil); err != nil {
@@ -772,11 +767,10 @@ func (s *session) execute(ctx context.Context, sql string, pageSize uint32, page
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 		Steps:      []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
 		Tenant:     s.opts.tenant,
-		Tag:        s.opts.tag,
 		FenceToken: s.opts.fenceToken,
 	})
 	if err != nil {
-		return &statementError{err: rpcError("", err)}
+		return &statementError{err: rpcError("", err, sql)}
 	}
 	if len(resp.GetResults()) != 1 {
 		return &statementError{err: fmt.Errorf("the server returned %d results for one statement", len(resp.GetResults()))}
@@ -813,28 +807,8 @@ func (s *session) writeStep(r *osmiav1.StepResult, writeEmpty bool) (pageResult,
 	return res, writeRowErrors(s.errOut, s.opts.format, r.GetRowErrors())
 }
 
-// stepPosition returns the words that name the statement of sqls at the
-// stepIndex of the metadata of err, and the line and the column of its
-// sqlOffset, such as "statement 2 (CREATE TABLE ...) at line 1, column 8: ",
-// or "" when err has no stepIndex of sqls.
-func stepPosition(err error, sqls []string) string {
-	md := errorMetadata(err)
-	i, aerr := strconv.Atoi(md[reasons.MetadataStepIndex.Name()])
-	if aerr != nil || i < 0 || i >= len(sqls) {
-		return ""
-	}
-	sql := sqls[i]
-	where := fmt.Sprintf("statement %d (%s)", i+1, strings.Join(strings.Fields(sql), " "))
-	if off, oerr := strconv.Atoi(md[reasons.MetadataSqlOffset.Name()]); oerr == nil && off >= 0 && off <= len(sql) {
-		line := strings.Count(sql[:off], "\n") + 1
-		col := off - strings.LastIndexByte(sql[:off], '\n')
-		where += fmt.Sprintf(" at line %d, column %d", line, col)
-	}
-	return where + ": "
-}
-
-// errorMetadata returns the metadata of the error of a call, or nil.
-func errorMetadata(err error) map[string]string {
+// errorInfo returns the ErrorInfo of the error of a call, or nil.
+func errorInfo(err error) *errdetails.ErrorInfo {
 	ce, ok := errors.AsType[*connect.Error](err)
 	if !ok {
 		return nil
@@ -842,7 +816,7 @@ func errorMetadata(err error) map[string]string {
 	for _, d := range ce.Details() {
 		if m, derr := connectproto.UnmarshalErrorDetail(d); derr == nil {
 			if info, ok := m.(*errdetails.ErrorInfo); ok {
-				return info.GetMetadata()
+				return info
 			}
 		}
 	}
@@ -850,9 +824,13 @@ func errorMetadata(err error) map[string]string {
 }
 
 // rpcError returns the error of a call for a person: the reason, the code,
-// and the message of the error. word names the statement of the CLI, or is
-// "".
-func rpcError(word string, err error) error {
+// the message, and the metadata of the error in the order of its keys.
+// word names the statement of the CLI, or is "". sqls are the statements
+// that the call sent, in their order. When the metadata places the error in
+// one of them, the error starts with the place, and the metadata does not
+// repeat it. With a word, sqls are statements of earlier input, which the
+// place names by their number and their text.
+func rpcError(word string, err error, sqls ...string) error {
 	prefix := ""
 	if word != "" {
 		prefix = word + ": "
@@ -861,9 +839,57 @@ func rpcError(word string, err error) error {
 	if !ok {
 		return fmt.Errorf("%s%w", prefix, err)
 	}
-	reason := reasonOf(err)
-	if reason == "" {
-		return fmt.Errorf("%s%s: %s", prefix, ce.Code(), ce.Message())
+	info := errorInfo(err)
+	md := maps.Clone(info.GetMetadata())
+	b := []byte(prefix + errorPlace(md, sqls, word != ""))
+	if reason := info.GetReason(); reason != "" {
+		b = fmt.Appendf(b, "%s (%s): ", reason, ce.Code())
+	} else {
+		b = fmt.Appendf(b, "%s: ", ce.Code())
 	}
-	return fmt.Errorf("%s%s (%s): %s", prefix, reason, ce.Code(), ce.Message())
+	b = append(b, ce.Message()...)
+	b = appendMetadata(b, md)
+	return errors.New(string(b))
+}
+
+// errorPlace returns the words that place an error with the metadata md in
+// the statements sqls, and deletes from md the entries that the words show.
+// The statement is the one at the stepIndex of md, or the only statement
+// when md has no stepIndex. The words name the statement by its number and
+// its text when named is true, and give the line and the column of the
+// sqlOffset of md, such as "statement 2 (CREATE TABLE ...) at line 1,
+// column 8: " or "line 1, column 8: ". The line and the column count bytes
+// from 1. A statement that is not named is the one that the person just
+// gave, so its text, with its literals, stays out of the error.
+func errorPlace(md map[string]string, sqls []string, named bool) string {
+	stepKey, offsetKey := reasons.MetadataStepIndex.Name(), reasons.MetadataSqlOffset.Name()
+	i := 0
+	if v, ok := md[stepKey]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n >= len(sqls) {
+			return ""
+		}
+		i = n
+	} else if len(sqls) != 1 {
+		return ""
+	}
+	delete(md, stepKey)
+	sql := sqls[i]
+	var where []string
+	if named {
+		where = append(where, fmt.Sprintf("statement %d (%s)", i+1, strings.Join(strings.Fields(sql), " ")))
+	}
+	if off, err := strconv.Atoi(md[offsetKey]); err == nil && off >= 0 && off <= len(sql) {
+		delete(md, offsetKey)
+		line := strings.Count(sql[:off], "\n") + 1
+		col := off - strings.LastIndexByte(sql[:off], '\n')
+		if len(where) > 0 {
+			where = append(where, "at")
+		}
+		where = append(where, fmt.Sprintf("line %d, column %d", line, col))
+	}
+	if len(where) == 0 {
+		return ""
+	}
+	return strings.Join(where, " ") + ": "
 }

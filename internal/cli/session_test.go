@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -191,8 +192,23 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 func startRecordingSession(t *testing.T) (*session, *recordingDB) {
 	t.Helper()
 	rec := &recordingDB{}
+	return startSession(t, rec), rec
+}
+
+// startSession returns a session with a server that h serves.
+func startSession(t *testing.T, h osmiav1connect.DatabaseServiceHandler) *session {
+	t.Helper()
+	addr := startServer(t, h)
+	db, closeIdle := newDatabaseClient(addr)
+	t.Cleanup(closeIdle)
+	return &session{db: db, out: newResultWriter(formatJSON, io.Discard)}
+}
+
+// startServer starts a server that h serves, and returns its address.
+func startServer(t *testing.T, h osmiav1connect.DatabaseServiceHandler) string {
+	t.Helper()
 	rpc := connect.NewServer()
-	osmiav1connect.RegisterDatabaseServiceHandler(rpc, rec)
+	osmiav1connect.RegisterDatabaseServiceHandler(rpc, h)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc)
 	srv := httptest.NewUnstartedServer(mux)
@@ -201,9 +217,7 @@ func startRecordingSession(t *testing.T) (*session, *recordingDB) {
 	srv.Config.Protocols = &protocols
 	srv.Start()
 	t.Cleanup(srv.Close)
-	db, closeIdle := newDatabaseClient(srv.Listener.Addr().String())
-	t.Cleanup(closeIdle)
-	return &session{db: db, out: newResultWriter(formatJSON, io.Discard)}, rec
+	return srv.Listener.Addr().String()
 }
 
 // Standalone DDL and auth statements go through ExecuteCatalogTx, START JOB
@@ -945,5 +959,201 @@ func TestSessionPrintsTheCountOfDropOutbox(t *testing.T) {
 	}
 	if want := []string{"Control:PAUSE OUTBOX", "Control:RESUME OUTBOX", "Control:DROP OUTBOX TO GLOBAL", "Control:DROP OUTBOX FROM TENANT shop.shop_id 'a' ON shop.card_refresh", "Control:PAUSE OUTBOX"}; !slices.Equal(rec.calls, want) {
 		t.Errorf("calls = %v, want %v", rec.calls, want)
+	}
+}
+
+// failingDB is a server that fails every statement with failure. The
+// sqlOffset of the error is the byte offset of the word FAIL in the
+// statement. The errors of ExecuteTx, ExecuteCatalogTx, and of a statement
+// on a Transaction stream have the stepIndex 0, as the statement of a step.
+type failingDB struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+
+	mu    sync.Mutex
+	calls []string
+}
+
+// failure returns the error of the statement sql. step says whether the
+// statement was a step.
+func (d *failingDB) failure(rpc, sql string, step bool) error {
+	d.mu.Lock()
+	d.calls = append(d.calls, rpc)
+	d.mu.Unlock()
+	md := map[string]string{
+		reasons.MetadataSqlOffset.Name(): strconv.Itoa(strings.Index(sql, "FAIL")),
+		"objectName":                     "public.t",
+		"constraint":                     "a\nb",
+	}
+	if step {
+		md[reasons.MetadataStepIndex.Name()] = "0"
+	}
+	ce := connect.NewError(connect.CodeInvalidArgument, "the statement fails")
+	if det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reasons.CheckViolation.Reason(), Metadata: md}); err == nil {
+		ce = ce.WithDetail(det)
+	}
+	return ce
+}
+
+func (d *failingDB) Query(_ context.Context, req *osmiav1.QueryRequest, _ osmiav1connect.DatabaseServiceQueryServerStream) error {
+	return d.failure("Query", req.GetSql(), false)
+}
+
+func (d *failingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	return nil, d.failure("ExecuteTx", req.GetSteps()[0].GetSql(), true)
+}
+
+func (d *failingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
+	return nil, d.failure("ExecuteCatalogTx", req.GetStatements()[0].GetSql(), true)
+}
+
+func (d *failingDB) StartJob(_ context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
+	return nil, d.failure("StartJob", req.GetSql(), false)
+}
+
+func (d *failingDB) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
+	return nil, d.failure("ControlJob", req.GetSql(), false)
+}
+
+func (d *failingDB) Control(_ context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
+	return nil, d.failure("Control", req.GetSql(), false)
+}
+
+func (d *failingDB) Transaction(_ context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
+	for {
+		msg, err := stream.Receive()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch a := msg.GetAction().(type) {
+		case *osmiav1.TransactionRequest_Begin:
+			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}); err != nil {
+				return err
+			}
+		case *osmiav1.TransactionRequest_Execute:
+			return d.failure("Transaction", a.Execute.GetSql(), true)
+		case *osmiav1.TransactionRequest_Commit, *osmiav1.TransactionRequest_Rollback:
+			return nil
+		}
+	}
+}
+
+// The error of a statement that the server fails shows the line and the
+// column of its sqlOffset, in bytes from 1, with or without a stepIndex,
+// and the other metadata in the order of the keys, each on one line. It does
+// not show the statement, whose literals stay out of the error, and it does
+// not repeat the number of the statement.
+func TestSessionShowsThePlaceAndTheMetadataOfAnError(t *testing.T) {
+	for _, tc := range []struct {
+		rpc    string
+		script []string
+		column int
+	}{
+		{"Query", []string{"SELECT\n 'é', FAIL FROM t"}, 8},
+		{"ExecuteTx", []string{"UPDATE t\n SET v = 'é' WHERE FAIL"}, 21},
+		{"ExecuteCatalogTx", []string{"CREATE TABLE t (id INT64,\n v STRING DEFAULT 'é', FAIL INT64, PRIMARY KEY (id))"}, 25},
+		{"StartJob", []string{"START JOB DELETE FROM t\n WHERE v = 'é' AND FAIL"}, 21},
+		{"ControlJob", []string{"PAUSE JOB\n 'é-FAIL'"}, 6},
+		{"Control", []string{"KILL QUERY\n 'é-FAIL'"}, 6},
+		{"Transaction", []string{"BEGIN", "SELECT\n 'é', FAIL FROM t"}, 8},
+	} {
+		t.Run(tc.rpc, func(t *testing.T) {
+			db := &failingDB{}
+			s := startSession(t, db)
+			var stderr bytes.Buffer
+			code := runStatements(t.Context(), s, tc.script, IO{Stdout: io.Discard, Stderr: &stderr})
+			if s.inTx() {
+				if err := s.abandon(); err != nil {
+					t.Errorf("roll back the transaction: %v", err)
+				}
+				t.Fatalf("the script %q left a transaction open", tc.script)
+			}
+			line, _, _ := strings.Cut(stderr.String(), "\n")
+			wantLine := fmt.Sprintf(`osmia sql: statement %d: line 2, column %d: CHECK_VIOLATION (invalid_argument): the statement fails (constraint=a\nb, objectName=public.t)`, len(tc.script), tc.column)
+			if code != clidefs.ExitCode1 || line != wantLine {
+				t.Fatalf("exit code %d, the error %q, want 1 and %q", code.Code(), line, wantLine)
+			}
+			if strings.Contains(stderr.String(), "é") {
+				t.Fatalf("the error %q shows the statement", stderr.String())
+			}
+			if got := db.calls[len(db.calls)-1]; got != tc.rpc {
+				t.Fatalf("the statement went to %s, want %s", got, tc.rpc)
+			}
+		})
+	}
+}
+
+// An error keeps a stepIndex or a sqlOffset that does not place it in the
+// statements that the call sent, as metadata. An error of a call without
+// statements shows all its metadata, and an error without an ErrorInfo
+// shows its code and its message.
+func TestRPCErrorKeepsTheMetadataThatPlacesNoStatement(t *testing.T) {
+	withInfo := func(md map[string]string) error {
+		ce := connect.NewError(connect.CodeAborted, "the call fails")
+		det, err := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reasons.TxConflict.Reason(), Metadata: md})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ce.WithDetail(det)
+	}
+	for _, tc := range []struct {
+		word string
+		err  error
+		sqls []string
+		want string
+	}{
+		{"", withInfo(map[string]string{"stepIndex": "1", "sqlOffset": "0"}), []string{"SELECT 1"}, "TX_CONFLICT (aborted): the call fails (sqlOffset=0, stepIndex=1)"},
+		{"", withInfo(map[string]string{"stepIndex": "x", "sqlOffset": "0"}), []string{"SELECT 1"}, "TX_CONFLICT (aborted): the call fails (sqlOffset=0, stepIndex=x)"},
+		{"", withInfo(map[string]string{"sqlOffset": "9"}), []string{"SELECT 1"}, "TX_CONFLICT (aborted): the call fails (sqlOffset=9)"},
+		{"", withInfo(map[string]string{"sqlOffset": "-1", "stepIndex": "0"}), []string{"SELECT 1"}, "TX_CONFLICT (aborted): the call fails (sqlOffset=-1)"},
+		{"", withInfo(map[string]string{"sqlOffset": "8"}), []string{"SELECT 1"}, "line 1, column 9: TX_CONFLICT (aborted): the call fails"},
+		{"", withInfo(map[string]string{"sqlOffset": "1"}), []string{"SELECT 1", "SELECT 2"}, "TX_CONFLICT (aborted): the call fails (sqlOffset=1)"},
+		{"COMMIT", withInfo(map[string]string{"stepIndex": "1", "sqlOffset": "7", "objectName": "public.t"}), []string{"SELECT 1", "SELECT\n 2"}, "COMMIT: statement 2 (SELECT 2) at line 2, column 1: TX_CONFLICT (aborted): the call fails (objectName=public.t)"},
+		{"COMMIT", withInfo(map[string]string{"stepIndex": "0"}), []string{"SELECT 1"}, "COMMIT: statement 1 (SELECT 1): TX_CONFLICT (aborted): the call fails"},
+		{"BEGIN", withInfo(map[string]string{"stepIndex": "0", "sqlOffset": "0"}), nil, "BEGIN: TX_CONFLICT (aborted): the call fails (sqlOffset=0, stepIndex=0)"},
+		{"", connect.NewError(connect.CodeUnavailable, "down"), []string{"SELECT 1"}, "unavailable: down"},
+		{"ROLLBACK", errors.New("closed"), nil, "ROLLBACK: closed"},
+	} {
+		if got := rpcError(tc.word, tc.err, tc.sqls...).Error(); got != tc.want {
+			t.Errorf("rpcError(%q, %v, %q) = %q, want %q", tc.word, tc.err, tc.sqls, got, tc.want)
+		}
+	}
+}
+
+// --tag and OSMIA_TAG are not implemented, so a command refuses to start
+// with either, before it sends anything.
+func TestCommandsRefuseTheTag(t *testing.T) {
+	rec := &recordingDB{}
+	addr := startServer(t, rec)
+	for _, cmd := range [][]string{{"sql", "-c", "SELECT 1"}, {"dlq", "redrive", "w", "--yes"}, {"dlq", "delete", "w", "--yes"}} {
+		for _, tc := range []struct {
+			args []string
+			env  map[string]string
+		}{
+			{args: []string{"--tag", "ops"}},
+			{args: []string{"--tag="}},
+			{env: map[string]string{"OSMIA_TAG": "ops"}},
+			{env: map[string]string{"OSMIA_TAG": ""}},
+		} {
+			var stdout, stderr bytes.Buffer
+			args := append(append(slices.Clone(cmd), "--addr", addr), tc.args...)
+			code := Run(t.Context(), args, IO{
+				Stdin:  strings.NewReader(""),
+				Stdout: &stdout,
+				Stderr: &stderr,
+				LookupEnv: func(k string) (string, bool) {
+					v, ok := tc.env[k]
+					return v, ok
+				},
+			})
+			if code != clidefs.ExitCode3 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "--tag") {
+				t.Errorf("%q with %v: exit code %d, stdout %q, stderr %q, want 3 and an error about --tag", args, tc.env, code.Code(), stdout.String(), stderr.String())
+			}
+		}
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("a refused command sent %v", rec.calls)
 	}
 }

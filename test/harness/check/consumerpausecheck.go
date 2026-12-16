@@ -98,8 +98,10 @@ func (c *TxChecker) checkPauses() {
 	controls := map[string][]history.ConsumeRecord{}
 	for _, rc := range c.consumes {
 		// PAUSE SCHEDULE stops the firing alone, and not the deliveries: the
-		// checks of the Schedules check it (checkSchedulePauses).
-		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != KindSchedule {
+		// checks of the Schedules check it (checkSchedulePauses). The
+		// controls of the outbox hold no delivery of a Consumer or a Queue
+		// either: the checks of the outbox check them (outboxcheck.go).
+		if rc.Kind == history.ConsumeControl && rc.Control != nil && rc.Control.Kind != KindSchedule && rc.Control.Kind != KindOutbox {
 			controls[rc.Consumer] = append(controls[rc.Consumer], rc)
 		}
 	}

@@ -465,6 +465,78 @@ func (a *nodeMetricsAgg) outboxOf(shardID string) (delivered uint64, discarded m
 	return c.delivered, maps.Clone(c.discarded)
 }
 
+// outboxMetrics returns the numbers of the metrics of the outbox: whether
+// PAUSE OUTBOX paused it, from the catalog of the Meta Shard, and the events
+// that each Data Shard holds for delivery and the counters of its entries.
+func (n *Node) outboxMetrics() (metrics.Outbox, error) {
+	meta, err := n.meta.machine.Views().View()
+	if err != nil {
+		return metrics.Outbox{}, err
+	}
+	control, err := catalog.Get(meta.Get).ControlState()
+	if cerr := meta.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return metrics.Outbox{}, err
+	}
+	now := n.o.Clock.Now()
+	out := metrics.Outbox{Paused: control.OutboxPaused, Shards: make([]metrics.OutboxShard, len(n.dataShards))}
+	for i, sh := range n.dataShards {
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			return metrics.Outbox{}, err
+		}
+		s, err := outboxPending(v, now)
+		if cerr := v.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return metrics.Outbox{}, err
+		}
+		s.ShardID = sh.id
+		s.Delivered, s.Discarded = n.metricsAgg.outboxOf(sh.id)
+		out.Shards[i] = s
+	}
+	return out, nil
+}
+
+// outboxPending returns the events that the state v of a shard holds for
+// delivery: their number and their size from the counts of the shard, and
+// the time from the commit of the oldest of them to now, from the first
+// group in the order of the commit times of their oldest events. With no
+// such event, the time is 0.
+func outboxPending(v *statemachine.View, now time.Time) (metrics.OutboxShard, error) {
+	raw, found, err := v.Get(keyspace.OutboxShardStatsKey())
+	if err != nil || !found {
+		return metrics.OutboxShard{}, err
+	}
+	stats, err := keyspace.DecodeOutboxStats(raw)
+	if err != nil || stats.Count == 0 {
+		return metrics.OutboxShard{}, err
+	}
+	var (
+		oldest int64
+		groups bool
+	)
+	span := keyspace.OutboxGroupAgeSpan()
+	err = v.Scan(span.Start, span.End, func(key, _ []byte) error {
+		k, err := keyspace.DecodeOutboxShardMetaKey(key)
+		if err != nil {
+			return err
+		}
+		oldest, groups = k.OldestMicros, true
+		return errStop
+	})
+	if err != nil && !errors.Is(err, errStop) {
+		return metrics.OutboxShard{}, err
+	}
+	if !groups {
+		return metrics.OutboxShard{}, fmt.Errorf("the outbox of the shard counts %d events, and has no group of events", stats.Count)
+	}
+	return metrics.OutboxShard{PendingEvents: stats.Count, PendingBytes: stats.Bytes, OldestAge: max(0, now.Sub(time.UnixMicro(oldest)))}, nil
+}
+
 // ScheduleSkipped adds the scheduled times that an entry of the shard
 // skipped of the firing of the Schedule id to the counters of the node.
 func (m *shardMetrics) ScheduleSkipped(id uint64, n adjudicator.ScheduleSkips) {

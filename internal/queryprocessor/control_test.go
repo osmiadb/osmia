@@ -256,3 +256,65 @@ func TestResumeScheduleMovesTheAnchorOnce(t *testing.T) {
 		t.Fatalf("after a second RESUME SCHEDULE, next_at is %v, want %v from the anchor of the first", got, want)
 	}
 }
+
+// outboxPausedOf returns outbox_paused of system.server.
+func outboxPausedOf(t *testing.T, l *Processor) bool {
+	t.Helper()
+	rows := query(t, l, "SELECT outbox_paused FROM system.server").Rows
+	if len(rows) != 1 {
+		t.Fatalf("system.server has %d rows, want 1", len(rows))
+	}
+	return rows[0][0].AsBool()
+}
+
+// PAUSE OUTBOX and RESUME OUTBOX change the state of the outbox once, and
+// each waits for every Data Shard with the catalog version that holds the
+// state, also when it finds that state. A wait that fails fails the
+// statement and leaves the state committed, and a retry finds it.
+func TestPauseOutboxWaitsForEveryDataShard(t *testing.T) {
+	e := newMultiEnv(t)
+	every := append([]string{shardmap.GlobalID}, shardmap.DefaultDataShardIDs()...)
+	run := func(sql string, changed, paused bool) {
+		t.Helper()
+		e.router.catchUpCalls = nil
+		res := control(t, e.query, sql)
+		if res != (ControlResult{Changed: changed}) {
+			t.Errorf("%s = %+v, want changed %t and count 0", sql, res, changed)
+		}
+		ver, err := e.router.MetaCatalogVersion(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := e.router.catchUpCalls
+		if len(calls) == 0 || !slices.Equal(calls[len(calls)-1].shardIDs, every) || calls[len(calls)-1].minVersion != ver {
+			t.Errorf("%s caught up the shards %+v, want last %v at the catalog version %d", sql, calls, every, ver)
+		}
+		if got := outboxPausedOf(t, e.query); got != paused {
+			t.Errorf("after %s system.server has outbox_paused %t, want %t", sql, got, paused)
+		}
+	}
+	if outboxPausedOf(t, e.query) {
+		t.Fatal("a new server has outbox_paused true")
+	}
+	run("PAUSE OUTBOX", true, true)
+	run("PAUSE OUTBOX", false, true)
+	run("RESUME OUTBOX", true, false)
+	run("RESUME OUTBOX", false, false)
+
+	broken := errors.New("a Data Shard does not answer")
+	e.router.catchUpErr = broken
+	if _, err := e.query.Control(t.Context(), "PAUSE OUTBOX", nil); !errors.Is(err, broken) {
+		t.Fatalf("PAUSE OUTBOX with a shard that does not answer = %v, want its error", err)
+	}
+	e.router.catchUpErr = nil
+	if !outboxPausedOf(t, e.query) {
+		t.Error("PAUSE OUTBOX whose wait failed left the outbox running")
+	}
+	run("PAUSE OUTBOX", false, true)
+
+	_, err := e.query.Control(t.Context(), "RESUME OUTBOX", paramsOf(types.Int64Value(1)))
+	wantReason(t, "RESUME OUTBOX with a parameter", err, reasons.InvalidRequest)
+	if !outboxPausedOf(t, e.query) {
+		t.Error("RESUME OUTBOX that failed resumed the outbox")
+	}
+}

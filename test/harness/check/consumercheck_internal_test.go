@@ -2253,6 +2253,27 @@ func TestTheChecksOfTheConsumersFindNoViolationInPausesThatKeepTheirRules(t *tes
 	}
 }
 
+// The controls of the outbox hold no delivery of a Consumer or a Queue: a
+// PAUSE OUTBOX, a second one that changes nothing, and a DROP OUTBOX that
+// discards events, in a history that keeps the rules of the pauses, add no
+// violation of EV-10.
+func TestTheChecksOfThePausesLeaveTheControlsOfTheOutboxOut(t *testing.T) {
+	h := keepPauseRules(t)
+	for _, c := range []struct {
+		action  string
+		count   uint64
+		changed bool
+	}{{ActionPause, 0, true}, {ActionPause, 0, true}, {"DROP", 2, true}, {ActionResume, 0, false}} {
+		h.events++
+		h.record(history.ConsumeRecord{Kind: history.ConsumeControl, Control: &history.ControlRecord{
+			Action: c.action, Kind: KindOutbox, Invoked: h.events, Before: len(h.c.consumes), Outcome: history.OK, Count: c.count, Changed: c.changed,
+		}})
+	}
+	if vs := h.pauseViolations(); len(vs) > 0 {
+		t.Fatalf("the checks of the pauses found violations in the controls of the outbox: %v", vs)
+	}
+}
+
 func TestTheChecksOfTheConsumersReportMoreDeliveriesInAPauseThanTheCredits(t *testing.T) {
 	h := newPauseHistory(t)
 	h.delivered(1, 0, "", 1, 11, 1)

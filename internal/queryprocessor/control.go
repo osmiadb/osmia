@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -44,8 +45,20 @@ type ControlResult struct {
 // in the state that it asks for writes nothing, still waits for the shards,
 // and reports Changed false: a retry of an interrupted call returns only
 // when the state holds on every shard, and a RESUME of a Schedule that runs
-// keeps its anchor. Each other statement of the class fails with
-// UNIMPLEMENTED.
+// keeps its anchor.
+//
+// PAUSE OUTBOX and RESUME OUTBOX change the state of the operational
+// controls in the catalog of the Meta Shard, and then wait until every Data
+// Shard applied the catalog version of that state: each shard decides the
+// stores of the events of EMIT ASYNC INTO that it receives with the state of
+// its catalog version, so no shard stores such an event while the outbox is
+// paused after PAUSE OUTBOX returns. A statement that finds the state that it
+// asks for writes nothing, still waits for every Data Shard, and reports
+// Changed false. When a Data Shard does not apply the version, the wait
+// returns its error, and the statement fails with the state committed: a
+// retry finds the state, and waits for the shards again.
+//
+// Each other statement of the class fails with UNIMPLEMENTED.
 func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (ControlResult, error) {
 	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params)
 	if err != nil {
@@ -54,8 +67,14 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 	if err := checkParamNames(params, parsed.ParamNames); err != nil {
 		return ControlResult{}, err
 	}
+	meta := p
+	if sp, ok := p.router.Meta().(ShardProcessor); ok && p.multiShard {
+		meta = sp.Processor()
+	}
 	var t pauseTarget
 	switch s := parsed.Statement.(type) {
+	case *syntax.PauseOutbox:
+		return meta.setOutboxPaused(ctx, !s.Resume)
 	case *syntax.PauseTarget:
 		t = pauseTarget{object: s.Object, name: s.Name, pause: true}
 	case *syntax.ResumeTarget:
@@ -65,11 +84,76 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as KILL QUERY
 		return ControlResult{}, dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
 	}
-	meta := p
-	if sp, ok := p.router.Meta().(ShardProcessor); ok && p.multiShard {
-		meta = sp.Processor()
-	}
 	return meta.setPaused(ctx, t)
+}
+
+// setOutboxPaused runs PAUSE OUTBOX, or RESUME OUTBOX when pause is false,
+// as a transaction of the catalog on p, the processor of the Meta Shard,
+// which it runs again after a conflict, and then catches every Data Shard up
+// with the catalog version that holds the state.
+func (p *Processor) setOutboxPaused(ctx context.Context, pause bool) (ControlResult, error) {
+	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
+		return ControlResult{}, err
+	}
+	var seen logentry.LSN
+	for {
+		res, ver, err := p.setOutboxPausedOnce(ctx, pause, seen)
+		if c, ok := errors.AsType[conflictError](err); ok && ctx.Err() == nil {
+			seen = max(seen, c.last)
+			continue
+		}
+		if err != nil {
+			return ControlResult{}, err
+		}
+		if err := p.router.CatchUpCatalog(ctx, ver, p.allDataShards()...); err != nil {
+			return ControlResult{}, err
+		}
+		return res, nil
+	}
+}
+
+// setOutboxPausedOnce runs PAUSE OUTBOX or RESUME OUTBOX once, on a snapshot
+// at seen or after it. It reads the state of the operational controls, so
+// the commit conflicts with a change of it. It returns the result and the
+// catalog version that holds the state: the version of the commit, or of
+// the snapshot when the state is the one that it asks for.
+func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen logentry.LSN) (ControlResult, logentry.LSN, error) {
+	s, err := p.tenantSnapshot(ctx, tenant.Key{}, seen)
+	if err != nil {
+		return ControlResult{}, 0, err
+	}
+	snapCatalog := s.Catalog().Version()
+	tx := p.newTx(s, newRequest(ctx, tenant.Key{}))
+	state, err := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }).ControlState()
+	if err != nil {
+		return ControlResult{}, 0, abort(tx, err)
+	}
+	if state.OutboxPaused == pause {
+		return ControlResult{}, snapCatalog, tx.Close()
+	}
+	state.OutboxPaused = pause
+	value, err := catalog.EncodeControlState(state)
+	if err != nil {
+		return ControlResult{}, 0, abort(tx, err)
+	}
+	tx.Put(keyspace.ControlStateKey(), value)
+	ver, _, err := p.commitCatalog(ctx, tx, p.adj.Commit)
+	if err != nil {
+		return ControlResult{}, 0, err
+	}
+	return ControlResult{Changed: true}, ver, nil
+}
+
+// allDataShards returns the IDs of the Global Shard and of every other Data
+// Shard.
+func (p *Processor) allDataShards() []string {
+	ids := []string{shardmap.GlobalID}
+	for _, sh := range p.router.DataShards() {
+		if sh.ID() != shardmap.GlobalID {
+			ids = append(ids, sh.ID())
+		}
+	}
+	return ids
 }
 
 // pauseTarget is PAUSE or RESUME of a Consumer, a Queue, or a Schedule: the
@@ -184,9 +268,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 	}
 	shards := []string{shardmap.GlobalID}
 	if tenanted {
-		for _, sh := range p.router.DataShards() {
-			shards = append(shards, sh.ID())
-		}
+		shards = p.allDataShards()
 	}
 	if paused == t.pause {
 		return ControlResult{}, shards, snapCatalog, tx.Close()

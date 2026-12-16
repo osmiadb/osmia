@@ -322,10 +322,14 @@ func (s *session) run(ctx context.Context, sql string) error {
 			s.hasPageToken = false
 			return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
 		}
-		if _, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql}); err != nil {
+		res, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql})
+		if err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
-		return s.out.done(parsed.Statement.Kind().Name())
+		if kind := parsed.Statement.Kind(); !kind.HasCount() {
+			return s.out.done(kind.Name())
+		}
+		return s.out.count(res.GetCount())
 	}
 	pageSize, pageToken, _ := s.pageFor(sql)
 	return s.execute(ctx, sql, pageSize, pageToken)

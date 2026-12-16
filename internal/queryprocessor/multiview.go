@@ -266,7 +266,8 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		mv.acct = req.Transaction(mv.checkExpired)
 
 		bindTx := &metaBindView{mv: mv}
-		pl, values, err := prepare(bindTx, parsed, params, true, true, page.Size > 0)
+		pr, err := p.plans.prepare(bindTx, parsed, params, true, true, page.Size > 0, nil)
+		pl, values := pr.plan, pr.values
 		if err != nil {
 			qcancel()
 			releaseMeta()
@@ -557,6 +558,8 @@ func (b *metaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, erro
 func (b *metaBindView) Catalog() catalog.Reader         { return b.mv.Catalog() }
 func (b *metaBindView) SnapshotCatalog() catalog.Reader { return b.mv.Catalog() }
 func (b *metaBindView) Tenant() tenant.Key              { return b.mv.Tenant() }
+func (b *metaBindView) CatalogVersion() logentry.LSN    { return b.mv.catalog.Version() }
+func (b *metaBindView) WroteCatalog() bool              { return false }
 
 func (mv *MultiView) checkExpired() error {
 	mv.expMu.Lock()

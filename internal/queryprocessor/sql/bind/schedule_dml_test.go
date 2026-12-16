@@ -30,7 +30,7 @@ func bindScheduleSQL(t *testing.T, sql string, tn tenant.Key) (Bound, error) {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
 	c := scheduleTargets(t)
-	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn, ReadOnly: true})
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Scope: ScopeOf(tn), ReadOnly: true})
 }
 
 // RETURNING of TRIGGER SCHEDULE reads the ten columns of a tick, which *

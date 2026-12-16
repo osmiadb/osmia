@@ -19,7 +19,7 @@ func init() { register((*run).unsettledScan) }
 // every tenant checks the fences of the tenants first, and leaves the
 // fenced tenants out (fenced_tenants.go).
 func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.Value, out emit) error {
-	every, kt, tenantOK := ownerTenant(n.Source.EventOwner, n.Keys.Tenant, left, env)
+	every, kt, tenantOK := ownerTenant(n.Source.EventOwner, r.tx.Tenant(), n.Keys.Tenant, left, env)
 	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
 	if err != nil || !ok || !tenantOK {
 		return err
@@ -203,7 +203,7 @@ func (r *run) unsettledSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPag
 		return 0, PageTokens{}, invalidPageToken()
 	}
 	up := pp.Unsettled
-	_, kt, _ := ownerTenant(up.Scan.Source.EventOwner, up.Scan.Keys.Tenant, nil, env)
+	_, kt, _ := ownerTenant(up.Scan.Source.EventOwner, r.tx.Tenant(), up.Scan.Keys.Tenant, nil, env)
 	owner := unsettledOwner(up.Scan)
 	rng, ok := unsettledRange(up.Scan.Keys, pp.KeyOrder != plan.NoKeyOrder && !up.ByDue, nil, env)
 	if !ok {

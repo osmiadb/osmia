@@ -213,7 +213,7 @@ func (r *run) foldRow(s *plan.Scan, left []types.Value, env *bind.Env) (row []ty
 		return left, false, nil
 	}
 	cache := NewTenantConstCache(s.Fold, tenantKind(s), left, env, r.acct)
-	verdict, err := cache.Settle(s.Table.Tenant)
+	verdict, err := cache.Settle(r.table(s.Table.TableRef).Tenant)
 	if err != nil || verdict == TenantSkip {
 		return nil, true, err
 	}

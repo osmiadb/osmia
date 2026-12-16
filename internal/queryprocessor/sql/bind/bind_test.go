@@ -158,7 +158,7 @@ func TestBindReadsTheNamesThatDDLChangesFromReads(t *testing.T) {
 			tables = append(tables, s.Table)
 		}
 		for _, tb := range tables {
-			if tb.Tenant != (tenant.Key{}) || tb.Name != "public.t" || tb.Schema != "public" || tb.Object != "t" {
+			if tb.Scoped || tb.Name != "public.t" || tb.Schema != "public" || tb.Object != "t" {
 				t.Errorf("%q binds the table %+v, want public.t with no tenant", c.sql, tb)
 			}
 		}
@@ -200,7 +200,7 @@ func TestPurgeTenantNamesNoTenant(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
-		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: tn})
+		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Scope: ScopeOf(tn)})
 		if err != nil {
 			t.Errorf("bind %q: %v", sql, err)
 			continue
@@ -259,7 +259,7 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		"SELECT last_insert_value(shared.id)",
 	} {
 		for _, query := range []bool{false, true} {
-			if got := bindReq(sql, Request{Tenant: tn, Query: query}); got != reasons.InvalidRequest {
+			if got := bindReq(sql, Request{Scope: ScopeOf(tn), Query: query}); got != reasons.InvalidRequest {
 				t.Errorf("tenant bind %q (query=%v): reason %v, want INVALID_REQUEST", sql, query, got)
 			}
 		}
@@ -445,15 +445,15 @@ func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 		want reasons.Error
 	}{
 		// A request with a tenant.
-		{"SELECT * FROM ta", Request{Tenant: ofA, Query: true}, none},
-		{"INSERT INTO ta (k, v) VALUES (1, 1)", Request{Tenant: ofA}, none},
-		{"SELECT * FROM ta WHERE k IN (SELECT k FROM s)", Request{Tenant: ofA}, none},
-		{"SELECT * FROM tb", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
-		{"INSERT INTO tb (k) VALUES (1)", Request{Tenant: ofA}, reasons.InvalidRequest},
-		{"SELECT * FROM ta WHERE k IN (SELECT k FROM tb)", Request{Tenant: ofA}, reasons.InvalidRequest},
-		{"SELECT * FROM g", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
-		{"UPDATE s SET v = 1", Request{Tenant: ofA}, reasons.InvalidRequest},
-		{"CROSS TENANT SELECT * FROM ta", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
+		{"SELECT * FROM ta", Request{Scope: ScopeOf(ofA), Query: true}, none},
+		{"INSERT INTO ta (k, v) VALUES (1, 1)", Request{Scope: ScopeOf(ofA)}, none},
+		{"SELECT * FROM ta WHERE k IN (SELECT k FROM s)", Request{Scope: ScopeOf(ofA)}, none},
+		{"SELECT * FROM tb", Request{Scope: ScopeOf(ofA), Query: true}, reasons.InvalidRequest},
+		{"INSERT INTO tb (k) VALUES (1)", Request{Scope: ScopeOf(ofA)}, reasons.InvalidRequest},
+		{"SELECT * FROM ta WHERE k IN (SELECT k FROM tb)", Request{Scope: ScopeOf(ofA)}, reasons.InvalidRequest},
+		{"SELECT * FROM g", Request{Scope: ScopeOf(ofA), Query: true}, reasons.InvalidRequest},
+		{"UPDATE s SET v = 1", Request{Scope: ScopeOf(ofA)}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM ta", Request{Scope: ScopeOf(ofA), Query: true}, reasons.InvalidRequest},
 		// A request without a tenant.
 		{"SELECT * FROM g", Request{Query: true}, none},
 		{"UPDATE s SET v = 1", Request{}, none},
@@ -477,7 +477,7 @@ func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true}, none},
 		{"EXPLAIN CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true}, none},
 		{"CROSS TENANT EXCLUDING FENCED SELECT a.k FROM ta AS a WHERE a.k IN (SELECT b.k FROM tb AS b)", Request{Query: true}, none},
-		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Scope: ScopeOf(ofA), Query: true}, reasons.InvalidRequest},
 		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{}, reasons.InvalidRequest},
 		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true, Paginated: true}, reasons.InvalidRequest},
 		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM s", Request{Query: true}, reasons.InvalidRequest},

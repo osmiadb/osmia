@@ -51,7 +51,7 @@ func buildFuzzOrder(tb testing.TB, ts []types.Type) []bind.SortKey {
 		tb.Fatal(err)
 	}
 	sql := "SELECT c0 FROM t ORDER BY " + strings.Join(names, ", ")
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		tb.Fatal(perr)
 	}
@@ -109,7 +109,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 	}
 
 	compile := func(tbl *catalog.Table, tx *pageTestTxn, sql string) fuzzPagePlan {
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			tb.Fatalf("parse %q: %v", sql, perr)
 		}
@@ -123,7 +123,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		return fuzzPagePlan{
 			plan:  p,
 			order: sel.Page.Order,
-			fp:    QueryFingerprint(sql, parsed, nil, tenant.Key{}),
+			fp:    QueryFingerprint(parsed, nil, tenant.Key{}),
 			tx:    tx,
 		}
 	}
@@ -439,7 +439,7 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 	f.Add("ab", "a", "x")
 	f.Add("a_1", "a", "\x00")
 	const sql = "SELECT 1 AS v"
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		f.Fatal(perr)
 	}
@@ -462,24 +462,24 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 			{State: bind.ParamValue, Value: types.BytesValue(s)},
 		}
 		seen := map[[sha256.Size]byte]string{
-			QueryFingerprint(sql, joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.Key{}): "one parameter of the joined names",
-			QueryFingerprint(sql, parsed, nil, tenant.Key{}):                                          "no parameter",
+			QueryFingerprint(joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.Key{}): "one parameter of the joined names",
+			QueryFingerprint(parsed, nil, tenant.Key{}):                                          "no parameter",
 		}
 		if len(seen) != 2 {
 			t.Fatalf("names %q and %q: the fingerprints of one parameter and of none are the same", n1, n2)
 		}
 		for i, a := range slots {
 			for j, b := range slots {
-				fp := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{})
+				fp := QueryFingerprint(two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{})
 				what := fmt.Sprintf("slots %d and %d", i, j)
 				if prev, ok := seen[fp]; ok {
 					t.Fatalf("names %q and %q: %s give the fingerprint of %s", n1, n2, what, prev)
 				}
 				seen[fp] = what
-				if again := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.Key{}); again != fp {
+				if again := QueryFingerprint(two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the map", n1, n2, what)
 				}
-				if again := QueryFingerprint(sql, swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{}); again != fp {
+				if again := QueryFingerprint(swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the parameters", n1, n2, what)
 				}
 				sent := map[string]bind.ParamSlot{}
@@ -489,7 +489,7 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 				if b.State != bind.ParamOmitted {
 					sent[n2] = b
 				}
-				if again := QueryFingerprint(sql, two, sent, tenant.Key{}); again != fp {
+				if again := QueryFingerprint(two, sent, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint when the request leaves out the omitted parameters", n1, n2, what)
 				}
 			}
@@ -501,7 +501,7 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 // another tenant type: the fingerprint holds the tenant type ID.
 func TestQueryFingerprintSeparatesTheTenantTypes(t *testing.T) {
 	const sql = "SELECT 1 AS v"
-	parsed, err := syntax.Parse(sql)
+	parsed, err := syntax.ParseCanonical(sql)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,11 +512,11 @@ func TestQueryFingerprintSeparatesTheTenantTypes(t *testing.T) {
 		}
 		return k
 	}
-	one, two := QueryFingerprint(sql, parsed, nil, key(1)), QueryFingerprint(sql, parsed, nil, key(2))
+	one, two := QueryFingerprint(parsed, nil, key(1)), QueryFingerprint(parsed, nil, key(2))
 	if one == two {
 		t.Fatal("the tenant acme of the tenant types 1 and 2 give one fingerprint")
 	}
-	if again := QueryFingerprint(sql, parsed, nil, key(1)); again != one {
+	if again := QueryFingerprint(parsed, nil, key(1)); again != one {
 		t.Fatal("the tenant acme of the tenant type 1 gives two fingerprints")
 	}
 }

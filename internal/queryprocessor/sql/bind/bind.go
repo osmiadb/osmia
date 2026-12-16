@@ -4,15 +4,18 @@
 // its tables, the positions of its columns, and its expressions with their
 // types checked.
 //
-// Bind is the one place that turns names into objects. So a missing object,
-// and the rows of a table that a statement reads and writes, are decided
-// here: bind gives each table the tenant ID of the transaction, and package
-// access limits the rows of a table with a tenant column to that tenant.
+// Bind is the one place that turns names into objects. So a missing object
+// is decided here.
 //
-// The result holds no value of a parameter. It depends on the text of the
-// statement, the catalog, and the tenant ID of the transaction, and infers
-// the complete static type of every '?' parameter solely from SQL and schema
-// context.
+// The result holds no value of a parameter, no tenant ID, and nothing of
+// the principal of the request. It depends on the text of the statement,
+// the catalog, and the TenantScope of the request: whether the request has
+// a tenant, and its tenant type. So one result serves the requests of every
+// tenant of that type, and the processor keeps it for later requests. The
+// run of a statement gives the tables, the Streams, and the Queues the
+// tenant ID of its transaction, and package access limits the rows and the
+// events of a tenant to that tenant. bind infers the complete static type of
+// every '?' parameter solely from SQL and schema context.
 //
 // An expression after bind evaluates for a row in an Env: the values of the
 // parameters, the transaction time, and the source of the UUIDs of one run
@@ -105,11 +108,24 @@ type Catalog struct {
 	Snapshot catalog.Reader
 }
 
+// TenantScope is what bind knows of the tenant of a request: whether the
+// request has a tenant, and the ID of its tenant type. It has no tenant ID.
+type TenantScope struct {
+	HasTenant    bool
+	TenantTypeID uint64
+}
+
+// ScopeOf returns the TenantScope of the tenant tn, the zero TenantScope for
+// the zero Key.
+func ScopeOf(tn tenant.Key) TenantScope {
+	_, has := tn.Get()
+	return TenantScope{HasTenant: has, TenantTypeID: tn.TypeID()}
+}
+
 // Request is what the request of a statement gives to bind.
 type Request struct {
-	// Tenant is the tenant ID of the transaction, or the zero ID when it
-	// has none.
-	Tenant tenant.Key
+	// Scope is the TenantScope of the transaction.
+	Scope TenantScope
 	// Query is true for the Query RPC (read-only) and false for ExecuteTx
 	// and Transaction.
 	Query bool
@@ -134,6 +150,9 @@ type Statement interface {
 // Table is a table that a statement reads or writes.
 type Table struct {
 	catalog.TableRef
+	// Scoped is true when the request has a tenant: the statement reads and
+	// writes the rows of that tenant alone.
+	Scoped bool
 	// Schema is the name of the namespace of the table, and Object is the
 	// name of the table in it.
 	Schema, Object string
@@ -148,6 +167,13 @@ type Table struct {
 	// columns the binder does not count, which a statement reads whole.
 	Reads *ColumnSet
 }
+
+// EveryTenant reports whether the statement reads the rows of every tenant
+// of t: t has a tenant column, and the request has no tenant, which a CROSS
+// TENANT query is. The key of a row has the tenant ID before the primary
+// key, so these rows are not in the order of the primary key, and a range
+// of the primary key is no range of their keys.
+func (t Table) EveryTenant() bool { return t.Def.HasTenant() && !t.Scoped }
 
 // ColumnSet is a set of the positions of the columns of a table. For each
 // column, it holds whether the statement reads the column outside every
@@ -240,7 +266,7 @@ type Insert struct {
 	// that the statement writes.
 	Targets []int
 	// Rows holds the rows of VALUES, each with one expression for each
-	// target before the last when Tenant is set, and for each target
+	// target before the last when FillsTenant is set, and for each target
 	// otherwise. The expressions read no column. Rows is nil when Query is
 	// set.
 	Rows [][]*Expr
@@ -263,9 +289,9 @@ type Insert struct {
 	// StreamDirect says that Query is RowIndexed and reads no table: the
 	// statement writes each row as Query gives it.
 	StreamDirect bool
-	// Tenant is the value of the last target, the tenant column, which the
-	// statement fills with the tenant ID of the transaction, or nil.
-	Tenant *Expr
+	// FillsTenant says that the statement fills the last target, the tenant
+	// column, with the tenant ID of the transaction.
+	FillsTenant bool
 	// Defaults holds the DEFAULT of each column that the statement does not
 	// write, and Generated the expression of each generated column.
 	Defaults, Generated []ColumnExpr
@@ -376,7 +402,7 @@ func (*Nothing) bound()       {}
 type binder struct {
 	catalog   Catalog
 	params    []ParamSpec
-	tenant    tenant.Key
+	scope     TenantScope
 	query     bool
 	paginated bool
 	// readOnly is the ReadOnly of the request.
@@ -475,7 +501,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 		params:    make([]ParamSpec, p.Params),
 		ids:       make([]int, p.Params),
 		itemOf:    make([]int, p.Params),
-		tenant:    req.Tenant,
+		scope:     req.Scope,
 		query:     req.Query,
 		paginated: req.Paginated,
 		readOnly:  req.ReadOnly,
@@ -540,8 +566,8 @@ func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID,
 	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, Table: table, LinkName: linkName})
 }
 
-// useTable returns the table name, which the statement only uses, with the
-// tenant ID of the transaction. It reads the names and the definition from
+// useTable returns the table name, which the statement only uses, in the
+// TenantScope of the request. It reads the names and the definition from
 // the catalog Uses. The definition is shared, so no stage changes it.
 func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 	t, schema, err := table(name, b.catalog.Uses)
@@ -552,12 +578,9 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 	if err := b.checkTableAccess(t, full); err != nil {
 		return Table{}, err
 	}
-	tn := b.tenant
-	if defectOn(defectIgnoresTenant) {
-		tn = tenant.Key{}
-	}
 	return Table{
-		TableRef: catalog.TableRef{Def: t, Name: full, Tenant: tn},
+		TableRef: catalog.TableRef{Def: t, Name: full},
+		Scoped:   b.scope.HasTenant,
 		Schema:   schema,
 		Object:   name.Name.Name,
 		As:       name.Name.Name,

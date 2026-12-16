@@ -40,7 +40,7 @@ func TestARunAloneDecidesTheNamesOnItsSnapshot(t *testing.T) {
 		step("EMIT INTO s (type, payload) VALUES ('second', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE"),
 		step("EMIT INTO s (type, payload) VALUES ('other', X'')"),
 	}
-	res, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil || res[0].Count != 0 || res[1].Count != 1 {
 		t.Fatalf("the batch that ran alone = %v, %v, want the counts 0 and 1", res, err)
 	}

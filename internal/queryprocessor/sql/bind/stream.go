@@ -96,11 +96,11 @@ type Emit struct {
 	Table Table
 	// Targets holds the position in the columns of the events of each
 	// column that the statement writes, with the tenant column at the end
-	// when Tenant is set.
+	// when FillsTenant is set.
 	Targets []int
-	// Tenant is the value of the tenant column, which the statement fills
-	// with the tenant ID of the transaction, or nil.
-	Tenant *Expr
+	// FillsTenant says that the statement fills the tenant column, the last
+	// target, with the tenant ID of the transaction.
+	FillsTenant bool
 	// Defaults holds the DEFAULT of each column that the statement does not
 	// write, and Generated the expression of each generated column.
 	Defaults, Generated []ColumnExpr
@@ -246,7 +246,7 @@ func (b *binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds .
 	if !found || events == nil {
 		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
 	}
-	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, Tenant: b.tenant, Every: b.cross}
+	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, Every: b.cross}
 	if err := b.checkEventsAccess(ref); err != nil {
 		return Stream{}, err
 	}
@@ -262,12 +262,12 @@ func (b *binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds .
 func (b *binder) checkEventsAccess(s catalog.StreamRef) error {
 	word := strings.ToLower(s.ObjectType())
 	tenantKey := s.Events.HasTenant()
-	_, has := b.tenant.Get()
+	has := b.scope.HasTenant
 	switch {
 	case has && !tenantKey:
 		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("a request with a tenant ID cannot access the %s %s without TENANT KEY; send it without a tenant ID", word, s.Name))
-	case has && uint64(s.Events.TenantType) != b.tenant.TypeID():
+	case has && uint64(s.Events.TenantType) != b.scope.TenantTypeID:
 		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY %s %s has another tenant type than the tenant of the request; a request with a tenant accesses only the objects of its tenant type", word, s.Name))
 	case has:
@@ -554,7 +554,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		return nil, err
 	}
 	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip, Async: s.Async}
-	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name, Tenant: st.Tenant}, Schema: st.Schema, Object: st.Object, As: st.Object, Reads: st.Reads}
+	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name}, Scoped: b.scope.HasTenant, Schema: st.Schema, Object: st.Object, As: st.Object, Reads: st.Reads}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}
@@ -599,9 +599,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	}
 	out.Targets = targets
 	if !s.Async {
-		if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
-			return nil, err
-		}
+		out.Targets, out.FillsTenant = b.fillTenant(t, targets)
 	}
 	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
 		return nil, err

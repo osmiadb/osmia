@@ -60,7 +60,7 @@ func TestAQueryReadsASystemViewInItsModes(t *testing.T) {
 			req  Request
 			read bool
 		}{
-			{sql, Request{Tenant: tn, Query: true}, want.tenant},
+			{sql, Request{Scope: ScopeOf(tn), Query: true}, want.tenant},
 			{sql, Request{Query: true}, want.none},
 			{"CROSS TENANT " + sql, Request{Query: true}, want.cross},
 			{"SELECT 1 WHERE 1 IN (SELECT 1 FROM system." + view + ")", Request{Query: true}, want.none},
@@ -102,7 +102,7 @@ func TestATransactionReadsNoSystemView(t *testing.T) {
 			if perr != nil {
 				t.Fatalf("parse %q: %v", sql, perr)
 			}
-			for _, req := range []Request{{}, {Tenant: tn}, {ReadOnly: true}, {Tenant: tn, ReadOnly: true}} {
+			for _, req := range []Request{{}, {Scope: ScopeOf(tn)}, {ReadOnly: true}, {Scope: ScopeOf(tn), ReadOnly: true}} {
 				_, err := Bind(p, Catalog{Uses: cat, Reads: cat}, req)
 				if got := reasonOf(err); got != reasons.InvalidRequest {
 					t.Errorf("bind %q in a transaction with %+v: reason %v, want INVALID_REQUEST", sql, req, got)

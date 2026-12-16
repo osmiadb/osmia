@@ -51,12 +51,13 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 		{"UPDATE t SET s = s WHERE id <= 25", 2 * held},
 		{"DELETE FROM t WHERE id <= 25", held},
 	} {
-		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil)
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false, false)
+		pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}

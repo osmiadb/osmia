@@ -124,8 +124,8 @@ func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string,
 	if !found || schema == nil {
 		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 	}
-	_, has := b.tenant.Get()
-	if !schema.TakesTenant(has, catalog.ObjectID(b.tenant.TypeID())) {
+	has := b.scope.HasTenant
+	if !schema.TakesTenant(has, catalog.ObjectID(b.scope.TenantTypeID)) {
 		what := "of a tenant type other than the one of the transaction"
 		switch {
 		case schema.HasTenant() && !has:
@@ -264,12 +264,12 @@ type InsertDeadLetters struct {
 	// the system columns of DeadLetterWritable, which have no DEFAULT.
 	Table Table
 	// Targets holds the position in the columns of Table of each column that
-	// the statement writes, with the tenant column at the end when Tenant
-	// is set.
+	// the statement writes, with the tenant column at the end when
+	// FillsTenant is set.
 	Targets []int
-	// Tenant is the value of the tenant column, which the statement fills
-	// with the tenant ID of the transaction, or nil.
-	Tenant *Expr
+	// FillsTenant says that the statement fills the tenant column, the last
+	// target, with the tenant ID of the transaction.
+	FillsTenant bool
 	// Defaults holds the DEFAULT of each column of the events that the
 	// statement does not write, and Generated the expression of each
 	// generated column.
@@ -383,9 +383,7 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	if s.OnRowErrorSkip && !out.RowIndexed {
 		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes an INSERT INTO dead_letters() with VALUES, or whose SELECT reads a standalone unnest(<parameter>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT")
 	}
-	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
-		return nil, err
-	}
+	out.Targets, out.FillsTenant = b.fillTenant(t, targets)
 	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
 		return nil, err
 	}
@@ -413,7 +411,7 @@ func deadLetterTable(d *DeadLetters) Table {
 		def.MaxColumnID++
 		def.Columns = append(def.Columns, catalog.Column{ID: def.MaxColumnID, Name: system[slot].Name, Type: system[slot].Type})
 	}
-	return Table{TableRef: catalog.TableRef{Def: def, Name: d.Name, Tenant: d.Tenant}, Schema: d.Schema, Object: d.Object, As: d.Object, Reads: d.Reads}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: d.Name}, Scoped: !d.Every && d.Events.HasTenant(), Schema: d.Schema, Object: d.Object, As: d.Object, Reads: d.Reads}
 }
 
 // checkDeadLetterColumn fails with INVALID_REQUEST when an INSERT INTO

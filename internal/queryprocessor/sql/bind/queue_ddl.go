@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // A Queue shares the names of a namespace with the tables, the Streams, and
@@ -37,9 +36,6 @@ type TruncateQueue struct {
 	// Object its name in it, and Name the name with the namespace.
 	ID                   catalog.ObjectID
 	Schema, Object, Name string
-	// Tenant is the tenant of the transaction, whose events go, or the zero
-	// Key for a Queue without TENANT KEY.
-	Tenant tenant.Key
 }
 
 func (*CreateQueue) bound()   {}
@@ -151,7 +147,7 @@ func (b *binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
 		return nil, err
 	}
 	full := nsName + "." + s.Queue.Name.Name
-	_, has := b.tenant.Get()
+	has := b.scope.HasTenant
 	switch {
 	case q.Schema.HasTenant() && !has:
 		//msgcheck:allow the name of a queue is allowed in an error
@@ -159,9 +155,9 @@ func (b *binder) bindTruncateQueue(s *syntax.TruncateQueue) (Statement, error) {
 	case !q.Schema.HasTenant() && has:
 		//msgcheck:allow the name of a queue is allowed in an error
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the queue %s has no TENANT KEY, and its events have no tenant; send TRUNCATE QUEUE without a tenant", full))
-	case has && uint64(q.Schema.TenantType) != b.tenant.TypeID():
+	case has && uint64(q.Schema.TenantType) != b.scope.TenantTypeID:
 		//msgcheck:allow the name of a queue is allowed in an error
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the queue %s has TENANT KEY of another tenant type than the tenant of the transaction", full))
 	}
-	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full, Tenant: b.tenant}, nil
+	return &TruncateQueue{ID: q.ID, Schema: nsName, Object: s.Queue.Name.Name, Name: full}, nil
 }

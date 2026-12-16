@@ -24,13 +24,14 @@ import (
 // to the record of the transaction.
 func runCounted(t *testing.T, tx *txn.Tx, i int, sql string) (rows, reads int) {
 	t.Helper()
-	parsed, err := parse(sql, statements.RpcTransaction, tenant.Key{}, nil)
+	parsed, err := parse(sql, statements.RpcTransaction, tenant.Key{}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := len(tx.Reads())
 	st := tx.Statement(i)
-	p, _, err := prepare(tx, parsed, nil, false, false, false)
+	pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+	p := pr.plan
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
@@ -220,12 +221,13 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25", ids},
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25 ORDER BY a.s", sorted + ids},
 	} {
-		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil)
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false, false)
+		pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
@@ -261,12 +263,13 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		{pairs + " ORDER BY a.s", true},
 		{pairs + " WHERE x = 1 ORDER BY a.s", false},
 	} {
-		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil)
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.Key{}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false, false)
+		pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+		p := pr.plan
 		if err != nil {
 			t.Fatal(err)
 		}

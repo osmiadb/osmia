@@ -58,7 +58,7 @@ func bindScheduled(t *testing.T, sql string, tn tenant.Key, query bool) (Stateme
 	gev := catalog.NewStream(41)
 	gev.Schema = catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "n", Type: types.Of(types.Int64)}}, MaxColumnID: 1}
 	c := streamAndTable{s: ev, g: gev, t: items(t)}
-	b, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn, Query: query})
+	b, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Scope: ScopeOf(tn), Query: query})
 	return b.Statement, err
 }
 
@@ -96,8 +96,8 @@ func TestScheduledEventsReadsTheStreamThatItsArgumentNames(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: the source is %T, want *ScheduledEvents", c.sql, q.From[0].Source)
 		}
-		if src.Stream.ID != c.id || src.Stream.Every != c.every || src.Stream.Tenant != c.tn {
-			t.Errorf("%s: the source reads %+v, want the Stream %d with every tenant %v and the tenant %v", c.sql, src.Stream.StreamRef, c.id, c.every, c.tn)
+		if src.Stream.ID != c.id || src.Stream.Every != c.every || src.Stream.Tenant != (tenant.Key{}) {
+			t.Errorf("%s: the source reads %+v, want the Stream %d with every tenant %v and no tenant", c.sql, src.Stream.StreamRef, c.id, c.every)
 		}
 		cols := q.From[0].Columns
 		r := catalog.ReceiptColumn

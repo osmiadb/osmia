@@ -344,7 +344,7 @@ func TestTruncateQueueTakesThePartitionOfTheTransaction(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		_, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tc.tenant})
+		_, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Scope: ScopeOf(tc.tenant)})
 		if got := reasonOf(err); got != tc.want {
 			t.Errorf("bind %q with the tenant %v: %v, want the reason %v", tc.sql, tc.tenant, err, tc.want)
 		}

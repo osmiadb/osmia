@@ -386,7 +386,7 @@ func TestGroupByCompositeLinkAndSharedLinkAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = bindSelect(t, cat, "SELECT m.base.label FROM shared_mid AS m", Request{Tenant: tn, Query: true})
+	_ = bindSelect(t, cat, "SELECT m.base.label FROM shared_mid AS m", Request{Scope: ScopeOf(tn), Query: true})
 	_ = bindSelect(t, cat, "SELECT m.sec.secret FROM shared_mid AS m", Request{Query: true})
 	for _, sql := range []string{
 		"SELECT m.sec.secret FROM shared_mid AS m",
@@ -397,7 +397,7 @@ func TestGroupByCompositeLinkAndSharedLinkAccess(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %q: %v", sql, err)
 		}
-		if _, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: tn, Query: true}); reasonOf(err) != reasons.InvalidRequest {
+		if _, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Scope: ScopeOf(tn), Query: true}); reasonOf(err) != reasons.InvalidRequest {
 			t.Errorf("tenanted %q = %v, want INVALID_REQUEST", sql, err)
 		}
 	}

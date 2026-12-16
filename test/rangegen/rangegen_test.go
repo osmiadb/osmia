@@ -338,7 +338,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 	var lastRes exec.Result
 	for i, st := range steps {
 		acct := tx.Statement(i)
-		parsed, parseErr := syntax.Parse(st.Spec.SQL)
+		parsed, parseErr := syntax.ParseCanonical(st.Spec.SQL)
 		if parseErr != nil {
 			_ = tx.Close()
 			return nil, exec.Result{}, fmt.Errorf("direct parse %q: %w", st.Spec.SQL, parseErr)
@@ -348,7 +348,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 		paginated := isLast && pageReq != nil && pageReq.PageSize > 0
 		reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 		cat := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-		bound, err := bind.Bind(parsed, cat, bind.Request{Tenant: tx.Tenant(), Paginated: paginated, Query: query, ReadOnly: query})
+		bound, err := bind.Bind(parsed, cat, bind.Request{Scope: bind.ScopeOf(tx.Tenant()), Paginated: paginated, Query: query, ReadOnly: query})
 		if err != nil {
 			_ = tx.Close()
 			return nil, exec.Result{}, fmt.Errorf("direct bind %q: %w", st.Spec.SQL, err)
@@ -371,7 +371,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten, shardOf string, steps []ran
 			pr = exec.PageRequest{
 				Size:        pageReq.PageSize,
 				Token:       pageToken,
-				Fingerprint: exec.QueryFingerprint(st.Spec.SQL, parsed, params, tx.Tenant()),
+				Fingerprint: exec.QueryFingerprint(parsed, params, tx.Tenant()),
 			}
 			if pageReq.CutoffAfter > 0 {
 				pr.ScanLimit = 1
@@ -396,13 +396,13 @@ func (e *testNodeEnv) checkDirectConflict(t *testing.T, txA *txn.Tx, mut rangege
 	defer func() { _ = txB.Close() }()
 	for i, sql := range mut.SQLs {
 		acct := txB.Statement(i)
-		parsed, parseErr := syntax.Parse(sql)
+		parsed, parseErr := syntax.ParseCanonical(sql)
 		if parseErr != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB parse %q: %w", sql, parseErr)
 		}
 		reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return txB.Get(nil, key) })
 		cat := bind.Catalog{Uses: txB.Catalog(), Reads: reads, Snapshot: txB.SnapshotCatalog()}
-		bound, err := bind.Bind(parsed, cat, bind.Request{Tenant: txB.Tenant()})
+		bound, err := bind.Bind(parsed, cat, bind.Request{Scope: bind.ScopeOf(txB.Tenant())})
 		if err != nil {
 			return false, -1, nil, fmt.Errorf("direct TxB bind %q: %w", sql, err)
 		}
@@ -784,7 +784,7 @@ func errorMetadata(t *testing.T, e *dberr.Error) map[string]string {
 // ExecuteCatalogTx sends, such as DDL.
 func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
 	if _, ok := tn.Get(); !ok && len(steps) > 0 {
-		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+		if p, err := syntax.ParseCanonical(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
 			return res, err
 		}

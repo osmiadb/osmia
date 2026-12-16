@@ -33,7 +33,7 @@ import (
 // when it has none. A job of a tenant passes the fence of the tenant in the
 // state that checks the statement first (fences.go).
 func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcStartJob, tn, params)
+	parsed, err := parse(sql, statements.RpcStartJob, tn, params, false)
 	if err != nil {
 		return err
 	}
@@ -114,7 +114,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 	q.acct = req.Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
 	err = p.admitRead(s.Get, req.Tenant(), fence)
 	if err == nil {
-		_, _, err = prepare(q, parsed, params, false, false, false)
+		_, err = p.plans.prepare(q, parsed, params, false, false, false, nil)
 	}
 	if err == nil {
 		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
@@ -139,7 +139,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 // KILL JOB without a token, which stop a job whatever the fence
 // (fences.go).
 func (p *Processor) ControlJob(tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcControlJob, tn, params)
+	parsed, err := parse(sql, statements.RpcControlJob, tn, params, false)
 	if err != nil {
 		return err
 	}

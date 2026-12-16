@@ -369,7 +369,7 @@ func TestATermThatReadsTheTenantColumnAloneIsSettledForEachTenant(t *testing.T) 
 		{where: "OPTIONAL (tn = $p1)"},
 		{where: "char_length(CAST(tn AS STRING)) > 3 OR c = 1"},
 	} {
-		s := scanOf(c.where, bind.Request{Tenant: ten})
+		s := scanOf(c.where, bind.Request{Scope: bind.ScopeOf(ten)})
 		var filter int
 		if s.Fold != nil {
 			filter = len(s.Fold.Filter)

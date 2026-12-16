@@ -58,7 +58,7 @@ func streamPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error) {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := newOneStream()
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: true, Paginated: true})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Scope: bind.ScopeOf(tn), Query: true, Paginated: true})
 	if err != nil {
 		return nil, err
 	}

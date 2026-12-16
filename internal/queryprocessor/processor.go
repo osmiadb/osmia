@@ -60,6 +60,24 @@
 // that version, which the package catalog keeps, so a statement on an object
 // whose definition did not change decodes no definition.
 //
+// The Query Processor keeps the plans of the statements that it bound, in a
+// cache keyed by the catalog version, the TenantScope of the request, the
+// kind of the request, and the text of the statement (plancache.go). A plan
+// holds no tenant ID and nothing of the principal of the request: the run
+// of a statement takes the tenant of its transaction, and the values of its
+// parameters, from the request. So a request of each tenant of a tenant
+// type takes the plan that the first request bound, and skips the parse of
+// its names, the bind, and the planner. A new catalog version is a new key,
+// so a request never takes a plan of an older catalog. The cache keeps no
+// plan of DDL, of the statements of authentication, of the jobs, or of the
+// control statements, and no plan of a transaction that wrote the catalog.
+// It evicts the plans used least recently, in the goroutine of the request
+// that passes a bound. A batch that runs again after a conflict, on the same
+// catalog version, takes the plans of its run before. The key names a
+// whole catalog version: a key of the catalog keys that the bind read in
+// place of the version would keep the plans of a statement across a change
+// of an object that it does not use.
+//
 // A request of a tenant on a Tenant Shard reads the SHARED tables on a
 // snapshot of the projection of the Global Shard that the node keeps (Ref).
 // Each snapshot of a tenant on a Tenant Shard first waits for the commits of
@@ -693,6 +711,8 @@ type reader struct {
 	// next snapshot, or nil. staleMu guards it.
 	staleMu sync.Mutex
 	stale   View
+	// plans is the cache of the plans of the statements of the Processor.
+	plans *planCache
 	// held is the working memory in bytes that each statement of a query
 	// holds from its start. It is 0 in the server. A test of the package
 	// sets it, so that a query reaches the limit of the working memory with
@@ -717,7 +737,7 @@ func (r *reader) statement(tx *account.Transaction) (*account.Statement, error) 
 // time that now gives. Its statements take their UUIDs and the state of
 // the server from lead.
 func newReader(journal Journal, storage Storage, now func() time.Time, lead exec.Leader) *reader {
-	return &reader{journal: journal, storage: storage, now: now, lead: lead, snapshots: newSnapshots(now), catalogs: catalog.NewVersions()}
+	return &reader{journal: journal, storage: storage, now: now, lead: lead, snapshots: newSnapshots(now), catalogs: catalog.NewVersions(), plans: &planCache{}}
 }
 
 // services is what the leader gives the statements: the UUIDs of version 7
@@ -854,7 +874,7 @@ func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 
 // buildPageRequest validates request-level pagination parameters and computes
 // the query fingerprint when pageSize > 0.
-func buildPageRequest(sql string, parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
+func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
 	if pageSize == 0 {
 		if pageToken != "" {
 			return exec.PageRequest{}, dberr.New(reasons.InvalidRequest, "page_token is set while page_size is 0; set page_size to a positive integer to paginate")
@@ -871,7 +891,7 @@ func buildPageRequest(sql string, parsed *syntax.Parsed, params ParamMap, tn ten
 	return exec.PageRequest{
 		Size:        pageSize,
 		Token:       pageToken,
-		Fingerprint: exec.QueryFingerprint(sql, parsed, params, tn),
+		Fingerprint: exec.QueryFingerprint(parsed, params, tn),
 	}, nil
 }
 

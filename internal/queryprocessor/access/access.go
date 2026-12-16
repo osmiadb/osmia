@@ -169,10 +169,24 @@ var _ ReverseTxn = (*txn.Tx)(nil)
 // the table.
 type Table struct {
 	catalog.TableRef
+	// Tenant is the tenant ID of the transaction of the statement, or the
+	// zero ID when the transaction has none. In a table with a tenant
+	// column, the statement reads and writes only the rows of Tenant, and
+	// with the zero ID the rows of every tenant. A table without a tenant
+	// column has no tenants, so the statement reads and writes each of its
+	// rows.
+	Tenant tenant.Key
 	// decoder is the decoder of the rows of the table that Prepare made,
 	// or nil.
 	decoder *rowDecoder
 }
+
+// EveryTenant reports whether the statement reads the rows of every tenant
+// of t: t has a tenant column, and the request has no tenant, which a CROSS
+// TENANT query is. The key of a row has the tenant ID before the primary
+// key, so these rows are not in the order of the primary key, and a range
+// of the primary key is no range of their keys.
+func (t Table) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tenant.Key{} }
 
 // rowMaxBytes is the limit of the size of a row, counted in the bytes of the
 // encoded value of the row. A statement that writes a larger row fails with

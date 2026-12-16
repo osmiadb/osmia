@@ -349,7 +349,8 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 			t.Fatal(perr)
 		}
 		acct := tx.Statement(0)
-		p, _, err := prepare(tx, parsed, nil, false, false, false)
+		pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
@@ -429,7 +430,7 @@ func TestATruncateOfADroppedStreamOrQueueFailsWithObjectNotFound(t *testing.T) {
 		if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
 			t.Fatalf("the commit of the TRUNCATE %s = %v, want a conflict", kind, err)
 		}
-		_, err = l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+		_, err = l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 		wantReason(t, "the run of the TRUNCATE "+kind+" alone", err, reasons.ObjectNotFound)
 		batch(t, l, step(drop))
 	}
@@ -452,7 +453,7 @@ func TestAWriterOfADroppedTableFailsAndDoesNotRunAgain(t *testing.T) {
 	if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	_, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+	_, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 	wantReason(t, "the run of A alone", err, reasons.ObjectNotFound)
 	if got := query(t, l, "SELECT * FROM t"); len(got.Rows) != 0 {
 		t.Errorf("the table t created again has the rows %v, want none", got.Rows)
@@ -512,7 +513,7 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 		if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
 			t.Fatalf("%s: the commit of A = %v, want a conflict", c.read, err)
 		}
-		_, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+		_, err := l.runAlone(t.Context(), batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 		wantReason(t, c.read+": the run of A alone", err, reasons.ObjectNotFound)
 		if de, ok := errors.AsType[*dberr.Error](err); ok {
 			if got := stepIndex(t, de); got != "0" {

@@ -399,21 +399,19 @@ func TestNonNullBindAndEval(t *testing.T) {
 	}
 }
 
-// Nominal TENANT KEY columns (based on STRING, INT64, UINT64, or UUID) fill
-// automatically from the transaction tenant ID on INSERT when omitted, keep
-// their nominal type, and reject incompatible tenant IDs with TENANT_MISMATCH.
+// An INSERT of a request with a tenant that omits a nominal TENANT KEY
+// column (based on STRING, INT64, UINT64, or UUID) fills that column, and a
+// parameter of the column takes its nominal type.
 func TestNominalTenantKeyDMLBinding(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		base     types.Type
-		goodTen  string
-		badTen   string
-		wantKind types.Kind
+		name    string
+		base    types.Type
+		goodTen string
 	}{
-		{"string", types.Of(types.String), "acme", "", types.String},
-		{"int64", types.Of(types.Int64), "42", "not-an-int", types.Int64},
-		{"uint64", types.Of(types.Uint64), "42", "-1", types.Uint64},
-		{"uuid", types.Of(types.UUID), "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", "not-a-uuid", types.UUID},
+		{"string", types.Of(types.String), "acme"},
+		{"int64", types.Of(types.Int64), "42"},
+		{"uint64", types.Of(types.Uint64), "42"},
+		{"uuid", types.Of(types.UUID), "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"},
 	} {
 		nomType := types.NominalOf(types.NominalTarget{ID: 200, Schema: "public", Name: "tenant_" + tc.name, IsTenant: true}, tc.base)
 		tbl := catalog.NewTable(30)
@@ -443,7 +441,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 			if perr != nil {
 				t.Fatalf("parse %q: %v", sql, perr)
 			}
-			b, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Tenant: goodTn})
+			b, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Scope: ScopeOf(goodTn)})
 			if err != nil {
 				t.Errorf("%s %q: %v", tc.name, sql, err)
 				continue
@@ -453,17 +451,8 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 				t.Errorf("%s %q: targets = %v, want [1, 0]", tc.name, sql, ins.Targets)
 				continue
 			}
-			filled := ins.Tenant
-			if filled == nil {
-				t.Errorf("%s %q: ins.Tenant is nil", tc.name, sql)
-				continue
-			}
-			if !filled.Type().Equal(nomType) {
-				t.Errorf("%s %q: filled tenant expr type = %s, want %s", tc.name, sql, filled.Type(), nomType)
-			}
-			v, evalErr := filled.Eval(nil, &Env{Work: unlimited{}})
-			if evalErr != nil || v.Kind() != tc.wantKind {
-				t.Errorf("%s %q: filled tenant val = (%v, %v), want kind %s", tc.name, sql, v, evalErr, tc.wantKind)
+			if !ins.FillsTenant {
+				t.Errorf("%s %q: the statement does not fill the tenant column", tc.name, sql)
 			}
 		}
 
@@ -472,26 +461,12 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		b, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Tenant: goodTn})
+		b, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Scope: ScopeOf(goodTn)})
 		if err != nil {
 			t.Errorf("%s explicit tid: %v", tc.name, err)
 		} else if len(b.Params) != 1 || b.Params[0].Type.String() != "Nullable("+nomType.String()+")" {
 			t.Errorf("%s explicit tid param = %+v, want Nullable(%s)", tc.name, b.Params, nomType)
 		}
 
-		// Incompatible transaction tenant ID fails with TENANT_MISMATCH.
-		if tc.badTen != "" {
-			badTn, err := tenant.Of(200, types.StringValue(tc.badTen), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			parsed, perr := syntax.Parse("INSERT INTO t (id) VALUES (1)")
-			if perr != nil {
-				t.Fatal(perr)
-			}
-			if _, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Tenant: badTn}); reasonOf(err) != reasons.TenantMismatch {
-				t.Errorf("%s bad tenant %q: got %v, want TENANT_MISMATCH", tc.name, tc.badTen, err)
-			}
-		}
 	}
 }

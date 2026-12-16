@@ -55,7 +55,7 @@ func deadLetterPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := newOneConsumer()
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: true, Paginated: true})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Scope: bind.ScopeOf(tn), Query: true, Paginated: true})
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func TestAQueryOfDeadLettersWithoutATenantReadsTheEventsWithNoTenant(t *testing.
 		"SELECT typ FROM dead_letters(gw) ORDER BY _dead_lettered_at",
 	} {
 		p, err := deadLetterPageOf(t, tenant.Key{}, sql)
-		if err != nil || p.DeadLetters.Scan.Source.Every || p.DeadLetters.Scan.Source.Tenant != (tenant.Key{}) {
+		if err != nil || p.DeadLetters.Scan.Source.Every {
 			t.Errorf("%s: %+v, %v, want a read of the events with no tenant", sql, p, err)
 		}
 	}
@@ -162,7 +162,7 @@ func dlqWriteOf(t *testing.T, tn tenant.Key, sql string) (Plan, error) {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := newOneConsumer()
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Scope: bind.ScopeOf(tn)})
 	if err != nil {
 		return nil, err
 	}
@@ -213,8 +213,8 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		if redrive != c.redrive || len(m.Keys.Lower) != c.lower || len(m.Keys.Upper) != c.upper || (m.Limit != nil) != c.limit || returned != c.returned {
 			t.Errorf("%s: the plan %T has %d lower and %d upper bounds, the LIMIT %v, and RETURNING %v", c.sql, p, len(m.Keys.Lower), len(m.Keys.Upper), m.Limit, returned)
 		}
-		if id, has := m.Source.Tenant.Get(); !has || id != "acme" || m.Source.Every || m.Source.ID != 42 {
-			t.Errorf("%s: the plan reads the DLQ %+v, want the DLQ of w for the tenant acme", c.sql, m.Source)
+		if m.Source.Every || m.Source.ID != 42 {
+			t.Errorf("%s: the plan reads the DLQ %+v, want the DLQ of w for the tenant of the transaction", c.sql, m.Source)
 		}
 		if got := len(Subqueries(p)); got != c.subqueries {
 			t.Errorf("%s: the plan has %d subqueries, want %d", c.sql, got, c.subqueries)
@@ -295,7 +295,7 @@ func TestAReadOfTheDLQNarrowsByItsKeys(t *testing.T) {
 	} {
 		req := x.req
 		if !req.Query {
-			req.Tenant = tn
+			req.Scope = bind.ScopeOf(tn)
 		}
 		parsed, perr := syntax.Parse(x.sql)
 		if perr != nil {

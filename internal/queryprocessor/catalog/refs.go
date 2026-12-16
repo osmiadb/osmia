@@ -8,34 +8,20 @@ import (
 )
 
 // TableRef is a table as one statement reads and writes it: the definition
-// and the name that the statement resolved, and the tenant of its
-// transaction.
+// and the name that the statement resolved. It holds no tenant: a bound
+// statement serves the requests of every tenant, and its run gives the
+// tenant of its transaction.
 type TableRef struct {
 	// Def is the definition of the table. It can be shared, so no user of a
 	// TableRef changes it.
 	Def *Table
 	// Name is the name of the table with its namespace, for the errors.
 	Name string
-	// Tenant is the tenant ID of the transaction of the statement, or the
-	// zero ID when the transaction has none. In a table with a tenant
-	// column, the statement reads and writes only the rows of Tenant, and
-	// with the zero ID the rows of every tenant. A table without a tenant
-	// column has no tenants, so the statement reads and writes each of its
-	// rows.
-	Tenant tenant.Key
 	// Links holds what the checks of the links of a write to the table
 	// read, or nil for a statement that only reads the table, or whose
 	// table has no link and is the target of none.
 	Links *Links
 }
-
-// EveryTenant reports whether the statement reads the rows of every tenant
-// of t: t has a tenant column, and the request has no tenant, which a CROSS
-// TENANT query is. The key
-// of a row has the tenant ID before the primary key, so these rows are not in
-// the order of the primary key, and a range of the primary key is no range
-// of their keys.
-func (t TableRef) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tenant.Key{} }
 
 // TableDefinition is the definition of a table that a statement writes, with the
 // name of the table and its namespace.
@@ -172,7 +158,8 @@ type StreamRef struct {
 	// zero ID when the transaction has none. With a tenant ID, the
 	// statement reads and writes the events of that tenant alone. Without
 	// one, it reads and writes the events with no tenant, unless Every is
-	// true.
+	// true. A bound statement leaves it zero, as it serves the requests of
+	// every tenant: the run of the statement sets it.
 	Tenant tenant.Key
 	// Every is true when the statement reads the events of every tenant: a
 	// CROSS TENANT query.

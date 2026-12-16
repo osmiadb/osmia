@@ -642,12 +642,11 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 			MaxColumnID: 2,
 			KeyVersion:  1,
 		},
-		Name:   "public.parents",
-		Tenant: tenantID(t, "t1"),
+		Name: "public.parents",
 		Links: &catalog.Links{
 			TableIncoming: []catalog.TableIncoming{{Def: tbl.Def, Name: tbl.Name, Link: tbl.Def.Links[0], Columns: []int{5}}},
 		},
-	}}
+	}, Tenant: tenantID(t, "t1")}
 	pRow := encoded(t, parentTbl, []types.Value{types.StringValue("t1"), types.Int64Value(500)})
 	if err := ApplyBitmap(m, statement(t), &parentTbl, "VALUES", Change{New: pRow}); err != nil {
 		t.Fatal(err)

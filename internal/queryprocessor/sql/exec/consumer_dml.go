@@ -159,8 +159,9 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 		return 0, nil, nil
 	}
 	kt := keyspace.NoTenant()
-	if id, has := src.Tenant.Get(); has {
-		kt = keyspace.ForTenant(src.Tenant.TypeID(), id)
+	tn := r.tx.Tenant()
+	if id, has := tn.Get(); has {
+		kt = keyspace.ForTenant(tn.TypeID(), id)
 	}
 	var n uint64
 	var rows []access.Row

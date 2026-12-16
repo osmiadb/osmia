@@ -26,7 +26,7 @@ func init() { register((*run).deadLetterScan) }
 // the scan as its source. A read of every tenant checks the fences of the
 // tenants first, and leaves the fenced tenants out (fenced_tenants.go).
 func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types.Value, out emit) error {
-	every, kt, tenantOK := deadLetterTenant(n, left, env)
+	every, kt, tenantOK := deadLetterTenant(n, r.tx.Tenant(), left, env)
 	fenced, ok, err := r.ownerFences(n.Source.EventOwner, n.Keys.Tenants, left, env, every, kt)
 	if err != nil || !ok || !tenantOK {
 		return err
@@ -54,17 +54,17 @@ func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types
 
 // deadLetterTenant returns the tenant whose DLQ the scan n reads for the
 // row left, as ownerTenant says.
-func deadLetterTenant(n *plan.DeadLetterScan, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
-	return ownerTenant(n.Source.EventOwner, n.Keys.Tenant, left, env)
+func deadLetterTenant(n *plan.DeadLetterScan, tn tenant.Key, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+	return ownerTenant(n.Source.EventOwner, tn, n.Keys.Tenant, left, env)
 }
 
 // ownerTenant returns the tenant whose events of the Consumer or the Queue
-// o a read reads for the row left, or every true for a read of every
-// tenant. tenantKey is the value of the column of TENANT KEY that narrows a
+// o a read reads for the row left in a transaction of the tenant tn, or
+// every true for a read of every tenant. tenantKey is the value of the column of TENANT KEY that narrows a
 // read of every tenant, or nil. Such a value that is NULL, or that no
 // tenant has, leaves no event: ok is then false. One whose evaluation fails
 // narrows nothing: the statement then evaluates its term on each event.
-func ownerTenant(o bind.EventOwner, tenantKey *bind.Expr, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+func ownerTenant(o bind.EventOwner, tn tenant.Key, tenantKey *bind.Expr, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
 	switch {
 	case o.Every && tenantKey != nil:
 		v, err := tenantKey.Eval(left, env)
@@ -75,17 +75,17 @@ func ownerTenant(o bind.EventOwner, tenantKey *bind.Expr, left []types.Value, en
 			return false, keyspace.Tenant{}, false
 		}
 		typeID := uint64(o.Events.TenantType)
-		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
+		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
-		id, _ := tn.Get()
+		id, _ := key.Get()
 		return false, keyspace.ForTenant(typeID, id), true
 	case o.Every:
 		return true, keyspace.Tenant{}, true
 	}
-	if id, has := o.Tenant.Get(); has {
-		return false, keyspace.ForTenant(o.Tenant.TypeID(), id), true
+	if id, has := tn.Get(); has {
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
 	}
 	return false, keyspace.NoTenant(), true
 }
@@ -101,7 +101,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 		return 0, PageTokens{}, invalidPageToken()
 	}
 	dp := pp.DeadLetters
-	_, kt, _ := deadLetterTenant(dp.Scan, nil, env)
+	_, kt, _ := deadLetterTenant(dp.Scan, r.tx.Tenant(), nil, env)
 	d := dp.Scan.Source.DeadLetters
 	rng, ok := deadLetterRange(dp.Scan.Keys, nil, env)
 	if !ok {
@@ -160,6 +160,9 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 // gets its value from the commit.
 func (r *run) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
 	owner := deadLetterOwner(p.Target)
+	if err := r.fillTenant(p.Table, p.FillsTenant); err != nil {
+		return Result{}, err
+	}
 	first := r.tx.Emits()
 	var ret *eventReturning
 	if p.Items != nil {
@@ -250,13 +253,9 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 		values[len(cols)+i] = deadLetterDefaults[slot]
 	}
 	written := len(p.Targets)
-	if p.Tenant != nil {
+	if p.FillsTenant {
 		written--
-		v, err := p.Tenant.Eval(nil, env)
-		if err != nil {
-			return commitrequest.ConsumerInsertDLQ{}, nil, err
-		}
-		values[p.Targets[written]] = v
+		values[p.Targets[written]] = r.tenantFill
 	}
 	for j := range written {
 		values[p.Targets[j]] = row[j]
@@ -299,7 +298,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	if d.Kind == catalog.KindQueue {
 		kind = catalog.KindQueue
 	}
-	ref := catalog.StreamRef{Kind: kind, ID: d.Stream, Events: d.Events, Name: d.Name, Tenant: d.Tenant}
+	ref := r.stream(catalog.StreamRef{Kind: kind, ID: d.Stream, Events: d.Events, Name: d.Name})
 	ev, err := access.NewEvent(ref, e, r.lead.NewV7())
 	if err != nil {
 		return op, nil, err

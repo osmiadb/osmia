@@ -130,12 +130,12 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	parsed := make([]*syntax.Parsed, len(steps))
 	pages := make([]exec.PageRequest, len(steps))
 	for i, s := range steps {
-		ps, err := parse(s.SQL, rpc, tn, s.Params)
+		ps, err := parse(s.SQL, rpc, tn, s.Params, s.PageSize > 0)
 		if err == nil && b.ReadOnly {
 			err = readOnlyStatement(ps)
 		}
 		if err == nil {
-			pages[i], err = buildPageRequest(s.SQL, ps, s.Params, tn, s.PageSize, s.PageToken)
+			pages[i], err = buildPageRequest(ps, s.Params, tn, s.PageSize, s.PageToken)
 		}
 		if err != nil {
 			return nil, TxMeta{}, AtStep(i, err)
@@ -179,6 +179,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchR
 		return nil, TxMeta{}, err
 	}
 	b.req = newRequest(ctx, tn)
+	b.plans = p.plans
 	if b.readOnly || b.dryRun {
 		results, ver, err := p.runUncommitted(ctx, b)
 		if err != nil {
@@ -231,6 +232,11 @@ type batchRun struct {
 	pages  []exec.PageRequest
 	steps  []Step
 	fit    func([]exec.Result) error
+	// plans is the cache of plans of the Processor that runs the batch,
+	// and reuse holds the plan of each step in the last run, which a run
+	// on the same catalog version takes again.
+	plans *planCache
+	reuse []reusedPlan
 	// conflicted holds the preconditions of the run that conflicted, which
 	// the next run checks before it runs the batch again.
 	conflicted []txn.Required
@@ -635,12 +641,15 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.
 // TENANT, or nil.
 func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error, first *exec.Result) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
+	if len(b.reuse) != len(b.steps) {
+		b.reuse = make([]reusedPlan, len(b.steps))
+	}
 	for i, s := range b.steps {
 		if i == 0 && first != nil {
 			results[0] = *first
 			continue
 		}
-		res, err := execute(tx, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred)
+		res, err := execute(tx, b.plans, i, b.parsed[i], s, b.page(i), lead, b.readOnly, deferred, &b.reuse[i])
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -680,7 +689,8 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 }
 
 // execute runs the statement parsed of the step s in tx, as the statement
-// at index i of tx, with the account of the statement and the leader lead.
+// at index i of tx, with the account of the statement and the leader lead,
+// and its plan from the cache plans, as prepare says with reuse.
 // Then it checks that tx has not failed, and checks the
 // assertion of s. It returns the result of the statement. When it fails, tx
 // can hold a part of the writes of the statement, and must not commit.
@@ -688,20 +698,24 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // result goes to the client without the values that the commit gives the
 // events of an EMIT, and a RETURNING that reads them fails with deferred.
 // readOnly is true for a read-only transaction.
-func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error) (exec.Result, error) {
+func execute(tx *txn.Tx, plans *planCache, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error, reuse *reusedPlan) (exec.Result, error) {
 	if tx.Unfenced() {
 		//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
 		return exec.Result{}, dberr.New(reasons.InvalidRequest, parsed.Statement.Kind().Name()+" runs after UNFENCE TENANT in the transaction; UNFENCE TENANT is the last statement of a transaction")
 	}
 	acct := tx.Statement(i)
-	p, values, err := prepare(tx, parsed, s.Params, false, readOnly, page.Size > 0)
+	pr, err := plans.prepare(tx, parsed, s.Params, false, readOnly, page.Size > 0, reuse)
 	if err != nil {
 		return exec.Result{}, err
 	}
-	if deferred != nil && readsCommitted(p) {
+	if deferred != nil && readsCommitted(pr.plan) {
 		return exec.Result{}, deferred
 	}
-	res, err := exec.ExecutePage(tx, acct, p, values, lead, page)
+	var runTx exec.Txn = tx
+	if pr.crossed {
+		runTx = crossedTx{Tx: tx, tn: pr.filler}
+	}
+	res, err := exec.ExecutePage(runTx, acct, pr.plan, pr.values, lead, page)
 	if err == nil {
 		err = tx.Failed()
 	}
@@ -731,9 +745,15 @@ func readsCommitted(p plan.Plan) bool {
 // parse parses the statement sql, and checks that the RPC rpc can send it,
 // with the tenant ID tn. For START JOB and EXPLAIN START JOB, whose bind
 // fails with UNIMPLEMENTED, it also checks the tenant ID and the named
-// parameters params of the request, so that those errors come first.
-func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap) (*syntax.Parsed, error) {
-	p, perr := syntax.Parse(sql)
+// parameters params of the request, so that those errors come first. A
+// paginated request takes the canonical token stream of its query from the
+// same parse, for the fingerprint of its pages.
+func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap, paginated bool) (*syntax.Parsed, error) {
+	parseOf := syntax.Parse
+	if paginated {
+		parseOf = syntax.ParseCanonical
+	}
+	p, perr := parseOf(sql)
 	if perr != nil {
 		return nil, perr.DBError()
 	}

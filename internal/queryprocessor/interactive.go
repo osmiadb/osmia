@@ -275,13 +275,13 @@ func (it *Interactive) Execute(s Step) (exec.Result, error) {
 func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 	i := it.steps
 	it.steps++
-	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant(), s.Params)
+	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant(), s.Params, s.PageSize > 0)
 	if err == nil && it.readOnly {
 		err = readOnlyStatement(parsed)
 	}
 	var page exec.PageRequest
 	if err == nil {
-		page, err = buildPageRequest(s.SQL, parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
+		page, err = buildPageRequest(parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
 	}
 	if err != nil {
 		return exec.Result{}, err
@@ -292,7 +292,7 @@ func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 			return exec.Result{}, err
 		}
 	}
-	res, err := execute(it.tx, i, parsed, s, page, it.p.lead, it.readOnly, deferred)
+	res, err := execute(it.tx, it.p.plans, i, parsed, s, page, it.p.lead, it.readOnly, deferred, nil)
 	if err == nil && changes {
 		err = it.checkFence()
 	}

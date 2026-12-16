@@ -49,6 +49,9 @@ import (
 func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
+	if err := r.fillTenant(p.Table, p.FillsTenant); err != nil {
+		return Result{}, err
+	}
 	if p.OnConflict != nil {
 		return r.upsert(p, env)
 	}
@@ -381,12 +384,8 @@ func (r *run) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]
 	for j, v := range values {
 		row[p.Targets[j]] = v
 	}
-	if p.Tenant != nil {
-		v, err := p.Tenant.Eval(nil, env)
-		if err != nil {
-			return nil, err
-		}
-		row[p.Targets[len(p.Targets)-1]] = v
+	if p.FillsTenant {
+		row[p.Targets[len(p.Targets)-1]] = r.tenantFill
 	}
 	for _, d := range p.Defaults {
 		v, err := d.Value.Eval(nil, env)

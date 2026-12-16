@@ -154,7 +154,7 @@ func (c *recordingCursor) Close() error { return nil }
 
 func execSQL(t *testing.T, tx Txn, cat catalog.Reader, sql string, params ...types.Value) Result {
 	t.Helper()
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
@@ -353,7 +353,7 @@ func TestFinalizedBatchAscendingMultiSeekAndDedup(t *testing.T) {
 
 	t.Run("PaginatedFinalizedBatchAscending", func(t *testing.T) {
 		sql := "SELECT t.id, t.project.name FROM tasks AS t ORDER BY t.id DESC"
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -362,7 +362,7 @@ func TestFinalizedBatchAscendingMultiSeekAndDedup(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 		tx.seeks = nil
 		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
@@ -417,7 +417,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 	} {
 		t.Run(tc.order, func(t *testing.T) {
 			sql := "SELECT t.id, t.project.name FROM tasks AS t " + tc.order
-			parsed, perr := syntax.Parse(sql)
+			parsed, perr := syntax.ParseCanonical(sql)
 			if perr != nil {
 				t.Fatal(perr)
 			}
@@ -426,7 +426,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := plan.Build(bound.Statement)
-			fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+			fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 			// Verify plan selected CrossLinkOrder.
 			scans := plan.Scans(p)
@@ -574,7 +574,7 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 
 	// Verify ScanBitmap itself (BEFORE residual Filter!) returns ONLY ids {1, 2}, NOT cross-products {3, 4}!
 	sql := "SELECT i.id FROM items AS i WHERE i.ms.status = 'ACTIVE'"
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -639,7 +639,7 @@ func TestCompositeOrderByPKWithBitmapPKInListPagination(t *testing.T) {
 		"(3, 1, 'a', 30), (3, 2, 'c', 10), (3, 3, 'a', 20)")
 
 	sql := "SELECT k1 * 10 + k2 AS id FROM items WHERE k1 IN (1, 3) AND s = 'a' ORDER BY k1 DESC"
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -648,7 +648,7 @@ func TestCompositeOrderByPKWithBitmapPKInListPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+	fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 	var got []int64
 	tok := ""
@@ -737,7 +737,7 @@ func TestNullableCompositePKShortcutWhereOnLeadingCol(t *testing.T) {
 		t.Fatalf("non-paginated got %v, want %v", got, want)
 	}
 
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -746,7 +746,7 @@ func TestNullableCompositePKShortcutWhereOnLeadingCol(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+	fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 	var paged []int64
 	tok := ""
@@ -1042,7 +1042,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		}
 
 		// Verify raw ScanBitmap (before residual Filter) emits ONLY matching rows.
-		parsedNP, perr := syntax.Parse(sql)
+		parsedNP, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -1066,7 +1066,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatalf("raw ScanBitmap OrderByPK got %v, want %v", rawNP, want)
 		}
 
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -1075,7 +1075,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 		// With Size=2, PageLookahead must not see CLOSED projects as matching rows.
 		acctLook := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
@@ -1113,7 +1113,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		want := []int64{301, 102, 101}
 
 		// Verify raw ScanCrossLinkPage (before residual Filter) filters via LazyLinks and records OCC on m.project.org.
-		parsedNP, perr := syntax.Parse(sql)
+		parsedNP, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -1149,7 +1149,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		}
 
 		// Verify paginated PageLookahead (Size=3) filters trailing 'Alpha' (FREE) via LazyLinks.
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -1158,7 +1158,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 		acctFull := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		prFull, err := ExecutePage(tx, acctFull, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp, ScanLimit: 64 << 20})
@@ -1234,7 +1234,7 @@ func TestCrossLinkOrderMultiColGuardAndDescTieBreak(t *testing.T) {
 
 	// Multi-column ORDER BY t.project.name ASC, t.tag DESC must NOT activate CrossLinkOrder.
 	const multiSQL = "SELECT t.id FROM tasks AS t ORDER BY t.project.name ASC, t.tag DESC"
-	parsed, perr := syntax.Parse(multiSQL)
+	parsed, perr := syntax.ParseCanonical(multiSQL)
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -1303,7 +1303,7 @@ func TestCrossLinkOrderMultiColGuardAndDescTieBreak(t *testing.T) {
 	execSQL(t, tx2, cat2, "INSERT INTO items (id, p_id, m_id) VALUES (1, 10, 1), (2, 10, 2), (3, NULL, 1), (4, 10, NULL)")
 
 	const descSQL = "SELECT i.id FROM items AS i ORDER BY i.ms.p_id DESC"
-	parsed2, perr := syntax.Parse(descSQL)
+	parsed2, perr := syntax.ParseCanonical(descSQL)
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -1537,7 +1537,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parsed, perr := syntax.Parse(tc.sql)
+			parsed, perr := syntax.ParseCanonical(tc.sql)
 			if perr != nil {
 				t.Fatal(perr)
 			}
@@ -1546,7 +1546,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 				t.Fatal(err)
 			}
 			p := plan.Build(bound.Statement)
-			fp := QueryFingerprint(tc.sql, parsed, nil, tenant.Key{})
+			fp := QueryFingerprint(parsed, nil, tenant.Key{})
 
 			tx.reads = nil
 			var fwd []int64
@@ -1686,7 +1686,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 			{"SELECT t.project_id, t.seq FROM tasks AS t ORDER BY t.project.id ASC", plan.ForwardKeyOrder, []int64{11, 12, 21, 22}},
 			{"SELECT t.project_id, t.seq FROM tasks AS t ORDER BY t.project.id DESC", plan.ReverseKeyOrder, []int64{22, 21, 12, 11}},
 		} {
-			parsed, perr := syntax.Parse(tc.sql)
+			parsed, perr := syntax.ParseCanonical(tc.sql)
 			if perr != nil {
 				t.Fatal(perr)
 			}
@@ -1701,7 +1701,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 			if len(sel.Page.Order) != 2 {
 				t.Fatalf("%q: len(Page.Order) = %d, want 2 (no duplicate project_id)", tc.sql, len(sel.Page.Order))
 			}
-			fp := QueryFingerprint(tc.sql, parsed, nil, tenant.Key{})
+			fp := QueryFingerprint(parsed, nil, tenant.Key{})
 			var got []int64
 			tok := ""
 			for step := 0; step < 10; step++ {
@@ -1762,7 +1762,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		execSQL(t, tx, cat, "INSERT INTO items (id, p_id, m_id) VALUES (1, 20, 1), (2, NULL, 1), (3, 10, 1)")
 
 		const sql = "SELECT i.id FROM items AS i ORDER BY i.ms.p_id ASC"
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -1777,7 +1777,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere != nil {
 			t.Fatalf("expected direct local col shortcut with ExtraNullWhere==nil, got %+v", sel.Page.Scan.Bitmap)
 		}
-		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(parsed, nil, tenant.Key{})
 		var got []int64
 		tok := ""
 		for step := 0; step < 10; step++ {
@@ -1998,7 +1998,7 @@ func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
 
 	t.Run("PaginatedActivatesKeyOrder", func(t *testing.T) {
 		const sql = "SELECT i.p_id, i.id FROM items AS i ORDER BY i.ms.p_id ASC"
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatal(perr)
 		}
@@ -2013,7 +2013,7 @@ func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
 		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere == nil {
 			t.Fatalf("expected Bitmap plan with ExtraNullWhere != nil, got %+v", sel.Page.Scan.Bitmap)
 		}
-		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
+		fp := QueryFingerprint(parsed, nil, tenant.Key{})
 		var got []int64
 		tok := ""
 		for step := 0; step < 10; step++ {

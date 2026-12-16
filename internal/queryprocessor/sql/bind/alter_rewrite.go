@@ -99,7 +99,7 @@ func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, n
 		}
 		rule := generatedRule(def, c)
 		rule.names, names = record, nil
-		cb := &binder{catalog: b.catalog, tenant: b.tenant}
+		cb := &binder{catalog: b.catalog, scope: b.scope}
 		if _, err := cb.kept(rule, full, func(sc *scope) (*Expr, error) { return cb.assigned(e, c, sc) }); err != nil {
 			return err
 		}
@@ -114,7 +114,7 @@ func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, n
 			return err
 		}
 		names = nil
-		cb := &binder{catalog: b.catalog, tenant: b.tenant, rule: &exprRule{what: "the condition of a CHECK constraint", table: def, deterministic: true, names: record}}
+		cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", table: def, deterministic: true, names: record}}
 		if _, err := cb.condition(e, tableScope(t, nil), "CHECK"); err != nil {
 			return err
 		}
@@ -222,7 +222,7 @@ func (b *binder) checkKept(a *AlterTable, full string) error {
 	for _, p := range a.Peers {
 		defs = append(defs, p.Def)
 	}
-	cb := &binder{catalog: Catalog{Uses: changedTables{base: b.catalog.Uses, defs: defs}, Reads: b.catalog.Reads, Snapshot: b.catalog.Snapshot}, tenant: b.tenant}
+	cb := &binder{catalog: Catalog{Uses: changedTables{base: b.catalog.Uses, defs: defs}, Reads: b.catalog.Reads, Snapshot: b.catalog.Snapshot}, scope: b.scope}
 	none := func(keptText, []namedAt) error { return nil }
 	if err := cb.keptNames(a.Def, full, none); err != nil {
 		return err

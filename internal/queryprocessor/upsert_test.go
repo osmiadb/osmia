@@ -121,12 +121,13 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		{"INSERT INTO kv (k, v) VALUES ('a', 2), ('bb', 3) ON CONFLICT (k) DO UPDATE SET v = excluded.v", keys},
 		{"INSERT INTO kv (k, v) SELECT k, v FROM kv ON CONFLICT (k) DO NOTHING", 0},
 	} {
-		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.Key{}, nil)
+		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.Key{}, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false, false)
+		pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+		p := pr.plan
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}

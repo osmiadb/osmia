@@ -162,7 +162,7 @@ func TestSetAutoIncrementTakesAValueOfTheTypeOfTheColumn(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	if _, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: tn}); reasonOf(err) != reasons.InvalidRequest {
+	if _, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Scope: ScopeOf(tn)}); reasonOf(err) != reasons.InvalidRequest {
 		t.Errorf("SET AUTO_INCREMENT with a tenant on a table without a tenant column: %v, want INVALID_REQUEST", err)
 	}
 }

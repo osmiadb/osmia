@@ -90,13 +90,13 @@ func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.Key, steps ..
 	t.Helper()
 	parsed := make([]*syntax.Parsed, len(steps))
 	for i, s := range steps {
-		p, err := parse(s.SQL, statements.RpcExecuteTx, tn, nil)
+		p, err := parse(s.SQL, statements.RpcExecuteTx, tn, nil, false)
 		if err != nil {
 			t.Fatalf("parse %q: %v", s.SQL, err)
 		}
 		parsed[i] = p
 	}
-	res, err := run(tx, &batchRun{parsed: parsed, steps: steps}, l.lead, nil)
+	res, err := run(tx, &batchRun{plans: &planCache{}, parsed: parsed, steps: steps}, l.lead, nil)
 	if err != nil {
 		t.Fatalf("run %v: %v", steps, err)
 	}

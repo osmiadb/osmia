@@ -52,11 +52,11 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 // A query of a tenant reads only when the fence of the tenant in its
 // snapshot lets it (fences.go).
 func (p *Processor) FencedQueryPage(ctx context.Context, tn tenant.Key, fence fencetoken.Digest, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
-	parsed, err := parse(sql, statements.RpcQuery, tn, params)
+	parsed, err := parse(sql, statements.RpcQuery, tn, params, pageSize > 0)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
-	page, err := buildPageRequest(sql, parsed, params, tn, pageSize, pageToken)
+	page, err := buildPageRequest(parsed, params, tn, pageSize, pageToken)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -192,12 +192,16 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	if shared != nil {
 		shared.snapshots.watch(shared.entry, holderQuery, q.expire)
 	}
-	p, values, err := prepare(q, parsed, params, true, true, page.Size > 0)
+	pr, err := r.plans.prepare(q, parsed, params, true, true, page.Size > 0, nil)
 	var tokens exec.PageTokens
 	if err == nil {
 		var st *account.Statement
 		if st, err = r.statement(q.acct); err == nil {
-			tokens, err = exec.StreamPage(q, st, p, values, r.lead, page, out)
+			var runTx exec.Txn = q
+			if pr.crossed {
+				runTx = crossedRead{queryRead: q, tn: pr.filler}
+			}
+			tokens, err = exec.StreamPage(runTx, st, pr.plan, pr.values, r.lead, page, out)
 		}
 	}
 	if werr := q.WriteErr(); err == nil {
@@ -386,6 +390,12 @@ func (q *queryRead) Catalog() catalog.Reader { return q.snapshot.catalog.Reader(
 // SnapshotCatalog returns the catalog of the snapshot of the query, as
 // Catalog does: a query writes no key of the catalog.
 func (q *queryRead) SnapshotCatalog() catalog.Reader { return q.Catalog() }
+
+// CatalogVersion returns the catalog version of the snapshot of the query.
+func (q *queryRead) CatalogVersion() logentry.LSN { return q.snapshot.catalog.Version() }
+
+// WroteCatalog is false: a query writes no key of the catalog.
+func (q *queryRead) WroteCatalog() bool { return false }
 
 // LookupRange calls fn with each key from lower up to upper and its value,
 // as Scan does: a query records no read.

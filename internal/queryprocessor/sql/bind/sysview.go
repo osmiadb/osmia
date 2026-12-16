@@ -53,7 +53,7 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "CROSS TENANT EXCLUDING FENCED cannot read a view of the namespace system; send the query with CROSS TENANT alone")
 	}
 	mode := catalog.ModeNoTenant
-	if _, tenanted := b.tenant.Get(); tenanted {
+	if b.scope.HasTenant {
 		mode = catalog.ModeTenant
 	}
 	if b.cross {

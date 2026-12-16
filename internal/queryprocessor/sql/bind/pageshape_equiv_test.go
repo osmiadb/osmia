@@ -332,8 +332,8 @@ func assertPageShapeEquivalence(t testing.TB, c pageShapeCatalog, tn tenant.Key,
 	parsed := &syntax.Parsed{Statement: q}
 	cat := Catalog{Uses: c, Reads: c}
 	shapeErr := CheckPageShape(q)
-	_, unpagErr := Bind(parsed, cat, Request{Tenant: tn, Query: true, Paginated: false})
-	_, pagErr := Bind(parsed, cat, Request{Tenant: tn, Query: true, Paginated: true})
+	_, unpagErr := Bind(parsed, cat, Request{Scope: ScopeOf(tn), Query: true, Paginated: false})
+	_, pagErr := Bind(parsed, cat, Request{Scope: ScopeOf(tn), Query: true, Paginated: true})
 
 	// Soundness: CheckPageShape(q) != nil implies Bind(q, Paginated: true) fails
 	// with reasons.InvalidRequest.

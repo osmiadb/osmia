@@ -24,7 +24,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 	for name, req := range map[string]commitrequest.Request{"PURGE TENANT": purge, "FENCE TENANT": fence} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				n := &Node{outboxGate: newOutboxSendGate()}
+				n := &Node{outboxGate: newOutboxSendGate(nil)}
 				end, ok := n.outboxGate.begin(keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1})
 				if !ok {
 					t.Fatal("a send before the commit did not start")
@@ -74,7 +74,7 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 			})
 		})
 	}
-	n := &Node{outboxGate: newOutboxSendGate()}
+	n := &Node{outboxGate: newOutboxSendGate(nil)}
 	end, _ := n.outboxGate.begin(keyspace.OutboxGroup{Src: gateCustomer, Dst: gateShop, Target: 1})
 	defer end()
 	release, err := n.quiesceOutbox(t.Context(), plain)

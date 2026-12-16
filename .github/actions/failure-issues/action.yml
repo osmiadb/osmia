@@ -5,18 +5,26 @@ description: >
   files for each issue, with the same name and these extensions: .title,
   the title; .label, bug or regression; .body, the body of a new issue; and
   .comment, the comment for an open issue. A bug issue also gets the label
-  accepted and the GitHub milestone of the current milestone. The body of
-  each new issue ends with the condition that closes it. When an issue
-  cannot be opened or commented on, the step still files the other issues,
-  and then fails. A call of the GitHub API that fails on an error of the
-  server or of the network runs again, a few times, as
-  tools/ghretry/ghretry.sh says. The job needs the permission to write
-  issues, and a checkout of the repository.
+  accepted and a GitHub milestone: the input milestone, or else the one open
+  GitHub milestone. The body of each new issue ends with the condition that
+  closes it. When an issue cannot be opened or commented on, the step still
+  files the other issues, and then fails. A call of the GitHub API that
+  fails on an error of the server, a rate limit, or an error of the network
+  runs again, a few times, as tools/ghretry/ghretry.sh says. The job needs
+  the permission to write issues, and a checkout of tools/ghretry and of
+  this action.
 
 inputs:
   dir:
     description: The directory of the files of the issues.
     required: true
+  milestone:
+    description: >
+      The title of the GitHub milestone of a new bug issue. When it is
+      empty, a new bug issue gets the one open GitHub milestone, and no
+      GitHub milestone when none or more than one is open.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -26,19 +34,24 @@ runs:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         DIR: ${{ inputs.dir }}
+        MILESTONE: ${{ inputs.milestone }}
       run: |
         . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
         closing="Close this issue when a fix merges with a test that fails without it, or when the runs on main have not reported this failure for seven days."
         open="$RUNNER_TEMP/failure-issues-open"
         gh_retry issue list --state open --limit 1000 --json number,title --jq '.[] | [.number, .title] | @tsv' > "$open"
-        # The current milestone is the one open GitHub milestone. With none
-        # open, or more than one, a person chooses the GitHub milestone of a
-        # bug issue. A regression issue has the GitHub milestone of its
-        # completion condition, which a person chooses.
-        milestones=$(gh_retry api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
+        # Without the input milestone, the GitHub milestone of a bug issue is
+        # the one open GitHub milestone. With none open, or more than one, a
+        # person chooses it. A regression issue has the GitHub milestone of
+        # its completion condition, which a person chooses.
         milestone=()
-        if [ -n "$milestones" ] && [ "$(wc -l <<< "$milestones")" -eq 1 ]; then
-          milestone=(--milestone "$milestones")
+        if [ -n "$MILESTONE" ]; then
+          milestone=(--milestone "$MILESTONE")
+        else
+          milestones=$(gh_retry api "repos/$GH_REPO/milestones?state=open" --jq '.[].title')
+          if [ -n "$milestones" ] && [ "$(wc -l <<< "$milestones")" -eq 1 ]; then
+            milestone=(--milestone "$milestones")
+          fi
         fi
         failed=0
         for t in "$DIR"/*.title; do

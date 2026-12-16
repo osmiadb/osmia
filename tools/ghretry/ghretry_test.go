@@ -16,9 +16,12 @@ import (
 //   - calls has a line for each call, with its arguments.
 //   - plan has a line for each failure to come: a prefix of the arguments, a
 //     tab, and the kind of the failure. The next call whose arguments start
-//     with the prefix of the first line takes that line. The kinds are 502
-//     and 404 (gh api fails with that status before it acts), graphql-502
-//     (a command of gh fails with 502 before it acts), network (gh cannot
+//     with the prefix of the first line takes that line. The kinds are 502,
+//     404, 403 (gh api fails with that status before it acts),
+//     secondary-403 (gh api fails on a secondary rate limit before it
+//     acts), graphql-502 and graphql-429 (a command of gh fails with that
+//     status before it acts), too-quickly (a GraphQL mutation of gh fails
+//     on a secondary rate limit before it acts), network (gh cannot
 //     connect), 502-after (gh acts, and then fails with 502), and
 //     502-after-a-page (gh api pages writes its first page, and then fails
 //     with 502).
@@ -47,12 +50,16 @@ fail() {
     502) echo "gh: Server Error (HTTP 502)" >&2 ;;
     graphql-502) echo "HTTP 502: Bad Gateway (https://api.github.com/graphql)" >&2 ;;
     404) echo "gh: Not Found (HTTP 404)" >&2 ;;
+    403) echo "gh: Resource not accessible by integration (HTTP 403)" >&2 ;;
+    secondary-403) echo "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)" >&2 ;;
+    graphql-429) echo "HTTP 429: Too Many Requests (https://api.github.com/graphql)" >&2 ;;
+    too-quickly) echo "GraphQL: was submitted too quickly (createIssue)" >&2 ;;
     network) echo 'Post "https://api.github.com/graphql": dial tcp 140.82.112.6:443: connect: connection refused' >&2 ;;
   esac
   exit 1
 }
 case "$kind" in
-  502 | graphql-502 | 404 | network) fail "$kind" ;;
+  502 | graphql-502 | 404 | 403 | secondary-403 | graphql-429 | too-quickly | network) fail "$kind" ;;
 esac
 case "$1 $2" in
   "issue list") cat "$state/issues" ;;
@@ -203,11 +210,11 @@ func (f *fake) bash(t *testing.T, script string, env ...string) (int, string, st
 // source is the line with which a step sources ghretry.sh.
 const source = `. "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"` + "\n"
 
-// gh_retry tries a call again after an error of the server or of the
-// network, after the pauses 10, 30, and 60 seconds, and writes the output of
-// the try that passed only. It fails at once on another error, and after the
-// fourth try that failed.
-func TestGhRetryTriesAgainOnlyOnAnErrorOfTheServerOrOfTheNetwork(t *testing.T) {
+// gh_retry tries a call again after an error of the server, a rate limit
+// that a pause ends, or an error of the network, after the pauses 10, 30, and
+// 60 seconds, and writes the output of the try that passed only. It fails at
+// once on another error, and after the fourth try that failed.
+func TestGhRetryTriesAgainOnlyOnAnErrorOfTheServerARateLimitOrTheNetwork(t *testing.T) {
 	cases := []struct {
 		name, plan   string
 		code         int
@@ -222,6 +229,9 @@ func TestGhRetryTriesAgainOnlyOnAnErrorOfTheServerOrOfTheNetwork(t *testing.T) {
 		{name: "three 502", plan: "api pages\t502\napi pages\t502\napi pages\t502\n", stdout: "page 1\npage 2\n", calls: 4, sleeps: "10\n30\n60"},
 		{name: "four 502", plan: "api pages\t502\napi pages\t502\napi pages\t502\napi pages\t502\n", code: 1, calls: 4, sleeps: "10\n30\n60", stderrSuffix: "gh: Server Error (HTTP 502)\n"},
 		{name: "a 404", plan: "api pages\t404\n", code: 1, calls: 1, stderrSuffix: "gh: Not Found (HTTP 404)\n"},
+		{name: "a secondary rate limit", plan: "api pages\tsecondary-403\n", stdout: "page 1\npage 2\n", calls: 2, sleeps: "10"},
+		{name: "a 429", plan: "api pages\tgraphql-429\napi pages\tgraphql-429\n", stdout: "page 1\npage 2\n", calls: 3, sleeps: "10\n30"},
+		{name: "a 403 that is not a rate limit", plan: "api pages\t403\n", code: 1, calls: 1, stderrSuffix: "(HTTP 403)\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -302,9 +312,31 @@ func runBlock(t *testing.T, path, step string) string {
 	return script.String()
 }
 
-// The action failure-issues files the issue of a failure once, when gh
-// fails once with 502: before the issue opens, or after it opened.
-func TestTheActionFailureIssuesFilesAnIssueOnceAfterA502(t *testing.T) {
+// failureIssues is the path of the action failure-issues.
+var failureIssues = filepath.Join("..", "..", ".github", "actions", "failure-issues", "action.yml")
+
+// writeIssue writes the files of the issue key in dir, for the action
+// failure-issues: its title, its label, its body, and its comment.
+func writeIssue(t *testing.T, dir, key, title, label string) {
+	t.Helper()
+	for ext, content := range map[string]string{"title": title, "label": label, "body": "the body", "comment": "the comment"} {
+		write(t, filepath.Join(dir, key+"."+ext), content+"\n")
+	}
+}
+
+// fileIssues runs the action failure-issues on the files of the issues in
+// dir, with the input milestone, and returns the exit code and the standard
+// error.
+func (f *fake) fileIssues(t *testing.T, dir, milestone string) (int, string) {
+	t.Helper()
+	code, _, stderr := f.bash(t, runBlock(t, failureIssues, ""), "DIR="+dir, "MILESTONE="+milestone, "GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+t.TempDir())
+	return code, stderr
+}
+
+// The action failure-issues files the issue of a failure once, when a try
+// of gh fails on an error that a later try can pass: before the issue opens,
+// or after it opened.
+func TestTheActionFailureIssuesFilesAnIssueOnceAfterATryThatFailed(t *testing.T) {
 	const title = "TestA of internal/p fails in some runs on main"
 	cases := []struct {
 		name, plan, issues string
@@ -319,6 +351,8 @@ func TestTheActionFailureIssuesFilesAnIssueOnceAfterA502(t *testing.T) {
 		{name: "a 502 of the list of the issues", plan: "issue list\tgraphql-502\n", creates: 1, sleeps: "10", want: []string{"1\t" + title}},
 		{name: "a 502 of the milestones", plan: "api repos/o/r/milestones\t502\n", creates: 1, sleeps: "10", want: []string{"1\t" + title}},
 		{name: "a 502 of a comment", plan: "issue comment\tgraphql-502\n", issues: "7\t" + title + "\n", sleeps: "10", comments: []string{"7"}, want: []string{"7\t" + title}},
+		{name: "a secondary rate limit before the issue opens", plan: "issue create\ttoo-quickly\n", creates: 2, sleeps: "10", want: []string{"1\t" + title}},
+		{name: "a 429 of a comment", plan: "issue comment\tgraphql-429\n", issues: "7\t" + title + "\n", sleeps: "10", comments: []string{"7"}, want: []string{"7\t" + title}},
 		{name: "a 404", plan: "issue create\t404\n", code: 1, creates: 1},
 	}
 	for _, c := range cases {
@@ -326,13 +360,8 @@ func TestTheActionFailureIssuesFilesAnIssueOnceAfterA502(t *testing.T) {
 			f := newFake(t, c.plan, c.issues)
 			f.respond(t, "repos/o/r/milestones?state=open", "Milestone 1\n")
 			dir := t.TempDir()
-			for ext, content := range map[string]string{"title": title, "label": "bug", "body": "the body", "comment": "the comment"} {
-				if err := os.WriteFile(filepath.Join(dir, "bug-1."+ext), []byte(content+"\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			script := runBlock(t, filepath.Join("..", "..", ".github", "actions", "failure-issues", "action.yml"), "")
-			code, _, stderr := f.bash(t, script, "DIR="+dir, "GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+t.TempDir())
+			writeIssue(t, dir, "bug-1", title, "bug")
+			code, stderr := f.fileIssues(t, dir, "")
 			if code != c.code {
 				t.Errorf("exit code %d, want %d; stderr:\n%s", code, c.code, stderr)
 			}
@@ -353,6 +382,54 @@ func TestTheActionFailureIssuesFilesAnIssueOnceAfterA502(t *testing.T) {
 			}
 			if got := f.read(t, "comments"); !slices.Equal(got, c.comments) {
 				t.Errorf("comments on the issues %q, want %q", got, c.comments)
+			}
+		})
+	}
+}
+
+// A new bug issue gets the input milestone when it is set. Without it, the
+// issue gets the one open GitHub milestone, and none when more than one is
+// open, so that a round does not choose between them.
+func TestTheActionFailureIssuesChoosesTheMilestoneOfABug(t *testing.T) {
+	cases := []struct {
+		name, open, input string
+		// want is the milestone of the new issue, or "" for none.
+		want string
+	}{
+		{name: "one open", open: "M1\n", want: "M1"},
+		{name: "none open", open: ""},
+		{name: "two open", open: "M1\nM2\n"},
+		{name: "two open and the input", open: "M1\nM2\n", input: "M2", want: "M2"},
+		{name: "one open and another input", open: "M1\n", input: "M2", want: "M2"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t, "", "")
+			f.respond(t, "repos/o/r/milestones?state=open", c.open)
+			dir := t.TempDir()
+			writeIssue(t, dir, "bug-1", "TestA of internal/p fails in some runs on main", "bug")
+			writeIssue(t, dir, "regression", "Failures of the runs on main fail in every run again", "regression")
+			if code, stderr := f.fileIssues(t, dir, c.input); code != 0 {
+				t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+			}
+			var bug, regression string
+			for _, call := range f.read(t, "calls") {
+				switch {
+				case strings.HasPrefix(call, "issue create --title TestA "):
+					bug = call
+				case strings.HasPrefix(call, "issue create --title Failures "):
+					regression = call
+				}
+			}
+			milestone := ""
+			if _, after, ok := strings.Cut(bug, " --milestone "); ok {
+				milestone = after
+			}
+			if milestone != c.want {
+				t.Errorf("the bug issue has the milestone %q, want %q; call: %s", milestone, c.want, bug)
+			}
+			if strings.Contains(regression, "--milestone") {
+				t.Errorf("the regression issue has a milestone, want none; call: %s", regression)
 			}
 		})
 	}

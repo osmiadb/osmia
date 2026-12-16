@@ -193,3 +193,94 @@ func readFile(t *testing.T, path string) string {
 	}
 	return string(b)
 }
+
+// reportRound runs the step of the job report of explore.yml that writes
+// the issues, on a round of main whose rows are rows, and whose runs again
+// have no result: each row is a regression. It returns the directory of the
+// files of the issues.
+func reportRound(t *testing.T, f *fake, rows string) string {
+	t.Helper()
+	temp := t.TempDir()
+	write(t, filepath.Join(temp, "round", "rows.tsv"), rows)
+	f.respond(t, "repos/o/r/actions/workflows/explore.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=50", "")
+	code, _, stderr := f.bash(t, runBlock(t, explore, "Write the failures, and the issues to file"),
+		"GH_REPO=o/r", "GH_TOKEN=token", "RUNNER_TEMP="+temp, "GITHUB_RUN_ID=1", "GITHUB_STEP_SUMMARY="+filepath.Join(temp, "summary"),
+		"SHA=0123abcd", "REF=main", "ISSUES=true", "RUN_URL=https://github.com/o/r/actions/runs/1")
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+	}
+	return filepath.Join(temp, "issues")
+}
+
+// The regressions of rounds with other failures, or with more of them, go
+// to one open issue: the first round opens it, and each later round adds a
+// comment to it.
+func TestTheRegressionsOfEachRoundOfExploreGoToOneIssue(t *testing.T) {
+	const (
+		a = "p\tgithub.com/osmiadb/osmia/internal/a\tTestA\tfailed\t1 of 1\n"
+		b = "p\tgithub.com/osmiadb/osmia/internal/b\tTestB\tfailed\t1 of 1\n"
+		c = "q\t-\t-\tnone\t1 of 1\n"
+	)
+	f := newFake(t, "", "")
+	f.respond(t, "repos/o/r/milestones?state=open", "")
+	var titles []string
+	for _, rows := range []string{a, a + b, c + a + b, b} {
+		dir := reportRound(t, f, rows)
+		titles = append(titles, readFile(t, filepath.Join(dir, "regression.title")))
+		if code, stderr := f.fileIssues(t, dir, ""); code != 0 {
+			t.Fatalf("exit code %d of failure-issues, want 0; stderr:\n%s", code, stderr)
+		}
+	}
+	if want := []string{"1\tFailures of the runs on main fail in every run again"}; !slices.Equal(f.read(t, "issues"), want) {
+		t.Errorf("issues %q, want %q; the titles of the rounds: %q", f.read(t, "issues"), want, titles)
+	}
+	if got, want := f.read(t, "comments"), []string{"1", "1", "1"}; !slices.Equal(got, want) {
+		t.Errorf("comments on the issues %q, want %q", got, want)
+	}
+}
+
+// When the job report does not pass in a round that files issues, next files a
+// bug issue for it once, and adds a comment to it on each later failure.
+func TestNextFilesTheIssueOfAFailureOfReport(t *testing.T) {
+	// A job that ran out of time has the result cancelled, not failure. So
+	// both steps run on each result of report but success and skipped.
+	workflow, err := os.ReadFile(explore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const condition = "if: ${{ !cancelled() && needs.report.result != 'success' && needs.report.result != 'skipped' && needs.plan.outputs.issues == 'true' }}"
+	var conditions []string
+	for line := range strings.Lines(string(workflow)) {
+		if strings.Contains(line, "needs.report.result") {
+			conditions = append(conditions, strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		}
+	}
+	if want := []string{condition, condition}; !slices.Equal(conditions, want) {
+		t.Errorf("conditions on the result of report %q, want %q", conditions, want)
+	}
+
+	f := newFake(t, "", "")
+	f.respond(t, "repos/o/r/milestones?state=open", "")
+	for range 2 {
+		temp := t.TempDir()
+		code, _, stderr := f.bash(t, runBlock(t, explore, "Write the issue of a failure of the job report"),
+			"RUNNER_TEMP="+temp, "REF=main", "SHA=0123abcd", "RUN_URL=https://github.com/o/r/actions/runs/1")
+		if code != 0 {
+			t.Fatalf("exit code %d, want 0; stderr:\n%s", code, stderr)
+		}
+		if code, stderr := f.fileIssues(t, filepath.Join(temp, "issues"), ""); code != 0 {
+			t.Fatalf("exit code %d of failure-issues, want 0; stderr:\n%s", code, stderr)
+		}
+	}
+	if got, want := f.read(t, "issues"), []string{"1\tThe job report of explore fails on main"}; !slices.Equal(got, want) {
+		t.Errorf("issues %q, want %q", got, want)
+	}
+	if got, want := f.read(t, "comments"), []string{"1"}; !slices.Equal(got, want) {
+		t.Errorf("comments on the issues %q, want %q", got, want)
+	}
+	for _, call := range f.read(t, "calls") {
+		if strings.HasPrefix(call, "issue create ") && !strings.Contains(call, "--label bug") {
+			t.Errorf("the issue has no label bug; call: %s", call)
+		}
+	}
+}

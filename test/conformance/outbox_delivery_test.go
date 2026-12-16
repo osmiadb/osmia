@@ -263,41 +263,103 @@ func TestTheDropOfTheTargetDiscardsTheEventsOfEmitAsync(t *testing.T) {
 	}))
 }
 
-// The Global Shard holds up to 64 MiB of events that are not delivered for
-// one receiver: an EMIT ASYNC INTO over it fails with TENANT_QUOTA_EXCEEDED
-// with the limit outbox, and the Global Shard still emits for another
-// receiver. PAUSE OUTBOX holds the events, so that none is delivered.
-func TestEmitAsyncOfTheGlobalShardStopsAtTheLimitOfAReceiver(t *testing.T) {
+// The outbox of a sender holds a limited amount of events that are not
+// delivered for each group of one receiver and one target, and for the
+// sender in all. A full group fails an EMIT ASYNC INTO into it with
+// TENANT_QUOTA_EXCEEDED, and leaves the sender room for other groups. A
+// sender tenant then stops at its own limit with TENANT_QUOTA_EXCEEDED, and
+// the Global Shard at its own limit with BUFFER_FULL, each with the limit
+// outbox and no object, while another sender still emits. Each limit stops
+// an EMIT ASYNC INTO in ExecuteTx, in a dry run, and in a statement of an
+// interactive transaction. PAUSE OUTBOX holds the events, so that none is
+// delivered. The server runs with the small thresholds of the test-only
+// build, so that kilobytes of events reach the limits.
+func TestEmitAsyncStopsAtTheLimitsOfTheGroupAndOfTheSender(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
-		entry:  GRPCOnly("the limit of the outbox does not depend on the entry point"),
-		config: DiskOnly("64 MiB of events of the outbox are held on a disk"),
-		send:   BatchOnly("the limit of the outbox does not depend on the send mode"),
-		large:  true,
+		entry:  GRPCOnly("the limits of the outbox do not depend on the entry point"),
+		config: AllConfigs(),
+		send:   BatchOnly("dry_run and a statement of an interactive transaction are in ExecuteTx and Transaction"),
 		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
+			s, _ := startSmallIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, asyncTargets...)
 			controlled(t, cl, "PAUSE OUTBOX", true)
-			// Each event holds 1,040,000 bytes: 64 events fit in 64 MiB, and a
-			// 65th does not.
-			const eventBytes = 1_040_000
-			payload := strings.Repeat("p", eventBytes-16)
-			emit := func(rcv string, n int) *osmiav1.SqlStep {
-				return sqlStep(fmt.Sprintf("EMIT ASYNC INTO shop_events (ws, n, note) VALUES ('%s', u.n, $p1) FROM unnest(ARRAY[%s]) AS u(n)", rcv, strings.TrimSuffix(strings.Repeat("1,", n), ",")), stringValue(payload))
+			note := strings.Repeat("p", 1000)
+			emit := func(rcv string) *osmiav1.SqlStep {
+				return sqlStep("EMIT ASYNC INTO shop_events (ws, n, note) VALUES ('"+rcv+"', 1, $p1)", stringValue(note))
 			}
-			for range 8 {
-				cl.emitIn(t, "", emit("rcv", 8))
+			// fill emits one event at a time from the sender from to the
+			// receiver rcv until an emit fails, and returns the number of
+			// the events that it emitted and the failure.
+			const most = 64
+			fill := func(from, rcv string) (int, outcome) {
+				t.Helper()
+				for n := range most {
+					if got := cl.executeTx(t, inTenant(from, emit(rcv))); got.code != 0 {
+						return n, got
+					}
+				}
+				t.Fatalf("the outbox of the sender %q took %d events of 1,000 bytes for the receiver %s, more than the small thresholds hold", from, most, rcv)
+				return 0, outcome{}
 			}
-			checkFailure(t, "an EMIT ASYNC INTO of the Global Shard over the limit of the outbox of a receiver", cl.executeTx(t, inTenant("", emit("rcv", 1))),
-				failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"limit": "outbox", "stepIndex": "0"}})
-			cl.emitIn(t, "", emit("other", 1))
-			if got := outboxRows(t, cl); !slices.Equal(got, []string{
-				"NULL NULL STREAM public shop_events public.tk_string other 1 NULL",
-				"NULL NULL STREAM public shop_events public.tk_string rcv 64 NULL",
-			}) {
-				t.Errorf("system.outbox = %q, want 64 events for rcv and 1 for other", got)
+			quota := failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"limit": "outbox", "stepIndex": "0"}}
+			full := failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"limit": "outbox", "stepIndex": "0"}}
+			// stopped checks that an emit from the sender from to the
+			// receiver rcv fails with want in a dry run, and in a statement
+			// of an interactive transaction, whose failure has no step
+			// index.
+			stopped := func(what, from, rcv string, want failure) {
+				t.Helper()
+				dry := inTenant(from, emit(rcv))
+				dry.DryRun = true
+				checkFailure(t, "a dry run of "+what, cl.executeTx(t, dry), want)
+				got, _ := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(from)}).execute(t, emit(rcv))
+				checkFailure(t, what+" in an interactive transaction", got, failure{code: want.code, reason: want.reason, metadata: map[string]string{"limit": "outbox"}})
 			}
+
+			n, got := fill("acme", "r0")
+			if n == 0 {
+				t.Fatalf("the outbox of acme took no event for r0, and failed with %v", got)
+			}
+			checkFailure(t, "an EMIT ASYNC INTO into a full group", got, quota)
+			stopped("an EMIT ASYNC INTO into a full group", "acme", "r0", quota)
+			for k := 1; ; k++ {
+				if k == most {
+					t.Fatalf("the outbox of acme took events for %d receivers, more than the small thresholds hold", k)
+				}
+				n, got := fill("acme", fmt.Sprintf("r%d", k))
+				if n > 0 {
+					checkFailure(t, "an EMIT ASYNC INTO into a full group", got, quota)
+					continue
+				}
+				if k == 1 {
+					t.Fatalf("a full group of acme left no room for another receiver: %v", got)
+				}
+				checkFailure(t, "an EMIT ASYNC INTO of a sender tenant over its limit", got, quota)
+				stopped("an EMIT ASYNC INTO of a sender tenant over its limit", "acme", fmt.Sprintf("r%d", k), quota)
+				break
+			}
+			cl.emitIn(t, "beta", emit("r0"))
+
+			for k := 0; ; k++ {
+				if k == most {
+					t.Fatalf("the outbox of the Global Shard took events for %d receivers, more than the small thresholds hold", k)
+				}
+				n, got := fill("", fmt.Sprintf("g%d", k))
+				if got.reason == quota.reason {
+					checkFailure(t, "an EMIT ASYNC INTO of the Global Shard into a full group", got, quota)
+					continue
+				}
+				if k == 0 && n == 0 {
+					t.Fatalf("the outbox of the Global Shard took no event: %v", got)
+				}
+				checkFailure(t, "an EMIT ASYNC INTO of the Global Shard over its limit", got, full)
+				break
+			}
+			checkFailure(t, "an EMIT ASYNC INTO of the Global Shard over its limit", cl.executeTx(t, inTenant("", emit("fresh"))), full)
+			stopped("an EMIT ASYNC INTO of the Global Shard over its limit", "", "fresh", full)
+			cl.emitIn(t, "gamma", emit("g0"))
 		},
 	})
 }

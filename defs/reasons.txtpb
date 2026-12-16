@@ -172,7 +172,7 @@ errors {
 errors {
   name: "TENANT_QUOTA_EXCEEDED"
   code: RESOURCE_EXHAUSTED
-  situation: "The tenant reached the `max_size_per_tenant` of the Stream or the Queue. Or, the events of `EMIT ASYNC INTO` that one sender tenant, or the Global Shard for one receiver, holds for delivery reached their limit"
+  situation: "The tenant reached the `max_size_per_tenant` of the Stream or the Queue. Or, the events of `EMIT ASYNC INTO` that one sender holds for delivery to one receiver and one Stream or Queue, or that one sender tenant holds for delivery, reached their limit"
   retry: RETRY_NEVER
 }
 errors {

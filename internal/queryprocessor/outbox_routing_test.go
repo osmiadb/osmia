@@ -36,7 +36,7 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 		{must(keyspace.OutboxSenderStatsKey(a)), r.shA, "stats-a"},
 		{must(keyspace.OutboxEntryKey(keyspace.OutboxGroup{Src: a, Dst: b, Target: 9}, pos)), r.shA, "entry-a"},
 		{must(keyspace.OutboxSenderStatsKey(none)), global, "stats-global"},
-		{must(keyspace.OutboxDestStatsKey(b)), global, "dest-b"},
+		{must(keyspace.OutboxGroupKey(keyspace.OutboxGroup{Src: none, Dst: b, Target: 9})), global, "group-global"},
 		{must(keyspace.OutboxPayloadKey(3, keyspace.OutboxGroup{Src: b, Dst: a, Target: 9}, pos)), r.shB, "payload-b"},
 		{must(keyspace.OutboxPayloadKey(3, keyspace.OutboxGroup{Src: none, Dst: a, Target: 9}, pos)), global, "payload-global"},
 		{must(keyspace.InboxDedupEventKey(a, [16]byte{1})), r.shA, "inbox-a"},
@@ -93,7 +93,7 @@ func TestMultiViewRoutesTheKeysOfTheOutbox(t *testing.T) {
 		want []string
 	}{
 		{span(keyspace.OutboxSenderMetaSpan(a.Scope())), r.shA, []string{"entry-a", "stats-a"}},
-		{span(keyspace.OutboxSenderMetaSpan(none.Scope())), global, []string{"dest-b", "stats-global"}},
+		{span(keyspace.OutboxSenderMetaSpan(none.Scope())), global, []string{"group-global", "stats-global"}},
 		{span(keyspace.OutboxPayloadSpan(3, b.Scope())), r.shB, []string{"payload-b"}},
 		{span(keyspace.InboxDedupSpan(a.Scope())), r.shA, []string{"inbox-a"}},
 		{span(keyspace.RetiredDedupSpan(5, b.Scope())), r.shB, []string{"retired-b"}},

@@ -616,7 +616,7 @@ func (o *outboxChecker) put(e outboxEntry, sh *outboxShard, w *entryWork, key, v
 			for _, id := range r.EventIDs {
 				w.acked[id] = true
 			}
-		case keyspace.OutboxSenderStats, keyspace.OutboxDestStats, keyspace.OutboxGroupStats, keyspace.OutboxSenderHourCount,
+		case keyspace.OutboxSenderStats, keyspace.OutboxGroupStats, keyspace.OutboxSenderHourCount,
 			keyspace.OutboxShardStats, keyspace.OutboxGroupAge, keyspace.OutboxHourRefCount, keyspace.OutboxDestIndex:
 			// The counts and the indexes of the outbox hold no event. The
 			// checks keep them only to find the keys that a purge leaves.

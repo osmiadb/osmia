@@ -6,11 +6,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -18,6 +20,8 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -154,6 +158,8 @@ type twoShards struct {
 	// ticketWait, when it is not nil, runs before each wait of shard_1 for
 	// the tickets of a tenant.
 	ticketWait func()
+	// refDown, when it is not nil, is the down of the testRef of shard_1.
+	refDown *atomic.Bool
 }
 
 // ticketAdjudicator is the Adjudicator of shard_1 of startTwoShards. As the
@@ -200,9 +206,18 @@ func (a ticketAdjudicator) WaitAllRefTickets(ctx context.Context) error {
 type testRef struct {
 	global  func() *Processor
 	history *adjudicator.CommitHistory
+	// down, when it is not nil and holds true, makes each ReadIndex fail
+	// with errGlobalDown, as when the Global Shard has lost its quorum.
+	down *atomic.Bool
 }
 
+// errGlobalDown is the error of testRef.ReadIndex while its down is true.
+var errGlobalDown = errors.New("the Global Shard of the test is down")
+
 func (r testRef) ReadIndex(ctx context.Context) (logentry.LSN, error) {
+	if r.down != nil && r.down.Load() {
+		return 0, errGlobalDown
+	}
 	lsn, err := r.global().readLSN(ctx)
 	if err != nil {
 		return 0, err
@@ -288,7 +303,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 
 	gProc := makeShard(shardmap.GlobalID, twoShards{}, nil)
-	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0)})
+	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0), down: c.refDown})
 	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 
@@ -296,6 +311,10 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 		{SQL: "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"},
 		{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
 		{SQL: "CREATE TABLE items (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
+		{SQL: "CREATE TABLE tasks (tn tk_string, id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans) TENANT KEY (tn)"},
+		{SQL: "CREATE TABLE seq_items (tn tk_string, id INT64 AUTO_INCREMENT, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
+		{SQL: "CREATE STREAM tev (tn tk_string, n INT64) TENANT KEY (tn)"},
+		{SQL: "CREATE CONSUMER cl ON tev"},
 	}
 	execLocalDDL(t, gProc, ddl...)
 	execLocalDDL(t, tProc, ddl...)
@@ -416,5 +435,177 @@ func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
 	}
 	if syncedShard1.Load() == 0 {
 		t.Fatal("expected alignSharedSnapshot to call CatchUpCatalog on lagging shard_1")
+	}
+}
+
+// A request of a tenant on a table with a LINK to a SHARED table talks to
+// the Global Shard only when it follows the link: while the Global Shard
+// is down, a SELECT, an INSERT, and a Query that do not follow the link
+// succeed, and those that follow it fail.
+func TestAnUnusedLinkToASharedTableDoesNotCoupleARequestToTheGlobalShard(t *testing.T) {
+	var down atomic.Bool
+	_, tProc, _ := startTwoShards(t, twoShards{refDown: &down})
+	tn, err := tkString(tProc, "acme")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+	down.Store(true)
+
+	res, err := executeTx(tProc, t.Context(), tn, []Step{
+		{SQL: "INSERT INTO tasks (id, plan_id) VALUES (1, 1)"},
+		{SQL: "SELECT id, plan_id FROM tasks WHERE id = 1"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx without the link while the Global Shard is down = %v, want success", err)
+	}
+	if len(res) != 2 || len(res[1].Rows) != 1 || res[1].Rows[0][1].AsInt64() != 1 {
+		t.Fatalf("ExecuteTx result = %v, want the row (1, 1)", res)
+	}
+	if err := tProc.Query(t.Context(), tn, "SELECT * FROM tasks", nil, &queryRows{}); err != nil {
+		t.Fatalf("Query without the link while the Global Shard is down = %v, want success", err)
+	}
+
+	for _, sql := range []string{
+		"SELECT t.plan.lim FROM tasks AS t",
+		"SELECT id FROM tasks AS t WHERE t.plan.lim > 1",
+		"SELECT id FROM tasks AS t ORDER BY t.plan.lim",
+		"SELECT 1 WHERE EXISTS (SELECT 1 FROM tasks AS t WHERE t.plan.lim > 1)",
+		"WITH x AS (SELECT t.plan.lim AS l FROM tasks AS t) SELECT l FROM x",
+	} {
+		if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: sql}}, nil, nil); !errors.Is(err, errGlobalDown) {
+			t.Errorf("ExecuteTx %q while the Global Shard is down = %v, want %v", sql, err, errGlobalDown)
+		}
+		if err := tProc.Query(t.Context(), tn, sql, nil, &queryRows{}); !errors.Is(err, errGlobalDown) {
+			t.Errorf("Query %q while the Global Shard is down = %v, want %v", sql, err, errGlobalDown)
+		}
+	}
+	if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: "UPDATE tasks SET plan_id = 1 WHERE id = 1 RETURNING tasks.plan.lim"}}, nil, nil); !errors.Is(err, errGlobalDown) {
+		t.Errorf("ExecuteTx with RETURNING over the link while the Global Shard is down = %v, want %v", err, errGlobalDown)
+	}
+
+	down.Store(false)
+	res, err = executeTx(tProc, t.Context(), tn, []Step{{SQL: "SELECT t.plan.lim FROM tasks AS t"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx over the link = %v, want success", err)
+	}
+	if len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 42 {
+		t.Fatalf("ExecuteTx over the link = %v, want [[42]]", res)
+	}
+}
+
+// The expression of a SET AUTO_INCREMENT, a SEEK CONSUMER, and a FENCE
+// TENANT REPLACE of a tenant reads a SHARED table from the Global Shard,
+// by a subquery or by a link, and the commit checks the read: while the
+// Global Shard is down, the statement fails with its error, and the same
+// statement without a SHARED table runs.
+func TestTheExpressionOfATenantStatementReadsSharedTablesFromTheGlobalShard(t *testing.T) {
+	var down atomic.Bool
+	var reads *sharedConflictAdjudicator
+	_, tProc, _ := startTwoShards(t, twoShards{refDown: &down, wrapTenantAdj: func(a *adjudicator.Adjudicator) Adjudicator {
+		reads = &sharedConflictAdjudicator{testAdjudicator: &testAdjudicator{Adjudicator: a}}
+		return reads
+	}})
+	tn, err := tkString(tProc, "acme")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+	ta, tb := testFenceToken(t, 1), testFenceToken(t, 2)
+	run := func(token fencetoken.Digest, steps ...Step) ([]exec.Result, error) {
+		res, _, err := tProc.ExecuteBatch(t.Context(), Batch{Tenant: tn, Steps: steps, Fence: token})
+		return res, err
+	}
+	var none fencetoken.Digest
+	if _, err := run(none, step("INSERT INTO tasks (id, plan_id) VALUES (1, 1)")); err != nil {
+		t.Fatalf("INSERT tasks: %v", err)
+	}
+	// Both read the value 42 of plans.lim.
+	const byQuery, byLink = "(SELECT lim FROM plans WHERE id = 1)", "(SELECT t.plan.lim FROM tasks AS t WHERE t.id = 1)"
+	// shared runs the steps while the Global Shard is down, and then while it
+	// is up: the first run fails with the error of the Global Shard, and the
+	// second commits with reads of SHARED tables.
+	shared := func(token fencetoken.Digest, steps ...Step) []exec.Result {
+		t.Helper()
+		down.Store(true)
+		if _, err := run(token, steps...); !errors.Is(err, errGlobalDown) {
+			t.Errorf("%q while the Global Shard is down = %v, want %v", steps[0].SQL, err, errGlobalDown)
+		}
+		down.Store(false)
+		reads.calls.Store(0)
+		res, err := run(token, steps...)
+		if err != nil {
+			t.Fatalf("%q = %v, want success", steps[0].SQL, err)
+		}
+		if reads.calls.Load() == 0 {
+			t.Errorf("the commit of %q has no reads of SHARED tables", steps[0].SQL)
+		}
+		return res
+	}
+	// local runs the steps while the Global Shard is down, and wants success.
+	local := func(token fencetoken.Digest, steps ...Step) []exec.Result {
+		t.Helper()
+		down.Store(true)
+		defer down.Store(false)
+		res, err := run(token, steps...)
+		if err != nil {
+			t.Fatalf("%q while the Global Shard is down = %v, want success", steps[0].SQL, err)
+		}
+		return res
+	}
+	insertedID := func(res []exec.Result) int64 { return res[len(res)-1].Rows[0][0].AsInt64() }
+	insert := step("INSERT INTO seq_items (v) VALUES (0) RETURNING id")
+
+	if got := insertedID(local(none, step("SET AUTO_INCREMENT ON seq_items (id) = 5"), insert)); got != 6 {
+		t.Errorf("the INSERT after SET AUTO_INCREMENT = 5 got the id %d, want 6", got)
+	}
+	if got := insertedID(shared(none, step("SET AUTO_INCREMENT ON seq_items (id) = "+byQuery), insert)); got != 43 {
+		t.Errorf("the INSERT after SET AUTO_INCREMENT by a subquery got the id %d, want 43", got)
+	}
+	if got := insertedID(shared(none, step("SET AUTO_INCREMENT ON seq_items (id) = "+byLink+" + 10"), insert)); got != 53 {
+		t.Errorf("the INSERT after SET AUTO_INCREMENT by a link got the id %d, want 53", got)
+	}
+
+	// The Adjudicator of the test has no Consumers, so a SEEK CONSUMER runs
+	// up to its commit only: the sequence number -1 fails with
+	// VALUE_OUT_OF_RANGE, and NULL with INVALID_VALUE.
+	seek := func(value string) error {
+		_, err := run(none, step("SEEK CONSUMER cl TO SEQ "+value))
+		return err
+	}
+	down.Store(true)
+	wantReason(t, "SEEK CONSUMER without a SHARED table while the Global Shard is down", seek("-1"), reasons.ValueOutOfRange)
+	for _, lim := range []string{byQuery, byLink} {
+		down.Store(true)
+		if err := seek(lim + " - 43"); !errors.Is(err, errGlobalDown) {
+			t.Errorf("SEEK CONSUMER over %s while the Global Shard is down = %v, want %v", lim, err, errGlobalDown)
+		}
+		down.Store(false)
+		wantReason(t, "SEEK CONSUMER over "+lim, seek(lim+" - 43"), reasons.ValueOutOfRange)
+	}
+
+	// fenceID returns the fence ID of the tenant, from the TENANT_FENCED of
+	// a write without a token.
+	fenceID := func() types.Value {
+		t.Helper()
+		_, err := run(none, step("INSERT INTO items (id, v) VALUES (1, 1)"))
+		e, ok := errors.AsType[*dberr.Error](err)
+		if !ok || e.Reason() != reasons.TenantFenced {
+			t.Fatalf("a write without a token of a fenced tenant = %v, want TENANT_FENCED", err)
+		}
+		return types.UUIDValue(uuid.MustParse(metadataOf(t, e)["fenceId"]))
+	}
+	// The fence ID is NULL, and the statement fails, unless it reads the
+	// value 42.
+	replace := func(lim string) string { return "FENCE TENANT REPLACE CASE WHEN " + lim + " = 42 THEN $p1 END" }
+	if _, err := run(ta, step("FENCE TENANT")); err != nil {
+		t.Fatalf("FENCE TENANT: %v", err)
+	}
+	first := fenceID()
+	local(tb, step("FENCE TENANT REPLACE $p1", first))
+	second := fenceID()
+	shared(ta, step(replace(byQuery), second))
+	third := fenceID()
+	shared(tb, step(replace(byLink), third))
+	if fourth := fenceID(); first.AsUUID() == second.AsUUID() || second.AsUUID() == third.AsUUID() || third.AsUUID() == fourth.AsUUID() {
+		t.Errorf("the fence IDs %v, %v, %v, %v repeat, want a new one after each FENCE TENANT REPLACE", first, second, third, fourth)
 	}
 }

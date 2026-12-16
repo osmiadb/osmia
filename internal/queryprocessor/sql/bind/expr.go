@@ -131,6 +131,10 @@ type Expr struct {
 	additive *additive
 	// constant is the value of a constant, and nil for another expression.
 	constant *types.Value
+	// shortcut is the key that the expression takes from the keys of an
+	// ENFORCED link without the read of the target row, and nil for another
+	// expression.
+	shortcut *keyShortcut
 }
 
 // additive is a chain of one + or one -: x op y.

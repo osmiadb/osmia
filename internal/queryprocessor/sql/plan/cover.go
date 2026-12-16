@@ -8,34 +8,35 @@ import (
 
 // A Sort holds the rows of its input, and counts each row in the working
 // memory of the statement by the size of the rows of the tables that it comes
-// from, as the tables store them. So does the statement for the rows of a
-// subquery whose values it keeps (bind.Subquery.KeepsRows). That size passes
-// up from a Scan through the nodes that give the rows of their inputs as they
-// are or joined, and from the query of a WITH through each WithScan that reads
-// it. A Group gives rows of the values that it computes, with the size of
-// those values. So each scan under a Sort or a kept subquery, up to a Group,
-// gives whole rows, which it reads from the table. Every other scan of a query
-// gives the columns that the statement reads, in Columns: the keys of its read
-// can hold them all, and the scan then reads no row. The scan of the table of
-// an UPDATE or a DELETE, and the scan of a paginated SELECT, hold their rows
-// by that size too, so they are no scan of a query here.
+// from, as the tables store them. That size passes up from a Scan through the
+// nodes that give the rows of their inputs as they are or joined, and from
+// the query of a WITH through each WithScan that reads it. A Group gives rows
+// of the values that it computes, with the size of those values. So each
+// scan under a Sort, up to a Group, gives whole rows, which it reads from the
+// table. Every other scan of a query gives the columns that the statement
+// reads, in Columns: the keys of its read can hold them all, and the scan
+// then reads no row. So does the scan of a subquery whose result the
+// statement keeps, as a fixed IN (<query>) or a fixed subquery that gives
+// one value: the statement holds the values that it keeps by their own size.
+// The scan of the table of an UPDATE or a DELETE, and the scan of a
+// paginated SELECT, hold their rows by that size too, so they are no scan of
+// a query here.
 //
 // A Project that evaluates its items in batches holds the rows of its input
 // too, by their size, until it evaluates them. A scan whose rows reach it
 // through no Group and no Sort is SizedColumns: its rows of Columns count
 // the size of the row in the table, which a .cpart file does not store.
-// So is a scan whose rows reach a Sort or a kept subquery through a node
-// that gives them another size from that size, such as the Project of a
-// WITH or of a part of a UNION: the node counts the bytes of the row in the
-// table, and the file stores the size that a Sort holds the whole row by.
+// So is a scan whose rows reach a Sort through a node that gives them
+// another size from that size, such as the Project of a WITH or of a part
+// of a UNION: the node counts the bytes of the row in the table, and the
+// file stores the size that a Sort holds the whole row by.
 
 // cover sets the Columns of each scan of the queries of the plan p whose rows
 // nothing holds by their size.
 func cover(p Plan) {
 	var subqueries []Node
-	var keepsRows []bool
 	if s, ok := p.(interface{ subplans() *Subplans }); ok {
-		subqueries, keepsRows = s.subplans().Subqueries, s.subplans().keepsRows
+		subqueries = s.subplans().Subqueries
 	}
 	var roots []Node
 	switch p := p.(type) {
@@ -95,11 +96,6 @@ func cover(p Plan) {
 		}
 		for _, in := range n.Inputs() {
 			hold(in, change, seen)
-		}
-	}
-	for i, n := range subqueries {
-		if keepsRows[i] {
-			hold(n, false, map[step]bool{})
 		}
 	}
 	sized := map[*Scan]bool{}

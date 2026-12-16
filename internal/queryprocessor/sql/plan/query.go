@@ -207,15 +207,24 @@ func pagedRoot(q *bind.Query) (Node, *PagePlan) {
 	return &Project{Input: rows, Items: q.Items}, page
 }
 
-// inKeyOrder reports whether the rows of the node rows are in the forward order
-// of order.
+// inKeyOrder reports whether the scan under the node rows gives its rows in
+// the order of order: in the order of its key, or in its reverse, in which
+// it then reads (Scan.Reverse).
 func inKeyOrder(order []bind.SortKey, rows Node) bool {
-	return keyOrderMatch(order, rows, false) == ForwardKeyOrder
+	switch keyOrderMatch(order, rows, false) {
+	case ForwardKeyOrder:
+		return true
+	case ReverseKeyOrder:
+		orderedScan(rows, false).Reverse = true
+		return true
+	case NoKeyOrder:
+	}
+	return false
 }
 
-// keyOrderMatch classifies whether the scan under rows produces rows in
-// ForwardKeyOrder, ReverseKeyOrder, or NoKeyOrder relative to order.
-func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
+// orderedScan returns the scan whose order gives the order of the rows of
+// the node rows, or nil when no scan does.
+func orderedScan(rows Node, paginated bool) *Scan {
 	if f, ok := rows.(*Filter); ok {
 		rows = f.Input
 	}
@@ -224,8 +233,15 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 			rows = j.Items[0].Input
 		}
 	}
-	s, ok := rows.(*Scan)
-	if !ok {
+	s, _ := rows.(*Scan)
+	return s
+}
+
+// keyOrderMatch classifies whether the scan under rows produces rows in
+// ForwardKeyOrder, ReverseKeyOrder, or NoKeyOrder relative to order.
+func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
+	s := orderedScan(rows, paginated)
+	if s == nil {
 		return NoKeyOrder
 	}
 	if s.Bitmap != nil {

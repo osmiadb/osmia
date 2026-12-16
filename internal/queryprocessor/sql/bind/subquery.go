@@ -45,11 +45,6 @@ type Subquery struct {
 	// subquery until the run ends, as ARRAY(<query>) does: the run then
 	// holds each row that it gives in the working memory of the statement.
 	Holds bool
-	// KeepsRows is true when the statement keeps a value of rows of the
-	// subquery until it ends, and counts each of those rows by its size as
-	// its tables store it: a fixed subquery that gives one value, and a
-	// fixed IN (<query>).
-	KeepsRows bool
 	// Optional is true when each place that runs the subquery is inside an
 	// OPTIONAL item: a run that omits the items does not run it.
 	Optional bool
@@ -299,7 +294,6 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 			return nil, err
 		}
 	}
-	q.KeepsRows = q.Fixed()
 	if !one {
 		q.Holds = !q.Fixed()
 	}
@@ -373,7 +367,6 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	if !alike(x.typ, col.Type) {
 		return nil, mismatch(e.Query.At, fmt.Sprintf("%s compares values of the types %s and %s", name, x.typ, col.Type))
 	}
-	q.KeepsRows = q.Fixed()
 	in := q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
 		a, err := x.eval(row, env)
 		if err != nil {

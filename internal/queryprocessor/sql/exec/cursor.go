@@ -37,22 +37,42 @@ type cursor struct {
 	busy bool
 }
 
-// cursorTxn is the Txn whose Scan reads through the cursor c.
+// cursorTxn is the Txn whose reads of ranges read through the cursor c.
 type cursorTxn struct {
 	Txn
 	c txn.ReadCursor
 }
 
-// Scan calls fn with each key from lower up to upper and its value, as the
-// Scan of the Txn does, through the cursor.
+// Scan records the read of the range from lower up to upper, as the Scan of
+// the Txn does, and calls fn with each key of the range and its value,
+// through the cursor.
 func (t *cursorTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return t.c.Scan(src, lower, upper, fn)
+	if err := t.RecordReadRange(src, lower, upper); err != nil {
+		return err
+	}
+	return t.c.LookupRange(lower, upper, fn)
 }
 
-// ScanReverse calls fn with each key from lower up to upper and its value, in
-// reverse key order, through the cursor.
+// ScanReverse records the read of the range, as Scan does, and calls fn with
+// each key of the range and its value in reverse key order, through the
+// cursor.
 func (t *cursorTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return t.c.ScanReverse(src, lower, upper, fn)
+	if err := t.RecordReadRange(src, lower, upper); err != nil {
+		return err
+	}
+	return t.c.LookupRangeReverse(lower, upper, fn)
+}
+
+// LookupRange calls fn with each key from lower up to upper and its value,
+// through the cursor, and records no read.
+func (t *cursorTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return t.c.LookupRange(lower, upper, fn)
+}
+
+// LookupRangeReverse calls fn with each key from lower up to upper and its
+// value, in reverse key order, through the cursor, and records no read.
+func (t *cursorTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return t.c.LookupRangeReverse(lower, upper, fn)
 }
 
 // pathCursor is the key of the cursor of the path with an Index in the

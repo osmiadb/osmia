@@ -417,11 +417,12 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 				return &access.BitmapExpr{Kind: scanplan.BitmapLink, Link: le}, nil
 			}
 			le.TargetUnique = &access.UniqueTargetPred{
-				Range:   kr.rng,
-				Source:  tu.Source,
-				Empty:   kr.empty,
-				Unknown: kr.unknown,
-				IsNull:  tu.IsNull,
+				Range:     kr.rng,
+				Source:    tu.Source,
+				Empty:     kr.empty,
+				Unknown:   kr.unknown,
+				NullFalse: kr.nullFalse,
+				IsNull:    tu.IsNull,
 			}
 		}
 		return &access.BitmapExpr{Kind: scanplan.BitmapLink, Link: le}, nil
@@ -792,7 +793,11 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 	if err != nil {
 		return err
 	}
-	return access.Scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row access.Row, size int) (bool, error) {
+	scan := access.Scan
+	if s.Reverse {
+		scan = access.ScanReverse
+	}
+	return scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.ColumnsIn(env), s, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err

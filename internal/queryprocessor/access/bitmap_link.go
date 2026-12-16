@@ -17,13 +17,17 @@ import (
 
 // UniqueTargetPred evaluates a predicate on a 0-bitmap-index target table using
 // a UNIQUE constraint, yielding exact matching target PK tuples directly.
+// NullFalse is true for a condition IN (...) or IN (<query>) with no value,
+// which is FALSE on every row, also on a row whose column is NULL: Empty is
+// then true too.
 type UniqueTargetPred struct {
-	Range   Range
-	Source  catalog.ReadSource
-	Empty   bool
-	Unknown bool
-	IsNull  bool
-	AllRows bool
+	Range     Range
+	Source    catalog.ReadSource
+	Empty     bool
+	Unknown   bool
+	NullFalse bool
+	IsNull    bool
+	AllRows   bool
 }
 
 // BitmapLinkExpr describes a cross-link predicate along a chain of one or more
@@ -42,8 +46,42 @@ type AdaptiveLinkPred struct {
 	Not  bool
 }
 
+// unsetMatches reports whether p holds for a row whose link at a hop is
+// unset, whose target reads NULL in each column: IS NULL holds for it, and
+// so does NOT of a predicate that is FALSE on NULL (falseOnUnset).
+func (p AdaptiveLinkPred) unsetMatches() bool {
+	if p.Not {
+		return p.Link.falseOnUnset()
+	}
+	return p.Link.IsNull
+}
+
+// falseOnUnset reports whether the predicate of le is FALSE on a row whose
+// link is unset: its target has NULL in each column, and a condition IN
+// (...) or IN (<query>) with no value is FALSE on it.
+func (le *BitmapLinkExpr) falseOnUnset() bool {
+	if le.TargetUnique != nil {
+		return le.TargetUnique.NullFalse
+	}
+	return le.TargetExpr != nil && le.TargetExpr.falseOnNull()
+}
+
+// falseOnNull reports whether e is FALSE on a row with NULL in each column:
+// a condition IN (...) or IN (<query>) with no value, and an AND that holds
+// one.
+func (e *BitmapExpr) falseOnNull() bool {
+	if e.Kind == scanplan.BitmapAnd {
+		return slices.ContainsFunc(e.Children, (*BitmapExpr).falseOnNull)
+	}
+	empty := e.Kind == scanplan.BitmapIn && len(e.Values) == 0 || e.Kind == scanplan.BitmapUnique && e.KeyEmpty
+	return empty && !e.NullUnknown
+}
+
 // evalLink evaluates a single- or multi-hop BitmapLinkExpr into a 3-valued
 // (trueBM, falseBM) pair on ev.t using pull-back from the final target table.
+// A row whose link at a hop is unset reads NULL from the target: it is in
+// the true rows for IS NULL, and in the false rows for a predicate that is
+// FALSE on NULL (falseOnUnset).
 func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
 	if le == nil || len(le.Hops) == 0 {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapLink on table %d: empty hop chain", ev.t.Def.ID)
@@ -135,6 +173,16 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 					hopScope.Release()
 				}
 				return bitmapEvalPair{}, err
+			}
+			if hop.Nullable && le.falseOnUnset() {
+				if err := unionUnsetLinkRows(ev.tx, ev.acct, hop, hopFalse, &ev.scannedBytes); err != nil {
+					hopTrue.release()
+					hopFalse.release()
+					if i > 0 {
+						hopScope.Release()
+					}
+					return bitmapEvalPair{}, err
+				}
 			}
 		}
 		if i == 0 {
@@ -305,12 +353,18 @@ func evalUniqueTargetPKs(tx ReverseTxn, acct, scope *account.Statement, target T
 		}
 	}
 
-	if needFalse && !pred.Unknown {
+	if needFalse && (!pred.Unknown || pred.NullFalse) {
 		nonNull, err := e.between(nil, nil, nil)
 		if err != nil {
 			return nil, nil, err
 		}
 		falseSeen := map[string]struct{}{}
+		if pred.NullFalse {
+			// The condition is FALSE on every row: the entries of NULL too.
+			if nonNull, err = e.span(nil); err != nil {
+				return nil, nil, err
+			}
+		}
 		if pred.IsNull || pred.Empty {
 			if err := scanSpanPKs(nonNull, falseSeen, &falsePKs); err != nil {
 				return nil, nil, err
@@ -828,19 +882,21 @@ type lazyLinkProbe struct {
 	hops         []scanplan.LinkHop[Table, catalog.ReadSource]
 	targetBM     *trackedBitmap
 	uniqueKeySet map[string]struct{}
-	isNull       bool
-	not          bool
-	scope        *account.Statement
-	originKT     keyspace.Tenant
-	tenantVal    types.Value
-	targetKTs    []keyspace.Tenant
-	colSpecs     []bitmapIndexSpec
-	midMemo      []map[string][]types.Value
-	finalMemo    map[string]bool
+	// unset is the result of the probe for a row whose link at a hop is
+	// unset (AdaptiveLinkPred.unsetMatches).
+	unset     bool
+	not       bool
+	scope     *account.Statement
+	originKT  keyspace.Tenant
+	tenantVal types.Value
+	targetKTs []keyspace.Tenant
+	colSpecs  []bitmapIndexSpec
+	midMemo   []map[string][]types.Value
+	finalMemo map[string]bool
 }
 
-func newLazyLinkUniqueProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], uniquePKs [][]types.Value, isNull, not bool) (*lazyLinkProbe, error) {
-	p, err := newLazyLinkProbe(scope, hops, nil, isNull, not)
+func newLazyLinkUniqueProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], uniquePKs [][]types.Value, unset, not bool) (*lazyLinkProbe, error) {
+	p, err := newLazyLinkProbe(scope, hops, nil, unset, not)
 	if err != nil {
 		return nil, err
 	}
@@ -933,7 +989,7 @@ func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop scanpla
 	return out, nil
 }
 
-func newLazyLinkProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], targetBM *trackedBitmap, isNull, not bool) (*lazyLinkProbe, error) {
+func newLazyLinkProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, catalog.ReadSource], targetBM *trackedBitmap, unset, not bool) (*lazyLinkProbe, error) {
 	origin := hops[0].Origin
 	originKT, err := keyTenant(origin.Def, origin.Tenant)
 	if err != nil {
@@ -971,7 +1027,7 @@ func newLazyLinkProbe(scope *account.Statement, hops []scanplan.LinkHop[Table, c
 	return &lazyLinkProbe{
 		hops:      hops,
 		targetBM:  targetBM,
-		isNull:    isNull,
+		unset:     unset,
 		not:       not,
 		scope:     scope,
 		originKT:  originKT,
@@ -1045,7 +1101,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			vals[i] = *knownFirstVal
 			knownFirstVal = nil
 			if vals[i].IsNull() {
-				return p.isNull && !p.not, nil
+				return p.unset, nil
 			}
 			continue
 		}
@@ -1105,7 +1161,7 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			return false, err
 		}
 		if v.IsNull() {
-			return p.isNull && !p.not, nil
+			return p.unset, nil
 		}
 		vals[i] = v
 	}
@@ -1119,7 +1175,7 @@ func (p *lazyLinkProbe) probeRowValues(tx ReverseTxn, acct *account.Statement, r
 	for i, col := range hop0.Cols {
 		v := rowVals[col.ColPos]
 		if v.IsNull() {
-			return p.isNull && !p.not, nil
+			return p.unset, nil
 		}
 		vals[i] = v
 	}
@@ -1129,7 +1185,7 @@ func (p *lazyLinkProbe) probeRowValues(tx ReverseTxn, acct *account.Statement, r
 func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement, curVals []types.Value, scannedBytes *int64) (bool, error) {
 	for _, v := range curVals {
 		if v.IsNull() {
-			return p.isNull && !p.not, nil
+			return p.unset, nil
 		}
 	}
 	// Follow intermediate hops 0..len(hops)-2 via memoized target row reads.
@@ -1171,7 +1227,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 		}
 		for _, v := range nextVals {
 			if v.IsNull() {
-				return p.isNull && !p.not, nil
+				return p.unset, nil
 			}
 		}
 		curVals = nextVals
@@ -1295,7 +1351,7 @@ func prepareAdaptiveLinks(tx ReverseTxn, acct, scope *account.Statement, t Table
 			if pred.Not {
 				pks = falsePKs
 			}
-			if len(pks) == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 				cleanupEvals()
 				st.release()
 				st.empty = true
@@ -1318,7 +1374,7 @@ func prepareAdaptiveLinks(tx ReverseTxn, acct, scope *account.Statement, t Table
 		if bm != nil {
 			card = bm.bm.Cardinality()
 		}
-		if card == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+		if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 			bm.release()
 			cleanupEvals()
 			st.release()
@@ -1350,7 +1406,7 @@ func prepareAdaptiveLinks(tx ReverseTxn, acct, scope *account.Statement, t Table
 			}
 		}
 		if pullBack {
-			pulled, err := pullBackChainFromTarget(tx, acct, scope, el.pred.Link.Hops, el.targetBM, el.uniquePKs, el.pred.Link.IsNull && !el.pred.Not, &st.scannedBytes)
+			pulled, err := pullBackChainFromTarget(tx, acct, scope, el.pred.Link.Hops, el.targetBM, el.uniquePKs, el.pred.unsetMatches(), &st.scannedBytes)
 			el.targetBM.release()
 			evals[idx].targetBM = nil
 			if err != nil {
@@ -1380,7 +1436,7 @@ func prepareAdaptiveLinks(tx ReverseTxn, acct, scope *account.Statement, t Table
 
 		// |B_local| < |B_target| (or no local filter and |B_target| > pull limit):
 		// keep targetBM as a lazy memoized probe.
-		probe, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.Link.IsNull, el.pred.Not)
+		probe, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.unsetMatches(), el.pred.Not)
 		evals[idx].targetBM = nil
 		if err != nil {
 			el.targetBM.release()
@@ -1479,11 +1535,11 @@ func prepareNoBitmapLazyProbes(tx ReverseTxn, acct, scope *account.Statement, la
 			if pred.Not {
 				pks = falsePKs
 			}
-			if len(pks) == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 				cleanup()
 				return nil, true, nil
 			}
-			p, err := newLazyLinkUniqueProbe(scope, pred.Link.Hops, pks, pred.Link.IsNull, pred.Not)
+			p, err := newLazyLinkUniqueProbe(scope, pred.Link.Hops, pks, pred.unsetMatches(), pred.Not)
 			if err != nil {
 				cleanup()
 				return nil, false, err
@@ -1507,12 +1563,12 @@ func prepareNoBitmapLazyProbes(tx ReverseTxn, acct, scope *account.Statement, la
 		if bm != nil {
 			card = bm.bm.Cardinality()
 		}
-		if card == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+		if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 			bm.release()
 			cleanup()
 			return nil, true, nil
 		}
-		p, err := newLazyLinkProbe(scope, pred.Link.Hops, bm, pred.Link.IsNull, pred.Not)
+		p, err := newLazyLinkProbe(scope, pred.Link.Hops, bm, pred.unsetMatches(), pred.Not)
 		if err != nil {
 			bm.release()
 			cleanup()

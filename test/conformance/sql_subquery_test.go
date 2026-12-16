@@ -261,9 +261,10 @@ func TestASubqueryFailsOnlyWhereItRuns(t *testing.T) {
 
 // A subquery reads each table in the range that its conditions narrow, as a
 // query does, and its conditions can read the row of the query around it:
-// the subquery then reads a range for each such row. A batch conflicts
-// when a later commit wrote into one of the ranges that it read, and does
-// not conflict when the commit wrote only outside them.
+// the subquery then reads a range for each such row. EXISTS stops at the
+// first row, and reads its range up to that row. A batch conflicts when a
+// later commit wrote into one of the ranges that it read, and does not
+// conflict when the commit wrote only outside them.
 func TestASubqueryConflictsOnTheRangesThatTheRowsAroundItNarrow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -291,11 +292,17 @@ func TestASubqueryConflictsOnTheRangesThatTheRowsAroundItNarrow(t *testing.T) {
 			log := int64(0)
 			for _, cc := range []conflictCase{
 				{
-					name:     "EXISTS for each order, and an insert of a line of an order that it read",
+					name:     "EXISTS for each order, and an insert of a line of an order before the line that it read",
 					a:        sqlBatch(exists),
-					b:        sqlBatch("INSERT INTO lines (order_id, n) VALUES (2, 2)"),
+					b:        sqlBatch("INSERT INTO lines (order_id, n) VALUES (2, 0)"),
 					conflict: true,
 					check:    wantSelect(1, 2),
+				},
+				{
+					name:  "EXISTS for each order, and an insert of a line of an order after the line that it read",
+					a:     sqlBatch(exists),
+					b:     sqlBatch("INSERT INTO lines (order_id, n) VALUES (2, 2)"),
+					check: wantSelect(1, 2),
 				},
 				{
 					name:  "EXISTS for each order, and an insert of a line of an order that the table of the orders does not have",
@@ -404,5 +411,41 @@ func TestTheValuesThatAStatementKeepsOfASubqueryCountInTheWorkingMemory(t *testi
 		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', 30<<20)))
 		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 2, 'b', 30<<20)))
 		admin.batch(t, sqlStep(sqlRepeatInsert("blobs", "id", "body", 3, 'c', 6<<20)))
+	})
+}
+
+// IN with a subquery that has no row is FALSE, also when X is NULL. A path
+// through a LINK that is not set, and a column of the target that is NULL,
+// read NULL, so NOT (s.t.u IN (<query>)) is TRUE on each row when the query
+// has no row: alone, beside another condition, and inside NOT with another
+// condition.
+func TestNotInAnEmptySubqueryKeepsTheRowsWhosePathIsNull(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE targets (id INT64, u Nullable(INT64), PRIMARY KEY (id), INDEX (u))"),
+				sqlStep("CREATE TABLE sources (id INT64, tid Nullable(INT64), PRIMARY KEY (id), LINK t (tid) TO targets ENFORCED, INDEX (tid))"),
+				sqlStep("CREATE TABLE empties (id INT64, u Nullable(INT64), PRIMARY KEY (id))"),
+			)
+			cl.batch(t,
+				sqlStep("INSERT INTO targets (id, u) VALUES (1, 10), (2, NULL)"),
+				sqlStep("INSERT INTO sources (id, tid) VALUES (1, 1), (2, 2), (3, NULL)"),
+			)
+			id := cols("id", "INT64")
+			for _, where := range []string{
+				"NOT (s.t.u IN (SELECT e.u FROM empties AS e))",
+				"NOT (s.t.u IN (SELECT e.u FROM empties AS e)) AND s.id > 0",
+				"NOT (s.t.u IN (SELECT e.u FROM empties AS e) AND s.id > 0)",
+			} {
+				cl.checkBoth(t, "SELECT s.id FROM sources AS s WHERE "+where, nil, id, int64Rows(1, 2, 3), false)
+			}
+			cl.checkBoth(t, "SELECT s.id FROM sources AS s WHERE s.t.u IN (SELECT e.u FROM empties AS e)", nil, id, nil, false)
+		},
 	})
 }

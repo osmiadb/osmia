@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -40,27 +38,6 @@ func (m *pageMemTxn) Lookup(key []byte) ([]byte, bool, error) {
 func (m *pageMemTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	m.recordedRanges = append(m.recordedRanges, [2][]byte{bytes.Clone(lower), bytes.Clone(upper)})
 	return m.LookupRangeReverse(lower, upper, fn)
-}
-
-func (m *pageMemTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	return m.Scan(nil, lower, upper, fn)
-}
-
-func (m *pageMemTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	var in []string
-	for k := range m.keys {
-		if k >= string(lower) && (upper == nil || k < string(upper)) {
-			in = append(in, k)
-		}
-	}
-	slices.Sort(in)
-	for i := len(in) - 1; i >= 0; i-- {
-		k := in[i]
-		if err := fn([]byte(k), m.keys[k]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (m *pageMemTxn) RecordReadRange(_ catalog.ReadSource, lower, upper []byte) error {
@@ -115,7 +92,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 	}
 
 	var pkIDs []int64
-	if err := ScanReverse(tx, acct, tbl, Range{}, nil, func(row Row, _ int) (bool, error) {
+	if err := ScanReverse(tx, acct, tbl, Range{}, nil, nil, func(row Row, _ int) (bool, error) {
 		pkIDs = append(pkIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -127,7 +104,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 
 	var uniqIDs []int64
 	uniqKey := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}
-	if err := ScanReverse(tx, acct, tbl, Range{Key: uniqKey}, nil, func(row Row, _ int) (bool, error) {
+	if err := ScanReverse(tx, acct, tbl, Range{Key: uniqKey}, nil, nil, func(row Row, _ int) (bool, error) {
 		uniqIDs = append(uniqIDs, row.Values[0].AsInt64())
 		return true, nil
 	}); err != nil {
@@ -218,8 +195,4 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	if bytes.Compare(entryKeyFor(3), rng[1]) < 0 {
 		t.Fatalf("entry key 3 (beyond lookahead) is inside recorded OCC range")
 	}
-}
-
-func (*pageMemTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
-	return nil
 }

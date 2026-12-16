@@ -94,7 +94,9 @@ const lines = "SELECT o.id, ARRAY(SELECT l.n FROM l WHERE l.oid = o.id ORDER BY 
 // The lines of an order are read only for an order that WHERE keeps: the
 // record of the reads has no range of the lines of an order that WHERE
 // removed. A term of WHERE with a subquery reads the lines of each order
-// for which the terms before it are TRUE.
+// for which the terms before it are TRUE. EXISTS reads the lines of an order
+// up to its first line, and ARRAY reads them all: two reads for an order
+// with a line that both read.
 func TestASubqueryReadsNothingForARowThatWhereRemoves(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	ordersAndLines(t, l)
@@ -108,7 +110,7 @@ func TestASubqueryReadsNothingForARowThatWhereRemoves(t *testing.T) {
 		{lines, 4, 5},
 		{lines + " WHERE o.x <> 0", 2, 3},
 		{lines + " WHERE o.x <> 0 AND EXISTS (SELECT 1 FROM l WHERE l.oid = o.id AND l.n > 1)", 1, 4},
-		{lines + " WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id) AND o.x <> 0", 2, 5},
+		{lines + " WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id) AND o.x <> 0", 2, 7},
 		{lines + " WHERE o.x <> 0 OR EXISTS (SELECT 1 FROM l WHERE l.oid = o.id AND l.n > 5)", 2, 5},
 	} {
 		rows, reads := runCounted(t, tx, i, c.sql)

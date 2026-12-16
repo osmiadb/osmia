@@ -536,11 +536,11 @@ func (mc *multiCursor) scannerFor(sn *shardSnap) (scanner, error) {
 	return vc, nil
 }
 
-func (mc *multiCursor) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mc *multiCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	return mc.mv.scanWith(lower, upper, fn, mc.scannerFor)
 }
 
-func (mc *multiCursor) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mc *multiCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	return mc.mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (reverseScanner, error) {
 		sc, err := mc.scannerFor(sn)
 		if err != nil {

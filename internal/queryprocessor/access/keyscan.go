@@ -193,10 +193,11 @@ func (e *entryKeys) cursorValues(values []types.Value, entryVals []keyspace.Entr
 }
 
 // scanEntries reads the rows of t in the ranges of r, a range of the
-// entries of a unique constraint, as Scan does, with the columns cols. It
-// passes each entry through acct, as a turn of the loop over the entries. The
-// reads of the entries and of the rows have the source src.
-func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+// entries of a unique constraint, as Scan does, with the columns cols, in
+// the reverse order when reverse is true. It passes each entry through acct,
+// as a turn of the loop over the entries. The reads of the entries and of
+// the rows have the source src.
+func scanEntries(tx ReverseTxn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
 	e, err := t.entryKeysOf(r.Key)
 	if err != nil {
 		return err
@@ -205,7 +206,7 @@ func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, 
 	if err != nil {
 		return err
 	}
-	return scanKeys(tx, acct, t, r, src, func(key, _ []byte) (bool, error) {
+	return scanKeys(tx, acct, t, r, src, reverse, func(key, _ []byte) (bool, error) {
 		if err := acct.Pass(len(key)); err != nil {
 			return false, err
 		}
@@ -215,34 +216,6 @@ func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, 
 				return false, err
 			}
 			return fn(row, len(key))
-		}
-		rowKey, err := e.rowKey(key)
-		if err != nil {
-			return false, err
-		}
-		value, found, err := tx.Get(src, rowKey)
-		if err != nil {
-			return false, err
-		}
-		if !found {
-			return false, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
-		}
-		values, rowID, err := t.DecodeRowWithID(rowKey, value)
-		if err != nil {
-			return false, err
-		}
-		return fn(Row{Values: values, key: rowKey, rowID: rowID}, len(rowKey)+len(value))
-	})
-}
-
-func scanEntriesReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
-	e, err := t.entryKeysOf(r.Key)
-	if err != nil {
-		return err
-	}
-	return scanKeysReverse(tx, acct, t, r, src, func(key, _ []byte) (bool, error) {
-		if err := acct.Pass(len(key)); err != nil {
-			return false, err
 		}
 		rowKey, err := e.rowKey(key)
 		if err != nil {

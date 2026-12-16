@@ -14,6 +14,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	internalv1 "github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -169,6 +170,36 @@ func (m *memTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { r
 
 func (m *memTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return m.scan(lower, upper, fn)
+}
+
+func (m *memTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	return m.LookupRangeReverse(lower, upper, fn)
+}
+
+func (m *memTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return m.scan(lower, upper, fn)
+}
+
+func (m *memTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	var in []string
+	for k := range m.keys {
+		if k >= string(lower) && (upper == nil || k < string(upper)) {
+			in = append(in, k)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(in)))
+	for _, k := range in {
+		if err := fn([]byte(k), m.keys[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *memTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
+func (m *memTxn) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
+func (m *memTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
+	return nil
 }
 
 // get returns the value at key.

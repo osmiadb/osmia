@@ -650,16 +650,16 @@ func TestLookupRangeReadsAsScanAndRecordsNoRead(t *testing.T) {
 	wantReason(t, "a LookupRange after the check", err, reasons.SnapshotExpired)
 }
 
-// A Cursor of a transaction reads each range as Scan reads it: the writes of
-// the transaction over its snapshot, and the record of the read of the
-// range with its source. It reads the snapshot through one Cursor of the snapshot, which
-// its Close closes. After the transaction held its snapshot past the limit,
-// it fails as Scan does.
-func TestACursorReadsAsScan(t *testing.T) {
+// A Cursor of a transaction reads each range as LookupRange reads it: the
+// writes of the transaction over its snapshot, with no record of a read, in
+// the order of the keys and in its reverse. It reads the snapshot through
+// one Cursor of the snapshot, which its Close closes. After the transaction
+// held its snapshot past the limit, it fails as LookupRange does.
+func TestACursorReadsAsLookupRange(t *testing.T) {
 	s := newSnapshot(1, "a", "1", "b", "2", "c", "3", "d", "4")
-	scanned := New(s, &counter{}, request(t))
+	looked := New(s, &counter{}, request(t))
 	cursed := New(s, &counter{}, request(t))
-	for _, tx := range []*Tx{scanned, cursed} {
+	for _, tx := range []*Tx{looked, cursed} {
 		tx.Put([]byte("bb"), []byte("5"))
 		tx.Delete([]byte("c"))
 		tx.Put([]byte("a"), []byte("6"))
@@ -668,17 +668,16 @@ func TestACursorReadsAsScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := &namedSource{table: "t"}
 	ranges := [][2]string{{"a", "c"}, {"c", "e"}, {"a", "b"}, {"bb", ""}}
 	for _, r := range ranges {
-		read := func(scan func(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error) []string {
+		read := func(scan func(lower, upper []byte, fn func(key, value []byte) error) error) []string {
 			t.Helper()
 			var upper []byte
 			if r[1] != "" {
 				upper = []byte(r[1])
 			}
 			var got []string
-			if err := scan(src, []byte(r[0]), upper, func(key, value []byte) error {
+			if err := scan([]byte(r[0]), upper, func(key, value []byte) error {
 				got = append(got, string(key)+"="+string(value))
 				return nil
 			}); err != nil {
@@ -686,22 +685,25 @@ func TestACursorReadsAsScan(t *testing.T) {
 			}
 			return got
 		}
-		if got, want := read(c.Scan), read(scanned.Scan); !slices.Equal(got, want) {
-			t.Errorf("the cursor reads %q in [%q, %q), want %q as Scan", got, r[0], r[1], want)
+		if got, want := read(c.LookupRange), read(looked.LookupRange); !slices.Equal(got, want) {
+			t.Errorf("the cursor reads %q in [%q, %q), want %q as LookupRange", got, r[0], r[1], want)
+		}
+		if got, want := read(c.LookupRangeReverse), read(looked.LookupRangeReverse); !slices.Equal(got, want) {
+			t.Errorf("the cursor reads %q in [%q, %q) in reverse, want %q as LookupRangeReverse", got, r[0], r[1], want)
 		}
 	}
-	if !reflect.DeepEqual(cursed.Reads(), scanned.Reads()) {
-		t.Errorf("the cursor records the reads %v, want %v as Scan", cursed.Reads(), scanned.Reads())
+	if reads := cursed.Reads(); len(reads) != 0 {
+		t.Errorf("the cursor records the reads %v, want none", reads)
 	}
 	s.expired = dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
-	err = c.Scan(src, []byte("a"), nil, func(_, _ []byte) error { return nil })
+	err = c.LookupRange([]byte("a"), nil, func(_, _ []byte) error { return nil })
 	wantReason(t, "a read of the cursor after the expiry", err, reasons.SnapshotExpired)
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 	sc := c.(*txCursor).state.c.(*memCursor)
-	if sc.scans != len(ranges) || sc.closes != 1 {
-		t.Errorf("the cursor of the snapshot read %d ranges and closed %d times, want %d and 1", sc.scans, sc.closes, len(ranges))
+	if sc.scans != 2*len(ranges) || sc.closes != 1 {
+		t.Errorf("the cursor of the snapshot read %d ranges and closed %d times, want %d and 1", sc.scans, sc.closes, 2*len(ranges))
 	}
 }
 

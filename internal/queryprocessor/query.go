@@ -586,9 +586,9 @@ func (c *queryCursor) cursorFor(shared bool, v View) (txn.Cursor, error) {
 	return c.sharedC, nil
 }
 
-// Scan calls fn with each key from lower up to upper and its value, as
-// queryRead.Scan does.
-func (c *queryCursor) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+// LookupRange calls fn with each key from lower up to upper and its value,
+// as queryRead.Scan does.
+func (c *queryCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := c.q.isSharedKey(lower)
 	if err != nil {
 		return err
@@ -596,9 +596,9 @@ func (c *queryCursor) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(ke
 	return c.q.chunks(shared, lower, upper, fn, func(v View) (scanner, error) { return c.cursorFor(shared, v) })
 }
 
-// ScanReverse calls fn with each key from lower up to upper and its value, in
-// reverse key order, as queryRead.ScanReverse does.
-func (c *queryCursor) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+// LookupRangeReverse calls fn with each key from lower up to upper and its
+// value, in reverse key order, as queryRead.ScanReverse does.
+func (c *queryCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := c.q.isSharedKey(lower)
 	if err != nil {
 		return err

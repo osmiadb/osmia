@@ -741,20 +741,20 @@ func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID ui
 	return t.reads.reverseRows(t.step, src, prefix, rows, shared)
 }
 
-// ReadCursor reads ranges one after another, each as the Scan of a
-// transaction reads it, through one Cursor of the state. The statement that
-// opened it closes it before it ends.
+// ReadCursor reads ranges one after another, each as the LookupRange or
+// the LookupRangeReverse of a transaction reads it, through one Cursor of
+// the state: it records no read. The statement that opened it closes it
+// before it ends.
 type ReadCursor interface {
-	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
-	ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
+	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
+	LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error
 	Close() error
 }
 
-// Cursor returns a ReadCursor whose reads are reads of t, as Scan makes
-// them: each read fails at once when t failed before, records its range
-// with its source, and reads the writes of t over the snapshot. It reads the
-// snapshot through one Cursor of the snapshot. The caller closes it before
-// t ends.
+// Cursor returns a ReadCursor whose reads are reads of t, as LookupRange
+// makes them: each read fails at once when t failed before, and reads the
+// writes of t over the snapshot. It reads the snapshot through one Cursor of
+// the snapshot. The caller closes it before t ends.
 func (t *Tx) Cursor() (ReadCursor, error) {
 	c, err := t.snapshot.Cursor()
 	if err != nil {
@@ -781,7 +781,7 @@ func (c *txCursor) sharedCursor() (Cursor, error) {
 	return c.shared, nil
 }
 
-func (c *txCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *txCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
 	if err := t.Failed(); err != nil {
 		return err
@@ -791,22 +791,16 @@ func (c *txCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key
 		return err
 	}
 	if shared {
-		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
-			return err
-		}
 		sc, err := c.sharedCursor()
 		if err != nil {
 			return err
 		}
 		return sc.Scan(lower, upper, fn)
 	}
-	if err := t.reads.span(t.step, src, lower, upper); err != nil {
-		return err
-	}
 	return writesOver{t: t, state: c.state}.Scan(lower, upper, fn)
 }
 
-func (c *txCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *txCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
 	if err := t.Failed(); err != nil {
 		return err
@@ -816,17 +810,11 @@ func (c *txCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn f
 		return err
 	}
 	if shared {
-		if err := t.reads.spanShared(t.step, src, lower, upper); err != nil {
-			return err
-		}
 		sc, err := c.sharedCursor()
 		if err != nil {
 			return err
 		}
 		return sc.ScanReverse(lower, upper, fn)
-	}
-	if err := t.reads.span(t.step, src, lower, upper); err != nil {
-		return err
 	}
 	return writesOver{t: t, state: c.state}.ScanReverse(c.state, lower, upper, fn)
 }

@@ -244,11 +244,11 @@ type pageTestCursor struct {
 func (c *pageTestCursor) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return c.m.Get(src, key)
 }
-func (c *pageTestCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.m.Scan(src, lower, upper, fn)
+func (c *pageTestCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.m.LookupRange(lower, upper, fn)
 }
-func (c *pageTestCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.m.ScanReverse(src, lower, upper, fn)
+func (c *pageTestCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.m.LookupRangeReverse(lower, upper, fn)
 }
 func (c *pageTestCursor) Lookup(key []byte) ([]byte, bool, error) {
 	return c.m.Lookup(key)

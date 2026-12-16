@@ -531,8 +531,8 @@ func keyBound(t types.Type, b scanplan.Bound[types.Value], upper bool) (out scan
 	return scanplan.Bound[types.Value]{}, false, positive
 }
 
-// errRecorded stops the read of a range of a scan at its first key: the
-// read only records the range.
+// errRecorded stops the read of a range of a scan: the read records the
+// part of the range that it read.
 var errRecorded = errors.New("the range is recorded")
 
 // Scan reads the rows of t in the ranges of r through tx, and calls fn with
@@ -545,26 +545,47 @@ var errRecorded = errors.New("the range is recorded")
 // reads by a unique constraint or an index, Scan reads the entries in the
 // ranges, and each row of an entry by its primary key, in the order of the
 // entries: a read of a multi-valued index passes each row once. The row has
-// no value to write. fn returns false to stop the scan. The scan still adds
-// each range of r to the reads of tx: the reads of a scan are its ranges,
-// whichever rows it passed, and the key of each row that it read through
-// an entry. Scan stops at the first error of fn, and returns it. It reads
-// no range that holds no row.
+// no value to write. fn returns false to stop the scan. Scan stops at the
+// first error of fn, and returns it. It reads no range that holds no row.
+//
+// The reads of the scan are the keys that it read: each range of r that it
+// read to its end, and the part of the range in which fn stopped it from the
+// start of the range up to and including the key that fn stopped at, with
+// the key of each row that it read through an entry. So it adds no range of
+// r after that key to the reads of tx, and a later write of a key past it
+// does not conflict with the scan.
 //
 // cols holds the positions of the columns that fn reads, or is nil for every
 // column. When r reads by a unique constraint whose entries hold each of
 // them, the scan reads no row: a row holds the values of cols that its entry
 // holds and NULL in each other column, its size is the size of the key of the
-// entry, and the reads of the scan are the ranges of r alone (cover.go).
+// entry, and the reads of the scan are the keys of the entries alone
+// (cover.go).
 //
 // The scan passes each range after the first through the account acct, as
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
-func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+func Scan(tx ReverseTxn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+	return scanRows(tx, acct, t, r, cols, src, false, fn)
+}
+
+// ScanReverse reads the rows of t in the ranges of r through tx as Scan
+// does, in the reverse order: the ranges in the reverse order of the keys,
+// and the keys of each range from its end. The reads of the scan are those
+// of Scan, with the part of the range in which fn stopped it from the key
+// that fn stopped at up to the end of the range. A scan of every tenant of
+// t calls Keep only for the tenants of r.Tenants.Keys.
+func ScanReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+	return scanRows(tx, acct, t, r, cols, src, true, fn)
+}
+
+// scanRows reads the rows of t in the ranges of r through tx as Scan does,
+// in the reverse order when reverse is true.
+func scanRows(tx ReverseTxn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, reverse bool, fn func(row Row, size int) (bool, error)) error {
 	if r.Key.Kind != catalog.PrimaryKeyKind {
-		return scanEntries(tx, acct, t, r, cols, src, fn)
+		return scanEntries(tx, acct, t, r, cols, src, reverse, fn)
 	}
-	return scanKeys(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
+	return scanKeys(tx, acct, t, r, src, reverse, func(key, value []byte) (bool, error) {
 		values, rowID, err := t.DecodeRowWithID(key, value)
 		if err != nil {
 			return false, err
@@ -574,38 +595,74 @@ func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src cat
 }
 
 // scanKeys reads the keys of the ranges of r in t through tx, and calls fn
-// with each key and its value, as Scan does with each row. fn returns false
-// to stop the scan, which still adds each range of r to the reads of tx,
-// with the source src.
-func scanKeys(tx Txn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
-	if t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
+// with each key and its value, as Scan does with each row, in the reverse
+// order when reverse is true. fn returns false to stop the scan. The scan
+// adds the keys that it read to the reads of tx, with the source src, as
+// Scan does.
+func scanKeys(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, reverse bool, fn func(key, value []byte) (bool, error)) error {
+	if !reverse && t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
 		return scanKept(tx, acct, t, r.Tenants.Keep, src, fn)
 	}
-	more, n := true, 0
-	return r.ranges(t, acct, func(s keyspace.Span) error {
+	n := 0
+	err := r.rangesOrder(t, acct, reverse, func(s keyspace.Span) error {
 		if n++; n > 1 {
 			if err := acct.Pass(len(s.Start) + len(s.End)); err != nil {
 				return err
 			}
 		}
-		if !more {
-			if err := tx.Scan(src, s.Start, s.End, func([]byte, []byte) error { return errRecorded }); !errors.Is(err, errRecorded) {
-				return err
-			}
-			return nil
-		}
-		err := tx.Scan(src, s.Start, s.End, func(key, value []byte) error {
-			var err error
-			if more, err = fn(key, value); err == nil && !more {
-				return errRecorded
-			}
-			return err
-		})
-		if errors.Is(err, errRecorded) {
-			return nil
+		more, err := scanSpan(tx, src, s, reverse, fn)
+		if err == nil && !more {
+			return errRecorded
 		}
 		return err
 	})
+	if errors.Is(err, errRecorded) {
+		return nil
+	}
+	return err
+}
+
+// scanSpan reads the keys of the range s through tx, in the order of the
+// keys, or in its reverse when reverse is true, and calls fn with each key
+// and its value. fn returns false to stop the read, and more is then false.
+// It adds the keys that it read to the reads of tx, with the source src: s
+// whole when it read s to its end, and otherwise the keys from the start of s
+// up to and including the key at which fn stopped or failed, or from that key
+// up to the end of s in reverse.
+func scanSpan(tx ReverseTxn, src catalog.ReadSource, s keyspace.Span, reverse bool, fn func(key, value []byte) (bool, error)) (more bool, err error) {
+	var last []byte
+	more = true
+	visit := func(key, value []byte) error {
+		var err error
+		if more, err = fn(key, value); err != nil || !more {
+			last = bytes.Clone(key)
+			if err == nil {
+				err = errRecorded
+			}
+		}
+		return err
+	}
+	if reverse {
+		err = tx.LookupRangeReverse(s.Start, s.End, visit)
+	} else {
+		err = tx.LookupRange(s.Start, s.End, visit)
+	}
+	if errors.Is(err, errRecorded) {
+		err = nil
+	}
+	switch {
+	case last == nil && err != nil:
+		return false, err
+	case last == nil:
+	case reverse:
+		s.Start = last
+	default:
+		s.End = keyAfter(last)
+	}
+	if rerr := tx.RecordReadRange(src, s.Start, s.End); err == nil {
+		err = rerr
+	}
+	return more && err == nil, err
 }
 
 // tenantBatch is the number of the tenants that scanKept takes from the
@@ -620,21 +677,10 @@ const tenantBatch = 128
 // calls keep with each tenant. It reads the rows of a tenant that keep
 // keeps, and nothing more of another, so that a tenant that it does not read
 // costs the key of its counter, whatever the number of its rows. Each read
-// adds its range to the reads of tx.
-func scanKept(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
+// adds the keys that it read to the reads of tx, as scanKeys does.
+func scanKept(tx ReverseTxn, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
 	return keptTenants(tx, acct, t, keep, src, func(rows keyspace.Span) (bool, error) {
-		more := true
-		err := tx.Scan(src, rows.Start, rows.End, func(key, value []byte) error {
-			var err error
-			if more, err = fn(key, value); err == nil && !more {
-				return errRecorded
-			}
-			return err
-		})
-		if errors.Is(err, errRecorded) {
-			return false, nil
-		}
-		return more, err
+		return scanSpan(tx, src, rows, false, fn)
 	})
 }
 
@@ -701,47 +747,4 @@ func keptTenants(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key)
 		}
 		lower = append(bytes.Clone(last), 0)
 	}
-}
-
-// ScanReverse reads the rows of t in the ranges of r through tx in reverse key
-// order, across primary keys, unique constraints, indexes, and REF keys.
-func ScanReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
-	if r.Key.Kind != catalog.PrimaryKeyKind {
-		return scanEntriesReverse(tx, acct, t, r, src, fn)
-	}
-	return scanKeysReverse(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
-		values, rowID, err := t.DecodeRowWithID(key, value)
-		if err != nil {
-			return false, err
-		}
-		return fn(Row{Values: values, key: bytes.Clone(key), rowID: rowID}, len(key)+len(value))
-	})
-}
-
-func scanKeysReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
-	more, n := true, 0
-	return r.rangesOrder(t, acct, true, func(s keyspace.Span) error {
-		if n++; n > 1 {
-			if err := acct.Pass(len(s.Start) + len(s.End)); err != nil {
-				return err
-			}
-		}
-		if !more {
-			if err := tx.ScanReverse(src, s.Start, s.End, func([]byte, []byte) error { return errRecorded }); !errors.Is(err, errRecorded) {
-				return err
-			}
-			return nil
-		}
-		err := tx.ScanReverse(src, s.Start, s.End, func(key, value []byte) error {
-			var err error
-			if more, err = fn(key, value); err == nil && !more {
-				return errRecorded
-			}
-			return err
-		})
-		if errors.Is(err, errRecorded) {
-			return nil
-		}
-		return err
-	})
 }

@@ -150,24 +150,44 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 	}
 }
 
-// A scan reads its ranges in the order of the keys, and passes each row of
-// them once. A scan that its caller stops still adds each of its ranges to
-// the reads of the transaction, and an error of the caller stops it at
-// once.
-func TestAScanReadsEachOfItsRangesInTheOrderOfTheKeys(t *testing.T) {
+// A scan reads its ranges in the order of the keys, or in its reverse, and
+// passes each row of them once. Its reads are the keys that it read: each
+// range that it read to its end, and of the range in which its caller
+// stopped it or failed, the keys up to and including the row at which the
+// caller stopped, from the start of the range, or from its end in reverse.
+// It adds no range after that row.
+func TestAScanReadsItsRangesUpToTheRowAtWhichItStops(t *testing.T) {
 	tbl := pairs(t)
-	m := &recordingTxn{memTxn: memTxn{keys: map[string][]byte{}}}
+	m := newPageMemTxn()
 	i, s := types.Int64Value, types.StringValue
 	for _, a := range []int64{1, 2, 3} {
 		for _, b := range []string{"x", "y"} {
 			m.put(t, tbl, []types.Value{i(a), s(b), i(0)})
 		}
 	}
+	span := func(a int64, b string) [2][]byte {
+		sp, err := tbl.keySpan([]types.Value{i(a), s(b)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return [2][]byte{sp.Start, sp.End}
+	}
+	key := func(a int64, b string) []byte {
+		k, err := tbl.RowKey([]types.Value{i(a), s(b)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
 	r := Range{Columns: []Column{{Equal: [][]types.Value{{i(3), i(1), i(3)}}}, {Equal: [][]types.Value{{s("y"), s("x")}}}}}
-	read := func(stop int, fail error) ([][2]types.Value, error) {
+	read := func(reverse bool, stop int, fail error) ([][2]types.Value, error) {
 		var got [][2]types.Value
-		m.reads = nil
-		err := Scan(m, statementAccount(t), tbl, r, nil, nil, func(row Row, _ int) (bool, error) {
+		m.recordedRanges = nil
+		scan := Scan
+		if reverse {
+			scan = ScanReverse
+		}
+		err := scan(m, statementAccount(t), tbl, r, nil, nil, func(row Row, _ int) (bool, error) {
 			got = append(got, [2]types.Value{row.Values[0], row.Values[1]})
 			if len(got) == stop {
 				return false, fail
@@ -176,30 +196,173 @@ func TestAScanReadsEachOfItsRangesInTheOrderOfTheKeys(t *testing.T) {
 		})
 		return got, err
 	}
-	key := func(a int64, b string) [2]types.Value { return [2]types.Value{i(a), s(b)} }
+	row := func(a int64, b string) [2]types.Value { return [2]types.Value{i(a), s(b)} }
 	same := func(a, b [][2]types.Value) bool {
 		return slices.EqualFunc(a, b, func(x, y [2]types.Value) bool { return types.Equal(x[0], y[0]) && types.Equal(x[1], y[1]) })
 	}
-	want := [][2]types.Value{key(1, "x"), key(1, "y"), key(3, "x"), key(3, "y")}
-	if got, err := read(0, nil); err != nil || !same(got, want) || len(m.reads) != 4 {
-		t.Errorf("the scan of a IN (3, 1, 3) AND b IN ('y', 'x') reads %v and %d ranges, %v; want %v and 4 ranges", got, len(m.reads), err, want)
-	}
-	if got, err := read(1, nil); err != nil || !same(got, want[:1]) || len(m.reads) != 4 {
-		t.Errorf("the scan stopped after a row reads %v and %d ranges, %v; want %v and 4 ranges", got, len(m.reads), err, want[:1])
-	}
+	forward := [][2]types.Value{row(1, "x"), row(1, "y"), row(3, "x"), row(3, "y")}
+	backward := slices.Clone(forward)
+	slices.Reverse(backward)
 	stop := errors.New("the caller fails")
-	if got, err := read(2, stop); !errors.Is(err, stop) || !same(got, want[:2]) || len(m.reads) != 2 {
-		t.Errorf("the scan that fails at the second row reads %v and %d ranges, %v; want %v, 2 ranges, and the error of the caller", got, len(m.reads), err, want[:2])
+	for _, c := range []struct {
+		name    string
+		reverse bool
+		stop    int
+		fail    error
+		rows    [][2]types.Value
+		reads   [][2][]byte
+	}{
+		{name: "the whole scan", rows: forward, reads: [][2][]byte{span(1, "x"), span(1, "y"), span(3, "x"), span(3, "y")}},
+		{name: "a scan stopped at the first row", stop: 1, rows: forward[:1], reads: [][2][]byte{pair(span(1, "x")[0], keyAfter(key(1, "x")))}},
+		{name: "a scan that fails at the second row", stop: 2, fail: stop, rows: forward[:2], reads: [][2][]byte{span(1, "x"), pair(span(1, "y")[0], keyAfter(key(1, "y")))}},
+		{name: "the whole reverse scan", reverse: true, rows: backward, reads: [][2][]byte{span(3, "y"), span(3, "x"), span(1, "y"), span(1, "x")}},
+		{name: "a reverse scan stopped at the first row", reverse: true, stop: 1, rows: backward[:1], reads: [][2][]byte{pair(key(3, "y"), span(3, "y")[1])}},
+		{name: "a reverse scan stopped at the third row", reverse: true, stop: 3, rows: backward[:3], reads: [][2][]byte{span(3, "y"), span(3, "x"), pair(key(1, "y"), span(1, "y")[1])}},
+	} {
+		got, err := read(c.reverse, c.stop, c.fail)
+		if !errors.Is(err, c.fail) || !same(got, c.rows) {
+			t.Errorf("%s of a IN (3, 1, 3) AND b IN ('y', 'x') reads %v, %v; want %v, %v", c.name, got, err, c.rows, c.fail)
+		}
+		if !sameSpans(m.recordedRanges, c.reads) {
+			t.Errorf("%s of a IN (3, 1, 3) AND b IN ('y', 'x') records the reads %x, want %x", c.name, m.recordedRanges, c.reads)
+		}
 	}
 }
 
-// recordingTxn is a memTxn that records the ranges that it scans.
-type recordingTxn struct {
-	memTxn
-	reads [][2][]byte
+// A scan of one range by the primary key that LIMIT stops reads the keys up
+// to and including the last row that it passed, from the start of the
+// range, or from its end in reverse: a write of a row past it is out of the
+// reads, and a write of a row inside it is in them. A scan of several ranges
+// that stops in the first reads no other range.
+func TestAStoppedScanOfThePrimaryKeyReadsThePrefixThatItPassed(t *testing.T) {
+	tbl := pageTestTable(t)
+	m := newPageMemTxn()
+	acct := statementAccount(t)
+	for id := int64(1); id <= 300; id++ {
+		row, err := Encode(tbl, []types.Value{types.Int64Value(id), types.Int64Value(1000 + id), types.StringValue("p")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Apply(m, acct, &tbl, "VALUES", Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := func(id int64) []byte {
+		k, err := tbl.RowKey([]types.Value{types.Int64Value(id)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	// covered reports whether the reads of the scan hold the key k.
+	covered := func(k []byte) bool {
+		return slices.ContainsFunc(m.recordedRanges, func(r [2][]byte) bool {
+			return bytes.Compare(r[0], k) <= 0 && (r[1] == nil || bytes.Compare(k, r[1]) < 0)
+		})
+	}
+	scan := func(r Range, reverse bool, limit int) []int64 {
+		t.Helper()
+		m.recordedRanges, m.recordedKeys = nil, nil
+		var ids []int64
+		do := Scan
+		if reverse {
+			do = ScanReverse
+		}
+		if err := do(m, acct, tbl, r, nil, nil, func(row Row, _ int) (bool, error) {
+			ids = append(ids, row.Values[0].AsInt64())
+			return len(ids) < limit, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	pk := Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+	if ids := scan(pk, false, 5); !slices.Equal(ids, []int64{1, 2, 3, 4, 5}) || len(m.recordedRanges) != 1 || !covered(key(1)) || !covered(key(5)) || covered(key(6)) || covered(keyAfter(key(5))) {
+		t.Errorf("ORDER BY id LIMIT 5 gives %v, and reads %x", ids, m.recordedRanges)
+	}
+	if ids := scan(pk, true, 5); !slices.Equal(ids, []int64{300, 299, 298, 297, 296}) || len(m.recordedRanges) != 1 || !covered(key(300)) || !covered(key(296)) || covered(key(295)) {
+		t.Errorf("ORDER BY id DESC LIMIT 5 gives %v, and reads %x", ids, m.recordedRanges)
+	}
+	// A key between two rows inside the prefix is in the reads, as an
+	// insert there is.
+	if ids := scan(pk, false, 5); len(ids) != 5 || !covered(keyAfter(key(3))) {
+		t.Errorf("ORDER BY id LIMIT 5 reads %x, which do not hold a key between the rows 3 and 4", m.recordedRanges)
+	}
+	in := Range{Key: pk.Key, Columns: []Column{{Equal: [][]types.Value{{types.Int64Value(200), types.Int64Value(1), types.Int64Value(100)}}}}}
+	if ids := scan(in, false, 1); !slices.Equal(ids, []int64{1}) || len(m.recordedRanges) != 1 || !covered(key(1)) || covered(key(100)) || covered(key(200)) {
+		t.Errorf("id IN (1, 100, 200) ORDER BY id LIMIT 1 gives %v, and reads %x, want the range of 1 alone", ids, m.recordedRanges)
+	}
+	if ids := scan(in, true, 1); !slices.Equal(ids, []int64{200}) || len(m.recordedRanges) != 1 || !covered(key(200)) || covered(key(100)) || covered(key(1)) {
+		t.Errorf("id IN (1, 100, 200) ORDER BY id DESC LIMIT 1 gives %v, and reads %x, want the range of 200 alone", ids, m.recordedRanges)
+	}
+	bounded := Range{Key: pk.Key, Columns: []Column{{Lower: []scanplan.Bound[types.Value]{{Value: types.Int64Value(100)}}}}}
+	if ids := scan(bounded, false, 5); !slices.Equal(ids, []int64{101, 102, 103, 104, 105}) || covered(key(100)) || !covered(key(101)) || !covered(key(105)) || covered(key(106)) {
+		t.Errorf("WHERE id > 100 LIMIT 5 gives %v, and reads %x", ids, m.recordedRanges)
+	}
 }
 
-func (m *recordingTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	m.reads = append(m.reads, [2][]byte{lower, upper})
-	return m.memTxn.Scan(src, lower, upper, fn)
+// A scan through the entries of a unique constraint that LIMIT stops reads
+// the entries up to and including the last that it passed, and the key of
+// the row of each entry that it passed. A scan whose entries hold each
+// column that the caller reads reads the entries alone.
+func TestAStoppedScanOfAUniqueConstraintReadsThePrefixThatItPassed(t *testing.T) {
+	tbl := pageTestTable(t)
+	m := newPageMemTxn()
+	acct := statementAccount(t)
+	for id := int64(1); id <= 50; id++ {
+		row, err := Encode(tbl, []types.Value{types.Int64Value(id), types.Int64Value(1000 - id), types.StringValue("p")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Apply(m, acct, &tbl, "VALUES", Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e, err := tbl.entryKeysOf(catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// covered reports whether the reads of the scan hold a key of an entry
+	// of the value k.
+	covered := func(k int64) bool {
+		sp, err := e.span([]types.Value{types.Int64Value(k)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(m.recordedRanges, func(r [2][]byte) bool {
+			return bytes.Compare(r[0], sp.End) < 0 && (r[1] == nil || bytes.Compare(sp.Start, r[1]) < 0)
+		})
+	}
+	r := Range{Key: catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}}
+	for _, c := range []struct {
+		reverse bool
+		cols    []int
+		ks      []int64
+		past    int64
+		rows    int
+	}{
+		{ks: []int64{950, 951, 952, 953, 954}, past: 955, rows: 5},
+		{reverse: true, ks: []int64{999, 998, 997, 996, 995}, past: 994, rows: 5},
+		{cols: []int{0, 1}, ks: []int64{950, 951, 952, 953, 954}, past: 955},
+		{reverse: true, cols: []int{0, 1}, ks: []int64{999, 998, 997, 996, 995}, past: 994},
+	} {
+		m.recordedRanges, m.recordedKeys = nil, nil
+		var ks []int64
+		do := Scan
+		if c.reverse {
+			do = ScanReverse
+		}
+		if err := do(m, acct, tbl, r, c.cols, nil, func(row Row, _ int) (bool, error) {
+			ks = append(ks, row.Values[1].AsInt64())
+			return len(ks) < 5, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ks, c.ks) || len(m.recordedRanges) != 1 || !covered(c.ks[0]) || !covered(c.ks[4]) || covered(c.past) {
+			t.Errorf("a scan of k (reverse %t, columns %v) with LIMIT 5 gives %v, and reads %x", c.reverse, c.cols, ks, m.recordedRanges)
+		}
+		if len(m.recordedKeys) != c.rows {
+			t.Errorf("a scan of k (reverse %t, columns %v) with LIMIT 5 reads %d rows, want %d", c.reverse, c.cols, len(m.recordedKeys), c.rows)
+		}
+	}
 }

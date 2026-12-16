@@ -324,3 +324,66 @@ func coversSpan(reads []commitrequest.Range, s keyspace.Span) bool {
 	}
 	return bytes.Compare(at, s.End) >= 0
 }
+
+// A condition IN (<query>) on the UNIQUE constraint of a target with no
+// bitmap index is FALSE on every row of the target when the query gives no
+// row: the rows whose column is NULL too. A condition whose range is empty
+// for another reason is FALSE on the rows whose column is not NULL alone.
+func TestAnEmptyInOnAUniqueTargetIsFalseOnEveryRow(t *testing.T) {
+	def := catalog.NewTable(61)
+	nullable, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []catalog.Column{{Name: "id", Type: types.Of(types.Int64)}, {Name: "u", Type: nullable}} {
+		if _, err := def.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := def.AddUnique("t_u_key", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	tbl := Prepare(catalog.TableRef{Def: def, Name: "public.t"})
+	m := newPageMemTxn()
+	acct := statementAccount(t)
+	for _, r := range [][]types.Value{
+		{types.Int64Value(1), types.Int64Value(10)},
+		{types.Int64Value(2), types.Null()},
+		{types.Int64Value(3), types.Int64Value(30)},
+	} {
+		row, err := Encode(tbl, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Apply(m, acct, &tbl, "VALUES", Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(def.Uniques[0].ID)}
+	for _, c := range []struct {
+		name string
+		pred UniqueTargetPred
+		want []int64
+	}{
+		{name: "IN (<empty query>)", pred: UniqueTargetPred{Range: Range{Key: key, Columns: []Column{{}}}, Empty: true, NullFalse: true}, want: []int64{1, 2, 3}},
+		{name: "an empty range", pred: UniqueTargetPred{Range: Range{Key: key, Columns: []Column{{}}}, Empty: true}, want: []int64{1, 3}},
+	} {
+		scope := acct.Scope()
+		truePKs, falsePKs, err := evalUniqueTargetPKs(m, acct, scope, tbl, &c.pred, true, true, nil)
+		scope.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []int64
+		for _, pk := range falsePKs {
+			got = append(got, pk[0].AsInt64())
+		}
+		slices.Sort(got)
+		if len(truePKs) != 0 || !slices.Equal(got, c.want) {
+			t.Errorf("%s is TRUE on %v and FALSE on %v, want TRUE on none and FALSE on %v", c.name, truePKs, got, c.want)
+		}
+	}
+}

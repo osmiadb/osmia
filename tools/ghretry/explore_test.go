@@ -239,9 +239,26 @@ func TestTheRegressionsOfEachRoundOfExploreGoToOneIssue(t *testing.T) {
 	}
 }
 
-// When the job report fails in a round that files issues, next files a bug
-// issue for it once, and adds a comment to it on each later failure.
+// When the job report does not pass in a round that files issues, next files a
+// bug issue for it once, and adds a comment to it on each later failure.
 func TestNextFilesTheIssueOfAFailureOfReport(t *testing.T) {
+	// A job that ran out of time has the result cancelled, not failure. So
+	// both steps run on each result of report but success and skipped.
+	workflow, err := os.ReadFile(explore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const condition = "if: ${{ !cancelled() && needs.report.result != 'success' && needs.report.result != 'skipped' && needs.plan.outputs.issues == 'true' }}"
+	var conditions []string
+	for line := range strings.Lines(string(workflow)) {
+		if strings.Contains(line, "needs.report.result") {
+			conditions = append(conditions, strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		}
+	}
+	if want := []string{condition, condition}; !slices.Equal(conditions, want) {
+		t.Errorf("conditions on the result of report %q, want %q", conditions, want)
+	}
+
 	f := newFake(t, "", "")
 	f.respond(t, "repos/o/r/milestones?state=open", "")
 	for range 2 {

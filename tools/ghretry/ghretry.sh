@@ -46,7 +46,7 @@ gh_retry() {
     if [ "$pause" = last ] || ! grep -Eq "$gh_transient" "$err"; then
       break
     fi
-    echo "gh $1 $2 failed on an error of the server, a rate limit, or an error of the network, and tries again in $pause seconds" >&2
+    echo "gh $1 ${2:-} failed on an error of the server, a rate limit, or an error of the network, and tries again in $pause seconds" >&2
     sleep "$pause"
   done
   rm -f "$out" "$err"

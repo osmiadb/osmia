@@ -780,7 +780,7 @@ jobs:
           # try then takes its place while it waits, so one round runs next.
           gh_retry workflow run explore.yml --ref main
       - name: Write the issue of a failure of the job report
-        if: ${{ !cancelled() && needs.report.result == 'failure' && needs.plan.outputs.issues == 'true' }}
+        if: ${{ !cancelled() && needs.report.result != 'success' && needs.report.result != 'skipped' && needs.plan.outputs.issues == 'true' }}
         env:
           REF: ${{ inputs.ref }}
           SHA: ${{ needs.plan.outputs.sha }}
@@ -793,7 +793,7 @@ jobs:
           echo bug > "$issues/report.label"
           printf 'The job report failed in %s. The round may have failures that have no issue: the summary of the run, and the log of the job report, have them.\n' "$about" > "$issues/report.body"
           printf 'The job report failed again in %s.\n' "$about" > "$issues/report.comment"
-      - if: ${{ !cancelled() && needs.report.result == 'failure' && needs.plan.outputs.issues == 'true' }}
+      - if: ${{ !cancelled() && needs.report.result != 'success' && needs.report.result != 'skipped' && needs.plan.outputs.issues == 'true' }}
         uses: ./.github/actions/failure-issues
         with:
           dir: ${{ runner.temp }}/issues

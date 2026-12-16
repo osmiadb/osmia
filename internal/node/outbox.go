@@ -62,7 +62,8 @@ import (
 // outboxRetryMin up to outboxRetryMax on the clock of the node, the reason
 // of the error of the last try, which system.outbox shows, and whether the
 // group waits for a wake. A group without a state is due at once. The pass
-// drops the state of a group that the shard no longer has.
+// drops the state of a group that the shard no longer has, or whose sender
+// is fenced.
 //
 // A group does not block the other groups. The delivery skips a group whose
 // sender is fenced, and a group whose last try waits. A delivery that the
@@ -360,8 +361,11 @@ func (e *outboxEngine) finishShard(sh *shardUnit) {
 }
 
 // nextTry returns the earliest time at which a group waits for no wake and
-// its backoff ends, or the zero time when no group waits for a time. After
-// a pass in which a shard failed, it is outboxRetryMax later at most.
+// its backoff ends, or the zero time when no group waits for a time. The
+// time is always after now. After a pass in which a shard failed, it is
+// outboxRetryMax later at most, and a backoff that ended does not count: the
+// pass did not reach its group. Without a failed shard, a backoff that ended
+// during the pass makes the time outboxRetryMin later.
 func (e *outboxEngine) nextTry() time.Time {
 	now := e.n.o.Clock.Now()
 	var next time.Time
@@ -376,8 +380,15 @@ func (e *outboxEngine) nextTry() time.Time {
 			if (st.held && st.heldGen == held) || st.retryGen != retries || st.retryAt.IsZero() {
 				continue
 			}
-			if next.IsZero() || st.retryAt.Before(next) {
-				next = st.retryAt
+			at := st.retryAt
+			if !at.After(now) {
+				if e.retryAll {
+					continue
+				}
+				at = now.Add(outboxRetryMin)
+			}
+			if next.IsZero() || at.Before(next) {
+				next = at
 			}
 		}
 	}
@@ -438,6 +449,9 @@ func (e *outboxEngine) deliverOn(ctx context.Context, sh *shardUnit) (done bool,
 		}
 		if src := k.Group.Src; src.HasTenant() {
 			if _, fenced := adj.TenantFence(src); fenced {
+				// The UNFENCE TENANT wakes the delivery, so the group needs
+				// no wait, and the error of its last try is not why it waits.
+				e.forget(sh, k.Group)
 				continue
 			}
 		}
@@ -508,8 +522,9 @@ func (e *outboxEngine) waited(sh *shardUnit, g keyspace.OutboxGroup, gens outbox
 	st.retryAt = e.n.o.Clock.Now().Add(st.backoff)
 }
 
-// sent records that the last try of the group g of sh did not wait.
-func (e *outboxEngine) sent(sh *shardUnit, g keyspace.OutboxGroup) {
+// forget drops the state of the group g of sh, which then is due at once and
+// has no error of a last try.
+func (e *outboxEngine) forget(sh *shardUnit, g keyspace.OutboxGroup) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.sender(sh).groups, g)
@@ -680,7 +695,7 @@ outcomes:
 		return e.failed(ctx, sh, g, gens, err)
 	}
 	e.progress = true
-	e.sent(sh, g)
+	e.forget(sh, g)
 	e.wakeUpkeep()
 	return nil
 }
@@ -723,7 +738,7 @@ func (e *outboxEngine) discard(ctx context.Context, sh *shardUnit, g keyspace.Ou
 		return e.failed(ctx, sh, g, gens, err)
 	}
 	e.progress = true
-	e.sent(sh, g)
+	e.forget(sh, g)
 	e.wakeUpkeep()
 	e.mu.Lock()
 	s := e.sender(sh)

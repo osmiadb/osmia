@@ -197,6 +197,7 @@ func (r *outboxDrop) discard(ctx context.Context, sh *shardUnit, cutoff keyspace
 		}
 		if ans.OutboxDiscarded > 0 {
 			r.n.outboxGate.invalidate()
+			r.n.outbox.wakeUpkeep()
 			r.add(sh.id, ans.OutboxDiscarded)
 		}
 		if !ans.More {
@@ -224,7 +225,7 @@ func (r *outboxDrop) add(id string, n uint64) {
 // catalog that the shard did not apply, it waits for the apply, and builds
 // the request again. When the answer is unknown and op discards events, it
 // invalidates the groups that the senders keep, because the entry can have
-// removed some of them.
+// removed some of them, and wakes the upkeep, which retires their records.
 func (r *outboxDrop) commit(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp) (commitrequest.Answer, error) {
 	for {
 		req := commitrequest.Request{
@@ -254,6 +255,7 @@ func (r *outboxDrop) commit(ctx context.Context, sh *shardUnit, op commitrequest
 			r.started = true
 			if _, ok := op.(commitrequest.OutboxDrop); ok {
 				r.n.outboxGate.invalidate()
+				r.n.outbox.wakeUpkeep()
 			}
 			return commitrequest.Answer{}, r.failed(ans.Err)
 		case commitrequest.BuildAgain:

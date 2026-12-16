@@ -602,6 +602,9 @@ func TestOutboxDropWaitsForTheCatalogOfItsShard(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
 		e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES (1)")
+		// The delivery, which the emit woke, holds no send of the events
+		// while the hook below holds the apply of the Global Shard.
+		e.n.o.Executor.RunUntilQuiet()
 		sh := e.n.global
 		if err := runSQL(t, e.lead, "CREATE TABLE later (ws tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ws)"); err != nil {
 			t.Fatalf("create the table: %v", err)

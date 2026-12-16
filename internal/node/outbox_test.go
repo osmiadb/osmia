@@ -361,10 +361,13 @@ func TestPauseOutboxHoldsTheEventsUntilResume(t *testing.T) {
 // as a crash of the sender between T3 and T4 does.
 type failingTransport struct {
 	outboxTransport
-	failAfterStore, failRetire bool
+	failStore, failAfterStore, failRetire bool
 }
 
 func (f *failingTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
+	if f.failStore {
+		return outboxReceipt{}, dberr.New(reasons.LeaderUnavailable, "the test reaches no receiver")
+	}
 	r, err := f.outboxTransport.deliver(ctx, s)
 	if err == nil && f.failAfterStore {
 		return outboxReceipt{}, dberr.New(reasons.LeaderUnavailable, "the test lost the answer of the store")
@@ -795,6 +798,88 @@ func TestTheUpkeepSweepsWhatItRetiredOntoAnEarlierShard(t *testing.T) {
 		advanceHours(t, n, v, commitrequest.OutboxRetiredHours+2)
 		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != 0 {
 			t.Errorf("the receiver holds %d retired records after %d hours, want 0", got, commitrequest.OutboxRetiredHours+2)
+		}
+	})
+}
+
+// A FENCE TENANT of a sender whose group waits for its backoff ends the
+// wait: after the backoff, the delivery comes to rest, and the group has no
+// error of a last try. UNFENCE TENANT sends the events.
+func TestAFenceEndsTheBackoffOfAGroupOfTheSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, v, nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		ft := &failingTransport{outboxTransport: n.outbox.t, failStore: true}
+		n.outbox.t = ft
+		ids := emitAsync(t, n, a, events, b, 'f', 2)
+		n.o.Executor.RunUntilQuiet()
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)}
+		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
+			t.Fatalf("the reason of the group that cannot reach its receiver = %q, %v, want LEADER_UNAVAILABLE", r, ok)
+		}
+
+		fenceTenant(t, n, a, true)
+		ft.failStore = false
+		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
+			t.Errorf("the group of the fenced sender has the reason %q", r)
+		}
+		checkStored(t, n, events, b, nil)
+
+		fenceTenant(t, n, a, false)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, ids)
+	})
+}
+
+// The time of the next pass of the delivery is after now, also when the
+// backoff of a group ended and the pass did not try the group: after a shard
+// failed, the pass comes outboxRetryMax later.
+func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, v, nil)
+		e, sh := n.outbox, n.dataShards[0]
+		g := keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
+		e.waited(sh, g, e.gens(), false, reasons.LeaderUnavailable.Reason())
+		defer e.forget(sh, g)
+		if _, err := v.Advance(outboxRetryMin); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			retryAll bool
+			want     time.Duration
+		}{{false, outboxRetryMin}, {true, outboxRetryMax}} {
+			e.retryAll = tc.retryAll
+			if got := e.nextTry().Sub(v.Now()); got != tc.want {
+				t.Errorf("after a pass with a failed shard %t, the next pass comes in %v, want %v", tc.retryAll, got, tc.want)
+			}
+		}
+		e.retryAll = false
+	})
+}
+
+// DROP OUTBOX wakes the upkeep, which retires the records of the events that
+// it discarded and, an hour later, sweeps the hours that hold no event.
+func TestDropOutboxWakesTheUpkeep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		e := newOutboxDropEnv(t, streamNode(t, v, nil))
+		n := e.n
+		e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES (1)")
+		n.o.Executor.RunUntilQuiet()
+		sh := n.global
+		e.drop(t, "DROP OUTBOX TO GLOBAL", 1)
+		n.o.Executor.RunUntilQuiet()
+		if got := countKeys(t, sh, keyspace.OutboxPendingRetireSpan()); got != 0 {
+			t.Errorf("the sender keeps %d keys of events to retire after DROP OUTBOX, want 0", got)
+		}
+		advanceHours(t, n, v, 2)
+		if got := countKeys(t, sh, keyspace.OutboxHourRefSpan()); got != 0 {
+			t.Errorf("the sender holds %d counts of hours after an hour, want 0", got)
 		}
 	})
 }

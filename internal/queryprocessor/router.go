@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -71,6 +72,32 @@ type ShardRouter interface {
 	// version (returning INVALID_VALUE if minVersion is greater) and ensures
 	// the named shards have caught up to at least minVersion.
 	CatchUpCatalog(ctx context.Context, minVersion logentry.LSN, shardIDs ...string) error
+	// DropOutbox discards the undelivered events of EMIT ASYNC INTO that
+	// d names, on each Data Shard that holds such events, and returns the
+	// number of the events that it discarded on each shard where it
+	// discarded any. A failure before it changed a shard returns the error
+	// of that shard, such as LEADER_UNAVAILABLE, and a failure after it
+	// returns COMMIT_RESULT_UNKNOWN.
+	DropOutbox(ctx context.Context, d OutboxDrop) ([]ShardDiscardCount, error)
+}
+
+// OutboxDrop is what a DROP OUTBOX discards: the undelivered events of
+// EMIT ASYNC INTO of the sender Tenant for FROM, or for the receiver Tenant
+// for TO (To is true), and only those to the Stream or the Queue Target
+// when HasTarget is true. keyspace.NoTenant is the Global Shard as a
+// sender, and the Streams and the Queues without TENANT KEY as a receiver.
+type OutboxDrop struct {
+	To        bool
+	Tenant    keyspace.Tenant
+	HasTarget bool
+	Target    uint64
+}
+
+// ShardDiscardCount is the number of the events that a DROP OUTBOX
+// discarded on one shard.
+type ShardDiscardCount struct {
+	ShardID string
+	Count   uint64
 }
 
 // singleShard is the default 1-shard adapter backing Processor when Config.Router
@@ -122,6 +149,12 @@ func (r singleShardRouter) CatchUpCatalog(ctx context.Context, minVersion logent
 		return futureCatalogVersionError(minVersion, committed)
 	}
 	return nil
+}
+
+// DropOutbox fails with UNIMPLEMENTED: a Processor without a router of
+// shards sends no event of EMIT ASYNC INTO to another shard.
+func (singleShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscardCount, error) {
+	return nil, dberr.New(reasons.Unimplemented, "this server runs DROP OUTBOX only with the shards of a node")
 }
 
 func futureCatalogVersionError(requested, committed logentry.LSN) error {

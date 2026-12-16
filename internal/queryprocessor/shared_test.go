@@ -121,6 +121,10 @@ func (r *twoShardRouter) CatchUpCatalog(ctx context.Context, minVer logentry.LSN
 	return nil
 }
 
+func (r *twoShardRouter) DropOutbox(context.Context, OutboxDrop) ([]ShardDiscardCount, error) {
+	return nil, dberr.New(reasons.Unimplemented, "the router of two shards runs no DROP OUTBOX")
+}
+
 func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {
 	t.Helper()
 	prev := p.multiShard

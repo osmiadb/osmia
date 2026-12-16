@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -58,6 +59,11 @@ type ControlResult struct {
 // returns its error, and the statement fails with the state committed: a
 // retry finds the state, and waits for the shards again.
 //
+// DROP OUTBOX binds in the catalog of the Meta Shard, and then the router
+// discards the events on the Data Shards. It reports the number of the
+// events that it discarded, and Changed true when it discarded any. It
+// checks no fence of the tenant, and runs while the outbox is paused.
+//
 // Each other statement of the class fails with UNIMPLEMENTED.
 func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (ControlResult, error) {
 	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params)
@@ -75,6 +81,8 @@ func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (C
 	switch s := parsed.Statement.(type) {
 	case *syntax.PauseOutbox:
 		return meta.setOutboxPaused(ctx, !s.Resume)
+	case *syntax.DropOutbox:
+		return meta.dropOutbox(ctx, parsed, params)
 	case *syntax.PauseTarget:
 		t = pauseTarget{object: s.Object, name: s.Name, pause: true}
 	case *syntax.ResumeTarget:
@@ -142,6 +150,84 @@ func (p *Processor) setOutboxPausedOnce(ctx context.Context, pause bool, seen lo
 		return ControlResult{}, 0, err
 	}
 	return ControlResult{Changed: true}, ver, nil
+}
+
+// dropOutbox runs DROP OUTBOX, the statement parsed with the named
+// parameters params, on p, the processor of the Meta Shard.
+func (p *Processor) dropOutbox(ctx context.Context, parsed *syntax.Parsed, params ParamMap) (ControlResult, error) {
+	if err := p.catchUpCatalog(ctx, shardmap.MetaID); err != nil {
+		return ControlResult{}, err
+	}
+	d, err := p.outboxDropOf(ctx, parsed, params)
+	if err != nil {
+		return ControlResult{}, err
+	}
+	counts, err := p.router.DropOutbox(ctx, d)
+	if err != nil {
+		return ControlResult{}, err
+	}
+	var total uint64
+	for _, c := range counts {
+		total += c.Count
+	}
+	return ControlResult{Count: total, Changed: total > 0}, nil
+}
+
+// outboxDropOf binds the DROP OUTBOX parsed with the named parameters
+// params on the last committed state of p, and returns what it discards.
+// A tenant ID that is NULL fails with INVALID_VALUE.
+func (p *Processor) outboxDropOf(ctx context.Context, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
+	s, err := p.confirmedSnapshot(ctx, 0)
+	if err != nil {
+		return OutboxDrop{}, err
+	}
+	q := &queryRead{snapshot: s, view: s.View}
+	q.acct = newRequest(ctx, tenant.Key{}).Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
+	d, err := p.evalOutboxDrop(q, parsed, params)
+	if cerr := q.close(); cerr != nil {
+		return OutboxDrop{}, errors.Join(err, cerr)
+	}
+	return d, err
+}
+
+// evalOutboxDrop binds the DROP OUTBOX parsed in the catalog of q, and
+// evaluates its tenant ID with the named parameters params.
+func (p *Processor) evalOutboxDrop(q *queryRead, parsed *syntax.Parsed, params ParamMap) (OutboxDrop, error) {
+	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return q.Get(nil, key) })
+	bound, err := bind.Bind(parsed, bind.Catalog{Uses: q.Catalog(), Reads: reads, Snapshot: q.SnapshotCatalog()}, bind.Request{})
+	if err != nil {
+		return OutboxDrop{}, err
+	}
+	values, err := namedParams(params, bound.Params)
+	if err != nil {
+		return OutboxDrop{}, err
+	}
+	st, ok := bound.Statement.(*bind.DropOutbox)
+	if !ok {
+		return OutboxDrop{}, fmt.Errorf("DROP OUTBOX bound to a %T", bound.Statement)
+	}
+	d := OutboxDrop{To: st.To}
+	if st.Target != nil {
+		d.HasTarget, d.Target = true, uint64(st.Target.ID)
+	}
+	if st.Tenant == nil {
+		return d, nil
+	}
+	env := &bind.Env{Params: values, Now: q.snapshot.Taken().Truncate(time.Microsecond), IDs: p.lead, Work: q.acct}
+	v, err := st.Tenant.Eval(nil, env)
+	if err != nil {
+		return OutboxDrop{}, err
+	}
+	if v.IsNull() {
+		return OutboxDrop{}, dberr.New(reasons.InvalidValue, "the tenant of DROP OUTBOX is NULL; give the ID of a tenant")
+	}
+	k, err := tenant.Of(st.TenantType, v, "the tenant of DROP OUTBOX")
+	if err != nil {
+		return OutboxDrop{}, err
+	}
+	id, _ := k.Get()
+	d.Tenant = keyspace.ForTenant(k.TypeID(), id)
+	return d, nil
 }
 
 // allDataShards returns the IDs of the Global Shard and of every other Data

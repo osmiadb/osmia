@@ -110,7 +110,7 @@ func (kindBinders) PauseSchedule(statements.Kind) bindFunc     { return unbuilt 
 func (kindBinders) ResumeSchedule(statements.Kind) bindFunc    { return unbuilt }
 func (kindBinders) PauseOutbox(statements.Kind) bindFunc       { return unbuilt }
 func (kindBinders) ResumeOutbox(statements.Kind) bindFunc      { return unbuilt }
-func (kindBinders) DropOutbox(statements.Kind) bindFunc        { return unbuilt }
+func (kindBinders) DropOutbox(statements.Kind) bindFunc        { return typed((*binder).bindDropOutbox) }
 func (kindBinders) KillQuery(statements.Kind) bindFunc         { return unbuilt }
 func (kindBinders) AlterCluster(statements.Kind) bindFunc      { return unbuilt }
 func (kindBinders) Begin(statements.Kind) bindFunc             { return unbuilt }

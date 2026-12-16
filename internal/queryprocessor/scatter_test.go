@@ -172,6 +172,11 @@ type multiRouter struct {
 	catchUpErr   error
 	catchUpCalls []catchUpCall
 	onCatchUp    func(ctx context.Context) error
+	// drops holds what each DropOutbox discarded, and dropped the counts
+	// that it returns, or dropErr its error.
+	drops   []OutboxDrop
+	dropped []ShardDiscardCount
+	dropErr error
 }
 
 func (r *multiRouter) Meta() Shard   { return r.meta }
@@ -229,6 +234,14 @@ func (r *multiRouter) CatchUpCatalog(ctx context.Context, minVersion logentry.LS
 		return futureCatalogVersionError(minVersion, committed)
 	}
 	return nil
+}
+
+func (r *multiRouter) DropOutbox(_ context.Context, d OutboxDrop) ([]ShardDiscardCount, error) {
+	r.drops = append(r.drops, d)
+	if r.dropErr != nil {
+		return nil, r.dropErr
+	}
+	return r.dropped, nil
 }
 
 type multiEnv struct {

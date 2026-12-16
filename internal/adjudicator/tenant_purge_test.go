@@ -147,3 +147,22 @@ func TestTenantPurgeFollowsTheOrderOfItsRequest(t *testing.T) {
 	}
 	snd.must(t, acme, time.Time{}, purgeOf(acme, true))
 }
+
+// Two TenantPurge of one request write the events to retire of a receiver
+// under the one LSN of the request. The key keeps the events of both: the
+// event that the first purge removed, and the event that the second purge
+// removed after an OutboxEmit between them.
+func TestTenantPurgeTwiceInARequestKeepsTheEventsToRetireOfBoth(t *testing.T) {
+	snd := newOutboxEnv("shard_1", 0)
+	first := snd.emitTo(beta, outboxTarget, 64)
+	snd.must(t, acme, time.Time{}, first)
+	second := snd.emitTo(beta, outboxTarget, 64)
+	snd.must(t, acme, time.Time{}, purgeOf(acme, false), second, purgeOf(acme, false))
+	if held := checkOutbox(t, snd.state()); len(held) != 0 {
+		t.Fatalf("the outbox holds %+v after the purges", held)
+	}
+	ids := pendingRetire(t, snd.state())
+	if len(ids) != 2 || !slices.Contains(ids, first.Payload.EventID) || !slices.Contains(ids, second.Payload.EventID) {
+		t.Fatalf("the shard keeps %d events to retire, want the event of each purge", len(ids))
+	}
+}

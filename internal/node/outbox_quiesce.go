@@ -66,11 +66,11 @@ func (n *Node) quiesceOutbox(ctx context.Context, req commitrequest.Request) (re
 }
 
 // invalidateOutbox invalidates the groups that the sender of the node read
-// when req, which committed with the answer ans and the error err, removed
-// events of the outbox or the records of a receiver without a send, or
-// fenced a tenant.
+// when req, which got the answer ans and the error err, removed events of
+// the outbox or the records of a receiver without a send, or fenced a
+// tenant. An entry of Unknown can commit, so it invalidates them too.
 func (n *Node) invalidateOutbox(req commitrequest.Request, ans commitrequest.Answer, err error) {
-	if err == nil && ans.Kind == commitrequest.Committed && len(gatedTenants(req)) > 0 {
+	if err == nil && (ans.Kind == commitrequest.Committed || ans.Kind == commitrequest.Unknown) && len(gatedTenants(req)) > 0 {
 		n.outboxGate.invalidate()
 	}
 }

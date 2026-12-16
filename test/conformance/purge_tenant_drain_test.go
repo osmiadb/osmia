@@ -136,3 +136,60 @@ func TestPurgeTenantFailsInADryRunAndAtTheStatement(t *testing.T) {
 		},
 	})
 }
+
+// A dry run of PURGE TENANT checks the state of the transaction at the
+// statement, as the commit would: a TERM before it moves its event to the
+// DLQ, an EMIT VISIBLE AT a later time adds an event that is not visible
+// yet, and a PURGE TENANT FORCE before it removes what the statements
+// before the FORCE did, a SEEK too, so the EMIT after the FORCE counts.
+func TestPurgeTenantInADryRunCountsTheStatementsBeforeIt(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test sends dry runs with ExecuteTx itself"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, drainTargets...)
+			dryRun := func(what, category string, count int, steps ...*osmiav1.SqlStep) {
+				t.Helper()
+				res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), DryRun: true, Steps: append(steps, sqlStep("PURGE TENANT"))})
+				notDrained(t, what, record(t, "ExecuteTx", res, err), category, count)
+			}
+			later := sqlStep("EMIT INTO jobs (type) VALUES ('s') VISIBLE AT NOW() + INTERVAL '1 hour'")
+			dryRun("a dry run of an EMIT VISIBLE AT a later time and PURGE TENANT", "scheduled", 1, later)
+			dryRun("a dry run of an EMIT VISIBLE AT a later time, PURGE TENANT FORCE, an EMIT, and PURGE TENANT", "pending", 1,
+				later, sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
+			dryRun("a dry run of a SEEK, PURGE TENANT FORCE, an EMIT, and PURGE TENANT", "pending", 1,
+				sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '1 hour'"), sqlStep("PURGE TENANT FORCE"), sqlStep("EMIT INTO jobs (type) VALUES ('p1')"))
+
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type) VALUES ('r1')"))
+			worker := newClient(t, s, entryGRPC)
+			cs := worker.consumeFor(t, "jobs", "acme")
+			cs.credit(t, 1)
+			r1 := stringValue(cs.next(t).GetReceipt())
+			dryRun("a dry run of a TERM and PURGE TENANT", "dlq", 1, sqlStep("TERM ON jobs $p1", r1))
+			cl.emitIn(t, "acme", sqlStep("ACK ON jobs $p1", r1), sqlStep("PURGE TENANT"))
+		},
+	})
+}
+
+// An EMIT before PURGE TENANT adds an event only to the Consumers that take
+// it: a Consumer whose SEEK of the tenant went to a later time does not take
+// it, so PURGE TENANT commits.
+func TestPurgeTenantSkipsAConsumerThatSoughtPastAnEmit(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, drainTargets...)
+			cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO TIMESTAMP '2099-01-01T00:00:00Z'"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('x')"), sqlStep("PURGE TENANT"))
+		},
+	})
+}

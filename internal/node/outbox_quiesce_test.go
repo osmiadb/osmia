@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -12,7 +13,8 @@ import (
 // The commit of a PURGE TENANT or of a FENCE TENANT first waits for the
 // sends in flight of its tenant, as a sender and as a receiver, holds the
 // sends of the tenant until the commit ends, and invalidates the groups
-// that the sender read when it commits. Another commit stops no send.
+// that the sender read when it commits, or when its result is unknown.
+// Another commit stops no send.
 func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 	id, _ := gateCustomer.ID()
 	purge := commitrequest.Request{StreamOps: []commitrequest.StreamOp{commitrequest.TenantPurge{TenantTypeID: gateCustomer.TypeID(), Tenant: id}}}
@@ -54,6 +56,11 @@ func TestPurgeAndFenceStopTheSendsOfTheirTenant(t *testing.T) {
 				if n.outboxGate.generation() != gen {
 					t.Error("a commit that did not commit invalidated the groups")
 				}
+				n.invalidateOutbox(req, commitrequest.Answer{Kind: commitrequest.Unknown, Err: context.DeadlineExceeded}, nil)
+				if n.outboxGate.generation() == gen {
+					t.Error("a commit whose result is unknown did not invalidate the groups")
+				}
+				gen = n.outboxGate.generation()
 				n.invalidateOutbox(req, committed, nil)
 				if n.outboxGate.generation() == gen {
 					t.Error("the commit did not invalidate the groups")

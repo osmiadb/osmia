@@ -232,7 +232,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 // once: an open right after the close of the same shard can find the lock of
 // its key-value store still held, because a process that the harness forks
 // at that moment shares the locked file until it starts its program.
-// A violation of the check of the projection of a state (shardState) is
+// A violation of the check of the projection of a state (shardStateView) is
 // an error.
 func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]check.State, map[string]history.Model, error) {
 	states, layers, vs, err := openStopAllChecked(dataDir, byShard, false)
@@ -243,7 +243,7 @@ func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]
 }
 
 // openStopAllChecked opens the state of every shard as openStopAll does,
-// reads the state of each shard with shardState, and returns the
+// reads the state of each shard with shardStateView, and returns the
 // violations of its projection. With columnar, it also checks the columnar
 // projection of each shard (check.CheckColumnarShard), with the files of
 // its Columnar Store before the open.
@@ -277,19 +277,25 @@ func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, colum
 				}
 			}
 		}
+		// A corrupted .cpart file stops the Machine, and a stopped Machine
+		// gives no View, so the View of the check of the state opens before
+		// the checks that read the files.
+		v, err := m.Views().View()
+		if err != nil {
+			return nil, nil, nil, errors.Join(fmt.Errorf("shard %q: %w", sid, err), m.Close())
+		}
 		var colErr error
 		if columnar {
 			var cvs []history.Violation
 			cvs, colErr = check.CheckColumnarShard(sid, m.Machine, files)
 			vs = append(vs, cvs...)
 		}
-		// A corrupted .cpart file stops the Machine, so the check of the
-		// projection runs after the read of the layers.
 		ly, lerr := m.Model()
-		st, svs, serr := shardState(sid, m.Machine)
+		st, svs, corrupted, serr := shardStateView(sid, v)
 		vs = append(vs, svs...)
-		cerr := closeChecked(m, svs)
-		if err := errors.Join(colErr, serr, lerr, cerr); err != nil {
+		verr := v.Close()
+		cerr := closeChecked(m, corrupted)
+		if err := errors.Join(colErr, serr, verr, lerr, cerr); err != nil {
 			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
 		states[sid] = st

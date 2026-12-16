@@ -1165,8 +1165,8 @@ func (sc *serverScenario) recoverShardCrash(ctx context.Context, disk vfs.FS, sl
 	// A corrupted .cpart file stops the Machine, so the check of the
 	// projection runs after the read of the layers.
 	layers, lyErr := m.Model()
-	state, stateVs, stErr := shardState(sid, m.Machine)
-	if jerr := errors.Join(stErr, lyErr, closeChecked(m, stateVs)); jerr != nil {
+	state, stateVs, corrupted, stErr := shardState(sid, m.Machine)
+	if jerr := errors.Join(stErr, lyErr, closeChecked(m, corrupted)); jerr != nil {
 		return stopped("shard %q state machine failed after the crash: %v", sid, jerr)
 	}
 	if rerr != nil {

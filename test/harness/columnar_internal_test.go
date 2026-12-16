@@ -384,17 +384,26 @@ func TestColumnarStateCheckReportsAChangedFileAndAStaleRow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			_, _, cvs, err := openStopAllChecked(data, mr.byShard, true)
+			if err != nil {
+				t.Fatalf("the check of the state with the columnar check returned %v, want the violations", err)
+			}
 			if tc.inv != "" {
 				if len(vs) != 1 || vs[0].Invariant != tc.inv || !strings.Contains(vs[0].Message, tc.word) {
 					t.Fatalf("the check of the state reported %v, want one violation of %s that says %q", vs, tc.inv, tc.word)
+				}
+				if !slices.ContainsFunc(cvs, func(v history.Violation) bool {
+					return v.Invariant == tc.inv && strings.Contains(v.Message, tc.word)
+				}) {
+					t.Fatalf("the check of the state with the columnar check reported %v, want a violation of %s that says %q", cvs, tc.inv, tc.word)
 				}
 				if _, _, err := openStopAll(data, mr.byShard); err == nil {
 					t.Fatal("openStopAll returned no error, want the violation of the check of the projection")
 				}
 				return
 			}
-			if len(vs) > 0 {
-				t.Fatalf("the check of the state reported %v on the state of the stop, want none", vs)
+			if len(vs) > 0 || len(cvs) > 0 {
+				t.Fatalf("the check of the state reported %v, and with the columnar check %v, on the state of the stop, want none", vs, cvs)
 			}
 			m, err := check.OpenMachine(vfs.OS{}, shardDir, nil)
 			if err != nil {

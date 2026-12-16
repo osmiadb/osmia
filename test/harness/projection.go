@@ -22,32 +22,25 @@ import (
 // with its .cpart files has the digest of the replay of its committed
 // entries from the empty state, which has none.
 
-// shardState returns the state of the shard sid that m holds, and the
+// shardStateView returns the state of the shard sid at v, and the
 // violations that node.VerifyView finds in the projection of the state: a
 // .cpart file or a row that fails a check of its bytes (CL-3), and
 // projected tuples of the files that are not those of the rows (CL-1).
-func shardState(sid string, m *statemachine.Machine) (check.State, []history.Violation, error) {
-	v, err := m.Views().View()
-	if err != nil {
-		return check.State{}, nil, err
-	}
+// corrupted says that the check found corrupted data, which stops the
+// Machine of v. v stays open.
+func shardStateView(sid string, v *statemachine.View) (check.State, []history.Violation, bool, error) {
 	c, verr := node.VerifyView(v)
 	if errors.Is(verr, diskerr.ErrDataCorrupted) {
-		// The Columnar Store stops the Machine when it finds a corrupted
-		// file, and the View still reads its logical state.
+		// The View still reads its logical state after the stop.
 		l, err := v.Digest()
-		err = errors.Join(err, v.Close())
 		return check.State{LSN: v.LSN(), Digest: l}, []history.Violation{{
 			Check:     history.CheckNameColumnar,
 			Invariant: "CL-3",
 			Message:   fmt.Sprintf("shard %q: the check of the state at LSN %d found corrupted data: %v", sid, v.LSN(), verr),
-		}}, err
-	}
-	if err := v.Close(); err != nil {
-		return check.State{}, nil, errors.Join(verr, err)
+		}}, true, err
 	}
 	if verr != nil {
-		return check.State{}, nil, verr
+		return check.State{}, nil, false, verr
 	}
 	st := check.State{LSN: c.LSN, Digest: c.Logical}
 	if p := c.Projection; !p.Match() {
@@ -56,17 +49,39 @@ func shardState(sid string, m *statemachine.Machine) (check.State, []history.Vio
 			Invariant: "CL-1",
 			Message: fmt.Sprintf("shard %q: at LSN %d the %d projected tuples of the rows that a reader reads from the %d .cpart files have the sum %x, and the %d projected tuples of the rows of the KV Store that the reader takes from the files have the sum %x",
 				sid, c.LSN, p.CpartRows, p.Files, p.Cpart.Sum(), p.KVRows, p.KVSealed.Sum()),
-		}}, nil
+		}}, false, nil
 	}
-	return st, nil, nil
+	return st, nil, false, nil
 }
 
-// closeChecked closes m after shardState returned the violations vs of
-// its state. When the check found a corrupted .cpart file, the Columnar
-// Store stopped m, and the close returns that stop, which vs reports.
-func closeChecked(m *check.Machine, vs []history.Violation) error {
+// closeChecked closes m. corrupted says that the check of its state
+// (shardStateView) found corrupted data, which stopped m and which a
+// violation reports: the close then returns that stop, and closeChecked
+// returns the other errors of the close.
+func closeChecked(m interface{ Close() error }, corrupted bool) error {
 	err := m.Close()
-	if len(vs) > 0 && errors.Is(err, diskerr.ErrDataCorrupted) {
+	if !corrupted {
+		return err
+	}
+	return withoutCorruption(err)
+}
+
+// withoutCorruption returns err without its parts that are
+// diskerr.ErrDataCorrupted. It splits the errors that join others.
+func withoutCorruption(err error) error {
+	if err == nil {
+		return nil
+	}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		var rest []error
+		for _, e := range j.Unwrap() {
+			if e = withoutCorruption(e); e != nil {
+				rest = append(rest, e)
+			}
+		}
+		return errors.Join(rest...)
+	}
+	if errors.Is(err, diskerr.ErrDataCorrupted) {
 		return nil
 	}
 	return err

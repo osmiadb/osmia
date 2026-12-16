@@ -12,11 +12,14 @@
 //
 // Bind resolves every name of the statement against one version of the
 // catalog (Catalog), before the model reads a row: OPTIONAL and ORDER BY
-// SWITCH for the parameters of the request; each table to its object ID;
+// SWITCH for the parameters of the request; each table, and each Stream and
+// Queue that an EMIT writes or a query reads the events of, to its object
+// ID;
 // each column, link, and field of a Struct to its position in the definition
 // of that catalog, so to its column ID, link ID, and field ID; each '*' to
-// the columns that it gives; the names and the types of the columns of the
-// result; and the target of a write with the rules of its table (GENERATED,
+// the columns that it gives, with the system columns of the events, which
+// keep their names; the names and the types of the columns of the result;
+// and the target of a write with the rules of its table (GENERATED,
 // the primary key, TENANT KEY, AUTO_INCREMENT, CHECK, UNIQUE, and LINK). A
 // name that the catalog does not have fails the binding, also in a part of
 // the statement that reads no row, such as an UPDATE that no row passes, a
@@ -24,7 +27,8 @@
 // parameter does not choose (MissingName).
 //
 // Tx runs bound statements on a state (Tables) by those IDs and positions
-// alone: it resolves no name. The state gives the rows of each table in the
+// alone: it resolves no name. It reads no events of a Stream or a Queue, and
+// runs no EMIT whose FROM reads a table. The state gives the rows of each table in the
 // layout of its own definition, and Tx projects them into the layout of the
 // binding by the IDs of the columns and of the fields (ProjectRow). So a
 // statement bound against the catalog of the snapshot of a transaction

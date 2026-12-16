@@ -545,13 +545,18 @@ func (t truncation) covers(name string, e logentry.StreamEvent) bool {
 
 // batchEvents returns the events that the statements and the EmitMutations
 // of operation i emit, in their order, and the truncations of its
-// statements. It returns an error that sqlmodel.NotRun reports for an EMIT of a form
-// that the load does not send.
+// statements. The statements are those of its last commit
+// (commitStatements). It returns an error that sqlmodel.NotRun reports for
+// an EMIT of a form that the load does not send.
 func (c *TxChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 	op := c.ops[i]
 	var out []wantEvent
 	var cuts []truncation
-	for j, s := range c.statements[i] {
+	stmts, err := c.commitStatements(i)
+	if err != nil {
+		return nil, nil, err
+	}
+	for j, s := range stmts {
 		params := op.Request.Steps[j].Params
 		switch s := s.(type) {
 		case *syntax.Emit:
@@ -670,11 +675,16 @@ func (c *TxChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []hi
 // statement. It also returns what the EMIT gives for its input rows when
 // they have positions (rowOutcomes): with NAMED, a row can be skipped with
 // NAMED_EVENT_EXISTS, and with ON CONFLICT IGNORE left out, by the state of
-// the scheduled names, which the checks of the Streams judge. It returns
-// nil and no error for an EMIT of another object.
-func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string, at time.Time) (*sqlmodel.RowOutcomes, error) {
+// the scheduled names, which the checks of the Streams judge. An EMIT of an
+// object of the changes fails for a name that the state at lsn, whose
+// tables are those of tables, does not have (emitMissingName). It returns nil and
+// no error for an EMIT of another object.
+func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string, lsn logentry.LSN, at time.Time, tables *sqlmodel.Catalog) (*sqlmodel.RowOutcomes, error) {
+	if IsAlterEventsName(s.Stream.Name.Name) {
+		return nil, c.emitMissingName(s, params, lsn, tables)
+	}
 	t := c.streams.tables[s.Stream.Name.Name]
-	if t == nil || IsAlterEventsName(s.Stream.Name.Name) {
+	if t == nil {
 		return nil, nil
 	}
 	if pos, ok := t.ColumnIndex(t.TenantColumn); s.Async && ok && t.HasTenant() && !slices.ContainsFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == t.Columns[pos].Name }) {

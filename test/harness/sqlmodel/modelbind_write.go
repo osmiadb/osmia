@@ -228,7 +228,9 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 // tenant that the EMIT leaves out takes the tenant ID of the transaction.
 // EMIT ASYNC INTO names its receiver in the column of TENANT KEY alone: a
 // column that it leaves out takes no tenant, and its rows can have any
-// tenant.
+// tenant. ORDERING KEY, HEADERS, and the clauses of VISIBLE read the row of
+// FROM, as the values do, and RETURNING reads the event with its system
+// columns.
 func (bd *binder) bindEmit(s *syntax.Emit) error {
 	ins, err := emitInsert(s)
 	if err != nil {
@@ -243,14 +245,45 @@ func (bd *binder) bindEmit(s *syntax.Emit) error {
 	} else if pos, ok := w.def.ColumnIndex(w.def.TenantColumn); ok && w.def.HasTenant() && !slices.Contains(w.cols, pos) {
 		w.fill = pos
 	}
+	var row *scope
+	if ins.Query != nil {
+		sel := ins.Query.Selects[0]
+		row = &scope{items: []scopeItem{fromItemScope(sel.From, bd.b.selects[sel].from)}}
+	}
+	clauses := []syntax.Expr{s.OrderingKey, s.Headers}
+	if v := s.Visibility; v != nil {
+		clauses = append(clauses, v.Time, v.Named)
+	}
+	for _, e := range clauses {
+		if err := bd.bindExpr(e, row); err != nil {
+			return err
+		}
+	}
+	if s.Returning != nil {
+		def := eventsRead(w.def, catalog.ScheduledSystemColumns())
+		event := &scope{items: []scopeItem{{name: w.name, def: def, public: true}}}
+		w.returning = &syntax.Select{Items: s.Returning}
+		sb := &selectBind{from: &fromBind{def: def, table: def.ID, events: &eventsBind{}, name: w.name}, stars: map[int]bool{}}
+		for _, it := range s.Returning {
+			if !it.Star {
+				if err := bd.bindExpr(it.Expr, event); err != nil {
+					return err
+				}
+			}
+		}
+		if sb.cols, err = bd.selectColumns(w.returning, sb, event); err != nil {
+			return err
+		}
+		bd.b.selects[w.returning] = sb
+		bd.b.columns = sb.cols
+	}
 	bd.b.emit = ins
 	return nil
 }
 
 // emitInsert returns the INSERT that gives the rows of the EMIT s: of each
-// row of its VALUES, of each row of its FROM, which reads no table but
-// unnest, or one row for an EMIT without columns, which takes the DEFAULT
-// of each column.
+// row of its VALUES, of each row of its FROM, or one row for an EMIT without
+// columns, which takes the DEFAULT of each column.
 func emitInsert(s *syntax.Emit) (*syntax.Insert, error) {
 	ins := &syntax.Insert{Table: s.Stream, Columns: s.Columns}
 	switch {
@@ -263,14 +296,22 @@ func emitInsert(s *syntax.Emit) (*syntax.Insert, error) {
 	case len(s.Values) != 1:
 		return nil, NotRunForm("an EMIT with FROM and %d rows of VALUES", len(s.Values))
 	default:
-		if _, ok := s.From.First.(*syntax.TableFunc); !ok || s.From.Unnest != nil {
-			return nil, NotRunForm("an EMIT with FROM that reads a table")
-		}
 		items := make([]*syntax.SelectItem, len(s.Values[0]))
 		for k, e := range s.Values[0] {
 			items[k] = &syntax.SelectItem{Expr: e}
 		}
-		ins.Query = &syntax.Query{Selects: []*syntax.Select{{Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}
+		ins.Query = &syntax.Query{Selects: []*syntax.Select{{Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy, OrderSwitch: s.OrderSwitch}
 	}
 	return ins, nil
+}
+
+// emitRunsFrom reports whether the model gives the rows of the FROM of the
+// EMIT ins of emitInsert: none, or one that reads no table but unnest.
+func emitRunsFrom(ins *syntax.Insert) bool {
+	if ins.Query == nil {
+		return true
+	}
+	from := ins.Query.Selects[0].From
+	_, ok := from.First.(*syntax.TableFunc)
+	return ok && from.Unnest == nil
 }

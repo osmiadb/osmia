@@ -85,7 +85,7 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Steps: []history.Step{
 		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
 		{SQL: "SELECT c FROM b WHERE k = 2"},
-	}}}}, model: m}
+	}}}}, model: m, streams: newStreamChecker()}
 	steps, stmts, ok, err := c.renamedSteps(0, 4)
 	if err != nil || !ok {
 		t.Fatalf("renamedSteps = %v, %v", ok, err)

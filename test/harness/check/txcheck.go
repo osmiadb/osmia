@@ -1134,6 +1134,16 @@ func entryReadDiff(method string, rc entryReadCheck, got history.StepResult) str
 // batch does not give the result of the run of the batches one at a time, in
 // the commit order. checkEntry returns an error for a statement that the
 // checks do not run.
+//
+// The statements run as the operation sent them on the latest Shard 0
+// state, and then, for a commit on a Data Shard that reads a SHARED table,
+// on each earlier candidate (sharedCommitCandidates). When none of those
+// runs gives the entry, they run in the names of each snapshot before a
+// rename after the start of the operation (renameSnapshots), on the latest
+// Shard 0 state and on the candidates of the snapshot
+// (renamedSharedCandidates). The candidates of the snapshots do not
+// overlap, so the runs grow with the renames and the Shard 0 commits, and
+// not with their product. The first run that gives the entry decides.
 func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error {
 	before := c.markChecks()
 	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0); err != nil {
@@ -1142,16 +1152,18 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 	if c.clean(before) && c.entryReadsMatch(before, i) {
 		return c.recordSharedSeen(lsn, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
 	}
-	if c.multiShard {
-		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
-			for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
-				c.resetChecks(before, lsn)
-				if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
-					return err
-				}
-				if c.clean(before) && c.entryReadsMatch(before, i) {
-					return c.recordSharedSeen(lsn, c.statements[i], s0, nil)
-				}
+	sid := ""
+	if s := c.shardOf[lsn]; c.multiShard && s != "" && s != shardmap.MetaID && s != shardmap.GlobalID {
+		sid = s
+	}
+	if sid != "" && c.readsShared(c.statements[i]) {
+		for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
+			c.resetChecks(before, lsn)
+			if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, s0); err != nil {
+				return err
+			}
+			if c.clean(before) && c.entryReadsMatch(before, i) {
+				return c.recordSharedSeen(lsn, c.statements[i], s0, nil)
 			}
 		}
 	}
@@ -1168,15 +1180,36 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 			return err
 		}
 		if c.clean(before) && c.entryReadsMatch(before, i) {
-			c.boundSteps[lsn] = steps
-			if _, ok := c.commitScope[lsn]; ok {
-				c.commitScope[lsn] = c.extractCommitScope(i, stmts, ch)
-			}
+			c.bindRenamed(lsn, i, ch, steps, stmts)
 			return c.recordSharedSeen(lsn, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
+		}
+		if sid == "" || !c.readsShared(stmts) {
+			continue
+		}
+		for _, s0 := range c.renamedSharedCandidates(sid, lsn, at) {
+			c.resetChecks(before, lsn)
+			if err := c.checkEntryAs(lsn, i, ch, stmts, steps, s0); err != nil {
+				return err
+			}
+			if c.clean(before) && c.entryReadsMatch(before, i) {
+				c.bindRenamed(lsn, i, ch, steps, stmts)
+				return c.recordSharedSeen(lsn, stmts, s0, nil)
+			}
 		}
 	}
 	c.resetChecks(before, lsn)
 	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0)
+}
+
+// bindRenamed keeps the statements stmts, whose steps are steps, with which
+// the commit at lsn of operation i with the changes ch ran across a rename:
+// the serial run sends them, and the scope of the commit is that of their
+// names.
+func (c *TxChecker) bindRenamed(lsn logentry.LSN, i int, ch *entryChanges, steps []history.Step, stmts []syntax.Statement) {
+	c.boundSteps[lsn] = steps
+	if _, ok := c.commitScope[lsn]; ok {
+		c.commitScope[lsn] = c.extractCommitScope(i, stmts, ch)
+	}
 }
 
 // sameResultsAt returns a function that reports whether the statements stmts
@@ -1221,7 +1254,7 @@ func (c *TxChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 // changes of the SHARED tables that the commit reads while the commit runs.
 // The lower bound is the one of sharedFloor.
 func (c *TxChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
-	floor := c.sharedFloor(sid, lsn)
+	floor := c.sharedFloor(sid, lsn, lsn)
 	var starts []logentry.LSN
 	for _, name := range names {
 		for _, v := range c.model.versions[name] {
@@ -1369,7 +1402,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	b.sharedLSN = sharedLSN
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers, b.recorded = maps.Clone(c.numbers[lsn]), c.numbers[lsn]
-	c.outcomeHooks(b, c.leaderTime[lsn])
+	c.outcomeHooks(b, lsn-1, c.leaderTime[lsn])
 	for j, s := range stmts {
 		if steps[j].PageSize > 0 {
 			if q, ok := s.(*syntax.Query); ok {
@@ -2540,9 +2573,11 @@ func (ch *entryChanges) tableEffects() []string {
 // entry, and then the deletes: the entry holds one write for each key, and
 // a write after a range stays.
 func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
-	if err := m.events.apply(lsn, ch); err != nil {
+	renames, err := m.events.apply(lsn, ch)
+	if err != nil {
 		return err
 	}
+	m.renames = append(m.renames, renames...)
 	m.renames = append(m.renames, m.renamesOf(lsn, ch)...)
 	changed := map[string]bool{}
 	// tableChanged marks the names of the table id as changed.
@@ -3473,12 +3508,12 @@ func rowErrorFields(re history.RowError) string {
 }
 
 // outcomeHooks gives b the checks of the EMIT statements and of the INSERT
-// INTO dead_letters() statements of a batch at a state whose leader time is
-// at: the errors with which they fail, and what they give for their input
-// rows.
-func (c *TxChecker) outcomeHooks(b *batchRun, at time.Time) {
+// INTO dead_letters() statements of a batch at the state at lsn, whose
+// leader time is at: the errors with which they fail, and what they give
+// for their input rows.
+func (c *TxChecker) outcomeHooks(b *batchRun, lsn logentry.LSN, at time.Time) {
 	b.emitFails = func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
-		return c.emitFails(s, params, tn, at)
+		return c.emitFails(s, params, tn, lsn, at, b.catalog())
 	}
 	b.dlqFails = c.dlqFails
 }
@@ -3539,7 +3574,7 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 		return "", err
 	}
 	b := newBatchRun(st, &entryChanges{}, op.Request.Tenant)
-	c.outcomeHooks(b, c.leaderTime[lsn])
+	c.outcomeHooks(b, lsn, c.leaderTime[lsn])
 	got := op.Response.Results
 	for j, s := range c.statements[i] {
 		res, err := b.run(s, op.Request.Steps[j].Params)

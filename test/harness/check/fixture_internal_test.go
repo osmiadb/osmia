@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -281,6 +282,80 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			t.Fatalf("expected M2 before D0 in reordered commits, got %v", order)
 		}
 	})
+}
+
+// sharedRenameSchedule returns the operations and the commits of the
+// fixture shared_rename_column with D1 committed after G1 and M2, which
+// renames the column seen_v that D1 writes, and with the intervals of G1,
+// M2, and D1 given. D1 read the state of sh_cfg that G0 wrote.
+func sharedRenameSchedule(t *testing.T, g1, m2, d1Run [2]int) ([]history.Op, []history.Commit, map[logentry.LSN]string) {
+	t.Helper()
+	ops, commits, shardOf := loadScript(t, "shared_rename_column")
+	c0, err := TransactionsOnShards(ops, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1 := slices.IndexFunc(commits, func(cm history.Commit) bool { return cm.LSN == c0.committed[2][0] })
+	order := append(slices.Delete(slices.Clone(commits), d1, d1+1), commits[d1])
+	re := make([]history.Commit, len(order))
+	reShard := map[logentry.LSN]string{}
+	for k, cm := range order {
+		lsn := logentry.LSN(k + 1)
+		re[k] = history.Commit{LSN: lsn, Data: cm.Data}
+		reShard[lsn] = shardOf[cm.LSN]
+	}
+	mut := slices.Clone(ops)
+	mut[0].Invoked, mut[0].Ended = 0, 2
+	mut[1].Invoked, mut[1].Ended = 4, 6
+	mut[2].Invoked, mut[2].Ended = d1Run[0], d1Run[1]
+	mut[3].Invoked, mut[3].Ended = g1[0], g1[1]
+	mut[4].Invoked, mut[4].Ended = m2[0], m2[1]
+	return mut, re, reShard
+}
+
+// TestSharedReadAcrossRenameColumnLinearizesAtAnEarlierShard0State checks a
+// Transaction D1 on a Data Shard that reads the SHARED table sh_cfg at the
+// state of G0 and writes the column seen_v of tn_sh_out, while G1 updates
+// sh_cfg and M2 renames seen_v. D1 commits after both with the names of its
+// snapshot: the checks run it in the names of the state before its entry on
+// the state of G0, which is a Shard 0 state of the catalog of the snapshot
+// before M2. When M2 ends before D1 starts, D1 bound its names after M2, and
+// when G1 ends before D1 starts, D1 cannot read the state of G0: each is a
+// violation of TX-3.
+func TestSharedReadAcrossRenameColumnLinearizesAtAnEarlierShard0State(t *testing.T) {
+	ops, commits, shardOf := sharedRenameSchedule(t, [2]int{10, 40}, [2]int{20, 30}, [2]int{15, 35})
+	c, err := TransactionsOnShards(ops, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.violations) > 0 {
+		t.Fatalf("D1 across the rename of seen_v, which read the state of G0, is reported: %v", c.violations)
+	}
+	g0, d1 := c.committed[1][0], c.committed[2][0]
+	if got := c.sharedSeen[d1]; got != g0 {
+		t.Fatalf("D1 at LSN %d read sh_cfg at LSN %d, want G0 at LSN %d", d1, got, g0)
+	}
+	if steps := c.boundSteps[d1]; len(steps) < 2 || !strings.Contains(steps[1].SQL, `"seen_w"`) {
+		t.Fatalf("D1 runs as %v in the serial run, want the name seen_w", steps)
+	}
+	for _, bad := range []struct {
+		name       string
+		g1, m2, d1 [2]int
+	}{
+		{"M2 ended before D1 started", [2]int{10, 40}, [2]int{11, 14}, [2]int{15, 35}},
+		{"G1 ended before D1 started", [2]int{10, 14}, [2]int{20, 30}, [2]int{15, 35}},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			ops, commits, shardOf := sharedRenameSchedule(t, bad.g1, bad.m2, bad.d1)
+			c, err := TransactionsOnShards(ops, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(c.violations, func(v history.Violation) bool { return v.Invariant == "TX-3" }) {
+				t.Fatalf("got %v, want TX-3", c.violations)
+			}
+		})
+	}
 }
 
 // TestSharedLinearizeNominalTypeScope verifies that CREATE TYPE / DROP TYPE

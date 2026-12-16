@@ -176,7 +176,7 @@ func (c *TxChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 		return 0, err
 	}
 	b := newBatchRun(st, &entryChanges{}, op.Request.Tenant)
-	c.outcomeHooks(b, c.leaderTime[lsn])
+	c.outcomeHooks(b, lsn, c.leaderTime[lsn])
 	for _, j := range stmts {
 		res, err := b.run(c.statements[i][j], op.Request.Steps[j].Params)
 		rows := b.takeOutcomes()

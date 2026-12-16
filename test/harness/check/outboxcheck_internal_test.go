@@ -865,7 +865,7 @@ func TestTheChecksPredictTheFailuresOfEmitAsync(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		_, err := c.emitFails(p.Statement.(*syntax.Emit), nil, tenantA, time.Unix(1, 0))
+		_, err := c.emitFails(p.Statement.(*syntax.Emit), nil, tenantA, 0, time.Unix(1, 0), c.model.catalog())
 		var got sqlmodel.Failures
 		if fe, ok := errors.AsType[*sqlmodel.FailError](err); ok {
 			got = fe.Fails

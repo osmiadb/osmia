@@ -745,9 +745,9 @@ func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T
 	if len(c.Violations()) > 0 {
 		t.Fatalf("valid cross-shard read at intermediate unrelated Shard 0 commit falsely rejected: %v", c.Violations())
 	}
-	g2LSN := c.Committed()[2][0]
-	t1LSN := c.Committed()[4][0]
-	if got := c.ShardCausalFloor()[t1LSN]; got != g2LSN {
+	g2LSN := c.Committed(2)[0]
+	t1LSN := c.Committed(4)[0]
+	if got := c.ShardCausalFloor(t1LSN); got != g2LSN {
 		t.Fatalf("shardCausalFloor[T1=%d] = %d, want G2=%d", t1LSN, got, g2LSN)
 	}
 	if shard0, tenant, ok := c.MatchedSharedSnap(5); !ok || shard0 != g2LSN || tenant != t1LSN {
@@ -865,7 +865,7 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			lsnG2, lsnTa, lsnTb := c.Committed()[g2][0], c.Committed()[ta][0], c.Committed()[tb][0]
+			lsnG2, lsnTa, lsnTb := c.Committed(g2)[0], c.Committed(ta)[0], c.Committed(tb)[0]
 			if shardOf[lsnTa] != shardOf[lsnTb] || lsnG2 >= lsnTa || lsnTa >= lsnTb {
 				t.Fatalf("the commits are G2 %d, T_a %d on %s, T_b %d on %s; want G2, T_a, T_b in this order, T_a and T_b on one shard", lsnG2, lsnTa, shardOf[lsnTa], lsnTb, shardOf[lsnTb])
 			}
@@ -1042,7 +1042,7 @@ func TestSharedFloorOfAKeyThatCommitsTwice(t *testing.T) {
 			if len(c.Violations()) > 0 {
 				t.Fatalf("violations: %v", c.Violations())
 			}
-			if got := len(c.Committed()[b]); got != 2 {
+			if got := len(c.Committed(b)); got != 2 {
 				t.Fatalf("the key committed %d times, want 2", got)
 			}
 		})
@@ -1131,8 +1131,8 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lsnG2, lsnD := c.Committed()[g2][0], c.Committed()[d][0]
-			if seen := c.SharedSeen()[lsnD]; seen != lsnG2 {
+			lsnG2, lsnD := c.Committed(g2)[0], c.Committed(d)[0]
+			if seen := c.SharedSeen(lsnD); seen != lsnG2 {
 				t.Errorf("the lower bound of D at LSN %d is LSN %d, want G2 at LSN %d", lsnD, seen, lsnG2)
 			}
 			got := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" })
@@ -1241,11 +1241,11 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					lsnLast, lsnD := c.Committed()[last][0], c.Committed()[d][0]
-					if c.BoundSteps()[lsnD] == nil {
+					lsnLast, lsnD := c.Committed(last)[0], c.Committed(d)[0]
+					if _, ok := c.BoundSteps(lsnD); !ok {
 						t.Fatalf("D at LSN %d passed without the name after R", lsnD)
 					}
-					if seen := c.SharedSeen()[lsnD]; seen != lsnLast {
+					if seen := c.SharedSeen(lsnD); seen != lsnLast {
 						t.Errorf("the lower bound of D at LSN %d is LSN %d, want LSN %d", lsnD, seen, lsnLast)
 					}
 					got := slices.ContainsFunc(c.Violations(), func(v history.Violation) bool { return v.Invariant == "TX-3" })

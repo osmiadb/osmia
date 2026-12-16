@@ -373,3 +373,110 @@ func TestOrderGivesThePositionsOfTheColumnsOfTheResult(t *testing.T) {
 		t.Errorf("Order of a column that the result leaves out = %v, want an error", got)
 	}
 }
+
+// idE is the object ID of the Stream e of eventsCatalogs.
+const idE catalog.ObjectID = 103
+
+// eventsCatalogs returns the catalog of snapshot with the Stream e (k, c),
+// and the catalog of renamed with e after RENAME COLUMN c TO d and RENAME
+// TO e2.
+func eventsCatalogs(t *testing.T) (snap, cur *sqlmodel.Catalog) {
+	t.Helper()
+	e := catalog.NewTable(idE)
+	must(e.AddColumn("k", types.Of(types.Int64)))
+	must(e.AddColumn("c", nullable(t, types.Of(types.Int64))))
+	snap = snapshot(t)
+	if err := snap.PutEvents("e", e); err != nil {
+		t.Fatal(err)
+	}
+	cur = renamed(t, snap)
+	e2 := e.Clone()
+	e2.Columns[1].Name = "d"
+	if err := cur.PutEvents("e2", e2); err != nil {
+		t.Fatal(err)
+	}
+	return snap, cur
+}
+
+func TestUnparseNamesTheStreamsOfEmitsAndOfReadsOfEvents(t *testing.T) {
+	snap, cur := eventsCatalogs(t)
+	for _, tc := range []struct{ sql, want string }{{
+		sql:  "EMIT INTO e (k, c) VALUES ($p1, $p2), (3, NULL) ORDERING KEY $p3 VISIBLE AFTER $p4 NAMED $p5 ON CONFLICT IGNORE ON ROW ERROR SKIP RETURNING _receipt, c",
+		want: `EMIT INTO "e2" ("k", "d") VALUES ($p1, $p2), (3, NULL) ORDERING KEY $p3 VISIBLE AFTER $p4 NAMED $p5 ON CONFLICT IGNORE ON ROW ERROR SKIP RETURNING "_receipt" AS "_receipt", "d" AS "c"`,
+	}, {
+		sql:  "EMIT ASYNC INTO e (k, c) VALUES (h.k, h.v) HEADERS $p1 VISIBLE AT $p2 FROM t AS h WHERE h.v > 0 ORDER BY h.o DESC",
+		want: `EMIT ASYNC INTO "e2" ("k", "d") VALUES ("h"."k", "h"."w") HEADERS $p1 VISIBLE AT $p2 FROM "u" AS "h" WHERE "h"."w" > 0 ORDER BY "h"."o" DESC NULLS FIRST`,
+	}, {
+		sql:  "EMIT INTO e",
+		want: `EMIT INTO "e2"`,
+	}, {
+		sql:  "SELECT _event_id, c FROM e WHERE _seq = $p1 AND e.c > 0",
+		want: `SELECT "_event_id" AS "_event_id", "d" AS "c" FROM "e2" AS "e" WHERE ("_seq" = $p1) AND ("e"."d" > 0)`,
+	}, {
+		sql:  "SELECT * FROM e ORDER BY _seq",
+		want: `SELECT "e"."_event_id" AS "_event_id", "e"."_seq" AS "_seq", "e"."_emitted_at" AS "_emitted_at", "e"."_visible_at" AS "_visible_at", "e"."_ordering_key" AS "_ordering_key", "e"."_name" AS "_name", "e"."_headers" AS "_headers", "e"."_caused_by" AS "_caused_by", "e"."k" AS "k", "e"."d" AS "c" FROM "e2" AS "e" ORDER BY "_seq" NULLS LAST`,
+	}, {
+		sql:  "SELECT _receipt, e.c FROM scheduled_events(e)",
+		want: `SELECT "_receipt" AS "_receipt", "e2"."d" AS "c" FROM scheduled_events("e2")`,
+	}, {
+		sql:  "SELECT x.c FROM scheduled_events(e) AS x",
+		want: `SELECT "x"."d" AS "c" FROM scheduled_events("e2") AS "x"`,
+	}} {
+		b, err := sqlmodel.Bind(snap, parse(t, tc.sql), nil)
+		if err != nil {
+			t.Errorf("Bind %q: %v", tc.sql, err)
+			continue
+		}
+		text, err := sqlmodel.Unparse(b, cur)
+		if err != nil {
+			t.Errorf("Unparse %q: %v", tc.sql, err)
+			continue
+		}
+		if text != tc.want {
+			t.Errorf("Unparse %q\n got %s\nwant %s", tc.sql, text, tc.want)
+		}
+		if _, err := sqlmodel.Bind(cur, parse(t, text), nil); err != nil {
+			t.Errorf("Bind the text %q against the catalog: %v", text, err)
+		}
+		if _, err := sqlmodel.Bind(cur, parse(t, tc.sql), nil); !sqlmodel.MissingName(err) {
+			t.Errorf("Bind %q against the catalog after the renames: %v, want an error of a missing name", tc.sql, err)
+		}
+	}
+}
+
+func TestADroppedColumnOfAStreamIsAMissingName(t *testing.T) {
+	snap, _ := eventsCatalogs(t)
+	cur := snap.Clone()
+	old, _, _ := snap.TableByID(idE)
+	e := old.Clone()
+	e.Columns = e.Columns[:1]
+	if err := cur.PutEvents("e", e); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"EMIT INTO e (k, c) VALUES (1, 2)", "EMIT INTO e (k) VALUES (1) RETURNING c", "SELECT c FROM e", "SELECT _seq FROM scheduled_events(e) WHERE c = 1"} {
+		b := must(sqlmodel.Bind(snap, parse(t, sql), nil))
+		if text, err := sqlmodel.Unparse(b, cur); !sqlmodel.MissingName(err) {
+			t.Errorf("Unparse %q = %q, %v, want an error of a missing name", sql, text, err)
+		}
+	}
+	// scheduled_events() reads a Stream or a Queue, and not a table.
+	if _, err := sqlmodel.Bind(snap, parse(t, "SELECT k FROM scheduled_events(t)"), nil); !sqlmodel.MissingName(err) {
+		t.Errorf("Bind of scheduled_events() of a table: %v, want an error of a missing name", err)
+	}
+}
+
+func TestTheModelRunsNoEmitFromATableAndNoReadOfEvents(t *testing.T) {
+	snap, _ := eventsCatalogs(t)
+	st := state(t, snap)
+	b := must(sqlmodel.Bind(snap, parse(t, "EMIT INTO e (k, c) VALUES (h.k, h.v) FROM t AS h"), nil))
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Emit(b); !sqlmodel.NotRun(err) {
+		t.Errorf("Emit from a table: %v, want a form that the model does not run", err)
+	}
+	b = must(sqlmodel.Bind(snap, parse(t, "SELECT k FROM e"), nil))
+	if _, err := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{}).Run(b); !sqlmodel.NotRun(err) {
+		t.Errorf("Run of a read of events: %v, want a form that the model does not run", err)
+	}
+	if _, ok := b.Whole(); ok {
+		t.Errorf("Whole of a read of events = true, want false")
+	}
+}

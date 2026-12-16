@@ -47,6 +47,8 @@ func Unparse(b *Bound, cat *Catalog) (string, error) {
 		u.update(s)
 	case *syntax.Delete:
 		u.delete(s)
+	case *syntax.Emit:
+		u.emit(s)
 	default:
 		return "", NotRunForm("Unparse of the statement %T", s)
 	}
@@ -122,7 +124,9 @@ func (u *unparser) table(id catalog.ObjectID) (*catalog.Table, string) {
 // def of the binding.
 func (u *unparser) columnName(def *catalog.Table, isTable bool, pos int) string {
 	c := def.Columns[pos]
-	if !isTable {
+	if !isTable || c.ID == 0 {
+		// A system column of the events of a Stream or a Queue has the
+		// column ID 0 and keeps its name.
 		return c.Name
 	}
 	t, _ := u.table(def.ID)
@@ -142,7 +146,7 @@ func (u *unparser) columnName(def *catalog.Table, isTable bool, pos int) string 
 // its ID, which columnName reports.
 func (u *unparser) columnType(def *catalog.Table, isTable bool, pos int) types.Type {
 	c := def.Columns[pos]
-	if isTable {
+	if isTable && c.ID != 0 {
 		if t, _, ok := u.cat.TableByID(def.ID); ok {
 			if i, ok := t.ColumnIndex(c.ID); ok {
 				return t.Columns[i].Type.ValueType()
@@ -870,6 +874,18 @@ func (u *unparser) fromItem(from *syntax.From, fb *fromBind) (uitem, string) {
 		}
 		b.WriteString(")")
 		return uitem{def: fb.def, name: tf.Alias.Name, aliased: true}, b.String()
+	case fb.events != nil && fb.events.scheduled != nil:
+		tf := fb.events.scheduled
+		_, name := u.table(fb.table)
+		text := tf.Name.Name + "(" + quoteIdent(name) + ")"
+		it := uitem{def: fb.def, catalog: true, name: fb.name}
+		if tf.Alias != nil {
+			text += " AS " + ident(tf.Alias)
+			it.aliased = true
+		} else {
+			it.qual = []string{name}
+		}
+		return it, text
 	}
 	t := from.First.(*syntax.TableName)
 	_, name := u.table(fb.table)
@@ -1029,4 +1045,125 @@ func (u *unparser) delete(s *syntax.Delete) {
 		u.expr(s.Where, sc)
 	}
 	u.returning(w, sc, name)
+}
+
+// emit prints the EMIT s: its target and its columns by their names in cat,
+// and the expressions of its values, of its clauses, and of its FROM in the
+// level of the row of its FROM.
+func (u *unparser) emit(s *syntax.Emit) {
+	w := u.b.write
+	_, name := u.table(w.def.ID)
+	u.w("EMIT ")
+	if s.Async {
+		u.w("ASYNC ")
+	}
+	u.w("INTO ", quoteIdent(name))
+	var row *uscope
+	var from string
+	var q *syntax.Query
+	if ins := u.b.emit; ins.Query != nil {
+		q = ins.Query
+		var it uitem
+		it, from = u.fromItem(s.From, u.b.selects[q.Selects[0]].from)
+		row = &uscope{items: []uitem{it}}
+	}
+	if s.Columns != nil {
+		u.w(" (")
+		for i, pos := range w.cols {
+			if i > 0 {
+				u.w(", ")
+			}
+			u.w(quoteIdent(u.columnName(w.def, true, pos)))
+		}
+		u.w(") VALUES ")
+		for i, tuple := range s.Values {
+			if i > 0 {
+				u.w(", ")
+			}
+			u.w("(")
+			u.exprs(tuple, row)
+			u.w(")")
+		}
+	}
+	if s.OrderingKey != nil {
+		u.w(" ORDERING KEY ")
+		u.expr(s.OrderingKey, row)
+	}
+	if s.Headers != nil {
+		u.w(" HEADERS ")
+		u.expr(s.Headers, row)
+	}
+	if v := s.Visibility; v != nil {
+		if v.After {
+			u.w(" VISIBLE AFTER ")
+		} else {
+			u.w(" VISIBLE AT ")
+		}
+		u.expr(v.Time, row)
+		if v.Named != nil {
+			u.w(" NAMED ")
+			u.expr(v.Named, row)
+		}
+		switch v.OnConflict {
+		case syntax.ConflictIgnore:
+			u.w(" ON CONFLICT IGNORE")
+		case syntax.ConflictReject:
+			u.w(" ON CONFLICT REJECT")
+		}
+	}
+	if q != nil {
+		qb := u.b.queries[q]
+		u.w(" FROM ", from)
+		if s.Where != nil {
+			u.w(" WHERE ")
+			u.expr(s.Where, row)
+		}
+		if qb.orderErr != nil && (len(q.OrderBy) > 0 || q.OrderSwitch != nil) {
+			u.fail(qb.orderErr)
+			return
+		}
+		if len(q.OrderBy) > 0 {
+			u.w(" ORDER BY ")
+			u.emitOrder(qb.order, row)
+		}
+		if sw := q.OrderSwitch; sw != nil {
+			u.w(" ORDER BY SWITCH $", sw.Param.Name)
+			if sw.Default != nil {
+				u.w(" DEFAULT ", quoteString(sw.Default.Text))
+			}
+			for i, br := range sw.Branches {
+				u.w(" WHEN ", quoteString(br.Label.Text), " THEN ")
+				u.emitOrder(qb.branches[i], row)
+			}
+			u.w(" END")
+		}
+	}
+	if s.OnRowErrorSkip {
+		u.w(" ON ROW ERROR SKIP")
+	}
+	if w.returning != nil {
+		sb := u.b.selects[w.returning]
+		sc := &uscope{items: []uitem{{def: sb.from.def, catalog: true, qual: []string{name}}}}
+		u.returning(w, sc, name)
+	}
+}
+
+// emitOrder prints the keys of ORDER BY of the FROM of an EMIT, whose row is
+// in the level row. An EMIT has no columns of a result that ORDER BY can
+// name, so each key gives its expression.
+func (u *unparser) emitOrder(keys []sortKey, row *uscope) {
+	for i, k := range keys {
+		if i > 0 {
+			u.w(", ")
+		}
+		u.sortExpr(k.expr, row)
+		if k.desc {
+			u.w(" DESC")
+		}
+		if k.nullsFirst {
+			u.w(" NULLS FIRST")
+		} else {
+			u.w(" NULLS LAST")
+		}
+	}
 }

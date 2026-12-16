@@ -566,10 +566,10 @@ func stmtReadTables(s syntax.Statement, add func(string)) bool {
 	return ok
 }
 
-// opReadsShared reports whether any statement of operation i reads a SHARED table.
-func (c *TxChecker) opReadsShared(i int) bool {
+// readsShared reports whether any statement of stmts reads a SHARED table.
+func (c *TxChecker) readsShared(stmts []syntax.Statement) bool {
 	found := false
-	for _, s := range c.statements[i] {
+	for _, s := range stmts {
 		stmtReadTables(s, func(name string) {
 			if found {
 				return
@@ -597,16 +597,40 @@ func (c *TxChecker) opReadsShared(i int) bool {
 // linearize cleanly before a concurrent Shard 0 commit. Candidates are ordered
 // newest first.
 func (c *TxChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logentry.LSN {
-	minS0 := c.sharedFloor(sid, lsn)
-	if minS0 >= lsn {
+	return c.shard0States(c.sharedFloor(sid, lsn, lsn), lsn)
+}
+
+// renamedSharedCandidates returns the Shard 0 states, newest first, at which
+// the commit at lsn on the Data Shard sid of a transaction whose statements
+// bound against the catalog of the state at at (renameSnapshots) can have
+// read its SHARED tables: those whose catalog has the names of that
+// catalog, from the last rename at or before at up to at. A later state has
+// the names of a rename that the statements did not see, and an earlier
+// state is a candidate of an earlier snapshot, so each Shard 0 state is a
+// candidate of one snapshot alone. Their lowest state is that of sharedFloor
+// with the catalog-changing Meta commits at or before at.
+func (c *TxChecker) renamedSharedCandidates(sid string, lsn, at logentry.LSN) []logentry.LSN {
+	floor := c.sharedFloor(sid, lsn, at+1)
+	for _, r := range c.model.renames {
+		if r.lsn <= at {
+			floor = max(floor, r.lsn)
+		}
+	}
+	return c.shard0States(floor, at+1)
+}
+
+// shard0States returns the Shard 0 states from floor to before below,
+// newest first: floor, and each Shard 0 commit after it.
+func (c *TxChecker) shard0States(floor, below logentry.LSN) []logentry.LSN {
+	if floor >= below {
 		return nil
 	}
 	set := map[logentry.LSN]bool{}
-	if minS0 > 0 {
-		set[minS0] = true
+	if floor > 0 {
+		set[floor] = true
 	}
 	for _, gLSN := range c.shard0LSNs {
-		if gLSN >= minS0 && gLSN < lsn {
+		if gLSN >= floor && gLSN < below {
 			set[gLSN] = true
 		}
 	}
@@ -616,15 +640,16 @@ func (c *TxChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logen
 	return out
 }
 
-// sharedFloor returns the lowest Shard 0 state that sharedCommitCandidates
-// gives the commit at lsn on the Data Shard sid: c.maxSharedLSN[sid], or a
-// later catalog-changing Meta commit that modified a catalog object that the
-// commit touches.
-func (c *TxChecker) sharedFloor(sid string, lsn logentry.LSN) logentry.LSN {
+// sharedFloor returns the lowest Shard 0 state that the commit at lsn on the
+// Data Shard sid can have read: c.maxSharedLSN[sid], or a later
+// catalog-changing Meta commit at an LSN below before that modified a
+// catalog object that the commit touches. sharedCommitCandidates takes the
+// Meta commits before the commit.
+func (c *TxChecker) sharedFloor(sid string, lsn, before logentry.LSN) logentry.LSN {
 	floor := c.maxSharedLSN[sid]
 	cs := c.commitScope[lsn]
 	for _, mLSN := range c.metaLSNs {
-		if mLSN >= lsn {
+		if mLSN >= before {
 			break
 		}
 		if scopesOverlap(cs, c.metaChanged[mLSN]) {

@@ -84,7 +84,7 @@ func TestCheckTransactionsFindsNoViolationInTheAlterScript(t *testing.T) {
 		t.Fatalf("the read of the script returned %v, want a row %s", rows, want)
 	}
 	tx := commitOf(t, commits, 6)
-	steps, ok := c.BoundSteps()[commits[tx].LSN]
+	steps, ok := c.BoundSteps(commits[tx].LSN)
 	if !ok || len(steps) == 0 || steps[0].SQL != `UPDATE "u" SET "m" = "m" + 1 WHERE "k" = 1` {
 		t.Fatalf("the Transaction across the renames runs as %v in the serial run, want the names of the state before its entry", steps)
 	}
@@ -135,12 +135,98 @@ func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
 				t.Fatalf("the checks of the serial run reported %v, want none", vs)
 			}
 			tx := commitOf(t, commits, 3)
-			steps, ok := ch.BoundSteps()[commits[tx].LSN]
+			steps, ok := ch.BoundSteps(commits[tx].LSN)
 			if !ok || len(steps) == 0 || steps[0].SQL != `UPDATE "t" SET "m" = 1 WHERE "k" = 1` {
 				t.Fatalf("the Transaction across the rename runs as %v in the serial run, want the names of the state before its entry", steps)
 			}
 		})
 	}
+}
+
+// TestCheckSerialRunsEachStatementAcrossARenameInTheNamesOfTheState runs a
+// Transaction across RENAME COLUMN of a table, of a Stream, and of a Queue
+// for each place of a statement that names a column: the value of SET, WHERE
+// behind AND, WHERE of a DELETE, RETURNING, the select list of a read, the
+// columns of an INSERT ... SELECT whose query returns no row, an EMIT, and a
+// read of the events of a Stream and of the scheduled events of a Queue.
+// The Transaction touches no row that names the column, and commits after
+// the renames with the names of its snapshot. The checks bind each
+// statement before they read a row, so the history check runs it in the
+// names of the state before its entry, and the serial run sends those
+// names.
+func TestCheckSerialRunsEachStatementAcrossARenameInTheNamesOfTheState(t *testing.T) {
+	setup := []string{
+		createMarkerTable,
+		"CREATE TABLE t (k INT64, n INT64, w Nullable(INT64), PRIMARY KEY (k))",
+		"CREATE TABLE s (k INT64, PRIMARY KEY (k))",
+		"CREATE STREAM alt_ev_rs (k INT64, c Nullable(INT64))",
+		"CREATE QUEUE alt_ev_rq (k INT64, c Nullable(INT64))",
+	}
+	renames := []string{"ALTER TABLE t RENAME COLUMN n TO m", "ALTER STREAM alt_ev_rs RENAME COLUMN c TO d", "ALTER QUEUE alt_ev_rq RENAME COLUMN c TO d"}
+	update := history.Step{SQL: "UPDATE t SET w = 1 WHERE k = 1 AND n = 0"}
+	for _, c := range []struct {
+		name  string
+		steps []history.Step
+		// want is the text of each statement in the serial run.
+		want []string
+		// only, when it is not nil, are the renames in place of renames.
+		only []string
+	}{
+		{"a value of SET", []history.Step{{SQL: "UPDATE t SET w = n + 1 WHERE k = 1"}}, []string{`UPDATE "t" SET "w" = "m" + 1 WHERE "k" = 1`}, nil},
+		{"WHERE behind AND", []history.Step{update}, []string{`UPDATE "t" SET "w" = 1 WHERE ("k" = 1) AND ("m" = 0)`}, nil},
+		{"WHERE of a DELETE", []history.Step{{SQL: "DELETE FROM t WHERE k = 1 AND n = 0"}}, []string{`DELETE FROM "t" WHERE ("k" = 1) AND ("m" = 0)`}, nil},
+		{"RETURNING", []history.Step{{SQL: "UPDATE t SET w = 1 WHERE k = 1 RETURNING n"}}, []string{`UPDATE "t" SET "w" = 1 WHERE "k" = 1 RETURNING "m" AS "n"`}, nil},
+		{"the select list of a read", []history.Step{{SQL: "SELECT n FROM t WHERE k = 1"}}, []string{`SELECT "m" AS "n" FROM "t" WHERE "k" = 1`}, nil},
+		{"INSERT ... SELECT of no row", []history.Step{{SQL: "INSERT INTO t (k, n) SELECT k, k FROM s"}}, []string{`INSERT INTO "t" ("k", "m") SELECT "k" AS "k", "k" AS "k" FROM "s"`}, nil},
+		{"EMIT", []history.Step{{SQL: "EMIT INTO alt_ev_rs (k, c) VALUES (1, 2)"}}, []string{`EMIT INTO "alt_ev_rs" ("k", "d") VALUES (1, 2)`}, renames[1:2]},
+		{"EMIT across RENAME TO", []history.Step{{SQL: "EMIT INTO alt_ev_rs (k, c) VALUES (1, 2)"}}, []string{`EMIT INTO "alt_ev_rt" ("k", "d") VALUES (1, 2)`}, []string{renames[1], "ALTER STREAM alt_ev_rs RENAME TO alt_ev_rt"}},
+		{"a read of a Stream", []history.Step{{SQL: "SELECT _event_id, c FROM alt_ev_rs WHERE _seq = 1"}, update}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM "alt_ev_rs" WHERE "_seq" = 1`}, nil},
+		{"a read of a Queue", []history.Step{{SQL: "SELECT _event_id, c FROM scheduled_events(alt_ev_rq)"}, update}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM scheduled_events("alt_ev_rq")`}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rename := ddlOf(4, renames...)
+			if c.only != nil {
+				rename = ddlOf(4, c.only...)
+			}
+			reqs := []txOp{
+				ddlOf(1, setup...),
+				{method: history.MethodExecuteTx, steps: []history.Step{{SQL: "INSERT INTO t (k, n) VALUES (2, 5)"}, {SQL: "EMIT INTO alt_ev_rs (k, c) VALUES (0, 1)"}, check.MarkerStep(2)}},
+				{method: history.MethodTransaction, steps: c.steps, between: &rename, decide: func([]history.StepResult) ([]history.Step, bool) {
+					return []history.Step{check.MarkerStep(3)}, false
+				}},
+			}
+			ops, commits, state := runScript(t, reqs, []history.Outcome{history.OK, history.OK, history.OK, history.OK})
+			ch, err := check.Transactions(ops, commits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ch.Violations()) > 0 {
+				t.Fatalf("CheckTransactions reported %v, want none", ch.Violations())
+			}
+			if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
+				t.Fatalf("the checks of the serial run reported %v, want none", vs)
+			}
+			steps, ok := ch.BoundSteps(commits[commitOf(t, commits, 3)].LSN)
+			if !ok || len(steps) < len(c.want) {
+				t.Fatalf("the Transaction across the renames runs as %v in the serial run, want %q", steps, c.want)
+			}
+			for j, want := range c.want {
+				if steps[j].SQL != want {
+					t.Errorf("statement %d of the Transaction across the renames runs as %q in the serial run, want %q", j, steps[j].SQL, want)
+				}
+			}
+		})
+	}
+}
+
+// ddlOf returns a batch of the DDL statements sqls with the marker m in its
+// key.
+func ddlOf(m int64, sqls ...string) txOp {
+	op := txOp{method: history.MethodExecuteTx, key: ddlMarkerKey(m)}
+	for _, sql := range sqls {
+		op.steps = append(op.steps, history.Step{SQL: sql})
+	}
+	return op
 }
 
 // editTable returns the commit c with the definition of the table that its
@@ -715,7 +801,7 @@ func TestCheckTransactionsFollowsTheEventsScript(t *testing.T) {
 		checkReports(t, edited, commits, "TX-2", "does not return its event")
 	})
 	t.Run("another value of ADD COLUMN", func(t *testing.T) {
-		add := slices.IndexFunc(commits, func(cm history.Commit) bool { return c.CommitOp()[cm.LSN] == eventsOpAdd })
+		add := slices.IndexFunc(commits, func(cm history.Commit) bool { i, ok := c.CommitOp(cm.LSN); return ok && i == eventsOpAdd })
 		edited := slices.Clone(commits)
 		edited[add] = editEntry(t, commits[add], func(ms []logentry.Mutation) []logentry.Mutation {
 			for k, m := range ms {

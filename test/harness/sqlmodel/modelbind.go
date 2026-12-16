@@ -137,13 +137,27 @@ type selectBind struct {
 	sorts []syntax.Expr
 }
 
-// fromBind is the FROM item of a SELECT part: a table, a query of WITH, or
-// unnest of an Array, with its definition at the catalog of the binding.
+// fromBind is the FROM item of a SELECT part: a table, a query of WITH,
+// unnest of an Array, or the events of a Stream or a Queue, with its
+// definition at the catalog of the binding. The definition of the events
+// (eventsRead) has the system columns, of the column ID 0, before the
+// columns of the events.
 type fromBind struct {
 	def    *catalog.Table
 	table  catalog.ObjectID
 	cte    *syntax.CTE
 	unnest *syntax.TableFunc
+	events *eventsBind
+	// name is the name by which the statement names the item: its alias,
+	// or its name.
+	name string
+}
+
+// eventsBind is a read of the events of a Stream or a Queue: the call of
+// scheduled_events() that reads its scheduled events, or nil for its
+// visible events.
+type eventsBind struct {
+	scheduled *syntax.TableFunc
 }
 
 // Statement returns the statement that b binds, after the OPTIONAL parts and
@@ -205,7 +219,7 @@ func (b *Bound) Whole() (catalog.ObjectID, bool) {
 	}
 	s := q.Selects[0]
 	sb := b.selects[s]
-	if sb.from == nil || sb.from.table == 0 || s.Where != nil || s.Distinct || sb.grouped || len(s.Items) != 1 || !s.Items[0].Star || s.Items[0].Table != nil {
+	if sb.from == nil || sb.from.table == 0 || sb.from.events != nil || s.Where != nil || s.Distinct || sb.grouped || len(s.Items) != 1 || !s.Items[0].Star || s.Items[0].Table != nil {
 		return 0, false
 	}
 	return sb.from.table, true
@@ -302,7 +316,7 @@ func (bd *binder) read(id catalog.ObjectID) {
 
 // name notes that the statement names the column at pos of the table t.
 func (bd *binder) name(t *catalog.Table, pos int) {
-	if t.ID == 0 {
+	if t.ID == 0 || t.Columns[pos].ID == 0 {
 		return
 	}
 	if bd.b.named[t.ID] == nil {
@@ -605,13 +619,12 @@ func (bd *binder) bindSelect(s *syntax.Select, outer *scope, ctes *cteScope) (*s
 	sb := &selectBind{stars: map[int]bool{}}
 	sc := &scope{outer: outer, ctes: ctes}
 	if s.From != nil {
-		fb, name, err := bd.bindFrom(s.From, ctes)
+		fb, err := bd.bindFrom(s.From, ctes)
 		if err != nil {
 			return nil, nil, err
 		}
 		sb.from = fb
-		t, isName := s.From.First.(*syntax.TableName)
-		sc.items = []scopeItem{{name: name, def: fb.def, public: fb.table != 0 && isName && t.Alias == nil}}
+		sc.items = []scopeItem{fromItemScope(s.From, fb)}
 	}
 	if err := bd.bindExpr(s.Where, sc); err != nil {
 		return nil, nil, err
@@ -659,41 +672,89 @@ func (bd *binder) bindSelect(s *syntax.Select, outer *scope, ctes *cteScope) (*s
 	return sb, items, nil
 }
 
-// bindFrom binds the FROM item of from, with the queries of WITH ctes, and
-// returns the name by which the statement names it. The load sends no
-// unnest after a comma.
-func (bd *binder) bindFrom(from *syntax.From, ctes *cteScope) (*fromBind, string, error) {
+// fromItemScope returns the FROM item fb of from as an item of a level. A
+// table or the events of a Stream or a Queue without an alias can also be
+// named with the namespace public before its name.
+func fromItemScope(from *syntax.From, fb *fromBind) scopeItem {
+	t, isName := from.First.(*syntax.TableName)
+	return scopeItem{name: fb.name, def: fb.def, public: fb.table != 0 && isName && t.Alias == nil}
+}
+
+// bindFrom binds the FROM item of from, with the queries of WITH ctes. The
+// load sends no unnest after a comma.
+func (bd *binder) bindFrom(from *syntax.From, ctes *cteScope) (*fromBind, error) {
 	if from.Unnest != nil {
-		return nil, "", NotRunForm("unnest after a comma in FROM")
+		return nil, NotRunForm("unnest after a comma in FROM")
 	}
 	if tf, ok := from.First.(*syntax.TableFunc); ok {
+		if strings.EqualFold(tf.Name.Name, "scheduled_events") {
+			return bd.bindScheduled(tf)
+		}
 		return bd.bindUnnest(tf)
 	}
 	t, ok := from.First.(*syntax.TableName)
 	if !ok || t.Name.Schema != nil {
-		return nil, "", NotRunForm("the FROM item %T", from.First)
+		return nil, NotRunForm("the FROM item %T", from.First)
 	}
 	name, as := t.Name.Name.Name, t.Name.Name.Name
 	if t.Alias != nil {
 		as = t.Alias.Name
 	}
 	if c := ctes.find(name); c != nil {
-		return &fromBind{def: bd.b.ctes[c], cte: c}, as, nil
+		return &fromBind{def: bd.b.ctes[c], cte: c, name: as}, nil
 	}
 	def, ok := bd.cat.Table(name)
 	if !ok {
-		return nil, "", fmt.Errorf("%w %s", ErrNoTable, name)
+		return nil, fmt.Errorf("%w %s", ErrNoTable, name)
+	}
+	if bd.cat.IsEvents(def.ID) {
+		return &fromBind{def: eventsRead(def, catalog.EventSystemColumns()), table: def.ID, events: &eventsBind{}, name: as}, nil
 	}
 	bd.read(def.ID)
-	return &fromBind{def: def, table: def.ID}, as, nil
+	return &fromBind{def: def, table: def.ID, name: as}, nil
+}
+
+// bindScheduled binds scheduled_events(<stream>) [AS <alias>] in FROM: the
+// scheduled events of the Stream or the Queue of the name.
+func (bd *binder) bindScheduled(tf *syntax.TableFunc) (*fromBind, error) {
+	var ref *syntax.ColumnRef
+	if len(tf.Args) == 1 {
+		ref, _ = tf.Args[0].(*syntax.ColumnRef)
+	}
+	if ref == nil || len(ref.Parts) != 1 || len(tf.Columns) > 0 {
+		return nil, NotRunForm("scheduled_events() of another argument than the name of a Stream or a Queue")
+	}
+	name := ref.Parts[0].Name
+	def, ok := bd.cat.Table(name)
+	if !ok || !bd.cat.IsEvents(def.ID) {
+		return nil, fmt.Errorf("%w %s", ErrNoTable, name)
+	}
+	as := name
+	if tf.Alias != nil {
+		as = tf.Alias.Name
+	}
+	return &fromBind{def: eventsRead(def, catalog.ScheduledSystemColumns()), table: def.ID, events: &eventsBind{scheduled: tf}, name: as}, nil
+}
+
+// eventsRead returns the definition of a read of the events of the Stream or
+// the Queue t: the system columns sys, of the column ID 0, and then the
+// columns of its events.
+func eventsRead(t *catalog.Table, sys []catalog.StreamColumn) *catalog.Table {
+	r := *t
+	r.Columns = make([]catalog.Column, 0, len(sys)+len(t.Columns))
+	for _, c := range sys {
+		r.Columns = append(r.Columns, catalog.Column{Name: c.Name, Type: c.Type})
+	}
+	r.Columns = append(r.Columns, t.Columns...)
+	return &r
 }
 
 // bindUnnest binds unnest(<array>) AS <alias>(<column> [<type>], ...) in
 // FROM. A column without a type takes the type of the column of an INSERT
 // ... SELECT, or the type of its values.
-func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, string, error) {
+func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, error) {
 	if !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 || tf.Alias == nil || len(tf.Columns) == 0 {
-		return nil, "", NotRunForm("the FROM table function %s", tf.Name.Name)
+		return nil, NotRunForm("the FROM table function %s", tf.Name.Name)
 	}
 	def := &catalog.Table{Columns: make([]catalog.Column, len(tf.Columns))}
 	for i, c := range tf.Columns {
@@ -701,7 +762,7 @@ func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, string, error) {
 		if c.Type != nil {
 			var err error
 			if tp, err = TypeOfWith(c.Type, bd.cat.Type); err != nil {
-				return nil, "", err
+				return nil, err
 			}
 		} else if i < len(bd.unnestTypes) {
 			tp = bd.unnestTypes[i]
@@ -709,9 +770,9 @@ func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, string, error) {
 		def.Columns[i] = catalog.Column{ID: catalog.ColumnID(i + 1), Name: c.Name.Name, Type: tp}
 	}
 	if err := bd.bindExpr(tf.Args[0], nil); err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return &fromBind{def: def, unnest: tf}, tf.Alias.Name, nil
+	return &fromBind{def: def, unnest: tf, name: tf.Alias.Name}, nil
 }
 
 // groupKeys binds the keys of GROUP BY of s, whose FROM items are those of

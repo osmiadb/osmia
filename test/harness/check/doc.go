@@ -169,10 +169,16 @@
 // background work of the node had ended (ConsumeOutboxSettled).
 //
 // A statement of a transaction that ran across RENAME TO or RENAME COLUMN
-// binds against the catalog of its snapshot and runs by the IDs of that
-// binding (renamedSteps); the serial run sends it in the canonical text of
-// the names of the state before its entry (sqlmodel.Unparse), which keeps
-// the names of the columns of the snapshot by AS.
+// of a table, or of a Stream or a Queue of the changes, binds against the
+// catalog of its snapshot, with the Streams and the Queues of that state
+// (eventsCatalog), and runs by the IDs of that binding (renamedSteps): a
+// query of the tables or of the events, a write of a table, and an EMIT.
+// The serial run sends it, and the checks of the Streams read its EMIT, in
+// the canonical text of the names of the state before its entry
+// (sqlmodel.Unparse), which keeps the names of the columns of the snapshot
+// by AS. A commit on a Data Shard that reads a SHARED table runs so on the
+// latest Shard 0 state, or on a Shard 0 state with the names of the
+// snapshot (checkEntry).
 //
 // The fixtures of testdata/scripts are histories of runs of scripts on a
 // server, which test/harness writes (TestCheckScriptFixtures), for the

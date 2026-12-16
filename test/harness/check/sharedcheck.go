@@ -619,6 +619,57 @@ func (c *TxChecker) renamedSharedCandidates(sid string, lsn, at logentry.LSN) []
 	return c.shard0States(floor, at+1)
 }
 
+// linearizesBefore reports whether the commit at lsn on the Data Shard sid
+// of operation i, which ran in the names of the snapshot at at on a Shard 0
+// state before at (renamedSharedCandidates), comes before each Meta commit
+// after at that changes an object that it touches, with the statements of
+// its operation. Its reads of the SHARED tables are of the state before
+// those Meta commits, and a Shard 0 commit after that state can have to come
+// before them, so after them it has no place. It does when each such Meta
+// commit, of which there is one at least, changes no object of the commit
+// but the SHARED tables that it reads, did not end before the operation
+// started, and has after it no commit on sid before lsn that must come
+// after it (followsMeta), which the order of the shard puts before the
+// commit.
+func (c *TxChecker) linearizesBefore(lsn logentry.LSN, i int, sid string, at logentry.LSN) bool {
+	cs := c.commitScope[lsn]
+	if cs == nil || cs.all {
+		return false
+	}
+	own := &objectScope{tables: map[string]bool{}, streams: cs.streams, types: cs.types, hasStream: cs.hasStream, hasConsumer: cs.hasConsumer}
+	for name := range cs.tables {
+		if v := c.model.version(name, at); v.table == nil || !v.table.Shared {
+			own.tables[name] = true
+		}
+	}
+	crossed := false
+	for _, m := range c.metaLSNs {
+		if m <= at || m >= lsn || !scopesOverlap(cs, c.metaChanged[m]) {
+			continue
+		}
+		if scopesOverlap(own, c.metaChanged[m]) || c.commitEndedBefore(m, i) {
+			return false
+		}
+		for _, x := range c.lsns {
+			if x > m && x < lsn && c.shardOf[x] == sid && c.followsMeta(m, x) {
+				return false
+			}
+		}
+		crossed = true
+	}
+	return crossed
+}
+
+// followsMeta reports whether the commit at x must come after the Meta
+// commit at m: m ended before the operation of x started, x touches an
+// object that m changes, or x read a Shard 0 state after m.
+func (c *TxChecker) followsMeta(m, x logentry.LSN) bool {
+	if op, ok := c.commitOp[x]; ok && c.commitEndedBefore(m, op) {
+		return true
+	}
+	return scopesOverlap(c.commitScope[x], c.metaChanged[m]) || c.shardCausalFloor[x] > m || c.sharedSeen[x] > m
+}
+
 // shard0States returns the Shard 0 states from floor to before below,
 // newest first: floor, and each Shard 0 commit after it.
 func (c *TxChecker) shard0States(floor, below logentry.LSN) []logentry.LSN {
@@ -1023,6 +1074,65 @@ func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int) (s
 	return sharedSnap{}, false, nil
 }
 
+// sharedRows are the rows of a SHARED table at a Shard 0 state, of its
+// version v there, as the definition def of the state of a batch gives
+// them (projectKeyed): the statements of the batch bind against def.
+type sharedRows struct {
+	v    *tableVersion
+	def  *catalog.Table
+	seen map[string][]sqlmodel.Row
+}
+
+// keyed returns the rows that a read with the tenant ID tn sees, as
+// tableVersion.keyed does, in the columns of def.
+func (r *sharedRows) keyed(tn string) ([]sqlmodel.Row, error) {
+	if out, ok := r.seen[tn]; ok {
+		return out, nil
+	}
+	var out []sqlmodel.Row
+	if r.v.table != nil {
+		out = r.v.keyed(tn)
+		if r.v.table != r.def {
+			var err error
+			if out, err = projectKeyed(r.v.table, r.def, out); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if r.seen == nil {
+		r.seen = map[string][]sqlmodel.Row{}
+	}
+	r.seen[tn] = out
+	return out, nil
+}
+
+// sharedAt returns the rows at the Shard 0 state at s0 of each SHARED table
+// of the state of m, by its ID, in the columns of its definition in m. A
+// table keeps its ID through RENAME TO and RENAME COLUMN, so sharedAt finds
+// its version at s0 by its ID, under the name that it had there. A table
+// that the state at s0 does not have has no rows there.
+func (m *txModel) sharedAt(s0 logentry.LSN) map[catalog.ObjectID]*sharedRows {
+	out := map[catalog.ObjectID]*sharedRows{}
+	for _, id := range m.names {
+		t := m.tables[id]
+		if t == nil || !t.Shared {
+			continue
+		}
+		v := &tableVersion{}
+		for name := range m.named[id] {
+			if at := m.version(name, s0); at.table != nil && at.table.ID == id {
+				v = at
+				break
+			}
+		}
+		if v.table != nil && !v.table.Shared {
+			continue
+		}
+		out[id] = &sharedRows{v: v, def: t}
+	}
+	return out
+}
+
 // tenantSharedSource returns a table source serving SHARED tables from s0LSN
 // and tenant-partitioned tables from tLSN, using catalog definitions from mLSN.
 func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) source {
@@ -1164,7 +1274,12 @@ func (c *TxChecker) reorderSharedCommits(commits []logentry.LSN) ([]logentry.LSN
 				}
 			} else {
 				jOp, hasJOp := c.commitOp[jLSN]
-				if (hasJOp && c.commitEndedBefore(mLSN, jOp)) || scopesOverlap(js, ms) {
+				ended, overlap := hasJOp && c.commitEndedBefore(mLSN, jOp), scopesOverlap(js, ms)
+				if at, ok := c.beforeMeta[jLSN]; ok && mLSN > at && overlap && !ended {
+					// The commit ran in the names before mLSN
+					// (linearizesBefore).
+					addEdge(j, mPos)
+				} else if ended || overlap {
 					addEdge(mPos, j)
 				}
 			}

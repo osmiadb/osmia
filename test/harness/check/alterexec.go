@@ -47,9 +47,11 @@ import (
 // binding in the canonical text of the names of the state before the entry,
 // which keeps the names of the columns of the results by AS
 // (renamedSteps), and take the first that runs as the entry says
-// (checkEntry). An EMIT into an object of the changes that names an object
-// or a column that the state before the entry does not have does not run
-// on that state (emitMissingName). The serial run sends those statements
+// (checkEntry). An EMIT, or a read of the events of a Stream or a Queue,
+// that names an object or a column that the state before the entry does
+// not have does not run on that state (missingName), so a transaction
+// whose only statement across the rename is one of those runs in the names
+// of its snapshot too. The serial run sends those statements
 // (serialValues), and the checks of the Streams compare the events of
 // their EMIT statements (commitStatements).
 
@@ -583,27 +585,33 @@ func bindable(s syntax.Statement) bool {
 	return false
 }
 
-// emitMissingName returns the error of the EMIT s with the parameters params into
-// an object of the changes on the state at lsn, whose tables are those of
-// tables, for a name that the state does not have: of the object, or of a
-// column of its definition at lsn. The error wraps sqlmodel.ErrNoTable or
-// sqlmodel.ErrNoColumn (sqlmodel.MissingName). The checks of the Streams
-// compare the values of its events (alterEmits).
-func (c *TxChecker) emitMissingName(s *syntax.Emit, params []history.Value, lsn logentry.LSN, tables *sqlmodel.Catalog) error {
-	m := c.model.events
-	name := s.Stream.Name.Name
-	ids := m.idsOf(name, lsn, lsn)
-	if len(ids) != 1 {
-		return fmt.Errorf("%w %s", sqlmodel.ErrNoTable, name)
+// missingNameAt returns the check of the names of the EMIT statements and
+// of the reads of the events of a Stream or a Queue of the batch b on the
+// state at lsn (missingName).
+func (c *TxChecker) missingNameAt(b *batchRun, lsn logentry.LSN) func(syntax.Statement, []history.Value) error {
+	var tables, cat *sqlmodel.Catalog
+	return func(s syntax.Statement, params []history.Value) error {
+		if t := b.catalog(); t != tables {
+			ec, err := c.eventsCatalog(t, lsn)
+			if err != nil {
+				return err
+			}
+			tables, cat = t, ec
+		}
+		return missingName(cat, s, params)
 	}
-	v, ok := m.versionAt(ids[0], lsn)
-	if !ok {
-		return fmt.Errorf("%w %s", sqlmodel.ErrNoTable, name)
-	}
-	cat := tables.Clone()
-	if err := cat.PutEvents(name, v.table); err != nil {
-		return err
-	}
+}
+
+// missingName returns the error of the statement s with the parameters
+// params, an EMIT or a read of the events of a Stream or a Queue, for a name
+// that the catalog cat of a state (eventsCatalog) does not have: of the
+// object that it emits into or reads, of a column of its definition, or of
+// a table or a column that its FROM reads. The error wraps
+// sqlmodel.ErrNoTable or sqlmodel.ErrNoColumn (sqlmodel.MissingName), and
+// the statement runs across a rename in the names of an earlier state
+// (renameSnapshots). The checks of the Streams compare the values of its
+// events, and the rows of its reads.
+func missingName(cat *sqlmodel.Catalog, s syntax.Statement, params []history.Value) error {
 	if _, err := sqlmodel.Bind(cat, s, params); sqlmodel.MissingName(err) {
 		return err
 	}

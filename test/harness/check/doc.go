@@ -178,7 +178,11 @@
 // (sqlmodel.Unparse), which keeps the names of the columns of the snapshot
 // by AS. A commit on a Data Shard that reads a SHARED table runs so on the
 // latest Shard 0 state, or on a Shard 0 state with the names of the
-// snapshot (checkEntry).
+// snapshot (checkEntry), whose rows it reads by the ID of the table in the
+// columns of the state before its entry (sharedAt). When the Meta commits
+// after the snapshot change no object of the commit but the SHARED tables
+// that it reads, the commit comes before them in the serial order with its
+// own statements (linearizesBefore).
 //
 // The fixtures of testdata/scripts are histories of runs of scripts on a
 // server, which test/harness writes (TestCheckScriptFixtures), for the

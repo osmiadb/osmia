@@ -70,11 +70,12 @@ func sharedLinearizeRequests() []txOp {
 }
 
 // sharedRenameRequests returns the requests of the script of a read of a
-// SHARED table across RENAME COLUMN: the setup, G0, D1, which reads sh_cfg
-// and writes the column seen_v of tn_sh_out, G1, and M2, which renames
-// seen_v. The tests reorder the commits so that D1 commits after M2 and G1
-// with the names of its snapshot and the state of sh_cfg that G0 wrote.
-func sharedRenameRequests() []txOp {
+// SHARED table across a rename: the setup, G0, D1, which reads sh_cfg and
+// writes the column seen_v of tn_sh_out, G1, and M2, the statement rename,
+// which renames seen_v, or sh_cfg or one of its columns. The tests reorder
+// the commits so that D1 commits after M2 and G1 with the names of its
+// snapshot and the state of sh_cfg that G0 wrote.
+func sharedRenameRequests(rename string) []txOp {
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
 	reqs := sharedLinearizeRequests()
@@ -97,9 +98,18 @@ func sharedRenameRequests() []txOp {
 			check.MarkerStep(3),
 		}},
 		{method: history.MethodExecuteTx, key: ddlMarkerKey(4), steps: []history.Step{
-			{SQL: "ALTER TABLE tn_sh_out RENAME COLUMN seen_v TO seen_w"},
+			{SQL: rename},
 		}},
 	}
+}
+
+// sharedRenames are the renames of M2 of the fixtures of sharedRenameRequests,
+// by the names of the fixtures: of the column that D1 writes, and of the
+// SHARED table that D1 reads and of its column that D1 reads.
+var sharedRenames = []struct{ fixture, rename string }{
+	{"shared_rename_column", "ALTER TABLE tn_sh_out RENAME COLUMN seen_v TO seen_w"},
+	{"shared_rename_shared_column", "ALTER TABLE sh_cfg RENAME COLUMN v TO v2"},
+	{"shared_rename_shared_table", "ALTER TABLE sh_cfg RENAME TO sh_cfg2"},
 }
 
 // fenceRequests returns the requests of the script of the fences of one
@@ -148,7 +158,7 @@ func checkFixtures() []checkFixture {
 	_ = s
 	reqs := sharedLinearizeRequests()
 	five := []history.Outcome{history.OK, history.OK, history.OK, history.OK, history.OK}
-	return []checkFixture{
+	fixtures := []checkFixture{
 		{name: "shared_linearize_meta_ddl", reqs: reqs, want: five},
 		{name: "shared_linearize_insert_select", reqs: []txOp{
 			reqs[0],
@@ -192,7 +202,6 @@ func checkFixtures() []checkFixture {
 				{SQL: "DROP TYPE nom_v"},
 			}},
 		}, want: five},
-		{name: "shared_rename_column", reqs: sharedRenameRequests(), want: five},
 		{name: "fence_tenant", reqs: fenceRequests(), want: []history.Outcome{
 			history.OK, history.OK, history.OK, history.Fail, history.Fail, history.OK, history.OK, history.OK, history.Fail, history.OK, history.OK,
 		}},
@@ -200,6 +209,10 @@ func checkFixtures() []checkFixture {
 			{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
 		}, want: []history.Outcome{history.OK}},
 	}
+	for _, r := range sharedRenames {
+		fixtures = append(fixtures, checkFixture{name: r.fixture, reqs: sharedRenameRequests(r.rename), want: five})
+	}
+	return fixtures
 }
 
 // TestCheckScriptFixtures runs the script of each fixture of the tests of
@@ -295,7 +308,7 @@ func runFixtureScript(t *testing.T, reqs []txOp, want []history.Outcome) ([]hist
 // overlap it, and, with D1 as an INSERT ... SELECT, M2 finished before D1
 // while G1 overlapped both. Of the script of sharedRenameRequests, D1 reads
 // the state of G0, and commits after G1 and after M2, which renames the
-// column that it writes.
+// column that it writes, or sh_cfg or its column that it reads.
 func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 	i, s := history.Int64Value, history.StringValue
 	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
@@ -382,39 +395,41 @@ func TestSharedLinearizeSchedulesPassTheSerialRun(t *testing.T) {
 			t.Fatalf("checkSerial violations on M2 -> D1 -> G1: %v", serialVs)
 		}
 	})
-	t.Run("across_rename_column_at_an_earlier_shard0_state", func(t *testing.T) {
-		ops, commits, shardOf, layers, _, _ := runMultiScript(t, sharedRenameRequests(), five)
-		c0, err := check.TransactionsOnShards(ops, commits, shardOf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d1 := slices.IndexFunc(commits, func(cm history.Commit) bool { return cm.LSN == c0.Committed(2)[0] })
-		order := append(slices.Delete(slices.Clone(commits), d1, d1+1), commits[d1])
-		re := make([]history.Commit, len(order))
-		reShard := make(map[logentry.LSN]string, len(order))
-		for k, cm := range order {
-			re[k] = history.Commit{LSN: logentry.LSN(k + 1), Data: cm.Data}
-			reShard[logentry.LSN(k+1)] = shardOf[cm.LSN]
-		}
-		mut := slices.Clone(ops)
-		mut[0].Invoked, mut[0].Ended = 0, 2
-		mut[1].Invoked, mut[1].Ended = 4, 6
-		mut[2].Invoked, mut[2].Ended = 15, 35
-		mut[3].Invoked, mut[3].Ended = 10, 40
-		mut[4].Invoked, mut[4].Ended = 20, 30
-		c, err := check.TransactionsOnShards(mut, re, reShard)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if vs := c.Violations(); len(vs) > 0 {
-			t.Fatalf("D1 across the rename at the state of G0 falsely rejected: %v", vs)
-		}
-		serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
-		if err != nil {
-			t.Fatalf("checkSerial: %v", err)
-		}
-		if len(serialVs) > 0 {
-			t.Fatalf("checkSerial violations on D1 across the rename: %v", serialVs)
-		}
-	})
+	for _, r := range sharedRenames {
+		t.Run("across_"+r.fixture+"_at_an_earlier_shard0_state", func(t *testing.T) {
+			ops, commits, shardOf, layers, _, _ := runMultiScript(t, sharedRenameRequests(r.rename), five)
+			c0, err := check.TransactionsOnShards(ops, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d1 := slices.IndexFunc(commits, func(cm history.Commit) bool { return cm.LSN == c0.Committed(2)[0] })
+			order := append(slices.Delete(slices.Clone(commits), d1, d1+1), commits[d1])
+			re := make([]history.Commit, len(order))
+			reShard := make(map[logentry.LSN]string, len(order))
+			for k, cm := range order {
+				re[k] = history.Commit{LSN: logentry.LSN(k + 1), Data: cm.Data}
+				reShard[logentry.LSN(k+1)] = shardOf[cm.LSN]
+			}
+			mut := slices.Clone(ops)
+			mut[0].Invoked, mut[0].Ended = 0, 2
+			mut[1].Invoked, mut[1].Ended = 4, 6
+			mut[2].Invoked, mut[2].Ended = 15, 35
+			mut[3].Invoked, mut[3].Ended = 10, 40
+			mut[4].Invoked, mut[4].Ended = 20, 30
+			c, err := check.TransactionsOnShards(mut, re, reShard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vs := c.Violations(); len(vs) > 0 {
+				t.Fatalf("D1 across the rename at the state of G0 falsely rejected: %v", vs)
+			}
+			serialVs, err := checkSerial(Context(t), filepath.Join(t.TempDir(), "serial"), c, layers)
+			if err != nil {
+				t.Fatalf("checkSerial: %v", err)
+			}
+			if len(serialVs) > 0 {
+				t.Fatalf("checkSerial violations on D1 across the rename: %v", serialVs)
+			}
+		})
+	}
 }

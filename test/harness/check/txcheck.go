@@ -118,6 +118,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
 		matchedSharedSnap: map[int]sharedSnap{},
 		metaChanged:       map[logentry.LSN]*objectScope{}, commitScope: map[logentry.LSN]*objectScope{},
+		beforeMeta: map[logentry.LSN]logentry.LSN{},
 	}
 	if err := c.readRequests(); err != nil {
 		return nil, err
@@ -314,6 +315,11 @@ type TxChecker struct {
 	matchedSharedSnap map[int]sharedSnap
 	metaChanged       map[logentry.LSN]*objectScope
 	commitScope       map[logentry.LSN]*objectScope
+	// beforeMeta holds the snapshot of each Data Shard commit that ran in
+	// the names of that snapshot on an earlier Shard 0 state, and comes
+	// before the Meta commits after it that change its SHARED tables
+	// (linearizesBefore).
+	beforeMeta map[logentry.LSN]logentry.LSN
 }
 
 func (c *TxChecker) add(invariant, format string, args ...any) {
@@ -1143,7 +1149,9 @@ func entryReadDiff(method string, rc entryReadCheck, got history.StepResult) str
 // Shard 0 state and on the candidates of the snapshot
 // (renamedSharedCandidates). The candidates of the snapshots do not
 // overlap, so the runs grow with the renames and the Shard 0 commits, and
-// not with their product. The first run that gives the entry decides.
+// not with their product. The first run that gives the entry decides. A
+// commit that runs so on a candidate keeps its own statements when it
+// comes before the Meta commits after the snapshot (linearizesBefore).
 func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error {
 	before := c.markChecks()
 	if err := c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0); err != nil {
@@ -1192,7 +1200,11 @@ func (c *TxChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 				return err
 			}
 			if c.clean(before) && c.entryReadsMatch(before, i) {
-				c.bindRenamed(lsn, i, ch, steps, stmts)
+				if c.linearizesBefore(lsn, i, sid, at) {
+					c.beforeMeta[lsn] = at
+				} else {
+					c.bindRenamed(lsn, i, ch, steps, stmts)
+				}
 				return c.recordSharedSeen(lsn, stmts, s0, nil)
 			}
 		}
@@ -1399,10 +1411,13 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		c.add(invariant, "the committed entry at LSN %d of the transaction of operation %d %s", lsn, op.ID, fmt.Sprintf(format, args...))
 	}
 	b := newBatchRun(c.model, ch, op.Request.Tenant)
-	b.sharedLSN = sharedLSN
+	if sharedLSN != 0 {
+		b.sharedTables = c.model.sharedAt(sharedLSN)
+	}
 	b.ids = &recorded{rows: c.genRows[lsn], calls: map[types.Kind]int{}}
 	b.numbers, b.recorded = maps.Clone(c.numbers[lsn]), c.numbers[lsn]
-	c.outcomeHooks(b, lsn-1, c.leaderTime[lsn])
+	c.outcomeHooks(b, c.leaderTime[lsn])
+	b.missingName = c.missingNameAt(b, lsn-1)
 	for j, s := range stmts {
 		if steps[j].PageSize > 0 {
 			if q, ok := s.(*syntax.Query); ok {
@@ -3508,12 +3523,12 @@ func rowErrorFields(re history.RowError) string {
 }
 
 // outcomeHooks gives b the checks of the EMIT statements and of the INSERT
-// INTO dead_letters() statements of a batch at the state at lsn, whose
-// leader time is at: the errors with which they fail, and what they give
-// for their input rows.
-func (c *TxChecker) outcomeHooks(b *batchRun, lsn logentry.LSN, at time.Time) {
+// INTO dead_letters() statements of a batch at a state whose leader time is
+// at: the errors with which they fail, and what they give for their input
+// rows.
+func (c *TxChecker) outcomeHooks(b *batchRun, at time.Time) {
 	b.emitFails = func(s *syntax.Emit, params []history.Value, tn string) (*sqlmodel.RowOutcomes, error) {
-		return c.emitFails(s, params, tn, lsn, at, b.catalog())
+		return c.emitFails(s, params, tn, at)
 	}
 	b.dlqFails = c.dlqFails
 }
@@ -3574,7 +3589,7 @@ func (c *TxChecker) dryRunAt(i int, tables []string, lsn logentry.LSN) (string, 
 		return "", err
 	}
 	b := newBatchRun(st, &entryChanges{}, op.Request.Tenant)
-	c.outcomeHooks(b, lsn, c.leaderTime[lsn])
+	c.outcomeHooks(b, c.leaderTime[lsn])
 	got := op.Response.Results
 	for j, s := range c.statements[i] {
 		res, err := b.run(s, op.Request.Steps[j].Params)

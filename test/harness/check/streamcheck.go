@@ -675,13 +675,12 @@ func (c *TxChecker) loadEmits(i, j int, w wantEvent, s *syntax.Emit, params []hi
 // statement. It also returns what the EMIT gives for its input rows when
 // they have positions (rowOutcomes): with NAMED, a row can be skipped with
 // NAMED_EVENT_EXISTS, and with ON CONFLICT IGNORE left out, by the state of
-// the scheduled names, which the checks of the Streams judge. An EMIT of an
-// object of the changes fails for a name that the state at lsn, whose
-// tables are those of tables, does not have (emitMissingName). It returns nil and
-// no error for an EMIT of another object.
-func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string, lsn logentry.LSN, at time.Time, tables *sqlmodel.Catalog) (*sqlmodel.RowOutcomes, error) {
+// the scheduled names, which the checks of the Streams judge. It returns
+// nil and no error for an EMIT of an object of the changes, whose events
+// the checks of the changes compare (alterEmits), and of another object.
+func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string, at time.Time) (*sqlmodel.RowOutcomes, error) {
 	if IsAlterEventsName(s.Stream.Name.Name) {
-		return nil, c.emitMissingName(s, params, lsn, tables)
+		return nil, nil
 	}
 	t := c.streams.tables[s.Stream.Name.Name]
 	if t == nil {

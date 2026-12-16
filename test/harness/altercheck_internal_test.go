@@ -148,8 +148,9 @@ func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
 // for each place of a statement that names a column: the value of SET, WHERE
 // behind AND, WHERE of a DELETE, RETURNING, the select list of a read, the
 // columns of an INSERT ... SELECT whose query returns no row, an EMIT, and a
-// read of the events of a Stream and of the scheduled events of a Queue.
-// The Transaction touches no row that names the column, and commits after
+// read of the events of a Stream and of the scheduled events of a Queue,
+// with a write of a renamed table and alone, across RENAME COLUMN and RENAME
+// TO. The Transaction touches no row that names the column, and commits after
 // the renames with the names of its snapshot. The checks bind each
 // statement before they read a row, so the history check runs it in the
 // names of the state before its entry, and the serial run sends those
@@ -182,6 +183,10 @@ func TestCheckSerialRunsEachStatementAcrossARenameInTheNamesOfTheState(t *testin
 		{"EMIT across RENAME TO", []history.Step{{SQL: "EMIT INTO alt_ev_rs (k, c) VALUES (1, 2)"}}, []string{`EMIT INTO "alt_ev_rt" ("k", "d") VALUES (1, 2)`}, []string{renames[1], "ALTER STREAM alt_ev_rs RENAME TO alt_ev_rt"}},
 		{"a read of a Stream", []history.Step{{SQL: "SELECT _event_id, c FROM alt_ev_rs WHERE _seq = 1"}, update}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM "alt_ev_rs" WHERE "_seq" = 1`}, nil},
 		{"a read of a Queue", []history.Step{{SQL: "SELECT _event_id, c FROM scheduled_events(alt_ev_rq)"}, update}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM scheduled_events("alt_ev_rq")`}, nil},
+		{"a lone read of a Stream", []history.Step{{SQL: "SELECT _event_id, c FROM alt_ev_rs WHERE _seq = 1"}}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM "alt_ev_rs" WHERE "_seq" = 1`}, renames[1:2]},
+		{"a lone read of a Stream across RENAME TO", []history.Step{{SQL: "SELECT _event_id, c FROM alt_ev_rs WHERE _seq = 1"}}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM "alt_ev_rt" AS "alt_ev_rs" WHERE "_seq" = 1`}, []string{renames[1], "ALTER STREAM alt_ev_rs RENAME TO alt_ev_rt"}},
+		{"a lone read of a Queue", []history.Step{{SQL: "SELECT _event_id, c FROM scheduled_events(alt_ev_rq)"}}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM scheduled_events("alt_ev_rq")`}, renames[2:3]},
+		{"a lone read of a Queue across RENAME TO", []history.Step{{SQL: "SELECT _event_id, c FROM scheduled_events(alt_ev_rq)"}}, []string{`SELECT "_event_id" AS "_event_id", "d" AS "c" FROM scheduled_events("alt_ev_rr")`}, []string{renames[2], "ALTER QUEUE alt_ev_rq RENAME TO alt_ev_rr"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rename := ddlOf(4, renames...)

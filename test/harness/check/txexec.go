@@ -166,10 +166,15 @@ type batchRun struct {
 	// outcomes holds what the last statement that ran gave for its input
 	// rows, or nil (takeOutcomes).
 	outcomes *sqlmodel.RowOutcomes
-	// sharedLSN, when non-zero, pins reads of SHARED tables to their committed
-	// Shard 0 state at sharedLSN while keeping Data Shard tables at live state.
-	sharedLSN    logentry.LSN
-	sharedTables map[catalog.ObjectID]*tableVersion
+	// sharedTables, when it is not nil, holds the rows that the reads of the
+	// SHARED tables see, by their IDs: those of a Shard 0 state other than
+	// the state of the batch (txModel.sharedAt).
+	sharedTables map[catalog.ObjectID]*sharedRows
+	// missingName, when it is not nil, returns the error of an EMIT or of
+	// a read of the events of a Stream or a Queue that names an object or a
+	// column that the state of the batch does not have
+	// (TxChecker.missingName).
+	missingName func(s syntax.Statement, params []history.Value) error
 }
 
 type transientKey struct {
@@ -322,26 +327,12 @@ func (b *batchRun) table(name string) (*catalog.Table, error) {
 
 // catalog returns the catalog of the state of the batch: of the state
 // before the entry, with the tables and the types that the statements so far
-// create, drop, and rename, and with the definitions at sharedLSN of the
-// SHARED tables of a batch that reads them there.
+// create, drop, and rename.
 func (b *batchRun) catalog() *sqlmodel.Catalog {
 	if b.cat != nil {
 		return b.cat
 	}
 	cat := b.m.catalog().Clone()
-	if b.sharedLSN != 0 {
-		for _, name := range slices.Sorted(maps.Keys(b.m.names)) {
-			if v := b.m.version(name, b.sharedLSN); v.table != nil && v.table.Shared {
-				if b.sharedTables == nil {
-					b.sharedTables = map[catalog.ObjectID]*tableVersion{}
-				}
-				b.sharedTables[v.table.ID] = v
-				if err := cat.PutTable(name, v.table); err != nil {
-					b.wrong = append(b.wrong, err.Error())
-				}
-			}
-		}
-	}
 	for _, name := range slices.Sorted(maps.Keys(b.names)) {
 		if t := b.names[name]; t == nil {
 			if old, ok := cat.Table(name); ok {
@@ -383,8 +374,8 @@ func (b *batchRun) Def(id catalog.ObjectID) (*catalog.Table, bool) {
 // the writes of tx, that a statement with the tenant ID tn sees, or with
 // none when tn is "".
 func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) {
-	if v := b.sharedTables[id]; v != nil {
-		return v.keyed(tn), nil
+	if r := b.sharedTables[id]; r != nil {
+		return r.keyed(tn)
 	}
 	t, ok := b.Def(id)
 	if !ok {
@@ -406,8 +397,12 @@ func (b *batchRun) Rows(id catalog.ObjectID, tn string) ([]sqlmodel.Row, error) 
 // Row returns the row of the table id whose text of its key is ref on the
 // state of the batch, before the writes of tx.
 func (b *batchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, error) {
-	if v := b.sharedTables[id]; v != nil {
-		for _, r := range v.keyed("") {
+	if r := b.sharedTables[id]; r != nil {
+		rows, err := r.keyed("")
+		if err != nil {
+			return nil, false, err
+		}
+		for _, r := range rows {
 			if r.Key == ref {
 				return r.Values, true, nil
 			}
@@ -419,6 +414,21 @@ func (b *batchRun) Row(id catalog.ObjectID, ref string) ([]history.Value, bool, 
 		return nil, false, nil
 	}
 	return b.m.rows[id][key].values, true, nil
+}
+
+// eventNames returns the error of the statement s with the parameters
+// params, an EMIT into or a read of the events of the object name, that
+// names an object or a column that the state of the batch does not have
+// (missingName). An object that the batch creates has the names of its
+// statement.
+func (b *batchRun) eventNames(name string, s syntax.Statement, params []history.Value) error {
+	if b.missingName == nil || b.createdStreams[name] != nil || b.createdQueues[name] != nil {
+		return nil
+	}
+	if _, created := b.events.created[name]; created {
+		return nil
+	}
+	return b.missingName(s, params)
 }
 
 // txn returns the transaction of the model of the batch.
@@ -627,9 +637,9 @@ func batchPurgedTenant(batch string) (string, error) {
 func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Result, error) {
 	switch s := s.(type) {
 	case *syntax.Query:
-		if _, _, stream := StreamRead(s); stream {
+		if name, _, stream := StreamRead(s); stream {
 			// checkStreamReads checks the reads of the Streams.
-			return nil, nil
+			return nil, b.eventNames(name, s, params)
 		}
 		if _, consumers := ConsumerRead(s); consumers {
 			// checkConsumerReads checks the reads of the Consumers.
@@ -759,7 +769,14 @@ func (b *batchRun) run(s syntax.Statement, params []history.Value) (*sqlmodel.Re
 	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).
-		if e, ok := s.(*syntax.Emit); ok && b.emitFails != nil {
+		e, ok := s.(*syntax.Emit)
+		if !ok {
+			return nil, nil
+		}
+		if err := b.eventNames(e.Stream.Name.Name, s, params); err != nil {
+			return nil, err
+		}
+		if b.emitFails != nil {
 			out, err := b.emitFails(e, params, b.tenant)
 			b.outcomes = out
 			return nil, err

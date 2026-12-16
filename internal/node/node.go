@@ -367,6 +367,10 @@ type Node struct {
 	// each of its requests on a shard, with the request, which it can
 	// change. Only tests set it.
 	beforeOutboxDrop atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
+	// beforeConsumerCommit, when it is not nil, runs before the commit of
+	// each request of an operation of a Consumer, with the request, which
+	// it can change. Only tests set it.
+	beforeConsumerCommit atomic.Pointer[func(*shardUnit, *commitrequest.Request)]
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines

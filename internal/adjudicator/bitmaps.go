@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
@@ -41,6 +42,11 @@ var (
 // used entry was put after it. The bytes of the cuts count in maxBytes with
 // the entries, and an eviction drops the cuts that it leaves without an
 // older entry.
+//
+// A delete of a key raises the floor only when the key can be a forward
+// chunk key. The delete of a row, or of another key that the cache never
+// reads, leaves the floor, so that the next read of a chunk that the cache
+// does not hold does not wait for the apply of that delete.
 //
 // Invariant: for every live entry of key K, entry.data holds the exact
 // committed canonical bytes of K (nil when empty) as of entry.lsn, and no
@@ -434,8 +440,10 @@ func (c *bitmapCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, up
 		case logentry.TableDelete:
 			if e, ok := c.entries[string(m.Key)]; ok {
 				c.removeLocked(e)
+				c.floor = max(c.floor, lsn)
+			} else if keyspace.MayBeBitmapForwardKey(m.Key) {
+				c.floor = max(c.floor, lsn)
 			}
-			c.floor = max(c.floor, lsn)
 		case logentry.TablePut:
 			if e, ok := c.entries[string(m.Key)]; ok {
 				c.removeLocked(e)

@@ -860,3 +860,22 @@ func TestOutboxDropToThatFailsBetweenTheCutoffsIsOfUnknownResult(t *testing.T) {
 		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 2)
 	})
 }
+
+// A request of DROP OUTBOX reads nothing, so it commits at a snapshot
+// before the term of its leader. A request that aborts did not run: DROP
+// OUTBOX fails with LEADER_UNAVAILABLE before it discarded an event, and
+// discards them when it runs again.
+func TestOutboxDropCommitsAtASnapshotBeforeTheTerm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newOutboxDropEnv(t, reopenedNode(t, withExecutor(t, Options{Clock: clock.NewVirtual(clock.Real{})})))
+		e.emit(t, "a", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 1)", "EMIT ASYNC INTO g (n) VALUES (2)")
+		var reads []commitrequest.Range
+		e.onDropRequest(t, func(_ *shardUnit, req *commitrequest.Request) { req.Snapshot, req.Reads = 0, reads })
+		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x' ON ev", 1)
+		reads = []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO GLOBAL", nil)
+		wantDropReason(t, "DROP OUTBOX TO GLOBAL whose request aborts", err, reasons.LeaderUnavailable)
+		reads = nil
+		e.drop(t, "DROP OUTBOX TO GLOBAL", 1)
+	})
+}

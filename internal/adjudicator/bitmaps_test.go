@@ -1044,3 +1044,51 @@ func checkBitmapCache(t *testing.T, step int, c *bitmapCache, m *chunkModel, key
 		}
 	}
 }
+
+// A delete of a row or of a reverse key leaves the floors of the caches, so
+// that a later read of a chunk or a range that the caches do not hold does
+// not wait for the apply of the delete. A delete of a forward chunk key that
+// the bitmap cache let go of raises its floor: a read of the chunk from a
+// state before the delete would miss it.
+func TestADeleteRaisesTheBitmapFloorOnlyForAForwardChunkKey(t *testing.T) {
+	e := newStreamEnv(maxStreamCacheBytes)
+	a := e.a
+	tn := keyspace.ForTenant(testTenantType, "t1")
+	if keyspace.BucketOf(testTenantType, "t1") < 2 {
+		t.Fatal("the tenant t1 is in the bucket 0 or 1, whose reverse keys can be forward keys")
+	}
+	var deletes []logentry.Mutation
+	for _, ten := range []keyspace.Tenant{keyspace.NoTenant(), tn} {
+		row, err := keyspace.TableRowKey(7, ten, []keyspace.Value{keyspace.Int64(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rev, err := keyspace.BitmapReverseKey(7, 2, ten, 42)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deletes = append(deletes, logentry.TableDelete{Key: row}, logentry.TableDelete{Key: rev})
+	}
+	k0 := fwdKey(t, 7, 2, tn, 0, 0)
+	k1 := fwdKey(t, 7, 2, tn, 1, 0)
+	commit(t, a, Request{Snapshot: e.j.last, BitmapEdits: []commitrequest.BitmapEdit{{Key: k0, Set: []uint16{1}}}})
+	a.bitmaps.maxBytes = bitmapEntrySize(string(k1), nil) + 64
+	commit(t, a, Request{Snapshot: e.j.last, BitmapEdits: []commitrequest.BitmapEdit{{Key: k1, Set: []uint16{2}}}})
+	if _, ok := a.bitmaps.entries[string(k0)]; ok {
+		t.Fatal("the cache holds the first chunk after the put of the second")
+	}
+	floor := a.bitmaps.floor
+	for _, m := range deletes {
+		commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{m}, Catalog: e.j.last})
+	}
+	if got := a.bitmaps.floor; got != floor {
+		t.Errorf("the deletes of rows and reverse keys raised the floor of the bitmap cache from %d to %d", floor, got)
+	}
+	if got := a.streams.cache.Floor(true); got != 0 {
+		t.Errorf("the deletes of rows and reverse keys raised the floor of the loose windows to %d", got)
+	}
+	ans := commit(t, a, Request{Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDelete{Key: k0}}, Catalog: e.j.last})
+	if got := a.bitmaps.floor; got != ans.LSN {
+		t.Errorf("the delete at %d of a chunk that the cache let go of left the floor at %d", ans.LSN, got)
+	}
+}

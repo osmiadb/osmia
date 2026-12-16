@@ -2,7 +2,9 @@ package keyspace_test
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -365,6 +367,58 @@ func TestBitmapReverseScalarAndArrayValueCodecs(t *testing.T) {
 	for _, tc := range corrupt {
 		if _, err := keyspace.DecodeBitmapReverseArrayEncoded(tc.data); err == nil {
 			t.Errorf("DecodeBitmapReverseArrayEncoded accepted corrupt case %q", tc.name)
+		}
+	}
+}
+
+// MayBeBitmapForwardKey is true for each forward key, with a tenant or
+// without one, and false for the keys of other kinds and for the reverse keys
+// that no forward key can be.
+func TestMayBeBitmapForwardKey(t *testing.T) {
+	key := must[[]byte](t)
+	r := rand.New(rand.NewPCG(1, 2))
+	tenants := []keyspace.Tenant{keyspace.NoTenant()}
+	for i := range 40 {
+		tenants = append(tenants, keyspace.ForTenant(testTenantType, fmt.Sprintf("t%d", i)))
+	}
+	chunks := []uint64{0, 1, 0xf7, 0xf8, 4095, 1 << 40, keyspace.BitmapChunkID(math.MaxUint64)}
+	for range 3000 {
+		var val keyspace.BitmapValue
+		switch r.IntN(3) {
+		case 0:
+			val = keyspace.BitmapNull()
+		case 1:
+			val = keyspace.BitmapOf(keyspace.Int64(int64(r.Uint64())))
+		default:
+			b := make([]byte, r.IntN(6))
+			for i := range b {
+				b[i] = byte(r.IntN(3))
+			}
+			val = keyspace.BitmapOf(keyspace.String(string(b)))
+		}
+		tn := tenants[r.IntN(len(tenants))]
+		fwd := key(keyspace.BitmapForwardKey(r.Uint64N(300), r.Uint64N(300), tn, val, chunks[r.IntN(len(chunks))]))
+		if !keyspace.MayBeBitmapForwardKey(fwd) {
+			t.Fatalf("MayBeBitmapForwardKey(%x) = false for a forward key", fwd)
+		}
+	}
+	notForward := [][]byte{
+		key(keyspace.TableRowKey(7, keyspace.NoTenant(), []keyspace.Value{keyspace.Int64(1)})),
+		key(keyspace.RowIdMapKey(7, keyspace.NoTenant(), 1)),
+		key(keyspace.RowIdCounterKey(7, keyspace.NoTenant())),
+		keys.IndexEntry.Tag(),
+	}
+	for _, tn := range tenants {
+		if id, ok := tn.ID(); ok && keyspace.BucketOf(testTenantType, id) < 2 {
+			continue
+		}
+		for _, row := range []uint64{0, 42, 0xf8, 4095, 1<<20 + 3, math.MaxUint64} {
+			notForward = append(notForward, key(keyspace.BitmapReverseKey(7, 2, tn, row)))
+		}
+	}
+	for _, k := range notForward {
+		if keyspace.MayBeBitmapForwardKey(k) {
+			t.Errorf("MayBeBitmapForwardKey(%x) = true, want false", k)
 		}
 	}
 }

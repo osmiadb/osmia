@@ -203,8 +203,13 @@ func (h *history) reverseOverlapsAfter(r commitrequest.Range, snapshot logentry.
 
 // check returns the reason of the abort of a request that read reads on the
 // state at snapshot, the index in reads of the earliest conflicting read for
-// Conflict, and false when the request does not abort.
+// Conflict, and false when the request does not abort. A request that reads
+// nothing never aborts: no entry after its snapshot can write into its
+// reads, whatever the floor and the dropped entries of the history.
 func (h *history) check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	if len(reads) == 0 {
+		return 0, 0, false
+	}
 	if snapshot < h.floor {
 		return commitrequest.BeforeFloor, 0, true
 	}

@@ -225,7 +225,7 @@ func sendControl(ctx context.Context, db controlDB, rec *recorder, w, life int, 
 // life, with the target name: "" for a statement of the outbox
 // (KindOutbox), which names none.
 func sendControlSQL(ctx context.Context, db controlDB, rec *recorder, w, life int, action, kind, name, sql string) (*history.ControlRecord, error) {
-	r := &history.ControlRecord{Action: action, Kind: kind, Invoked: rec.position(), Before: rec.consumeCount()}
+	r := &history.ControlRecord{Action: action, Kind: kind, SQL: sql, Invoked: rec.position(), Before: rec.consumeCount()}
 	res, err := db.Control(ctx, &osmiav1.ControlRequest{Sql: sql})
 	o, _, reason, oerr := outcomeOf(err)
 	if oerr != nil {

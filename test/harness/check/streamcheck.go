@@ -1003,7 +1003,17 @@ func (c *TxChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 		// entry of its own; the checks of the Schedules check them
 		// (schedulecheck.go). The delivery of EMIT ASYNC INTO stores the
 		// events of the outboxes in entries of their own; the checks of the
-		// outbox check them (outboxcheck.go).
+		// outbox check them (outboxcheck.go), and the model of the objects
+		// of the changes keeps the values of those that it stores in such
+		// an object, for the reads.
+		var altStored []*committedEvent
+		for _, ce := range appended {
+			if name := sc.names[ce.stream]; ce.delivered && IsAlterEventsName(name) {
+				c.alterEventContent(lsn, ce, sc.eventContent(name, ce.event))
+				altStored = append(altStored, ce)
+			}
+		}
+		c.checkEventLimits(lsn, altStored)
 		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool { return isCronTick(ce) || ce.delivered })
 		if len(appended) > 0 {
 			c.add("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())

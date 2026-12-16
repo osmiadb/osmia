@@ -1,0 +1,795 @@
+package harness
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/test/harness/check"
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/testports"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// A run of the outboxes is a run on a server, in the test-only build, whose
+// clock of the operating system, as the server reads it, stands still from
+// the start of each life, and moves only when the drive of the run moves it.
+// Its first life runs the setup of the load, creates the table and the
+// Stream of the run (script), and then runs the drive (outboxDrive) on one
+// worker, which sends EMIT ASYNC INTO between tenants
+// of h_tenant and of h_org and the Global Shard, and waits after each step
+// until the delivery of the outboxes left no group that the step does not
+// hold back, as system.outbox shows:
+//
+//   - The refusals of OutboxRefusalSceneNames that EMIT ASYNC INTO has.
+//   - Events from a tenant of h_tenant to a tenant of h_org, the other way,
+//     from the Global Shard to tenants of h_tenant with FROM a table, and
+//     from a tenant to the global Stream and Queue, with VALUES of several
+//     rows, ORDERING KEY, HEADERS, RETURNING, and ON ROW ERROR SKIP, and a
+//     Transaction with EMIT ASYNC INTO that rolls back.
+//   - A worker takes the events of ev_qo, and settles each in a Transaction
+//     whose CommitTx.steps ACK it and answer its sender with EMIT ASYNC
+//     INTO.
+//   - PAUSE OUTBOX, twice, events of one group and of others while the
+//     outbox is paused, an ALTER STREAM that adds a column to the target of
+//     one of them, and RESUME OUTBOX, twice.
+//   - A FENCE TENANT of a receiver, events to it and to other receivers,
+//     of which the others are stored while its group waits, and the UNFENCE
+//     TENANT.
+//   - A fill of ev_quota for one receiver, events to it and to another
+//     receiver, of which the other is stored while the group of the full
+//     one waits, and a TRUNCATE STREAM that makes room.
+//   - DROP OUTBOX FROM a tenant ON a Stream, TO a tenant, and FROM GLOBAL
+//     ON a Stream while the outbox is paused, and a DROP STREAM of the
+//     target of events that wait.
+//   - A PURGE TENANT of a tenant with an event of each category that it
+//     has not finished, which fails with TENANT_NOT_DRAINED, then PURGE
+//     TENANT FORCE, a PURGE TENANT of a receiver that sent events and has
+//     no event to finish, and events to it after the purge.
+//   - A move of the clock by outboxSweepAdvance, after which the drive
+//     waits until the upkeep of the outboxes ended a pass with no work
+//     before a later time (testports.OutboxUpkeepQuiet), and records that
+//     the background work had ended (check.ConsumeOutboxSettled).
+//
+// With a kill, the drive then ends the server with SIGKILL. The next life
+// starts the server with the clock later, and reads every table of the load.
+
+// The tenants of the run of the outboxes: obA and the first tenant of
+// obBase and a number on another shard (obOther) are tenants of h_tenant,
+// obOrg is a tenant of h_org, with the tenant ID obOrgID, obFenced the receiver
+// that a fence holds, obFull the receiver whose ev_quota is full, obR the
+// receiver that a PURGE TENANT purges, obIdle a tenant that sends only
+// the batch that wakes the upkeep, and obPurged the prefix of the tenants
+// of the refused purges.
+const (
+	obA      = "ob-a"
+	obBase   = "ob-b"
+	obOrg    = "h_org" + sqlmodel.TenantRefSep + obOrgID
+	obOrgID  = "ob-o"
+	obFenced = "ob-f"
+	obFull   = "ob-q"
+	obR      = "ob-r"
+	obIdle   = "ob-x"
+	obPurged = "ob-p"
+)
+
+// obOther returns a tenant of h_tenant on another shard than obA.
+func obOther() string {
+	sm := shardmap.Default()
+	shard := sm.ShardForTenant(sqlmodel.TenantType, obA)
+	for k := 0; ; k++ {
+		id := fmt.Sprintf("%s%d", obBase, k)
+		if sm.ShardForTenant(sqlmodel.TenantType, id) != shard {
+			return id
+		}
+	}
+}
+
+// The objects of the run: obDst lists the receivers of the events that the
+// Global Shard emits with FROM obDst.
+const (
+	obDst = "ob_dst"
+	// obQuotaStream is the Stream of the load of h_tenant with
+	// max_size_per_tenant and on_full = 'REJECT'.
+	obQuotaStream = "ev_quota"
+)
+
+// The pace and the bounds of the drive. outboxPollTries is the most reads
+// of system.outbox, outboxPoll apart, of a wait, and outboxNudgeEvery the
+// reads after which the drive moves the clock by outboxNudge, past the
+// backoff of a group whose last try failed. outboxFillEvent is the size of
+// the payload of the first events that fill ev_quota, and outboxFillMax the
+// most events of one size that fit. outboxSweepAdvance is the move of the
+// clock after which the sweeps of the hours of the events have run, and
+// outboxQuietWait the time for which the drive waits before it. The clock
+// of the next life starts outboxStopGap after outboxMaxAdvance, which is
+// more than the drive moves it. outboxTakeWait is how long the worker of ev_qo
+// waits for its events, and outboxPayloadMarker ends the payload of each
+// event of the drive.
+const (
+	outboxPollTries     = 4000
+	outboxPoll          = 2 * time.Millisecond
+	outboxNudgeEvery    = 50
+	outboxNudge         = time.Second
+	outboxFillEvent     = 96 << 10
+	outboxFillMax       = 24
+	outboxSweepAdvance  = 3 * time.Hour
+	outboxQuietWait     = 250 * time.Millisecond
+	outboxStopGap       = 5 * time.Minute
+	outboxMaxAdvance    = outboxSweepAdvance + 30*time.Minute
+	outboxTakeWait      = 2 * time.Second
+	outboxPayloadMarker = "ob"
+	// outboxOrgEvents is the number of the events that basic emits to
+	// ev_qo.
+	outboxOrgEvents = 1
+)
+
+// streamOutboxDrive is the stream of the random numbers of the drive.
+const streamOutboxDrive = streamConsumerWorkers + 4<<16
+
+// outboxFault is the fault of a run of the outboxes.
+type outboxFault int
+
+const (
+	// outboxNone injects no fault.
+	outboxNone outboxFault = iota
+	// outboxKill ends the first life with SIGKILL after the drive.
+	outboxKill
+)
+
+// OutboxRefusalSceneNames are the refusals of the requests of the outboxes.
+var OutboxRefusalSceneNames = []string{
+	check.RefusalEmitAsyncVisible, check.RefusalEmitAsyncReceipt, check.RefusalEmitAsyncTenantKey,
+	check.RefusalPurgePending, check.RefusalPurgeDLQ, check.RefusalPurgeScheduled, check.RefusalPurgeOutbox,
+}
+
+// OutboxRun is the run of the outboxes of the seed s with no fault, with
+// the defect switches defects.
+func OutboxRun(ctx context.Context, root string, s Seed, defects []string) (*Result, error) {
+	if !testport.Enabled {
+		return nil, errors.New("a run of the outboxes moves the clock of the server, which needs the test-only build; run the tests with -tags osmiatest")
+	}
+	res, _, err := runServerFault(ctx, root, outboxRun(s, outboxNone, defects))
+	return res, err
+}
+
+// outboxFaultRun returns the run of the outboxes with the fault kind.
+func outboxFaultRun(kind outboxFault) func(context.Context, string, Seed, []string) (*Result, int, error) {
+	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
+		return runServerFault(ctx, root, outboxRun(s, kind, defects))
+	}
+}
+
+// outboxRun returns the run of the outboxes of the seed s with the fault
+// kind. The clock of the first life starts in the middle of an hour, so
+// that no sweep is due within the microseconds between a move of the clock
+// and the commits right after it. The first life has no small thresholds,
+// so that it makes no checkpoint while the drive moves the clock by hours
+// (sweeps).
+func outboxRun(s Seed, kind outboxFault, defects []string) serverRun {
+	rng := s.Rand(streamOutboxDrive)
+	start := clock.Real{}.Now().Truncate(time.Hour).Add(20*time.Minute + time.Duration(rng.IntN(60))*time.Second)
+	stopped := start.Add(outboxMaxAdvance + outboxStopGap)
+	d := &outboxDrive{kind: kind, rng: rng, other: obOther()}
+	return serverRun{
+		seed: s, defects: defects,
+		lives:  []serverLife{{load: true, clockAt: start}, {small: true, clockAt: stopped}},
+		script: d.script,
+		drive:  d.run,
+	}
+}
+
+// outboxDrive is the drive of a run of the outboxes.
+type outboxDrive struct {
+	kind   outboxFault
+	rng    *rand.Rand
+	other  string
+	p      *planner
+	s      scriptServer
+	client *serverClient
+	cw     *consumerWorker
+}
+
+// script returns the requests that create the objects of the run, and
+// write the receivers of obDst.
+func (d *outboxDrive) script(_ txLoad, p *planner) []txOp {
+	d.p = p
+	rows := []history.Step{{
+		SQL:    "INSERT INTO " + obDst + " (k, d) VALUES (1, $p1), (2, $p2), (3, $p3)",
+		Params: []history.Value{history.StringValue(obA), history.StringValue(d.other), history.StringValue(obR)},
+	}}
+	return []txOp{
+		p.ddlOp([]history.Step{{SQL: "CREATE TABLE " + obDst + " (k INT64, d STRING, PRIMARY KEY (k))"}}),
+		p.ddlOp([]history.Step{{SQL: check.OutboxStreams[0].Create()}}),
+		{method: history.MethodExecuteTx, steps: p.marked(rows)},
+	}
+}
+
+// run runs the drive on the server srv.
+func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
+	d.s = srv
+	if d.client, err = newServerClient(srv.addr, history.EntryGRPC); err != nil {
+		return err
+	}
+	defer d.client.close()
+	d.cw = &consumerWorker{
+		w: srv.worker + 1, consumer: check.OrgQueueName, rng: rand.New(rand.NewPCG(d.rng.Uint64(), 0)), rec: srv.rec, client: d.client,
+		markers: consumerMarkers + int64(len(consumerWorkerOf)+1)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
+	}
+	steps := []func(context.Context) error{
+		d.refusals, d.basic, d.commitSteps, d.paused, d.fenced, d.full, d.drops, d.targetDropped, d.purges, d.sweeps,
+	}
+	for _, step := range steps {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
+	if d.kind == outboxKill {
+		return d.s.kill()
+	}
+	return nil
+}
+
+// send sends op as the worker of the drive, and returns its outcome and its
+// answer.
+func (d *outboxDrive) send(ctx context.Context, op txOp) (history.Outcome, *history.Response, error) {
+	o, _, res, err := d.client.sendOp(ctx, 0, d.s.worker, op, d.s.rec)
+	return o, res, err
+}
+
+// sendAll sends ops one after the other.
+func (d *outboxDrive) sendAll(ctx context.Context, ops ...txOp) error {
+	for _, op := range ops {
+		if _, _, err := d.send(ctx, op); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// payload returns the payload of the event k of the next batch, with the
+// tag of its marker.
+func (d *outboxDrive) payload(k int) history.Value {
+	return history.BytesValue(d.payloadBytes(k))
+}
+
+// payloadBytes returns the bytes of payload(k).
+func (d *outboxDrive) payloadBytes(k int) []byte {
+	return []byte(check.EventTag(d.p.markers+1, k) + outboxPayloadMarker)
+}
+
+// emitTo returns an EMIT ASYNC INTO of target, of one event to each tenant
+// ID of dsts, in that order, or of one event without a tenant column for
+// an empty dsts, and the clauses more after VALUES.
+func (d *outboxDrive) emitTo(target string, dsts []string, more string) history.Step {
+	var params []history.Value
+	if len(dsts) == 0 {
+		return history.Step{SQL: "EMIT ASYNC INTO " + target + " (type, payload) VALUES ('ob.job', $p1)" + more, Params: []history.Value{d.payload(0)}}
+	}
+	sql := "EMIT ASYNC INTO " + target + " (g, type, payload) VALUES "
+	for k, dst := range dsts {
+		if k > 0 {
+			sql += ", "
+		}
+		sql += "(" + check.Mark(len(params)) + ", 'ob.job', " + check.Mark(len(params)+1) + ")"
+		params = append(params, history.StringValue(dst), d.payload(k))
+	}
+	return history.Step{SQL: sql + more, Params: params}
+}
+
+// batch returns the batch of the tenant ref tn with steps and its marker.
+func (d *outboxDrive) batch(tn string, steps ...history.Step) txOp {
+	if tn == "" {
+		return txOp{method: history.MethodExecuteTx, steps: d.p.marked(steps)}
+	}
+	return txOp{method: history.MethodExecuteTx, tenant: tn, steps: d.p.markedIn(tn, steps)}
+}
+
+// control sends the statement sql of the outbox with Control, and records
+// it, with the action action.
+func (d *outboxDrive) control(ctx context.Context, action, sql string) (*history.ControlRecord, error) {
+	return sendControlSQL(ctx, d.client.db, d.s.rec, d.s.worker, 0, action, check.KindOutbox, "", sql)
+}
+
+// pause sends PAUSE OUTBOX or RESUME OUTBOX twice: the second finds the
+// state that it asks for.
+func (d *outboxDrive) pause(ctx context.Context, resume bool) error {
+	action := check.ActionPauseOutbox
+	if resume {
+		action = check.ActionResumeOutbox
+	}
+	for range 2 {
+		if _, err := d.control(ctx, action, action+" OUTBOX"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// obGroup is a group of an outbox, as system.outbox shows it.
+type obGroup struct {
+	source, target, receiver string
+	pending                  uint64
+	lastError                string
+}
+
+// groups reads system.outbox, outside the history.
+func (d *outboxDrive) groups(ctx context.Context) ([]obGroup, error) {
+	_, rows, _, err := queryAll(ctx, d.client.db, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT source_tenant, target_name, target_tenant, pending_count, last_error_reason FROM system.outbox"})
+	if err != nil {
+		return nil, fmt.Errorf("read system.outbox: %w", err)
+	}
+	out := make([]obGroup, 0, len(rows))
+	for _, r := range rows {
+		vs := r.GetValues()
+		if len(vs) != 5 {
+			return nil, fmt.Errorf("a row of system.outbox has %d columns, want 5", len(vs))
+		}
+		out = append(out, obGroup{source: vs[0].GetStringValue(), target: vs[1].GetStringValue(), receiver: vs[2].GetStringValue(), pending: vs[3].GetUint64Value(), lastError: vs[4].GetStringValue()})
+	}
+	return out, nil
+}
+
+// wait reads system.outbox until done holds for its groups, and moves the
+// clock by outboxNudge every outboxNudgeEvery reads, so that a group whose
+// last try failed tries again. It fails when done never holds.
+func (d *outboxDrive) wait(ctx context.Context, what string, done func([]obGroup) bool) error {
+	var last []obGroup
+	for k := range outboxPollTries {
+		gs, err := d.groups(ctx)
+		if err != nil {
+			return err
+		}
+		if done(gs) {
+			return nil
+		}
+		last = gs
+		if k > 0 && k%outboxNudgeEvery == 0 {
+			if err := d.advance(outboxNudge); err != nil {
+				return err
+			}
+		}
+		<-clock.NewTimer(clock.Real{}, outboxPoll).C()
+	}
+	return fmt.Errorf("the outboxes did not reach %s: system.outbox shows %+v", what, last)
+}
+
+// drained waits until the outboxes hold no event.
+func (d *outboxDrive) drained(ctx context.Context) error {
+	return d.wait(ctx, "no event", func(gs []obGroup) bool { return len(gs) == 0 })
+}
+
+// heldAlone waits until the only group of the outboxes is one to the
+// receiver dst of the target target that waits after an error.
+func (d *outboxDrive) heldAlone(ctx context.Context, target, dst string) (bool, error) {
+	held := false
+	err := d.wait(ctx, "one group to "+dst, func(gs []obGroup) bool {
+		held = len(gs) == 1 && gs[0].target == target && gs[0].receiver == dst && gs[0].pending > 0 && gs[0].lastError != ""
+		return held
+	})
+	return held, err
+}
+
+// advance moves the clock of the server forward by by.
+func (d *outboxDrive) advance(by time.Duration) error {
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Advance: by.String()}); err != nil {
+		return fmt.Errorf("move the clock of the server forward by %s: %w", by, err)
+	}
+	return nil
+}
+
+// refusals sends the EMIT ASYNC INTO statements that the server refuses,
+// each once.
+func (d *outboxDrive) refusals(ctx context.Context) error {
+	invalid := reasons.InvalidRequest.Reason()
+	for _, r := range []struct {
+		step string
+		st   history.Step
+	}{
+		{check.RefusalEmitAsyncVisible, d.later(d.emitTo(check.OrgStream, []string{obOrgID}, ""))},
+		{check.RefusalEmitAsyncReceipt, d.emitTo(check.OrgStream, []string{obOrgID}, " RETURNING _receipt")},
+		{check.RefusalEmitAsyncTenantKey, d.emitTo(check.OrgStream, nil, "")},
+	} {
+		if _, err := d.cw.refuseBatch(ctx, r.step, obA, r.st, invalid, "", ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// basic sends events between the tenant types and the Global Shard, and
+// waits until they are stored.
+func (d *outboxDrive) basic(ctx context.Context) error {
+	headers := history.Value{Map: &[]history.MapEntry{{Key: history.StringValue("h"), Value: history.StringValue("v")}}}
+	toOrg := d.emitTo(check.OrgStream, []string{obOrgID, obOrgID}, " ORDERING KEY 'ok' HEADERS "+check.Mark(4)+" RETURNING _event_id, _emitted_at, _caused_by, g")
+	toOrg.Params = append(toOrg.Params, headers)
+	skip := history.Step{
+		SQL:    "EMIT ASYNC INTO " + check.OrgStream + " (g, type, payload, n) VALUES ($p1, 'ob.job', $p2, 1), ($p1, 'ob.job', $p3, -1) ON ROW ERROR SKIP RETURNING _event_id",
+		Params: []history.Value{history.StringValue(obOrgID), d.payload(0), d.payload(1)},
+	}
+	rolledBack := d.batch(obA, d.emitTo(check.OrgStream, []string{obOrgID}, ""))
+	rolledBack.method, rolledBack.rollback = history.MethodTransaction, true
+	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + check.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k RETURNING _event_id, g", Params: []history.Value{d.payload(0)}}
+	ops := []txOp{
+		d.batch(obA, toOrg, d.emitTo(check.OrgQueueName, []string{obOrgID}, "")),
+		d.batch(obA, skip),
+		rolledBack,
+		d.batch(obOrg, d.emitTo(check.KeepStream, []string{obA, d.other}, ""), d.emitTo(check.QueueName, []string{obA}, "")),
+		d.batch("", fanOut),
+		d.batch(obA, d.emitTo(check.GlobalKeepStream, nil, ""), d.emitTo(check.GqueueName, nil, "")),
+		d.batch(obR, d.emitTo(check.GlobalKeepStream, nil, "")),
+	}
+	if err := d.sendAll(ctx, ops...); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// commitSteps takes the events of obOrg in ev_qo, and settles each in a
+// Transaction whose CommitTx.steps ACK it and answer obA with EMIT ASYNC
+// INTO, and waits until the answers are stored.
+func (d *outboxDrive) commitSteps(ctx context.Context) error {
+	cw := d.cw
+	c, err := openConsumeWith(ctx, d.client.db, check.OrgQueueName, "", cw.conns, 1)
+	if err != nil {
+		return fmt.Errorf("open a stream of Consume of %s: %w", check.OrgQueueName, err)
+	}
+	cw.conn = c
+	cw.conns++
+	deadline := clock.Real{}.Now().Add(outboxTakeWait)
+	took := 0
+	for took < outboxOrgEvents {
+		msg, ok, ended := cw.conn.take()
+		if late := (clock.Real{}).Now().After(deadline); ended || !ok && late {
+			break
+		}
+		if !ok {
+			<-clock.NewTimer(clock.Real{}, consumerPoll).C()
+			continue
+		}
+		cw.record(msg)
+		took++
+		cw.markers++
+		steps := []history.Step{
+			d.emitTo(check.QueueName, []string{obA}, ""),
+			{SQL: "ACK ON " + check.OrgQueueName + " $p1", Params: []history.Value{history.StringValue(msg.GetReceipt())}},
+			check.MarkerStepIn(obOrg, cw.markers),
+		}
+		op := txOp{method: history.MethodTransaction, tenant: deliveryTenant(msg), steps: steps, commitSteps: len(steps)}
+		if _, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec); err != nil {
+			return errors.Join(err, cw.closeConn())
+		}
+		if took < outboxOrgEvents {
+			cw.conn.credit(1)
+		}
+	}
+	if err := cw.closeConn(); err != nil {
+		return err
+	}
+	if took < outboxOrgEvents {
+		return fmt.Errorf("the worker took %d events of %s, want %d", took, check.OrgQueueName, outboxOrgEvents)
+	}
+	return d.drained(ctx)
+}
+
+// paused sends events while the outbox is paused: two of one group, and
+// one to the target of the changes alt_ev_t, whose ALTER STREAM adds a
+// column before RESUME OUTBOX.
+func (d *outboxDrive) paused(ctx context.Context) error {
+	if err := d.pause(ctx, false); err != nil {
+		return err
+	}
+	alt := history.Step{SQL: "EMIT ASYNC INTO alt_ev_t (g, k, w) VALUES ($p1, 1, 'ob')", Params: []history.Value{history.StringValue(d.other)}}
+	if err := d.sendAll(ctx,
+		d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, "")),
+		d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""), alt),
+		d.batch(obOrg, d.emitTo(check.QueueName, []string{obA}, "")),
+	); err != nil {
+		return err
+	}
+	if err := d.wait(ctx, "the groups that the pause holds", func(gs []obGroup) bool { return len(gs) >= 3 }); err != nil {
+		return err
+	}
+	o, _, err := d.send(ctx, d.p.ddlOp([]history.Step{{SQL: "ALTER STREAM alt_ev_t ADD COLUMN ob Nullable(STRING) DEFAULT 'ob'"}}))
+	if err != nil {
+		return err
+	}
+	if err := d.pause(ctx, true); err != nil {
+		return err
+	}
+	if err := d.drained(ctx); err != nil {
+		return err
+	}
+	if o != history.OK {
+		return nil
+	}
+	return d.checkOriginDefault(ctx)
+}
+
+// checkOriginDefault reads the column that the ALTER STREAM of paused added
+// to alt_ev_t, outside the history, from the event that waited across it:
+// the store gave it the DEFAULT of the column.
+func (d *outboxDrive) checkOriginDefault(ctx context.Context) error {
+	_, rows, _, err := queryAll(ctx, d.client.db, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT ob FROM alt_ev_t WHERE w = 'ob'"})
+	if err != nil {
+		return fmt.Errorf("read alt_ev_t: %w", err)
+	}
+	for _, r := range rows {
+		if v := r.GetValues(); len(v) != 1 || v[0].GetStringValue() != "ob" {
+			d.s.violate(history.Violation{Check: history.CheckNameHistory, Invariant: "EV-11", Message: fmt.Sprintf("the event of EMIT ASYNC INTO that waited across ALTER STREAM alt_ev_t ADD COLUMN ob DEFAULT 'ob' has %v in ob", v)})
+		}
+	}
+	if len(rows) == 1 {
+		d.s.scenes[check.SceneOutboxAlteredWhileWaiting]++
+	}
+	return nil
+}
+
+// fenced fences obFenced, sends events to it and to other receivers, waits
+// until the others are stored while the group of obFenced waits, and
+// unfences it.
+func (d *outboxDrive) fenced(ctx context.Context) error {
+	tok, err := newFenceToken(d.rng)
+	if err != nil {
+		return err
+	}
+	fence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: d.p.markedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
+	unfence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: append(d.p.markedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
+	if err := d.sendAll(ctx, fence, d.batch(obA, d.emitTo(check.KeepStream, []string{obFenced, d.other}, ""), d.emitTo(check.GlobalKeepStream, nil, ""))); err != nil {
+		return err
+	}
+	held, err := d.heldAlone(ctx, check.KeepStream, obFenced)
+	if err != nil {
+		return err
+	}
+	if held {
+		d.s.scenes[check.SceneOutboxFenceHeld]++
+	}
+	if err := d.sendAll(ctx, unfence); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// full fills ev_quota for obFull up to max_size_per_tenant, sends events
+// to it and to another receiver, waits until the other is stored while the
+// group of obFull waits, and makes room with TRUNCATE STREAM. The fill
+// sends events of a size until one does not fit, and then smaller ones, down
+// to events of the size of those of the drive.
+func (d *outboxDrive) full(ctx context.Context) error {
+	for size := outboxFillEvent; ; size /= 8 {
+		fits := 0
+		for {
+			st := history.Step{SQL: "EMIT INTO " + obQuotaStream + " (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{history.BytesValue(slices.Concat(d.payloadBytes(0), bytes.Repeat([]byte{'f'}, size)))}}
+			o, _, err := d.send(ctx, d.batch(obFull, st))
+			if err != nil {
+				return err
+			}
+			if o != history.OK {
+				break
+			}
+			if fits++; fits > outboxFillMax {
+				return fmt.Errorf("%d events of %d bytes fit in %s for %s, which has a lower max_size_per_tenant", fits, size, obQuotaStream, obFull)
+			}
+		}
+		if size == 0 {
+			break
+		}
+	}
+	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(obQuotaStream, []string{obFull, d.other}, ""))); err != nil {
+		return err
+	}
+	held, err := d.heldAlone(ctx, obQuotaStream, obFull)
+	if err != nil {
+		return err
+	}
+	if held {
+		d.s.scenes[check.SceneOutboxFullHeld]++
+	}
+	if err := d.sendAll(ctx, d.batch(obFull, history.Step{SQL: "TRUNCATE STREAM " + obQuotaStream})); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// drops sends events while the outbox is paused, and discards some with
+// DROP OUTBOX FROM a tenant ON a Stream, TO a tenant, and FROM GLOBAL ON
+// a Stream.
+func (d *outboxDrive) drops(ctx context.Context) error {
+	if err := d.pause(ctx, false); err != nil {
+		return err
+	}
+	if err := d.sendAll(ctx,
+		d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""), d.emitTo(check.OrgStream, []string{obOrgID}, "")),
+		d.batch("", d.emitTo(check.KeepStream, []string{obA}, "")),
+		d.batch(obOrg, d.emitTo(check.QueueName, []string{obA}, "")),
+	); err != nil {
+		return err
+	}
+	for _, sql := range []string{
+		"DROP OUTBOX FROM TENANT " + sqlmodel.TenantTypeName + " '" + obA + "' ON " + check.KeepStream,
+		"DROP OUTBOX TO TENANT h_org '" + obOrgID + "'",
+		"DROP OUTBOX FROM GLOBAL ON " + check.KeepStream,
+	} {
+		if _, err := d.control(ctx, check.ActionDropOutbox, sql); err != nil {
+			return err
+		}
+	}
+	if err := d.pause(ctx, true); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// targetDropped drops ev_obdrop while an event to it waits.
+func (d *outboxDrive) targetDropped(ctx context.Context) error {
+	if err := d.pause(ctx, false); err != nil {
+		return err
+	}
+	if err := d.sendAll(ctx,
+		d.batch(obA, d.emitTo(check.OutboxDropStream, []string{d.other}, "")),
+		d.p.ddlOp([]history.Step{{SQL: "DROP STREAM " + check.OutboxDropStream}}),
+	); err != nil {
+		return err
+	}
+	if err := d.pause(ctx, true); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// purges sends a PURGE TENANT of a tenant with events of each category
+// that it has not finished, which the server refuses, and then PURGE
+// TENANT FORCE; a PURGE TENANT of obR, which has none; and events to obR
+// after its purge.
+func (d *outboxDrive) purges(ctx context.Context) error {
+	scheduled := d.later(d.emitSync(check.QueueName))
+	for k, c := range []struct {
+		step, category string
+		steps          []history.Step
+	}{
+		{check.RefusalPurgePending, "pending", []history.Step{d.emitSync(check.QueueName)}},
+		{check.RefusalPurgeDLQ, "dlq", []history.Step{{SQL: "INSERT INTO dead_letters(" + check.QueueName + ") (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{d.payload(0)}}}},
+		{check.RefusalPurgeScheduled, "scheduled", []history.Step{scheduled}},
+		{check.RefusalPurgeOutbox, "outbox", nil},
+	} {
+		tn := fmt.Sprintf("%s%d", obPurged, k)
+		if c.steps == nil {
+			if err := d.pause(ctx, false); err != nil {
+				return err
+			}
+			c.steps = []history.Step{d.emitTo(check.KeepStream, []string{d.other}, "")}
+		}
+		if err := d.sendAll(ctx, d.batch(tn, c.steps...)); err != nil {
+			return err
+		}
+		if err := d.refusePurge(ctx, c.step, tn, c.category); err != nil {
+			return err
+		}
+		if err := d.sendAll(ctx, d.batch(tn, history.Step{SQL: "PURGE TENANT FORCE"})); err != nil {
+			return err
+		}
+		if c.category == "outbox" {
+			if err := d.pause(ctx, true); err != nil {
+				return err
+			}
+		}
+	}
+	fanOut := history.Step{SQL: "EMIT ASYNC INTO " + check.KeepStream + " (g, type, payload) VALUES (CAST(h.d AS h_tenant), 'ob.fan', $p1) FROM " + obDst + " AS h ORDER BY h.k", Params: []history.Value{d.payload(0)}}
+	if err := d.sendAll(ctx, d.batch(obR, history.Step{SQL: "PURGE TENANT"}), d.batch("", fanOut)); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// later returns st with VISIBLE AFTER an hour.
+func (d *outboxDrive) later(st history.Step) history.Step {
+	iv, _ := timeval.IntervalFromMicros(time.Hour.Microseconds())
+	st.SQL += " VISIBLE AFTER " + check.Mark(len(st.Params))
+	st.Params = append(slices.Clone(st.Params), sqlmodel.IntervalValue(iv))
+	return st
+}
+
+// emitSync returns an EMIT INTO the Queue of h_tenant target of one event
+// of the tenant of the batch.
+func (d *outboxDrive) emitSync(target string) history.Step {
+	return history.Step{SQL: "EMIT INTO " + target + " (type, payload) VALUES ('ob.job', $p1)", Params: []history.Value{d.payload(0)}}
+}
+
+// refusePurge sends PURGE TENANT in a batch of the tenant tn, which has
+// events of the category category that it has not finished first, and
+// records its answer as the step step. The batch is not in the history.
+func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string) error {
+	cw := d.cw
+	cw.markers++
+	var steps []*osmiav1.SqlStep
+	for _, s := range []history.Step{{SQL: "PURGE TENANT"}, check.MarkerStepIn(tn, cw.markers)} {
+		p, err := protoStep(s)
+		if err != nil {
+			return err
+		}
+		steps = append(steps, p)
+	}
+	_, err := cw.client.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(tn), Steps: steps})
+	_, err = cw.recordAnswer(&history.ProbeRecord{Step: step, Want: reasons.TenantNotDrained.Reason(), WantCategory: category}, err, true)
+	return err
+}
+
+// sweeps moves the clock by outboxSweepAdvance, sends a batch whose commit
+// wakes the upkeep of the outboxes, waits until a pass of the upkeep that
+// ended after it left no work before a later time, and records that the
+// background work had ended at the commit time of that batch. A pass that
+// started before the move ends with work due, or meets the wake, so it is
+// not such a pass.
+//
+// The server stops when a write or a sync does not return within a limit on
+// the clock that the drive moves, so the drive moves the clock by hours only
+// while the node is quiet: after the outboxes hold no event, and after a
+// pass of the upkeep that a batch woke left no work, and outboxQuietWait
+// after it.
+func (d *outboxDrive) sweeps(ctx context.Context) error {
+	if err := d.drained(ctx); err != nil {
+		return err
+	}
+	if err := d.upkeepQuiet(ctx); err != nil {
+		return err
+	}
+	<-clock.NewTimer(clock.Real{}, outboxQuietWait).C()
+	if err := d.advance(outboxSweepAdvance); err != nil {
+		return err
+	}
+	if err := d.upkeepQuiet(ctx); err != nil {
+		return err
+	}
+	d.s.rec.consume(history.ConsumeRecord{Worker: d.s.worker, Kind: check.ConsumeOutboxSettled})
+	return nil
+}
+
+// upkeepQuiet sends a batch whose commit wakes the upkeep of the outboxes,
+// and waits until a pass of the upkeep ended after the batch with no work
+// before a later time of the clock.
+func (d *outboxDrive) upkeepQuiet(ctx context.Context) error {
+	quiet := testports.OutboxUpkeepQuiet.Name()
+	before, err := d.sceneCount(quiet)
+	if err != nil {
+		return err
+	}
+	if err := d.sendAll(ctx, d.batch(obIdle, history.Step{SQL: "TRUNCATE STREAM " + check.KeepStream})); err != nil {
+		return err
+	}
+	for range outboxPollTries {
+		n, err := d.sceneCount(quiet)
+		if err != nil {
+			return err
+		}
+		if n > before {
+			return nil
+		}
+		<-clock.NewTimer(clock.Real{}, outboxPoll).C()
+	}
+	return errors.New("the upkeep of the outboxes ended no quiet pass after a wake")
+}
+
+// sceneCount returns the count of the scene name of the server.
+func (d *outboxDrive) sceneCount(name string) (uint64, error) {
+	res, err := d.s.ctl.do(controlRequest{Op: "scene", Name: name})
+	if err != nil {
+		return 0, err
+	}
+	if res.Count == nil {
+		return 0, fmt.Errorf("the scene request of %s has no count", name)
+	}
+	return *res.Count, nil
+}

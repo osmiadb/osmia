@@ -19,7 +19,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The leader of each Data Shard sends the events of EMIT ASYNC INTO that the
@@ -113,6 +115,11 @@ const (
 	// dropped, as the metrics and the logs record it.
 	targetDroppedCause = "target_dropped"
 )
+
+// sceneOutboxUpkeepQuiet is the scene of a pass of the upkeep that leaves
+// no work before a later time of the clock, which a test waits for after
+// it moves the clock.
+var sceneOutboxUpkeepQuiet = testports.OutboxUpkeepQuiet.Name()
 
 // outboxEngine runs the delivery and the upkeep of the outboxes of the Data
 // Shards of a node, as the package documentation says.
@@ -796,11 +803,14 @@ func (e *outboxEngine) upkeepStep(ctx context.Context) (background.Next, error) 
 	if e.upRetired || e.upkeepWakes.Load() != e.upSeen {
 		return background.Next{More: true}, nil
 	}
+	now := n.o.Clock.Now()
 	next := e.upDue
 	if e.upRetry {
-		if retry := n.o.Clock.Now().Add(outboxRetryMax); next.IsZero() || retry.Before(next) {
+		if retry := now.Add(outboxRetryMax); next.IsZero() || retry.Before(next) {
 			next = retry
 		}
+	} else if next.IsZero() || next.After(now) {
+		testport.Scene(sceneOutboxUpkeepQuiet)
 	}
 	return background.Next{At: next}, nil
 }

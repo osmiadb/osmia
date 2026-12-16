@@ -226,6 +226,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(check.CountLifeScheduledScenes(tc, ends))
 	res.Scenes.Add(check.CountLifeConsumerScenes(tc, ends))
 	res.Scenes.Add(check.CountLifeScheduleScenes(tc, ends))
+	res.Scenes.Add(check.CountOutboxKillScenes(tc, ends))
 	return nil
 }
 

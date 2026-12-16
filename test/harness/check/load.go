@@ -277,7 +277,7 @@ func StreamSpecOf(name string) (StreamSpec, bool) {
 	if name == CrashStream {
 		return CrashStreamSpec, true
 	}
-	all := slices.Concat(LoadStreams, ConsumerStreams, OtherStreams, LoadQueues, TypeProbeObjects)
+	all := slices.Concat(LoadStreams, ConsumerStreams, OtherStreams, LoadQueues, TypeProbeObjects, OutboxStreams)
 	i := slices.IndexFunc(all, func(s StreamSpec) bool { return s.Name == name })
 	if i < 0 {
 		return StreamSpec{}, false
@@ -537,6 +537,8 @@ var refusalInvariant = map[string]string{
 	RefusalExtendStale: "EV-4", RefusalExtendTenant: "TN-1", RefusalExtendTarget: "EV-4",
 	RefusalScheduleEmit: "CR-1", RefusalScheduleCancel: "CR-1", RefusalScheduleRead: "TX-3",
 	RefusalScheduleTriggerTenant: "TN-1", RefusalScheduleTriggerNull: "CR-1",
+	RefusalEmitAsyncVisible: "EV-11", RefusalEmitAsyncReceipt: "EV-11", RefusalEmitAsyncTenantKey: "TN-1",
+	RefusalPurgePending: "TN-2", RefusalPurgeDLQ: "TN-2", RefusalPurgeScheduled: "TN-2", RefusalPurgeOutbox: "TN-2",
 }
 
 // The SQL of the reads of the state of a Consumer and of a Queue.

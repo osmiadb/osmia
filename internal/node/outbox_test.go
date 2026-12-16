@@ -1,0 +1,604 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/fencetoken"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/logging"
+	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+)
+
+// distinctTenants returns k tenants of testTenantType, each on a Data Shard
+// of its own.
+func distinctTenants(t *testing.T, k int) []string {
+	t.Helper()
+	sm := shardmap.Default()
+	seen := map[string]bool{}
+	var out []string
+	for i := 0; i < 500 && len(out) < k; i++ {
+		tenant := fmt.Sprintf("tenant-%03d", i)
+		if sid := sm.ShardForTenant(testTenantType, tenant); !seen[sid] {
+			seen[sid] = true
+			out = append(out, tenant)
+		}
+	}
+	if len(out) < k {
+		t.Fatalf("found %d tenants on shards of their own, want %d", len(out), k)
+	}
+	return out
+}
+
+// tenantOf returns the tenant of testTenantType with the ID id, or NoTenant
+// for "".
+func tenantOf(id string) keyspace.Tenant {
+	if id == "" {
+		return keyspace.NoTenant()
+	}
+	return keyspace.ForTenant(testTenantType, id)
+}
+
+// asyncTarget is a target of the events of EMIT ASYNC INTO of a test: its
+// ID, its kind, its name, and its events.
+type asyncTarget struct {
+	id     catalog.ObjectID
+	kind   keyspace.OutboxTargetKind
+	name   string
+	schema catalog.EventSchema
+}
+
+// emitAsync commits, in one request of the sender src, count events of EMIT
+// ASYNC INTO to the target to for the receiver dst, whose column p holds
+// "<tag> <i>", and returns their IDs. src and dst are tenants of
+// testTenantType, or "" for no tenant.
+func emitAsync(t *testing.T, n *Node, src string, to asyncTarget, dst string, tag byte, count int) [][16]byte {
+	t.Helper()
+	sh := shardOf(n, src)
+	var ops []commitrequest.StreamOp
+	var ids [][16]byte
+	for i := range count {
+		id := [16]byte{0x0a, tag, 14: byte(i >> 8), 15: byte(i)}
+		ids = append(ids, id)
+		ops = append(ops, commitrequest.OutboxEmit{
+			Dst: tenantOf(dst), Target: uint64(to.id), TargetKind: to.kind, TargetSchema: catalog.PublicName, TargetName: to.name,
+			Payload: keyspace.OutboxPayload{
+				EventID: id, CatalogVersion: uint64(sh.catalogVersion()), HasOrderingKey: true, OrderingKey: "o",
+				Headers: []keyspace.OutboxHeader{{Name: "h", Value: "v"}},
+				Columns: eventPayload(t, to.schema, dst, fmt.Appendf(nil, "%c %d", tag, i)),
+			},
+		})
+	}
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(src), StreamOps: ops, Catalog: sh.catalogVersion()})
+	n.outbox.wakeEmit()
+	return ids
+}
+
+// storedEvents returns the events of the Stream or the Queue id on sh, in
+// the order of their positions.
+func storedEvents(t *testing.T, sh *shardUnit, id catalog.ObjectID) []logentry.StreamEvent {
+	t.Helper()
+	if err := waitShardApplied(t.Context(), sh); err != nil {
+		t.Fatal(err)
+	}
+	s := readStream(t, sh, id)
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	var out []logentry.StreamEvent
+	for _, pos := range s.live {
+		raw, err := v.StreamEvent(logentry.StreamID(id), pos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, err := logentry.DecodeStreamEvent(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+// countKeys returns the number of the keys of span in the last state of sh.
+func countKeys(t *testing.T, sh *shardUnit, span keyspace.Span) int {
+	t.Helper()
+	if err := waitShardApplied(t.Context(), sh); err != nil {
+		t.Fatal(err)
+	}
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	count := 0
+	if err := v.Scan(span.Start, span.End, func(_, _ []byte) error { count++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// tagSpan returns the range of the keys of the kind k.
+func tagSpan(k keys.Kind) keyspace.Span { return keyspace.Span{Start: k.Tag(), End: k.End()} }
+
+// checkStored fails the test unless the events of the target to on the
+// shard of dst with the receiver dst are the events ids, in this order,
+// each stored after its commit time, with the ordering key and the headers
+// of its emit.
+func checkStored(t *testing.T, n *Node, to asyncTarget, dst string, ids [][16]byte) {
+	t.Helper()
+	var got [][16]byte
+	for _, ev := range storedEvents(t, shardOf(n, dst), to.id) {
+		if ev.HasTenant != (dst != "") || ev.Tenant != dst {
+			continue
+		}
+		got = append(got, ev.EventID)
+		if ev.VisibleAt <= ev.EmittedAt || !ev.HasOrderingKey || ev.OrderingKey != "o" || len(ev.Headers) != 1 {
+			t.Errorf("the event %x of %s has the times %d and %d, the ordering key %q, and the headers %v, want a later visible_at, \"o\", and one header", ev.EventID, to.name, ev.EmittedAt, ev.VisibleAt, ev.OrderingKey, ev.Headers)
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(ids) {
+		t.Errorf("the target %s holds the events %x for %q, want %x", to.name, got, dst, ids)
+	}
+}
+
+// outboxTargets creates a Stream with TENANT KEY and a global Queue.
+func outboxTargets(t *testing.T, n *Node) (tenantStreamT, globalQueueT asyncTarget) {
+	t.Helper()
+	s := tenantStream()
+	sid := createStream(t, n, "events", *s)
+	q := testQueueDef()
+	qid := createQueue(t, n, "jobs", q)
+	return asyncTarget{id: sid, kind: keyspace.OutboxTargetStream, name: "events", schema: s.Schema},
+		asyncTarget{id: qid, kind: keyspace.OutboxTargetQueue, name: "jobs", schema: q.Schema}
+}
+
+// The delivery stores the events of each group once, in the order of their
+// emits, from a tenant to another tenant on another shard and to a global
+// Queue, and from the Global Shard to a tenant. It removes them from the
+// outbox, and the upkeep retires their records: no key of the outbox, of
+// the events to retire, or of the records that are not retired is left.
+func TestTheDeliveryStoresTheEventsOfEachGroupOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		events, jobs := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		toB := emitAsync(t, n, a, events, b, 'b', 3)
+		toJobs := emitAsync(t, n, a, jobs, "", 'q', 2)
+		toA := emitAsync(t, n, "", events, a, 'a', 2)
+		toB = append(toB, emitAsync(t, n, a, events, b, 'c', 2)...)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, toB)
+		checkStored(t, n, jobs, "", toJobs)
+		checkStored(t, n, events, a, toA)
+		for _, sh := range n.dataShards {
+			if got := countKeys(t, sh, tagSpan(keys.OutboxMeta)); got != countKeys(t, sh, keyspace.OutboxHourRefSpan()) {
+				t.Errorf("shard %q holds %d outbox_meta keys, want the counts of the hours alone", sh.id, got)
+			}
+			if got := countKeys(t, sh, tagSpan(keys.InboxDedup)); got != 0 {
+				t.Errorf("shard %q holds %d records of stored events that are not retired, want 0", sh.id, got)
+			}
+		}
+		if got := countKeys(t, shardOf(n, b), tagSpan(keys.RetiredDedup)); got != len(toB) {
+			t.Errorf("the shard of the receiver holds %d retired records, want %d", got, len(toB))
+		}
+	})
+}
+
+// fenceTenant fences or unfences the tenant id of testTenantType.
+func fenceTenant(t *testing.T, n *Node, id string, fence bool) {
+	t.Helper()
+	raw, err := fencetoken.GenerateFenceToken(bytes.NewReader(bytes.Repeat([]byte{2}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := fencetoken.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := commitrequest.FenceTransition{Fence: commitrequest.FencePlain}
+	if !fence {
+		tr = commitrequest.FenceTransition{Unfence: commitrequest.UnfencePlain}
+	}
+	changeFence(t, n, id, token, tr)
+}
+
+// A fenced receiver and a fenced sender hold their groups alone: the events
+// for the other receivers and of the other senders go, and system.outbox
+// shows TENANT_FENCED for the group of the fenced receiver. UNFENCE TENANT
+// wakes the delivery, which sends the held events without a loss.
+func TestAFenceHoldsItsGroupsAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		events, jobs := outboxTargets(t, n)
+		ts := distinctTenants(t, 3)
+		a, b, c := ts[0], ts[1], ts[2]
+		fenceTenant(t, n, b, true)
+		toB := emitAsync(t, n, a, events, b, 'b', 2)
+		toC := emitAsync(t, n, a, events, c, 'c', 2)
+		fromC := emitAsync(t, n, c, jobs, "", 'q', 1)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, nil)
+		checkStored(t, n, events, c, toC)
+		checkStored(t, n, jobs, "", fromC)
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)}
+		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantFenced.Reason() {
+			t.Errorf("the reason of the group of the fenced receiver = %q, %v, want TENANT_FENCED", r, ok)
+		}
+
+		fenceTenant(t, n, c, true)
+		fromC = append(fromC, emitAsync(t, n, c, jobs, "", 'r', 1)...)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, jobs, "", fromC[:1])
+		fenceTenant(t, n, b, false)
+		fenceTenant(t, n, c, false)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, toB)
+		checkStored(t, n, jobs, "", fromC)
+		if _, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
+			t.Error("the group that the unfence sent keeps the reason of its last try")
+		}
+	})
+}
+
+// A target without room for an event holds the group of the event alone,
+// with the reason of the error: the events of the group that fit go, and
+// so do the events for the other receivers. A change of the limits of the
+// target wakes the delivery, which sends the rest.
+func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		_, jobs := outboxTargets(t, n)
+		full := tenantStream()
+		full.HasMaxSizePerTenant, full.MaxSizePerTenantBytes = true, catalog.StreamMaxSizeMinBytes
+		full.ID = createStream(t, n, "full", *full)
+		small := asyncTarget{id: full.ID, kind: keyspace.OutboxTargetStream, name: "full", schema: full.Schema}
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		big := func(tag byte, count int) [][16]byte {
+			sh := shardOf(n, a)
+			var ops []commitrequest.StreamOp
+			var ids [][16]byte
+			for i := range count {
+				id := [16]byte{0x0b, tag, 15: byte(i)}
+				ids = append(ids, id)
+				ops = append(ops, commitrequest.OutboxEmit{
+					Dst: tenantOf(b), Target: uint64(small.id), TargetKind: small.kind, TargetSchema: catalog.PublicName, TargetName: small.name,
+					Payload: keyspace.OutboxPayload{EventID: id, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, small.schema, b, bytes.Repeat([]byte{tag}, int(catalog.StreamMaxSizeMinBytes)*2/5))},
+				})
+			}
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+			n.outbox.wakeEmit()
+			return ids
+		}
+		ids := big('x', 3)
+		toJobs := emitAsync(t, n, a, jobs, "", 'q', 1)
+		n.o.Executor.RunUntilQuiet()
+		var got [][16]byte
+		for _, ev := range storedEvents(t, shardOf(n, b), small.id) {
+			got = append(got, ev.EventID)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(ids[:2]) {
+			t.Fatalf("the full target holds %x, want the first two events %x", got, ids[:2])
+		}
+		checkStored(t, n, jobs, "", toJobs)
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(small.id)}
+		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.TenantQuotaExceeded.Reason() {
+			t.Errorf("the reason of the group of the full target = %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
+		}
+
+		full.MaxSizePerTenantBytes *= 4
+		desc, err := catalog.EncodeDescriptor(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changeCatalog(t, n, []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(full.ID), Value: desc}}, nil)
+		got = nil
+		for _, ev := range storedEvents(t, shardOf(n, b), small.id) {
+			got = append(got, ev.EventID)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(ids) {
+			t.Fatalf("after the change of its limits, the target holds %x, want %x", got, ids)
+		}
+	})
+}
+
+// setOutboxPaused commits the state of the controls with the outbox paused
+// or not, as PAUSE OUTBOX and RESUME OUTBOX do.
+func setOutboxPaused(t *testing.T, n *Node, paused bool) {
+	t.Helper()
+	v, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: paused})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeCatalog(t, n, []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: v}}, nil)
+}
+
+// While PAUSE OUTBOX pauses the delivery, the events wait in the outbox,
+// and the groups wait for a wake with no reason; RESUME OUTBOX wakes the
+// delivery, which stores them in the order of their emits.
+func TestPauseOutboxHoldsTheEventsUntilResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		setOutboxPaused(t, n, true)
+		ids := emitAsync(t, n, ts[0], events, ts[1], 'p', 3)
+		ids = append(ids, emitAsync(t, n, ts[0], events, ts[1], 'r', 1)...)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, ts[1], nil)
+		if _, ok := n.outbox.lastError(shardOf(n, ts[0]).id, keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: uint64(events.id)}); ok {
+			t.Error("a group that PAUSE OUTBOX holds has a reason")
+		}
+		setOutboxPaused(t, n, false)
+		checkStored(t, n, events, ts[1], ids)
+	})
+}
+
+// failingTransport is an outboxTransport that fails the stores or the
+// retirements of the events for a time, as a receiver that a sender cannot
+// reach does. failAfterStore fails a store after the receiver committed it,
+// as a crash of the sender between T3 and T4 does.
+type failingTransport struct {
+	outboxTransport
+	failAfterStore, failRetire bool
+}
+
+func (f *failingTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
+	r, err := f.outboxTransport.deliver(ctx, s)
+	if err == nil && f.failAfterStore {
+		return outboxReceipt{}, dberr.New(reasons.LeaderUnavailable, "the test lost the answer of the store")
+	}
+	return r, err
+}
+
+func (f *failingTransport) retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error {
+	if f.failRetire {
+		return dberr.New(reasons.LeaderUnavailable, "the test fails the retirement")
+	}
+	return f.outboxTransport.retire(ctx, dst, ids, after)
+}
+
+// A sender that lost the answer of a store sends the events again, and the
+// receiver stores each of them once: the second store finds the records of
+// the first, and the sender removes the events after the commit time of
+// the first store. A retirement that fails keeps the key of the events to
+// retire until a later pass of the upkeep retires them.
+func TestALostAnswerStoresEachEventOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, v, nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		ft := &failingTransport{outboxTransport: n.outbox.t, failAfterStore: true}
+		n.outbox.t = ft
+		ids := emitAsync(t, n, a, events, b, 'l', 3)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, ids)
+		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 0 {
+			t.Fatalf("the sender keeps %d keys of events to retire before its ack, want 0", got)
+		}
+		g := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)}
+		if r, ok := n.outbox.lastError(shardOf(n, a).id, g); !ok || r != reasons.LeaderUnavailable.Reason() {
+			t.Errorf("the reason of the group whose answer was lost = %q, %v, want LEADER_UNAVAILABLE", r, ok)
+		}
+
+		ft.failAfterStore, ft.failRetire = false, true
+		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		checkStored(t, n, events, b, ids)
+		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 1 {
+			t.Fatalf("the sender keeps %d keys of events to retire while the retirement fails, want 1", got)
+		}
+		if got := countKeys(t, shardOf(n, b), tagSpan(keys.InboxDedup)); got != len(ids) {
+			t.Fatalf("the receiver keeps %d records that are not retired, want %d", got, len(ids))
+		}
+		ft.failRetire = false
+		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		if got := countKeys(t, shardOf(n, a), keyspace.OutboxPendingRetireSpan()); got != 0 {
+			t.Errorf("the sender keeps %d keys of events to retire, want 0", got)
+		}
+		if got := countKeys(t, shardOf(n, b), tagSpan(keys.InboxDedup)); got != 0 {
+			t.Errorf("the receiver keeps %d records that are not retired, want 0", got)
+		}
+	})
+}
+
+// The keys of the events to retire survive a restart: the upkeep of the
+// next node retires the records that the last node left.
+func TestTheUpkeepRetiresWhatTheLastNodeLeft(t *testing.T) {
+	h, _, codes := testHalter()
+	opts := withExecutor(t, Options{FS: vfs.OS{}, Dir: t.TempDir(), Clock: clock.Real{}, Stop: h.Stop})
+	n, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Lead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	n.o.Executor.RunUntilQuiet()
+	events, _ := outboxTargets(t, n)
+	ts := distinctTenants(t, 2)
+	n.outbox.t = &failingTransport{outboxTransport: n.outbox.t, failRetire: true}
+	ids := emitAsync(t, n, ts[0], events, ts[1], 'k', 2)
+	n.o.Executor.RunUntilQuiet()
+	checkStored(t, n, events, ts[1], ids)
+	if got := countKeys(t, shardOf(n, ts[0]), keyspace.OutboxPendingRetireSpan()); got != 1 {
+		t.Fatalf("the sender keeps %d keys of events to retire, want 1", got)
+	}
+	if err := n.Close(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	opts.Executor = backgroundtest.New(t, opts.Clock)
+	n = leadNode(t, opts)
+	if got := countKeys(t, shardOf(n, ts[0]), keyspace.OutboxPendingRetireSpan()); got != 0 {
+		t.Errorf("after the restart, the sender keeps %d keys of events to retire, want 0", got)
+	}
+	if got := countKeys(t, shardOf(n, ts[1]), tagSpan(keys.InboxDedup)); got != 0 {
+		t.Errorf("after the restart, the receiver keeps %d records that are not retired, want 0", got)
+	}
+	checkStored(t, n, events, ts[1], ids)
+	if len(*codes) != 0 {
+		t.Errorf("the first node stopped the process with the codes %v", *codes)
+	}
+}
+
+// An install of a snapshot of a sender drops the state of its groups, and
+// wakes the delivery, which tries them again.
+func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		fenceTenant(t, n, ts[1], true)
+		emitAsync(t, n, ts[0], events, ts[1], 'i', 1)
+		n.o.Executor.RunUntilQuiet()
+		sh := shardOf(n, ts[0])
+		g := keyspace.OutboxGroup{Src: tenantOf(ts[0]), Dst: tenantOf(ts[1]), Target: uint64(events.id)}
+		if _, ok := n.outbox.lastError(sh.id, g); !ok {
+			t.Fatal("the group of the fenced receiver has no reason")
+		}
+		v, err := sh.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = n.installed(sh, v)
+		if cerr := v.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := n.outbox.lastError(sh.id, g); ok {
+			t.Fatal("the install kept the state of the group")
+		}
+		n.o.Executor.RunUntilQuiet()
+		if r, ok := n.outbox.lastError(sh.id, g); !ok || r != reasons.TenantFenced.Reason() {
+			t.Errorf("after the install, the group has the reason %q, %v, want TENANT_FENCED again", r, ok)
+		}
+	})
+}
+
+// The drop of the target discards its events from the outbox, which logs
+// outbox_event_discarded once for the target on the shard, and counts them
+// in the discarded events of the cause target_dropped. The events for
+// another target still go.
+func TestTheDropOfTheTargetDiscardsItsEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := withExecutor(t, Options{InMemory: true, Clock: clock.NewVirtual(clock.Real{}), Metrics: reg, Logger: logging.New(&buf, slog.LevelInfo)})
+		n := leadNode(t, o)
+		events, jobs := outboxTargets(t, n)
+		ts := distinctTenants(t, 3)
+		a, b, c := ts[0], ts[1], ts[2]
+		setOutboxPaused(t, n, true)
+		emitAsync(t, n, a, events, b, 'd', 2)
+		emitAsync(t, n, a, events, c, 'e', 1)
+		toJobs := emitAsync(t, n, a, jobs, "", 'q', 1)
+		n.o.Executor.RunUntilQuiet()
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.DescriptorKey(events.id)},
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, events.name)},
+		}, nil)
+		setOutboxPaused(t, n, false)
+		checkStored(t, n, jobs, "", toJobs)
+		sh := shardOf(n, a)
+		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 0 {
+			t.Errorf("the sender holds %d groups after the drop of their target, want 0", got)
+		}
+		if _, discarded := n.metricsAgg.outboxOf(sh.id); discarded[targetDroppedCause] != 3 {
+			t.Errorf("the shard counts %v discarded events, want 3 of the cause target_dropped", discarded)
+		}
+		lines := strings.Count(buf.String(), `"event":"outbox_event_discarded"`)
+		want := fmt.Sprintf(`"shard_id":%q,"target_type":"STREAM","target_schema":"public","target_name":"events","cause":"target_dropped"`, sh.id)
+		if lines != 1 || !strings.Contains(buf.String(), want) {
+			t.Errorf("the log has %d lines of outbox_event_discarded, want one with %s:\n%s", lines, want, buf.String())
+		}
+	})
+}
+
+// advanceHours moves the clock v by h hours, and runs the executor of n
+// until quiet: each task whose time came in between runs once.
+func advanceHours(t *testing.T, n *Node, v *clock.Virtual, h int) {
+	t.Helper()
+	if _, err := v.Advance(time.Duration(h) * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	n.o.Executor.RunUntilQuiet()
+}
+
+// The upkeep sweeps the records of the retired events once they are
+// commitrequest.OutboxRetiredHours hours old, and the count of an hour that
+// is past and has no live event. An ack deletes the payloads of its events,
+// and the upkeep sends no sweep that deletes nothing to a sender whose
+// events of an hour wait, until the hour is
+// commitrequest.OutboxPartialSweepHours hours old: then a sweep deletes the
+// runs of the removed payloads of the hour again, in an entry of its own.
+func TestTheUpkeepSweepsTheOldHours(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, v, nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 3)
+		a, b, c := ts[0], ts[1], ts[2]
+		fenceTenant(t, n, c, true)
+		toB := emitAsync(t, n, a, events, b, 's', 2)
+		emitAsync(t, n, a, events, c, 'w', 1)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, toB)
+		sender, receiver := shardOf(n, a), shardOf(n, b)
+		if got := countKeys(t, sender, tagSpan(keys.OutboxPayload)); got != 1 {
+			t.Fatalf("the sender holds %d payloads, want the one that waits", got)
+		}
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(toB) {
+			t.Fatalf("the receiver holds %d retired records, want %d", got, len(toB))
+		}
+		lsn := sender.log.CommittedLSN()
+		advanceHours(t, n, v, commitrequest.OutboxRetiredHours+1)
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != 0 {
+			t.Errorf("the receiver holds %d retired records after %d hours, want 0", got, commitrequest.OutboxRetiredHours+1)
+		}
+		advanceHours(t, n, v, commitrequest.OutboxPartialSweepHours-commitrequest.OutboxRetiredHours-3)
+		if got := sender.log.CommittedLSN(); got != lsn {
+			t.Errorf("the sender committed the entries up to LSN %d before the hour of its events is %d hours old, want none after LSN %d", got, commitrequest.OutboxPartialSweepHours, lsn)
+		}
+		advanceHours(t, n, v, 3)
+		if got := sender.log.CommittedLSN(); got == lsn {
+			t.Errorf("the sender committed no sweep after the hour of its events is %d hours old", commitrequest.OutboxPartialSweepHours)
+		}
+		if got := countKeys(t, sender, tagSpan(keys.OutboxPayload)); got != 1 {
+			t.Errorf("the sender holds %d payloads after the partial sweep, want the one that waits", got)
+		}
+		fenceTenant(t, n, c, false)
+		n.o.Executor.RunUntilQuiet()
+		advanceHours(t, n, v, 1)
+		for _, k := range []keys.Kind{keys.OutboxPayload, keys.OutboxMeta} {
+			if got := countKeys(t, sender, tagSpan(k)); got != 0 {
+				t.Errorf("the sender holds %d keys of the kind %v after the last event left and an hour passed, want 0", got, k)
+			}
+		}
+	})
+}

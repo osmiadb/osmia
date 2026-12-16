@@ -570,11 +570,17 @@ func scheduleLiquidations(sh *shardUnit, mutations []logentry.Mutation) ([]commi
 // For the same reason, an entry that puts the definition of a Schedule
 // wakes the pass of the transitions, which fires the Schedules: a RESUME
 // SCHEDULE gives a new next scheduled time, and an ALTER SCHEDULE can give
-// a new rule, or room for a firing that waits.
+// a new rule, or room for a firing that waits. An entry that changes the
+// state of the controls, such as a RESUME OUTBOX, or a definition, such as
+// the limits or the drop of the target of events of EMIT ASYNC INTO, wakes
+// the delivery of the outboxes and ends its backoffs.
 func (n *Node) wakeUnpaused(sh *shardUnit, lsn logentry.LSN, data []byte) error {
 	e, err := logentry.DecodeEntry(lsn, data)
 	if err != nil {
 		return err
+	}
+	if slices.ContainsFunc(e.Mutations, changesOutboxTargets) {
+		n.outbox.wakeRetry()
 	}
 	ids, schedules, err := unpausedDeliveries(e.Mutations)
 	if err != nil {
@@ -614,6 +620,22 @@ func unpausedDeliveries(mutations []logentry.Mutation) (ids []uint64, schedules 
 		}
 	}
 	return ids, schedules, nil
+}
+
+// changesOutboxTargets reports whether m puts or deletes the state of the
+// controls or a definition, which can hold the delivery of the events of
+// EMIT ASYNC INTO or end it.
+func changesOutboxTargets(m logentry.Mutation) bool {
+	var key []byte
+	switch m := m.(type) {
+	case logentry.TablePut:
+		key = m.Key
+	case logentry.TableDelete:
+		key = m.Key
+	default:
+		return false
+	}
+	return bytes.HasPrefix(key, keys.ControlState.Tag()) || bytes.HasPrefix(key, keys.Descriptor.Tag())
 }
 
 // deliveryPaused reports whether d, the definition of a Consumer, a Queue,

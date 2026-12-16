@@ -1525,7 +1525,9 @@ func signal(c chan struct{}) {
 // entry wrote again the keys of the earliest waiting events of the tenant,
 // which the pass of the transitions reads for the next due times of the
 // Consumers, so it wakes the pass. The Adjudicator itself says which
-// Consumers can deliver again.
+// Consumers can deliver again. The events of EMIT ASYNC INTO of the tenant
+// and for it can go again, so it wakes their delivery.
 func (n *Node) onShardTenantUnfenced(_ *shardUnit, _ keyspace.Tenant) {
 	n.transitions.wake()
+	n.outbox.wakeRetry()
 }

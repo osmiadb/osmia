@@ -173,6 +173,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/serverflags"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -244,6 +245,8 @@ type Options struct {
 	// MaxSharedDataBytes is the limit of the bytes of the data of the
 	// SHARED tables. When it is 0 or less, the limit is 1 GiB.
 	MaxSharedDataBytes int64
+	// Logger, when it is not nil, gets the events that the node logs.
+	Logger *logging.Logger
 }
 
 type shardUnit struct {
@@ -315,6 +318,8 @@ type Node struct {
 	// outboxGate orders the sends of the events of EMIT ASYNC INTO with the
 	// discards that must see no send in flight.
 	outboxGate *outboxSendGate
+	// outbox sends the events of EMIT ASYNC INTO to their receivers.
+	outbox *outboxEngine
 
 	durable   bool
 	amount    int64
@@ -608,6 +613,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkC
 	}
 	n.router = newNodeRouter(n)
 	n.consumers = newConsumerEngine(n)
+	n.outbox = newOutboxEngine(n)
 	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())
 	n.metricsAgg = newNodeMetricsAgg(o.Metrics)
 	if o.Metrics != nil {
@@ -797,6 +803,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.removal.Wake()
 	n.transitions.register(n, background.Autonomous, n.transitionStep)
 	n.retirement.register(n, background.Maintenance, n.retireStep)
+	n.outbox.register()
 	n.watchLeaderships()
 	return metaProc, nil
 }
@@ -909,7 +916,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	if n.leader != nil {
-		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.consumers.stop())
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.outbox.close(), n.consumers.stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
@@ -1308,7 +1315,7 @@ func makeDataDir(fsys vfs.FS, dir string) error {
 }
 
 func (n *Node) server() sysview.Server {
-	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumerWorkers}
+	s := sysview.Server{InMemory: n.o.InMemory, MemoryLimit: n.o.MemoryLimit, ConsumerWorkers: n.consumerWorkers, OutboxLastError: n.outbox.lastError}
 	if !n.o.InMemory {
 		fsys, dir := n.o.FS, n.o.Dir
 		s.DiskFree = func() (uint64, error) {

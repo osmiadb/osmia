@@ -8,21 +8,26 @@ import (
 )
 
 // Pool shares node-wide storage engine resources across multiple Engine
-// instances: the block cache, the open-file LRU pool, and the pinned-memtable
-// memory tracker.
+// instances: the block cache, the open-file LRU pool, the pinned-memtable
+// memory tracker, and the memory of the active and frozen memtables.
 type Pool struct {
 	blocks    *cache.Cache
 	files     *cache.FilePool
 	pins      *pinPool
+	mem       *memPool
 	nextStore atomic.Uint32
 }
 
-// NewPool allocates a Pool bounded by the node-wide limits in f.
-func NewPool(f base.Fixed) *Pool {
+// NewPool allocates a Pool bounded by the node-wide limits in f. memtables
+// returns the limit of the memory of the active and frozen memtables of all
+// the engines of the Pool, which can change over time. When it is nil, that
+// memory has no limit but the memtables of each engine.
+func NewPool(f base.Fixed, memtables func() int64) *Pool {
 	return &Pool{
 		blocks: cache.New(f.BlockCacheSize),
 		files:  cache.NewFilePool(int(f.OpenFilesMax)),
 		pins:   newPinPool(f.PinnedMemtableMemoryMax),
+		mem:    &memPool{limit: memtables},
 	}
 }
 

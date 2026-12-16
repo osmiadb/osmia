@@ -58,6 +58,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
 var (
@@ -132,11 +133,24 @@ type Cache struct {
 	// loose holds the loose windows: the ranges that no run replays, which
 	// DropLoose drops when an entry writes into them.
 	loose map[string]*Item
+	// mem holds bytes in a pool of the budget of the node, and a put lets
+	// go of items while the pool is over its limit too, or is nil.
+	mem  *memlimit.Account
+	pool *memlimit.Class
 }
 
 // New returns an empty Cache whose floor is floor, bounded at maxBytes.
 func New(floor logentry.LSN, maxBytes int64) *Cache {
 	return &Cache{items: map[string]*Item{}, maxBytes: maxBytes, floor: floor, looseFloor: floor, loose: map[string]*Item{}}
+}
+
+// Share makes the Account mem hold the bytes of c in the pool of the budget
+// of the node, from now on, and makes each put let go of the least recently
+// used items while the pool is over its limit, down to the item that it
+// puts.
+func (c *Cache) Share(pool *memlimit.Class, mem *memlimit.Account) {
+	c.pool, c.mem = pool, mem
+	mem.Set(c.bytes)
 }
 
 // Bytes returns the bytes of the items that c holds.
@@ -214,6 +228,7 @@ func (c *Cache) drop(it *Item) {
 	delete(c.items, it.id)
 	delete(c.loose, it.id)
 	c.bytes -= it.size
+	c.mem.Set(c.bytes)
 	c.floor = max(c.floor, it.lsn)
 }
 
@@ -226,6 +241,7 @@ func (c *Cache) put(it *Item) {
 		delete(c.items, old.id)
 		delete(c.loose, old.id)
 		c.bytes -= old.size
+		c.mem.Set(c.bytes)
 	}
 	it.size = it.sizeOf()
 	if it.size > c.maxBytes {
@@ -238,7 +254,8 @@ func (c *Cache) put(it *Item) {
 	}
 	c.pushFront(it)
 	c.bytes += it.size
-	for c.bytes > c.maxBytes {
+	c.mem.Set(c.bytes)
+	for c.bytes > c.maxBytes || (c.tail != it && c.pool.Over()) {
 		c.drop(c.tail)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/ring"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -235,9 +236,12 @@ type consumers struct {
 	set    ConsumerSet
 	scheds map[uint64]*consumerSched
 	// bytes is the memory of all the schedulers (their members, ring
-	// nodes, and cursors), and maxBytes its hard bound.
+	// nodes, and cursors), and maxBytes its hard bound. mem holds bytes in
+	// the pool of the caches of the node, which fit keeps too.
 	bytes            int64
 	maxBytes         int64
+	mem              *memlimit.Account
+	pool             *memlimit.Class
 	maxShardInflight uint64
 	maxVisits        int
 	maxScan          int
@@ -324,6 +328,7 @@ func (cs *consumers) adopt(set ConsumerSet) {
 func (cs *consumers) forget(id uint64) {
 	if s, ok := cs.scheds[id]; ok {
 		cs.bytes -= s.bytes
+		cs.mem.Set(cs.bytes)
 		delete(cs.scheds, id)
 	}
 }
@@ -338,8 +343,15 @@ func (cs *consumers) setBytes(s *consumerSched, dst *[]byte, val []byte) {
 	}
 	n := int64(len(val) - len(*dst))
 	*dst = val
+	cs.grow(s, n)
+}
+
+// grow adds n bytes to the memory of s, and of cs, and to the Account of cs
+// in the budget of the node.
+func (cs *consumers) grow(s *consumerSched, n int64) {
 	s.bytes += n
 	cs.bytes += n
+	cs.mem.Set(cs.bytes)
 }
 
 func (cs *consumers) setIdle(s *consumerSched, idle []byte, wrapped bool) {
@@ -367,9 +379,7 @@ func (cs *consumers) ringRemove(s *consumerSched, st *schedTenant) {
 }
 
 func (cs *consumers) addRingBytes(s *consumerSched, before int64) {
-	delta := s.ring.Bytes() - before
-	s.bytes += delta
-	cs.bytes += delta
+	cs.grow(s, s.ring.Bytes()-before)
 }
 
 // member returns the member part of s, adding it when add is true and s holds
@@ -384,9 +394,7 @@ func (cs *consumers) member(s *consumerSched, part string, add bool) *schedTenan
 	}
 	st := &schedTenant{part: part}
 	s.members[part] = st
-	n := sizeOfSchedTenant + int64(len(part))
-	s.bytes += n
-	cs.bytes += n
+	cs.grow(s, sizeOfSchedTenant+int64(len(part)))
 	return st
 }
 
@@ -400,9 +408,7 @@ func (cs *consumers) leave(s *consumerSched, st *schedTenant) {
 		cs.ringRemove(s, st)
 	}
 	delete(s.members, st.part)
-	n := sizeOfSchedTenant + int64(len(st.part))
-	s.bytes -= n
-	cs.bytes -= n
+	cs.grow(s, -(sizeOfSchedTenant + int64(len(st.part))))
 }
 
 // enter puts the member st of s in the key-ordered ring, unless it is there
@@ -459,16 +465,17 @@ func (cs *consumers) setSkip(s *consumerSched, st *schedTenant, skip []byte) {
 	cs.setBytes(s, &st.skip, skip)
 }
 
-// fit enforces the hard memory bound cs.bytes <= cs.maxBytes by dropping
-// cached members (first on active, then on other Consumers in ID order) and,
-// if needed, idle walk cursors on other Consumers.
+// fit enforces the hard memory bound cs.bytes <= cs.maxBytes, and the limit
+// of the pool of the caches of the node, by dropping cached members (first on
+// active, then on other Consumers in ID order) and, if needed, idle walk
+// cursors on other Consumers.
 func (cs *consumers) fit(active *consumerSched) {
-	if cs.bytes <= cs.maxBytes {
+	if cs.fits() {
 		return
 	}
 	if active != nil && !active.overflow && len(active.members) > 0 {
 		cs.overflowed(active)
-		if cs.bytes <= cs.maxBytes {
+		if cs.fits() {
 			return
 		}
 	}
@@ -476,7 +483,7 @@ func (cs *consumers) fit(active *consumerSched) {
 		other := cs.scheds[id]
 		if !other.overflow && len(other.members) > 0 {
 			cs.overflowed(other)
-			if cs.bytes <= cs.maxBytes {
+			if cs.fits() {
 				return
 			}
 		}
@@ -488,10 +495,16 @@ func (cs *consumers) fit(active *consumerSched) {
 		}
 		cs.wakeWalk(other)
 		cs.setBytes(other, &other.cursor, nil)
-		if cs.bytes <= cs.maxBytes {
+		if cs.fits() {
 			return
 		}
 	}
+}
+
+// fits reports whether the schedulers are within their bound and the pool of
+// the caches of the node within its limit.
+func (cs *consumers) fits() bool {
+	return cs.bytes <= cs.maxBytes && !cs.pool.Over()
 }
 
 // resetSkip clears the pending-scan cursor of the tenant part of s when an

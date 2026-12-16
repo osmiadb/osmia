@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -132,7 +133,16 @@ func TestTenShardTopologyAndDiskLayout(t *testing.T) {
 	}
 	for _, id := range wantIDs {
 		sdir := ShardDir(dir, id)
-		for _, sub := range []string{"kv", "streams"} {
+		subs := []string{"kv", "streams", "columnar"}
+		if id == shardmap.MetaID {
+			subs = []string{"kv"}
+			for _, sub := range []string{"streams", "columnar"} {
+				if _, err := (vfs.OS{}).Stat(filepath.Join(sdir, sub)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("the catalog shard has the directory %s: err=%v, want none", filepath.Join(sdir, sub), err)
+				}
+			}
+		}
+		for _, sub := range subs {
 			if info, err := (vfs.OS{}).Stat(filepath.Join(sdir, sub)); err != nil || !info.IsDir() {
 				t.Fatalf("expected dir %s: err=%v", filepath.Join(sdir, sub), err)
 			}
@@ -145,6 +155,35 @@ func TestTenShardTopologyAndDiskLayout(t *testing.T) {
 	}
 	if lead != n.meta.proc {
 		t.Fatalf("Lead returned non-meta processor")
+	}
+
+	// The catalog shard has no Stream layer and no Columnar Store, and the
+	// metrics, the layers, the digest, and a snapshot of the shard read it.
+	if tables, streams := n.meta.machine.Layers(); tables == nil || streams != nil {
+		t.Fatalf("the layers of the catalog shard are (%v, %v), want a Table / State layer alone", tables, streams)
+	}
+	if st := n.meta.machine.ColumnarStats(); st.Parts != 0 || st.DeletedDataParts != 0 {
+		t.Fatalf("the Columnar Store of the catalog shard has %+v, want nothing", st)
+	}
+	if _, err := n.aggregateStorageStats(); err != nil {
+		t.Fatalf("the metrics of the storage: %v", err)
+	}
+	if _, err := n.meta.machine.Digest(); err != nil {
+		t.Fatalf("the digest of the catalog shard: %v", err)
+	}
+	n.meta.applyMu.Lock()
+	snap, err := n.meta.machine.TakeSnapshot()
+	n.meta.applyMu.Unlock()
+	if err != nil {
+		t.Fatalf("a snapshot of the catalog shard: %v", err)
+	}
+	for _, f := range snap.Files() {
+		if !strings.HasPrefix(f.Path, "kv/") {
+			t.Errorf("the snapshot of the catalog shard has the file %s, want files of kv alone", f.Path)
+		}
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("close the snapshot: %v", err)
 	}
 }
 

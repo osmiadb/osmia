@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
 // A set of ranges holds the key of a point, the keys of a range up to its
@@ -392,10 +393,11 @@ func TestIntervalTreeSplitRebalanceMergeAndInvariants(t *testing.T) {
 }
 
 // TestHistoryHotKeyOverwriteAndFIFOEvictionGuard verifies that deduplicating
-// hot keys by max live LSN preserves live conflicts when an older commit is
-// evicted from the FIFO queue, removes the key only when the latest owner is
-// evicted, handles duplicate ranges inside one commit, and respects exact
-// half-open boundary adjacency.
+// hot keys by max live LSN counts each range once, in the last entry that
+// wrote it, preserves live conflicts when an older commit is evicted from the
+// FIFO queue, removes the key only when the latest owner is evicted, handles
+// duplicate ranges inside one commit, and respects exact half-open boundary
+// adjacency.
 func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 	var h history
 	h.max = 20
@@ -403,19 +405,23 @@ func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 	hotPoint := Point([]byte("hot"))
 	hotSpan := Range{Lower: []byte("aa"), Upper: []byte("cc")}
 
-	// Commit 1 writes hotPoint (3B) + hotSpan (4B) + pad1 (5B) = 12B.
+	// Commit 1 writes hotPoint (3B) + hotSpan (4B) + pad01 (5B) = 12B.
 	h.add(1, []Range{hotPoint, hotSpan, Point([]byte("pad01"))})
-	// Commit 2 overwrites hotPoint (3B) + hotSpan (4B) = 7B; total = 19B <= 20B.
+	// Commit 2 overwrites hotPoint and hotSpan: commit 1 keeps pad01 (5B),
+	// and commit 2 counts 7B, so the total stays 12B.
 	h.add(2, []Range{hotPoint, hotSpan})
-	if h.size != 19 || h.limited != 0 || h.count != 2 {
-		t.Fatalf("after commit 2: size=%d limited=%d count=%d, want 19, 0, 2", h.size, h.limited, h.count)
+	if h.size != 12 || h.limited != 0 || h.count-h.dead != 2 {
+		t.Fatalf("after commit 2: size=%d limited=%d live=%d, want 12, 0, 2", h.size, h.limited, h.count-h.dead)
 	}
-
-	// Commit 3 writes pad02 (5B) -> 24B > 20B -> evicts commit 1 (12B), leaving
-	// commit 2 (7B) + commit 3 (5B) = 12B. Commit 2 still owns hotPoint & hotSpan.
+	// Commit 3 writes pad02 (5B): 17B <= 20B.
 	h.add(3, []Range{Point([]byte("pad02"))})
-	if h.size != 12 || h.limited != 1 || h.count != 2 {
-		t.Fatalf("after commit 3: size=%d limited=%d count=%d, want 12, 1, 2", h.size, h.limited, h.count)
+	// Commit 4 has duplicate identical ranges in the same commit, which
+	// count once: 5B. 22B > 20B evicts commit 1 (5B), leaving 17B. Commit 2
+	// still owns hotPoint & hotSpan.
+	dupKey := Point([]byte("dup01"))
+	h.add(4, []Range{dupKey, dupKey})
+	if h.size != 17 || h.limited != 1 || h.count-h.dead != 3 {
+		t.Fatalf("after commit 4: size=%d limited=%d live=%d, want 17, 1, 3", h.size, h.limited, h.count-h.dead)
 	}
 	verifyTreeInvariants(t, &h.points)
 	verifyTreeInvariants(t, &h.spans)
@@ -442,33 +448,65 @@ func TestHistoryHotKeyOverwriteAndFIFOEvictionGuard(t *testing.T) {
 		t.Fatalf("check(2, hotPoint+hotSpan) got abort reason=%d, want no conflict", reason)
 	}
 
-	// Commit 4 has duplicate identical ranges in the same commit: 2 * 5B = 10B.
-	// Total = 12 + 10 = 22B > 20B -> evicts commit 2 (7B), leaving 15B.
-	dupKey := Point([]byte("dup01"))
-	h.add(4, []Range{dupKey, dupKey})
-	if h.size != 15 || h.limited != 2 {
-		t.Fatalf("after commit 4: size=%d limited=%d, want 15, 2", h.size, h.limited)
-	}
-	// Both hotPoint and hotSpan must now be removed from the trees.
-	if h.spans.count != 0 {
-		t.Fatalf("spans.count=%d after evicting commit 2, want 0", h.spans.count)
-	}
-	if h.overlapsAfter(hotPoint, 1) || h.overlapsAfter(hotSpan, 1) {
-		t.Fatal("evicted hotPoint/hotSpan still reported overlap")
-	}
-	// Snapshot 1 is now before limited (2) -> HistoryLimit.
-	if reason, _, ok := h.check(1, []Range{hotPoint}); !ok || reason != HistoryLimit {
-		t.Fatalf("check(1) after evicting commit 2 got (%d, %t), want (HistoryLimit, true)", reason, ok)
-	}
-
-	// Evict commit 3 and commit 4 by pushing a 20B entry at LSN 5.
+	// Commit 5 is 20B: 37B evicts commits 2, 3, and 4, leaving 20B.
 	h.add(5, []Range{Point([]byte("12345678901234567890"))})
 	if h.size != 20 || h.limited != 4 || h.points.count != 1 || h.spans.count != 0 {
 		t.Fatalf("after commit 5: size=%d limited=%d points=%d spans=%d, want 20, 4, 1, 0",
 			h.size, h.limited, h.points.count, h.spans.count)
 	}
+	if h.overlapsAfter(hotPoint, 1) || h.overlapsAfter(hotSpan, 1) {
+		t.Fatal("evicted hotPoint/hotSpan still reported overlap")
+	}
+	// Snapshot 3 is now before limited (4) -> HistoryLimit.
+	if reason, _, ok := h.check(3, []Range{hotPoint}); !ok || reason != HistoryLimit {
+		t.Fatalf("check(3) after evicting commit 4 got (%d, %t), want (HistoryLimit, true)", reason, ok)
+	}
 	verifyTreeInvariants(t, &h.points)
 	verifyTreeInvariants(t, &h.spans)
+}
+
+// TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey writes one key in
+// 100,000 entries. The history counts the key once, keeps a bounded queue
+// and a bounded memory, drops no entry at its budget, and still finds the
+// conflict of a read at each snapshot before the last entry, and none at the
+// last one. The reservation of the memory of the node never makes it drop an
+// entry: a budget whose reservation takes every pool changes nothing.
+func TestUpdatesOfOneKeyKeepTheHistoryAtTheBytesOfTheKey(t *testing.T) {
+	m := &historyMetrics{}
+	j := newJournal(0)
+	budget := memlimit.NewBudget(64 << 20)
+	pressure := budget.Reservation()
+	pressure.Add(1 << 40)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Metrics: m, Memory: budget})
+	key := Point([]byte("the-hot-key"))
+	const n = 100_000
+	var queue, memory int64
+	for i := range n {
+		req := Request{Snapshot: logentry.LSN(i), Reads: []Range{key}, Writes: []Range{key}, Mutations: puts("v")}
+		if ans := commit(t, a, req); ans.Kind != Committed {
+			t.Fatalf("commit %d: %+v, want Committed", i, ans)
+		}
+		queue = max(queue, int64(len(a.history.entries)))
+		memory = max(memory, a.history.memory())
+	}
+	if a.history.size != int64(len("the-hot-key")) || m.size != a.history.size || a.history.limited != 0 {
+		t.Fatalf("history size=%d metric=%d limited=%d, want %d, %d, 0", a.history.size, m.size, a.history.limited, len("the-hot-key"), len("the-hot-key"))
+	}
+	if queue > 4*minCompact || memory > 4096 {
+		t.Fatalf("the queue reached %d entries and the memory %d bytes, want at most %d and 4096", queue, memory, 4*minCompact)
+	}
+	pressure.Close()
+	if got := budget.Reserved(); got != a.history.memory() {
+		t.Fatalf("the reservation holds %d bytes, want the memory of the history %d", got, a.history.memory())
+	}
+	for snap := range logentry.LSN(n) {
+		if reason, _, ok := a.history.check(snap, []Range{key}); !ok || reason != Conflict {
+			t.Fatalf("check(%d) = (%d, %t), want a conflict", snap, reason, ok)
+		}
+	}
+	if reason, _, ok := a.history.check(n, []Range{key}); ok {
+		t.Fatalf("check(%d) aborted with %d, want no conflict", n, reason)
+	}
 }
 
 // TestHistoryBudget128MiBEvictionCycle exercises the default 128 MiB budget

@@ -5,10 +5,12 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"unsafe"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
 // maxHistoryBytes is the budget of the history, for one shard: the bytes of
@@ -25,15 +27,25 @@ const maxHistoryBytes = 128 << 20
 // the highest live LSN. On FIFO eviction of an entry, an interval is deleted
 // from its tree only when its stored LSN still equals the evicted entry's LSN.
 //
+// A write of a range that the tree holds supersedes the write of the older
+// entry: the older entry no longer counts the range in its size, and an
+// entry whose ranges are all superseded is dead. A dead entry counts no
+// byte, and its eviction drops nothing that a check needs, so it does not
+// move limited. The queue drops the dead entries when they are more than
+// half of it. So a key that many entries write counts once in size, and
+// holds one live entry of the queue.
+//
 // The history starts empty, with its floor at the last entry before the term.
 // After each entry, it drops its oldest entries while their ranges have more
-// bytes than its budget. The budget alone decides what it keeps. Only the
-// holder of the token of serial uses it.
+// bytes than its budget. The budget alone decides what it keeps: the memory
+// of the node does not. Only the holder of the token of serial uses it.
 type history struct {
-	// entries is a circular FIFO queue of live entries, ordered by LSN.
+	// entries is a circular FIFO queue of entries, ordered by LSN. dead
+	// is the number of its dead entries.
 	entries []fifoEntry
 	head    int
 	count   int
+	dead    int
 	// points indexes live single-key writes ([k, k\x00)).
 	points intervalTree
 	// spans indexes live non-point write ranges.
@@ -48,50 +60,86 @@ type history struct {
 	size int64
 	// max is the budget of size.
 	max int64
+	// retained is the bytes of the ranges that the writes of the entries
+	// of the queue hold, and ranges their number. A live entry keeps the
+	// ranges that a later entry superseded until its eviction.
+	retained, ranges int64
+	// mem holds the memory of the history in the budget of the node, as a
+	// reservation, or is nil.
+	mem *memlimit.Account
 }
 
-// fifoEntry is one live entry in the FIFO eviction queue.
+// fifoEntry is one entry in the FIFO eviction queue.
 type fifoEntry struct {
-	lsn    logentry.LSN
+	lsn logentry.LSN
+	// writes are the ranges that the entry wrote, or nil when the entry is
+	// dead.
 	writes []keyRange
-	size   int64
+	// size is the bytes of the ranges of the entry that no later entry
+	// superseded, and live their number.
+	size int64
+	live int
 }
 
 // add adds the entry at lsn, which wrote writes. lsn is after the LSN of
 // every entry of h. Then add drops the oldest entries while the size of h is
 // over its budget.
 func (h *history) add(lsn logentry.LSN, writes []commitrequest.Range) {
-	var kept []keyRange
-	var size int64
+	defer h.charge()
+	var total int64
+	for _, w := range writes {
+		if r := keyRangeOf(w); !empty(r) {
+			total += rangeSize(r)
+		}
+	}
+	if total > h.max {
+		h.clear()
+		h.limited = lsn
+		return
+	}
+	var e fifoEntry
 	for _, w := range writes {
 		r := keyRangeOf(w)
 		if empty(r) {
 			continue
 		}
-		if kept == nil {
-			kept = make([]keyRange, 0, len(writes))
+		t := &h.spans
+		if point(r) {
+			t = &h.points
 		}
-		kept = append(kept, r)
-		size += rangeSize(r)
+		prev, found := t.upsert(r, lsn)
+		if found && prev == lsn {
+			// The entry writes the range twice.
+			continue
+		}
+		if e.writes == nil {
+			e.writes = make([]keyRange, 0, len(writes))
+		}
+		n := rangeSize(r)
+		e.writes = append(e.writes, r)
+		e.size += n
+		e.live++
+		if found {
+			h.supersede(prev, n)
+		}
 	}
-	if size > h.max {
-		h.clear()
-		h.limited = lsn
+	if e.live == 0 {
 		return
 	}
-	for _, r := range kept {
-		if point(r) {
-			h.points.upsert(r, lsn)
-		} else {
-			h.spans.upsert(r, lsn)
-		}
-	}
-	h.pushEntry(fifoEntry{lsn: lsn, writes: kept, size: size})
-	h.size += size
+	e.lsn = lsn
+	h.pushEntry(e)
+	h.size += e.size
+	h.retained += e.size
+	h.ranges += int64(len(e.writes))
 	for h.size > h.max && h.count > 0 {
 		evicted := h.popEntry()
+		if evicted.live == 0 {
+			h.dead--
+			continue
+		}
 		h.size -= evicted.size
 		h.limited = evicted.lsn
+		h.release(evicted.writes)
 		for _, r := range evicted.writes {
 			if point(r) {
 				h.points.deleteIfLSN(r, evicted.lsn)
@@ -100,15 +148,88 @@ func (h *history) add(lsn logentry.LSN, writes []commitrequest.Range) {
 			}
 		}
 	}
+	if h.dead > max(h.count/2, minCompact) {
+		h.compact()
+	}
 }
+
+// minCompact is the number of dead entries that the queue keeps at the
+// least before it drops them, so that a small queue does not copy itself at
+// each entry.
+const minCompact = 16
+
+// supersede takes the range of n bytes that a later entry wrote again out of
+// the size of the entry at lsn, which holds it. The entry is dead when it
+// has no range left, and lets go of its writes.
+func (h *history) supersede(lsn logentry.LSN, n int64) {
+	i := sort.Search(h.count, func(i int) bool { return h.at(i).lsn >= lsn })
+	e := h.at(i)
+	e.size -= n
+	e.live--
+	h.size -= n
+	if e.live == 0 {
+		h.release(e.writes)
+		e.writes = nil
+		h.dead++
+	}
+}
+
+// at returns the i-th entry of the queue, from its oldest.
+func (h *history) at(i int) *fifoEntry {
+	return &h.entries[(h.head+i)%len(h.entries)]
+}
+
+// release takes the ranges ws, which the queue lets go of, out of retained
+// and ranges.
+func (h *history) release(ws []keyRange) {
+	for _, r := range ws {
+		h.retained -= rangeSize(r)
+	}
+	h.ranges -= int64(len(ws))
+}
+
+// compact drops the dead entries of the queue.
+func (h *history) compact() {
+	buf := make([]fifoEntry, max(16, 2*(h.count-h.dead)))
+	n := 0
+	for i := range h.count {
+		if e := h.at(i); e.live > 0 {
+			buf[n] = *e
+			n++
+		}
+	}
+	h.entries, h.head, h.count, h.dead = buf, 0, n, 0
+}
+
+// The bytes of the memory of the history apart from the bytes of the keys:
+// an entry of the queue, a range that an entry holds, and an item of a tree,
+// whose nodes are at least half full.
+const (
+	entryBytes    = int64(unsafe.Sizeof(fifoEntry{}))
+	keyRangeBytes = int64(unsafe.Sizeof(keyRange{}))
+	treeItemBytes = 2 * int64(unsafe.Sizeof(intervalItem{}))
+)
+
+// memory returns the memory that h holds: the keys of the ranges of the
+// queue, the queue, and the items of the trees. The keys of an item of a tree
+// are the keys of a range of the queue.
+func (h *history) memory() int64 {
+	items := int64(h.points.count + h.spans.count)
+	return h.retained + int64(len(h.entries))*entryBytes + h.ranges*keyRangeBytes + items*treeItemBytes
+}
+
+// charge sets the memory of h in its reservation.
+func (h *history) charge() { h.mem.Set(h.memory()) }
 
 func (h *history) clear() {
 	h.entries = nil
 	h.head = 0
 	h.count = 0
+	h.dead = 0
 	h.points = intervalTree{}
 	h.spans = intervalTree{}
 	h.size = 0
+	h.retained, h.ranges = 0, 0
 }
 
 func (h *history) pushEntry(e fifoEntry) {
@@ -270,6 +391,17 @@ func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
 	c.h.clear()
 	c.h.floor = floor
 	c.h.limited = 0
+	c.h.charge()
+}
+
+// Reserve makes the Account a hold the memory of c, as a reservation of the
+// budget of the node, from now on. The memory of the node never makes c drop
+// an entry.
+func (c *CommitHistory) Reserve(a *memlimit.Account) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.h.mem = a
+	c.h.charge()
 }
 
 // Check checks reads taken at snapshot against committed writes after

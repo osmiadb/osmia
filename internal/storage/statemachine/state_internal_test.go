@@ -102,6 +102,7 @@ var notState = map[string]string{
 	"onBroken":    "the callback of a broken layer does not change the state",
 	"colOpts":     "the options of the Columnar Store do not change what it holds",
 	"col":         "the Columnar Store and its keys are a projection of the Table / State layer that each replica builds on its own, which the digest skips",
+	"catalogOnly": "the options of the Machine do not change what its layers hold",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of

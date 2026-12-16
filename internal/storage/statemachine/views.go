@@ -389,7 +389,7 @@ func (v *Views) heldView(lsn logentry.LSN) (*View, error) {
 // holdFiles returns a hold of the files of the Columnar Store. The caller
 // holds storeMu for reading, and mu.
 func (v *Views) holdFiles() colpart.Snapshot {
-	snap := v.cols.Snapshot()
+	snap := snapshotOf(v.cols)
 	if defectOn(defectUnlinkedWhilePinned) {
 		snap.Close()
 	}
@@ -552,3 +552,28 @@ func (v *Views) drain() {
 		v.cond.Wait()
 	}
 }
+
+// snapshotOf returns a Snapshot of the files of the Columnar Store s, or a
+// Snapshot with no file when s is nil: a Machine of Options.CatalogOnly has
+// no Columnar Store.
+func snapshotOf(s *columnar.Store) colpart.Snapshot {
+	if s == nil {
+		return noParts{}
+	}
+	return s.Snapshot()
+}
+
+// noParts is a Snapshot with no file.
+type noParts struct{}
+
+// TableProjection returns a projection with no file.
+func (noParts) TableProjection(uint64) colpart.TableProjection { return noProjection{} }
+
+// Close does nothing.
+func (noParts) Close() {}
+
+// noProjection is a TableProjection with no file.
+type noProjection struct{}
+
+// Parts returns no file.
+func (noProjection) Parts() []colpart.PartView { return nil }

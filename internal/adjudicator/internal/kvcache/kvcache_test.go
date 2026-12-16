@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/choice"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
@@ -612,5 +613,30 @@ func TestDropLoose(t *testing.T) {
 	c.DropLoose(5, []string{"c"}, []commitrequest.Range{{Lower: []byte("g"), Upper: []byte("i")}})
 	if len(c.loose) != 0 || len(c.items) != 1 || c.Floor(false) != 5 {
 		t.Fatalf("DropLoose of keys inside: %d loose windows, %d items, floor %d", len(c.loose), len(c.items), c.Floor(false))
+	}
+}
+
+// TestAPutKeepsThePoolOfTheNode fills a Cache within its own bound and
+// within its pool of the budget of the node. When other owners fill the
+// pool, the next put lets go of the least recently used items down to the
+// item that it puts, and raises the floor. The Account of the Cache holds
+// its bytes.
+func TestAPutKeepsThePoolOfTheNode(t *testing.T) {
+	pool := memlimit.NewBudget(64 << 20).Caches()
+	c := New(0, 1<<30)
+	c.Share(pool, pool.Account())
+	value := bytes.Repeat([]byte{1}, 64<<10)
+	for i := range 64 {
+		c.PutPoint(fmt.Appendf(nil, "k%03d", i), value, logentry.LSN(i+1))
+	}
+	if len(c.items) != 64 || pool.Used() != c.Bytes() {
+		t.Fatalf("the cache holds %d items, and the pool %d of its %d bytes, want 64 and all", len(c.items), pool.Used(), c.Bytes())
+	}
+	others := pool.Account()
+	others.Add(pool.Limit())
+	c.PutPoint([]byte("k064"), value, 65)
+	if len(c.items) != 1 || c.Get(PointID([]byte("k064"))) == nil || c.Floor(false) != 64 || pool.Used() != pool.Limit()+c.Bytes() {
+		t.Fatalf("under the pressure of the pool the cache holds %d items, floor %d, and the pool %d bytes, want the new item alone, floor 64, and %d",
+			len(c.items), c.Floor(false), pool.Used(), pool.Limit()+c.Bytes())
 	}
 }

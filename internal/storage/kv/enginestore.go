@@ -221,7 +221,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		fixed.BackgroundSpeed = pool.fixed.BackgroundSpeed
 		fixed.PinnedMemtableMemoryMax = pool.fixed.PinnedMemtableMemoryMax
 	} else {
-		pool = newPool(fixed)
+		pool = newPool(fixed, nil)
 		ownsPool = true
 	}
 	s := &EngineStore{
@@ -237,6 +237,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		OnStall:     s.stall,
 		BeforeFlush: o.BeforeFlush,
 		AfterFlush:  o.AfterFlush,
+		Helped:      s.helped,
 		Pool:        pool.ep,
 	})
 	if err != nil {
@@ -435,6 +436,14 @@ func (s *EngineStore) ran(r engine.Result, held bool) {
 	case !held:
 		s.pool.pacer.charge(now, r.Read+r.Written)
 	}
+}
+
+// helped is the function Helped of the storage engine: it counts the step
+// r that a Write of another store on the Pool ran on the store, and wakes
+// the task, which plans the steps after it. It does not wait.
+func (s *EngineStore) helped(r engine.Result) {
+	s.ran(r, false)
+	s.task.Wake()
 }
 
 // wakeFlush wakes the stage. It is the function Wake of the storage engine,

@@ -6,24 +6,30 @@ import (
 	"encoding/binary"
 	"sync"
 	"sync/atomic"
+
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
-// DefaultCacheBytes is the capacity of a ChunkCache that a node makes.
+// DefaultCacheBytes is the capacity of a ChunkCache in a pool with no limit.
 const DefaultCacheBytes = 64 << 20
 
 // cacheShards is the number of the shards of a ChunkCache.
 const cacheShards = 16
 
-// ChunkCache holds decoded column chunks of .cpart files, up to a fixed
-// number of bytes. It is apart from the block cache of the KV Store, so a
-// scan of many chunks evicts only other chunks. It drops the chunks that
-// were used least recently, of all the shards. A chunk of more than a
-// quarter of the capacity is not kept, so that one large chunk does not
-// empty the cache. Its methods are safe for concurrent use: each shard has a
-// lock of its own. bytes counts each chunk before a shard lists it, so it
-// never passes the capacity.
+// ChunkCache holds decoded column chunks of .cpart files, up to its
+// capacity: a fixed number of bytes, or the limit of its pool in the budget
+// of the node, which falls while the reservations of the budget grow. It is
+// apart from the block cache of the KV Store, so a scan of many chunks
+// evicts only other chunks. It drops the chunks that were used least
+// recently, of all the shards. A chunk of more than a quarter of the
+// capacity is not kept, so that one large chunk does not empty the cache.
+// Its methods are safe for concurrent use: each shard has a lock of its own.
+// bytes counts each chunk before a shard lists it, so a put never makes it
+// pass the capacity. After the capacity falls, the next puts drop chunks
+// until they fit.
 type ChunkCache struct {
 	capacity int64
+	pool     *memlimit.Class
 	bytes    atomic.Int64
 	// clock counts the uses of the chunks, so that an eviction finds the
 	// least recently used chunk of all the shards.
@@ -66,6 +72,22 @@ func NewChunkCache(capacityBytes int64) *ChunkCache {
 	return c
 }
 
+// NewPooledChunkCache returns an empty ChunkCache whose capacity is the limit
+// of pool, or DefaultCacheBytes when pool is nil.
+func NewPooledChunkCache(pool *memlimit.Class) *ChunkCache {
+	c := NewChunkCache(DefaultCacheBytes)
+	c.pool = pool
+	return c
+}
+
+// limit returns the capacity of c now.
+func (c *ChunkCache) limit() int64 {
+	if c.pool != nil {
+		return c.pool.Limit()
+	}
+	return c.capacity
+}
+
 // Bytes returns the bytes of the chunks that the cache holds.
 func (c *ChunkCache) Bytes() int64 { return c.bytes.Load() }
 
@@ -96,7 +118,7 @@ func (c *ChunkCache) get(k cacheKey) *block {
 // nothing is left to drop: the bytes that other puts took fill the cache.
 func (c *ChunkCache) put(k cacheKey, b *block) {
 	size := b.memSize()
-	if size > c.capacity/4 {
+	if size > c.limit()/4 {
 		return
 	}
 	if c.afterPut != nil {
@@ -133,7 +155,7 @@ func (s *cacheShard) touch(k cacheKey, stamp uint64) bool {
 func (c *ChunkCache) reserve(size int64) bool {
 	for {
 		held := c.bytes.Load()
-		if held+size <= c.capacity {
+		if held+size <= c.limit() {
 			if c.bytes.CompareAndSwap(held, held+size) {
 				return true
 			}

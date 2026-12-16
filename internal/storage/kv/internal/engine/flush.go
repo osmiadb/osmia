@@ -85,7 +85,9 @@ func (e *Engine) swap(next *manifest.State, f *mem) {
 	e.durable = f.m.Last()
 	e.pin(f.h, f.m.Size())
 	e.signal()
-	e.freezeIfWanted()
+	if !e.freezeIfWanted() {
+		e.chargeMem()
+	}
 	e.mu.Unlock()
 }
 

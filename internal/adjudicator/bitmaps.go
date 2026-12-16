@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 )
 
 // maxBitmapCacheBytes is the per-shard memory budget for the deterministic
@@ -67,6 +68,10 @@ type bitmapCache struct {
 	// that range, and cutOrder holds the cuts in the order of their puts.
 	cuts     intervalTree
 	cutOrder []bitmapCut
+	// mem holds bytes in the pool of the caches of the node, which
+	// evictLocked keeps too, or is nil.
+	mem  *memlimit.Account
+	pool *memlimit.Class
 }
 
 type bitmapCacheEntry struct {
@@ -152,7 +157,9 @@ func (c *bitmapCache) removeLocked(e *bitmapCacheEntry) {
 }
 
 // evictLocked drops the cuts that no entry was put before, and evicts the
-// least recently used entries while the bytes are over maxBytes.
+// least recently used entries while the bytes are over maxBytes, or while
+// the pool of the caches of the node is over its limit, down to the most
+// recently used entry.
 func (c *bitmapCache) evictLocked() {
 	for {
 		for len(c.cutOrder) > 0 && (c.tail == nil || c.tail.put > c.cutOrder[0].put) {
@@ -162,7 +169,8 @@ func (c *bitmapCache) evictLocked() {
 			c.cuts.deleteIfLSN(cut.rng, cut.lsn)
 			c.bytes -= cut.size
 		}
-		if c.bytes <= c.maxBytes || c.tail == nil {
+		c.mem.Set(c.bytes)
+		if c.tail == nil || (c.bytes <= c.maxBytes && (c.tail == c.head || !c.pool.Over())) {
 			return
 		}
 		victim := c.tail

@@ -1,5 +1,12 @@
 // Package memlimit sets the memory limit of the Go runtime from the memory
-// that the process can use.
+// that the process can use, and splits the working memory budget of a node
+// into the pools that its shards share (Budget).
+//
+// Under a budget of 2 GiB, the memtables take 512 MiB, the column chunks
+// 64 MiB, and the caches of the Adjudicators 256 MiB. The 67 storage engines
+// of a node could hold 67 × 2 × 16 MiB of memtables, more than 2 GiB, so the
+// pool of the memtables makes the engines flush before each fills its own
+// active memtable. The floors keep each pool usable under any reservation.
 package memlimit
 
 import (

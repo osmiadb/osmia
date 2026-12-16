@@ -32,12 +32,8 @@ type unifiedAdjModel struct {
 	a   *Adjudicator
 
 	// History ground truth.
-	histLog     []modelEntry
-	histSizes   map[logentry.LSN]int64
-	histKept    []logentry.LSN
-	histSize    int64
-	histMax     int64
-	histLimited logentry.LSN
+	histLog  []modelEntry
+	histKept budgetModel
 
 	// Bitmap chunk ground truth: chunkKey -> live bit offsets.
 	bitmaps map[string]map[uint16]bool
@@ -156,15 +152,14 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 		cs:        cs,
 		clk:       clk,
 		set:       set,
-		histSizes: map[logentry.LSN]int64{},
-		histMax:   cfg.MaxHistoryBytes,
+		histKept:  budgetModel{max: cfg.MaxHistoryBytes},
 		bitmaps:   map[string]map[uint16]bool{},
 		counters:  map[string]*uCounter{},
 		streams:   map[logentry.StreamID]*uStream{},
 		consumers: map[uint64]*uConsumer{},
 	}
-	if m.histMax == 0 {
-		m.histMax = maxHistoryBytes
+	if m.histKept.max == 0 {
+		m.histKept.max = maxHistoryBytes
 	}
 	cfg.Journal = j
 	cfg.Clock = clk
@@ -232,20 +227,7 @@ func (m *unifiedAdjModel) recordHistory(lsn logentry.LSN, writes []Range) {
 		return
 	}
 	m.histLog = append(m.histLog, modelEntry{lsn: lsn, writes: writes})
-	var size int64
-	for _, w := range writes {
-		if !empty(keyRangeOf(w)) {
-			size += rangeBytes(w)
-		}
-	}
-	m.histSizes[lsn] = size
-	m.histKept = append(m.histKept, lsn)
-	m.histSize += size
-	for m.histSize > m.histMax && len(m.histKept) > 0 {
-		m.histSize -= m.histSizes[m.histKept[0]]
-		m.histLimited = m.histKept[0]
-		m.histKept = m.histKept[1:]
-	}
+	m.histKept.add(lsn, writes)
 }
 
 func (m *unifiedAdjModel) readCounterFn(key []byte) commitrequest.ReadCounter {

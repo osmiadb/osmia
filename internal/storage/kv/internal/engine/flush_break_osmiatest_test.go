@@ -38,13 +38,12 @@ func TestFlushReturnsTheBreakThatCameWhileItWaited(t *testing.T) {
 		e := mustOpen(t, o)
 		mustWrite(t, e, "r1", set("a", "1"), set("b", "2"))
 		woke, resume := make(chan struct{}), make(chan struct{})
-		onWoken = func() {
+		setHook(t, &onWoken, func() {
 			if holdWake.CompareAndSwap(true, false) {
 				close(woke)
 				<-resume
 			}
-		}
-		t.Cleanup(func() { onWoken = nil })
+		})
 		holding.Store(true)
 		flushed := make(chan error, 1)
 		go func() { flushed <- e.Flush() }()

@@ -2,59 +2,54 @@
 
 package engine
 
-// onSwap, when it is not nil, runs at each point of the switch of a flush.
-// A test sets it to make a snapshot at a chosen point.
-var onSwap func(swapPoint)
+import "sync/atomic"
+
+// onSwap, when it holds a function, runs at each point of the switch of a
+// flush. A test sets it to make a snapshot at a chosen point.
+var onSwap atomic.Pointer[func(swapPoint)]
 
 // hook runs onSwap at the point p.
-func hook(p swapPoint) {
-	if onSwap != nil {
-		onSwap(p)
-	}
-}
+func hook(p swapPoint) { runHook(&onSwap, p) }
 
-// onWoken, when it is not nil, runs in wait after the wait ends, before
-// wait takes the lock again. A test sets it to choose what changes before
-// the waiting call looks at the engine again.
-var onWoken func()
+// onWoken, when it holds a function, runs in wait after the wait ends,
+// before wait takes the lock again. A test sets it to choose what changes
+// before the waiting call looks at the engine again.
+var onWoken atomic.Pointer[func()]
 
 // woken runs onWoken.
 func woken() {
-	if onWoken != nil {
-		onWoken()
+	if fn := onWoken.Load(); fn != nil {
+		(*fn)()
 	}
 }
 
-// onStep, when it is not nil, gets the counts of each merge and push-down
-// that ends with no failure.
-var onStep func(mergeStats)
+// onStep, when it holds a function, gets the counts of each merge and
+// push-down that ends with no failure.
+var onStep atomic.Pointer[func(mergeStats)]
 
 // stepDone gives the counts of a merge or a push-down to onStep.
-func stepDone(s mergeStats) {
-	if onStep != nil {
-		onStep(s)
-	}
-}
+func stepDone(s mergeStats) { runHook(&onStep, s) }
 
-// onRewrite, when it is not nil, gets the counts of each rewrite that ends
-// with no failure.
-var onRewrite func(rewriteStats)
+// onRewrite, when it holds a function, gets the counts of each rewrite that
+// ends with no failure.
+var onRewrite atomic.Pointer[func(rewriteStats)]
 
 // rewriteDone gives the counts of a rewrite to onRewrite.
-func rewriteDone(s rewriteStats) {
-	if onRewrite != nil {
-		onRewrite(s)
-	}
-}
+func rewriteDone(s rewriteStats) { runHook(&onRewrite, s) }
 
-// onValue, when it is not nil, gets the counts of each rewrite of a value
-// file that ends with no failure.
-var onValue func(valueStats)
+// onValue, when it holds a function, gets the counts of each rewrite of a
+// value file that ends with no failure.
+var onValue atomic.Pointer[func(valueStats)]
 
 // valueDone gives the counts of a rewrite of a value file to onValue.
-func valueDone(s valueStats) {
-	if onValue != nil {
-		onValue(s)
+func valueDone(s valueStats) { runHook(&onValue, s) }
+
+// runHook gives v to the function that h holds, if any. The hooks are
+// atomic, so a test can set or clear one while an engine of another test
+// still runs its background work.
+func runHook[T any](h *atomic.Pointer[func(T)], v T) {
+	if fn := h.Load(); fn != nil {
+		(*fn)(v)
 	}
 }
 

@@ -312,7 +312,7 @@ func (e *Engine) removeMoved(paths []string) error {
 // memtables. Errors moving a sibling store's memtable break only that sibling
 // store and do not fail the caller's step.
 func (e *Engine) movePinned() error {
-	for !noMove {
+	for !noMove.Load() {
 		limit := e.pinPool.limit
 		if !e.sharedPool {
 			limit = e.fixed.PinnedMemtableMemoryMax
@@ -360,7 +360,7 @@ func (e *Engine) move(h *heldMem, m *memtable.Memtable) error {
 	e.mu.Lock()
 	gone := h.state == dropped
 	if !gone {
-		if splitMove {
+		if splitMove.Load() {
 			h.src.Store(&memSource{m: emptyMemtable(e.fixed)})
 			e.mu.Unlock()
 			moveHook(betweenMoveChanges)

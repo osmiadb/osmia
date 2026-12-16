@@ -26,15 +26,14 @@ func checkMovePoints(t *testing.T) ([]movePoint, error) {
 	s := mustView(t, e)
 	var points []movePoint
 	var errs []error
-	onMove = func(p movePoint) {
+	setHook(t, &onMove, func(p movePoint) {
 		points = append(points, p)
 		if err := checkContents(s, want); err != nil {
 			errs = append(errs, fmt.Errorf("a read at the point %d of the move: %w", p, err))
 		}
-	}
-	t.Cleanup(func() { onMove = nil })
+	})
 	mustFlush(t, e)
-	onMove = nil
+	onMove.Store(nil)
 	if _, inFile := pinStates(e); inFile != 1 {
 		t.Fatal("the flush did not move the memtable of the snapshot")
 	}
@@ -60,8 +59,7 @@ func TestASnapshotAtEachPointOfTheMoveReadsItsState(t *testing.T) {
 // the form in two: the reads read a memtable with no batch first, and the
 // file after. A read between the two misses the batches of the memtable.
 func TestAMoveInTwoChangesLosesTheBatchesOfTheMemtable(t *testing.T) {
-	splitMove = true
-	t.Cleanup(func() { splitMove = false })
+	withAtomicDefect(t, &splitMove)
 	points, err := checkMovePoints(t)
 	if err == nil || len(points) != 4 || !strings.Contains(err.Error(), fmt.Sprintf("point %d", betweenMoveChanges)) {
 		t.Fatalf("a read between the two changes at the points %v passed the check: %v", points, err)
@@ -78,7 +76,7 @@ func TestASnapshotThatClosesWhileItsMemtableMovesLeavesNoFile(t *testing.T) {
 	mustWrite(t, e, "", roundOps(0, want)...)
 	s := mustView(t, e)
 	var inArea []string
-	onMove = func(p movePoint) {
+	setHook(t, &onMove, func(p movePoint) {
 		if p != beforeMoveSwitch {
 			return
 		}
@@ -86,10 +84,9 @@ func TestASnapshotThatClosesWhileItsMemtableMovesLeavesNoFile(t *testing.T) {
 		if err := s.Close(); err != nil {
 			t.Error(err)
 		}
-	}
-	t.Cleanup(func() { onMove = nil })
+	})
 	mustFlush(t, e)
-	onMove = nil
+	onMove.Store(nil)
 	if len(inArea) != 1 || fsys.count(inArea[0]) != 1 {
 		t.Fatalf("the move wrote %q, and removed it %d times, want one file removed once", inArea, fsys.count(inArea[0]))
 	}
@@ -130,9 +127,9 @@ func TestAFailureAtEachPlaceOfAMoveBreaksTheEngine(t *testing.T) {
 		d := newFaultDisk(vfs.NewMem(), class, 0)
 		e := mustOpen(t, options(d.fs, pinnedFixed(0), nil))
 		moveState(t, e)
-		onMove = func(p movePoint) { d.inj.set(p == moveStarts) }
+		setHook(t, &onMove, func(p movePoint) { d.inj.set(p == moveStarts) })
 		mustSteps(t, e)
-		onMove = nil
+		onMove.Store(nil)
 		places := d.inj.count()
 		if places < 2 {
 			t.Fatalf("the move made %d operations of the class %s, want more", places, class)
@@ -153,10 +150,9 @@ func TestAFailureAtEachPlaceOfAMoveBreaksTheEngine(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, want := moveState(t, e)
-				onMove = func(p movePoint) { d.inj.set(p == moveStarts) }
-				t.Cleanup(func() { onMove = nil })
+				setHook(t, &onMove, func(p movePoint) { d.inj.set(p == moveStarts) })
 				ran, err := e.Step()
-				onMove = nil
+				onMove.Store(nil)
 				if !ran || !errors.Is(err, mark) || !errors.Is(err, syscall.EIO) {
 					t.Fatalf("the step = %t, %v, want the failed %s with the mark %v", ran, err, class, mark)
 				}
@@ -259,6 +255,6 @@ func TestTheFirstMoveMakesTheTemporaryAreaAndSyncsTheDirectory(t *testing.T) {
 	}
 }
 
-// SetNoMove turns on or off the deliberate defect that keeps each pinned
-// memtable in memory.
-func SetNoMove(on bool) { noMove = on }
+// SetNoMove turns on the deliberate defect that keeps each pinned memtable
+// in memory for the rest of the test t.
+func SetNoMove(t testing.TB) { withAtomicDefect(t, &noMove) }

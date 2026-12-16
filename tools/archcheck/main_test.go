@@ -250,6 +250,9 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "node", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "server", Imports: []string{prefix + "commitrequest"}},
+		// The server reaches the SQL layers and the log format only through
+		// the Query Processor and the node.
+		{ImportPath: prefix + "server", Imports: []string{prefix + "queryprocessor/sql/bind", prefix + "queryprocessor/sql/exec", prefix + "format/logentry"}},
 		// The Adjudicator uses its leaf components, and they use neither the
 		// Adjudicator nor each other.
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "adjudicator/internal/ring", prefix + "adjudicator/internal/kvcache"}},
@@ -285,6 +288,9 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/storage/kv of Storage imports internal/journal/commitlog of Journal; responsibilities do not import each other",
 		"internal/storage/kv (component storage/kv) imports internal/format/keyspace (component format/keyspace), which is not in its allowed dependencies",
 		"internal/server (component server) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
+		"internal/server (component server) imports internal/queryprocessor/sql/bind (component queryprocessor/sql/bind), which is not in its allowed dependencies",
+		"internal/server (component server) imports internal/queryprocessor/sql/exec (component queryprocessor/sql/exec), which is not in its allowed dependencies",
+		"internal/server (component server) imports internal/format/logentry (component format/logentry), which is not in its allowed dependencies",
 		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/adjudicator (component adjudicator), which is not in its allowed dependencies",
 		"internal/adjudicator/internal/ring (component adjudicator/internal/ring) imports internal/format/keyspace (component format/keyspace), which is not in its allowed dependencies",
 		"internal/adjudicator/internal/kvcache (component adjudicator/internal/kvcache) imports internal/adjudicator/internal/ring (component adjudicator/internal/ring), which is not in its allowed dependencies",
@@ -647,7 +653,6 @@ func TestCheckEnforcesTheLeafRules(t *testing.T) {
 		{ImportPath: prefix + "queryprocessor/types/newtype", Imports: []string{prefix + "dberr"}},
 		{ImportPath: prefix + "storage/kv/internal/newlayer", Imports: []string{prefix + "dberr"}},
 		{ImportPath: prefix + "server", Imports: []string{
-			prefix + "format/logentry",
 			prefix + "queryprocessor/types/tenant",
 			prefix + "format/colpart",
 			prefix + "queryprocessor/sql/plan",

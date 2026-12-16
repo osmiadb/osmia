@@ -7,9 +7,8 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -50,7 +49,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
-	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver logentry.LSN) { setCatalogVersionHeader(ctx, uint64(ver)) })
+	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver node.LSN) { setCatalogVersionHeader(ctx, uint64(ver)) })
 	out := &queryParts{stream: stream}
 	tokens, err := l.FencedQueryPage(ctx, tn, fence, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out)
 	if err != nil {
@@ -60,8 +59,9 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	return out.flush()
 }
 
-// queryParts is the exec.Rows of Query. It gathers the rows into parts, and
-// sends each part on the stream when its rows reach queryPartBytes.
+// queryParts is the queryprocessor.Rows of Query. It gathers the rows into
+// parts, and sends each part on the stream when its rows reach
+// queryPartBytes.
 type queryParts struct {
 	stream osmiav1connect.DatabaseServiceQueryServerStream
 	// part is the part that is not sent yet, and size is the size of its
@@ -71,13 +71,13 @@ type queryParts struct {
 	// sent is true after the first send.
 	sent bool
 	// cols are the columns of the rows.
-	cols []exec.Column
+	cols []queryprocessor.Column
 }
 
-var _ exec.Rows = (*queryParts)(nil)
+var _ queryprocessor.Rows = (*queryParts)(nil)
 
 // Columns starts the first part with the columns.
-func (p *queryParts) Columns(cols []exec.Column) error {
+func (p *queryParts) Columns(cols []queryprocessor.Column) error {
 	p.part = &osmiav1.QueryResponse{Columns: resultColumns(cols)}
 	p.cols = cols
 	return nil
@@ -95,7 +95,7 @@ func (p *queryParts) Row(values []types.Value) error {
 }
 
 // setTokens attaches pagination tokens to the final response frame.
-func (p *queryParts) setTokens(tokens exec.PageTokens) {
+func (p *queryParts) setTokens(tokens queryprocessor.PageTokens) {
 	if p.part == nil {
 		return
 	}

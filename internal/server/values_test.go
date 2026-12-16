@@ -17,7 +17,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -169,9 +169,9 @@ func paramsOf(vs ...*osmiav1.Value) map[string]*osmiav1.Value {
 // rows of the returned rows. The fields come back the same from the JSON of
 // HTTP. A result without them sends none.
 func TestAStepResultCarriesTheRowErrorsAndTheReturnedRows(t *testing.T) {
-	res := exec.Result{
+	res := queryprocessor.Result{
 		Count:   2,
-		Columns: []exec.Column{{Name: "id", Type: types.Of(types.Int64)}},
+		Columns: []queryprocessor.Column{{Name: "id", Type: types.Of(types.Int64)}},
 		Rows:    [][]types.Value{{types.Int64Value(10)}, {types.Int64Value(12)}},
 		RowErrors: []dberr.RowError{
 			{RowIndex: 1, Reason: reasons.CheckViolation, Message: "the row breaks the CHECK constraint c", Metadata: map[string]string{"constraint": "c", "objectName": "app.t"}},
@@ -200,7 +200,7 @@ func TestAStepResultCarriesTheRowErrorsAndTheReturnedRows(t *testing.T) {
 	if err := protojson.Unmarshal(text, back); err != nil || !proto.Equal(back, want) {
 		t.Errorf("the JSON %s comes back as %v, %v, want %v", text, back, err, want)
 	}
-	if plain := stepResult(exec.Result{Count: 1}); plain.RowErrors != nil || plain.ReturnedRowIndices != nil {
+	if plain := stepResult(queryprocessor.Result{Count: 1}); plain.RowErrors != nil || plain.ReturnedRowIndices != nil {
 		t.Errorf("stepResult of a result without RowErrors = %v, want no RowError and no returned row", plain)
 	}
 }

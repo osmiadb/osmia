@@ -34,7 +34,7 @@ func checkSwitchPoints(t *testing.T) (int, error) {
 	}
 	var errs []error
 	points := 0
-	onSwap = func(p swapPoint) {
+	setHook(t, &onSwap, func(p swapPoint) {
 		points++
 		snap, err := e.View()
 		if err != nil {
@@ -45,10 +45,9 @@ func checkSwitchPoints(t *testing.T) (int, error) {
 			errs = append(errs, fmt.Errorf("a snapshot at the point %d of the switch: %w", p, err))
 		}
 		errs = append(errs, snap.Close())
-	}
-	t.Cleanup(func() { onSwap = nil })
+	})
 	mustSteps(t, e)
-	onSwap = nil
+	onSwap.Store(nil)
 	mustContain(t, e, want)
 	return points, errors.Join(errs...)
 }

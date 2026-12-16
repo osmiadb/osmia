@@ -29,8 +29,7 @@ var mergeStopSeeds = []uint64{13, 15}
 // between the merges.
 func TestTheEngineWithMergesMatchesTheModelAfterAStop(t *testing.T) {
 	merges := 0
-	engine.SetOnStep(func(engine.MergeCounts) { merges++ })
-	t.Cleanup(func() { engine.SetOnStep(nil) })
+	engine.SetOnStep(t, func(engine.MergeCounts) { merges++ })
 	for i, seed := range mergeStopSeeds {
 		merges = 0
 		f := mergeModelFixed()
@@ -44,11 +43,11 @@ func TestTheEngineWithMergesMatchesTheModelAfterAStop(t *testing.T) {
 		if merges < 10 {
 			t.Fatalf("the recording of the seed %d ran %d merges, want 10 or more", seed, merges)
 		}
-		engine.SetOnStep(nil)
+		engine.SetOnStep(t, nil)
 		if err := testworkers.Each(r.Boundaries(), r.CheckStop); err != nil {
 			t.Fatal(err)
 		}
-		engine.SetOnStep(func(engine.MergeCounts) { merges++ })
+		engine.SetOnStep(t, func(engine.MergeCounts) { merges++ })
 		t.Logf("the recording of the seed %d has %d boundaries and %d merges", seed, r.Boundaries(), merges)
 	}
 }
@@ -130,8 +129,7 @@ func TestTheMergesOfTheModelTestReadAndWriteWithinTheirBounds(t *testing.T) {
 	var totals stepTotals
 	var errs []error
 	f := mergeModelFixed()
-	engine.SetOnStep(boundSteps(uint64(f.OverlapMax), &totals, &errs))
-	t.Cleanup(func() { engine.SetOnStep(nil) })
+	engine.SetOnStep(t, boundSteps(uint64(f.OverlapMax), &totals, &errs))
 	for _, seed := range mergeSeeds {
 		if err := kvtest.Run(openStore(f), vfs.NewMem(), modelOptions(seed, modelOps)); err != nil {
 			t.Fatal(err)

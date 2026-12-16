@@ -26,8 +26,14 @@ type cliRun struct {
 // input. It waits for the process to exit.
 func runCLI(t *testing.T, args, env []string, stdin string) cliRun {
 	t.Helper()
+	return runCLIIn(t, t.TempDir(), args, env, stdin)
+}
+
+// runCLIIn is runCLI in the working directory dir.
+func runCLIIn(t *testing.T, dir string, args, env []string, stdin string) cliRun {
+	t.Helper()
 	cmd := exec.Command(osmiaPath(t), args...)
-	cmd.Dir = t.TempDir()
+	cmd.Dir = dir
 	cmd.Env = append([]string{}, env...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer

@@ -59,6 +59,7 @@
 * 各コマンドの仕様は、次の節にある。
   * `osmia auth keygen`：[`osmia auth`](#osmia-auth)（テナントの遮断を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia version`：[`osmia version`](#osmia-version)
+  * `osmia help`：[`osmia help`](#osmia-help)
 
 ## 共通オプションと環境変数
 
@@ -129,7 +130,7 @@ osmia ui --listen 127.0.0.1:0 --format json
 * **DB サーバーとの分離：** DB サーバー本体には WebUI を同居させない。サーバーの攻撃表面を増やさず、プライベートネットワークやプライベート CA（`--tls-ca`）を使う本番環境でも、ブラウザに証明書や認証トークンを渡さずに閲覧できるようにするためである。チーム共用の常設画面が必要な場合は、`monitor` ロールのトークンだけを渡した `osmia ui` プロセスを認証プロキシの後ろに置く。
 * **通信と権限：** 公開している gRPC API（`GetServerInfo` と読み取り専用の `Query`）だけを使い、`system` 名前空間のビューだけを読む。書き込み・ジョブ起動と制御・運用制御の RPC（`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Consume`、`Control`）は送らない。起動時にサーバーへ接続し、テナントに縛られていない `monitor` または `admin` ロールでシステムビューを読めることを確かめる。接続できない場合、認証に失敗した場合、権限が足りない場合は、終了コード `1` で終了する。
 * **オプション：** リモート操作コマンド共通オプションと、`--listen <アドレス>`（既定値：`127.0.0.1:7680`）を受け付ける。
-  * `--listen` のホストは IP アドレスで書く。`localhost` のような名前は、終了コード `3` のエラーとする。ポートに `0` を指定した場合は、OS が空いているポートを選ぶ。
+  * `--listen` のホストは IP アドレスか `localhost` で書く。`localhost` 以外の名前は、終了コード `3` のエラーとする。`localhost` の扱いは、サーバーの `--listen` と同じである（[起動と設定](operations.ja.md#起動と設定)）。ポートに `0` を指定した場合は、OS が空いているポートを選ぶ。
   * インスタンス全体を閲覧するコマンドであるため、`--tenant`（`OSMIA_TENANT`）または `--fence-token`（`OSMIA_FENCE_TOKEN`）を指定した場合は終了コード `3` のエラーとする。フラグでない引数も終了コード `3` のエラーとする。
 * **起動出力と終了：** 待ち受けを始めたら、`--format json` では `address`（`<host>:<port>`）と `url`（`http://<host>:<port>`）を持つ 1 つの JSON オブジェクトを 1 行で標準出力へ書く。`--format table` の表示文面は約束しない。起動後にサーバーが一時的に応答しなくなった場合（再起動やリーダー交代など）はプロセスを止めず、画面上にエラーを表示して回復後に再開する。`SIGTERM` または `SIGINT` を受けたら、待ち受けと接続を閉じて終了コード `0` で終了する。
 * **HTTP の安全性と秘密の保護：** ブラウザからは `GET` と `HEAD` だけを受け付け、それ以外のメソッドはステータスコード `405` で断る。`Host` ヘッダが待ち受けアドレスと一致しないリクエストおよびクロスサイトの取得（`Sec-Fetch-Site: cross-site`）はステータスコード `403` で断る。`--token` の値は `osmia ui` プロセス内だけで保持し、ブラウザへ送らない。テーブルの行、Stream・Queue・Schedule のイベント、DLQ の中身などのデータの値は取得・表示しない。
@@ -435,6 +436,29 @@ roles    = ["billing_service"]
     * **トークン発行元（`token_issuers`）：** マニフェストにだけある発行元は新規作成（`created`：`CREATE TOKEN ISSUER <name> FOR '<issuer>' WITH (...)`）、両方にあり `issuer`（`FOR '<issuer>'`）と `WITH` 7 項目の正規化後の実効値がすべて一致する発行元は変更なし（`unchanged`：文を送らず既存の接続も各ノードの JWKS 鍵キャッシュも維持する）、両方にあり `issuer` が同じで `WITH` の 1 項目以上が異なる発行元は更新（`updated`：`ALTER TOKEN ISSUER <name> SET (...)`。`jwks_url` が同じなら JWKS 鍵キャッシュを維持し、その発行元名の既存接続を切断する）、両方にあり `issuer` 自体が異なる発行元は更新（`updated`：同じトランザクション内の `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER`）、DB にだけありマニフェストにない発行元は削除（`dropped`：`DROP TOKEN ISSUER`）。
   * 変更または削除が 1 件以上ある場合は、`sha256` 一意制約や `(issuer, audience)` 排他規則の中間衝突が起きないようすべての `DROP TOKEN` と `DROP TOKEN ISSUER` を先頭に並べたうえで `ALTER` と `CREATE` を続くステップにまとめ、**1 回の `ExecuteCatalogTx` で原子的に適用**する（最後の `admin` 認証手段が失われる場合や既存の `admin` トークンと同じ `sha256` が衝突する場合のエラー、および接続先に未適用のロール・テナント型を参照した場合の `OBJECT_NOT_FOUND` はサーバーが拒否し、何も変更されない）。`--dry-run` を指定した場合は `ExecuteCatalogTx` を `dry_run = true` で実行して接続先カタログとの整合と最後の `admin` 保護を確かめ、何も確定しない。トークンも発行元もすべて `unchanged` で `dropped` も空の場合は、`ExecuteCatalogTx` を送らずに終了する。
   * 完了時（`--dry-run` を含む）、`--format json` では `dry_run`（真偽値）、`tokens`（名前順に整列した文字列配列 `created`・`updated`・`dropped`・`unchanged` を持つオブジェクト）、および `token_issuers`（同じく `created`・`updated`・`dropped`・`unchanged` を持つオブジェクト）を持つ 1 つの JSON オブジェクトを 1 行で標準出力へ書いて終了コード `0` で終了する。
+
+## `osmia help`
+
+```sh
+# バイナリの使い方（サーバーのフラグと、CLI のコマンドの一覧）を表示する
+osmia help
+osmia --help
+
+# コマンドの使い方を表示する
+osmia help dlq redrive
+osmia dlq redrive --help
+
+# 最初の語が同じコマンドの一覧を表示する
+osmia help dlq
+```
+
+* `osmia help`、`osmia --help`、`osmia -h` は、バイナリの使い方を書く。サーバーのフラグと、CLI のコマンドの一覧である。
+* `osmia help <コマンド>`、`osmia <コマンド> --help`、`osmia <コマンド> -h` は、そのコマンドの使い方を書く。[`defs/cli.txtpb`](../../defs/cli.txtpb) にあるコマンドなら、このバイナリが実装していないコマンドの使い方も書く。
+* `<コマンド>` の代わりに、`dlq` のように、2 語のコマンドの最初の語だけを書いてもよい。そのときは、その語で始まるコマンドの一覧を書く。
+* `--help` と `-h` は、フラグの位置にあるときだけ、使い方を求める。値をとるフラグの次の引数は、そのフラグの値である（例：`osmia sql -c -h` の `-h` は SQL である）。
+* 使い方は、標準出力に書く。終了コードは `0` である。設定、設定ファイル、環境変数を読まず、サーバーにも、データディレクトリにも、触れない。
+* 使い方の文面は、約束しない。
+* `osmia help` に、コマンドでない語や、`--help` と `-h` 以外のフラグを渡した場合は、標準エラー出力にエラーを書く。終了コードは `3` である。
 
 ## `osmia version`
 

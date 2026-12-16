@@ -67,7 +67,7 @@ func Run(ctx context.Context, d Deps) error {
 	if err != nil {
 		return &StartupError{err}
 	}
-	if err := checkLoopback(ctx, d.Config.Listen); err != nil {
+	if err := checkLoopback(ctx, d.Config.Listen, net.DefaultResolver.LookupIPAddr); err != nil {
 		return &StartupError{err}
 	}
 	reg, err := metrics.NewRegistry(d.Logger.WriteFailures, d.MemoryLimit)
@@ -330,17 +330,21 @@ func serve(ctx context.Context, d Deps, st *state, hs *http.Server, ln net.Liste
 
 // checkLoopback fails when the address addr is not a loopback address. The
 // server has no authentication, so it accepts connections only from the same
-// host. A host name must resolve only to loopback addresses.
-func checkLoopback(ctx context.Context, addr string) error {
+// host. A host name must resolve to at least one address, and only to
+// loopback addresses. lookup resolves a host name.
+func checkLoopback(ctx context.Context, addr string, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Errorf("--listen %s is not a host and a port: %w", addr, err)
 	}
 	ips := []net.IP{net.ParseIP(host)}
 	if ips[0] == nil && host != "" {
-		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		addrs, err := lookup(ctx, host)
 		if err != nil {
 			return fmt.Errorf("resolve the host of --listen %s: %w", addr, err)
+		}
+		if len(addrs) == 0 {
+			return fmt.Errorf("the host of --listen %s resolves to no address", addr)
 		}
 		ips = ips[:0]
 		for _, a := range addrs {

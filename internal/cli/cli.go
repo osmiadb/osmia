@@ -41,23 +41,63 @@ func IsCommand(args []string) bool {
 	return len(args) > 0 && !strings.HasPrefix(args[0], "-")
 }
 
-// Run runs the command that args name, and returns the exit code.
+// Run runs the command that args name, and returns the exit code. The
+// arguments after the words of a command that the binary does not implement
+// can only ask for its help.
 func Run(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	cmd, rest, ok := find(args)
 	if !ok {
-		return fail(sys, "osmia", usagef("%q is not a command", strings.Join(args[:1], " ")))
+		return runGroup(args, sys)
 	}
-	switch cmd.Name() {
-	case clidefs.CommandSql.Name():
-		return runSQL(ctx, rest, sys)
-	case clidefs.CommandDlqRedrive.Name():
-		return runDLQ(ctx, dlqRedrive, rest, sys)
-	case clidefs.CommandDlqDelete.Name():
-		return runDLQ(ctx, dlqDelete, rest, sys)
-	case clidefs.CommandAuthKeygen.Name():
-		return runAuthKeygen(rest, sys, rand.Reader)
+	if b, ok := built(cmd); ok {
+		return b.run(ctx, rest, sys)
+	}
+	if asksHelp(optionTakesValue(cmd.Options()), rest) {
+		return writeHelp(sys, "osmia "+cmd.Name(), helpOf(cmd))
 	}
 	return fail(sys, "osmia "+cmd.Name(), usagef("this command is not implemented"))
+}
+
+// builtCommand is a command that the binary implements: how it runs, and how
+// it writes its help.
+type builtCommand struct {
+	run  func(ctx context.Context, args []string, sys IO) clidefs.ExitCode
+	help func(w io.Writer) error
+}
+
+// built returns the implementation of cmd, and false for a command that the
+// binary does not implement.
+func built(cmd clidefs.Command) (builtCommand, bool) {
+	switch cmd.Name() {
+	case clidefs.CommandSql.Name():
+		return builtCommand{run: runSQL, help: writeSQLHelp}, true
+	case clidefs.CommandDlqRedrive.Name():
+		return dlqCommand(dlqRedrive), true
+	case clidefs.CommandDlqDelete.Name():
+		return dlqCommand(dlqDelete), true
+	case clidefs.CommandAuthKeygen.Name():
+		return builtCommand{
+			run: func(_ context.Context, args []string, sys IO) clidefs.ExitCode {
+				return runAuthKeygen(args, sys, rand.Reader)
+			},
+			help: writeAuthKeygenHelp,
+		}, true
+	case clidefs.CommandHelp.Name():
+		return builtCommand{
+			run:  func(_ context.Context, args []string, sys IO) clidefs.ExitCode { return runHelp(args, sys) },
+			help: writeUsage,
+		}, true
+	}
+	return builtCommand{}, false
+}
+
+func dlqCommand(action dlqAction) builtCommand {
+	return builtCommand{
+		run: func(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
+			return runDLQ(ctx, action, args, sys)
+		},
+		help: func(w io.Writer) error { return writeDLQHelp(w, action) },
+	}
 }
 
 // find returns the command whose words begin args, with the most words, and

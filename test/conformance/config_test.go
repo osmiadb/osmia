@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -219,7 +220,8 @@ func TestConfigRefusesInvalidValues(t *testing.T) {
 		"port out of range":  {"--listen", "127.0.0.1:70000"},
 		"negative port":      {"--listen", "127.0.0.1:-1"},
 		"no port":            {"--listen", "127.0.0.1"},
-		"host name":          {"--listen", "localhost:7600"},
+		"host name":          {"--listen", "example.com:7600"},
+		"localhost in upper": {"--listen", "LOCALHOST:7600"},
 		"log level":          {"--log-level", "loud"},
 		"log level in upper": {"--log-level", "INFO"},
 		"log level offset":   {"--log-level", "info+2"},
@@ -240,6 +242,23 @@ func TestConfigRefusesAnAddressOtherThanLoopback(t *testing.T) {
 		t.Run(addr, func(t *testing.T) {
 			configRefused(t, []string{"--in-memory", "--listen", addr}, nil)
 		})
+	}
+}
+
+// The host of --listen can be localhost, which is a loopback address.
+func TestConfigListensOnLocalhost(t *testing.T) {
+	parallel(t)
+	s := &osmiaServer{p: startOsmia(t, []string{"--in-memory", "--listen", "localhost:0"}, nil)}
+	s.addr = s.p.awaitStarted(t)
+	host, port, err := net.SplitHostPort(s.addr)
+	if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() || port == "0" {
+		t.Errorf("the line of server_started has the address %s, want a loopback address and the port that the OS chose", s.addr)
+	}
+	if !connects(t, s.addr) {
+		t.Errorf("the server accepts no connection on %s", s.addr)
+	}
+	if code := s.stop(t); code != 0 {
+		t.Errorf("osmia exited with %d after SIGTERM, want 0", code)
 	}
 }
 

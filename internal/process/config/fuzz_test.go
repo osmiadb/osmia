@@ -45,6 +45,9 @@ func FuzzLoadConfig(f *testing.F) {
 	f.Add("--listen=[::1]:8080\x00--data-dir=/var/lib/osmia\x00--in-memory=false", "", []byte(nil), uint8(0))
 	f.Add("--config=osmia.toml", "", []byte("in-memory = true\nlisten = \"127.0.0.1:7700\"\nlog-level = \"warn\"\ndata-dir = \"/tmp/osmia\"\n"), uint8(0))
 	f.Add("", "OSMIA_CONFIG=osmia.toml\x00OSMIA_LOG_LEVEL=error\x00OSMIA_IN_MEMORY=true", []byte("listen = \"127.0.0.1:7701\"\n"), uint8(0))
+	f.Add("--listen=localhost:7600", "", []byte(nil), uint8(0))
+	f.Add("", "OSMIA_LISTEN=localhost:7600", []byte("listen = \"localhost:7601\"\n"), uint8(0))
+	f.Add("--listen=LOCALHOST:7600", "", []byte(nil), uint8(1))
 
 	// Invalid flags, duplicate flags, positional arguments, non-loopback addresses.
 	f.Add("--no-such-flag", "", []byte(nil), uint8(1))
@@ -163,7 +166,7 @@ func checkAcceptedConfig(t *testing.T, cfg Config, args []string, envMap map[str
 	if err != nil {
 		t.Fatalf("accepted Config.Listen %q is not host:port: %v", cfg.Listen, err)
 	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		t.Fatalf("accepted Config.Listen %q is not loopback", cfg.Listen)
 	}
 	switch cfg.LogLevel {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/cli"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -30,7 +31,13 @@ import (
 var logOutput = os.Stdout
 
 func main() {
-	if args := os.Args[1:]; cli.IsCommand(args) {
+	args := os.Args[1:]
+	if !cli.IsCommand(args) && config.AsksHelp(args) {
+		// The help of the server is the usage of the binary, which osmia
+		// help writes. The process reads no setting for it.
+		args = []string{clidefs.CommandHelp.Name()}
+	}
+	if cli.IsCommand(args) {
 		os.Exit(cli.Run(context.Background(), args, cli.IO{
 			Stdin:          os.Stdin,
 			Stdout:         os.Stdout,

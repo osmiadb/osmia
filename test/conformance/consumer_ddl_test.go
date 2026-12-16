@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file create, change, and drop Consumers. No read shows

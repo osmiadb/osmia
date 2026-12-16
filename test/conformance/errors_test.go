@@ -18,8 +18,8 @@ import (
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"

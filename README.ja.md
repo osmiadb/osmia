@@ -230,7 +230,7 @@ CREATE TABLE attachments (
 
 * **宣言的なスキーママイグレーション。** `schema.sql` を編集し、`osmia migrate diff` で差分ファイルを生成し、CI で `osmia migrate validate` を通し、`osmia migrate up` で適用します。差分生成と検証は本物のエンジンをメモリ内で動かすため、サーバーを起動せずに完結します。
 * **静的クエリ検証と型付き SDK コード生成（`osmia query check`）。** 名前付きパラメータ `$param`、オプショナルな絞り込みや PATCH 部分更新を表す `OPTIONAL`、閉じたソート分岐 `ORDER BY SWITCH` を 1 本の SQL で書けば、`osmia query check` が `schema.sql` と突き合わせて型・OCC 競合範囲・キー順ページング・Stream 購読・`ROLE` / `TENANT` 権限をメモリ内で静的検証し、型安全な SDK コードを生成します。
-* **公式 SDK（`osmiadb`）。** 冪等キーの自動付与、ゆらぎ付きリトライ、Consumer のフロー制御、長時間ジョブのリース自動延長、Graceful Shutdown を標準で備えます。
+* **公式 SDK（`osmiadb/osmia-go` ほか言語別パッケージ）。** 各言語の公式 SDK は、冪等キーの自動付与、ゆらぎ付きリトライ、Consumer のフロー制御、長時間ジョブのリース自動延長、Graceful Shutdown を標準で備えます。
 * **時間依存のテストが一瞬で終わる。** 結合テストで `osmia --in-memory` を起動して仮想時計（`AdvanceClock`）を進めれば、30 日後のリマインダー、Schedule、TTL、リトライ期限切れを数ミリ秒で検証できます。
 
 ### シンプルで予測可能なクエリとインデックス

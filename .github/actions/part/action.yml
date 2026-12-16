@@ -218,7 +218,7 @@ runs:
           # test/querygen once: three tests of internal/queryprocessor
           # hold 64 MiB or more to check the limit statement_memory.
           units)
-            list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/test/querygen$')
+            list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$' -e '/test/recovery$' -e '/internal/storage/' -e '/internal/adjudicator$' -e '/tools/' -e '/internal/queryprocessor$' -e '/test/querygen$')
             mapfile -t packages <<< "$list"
             unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- "${packages[@]}" ;;
           units-storage)
@@ -240,7 +240,7 @@ runs:
           # GitHub, a pass took 6m48s, of which the tests of test/querygen
           # took 339 seconds, so the budget holds one pass.
           units-background-free)
-            list=$(go list -tags osmiatest -test -f '{{.ImportPath}}{{range .Deps}} {{.}}{{end}}' ./... ./api/go/... ./sdk/go/... | awk '
+            list=$(go list -tags osmiatest -test -f '{{.ImportPath}}{{range .Deps}} {{.}}{{end}}' ./... | awk '
               $1 ~ /[.]test$/ {
                 for (i = 2; i <= NF; i++) {
                   if ($i == "github.com/osmiadb/osmia/internal/testkit/backgroundtest") {
@@ -260,7 +260,7 @@ runs:
           # conformance tests and test/harness, which have parts of their
           # own.
           units-release)
-            list=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+            list=$(go list ./... | grep -v -e '/test/conformance$' -e '/test/harness$')
             mapfile -t packages <<< "$list"
             unit -cpu 1,4 -shuffle=on -count=1 -- "${packages[@]}" ;;
           recovery)
@@ -354,27 +354,21 @@ runs:
             done
             trap 'kill $(jobs -p) 2> /dev/null' EXIT
             unit -count=10000 -cpu 4 -run "^$EARLY_CONNECTION\$" -- ./test/conformance ;;
-          # The fuzz targets of every module of the workspace, on the
-          # test-only build, so that the self-checks of the storage and of
-          # the engine run while they fuzz. The runner with shard k fuzzes
-          # each target whose index in the sorted list, modulo the width,
-          # is k, for an equal share of the budget. Go writes an input that
-          # breaks a target to testdata/fuzz of the package of the target.
+          # The fuzz targets of the module, on the test-only build, so that
+          # the self-checks of the storage and of the engine run while they
+          # fuzz. The runner with shard k fuzzes each target whose index in
+          # the sorted list, modulo the width, is k, for an equal share of
+          # the budget. Go writes an input that breaks a target to
+          # testdata/fuzz of the package of the target.
           fuzz)
             targets="$RUNNER_TEMP/fuzz-targets.tsv"
             : > "$targets"
-            while IFS= read -r mod_dir <&3; do
-              while IFS=$'\t' read -r pkg_path pkg_dir <&4; do
-                if ! grep -q '^func Fuzz' "$pkg_dir"/*_test.go 2> /dev/null; then
-                  continue
-                fi
-                rel_dir=.
-                if [ "$pkg_dir" != "$mod_dir" ]; then
-                  rel_dir="./${pkg_dir#"$mod_dir"/}"
-                fi
-                go test -C "$mod_dir" -tags osmiatest -list '^Fuzz' "$rel_dir" < /dev/null | awk -v pkg="$pkg_path" '/^Fuzz/ { print pkg "\t" $0 }' >> "$targets"
-              done 4< <(go list -C "$mod_dir" -tags osmiatest -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{"\t"}}{{.Dir}}{{end}}' ./...)
-            done 3< <(go list -m -f '{{.Dir}}' | LC_ALL=C sort -u)
+            while IFS=$'\t' read -r pkg_path pkg_dir <&4; do
+              if ! grep -q '^func Fuzz' "$pkg_dir"/*_test.go 2> /dev/null; then
+                continue
+              fi
+              go test -tags osmiatest -list '^Fuzz' "$pkg_path" < /dev/null | awk -v pkg="$pkg_path" '/^Fuzz/ { print pkg "\t" $0 }' >> "$targets"
+            done 4< <(go list -tags osmiatest -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{"\t"}}{{.Dir}}{{end}}' ./...)
             LC_ALL=C sort -u -o "$targets" "$targets"
             if [ ! -s "$targets" ]; then
               echo "no fuzz target found"

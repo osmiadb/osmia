@@ -35,9 +35,9 @@ func TestCheckDetectsUnapprovedModuleAndCgo(t *testing.T) {
 		// under CGO_ENABLED=1, are permitted.
 		{ImportPath: "net", Standard: true, Imports: []string{"C", "syscall"}},
 		{ImportPath: "runtime/cgo", Standard: true, Imports: []string{"C"}},
-		// Workspace modules are permitted.
+		// Packages in the repository module are permitted.
 		{ImportPath: "github.com/osmiadb/osmia/cmd/osmia", Module: &Module{Path: "github.com/osmiadb/osmia"}},
-		{ImportPath: "github.com/osmiadb/osmia/api/go/osmia/v1", Module: &Module{Path: "github.com/osmiadb/osmia/api/go"}},
+		{ImportPath: "github.com/osmiadb/osmia/internal/gen/osmia/v1", Module: &Module{Path: "github.com/osmiadb/osmia"}},
 		// Approved external module is permitted.
 		{ImportPath: "connectrpc.com/connect/v2", Module: &Module{Path: "connectrpc.com/connect/v2"}},
 		// Unapproved external module (including lookalike prefix) is rejected.
@@ -59,9 +59,9 @@ func TestCheckDetectsUnapprovedModuleAndCgo(t *testing.T) {
 }
 
 func TestCheckDetectsDirectCPackage(t *testing.T) {
-	target := Target{Name: "sdk/go", Pattern: "./sdk/go/..."}
+	target := Target{Name: "cmd/osmia", Pattern: "./cmd/osmia"}
 	got := check(target, []Package{{ImportPath: "C"}})
-	want := []string{`sdk/go: unapproved cgo import "C"`}
+	want := []string{`cmd/osmia: unapproved cgo import "C"`}
 	if !slices.Equal(got, want) {
 		t.Fatalf("check = %q; want %q", got, want)
 	}
@@ -69,8 +69,8 @@ func TestCheckDetectsDirectCPackage(t *testing.T) {
 
 func TestRunReportsViolationsWithExit3(t *testing.T) {
 	ts := []Target{{
-		Name:    "sdk/go",
-		Pattern: "./sdk/go/...",
+		Name:    "cmd/osmia",
+		Pattern: "./cmd/osmia",
 		Allowed: nil,
 	}}
 	lister := func(_, tag, _ string) ([]Package, error) {
@@ -92,7 +92,7 @@ func TestRunReportsViolationsWithExit3(t *testing.T) {
 	if code != exitViolation {
 		t.Fatalf("code = %d; want %d", code, exitViolation)
 	}
-	want := "sdk/go: unapproved module example.com/unapproved\nsdk/go: unapproved module example.com/testonly (build tag osmiatest)\n"
+	want := "cmd/osmia: unapproved module example.com/unapproved\ncmd/osmia: unapproved module example.com/testonly (build tag osmiatest)\n"
 	if out.String() != want {
 		t.Fatalf("stdout =\n%q\nwant\n%q", out.String(), want)
 	}

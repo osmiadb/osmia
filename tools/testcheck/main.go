@@ -17,9 +17,8 @@
 //     internal/testkit/leakcheck.Run (or discards its exit code), because
 //     leakcheck checks that no goroutine remains after the tests.
 //
-// It also reports any test binary of the repository modules that has no
-// TestMain, because only TestMain can run the tests through
-// internal/testkit/leakcheck.
+// It also reports any test binary of the repository that has no TestMain,
+// because only TestMain can run the tests through internal/testkit/leakcheck.
 //
 // It does not report a start of a goroutine, a context time limit, or a
 // time wait in the function literal that testing/synctest.Test runs. In that
@@ -36,7 +35,7 @@
 //
 // It checks every package that it gets:
 //
-//	go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
+//	go run ./tools/testcheck ./...
 //
 // To check the files of the test-only build, set GOFLAGS=-tags=osmiatest.
 // The exit code is 0 when it finds nothing, 3 when it reports a finding, and

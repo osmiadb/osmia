@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"google.golang.org/genproto/googleapis/type/date"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"

@@ -230,7 +230,7 @@ CREATE TABLE attachments (
 
 * **Declarative schema migrations.** Edit `schema.sql`, generate a migration with `osmia migrate diff`, verify it in CI with `osmia migrate validate`, and apply it with `osmia migrate up`. Diff and validation run the real engine in memory without starting a server.
 * **Static query verification and typed SDK codegen (`osmia query check`).** Write one declarative query with named `$param` parameters, `OPTIONAL` filters or `SET OPTIONAL` partial updates, and closed `ORDER BY SWITCH` branches; `osmia query check` statically proves types, OCC conflict bounds, key-ordered pagination, Stream subscriptions, and `ROLE` / `TENANT` privileges against `schema.sql` in memory and generates type-safe SDK wrappers.
-* **Official SDK (`osmiadb`).** Automatic idempotency keys, jittered retries, consumer flow control, automatic lease extension for long-running jobs, and graceful shutdown come built in.
+* **Official SDKs (`osmiadb/osmia-go`, `osmiadb` packages).** Per-language official SDKs include automatic idempotency keys, jittered retries, consumer flow control, automatic lease extension for long-running jobs, and graceful shutdown out of the box.
 * **Instant tests for time-based workflows.** Start `osmia --in-memory` in integration tests and advance its virtual clock (`AdvanceClock`) to test 30-day reminders, schedules, TTLs, and retry timeouts in milliseconds.
 
 ### Simple, predictable queries and indexes

@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // osmia sql --help shows --page-size and --page-token and exits with 0.

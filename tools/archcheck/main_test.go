@@ -364,7 +364,10 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 				prefix + "testkit/leakcheck",
 				prefix + "testkit/testworkers",
 				prefix + "environment/clock",
+				prefix + "gen/osmia/v1",
+				prefix + "gen/osmia/v1/osmiav1connect",
 				prefix + "gen/defs/reasons",
+				prefix + "gen/internalv1",
 				prefix + "queryprocessor/catalog",
 			},
 			TestImports: []string{
@@ -392,10 +395,11 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 	want := []string{
 		"cmd/osmia imports internal/testkit/testworkers, which only test files use",
 		"cmd/osmia imports internal/journal/journaltest, which only test files use",
-		"test/conformance imports internal/queryprocessor/catalog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/storage/statemachine; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/node; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/queryprocessor/access; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/conformance imports internal/gen/internalv1; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
+		"test/conformance imports internal/queryprocessor/catalog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
+		"test/conformance imports internal/storage/statemachine; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
+		"test/conformance imports internal/node; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
+		"test/conformance imports internal/queryprocessor/access; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
 		"test/boundary imports internal/storage/statemachine; test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/...",
 		"test/boundary imports internal/format/keyspace; test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/...",
 	}
@@ -414,7 +418,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 			ImportPath: module + "/test/harness/history",
 			Imports: []string{
 				prefix + "format/logentry", prefix + "format/keyspace/bitmap", prefix + "gen/defs/keys",
-				module + "/api/go/osmia/v1",
+				prefix + "gen/osmia/v1",
 				prefix + "storage/statemachine",
 				prefix + "queryprocessor/types",
 			},
@@ -428,7 +432,7 @@ func TestCheckKeepsTheHarnessHistoryAndModelIndependent(t *testing.T) {
 			ImportPath: module + "/test/harness/sqlmodel",
 			Imports: []string{
 				prefix + "queryprocessor/sql/syntax", prefix + "queryprocessor/catalog", prefix + "queryprocessor/types/timeval",
-				prefix + "format/keyspace", prefix + "gen/defs/reasons", module + "/test/harness/history", module + "/api/go/osmia/v1",
+				prefix + "format/keyspace", prefix + "gen/defs/reasons", module + "/test/harness/history", prefix + "gen/osmia/v1",
 				prefix + "queryprocessor/sql/bind",
 				prefix + "queryprocessor/sql/plan",
 				prefix + "queryprocessor/sql/exec",
@@ -541,7 +545,7 @@ func TestCheckKeepsTheHarnessChecksAwayFromTheLiveServer(t *testing.T) {
 			ImportPath: module + "/test/harness/check",
 			Imports: []string{
 				prefix + "format/logentry", prefix + "queryprocessor/access", prefix + "queryprocessor/catalog", prefix + "storage/statemachine",
-				prefix + "journal/commitlog", module + "/test/harness/history", module + "/test/harness/sqlmodel", module + "/api/go/osmia/v1",
+				prefix + "journal/commitlog", module + "/test/harness/history", module + "/test/harness/sqlmodel", prefix + "gen/osmia/v1",
 				prefix + "testkit/testport", prefix + "dberr", prefix + "queryprocessor/types/tenant",
 				prefix + "node",
 				prefix + "server",

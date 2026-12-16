@@ -8,7 +8,7 @@ import (
 	"connectrpc.com/connect/v2"
 	dto "github.com/prometheus/client_model/go"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // outboxPaused returns outbox_paused of system.server.

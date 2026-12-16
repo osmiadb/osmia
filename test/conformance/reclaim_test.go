@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file are scale checks of the space of the disk that the

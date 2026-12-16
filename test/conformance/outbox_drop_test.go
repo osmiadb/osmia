@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file hold the events of EMIT ASYNC INTO with PAUSE

@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 )

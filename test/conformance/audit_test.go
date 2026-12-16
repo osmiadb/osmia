@@ -12,8 +12,8 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 

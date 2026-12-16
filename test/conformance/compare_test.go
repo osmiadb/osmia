@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // = and != compare values of every type, and <, <=, >, and >= the values of

@@ -42,10 +42,10 @@ Milestone の順番は、次の考えで決める。
 * Watch クエリ（[Milestone 34](#milestone-34watch-クエリ)）は、復元・物理複製による DB ID 分岐と `DISK_FULL`（[Milestone 30](#milestone-30バックアップと復元)）および認証と権限（[Milestone 31](#milestone-31認証と権限)）の完了後に作り、公式 SDK（[Milestone 39](#milestone-39公式-sdk)）より前に終える。`SELECT` の権限と `WATERMARK_INVALID`・`DISK_FULL` 中の `KILL WATCH` を最初から通し、公式 SDK が最初から `Watch` を扱えるようにするためである。
 * ジョブとマイグレーション（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl) から [Milestone 37](#milestone-37マイグレーション)）のうち、バックグラウンドの DDL ジョブ（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)）はオンラインのスキーマ変更・`Control` RPC・`DISK_FULL` と復元時のジョブ静止・認証と権限（[Milestone 15](#milestone-15オンラインのスキーマ変更)、[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)、[Milestone 30](#milestone-30バックアップと復元)、[Milestone 31](#milestone-31認証と権限)）がそろった時点で文の統計を待たずに開始できる。DML ジョブとテーブルの TTL（[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）はディスクの空きと復元とジョブ基盤に依存し、マイグレーション（[Milestone 37](#milestone-37マイグレーション)）は外部 JWT（`TOKEN ISSUER` と `auth.toml`）を含むすべてのオブジェクトと DDL・ジョブ・権限（[Milestone 32](#milestone-32外部の-jwt)、[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)）がそろった後に作る。
 * バージョンとアップグレード（[Milestone 38](#milestone-38バージョンとアップグレード)）は、単一ノードのすべてのデータ形式が確定した時点（[Milestone 30](#milestone-30バックアップと復元)、[Milestone 32](#milestone-32外部の-jwt)、[Milestone 33](#milestone-33実行中のクエリと文の統計)、[Milestone 37](#milestone-37マイグレーション) の完了後）で作る。
-* 公式 SDK（[Milestone 39](#milestone-39公式-sdk)）は、サーバーの主要 RPC、認証、`tag`、`Watch`、ジョブ待機がそろった時点（[Milestone 31](#milestone-31認証と権限)、[Milestone 33](#milestone-33実行中のクエリと文の統計)、[Milestone 34](#milestone-34watch-クエリ)、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl) の完了後）で着手でき、DML ジョブ・マイグレーション・アップグレードと並行して進められる。それまでのサーバー検証は Protobuf の定義から生成したクライアントで行い、公式 SDK の自動のやり直しがサーバーのエラーを隠さないようにする。さらに、外部の JWT・マイグレーションの宣言ローダ・公式 SDK がそろった時点（[Milestone 32](#milestone-32外部の-jwt)、[Milestone 37](#milestone-37マイグレーション)、[Milestone 39](#milestone-39公式-sdk) の完了後）で、静的クエリ検証（`osmia query check`）・正規 JSON IR・公式 SDK 型付きコード生成（[Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)）を高可用性構成の本線と並行して仕上げる。
-* Multi-Raft による複製とシャード移動・分割（[Milestone 41](#milestone-41raft-による複製)、[Milestone 42](#milestone-42メンバー変更と復旧)）は、単一ノードの機能とアップグレード・公式 SDK がそろった後に作る。Journal の約束と境界のテストは [Milestone 22](#milestone-22journal-の約束の確定) で先に確定しているため、ここではシャードごとの Journal の差し替えとノード間通信の追加だけで済む。それまでは、再生の照合（[検証ハーネス](#検証ハーネス)）で、各シャードの State Machine が決定論的であることを確かめ続ける。
+* 公式 SDK の契約テスト基盤と仕様バンドル（[Milestone 39](#milestone-39公式-sdk)）は、サーバーの主要 RPC、認証、`tag`、`Watch`、ジョブ待機がそろった時点（[Milestone 31](#milestone-31認証と権限)、[Milestone 33](#milestone-33実行中のクエリと文の統計)、[Milestone 34](#milestone-34watch-クエリ)、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl) の完了後）で着手でき、DML ジョブ・マイグレーション・アップグレードと並行して進められる。各言語の公式 SDK（`osmiadb/osmia-go` など）はすべて別リポジトリで実装・検証し、このリポジトリのサーバー検証（適合テスト・検証ハーネス）は特定の SDK に依存せず Protobuf の定義から生成したクライアントで行うことで、SDK の自動のやり直しがサーバーのエラーを隠さないようにする。さらに、外部の JWT・マイグレーションの宣言ローダ・SDK 契約テスト基盤がそろった時点（[Milestone 32](#milestone-32外部の-jwt)、[Milestone 37](#milestone-37マイグレーション)、[Milestone 39](#milestone-39公式-sdk) の完了後）で、静的クエリ検証（`osmia query check`）・正規 JSON IR・公式 AI Agent Skill（[Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)。正規 JSON IR を入力とする言語別の型付きコード生成器は各 `osmiadb/osmia-<言語>` リポジトリ側で実装）を高可用性構成の本線と並行して仕上げる。
+* Multi-Raft による複製とシャード移動・分割（[Milestone 41](#milestone-41raft-による複製)、[Milestone 42](#milestone-42メンバー変更と復旧)）は、単一ノードの機能とアップグレード・SDK 契約テスト基盤がそろった後に作る。Journal の約束と境界のテストは [Milestone 22](#milestone-22journal-の約束の確定) で先に確定しているため、ここではシャードごとの Journal の差し替えとノード間通信の追加だけで済む。それまでは、再生の照合（[検証ハーネス](#検証ハーネス)）で、各シャードの State Machine が決定論的であることを確かめ続ける。
 * 配布の手順（[Milestone 43](#milestone-43配布の手順)）は、メンバーの変更と復旧（[Milestone 42](#milestone-42メンバー変更と復旧)）の後に作る。単一ノード構成と高可用性構成の手順を、1 回でそろえるためである。公式コンテナイメージは、最初のリリースに合わせて、[Milestone 38](#milestone-38バージョンとアップグレード) で先に作る。
-* ノードの指標の履歴と WebUI（[Milestone 44](#milestone-44指標の履歴と-webui)）は、クラスタとシャードを含むすべてのシステムビューと公式 SDK がそろった後（[Milestone 42](#milestone-42メンバー変更と復旧) の完了後）で作る。`osmia ui` が読む全領域のビューがそろった状態で 1 回で仕上げるためである。
+* ノードの指標の履歴と WebUI（[Milestone 44](#milestone-44指標の履歴と-webui)）は、クラスタとシャードを含むすべてのシステムビューがそろった後（[Milestone 42](#milestone-42メンバー変更と復旧) の完了後）で作る。`osmia ui` が読む全領域のビューがそろった状態で 1 回で仕上げるためである。
 * `osmia sql` の対話シェル（[Milestone 45](#milestone-45osmia-sql-の対話シェル)）は、認証と権限（[Milestone 31](#milestone-31認証と権限)）の完了後に着手できる独立した枝として作る。すべてのオブジェクト、`Control` RPC、`--token`・TLS、およびシステムビューの閲覧範囲がそろった時点で、権限不足時のフォールバックを含めて 1 回で仕上げ、後続の Milestone（[Milestone 29](#milestone-29ディスクの空き)・[Milestone 30](#milestone-30バックアップと復元)、[Milestone 32](#milestone-32外部の-jwt)〜[Milestone 44](#milestone-44指標の履歴と-webui)）と並行して進められる。構文ハイライトと補完の静的な候補はバイナリ内の SQL パーサと定義ファイルから引くため、後続で増える文やシステムビューにも自動で追従する。
 * 設計文書の英語版は、最後の Milestone で作る（[文書の言語](README.ja.md#文書の言語)）。それまでは、日本語版だけを直す。
 
@@ -343,8 +343,8 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 
 SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめる。
 
-* 筋書きは、言語によらない形で、1 回だけ書く。対応するすべての言語の SDK が、同じ筋書きを通る。
-* サーバーの側には、本物のサーバーと、決めたとおりにエラーを返す代役のサーバーを使う。
+* 筋書きは、言語によらない形で `spec/sdk-contract/` に 1 回だけ書く。別リポジトリで管理するすべての言語の公式 SDK（`osmiadb/osmia-go`、`osmiadb/osmia-ts`、`osmiadb/osmia-py` など）が、同じ筋書きをそれぞれの実行器で通る。
+* サーバーの側には、本物の `osmia` バイナリ（`--in-memory` の `TestService` による境界応答・リース失効注入を含む）と、決めたとおりにトランスポートエラーや任意の応答列を返す独立した代役サーバーのバイナリをこのリポジトリから配布して使う。
 
 ## Milestone の一覧
 
@@ -443,10 +443,10 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
   └─ M37 (マイグレーション / fmt / lint / auth check / 書き出しの形式)
 
 ■ M31 + M33 + M34 + M35 が終わったら開始（M32・M36〜M38・M45 と並行可）
-  └─ M39 (公式 SDK)
+  └─ M39 (公式 SDK 契約テスト基盤 / TestService 境界注入 / 仕様バンドル)
 
 ■ M32 + M37 + M39 が終わったら開始（M38・M41〜M45 と並行可）
-  └─ M40 (osmia query check 静的検証 / 正規 JSON IR / 型付きコード生成 / AI Agent Skill)
+  └─ M40 (osmia query check 静的検証 / 正規 JSON IR / AI Agent Skill)
 
 ■ M30 + M32 + M33 + M37 が終わったら開始（M39・M40・M45 と並行可）
   └─ M38 (バージョンとアップグレード / 公式コンテナイメージ)
@@ -466,7 +466,7 @@ M12 以降で「どの Milestone が終われば、次にどれを並行して�
 * **特に並行しやすい独立領域：**
   * **Columnar Store と Stream Store の下位実装：** [Milestone 14](#milestone-14append-only-テーブルと列指向ストレージ) および [Milestone 26](#milestone-26テーブルの列投影と分析クエリ)（`internal/storage/columnar` の `.cpart`・ALP・ZoneMap）と、[Milestone 16](#milestone-16stream-と-emit)〜[Milestone 19](#milestone-19dlq-の操作と-seek) および [Milestone 25](#milestone-25型付き-stream-と即時-alter-stream)（`internal/storage/stream` の `.seg`・Roaring Bitmap）はパッケージが完全に独立している。
   * **永続性の運用と認証・権限：** [Milestone 29](#milestone-29ディスクの空き)・[Milestone 30](#milestone-30バックアップと復元)（`VFS` の空き容量監視、S3/`file://` の `BackupStore`、`osmia restore`）と、[Milestone 31](#milestone-31認証と権限)・[Milestone 32](#milestone-32外部の-jwt)（トークン・ロール・権限・JWKS 検証器）は責務の層が異なり、並行しやすい。
-  * **枝葉の独立 Milestone：** [Milestone 32](#milestone-32外部の-jwt)（外部 JWT）と [Milestone 33](#milestone-33実行中のクエリと文の統計)〜[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)、[Milestone 38](#milestone-38バージョンとアップグレード) と [Milestone 39](#milestone-39公式-sdk)（`sdk/go` と `spec/sdk-contract/` はサーバー本体と別ディレクトリ）、[Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)（変更先が `internal/cli/` と `sdk/go/` に閉じ、高可用性構成の本線と並行可）、および [Milestone 45](#milestone-45osmia-sql-の対話シェル)（変更先が `internal/cli/` に閉じる）は変更先がほとんど重ならない。
+  * **枝葉の独立 Milestone：** [Milestone 32](#milestone-32外部の-jwt)（外部 JWT）と [Milestone 33](#milestone-33実行中のクエリと文の統計)〜[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)、[Milestone 38](#milestone-38バージョンとアップグレード) と [Milestone 39](#milestone-39公式-sdk)（`spec/sdk-contract/` と代役サーバーおよび `TestService` 境界注入が中心）、[Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)（変更先が `internal/cli/` と文書に閉じ、高可用性構成の本線と並行可）、および [Milestone 45](#milestone-45osmia-sql-の対話シェル)（変更先が `internal/cli/` に閉じる）は変更先がほとんど重ならない。
 
 ## 準備
 
@@ -1721,39 +1721,39 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **前提と並行実行**
 
 * **開始の前提：** [Milestone 31](#milestone-31認証と権限)、[Milestone 33](#milestone-33実行中のクエリと文の統計)、[Milestone 34](#milestone-34watch-クエリ)、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl) の完了（推移的に [Milestone 18](#milestone-18consumer-の配信と決着)〜[Milestone 20](#milestone-20schedule-とconsumer-の一時停止)・[Milestone 23](#milestone-23名前付きパラメータと動的-sql)〜[Milestone 25](#milestone-25型付き-stream-と即時-alter-stream)・[Milestone 28](#milestone-28パーティション横断の非同期-emit) の単一順序 `SqlStep`・`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`CommitTx.steps`・`TenantKey`・型付き `Consume`/`Extend`/`Control`、認証、`tag`、ジョブ起動と制御・待機がそろっていること）。
-* **並行できる Milestone：** [Milestone 32](#milestone-32外部の-jwt)、[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)、[Milestone 37](#milestone-37マイグレーション)、[Milestone 38](#milestone-38バージョンとアップグレード)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。`sdk/go` と `spec/sdk-contract/` はサーバー本体とディレクトリが分離しているため並行しやすい。全 CLI を含む横断の `reason` 一致は [Milestone 38](#milestone-38バージョンとアップグレード) 完了後に合流して最終確認する。
+* **並行できる Milestone：** [Milestone 32](#milestone-32外部の-jwt)、[Milestone 36](#milestone-36dml-のジョブとテーブルの-ttl)、[Milestone 37](#milestone-37マイグレーション)、[Milestone 38](#milestone-38バージョンとアップグレード)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。`spec/sdk-contract/` と代役サーバーはサーバー本体の実行経路と分離しているため並行しやすい。全 CLI を含む横断の `reason` 一致は [Milestone 38](#milestone-38バージョンとアップグレード) 完了後に合流して最終確認する。
 
 **作るもの**
 
-* 公式 SDK（[公式 SDK の契約](design/sdk.ja.md)）。型付き `TenantKey` と単一テナント `fence_token`・`MinWatermark` 指定、静的トークン＋`sha256` および `fence_token` の生成ヘルパー、通常の対話型トランザクション `Transaction`（内部自動キー・任意のコールバック戻り値・`StepResult.RowErrors` 検査による非再試行ロールバック保持・`BeginTx.read_only` 読み取り専用スナップショット対応）と外部冪等キー付き `IdempotentTransaction`（利用者キー必須・`watermark` を含む `CommitTxResult` 返却）の型分離、`ExecuteTx`（`opts.ReadOnly` 読み取り専用一括スナップショット、`ExecuteTxResponse.watermark`、および各 `StepResult` の `RowErrors`・`ReturnedRowIndices` 対応）・`ExecuteCatalogTx`・`ApplyMigration`・`StartJob`・`ControlJob`・`Control` API（サーバー保証の未実行一時エラーでの自動やり直しと、`ErrorInfo` のない通信切断 `UNAVAILABLE`・`UNKNOWN`・`DEADLINE_EXCEEDED` での `Control` / `ControlJob` 非自動やり直しを含む）、Consumer・Queue・Schedule 共通の配信テナント固定トランザクション `msg.Transaction` / `msg.IdempotentTransaction`（`CommitTx.steps` / 末尾 `ExecuteTxRequest.steps` への `ACK ON <target> $receipt` `SqlStep` 自動添付と返却 `results` からの自動添付分除外、`msg.IdempotentTransaction` 内での手動 `NAK` / `DEFER` クライアント側禁止、購読対象名と操作名／`tag` からの `idempotency_fingerprint` 自動導出、および初回 `BeginTx` が `replayed = true` で短絡した配信の決着補完を含む）、最終試行の失敗コールバック（`2 <= threshold <= max_deliver` 検査付き）、3 値状態（未指定 / `NULL` / 値）の名前付きパラメータマップ（非 `Nullable` コレクションへの言語 `nil` スライス／マップの空値正規化と `Nullable` コレクションの区別を含む）と `unnest` 用 `Array(Struct(...))` 値構築ヘルパー、ページング API、ジョブ完了待機ヘルパー（`Tenant` 指定時はモード ①、省略時はモード ② の非ファンアウト `Query` で `system.jobs` を監視する `WaitJob`）、列名照合と未知の追加列読み飛ばしによる前方互換な型付き `Consume` 復号（任意の単一テナント限定購読オプション対応）、Consumer 自動再接続を含む（`osmia query check` の正規 JSON IR を入力とする型付きコード生成器は [Milestone 40](#milestone-40静的クエリ検証と型付きコード生成) で作る）。高可用性構成での再接続・`min_catalog_version` 伝播は、[Milestone 41](#milestone-41raft-による複製) で確かめる。
-* [SDK の契約テスト](#sdk-の契約テスト)。
-* 公式 SDK の単発無効化待機 `Watch` とデバウンス・自動再接続付きの連続ライブクエリ `WatchQuery`（`WATERMARK_INVALID` 非自動やり直しを含む。[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）。
+* 言語中立の [SDK の契約テスト](#sdk-の契約テスト)（`spec/sdk-contract/`）：[公式 SDK の契約](design/sdk.ja.md)が定める全規則（接続時の `GetServerInfo` 機能レベル検査、`x-osmia-catalog-version` 記憶と全後続 RPC への `x-osmia-min-catalog-version` 自動添付、静的トークンと動的トークン更新コールバック、`idempotency_key` 自動付与、[エラー](design/api.ja.md#エラー)の全行とコード単独フォールバックの自動やり直し／非やり直し、`Query` 初回行送信前やり直しと `64 MiB` 走査打ち切り短ページ・0 行ページの 1 ページ集約／自動反復、`Watch` とデバウンス・自動再接続付き `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）、通常版 `Transaction` と外部冪等キー版 `IdempotentTransaction`、`ExecuteTx`・`ExecuteCatalogTx`・`ApplyMigration`・`StartJob`・`ControlJob`・`WaitJob`・`Control`、3 値パラメータとコレクション空値／`NULL` 正規化、`Extend` ヘルパー、Consumer ランタイムのクレジット制御・`msg.Transaction` / `msg.IdempotentTransaction`・自動リース延長・ハンドラ実行時間上限・最終試行の失敗コールバック・`reason` UTF-8 境界切り詰め・自動再接続・Graceful Shutdown・列名照合と未知追加列読み飛ばし）を網羅する機械可読テストスイート。公式 SDK の実装自体は Go（`osmiadb/osmia-go`）を含めすべて言語別の外部リポジトリ（`osmiadb/osmia-<言語>`）で行い、このリポジトリの `test/harness` や適合テストはどの SDK にも依存しない。
+* `--in-memory` 用の `osmia.v1.TestService` 境界注入拡張と、独立した代役サーバー（`osmia-sdk-testserver`）：本物の `osmia --in-memory` 上で `64 MiB` データを流さずに短ページ／0 行打ち切りページや任意の配信リース失効を決定論的に起こす `TestService` RPC、および `ErrorInfo` なしトランスポート切断・任意の gRPC コード／`reason` 列・ストリーム途中切断・未知フィールド付き応答を台本どおりに返す単体バイナリ。
+* 外部 SDK リポジトリ向けのリリース仕様バンドル（`osmia-sdk-spec`）：`tools/defgen -export` が出力する `osmia-spec.json`、`proto/osmia/v1`、`spec/sdk-contract/`、および各 OS/Arch 向けの `osmia` と `osmia-sdk-testserver` バイナリを束ねてリリース成果物として配布する仕組み。
 
 **完了の条件**
 
-* SDK の契約テストが通る。やり直す場合と、やり直さない場合を、エラーの表（[エラー](design/api.ja.md#エラー)）のすべての行について確かめる。
-* 検証ハーネスに、公式 SDK を使う負荷を加える。自動のやり直しと、自動の冪等キーの下で、TX-6 が成り立つ。
-* Consumer ランタイムを使うワーカー（`msg.Transaction` を含む）で、[Milestone 18](#milestone-18consumer-の配信と決着)、[Milestone 25](#milestone-25型付き-stream-と即時-alter-stream)、および [Milestone 28](#milestone-28パーティション横断の非同期-emit) の完了の条件が成り立つ。オンラインの `ALTER STREAM ... ADD COLUMN` 後も古い型のハンドラが列名照合で未知の追加列を読み飛ばして動き続けること、ハンドラ実行時間の上限のうちに処理が続いている間は期限切れによる再配信が起きず上限を超えた処理は延長が止まって再配信されること、および最終試行の失敗コールバックを登録した Consumer で DLQ 移行直前の試行失敗と `TERM` に対してコールバックが呼ばれ補償書き込みと決着が同じトランザクションで確定することを確かめる。
-* 同じ失敗が、gRPC、HTTP/JSON、公式 SDK、CLI で、同じ `reason` に見える（[どの入り口でも同じに見せる](design/errors-and-logs.ja.md#どの入り口でも同じに見せる)）。
+* `spec/sdk-contract/` の全ケースのスキーマ検証と参照検査が通り、[エラー](design/api.ja.md#エラー)の表のすべての行およびコード単独フォールバック規則について、やり直す場合とやり直さない場合の契約ケースが漏れなく揃っていることを自動検査で確かめる。
+* 本物の `osmia --in-memory`（`TestService` 境界注入を含む）と代役サーバー `osmia-sdk-testserver` に対してリファレンス検証ハーネスで `spec/sdk-contract/` のサーバー側台本をすべて実行し、期待どおりの応答列・切断・短ページ／0 行ページ・リース失効が再現されることを確かめる。
+* リリース仕様バンドルが単一コマンドで決定論的に生成でき、`osmia-spec.json`・`proto/osmia/v1`・`spec/sdk-contract/` だけで外部ディレクトリからサーバー内部パッケージを一切参照せずに契約ケースを解釈できることを確かめる。
+* 同じ失敗が、gRPC、HTTP/JSON、CLI で、同じ `reason` に見える（[どの入り口でも同じに見せる](design/errors-and-logs.ja.md#どの入り口でも同じに見せる)）。
 
 ### Milestone 40：静的クエリ検証と型付きコード生成
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 32](#milestone-32外部の-jwt)、[Milestone 37](#milestone-37マイグレーション)、[Milestone 39](#milestone-39公式-sdk) の完了（推移的に [Milestone 23](#milestone-23名前付きパラメータと動的-sql) の名前付きパラメータ・`OPTIONAL`・`ORDER BY SWITCH`・`EXPLAIN.key_ordered`、[Milestone 24](#milestone-24テナント型とパーティション軸の統一) の `CREATE TENANT TYPE`、[Milestone 28](#milestone-28パーティション横断の非同期-emit) の `EMIT ASYNC INTO`、[Milestone 31](#milestone-31認証と権限) のロール・権限、[Milestone 33](#milestone-33実行中のクエリと文の統計) の `tag` と `system.statement_stats`、インメモリのスキーマ宣言ローダ、および公式 SDK と SDK 契約テスト基盤がそろっていること）。
-* **並行できる Milestone：** [Milestone 38](#milestone-38バージョンとアップグレード)、[Milestone 41](#milestone-41raft-による複製)〜[Milestone 44](#milestone-44指標の履歴と-webui)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。変更先が `internal/cli/` と `sdk/go/` に閉じる独立した枝であり、高可用性構成の本線を待たせずに進められる。
+* **開始の前提：** [Milestone 32](#milestone-32外部の-jwt)、[Milestone 37](#milestone-37マイグレーション)、[Milestone 39](#milestone-39公式-sdk) の完了（推移的に [Milestone 23](#milestone-23名前付きパラメータと動的-sql) の名前付きパラメータ・`OPTIONAL`・`ORDER BY SWITCH`・`EXPLAIN.key_ordered`、[Milestone 24](#milestone-24テナント型とパーティション軸の統一) の `CREATE TENANT TYPE`、[Milestone 28](#milestone-28パーティション横断の非同期-emit) の `EMIT ASYNC INTO`、[Milestone 31](#milestone-31認証と権限) のロール・権限、[Milestone 33](#milestone-33実行中のクエリと文の統計) の `tag` と `system.statement_stats`、インメモリのスキーマ宣言ローダ、および SDK 契約テスト基盤がそろっていること）。
+* **並行できる Milestone：** [Milestone 38](#milestone-38バージョンとアップグレード)、[Milestone 41](#milestone-41raft-による複製)〜[Milestone 44](#milestone-44指標の履歴と-webui)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。変更先が `internal/cli/` と文書に閉じる独立した枝であり、高可用性構成の本線を待たせずに進められる。
 
 **作るもの**
 
 * `osmia query check` とクエリマニフェスト（`queries.toml`）：サーバーにもデータディレクトリにも触れないファイル専用コマンドとして `schema.sql` と厳格な TOML マニフェスト（`DisallowUnknownFields`、`[[query]]`・`[[batch_tx]]`（`read_only` 対応）・`[[interactive_tx]]`・`[[catalog_tx]]`・`[[job]]`・`[[job_control]]`・`[[control]]`、`optional_groups`、`[schedule_policy]`）を読み込み、5 つの静的証明（1. 名前付きパラメータと `OPTIONAL` 3 値状態・結果列・名目型の入出力型解決、2. `OPTIONAL` 最小極・最大極の双極 OCC 競合爆発半径・`watchable = true` の `FULL_SCAN_IN_WATCH` と禁止対象・順序決定性検査・残余 `OPTIONAL` 検査、3. `ORDER BY SWITCH` 全分岐のキー順ページング検査、4. Stream 全体購読 Consumer に対する未購読 `EMIT` 検査（自己消費する Queue と Schedule は対象外）、5. `CROSS TENANT [EXCLUDING FENCED]` 構文・`Scope ∩ Role` 直交規則・`JOB` 権限・`GRANT SELECT ON TABLE system.<ビュー名>` を含む `ROLE`・`GRANT`・`TENANT` 最小権限検査）と上限・秘密非混入（EL-1）を検証し、決定論的な正規 JSON IR（`schema_version: 1`。各ステップの `has_row_errors`・`returns_row_indices`、スコープと名目型 `TENANT KEY` 情報、テーブル・Stream・Queue の制約とリンク一覧、Stream・Queue 列スキーマを含む）を出力する（[`osmia query check`](design/cli.ja.md#osmia-query-check)、この Milestone での [`defs/cli.txtpb`](../defs/cli.txtpb) への追加、および[互換性](design/operations.ja.md#互換性)の検査対象への追加を含む）。
-* 公式 Go SDK コード生成器（`sdk/go/cmd/osmiadb-codegen-go`）：`osmia query check --format json` が出力する正規 JSON IR のみを入力とし、`CREATE TYPE` 名目型ごとの区別された型、`TENANT KEY` 名目型との単一化（および `tenant = "none"` 操作での `tenant` 引数省略）、3 値状態（必須・省略可・`NULL` クリア可）と `optional_groups` 構造体、`ORDER BY SWITCH` の閉じたソート列挙型、`[[batch_tx]]`（`read_only = true` の読み取り専用一括ラッパー対応）、`[[interactive_tx]]` の途中ステップ `steps` とコミット同乗 `commit_steps`（コミット時確定列の `RETURNING` 対応、`read_only = false` での通常版と外部冪等キー版の両ラッパー生成および `read_only = true` での読み取り専用ラッパー生成、`replayed = true` 時を含む型付きコミット結果復号、ならびに `name` 非依存の正規化ステップ集合からの `idempotency_fingerprint` 自動設定）を備えたステップハンドル、`has_row_errors`・`returns_row_indices` に応じたステップ結果型（`RowErrors` / `ReturnedRowIndices` の有無分離）、区別された `JobID` 型を返す `[[job]]` ラッパー、`ControlJob` と `Control` を呼び出す `[[job_control]]`・`[[control]]` ラッパー、RPC エラーと `RowError` の双方に適用できる制約・リンク違反判定ヘルパー、列名照合・未知追加列読み飛ばし・単一テナント購読オプションを備えた型付き Stream（Consumer）・Queue・Schedule の `Consume` ラッパー、`watchable = true` クエリの型付き `Watch` / `WatchQuery` ラッパー、および `tag` 自動付与コードを生成する（[静的クエリ検証と型付きコード生成](design/sdk.ja.md#静的クエリ検証と型付きコード生成)）。
+* 型付きコード生成器の正規 JSON IR 契約ケース（`spec/sdk-contract/`）：各言語の公式 SDK リポジトリに置く型付きコード生成器（Go では `osmiadb/osmia-go` の `cmd/osmia-codegen-go`）が `osmia query check --format json` が出力する正規 JSON IR のみを入力として検証できるよう、[静的クエリ検証と型付きコード生成](design/sdk.ja.md#静的クエリ検証と型付きコード生成)の全契約（名目型と `TENANT KEY` 単一化・`tenant = "none"` 引数省略、3 値パラメータ・`optional_groups`・`Nullable` コレクション、`ORDER BY SWITCH` 分岐・ページング・`watchable = true` の `Watch` / `WatchQuery`、`[[batch_tx]]`・`[[interactive_tx]]` の `steps` / `commit_steps` と `read_only` 分離および `idempotency_fingerprint` 用正規化ステップ集合、`has_row_errors`・`returns_row_indices` 別ステップ結果、`[[catalog_tx]]`・`[[job]]`・`[[job_control]]`・`[[control]]`、制約・リンク違反判定メタデータ、前方互換な型付き `Consume`、および `tag` 自動結線）に対応する基準スキーマ・マニフェスト・正規 JSON IR フィクスチャと実行筋書きを `spec/sdk-contract/` とリリース仕様バンドルに追加する（各言語のコード生成器自体の実装はそれぞれの `osmiadb/osmia-<言語>` リポジトリで行う）。
 * 公式の AI Agent Skill と、アプリケーションの設計パターン集。AI Agent Skill の文・関数・システムビューの一覧は、定義ファイルから生成する。設計パターン集は、仕様の約束と分けた利用者向けの文書とする。どちらの SQL の例も、文書の検査で確かめる。中身は、この Milestone を計画するときに決める（[マイグレーション](design/migrations.ja.md)、[公式 SDK の契約](design/sdk.ja.md)）。
 
 **完了の条件**
 
 * 5 つの静的証明のすべてについて、違反マニフェスト（曖昧なパラメータ型、`OPTIONAL` 最小極での `FULL_SCAN_IN_RW_TX`、最大極での `WIDE_BITMAP_CONFLICT_IN_RW_TX`、テーブル上の `UNINDEXED_OPTIONAL_PREDICATE`、`ORDER BY SWITCH` の一部ソート分岐だけの非キー順ページング、未購読 Stream への `EMIT`、`ROLE`・`GRANT`・`tenant_scoped` 違反、識別子衝突、上限超過）がすべてエラーコードと位置付きで収集・拒否され、リテラル値がエラー文面に一切漏れない（EL-1）こと、および明示オプトイン指定時に `opt_ins` へ記録されて通過することを確かめる。
 * 同じ入力から `osmia query check --format json` が出力する正規 JSON IR がバイト単位で決定論的であり、互換性の検査に記録される。
-* `osmiadb-codegen-go` が生成したコードを用いて `osmia --in-memory` に対して検索（`OPTIONAL` 3 値フィルタ＋`ORDER BY SWITCH` 全分岐の前後ページング）、PATCH 部分 `UPDATE`（全項目省略を含む）、DML＋`EMIT`＋`ACK` トランザクション、およびオンライン `ALTER STREAM ADD COLUMN` 前後の型付き `Consume` を実行し、自動付与された `tag` と正規化された `$<名前>` 付き `statement` が `system.statement_stats` と `TX_CONFLICT` の `metadata` に 1 対 1 で記録されることを `spec/sdk-contract/` と結合テストで確かめる。
+* 基準マニフェストから `osmia query check --format json` が出力した正規 JSON IR の各操作（`OPTIONAL` 3 値フィルタ＋`ORDER BY SWITCH` 全分岐の前後ページング、PATCH 部分 `UPDATE`、DML＋`EMIT`＋`ACK` トランザクション、およびオンライン `ALTER STREAM ADD COLUMN` 前後の `Consume`）を `osmia --in-memory` に対して実行し、IR 上の操作 `name` を `tag` に設定したリクエストと正規化された `$<名前>` 付き `statement` が `system.statement_stats` と `TX_CONFLICT` の `metadata` に 1 対 1 で記録され、入出力列・パラメータ・制約メタデータが実行結果と完全一致することを確かめる。
 * AI Agent Skill と設計パターン集のすべての SQL の例が、文書の検査（`tools/doccheck -sql`）を通る。
 
 ## 段階 8：高可用性と水平スケール
@@ -1764,7 +1764,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 38](#milestone-38バージョンとアップグレード)、[Milestone 39](#milestone-39公式-sdk) の完了（単一ノードのすべての機能、アップグレード、公式 SDK がそろっていること）。
+* **開始の前提：** [Milestone 38](#milestone-38バージョンとアップグレード)、[Milestone 39](#milestone-39公式-sdk) の完了（単一ノードのすべての機能、アップグレード、SDK 契約テスト基盤がそろっていること）。
 * **並行できる Milestone：** [Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)（本線はこれ以後直列に進める）。
 
 **作るもの**
@@ -1775,7 +1775,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 * クライアントからの接続、API / Router 層による透過プロキシ、リーダーの交代（[クライアントからの接続](design/high-availability.ja.md#クライアントからの接続)、[リーダーが替わるとき](design/high-availability.ja.md#リーダーが替わるとき)）。
 * 読み取りの一貫性、フォロワー／Read-only Learner による `ReadIndex` 読み取り（単一シャード `Query`、ならびに `read_only = true` の読み取り専用 `ExecuteTx` と `Transaction`）、単一 Global Shard から全ノードの `RefKV`（および `RefCommitHistory` `128 MiB`）への `SHARED` テーブル差分投影（値ファイル解決済み論理 `RefSnapshot` と `RefDelta` `128 MiB` リング、`RefReadIndex(min_catalog_version)`、Adjudicator ロック外のテナント別世代付き単調 `inflight_ref_ticket` と当該テナントの全スナップショット開始点におけるチケット完了待ちおよび混合読み取りの同時存在確認、対話型 `Transaction` の `local_ref_floor` 先行記録と全参照 `SHARED` テーブルに対する `(local_ref_floor, g_fix]` 無更新検証、24 時間全ノード状態照合での `ref_digest` LtHash 検証）、全シャード別リーダー監視指標への `shard_id` ラベル付与とノード共有メモリプール管理、遅れたフォロワー／Learner 向けのチェックポイント済み Raft ログ保持上限（`min(4 GiB, 1 時間)`、`InstallSnapshot` フォールバック、`osmia_wal_retained_bytes`、`osmia_raft_peer_lag_bytes`）、フォロワー／Read-only Learner 上の `Watch`（担当シャード・Meta Shard・Global Shard リーダー疎通喪失時の `LEADER_UNAVAILABLE` 即時切断と `InstallSnapshot` / `RefSnapshot` 適用時の安全側 `WATCH_STATE_CHANGED` 完了を含む）、単一テナント限定および複数シャード横断 `Consume`（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)、[`SHARED` テーブルの参照投影（`RefKV`）](design/architecture.ja.md#shared-テーブルの参照投影refkv)、[メンバー変更とリーダー移譲](design/high-availability.ja.md#メンバー変更とリーダー移譲)）。
 * シャードリーダーが行うバックアップ送信と、**LtHash**（Lattice Hash）を用いたシャードごとの状態の照合（KV Store と Stream Store の論理の要約、`.cpart` のチェックサムの全数検査、および列投影と KV Store の行の照合の、並列の物理スクラブと順不同の集約、ならびに検証ハーネスの再生の照合との統一）（[バックアップとアップグレード](design/high-availability.ja.md#バックアップとアップグレード)、[バックアップ・復旧・チェックポイント統一](design/architecture.ja.md#バックアップ復旧チェックポイント統一)、[状態の照合](design/high-availability.ja.md#状態の照合)、[Raft の Journal](design/architecture.ja.md#raft-の-journal)）。
-* 公式 SDK の `min_catalog_version` 伝播（[接続・認証・機能レベル](design/sdk.ja.md#接続認証機能レベル)）。
+* ノードをまたぐ `x-osmia-catalog-version` 応答ヘッダと `x-osmia-min-catalog-version` 待機バリアによる DDL の Read-Your-Writes 伝播（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)、[接続・認証・機能レベル](design/sdk.ja.md#接続認証機能レベル)）、および高可用性構成（リーダー移譲・フォロワー接続・ノード停止）向けの `spec/sdk-contract/` 筋書き追加。
 * クラスタとシャードの状態（[`system.cluster`](design/system-views.ja.md#systemcluster)、[`system.shards`](design/system-views.ja.md#systemshards)）。
 
 **完了の条件**
@@ -1809,7 +1809,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 * SH-2 の照合を始める。
 * 単一ノードから 3 台へ、3 台から 6 台へ、負荷を流したまま移り、シャードを自動移動・分割しても不変条件が破れない。
 * 負荷を流したまま特定テナントを `PIN TENANT` で専用シャードへ切り出し（および `UNPIN TENANT` で Stream の `segment_id` 再採番・Columnar `.cpart` 無衝突合流を伴って戻し）、データ・非同期 Outbox の順序と重複排除（EV-11）・`system.tenant_stats` の統計行の欠損や二重計上が起きず、`FENCE TENANT` 中のテナントの遮断状態（TN-4）もシャード分割・移動・`PIN TENANT`・`UNPIN TENANT` をまたいで保たれる。
-* 負荷を流したまま、1 台ずつアップグレードする。公式 SDK を使うトランザクションと `Query` は、すべて成功する。
+* 負荷を流したまま、1 台ずつアップグレードする。[公式 SDK の契約](design/sdk.ja.md#自動やり直しと冪等性)に従う冪等キー付きやり直しを行うクライアントのトランザクションと `Query` は、すべて成功する。
 * 高可用性構成のシャード別バックアップから復元した DB が、単一ノード構成で起動する。
 * 新しいノードを足してシャードを自動退避してから、破損で止まったノードを外す。コミットしたデータを失わない。
 * 場面：シャード移動・分割および `PIN TENANT` / `UNPIN TENANT` の途中（Meta Shard `handoff_id` 登録後から移動元永続フェンス確定・隔離ステージング・Meta Shard `epoch` 条件付き切替までの各窓を含む）でのリーダーや調整役の停止・一時停止と Meta Shard 決定レコードからの無汚染回復（SH-2、TX-1、OP-2）、ならびに `UNPIN TENANT` での移動先ハード上限超過時の安全な巻き戻しと自動退避リング上限への切り詰め。全テナント横断および単一テナントの DML ジョブ実行中の自動シャード分割・`PIN TENANT`・`UNPIN TENANT` による `tenant_job`（未完了および保持期間内の終了記録）・`job_progress`・`table_job_lease`（移動元の解放を含む）の引き継ぎと JB-1 維持。古い `epoch` 宛て内部転送の拒否と入口ノードによる自動再転送。追いつく前のノードの停止。過半数を割る削除とノード上限超過の拒否。過半数を失った後のバックアップからの復旧。
@@ -1830,7 +1830,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 **完了の条件**
 
 * 配布の手順の仕様を、メンテナーが承認している。
-* Kubernetes の手順で、単一ノード構成と 3 台の高可用性構成を作り、`osmia ready` が準備完了を返すことを確かめる。高可用性構成では、イメージのタグだけを替えて 1 台ずつアップグレードでき、負荷を流したまま公式 SDK のトランザクションが成功する。
+* Kubernetes の手順で、単一ノード構成と 3 台の高可用性構成を作り、`osmia ready` が準備完了を返すことを確かめる。高可用性構成では、イメージのタグだけを替えて 1 台ずつアップグレードでき、負荷を流したまま[公式 SDK の契約](design/sdk.ja.md#自動やり直しと冪等性)に従う冪等キー付きやり直しを行うクライアントのトランザクションが成功する。
 * ほかの手順は、手順の仕様が定める方法で確かめる。
 
 ## 段階 9：クライアントと観測 UI
@@ -1841,7 +1841,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 42](#milestone-42メンバー変更と復旧) の完了（クラスタとシャードを含むすべてのシステムビュー、権限、ディスク空き制御、公式 SDK がそろっていること）。
+* **開始の前提：** [Milestone 42](#milestone-42メンバー変更と復旧) の完了（クラスタとシャードを含むすべてのシステムビュー、権限、ディスク空き制御がそろっていること）。
 * **並行できる Milestone：** [Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。
 
 **作るもの**

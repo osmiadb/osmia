@@ -1,7 +1,7 @@
 package server
 
 import (
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // tenantKey returns the tenant of a request with the tenant ID id of the

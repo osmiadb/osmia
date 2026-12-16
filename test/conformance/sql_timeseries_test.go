@@ -10,7 +10,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // instant returns the TIMESTAMP value of the RFC 3339 text s.

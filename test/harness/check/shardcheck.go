@@ -62,11 +62,12 @@ func isShardStreamKey(key []byte) bool {
 }
 
 // outboxKeyParty returns the party of key, a key of EMIT ASYNC INTO, whose
-// shard holds it: the sender of an outbox_meta key of a sender and of an
-// outbox_payload key, and the receiver of an inbox_dedup and a
-// retired_dedup key. shard is true for an outbox_meta key of the state of
-// the delivery on the shard, which each shard but the Meta Shard can hold.
-// ok is false when key is no key of EMIT ASYNC INTO.
+// shard holds it: the sender of an outbox_meta key of a sender, of a key of
+// a group by its age or by its receiver, and of an outbox_payload key, and
+// the receiver of an inbox_dedup and a retired_dedup key. shard is true for
+// the other outbox_meta keys of the state of the delivery on the shard,
+// which each shard but the Meta Shard can hold. ok is false when key is no
+// key of EMIT ASYNC INTO.
 func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err error) {
 	kind, found := keys.KindOf(key)
 	if !found {
@@ -78,11 +79,13 @@ func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err erro
 		if err != nil {
 			return keyspace.Tenant{}, false, true, err
 		}
-		if byte(k.Kind) >= byte(keyspace.OutboxShardStats) {
-			return keyspace.Tenant{}, true, true, nil
-		}
-		if k.Kind == keyspace.OutboxDestStats {
+		switch k.Kind {
+		case keyspace.OutboxDestStats:
 			return keyspace.NoTenant(), false, true, nil
+		case keyspace.OutboxShardStats, keyspace.OutboxHourRefCount, keyspace.OutboxPendingRetire:
+			return keyspace.Tenant{}, true, true, nil
+		case keyspace.OutboxSenderStats, keyspace.OutboxGroupStats, keyspace.OutboxEntryKind, keyspace.OutboxSenderHourCount,
+			keyspace.OutboxGroupAge, keyspace.OutboxDestIndex:
 		}
 		return k.Group.Src, false, true, nil
 	case keys.OutboxPayload:
@@ -101,7 +104,7 @@ func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err erro
 // checkOutboxPlacement returns the violations of SH-1 of key, a key of
 // EMIT ASYNC INTO on the shard shardID: the keys of a tenant are on the
 // Data Shard of the tenant, the keys with no tenant on the Global Shard,
-// and the keys of the state of the delivery on any shard but the Meta
+// and the other keys of the state of the delivery on any shard but the Meta
 // Shard.
 func checkOutboxPlacement(sm shardmap.Map, shardID string, key []byte, where string) []history.Violation {
 	party, shard, ok, err := outboxKeyParty(key)

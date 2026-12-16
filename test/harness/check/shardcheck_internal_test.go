@@ -332,9 +332,11 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 
 // The keys of EMIT ASYNC INTO are on the shard of their party: the keys of a
 // sender tenant and of a receiver tenant on the Data Shard of the tenant,
-// and the keys with no tenant on the Global Shard. The keys of the state of
-// the delivery are on any shard but the Meta Shard, under the same bytes on
-// each, so the merge of the shards takes them as no collision.
+// and the keys with no tenant on the Global Shard. The keys of a group by
+// its age and by its receiver are on the shard of its sender. The other
+// keys of the state of the delivery are on any shard but the Meta Shard,
+// under the same bytes on each, so the merge of the shards takes them as no
+// collision.
 func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 	sm := shardmap.Default()
 	smBytes, err := shardmap.Marshal(sm)
@@ -374,6 +376,8 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 		must(keyspace.InboxDedupEventKey(sender, [16]byte{1})),
 		must(keyspace.InboxDedupCutoffKey(sender, 0, shardmap.GlobalID)),
 		must(keyspace.RetiredDedupKey(5, sender, [16]byte{1})),
+		must(keyspace.OutboxGroupAgeKey(10, toGlobal)),
+		must(keyspace.OutboxDestIndexKey(toGlobal)),
 	}
 	globalKeys := []string{
 		must(keyspace.OutboxSenderStatsKey(none)),
@@ -382,12 +386,12 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 		must(keyspace.OutboxPayloadKey(5, fromGlobal, pos)),
 		must(keyspace.InboxDedupEventKey(none, [16]byte{1})),
 		must(keyspace.RetiredDedupKey(5, none, [16]byte{1})),
+		must(keyspace.OutboxGroupAgeKey(10, fromGlobal)),
+		must(keyspace.OutboxDestIndexKey(fromGlobal)),
 	}
 	shardKeys := []string{
 		string(keyspace.OutboxShardStatsKey()),
-		must(keyspace.OutboxGroupAgeKey(10, toGlobal)),
 		string(keyspace.OutboxHourRefKey(5)),
-		must(keyspace.OutboxDestIndexKey(toGlobal)),
 		must(keyspace.OutboxPendingRetireKey(none, 9)),
 	}
 	honest := layers()

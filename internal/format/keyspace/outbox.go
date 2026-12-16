@@ -1041,22 +1041,29 @@ func DecodeOutboxPayload(value []byte) (OutboxPayload, error) {
 	if cols := msg.GetPayload(); len(cols) > 0 {
 		p.Columns = cols
 	}
-	if hs := msg.GetHeaders(); len(hs) > 0 {
+	// The checks that need no memory run first, so a refused value costs
+	// little more than its message.
+	hs, ids := msg.GetHeaders(), msg.GetCausedBy()
+	for i := 1; i < len(hs); i++ {
+		if hs[i-1].GetName() >= hs[i].GetName() {
+			return OutboxPayload{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: its header %d is not after the header before it in the order of their names", i)
+		}
+	}
+	for i, id := range ids {
+		if len(id) != 16 {
+			return OutboxPayload{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: its causing event %d has an ID of %d bytes, want 16", i, len(id))
+		}
+	}
+	if len(hs) > 0 {
 		p.Headers = make([]OutboxHeader, len(hs))
 		for i, h := range hs {
-			if i > 0 && hs[i-1].GetName() >= h.GetName() {
-				return OutboxPayload{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: its header %d is not after the header before it in the order of their names", i)
-			}
 			p.Headers[i] = OutboxHeader{Name: h.GetName(), Value: h.GetValue()}
 		}
 	}
-	if ids := msg.GetCausedBy(); len(ids) > 0 {
+	if len(ids) > 0 {
 		seen := make(map[[16]byte]bool, len(ids))
 		p.CausedBy = make([][16]byte, len(ids))
 		for i, id := range ids {
-			if len(id) != 16 {
-				return OutboxPayload{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: its causing event %d has an ID of %d bytes, want 16", i, len(id))
-			}
 			p.CausedBy[i] = [16]byte(id)
 			if seen[p.CausedBy[i]] {
 				return OutboxPayload{}, fmt.Errorf("decode an event of EMIT ASYNC INTO: its causing event %d is there twice", i)

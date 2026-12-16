@@ -446,6 +446,14 @@ func TestOutboxProtoValuesSkipUnknownFields(t *testing.T) {
 	}
 }
 
+// outboxPayloadOfEmptyHeaders returns a refused payload of many headers of
+// no byte, which take the most memory for each byte of the input.
+func outboxPayloadOfEmptyHeaders() []byte {
+	v := append([]byte{0x0a, 0x10}, make([]byte, 16)...) // event_id
+	v = append(v, 0x22, 0x01, 'g')                       // origin_shard_id
+	return append(v, bytes.Repeat([]byte{0x32, 0x00}, 650)...)
+}
+
 // checkStableOutboxValue checks that the encoding of v, which a decoder
 // returned, decodes to v, and encodes to the same bytes again.
 func checkStableOutboxValue[T any](t *testing.T, what string, v T, encode func(T) ([]byte, error), decode func([]byte) (T, error)) {
@@ -607,6 +615,7 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 		f.Add(v)
 	}
 	f.Add(outboxPayloadWithHeaderField())
+	f.Add(outboxPayloadOfEmptyHeaders())
 	f.Fuzz(func(t *testing.T, data []byte) {
 		n := len(data)
 		{

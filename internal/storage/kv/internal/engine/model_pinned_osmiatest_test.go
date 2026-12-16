@@ -63,8 +63,7 @@ func TestTwoRunsWithMovedMemtablesMakeTheSameDisk(t *testing.T) {
 // list to an engine that moves no pinned memtable. The check after a call
 // finds their memory above the limit.
 func TestTheModelTestFindsAnEngineThatKeepsItsPinnedMemtablesInMemory(t *testing.T) {
-	engine.SetNoMove(true)
-	t.Cleanup(func() { engine.SetNoMove(false) })
+	engine.SetNoMove(t)
 	err := kvtest.Run(openStore(pinnedModelFixed(0)), vfs.NewMem(), modelOptions(modelSeeds[0], modelOps))
 	if err == nil || !strings.Contains(err.Error(), "above the limit") {
 		t.Fatalf("the model test of the engine with the defect returned %v, want the memory above the limit", err)

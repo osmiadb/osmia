@@ -148,12 +148,9 @@ var defaultRules = Rules{
 			MayUse: []string{
 				"node",
 				"queryprocessor",
-				"queryprocessor/sql/bind",
-				"queryprocessor/sql/exec",
 				"queryprocessor/types",
 				"process/config",
 				"process/halt",
-				"format/logentry",
 				"queryprocessor/types/decimal",
 				"queryprocessor/types/jsonvalue",
 				"queryprocessor/types/numeric",

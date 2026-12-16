@@ -2,6 +2,24 @@
 
 package engine
 
+import (
+	"sync/atomic"
+	"testing"
+)
+
+// setHook stores fn, which is not nil, in h until the end of the test t.
+func setHook[F any](t testing.TB, h *atomic.Pointer[F], fn F) {
+	h.Store(&fn)
+	t.Cleanup(func() { h.Store(nil) })
+}
+
+// withAtomicDefect turns on the deliberate defect at on for the rest of the
+// test t.
+func withAtomicDefect(t testing.TB, on *atomic.Bool) {
+	on.Store(true)
+	t.Cleanup(func() { on.Store(false) })
+}
+
 // SetDropDeleteMarks turns on or off the deliberate defect that makes the
 // flush drop every delete mark.
 func SetDropDeleteMarks(on bool) { dropDeleteMarks = on }
@@ -19,13 +37,13 @@ type MergeCounts struct {
 }
 
 // SetOnStep sets the function that gets the counts of each merge and
-// push-down, or none when fn is nil.
-func SetOnStep(fn func(MergeCounts)) {
+// push-down until the end of the test t, or none when fn is nil.
+func SetOnStep(t testing.TB, fn func(MergeCounts)) {
 	if fn == nil {
-		onStep = nil
+		onStep.Store(nil)
 		return
 	}
-	onStep = func(s mergeStats) {
+	setHook(t, &onStep, func(s mergeStats) {
 		fn(MergeCounts{
 			Kind: s.kind.String(), From: s.from, To: s.to,
 			ReadFrom: s.readFrom, ReadTo: s.readTo, Moved: s.moved, Written: s.written,
@@ -35,7 +53,7 @@ func SetOnStep(fn func(MergeCounts)) {
 			Shadowed: s.shadowed, MarksDropped: s.marksDropped,
 			CutSize: s.cuts[cutSize], CutOverlap: s.cuts[cutOverlap], CutGap: s.cuts[cutGap],
 		})
-	}
+	})
 }
 
 // SetMoveIgnoresOverlap turns on or off the deliberate defect that moves a
@@ -61,21 +79,21 @@ type RewriteCounts struct {
 	CutSize, CutOverlap, CutGap           int
 }
 
-// SetOnRewrite sets the function that gets the counts of each rewrite, or
-// none when fn is nil.
-func SetOnRewrite(fn func(RewriteCounts)) {
+// SetOnRewrite sets the function that gets the counts of each rewrite until
+// the end of the test t, or none when fn is nil.
+func SetOnRewrite(t testing.TB, fn func(RewriteCounts)) {
 	if fn == nil {
-		onRewrite = nil
+		onRewrite.Store(nil)
 		return
 	}
-	onRewrite = func(s rewriteStats) {
+	setHook(t, &onRewrite, func(s rewriteStats) {
 		fn(RewriteCounts{
 			Row: s.row, Level: s.at.level,
 			Read: s.read, Written: s.written, NewFiles: s.newFiles,
 			ItemsRead: s.itemsRead, ItemsWritten: s.itemsWritten, MarksDropped: s.marksDropped,
 			CutSize: s.cuts[cutSize], CutOverlap: s.cuts[cutOverlap], CutGap: s.cuts[cutGap],
 		})
-	}
+	})
 }
 
 // SetRewriteAsLevel turns on or off the deliberate defect that takes the
@@ -108,29 +126,30 @@ type ValueCounts struct {
 }
 
 // SetOnValue sets the function that gets the counts of each rewrite of a
-// value file, or none when fn is nil.
-func SetOnValue(fn func(ValueCounts)) {
+// value file until the end of the test t, or none when fn is nil.
+func SetOnValue(t testing.TB, fn func(ValueCounts)) {
 	if fn == nil {
-		onValue = nil
+		onValue.Store(nil)
 		return
 	}
-	onValue = func(s valueStats) {
+	setHook(t, &onValue, func(s valueStats) {
 		fn(ValueCounts{
 			Row: s.row, Outcome: s.outcome.String(),
 			Checked: s.checked, Live: s.live, LiveBytes: s.liveBytes,
 			Read: s.read, Written: s.written,
 		})
-	}
+	})
 }
 
 // SetOnSplit sets the function that gets the number of the new value files
-// of each merge and push-down, or none when fn is nil.
-func SetOnSplit(fn func(newValueFiles int)) {
+// of each merge and push-down until the end of the test t, or none when fn
+// is nil.
+func SetOnSplit(t testing.TB, fn func(newValueFiles int)) {
 	if fn == nil {
-		onStep = nil
+		onStep.Store(nil)
 		return
 	}
-	onStep = func(s mergeStats) { fn(s.newValueFiles) }
+	setHook(t, &onStep, func(s mergeStats) { fn(s.newValueFiles) })
 }
 
 // SetMergeKeepsOlder turns on or off the deliberate defect that makes a

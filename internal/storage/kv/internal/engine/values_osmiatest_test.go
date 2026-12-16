@@ -264,8 +264,7 @@ func valueFilesBound(t *testing.T) (string, error) {
 	c := o.Clock.(*TestClock)
 	e := mustOpen(t, o)
 	rows := map[int]int{}
-	onValue = func(s valueStats) { rows[s.row]++ }
-	t.Cleanup(func() { onValue = nil })
+	setHook(t, &onValue, func(s valueStats) { rows[s.row]++ })
 	rng := rand.New(rand.NewPCG(5, 6))
 	half := uint64(f.ValueSplitMin / 2)
 	most := 0

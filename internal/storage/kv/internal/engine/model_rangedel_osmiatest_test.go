@@ -32,8 +32,7 @@ func countRewrites(rows map[int]int, errs *[]error) func(engine.RewriteCounts) {
 func TestTheListsOfTheRewritesReachEachRow(t *testing.T) {
 	rows := map[int]int{}
 	var errs []error
-	engine.SetOnRewrite(countRewrites(rows, &errs))
-	t.Cleanup(func() { engine.SetOnRewrite(nil) })
+	engine.SetOnRewrite(t, countRewrites(rows, &errs))
 	for _, seed := range rewriteSeeds {
 		if err := kvtest.Run(openStore(rewriteModelFixed()), vfs.NewMem(), modelOptions(seed, modelOps)); err != nil {
 			t.Fatal(err)
@@ -71,9 +70,9 @@ func TestTheEngineWithRewritesMatchesTheModelAfterAStop(t *testing.T) {
 		if i == len(rewriteStopSeeds)-1 {
 			f = mergeRewriteModelFixed()
 		}
-		engine.SetOnRewrite(countRewrites(rows, &errs))
+		engine.SetOnRewrite(t, countRewrites(rows, &errs))
 		r, err := kvtest.Record(openStore(f), modelOptions(seed, stopOps))
-		engine.SetOnRewrite(nil)
+		engine.SetOnRewrite(t, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

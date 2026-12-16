@@ -13,7 +13,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
 )
@@ -81,7 +80,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	if err != nil {
 		return err
 	}
-	w, err := n.Subscribe(ctx, init.GetTarget(), tn, logentry.LSN(minVer))
+	w, err := n.Subscribe(ctx, init.GetTarget(), tn, node.LSN(minVer))
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			return cause
@@ -204,7 +203,7 @@ func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
 	}
 	if d.HasTick {
 		trigger := "cron"
-		if d.Trigger == logentry.TickManual {
+		if d.Trigger == node.TickManual {
 			trigger = "manual"
 		}
 		m.ScheduledAt, m.Trigger = timestamppb.New(d.ScheduledAt), &trigger

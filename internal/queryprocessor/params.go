@@ -16,7 +16,20 @@ import (
 
 // ParamMap holds the named parameters of a request: the slot of each
 // '$<name>' that the request sends, by its name.
-type ParamMap map[string]bind.ParamSlot
+type ParamMap map[string]ParamSlot
+
+// ParamSlot is the slot of one named parameter of a request: its state, and
+// its value when the state is ParamValue.
+type ParamSlot = bind.ParamSlot
+
+// The states of a ParamSlot that a request sends. A request omits a
+// parameter by leaving its name out of the ParamMap.
+const (
+	// ParamNull is a parameter that the request sends as NULL.
+	ParamNull = bind.ParamNull
+	// ParamValue is a parameter that the request sends with a value.
+	ParamValue = bind.ParamValue
+)
 
 // namedParams checks the named parameters m of a request against the named
 // parameters t of its statement, and returns the value of each parameter by

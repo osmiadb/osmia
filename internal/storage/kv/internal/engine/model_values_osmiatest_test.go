@@ -25,15 +25,11 @@ type valueTotals struct {
 // ends.
 func countValues(t *testing.T, v *valueTotals) {
 	v.rows, v.outcomes = map[int]int{}, map[string]int{}
-	engine.SetOnValue(func(c engine.ValueCounts) {
+	engine.SetOnValue(t, func(c engine.ValueCounts) {
 		v.rows[c.Row]++
 		v.outcomes[c.Outcome]++
 	})
-	engine.SetOnSplit(func(n int) { v.splits += n })
-	t.Cleanup(func() {
-		engine.SetOnValue(nil)
-		engine.SetOnSplit(nil)
-	})
+	engine.SetOnSplit(t, func(n int) { v.splits += n })
 }
 
 // TestTheListsOfTheValueFilesReachEachRowAndOutcome runs the lists of the

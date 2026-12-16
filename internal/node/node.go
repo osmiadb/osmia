@@ -198,6 +198,13 @@ const (
 	ShardsDir = "shards"
 )
 
+// LSN is the position of an entry in the log of a shard. A catalog version
+// and the version of a subscription are LSNs.
+type LSN = logentry.LSN
+
+// TickManual is the trigger of a tick that TRIGGER SCHEDULE emits.
+const TickManual = logentry.TickManual
+
 // AllShardIDs returns the canonical 10 shard IDs of a node in deterministic
 // order: "meta", "global", "shard_1".."shard_8".
 func AllShardIDs() []string {

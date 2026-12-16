@@ -6,7 +6,21 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 )
+
+// Result is the result of one statement: its count, and the rows that it
+// returns.
+type Result = exec.Result
+
+// Column is a column of the rows of a result.
+type Column = exec.Column
+
+// Rows receives the rows of a query as the executor makes them.
+type Rows = exec.Rows
+
+// PageTokens holds the pagination tokens of a paginated query.
+type PageTokens = exec.PageTokens
 
 // AtStep returns err, the error of the statement at index step of its batch,
 // with the number of the statement in the metadata. The error of the list

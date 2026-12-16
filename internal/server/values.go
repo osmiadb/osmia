@@ -16,8 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
@@ -62,7 +60,7 @@ func params(vs map[string]*osmiav1.Value, where string) (queryprocessor.ParamMap
 		}
 		v := vs[name]
 		if _, ok := v.GetKind().(*osmiav1.Value_Null); ok {
-			out[name] = bind.ParamSlot{State: bind.ParamNull, Value: types.Null()}
+			out[name] = queryprocessor.ParamSlot{State: queryprocessor.ParamNull, Value: types.Null()}
 			continue
 		}
 		x, err := fromProto(v, 0)
@@ -73,7 +71,7 @@ func params(vs map[string]*osmiav1.Value, where string) (queryprocessor.ParamMap
 		if err != nil {
 			return nil, err
 		}
-		out[name] = bind.ParamSlot{State: bind.ParamValue, Value: x}
+		out[name] = queryprocessor.ParamSlot{State: queryprocessor.ParamValue, Value: x}
 	}
 	return out, nil
 }
@@ -339,7 +337,7 @@ func value(v types.Value, t types.Type) *osmiav1.Value {
 }
 
 // resultColumns returns the columns of a result as columns of osmia.v1.
-func resultColumns(cols []exec.Column) []*osmiav1.Column {
+func resultColumns(cols []queryprocessor.Column) []*osmiav1.Column {
 	if cols == nil {
 		return nil
 	}
@@ -352,7 +350,7 @@ func resultColumns(cols []exec.Column) []*osmiav1.Column {
 
 // row returns the values of one row, whose columns are cols, as a row of
 // osmia.v1.
-func row(values []types.Value, cols []exec.Column) *osmiav1.Row {
+func row(values []types.Value, cols []queryprocessor.Column) *osmiav1.Row {
 	r := &osmiav1.Row{Values: make([]*osmiav1.Value, len(values))}
 	for i, v := range values {
 		r.Values[i] = value(v, cols[i].Type)
@@ -362,7 +360,7 @@ func row(values []types.Value, cols []exec.Column) *osmiav1.Row {
 
 // stepResult returns the result of one statement of a batch as a StepResult
 // of osmia.v1.
-func stepResult(res exec.Result) *osmiav1.StepResult {
+func stepResult(res queryprocessor.Result) *osmiav1.StepResult {
 	out := &osmiav1.StepResult{
 		Count:         res.Count,
 		NextPageToken: res.NextPageToken,

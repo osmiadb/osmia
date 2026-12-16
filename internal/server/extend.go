@@ -6,7 +6,6 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
 )
@@ -47,7 +46,7 @@ func (s *databaseService) Extend(ctx context.Context, req *osmiav1.ExtendRequest
 	if lease.Tenant, err = requestTenant(ctx, l, req.GetTenant(), "ExtendRequest"); err != nil {
 		return nil, err
 	}
-	if err := n.Extend(ctx, lease, logentry.LSN(minVer)); err != nil {
+	if err := n.Extend(ctx, lease, node.LSN(minVer)); err != nil {
 		return nil, err
 	}
 	return &osmiav1.ExtendResponse{}, nil

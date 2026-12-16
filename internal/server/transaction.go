@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 )
 
 // Transaction runs one interactive transaction over the stream. The client
@@ -174,7 +173,7 @@ func commitSteps(tx *queryprocessor.Interactive, sts []*osmiav1.SqlStep, committ
 		}
 		steps[i] = step
 	}
-	fit := func(rs []exec.Result) error {
+	fit := func(rs []queryprocessor.Result) error {
 		*committed = &osmiav1.CommitTxResult{Results: stepResults(rs)}
 		return fitResponse(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Committed{Committed: *committed}})
 	}

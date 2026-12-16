@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/version"
 )
@@ -132,7 +131,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err != nil {
 		return nil, err
 	}
-	fit := func(rs []exec.Result) error {
+	fit := func(rs []queryprocessor.Result) error {
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
@@ -198,7 +197,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 	if err != nil {
 		return nil, err
 	}
-	fit := func(rs []exec.Result) error {
+	fit := func(rs []queryprocessor.Result) error {
 		res = &osmiav1.ExecuteCatalogTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
@@ -314,7 +313,7 @@ func toSteps(sts []*osmiav1.SqlStep, empty string) ([]queryprocessor.Step, error
 
 // stepResults returns the results rs of the steps of a transaction as a
 // response has them.
-func stepResults(rs []exec.Result) []*osmiav1.StepResult {
+func stepResults(rs []queryprocessor.Result) []*osmiav1.StepResult {
 	out := make([]*osmiav1.StepResult, len(rs))
 	for i, r := range rs {
 		out[i] = stepResult(r)

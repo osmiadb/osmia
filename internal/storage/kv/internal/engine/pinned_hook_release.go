@@ -7,8 +7,14 @@ package engine
 func moveHook(movePoint) {}
 
 // The release build has no deliberate defect of the move. The test-only
-// build has variables in their place.
-const (
-	splitMove = false
-	noMove    = false
+// build has atomic variables in their place.
+var (
+	splitMove never
+	noMove    never
 )
+
+// never is a deliberate defect that the release build does not have.
+type never struct{}
+
+// Load reports false.
+func (never) Load() bool { return false }

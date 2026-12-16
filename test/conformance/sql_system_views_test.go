@@ -274,7 +274,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 
 // crossTenantOnlyViews are the views of the operation of every tenant,
 // which a CROSS TENANT query alone reads.
-var crossTenantOnlyViews = map[systemviews.View]bool{systemviews.TenantFences: true}
+var crossTenantOnlyViews = map[systemviews.View]bool{systemviews.TenantFences: true, systemviews.Outbox: true}
 
 // Each view answers a Query in the modes that its kind takes, and fails
 // with INVALID_REQUEST in the others. A view of the definitions or of the
@@ -320,7 +320,7 @@ func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
 				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
 				systemviews.Queues, systemviews.QueueStats, systemviews.Consumers, systemviews.ConsumerStats, systemviews.Schedules,
 				systemviews.Server, systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants,
-				systemviews.TenantFences,
+				systemviews.TenantFences, systemviews.Outbox,
 			} {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
 				cross := "CROSS TENANT " + sql

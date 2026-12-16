@@ -39,7 +39,8 @@ import (
 // leads every shard. The passes of the Streams skip a shard without a term.
 // When the node leads the shard and is ready again, the watch starts the
 // next term as Lead does, recounts the records of the idempotency keys, and
-// wakes the passes.
+// wakes the passes. The delivery of the outboxes forgets what it kept of the
+// shard at the end and at the start of a term, and the start wakes it.
 //
 // The Query Processors that Lead starts live across the terms: they reach
 // the Adjudicator of the term of their shard through termAdjudicator.
@@ -234,6 +235,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 		sh.proc.EndInProgress(err)
 	}
 	adj.StopWaiting()
+	n.outbox.reset(sh)
 	if derr := n.consumers.detachAll(err); derr != nil {
 		n.stopOnFailure(derr)
 	}
@@ -265,9 +267,11 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 				n.recordFailure(err)
 				return err
 			}
+			n.outbox.reset(sh)
 			n.transitions.wake()
 			n.retirement.wake()
 			n.removal.Wake()
+			n.outbox.wakeRetry()
 		}
 		select {
 		case <-changed:

@@ -226,3 +226,31 @@ func TestATenantFillsTheTenantColumnThatAnInsertLeavesOut(t *testing.T) {
 		t.Errorf("a read of every tenant = %v, want the row of the tenant %v", res.Rows, want)
 	}
 }
+
+// An EMIT fills the column of TENANT KEY that it leaves out with the tenant
+// of its transaction. An EMIT ASYNC INTO takes no tenant from its
+// transaction: its receiver is the value of that column alone, so a row
+// that leaves the column out has NULL in it, and breaks its NOT NULL.
+func TestEmitAsyncTakesNoTenantFromItsTransaction(t *testing.T) {
+	st := rulesState(t)
+	for _, c := range []struct {
+		sql    string
+		failed bool
+	}{
+		{"EMIT INTO ten (k) VALUES (1)", false},
+		{"EMIT ASYNC INTO ten (k) VALUES (1)", true},
+		{"EMIT ASYNC INTO ten (g, k) VALUES ('b', 1)", false},
+	} {
+		b, err := sqlmodel.Bind(st.Catalog(), parse(t, c.sql), nil)
+		if err != nil {
+			t.Fatalf("Bind %q: %v", c.sql, err)
+		}
+		rows, err := sqlmodel.NewTx(st, "a", sqlmodel.TxOptions{}).Emit(b)
+		if err != nil {
+			t.Fatalf("Emit %q: %v", c.sql, err)
+		}
+		if len(rows) != 1 || rows[0].Failed != c.failed {
+			t.Errorf("Emit %q in a transaction of the tenant a = %+v, want one row that fails %t", c.sql, rows, c.failed)
+		}
+	}
+}

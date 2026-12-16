@@ -146,7 +146,7 @@ func openNode(ctx context.Context, d Deps, fsys vfs.FS, reg *metrics.Registry, e
 	n, err := node.Open(node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
-		Executor: ex,
+		Executor: ex, Logger: d.Logger,
 	})
 	if err != nil {
 		if halt.Fatal(err) {

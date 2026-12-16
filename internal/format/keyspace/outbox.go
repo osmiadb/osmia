@@ -390,6 +390,10 @@ func OutboxDestIndexSpan(dst Tenant) (Span, error) {
 	return prefixSpan(key), nil
 }
 
+// OutboxDestIndexAllSpan returns the range of the keys of every group of
+// the shard by its receiver.
+func OutboxDestIndexAllSpan() Span { return prefixSpan(outboxShardKey(outboxDestIndexMark)) }
+
 // OutboxPendingRetireKey returns the key of the events that the receiver dst
 // stored and that the entry at ackLSN removed from the sender.
 func OutboxPendingRetireKey(dst Tenant, ackLSN uint64) ([]byte, error) {

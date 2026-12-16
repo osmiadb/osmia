@@ -820,7 +820,7 @@ func (tx *Tx) rowOfTuple(b *Bound, w *writeBind, tuple []tupleValue) insertRow {
 	if err == nil && failed != 0 {
 		err = &FailError{Fails: r.fails, What: fmt.Sprintf("a row of the insert into the table %d", t.ID)}
 	}
-	if err == nil && tx.tenant != "" && !rowTenantIs(t, r.row, tx.tenant) {
+	if err == nil && tx.tenant != "" && !w.anyTenant && !rowTenantIs(t, r.row, tx.tenant) {
 		err = fmt.Errorf("a row of the table %d has another tenant than the transaction", t.ID)
 	}
 	if err == nil {

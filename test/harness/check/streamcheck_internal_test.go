@@ -52,7 +52,8 @@ type streamHistory struct {
 // index by sequence number, the events that it appends and schedules, with
 // their keys of the scheduled index by event ID, the events of earlier
 // entries that it makes visible, and its other mutations of the Streams
-// after them. leader is its leader time in microseconds, or 0 for an entry
+// after them. outbox are its mutations of the keys of the events of EMIT
+// ASYNC INTO. leader is its leader time in microseconds, or 0 for an entry
 // whose leader time the checks do not read.
 type streamCommit struct {
 	op      int
@@ -61,6 +62,7 @@ type streamCommit struct {
 	sched   []streamEventOf
 	promote []streamEventOf
 	more    []logentry.Mutation
+	outbox  []logentry.Mutation
 	leader  int64
 }
 
@@ -190,7 +192,7 @@ func (h *streamHistory) checker() *TxChecker {
 			c.committed[cm.op] = append(c.committed[cm.op], lsn)
 			c.commitOp[lsn] = cm.op
 		}
-		ch := &entryChanges{}
+		ch := &entryChanges{outbox: cm.outbox}
 		for _, e := range slices.Concat(cm.events, cm.sched) {
 			data, err := logentry.EncodeStreamEvent(e.event)
 			if err != nil {

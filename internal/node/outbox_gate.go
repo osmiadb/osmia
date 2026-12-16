@@ -19,7 +19,9 @@ import (
 // A sender or a receiver is a keyspace.Tenant: NoTenant is the Global Shard
 // as a sender, and the global Streams and Queues as a receiver. Several
 // stops of one sender or one receiver can hold it at one time; its sends
-// start again when the last of them is released.
+// start again when the last of them is released, and the gate then calls
+// its function released, so that the sender tries the groups that the stop
+// held.
 //
 // The groups that a sender keeps in memory to send follow the outbox of the
 // shard. An operation that removes events of the outbox without a send
@@ -39,6 +41,9 @@ type outboxSendGate struct {
 	// channel that closes when it has no send in flight.
 	idle map[gateParty]chan struct{}
 	gen  uint64
+	// released, when it is not nil, is called without mu after the last
+	// stop of a sender or a receiver is released.
+	released func()
 }
 
 // gateParty is a sender (src) or a receiver of the sends of an
@@ -48,8 +53,10 @@ type gateParty struct {
 	src    bool
 }
 
-func newOutboxSendGate() *outboxSendGate {
-	return &outboxSendGate{stopped: map[gateParty]int{}, sending: map[gateParty]int{}, idle: map[gateParty]chan struct{}{}}
+// newOutboxSendGate returns a gate that calls released, when it is not nil,
+// after the last stop of a sender or a receiver is released.
+func newOutboxSendGate(released func()) *outboxSendGate {
+	return &outboxSendGate{stopped: map[gateParty]int{}, sending: map[gateParty]int{}, idle: map[gateParty]chan struct{}{}, released: released}
 }
 
 // begin starts a send of the events of the group g. ok is false when a stop
@@ -91,7 +98,7 @@ func (gt *outboxSendGate) done(p gateParty) {
 
 // stopSource stops the sends of the sender src, and waits until its sends
 // in flight have ended. The caller calls release once to let them start
-// again. When ctx ends first, stopSource stops nothing and returns the
+// again; the release of the last stop of src calls released. When ctx ends first, stopSource stops nothing and returns the
 // error of ctx.
 func (gt *outboxSendGate) stopSource(ctx context.Context, src keyspace.Tenant) (release func(), err error) {
 	return gt.stop(ctx, gateParty{tenant: src, src: true})
@@ -121,9 +128,14 @@ func (gt *outboxSendGate) stop(ctx context.Context, p gateParty) (func(), error)
 	release := func() {
 		once.Do(func() {
 			gt.mu.Lock()
-			defer gt.mu.Unlock()
-			if gt.stopped[p]--; gt.stopped[p] == 0 {
+			gt.stopped[p]--
+			last := gt.stopped[p] == 0
+			if last {
 				delete(gt.stopped, p)
+			}
+			gt.mu.Unlock()
+			if last && gt.released != nil {
+				gt.released()
 			}
 		})
 	}

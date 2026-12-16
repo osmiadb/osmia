@@ -522,8 +522,9 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 // the clock moved to now: it wakes the passes of the transitions of the
 // Streams, which make the scheduled events whose visible_at came visible,
 // delete the events whose max_age passed, and retire the positions that no
-// live event holds, and the steps of the Columnar Store, whose waits are
-// times on the clock. Then it waits until the executor of the node is quiet, so it
+// live event holds, the steps of the Columnar Store, whose waits are
+// times on the clock, and the delivery and the upkeep of the outboxes, whose
+// backoffs it ends. Then it waits until the executor of the node is quiet, so it
 // returns after the entries of each task that had work were applied.
 func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	if n.leader == nil {
@@ -532,6 +533,7 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	n.transitions.wake()
 	n.retirement.wake()
 	n.columnar.task.Wake()
+	n.outbox.wakeRetry()
 	n.o.Executor.RunUntilQuiet()
 	return nil
 }
@@ -551,7 +553,9 @@ func (n *Node) wakeTransitions(sh *shardUnit) {
 // entry gives to the pass of the transitions, a tick that left the ticks of
 // a Schedule that are not settled leaves room for the firing that waits,
 // and TRUNCATE STREAM and PURGE TENANT leave positions to the pass of the
-// retirement. It does not wait.
+// retirement. An EMIT ASYNC INTO leaves events to the delivery of the
+// outboxes, and a settlement, a TRUNCATE STREAM, and a PURGE TENANT can leave
+// room in a target that its events wait for. It does not wait.
 func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, err error) {
 	if err != nil || ans.Kind != commitrequest.Committed {
 		return
@@ -563,8 +567,14 @@ func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, 
 		switch op.(type) {
 		case commitrequest.ConsumerSeek:
 			n.transitions.wake()
-		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant:
+		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant, commitrequest.TenantPurge:
 			n.retirement.wake()
+			n.outbox.wakeRoom()
+			n.outbox.wakeUpkeep()
+		case commitrequest.OutboxEmit:
+			n.outbox.wakeEmit()
+		case commitrequest.ConsumerSettle:
+			n.outbox.wakeRoom()
 		}
 	}
 }

@@ -38,7 +38,9 @@
 // limit. A reader holds no row: it passes each row on as it makes it.
 //
 // The view of the fences (system.tenant_fences) reads the fence of every
-// fenced tenant, in the mode 3 alone.
+// fenced tenant, in the mode 3 alone. The view of the outboxes
+// (system.outbox) reads the groups of the events of EMIT ASYNC INTO of
+// every shard, in the mode 3 alone.
 //
 // The view of the counters of the AUTO_INCREMENT columns
 // (system.auto_increments) reads the counters of the tenant of the Query in
@@ -53,7 +55,8 @@
 // and the Queues, streams.go the views of the Streams, queues.go the views
 // of the Queues, consumers.go the views of the Consumers, schedules.go the
 // views of the Schedules, tenant_fences.go the view of the fences, and
-// auto_increments.go the view of the counters.
+// auto_increments.go the view of the counters, and outbox.go the view of
+// the outboxes.
 package sysview
 
 import (
@@ -62,6 +65,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -176,6 +180,11 @@ type Server struct {
 	// connected to the Consumer or the Queue id. It is nil for a server
 	// that connects none.
 	ConsumerWorkers func(id catalog.ObjectID) uint64
+	// OutboxLastError returns the reason of the error of the last try of
+	// the delivery of the group g of the events of EMIT ASYNC INTO of the
+	// shard shardID, when the try waits for an error. It is nil for a
+	// server that sends no such event.
+	OutboxLastError func(shardID string, g keyspace.OutboxGroup) (reason string, ok bool)
 }
 
 // Reader reads the rows of a view in a Context, each as its values in the
@@ -338,7 +347,7 @@ func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, s
 }
 
 func (handlers) Outbox(systemviews.View) systemviews.Reader[*Context, systemviews.OutboxRow[types.Value]] {
-	return nil
+	return readOutbox
 }
 
 func (handlers) Schedules(systemviews.View) systemviews.Reader[*Context, systemviews.SchedulesRow[types.Value]] {

@@ -18,7 +18,7 @@ var (
 // A stop of a sender or of a receiver holds the sends of its groups alone,
 // and the sends start again when its last stop is released.
 func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
-	gt := newOutboxSendGate()
+	gt := newOutboxSendGate(nil)
 	toCustomer := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
 	toOther := keyspace.OutboxGroup{Src: gateShop, Dst: gateOther, Target: 1}
 	fromGlobal := keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: gateCustomer, Target: 2}
@@ -79,7 +79,7 @@ func TestAStopOfTheOutboxHoldsTheSendsOfItsPartyAlone(t *testing.T) {
 // whose context ends first stops nothing.
 func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		gt := newOutboxSendGate()
+		gt := newOutboxSendGate(nil)
 		g := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
 		end, ok := gt.begin(g)
 		if !ok {
@@ -133,7 +133,7 @@ func TestAStopOfTheOutboxWaitsForTheSendsInFlight(t *testing.T) {
 
 // The generation of the groups moves at each invalidation.
 func TestAnInvalidationOfTheOutboxMovesTheGeneration(t *testing.T) {
-	gt := newOutboxSendGate()
+	gt := newOutboxSendGate(nil)
 	read := gt.generation()
 	if gt.generation() != read {
 		t.Fatal("the generation moved with no invalidation")

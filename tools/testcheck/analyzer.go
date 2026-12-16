@@ -374,8 +374,9 @@ func position(pass *analysis.Pass, pos token.Pos) token.Position {
 }
 
 // inBubble reports whether the node at the top of the stack runs only in a
-// bubble: it is in a function literal that is an argument of a function that
-// runs it in a bubble, or in the body of a function of only.
+// bubble: it is in the function literal that a function that runs a bubble
+// runs, it names the function that such a function runs, or it is in the
+// body of a function of only.
 func inBubble(pass *analysis.Pass, only map[*types.Func]bool, stack []ast.Node) bool {
 	for i := range stack {
 		if fd, ok := stack[i].(*ast.FuncDecl); ok {
@@ -390,29 +391,37 @@ func inBubble(pass *analysis.Pass, only map[*types.Func]bool, stack []ast.Node) 
 	return false
 }
 
-// isBubbleArg reports whether arg is an argument of the call parent to a
-// function that runs its argument in a bubble.
+// isBubbleArg reports whether arg is the function that the call parent runs
+// in a bubble: the last argument of the call, when it is a function literal
+// or a name. The other arguments, and any other expression that makes the
+// function, run before the bubble starts.
 func isBubbleArg(pass *analysis.Pass, parent, arg ast.Node) bool {
 	call, ok := parent.(*ast.CallExpr)
-	if !ok || !isFunc(pass, funcIdent(call.Fun), "testing/synctest", bubbles) {
+	if !ok || len(call.Args) == 0 || !isFunc(pass, funcIdent(call.Fun), "testing/synctest", bubbles) {
 		return false
 	}
-	e, ok := arg.(ast.Expr)
-	return ok && slices.Contains(call.Args, e)
+	if arg != call.Args[len(call.Args)-1] {
+		return false
+	}
+	switch arg.(type) {
+	case *ast.FuncLit, *ast.Ident:
+		return true
+	}
+	return false
 }
 
 // bubbleOnly returns the functions of the package that run only in a bubble.
-// Such a function is unexported, so no other package calls it, and each use
-// of it is in a bubble: in a function literal that runs in a bubble, an
-// argument of the function that runs a bubble, or the body of another such
-// function. A function that only such functions use, with no use from a
+// Such a function is unexported, so no other package calls it, and is not a
+// method, which an interface can call with no use of its name. Each use of
+// it is in a bubble: in a function literal that runs in a bubble, the
+// function that a bubble runs, or the body of another such function. A function that only such functions use, with no use from a
 // bubble at the end of the chain, is not one: nothing runs it in a bubble.
 func bubbleOnly(pass *analysis.Pass, insp *inspector.Inspector) map[*types.Func]bool {
 	decls := map[*types.Func]bool{}
 	for _, f := range pass.Files {
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil || ast.IsExported(fd.Name.Name) {
+			if !ok || fd.Body == nil || fd.Recv != nil || ast.IsExported(fd.Name.Name) {
 				continue
 			}
 			if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok {

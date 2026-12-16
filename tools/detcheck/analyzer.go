@@ -278,9 +278,8 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 	}
 
-	// sorted holds the identifiers of map iterators that are passed directly
-	// to a total-order sorter: slices.Sorted(maps.Keys(m)),
-	// slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m)).
+	// sorted holds the identifiers of map iterators that sortedIterator
+	// finds.
 	sorted := map[*ast.Ident]bool{}
 	// checkedCallIdent holds callee identifiers already inspected as direct
 	// call expressions so *ast.Ident reports only uncalled function or method
@@ -370,15 +369,8 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 		case *ast.CallExpr:
 			id := funcIdent(n.Fun)
-			if len(n.Args) > 0 {
-				if arg, ok := ast.Unparen(n.Args[0]).(*ast.CallExpr); ok {
-					argID := funcIdent(arg.Fun)
-					if isFunc(pass, id, "slices", []string{"Sorted", "SortedFunc"}) && isFunc(pass, argID, "maps", []string{"Keys"}) {
-						sorted[argID] = true
-					} else if isFunc(pass, id, "slices", []string{"Sorted"}) && isFunc(pass, argID, "maps", []string{"Values"}) {
-						sorted[argID] = true
-					}
-				}
+			if it := sortedIterator(pass, n); it != nil {
+				sorted[it] = true
 			}
 			switch {
 			case isMethod(pass, id, "sync", "WaitGroup", []string{"Go"}):
@@ -1179,6 +1171,26 @@ func evalJSONOption(pass *analysis.Pass, expr ast.Expr) jsonDetEffect {
 		}
 	}
 	return jsonDetMayUnset
+}
+
+// sortedIterator returns the map iterator that call passes directly to a
+// total-order sorter: maps.Keys in slices.Sorted(maps.Keys(m)) or
+// slices.SortedFunc(maps.Keys(m), cmp), and maps.Values in
+// slices.Sorted(maps.Values(m)). It returns nil for any other call.
+func sortedIterator(pass *analysis.Pass, call *ast.CallExpr) *ast.Ident {
+	if len(call.Args) == 0 {
+		return nil
+	}
+	arg, ok := ast.Unparen(call.Args[0]).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	id, argID := funcIdent(call.Fun), funcIdent(arg.Fun)
+	if isFunc(pass, id, "slices", []string{"Sorted", "SortedFunc"}) && isFunc(pass, argID, "maps", []string{"Keys"}) ||
+		isFunc(pass, id, "slices", []string{"Sorted"}) && isFunc(pass, argID, "maps", []string{"Values"}) {
+		return argID
+	}
+	return nil
 }
 
 // funcIdent returns the identifier that names the function of a call: f in

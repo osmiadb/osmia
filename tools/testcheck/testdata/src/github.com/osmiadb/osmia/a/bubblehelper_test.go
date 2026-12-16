@@ -29,10 +29,28 @@ func countdown(n int) {
 	go func() {}()
 }
 
-// runner has a method that runs only in a bubble.
+// runner has a method that a bubble calls by its name, and an interface
+// calls outside a bubble with no use of its name.
 type runner struct{}
 
-func (runner) start() { go func() {}() }
+func (runner) start() {
+	go func() {}() // want `starts no goroutine`
+}
+
+type starter interface{ start() }
+
+// makeBody runs before the bubble starts, to make the function that it
+// runs.
+func makeBody() func(*testing.T) {
+	go func() {}() // want `starts no goroutine`
+	return func(*testing.T) {}
+}
+
+// setupT runs before the bubble starts, to make its first argument.
+func setupT(t *testing.T) *testing.T {
+	go func() {}() // want `starts no goroutine`
+	return t
+}
 
 // startOutside runs in a bubble and outside one.
 func startOutside() {
@@ -81,4 +99,12 @@ func TestHelpersThatRunOnlyInABubble(t *testing.T) {
 	})
 	synctest.Test(t, bubbleBody)
 	startOutside()
+	var s starter = runner{}
+	s.start()
+	synctest.Test(t, makeBody())
+	synctest.Test(t, func(d time.Duration) func(*testing.T) {
+		time.Sleep(d) // want `waits on no real time`
+		return func(*testing.T) {}
+	}(time.Second))
+	synctest.Test(setupT(t), func(*testing.T) {})
 }

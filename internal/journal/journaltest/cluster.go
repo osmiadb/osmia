@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -453,12 +454,7 @@ func (g *Group) Cluster() *Cluster { return g.c }
 // memberIDs returns the nodes that have a replica of g, in order. mu must
 // be held.
 func (g *Group) memberIDs() []sim.NodeID {
-	ids := make([]sim.NodeID, 0, len(g.replicas))
-	for id := range g.replicas {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	return ids
+	return slices.Sorted(maps.Keys(g.replicas))
 }
 
 // Log returns the Journal of the group on node: its replica since its last

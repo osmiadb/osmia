@@ -32,13 +32,15 @@
 //
 // In the test helpers, internal/testkit and the *test packages, whose code
 // the tests run, it reports a goroutine (a go statement, sync.WaitGroup.Go,
-// or errgroup.Group.Go/TryGo), a select with two or more channel cases, and
-// randomness that no seed of the test fixes (a package-level function of
-// math/rand or math/rand/v2 other than a constructor, crypto/rand, or
-// maphash.MakeSeed), unless a //detcheck:allow gives the reason.
-// A helper such as internal/testkit/testworkers or
-// internal/journal/journaltest runs goroutines for the tests, and says why
-// at each one. It does not report the order of a map in a helper.
+// or errgroup.Group.Go/TryGo), a select with two or more channel cases,
+// reflect.Select, and randomness that no seed of the test fixes (a
+// package-level function of math/rand or math/rand/v2 other than a
+// constructor, crypto/rand, maphash.MakeSeed, or uuid.New*), unless a
+// //detcheck:allow gives the reason. A helper such as
+// internal/testkit/testworkers or internal/journal/journaltest runs
+// goroutines for the tests, and says why at each one. It also reports a
+// //detcheck:allow that allows nothing. In a helper, it reports the same
+// uses of map order as in the State Machine, and no allow admits them.
 //
 // It skips test files, which tools/testcheck checks. Outside
 // internal/storage/statemachine and internal/format, an async coordination

@@ -492,7 +492,9 @@ func TestLiveRepositoryMatchesEveryRuleWithoutStaleEntries(t *testing.T) {
 			matchedComponents[compKey] = true
 			for _, imp := range slices.Concat(p.TestImports, p.XTestImports) {
 				to, ok := strings.CutPrefix(imp, prefix)
-				if !ok {
+				// A test-only helper, such as storage/kv/kvtest, needs no
+				// MayTestUse entry, so it does not keep one of its owner.
+				if !ok || isTestOnly(to) || isGen(to) || under(to, defaultRules.Foundation) {
 					continue
 				}
 				if toKey, ok := owner(defaultRules, to); ok {

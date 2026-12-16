@@ -24,10 +24,10 @@
 // It does not report a start of a goroutine, a context time limit, or a
 // time wait in the function literal that testing/synctest.Test runs. In that
 // bubble, the test waits for its goroutines without a race, and on virtual time.
-// It does not report them in an unexported function of the package that runs
-// only in a bubble either: each use of the function is in such a function
-// literal, is the function that testing/synctest.Test runs, or is in another
-// such function.
+// It does not report them in an unexported, package-level function that is
+// not a method and runs only in a bubble either: each use of the function is
+// in such a function literal, is the function that testing/synctest.Test
+// runs, or is in another such function.
 //
 // A place that needs one of these has a comment that begins with
 // //testcheck:allow and gives the reason. The comment is on the line above

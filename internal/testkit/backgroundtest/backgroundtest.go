@@ -10,6 +10,8 @@ package backgroundtest
 
 import (
 	"flag"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -47,8 +49,9 @@ func RunFor(t testing.TB, ex *background.Executor, v *clock.Virtual, d time.Dura
 	ran := make(map[string]int)
 	end := v.Now().Add(d)
 	for {
-		for name, n := range ex.RunUntilQuiet() {
-			ran[name] += n
+		quiet := ex.RunUntilQuiet()
+		for _, name := range slices.Sorted(maps.Keys(quiet)) {
+			ran[name] += quiet[name]
 		}
 		now := v.Now()
 		if !now.Before(end) {

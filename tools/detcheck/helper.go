@@ -35,8 +35,10 @@ const helperRule = "; when the helper needs it, write " + directive + " and the 
 // a helper does what changes from run to run only where it means to, and
 // says so with //detcheck:allow and the reason: it starts a goroutine, has a
 // select with two or more channel cases, or draws from a source of
-// randomness that no seed of the test fixes. The test files of the package
-// are test code, which tools/testcheck checks.
+// randomness that no seed of the test fixes. A helper never visits a map in
+// map order, and no allow admits it, as in the State Machine: a helper that
+// needs the entries of a map visits them in the order of the sorted keys.
+// The test files of the package are test code, which tools/testcheck checks.
 func checkHelper(pass *analysis.Pass) error {
 	allowed, err := allowances(pass)
 	if err != nil {
@@ -54,8 +56,14 @@ func checkHelper(pass *analysis.Pass) error {
 		}
 		pass.Reportf(n.Pos(), "%s%s", msg, helperRule)
 	}
+	mapOrder := func(n ast.Node, what string) {
+		pass.Reportf(n.Pos(), "a test helper %s, which visits a map in map order and changes from run to run; visit the sorted keys, as in slices.Sorted(maps.Keys(m))", what)
+	}
+	// sorted holds the identifiers of map iterators that sortedIterator
+	// finds.
+	sorted := map[*ast.Ident]bool{}
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
-	filter := []ast.Node{(*ast.File)(nil), (*ast.GoStmt)(nil), (*ast.SelectStmt)(nil), (*ast.CallExpr)(nil)}
+	filter := []ast.Node{(*ast.File)(nil), (*ast.GoStmt)(nil), (*ast.SelectStmt)(nil), (*ast.RangeStmt)(nil), (*ast.CallExpr)(nil), (*ast.Ident)(nil)}
 	insp.Nodes(filter, func(n ast.Node, push bool) bool {
 		if !push {
 			return true
@@ -75,9 +83,28 @@ func checkHelper(pass *analysis.Pass) error {
 			if channels >= 2 {
 				report(n, "a test helper has a select with two or more channel cases, which picks among the ready cases at random")
 			}
+		case *ast.RangeStmt:
+			if t := pass.TypesInfo.TypeOf(n.X); t != nil && isMap(t) {
+				mapOrder(n.X, "ranges over a map")
+			}
+		case *ast.Ident:
+			if isFunc(pass, n, "maps", mapIterators) && !sorted[n] {
+				mapOrder(n, "uses maps."+n.Name+" other than as slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m))")
+			}
 		case *ast.CallExpr:
 			id := funcIdent(n.Fun)
+			if it := sortedIterator(pass, n); it != nil {
+				sorted[it] = true
+			}
 			switch {
+			case isFunc(pass, id, "maps", mapCallbacks):
+				mapOrder(n, "calls maps."+id.Name)
+			case isMethod(pass, id, "sync", "Map", []string{"Range"}):
+				mapOrder(n, "calls sync.Map.Range")
+			case isMethod(pass, id, "reflect", "Value", []string{"MapRange", "MapKeys"}):
+				mapOrder(n, "calls reflect.Value."+id.Name)
+			case isFunc(pass, id, "reflect", []string{"Select"}):
+				report(n, "a test helper calls reflect.Select, which picks among the ready cases at random")
 			case isMethod(pass, id, "sync", "WaitGroup", []string{"Go"}):
 				report(n, "a test helper starts a goroutine with sync.WaitGroup.Go, whose order against the test changes from run to run")
 			case isMethod(pass, id, "golang.org/x/sync/errgroup", "Group", []string{"Go", "TryGo"}):
@@ -89,7 +116,8 @@ func checkHelper(pass *analysis.Pass) error {
 				}
 				p := fn.Pkg().Path()
 				if slices.Contains(seededRand, p) && !strings.HasPrefix(fn.Name(), "New") ||
-					p == "crypto/rand" || p == "hash/maphash" && fn.Name() == "MakeSeed" {
+					p == "crypto/rand" || p == "hash/maphash" && fn.Name() == "MakeSeed" ||
+					p == "uuid" && strings.HasPrefix(fn.Name(), "New") {
 					report(n, fmt.Sprintf("a test helper calls %s.%s, whose result no seed of the test fixes; draw from a rand.Rand that the seed of the test makes", p, fn.Name()))
 				}
 			}
@@ -98,7 +126,7 @@ func checkHelper(pass *analysis.Pass) error {
 	})
 	for _, a := range allowed {
 		if !a.used {
-			pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select with two or more channel cases, or unseeded randomness begins on this line or on the next line", directive)
+			pass.Reportf(a.pos, "%s allows nothing here: no goroutine, select with two or more channel cases, reflect.Select, or unseeded randomness begins on this line or on the next line", directive)
 		}
 	}
 	return nil

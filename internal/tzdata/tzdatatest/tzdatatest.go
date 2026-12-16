@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -62,13 +63,7 @@ var Load = sync.OnceValues(load)
 
 // Names returns the name of each zone and each link, sorted.
 func (s *Source) Names() []string {
-	names := make([]string, 0, len(s.zones)+len(s.links))
-	for n := range s.zones {
-		names = append(names, n)
-	}
-	for n := range s.links {
-		names = append(names, n)
-	}
+	names := append(slices.Sorted(maps.Keys(s.zones)), slices.Sorted(maps.Keys(s.links))...)
 	slices.Sort(names)
 	return names
 }

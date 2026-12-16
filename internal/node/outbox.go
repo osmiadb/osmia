@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -119,12 +118,12 @@ const (
 // sceneOutboxUpkeepQuiet is the scene of a pass of the upkeep that leaves
 // no work before a later time of the clock, which a test waits for after
 // it moves the clock.
-var sceneOutboxUpkeepQuiet = testports.OutboxUpkeepQuiet.Name()
+const sceneOutboxUpkeepQuiet = testport.OutboxUpkeepQuiet
 
 // faultOutboxAckHold is the disk fault of the test-only build that holds a
 // send after the receiver stored its events and before the sender removes
 // them, so that a test ends the process between the two commits.
-var faultOutboxAckHold = testports.OutboxAckHold.Name()
+const faultOutboxAckHold = testport.OutboxAckHold
 
 // outboxEngine runs the delivery and the upkeep of the outboxes of the Data
 // Shards of a node, as the package documentation says.

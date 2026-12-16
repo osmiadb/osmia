@@ -162,7 +162,6 @@ func TestIsTestOnlyMatchesStructuralConvention(t *testing.T) {
 	wantProd := []string{
 		"testkit",
 		"testkit/testport",
-		"gen/defs/testports",
 		"server",
 		"storage/kv",
 		"queryprocessor/sql/syntax",

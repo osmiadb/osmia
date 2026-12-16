@@ -16,7 +16,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -300,7 +299,7 @@ func (d *scheduleDrive) move(by time.Duration) error {
 	if by <= 0 {
 		return nil
 	}
-	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Advance: by.String()}); err != nil {
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: by.String()}); err != nil {
 		return fmt.Errorf("move the clock of the server forward by %s: %w", by, err)
 	}
 	d.now = d.now.Add(by)
@@ -650,7 +649,7 @@ func (d *scheduleDrive) clockBack(ctx context.Context) error {
 		return err
 	}
 	back := d.now.Add(-3 * time.Minute)
-	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
 		return fmt.Errorf("move the clock of the server back: %w", err)
 	}
 	high := d.now

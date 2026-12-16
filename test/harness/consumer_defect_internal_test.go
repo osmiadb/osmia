@@ -17,7 +17,7 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The defects of the Consumers run on a server whose life with the load
@@ -151,14 +151,14 @@ func (d *consumerDrive) settle(ctx context.Context, action string, msgs ...*osmi
 
 // advance moves the clock of the server forward by by.
 func (d *consumerDrive) advance(by time.Duration) error {
-	_, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Advance: by.String()})
+	_, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: by.String()})
 	return err
 }
 
 // holdExpiry turns the clock fault delivery_expiry_hold of the server on or
 // off: while it is on, the server ends no delivery whose ack_wait passed.
 func (d *consumerDrive) holdExpiry(on bool) error {
-	_, err := d.s.ctl.do(controlRequest{Op: "fault", Kind: "clock", Name: testports.DeliveryExpiryHold.Name(), On: on})
+	_, err := d.s.ctl.do(controlRequest{Op: "fault", Kind: "clock", Name: testport.DeliveryExpiryHold, On: on})
 	return err
 }
 

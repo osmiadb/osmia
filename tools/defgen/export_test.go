@@ -349,9 +349,6 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		t.Fatalf("unmarshal %s: %v", specJSONFile, err)
 	}
-	if _, hasTestPorts := spec.Lists["testports"]; hasTestPorts {
-		t.Errorf("%s exported internal testports list", specJSONFile)
-	}
 	wantLists := []string{
 		"authfailures", "cli", "events", "functions", "keys",
 		"metrics", "operators", "reasons", "reservedwords",

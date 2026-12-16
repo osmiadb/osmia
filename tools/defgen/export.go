@@ -21,7 +21,6 @@ const specJSONFile = "osmia-spec.json"
 
 const (
 	publicAPIPackage = "osmia.v1"
-	testPortsPath    = "defs/testports.txtpb"
 	testServiceProto = "osmia/v1/test_service.proto"
 )
 
@@ -193,9 +192,6 @@ func buildSpecJSON(root fs.FS, lists map[string]source, files *protoregistry.Fil
 	enums := map[protoreflect.FullName]protoreflect.EnumDescriptor{}
 	texts := map[protoreflect.FullName]map[string]*enumText{}
 	for _, p := range slices.Sorted(maps.Keys(lists)) {
-		if p == testPortsPath {
-			continue
-		}
 		if s, ok := lists[p].(textEnumSource); ok {
 			for _, v := range s.enumTexts() {
 				if texts[v.enum] == nil {

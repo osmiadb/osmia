@@ -22,7 +22,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -602,13 +601,13 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		defer func() { err = errors.Join(err, ctl.close()) }()
 	}
 	if !life.clockAt.IsZero() {
-		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: life.clockAt.UTC().Format(time.RFC3339Nano)})
+		initReqs = append(initReqs, controlRequest{Op: "clock", Name: testport.OsClock, Set: life.clockAt.UTC().Format(time.RFC3339Nano)})
 	}
 	if cliAdvance || stopInTerm {
-		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: true})
+		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testport.IdempotencyRemovalTurn, On: true})
 	}
 	if holdPromotions {
-		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.PromotionHold.Name(), On: true})
+		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testport.PromotionHold, On: true})
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {
@@ -742,7 +741,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 		if err := p.signal(syscall.SIGTERM); err != nil {
 			loadErr = errors.Join(loadErr, err)
 		}
-		_, _ = p.control.do(controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: false})
+		_, _ = p.control.do(controlRequest{Op: "fault", Kind: "clock", Name: testport.IdempotencyRemovalTurn, On: false})
 		endSig = 0
 	}
 	stop, ran, err := endServer(p, l.dir, i, endSig)
@@ -769,7 +768,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 // stop that SIGTERM begins waits for that removal until p stops by itself.
 func readySelfStop(p *serverProcess, s *selfStop) error {
 	if s.inTerm {
-		_, err := p.control.do(controlRequest{Op: "stalled", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), Count: 1})
+		_, err := p.control.do(controlRequest{Op: "stalled", Kind: "clock", Name: testport.IdempotencyRemovalTurn, Count: 1})
 		return err
 	}
 	if err := p.askSelfStop(); err != nil {
@@ -1111,7 +1110,7 @@ func (c *serverClock) at(events int) {
 		if base.After(c.high) {
 			c.high = base
 		}
-		res, err := c.control.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: base.Add(j.By).UTC().Format(time.RFC3339Nano)})
+		res, err := c.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: base.Add(j.By).UTC().Format(time.RFC3339Nano)})
 		if err != nil {
 			c.err = fmt.Errorf("make the jump of the clock by %s after event %d: %w", j.By, j.At, err)
 			return
@@ -1139,7 +1138,7 @@ func (c *serverClock) forward(d time.Duration) {
 	if c.now.IsZero() {
 		base = clock.Real{}.Now()
 	}
-	res, err := c.control.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: base.Add(d).UTC().Format(time.RFC3339Nano)})
+	res, err := c.control.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: base.Add(d).UTC().Format(time.RFC3339Nano)})
 	if err != nil {
 		c.err = fmt.Errorf("move the clock forward by %s for the Consumers: %w", d, err)
 		return

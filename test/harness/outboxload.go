@@ -18,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -61,13 +60,13 @@ import (
 //   - A move of the clock by outboxSweepAdvance, after which the drive
 //     waits until the upkeep of the outboxes ended a pass that read the
 //     clock after the move with no work before a later time
-//     (testports.OutboxUpkeepQuiet), and records that the background work
+//     (testport.OutboxUpkeepQuiet), and records that the background work
 //     had ended (check.ConsumeOutboxSettled).
 //
 // The run of the faults runs the drive in two more ways. With a kill
 // (outboxKillSteps), the drive then holds the send of an event after the
 // receiver stored it and before the sender removes it
-// (testports.OutboxAckHold), and ends the server with SIGKILL. With a jump
+// (testport.OutboxAckHold), and ends the server with SIGKILL. With a jump
 // of the clock (outboxClockSteps), the drive sends events between the
 // tenant types, moves the clock back by outboxClockBack, sends events while
 // the clock is behind the leader time, and then moves the clock forward by
@@ -427,7 +426,7 @@ func (d *outboxDrive) heldAlone(ctx context.Context, target, dst, reason string)
 
 // advance moves the clock of the server forward by by.
 func (d *outboxDrive) advance(by time.Duration) error {
-	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Advance: by.String()}); err != nil {
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: by.String()}); err != nil {
 		return fmt.Errorf("move the clock of the server forward by %s: %w", by, err)
 	}
 	d.now = d.now.Add(by)
@@ -832,7 +831,7 @@ func (d *outboxDrive) sweepsBy(ctx context.Context, moves ...time.Duration) erro
 func (d *outboxDrive) clockBack(ctx context.Context) error {
 	d.high = d.now
 	back := d.now.Add(-outboxClockBack)
-	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
 		return fmt.Errorf("move the clock of the server back: %w", err)
 	}
 	d.now = back
@@ -870,7 +869,7 @@ func emittedAfter(res *history.Response, t time.Time) bool {
 // life sends the event again, and the receiver finds that it stored it
 // (check.SceneOutboxRedeliveredAfterKill).
 func (d *outboxDrive) killInDelivery(ctx context.Context) error {
-	hold := testports.OutboxAckHold.Name()
+	hold := testport.OutboxAckHold
 	if _, err := d.s.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Disk), Name: hold, On: true}); err != nil {
 		return fmt.Errorf("hold the sends of the outboxes before their removals: %w", err)
 	}
@@ -888,7 +887,7 @@ func (d *outboxDrive) killInDelivery(ctx context.Context) error {
 // upkeep records a quiet pass after that read: a pass that ended with no
 // work before a later time of the clock.
 func (d *outboxDrive) upkeepQuiet(ctx context.Context) error {
-	quiet := testports.OutboxUpkeepQuiet.Name()
+	quiet := testport.OutboxUpkeepQuiet
 	before, err := d.sceneCount(quiet)
 	if err != nil {
 		return err

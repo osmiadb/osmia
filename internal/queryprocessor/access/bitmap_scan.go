@@ -336,7 +336,7 @@ func streamLazyLinkOrigin(
 		return fmt.Errorf("stream lazy link on table %d: unsupported column type %s", t.Def.ID, spec.colType)
 	}
 	var spans []keyspace.Span
-	if p0.isNull && !p0.not && hop0.Nullable {
+	if p0.unset && hop0.Nullable {
 		nullSp, err := keyspace.BitmapForwardValueSpan(tableID, spec.id, kt, keyspace.BitmapNull())
 		if err != nil {
 			return err
@@ -494,7 +494,7 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 			if pred.Not {
 				pks = falsePKs
 			}
-			if len(pks) == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+			if len(pks) == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 				return nil
 			}
 			evals = append(evals, evaluated{pred: pred, uniquePKs: pks, card: uint64(len(pks)), isUnique: true})
@@ -515,7 +515,7 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 		if bm != nil {
 			card = bm.bm.Cardinality()
 		}
-		if card == 0 && (!pred.Link.IsNull || pred.Not || !anyHopNullable(pred.Link.Hops)) {
+		if card == 0 && (!pred.unsetMatches() || !anyHopNullable(pred.Link.Hops)) {
 			bm.release()
 			return nil
 		}
@@ -592,14 +592,14 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 	addProbe := func(i int) error {
 		el := evals[i]
 		if el.isUnique {
-			p, err := newLazyLinkUniqueProbe(scope, el.pred.Link.Hops, el.uniquePKs, el.pred.Link.IsNull, el.pred.Not)
+			p, err := newLazyLinkUniqueProbe(scope, el.pred.Link.Hops, el.uniquePKs, el.pred.unsetMatches(), el.pred.Not)
 			if err != nil {
 				return err
 			}
 			probes = append(probes, p)
 			return nil
 		}
-		p, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.Link.IsNull, el.pred.Not)
+		p, err := newLazyLinkProbe(scope, el.pred.Link.Hops, el.targetBM, el.pred.unsetMatches(), el.pred.Not)
 		evals[i].targetBM = nil
 		if err != nil {
 			return err

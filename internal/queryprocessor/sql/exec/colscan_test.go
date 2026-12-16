@@ -735,3 +735,80 @@ func TestASortOfAProjectHoldsTheSizeOfTheKVStore(t *testing.T) {
 		t.Errorf("%s holds %d bytes and reads %d rows of the KV Store and %d batches over the projection, and holds %d bytes over the KV Store", sql, got.peak, col.kvRows(), col.proj.Batches-batches, want.peak)
 	}
 }
+
+// A subquery whose result the statement keeps, IN (<query>) and a subquery
+// that gives one value, holds the values that it keeps by their own size:
+// over the projection it gives the rows, the error, and the peak of the
+// working memory that it gives over the KV Store, at the limit of the
+// working memory too. Its scan reads the columns that it uses alone, so a
+// scan through the entries of a unique constraint that hold them reads no
+// row.
+func TestAKeptSubqueryGivesTheResultOfTheKVStore(t *testing.T) {
+	// The table t: id INT64, k INT64, arr Nullable(Array(INT64)),
+	// e Nullable(STRING), PRIMARY KEY (id), UNIQUE (e).
+	tbl := catalog.NewTable(42)
+	arr := typestest.Must(types.ArrayOf(types.Of(types.Int64)))
+	var ids []catalog.ColumnID
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "k", Type: types.Of(types.Int64)},
+		{Name: "arr", Type: typestest.Nullable(arr)},
+		{Name: "e", Type: typestest.Nullable(types.Of(types.String))},
+	} {
+		id, err := tbl.AddColumn(c.Name, c.Type)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := tbl.SetPrimaryKey("t_pkey", ids[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddUnique("t_e_key", ids[3:4]); err != nil {
+		t.Fatal(err)
+	}
+	// Each Array is another value of 1000 elements, which the working
+	// memory counts by about 64 KiB: the values of 1400 rows are over the
+	// limit, and those of 700 are not.
+	const n, elems = 1400, 1000
+	rows := make([][]types.Value, n)
+	for id := range int64(n) {
+		es := make([]types.Value, elems)
+		es[0] = types.Int64Value(id)
+		for i := 1; i < elems; i++ {
+			es[i] = types.Int64Value(int64(i))
+		}
+		rows[id] = []types.Value{types.Int64Value(id), types.Int64Value(id % 2), types.ArrayValue(es), types.StringValue(fmt.Sprintf("e%04d", id))}
+	}
+	kv, col := arrivalWorld(t, tbl, rows...)
+	for _, q := range []struct {
+		sql    string
+		reason string
+	}{
+		{"SELECT count(*) AS c FROM t WHERE arr IN (SELECT y.arr FROM t AS y)", fmt.Sprint(reasons.SizeLimitExceeded)},
+		{"SELECT count(*) AS c FROM t WHERE arr IN (SELECT y.arr FROM t AS y WHERE y.k = 0)", ""},
+		{"SELECT count(*) AS c FROM t WHERE NOT (arr IN (SELECT y.arr FROM t AS y WHERE y.k = 1))", ""},
+		{"SELECT id FROM t WHERE e = (SELECT max(y.e) FROM t AS y WHERE y.k = 0)", ""},
+		{"SELECT id FROM t WHERE arr = (SELECT y.arr FROM t AS y WHERE y.id = 7)", ""},
+	} {
+		want := runCol(t, kv, q.sql, false)
+		got := runCol(t, col, q.sql, false)
+		if want.reason != q.reason || !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s gives %d rows, %q, and holds %d bytes over the projection, and %d rows, %q, and %d bytes over the KV Store; want %q", q.sql, len(got.rows), got.reason, got.peak, len(want.rows), want.reason, want.peak, q.reason)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT count(*) AS c FROM t WHERE id IN (SELECT y.id FROM t AS y WHERE y.e > 'e0700')",
+		"SELECT k FROM t WHERE id = (SELECT y.id FROM t AS y WHERE y.e = 'e0007')",
+	} {
+		want := runCol(t, kv, sql, false)
+		col.points, col.rows = map[keys.Kind]int{}, 0
+		got := runCol(t, col, sql, false)
+		if len(want.rows) == 0 || want.reason != "" || !slices.Equal(got.rows, want.rows) || got.peak != want.peak {
+			t.Errorf("%s gives %v and holds %d bytes over the projection, and %v, %q, and %d bytes over the KV Store", sql, got.rows, got.peak, want.rows, want.reason, want.peak)
+		}
+		if n := col.points[keys.TableRow]; n != 0 {
+			t.Errorf("%s reads %d rows by their keys, want the entries of t_e_key alone for its subquery", sql, n)
+		}
+	}
+}

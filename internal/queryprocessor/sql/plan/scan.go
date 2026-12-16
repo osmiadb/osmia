@@ -76,6 +76,10 @@ type Scan struct {
 	At     int
 	Range  Range
 	Bitmap *BitmapPlan
+	// Reverse is true when the scan reads Range in the reverse order of
+	// its key, which is the order of ORDER BY above it: the rows then need
+	// no sort.
+	Reverse bool
 	// Columns holds the positions of the columns of the table that the
 	// statement reads, when no node holds the rows of the scan by their size
 	// as the table stores them, and is nil otherwise: then each row holds
@@ -106,7 +110,7 @@ type Scan struct {
 	// SizedColumns is true when a node above the scan holds its rows by
 	// the size of the row in the table, which a .cpart file does not
 	// store: a Project that evaluates its items in batches, with no Group
-	// and no Sort between them, or a Sort or a kept subquery that a node
+	// and no Sort between them, or a Sort that a node
 	// which changes that size is between (cover.go).
 	SizedColumns bool
 	// TermBounds holds, for each term of the top-level AND of the WHERE of

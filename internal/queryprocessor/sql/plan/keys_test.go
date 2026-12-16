@@ -282,53 +282,67 @@ func TestBitmapRangeMergingRespectsNot(t *testing.T) {
 }
 
 // A query leaves out its Sort node when the scan gives rows in ORDER BY order:
-// PK / UNIQUE key order, Priority 2 0x01 bitmap order of one indexed ORDER BY
-// column, or Priority 3 ORDER BY bitmap index scan.
+// PK / UNIQUE key order or its reverse, Priority 2 0x01 bitmap order of one
+// indexed ORDER BY column, or Priority 3 ORDER BY bitmap index scan. A scan
+// by a key in the reverse order of ORDER BY reads its key in reverse.
 func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 	tbl := keyed(t)
 	for _, c := range []struct {
-		where  string
-		order  string
-		sorted bool
+		where   string
+		order   string
+		sorted  bool
+		reverse bool
 	}{
-		{"TRUE", "a, b", false},
-		{"TRUE", "b", true},
-		{"a = 1", "a, b", false},
-		{"a = 1", "b", false},
-		{"a = 1", "b, a", false},
-		{"a IN (1)", "b", false},
-		{"a = 1", "b DESC", true},
-		{"a IN (1, 2)", "b", true},
-		{"a > 1", "b", true},
-		{"c = 1", "a, b", false},
-		{"c = 1", "b", true},
-		{"c > 1", "a, b", true},
-		{"c > 1", "c, a, b", false},
+		{"TRUE", "a, b", false, false},
+		{"TRUE", "b", true, false},
+		{"a = 1", "a, b", false, false},
+		{"a = 1", "b", false, false},
+		{"a = 1", "b, a", false, false},
+		{"a IN (1)", "b", false, false},
+		{"a = 1", "b DESC", false, true},
+		{"TRUE", "a DESC, b DESC", false, true},
+		{"TRUE", "a DESC", false, true},
+		{"TRUE", "a DESC, b", true, false},
+		{"a < 5", "a DESC, b DESC", false, true},
+		{"c = 1", "a DESC, b DESC", false, true},
+		{"c > 1", "c DESC, a DESC, b DESC", false, true},
+		{"c > 1", "c DESC, a, b", true, false},
+		{"a IN (1, 2)", "b", true, false},
+		{"a > 1", "b", true, false},
+		{"c = 1", "a, b", false, false},
+		{"c = 1", "b", true, false},
+		{"c > 1", "a, b", true, false},
+		{"c > 1", "c, a, b", false, false},
 		// Priority 2 ordered by indexed columns skips Sort.
-		{"d > 2", "d", false},
-		{"d > 2", "d DESC NULLS FIRST", false},
-		{"f = 1", "d DESC, f ASC", false},
+		{"d > 2", "d", false, false},
+		{"d > 2", "d DESC NULLS FIRST", false, false},
+		{"f = 1", "d DESC, f ASC", false, false},
 		// Priority 2 with unindexed trailing ORDER BY column needs Sort.
-		{"f = 1", "d, g", true},
+		{"f = 1", "d, g", true, false},
 		// Priority 2 with PK-prefix ORDER BY streams table_row in PK order.
-		{"f = 1", "a, b", false},
-		{"f = 1", "a DESC, b DESC", false},
-		{"f = 1", "a DESC", false},
-		{"f = 1", "a ASC, b DESC", true},
+		{"f = 1", "a, b", false, false},
+		{"f = 1", "a DESC, b DESC", false, false},
+		{"f = 1", "a DESC", false, false},
+		{"f = 1", "a ASC, b DESC", true, false},
 		// Priority 3 ORDER BY-only bitmap scan skips Sort for <col> or <col>, <pk...>.
-		{"TRUE", "d", false},
-		{"TRUE", "d DESC NULLS LAST", false},
-		{"TRUE", "d DESC, a ASC, b ASC", false},
-		{"TRUE", "d, g", true},
+		{"TRUE", "d", false, false},
+		{"TRUE", "d DESC NULLS LAST", false, false},
+		{"TRUE", "d DESC, a ASC, b ASC", false, false},
+		{"TRUE", "d, g", true, false},
 	} {
 		sql := "SELECT * FROM t WHERE " + c.where + " ORDER BY " + c.order
-		if got := sorts(planOf(t, tbl, sql, nil)); got != c.sorted {
+		p := planOf(t, tbl, sql, nil)
+		if got := sorts(p); got != c.sorted {
 			t.Errorf("the plan of %s sorts: %t, want %t", sql, got, c.sorted)
+		}
+		if got := Scans(p)[0].Reverse; got != c.reverse {
+			t.Errorf("the scan of %s reads in reverse: %t, want %t", sql, got, c.reverse)
 		}
 	}
 	for sql, sorted := range map[string]bool{
 		"SELECT ARRAY(SELECT x.b FROM t AS x WHERE x.a = t.a ORDER BY x.b) AS bs FROM t":      false,
-		"SELECT ARRAY(SELECT x.b FROM t AS x WHERE x.a = t.a ORDER BY x.b DESC) AS bs FROM t": true,
+		"SELECT ARRAY(SELECT x.b FROM t AS x WHERE x.a = t.a ORDER BY x.b DESC) AS bs FROM t": false,
+		"SELECT ARRAY(SELECT x.b FROM t AS x WHERE x.a = t.a ORDER BY x.c) AS bs FROM t":      true,
 	} {
 		if got := sorts(planOf(t, tbl, sql, nil)); got != sorted {
 			t.Errorf("the plan of %s sorts: %t, want %t", sql, got, sorted)

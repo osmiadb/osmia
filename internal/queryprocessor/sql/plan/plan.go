@@ -106,9 +106,6 @@ type Subplans struct {
 	Types []bind.UsedType
 	// Links holds table-level LINKs traversed by expressions in the statement.
 	Links []bind.UsedLink
-	// keepsRows holds, at the Index of each subquery, whether the statement
-	// keeps values of its rows by the size of the rows (cover.go).
-	keepsRows []bool
 	// optional holds, at the Index of each subquery, whether it is inside
 	// an OPTIONAL item.
 	optional []bool
@@ -163,7 +160,6 @@ func nested(n bind.Nested) Subplans {
 			}
 		}
 		s.Subqueries = append(s.Subqueries, root)
-		s.keepsRows = append(s.keepsRows, q.KeepsRows)
 		s.optional = append(s.optional, q.Optional)
 	}
 	return s

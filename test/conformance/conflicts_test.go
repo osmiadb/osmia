@@ -429,3 +429,86 @@ func TestAQueryDoesNotWaitForABatchAndReadsTheLastCommit(t *testing.T) {
 		},
 	})
 }
+
+// A SELECT with LIMIT reads the range of the keys that it scanned: from the
+// start of its range up to the last row that it took, or from the end of
+// its range in the reverse order of the key, by the primary key and by a
+// unique constraint. A commit that writes a key past that row does not
+// conflict with the transaction, and a commit that writes a key inside the
+// rows that it took does. A scan of several ranges that LIMIT stops in its
+// first range reads no other range, and LIMIT 0 reads nothing.
+func TestALimitReadsTheRangeUpToTheLastRowThatItTook(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE lim (id INT64, k INT64, v INT64, PRIMARY KEY (id), CONSTRAINT lim_k UNIQUE (k))"),
+			sqlStep("CREATE TABLE marks (id INT64, PRIMARY KEY (id))"),
+		)
+		for id := int64(10); id <= 100; id += 10 {
+			cl.batch(t, sqlStep("INSERT INTO lim (id, k, v) VALUES ($p1, $p1 + 1000, 0)", int64Value(id)))
+		}
+		mark := int64(0)
+		for _, cc := range []struct {
+			name, sql string
+			rows      []int64
+			// write is the batch that commits while the transaction runs,
+			// and undo the batch that takes its row away after the case.
+			write, undo string
+			conflict    bool
+		}{
+			{"ORDER BY id LIMIT 5, and an insert past the fifth row", "SELECT id FROM lim ORDER BY id LIMIT 5", []int64{10, 20, 30, 40, 50},
+				"INSERT INTO lim (id, k, v) VALUES (55, 1055, 0)", "DELETE FROM lim WHERE id = 55", false},
+			{"ORDER BY id LIMIT 5, and an insert among its rows", "SELECT id FROM lim ORDER BY id LIMIT 5", []int64{10, 20, 30, 40, 50},
+				"INSERT INTO lim (id, k, v) VALUES (45, 1045, 0)", "DELETE FROM lim WHERE id = 45", true},
+			{"ORDER BY id LIMIT 5, and an update of a row past the fifth", "SELECT id FROM lim ORDER BY id LIMIT 5", []int64{10, 20, 30, 40, 50},
+				"UPDATE lim SET v = v + 1 WHERE id = 60", "", false},
+			{"ORDER BY id LIMIT 5, and an update of its fifth row", "SELECT id FROM lim ORDER BY id LIMIT 5", []int64{10, 20, 30, 40, 50},
+				"UPDATE lim SET v = v + 1 WHERE id = 50", "", true},
+			{"ORDER BY id DESC LIMIT 5, and an insert past the fifth row", "SELECT id FROM lim ORDER BY id DESC LIMIT 5", []int64{100, 90, 80, 70, 60},
+				"INSERT INTO lim (id, k, v) VALUES (55, 1055, 0)", "DELETE FROM lim WHERE id = 55", false},
+			{"ORDER BY id DESC LIMIT 5, and an insert among its rows", "SELECT id FROM lim ORDER BY id DESC LIMIT 5", []int64{100, 90, 80, 70, 60},
+				"INSERT INTO lim (id, k, v) VALUES (65, 1065, 0)", "DELETE FROM lim WHERE id = 65", true},
+			{"WHERE id > 20 LIMIT 5, and an insert past the fifth row", "SELECT id FROM lim WHERE id > 20 LIMIT 5", []int64{30, 40, 50, 60, 70},
+				"INSERT INTO lim (id, k, v) VALUES (75, 1075, 0)", "DELETE FROM lim WHERE id = 75", false},
+			{"WHERE id > 20 LIMIT 5, and an insert among its rows", "SELECT id FROM lim WHERE id > 20 LIMIT 5", []int64{30, 40, 50, 60, 70},
+				"INSERT INTO lim (id, k, v) VALUES (35, 1035, 0)", "DELETE FROM lim WHERE id = 35", true},
+			{"WHERE k > 1020 ORDER BY k LIMIT 5, and an insert past the fifth row", "SELECT id FROM lim WHERE k > 1020 ORDER BY k LIMIT 5", []int64{30, 40, 50, 60, 70},
+				"INSERT INTO lim (id, k, v) VALUES (1, 1075, 0)", "DELETE FROM lim WHERE id = 1", false},
+			{"WHERE k > 1020 ORDER BY k LIMIT 5, and an insert among its rows", "SELECT id FROM lim WHERE k > 1020 ORDER BY k LIMIT 5", []int64{30, 40, 50, 60, 70},
+				"INSERT INTO lim (id, k, v) VALUES (1, 1035, 0)", "DELETE FROM lim WHERE id = 1", true},
+			{"WHERE k > 1020 ORDER BY k DESC LIMIT 5, and an insert past the fifth row", "SELECT id FROM lim WHERE k > 1020 ORDER BY k DESC LIMIT 5", []int64{100, 90, 80, 70, 60},
+				"INSERT INTO lim (id, k, v) VALUES (1, 1055, 0)", "DELETE FROM lim WHERE id = 1", false},
+			{"WHERE k > 1020 ORDER BY k DESC LIMIT 5, and an insert among its rows", "SELECT id FROM lim WHERE k > 1020 ORDER BY k DESC LIMIT 5", []int64{100, 90, 80, 70, 60},
+				"INSERT INTO lim (id, k, v) VALUES (1, 1065, 0)", "DELETE FROM lim WHERE id = 1", true},
+			{"IN (10, 50, 90) ORDER BY id LIMIT 1, and an update of a row of another range", "SELECT id FROM lim WHERE id IN (90, 10, 50) ORDER BY id LIMIT 1", []int64{10},
+				"UPDATE lim SET v = v + 1 WHERE id = 50", "", false},
+			{"IN (10, 50, 90) ORDER BY id LIMIT 1, and an update of its row", "SELECT id FROM lim WHERE id IN (90, 10, 50) ORDER BY id LIMIT 1", []int64{10},
+				"UPDATE lim SET v = v + 1 WHERE id = 10", "", true},
+			{"LIMIT 0, and an insert", "SELECT id FROM lim LIMIT 0", nil,
+				"INSERT INTO lim (id, k, v) VALUES (5, 1005, 0)", "DELETE FROM lim WHERE id = 5", false},
+		} {
+			t.Run(cc.name, func(t *testing.T) {
+				mark++
+				tx := cl.begin(t, &osmiav1.BeginTx{})
+				r := tx.run(t, sqlStep(cc.sql))
+				if got := rowInt64s(r.GetRows().GetRows(), 0); !slices.Equal(got, cc.rows) {
+					t.Fatalf("%s = %v, want %v", cc.sql, got, cc.rows)
+				}
+				tx.run(t, sqlStep("INSERT INTO marks (id) VALUES ($p1)", int64Value(mark)))
+				cl.batch(t, sqlStep(cc.write))
+				got := tx.commit(t)
+				switch {
+				case cc.conflict && (got.code != connect.CodeAborted || got.reason != "TX_CONFLICT"):
+					t.Errorf("the commit after %q = %v, want TX_CONFLICT", cc.write, got)
+				case !cc.conflict && got.code != 0:
+					t.Errorf("the commit after %q = %v, want the commit", cc.write, got)
+				}
+				if cc.undo != "" {
+					cl.batch(t, sqlStep(cc.undo))
+				}
+			})
+		}
+	}))
+}

@@ -230,11 +230,11 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 // a statement reads, as EXPLAIN shows, and a batch conflicts only when a
 // later commit wrote into them: IN reads the keys of its values, and IS
 // NULL reads no key, because no row has NULL in its primary key. A scan
-// that LIMIT stops reads each of its ranges still. EXPLAIN reads no range:
-// a write into its table is no conflict. It uses the definitions of the
-// tables of its statement, so a batch that explained a statement on a table
-// that a later commit dropped conflicts, and its run again fails with
-// OBJECT_NOT_FOUND.
+// that LIMIT stops reads no range after the row at which it stops. EXPLAIN
+// reads no range: a write into its table is no conflict. It uses the
+// definitions of the tables of its statement, so a batch that explained a
+// statement on a table that a later commit dropped conflicts, and its run
+// again fails with OBJECT_NOT_FOUND.
 func TestInAndIsNullNarrowTheRangesOfAConflict(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -267,7 +267,7 @@ func TestInAndIsNullNarrowTheRangesOfAConflict(t *testing.T) {
 				{name: "IN, and a delete of a key of its list", a: sqlBatch(byIn), b: sqlBatch("DELETE FROM t WHERE id = 1"), conflict: true, check: wantSelect(2)},
 				// t has the keys 2, 3, and 5.
 				{name: "IN with a key that no row has, and an insert of it", a: sqlBatch("SELECT id FROM t WHERE id IN (4, 5)"), b: sqlBatch("INSERT INTO t (id, v) VALUES (4, 0)"), conflict: true, check: wantSelect(4, 5)},
-				{name: "IN with LIMIT, and an insert of a key after its first row", a: sqlBatch("SELECT id FROM t WHERE id IN (2, 6) ORDER BY id LIMIT 1"), b: sqlBatch("INSERT INTO t (id, v) VALUES (6, 0)"), conflict: true, check: wantSelect(2)},
+				{name: "IN with LIMIT, and an insert of a key after its first row", a: sqlBatch("SELECT id FROM t WHERE id IN (2, 6) ORDER BY id LIMIT 1"), b: sqlBatch("INSERT INTO t (id, v) VALUES (6, 0)"), check: wantSelect(2)},
 				{name: "IN and a bound, and an insert of a key of the list out of the bound", a: sqlBatch("SELECT id FROM t WHERE id IN (2, 7) AND id < 7"), b: sqlBatch("INSERT INTO t (id, v) VALUES (7, 0)"), check: wantSelect(2)},
 				// t has the keys 2 to 7.
 				{name: "an UPDATE with IN, and an insert of a key out of its list", a: sqlBatch("UPDATE t SET v = 2 WHERE id IN (1, 4)"), b: sqlBatch("INSERT INTO t (id, v) VALUES (9, 0)"), check: wantFirstCount(1)},

@@ -122,17 +122,17 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Cursor: %v", err)
 	}
-	if err := cur.Scan(srcShared, shSpan.Start, shSpan.End, func(_, v []byte) error {
+	if err := cur.LookupRange(shSpan.Start, shSpan.End, func(_, v []byte) error {
 		curVals = append(curVals, string(v))
 		return nil
 	}); err != nil {
-		t.Fatalf("Cursor.Scan shared: %v", err)
+		t.Fatalf("Cursor.LookupRange shared: %v", err)
 	}
 	if err := cur.Close(); err != nil {
 		t.Fatalf("Cursor.Close: %v", err)
 	}
 	if !slices.Equal(curVals, []string{"shared-v1", "shared-v2"}) {
-		t.Fatalf("Cursor.Scan shared = %v, want [shared-v1 shared-v2]", curVals)
+		t.Fatalf("Cursor.LookupRange shared = %v, want [shared-v1 shared-v2]", curVals)
 	}
 
 	// Verify read_record budget accounting matches both Data Shard and SHARED reads.

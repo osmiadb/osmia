@@ -72,6 +72,9 @@ func shape(n Node) string {
 	if s, ok := n.(*Sort); ok && s.Store {
 		name = "SortStore"
 	}
+	if s, ok := n.(*Scan); ok && s.Reverse {
+		name = "ScanReverse"
+	}
 	inputs := n.Inputs()
 	if len(inputs) == 0 {
 		return name
@@ -143,7 +146,9 @@ func TestTheNodesOfAQueryRunItsClausesInOneOrder(t *testing.T) {
 		{"SELECT c FROM t ORDER BY a", "Project(Scan)", 1},
 		{"SELECT c FROM t WHERE c > 1 ORDER BY a, b LIMIT 3", "Project(Limit(Filter(Scan)))", 1},
 		{"SELECT c FROM t ORDER BY b", "Project(Sort(Scan))", 1},
-		{"SELECT c FROM t ORDER BY a DESC", "Project(Sort(Scan))", 1},
+		{"SELECT c FROM t ORDER BY a DESC", "Project(ScanReverse)", 1},
+		{"SELECT c FROM t ORDER BY a DESC, b DESC LIMIT 5", "Project(Limit(ScanReverse))", 1},
+		{"SELECT c FROM t ORDER BY a DESC, b LIMIT 5", "Project(Limit(Sort(Scan)))", 1},
 		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x", "Project(Join(Scan, Unnest))", 3},
 		// A join keeps the order of the rows of its first item.
 		{"SELECT x FROM u, unnest(ARRAY[u.a]) AS x WHERE x > 1 ORDER BY u.id LIMIT 1", "Project(Limit(Join(Scan, Unnest)))", 1},

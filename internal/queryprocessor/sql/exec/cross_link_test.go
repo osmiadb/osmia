@@ -122,6 +122,7 @@ func (r *recordingTxn) ScanReverse(src catalog.ReadSource, start, end []byte, fn
 }
 
 func (r *recordingTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
+	r.record(src, lower)
 	r.recordRead(src, lower, upper)
 	return r.pageTestTxn.RecordReadRange(src, lower, upper)
 }
@@ -140,11 +141,11 @@ type recordingCursor struct{ r *recordingTxn }
 func (c *recordingCursor) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return c.r.Get(src, key)
 }
-func (c *recordingCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.r.Scan(src, lower, upper, fn)
+func (c *recordingCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.r.LookupRange(lower, upper, fn)
 }
-func (c *recordingCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
-	return c.r.ScanReverse(src, lower, upper, fn)
+func (c *recordingCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.r.LookupRangeReverse(lower, upper, fn)
 }
 func (c *recordingCursor) Lookup(key []byte) ([]byte, bool, error) {
 	return c.r.Lookup(key)

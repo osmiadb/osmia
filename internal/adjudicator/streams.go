@@ -53,7 +53,8 @@ func decodeStreamEnd(value []byte) (uint64, error) {
 
 // streamKinds are the kinds of the keys of the state of the Streams that the
 // Adjudicator keeps.
-var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState, keys.ScheduleState}
+var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd, keys.ConsumerState, keys.ScheduleState,
+	keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup}
 
 // touchesStreams reports whether m writes the state of the Streams that the
 // Adjudicator keeps: a key of the kinds of streamKinds, or a stream of the
@@ -117,6 +118,8 @@ func opStream(op commitrequest.StreamOp) logentry.StreamID {
 		return logentry.StreamID(op.Schedule)
 	case commitrequest.ScheduleLiquidate:
 		return logentry.StreamID(op.Schedule)
+	case commitrequest.OutboxDeliver:
+		return logentry.StreamID(op.Group.Target)
 	}
 	return 0
 }
@@ -166,8 +169,8 @@ func referencedStreams(req commitrequest.Request) []logentry.StreamID {
 // with no Schedule or an empty name, a Schedule has a kind with no meaning,
 // or a mutation of the request also writes the state of the Streams.
 func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, readPoint commitrequest.ReadChunk, readRange commitrequest.ReadRange) error {
-	if len(streams) > 0 && (readPoint == nil || readRange == nil) {
-		return fmt.Errorf("commit request references %d streams, but the Adjudicator has no ReadChunk or ReadRange reader", len(streams))
+	if (len(streams) > 0 || slices.ContainsFunc(req.StreamOps, isOutboxOp)) && (readPoint == nil || readRange == nil) {
+		return fmt.Errorf("commit request references %d streams or the outbox, but the Adjudicator has no ReadChunk or ReadRange reader", len(streams))
 	}
 	if len(req.StreamOps) == 0 {
 		return nil
@@ -187,6 +190,15 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 	}
 	var seen []limitsOf
 	for i, op := range req.StreamOps {
+		if isOutboxOp(op) {
+			if outboxAlone(op) && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
+				return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
+			}
+			if err := checkOutboxOp(op); err != nil {
+				return fmt.Errorf("stream operation %d of %d %w", i, len(req.StreamOps), err)
+			}
+			continue
+		}
 		stream, tenant := opStream(op), keyspace.NoTenant()
 		switch op := op.(type) {
 		case commitrequest.StreamEmit:
@@ -257,7 +269,7 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 				return fmt.Errorf("stream operation %d of %d counts the skipped times of a schedule in a request that does not change the catalog", i, len(req.StreamOps))
 			}
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, ConsumerSeek, ConsumerInsertDLQ, ScheduleFire, and ScheduleLiquidate", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, ConsumerSeek, ConsumerInsertDLQ, ScheduleFire, ScheduleLiquidate, and the operations of EMIT ASYNC INTO", i, len(req.StreamOps), op)
 		}
 		if _, alone := consumerOp(op); alone && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
 			return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
@@ -311,7 +323,8 @@ func checkEmit(e commitrequest.StreamEmit) error {
 // counts of each tenant, the oldest visible events where a limit can delete
 // them, and the scheduled events that a name or a CANCEL names.
 func initialWants(req commitrequest.Request, streams []logentry.StreamID) *streamLoads {
-	if dropped, _ := droppedConsumers(req.Mutations); len(streams) == 0 && len(dropped) == 0 && !req.FenceTransition.Changes() {
+	if dropped, _ := droppedConsumers(req.Mutations); len(streams) == 0 && len(dropped) == 0 && !req.FenceTransition.Changes() &&
+		!slices.ContainsFunc(req.StreamOps, isOutboxOp) {
 		return nil
 	}
 	l := newStreamLoads()
@@ -399,6 +412,8 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 			l.wantPoint(keyspace.StreamShardStatsKey(op.Schedule))
 		case commitrequest.ScheduleLiquidate:
 			l.wantPoint(keyspace.ScheduleStateKey(op.Schedule))
+		default:
+			wantOutbox(l, op)
 		}
 	}
 	return l

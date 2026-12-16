@@ -191,6 +191,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		CatalogVersion: sh.catalogVersion(),
 		ObjectIDs:      highest,
 		ShardMapEpoch:  func() uint64 { return n.router.currentMap().Epoch },
+		ShardID:        string(sh.id),
 		Fences:         fences,
 		FenceChanged:   n.fenceChanged(sh),
 		Metrics:        adjM,

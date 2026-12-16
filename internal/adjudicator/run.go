@@ -45,6 +45,8 @@ type streamCache struct {
 	// newID gives the event IDs of the ticks of the automatic firing of the
 	// Schedules: UUIDs of version 7 of the leader clock.
 	newID func() uuid.UUID
+	// outbox is what the operations of EMIT ASYNC INTO need of the shard.
+	outbox outboxConfig
 }
 
 func newStreamCache(floor logentry.LSN, maxBytes int64) streamCache {
@@ -238,6 +240,7 @@ type streamRun struct {
 
 	str runStreams
 	con runConsumers
+	ob  runOutbox
 
 	// more is true when the operation of the run left work for a next run.
 	// next is the earliest deadline that the operation of the run left,
@@ -455,6 +458,9 @@ func (k *kvStage) clearRange(span keyspace.Span) {
 	k.truncateRange(span)
 }
 
+// writesState reports whether the entry writes a key or deletes a range.
+func (k *kvStage) writesState() bool { return len(k.diff) > 0 || len(k.truncated) > 0 }
+
 // deletes reports whether the entry writes the deletion of key.
 func (k *kvStage) deletes(key []byte) bool {
 	d, in := k.diff[string(key)]
@@ -557,6 +563,14 @@ func (k *kvStage) commit(cache *kvcache.Cache, lsn logentry.LSN, ranges []commit
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
 var noStreamRun streamRun
 
+// outboxStep is what the operations of EMIT ASYNC INTO of a request need of
+// it: the LSN that its entry gets, and its tenant, the sender of the events
+// of its OutboxEmits.
+type outboxStep struct {
+	next   logentry.LSN
+	sender keyspace.Tenant
+}
+
 // prepare decides the operations ops at the leader time now, without
 // changing the cache: it sets the new fence of fence first, so that the
 // operations find the deliveries of the tenant given back, deletes the
@@ -565,7 +579,7 @@ var noStreamRun streamRun
 // returns a nil run and no error when it does not have what it needs; the
 // caller lets go of the token of serial, reads what loads wants, and decides
 // the request again.
-func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, fence fenceStep) (*streamRun, error) {
+func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time, fence fenceStep, ob outboxStep) (*streamRun, error) {
 	if len(ops) == 0 && !fence.out.Writes() {
 		return &noStreamRun, nil
 	}
@@ -576,6 +590,7 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 	if !ok {
 		return nil, nil
 	}
+	r.ob.next = ob.next
 	if fence.out.Fenced {
 		r.fenceTenant(fence.tenant)
 		if r.kv.missing || r.err != nil {
@@ -583,17 +598,23 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		}
 	}
 	for _, op := range ops {
-		e, ok := op.(commitrequest.StreamEmit)
-		if !ok {
+		var id logentry.StreamID
+		var lim commitrequest.StreamLimits
+		switch op := op.(type) {
+		case commitrequest.StreamEmit:
+			id, lim = op.Stream, op.Limits
+		case commitrequest.OutboxDeliver:
+			id, lim = logentry.StreamID(op.Group.Target), op.Limits
+		default:
 			continue
 		}
-		s := r.stream(e.Stream)
+		s := r.stream(id)
 		if s.expiryDone {
 			continue
 		}
 		s.expiryDone = true
-		if e.Limits.HasMaxAge {
-			if _, _, ok := r.expire(s, e.Limits.MaxAgeMicros, -1); !ok {
+		if lim.HasMaxAge {
+			if _, _, ok := r.expire(s, lim.MaxAgeMicros, -1); !ok {
 				return r.result()
 			}
 		}
@@ -639,6 +660,24 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			err = r.fire(op)
 		case commitrequest.ScheduleLiquidate:
 			err = r.liquidate(op)
+		case commitrequest.OutboxEmit:
+			err = r.outboxEmit(op, ob.sender)
+		case commitrequest.OutboxDeliver:
+			err = r.outboxDeliver(op)
+		case commitrequest.OutboxAck:
+			r.outboxAck(op)
+		case commitrequest.OutboxRetireDedup:
+			r.outboxRetireDedup(op)
+		case commitrequest.OutboxClearPendingRetire:
+			r.outboxClearPendingRetire(op)
+		case commitrequest.OutboxDiscard:
+			r.outboxDiscard(op)
+		case commitrequest.OutboxDrop:
+			r.outboxDrop(op)
+		case commitrequest.OutboxRecordCutoff:
+			r.outboxRecordCutoff(op)
+		case commitrequest.OutboxSweep:
+			r.outboxSweep()
 		}
 		if err != nil {
 			return nil, err
@@ -726,7 +765,7 @@ func (r *streamRun) result() (*streamRun, error) {
 // each truncated tenant, the write of each key in the order of the keys,
 // and then, for each stream, its events and the positions that it deletes.
 func (r *streamRun) mutations() []logentry.Mutation {
-	if len(r.str.streams) == 0 {
+	if len(r.str.streams) == 0 && !r.kv.writesState() {
 		return nil
 	}
 	out := r.kv.mutations()
@@ -749,14 +788,17 @@ func (r *streamRun) mutations() []logentry.Mutation {
 // transitionOnly reports whether req does nothing but the changes over time
 // of the Streams, the Consumers, and the Schedules: StreamExpire,
 // StreamPromote, ConsumerDeliver, ConsumerExpire, ConsumerBackfill, and
-// ScheduleFire. Its entry is empty when nothing changes, and then it makes
-// no entry.
+// ScheduleFire, or an operation of EMIT ASYNC INTO that runs alone. Its
+// entry is empty when nothing changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
 	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
 		req.Finalize != nil || req.ChangesCatalog {
 		return false
 	}
 	for _, op := range req.StreamOps {
+		if outboxAlone(op) {
+			continue
+		}
 		switch op.(type) {
 		case commitrequest.StreamExpire, commitrequest.StreamPromote,
 			commitrequest.ConsumerDeliver, commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill,
@@ -803,7 +845,13 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	for _, id := range slices.Sorted(maps.Keys(r.skipped)) {
 		c.cons.metrics.ScheduleSkipped(id, r.skipped[id])
 	}
-	if len(r.str.streams) == 0 && !slices.ContainsFunc(mutations, touchesStreams) {
+	if r.ob.delivered > 0 {
+		c.cons.metrics.OutboxDelivered(r.ob.delivered)
+	}
+	if r.ob.discarded > 0 {
+		c.cons.metrics.OutboxDiscarded(r.ob.cause, r.ob.discarded)
+	}
+	if len(r.str.streams) == 0 && !r.kv.writesState() && !slices.ContainsFunc(mutations, touchesStreams) {
 		c.applyConsumers(r)
 		return
 	}

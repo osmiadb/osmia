@@ -350,6 +350,13 @@ func OutboxGroupAgeKey(oldestMicros int64, g OutboxGroup) ([]byte, error) {
 	return binary.BigEndian.AppendUint64(key, g.Target), nil
 }
 
+// OutboxGroupAgeFrom returns the first key of the groups of the shard whose
+// oldest event was committed at micros or later, in the order of
+// OutboxGroupAgeSpan.
+func OutboxGroupAgeFrom(micros int64) []byte {
+	return keyenc.AppendInt64(outboxShardKey(outboxGroupAgeMark), micros)
+}
+
 // OutboxGroupAgeSpan returns the range of the keys of the groups of the
 // shard by the commit time of their oldest event, oldest first.
 func OutboxGroupAgeSpan() Span { return prefixSpan(outboxShardKey(outboxGroupAgeMark)) }
@@ -569,6 +576,21 @@ func OutboxPayloadKey(hour uint64, g OutboxGroup, pos OutboxPos) ([]byte, error)
 		return nil, err
 	}
 	return appendOutboxPos(binary.BigEndian.AppendUint64(key, g.Target), pos), nil
+}
+
+// OutboxPayloadGroupHourSpan returns the range of the keys of the payloads
+// of the events of the group g emitted in the hour hour, in the order of
+// delivery.
+func OutboxPayloadGroupHourSpan(hour uint64, g OutboxGroup) (Span, error) {
+	key, err := OutboxPayloadPrefix(hour, g.Src)
+	if err != nil {
+		return Span{}, err
+	}
+	key, err = appendOutboxTenants(key, g.Dst)
+	if err != nil {
+		return Span{}, err
+	}
+	return prefixSpan(binary.BigEndian.AppendUint64(key, g.Target)), nil
 }
 
 // DecodeOutboxPayloadKey reads a key that OutboxPayloadKey made.
@@ -810,6 +832,20 @@ func DecodeOutboxEntry(value []byte) (OutboxEntry, error) {
 // position up to which the receiver drops the events of one sender shard.
 type OutboxCutoff struct {
 	Epoch, LSN uint64
+}
+
+// Covers reports whether the cutoff c covers the position p: the epoch of
+// p is before c.Epoch, or is c.Epoch with an LSN at or before c.LSN.
+func (c OutboxCutoff) Covers(p OutboxPos) bool {
+	return p.OriginShardMapEpoch < c.Epoch || (p.OriginShardMapEpoch == c.Epoch && p.SourceLSN <= c.LSN)
+}
+
+// Later returns the later of the cutoffs c and d.
+func (c OutboxCutoff) Later(d OutboxCutoff) OutboxCutoff {
+	if d.Epoch > c.Epoch || (d.Epoch == c.Epoch && d.LSN > c.LSN) {
+		return d
+	}
+	return c
 }
 
 // EncodeOutboxCutoff returns the value of the key of a cutoff.

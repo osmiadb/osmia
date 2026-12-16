@@ -1,6 +1,8 @@
 package commitrequest
 
 import (
+	"math"
+	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -26,9 +28,100 @@ import (
 //   - OutboxDiscard and OutboxDrop, on the sender, discard events without
 //     delivery, and OutboxRecordCutoff, on the receiver, keeps the position
 //     up to which DROP OUTBOX TO dropped the events of a sender shard.
+//   - OutboxSweep, on any shard, removes the payloads of the hours whose
+//     events are all gone, and the records of the stored events whose
+//     senders removed them long enough ago.
+//
+// Each operation but OutboxEmit runs alone in its request.
 //
 // A request that carries a time of another shard gives it as its
 // MinCommitTime, so that its commit time comes after that time.
+
+// The limits of the bytes of the events of EMIT ASYNC INTO that a sender
+// holds and has not delivered, as OutboxEventSize counts them.
+const (
+	// MaxOutboxSenderBytes is the limit of one sender tenant, and of the
+	// Global Shard for one receiver.
+	MaxOutboxSenderBytes = 64 << 20
+	// MaxOutboxGlobalBytes is the limit of the Global Shard.
+	MaxOutboxGlobalBytes = 1 << 30
+)
+
+// OutboxEventSize returns the size of the event p that the limits of the
+// outbox count: the bytes of its typed columns and of the names and the
+// values of its headers, and at least the size that a small event of a
+// Stream counts.
+func OutboxEventSize(p keyspace.OutboxPayload) uint64 {
+	n := uint64(len(p.Columns))
+	for _, h := range p.Headers {
+		n += uint64(len(h.Name)) + uint64(len(h.Value))
+	}
+	return max(n, logentry.StreamEvent{}.Size())
+}
+
+// maxShardIDBytes is the longest ID of a shard that the payload of an
+// event of EMIT ASYNC INTO holds, for the bound of its writes.
+const maxShardIDBytes = 64
+
+// MaxWrites returns the most bytes that the entry of a request of the
+// sender src writes for the emit e, as a transaction counts its writes. It
+// fails when a key cannot hold a tenant of e.
+//
+// The emit puts the payload of the event and its key in its group, adds it
+// to the counts of the sender, of the shard, and, on the Global Shard, of
+// the receiver, and to the counts of the live events of its hour of the
+// sender and of the shard, and writes the key of its group, which a new
+// group also puts by its age and by its receiver.
+func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
+	g := keyspace.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
+	var b writeBound
+	pos := keyspace.OutboxPos{}
+	b.add(keyspace.OutboxPayloadKey(0, g, pos))
+	p := e.Payload
+	p.OriginShardID = strings.Repeat("s", maxShardIDBytes)
+	p.EmittedAtMicros = -1
+	payload, err := keyspace.EncodeOutboxPayload(p)
+	if err != nil {
+		return 0, err
+	}
+	b.n += len(payload)
+	b.add(keyspace.OutboxEntryKey(g, pos))
+	b.n += len(keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{}))
+	stats := len(keyspace.EncodeOutboxStats(keyspace.OutboxStats{}))
+	b.add(keyspace.OutboxSenderStatsKey(src))
+	b.add(keyspace.OutboxShardStatsKey(), nil)
+	b.n += 2 * stats
+	if !src.HasTenant() {
+		b.add(keyspace.OutboxDestStatsKey(e.Dst))
+		b.n += stats
+	}
+	count := len(keyspace.EncodeOutboxCount(0))
+	b.add(keyspace.OutboxSenderHourKey(src, 0))
+	b.add(keyspace.OutboxHourRefKey(0), nil)
+	b.n += 2 * count
+	b.add(keyspace.OutboxGroupKey(g))
+	meta, err := keyspace.EncodeOutboxGroupMeta(keyspace.OutboxGroupMeta{
+		PendingCount: math.MaxUint64, PendingBytes: math.MaxUint64, OldestEmittedAtMicros: -1,
+		TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName,
+	})
+	if err != nil {
+		return 0, err
+	}
+	b.n += len(meta)
+	b.add(keyspace.OutboxGroupAgeKey(0, g))
+	b.add(keyspace.OutboxDestIndexKey(g))
+	return b.n, b.err
+}
+
+// The bounds of the operations of EMIT ASYNC INTO.
+const (
+	// MaxOutboxEvents is the most events of one OutboxDeliver, one
+	// OutboxAck, and one OutboxRetireDedup.
+	MaxOutboxEvents = 256
+	// MaxOutboxDiscardEvents is the most events that one OutboxDiscard or
+	// one OutboxDrop discards.
+	MaxOutboxDiscardEvents = 4096
+)
 
 // OutboxEmit adds one event of EMIT ASYNC INTO to the outbox of the shard,
 // for the group of the tenant of the request as the sender, the receiver
@@ -174,6 +267,26 @@ type OutboxRecordCutoff struct {
 	Cutoff        keyspace.OutboxCutoff
 }
 
+// OutboxSweep removes, with deletions of ranges, what no event of EMIT
+// ASYNC INTO needs any more: the payloads of each past hour whose events
+// the shard no longer holds, the payloads of the removed events of an hour
+// at least OutboxPartialSweepHours old whose other events wait, and the
+// records of the events that receivers stored and retired
+// OutboxRetiredHours hours or more before the hour of the commit time. The
+// More of the Answer is true when it left such work for another request.
+type OutboxSweep struct{}
+
+// The hours after which OutboxSweep removes what it removes.
+const (
+	// OutboxRetiredHours is the age in hours at which the records of the
+	// retired events of an hour go.
+	OutboxRetiredHours = 3
+	// OutboxPartialSweepHours is the age in hours at which the payloads of
+	// the removed events of an hour go while other events of the hour
+	// wait.
+	OutboxPartialSweepHours = 20
+)
+
 // TenantPurge removes the state of the tenant TenantTypeID and Tenant of
 // the shard for PURGE TENANT: its events, the state of its Consumers, its
 // outbox, and the records of the events that it received. With
@@ -193,4 +306,5 @@ func (OutboxClearPendingRetire) isStreamOp() {}
 func (OutboxDiscard) isStreamOp()            {}
 func (OutboxDrop) isStreamOp()               {}
 func (OutboxRecordCutoff) isStreamOp()       {}
+func (OutboxSweep) isStreamOp()              {}
 func (TenantPurge) isStreamOp()              {}

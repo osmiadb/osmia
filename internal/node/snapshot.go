@@ -147,7 +147,7 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, 
 	sh.consumers.reset()
 	n.streamDefs.reset()
 	n.outbox.reset(sh)
-	n.outbox.wakeRetry()
+	n.outbox.wakeShard(sh.id)
 	if sh.proc != nil {
 		sh.proc.RecountIdempotencyRecords()
 	}

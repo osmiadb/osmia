@@ -651,7 +651,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		views := sh.machine.Views()
 		ended := adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
-			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: n.consumerSource(sh),
 		})
 		live := sh.adj.Swap(ended)
 		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.publishedLSN()

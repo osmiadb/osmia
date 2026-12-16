@@ -23,32 +23,50 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// readRange is the reader of the ranges of the state of s that the
-// Adjudicator of the tests reads the state of the Streams with, as the node
-// gives it. The Log Layer of the tests applies each committed entry, so the
-// wait for the state at from ends.
-func readRange(s Storage) commitrequest.ReadRange {
-	return func(_ context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
+// stateReader is the reader of the state of s that the Adjudicator of the
+// tests reads the state of the Streams with, as the node gives it. The Log
+// Layer of the tests applies each committed entry, so the wait for the
+// state at from ends.
+func stateReader(s Storage) commitrequest.ReadState {
+	return func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
 		<-s.Wait(from)
 		view, err := s.View()
 		if err != nil {
-			return nil, 0, stateStopped()
+			return nil, stateStopped()
 		}
-		var out []commitrequest.KeyValue
-		err = view.Scan(lower, upper, func(key, value []byte) error {
-			if len(out) == limit {
-				return errEnoughKeys
-			}
-			out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
-			return nil
-		})
-		if errors.Is(err, errEnoughKeys) {
-			err = nil
-		}
-		at := view.LSN()
-		return out, at, errors.Join(err, view.Close())
+		return stateRead{view}, nil
 	}
 }
+
+// stateRead is a read of a View, as stateReader opens it.
+type stateRead struct{ v View }
+
+func (r stateRead) LSN() logentry.LSN { return r.v.LSN() }
+
+func (r stateRead) Get(key []byte) ([]byte, error) {
+	value, found, err := r.v.Get(key)
+	if err != nil || !found {
+		return nil, err
+	}
+	return append([]byte{}, value...), nil
+}
+
+func (r stateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	var out []commitrequest.KeyValue
+	err := r.v.Scan(lower, upper, func(key, value []byte) error {
+		if len(out) == limit {
+			return errEnoughKeys
+		}
+		out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
+		return nil
+	})
+	if errors.Is(err, errEnoughKeys) {
+		err = nil
+	}
+	return out, err
+}
+
+func (r stateRead) Close() error { return r.v.Close() }
 
 // metadataOf returns the metadata of e, as the client gets it.
 func metadataOf(t *testing.T, e *dberr.Error) map[string]string {

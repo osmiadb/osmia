@@ -518,15 +518,14 @@ type Config struct {
 	FenceChanged func(tenant keyspace.Tenant, fenced bool)
 	// Metrics records the metrics. It is nil when no metric is recorded.
 	Metrics Metrics
-	// ReadChunk reads uncached 4,096-bit forward bitmap chunks and keys of
-	// the state of the Streams from a state at or after a requested LSN.
-	// Required when commit requests carry BitmapEdits or StreamOps; may be
-	// nil otherwise.
+	// ReadChunk reads uncached 4,096-bit forward bitmap chunks and counters
+	// from a state at or after a requested LSN. Required when commit
+	// requests carry BitmapEdits or StreamOps; may be nil otherwise.
 	ReadChunk commitrequest.ReadChunk
-	// ReadRange reads the oldest events of the Streams that the Adjudicator
-	// does not hold. Required when commit requests carry StreamOps; may be
-	// nil otherwise.
-	ReadRange commitrequest.ReadRange
+	// ReadState opens the reads of the keys and the ranges of the state of
+	// the Streams that the Adjudicator does not hold. Required when commit
+	// requests carry StreamOps; may be nil otherwise.
+	ReadState commitrequest.ReadState
 	// Consumers gives the Consumers of the Streams of the shard at a catalog
 	// version. When it is nil, the Streams of the shard have no Consumers.
 	Consumers ConsumerSource
@@ -609,7 +608,7 @@ type Adjudicator struct {
 	// streams holds the bounded LRU cache of the state of the Streams.
 	streams   streamCache
 	readChunk commitrequest.ReadChunk
-	readRange commitrequest.ReadRange
+	readState commitrequest.ReadState
 	// waits holds the commits that wait for the Journal.
 	waits *waits
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
@@ -671,7 +670,7 @@ func Start(c Config) *Adjudicator {
 		bitmaps:    newBitmapCache(c.Floor, bmMax),
 		streams:    newStreamCache(c.Floor, streamMax),
 		readChunk:  c.ReadChunk,
-		readRange:  c.ReadRange,
+		readState:  c.ReadState,
 		waits:      newWaits(),
 
 		fences:       newFences(c.Fences),
@@ -776,7 +775,7 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 		return commitrequest.Answer{}, err
 	}
 	streams := referencedStreams(req)
-	if err := checkStreamOps(req, streams, a.readChunk, a.readRange); err != nil {
+	if err := checkStreamOps(req, streams, a.readState); err != nil {
 		return commitrequest.Answer{}, err
 	}
 	pre := preloaded{streams: initialWants(req, streams)}
@@ -861,7 +860,7 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 		return commitrequest.Answer{}, err
 	}
 	streams := referencedStreams(req)
-	if err := checkStreamOps(req, streams, r.a.readChunk, r.a.readRange); err != nil {
+	if err := checkStreamOps(req, streams, r.a.readState); err != nil {
 		return commitrequest.Answer{}, err
 	}
 	// The reads of the run are checked once, against the entries before
@@ -926,7 +925,7 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 		return err
 	}
 	pre.chunks, pre.counters, pre.raised = chunks, counters, raised
-	return a.streams.preload(ctx, pre.streams, a.readChunk, a.readRange)
+	return a.streams.preload(ctx, pre.streams, a.readState)
 }
 
 // decide decides the request req, and appends its entry when it commits. The

@@ -28,6 +28,10 @@ import (
 // calls invalidate, and the sender reads its groups again when the
 // generation that it read them at is no longer the current one.
 //
+// The gate also refuses a send of a group whose send is in flight, so that
+// no two sends of one group overlap, and the end of the send in flight
+// then calls released.
+//
 // An outboxSendGate is safe for concurrent use.
 type outboxSendGate struct {
 	mu sync.Mutex
@@ -40,7 +44,10 @@ type outboxSendGate struct {
 	// idle holds, for each sender and receiver that a stop waits for, the
 	// channel that closes when it has no send in flight.
 	idle map[gateParty]chan struct{}
-	gen  uint64
+	// inFlight holds each group with a send in flight, and true when begin
+	// refused another send of it.
+	inFlight map[keyspace.OutboxGroup]bool
+	gen      uint64
 	// released, when it is not nil, is called without mu after the last
 	// stop of a sender or a receiver is released.
 	released func()
@@ -56,13 +63,14 @@ type gateParty struct {
 // newOutboxSendGate returns a gate that calls released, when it is not nil,
 // after the last stop of a sender or a receiver is released.
 func newOutboxSendGate(released func()) *outboxSendGate {
-	return &outboxSendGate{stopped: map[gateParty]int{}, sending: map[gateParty]int{}, idle: map[gateParty]chan struct{}{}, released: released}
+	return &outboxSendGate{stopped: map[gateParty]int{}, sending: map[gateParty]int{}, idle: map[gateParty]chan struct{}{}, inFlight: map[keyspace.OutboxGroup]bool{}, released: released}
 }
 
 // begin starts a send of the events of the group g. ok is false when a stop
-// holds the sender or the receiver of g: the send does not start, and the
-// caller sends another group. Otherwise the caller calls end once when the
-// send has ended, whether it stored the events or not.
+// holds the sender or the receiver of g, or a send of g is in flight: the
+// send does not start, and the caller sends another group. Otherwise the
+// caller calls end once when the send has ended, whether it stored the
+// events or not.
 func (gt *outboxSendGate) begin(g keyspace.OutboxGroup) (end func(), ok bool) {
 	src, dst := gateParty{tenant: g.Src, src: true}, gateParty{tenant: g.Dst}
 	gt.mu.Lock()
@@ -70,15 +78,25 @@ func (gt *outboxSendGate) begin(g keyspace.OutboxGroup) (end func(), ok bool) {
 	if gt.stopped[src] > 0 || gt.stopped[dst] > 0 {
 		return nil, false
 	}
+	if _, busy := gt.inFlight[g]; busy {
+		gt.inFlight[g] = true
+		return nil, false
+	}
+	gt.inFlight[g] = false
 	gt.sending[src]++
 	gt.sending[dst]++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			gt.mu.Lock()
-			defer gt.mu.Unlock()
 			gt.done(src)
 			gt.done(dst)
+			refused := gt.inFlight[g]
+			delete(gt.inFlight, g)
+			gt.mu.Unlock()
+			if refused && gt.released != nil {
+				gt.released()
+			}
 		})
 	}, true
 }

@@ -144,8 +144,11 @@ func (l *streamLoads) isLoose(id string) bool {
 // preload reads each key and range that loads wants and that the cache does
 // not hold, before the caller takes the token of serial, and holds it: a
 // key or a range with no item from a state at the floor or after it, and
-// more keys of a window from a state at its LSN or after it.
-func (c *streamCache) preload(ctx context.Context, loads *streamLoads, readPoint commitrequest.ReadChunk, readRange commitrequest.ReadRange) error {
+// more keys of a window from a state at its LSN or after it. Each round
+// reads every such key and range from one read of read, of a state at the
+// latest of those LSNs or after it. A key or a range that an entry changed
+// after that state goes to the next round.
+func (c *streamCache) preload(ctx context.Context, loads *streamLoads, read commitrequest.ReadState) error {
 	if loads == nil {
 		return nil
 	}
@@ -156,68 +159,88 @@ func (c *streamCache) preload(ctx context.Context, loads *streamLoads, readPoint
 		}
 		loads.set, loads.needSet = set, false
 	}
-	for _, w := range loads.wants {
-		for {
-			c.mu.Lock()
+	pending := slices.Clone(loads.wants)
+	for {
+		var need []streamWant
+		var from logentry.LSN
+		c.mu.Lock()
+		for _, w := range pending {
 			it := c.cache.Get(w.id)
 			if it != nil && it.Holds(w.n) {
 				c.cache.Touch(it)
-				c.mu.Unlock()
-				break
+				continue
 			}
 			if l, ok := loads.loaded[w.id]; ok && l.holds(w) && c.cache.Fresh(w.id, l.at, w.loose) {
-				c.mu.Unlock()
-				break
+				continue
 			}
-			from := c.cache.Floor(w.loose)
+			from = max(from, c.cache.Floor(w.loose))
 			if it != nil {
 				from = max(from, it.LSN())
 			}
-			c.mu.Unlock()
-
-			var l loadedStream
-			var err error
-			if w.window {
-				var kvs []commitrequest.KeyValue
-				kvs, l.at, err = readRange(ctx, w.key, w.end, w.n, from)
-				l.entries, l.complete = cloneEntries(kvs), len(kvs) < w.n
-			} else {
-				var v []byte
-				v, l.at, err = readPoint(ctx, w.key, from)
-				l.value = bytes.Clone(v)
-			}
-			if err != nil {
-				return err
-			}
-			c.mu.Lock()
-			if !c.cache.Fresh(w.id, l.at, w.loose) {
+			need = append(need, w)
+		}
+		c.mu.Unlock()
+		if len(need) == 0 {
+			return nil
+		}
+		got, at, err := readWants(ctx, read, from, need)
+		if err != nil {
+			return err
+		}
+		pending = pending[:0]
+		c.mu.Lock()
+		for i, w := range need {
+			if !c.cache.Fresh(w.id, at, w.loose) {
 				// An entry changed the key or the range after the state
 				// that the read saw.
-				c.mu.Unlock()
-				if err := ctx.Err(); err != nil {
-					return err
-				}
+				pending = append(pending, w)
 				continue
 			}
+			l := got[i]
 			loads.loaded[w.id] = l
 			if w.window {
 				c.cache.PutWindow(keyspace.Span{Start: w.key, End: w.end}, l.entries, l.complete, l.at, w.loose)
 			} else {
 				c.cache.PutPoint(w.key, l.value, l.at)
 			}
-			c.mu.Unlock()
-			break
+		}
+		c.mu.Unlock()
+		if len(pending) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
-	return nil
 }
 
-func cloneEntries(kvs []commitrequest.KeyValue) []commitrequest.KeyValue {
-	out := make([]commitrequest.KeyValue, len(kvs))
-	for i, kv := range kvs {
-		out[i] = commitrequest.KeyValue{Key: bytes.Clone(kv.Key), Value: bytes.Clone(kv.Value)}
+// readWants reads each key and range of wants from one read of read, of a
+// state at the LSN from or after it, and returns what it read of each, in
+// the order of wants, and the LSN of the state.
+func readWants(ctx context.Context, read commitrequest.ReadState, from logentry.LSN, wants []streamWant) ([]loadedStream, logentry.LSN, error) {
+	r, err := read(ctx, from)
+	if err != nil {
+		return nil, 0, err
 	}
-	return out
+	at := r.LSN()
+	got := make([]loadedStream, len(wants))
+	for i, w := range wants {
+		l := loadedStream{at: at}
+		if w.window {
+			l.entries, err = r.Scan(w.key, w.end, w.n)
+			l.complete = len(l.entries) < w.n
+		} else {
+			l.value, err = r.Get(w.key)
+		}
+		if err != nil {
+			break
+		}
+		got[i] = l
+	}
+	if err = errors.Join(err, r.Close()); err != nil {
+		return nil, 0, err
+	}
+	return got, at, nil
 }
 
 // streamRun decides the StreamOps of one request on the state after the last

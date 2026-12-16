@@ -28,6 +28,9 @@ type outboxTransport interface {
 	// dst to the records of their hour of retirement, at a commit time at
 	// or after after.
 	retire(ctx context.Context, dst keyspace.Tenant, ids [][16]byte, after time.Time) error
+	// receiverShard returns the ID of the shard that holds the receiver
+	// dst.
+	receiverShard(dst keyspace.Tenant) (string, error)
 }
 
 // outboxSend is a group of events that a sender sends: its group, the kind
@@ -73,6 +76,14 @@ func (t localOutboxTransport) receiver(dst keyspace.Tenant) (*shardUnit, error) 
 		return nil, fmt.Errorf("the router gave a shard of the type %T for a receiver of EMIT ASYNC INTO", sh)
 	}
 	return ns.unit, nil
+}
+
+func (t localOutboxTransport) receiverShard(dst keyspace.Tenant) (string, error) {
+	sh, err := t.receiver(dst)
+	if err != nil {
+		return "", err
+	}
+	return sh.id, nil
 }
 
 func (t localOutboxTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {

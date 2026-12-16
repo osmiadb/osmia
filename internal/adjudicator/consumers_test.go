@@ -89,7 +89,7 @@ func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 	e := &consumerEnv{streamEnv: &streamEnv{j: newJournal(0), clk: &streamClock{now: t0}}, set: set, ready: map[uint64]int{}}
 	e.cs = newChunkStore(e.j)
 	e.a = Start(Config{
-		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange,
+		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState,
 		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
 		ConsumersReady: func(ids []uint64) {
 			for _, id := range ids {
@@ -1154,7 +1154,7 @@ func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
 		t.Fatalf("the first step of the backfill = %+v, %v, want more", ans, err)
 	}
 	// A new leader on the same state runs the backfill from the start.
-	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
+	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
 		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }})
 	e.mustCommit(t, e.event(1, "t1", ""))
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
@@ -3366,7 +3366,7 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 	if st := e.checkConsumer(t, c); len(st.tenants[string(part)].skips) != 2 {
 		t.Fatalf("the REDRIVE and the deletion ahead of the backfill left %d keys of the events that it skips, want 2", len(st.tenants[string(part)].skips))
 	}
-	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
+	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
 		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }})
 	e.backfillAll(t, c)
 	got := map[[16]byte]int{}

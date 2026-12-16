@@ -1433,7 +1433,7 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 	} else {
 		ans, err = a.termAdjudicator.Commit(ctx, req)
 	}
-	a.n.wakeForWork(req, ans, err)
+	a.n.wakeForWork(a.sh, req, ans, err)
 	a.n.invalidateOutbox(req, ans, err)
 	return ans, err
 }
@@ -1469,7 +1469,7 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	} else {
 		ans, err = r.Alone.Commit(ctx, req)
 	}
-	r.a.n.wakeForWork(req, ans, err)
+	r.a.n.wakeForWork(r.a.sh, req, ans, err)
 	r.a.n.invalidateOutbox(req, ans, err)
 	return ans, err
 }

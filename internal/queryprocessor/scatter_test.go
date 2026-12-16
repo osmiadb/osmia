@@ -293,7 +293,7 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		ObjectIDs:  highest,
 		Metrics:    m,
 		ReadChunk:  ReadChunk(state),
-		ReadRange:  readRange(state),
+		ReadState:  stateReader(state),
 	})
 	proc, err := Start(t.Context(), Config{
 		Storage:     state,

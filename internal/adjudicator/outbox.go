@@ -22,6 +22,9 @@ const (
 	// maxOutboxSweepRanges is the most ranges that one OutboxSweep
 	// deletes.
 	maxOutboxSweepRanges = 256
+	// maxOutboxDropScanGroups is the number of the keys of groups that
+	// OutboxDrop reads at a time.
+	maxOutboxDropScanGroups = 256
 	// outboxLimitName is the value of the limit metadata of an error of
 	// the limits of the outbox.
 	outboxLimitName = "outbox"
@@ -893,42 +896,45 @@ func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
 // a delivery in the hour hour among the records of the hours retired before
 // the hours that a delivery reads by their keys: each such hour that
 // OutboxSweep has not removed yet. It sets dup and committed of each event
-// that it finds, as the reads of the delivery do. It reads the hours one
-// after another, because only the first key after an hour tells the next
-// hour, and it returns false when the run has an error.
+// that it finds, as the reads of the delivery do. It reads those records in
+// one forward scan, which is empty once an OutboxSweep ran in the hour
+// before hour, and it returns false when the run has an error.
 func (r *streamRun) oldRetired(dst keyspace.Tenant, hour uint64, events []commitrequest.OutboxDeliverEvent, dup []bool, committed []int64) bool {
 	if hour < commitrequest.OutboxRetiredHours {
 		return true
 	}
 	end := keyspace.RetiredDedupGroupSpan(hour - commitrequest.OutboxRetiredHours).Start
-	from := keys.RetiredDedup.Tag()
-	for {
-		first, _, ok := r.obScan(keyspace.Span{Start: from, End: end}, 1)
-		if !ok || len(first) == 0 {
-			return true
+	old, ok := r.obScanAll(keyspace.Span{Start: keys.RetiredDedup.Tag(), End: end})
+	if !ok || len(old) == 0 {
+		return true
+	}
+	byID := map[[16]byte][]int{}
+	for i, e := range events {
+		if !dup[i] {
+			byID[e.Event.EventID] = append(byID[e.Event.EventID], i)
 		}
-		h, _, _, err := keyspace.DecodeRetiredDedupKey(first[0].Key)
+	}
+	for _, kv := range old {
+		_, d, id, err := keyspace.DecodeRetiredDedupKey(kv.Key)
 		if err != nil {
 			r.err = err
 			return false
 		}
-		for i, e := range events {
+		if d != dst {
+			continue
+		}
+		for _, i := range byID[id] {
 			if dup[i] {
 				continue
 			}
-			key, err := keyspace.RetiredDedupKey(h, dst, e.Event.EventID)
-			v, found, ok := r.obLookup(key, err)
-			if !ok || !found {
-				continue
-			}
-			if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+			if committed[i], err = keyspace.DecodeDedupCommittedAt(kv.Value); err != nil {
 				r.err = err
 				return false
 			}
 			dup[i] = true
 		}
-		from = keyspace.RetiredDedupGroupSpan(h + 1).Start
 	}
+	return true
 }
 
 // deliveryFits returns how many of the events of the sizes sizes, which a
@@ -1126,7 +1132,10 @@ func (r *streamRun) outboxClearPendingRetire(c commitrequest.OutboxClearPendingR
 }
 
 // outboxRecordCutoff keeps the later of the cutoff of c and the cutoff
-// that the receiver has.
+// that the receiver has. A cutoff of every target (the target 0) covers what
+// a cutoff of one target of the same sender shard at or before it covers:
+// a cutoff of one target that the cutoff of every target covers is not
+// kept, and one that a new cutoff of every target covers is deleted.
 func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 	key, err := keyspace.InboxDedupCutoffKey(c.Dst, c.Target, c.OriginShardID)
 	v, found, ok := r.obLookup(key, err)
@@ -1142,6 +1151,52 @@ func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
 		}
 		if next = had.Later(c.Cutoff); next == had {
 			return
+		}
+	}
+	if c.Target != 0 {
+		all, err := keyspace.InboxDedupCutoffKey(c.Dst, 0, c.OriginShardID)
+		v, found, ok := r.obLookup(all, err)
+		if !ok {
+			return
+		}
+		if found {
+			every, err := keyspace.DecodeOutboxCutoff(v)
+			if err != nil {
+				r.err = err
+				return
+			}
+			if every.Later(next) == every {
+				return
+			}
+		}
+		r.kv.put(key, keyspace.EncodeOutboxCutoff(next), false)
+		return
+	}
+	span, err := keyspace.InboxDedupCutoffSpan(c.Dst)
+	if err != nil {
+		r.err = err
+		return
+	}
+	cutoffs, ok := r.obScanAll(span)
+	if !ok {
+		return
+	}
+	for _, kv := range cutoffs {
+		k, err := keyspace.DecodeInboxDedupKey(kv.Key)
+		if err != nil {
+			r.err = err
+			return
+		}
+		if !k.Cutoff || k.Target == 0 || k.OriginShardID != c.OriginShardID {
+			continue
+		}
+		one, err := keyspace.DecodeOutboxCutoff(kv.Value)
+		if err != nil {
+			r.err = err
+			return
+		}
+		if next.Later(one) == next {
+			r.kv.del(kv.Key)
 		}
 	}
 	r.kv.put(key, keyspace.EncodeOutboxCutoff(next), false)
@@ -1211,7 +1266,11 @@ func (r *streamRun) outboxDiscard(d commitrequest.OutboxDiscard) {
 }
 
 // outboxDrop discards the events of the groups that d names, up to d.Max
-// of them, in the order of the keys of the groups.
+// of them, in the order of the keys of the groups. It reads the keys of the
+// groups in chunks of maxOutboxDropScanGroups keys, and asks for the first
+// keys of each group of a chunk before it discards any, so that a run that
+// misses them reads them in one round. It reads no chunk after the one in
+// which it discarded d.Max events.
 func (r *streamRun) outboxDrop(d commitrequest.OutboxDrop) {
 	var span keyspace.Span
 	var err error
@@ -1224,38 +1283,54 @@ func (r *streamRun) outboxDrop(d commitrequest.OutboxDrop) {
 		r.err = err
 		return
 	}
-	index, ok := r.obScanAll(span)
-	if !ok {
-		return
-	}
-	var groups []keyspace.OutboxGroup
-	for _, kv := range index {
-		var k keyspace.OutboxMetaKey
-		if d.To {
-			k, err = keyspace.DecodeOutboxShardMetaKey(kv.Key)
-		} else {
-			k, err = keyspace.DecodeOutboxMetaKey(kv.Key)
-		}
-		if err != nil {
-			r.err = err
-			return
-		}
-		if !d.HasTarget || k.Group.Target == d.Target {
-			groups = append(groups, k.Group)
-		}
-	}
 	left := d.Max
-	for _, g := range groups {
-		n, rest, ok := r.obDropHead(g, d.HasCutoff, d.Cutoff, left)
+	from := span.Start
+chunks:
+	for {
+		index, more, ok := r.obScan(keyspace.Span{Start: from, End: span.End}, maxOutboxDropScanGroups)
 		if !ok {
 			return
 		}
-		left -= n
-		r.ob.discarded += uint64(n)
-		if rest {
-			r.more = true
+		var groups []keyspace.OutboxGroup
+		for _, kv := range index {
+			var k keyspace.OutboxMetaKey
+			if d.To {
+				k, err = keyspace.DecodeOutboxShardMetaKey(kv.Key)
+			} else {
+				k, err = keyspace.DecodeOutboxMetaKey(kv.Key)
+			}
+			if err != nil {
+				r.err = err
+				return
+			}
+			if !d.HasTarget || k.Group.Target == d.Target {
+				groups = append(groups, k.Group)
+			}
+		}
+		for _, g := range groups {
+			if key, err := keyspace.OutboxGroupKey(g); err == nil {
+				r.kv.loads.wantPoint(key)
+			}
+			if entries, err := keyspace.OutboxEntrySpan(g); err == nil {
+				r.kv.loads.wantLoose(entries, min(left, streamWindow)+1)
+			}
+		}
+		for i, g := range groups {
+			n, rest, ok := r.obDropHead(g, d.HasCutoff, d.Cutoff, left)
+			if !ok {
+				return
+			}
+			left -= n
+			r.ob.discarded += uint64(n)
+			if rest || (left == 0 && (i < len(groups)-1 || more)) {
+				r.more = true
+				break chunks
+			}
+		}
+		if !more || len(index) == 0 {
 			break
 		}
+		from = append(bytes.Clone(index[len(index)-1].Key), 0)
 	}
 	r.ob.cause = manualDropCause
 	r.obFlushRetire()

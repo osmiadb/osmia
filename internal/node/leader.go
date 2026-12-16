@@ -197,7 +197,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		FenceChanged:   n.fenceChanged(sh),
 		Metrics:        adjM,
 		ReadChunk:      queryprocessor.ReadChunk(state),
-		ReadRange:      readRange(views),
+		ReadState:      stateReader(views),
 	}
 	if sh != n.meta {
 		c.Consumers = n.consumerSource(sh)
@@ -271,7 +271,7 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 			n.transitions.wake()
 			n.retirement.wake()
 			n.removal.Wake()
-			n.outbox.wakeRetry()
+			n.outbox.wakeShard(sh.id)
 		}
 		select {
 		case <-changed:

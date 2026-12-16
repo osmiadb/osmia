@@ -335,6 +335,62 @@
 // event. The drop of a Consumer deletes its
 // state on the shard in entries of their own before the entry of the drop,
 // one range for each tenant.
+//
+// # EMIT ASYNC INTO
+//
+// The events of EMIT ASYNC INTO wait in the outbox of the shard of their
+// sender, in the keys of the kinds outbox_meta and outbox_payload, until
+// the shard of their receiver stored them. The operations of EMIT ASYNC
+// INTO of the package commitrequest change these keys, and the records of
+// the stored events in the keys of the kinds inbox_dedup and retired_dedup
+// on the receiver. A run reads them through kv: a point with lookup, and a
+// range through a loose window, which no run replays, with the changes of
+// the run laid over it. So a commit records in the cache the value of each
+// key that it writes, and drops each loose window that a write falls in.
+//
+// The position of an event is the epoch of the ShardMap, the LSN of the
+// entry of its emit, and the order of the emit in the entry. The entry of
+// a request gets the LSN after the last entry that the Adjudicator
+// appended, because the Adjudicator alone appends the entries of the shard
+// in the term, and the Journal numbers them one by one. An entry whose LSN
+// is another fails its request as a defect, as does an entry of
+// OutboxAck, OutboxDiscard, or OutboxDrop, whose key of the events to
+// retire holds that LSN.
+//
+// The counts of the sender, of the receivers of the Global Shard, of the
+// shard, and of the groups change with each event that comes in or goes
+// out, so that the limits of the outbox are checked in O(1): a key of
+// counts that comes to no event is deleted, except the count of an hour of
+// the shard, which stays at 0 until OutboxSweep removes the payloads of the
+// hour with one deletion of a range.
+//
+// An OutboxAck removes each event with deletions of single keys, never with
+// a deletion of a range, so that the deletions of ranges of the KV Store
+// stay with the operations that are rare: OutboxSweep, OutboxDrop, and
+// OutboxDiscard. OutboxDiscard and OutboxDrop remove the events of a group
+// from its head, and remember the first commitrequest.MaxOutboxEvents
+// event IDs of each group as events that the receiver may have stored,
+// because a delivery of those events may have stored them before their
+// removal: the records of the receiver then retire, as after an OutboxAck,
+// instead of staying.
+//
+// An OutboxDeliver that PAUSE OUTBOX or a fence of its receiver holds back
+// commits no entry: decide answers it before the scheduled events of its
+// target become visible, and before its old events expire. A delivery
+// finds the record of an event in each hour of retired_dedup that
+// OutboxSweep has not removed: by its key in the last
+// commitrequest.OutboxRetiredHours+1 hours, and in each older hour that the
+// shard still has, which it finds one after another.
+//
+// OutboxSweep removes at most maxOutboxSweepRanges ranges in one entry.
+// The past hours with no live event come first, each with one range, and
+// only they set More, so the requests that follow remove at least one of
+// them each and end. An hour at least
+// commitrequest.OutboxPartialSweepHours old whose events do not all wait
+// gets one range for each run of the keys of its payloads between the
+// events that wait, with the ranges that are left; when the hour has more
+// such runs, the first of them go, and the others stay until the events
+// between them go.
 package adjudicator
 
 import (
@@ -447,9 +503,11 @@ type Config struct {
 	// term.
 	ObjectIDs uint64
 	// ShardMapEpoch returns the epoch of the current ShardMap, which the
-	// position of an event of EMIT ASYNC INTO holds. It is nil on a shard
-	// that sends no such event.
+	// position of an event of EMIT ASYNC INTO holds, and ShardID is the ID
+	// of the shard, which the event holds as the shard that committed it.
+	// ShardMapEpoch is nil on a shard that sends no such event.
 	ShardMapEpoch func() uint64
+	ShardID       string
 	// Fences are the fences of the tenants of the shard before the term,
 	// which LoadFences reads.
 	Fences map[keyspace.Tenant]keyspace.TenantFence
@@ -623,6 +681,7 @@ func Start(c Config) *Adjudicator {
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
 	a.streams.newID = lc.NewV7
+	a.streams.outbox = outboxConfig{shardID: c.ShardID, epoch: c.ShardMapEpoch, senderMax: maxOutboxSenderBytes, globalMax: maxOutboxGlobalBytes}
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
 	}
@@ -876,9 +935,11 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // the Streams: the caller lets go of the token, preloads again, and decides
 // again.
 //
-// decide first makes visible the scheduled events of the Streams that req
-// references whose visible_at is at or before the leader time of req, in
-// entries of their own, as promoteDue does. Then it checks the reads of req
+// decide first answers an OutboxDeliver that PAUSE OUTBOX or a fence of its
+// receiver holds back, with no entry, as heldDelivery says. Then it makes
+// visible the scheduled events of the Streams that req references whose
+// visible_at is at or before the leader time of req, in entries of their
+// own, as promoteDue does. Then it checks the reads of req
 // against the history, unless checked is true: a run alone checks them
 // before, as conflict does.
 //
@@ -894,6 +955,11 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	now := a.clock.NowAtLeast(req.MinCommitTime)
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
+	}
+	if outcomes, held, retry, err := a.streams.heldDelivery(req.StreamOps, pre.streams, now); err != nil || retry {
+		return commitrequest.Answer{}, retry, err
+	} else if held {
+		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes}, false, nil
 	}
 	var promoted logentry.Ticket
 	defer func() {
@@ -926,7 +992,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err := a.shared.check(sharedDelta); err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence})
+	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appended + 1, sender: req.Tenant})
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
 	}
@@ -953,7 +1019,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone,
+			OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
@@ -979,6 +1046,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	lsn := ticket.LSN()
+	if run.ob.usedLSN && lsn != run.ob.next {
+		return commitrequest.Answer{}, false, fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.ob.next)
+	}
 	if req.RefTicket != 0 {
 		a.refTickets.appended(req.Tenant, req.RefTicket, lsn)
 	}
@@ -1016,7 +1086,8 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone,
+		OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off
@@ -1096,7 +1167,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 	}
 	for _, id := range loads.streams {
 		for {
-			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, loads, now, fenceStep{})
+			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, loads, now, fenceStep{}, outboxStep{})
 			if err != nil || run == nil {
 				return last, run == nil && err == nil, err
 			}

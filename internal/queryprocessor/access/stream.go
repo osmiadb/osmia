@@ -169,16 +169,54 @@ type Event struct {
 // headers are larger than an event takes. The headers of the result are in
 // the order of the bytes of their names.
 func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, error) {
+	return newEvent(s, e, id, func(out *logentry.StreamEvent) error {
+		if err := checkEventTenant(s, e.Values); err != nil {
+			return err
+		}
+		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
+		return nil
+	})
+}
+
+// NewOutboxEvent checks the parts of the event e that an EMIT ASYNC INTO
+// gives to the Stream or the Queue s, as NewEvent does, and returns the
+// event with the ID id, and its receiver: the tenant that the column of
+// TENANT KEY names, or no tenant for an object without TENANT KEY. The event
+// has the tenant of its receiver. A column of TENANT KEY whose value is no
+// tenant ID of the tenant type of s fails with INVALID_VALUE: the value
+// names any tenant, and not the tenant of the transaction.
+func NewOutboxEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, keyspace.Tenant, error) {
+	dst := keyspace.NoTenant()
+	ev, err := newEvent(s, e, id, func(out *logentry.StreamEvent) error {
+		pos, found := s.Events.ColumnIndex(s.Events.TenantColumn)
+		if !found {
+			return fmt.Errorf("the %s %d has the tenant column ID %d, which is no column of its events", strings.ToLower(s.ObjectType()), s.ID, s.Events.TenantColumn)
+		}
+		c := s.Events.Columns[pos]
+		tn, err := tenant.Of(uint64(s.Events.TenantType), e.Values[pos], "the tenant column "+c.Name+" of an event of the "+strings.ToLower(s.ObjectType())+" "+s.Name)
+		if err != nil {
+			return err
+		}
+		tid, _ := tn.Get()
+		out.HasTenant, out.TenantTypeID, out.Tenant = true, tn.TypeID(), tid
+		dst = keyspace.ForTenant(tn.TypeID(), tid)
+		return nil
+	})
+	return ev, dst, err
+}
+
+// newEvent is NewEvent with the check and the tenant of an event of an
+// object with TENANT KEY that tenantOf gives.
+func newEvent(s catalog.StreamRef, e Event, id [16]byte, tenantOf func(out *logentry.StreamEvent) error) (logentry.StreamEvent, error) {
 	cols := s.Events.Columns
 	if err := checkEventColumns(s, e.Values); err != nil {
 		return logentry.StreamEvent{}, err
 	}
 	out := logentry.StreamEvent{EventID: id}
 	if s.Events.HasTenant() {
-		if err := checkEventTenant(s, e.Values); err != nil {
+		if err := tenantOf(&out); err != nil {
 			return logentry.StreamEvent{}, err
 		}
-		out.HasTenant, out.TenantTypeID, out.Tenant = EventTenant(s)
 	}
 	if e.HasOrderingKey {
 		if err := checkOrderingKey(e.OrderingKey); err != nil {

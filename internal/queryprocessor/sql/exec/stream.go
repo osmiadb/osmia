@@ -303,6 +303,9 @@ const visibleMaxMicros = 365 * 24 * 60 * 60 * 1_000_000
 // The rows of RETURNING count in the working memory of the statement, and
 // so does the row of each event whose item the commit evaluates.
 func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
+	if p.Async {
+		return r.emitAsync(p, env)
+	}
 	s := p.Stream
 	useEvents(r.tx, s)
 	first := r.tx.Emits()
@@ -344,6 +347,71 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+// emitAsync runs the plan p of an EMIT ASYNC INTO, as emit runs an EMIT:
+// it gives the transaction one event for each input row, through
+// EmitAsync, for the receiver that the column of TENANT KEY of the event
+// names, or for the Global Shard. RETURNING gives one row for each event;
+// an item that reads _emitted_at or _caused_by gets its value from the
+// commit.
+func (r *run) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
+	s := p.Stream
+	useEvents(r.tx, s)
+	first := r.tx.Emits()
+	var ret *eventReturning
+	if p.Items != nil {
+		ret = new(newEventReturning(p.Items, p.Deferred, asyncCommitted, asyncCommittedValues, r.acct))
+	}
+	in := eventInput{rows: p.Rows, source: p.Source, indexed: p.RowIndexed, errorIndexed: p.ErrorRowIndexed, skip: p.OnRowErrorSkip}
+	res, err := r.writeEvents(in, ret, env, func(row []types.Value) ([]types.Value, bool, error) {
+		e, dst, err := r.outboxEvent(p, row, env)
+		if err != nil {
+			return nil, false, err
+		}
+		var values []types.Value
+		if p.Items != nil {
+			if values, err = access.EventValues(e, s.Events.Columns, types.Null()); err != nil {
+				return nil, false, err
+			}
+		}
+		if _, err := r.tx.EmitAsync(s.ID, s.ObjectType(), s.Name, s.Schema, s.Object, dst, e); err != nil {
+			return nil, false, err
+		}
+		return values, true, nil
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if res.Count > 0 {
+		access.WroteStream(r.tx, s.StreamRef)
+	}
+	if ret != nil {
+		res.Columns, res.Rows = p.Columns, ret.rows
+		if ret.deferred {
+			res.Complete = ret.complete(first, env)
+		}
+	}
+	return res, nil
+}
+
+// asyncCommitted holds the positions of the columns _emitted_at and
+// _caused_by in the row of an event of an EMIT ASYNC INTO, whose values
+// the commit gives.
+var asyncCommitted = []int{catalog.EmittedAtColumn, catalog.CausedByColumn}
+
+// asyncCommittedValues returns the values of the columns _emitted_at and
+// _caused_by that the commit gave an event of an EMIT ASYNC INTO, by their
+// positions, as committedValues does for an EMIT.
+func asyncCommittedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) {
+	emitted, err := timestamp(a.EmittedAt)
+	if err != nil {
+		return nil, err
+	}
+	return map[int]types.Value{
+		catalog.EmittedAtColumn: types.TimestampValue(emitted),
+		catalog.CausedByColumn:  types.ArrayValue([]types.Value{}),
+	}, nil
 }
 
 // eventInput is the input of a statement that writes one event for each of
@@ -491,58 +559,14 @@ func evalRow(exprs []*bind.Expr, row []types.Value, env *bind.Env) ([]types.Valu
 // KEY or NAMED leaves the event without an ordering key or a name, and
 // ON CONFLICT does nothing for an event without a name.
 func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
-	s := p.Stream
-	values := make([]types.Value, len(s.Events.Columns))
-	for i := range values {
-		values[i] = types.Null()
+	e, at, err := eventParts(p, row, env)
+	if err != nil {
+		return logentry.StreamEvent{}, Visibility{}, err
 	}
-	written := len(p.Targets)
-	if p.Tenant != nil {
-		written--
-		v, err := p.Tenant.Eval(nil, env)
-		if err != nil {
-			return logentry.StreamEvent{}, Visibility{}, err
-		}
-		values[p.Targets[written]] = v
-	}
-	for j := range written {
-		values[p.Targets[j]] = row[j]
-	}
-	for _, d := range p.Defaults {
-		v, err := d.Value.Eval(nil, env)
-		if err != nil {
-			return logentry.StreamEvent{}, Visibility{}, err
-		}
-		values[d.Pos] = v
-	}
-	for _, g := range p.Generated {
-		v, err := g.Value.Eval(values, env)
-		if err != nil {
-			return logentry.StreamEvent{}, Visibility{}, err
-		}
-		values[g.Pos] = v
-	}
-	e := access.Event{Values: values}
-	at := written
 	next := func() types.Value {
 		v := row[at]
 		at++
 		return v
-	}
-	if p.HasOrderingKey {
-		if v := next(); !v.IsNull() {
-			e.HasOrderingKey, e.OrderingKey = true, v.AsString()
-		}
-	}
-	if p.HasHeaders {
-		v := next()
-		if v.IsNull() {
-			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the HEADERS of the event are NULL; write a Map(STRING, STRING), or no HEADERS for an event with no headers")
-		}
-		for i := range v.Entries() {
-			name, value := v.Entry(i)
-			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
-		}
 	}
 	vis := Visibility{Kind: p.Visible}
 	switch p.Visible {
@@ -574,11 +598,11 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 	if p.Named {
 		name = next()
 	}
-	ev, err := access.NewEvent(s.StreamRef, e, r.lead.NewV7())
+	ev, err := access.NewEvent(p.Stream.StreamRef, e, r.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
-	if err := checkEvent(p, values, env); err != nil {
+	if err := checkEvent(p, e.Values, env); err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
 	if p.Named && !name.IsNull() {
@@ -586,6 +610,85 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 		vis.IgnoreConflict = p.IgnoreConflict
 	}
 	return ev, vis, nil
+}
+
+// outboxEvent returns the event of the EMIT ASYNC INTO p that the row row
+// gives, with an ID of version 7 from the leader, and its receiver, as
+// event does for an EMIT. The column of TENANT KEY of the event names its
+// receiver.
+func (r *run) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, keyspace.Tenant, error) {
+	e, _, err := eventParts(p, row, env)
+	if err != nil {
+		return logentry.StreamEvent{}, keyspace.Tenant{}, err
+	}
+	ev, dst, err := access.NewOutboxEvent(p.Stream.StreamRef, e, r.lead.NewV7())
+	if err != nil {
+		return logentry.StreamEvent{}, keyspace.Tenant{}, err
+	}
+	if err := checkEvent(p, e.Values, env); err != nil {
+		return logentry.StreamEvent{}, keyspace.Tenant{}, err
+	}
+	return ev, dst, nil
+}
+
+// eventParts returns the values of the columns, the ordering key, and the
+// headers of the event of the EMIT p that the row row gives, and the
+// position in row of the next part of the event.
+func eventParts(p *plan.Emit, row []types.Value, env *bind.Env) (access.Event, int, error) {
+	s := p.Stream
+	values := make([]types.Value, len(s.Events.Columns))
+	for i := range values {
+		values[i] = types.Null()
+	}
+	written := len(p.Targets)
+	if p.Tenant != nil {
+		written--
+		v, err := p.Tenant.Eval(nil, env)
+		if err != nil {
+			return access.Event{}, 0, err
+		}
+		values[p.Targets[written]] = v
+	}
+	for j := range written {
+		values[p.Targets[j]] = row[j]
+	}
+	for _, d := range p.Defaults {
+		v, err := d.Value.Eval(nil, env)
+		if err != nil {
+			return access.Event{}, 0, err
+		}
+		values[d.Pos] = v
+	}
+	for _, g := range p.Generated {
+		v, err := g.Value.Eval(values, env)
+		if err != nil {
+			return access.Event{}, 0, err
+		}
+		values[g.Pos] = v
+	}
+	e := access.Event{Values: values}
+	at := written
+	next := func() types.Value {
+		v := row[at]
+		at++
+		return v
+	}
+	if p.HasOrderingKey {
+		if v := next(); !v.IsNull() {
+			e.HasOrderingKey, e.OrderingKey = true, v.AsString()
+		}
+	}
+	if p.HasHeaders {
+		v := next()
+		if v.IsNull() {
+			return access.Event{}, 0, dberr.New(reasons.InvalidValue, "the HEADERS of the event are NULL; write a Map(STRING, STRING), or no HEADERS for an event with no headers")
+		}
+		for i := range v.Entries() {
+			name, value := v.Entry(i)
+			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
+		}
+	}
+	return e, at, nil
 }
 
 // checkEvent fails with CHECK_VIOLATION when the values of an event of the

@@ -177,6 +177,11 @@ func (r *ReadOnly) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool,
 	return txn.Emitted{}, r.refuse()
 }
 
+// EmitAsync adds no event, because a query writes nothing.
+func (r *ReadOnly) EmitAsync(catalog.ObjectID, string, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
+	return txn.Emitted{}, r.refuse()
+}
+
 // Emits returns 0, because a query emits no event.
 func (r *ReadOnly) Emits() int { return 0 }
 

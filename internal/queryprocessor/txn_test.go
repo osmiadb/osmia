@@ -202,6 +202,9 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 		Metrics:    adjMetrics,
 		ReadChunk:  ReadChunk(state),
 		ReadRange:  readRange(state),
+		// The shard sends the events of EMIT ASYNC INTO.
+		ShardID:       "shard_1",
+		ShardMapEpoch: func() uint64 { return 1 },
 	})
 	return Start(ctx, Config{Storage: state, Journal: log, Adjudicator: &testAdjudicator{Adjudicator: adj}, Clock: c, Metrics: metrics})
 }

@@ -142,6 +142,12 @@ type Emit struct {
 	// skips an input row whose event fails with an error of the row, and
 	// emits the events of the other rows.
 	OnRowErrorSkip bool
+	// Async says that the statement is EMIT ASYNC INTO: it adds its events
+	// to the outbox of the shard of the transaction, for the receiver that
+	// the column of TENANT KEY of each event names, or for the Global Shard
+	// for a target without TENANT KEY. Its Targets then have the column of
+	// TENANT KEY, which the statement writes, and Tenant is nil.
+	Async bool
 }
 
 // Visible is when the events of an EMIT become visible.
@@ -533,17 +539,21 @@ var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog
 // The value of a literal of a tuple of VALUES of a statement with ON ROW
 // ERROR SKIP that fails fails its row, and not the statement.
 func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
-	if s.Async {
-		return nil, notBuilt("this server does not build EMIT ASYNC INTO")
-	}
 	if err := b.noScheduleEvents(s.Stream, "EMIT"); err != nil {
 		return nil, err
 	}
-	st, err := b.useEvents(s.Stream, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
+	use := b.useEvents
+	if s.Async {
+		if s.Visibility != nil {
+			return nil, dberr.New(reasons.InvalidRequest, "EMIT ASYNC INTO takes no VISIBLE AT, VISIBLE AFTER, NAMED, or ON CONFLICT; emit the event without them, and let the worker of the receiver emit a timed event with EMIT INTO")
+		}
+		use = b.asyncTarget
+	}
+	st, err := use(s.Stream, catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}
-	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip}
+	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip, Async: s.Async}
 	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name, Tenant: st.Tenant}, Schema: st.Schema, Object: st.Object, As: st.Object, Reads: st.Reads}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
@@ -552,6 +562,12 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	targets, err := insertColumns(s.Columns, t)
 	if err != nil {
 		return nil, err
+	}
+	if s.Async && st.Events.HasTenant() {
+		if pos, _ := st.Events.ColumnIndex(st.Events.TenantColumn); !slices.Contains(targets, pos) {
+			//msgcheck:allow the message holds the names of a column and an object, which the rule allows
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("EMIT ASYNC INTO the TENANT KEY %s %s does not write its column %s, which names the receiver tenant; write the column in (<column>, ...)", strings.ToLower(st.ObjectType()), st.Name, st.Events.Columns[pos].Name))
+		}
 	}
 	if s.Columns == nil {
 		if err := checkOmittable(t, st); err != nil {
@@ -581,8 +597,11 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.OnRowErrorSkip && !out.RowIndexed {
 		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes an EMIT with one or more tuples of VALUES and no FROM, or an EMIT whose FROM is a standalone unnest(<parameter>) with no WHERE and no ORDER BY")
 	}
-	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
-		return nil, err
+	out.Targets = targets
+	if !s.Async {
+		if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
+			return nil, err
+		}
 	}
 	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
 		return nil, err
@@ -590,10 +609,41 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if out.Generated, err = b.generatedColumns(t); err != nil {
 		return nil, err
 	}
-	if out.Returning, out.Deferred, err = b.bindEmitReturning(s.Returning, st); err != nil {
+	bindReturning := b.bindEmitReturning
+	if s.Async {
+		bindReturning = b.bindAsyncReturning
+	}
+	if out.Returning, out.Deferred, err = bindReturning(s.Returning, st); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// asyncTarget returns the Stream or the Queue name, of a kind among kinds,
+// as the target of an EMIT ASYNC INTO, which the statement only uses: the
+// events of any partition, from a transaction of any partition, so its
+// StreamRef has no tenant. It reads the names and the definition from the
+// catalog Uses, and fails as useEvents does on a name that no object of
+// kinds has.
+func (b *binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds ...catalog.ObjectKind) (Stream, error) {
+	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
+	if err != nil {
+		return Stream{}, err
+	}
+	full := nsName + "." + name.Name.Name
+	if !found || !slices.Contains(kinds, target.Kind) {
+		return Stream{}, notFound(notFoundType, full)
+	}
+	d, found, err := b.catalog.Uses.Descriptor(target.ID)
+	if err != nil {
+		return Stream{}, err
+	}
+	events := EventSchemaOf(d)
+	if !found || events == nil {
+		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
+	}
+	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full}
+	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(len(events.Columns))}, nil
 }
 
 // checkOmittable fails with INVALID_REQUEST when the events of the table t
@@ -794,6 +844,36 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 	return b.committedReturning(items, eventRelation(s, emitReturningColumns(), true, nil), committedColumns)
 }
 
+// The positions of the columns of an event of EMIT ASYNC INTO that the
+// commit gives, and of those that the receiver gives or that the event does
+// not have, which RETURNING of the statement cannot read.
+var (
+	asyncCommittedColumns = []int{catalog.EmittedAtColumn, catalog.CausedByColumn}
+	asyncReceiverColumns  = []int{catalog.SeqColumn, catalog.VisibleAtColumn, catalog.ReceiptColumn}
+)
+
+// bindAsyncReturning binds the items of RETURNING of an EMIT ASYNC INTO the
+// Stream or the Queue s, as bindEmitReturning does. An item that reads
+// _seq, _visible_at, or _receipt, which the receiver gives or which the
+// event does not have, fails with INVALID_REQUEST, and so does RETURNING *,
+// which reads them. An item that follows a LINK of the event fails with
+// INVALID_REQUEST too: the LINK leads to the rows of the partition of the
+// receiver, and the transaction reads its own partition. An item that reads
+// _emitted_at or _caused_by reads a value that the commit gives.
+func (b *binder) bindAsyncReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
+	if items == nil {
+		return Returning{}, nil, nil
+	}
+	for _, item := range items {
+		if item.Star {
+			return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d reads *, which has _seq, _visible_at, and _receipt; name the columns that it returns", item.At))
+		}
+	}
+	r := eventRelation(s, emitReturningColumns(), true, nil)
+	r.asyncEvent = true
+	return b.returningOf(items, r, asyncCommittedColumns, asyncReceiverColumns)
+}
+
 // committedReturning binds the items of RETURNING of a statement that adds
 // events, which read the relation r of an event, and returns, for each
 // item, whether it reads one of the columns committed, whose values the
@@ -801,6 +881,13 @@ func (b *binder) bindEmitReturning(items []*syntax.SelectItem, s Stream) (Return
 // statement runs, so it must not run a subquery, follow a path, or call a
 // volatile function: such an item fails with INVALID_REQUEST.
 func (b *binder) committedReturning(items []*syntax.SelectItem, r *relation, committed []int) (Returning, []bool, error) {
+	return b.returningOf(items, r, committed, nil)
+}
+
+// returningOf binds the items of RETURNING as committedReturning does, and
+// fails with INVALID_REQUEST on an item that reads one of the columns
+// refused, whose values the statement does not have.
+func (b *binder) returningOf(items []*syntax.SelectItem, r *relation, committed, refused []int) (Returning, []bool, error) {
 	sc := newScope(nil)
 	sc.put(r)
 	prevReturning := b.returning
@@ -814,6 +901,11 @@ func (b *binder) committedReturning(items []*syntax.SelectItem, r *relation, com
 		c, xs, _, err := b.selectItems([]*syntax.SelectItem{item}, sc)
 		if err != nil {
 			return Returning{}, nil, err
+		}
+		for _, slot := range refused {
+			if sc.level.reads[slot] {
+				return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d reads _seq, _visible_at, or _receipt, which the receiver of the event gives later or the event does not have", item.At))
+			}
 		}
 		for _, x := range xs {
 			d := false

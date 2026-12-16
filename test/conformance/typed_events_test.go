@@ -38,7 +38,8 @@ func (c *client) failsWithin(t *testing.T, tenant string, st *osmiav1.SqlStep, c
 // partition with INVALID_REQUEST. An EMIT without (<column>, ...) VALUES
 // needs a default for each column. VALUES without the columns, the TYPE and
 // PAYLOAD of an untyped Stream, and FROM with two rows of VALUES are not an
-// EMIT, and EMIT ASYNC is not built. The RETURNING of a batch gives
+// EMIT, and an EMIT ASYNC INTO writes the column of TENANT KEY, which it
+// does not fill. The RETURNING of a batch gives
 // _caused_by, which the commit gives, as an empty Array.
 func TestATypedEmitGivesTheColumnsOfItsEvent(t *testing.T) {
 	parallel(t)
@@ -108,7 +109,7 @@ func TestATypedEmitGivesTheColumnsOfItsEvent(t *testing.T) {
 				{"", "EMIT INTO counts VALUES (1)", connect.CodeInvalidArgument, "SQL_SYNTAX", invalid},
 				{"", "EMIT INTO counts TYPE 'e' PAYLOAD X''", connect.CodeInvalidArgument, "SQL_SYNTAX", invalid},
 				{"", "EMIT INTO counts (n) VALUES (1), (2) FROM src", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
-				{"", "EMIT ASYNC INTO counts (n) VALUES (1)", connect.CodeUnimplemented, "", invalid},
+				{"acme", "EMIT ASYNC INTO orders (id) VALUES (5)", connect.CodeInvalidArgument, "INVALID_REQUEST", invalid},
 			} {
 				cl.failsWithin(t, f.tenant, sqlStep(f.sql), f.code, f.reason, f.meta)
 			}

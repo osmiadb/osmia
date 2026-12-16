@@ -154,6 +154,9 @@ func (m *pageTestTxn) Emit(catalog.ObjectID, string, string, logentry.StreamEven
 func (m *pageTestTxn) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
+func (m *pageTestTxn) EmitAsync(catalog.ObjectID, string, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
+	return txn.Emitted{}, nil
+}
 func (m *pageTestTxn) NameReceipt(keyspace.Receipt) error { return nil }
 func (m *pageTestTxn) Cancel(keyspace.Receipt) error      { return nil }
 func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {

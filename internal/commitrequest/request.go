@@ -145,8 +145,11 @@ func (r Request) NoWrite() bool {
 // on a Queue: a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a
 // ConsumerBackfill, a ConsumerRedrive, a ConsumerDeleteDLQ, a
 // ConsumerInsertDLQ, or a ConsumerSeek, or an operation on the automatic
-// firing of a Schedule: a ScheduleFire or a ScheduleLiquidate. A Queue is a
-// Stream and its one Consumer with the object ID of the Queue:
+// firing of a Schedule: a ScheduleFire or a ScheduleLiquidate, or an
+// operation of EMIT ASYNC INTO: an OutboxEmit, an OutboxDeliver, an
+// OutboxAck, an OutboxRetireDedup, an OutboxClearPendingRetire, an
+// OutboxDiscard, an OutboxDrop, an OutboxRecordCutoff, or an OutboxSweep. A
+// Queue is a Stream and its one Consumer with the object ID of the Queue:
 // StreamLimits.IsQueue says it. So is a Schedule, whose Stream holds its
 // ticks: StreamLimits.IsSchedule says it.
 type StreamOp interface {
@@ -629,15 +632,17 @@ type Delivery struct {
 }
 
 // Finalized is what Finalize gets: the commit time of the entry, and what
-// the Adjudicator gave each StreamEmit and ConsumerInsertDLQ of the request,
-// in the order of the StreamOps.
+// the Adjudicator gave each StreamEmit, ConsumerInsertDLQ, and OutboxEmit
+// of the request, in the order of the StreamOps.
 type Finalized struct {
 	CommitTime time.Time
 	Emits      []AssignedEmit
 }
 
-// AssignedEmit is what the Adjudicator gave the event of a StreamEmit or of
-// a ConsumerInsertDLQ.
+// AssignedEmit is what the Adjudicator gave the event of a StreamEmit, of a
+// ConsumerInsertDLQ, or of an OutboxEmit. The event of an OutboxEmit gets
+// its EmittedAt alone: the receiver gives it its sequence number and its
+// visible_at.
 type AssignedEmit struct {
 	EventID [16]byte
 	// Ignored is true when the StreamEmit emitted no event, because its
@@ -877,15 +882,16 @@ type Answer struct {
 	// MinCommitTime of the request.
 	CommitTime time.Time
 	// Emits is, for Committed, what the Adjudicator gave the event of each
-	// StreamEmit and ConsumerInsertDLQ of the request, in the order of the
-	// StreamOps.
+	// StreamEmit, ConsumerInsertDLQ, and OutboxEmit of the request, in the
+	// order of the StreamOps.
 	Emits []AssignedEmit
 	// Deliveries are, for Committed, the deliveries of the ConsumerDeliver
 	// of the request, in the order in which it made them.
 	Deliveries []Delivery
 	// More is, for Committed, true when the ConsumerDeliver,
-	// ConsumerExpire, or ConsumerBackfill of the request left work that a
-	// next request of the same operation does now.
+	// ConsumerExpire, ConsumerBackfill, OutboxDiscard, OutboxDrop, or
+	// OutboxSweep of the request left work that a next request of the same
+	// operation does now.
 	More bool
 	// HasNextDue and NextDue are, for Committed, the earliest deadline that
 	// the ConsumerExpire, the StreamPromote, the StreamExpire, or the

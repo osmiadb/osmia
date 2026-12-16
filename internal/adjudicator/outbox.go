@@ -1,0 +1,1418 @@
+package adjudicator
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// The limits of the bytes of the events of EMIT ASYNC INTO that a sender
+// holds and has not delivered.
+const (
+	// maxOutboxSenderBytes is the limit of one sender tenant, and of the
+	// Global Shard for one receiver.
+	maxOutboxSenderBytes = commitrequest.MaxOutboxSenderBytes
+	// maxOutboxGlobalBytes is the limit of the Global Shard.
+	maxOutboxGlobalBytes = commitrequest.MaxOutboxGlobalBytes
+	// maxOutboxSweepRanges is the most ranges that one OutboxSweep
+	// deletes.
+	maxOutboxSweepRanges = 256
+	// outboxLimitName is the value of the limit metadata of an error of
+	// the limits of the outbox.
+	outboxLimitName = "outbox"
+	// manualDropCause is the cause of the events that OutboxDrop discards,
+	// as the metrics record it.
+	manualDropCause = "manual_drop"
+)
+
+// outboxConfig is what the operations of EMIT ASYNC INTO need of the
+// shard: its ID, the epoch of the current ShardMap, and the limits of the
+// outbox.
+type outboxConfig struct {
+	shardID   string
+	epoch     func() uint64
+	senderMax uint64
+	globalMax uint64
+}
+
+// runOutbox is the state of EMIT ASYNC INTO in a run.
+type runOutbox struct {
+	// next is the LSN that the entry of the run gets, and usedLSN is true
+	// when a key that the run writes holds it.
+	next    logentry.LSN
+	usedLSN bool
+	// epoch is the epoch of the ShardMap of the positions of the events
+	// that the run emits, read at the first emit, and ordinal the order of
+	// the next emit.
+	epoch    uint64
+	hasEpoch bool
+	ordinal  uint32
+	// deliver is what the OutboxDeliver of the run did with each event.
+	deliver []commitrequest.OutboxDeliverOutcome
+	// delivered counts the events that the receiver stored and that the
+	// run removed, and discarded the events that it discarded, for cause.
+	delivered, discarded uint64
+	cause                string
+	// retire holds, by the tenant part of each receiver, the IDs of the
+	// events whose records the receiver retires, in the order of the
+	// receivers in retireOrder.
+	retire      map[string]*outboxRetire
+	retireOrder []string
+}
+
+// outboxRetire is the events of one receiver whose records it retires.
+type outboxRetire struct {
+	dst keyspace.Tenant
+	ids [][16]byte
+}
+
+// isOutboxOp reports whether op is an operation of EMIT ASYNC INTO.
+func isOutboxOp(op commitrequest.StreamOp) bool {
+	switch op.(type) {
+	case commitrequest.OutboxEmit, commitrequest.OutboxDeliver, commitrequest.OutboxAck,
+		commitrequest.OutboxRetireDedup, commitrequest.OutboxClearPendingRetire,
+		commitrequest.OutboxDiscard, commitrequest.OutboxDrop, commitrequest.OutboxRecordCutoff,
+		commitrequest.OutboxSweep:
+		return true
+	}
+	return false
+}
+
+// outboxAlone reports whether op is an operation of EMIT ASYNC INTO that
+// runs alone in its request: each one but OutboxEmit.
+func outboxAlone(op commitrequest.StreamOp) bool {
+	_, emit := op.(commitrequest.OutboxEmit)
+	return isOutboxOp(op) && !emit
+}
+
+// checkOutboxOp fails when the operation op of EMIT ASYNC INTO cannot be
+// decided: a number of events outside its bounds, a target 0, a tenant ID
+// that a key cannot hold, or an event that the commit does not give its
+// times and its shard.
+func checkOutboxOp(op commitrequest.StreamOp) error {
+	checkTenant := func(t keyspace.Tenant) error {
+		if id, ok := t.ID(); ok && id == "" {
+			return errors.New("has an empty tenant ID")
+		}
+		if _, err := keyspace.OutboxMetaPrefix(t); err != nil {
+			return err
+		}
+		return nil
+	}
+	checkGroup := func(g keyspace.OutboxGroup) error {
+		if g.Target == 0 {
+			return errors.New("names the target 0, which is no Stream or Queue")
+		}
+		if err := checkTenant(g.Src); err != nil {
+			return err
+		}
+		return checkTenant(g.Dst)
+	}
+	count := func(n, most int) error {
+		if n <= 0 || n > most {
+			return fmt.Errorf("has %d events, and takes 1 to %d", n, most)
+		}
+		return nil
+	}
+	switch op := op.(type) {
+	case commitrequest.OutboxEmit:
+		p := op.Payload
+		switch {
+		case op.Target == 0:
+			return errors.New("names the target 0, which is no Stream or Queue")
+		case op.TargetKind != keyspace.OutboxTargetStream && op.TargetKind != keyspace.OutboxTargetQueue:
+			return fmt.Errorf("has the kind of target %d, which has no meaning", op.TargetKind)
+		case p.EmittedAtMicros != 0 || p.OriginShardID != "":
+			return errors.New("has an event with a commit time or a shard, which the commit gives")
+		case outboxEventSize(p) > maxOutboxSenderBytes:
+			return fmt.Errorf("has an event of %d bytes, more than the limit of the outbox", outboxEventSize(p))
+		}
+		return checkTenant(op.Dst)
+	case commitrequest.OutboxDeliver:
+		if err := checkGroup(op.Group); err != nil {
+			return err
+		}
+		if err := count(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
+			return err
+		}
+		if err := checkEmit(commitrequest.StreamEmit{Limits: op.Limits}); err != nil {
+			return fmt.Errorf("delivers to a target %w", err)
+		}
+		if op.Limits.IsSchedule {
+			return errors.New("delivers to a Schedule")
+		}
+		for i, e := range op.Events {
+			ev := e.Event
+			switch {
+			case tenantOf(ev.HasTenant, ev.TenantTypeID, ev.Tenant) != op.Group.Dst:
+				return fmt.Errorf("has the event %d with a tenant that is not the receiver of the group", i)
+			case ev.HasName || ev.HasTick || e.OriginShardID == "":
+				return fmt.Errorf("has the event %d with a name, a tick, or no shard", i)
+			case ev.Size() > math.MaxUint32:
+				return fmt.Errorf("has the event %d of %d bytes, more than %d", i, ev.Size(), uint64(math.MaxUint32))
+			}
+		}
+		return nil
+	case commitrequest.OutboxAck:
+		if err := checkGroup(op.Group); err != nil {
+			return err
+		}
+		if err := count(len(op.Events), commitrequest.MaxOutboxEvents); err != nil {
+			return err
+		}
+		// An event removed twice would leave the counts of its group short
+		// of the events that the group still holds.
+		seen := make(map[keyspace.OutboxPos]bool, len(op.Events))
+		for i, e := range op.Events {
+			if seen[e.Pos] {
+				return fmt.Errorf("has the event %d at the position of an event before it", i)
+			}
+			seen[e.Pos] = true
+		}
+		return nil
+	case commitrequest.OutboxRetireDedup:
+		if err := checkTenant(op.Dst); err != nil {
+			return err
+		}
+		return count(len(op.EventIDs), commitrequest.MaxOutboxEvents)
+	case commitrequest.OutboxClearPendingRetire:
+		return checkTenant(op.Dst)
+	case commitrequest.OutboxDiscard:
+		if op.Cause == "" {
+			return errors.New("discards for no cause")
+		}
+		if err := checkGroup(op.Group); err != nil {
+			return err
+		}
+		return count(op.Max, commitrequest.MaxOutboxDiscardEvents)
+	case commitrequest.OutboxDrop:
+		if op.HasTarget && op.Target == 0 {
+			return errors.New("names the target 0, which is no Stream or Queue")
+		}
+		if err := checkTenant(op.Tenant); err != nil {
+			return err
+		}
+		return count(op.Max, commitrequest.MaxOutboxDiscardEvents)
+	case commitrequest.OutboxRecordCutoff:
+		if op.OriginShardID == "" {
+			return errors.New("names no sender shard")
+		}
+		return checkTenant(op.Dst)
+	case commitrequest.OutboxSweep:
+		return nil
+	}
+	return fmt.Errorf("has the type %T, which is no operation of EMIT ASYNC INTO", op)
+}
+
+// outboxEventSize returns the size of the event p that the limits of the
+// outbox count.
+func outboxEventSize(p keyspace.OutboxPayload) uint64 { return commitrequest.OutboxEventSize(p) }
+
+// wantOutbox adds to l what the outbox operation op reads first.
+func wantOutbox(l *streamLoads, op commitrequest.StreamOp) {
+	switch op := op.(type) {
+	case commitrequest.OutboxDeliver:
+		s, lim := uint64(op.Group.Target), op.Limits
+		l.wantPoint(keyspace.StreamShardStatsKey(s))
+		l.wantPoint(keyspace.StreamEndKey(s))
+		if key, err := keyspace.StreamTenantStatsKey(s, op.Group.Dst); err == nil {
+			l.wantPoint(key)
+		}
+		if lim.HasMaxAge || (lim.DropOldest && lim.HasMaxSize) {
+			l.wantWindow(keyspace.StreamShardAgeSpan(s), streamWindow)
+		}
+		for _, e := range op.Events {
+			if key, err := keyspace.InboxDedupEventKey(op.Group.Dst, e.Event.EventID); err == nil {
+				l.wantPoint(key)
+			}
+		}
+	case commitrequest.OutboxAck:
+		g := op.Group
+		if key, err := keyspace.OutboxGroupKey(g); err == nil {
+			l.wantPoint(key)
+		}
+		for _, e := range op.Events {
+			if key, err := keyspace.OutboxEntryKey(g, e.Pos); err == nil {
+				l.wantPoint(key)
+			}
+		}
+		if span, err := keyspace.OutboxEntrySpan(g); err == nil {
+			l.wantLoose(span, len(op.Events)+1)
+		}
+	case commitrequest.OutboxRetireDedup:
+		for _, id := range op.EventIDs {
+			if key, err := keyspace.InboxDedupEventKey(op.Dst, id); err == nil {
+				l.wantPoint(key)
+			}
+		}
+	}
+}
+
+// obLookup returns the value of key after the changes of the run, as
+// lookup does, and sets the error of the run when the key does not encode.
+func (r *streamRun) obLookup(key []byte, err error) (value []byte, found, ok bool) {
+	if err != nil {
+		r.err = err
+		return nil, false, false
+	}
+	return r.kv.lookup(key)
+}
+
+// obStats returns the counts of the key key, which are zero when the key
+// does not exist. ok is false when the run does not have the key.
+func (r *streamRun) obStats(key []byte) (keyspace.OutboxStats, bool) {
+	v, found, ok := r.kv.lookup(key)
+	if !ok || !found {
+		return keyspace.OutboxStats{}, ok
+	}
+	s, err := keyspace.DecodeOutboxStats(v)
+	if err != nil {
+		r.err = err
+		return keyspace.OutboxStats{}, false
+	}
+	return s, true
+}
+
+// obAddStats adds n events of size bytes to the counts of key, or takes
+// them away when remove is true. It deletes the key when no event is left.
+func (r *streamRun) obAddStats(key []byte, n, size uint64, remove bool) bool {
+	s, ok := r.obStats(key)
+	if !ok {
+		return false
+	}
+	if remove {
+		if s.Count < n || s.Bytes < size {
+			r.err = fmt.Errorf("the counts of the outbox of %d events and %d bytes do not hold the %d events of %d bytes that leave it", s.Count, s.Bytes, n, size)
+			return false
+		}
+		s.Count -= n
+		s.Bytes -= size
+	} else {
+		s.Count += n
+		s.Bytes += size
+	}
+	switch {
+	case s.Count == 0 && s.Bytes != 0:
+		r.err = fmt.Errorf("the counts of the outbox have no event and %d bytes", s.Bytes)
+		return false
+	case s.Count == 0:
+		r.kv.del(key)
+	default:
+		r.kv.put(key, keyspace.EncodeOutboxStats(s), false)
+	}
+	return true
+}
+
+// obAddCount adds 1 to the count of the live events of an hour at key, or
+// takes 1 away when remove is true. A count that comes to 0 is deleted,
+// unless keepZero is true.
+func (r *streamRun) obAddCount(key []byte, err error, remove, keepZero bool) bool {
+	v, found, ok := r.obLookup(key, err)
+	if !ok {
+		return false
+	}
+	var n uint64
+	if found {
+		if n, err = keyspace.DecodeOutboxCount(v); err != nil {
+			r.err = err
+			return false
+		}
+	}
+	switch {
+	case !remove:
+		n++
+	case n == 0:
+		r.err = fmt.Errorf("a count of the live events of an hour of the outbox is 0, and an event of the hour leaves")
+		return false
+	default:
+		n--
+	}
+	if n == 0 && !keepZero {
+		r.kv.del(key)
+	} else {
+		r.kv.put(key, keyspace.EncodeOutboxCount(n), false)
+	}
+	return true
+}
+
+// obGroupState is a group of the outbox as a run changes it.
+type obGroupState struct {
+	g    keyspace.OutboxGroup
+	key  []byte
+	meta keyspace.OutboxGroupMeta
+	// has is true while the group has events, and had when it had events
+	// before the run. oldest is the commit time of the oldest event before
+	// the run, and removed is true when the run removed an event.
+	has, had bool
+	oldest   int64
+	removed  bool
+}
+
+// obGroup returns the group g as the state has it. ok is false when the
+// run does not have it.
+func (r *streamRun) obGroup(g keyspace.OutboxGroup) (*obGroupState, bool) {
+	key, err := keyspace.OutboxGroupKey(g)
+	v, found, ok := r.obLookup(key, err)
+	if !ok {
+		return nil, false
+	}
+	st := &obGroupState{g: g, key: key}
+	if found {
+		if st.meta, err = keyspace.DecodeOutboxGroupMeta(v); err != nil {
+			r.err = err
+			return nil, false
+		}
+		st.has, st.had, st.oldest = true, true, st.meta.OldestEmittedAtMicros
+	}
+	return st, true
+}
+
+// obScan returns the first n keys of the range span after the changes of
+// the run, at least n of them when the range has them, and whether the
+// range can have keys after them. ok is false when the run does not have
+// them.
+func (r *streamRun) obScan(span keyspace.Span, n int) (entries []commitrequest.KeyValue, more, ok bool) {
+	for {
+		w := kvcache.NewWindow(span)
+		r.kv.loads.wantLoose(span, n)
+		if !r.kv.load(w) {
+			return nil, false, false
+		}
+		more = !w.Complete()
+		entries = r.kv.overlay(span, w.Base(), more)
+		if len(entries) >= n || !more {
+			return entries, more, true
+		}
+		n = max(2*n, 2*len(w.Base()))
+	}
+}
+
+// obScanAll returns every key of the range span after the changes of the
+// run. ok is false when the run does not have them.
+func (r *streamRun) obScanAll(span keyspace.Span) ([]commitrequest.KeyValue, bool) {
+	n := streamWindow
+	for {
+		entries, more, ok := r.obScan(span, n)
+		if !ok || !more {
+			return entries, ok
+		}
+		n = 2 * len(entries)
+	}
+}
+
+// emitEpoch returns the epoch of the ShardMap of the positions of the
+// events that the run emits.
+func (r *streamRun) emitEpoch() (uint64, error) {
+	o := &r.ob
+	if !o.hasEpoch {
+		if r.c.outbox.epoch == nil || r.c.outbox.shardID == "" {
+			return 0, errors.New("the shard has no ID or no ShardMap, so it emits no event of EMIT ASYNC INTO")
+		}
+		o.epoch, o.hasEpoch = r.c.outbox.epoch(), true
+	}
+	return o.epoch, nil
+}
+
+// outboxQuotaError returns the error of an EMIT ASYNC INTO that a limit of
+// the outbox has no room for.
+func outboxQuotaError(reason reasons.Error, msg string) error {
+	return dberr.New(reason, msg, dberr.Field(reasons.MetadataLimit, outboxLimitName))
+}
+
+// outboxEmit adds the event of e to the outbox of the sender src, at the
+// commit time of the run. It fails with TENANT_QUOTA_EXCEEDED when the
+// sender tenant, or the Global Shard for the receiver, holds too many bytes
+// of events with it, and with BUFFER_FULL when the Global Shard does.
+func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) error {
+	o := &r.ob
+	hour, ok := keyspace.OutboxHour(r.now)
+	if !ok {
+		return fmt.Errorf("the commit time %d is before the Unix epoch, and an event of EMIT ASYNC INTO takes a later one", r.now)
+	}
+	epoch, err := r.emitEpoch()
+	if err != nil {
+		return err
+	}
+	g := keyspace.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
+	size := outboxEventSize(e.Payload)
+	senderKey, err := keyspace.OutboxSenderStatsKey(src)
+	if err != nil {
+		return err
+	}
+	sender, okSender := r.obStats(senderKey)
+	var destKey []byte
+	var dest keyspace.OutboxStats
+	okDest := true
+	if !src.HasTenant() {
+		if destKey, err = keyspace.OutboxDestStatsKey(e.Dst); err != nil {
+			return err
+		}
+		dest, okDest = r.obStats(destKey)
+	}
+	grp, okGroup := r.obGroup(g)
+	if !okSender || !okDest || !okGroup {
+		return nil
+	}
+	senderMax, globalMax := r.c.outbox.senderMax, r.c.outbox.globalMax
+	switch {
+	case src.HasTenant() && !fits(sender.Bytes, size, senderMax):
+		return outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, senderMax))
+	case !src.HasTenant() && !fits(dest.Bytes, size, senderMax):
+		return outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO for the receiver that are not delivered, and an event of %d bytes would pass the limit of %d bytes", dest.Bytes, size, senderMax))
+	case !src.HasTenant() && !fits(sender.Bytes, size, globalMax):
+		return outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, globalMax))
+	}
+	pos := keyspace.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(o.next), EmitOrdinal: o.ordinal}
+	if o.ordinal == ^uint32(0) {
+		return errors.New("the entry has more events of EMIT ASYNC INTO than an order of an emit holds")
+	}
+	o.ordinal++
+	o.usedLSN = true
+	p := e.Payload
+	p.EmittedAtMicros, p.OriginShardID = r.now, r.c.outbox.shardID
+	payload, err := keyspace.EncodeOutboxPayload(p)
+	if err != nil {
+		return err
+	}
+	payloadKey, err := keyspace.OutboxPayloadKey(hour, g, pos)
+	if err != nil {
+		return err
+	}
+	entryKey, err := keyspace.OutboxEntryKey(g, pos)
+	if err != nil {
+		return err
+	}
+	if size > uint64(^uint32(0)) {
+		return fmt.Errorf("an event of EMIT ASYNC INTO of %d bytes, more than its entry holds", size)
+	}
+	r.kv.put(payloadKey, payload, true)
+	r.kv.put(entryKey, keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: r.now, EventID: p.EventID, RetainedSize: uint32(size)}), true)
+	if !r.obAddStats(senderKey, 1, size, false) || (destKey != nil && !r.obAddStats(destKey, 1, size, false)) ||
+		!r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, false) {
+		return nil
+	}
+	hourKey, err := keyspace.OutboxSenderHourKey(src, hour)
+	if !r.obAddCount(hourKey, err, false, false) || !r.obAddCount(keyspace.OutboxHourRefKey(hour), nil, false, true) {
+		return nil
+	}
+	if grp.has {
+		grp.meta.PendingCount++
+		grp.meta.PendingBytes += size
+	} else {
+		grp.meta = keyspace.OutboxGroupMeta{PendingCount: 1, PendingBytes: size, OldestEmittedAtMicros: r.now, TargetKind: e.TargetKind, TargetSchema: e.TargetSchema, TargetName: e.TargetName}
+		grp.has = true
+		if !r.obIndexGroup(grp, false) {
+			return nil
+		}
+	}
+	if !r.obPutGroup(grp) {
+		return nil
+	}
+	r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: p.EventID, EmittedAt: r.at})
+	return nil
+}
+
+// obIndexGroup writes the keys of the group grp by the commit time of its
+// oldest event and by its receiver, or deletes them when remove is true.
+func (r *streamRun) obIndexGroup(grp *obGroupState, remove bool) bool {
+	oldest := grp.meta.OldestEmittedAtMicros
+	if remove {
+		oldest = grp.oldest
+	}
+	age, err := keyspace.OutboxGroupAgeKey(oldest, grp.g)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	dest, err := keyspace.OutboxDestIndexKey(grp.g)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	if remove {
+		r.kv.del(age)
+		r.kv.del(dest)
+		return true
+	}
+	r.kv.put(age, []byte{}, !grp.had)
+	r.kv.put(dest, []byte{}, !grp.had)
+	return true
+}
+
+// obPutGroup writes the key of the group grp.
+func (r *streamRun) obPutGroup(grp *obGroupState) bool {
+	v, err := keyspace.EncodeOutboxGroupMeta(grp.meta)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	r.kv.put(grp.key, v, !grp.had)
+	return true
+}
+
+// obEntry returns the event of the group g at pos, as the state has it.
+// found is false when the outbox does not hold it, and ok when the run does
+// not have it.
+func (r *streamRun) obEntry(g keyspace.OutboxGroup, pos keyspace.OutboxPos) (e keyspace.OutboxEntry, found, ok bool) {
+	key, err := keyspace.OutboxEntryKey(g, pos)
+	v, found, ok := r.obLookup(key, err)
+	if !ok || !found {
+		return e, false, ok
+	}
+	if e, err = keyspace.DecodeOutboxEntry(v); err != nil {
+		r.err = err
+		return e, false, false
+	}
+	return e, true, true
+}
+
+// obRemove removes from the outbox the event e of the group grp at pos:
+// its keys, and its place in the counts.
+func (r *streamRun) obRemove(grp *obGroupState, pos keyspace.OutboxPos, e keyspace.OutboxEntry) bool {
+	g, size := grp.g, uint64(e.RetainedSize)
+	if grp.meta.PendingCount == 0 || grp.meta.PendingBytes < size {
+		r.err = fmt.Errorf("a group of the outbox with %d events of %d bytes does not hold an event of %d bytes that leaves it", grp.meta.PendingCount, grp.meta.PendingBytes, size)
+		return false
+	}
+	entryKey, err := keyspace.OutboxEntryKey(g, pos)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	payloadKey, err := keyspace.OutboxPayloadKey(e.EmitHour, g, pos)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	r.kv.del(entryKey)
+	r.kv.del(payloadKey)
+	senderKey, err := keyspace.OutboxSenderStatsKey(g.Src)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	if !r.obAddStats(senderKey, 1, size, true) || !r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, true) {
+		return false
+	}
+	if !g.Src.HasTenant() {
+		destKey, err := keyspace.OutboxDestStatsKey(g.Dst)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		if !r.obAddStats(destKey, 1, size, true) {
+			return false
+		}
+	}
+	hourKey, err := keyspace.OutboxSenderHourKey(g.Src, e.EmitHour)
+	if !r.obAddCount(hourKey, err, true, false) || !r.obAddCount(keyspace.OutboxHourRefKey(e.EmitHour), nil, true, true) {
+		return false
+	}
+	grp.meta.PendingCount--
+	grp.meta.PendingBytes -= size
+	grp.removed = true
+	return true
+}
+
+// obSettle writes the group grp after the run removed events of it: it
+// deletes the keys of the group when it has no event left, and otherwise
+// moves its key by age to the commit time of its new oldest event.
+func (r *streamRun) obSettle(grp *obGroupState) bool {
+	if !grp.removed {
+		return true
+	}
+	if grp.meta.PendingCount == 0 {
+		if grp.meta.PendingBytes != 0 {
+			r.err = fmt.Errorf("a group of the outbox has no event and %d bytes", grp.meta.PendingBytes)
+			return false
+		}
+		grp.has = false
+		r.kv.del(grp.key)
+		return r.obIndexGroup(grp, true)
+	}
+	span, err := keyspace.OutboxEntrySpan(grp.g)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	head, _, ok := r.obScan(span, 1)
+	if !ok {
+		return false
+	}
+	if len(head) == 0 {
+		r.err = fmt.Errorf("a group of the outbox has %d events and no key of an event", grp.meta.PendingCount)
+		return false
+	}
+	e, err := keyspace.DecodeOutboxEntry(head[0].Value)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	if e.EmittedAtMicros != grp.oldest {
+		grp.meta.OldestEmittedAtMicros = e.EmittedAtMicros
+		before, err := keyspace.OutboxGroupAgeKey(grp.oldest, grp.g)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		after, err := keyspace.OutboxGroupAgeKey(e.EmittedAtMicros, grp.g)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		r.kv.del(before)
+		r.kv.put(after, []byte{}, false)
+	}
+	return r.obPutGroup(grp)
+}
+
+// obRetire notes the events ids of the receiver dst as events whose
+// records the receiver retires.
+func (r *streamRun) obRetire(dst keyspace.Tenant, ids [][16]byte) bool {
+	if len(ids) == 0 {
+		return true
+	}
+	part, err := keyspace.OutboxMetaPrefix(dst)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	o := &r.ob
+	if o.retire == nil {
+		o.retire = map[string]*outboxRetire{}
+	}
+	rt, ok := o.retire[string(part)]
+	if !ok {
+		rt = &outboxRetire{dst: dst}
+		o.retire[string(part)] = rt
+		o.retireOrder = append(o.retireOrder, string(part))
+	}
+	rt.ids = append(rt.ids, ids...)
+	return true
+}
+
+// obFlushRetire writes the key of the events to retire of each receiver
+// that the run noted, under the LSN of the entry.
+func (r *streamRun) obFlushRetire() {
+	o := &r.ob
+	for _, part := range o.retireOrder {
+		rt := o.retire[part]
+		key, err := keyspace.OutboxPendingRetireKey(rt.dst, uint64(o.next))
+		if err != nil {
+			r.err = err
+			return
+		}
+		v, err := keyspace.EncodeOutboxRetire(keyspace.OutboxRetire{AckTimeMicros: r.now, EventIDs: rt.ids})
+		if err != nil {
+			r.err = err
+			return
+		}
+		r.kv.put(key, v, true)
+		o.usedLSN = true
+	}
+	o.retire, o.retireOrder = nil, nil
+}
+
+// heldDelivery returns the outcomes of the OutboxDeliver of ops, when ops
+// is one, that PAUSE OUTBOX or a fence of its receiver holds back: each
+// event waits while PAUSE OUTBOX pauses the delivery, and the delivery fails
+// with TENANT_FENCED while the receiver is fenced. held is false for other
+// operations, and retry true when the cache does not hold the ConsumerSet
+// of loads. decide answers a held delivery before anything else, so that
+// it commits no entry: neither the promotion of the scheduled events of its
+// target nor the expiry of its old events.
+func (c *streamCache) heldDelivery(ops []commitrequest.StreamOp, loads *streamLoads, now time.Time) (outcomes []commitrequest.OutboxDeliverOutcome, held, retry bool, err error) {
+	if len(ops) != 1 {
+		return nil, false, false, nil
+	}
+	d, ok := ops[0].(commitrequest.OutboxDeliver)
+	if !ok {
+		return nil, false, false, nil
+	}
+	r, ok := c.newRun(loads, now)
+	if !ok {
+		return nil, false, true, nil
+	}
+	if r.con.set.OutboxPaused() {
+		outcomes = make([]commitrequest.OutboxDeliverOutcome, len(d.Events))
+		for i := range outcomes {
+			outcomes[i].Kind = commitrequest.OutboxDeferredAfterPrefix
+		}
+		return outcomes, true, false, nil
+	}
+	if c.cons.fences != nil {
+		if _, fenced := c.cons.fences.lookup(d.Group.Dst); fenced {
+			return nil, true, false, dberr.New(reasons.TenantFenced, "the receiver tenant of the events of EMIT ASYNC INTO is fenced, so they wait in the outbox of the sender")
+		}
+	}
+	return nil, false, false, nil
+}
+
+// outboxDeliver stores the events of d in their target, at the commit time
+// of the run: each event that the receiver has no record of and that no
+// cutoff of DROP OUTBOX TO covers, up to the first one that the limits of
+// the target have no room for. It fails with TENANT_QUOTA_EXCEEDED or
+// BUFFER_FULL when the limits of the target have no room for the first
+// event. A delivery that PAUSE OUTBOX or a fence holds back does not come
+// here: heldDelivery answers it.
+func (r *streamRun) outboxDeliver(d commitrequest.OutboxDeliver) error {
+	o := &r.ob
+	o.deliver = make([]commitrequest.OutboxDeliverOutcome, len(d.Events))
+	dst := d.Group.Dst
+	s := r.stream(logentry.StreamID(d.Group.Target))
+	if !r.shardStats(s) || !r.streamEnd(s) {
+		return nil
+	}
+	if c, queue := queueOf(r.con.set, s.id); queue != d.Limits.IsQueue || c.Limits.IsSchedule {
+		return fmt.Errorf("an OutboxDeliver to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, d.Limits.IsQueue, queue)
+	}
+	t, ok := r.tenant(s, dst)
+	if !ok {
+		return nil
+	}
+	hour, ok := keyspace.OutboxHour(r.now)
+	if !ok {
+		return fmt.Errorf("the commit time %d is before the Unix epoch, and a delivery of EMIT ASYNC INTO takes a later one", r.now)
+	}
+	// The reads come first, so that a run that misses keys asks for all of
+	// them at once.
+	type cutoffKey struct {
+		target uint64
+		shard  string
+	}
+	// cutoffs holds the cutoff of each sender shard and target that the
+	// receiver has, and no entry for one that it does not have.
+	cutoffs := map[cutoffKey]*keyspace.OutboxCutoff{}
+	committed := make([]int64, len(d.Events))
+	dup := make([]bool, len(d.Events))
+	for i, e := range d.Events {
+		if e.Event.EmittedAt >= r.now {
+			return fmt.Errorf("an event of EMIT ASYNC INTO committed at %d is delivered at %d, which is not after it", e.Event.EmittedAt, r.now)
+		}
+		key, err := keyspace.InboxDedupEventKey(dst, e.Event.EventID)
+		v, found, ok := r.obLookup(key, err)
+		if ok && found {
+			if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+				r.err = err
+				return nil
+			}
+			dup[i] = true
+		}
+		for back := uint64(0); back <= commitrequest.OutboxRetiredHours && back <= hour && ok && !found; back++ {
+			key, err := keyspace.RetiredDedupKey(hour-back, dst, e.Event.EventID)
+			v, found, ok = r.obLookup(key, err)
+			if ok && found {
+				if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+					r.err = err
+					return nil
+				}
+				dup[i] = true
+			}
+		}
+		for _, target := range []uint64{0, d.Group.Target} {
+			ck := cutoffKey{target, e.OriginShardID}
+			if _, seen := cutoffs[ck]; seen {
+				continue
+			}
+			key, err := keyspace.InboxDedupCutoffKey(dst, target, e.OriginShardID)
+			v, found, ok := r.obLookup(key, err)
+			if !ok {
+				continue
+			}
+			cutoffs[ck] = nil
+			if found {
+				c, err := keyspace.DecodeOutboxCutoff(v)
+				if err != nil {
+					r.err = err
+					return nil
+				}
+				cutoffs[ck] = &c
+			}
+		}
+	}
+	if !r.oldRetired(dst, hour, d.Events, dup, committed) {
+		return nil
+	}
+	if r.kv.missing || r.err != nil {
+		return nil
+	}
+	kinds := make([]commitrequest.OutboxDeliverKind, len(d.Events))
+	stored := map[[16]byte]bool{}
+	var sizes []uint64
+	var store []int
+	for i, e := range d.Events {
+		covered := false
+		for _, target := range []uint64{0, d.Group.Target} {
+			if c := cutoffs[cutoffKey{target, e.OriginShardID}]; c != nil && c.Covers(e.Pos) {
+				covered = true
+			}
+		}
+		switch {
+		case dup[i]:
+			kinds[i] = commitrequest.OutboxDuplicate
+		case stored[e.Event.EventID]:
+			kinds[i], dup[i], committed[i] = commitrequest.OutboxDuplicate, true, r.now
+		case covered:
+			kinds[i] = commitrequest.OutboxCutoffDropped
+		default:
+			kinds[i] = commitrequest.OutboxStored
+			stored[e.Event.EventID] = true
+			store = append(store, i)
+			sizes = append(sizes, e.Event.Size())
+		}
+	}
+	fit := r.deliveryFits(s, t, d.Limits, sizes)
+	if fit < len(store) {
+		first := store[fit]
+		if first == 0 {
+			return r.deliveryFull(s, t, d, sizes[fit])
+		}
+		for i := first; i < len(kinds); i++ {
+			kinds[i] = commitrequest.OutboxDeferredAfterPrefix
+		}
+		store = store[:fit]
+	}
+	for i := range kinds {
+		o.deliver[i].Kind = kinds[i]
+		if kinds[i] == commitrequest.OutboxDuplicate {
+			o.deliver[i].CommittedAt = time.UnixMicro(committed[i]).In(r.at.Location())
+		}
+	}
+	for _, i := range store {
+		if !r.storeDelivered(s, t, d, d.Events[i].Event) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// oldRetired finds the records that the receiver dst has of the events of
+// a delivery in the hour hour among the records of the hours retired before
+// the hours that a delivery reads by their keys: each such hour that
+// OutboxSweep has not removed yet. It sets dup and committed of each event
+// that it finds, as the reads of the delivery do. It reads the hours one
+// after another, because only the first key after an hour tells the next
+// hour, and it returns false when the run has an error.
+func (r *streamRun) oldRetired(dst keyspace.Tenant, hour uint64, events []commitrequest.OutboxDeliverEvent, dup []bool, committed []int64) bool {
+	if hour < commitrequest.OutboxRetiredHours {
+		return true
+	}
+	end := keyspace.RetiredDedupGroupSpan(hour - commitrequest.OutboxRetiredHours).Start
+	from := keys.RetiredDedup.Tag()
+	for {
+		first, _, ok := r.obScan(keyspace.Span{Start: from, End: end}, 1)
+		if !ok || len(first) == 0 {
+			return true
+		}
+		h, _, _, err := keyspace.DecodeRetiredDedupKey(first[0].Key)
+		if err != nil {
+			r.err = err
+			return false
+		}
+		for i, e := range events {
+			if dup[i] {
+				continue
+			}
+			key, err := keyspace.RetiredDedupKey(h, dst, e.Event.EventID)
+			v, found, ok := r.obLookup(key, err)
+			if !ok || !found {
+				continue
+			}
+			if committed[i], err = keyspace.DecodeDedupCommittedAt(v); err != nil {
+				r.err = err
+				return false
+			}
+			dup[i] = true
+		}
+		from = keyspace.RetiredDedupGroupSpan(h + 1).Start
+	}
+}
+
+// deliveryFits returns how many of the events of the sizes sizes, which a
+// delivery stores in this order in s for t, a tenant of s, the limits lim
+// have room for: up to the first event that the limits reject. A target
+// with DROP_OLDEST makes room by deleting its oldest visible events, so it
+// rejects an event alone that does not fit with its scheduled events.
+func (r *streamRun) deliveryFits(s *runStream, t *runTenant, lim commitrequest.StreamLimits, sizes []uint64) int {
+	if defectOn(defectIgnoresMaxSize) {
+		return len(sizes)
+	}
+	_, tenantUsed := t.stats.Events()
+	_, shardUsed := s.shard.Events()
+	if lim.DropOldest {
+		tenantUsed, shardUsed = t.stats.ScheduledBytes, s.shard.ScheduledBytes
+	}
+	perTenant := lim.HasMaxSizePerTenant && t.tenant.HasTenant()
+	for i, size := range sizes {
+		if perTenant && !fits(tenantUsed, size, lim.MaxSizePerTenant) || lim.HasMaxSize && !fits(shardUsed, size, lim.MaxSize) {
+			return i
+		}
+		if !lim.DropOldest {
+			tenantUsed += size
+			shardUsed += size
+		}
+	}
+	return len(sizes)
+}
+
+// deliveryFull returns the error of a delivery to s for t, a tenant of s,
+// whose first event, of size bytes, the limits of s have no room for.
+func (r *streamRun) deliveryFull(s *runStream, t *runTenant, d commitrequest.OutboxDeliver, size uint64) error {
+	kind, objectType := limitsKind(d.Limits)
+	//msgcheck:allow the type and the name of an object are allowed in an error
+	meta := []dberr.FieldValue{dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, d.Name)}
+	lim := d.Limits
+	_, used := t.stats.Events()
+	if lim.DropOldest {
+		used = t.stats.ScheduledBytes
+	}
+	if lim.HasMaxSizePerTenant && t.tenant.HasTenant() && !fits(used, size, lim.MaxSizePerTenant) {
+		testport.Scene(sceneTenantQuotaRejected)
+		//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+		return dberr.New(reasons.TenantQuotaExceeded, fmt.Sprintf("the receiver tenant has %d bytes of events in the %s %s that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass the max_size_per_tenant of %d bytes", used, kind, d.Name, size, lim.MaxSizePerTenant), meta...)
+	}
+	_, used = s.shard.Events()
+	if lim.DropOldest {
+		used = s.shard.ScheduledBytes
+	}
+	testport.Scene(sceneStreamFullRejected)
+	//msgcheck:allow the message holds the kind and the name of an object, which the rule allows
+	return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard that it cannot delete, and an event of EMIT ASYNC INTO of %d bytes would pass its max_size of %d bytes", kind, d.Name, used, size, lim.MaxSize), meta...)
+}
+
+// storeDelivered stores ev, an event of a delivery d, in s for t, a tenant
+// of s, as visible at the commit time of the run, after it makes room for
+// it within the limits of s, and records it for the receiver.
+func (r *streamRun) storeDelivered(s *runStream, t *runTenant, d commitrequest.OutboxDeliver, ev logentry.StreamEvent) bool {
+	size, lim := ev.Size(), d.Limits
+	if !defectOn(defectIgnoresMaxSize) {
+		tenantBytes := func() uint64 { _, b := t.stats.Events(); return b }
+		for lim.DropOldest && lim.HasMaxSizePerTenant && t.tenant.HasTenant() && t.stats.VisibleCount > 0 && !fits(tenantBytes(), size, lim.MaxSizePerTenant) {
+			if !r.removeOldest(s, t) {
+				return false
+			}
+			r.str.dropped = true
+		}
+		shardBytes := func() uint64 { _, b := s.shard.Events(); return b }
+		for lim.DropOldest && lim.HasMaxSize && s.shard.VisibleCount > 0 && !fits(shardBytes(), size, lim.MaxSize) {
+			u, _, found, ok := r.oldestTenant(s)
+			if !ok {
+				return false
+			}
+			if !found {
+				r.err = fmt.Errorf("stream %d has %d visible events on the shard, and no oldest visible event of a tenant", s.id, s.shard.VisibleCount)
+				return false
+			}
+			if !r.removeOldest(s, u) {
+				return false
+			}
+			r.str.dropped = true
+		}
+	}
+	emittedAt := ev.EmittedAt
+	wasLive := t.live()
+	ref, err := r.place(s, &ev, emittedAt, r.now)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	visible := keyspace.StreamByVisibleAtValue{
+		StreamEventRef: ref, EmittedAt: emittedAt, EventID: ev.EventID,
+		HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+	}
+	if !r.becomeVisible(s, t, ev.Seq, r.now, visible) {
+		return false
+	}
+	r.added(s, t, wasLive, ref.Pos)
+	key, err := keyspace.InboxDedupEventKey(d.Group.Dst, ev.EventID)
+	if err != nil {
+		r.err = err
+		return false
+	}
+	r.kv.put(key, keyspace.EncodeDedupCommittedAt(r.now), false)
+	return true
+}
+
+// outboxAck removes from the outbox the events of a that the outbox still
+// holds, and notes the IDs of the events that the receiver stored, whose
+// records it then retires.
+func (r *streamRun) outboxAck(a commitrequest.OutboxAck) {
+	grp, okGroup := r.obGroup(a.Group)
+	entries := make([]keyspace.OutboxEntry, len(a.Events))
+	held := make([]bool, len(a.Events))
+	ok := okGroup
+	for i, e := range a.Events {
+		var okEntry bool
+		entries[i], held[i], okEntry = r.obEntry(a.Group, e.Pos)
+		ok = ok && okEntry
+	}
+	if !ok || r.err != nil {
+		return
+	}
+	var stored [][16]byte
+	for i, e := range a.Events {
+		if e.Stored {
+			stored = append(stored, e.EventID)
+		}
+		if !held[i] {
+			continue
+		}
+		if entries[i].EventID != e.EventID {
+			r.err = fmt.Errorf("the outbox holds another event at the position of an event that its receiver decided")
+			return
+		}
+		if !r.obRemove(grp, e.Pos, entries[i]) {
+			return
+		}
+		if e.Stored {
+			r.ob.delivered++
+		}
+	}
+	if !r.obSettle(grp) || !r.obRetire(a.Group.Dst, stored) {
+		return
+	}
+	r.obFlushRetire()
+}
+
+// outboxRetireDedup moves the record of each event of d that the receiver
+// still has to the records of the hour of the commit time of the run.
+func (r *streamRun) outboxRetireDedup(d commitrequest.OutboxRetireDedup) {
+	hour, ok := keyspace.OutboxHour(r.now)
+	if !ok {
+		r.err = fmt.Errorf("the commit time %d is before the Unix epoch, and a retirement of EMIT ASYNC INTO takes a later one", r.now)
+		return
+	}
+	values := make([][]byte, len(d.EventIDs))
+	found := make([]bool, len(d.EventIDs))
+	all := true
+	for i, id := range d.EventIDs {
+		key, err := keyspace.InboxDedupEventKey(d.Dst, id)
+		var ok bool
+		values[i], found[i], ok = r.obLookup(key, err)
+		all = all && ok
+	}
+	if !all || r.err != nil {
+		return
+	}
+	for i, id := range d.EventIDs {
+		key, err := keyspace.InboxDedupEventKey(d.Dst, id)
+		if err != nil {
+			r.err = err
+			return
+		}
+		if _, still, _ := r.kv.lookup(key); !found[i] || !still {
+			continue
+		}
+		retired, err := keyspace.RetiredDedupKey(hour, d.Dst, id)
+		if err != nil {
+			r.err = err
+			return
+		}
+		r.kv.del(key)
+		r.kv.put(retired, values[i], false)
+	}
+}
+
+// outboxClearPendingRetire deletes the key of the events to retire that c
+// names, when the shard still has it.
+func (r *streamRun) outboxClearPendingRetire(c commitrequest.OutboxClearPendingRetire) {
+	key, err := keyspace.OutboxPendingRetireKey(c.Dst, c.AckLSN)
+	if _, found, ok := r.obLookup(key, err); ok && found {
+		r.kv.del(key)
+	}
+}
+
+// outboxRecordCutoff keeps the later of the cutoff of c and the cutoff
+// that the receiver has.
+func (r *streamRun) outboxRecordCutoff(c commitrequest.OutboxRecordCutoff) {
+	key, err := keyspace.InboxDedupCutoffKey(c.Dst, c.Target, c.OriginShardID)
+	v, found, ok := r.obLookup(key, err)
+	if !ok {
+		return
+	}
+	next := c.Cutoff
+	if found {
+		had, err := keyspace.DecodeOutboxCutoff(v)
+		if err != nil {
+			r.err = err
+			return
+		}
+		if next = had.Later(c.Cutoff); next == had {
+			return
+		}
+	}
+	r.kv.put(key, keyspace.EncodeOutboxCutoff(next), false)
+}
+
+// obDropHead discards from the head of the group g up to most events: the
+// events that cutoff covers, when hasCutoff is true, or every event. It
+// returns the number of the events that it discarded, and rest true when
+// the group has more such events after them.
+func (r *streamRun) obDropHead(g keyspace.OutboxGroup, hasCutoff bool, cutoff keyspace.OutboxCutoff, most int) (n int, rest, ok bool) {
+	grp, ok := r.obGroup(g)
+	if !ok || !grp.has {
+		return 0, false, ok
+	}
+	span, err := keyspace.OutboxEntrySpan(g)
+	if err != nil {
+		r.err = err
+		return 0, false, false
+	}
+	want := int(min(uint64(most), grp.meta.PendingCount)) + 1
+	entries, _, ok := r.obScan(span, want)
+	if !ok {
+		return 0, false, false
+	}
+	var ids [][16]byte
+	for _, kv := range entries {
+		k, err := keyspace.DecodeOutboxMetaKey(kv.Key)
+		if err != nil {
+			r.err = err
+			return 0, false, false
+		}
+		if hasCutoff && !cutoff.Covers(k.Pos) {
+			break
+		}
+		if n == most {
+			rest = true
+			break
+		}
+		e, err := keyspace.DecodeOutboxEntry(kv.Value)
+		if err != nil {
+			r.err = err
+			return 0, false, false
+		}
+		if !r.obRemove(grp, k.Pos, e) {
+			return 0, false, false
+		}
+		if n < commitrequest.MaxOutboxEvents {
+			ids = append(ids, e.EventID)
+		}
+		n++
+	}
+	if !r.obSettle(grp) || !r.obRetire(g.Dst, ids) {
+		return 0, false, false
+	}
+	return n, rest, true
+}
+
+// outboxDiscard discards the events at the head of the group of d.
+func (r *streamRun) outboxDiscard(d commitrequest.OutboxDiscard) {
+	n, rest, ok := r.obDropHead(d.Group, false, keyspace.OutboxCutoff{}, d.Max)
+	if !ok {
+		return
+	}
+	r.ob.discarded, r.ob.cause = uint64(n), d.Cause
+	r.more = rest
+	r.obFlushRetire()
+}
+
+// outboxDrop discards the events of the groups that d names, up to d.Max
+// of them, in the order of the keys of the groups.
+func (r *streamRun) outboxDrop(d commitrequest.OutboxDrop) {
+	var span keyspace.Span
+	var err error
+	if d.To {
+		span, err = keyspace.OutboxDestIndexSpan(d.Tenant)
+	} else {
+		span, err = keyspace.OutboxGroupSpan(d.Tenant)
+	}
+	if err != nil {
+		r.err = err
+		return
+	}
+	index, ok := r.obScanAll(span)
+	if !ok {
+		return
+	}
+	var groups []keyspace.OutboxGroup
+	for _, kv := range index {
+		var k keyspace.OutboxMetaKey
+		if d.To {
+			k, err = keyspace.DecodeOutboxShardMetaKey(kv.Key)
+		} else {
+			k, err = keyspace.DecodeOutboxMetaKey(kv.Key)
+		}
+		if err != nil {
+			r.err = err
+			return
+		}
+		if !d.HasTarget || k.Group.Target == d.Target {
+			groups = append(groups, k.Group)
+		}
+	}
+	left := d.Max
+	for _, g := range groups {
+		n, rest, ok := r.obDropHead(g, d.HasCutoff, d.Cutoff, left)
+		if !ok {
+			return
+		}
+		left -= n
+		r.ob.discarded += uint64(n)
+		if rest {
+			r.more = true
+			break
+		}
+	}
+	r.ob.cause = manualDropCause
+	r.obFlushRetire()
+}
+
+// outboxSweep removes, with deletions of ranges, the records of the
+// retired events that are old enough, the payloads of each past hour that
+// has no live event, and the payloads of the removed events of the hours
+// at least commitrequest.OutboxPartialSweepHours old.
+//
+// The past hours with no live event come first, so that the hours with
+// live events do not hold them back. When it has no deletion left for such
+// an hour, it sets More: each request then removes the key of the count of
+// at least one hour, so the requests that follow end. The hours with live
+// events take the deletions that are left, and never set More: a later
+// request deletes their runs again.
+func (r *streamRun) outboxSweep() {
+	now, ok := keyspace.OutboxHour(r.now)
+	if !ok {
+		r.err = fmt.Errorf("the commit time %d is before the Unix epoch, and a sweep of EMIT ASYNC INTO takes a later one", r.now)
+		return
+	}
+	left := maxOutboxSweepRanges
+	if now >= commitrequest.OutboxRetiredHours {
+		end := keyspace.RetiredDedupGroupSpan(now - commitrequest.OutboxRetiredHours + 1).Start
+		old := keyspace.Span{Start: keys.RetiredDedup.Tag(), End: end}
+		first, _, ok := r.obScan(old, 1)
+		if !ok {
+			return
+		}
+		if len(first) > 0 {
+			r.kv.truncateRange(keyspace.Span{Start: first[0].Key, End: end})
+			left--
+		}
+	}
+	refs, ok := r.obScanAll(keyspace.OutboxHourRefSpan())
+	if !ok {
+		return
+	}
+	var partial []uint64
+	for _, kv := range refs {
+		k, err := keyspace.DecodeOutboxShardMetaKey(kv.Key)
+		if err != nil {
+			r.err = err
+			return
+		}
+		n, err := keyspace.DecodeOutboxCount(kv.Value)
+		if err != nil {
+			r.err = err
+			return
+		}
+		if k.Hour >= now {
+			break
+		}
+		switch {
+		case n == 0 && left == 0:
+			r.more = true
+			return
+		case n == 0:
+			r.kv.truncateRange(keyspace.OutboxPayloadGroupSpan(k.Hour))
+			r.kv.del(kv.Key)
+			left--
+		case k.Hour+commitrequest.OutboxPartialSweepHours <= now:
+			partial = append(partial, k.Hour)
+		}
+	}
+	for _, hour := range partial {
+		if left == 0 {
+			return
+		}
+		if left, ok = r.sweepPartial(hour, left); !ok {
+			return
+		}
+	}
+}
+
+// sweepPartial deletes, with at most left deletions of ranges, the runs of
+// the keys of the payloads of the hour hour between the events of the hour
+// that wait, the first ones in the order of the keys. It returns the
+// deletions that it has left.
+func (r *streamRun) sweepPartial(hour uint64, left int) (int, bool) {
+	// A group whose oldest event is in an earlier hour holds each event that
+	// it has in the hour, because a group loses its events from its head.
+	// A group whose oldest event is in the hour holds its events of the
+	// hour from that event on.
+	if hour >= math.MaxInt64/keyspace.MicrosPerHour {
+		return left, true
+	}
+	end := int64(hour+1) * keyspace.MicrosPerHour
+	ages, ok := r.obScanAll(keyspace.Span{Start: keyspace.OutboxGroupAgeSpan().Start, End: keyspace.OutboxGroupAgeFrom(end)})
+	if !ok {
+		return left, false
+	}
+	var live []keyspace.Span
+	for _, kv := range ages {
+		k, err := keyspace.DecodeOutboxShardMetaKey(kv.Key)
+		if err != nil {
+			r.err = err
+			return left, false
+		}
+		span, err := keyspace.OutboxPayloadGroupHourSpan(hour, k.Group)
+		if err != nil {
+			r.err = err
+			return left, false
+		}
+		if h, _ := keyspace.OutboxHour(k.OldestMicros); h == hour {
+			entries, err := keyspace.OutboxEntrySpan(k.Group)
+			if err != nil {
+				r.err = err
+				return left, false
+			}
+			head, _, ok := r.obScan(entries, 1)
+			if !ok {
+				continue
+			}
+			if len(head) == 0 {
+				r.err = errors.New("a group of the outbox by the commit time of its oldest event has no event")
+				return left, false
+			}
+			hk, err := keyspace.DecodeOutboxMetaKey(head[0].Key)
+			if err != nil {
+				r.err = err
+				return left, false
+			}
+			if span.Start, err = keyspace.OutboxPayloadKey(hour, k.Group, hk.Pos); err != nil {
+				r.err = err
+				return left, false
+			}
+		}
+		live = append(live, span)
+	}
+	if r.kv.missing || r.err != nil {
+		return left, false
+	}
+	slices.SortFunc(live, func(a, b keyspace.Span) int { return bytes.Compare(a.Start, b.Start) })
+	bucket := keyspace.OutboxPayloadGroupSpan(hour)
+	from := bucket.Start
+	for _, l := range append(live, keyspace.Span{Start: bucket.End, End: bucket.End}) {
+		if left == 0 {
+			break
+		}
+		if bytes.Compare(from, l.Start) < 0 {
+			r.kv.truncateRange(keyspace.Span{Start: from, End: l.Start})
+			left--
+		}
+		if bytes.Compare(l.End, from) > 0 {
+			from = l.End
+		}
+	}
+	return left, true
+}

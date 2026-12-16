@@ -368,12 +368,11 @@ func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 }
 
 // The statements and the forms that this server does not build, such as
-// EMIT ASYNC INTO, return UNIMPLEMENTED.
+// PURGE TENANT FORCE, return UNIMPLEMENTED.
 func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
 	for _, sql := range []string{
-		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT FORCE",
 		"SELECT * FROM completed_events(w)",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",

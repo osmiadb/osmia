@@ -101,6 +101,7 @@ const (
 	opDeleteDLQ
 	opInsertDLQ
 	opSeek
+	opEmitAsync
 )
 
 // streamOp is an operation of a transaction on a Stream.
@@ -139,6 +140,10 @@ type streamOp struct {
 	// zero Key for its events with no tenant, and the tenant of a PURGE
 	// TENANT.
 	tenant tenant.Key
+	// dst is the receiver of the event of an EMIT ASYNC INTO, and schema and
+	// object the namespace and the name of its target.
+	dst            keyspace.Tenant
+	schema, object string
 	// objectType is the type of the object of an EMIT: STREAM, QUEUE, or
 	// SCHEDULE for a tick, of a TRUNCATE, as an error names it: STREAM or
 	// QUEUE, or of the owner of the DLQ of an operation on a DLQ: CONSUMER,
@@ -517,7 +522,7 @@ func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.finish = fn }
 // definition of its Stream or Queue in c, and so does each INSERT INTO
 // dead_letters(). BuildAgain gives b, which builds each event again whose
 // Stream or Queue has another definition in c, as eventAgain says.
-func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitrequest.StreamOp, error) {
+func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, b Builder) ([]commitrequest.StreamOp, error) {
 	if len(t.streamOps) == 0 {
 		return nil, nil
 	}
@@ -534,6 +539,11 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitre
 				return nil, err
 			}
 			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
+		case opEmitAsync:
+			if _, err := t.eventDefAt(op, &op.event, limits, c, op.objectType, b); err != nil {
+				return nil, err
+			}
+			ops = append(ops, outboxEmit(op, version))
 		case opCancel:
 			ops = append(ops, op.cancel)
 		case opSettle:
@@ -812,12 +822,12 @@ func scheduleLimits(s *catalog.Schedule) commitrequest.StreamLimits {
 	return commitrequest.StreamLimits{HasMaxSize: true, MaxSize: s.MaxSizeBytes, IsQueue: true, IsSchedule: true}
 }
 
-// hasEmit reports whether ops has an event: of an EMIT, or of an INSERT
-// INTO dead_letters().
+// hasEmit reports whether ops has an event: of an EMIT, of an EMIT ASYNC
+// INTO, or of an INSERT INTO dead_letters().
 func hasEmit(ops []commitrequest.StreamOp) bool {
 	for _, op := range ops {
 		switch op.(type) {
-		case commitrequest.StreamEmit, commitrequest.ConsumerInsertDLQ:
+		case commitrequest.StreamEmit, commitrequest.ConsumerInsertDLQ, commitrequest.OutboxEmit:
 			return true
 		}
 	}

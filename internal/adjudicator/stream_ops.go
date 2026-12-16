@@ -136,33 +136,15 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			return dberr.New(reasons.BufferFull, fmt.Sprintf("the %s %s has %d bytes of events on the shard, and an event of %d bytes would pass its max_size of %d bytes", kind, e.Name, shardBytes(), size, lim.MaxSize), meta...)
 		}
 	}
-	seq := s.shard.NextSeq
-	if seq > 1 && defectOn(defectSeqNotMonotonic) {
-		seq--
-	}
-	if seq == math.MaxUint64 {
-		return dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
-	}
-	if s.end == math.MaxUint64 {
-		return fmt.Errorf("stream %d has given every position of the stream layer", s.id)
-	}
-	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, r.now, visibleAt
 	if e.TickAtCommit {
 		ev.ScheduledAt = r.now
 	}
-	record, err := logentry.EncodeStreamEvent(ev)
+	wasLive := t.live()
+	ref, err := r.place(s, &ev, r.now, visibleAt)
 	if err != nil {
 		return err
 	}
-	pos := s.end
-	s.end++
-	s.events = append(s.events, record)
-	s.emitted++
-	s.shard.NextSeq = seq + 1
-	s.shardDirty = true
-	wasLive := t.live()
-
-	ref := keyspace.StreamEventRef{Pos: pos, Size: uint32(size)}
+	seq := ev.Seq
 	if scheduled {
 		after := int64(0)
 		if e.Schedule.Kind == commitrequest.ScheduleAfter {
@@ -184,11 +166,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			return nil
 		}
 	}
-	if !wasLive {
-		t.has, t.stats.MinLivePos = true, pos
-		r.kv.put(minPosKey(s, t), t.part, false)
-	}
-	r.putStats(t)
+	r.added(s, t, wasLive, ref.Pos)
 	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at}
 	if scheduled {
 		assigned.VisibleAt = time.UnixMicro(visibleAt).In(r.at.Location())
@@ -205,6 +183,47 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		r.blockingTick(uint64(s.id), ev.EventID, seq)
 	}
 	return nil
+}
+
+// place gives ev, an event of s, the next sequence number of s, the
+// emitted_at emittedAt, and the visible_at visibleAt, and adds it to the
+// events of the entry at the next position of the stream layer. It returns
+// the position and the size of the event. It fails with VALUE_OUT_OF_RANGE
+// when s has given every sequence number.
+func (r *streamRun) place(s *runStream, ev *logentry.StreamEvent, emittedAt, visibleAt int64) (keyspace.StreamEventRef, error) {
+	seq := s.shard.NextSeq
+	if seq > 1 && defectOn(defectSeqNotMonotonic) {
+		seq--
+	}
+	if seq == math.MaxUint64 {
+		return keyspace.StreamEventRef{}, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the stream has given every sequence number up to the limit of %d on the shard, so it takes no more events", uint64(math.MaxUint64)))
+	}
+	if s.end == math.MaxUint64 {
+		return keyspace.StreamEventRef{}, fmt.Errorf("stream %d has given every position of the stream layer", s.id)
+	}
+	ev.Seq, ev.EmittedAt, ev.VisibleAt = seq, emittedAt, visibleAt
+	record, err := logentry.EncodeStreamEvent(*ev)
+	if err != nil {
+		return keyspace.StreamEventRef{}, err
+	}
+	pos := s.end
+	s.end++
+	s.events = append(s.events, record)
+	s.emitted++
+	s.shard.NextSeq = seq + 1
+	s.shardDirty = true
+	return keyspace.StreamEventRef{Pos: pos, Size: uint32(ev.Size())}, nil
+}
+
+// added records that t, a tenant of s, got an event at the position pos:
+// the lowest position of t when t had no live event before, as wasLive
+// says, and the counts of t.
+func (r *streamRun) added(s *runStream, t *runTenant, wasLive bool, pos uint64) {
+	if !wasLive {
+		t.has, t.stats.MinLivePos = true, pos
+		r.kv.put(minPosKey(s, t), t.part, false)
+	}
+	r.putStats(t)
 }
 
 // cancel deletes the scheduled event that c names. It fails with

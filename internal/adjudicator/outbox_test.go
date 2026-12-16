@@ -1,0 +1,1117 @@
+package adjudicator
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+)
+
+// outboxEnv is an Adjudicator of one shard, over a journal and a state in
+// memory, that sends and receives the events of EMIT ASYNC INTO.
+type outboxEnv struct {
+	*streamEnv
+	shard string
+	epoch uint64
+	ids   uint64
+}
+
+func newOutboxEnv(shard string, cacheBytes int64) *outboxEnv {
+	j := newJournal(0)
+	e := &outboxEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}, shard: shard, epoch: 1}
+	e.a = Start(Config{
+		Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, MaxStreamCacheBytes: cacheBytes,
+		ShardID: shard, ShardMapEpoch: func() uint64 { return e.epoch },
+	})
+	return e
+}
+
+// restart starts a new Adjudicator of the shard over its state, as a new
+// term does, with an empty cache.
+func (e *outboxEnv) restart(t *testing.T, cacheBytes int64) {
+	t.Helper()
+	var at time.Time
+	if e.j.last > 0 {
+		e.j.mu.Lock()
+		data := e.j.entries[e.j.last]
+		e.j.mu.Unlock()
+		entry, err := logentry.DecodeEntry(e.j.last, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at = entry.LeaderTime
+	}
+	e.a = Start(Config{
+		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, MaxStreamCacheBytes: cacheBytes,
+		Floor: e.j.last, LeaderTime: at, ShardID: e.shard, ShardMapEpoch: func() uint64 { return e.epoch },
+	})
+}
+
+// do commits the operations ops as one request of the tenant src, whose
+// entry comes at or after floor.
+func (e *outboxEnv) do(t *testing.T, src keyspace.Tenant, floor time.Time, ops ...commitrequest.StreamOp) (Answer, error) {
+	t.Helper()
+	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, Tenant: src, MinCommitTime: floor, StreamOps: ops})
+	if err == nil && ans.Kind == Committed && ans.LSN != 0 {
+		e.a.Release(ans.Ticket)
+	}
+	return ans, err
+}
+
+func (e *outboxEnv) must(t *testing.T, src keyspace.Tenant, floor time.Time, ops ...commitrequest.StreamOp) Answer {
+	t.Helper()
+	ans, err := e.do(t, src, floor, ops...)
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("commit of %d operations of EMIT ASYNC INTO = %+v, %v, want Committed", len(ops), ans, err)
+	}
+	return ans
+}
+
+// emitTo returns an OutboxEmit of a new event to the receiver dst and the
+// target, whose typed columns have size bytes.
+func (e *outboxEnv) emitTo(dst keyspace.Tenant, target uint64, size int) commitrequest.OutboxEmit {
+	e.ids++
+	id := emitID(e.ids)
+	id[1] = byte(len(e.shard))
+	return commitrequest.OutboxEmit{Dst: dst, Target: target, TargetKind: keyspace.OutboxTargetStream, TargetSchema: "app", TargetName: "s",
+		Payload: keyspace.OutboxPayload{EventID: id, CatalogVersion: 1, Columns: bytes.Repeat([]byte{'c'}, size)}}
+}
+
+// state returns the keys of the kinds of EMIT ASYNC INTO of the state of
+// the shard, and their values.
+func (e *outboxEnv) state() map[string][]byte {
+	e.cs.mu.Lock()
+	defer e.cs.mu.Unlock()
+	e.cs.applyLocked()
+	out := map[string][]byte{}
+	for k, v := range e.cs.chunks {
+		if kind, ok := keys.KindOf([]byte(k)); ok && (kind == keys.OutboxMeta || kind == keys.OutboxPayload || kind == keys.InboxDedup || kind == keys.RetiredDedup) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// allKeys returns every key of the state of the shard, and its value.
+func (e *outboxEnv) allKeys() map[string][]byte {
+	e.cs.mu.Lock()
+	defer e.cs.mu.Unlock()
+	e.cs.applyLocked()
+	return maps.Clone(e.cs.chunks)
+}
+
+// entryOf returns the mutations of the entry at lsn.
+func (e *outboxEnv) entryOf(t *testing.T, lsn logentry.LSN) []logentry.Mutation {
+	t.Helper()
+	e.j.mu.Lock()
+	data := e.j.entries[lsn]
+	e.j.mu.Unlock()
+	entry, err := logentry.DecodeEntry(lsn, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entry.Mutations
+}
+
+// held is an event that the outbox of a sender holds, as its keys say.
+type held struct {
+	g     keyspace.OutboxGroup
+	pos   keyspace.OutboxPos
+	entry keyspace.OutboxEntry
+}
+
+// checkOutbox checks that the keys of the outbox of the shard agree: every
+// key of counts, of a group, of an index of the groups, and of a payload
+// follows from the keys of the events that the outbox holds. It returns
+// those events in the order of their keys.
+func checkOutbox(t *testing.T, kv map[string][]byte) []held {
+	t.Helper()
+	var events []held
+	payloads := map[string]bool{}
+	got := map[string][]byte{}
+	for k, v := range kv {
+		key := []byte(k)
+		kind, _ := keys.KindOf(key)
+		switch kind {
+		case keys.OutboxPayload:
+			payloads[k] = true
+		case keys.OutboxMeta:
+			mk, err := keyspace.DecodeOutboxMetaKey(key)
+			if err != nil {
+				t.Fatalf("an outbox_meta key %x: %v", key, err)
+			}
+			switch mk.Kind {
+			case keyspace.OutboxEntryKind:
+				ent, err := keyspace.DecodeOutboxEntry(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				events = append(events, held{g: mk.Group, pos: mk.Pos, entry: ent})
+			case keyspace.OutboxPendingRetire:
+			case keyspace.OutboxSenderStats, keyspace.OutboxDestStats, keyspace.OutboxGroupStats, keyspace.OutboxSenderHourCount,
+				keyspace.OutboxShardStats, keyspace.OutboxGroupAge, keyspace.OutboxHourRefCount, keyspace.OutboxDestIndex:
+				got[k] = v
+			}
+		}
+	}
+	slices.SortFunc(events, func(a, b held) int {
+		ka, _ := keyspace.OutboxEntryKey(a.g, a.pos)
+		kb, _ := keyspace.OutboxEntryKey(b.g, b.pos)
+		return bytes.Compare(ka, kb)
+	})
+	want := map[string][]byte{}
+	add := func(key []byte, err error, size uint64) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		var c keyspace.OutboxStats
+		if v, ok := want[string(key)]; ok {
+			c, _ = keyspace.DecodeOutboxStats(v)
+		}
+		c.Count++
+		c.Bytes += size
+		want[string(key)] = keyspace.EncodeOutboxStats(c)
+	}
+	count := func(key []byte, err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n uint64
+		if v, ok := want[string(key)]; ok {
+			n, _ = keyspace.DecodeOutboxCount(v)
+		}
+		want[string(key)] = keyspace.EncodeOutboxCount(n + 1)
+	}
+	groups := map[string]*keyspace.OutboxGroupMeta{}
+	var order []keyspace.OutboxGroup
+	for _, h := range events {
+		size := uint64(h.entry.RetainedSize)
+		pk, err := keyspace.OutboxPayloadKey(h.entry.EmitHour, h.g, h.pos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !payloads[string(pk)] {
+			t.Errorf("the outbox holds an event of the group %+v at %+v with no payload", h.g, h.pos)
+		}
+		delete(payloads, string(pk))
+		sk, err := keyspace.OutboxSenderStatsKey(h.g.Src)
+		add(sk, err, size)
+		if !h.g.Src.HasTenant() {
+			dk, err := keyspace.OutboxDestStatsKey(h.g.Dst)
+			add(dk, err, size)
+		}
+		add(keyspace.OutboxShardStatsKey(), nil, size)
+		hk, err := keyspace.OutboxSenderHourKey(h.g.Src, h.entry.EmitHour)
+		count(hk, err)
+		count(keyspace.OutboxHourRefKey(h.entry.EmitHour), nil)
+		gk, err := keyspace.OutboxGroupKey(h.g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, ok := groups[string(gk)]
+		if !ok {
+			m = &keyspace.OutboxGroupMeta{OldestEmittedAtMicros: h.entry.EmittedAtMicros}
+			groups[string(gk)] = m
+			order = append(order, h.g)
+		}
+		m.PendingCount++
+		m.PendingBytes += size
+	}
+	for k := range payloads {
+		t.Errorf("the outbox has the payload %x of no event", k)
+	}
+	for _, g := range order {
+		gk, _ := keyspace.OutboxGroupKey(g)
+		m := groups[string(gk)]
+		v, ok := got[string(gk)]
+		if !ok {
+			t.Errorf("the group %+v has events and no key", g)
+			continue
+		}
+		have, err := keyspace.DecodeOutboxGroupMeta(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if have.PendingCount != m.PendingCount || have.PendingBytes != m.PendingBytes || have.OldestEmittedAtMicros != m.OldestEmittedAtMicros {
+			t.Errorf("the group %+v has the counts %+v, and its events %+v", g, have, *m)
+		}
+		want[string(gk)] = v
+		age, _ := keyspace.OutboxGroupAgeKey(m.OldestEmittedAtMicros, g)
+		dest, _ := keyspace.OutboxDestIndexKey(g)
+		want[string(age)], want[string(dest)] = []byte{}, []byte{}
+	}
+	// The count of an hour of the shard stays at 0 until a sweep.
+	for k, v := range got {
+		mk, _ := keyspace.DecodeOutboxMetaKey([]byte(k))
+		if _, in := want[k]; !in && mk.Kind == keyspace.OutboxHourRefCount {
+			if n, _ := keyspace.DecodeOutboxCount(v); n == 0 {
+				want[k] = v
+			}
+		}
+	}
+	for k, v := range want {
+		if g, ok := got[k]; !ok || !bytes.Equal(g, v) {
+			t.Errorf("the outbox has %x at the key %x, want %x", g, k, v)
+		}
+	}
+	for k, v := range got {
+		if _, ok := want[k]; !ok {
+			t.Errorf("the outbox has the key %x with %x, which no event needs", k, v)
+		}
+	}
+	return events
+}
+
+// pendingRetire returns the event IDs that the keys of the events to retire
+// of the shard hold, in the order of the keys.
+func pendingRetire(t *testing.T, kv map[string][]byte) [][16]byte {
+	t.Helper()
+	var out [][16]byte
+	span := keyspace.OutboxPendingRetireSpan()
+	for _, k := range slices.Sorted(maps.Keys(kv)) {
+		if !span.Contains([]byte(k)) {
+			continue
+		}
+		r, err := keyspace.DecodeOutboxRetire(kv[k])
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r.EventIDs...)
+	}
+	return out
+}
+
+// deliverOf returns the OutboxDeliver of the events that the sender s holds
+// in the group g, at most n of them from the head, to a Stream with the
+// limits lim.
+func deliverOf(t *testing.T, s *outboxEnv, g keyspace.OutboxGroup, n int, lim commitrequest.StreamLimits) commitrequest.OutboxDeliver {
+	t.Helper()
+	kv := s.state()
+	d := commitrequest.OutboxDeliver{Group: g, Name: "app.s", Limits: lim}
+	for _, h := range checkOutbox(t, kv) {
+		if h.g != g || len(d.Events) == n {
+			continue
+		}
+		pk, _ := keyspace.OutboxPayloadKey(h.entry.EmitHour, g, h.pos)
+		p, err := keyspace.DecodeOutboxPayload(kv[string(pk)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, has := g.Dst.ID()
+		d.Events = append(d.Events, commitrequest.OutboxDeliverEvent{Pos: h.pos, OriginShardID: p.OriginShardID, Event: logentry.StreamEvent{
+			EventID: p.EventID, EmittedAt: p.EmittedAtMicros, HasTenant: has, TenantTypeID: g.Dst.TypeID(), Tenant: id, Payload: p.Columns,
+		}})
+	}
+	return d
+}
+
+// ackOf returns the OutboxAck of the events of d, as the receiver decided
+// them in ans.
+func ackOf(d commitrequest.OutboxDeliver, ans Answer) commitrequest.OutboxAck {
+	a := commitrequest.OutboxAck{Group: d.Group}
+	for i, e := range d.Events {
+		k := ans.OutboxDeliver[i].Kind
+		if k == commitrequest.OutboxDeferredAfterPrefix {
+			break
+		}
+		hour, _ := keyspace.OutboxHour(e.Event.EmittedAt)
+		a.Events = append(a.Events, commitrequest.OutboxAckEvent{Pos: e.Pos, EmitHour: hour, EventID: e.Event.EventID, Stored: k == commitrequest.OutboxStored || k == commitrequest.OutboxDuplicate})
+	}
+	return a
+}
+
+var (
+	acme   = keyspace.ForTenant(testTenantType, "acme")
+	beta   = keyspace.ForTenant(testTenantType, "beta")
+	shopT  = keyspace.ForTenant(testTenantType+1, "shop-1")
+	global = keyspace.NoTenant()
+)
+
+const outboxTarget = 7
+
+// The events of EMIT ASYNC INTO keep T1 < T3 < T4 <= T5 under clocks that
+// do not move: the receiver stores at T3 after the commit T1 of the emit,
+// the sender removes at T4 after T3, and the receiver retires at T5 at or
+// after T4. The sender removes the events with deletions of single keys,
+// and the stored events keep their emitted_at T1 and get the visible_at T3.
+func TestOutboxTimesFollowEachOtherUnderFrozenClocks(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	ans := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 100), snd.emitTo(shopT, outboxTarget, 10))
+	t1 := ans.CommitTime
+	if len(ans.Emits) != 2 || !ans.Emits[0].EmittedAt.Equal(t1) {
+		t.Fatalf("the emits got %+v, want two events emitted at the commit time %s", ans.Emits, t1)
+	}
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	held := checkOutbox(t, snd.state())
+	if len(held) != 2 || held[0].pos.SourceLSN != uint64(ans.LSN) || held[1].pos.EmitOrdinal != 1 || held[0].entry.RetainedSize != 100 || held[1].entry.RetainedSize != 64 {
+		t.Fatalf("the outbox holds %+v, want the two events at the LSN %d of the emit, with the sizes 100 and 64", held, ans.LSN)
+	}
+	d := deliverOf(t, snd, g, 10, commitrequest.StreamLimits{})
+	got := rcv.must(t, global, t1.Add(time.Microsecond), d)
+	t3 := got.CommitTime
+	if !t3.After(t1) || len(got.OutboxDeliver) != 2 || got.OutboxDeliver[0].Kind != commitrequest.OutboxStored || got.OutboxDeliver[1].Kind != commitrequest.OutboxStored {
+		t.Fatalf("the delivery at %s decided %+v, want both stored after T1 %s", t3, got.OutboxDeliver, t1)
+	}
+	for _, m := range rcv.entryOf(t, got.LSN) {
+		if a, ok := m.(logentry.StreamAppend); ok {
+			for _, data := range a.Events {
+				ev, err := logentry.DecodeStreamEvent(data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ev.EmittedAt != t1.UnixMicro() || ev.VisibleAt != t3.UnixMicro() {
+					t.Fatalf("a delivered event has the emitted_at %d and the visible_at %d, want T1 %d and T3 %d", ev.EmittedAt, ev.VisibleAt, t1.UnixMicro(), t3.UnixMicro())
+				}
+			}
+		}
+	}
+	ack := snd.must(t, acme, t3.Add(time.Microsecond), ackOf(d, got))
+	t4 := ack.CommitTime
+	if !t4.After(t3) {
+		t.Fatalf("the ack committed at %s, want after T3 %s", t4, t3)
+	}
+	for _, m := range snd.entryOf(t, ack.LSN) {
+		if _, ok := m.(logentry.TableDeleteRange); ok {
+			t.Fatalf("the entry of an OutboxAck deletes a range: %+v", m)
+		}
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != 0 {
+		t.Fatalf("the outbox holds %+v after the ack of every event", held)
+	}
+	ids := pendingRetire(t, snd.state())
+	if len(ids) != 2 || ids[0] != d.Events[0].Event.EventID {
+		t.Fatalf("the sender keeps %x to retire, want the two stored events", ids)
+	}
+	ret := rcv.must(t, global, t4, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids})
+	if t5 := ret.CommitTime; t5.Before(t4) {
+		t.Fatalf("the retirement committed at %s, before T4 %s", t5, t4)
+	}
+	hour, _ := keyspace.OutboxHour(ret.CommitTime.UnixMicro())
+	for _, id := range ids {
+		inbox, _ := keyspace.InboxDedupEventKey(shopT, id)
+		retired, _ := keyspace.RetiredDedupKey(hour, shopT, id)
+		kv := rcv.state()
+		if _, ok := kv[string(inbox)]; ok {
+			t.Fatalf("the receiver keeps the record of %x after its retirement", id)
+		}
+		if v, ok := kv[string(retired)]; !ok || !bytes.Equal(v, keyspace.EncodeDedupCommittedAt(t3.UnixMicro())) {
+			t.Fatalf("the retired record of %x = %x, %v, want T3", id, v, ok)
+		}
+	}
+	snd.must(t, acme, time.Time{}, commitrequest.OutboxClearPendingRetire{Dst: shopT, AckLSN: uint64(ack.LSN)})
+	if ids := pendingRetire(t, snd.state()); len(ids) != 0 {
+		t.Fatalf("the sender keeps %x after the clear", ids)
+	}
+	last := snd.j.last
+	snd.must(t, acme, time.Time{}, commitrequest.OutboxClearPendingRetire{Dst: shopT, AckLSN: uint64(ack.LSN)})
+	if snd.j.last != last {
+		t.Fatalf("a second clear of the same events appended the entry %d", snd.j.last)
+	}
+}
+
+// A second delivery of a stored event stores nothing: the record of the
+// receiver says Duplicate with the commit time of the first store, before
+// and after its retirement.
+func TestOutboxDeliveryOfAStoredEventIsADuplicate(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	e := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 80))
+	d := deliverOf(t, snd, keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, 1, commitrequest.StreamLimits{})
+	first := rcv.must(t, global, e.CommitTime.Add(time.Microsecond), d)
+	before := rcv.allKeys()
+	check := func(when string) {
+		t.Helper()
+		again := rcv.must(t, global, e.CommitTime.Add(time.Microsecond), d)
+		if o := again.OutboxDeliver; len(o) != 1 || o[0].Kind != commitrequest.OutboxDuplicate || !o[0].CommittedAt.Equal(first.CommitTime) {
+			t.Fatalf("a delivery %s of a stored event = %+v, want Duplicate at %s", when, o, first.CommitTime)
+		}
+	}
+	check("before the retirement")
+	if after := rcv.allKeys(); !maps.EqualFunc(before, after, bytes.Equal) {
+		t.Fatal("a duplicate delivery changed the state of the receiver")
+	}
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: [][16]byte{d.Events[0].Event.EventID}})
+	rcv.clk.add(2 * time.Hour)
+	check("two hours after the retirement")
+	// Two events of one ID in one delivery store the event once.
+	d2 := d
+	d2.Events = append(slices.Clone(d.Events), d.Events...)
+	d2.Events[0].Event.EventID[15]++
+	d2.Events[1].Event.EventID = d2.Events[0].Event.EventID
+	two := rcv.must(t, global, time.Time{}, d2)
+	if o := two.OutboxDeliver; o[0].Kind != commitrequest.OutboxStored || o[1].Kind != commitrequest.OutboxDuplicate || !o[1].CommittedAt.Equal(two.CommitTime) {
+		t.Fatalf("a delivery with one event twice = %+v, want Stored and then Duplicate at the commit", o)
+	}
+}
+
+// An OutboxRetireDedup retires only the records that the receiver still
+// has: after a PURGE TENANT of the receiver deleted them, it writes no
+// record of a retired event.
+func TestOutboxRetireDedupAfterAPurgeWritesNothing(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	e := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 80))
+	d := deliverOf(t, snd, keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, 1, commitrequest.StreamLimits{})
+	rcv.must(t, global, e.CommitTime.Add(time.Microsecond), d)
+	span, err := keyspace.InboxDedupSpan(shopT.Scope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans, err := rcv.a.Commit(t.Context(), Request{Snapshot: rcv.j.last, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}}, Writes: []commitrequest.Range{{Lower: span.Start, Upper: span.End}}})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("the purge = %+v, %v", ans, err)
+	}
+	rcv.a.Release(ans.Ticket)
+	before := rcv.state()
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: [][16]byte{d.Events[0].Event.EventID}})
+	if after := rcv.state(); !maps.EqualFunc(before, after, bytes.Equal) || len(after) != 0 {
+		t.Fatalf("the retirement after the purge left %d keys, want none", len(after))
+	}
+}
+
+// An OutboxAck of events that a drop already removed changes no count,
+// and still keeps the IDs of the stored events to retire.
+func TestOutboxAckAfterADropChangesNoCount(t *testing.T) {
+	snd := newOutboxEnv("shard_1", 0)
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 80), snd.emitTo(beta, outboxTarget, 80))
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	d := deliverOf(t, snd, g, 1, commitrequest.StreamLimits{})
+	drop := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{To: true, Tenant: shopT, Max: 10})
+	if drop.OutboxDiscarded != 1 || drop.More {
+		t.Fatalf("the drop = %+v, want one event discarded and no more", drop)
+	}
+	before := checkOutbox(t, snd.state())
+	hour, _ := keyspace.OutboxHour(d.Events[0].Event.EmittedAt)
+	ack := commitrequest.OutboxAck{Group: g, Events: []commitrequest.OutboxAckEvent{{Pos: d.Events[0].Pos, EmitHour: hour, EventID: d.Events[0].Event.EventID, Stored: true}}}
+	snd.must(t, acme, time.Time{}, ack)
+	snd.must(t, acme, time.Time{}, ack)
+	if after := checkOutbox(t, snd.state()); !slices.Equal(before, after) || len(after) != 1 {
+		t.Fatalf("the acks after the drop left %+v, want %+v", after, before)
+	}
+	if ids := pendingRetire(t, snd.state()); len(ids) != 3 {
+		t.Fatalf("the sender keeps %d events to retire, want the dropped event and the event of each ack", len(ids))
+	}
+}
+
+// OutboxDiscard and OutboxDrop keep the first 256 events of each group that
+// they discard as events to retire, and discard in chunks: More says that a
+// next request discards more.
+func TestOutboxDiscardAndDropKeepTheHeadOfEachGroupToRetire(t *testing.T) {
+	snd := newOutboxEnv("shard_1", 0)
+	var ops []commitrequest.StreamOp
+	for range 300 {
+		ops = append(ops, snd.emitTo(shopT, outboxTarget, 64))
+	}
+	for range 3 {
+		ops = append(ops, snd.emitTo(shopT, outboxTarget+1, 64))
+	}
+	snd.must(t, acme, time.Time{}, ops...)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	first := snd.must(t, global, time.Time{}, commitrequest.OutboxDiscard{Group: g, Cause: "target_dropped", Max: 200})
+	if first.OutboxDiscarded != 200 || !first.More {
+		t.Fatalf("the first discard = %+v, want 200 events and more", first)
+	}
+	second := snd.must(t, global, time.Time{}, commitrequest.OutboxDiscard{Group: g, Cause: "target_dropped", Max: 200})
+	if second.OutboxDiscarded != 100 || second.More {
+		t.Fatalf("the second discard = %+v, want 100 events and no more", second)
+	}
+	ids := pendingRetire(t, snd.state())
+	if len(ids) != 300 || ids[0] != ops[0].(commitrequest.OutboxEmit).Payload.EventID || ids[200] != ops[200].(commitrequest.OutboxEmit).Payload.EventID {
+		t.Fatalf("the discards keep %d events to retire, want the first 200 and then the first 100 events that each discarded", len(ids))
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != 3 {
+		t.Fatalf("the outbox holds %d events, want the 3 of the other target", len(held))
+	}
+	snd.must(t, acme, time.Time{}, ops[:300]...)
+	drop := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{Tenant: acme, Max: commitrequest.MaxOutboxDiscardEvents})
+	if drop.OutboxDiscarded != 303 || drop.More {
+		t.Fatalf("the drop FROM = %+v, want 303 events", drop)
+	}
+	ids = pendingRetire(t, snd.state())[300:]
+	if len(ids) != 256+3 {
+		t.Fatalf("the drop keeps %d events to retire, want the first 256 of one group and the 3 of the other", len(ids))
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != 0 {
+		t.Fatalf("the outbox holds %d events after the drop of every event", len(held))
+	}
+}
+
+// A drop with a cutoff discards only the events at or before the cutoff,
+// and a drop with a target only the events to the target.
+func TestOutboxDropFollowsItsCutoffAndTarget(t *testing.T) {
+	snd := newOutboxEnv("shard_1", 0)
+	a := snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64), snd.emitTo(shopT, outboxTarget+1, 64))
+	snd.must(t, beta, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
+	snd.epoch = 2
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
+	got := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{To: true, Tenant: shopT, HasTarget: true, Target: outboxTarget, HasCutoff: true, Cutoff: keyspace.OutboxCutoff{Epoch: 1, LSN: uint64(a.LSN) + 1}, Max: 10})
+	if got.OutboxDiscarded != 2 {
+		t.Fatalf("the drop discarded %d events, want the 2 of epoch 1 to the target", got.OutboxDiscarded)
+	}
+	left := checkOutbox(t, snd.state())
+	if len(left) != 2 || left[0].g.Target != outboxTarget || left[0].pos.OriginShardMapEpoch != 2 || left[1].g.Target != outboxTarget+1 {
+		t.Fatalf("the outbox holds %+v, want the event of epoch 2 and the event of the other target", left)
+	}
+}
+
+// A cutoff does not move back, and covers only the events of the sender
+// shard that it names: of its target, or of every target for 0.
+func TestOutboxCutoffMaxMergesAndMatchesTheShardOfTheEvent(t *testing.T) {
+	rcv := newOutboxEnv("shard_2", 0)
+	rec := func(target uint64, shard string, c keyspace.OutboxCutoff) {
+		rcv.must(t, global, time.Time{}, commitrequest.OutboxRecordCutoff{Dst: shopT, Target: target, OriginShardID: shard, Cutoff: c})
+	}
+	rec(0, "shard_1", keyspace.OutboxCutoff{Epoch: 1, LSN: 10})
+	rec(0, "shard_1", keyspace.OutboxCutoff{Epoch: 1, LSN: 5})
+	rec(outboxTarget, "shard_3", keyspace.OutboxCutoff{Epoch: 2, LSN: 1})
+	key, _ := keyspace.InboxDedupCutoffKey(shopT, 0, "shard_1")
+	if c, _ := keyspace.DecodeOutboxCutoff(rcv.state()[string(key)]); c != (keyspace.OutboxCutoff{Epoch: 1, LSN: 10}) {
+		t.Fatalf("the cutoff after an earlier one = %+v, want it to stay at 1/10", c)
+	}
+	ev := func(shard string, epoch, lsn uint64, n byte) commitrequest.OutboxDeliverEvent {
+		id, _ := shopT.ID()
+		return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: lsn}, OriginShardID: shard,
+			Event: logentry.StreamEvent{EventID: [16]byte{9, n}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id}}
+	}
+	d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Events: []commitrequest.OutboxDeliverEvent{
+		ev("shard_1", 1, 8, 1), ev("shard_2", 1, 8, 2), ev("shard_1", 1, 11, 3), ev("shard_3", 1, 99, 4), ev("shard_3", 2, 1, 5), ev("shard_3", 2, 2, 6),
+	}}
+	got := rcv.must(t, global, time.Time{}, d)
+	want := []commitrequest.OutboxDeliverKind{commitrequest.OutboxCutoffDropped, commitrequest.OutboxStored, commitrequest.OutboxStored, commitrequest.OutboxCutoffDropped, commitrequest.OutboxCutoffDropped, commitrequest.OutboxStored}
+	for i, o := range got.OutboxDeliver {
+		if o.Kind != want[i] {
+			t.Fatalf("the delivery decided %+v, want the kinds %v", got.OutboxDeliver, want)
+		}
+	}
+}
+
+// The delivery stores nothing while PAUSE OUTBOX pauses it, and fails with
+// TENANT_FENCED while the receiver is fenced.
+func TestOutboxDeliveryWaitsWhilePausedAndFailsWhileFenced(t *testing.T) {
+	rcv := newOutboxEnv("shard_2", 0)
+	set := newTestSet()
+	set.outboxPaused = true
+	rcv.a.streams.cons.set = set
+	rcv.a.streams.cons.source = nil
+	id, _ := shopT.ID()
+	d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Events: []commitrequest.OutboxDeliverEvent{{
+		OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id},
+	}}}
+	last := rcv.j.last
+	got := rcv.must(t, global, time.Time{}, d)
+	if got.OutboxDeliver[0].Kind != commitrequest.OutboxDeferredAfterPrefix || rcv.j.last != last {
+		t.Fatalf("a delivery while paused = %+v, and the journal went from %d to %d, want the event to wait and no entry", got.OutboxDeliver, last, rcv.j.last)
+	}
+	set.outboxPaused = false
+	rcv.a.fences.commit(fenceChange{tenant: shopT, fence: keyspace.TenantFence{FenceID: [16]byte{1}}})
+	if _, err := rcv.do(t, global, time.Time{}, d); !hasReason(err, reasons.TenantFenced) {
+		t.Fatalf("a delivery to a fenced receiver = %v, want TENANT_FENCED", err)
+	}
+}
+
+// A delivery stores the events up to the first one that the limits of the
+// target have no room for, and leaves the state as a delivery of those
+// events alone does: it deletes no visible event for the event that does
+// not fit. When the first event does not fit, the delivery fails.
+func TestOutboxDeliveryStoresTheFittingPrefixOnly(t *testing.T) {
+	for _, dropOldest := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drop_oldest=%v", dropOldest), func(t *testing.T) {
+			lim := commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 400, DropOldest: dropOldest}
+			visible, big := 100, 150
+			if dropOldest {
+				visible, big = 200, 320
+			}
+			setup := func() *outboxEnv {
+				rcv := newOutboxEnv("shard_2", 0)
+				old := rcv.emit(outboxTarget, "shop-1", 100, lim)
+				old.Event.TenantTypeID = shopT.TypeID()
+				rcv.mustCommit(t, at(old, t0.UnixMicro()+int64(time.Hour/time.Microsecond), 1))
+				e := rcv.emit(outboxTarget, "shop-1", visible, lim)
+				e.Event.TenantTypeID = shopT.TypeID()
+				rcv.mustCommit(t, e)
+				return rcv
+			}
+			id, _ := shopT.ID()
+			ev := func(n byte, size int) commitrequest.OutboxDeliverEvent {
+				return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{SourceLSN: uint64(n)}, OriginShardID: "shard_1", Event: logentry.StreamEvent{
+					EventID: [16]byte{7, n}, EmittedAt: t0.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id, Payload: bytes.Repeat([]byte{'x'}, size),
+				}}
+			}
+			fit := []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 80)}
+			full := setup()
+			got := full.must(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: append(slices.Clone(fit), ev(3, big), ev(4, 10))})
+			kinds := []commitrequest.OutboxDeliverKind{}
+			for _, o := range got.OutboxDeliver {
+				kinds = append(kinds, o.Kind)
+			}
+			if !slices.Equal(kinds, []commitrequest.OutboxDeliverKind{commitrequest.OutboxStored, commitrequest.OutboxStored, commitrequest.OutboxDeferredAfterPrefix, commitrequest.OutboxDeferredAfterPrefix}) {
+				t.Fatalf("the delivery decided %v, want two stored and two that wait", kinds)
+			}
+			alone := setup()
+			alone.must(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: fit})
+			if a, b := full.allKeys(), alone.allKeys(); !maps.EqualFunc(a, b, bytes.Equal) {
+				t.Fatal("a delivery whose third event does not fit left another state than a delivery of the first two events alone")
+			}
+			before := full.allKeys()
+			_, err := full.do(t, global, time.Time{}, commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: []commitrequest.OutboxDeliverEvent{ev(5, 320)}})
+			if !hasReason(err, reasons.BufferFull) {
+				t.Fatalf("a delivery whose first event does not fit = %v, want BUFFER_FULL", err)
+			}
+			if after := full.allKeys(); !maps.EqualFunc(before, after, bytes.Equal) {
+				t.Fatal("a failed delivery changed the state")
+			}
+		})
+	}
+}
+
+// metaOf returns the values of the metadata fields of the error of the DB
+// err: the limit, the object type, and the object name.
+func metaOf(t *testing.T, err error) map[string]string {
+	t.Helper()
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		t.Fatalf("%v is no error of the DB", err)
+	}
+	out := map[string]string{}
+	for name, f := range map[string]reasons.MetadataField{"limit": reasons.MetadataLimit, "objectType": reasons.MetadataObjectType, "objectName": reasons.MetadataObjectName} {
+		if v, ok := e.Value(f); ok {
+			out[name] = v
+		}
+	}
+	return out
+}
+
+// floorOf returns the earliest commit time of a delivery of d: after the
+// commit time of each of its events.
+func floorOf(d commitrequest.OutboxDeliver) time.Time {
+	var at int64
+	for _, e := range d.Events {
+		at = max(at, e.Event.EmittedAt)
+	}
+	return time.UnixMicro(at + 1).UTC()
+}
+
+// The outbox of a sender tenant takes events up to 64 MiB exactly, and of
+// the Global Shard up to 64 MiB for each receiver and up to its limit in
+// all. The limits fail with TENANT_QUOTA_EXCEEDED and BUFFER_FULL with the
+// limit outbox and no object.
+func TestOutboxLimitsOfTheSender(t *testing.T) {
+	if maxOutboxSenderBytes != 64<<20 || maxOutboxGlobalBytes != 1<<30 {
+		t.Fatalf("the limits of the outbox are %d and %d bytes, want 64 MiB and 1 GiB", maxOutboxSenderBytes, maxOutboxGlobalBytes)
+	}
+	const senderMax = 1 << 20
+	snd := newOutboxEnv("shard_1", 0)
+	snd.a.streams.outbox.senderMax = senderMax
+	big := snd.emitTo(shopT, outboxTarget, senderMax-64)
+	snd.must(t, acme, time.Time{}, big, snd.emitTo(shopT, outboxTarget, 1))
+	check := func(err error, r reasons.Error) {
+		t.Helper()
+		if !hasReason(err, r) {
+			t.Fatalf("an emit over a limit = %v, want %v", err, r)
+		}
+		meta := metaOf(t, err)
+		if meta["limit"] != "outbox" || meta["objectType"] != "" || meta["objectName"] != "" {
+			t.Fatalf("the metadata of the limit = %v, want limit outbox and no object", meta)
+		}
+	}
+	_, err := snd.do(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 1))
+	check(err, reasons.TenantQuotaExceeded)
+	if _, err := snd.do(t, beta, time.Time{}, snd.emitTo(shopT, outboxTarget, senderMax)); err != nil {
+		t.Fatalf("an emit of another sender tenant: %v", err)
+	}
+
+	gs := newOutboxEnv("global", 0)
+	gs.a.streams.outbox.senderMax, gs.a.streams.outbox.globalMax = senderMax, senderMax+1000
+	gs.must(t, global, time.Time{}, gs.emitTo(shopT, outboxTarget, senderMax))
+	_, err = gs.do(t, global, time.Time{}, gs.emitTo(shopT, outboxTarget+1, 64))
+	check(err, reasons.TenantQuotaExceeded)
+	gs.must(t, global, time.Time{}, gs.emitTo(acme, outboxTarget, 1000))
+	_, err = gs.do(t, global, time.Time{}, gs.emitTo(beta, outboxTarget, 64))
+	check(err, reasons.BufferFull)
+}
+
+// The hours of the outbox go with deletions of ranges: the payloads of an
+// hour with no live event once the hour passed, the payloads of the removed
+// events of an hour 20 hours old whose other events wait, and the records
+// of the retired events 3 hours after the hour of their retirement.
+func TestOutboxSweepRemovesTheHoursThatNoEventNeeds(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	gA := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	gB := keyspace.OutboxGroup{Src: beta, Dst: shopT, Target: outboxTarget}
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64), snd.emitTo(shopT, outboxTarget, 64))
+	snd.must(t, beta, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
+	snd.clk.add(time.Hour)
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
+	payloadsOf := func(hour uint64) int {
+		n := 0
+		for k := range snd.state() {
+			if keyspace.OutboxPayloadGroupSpan(hour).Contains([]byte(k)) {
+				n++
+			}
+		}
+		return n
+	}
+	h0, _ := keyspace.OutboxHour(t0.UnixMicro())
+	deliverAck := func(g keyspace.OutboxGroup, n int) {
+		d := deliverOf(t, snd, g, n, commitrequest.StreamLimits{})
+		got := rcv.must(t, global, floorOf(d), d)
+		snd.must(t, g.Src, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
+	}
+	deliverAck(gA, 1)
+	snd.clk.add(20 * time.Hour)
+	if got := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{}); got.More {
+		t.Fatal("a sweep left more work")
+	}
+	if n := payloadsOf(h0); n != 2 {
+		t.Fatalf("the hour of 21 hours ago has %d payloads after the sweep, want the 2 events that wait", n)
+	}
+	deliverAck(gA, 2)
+	deliverAck(gB, 1)
+	snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if n := payloadsOf(h0) + payloadsOf(h0+1); n != 0 {
+		t.Fatalf("the past hours have %d payloads after their events went and a sweep", n)
+	}
+	checkOutbox(t, snd.state())
+	for k := range snd.state() {
+		if keyspace.OutboxHourRefSpan().Contains([]byte(k)) {
+			t.Fatalf("the shard keeps the count of an hour %x after the sweep of its payloads", k)
+		}
+	}
+
+	ids := pendingRetire(t, snd.state())
+	rcv.clk.now = snd.clk.now
+	ret := rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids})
+	retiredAt, _ := keyspace.OutboxHour(ret.CommitTime.UnixMicro())
+	retired := func() int {
+		n := 0
+		for k := range rcv.state() {
+			if kind, _ := keys.KindOf([]byte(k)); kind == keys.RetiredDedup {
+				n++
+			}
+		}
+		return n
+	}
+	if n := retired(); n != len(ids) {
+		t.Fatalf("the receiver has %d retired records, want %d", n, len(ids))
+	}
+	rcv.clk.add(2 * time.Hour)
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if n := retired(); n != len(ids) {
+		t.Fatalf("a sweep 2 hours after the retirement in the hour %d left %d records, want them all", retiredAt, n)
+	}
+	rcv.clk.add(time.Hour)
+	sweep := rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if n := retired(); n != 0 {
+		t.Fatalf("a sweep 3 hours after the retirement left %d records", n)
+	}
+	ranges := 0
+	for _, m := range rcv.entryOf(t, sweep.LSN) {
+		if _, ok := m.(logentry.TableDeleteRange); ok {
+			ranges++
+		}
+	}
+	if ranges != 1 {
+		t.Fatalf("the sweep of the retired records deleted %d ranges, want 1", ranges)
+	}
+}
+
+// Random requests of EMIT ASYNC INTO on a sender and a receiver keep the
+// keys of the outbox in agreement, and decide the same with a small cache
+// that a new term empties as with a large cache that lasts: the states of
+// both pairs of shards end the same.
+func TestOutboxRandomRequestsKeepTheStateAndDoNotDependOnTheCache(t *testing.T) {
+	for seed := range uint64(4) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			run := func(cacheBytes int64, restartEvery int) (map[string][]byte, map[string][]byte, []string) {
+				rng := rand.New(rand.NewPCG(seed, 99))
+				snd, rcv := newOutboxEnv("shard_1", cacheBytes), newOutboxEnv("shard_2", cacheBytes)
+				srcs := []keyspace.Tenant{acme, beta}
+				dsts := []keyspace.Tenant{shopT, keyspace.ForTenant(testTenantType+1, "shop-2")}
+				var log []string
+				for step := range 120 {
+					if restartEvery > 0 && step%restartEvery == 0 {
+						snd.restart(t, cacheBytes)
+						rcv.restart(t, cacheBytes)
+					}
+					src := srcs[rng.IntN(2)]
+					g := keyspace.OutboxGroup{Src: src, Dst: dsts[rng.IntN(2)], Target: outboxTarget + uint64(rng.IntN(2))}
+					switch k := rng.IntN(10); {
+					case k < 4:
+						var ops []commitrequest.StreamOp
+						for range 1 + rng.IntN(4) {
+							ops = append(ops, snd.emitTo(g.Dst, g.Target, 1+rng.IntN(200)))
+						}
+						snd.must(t, src, time.Time{}, ops...)
+					case k < 7:
+						d := deliverOf(t, snd, g, 1+rng.IntN(5), commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 2000, DropOldest: rng.IntN(2) == 0})
+						if len(d.Events) == 0 {
+							continue
+						}
+						got, err := rcv.do(t, global, floorOf(d), d)
+						if err != nil {
+							log = append(log, "deliver: "+err.Error())
+							continue
+						}
+						if rng.IntN(4) > 0 {
+							snd.must(t, src, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
+						}
+					case k < 8:
+						ans := snd.must(t, global, time.Time{}, commitrequest.OutboxDiscard{Group: g, Cause: "target_dropped", Max: 1 + rng.IntN(3)})
+						log = append(log, fmt.Sprint("discard ", ans.OutboxDiscarded))
+					case k < 9:
+						if ids := pendingRetire(t, snd.state()); len(ids) > 0 {
+							rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[:min(len(ids), commitrequest.MaxOutboxEvents)]})
+						}
+					default:
+						snd.clk.add(time.Duration(rng.IntN(5)) * time.Hour)
+						rcv.clk.add(time.Duration(rng.IntN(5)) * time.Hour)
+						snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+						rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+					}
+					checkOutbox(t, snd.state())
+				}
+				return snd.allKeys(), rcv.allKeys(), log
+			}
+			s1, r1, l1 := run(0, 0)
+			s2, r2, l2 := run(16<<10, 7)
+			if !slices.Equal(l1, l2) {
+				t.Fatalf("the decisions differ:\n%s\n%s", strings.Join(l1, "\n"), strings.Join(l2, "\n"))
+			}
+			if !maps.EqualFunc(s1, s2, bytes.Equal) || !maps.EqualFunc(r1, r2, bytes.Equal) {
+				t.Fatal("the states of a large cache and of a small cache with new terms differ")
+			}
+		})
+	}
+}
+
+// The entry of a request of EMIT ASYNC INTO writes no more than the
+// MaxWrites of its emits, which the writes of the transaction count: for a
+// new group, for a group that it adds to, from a tenant and from the Global
+// Shard, with the longest tenant ID and headers.
+func TestOutboxEmitWritesNoMoreThanItsBound(t *testing.T) {
+	long := keyspace.ForTenant(testTenantType, longTenant)
+	for _, src := range []keyspace.Tenant{long, global} {
+		snd := newOutboxEnv("shard_1", 0)
+		e := snd.emitTo(long, outboxTarget, 300)
+		e.Payload.HasOrderingKey, e.Payload.OrderingKey = true, longKey('o')
+		e.Payload.Headers = []keyspace.OutboxHeader{{Name: "a", Value: "b"}}
+		for range 2 {
+			ans := snd.must(t, src, time.Time{}, e, e)
+			bound, err := e.MaxWrites(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := entryWrites(t, snd.j, ans.LSN); got > 2*bound {
+				t.Fatalf("the entry of two emits of the sender %v writes %d bytes, more than twice the bound %d", src, got, bound)
+			}
+		}
+	}
+}
+
+// A delivery to a Queue stores the events in the Queue, which delivers them
+// to the workers of the receiver tenant with their emitted_at from the
+// sender, and its limits reject the events that do not fit.
+func TestOutboxDeliveryToAQueue(t *testing.T) {
+	q := Consumer{
+		ID: outboxTarget, Stream: outboxTarget, Start: ConsumerStartLatest, IsQueue: true, Name: "app.q",
+		Limits:      commitrequest.StreamLimits{HasMaxSizePerTenant: true, MaxSizePerTenant: 200, IsQueue: true},
+		MaxInflight: 4, MaxInflightPerTenant: 4, AckWaitMicros: time.Hour.Microseconds(), MaxDeliver: 5, MaxDefer: 3, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 8_000_000,
+	}
+	e := newConsumerEnv(newTestSet().add(q))
+	id, _ := shopT.ID()
+	ev := func(n byte, size int) commitrequest.OutboxDeliverEvent {
+		return commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{SourceLSN: uint64(n)}, OriginShardID: "shard_1", Event: logentry.StreamEvent{
+			EventID: [16]byte{5, n}, EmittedAt: t0.UnixMicro() - 7, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id, Payload: bytes.Repeat([]byte{'q'}, size),
+		}}
+	}
+	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDeliver{
+		Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.q", Limits: q.Limits, Events: []commitrequest.OutboxDeliverEvent{ev(1, 100), ev(2, 100), ev(3, 100)},
+	}}})
+	if err != nil || ans.Kind != Committed {
+		t.Fatalf("the delivery to the Queue = %+v, %v", ans, err)
+	}
+	e.a.Release(ans.Ticket)
+	if o := ans.OutboxDeliver; o[0].Kind != commitrequest.OutboxStored || o[1].Kind != commitrequest.OutboxStored || o[2].Kind != commitrequest.OutboxDeferredAfterPrefix {
+		t.Fatalf("the delivery to the Queue decided %+v, want two stored and one that waits", o)
+	}
+	got := e.deliver(t, q, 4)
+	if len(got) != 2 || got[0].EmittedAt != t0.UnixMicro()-7 || got[0].EventID != [16]byte{5, 1} {
+		t.Fatalf("the Queue delivered %+v, want the two stored events with the emitted_at of the sender", got)
+	}
+}
+
+// A delivery that PAUSE OUTBOX or a fence of the receiver holds back
+// commits no entry and changes no key: neither the expiry by max_age of
+// the old events of its target nor the promotion of its scheduled events
+// that are due.
+func TestOutboxHeldDeliveryCommitsNothing(t *testing.T) {
+	for _, hold := range []string{"paused", "fenced"} {
+		for _, due := range []string{"expiry", "promotion"} {
+			t.Run(hold+"/"+due, func(t *testing.T) {
+				rcv := newOutboxEnv("shard_2", 0)
+				var lim commitrequest.StreamLimits
+				if due == "expiry" {
+					lim = commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: (10 * time.Second).Microseconds()}
+				}
+				e := rcv.emit(outboxTarget, "shop-1", 100, lim)
+				e.Event.TenantTypeID = shopT.TypeID()
+				if due == "promotion" {
+					e = at(e, t0.Add(10*time.Second).UnixMicro(), 1)
+				}
+				rcv.mustCommit(t, e)
+				rcv.clk.add(20 * time.Second)
+				if hold == "paused" {
+					set := newTestSet()
+					set.outboxPaused = true
+					rcv.a.streams.cons.set = set
+					rcv.a.streams.cons.source = nil
+				} else {
+					rcv.a.fences.commit(fenceChange{tenant: shopT, fence: keyspace.TenantFence{FenceID: [16]byte{1}}})
+				}
+				id, _ := shopT.ID()
+				d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}, Name: "app.s", Limits: lim, Events: []commitrequest.OutboxDeliverEvent{{
+					OriginShardID: "shard_1", Event: logentry.StreamEvent{EventID: [16]byte{1}, EmittedAt: rcv.clk.now.UnixMicro() - 1, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id},
+				}}}
+				last, before := rcv.j.last, rcv.allKeys()
+				got, err := rcv.do(t, global, time.Time{}, d)
+				switch {
+				case hold == "paused" && (err != nil || got.OutboxDeliver[0].Kind != commitrequest.OutboxDeferredAfterPrefix):
+					t.Fatalf("a delivery while paused = %+v, %v, want the event to wait", got, err)
+				case hold == "fenced" && !hasReason(err, reasons.TenantFenced):
+					t.Fatalf("a delivery to a fenced receiver = %v, want TENANT_FENCED", err)
+				}
+				if rcv.j.last != last || !maps.EqualFunc(before, rcv.allKeys(), bytes.Equal) {
+					t.Fatalf("a held delivery moved the journal from %d to %d, or changed the state", last, rcv.j.last)
+				}
+			})
+		}
+	}
+}
+
+// A delivery finds the record of an event that the receiver retired in any
+// hour that the sweep has not removed yet, also hours after the sweep would
+// have removed it: the event is a duplicate with the commit time of its
+// first store.
+func TestOutboxDeliveryFindsTheRetiredRecordsThatTheSweepLeft(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64), snd.emitTo(shopT, outboxTarget, 64))
+	d := deliverOf(t, snd, g, 2, commitrequest.StreamLimits{})
+	first := rcv.must(t, global, floorOf(d), d)
+	ack := snd.must(t, acme, first.CommitTime.Add(time.Microsecond), ackOf(d, first))
+	ids := pendingRetire(t, snd.state())
+	if len(ids) != 2 {
+		t.Fatalf("the ack kept %d events to retire, want 2", len(ids))
+	}
+	// The two records go to two hours, which the delivery finds one after
+	// the other.
+	rcv.must(t, global, ack.CommitTime, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[:1]})
+	rcv.clk.add(time.Hour)
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: ids[1:]})
+	for _, later := range []time.Duration{4 * time.Hour, 30 * time.Hour} {
+		rcv.clk.add(later)
+		again := rcv.must(t, global, time.Time{}, d)
+		for i, o := range again.OutboxDeliver {
+			if o.Kind != commitrequest.OutboxDuplicate || !o.CommittedAt.Equal(first.CommitTime) {
+				t.Fatalf("the delivery %s later decided the event %d as %+v, want a duplicate stored at %s", later, i, o, first.CommitTime)
+			}
+		}
+	}
+	rcv.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+	if again := rcv.must(t, global, time.Time{}, d); again.OutboxDeliver[0].Kind != commitrequest.OutboxStored {
+		t.Fatalf("a delivery after the sweep of the records decided %+v, want the events stored", again.OutboxDeliver)
+	}
+}
+
+// An OutboxAck with two events at one position fails and changes nothing,
+// so the other events of the group still wait, and the counts agree with
+// them.
+func TestOutboxAckOfOnePositionTwiceFails(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 100), snd.emitTo(shopT, outboxTarget, 100))
+	d := deliverOf(t, snd, g, 1, commitrequest.StreamLimits{})
+	got := rcv.must(t, global, floorOf(d), d)
+	a := ackOf(d, got)
+	twice := commitrequest.OutboxAck{Group: g, Events: []commitrequest.OutboxAckEvent{a.Events[0], a.Events[0]}}
+	last, before := snd.j.last, snd.allKeys()
+	if ans, err := snd.do(t, acme, got.CommitTime.Add(time.Microsecond), twice); err == nil {
+		t.Fatalf("an ack of one position twice = %+v, want an error", ans)
+	}
+	if snd.j.last != last || !maps.EqualFunc(before, snd.allKeys(), bytes.Equal) {
+		t.Fatalf("an ack that failed moved the journal from %d to %d, or changed the state", last, snd.j.last)
+	}
+	snd.must(t, acme, got.CommitTime.Add(time.Microsecond), a)
+	if held := checkOutbox(t, snd.state()); len(held) != 1 {
+		t.Fatalf("the outbox holds %d events after the ack of 1 of 2, want 1", len(held))
+	}
+}
+
+// A sweep removes each past hour with no live event, also when an older
+// hour with live events has more runs of removed events than one sweep
+// deletes: the older hour does not hold it back, and the sweep ends with
+// no More.
+func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
+	const groups = maxOutboxSweepRanges + 4
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	var emits []commitrequest.StreamOp
+	for target := uint64(1); target <= groups; target++ {
+		emits = append(emits, snd.emitTo(shopT, target, 64), snd.emitTo(shopT, target, 64))
+	}
+	snd.must(t, acme, time.Time{}, emits...)
+	h1, _ := keyspace.OutboxHour(snd.clk.now.UnixMicro())
+	snd.clk.add(time.Hour)
+	gB := keyspace.OutboxGroup{Src: beta, Dst: shopT, Target: 1}
+	var later []commitrequest.StreamOp
+	for range 10 {
+		later = append(later, snd.emitTo(shopT, 1, 64))
+	}
+	snd.must(t, beta, time.Time{}, later...)
+	deliverAck := func(g keyspace.OutboxGroup, n int) {
+		d := deliverOf(t, snd, g, n, commitrequest.StreamLimits{})
+		got := rcv.must(t, global, floorOf(d), d)
+		snd.must(t, g.Src, got.CommitTime.Add(time.Microsecond), ackOf(d, got))
+	}
+	deliverAck(gB, 10)
+	for target := uint64(1); target <= groups; target++ {
+		deliverAck(keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: target}, 1)
+	}
+	snd.clk.add(19 * time.Hour)
+	if now, _ := keyspace.OutboxHour(snd.clk.now.UnixMicro()); now != h1+commitrequest.OutboxPartialSweepHours {
+		t.Fatalf("the sweep runs in the hour %d, want %d", now, h1+commitrequest.OutboxPartialSweepHours)
+	}
+	for i := range 2 {
+		sweep := snd.must(t, global, time.Time{}, commitrequest.OutboxSweep{})
+		if sweep.More {
+			t.Fatalf("the sweep %d left more work", i)
+		}
+		ranges := 0
+		for _, m := range snd.entryOf(t, sweep.LSN) {
+			if _, ok := m.(logentry.TableDeleteRange); ok {
+				ranges++
+			}
+		}
+		if ranges != maxOutboxSweepRanges {
+			t.Fatalf("the sweep %d deleted %d ranges, want %d", i, ranges, maxOutboxSweepRanges)
+		}
+		if _, found := snd.state()[string(keyspace.OutboxHourRefKey(h1+1))]; found {
+			t.Fatalf("the sweep %d kept the count of the hour with no live event", i)
+		}
+		if _, found := snd.state()[string(keyspace.OutboxHourRefKey(h1))]; !found {
+			t.Fatalf("the sweep %d removed the count of the hour with live events", i)
+		}
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != groups {
+		t.Fatalf("the outbox holds %d events after the sweeps, want %d", len(held), groups)
+	}
+}

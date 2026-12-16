@@ -239,6 +239,7 @@ func OutboxSenderMetaSpan(scope Scope) (Span, error) {
 		return Span{}, fmt.Errorf("encode the range of the outbox_meta keys of the senders: the keys of every tenant are not one range")
 	case scopeBuckets:
 		return OutboxMetaSpan(scope)
+	case scopeTenant:
 	}
 	prefix, err := OutboxMetaPrefix(scope.tenant)
 	if err != nil {

@@ -129,12 +129,13 @@ type testServerEnv struct {
 
 func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 	t.Helper()
-	return startTestServerWith(t, baseFS, nil)
+	return startTestServerWith(t, baseFS, nil, nil)
 }
 
 // startTestServerWith is startTestServer with the Deps that edit changes,
-// when edit is not nil.
-func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps)) *testServerEnv {
+// when edit is not nil, and with the handler of the HTTP server that wrap
+// makes of it, when wrap is not nil.
+func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps), wrap func(http.Handler) http.Handler) *testServerEnv {
 	t.Helper()
 	if baseFS == nil {
 		baseFS = vfs.NewMem()
@@ -163,6 +164,9 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps)) *testSer
 	db := newDatabaseService(d, st.conns)
 	ts := newTestService(d)
 	hs := newHTTPServer(d, reg, st, db, ts)
+	if wrap != nil {
+		hs.Handler = wrap(hs.Handler)
+	}
 	served := make(chan error, 1)
 	go func() { served <- hs.Serve(ln) }()
 
@@ -196,6 +200,7 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps)) *testSer
 				err = cerr
 			}
 		}
+		db.creditReaders.wait()
 		if err == nil {
 			st.stopped(context.WithoutCancel(ctx))
 		}

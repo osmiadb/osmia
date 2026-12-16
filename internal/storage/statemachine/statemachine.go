@@ -137,6 +137,10 @@ const (
 	// StageSnapshotHeld runs in TakeSnapshot after the snapshot holds its
 	// files, and before it reads them.
 	StageSnapshotHeld
+	// StageBrokenReport runs in the report of a broken layer, after the
+	// Views stopped, and before the Machine records the error that broke the
+	// layer.
+	StageBrokenReport
 )
 
 // Options are the options of Open.
@@ -197,18 +201,21 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	m := &Machine{fsys: fsys, dir: dir}
 	tablesOnBroken := o.Tables.OnBroken
 	var brokenOnce sync.Once
-	// wrapBroken records the error on m, so that m writes nothing more, and
-	// calls the callback of the layer, or the one of the Table / State
-	// layer, once for both layers.
+	// wrapBroken stops the Views, records the error on m, so that m writes
+	// nothing more, and calls the callback of the layer, or the one of the
+	// Table / State layer, once for both layers. The Views stop before m
+	// records the error: an Apply that sees the error and refuses the entry
+	// finds the channels of Wait closed. The Views keep the first error of
+	// stop, so a second report changes nothing.
 	wrapBroken := func(primary func(error)) func(error) {
 		cb := primary
 		if cb == nil {
 			cb = tablesOnBroken
 		}
 		return func(err error) {
-			if m.broken.CompareAndSwap(nil, &err) {
-				m.views.stop(fmt.Errorf("the state machine stopped after a broken layer: %w", err))
-			}
+			m.views.stop(fmt.Errorf("the state machine stopped after a broken layer: %w", err))
+			commitStage(StageBrokenReport)
+			m.broken.CompareAndSwap(nil, &err)
 			if cb != nil {
 				brokenOnce.Do(func() { cb(err) })
 			}

@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
@@ -333,6 +334,10 @@ func TestPurgeTruncateAndDropRemoveTheRowsFromTheFiles(t *testing.T) {
 		t.Fatalf("the shard has the files %v, want 2", ps)
 	}
 
+	// A rewrite between the purge and the checks of the metrics would leave
+	// no file with deleted data, so the maintenance tasks wait until the
+	// checks end.
+	c.n.o.Executor.Pause(background.Maintenance)
 	c.exec(tns[0], "PURGE TENANT")
 	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 1" {
 		t.Errorf("after the purge /metrics has %q, want one file with deleted data", got)
@@ -343,6 +348,7 @@ func TestPurgeTruncateAndDropRemoveTheRowsFromTheFiles(t *testing.T) {
 	if got := c.metric("osmia_columnar_deleted_data_oldest_age_seconds"); !strings.HasPrefix(got, "osmia_columnar_deleted_data_oldest_age_seconds ") || got == "osmia_columnar_deleted_data_oldest_age_seconds 0" {
 		t.Errorf("after the purge /metrics has %q, want the age of the purge", got)
 	}
+	c.n.o.Executor.Resume(background.Maintenance)
 	c.run()
 	if got := c.metric("osmia_columnar_deleted_data_parts"); got != "osmia_columnar_deleted_data_parts 0" {
 		t.Errorf("after the rewrite /metrics has %q, want no file with deleted data", got)

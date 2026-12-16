@@ -90,6 +90,60 @@ func TestApplyStopsAfterAFailedWrite(t *testing.T) {
 	}
 }
 
+// TestApplyThatSeesABrokenLayerFindsWaitClosed breaks the Table / State
+// layer with a failed flush, and runs the report of the break. The report
+// stops at StageBrokenReport, where an Apply runs. The Apply refuses the
+// entry, and the channel of Wait for the entry is closed then, so that a
+// waiter never waits for an entry that the Machine refused.
+func TestApplyThatSeesABrokenLayerFindsWaitClosed(t *testing.T) {
+	var failing atomic.Bool
+	fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
+		if failing.Load() && class == vfs.ClassWrite && strings.HasPrefix(path, "state/kv") {
+			return errDisk
+		}
+		return nil
+	})
+	ex := backgroundtest.New(t, clock.Real{})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}, StreamSegmentSize: smallSegments})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	applyAll(t, m, history[0])
+	waits := m.Views().Wait(2)
+	type seen struct {
+		apply  error
+		closed bool
+	}
+	report := make(chan seen, 1)
+	var armed atomic.Bool
+	armed.Store(true)
+	statemachine.SetCommitHook(func(stage statemachine.CommitStage) {
+		if stage != statemachine.StageBrokenReport || !armed.CompareAndSwap(true, false) {
+			return
+		}
+		err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: history[1].at, Mutations: history[1].mutations}))
+		report <- seen{apply: err, closed: isClosed(waits)}
+	})
+	defer statemachine.SetCommitHook(nil)
+	failing.Store(true)
+	tables, _ := m.Layers()
+	if err := tables.Flush(); !errors.Is(err, errDisk) {
+		t.Fatalf("Flush returned %v, want %v", err, errDisk)
+	}
+	ex.RunUntilQuiet()
+	got := <-report
+	if !errors.Is(got.apply, errDisk) {
+		t.Errorf("Apply in the report of the break returned %v, want %v", got.apply, errDisk)
+	}
+	if !got.closed {
+		t.Error("the channel of Wait(2) is open when Apply refused the entry, want it closed")
+	}
+	failing.Store(false)
+	if err := m.Close(); !errors.Is(err, errDisk) {
+		t.Errorf("Close after the broken layer returned %v, want %v", err, errDisk)
+	}
+}
+
 // TestOpenStopsAfterAFailedWriteOfTheTables makes the first manifest of the
 // Table / State layer fail to sync while Open makes the layers. Open fails
 // with a failed write, which stops the process.

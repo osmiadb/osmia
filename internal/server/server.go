@@ -117,8 +117,11 @@ func Run(ctx context.Context, d Deps) error {
 	// node writes out the WAL after the server stopped serving, also when
 	// the server stops itself. After a stop that SIGTERM began, it also makes
 	// a checkpoint. A server that stops itself makes none, because its state
-	// can be wrong.
+	// can be wrong. The close of the node ends the handlers of the streams of
+	// Consume that still run, and the readers of their credits end after
+	// them.
 	cerr := n.Close(context.WithoutCancel(ctx), err == nil)
+	db.creditReaders.wait()
 	if xerr := ex.Close(); xerr != nil {
 		cerr = errors.Join(cerr, xerr)
 	}

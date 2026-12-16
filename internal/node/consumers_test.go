@@ -123,6 +123,37 @@ func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 	})
 }
 
+// A worker that was detached takes no credits: AddCredits does nothing, also
+// past the largest uint64, and wakes no dispatcher of the Consumer, which
+// another worker keeps.
+func TestADetachedWorkerTakesNoCredits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		def := testStream()
+		def.ID = createStream(t, n, "jobs", *def)
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
+		w1, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w2.Close()
+		w1.Close()
+		n.o.Executor.RunUntilQuiet()
+		for _, c := range []uint64{math.MaxUint64, 1} {
+			if err := w1.AddCredits(c); err != nil {
+				t.Fatalf("AddCredits(%d) of a detached worker = %v, want nil", c, err)
+			}
+		}
+		if got := n.o.Executor.RunUntilQuiet()["dispatcher of the consumer public.w"]; got != 0 {
+			t.Errorf("the credits of a detached worker ran %d steps of the dispatcher, want 0", got)
+		}
+	})
+}
+
 // hasReasonOf reports whether err is an error of the DB with the reason r.
 func hasReasonOf(err error, r reasons.Error) bool {
 	e, ok := errors.AsType[*dberr.Error](err)

@@ -89,12 +89,13 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 		return err
 	}
 	defer w.Close()
-	//detcheck:allow the receive of the credits of a Consume stream, which ends with the stream
-	go func() {
+	if !s.creditReaders.start(func() {
 		if err := receiveCredits(stream, w, stopped); err != nil {
 			cancel(err)
 		}
-	}()
+	}) {
+		return errStopsConsume
+	}
 	for {
 		d, err := w.Next(ctx)
 		if err != nil {

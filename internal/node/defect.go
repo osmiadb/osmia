@@ -1,29 +1,20 @@
 package node
 
-import (
-	"sync/atomic"
-
-	"github.com/osmiadb/osmia/internal/testkit/testport"
-)
+import "github.com/osmiadb/osmia/internal/testkit/testport"
 
 // The defect switches of the test-only build that a test turns on through
 // the port of the defects, also in a server process. Each one breaks one
 // promise of the node, so that a test shows that a check reports the break.
 // The release build has none of them. The switch defectAlterRewritesRows
-// and its scan of the rows are only in the test-only build. The code of
-// another switch whose break takes more than one line is only in the
-// test-only build too, and the release build has a stub in its place.
+// and its scan of the rows, and the switches of a seal, are only in the
+// test-only build. The code of another switch whose break takes more than
+// one line is only in the test-only build too, and the release build has a
+// stub in its place.
 const (
 	// defectSyncFromDiffSkipsDroppedSpans makes a sync of the catalog by the
 	// difference of two catalogs leave out the range deletions of the
 	// dropped and changed objects.
 	defectSyncFromDiffSkipsDroppedSpans = "sync_from_diff_skips_dropped_spans"
-	// defectSealDropsARow leaves the first row of each tenant out of a
-	// seal.
-	defectSealDropsARow = "cpart_seal_drops_a_row"
-	// defectNonDeterministicBytes writes the count of the seals of the
-	// process as the size of each row.
-	defectNonDeterministicBytes = "cpart_non_deterministic_bytes"
 	// defectReadSkipsChecksums makes a read of a .cpart file that failed
 	// its checksum not stop the process, and the State Machine then retires
 	// the file in a rewrite.
@@ -56,10 +47,6 @@ const (
 	// Adjudicator then stores such events with the same switch.
 	defectSkipsHLCAdvance = "outbox_skips_hlc_advance"
 )
-
-// sealCount counts the seals of the process, for the defect
-// defectNonDeterministicBytes.
-var sealCount atomic.Uint32
 
 // defectOn reports whether the defect switch name is on. It is false in the
 // release build.

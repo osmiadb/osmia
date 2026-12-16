@@ -870,11 +870,15 @@ func (e *consumerEngine) ready(sh *shardUnit, ids []uint64) {
 }
 
 // AddCredits adds n credits to w. It fails with INVALID_REQUEST when the
-// credits of w would pass the largest uint64.
+// credits of w would pass the largest uint64. After w was detached, it does
+// nothing: w gets no more deliveries.
 func (w *Worker) AddCredits(n uint64) error {
 	e := w.sub.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if w.closed {
+		return nil
+	}
 	sum, carry := bits.Add64(w.credits, n, 0)
 	if carry != 0 {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the credits of the stream would pass the largest value of %d; send credits after the worker received events", uint64(math.MaxUint64)))

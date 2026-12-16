@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -43,7 +44,7 @@ func (c *client) takeEvents(t *testing.T, name string, n int) ([]string, []*osmi
 		if a.GetTenant().GetId() != b.GetTenant().GetId() {
 			return strings.Compare(a.GetTenant().GetId(), b.GetTenant().GetId())
 		}
-		return int(a.GetSeq()) - int(b.GetSeq())
+		return cmp.Compare(a.GetSeq(), b.GetSeq())
 	})
 	var out []string
 	for _, m := range got {

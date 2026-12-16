@@ -605,7 +605,6 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkC
 		o:           o,
 		transitions: shardPass{name: "stream transitions"},
 		retirement:  shardPass{name: "position retirement"},
-		outboxGate:  newOutboxSendGate(),
 	}
 	for _, sh := range shards {
 		sh.node = n
@@ -614,6 +613,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkC
 	n.router = newNodeRouter(n)
 	n.consumers = newConsumerEngine(n)
 	n.outbox = newOutboxEngine(n)
+	n.outboxGate = newOutboxSendGate(n.outbox.wake)
 	n.syncer = newCatalogSyncer(n, n.meta.catalogVersion())
 	n.metricsAgg = newNodeMetricsAgg(o.Metrics)
 	if o.Metrics != nil {

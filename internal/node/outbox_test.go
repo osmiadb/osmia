@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -599,6 +600,201 @@ func TestTheUpkeepSweepsTheOldHours(t *testing.T) {
 			if got := countKeys(t, sender, tagSpan(k)); got != 0 {
 				t.Errorf("the sender holds %d keys of the kind %v after the last event left and an hour passed, want 0", got, k)
 			}
+		}
+	})
+}
+
+// hookTransport is an outboxTransport that calls afterDeliver once, after
+// the first store whose receiver held the events back, and before the
+// sender records why the group waits.
+type hookTransport struct {
+	outboxTransport
+	afterDeliver func() error
+	err          error
+}
+
+func (h *hookTransport) deliver(ctx context.Context, s outboxSend) (outboxReceipt, error) {
+	r, err := h.outboxTransport.deliver(ctx, s)
+	heldBack := err != nil || (len(r.outcomes) > 0 && r.outcomes[0].Kind == commitrequest.OutboxDeferredAfterPrefix)
+	if heldBack && h.afterDeliver != nil {
+		f := h.afterDeliver
+		h.afterDeliver = nil
+		h.err = f()
+	}
+	return r, err
+}
+
+// commitOutboxPaused commits the state of the controls with the outbox
+// paused or not, and waits until every Data Shard applied it, as
+// setOutboxPaused does, without running the executor.
+func commitOutboxPaused(ctx context.Context, n *Node, paused bool) error {
+	raw, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: paused})
+	if err != nil {
+		return err
+	}
+	v, err := n.meta.machine.Views().View()
+	if err != nil {
+		return err
+	}
+	lsn, catalogVersion := v.LSN(), v.CatalogVersion()
+	if err := v.Close(); err != nil {
+		return err
+	}
+	req := commitrequest.Request{Snapshot: lsn, Mutations: []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: raw}}, Catalog: catalogVersion, ChangesCatalog: true}
+	ans, err := n.metaAdj.Commit(ctx, req)
+	if err != nil {
+		return err
+	}
+	if ans.Kind != commitrequest.Committed {
+		return fmt.Errorf("the change of the controls ended with %+v", ans)
+	}
+	n.metaAdj.Release(ans.Ticket)
+	if err := waitShardAppliedLSN(ctx, n.meta, ans.LSN); err != nil {
+		return err
+	}
+	return n.syncer.SyncAllTo(ctx, ans.LSN)
+}
+
+// commitUnfence commits the unfence of the tenant id, as fenceTenant does.
+func commitUnfence(ctx context.Context, n *Node, id string) error {
+	raw, err := fencetoken.GenerateFenceToken(bytes.NewReader(bytes.Repeat([]byte{2}, 32)))
+	if err != nil {
+		return err
+	}
+	token, err := fencetoken.Parse(raw)
+	if err != nil {
+		return err
+	}
+	sh := shardOf(n, id)
+	adj := sh.adj.Load()
+	ans, err := adj.Commit(ctx, commitrequest.Request{
+		Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), Tenant: tenantOf(id),
+		FencePrecondition: &commitrequest.FencePrecondition{Token: token}, FenceTransition: commitrequest.FenceTransition{Unfence: commitrequest.UnfencePlain},
+	})
+	if err != nil {
+		return err
+	}
+	if ans.Kind != commitrequest.Committed {
+		return fmt.Errorf("the unfence ended with %+v", ans)
+	}
+	adj.Release(ans.Ticket)
+	return waitShardAppliedLSN(ctx, sh, ans.LSN)
+}
+
+// A RESUME OUTBOX or an unfence of the receiver that commits while a store
+// is in flight, after the receiver held the events back and before the
+// sender records that the group waits, ends that wait: the delivery sends
+// the events with no other wake.
+func TestAWakeDuringAStoreEndsTheWaitOfTheGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hold  func(t *testing.T, n *Node, b string)
+		clear func(ctx context.Context, n *Node, b string) error
+	}{
+		{
+			name:  "RESUME OUTBOX",
+			hold:  func(t *testing.T, n *Node, _ string) { setOutboxPaused(t, n, true) },
+			clear: func(ctx context.Context, n *Node, _ string) error { return commitOutboxPaused(ctx, n, false) },
+		},
+		{
+			name:  "UNFENCE TENANT",
+			hold:  func(t *testing.T, n *Node, b string) { fenceTenant(t, n, b, true) },
+			clear: func(ctx context.Context, n *Node, b string) error { return commitUnfence(ctx, n, b) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+				events, _ := outboxTargets(t, n)
+				ts := distinctTenants(t, 2)
+				a, b := ts[0], ts[1]
+				tc.hold(t, n, b)
+				ctx := t.Context()
+				ht := &hookTransport{outboxTransport: n.outbox.t, afterDeliver: func() error { return tc.clear(ctx, n, b) }}
+				n.outbox.t = ht
+				ids := emitAsync(t, n, a, events, b, 'w', 2)
+				n.o.Executor.RunUntilQuiet()
+				if ht.afterDeliver != nil {
+					t.Fatal("the receiver did not hold the events back")
+				}
+				if ht.err != nil {
+					t.Fatal(ht.err)
+				}
+				checkStored(t, n, events, b, ids)
+			})
+		})
+	}
+}
+
+// A group whose sender a stop of the outboxSendGate holds waits with no
+// reason, and does not keep the delivery busy; the release of the stop
+// wakes the delivery, which sends the events of every group of the sender.
+func TestTheReleaseOfAStopOfTheOutboxSendsTheHeldGroups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		events, jobs := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		release, err := n.outboxGate.stopSource(t.Context(), tenantOf(a))
+		if err != nil {
+			t.Fatal(err)
+		}
+		toB := emitAsync(t, n, a, events, b, 'g', 2)
+		toJobs := emitAsync(t, n, a, jobs, "", 'h', 1)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, nil)
+		checkStored(t, n, jobs, "", nil)
+		for _, g := range []keyspace.OutboxGroup{
+			{Src: tenantOf(a), Dst: tenantOf(b), Target: uint64(events.id)},
+			{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: uint64(jobs.id)},
+		} {
+			if r, ok := n.outbox.lastError(shardOf(n, a).id, g); ok {
+				t.Errorf("the group %+v that the stop holds has the reason %q", g, r)
+			}
+		}
+		release()
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, toB)
+		checkStored(t, n, jobs, "", toJobs)
+	})
+}
+
+// The upkeep sweeps the records that it retired onto the shard of the
+// receiver when that shard comes before the shard of the sender in a pass,
+// and the sender holds nothing else to sweep: the retirement failed until
+// the sender swept the count of the hour of its events.
+func TestTheUpkeepSweepsWhatItRetiredOntoAnEarlierShard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, v, nil)
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 2)
+		a, b := ts[0], ts[1]
+		index := func(id string) int { return slices.Index(n.dataShards, shardOf(n, id)) }
+		if index(a) < index(b) {
+			a, b = b, a
+		}
+		sender, receiver := shardOf(n, a), shardOf(n, b)
+		ft := &failingTransport{outboxTransport: n.outbox.t, failRetire: true}
+		n.outbox.t = ft
+		ids := emitAsync(t, n, a, events, b, 'u', 2)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, ids)
+		advanceHours(t, n, v, 1)
+		if got := countKeys(t, sender, keyspace.OutboxHourRefSpan()); got != 0 {
+			t.Fatalf("the sender holds %d counts of hours after an hour, want 0", got)
+		}
+		if got := countKeys(t, sender, keyspace.OutboxPendingRetireSpan()); got != 1 {
+			t.Fatalf("the sender keeps %d keys of events to retire while the retirement fails, want 1", got)
+		}
+		ft.failRetire = false
+		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != len(ids) {
+			t.Fatalf("the receiver holds %d retired records, want %d", got, len(ids))
+		}
+		advanceHours(t, n, v, commitrequest.OutboxRetiredHours+2)
+		if got := countKeys(t, receiver, tagSpan(keys.RetiredDedup)); got != 0 {
+			t.Errorf("the receiver holds %d retired records after %d hours, want 0", got, commitrequest.OutboxRetiredHours+2)
 		}
 	})
 }

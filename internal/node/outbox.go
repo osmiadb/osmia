@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -79,8 +80,16 @@ import (
 // Each send of a group runs between begin and end of the outboxSendGate of
 // the node, and reads the events of the group after begin: an operation
 // that stops the sends of its sender or of its receiver then sees no send
-// of an event that it removes. When the generation of the gate changes, the
-// delivery starts its next pass over each shard from its first group.
+// of an event that it removes. A group whose sender or receiver a stop
+// holds waits for a wake, and the release of the last stop of a sender or
+// a receiver wakes the delivery. When the generation of the gate changes,
+// the delivery goes on over each shard from its first group.
+//
+// A try of a group reads the generations of the waits and of the backoffs
+// before it starts, and the wait that it records ends at a wake after that
+// read: a wake during the try, such as a RESUME OUTBOX or an unfence that
+// commits while the receiver holds the events back, makes the group due at
+// the next pass.
 
 // The bounds of the delivery of the events of EMIT ASYNC INTO.
 const (
@@ -138,13 +147,15 @@ type outboxEngine struct {
 
 	// The fields after it are the pass of the upkeep, which only its steps
 	// use: whether a pass is in progress, the index of its shard, the wakes
-	// at its start, whether a request failed, and the earliest next hour
-	// of a shard that needs a sweep.
-	upInPass bool
-	upShard  int
-	upSeen   uint64
-	upRetry  bool
-	upDue    time.Time
+	// at its start, whether a request failed, whether it retired records
+	// onto a shard, and the earliest next hour of a shard that needs a
+	// sweep.
+	upInPass  bool
+	upShard   int
+	upSeen    uint64
+	upRetry   bool
+	upRetired bool
+	upDue     time.Time
 }
 
 // outboxSender is what the delivery keeps of one shard: the key of the
@@ -286,14 +297,14 @@ func (e *outboxEngine) deliverStep(ctx context.Context) (background.Next, error)
 		e.inPass, e.shard, e.progress, e.found, e.retryAll = true, 0, false, false, false
 		e.seen = e.wakes.Load()
 		e.pass++
-		if g := n.outboxGate.generation(); g != e.gateGen {
-			e.gateGen = g
-			e.mu.Lock()
-			for _, s := range e.senders {
-				s.cursor = nil
-			}
-			e.mu.Unlock()
+	}
+	if g := n.outboxGate.generation(); g != e.gateGen {
+		e.gateGen = g
+		e.mu.Lock()
+		for _, s := range e.senders {
+			s.cursor = nil
 		}
+		e.mu.Unlock()
 	}
 	sh := n.dataShards[e.shard]
 	done, err := e.deliverOn(ctx, sh)
@@ -435,6 +446,16 @@ func (e *outboxEngine) deliverOn(ctx context.Context, sh *shardUnit) (done bool,
 	return len(index) < maxOutboxScanGroups, nil
 }
 
+// outboxGens is the generation of the waits for a wake and the generation
+// of the backoffs at the start of a try of a group.
+type outboxGens struct{ held, retries uint64 }
+
+// gens returns the current generations. A try reads them before it starts,
+// so that a wake during the try ends the wait that the try records.
+func (e *outboxEngine) gens() outboxGens {
+	return outboxGens{held: e.held.Load(), retries: e.retries.Load()}
+}
+
 // due reports whether the group g of sh is due at now: it has no state, or
 // its last try waits neither for a wake nor for a time after now. It marks
 // the state as seen by the pass.
@@ -452,12 +473,13 @@ func (e *outboxEngine) due(sh *shardUnit, g keyspace.OutboxGroup, now time.Time)
 	return st.retryGen != e.retries.Load() || !now.Before(st.retryAt)
 }
 
-// waited records that the last try of the group g of sh waits: for a wake
-// when hold is true, and for its backoff otherwise, for the reason reason
-// of its error, or for none with "". A shard that keeps the state of
+// waited records that the last try of the group g of sh, which started at
+// the generations gens, waits: for a wake after the start of the try when
+// hold is true, and for its backoff otherwise, for the reason reason of its
+// error, or for none with "". A shard that keeps the state of
 // maxOutboxActiveGroupsPerShard groups keeps no other: its next pass then
 // comes outboxRetryMax later at most.
-func (e *outboxEngine) waited(sh *shardUnit, g keyspace.OutboxGroup, hold bool, reason string) {
+func (e *outboxEngine) waited(sh *shardUnit, g keyspace.OutboxGroup, gens outboxGens, hold bool, reason string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.sender(sh)
@@ -471,21 +493,18 @@ func (e *outboxEngine) waited(sh *shardUnit, g keyspace.OutboxGroup, hold bool, 
 		s.groups[g] = st
 	}
 	st.pass = e.pass
-	if reason != "" {
-		st.reason = reason
-	}
+	st.reason = reason
 	if hold {
-		st.held, st.heldGen = true, e.held.Load()
+		st.held, st.heldGen = true, gens.held
 		return
 	}
 	st.held = false
-	retries := e.retries.Load()
-	if st.retryGen != retries || st.backoff == 0 {
+	if st.retryGen != gens.retries || st.backoff == 0 {
 		st.backoff = outboxRetryMin
 	} else {
 		st.backoff = min(2*st.backoff, outboxRetryMax)
 	}
-	st.retryGen = retries
+	st.retryGen = gens.retries
 	st.retryAt = e.n.o.Clock.Now().Add(st.backoff)
 }
 
@@ -597,19 +616,23 @@ func readOutboxBatch(v *statemachine.View, g keyspace.OutboxGroup) (b outboxBatc
 // send sends the first events of the group g of sh to its receiver, and
 // removes the events that the receiver decided from the outbox. A send
 // that waits records why; it fails only for an error that is not an error
-// of the DB, or the end of ctx.
+// of the DB, or the end of ctx. A group whose sender or receiver the
+// outboxSendGate stops waits for a wake, which the release of the stop
+// gives.
 func (e *outboxEngine) send(ctx context.Context, sh *shardUnit, g keyspace.OutboxGroup) error {
+	gens := e.gens()
 	end, ok := e.n.outboxGate.begin(g)
 	if !ok {
+		e.waited(sh, g, gens, true, "")
 		return nil
 	}
 	defer end()
 	if err := waitShardApplied(ctx, sh); err != nil {
-		return e.failed(ctx, sh, g, err)
+		return e.failed(ctx, sh, g, gens, err)
 	}
 	v, err := sh.machine.Views().View()
 	if err != nil {
-		return e.failed(ctx, sh, g, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server sends no event of EMIT ASYNC INTO"))
+		return e.failed(ctx, sh, g, gens, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server sends no event of EMIT ASYNC INTO"))
 	}
 	b, found, err := readOutboxBatch(v, g)
 	if err = errors.Join(err, v.Close()); err != nil || !found {
@@ -618,10 +641,10 @@ func (e *outboxEngine) send(ctx context.Context, sh *shardUnit, g keyspace.Outbo
 	name := b.meta.TargetSchema + "." + b.meta.TargetName
 	rcpt, err := e.t.deliver(ctx, outboxSend{group: g, kind: b.meta.TargetKind, name: name, catalog: b.catalog, after: b.after, events: b.events})
 	if err != nil {
-		return e.failed(ctx, sh, g, err)
+		return e.failed(ctx, sh, g, gens, err)
 	}
 	if rcpt.dropped {
-		return e.discard(ctx, sh, g, b.meta)
+		return e.discard(ctx, sh, g, gens, b.meta)
 	}
 	acks := make([]commitrequest.OutboxAckEvent, 0, len(rcpt.outcomes))
 	var t3 time.Time
@@ -643,7 +666,7 @@ outcomes:
 	if len(acks) == 0 {
 		// PAUSE OUTBOX holds the delivery back: the group waits for the
 		// wake of a RESUME OUTBOX.
-		e.waited(sh, g, true, "")
+		e.waited(sh, g, gens, true, "")
 		return nil
 	}
 	after := time.Time{}
@@ -654,7 +677,7 @@ outcomes:
 		return commitrequest.OutboxAck{Group: g, Events: acks}, true, nil
 	})
 	if err != nil {
-		return e.failed(ctx, sh, g, err)
+		return e.failed(ctx, sh, g, gens, err)
 	}
 	e.progress = true
 	e.sent(sh, g)
@@ -670,11 +693,12 @@ func laterOf(a, b time.Time) time.Time {
 	return a
 }
 
-// failed records that the send of the group g of sh failed with err, when
-// err is an error of the DB, and returns nil. A receiver that is fenced
+// failed records that the send of the group g of sh, which started at the
+// generations gens, failed with err, when err is an error of the DB, and
+// returns nil. A receiver that is fenced
 // makes the group wait for a wake, and any other error for its backoff. It
 // returns err when it is the end of ctx or no error of the DB.
-func (e *outboxEngine) failed(ctx context.Context, sh *shardUnit, g keyspace.OutboxGroup, err error) error {
+func (e *outboxEngine) failed(ctx context.Context, sh *shardUnit, g keyspace.OutboxGroup, gens outboxGens, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -683,19 +707,20 @@ func (e *outboxEngine) failed(ctx context.Context, sh *shardUnit, g keyspace.Out
 		return err
 	}
 	reason := de.Reason()
-	e.waited(sh, g, reason == reasons.TenantFenced, reason.Reason())
+	e.waited(sh, g, gens, reason == reasons.TenantFenced, reason.Reason())
 	return nil
 }
 
 // discard discards the events at the head of the group g of sh, whose
 // target meta names and the catalog no longer has, and logs
-// outbox_event_discarded once for the target on sh.
-func (e *outboxEngine) discard(ctx context.Context, sh *shardUnit, g keyspace.OutboxGroup, meta keyspace.OutboxGroupMeta) error {
+// outbox_event_discarded once for the target on sh. The send of the group
+// started at the generations gens.
+func (e *outboxEngine) discard(ctx context.Context, sh *shardUnit, g keyspace.OutboxGroup, gens outboxGens, meta keyspace.OutboxGroupMeta) error {
 	ans, err := commitOutbox(ctx, sh, time.Time{}, func(*catalogView) (commitrequest.StreamOp, bool, error) {
 		return commitrequest.OutboxDiscard{Group: g, Cause: targetDroppedCause, Max: commitrequest.MaxOutboxDiscardEvents}, true, nil
 	})
 	if err != nil {
-		return e.failed(ctx, sh, g, err)
+		return e.failed(ctx, sh, g, gens, err)
 	}
 	e.progress = true
 	e.sent(sh, g)
@@ -720,13 +745,15 @@ func (e *outboxEngine) discard(ctx context.Context, sh *shardUnit, g keyspace.Ou
 // upkeepStep is the step of the upkeep. It works on one shard of the pass:
 // it retires the records of one key of events to retire, or sends one
 // OutboxSweep. After the last shard, the task has work at once when a wake
-// came during the pass, outboxRetryMax later when a request of the pass
-// failed, and at the next hour on the clock of the node when a shard
-// holds what a later sweep removes.
+// came during the pass or the pass retired records, outboxRetryMax later
+// when a request of the pass failed, and at the next hour on the clock of
+// the node when a shard holds what a later sweep removes. The pass after a
+// retirement sees the records that it moved onto a shard that the pass had
+// left, and gives that shard its next hour.
 func (e *outboxEngine) upkeepStep(ctx context.Context) (background.Next, error) {
 	n := e.n
 	if !e.upInPass {
-		e.upInPass, e.upShard, e.upRetry, e.upDue = true, 0, false, time.Time{}
+		e.upInPass, e.upShard, e.upRetry, e.upRetired, e.upDue = true, 0, false, false, time.Time{}
 		e.upSeen = e.upkeepWakes.Load()
 	}
 	sh := n.dataShards[e.upShard]
@@ -751,7 +778,7 @@ func (e *outboxEngine) upkeepStep(ctx context.Context) (background.Next, error) 
 		return background.Next{More: true}, nil
 	}
 	e.upInPass = false
-	if e.upkeepWakes.Load() != e.upSeen {
+	if e.upRetired || e.upkeepWakes.Load() != e.upSeen {
 		return background.Next{More: true}, nil
 	}
 	next := e.upDue
@@ -804,6 +831,8 @@ func (e *outboxEngine) upkeepOn(ctx context.Context, sh *shardUnit) (done bool, 
 				return false, err
 			}
 			e.upRetry = true
+		} else {
+			e.upRetired = true
 		}
 		return false, nil
 	}
@@ -811,8 +840,10 @@ func (e *outboxEngine) upkeepOn(ctx context.Context, sh *shardUnit) (done bool, 
 		return true, nil
 	}
 	hour, _ := keyspace.OutboxHour(adj.LeaderTime().UnixMicro())
-	if next := time.UnixMicro(int64(hour+1) * keyspace.MicrosPerHour); e.upDue.IsZero() || next.Before(e.upDue) {
-		e.upDue = next
+	if hour < math.MaxInt64/keyspace.MicrosPerHour {
+		if next := time.UnixMicro(int64(hour+1) * keyspace.MicrosPerHour); e.upDue.IsZero() || next.Before(e.upDue) {
+			e.upDue = next
+		}
 	}
 	e.mu.Lock()
 	s := e.sender(sh)

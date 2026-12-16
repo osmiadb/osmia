@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand/v2"
@@ -413,4 +414,190 @@ func emitAsyncIDsOf(tag byte, count int) [][16]byte {
 		out = append(out, [16]byte{0x0a, tag, 14: byte(i >> 8), 15: byte(i)})
 	}
 	return out
+}
+
+// overflowEnv is a node whose shard keeps the state of
+// maxOutboxActiveGroupsPerShard groups that wait for a wake, and whose
+// group x, past that bound, waits for a backoff of the summary. Its
+// executor runs in the stepped mode, also with the flag -background-free,
+// so that the test can stop a pass between two steps.
+type overflowEnv struct {
+	n  *Node
+	v  *clock.Virtual
+	ex *background.Executor
+	s  *outboxSender
+	st *stallTransport
+	x  keyspace.OutboxGroup
+	// xKey is the key of the group x, which comes before the keys of the
+	// other groups.
+	xKey []byte
+}
+
+// newOverflowEnv returns an overflowEnv whose group x failed with r once.
+func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
+	t.Helper()
+	v := clock.NewVirtual(clock.Real{})
+	ex := background.New(background.Options{Clock: v, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	n := leadNode(t, Options{InMemory: true, Clock: v, Executor: ex})
+	events, _ := outboxTargets(t, n)
+	a := distinctTenants(t, 1)[0]
+	sh := shardOf(n, a)
+	st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[keyspace.OutboxGroup]int{}}
+	n.outbox.t = st
+	for i := 0; i < maxOutboxActiveGroupsPerShard; i += 512 {
+		var ops []commitrequest.StreamOp
+		for j := range 512 {
+			dst := fmt.Sprintf("held-%04d", i+j)
+			st.stall[tenantOf(dst)] = reasons.TenantFenced
+			ops = append(ops, commitrequest.OutboxEmit{
+				Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+				Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0d, 12: byte((i + j) >> 8), 13: byte(i + j)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
+			})
+		}
+		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+	}
+	s := n.outbox.senders[sh.id]
+	n.outbox.wakeEmit(sh)
+	ex.RunUntilQuiet()
+	if len(s.groups) != maxOutboxActiveGroupsPerShard {
+		t.Fatalf("the shard keeps the state of %d groups, want %d", len(s.groups), maxOutboxActiveGroupsPerShard)
+	}
+	x := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: uint64(events.id)}
+	st.stall[x.Dst] = r
+	st.takeTries()
+	emitAsync(t, n, a, events, "a", 'x', 1)
+	ex.RunUntilQuiet()
+	if tries := st.takeTries(); len(tries) != 1 || tries[x] != 1 {
+		t.Fatalf("the pass after the emit tried the groups %v, want the group x once", tries)
+	}
+	if _, ok := s.groups[x]; ok || !s.over.used {
+		t.Fatal("the group x has a state of its own, want its wait in the summary")
+	}
+	xKey, err := keyspace.OutboxDestIndexKey(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &overflowEnv{n: n, v: v, ex: ex, s: s, st: st, x: x, xKey: xKey}
+}
+
+// passBeyondX wakes the delivery of the shard, and runs its steps until its
+// pass read the key of the group x and goes on.
+func (o *overflowEnv) passBeyondX(t *testing.T) {
+	t.Helper()
+	o.n.outbox.wakeEmit(o.s.sh)
+	pass := o.s.pass
+	for {
+		if _, ok := o.ex.Step(); !ok {
+			t.Fatal("the executor has no step to run before the pass reads the key of the group x")
+		}
+		if o.s.pass == pass {
+			continue
+		}
+		if !o.s.inPass {
+			t.Fatal("the pass ended in the step that read the key of the group x; the test needs a later step")
+		}
+		o.s.mu.Lock()
+		beyond := o.s.cursor != nil && bytes.Compare(o.s.cursor, o.xKey) >= 0
+		o.s.mu.Unlock()
+		if beyond {
+			return
+		}
+	}
+}
+
+// overflowCases are the backoffs of the summary: by the shard of the
+// receiver, for LEADER_UNAVAILABLE, and by the bucket of the room, for
+// BUFFER_FULL. room is the room of a commit whose wake ends the backoff,
+// or the room of the receiver alone for a backoff that a room does not end.
+var overflowCases = []struct {
+	name   string
+	reason reasons.Error
+	room   func(o *overflowEnv) outboxRoom
+}{
+	{"by the shard of the receiver", reasons.LeaderUnavailable, func(o *overflowEnv) outboxRoom {
+		return outboxRoom{shard: shardOf(o.n, "a").id, target: o.x.Target, tenant: o.x.Dst}
+	}},
+	{"by the bucket of the room", reasons.BufferFull, func(o *overflowEnv) outboxRoom {
+		return outboxRoom{shard: shardOf(o.n, "a").id, target: o.x.Target, anyTenant: true}
+	}},
+}
+
+// retryAt returns the end of the one backoff of the summary.
+func (o *overflowEnv) retryAt(t *testing.T) time.Time {
+	t.Helper()
+	o.s.mu.Lock()
+	defer o.s.mu.Unlock()
+	var at []time.Time
+	for _, b := range o.s.over.dests {
+		if b.set {
+			at = append(at, b.retryAt)
+		}
+	}
+	if o.s.over.buckets != nil {
+		for _, b := range o.s.over.buckets {
+			if b.set {
+				at = append(at, b.retryAt)
+			}
+		}
+	}
+	if len(at) != 1 {
+		t.Fatalf("the summary has %d backoffs, want 1", len(at))
+	}
+	return at[0]
+}
+
+// A group past the bound of the states of a shard waits for a backoff of
+// the summary: by the shard of the receiver for LEADER_UNAVAILABLE, and by
+// the bucket of the room for BUFFER_FULL.
+//
+//   - A commit that can leave room for the group, during a pass after the
+//     pass read the key of the group, does not lose its next try: the
+//     commit wakes the delivery, or the backoff keeps its time. The commit
+//     is an expiry of the events of the Stream for each receiver of the
+//     shard of the receiver for a backoff by the bucket of the room, and a
+//     commit that leaves room for the receiver for a backoff by the shard of
+//     the receiver, which a room does not end.
+//   - A backoff that ends during a pass, after the pass read the key of the
+//     group, stays, and a later pass tries the group.
+//   - After the group delivers its events, its backoff does not make the
+//     delivery run a pass each outboxRetryMin: the delivery rests.
+func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
+	for _, tc := range overflowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				o := newOverflowEnv(t, tc.reason)
+				o.passBeyondX(t)
+				o.n.outbox.wakeRoom(tc.room(o))
+				o.ex.RunUntilQuiet()
+				backgroundtest.RunFor(t, o.ex, o.v, 2*outboxRetryMax)
+				if tries := o.st.takeTries(); tries[o.x] == 0 {
+					t.Fatalf("the group x was not tried again in %v after the room", 2*outboxRetryMax)
+				}
+
+				delete(o.st.stall, o.x.Dst)
+				at := o.retryAt(t)
+				o.passBeyondX(t)
+				if tries := o.st.takeTries(); tries[o.x] != 0 || !o.v.Now().Before(at) {
+					t.Fatal("the pass tried the group x, or its backoff ended before the pass; the test needs a pass that does not")
+				}
+				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outboxRetryMin); err != nil {
+					t.Fatal(err)
+				}
+				backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				if tries := o.st.takeTries(); tries[o.x] != 1 {
+					t.Fatalf("the group x was tried %d times after its backoff ended during a pass, want 1", tries[o.x])
+				}
+
+				ran := backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				if steps := ran["outbox delivery "+o.s.sh.id]; steps != 0 {
+					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outboxRetryMax)
+				}
+			})
+		})
+	}
 }

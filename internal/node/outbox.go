@@ -87,8 +87,11 @@ import (
 // outboxRetryMax. A backoff of the summary that a try of the pass started
 // holds back no other group of the pass, so each group that shares it is
 // tried once in each of its backoffs, and none waits for ever behind the
-// others. The shard forgets the summary when it keeps the state of fewer
-// groups.
+// others. A backoff for a Data Shard of a receiver ends at a wake of that
+// shard, not at a commit that leaves room. A pass forgets a backoff of the
+// summary that ended before the pass started and that no try of the pass
+// started again, because each group that it held back was due in the pass.
+// The shard forgets the summary when it keeps the state of fewer groups.
 //
 // A group does not block the other groups. The delivery skips a group whose
 // sender is fenced, and a group whose last try waits. A delivery that the
@@ -236,11 +239,13 @@ type outboxSender struct {
 	sweptHour    uint64
 
 	// The fields after it are the pass of the delivery, which only its
-	// steps use: whether a pass is in progress, the wakes at its start, its
-	// number, whether it moved an event, the generation of the gate of the
-	// pass, and whether the shard failed.
+	// steps use: whether a pass is in progress, the wakes and the time on
+	// the clock of the node at its start, its number, whether it moved an
+	// event, the generation of the gate of the pass, and whether the shard
+	// failed.
 	inPass   bool
 	seen     uint64
+	start    time.Time
 	pass     uint64
 	progress bool
 	gateGen  uint64
@@ -253,7 +258,8 @@ type outboxSender struct {
 // when the sender does not know it, with the generation of its backoffs,
 // and the buckets of the room of the group, by the receiver and by the
 // shard of the receiver (-1 when the sender does not know it), with their
-// generations.
+// generations. A backoff of the summary for the shard of a receiver keeps
+// no bucket: both are -1.
 type outboxGens struct {
 	held, retries       uint64
 	dest                int
@@ -585,6 +591,7 @@ func (e *outboxEngine) deliverStep(ctx context.Context, s *outboxSender) (backgr
 	if !s.inPass {
 		s.inPass, s.progress, s.retryAll = true, false, false
 		s.seen = s.wakes.Load()
+		s.start = e.n.o.Clock.Now()
 		s.pass++
 	}
 	if g := e.n.outboxGate.generation(); g != s.gateGen {
@@ -623,8 +630,9 @@ func (e *outboxEngine) deliverStep(ctx context.Context, s *outboxSender) (backgr
 // and the groups and the dropped targets that the pass did not see are
 // gone. The summary is gone when s keeps the state of fewer than
 // maxOutboxActiveGroupsPerShard groups, and otherwise loses the waits for
-// a wake that a wake ended. The bits of waiting are those of the waits
-// that are left.
+// a wake that a wake ended, and the backoffs that ended before the pass
+// started and that no try of the pass started again. The bits of waiting
+// are those of the buckets whose wakes end a wait that is left.
 func (e *outboxEngine) finishPass(s *outboxSender) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -646,6 +654,19 @@ func (e *outboxEngine) finishPass(s *outboxSender) {
 		held := s.held.Load()
 		o.paused = o.paused && o.pausedGen == held
 		maps.DeleteFunc(o.fenced, func(_ keyspace.Tenant, gen uint64) bool { return gen != held })
+		ended := func(b *outboxBackoff) {
+			if b.set && b.pass != s.pass && !b.retryAt.After(s.start) {
+				*b = outboxBackoff{}
+			}
+		}
+		for i := range o.dests {
+			ended(&o.dests[i])
+		}
+		if o.buckets != nil {
+			for i := range o.buckets {
+				ended(&o.buckets[i])
+			}
+		}
 	}
 	var bits [outboxRoomBuckets / 64]uint64
 	set := func(b int) {
@@ -663,6 +684,7 @@ func (e *outboxEngine) finishPass(s *outboxSender) {
 		for b := range o.buckets {
 			if o.buckets[b].set {
 				set(b)
+				set(o.buckets[b].gens.roomAll)
 			}
 		}
 	}
@@ -674,7 +696,7 @@ func (e *outboxEngine) finishPass(s *outboxSender) {
 // woken reports whether a wake ended the backoff of a try of a group of s
 // that started at gens.
 func (e *outboxEngine) woken(s *outboxSender, gens outboxGens) bool {
-	if s.retries.Load() != gens.retries || e.roomGens[gens.room].Load() != gens.roomGen {
+	if s.retries.Load() != gens.retries || gens.room >= 0 && e.roomGens[gens.room].Load() != gens.roomGen {
 		return true
 	}
 	if gens.dest >= 0 && e.destGens[gens.dest].Load() != gens.destGen {
@@ -925,6 +947,7 @@ func (e *outboxEngine) overflowed(s *outboxSender, g keyspace.OutboxGroup, gens 
 		if o.dests == nil {
 			o.dests = make([]outboxBackoff, len(e.order))
 		}
+		gens.room, gens.roomAll, gens.roomGen, gens.roomAllGen = -1, -1, 0, 0
 		o.dests[gens.dest].wait(now, gens, s.pass)
 		return
 	}

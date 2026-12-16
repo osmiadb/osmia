@@ -59,9 +59,10 @@ import (
 //     TENANT FORCE, a PURGE TENANT of a receiver that sent events and has
 //     no event to finish, and events to it after the purge.
 //   - A move of the clock by outboxSweepAdvance, after which the drive
-//     waits until the upkeep of the outboxes ended a pass with no work
-//     before a later time (testports.OutboxUpkeepQuiet), and records that
-//     the background work had ended (check.ConsumeOutboxSettled).
+//     waits until the upkeep of the outboxes ended a pass that read the
+//     clock after the move with no work before a later time
+//     (testports.OutboxUpkeepQuiet), and records that the background work
+//     had ended (check.ConsumeOutboxSettled).
 //
 // With a kill, the drive then ends the server with SIGKILL. The next life
 // starts the server with the clock later, and reads every table of the load.
@@ -112,8 +113,7 @@ const (
 // backoff of a group whose last try failed. outboxFillEvent is the size of
 // the payload of the first events that fill ev_quota, and outboxFillMax the
 // most events of one size that fit. outboxSweepAdvance is the move of the
-// clock after which the sweeps of the hours of the events have run, and
-// outboxQuietWait the time for which the drive waits before it. The clock
+// clock after which the sweeps of the hours of the events have run. The clock
 // of the next life starts outboxStopGap after outboxMaxAdvance, which is
 // more than the drive moves it. outboxTakeWait is how long the worker of ev_qo
 // waits for its events, and outboxPayloadMarker ends the payload of each
@@ -126,7 +126,6 @@ const (
 	outboxFillEvent     = 96 << 10
 	outboxFillMax       = 24
 	outboxSweepAdvance  = 3 * time.Hour
-	outboxQuietWait     = 250 * time.Millisecond
 	outboxStopGap       = 5 * time.Minute
 	outboxMaxAdvance    = outboxSweepAdvance + 30*time.Minute
 	outboxTakeWait      = 2 * time.Second
@@ -372,11 +371,12 @@ func (d *outboxDrive) drained(ctx context.Context) error {
 }
 
 // heldAlone waits until the only group of the outboxes is one to the
-// receiver dst of the target target that waits after an error.
-func (d *outboxDrive) heldAlone(ctx context.Context, target, dst string) (bool, error) {
+// receiver dst of the target target that waits after an error with the
+// reason reason.
+func (d *outboxDrive) heldAlone(ctx context.Context, target, dst, reason string) (bool, error) {
 	held := false
-	err := d.wait(ctx, "one group to "+dst, func(gs []obGroup) bool {
-		held = len(gs) == 1 && gs[0].target == target && gs[0].receiver == dst && gs[0].pending > 0 && gs[0].lastError != ""
+	err := d.wait(ctx, "one group to "+dst+" that waits after "+reason, func(gs []obGroup) bool {
+		held = len(gs) == 1 && gs[0].target == target && gs[0].receiver == dst && gs[0].pending > 0 && gs[0].lastError == reason
 		return held
 	})
 	return held, err
@@ -550,7 +550,7 @@ func (d *outboxDrive) fenced(ctx context.Context) error {
 	if err := d.sendAll(ctx, fence, d.batch(obA, d.emitTo(check.KeepStream, []string{obFenced, d.other}, ""), d.emitTo(check.GlobalKeepStream, nil, ""))); err != nil {
 		return err
 	}
-	held, err := d.heldAlone(ctx, check.KeepStream, obFenced)
+	held, err := d.heldAlone(ctx, check.KeepStream, obFenced, reasons.TenantFenced.Reason())
 	if err != nil {
 		return err
 	}
@@ -591,7 +591,7 @@ func (d *outboxDrive) full(ctx context.Context) error {
 	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(obQuotaStream, []string{obFull, d.other}, ""))); err != nil {
 		return err
 	}
-	held, err := d.heldAlone(ctx, obQuotaStream, obFull)
+	held, err := d.heldAlone(ctx, obQuotaStream, obFull, reasons.TenantQuotaExceeded.Reason())
 	if err != nil {
 		return err
 	}
@@ -727,39 +727,37 @@ func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string
 	return err
 }
 
-// sweeps moves the clock by outboxSweepAdvance, sends a batch whose commit
-// wakes the upkeep of the outboxes, waits until a pass of the upkeep that
-// ended after it left no work before a later time, and records that the
-// background work had ended at the commit time of that batch. A pass that
-// started before the move ends with work due, or meets the wake, so it is
-// not such a pass.
+// sweeps moves the clock by outboxSweepAdvance, waits until a pass of the
+// upkeep that read the clock after the move at its end left no work before
+// a later time, and records that the background work had ended at the
+// commit time of the batch that the last wait sent.
 //
-// The server stops when a write or a sync does not return within a limit on
-// the clock that the drive moves, so the drive moves the clock by hours only
-// while the node is quiet: after the outboxes hold no event, and after a
-// pass of the upkeep that a batch woke left no work, and outboxQuietWait
-// after it.
+// A pass whose end read the clock after the move is quiet only when it swept
+// each hour that the move made due: a shard that it left before the move
+// gives it a sweep due at once. A pass whose end read the clock before the
+// move can record its quiet pass after the move, though. The steps of the
+// upkeep run one at a time, so at most one such pass is in flight at the
+// move, and it records before the pass after it ends. The first wait ends
+// at a quiet pass, of that one or of a later one, so after it every quiet
+// pass read the clock after the move, and the second wait ends at such a
+// pass.
 func (d *outboxDrive) sweeps(ctx context.Context) error {
-	if err := d.drained(ctx); err != nil {
-		return err
-	}
-	if err := d.upkeepQuiet(ctx); err != nil {
-		return err
-	}
-	<-clock.NewTimer(clock.Real{}, outboxQuietWait).C()
 	if err := d.advance(outboxSweepAdvance); err != nil {
 		return err
 	}
-	if err := d.upkeepQuiet(ctx); err != nil {
-		return err
+	for range 2 {
+		if err := d.upkeepQuiet(ctx); err != nil {
+			return err
+		}
 	}
 	d.s.rec.consume(history.ConsumeRecord{Worker: d.s.worker, Kind: check.ConsumeOutboxSettled})
 	return nil
 }
 
-// upkeepQuiet sends a batch whose commit wakes the upkeep of the outboxes,
-// and waits until a pass of the upkeep ended after the batch with no work
-// before a later time of the clock.
+// upkeepQuiet reads the count of the quiet passes of the upkeep of the
+// outboxes, sends a batch whose commit wakes the upkeep, and waits until the
+// upkeep records a quiet pass after that read: a pass that ended with no
+// work before a later time of the clock.
 func (d *outboxDrive) upkeepQuiet(ctx context.Context) error {
 	quiet := testports.OutboxUpkeepQuiet.Name()
 	before, err := d.sceneCount(quiet)

@@ -123,10 +123,11 @@ var OutboxStreams = []StreamSpec{{Name: OutboxDropStream, Shape: baseShape}}
 
 // ConsumeOutboxSettled is the kind of a record of the Consumers that says
 // that the background work of the node had ended when the client recorded
-// it: a pass of the upkeep of the outboxes that started after the commit of
-// the batch before the record left no work before a later time of the
-// clock. The commit time of that batch is the time settled of the checks
-// of the sweeps (outboxChecker).
+// it: a pass of the upkeep of the outboxes whose end read the clock after
+// its last move before the batch before the record left no work before a
+// later time of the clock. The clock stood still from that move to the
+// record, and the commit time of that batch is the time settled of the
+// checks of the sweeps (outboxChecker).
 const ConsumeOutboxSettled = "outbox_settled"
 
 // The actions of the statements of the outbox that a client sends with
@@ -418,7 +419,9 @@ func (c *TxChecker) countOutboxRequests(s Scenes) {
 			continue
 		}
 		if op.Finish == history.FinishRollback {
-			s[SceneOutboxRolledBack]++
+			if slices.ContainsFunc(stmts, isAsyncEmit) {
+				s[SceneOutboxRolledBack]++
+			}
 			continue
 		}
 		if len(c.committed[i]) == 0 {

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // The scope of a DROP OUTBOX is its direction, its party, as a tenant of
@@ -144,5 +145,27 @@ func TestARefusedPurgeNamesTheCategoryOfItsEvents(t *testing.T) {
 		case got != "outbox" && (len(c.violations) != 1 || c.violations[0].Invariant != "TN-2"):
 			t.Errorf("a refusal with the category %q gave the violations %v, want one of TN-2", got, c.violations)
 		}
+	}
+}
+
+// A Transaction that its client ended with RollbackTx is the scene of a
+// rolled back EMIT ASYNC INTO only when it has an EMIT ASYNC INTO: a
+// rolled back PURGE TENANT alone is not.
+func TestARolledBackPurgeAloneIsNoRolledBackEmitAsync(t *testing.T) {
+	c := &TxChecker{}
+	for _, sql := range []string{"EMIT ASYNC INTO ev_org (g, type, payload) VALUES ('o', 't', X'00')", "PURGE TENANT"} {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := txOpOf(0, 0, 0, 1, history.Fail, "", sql)
+		op.Request.Method, op.Finish = history.MethodTransaction, history.FinishRollback
+		c.ops = append(c.ops, op)
+		c.statements = append(c.statements, []syntax.Statement{p.Statement})
+	}
+	s := Scenes{}
+	c.countOutboxRequests(s)
+	if s[SceneOutboxRolledBack] != 1 {
+		t.Errorf("a rolled back EMIT ASYNC INTO and a rolled back PURGE TENANT count %d scenes %s, want 1", s[SceneOutboxRolledBack], SceneOutboxRolledBack)
 	}
 }

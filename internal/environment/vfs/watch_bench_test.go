@@ -31,7 +31,7 @@ func BenchmarkWrite(b *testing.B) {
 				name = filepath.Join(b.TempDir(), "f")
 			}
 			if c.watch {
-				w := vfs.NewWatch(fsys, vfs.StallLimit, clock.Real{}.Now, func(err error) { b.Errorf("the Watch reported %v", err) })
+				w := vfs.NewWatch(fsys, vfs.StallLimit, clock.Monotonic, func(err error) { b.Errorf("the Watch reported %v", err) })
 				b.Cleanup(w.Close)
 				fsys = w
 			}

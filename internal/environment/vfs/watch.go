@@ -63,7 +63,9 @@ type flight struct {
 
 // NewWatch returns a Watch that passes the operations to fsys, and calls
 // stalled from its own goroutine for each write or sync that does not return
-// within limit. The server passes StallLimit. now reads the time.
+// within limit. The server passes StallLimit. now reads the time that
+// passes, as the timers of the operating system on which the watchdog
+// sleeps measure it.
 func NewWatch(fsys FS, limit time.Duration, now func() time.Time, stalled func(err error)) *Watch {
 	return &Watch{fs: fsys, limit: limit, now: now, stalled: stalled, calls: map[uint64]flight{}, done: make(chan struct{})}
 }

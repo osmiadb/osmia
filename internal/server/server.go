@@ -14,8 +14,10 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
@@ -184,7 +186,7 @@ func newHTTPServer(d Deps, reg *metrics.Registry, st *state, db *databaseService
 // readMax.
 func newHTTPServerReading(d Deps, reg *metrics.Registry, st *state, db *databaseService, ts *testService, readMax int) *http.Server {
 	// The first interceptor is the outermost one.
-	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), phaseInterceptor(st), sizeInterceptor())
+	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), protocolInterceptor(), phaseInterceptor(st), sizeInterceptor())
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, db)
 	reg.ObserveConsumeStreams(func() int { return int(db.consumeStreams.Load()) })
 	osmiav1connect.RegisterTestServiceHandler(rpc, ts)
@@ -195,6 +197,25 @@ func newHTTPServerReading(d Deps, reg *metrics.Registry, st *state, db *database
 	mux.HandleFunc("GET /readyz", st.readyz)
 
 	return defaultTransportConfig().server(st.conns, mux)
+}
+
+// protocolInterceptor refuses each bidirectional streaming RPC that does
+// not come over the gRPC protocol with UNIMPLEMENTED, before the handler
+// runs. Over HTTP/2, the Connect and gRPC-Web protocols can carry such a
+// stream, but the HTTP/JSON entry point serves only unary and
+// server-streaming RPCs. Over HTTP/1.1, Connect refuses such a stream before
+// any interceptor runs.
+func protocolInterceptor() connect.ServerInterceptor {
+	return func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			if spec.StreamType == connect.StreamTypeBidi {
+				if info, ok := connect.CallInfoForServerContext(ctx); !ok || info.Protocol != connect.ProtocolNameGRPC {
+					return dberr.New(reasons.Unimplemented, "bidirectional streaming RPCs require the gRPC protocol")
+				}
+			}
+			return next(ctx, spec, stream)
+		}
+	}
 }
 
 // closeHTTP closes hs, which served on listen, and waits until Serve, which

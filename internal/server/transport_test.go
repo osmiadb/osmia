@@ -573,3 +573,141 @@ func (rt rawBodyRoundTripper) RoundTrip(r *http.Request) (*http.Response, error)
 	r.ContentLength = int64(len(rt.body))
 	return rt.base.RoundTrip(r)
 }
+
+// errorInfoOf returns the reason of the ErrorInfo of err, and whether err has
+// an ErrorInfo.
+func errorInfoOf(t *testing.T, label string, err error) (string, bool) {
+	t.Helper()
+	ce, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		t.Fatalf("%s = %v, want *connect.Error", label, err)
+	}
+	for _, det := range ce.Details() {
+		m, derr := connectproto.UnmarshalErrorDetail(det)
+		if derr != nil {
+			t.Fatalf("%s unmarshal error detail: %v", label, derr)
+		}
+		if ei, ok := m.(*errdetails.ErrorInfo); ok {
+			return ei.GetReason(), true
+		}
+	}
+	return "", false
+}
+
+// bidiOutcome opens a stream of Transaction or of Consume on db, ends the
+// request side with no message, and returns the error of the stream. The
+// handler of each RPC fails with INVALID_REQUEST when the stream ends before
+// its first message.
+func bidiOutcome(t *testing.T, db osmiav1connect.DatabaseServiceClient, method string) error {
+	t.Helper()
+	switch method {
+	case "Transaction":
+		stream, err := db.Transaction(t.Context())
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stream.Close() }()
+		if err := stream.CloseSend(); err != nil {
+			return err
+		}
+		_, err = stream.Receive()
+		return err
+	case "Consume":
+		stream, err := db.Consume(t.Context())
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stream.Close() }()
+		if err := stream.CloseSend(); err != nil {
+			return err
+		}
+		_, err = stream.Receive()
+		return err
+	}
+	t.Fatalf("no bidirectional RPC %s", method)
+	return nil
+}
+
+// A bidirectional stream over a protocol other than gRPC fails with
+// UNIMPLEMENTED and no ErrorInfo before its handler runs. The same stream over
+// gRPC reaches the handler, and unary and server-streaming RPCs over the
+// Connect protocol reach their handlers over HTTP/1.1 and HTTP/2.
+func TestBidirectionalStreamsRequireGRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logBuf bytes.Buffer
+		hs, st := newTestHTTPServer(t, &logBuf)
+		st.serving(t.Context(), "pipe")
+
+		ln := newPipeListener()
+		served := make(chan error, 1)
+		go func() { served <- hs.Serve(ln) }()
+
+		dial := func(context.Context, string, string) (net.Conn, error) { return ln.dial(), nil }
+		var h1, h2 http.Protocols
+		h1.SetHTTP1(true)
+		h2.SetUnencryptedHTTP2(true)
+		trH1 := &http.Transport{Protocols: &h1, DialContext: dial}
+		trH2 := &http.Transport{Protocols: &h2, DialContext: dial}
+		defer trH1.CloseIdleConnections()
+		defer trH2.CloseIdleConnections()
+		clientOf := func(tr *http.Transport, opts ...connecthttp.Option) osmiav1connect.DatabaseServiceClient {
+			return osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: tr}, "http://pipe", opts...)))
+		}
+		grpc := clientOf(trH2, connecthttp.WithGRPC())
+		refused := map[string]osmiav1connect.DatabaseServiceClient{
+			"Connect JSON over h2c":     clientOf(trH2, connecthttp.WithProtoJSON()),
+			"Connect Protobuf over h2c": clientOf(trH2),
+			"gRPC-Web over h2c":         clientOf(trH2, connecthttp.WithGRPCWeb()),
+		}
+
+		for _, method := range []string{"Transaction", "Consume"} {
+			for name, db := range refused {
+				label := method + " on " + name
+				err := bidiOutcome(t, db, method)
+				if code := connect.CodeOf(err); code != connect.CodeUnimplemented {
+					t.Errorf("%s = %v, want the code %v", label, err, connect.CodeUnimplemented)
+				}
+				if reason, ok := errorInfoOf(t, label, err); ok {
+					t.Errorf("%s has an ErrorInfo with the reason %q, want none", label, reason)
+				}
+			}
+			label := method + " on gRPC"
+			err := bidiOutcome(t, grpc, method)
+			if reason, _ := errorInfoOf(t, label, err); reason != reasons.InvalidRequest.Reason() {
+				t.Errorf("%s = %v, want the reason %s from the handler", label, err, reasons.InvalidRequest.Reason())
+			}
+		}
+
+		for name, db := range map[string]osmiav1connect.DatabaseServiceClient{
+			"Connect JSON over HTTP/1.1": clientOf(trH1, connecthttp.WithProtoJSON()),
+			"Connect JSON over h2c":      clientOf(trH2, connecthttp.WithProtoJSON()),
+		} {
+			if _, err := db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{}); err != nil {
+				t.Errorf("GetServerInfo on %s: %v", name, err)
+			}
+			stream, err := db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT 1"})
+			if err == nil {
+				_, err = stream.Receive()
+				_ = stream.Close()
+			}
+			// The server has no node, so the handler of Query fails with
+			// LEADER_UNAVAILABLE.
+			if reason, _ := errorInfoOf(t, "Query on "+name, err); reason != reasons.LeaderUnavailable.Reason() {
+				t.Errorf("Query on %s = %v, want the reason %s from the handler", name, err, reasons.LeaderUnavailable.Reason())
+			}
+		}
+
+		if strings.Contains(logBuf.String(), `"internal_error"`) {
+			t.Errorf("the requests logged internal_error:\n%s", logBuf.String())
+		}
+
+		trH1.CloseIdleConnections()
+		trH2.CloseIdleConnections()
+		if err := hs.Close(); err != nil {
+			t.Errorf("close server: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve = %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+}

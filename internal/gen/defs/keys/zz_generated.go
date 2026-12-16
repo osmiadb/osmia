@@ -77,7 +77,12 @@ var (
 	StreamMeta        = Kind{f: fields{name: "stream_meta", tag: "\x1c", end: "\x1d", catalog: false}}
 	ScheduleState     = Kind{f: fields{name: "schedule_state", tag: "\x1d", end: "\x1e", catalog: false}}
 	TenantFence       = Kind{f: fields{name: "tenant_fence", tag: "\x1e", end: "\x1f", catalog: false}}
+	OutboxMeta        = Kind{f: fields{name: "outbox_meta", tag: "\x1f", end: " ", catalog: false}}
+	OutboxPayload     = Kind{f: fields{name: "outbox_payload", tag: " ", end: "!", catalog: false}}
+	InboxDedup        = Kind{f: fields{name: "inbox_dedup", tag: "!", end: "\"", catalog: false}}
+	RetiredDedup      = Kind{f: fields{name: "retired_dedup", tag: "\"", end: "#", catalog: false}}
+	ControlState      = Kind{f: fields{name: "control_state", tag: "#", end: "$", catalog: true}}
 )
 
 // kinds are the kinds of the list, in its order.
-var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence}
+var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState}

@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -38,6 +39,18 @@ type nodeMetricsAgg struct {
 	// skipped holds the scheduled times that the firing of each Schedule
 	// skipped, by its ID, since the node began to lead.
 	skipped map[uint64]adjudicator.ScheduleSkips
+	// outbox holds the counters of the events of EMIT ASYNC INTO that the
+	// entries of each shard removed from its outbox, by the ID of the
+	// shard, since the node began to lead it.
+	outbox map[string]outboxCounts
+}
+
+// outboxCounts are the counters of the events of EMIT ASYNC INTO of the
+// outbox of one shard: the events that their receivers stored, and the
+// events discarded without delivery, by the cause of the discard.
+type outboxCounts struct {
+	delivered uint64
+	discarded map[string]uint64
 }
 
 func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
@@ -50,6 +63,7 @@ func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
 		consumerCounts: make(map[uint64]adjudicator.ConsumerCounts),
 		emitted:        make(map[uint64]uint64),
 		skipped:        make(map[uint64]adjudicator.ScheduleSkips),
+		outbox:         make(map[string]outboxCounts),
 	}
 }
 
@@ -413,6 +427,42 @@ func (n *Node) deliveryTargets() ([]deliveryTarget, error) {
 		defs = append(defs, deliveryTarget{objectType: metrics.ObjectSchedule, schema: d.schema, name: d.name, id: d.def.ID, stream: d.def.ID})
 	}
 	return defs, nil
+}
+
+// OutboxDelivered adds the events of EMIT ASYNC INTO that an entry removed
+// from the outbox of the shard after their receivers stored them to the
+// counters of the node.
+func (m *shardMetrics) OutboxDelivered(n uint64) {
+	a := m.agg
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.outbox[m.shardID]
+	c.delivered += n
+	a.outbox[m.shardID] = c
+}
+
+// OutboxDiscarded adds the events of EMIT ASYNC INTO that an entry
+// discarded from the outbox of the shard for the cause cause to the
+// counters of the node.
+func (m *shardMetrics) OutboxDiscarded(cause string, n uint64) {
+	a := m.agg
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.outbox[m.shardID]
+	if c.discarded == nil {
+		c.discarded = map[string]uint64{}
+	}
+	c.discarded[cause] += n
+	a.outbox[m.shardID] = c
+}
+
+// outboxOf returns the counters of the outbox of the shard shardID since
+// the node began to lead it.
+func (a *nodeMetricsAgg) outboxOf(shardID string) (delivered uint64, discarded map[string]uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.outbox[shardID]
+	return c.delivered, maps.Clone(c.discarded)
 }
 
 // ScheduleSkipped adds the scheduled times that an entry of the shard

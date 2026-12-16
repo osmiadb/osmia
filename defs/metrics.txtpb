@@ -200,6 +200,48 @@ metrics {
   nodes: METRIC_NODES_LEADER
 }
 metrics {
+  name: "osmia_outbox_paused"
+  type: METRIC_TYPE_GAUGE
+  description: "1 while `PAUSE OUTBOX` pauses the delivery of the events of `EMIT ASYNC INTO`, otherwise 0"
+  nodes: METRIC_NODES_META_LEADER
+}
+metrics {
+  name: "osmia_outbox_pending_events"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The number of the events of `EMIT ASYNC INTO` that the shard holds and has not delivered yet"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_outbox_pending_bytes"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The size of the events of `EMIT ASYNC INTO` that the shard holds and has not delivered yet, in bytes"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_outbox_oldest_age_seconds"
+  type: METRIC_TYPE_GAUGE
+  labels: "shard_id"
+  description: "The time since the commit of the oldest event of `EMIT ASYNC INTO` that the shard has not delivered yet. 0 when the shard holds no such event"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_outbox_delivered_events_total"
+  type: METRIC_TYPE_COUNTER
+  labels: "shard_id"
+  description: "The number of the events of `EMIT ASYNC INTO` that the shard sent and that the receiver stored"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
+  name: "osmia_outbox_discarded_events_total"
+  type: METRIC_TYPE_COUNTER
+  labels: "shard_id"
+  labels: "cause"
+  description: "The number of the events of `EMIT ASYNC INTO` that the shard discarded without delivery: `cause` is `target_dropped` when the target Stream or Queue was dropped, and `manual_drop` for `DROP OUTBOX`"
+  nodes: METRIC_NODES_LEADER
+}
+metrics {
   name: "osmia_table_rows"
   type: METRIC_TYPE_GAUGE
   labels: "schema_name"

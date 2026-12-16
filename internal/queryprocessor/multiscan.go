@@ -73,6 +73,13 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 		}
 		return mv.scanMerged(mv.dataShards, lower, upper, fn, getScanner)
 	}
+	if isOutboxKind(kind) {
+		shards, err := mv.outboxShards(kind, lower, upper)
+		if err != nil {
+			return err
+		}
+		return mv.scanMerged(shards, lower, upper, fn, getScanner)
+	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
 			return mv.scanSingleWith(mv.global, lower, upper, fn, getScanner)
@@ -142,6 +149,18 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 			return mv.scanSingleReverseWith(mv.dataShards[0], lower, upper, fn, getScanner)
 		}
 		return fmt.Errorf("reverse scan across %d data shards is unsupported", len(mv.dataShards))
+	}
+	if isOutboxKind(kind) {
+		shards, err := mv.outboxShards(kind, lower, upper)
+		switch {
+		case err != nil:
+			return err
+		case len(shards) == 0:
+			return nil
+		case len(shards) != 1:
+			return fmt.Errorf("reverse scan of the keys of EMIT ASYNC INTO across %d shards is unsupported", len(shards))
+		}
+		return mv.scanSingleReverseWith(shards[0], lower, upper, fn, getScanner)
 	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {
@@ -570,6 +589,20 @@ func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func
 	return mv.lookupDataShards(lower, upper, fn, "")
 }
 
+// SystemShardLookup scans [lower, upper) on the Global Shard and then on
+// each Data Shard, without recording conflict reads, and passes each key
+// with the ID of its shard. It is the sysview.ShardLookupFunc of the views
+// that read the keys that each shard holds under the same bytes.
+func (mv *MultiView) SystemShardLookup(lower, upper []byte, fn func(shardID string, key, value []byte) error) error {
+	global := mv.router.Global().ID()
+	if err := mv.lookupGlobal(lower, upper, func(key, value []byte) error { return fn(global, key, value) }); err != nil {
+		return err
+	}
+	return mv.lookupEachDataShard(lower, upper, global, func(id string) func(key, value []byte) error {
+		return func(key, value []byte) error { return fn(id, key, value) }
+	})
+}
+
 // lookupGlobal scans [lower, upper) on the Global Shard, as SystemLookup
 // does.
 func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -582,12 +615,19 @@ func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte
 // lookupDataShards scans [lower, upper) on each Data Shard but the shard
 // skip, one after another, as SystemLookup does.
 func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []byte) error, skip string) error {
+	return mv.lookupEachDataShard(lower, upper, skip, func(string) func(key, value []byte) error { return fn })
+}
+
+// lookupEachDataShard scans [lower, upper) on each Data Shard but the shard
+// skip, one after another, with the function that fnOf returns for the ID
+// of the shard.
+func (mv *MultiView) lookupEachDataShard(lower, upper []byte, skip string, fnOf func(shardID string) func(key, value []byte) error) error {
 	if len(mv.dataShards) == len(mv.router.DataShards()) {
 		for _, sn := range mv.dataShards {
 			if sn.id == skip {
 				continue
 			}
-			if err := mv.scanSingle(sn, lower, upper, fn); err != nil {
+			if err := mv.scanSingle(sn, lower, upper, fnOf(sn.id)); err != nil {
 				return err
 			}
 		}
@@ -598,12 +638,12 @@ func (mv *MultiView) lookupDataShards(lower, upper []byte, fn func(key, value []
 			continue
 		}
 		if sn, ok := mv.byID[sh.ID()]; ok {
-			if err := mv.scanSingle(sn, lower, upper, fn); err != nil {
+			if err := mv.scanSingle(sn, lower, upper, fnOf(sh.ID())); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := scanTempShard(mv.ctx, mv.acct, sh, lower, upper, fn); err != nil {
+		if err := scanTempShard(mv.ctx, mv.acct, sh, lower, upper, fnOf(sh.ID())); err != nil {
 			return err
 		}
 	}
@@ -646,6 +686,40 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 		return nil, stateStopped()
 	}
 	return &shardSnap{shard: sh, view: view, taken: sh.LeaderTime()}, nil
+}
+
+// systemShardLookup returns a sysview.ShardLookupFunc for single-shard
+// transactions and queries: it reads the shard of the tenant tn, or the
+// Global Shard for no tenant, with localLook, and each other shard from a
+// snapshot of its own.
+func (p *Processor) systemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
+	localID := p.router.Global().ID()
+	if id, ok := tn.Get(); ok {
+		if sh, err := p.router.ShardForTenant(tn.TypeID(), id); err == nil {
+			localID = sh.ID()
+		}
+	}
+	return func(lower, upper []byte, fn func(shardID string, key, value []byte) error) error {
+		seen := map[string]bool{}
+		for _, sh := range append([]Shard{p.router.Global()}, p.router.DataShards()...) {
+			id := sh.ID()
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			each := func(key, value []byte) error { return fn(id, key, value) }
+			if id == localID {
+				if err := localLook(lower, upper, each); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := scanTempShard(ctx, nil, sh, lower, upper, each); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }
 
 // systemLookup returns a sysview.LookupFunc for single-shard transactions and

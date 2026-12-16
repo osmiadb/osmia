@@ -502,6 +502,10 @@ func (p *parser) statement() Statement {
 		return p.dropSchedule()
 	case isWord(t, "TRIGGER") && isWord(p.peekAt(1), "SCHEDULE"):
 		return p.triggerSchedule()
+	case (isWord(t, "PAUSE") || isWord(t, "RESUME")) && isWord(p.peekAt(1), "OUTBOX"):
+		return p.pauseOutbox()
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "OUTBOX"):
+		return p.dropOutbox()
 	case isWord(t, "PAUSE") && p.controlObject() != 0:
 		return p.pause(p.controlObject())
 	case isWord(t, "RESUME") && p.controlObject() != 0:

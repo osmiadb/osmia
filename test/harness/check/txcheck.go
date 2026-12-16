@@ -814,7 +814,8 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
 		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
-		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.queues) == 0 && len(ch.events) == 0 && len(ch.fences) == 0
+		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.queues) == 0 && len(ch.events) == 0 && len(ch.fences) == 0 &&
+		len(ch.outbox) == 0
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
@@ -2218,6 +2219,34 @@ type entryChanges struct {
 	schedules     map[catalog.ObjectID]*catalog.Schedule
 	scheduleNames map[string]catalog.ObjectID
 	schedState    []logentry.Mutation
+	// outbox are the writes and the deletes of the keys of the events of
+	// EMIT ASYNC INTO and of the state of the operational controls, and the
+	// ranges of the keys of those events, in the order of the entry.
+	outbox []logentry.Mutation
+}
+
+// outboxKinds are the kinds of the keys of the events of EMIT ASYNC INTO:
+// the outbox of a sender, its payloads, and the records of the stored
+// events of a receiver.
+var outboxKinds = []keys.Kind{keys.OutboxMeta, keys.OutboxPayload, keys.InboxDedup, keys.RetiredDedup}
+
+// isOutboxKey reports whether key is a key of the events of EMIT ASYNC
+// INTO, or the key of the state of the operational controls, which PAUSE
+// OUTBOX and RESUME OUTBOX write.
+func isOutboxKey(key []byte) bool {
+	k, ok := keys.KindOf(key)
+	return ok && (slices.Contains(outboxKinds, k) || k == keys.ControlState)
+}
+
+// isOutboxRange reports whether the range r deletes keys of the events of
+// EMIT ASYNC INTO.
+func isOutboxRange(r logentry.TableDeleteRange) bool {
+	for _, k := range outboxKinds {
+		if bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // decode returns the changes of the entry e on the state of m.
@@ -2313,6 +2342,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.schedState = append(ch.schedState, eff)
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
 				ch.fences = append(ch.fences, fenceWrite{key: string(eff.Key), value: eff.Value})
+			case isOutboxKey(eff.Key):
+				ch.outbox = append(ch.outbox, eff)
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -2333,6 +2364,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
 				ch.fences = append(ch.fences, fenceWrite{key: string(eff.Key), deleted: true})
 				continue
+			case isOutboxKey(eff.Key):
+				ch.outbox = append(ch.outbox, eff)
+				continue
 			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.entries[string(eff.Key)] = false
 				delete(ch.entryValues, string(eff.Key))
@@ -2349,6 +2383,10 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 			}
 			if isConsumerRange(eff) {
 				ch.cstate = append(ch.cstate, eff)
+				continue
+			}
+			if isOutboxRange(eff) {
+				ch.outbox = append(ch.outbox, eff)
 				continue
 			}
 			ch.ranges = append(ch.ranges, eff)

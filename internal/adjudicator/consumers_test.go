@@ -22,9 +22,10 @@ import (
 
 // testSet is a ConsumerSet of the tests.
 type testSet struct {
-	catalog   logentry.LSN
-	byStream  map[logentry.StreamID][]uint64
-	consumers map[uint64]Consumer
+	catalog      logentry.LSN
+	byStream     map[logentry.StreamID][]uint64
+	consumers    map[uint64]Consumer
+	outboxPaused bool
 }
 
 func newTestSet() *testSet {
@@ -43,6 +44,8 @@ func (s *testSet) Consumer(id uint64) (Consumer, bool) {
 	return c, ok
 }
 
+func (s *testSet) OutboxPaused() bool { return s.outboxPaused }
+
 func (s *testSet) OfTenantType(typeID uint64) []uint64 {
 	var out []uint64
 	for _, id := range slices.Sorted(maps.Keys(s.consumers)) {
@@ -55,7 +58,7 @@ func (s *testSet) OfTenantType(typeID uint64) []uint64 {
 
 // add returns a copy of s with the Consumer c.
 func (s *testSet) add(c Consumer) *testSet {
-	n := &testSet{catalog: s.catalog, byStream: map[logentry.StreamID][]uint64{}, consumers: maps.Clone(s.consumers)}
+	n := &testSet{catalog: s.catalog, byStream: map[logentry.StreamID][]uint64{}, consumers: maps.Clone(s.consumers), outboxPaused: s.outboxPaused}
 	for k, v := range s.byStream {
 		n.byStream[k] = slices.Clone(v)
 	}

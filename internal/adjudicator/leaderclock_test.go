@@ -1,6 +1,7 @@
 package adjudicator_test
 
 import (
+	"encoding/binary"
 	"strings"
 	"sync"
 	"testing"
@@ -150,4 +151,33 @@ func (c *jumpClock) wentBack() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.back
+}
+
+// TestNowAtLeastMovesTheLeaderTimeToItsFloor checks that NowAtLeast returns
+// no time before its floor, and that the leader time stays at or after the
+// floor afterwards, while the clock under it is behind.
+func TestNowAtLeastMovesTheLeaderTimeToItsFloor(t *testing.T) {
+	base := &setClock{now: t0}
+	l := adjudicator.NewLeaderClock(base, time.Time{})
+	if got := l.NowAtLeast(time.Time{}); !got.Equal(t0) {
+		t.Fatalf("NowAtLeast of the zero Time = %s, want the time of the clock %s", got, t0)
+	}
+	if got := l.NowAtLeast(t0.Add(-time.Second)); !got.Equal(t0) {
+		t.Fatalf("NowAtLeast of a floor before the clock = %s, want the time of the clock %s", got, t0)
+	}
+	floor := t0.Add(time.Hour + time.Microsecond)
+	if got := l.NowAtLeast(floor); !got.Equal(floor) {
+		t.Fatalf("NowAtLeast of a floor after the clock = %s, want the floor %s", got, floor)
+	}
+	if got := l.Now(); !got.Equal(floor) {
+		t.Fatalf("Now after NowAtLeast = %s, want the floor %s while the clock is behind it", got, floor)
+	}
+	if u := l.NewV7(); binary.BigEndian.Uint64(u[:8])>>16 < uint64(floor.UnixMilli()) {
+		t.Fatalf("the UUID %x after NowAtLeast is before the millisecond of the floor %s", u, floor)
+	}
+	later := floor.Add(time.Second)
+	base.set(later)
+	if got := l.NowAtLeast(floor); !got.Equal(later) {
+		t.Fatalf("NowAtLeast when the clock passed the floor = %s, want the time of the clock %s", got, later)
+	}
 }

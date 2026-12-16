@@ -38,6 +38,7 @@ views {
   columns { name: "backup_lag" type: "INTERVAL" nullable: true description: "The delay since the last send of the backup completed. `NULL` when no backup is set" }
   columns { name: "in_memory" type: "BOOL" description: "Whether the server started with `--in-memory`" }
   columns { name: "memory_limit_bytes" type: "UINT64" nullable: true description: "The memory limit of the Go runtime, in bytes. `NULL` when there is no limit" }
+  columns { name: "outbox_paused" type: "BOOL" description: "Whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`" }
 }
 views {
   name: "cluster"
@@ -340,6 +341,22 @@ views {
   columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
+}
+views {
+  name: "outbox"
+  access: "operator"
+  columns { name: "shard_id" type: "STRING" description: "The ID of the shard that holds the events (`'global'`, `'shard_1'`, and so on)" }
+  columns { name: "source_tenant_type" type: "STRING" nullable: true description: "The tenant type of the sender, as `<schema>.<type>`. `NULL` when the Global Shard sent the events" }
+  columns { name: "source_tenant" type: "STRING" nullable: true description: "The tenant ID of the sender. `NULL` when the Global Shard sent the events" }
+  columns { name: "target_type" type: "STRING" description: "`'STREAM'` or `'QUEUE'`" }
+  columns { name: "target_schema" type: "STRING" description: "The namespace of the target Stream or Queue" }
+  columns { name: "target_name" type: "STRING" description: "The name of the target Stream or Queue" }
+  columns { name: "target_tenant_type" type: "STRING" nullable: true description: "The tenant type of the receiver, as `<schema>.<type>`. `NULL` for a global Stream or Queue" }
+  columns { name: "target_tenant" type: "STRING" nullable: true description: "The tenant ID of the receiver. `NULL` for a global Stream or Queue" }
+  columns { name: "pending_count" type: "UINT64" description: "The number of the events that are not delivered yet" }
+  columns { name: "pending_bytes" type: "UINT64" description: "The size of the events that are not delivered yet, in bytes" }
+  columns { name: "oldest_emitted_at" type: "TIMESTAMP" description: "The commit time of the oldest event that is not delivered yet" }
+  columns { name: "last_error_reason" type: "STRING" nullable: true description: "The `reason` for which the last try of the delivery waits. `NULL` when the last try did not fail" }
 }
 views {
   name: "schedules"

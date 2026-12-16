@@ -119,6 +119,10 @@ func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
 		return notBuilt(dualPartitions)
 	case systemviews.TenantFences:
 		return crossTenantOnly
+	case systemviews.Outbox:
+		s := crossTenantOnly
+		s.Source = SourceDualPartition
+		return notBuilt(s)
 	}
 	return SystemViewSpec{}
 }

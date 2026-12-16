@@ -84,7 +84,7 @@ func (c labeledFuncCollector) Collect(ch chan<- prometheus.Metric) {
 
 // Items returns the items of the list, in the order of the list.
 func Items() []Item {
-	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaFencedTenants, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaConsumeStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds}
+	return []Item{OsmiaBuildInfo, OsmiaLogWriteFailuresTotal, OsmiaDiskFreeBytes, OsmiaDiskWriteStopBytes, OsmiaDiskSpaceLow, OsmiaBackupPendingWalBytes, OsmiaBackupLagSeconds, OsmiaClusterNodeHealthy, OsmiaShards, OsmiaShardEpoch, OsmiaShardSplitInProgress, OsmiaCatalogVersion, OsmiaCatalogSyncLagVersions, OsmiaCommitlogFsyncDurationSeconds, OsmiaCommitlogGroupSize, OsmiaRpcRequestsTotal, OsmiaRpcRequestDurationSeconds, OsmiaTxCommitsTotal, OsmiaTxConflictsTotal, OsmiaTxCommitDurationSeconds, OsmiaTxHistoryBytes, OsmiaTxHistoryLimitConflictsTotal, OsmiaQueriesActive, OsmiaSnapshotOldestAgeSeconds, OsmiaCatalogVersions, OsmiaCatalogBytes, OsmiaIdempotencyRecords, OsmiaIdempotencyRecordBytes, OsmiaJobsActive, OsmiaFencedTenants, OsmiaOutboxPaused, OsmiaOutboxPendingEvents, OsmiaOutboxPendingBytes, OsmiaOutboxOldestAgeSeconds, OsmiaOutboxDeliveredEventsTotal, OsmiaOutboxDiscardedEventsTotal, OsmiaTableRows, OsmiaTableSizeBytes, OsmiaBufferEvents, OsmiaBufferSizeBytes, OsmiaBufferMaxSizeBytes, OsmiaEmittedEventsTotal, OsmiaScheduleOverdueSeconds, OsmiaScheduleSkippedTotal, OsmiaDeliveryWorkers, OsmiaDeliveryPendingEvents, OsmiaDeliveryInflightEvents, OsmiaDeliveryOldestPendingAgeSeconds, OsmiaDeliveryBlockedOrderingKeys, OsmiaDeliveryPaused, OsmiaDeliveredEventsTotal, OsmiaSettledEventsTotal, OsmiaConsumeStreamsActive, OsmiaExpiredDeliveriesTotal, OsmiaConsumerDroppedUnconsumedEventsTotal, OsmiaDeadLetteredEventsTotal, OsmiaDeadLetterEvents, OsmiaDeadLetterSizeBytes, OsmiaDeadLetterDroppedEventsTotal, OsmiaRedrivenEventsTotal, OsmiaMemoryLimitBytes, OsmiaCheckpointPendingWalBytes, OsmiaAuthFailuresTotal, OsmiaTlsCertificateExpiryTimestampSeconds, ProcessStartTimeSeconds, ProcessCpuSecondsTotal, ProcessResidentMemoryBytes, ProcessOpenFds, ProcessMaxFds, OsmiaStorageWriteBufferBytes, OsmiaStorageWriteStallSecondsTotal, OsmiaStorageWriteBufferRangeDeletions, OsmiaStorageLevel0Runs, OsmiaStorageMergePendingBytes, OsmiaStorageExtraSlices, OsmiaStorageManifestBytes, OsmiaStorageStepBytesTotal, OsmiaStoragePinnedBytes, OsmiaStorageCacheBytes, OsmiaStorageOpenFiles, OsmiaStorageDeletedDataOldestAgeSeconds, OsmiaStorageDeletedDataFiles, OsmiaStorageValueGarbageBytes, OsmiaStorageFiles, OsmiaColumnarSizeBytes, OsmiaColumnarParts, OsmiaColumnarPinnedBytes, OsmiaColumnarCacheBytes, OsmiaColumnarStepBytesTotal, OsmiaColumnarDeletedDataParts, OsmiaColumnarDeletedDataOldestAgeSeconds}
 }
 
 // OsmiaBuildInfoMetric is the gauge osmia_build_info in a Registry.
@@ -904,6 +904,197 @@ func (m *OsmiaFencedTenantsMetric) Set(shardID string, n float64) {
 func (r *Registry) RegisterOsmiaFencedTenantsFunc(f func(add func(shardID string, n float64)) error) error {
 	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_fenced_tenants", "The number of the tenants of the shard that `FENCE TENANT` fenced", []string{"shard_id"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
 		return f(func(shardID string, n float64) { add(n, shardID) })
+	}})
+}
+
+// OsmiaOutboxPausedMetric is the gauge osmia_outbox_paused in a Registry.
+type OsmiaOutboxPausedMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaOutboxPaused registers the gauge osmia_outbox_paused in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxPaused() (*OsmiaOutboxPausedMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_outbox_paused", Help: "1 while `PAUSE OUTBOX` pauses the delivery of the events of `EMIT ASYNC INTO`, otherwise 0"}, nil)
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaOutboxPausedMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaOutboxPausedMetric) Set(n float64) { m.v.WithLabelValues().Set(n) }
+
+// RegisterOsmiaOutboxPausedFunc registers the gauge osmia_outbox_paused in r.
+// Each time r collects the metric, f returns the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxPausedFunc(f func() (float64, error)) error {
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_outbox_paused", "1 while `PAUSE OUTBOX` pauses the delivery of the events of `EMIT ASYNC INTO`, otherwise 0", nil, nil), typ: prometheus.GaugeValue, f: f})
+}
+
+// OsmiaOutboxPendingEventsMetric is the gauge osmia_outbox_pending_events in a Registry.
+type OsmiaOutboxPendingEventsMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaOutboxPendingEvents registers the gauge osmia_outbox_pending_events in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxPendingEvents() (*OsmiaOutboxPendingEventsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_outbox_pending_events", Help: "The number of the events of `EMIT ASYNC INTO` that the shard holds and has not delivered yet"}, []string{"shard_id"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaOutboxPendingEventsMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaOutboxPendingEventsMetric) Set(shardID string, n float64) {
+	m.v.WithLabelValues(shardID).Set(n)
+}
+
+// RegisterOsmiaOutboxPendingEventsFunc registers the gauge osmia_outbox_pending_events in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxPendingEventsFunc(f func(add func(shardID string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_outbox_pending_events", "The number of the events of `EMIT ASYNC INTO` that the shard holds and has not delivered yet", []string{"shard_id"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID string, n float64) { add(n, shardID) })
+	}})
+}
+
+// OsmiaOutboxPendingBytesMetric is the gauge osmia_outbox_pending_bytes in a Registry.
+type OsmiaOutboxPendingBytesMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaOutboxPendingBytes registers the gauge osmia_outbox_pending_bytes in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxPendingBytes() (*OsmiaOutboxPendingBytesMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_outbox_pending_bytes", Help: "The size of the events of `EMIT ASYNC INTO` that the shard holds and has not delivered yet, in bytes"}, []string{"shard_id"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaOutboxPendingBytesMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaOutboxPendingBytesMetric) Set(shardID string, n float64) {
+	m.v.WithLabelValues(shardID).Set(n)
+}
+
+// RegisterOsmiaOutboxPendingBytesFunc registers the gauge osmia_outbox_pending_bytes in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxPendingBytesFunc(f func(add func(shardID string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_outbox_pending_bytes", "The size of the events of `EMIT ASYNC INTO` that the shard holds and has not delivered yet, in bytes", []string{"shard_id"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID string, n float64) { add(n, shardID) })
+	}})
+}
+
+// OsmiaOutboxOldestAgeSecondsMetric is the gauge osmia_outbox_oldest_age_seconds in a Registry.
+type OsmiaOutboxOldestAgeSecondsMetric struct {
+	v *prometheus.GaugeVec
+}
+
+// RegisterOsmiaOutboxOldestAgeSeconds registers the gauge osmia_outbox_oldest_age_seconds in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxOldestAgeSeconds() (*OsmiaOutboxOldestAgeSecondsMetric, error) {
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_outbox_oldest_age_seconds", Help: "The time since the commit of the oldest event of `EMIT ASYNC INTO` that the shard has not delivered yet. 0 when the shard holds no such event"}, []string{"shard_id"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaOutboxOldestAgeSecondsMetric{v: v}, nil
+}
+
+// Set sets the series with the labels to n.
+func (m *OsmiaOutboxOldestAgeSecondsMetric) Set(shardID string, n float64) {
+	m.v.WithLabelValues(shardID).Set(n)
+}
+
+// RegisterOsmiaOutboxOldestAgeSecondsFunc registers the gauge osmia_outbox_oldest_age_seconds in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxOldestAgeSecondsFunc(f func(add func(shardID string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_outbox_oldest_age_seconds", "The time since the commit of the oldest event of `EMIT ASYNC INTO` that the shard has not delivered yet. 0 when the shard holds no such event", []string{"shard_id"}, nil), typ: prometheus.GaugeValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID string, n float64) { add(n, shardID) })
+	}})
+}
+
+// OsmiaOutboxDeliveredEventsTotalMetric is the counter osmia_outbox_delivered_events_total in a Registry.
+type OsmiaOutboxDeliveredEventsTotalMetric struct {
+	v *prometheus.CounterVec
+}
+
+// RegisterOsmiaOutboxDeliveredEventsTotal registers the counter osmia_outbox_delivered_events_total in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxDeliveredEventsTotal() (*OsmiaOutboxDeliveredEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_outbox_delivered_events_total", Help: "The number of the events of `EMIT ASYNC INTO` that the shard sent and that the receiver stored"}, []string{"shard_id"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaOutboxDeliveredEventsTotalMetric{v: v}, nil
+}
+
+// Inc adds 1 to the series with the labels.
+func (m *OsmiaOutboxDeliveredEventsTotalMetric) Inc(shardID string) {
+	m.v.WithLabelValues(shardID).Inc()
+}
+
+// Add adds n to the series with the labels. n must not be negative.
+func (m *OsmiaOutboxDeliveredEventsTotalMetric) Add(shardID string, n float64) {
+	m.v.WithLabelValues(shardID).Add(n)
+}
+
+// RegisterOsmiaOutboxDeliveredEventsTotalFunc registers the counter osmia_outbox_delivered_events_total in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value, which must never decrease.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxDeliveredEventsTotalFunc(f func(add func(shardID string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_outbox_delivered_events_total", "The number of the events of `EMIT ASYNC INTO` that the shard sent and that the receiver stored", []string{"shard_id"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID string, n float64) { add(n, shardID) })
+	}})
+}
+
+// OsmiaOutboxDiscardedEventsTotalMetric is the counter osmia_outbox_discarded_events_total in a Registry.
+type OsmiaOutboxDiscardedEventsTotalMetric struct {
+	v *prometheus.CounterVec
+}
+
+// RegisterOsmiaOutboxDiscardedEventsTotal registers the counter osmia_outbox_discarded_events_total in r.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxDiscardedEventsTotal() (*OsmiaOutboxDiscardedEventsTotalMetric, error) {
+	v := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "osmia_outbox_discarded_events_total", Help: "The number of the events of `EMIT ASYNC INTO` that the shard discarded without delivery: `cause` is `target_dropped` when the target Stream or Queue was dropped, and `manual_drop` for `DROP OUTBOX`"}, []string{"shard_id", "cause"})
+	if err := r.reg.Register(v); err != nil {
+		return nil, err
+	}
+	return &OsmiaOutboxDiscardedEventsTotalMetric{v: v}, nil
+}
+
+// Inc adds 1 to the series with the labels.
+func (m *OsmiaOutboxDiscardedEventsTotalMetric) Inc(shardID, cause string) {
+	m.v.WithLabelValues(shardID, cause).Inc()
+}
+
+// Add adds n to the series with the labels. n must not be negative.
+func (m *OsmiaOutboxDiscardedEventsTotalMetric) Add(shardID, cause string, n float64) {
+	m.v.WithLabelValues(shardID, cause).Add(n)
+}
+
+// RegisterOsmiaOutboxDiscardedEventsTotalFunc registers the counter osmia_outbox_discarded_events_total in r.
+// Each time r collects the metric, f calls add once for each series, with the
+// labels and the value, which must never decrease.
+// When f fails, r cannot collect the metric.
+// It fails when r has the metric already.
+func (r *Registry) RegisterOsmiaOutboxDiscardedEventsTotalFunc(f func(add func(shardID, cause string, n float64)) error) error {
+	return r.reg.Register(labeledFuncCollector{desc: prometheus.NewDesc("osmia_outbox_discarded_events_total", "The number of the events of `EMIT ASYNC INTO` that the shard discarded without delivery: `cause` is `target_dropped` when the target Stream or Queue was dropped, and `manual_drop` for `DROP OUTBOX`", []string{"shard_id", "cause"}, nil), typ: prometheus.CounterValue, f: func(add func(float64, ...string)) error {
+		return f(func(shardID, cause string, n float64) { add(n, shardID, cause) })
 	}})
 }
 

@@ -360,7 +360,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	if req.ChangesCatalog {
 		m.catalog = lsn
 	}
-	return Answer{Kind: Committed, LSN: lsn, Ticket: logentry.NewTicket(journalTerm, lsn)}, mutations
+	return Answer{Kind: Committed, LSN: lsn, Ticket: logentry.NewTicket(journalTerm, lsn), CommitTime: t0}, mutations
 }
 
 // appendUvarint appends v to b in the varint encoding of unsigned

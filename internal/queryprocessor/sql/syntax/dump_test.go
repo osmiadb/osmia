@@ -647,6 +647,26 @@ func dumpTo(b *strings.Builder, n any) {
 		list("pause", controlWords[n.Object], n.Name)
 	case *ResumeTarget:
 		list("resume", controlWords[n.Object], n.Name)
+	case *PauseOutbox:
+		if n.Resume {
+			list("resume-outbox")
+			return
+		}
+		list("pause-outbox")
+	case *DropOutbox:
+		items := []any{"from"}
+		if n.To {
+			items[0] = "to"
+		}
+		if n.TenantType != nil {
+			items = append(items, "(tenant "+dump(n.TenantType)+" "+dump(n.Tenant)+")")
+		} else {
+			items = append(items, "global")
+		}
+		if n.On != nil {
+			items = append(items, "(on "+dump(n.On)+")")
+		}
+		list("drop-outbox", items...)
 	case *Unparsed:
 		w("(unparsed %s)", n.Kind())
 	default:

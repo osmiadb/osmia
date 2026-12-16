@@ -55,6 +55,10 @@ func (m *countMetrics) emittedInto(id uint64) uint64 {
 
 func (m *countMetrics) TxHistorySize(int64) {}
 
+func (m *countMetrics) OutboxDelivered(uint64) {}
+
+func (m *countMetrics) OutboxDiscarded(string, uint64) {}
+
 func (m *countMetrics) ConsumerCounted(id uint64, n ConsumerCounts) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

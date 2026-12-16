@@ -787,6 +787,13 @@ func decodeState(m history.Model) (decodedState, []history.Violation) {
 			// The keys of the projection of the tables are local to each
 			// replica: each seals and rewrites on its own time.
 			continue
+		case isOutboxKey(k):
+			// The keys of the events of EMIT ASYNC INTO hold the times and
+			// the positions that the server gives the events when it commits
+			// and delivers them, and the state of the operational controls
+			// what the controls of the run did, which the serial run does
+			// not make.
+			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
 			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):

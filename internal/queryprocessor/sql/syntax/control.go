@@ -92,3 +92,71 @@ func (p *parser) resume(o ControlObject) *ResumeTarget {
 	at, name := p.pauseOrResume(o)
 	return &ResumeTarget{At: at, Object: o, Name: name}
 }
+
+// PauseOutbox is PAUSE OUTBOX, or RESUME OUTBOX when Resume is true.
+type PauseOutbox struct {
+	At     int
+	Resume bool
+}
+
+// Pos returns the offset of PAUSE or RESUME.
+func (n *PauseOutbox) Pos() int { return n.At }
+
+// Kind returns statements.PauseOutbox, or statements.ResumeOutbox.
+func (n *PauseOutbox) Kind() statements.Kind {
+	if n.Resume {
+		return statements.ResumeOutbox
+	}
+	return statements.PauseOutbox
+}
+
+// DropOutbox is DROP OUTBOX { FROM | TO } { TENANT <type> <expr> | GLOBAL }
+// [ON <stream|queue>]. To is true for TO, and false for FROM. TenantType
+// and Tenant are the tenant type and the tenant ID of TENANT, and both are
+// nil for GLOBAL. On is nil without ON.
+type DropOutbox struct {
+	At         int
+	To         bool
+	TenantType *ObjectName
+	Tenant     Expr
+	On         *ObjectName
+}
+
+// Pos returns the offset of DROP.
+func (n *DropOutbox) Pos() int { return n.At }
+
+// Kind returns statements.DropOutbox.
+func (*DropOutbox) Kind() statements.Kind { return statements.DropOutbox }
+
+// pauseOutbox parses PAUSE OUTBOX or RESUME OUTBOX.
+func (p *parser) pauseOutbox() *PauseOutbox {
+	n := &PauseOutbox{At: p.peek().pos, Resume: isWord(p.advance(), "RESUME")}
+	p.expectKeyword("OUTBOX")
+	return n
+}
+
+// dropOutbox parses DROP OUTBOX { FROM | TO } { TENANT <type> <expr> |
+// GLOBAL } [ON <stream|queue>].
+func (p *parser) dropOutbox() *DropOutbox {
+	n := &DropOutbox{At: p.advance().pos}
+	p.expectKeyword("OUTBOX")
+	switch {
+	case p.acceptKeyword("TO"):
+		n.To = true
+	case p.acceptKeyword("FROM"):
+	default:
+		p.unexpected("FROM or TO")
+	}
+	switch {
+	case p.acceptKeyword("TENANT"):
+		n.TenantType = p.objectName("the name of a tenant type")
+		n.Tenant = p.expr()
+	case p.acceptKeyword("GLOBAL"):
+	default:
+		p.unexpected("TENANT or GLOBAL")
+	}
+	if p.acceptKeyword("ON") {
+		n.On = p.objectName("the name of a stream or a queue")
+	}
+	return n
+}

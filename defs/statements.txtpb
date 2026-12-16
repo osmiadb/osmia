@@ -409,6 +409,23 @@ statements {
   result {}
 }
 statements {
+  name: "PAUSE OUTBOX"
+  class: "control"
+  result {}
+}
+statements {
+  name: "RESUME OUTBOX"
+  class: "control"
+  result {}
+}
+statements {
+  name: "DROP OUTBOX"
+  class: "control"
+  result {
+    count: "The number of the undelivered events of `EMIT ASYNC INTO` that it discarded"
+  }
+}
+statements {
   name: "KILL QUERY"
   class: "control"
   result {}

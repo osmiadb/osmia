@@ -36,6 +36,16 @@ func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out e
 		ctx := r.acct.Transaction().Request().Context()
 		c.SystemLookup = sl.SystemLookup(ctx, r.tx.Tenant(), r.tx.LookupRange)
 	}
+	if sl, ok := r.tx.(interface {
+		SystemShardLookup(lower, upper []byte, fn func(shardID string, key, value []byte) error) error
+	}); ok {
+		c.SystemShardLookup = sl.SystemShardLookup
+	} else if sl, ok := r.lead.(interface {
+		SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
+	}); ok {
+		ctx := r.acct.Transaction().Request().Context()
+		c.SystemShardLookup = sl.SystemShardLookup(ctx, r.tx.Tenant(), r.tx.LookupRange)
+	}
 	err := sysview.Read(n.View, c, func(row []types.Value) error {
 		size := account.ValuesMemorySize(row)
 		if err := r.acct.Pass(size); err != nil {

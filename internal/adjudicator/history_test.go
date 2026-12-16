@@ -70,6 +70,8 @@ func (m *historyMetrics) TxHistorySize(bytes int64)              { m.size = byte
 func (m *historyMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
 func (m *historyMetrics) StreamEmitted(uint64, uint64)           {}
 func (m *historyMetrics) ScheduleSkipped(uint64, ScheduleSkips)  {}
+func (m *historyMetrics) OutboxDelivered(uint64)                 {}
+func (m *historyMetrics) OutboxDiscarded(string, uint64)         {}
 
 // The history keeps its size within its budget: after each entry, it drops
 // the oldest entries while the size is over the budget, and reports the size

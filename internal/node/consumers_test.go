@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"testing"
 	"testing/synctest"
@@ -675,4 +676,67 @@ func TestAScheduleDeliversItsTicksWhilePausedAndItsDropDeletesThem(t *testing.T)
 func hasValue(e *dberr.Error, f reasons.MetadataField, v string) bool {
 	got, ok := e.Value(f)
 	return ok && got == v
+}
+
+// The set of the Consumers of each Data Shard tells whether PAUSE OUTBOX
+// paused the delivery at its catalog version: the control_state key of the
+// catalog, which no key means is not paused.
+func TestTheConsumerSetOfEachDataShardHasThePauseOfTheOutbox(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		paused := func() map[string]bool {
+			got := map[string]bool{}
+			for _, sh := range n.dataShards {
+				set, err := n.consumerSource(sh)(t.Context(), 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got[sh.id] = set.OutboxPaused()
+			}
+			return got
+		}
+		for id, p := range paused() {
+			if p {
+				t.Fatalf("the shard %s has the outbox paused with no control_state key", id)
+			}
+		}
+		for _, want := range []bool{true, false} {
+			v, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: want})
+			if err != nil {
+				t.Fatal(err)
+			}
+			changeCatalog(t, n, []logentry.Mutation{logentry.TablePut{Key: keyspace.ControlStateKey(), Value: v}}, nil)
+			for id, p := range paused() {
+				if p != want {
+					t.Fatalf("after the control_state of the paused outbox %t, the shard %s has the outbox paused %t", want, id, p)
+				}
+			}
+		}
+	})
+}
+
+// The counters of the outbox of each shard add up what its entries
+// delivered and discarded, by the cause of the discard.
+func TestTheOutboxCountersAddUpTheEntriesOfEachShard(t *testing.T) {
+	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg := newNodeMetricsAgg(reg)
+	one, two := agg.forShard("shard_1"), agg.forShard("global")
+	one.OutboxDelivered(2)
+	one.OutboxDelivered(3)
+	one.OutboxDiscarded("target_dropped", 4)
+	one.OutboxDiscarded("manual_drop", 1)
+	one.OutboxDiscarded("target_dropped", 1)
+	two.OutboxDelivered(7)
+	if d, x := agg.outboxOf("shard_1"); d != 5 || !maps.Equal(x, map[string]uint64{"target_dropped": 5, "manual_drop": 1}) {
+		t.Errorf("the counters of shard_1 = %d delivered, %v discarded, want 5 and target_dropped 5, manual_drop 1", d, x)
+	}
+	if d, x := agg.outboxOf("global"); d != 7 || len(x) != 0 {
+		t.Errorf("the counters of global = %d delivered, %v discarded, want 7 and none", d, x)
+	}
+	if d, x := agg.outboxOf("shard_2"); d != 0 || len(x) != 0 {
+		t.Errorf("the counters of shard_2, which recorded nothing, = %d delivered, %v discarded, want none", d, x)
+	}
 }

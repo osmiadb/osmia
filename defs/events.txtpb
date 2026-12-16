@@ -255,6 +255,17 @@ events {
   fields { name: "kind" type: TYPE_STRING }
 }
 events {
+  name: "outbox_event_discarded"
+  level: LEVEL_WARN
+  message: "outbox events discarded"
+  description: "The shard discarded events of `EMIT ASYNC INTO` that it had not delivered, because their target Stream or Queue was dropped"
+  fields { name: "shard_id" type: TYPE_STRING }
+  fields { name: "target_type" type: TYPE_STRING note: "`STREAM` or `QUEUE`" }
+  fields { name: "target_schema" type: TYPE_STRING }
+  fields { name: "target_name" type: TYPE_STRING }
+  fields { name: "cause" type: TYPE_STRING note: "`target_dropped`" }
+}
+events {
   name: "audit"
   level: LEVEL_INFO
   message: "statement audited"

@@ -305,6 +305,61 @@ kinds {
   encodings: "tenant"
   class: KEY_CLASS_DATA
 }
+kinds {
+  name: "outbox_meta"
+  tag: "1f"
+  parts: "tenant ID (no tenant for the Global Shard and for the state of the shard)"
+  parts: "unspecified parts"
+  value: "The counts of the events that a sender holds for delivery, one entry of the order of delivery of a group, or the state of the delivery on the shard"
+  description: "The order and the counts of the events of `EMIT ASYNC INTO` that a sender tenant on the shard holds and has not delivered yet, and the state of the delivery of the shard"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "outbox_payload"
+  tag: "20"
+  parts: "emit hour"
+  parts: "sender tenant ID (no tenant for the Global Shard)"
+  parts: "unspecified parts"
+  value: "The event, with its columns, its headers, and the catalog version at the emit"
+  description: "One event of `EMIT ASYNC INTO` that a sender holds for delivery, under the hour in which it was emitted, so that the events of an hour are one range"
+  encodings: "uint"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "inbox_dedup"
+  tag: "21"
+  parts: "receiver tenant ID (no tenant for a global Stream or Queue)"
+  parts: "unspecified parts"
+  value: "The commit time of the store of an event, or the position up to which the events of a sender shard are dropped"
+  description: "The events of `EMIT ASYNC INTO` that a receiver tenant stored and whose sender has not removed them yet, and the cutoffs of `DROP OUTBOX`"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "retired_dedup"
+  tag: "22"
+  parts: "retire hour"
+  parts: "receiver tenant ID (no tenant for a global Stream or Queue)"
+  parts: "unspecified parts"
+  value: "The commit time of the store of the event"
+  description: "The events of `EMIT ASYNC INTO` that a receiver tenant stored and whose sender removed them, under the hour of the removal, so that the records of an hour are one range"
+  encodings: "uint"
+  encodings: "tenant"
+  encodings: "opaque"
+  class: KEY_CLASS_DATA
+}
+kinds {
+  name: "control_state"
+  tag: "23"
+  value: "The state of the operational controls of the instance, such as whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`"
+  description: "The state of the operational controls of the instance. The instance has at most one key of this kind. No key means that no control is set"
+  class: KEY_CLASS_CATALOG
+}
 retired: "reclaim"
 retired: "columnar_tombstone"
 retired: "columnar_seq"

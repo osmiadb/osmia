@@ -69,6 +69,7 @@ func definedEvents(t *testing.T) map[string]logEvent {
 		{events.UpgradeFinalized(0, 0), events.UpgradeFinalized(0, 0)},
 		{events.JobStateChanged("", "", ""), events.JobStateChanged("", "", "")},
 		{events.JobFailed("", ""), events.JobFailed("", "")},
+		{events.OutboxEventDiscarded("", "", "", "", ""), events.OutboxEventDiscarded("", "", "", "", "")},
 		{events.Audit("", nil, nil, nil, nil, ""), events.Audit("", nil, &s, &s, &s, "")},
 	}
 	keys := func(r events.Record) []string {

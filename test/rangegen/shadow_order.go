@@ -42,6 +42,14 @@ type orderScanRes struct {
 	lookahead, cutoffRow, pastStopRow *ShadowRow
 }
 
+// sparse reports whether n candidates are fewer than one in
+// sparseOrderDenom of the row IDs that the tenant has used, for a scan
+// whose caller drops no row of the bitmap of WHERE.
+func (s *orderShadow) sparse(n int) bool {
+	used := int(s.db.Table(s.ten, s.t.Name).NextRowID) - 1
+	return !s.req.residual && used > 0 && n <= (used-1)/sparseOrderDenom
+}
+
 // orderPhase is a phase of the walk of the 0x00 entries of the first ORDER
 // BY column: the NULL value, or the values in the bounds.
 type orderPhase struct {
@@ -120,8 +128,7 @@ func shadowOrderScan(db *ShadowDB, ten string, sp *ScanPlan, req orderScanReq, r
 
 	if split.rem != nil {
 		card := len(whereIDs)
-		used := int(db.Table(ten, t.Name).NextRowID) - 1
-		if card <= smallCandidateLimit() || !req.residual && used > 0 && card <= (used-1)/sparseOrderDenom {
+		if card <= smallCandidateLimit() || s.sparse(card) {
 			s.topK(whereIDs, nil)
 			s.finish()
 			return s.res
@@ -549,6 +556,8 @@ func (s *orderShadow) process(g *group) {
 		}
 		s.run(g, rows, true)
 	case s.t.IsPKCol(s.keys[0].Col) && !s.t.KeyLeads(s.keys[0].Col) && s.req.pageSize > 0:
+		s.topK(g.ids, g)
+	case s.req.want > 0 && s.sparse(len(g.ids)):
 		s.topK(g.ids, g)
 	default:
 		s.walkPK(g)

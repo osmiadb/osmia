@@ -932,6 +932,7 @@ func (r *replica) waitLocked(ctx context.Context) error {
 	ch := r.changed
 	r.c.mu.Unlock()
 	defer r.c.mu.Lock()
+	//detcheck:allow the wait ends at the next change of the replica or at the end of ctx, and either end lets the caller check its state again
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -986,6 +987,7 @@ func (r *replica) ReadLSN(ctx context.Context) (logentry.LSN, error) {
 	r.kick()
 	r.c.mu.Unlock()
 	defer r.c.mu.Lock()
+	//detcheck:allow the read waits for its round of heartbeats or for the end of ctx, and either end answers the read
 	select {
 	case <-ctx.Done():
 		return 0, fmt.Errorf("confirm the leadership for a read: %w", ctx.Err())

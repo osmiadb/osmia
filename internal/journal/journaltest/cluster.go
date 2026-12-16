@@ -393,6 +393,7 @@ func (c *Cluster) WaitUntil(ctx context.Context, cond func() bool) error {
 		c.mu.Lock()
 		ch := c.stepped
 		c.mu.Unlock()
+		//detcheck:allow the wait ends at the next step or at the end of ctx, and either end checks cond again
 		select {
 		case <-ctx.Done():
 			if cond() {

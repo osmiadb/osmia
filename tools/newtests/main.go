@@ -1,14 +1,16 @@
-// Command newtests lists the Test functions that a change adds: the
-// top-level Test functions that the tree after the change has and the tree
-// before the change does not, in each package.
+// Command newtests lists the tests that a change adds: the top-level Test
+// and Fuzz functions that the tree after the change has and the tree before
+// the change does not, in each package.
 //
 // It reads the _test.go files of each directory of both trees. A file counts
 // when the release build or the test-only build (the build tag osmiatest)
 // of the host includes it. A Test function is a function of a file with no
 // receiver, whose name is Test or starts with Test and a character that is
 // not a lower-case letter, and whose one parameter is a *T, as go test finds
-// it. A test is added when the same directory of the tree before the change
-// had no Test function of the same name. So a test that a change renames,
+// it. A Fuzz function is the same with the name Fuzz and a *F. go test -run
+// runs the seed corpus of a Fuzz function that it selects. A test is added
+// when the same directory of the tree before the change had no test of the
+// same name. So a test that a change renames,
 // or moves to another directory, is added, and a test whose body changes is
 // not.
 //
@@ -168,7 +170,11 @@ func inBuild(contexts []build.Context, dir, name string) (bool, error) {
 	return false, nil
 }
 
-// testFuncs returns the names of the Test functions of the file.
+// targets are the prefixes of the names of the tests, with the name of the
+// type of the parameter of each.
+var targets = []struct{ prefix, param string }{{"Test", "T"}, {"Fuzz", "F"}}
+
+// testFuncs returns the names of the Test and Fuzz functions of the file.
 func testFuncs(file string) ([]string, error) {
 	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
 	if err != nil {
@@ -177,18 +183,22 @@ func testFuncs(file string) ([]string, error) {
 	var names []string
 	for _, d := range f.Decls {
 		fn, ok := d.(*ast.FuncDecl)
-		if !ok || fn.Recv != nil || !isTestName(fn.Name.Name) || !hasTParam(fn) {
+		if !ok || fn.Recv != nil {
 			continue
 		}
-		names = append(names, fn.Name.Name)
+		for _, tg := range targets {
+			if isTestName(fn.Name.Name, tg.prefix) && hasParam(fn, tg.param) {
+				names = append(names, fn.Name.Name)
+			}
+		}
 	}
 	return names, nil
 }
 
-// isTestName reports whether name is the name of a Test function: Test, or
-// Test and a character that is not a lower-case letter.
-func isTestName(name string) bool {
-	rest, ok := strings.CutPrefix(name, "Test")
+// isTestName reports whether name is the name of a test with the prefix:
+// the prefix, or the prefix and a character that is not a lower-case letter.
+func isTestName(name, prefix string) bool {
+	rest, ok := strings.CutPrefix(name, prefix)
 	if !ok {
 		return false
 	}
@@ -199,10 +209,10 @@ func isTestName(name string) bool {
 	return !unicode.IsLower(r)
 }
 
-// hasTParam reports whether fn has one parameter of the type *T or *x.T,
-// and no result. go test does not know how the file names the package
-// testing, and checks the same.
-func hasTParam(fn *ast.FuncDecl) bool {
+// hasParam reports whether fn has one parameter of the type *<param> or
+// *x.<param>, and no result. go test does not know how the file names the
+// package testing, and checks the same.
+func hasParam(fn *ast.FuncDecl, param string) bool {
 	params := fn.Type.Params.List
 	if fn.Type.Results != nil && len(fn.Type.Results.List) > 0 || len(params) != 1 || len(params[0].Names) > 1 {
 		return false
@@ -213,9 +223,9 @@ func hasTParam(fn *ast.FuncDecl) bool {
 	}
 	switch x := ptr.X.(type) {
 	case *ast.Ident:
-		return x.Name == "T"
+		return x.Name == param
 	case *ast.SelectorExpr:
-		return x.Sel.Name == "T"
+		return x.Sel.Name == param
 	}
 	return false
 }

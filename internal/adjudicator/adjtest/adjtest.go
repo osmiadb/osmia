@@ -116,6 +116,7 @@ func (c *WindowController) hit(ctx context.Context, win Window) {
 	c.mu.Unlock()
 
 	close(p.entered)
+	//detcheck:allow the gate holds the worker until the test releases it or ctx ends, and either end lets the worker go on
 	select {
 	case <-p.release:
 	case <-ctx.Done():
@@ -133,6 +134,7 @@ type PendingCommit struct {
 func (c *WindowController) StartCommit(ctx context.Context, workerID string, fn func(context.Context) (commitrequest.Answer, error)) *PendingCommit {
 	p := &PendingCommit{done: make(chan struct{})}
 	tagged := c.Tag(ctx, workerID)
+	//detcheck:allow the commit runs beside the test, which waits for it with Done
 	go func() {
 		defer close(p.done)
 		p.ans, p.err = fn(tagged)

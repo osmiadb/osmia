@@ -164,7 +164,6 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps)) *testSer
 	ts := newTestService(d)
 	hs := newHTTPServer(d, reg, st, db, ts)
 	served := make(chan error, 1)
-	//testcheck:allow startTestServer runs only inside a testing/synctest bubble
 	go func() { served <- hs.Serve(ln) }()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -188,7 +187,6 @@ func startTestServerWith(t *testing.T, baseFS vfs.FS, edit func(*Deps)) *testSer
 	db.leader.Store(lead)
 
 	done := make(chan error, 1)
-	//testcheck:allow startTestServer runs only inside a testing/synctest bubble
 	go func() {
 		err := serve(ctx, d, st, hs, ln, served, n.Failed(), lead.StopWaiting)
 		if cerr := n.Close(context.WithoutCancel(ctx), err == nil); cerr != nil {

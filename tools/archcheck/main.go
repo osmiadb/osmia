@@ -15,10 +15,22 @@
 //   - components: named architectural subtrees with an explicit allowlist of
 //     other components they may import. Components that belong to one of the
 //     four responsibilities (Query Processor, Adjudicator, Journal, Storage)
-//     never import components of another responsibility.
+//     never import components of another responsibility. Under
+//     internal/format, internal/queryprocessor/types, and
+//     internal/storage/kv/internal, each package is a component of its own,
+//     so the imports among these leaf packages form an explicit acyclic
+//     graph, and a new package there needs a rule of its own.
+//
+// The test files of a package of internal/ may import what the package may
+// import, the test-only helpers, and the components that the MayTestUse of
+// its component lists, such as a white-box test that runs the component with
+// other components. The tests of another component never import
+// internal/server or internal/cli.
 //
 // Outside internal/, archcheck also checks that production code under cmd/
-// imports no test-only helper, that test/conformance stays black-box, that
+// imports no test-only helper, that cmd/osmia imports only the server, the
+// command line, the packages that start the process, and the generated
+// definitions, that test/conformance stays black-box, that
 // test/boundary depends only on the Journal boundary and its test helpers,
 // and that the data and the SQL model of test/harness stay independent of
 // the code that they check: test/harness/history imports only the API, the
@@ -26,9 +38,11 @@
 // imports only those, test/harness/history, the syntax, the catalog, and the
 // types of SQL, and none of the binder, the planner, the executor, the
 // access layer, the Adjudicator, the node, or the server; and that the
-// checks of test/harness (test/harness/check) import none of the binder, the
-// planner, the executor, the Adjudicator, the node, or the server that run a
-// live server, and not the harness that runs one (test/harness).
+// checks of test/harness (test/harness/check) import only the packages of
+// internal/ of an explicit list, which holds none of the Query Processor, the
+// binder, the planner, the executor, the Adjudicator, the node, or the
+// server that run a live server, and not the harness that runs one
+// (test/harness).
 //
 // archcheck inspects both the release build and the osmiatest build:
 //
@@ -76,14 +90,27 @@ const (
 // Component defines the dependency boundary of a package subtree under
 // internal/. Packages owned by the component may import each other, foundation
 // packages, internal/gen/..., and packages owned by components in MayUse.
+// Their test files may also import the test-only helpers and the packages
+// owned by components in MayTestUse, such as a white-box test that runs the
+// component with other components.
 type Component struct {
 	Responsibility Responsibility
 	MayUse         []string
+	MayTestUse     []string
 }
 
+// upperComponents are the components at the top of the layers. Only their
+// own tests import them.
+var upperComponents = []string{"cli", "server"}
+
 // Rules holds the architectural classification and allowed component edges.
+//
+// A package under a directory of LeafTrees belongs only to a component of its
+// own path: a new package there has no rule until it gets one. Elsewhere, a
+// package belongs to the component of its nearest registered ancestor.
 type Rules struct {
 	GroupingDirs []string
+	LeafTrees    []string
 	Foundation   []string
 	Components   map[string]Component
 }
@@ -95,6 +122,11 @@ var defaultRules = Rules{
 		"process",
 		"storage",
 		"testkit",
+	},
+	LeafTrees: []string{
+		"format",
+		"queryprocessor/types",
+		"storage/kv/internal",
 	},
 	Foundation: []string{
 		"background",
@@ -119,9 +151,15 @@ var defaultRules = Rules{
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/exec",
 				"queryprocessor/types",
-				"format",
 				"process/config",
 				"process/halt",
+				"format/logentry",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/numeric",
+				"queryprocessor/types/tenant",
+				"queryprocessor/types/timeval",
+				"queryprocessor/types/uuidvalue",
 			},
 		},
 		"cli": {
@@ -129,6 +167,12 @@ var defaultRules = Rules{
 				"queryprocessor/sql/bind",
 				"queryprocessor/sql/syntax",
 				"queryprocessor/types",
+				"queryprocessor/types/cast",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/numeric",
+				"queryprocessor/types/timeval",
+				"queryprocessor/types/uuidvalue",
 			},
 		},
 		"node": {
@@ -147,13 +191,24 @@ var defaultRules = Rules{
 				"storage/stream",
 				"storage/columnar",
 				"commitrequest",
-				"format",
 				"process/halt",
+				"format/colpart",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
+				"format/shardmap",
+				"queryprocessor/types/tenant",
+			},
+			MayTestUse: []string{
+				"queryprocessor/sql/bind",
+				"queryprocessor/sql/exec",
+				"queryprocessor/sql/syntax",
 			},
 		},
 		"process/config": {},
 		"process/halt": {
-			MayUse: []string{"format"},
+			MayUse:     []string{"format/logentry"},
+			MayTestUse: []string{"journal"},
 		},
 		"queryprocessor": {
 			Responsibility: QueryProcessor,
@@ -169,7 +224,24 @@ var defaultRules = Rules{
 				"queryprocessor/account",
 				"queryprocessor/types",
 				"commitrequest",
-				"format",
+				"format/colpart",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
+				"format/shardmap",
+				"queryprocessor/types/tenant",
+			},
+			MayTestUse: []string{
+				"adjudicator",
+				"journal",
+				"journal/commitlog",
+				"journal/mem",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/sketch",
+				"queryprocessor/types/timeval",
+				"storage/kv",
+				"storage/statemachine",
 			},
 		},
 		"queryprocessor/sql/exec": {
@@ -187,7 +259,13 @@ var defaultRules = Rules{
 				"queryprocessor/account",
 				"queryprocessor/types",
 				"commitrequest",
-				"format",
+				"format/colpart",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/tenant",
+				"queryprocessor/types/timeval",
 			},
 		},
 		"queryprocessor/sql/sysview": {
@@ -197,7 +275,13 @@ var defaultRules = Rules{
 				"queryprocessor/catalog",
 				"queryprocessor/account",
 				"queryprocessor/types",
-				"format",
+				"format/keyspace",
+				"queryprocessor/types/tenant",
+				"queryprocessor/types/timeval",
+			},
+			MayTestUse: []string{
+				"format/keyspace/bitmap",
+				"queryprocessor/txn",
 			},
 		},
 		"queryprocessor/access": {
@@ -209,7 +293,14 @@ var defaultRules = Rules{
 				"queryprocessor/account",
 				"queryprocessor/types",
 				"commitrequest",
-				"format",
+				"format/colpart",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/tenant",
+				"queryprocessor/types/timeval",
 			},
 		},
 		"queryprocessor/txn": {
@@ -219,7 +310,11 @@ var defaultRules = Rules{
 				"queryprocessor/account",
 				"queryprocessor/types",
 				"commitrequest",
-				"format",
+				"format/colpart",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
+				"queryprocessor/types/tenant",
 			},
 		},
 		"queryprocessor/ddl": {
@@ -228,8 +323,9 @@ var defaultRules = Rules{
 				"queryprocessor/catalog",
 				"queryprocessor/account",
 				"queryprocessor/types",
-				"format",
+				"format/keyspace",
 			},
+			MayTestUse: []string{"queryprocessor/types/tenant"},
 		},
 		"queryprocessor/sql/plan": {
 			Responsibility: QueryProcessor,
@@ -239,14 +335,16 @@ var defaultRules = Rules{
 				"queryprocessor/scanplan",
 				"queryprocessor/catalog",
 				"queryprocessor/types",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/timeval",
 			},
+			MayTestUse: []string{"queryprocessor/types/tenant"},
 		},
 		"queryprocessor/scanplan": {
 			Responsibility: QueryProcessor,
 			MayUse: []string{
 				"queryprocessor/catalog",
 				"queryprocessor/types",
-				"format",
 			},
 		},
 		"queryprocessor/sql/bind": {
@@ -257,7 +355,14 @@ var defaultRules = Rules{
 				"queryprocessor/catalog",
 				"queryprocessor/account",
 				"queryprocessor/types",
-				"format",
+				"format/colpart",
+				"queryprocessor/types/cast",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/numeric",
+				"queryprocessor/types/sketch",
+				"queryprocessor/types/tenant",
+				"queryprocessor/types/timeval",
 			},
 		},
 		"queryprocessor/sql/ddlsettings": {
@@ -266,6 +371,7 @@ var defaultRules = Rules{
 				"queryprocessor/sql/syntax",
 				"queryprocessor/catalog",
 				"queryprocessor/types",
+				"queryprocessor/types/timeval",
 			},
 		},
 		"queryprocessor/sql/syntax": {
@@ -273,13 +379,73 @@ var defaultRules = Rules{
 		},
 		"queryprocessor/catalog": {
 			Responsibility: QueryProcessor,
-			MayUse:         []string{"queryprocessor/types", "format"},
+			MayUse: []string{
+				"queryprocessor/types",
+				"format/keyspace",
+				"format/logentry",
+				"queryprocessor/types/tenant",
+			},
+			MayTestUse: []string{
+				"storage/kv",
+				"storage/statemachine",
+			},
 		},
 		"queryprocessor/account": {
 			Responsibility: QueryProcessor,
-			MayUse:         []string{"queryprocessor/types"},
+			MayUse: []string{
+				"queryprocessor/types",
+				"queryprocessor/types/tenant",
+			},
 		},
 		"queryprocessor/types": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/timeval",
+			},
+		},
+		"queryprocessor/types/cast": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/types",
+				"queryprocessor/types/decimal",
+				"queryprocessor/types/jsonvalue",
+				"queryprocessor/types/numeric",
+				"queryprocessor/types/timeval",
+				"queryprocessor/types/uuidvalue",
+			},
+		},
+		"queryprocessor/types/decimal": {
+			Responsibility: QueryProcessor,
+		},
+		"queryprocessor/types/jsonvalue": {
+			Responsibility: QueryProcessor,
+		},
+		"queryprocessor/types/numeric": {
+			Responsibility: QueryProcessor,
+			MayUse:         []string{"queryprocessor/types/decimal"},
+		},
+		"queryprocessor/types/sketch": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/types",
+				"queryprocessor/types/jsonvalue",
+			},
+			MayTestUse: []string{"queryprocessor/types/decimal"},
+		},
+		"queryprocessor/types/tenant": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/types",
+				"queryprocessor/types/numeric",
+				"queryprocessor/types/uuidvalue",
+			},
+		},
+		"queryprocessor/types/timeval": {
+			Responsibility: QueryProcessor,
+		},
+		"queryprocessor/types/uuidvalue": {
 			Responsibility: QueryProcessor,
 		},
 		"adjudicator": {
@@ -288,7 +454,9 @@ var defaultRules = Rules{
 				"adjudicator/internal/ring",
 				"adjudicator/internal/kvcache",
 				"commitrequest",
-				"format",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
 			},
 		},
 		"adjudicator/internal/ring": {
@@ -296,19 +464,29 @@ var defaultRules = Rules{
 		},
 		"adjudicator/internal/kvcache": {
 			Responsibility: Adjudicator,
-			MayUse:         []string{"commitrequest", "format"},
+			MayUse: []string{
+				"commitrequest",
+				"format/keyspace",
+				"format/logentry",
+			},
 		},
 		"journal": {
 			Responsibility: Journal,
-			MayUse:         []string{"format"},
+			MayUse:         []string{"format/logentry"},
 		},
 		"journal/commitlog": {
 			Responsibility: Journal,
-			MayUse:         []string{"journal", "format"},
+			MayUse: []string{
+				"journal",
+				"format/logentry",
+			},
 		},
 		"journal/mem": {
 			Responsibility: Journal,
-			MayUse:         []string{"journal", "format"},
+			MayUse: []string{
+				"journal",
+				"format/logentry",
+			},
 		},
 		"storage/statemachine": {
 			Responsibility: Storage,
@@ -316,28 +494,131 @@ var defaultRules = Rules{
 				"storage/kv",
 				"storage/stream",
 				"storage/columnar",
-				"format",
+				"format/colpart",
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
 			},
 		},
 		"storage/kv": {
 			Responsibility: Storage,
-			MayUse:         []string{"storage/internal"},
+			MayUse: []string{
+				"storage/kv/internal/base",
+				"storage/kv/internal/engine",
+				"storage/kv/internal/manifest",
+				"storage/kv/internal/memtable",
+			},
+			MayTestUse: []string{
+				"format/keyspace",
+				"format/keyspace/bitmap",
+			},
+		},
+		"storage/kv/internal/base": {
+			Responsibility: Storage,
+		},
+		"storage/kv/internal/block": {
+			Responsibility: Storage,
+			MayUse:         []string{"storage/kv/internal/base"},
+		},
+		"storage/kv/internal/cache": {
+			Responsibility: Storage,
+			MayUse: []string{
+				"storage/kv/internal/base",
+				"storage/kv/internal/disk",
+			},
+		},
+		"storage/kv/internal/datafile": {
+			Responsibility: Storage,
+			MayUse: []string{
+				"storage/internal",
+				"storage/kv/internal/base",
+				"storage/kv/internal/block",
+				"storage/kv/internal/cache",
+				"storage/kv/internal/disk",
+			},
+		},
+		"storage/kv/internal/disk": {
+			Responsibility: Storage,
+		},
+		"storage/kv/internal/engine": {
+			Responsibility: Storage,
+			MayUse: []string{
+				"storage/kv/internal/base",
+				"storage/kv/internal/cache",
+				"storage/kv/internal/datafile",
+				"storage/kv/internal/disk",
+				"storage/kv/internal/manifest",
+				"storage/kv/internal/memtable",
+				"storage/kv/internal/valuefile",
+			},
+			MayTestUse: []string{"storage/kv"},
+		},
+		"storage/kv/internal/manifest": {
+			Responsibility: Storage,
+			MayUse: []string{
+				"storage/kv/internal/base",
+				"storage/kv/internal/block",
+				"storage/kv/internal/disk",
+			},
+		},
+		"storage/kv/internal/memtable": {
+			Responsibility: Storage,
+			MayUse:         []string{"storage/kv/internal/base"},
+			MayTestUse: []string{
+				"storage/kv/internal/block",
+				"storage/kv/internal/cache",
+				"storage/kv/internal/datafile",
+				"storage/kv/internal/disk",
+			},
+		},
+		"storage/kv/internal/valuefile": {
+			Responsibility: Storage,
+			MayUse: []string{
+				"storage/kv/internal/base",
+				"storage/kv/internal/block",
+				"storage/kv/internal/disk",
+			},
 		},
 		"storage/stream": {
 			Responsibility: Storage,
-			MayUse:         []string{"storage/internal", "format"},
+			MayUse: []string{
+				"storage/internal",
+				"format/keyspace/bitmap",
+				"format/logentry",
+			},
 		},
 		"storage/columnar": {
 			Responsibility: Storage,
-			MayUse:         []string{"storage/internal", "format"},
+			MayUse: []string{
+				"storage/internal",
+				"format/colpart",
+			},
 		},
 		"storage/internal": {
 			Responsibility: Storage,
 		},
 		"commitrequest": {
-			MayUse: []string{"format"},
+			MayUse: []string{
+				"format/keyspace",
+				"format/keyspace/bitmap",
+				"format/logentry",
+			},
 		},
-		"format": {},
+		"format/colpart": {},
+		"format/keyspace": {
+			MayUse: []string{
+				"format/keyspace/bitmap",
+				"format/keyspace/internal/keyenc",
+			},
+		},
+		"format/keyspace/bitmap":          {},
+		"format/keyspace/internal/keyenc": {},
+		"format/logentry": {
+			MayTestUse: []string{"format/keyspace"},
+		},
+		"format/shardmap": {
+			MayUse: []string{"format/keyspace"},
+		},
 	},
 }
 
@@ -435,6 +716,23 @@ func validateRules(r Rules) error {
 				return fmt.Errorf("component %q (%s) MayUse references %q (%s) of another responsibility", name, comp.Responsibility, target, targetComp.Responsibility)
 			}
 		}
+		seenTest := map[string]bool{}
+		for _, target := range comp.MayTestUse {
+			switch {
+			case target == name:
+				return fmt.Errorf("component %q lists itself in MayTestUse", name)
+			case seenTest[target]:
+				return fmt.Errorf("component %q lists %q twice in MayTestUse", name, target)
+			case seenUse[target]:
+				return fmt.Errorf("component %q lists %q in both MayUse and MayTestUse", name, target)
+			case slices.Contains(upperComponents, target):
+				return fmt.Errorf("component %q MayTestUse references %q; the tests of a lower layer do not import the server or the command line", name, target)
+			}
+			seenTest[target] = true
+			if _, ok := r.Components[target]; !ok {
+				return fmt.Errorf("component %q MayTestUse references unknown component %q", name, target)
+			}
+		}
 	}
 
 	const (
@@ -482,14 +780,22 @@ type Package struct {
 	XTestImports []string
 }
 
+// list returns the packages of the module in dir and their dependencies in
+// the build with the tag.
 func list(dir, tag string) ([]Package, error) {
-	cmd := exec.Command("go", "list", "-deps", "-json=ImportPath,Imports,TestImports,XTestImports", "-tags", tag, "./...")
+	return listPackages(dir, tag, "-deps", "./...")
+}
+
+// listPackages returns the packages that go list gives for the arguments in
+// the build with the tag.
+func listPackages(dir, tag string, args ...string) ([]Package, error) {
+	cmd := exec.Command("go", slices.Concat([]string{"list", "-json=ImportPath,Imports,TestImports,XTestImports", "-tags", tag}, args)...)
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("go list -tags %q: %w: %s", tag, err, stderr.String())
+		return nil, fmt.Errorf("go list -tags %q %s: %w: %s", tag, strings.Join(args, " "), err, stderr.String())
 	}
 	var pkgs []Package
 	dec := json.NewDecoder(bytes.NewReader(out))
@@ -518,9 +824,19 @@ func check(r Rules, pkgs []Package) []string {
 				if !ok {
 					continue
 				}
-				if isTestOnly(to) {
+				switch {
+				case isTestOnly(to):
 					findings = append(findings, fmt.Sprintf("%s imports internal/%s, which only test files use", pkgName, to))
+				case isUnder(p.ImportPath, "cmd/osmia") && !osmiaAllowedInternal(to):
+					findings = append(findings, fmt.Sprintf("%s imports internal/%s; %s", pkgName, to, osmiaPolicy))
 				}
+			}
+			if isUnder(p.ImportPath, "cmd/osmia") {
+				findings = append(findings, checkSuiteImports(
+					Package{ImportPath: p.ImportPath, TestImports: p.TestImports, XTestImports: p.XTestImports},
+					func(to string) bool { return osmiaAllowedInternal(to) || isTestOnly(to) },
+					osmiaPolicy+", and the test-only helpers in its tests",
+				)...)
 			}
 			continue
 		}
@@ -574,7 +890,7 @@ func check(r Rules, pkgs []Package) []string {
 		var fromComp Component
 		if !fromGen && !fromFound {
 			var compOk bool
-			fromKey, compOk = owner(r.Components, from)
+			fromKey, compOk = owner(r, from)
 			if !compOk {
 				findings = append(findings, fmt.Sprintf("internal/%s has no architecture rule: classify it in tools/archcheck", from))
 				continue
@@ -609,7 +925,7 @@ func check(r Rules, pkgs []Package) []string {
 			if isGen(to) || under(to, r.Foundation) {
 				continue
 			}
-			toKey, ok := owner(r.Components, to)
+			toKey, ok := owner(r, to)
 			if !ok || toKey == fromKey {
 				continue
 			}
@@ -623,6 +939,47 @@ func check(r Rules, pkgs []Package) []string {
 			}
 			findings = append(findings, fmt.Sprintf("internal/%s (component %s) imports internal/%s (component %s), which is not in its allowed dependencies", from, fromKey, to, toKey))
 		}
+		findings = append(findings, checkTestImports(r, p, from, fromKey)...)
+	}
+	return findings
+}
+
+// checkTestImports returns a finding for each import of the test files of
+// the package internal/<from> that the rules do not allow. The test files
+// may import what the package may import, the test-only helpers, and the
+// components of MayTestUse of the component fromKey. They do not import the
+// server or the command line from another component. fromKey is "" for a
+// generated or foundation package, whose test files import only generated,
+// foundation, and test-only packages.
+func checkTestImports(r Rules, p Package, from, fromKey string) []string {
+	var findings []string
+	seen := map[string]bool{}
+	for _, imp := range slices.Concat(p.TestImports, p.XTestImports) {
+		to, ok := strings.CutPrefix(imp, prefix)
+		if !ok || seen[to] || slices.Contains(p.Imports, imp) || slices.Contains(r.GroupingDirs, to) {
+			continue
+		}
+		seen[to] = true
+		if isTestOnly(to) || isGen(to) || under(to, r.Foundation) {
+			continue
+		}
+		toKey, ok := owner(r, to)
+		if !ok || toKey == fromKey {
+			continue
+		}
+		if fromKey == "" {
+			findings = append(findings, fmt.Sprintf("test files of internal/%s import internal/%s; the tests of generated and foundation packages use only generated, foundation, and test-only packages", from, to))
+			continue
+		}
+		if slices.Contains(upperComponents, toKey) {
+			findings = append(findings, fmt.Sprintf("test files of internal/%s (component %s) import internal/%s (component %s); the tests of a lower layer do not import the server or the command line", from, fromKey, to, toKey))
+			continue
+		}
+		comp := r.Components[fromKey]
+		if slices.Contains(comp.MayUse, toKey) || slices.Contains(comp.MayTestUse, toKey) {
+			continue
+		}
+		findings = append(findings, fmt.Sprintf("test files of internal/%s (component %s) import internal/%s (component %s), which is in neither its MayUse nor its MayTestUse", from, fromKey, to, toKey))
 	}
 	return findings
 }
@@ -671,7 +1028,8 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 // The rules of test/harness/history, test/harness/sqlmodel, and
 // test/harness/check.
 const (
-	checkPolicy          = "test/harness/check may import no internal/queryprocessor/sql/bind, internal/queryprocessor/sql/plan, internal/queryprocessor/sql/exec, internal/adjudicator, internal/node, or internal/server"
+	checkPolicy          = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
+	osmiaPolicy          = "cmd/osmia may import only internal/cli, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
 	checkModulePolicy    = "test/harness/check may import of the module only test/harness/history, test/harness/sqlmodel, and api/go/..."
 	historyPolicy        = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
 	historyModulePolicy  = "test/harness/history may import of the module only api/go/..."
@@ -706,14 +1064,69 @@ func sqlmodelAllowedModule(to string) bool {
 	return under(to, []string{"api/go", "test/harness/history"})
 }
 
+// checkInternal are the packages of internal/ that test/harness/check may
+// import, in its test files too. The checks read the histories, the commits,
+// and the layers that a run kept, with the byte formats, the catalog, the
+// access layer, and the storage that decode them, and with the model of
+// SQL. They run no live server and no code that binds, plans, and runs the
+// statements, whose defects they must see. The list holds each package by
+// its path, so that a new import is a decision of its own.
+var checkInternal = []string{
+	"dberr",
+	"environment/clock",
+	"environment/vfs",
+	"format/colpart",
+	"format/keyspace",
+	"format/keyspace/bitmap",
+	"format/logentry",
+	"format/shardmap",
+	"gen/defs/events",
+	"gen/defs/keys",
+	"gen/defs/reasons",
+	"gen/defs/serverexitcodes",
+	"gen/defs/statements",
+	"gen/internalv1",
+	"journal/commitlog",
+	"queryprocessor/access",
+	"queryprocessor/catalog",
+	"queryprocessor/sql/syntax",
+	"queryprocessor/types",
+	"queryprocessor/types/decimal",
+	"queryprocessor/types/tenant",
+	"queryprocessor/types/timeval",
+	"queryprocessor/types/typestest",
+	"queryprocessor/types/uuidvalue",
+	"storage/columnar",
+	"storage/kv",
+	"storage/statemachine",
+	"storage/stream",
+	"testkit/backgroundtest",
+	"testkit/leakcheck",
+	"testkit/testport",
+}
+
 // checkAllowedInternal reports whether test/harness/check may import
-// internal/<to>. The checks read the histories, the commits, and the layers
-// that a run kept, with the byte formats, the catalog, the access layer, and
-// the storage that decode them, and with the model of SQL; they run no live
-// server and no code that binds, plans, and runs the statements, whose
-// defects they must see.
-func checkAllowedInternal(to string) bool {
-	return !under(to, []string{"queryprocessor/sql/bind", "queryprocessor/sql/plan", "queryprocessor/sql/exec", "adjudicator", "node", "server"})
+// internal/<to>: a package of checkInternal.
+func checkAllowedInternal(to string) bool { return slices.Contains(checkInternal, to) }
+
+// osmiaInternal are the packages of internal/ outside internal/gen that the
+// command cmd/osmia may import. The command parses its flags and starts the
+// server or the command line client, so it uses no layer below them.
+var osmiaInternal = []string{
+	"cli",
+	"environment/clock",
+	"logging",
+	"process/config",
+	"process/halt",
+	"process/memlimit",
+	"server",
+	"testkit/testport",
+}
+
+// osmiaAllowedInternal reports whether cmd/osmia may import internal/<to>: a
+// package under internal/gen, or of osmiaInternal.
+func osmiaAllowedInternal(to string) bool {
+	return isGen(to) || slices.Contains(osmiaInternal, to)
 }
 
 // checkAllowedModule reports whether test/harness/check may import the
@@ -756,10 +1169,19 @@ func under(rel string, paths []string) bool {
 }
 
 // owner returns the longest registered component key that equals rel or is an
-// ancestor directory of rel.
-func owner(components map[string]Component, rel string) (string, bool) {
+// ancestor directory of rel. Under a directory of r.LeafTrees, only the key
+// rel itself owns rel.
+func owner(r Rules, rel string) (string, bool) {
+	if _, ok := r.Components[rel]; ok {
+		return rel, true
+	}
+	for _, t := range r.LeafTrees {
+		if strings.HasPrefix(rel, t+"/") {
+			return "", false
+		}
+	}
 	for p := rel; ; {
-		if _, ok := components[p]; ok {
+		if _, ok := r.Components[p]; ok {
 			return p, true
 		}
 		i := strings.LastIndexByte(p, '/')

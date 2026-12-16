@@ -433,11 +433,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # new-tests repeats the Test functions that a pull request adds, so that a
-  # test that fails only in some runs fails the change that adds it, and not
-  # a later change in the merge queue. tools/newtests lists the top-level
-  # Test functions that the merge commit has and its base does not, in each
-  # package, in both builds. A test that the change renames or moves counts
+  # new-tests repeats the tests that a pull request adds, so that a test
+  # that fails only in some runs fails the change that adds it, and not a
+  # later change in the merge queue. tools/newtests lists the top-level Test
+  # and Fuzz functions that the merge commit has and its base does not, in
+  # each package, in both builds. A Fuzz function runs its seed corpus. A test that the change renames or moves counts
   # as added. The job builds the tests of each package of the list once,
   # with the race detector, and runs only the added tests of the package
   # through tools/stress, with -cpu 1,4 and in a random order. stress starts
@@ -502,7 +502,7 @@ jobs:
           go-version-file: go.mod
           cache: false
       - id: list
-        name: List the added Test functions
+        name: List the added tests
         run: |
           set -euo pipefail
           before="$RUNNER_TEMP/base"
@@ -512,7 +512,7 @@ jobs:
           count=$(wc -l < "$RUNNER_TEMP/new-tests.tsv")
           echo "count=$count" >> "$GITHUB_OUTPUT"
           if [ "$count" -eq 0 ]; then
-            echo "the change adds no Test function" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "the change adds no test" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           {

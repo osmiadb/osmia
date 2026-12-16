@@ -13,7 +13,6 @@ import (
 // each goroutine that the time woke, such as the callback of a timer, is
 // done.
 func sleep(t *testing.T, d time.Duration) {
-	//testcheck:allow only tests in a bubble of testing/synctest call sleep, so the limit is virtual time
 	ctx, cancel := context.WithTimeout(t.Context(), d)
 	defer cancel()
 	<-ctx.Done()

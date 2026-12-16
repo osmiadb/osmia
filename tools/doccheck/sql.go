@@ -48,12 +48,9 @@ func hasOptionalClause(code string) bool {
 
 // checkSQL parses the SQL examples of the Markdown files under root. It
 // checks each statement of a fenced code block with the language sql whose
-// kind the parser parses in full. It does not check a statement that holds
-// "...", which leaves out a part, nor the syntax of a statement, which holds
-// a placeholder such as <table>, an optional clause such as [FORCE], or a
-// choice such as { A | B }. It does not
-// check a statement that begins with no keyword of a kind, such as a column
-// definition shown alone.
+// kind the parser parses in full. It does not check the statements that
+// unchecked names. It does not check a statement that begins with no keyword
+// of a kind, such as a column definition shown alone.
 func checkSQL(root string) ([]problem, error) {
 	files, err := markdownFiles(root)
 	if err != nil {
@@ -81,7 +78,7 @@ func checkSQL(root string) ([]problem, error) {
 // in the statement that the reason points to, or "" when it passes or is not
 // checked.
 func checkStatement(s statement) (string, int) {
-	if strings.Contains(s.text, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") || hasOptionalClause(s.code) {
+	if unchecked(s) {
 		return "", 0
 	}
 	_, perr := syntax.Parse(s.text)
@@ -97,6 +94,15 @@ func checkStatement(s statement) (string, int) {
 		at = s.first
 	}
 	return fmt.Sprintf("the %s example does not parse: %s", kind, perr.Error()), at
+}
+
+// unchecked reports whether the statement is not an example to parse: it
+// holds "..." outside its quotes and comments, which leaves out a part, or
+// it is the syntax of a statement, which holds a placeholder such as <table>,
+// an optional clause such as [FORCE], or a choice such as { A | B }. A "..."
+// inside a quoted string is a value of the example, which is checked.
+func unchecked(s statement) bool {
+	return strings.Contains(s.code, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") || hasOptionalClause(s.code)
 }
 
 // parsedInFull reports whether the parser parses the statements of the kind

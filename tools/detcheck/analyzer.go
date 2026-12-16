@@ -218,6 +218,9 @@ func allowLeaderCryptoRand(pkgPath string) bool {
 }
 
 func run(pass *analysis.Pass) (any, error) {
+	if isTestHelperPkg(pass.Pkg.Path()) {
+		return nil, checkHelper(pass)
+	}
 	tracked := isTrackedPkg(pass.Pkg.Path())
 	if !tracked && !isProductPkg(pass.Pkg.Path()) {
 		return nil, nil

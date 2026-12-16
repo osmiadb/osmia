@@ -393,7 +393,9 @@ func Start() error {
 	}
 	resumed := make(chan struct{})
 	ended := make(chan error, 1)
+	//detcheck:allow the connection serves the requests of the test while the server runs
 	go func() { ended <- serve(conn, resumed) }()
+	//detcheck:allow Start returns at the resume request or at the end of the connection, and either end is an answer
 	select {
 	case <-resumed:
 		return nil

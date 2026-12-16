@@ -103,6 +103,13 @@ func TestOutboxSenderSpanHoldsTheKeysOfItsSenderAlone(t *testing.T) {
 			if got := span.Contains(key); got != sender {
 				t.Errorf("the range of the sender %+v holds the key %+v: %t, want %t", src, k, got, sender)
 			}
+			hours, err := keyspace.OutboxSenderHourSpan(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := hours.Contains(key), k.Kind == keyspace.OutboxSenderHourCount && k.Group.Src == src; got != want {
+				t.Errorf("the range of the hours of the sender %+v holds the key %+v: %t, want %t", src, k, got, want)
+			}
 			if got, want := keyspace.OutboxShardMetaSpan().Contains(key), byte(k.Kind) >= 0x10; got != want {
 				t.Errorf("the range of the state of the shard holds the key %+v: %t, want %t", k, got, want)
 			}

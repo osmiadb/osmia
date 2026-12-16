@@ -125,7 +125,7 @@ func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 // the load, with its tenant ID, whose rows and events the setup wrote.
 func purgeFirstTenant(l txLoad, p *planner) []txOp {
 	tn := l.tenants[0]
-	return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}}
+	return []txOp{{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}}
 }
 
 // TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables runs a PURGE TENANT

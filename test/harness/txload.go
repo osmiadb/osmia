@@ -955,7 +955,7 @@ func (p *planner) removal(rng *rand.Rand, tn string) []history.Step {
 	name := p.tenantTables[rng.IntN(len(p.tenantTables))]
 	var steps []history.Step
 	if rng.IntN(2) == 0 {
-		steps = []history.Step{{SQL: "PURGE TENANT"}}
+		steps = []history.Step{{SQL: "PURGE TENANT FORCE"}}
 	} else {
 		steps = []history.Step{{SQL: "TRUNCATE TABLE " + name}}
 	}

@@ -772,7 +772,7 @@ func CountTxScenes(ops []history.Op, events int) Scenes {
 				}
 			case strings.HasPrefix(step.SQL, "DROP TABLE "):
 				b.ddl = true
-			case step.SQL == "PURGE TENANT":
+			case strings.HasPrefix(step.SQL, "PURGE TENANT"):
 				if tn := purgedTenant(op.Request, step); tn != "" {
 					b.purged = append(b.purged, tn)
 				}

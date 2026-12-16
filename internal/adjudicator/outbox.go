@@ -90,6 +90,13 @@ func isOutboxOp(op commitrequest.StreamOp) bool {
 	return false
 }
 
+// usesOutbox reports whether op reads or writes the state of EMIT ASYNC
+// INTO: an operation of EMIT ASYNC INTO, or a TenantPurge.
+func usesOutbox(op commitrequest.StreamOp) bool {
+	_, purge := op.(commitrequest.TenantPurge)
+	return purge || isOutboxOp(op)
+}
+
 // outboxAlone reports whether op is an operation of EMIT ASYNC INTO that
 // runs alone in its request: each one but OutboxEmit.
 func outboxAlone(op commitrequest.StreamOp) bool {
@@ -257,6 +264,12 @@ func wantOutbox(l *streamLoads, op commitrequest.StreamOp) {
 				l.wantPoint(key)
 			}
 		}
+	case commitrequest.TenantPurge:
+		tn := keyspace.ForTenant(op.TenantTypeID, op.Tenant)
+		if key, err := keyspace.OutboxSenderStatsKey(tn); err == nil {
+			l.wantPoint(key)
+		}
+		l.wantPoint(keyspace.OutboxShardStatsKey())
 	}
 }
 

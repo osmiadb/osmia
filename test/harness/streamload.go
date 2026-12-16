@@ -525,7 +525,7 @@ func (p *planner) addStreamOps(rng *rand.Rand, l *txLoad) {
 	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), burst)
 
 	tn = p.tenants[rng.IntN(len(p.tenants))]
-	purge := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT"}})}
+	purge := txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []history.Step{{SQL: "PURGE TENANT FORCE"}})}
 	w = &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, len(w.ops)/2+rng.IntN(len(w.ops)/2+1), purge)
 

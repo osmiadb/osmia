@@ -254,11 +254,11 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		return commitrequest.Request{}, err
 	}
 	if t.writes.dependsOnCatalog() {
-		tabs, _, err := objects(view, c)
+		o, err := objects(view, c)
 		if err != nil {
 			return commitrequest.Request{}, err
 		}
-		if err := t.writes.buildRanges(tabs); err != nil {
+		if err := t.writes.buildRanges(o.tables); err != nil {
 			return commitrequest.Request{}, err
 		}
 	}

@@ -99,7 +99,7 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 			cl.batchIn(t, "acme", sqlStep("TRUNCATE STREAM ev"))
 			check(stream(5, 2, at(3.5)), row("beta", beta), row("delta", delta), row("gamma", gamma))
 
-			cl.batchIn(t, "gamma", sqlStep("PURGE TENANT"))
+			cl.batchIn(t, "gamma", sqlStep("PURGE TENANT FORCE"))
 			check(stream(4, 1, at(4)), row("beta", beta), row("delta", delta))
 		},
 	})

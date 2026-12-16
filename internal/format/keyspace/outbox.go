@@ -337,6 +337,17 @@ func OutboxSenderHourKey(src Tenant, hour uint64) ([]byte, error) {
 	return binary.BigEndian.AppendUint64(key, hour), nil
 }
 
+// OutboxSenderHourSpan returns the range of the keys of the counts of the
+// live events of the sender src by the hour of their emit, in the order of
+// the hours.
+func OutboxSenderHourSpan(src Tenant) (Span, error) {
+	key, err := outboxMetaKey(src, outboxSenderHourMark)
+	if err != nil {
+		return Span{}, err
+	}
+	return prefixSpan(key), nil
+}
+
 // OutboxShardStatsKey returns the key of the counts of the shard.
 func OutboxShardStatsKey() []byte { return outboxShardKey(outboxShardStatsMark) }
 

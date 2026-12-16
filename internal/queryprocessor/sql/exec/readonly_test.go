@@ -74,13 +74,14 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 		"Seek":           func(r *ReadOnly) (bool, error) { return true, r.Seek(commitrequest.ConsumerSeek{}, "") },
 		"TruncateStream": func(r *ReadOnly) (bool, error) { r.TruncateStream(0, "", tenant.Key{}); return true, nil },
 		"TruncateQueue":  func(r *ReadOnly) (bool, error) { r.TruncateQueue(0, "", tenant.Key{}); return true, nil },
-		"PurgeStreams":   func(r *ReadOnly) (bool, error) { r.PurgeStreams(tenant.Key{}); return true, nil },
+		"PurgeStreams":   func(r *ReadOnly) (bool, error) { r.PurgeStreams(tenant.Key{}, false); return true, nil },
+		"CheckDrained":   func(r *ReadOnly) (bool, error) { return true, r.CheckDrained(tenant.Key{}) },
 	}
 	returnsError := map[string]bool{
 		"DeleteRanges": true, "CatalogBytes": true, "TenantTypes": true, "NewObjectID": true,
 		"TakeNumber": true, "RaiseCounter": true, "RaiseOnCommit": true, "Emit": true, "Trigger": true,
 		"NameReceipt": true, "Cancel": true, "CancelNamed": true, "Settle": true,
-		"TakeDeadLetters": true, "InsertDeadLetter": true, "Seek": true,
+		"TakeDeadLetters": true, "InsertDeadLetter": true, "Seek": true, "CheckDrained": true,
 	}
 	const want = "the executor wrote in a query, and a query only reads"
 	for name, write := range writes {

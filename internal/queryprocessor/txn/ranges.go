@@ -140,11 +140,11 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
-	tabs, _, err := objects(writesOver{t: t, state: t.snapshot}, t.Catalog())
+	o, err := objects(writesOver{t: t, state: t.snapshot}, t.Catalog())
 	if err != nil {
 		return err
 	}
-	ranges, err := build(r, tabs)
+	ranges, err := build(r, o.tables)
 	if err != nil {
 		return err
 	}

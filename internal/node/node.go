@@ -1408,8 +1408,12 @@ func (n *Node) sharedConflict(ctx context.Context, adj *adjudicator.Adjudicator,
 }
 
 func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	release, err := a.n.quiesceOutbox(ctx, req)
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	defer release()
 	var ans commitrequest.Answer
-	var err error
 	if len(req.SharedReads) > 0 && a.sh != a.n.global {
 		var adj *adjudicator.Adjudicator
 		if adj, err = a.sh.leading(); err == nil {
@@ -1419,6 +1423,7 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 		ans, err = a.termAdjudicator.Commit(ctx, req)
 	}
 	a.n.wakeForWork(req, ans, err)
+	a.n.invalidateOutbox(req, ans, err)
 	return ans, err
 }
 
@@ -1454,5 +1459,6 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 		ans, err = r.Alone.Commit(ctx, req)
 	}
 	r.a.n.wakeForWork(req, ans, err)
+	r.a.n.invalidateOutbox(req, ans, err)
 	return ans, err
 }

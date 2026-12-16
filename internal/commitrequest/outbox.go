@@ -302,15 +302,53 @@ const (
 	OutboxPartialSweepHours = 20
 )
 
-// TenantPurge removes the state of the tenant TenantTypeID and Tenant of
-// the shard for PURGE TENANT: its events, the state of its Consumers, its
-// outbox, and the records of the events that it received. With
-// RequireDrained, the request fails when the tenant has events that are not
-// finished.
+// TenantPurge removes the state of EMIT ASYNC INTO of the tenant
+// TenantTypeID and Tenant of the shard for PURGE TENANT: its outbox, as a
+// sender, and the records of the events that it received. The
+// StreamPurgeTenant operations that follow it remove the events of the
+// tenant in each Stream and Queue of its tenant type, with the state of
+// their Consumers. With RequireDrained, the request fails with
+// TENANT_NOT_DRAINED when the tenant has events that are not finished, as
+// TenantDrain counts them: in the Consumers and the Queues of its tenant
+// type, in the Streams and the Queues of those StreamPurgeTenant
+// operations, and in its outbox.
 type TenantPurge struct {
 	TenantTypeID   uint64
 	Tenant         string
 	RequireDrained bool
+}
+
+// TenantDrain counts the events of a tenant that are not finished, in the
+// kinds that PURGE TENANT checks in this order: the events that wait for a
+// Consumer or a Queue or are in process, the events in a DLQ, the events
+// that are not visible yet, and the events of EMIT ASYNC INTO that the
+// outbox holds.
+type TenantDrain struct {
+	Pending, DLQ, Scheduled, Outbox uint64
+}
+
+// The values of the metadata pendingCategory of TENANT_NOT_DRAINED.
+const (
+	DrainPending   = "pending"
+	DrainDLQ       = "dlq"
+	DrainScheduled = "scheduled"
+	DrainOutbox    = "outbox"
+)
+
+// Undrained returns the first kind of d that has events, and its count.
+// drained is true when no kind has an event.
+func (d TenantDrain) Undrained() (category string, count uint64, drained bool) {
+	switch {
+	case d.Pending > 0:
+		return DrainPending, d.Pending, false
+	case d.DLQ > 0:
+		return DrainDLQ, d.DLQ, false
+	case d.Scheduled > 0:
+		return DrainScheduled, d.Scheduled, false
+	case d.Outbox > 0:
+		return DrainOutbox, d.Outbox, false
+	}
+	return "", 0, true
 }
 
 func (OutboxEmit) isStreamOp()               {}

@@ -311,8 +311,12 @@ type TruncateTable struct {
 	Table Table
 }
 
-// PurgeTenant is a PURGE TENANT of the tenant of the request.
-type PurgeTenant struct{}
+// PurgeTenant is a PURGE TENANT of the tenant of the request. Force is
+// true for PURGE TENANT FORCE, which removes the tenant with the events that
+// are not finished.
+type PurgeTenant struct {
+	Force bool
+}
 
 // CreateTable is a CREATE TABLE of a table whose name no object has.
 type CreateTable struct {

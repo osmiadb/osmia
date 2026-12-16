@@ -10,7 +10,9 @@ import (
 // the port of the defects, also in a server process. Each one breaks one
 // promise of the node, so that a test shows that a check reports the break.
 // The release build has none of them. The switch defectAlterRewritesRows
-// and its scan of the rows are only in the test-only build.
+// and its scan of the rows are only in the test-only build. The code of
+// another switch whose break takes more than one line is only in the
+// test-only build too, and the release build has a stub in its place.
 const (
 	// defectSyncFromDiffSkipsDroppedSpans makes a sync of the catalog by the
 	// difference of two catalogs leave out the range deletions of the
@@ -46,6 +48,13 @@ const (
 	// history of the writes of the SHARED tables and the catalog changes of
 	// the CatalogSyncer from before the snapshot.
 	defectNodeKeepsStaleState = "node_keeps_stale_state_on_snapshot"
+	// defectReordersGroupEvents makes a send of the outbox send the events
+	// that it read of a group in the reverse order of the group.
+	defectReordersGroupEvents = "outbox_reorders_group_events"
+	// defectSkipsHLCAdvance makes a send of the outbox not ask the receiver
+	// for a commit time after the commit times of its events. The
+	// Adjudicator then stores such events with the same switch.
+	defectSkipsHLCAdvance = "outbox_skips_hlc_advance"
 )
 
 // sealCount counts the seals of the process, for the defect

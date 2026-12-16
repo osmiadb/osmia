@@ -4,6 +4,7 @@ package node
 
 import (
 	"bytes"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -70,4 +71,11 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 		}
 	}
 	return out, nil
+}
+
+// reverseBatch puts the entries and the events of b in the reverse order of
+// their group, as a send with defectReordersGroupEvents does.
+func reverseBatch(b *outboxBatch) {
+	slices.Reverse(b.entries)
+	slices.Reverse(b.events)
 }

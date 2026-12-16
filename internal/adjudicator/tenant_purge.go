@@ -77,7 +77,7 @@ func (r *streamRun) tenantPurge(p commitrequest.TenantPurge, streams []logentry.
 			return err
 		}
 	}
-	if r.purgeSender(tn) {
+	if r.purgeSender(tn) && !defectOn(defectPurgeKeepsDedup) {
 		r.purgeReceiver(tn)
 	}
 	return nil

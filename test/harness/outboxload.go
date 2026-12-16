@@ -64,8 +64,17 @@ import (
 //     (testports.OutboxUpkeepQuiet), and records that the background work
 //     had ended (check.ConsumeOutboxSettled).
 //
-// With a kill, the drive then ends the server with SIGKILL. The next life
-// starts the server with the clock later, and reads every table of the load.
+// The run of the faults runs the drive in two more ways. With a kill
+// (outboxKillSteps), the drive then holds the send of an event after the
+// receiver stored it and before the sender removes it
+// (testports.OutboxAckHold), and ends the server with SIGKILL. With a jump
+// of the clock (outboxClockSteps), the drive sends events between the
+// tenant types, moves the clock back by outboxClockBack, sends events while
+// the clock is behind the leader time, and then moves the clock forward by
+// outboxSweepStep at a time up to outboxSweepAdvance past the leader time,
+// and waits after each move as after the move of the sweeps. The next life
+// starts the server with the clock later, waits until the outboxes hold no
+// event, and reads every table of the load.
 
 // The tenants of the run of the outboxes: obA and the first tenant of
 // obBase and a number on another shard (obOther) are tenants of h_tenant,
@@ -138,15 +147,32 @@ const (
 // streamOutboxDrive is the stream of the random numbers of the drive.
 const streamOutboxDrive = streamConsumerWorkers + 4<<16
 
-// outboxFault is the fault of a run of the outboxes.
-type outboxFault int
-
+// outboxClockBack is the jump back of the clock of the run of the outboxes
+// with a jump of the clock, and outboxSweepStep the move of the clock by
+// which that run then moves it forward.
 const (
-	// outboxNone injects no fault.
-	outboxNone outboxFault = iota
-	// outboxKill ends the first life with SIGKILL after the drive.
-	outboxKill
+	outboxClockBack = 10 * time.Minute
+	outboxSweepStep = time.Hour
 )
+
+// outboxStep is a step of the drive of a run of the outboxes.
+type outboxStep = func(*outboxDrive, context.Context) error
+
+// outboxSteps are the steps of the drive of the run of the outboxes with no
+// fault, outboxKillSteps those of the run with a kill, and outboxClockSteps
+// those of the run with a jump of the clock.
+var (
+	outboxSteps = []outboxStep{
+		(*outboxDrive).refusals, (*outboxDrive).basic, (*outboxDrive).commitSteps, (*outboxDrive).paused, (*outboxDrive).fenced,
+		(*outboxDrive).full, (*outboxDrive).drops, (*outboxDrive).targetDropped, (*outboxDrive).purges, (*outboxDrive).sweeps,
+	}
+	outboxKillSteps  = append(slices.Clip(outboxSteps), (*outboxDrive).killInDelivery)
+	outboxClockSteps = []outboxStep{(*outboxDrive).basic, (*outboxDrive).clockBack, (*outboxDrive).steppedSweeps}
+)
+
+// outboxClockScenes are the scenes that each run of the outboxes with a
+// jump of the clock reaches.
+var outboxClockScenes = []string{check.SceneOutboxClockBack, check.SceneOutboxRetiredSwept, check.SceneOutboxPayloadSwept, check.SceneOutboxSettled}
 
 // OutboxRefusalSceneNames are the refusals of the requests of the outboxes.
 var OutboxRefusalSceneNames = []string{
@@ -160,45 +186,54 @@ func OutboxRun(ctx context.Context, root string, s Seed, defects []string) (*Res
 	if !testport.Enabled {
 		return nil, errors.New("a run of the outboxes moves the clock of the server, which needs the test-only build; run the tests with -tags osmiatest")
 	}
-	res, _, err := runServerFault(ctx, root, outboxRun(s, outboxNone, defects))
+	res, _, err := runServerFault(ctx, root, outboxRun(s, outboxSteps, defects))
 	return res, err
 }
 
-// outboxFaultRun returns the run of the outboxes with the fault kind.
-func outboxFaultRun(kind outboxFault) func(context.Context, string, Seed, []string) (*Result, int, error) {
+// outboxFaultRun returns the run of the outboxes whose drive runs steps.
+func outboxFaultRun(steps []outboxStep) func(context.Context, string, Seed, []string) (*Result, int, error) {
 	return func(ctx context.Context, root string, s Seed, defects []string) (*Result, int, error) {
-		return runServerFault(ctx, root, outboxRun(s, kind, defects))
+		if !testport.Enabled {
+			return nil, 0, errors.New("a run of the outboxes moves the clock of the server, which needs the test-only build; run the tests with -tags osmiatest")
+		}
+		return runServerFault(ctx, root, outboxRun(s, steps, defects))
 	}
 }
 
-// outboxRun returns the run of the outboxes of the seed s with the fault
-// kind. The clock of the first life starts in the middle of an hour, so
+// outboxRun returns the run of the outboxes of the seed s whose drive runs
+// steps. The clock of the first life starts in the middle of an hour, so
 // that no sweep is due within the microseconds between a move of the clock
 // and the commits right after it. The first life has no small thresholds,
 // so that it makes no checkpoint while the drive moves the clock by hours
 // (sweeps).
-func outboxRun(s Seed, kind outboxFault, defects []string) serverRun {
+func outboxRun(s Seed, steps []outboxStep, defects []string) serverRun {
 	rng := s.Rand(streamOutboxDrive)
 	start := clock.Real{}.Now().Truncate(time.Hour).Add(20*time.Minute + time.Duration(rng.IntN(60))*time.Second)
 	stopped := start.Add(outboxMaxAdvance + outboxStopGap)
-	d := &outboxDrive{kind: kind, rng: rng, other: obOther()}
+	d := &outboxDrive{steps: steps, rng: rng, other: obOther(), now: start, stopped: stopped}
 	return serverRun{
 		seed: s, defects: defects,
-		lives:  []serverLife{{load: true, clockAt: start}, {small: true, clockAt: stopped}},
-		script: d.script,
-		drive:  d.run,
+		lives:   []serverLife{{load: true, clockAt: start}, {small: true, clockAt: stopped}},
+		script:  d.script,
+		drive:   d.run,
+		restart: d.restart,
 	}
 }
 
-// outboxDrive is the drive of a run of the outboxes.
+// outboxDrive is the drive of a run of the outboxes. now is the time of the
+// clock of the server, as the drive moved it, high the time of the clock
+// before the drive moved it back, and stopped the time of the clock of the
+// next life.
 type outboxDrive struct {
-	kind   outboxFault
-	rng    *rand.Rand
-	other  string
-	p      *planner
-	s      scriptServer
-	client *serverClient
-	cw     *consumerWorker
+	steps     []outboxStep
+	rng       *rand.Rand
+	other     string
+	now, high time.Time
+	stopped   time.Time
+	p         *planner
+	s         scriptServer
+	client    *serverClient
+	cw        *consumerWorker
 }
 
 // script returns the requests that create the objects of the run, and
@@ -227,18 +262,24 @@ func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
 		w: srv.worker + 1, consumer: check.OrgQueueName, rng: rand.New(rand.NewPCG(d.rng.Uint64(), 0)), rec: srv.rec, client: d.client,
 		markers: consumerMarkers + int64(len(consumerWorkerOf)+1)*consumerMarkerSpan, acked: map[string]int{}, termed: map[string]int{},
 	}
-	steps := []func(context.Context) error{
-		d.refusals, d.basic, d.commitSteps, d.paused, d.fenced, d.full, d.drops, d.targetDropped, d.purges, d.sweeps,
-	}
-	for _, step := range steps {
-		if err := step(ctx); err != nil {
+	for _, step := range d.steps {
+		if err := step(d, ctx); err != nil {
 			return err
 		}
 	}
-	if d.kind == outboxKill {
-		return d.s.kill()
-	}
 	return nil
+}
+
+// restart waits, at the start of a later life on the server srv, until the
+// outboxes hold no event: the sender sends again the events that it did not
+// remove before a kill.
+func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err error) {
+	d.s, d.now = srv, d.stopped
+	if d.client, err = newServerClient(srv.addr, history.EntryGRPC); err != nil {
+		return err
+	}
+	defer d.client.close()
+	return d.drained(ctx)
 }
 
 // send sends op as the worker of the drive, and returns its outcome and its
@@ -372,12 +413,14 @@ func (d *outboxDrive) drained(ctx context.Context) error {
 
 // heldAlone waits until the only group of the outboxes is one to the
 // receiver dst of the target target that waits after an error with the
-// reason reason.
+// reason reason, or until the outboxes hold no event: the receivers stored
+// the events that the group should hold, which the checks of the outbox
+// report. held says which.
 func (d *outboxDrive) heldAlone(ctx context.Context, target, dst, reason string) (bool, error) {
 	held := false
 	err := d.wait(ctx, "one group to "+dst+" that waits after "+reason, func(gs []obGroup) bool {
 		held = len(gs) == 1 && gs[0].target == target && gs[0].receiver == dst && gs[0].pending > 0 && gs[0].lastError == reason
-		return held
+		return held || len(gs) == 0
 	})
 	return held, err
 }
@@ -387,6 +430,7 @@ func (d *outboxDrive) advance(by time.Duration) error {
 	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Advance: by.String()}); err != nil {
 		return fmt.Errorf("move the clock of the server forward by %s: %w", by, err)
 	}
+	d.now = d.now.Add(by)
 	return nil
 }
 
@@ -499,7 +543,9 @@ func (d *outboxDrive) paused(ctx context.Context) error {
 	); err != nil {
 		return err
 	}
-	if err := d.wait(ctx, "the groups that the pause holds", func(gs []obGroup) bool { return len(gs) >= 3 }); err != nil {
+	// The receivers can store the events of the outbox while it is paused
+	// only with a defect, which the checks of the outbox report.
+	if err := d.wait(ctx, "the groups that the pause holds", func(gs []obGroup) bool { return len(gs) >= 3 || len(gs) == 0 }); err != nil {
 		return err
 	}
 	o, _, err := d.send(ctx, d.p.ddlOp([]history.Step{{SQL: "ALTER STREAM alt_ev_t ADD COLUMN ob Nullable(STRING) DEFAULT 'ob'"}}))
@@ -727,10 +773,33 @@ func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string
 	return err
 }
 
-// sweeps moves the clock by outboxSweepAdvance, waits until a pass of the
-// upkeep that read the clock after the move at its end left no work before
-// a later time, and records that the background work had ended at the
-// commit time of the batch that the last wait sent.
+// sweeps moves the clock by outboxSweepAdvance, and waits as sweepsBy
+// says.
+func (d *outboxDrive) sweeps(ctx context.Context) error {
+	return d.sweepsBy(ctx, outboxSweepAdvance)
+}
+
+// steppedSweeps moves the clock forward to outboxSweepStep after the latest
+// time that it had, and then by outboxSweepStep at a time, until it is
+// outboxSweepAdvance after that time, and waits after each move as sweepsBy
+// says.
+func (d *outboxDrive) steppedSweeps(ctx context.Context) error {
+	base := d.now
+	if d.high.After(base) {
+		base = d.high
+	}
+	moves := []time.Duration{base.Add(outboxSweepStep).Sub(d.now)}
+	for range outboxSweepAdvance/outboxSweepStep - 1 {
+		moves = append(moves, outboxSweepStep)
+	}
+	return d.sweepsBy(ctx, moves...)
+}
+
+// sweepsBy moves the clock forward by each move of moves in turn, waits
+// after each until a pass of the upkeep that read the clock after the move
+// at its end left no work before a later time, and records that the
+// background work had ended at the commit time of the batch that the last
+// wait sent.
 //
 // A pass whose end read the clock after the move is quiet only when it swept
 // each hour that the move made due: a shard that it left before the move
@@ -741,17 +810,77 @@ func (d *outboxDrive) refusePurge(ctx context.Context, step, tn, category string
 // at a quiet pass, of that one or of a later one, so after it every quiet
 // pass read the clock after the move, and the second wait ends at such a
 // pass.
-func (d *outboxDrive) sweeps(ctx context.Context) error {
-	if err := d.advance(outboxSweepAdvance); err != nil {
-		return err
-	}
-	for range 2 {
-		if err := d.upkeepQuiet(ctx); err != nil {
+func (d *outboxDrive) sweepsBy(ctx context.Context, moves ...time.Duration) error {
+	for _, by := range moves {
+		if err := d.advance(by); err != nil {
 			return err
+		}
+		for range 2 {
+			if err := d.upkeepQuiet(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	d.s.rec.consume(history.ConsumeRecord{Worker: d.s.worker, Kind: check.ConsumeOutboxSettled})
 	return nil
+}
+
+// clockBack moves the clock of the server back by outboxClockBack, sends
+// events while the clock is behind the leader time, and waits until they
+// are stored. It counts check.SceneOutboxClockBack when the commit time of
+// the events is after the time of the clock.
+func (d *outboxDrive) clockBack(ctx context.Context) error {
+	d.high = d.now
+	back := d.now.Add(-outboxClockBack)
+	if _, err := d.s.ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: back.UTC().Format(time.RFC3339Nano)}); err != nil {
+		return fmt.Errorf("move the clock of the server back: %w", err)
+	}
+	d.now = back
+	d.s.jumped()
+	o, res, err := d.send(ctx, d.batch(obA,
+		d.emitTo(check.OrgStream, []string{obOrgID}, " RETURNING _emitted_at"),
+		d.emitTo(check.KeepStream, []string{d.other}, ""),
+	))
+	if err != nil {
+		return err
+	}
+	if o == history.OK && emittedAfter(res, back) {
+		d.s.scenes[check.SceneOutboxClockBack]++
+	}
+	return d.drained(ctx)
+}
+
+// emittedAfter reports whether the first row of the first result of res
+// holds an _emitted_at after t.
+func emittedAfter(res *history.Response, t time.Time) bool {
+	if res == nil || len(res.Results) == 0 || len(res.Results[0].Rows) == 0 || len(res.Results[0].Rows[0]) == 0 {
+		return false
+	}
+	text := res.Results[0].Rows[0][0].Timestamp
+	if text == nil {
+		return false
+	}
+	at, err := history.ParseTimestamp(*text)
+	return err == nil && at.After(t)
+}
+
+// killInDelivery holds the sends of the outboxes after the receiver stored
+// their events and before the sender removes them, sends an event, waits
+// until its send waits there, and ends the server with SIGKILL. The next
+// life sends the event again, and the receiver finds that it stored it
+// (check.SceneOutboxRedeliveredAfterKill).
+func (d *outboxDrive) killInDelivery(ctx context.Context) error {
+	hold := testports.OutboxAckHold.Name()
+	if _, err := d.s.ctl.do(controlRequest{Op: "fault", Kind: string(testport.Disk), Name: hold, On: true}); err != nil {
+		return fmt.Errorf("hold the sends of the outboxes before their removals: %w", err)
+	}
+	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""))); err != nil {
+		return err
+	}
+	if _, err := d.s.ctl.do(controlRequest{Op: "stalled", Kind: string(testport.Disk), Name: hold, Count: 1}); err != nil {
+		return fmt.Errorf("wait for a send of the outboxes that waits before its removal: %w", err)
+	}
+	return d.s.kill()
 }
 
 // upkeepQuiet reads the count of the quiet passes of the upkeep of the

@@ -156,7 +156,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{check.SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
 				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, scheduleFaultRun(scheduleKill)},
-				faultVariant{"a kill of a server after the delivery and the sweeps of the outboxes of EMIT ASYNC INTO", nil, outboxFaultRun(outboxKill)},
+				faultVariant{"a kill of a server between the store of an event of EMIT ASYNC INTO and its removal from the outbox", []string{check.SceneOutboxRedeliveredAfterKill}, outboxFaultRun(outboxKillSteps)},
 			)
 		}
 	case FaultWrite:
@@ -210,6 +210,7 @@ func faultVariants(fault string) []faultVariant {
 			vs = append(vs,
 				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{check.SceneClockBack}, serverFaultRun(planServerClock)},
 				faultVariant{"a jump back of the clock of the operating system under the firing of the Schedules", check.ScheduleClockScenes, scheduleFaultRun(scheduleClock)},
+				faultVariant{"a jump back of the clock of the operating system under the delivery and the sweeps of the outboxes", outboxClockScenes, outboxFaultRun(outboxClockSteps)},
 			)
 		}
 	case FaultDisconnect:

@@ -17,7 +17,10 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
    * 進行中の処理がコミット前に期限だけをリアルタイムに延ばすリース延長は、トランザクションに含めず単一パーティション・単一 `receipt` の単一 RPC `Extend`（`ExtendRequest.tenant` と、配信リース延長 `delivery` または未可視 `VISIBLE AFTER` 予約延長 `scheduled` を明示する `oneof target`）で提供する。1 リクエストを 1 パーティション・1 リースに閉じることで、`receipt` の中身を覗かない `tenant` ルーティング、カタログに基づく事前の静的権限判定、および全 RPC 共通の単一エラーモデル（部分成功なし）を保つ。公式 SDK は処理中の自動リース延長と Graceful Shutdown を標準提供する。
 4. **読み取り専用 RPC（`Query` と `Watch`）、HTTP/JSON の対応範囲、認証：**
    * `Query` RPC と `Watch` RPC は、読み取り専用である。どの文をどの RPC で送れるかは、[文の送り方](sql.ja.md#文の送り方)および[`Watch` とウォーターマーク](#watch-とウォーターマーク)にある。
-   * HTTP/JSON 補助口は単一 RPC（`ExecuteTx`［`read_only = true` の読み取り専用一括を含む］、`ExecuteCatalogTx`、`ApplyMigration`、`StartJob`、`ControlJob`、`Extend`、`Control`、`GetServerInfo`）と単方向サーバーストリーミングの `Query` および `Watch` に対応する。双方向ストリーム（`Transaction`、`Consume`）は gRPC 専用とする。
+   * 使える RPC は、プロトコルによって次の 3 段に分かれる。
+     * gRPC（HTTP/2）は、すべての RPC に対応する。
+     * HTTP/JSON 補助口（Connect プロトコル。HTTP/1.1 と HTTP/2 の両方）は、単一 RPC（`ExecuteTx`［`read_only = true` の読み取り専用一括を含む］、`ExecuteCatalogTx`、`ApplyMigration`、`StartJob`、`ControlJob`、`Extend`、`Control`、`GetServerInfo`）と、単方向サーバーストリーミングの `Query` および `Watch` に対応する。サーバーストリーミングの応答は、Connect のストリーミングの形式で送る。
+     * 双方向ストリーム（`Transaction`、`Consume`）は、gRPC 専用とする。HTTP/2 で gRPC 以外のプロトコルを使って呼ぶと、`UNIMPLEMENTED` で断る。`reason` は付けない。HTTP/1.1 で呼ぶと、HTTP の状態 505 で断る。どちらの場合も、リクエストは実行しない。
    * 認証トークンは gRPC メタデータまたは HTTP ヘッダの `Authorization: Bearer <token>` で渡す（[認証の方式](security.ja.md#認証の方式)）。
    * リクエストには、`traceparent` ヘッダ（W3C Trace Context）を付けられる（[エラーとログの突き合わせ](errors-and-logs.ja.md#エラーとログの突き合わせ)）。
    * `x-osmia-min-catalog-version` ヘッダは、`ExecuteTx`、`Transaction`、`Query`、`Watch` に加え、`ExecuteCatalogTx`、`ApplyMigration`、`StartJob`、`ControlJob`、`Consume`、`Extend`、`Control` でも指定できる。10 進の非負整数として不正な値は `INVALID_VALUE`、追いつき中に Meta Shard へ到達できない場合は `LEADER_UNAVAILABLE` を返す。応答ヘッダの `x-osmia-catalog-version` は、`ExecuteCatalogTx`・`ApplyMigration`（`dry_run = true` では検証基点の版）および Meta Shard に登録する `StartJob` では確定した `catalog_version` を返し、`Query`・`ExecuteTx`（`read_only = true` を含む）・`Transaction`（`BeginTx` の開始応答時点）ではその読み取りまたはスナップショットが使う `catalog_version`（`CROSS TENANT` クエリおよび Meta Shard のシステムビューを読む `Query` では計画に使った Meta Shard の `catalog_version`）を返す。

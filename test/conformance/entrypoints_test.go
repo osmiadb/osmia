@@ -2,15 +2,19 @@ package conformance
 
 import (
 	"errors"
+	"io"
 	"maps"
+	"net/http"
 	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 )
 
@@ -42,6 +46,122 @@ func TestSameFailureOnEveryEntryPoint(t *testing.T) {
 			}
 		},
 	})
+}
+
+// The bidirectional streams Transaction and Consume are gRPC only. Over the
+// Connect protocol on HTTP/2, they fail with UNIMPLEMENTED and no reason. Over
+// HTTP/1.1, they fail with the HTTP status 505. The transaction on a refused
+// stream does not run. Unary and
+// server-streaming RPCs over the Connect protocol work on HTTP/1.1 and
+// HTTP/2, and Transaction over gRPC works.
+func TestBidirectionalStreamsAreGRPCOnly(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	grpc := newClient(t, s, entryGRPC)
+	grpc.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+	connectOver := func(h2 bool, opts ...connecthttp.Option) osmiav1connect.DatabaseServiceClient {
+		var protocols http.Protocols
+		if h2 {
+			protocols.SetUnencryptedHTTP2(true)
+		} else {
+			protocols.SetHTTP1(true)
+		}
+		tr := &http.Transport{Protocols: &protocols}
+		t.Cleanup(tr.CloseIdleConnections)
+		opts = append(opts, connecthttp.WithReadMaxBytes(clientReadMaxBytes))
+		return osmiav1connect.NewDatabaseServiceClient(newConnectClientWith(t, connecthttp.NewTransport(&http.Client{Transport: tr}, s.baseURL(), opts...), auditInterceptor(t, entryHTTPJSON, true)))
+	}
+	insert := []*osmiav1.TransactionRequest{
+		beginMessage(&osmiav1.BeginTx{}),
+		executeMessage(sqlStep("INSERT INTO t (id) VALUES (1)")),
+		commitMessage,
+	}
+	unimplemented := failure{code: connect.CodeUnimplemented}
+
+	for name, db := range map[string]osmiav1connect.DatabaseServiceClient{
+		"Connect JSON over h2c":     connectOver(true, connecthttp.WithProtoJSON()),
+		"Connect Protobuf over h2c": connectOver(true),
+	} {
+		tx, err := db.Transaction(t.Context())
+		if err != nil {
+			t.Fatalf("open a stream of Transaction on %s: %v", name, err)
+		}
+		for _, msg := range insert {
+			// The server may end the stream before it reads the message.
+			if err := tx.Send(msg); err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("send on the stream of Transaction on %s: %v", name, err)
+			}
+		}
+		_, err = tx.Receive()
+		checkFailure(t, "Transaction on "+name, outcomeOf(t, "Transaction", nil, err), unimplemented)
+		if err := tx.Close(); err != nil {
+			t.Errorf("close the stream of Transaction on %s: %v", name, err)
+		}
+
+		cs, err := db.Consume(t.Context())
+		if err != nil {
+			t.Fatalf("open a stream of Consume on %s: %v", name, err)
+		}
+		init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "w"}}}
+		if err := cs.Send(init); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("send on the stream of Consume on %s: %v", name, err)
+		}
+		_, err = cs.Receive()
+		checkFailure(t, "Consume on "+name, outcomeOf(t, "Consume", nil, err), unimplemented)
+		if err := cs.Close(); err != nil {
+			t.Errorf("close the stream of Consume on %s: %v", name, err)
+		}
+	}
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	tr := &http.Transport{Protocols: &protocols}
+	t.Cleanup(tr.CloseIdleConnections)
+	for _, method := range []string{"Transaction", "Consume"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, s.baseURL()+"/osmia.v1.DatabaseService/"+method, strings.NewReader(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/connect+json")
+		res, err := (&http.Client{Transport: tr}).Do(req)
+		if err != nil {
+			t.Fatalf("send %s over HTTP/1.1: %v", method, err)
+		}
+		if _, err := io.Copy(io.Discard, res.Body); err != nil {
+			t.Fatalf("read the response of %s over HTTP/1.1: %v", method, err)
+		}
+		if err := res.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != http.StatusHTTPVersionNotSupported {
+			t.Errorf("%s over HTTP/1.1 answered the status %d, want %d", method, res.StatusCode, http.StatusHTTPVersionNotSupported)
+		}
+	}
+	if n := grpc.countOf(t, "t"); n != 0 {
+		t.Fatalf("t has %d rows after the refused transactions, want 0", n)
+	}
+
+	for name, db := range map[string]osmiav1connect.DatabaseServiceClient{
+		"Connect JSON over HTTP/1.1": connectOver(false, connecthttp.WithProtoJSON()),
+		"Connect JSON over h2c":      connectOver(true, connecthttp.WithProtoJSON()),
+	} {
+		cl := &client{db: db, srv: s, mode: sendBatch}
+		if got := cl.getServerInfo(t); got.code != 0 {
+			t.Errorf("GetServerInfo on %s = %v, want success", name, got)
+		}
+		if got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1 AS one"}); got.code != 0 || len(res.GetRows()) != 1 {
+			t.Errorf("Query on %s = %v, want one row", name, got)
+		}
+	}
+
+	tx := grpc.begin(t, &osmiav1.BeginTx{})
+	for _, msg := range insert[1:] {
+		if got, _ := tx.call(t, "Transaction", msg); got.code != 0 {
+			t.Fatalf("Transaction on gRPC = %v, want success", got)
+		}
+	}
+	if n := grpc.countOf(t, "t"); n != 1 {
+		t.Errorf("t has %d rows after the transaction over gRPC, want 1", n)
+	}
 }
 
 func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {

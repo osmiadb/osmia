@@ -380,6 +380,9 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 	}{
 		{"DROP OUTBOX TO TENANT nope 'a'", nil, reasons.ObjectNotFound},
 		{"DROP OUTBOX TO TENANT plain 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT STRING 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX FROM TENANT public.string 'a'", nil, reasons.InvalidRequest},
+		{"DROP OUTBOX TO TENANT UUID 'a'", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX TO TENANT tk_string 1", nil, reasons.TypeMismatch},
 		{"DROP OUTBOX TO TENANT tk_string 'ac' || 'me'", nil, reasons.TypeMismatch},
 		{"DROP OUTBOX TO TENANT tk_string NULL", nil, reasons.InvalidValue},

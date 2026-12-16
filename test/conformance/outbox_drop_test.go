@@ -127,6 +127,8 @@ func TestOutboxDropChecksItsStatement(t *testing.T) {
 			}{
 				{"DROP OUTBOX TO TENANT nope 'acme'", nil, "OBJECT_NOT_FOUND"},
 				{"DROP OUTBOX TO TENANT plain 'acme'", nil, "INVALID_REQUEST"},
+				{"DROP OUTBOX TO TENANT STRING 'acme'", nil, "INVALID_REQUEST"},
+				{"DROP OUTBOX FROM TENANT public.STRING 'acme'", nil, "INVALID_REQUEST"},
 				{"DROP OUTBOX TO TENANT tk_string 1", nil, "TYPE_MISMATCH"},
 				{"DROP OUTBOX TO TENANT tk_string NULL", nil, "INVALID_VALUE"},
 				{"DROP OUTBOX FROM TENANT tk_string $t", map[string]*osmiav1.Value{"t": nullValue()}, "INVALID_VALUE"},

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -186,6 +189,12 @@ func (e *outboxDropEnv) pendingAll(t *testing.T) uint64 {
 // onDrop sets the hook that runs before each request of DROP OUTBOX until
 // the end of the test.
 func (e *outboxDropEnv) onDrop(t *testing.T, f func(*shardUnit)) {
+	e.onDropRequest(t, func(sh *shardUnit, _ *commitrequest.Request) { f(sh) })
+}
+
+// onDropRequest sets the hook that runs before each request of DROP OUTBOX
+// with the request, which it can change, until the end of the test.
+func (e *outboxDropEnv) onDropRequest(t *testing.T, f func(*shardUnit, *commitrequest.Request)) {
 	e.n.beforeOutboxDrop.Store(&f)
 	t.Cleanup(func() { e.n.beforeOutboxDrop.Store(nil) })
 }
@@ -541,5 +550,310 @@ func TestOutboxDropWaitsForTheSendsInFlight(t *testing.T) {
 				t.Errorf("%s = %+v, %v, want the count 1", c.sql, res, err)
 			}
 		}
+	})
+}
+
+// When the epoch of the ShardMap changes during DROP OUTBOX TO, and the new
+// ShardMap gives the receiver another shard, the statement records the
+// cutoffs of the new epoch on that shard.
+func TestOutboxDropToRecordsOnTheShardOfTheReceiverAfterAMove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
+		e.emit(t, "a", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 1)")
+		x, dst := e.tenant(t, "x"), e.shardOf(t, "x")
+		var moved *shardUnit
+		for _, sh := range e.n.dataShards {
+			if sh != dst && sh != e.n.global {
+				moved = sh
+				break
+			}
+		}
+		id, _ := x.ID()
+		m := e.n.router.currentMap()
+		changed := false
+		e.onDrop(t, func(sh *shardUnit) {
+			if sh == dst || changed {
+				return
+			}
+			changed = true
+			next := m
+			next.Epoch++
+			next.Pins = map[shardmap.Tenant]string{{TypeID: x.TypeID(), ID: id}: moved.id}
+			e.n.router.setMap(next)
+			e.emit(t, "b", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 2)")
+		})
+		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 2)
+		if !changed {
+			t.Fatal("DROP OUTBOX TO discarded on no sender shard")
+		}
+		for _, sh := range e.n.dataShards {
+			if c, ok := cutoffOn(t, moved, x, 0, sh.id); !ok || c.Epoch != m.Epoch+1 {
+				t.Errorf("the cutoff from %s on the new shard of the receiver = %+v, %t, want one of the epoch %d", sh.id, c, ok, m.Epoch+1)
+			}
+		}
+	})
+}
+
+// A request of DROP OUTBOX that finds a change of the catalog that its
+// shard did not apply waits for the apply before it sends the request
+// again. A statement whose caller stops waiting first fails with the error
+// of its context, and one that waits discards the events after the apply.
+func TestOutboxDropWaitsForTheCatalogOfItsShard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
+		e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES (1)")
+		sh := e.n.global
+		if err := runSQL(t, e.lead, "CREATE TABLE later (ws tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ws)"); err != nil {
+			t.Fatalf("create the table: %v", err)
+		}
+		version := e.n.meta.catalogVersion()
+		if sh.catalogVersion() >= version {
+			t.Fatalf("the Global Shard applied the catalog %d before the sync", version)
+		}
+		release := make(chan struct{})
+		var once sync.Once
+		open := func() { once.Do(func() { close(release) }) }
+		defer open()
+		hold := func(s *shardUnit, _ logentry.LSN) {
+			if s == sh {
+				<-release
+			}
+		}
+		e.n.beforeApply.Store(&hold)
+		defer e.n.beforeApply.Store(nil)
+		synced := make(chan error, 1)
+		go func() { synced <- e.n.syncer.SyncShardsTo(context.Background(), version, sh.id) }()
+		synctest.Wait()
+		// requests counts the requests of all the statements, and run those
+		// of the statement that runs.
+		requests, run := 0, 0
+		var spun atomic.Bool
+		e.onDrop(t, func(s *shardUnit) {
+			if s != sh {
+				return
+			}
+			requests++
+			if run++; run > 1 {
+				select {
+				case <-release:
+				default:
+					spun.Store(true)
+					open()
+				}
+			}
+		})
+		drop := func(ctx context.Context) (done chan struct{}, counts *[]queryprocessor.ShardDiscardCount, err *error) {
+			run = 0
+			done, counts, err = make(chan struct{}), new([]queryprocessor.ShardDiscardCount), new(error)
+			go func() {
+				defer close(done)
+				*counts, *err = e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
+			}()
+			return done, counts, err
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done, _, err := drop(ctx)
+		synctest.Wait()
+		if spun.Load() || requests != 1 {
+			t.Fatalf("DROP OUTBOX sent %d requests before the apply of the catalog, want 1", requests)
+		}
+		cancel()
+		<-done
+		if !errors.Is(*err, context.Canceled) {
+			t.Fatalf("DROP OUTBOX whose caller stopped waiting for the catalog = %v, want the error of its context", *err)
+		}
+
+		done, counts, err := drop(t.Context())
+		synctest.Wait()
+		if spun.Load() || requests != 2 {
+			t.Fatalf("a second DROP OUTBOX sent %d requests before the apply of the catalog, want 1", requests-1)
+		}
+		open()
+		<-done
+		if *err != nil || len(*counts) != 1 || (*counts)[0].Count != 1 {
+			t.Errorf("DROP OUTBOX after the apply of the catalog = %+v, %v, want the event of g", *counts, *err)
+		}
+		if err := <-synced; err != nil {
+			t.Errorf("the sync of the catalog: %v", err)
+		}
+		if spun.Load() {
+			t.Error("DROP OUTBOX sent a request again before the apply of the catalog")
+		}
+	})
+}
+
+// A request of DROP OUTBOX reads nothing, so it never aborts: an answer
+// Aborted fails the statement, which does not send the request again.
+func TestOutboxDropFailsOnAnAbortedRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
+		e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES (1)")
+		requests := 0
+		e.onDropRequest(t, func(_ *shardUnit, req *commitrequest.Request) {
+			requests++
+			if requests == 1 {
+				// A read of every key at the first LSN conflicts with each
+				// later write.
+				req.Snapshot, req.Reads = 0, []commitrequest.Range{{}}
+			}
+		})
+		_, err := e.n.router.DropOutbox(t.Context(), queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
+		if err == nil || !strings.Contains(err.Error(), "aborted") || requests != 1 {
+			t.Fatalf("DROP OUTBOX with an aborted request = %v after %d requests, want its failure after 1", err, requests)
+		}
+		e.n.beforeOutboxDrop.Store(nil)
+		e.drop(t, "DROP OUTBOX FROM GLOBAL", 1)
+	})
+}
+
+// walSyncFS is an FS whose files run onSync, when it is not nil, before
+// each File.Sync of a file of the WAL.
+type walSyncFS struct {
+	vfs.FS
+	onSync atomic.Pointer[func()]
+}
+
+func (f *walSyncFS) Create(name string) (vfs.File, error) {
+	file, err := f.FS.Create(name)
+	return f.wrap(name, file), err
+}
+
+func (f *walSyncFS) OpenReadWrite(name string) (vfs.File, error) {
+	file, err := f.FS.OpenReadWrite(name)
+	return f.wrap(name, file), err
+}
+
+func (f *walSyncFS) wrap(name string, file vfs.File) vfs.File {
+	if file == nil || !strings.Contains(filepath.ToSlash(name), "/"+WALDir+"/") {
+		return file
+	}
+	return walSyncFile{File: file, fs: f}
+}
+
+type walSyncFile struct {
+	vfs.File
+	fs *walSyncFS
+}
+
+func (w walSyncFile) Sync() error {
+	if h := w.fs.onSync.Load(); h != nil {
+		(*h)()
+	}
+	return w.File.Sync()
+}
+
+// A request of DROP OUTBOX whose result is unknown can have discarded
+// events, so the statement makes the senders read their groups again, as
+// after a request that discarded events.
+func TestOutboxDropOfUnknownResultInvalidatesTheGroupsOfTheSenders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := &walSyncFS{FS: vfs.NewMem()}
+		e := newOutboxDropEnv(t, leadNode(t, withExecutor(t, Options{FS: fsys, Dir: "data", Clock: clock.NewVirtual(clock.Real{})})))
+		e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES (1)")
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		// The sync of the entry of the request ends the wait of its caller,
+		// and then waits, so that the caller does not learn the result.
+		hold := func() {
+			cancel()
+			<-release
+		}
+		e.onDrop(t, func(sh *shardUnit) {
+			if sh == e.n.global {
+				fsys.onSync.Store(&hold)
+			}
+		})
+		gen := e.n.outboxGate.generation()
+		_, err := e.n.router.DropOutbox(ctx, queryprocessor.OutboxDrop{Tenant: keyspace.NoTenant()})
+		fsys.onSync.Store(nil)
+		close(release)
+		wantDropReason(t, "DROP OUTBOX whose request is of unknown result", err, reasons.CommitResultUnknown)
+		if e.n.outboxGate.generation() == gen {
+			t.Error("DROP OUTBOX of unknown result left the groups of the senders valid")
+		}
+	})
+}
+
+// DROP OUTBOX FROM fails with COMMIT_RESULT_UNKNOWN when its shard fails
+// after one of its requests discarded events, and a second run discards the
+// rest.
+func TestOutboxDropFromThatFailsAfterAFirstDiscardIsOfUnknownResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
+		const per = 700
+		values := make([]string, per)
+		for i := range values {
+			values[i] = fmt.Sprintf("(%d)", i)
+		}
+		total := 0
+		for total <= commitrequest.MaxOutboxDiscardEvents {
+			e.emit(t, "", "EMIT ASYNC INTO g (n) VALUES "+strings.Join(values, ", "))
+			total += per
+		}
+		requests := 0
+		var adj *adjudicator.Adjudicator
+		e.onDrop(t, func(sh *shardUnit) {
+			if requests++; requests == 2 {
+				adj = sh.adj.Swap(nil)
+			}
+		})
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX FROM GLOBAL", nil)
+		e.n.beforeOutboxDrop.Store(nil)
+		if adj == nil {
+			t.Fatalf("DROP OUTBOX FROM GLOBAL of %d events sent %d requests, want 2", total, requests)
+		}
+		e.n.global.adj.Store(adj)
+		wantDropReason(t, "DROP OUTBOX FROM with its shard down after a discard", err, reasons.CommitResultUnknown)
+		left := pendingOn(t, e.n.global)
+		if want := uint64(total - commitrequest.MaxOutboxDiscardEvents); left != want {
+			t.Errorf("the failed DROP OUTBOX FROM left %d events, want %d", left, want)
+		}
+		e.drop(t, "DROP OUTBOX FROM GLOBAL", left)
+	})
+}
+
+// DROP OUTBOX TO fails with COMMIT_RESULT_UNKNOWN when the shard of the
+// receiver fails after it recorded the first cutoff, before any shard
+// discarded events. A second run discards them.
+func TestOutboxDropToThatFailsBetweenTheCutoffsIsOfUnknownResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newOutboxDropEnv(t, streamNode(t, clock.NewVirtual(clock.Real{}), nil))
+		e.emit(t, "a", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 1)")
+		e.emit(t, "", "EMIT ASYNC INTO ev (ws, n) VALUES ('x', 2)")
+		x, dst := e.tenant(t, "x"), e.shardOf(t, "x")
+		requests := 0
+		var adj *adjudicator.Adjudicator
+		e.onDrop(t, func(sh *shardUnit) {
+			if sh != dst {
+				t.Errorf("DROP OUTBOX TO sent a request to %s before it recorded the cutoffs", sh.id)
+				return
+			}
+			if requests++; requests == 2 {
+				adj = sh.adj.Swap(nil)
+			}
+		})
+		_, err := e.lead.Control(t.Context(), "DROP OUTBOX TO TENANT tk_string 'x'", nil)
+		e.n.beforeOutboxDrop.Store(nil)
+		if adj == nil {
+			t.Fatalf("DROP OUTBOX TO sent %d requests to the shard of the receiver, want 2", requests)
+		}
+		dst.adj.Store(adj)
+		wantDropReason(t, "DROP OUTBOX TO with the shard of the receiver down after a cutoff", err, reasons.CommitResultUnknown)
+		if got := e.pendingAll(t); got != 2 {
+			t.Errorf("the failed DROP OUTBOX TO left %d events, want 2", got)
+		}
+		recorded := 0
+		for _, sh := range e.n.dataShards {
+			if _, ok := cutoffOn(t, dst, x, 0, sh.id); ok {
+				recorded++
+			}
+		}
+		if recorded != 1 {
+			t.Errorf("the failed DROP OUTBOX TO recorded %d cutoffs, want 1", recorded)
+		}
+		e.drop(t, "DROP OUTBOX TO TENANT tk_string 'x'", 2)
 	})
 }

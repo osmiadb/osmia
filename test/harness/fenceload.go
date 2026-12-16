@@ -33,7 +33,8 @@ import (
 //
 //   - It takes deliveries of the Consumer c_idle on a stream of Consume of
 //     every tenant, and keeps them, so that the fenced tenant has events in
-//     delivery.
+//     delivery. It DEFERs one delivery of the tenant with a short DELAY, so
+//     that the tenant also has an event that waits for a redelivery.
 //   - A Transaction of the tenant without a fence_token sends its first
 //     statement, and its client then sends FENCE TENANT with SET
 //     AUTO_INCREMENT and an insert into apTable, which gives the deliveries
@@ -54,8 +55,9 @@ import (
 //     fence_token, which removes the fence: each fails with TENANT_FENCED.
 //   - After the fence, the batch of the first fence_token goes again with
 //     its idempotency key, and the server replays it, the deliveries that
-//     the fence gave back come again, and the drive ACKs them. A request
-//     with the old fence_token fails with TENANT_FENCED.
+//     the fence gave back and the deferred event come again, and the drive
+//     ACKs them. A request with the old fence_token fails with
+//     TENANT_FENCED.
 //   - Then a FENCE TENANT with PURGE TENANT, SET AUTO_INCREMENT, and an
 //     insert, and an UNFENCE TENANT with the fence_token, and the same on
 //     the tenant of the other type with FENCE TENANT REPLACE, PURGE TENANT,
@@ -75,7 +77,9 @@ import (
 // it stop with data_corrupted until the bit is back. Each life without load that serves
 // reads system.tenant_fences and the metrics of the fences, sends a request
 // of the fenced tenant without a fence_token, and then UNFENCE TENANT FORCE,
-// so that the reads of every table of the load read every tenant.
+// so that the reads of every table of the load read every tenant. After a
+// kill right after a FENCE TENANT, the deliveries that the fence gave back
+// and the deferred event then come again.
 
 // The tenants of the run of the fences. fenceTenant is a tenant of h_tenant,
 // fenceOrg the tenant of h_org with the same tenant ID, and the other
@@ -105,9 +109,11 @@ func fenceSibling() string {
 // the worker of other requests, which stops when the drive ends, and
 // fenceTrafficPause the time between two of them, fenceMetricTries the most
 // reads of the metrics, fenceMetricPoll apart, until they show the fences of
-// the view, and fenceEvents the number of the events of a batch that emits
-// events of c_idle.
+// the view, fenceEvents the number of the events of a batch that emits
+// events of c_idle, and fenceDeferDelay the DELAY of the DEFER of a kept
+// delivery, which ends after the FENCE TENANT that follows it.
 const (
+	fenceDeferDelay   = 500 * time.Millisecond
 	fenceTakeWait     = 3 * time.Second
 	fenceTraffic      = 96
 	fenceTrafficPause = 3 * time.Millisecond
@@ -180,6 +186,14 @@ type fenceDrive struct {
 	killAfterUnfence bool
 	// tokens are the fence tokens of the drive, in their order of use.
 	tokens []string
+	// deferred is the event ID of the delivery of fenceTenant that the drive
+	// DEFERs before the fence, and givenBack those of the deliveries of
+	// fenceTenant that it keeps in delivery across the fence, which then
+	// come again. purged says that a PURGE TENANT of fenceTenant committed,
+	// after which fenceTenant has no event of c_idle.
+	deferred  string
+	givenBack []string
+	purged    bool
 	// The requests of the drive, which script plans with their markers.
 	plan fencePlan
 	// traffic are the requests of the worker of other requests.
@@ -493,6 +507,71 @@ func of(tns ...string) func([]*osmiav1.DeliveredMessage) bool {
 	}
 }
 
+// countOf returns the number of the deliveries of got of the tenant tn.
+func countOf(got []*osmiav1.DeliveredMessage, tn string) int {
+	n := 0
+	for _, m := range got {
+		if deliveryTenant(m) == tn {
+			n++
+		}
+	}
+	return n
+}
+
+// deferOne DEFERs the first delivery of fenceTenant of kept with the DELAY
+// fenceDeferDelay, when kept has another delivery of fenceTenant that stays
+// in delivery, and notes the events of both. It returns kept without the
+// deferred delivery.
+func (d *fenceDrive) deferOne(ctx context.Context, kept []*osmiav1.DeliveredMessage) ([]*osmiav1.DeliveredMessage, error) {
+	if countOf(kept, fenceTenant) < 2 {
+		return kept, nil
+	}
+	k := slices.IndexFunc(kept, func(m *osmiav1.DeliveredMessage) bool { return deliveryTenant(m) == fenceTenant })
+	msg := kept[k]
+	delay := fenceDeferDelay.Microseconds()
+	if err := d.cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleDefer, DelayMicros: &delay}); err != nil {
+		return nil, err
+	}
+	rest := slices.Delete(slices.Clone(kept), k, k+1)
+	if d.cw.settled {
+		d.deferred = msg.GetEventId()
+	}
+	for _, m := range rest {
+		if deliveryTenant(m) == fenceTenant {
+			d.givenBack = append(d.givenBack, m.GetEventId())
+		}
+	}
+	return rest, nil
+}
+
+// cameBack reports whether got holds a delivery of the deferred event and
+// of each event that the fence gave back, or a delivery of fenceTenant when
+// the drive noted none of them.
+func (d *fenceDrive) cameBack(got []*osmiav1.DeliveredMessage) bool {
+	if d.deferred == "" && len(d.givenBack) == 0 {
+		return of(fenceTenant)(got)
+	}
+	for _, id := range append([]string{d.deferred}, d.givenBack...) {
+		if id != "" && !slices.ContainsFunc(got, func(m *osmiav1.DeliveredMessage) bool { return m.GetEventId() == id }) {
+			return false
+		}
+	}
+	return true
+}
+
+// purge sends the FENCE TENANT with PURGE TENANT of fenceTenant, and notes
+// that fenceTenant has no event of c_idle after it.
+func (d *fenceDrive) purge(ctx context.Context) error {
+	end, err := d.send(ctx, d.plan.purgeFence)
+	if err != nil {
+		return err
+	}
+	if end.Type == string(history.OK) {
+		d.purged = true
+	}
+	return nil
+}
+
 // extendScheduled sends an Extend of the scheduled event of fenceTenant
 // with the receipt receipt, without a fence_token, and records it as a lone
 // extension.
@@ -531,8 +610,10 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, d.cw.closeConn()) }()
-	kept := d.take(of(fenceTenant, d.sibling))
 	f, pl := fenceTenant, &d.plan
+	kept := d.take(func(got []*osmiav1.DeliveredMessage) bool {
+		return of(d.sibling)(got) && countOf(got, f) >= 2
+	})
 	end, err := d.send(ctx, pl.scheduled)
 	if err != nil {
 		return err
@@ -540,6 +621,9 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 	var scheduled string
 	if end.Response != nil && len(end.Response.Emits) == 1 {
 		scheduled = end.Response.Emits[0].Receipt
+	}
+	if kept, err = d.deferOne(ctx, kept); err != nil {
+		return err
 	}
 	if d.kind == fenceKill && !d.killAfterUnfence {
 		end, err := d.send(ctx, pl.fenceKill)
@@ -629,14 +713,16 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 	if _, err := d.query(ctx, f, t1, read); err != nil {
 		return err
 	}
-	// The deliveries that the fence gave back come again.
-	for _, msg := range slices.Concat(kept, d.take(of(f))) {
+	// The deliveries that the fence gave back, and the deferred event, come
+	// again.
+	for _, msg := range slices.Concat(kept, d.take(d.cameBack)) {
 		if err := d.cw.settle(ctx, msg, history.Settlement{Receipt: msg.GetReceipt(), Action: history.SettleAck}); err != nil {
 			return err
 		}
 	}
+	d.deferred, d.givenBack = "", nil
 	if d.kind == fenceKill {
-		if _, err := d.send(ctx, pl.purgeFence); err != nil {
+		if err := d.purge(ctx); err != nil {
 			return err
 		}
 		end, err := d.send(ctx, pl.unfenceKill)
@@ -648,7 +734,10 @@ func (d *fenceDrive) drive(ctx context.Context) (err error) {
 		}
 		return d.srv.kill()
 	}
-	for _, op := range []txOp{pl.purgeFence, pl.purgeUnfence, pl.orgFence, pl.tenantAfter} {
+	if err := d.purge(ctx); err != nil {
+		return err
+	}
+	for _, op := range []txOp{pl.purgeUnfence, pl.orgFence, pl.tenantAfter} {
 		if _, err := d.send(ctx, op); err != nil {
 			return err
 		}
@@ -716,12 +805,12 @@ func (d *fenceDrive) restart(ctx context.Context, srv scriptServer, life int) er
 			}
 		}
 	}
-	if _, ok := ids[fenceTenant]; !ok {
+	if _, ok := ids[fenceTenant]; !ok || d.purged {
 		return nil
 	}
 	// The events that the fence gave back, and those that waited while the
 	// tenant was fenced, come again after the restart and the UNFENCE TENANT
-	// FORCE.
+	// FORCE. After a PURGE TENANT, the tenant has no event of c_idle.
 	d.client = client
 	d.cw = &consumerWorker{
 		w: srv.worker + 2, consumer: check.CwIdleName, life: life, rng: rand.New(rand.NewPCG(uint64(life), 2)), rec: srv.rec, client: client,
@@ -730,8 +819,8 @@ func (d *fenceDrive) restart(ctx context.Context, srv scriptServer, life int) er
 	if err := d.cw.open(ctx); err != nil {
 		return err
 	}
-	got := d.take(of(fenceTenant))
-	if of(fenceTenant)(got) {
+	got := d.take(d.cameBack)
+	if of(fenceTenant)(got) && d.cameBack(got) {
 		srv.scenes[SceneFenceDeliveredAfterRestart]++
 	}
 	for _, msg := range got {

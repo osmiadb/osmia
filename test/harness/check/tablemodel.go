@@ -118,11 +118,22 @@ func (b *batchRun) setAutoIncrement(s *syntax.SetAutoIncrement, params []history
 		return err
 	}
 	b.counters[key] = true
-	if _, ok := b.raisedAt[key]; !ok {
-		b.raisedAt[key] = len(b.recorded[key]) - len(b.numbers[key])
+	floor := n
+	if rs := b.raises[key]; len(rs) > 0 {
+		floor = max(floor, rs[len(rs)-1].floor)
 	}
-	b.raised[key] = max(b.raised[key], n)
+	b.raises[key] = append(b.raises[key], counterRaise{at: len(b.recorded[key]) - len(b.numbers[key]), floor: floor})
 	return nil
+}
+
+// counterRaise is a SET AUTO_INCREMENT of a batch that raises a counter:
+// at is the count of the numbers of the counter that the batch had taken
+// when it ran, and floor the largest value that it and the statements
+// before it in the batch give the counter. The numbers that the batch takes
+// after it are above floor.
+type counterRaise struct {
+	at    int
+	floor uint64
 }
 
 // unused takes back the number that number gave the AUTO_INCREMENT column at

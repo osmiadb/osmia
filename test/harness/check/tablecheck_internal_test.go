@@ -2,10 +2,12 @@ package check
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -89,8 +91,9 @@ func TestCountRuleScenesCountsTheScenesOfTheHistory(t *testing.T) {
 // AUTO_INCREMENT and of the reads of system.auto_increments on the fixture
 // fence_tenant: a read of a value that the counter never had, a read
 // without a tenant with a counter of apTable, a read of another tenant, a
-// SET AUTO_INCREMENT above the counter that the entry writes, and the
-// numbers after it, are violations.
+// read of no row or of two rows of the counter, a SET AUTO_INCREMENT above
+// the counter that the entry writes, and the numbers after it, are
+// violations.
 func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 	ops, commits, shardOf := loadScript(t, "fence_tenant")
 	row := func(ops []history.Op) []history.Value { return ops[fenceOpCounters].Response.Results[0].Rows[0] }
@@ -124,6 +127,9 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 		{"no row of the counter of the tenant", withRead(func(ops []history.Op, _ []history.Value) {
 			ops[fenceOpCounters].Response.Results[0].Rows = nil
 		}), "TX-3", "reads no row"},
+		{"two rows of the counter of the tenant", withRead(func(ops []history.Op, r []history.Value) {
+			ops[fenceOpCounters].Response.Results[0].Rows = [][]history.Value{r, r}
+		}), "TX-3", "reads two rows"},
 	}
 	for _, tc := range cases {
 		wantViolation(t, tc.name, checkFenceFixture(t, tc.ops, commits, shardOf).Violations(), tc.inv, tc.part)
@@ -136,6 +142,57 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 	vs := checkFenceFixture(t, raised, commits, shardOf).Violations()
 	wantViolation(t, "a SET AUTO_INCREMENT above the counter of its entry", vs, "TX-2", "raises it to 1048576")
 	wantViolation(t, "a number below the SET AUTO_INCREMENT before it", vs, "TX-3", "after its SET AUTO_INCREMENT")
+}
+
+// TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt runs a batch of
+// SET AUTO_INCREMENT = 10, an INSERT, SET AUTO_INCREMENT = 20, and an
+// INSERT: the number of the first INSERT is above 10 and need not be above
+// 20, and the number of the second INSERT is above 20.
+func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
+	tbl := &catalog.Table{ID: 7, Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}
+	cat := sqlmodel.NewCatalog()
+	if err := cat.PutTable("t", tbl); err != nil {
+		t.Fatal(err)
+	}
+	key, err := CounterKey(tbl, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raise := func(b *batchRun, n int) {
+		t.Helper()
+		p, err := syntax.Parse(fmt.Sprintf("SET AUTO_INCREMENT ON t (id) = %d", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.setAutoIncrement(p.Statement.(*syntax.SetAutoIncrement), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert := func(b *batchRun) {
+		t.Helper()
+		if _, ok, err := b.number(tbl, 0, []history.Value{{}}); err != nil || !ok {
+			t.Fatalf("number returned %v and %v", ok, err)
+		}
+	}
+	check := func(first, second int64) []history.Violation {
+		b := newBatchRun(nil, nil, "")
+		b.cat = cat
+		recorded := []history.Value{history.Int64Value(first), history.Int64Value(second)}
+		b.recorded = map[string][]history.Value{key: recorded}
+		b.numbers[key] = slices.Clone(recorded)
+		raise(b, 10)
+		insert(b)
+		raise(b, 20)
+		insert(b)
+		c := &TxChecker{counterLog: map[string][]counterAt{key: {{lsn: 1, value: uint64(second)}}}, scenes: Scenes{}}
+		c.checkRaises(1, b, &entryChanges{}, func(inv, format string, args ...any) { c.add(inv, format, args...) })
+		return c.violations
+	}
+	if vs := check(11, 21); len(vs) > 0 {
+		t.Errorf("checkRaises reported %v on the numbers 11 and 21, want none", vs)
+	}
+	wantViolation(t, "a number of the second INSERT below the second SET AUTO_INCREMENT", check(11, 15), "TX-3", "the number 15")
+	wantViolation(t, "a number of the first INSERT below the first SET AUTO_INCREMENT", check(9, 21), "TX-3", "the number 9")
 }
 
 // TestRowStatementRunsTheStatementsWithoutRows checks that the checks of

@@ -2,11 +2,13 @@ package check
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -103,6 +105,87 @@ func TestCheckFencesReportTheBreaksOfTheFence(t *testing.T) {
 		mut := slices.Clone(ops)
 		tc.change(mut)
 		wantViolation(t, tc.name, checkFenceFixture(t, mut, commits, shardOf).Violations(), tc.inv, tc.part)
+	}
+}
+
+// crossRead returns a copy of ops whose operation k, a Query of the
+// fixture, is a Query with the statement sql and no tenant, which ends with
+// the outcome o and the rows rows.
+func crossRead(ops []history.Op, k int, sql string, o history.Outcome, rows [][]history.Value) []history.Op {
+	out := slices.Clone(ops)
+	op := out[k]
+	op.Request = &history.Request{Method: history.MethodQuery, Steps: []history.Step{{SQL: sql}}}
+	op.Outcome, op.Response = o, nil
+	if o == history.OK {
+		op.Reason, op.Code = "", ""
+		op.Response = &history.Response{Results: []history.StepResult{{Rows: rows}}}
+	} else {
+		op.Reason = reasons.TenantFenced.Reason()
+	}
+	out[k] = op
+	return out
+}
+
+// TestCheckFencesReportTheBreaksOfTheCrossTenantReads puts the CROSS TENANT
+// reads of the load at the times of the Queries of the fixture: the fenced
+// tenant has a fence through the window of fenceOpTokenQuery, and no fence
+// in the window of fenceOpStaleQuery. Each read with a changed outcome or
+// changed rows breaks the rules of the fences.
+func TestCheckFencesReportTheBreaksOfTheCrossTenantReads(t *testing.T) {
+	ops, commits, shardOf := loadScript(t, "fence_tenant")
+	tn := ops[fenceOpFence].Request.Tenant
+	fenced := checkFenceFixture(t, ops, commits, shardOf).fences.log[tn]
+	if len(fenced) == 0 || fenced[0].fence == nil {
+		t.Fatalf("the fixture has the fences %v of the tenant %q", fenced, tn)
+	}
+	id := fenced[0].fence.FenceID
+	fenceID := fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:16])
+	// rows are the rows of the tenant after the UNFENCE TENANT FORCE: those
+	// of the read with the fence_token, as g and id.
+	var rows [][]history.Value
+	for _, r := range ops[fenceOpTokenQuery].Response.Results[0].Rows {
+		rows = append(rows, []history.Value{history.StringValue(tn), r[0]})
+	}
+	view := func(fenceID string) [][]history.Value {
+		return [][]history.Value{{history.StringValue("public." + sqlmodel.TenantTypeName), history.StringValue(tn), history.UUIDValue(fenceID)}}
+	}
+	for _, tc := range []struct {
+		name  string
+		ops   []history.Op
+		scene string
+	}{
+		{"a refused CROSS TENANT read of a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceCrossSQL, history.Fail, nil), SceneFenceRefusedCross},
+		{"a read with EXCLUDING FENCED of the rows of a tenant without a fence", crossRead(ops, fenceOpStaleQuery, FenceExcludingSQL, history.OK, rows), ""},
+		{"a read with EXCLUDING FENCED that skips a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceExcludingSQL, history.OK, nil), ""},
+		{"a read of the fence of a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.OK, view(fenceID)), SceneFenceViewRead},
+	} {
+		c := checkFenceFixture(t, tc.ops, commits, shardOf)
+		if vs := c.Violations(); len(vs) > 0 {
+			t.Errorf("%s: the checks reported %v", tc.name, vs)
+		}
+		if tc.scene != "" && c.Scenes()[tc.scene] == 0 {
+			t.Errorf("%s: the scene %s did not happen: %v", tc.name, tc.scene, c.Scenes())
+		}
+	}
+	wrongRows := slices.Clone(rows)
+	wrongRows[0] = []history.Value{history.StringValue(tn), history.Int64Value(1 << 40)}
+	for _, tc := range []struct {
+		name string
+		ops  []history.Op
+		inv  string
+		part string
+	}{
+		{"a CROSS TENANT read of a fenced tenant that succeeded", crossRead(ops, fenceOpTokenQuery, FenceCrossSQL, history.OK, rows), "TN-4", "has a fence through its window"},
+		{"a CROSS TENANT read that failed with TENANT_FENCED without a fence", crossRead(ops, fenceOpStaleQuery, FenceCrossSQL, history.Fail, nil), "TX-4", "no tenant has a fence in its window"},
+		{"a read with EXCLUDING FENCED of the rows of a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceExcludingSQL, history.OK, rows), "TN-4", "which has a fence through its window"},
+		{"a read with EXCLUDING FENCED of wrong rows of a tenant without a fence", crossRead(ops, fenceOpStaleQuery, FenceExcludingSQL, history.OK, wrongRows), "TX-3", "which the table has at no LSN"},
+		{"a read with EXCLUDING FENCED that leaves out a tenant without a fence", crossRead(ops, fenceOpStaleQuery, FenceExcludingSQL, history.OK, nil), "TX-3", "returns no row of the tenant"},
+		{"a read of another fence ID of a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.OK, view("00000000-0000-0000-0000-000000000000")), "TX-3", "returns the fence ID"},
+		{"a read of the fences that leaves out a fenced tenant", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.OK, nil), "TX-3", "returns no row of the tenant"},
+		{"a read of the fences that failed with TENANT_FENCED", crossRead(ops, fenceOpTokenQuery, FenceViewSQL, history.Fail, nil), "TX-4", "reads only system views"},
+		{"a read of the counters that failed with TENANT_FENCED", crossRead(ops, fenceOpTokenQuery, "CROSS TENANT "+AutoIncrementsSQL, history.Fail, nil), "TX-4", "reads only system views"},
+	} {
+		wantViolation(t, tc.name, checkFenceFixture(t, tc.ops, commits, shardOf).Violations(), tc.inv, tc.part)
 	}
 }
 

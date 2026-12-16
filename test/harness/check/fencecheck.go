@@ -49,7 +49,8 @@ import (
 //     fence it reads or sets, no lone settlement or extension of a
 //     delivery of such a tenant commits, and the entry that sets a new fence
 //     gives back each event of the tenant in delivery with one delivery
-//     less (consumercheck.go). No range of an entry deletes a fence.
+//     less, and leaves none in delivery (consumercheck.go). No range of an
+//     entry deletes a fence.
 //   - TX-2: an entry writes the fence of a tenant only for a fence request
 //     of the tenant: FENCE TENANT writes the digest of its fence_token, with
 //     a new fence ID unless the fence had that digest, and UNFENCE TENANT
@@ -57,12 +58,12 @@ import (
 //     such a request of the history that has no marker.
 //   - TX-4: a request that failed with TENANT_FENCED fails so on a fence of
 //     its tenant at some LSN of its window. A CROSS TENANT request that
-//     failed so has a fenced tenant in its window.
+//     failed so reads a table, and has a fenced tenant in its window.
 //   - TX-3: a CROSS TENANT read that succeeded without EXCLUDING FENCED
 //     (FenceCrossSQL) reads no tenant that was fenced through its window,
 //     a read with EXCLUDING FENCED (FenceExcludingSQL) returns no row of
-//     such a tenant, and returns the rows of a tenant without a fence
-//     through its window at some LSN of that window, and a read of
+//     such a tenant, and returns the rows of each tenant without a fence
+//     in its window at some LSN of that window, and a read of
 //     system.tenant_fences (FenceViewSQL) returns the fence ID of a fence of
 //     each tenant at some LSN of its window, and each tenant that has a fence
 //     through its window.
@@ -107,6 +108,10 @@ type fenceChecker struct {
 	// with no marker made, and claimedAt the request of each such entry.
 	claimed   map[int]bool
 	claimedAt map[logentry.LSN]int
+	// apTenants holds the tenants that have a row of apTable in some
+	// version of the table, which loadTenants computes when a read first
+	// needs them.
+	apTenants []string
 }
 
 func newFenceChecker() *fenceChecker {
@@ -596,6 +601,10 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 	}
 	switch {
 	case op.Outcome == history.Fail && op.Reason == reasons.TenantFenced.Reason():
+		if readsSystemViews(sql) {
+			c.add("TX-4", "the CROSS TENANT Query %q of operation %d, which reads only system views, failed with TENANT_FENCED", sql, op.ID)
+			return
+		}
 		if len(fencedIn) == 0 {
 			c.add("TX-4", "the CROSS TENANT Query of operation %d failed with TENANT_FENCED, and no tenant has a fence in its window", op.ID)
 			return
@@ -617,14 +626,33 @@ func (c *TxChecker) checkCrossFence(i int, done []int) {
 	}
 }
 
+// readsSystemViews reports whether each FROM and JOIN of the statement sql
+// names a system view: a fence of a tenant does not refuse such a read.
+func readsSystemViews(sql string) bool {
+	read := false
+	for _, word := range []string{" FROM ", " JOIN "} {
+		for rest := sql; ; {
+			_, after, ok := strings.Cut(rest, word)
+			if !ok {
+				break
+			}
+			if !strings.HasPrefix(after, "system.") {
+				return false
+			}
+			read, rest = true, after
+		}
+	}
+	return read
+}
+
 // isLoadTenant reports whether the tenant ref is a tenant of h_tenant, the
 // tenant type of apTable.
 func isLoadTenant(ref string) bool { return RefTypeName(ref) == sqlmodel.TenantTypeName }
 
 // checkExcludingRead checks the read FenceExcludingSQL of operation i: it
 // returns no row of the tenants of fencedThrough, and the rows of each
-// other tenant of h_tenant without a fence through its window at some LSN
-// of that window.
+// other tenant of h_tenant without a fence in its window at some LSN of
+// that window, which are no rows for a tenant that it leaves out.
 func (c *TxChecker) checkExcludingRead(i int, done []int, fencedThrough []string) {
 	op := c.ops[i]
 	res := results(op)
@@ -663,6 +691,38 @@ func (c *TxChecker) checkExcludingRead(i int, done []int, fencedThrough []string
 			skipped = false
 		}
 	}
+	for _, ref := range c.loadTenants() {
+		if _, ok := got[ref]; ok || slices.ContainsFunc(c.fenceWindow(i, done, ref), func(f *keyspace.TenantFence) bool { return f != nil }) {
+			continue
+		}
+		if lower, upper := c.tenantWindow(i, done, ref); !c.tenantIDsIn(ref, lower, upper, nil) {
+			c.add("TX-3", "the read %q of operation %d returns no row of the tenant %q, which has no fence in its window, and the table has rows of it at each LSN of its window from %d to %d", FenceExcludingSQL, op.ID, ref, lower, upper)
+		}
+	}
+}
+
+// loadTenants returns the tenants that have a row of apTable in some
+// version of the table, in order.
+func (c *TxChecker) loadTenants() []string {
+	if c.fences.apTenants != nil {
+		return c.fences.apTenants
+	}
+	set := map[string]bool{}
+	for _, v := range c.model.versions[ApTable] {
+		if v.table == nil {
+			continue
+		}
+		for _, row := range v.rows {
+			if tn, ok := sqlmodel.RowTenant(v.table, row); ok {
+				set[tn] = true
+			}
+		}
+	}
+	c.fences.apTenants = slices.Sorted(maps.Keys(set))
+	if c.fences.apTenants == nil {
+		c.fences.apTenants = []string{}
+	}
+	return c.fences.apTenants
 }
 
 // tenantIDsIn reports whether apTable has the keys want of the tenant ref,

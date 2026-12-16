@@ -55,6 +55,12 @@ const (
 	// delivery of such an event after the fence.
 	SceneFenceGaveBack    = "fence_gave_back_delivery"
 	SceneFenceRedelivered = "fence_given_back_delivered_again"
+	// SceneFenceKeptWaiting is an event that waited for a redelivery, after
+	// a NAK or a DEFER, when the entry of a FENCE TENANT of its tenant
+	// committed, and SceneFenceWaitingRedelivered the next delivery of such
+	// an event.
+	SceneFenceKeptWaiting        = "fence_kept_waiting_event"
+	SceneFenceWaitingRedelivered = "fence_waiting_event_delivered_again"
 	// SceneFenceRefusedSettle and SceneFenceRefusedExtend are a lone
 	// settlement and an Extend of a delivery of a fenced tenant that failed
 	// with TENANT_FENCED.
@@ -79,5 +85,5 @@ var FenceSceneNames = []string{
 	SceneUnfenced, SceneUnfenceForced, SceneFencedWriteWithToken, SceneFencedReadWithToken,
 	SceneFenceRefusedQuery, SceneFenceRefusedBatch, SceneFenceRefusedTransaction, SceneFenceRefusedStaleToken, SceneFenceRefusedCross,
 	SceneFenceRaceAborted, SceneFenceCrossDisjoint, SceneFenceExcludingSkipped, SceneFenceViewRead, SceneFenceReplayAfterUnfence,
-	SceneFenceGaveBack, SceneFenceRedelivered, SceneFenceRefusedSettle, SceneFenceRefusedExtend, SceneFenceRefusedExtendScheduled, SceneFenceFairSkipped,
+	SceneFenceGaveBack, SceneFenceRedelivered, SceneFenceKeptWaiting, SceneFenceWaitingRedelivered, SceneFenceRefusedSettle, SceneFenceRefusedExtend, SceneFenceRefusedExtendScheduled, SceneFenceFairSkipped,
 }

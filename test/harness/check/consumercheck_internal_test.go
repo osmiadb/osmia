@@ -2474,8 +2474,9 @@ func (h *consumerHistory) givenBack(tn string, n byte, count uint64) logentry.Ta
 // The entry of a new fence of a tenant gives each delivery of the tenant
 // back with one delivery less, and the next delivery after the fence counts
 // on from there. Without the fence, the same move is a delivery that ends
-// with no settlement (EV-2), a delivery to a fenced tenant breaks TN-4, and
-// a give back that keeps the deliver_count breaks EV-1.
+// with no settlement (EV-2), a delivery to a fenced tenant breaks TN-4, a
+// give back that keeps the deliver_count breaks EV-1, and a fence that
+// leaves a delivery of the tenant in process breaks TN-4.
 func TestTheChecksOfTheConsumersFollowTheGiveBackOfAFence(t *testing.T) {
 	start := func() *consumerHistory {
 		h := newConsumerHistory(t)
@@ -2501,6 +2502,16 @@ func TestTheChecksOfTheConsumersFollowTheGiveBackOfAFence(t *testing.T) {
 	h = start()
 	h.fenceEntry("a", h.delInflight("a", 1), h.givenBack("a", 1, 1))
 	expectOnly(t, h.violations(), "EV-1", "gives back the delivery 1")
+
+	h = start()
+	h.fenceEntry("a")
+	expectOnly(t, h.violations(), "TN-4", "in process with a delivery")
+
+	h = start()
+	h.entry(-1, h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	h.fenceEntry("a", h.delInflight("a", 1), h.givenBack("a", 1, 0))
+	expectOnly(t, h.violations(), "TN-4", "in process with a delivery")
 }
 
 // A first delivery of an event that a fence gave back counts on from the

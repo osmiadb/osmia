@@ -251,12 +251,14 @@ func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryCha
 // checkRaises checks the counters that the SET AUTO_INCREMENT statements of
 // the batch that b ran raise, against the entry at lsn with the changes ch:
 // the counter after the entry is at least the largest value that the
-// statements give it (TX-2), and the numbers that the batch takes from it
-// after the first such statement are above that value (TX-3). A SET
-// AUTO_INCREMENT does not lower a counter, which checkNumbers checks.
+// statements give it (TX-2), and each number that the batch takes from it
+// after such a statement is above the largest value that the statements up
+// to then give it (TX-3). A SET AUTO_INCREMENT does not lower a counter,
+// which checkNumbers checks.
 func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
-	for _, key := range slices.Sorted(maps.Keys(b.raised)) {
-		n := b.raised[key]
+	for _, key := range slices.Sorted(maps.Keys(b.raises)) {
+		rs := b.raises[key]
+		n := rs[len(rs)-1].floor
 		after := c.counterValue(key, lsn)
 		if after < n {
 			add("TX-2", "leaves the counter %x of an AUTO_INCREMENT column at %d, and its SET AUTO_INCREMENT raises it to %d", key, after, n)
@@ -266,12 +268,18 @@ func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 				c.scenes[SceneSetAutoIncrementKept]++
 			}
 		}
-		at := min(b.raisedAt[key], len(b.recorded[key]))
-		for _, v := range b.recorded[key][at:] {
-			if num, ok := counterUint64(v); ok && num <= n {
-				add("TX-3", "gives the number %d of the counter %x of an AUTO_INCREMENT column to a row of a statement after its SET AUTO_INCREMENT to %d", num, key, n)
-			} else if ok {
-				c.scenes[SceneNumberAfterRaise]++
+		recorded := b.recorded[key]
+		for k, r := range rs {
+			end := len(recorded)
+			if k+1 < len(rs) {
+				end = min(rs[k+1].at, end)
+			}
+			for _, v := range recorded[min(r.at, end):end] {
+				if num, ok := counterUint64(v); ok && num <= r.floor {
+					add("TX-3", "gives the number %d of the counter %x of an AUTO_INCREMENT column to a row of a statement after its SET AUTO_INCREMENT to %d", num, key, r.floor)
+				} else if ok {
+					c.scenes[SceneNumberAfterRaise]++
+				}
 			}
 		}
 	}
@@ -818,6 +826,10 @@ func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *
 		}
 		if !cross && ref != tn {
 			c.add("TN-1", "operation %d of the tenant %q reads the counter of the tenant %q in system.auto_increments", op.ID, tn, ref)
+			continue
+		}
+		if seen[key] {
+			c.add("TX-3", "operation %d reads two rows of system.auto_increments for the counter of %s of the tenant %q", op.ID, ApTable, ref)
 			continue
 		}
 		seen[key] = true

@@ -328,6 +328,9 @@ type consumerChecker struct {
 	// gaveBack holds the events in delivery that the entry of a FENCE
 	// TENANT gave back, until their next delivery.
 	gaveBack map[cevent]bool
+	// waitedFenced holds the events that waited for a redelivery when the
+	// entry of a FENCE TENANT committed, until their next delivery.
+	waitedFenced map[cevent]bool
 	// owed holds, for each tenant of each Consumer, the events that its last
 	// SEEK gives and that did not wait for a delivery or come into process
 	// since.
@@ -844,7 +847,7 @@ func newConsumerChecker() *consumerChecker {
 		lastExpired: map[cevent]bool{}, resume: map[orderingScope]bool{},
 		deliveries: map[deliveryKey]*deliveryStart{}, dead: map[cevent]logentry.LSN{}, purged: map[string][]logentry.LSN{},
 		seeks: map[cgroup][]seekAt{}, seekEnded: map[deliveryKey]logentry.LSN{}, deadLeft: map[cevent]logentry.LSN{},
-		redriven: map[cevent]uint64{}, gaveBack: map[cevent]bool{}, owed: map[cgroup]*seekOwed{}, oneTenant: map[string]bool{},
+		redriven: map[cevent]uint64{}, gaveBack: map[cevent]bool{}, waitedFenced: map[cevent]bool{}, owed: map[cgroup]*seekOwed{}, oneTenant: map[string]bool{},
 		scenes: Scenes{
 			SceneRedeliveredAfterExpiry: 0, SceneDLQMaxDeliver: 0, SceneDLQLimitDeleted: 0, SceneAlterWhileDelivering: 0, SceneTenantFlood: 0,
 			SceneTenantAtMaxInflight: 0, SceneOrderingKeyBlockedByNak: 0, SceneOrderingKeyResumedAfterDLQ: 0, SceneRedriveWhileDelivering: 0,
@@ -1103,6 +1106,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		}
 		if cc.shards[shard] != nil {
 			c.checkPurge(lsn, i, shard, nil)
+			c.checkFencedDeliveries(lsn, cc.shards[shard])
 		}
 		c.checkQueueSizes(lsn, shard, queues)
 		return nil
@@ -1314,7 +1318,34 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	c.checkQueueSizes(lsn, shard, queues)
 	c.checkFairness(lsn, shard, capBefore, delivered, shrunk)
 	c.checkPurge(lsn, i, shard, writes)
+	c.checkFencedDeliveries(lsn, s)
 	return nil
+}
+
+// checkFencedDeliveries checks TN-4 on the state s of the Consumers after
+// the committed entry at lsn: no event of a tenant whose fence the entry
+// sets to another digest stays in process with a delivery, since the entry
+// gives each such delivery back (checkGiveBack). It notes the events of
+// such a tenant that wait for a redelivery.
+func (c *TxChecker) checkFencedDeliveries(lsn logentry.LSN, s *cshard) {
+	if c.fences == nil || len(c.fences.setting) == 0 {
+		return
+	}
+	cc := c.consumers
+	for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
+		if ref := groupRef(g.tenant); ref == "" || !c.fences.setting[ref] {
+			continue
+		}
+		st := s.groups[g]
+		for _, id := range slices.SortedFunc(maps.Keys(st.inflight), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
+			if st.inflight[id].inflight.Delivering() {
+				c.add("TN-4", "the FENCE TENANT at LSN %d leaves the event %s of the Consumer %s %s in process with a delivery", lsn, c.eventTagOf(id), cc.consumerName(g.consumer), describeGroupTenant(g))
+				continue
+			}
+			cc.waitedFenced[cevent{consumer: g.consumer, id: id}] = true
+			cc.scenes[SceneFenceKeptWaiting]++
+		}
+	}
 }
 
 // clearsTenant reports whether the batch of operation i deletes the events
@@ -1441,6 +1472,10 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		if cc.gaveBack[ev] {
 			delete(cc.gaveBack, ev)
 			cc.scenes[SceneFenceRedelivered]++
+		}
+		if cc.waitedFenced[ev] {
+			delete(cc.waitedFenced, ev)
+			cc.scenes[SceneFenceWaitingRedelivered]++
 		}
 	}
 	if giveBack {

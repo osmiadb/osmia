@@ -127,12 +127,10 @@ type batchRun struct {
 	// by the key of the counter, and counters the counters that it used.
 	numbers  map[string][]history.Value
 	counters map[string]bool
-	// raised holds the largest value that a SET AUTO_INCREMENT of the batch
-	// gives each counter, by the key of the counter, and raisedAt the
-	// numbers of the counter that the batch had taken when the first SET
-	// AUTO_INCREMENT of the counter ran.
-	raised   map[string]uint64
-	raisedAt map[string]int
+	// raises holds the SET AUTO_INCREMENT statements of the batch that raise
+	// each counter, by the key of the counter, in the order in which they
+	// ran.
+	raises map[string][]counterRaise
 	// recorded holds the numbers of each counter that the committed entry
 	// recorded, which unused gives back.
 	recorded map[string][]history.Value
@@ -222,7 +220,7 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, keyDeletes: map[string]bool{},
 		created: map[string]*syntax.CreateTable{}, createdAlters: map[string][]*syntax.AlterTable{}, createdTypes: map[string]*syntax.CreateType{}, droppedTypes: map[string]bool{}, batchTypes: map[string]*catalog.NominalType{},
 		createdStreams: map[string]*syntax.CreateStream{}, createdQueues: map[string]*syntax.CreateQueue{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: sqlmodel.AnyVolatile{},
-		numbers: map[string][]history.Value{}, counters: map[string]bool{}, raised: map[string]uint64{}, raisedAt: map[string]int{}, entries: map[string]bool{},
+		numbers: map[string][]history.Value{}, counters: map[string]bool{}, raises: map[string][]counterRaise{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
 		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},

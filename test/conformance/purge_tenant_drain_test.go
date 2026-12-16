@@ -193,3 +193,78 @@ func TestPurgeTenantSkipsAConsumerThatSoughtPastAnEmit(t *testing.T) {
 		},
 	})
 }
+
+// After a statement whose effect only the commit knows, a PURGE TENANT
+// without FORCE does not hide it from the PURGE TENANT that follows: the
+// commit fails at the first one, not with what a later statement added.
+func TestPurgeTenantKeepsTheEffectOfASeekAfterAPurgeWithoutForce(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, drainTargets...)
+			cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO TIMESTAMP '2099-01-01T00:00:00Z'"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO events (type) VALUES ('x')"))
+			got := cl.executeTx(t, inTenant("acme", sqlStep("SEEK CONSUMER w TO EARLIEST"), sqlStep("PURGE TENANT"),
+				sqlStep("EMIT ASYNC INTO inbox (n) VALUES (1)"), sqlStep("PURGE TENANT")))
+			notDrained(t, "a SEEK, PURGE TENANT, an EMIT ASYNC INTO, and PURGE TENANT", got, "pending", 1)
+		},
+	})
+}
+
+// A TERM of a receipt whose event a statement before it removed or finished
+// puts no event in a DLQ, so the commit fails with RECEIPT_INVALID and not
+// with TENANT_NOT_DRAINED.
+func TestPurgeTenantCountsNoDeadLetterForATermOfAFinishedEvent(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, drainTargets...)
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO jobs (type) VALUES ('r1')"))
+			worker := newClient(t, s, entryGRPC)
+			cs := worker.consumeFor(t, "jobs", "acme")
+			cs.credit(t, 1)
+			r1 := stringValue(cs.next(t).GetReceipt())
+			term := func(what string, before ...*osmiav1.SqlStep) {
+				t.Helper()
+				got := cl.executeTx(t, inTenant("acme", append(before, sqlStep("TERM ON jobs $p1", r1), sqlStep("PURGE TENANT"))...))
+				if got.reason != "RECEIPT_INVALID" {
+					t.Errorf("%s, a TERM of the same receipt, and PURGE TENANT = %v, want RECEIPT_INVALID", what, got)
+				}
+			}
+			term("PURGE TENANT FORCE", sqlStep("PURGE TENANT FORCE"))
+			cl.emitIn(t, "acme", sqlStep("ACK ON jobs $p1", r1))
+			term("an ACK in an earlier transaction")
+		},
+	})
+}
+
+// An INSERT INTO dead_letters() takes a sequence number of its Stream, so an
+// EMIT after it gets the next one, which a Consumer that sought to that
+// number takes.
+func TestPurgeTenantCountsTheSequenceNumberOfAnInsertedDeadLetter(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, drainTargets...)
+			cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO SEQ 2"))
+			got := cl.executeTx(t, inTenant("acme", sqlStep("INSERT INTO dead_letters(w) (type) VALUES ('d1')"),
+				sqlStep("EMIT INTO events (type) VALUES ('x')"), sqlStep("PURGE TENANT")))
+			notDrained(t, "an INSERT INTO dead_letters(), an EMIT, and PURGE TENANT", got, "pending", 1)
+		},
+	})
+}

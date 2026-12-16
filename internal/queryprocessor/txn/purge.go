@@ -35,16 +35,18 @@ import (
 // Stream that takes it, INSERT INTO dead_letters() adds an event to a DLQ,
 // DELETE FROM dead_letters() and REDRIVE take the events that they name
 // from a DLQ, REDRIVE gives them back to their Consumer, an ACK finishes
-// its event, a TERM moves its event to the DLQ, and a CANCEL removes its
-// event. The receipts of an ACK, a TERM, and a CANCEL count as valid: a
+// its event, a TERM moves a waiting event to the DLQ, and a CANCEL removes
+// its event. An EMIT and an INSERT INTO dead_letters() each take the next
+// sequence number of their Stream. The receipts of an ACK, a TERM, and a CANCEL count as valid: a
 // commit with a receipt that is not fails anyway.
 //
 // A NAK, a DEFER, and a SEEK of the tenant have an effect that the
 // statement does not know: a NAK or a DEFER moves its event to the DLQ or
 // not by the counts of its deliveries, and a SEEK gives the Consumer the
 // events after its place. After one of them, the statement checks nothing,
-// and the commit decides, until a later PURGE TENANT [FORCE] of the tenant
-// removes its effect. The reads of the counts are no reads of the
+// and the commit decides, until a later PURGE TENANT FORCE of the tenant
+// removes its effect. A PURGE TENANT without FORCE does not: the commit can
+// fail at it. The reads of the counts are no reads of the
 // transaction: PURGE TENANT reads no range.
 
 // drainConsumer is a Consumer or a Queue whose events have the tenant type
@@ -81,13 +83,12 @@ type drainState struct {
 }
 
 // clear removes every event of the tenant, with the state of the tenant in
-// each Consumer.
+// each Consumer. It leaves unsure as it is.
 func (d *drainState) clear() {
 	clear(d.pending)
 	clear(d.dlq)
 	clear(d.scheduled)
 	d.outbox = 0
-	d.unsure = false
 	for _, c := range d.consumers {
 		c.stats = keyspace.ConsumerTenantStats{}
 	}
@@ -173,6 +174,12 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 		case opPurge:
 			if op.tenant == tn {
 				d.clear()
+				// The drain check of a PURGE TENANT without FORCE can fail
+				// at the commit on the effect that the statement does not
+				// know, so only a FORCE removes that effect.
+				if op.force {
+					d.unsure = false
+				}
 			}
 		case opTruncate:
 			if op.tenant == tn {
@@ -192,6 +199,7 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 			}
 			d.becomeVisible(op.stream, now, seq)
 		case opInsertDLQ:
+			d.nextSeq[op.stream]++
 			e := op.insertDLQ.Event
 			if eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant) == kt {
 				d.dlq[catalog.ObjectID(op.insertDLQ.Consumer)]++
@@ -222,8 +230,12 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 			case commitrequest.SettleAck:
 				take(d.pending, catalog.ObjectID(x.Consumer), 1)
 			case commitrequest.SettleTerm:
-				take(d.pending, catalog.ObjectID(x.Consumer), 1)
-				d.dlq[catalog.ObjectID(x.Consumer)]++
+				// With no waiting event, the receipt is not valid and the
+				// commit fails, so the TERM puts nothing in the DLQ.
+				if id := catalog.ObjectID(x.Consumer); d.pending[id] > 0 {
+					d.pending[id]--
+					d.dlq[id]++
+				}
 			case commitrequest.SettleExtend:
 			case commitrequest.SettleNak, commitrequest.SettleDefer:
 				d.unsure = true

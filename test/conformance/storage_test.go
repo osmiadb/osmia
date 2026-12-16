@@ -307,16 +307,32 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 			t.Errorf("after the inserts, %s with the kind %q is %v, want more than 0", m.name, m.kind, v)
 		}
 	}
-	r.cl.batch(t, sqlStep("DROP TABLE gone"))
 	r.stopped(t)
+
+	// A merge rewrites the files that a drop narrows, and leaves no deleted
+	// data. So the drop comes after the merges of level 0 end: with one run
+	// of level 0 left, no merge starts. The drop writes no run of level 0 at
+	// the stop, so no merge starts after it either. /metrics ends the wait
+	// when the merges end; a server that keeps merging fails the test at the
+	// limit of the time of the tests.
+	two := startStorageServer(t, dir)
+	for {
+		families := endpointsScrape(t, two.s)
+		if endpointsGauge(t, families, "osmia_storage_level0_runs") < 2 && endpointsGauge(t, families, "osmia_storage_merge_pending_bytes") == 0 {
+			break
+		}
+	}
+	two.cl.batch(t, sqlStep("DROP TABLE gone"))
+	two.stopped(t)
 
 	again := startStorageServer(t, dir)
 	const age = 3 * time.Hour
 	again.advance(age)
-	if got := gauge(t, again.s, "osmia_storage_deleted_data_files"); got <= 0 {
+	families = endpointsScrape(t, again.s)
+	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_files"); got <= 0 {
 		t.Errorf("after the drop, osmia_storage_deleted_data_files is %v, want more than 0", got)
 	}
-	if got := gauge(t, again.s, "osmia_storage_deleted_data_oldest_age_seconds"); got != age.Seconds() {
+	if got := endpointsGauge(t, families, "osmia_storage_deleted_data_oldest_age_seconds"); got != age.Seconds() {
 		t.Errorf("after the drop and %s on the clock of the server, osmia_storage_deleted_data_oldest_age_seconds is %v, want %v", age, got, age.Seconds())
 	}
 }

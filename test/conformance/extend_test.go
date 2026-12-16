@@ -176,6 +176,7 @@ func TestTheNodeOpensAtMost10000StreamsOfConsume(t *testing.T) {
 		entry:  GRPCOnly("Consume requires bidirectional streaming over gRPC"),
 		config: InMemoryOnly("the limit counts the streams of the node, whatever keeps its data"),
 		send:   NoTransactions("the test opens streams of Consume alone"),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			const limit, conns = 10_000, 50

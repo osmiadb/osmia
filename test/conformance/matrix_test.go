@@ -160,7 +160,8 @@ type scenario struct {
 	config ConfigAxis
 	send   SendAxis
 	// large says that the scenario sends, receives, or makes the server
-	// hold values near a limit of a size. Each of its combinations holds a
+	// hold values near a limit of a size, or holds many requests or streams
+	// near a limit of a count. Each of its combinations holds a
 	// place among the tests of large values while it runs, and only one of
 	// its combinations runs unless the flag -large-all asks for all: see
 	// holdLargeValues, largeOnce, and largeCombination.

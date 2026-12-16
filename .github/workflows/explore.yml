@@ -246,13 +246,21 @@ jobs:
       # except test/conformance and test/harness, with the race detector:
       # the job new-tests of ci.yml builds some of them. The part units runs
       # only some of them, so the runner that saves the cache builds the
-      # others first. -exec /bin/true builds each test and runs none.
+      # others first. -exec /bin/true builds each test and runs none. The
+      # conformance parts with the race detector use the cache too: their
+      # tests build both osmia binaries with -trimpath and the race
+      # detector, which give other build actions than the tests, so the
+      # runner builds the binaries the same way.
       - name: Build the tests of the cache of the kind
         if: matrix.save && matrix.kind == 'race-rest' && needs.plan.outputs.main == 'true' && steps.go.outputs.cache-hit != 'true'
         run: |
           list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
           mapfile -t packages <<< "$list"
           go test -race -tags osmiatest -exec /bin/true "${packages[@]}"
+          bin=$(mktemp -d)
+          CGO_ENABLED=1 go build -trimpath -race -o "$bin/osmia" ./cmd/osmia
+          CGO_ENABLED=1 go build -trimpath -race -tags osmiatest -o "$bin/osmia-test" ./cmd/osmia
+          rm -r "$bin"
       - uses: ./.github/actions/part
         with:
           name: ${{ matrix.name }}

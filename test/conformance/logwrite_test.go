@@ -71,7 +71,7 @@ func TestLogWriteFailureIsCountedAndTheServerKeepsRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := startProgramTo(t, osmiaPath(t), []string{"--in-memory", "--listen", listenAnyPort, "--log-level", "debug"}, nil, w)
+	p := startProgramTo(t, osmiaPath(t), []string{"--in-memory", "--listen", listenAnyPort, "--log-level", "debug"}, osmiaEnv(nil), w)
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}

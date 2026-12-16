@@ -73,7 +73,8 @@ func (e *BitmapExpr) falseOnNull() bool {
 	if e.Kind == scanplan.BitmapAnd {
 		return slices.ContainsFunc(e.Children, (*BitmapExpr).falseOnNull)
 	}
-	empty := e.Kind == scanplan.BitmapIn && len(e.Values) == 0 || e.Kind == scanplan.BitmapUnique && e.KeyEmpty
+	empty := e.Kind == scanplan.BitmapIn && len(e.Values) == 0 ||
+		(e.Kind == scanplan.BitmapPK || e.Kind == scanplan.BitmapUnique) && e.KeyEmpty
 	return empty && !e.NullUnknown
 }
 

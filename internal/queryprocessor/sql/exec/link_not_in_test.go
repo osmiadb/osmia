@@ -110,3 +110,77 @@ func TestNotInAnEmptyQueryKeepsTheRowsOfANullLinkColumn(t *testing.T) {
 		})
 	}
 }
+
+// a.b.c.id, the primary key of the target of two ENFORCED links whose keys
+// are the primary keys of their targets, is the key a.bid. NOT (a.b.c.id IN
+// (<query>)) keeps the row whose link is unset when the query gives no row,
+// and NOT has(ARRAY[], a.b.c.id), which is UNKNOWN on it, drops it.
+func TestNotInAnEmptyQueryKeepsTheRowsOfANullLinkToAPrimaryKey(t *testing.T) {
+	i64 := types.Of(types.Int64)
+	ni64, err := types.NullableOf(i64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := func(id catalog.ObjectID, cols ...catalog.Column) *catalog.Table {
+		t.Helper()
+		tab := catalog.NewTable(id)
+		for _, col := range cols {
+			if _, err := tab.AddColumn(col.Name, col.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tab.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+			t.Fatal(err)
+		}
+		return tab
+	}
+	// c (id INT64, PRIMARY KEY (id))
+	c := table(211, catalog.Column{Name: "id", Type: i64})
+	// b (cid INT64, other INT64, PRIMARY KEY (cid), INDEX (other),
+	//    LINK c(cid) TO c ENFORCED)
+	b := table(212, catalog.Column{Name: "cid", Type: i64}, catalog.Column{Name: "other", Type: i64})
+	if _, err := b.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddLink("c", []catalog.ColumnID{1}, c.ID, "public", "c", true); err != nil {
+		t.Fatal(err)
+	}
+	// a (id INT64, bid Nullable(INT64), PRIMARY KEY (id), INDEX (bid),
+	//    LINK b(bid) TO b ENFORCED)
+	a := table(213, catalog.Column{Name: "id", Type: i64}, catalog.Column{Name: "bid", Type: ni64})
+	if _, err := a.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AddLink("b", []catalog.ColumnID{2}, b.ID, "public", "b", true); err != nil {
+		t.Fatal(err)
+	}
+	// empties (id INT64, PRIMARY KEY (id))
+	empties := table(214, catalog.Column{Name: "id", Type: i64})
+	cat := newMultiCatalog(namedTable{"c", c}, namedTable{"b", b}, namedTable{"a", a}, namedTable{"empties", empties})
+	tx := newPageTestTxn(cat)
+	execSQL(t, tx, cat, "INSERT INTO c (id) VALUES (1)")
+	execSQL(t, tx, cat, "INSERT INTO b (cid, other) VALUES (1, 10)")
+	execSQL(t, tx, cat, "INSERT INTO a (id, bid) VALUES (1, 1), (2, NULL)")
+	ids := func(sql string) []string {
+		t.Helper()
+		var out []string
+		for _, row := range execSQL(t, tx, cat, sql).Rows {
+			out = append(out, fmt.Sprint(row[0].AsInt64()))
+		}
+		slices.Sort(out)
+		return out
+	}
+	for _, q := range []struct {
+		where string
+		want  []string
+	}{
+		{"NOT (a.b.c.id IN (SELECT id FROM empties))", []string{"1", "2"}},
+		{"NOT (a.b.c.id IN (SELECT id FROM empties)) AND a.id > 0", []string{"1", "2"}},
+		{"NOT has(ARRAY[], a.b.c.id)", []string{"1"}},
+		{"a.b.c.id IN (SELECT id FROM empties)", nil},
+	} {
+		if got := ids("SELECT id FROM a WHERE " + q.where); !slices.Equal(got, q.want) {
+			t.Errorf("%s gives %v, want %v", q.where, got, q.want)
+		}
+	}
+}

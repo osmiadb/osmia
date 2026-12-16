@@ -37,43 +37,62 @@ type cursor struct {
 	busy bool
 }
 
-// cursorTxn is the Txn whose reads of ranges read through the cursor c.
+// cursorTxn is the Txn whose reads of ranges read through the cursor c. c
+// reads one range at a time: a read of a range inside the fn of a read
+// through c, as a page of a link reads its target for each group of its
+// index, reads through the Txn.
 type cursorTxn struct {
 	Txn
 	c txn.ReadCursor
+	// busy is true while a read through c runs.
+	busy bool
 }
 
 // Scan records the read of the range from lower up to upper, as the Scan of
-// the Txn does, and calls fn with each key of the range and its value,
-// through the cursor.
+// the Txn does, and calls fn with each key of the range and its value, as
+// LookupRange does.
 func (t *cursorTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := t.RecordReadRange(src, lower, upper); err != nil {
 		return err
 	}
-	return t.c.LookupRange(lower, upper, fn)
+	return t.LookupRange(lower, upper, fn)
 }
 
 // ScanReverse records the read of the range, as Scan does, and calls fn with
-// each key of the range and its value in reverse key order, through the
-// cursor.
+// each key of the range and its value in reverse key order, as
+// LookupRangeReverse does.
 func (t *cursorTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := t.RecordReadRange(src, lower, upper); err != nil {
 		return err
 	}
-	return t.c.LookupRangeReverse(lower, upper, fn)
+	return t.LookupRangeReverse(lower, upper, fn)
 }
 
 // LookupRange calls fn with each key from lower up to upper and its value,
-// through the cursor, and records no read.
+// through the cursor, or through the Txn inside a read through the cursor,
+// and records no read.
 func (t *cursorTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	if t.busy {
+		return t.Txn.LookupRange(lower, upper, fn)
+	}
+	t.busy = true
+	defer t.idle()
 	return t.c.LookupRange(lower, upper, fn)
 }
 
 // LookupRangeReverse calls fn with each key from lower up to upper and its
-// value, in reverse key order, through the cursor, and records no read.
+// value, in reverse key order, as LookupRange does.
 func (t *cursorTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	if t.busy {
+		return t.Txn.LookupRangeReverse(lower, upper, fn)
+	}
+	t.busy = true
+	defer t.idle()
 	return t.c.LookupRangeReverse(lower, upper, fn)
 }
+
+// idle ends a read through the cursor.
+func (t *cursorTxn) idle() { t.busy = false }
 
 // pathCursor is the key of the cursor of the path with an Index in the
 // cursors of a statement.

@@ -360,11 +360,12 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			return fallback(e)
 		}
 		return &access.BitmapExpr{
-			Kind:       scanplan.BitmapPK,
-			Source:     e.Source,
-			KeyRange:   kr.rng,
-			KeyEmpty:   kr.empty,
-			KeyUnknown: kr.unknown,
+			Kind:        scanplan.BitmapPK,
+			Source:      e.Source,
+			KeyRange:    kr.rng,
+			KeyEmpty:    kr.empty,
+			KeyUnknown:  kr.unknown,
+			NullUnknown: !kr.nullFalse,
 		}, nil
 
 	case scanplan.BitmapUnique:

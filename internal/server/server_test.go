@@ -387,3 +387,49 @@ func TestCreditReadersStartNoReaderAfterTheWait(t *testing.T) {
 		t.Error("start after wait ran the reader")
 	}
 }
+
+// A host name of --listen must resolve to at least one address, and only to
+// loopback addresses. An IP address is not resolved.
+func TestCheckLoopbackResolvesTheHostName(t *testing.T) {
+	ips := func(addrs ...string) []net.IPAddr {
+		var out []net.IPAddr
+		for _, a := range addrs {
+			out = append(out, net.IPAddr{IP: net.ParseIP(a)})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name    string
+		addr    string
+		resolve []net.IPAddr
+		err     error
+		ok      bool
+	}{
+		{name: "loopback names", addr: "localhost:0", resolve: ips("127.0.0.1", "::1"), ok: true},
+		{name: "no address", addr: "localhost:0"},
+		{name: "a name that is not loopback", addr: "localhost:0", resolve: ips("127.0.0.1", "192.0.2.1")},
+		{name: "a failed lookup", addr: "localhost:0", err: errors.New("no such host")},
+		{name: "loopback IP", addr: "127.0.0.1:0", ok: true},
+		{name: "IPv6 loopback", addr: "[::1]:0", ok: true},
+		{name: "unspecified IP", addr: "0.0.0.0:0"},
+		{name: "no host", addr: ":0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookups := 0
+			lookup := func(_ context.Context, host string) ([]net.IPAddr, error) {
+				lookups++
+				if host != "localhost" {
+					t.Errorf("lookup of %q, want localhost", host)
+				}
+				return tc.resolve, tc.err
+			}
+			err := checkLoopback(t.Context(), tc.addr, lookup)
+			if (err == nil) != tc.ok {
+				t.Errorf("checkLoopback(%q) = %v, want ok %t", tc.addr, err, tc.ok)
+			}
+			if want := strings.HasPrefix(tc.addr, "localhost:"); (lookups > 0) != want {
+				t.Errorf("checkLoopback(%q) resolved the host %d times, want a lookup %t", tc.addr, lookups, want)
+			}
+		})
+	}
+}

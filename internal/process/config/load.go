@@ -112,6 +112,24 @@ func parseArgs(args []string) ([]assignment, error) {
 	return out, nil
 }
 
+// AsksHelp says whether args, the command-line arguments of the server, ask
+// for its help: whether --help or -h is in the place of a flag. The argument
+// after a flag that takes its value from the next argument is that value, so
+// it does not ask for help. The help is not a flag of the server, so it has
+// no environment variable and no item in the configuration file.
+func AsksHelp(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			return true
+		}
+		name, _, hasValue := strings.Cut(args[i], "=")
+		if it, ok := item(name); ok && !hasValue && it.Kind() != serverflags.KindBool {
+			i++
+		}
+	}
+	return false
+}
+
 // item returns the flag of the name.
 func item(name string) (serverflags.Item, bool) {
 	for _, it := range serverflags.All() {
@@ -233,18 +251,19 @@ func parseLevel(s string) (slog.Level, bool) {
 // errNoPort is the error of an address without a port.
 var errNoPort = errors.New("it needs a port from 0 to 65535 after the last colon")
 
-// checkAddress checks that s is "<IP address>:<port>". The error does not
-// contain s.
+// checkAddress checks that s is "<host>:<port>", and that the host is an IP
+// address or localhost. Only the exact name localhost is taken: another name
+// would depend on DNS. The error does not contain s.
 func checkAddress(s string) error {
 	host, port, err := net.SplitHostPort(s)
 	if err != nil {
-		return errors.New("it is not in the form <IP address>:<port>")
+		return errors.New("it is not in the form <IP address>:<port> or localhost:<port>")
 	}
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return errNoPort
 	}
-	if net.ParseIP(host) == nil {
-		return errors.New("the host is not an IP address")
+	if net.ParseIP(host) == nil && host != "localhost" {
+		return errors.New("the host is not an IP address or localhost")
 	}
 	return nil
 }

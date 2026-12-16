@@ -108,3 +108,49 @@ func TestSettingsLeaveOutTheSecret(t *testing.T) {
 		t.Errorf("Settings has the keys %q, want every setting except admin_token", keys)
 	}
 }
+
+// --help and -h ask for help only in the place of a flag. The argument after
+// a flag that takes its value from the next argument is that value.
+func TestAsksHelp(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"--help"}, true},
+		{[]string{"-h"}, true},
+		{[]string{"--in-memory", "-h"}, true},
+		{[]string{"--listen", "127.0.0.1:0", "--help"}, true},
+		{[]string{"--listen=-h", "-h"}, true},
+		{[]string{"--no-such-flag", "-h"}, true},
+		{nil, false},
+		{[]string{"--listen", "-h"}, false},
+		{[]string{"--admin-token", "--help"}, false},
+		{[]string{"--listen=-h"}, false},
+		{[]string{"--help=true"}, false},
+		{[]string{"-help"}, false},
+		{[]string{"--in-memory", "--log-level", "--help"}, false},
+	} {
+		if got := AsksHelp(tc.args); got != tc.want {
+			t.Errorf("AsksHelp(%q) = %t, want %t", tc.args, got, tc.want)
+		}
+	}
+}
+
+// The host of an address is an IP address or localhost. Another name, also
+// localhost in another case, is refused.
+func TestCheckAddressTakesLocalhost(t *testing.T) {
+	for _, s := range []string{"localhost:0", "localhost:7600", "127.0.0.1:0", "[::1]:7600", "0.0.0.0:7600"} {
+		if err := checkAddress(s); err != nil {
+			t.Errorf("checkAddress(%q) = %v, want nil", s, err)
+		}
+	}
+	for _, s := range []string{"LOCALHOST:7600", "Localhost:7600", "example.com:7600", "localhost.:7600", "localhost", "localhost:x", ":7600"} {
+		if err := checkAddress(s); err == nil {
+			t.Errorf("checkAddress(%q) = nil, want an error", s)
+		}
+	}
+	c, err := Load([]string{"--listen", "localhost:0"}, noEnv, nil)
+	if err != nil || c.Listen != "localhost:0" {
+		t.Errorf("Load(--listen localhost:0) = %+v, %v, want the address", c, err)
+	}
+}

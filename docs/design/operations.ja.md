@@ -26,12 +26,14 @@
 * 空の環境変数は、空の値を設定する。空の値がそのフラグで有効でない場合は、エラーとする。
 * `bool` のフラグの環境変数は、`true` か `false` だけを受け付ける。それ以外の値は、エラーとする。
 * コマンドラインのフラグは、`--` で始める。`-name` のように `-` 1 つで始まる引数は、フラグではない。フラグでない引数は、エラーとする。
+* フラグの位置にある `--help` と `-h` は、使い方を求める。サーバーは起動せず、設定を読まず、データディレクトリにも触れない。使い方は [`osmia help`](cli.ja.md#osmia-help) と同じである。
 * `bool` 以外のフラグの値は、`--name value` と `--name=value` のどちらの形でも書ける。
 * `bool` のフラグは、`--name`、`--name=true`、`--name=false` のどれかで書く。`--name` だけのときは、`true` とする。それ以外の書き方は、エラーとする。
 * 同じフラグを 2 回以上渡すと、エラーとする。
 * コマンドラインの書き方の誤りでは、起動しない。終了コードは `3` である（[終了コード](errors-and-logs.ja.md#終了コード)）。
 * 値は、すべての出所のものを確かめる。優先順位の高い出所が上書きした値も、確かめる。有効でない値が 1 つでもあれば、起動しない（例：`--in-memory` と、`OSMIA_IN_MEMORY=yes`）。
-* `--listen` と `--raft-listen` のホストは、IP アドレスで書く。`localhost` のような名前は、エラーとする。
+* `--listen` と `--raft-listen` のホストは、IP アドレスか `localhost` で書く。`localhost` 以外の名前は、大文字の `LOCALHOST` も含めて、エラーとする。DNS に頼らずに、待ち受けるアドレスが決まるようにするためである。
+* ホストの `localhost` は、起動時に解決する。解決したアドレスが 1 つもない場合と、ループバックアドレスでないものを含む場合は、起動しない。
 * `--raft-advertise` と `--raft-peers` の各要素のアドレスには、ホスト名（DNS 名）または IP アドレスと、`1`〜`65535` のポートを書く。告知するアドレス（`--raft-advertise` を省略した場合は `--raft-listen` の値）のホストに未指定アドレス（`0.0.0.0`、`::`）は指定できず、ポートに `0` も指定できない（`--raft-listen` に `0.0.0.0` や `::` を指定する場合は、`--raft-advertise` に他のノードから到達できるアドレスを指定しなければならない）。満たさない場合は、起動しない。
 * Stream、Queue、Consumer などの設定はすべて DDL で行う。サーバーの設定項目は [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) のものに限る。
 * フラグに関わる規則は、次の節にもある。`--auth`・`--insecure`・`--tls-cert`・`--tls-key` は[既定の状態](security.ja.md#既定の状態)、`--admin-token` は[最初の管理者](security.ja.md#最初の管理者)、`--log-level` と監査イベントは[監査](errors-and-logs.ja.md#監査)、`--node-id`・`--raft-listen`・`--raft-advertise`・`--raft-peers`・`--raft-ca` は[起動と通信](high-availability.ja.md#起動と通信)、`--quiesce` は[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)にある。
@@ -142,7 +144,7 @@
 ## ログ
 
 * サーバーのログは、すべて標準出力（`stdout`）へ構造化 JSON（JSON Lines、1 行 1 JSON）で出力する。ログ形式の切り替え設定や、DB 内部でのファイルローテーションは持たない。
-* `stdout` は、プロセスが機械向けに出す JSON Lines の出力である。サーバーのログと、CLI の `--format json`（[CLI](cli.ja.md)）が、これに当たる。`stderr` は、人と、Go のランタイムのためのものである。Go のランタイムは、クラッシュの出力を、必ず `stderr` に書く。そのため、`stdout` には、JSON の行だけが出る。
+* `stdout` は、プロセスが機械向けに出す JSON Lines の出力である。サーバーのログと、CLI の `--format json`（[CLI](cli.ja.md)）が、これに当たる。`stderr` は、人と、Go のランタイムのためのものである。Go のランタイムは、クラッシュの出力を、必ず `stderr` に書く。そのため、`stdout` には、JSON の行だけが出る。ただし、使い方（[`osmia help`](cli.ja.md#osmia-help)）は、人が読む文で `stdout` に書く。ページャーなどに渡せるようにするためである。使い方を書くプロセスは、ログを出さない。
 * 行の形、`event` の一覧、監査イベントは、[ログ](errors-and-logs.ja.md#ログ)にある。
 
 ## ディスクの空きと書き込みの失敗

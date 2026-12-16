@@ -57,7 +57,8 @@ type commandFlag struct {
 	boolean bool
 }
 
-// errHelp is returned by parseRemote when the arguments ask for help.
+// errHelp is returned by parseRemote when the arguments ask for help. Help
+// wins over an error in the other arguments.
 var errHelp = errors.New("help")
 
 // parseRemote reads the arguments of a command: its own flags, the common
@@ -68,13 +69,18 @@ var errHelp = errors.New("help")
 // their order. stdoutTerminal decides the default of --format.
 func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEnv func(string) (string, bool), stdoutTerminal bool) (remoteOptions, []string, error) {
 	options := cmd.Options()
+	if asksHelp(func(name string) bool {
+		if f := findFlag(own, name); f != nil {
+			return !f.boolean
+		}
+		return optionTakesValue(options)(name)
+	}, args) {
+		return remoteOptions{}, nil, errHelp
+	}
 	given := map[string]string{}
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--help" || arg == "-h" {
-			return remoteOptions{}, nil, errHelp
-		}
 		if !strings.HasPrefix(arg, "-") {
 			positional = append(positional, arg)
 			continue

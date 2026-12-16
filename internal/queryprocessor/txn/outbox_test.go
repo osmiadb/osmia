@@ -61,6 +61,11 @@ func emitAsyncOf(t *testing.T, tx *Tx, dst keyspace.Tenant, target catalog.Objec
 	if got, _ := e.Value(reasons.MetadataLimit); got != "outbox" {
 		t.Errorf("the error %v has the limit %q, want outbox", err, got)
 	}
+	for _, f := range []reasons.MetadataField{reasons.MetadataObjectType, reasons.MetadataObjectName} {
+		if got, ok := e.Value(f); ok {
+			t.Errorf("the error %v names the object %q, want no object", err, got)
+		}
+	}
 	return e.Reason()
 }
 

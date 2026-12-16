@@ -1,9 +1,7 @@
 package conformance
 
 import (
-	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -201,44 +199,4 @@ func TestEmitAsyncReturnsTheValuesOfTheCommitOnlyAtTheCommit(t *testing.T) {
 		dry.DryRun = true
 		checkFailure(t, "an EMIT ASYNC INTO ... RETURNING _emitted_at of a dry run", cl.executeTx(t, dry), failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{"stepIndex": "0"}})
 	}))
-}
-
-// The outbox of a sender tenant holds up to 64 MiB of events that are not
-// delivered: an EMIT ASYNC INTO over it fails with TENANT_QUOTA_EXCEEDED
-// with the limit outbox and no object, in ExecuteTx, in a dry run, and in a
-// statement of an interactive transaction, and another sender tenant still
-// emits. The receiver is fenced, so that no event is delivered.
-func TestEmitAsyncStopsAtTheLimitOfTheOutboxOfTheSender(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  GRPCOnly("the limit of the outbox does not depend on the entry point"),
-		config: DiskOnly("64 MiB of events of the outbox are held on a disk"),
-		send:   BatchOnly("dry_run and a statement of an interactive transaction are in ExecuteTx and Transaction"),
-		large:  true,
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, asyncTargets...)
-			cl.fenceOf(t, "FENCE TENANT", "rcv", fenceToken("rcv"), sqlStep("FENCE TENANT"))
-			// Each event holds 1,040,000 bytes: 64 events fit in 64 MiB, and a
-			// 65th does not.
-			const eventBytes = 1_040_000
-			payload := strings.Repeat("p", eventBytes-16)
-			emit := func(n int) *osmiav1.SqlStep {
-				return sqlStep(fmt.Sprintf("EMIT ASYNC INTO shop_events (ws, n, note) VALUES ('rcv', u.n, $p1) FROM unnest(ARRAY[%s]) AS u(n)", strings.TrimSuffix(strings.Repeat("1,", n), ",")), stringValue(payload))
-			}
-			for range 8 {
-				cl.emitIn(t, "snd", emit(8))
-			}
-			full := failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"limit": "outbox", "stepIndex": "0"}}
-			checkFailure(t, "an EMIT ASYNC INTO over the limit of the outbox", cl.executeTx(t, inTenant("snd", emit(1))), full)
-			dry := inTenant("snd", emit(1))
-			dry.DryRun = true
-			checkFailure(t, "a dry run of an EMIT ASYNC INTO over the limit of the outbox", cl.executeTx(t, dry), full)
-			tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("snd")})
-			got, _ := tx.execute(t, emit(1))
-			checkFailure(t, "an EMIT ASYNC INTO over the limit of the outbox in a transaction", got, failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"limit": "outbox"}})
-			cl.emitIn(t, "other", emit(1))
-		},
-	})
 }

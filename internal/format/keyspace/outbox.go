@@ -792,7 +792,7 @@ func DecodeDedupCommittedAt(value []byte) (int64, error) {
 // OutboxEntry is the value of the key of one event of a group: the hour of
 // the emit, the commit time of the emit in microseconds since the Unix
 // epoch, the event ID, and the retained size of the event in bytes, which
-// the limits of the sender count.
+// the limits of the group and of the sender count.
 type OutboxEntry struct {
 	EmitHour        uint64
 	EmittedAtMicros int64

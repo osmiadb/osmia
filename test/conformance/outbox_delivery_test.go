@@ -269,16 +269,17 @@ func TestTheDropOfTheTargetDiscardsTheEventsOfEmitAsync(t *testing.T) {
 // TENANT_QUOTA_EXCEEDED, and leaves the sender room for other groups. A
 // sender tenant then stops at its own limit with TENANT_QUOTA_EXCEEDED, and
 // the Global Shard at its own limit with BUFFER_FULL, each with the limit
-// outbox and no object, while another sender still emits. PAUSE OUTBOX holds
-// the events, so that none is delivered. The server runs with the small
-// thresholds of the test-only build, so that kilobytes of events reach the
-// limits.
+// outbox and no object, while another sender still emits. Each limit stops
+// an EMIT ASYNC INTO in ExecuteTx, in a dry run, and in a statement of an
+// interactive transaction. PAUSE OUTBOX holds the events, so that none is
+// delivered. The server runs with the small thresholds of the test-only
+// build, so that kilobytes of events reach the limits.
 func TestEmitAsyncStopsAtTheLimitsOfTheGroupAndOfTheSender(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  GRPCOnly("the limits of the outbox do not depend on the entry point"),
 		config: AllConfigs(),
-		send:   BatchOnly("the limits of the outbox do not depend on the send mode"),
+		send:   BatchOnly("dry_run and a statement of an interactive transaction are in ExecuteTx and Transaction"),
 		run: func(t *testing.T, c combination) {
 			s, _ := startSmallIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -304,12 +305,25 @@ func TestEmitAsyncStopsAtTheLimitsOfTheGroupAndOfTheSender(t *testing.T) {
 			}
 			quota := failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"limit": "outbox", "stepIndex": "0"}}
 			full := failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"limit": "outbox", "stepIndex": "0"}}
+			// stopped checks that an emit from the sender from to the
+			// receiver rcv fails with want in a dry run, and in a statement
+			// of an interactive transaction, whose failure has no step
+			// index.
+			stopped := func(what, from, rcv string, want failure) {
+				t.Helper()
+				dry := inTenant(from, emit(rcv))
+				dry.DryRun = true
+				checkFailure(t, "a dry run of "+what, cl.executeTx(t, dry), want)
+				got, _ := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(from)}).execute(t, emit(rcv))
+				checkFailure(t, what+" in an interactive transaction", got, failure{code: want.code, reason: want.reason, metadata: map[string]string{"limit": "outbox"}})
+			}
 
 			n, got := fill("acme", "r0")
 			if n == 0 {
 				t.Fatalf("the outbox of acme took no event for r0, and failed with %v", got)
 			}
 			checkFailure(t, "an EMIT ASYNC INTO into a full group", got, quota)
+			stopped("an EMIT ASYNC INTO into a full group", "acme", "r0", quota)
 			for k := 1; ; k++ {
 				if k == most {
 					t.Fatalf("the outbox of acme took events for %d receivers, more than the small thresholds hold", k)
@@ -323,6 +337,7 @@ func TestEmitAsyncStopsAtTheLimitsOfTheGroupAndOfTheSender(t *testing.T) {
 					t.Fatalf("a full group of acme left no room for another receiver: %v", got)
 				}
 				checkFailure(t, "an EMIT ASYNC INTO of a sender tenant over its limit", got, quota)
+				stopped("an EMIT ASYNC INTO of a sender tenant over its limit", "acme", fmt.Sprintf("r%d", k), quota)
 				break
 			}
 			cl.emitIn(t, "beta", emit("r0"))
@@ -343,6 +358,7 @@ func TestEmitAsyncStopsAtTheLimitsOfTheGroupAndOfTheSender(t *testing.T) {
 				break
 			}
 			checkFailure(t, "an EMIT ASYNC INTO of the Global Shard over its limit", cl.executeTx(t, inTenant("", emit("fresh"))), full)
+			stopped("an EMIT ASYNC INTO of the Global Shard over its limit", "", "fresh", full)
 			cl.emitIn(t, "gamma", emit("g0"))
 		},
 	})

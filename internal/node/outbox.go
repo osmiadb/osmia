@@ -91,7 +91,9 @@ import (
 // shard, not at a commit that leaves room. A pass forgets a backoff of the
 // summary that ended before the pass started and that no try of the pass
 // started again, because each group that it held back was due in the pass.
-// The shard forgets the summary when it keeps the state of fewer groups.
+// The shard forgets the summary when it keeps the state of fewer groups,
+// and then runs another pass at once, which tries each group that the
+// summary held back or gives it a state of its own.
 //
 // A group does not block the other groups. The delivery skips a group whose
 // sender is fenced, and a group whose last try waits. A delivery that the
@@ -584,9 +586,9 @@ func (e *outboxEngine) lastError(shardID string, g keyspace.OutboxGroup) (string
 
 // deliverStep is the step of the delivery of s. It sends one group, or reads
 // the next keys of the groups of the shard. At the end of the groups, the
-// task has work at once when the pass moved an event or a wake came during
-// it, and otherwise at the earliest end of a backoff, a time on the clock
-// of the node.
+// task has work at once when the pass moved an event, a wake came during
+// it, or the pass dropped a summary that held groups back, and otherwise at
+// the earliest end of a backoff, a time on the clock of the node.
 func (e *outboxEngine) deliverStep(ctx context.Context, s *outboxSender) (background.Next, error) {
 	if !s.inPass {
 		s.inPass, s.progress, s.retryAll = true, false, false
@@ -601,6 +603,7 @@ func (e *outboxEngine) deliverStep(ctx context.Context, s *outboxSender) (backgr
 		s.mu.Unlock()
 	}
 	done, err := e.deliverOn(ctx, s)
+	dropped := false
 	if err != nil {
 		if ctx.Err() != nil {
 			return background.Next{}, ctx.Err()
@@ -614,13 +617,13 @@ func (e *outboxEngine) deliverStep(ctx context.Context, s *outboxSender) (backgr
 		s.mu.Unlock()
 		done = true
 	} else if done {
-		e.finishPass(s)
+		dropped = e.finishPass(s)
 	}
 	if !done {
 		return background.Next{More: true}, nil
 	}
 	s.inPass = false
-	if s.progress || s.wakes.Load() != s.seen {
+	if s.progress || dropped || s.wakes.Load() != s.seen {
 		return background.Next{More: true}, nil
 	}
 	return background.Next{At: e.nextTry(s)}, nil
@@ -632,8 +635,10 @@ func (e *outboxEngine) deliverStep(ctx context.Context, s *outboxSender) (backgr
 // maxOutboxActiveGroupsPerShard groups, and otherwise loses the waits for
 // a wake that a wake ended, and the backoffs that ended before the pass
 // started and that no try of the pass started again. The bits of waiting
-// are those of the buckets whose wakes end a wait that is left.
-func (e *outboxEngine) finishPass(s *outboxSender) {
+// are those of the buckets whose wakes end a wait that is left. dropped is
+// true when the summary that is gone held a wait: no wake and no time ends
+// the waits of the groups that it held back.
+func (e *outboxEngine) finishPass(s *outboxSender) (dropped bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cursor = nil
@@ -649,6 +654,7 @@ func (e *outboxEngine) finishPass(s *outboxSender) {
 	}
 	o := &s.over
 	if len(s.groups) < maxOutboxActiveGroupsPerShard {
+		dropped = o.used
 		*o = outboxOverflow{}
 	} else {
 		held := s.held.Load()
@@ -691,6 +697,7 @@ func (e *outboxEngine) finishPass(s *outboxSender) {
 	for i := range bits {
 		s.waiting[i].Store(bits[i])
 	}
+	return dropped
 }
 
 // woken reports whether a wake ended the backoff of a try of a group of s

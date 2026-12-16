@@ -601,3 +601,47 @@ func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
 		})
 	}
 }
+
+// A pass after which the shard keeps the state of fewer than
+// maxOutboxActiveGroupsPerShard groups forgets the summary, and the group
+// that a backoff of the summary held back does not stall: here the pass
+// drops the state of a held group whose events DROP OUTBOX discarded, and
+// each other group with a state waits for a wake. The delivery runs
+// another pass at once, which tries the group, and then rests.
+func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
+	for _, tc := range overflowCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				o := newOverflowEnv(t, tc.reason)
+				at := o.retryAt(t)
+				delete(o.st.stall, o.x.Dst)
+				sh := o.s.sh
+				commitOn(t, sh, commitrequest.Request{
+					Snapshot:  sh.log.CommittedLSN(),
+					StreamOps: []commitrequest.StreamOp{commitrequest.OutboxDrop{To: true, Tenant: tenantOf("held-0000"), Max: commitrequest.MaxOutboxDiscardEvents}},
+					Catalog:   sh.catalogVersion(),
+				})
+				o.n.outbox.wakeEmit(sh)
+				o.ex.RunUntilQuiet()
+				o.s.mu.Lock()
+				kept, used := len(o.s.groups), o.s.over.used
+				o.s.mu.Unlock()
+				if kept != maxOutboxActiveGroupsPerShard-1 || used || !o.v.Now().Before(at) {
+					t.Fatalf("after the drop the shard keeps the state of %d groups and a summary %v at %v, want %d groups and no summary before %v", kept, used, o.v.Now(), maxOutboxActiveGroupsPerShard-1, at)
+				}
+
+				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outboxRetryMin); err != nil {
+					t.Fatal(err)
+				}
+				backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				if tries := o.st.takeTries(); tries[o.x] != 1 {
+					t.Fatalf("the group x was tried %d times after the pass forgot the summary, want 1", tries[o.x])
+				}
+				ran := backgroundtest.RunFor(t, o.ex, o.v, outboxRetryMax)
+				if steps := ran["outbox delivery "+sh.id]; steps != 0 {
+					t.Errorf("the delivery ran %d steps in %v after the group x delivered its events, want 0", steps, outboxRetryMax)
+				}
+			})
+		})
+	}
+}

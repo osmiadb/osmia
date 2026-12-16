@@ -442,6 +442,25 @@ func JobFailed(jobID, kind string) Record {
 	return Record{event: "job_failed", level: slog.LevelWarn, message: "job failed", fields: []slog.Attr{{Key: "job_id", Value: slog.StringValue(jobID)}, {Key: "kind", Value: slog.StringValue(kind)}}}
 }
 
+// OutboxEventDiscarded returns a record of the event outbox_event_discarded, at the level warn.
+//
+// When: The shard discarded events of `EMIT ASYNC INTO` that it had not delivered, because their target Stream or Queue was dropped.
+//
+// Message: "outbox events discarded".
+//
+// Field shard_id (string).
+//
+// Field target_type (string): `STREAM` or `QUEUE`.
+//
+// Field target_schema (string).
+//
+// Field target_name (string).
+//
+// Field cause (string): `target_dropped`.
+func OutboxEventDiscarded(shardID, targetType, targetSchema, targetName, cause string) Record {
+	return Record{event: "outbox_event_discarded", level: slog.LevelWarn, message: "outbox events discarded", fields: []slog.Attr{{Key: "shard_id", Value: slog.StringValue(shardID)}, {Key: "target_type", Value: slog.StringValue(targetType)}, {Key: "target_schema", Value: slog.StringValue(targetSchema)}, {Key: "target_name", Value: slog.StringValue(targetName)}, {Key: "cause", Value: slog.StringValue(cause)}}}
+}
+
 // Audit returns a record of the event audit, at the level info.
 //
 // When: A transaction that has a statement that is subject to audit committed. Or, an operational control statement that is subject to audit succeeded.

@@ -2726,6 +2726,54 @@ func (x *IdCounter) GetHighestId() uint64 {
 	return 0
 }
 
+// ControlState is the value of the control_state key: the state of the
+// operational controls of the instance. No key is the zero ControlState.
+type ControlState struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Whether PAUSE OUTBOX paused the delivery of the events of EMIT ASYNC
+	// INTO, and RESUME OUTBOX has not resumed it.
+	OutboxPaused  bool `protobuf:"varint,1,opt,name=outbox_paused,json=outboxPaused,proto3" json:"outbox_paused,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ControlState) Reset() {
+	*x = ControlState{}
+	mi := &file_internal_v1_catalog_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ControlState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ControlState) ProtoMessage() {}
+
+func (x *ControlState) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_v1_catalog_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ControlState.ProtoReflect.Descriptor instead.
+func (*ControlState) Descriptor() ([]byte, []int) {
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ControlState) GetOutboxPaused() bool {
+	if x != nil {
+		return x.OutboxPaused
+	}
+	return false
+}
+
 var File_internal_v1_catalog_proto protoreflect.FileDescriptor
 
 const file_internal_v1_catalog_proto_rawDesc = "" +
@@ -2944,7 +2992,9 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x02id\x18\x02 \x01(\x04R\x02id\"*\n" +
 	"\tIdCounter\x12\x1d\n" +
 	"\n" +
-	"highest_id\x18\x01 \x01(\x04R\thighestId*\x8e\x01\n" +
+	"highest_id\x18\x01 \x01(\x04R\thighestId\"3\n" +
+	"\fControlState\x12#\n" +
+	"\routbox_paused\x18\x01 \x01(\bR\foutboxPaused*\x8e\x01\n" +
 	"\x0fConsumerStartAt\x12!\n" +
 	"\x1dCONSUMER_START_AT_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aCONSUMER_START_AT_EARLIEST\x10\x01\x12\x1c\n" +
@@ -2998,7 +3048,7 @@ func file_internal_v1_catalog_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_v1_catalog_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_internal_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
+var file_internal_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_internal_v1_catalog_proto_goTypes = []any{
 	(ConsumerStartAt)(0),          // 0: internal.v1.ConsumerStartAt
 	(StreamOnFull)(0),             // 1: internal.v1.StreamOnFull
@@ -3027,6 +3077,7 @@ var file_internal_v1_catalog_proto_goTypes = []any{
 	(*PrimaryKeyDescriptor)(nil),  // 24: internal.v1.PrimaryKeyDescriptor
 	(*NameTarget)(nil),            // 25: internal.v1.NameTarget
 	(*IdCounter)(nil),             // 26: internal.v1.IdCounter
+	(*ControlState)(nil),          // 27: internal.v1.ControlState
 }
 var file_internal_v1_catalog_proto_depIdxs = []int32{
 	7,  // 0: internal.v1.Descriptor.namespace:type_name -> internal.v1.NamespaceDescriptor
@@ -3092,7 +3143,7 @@ func file_internal_v1_catalog_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_catalog_proto_rawDesc), len(file_internal_v1_catalog_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   23,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

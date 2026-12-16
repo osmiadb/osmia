@@ -327,6 +327,10 @@ func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, s
 	return readConsumerTenants
 }
 
+func (handlers) Outbox(systemviews.View) systemviews.Reader[*Context, systemviews.OutboxRow[types.Value]] {
+	return nil
+}
+
 func (handlers) Schedules(systemviews.View) systemviews.Reader[*Context, systemviews.SchedulesRow[types.Value]] {
 	return readSchedules
 }

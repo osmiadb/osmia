@@ -1,9 +1,12 @@
 package sysview
 
 import (
+	"bytes"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/tzdata"
 	"github.com/osmiadb/osmia/internal/version"
@@ -17,8 +20,13 @@ import (
 // of the build. The server refuses no write for the free space of its disk:
 // disk_write_stop_bytes is 0, and disk_space_low is FALSE. It sends no
 // backup: backup_pending_wal_bytes is 0, and backup_lag is NULL. A server in
-// memory has no data directory, and NULL for disk_free_bytes.
+// memory has no data directory, and NULL for disk_free_bytes. outbox_paused
+// is the state of the catalog at the snapshot of the statement.
 func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) error) error {
+	control, err := catalog.Get(c.controlState).ControlState()
+	if err != nil {
+		return err
+	}
 	free := types.Null()
 	if c.Server.DiskFree != nil {
 		n, err := c.Server.DiskFree()
@@ -46,5 +54,18 @@ func readServer(c *Context, yield func(row systemviews.ServerRow[types.Value]) e
 		BackupLag:             types.Null(),
 		InMemory:              types.BoolValue(c.Server.InMemory),
 		MemoryLimitBytes:      limit,
+		OutboxPaused:          types.BoolValue(control.OutboxPaused),
 	})
+}
+
+// controlState reads the value of the control_state key, as the statement
+// reads it. key is that key, which has no part after its tag.
+func (c *Context) controlState(key []byte) (value []byte, found bool, err error) {
+	err = c.names()(key, keys.ControlState.End(), func(k, v []byte) error {
+		if bytes.Equal(k, key) {
+			value, found = bytes.Clone(v), true
+		}
+		return nil
+	})
+	return value, found, err
 }

@@ -22,7 +22,7 @@ errors {
 errors {
   name: "COMMIT_RESULT_UNKNOWN"
   code: UNKNOWN
-  situation: "It is not known whether the transaction was committed"
+  situation: "It is not known whether the transaction was committed. Or, `DROP OUTBOX` lost the answer of a shard after it began to discard events"
   retry: RETRY_IF_IDEMPOTENCY_KEY
 }
 errors {
@@ -83,6 +83,12 @@ errors {
   name: "INVALID_STATE"
   code: FAILED_PRECONDITION
   situation: "The operation cannot run in the current state. Examples: the use of a feature before finalize, an operation that leaves no credential with `admin`, the removal of nodes that leaves less than a majority, an operation on a job that the state of the job does not allow"
+  retry: RETRY_NEVER
+}
+errors {
+  name: "TENANT_NOT_DRAINED"
+  code: FAILED_PRECONDITION
+  situation: "`PURGE TENANT` without `FORCE` found events of the tenant that are not finished: events that wait for a Consumer or a Queue, events in a DLQ, events that are not visible yet, or events of `EMIT ASYNC INTO` that are not delivered yet"
   retry: RETRY_NEVER
 }
 errors {
@@ -160,13 +166,13 @@ errors {
 errors {
   name: "BUFFER_FULL"
   code: RESOURCE_EXHAUSTED
-  situation: "The Stream or the Queue reached its `max_size`"
+  situation: "The Stream or the Queue reached its `max_size`. Or, the events of `EMIT ASYNC INTO` that the Global Shard holds for delivery reached their limit"
   retry: RETRY_NEVER
 }
 errors {
   name: "TENANT_QUOTA_EXCEEDED"
   code: RESOURCE_EXHAUSTED
-  situation: "The tenant reached the `max_size_per_tenant` of the Stream or the Queue"
+  situation: "The tenant reached the `max_size_per_tenant` of the Stream or the Queue. Or, the events of `EMIT ASYNC INTO` that one sender tenant, or the Global Shard for one receiver, holds for delivery reached their limit"
   retry: RETRY_NEVER
 }
 errors {
@@ -311,6 +317,8 @@ metadata_fields {
   reasons: "SIZE_LIMIT_EXCEEDED"
   reasons: "TX_TOO_LARGE"
   reasons: "SERVER_BUSY"
+  reasons: "BUFFER_FULL"
+  reasons: "TENANT_QUOTA_EXCEEDED"
   values: "row"
   values: "request"
   values: "response"
@@ -325,6 +333,7 @@ metadata_fields {
   values: "read_record"
   values: "transactions_in_progress"
   values: "consume_streams_in_progress"
+  values: "outbox"
 }
 metadata_fields {
   name: "jobId"
@@ -378,6 +387,20 @@ metadata_fields {
   name: "fenceId"
   description: "The public ID of the current fence of the tenant, a `UUID`, as the column `fence_id` of `system.tenant_fences` shows it. It is absent when the tenant is not fenced"
   reasons: "TENANT_FENCED"
+}
+metadata_fields {
+  name: "pendingCategory"
+  description: "The first kind of the events of the tenant that are not finished, in the order of the check: `pending` for the events that wait for a Consumer or a Queue or are in process, `dlq` for the events in a DLQ, `scheduled` for the events that are not visible yet, and `outbox` for the events of `EMIT ASYNC INTO` that are not delivered yet"
+  reasons: "TENANT_NOT_DRAINED"
+  values: "pending"
+  values: "dlq"
+  values: "scheduled"
+  values: "outbox"
+}
+metadata_fields {
+  name: "pendingCount"
+  description: "The number of the events of the kind of `pendingCategory`, in decimal"
+  reasons: "TENANT_NOT_DRAINED"
 }
 retired: "table"
 retired: "appendIndex"

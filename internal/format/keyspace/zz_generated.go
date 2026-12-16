@@ -1157,6 +1157,252 @@ func TenantFenceSpan(scope Scope) (Span, error) {
 	return prefixSpan(key), nil
 }
 
+// OutboxMetaPrefix returns the bytes at the start of each key of the kind outbox_meta
+// with the tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func OutboxMetaPrefix(tenant Tenant) ([]byte, error) {
+	key := keys.OutboxMeta.Tag()
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind outbox_meta: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeOutboxMetaPrefix reads the parts of a key of the kind
+// outbox_meta. rest is the
+// bytes of the key after them.
+func DecodeOutboxMetaPrefix(key []byte) (tenant Tenant, rest []byte, err error) {
+	rest, err = cutTag(key, keys.OutboxMeta)
+	if err != nil {
+		return Tenant{}, nil, err
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return Tenant{}, nil, fmt.Errorf("decode a outbox_meta key: %w", err)
+	}
+	return tenant, rest, nil
+}
+
+// OutboxMetaSpan returns the range of the keys of the kind outbox_meta in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func OutboxMetaSpan(scope Scope) (Span, error) {
+	key := keys.OutboxMeta.Tag()
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind outbox_meta: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind outbox_meta: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// OutboxPayloadPrefix returns the bytes at the start of each key of the kind outbox_payload
+// with the emit hour, the sender tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func OutboxPayloadPrefix(emitHour uint64, tenant Tenant) ([]byte, error) {
+	key := keys.OutboxPayload.Tag()
+	key = keyenc.AppendUint(key, emitHour)
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind outbox_payload: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeOutboxPayloadPrefix reads the parts of a key of the kind
+// outbox_payload. rest is the
+// bytes of the key after them.
+func DecodeOutboxPayloadPrefix(key []byte) (emitHour uint64, tenant Tenant, rest []byte, err error) {
+	rest, err = cutTag(key, keys.OutboxPayload)
+	if err != nil {
+		return 0, Tenant{}, nil, err
+	}
+	emitHour, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a outbox_payload key: %w", err)
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a outbox_payload key: %w", err)
+	}
+	return emitHour, tenant, rest, nil
+}
+
+// OutboxPayloadSpan returns the range of the keys of the kind outbox_payload in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func OutboxPayloadSpan(emitHour uint64, scope Scope) (Span, error) {
+	key := keys.OutboxPayload.Tag()
+	key = keyenc.AppendUint(key, emitHour)
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind outbox_payload: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind outbox_payload: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// OutboxPayloadGroupSpan returns the range of the keys of the kind outbox_payload with the
+// emit hour.
+func OutboxPayloadGroupSpan(emitHour uint64) Span {
+	key := keys.OutboxPayload.Tag()
+	key = keyenc.AppendUint(key, emitHour)
+	return prefixSpan(key)
+}
+
+// InboxDedupPrefix returns the bytes at the start of each key of the kind inbox_dedup
+// with the receiver tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func InboxDedupPrefix(tenant Tenant) ([]byte, error) {
+	key := keys.InboxDedup.Tag()
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind inbox_dedup: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeInboxDedupPrefix reads the parts of a key of the kind
+// inbox_dedup. rest is the
+// bytes of the key after them.
+func DecodeInboxDedupPrefix(key []byte) (tenant Tenant, rest []byte, err error) {
+	rest, err = cutTag(key, keys.InboxDedup)
+	if err != nil {
+		return Tenant{}, nil, err
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return Tenant{}, nil, fmt.Errorf("decode a inbox_dedup key: %w", err)
+	}
+	return tenant, rest, nil
+}
+
+// InboxDedupSpan returns the range of the keys of the kind inbox_dedup in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func InboxDedupSpan(scope Scope) (Span, error) {
+	key := keys.InboxDedup.Tag()
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind inbox_dedup: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind inbox_dedup: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// RetiredDedupPrefix returns the bytes at the start of each key of the kind retired_dedup
+// with the retire hour, the receiver tenant ID.
+// It fails when the tenant type ID is not valid, or when the tenant ID has
+// the byte that ends a tenant ID in a key.
+func RetiredDedupPrefix(retireHour uint64, tenant Tenant) ([]byte, error) {
+	key := keys.RetiredDedup.Tag()
+	key = keyenc.AppendUint(key, retireHour)
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind retired_dedup: %w", err)
+	}
+	return key, nil
+}
+
+// DecodeRetiredDedupPrefix reads the parts of a key of the kind
+// retired_dedup. rest is the
+// bytes of the key after them.
+func DecodeRetiredDedupPrefix(key []byte) (retireHour uint64, tenant Tenant, rest []byte, err error) {
+	rest, err = cutTag(key, keys.RetiredDedup)
+	if err != nil {
+		return 0, Tenant{}, nil, err
+	}
+	retireHour, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a retired_dedup key: %w", err)
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a retired_dedup key: %w", err)
+	}
+	return retireHour, tenant, rest, nil
+}
+
+// RetiredDedupSpan returns the range of the keys of the kind retired_dedup in the
+// scope: the keys of one tenant, the keys with no tenant ID, the keys of a
+// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when
+// the tenant ID has the byte that ends a tenant ID in a key, or when a
+// bucket range is not valid.
+func RetiredDedupSpan(retireHour uint64, scope Scope) (Span, error) {
+	key := keys.RetiredDedup.Tag()
+	key = keyenc.AppendUint(key, retireHour)
+	switch scope.kind {
+	case scopeAll:
+		return prefixSpan(key), nil
+	case scopeBuckets:
+		span, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)
+		if err != nil {
+			return Span{}, fmt.Errorf("encode a key of the kind retired_dedup: %w", err)
+		}
+		return span, nil
+	}
+	tenant := scope.tenant
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return Span{}, fmt.Errorf("encode a key of the kind retired_dedup: %w", err)
+	}
+	return prefixSpan(key), nil
+}
+
+// RetiredDedupGroupSpan returns the range of the keys of the kind retired_dedup with the
+// retire hour.
+func RetiredDedupGroupSpan(retireHour uint64) Span {
+	key := keys.RetiredDedup.Tag()
+	key = keyenc.AppendUint(key, retireHour)
+	return prefixSpan(key)
+}
+
+// ControlStateKey returns the key of the kind control_state.
+func ControlStateKey() []byte {
+	key := keys.ControlState.Tag()
+	return key
+}
+
 // Group returns the length of the prefix of key that names the group of key
 // in the storage engine: the tag of the kind of key and the first part after
 // the tag. So the rows of one table are one group, and the entries of the
@@ -1181,9 +1427,9 @@ func Group(key []byte) int {
 	var rest []byte
 	var err error
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
 		_, rest, err = keyenc.DecodeUint(key[tag:])
-	case keys.IdempotencyKey, keys.TenantFence:
+	case keys.IdempotencyKey, keys.TenantFence, keys.OutboxMeta, keys.InboxDedup:
 		_, rest, err = decodeTenant(key[tag:])
 	default:
 		return tag
@@ -1204,7 +1450,7 @@ func GroupID(key []byte) (kind keys.Kind, id uint64, ok bool) {
 		return keys.Kind{}, 0, false
 	}
 	switch kind {
-	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState:
+	case keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.AutoIncrement, keys.Job, keys.Descriptor, keys.Name, keys.ConsumerState, keys.Token, keys.StreamEnd, keys.ColumnarPart, keys.ColumnarWatermark, keys.RowIdCounter, keys.RowIdMap, keys.ColumnarMark, keys.StreamEvent, keys.StreamMeta, keys.ScheduleState, keys.OutboxPayload, keys.RetiredDedup:
 		id, _, err := keyenc.DecodeUint(key[len(kind.Tag()):])
 		return kind, id, err == nil
 	}

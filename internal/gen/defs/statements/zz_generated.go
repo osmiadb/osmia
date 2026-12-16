@@ -133,7 +133,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, SetAutoIncrement, Emit, Cancel, Ack, Nak, Defer, Term, InsertIntoDeadLetters, RedriveFromDeadLetters, DeleteFromDeadLetters, SeekConsumer, TruncateStream, TruncateQueue, TriggerSchedule, PurgeTenant, FenceTenant, UnfenceTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateQueue, AlterQueue, DropQueue, CreateConsumer, AlterConsumer, DropConsumer, CreateSchedule, AlterSchedule, DropSchedule, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, PauseQueue, ResumeQueue, PauseSchedule, ResumeSchedule, PauseOutbox, ResumeOutbox, DropOutbox, KillQuery, AlterCluster, Begin, Commit, Rollback, ExtendOn}
 }
 
 // The kinds of the list, in the order of the list.
@@ -199,12 +199,15 @@ var (
 	ResumeQueue            = Kind{59} // RESUME QUEUE
 	PauseSchedule          = Kind{60} // PAUSE SCHEDULE
 	ResumeSchedule         = Kind{61} // RESUME SCHEDULE
-	KillQuery              = Kind{62} // KILL QUERY
-	AlterCluster           = Kind{63} // ALTER CLUSTER
-	Begin                  = Kind{64} // BEGIN
-	Commit                 = Kind{65} // COMMIT
-	Rollback               = Kind{66} // ROLLBACK
-	ExtendOn               = Kind{67} // EXTEND ON
+	PauseOutbox            = Kind{62} // PAUSE OUTBOX
+	ResumeOutbox           = Kind{63} // RESUME OUTBOX
+	DropOutbox             = Kind{64} // DROP OUTBOX
+	KillQuery              = Kind{65} // KILL QUERY
+	AlterCluster           = Kind{66} // ALTER CLUSTER
+	Begin                  = Kind{67} // BEGIN
+	Commit                 = Kind{68} // COMMIT
+	Rollback               = Kind{69} // ROLLBACK
+	ExtendOn               = Kind{70} // EXTEND ON
 )
 
 // Handlers is the code that handles the statements. It has one method for
@@ -332,6 +335,12 @@ type Handlers[H any] interface {
 	PauseSchedule(k Kind) H
 	// ResumeSchedule returns what handles RESUME SCHEDULE.
 	ResumeSchedule(k Kind) H
+	// PauseOutbox returns what handles PAUSE OUTBOX.
+	PauseOutbox(k Kind) H
+	// ResumeOutbox returns what handles RESUME OUTBOX.
+	ResumeOutbox(k Kind) H
+	// DropOutbox returns what handles DROP OUTBOX.
+	DropOutbox(k Kind) H
 	// KillQuery returns what handles KILL QUERY.
 	KillQuery(k Kind) H
 	// AlterCluster returns what handles ALTER CLUSTER.
@@ -410,12 +419,15 @@ func NewTable[H any](impl Handlers[H]) Table[H] {
 	t.h[59] = impl.ResumeQueue(ResumeQueue)
 	t.h[60] = impl.PauseSchedule(PauseSchedule)
 	t.h[61] = impl.ResumeSchedule(ResumeSchedule)
-	t.h[62] = impl.KillQuery(KillQuery)
-	t.h[63] = impl.AlterCluster(AlterCluster)
-	t.h[64] = impl.Begin(Begin)
-	t.h[65] = impl.Commit(Commit)
-	t.h[66] = impl.Rollback(Rollback)
-	t.h[67] = impl.ExtendOn(ExtendOn)
+	t.h[62] = impl.PauseOutbox(PauseOutbox)
+	t.h[63] = impl.ResumeOutbox(ResumeOutbox)
+	t.h[64] = impl.DropOutbox(DropOutbox)
+	t.h[65] = impl.KillQuery(KillQuery)
+	t.h[66] = impl.AlterCluster(AlterCluster)
+	t.h[67] = impl.Begin(Begin)
+	t.h[68] = impl.Commit(Commit)
+	t.h[69] = impl.Rollback(Rollback)
+	t.h[70] = impl.ExtendOn(ExtendOn)
 	return t
 }
 
@@ -503,6 +515,9 @@ var kindTable = [...]kindEntry{
 	{name: "RESUME QUEUE", class: Class{9}, hasCount: false},
 	{name: "PAUSE SCHEDULE", class: Class{9}, hasCount: false},
 	{name: "RESUME SCHEDULE", class: Class{9}, hasCount: false},
+	{name: "PAUSE OUTBOX", class: Class{9}, hasCount: false},
+	{name: "RESUME OUTBOX", class: Class{9}, hasCount: false},
+	{name: "DROP OUTBOX", class: Class{9}, hasCount: true},
 	{name: "KILL QUERY", class: Class{9}, hasCount: false},
 	{name: "ALTER CLUSTER", class: Class{9}, hasCount: false},
 	{name: "BEGIN", class: Class{10}, hasCount: false},

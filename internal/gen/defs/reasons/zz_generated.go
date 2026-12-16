@@ -58,52 +58,55 @@ var (
 	DependentsExist       = Error{12} // DEPENDENTS_EXIST
 	JobInProgress         = Error{13} // JOB_IN_PROGRESS
 	InvalidState          = Error{14} // INVALID_STATE
-	TenantFenced          = Error{15} // TENANT_FENCED
-	UniqueViolation       = Error{16} // UNIQUE_VIOLATION
-	NamedEventExists      = Error{17} // NAMED_EVENT_EXISTS
-	ObjectAlreadyExists   = Error{18} // OBJECT_ALREADY_EXISTS
-	ObjectNotFound        = Error{19} // OBJECT_NOT_FOUND
-	SqlSyntax             = Error{20} // SQL_SYNTAX
-	TypeMismatch          = Error{21} // TYPE_MISMATCH
-	TenantMismatch        = Error{22} // TENANT_MISMATCH
-	InvalidRequest        = Error{23} // INVALID_REQUEST
-	InvalidValue          = Error{24} // INVALID_VALUE
-	ValueOutOfRange       = Error{25} // VALUE_OUT_OF_RANGE
-	DivisionByZero        = Error{26} // DIVISION_BY_ZERO
-	BufferFull            = Error{27} // BUFFER_FULL
-	TenantQuotaExceeded   = Error{28} // TENANT_QUOTA_EXCEEDED
-	DiskFull              = Error{29} // DISK_FULL
-	TxTooLarge            = Error{30} // TX_TOO_LARGE
-	SnapshotExpired       = Error{31} // SNAPSHOT_EXPIRED
-	SizeLimitExceeded     = Error{32} // SIZE_LIMIT_EXCEEDED
-	ServerBusy            = Error{33} // SERVER_BUSY
-	DeadlineExceeded      = Error{34} // no reason, DEADLINE_EXCEEDED
-	Cancelled             = Error{35} // no reason, CANCELLED
-	PermissionDenied      = Error{36} // no reason, PERMISSION_DENIED
-	Unauthenticated       = Error{37} // no reason, UNAUTHENTICATED
-	Unimplemented         = Error{38} // no reason, UNIMPLEMENTED
-	Internal              = Error{39} // no reason, INTERNAL
+	TenantNotDrained      = Error{15} // TENANT_NOT_DRAINED
+	TenantFenced          = Error{16} // TENANT_FENCED
+	UniqueViolation       = Error{17} // UNIQUE_VIOLATION
+	NamedEventExists      = Error{18} // NAMED_EVENT_EXISTS
+	ObjectAlreadyExists   = Error{19} // OBJECT_ALREADY_EXISTS
+	ObjectNotFound        = Error{20} // OBJECT_NOT_FOUND
+	SqlSyntax             = Error{21} // SQL_SYNTAX
+	TypeMismatch          = Error{22} // TYPE_MISMATCH
+	TenantMismatch        = Error{23} // TENANT_MISMATCH
+	InvalidRequest        = Error{24} // INVALID_REQUEST
+	InvalidValue          = Error{25} // INVALID_VALUE
+	ValueOutOfRange       = Error{26} // VALUE_OUT_OF_RANGE
+	DivisionByZero        = Error{27} // DIVISION_BY_ZERO
+	BufferFull            = Error{28} // BUFFER_FULL
+	TenantQuotaExceeded   = Error{29} // TENANT_QUOTA_EXCEEDED
+	DiskFull              = Error{30} // DISK_FULL
+	TxTooLarge            = Error{31} // TX_TOO_LARGE
+	SnapshotExpired       = Error{32} // SNAPSHOT_EXPIRED
+	SizeLimitExceeded     = Error{33} // SIZE_LIMIT_EXCEEDED
+	ServerBusy            = Error{34} // SERVER_BUSY
+	DeadlineExceeded      = Error{35} // no reason, DEADLINE_EXCEEDED
+	Cancelled             = Error{36} // no reason, CANCELLED
+	PermissionDenied      = Error{37} // no reason, PERMISSION_DENIED
+	Unauthenticated       = Error{38} // no reason, UNAUTHENTICATED
+	Unimplemented         = Error{39} // no reason, UNIMPLEMENTED
+	Internal              = Error{40} // no reason, INTERNAL
 )
 
 // The fields of the metadata, in the order of the list.
 var (
-	MetadataStepIndex    = MetadataField{1}  // stepIndex
-	MetadataRowIndex     = MetadataField{2}  // rowIndex
-	MetadataObjectType   = MetadataField{3}  // objectType
-	MetadataObjectName   = MetadataField{4}  // objectName
-	MetadataConstraint   = MetadataField{5}  // constraint
-	MetadataColumn       = MetadataField{6}  // column
-	MetadataLink         = MetadataField{7}  // link
-	MetadataLimit        = MetadataField{8}  // limit
-	MetadataJobId        = MetadataField{9}  // jobId
-	MetadataSqlOffset    = MetadataField{10} // sqlOffset
-	MetadataKeyType      = MetadataField{11} // keyType
-	MetadataKeyName      = MetadataField{12} // keyName
-	MetadataRangeColumns = MetadataField{13} // rangeColumns
-	MetadataPath         = MetadataField{14} // path
-	MetadataTenantType   = MetadataField{15} // tenantType
-	MetadataTenant       = MetadataField{16} // tenant
-	MetadataFenceId      = MetadataField{17} // fenceId
+	MetadataStepIndex       = MetadataField{1}  // stepIndex
+	MetadataRowIndex        = MetadataField{2}  // rowIndex
+	MetadataObjectType      = MetadataField{3}  // objectType
+	MetadataObjectName      = MetadataField{4}  // objectName
+	MetadataConstraint      = MetadataField{5}  // constraint
+	MetadataColumn          = MetadataField{6}  // column
+	MetadataLink            = MetadataField{7}  // link
+	MetadataLimit           = MetadataField{8}  // limit
+	MetadataJobId           = MetadataField{9}  // jobId
+	MetadataSqlOffset       = MetadataField{10} // sqlOffset
+	MetadataKeyType         = MetadataField{11} // keyType
+	MetadataKeyName         = MetadataField{12} // keyName
+	MetadataRangeColumns    = MetadataField{13} // rangeColumns
+	MetadataPath            = MetadataField{14} // path
+	MetadataTenantType      = MetadataField{15} // tenantType
+	MetadataTenant          = MetadataField{16} // tenant
+	MetadataFenceId         = MetadataField{17} // fenceId
+	MetadataPendingCategory = MetadataField{18} // pendingCategory
+	MetadataPendingCount    = MetadataField{19} // pendingCount
 )
 
 type errorEntry struct {
@@ -178,6 +181,11 @@ var errorTable = [...]errorEntry{
 		code:   9, // FAILED_PRECONDITION
 	},
 	{
+		reason:   "TENANT_NOT_DRAINED",
+		code:     9, // FAILED_PRECONDITION
+		metadata: []MetadataField{MetadataPendingCategory, MetadataPendingCount},
+	},
+	{
 		reason:   "TENANT_FENCED",
 		code:     9, // FAILED_PRECONDITION
 		metadata: []MetadataField{MetadataTenantType, MetadataTenant, MetadataFenceId},
@@ -236,12 +244,12 @@ var errorTable = [...]errorEntry{
 	{
 		reason:   "BUFFER_FULL",
 		code:     8, // RESOURCE_EXHAUSTED
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
 		reason:   "TENANT_QUOTA_EXCEEDED",
 		code:     8, // RESOURCE_EXHAUSTED
-		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLimit},
 	},
 	{
 		reason: "DISK_FULL",
@@ -308,7 +316,7 @@ var fieldTable = [...]fieldEntry{
 	{name: "constraint"},
 	{name: "column"},
 	{name: "link"},
-	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "definition", "catalog", "shared_data_size", "writes", "read_record", "transactions_in_progress", "consume_streams_in_progress"}},
+	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "fill_buckets", "definition", "catalog", "shared_data_size", "writes", "read_record", "transactions_in_progress", "consume_streams_in_progress", "outbox"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
 	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME", "EVENT_SEQ", "VISIBLE_AT", "DEAD_LETTERED_AT"}},
@@ -318,4 +326,6 @@ var fieldTable = [...]fieldEntry{
 	{name: "tenantType"},
 	{name: "tenant"},
 	{name: "fenceId"},
+	{name: "pendingCategory", values: []string{"pending", "dlq", "scheduled", "outbox"}},
+	{name: "pendingCount"},
 }

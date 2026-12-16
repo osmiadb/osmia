@@ -103,7 +103,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, TenantFences, Columns, AutoIncrements, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Queues, QueueStats, QueueTenants, Consumers, ConsumerStats, ConsumerTenants, Outbox, Schedules, ScheduleStats, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -132,15 +132,16 @@ var (
 	Consumers       = View{22} // system.consumers
 	ConsumerStats   = View{23} // system.consumer_stats
 	ConsumerTenants = View{24} // system.consumer_tenants
-	Schedules       = View{25} // system.schedules
-	ScheduleStats   = View{26} // system.schedule_stats
-	Jobs            = View{27} // system.jobs
-	Queries         = View{28} // system.queries
-	StatementStats  = View{29} // system.statement_stats
-	Tokens          = View{30} // system.tokens
-	TokenIssuers    = View{31} // system.token_issuers
-	Roles           = View{32} // system.roles
-	Grants          = View{33} // system.grants
+	Outbox          = View{25} // system.outbox
+	Schedules       = View{26} // system.schedules
+	ScheduleStats   = View{27} // system.schedule_stats
+	Jobs            = View{28} // system.jobs
+	Queries         = View{29} // system.queries
+	StatementStats  = View{30} // system.statement_stats
+	Tokens          = View{31} // system.tokens
+	TokenIssuers    = View{32} // system.token_issuers
+	Roles           = View{33} // system.roles
+	Grants          = View{34} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -232,6 +233,8 @@ type Handlers[C, V any] interface {
 	ConsumerStats(v View) Reader[C, ConsumerStatsRow[V]]
 	// ConsumerTenants returns what reads system.consumer_tenants.
 	ConsumerTenants(v View) Reader[C, ConsumerTenantsRow[V]]
+	// Outbox returns what reads system.outbox.
+	Outbox(v View) Reader[C, OutboxRow[V]]
 	// Schedules returns what reads system.schedules.
 	Schedules(v View) Reader[C, SchedulesRow[V]]
 	// ScheduleStats returns what reads system.schedule_stats.
@@ -279,15 +282,16 @@ func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
 	t.r[22] = values(impl.Consumers(Consumers))
 	t.r[23] = values(impl.ConsumerStats(ConsumerStats))
 	t.r[24] = values(impl.ConsumerTenants(ConsumerTenants))
-	t.r[25] = values(impl.Schedules(Schedules))
-	t.r[26] = values(impl.ScheduleStats(ScheduleStats))
-	t.r[27] = values(impl.Jobs(Jobs))
-	t.r[28] = values(impl.Queries(Queries))
-	t.r[29] = values(impl.StatementStats(StatementStats))
-	t.r[30] = values(impl.Tokens(Tokens))
-	t.r[31] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[32] = values(impl.Roles(Roles))
-	t.r[33] = values(impl.Grants(Grants))
+	t.r[25] = values(impl.Outbox(Outbox))
+	t.r[26] = values(impl.Schedules(Schedules))
+	t.r[27] = values(impl.ScheduleStats(ScheduleStats))
+	t.r[28] = values(impl.Jobs(Jobs))
+	t.r[29] = values(impl.Queries(Queries))
+	t.r[30] = values(impl.StatementStats(StatementStats))
+	t.r[31] = values(impl.Tokens(Tokens))
+	t.r[32] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[33] = values(impl.Roles(Roles))
+	t.r[34] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -331,11 +335,12 @@ type ServerRow[V any] struct {
 	BackupLag             V // backup_lag Nullable(INTERVAL)
 	InMemory              V // in_memory BOOL
 	MemoryLimitBytes      V // memory_limit_bytes Nullable(UINT64)
+	OutboxPaused          V // outbox_paused BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ServerRow[V]) Values() []V {
-	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.InMemory, r.MemoryLimitBytes}
+	return []V{r.Version, r.FormatVersion, r.FeatureLevel, r.Finalized, r.MinDowngradeVersion, r.TzdataVersion, r.UnicodeVersion, r.DiskFreeBytes, r.DiskWriteStopBytes, r.DiskSpaceLow, r.BackupPendingWalBytes, r.BackupLag, r.InMemory, r.MemoryLimitBytes, r.OutboxPaused}
 }
 
 // ClusterRow is a row of system.cluster, with one field for each column. The linter
@@ -824,6 +829,30 @@ func (r ConsumerTenantsRow[V]) Values() []V {
 	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.PendingCount, r.InflightCount, r.DeliveringCount, r.RetryWaitingCount, r.DeferredCount, r.OldestPendingAge, r.BlockedOrderingKeyCount, r.DeadLetterCount, r.DeadLetterSizeBytes}
 }
 
+// OutboxRow is a row of system.outbox, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type OutboxRow[V any] struct {
+	ShardId          V // shard_id STRING
+	SourceTenantType V // source_tenant_type Nullable(STRING)
+	SourceTenant     V // source_tenant Nullable(STRING)
+	TargetType       V // target_type STRING
+	TargetSchema     V // target_schema STRING
+	TargetName       V // target_name STRING
+	TargetTenantType V // target_tenant_type Nullable(STRING)
+	TargetTenant     V // target_tenant Nullable(STRING)
+	PendingCount     V // pending_count UINT64
+	PendingBytes     V // pending_bytes UINT64
+	OldestEmittedAt  V // oldest_emitted_at TIMESTAMP
+	LastErrorReason  V // last_error_reason Nullable(STRING)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r OutboxRow[V]) Values() []V {
+	return []V{r.ShardId, r.SourceTenantType, r.SourceTenant, r.TargetType, r.TargetSchema, r.TargetName, r.TargetTenantType, r.TargetTenant, r.PendingCount, r.PendingBytes, r.OldestEmittedAt, r.LastErrorReason}
+}
+
 // SchedulesRow is a row of system.schedules, with one field for each column. The linter
 // exhaustruct fails on a literal of it that does not set every field.
 //
@@ -1073,6 +1102,7 @@ var viewTable = [...]viewEntry{
 		{name: "backup_lag", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The delay since the last send of the backup completed. `NULL` when no backup is set"},
 		{name: "in_memory", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the server started with `--in-memory`"},
 		{name: "memory_limit_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The memory limit of the Go runtime, in bytes. `NULL` when there is no limit"},
+		{name: "outbox_paused", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `PAUSE OUTBOX` paused the delivery of the events of `EMIT ASYNC INTO`"},
 	}},
 	{name: "cluster", access: AccessAuthenticated, columns: []Column{
 		{name: "node_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the node"},
@@ -1329,6 +1359,20 @@ var viewTable = [...]viewEntry{
 		{name: "blocked_ordering_key_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the ordering keys that are stopped until the event before is settled"},
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
+	}},
+	{name: "outbox", access: AccessOperator, columns: []Column{
+		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the shard that holds the events (`'global'`, `'shard_1'`, and so on)"},
+		{name: "source_tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of the sender, as `<schema>.<type>`. `NULL` when the Global Shard sent the events"},
+		{name: "source_tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the sender. `NULL` when the Global Shard sent the events"},
+		{name: "target_type", typeName: "STRING", typ: sqltypes.String, description: "`'STREAM'` or `'QUEUE'`"},
+		{name: "target_schema", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the target Stream or Queue"},
+		{name: "target_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the target Stream or Queue"},
+		{name: "target_tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of the receiver, as `<schema>.<type>`. `NULL` for a global Stream or Queue"},
+		{name: "target_tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID of the receiver. `NULL` for a global Stream or Queue"},
+		{name: "pending_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events that are not delivered yet"},
+		{name: "pending_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the events that are not delivered yet, in bytes"},
+		{name: "oldest_emitted_at", typeName: "TIMESTAMP", typ: sqltypes.Timestamp, description: "The commit time of the oldest event that is not delivered yet"},
+		{name: "last_error_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `reason` for which the last try of the delivery waits. `NULL` when the last try did not fail"},
 	}},
 	{name: "schedules", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

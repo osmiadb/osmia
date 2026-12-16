@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package internal.v1;
+
+import "internal/v1/stream.proto";
+
+// The messages of this file are values of the keys of the events of EMIT
+// ASYNC INTO that a sender shard holds for delivery. The keys are not
+// Protobuf: each begins with the tag of its kind, and the parts after the
+// tag keep the order of their values. The leader encodes each message with
+// the deterministic encoding, so the same value has the same bytes on every
+// node.
+
+// OutboxPayload is the value of an outbox_payload key: one event that a
+// sender holds for delivery. The key holds the sender, the receiver, the
+// target Stream or Queue, and the position of the event in the order of
+// delivery, so the value does not.
+message OutboxPayload {
+  // The UUIDv7 of the event, 16 bytes.
+  bytes event_id = 1;
+  // The commit time of the transaction of the event, in microseconds since
+  // the Unix epoch.
+  sfixed64 emitted_at_micros = 2;
+  // The catalog version with which the transaction encoded the columns.
+  uint64 catalog_version = 3;
+  // The ID of the shard that committed the event, such as "global" or
+  // "shard_1". A cutoff of DROP OUTBOX names the sender shard by it.
+  string origin_shard_id = 4;
+  // The ORDERING KEY of the event, when it has one.
+  optional string ordering_key = 5;
+  // The headers of the event, in increasing order of the bytes of their
+  // names. No two headers have the same name.
+  repeated StreamEventHeader headers = 6;
+  // The typed columns of the event, in the encoding of the value of a row
+  // of a table: a field for each column, in the order of the column IDs.
+  bytes payload = 7;
+  // The event IDs, each 16 bytes, of the deliveries that the transaction
+  // of the event settled, without duplicates, in the order of their
+  // settlements.
+  repeated bytes caused_by = 8;
+}
+
+// OutboxGroupMeta is the value of the key of one group of a sender: the
+// events that one sender tenant holds for one receiver tenant and one
+// target Stream or Queue.
+message OutboxGroupMeta {
+  // The number of the events of the group, and the sum of their retained
+  // sizes, in bytes. A group has at least one event.
+  uint64 pending_count = 1;
+  uint64 pending_bytes = 2;
+  // The commit time of the oldest event of the group, in microseconds since
+  // the Unix epoch.
+  sfixed64 oldest_emitted_at_micros = 3;
+  // The kind of the target, and its namespace and name when the first
+  // event of the group was emitted.
+  OutboxTargetKind target_kind = 4;
+  string target_schema = 5;
+  string target_name = 6;
+}
+
+// OutboxTargetKind is the kind of the target of a group. A build that finds
+// a kind that it does not know refuses the value.
+enum OutboxTargetKind {
+  OUTBOX_TARGET_KIND_UNSPECIFIED = 0;
+  OUTBOX_TARGET_KIND_STREAM = 1;
+  OUTBOX_TARGET_KIND_QUEUE = 2;
+}

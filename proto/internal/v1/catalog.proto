@@ -594,3 +594,11 @@ message IdCounter {
   // The highest object ID that the instance gave. A new object ID is higher.
   uint64 highest_id = 1;
 }
+
+// ControlState is the value of the control_state key: the state of the
+// operational controls of the instance. No key is the zero ControlState.
+message ControlState {
+  // Whether PAUSE OUTBOX paused the delivery of the events of EMIT ASYNC
+  // INTO, and RESUME OUTBOX has not resumed it.
+  bool outbox_paused = 1;
+}

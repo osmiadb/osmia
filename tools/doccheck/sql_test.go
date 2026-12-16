@@ -159,6 +159,9 @@ func TestParsedInFull(t *testing.T) {
 		statements.ResumeQueue:            true,
 		statements.PauseSchedule:          true,
 		statements.ResumeSchedule:         true,
+		statements.PauseOutbox:            true,
+		statements.ResumeOutbox:           true,
+		statements.DropOutbox:             true,
 	}
 	for _, k := range statements.All() {
 		if got := parsedInFull(k); got != full[k] {

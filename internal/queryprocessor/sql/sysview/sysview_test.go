@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -538,7 +539,7 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 	c := newState().context(t, "")
 	c.Server = Server{MemoryLimit: 1 << 30, DiskFree: func() (uint64, error) { return 12345, nil }}
 	got := read(t, systemviews.Server, c)
-	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 0 | FALSE | 0 | NULL | FALSE | %d",
+	want := fmt.Sprintf("'%s' | %d | %d | TRUE | '%s' | '%s' | '%s' | 12345 | 0 | FALSE | 0 | NULL | FALSE | %d | FALSE",
 		version.String(), version.FormatVersion(), version.FeatureLevel(), version.String(), tzdata.Version(), version.UnicodeVersion(), 1<<30)
 	if !slices.Equal(got, []string{want}) {
 		t.Errorf("system.server has the rows %q, want %q", got, want)
@@ -546,9 +547,28 @@ func TestSystemServerShowsTheBuildAndTheServer(t *testing.T) {
 	for _, limit := range []int64{0, math.MaxInt64} {
 		c.Server = Server{InMemory: true, MemoryLimit: limit}
 		got := read(t, systemviews.Server, c)
-		if len(got) != 1 || !strings.HasSuffix(got[0], " | NULL | 0 | FALSE | 0 | NULL | TRUE | NULL") {
+		if len(got) != 1 || !strings.HasSuffix(got[0], " | NULL | 0 | FALSE | 0 | NULL | TRUE | NULL | FALSE") {
 			t.Errorf("system.server in memory with the limit %d has the rows %q, want no free space, TRUE in memory, and no limit", limit, got)
 		}
+	}
+	// outbox_paused is the control_state key of the catalog at the snapshot
+	// of the statement.
+	paused := newState()
+	for _, ps := range []bool{true, false} {
+		v, err := catalog.EncodeControlState(catalog.ControlState{OutboxPaused: ps})
+		if err != nil {
+			t.Fatal(err)
+		}
+		paused.Put(keyspace.ControlStateKey(), v)
+		c := paused.context(t, "")
+		got := read(t, systemviews.Server, c)
+		if want := fmt.Sprintf(" | %s", strings.ToUpper(strconv.FormatBool(ps))); len(got) != 1 || !strings.HasSuffix(got[0], want) {
+			t.Errorf("system.server with the outbox paused %t has the rows %q, want outbox_paused %s", ps, got, want[3:])
+		}
+	}
+	paused.Put(keyspace.ControlStateKey(), []byte{0xff})
+	if err := Read(systemviews.Server, paused.context(t, ""), func([]types.Value) error { return nil }); err == nil {
+		t.Error("a read of system.server with a control_state that does not decode has no error")
 	}
 	broken := errors.New("statfs failed")
 	c.Server = Server{DiskFree: func() (uint64, error) { return 0, broken }}

@@ -234,6 +234,9 @@ type committedEvent struct {
 	// extensions are the visible_at that the extensions of the event gave
 	// it while it was scheduled, in the commit order.
 	extensions []int64
+	// delivered says that the delivery of EMIT ASYNC INTO stored the event:
+	// its entry writes the record of the store, and has no batch.
+	delivered bool
 }
 
 // tag returns the tag of the event, which begins its payload, for the
@@ -552,6 +555,11 @@ func (c *TxChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 		params := op.Request.Steps[j].Params
 		switch s := s.(type) {
 		case *syntax.Emit:
+			if s.Async {
+				// The entry of the sender holds the event in the outbox, and
+				// the entry of the receiver appends it (outboxcheck.go).
+				continue
+			}
 			w, err := emitOf(s, params)
 			if err != nil {
 				return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
@@ -669,12 +677,20 @@ func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string,
 	if t == nil || IsAlterEventsName(s.Stream.Name.Name) {
 		return nil, nil
 	}
+	if pos, ok := t.ColumnIndex(t.TenantColumn); s.Async && ok && t.HasTenant() && !slices.ContainsFunc(s.Columns, func(id *syntax.Ident) bool { return id.Name == t.Columns[pos].Name }) {
+		return nil, &sqlmodel.FailError{Fails: sqlmodel.FailInvalid, What: "an EMIT ASYNC INTO that leaves out the column of TENANT KEY"}
+	}
 	rows, err := c.emitRowOutcomes(t, s, params, tn)
 	if err != nil {
 		if _, ok := errors.AsType[*sqlmodel.FailError](err); ok {
 			return nil, err
 		}
 		return nil, nil
+	}
+	if s.Async {
+		// EMIT ASYNC INTO has no VISIBLE, and its rows of a FROM of a
+		// table are no rows of the model.
+		return c.asyncRowOutcomes(s, params, rows)
 	}
 	w, err := emitOf(s, params)
 	if err != nil {
@@ -701,6 +717,29 @@ func (c *TxChecker) emitFails(s *syntax.Emit, params []history.Value, tn string,
 			out.Maybe[k] = 0
 		case w.hasName && s.OnRowErrorSkip:
 			out.Maybe[k] = sqlmodel.FailNamed
+		default:
+			out.Wrote(k)
+		}
+	}
+	return out, nil
+}
+
+// asyncRowOutcomes returns the failError of the EMIT ASYNC INTO s with the
+// parameters params, whose rows are rows: a row that breaks a rule of the
+// columns, unless ON ROW ERROR SKIP skips it, and what the statement gives
+// for its input rows when they have positions.
+func (c *TxChecker) asyncRowOutcomes(s *syntax.Emit, params []history.Value, rows []sqlmodel.EmitRow) (*sqlmodel.RowOutcomes, error) {
+	var out *sqlmodel.RowOutcomes
+	if n, indexed := sqlmodel.RowInputs(s, params); indexed {
+		out = sqlmodel.NewRowOutcomes(n, s.Returning != nil)
+	}
+	for k, r := range rows {
+		switch {
+		case r.Failed && !s.OnRowErrorSkip:
+			return nil, &sqlmodel.FailError{Fails: r.Fails, What: "a row of the EMIT ASYNC INTO"}
+		case out == nil:
+		case r.Failed:
+			out.Skipped(k, r.Fails, "", r.Column)
 		default:
 			out.Wrote(k)
 		}
@@ -887,6 +926,10 @@ func (c *TxChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 		return nil
 	}
 	shard := c.shardOf[lsn]
+	delivered, err := deliveredIDs(ch)
+	if err != nil {
+		return fmt.Errorf("the committed entry at LSN %d: %w", lsn, err)
+	}
 	var appended []*committedEvent
 	for _, m := range ch.events {
 		a, ok := m.(logentry.StreamAppend)
@@ -903,7 +946,7 @@ func (c *TxChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 				// requests do.
 				ev.Tenant = sqlmodel.TenantRef(ev.TenantTypeID, ev.Tenant)
 			}
-			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1}
+			ce := &committedEvent{event: ev, stream: a.Stream, shard: shard, pos: a.Position + uint64(k), lsn: lsn, removedBy: -1, unschedBy: -1, canceledBy: -1, delivered: delivered[ev.EventID]}
 			appended = append(appended, ce)
 			sc.at[eventPlace{shard: shard, stream: a.Stream, pos: ce.pos}] = ce
 		}
@@ -958,14 +1001,16 @@ func (c *TxChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 	if i < 0 {
 		// The automatic firing of a Schedule appends its cron ticks in an
 		// entry of its own; the checks of the Schedules check them
-		// (schedulecheck.go).
-		appended = slices.DeleteFunc(slices.Clone(appended), isCronTick)
+		// (schedulecheck.go). The delivery of EMIT ASYNC INTO stores the
+		// events of the outboxes in entries of their own; the checks of the
+		// outbox check them (outboxcheck.go).
+		appended = slices.DeleteFunc(slices.Clone(appended), func(ce *committedEvent) bool { return isCronTick(ce) || ce.delivered })
 		if len(appended) > 0 {
 			c.add("TX-2", "the committed entry at LSN %d has no batch, and appends %d events, such as %s, which only a batch emits", lsn, len(appended), appended[0].tag())
 		}
 		return nil
 	}
-	err := c.checkBatchEvents(lsn, i, appended)
+	err = c.checkBatchEvents(lsn, i, appended)
 	c.checkEventLimits(lsn, appended)
 	return err
 }
@@ -1048,6 +1093,43 @@ func scopesOf(ce *committedEvent) []heldScope {
 	return []heldScope{
 		{shard: ce.shard, stream: ce.stream},
 		{shard: ce.shard, stream: ce.stream, tenant: true, hasTenant: ce.event.HasTenant, id: ce.event.Tenant},
+	}
+}
+
+// deliveredIDs returns the IDs of the events whose records of a store of
+// EMIT ASYNC INTO the changes ch write.
+func deliveredIDs(ch *entryChanges) (map[[16]byte]bool, error) {
+	var out map[[16]byte]bool
+	for _, m := range ch.outbox {
+		put, ok := m.(logentry.TablePut)
+		if !ok || !bytes.HasPrefix(put.Key, keys.InboxDedup.Tag()) {
+			continue
+		}
+		k, err := keyspace.DecodeInboxDedupKey(put.Key)
+		if err != nil {
+			return nil, err
+		}
+		if k.Cutoff {
+			continue
+		}
+		if out == nil {
+			out = map[[16]byte]bool{}
+		}
+		out[k.EventID] = true
+	}
+	return out, nil
+}
+
+// forgetDelivered drops from the event IDs of EV-1 the events of the
+// tenant of the PURGE TENANT t that the delivery of EMIT ASYNC INTO stored
+// before the committed entry at lsn: the purge deletes the records of the
+// stores of the tenant, so a sender that did not acknowledge such an event
+// can store it again.
+func (s *streamChecker) forgetDelivered(t truncation, lsn logentry.LSN) {
+	for id, ce := range s.byID {
+		if ce.delivered && ce.lsn < lsn && t.covers(s.names[ce.stream], ce.event) {
+			delete(s.byID, id)
+		}
 	}
 }
 
@@ -1172,6 +1254,9 @@ func (c *TxChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 		}
 	}
 	for _, t := range cuts {
+		if t.stream == "" {
+			sc.forgetDelivered(t, lsn)
+		}
 		for _, held := range slices.Concat(slices.Collect(maps.Values(sc.held)), slices.Collect(maps.Values(sc.sched))) {
 			for _, ce := range held {
 				if ce.lsn < lsn && t.covers(sc.names[ce.stream], ce.event) {

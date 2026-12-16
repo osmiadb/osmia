@@ -21,6 +21,9 @@ type writeBind struct {
 	// out, which a batch of a tenant fills, or -1.
 	cols []int
 	fill int
+	// anyTenant says that the rows can have another tenant than the
+	// transaction, as those of EMIT ASYNC INTO.
+	anyTenant bool
 	// set are the positions of the columns of SET of an UPDATE.
 	set []int
 	// conflict is ON CONFLICT of an INSERT, or nil.
@@ -223,6 +226,9 @@ func (bd *binder) bindInsert(w *writeBind, s *syntax.Insert) error {
 // bindEmit binds the EMIT s as the INSERT into the table of the name of its
 // target that gives the rows of its events (emitInsert). A column of the
 // tenant that the EMIT leaves out takes the tenant ID of the transaction.
+// EMIT ASYNC INTO names its receiver in the column of TENANT KEY alone: a
+// column that it leaves out takes no tenant, and its rows can have any
+// tenant.
 func (bd *binder) bindEmit(s *syntax.Emit) error {
 	ins, err := emitInsert(s)
 	if err != nil {
@@ -232,7 +238,9 @@ func (bd *binder) bindEmit(s *syntax.Emit) error {
 		return err
 	}
 	w := bd.b.write
-	if pos, ok := w.def.ColumnIndex(w.def.TenantColumn); ok && w.def.HasTenant() && !slices.Contains(w.cols, pos) {
+	if s.Async {
+		w.fill, w.anyTenant = -1, true
+	} else if pos, ok := w.def.ColumnIndex(w.def.TenantColumn); ok && w.def.HasTenant() && !slices.Contains(w.cols, pos) {
 		w.fill = pos
 	}
 	bd.b.emit = ins

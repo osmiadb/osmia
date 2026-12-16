@@ -72,8 +72,8 @@ type sharedRefs struct {
 	isOrigin map[catalog.ObjectID]bool
 	// paths holds the paths of names of the statement.
 	paths []namePath
-	// shared is true when the statement reads a SHARED table without a
-	// path. err is the first error of a read of the catalog.
+	// shared is true when the walk found that the statement can read a
+	// SHARED table. err is the first error of a read of the catalog.
 	shared bool
 	err    error
 }

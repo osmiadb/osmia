@@ -324,6 +324,28 @@ func TestAMarkHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 	}
 }
 
+// An entry has a leader time at or after the MinCommitTime of its request,
+// also when the clock is behind it, and the answer gives that time. The
+// entries after it do not go back before it.
+func TestAnEntryIsAtOrAfterTheMinCommitTimeOfItsRequest(t *testing.T) {
+	j := newJournal(0)
+	a := Start(Config{Journal: j, Clock: &tickClock{now: t0}})
+	write := []Mark{{Key: []byte("k"), Value: commitrequest.LeaderTime}}
+	floor := t0.Add(time.Hour + time.Microsecond)
+	ans := commit(t, a, Request{Marks: write, MinCommitTime: floor})
+	if at := j.entry(t, ans.LSN).LeaderTime; !at.Equal(floor) || !ans.CommitTime.Equal(at) {
+		t.Fatalf("the entry of a request with the MinCommitTime %s has the leader time %s, and the answer the commit time %s, want both at the MinCommitTime", floor, at, ans.CommitTime)
+	}
+	ans = commit(t, a, Request{Marks: write})
+	if at := j.entry(t, ans.LSN).LeaderTime; at.Before(floor) || !ans.CommitTime.Equal(at) {
+		t.Fatalf("the next entry has the leader time %s, and the answer the commit time %s, want both at or after %s", at, ans.CommitTime, floor)
+	}
+	ans = commit(t, a, Request{Marks: write, MinCommitTime: t0})
+	if at := j.entry(t, ans.LSN).LeaderTime; at.Before(floor) {
+		t.Fatalf("an entry with a MinCommitTime before the leader time has the leader time %s, want at or after %s", at, floor)
+	}
+}
+
 // tickClock is a clock that moves forward by one nanosecond at each reading,
 // so that two readings never give the same time.
 type tickClock struct {

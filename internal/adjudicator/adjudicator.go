@@ -389,6 +389,14 @@ type Metrics interface {
 	// ScheduleSkipped records that an appended entry skipped the scheduled
 	// times n of the automatic firing of the Schedule scheduleID.
 	ScheduleSkipped(scheduleID uint64, n ScheduleSkips)
+	// OutboxDelivered records that an appended entry removed from the
+	// outbox of the shard n events of EMIT ASYNC INTO that their receivers
+	// stored.
+	OutboxDelivered(n uint64)
+	// OutboxDiscarded records that an appended entry discarded n events of
+	// EMIT ASYNC INTO of the outbox of the shard without delivery, for the
+	// cause cause.
+	OutboxDiscarded(cause string, n uint64)
 }
 
 // ConsumerCounts is what entries did to the events of one Consumer.
@@ -438,6 +446,10 @@ type Config struct {
 	// ObjectIDs is the highest object ID that the instance gave before the
 	// term.
 	ObjectIDs uint64
+	// ShardMapEpoch returns the epoch of the current ShardMap, which the
+	// position of an event of EMIT ASYNC INTO holds. It is nil on a shard
+	// that sends no such event.
+	ShardMapEpoch func() uint64
 	// Fences are the fences of the tenants of the shard before the term,
 	// which LoadFences reads.
 	Fences map[keyspace.Tenant]keyspace.TenantFence
@@ -641,6 +653,8 @@ func (noMetrics) TxHistorySize(int64)                    {}
 func (noMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
 func (noMetrics) StreamEmitted(uint64, uint64)           {}
 func (noMetrics) ScheduleSkipped(uint64, ScheduleSkips)  {}
+func (noMetrics) OutboxDelivered(uint64)                 {}
+func (noMetrics) OutboxDiscarded(string, uint64)         {}
 
 // LeaderTime returns the leader time now. It does not go back: the leader
 // time of an entry that the Adjudicator appends later is at it or after it.
@@ -877,7 +891,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
-	now := a.clock.Now()
+	now := a.clock.NowAtLeast(req.MinCommitTime)
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
@@ -1002,7 +1016,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off

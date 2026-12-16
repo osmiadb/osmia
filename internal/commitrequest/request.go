@@ -121,6 +121,12 @@ type Request struct {
 	// used as the catalog version checked against subsequent requests when
 	// ChangesCatalog is true.
 	CatalogVersion logentry.LSN
+	// MinCommitTime is the earliest leader time that the entry of the
+	// request can have. The Adjudicator moves its leader time forward to it
+	// when the leader time is before it, so that the entry comes after a
+	// time of another shard that the request carries. The zero Time puts
+	// no bound on the leader time.
+	MinCommitTime time.Time
 }
 
 // NoWrite reports whether the outcome of r is no write: r has no mutation,
@@ -866,6 +872,10 @@ type Answer struct {
 	Catalog logentry.LSN
 	// Err is the error of Unknown.
 	Err error
+	// CommitTime is, for Committed with an entry, the leader time of the
+	// entry: the commit time of the request. It is at or after the
+	// MinCommitTime of the request.
+	CommitTime time.Time
 	// Emits is, for Committed, what the Adjudicator gave the event of each
 	// StreamEmit and ConsumerInsertDLQ of the request, in the order of the
 	// StreamOps.
@@ -891,4 +901,7 @@ type Answer struct {
 	// a Schedule or moved one to its DLQ: the ticks that are not settled
 	// have room for another tick.
 	TickLeft bool
+	// OutboxDeliver is, for Committed, what the OutboxDeliver of the
+	// request did with each of its events, in the order of its events.
+	OutboxDeliver []OutboxDeliverOutcome
 }

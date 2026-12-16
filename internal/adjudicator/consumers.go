@@ -96,6 +96,9 @@ type ConsumerSet interface {
 	// OfTenantType returns the Consumers whose events have the tenant type
 	// typeID, in increasing order of their IDs.
 	OfTenantType(typeID uint64) []uint64
+	// OutboxPaused reports whether PAUSE OUTBOX paused the delivery of the
+	// events of EMIT ASYNC INTO at the catalog version of the set.
+	OutboxPaused() bool
 }
 
 // noConsumers is the set of a shard with no source of Consumers.
@@ -105,6 +108,7 @@ func (n noConsumers) Catalog() logentry.LSN                   { return n.catalog
 func (noConsumers) Stream(logentry.StreamID) ([]uint64, bool) { return nil, false }
 func (noConsumers) Consumer(uint64) (Consumer, bool)          { return Consumer{}, false }
 func (noConsumers) OfTenantType(uint64) []uint64              { return nil }
+func (noConsumers) OutboxPaused() bool                        { return false }
 
 // inflightCap returns the most events in process of the tenant tenant of c:
 // MaxInflightPerTenant for a tenant, and MaxInflight for the events with no

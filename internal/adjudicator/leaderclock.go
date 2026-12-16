@@ -59,6 +59,22 @@ func (l *LeaderClock) Now() time.Time {
 	return l.now()
 }
 
+// NowAtLeast returns the time that Now returns, or floor when floor is
+// later. The leader time then moves forward to floor: no later call returns
+// a time before it. So an entry whose leader time comes after a time of
+// another shard, such as the commit time of an event that it stores, is
+// after that time, also when the clock under the LeaderClock is behind the
+// clock of the other shard. The next UUID of NewV7 takes the millisecond of
+// floor or a later one.
+func (l *LeaderClock) NowAtLeast(floor time.Time) time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if f := wall(floor); l.last.Before(f) {
+		l.last = f
+	}
+	return l.now()
+}
+
 // now is Now for a caller that holds mu.
 func (l *LeaderClock) now() time.Time {
 	t := wall(l.base.Now())

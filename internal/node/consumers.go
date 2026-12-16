@@ -72,6 +72,9 @@ type consumerSet struct {
 	// schedules are the IDs of the Schedules of the set, in increasing
 	// order. Only the set of the Global Shard has them.
 	schedules []uint64
+	// outboxPaused is true when PAUSE OUTBOX paused the delivery of the
+	// events of EMIT ASYNC INTO at the catalog version of the set.
+	outboxPaused bool
 }
 
 // setStream is a Stream of a consumerSet: its Consumers in increasing order
@@ -102,6 +105,8 @@ func (s *consumerSet) Consumer(id uint64) (adjudicator.Consumer, bool) {
 
 func (s *consumerSet) OfTenantType(typeID uint64) []uint64 { return s.ofTenantType[typeID] }
 
+func (s *consumerSet) OutboxPaused() bool { return s.outboxPaused }
+
 // buildConsumerSet returns the Consumers of the catalog of the state v, and,
 // on the Global Shard (global), its Schedules.
 func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
@@ -114,7 +119,11 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[uint64]adjudicator.Consumer{}, tenantTypes: tenantTypes}
+	control, err := get.ControlState()
+	if err != nil {
+		return nil, err
+	}
+	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[uint64]adjudicator.Consumer{}, tenantTypes: tenantTypes, outboxPaused: control.OutboxPaused}
 	for _, d := range defs {
 		st := &setStream{columns: d.def.Schema.Columns}
 		for _, a := range d.def.Consumers {

@@ -25,9 +25,10 @@ type DropOutbox struct {
 func (*DropOutbox) bound() {}
 
 // bindDropOutbox binds DROP OUTBOX { FROM | TO } { TENANT <type> <expr> |
-// GLOBAL } [ON <stream|queue>]. The type is a tenant type: a name of no
-// type fails with OBJECT_NOT_FOUND, and a built-in type or a nominal type
-// that is not a tenant type with INVALID_REQUEST. The expression takes the tenant type, as a
+// GLOBAL } [ON <stream|queue>]. The type is a tenant type: a schema that
+// does not exist or a name of no type fails with OBJECT_NOT_FOUND, and a
+// built-in type or a nominal type that is not a tenant type with
+// INVALID_REQUEST. The expression takes the tenant type, as a
 // value that an INSERT writes to a column of the type does. It reads no
 // column, and a subquery in it fails with INVALID_REQUEST. It also takes
 // NULL, which the statement checks when it runs.
@@ -39,6 +40,9 @@ func (*DropOutbox) bound() {}
 func (b *binder) bindDropOutbox(s *syntax.DropOutbox) (Statement, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {
+		if _, _, err := namespace(s.TenantType.Schema, b.catalog.Uses); err != nil {
+			return nil, err
+		}
 		if name := s.TenantType.Name.Name; isBuiltInTypeName(name) {
 			//msgcheck:allow the name of a built-in type is a constant of the list of the types
 			return nil, dberr.New(reasons.InvalidRequest, "the type of DROP OUTBOX is the built-in type "+strings.ToUpper(name)+"; name a tenant type, which CREATE TENANT TYPE defines")

@@ -379,6 +379,7 @@ func TestDropOutboxChecksItsStatement(t *testing.T) {
 		want   reasons.Error
 	}{
 		{"DROP OUTBOX TO TENANT nope 'a'", nil, reasons.ObjectNotFound},
+		{"DROP OUTBOX TO TENANT no_such_schema.STRING 'a'", nil, reasons.ObjectNotFound},
 		{"DROP OUTBOX TO TENANT plain 'a'", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX TO TENANT STRING 'a'", nil, reasons.InvalidRequest},
 		{"DROP OUTBOX FROM TENANT public.string 'a'", nil, reasons.InvalidRequest},

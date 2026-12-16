@@ -5,8 +5,8 @@ import (
 	"cmp"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -395,22 +395,77 @@ func TestOutboxProtoValuesRoundTrip(t *testing.T) {
 	}
 }
 
-func TestOutboxProtoValuesRefuseAnotherEncoding(t *testing.T) {
-	v, err := keyspace.EncodeOutboxGroupMeta(outboxGroupMetaSeeds()[0])
+// outboxPayloadWithHeaderField is an event whose header has the field 3,
+// which StreamEventHeader does not have: the event ID 0, the shard ID "g",
+// and the header "a" with the field 3 of the value 1.
+func outboxPayloadWithHeaderField() []byte {
+	v := append([]byte{0x0a, 0x10}, make([]byte, 16)...)
+	v = append(v, 0x22, 0x01, 'g')
+	return append(v, 0x32, 0x05, 0x0a, 0x01, 'a', 0x18, 0x01)
+}
+
+// appendUnknownField appends the field 99, which neither message has, to v.
+func appendUnknownField(v []byte) []byte {
+	return protowire.AppendVarint(protowire.AppendTag(slices.Clone(v), 99, protowire.VarintType), 1)
+}
+
+func TestOutboxProtoValuesSkipUnknownFields(t *testing.T) {
+	m := outboxGroupMetaSeeds()[0]
+	v, err := keyspace.EncodeOutboxGroupMeta(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The field target_name before the field pending_count, and the field
-	// pending_bytes with its value 0 written out, encode the same message.
-	moved := protowire.AppendTag(nil, 6, protowire.BytesType)
-	moved = protowire.AppendString(moved, "x")
-	moved = append(moved, v...)
-	zero := protowire.AppendVarint(protowire.AppendTag(slices.Clone(v), 2, protowire.VarintType), 0)
-	for _, bad := range [][]byte{moved, zero} {
-		if _, err := keyspace.DecodeOutboxGroupMeta(bad); err == nil || !strings.Contains(err.Error(), "deterministic") {
-			t.Errorf("DecodeOutboxGroupMeta(%x) = %v, want the error of an encoding that is not deterministic", bad, err)
-		}
+	got, err := keyspace.DecodeOutboxGroupMeta(appendUnknownField(v))
+	if err != nil || got != m {
+		t.Errorf("the group %+v with an unknown field decodes to %+v, %v", m, got, err)
 	}
+	checkStableOutboxValue(t, "group of EMIT ASYNC INTO", got, keyspace.EncodeOutboxGroupMeta, keyspace.DecodeOutboxGroupMeta)
+
+	p := outboxPayloadSeeds()[0]
+	v, err = keyspace.EncodeOutboxPayload(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := keyspace.DecodeOutboxPayload(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		value []byte
+		want  keyspace.OutboxPayload
+	}{
+		"top":    {appendUnknownField(v), want},
+		"header": {outboxPayloadWithHeaderField(), keyspace.OutboxPayload{OriginShardID: "g", Headers: []keyspace.OutboxHeader{{Name: "a"}}}},
+	} {
+		got, err := keyspace.DecodeOutboxPayload(tc.value)
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: DecodeOutboxPayload(%x) = %+v, %v, want %+v", name, tc.value, got, err, tc.want)
+			continue
+		}
+		checkStableOutboxValue(t, "payload of EMIT ASYNC INTO", got, keyspace.EncodeOutboxPayload, keyspace.DecodeOutboxPayload)
+	}
+}
+
+// checkStableOutboxValue checks that the encoding of v, which a decoder
+// returned, decodes to v, and encodes to the same bytes again.
+func checkStableOutboxValue[T any](t *testing.T, what string, v T, encode func(T) ([]byte, error), decode func([]byte) (T, error)) {
+	t.Helper()
+	enc, err := encode(v)
+	if err != nil {
+		t.Fatalf("%s: re-encode failed: %v", what, err)
+	}
+	again, err := decode(enc)
+	if err != nil {
+		t.Fatalf("%s: decode of the re-encoding failed: %v", what, err)
+	}
+	if !reflect.DeepEqual(again, v) {
+		t.Fatalf("%s: the re-encoding decodes to %+v, want %+v", what, again, v)
+	}
+	enc2, err := encode(again)
+	if err != nil {
+		t.Fatalf("%s: second re-encode failed: %v", what, err)
+	}
+	fuzzcheck.SameBytes(t, what, enc, enc2)
 }
 
 // FuzzDecodeOutboxKeys feeds arbitrary bytes to the decoders of the keys of
@@ -524,8 +579,9 @@ func FuzzDecodeOutboxKeys(f *testing.F) {
 }
 
 // FuzzDecodeOutboxValues feeds arbitrary bytes to the decoders of the
-// values of EMIT ASYNC INTO, checking bounded allocation and that a value
-// that one accepts is the encoding of what it returns.
+// values of EMIT ASYNC INTO, checking bounded allocation, that a fixed
+// value that one accepts is the encoding of what it returns, and that the
+// encoding of a Protobuf value that one returns decodes to the same.
 func FuzzDecodeOutboxValues(f *testing.F) {
 	f.Add(keyspace.EncodeOutboxStats(keyspace.OutboxStats{Count: 1, Bytes: 2}))
 	f.Add(keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{EmitHour: 1, EmittedAtMicros: keyspace.MicrosPerHour}))
@@ -550,6 +606,7 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 		}
 		f.Add(v)
 	}
+	f.Add(outboxPayloadWithHeaderField())
 	f.Fuzz(func(t *testing.T, data []byte) {
 		n := len(data)
 		{
@@ -601,13 +658,13 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 			}
 		}
 		// A Protobuf message decodes into Go values that take more memory
-		// than its bytes, and the check of its encoding encodes it again.
+		// than its bytes.
 		{
 			var m keyspace.OutboxGroupMeta
 			var err error
 			fuzzcheck.AllocPerByte(t, n, 64, func() { m, err = keyspace.DecodeOutboxGroupMeta(data) })
 			if err == nil {
-				checkCanonicalKey(t, "group of EMIT ASYNC INTO", data, func() ([]byte, error) { return keyspace.EncodeOutboxGroupMeta(m) })
+				checkStableOutboxValue(t, "group of EMIT ASYNC INTO", m, keyspace.EncodeOutboxGroupMeta, keyspace.DecodeOutboxGroupMeta)
 			}
 		}
 		{
@@ -615,7 +672,7 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 			var err error
 			fuzzcheck.AllocPerByte(t, n, 64, func() { p, err = keyspace.DecodeOutboxPayload(data) })
 			if err == nil {
-				checkCanonicalKey(t, "payload of EMIT ASYNC INTO", data, func() ([]byte, error) { return keyspace.EncodeOutboxPayload(p) })
+				checkStableOutboxValue(t, "payload of EMIT ASYNC INTO", p, keyspace.EncodeOutboxPayload, keyspace.DecodeOutboxPayload)
 			}
 		}
 	})

@@ -1,7 +1,6 @@
 package keyspace
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -81,7 +80,13 @@ import (
 // the Unix epoch is 8 bytes in the encoding that keeps the order of the
 // values in a key, and two's complement in big endian order in a value. A
 // shard ID has the encoding of a string. A decoder refuses any other bytes,
-// so that each key and each value has one encoding.
+// so that each key and each fixed value has one encoding.
+//
+// The values OutboxGroupMeta and OutboxPayload are Protobuf messages. Their
+// encoders write the deterministic encoding. Their decoders skip the fields
+// that they do not know, so that a build reads the values that a later
+// build writes with more fields, and an encoding of what a decoder returns
+// decodes to the same.
 
 // The bytes after the prefix of a key of the kind outbox_meta.
 const (
@@ -884,22 +889,12 @@ func marshalDeterministic(msg proto.Message) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 }
 
-// unmarshalCanonical decodes value into msg, and fails unless value is the
-// deterministic encoding of msg with no field that msg does not know: a
-// value has one encoding.
-func unmarshalCanonical(value []byte, msg proto.Message, what string) error {
-	if err := proto.Unmarshal(value, msg); err != nil {
+// unmarshalValue decodes value into msg. It skips the fields that msg does
+// not know, at the top and in the messages inside it, so that a build reads
+// the values that a later build writes with more fields.
+func unmarshalValue(value []byte, msg proto.Message, what string) error {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(value, msg); err != nil {
 		return fmt.Errorf("decode %s of %d bytes: %w", what, len(value), err)
-	}
-	if len(msg.ProtoReflect().GetUnknown()) != 0 {
-		return fmt.Errorf("decode %s of %d bytes: the value has a field that this build does not know", what, len(value))
-	}
-	again, err := marshalDeterministic(msg)
-	if err != nil {
-		return fmt.Errorf("decode %s of %d bytes: %w", what, len(value), err)
-	}
-	if !bytes.Equal(again, value) {
-		return fmt.Errorf("decode %s of %d bytes: the value is not in the deterministic encoding", what, len(value))
 	}
 	return nil
 }
@@ -938,7 +933,7 @@ func targetKindProto(k OutboxTargetKind) (internalv1.OutboxTargetKind, error) {
 // DecodeOutboxGroupMeta reads a value that EncodeOutboxGroupMeta made.
 func DecodeOutboxGroupMeta(value []byte) (OutboxGroupMeta, error) {
 	var msg internalv1.OutboxGroupMeta
-	if err := unmarshalCanonical(value, &msg, "a group of EMIT ASYNC INTO"); err != nil {
+	if err := unmarshalValue(value, &msg, "a group of EMIT ASYNC INTO"); err != nil {
 		return OutboxGroupMeta{}, err
 	}
 	m := OutboxGroupMeta{
@@ -1026,7 +1021,7 @@ func EncodeOutboxPayload(p OutboxPayload) ([]byte, error) {
 // DecodeOutboxPayload reads a value that EncodeOutboxPayload made.
 func DecodeOutboxPayload(value []byte) (OutboxPayload, error) {
 	var msg internalv1.OutboxPayload
-	if err := unmarshalCanonical(value, &msg, "an event of EMIT ASYNC INTO"); err != nil {
+	if err := unmarshalValue(value, &msg, "an event of EMIT ASYNC INTO"); err != nil {
 		return OutboxPayload{}, err
 	}
 	if len(msg.GetEventId()) != 16 {
@@ -1042,7 +1037,9 @@ func DecodeOutboxPayload(value []byte) (OutboxPayload, error) {
 		OriginShardID:   msg.GetOriginShardId(),
 		HasOrderingKey:  msg.OrderingKey != nil,
 		OrderingKey:     msg.GetOrderingKey(),
-		Columns:         msg.GetPayload(),
+	}
+	if cols := msg.GetPayload(); len(cols) > 0 {
+		p.Columns = cols
 	}
 	if hs := msg.GetHeaders(); len(hs) > 0 {
 		p.Headers = make([]OutboxHeader, len(hs))

@@ -3,6 +3,7 @@ package harness
 import (
 	"encoding/json/v2"
 	"flag"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,6 +69,44 @@ func sharedLinearizeRequests() []txOp {
 	}
 }
 
+// fenceRequests returns the requests of the script of the fences of one
+// tenant: the setup, a write, a FENCE TENANT with SET AUTO_INCREMENT and an
+// insert, a batch and a Query without the fence_token, which fail with
+// TENANT_FENCED, a batch and a Query with it, UNFENCE TENANT FORCE without
+// it, a Query with it, which fails with TENANT_FENCED, a batch without it,
+// and a read of system.auto_increments of the tenant.
+func fenceRequests() []txOp {
+	i, s := history.Int64Value, history.StringValue
+	step := func(sql string, params ...history.Value) history.Step { return history.Step{SQL: sql, Params: params} }
+	tok, err := newFenceToken(rand.New(rand.NewPCG(1, 2)))
+	if err != nil {
+		panic(err)
+	}
+	tn := fenceTenant
+	insert := step("INSERT INTO "+check.ApTable+" (n, w) VALUES ($p1, $p2)", i(startAmount), s("w"))
+	read := step("SELECT id, n FROM " + check.ApTable + " ORDER BY id")
+	return []txOp{
+		{method: history.MethodExecuteTx, key: ddlMarkerKey(1), steps: []history.Step{
+			{SQL: createTenantType},
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE " + check.ApTable + " (g h_tenant, id INT64 AUTO_INCREMENT, n INT64, w STRING, PRIMARY KEY (id)) TENANT KEY (g)"},
+		}},
+		{method: history.MethodExecuteTx, tenant: tn, minLatestCatalog: true, steps: []history.Step{insert, check.MarkerStepIn(tn, 2)}},
+		{method: history.MethodExecuteTx, tenant: tn, fenceToken: tok, steps: []history.Step{
+			{SQL: "FENCE TENANT"}, step("SET AUTO_INCREMENT ON "+check.ApTable+" (id) = $p1", i(100)), insert, check.MarkerStepIn(tn, 3),
+		}},
+		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert, check.MarkerStepIn(tn, 4)}},
+		{method: history.MethodQuery, tenant: tn, steps: []history.Step{read}},
+		{method: history.MethodExecuteTx, tenant: tn, fenceToken: tok, steps: []history.Step{insert, check.MarkerStepIn(tn, 5)}},
+		{method: history.MethodQuery, tenant: tn, fenceToken: tok, steps: []history.Step{read}},
+		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{{SQL: "UNFENCE TENANT FORCE"}}},
+		{method: history.MethodQuery, tenant: tn, fenceToken: tok, steps: []history.Step{read}},
+		{method: history.MethodExecuteTx, tenant: tn, steps: []history.Step{insert, check.MarkerStepIn(tn, 6)}},
+		{method: history.MethodQuery, tenant: tn, steps: []history.Step{step(check.AutoIncrementsSQL)}},
+	}
+}
+
 // checkFixtures returns the scripts of the fixtures of the tests of the
 // checks.
 func checkFixtures() []checkFixture {
@@ -120,6 +159,9 @@ func checkFixtures() []checkFixture {
 				{SQL: "DROP TYPE nom_v"},
 			}},
 		}, want: five},
+		{name: "fence_tenant", reqs: fenceRequests(), want: []history.Outcome{
+			history.OK, history.OK, history.OK, history.Fail, history.Fail, history.OK, history.OK, history.OK, history.Fail, history.OK, history.OK,
+		}},
 		{name: "cross_tenant_setup", reqs: []txOp{
 			{method: history.MethodExecuteTx, steps: []history.Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: check.CreateData("tn0", false)}}, key: ddlMarkerKey(1)},
 		}, want: []history.Outcome{history.OK}},

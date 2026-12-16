@@ -204,6 +204,11 @@ type txOp struct {
 	// tenant is the tenant of the request as a tenant ref (sqlmodel.TenantRef), or ""
 	// for none.
 	tenant string
+	// fenceToken is the fence_token of the request, or "" for none, and
+	// fenceRace the kind of a Transaction whose between request changes
+	// the fence of its tenant (history.Request.FenceRace).
+	fenceToken string
+	fenceRace  string
 	// steps are the statements of a batch, the one statement of a Query, or
 	// the first statements of a Transaction.
 	steps []history.Step
@@ -1303,7 +1308,7 @@ func catalogRequest(in *osmiav1.ExecuteTxRequest) bool {
 func (c *serverClient) send(ctx context.Context, req *history.Request) (*history.Response, error) {
 	switch req.Method {
 	case history.MethodTransaction:
-		tx := txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds, readOnly: req.ReadOnly, commitSteps: req.CommitSteps}
+		tx := txOp{tenant: req.Tenant, fenceToken: req.FenceToken, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds, readOnly: req.ReadOnly, commitSteps: req.CommitSteps}
 		if req.Key != "" {
 			// A fingerprint without a key is no request of the API: a
 			// send without the key, as the serial run makes, has none.
@@ -1322,7 +1327,7 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(req.Tenant), IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly, DryRun: req.DryRun}
+		in := &osmiav1.ExecuteTxRequest{Tenant: check.RequestTenant(req.Tenant), FenceToken: req.FenceToken, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly, DryRun: req.DryRun}
 		for _, s := range req.Steps {
 			step, err := protoStep(s)
 			if err != nil {
@@ -1374,11 +1379,12 @@ func (c *serverClient) send(ctx context.Context, req *history.Request) (*history
 			info.RequestHeader().Set("x-osmia-min-catalog-version", req.MinCatalogVersion)
 		}
 		stream, err := c.db.Query(callCtx, &osmiav1.QueryRequest{
-			Sql:       req.Steps[0].SQL,
-			Params:    params,
-			Tenant:    check.RequestTenant(req.Tenant),
-			PageSize:  req.Steps[0].PageSize,
-			PageToken: req.Steps[0].PageToken,
+			Sql:        req.Steps[0].SQL,
+			Params:     params,
+			Tenant:     check.RequestTenant(req.Tenant),
+			FenceToken: req.FenceToken,
+			PageSize:   req.Steps[0].PageSize,
+			PageToken:  req.Steps[0].PageToken,
 		})
 		if err != nil {
 			return nil, err
@@ -1453,6 +1459,10 @@ var notRun = map[string]bool{
 	reasons.NamedEventExists.Reason(): true,
 	reasons.ReceiptInvalid.Reason():   true,
 	reasons.TenantMismatch.Reason():   true,
+	// A request to a fenced tenant without its fence_token, or with a
+	// fence_token of a tenant that has no such fence, whose checks of the
+	// fences (fencecheck.go) judge the refusal.
+	reasons.TenantFenced.Reason(): true,
 	// The errors of the expressions, whose reasons checkErrors checks.
 	reasons.ValueOutOfRange.Reason(): true,
 	reasons.DivisionByZero.Reason():  true,
@@ -1627,6 +1637,8 @@ func (c *serverClient) sendOpEnd(ctx context.Context, life, w int, p txOp, rec *
 		EntryPoint:        c.entry,
 		Life:              life,
 		Tenant:            p.tenant,
+		FenceToken:        p.fenceToken,
+		FenceRace:         p.fenceRace,
 		Key:               p.key,
 		TTLSeconds:        p.ttlSeconds,
 		Fingerprint:       p.fingerprint,

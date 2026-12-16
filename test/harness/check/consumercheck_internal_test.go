@@ -2429,3 +2429,93 @@ func TestDLQInsertsWithOnRowErrorSkipSkipTheRowsThatFail(t *testing.T) {
 		}
 	}
 }
+
+// fence returns the write of the fence of the tenant tn of a test, with a
+// digest of its own, as the entry of FENCE TENANT writes it.
+func (h *consumerHistory) fence(tn string) logentry.TablePut {
+	h.t.Helper()
+	k, err := keyspace.TenantFenceKey(tenantOfTest(tn))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{1}, TokenDigest: [32]byte{2}})}
+}
+
+// fenceEntry applies an entry of no batch with the mutations muts of the
+// state of the Consumer, which writes the fence of the tenant tn.
+func (h *consumerHistory) fenceEntry(tn string, muts ...logentry.Mutation) {
+	h.t.Helper()
+	h.lsn++
+	h.c.lsns = append(h.c.lsns, h.lsn)
+	h.c.shardOf[h.lsn], h.c.leaderTime[h.lsn] = shardA, time.UnixMicro(h.now)
+	ch := &entryChanges{cstate: muts}
+	f := h.fence(tn)
+	ch.fences = []fenceWrite{{key: string(f.Key), value: f.Value}}
+	h.c.beginFences(ch)
+	if err := h.c.applyConsumers(h.lsn, -1, ch); err != nil {
+		h.t.Fatal(err)
+	}
+	h.c.fences.log[tn] = append(h.c.fences.log[tn], fenceAt{lsn: h.lsn, fence: &keyspace.TenantFence{FenceID: [16]byte{1}, TokenDigest: [32]byte{2}}})
+	clear(h.c.fences.setting)
+}
+
+// givenBack returns the write of the event n of the tenant tn, waiting for
+// a delivery again with the deliver_count count of the deliveries before.
+func (h *consumerHistory) givenBack(tn string, n byte, count uint64) logentry.TablePut {
+	h.t.Helper()
+	ev := testEvent(n, "")
+	k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest(tn), keyspace.BandInStream, keyspace.VisibleQueuePos(ev), consumerEventID(n))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, DeliverCount: count})}
+}
+
+// The entry of a new fence of a tenant gives each delivery of the tenant
+// back with one delivery less, and the next delivery after the fence counts
+// on from there. Without the fence, the same move is a delivery that ends
+// with no settlement (EV-2), a delivery to a fenced tenant breaks TN-4, and
+// a give back that keeps the deliver_count breaks EV-1.
+func TestTheChecksOfTheConsumersFollowTheGiveBackOfAFence(t *testing.T) {
+	start := func() *consumerHistory {
+		h := newConsumerHistory(t)
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		return h
+	}
+	h := start()
+	h.fenceEntry("a", h.delInflight("a", 1), h.givenBack("a", 1, 0))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v on a give back of a fence", vs)
+	}
+	if h.c.consumers.scenes[SceneFenceGaveBack] != 1 {
+		t.Errorf("the give back of a fence counts %d scenes %s, want 1", h.c.consumers.scenes[SceneFenceGaveBack], SceneFenceGaveBack)
+	}
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 12, h.now+1e6, false))
+	expectOnly(t, h.violations(), "TN-4", "which has a fence")
+
+	h = start()
+	h.entry(-1, h.delInflight("a", 1), h.givenBack("a", 1, 0))
+	expectOnly(t, h.violations(), "EV-2", "no new fence of its tenant")
+
+	h = start()
+	h.fenceEntry("a", h.delInflight("a", 1), h.givenBack("a", 1, 1))
+	expectOnly(t, h.violations(), "EV-1", "gives back the delivery 1")
+}
+
+// A first delivery of an event that a fence gave back counts on from the
+// deliver_count of the deliveries before the fence.
+func TestTheChecksOfTheConsumersCountTheDeliveriesAfterAGiveBack(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.streamEvent("a", 1, "")
+	h.entry(-1, h.givenBack("a", 1, 2))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 3, 11, h.now+1e6, false))
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers report %v on the delivery 3 after two before a fence", vs)
+	}
+	h = newConsumerHistory(t)
+	h.streamEvent("a", 1, "")
+	h.entry(-1, h.givenBack("a", 1, 2))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+	expectOnly(t, h.violations(), "EV-1", "waited with the deliver_count 2")
+}

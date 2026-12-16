@@ -33,6 +33,12 @@ type Request struct {
 	// ref: the tenant ID for the tenant type of the load, and <type>/<id>
 	// for another tenant type. It is "" for none.
 	Tenant string `json:"tenant,omitempty"`
+	// FenceToken is the fence_token of the request, or "" for none.
+	FenceToken string `json:"fence_token,omitempty"`
+	// FenceRace is the kind of a Transaction whose client sends a change
+	// of the fence of its tenant after its first statements, or "" for
+	// another request.
+	FenceRace string `json:"fence_race,omitempty"`
 	// Key is the idempotency key of a batch or of a Transaction, or "" for
 	// none, and TTLSeconds its idempotency_ttl in seconds, or 0 when the
 	// request leaves it out. KeyReuseProbe says that the request intentionally

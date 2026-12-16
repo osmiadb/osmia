@@ -217,6 +217,9 @@ func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string
 	if missing := scenes.Missing(slices.Concat(check.ScheduleSceneNames, harness.ScheduleRefusalSceneNames)); len(missing) > 0 {
 		t.Errorf("the scenes %v of the Schedules did not happen", missing)
 	}
+	if missing := scenes.Missing(harness.FenceFaultSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the fences of the tenants did not happen", missing)
+	}
 }
 
 func measureCompletionPurgeCost(t *testing.T) {

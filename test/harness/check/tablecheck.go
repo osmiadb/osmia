@@ -2,6 +2,7 @@ package check
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -130,7 +132,7 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 // checkEntryWrites checks the writes of the entry with the changes ch to
 // the entries and to the counters against the statements of its batch,
 // which b ran. add adds a violation about the entry.
-func (c *TxChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+func (c *TxChecker) checkEntryWrites(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
 	for _, key := range slices.Sorted(maps.Keys(b.entries)) {
 		got, written := ch.entries[key]
 		switch want := b.entries[key]; {
@@ -231,6 +233,7 @@ func (c *TxChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 			add("TX-2", "writes the counter %x of an AUTO_INCREMENT column, which no statement of the batch takes numbers from", key)
 		}
 	}
+	c.checkRaises(lsn, b, ch, add)
 	for _, key := range slices.Sorted(maps.Keys(b.rowIDCounters)) {
 		if _, ok := ch.rowIDCounters[key]; !ok {
 			if _, persisted := c.rowIDCounters[key]; !persisted {
@@ -243,6 +246,55 @@ func (c *TxChecker) checkEntryWrites(b *batchRun, ch *entryChanges, add func(inv
 			add("TX-2", "writes the row_id_counter %x, which no statement of the batch allocates row IDs from", key)
 		}
 	}
+}
+
+// checkRaises checks the counters that the SET AUTO_INCREMENT statements of
+// the batch that b ran raise, against the entry at lsn with the changes ch:
+// the counter after the entry is at least the largest value that the
+// statements give it (TX-2), and the numbers that the batch takes from it
+// after the first such statement are above that value (TX-3). A SET
+// AUTO_INCREMENT does not lower a counter, which checkNumbers checks.
+func (c *TxChecker) checkRaises(lsn logentry.LSN, b *batchRun, ch *entryChanges, add func(invariant, format string, args ...any)) {
+	for _, key := range slices.Sorted(maps.Keys(b.raised)) {
+		n := b.raised[key]
+		after := c.counterValue(key, lsn)
+		if after < n {
+			add("TX-2", "leaves the counter %x of an AUTO_INCREMENT column at %d, and its SET AUTO_INCREMENT raises it to %d", key, after, n)
+		} else {
+			c.scenes[SceneSetAutoIncrementRaised]++
+			if c.counterValue(key, lsn-1) >= n {
+				c.scenes[SceneSetAutoIncrementKept]++
+			}
+		}
+		at := min(b.raisedAt[key], len(b.recorded[key]))
+		for _, v := range b.recorded[key][at:] {
+			if num, ok := counterUint64(v); ok && num <= n {
+				add("TX-3", "gives the number %d of the counter %x of an AUTO_INCREMENT column to a row of a statement after its SET AUTO_INCREMENT to %d", num, key, n)
+			} else if ok {
+				c.scenes[SceneNumberAfterRaise]++
+			}
+		}
+	}
+}
+
+// counterAt is the value of a counter of an AUTO_INCREMENT column after the
+// committed entry at lsn.
+type counterAt struct {
+	lsn   logentry.LSN
+	value uint64
+}
+
+// counterValue returns the value of the counter key after the committed
+// entries up to lsn: 0 when no entry wrote it, or a range deleted it last.
+func (c *TxChecker) counterValue(key string, lsn logentry.LSN) uint64 {
+	log := c.counterLog[key]
+	// i is the first value after lsn: the last value at lsn comes after a
+	// range of the entry that deleted the counter.
+	i, _ := slices.BinarySearchFunc(log, lsn+1, func(a counterAt, l logentry.LSN) int { return cmp.Compare(a.lsn, l) })
+	if i == 0 {
+		return 0
+	}
+	return log[i-1].value
 }
 
 // checkRowIDs checks internal row_id_counter monotonicity, row_id bounds,
@@ -488,6 +540,11 @@ func (c *TxChecker) checkNumbers(lsn logentry.LSN, numbers map[string][]history.
 				delete(c.autoCounters, key)
 			}
 		}
+		for key, log := range c.counterLog {
+			if span.Contains([]byte(key)) && log[len(log)-1].value != 0 {
+				c.counterLog[key] = append(log, counterAt{lsn: lsn, value: 0})
+			}
+		}
 	}
 	if c.autoCounters != nil {
 		for _, ctrKey := range slices.Sorted(maps.Keys(ch.counters)) {
@@ -501,6 +558,7 @@ func (c *TxChecker) checkNumbers(lsn logentry.LSN, numbers map[string][]history.
 				continue
 			}
 			c.autoCounters[ctrKey] = highest
+			c.counterLog[ctrKey] = append(c.counterLog[ctrKey], counterAt{lsn: lsn, value: highest})
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(numbers)) {
@@ -653,4 +711,148 @@ func numberText(v history.Value) string {
 		return strconv.FormatUint(*v.Uint64, 10)
 	}
 	return strconv.FormatInt(*v.Int64, 10)
+}
+
+// AutoIncrementsSQL reads the counter of the key of apTable of each tenant
+// from system.auto_increments. The load sends it in the three modes of a
+// request: with a tenant, in a Query and in a read_only batch; without a
+// tenant, which shows only the counters of the tables without TENANT KEY;
+// and after CROSS TENANT, which shows the counters of every tenant.
+const AutoIncrementsSQL = "SELECT table_name, column_name, tenant_type, tenant, last_value FROM system.auto_increments WHERE table_name = '" + ApTable + "'"
+
+// autoIncrementsColumns is the number of the columns of AutoIncrementsSQL.
+const autoIncrementsColumns = 5
+
+// checkAutoIncrementReads checks each read of system.auto_increments of
+// AutoIncrementsSQL that succeeded (TX-3): each row is a counter of apTable
+// in the scope of the mode of the request, with a value that the counter of
+// its tenant had at some LSN of the window of the read on the shard of the
+// tenant, and each counter in the scope that the read leaves out was
+// deleted, or not written yet, at some LSN of that window. A read without a
+// tenant and without CROSS TENANT returns no counter of apTable, which has
+// TENANT KEY.
+func (c *TxChecker) checkAutoIncrementReads() {
+	id, ok := c.model.names[ApTable]
+	if !ok {
+		return
+	}
+	t := c.model.tables[id]
+	if t == nil {
+		return
+	}
+	pos, ok := t.ColumnIndexByName("id")
+	if !ok {
+		return
+	}
+	var done []int
+	for i, op := range c.ops {
+		if op.Outcome != history.OK || Replayed(op) {
+			continue
+		}
+		res := results(op)
+		for j, st := range op.Request.Steps {
+			body, cross := strings.CutPrefix(st.SQL, "CROSS TENANT ")
+			if body != AutoIncrementsSQL || j >= len(res) {
+				continue
+			}
+			if done == nil {
+				done = c.done()
+			}
+			tn := op.Request.Tenant
+			if tn == "" && !cross {
+				if len(res[j].Rows) > 0 {
+					c.add("TX-3", "operation %d reads system.auto_increments without a tenant, and gets %d rows of the table %s, which has TENANT KEY", op.ID, len(res[j].Rows), ApTable)
+				} else {
+					c.scenes[SceneAutoIncrementsGlobal]++
+				}
+				continue
+			}
+			c.checkAutoIncrementRows(i, op, done, t, pos, res[j], tn, cross)
+		}
+	}
+}
+
+// checkAutoIncrementRows checks the result res of the read of
+// system.auto_increments of operation i, with the tenant tn or with CROSS
+// TENANT (cross), on the counters of the column at pos of apTable t, whose
+// keys share the key prefix of its counter without a tenant.
+func (c *TxChecker) checkAutoIncrementRows(i int, op history.Op, done []int, t *catalog.Table, pos int, res history.StepResult, tn string, cross bool) {
+	scope := map[string]string{}
+	if cross {
+		for key := range c.counterLog {
+			tid, cid, kt, err := keyspace.DecodeAutoIncrementKey([]byte(key), t.TenantTypeID())
+			if err != nil || tid != uint64(t.ID) || cid != uint64(t.Columns[pos].ID) {
+				continue
+			}
+			if id, has := kt.ID(); has {
+				scope[key] = sqlmodel.TenantRef(kt.TypeID(), id)
+			}
+		}
+	} else if key, err := CounterKey(t, pos, tn); err == nil {
+		scope[key] = tn
+	}
+	window := func(ref string) []uint64 {
+		var lower, upper logentry.LSN
+		if c.multiShard {
+			lower, upper = c.shardWindow(i, done, sqlmodel.ShardOfTenant(shardmap.Default(), ref))
+		} else {
+			lower, upper, _ = c.window(i, done)
+		}
+		key, _ := CounterKey(t, pos, ref)
+		return c.counterValuesIn(key, lower, upper)
+	}
+	seen := map[string]bool{}
+	for _, row := range res.Rows {
+		if len(row) != autoIncrementsColumns || row[3].String == nil || row[4].Uint64 == nil {
+			c.add("TX-3", "operation %d reads a row of system.auto_increments with %d columns, a tenant %v, and a last_value %v, and the read gives each row a tenant and a last_value", op.ID, len(row), row, row)
+			continue
+		}
+		ref := *row[3].String
+		if want := "public." + sqlmodel.TenantTypeName; row[2].String == nil || *row[2].String != want || row[0].String == nil || *row[0].String != ApTable || row[1].String == nil || *row[1].String != "id" {
+			c.add("TX-3", "operation %d reads a row of system.auto_increments that does not name the column id of %s of the tenant type %s: %v", op.ID, ApTable, want, row)
+			continue
+		}
+		key, err := CounterKey(t, pos, ref)
+		if err != nil {
+			continue
+		}
+		if !cross && ref != tn {
+			c.add("TN-1", "operation %d of the tenant %q reads the counter of the tenant %q in system.auto_increments", op.ID, tn, ref)
+			continue
+		}
+		seen[key] = true
+		got := *row[4].Uint64
+		if values := window(ref); got == 0 || !slices.Contains(values, got) {
+			c.add("TX-3", "operation %d reads the last_value %d of the counter of %s of the tenant %q in system.auto_increments, and the counter has the values %v in the window of the read", op.ID, got, ApTable, ref, values)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(scope)) {
+		if seen[key] {
+			continue
+		}
+		if values := window(scope[key]); !slices.Contains(values, 0) {
+			c.add("TX-3", "operation %d reads no row of system.auto_increments for the counter of %s of the tenant %q, and the counter has the values %v in the window of the read", op.ID, ApTable, scope[key], values)
+		}
+	}
+	switch {
+	case cross && len(seen) > 0:
+		c.scenes[SceneAutoIncrementsCross]++
+	case op.Request.ReadOnly && len(seen) > 0:
+		c.scenes[SceneAutoIncrementsReadOnly]++
+	case len(seen) > 0:
+		c.scenes[SceneAutoIncrementsTenant]++
+	}
+}
+
+// counterValuesIn returns the values of the counter key at each LSN from
+// lower to upper: its value after lower, and each value that an entry
+// after lower and up to upper wrote.
+func (c *TxChecker) counterValuesIn(key string, lower, upper logentry.LSN) []uint64 {
+	out := []uint64{c.counterValue(key, lower)}
+	for _, at := range c.counterLog[key] {
+		if at.lsn > lower && at.lsn <= upper {
+			out = append(out, at.value)
+		}
+	}
+	return out
 }

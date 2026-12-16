@@ -46,10 +46,12 @@ import (
 // committed entries with CheckModel, that state with CheckState and
 // CheckRemovedKeys, the leader times of the entries with CheckLeaderTime, and
 // the online changes of the definitions of the tables with
-// CheckOnlineChanges, the analytic queries with CheckAnalytics, and the
+// CheckOnlineChanges, the analytic queries with CheckAnalytics, the
 // columnar projection of each shard, with the .cpart files of the state, with
-// checkColumnarShard. Then a serial run sends the batches again, one at a
-// time, to a new server, and CheckSerial and CheckSerialState check it.
+// checkColumnarShard, and the fence tokens of the requests in the committed
+// entries and in that state with CheckFenceTokenLeaks. Then a serial run
+// sends the batches again, one at a time, to a new server, and CheckSerial
+// and CheckSerialState check it.
 
 // ServerLogLayer is the name of the Journal of a run on a server: the WAL
 // in the data directory of the server.
@@ -214,6 +216,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	for _, sid := range node.AllShardIDs() {
 		res.Violations = append(res.Violations, check.CheckLeaderTime(mr.byShard[sid].commits)...)
 	}
+	res.Violations = append(res.Violations, check.CheckFenceTokenLeaks(ops, res.Commits, res.Layers)...)
 	res.Scenes.Add(check.CountScenes(res.History, res.Commits))
 	res.Scenes.Add(check.CountTxScenes(ops, len(res.History)))
 	res.Scenes.Add(check.CountRuleScenes(ops, len(res.History)))

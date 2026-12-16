@@ -142,6 +142,7 @@ func faultVariants(fault string) []faultVariant {
 			{"a kill of a server at a time", nil, serverFaultRun(serverKill(serverKillAtTime))},
 			{"a kill of a server at the sync of a WAL frame, in the middle of a commit", []string{check.SceneKillInGroupCommit}, serverFaultRun(serverKill(serverKillAtFrameSync))},
 			{"a kill of a server at an event of the history", nil, serverFaultRun(serverKill(serverKillAtEvent))},
+			{"a kill of a server right after a FENCE TENANT or an UNFENCE TENANT", nil, fenceFaultRun(fenceKill)},
 		}
 		// The server makes checkpoints while the load runs only with the
 		// small thresholds of the test-only build.
@@ -188,6 +189,7 @@ func faultVariants(fault string) []faultVariant {
 			{"a changed bit of the last committed WAL frame, in a child process", []string{check.SceneStopOnChecksum}, processRun(corrupt(1))},
 			{"a changed bit of a committed WAL frame before the last frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(false))},
 			{"a changed bit of the last committed WAL frame, of a server", []string{check.SceneStopOnChecksum}, serverFaultRun(serverFlip(true))},
+			{"a changed bit of a committed WAL frame of a server after the fences of tenants", []string{check.SceneStopOnChecksum}, fenceFaultRun(fenceFlip)},
 		}
 		if diskFaultsBuilt {
 			vs = append(vs,
@@ -216,6 +218,7 @@ func faultVariants(fault string) []faultVariant {
 		vs = []faultVariant{
 			{"cuts of the connections of clients of a server in the middle of their requests", []string{check.SceneCutInRequest}, serverFaultRun(cut(cutInRequest))},
 			{"cuts of the connections of clients of a server after they sent CommitTx", []string{check.SceneCutAfterCommit}, serverFaultRun(cut(cutAfterCommit))},
+			{"cuts of the connections of clients of a server in the middle of the requests of fenced tenants", []string{check.SceneCutInRequest}, fenceFaultRun(fenceCut)},
 		}
 	}
 	return vs

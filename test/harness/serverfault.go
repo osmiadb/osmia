@@ -94,6 +94,10 @@ type serverRun struct {
 	// reads, when it is not nil, gives more requests that each life without
 	// load sends after the reads of every table of the load.
 	reads func() []txOp
+	// restart, when it is not nil, runs at the start of each life without
+	// load that serves and expects no stop, before the reads of every table
+	// of the load. It gets the number of the life.
+	restart func(ctx context.Context, s scriptServer, life int) error
 }
 
 // scriptServer is the server of the life with the load of a run with a
@@ -111,6 +115,9 @@ type scriptServer struct {
 	kill   func() error
 	jumped func()
 	scenes check.Scenes
+	// violate notes a violation that the drive found, as the checks of the
+	// run do.
+	violate func(history.Violation)
 }
 
 // serverLife is one life of a run on a server.
@@ -341,8 +348,10 @@ type serverLives struct {
 	// liveChanged holds an in-life file bit-flip applied after server_started.
 	liveChanged *engineChange
 	// driveJumps is the number of the jumps of the clock that the drive of
-	// the run made.
-	driveJumps int
+	// the run made, and driveViolations the violations that the drive or the
+	// restart of the run found.
+	driveJumps      int
+	driveViolations []history.Violation
 }
 
 // reads returns the reads of the life life after the load. After a kill, a
@@ -546,6 +555,7 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 	}
 	res.Scenes.Add(l.scenes)
 	res.Violations = append(res.Violations, l.cliViolations...)
+	res.Violations = append(res.Violations, l.driveViolations...)
 	if err := checkServerRun(ctx, dir, l.dataDir, res, clean, run.serial, ends); err != nil {
 		return jumps, err
 	}
@@ -635,6 +645,15 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ check
 			} else {
 				l.liveChanged = &c
 			}
+		}
+		if l.run.restart != nil {
+			srv := scriptServer{
+				addr: p.addr, ctl: p.control, rec: l.rec, worker: l.driver() + 1, scenes: l.scenes,
+				kill:    func() error { return p.signal(syscall.SIGKILL) },
+				jumped:  func() { l.driveJumps++ },
+				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
+			}
+			loadErr = l.run.restart(ctx, srv, i)
 		}
 		reads := l.reads(i)
 		if loadErr == nil && life.cpartFlip != nil {
@@ -892,6 +911,7 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			srv := scriptServer{
 				addr: p.addr, ctl: p.control, rec: l.rec, worker: l.driver() + 1,
 				kill: func() error { return p.signal(syscall.SIGKILL) }, jumped: func() { l.driveJumps++ }, scenes: l.scenes,
+				violate: func(v history.Violation) { l.driveViolations = append(l.driveViolations, v) },
 			}
 			if err := l.run.drive(ctx, srv); err != nil {
 				return 0, err

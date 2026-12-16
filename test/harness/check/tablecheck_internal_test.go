@@ -2,6 +2,7 @@ package check
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -9,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // A counter that gives a number of a committed row again breaks the rule
@@ -79,6 +81,75 @@ func TestCountRuleScenesCountsTheScenesOfTheHistory(t *testing.T) {
 			if got[name] != tc.want[name] {
 				t.Errorf("%s: the scene %s has the count %d, want %d", tc.name, name, got[name], tc.want[name])
 			}
+		}
+	}
+}
+
+// TestCheckAutoIncrementsReportsTheBreaks checks the checks of SET
+// AUTO_INCREMENT and of the reads of system.auto_increments on the fixture
+// fence_tenant: a read of a value that the counter never had, a read
+// without a tenant with a counter of apTable, a read of another tenant, a
+// SET AUTO_INCREMENT above the counter that the entry writes, and the
+// numbers after it, are violations.
+func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
+	ops, commits, shardOf := loadScript(t, "fence_tenant")
+	row := func(ops []history.Op) []history.Value { return ops[fenceOpCounters].Response.Results[0].Rows[0] }
+	if got := row(ops); len(got) != autoIncrementsColumns || got[4].Uint64 == nil {
+		t.Fatalf("the read of system.auto_increments of the fixture has the row %v", got)
+	}
+	withRead := func(change func(ops []history.Op, r []history.Value)) []history.Op {
+		out := slices.Clone(ops)
+		op := out[fenceOpCounters]
+		r := slices.Clone(row(ops))
+		res := op.Response.Results[0]
+		res.Rows = [][]history.Value{r}
+		op.Response = &history.Response{Results: []history.StepResult{res}}
+		out[fenceOpCounters] = op
+		change(out, r)
+		return out
+	}
+	cases := []struct {
+		name string
+		ops  []history.Op
+		inv  string
+		part string
+	}{
+		{"a value that the counter never had", withRead(func(_ []history.Op, r []history.Value) { r[4] = history.Uint64Value(*r[4].Uint64 + 1) }), "TX-3", "last_value"},
+		{"a counter of apTable without a tenant", withRead(func(ops []history.Op, _ []history.Value) {
+			req := *ops[fenceOpCounters].Request
+			req.Tenant = ""
+			ops[fenceOpCounters].Request = &req
+		}), "TX-3", "without a tenant"},
+		{"a counter of another tenant", withRead(func(_ []history.Op, r []history.Value) { r[3] = history.StringValue("fence-z") }), "TN-1", "reads the counter of the tenant"},
+		{"no row of the counter of the tenant", withRead(func(ops []history.Op, _ []history.Value) {
+			ops[fenceOpCounters].Response.Results[0].Rows = nil
+		}), "TX-3", "reads no row"},
+	}
+	for _, tc := range cases {
+		wantViolation(t, tc.name, checkFenceFixture(t, tc.ops, commits, shardOf).Violations(), tc.inv, tc.part)
+	}
+	raised := slices.Clone(ops)
+	req := *raised[fenceOpFence].Request
+	req.Steps = slices.Clone(req.Steps)
+	req.Steps[1].Params = []history.Value{history.Int64Value(1 << 20)}
+	raised[fenceOpFence].Request = &req
+	vs := checkFenceFixture(t, raised, commits, shardOf).Violations()
+	wantViolation(t, "a SET AUTO_INCREMENT above the counter of its entry", vs, "TX-2", "raises it to 1048576")
+	wantViolation(t, "a number below the SET AUTO_INCREMENT before it", vs, "TX-3", "after its SET AUTO_INCREMENT")
+}
+
+// TestRowStatementRunsTheStatementsWithoutRows checks that the checks of
+// the errors run a batch with SET AUTO_INCREMENT, FENCE TENANT, or UNFENCE
+// TENANT: a failure of another statement of such a batch, such as
+// NOT_NULL_VIOLATION, is an error that the checks compute.
+func TestRowStatementRunsTheStatementsWithoutRows(t *testing.T) {
+	for _, sql := range []string{"SET AUTO_INCREMENT ON " + ApTable + " (id) = $p1", "FENCE TENANT REPLACE $p1", "FENCE TENANT FORCE", "UNFENCE TENANT"} {
+		p, err := syntax.Parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if names, ok := rowStatement(p.Statement); !ok || len(names) > 0 {
+			t.Errorf("rowStatement of %q returned %v and %v, want no table and true", sql, names, ok)
 		}
 	}
 }

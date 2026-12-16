@@ -108,11 +108,11 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	c := &TxChecker{
 		ops: ops, model: newTxModel(), byMarker: map[int64]int{}, marker: make([]int64, len(ops)), committed: map[int][]logentry.LSN{},
 		leaderTime: map[logentry.LSN]time.Time{}, genRows: map[logentry.LSN][]genRow{}, numbers: map[logentry.LSN]map[string][]history.Value{},
-		given: map[string]map[string]logentry.LSN{}, autoCounters: map[string]uint64{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
+		given: map[string]map[string]logentry.LSN{}, autoCounters: map[string]uint64{}, counterLog: map[string][]counterAt{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
 		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
-		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), schedules: newScheduleChecker(), consumes: consumes,
+		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), fences: newFenceChecker(), schedules: newScheduleChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]history.Step{}, nowOrigins: map[logentry.LSN][]history.Value{},
 		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},
 		sharedSeen: map[logentry.LSN]logentry.LSN{}, shardCausalFloor: map[logentry.LSN]logentry.LSN{},
@@ -175,6 +175,8 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		return nil, err
 	}
 	c.checkTenantReads()
+	c.checkAutoIncrementReads()
+	c.checkFences()
 	c.checkSharedIsolation()
 	c.checkPurgedReads()
 	c.checkIDs()
@@ -249,6 +251,10 @@ type TxChecker struct {
 	numbers      map[logentry.LSN]map[string][]history.Value
 	given        map[string]map[string]logentry.LSN
 	autoCounters map[string]uint64
+	// counterLog holds the values of each counter of an AUTO_INCREMENT
+	// column that the committed entries wrote, in the commit order, by the
+	// key of the counter: 0 for an entry whose range deletes the counter.
+	counterLog map[string][]counterAt
 	// rowIDCounters tracks the latest committed highest_row_id per
 	// row_id_counter key, and usedRowIDs tracks every committed newly allocated
 	// row_id per row_id_counter key until a TableDeleteRange removes that
@@ -266,6 +272,9 @@ type TxChecker struct {
 	streams   *streamChecker
 	consumers *consumerChecker
 	consumes  []history.ConsumeRecord
+	// fences holds what the checks of the fences of the tenants read
+	// (fencecheck.go).
+	fences *fenceChecker
 	// schedules holds what the checks of the Schedules read
 	// (schedulecheck.go).
 	schedules *scheduleChecker
@@ -640,12 +649,14 @@ func (c *TxChecker) apply(d decodedCommit) error {
 	if err := c.applyEvents(cm.LSN, batch, ch); err != nil {
 		return err
 	}
+	c.beginFences(ch)
 	if err := c.applyConsumers(cm.LSN, batch, ch); err != nil {
 		return err
 	}
 	if err := c.applySchedules(cm.LSN, batch, ch); err != nil {
 		return err
 	}
+	c.applyFences(cm.LSN, batch, ch)
 	if err := c.model.apply(cm.LSN, ch); err != nil {
 		return err
 	}
@@ -803,7 +814,7 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
 		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
-		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.queues) == 0 && len(ch.events) == 0
+		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.queues) == 0 && len(ch.events) == 0 && len(ch.fences) == 0
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
@@ -1432,7 +1443,7 @@ func (c *TxChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "changes the base type of the nominal type %d from %s to %s", id, old.Base, nt.Base)
 		}
 	}
-	c.checkEntryWrites(b, ch, add)
+	c.checkEntryWrites(lsn, b, ch, add)
 	for id, t := range ch.tables {
 		if _, altered := b.altered[id]; altered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
 			continue
@@ -1733,6 +1744,11 @@ func (c *TxChecker) observations(i int) ([]observation, error) {
 		}
 		if _, consumers := ConsumerRead(s); consumers {
 			// checkConsumerReads checks the reads of the Consumers.
+			continue
+		}
+		if q.ExcludingFenced {
+			// checkFences checks the reads that leave out the fenced
+			// tenants (fencecheck.go).
 			continue
 		}
 		spec, err := readOf(q)
@@ -2191,6 +2207,9 @@ type entryChanges struct {
 	consumers     map[catalog.ObjectID]*catalog.Consumer
 	consumerNames map[string]catalog.ObjectID
 	cstate        []logentry.Mutation
+	// fences are the writes and the deletes of the keys of the fences of
+	// the tenants, in the order of the entry (fencecheck.go).
+	fences []fenceWrite
 	// schedules holds the definitions of the Schedules that the entry
 	// writes, scheduleNames the Schedule of each name of the namespace
 	// public that it writes, and schedState the writes and the deletes of
@@ -2292,6 +2311,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.cstate = append(ch.cstate, eff)
 			case bytes.HasPrefix(eff.Key, keys.ScheduleState.Tag()):
 				ch.schedState = append(ch.schedState, eff)
+			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
+				ch.fences = append(ch.fences, fenceWrite{key: string(eff.Key), value: eff.Value})
 			default:
 				ch.other = append(ch.other, eff.Key)
 			}
@@ -2308,6 +2329,9 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				continue
 			case bytes.HasPrefix(eff.Key, keys.IdempotencyKey.Tag()):
 				ch.recordDeletes = append(ch.recordDeletes, eff.Key)
+				continue
+			case bytes.HasPrefix(eff.Key, keys.TenantFence.Tag()):
+				ch.fences = append(ch.fences, fenceWrite{key: string(eff.Key), deleted: true})
 				continue
 			case isEntryKey(eff.Key), bytes.HasPrefix(eff.Key, keys.RowIdMap.Tag()):
 				ch.entries[string(eff.Key)] = false

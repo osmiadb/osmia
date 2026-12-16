@@ -75,6 +75,13 @@ import (
 // the events of the Streams, one shard after another.
 type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error
 
+// ShardLookupFunc scans the data keys in [lower, upper) on the Global Shard
+// and then on each Data Shard, one shard after another, without recording
+// conflict reads, and passes each key with the ID of its shard. It reads
+// the keys that each shard holds under the same bytes, such as the state of
+// the delivery of the events of EMIT ASYNC INTO on the shard.
+type ShardLookupFunc func(lower, upper []byte, fn func(shardID string, key, value []byte) error) error
+
 // Context is what a reader of a view reads, in one run of a statement.
 type Context struct {
 	// Catalog reads the definitions, and Look reads the keys, as the
@@ -85,6 +92,9 @@ type Context struct {
 	// SystemLookup, when non-nil, reads the keys across every shard that
 	// holds them, for the views of totals.
 	SystemLookup LookupFunc
+	// SystemShardLookup, when non-nil, reads the keys of each shard with
+	// the ID of the shard.
+	SystemShardLookup ShardLookupFunc
 	// Mode is the mode of the Query.
 	Mode catalog.QueryMode
 	// Tenant is the tenant of the Query, or the zero Key when it has none.

@@ -392,6 +392,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		v7:        c.Adjudicator.NewV7,
 		server:    c.Server,
 		sysLookup: p.systemLookup,
+		sysShard:  p.systemShardLookup,
 	})
 	p.catalogs = catalogs
 	if p.router == nil {
@@ -1169,6 +1170,7 @@ type services struct {
 	v7        func() uuid.UUID
 	server    sysview.Server
 	sysLookup func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
+	sysShard  func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc
 }
 
 func (s services) NewV7() uuid.UUID { return s.v7() }
@@ -1182,6 +1184,13 @@ func (s services) SystemLookup(ctx context.Context, tn tenant.Key, localLook cat
 		return nil
 	}
 	return s.sysLookup(ctx, tn, localLook)
+}
+
+func (s services) SystemShardLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.ShardLookupFunc {
+	if s.sysShard == nil {
+		return nil
+	}
+	return s.sysShard(ctx, tn, localLook)
 }
 
 // snapshot is a view of the state at one LSN, its entry in the registry of

@@ -199,11 +199,16 @@ func outboxMetaKey(tenant Tenant, mark byte) ([]byte, error) {
 	return append(prefix, mark), nil
 }
 
+// outboxNoTenantPrefix returns the prefix of the outbox_meta keys with no
+// tenant: the keys of the Global Shard as a sender, and of the state of the
+// shard.
+func outboxNoTenantPrefix() []byte {
+	return append(keys.OutboxMeta.Tag(), noBucket[0], noBucket[1])
+}
+
 // outboxShardKey returns the prefix of the outbox_meta keys of the state of
 // the shard, with mark after it.
-func outboxShardKey(mark byte) []byte {
-	return append(append(keys.OutboxMeta.Tag(), noBucket[0], noBucket[1]), mark)
-}
+func outboxShardKey(mark byte) []byte { return append(outboxNoTenantPrefix(), mark) }
 
 // appendOutboxTenants appends the tenant parts of tenants to key.
 func appendOutboxTenants(key []byte, tenants ...Tenant) ([]byte, error) {
@@ -240,6 +245,13 @@ func OutboxSenderMetaSpan(scope Scope) (Span, error) {
 		return Span{}, err
 	}
 	return markSpan(prefix, outboxSenderStatsMark, outboxSenderEnd), nil
+}
+
+// OutboxShardMetaSpan returns the range of the outbox_meta keys of the
+// state of the delivery on the shard, which DecodeOutboxShardMetaKey reads.
+// Each shard that sends events has these keys under the same bytes.
+func OutboxShardMetaSpan() Span {
+	return markSpan(outboxNoTenantPrefix(), outboxShardStatsMark, outboxPendingRetireMark+1)
 }
 
 // OutboxSenderStatsKey returns the key of the counts of the sender src.

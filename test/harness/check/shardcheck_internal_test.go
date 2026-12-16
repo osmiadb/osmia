@@ -329,3 +329,119 @@ func TestCheckShardPlacementReportsMisplacedTenantFence(t *testing.T) {
 		t.Error("CheckShardPlacement reported nothing for a commit that wrote the fence on another shard")
 	}
 }
+
+// The keys of EMIT ASYNC INTO are on the shard of their party: the keys of a
+// sender tenant and of a receiver tenant on the Data Shard of the tenant,
+// and the keys with no tenant on the Global Shard. The keys of the state of
+// the delivery are on any shard but the Meta Shard, under the same bytes on
+// each, so the merge of the shards takes them as no collision.
+func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
+	sm := shardmap.Default()
+	smBytes, err := shardmap.Marshal(sm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tn = "tenant-a"
+	sender := keyspace.ForTenant(sqlmodel.TenantType, tn)
+	right := sm.ShardForTenant(sqlmodel.TenantType, tn)
+	wrong := shardmap.GlobalID
+	if wrong == right {
+		wrong = shardmap.DataShardID(1)
+	}
+	layers := func() map[string]history.Model {
+		m := map[string]history.Model{shardmap.MetaID: {Tables: map[string]string{string(keyspace.ShardMapKey()): string(smBytes)}}}
+		for _, id := range []string{shardmap.GlobalID, right, wrong} {
+			m[id] = history.Model{Tables: map[string]string{}}
+		}
+		return m
+	}
+	must := func(k []byte, err error) string {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(k)
+	}
+	none := keyspace.NoTenant()
+	toGlobal := keyspace.OutboxGroup{Src: sender, Dst: none, Target: 7}
+	fromGlobal := keyspace.OutboxGroup{Src: none, Dst: sender, Target: 7}
+	pos := keyspace.OutboxPos{SourceLSN: 3}
+	tenantKeys := []string{
+		must(keyspace.OutboxSenderStatsKey(sender)),
+		must(keyspace.OutboxGroupKey(toGlobal)),
+		must(keyspace.OutboxEntryKey(toGlobal, pos)),
+		must(keyspace.OutboxPayloadKey(5, toGlobal, pos)),
+		must(keyspace.InboxDedupEventKey(sender, [16]byte{1})),
+		must(keyspace.InboxDedupCutoffKey(sender, 0, shardmap.GlobalID)),
+		must(keyspace.RetiredDedupKey(5, sender, [16]byte{1})),
+	}
+	globalKeys := []string{
+		must(keyspace.OutboxSenderStatsKey(none)),
+		must(keyspace.OutboxDestStatsKey(sender)),
+		must(keyspace.OutboxEntryKey(fromGlobal, pos)),
+		must(keyspace.OutboxPayloadKey(5, fromGlobal, pos)),
+		must(keyspace.InboxDedupEventKey(none, [16]byte{1})),
+		must(keyspace.RetiredDedupKey(5, none, [16]byte{1})),
+	}
+	shardKeys := []string{
+		string(keyspace.OutboxShardStatsKey()),
+		must(keyspace.OutboxGroupAgeKey(10, toGlobal)),
+		string(keyspace.OutboxHourRefKey(5)),
+		must(keyspace.OutboxDestIndexKey(toGlobal)),
+		must(keyspace.OutboxPendingRetireKey(none, 9)),
+	}
+	honest := layers()
+	for _, k := range tenantKeys {
+		honest[right].Tables[k] = "x"
+	}
+	for _, k := range globalKeys {
+		honest[shardmap.GlobalID].Tables[k] = "x"
+	}
+	for _, k := range shardKeys {
+		for _, id := range []string{shardmap.GlobalID, right, wrong} {
+			honest[id].Tables[k] = id
+		}
+	}
+	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
+		t.Fatalf("CheckShardPlacement reported %v for the keys of EMIT ASYNC INTO on the shards of their parties, want none", vs)
+	}
+	if _, vs := MergeShardLayers(honest); len(vs) > 0 {
+		t.Fatalf("MergeShardLayers reported %v for the state of the delivery on each shard, want none", vs)
+	}
+
+	type misplaced struct{ shard, key, word string }
+	var cases []misplaced
+	for _, k := range tenantKeys {
+		cases = append(cases, misplaced{wrong, k, "is on shard"}, misplaced{shardmap.MetaID, k, "is on shard"})
+	}
+	for _, k := range globalKeys {
+		cases = append(cases, misplaced{right, k, "is on shard"})
+	}
+	for _, k := range shardKeys {
+		cases = append(cases, misplaced{shardmap.MetaID, k, "state of the delivery"})
+	}
+	cases = append(cases,
+		misplaced{right, tenantKeys[0] + "\x00", "does not decode"},
+		misplaced{right, tenantKeys[3] + "\x00", "does not decode"},
+		misplaced{right, tenantKeys[4] + "\x00", "does not decode"},
+		misplaced{right, tenantKeys[6] + "\x00", "does not decode"},
+	)
+	for _, tc := range cases {
+		l := layers()
+		l[tc.shard].Tables[tc.key] = "x"
+		vs := CheckShardPlacement(l, nil)
+		if len(vs) != 1 || vs[0].Invariant != "SH-1" || !strings.Contains(vs[0].Message, "EMIT ASYNC INTO") || !strings.Contains(vs[0].Message, tc.word) {
+			t.Errorf("CheckShardPlacement of the key %x on %q reported %v, want one SH-1 of a key of EMIT ASYNC INTO that %s", tc.key, tc.shard, vs, tc.word)
+		}
+	}
+	entry, err := logentry.EncodeEntry(logentry.Entry{LSN: 1, LeaderTime: time.Unix(1, 0), Mutations: []logentry.Mutation{
+		logentry.TablePut{Key: []byte(tenantKeys[4]), Value: []byte("x")},
+		logentry.TableDelete{Key: []byte(tenantKeys[2])},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := CheckShardPlacement(layers(), map[string][]history.Commit{wrong: {{LSN: 1, Data: entry}}}); len(vs) != 2 {
+		t.Errorf("CheckShardPlacement of a commit that wrote and deleted keys of a tenant on another shard reported %v, want two violations", vs)
+	}
+}

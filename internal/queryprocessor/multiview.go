@@ -700,6 +700,105 @@ func isStreamKind(k keys.Kind) bool {
 	return k == keys.StreamEvent || k == keys.StreamMeta || k == keys.ConsumerState
 }
 
+// isOutboxKind reports whether the keys of k hold the events of EMIT ASYNC
+// INTO. Each key has a party: the sender of an outbox_meta key of a sender
+// or of an outbox_payload key, and the receiver of an inbox_dedup or a
+// retired_dedup key. The keys of a tenant are on the Data Shard of the
+// tenant, and the keys with no tenant on the Global Shard, but for the
+// outbox_meta keys of the state of the delivery, which each shard has
+// under the same bytes (keyspace.OutboxShardMetaSpan). A read of those
+// reads each shard on its own, with SystemShardLookup.
+func isOutboxKind(k keys.Kind) bool {
+	return k == keys.OutboxMeta || k == keys.OutboxPayload || k == keys.InboxDedup || k == keys.RetiredDedup
+}
+
+// outboxParty returns the party of key, a key of the kind k of EMIT ASYNC
+// INTO, and the range of the keys of that party in the kind: the keys of a
+// sender, for the outbox_meta keys, and the keys of the hour of key, for
+// the outbox_payload and the retired_dedup keys. It fails for a key of the
+// state of the delivery on a shard.
+func outboxParty(k keys.Kind, key []byte) (keyspace.Tenant, keyspace.Span, error) {
+	var (
+		kt   keyspace.Tenant
+		hour uint64
+		err  error
+	)
+	switch k {
+	case keys.OutboxMeta:
+		if keyspace.OutboxShardMetaSpan().Contains(key) {
+			return keyspace.Tenant{}, keyspace.Span{}, errOutboxShardState
+		}
+		if kt, _, err = keyspace.DecodeOutboxMetaPrefix(key); err != nil {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := keyspace.OutboxSenderMetaSpan(kt.Scope())
+		return kt, span, err
+	case keys.OutboxPayload:
+		if hour, kt, _, err = keyspace.DecodeOutboxPayloadPrefix(key); err != nil {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := keyspace.OutboxPayloadSpan(hour, kt.Scope())
+		return kt, span, err
+	case keys.InboxDedup:
+		if kt, _, err = keyspace.DecodeInboxDedupPrefix(key); err != nil {
+			return keyspace.Tenant{}, keyspace.Span{}, err
+		}
+		span, err := keyspace.InboxDedupSpan(kt.Scope())
+		return kt, span, err
+	}
+	if hour, kt, _, err = keyspace.DecodeRetiredDedupPrefix(key); err != nil {
+		return keyspace.Tenant{}, keyspace.Span{}, err
+	}
+	span, err := keyspace.RetiredDedupSpan(hour, kt.Scope())
+	return kt, span, err
+}
+
+// errOutboxShardState is the error of a read of the outbox_meta keys of the
+// state of the delivery on a shard through the routing of a key to one
+// shard.
+var errOutboxShardState = errors.New("the outbox_meta keys of the state of the delivery belong to each shard, so a read of them through one view has no shard")
+
+// outboxShard returns the shard of the party kt of a key of EMIT ASYNC
+// INTO: the Data Shard of a tenant, or nil for a view of ShardViews whose
+// shard is another, and the Global Shard for no tenant.
+func (mv *MultiView) outboxShard(kt keyspace.Tenant) (*shardSnap, error) {
+	if kt.HasTenant() {
+		return mv.viewShard(kt)
+	}
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the keys of EMIT ASYNC INTO with no tenant", mv.router.Global().ID())
+	}
+	return mv.global, nil
+}
+
+// outboxShards returns the shards that hold the keys of the kind k of EMIT
+// ASYNC INTO in [lower, upper): the shard of one party when the range is
+// in the range of its keys, and the Global Shard and every Data Shard
+// otherwise. It fails when the range reaches the keys of the state of the
+// delivery on a shard.
+func (mv *MultiView) outboxShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
+	if band := keyspace.OutboxShardMetaSpan(); k == keys.OutboxMeta && bytes.Compare(lower, band.End) < 0 && (upper == nil || bytes.Compare(upper, band.Start) > 0) {
+		return nil, errOutboxShardState
+	}
+	if kt, span, err := outboxParty(k, lower); err == nil && upper != nil && bytes.Compare(upper, span.End) <= 0 {
+		sn, err := mv.outboxShard(kt)
+		if err != nil || sn == nil {
+			return nil, err
+		}
+		return []*shardSnap{sn}, nil
+	}
+	if mv.global == nil {
+		return nil, fmt.Errorf("shard %q snapshot was not opened for the keys of EMIT ASYNC INTO with no tenant", mv.router.Global().ID())
+	}
+	shards := []*shardSnap{mv.global}
+	for _, sn := range mv.dataShards {
+		if sn != mv.global {
+			shards = append(shards, sn)
+		}
+	}
+	return shards, nil
+}
+
 // isCounterKind reports whether the keys of k are the counters of a table.
 // The counters of a table without a tenant column are on the Global Shard
 // alone: the projection of the SHARED tables holds their rows, and no
@@ -950,6 +1049,13 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	}
 	if kind == keys.TenantFence {
 		return mv.fenceShard(key)
+	}
+	if isOutboxKind(kind) {
+		kt, _, err := outboxParty(kind, key)
+		if err != nil {
+			return nil, err
+		}
+		return mv.outboxShard(kt)
 	}
 	if !isTableDataKind(kind) {
 		if mv.global != nil {

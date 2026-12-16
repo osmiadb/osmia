@@ -18,8 +18,8 @@ func TestGeneratesAHandlerForEachStatement(t *testing.T) {
 	src := string(want["internal/gen/defs/statements/zz_generated.go"])
 	for _, line := range []string{
 		"\t// KillSession returns what handles KILL SESSION.\n\tKillSession(k Kind) H\n",
-		"\tt.h[64] = impl.KillSession(KillSession)\n\tt.h[65] = impl.Begin(Begin)\n",
-		"= Kind{64} // KILL SESSION\n",
+		"\tt.h[67] = impl.KillSession(KillSession)\n\tt.h[68] = impl.Begin(Begin)\n",
+		"= Kind{67} // KILL SESSION\n",
 		"\t{name: \"KILL SESSION\", class: Class{9}, hasCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasCount: true},\n",
 		"\t{name: \"PURGE TENANT\", class: Class{4}, hasCount: false},\n",

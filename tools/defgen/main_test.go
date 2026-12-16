@@ -1253,7 +1253,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 			edit: func(t *testing.T, dir string) {
 				replace(t, dir, eventsList, "name: \"audit\"\n  level: LEVEL_INFO\n", "name: \"audit\"\n  level: LEVEL_WARN\n")
 			},
-			want: `defs/events.txtpb: item 35: the event "audit" has the level LEVEL_WARN, but an audit line is at the level LEVEL_INFO`,
+			want: `defs/events.txtpb: item 36: the event "audit" has the level LEVEL_WARN, but an audit line is at the level LEVEL_INFO`,
 		},
 		{
 			name: "a list of events with no audit event",

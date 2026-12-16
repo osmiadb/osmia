@@ -44,9 +44,10 @@ func IsCatalogKey(key []byte) bool {
 	return false
 }
 
-// isShardStreamKey reports whether key is a per-shard metadata key of a Stream
-// or Consumer. Each shard that holds events or consumer state keeps these
-// under the same keys.
+// isShardStreamKey reports whether key is a per-shard metadata key of a
+// Stream, of a Consumer, or of the delivery of the events of EMIT ASYNC
+// INTO. Each shard that holds events, consumer state, or an outbox keeps
+// these under the same keys.
 func isShardStreamKey(key []byte) bool {
 	if bytes.HasPrefix(key, keys.StreamEnd.Tag()) || bytes.HasPrefix(key, keys.StreamMeta.Tag()) {
 		return true
@@ -54,7 +55,76 @@ func isShardStreamKey(key []byte) bool {
 	if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
 		return true
 	}
+	if _, err := keyspace.DecodeOutboxShardMetaKey(key); err == nil {
+		return true
+	}
 	return false
+}
+
+// outboxKeyParty returns the party of key, a key of EMIT ASYNC INTO, whose
+// shard holds it: the sender of an outbox_meta key of a sender and of an
+// outbox_payload key, and the receiver of an inbox_dedup and a
+// retired_dedup key. shard is true for an outbox_meta key of the state of
+// the delivery on the shard, which each shard but the Meta Shard can hold.
+// ok is false when key is no key of EMIT ASYNC INTO.
+func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err error) {
+	kind, found := keys.KindOf(key)
+	if !found {
+		return keyspace.Tenant{}, false, false, nil
+	}
+	switch kind {
+	case keys.OutboxMeta:
+		k, err := keyspace.DecodeOutboxMetaKey(key)
+		if err != nil {
+			return keyspace.Tenant{}, false, true, err
+		}
+		if byte(k.Kind) >= byte(keyspace.OutboxShardStats) {
+			return keyspace.Tenant{}, true, true, nil
+		}
+		if k.Kind == keyspace.OutboxDestStats {
+			return keyspace.NoTenant(), false, true, nil
+		}
+		return k.Group.Src, false, true, nil
+	case keys.OutboxPayload:
+		_, g, _, err := keyspace.DecodeOutboxPayloadKey(key)
+		return g.Src, false, true, err
+	case keys.InboxDedup:
+		k, err := keyspace.DecodeInboxDedupKey(key)
+		return k.Dst, false, true, err
+	case keys.RetiredDedup:
+		_, dst, _, err := keyspace.DecodeRetiredDedupKey(key)
+		return dst, false, true, err
+	}
+	return keyspace.Tenant{}, false, false, nil
+}
+
+// checkOutboxPlacement returns the violations of SH-1 of key, a key of
+// EMIT ASYNC INTO on the shard shardID: the keys of a tenant are on the
+// Data Shard of the tenant, the keys with no tenant on the Global Shard,
+// and the keys of the state of the delivery on any shard but the Meta
+// Shard.
+func checkOutboxPlacement(sm shardmap.Map, shardID string, key []byte, where string) []history.Violation {
+	party, shard, ok, err := outboxKeyParty(key)
+	switch {
+	case !ok:
+		return nil
+	case err != nil:
+		return []history.Violation{ShardViolation("SH-1", "shard %q (%s) has the key %x of EMIT ASYNC INTO, which does not decode: %v", shardID, where, key, err)}
+	case shard:
+		if shardID == shardmap.MetaID {
+			return []history.Violation{ShardViolation("SH-1", "the key %x of the state of the delivery of EMIT ASYNC INTO is on %q (%s)", key, shardID, where)}
+		}
+		return nil
+	}
+	want := shardmap.GlobalID
+	tenantID, hasTenant := party.ID()
+	if hasTenant {
+		want = sm.ShardForTenant(party.TypeID(), tenantID)
+	}
+	if shardID != want {
+		return []history.Violation{ShardViolation("SH-1", "the key %x of EMIT ASYNC INTO %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want)}
+	}
+	return nil
 }
 
 // consumerShardKeyTenant returns the tenant that key names after its mark,
@@ -617,6 +687,8 @@ func CheckShardPlacement(layersByShard map[string]history.Model, commitsByShard 
 			}
 		case bytes.HasPrefix(key, keys.ColumnarPart.Tag()), bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()), bytes.HasPrefix(key, keys.ColumnarMark.Tag()):
 			vs = append(vs, checkColumnarPlacement(sm, tables, shardID, key, where)...)
+		case isOutboxKey(key):
+			vs = append(vs, checkOutboxPlacement(sm, shardID, key, where)...)
 		}
 	}
 

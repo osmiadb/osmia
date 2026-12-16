@@ -37,16 +37,23 @@ import (
 // from before it, which the checks compare with the DEFAULT of the
 // statement.
 //
-// A transaction that ran across RENAME TO or RENAME COLUMN commits with the
-// names of its snapshot: the server builds its writes again with the
+// A transaction that ran across RENAME TO or RENAME COLUMN of a table, or of
+// a Stream or a Queue of the changes, commits with the names of its
+// snapshot: the server builds its writes and its events again with the
 // definitions of the commit, which keep the IDs. So when the statements of a
 // committed transaction do not run on the state before its entry, the checks
 // bind them against the catalog of the state before each rename after the
 // start of the transaction (renameSnapshots), run them by the IDs of that
 // binding in the canonical text of the names of the state before the entry,
 // which keeps the names of the columns of the results by AS
-// (renamedSteps), and take the first that runs as the entry says. The
-// serial run sends those statements (serialValues).
+// (renamedSteps), and take the first that runs as the entry says
+// (checkEntry). An EMIT, or a read of the events of a Stream or a Queue,
+// that names an object or a column that the state before the entry does
+// not have does not run on that state (missingName), so a transaction
+// whose only statement across the rename is one of those runs in the names
+// of its snapshot too. The serial run sends those statements
+// (serialValues), and the checks of the Streams compare the events of
+// their EMIT statements (commitStatements).
 
 // alteredTable is a table that the ALTER TABLE statements of a batch change:
 // its definition before the batch, and the shape that the statements give
@@ -284,13 +291,37 @@ func (b *batchRun) addedLinks(id catalog.ObjectID, ch *entryChanges) []catalog.I
 	return out
 }
 
+// renamedPeer reports whether a RENAME TO of the batch b gives a new name
+// to a table that the table before links to, or that links to it. The
+// definitions keep the names of the tables of their links, so the entry
+// writes the definition of the table with the new name, in the same shape.
+func (b *batchRun) renamedPeer(before *catalog.Table) bool {
+	if before == nil {
+		return false
+	}
+	for _, rid := range b.renamed {
+		if rid == before.ID {
+			continue
+		}
+		if slices.ContainsFunc(before.Links, func(l catalog.Link) bool { return l.TargetTable == rid }) ||
+			slices.ContainsFunc(before.IncomingTableLinks, func(in catalog.IncomingTableLink) bool { return in.Table == rid }) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkUnlinked checks the definition after of a table that the entry writes
 // because the statements of its batch took the links unlinked to the table
-// away or added links to it. add adds a violation about the entry.
+// away, added links to it, or, with neither, renamed a table of its links
+// (renamedPeer). add adds a violation about the entry.
 func checkUnlinked(before, after *catalog.Table, unlinked, added []catalog.IncomingTableLink, add func(invariant, format string, args ...any)) {
 	verb := "take away"
-	if len(added) > 0 {
+	switch {
+	case len(added) > 0:
 		verb = "change"
+	case len(unlinked) == 0:
+		verb = "rename the tables of"
 	}
 	if before == nil {
 		add("TX-2", "writes the definition of the table %d, whose links the statements of the batch %s, and which the state before the entry does not have", after.ID, verb)
@@ -373,15 +404,15 @@ func projectKeyed(before, after *catalog.Table, rows []sqlmodel.Row) ([]sqlmodel
 	return out, nil
 }
 
-// rename is a change of a name of a table or of a column that a committed
-// entry made.
+// rename is a change of a name of a table, of a Stream or a Queue of the
+// changes, or of a column of one, that a committed entry made.
 type rename struct {
 	lsn      logentry.LSN
 	from, to string
 }
 
 // renamesOf returns the renames that the entry with the changes ch makes on
-// the state of m: of the tables whose names it moves, and of the columns
+// the tables of m: of the tables whose names it moves, and of the columns
 // whose names the definitions that it writes change.
 func (m *txModel) renamesOf(lsn logentry.LSN, ch *entryChanges) []rename {
 	var out []rename
@@ -449,15 +480,23 @@ func (c *TxChecker) renameSnapshots(i int, lsn logentry.LSN) []logentry.LSN {
 // catalog of the state at at (sqlmodel.Bind), in the canonical text of the
 // names of the state of the model (sqlmodel.Unparse), with the steps that
 // send them: each column of a result keeps the name of the snapshot by AS.
-// A statement that Bind does not bind, such as a DDL statement, keeps its
-// text. ok is false when a statement does not bind against that catalog, or
-// names an object that the state no longer has.
+// Both catalogs have the Streams and the Queues of their states
+// (eventsCatalog). A statement that Bind does not bind, such as a DDL
+// statement, keeps its text. ok is false when a statement does not bind
+// against that catalog, or names an object that the state no longer has.
 func (c *TxChecker) renamedSteps(i int, at logentry.LSN) (steps []history.Step, stmts []syntax.Statement, ok bool, err error) {
-	snap, err := c.model.catalogAt(at)
+	tables, err := c.model.catalogAt(at)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	now := c.model.catalog()
+	snap, err := c.eventsCatalog(tables, at)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	now, err := c.eventsCatalog(c.model.catalog(), latestLSN)
+	if err != nil {
+		return nil, nil, false, err
+	}
 	steps = slices.Clone(c.ops[i].Request.Steps)
 	for j, st := range steps {
 		p, perr := syntax.Parse(st.SQL)
@@ -493,23 +532,114 @@ func (c *TxChecker) renamedSteps(i int, at logentry.LSN) (steps []history.Step, 
 	return steps, stmts, true, nil
 }
 
+// commitStatements returns the statements of operation i as its last commit
+// ran them: those of boundSteps when the commit ran across a rename, and its
+// own otherwise.
+func (c *TxChecker) commitStatements(i int) ([]syntax.Statement, error) {
+	lsns := c.committed[i]
+	if len(lsns) == 0 {
+		return c.statements[i], nil
+	}
+	steps, ok := c.boundSteps[lsns[len(lsns)-1]]
+	if !ok {
+		return c.statements[i], nil
+	}
+	out := make([]syntax.Statement, len(steps))
+	for j, st := range steps {
+		p, perr := syntax.Parse(st.SQL)
+		if perr != nil {
+			return nil, fmt.Errorf("statement %d of operation %d: %w", j, c.ops[i].ID, perr)
+		}
+		stmt, err := sqlmodel.Resolve(p.Statement, st.Params)
+		if err != nil {
+			return nil, fmt.Errorf("statement %d of operation %d: %w", j, c.ops[i].ID, err)
+		}
+		out[j] = stmt
+	}
+	return out, nil
+}
+
+// latestLSN is an LSN after every commit: the definitions of the objects of
+// the changes at it are their last ones.
+const latestLSN = logentry.LSN(math.MaxUint64 - 1)
+
+// eventsCatalog returns the catalog of the tables tables with the Streams and
+// the Queues of the state at at (sqlmodel.Catalog.PutEvents): each object of
+// the changes with its name and its definition at at, and each other Stream,
+// Queue, and Schedule of the load with its definition now. The changes alone
+// move the names and the definitions of the objects of the events: the other
+// objects keep both while they exist.
+func (c *TxChecker) eventsCatalog(tables *sqlmodel.Catalog, at logentry.LSN) (*sqlmodel.Catalog, error) {
+	cat := tables.Clone()
+	for _, name := range slices.Sorted(maps.Keys(c.streams.tables)) {
+		if err := cat.PutEvents(name, c.streams.tables[name]); err != nil {
+			return nil, err
+		}
+	}
+	m := c.model.events
+	for _, n := range m.named {
+		if n.from > at || n.to != 0 && n.to <= at {
+			continue
+		}
+		if v, ok := m.versionAt(n.id, at); ok {
+			if err := cat.PutEvents(n.name, v.table); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return cat, nil
+}
+
 // bindable reports whether sqlmodel.Bind binds the statement s against a
-// catalog of tables: a query of the tables, and an INSERT, an UPDATE, or a
-// DELETE of a table.
+// catalog of tables, Streams, and Queues: a query of the tables or of the
+// events of a Stream or a Queue, an INSERT, an UPDATE, or a DELETE of a
+// table, and an EMIT.
 func bindable(s syntax.Statement) bool {
 	switch s := s.(type) {
 	case *syntax.Query:
-		_, _, stream := StreamRead(s)
 		_, consumers := ConsumerRead(s)
-		return !stream && !consumers
+		return !consumers
 	case *syntax.Insert:
 		return s.Table != nil
-	case *syntax.Update:
+	case *syntax.Update, *syntax.Emit:
 		return true
 	case *syntax.Delete:
 		return s.Table != nil
 	}
 	return false
+}
+
+// missingNameAt returns the check of the names of the EMIT statements and
+// of the reads of the events of a Stream or a Queue of the batch b on the
+// state at lsn (missingName).
+func (c *TxChecker) missingNameAt(b *batchRun, lsn logentry.LSN) func(syntax.Statement, []history.Value) error {
+	var tables, cat *sqlmodel.Catalog
+	return func(s syntax.Statement, params []history.Value) error {
+		if t := b.catalog(); t != tables {
+			ec, err := c.eventsCatalog(t, lsn)
+			if err != nil {
+				return err
+			}
+			tables, cat = t, ec
+		}
+		return missingName(cat, s, params)
+	}
+}
+
+// missingName returns the error of the statement s with the parameters
+// params, an EMIT or a read of the events of a Stream or a Queue, for a name
+// that the catalog cat of a state (eventsCatalog) does not have: of the
+// object that it emits into or reads, of a column of its definition, or of
+// a table or a column that its FROM reads. The error wraps
+// sqlmodel.ErrNoTable or sqlmodel.ErrNoColumn (sqlmodel.MissingName), and
+// the statement runs across a rename in the names of an earlier state
+// (renameSnapshots). The checks of the Streams compare the values of its
+// events, and the rows of its reads.
+func missingName(cat *sqlmodel.Catalog, s syntax.Statement, params []history.Value) error {
+	if _, err := sqlmodel.Bind(cat, s, params); sqlmodel.MissingName(err) {
+		return err
+	}
+	return nil
 }
 
 // The Streams and the Queues of the changes (test/harness/alterload.go) have names that
@@ -705,15 +835,20 @@ func (m *eventModel) idsOf(name string, lower, upper logentry.LSN) []catalog.Obj
 }
 
 // apply applies the changes ch of the committed entry at lsn to the
-// definitions and the names of the objects of the changes.
-func (m *eventModel) apply(lsn logentry.LSN, ch *entryChanges) error {
+// definitions and the names of the objects of the changes, and returns the
+// renames of the objects and of their columns that the entry makes.
+func (m *eventModel) apply(lsn logentry.LSN, ch *entryChanges) ([]rename, error) {
+	renames, err := m.renamesOf(lsn, ch)
+	if err != nil {
+		return nil, err
+	}
 	for _, key := range ch.deletes {
 		if !bytes.HasPrefix(key, keys.Name.Tag()) {
 			continue
 		}
 		ns, name, err := catalog.DecodeNameKey(key)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if _, ok := m.names[name]; !ok || ns != catalog.PublicID {
 			continue
@@ -749,7 +884,54 @@ func (m *eventModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			m.versions[id] = append(m.versions[id], eventVersion{lsn: lsn, def: d, table: sqlmodel.EventTable(id, d.schema())})
 		}
 	}
-	return nil
+	return renames, nil
+}
+
+// renamesOf returns the renames that the entry at lsn with the changes ch
+// makes on the objects of the changes: of the objects whose names it moves,
+// and of the columns whose names the definitions that it writes change.
+func (m *eventModel) renamesOf(lsn logentry.LSN, ch *entryChanges) ([]rename, error) {
+	var out []rename
+	for _, key := range ch.deletes {
+		if !bytes.HasPrefix(key, keys.Name.Tag()) {
+			continue
+		}
+		ns, name, err := catalog.DecodeNameKey(key)
+		if err != nil {
+			return nil, err
+		}
+		id, ok := m.names[name]
+		if !ok || ns != catalog.PublicID {
+			continue
+		}
+		for to, toID := range ch.streamNames {
+			if toID == id && to != name {
+				out = append(out, rename{lsn: lsn, from: name, to: to})
+			}
+		}
+	}
+	cols := func(id catalog.ObjectID) []catalog.Column {
+		switch {
+		case ch.streams[id] != nil:
+			return ch.streams[id].Schema.Columns
+		case ch.queues[id] != nil:
+			return ch.queues[id].Schema.Columns
+		}
+		return nil
+	}
+	for _, id := range slices.Sorted(maps.Keys(m.versions)) {
+		old, ok := m.current(id)
+		if !ok {
+			continue
+		}
+		for _, c := range cols(id) {
+			if i, ok := old.table.ColumnIndex(c.ID); ok && old.table.Columns[i].Name != c.Name {
+				out = append(out, rename{lsn: lsn, from: old.table.Columns[i].Name, to: c.Name})
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b rename) int { return strings.Compare(a.from, b.from) })
+	return out, nil
 }
 
 // eventBatch holds what the statements of a batch do to the objects of the

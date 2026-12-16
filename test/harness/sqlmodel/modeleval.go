@@ -387,6 +387,9 @@ func (tx *Tx) Emit(b *Bound) ([]EmitRow, error) {
 	if !ok {
 		return nil, NotRunForm("Emit of the statement %T", b.stmt)
 	}
+	if !emitRunsFrom(b.emit) {
+		return nil, NotRunForm("an EMIT with FROM that reads a table")
+	}
 	qr := newQueryRun(b, tx, tx.tenant, evaluator{params: b.params, ids: tx.opts.Volatile, inserted: tx.lastInserted})
 	var out []EmitRow
 	row := func(values []tupleValue) error {

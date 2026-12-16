@@ -1,6 +1,8 @@
 package check
 
 import (
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/test/harness/history"
@@ -11,27 +13,34 @@ import (
 // which check the checks on the histories of those runs. The callers do not
 // change what they return.
 
-// BoundSteps returns, by the LSN of each commit of a transaction that ran
-// across a rename, its statements in the names of the state before its
-// entry (renamedSteps).
-func (c *TxChecker) BoundSteps() map[logentry.LSN][]history.Step { return c.boundSteps }
+// BoundSteps returns the statements of the commit at lsn of a transaction
+// that ran across a rename, in the names of the state before its entry
+// (renamedSteps), and false for another commit.
+func (c *TxChecker) BoundSteps(lsn logentry.LSN) ([]history.Step, bool) {
+	steps, ok := c.boundSteps[lsn]
+	return slices.Clone(steps), ok
+}
 
-// CommitOp returns the operation of each commit of a batch, by its LSN.
-func (c *TxChecker) CommitOp() map[logentry.LSN]int { return c.commitOp }
+// CommitOp returns the operation of the commit at lsn of a batch, and false
+// for another commit.
+func (c *TxChecker) CommitOp(lsn logentry.LSN) (int, bool) {
+	i, ok := c.commitOp[lsn]
+	return i, ok
+}
 
-// Committed returns the LSNs of the commits of each operation.
-func (c *TxChecker) Committed() map[int][]logentry.LSN { return c.committed }
+// Committed returns the LSNs of the commits of operation i.
+func (c *TxChecker) Committed(i int) []logentry.LSN { return slices.Clone(c.committed[i]) }
 
-// ShardCausalFloor returns the lowest Shard 0 state that each commit on a
-// Data Shard follows, by its LSN.
-func (c *TxChecker) ShardCausalFloor() map[logentry.LSN]logentry.LSN { return c.shardCausalFloor }
+// ShardCausalFloor returns the lowest Shard 0 state that the commit at lsn
+// on a Data Shard follows.
+func (c *TxChecker) ShardCausalFloor(lsn logentry.LSN) logentry.LSN { return c.shardCausalFloor[lsn] }
 
-// SharedSeen returns the Shard 0 state that each commit read its SHARED
-// tables at, by its LSN.
-func (c *TxChecker) SharedSeen() map[logentry.LSN]logentry.LSN { return c.sharedSeen }
+// SharedSeen returns the Shard 0 state that the commit at lsn read its
+// SHARED tables at, or 0.
+func (c *TxChecker) SharedSeen(lsn logentry.LSN) logentry.LSN { return c.sharedSeen[lsn] }
 
 // MetaLSNs returns the LSNs of the commits on Meta that change the catalog.
-func (c *TxChecker) MetaLSNs() []logentry.LSN { return c.metaLSNs }
+func (c *TxChecker) MetaLSNs() []logentry.LSN { return slices.Clone(c.metaLSNs) }
 
 // MatchedSharedSnap returns the Shard 0 state and the state of the Data
 // Shard of the tenant that the reads of operation i matched.

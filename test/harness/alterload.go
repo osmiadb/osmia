@@ -81,11 +81,14 @@ import (
 //
 // The writes of the other workers on altA name the columns k, w, and n,
 // which no change renames or drops, or a column that a change added, and
-// the reads of a transaction that writes name their columns. A transaction
-// whose snapshot is before a change then commits as a run in the commit
-// order does, with the names of the snapshot (check/alterexec.go).
+// the reads of a transaction that writes name their columns. Some requests
+// name the column that a change adds and RENAME COLUMN renames, by either
+// of its names, in each place of a statement (altRenamedSteps). A
+// transaction whose snapshot is before a change then commits as a run in
+// the commit order does, with the names of the snapshot
+// (check/alterexec.go).
 //
-// A write of a worker to a column, or to a name of a table, that a change
+// A request of a worker that names a column, or a table, that a change
 // renamed or dropped before it fails with OBJECT_NOT_FOUND. The workers
 // pick a name of altNames, so about half of their requests on altA fail.
 
@@ -335,11 +338,7 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 	case k < 24:
 		steps = []history.Step{{SQL: "UPDATE " + name + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
 	case k < 30:
-		col := altAdded
-		if rng.IntN(2) == 0 {
-			col = altRenamed
-		}
-		steps = []history.Step{{SQL: "UPDATE " + name + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
+		steps = p.altRenamedSteps(rng, name, hot)
 	case k < 36:
 		lo := int64(rng.IntN(altHot))
 		steps = []history.Step{
@@ -362,6 +361,39 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 	return p.altMode(rng, txOp{method: history.MethodExecuteTx, steps: p.marked(steps)})
 }
 
+// altRenamedSteps returns the statements of a request of a worker on the
+// table name, which reads its random numbers from rng, that names the
+// column that a change adds and RENAME COLUMN renames, by either of its
+// names: as the target of SET, in a value of SET, in WHERE of an UPDATE and
+// of a DELETE behind AND, in RETURNING, in the select list of a transaction
+// that writes, or in the columns of an INSERT. hot gives a hot key.
+func (p *planner) altRenamedSteps(rng *rand.Rand, name string, hot func() history.Value) []history.Step {
+	col := altAdded
+	if rng.IntN(2) == 0 {
+		col = altRenamed
+	}
+	v := history.Int64Value(int64(rng.IntN(100)))
+	switch rng.IntN(7) {
+	case 0:
+		return []history.Step{{SQL: "UPDATE " + name + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{v, p.writer(), hot()}}}
+	case 1:
+		return []history.Step{{SQL: "UPDATE " + name + " SET " + col + " = COALESCE(" + col + ", 0) + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{v, p.writer(), hot()}}}
+	case 2:
+		return []history.Step{{SQL: "UPDATE " + name + " SET w = $p1 WHERE k = $p2 AND " + col + " IS NULL", Params: []history.Value{p.writer(), hot()}}}
+	case 3:
+		return []history.Step{{SQL: "DELETE FROM " + name + " WHERE k = $p1 AND " + col + " = $p2", Params: []history.Value{hot(), v}}}
+	case 4:
+		return []history.Step{{SQL: "UPDATE " + name + " SET w = $p1 WHERE k = $p2 RETURNING k, " + col, Params: []history.Value{p.writer(), hot()}}}
+	case 5:
+		key := hot()
+		return []history.Step{
+			{SQL: "SELECT k, " + col + " FROM " + name + " WHERE k = $p1", Params: []history.Value{key}},
+			{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = $p2", Params: []history.Value{p.writer(), key}},
+		}
+	}
+	return []history.Step{{SQL: "INSERT INTO " + name + " (k, w, n, " + col + ") VALUES ($p1, $p2, $p3, $p4)", Params: []history.Value{history.Int64Value(uniqueKeys + (p.markers+1)*rowsPerBatch), p.writer(), history.Int64Value(startAmount), v}}}
+}
+
 // altPartsOpOneIn says how often a request of a worker on the tables of
 // the changes writes altTypes (2), altChild (1), altGen (1), tenanted
 // alter tables (2), and the Streams and the Queues of the changes (1), out
@@ -381,11 +413,7 @@ func (p *planner) altTenantOp(rng *rand.Rand) txOp {
 		steps := []history.Step{{SQL: "UPDATE " + altTenantA + " SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(11) - 5)), p.writer(), hot()}}}
 		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 36:
-		col := altAdded
-		if rng.IntN(2) == 0 {
-			col = altRenamed
-		}
-		steps := []history.Step{{SQL: "UPDATE " + altTenantA + " SET " + col + " = $p1, w = $p2 WHERE k = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(100))), p.writer(), hot()}}}
+		steps := p.altRenamedSteps(rng, altTenantA, hot)
 		return p.altMode(rng, txOp{method: history.MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
 	case k < 42:
 		steps := []history.Step{{SQL: "DELETE FROM " + altTenantA + " WHERE k = $p1", Params: []history.Value{hot()}}}

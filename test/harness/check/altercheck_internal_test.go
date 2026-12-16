@@ -85,7 +85,7 @@ func TestRenamedStepsBindAtTheSnapshotAndUnparseInTheNamesOfTheState(t *testing.
 	c := &TxChecker{ops: []history.Op{{ID: 0, Request: &history.Request{Steps: []history.Step{
 		{SQL: "UPDATE b SET c = 1 WHERE k = $p1", Params: []history.Value{history.Int64Value(2)}},
 		{SQL: "SELECT c FROM b WHERE k = 2"},
-	}}}}, model: m}
+	}}}}, model: m, streams: newStreamChecker()}
 	steps, stmts, ok, err := c.renamedSteps(0, 4)
 	if err != nil || !ok {
 		t.Fatalf("renamedSteps = %v, %v", ok, err)
@@ -751,5 +751,63 @@ func TestEventLimitsHoldAtTheAppends(t *testing.T) {
 				t.Fatalf("checkEventLimits reported %v, want a violation of EV-9 of the %s", c.violations, tc.want)
 			}
 		})
+	}
+}
+
+// TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState runs EMIT statements
+// on the state after RENAME COLUMN n TO m of the table t: into a Stream of
+// the load from t, and into an object of the changes from another one. An
+// EMIT whose FROM names n, which the state does not have, fails there with
+// an error of a missing name, so the checks run it in the names of its
+// snapshot. One that names m, and one whose FROM reads an object of the
+// changes of the state, run.
+func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
+	tbl := catalog.NewTable(10)
+	k, err := tbl.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddColumn("m", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	m := newTxModel()
+	m.names, m.tables = map[string]catalog.ObjectID{"t": 10}, map[catalog.ObjectID]*catalog.Table{10: tbl}
+	if err := m.buildCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	nullable, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}
+	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
+		m.events.named = append(m.events.named, eventName{name: name, id: id, from: 1})
+		m.events.versions[id] = []eventVersion{{lsn: 1, table: sqlmodel.EventTable(id, schema)}}
+	}
+	c := &TxChecker{model: m, streams: newStreamChecker()}
+	c.streams.tables["ev_a"] = sqlmodel.EventTable(20, schema)
+	for _, f := range []struct {
+		sql     string
+		missing bool
+	}{
+		{"EMIT INTO ev_a (k, c) VALUES (h.k, h.n) FROM t AS h", true},
+		{"EMIT INTO ev_a (k, c) VALUES (h.k, h.m) FROM t AS h", false},
+		{"EMIT INTO alt_ev_a (k, c) VALUES (h.k, h.n) FROM t AS h", true},
+		{"EMIT INTO alt_ev_a (k, c) VALUES (h.k, h.c) FROM alt_ev_b AS h", false},
+	} {
+		p, perr := syntax.Parse(f.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		b := newBatchRun(m, &entryChanges{}, "")
+		c.outcomeHooks(b, time.Unix(1, 0))
+		b.missingName = c.missingNameAt(b, 1)
+		_, err := b.run(p.Statement, nil)
+		if got := sqlmodel.MissingName(err); got != f.missing || !got && err != nil {
+			t.Errorf("the run of %q = %v, want a missing name %v", f.sql, err, f.missing)
+		}
 	}
 }

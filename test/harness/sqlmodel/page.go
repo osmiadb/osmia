@@ -63,7 +63,7 @@ func (tx *Tx) Page(b *Bound) (*Paged, error) {
 	sb := b.selects[s]
 	qb := b.queries[q]
 	switch {
-	case sb.from == nil || sb.from.table == 0 || sb.grouped || s.Distinct:
+	case sb.from == nil || sb.from.table == 0 || sb.from.events != nil || sb.grouped || s.Distinct:
 		return nil, NotRunForm("a paginated query of a form that the model does not run")
 	case qb.orderErr != nil:
 		return nil, qb.orderErr

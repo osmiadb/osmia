@@ -13,9 +13,14 @@ import (
 // name. A statement binds its names against one Catalog (Bind). The model
 // does not change a Catalog that a Bound holds: a change of a definition
 // makes a new Catalog (Clone).
+//
+// A Stream or a Queue is a table of the Catalog whose columns are those of
+// its events (EventTable), which PutEvents marks: a query reads its events
+// with their system columns, and an EMIT writes it.
 type Catalog struct {
 	tables    map[catalog.ObjectID]*catalog.Table
 	names     map[string]catalog.ObjectID
+	events    map[catalog.ObjectID]bool
 	types     map[catalog.ObjectID]*catalog.NominalType
 	typeNames map[string]catalog.ObjectID
 	// tableName and typeName hold the name of each table and of each nominal
@@ -26,7 +31,7 @@ type Catalog struct {
 // NewCatalog returns a Catalog with no object.
 func NewCatalog() *Catalog {
 	return &Catalog{
-		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{},
+		tables: map[catalog.ObjectID]*catalog.Table{}, names: map[string]catalog.ObjectID{}, events: map[catalog.ObjectID]bool{},
 		types: map[catalog.ObjectID]*catalog.NominalType{}, typeNames: map[string]catalog.ObjectID{},
 		tableName: map[catalog.ObjectID]string{}, typeName: map[catalog.ObjectID]string{},
 	}
@@ -36,7 +41,7 @@ func NewCatalog() *Catalog {
 // does not change.
 func (c *Catalog) Clone() *Catalog {
 	return &Catalog{
-		tables: maps.Clone(c.tables), names: maps.Clone(c.names), types: maps.Clone(c.types), typeNames: maps.Clone(c.typeNames),
+		tables: maps.Clone(c.tables), names: maps.Clone(c.names), events: maps.Clone(c.events), types: maps.Clone(c.types), typeNames: maps.Clone(c.typeNames),
 		tableName: maps.Clone(c.tableName), typeName: maps.Clone(c.typeName),
 	}
 }
@@ -54,6 +59,19 @@ func (c *Catalog) PutTable(name string, t *catalog.Table) error {
 	return nil
 }
 
+// PutEvents gives the name name to the Stream or the Queue whose events
+// have the columns of t (EventTable), as PutTable does for a table.
+func (c *Catalog) PutEvents(name string, t *catalog.Table) error {
+	if err := c.PutTable(name, t); err != nil {
+		return err
+	}
+	c.events[t.ID] = true
+	return nil
+}
+
+// IsEvents reports whether the object id is a Stream or a Queue.
+func (c *Catalog) IsEvents(id catalog.ObjectID) bool { return c.events[id] }
+
 // DropTable removes the table id and its name.
 func (c *Catalog) DropTable(id catalog.ObjectID) {
 	if name, ok := c.nameOf(id); ok {
@@ -61,6 +79,7 @@ func (c *Catalog) DropTable(id catalog.ObjectID) {
 	}
 	delete(c.tables, id)
 	delete(c.tableName, id)
+	delete(c.events, id)
 }
 
 // PutType gives the name name to the nominal type nt.

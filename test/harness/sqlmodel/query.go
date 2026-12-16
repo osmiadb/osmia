@@ -640,6 +640,8 @@ func (qr *queryRun) fromItem(fb *fromBind, with *withScope, out *relation) (*tab
 		return w.data, nil
 	case fb.unnest != nil:
 		return qr.unnestItem(fb, out)
+	case fb.events != nil:
+		return nil, NotRunForm("a read of the events of a Stream or a Queue")
 	}
 	return qr.table(fb.table)
 }

@@ -259,3 +259,4 @@ jobs:
       - uses: ./.github/actions/failure-issues
         with:
           dir: ${{ runner.temp }}/issues
+          milestone: ${{ vars.FAILURE_ISSUES_MILESTONE }}

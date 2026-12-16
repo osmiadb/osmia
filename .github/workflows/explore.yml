@@ -23,7 +23,8 @@ name: explore
 #           on a runner of its own, with the same commit and the same
 #           arguments. At most 6 run at once.
 #   report  writes what failed, and files the issues.
-#   next    starts the next round on main.
+#   next    starts the next round on main, and files the issue of a
+#           failure of report.
 #
 # Each round starts the next round on main with the default inputs, unless
 # a run of this workflow already waits. All the rounds share one
@@ -687,16 +688,12 @@ jobs:
               echo "The runner $1"
             fi
           }
-          # One issue has every regression of the round.
+          # One issue has every regression of the round. Its title names no
+          # failure, so that each round with a regression comments on the
+          # same open issue, whichever failures the round has.
           if awk -F '\t' '$8 == "regression" { found = 1 } END { exit !found }' "$dir/classified.tsv"; then
             awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | table 50 > "$dir/table"
-            count=$(awk -F '\t' '$8 == "regression"' "$dir/classified.tsv" | wc -l)
-            IFS=$'\t' read -r name pkg test _ < <(awk -F '\t' '$8 == "regression"' "$dir/classified.tsv")
-            title="$(short "$name" "$pkg" "$test") fails in every run on $REF"
-            if [ "$count" -gt 1 ]; then
-              title="$(short "$name" "$pkg" "$test") and $((count - 1)) more fail in every run on $REF"
-            fi
-            echo "$title" > "$issues/regression.title"
+            echo "Failures of the runs on $REF fail in every run again" > "$issues/regression.title"
             echo regression > "$issues/regression.label"
             {
               printf '%s found these failures. Each failed again in every one of three runs again.\n\n' "${about^}"
@@ -730,12 +727,19 @@ jobs:
         uses: ./.github/actions/failure-issues
         with:
           dir: ${{ runner.temp }}/issues
+          milestone: ${{ vars.FAILURE_ISSUES_MILESTONE }}
 
   # next starts the next round. After a standard round whose plan failed, it
   # starts none, so that a plan that fails each time does not start rounds
   # one after another; the schedule starts the next round. After a round
   # with other inputs, it starts the next round even when the plan failed,
   # as on an input that names no part.
+  #
+  # A round with a failure fails, so a failure of the job report does not
+  # show in the result of the run. When report fails in a round that files
+  # issues, next files a bug issue for it, or adds a comment to the open
+  # issue with the same title: report may have filed none of the failures
+  # of the round.
   next:
     needs: [plan, part, round, again, report]
     if: >-
@@ -747,12 +751,17 @@ jobs:
       contents: read
       # To list the runs of this workflow, and to start one.
       actions: write
+      # To file the issue of a failure of the job report.
+      issues: write
     steps:
-      # The steps of the job call gh through tools/ghretry/ghretry.sh, so
-      # the job checks out that directory of the commit of the workflow.
+      # The steps of the job call gh through tools/ghretry/ghretry.sh, and
+      # file issues with the action failure-issues, so the job checks out
+      # those directories of the commit of the workflow.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: tools/ghretry
+          sparse-checkout: |
+            tools/ghretry
+            .github/actions/failure-issues
       - name: Start the next round on main, unless a run waits
         env:
           GH_TOKEN: ${{ github.token }}
@@ -770,6 +779,25 @@ jobs:
           # A try that failed may have started the run. The run of a later
           # try then takes its place while it waits, so one round runs next.
           gh_retry workflow run explore.yml --ref main
+      - name: Write the issue of a failure of the job report
+        if: ${{ !cancelled() && needs.report.result == 'failure' && needs.plan.outputs.issues == 'true' }}
+        env:
+          REF: ${{ inputs.ref }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issues="$RUNNER_TEMP/issues"
+          mkdir -p "$issues"
+          about="the round of \`$REF\` at $SHA in $RUN_URL"
+          echo "The job report of explore fails on $REF" > "$issues/report.title"
+          echo bug > "$issues/report.label"
+          printf 'The job report failed in %s. The round may have failures that have no issue: the summary of the run, and the log of the job report, have them.\n' "$about" > "$issues/report.body"
+          printf 'The job report failed again in %s.\n' "$about" > "$issues/report.comment"
+      - if: ${{ !cancelled() && needs.report.result == 'failure' && needs.plan.outputs.issues == 'true' }}
+        uses: ./.github/actions/failure-issues
+        with:
+          dir: ${{ runner.temp }}/issues
+          milestone: ${{ vars.FAILURE_ISSUES_MILESTONE }}
 
   # restart starts a round on main when no run of this workflow, other than
   # the runs of the schedule, is waiting or running, and none ended in the

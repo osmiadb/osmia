@@ -3,6 +3,7 @@ package exec
 import (
 	"crypto/sha256"
 	"errors"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -143,7 +144,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 			if bp.CrossLinkOrder != nil {
 				return r.runCrossLinkKeyOrderPage(pp, left, hasTok, tok, page, env, out)
 			}
-			if bp.OrderByPK {
+			if bp.OrderByKey {
 				if !hasTok || !tok.skipValue {
 					var scope *account.Statement
 					defer func() {
@@ -222,7 +223,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 
 // pageScan reads the rows of a page in the order of its keys, or in the
 // reverse order when reverse is true, and acts on the PageAction of fn.
-type pageScan func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error)
+type pageScan func(reverse bool, fn pageRowFunc) (access.PageScanResult, error)
 
 // tablePageScan returns the pageScan of the range rng of the table of pp,
 // through the source src, from boundary.
@@ -412,118 +413,72 @@ func scanKeyColumnPositions(def *catalog.Table, k catalog.Key) []int {
 	return out
 }
 
+// runKeyOrderPage runs the page of pp through scan, in the order of its
+// keys, or in the reverse order, as the order of the page and the
+// direction of tok say.
 func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
-	isPrev := hasTok && tok.isPrev
-	kvReverse := (pp.KeyOrder == plan.ReverseKeyOrder) != isPrev
-	batching := needsItemsBatch(pp.Items, pp.StoredItem)
+	reverse := (pp.KeyOrder == plan.ReverseKeyOrder) != (hasTok && tok.isPrev)
+	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
+		res, err := scan(reverse, fn)
+		return pageEnd{more: res.HasMore, cutOff: res.CutOff, lastRow: res.LastScannedRow}, err
+	}, hasTok, tok, page, env, out)
+}
 
-	if !isPrev {
-		var (
-			count          uint64
-			firstOrderVals []types.Value
-			lastOrderVals  []types.Value
-			pageScope      *account.Statement
-			rawRows        [][]types.Value
-			rawOrderVals   [][]types.Value
-			rawHeld        []int
-		)
-		if batching {
-			pageScope = r.acct.Scope()
-			defer pageScope.Release()
-		}
-		scanRes, err := scan(kvReverse, func(row access.Row, size int) (access.PageAction, error) {
-			ok, err := holds(pp.Where, row.Values, env)
-			if err != nil {
-				return access.PageStop, err
-			}
-			if !ok {
-				return access.PageContinue, nil
-			}
-			orderVals, err := evalOrderValues(pp.Order, row.Values, env)
-			if err != nil {
-				return access.PageStop, err
-			}
-			if batching {
-				sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
-				if err := pageScope.Hold(sz); err != nil {
-					return access.PageStop, err
-				}
-				rawRows = append(rawRows, row.Values)
-				rawOrderVals = append(rawOrderVals, orderVals)
-				rawHeld = append(rawHeld, sz)
-			} else {
-				proj, err := projectPageRow(pp, row.Values, orderVals, env)
-				if err != nil {
-					return access.PageStop, err
-				}
-				if err := out.Row(proj); err != nil {
-					return access.PageStop, err
-				}
-			}
-			tokenVals := orderVals
-			if cursor := row.CursorValues(); cursor != nil {
-				tokenVals, err = evalOrderValues(pp.Order, cursor, env)
-				if err != nil {
-					return access.PageStop, err
-				}
-			}
-			if count == 0 {
-				firstOrderVals = tokenVals
-			}
-			lastOrderVals = tokenVals
-			count++
-			if count == uint64(page.Size) {
-				return access.PageLookahead, nil
-			}
-			return access.PageContinue, nil
-		})
-		if err != nil {
-			return 0, PageTokens{}, err
-		}
-		if batching && len(rawRows) > 0 {
-			if _, err := r.projectBatch(rawRows, nil, rawOrderVals, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-				pageScope.ReleaseBytes(rawHeld[i])
-				rawHeld[i] = 0
-				return true, out.Row(vals)
-			}); err != nil {
-				return 0, PageTokens{}, err
-			}
-		}
-		var tokens PageTokens
-		if scanRes.HasMore {
-			if scanRes.CutOff {
-				cutVals, err := evalOrderValues(pp.Order, scanRes.LastScannedRow, env)
-				if err != nil {
-					return 0, PageTokens{}, err
-				}
-				tokens.Next = encodePageToken(false, false, page.Fingerprint, cutVals)
-			} else {
-				tokens.Next = encodePageToken(false, false, page.Fingerprint, lastOrderVals)
-			}
-		}
-		if hasTok {
-			if count > 0 {
-				tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstOrderVals)
-			} else {
-				tokens.Prev = emptyPageTokens(hasTok, tok, page.Fingerprint).Prev
-			}
-		}
-		return count, tokens, nil
+// pageRowFunc takes one row of a page, of the size size in bytes, and says
+// how the read goes on.
+type pageRowFunc = func(row access.Row, size int) (access.PageAction, error)
+
+// pageRead reads the rows of a page in the direction of the page, passes
+// each to fn, and says how the read ended.
+type pageRead func(fn pageRowFunc) (pageEnd, error)
+
+// pageEnd is how the read of a page ended: more is true when rows follow
+// the page, and cutOff when the read stopped past ScanLimit. Then the next
+// page resumes after lastRow, the values of the last row that the read
+// passed, or, when it is nil and hasLastOrderValue is true, after the
+// value lastOrderValue of the first ORDER BY column.
+type pageEnd struct {
+	more, cutOff      bool
+	lastRow           []types.Value
+	lastOrderValue    types.Value
+	hasLastOrderValue bool
+}
+
+// bitmapPageEnd returns the pageEnd of a read of bitmap indexes that ended
+// with res.
+func bitmapPageEnd(res access.BitmapPageResult) pageEnd {
+	return pageEnd{
+		more:              res.HasMore,
+		cutOff:            res.CutOff,
+		lastRow:           res.LastScannedRow,
+		lastOrderValue:    res.LastScannedOrderValue,
+		hasLastOrderValue: res.HasLastOrderValue,
 	}
+}
 
-	// Reverse (prev_page_token) key-order scan: buffer rows in
-	// statement_memory, reverse into ORDER BY order, then release each row
-	// from revScope before emitting to out so collected does not double-count.
-	revScope := r.acct.Scope()
-	defer revScope.Release()
+// drivePage runs the page of pp through read, which reads the rows in the
+// direction of the page: in the order of ORDER BY for a page with no token
+// or after a next_page_token, and in the reverse order after a
+// prev_page_token. It passes the rows of the page to out in the order of
+// ORDER BY. A page that reads in the reverse order holds its projected rows
+// in statement_memory until the read ends, and a page whose items project
+// in batches holds the rows that it read; each row leaves statement_memory
+// before it goes to out, which counts it.
+func (r *run) drivePage(pp *plan.PagePlan, read pageRead, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+	isPrev := hasTok && tok.isPrev
+	batching := needsItemsBatch(pp.Items, pp.StoredItem)
+	var scope *account.Statement
+	if batching || isPrev {
+		scope = r.acct.Scope()
+		defer scope.Release()
+	}
 	var (
-		revRows        [][]types.Value
-		revOrderVals   [][]types.Value
-		revSizes       []int
-		firstOrderVals []types.Value // nearest to boundary -> last row in ORDER BY order
-		lastOrderVals  []types.Value // furthest from boundary -> first row in ORDER BY order
+		count             uint64
+		nearest, furthest []types.Value
+		rows, orderVals   [][]types.Value
+		sizes             []int
 	)
-	scanRes, err := scan(kvReverse, func(row access.Row, size int) (access.PageAction, error) {
+	end, err := read(func(row access.Row, size int) (access.PageAction, error) {
 		ok, err := holds(pp.Where, row.Values, env)
 		if err != nil {
 			return access.PageStop, err
@@ -531,42 +486,46 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 		if !ok {
 			return access.PageContinue, nil
 		}
-		orderVals, err := evalOrderValues(pp.Order, row.Values, env)
+		vals, err := pageOrderKey(pp, row.Values, env)
 		if err != nil {
 			return access.PageStop, err
 		}
-		if batching {
-			sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
-			if err := revScope.Hold(sz); err != nil {
+		switch {
+		case batching:
+			sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, vals)
+			if err := scope.Hold(sz); err != nil {
 				return access.PageStop, err
 			}
-			revRows = append(revRows, row.Values)
-			revOrderVals = append(revOrderVals, orderVals)
-			revSizes = append(revSizes, sz)
-		} else {
-			proj, err := projectPageRow(pp, row.Values, orderVals, env)
+			rows, orderVals, sizes = append(rows, row.Values), append(orderVals, vals), append(sizes, sz)
+		default:
+			proj, err := projectPageRow(pp, row.Values, vals, env)
 			if err != nil {
 				return access.PageStop, err
+			}
+			if !isPrev {
+				if err := out.Row(proj); err != nil {
+					return access.PageStop, err
+				}
+				break
 			}
 			sz := account.CollectedRowSize(proj)
-			if err := revScope.Hold(sz); err != nil {
+			if err := scope.Hold(sz); err != nil {
 				return access.PageStop, err
 			}
-			revRows = append(revRows, proj)
-			revSizes = append(revSizes, sz)
+			rows, sizes = append(rows, proj), append(sizes, sz)
 		}
-		tokenVals := orderVals
+		at := vals
 		if cursor := row.CursorValues(); cursor != nil {
-			tokenVals, err = evalOrderValues(pp.Order, cursor, env)
-			if err != nil {
+			if at, err = pageOrderKey(pp, cursor, env); err != nil {
 				return access.PageStop, err
 			}
 		}
-		if len(revRows) == 1 {
-			firstOrderVals = tokenVals
+		if count == 0 {
+			nearest = at
 		}
-		lastOrderVals = tokenVals
-		if uint64(len(revRows)) == uint64(page.Size) {
+		furthest = at
+		count++
+		if count == uint64(page.Size) {
 			return access.PageLookahead, nil
 		}
 		return access.PageContinue, nil
@@ -574,45 +533,87 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
-	if batching && len(revRows) > 0 {
-		for l, ri := 0, len(revRows)-1; l < ri; l, ri = l+1, ri-1 {
-			revRows[l], revRows[ri] = revRows[ri], revRows[l]
-			revOrderVals[l], revOrderVals[ri] = revOrderVals[ri], revOrderVals[l]
-			revSizes[l], revSizes[ri] = revSizes[ri], revSizes[l]
-		}
-		if _, err := r.projectBatch(revRows, nil, revOrderVals, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-			revScope.ReleaseBytes(revSizes[i])
-			revSizes[i] = 0
+	if isPrev {
+		slices.Reverse(rows)
+		slices.Reverse(orderVals)
+		slices.Reverse(sizes)
+	}
+	if batching && len(rows) > 0 {
+		if _, err := r.projectBatch(rows, nil, orderVals, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
+			scope.ReleaseBytes(sizes[i])
+			sizes[i] = 0
 			return true, out.Row(vals)
 		}); err != nil {
 			return 0, PageTokens{}, err
 		}
 	} else {
-		for i := len(revRows) - 1; i >= 0; i-- {
-			revScope.ReleaseBytes(revSizes[i])
-			if err := out.Row(revRows[i]); err != nil {
+		for i, proj := range rows {
+			scope.ReleaseBytes(sizes[i])
+			if err := out.Row(proj); err != nil {
 				return 0, PageTokens{}, err
 			}
 		}
 	}
-	var tokens PageTokens
-	if scanRes.HasMore {
-		if scanRes.CutOff {
-			cutVals, err := evalOrderValues(pp.Order, scanRes.LastScannedRow, env)
+	tokens, err := pageTokens(pp, isPrev, hasTok, tok, page, env, count, nearest, furthest, end)
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
+	return count, tokens, nil
+}
+
+// pageOrderKey returns the values of the ORDER BY items of pp on the row
+// row: the place of the row in the order of the page, which a page token
+// holds.
+func pageOrderKey(pp *plan.PagePlan, row []types.Value, env *bind.Env) ([]types.Value, error) {
+	vals := make([]types.Value, len(pp.Order))
+	for i, k := range pp.Order {
+		v, err := k.Value.Eval(row, env)
+		if err != nil {
+			return nil, err
+		}
+		vals[i] = v
+	}
+	return vals, nil
+}
+
+// pageTokens returns the tokens of a page of count rows that read in the
+// direction of tok, as drivePage says, and ended as end says. nearest is
+// the place of the row that the read passed first, and furthest of the row
+// that it passed last. The token ahead, in the direction of the read,
+// resumes after furthest when rows follow the page, or after the place where
+// the read stopped past ScanLimit. The token back, against the direction of
+// the read, resumes before nearest, or at the boundary of tok for a page
+// with no row; a page with no token has no token back.
+func pageTokens(pp *plan.PagePlan, isPrev, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, count uint64, nearest, furthest []types.Value, end pageEnd) (PageTokens, error) {
+	fp := page.Fingerprint
+	var ahead, back string
+	if end.more {
+		switch {
+		case !end.cutOff:
+			ahead = encodePageToken(isPrev, false, fp, furthest)
+		case end.lastRow != nil:
+			at, err := pageOrderKey(pp, end.lastRow, env)
 			if err != nil {
-				return 0, PageTokens{}, err
+				return PageTokens{}, err
 			}
-			tokens.Prev = encodePageToken(true, false, page.Fingerprint, cutVals)
-		} else {
-			tokens.Prev = encodePageToken(true, false, page.Fingerprint, lastOrderVals)
+			ahead = encodePageToken(isPrev, false, fp, at)
+		case end.hasLastOrderValue:
+			ahead = encodeSkipPageToken(isPrev, fp, end.lastOrderValue)
 		}
 	}
-	if len(revRows) > 0 {
-		tokens.Next = encodePageToken(false, false, page.Fingerprint, firstOrderVals)
-	} else {
-		tokens.Next = emptyPageTokens(hasTok, tok, page.Fingerprint).Next
+	switch {
+	case !hasTok:
+	case count > 0:
+		back = encodePageToken(!isPrev, false, fp, nearest)
+	case isPrev:
+		back = emptyPageTokens(hasTok, tok, fp).Next
+	default:
+		back = emptyPageTokens(hasTok, tok, fp).Prev
 	}
-	return uint64(len(revRows)), tokens, nil
+	if isPrev {
+		return PageTokens{Next: back, Prev: ahead}, nil
+	}
+	return PageTokens{Next: ahead, Prev: back}, nil
 }
 
 func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.BitmapPageBoundary {
@@ -668,8 +669,9 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTo
 	opts.ScanLimit = page.ScanLimit
 	opts.Want = uint64(page.Size) + 1
 	opts.Residual = pp.Where != nil && !pp.Scan.Bitmap.Exact
-	return r.driveBitmapPage(pp, func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error) {
-		return access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
+	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
+		res, err := access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
+		return bitmapPageEnd(res), err
 	}, hasTok, tok, page, env, out)
 }
 
@@ -801,233 +803,14 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, ha
 		OrderSource:      clo.OrderSource,
 		RowSource:        bitmapRowSource(bp),
 	}
-	return r.driveBitmapPage(pp, func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error) {
-		return access.ScanCrossLinkPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
+	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
+		res, err := access.ScanCrossLinkPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
 			return fn(row, size)
 		})
+		return bitmapPageEnd(res), err
 	}, hasTok, tok, page, env, out)
 }
 
-func (r *run) driveBitmapPage(
-	pp *plan.PagePlan,
-	runScan func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error),
-	hasTok bool,
-	tok decodedPageToken,
-	page PageRequest,
-	env *bind.Env,
-	out Rows,
-) (uint64, PageTokens, error) {
-	isPrev := hasTok && tok.isPrev
-	batching := needsItemsBatch(pp.Items, pp.StoredItem)
-
-	cutoffToken := func(prev bool, scanRes access.BitmapPageResult) (string, error) {
-		if scanRes.LastScannedRow != nil {
-			cutVals, err := evalOrderValues(pp.Order, scanRes.LastScannedRow, env)
-			if err != nil {
-				return "", err
-			}
-			return encodePageToken(prev, false, page.Fingerprint, cutVals), nil
-		}
-		if scanRes.HasLastOrderValue {
-			return encodeSkipPageToken(prev, page.Fingerprint, scanRes.LastScannedOrderValue), nil
-		}
-		return "", nil
-	}
-
-	if !isPrev {
-		var (
-			count          uint64
-			firstOrderVals []types.Value
-			lastOrderVals  []types.Value
-			pageScope      *account.Statement
-			rawRows        [][]types.Value
-			rawOrderVals   [][]types.Value
-			rawHeld        []int
-		)
-		if batching {
-			pageScope = r.acct.Scope()
-			defer pageScope.Release()
-		}
-		scanRes, err := runScan(func(row access.Row, size int) (access.PageAction, error) {
-			ok, err := holds(pp.Where, row.Values, env)
-			if err != nil {
-				return access.PageStop, err
-			}
-			if !ok {
-				return access.PageContinue, nil
-			}
-			orderVals, err := evalOrderValues(pp.Order, row.Values, env)
-			if err != nil {
-				return access.PageStop, err
-			}
-			if batching {
-				sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
-				if err := pageScope.Hold(sz); err != nil {
-					return access.PageStop, err
-				}
-				rawRows = append(rawRows, row.Values)
-				rawOrderVals = append(rawOrderVals, orderVals)
-				rawHeld = append(rawHeld, sz)
-			} else {
-				proj, err := projectPageRow(pp, row.Values, orderVals, env)
-				if err != nil {
-					return access.PageStop, err
-				}
-				if err := out.Row(proj); err != nil {
-					return access.PageStop, err
-				}
-			}
-			tokenVals := orderVals
-			if cursor := row.CursorValues(); cursor != nil {
-				tokenVals, err = evalOrderValues(pp.Order, cursor, env)
-				if err != nil {
-					return access.PageStop, err
-				}
-			}
-			if count == 0 {
-				firstOrderVals = tokenVals
-			}
-			lastOrderVals = tokenVals
-			count++
-			if count == uint64(page.Size) {
-				return access.PageLookahead, nil
-			}
-			return access.PageContinue, nil
-		})
-		if err != nil {
-			return 0, PageTokens{}, err
-		}
-		if batching && len(rawRows) > 0 {
-			if _, err := r.projectBatch(rawRows, nil, rawOrderVals, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-				pageScope.ReleaseBytes(rawHeld[i])
-				rawHeld[i] = 0
-				return true, out.Row(vals)
-			}); err != nil {
-				return 0, PageTokens{}, err
-			}
-		}
-		var tokens PageTokens
-		if scanRes.HasMore {
-			if scanRes.CutOff {
-				tokens.Next, err = cutoffToken(false, scanRes)
-				if err != nil {
-					return 0, PageTokens{}, err
-				}
-			} else {
-				tokens.Next = encodePageToken(false, false, page.Fingerprint, lastOrderVals)
-			}
-		}
-		if hasTok {
-			if count > 0 {
-				tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstOrderVals)
-			} else {
-				tokens.Prev = emptyPageTokens(hasTok, tok, page.Fingerprint).Prev
-			}
-		}
-		return count, tokens, nil
-	}
-
-	revScope := r.acct.Scope()
-	defer revScope.Release()
-	var (
-		revRows        [][]types.Value
-		revOrderVals   [][]types.Value
-		revSizes       []int
-		firstOrderVals []types.Value
-		lastOrderVals  []types.Value
-	)
-	scanRes, err := runScan(func(row access.Row, size int) (access.PageAction, error) {
-		ok, err := holds(pp.Where, row.Values, env)
-		if err != nil {
-			return access.PageStop, err
-		}
-		if !ok {
-			return access.PageContinue, nil
-		}
-		orderVals, err := evalOrderValues(pp.Order, row.Values, env)
-		if err != nil {
-			return access.PageStop, err
-		}
-		if batching {
-			sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
-			if err := revScope.Hold(sz); err != nil {
-				return access.PageStop, err
-			}
-			revRows = append(revRows, row.Values)
-			revOrderVals = append(revOrderVals, orderVals)
-			revSizes = append(revSizes, sz)
-		} else {
-			proj, err := projectPageRow(pp, row.Values, orderVals, env)
-			if err != nil {
-				return access.PageStop, err
-			}
-			sz := account.CollectedRowSize(proj)
-			if err := revScope.Hold(sz); err != nil {
-				return access.PageStop, err
-			}
-			revRows = append(revRows, proj)
-			revSizes = append(revSizes, sz)
-		}
-		tokenVals := orderVals
-		if cursor := row.CursorValues(); cursor != nil {
-			tokenVals, err = evalOrderValues(pp.Order, cursor, env)
-			if err != nil {
-				return access.PageStop, err
-			}
-		}
-		if len(revRows) == 1 {
-			firstOrderVals = tokenVals
-		}
-		lastOrderVals = tokenVals
-		if uint64(len(revRows)) == uint64(page.Size) {
-			return access.PageLookahead, nil
-		}
-		return access.PageContinue, nil
-	})
-	if err != nil {
-		return 0, PageTokens{}, err
-	}
-	if batching && len(revRows) > 0 {
-		for l, ri := 0, len(revRows)-1; l < ri; l, ri = l+1, ri-1 {
-			revRows[l], revRows[ri] = revRows[ri], revRows[l]
-			revOrderVals[l], revOrderVals[ri] = revOrderVals[ri], revOrderVals[l]
-			revSizes[l], revSizes[ri] = revSizes[ri], revSizes[l]
-		}
-		if _, err := r.projectBatch(revRows, nil, revOrderVals, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-			revScope.ReleaseBytes(revSizes[i])
-			revSizes[i] = 0
-			return true, out.Row(vals)
-		}); err != nil {
-			return 0, PageTokens{}, err
-		}
-	} else {
-		for i := len(revRows) - 1; i >= 0; i-- {
-			revScope.ReleaseBytes(revSizes[i])
-			if err := out.Row(revRows[i]); err != nil {
-				return 0, PageTokens{}, err
-			}
-		}
-	}
-	var tokens PageTokens
-	if scanRes.HasMore {
-		if scanRes.CutOff {
-			tokens.Prev, err = cutoffToken(true, scanRes)
-			if err != nil {
-				return 0, PageTokens{}, err
-			}
-		} else {
-			tokens.Prev = encodePageToken(true, false, page.Fingerprint, lastOrderVals)
-		}
-	}
-	if len(revRows) > 0 {
-		tokens.Next = encodePageToken(false, false, page.Fingerprint, firstOrderVals)
-	} else {
-		tokens.Next = emptyPageTokens(hasTok, tok, page.Fingerprint).Next
-	}
-	return uint64(len(revRows)), tokens, nil
-}
-
-// splitCrossLinkOrderWhere separates top-level AND bounds on clo's target
 // ORDER BY column into direct ScanCrossLinkPage span bounds, splitting all
 // remaining predicates into local remWhere and adaptive lazyLinks.
 func (r *run) splitCrossLinkOrderWhere(
@@ -1232,7 +1015,9 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 
 // runHeapPage executes non-key-ordered pagination using a bounded heap of at
 // most page_size + 1 rows, freeing evicted rows via ReleaseBytes so
-// statement_memory remains O(page_size).
+// statement_memory remains O(page_size). It passes the rows of the page to
+// out in the order of ORDER BY in either direction, and gives the tokens as
+// drivePage does.
 func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, size int) (bool, error)) error, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	isPrev := hasTok && tok.isPrev
 	maxHeap := uint64(page.Size) + 1
@@ -1251,7 +1036,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 	}
 
 	err := scan(func(row access.Row, size int) (bool, error) {
-		keys, err := evalOrderValues(pp.Order, row.Values, env)
+		keys, err := pageOrderKey(pp, row.Values, env)
 		if err != nil {
 			return false, err
 		}
@@ -1319,61 +1104,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		}
 	}
 
-	var firstKeys, lastKeys []types.Value
-	if len(h) > 0 {
-		firstKeys = h[0].keys
-		lastKeys = h[len(h)-1].keys
-	}
-
 	batching := needsItemsBatch(pp.Items, pp.StoredItem) && len(h) > 0
-
-	if !isPrev {
-		if batching {
-			rawRows := make([][]types.Value, len(h))
-			rawKeys := make([][]types.Value, len(h))
-			for i, item := range h {
-				rawRows[i] = item.row
-				rawKeys[i] = item.keys
-			}
-			if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
-				heapScope.ReleaseBytes(h[i].size)
-				h[i].size = 0
-				return true, out.Row(vals)
-			}); err != nil {
-				return 0, PageTokens{}, err
-			}
-		} else {
-			for _, item := range h {
-				proj, err := projectPageRow(pp, item.row, item.keys, env)
-				if err != nil {
-					return 0, PageTokens{}, err
-				}
-				if err := out.Row(proj); err != nil {
-					return 0, PageTokens{}, err
-				}
-			}
-		}
-		var tokens PageTokens
-		if hasMore {
-			tokens.Next = encodePageToken(false, false, page.Fingerprint, lastKeys)
-		}
-		if hasTok {
-			if len(h) > 0 {
-				tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstKeys)
-			} else {
-				tokens.Prev = emptyPageTokens(hasTok, tok, page.Fingerprint).Prev
-			}
-		}
-		return uint64(len(h)), tokens, nil
-	}
-
-	// Reverse (prev_page_token): hold projected rows in statement_memory while
-	// materializing the page, releasing per row before out.Row to avoid
-	// double-counting with collected.
-	revScope := r.acct.Scope()
-	defer revScope.Release()
-	projRows := make([][]types.Value, len(h))
-	projSizes := make([]int, len(h))
 	if batching {
 		rawRows := make([][]types.Value, len(h))
 		rawKeys := make([][]types.Value, len(h))
@@ -1381,60 +1112,38 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			rawRows[i] = item.row
 			rawKeys[i] = item.keys
 		}
-		if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.StoredItem, env, func(i int, proj []types.Value, _ int) (bool, error) {
-			sz := account.CollectedRowSize(proj)
-			if err := revScope.Hold(sz); err != nil {
-				return false, err
-			}
-			projRows[i] = proj
-			projSizes[i] = sz
-			return true, nil
+		if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.StoredItem, env, func(i int, vals []types.Value, _ int) (bool, error) {
+			heapScope.ReleaseBytes(h[i].size)
+			h[i].size = 0
+			return true, out.Row(vals)
 		}); err != nil {
 			return 0, PageTokens{}, err
 		}
 	} else {
-		for i, item := range h {
+		for _, item := range h {
 			proj, err := projectPageRow(pp, item.row, item.keys, env)
 			if err != nil {
 				return 0, PageTokens{}, err
 			}
-			sz := account.CollectedRowSize(proj)
-			if err := revScope.Hold(sz); err != nil {
+			if err := out.Row(proj); err != nil {
 				return 0, PageTokens{}, err
 			}
-			projRows[i] = proj
-			projSizes[i] = sz
 		}
 	}
-	heapScope.Release()
-	for i := range projRows {
-		revScope.ReleaseBytes(projSizes[i])
-		if err := out.Row(projRows[i]); err != nil {
-			return 0, PageTokens{}, err
-		}
-	}
-	var tokens PageTokens
-	if hasMore {
-		tokens.Prev = encodePageToken(true, false, page.Fingerprint, firstKeys)
-	}
+	// The heap holds the rows in the order of ORDER BY: a page after a
+	// prev_page_token passed the last of them first.
+	var nearest, furthest []types.Value
 	if len(h) > 0 {
-		tokens.Next = encodePageToken(false, false, page.Fingerprint, lastKeys)
-	} else {
-		tokens.Next = emptyPageTokens(hasTok, tok, page.Fingerprint).Next
+		nearest, furthest = h[0].keys, h[len(h)-1].keys
+		if isPrev {
+			nearest, furthest = furthest, nearest
+		}
+	}
+	tokens, err := pageTokens(pp, isPrev, hasTok, tok, page, env, uint64(len(h)), nearest, furthest, pageEnd{more: hasMore})
+	if err != nil {
+		return 0, PageTokens{}, err
 	}
 	return uint64(len(h)), tokens, nil
-}
-
-func evalOrderValues(order []bind.SortKey, row []types.Value, env *bind.Env) ([]types.Value, error) {
-	vals := make([]types.Value, len(order))
-	for i, k := range order {
-		v, err := k.Value.Eval(row, env)
-		if err != nil {
-			return nil, err
-		}
-		vals[i] = v
-	}
-	return vals, nil
 }
 
 // orderKeysMemorySize returns the in-memory size of the evaluated ORDER BY

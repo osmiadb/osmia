@@ -200,7 +200,7 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, seed uint64, randomCount int) []
 		Where:    cParentEq20,
 	}))
 
-	// --- 2. All 5 Pagination Modes across PK, UNIQUE, Bitmap-OrderBy, Bitmap-OrderByPK, and Heap ---
+	// --- 2. All 5 Pagination Modes across PK, UNIQUE, Bitmap-OrderBy, Bitmap-OrderByKey, and Heap ---
 	// 2a. PK ForwardFirst / ForwardFollow / ReversePrev / ByteCutoff.
 	for _, pm := range []struct {
 		name  string
@@ -258,7 +258,7 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, seed uint64, randomCount int) []
 		suite = append(suite, sc)
 	}
 
-	// 2d. Bitmap + OrderByPK ForwardFirst (WHERE x >= ... ORDER BY id).
+	// 2d. Bitmap + OrderByKey ForwardFirst (WHERE x >= ... ORDER BY id).
 	suite = append(suite, makeSel("page_bm_order_pk", &StmtSpec{
 		Kind: StmtSelect, Table: "p", Proj: ProjPKOnly, ProjCols: []int{idCol, xCol, vCol},
 		Where: geX, OrderBy: []SortKey{{Col: idCol}}, PageMode: PageForwardFirst, PageSize: 2,
@@ -536,7 +536,7 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 					Kind: MutUpdateUniqueCol, Tenant: ten, Table: t.Name,
 					SQLs: []string{BuildUpdateSQL(t, oldPK, []int{uCol}, next)}, OldPK: oldPK, NewValues: next,
 				})
-			} else if pt.PlanKind == PlanBitmap && !pt.OrderByPK {
+			} else if pt.PlanKind == PlanBitmap && !pt.OrderByKey {
 				// Bitmap key-order lookahead: updating order col -> CONFLICT!
 				next := slices.Clone(lr.Values)
 				next[pt.OrderCol] = OutOfDomainValue(t.Columns[pt.OrderCol].Kind, 3)
@@ -566,7 +566,7 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		// the index reads the entries of the narrowed values alone: a row
 		// whose value of the column moves between two values out of them
 		// does not conflict.
-		if pt.PlanKind == PlanBitmap && !pt.OrderByPK && pt.OrderIndexName != "" {
+		if pt.PlanKind == PlanBitmap && !pt.OrderByKey && pt.OrderIndexName != "" {
 			for _, row := range db.Table(ten, t.Name).Rows {
 				next := slices.Clone(row.Values)
 				next[pt.OrderCol] = OutOfDomainValue(t.Columns[pt.OrderCol].Kind, 6)

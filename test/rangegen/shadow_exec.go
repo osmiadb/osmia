@@ -288,7 +288,7 @@ type PageTrace struct {
 	OrderDesc       bool
 	OrderNullsFirst bool
 	PKDesc          bool
-	OrderByPK       bool
+	OrderByKey      bool
 	KeyOrder        KeyOrderKind
 	Reverse         bool
 	CutOff          bool
@@ -965,7 +965,7 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 	case PlanBitmap:
 		// A scan in the order of bitmap indexes (ScanBitmapPage with
 		// PageScanNoLimit), which takes the rows that a LIMIT wants.
-		if len(sp.BMOrderCols) > 0 && !sp.OrderByPK {
+		if len(sp.BMOrderCols) > 0 && !sp.OrderByKey {
 			res := shadowOrderScan(db, ten, sp, orderScanReq{
 				where:    where,
 				outerRow: outerRow,
@@ -977,8 +977,8 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 			}, rec)
 			return res.rows, nil
 		}
-		// Priority 2 OrderByPK: ScanPage over table_row intersected with remaining bitmap WHERE.
-		if sp.OrderByPK {
+		// Priority 2 OrderByKey: ScanPage over table_row intersected with remaining bitmap WHERE.
+		if sp.OrderByKey {
 			src := bmPKSource(sp)
 			pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), outerRow)
 			var baseSpans []ReadSpan
@@ -2110,23 +2110,23 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 	}
 
 	// Key-ordered pagination on Bitmap (ORDER BY col, pk...).
-	if sp.Kind == PlanBitmap && !sp.OrderByPK {
+	if sp.Kind == PlanBitmap && !sp.OrderByKey {
 		return execBitmapKeyOrderPage(db, ten, ps, dynSets, pageReq, rec)
 	}
 
-	// Key-ordered pagination on PK, UNIQUE, or Bitmap+OrderByPK.
+	// Key-ordered pagination on PK, UNIQUE, or Bitmap+OrderByKey.
 	var whereSet map[uint64]bool
 	var src ReadSource
 	var baseSpans []ReadSpan
 	var uDef UniqueDef
 	isUnique := sp.Kind == PlanUnique
 
-	if sp.Kind == PlanBitmap && sp.OrderByPK {
+	if sp.Kind == PlanBitmap && sp.OrderByKey {
 		src = bmPKSource(sp)
 		pkNode, remWhere := splitPKNode(usedBM(sp.BMWhere), nil)
 		if pkNode != nil {
 			if empty, _, _ := pkEmptyOf(pkNode, nil, dynSets); empty {
-				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
+				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByKey: true, KeyOrder: sp.KeyOrder}}, nil
 			}
 			pkPlan := &ScanPlan{Table: t, Path: sp.Path, Kind: PlanPK, KeyCols: t.PK, RangeCols: pkNode.KeyRangeCols}
 			baseSpans, _ = buildKeyRangeSpans(pkPlan, keyWhereOf(pkNode), nil, dynSets, ten, src)
@@ -2136,7 +2136,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 		if remWhere != nil {
 			ids := evalShadowBitmap(db, ten, sp, remWhere, nil, dynSets, rec)
 			if len(ids) == 0 {
-				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByPK: true, KeyOrder: sp.KeyOrder}}, nil
+				return StepResult{Page: &PageTrace{Table: t.Name, PlanKind: PlanBitmap, OrderByKey: true, KeyOrder: sp.KeyOrder}}, nil
 			}
 			whereSet = map[uint64]bool{}
 			for _, id := range ids {
@@ -2345,7 +2345,7 @@ func execPaginatedSelect(db *ShadowDB, ten string, ps *PlannedStmt, dynSets map[
 		OrderCol:        order[0].Col,
 		OrderDesc:       order[0].Desc,
 		OrderNullsFirst: order[0].NullsFirst,
-		OrderByPK:       sp.OrderByPK,
+		OrderByKey:      sp.OrderByKey,
 		KeyOrder:        sp.KeyOrder,
 		Reverse:         pageReq.Reverse,
 		CutOff:          cutOff,

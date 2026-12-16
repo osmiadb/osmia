@@ -30,9 +30,16 @@ import (
 //   - ForwardOrderStream otherwise: it walks the 0x00 entries of <col> in the
 //     order of ORDER BY, one value of <col> at a time, and orders the rows
 //     of the value: by their primary keys from row_id_map when they are at
-//     most SmallCandidateLimit, by a walk of table_row in the order of the
-//     primary key when they are more, or, with ThenBy, by CandidateTopK over
-//     the rows of the value. A walk of table_row records the key of each
+//     most SmallCandidateLimit; by CandidateTopK on the primary key when
+//     they are more, the caller takes at most Want rows and checks no
+//     condition on each row, and they are fewer than one in
+//     SparseOrderDenom of the row IDs that the tenant has used; by a walk
+//     of table_row in the order of the primary key when they are more in
+//     other cases; or, with ThenBy, by CandidateTopK over the rows of the
+//     value. So a page walks the whole table for the rows of a value only
+//     when they are one in SparseOrderDenom of its row IDs or more. The
+//     choice reads one key, the row_id_counter of the table, so the .cpart
+//     files do not change it. A walk of table_row records the key of each
 //     row of the value that it visits, and no other row: the 0x00 entries
 //     of <col> and of WHERE decide which rows are in the value, and a
 //     primary key does not change. When <col> is the first column of the
@@ -180,6 +187,10 @@ type orderScan struct {
 	// value of <col>.
 	lastKey, lastVal []byte
 	lastOrder        types.Value
+	// used is the highest row ID that the tenant has used, once hasUsed is
+	// true.
+	used    uint64
+	hasUsed bool
 }
 
 func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
@@ -348,30 +359,53 @@ func (s *orderScan) candidateTopK() (bool, error) {
 		testport.Scene(sceneCandidatesSmall)
 		return true, nil
 	}
-	if s.opts.Residual || len(s.probes) > 0 {
-		return false, nil
-	}
-	used, err := s.usedRowIDs()
-	if err != nil || used == 0 || n > (used-1)/SparseOrderDenom {
+	sparse, err := s.sparse(n)
+	if err != nil || !sparse {
 		return false, err
 	}
 	testport.Scene(sceneCandidatesSparse)
 	return true, nil
 }
 
+// sparse reports whether n candidates are fewer than one in
+// SparseOrderDenom of the row IDs that the tenant has used, for a scan with
+// no condition that the caller checks on each row. A caller that checks
+// such a condition can drop the candidates that one selection of
+// CandidateTopK kept, and each selection after it reads every candidate
+// again.
+func (s *orderScan) sparse(n uint64) (bool, error) {
+	if s.opts.Residual || len(s.probes) > 0 {
+		return false, nil
+	}
+	used, err := s.usedRowIDs()
+	if err != nil || used == 0 {
+		return false, err
+	}
+	return n <= (used-1)/SparseOrderDenom, nil
+}
+
 // usedRowIDs returns the highest row ID that the tenant has used, in the
 // state of the transaction. It records no read: the choice of the way of
 // the scan does not change its rows.
 func (s *orderScan) usedRowIDs() (uint64, error) {
+	if s.hasUsed {
+		return s.used, nil
+	}
 	key, err := keyspace.RowIdCounterKey(s.tableID, s.kt)
 	if err != nil {
 		return 0, err
 	}
 	value, found, err := s.tx.Lookup(key)
-	if err != nil || !found {
+	if err != nil {
 		return 0, err
 	}
-	return DecodeRowIDCounter(value)
+	if found {
+		if s.used, err = DecodeRowIDCounter(value); err != nil {
+			return 0, err
+		}
+	}
+	s.hasUsed = true
+	return s.used, nil
 }
 
 // orderGroup is the rows of one value of <col> that a walk of the 0x00
@@ -465,6 +499,15 @@ func (s *orderScan) process(g *orderGroup) error {
 		return s.sortGroup(g)
 	case s.key == keyInner && s.scanLimit > 0:
 		return s.topK(g.bm, g)
+	}
+	if s.opts.Want > 0 {
+		sparse, err := s.sparse(g.bm.Cardinality())
+		if err != nil {
+			return err
+		}
+		if sparse {
+			return s.topK(g.bm, g)
+		}
 	}
 	return s.walkGroupPK(g)
 }

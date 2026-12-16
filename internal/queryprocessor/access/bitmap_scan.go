@@ -22,9 +22,9 @@ type BitmapScanOptions struct {
 	// LazyLinks holds top-level AND cross-link predicates evaluated adaptively
 	// by comparing |B_local| vs |B_target|.
 	LazyLinks []AdaptiveLinkPred
-	// OrderByPK scans table_row in PK order (descending when OrderPKDesc is
+	// OrderByKey scans table_row in PK order (descending when OrderPKDesc is
 	// true) intersecting with the candidate bitmap and lazy link probes.
-	OrderByPK   bool
+	OrderByKey  bool
 	OrderPKDesc bool
 	PKRange     Range
 	PKSource    catalog.ReadSource
@@ -75,22 +75,22 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 
 // ScanBitmap evaluates opts.Where via EvalBitmap, and maps the candidate row
 // IDs row_id -> pk -> table_row via row_id_map, in the order of the row IDs,
-// or of the primary key for OrderByPK. A scan in the order of bitmap
+// or of the primary key for OrderByKey. A scan in the order of bitmap
 // indexes reads through ScanBitmapPage. When the keys
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
 func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
-	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByPK {
+	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByKey {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
 	}
 	if t.EveryTenant() {
 		return fmt.Errorf("bitmap scan on table %d: tenanted table requires a tenant ID", t.Def.ID)
 	}
 	// Source table without bitmap indexes (e.g., PK-prefix LINK cross-link WHERE):
-	// handle OrderByPK via ScanPage (with 0-bitmap lazy probes) or pull back small
+	// handle OrderByKey via ScanPage (with 0-bitmap lazy probes) or pull back small
 	// targets into PK-prefix spans / stream table_row lazily.
 	if !catalog.HasBitmapIndexes(t.Def) {
-		if opts.OrderByPK {
+		if opts.OrderByKey {
 			rng := opts.PKRange
 			rng.Key = catalog.Key{Kind: catalog.PrimaryKeyKind}
 			src := opts.PKSource
@@ -112,7 +112,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		}
 		return scanNoBitmapCrossLink(tx, acct, t, opts, fn)
 	}
-	if opts.OrderByPK {
+	if opts.OrderByKey {
 		rng := opts.PKRange
 		rng.Key = catalog.Key{Kind: catalog.PrimaryKeyKind}
 		src := opts.PKSource

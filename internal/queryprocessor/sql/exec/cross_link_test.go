@@ -878,7 +878,7 @@ func TestScanBitmapLazyMultiOrderByAndLimit(t *testing.T) {
 
 // A 0-bitmap-index table with a PK-prefix link executes compound OR/NOT
 // predicates, multi-hop pull-back as an intermediate table, paginated and
-// non-paginated OrderByPK, and ScanCrossLinkPage with LazyLinks without
+// non-paginated OrderByKey, and ScanCrossLinkPage with LazyLinks without
 // relying on row_id_map.
 func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 	mustNull := func(typ types.Type) types.Type {
@@ -1060,10 +1060,10 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			rawNP = append(rawNP, row.Values[0].AsInt64()*10+row.Values[1].AsInt64())
 			return true, nil
 		}); err != nil {
-			t.Fatalf("raw ScanBitmap OrderByPK: %v", err)
+			t.Fatalf("raw ScanBitmap OrderByKey: %v", err)
 		}
 		if !slices.Equal(rawNP, want) {
-			t.Fatalf("raw ScanBitmap OrderByPK got %v, want %v", rawNP, want)
+			t.Fatalf("raw ScanBitmap OrderByKey got %v, want %v", rawNP, want)
 		}
 
 		parsed, perr := syntax.ParseCanonical(sql)
@@ -1178,7 +1178,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 	})
 }
 
-// Non-paginated OrderByPK streams table_row in PK order with EXPLAIN showing
+// Non-paginated OrderByKey streams table_row in PK order with EXPLAIN showing
 // PRIMARY_KEY () + the bitmap filter index and returns exact LIMIT results.
 func TestNonPaginatedOrderByPKExplainAndExec(t *testing.T) {
 	i64 := types.Of(types.Int64)

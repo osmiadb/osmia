@@ -602,7 +602,7 @@ type ScanPlan struct {
 	BMExact        bool
 	BMOrderCols    []IndexDef
 	BMOrderKeys    []SortKey
-	OrderByPK      bool
+	OrderByKey     bool
 	OrderPKDesc    bool
 	HasBMPK        bool  // true when PlanBitmap emits a PRIMARY_KEY row
 	BMPKRangeCols  []int // narrowed PK prefix columns for PlanBitmap's PRIMARY_KEY row
@@ -1462,7 +1462,7 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 			sp.OrderPKDesc = pkDesc
 			sp.KeyOrdered = true
 		} else if pkDesc, ok := matchesShadowPKPrefix(t, order, paginated); ok {
-			sp.OrderByPK = true
+			sp.OrderByKey = true
 			sp.OrderPKDesc = pkDesc
 			sp.KeyOrdered = true
 		}
@@ -1514,7 +1514,7 @@ func assembleBitmapPlan(t *TableDef, path string, bm *BMNode, order []SortKey, p
 		}
 		use(r, !ok, rangeCols)
 	}
-	if sp.OrderByPK {
+	if sp.OrderByKey {
 		usePK(0)
 	}
 	var walk func(n *BMNode)
@@ -1628,7 +1628,7 @@ func classifyPageKeyOrder(sp *ScanPlan, order []SortKey, where *Expr) KeyOrderKi
 		if !sp.KeyOrdered {
 			return KeyOrderNone
 		}
-		if sp.OrderByPK && len(order) > 0 && order[0].Desc {
+		if sp.OrderByKey && len(order) > 0 && order[0].Desc {
 			return KeyOrderReverse
 		}
 		return KeyOrderForward
@@ -1786,8 +1786,8 @@ func predictCoverForCols(t *TableDef, sp *ScanPlan, cols map[int]bool, eligible 
 		return CoverInfo{Eligible: true, Covered: true, UniqueCovered: true}
 
 	case PlanBitmap:
-		if sp.OrderByPK {
-			// OrderByPK scans table_row directly via ScanPage.
+		if sp.OrderByKey {
+			// OrderByKey scans table_row directly via ScanPage.
 			return CoverInfo{Eligible: true, Covered: false}
 		}
 		// Mirror access/cover.go:newBitmapCover over the predicate that the
@@ -2037,7 +2037,7 @@ func scanReads(sc *ScanPlan, paginated bool) (rows []ExplainRow, top int, sorts 
 				rc = []int{r.Index.Col}
 			}
 			pos := 0
-			if !sc.OrderByPK {
+			if !sc.OrderByKey {
 				pos = slices.IndexFunc(sc.BMOrderCols, func(ix IndexDef) bool { return ix.Name == r.Index.Name }) + 1
 			}
 			if pos == 1 {

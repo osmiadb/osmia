@@ -11,7 +11,7 @@ import (
 
 // BitmapPK intersects primary-key IN (<query>), IN (<list>), range, and
 // composite PK prefix predicates with single-column bitmap indexes across AND,
-// OR, and NOT, and composite OrderByPK supports forward and backward key-order
+// OR, and NOT, and composite OrderByKey supports forward and backward key-order
 // pagination when all PK columns share one direction.
 func TestBitmapPKAndCompositeOrderByPK(t *testing.T) {
 	parallel(t)
@@ -84,7 +84,7 @@ func TestBitmapPKAndCompositeOrderByPK(t *testing.T) {
 				cl.checkBoth(t, "SELECT k1 * 10 + k2 AS id FROM items "+suffix, nil, cols("id", "INT64"), wantRes.GetRows(), false)
 			}
 
-			// 3. Composite OrderByPK pagination (ASC, DESC, leading prefix, and mixed fallback).
+			// 3. Composite OrderByKey pagination (ASC, DESC, leading prefix, and mixed fallback).
 			for _, pq := range []struct {
 				sql string
 				ref string

@@ -25,6 +25,18 @@ import (
 // row_id_counter of the table says that the tenant used used row IDs.
 func statusTable(t *testing.T, n int, used uint64) (*catalog.Table, *pageTestTxn) {
 	t.Helper()
+	return statusTableOf(t, n, used, func(id int64) int64 {
+		if id%100 == 0 {
+			return 2
+		}
+		return 1
+	})
+}
+
+// statusTableOf returns the table of statusTable, whose row of the id id has
+// the status status(id).
+func statusTableOf(t *testing.T, n int, used uint64, status func(id int64) int64) (*catalog.Table, *pageTestTxn) {
+	t.Helper()
 	tbl := catalog.NewTable(44)
 	for _, c := range []string{"id", "status", "d"} {
 		if _, err := tbl.AddColumn(c, types.Of(types.Int64)); err != nil {
@@ -48,11 +60,7 @@ func statusTable(t *testing.T, n int, used uint64) (*catalog.Table, *pageTestTxn
 	for i := range n {
 		// The row IDs go in another order than the ids.
 		id := int64((i * 7919) % n)
-		status := int64(1)
-		if id%100 == 0 {
-			status = 2
-		}
-		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(status), types.Int64Value(int64(n) - id), types.StringValue("pad")})
+		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(status(id)), types.Int64Value(int64(n) - id), types.StringValue("pad")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,6 +123,81 @@ func TestPagesOverALargeValueOfOneColumnHoldAndReadAPage(t *testing.T) {
 			t.Errorf("page %d visits %d rows, want the rows of the page and the next", page, visited)
 		}
 		token = tokens.Next
+	}
+}
+
+// Pages in the order of a column with few values over a value of more rows
+// than SmallCandidateLimit, which are few among the row IDs of the table,
+// order the rows of the value by their primary keys in a heap of a page:
+// they read the rows of the page, and visit no other row of the table,
+// although every row of the value comes after the other rows of the table
+// in the order of the primary key. A walk of table_row would visit those
+// rows first.
+func TestPagesOverASparseLargeValueVisitNoOtherRowOfTheTable(t *testing.T) {
+	const n, from, size = 3000, 1800, 20
+	if n-from <= access.SmallCandidateLimit() {
+		t.Fatalf("the value has %d rows, want more than %d", n-from, access.SmallCandidateLimit())
+	}
+	// The tenant used 100 row IDs for each row of the table, so the rows of
+	// the value are fewer than one in SparseOrderDenom of them.
+	tbl, kv := statusTableOf(t, n, 100*n, func(id int64) int64 {
+		if id >= from {
+			return 1
+		}
+		return 2
+	})
+	sql := "SELECT id, pad FROM t ORDER BY status"
+	p, fp := compilePaginated(t, tbl, sql, nil)
+	var all []int64
+	var tokens []string
+	token := ""
+	for page := 0; ; page++ {
+		tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: accesstest.New()}, reverse: map[string]*bitmap.RoaringBitmap{}}
+		acct := newMemAcct(t, nil)
+		kv.ranged, kv.points = map[keys.Kind]int{}, map[keys.Kind]int{}
+		sink := &pageStreamSink{}
+		next, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
+		ranged, points := kv.ranged, kv.points
+		kv.ranged, kv.points = nil, nil
+		if err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		got := ids(sink.rows)
+		all = append(all, got...)
+		if got[0] < from {
+			// The page reached the other value, whose rows are dense.
+			break
+		}
+		if visited := ranged[keys.TableRow]; visited > 0 {
+			t.Fatalf("page %d visits %d rows of the table in a walk, want none", page, visited)
+		}
+		if read := points[keys.TableRow]; read != len(got) {
+			t.Errorf("page %d reads %d rows of the table, want the %d rows of the page", page, read, len(got))
+		}
+		if peak := acct.PeakMemory(); peak > 16<<10 {
+			t.Errorf("page %d holds %d bytes, want at most %d", page, peak, 16<<10)
+		}
+		if len(tx.points) > 2*size {
+			t.Errorf("page %d records %d keys, want the row_id_map and table_row keys of the %d rows of the page", page, len(tx.points), size)
+		}
+		tokens = append(tokens, token)
+		token = next.Next
+	}
+	for i := range n - from {
+		if all[i] != int64(from+i) {
+			t.Fatalf("the pages give the id %d at %d, want the ids from %d in order", all[i], i, from)
+		}
+	}
+	// The pages back give the same rows.
+	tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: accesstest.New()}, reverse: map[string]*bitmap.RoaringBitmap{}}
+	sink := &pageStreamSink{}
+	last := tokens[len(tokens)-1]
+	if _, err := StreamPage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: last, Fingerprint: fp}, sink); err != nil {
+		t.Fatal(err)
+	}
+	want := all[(len(tokens)-1)*size : len(tokens)*size]
+	if fmt.Sprint(ids(sink.rows)) != fmt.Sprint(want) {
+		t.Errorf("the last page of the value gives %v again, want %v", ids(sink.rows), want)
 	}
 }
 

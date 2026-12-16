@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -114,6 +115,35 @@ func TestTheHistoryKeepsItsSizeWithinItsBudget(t *testing.T) {
 	check("an entry of 11 bytes", state{size: 0, limited: 4, entries: 0})
 	if ans := commit(t, a, Request{Snapshot: 3, Reads: reads}); ans.Kind != Aborted || ans.Reason != HistoryLimit {
 		t.Errorf("a snapshot before the entry over the budget by itself got %+v, want HistoryLimit", ans)
+	}
+}
+
+// A request that reads nothing commits at any snapshot: before the floor of
+// the history, and before an entry that the budget dropped. No entry after
+// its snapshot can write into its reads. A request at the same snapshot
+// that reads a key aborts.
+func TestARequestThatReadsNothingCommitsBeforeTheFloorAndTheLimit(t *testing.T) {
+	const floor = 5
+	j := newJournal(floor)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor})
+	a.history.max = 4
+	commit(t, a, write(floor, "\x01abc"))
+	commit(t, a, write(floor+1, "\x01d"))
+	if a.history.limited != floor+1 {
+		t.Fatalf("the history dropped the entries before %d, want %d", a.history.limited, floor+1)
+	}
+	for _, c := range []struct {
+		snapshot logentry.LSN
+		reason   commitrequest.Reason
+	}{{floor - 3, BeforeFloor}, {floor, HistoryLimit}} {
+		req := Request{Snapshot: c.snapshot, Writes: points("\x01e"), Mutations: puts("\x01e"), Catalog: j.last}
+		if ans := commit(t, a, req); ans.Kind != Committed || ans.LSN == 0 {
+			t.Errorf("a request at the snapshot %d that reads nothing got %+v, want an entry", c.snapshot, ans)
+		}
+		req.Reads = points("\x01z")
+		if ans := commit(t, a, req); ans.Kind != Aborted || ans.Reason != c.reason {
+			t.Errorf("a request at the snapshot %d that reads a key got %+v, want the reason %d", c.snapshot, ans, c.reason)
+		}
 	}
 }
 

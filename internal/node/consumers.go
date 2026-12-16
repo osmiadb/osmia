@@ -1175,6 +1175,9 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 	}
 	for {
 		req.Snapshot, req.Catalog = sh.log.CommittedLSN(), sh.catalogVersion()
+		if h := n.beforeConsumerCommit.Load(); h != nil {
+			(*h)(sh, &req)
+		}
 		ans, err := adj.Commit(ctx, req)
 		if err != nil {
 			return commitrequest.Answer{}, err
@@ -1192,8 +1195,9 @@ func (n *Node) consumerCommitOf(ctx context.Context, sh *shardUnit, op commitreq
 		case commitrequest.Unknown:
 			return commitrequest.Answer{}, ans.Err
 		case commitrequest.Aborted:
-			// The request reads nothing, so no entry conflicts with it.
-			return commitrequest.Answer{}, fmt.Errorf("a request of a consumer on shard %q aborted, and it reads nothing", sh.id)
+			// The request did not run, so it is safe to send again.
+			//msgcheck:allow the ID of a shard is the name of an object of the node
+			return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of a consumer; send the request again", sh.id))
 		}
 	}
 }

@@ -232,8 +232,8 @@ func sequences[T any](items []T, n int) [][]T {
 // the term and each set of reads, the answer of the Adjudicator, whose
 // history starts empty, is the answer of the serial order over every
 // committed entry, and the answer of the earlier rule. So the earlier rule
-// adds nothing. A request before the floor aborts, so the floor misses no
-// conflict either.
+// adds nothing. A request before the floor that reads a key aborts, so the
+// floor misses no conflict either, and a request that reads nothing commits.
 func TestTheFloorMakesTheEntriesOfAnEarlierTermUnnecessary(t *testing.T) {
 	writeSets := [][]string{{"a"}, {"b"}, {"a", "b"}}
 	readSets := [][]string{nil, {"a"}, {"b"}, {"a", "b"}}
@@ -270,7 +270,7 @@ func TestTheFloorMakesTheEntriesOfAnEarlierTermUnnecessary(t *testing.T) {
 							got := ans.Kind == Aborted
 							serial := conflicts(log, s, reads)
 							what := fmt.Sprintf("earlier entries %v, %d of them in the log of the new leader, %d applied, entries of the term %v, snapshot %d, reads %v", old, m, applied, term, s, r)
-							if s < floor {
+							if s < floor && len(reads) > 0 {
 								if ans.Kind != Aborted || ans.Reason != BeforeFloor {
 									t.Fatalf("%s: got %+v, want an abort before the floor", what, ans)
 								}
@@ -321,6 +321,7 @@ func rangeBytes(r Range) int64 {
 // entry when it commits one.
 func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	switch {
+	case len(req.Reads) == 0:
 	case req.Snapshot < m.floor:
 		return Answer{Kind: Aborted, Reason: BeforeFloor, LSN: m.appended}, nil
 	case req.Snapshot < m.limited:
@@ -580,6 +581,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 				var wantRead int
 				var wantAbort bool
 				switch {
+				case nr == 0:
 				case snap < floor:
 					wantReason, wantAbort = BeforeFloor, true
 				case snap < refLimited:

@@ -2,6 +2,7 @@ package keyspace
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -182,6 +183,59 @@ func DecodeBitmapForwardKey(key []byte, tenantTypeID uint64, kind ValueKind) (ta
 		return 0, 0, Tenant{}, BitmapValue{}, 0, fmt.Errorf("decode a forward index_entry key: the key has %d bytes after the chunk ID", len(rest))
 	}
 	return tableID, indexID, tenant, val, chunkID, nil
+}
+
+// MayBeBitmapForwardKey reports whether key can be a forward bitmap chunk
+// key (0x00) of a table with a tenant column or of a table without one. A
+// key does not say whether its table has a tenant column, so the answer is
+// true for every forward key, and also for a few other keys of the kind
+// index_entry, such as the reverse keys of the tenants in the bucket 0. It
+// is false for each key of another kind.
+func MayBeBitmapForwardKey(key []byte) bool {
+	if k, ok := keys.KindOf(key); !ok || k != keys.IndexEntry {
+		return false
+	}
+	rest := key[len(keys.IndexEntry.Tag()):]
+	var err error
+	for range 2 {
+		if _, rest, err = keyenc.DecodeUint(rest); err != nil {
+			return false
+		}
+	}
+	if forwardSuffix(rest) {
+		return true
+	}
+	if len(rest) < 2 || binary.BigEndian.Uint16(rest[:2]) >= BucketCount {
+		return false
+	}
+	_, rest, err = keyenc.DecodeTenantID(rest[2:])
+	return err == nil && forwardSuffix(rest)
+}
+
+// forwardSuffix reports whether suffix can be the bytes of a forward key
+// after its tenant: the forward mark, an encoded value, and a chunk ID.
+func forwardSuffix(suffix []byte) bool {
+	if len(suffix) < 2 || suffix[0] != bitmapForwardMark {
+		return false
+	}
+	val := suffix[1:]
+	isChunkID := func(b []byte) bool {
+		_, rest, err := keyenc.DecodeUint(b)
+		return err == nil && len(rest) == 0
+	}
+	switch val[0] {
+	case entryNullMark:
+		return isChunkID(val[1:])
+	case entryValueMark:
+		// The value has at least one byte after its mark, and the chunk ID
+		// takes at most 9 bytes at the end.
+		for i := max(2, len(val)-9); i < len(val); i++ {
+			if isChunkID(val[i:]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // BitmapForwardSpan returns the range of all forward (0x00) bitmap index keys

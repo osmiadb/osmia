@@ -263,8 +263,9 @@ func (r *outboxDrop) commit(ctx context.Context, sh *shardUnit, op commitrequest
 				return commitrequest.Answer{}, r.failed(err)
 			}
 		case commitrequest.Aborted:
-			// The request reads nothing, so no entry conflicts with it.
-			return commitrequest.Answer{}, r.failed(fmt.Errorf("a request of DROP OUTBOX on shard %q aborted, and it reads nothing", sh.id))
+			// The request did not run, so it is safe to send again.
+			//msgcheck:allow the ID of a shard is the name of an object of the node
+			return commitrequest.Answer{}, r.failed(dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the leader of shard %q aborted a request of DROP OUTBOX; run the statement again", sh.id)))
 		}
 	}
 }

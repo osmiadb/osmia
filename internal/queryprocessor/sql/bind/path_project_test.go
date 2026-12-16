@@ -2,6 +2,7 @@ package bind
 
 import (
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -443,5 +444,95 @@ func TestNominalCastUnnestAndDefaultColumnNames(t *testing.T) {
 	// REF(...) fails at parse time (reported as SQL_SYNTAX).
 	if _, serr := syntax.Parse("CREATE TABLE bad (id INT64, p REF(projects), PRIMARY KEY (id))"); serr == nil {
 		t.Fatalf("parse REF(...) succeeded, want syntax error")
+	}
+}
+
+// keyRunHops is the number of steps of the runs of key steps of
+// TestARunOfKeyStepsBindsAndRunsInABoundedStack, more than twice the limit
+// of nesting.
+const keyRunHops = 2001
+
+// The stacks that a goroutine of
+// TestARunOfKeyStepsBindsAndRunsInABoundedStack can use: keyRunStack for a
+// run of key steps, and rowStepsStack for a bind that fails at the limit of
+// nesting, which recurses for each row-reading step up to the limit. A bind
+// or an evaluation that nests for each step of a run of keyRunHops steps, or
+// for each of the 20,000 row-reading steps of the long item, needs more.
+const (
+	keyRunStack   = 256 << 10
+	rowStepsStack = 8 << 20
+)
+
+// withStack runs fn with the stack of each goroutine limited to size. A
+// goroutine that needs more stops the test binary.
+func withStack(size int, fn func()) {
+	prev := debug.SetMaxStack(size)
+	defer debug.SetMaxStack(prev)
+	fn()
+}
+
+// A step through an ENFORCED link to the primary key of its target reads no
+// row, and does not count toward the limit of nesting. A run of steps that
+// each take their keys from the primary key of the target before binds,
+// and its bind and its evaluation use a bounded stack, in a path and in a
+// projection, with and without a Nullable constituent column. Row-reading
+// steps over the limit fail with INVALID_VALUE before the bind of a
+// projection recurses past the limit.
+func TestARunOfKeyStepsBindsAndRunsInABoundedStack(t *testing.T) {
+	ddl := []string{fmt.Sprintf("CREATE TABLE c%d (a INT64, b INT64, PRIMARY KEY (a, b))", keyRunHops)}
+	for i := keyRunHops - 1; i >= 1; i-- {
+		ddl = append(ddl, fmt.Sprintf("CREATE TABLE c%d (a INT64, b INT64, PRIMARY KEY (a, b), LINK l (a, b) TO c%d ENFORCED)", i, i+1))
+	}
+	ddl = append(ddl, "CREATE TABLE c0 (id INT64, a Nullable(INT64), b Nullable(INT64), ma INT64, mb INT64, r Nullable(INT64), PRIMARY KEY (id), "+
+		"INDEX (a), INDEX (b), INDEX (ma), INDEX (mb), LINK l (a, b) TO c1 ENFORCED, LINK m (ma, mb) TO c1 ENFORCED, LINK p (r) TO c0)")
+	c := newDDL(t, ddl...)
+	run := strings.Repeat(".l", keyRunHops-1)
+	full := []types.Value{types.Int64Value(1), types.Int64Value(2), types.Int64Value(3), types.Int64Value(4), types.Int64Value(5), types.Null()}
+	partial := []types.Value{types.Int64Value(1), types.Null(), types.Int64Value(3), types.Int64Value(4), types.Int64Value(5), types.Null()}
+	i64, st := types.Int64Value, types.StructValue
+	for _, tc := range []struct {
+		sql           string
+		full, partial types.Value
+	}{
+		{"SELECT x.m" + run + ".a FROM c0 AS x", i64(4), i64(4)},
+		{"SELECT x.l" + run + ".b FROM c0 AS x", i64(3), types.Null()},
+		{"SELECT x.l" + run + ".(a, b) FROM c0 AS x", st([]types.Value{i64(2), i64(3)}), types.Null()},
+		{"SELECT x.l.(a, l" + strings.Repeat(".l", keyRunHops-2) + ".(b) AS deep) FROM c0 AS x", st([]types.Value{i64(2), st([]types.Value{i64(3)})}), types.Null()},
+		{"SELECT x.m.(a, l" + strings.Repeat(".l", keyRunHops-2) + ".b AS deep) FROM c0 AS x", st([]types.Value{i64(4), i64(5)}), st([]types.Value{i64(4), i64(5)})},
+	} {
+		queries := &stubPathQueries{}
+		withStack(keyRunStack, func() {
+			st, err := c.bind(t, tc.sql)
+			if err != nil {
+				t.Errorf("%.60s...: %v", tc.sql, err)
+				return
+			}
+			sel := st.(*Select)
+			if len(sel.Paths) != 0 {
+				t.Errorf("%.60s...: %d paths, want none", tc.sql, len(sel.Paths))
+			}
+			for _, x := range []struct {
+				row  []types.Value
+				want types.Value
+			}{{full, tc.full}, {partial, tc.partial}} {
+				v, err := sel.Items[0].Eval(x.row, &Env{Queries: queries})
+				if err != nil || !types.Identical(v, x.want) {
+					t.Errorf("%.60s... on %v = %v, %v, want %v", tc.sql, x.row, v, err, x.want)
+				}
+			}
+		})
+		if queries.calls != 0 {
+			t.Errorf("%.60s...: %d reads of a row, want none", tc.sql, queries.calls)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT x" + strings.Repeat(".p", syntax.MaxDepth+1) + ".id FROM c0 AS x",
+		"SELECT x.p.(id, p" + strings.Repeat(".p", syntax.MaxDepth+1) + ".id AS deep) FROM c0 AS x",
+		"SELECT x.p.(id, p" + strings.Repeat(".p", 20000) + ".id AS deep) FROM c0 AS x",
+	} {
+		withStack(rowStepsStack, func() {
+			_, err := c.bind(t, sql)
+			failsWith(t, fmt.Sprintf("%.60s...", sql), err, reasons.InvalidValue, nil)
+		})
 	}
 }

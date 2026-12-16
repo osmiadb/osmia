@@ -301,8 +301,9 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 		if h.relLevel != 0 || h.rel.table == nil {
 			return nil
 		}
-		hops := slices.Clone(h.chain)
+		hops := slices.Clip(h.chain)
 		if p != nil && len(hops) > 0 {
+			hops = slices.Clone(hops)
 			hops[len(hops)-1].Path = p
 		}
 		return &LinkColumn{
@@ -315,31 +316,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 		}
 	}
 	if pkIdx := h.shortcut(col.ID); pkIdx >= 0 {
-		keys := h.keys
-		var x *Expr
-		if !h.nullable {
-			keyExpr := keys[pkIdx]
-			x = newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-				return keyExpr.eval(row, env)
-			}, keyExpr)
-		} else {
-			x = newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-				var out types.Value
-				for i, k := range keys {
-					v, err := k.eval(row, env)
-					if err != nil {
-						return types.Value{}, err
-					}
-					if v.IsNull() {
-						return types.Null(), nil
-					}
-					if i == pkIdx {
-						out = v
-					}
-				}
-				return out, nil
-			}, keys...)
-		}
+		x := shortcutKey(typ, h.keys, pkIdx, h.nullable)
 		x.LinkCol = makeLinkCol(nil, pkIdx)
 		x.Prefetches = slices.Clone(h.prefetches)
 		return x, nil
@@ -408,6 +385,70 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 		},
 	})
 	return x, nil
+}
+
+// keyShortcut is the key of an expression that a step to a primary key
+// column of the target of an ENFORCED link takes from the keys of the link.
+// key is the expression whose value it takes, which is no shortcut itself.
+// checks, for a link with a Nullable constituent column, are the
+// expressions whose NULL makes it NULL, none of them a shortcut, key among
+// them; it is nil for a link without one.
+type keyShortcut struct {
+	key    *Expr
+	checks []*Expr
+}
+
+// shortcutKey returns the expression of the type typ that takes the value of
+// keys[pkIdx], the keys of an ENFORCED link, and NULL when nullable and one
+// of keys is NULL. A run of such steps, as x.l.l.l.id through tables whose
+// primary keys link each to the next, never nests: the expression takes
+// the value of the key below the run, and checks the flat list of the
+// expressions below it, so its evaluation and each walk of its operands
+// use a bounded stack and time, however long the run is.
+func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
+	key := keys[pkIdx]
+	if key.shortcut != nil {
+		key = key.shortcut.key
+	}
+	if !nullable {
+		x := newExpr(typ, key.eval, key)
+		x.shortcut = &keyShortcut{key: key}
+		return x
+	}
+	var checks []*Expr
+	for _, k := range keys {
+		ks := []*Expr{k}
+		switch {
+		case k.shortcut == nil:
+		case k.shortcut.checks != nil:
+			ks = k.shortcut.checks
+		default:
+			ks = []*Expr{k.shortcut.key}
+		}
+		for _, c := range ks {
+			if !slices.Contains(checks, c) {
+				checks = append(checks, c)
+			}
+		}
+	}
+	x := newExpr(typ, func(row []types.Value, env *Env) (types.Value, error) {
+		var out types.Value
+		for _, c := range checks {
+			v, err := c.eval(row, env)
+			if err != nil {
+				return types.Value{}, err
+			}
+			if v.IsNull() {
+				return types.Null(), nil
+			}
+			if c == key {
+				out = v
+			}
+		}
+		return out, nil
+	}, checks...)
+	x.shortcut = &keyShortcut{key: key, checks: checks}
+	return x
 }
 
 // stepLink advances linkHandle h through a further LINK nextLnk defined on
@@ -804,24 +845,15 @@ func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem,
 }
 
 // compileNestedLinkProjectItem resolves a relative item inside h.(...) whose
-// first part names a LINK on h.targetDef.
+// first part names a LINK on h.targetDef. It takes each further step that
+// reads no row, a step to an ENFORCED link whose columns are all in the
+// primary key of the previous target, in one loop that maps the keys, and
+// recurses only at a step that reads a row. It checks the limit of nesting
+// before it recurses, so its recursion and its evaluation stay within the
+// limit however long the item is.
 func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
-	if err := b.rule.path(item.Parts[0].At); err != nil {
-		return types.Type{}, nil, false, 0, false, nil, nil, err
-	}
-	nextTargetDef, nextSchema, nextObject, err := b.linkTarget(nextLnk)
-	if err != nil {
-		return types.Type{}, nil, false, 0, false, nil, nil, err
-	}
-	if b.rule == nil {
-		if err := b.checkTableAccess(nextTargetDef, nextSchema+"."+nextObject); err != nil {
-			return types.Type{}, nil, false, 0, false, nil, nil, err
-		}
-	}
-	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
-
 	// Extract constituent columns of nextLnk from h's keyVals / targetRow.
 	keyGetters := make([]linkItemEval, len(nextLnk.Columns))
 	nextNullable := false
@@ -850,26 +882,45 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 	if needsRow {
 		nextHops++
 	}
-	// Construct a child linkHandle whose keys are placeholders (never evaluated directly;
-	// keyVals come from keyGetters at runtime).
-	child := &linkHandle{
-		rel:          h.rel,
-		relScope:     h.relScope,
-		relLevel:     h.relLevel,
-		originTable:  h.targetSchema + "." + h.targetObject,
-		link:         nextLnk,
-		targetDef:    nextTargetDef,
-		targetSchema: nextSchema,
-		targetObject: nextObject,
-		pathName:     h.pathName + "." + nextLnk.Name,
-		hops:         nextHops,
-		nullable:     nextNullable || !nextLnk.Enforced,
-		tenantExpr:   h.tenantExpr,
-		at:           item.Parts[0].At,
+	child, err := b.projectStep(h, nextLnk, item.Parts[0].At, nextHops, nextNullable)
+	if err != nil {
+		return types.Type{}, nil, false, 0, false, nil, nil, err
+	}
+	if needsRow && sc.nesting(depth)+nextHops > syntax.MaxDepth {
+		return types.Type{}, nil, false, 0, false, nil, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
+	}
+
+	// perm maps the keys of child to the keys of nextLnk that keyGetters
+	// give. A step that reads no row takes its keys from the keys before it.
+	perm := make([]int, len(keyGetters))
+	for i := range perm {
+		perm[i] = i
+	}
+	restParts := item.Parts[1:]
+	orNull := false
+	for len(restParts) > 0 {
+		if _, isCol := child.targetDef.ColumnIndexByName(restParts[0].Name); isCol {
+			break
+		}
+		lnk, ok := child.targetDef.LinkByName(restParts[0].Name)
+		if !ok || slices.ContainsFunc(lnk.Columns, func(c catalog.ColumnID) bool { return child.shortcut(c) < 0 }) {
+			break
+		}
+		next := make([]int, len(lnk.Columns))
+		for i, c := range lnk.Columns {
+			next[i] = perm[child.shortcut(c)]
+		}
+		orNull = orNull || child.nullable
+		child, err = b.projectStep(child, &lnk, restParts[0].At, child.hops, false)
+		if err != nil {
+			return types.Type{}, nil, false, 0, false, nil, nil, err
+		}
+		perm = next
+		restParts = restParts[1:]
 	}
 
 	evalNextKeys := func(keyVals, targetRow, row []types.Value, env *Env) ([]types.Value, bool, error) {
-		nextKeyVals := make([]types.Value, len(keyGetters))
+		vals := make([]types.Value, len(keyGetters))
 		for i, g := range keyGetters {
 			v, err := g(keyVals, targetRow, row, env)
 			if err != nil {
@@ -878,19 +929,26 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 			if v.IsNull() {
 				return nil, false, nil
 			}
-			nextKeyVals[i] = v
+			vals[i] = v
+		}
+		nextKeyVals := make([]types.Value, len(perm))
+		for i, j := range perm {
+			nextKeyVals[i] = vals[j]
 		}
 		return nextKeyVals, true, nil
 	}
 
-	restParts := item.Parts[1:]
 	if len(restParts) == 0 {
 		if len(item.Items) == 0 {
 			return types.Type{}, nil, false, 0, false, nil, nil, bareLinkError(child)
 		}
-		compiled, err := b.compileLinkProject(child, item.Items, item.Parts[0].At, depth, sc)
+		compiled, err := b.compileLinkProject(child, item.Items, child.at, depth, sc)
 		if err != nil {
 			return types.Type{}, nil, false, 0, false, nil, nil, err
+		}
+		ft := compiled.typ
+		if orNull {
+			ft = orNone(ft)
 		}
 		outPfs := make([]itemPrefetch, 0, len(compiled.prefetches))
 		for _, cp := range compiled.prefetches {
@@ -906,7 +964,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 				},
 			})
 		}
-		return compiled.typ, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
+		return ft, func(keyVals, targetRow, row []types.Value, env *Env) (types.Value, error) {
 			nextKeyVals, ok, err := evalNextKeys(keyVals, targetRow, row, env)
 			if err != nil {
 				return types.Value{}, err
@@ -927,7 +985,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 	if err != nil {
 		return types.Type{}, nil, false, 0, false, nil, nil, err
 	}
-	if child.nullable {
+	if orNull || child.nullable {
 		ft = orNone(ft)
 	}
 	var childPath *Path
@@ -945,7 +1003,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		}
 	}
 	relName := child.rel.name
-	childEnforced := nextLnk.Enforced
+	childEnforced := child.link.Enforced
 	var outPfs []itemPrefetch
 	if childPath != nil {
 		outPfs = append(outPfs, itemPrefetch{
@@ -1016,6 +1074,41 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		}
 		return subEval(nextKeyVals, childRow, row, env)
 	}, needsRow, readAt, childQueries, childTenant, outPfs, nil
+}
+
+// projectStep checks and records a step of an item inside h.(...) to the
+// LINK lnk of h.targetDef at the offset at, and returns its handle, whose
+// keys come from the item: it has hops row-reading steps before its target,
+// and can be NULL when nullable or when lnk is not ENFORCED.
+func (b *binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
+	if err := b.rule.path(at); err != nil {
+		return nil, err
+	}
+	targetDef, schema, object, err := b.linkTarget(lnk)
+	if err != nil {
+		return nil, err
+	}
+	if b.rule == nil {
+		if err := b.checkTableAccess(targetDef, schema+"."+object); err != nil {
+			return nil, err
+		}
+	}
+	b.recordUsedLink(h.targetDef.ID, lnk.ID, h.targetSchema+"."+h.targetObject, lnk.Name)
+	return &linkHandle{
+		rel:          h.rel,
+		relScope:     h.relScope,
+		relLevel:     h.relLevel,
+		originTable:  h.targetSchema + "." + h.targetObject,
+		link:         lnk,
+		targetDef:    targetDef,
+		targetSchema: schema,
+		targetObject: object,
+		pathName:     h.pathName + "." + lnk.Name,
+		hops:         hops,
+		nullable:     nullable || !lnk.Enforced,
+		tenantExpr:   h.tenantExpr,
+		at:           at,
+	}, nil
 }
 
 // finishStructItem applies remaining .field parts and an optional nested .(...)

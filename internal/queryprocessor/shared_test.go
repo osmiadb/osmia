@@ -154,6 +154,8 @@ type twoShards struct {
 	// ticketWait, when it is not nil, runs before each wait of shard_1 for
 	// the tickets of a tenant.
 	ticketWait func()
+	// refDown, when it is not nil, is the down of the testRef of shard_1.
+	refDown *atomic.Bool
 }
 
 // ticketAdjudicator is the Adjudicator of shard_1 of startTwoShards. As the
@@ -200,9 +202,18 @@ func (a ticketAdjudicator) WaitAllRefTickets(ctx context.Context) error {
 type testRef struct {
 	global  func() *Processor
 	history *adjudicator.CommitHistory
+	// down, when it is not nil and holds true, makes each ReadIndex fail
+	// with errGlobalDown, as when the Global Shard has lost its quorum.
+	down *atomic.Bool
 }
 
+// errGlobalDown is the error of testRef.ReadIndex while its down is true.
+var errGlobalDown = errors.New("the Global Shard of the test is down")
+
 func (r testRef) ReadIndex(ctx context.Context) (logentry.LSN, error) {
+	if r.down != nil && r.down.Load() {
+		return 0, errGlobalDown
+	}
 	lsn, err := r.global().readLSN(ctx)
 	if err != nil {
 		return 0, err
@@ -288,7 +299,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 
 	gProc := makeShard(shardmap.GlobalID, twoShards{}, nil)
-	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0)})
+	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0), down: c.refDown})
 	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 
@@ -296,6 +307,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 		{SQL: "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"},
 		{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
 		{SQL: "CREATE TABLE items (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
+		{SQL: "CREATE TABLE tasks (tn tk_string, id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans) TENANT KEY (tn)"},
 	}
 	execLocalDDL(t, gProc, ddl...)
 	execLocalDDL(t, tProc, ddl...)
@@ -416,5 +428,60 @@ func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
 	}
 	if syncedShard1.Load() == 0 {
 		t.Fatal("expected alignSharedSnapshot to call CatchUpCatalog on lagging shard_1")
+	}
+}
+
+// A request of a tenant on a table with a LINK to a SHARED table talks to
+// the Global Shard only when it follows the link: while the Global Shard
+// is down, a SELECT, an INSERT, and a Query that do not follow the link
+// succeed, and those that follow it fail.
+func TestAnUnusedLinkToASharedTableDoesNotCoupleARequestToTheGlobalShard(t *testing.T) {
+	var down atomic.Bool
+	_, tProc, _ := startTwoShards(t, twoShards{refDown: &down})
+	tn, err := tkString(tProc, "acme")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+	down.Store(true)
+
+	res, err := executeTx(tProc, t.Context(), tn, []Step{
+		{SQL: "INSERT INTO tasks (id, plan_id) VALUES (1, 1)"},
+		{SQL: "SELECT id, plan_id FROM tasks WHERE id = 1"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx without the link while the Global Shard is down = %v, want success", err)
+	}
+	if len(res) != 2 || len(res[1].Rows) != 1 || res[1].Rows[0][1].AsInt64() != 1 {
+		t.Fatalf("ExecuteTx result = %v, want the row (1, 1)", res)
+	}
+	if err := tProc.Query(t.Context(), tn, "SELECT * FROM tasks", nil, &queryRows{}); err != nil {
+		t.Fatalf("Query without the link while the Global Shard is down = %v, want success", err)
+	}
+
+	for _, sql := range []string{
+		"SELECT t.plan.lim FROM tasks AS t",
+		"SELECT id FROM tasks AS t WHERE t.plan.lim > 1",
+		"SELECT id FROM tasks AS t ORDER BY t.plan.lim",
+		"SELECT 1 WHERE EXISTS (SELECT 1 FROM tasks AS t WHERE t.plan.lim > 1)",
+		"WITH x AS (SELECT t.plan.lim AS l FROM tasks AS t) SELECT l FROM x",
+	} {
+		if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: sql}}, nil, nil); !errors.Is(err, errGlobalDown) {
+			t.Errorf("ExecuteTx %q while the Global Shard is down = %v, want %v", sql, err, errGlobalDown)
+		}
+		if err := tProc.Query(t.Context(), tn, sql, nil, &queryRows{}); !errors.Is(err, errGlobalDown) {
+			t.Errorf("Query %q while the Global Shard is down = %v, want %v", sql, err, errGlobalDown)
+		}
+	}
+	if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: "UPDATE tasks SET plan_id = 1 WHERE id = 1 RETURNING tasks.plan.lim"}}, nil, nil); !errors.Is(err, errGlobalDown) {
+		t.Errorf("ExecuteTx with RETURNING over the link while the Global Shard is down = %v, want %v", err, errGlobalDown)
+	}
+
+	down.Store(false)
+	res, err = executeTx(tProc, t.Context(), tn, []Step{{SQL: "SELECT t.plan.lim FROM tasks AS t"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx over the link = %v, want success", err)
+	}
+	if len(res) != 1 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 42 {
+		t.Fatalf("ExecuteTx over the link = %v, want [[42]]", res)
 	}
 }

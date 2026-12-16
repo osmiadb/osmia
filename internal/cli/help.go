@@ -16,14 +16,15 @@ const helpName = "osmia help"
 // the flags of the server and the commands. With the words of a command, it
 // writes the help of that command, also of a command that the binary does
 // not implement. With the first word of commands, such as dlq, it writes the
-// commands that begin with that word.
+// commands that begin with that word. --help or -h among the arguments asks
+// for the usage, whatever the other arguments are.
 func runHelp(args []string, sys IO) clidefs.ExitCode {
+	if asksHelp(optionTakesValue(nil), args) {
+		return writeHelp(sys, helpName, writeUsage)
+	}
 	var words []string
 	for _, a := range args {
-		switch {
-		case isHelpFlag(a):
-			return writeHelp(sys, helpName, writeUsage)
-		case strings.HasPrefix(a, "-"):
+		if strings.HasPrefix(a, "-") {
 			name, _, _ := strings.Cut(a, "=")
 			return fail(sys, helpName, usagef("osmia help has no flag %s", name))
 		}

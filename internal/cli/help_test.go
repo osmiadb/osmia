@@ -152,6 +152,9 @@ func TestHelpFlagOnlyInThePlaceOfAFlag(t *testing.T) {
 		{"dlq", "delete", "--limit", "1", "--help"},
 		{"jobs", "--tenant", "x", "-h"},
 		{"jobs", "--insecure", "-h"},
+		{"help", "--help", "--no-such-flag"},
+		{"help", "--no-such-flag", "--help"},
+		{"help", "unknown", "-h"},
 	} {
 		wantHelp(t, args...)
 	}

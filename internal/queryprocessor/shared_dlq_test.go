@@ -138,6 +138,21 @@ func TestAStatementReferencesASharedTableOnlyThroughTheLinksThatItFollows(t *tes
 		{"DELETE FROM tasks WHERE plan.lim > 1", true},
 		{"INSERT INTO glob (id, plan_id) VALUES (1, 1)", true},
 		{"UPDATE glob SET plan_id = 2 WHERE id = 1", true},
+		{"SET AUTO_INCREMENT ON tasks (id) = 5", false},
+		{"SET AUTO_INCREMENT ON tasks (id) = COALESCE((SELECT lim FROM plans WHERE id = 1), 0)", true},
+		{"SET AUTO_INCREMENT ON tasks (id) = (SELECT t.plan.lim FROM tasks AS t WHERE t.id = 1)", true},
+		{"SEEK CONSUMER cl TO SEQ 0", false},
+		{"SEEK CONSUMER cl TO SEQ COALESCE((SELECT lim FROM plans WHERE id = 1), 0)", true},
+		{"SEEK CONSUMER cl TO TIMESTAMP (SELECT now() FROM tasks AS t WHERE t.plan.lim > 1)", true},
+		{"FENCE TENANT REPLACE $p1", false},
+		{"FENCE TENANT REPLACE (SELECT fid FROM plans WHERE id = 1)", true},
+		{"TRIGGER SCHEDULE s AT now() RETURNING _seq", false},
+		{"TRIGGER SCHEDULE s AT (SELECT max(ts) FROM plans)", true},
+		{"TRIGGER SCHEDULE s RETURNING (SELECT max(lim) FROM plans)", true},
+		{"DROP OUTBOX TO TENANT tk_string 'acme'", false},
+		{"DROP OUTBOX TO TENANT tk_string (SELECT max(tn) FROM plans)", true},
+		{"EXPLAIN SELECT * FROM plans", false},
+		{"TRUNCATE TABLE tasks", false},
 	} {
 		p, perr := syntax.Parse(x.sql)
 		if perr != nil {
@@ -147,5 +162,17 @@ func TestAStatementReferencesASharedTableOnlyThroughTheLinksThatItFollows(t *tes
 		if err != nil || got != x.want {
 			t.Errorf("walkStmtForShared(%q) = %v, %v, want %v", x.sql, got, err, x.want)
 		}
+	}
+}
+
+// unlistedStatement is a statement of a type that sharedRefs does not list.
+type unlistedStatement struct{ syntax.Query }
+
+// A statement of a type that the walk does not list can read any SHARED
+// table, so the walk never misses one.
+func TestAStatementOfAnUnlistedTypeReferencesSharedTables(t *testing.T) {
+	got, err := walkStmtForShared(&unlistedStatement{}, newSharedDLQCatalog())
+	if err != nil || !got {
+		t.Fatalf("walkStmtForShared of an unlisted statement = %v, %v, want true", got, err)
 	}
 }

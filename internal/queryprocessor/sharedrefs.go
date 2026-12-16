@@ -290,9 +290,10 @@ func (r *sharedRefs) objectArg(a syntax.Expr) {
 	r.name(name)
 }
 
+// stmt adds the names and the paths of the statement stmt. A statement of a
+// type that it does not list can read any SHARED table.
 func (r *sharedRefs) stmt(stmt syntax.Statement) {
 	switch s := stmt.(type) {
-	case *syntax.Explain:
 	case *syntax.Query:
 		r.query(s)
 	case *syntax.Insert:
@@ -341,6 +342,31 @@ func (r *sharedRefs) stmt(stmt syntax.Statement) {
 		r.exprs(s.Receipt, s.Name)
 	case *syntax.Settle:
 		r.exprs(s.Receipt, s.Delay, s.Reason)
+	case *syntax.SetAutoIncrement:
+		r.expr(s.Value)
+	case *syntax.SeekConsumer:
+		r.expr(s.Value)
+	case *syntax.FenceTenant:
+		r.expr(s.Replace)
+	case *syntax.TriggerSchedule:
+		r.expr(s.Time)
+		r.items(s.Returning)
+	case *syntax.DropOutbox:
+		r.expr(s.Tenant)
+	// EXPLAIN runs nothing, START JOB registers a job, and the others take
+	// no expression that a request of a tenant runs: a tenant runs no DDL.
+	case *syntax.Explain, *syntax.StartJob, *syntax.Unparsed,
+		*syntax.TruncateTable, *syntax.TruncateStream, *syntax.TruncateQueue,
+		*syntax.PurgeTenant, *syntax.UnfenceTenant, *syntax.ExtendOn,
+		*syntax.PauseTarget, *syntax.ResumeTarget, *syntax.PauseOutbox,
+		*syntax.CreateSchema, *syntax.DropSchema, *syntax.CreateType, *syntax.DropType,
+		*syntax.CreateTable, *syntax.AlterTable, *syntax.DropTable,
+		*syntax.CreateStream, *syntax.AlterStream, *syntax.DropStream,
+		*syntax.CreateQueue, *syntax.AlterQueue, *syntax.DropQueue,
+		*syntax.CreateConsumer, *syntax.AlterConsumer, *syntax.DropConsumer,
+		*syntax.CreateSchedule, *syntax.AlterSchedule, *syntax.DropSchedule:
+	default:
+		r.shared = true
 	}
 }
 

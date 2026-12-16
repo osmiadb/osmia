@@ -27,7 +27,7 @@ func usagef(format string, args ...any) error {
 // builtOptions are the common options that the commands take. A command
 // refuses to start when one of the other common options is given, with a
 // flag or with its environment variable.
-var builtOptions = []clidefs.Option{clidefs.OptionAddr, clidefs.OptionTenant, clidefs.OptionFenceToken, clidefs.OptionTag, clidefs.OptionFormat}
+var builtOptions = []clidefs.Option{clidefs.OptionAddr, clidefs.OptionTenant, clidefs.OptionFenceToken, clidefs.OptionFormat}
 
 // Output formats of the option --format.
 const (
@@ -44,7 +44,6 @@ type remoteOptions struct {
 	// fenceToken is the fence token of --fence-token, in its canonical
 	// form, or "" without one.
 	fenceToken string
-	tag        string
 	format     string
 }
 
@@ -155,7 +154,6 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 	opts := remoteOptions{
 		addr:       valueOr(values, clidefs.OptionAddr),
 		fenceToken: values[clidefs.OptionFenceToken.Name()],
-		tag:        values[clidefs.OptionTag.Name()],
 		format:     values[clidefs.OptionFormat.Name()],
 	}
 	if v, ok := values[clidefs.OptionTenant.Name()]; ok && v != "" {

@@ -424,7 +424,14 @@ func appendRowErrorText(b []byte, re *osmiav1.RowError) []byte {
 	b = append(b, oneLine(re.GetReason())...)
 	b = append(b, ": "...)
 	b = append(b, oneLine(re.GetMessage())...)
-	md := re.GetMetadata()
+	b = appendMetadata(b, re.GetMetadata())
+	return append(b, '\n')
+}
+
+// appendMetadata appends the metadata md of an error, in the order of its
+// keys, each entry on one line, as " (k1=v1, k2=v2)", or nothing when md is
+// empty.
+func appendMetadata(b []byte, md map[string]string) []byte {
 	for i, k := range slices.Sorted(maps.Keys(md)) {
 		if i == 0 {
 			b = append(b, " ("...)
@@ -438,7 +445,7 @@ func appendRowErrorText(b []byte, re *osmiav1.RowError) []byte {
 	if len(md) > 0 {
 		b = append(b, ')')
 	}
-	return append(b, '\n')
+	return b
 }
 
 // text returns v, a value of the type t, as text for a person: NULL, the

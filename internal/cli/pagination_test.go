@@ -30,7 +30,6 @@ import (
 type queryCall struct {
 	sql       string
 	tenant    string
-	tag       string
 	pageSize  uint32
 	pageToken string
 }
@@ -92,7 +91,6 @@ func (m *mockPagedDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream
 	m.queryCalls = append(m.queryCalls, queryCall{
 		sql:       strings.TrimSpace(req.GetSql()),
 		tenant:    req.GetTenant().GetId(),
-		tag:       req.GetTag(),
 		pageSize:  req.GetPageSize(),
 		pageToken: req.GetPageToken(),
 	})

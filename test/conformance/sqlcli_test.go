@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,6 +235,8 @@ func TestSQLRefusesAnErrorInTheArguments(t *testing.T) {
 		"--insecure":                    {args: []string{"--insecure"}},
 		"--insecure=false":              {args: []string{"--insecure=false"}},
 		"OSMIA_INSECURE":                {env: []string{"OSMIA_INSECURE=false"}},
+		"--tag":                         {args: []string{"--tag", "ops"}},
+		"OSMIA_TAG":                     {env: []string{"OSMIA_TAG=ops"}},
 		"an unknown flag":               {args: []string{"--verbose"}},
 		"an argument":                   {args: []string{"extra"}},
 		"a format":                      {args: []string{"--format", "csv"}},
@@ -395,5 +398,37 @@ func TestSQLCLISendsExtendOnWithExtend(t *testing.T) {
 	}
 	if r := cl.settleReasons(t, ackAction(delivery)); r[0] != "" {
 		t.Errorf("the ACK of the delivery after the refused EXTEND ON = %s, want the delivery in progress", r[0])
+	}
+}
+
+// The error of a statement that the server fails shows the place that the
+// sqlOffset of the error gives in the statement, as a line and a column
+// that count bytes from 1, for each RPC that takes the statement. It does
+// not show the literals of the statement.
+func TestSQLShowsThePlaceOfAnError(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createAccounts).wantExit(t, 0)
+	for name, tc := range map[string]struct {
+		script string
+		column int
+	}{
+		"Query":            {"SELECT id FROM accounts\n  WHERE id = 'secret-literal'", 12},
+		"ExecuteTx":        {"UPDATE accounts SET owner = 'x'\n  WHERE id = 'secret-literal'", 12},
+		"a syntax error":   {"SELECT 'secret-literal'\n  FROM FROM", 8},
+		"ExecuteCatalogTx": {"CREATE TABLE place_t (id INT64,\n  v INT64 DEFAULT 'secret-literal', PRIMARY KEY (id))", 19},
+		"StartJob":         {"START JOB DELETE FROM accounts\n  WHERE id = 'secret-literal'", 12},
+		"Transaction":      {"BEGIN; SELECT id FROM accounts\n  WHERE id = 'secret-literal'", 12},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := sqlCLI(t, s, "", "-c", tc.script)
+			r.wantExit(t, 1)
+			if want := fmt.Sprintf("line 2, column %d", tc.column); !strings.Contains(r.stderr, want) {
+				t.Errorf("the error does not show %q:\n%s", want, r.stderr)
+			}
+			if strings.Contains(r.stderr, "secret-literal") {
+				t.Errorf("the error shows a literal of the statement:\n%s", r.stderr)
+			}
+		})
 	}
 }

@@ -181,7 +181,7 @@ func TestALiteralOfATenantTypeOverStringFollowsTheRule(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
-		b, err := Bind(p, Catalog{Uses: uses, Reads: reads}, Request{Tenant: tn})
+		b, err := Bind(p, Catalog{Uses: uses, Reads: reads}, Request{Scope: ScopeOf(tn)})
 		return b.Statement, err
 	}
 	for _, sql := range []string{

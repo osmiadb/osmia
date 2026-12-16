@@ -93,7 +93,7 @@ func (c coverRun) plan(sql string, _ []types.Value) plan.Plan {
 		c.t.Fatalf("parse %q: %v", sql, perr)
 	}
 	cat := oneTable{t: c.tbl}
-	s, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Tenant: c.tx.tenant})
+	s, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Scope: bind.ScopeOf(c.tx.tenant)})
 	if err != nil {
 		c.t.Fatalf("bind %q: %v", sql, err)
 	}
@@ -318,7 +318,7 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 	// stored returns the working-memory body size of the row with the primary
 	// key id.
 	stored := func(id types.Value) int {
-		tbl := access.Table{TableRef: catalog.TableRef{Def: c.tbl, Tenant: x}}
+		tbl := access.Table{TableRef: catalog.TableRef{Def: c.tbl}, Tenant: x}
 		key, err := tbl.RowKey([]types.Value{id})
 		if err != nil {
 			t.Fatal(err)

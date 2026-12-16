@@ -79,7 +79,7 @@ func (b *binder) checkConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 // expression: it has no parameter and no subquery, and calls only the
 // functions whose values depend on their arguments alone.
 func (b *binder) checkCondition(e syntax.Expr, t Table, reads map[int]bool) (*Expr, error) {
-	cb := &binder{catalog: b.catalog, tenant: b.tenant, rule: &exprRule{what: "the condition of a CHECK constraint", table: t.Def, deterministic: true}}
+	cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", table: t.Def, deterministic: true}}
 	sc := tableScope(t, nil)
 	sc.level.reads = reads
 	return cb.condition(e, sc, "CHECK")

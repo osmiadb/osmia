@@ -10,6 +10,13 @@
 // reads. The executor reads no name and builds no key: the plan holds the
 // tables, and access builds the keys.
 //
+// The plan holds no tenant ID: the requests of every tenant of a tenant
+// type share it. The executor gives each table, Stream, Queue, and DLQ
+// that a statement reads or writes the tenant of the Txn, and fills the
+// tenant column that an INSERT or an EMIT omits with it. A tenant ID that
+// no value of that column has fails the statement with TENANT_MISMATCH
+// before it writes a row.
+//
 // The executor evaluates the expressions of a statement in one bind.Env:
 // the values of the parameters, the transaction time, which it reads from
 // the Txn, the source of the UUIDs, which the caller gives, and the account
@@ -343,6 +350,10 @@ type statement struct {
 	// fences is what the reads of every tenant of the statement know of
 	// the fences of the tenants.
 	fences *fences
+	// tenantFill is the value of the tenant column that an INSERT, an EMIT,
+	// or an INSERT INTO dead_letters() fills with the tenant ID of the
+	// transaction, which fillTenant sets before the statement writes.
+	tenantFill types.Value
 }
 
 // scanWant is the most rows that a Limit takes from a scan under it, and
@@ -365,9 +376,11 @@ func newStatement(tx Txn, lead Leader, subqueries []plan.Node) *statement {
 	}
 }
 
-// table returns the Table of t with the decoder of its rows. The statement
-// prepares the decoder once for each definition, and each scan and write of
-// the statement, and each run of its subqueries, uses it.
+// table returns the Table of t with the decoder of its rows, in the tenant
+// of the transaction: the plan holds no tenant, so that it serves the
+// requests of every tenant. The statement prepares the decoder once for
+// each definition, and each scan and write of the statement, and each run
+// of its subqueries, uses it.
 func (s *statement) table(t catalog.TableRef) access.Table {
 	p, ok := s.tables[t.Def]
 	if !ok {
@@ -375,7 +388,38 @@ func (s *statement) table(t catalog.TableRef) access.Table {
 		s.tables[t.Def] = p
 	}
 	p.TableRef = t
+	p.Tenant = s.tx.Tenant()
+	if defectOn(defectIgnoresTenant) {
+		p.Tenant = tenant.Key{}
+	}
 	return p
+}
+
+// stream returns s in the tenant of the transaction, as table does for a
+// table.
+func (s *statement) stream(ref catalog.StreamRef) catalog.StreamRef {
+	ref.Tenant = s.tx.Tenant()
+	return ref
+}
+
+// fillTenant sets tenantFill to the value of the tenant column of t that
+// has the tenant ID of the transaction, when fills is true: the statement
+// fills that column in each row that it writes. It fails with
+// TENANT_MISMATCH when no value of the column has the tenant ID, such as
+// "007" for an INT64 column, before the statement writes a row.
+func (s *statement) fillTenant(t bind.Table, fills bool) error {
+	if !fills {
+		return nil
+	}
+	pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
+	col := t.Def.Columns[pos]
+	v, ok := s.tx.Tenant().Value(col.Type.ValueType().Kind())
+	if !ok {
+		//msgcheck:allow the message holds the names of a column, a type, and a table, which the rule allows
+		return dberr.New(reasons.TenantMismatch, fmt.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", col.Name, col.Type, t.Name))
+	}
+	s.tenantFill = v
+	return nil
 }
 
 // run is a run of a statement, or of a subquery of it: the statement, and

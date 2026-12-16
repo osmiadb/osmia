@@ -121,6 +121,27 @@ func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 	}))
 }
 
+// TestRunFaultsReportsAPlanCacheThatCrossesTenants runs Queries of two
+// tenants on a server with a defect of the cache of plans: a statement
+// whose plan the cache gives runs in the tenant of the request that filled
+// the entry. A batch of another tenant of the Data Shard of the first
+// tenant of the load (tenantOnShardOf) first inserts a row into a table
+// with a tenant column, and a Query of that tenant reads the table, which
+// fills the entry of its text. The Query of the first tenant with the same
+// text then takes the plan from the cache, reads the rows of the other
+// tenant, and the history check reports TN-1.
+func TestRunFaultsReportsAPlanCacheThatCrossesTenants(t *testing.T) {
+	checkDefect(t, "plan_cache_crosses_tenants", ofInvariant("TN-1"), serverScript(func(l txLoad, p *planner) []txOp {
+		name, other := l.tenantTables[0], tenantOnShardOf(l.tenants[0], "other-tenant")
+		insert := history.Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []history.Value{history.Int64Value(uniqueKeys), p.writer(), history.Int64Value(startAmount)}}
+		return []txOp{
+			{method: history.MethodExecuteTx, tenant: other, steps: p.markedIn(other, []history.Step{insert})},
+			{method: history.MethodQuery, tenant: other, steps: []history.Step{selectAll(name)}},
+			{method: history.MethodQuery, tenant: l.tenants[0], steps: []history.Step{selectAll(name)}},
+		}
+	}))
+}
+
 // purgeFirstTenant is the script of a PURGE TENANT of the first tenant of
 // the load, with its tenant ID, whose rows and events the setup wrote.
 func purgeFirstTenant(l txLoad, p *planner) []txOp {

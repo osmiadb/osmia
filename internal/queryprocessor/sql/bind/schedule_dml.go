@@ -95,7 +95,7 @@ func (b *binder) useSchedule(name *syntax.ObjectName) (Stream, error) {
 	if !found || !ok {
 		return Stream{}, fmt.Errorf("the name of the schedule %d names no definition of a schedule", target.ID)
 	}
-	ref := catalog.StreamRef{Kind: catalog.KindSchedule, ID: target.ID, Events: def.Events(), Name: full, Tenant: b.tenant, Every: b.cross}
+	ref := catalog.StreamRef{Kind: catalog.KindSchedule, ID: target.ID, Events: def.Events(), Name: full, Every: b.cross}
 	if err := b.checkEventsAccess(ref); err != nil {
 		return Stream{}, err
 	}

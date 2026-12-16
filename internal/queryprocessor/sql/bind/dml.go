@@ -62,9 +62,7 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if s.OnRowErrorSkip && !out.RowIndexed {
 		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes the input rows of VALUES or of a standalone SELECT ... FROM unnest($<name>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT, so that each input row has a position")
 	}
-	if out.Targets, out.Tenant, err = b.fillTenant(t, targets); err != nil {
-		return nil, err
-	}
+	out.Targets, out.FillsTenant = b.fillTenant(t, targets)
 	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
 		return nil, err
 	}
@@ -113,27 +111,19 @@ func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([
 }
 
 // fillTenant returns targets, the columns that an INSERT names, with the
-// tenant column of t at the end, and the tenant ID of the transaction as
-// the value of that column. It adds the column when t has a tenant column
-// that targets does not have, and the transaction has a tenant ID, and
-// returns targets and nil otherwise. It fails with TENANT_MISMATCH when no
-// value of the column has the tenant ID of the transaction, such as "007"
-// for an INT64 column.
-func (b *binder) fillTenant(t Table, targets []int) ([]int, *Expr, error) {
-	if _, ok := b.tenant.Get(); !ok || !t.Def.HasTenant() {
-		return targets, nil, nil
+// tenant column of t at the end, and true: the run of the statement fills
+// that column with the tenant ID of its transaction. It adds the column
+// when t has a tenant column that targets does not have, and the request
+// has a tenant, and returns targets and false otherwise.
+func (b *binder) fillTenant(t Table, targets []int) ([]int, bool) {
+	if !b.scope.HasTenant || !t.Def.HasTenant() {
+		return targets, false
 	}
 	pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
 	if slices.Contains(targets, pos) {
-		return targets, nil, nil
+		return targets, false
 	}
-	col := t.Def.Columns[pos]
-	v, ok := b.tenant.Value(col.Type.ValueType().Kind())
-	if !ok {
-		//msgcheck:allow the message holds the names of a column, a type, and a table, which the rule allows
-		return nil, nil, dberr.New(reasons.TenantMismatch, fmt.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", col.Name, col.Type, t.Name))
-	}
-	return append(slices.Clip(targets), pos), constantOf(v, col.Type), nil
+	return append(slices.Clip(targets), pos), true
 }
 
 // insertColumns returns the position in the columns of the table t of each

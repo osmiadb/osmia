@@ -125,7 +125,7 @@ func TestABatchAbortedAtTheBudgetOfTheHistoryRunsAgain(t *testing.T) {
 		t.Fatalf("the commit of A at the budget of the history = %v, want errHistoryLimit, which is a conflict", err)
 	}
 	writes := []Step{step("INSERT INTO x (id) VALUES (1)")}
-	if _, err := l.runConcurrent(t.Context(), &batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1}); err != nil {
+	if _, err := l.runConcurrent(t.Context(), &batchRun{plans: &planCache{}, req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, writes), steps: writes, limited: true, runs: 1}); err != nil {
 		t.Fatalf("the run of A again: %v", err)
 	}
 	if m.conflicts[kindBatch] != 1 || m.limited[kindBatch] != 1 {

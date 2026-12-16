@@ -888,11 +888,12 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		}
 		for i, sql := range dmlSteps {
 			acct := tx.Statement(i)
-			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.Key{}, nil)
+			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.Key{}, nil, false)
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}
-			pl, _, err := prepare(tx, parsed, nil, false, false, false)
+			pr, err := (&planCache{}).prepare(tx, parsed, nil, false, false, false, nil)
+			pl := pr.plan
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)
 			}

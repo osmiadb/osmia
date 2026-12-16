@@ -250,7 +250,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 		return 0, PageTokens{}, invalidPageToken()
 	}
 	sp := pp.Stream
-	rng, ok, err := streamRange(sp.Scan, nil, env)
+	rng, ok, err := streamRange(sp.Scan, r.tx.Tenant(), nil, env)
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
@@ -286,7 +286,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	} else if len(sp.TimeLower)+len(sp.TimeUpper) > 0 {
 		byTime := *sp.Scan
 		byTime.Index, byTime.Key, byTime.Lower, byTime.Upper = timeIndex, nil, sp.TimeLower, sp.TimeUpper
-		if timeRng, ok, err = streamRange(&byTime, nil, env); err != nil {
+		if timeRng, ok, err = streamRange(&byTime, r.tx.Tenant(), nil, env); err != nil {
 			return 0, PageTokens{}, err
 		} else if !ok {
 			return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
@@ -301,7 +301,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.StreamRef, seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}
@@ -322,7 +322,7 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, rng access.StreamRange, h
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanScheduledPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.StreamRef, rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanScheduledPage(r.tx, sp.Scan, r.acct, r.stream(sp.Scan.Stream.StreamRef), rng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}

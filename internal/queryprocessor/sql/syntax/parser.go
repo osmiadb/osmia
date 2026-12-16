@@ -52,6 +52,8 @@ const MaxDepth = 1000
 
 // Parsed is a parsed statement.
 type Parsed struct {
+	// Text is the text of the statement.
+	Text      string
 	Statement Statement
 	// Params is the number of the occurrences of the parameters '$<name>'
 	// in the statement.
@@ -60,6 +62,10 @@ type Parsed struct {
 	// the order of their first occurrences in the text. A statement that the
 	// parser does not parse further has the names of its parameters too.
 	ParamNames []string
+	// Canonical is the canonical token stream of the query of a SELECT, or
+	// of the SELECT of an EXPLAIN, that ParseCanonical gives, and nil for
+	// another statement and from Parse. canonical.go says what it holds.
+	Canonical []byte
 }
 
 // Error is an error in a statement.
@@ -96,7 +102,16 @@ func (e *Error) DBError(fields ...dberr.FieldValue) *dberr.Error {
 
 // Parse parses one statement. The statement can end with ';'. The error is
 // nil or an *Error.
-func Parse(sql string) (parsed *Parsed, err *Error) {
+func Parse(sql string) (*Parsed, *Error) { return parse(sql, false) }
+
+// ParseCanonical parses one statement as Parse does, and gives a SELECT,
+// and an EXPLAIN of a SELECT, its Canonical token stream from the same
+// pass over the text.
+func ParseCanonical(sql string) (*Parsed, *Error) { return parse(sql, true) }
+
+// parse parses one statement, and records the tokens that the parser
+// consumes and the identifiers that it folds when canonical is true.
+func parse(sql string, canonical bool) (parsed *Parsed, err *Error) {
 	if len(sql) > MaxStatementBytes {
 		return nil, &Error{
 			reason:  reasons.InvalidValue,
@@ -104,7 +119,7 @@ func Parse(sql string) (parsed *Parsed, err *Error) {
 			message: fmt.Sprintf("the statement is %d bytes, which exceeds the limit of %d bytes", len(sql), MaxStatementBytes),
 		}
 	}
-	p := &parser{lex: lexer{src: sql}}
+	p := &parser{lex: lexer{src: sql}, record: canonical}
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(*Error)
@@ -127,7 +142,11 @@ func Parse(sql string) (parsed *Parsed, err *Error) {
 	if p.peek().kind != tEOF {
 		p.unexpected("the end of the statement")
 	}
-	return &Parsed{Statement: s, Params: p.params, ParamNames: p.paramNames}, nil
+	out := &Parsed{Text: sql, Statement: s, Params: p.params, ParamNames: p.paramNames}
+	if canonical {
+		out.Canonical = p.canonical(s)
+	}
+	return out, nil
 }
 
 // ParseType parses a type as a statement writes it, such as
@@ -243,15 +262,21 @@ type parser struct {
 	// inOptional is true while parsing the inside of an OPTIONAL item, where
 	// no WHERE or HAVING of a subquery permits OPTIONAL again.
 	inOptional bool
-	// folded, when non-nil, records the byte offsets of unquoted identifier
-	// tokens that the grammar interprets case-insensitively (contextual
-	// keywords, built-in type names, and built-in function names).
-	folded map[int]struct{}
+	// record is true while the parser records, in consumed, each token
+	// that it consumes, and in folds the byte offset of each unquoted
+	// identifier token that the grammar interprets case-insensitively
+	// (contextual keywords, built-in type names, and built-in function
+	// names), for the canonical token stream of a query.
+	record   bool
+	consumed []token
+	folds    []int
 }
 
+// markFold records that the grammar interprets the identifier token at the
+// offset pos case-insensitively.
 func (p *parser) markFold(pos int) {
-	if p.folded != nil {
-		p.folded[pos] = struct{}{}
+	if p.record {
+		p.folds = append(p.folds, pos)
 	}
 }
 
@@ -272,6 +297,9 @@ func (p *parser) advance() token {
 	t := p.peek()
 	p.ahead = p.ahead[:copy(p.ahead, p.ahead[1:])]
 	p.last = t.end
+	if p.record {
+		p.consumed = append(p.consumed, t)
+	}
 	return t
 }
 

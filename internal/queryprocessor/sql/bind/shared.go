@@ -24,9 +24,9 @@ import (
 // The checks are static: they depend on the definition of t alone, and not
 // on the rows.
 func (b *binder) checkTableAccess(t *catalog.Table, full string) error {
-	if _, ok := b.tenant.Get(); ok {
+	if b.scope.HasTenant {
 		switch {
-		case t.HasTenant() && t.TenantTypeID() != b.tenant.TypeID():
+		case t.HasTenant() && t.TenantTypeID() != b.scope.TenantTypeID:
 			//msgcheck:allow the message holds the names of a table and of its tenant type, which the rule allows
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TENANT KEY table %s has the tenant type %s, and the tenant of the request has another tenant type; a request with a tenant accesses only the TENANT KEY tables of its tenant type", full, tenantTypeName(t)))
 		case !t.HasTenant() && !t.Shared:
@@ -64,7 +64,7 @@ func tenantTypeName(t *catalog.Table) string {
 // table from a request with a tenant ID, while leaving reads of SHARED tables
 // inside subqueries or INSERT ... SELECT allowed.
 func (b *binder) checkTableWriteTarget(name *syntax.ObjectName) error {
-	if _, ok := b.tenant.Get(); !ok {
+	if !b.scope.HasTenant {
 		return nil
 	}
 	t, schema, err := table(name, b.catalog.Uses)

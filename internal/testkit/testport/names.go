@@ -49,6 +49,7 @@ const (
 	NullInNotNullColumn            = "null_in_not_null_column"
 	EntryKeptOnUpdate              = "entry_kept_on_update"
 	StatementIgnoresTenant         = "statement_ignores_tenant"
+	PlanCacheCrossesTenants        = "plan_cache_crosses_tenants"
 	PurgeKeepsLaterTables          = "purge_keeps_later_tables"
 	IdempotencyRecordIgnored       = "idempotency_record_ignored"
 	FlushDropsAnItem               = "flush_drops_an_item"

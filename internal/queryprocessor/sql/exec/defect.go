@@ -12,6 +12,10 @@ const (
 	// in place of the transaction time. NOW() then goes back with that
 	// clock, while the leader time does not.
 	defectNowGoesBack = "now_goes_back"
+	// defectIgnoresTenant gives the tables of a statement no tenant ID, so
+	// that a statement of a transaction with a tenant ID reads, changes, and
+	// removes the rows of every tenant.
+	defectIgnoresTenant = "statement_ignores_tenant"
 )
 
 // defectOn reports whether the defect switch name is on. It is false in the

@@ -106,12 +106,12 @@ func TestTheKeyOfARowHasTheTenantIDOfItsTenantColumn(t *testing.T) {
 					t.Errorf("%s: the value of the row %#v is %x, want %x", name, row, value, want)
 				}
 				for _, scope := range []tenant.Key{{}, id} {
-					got, err := Table{TableRef: catalog.TableRef{Def: tbl.Def, Tenant: scope}}.DecodeRow(key, value)
+					got, err := Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: scope}.DecodeRow(key, value)
 					if err != nil || !slices.EqualFunc(got, row, types.Equal) {
 						t.Errorf("%s: DecodeRow(EncodeRow(%#v)) = %#v, %v", name, row, got, err)
 					}
 				}
-				again, err := Table{TableRef: catalog.TableRef{Def: tbl.Def, Tenant: id}}.RowKey(primaryKey(tbl, row))
+				again, err := Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: id}.RowKey(primaryKey(tbl, row))
 				if err != nil || !bytes.Equal(again, key) {
 					t.Errorf("%s: RowKey of the row %#v in its tenant = %x, %v, want %x", name, row, again, err, key)
 				}
@@ -138,16 +138,16 @@ func TestEncodeChecksTheTenantIDOfTheRow(t *testing.T) {
 		// fails is the error of Encode, or the zero reason.
 		fails reasons.Error
 	}{
-		{name: "a row of the tenant of the transaction", tbl: Table{TableRef: catalog.TableRef{Def: str.Def, Tenant: a}}, row: row(types.StringValue("a"))},
+		{name: "a row of the tenant of the transaction", tbl: Table{TableRef: catalog.TableRef{Def: str.Def}, Tenant: a}, row: row(types.StringValue("a"))},
 		{name: "a row of any tenant with no tenant ID", tbl: str, row: row(types.StringValue("b"))},
-		{name: "an INT64 row of the tenant", tbl: Table{TableRef: catalog.TableRef{Def: num.Def, Tenant: seven}}, row: row(types.Int64Value(7))},
-		{name: "a row of another tenant", tbl: Table{TableRef: catalog.TableRef{Def: str.Def, Tenant: a}}, row: row(types.StringValue("b")), fails: reasons.TenantMismatch},
-		{name: "a tenant ID that begins with the tenant ID", tbl: Table{TableRef: catalog.TableRef{Def: str.Def, Tenant: a}}, row: row(types.StringValue("ab")), fails: reasons.TenantMismatch},
-		{name: "an INT64 row of another tenant", tbl: Table{TableRef: catalog.TableRef{Def: num.Def, Tenant: seven}}, row: row(types.Int64Value(70)), fails: reasons.TenantMismatch},
+		{name: "an INT64 row of the tenant", tbl: Table{TableRef: catalog.TableRef{Def: num.Def}, Tenant: seven}, row: row(types.Int64Value(7))},
+		{name: "a row of another tenant", tbl: Table{TableRef: catalog.TableRef{Def: str.Def}, Tenant: a}, row: row(types.StringValue("b")), fails: reasons.TenantMismatch},
+		{name: "a tenant ID that begins with the tenant ID", tbl: Table{TableRef: catalog.TableRef{Def: str.Def}, Tenant: a}, row: row(types.StringValue("ab")), fails: reasons.TenantMismatch},
+		{name: "an INT64 row of another tenant", tbl: Table{TableRef: catalog.TableRef{Def: num.Def}, Tenant: seven}, row: row(types.Int64Value(70)), fails: reasons.TenantMismatch},
 		{name: "an empty tenant ID", tbl: str, row: row(types.StringValue("")), fails: reasons.InvalidValue},
 		{name: "a tenant ID with a space", tbl: str, row: row(types.StringValue("a b")), fails: reasons.InvalidValue},
 		{name: "a tenant ID over the limit", tbl: str, row: row(types.StringValue(strings.Repeat("x", tenant.MaxBytes+1))), fails: reasons.InvalidValue},
-		{name: "a tenant ID that breaks the rule in a tenant", tbl: Table{TableRef: catalog.TableRef{Def: str.Def, Tenant: a}}, row: row(types.StringValue("é")), fails: reasons.InvalidValue},
+		{name: "a tenant ID that breaks the rule in a tenant", tbl: Table{TableRef: catalog.TableRef{Def: str.Def}, Tenant: a}, row: row(types.StringValue("é")), fails: reasons.InvalidValue},
 		{name: "NULL in the tenant column", tbl: str, row: row(types.Null()), fails: reasons.NotNullViolation},
 	} {
 		_, err := Encode(c.tbl, c.row)
@@ -158,7 +158,7 @@ func TestEncodeChecksTheTenantIDOfTheRow(t *testing.T) {
 			t.Errorf("%s: Encode = %v, want the row", c.name, err)
 		}
 	}
-	if _, err := Encode(Table{TableRef: catalog.TableRef{Def: accounts(t, 9).Def, Tenant: a}}, []types.Value{types.Int64Value(1), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()}); err != nil {
+	if _, err := Encode(Table{TableRef: catalog.TableRef{Def: accounts(t, 9).Def}, Tenant: a}, []types.Value{types.Int64Value(1), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()}); err != nil {
 		t.Errorf("Encode of a row of a table without a tenant column in a tenant = %v, want the row", err)
 	}
 }
@@ -325,9 +325,9 @@ func TestAScanReadsTheRowsOfTheTenantOfTheTransaction(t *testing.T) {
 		r    Range
 		want [][]types.Value
 	}{
-		{name: "the tenant a", tbl: Table{TableRef: catalog.TableRef{Def: tbl.Def, Tenant: a}}, want: [][]types.Value{row("a", 1), row("a", 2)}},
-		{name: "the tenant a, id = 1", tbl: Table{TableRef: catalog.TableRef{Def: tbl.Def, Tenant: a}}, r: one, want: [][]types.Value{row("a", 1)}},
-		{name: "a tenant with no row", tbl: Table{TableRef: catalog.TableRef{Def: tbl.Def, Tenant: tenantID(t, "c")}}},
+		{name: "the tenant a", tbl: Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: a}, want: [][]types.Value{row("a", 1), row("a", 2)}},
+		{name: "the tenant a, id = 1", tbl: Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: a}, r: one, want: [][]types.Value{row("a", 1)}},
+		{name: "a tenant with no row", tbl: Table{TableRef: catalog.TableRef{Def: tbl.Def}, Tenant: tenantID(t, "c")}},
 		{name: "every tenant", tbl: tbl, want: [][]types.Value{row("b", 1), row("a", 1), row("a", 2), row("ab", 1)}},
 		{name: "every tenant, id = 1", tbl: tbl, r: one, want: [][]types.Value{row("b", 1), row("a", 1), row("a", 2), row("ab", 1)}},
 	} {
@@ -335,7 +335,7 @@ func TestAScanReadsTheRowsOfTheTenantOfTheTransaction(t *testing.T) {
 			t.Errorf("%s: the scan reads %#v, want %#v", c.name, got, c.want)
 		}
 	}
-	if got := read(Table{TableRef: catalog.TableRef{Def: other.Def, Tenant: a}}, Range{}); len(got) != 2 {
+	if got := read(Table{TableRef: catalog.TableRef{Def: other.Def}, Tenant: a}, Range{}); len(got) != 2 {
 		t.Errorf("a scan of a table without a tenant column in the tenant a reads %d rows, want 2", len(got))
 	}
 }
@@ -379,7 +379,7 @@ func TestAKeyWithATenantIDThatNoRowHasDoesNotDecode(t *testing.T) {
 // The writes of a transaction build again with the definition of their table
 // in a later catalog, and keep the tenant of each row.
 func TestARowOfATenantBuildsAgainInItsTenant(t *testing.T) {
-	tbl := Table{TableRef: catalog.TableRef{Def: tenanted(t, 11, types.String, false).Def, Name: "public.tenanted", Tenant: tenantID(t, "a")}}
+	tbl := Table{TableRef: catalog.TableRef{Def: tenanted(t, 11, types.String, false).Def, Name: "public.tenanted"}, Tenant: tenantID(t, "a")}
 	row, err := Encode(tbl, []types.Value{types.StringValue("a"), types.Int64Value(1), types.StringValue("n")})
 	if err != nil {
 		t.Fatal(err)

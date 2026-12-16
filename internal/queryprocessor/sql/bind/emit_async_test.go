@@ -30,8 +30,8 @@ func TestEmitAsyncBindsForATargetOfAnyPartition(t *testing.T) {
 				continue
 			}
 			e := b.Statement.(*Emit)
-			if !e.Async || e.Tenant != nil || e.Stream.Tenant != (tenant.Key{}) {
-				t.Errorf("bind %q = async %v, tenant %v, target tenant %v; want async with no tenant", sql, e.Async, e.Tenant, e.Stream.Tenant)
+			if !e.Async || e.FillsTenant || e.Stream.Tenant != (tenant.Key{}) {
+				t.Errorf("bind %q = async %v, fills the tenant %v, target tenant %v; want async with no tenant", sql, e.Async, e.FillsTenant, e.Stream.Tenant)
 			}
 			if e.Stream.ID == 42 && !slices.Equal(e.Targets, []int{0}) {
 				t.Errorf("bind %q writes %v, want the column of TENANT KEY", sql, e.Targets)

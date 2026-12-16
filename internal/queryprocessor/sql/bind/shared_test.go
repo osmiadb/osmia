@@ -123,7 +123,7 @@ func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 			t.Fatalf("Parse(%q): %v", sql, perr)
 		}
 		_, err := Bind(p, Catalog{Uses: cat, Reads: cat, Snapshot: cat}, Request{
-			Tenant:    tn,
+			Scope:     ScopeOf(tn),
 			Query:     query,
 			Paginated: paginated,
 		})

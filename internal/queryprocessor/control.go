@@ -66,7 +66,7 @@ type ControlResult struct {
 //
 // Each other statement of the class fails with UNIMPLEMENTED.
 func (p *Processor) Control(ctx context.Context, sql string, params ParamMap) (ControlResult, error) {
-	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params)
+	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params, false)
 	if err != nil {
 		return ControlResult{}, err
 	}

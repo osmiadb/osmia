@@ -29,7 +29,7 @@ func unsettledPlanOf(t *testing.T, sql string, readOnly, paginated bool) (*Selec
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := newOneConsumer()
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: readOnly, ReadOnly: readOnly, Paginated: paginated})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Scope: bind.ScopeOf(tn), Query: readOnly, ReadOnly: readOnly, Paginated: paginated})
 	if err != nil {
 		return nil, err
 	}

@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Unnest is the source of the item unnest(arr) of FROM: one row for each
@@ -50,11 +49,11 @@ type EventOwner struct {
 	// Schema is the name of the namespace of the Consumer or the Queue, and
 	// Object its name. Name is the two joined by a dot.
 	Schema, Object, Name string
-	// Tenant is the tenant ID of the transaction, or the zero ID when it has
-	// none. Every is true when the statement reads the events of every
-	// tenant: a CROSS TENANT query.
-	Tenant tenant.Key
-	Every  bool
+	// Every is true when the statement reads the events of every tenant: a
+	// CROSS TENANT query. Otherwise the statement reads the events of the
+	// tenant of its transaction, which its run gives, or the events with no
+	// tenant for a transaction without one.
+	Every bool
 	// As is the name of the item of FROM: the name that AS gives, or else
 	// the name of the Consumer or the Queue. It is empty for the DLQ that a
 	// REDRIVE or a DELETE FROM dead_letters() takes from.
@@ -655,7 +654,6 @@ func (b *binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, erro
 		Schema:       nsName,
 		Object:       name.Name.Name,
 		Name:         full,
-		Tenant:       b.tenant,
 		Every:        b.cross,
 		EventsSchema: eventsSchema,
 		EventsObject: eventsObject,

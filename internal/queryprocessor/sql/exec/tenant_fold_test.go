@@ -33,7 +33,7 @@ func foldOf(t *testing.T, where string) *plan.TenantFold {
 		t.Fatal(perr)
 	}
 	c := oneTable{t: tbl}
-	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tenantKey(t, "x")})
+	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Scope: bind.ScopeOf(tenantKey(t, "x"))})
 	if err != nil {
 		t.Fatal(err)
 	}

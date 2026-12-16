@@ -1140,6 +1140,13 @@ func (t *Tx) Catalog() catalog.Reader {
 	return t.SnapshotCatalog()
 }
 
+// CatalogVersion returns the catalog version of the snapshot of t.
+func (t *Tx) CatalogVersion() logentry.LSN { return t.snapshot.Catalog().Version() }
+
+// WroteCatalog reports whether t wrote a key of the catalog. Its statements
+// then read the catalog of the writes of t, which no catalog version names.
+func (t *Tx) WroteCatalog() bool { return t.wroteCatalog }
+
 // SnapshotCatalog returns the catalog at the snapshot of t, without the
 // writes of t: the decoded catalog of the catalog version of the snapshot.
 // Its reads are not reads of t. They fail with the failure of t, as Lookup

@@ -47,6 +47,13 @@ func newTenantEventsCatalog(t *testing.T) eventsCatalog {
 func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n uint64, state func(seq uint64) keyspace.ConsumerDeliveryState, due func(seq uint64) int64) *unsettledPageTxn {
 	t.Helper()
 	tx := &unsettledPageTxn{pageTestTxn: newPageTestTxn(c), events: map[uint64][]byte{}}
+	if id, ok := kt.ID(); ok {
+		tn, err := tenant.Parse(kt.TypeID(), id, "the tenant")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.tenant = tn
+	}
 	put := func(key []byte, err error, value []byte) {
 		t.Helper()
 		if err != nil {
@@ -95,11 +102,11 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n ui
 // the tenant ID tn.
 func compileUnsettledPage(t *testing.T, c eventsCatalog, tn tenant.Key, sql string) (plan.Plan, [32]byte) {
 	t.Helper()
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: true, Paginated: true, ReadOnly: true})
+	bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Scope: bind.ScopeOf(tn), Query: true, Paginated: true, ReadOnly: true})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
@@ -107,7 +114,7 @@ func compileUnsettledPage(t *testing.T, c eventsCatalog, tn tenant.Key, sql stri
 	if s, ok := p.(*plan.Select); !ok || s.Page == nil || s.Page.Unsettled == nil || s.Page.KeyOrder == plan.NoKeyOrder {
 		t.Fatalf("the plan of %q reads no page of the unsettled events in the order of the keys", sql)
 	}
-	return p, QueryFingerprint(sql, parsed, nil, tn)
+	return p, QueryFingerprint(parsed, nil, tn)
 }
 
 // A page of unsettled_events() in the order of the keys ends at its scan

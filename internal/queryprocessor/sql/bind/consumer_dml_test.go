@@ -62,7 +62,7 @@ func bindSettleSQL(t *testing.T, sql string, tn tenant.Key) (Bound, error) {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := newEventTargets(t)
-	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn})
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Scope: ScopeOf(tn)})
 }
 
 // ACK, NAK, DEFER, and TERM bind their target, their receipt and REASON as
@@ -284,7 +284,7 @@ func bindDLQSQL(t *testing.T, sql string, tn tenant.Key) (Bound, error) {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
 	c := dlqTargets(t)
-	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn})
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Scope: ScopeOf(tn)})
 }
 
 // INSERT INTO dead_letters() writes the columns of the events and the eight

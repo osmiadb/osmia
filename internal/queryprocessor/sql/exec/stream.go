@@ -42,14 +42,14 @@ func init() { register((*run).streamScan) }
 func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, out emit) error {
 	var fenced access.FencedSet
 	if n.Stream.Every {
-		every, kt, _ := streamTenant(n, left, env)
+		every, kt, _ := streamTenant(n, r.tx.Tenant(), left, env)
 		var ok bool
 		var err error
 		if fenced, ok, err = r.eventTenants(n.Stream.Events, n.Tenants, left, env, every, kt); err != nil || !ok {
 			return err
 		}
 	}
-	rng, ok, err := streamRange(n, left, env)
+	rng, ok, err := streamRange(n, r.tx.Tenant(), left, env)
 	if err != nil || !ok {
 		return err
 	}
@@ -75,20 +75,20 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 // the source of the reads.
 func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
 	if n.Scheduled {
-		return access.ScanScheduled(r.tx, n, r.acct, n.Stream.StreamRef, rng, fn)
+		return access.ScanScheduled(r.tx, n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
 	}
-	return access.ScanStream(r.tx, n, r.acct, n.Stream.StreamRef, rng, fn)
+	return access.ScanStream(r.tx, n, r.acct, r.stream(n.Stream.StreamRef), rng, fn)
 }
 
 // streamRange returns the range that the scan n reads for the row left, in
-// the environment env. ok is false when no event can be in the range. A
+// the environment env, in a transaction of the tenant tn. ok is false when no event can be in the range. A
 // value of the column of TENANT KEY that is NULL, or that no tenant has,
 // leaves no event, and one whose evaluation fails narrows nothing: the
 // statement then evaluates its term on each event. So does a key of a read
 // by name or by event ID whose evaluation fails or whose value has another
 // type than its column.
-func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng access.StreamRange, ok bool, err error) {
-	every, kt, ok := streamTenant(n, left, env)
+func streamRange(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bind.Env) (rng access.StreamRange, ok bool, err error) {
+	every, kt, ok := streamTenant(n, tn, left, env)
 	switch {
 	case !ok:
 		return rng, false, nil
@@ -142,9 +142,10 @@ func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng acc
 }
 
 // streamTenant returns the tenant whose events the scan n reads for the
-// row left, or every true for a read of every tenant, as ownerTenant says.
-// A Stream with no tenant gives no tenant.
-func streamTenant(n *plan.StreamScan, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
+// row left in a transaction of the tenant tn, or every true for a read of
+// every tenant, as ownerTenant says. A transaction with no tenant gives no
+// tenant.
+func streamTenant(n *plan.StreamScan, tn tenant.Key, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
 	s := n.Stream
 	switch {
 	case s.Every && n.Tenant != nil:
@@ -156,17 +157,17 @@ func streamTenant(n *plan.StreamScan, left []types.Value, env *bind.Env) (every 
 			return false, keyspace.Tenant{}, false
 		}
 		typeID := uint64(s.Events.TenantType)
-		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
+		key, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
-		id, _ := tn.Get()
+		id, _ := key.Get()
 		return false, keyspace.ForTenant(typeID, id), true
 	case s.Every:
 		return true, keyspace.Tenant{}, true
 	}
-	if id, has := s.Tenant.Get(); has {
-		return false, keyspace.ForTenant(s.Tenant.TypeID(), id), true
+	if id, has := tn.Get(); has {
+		return false, keyspace.ForTenant(tn.TypeID(), id), true
 	}
 	return false, keyspace.Tenant{}, true
 }
@@ -256,7 +257,7 @@ func (r *run) createQueue(p *plan.CreateQueue) (Result, error) {
 // is gone.
 func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 	r.tx.UseQueue(p.ID, p.Schema, p.Object)
-	r.tx.TruncateQueue(p.ID, p.Name, p.Tenant)
+	r.tx.TruncateQueue(p.ID, p.Name, r.tx.Tenant())
 	access.WroteQueue(r.tx, p.ID, p.Name)
 	return Result{}, nil
 }
@@ -268,7 +269,7 @@ func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
 func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
 	r.tx.UseStream(s.ID, s.Schema, s.Object)
-	r.tx.TruncateStream(s.ID, s.Name, s.Tenant)
+	r.tx.TruncateStream(s.ID, s.Name, r.tx.Tenant())
 	access.WroteStream(r.tx, s.StreamRef)
 	return Result{}, nil
 }
@@ -308,6 +309,9 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	}
 	s := p.Stream
 	useEvents(r.tx, s)
+	if err := r.fillTenant(p.Table, p.FillsTenant); err != nil {
+		return Result{}, err
+	}
 	first := r.tx.Emits()
 	var ret *eventReturning
 	if p.Items != nil {
@@ -325,7 +329,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 				return nil, false, err
 			}
 		}
-		done, err := EmitEvent(r.tx, r.lead, s.StreamRef, e, v)
+		done, err := EmitEvent(r.tx, r.lead, r.stream(s.StreamRef), e, v)
 		if err != nil || done.Ignored {
 			return nil, false, err
 		}
@@ -559,7 +563,7 @@ func evalRow(exprs []*bind.Expr, row []types.Value, env *bind.Env) ([]types.Valu
 // KEY or NAMED leaves the event without an ordering key or a name, and
 // ON CONFLICT does nothing for an event without a name.
 func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
-	e, at, err := eventParts(p, row, env)
+	e, at, err := eventParts(p, r.tenantFill, row, env)
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
@@ -598,7 +602,7 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 	if p.Named {
 		name = next()
 	}
-	ev, err := access.NewEvent(p.Stream.StreamRef, e, r.lead.NewV7())
+	ev, err := access.NewEvent(r.stream(p.Stream.StreamRef), e, r.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
@@ -617,11 +621,11 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 // event does for an EMIT. The column of TENANT KEY of the event names its
 // receiver.
 func (r *run) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, keyspace.Tenant, error) {
-	e, _, err := eventParts(p, row, env)
+	e, _, err := eventParts(p, r.tenantFill, row, env)
 	if err != nil {
 		return logentry.StreamEvent{}, keyspace.Tenant{}, err
 	}
-	ev, dst, err := access.NewOutboxEvent(p.Stream.StreamRef, e, r.lead.NewV7())
+	ev, dst, err := access.NewOutboxEvent(r.stream(p.Stream.StreamRef), e, r.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, keyspace.Tenant{}, err
 	}
@@ -633,21 +637,18 @@ func (r *run) outboxEvent(p *plan.Emit, row []types.Value, env *bind.Env) (logen
 
 // eventParts returns the values of the columns, the ordering key, and the
 // headers of the event of the EMIT p that the row row gives, and the
-// position in row of the next part of the event.
-func eventParts(p *plan.Emit, row []types.Value, env *bind.Env) (access.Event, int, error) {
+// position in row of the next part of the event. fill is the value of the
+// tenant column when p fills it.
+func eventParts(p *plan.Emit, fill types.Value, row []types.Value, env *bind.Env) (access.Event, int, error) {
 	s := p.Stream
 	values := make([]types.Value, len(s.Events.Columns))
 	for i := range values {
 		values[i] = types.Null()
 	}
 	written := len(p.Targets)
-	if p.Tenant != nil {
+	if p.FillsTenant {
 		written--
-		v, err := p.Tenant.Eval(nil, env)
-		if err != nil {
-			return access.Event{}, 0, err
-		}
-		values[p.Targets[written]] = v
+		values[p.Targets[written]] = fill
 	}
 	for j := range written {
 		values[p.Targets[j]] = row[j]

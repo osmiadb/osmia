@@ -40,7 +40,8 @@ func fencedColWorld(t *testing.T) (*pageTestTxn, *colTestTxn) {
 	kv := newPageTestTxn(oneTable{t: tbl})
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	insert := func(id string, first, n int64) access.Table {
-		at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t", Tenant: tenantKey(t, id)})
+		at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+		at.Tenant = tenantKey(t, id)
 		for i := range n {
 			row, err := access.Encode(at, []types.Value{types.StringValue(id), types.Int64Value(first + i), types.Int64Value((first + i) % 7)})
 			if err != nil {

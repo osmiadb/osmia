@@ -92,7 +92,7 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 // query that reads a view, which takes no EXCLUDING FENCED, as systemView
 // checks. Each correlated subquery of the query obeys checkCorrelated.
 func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
-	_, tenanted := b.tenant.Get()
+	tenanted := b.scope.HasTenant
 	switch {
 	case !b.query:
 		return nil, dberr.New(reasons.InvalidRequest, "a transaction cannot run a CROSS TENANT query; send it with Query")

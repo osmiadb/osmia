@@ -54,7 +54,8 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		return fmt.Errorf("build the rows of the table %d again: the rows are of the type %T, which package access does not build", def.ID, r)
 	}
 	old := rw.t.Def
-	t := Prepare(catalog.TableRef{Def: def, Name: rw.t.Name, Tenant: rw.t.Tenant})
+	t := Prepare(catalog.TableRef{Def: def, Name: rw.t.Name})
+	t.Tenant = rw.t.Tenant
 	removed := map[string]*Row{}
 	for _, ch := range changes {
 		value, found, err := before(ch.Key)

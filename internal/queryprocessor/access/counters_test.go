@@ -39,7 +39,7 @@ func TestTheMarkOfACounterWritesTheValueOfTheCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbl := Table{TableRef: catalog.TableRef{Def: def, Name: "public.notes", Tenant: ta}}
+	tbl := Table{TableRef: catalog.TableRef{Def: def, Name: "public.notes"}, Tenant: ta}
 	row := []types.Value{types.StringValue("a"), types.Null()}
 	m, err := Counter(tbl, def.Columns[1], row)
 	if err != nil {

@@ -1290,14 +1290,11 @@ func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 	return def, nil
 }
 
-// pathTable returns the table def, the target of a path, with the tenant ID
-// of the transaction, as useTable gives a table that a statement names.
+// pathTable returns the table def, the target of a path, in the
+// TenantScope of the request, as useTable gives a table that a statement
+// names.
 func (b *binder) pathTable(def *catalog.Table, schema, object string) Table {
-	tn := b.tenant
-	if defectOn(defectIgnoresTenant) {
-		tn = tenant.Key{}
-	}
-	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, Tenant: tn}, Schema: schema, Object: object, As: object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,

@@ -316,7 +316,7 @@ func makePageTestTable(t *testing.T) *catalog.Table {
 
 func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []types.Value) (plan.Plan, [32]byte) {
 	t.Helper()
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
@@ -326,7 +326,7 @@ func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []typ
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, paramSlots(params), tenant.Key{})
+	fp := QueryFingerprint(parsed, paramSlots(params), tenant.Key{})
 	return p, fp
 }
 
@@ -345,7 +345,7 @@ func makeAllTypesOrder(t *testing.T, ts []types.Type) []bind.SortKey {
 		t.Fatal(err)
 	}
 	sql := "SELECT c0 FROM t ORDER BY " + strings.Join(names, ", ")
-	parsed, perr := syntax.Parse(sql)
+	parsed, perr := syntax.ParseCanonical(sql)
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -511,7 +511,7 @@ func TestPageTokenRoundTripAllOrderedTypes(t *testing.T) {
 func TestQueryFingerprintNormalization(t *testing.T) {
 	fpOf := func(sql string, params []types.Value, hasTenant bool, tid string) [32]byte {
 		t.Helper()
-		parsed, perr := syntax.Parse(sql)
+		parsed, perr := syntax.ParseCanonical(sql)
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
@@ -523,7 +523,7 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return QueryFingerprint(sql, parsed, paramSlots(params), tn)
+		return QueryFingerprint(parsed, paramSlots(params), tn)
 	}
 
 	base := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, true, "t1")

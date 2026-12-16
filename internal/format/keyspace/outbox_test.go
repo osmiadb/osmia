@@ -616,6 +616,9 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 	}
 	f.Add(outboxPayloadWithHeaderField())
 	f.Add(outboxPayloadOfEmptyHeaders())
+	// Empty caused_by entries of 2 bytes each, at a count where the growth
+	// of the slice in proto.Unmarshal allocates the most for each byte.
+	f.Add(bytes.Repeat([]byte{0x42, 0x00}, 17750))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		n := len(data)
 		{
@@ -679,7 +682,9 @@ func FuzzDecodeOutboxValues(f *testing.F) {
 		{
 			var p keyspace.OutboxPayload
 			var err error
-			fuzzcheck.AllocPerByte(t, n, 64, func() { p, err = keyspace.DecodeOutboxPayload(data) })
+			// An entry of a repeated field can take 2 bytes, and
+			// proto.Unmarshal allocates for each growth of its slice.
+			fuzzcheck.AllocPerByte(t, n, 128, func() { p, err = keyspace.DecodeOutboxPayload(data) })
 			if err == nil {
 				checkStableOutboxValue(t, "payload of EMIT ASYNC INTO", p, keyspace.EncodeOutboxPayload, keyspace.DecodeOutboxPayload)
 			}

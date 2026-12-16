@@ -98,10 +98,25 @@ func (h *obHistory) must(key []byte, err error) []byte {
 // hour returns the hour of the next commit.
 func (h *obHistory) hour() uint64 { return uint64(h.at+1) / keyspace.MicrosPerHour }
 
-// emit commits n events of the group g on shard, which settled causedBy.
+// emit commits n events of the group g on shard at the next time, which
+// settled causedBy.
 func (h *obHistory) emit(shard string, g keyspace.OutboxGroup, n uint32) []*obEvent {
+	return h.emitAt(shard, h.at+1, g, n)
+}
+
+// emitAt commits n events of the group g on shard at the time at.
+func (h *obHistory) emitAt(shard string, at int64, g keyspace.OutboxGroup, n uint32) []*obEvent {
 	h.t.Helper()
-	at, hour, local := h.at+1, h.hour(), h.local[shard]+1
+	evs, muts := h.emitMuts(shard, at, g, n)
+	h.commitAt(shard, at, muts)
+	return evs
+}
+
+// emitMuts returns n events of the group g that the next entry on shard
+// emits at the time at, and their writes.
+func (h *obHistory) emitMuts(shard string, at int64, g keyspace.OutboxGroup, n uint32) ([]*obEvent, []logentry.Mutation) {
+	h.t.Helper()
+	hour, local := uint64(at)/keyspace.MicrosPerHour, h.local[shard]+1
 	var (
 		evs  []*obEvent
 		muts []logentry.Mutation
@@ -129,8 +144,7 @@ func (h *obHistory) emit(shard string, g keyspace.OutboxGroup, n uint32) []*obEv
 		muts = append(muts, logentry.TablePut{Key: h.must(keyspace.OutboxGroupAgeKey(at, g))})
 	}
 	h.emitted[g.Src] = append(h.emitted[g.Src], hour)
-	h.commit(shard, muts)
-	return evs
+	return evs, muts
 }
 
 // deliver commits the stores of evs on shard at the next time.
@@ -141,25 +155,32 @@ func (h *obHistory) deliverAt(shard string, at int64, evs ...*obEvent) {
 	h.t.Helper()
 	var muts []logentry.Mutation
 	for _, ev := range evs {
-		h.seq++
-		se := logentry.StreamEvent{EventID: ev.id, Seq: h.seq, EmittedAt: ev.at, VisibleAt: at, CausedBy: ev.causedBy, Payload: []byte{1}}
-		if h.defect == "causedBy" {
-			se.CausedBy = nil
-		}
-		if id, ok := ev.g.Dst.ID(); ok {
-			se.HasTenant, se.TenantTypeID, se.Tenant = true, ev.g.Dst.TypeID(), id
-		}
-		data, err := logentry.EncodeStreamEvent(se)
-		if err != nil {
-			h.t.Fatal(err)
-		}
 		muts = append(muts,
-			logentry.StreamAppend{Stream: logentry.StreamID(ev.g.Target), Position: h.seq, Events: [][]byte{data}},
+			h.appendMut(at, ev),
 			logentry.TablePut{Key: h.must(keyspace.InboxDedupEventKey(ev.g.Dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(at)},
 		)
 		ev.storedAt = at
 	}
 	h.commitAt(shard, at, muts)
+}
+
+// appendMut returns the append of ev to its target by an entry at the time
+// at.
+func (h *obHistory) appendMut(at int64, ev *obEvent) logentry.StreamAppend {
+	h.t.Helper()
+	h.seq++
+	se := logentry.StreamEvent{EventID: ev.id, Seq: h.seq, EmittedAt: ev.at, VisibleAt: at, CausedBy: ev.causedBy, Payload: []byte{1}}
+	if h.defect == "causedBy" {
+		se.CausedBy = nil
+	}
+	if id, ok := ev.g.Dst.ID(); ok {
+		se.HasTenant, se.TenantTypeID, se.Tenant = true, ev.g.Dst.TypeID(), id
+	}
+	data, err := logentry.EncodeStreamEvent(se)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return logentry.StreamAppend{Stream: logentry.StreamID(ev.g.Target), Position: h.seq, Events: [][]byte{data}}
 }
 
 // ack commits on shard the removal of evs after the stores of the events
@@ -231,6 +252,13 @@ func (h *obHistory) sweepRetired(shard string) {
 // payloads of the last hour of the tenant.
 func (h *obHistory) purge(shard string, tenant keyspace.Tenant, force bool, omit string) {
 	h.t.Helper()
+	h.commit(shard, h.purgeMuts(shard, tenant, omit), outboxPurge{tenant: tenant, force: force})
+}
+
+// purgeMuts returns the deletions of a PURGE TENANT of tenant on shard, as
+// purge does.
+func (h *obHistory) purgeMuts(shard string, tenant keyspace.Tenant, omit string) []logentry.Mutation {
+	h.t.Helper()
 	var muts []logentry.Mutation
 	ranges := []func() (keyspace.Span, error){
 		func() (keyspace.Span, error) { return keyspace.OutboxSenderMetaSpan(tenant.Scope()) },
@@ -261,17 +289,24 @@ func (h *obHistory) purge(shard string, tenant keyspace.Tenant, force bool, omit
 			}
 		}
 	}
-	h.commit(shard, muts, outboxPurge{tenant: tenant, force: force})
+	return muts
 }
 
-// fence commits on shard a fence of tenant, or its removal.
+// fence commits on shard a fence of tenant, or its removal, at the next
+// time.
 func (h *obHistory) fence(shard string, tenant keyspace.Tenant, fenced bool) {
+	h.fenceAt(shard, h.at+1, tenant, fenced)
+}
+
+// fenceAt commits on shard a fence of tenant, or its removal, at the time
+// at.
+func (h *obHistory) fenceAt(shard string, at int64, tenant keyspace.Tenant, fenced bool) {
 	key := h.must(keyspace.TenantFenceKey(tenant))
 	if !fenced {
-		h.commit(shard, []logentry.Mutation{logentry.TableDelete{Key: key}})
+		h.commitAt(shard, at, []logentry.Mutation{logentry.TableDelete{Key: key}})
 		return
 	}
-	h.commit(shard, []logentry.Mutation{logentry.TablePut{Key: key, Value: keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{1}, FencedAtMicros: h.at + 1})}})
+	h.commitAt(shard, at, []logentry.Mutation{logentry.TablePut{Key: key, Value: keyspace.EncodeTenantFence(keyspace.TenantFence{FenceID: [16]byte{1}, FencedAtMicros: at})}})
 }
 
 // pause commits on Meta the state of the outbox paused.
@@ -399,8 +434,11 @@ func outboxHistory(t *testing.T, defect string) []history.Violation {
 
 	// DROP OUTBOX FROM a ON the target of gAG discards e8.
 	e8 := h.emit(obShardA, gAG, 1)[0]
-	h.c.drops = append(h.c.drops, outboxDrop{tenant: obA, target: gAG.Target})
+	h.c.drops = append(h.c.drops, outboxDrop{tenant: obA, target: gAG.Target, start: h.at + 1, end: h.at + 1})
 	h.discard(obShardA, e8)
+	if defect == "lostAfterDrop" {
+		h.discard(obShardA, h.emit(obShardA, gAG, 1)[0])
+	}
 	// The target of e9 is dropped.
 	e9 := h.emit(obShardA, keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 300}, 1)[0]
 	h.commit(shardmap.MetaID, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(300)}})
@@ -457,6 +495,7 @@ func TestTheChecksOfTheOutboxReportEachViolation(t *testing.T) {
 	}{
 		{"duplicate", "EV-11", "stored it before with no PURGE TENANT"},
 		{"lost", "EV-11", "the event is lost"},
+		{"lostAfterDrop", "EV-11", "the event is lost"},
 		{"ackUnstored", "EV-11", "as stored, and no receiver stored it"},
 		{"order", "EV-11", "after the event at the position"},
 		{"early", "EV-11", "which is not after its emitted_at"},
@@ -500,4 +539,137 @@ func TestTheChecksOfTheOutboxSkipAnEntryWithoutTheOutbox(t *testing.T) {
 	if len(c.shards) != 0 || len(c.finish()) != 0 {
 		t.Fatalf("an entry without the outbox left the shards %v", c.shards)
 	}
+}
+
+// obWant fails t unless vs has a violation of invariant with want in its
+// message, or, when invariant is empty, unless vs is empty.
+func obWant(t *testing.T, vs []history.Violation, invariant, want string) {
+	t.Helper()
+	if invariant == "" {
+		if len(vs) > 0 {
+			t.Fatalf("the checks of the outbox found violations in a run that keeps their rules: %v", vs)
+		}
+		return
+	}
+	if !slices.ContainsFunc(vs, func(v history.Violation) bool {
+		return v.Invariant == invariant && strings.Contains(v.Message, want)
+	}) {
+		t.Fatalf("the checks of the outbox found %v, want a violation of %s with %q", vs, invariant, want)
+	}
+}
+
+// A transaction may run PURGE TENANT FORCE and then EMIT ASYNC INTO for the
+// tenant: its entry writes the keys of the new event after the ranges of
+// the purge, and they stay. A key that the tenant had before the entry and
+// that no range of the purge deletes is still left.
+func TestTheChecksOfTheOutboxKeepTheEventsThatATransactionEmitsAfterItsPurgeTenant(t *testing.T) {
+	for _, c := range []struct {
+		name, omit, invariant, want string
+	}{
+		{"emitAfterPurge", "", "", ""},
+		{"keyBeforePurgeLeft", "lastHour", "TN-2", "the shard holds 1 keys of the outbox of the tenant"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newObHistory(t, "")
+			g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+			h.emit(obShardA, g, 1)
+			at := h.at + 1
+			muts := h.purgeMuts(obShardA, obA, c.omit)
+			evs, emits := h.emitMuts(obShardA, at, g, 1)
+			h.commitAt(obShardA, at, slices.Concat(muts, emits), outboxPurge{tenant: obA, force: true})
+			h.deliver(obShardB, evs...)
+			h.ack(obShardA, obB, evs)
+			obWant(t, h.c.finish(), c.invariant, c.want)
+		})
+	}
+}
+
+// The sender may commit the discard of an event after the drop of its
+// target before the entry of Meta that drops it in the commit order, when
+// its catalog is older: the discard is allowed when its commit time is at
+// or after the commit time of the drop, and the event is lost when the
+// discard commits before the drop.
+func TestTheChecksOfTheOutboxAllowADiscardOfADroppedTargetByTheCommitTimes(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		after     int64
+		invariant string
+	}{
+		{"afterDrop", 1, ""},
+		{"atDrop", 0, ""},
+		{"beforeDrop", -1, "EV-11"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newObHistory(t, "")
+			ev := h.emit(obShardA, keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 300}, 1)[0]
+			dropAt := h.at + 2
+			h.ackAt(obShardA, dropAt+c.after, obG, nil, ev)
+			h.commitAt(shardmap.MetaID, dropAt, []logentry.Mutation{logentry.TableDelete{Key: catalog.DescriptorKey(300)}})
+			obWant(t, h.c.finish(), c.invariant, "the event is lost")
+		})
+	}
+}
+
+// Whether the sender was fenced at the emit of an event follows the order
+// of the entries of its shard, also when a fence and the emit have one
+// commit time: an emit before the fence is not fenced, and an emit after
+// it is.
+func TestTheChecksOfTheOutboxOrderAFenceAndAnEmitOfOneCommitTimeByTheShard(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		fenceLast bool
+		invariant string
+	}{
+		{"emitThenFence", true, ""},
+		{"fenceThenEmit", false, "TN-4"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newObHistory(t, "")
+			g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+			at := h.at + 1
+			if !c.fenceLast {
+				h.fenceAt(obShardA, at, obA, true)
+			}
+			ev := h.emitAt(obShardA, at, g, 1)[0]
+			if c.fenceLast {
+				h.fenceAt(obShardA, at, obA, true)
+			}
+			h.deliverAt(obShardB, at+1, ev)
+			obWant(t, h.c.finish(), c.invariant, "which was fenced from its emit")
+		})
+	}
+}
+
+// A receiver that appends an emitted event without the record of its
+// store, or appends it twice in one entry, stores it more than once.
+func TestTheChecksOfTheOutboxReportAnAppendOfAnEventWithoutItsRecord(t *testing.T) {
+	g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+	t.Run("appendWithoutRecord", func(t *testing.T) {
+		h := newObHistory(t, "")
+		ev := h.emit(obShardA, g, 1)[0]
+		h.deliver(obShardB, ev)
+		at := h.at + 1
+		h.commitAt(obShardB, at, []logentry.Mutation{h.appendMut(at, ev)})
+		obWant(t, h.c.finish(), "EV-11", "records no store of it")
+	})
+	t.Run("appendTwiceInOneEntry", func(t *testing.T) {
+		h := newObHistory(t, "")
+		ev := h.emit(obShardA, g, 1)[0]
+		at := h.at + 1
+		h.commitAt(obShardB, at, []logentry.Mutation{
+			h.appendMut(at, ev), h.appendMut(at, ev),
+			logentry.TablePut{Key: h.must(keyspace.InboxDedupEventKey(g.Dst, ev.id)), Value: keyspace.EncodeDedupCommittedAt(at)},
+		})
+		obWant(t, h.c.finish(), "EV-11", "of EMIT ASYNC INTO twice")
+	})
+}
+
+// A PURGE TENANT without FORCE removes no event that the sender has not
+// acknowledged, also when its receiver stored it.
+func TestTheChecksOfTheOutboxReportAnUnforcedPurgeOfAStoredEventBeforeItsAck(t *testing.T) {
+	h := newObHistory(t, "")
+	ev := h.emit(obShardA, keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}, 1)[0]
+	h.deliver(obShardB, ev)
+	h.purge(obShardA, obA, false, "")
+	obWant(t, h.c.finish(), "TN-2", "in a PURGE TENANT without FORCE of the sender, which did not acknowledge its store")
 }

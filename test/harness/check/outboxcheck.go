@@ -29,46 +29,52 @@ import (
 // (PAUSE OUTBOX) with each entry of a Data Shard. The order of the entries of
 // two Data Shards is not the order of their commits, so the checks compare
 // those by their commit times: the shards of one node take their commit
-// times from one clock, in the order of their decisions. The checks that
-// need both the sender and the receiver of an event run after the last
-// entry (finish).
+// times from one clock, in the order of their decisions. The entries of the
+// shard of a tenant keep the order of its fence and of its events, so the
+// checks read whether a tenant was fenced at an entry of its shard in the
+// order of the entries of that shard. The checks that need both the sender
+// and the receiver of an event run after the last entry (finish).
 //
 // An event is emitted by the entry that writes its outbox_meta key of the
 // order of its group (OutboxEntryKind) and its outbox_payload key. It is
 // stored by the entry that writes its inbox_dedup key and appends it to its
-// target. It is acknowledged by the entry that deletes its outbox_meta key
-// and writes the IDs of the stored events in a key of the kind
-// OutboxPendingRetire. Its record of the store is retired by the entry
-// that deletes its inbox_dedup key and writes its retired_dedup key.
+// target: an entry that appends an emitted event without that key, or
+// appends one event twice, stores it without its record. It is acknowledged
+// by the entry that deletes its outbox_meta key and writes the IDs of the
+// stored events in a key of the kind OutboxPendingRetire. Its record of the
+// store is retired by the entry that deletes its inbox_dedup key and writes
+// its retired_dedup key.
 //
-//   - EV-11: each stored event was emitted by a committed entry: an event of
-//     a transaction that rolled back is not stored. The store keeps the
-//     event ID, the emitted_at, and the caused_by of the emit, has the
-//     tenant of the receiver and the target of the group, and is visible at
-//     its commit time T3, after the commit time T1 of the emit, which is its
-//     emitted_at. A receiver stores an event once, unless a PURGE TENANT of
-//     the receiver comes between the stores. The stores of one group
-//     (sender, receiver, target) are in the order of their positions, which
-//     is the commit order of the sender. No receiver stores an event while
-//     PAUSE OUTBOX holds the outbox at its catalog version. The ack of a
-//     stored event is at a commit time T4 after each of its stores, and
-//     the retirement of the record of a store comes after the ack. An event
-//     that the sender removes and that no receiver stored is discarded by a
-//     PURGE TENANT FORCE of the sender in the same entry, by DROP OUTBOX, by
-//     a cutoff of DROP OUTBOX TO that the receiver recorded before, or after
-//     its target was dropped: otherwise it is lost. No entry deletes the payload of an event that the outbox
-//     of the sender still holds, the record of a store without its
-//     retirement or a PURGE TENANT of the receiver, or a retired record
-//     before two hours after the ack.
+//   - EV-11: each stored event was emitted by a committed entry: an event of a
+//     transaction that rolled back is not stored. The store keeps the event
+//     ID, the emitted_at, and the caused_by of the emit, has the tenant of the
+//     receiver and the target of the group, and is visible at its commit time
+//     T3, after the commit time T1 of the emit, which is its emitted_at. A
+//     receiver stores an event once, unless a PURGE TENANT of the receiver
+//     comes between the stores. The stores of one group (sender, receiver,
+//     target) are in the order of their positions, which is the commit order
+//     of the sender. No receiver stores an event while PAUSE OUTBOX holds the
+//     outbox at its catalog version. The ack of a stored event is at a commit
+//     time T4 after each of its stores, and the retirement of the record of a
+//     store comes after the ack. An event that the sender removes and that no
+//     receiver stored is discarded by a PURGE TENANT FORCE of the sender in
+//     the same entry, by DROP OUTBOX while the request runs, by a cutoff of
+//     DROP OUTBOX TO that the receiver recorded before, or at or after the
+//     commit time of the drop of its target: otherwise it is lost. No entry
+//     deletes the payload of an event that the outbox of the sender still
+//     holds, the record of a store without its retirement or a PURGE TENANT of
+//     the receiver, or a retired record before two hours after the ack.
 //   - TN-4: no receiver stores an event of a receiver that is fenced, or of
 //     a sender that was fenced from the emit up to the store.
 //   - TN-2: a PURGE TENANT deletes in its entry the range of the sender keys
 //     of the tenant in outbox_meta, the range of its inbox_dedup keys, and
 //     the range of each hour of outbox_payload and retired_dedup that holds
 //     its keys, and leaves no key of the tenant in them, nor a key of a
-//     group of the tenant among the keys of the delivery of the shard. A
-//     PURGE TENANT without FORCE removes no event of the tenant that its
-//     receiver has not stored. No receiver stores an event of the tenant
+//     group of the tenant among the keys of the delivery of the shard,
+//     except the keys that the entry writes after those ranges, which a
+//     later statement of its transaction (EMIT ASYNC INTO) wrote. A PURGE
+//     TENANT without FORCE removes no event of the tenant that its sender
+//     has not acknowledged. No receiver stores an event of the tenant
 //     emitted before a PURGE TENANT after the commit time of the purge.
 //   - SE-8: when the history says that the background work of the node had
 //     ended at a time (settled), the outbox_payload key of each removed
@@ -112,11 +118,13 @@ type outboxPurge struct {
 
 // outboxDrop is a DROP OUTBOX of a run: FROM the sender tenant, or TO the
 // receiver tenant when to is true, of the events to target, or to every
-// target for 0.
+// target for 0. It discards the events that the senders remove at the
+// commit times from start up to end, which hold the request.
 type outboxDrop struct {
-	to     bool
-	tenant keyspace.Tenant
-	target uint64
+	to         bool
+	tenant     keyspace.Tenant
+	target     uint64
+	start, end int64
 }
 
 // outboxEntryOf returns what the checks of the outbox read of the committed
@@ -376,11 +384,23 @@ type outboxPurgeAt struct {
 	at    int64
 }
 
-// fenceChange is a change of the fence of a tenant: the commit time of its
-// entry, and whether the tenant has a fence after it.
+// fenceChange is a change of the fence of a tenant: the LSN, the shard, and
+// the commit time of its entry, and whether the tenant has a fence after it.
 type fenceChange struct {
+	lsn    logentry.LSN
+	shard  string
 	at     int64
 	fenced bool
+}
+
+// upTo reports whether the change c comes before the entry at lsn on shard,
+// at the commit time at, or is that entry: in the order of the entries of
+// the shard, or by the commit times for a change on another shard.
+func (c fenceChange) upTo(shard string, lsn logentry.LSN, at int64) bool {
+	if c.shard == shard {
+		return c.lsn <= lsn
+	}
+	return c.at <= at
 }
 
 // outboxChecker holds what the checks of the outbox read so far.
@@ -400,13 +420,15 @@ type outboxChecker struct {
 	retires map[[16]byte][]int64
 	// stored holds the events that each receiver stored since its last
 	// purge, and resets the number of its purges.
-	stored  map[keyspace.Tenant]map[[16]byte]bool
-	resets  map[keyspace.Tenant]int
-	paused  bool
-	fences  map[keyspace.Tenant][]fenceChange
-	dropped map[uint64]logentry.LSN
+	stored map[keyspace.Tenant]map[[16]byte]bool
+	resets map[keyspace.Tenant]int
+	paused bool
+	fences map[keyspace.Tenant][]fenceChange
+	// dropped holds the commit time of the first drop of each object.
+	dropped map[uint64]int64
 	cutoffs map[outboxCutoffID][]outboxCutoffAt
-	purged  []outboxPurgeAt
+	// purged holds the purges of each tenant, in the commit order.
+	purged map[keyspace.Tenant][]outboxPurgeAt
 
 	violations []history.Violation
 }
@@ -416,7 +438,8 @@ func newOutboxChecker(drops []outboxDrop, settled int64) *outboxChecker {
 		drops: drops, settled: settled,
 		shards: map[string]*outboxShard{}, events: map[[16]byte]*outboxEvent{}, retired: map[string]*outboxRetired{}, retires: map[[16]byte][]int64{},
 		stored: map[keyspace.Tenant]map[[16]byte]bool{}, resets: map[keyspace.Tenant]int{},
-		fences: map[keyspace.Tenant][]fenceChange{}, dropped: map[uint64]logentry.LSN{}, cutoffs: map[outboxCutoffID][]outboxCutoffAt{},
+		fences: map[keyspace.Tenant][]fenceChange{}, dropped: map[uint64]int64{}, cutoffs: map[outboxCutoffID][]outboxCutoffAt{},
+		purged: map[keyspace.Tenant][]outboxPurgeAt{},
 	}
 }
 
@@ -425,26 +448,25 @@ func (o *outboxChecker) add(invariant, format string, args ...any) {
 }
 
 // fencedAt reports whether tenant has a fence after its changes up to the
-// commit time at.
-func (o *outboxChecker) fencedAt(tenant keyspace.Tenant, at int64) bool {
+// entry at lsn on shard, at the commit time at (fenceChange.upTo).
+func (o *outboxChecker) fencedAt(tenant keyspace.Tenant, shard string, lsn logentry.LSN, at int64) bool {
 	fenced := false
 	for _, c := range o.fences[tenant] {
-		if c.at > at {
-			break
+		if c.upTo(shard, lsn, at) {
+			fenced = c.fenced
 		}
-		fenced = c.fenced
 	}
 	return fenced
 }
 
-// fencedThrough reports whether tenant had a fence from the commit time from
-// up to the commit time to.
-func (o *outboxChecker) fencedThrough(tenant keyspace.Tenant, from, to int64) bool {
-	if !o.fencedAt(tenant, from) {
+// fencedThrough reports whether tenant had a fence from the entry at lsn on
+// shard, at the commit time at, up to the commit time to.
+func (o *outboxChecker) fencedThrough(tenant keyspace.Tenant, shard string, lsn logentry.LSN, at, to int64) bool {
+	if !o.fencedAt(tenant, shard, lsn, at) {
 		return false
 	}
 	for _, c := range o.fences[tenant] {
-		if c.at > from && c.at <= to && !c.fenced {
+		if !c.upTo(shard, lsn, at) && c.at <= to && !c.fenced {
 			return false
 		}
 	}
@@ -466,7 +488,18 @@ type entryWork struct {
 	removed     [][16]byte
 	payloadsOut [][16]byte
 	inboxOut    []keyspace.InboxDedupKey
-	ranges      []logentry.TableDeleteRange
+	// ranges are the deletions of ranges of the entry, with their indexes
+	// among its mutations, and lastPut the index of the last write of each
+	// key that the entry writes.
+	ranges  []indexedRange
+	lastPut map[string]int
+}
+
+// indexedRange is a deletion of a range, and its index among the mutations
+// of its entry.
+type indexedRange struct {
+	i int
+	r logentry.TableDeleteRange
 }
 
 // apply checks the committed entry e, and applies it to the state of the
@@ -474,7 +507,7 @@ type entryWork struct {
 func (o *outboxChecker) apply(e outboxEntry) error {
 	for _, id := range e.dropped {
 		if _, ok := o.dropped[uint64(id)]; !ok {
-			o.dropped[uint64(id)] = e.lsn
+			o.dropped[uint64(id)] = e.at
 		}
 	}
 	for _, w := range e.fences {
@@ -482,9 +515,12 @@ func (o *outboxChecker) apply(e outboxEntry) error {
 		if err != nil {
 			return err
 		}
-		o.fences[tenant] = append(o.fences[tenant], fenceChange{at: e.at, fenced: !w.deleted})
+		o.fences[tenant] = append(o.fences[tenant], fenceChange{lsn: e.lsn, shard: e.shard, at: e.at, fenced: !w.deleted})
 	}
 	if len(e.muts) == 0 && len(e.purges) == 0 {
+		if len(e.appends) > 0 && len(o.events) > 0 {
+			o.storedIn(e, &entryWork{})
+		}
 		return nil
 	}
 	sh := o.shards[e.shard]
@@ -499,12 +535,13 @@ func (o *outboxChecker) apply(e outboxEntry) error {
 	w := &entryWork{
 		entryPuts: map[[16]byte]keyspace.OutboxMetaKey{}, entryValues: map[[16]byte]keyspace.OutboxEntry{},
 		payloads: map[[16]byte]keyspace.OutboxPayload{}, payloadKeys: map[[16]byte]keyspace.OutboxMetaKey{}, payloadHour: map[[16]byte]uint64{},
-		retiredPuts: map[keyspace.Tenant]map[[16]byte]bool{}, acked: map[[16]byte]bool{},
+		retiredPuts: map[keyspace.Tenant]map[[16]byte]bool{}, acked: map[[16]byte]bool{}, lastPut: map[string]int{},
 	}
 	removed := func(key string, value []byte) error { return o.removedKey(e, w, key, value) }
-	for _, m := range e.muts {
+	for i, m := range e.muts {
 		switch m := m.(type) {
 		case logentry.TablePut:
+			w.lastPut[string(m.Key)] = i
 			if err := o.put(e, sh, w, m.Key, m.Value); err != nil {
 				return err
 			}
@@ -517,7 +554,7 @@ func (o *outboxChecker) apply(e outboxEntry) error {
 				return err
 			}
 		case logentry.TableDeleteRange:
-			w.ranges = append(w.ranges, m)
+			w.ranges = append(w.ranges, indexedRange{i: i, r: m})
 			if err := sh.delRange(m.Lower, m.Upper, removed); err != nil {
 				return err
 			}
@@ -690,14 +727,21 @@ func (o *outboxChecker) emitted(e outboxEntry, w *entryWork) {
 	}
 }
 
-// storedIn checks the stores of the entry e, and adds them.
+// storedIn checks the stores of the entry e, and adds them. An entry that
+// writes no inbox_dedup key reads only when a committed entry emitted an
+// event, for the appends of such events without their records.
 func (o *outboxChecker) storedIn(e outboxEntry, w *entryWork) {
-	if len(w.dedupPuts) == 0 {
+	if len(w.dedupPuts) == 0 && (len(e.appends) == 0 || len(o.events) == 0) {
 		return
 	}
 	appended := map[[16]byte]logentry.StreamEvent{}
 	streamOf := map[[16]byte]logentry.StreamID{}
 	order := map[[16]byte]int{}
+	recorded := map[[16]byte]bool{}
+	for _, k := range w.dedupPuts {
+		recorded[k.EventID] = true
+	}
+	var ids [][16]byte
 	for _, a := range e.appends {
 		for _, data := range a.Events {
 			ev, err := logentry.DecodeStreamEvent(data)
@@ -705,8 +749,20 @@ func (o *outboxChecker) storedIn(e outboxEntry, w *entryWork) {
 				o.add("EV-11", "the committed entry at LSN %d on %s appends to the stream %d an event that does not decode: %v", e.lsn, e.shard, a.Stream, err)
 				continue
 			}
+			if _, ok := appended[ev.EventID]; ok {
+				if o.events[ev.EventID] != nil || recorded[ev.EventID] {
+					o.add("EV-11", "the committed entry at LSN %d on %s appends the event %x of EMIT ASYNC INTO twice", e.lsn, e.shard, ev.EventID)
+				}
+				continue
+			}
 			order[ev.EventID] = len(order)
 			appended[ev.EventID], streamOf[ev.EventID] = ev, a.Stream
+			ids = append(ids, ev.EventID)
+		}
+	}
+	for _, id := range ids {
+		if o.events[id] != nil && !recorded[id] {
+			o.add("EV-11", "the committed entry at LSN %d on %s appends the event %x of EMIT ASYNC INTO to the stream %d, and records no store of it", e.lsn, e.shard, id, streamOf[id])
 		}
 	}
 	type put struct {
@@ -749,7 +805,7 @@ func (o *outboxChecker) storedIn(e outboxEntry, w *entryWork) {
 		if o.paused {
 			o.add("EV-11", "the committed entry at LSN %d on %s stores the event %x while PAUSE OUTBOX holds the outbox", e.lsn, e.shard, id)
 		}
-		if k.Dst.HasTenant() && o.fencedAt(k.Dst, e.at) {
+		if k.Dst.HasTenant() && o.fencedAt(k.Dst, e.shard, e.lsn, e.at) {
 			o.add("TN-4", "the committed entry at LSN %d on %s stores the event %x for the receiver %s, which is fenced", e.lsn, e.shard, id, tenantText(k.Dst))
 		}
 		seen := o.stored[k.Dst]
@@ -801,13 +857,15 @@ func (o *outboxChecker) removedIn(e outboxEntry, sh *outboxShard, w *entryWork) 
 	for _, p := range e.purges {
 		delete(o.stored, p.tenant)
 		o.resets[p.tenant]++
-		o.purged = append(o.purged, outboxPurgeAt{outboxPurge: p, shard: e.shard, lsn: e.lsn, at: e.at})
+		o.purged[p.tenant] = append(o.purged[p.tenant], outboxPurgeAt{outboxPurge: p, shard: e.shard, lsn: e.lsn, at: e.at})
 	}
 }
 
 // checkPurge checks the PURGE TENANT p of the entry e on the shard sh, which
 // held the outbox_payload keys and the retired_dedup keys of the tenant in
-// the hours of extant before the entry.
+// the hours of extant before the entry. The keys that the entry writes
+// after the last range of the purge are of later statements of its
+// transaction, and stay.
 func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork, p outboxPurge, extant [2][]uint64) {
 	who := tenantText(p.tenant)
 	required := map[string]func() (keyspace.Span, error){
@@ -820,25 +878,41 @@ func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork,
 	for _, h := range extant[1] {
 		required[fmt.Sprintf("the keys of retired_dedup of the hour %d", h)] = func() (keyspace.Span, error) { return keyspace.RetiredDedupSpan(h, p.tenant.Scope()) }
 	}
+	// purgeAt is the index of the last range of the purge, or past the last
+	// mutation when the entry deletes none, so that no key stays.
+	purgeAt, found := len(e.muts), false
 	for _, name := range slices.Sorted(maps.Keys(required)) {
 		span, err := required[name]()
 		if err != nil {
 			o.add("TN-2", "the PURGE TENANT of %s at LSN %d on %s: the range of %s: %v", who, e.lsn, e.shard, name, err)
 			continue
 		}
-		if !slices.ContainsFunc(w.ranges, func(r logentry.TableDeleteRange) bool {
-			return bytes.Compare(r.Lower, span.Start) <= 0 && bytes.Compare(span.End, r.Upper) <= 0
-		}) {
+		i := slices.IndexFunc(w.ranges, func(r indexedRange) bool {
+			return bytes.Compare(r.r.Lower, span.Start) <= 0 && bytes.Compare(span.End, r.r.Upper) <= 0
+		})
+		if i < 0 {
 			o.add("TN-2", "the PURGE TENANT of %s at LSN %d on %s deletes no range of %s", who, e.lsn, e.shard, name)
+			continue
 		}
+		if !found || w.ranges[i].i > purgeAt {
+			purgeAt, found = w.ranges[i].i, true
+		}
+	}
+	stays := func(key string) bool {
+		i, ok := w.lastPut[key]
+		return ok && i > purgeAt
 	}
 	var left []string
 	for _, kind := range []outboxKeyKind{outboxMetaKey, outboxPayloadKey, inboxDedupKey, retiredDedupKey} {
-		left = append(left, sh.tenantKeys(kind, p.tenant)...)
+		for _, key := range sh.tenantKeys(kind, p.tenant) {
+			if !stays(key) {
+				left = append(left, key)
+			}
+		}
 	}
 	for _, key := range sh.tenantKeys(outboxMetaKey, keyspace.NoTenant()) {
 		k, err := keyspace.DecodeOutboxMetaKey([]byte(key))
-		if err == nil && (k.Kind == keyspace.OutboxGroupAge || k.Kind == keyspace.OutboxDestIndex) && k.Group.Src == p.tenant {
+		if err == nil && (k.Kind == keyspace.OutboxGroupAge || k.Kind == keyspace.OutboxDestIndex) && k.Group.Src == p.tenant && !stays(key) {
 			left = append(left, key)
 		}
 	}
@@ -907,11 +981,11 @@ func (o *outboxChecker) checkStore(s outboxStore, ev *outboxEvent) {
 	case s.dst != ev.g.Dst || got.HasTenant != ev.g.Dst.HasTenant() || got.HasTenant && (got.TenantTypeID != ev.g.Dst.TypeID() || got.Tenant != idOf(ev.g.Dst)):
 		o.add("EV-11", "%s for the receiver %s with the tenant %d/%q, and its receiver is %s", where, tenantText(s.dst), got.TenantTypeID, got.Tenant, tenantText(ev.g.Dst))
 	}
-	if ev.g.Src.HasTenant() && o.fencedThrough(ev.g.Src, ev.emittedAt, s.at) {
+	if ev.g.Src.HasTenant() && o.fencedThrough(ev.g.Src, ev.shard, ev.lsn, ev.emittedAt, s.at) {
 		o.add("TN-4", "%s of the sender %s, which was fenced from its emit at %d up to the store at %d", where, tenantText(ev.g.Src), ev.emittedAt, s.at)
 	}
-	for _, p := range o.purged {
-		if p.tenant == ev.g.Src && p.shard == ev.shard && p.lsn > ev.lsn && p.at < s.at {
+	for _, p := range o.purged[ev.g.Src] {
+		if p.shard == ev.shard && p.lsn > ev.lsn && p.at < s.at {
 			o.add("TN-2", "%s at %d of the sender %s, emitted before the PURGE TENANT at LSN %d at %d", where, s.at, tenantText(ev.g.Src), p.lsn, p.at)
 		}
 	}
@@ -925,6 +999,16 @@ func (o *outboxChecker) checkRemoval(ev *outboxEvent, stores []outboxStore) {
 		return
 	}
 	where := fmt.Sprintf("the committed entry at LSN %d on %s removes the event %x of the group %+v", r.lsn, ev.shard, ev.id, ev.g)
+	if r.purge != nil && !r.purge.force {
+		switch {
+		case len(stores) == 0:
+			o.add("TN-2", "%s in a PURGE TENANT without FORCE of the sender, and no receiver stored it", where)
+			return
+		case !r.acked:
+			o.add("TN-2", "%s in a PURGE TENANT without FORCE of the sender, which did not acknowledge its store", where)
+			return
+		}
+	}
 	if len(stores) > 0 {
 		if !r.acked {
 			return
@@ -936,14 +1020,13 @@ func (o *outboxChecker) checkRemoval(ev *outboxEvent, stores []outboxStore) {
 		}
 		return
 	}
-	if r.purge != nil && !r.purge.force {
-		o.add("TN-2", "%s in a PURGE TENANT without FORCE of the sender, and no receiver stored it", where)
+	if r.purge != nil && r.purge.force || o.cutOff(ev) || o.droppedOut(ev) {
 		return
 	}
-	if r.purge != nil || o.cutOff(ev) || o.droppedOut(ev) {
-		return
-	}
-	if lsn, ok := o.dropped[ev.g.Target]; ok && lsn < r.lsn {
+	// The sender may commit the discard before the entry of Meta that
+	// drops the target in the commit order, as the catalog of the sender is
+	// older, and not before its commit time.
+	if at, ok := o.dropped[ev.g.Target]; ok && at <= r.at {
 		return
 	}
 	if r.acked {
@@ -967,14 +1050,15 @@ func (o *outboxChecker) cutOff(ev *outboxEvent) bool {
 	return false
 }
 
-// droppedOut reports whether a DROP OUTBOX of the run drops the event ev.
+// droppedOut reports whether a DROP OUTBOX of the run drops the event ev,
+// which its sender removed while the request ran.
 func (o *outboxChecker) droppedOut(ev *outboxEvent) bool {
 	return slices.ContainsFunc(o.drops, func(d outboxDrop) bool {
 		party := ev.g.Src
 		if d.to {
 			party = ev.g.Dst
 		}
-		return party == d.tenant && (d.target == 0 || d.target == ev.g.Target)
+		return party == d.tenant && (d.target == 0 || d.target == ev.g.Target) && d.start <= ev.removal.at && ev.removal.at <= d.end
 	})
 }
 

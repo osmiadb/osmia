@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The operations of this file move the events of EMIT ASYNC INTO from the
@@ -40,12 +41,40 @@ import (
 // The limits of the bytes of the events of EMIT ASYNC INTO that a sender
 // holds and has not delivered, as OutboxEventSize counts them.
 const (
-	// MaxOutboxSenderBytes is the limit of one sender tenant, and of the
-	// Global Shard for one receiver.
-	MaxOutboxSenderBytes = 64 << 20
-	// MaxOutboxGlobalBytes is the limit of the Global Shard.
-	MaxOutboxGlobalBytes = 1 << 30
+	// MaxOutboxGroupBytes is the limit of one group, and so the most bytes
+	// of one event.
+	MaxOutboxGroupBytes = 64 << 20
+	// maxOutboxSenderBytes is the limit of one sender tenant.
+	maxOutboxSenderBytes = 256 << 20
+	// maxOutboxGlobalBytes is the limit of the Global Shard.
+	maxOutboxGlobalBytes = 1 << 30
 )
+
+// The limits of the outbox with the small thresholds of the test-only
+// build, in the same ratio as the limits of the release build, so that a
+// test reaches each of them with kilobytes of events.
+const (
+	smallOutboxGroupBytes  = 4 << 10
+	smallOutboxSenderBytes = 16 << 10
+	smallOutboxGlobalBytes = 64 << 10
+)
+
+// OutboxLimits are the limits of the bytes of the events of EMIT ASYNC INTO
+// that a sender holds and has not delivered. A group holds up to Group
+// bytes; a sender tenant up to Sender bytes over all its groups, and the
+// Global Shard up to Global bytes over all its groups.
+type OutboxLimits struct {
+	Group, Sender, Global uint64
+}
+
+// OutboxQuotas returns the limits of the outbox.
+func OutboxQuotas() OutboxLimits {
+	return OutboxLimits{
+		Group:  uint64(testport.Threshold(MaxOutboxGroupBytes, smallOutboxGroupBytes)),
+		Sender: uint64(testport.Threshold(maxOutboxSenderBytes, smallOutboxSenderBytes)),
+		Global: uint64(testport.Threshold(maxOutboxGlobalBytes, smallOutboxGlobalBytes)),
+	}
+}
 
 // OutboxEventSize returns the size of the event p that the limits of the
 // outbox count: the bytes of its typed columns and of the names and the
@@ -68,10 +97,10 @@ const maxShardIDBytes = 64
 // fails when a key cannot hold a tenant of e.
 //
 // The emit puts the payload of the event and its key in its group, adds it
-// to the counts of the sender, of the shard, and, on the Global Shard, of
-// the receiver, and to the counts of the live events of its hour of the
-// sender and of the shard, and writes the key of its group, which a new
-// group also puts by its age and by its receiver.
+// to the counts of the sender and of the shard, and to the counts of the
+// live events of its hour of the sender and of the shard, and writes the
+// key of its group, which a new group also puts by its age and by its
+// receiver.
 func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	g := keyspace.OutboxGroup{Src: src, Dst: e.Dst, Target: e.Target}
 	var b writeBound
@@ -94,10 +123,6 @@ func (e OutboxEmit) MaxWrites(src keyspace.Tenant) (int, error) {
 	b.add(keyspace.OutboxSenderStatsKey(src))
 	b.add(keyspace.OutboxShardStatsKey(), nil)
 	b.n += 2 * stats
-	if !src.HasTenant() {
-		b.add(keyspace.OutboxDestStatsKey(e.Dst))
-		b.n += stats
-	}
 	count := len(keyspace.EncodeOutboxCount(0))
 	b.add(keyspace.OutboxSenderHourKey(src, 0))
 	b.add(keyspace.OutboxHourRefKey(0), nil)

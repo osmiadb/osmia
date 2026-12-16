@@ -63,6 +63,15 @@ import (
 //     (testport.OutboxUpkeepQuiet), and records that the background work
 //     had ended (check.ConsumeOutboxSettled).
 //
+// Each run starts its second life with the small thresholds, waits until
+// the outboxes hold no event, and then reaches the limits of the bytes of
+// the outbox (capped): it fences a receiver, fills the group of obA to it
+// until an EMIT ASYNC INTO fails with TENANT_QUOTA_EXCEEDED, waits until an
+// event of obA to another receiver is stored while the full group waits,
+// pauses the outbox, fills groups of obA to other receivers until obA has
+// no room left, fills groups of the Global Shard until an EMIT ASYNC INTO
+// fails with BUFFER_FULL, and resumes the outbox and unfences the receiver.
+//
 // The run of the faults runs the drive in two more ways. With a kill
 // (outboxKillSteps), the drive then holds the send of an event after the
 // receiver stored it and before the sender removes it
@@ -80,8 +89,9 @@ import (
 // obOrg is a tenant of h_org, with the tenant ID obOrgID, obFenced the receiver
 // that a fence holds, obFull the receiver whose ev_quota is full, obR the
 // receiver that a PURGE TENANT purges, obIdle a tenant that sends only
-// the batch that wakes the upkeep, and obPurged the prefix of the tenants
-// of the refused purges.
+// the batch that wakes the upkeep, obPurged the prefix of the tenants
+// of the refused purges, and obCap the prefix of the receivers of the
+// groups that fill the limits of the outbox.
 const (
 	obA      = "ob-a"
 	obBase   = "ob-b"
@@ -92,6 +102,7 @@ const (
 	obR      = "ob-r"
 	obIdle   = "ob-x"
 	obPurged = "ob-p"
+	obCap    = "ob-c"
 )
 
 // obOther returns a tenant of h_tenant on another shard than obA.
@@ -145,6 +156,16 @@ const (
 
 // streamOutboxDrive is the stream of the random numbers of the drive.
 const streamOutboxDrive = streamConsumerWorkers + 4<<16
+
+// The events that reach the limits of the outbox with the small
+// thresholds: payloads of outboxCapEvent bytes, at most outboxCapEvents of
+// them in one group, and at most outboxCapGroups groups of one sender, which
+// are more than the small thresholds hold.
+const (
+	outboxCapEvent  = 1000
+	outboxCapEvents = 64
+	outboxCapGroups = 64
+)
 
 // outboxClockBack is the jump back of the clock of the run of the outboxes
 // with a jump of the clock, and outboxSweepStep the move of the clock by
@@ -271,14 +292,18 @@ func (d *outboxDrive) run(ctx context.Context, srv scriptServer) (err error) {
 
 // restart waits, at the start of a later life on the server srv, until the
 // outboxes hold no event: the sender sends again the events that it did not
-// remove before a kill.
+// remove before a kill. It then reaches the limits of the outbox, which the
+// small thresholds of the life make small.
 func (d *outboxDrive) restart(ctx context.Context, srv scriptServer, _ int) (err error) {
 	d.s, d.now = srv, d.stopped
 	if d.client, err = newServerClient(srv.addr, history.EntryGRPC); err != nil {
 		return err
 	}
 	defer d.client.close()
-	return d.drained(ctx)
+	if err := d.drained(ctx); err != nil {
+		return err
+	}
+	return d.capped(ctx)
 }
 
 // send sends op as the worker of the drive, and returns its outcome and its
@@ -647,6 +672,111 @@ func (d *outboxDrive) full(ctx context.Context) error {
 		return err
 	}
 	return d.drained(ctx)
+}
+
+// capped reaches the limits of the bytes of the outbox: of a group whose
+// receiver is fenced, while another receiver of its sender stores its
+// events, of a sender tenant, and of the Global Shard. It needs the small
+// thresholds, with which kilobytes of events reach the limits.
+func (d *outboxDrive) capped(ctx context.Context) error {
+	tok, err := newFenceToken(d.rng)
+	if err != nil {
+		return err
+	}
+	fence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: d.p.markedIn(obFenced, []history.Step{{SQL: "FENCE TENANT"}})}
+	unfence := txOp{method: history.MethodExecuteTx, tenant: obFenced, fenceToken: tok, steps: append(d.p.markedIn(obFenced, nil), history.Step{SQL: "UNFENCE TENANT"})}
+	quota := reasons.TenantQuotaExceeded.Reason()
+	if err := d.sendAll(ctx, fence); err != nil {
+		return err
+	}
+	n, reason, err := d.fill(ctx, obA, obFenced)
+	if err != nil {
+		return err
+	}
+	if reason != "" && (n == 0 || reason != quota) {
+		return fmt.Errorf("the group of %s to the fenced %s took %d events and then failed with %q, want some events and then %s", obA, obFenced, n, reason, quota)
+	}
+	if err := d.sendAll(ctx, d.batch(obA, d.emitTo(check.KeepStream, []string{d.other}, ""))); err != nil {
+		return err
+	}
+	held, err := d.heldAlone(ctx, check.KeepStream, obFenced, reasons.TenantFenced.Reason())
+	if err != nil {
+		return err
+	}
+	if held && reason == quota {
+		d.s.scenes[check.SceneOutboxGroupCapped]++
+	}
+	if err := d.pause(ctx, false); err != nil {
+		return err
+	}
+	for _, c := range []struct {
+		sender, last, scene string
+	}{{obA, quota, check.SceneOutboxSenderCapped}, {"", reasons.BufferFull.Reason(), check.SceneOutboxGlobalCapped}} {
+		if err := d.fillGroups(ctx, c.sender, c.last, c.scene); err != nil {
+			return err
+		}
+	}
+	if err := d.pause(ctx, true); err != nil {
+		return err
+	}
+	if err := d.sendAll(ctx, unfence); err != nil {
+		return err
+	}
+	return d.drained(ctx)
+}
+
+// fillGroups fills groups of the sender tn, each to another receiver, until
+// an EMIT ASYNC INTO fails with the reason last at the limit of the sender,
+// which the scene scene counts: TENANT_QUOTA_EXCEEDED into a group with no
+// event for a sender tenant, and BUFFER_FULL for the Global Shard. It stops
+// with no scene when a group takes every event that fill sends, or after
+// outboxCapGroups groups, which are more than the small thresholds hold: the
+// receivers stored the events that the outbox should hold, which the checks
+// of the outbox report.
+func (d *outboxDrive) fillGroups(ctx context.Context, tn, last, scene string) error {
+	quota := reasons.TenantQuotaExceeded.Reason()
+	for k := range outboxCapGroups {
+		n, reason, err := d.fill(ctx, tn, fmt.Sprintf("%s%d", obCap, k))
+		switch {
+		case err != nil:
+			return err
+		case reason == "":
+			return nil
+		case reason == last && (n == 0 || last != quota):
+			d.s.scenes[scene]++
+			return nil
+		case n == 0 || reason != quota:
+			return fmt.Errorf("the group %d of the sender %q took %d events and then failed with %q, want some events and then %s", k, tn, n, reason, quota)
+		}
+	}
+	return nil
+}
+
+// fill sends events of outboxCapEvent bytes from the sender tn to the
+// receiver dst of check.KeepStream, one batch each, until one fails or it
+// sent outboxCapEvents. It returns the number of the events before the
+// failure, and the reason of its error, or "" when none failed.
+func (d *outboxDrive) fill(ctx context.Context, tn, dst string) (int, string, error) {
+	for n := range outboxCapEvents {
+		payload := slices.Concat(d.payloadBytes(0), bytes.Repeat([]byte{'c'}, outboxCapEvent))
+		st := history.Step{
+			SQL:    "EMIT ASYNC INTO " + check.KeepStream + " (g, type, payload) VALUES (" + check.Mark(0) + ", 'ob.job', " + check.Mark(1) + ")",
+			Params: []history.Value{history.StringValue(dst), history.BytesValue(payload)},
+		}
+		end, _, err := d.client.sendOpEnd(ctx, 0, d.s.worker, d.batch(tn, st), d.s.rec)
+		if err != nil {
+			return 0, "", err
+		}
+		switch history.Outcome(end.Type) {
+		case history.OK:
+			continue
+		case history.Fail:
+			return n, end.Reason, nil
+		case history.Unknown:
+		}
+		return 0, "", fmt.Errorf("an EMIT ASYNC INTO from %q to %s ended with %s: %s", tn, dst, end.Type, end.Error)
+	}
+	return outboxCapEvents, "", nil
 }
 
 // drops sends events while the outbox is paused, and discards some with

@@ -45,6 +45,16 @@ const (
 	// them from system.outbox.
 	SceneOutboxFenceHeld = "outbox_fenced_receiver_held_others_stored"
 	SceneOutboxFullHeld  = "outbox_full_target_held_others_stored"
+	// SceneOutboxGroupCapped is a group whose receiver is fenced that
+	// reached the limit of its bytes, with TENANT_QUOTA_EXCEEDED, and waits
+	// while the events of the same sender to another receiver are stored.
+	// SceneOutboxSenderCapped is an EMIT ASYNC INTO of a sender tenant into
+	// a group with no event that failed with TENANT_QUOTA_EXCEEDED at the
+	// limit of the sender, and SceneOutboxGlobalCapped one of the Global
+	// Shard that failed with BUFFER_FULL. The drive counts them.
+	SceneOutboxGroupCapped  = "outbox_group_capped_others_stored"
+	SceneOutboxSenderCapped = "outbox_sender_tenant_capped"
+	SceneOutboxGlobalCapped = "outbox_global_shard_capped"
 	// SceneOutboxAlteredWhileWaiting is an ALTER STREAM that adds a column
 	// to the target of a group that waits, whose events are stored after
 	// it. The drive counts it.
@@ -98,6 +108,7 @@ const (
 var OutboxSceneNames = []string{
 	SceneOutboxAcrossTypes, SceneOutboxFromGlobal, SceneOutboxToGlobal, SceneOutboxFanOut, SceneOutboxPausedGroup,
 	SceneOutboxRolledBack, SceneOutboxCommitSteps, SceneOutboxFenceHeld, SceneOutboxFullHeld, SceneOutboxAlteredWhileWaiting,
+	SceneOutboxGroupCapped, SceneOutboxSenderCapped, SceneOutboxGlobalCapped,
 	SceneOutboxPaused, SceneOutboxControlUnchanged, SceneOutboxDropFromTenant, SceneOutboxDropToTenant, SceneOutboxDropGlobal, SceneOutboxDropOn,
 	SceneOutboxTargetDropped, SceneOutboxPurgeForce, SceneOutboxPurgeDrained, SceneOutboxStoredAfterPurge,
 	SceneOutboxRetiredSwept, SceneOutboxPayloadSwept, SceneOutboxSettled, SceneSkipAsyncEventRows,

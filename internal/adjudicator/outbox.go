@@ -18,14 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// The limits of the bytes of the events of EMIT ASYNC INTO that a sender
-// holds and has not delivered.
 const (
-	// maxOutboxSenderBytes is the limit of one sender tenant, and of the
-	// Global Shard for one receiver.
-	maxOutboxSenderBytes = commitrequest.MaxOutboxSenderBytes
-	// maxOutboxGlobalBytes is the limit of the Global Shard.
-	maxOutboxGlobalBytes = commitrequest.MaxOutboxGlobalBytes
 	// maxOutboxSweepRanges is the most ranges that one OutboxSweep
 	// deletes.
 	maxOutboxSweepRanges = 256
@@ -41,10 +34,9 @@ const (
 // shard: its ID, the epoch of the current ShardMap, and the limits of the
 // outbox.
 type outboxConfig struct {
-	shardID   string
-	epoch     func() uint64
-	senderMax uint64
-	globalMax uint64
+	shardID string
+	epoch   func() uint64
+	limits  commitrequest.OutboxLimits
 }
 
 // runOutbox is the state of EMIT ASYNC INTO in a run.
@@ -143,7 +135,7 @@ func checkOutboxOp(op commitrequest.StreamOp) error {
 			return fmt.Errorf("has the kind of target %d, which has no meaning", op.TargetKind)
 		case p.EmittedAtMicros != 0 || p.OriginShardID != "":
 			return errors.New("has an event with a commit time or a shard, which the commit gives")
-		case outboxEventSize(p) > maxOutboxSenderBytes:
+		case outboxEventSize(p) > commitrequest.MaxOutboxGroupBytes:
 			return fmt.Errorf("has an event of %d bytes, more than the limit of the outbox", outboxEventSize(p))
 		}
 		return checkTenant(op.Dst)
@@ -446,8 +438,8 @@ func outboxQuotaError(reason reasons.Error, msg string) error {
 
 // outboxEmit adds the event of e to the outbox of the sender src, at the
 // commit time of the run. It fails with TENANT_QUOTA_EXCEEDED when the
-// sender tenant, or the Global Shard for the receiver, holds too many bytes
-// of events with it, and with BUFFER_FULL when the Global Shard does.
+// group of the event, or the sender tenant, holds too many bytes of events
+// with it, and with BUFFER_FULL when the Global Shard does.
 func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) error {
 	o := &r.ob
 	hour, ok := keyspace.OutboxHour(r.now)
@@ -465,27 +457,23 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 		return err
 	}
 	sender, okSender := r.obStats(senderKey)
-	var destKey []byte
-	var dest keyspace.OutboxStats
-	okDest := true
-	if !src.HasTenant() {
-		if destKey, err = keyspace.OutboxDestStatsKey(e.Dst); err != nil {
-			return err
-		}
-		dest, okDest = r.obStats(destKey)
-	}
 	grp, okGroup := r.obGroup(g)
-	if !okSender || !okDest || !okGroup {
+	if !okSender || !okGroup {
 		return nil
 	}
-	senderMax, globalMax := r.c.outbox.senderMax, r.c.outbox.globalMax
+	lim := r.c.outbox.limits
 	switch {
-	case src.HasTenant() && !fits(sender.Bytes, size, senderMax):
-		return outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, senderMax))
-	case !src.HasTenant() && !fits(dest.Bytes, size, senderMax):
-		return outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO for the receiver that are not delivered, and an event of %d bytes would pass the limit of %d bytes", dest.Bytes, size, senderMax))
-	case !src.HasTenant() && !fits(sender.Bytes, size, globalMax):
-		return outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, globalMax))
+	case !fits(grp.meta.PendingBytes, size, lim.Group):
+		kind := "stream"
+		if e.TargetKind == keyspace.OutboxTargetQueue {
+			kind = "queue"
+		}
+		//msgcheck:allow the kind, the namespace, and the name of the target name an object, which an error can hold
+		return outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender holds %d bytes of events of EMIT ASYNC INTO for the receiver of the %s %s.%s that are not delivered, and an event of %d bytes would pass the limit of %d bytes of one receiver and target", grp.meta.PendingBytes, kind, e.TargetSchema, e.TargetName, size, lim.Group))
+	case src.HasTenant() && !fits(sender.Bytes, size, lim.Sender):
+		return outboxQuotaError(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Sender))
+	case !src.HasTenant() && !fits(sender.Bytes, size, lim.Global):
+		return outboxQuotaError(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes", sender.Bytes, size, lim.Global))
 	}
 	pos := keyspace.OutboxPos{OriginShardMapEpoch: epoch, SourceLSN: uint64(o.next), EmitOrdinal: o.ordinal}
 	if o.ordinal == ^uint32(0) {
@@ -512,8 +500,7 @@ func (r *streamRun) outboxEmit(e commitrequest.OutboxEmit, src keyspace.Tenant) 
 	}
 	r.kv.put(payloadKey, payload, true)
 	r.kv.put(entryKey, keyspace.EncodeOutboxEntry(keyspace.OutboxEntry{EmitHour: hour, EmittedAtMicros: r.now, EventID: p.EventID, RetainedSize: uint32(size)}), true)
-	if !r.obAddStats(senderKey, 1, size, false) || (destKey != nil && !r.obAddStats(destKey, 1, size, false)) ||
-		!r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, false) {
+	if !r.obAddStats(senderKey, 1, size, false) || !r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, false) {
 		return nil
 	}
 	hourKey, err := keyspace.OutboxSenderHourKey(src, hour)
@@ -618,16 +605,6 @@ func (r *streamRun) obRemove(grp *obGroupState, pos keyspace.OutboxPos, e keyspa
 	}
 	if !r.obAddStats(senderKey, 1, size, true) || !r.obAddStats(keyspace.OutboxShardStatsKey(), 1, size, true) {
 		return false
-	}
-	if !g.Src.HasTenant() {
-		destKey, err := keyspace.OutboxDestStatsKey(g.Dst)
-		if err != nil {
-			r.err = err
-			return false
-		}
-		if !r.obAddStats(destKey, 1, size, true) {
-			return false
-		}
 	}
 	hourKey, err := keyspace.OutboxSenderHourKey(g.Src, e.EmitHour)
 	if !r.obAddCount(hourKey, err, true, false) || !r.obAddCount(keyspace.OutboxHourRefKey(e.EmitHour), nil, true, true) {

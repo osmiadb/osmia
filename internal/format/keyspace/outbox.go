@@ -24,13 +24,11 @@ import (
 // of the entry of the emit, and the order of the emit in the entry.
 //
 // After its prefix, the tag and the tenant part of the sender, an
-// outbox_meta key has one byte that says what it is. The bytes 0x01 up to
-// 0x05 are the keys of the sender (OutboxSenderMetaSpan):
+// outbox_meta key has one byte that says what it is. The bytes 0x01 and
+// 0x03 up to 0x05 are the keys of the sender (OutboxSenderMetaSpan); 0x02
+// is no kind of key:
 //
 //   - 0x01, the counts of the sender: prefix || 0x01. The value is an
-//     OutboxStats.
-//   - 0x02, the counts of the Global Shard for one receiver, under the
-//     prefix of no tenant: prefix || 0x02 || receiver. The value is an
 //     OutboxStats.
 //   - 0x03, one group of the sender: prefix || 0x03 || receiver || target.
 //     The value is an OutboxGroupMeta.
@@ -91,7 +89,6 @@ import (
 // The bytes after the prefix of a key of the kind outbox_meta.
 const (
 	outboxSenderStatsMark   byte = 0x01
-	outboxDestStatsMark     byte = 0x02
 	outboxGroupMark         byte = 0x03
 	outboxEntryMark         byte = 0x04
 	outboxSenderHourMark    byte = 0x05
@@ -158,8 +155,6 @@ type OutboxMetaKind uint8
 const (
 	// OutboxSenderStats is the counts of a sender.
 	OutboxSenderStats OutboxMetaKind = OutboxMetaKind(outboxSenderStatsMark)
-	// OutboxDestStats is the counts of the Global Shard for a receiver.
-	OutboxDestStats OutboxMetaKind = OutboxMetaKind(outboxDestStatsMark)
 	// OutboxGroupStats is one group of a sender.
 	OutboxGroupStats OutboxMetaKind = OutboxMetaKind(outboxGroupMark)
 	// OutboxEntryKind is one event of a group.
@@ -181,7 +176,7 @@ const (
 
 // OutboxMetaKey is a key of the kind outbox_meta, as DecodeOutboxMetaKey
 // reads it. Kind says which fields it has: Group.Src for each key of a
-// sender; Group.Dst for OutboxDestStats; Group for OutboxGroupStats,
+// sender; Group for OutboxGroupStats,
 // OutboxGroupAge, and OutboxDestIndex; Group and Pos for OutboxEntryKind;
 // Hour for OutboxSenderHourCount and OutboxHourRefCount; OldestMicros for
 // OutboxGroupAge; Group.Dst and AckLSN for OutboxPendingRetire.
@@ -263,12 +258,6 @@ func OutboxShardMetaSpan() Span {
 // OutboxSenderStatsKey returns the key of the counts of the sender src.
 func OutboxSenderStatsKey(src Tenant) ([]byte, error) {
 	return outboxMetaKey(src, outboxSenderStatsMark)
-}
-
-// OutboxDestStatsKey returns the key of the counts of the events that the
-// Global Shard holds for the receiver dst.
-func OutboxDestStatsKey(dst Tenant) ([]byte, error) {
-	return appendOutboxTenants(outboxShardKey(outboxDestStatsMark), dst)
 }
 
 // OutboxGroupKey returns the key of the group g.
@@ -468,8 +457,7 @@ func noRest(rest []byte, what string) error {
 
 // DecodeOutboxMetaKey reads a key of the kind outbox_meta that a function
 // of this file made. It fails on any other bytes, and on a key of the state
-// of the shard, or of the counts of the Global Shard for a receiver, with
-// the prefix of a tenant.
+// of the shard with the prefix of a tenant.
 func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 	src, rest, err := DecodeOutboxMetaPrefix(key)
 	if err != nil {
@@ -483,8 +471,6 @@ func DecodeOutboxMetaKey(key []byte) (OutboxMetaKey, error) {
 	switch k.Kind {
 	case OutboxSenderStats, OutboxShardStats:
 		k.Group.Src = src
-	case OutboxDestStats:
-		k.Group.Dst, rest, err = decodeOutboxTenant(rest, "receiver")
 	case OutboxGroupStats, OutboxEntryKind:
 		k.Group.Src = src
 		if k.Group.Dst, rest, err = decodeOutboxTenant(rest, "receiver"); err != nil {
@@ -557,8 +543,6 @@ func EncodeOutboxMetaKey(k OutboxMetaKey) ([]byte, error) {
 	switch k.Kind {
 	case OutboxSenderStats:
 		return OutboxSenderStatsKey(k.Group.Src)
-	case OutboxDestStats:
-		return OutboxDestStatsKey(k.Group.Dst)
 	case OutboxGroupStats:
 		return OutboxGroupKey(k.Group)
 	case OutboxEntryKind:

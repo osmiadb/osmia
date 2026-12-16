@@ -47,7 +47,6 @@ func outboxMetaKeys() []keyspace.OutboxMetaKey {
 			)
 		}
 		ks = append(ks,
-			keyspace.OutboxMetaKey{Kind: keyspace.OutboxDestStats, Group: keyspace.OutboxGroup{Dst: src}},
 			keyspace.OutboxMetaKey{Kind: keyspace.OutboxPendingRetire, Group: keyspace.OutboxGroup{Dst: src}, AckLSN: 77},
 		)
 	}
@@ -98,8 +97,7 @@ func TestOutboxSenderSpanHoldsTheKeysOfItsSenderAlone(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sender := byte(k.Kind) < 0x10 && k.Kind != keyspace.OutboxDestStats && k.Group.Src == src ||
-				k.Kind == keyspace.OutboxDestStats && !src.HasTenant()
+			sender := byte(k.Kind) < 0x10 && k.Group.Src == src
 			if got := span.Contains(key); got != sender {
 				t.Errorf("the range of the sender %+v holds the key %+v: %t, want %t", src, k, got, sender)
 			}
@@ -190,10 +188,20 @@ func TestOutboxShardKeysAreNotKeysOfATenant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mark := range []byte{0x00, 0x06, 0x0f, 0x15, 0xff} {
+	for _, mark := range []byte{0x00, 0x02, 0x06, 0x0f, 0x15, 0xff} {
 		if _, err := keyspace.DecodeOutboxMetaKey(append(slices.Clone(none), mark)); err == nil {
 			t.Errorf("DecodeOutboxMetaKey accepted the kind %#02x", mark)
 		}
+	}
+	// 0x02 with a receiver after it is no kind of key either.
+	group, err := keyspace.OutboxGroupKey(keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: tenant, Target: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byReceiver := slices.Clone(group[:len(group)-8])
+	byReceiver[len(none)] = 0x02
+	if _, err := keyspace.DecodeOutboxMetaKey(byReceiver); err == nil {
+		t.Errorf("DecodeOutboxMetaKey accepted %x, the kind 0x02 with a receiver", byReceiver)
 	}
 }
 

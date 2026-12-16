@@ -80,8 +80,6 @@ func outboxKeyParty(key []byte) (party keyspace.Tenant, shard, ok bool, err erro
 			return keyspace.Tenant{}, false, true, err
 		}
 		switch k.Kind {
-		case keyspace.OutboxDestStats:
-			return keyspace.NoTenant(), false, true, nil
 		case keyspace.OutboxShardStats, keyspace.OutboxHourRefCount, keyspace.OutboxPendingRetire:
 			return keyspace.Tenant{}, true, true, nil
 		case keyspace.OutboxSenderStats, keyspace.OutboxGroupStats, keyspace.OutboxEntryKind, keyspace.OutboxSenderHourCount,

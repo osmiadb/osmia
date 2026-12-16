@@ -381,7 +381,7 @@ func TestCheckShardPlacementReportsMisplacedOutboxAndInboxKeys(t *testing.T) {
 	}
 	globalKeys := []string{
 		must(keyspace.OutboxSenderStatsKey(none)),
-		must(keyspace.OutboxDestStatsKey(sender)),
+		must(keyspace.OutboxGroupKey(fromGlobal)),
 		must(keyspace.OutboxEntryKey(fromGlobal, pos)),
 		must(keyspace.OutboxPayloadKey(5, fromGlobal, pos)),
 		must(keyspace.InboxDedupEventKey(none, [16]byte{1})),

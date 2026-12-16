@@ -236,10 +236,13 @@ type Tx struct {
 	// outbox holds the bytes of the events of the EMIT ASYNC INTOs of tx by
 	// the key of the counts of the outbox that each counts in
 	// (outbox.go).
-	outbox   map[string]uint64
-	names    streamNames
-	receipts map[string]struct{}
-	finish   func(commitrequest.Finalized) error
+	outbox map[string]uint64
+	// outboxLimits are the limits of the outbox that the EMIT ASYNC INTOs
+	// of tx check.
+	outboxLimits commitrequest.OutboxLimits
+	names        streamNames
+	receipts     map[string]struct{}
+	finish       func(commitrequest.Finalized) error
 	// dlq is what the statements of tx took from the DLQs of the Consumers
 	// (consumers.go).
 	dlq dlqTaken
@@ -282,7 +285,7 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 		}
 	}
 	acct := req.Transaction(check)
-	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1}
+	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1, outboxLimits: commitrequest.OutboxQuotas()}
 }
 
 // ColumnarView returns the projection of the snapshot that t reads, which

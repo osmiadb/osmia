@@ -681,7 +681,7 @@ func Start(c Config) *Adjudicator {
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
 	a.streams.newID = lc.NewV7
-	a.streams.outbox = outboxConfig{shardID: c.ShardID, epoch: c.ShardMapEpoch, senderMax: maxOutboxSenderBytes, globalMax: maxOutboxGlobalBytes}
+	a.streams.outbox = outboxConfig{shardID: c.ShardID, epoch: c.ShardMapEpoch, limits: commitrequest.OutboxQuotas()}
 	if c.MaxConsumerSchedBytes > 0 {
 		a.streams.cons.maxBytes = c.MaxConsumerSchedBytes
 	}

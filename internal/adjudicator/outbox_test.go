@@ -160,7 +160,7 @@ func checkOutbox(t *testing.T, kv map[string][]byte) []held {
 				}
 				events = append(events, held{g: mk.Group, pos: mk.Pos, entry: ent})
 			case keyspace.OutboxPendingRetire:
-			case keyspace.OutboxSenderStats, keyspace.OutboxDestStats, keyspace.OutboxGroupStats, keyspace.OutboxSenderHourCount,
+			case keyspace.OutboxSenderStats, keyspace.OutboxGroupStats, keyspace.OutboxSenderHourCount,
 				keyspace.OutboxShardStats, keyspace.OutboxGroupAge, keyspace.OutboxHourRefCount, keyspace.OutboxDestIndex:
 				got[k] = v
 			}
@@ -208,10 +208,6 @@ func checkOutbox(t *testing.T, kv map[string][]byte) []held {
 		delete(payloads, string(pk))
 		sk, err := keyspace.OutboxSenderStatsKey(h.g.Src)
 		add(sk, err, size)
-		if !h.g.Src.HasTenant() {
-			dk, err := keyspace.OutboxDestStatsKey(h.g.Dst)
-			add(dk, err, size)
-		}
 		add(keyspace.OutboxShardStatsKey(), nil, size)
 		hk, err := keyspace.OutboxSenderHourKey(h.g.Src, h.entry.EmitHour)
 		count(hk, err)
@@ -701,19 +697,21 @@ func floorOf(d commitrequest.OutboxDeliver) time.Time {
 	return time.UnixMicro(at + 1).UTC()
 }
 
-// The outbox of a sender tenant takes events up to 64 MiB exactly, and of
-// the Global Shard up to 64 MiB for each receiver and up to its limit in
-// all. The limits fail with TENANT_QUOTA_EXCEEDED and BUFFER_FULL with the
-// limit outbox and no object.
-func TestOutboxLimitsOfTheSender(t *testing.T) {
-	if maxOutboxSenderBytes != 64<<20 || maxOutboxGlobalBytes != 1<<30 {
-		t.Fatalf("the limits of the outbox are %d and %d bytes, want 64 MiB and 1 GiB", maxOutboxSenderBytes, maxOutboxGlobalBytes)
+// The outbox takes events up to the limit of their group exactly, and up
+// to the limit of their sender over all its groups: 64 MiB for each group,
+// 256 MiB for a sender tenant, and 1 GiB for the Global Shard. The limits
+// of a group and of a sender tenant fail with TENANT_QUOTA_EXCEEDED, the
+// limit of the Global Shard with BUFFER_FULL, each with the limit outbox
+// and no object. A full group leaves the other groups of its sender room up
+// to the limit of the sender, and leaves the groups of other senders all
+// their room.
+func TestOutboxLimitsOfTheGroupAndTheSender(t *testing.T) {
+	release := commitrequest.OutboxLimits{Group: 64 << 20, Sender: 256 << 20, Global: 1 << 30}
+	if got := newOutboxEnv("shard_1", 0).a.streams.outbox.limits; got != release {
+		t.Fatalf("the limits of the outbox are %+v, want %+v", got, release)
 	}
-	const senderMax = 1 << 20
-	snd := newOutboxEnv("shard_1", 0)
-	snd.a.streams.outbox.senderMax = senderMax
-	big := snd.emitTo(shopT, outboxTarget, senderMax-64)
-	snd.must(t, acme, time.Time{}, big, snd.emitTo(shopT, outboxTarget, 1))
+	const group = 1 << 10
+	lim := commitrequest.OutboxLimits{Group: group, Sender: 4 * group, Global: 16 * group}
 	check := func(err error, r reasons.Error) {
 		t.Helper()
 		if !hasReason(err, r) {
@@ -724,20 +722,35 @@ func TestOutboxLimitsOfTheSender(t *testing.T) {
 			t.Fatalf("the metadata of the limit = %v, want limit outbox and no object", meta)
 		}
 	}
-	_, err := snd.do(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 1))
+
+	snd := newOutboxEnv("shard_1", 0)
+	snd.a.streams.outbox.limits = lim
+	snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, group-64), snd.emitTo(shopT, outboxTarget, 64))
+	_, err := snd.do(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget, 64))
 	check(err, reasons.TenantQuotaExceeded)
-	if _, err := snd.do(t, beta, time.Time{}, snd.emitTo(shopT, outboxTarget, senderMax)); err != nil {
-		t.Fatalf("an emit of another sender tenant: %v", err)
+	for k := range uint64(3) {
+		snd.must(t, acme, time.Time{}, snd.emitTo(shopT, outboxTarget+1+k, group-64))
 	}
+	_, err = snd.do(t, acme, time.Time{}, snd.emitTo(global, outboxTarget, 3*64+1))
+	check(err, reasons.TenantQuotaExceeded)
+	snd.must(t, acme, time.Time{}, snd.emitTo(global, outboxTarget, 3*64))
+	_, err = snd.do(t, acme, time.Time{}, snd.emitTo(global, outboxTarget+1, 64))
+	check(err, reasons.TenantQuotaExceeded)
+	snd.must(t, beta, time.Time{}, snd.emitTo(shopT, outboxTarget, group))
+	checkOutbox(t, snd.state())
 
 	gs := newOutboxEnv("global", 0)
-	gs.a.streams.outbox.senderMax, gs.a.streams.outbox.globalMax = senderMax, senderMax+1000
-	gs.must(t, global, time.Time{}, gs.emitTo(shopT, outboxTarget, senderMax))
-	_, err = gs.do(t, global, time.Time{}, gs.emitTo(shopT, outboxTarget+1, 64))
+	gs.a.streams.outbox.limits = lim
+	gs.must(t, global, time.Time{}, gs.emitTo(global, outboxTarget, group))
+	_, err = gs.do(t, global, time.Time{}, gs.emitTo(global, outboxTarget, 64))
 	check(err, reasons.TenantQuotaExceeded)
-	gs.must(t, global, time.Time{}, gs.emitTo(acme, outboxTarget, 1000))
+	for k := range uint64(14) {
+		gs.must(t, global, time.Time{}, gs.emitTo(global, outboxTarget+1+k, group))
+	}
+	gs.must(t, global, time.Time{}, gs.emitTo(shopT, outboxTarget, group-64), gs.emitTo(acme, outboxTarget, 64))
 	_, err = gs.do(t, global, time.Time{}, gs.emitTo(beta, outboxTarget, 64))
 	check(err, reasons.BufferFull)
+	checkOutbox(t, gs.state())
 }
 
 // The hours of the outbox go with deletions of ranges: the payloads of an

@@ -90,7 +90,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 	}
 	req.Marks = append(req.Marks, t.counterMarks()...)
 	req.CounterRaises = t.counterRaises()
-	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), nil); err != nil {
+	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), req.Catalog, nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req)
@@ -286,7 +286,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	if t.record != nil {
 		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
 	}
-	ops, err := t.buildStreamOps(view, c, b)
+	ops, err := t.buildStreamOps(view, c, v.Version(), b)
 	if err != nil {
 		return commitrequest.Request{}, err
 	}

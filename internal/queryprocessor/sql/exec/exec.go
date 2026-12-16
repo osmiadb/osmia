@@ -149,6 +149,12 @@ type Txn interface {
 	// visible at the commit. atCommit says that the commit time is the
 	// scheduled time of the tick.
 	Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
+	// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
+	// shard at the commit, for the receiver dst and the target Stream or
+	// Queue id, of the type objectType, whose namespace is schema, whose name
+	// in it is object, and whose name with its namespace is name. It returns
+	// the index of the event among the events of the transaction.
+	EmitAsync(id catalog.ObjectID, objectType, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
 	Emits() int
 	// NameReceipt records that a statement names the receipt r: a CANCEL or
 	// a settlement names it before it reads what kind of receipt r is. It

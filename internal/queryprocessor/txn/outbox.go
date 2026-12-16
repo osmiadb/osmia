@@ -1,0 +1,138 @@
+package txn
+
+import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+// An EMIT ASYNC INTO gives each of its events to the transaction as an
+// operation on the outbox of the shard of the transaction (EmitAsync),
+// which the Adjudicator applies at the commit: it gives the event its
+// emitted_at, and holds it until the receiver stored it. The events count
+// among the events of the transaction, in the order of its operations, so
+// that the commit completes the RETURNING of an EMIT ASYNC INTO as of an
+// EMIT.
+//
+// The Adjudicator checks the limits of the outbox at the commit. A
+// statement checks them too, on the counts of the outbox at the snapshot of
+// the transaction and the events of the transaction, so that a dry run and
+// a statement of an interactive transaction before its commit fail as the
+// commit would. The check reads the counts without recording a read: the
+// commit decides the limits on the counts of its entry, so a transaction
+// that emits does not conflict with another that emits.
+
+// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
+// shard of t at its commit, for the receiver dst and the target Stream or
+// Queue id, of the type objectType, whose namespace is schema, whose name in
+// it is object, and whose name with its namespace is name. The writes of t
+// count what the commit writes for the event. It fails with
+// TENANT_QUOTA_EXCEEDED or BUFFER_FULL when the outbox would hold more than
+// its limits with the event, and with TX_TOO_LARGE when the writes would
+// grow over their limit.
+func (t *Tx) EmitAsync(id catalog.ObjectID, objectType, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
+	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectType: objectType, event: e, dst: dst, schema: schema, object: object}
+	src := keyTenant(t.Tenant())
+	emit := outboxEmit(&op, 0)
+	size := commitrequest.OutboxEventSize(emit.Payload)
+	counted, err := t.checkOutbox(src, dst, size)
+	if err != nil {
+		return Emitted{}, err
+	}
+	writes, err := emit.MaxWrites(src)
+	if err != nil {
+		return Emitted{}, err
+	}
+	if err := t.writeStreamOp(writes); err != nil {
+		return Emitted{}, err
+	}
+	if t.outbox == nil {
+		t.outbox = map[string]uint64{}
+	}
+	for _, key := range counted {
+		t.outbox[key] += size
+	}
+	t.streamOps = append(t.streamOps, op)
+	t.emits++
+	return Emitted{Index: t.emits - 1}, nil
+}
+
+// checkOutbox fails when the outbox of the sender src would hold more than
+// its limits with an event of size bytes for the receiver dst: the bytes of
+// its counts at the snapshot of t and of the events of t. It returns the
+// keys of the counts that the event counts in.
+func (t *Tx) checkOutbox(src, dst keyspace.Tenant, size uint64) ([]string, error) {
+	sender, err := keyspace.OutboxSenderStatsKey(src)
+	if err != nil {
+		return nil, err
+	}
+	held := func(key []byte) (uint64, error) {
+		v, found, err := t.Lookup(key)
+		if err != nil || !found {
+			return t.outbox[string(key)], err
+		}
+		s, err := keyspace.DecodeOutboxStats(v)
+		if err != nil {
+			return 0, err
+		}
+		return s.Bytes + t.outbox[string(key)], nil
+	}
+	over := func(used, limit uint64) bool { return size > limit || used > limit-size }
+	senderBytes, err := held(sender)
+	if err != nil {
+		return nil, err
+	}
+	if src.HasTenant() {
+		if over(senderBytes, commitrequest.MaxOutboxSenderBytes) {
+			return nil, outboxFull(reasons.TenantQuotaExceeded, fmt.Sprintf("the sender tenant holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receivers store them", senderBytes, size, commitrequest.MaxOutboxSenderBytes))
+		}
+		return []string{string(sender)}, nil
+	}
+	dest, err := keyspace.OutboxDestStatsKey(dst)
+	if err != nil {
+		return nil, err
+	}
+	destBytes, err := held(dest)
+	if err != nil {
+		return nil, err
+	}
+	if over(destBytes, commitrequest.MaxOutboxSenderBytes) {
+		return nil, outboxFull(reasons.TenantQuotaExceeded, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO for the receiver that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receiver stores them", destBytes, size, commitrequest.MaxOutboxSenderBytes))
+	}
+	if over(senderBytes, commitrequest.MaxOutboxGlobalBytes) {
+		return nil, outboxFull(reasons.BufferFull, fmt.Sprintf("the Global Shard holds %d bytes of events of EMIT ASYNC INTO that are not delivered, and an event of %d bytes would pass the limit of %d bytes; wait until the receivers store them", senderBytes, size, commitrequest.MaxOutboxGlobalBytes))
+	}
+	return []string{string(sender), string(dest)}, nil
+}
+
+// outboxFull returns the error of an EMIT ASYNC INTO that a limit of the
+// outbox has no room for.
+func outboxFull(reason reasons.Error, msg string) error {
+	return dberr.New(reason, msg, dberr.Field(reasons.MetadataLimit, "outbox"))
+}
+
+// outboxEmit returns the OutboxEmit of the operation op of an EMIT ASYNC
+// INTO, whose event the catalog version version built.
+func outboxEmit(op *streamOp, version logentry.LSN) commitrequest.OutboxEmit {
+	e := op.event
+	kind := keyspace.OutboxTargetStream
+	if op.objectType == catalog.ObjectQueue {
+		kind = keyspace.OutboxTargetQueue
+	}
+	headers := make([]keyspace.OutboxHeader, len(e.Headers))
+	for i, h := range e.Headers {
+		headers[i] = keyspace.OutboxHeader{Name: h.Name, Value: h.Value}
+	}
+	return commitrequest.OutboxEmit{
+		Dst: op.dst, Target: uint64(op.stream), TargetKind: kind, TargetSchema: op.schema, TargetName: op.object,
+		Payload: keyspace.OutboxPayload{
+			EventID: e.EventID, CatalogVersion: uint64(version), HasOrderingKey: e.HasOrderingKey, OrderingKey: e.OrderingKey,
+			Headers: headers, Columns: e.Payload, CausedBy: e.CausedBy,
+		},
+	}
+}

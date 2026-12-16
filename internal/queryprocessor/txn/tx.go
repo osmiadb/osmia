@@ -233,9 +233,13 @@ type Tx struct {
 	streamOps   []streamOp
 	emits       int
 	streamBytes int64
-	names       streamNames
-	receipts    map[string]struct{}
-	finish      func(commitrequest.Finalized) error
+	// outbox holds the bytes of the events of the EMIT ASYNC INTOs of tx by
+	// the key of the counts of the outbox that each counts in
+	// (outbox.go).
+	outbox   map[string]uint64
+	names    streamNames
+	receipts map[string]struct{}
+	finish   func(commitrequest.Finalized) error
 	// dlq is what the statements of tx took from the DLQs of the Consumers
 	// (consumers.go).
 	dlq dlqTaken

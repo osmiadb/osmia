@@ -158,8 +158,15 @@
 //     floor of the reads of the SHARED tables of a commit starts at the send
 //     that the first pass gave it (committerStart).
 //  3. The checks of the reads, of the pages, of the Streams, of the
-//     Consumers, and of the Schedules, and the plan of the serial run
-//     (SerialPlan), read the state of every commit.
+//     outbox, of the Consumers, and of the Schedules, and the plan of the
+//     serial run (SerialPlan), read the state of every commit.
+//
+// The checks of the outbox (outboxcheck.go) read the entries only of a run
+// whose history holds a request of the outbox (usesOutbox): the second pass
+// applies each entry to them, and the third gives them the DROP OUTBOX
+// statements of the history, each with the commit times of the requests
+// around it, and the commit time after which the history says that the
+// background work of the node had ended (ConsumeOutboxSettled).
 //
 // A statement of a transaction that ran across RENAME TO or RENAME COLUMN
 // binds against the catalog of its snapshot and runs by the IDs of that

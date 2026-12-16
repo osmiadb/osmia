@@ -156,6 +156,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{check.SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
 				faultVariant{"a kill of a server right after the firing of a Schedule", check.ScheduleKillScenes, scheduleFaultRun(scheduleKill)},
+				faultVariant{"a kill of a server after the delivery and the sweeps of the outboxes of EMIT ASYNC INTO", nil, outboxFaultRun(outboxKill)},
 			)
 		}
 	case FaultWrite:

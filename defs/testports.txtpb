@@ -362,6 +362,11 @@ names {
   description: "A read of the storage engine that started before the storage engine broke returns after the break"
 }
 names {
+  name: "outbox_upkeep_quiet"
+  port: PORT_SCENE
+  description: "The upkeep of the outboxes of the node ends a pass that retired no record of an event of `EMIT ASYNC INTO`, met no error and no wake, and leaves no work before a later time of the clock"
+}
+names {
   name: "alter_rows_built_again"
   port: PORT_SCENE
   description: "The leader builds the writes of the rows of a transaction again with a catalog in which an `ALTER TABLE` that committed after the snapshot of the transaction changed the definition of a table that the transaction wrote"

@@ -286,17 +286,20 @@ const (
 	SkipTable
 	SkipEvent
 	SkipDeadLetter
+	SkipAsyncEvent
 )
 
 // SkipKindOf returns the kind of the statement sql: an INSERT into a table,
-// an EMIT, or an INSERT INTO dead_letters() with ON ROW ERROR SKIP, or
-// SkipNone.
+// an EMIT, an INSERT INTO dead_letters(), or an EMIT ASYNC INTO with ON ROW
+// ERROR SKIP, or SkipNone.
 func SkipKindOf(sql string) int {
 	switch {
 	case !strings.Contains(sql, " ON ROW ERROR SKIP"):
 		return SkipNone
 	case strings.HasPrefix(sql, "EMIT INTO "):
 		return SkipEvent
+	case strings.HasPrefix(sql, "EMIT ASYNC INTO "):
+		return SkipAsyncEvent
 	case strings.HasPrefix(sql, "INSERT INTO dead_letters("):
 		return SkipDeadLetter
 	case strings.HasPrefix(sql, "INSERT INTO "):
@@ -306,7 +309,9 @@ func SkipKindOf(sql string) int {
 }
 
 // CountSkipScenes counts the scenes of ON ROW ERROR SKIP of ops
-// (SkipSceneNames), except SceneSkipSQLCLI.
+// (SkipSceneNames), except SceneSkipSQLCLI, and SceneSkipAsyncEventRows.
+// SceneSkipCombined is a transaction that skips rows of an INSERT into a
+// table, of an EMIT, and of an INSERT INTO dead_letters().
 func CountSkipScenes(ops []history.Op) Scenes {
 	s := Scenes{}
 	for _, name := range SkipSceneNames {
@@ -314,7 +319,7 @@ func CountSkipScenes(ops []history.Op) Scenes {
 			s[name] = 0
 		}
 	}
-	rowScenes := map[int]string{SkipTable: SceneSkipTableRows, SkipEvent: SceneSkipEventRows, SkipDeadLetter: SceneSkipDeadLetterRows}
+	rowScenes := map[int]string{SkipTable: SceneSkipTableRows, SkipEvent: SceneSkipEventRows, SkipDeadLetter: SceneSkipDeadLetterRows, SkipAsyncEvent: SceneSkipAsyncEventRows}
 	for _, op := range ops {
 		req := op.Request
 		if req == nil || req.Method == history.MethodQuery {
@@ -353,7 +358,7 @@ func CountSkipScenes(ops []history.Op) Scenes {
 		case op.Response.Replayed:
 			s[SceneSkipReplayed]++
 		}
-		if !req.DryRun && len(skipped) == 3 {
+		if !req.DryRun && skipped[SkipTable] && skipped[SkipEvent] && skipped[SkipDeadLetter] {
 			s[SceneSkipCombined]++
 		}
 		if !req.DryRun && inCommit && req.CommitSteps > 0 {

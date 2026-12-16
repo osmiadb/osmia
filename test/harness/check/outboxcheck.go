@@ -327,6 +327,8 @@ type outboxEvent struct {
 	// payloadGone is the commit time of the entry that deleted its payload,
 	// or 0.
 	payloadGone int64
+	// whilePaused says that PAUSE OUTBOX held the outbox at its emit.
+	whilePaused bool
 }
 
 // outboxRemoval is the entry that removed an event from the outbox of its
@@ -734,7 +736,7 @@ func (o *outboxChecker) emitted(e outboxEntry, w *entryWork) {
 			o.add("EV-1", "the committed entries at LSN %d on %s and at LSN %d on %s both emit the event %x", old.lsn, old.shard, e.lsn, e.shard, id)
 			continue
 		}
-		o.events[id] = &outboxEvent{id: id, g: k.Group, pos: k.Pos, shard: e.shard, lsn: e.lsn, emittedAt: e.at, hour: v.EmitHour, causedBy: p.CausedBy}
+		o.events[id] = &outboxEvent{id: id, g: k.Group, pos: k.Pos, shard: e.shard, lsn: e.lsn, emittedAt: e.at, hour: v.EmitHour, causedBy: p.CausedBy, whilePaused: o.paused}
 	}
 }
 
@@ -1077,14 +1079,16 @@ func (o *outboxChecker) checkRemoval(ev *outboxEvent, stores []outboxStore) {
 // the drop of its target.
 func (o *outboxChecker) discarded(ev *outboxEvent) bool {
 	r := ev.removal
-	if r.purge != nil && r.purge.force || o.cutOff(ev) || o.droppedOut(ev) {
-		return true
-	}
-	// The sender may commit the discard before the entry of Meta that
-	// drops the target in the commit order, as the catalog of the sender is
-	// older, and not before its commit time.
+	return r.purge != nil && r.purge.force || o.cutOff(ev) || o.droppedOut(ev) || o.discardedByTarget(ev)
+}
+
+// discardedByTarget reports whether the drop of the target of the event ev
+// explains its removal. The sender may commit the discard before the entry
+// of Meta that drops the target in the commit order, as the catalog of the
+// sender is older, and not before its commit time.
+func (o *outboxChecker) discardedByTarget(ev *outboxEvent) bool {
 	at, ok := o.dropped[ev.g.Target]
-	return ok && at <= r.at
+	return ok && at <= ev.removal.at
 }
 
 // cutOff reports whether a cutoff of DROP OUTBOX TO that the receiver

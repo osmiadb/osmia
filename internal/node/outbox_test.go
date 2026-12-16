@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -25,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // distinctTenants returns k tenants of testTenantType, each on a Data Shard
@@ -880,6 +882,65 @@ func TestDropOutboxWakesTheUpkeep(t *testing.T) {
 		advanceHours(t, n, v, 2)
 		if got := countKeys(t, sh, keyspace.OutboxHourRefSpan()); got != 0 {
 			t.Errorf("the sender holds %d counts of hours after an hour, want 0", got)
+		}
+	})
+}
+
+// A pass of the upkeep is quiet (the scene "outbox_upkeep_quiet") when it
+// ends with no work before a later time of the clock. A pass during which
+// the clock passed the hour of a sweep that a shard that the pass had
+// already left needs is not quiet, and has work at once: the next pass
+// sweeps, and then it is quiet. So a quiet pass whose end read the clock
+// after a move of the clock left no sweep due at that time.
+func TestAPassOfTheUpkeepThatTheClockPassesIsNotQuiet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		ex := background.New(background.Options{Clock: v, Stepped: true})
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		n := leadNode(t, Options{InMemory: true, Clock: v, Executor: ex})
+		e := n.outbox
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 3)
+		index := func(id string) int { return slices.Index(n.dataShards, shardOf(n, id)) }
+		slices.SortFunc(ts, func(x, y string) int { return index(x) - index(y) })
+		a, b := ts[0], ts[1]
+		sender := shardOf(n, a)
+		quiet := func() uint64 { return testport.SceneCount("outbox_upkeep_quiet") }
+
+		before := quiet()
+		ids := emitAsync(t, n, a, events, b, 'q', 2)
+		n.o.Executor.RunUntilQuiet()
+		checkStored(t, n, events, b, ids)
+		if testport.Enabled && quiet() == before {
+			t.Fatal("the upkeep ended no quiet pass after it retired the records of the events, with the sweep of their hour at a later time")
+		}
+		if got := countKeys(t, sender, keyspace.OutboxHourRefSpan()); got == 0 {
+			t.Fatal("the sender holds no count of the hour of its events before the hour passed")
+		}
+
+		before = quiet()
+		e.wakeUpkeep()
+		stepUntil(t, ex, func() bool { return e.upInPass && e.upShard > index(a) })
+		if !e.upInPass || e.upShard <= index(a) {
+			t.Fatalf("the pass of the upkeep is at shard %d, in a pass %t, want a pass after the shard %d of the sender", e.upShard, e.upInPass, index(a))
+		}
+		if _, err := v.Advance(3 * time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		stepUntil(t, ex, func() bool { return !e.upInPass })
+		if got := quiet() - before; got != 0 {
+			t.Errorf("the pass of the upkeep that the clock passed the hour of the sweep of shard %d during recorded %d quiet passes, want 0", index(a), got)
+		}
+		n.o.Executor.RunUntilQuiet()
+		if got := quiet() - before; testport.Enabled && got != 1 {
+			t.Errorf("the upkeep recorded %d quiet passes after the move of the clock, want the one after the sweep", got)
+		}
+		if got := countKeys(t, sender, keyspace.OutboxHourRefSpan()); got != 0 {
+			t.Errorf("the sender holds %d counts of hours after the quiet pass, want 0", got)
 		}
 	})
 }

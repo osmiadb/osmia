@@ -1,0 +1,521 @@
+package check
+
+import (
+	"maps"
+	"slices"
+
+	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+)
+
+// The scenes of the events of EMIT ASYNC INTO. The checks of the outbox
+// count them on the committed entries and on the requests of the history,
+// and the drive of a run of the outboxes counts those that need what the
+// server shows while it runs (test/harness/outboxload.go).
+const (
+	// SceneOutboxAcrossTypes is a store of an event whose sender and
+	// receiver are tenants of two tenant types, SceneOutboxFromGlobal one
+	// whose sender is the Global Shard and whose receiver is a tenant, and
+	// SceneOutboxToGlobal one whose sender is a tenant and whose target is
+	// a global Stream or Queue.
+	SceneOutboxAcrossTypes = "outbox_stored_across_tenant_types"
+	SceneOutboxFromGlobal  = "outbox_stored_from_global"
+	SceneOutboxToGlobal    = "outbox_stored_to_global"
+	// SceneOutboxFanOut is a committed EMIT ASYNC INTO with FROM a table
+	// whose events go to two receivers or more.
+	SceneOutboxFanOut = "outbox_from_table_fan_out"
+	// SceneOutboxPausedGroup is a group of events (sender, receiver,
+	// target) of which two events or more were emitted while PAUSE OUTBOX
+	// held the outbox, and were stored after RESUME OUTBOX.
+	SceneOutboxPausedGroup = "outbox_paused_group_stored_after_resume"
+	// SceneOutboxRolledBack is a Transaction with EMIT ASYNC INTO that its
+	// client ended with RollbackTx.
+	SceneOutboxRolledBack = "outbox_emit_rolled_back"
+	// SceneOutboxCommitSteps is a committed Transaction whose CommitTx.steps
+	// settle a delivery and emit with EMIT ASYNC INTO.
+	SceneOutboxCommitSteps = "outbox_emit_in_commit_steps_with_settlement"
+	// SceneOutboxFenceHeld is a group whose receiver is fenced that waits in
+	// the outbox of its sender while the groups of the same sender to other
+	// receivers are stored, and SceneOutboxFullHeld one whose target has no
+	// room within max_size_per_tenant for its receiver. The drive counts
+	// them from system.outbox.
+	SceneOutboxFenceHeld = "outbox_fenced_receiver_held_others_stored"
+	SceneOutboxFullHeld  = "outbox_full_target_held_others_stored"
+	// SceneOutboxAlteredWhileWaiting is an ALTER STREAM that adds a column
+	// to the target of a group that waits, whose events are stored after
+	// it. The drive counts it.
+	SceneOutboxAlteredWhileWaiting = "outbox_altered_target_while_waiting"
+	// The scenes of the statements of Control that succeeded and changed
+	// the state: a PAUSE OUTBOX, and a DROP OUTBOX FROM a tenant, TO a
+	// tenant, FROM or TO GLOBAL, and with ON, that discarded events.
+	// SceneOutboxControlUnchanged is a PAUSE OUTBOX or a RESUME OUTBOX
+	// that found the state that it asks for.
+	SceneOutboxPaused           = "outbox_paused"
+	SceneOutboxControlUnchanged = "outbox_control_unchanged"
+	SceneOutboxDropFromTenant   = "outbox_drop_from_tenant"
+	SceneOutboxDropToTenant     = "outbox_drop_to_tenant"
+	SceneOutboxDropGlobal       = "outbox_drop_global"
+	SceneOutboxDropOn           = "outbox_drop_on_target"
+	// SceneOutboxTargetDropped is an event that its sender discarded
+	// because DROP STREAM dropped its target, and SceneOutboxPurgeForce one
+	// that a PURGE TENANT FORCE of its sender discarded.
+	SceneOutboxTargetDropped = "outbox_discarded_target_dropped"
+	SceneOutboxPurgeForce    = "outbox_discarded_by_purge_force"
+	// SceneOutboxPurgeDrained is a committed PURGE TENANT without FORCE of a
+	// tenant that sent events with EMIT ASYNC INTO before it.
+	SceneOutboxPurgeDrained = "outbox_purge_after_drain"
+	// SceneOutboxStoredAfterPurge is a store of an event by a receiver after
+	// a PURGE TENANT of the receiver.
+	SceneOutboxStoredAfterPurge = "outbox_stored_after_receiver_purge"
+	// SceneOutboxRetiredSwept is a retired record of a store that a sweep
+	// deleted, and SceneOutboxPayloadSwept a payload of a removed event
+	// that a sweep deleted. SceneOutboxSettled is a run whose history says
+	// when the background work of the node had ended, after which the
+	// checks of the sweeps ran.
+	SceneOutboxRetiredSwept = "outbox_retired_record_swept"
+	SceneOutboxPayloadSwept = "outbox_payload_swept"
+	SceneOutboxSettled      = "outbox_sweeps_settled"
+	// SceneSkipAsyncEventRows is a committed EMIT ASYNC INTO with ON ROW
+	// ERROR SKIP and RETURNING that returned a row and skipped another.
+	SceneSkipAsyncEventRows = "skip_async_event_rows_returned_and_skipped"
+	// SceneOutboxRedeliveredAfterKill is an event that a receiver stored
+	// in a life of a server that a kill ended, and whose sender removed it
+	// as stored in a later life: the sender sent it again after the
+	// restart, and the receiver did not store it twice.
+	SceneOutboxRedeliveredAfterKill = "outbox_redelivered_after_kill"
+)
+
+// OutboxSceneNames are the scenes of the events of EMIT ASYNC INTO that the
+// runs of the outboxes reach (test/harness/outboxload.go).
+var OutboxSceneNames = []string{
+	SceneOutboxAcrossTypes, SceneOutboxFromGlobal, SceneOutboxToGlobal, SceneOutboxFanOut, SceneOutboxPausedGroup,
+	SceneOutboxRolledBack, SceneOutboxCommitSteps, SceneOutboxFenceHeld, SceneOutboxFullHeld, SceneOutboxAlteredWhileWaiting,
+	SceneOutboxPaused, SceneOutboxControlUnchanged, SceneOutboxDropFromTenant, SceneOutboxDropToTenant, SceneOutboxDropGlobal, SceneOutboxDropOn,
+	SceneOutboxTargetDropped, SceneOutboxPurgeForce, SceneOutboxPurgeDrained, SceneOutboxStoredAfterPurge,
+	SceneOutboxRetiredSwept, SceneOutboxPayloadSwept, SceneOutboxSettled, SceneSkipAsyncEventRows,
+}
+
+// The refusals of the requests of the outboxes, each a scene when the
+// server answered with its reason: an EMIT ASYNC INTO with VISIBLE AFTER,
+// with _receipt in its RETURNING, and without the column of TENANT KEY of
+// its target, and a PURGE TENANT of a tenant with events of each category
+// that it has not finished.
+const (
+	RefusalEmitAsyncVisible   = "refused_emit_async_visible"
+	RefusalEmitAsyncReceipt   = "refused_emit_async_returning_receipt"
+	RefusalEmitAsyncTenantKey = "refused_emit_async_without_tenant_key"
+	RefusalPurgePending       = "refused_purge_pending"
+	RefusalPurgeDLQ           = "refused_purge_dlq"
+	RefusalPurgeScheduled     = "refused_purge_scheduled"
+	RefusalPurgeOutbox        = "refused_purge_outbox"
+)
+
+// OutboxDropStream is the Stream of the runs of the outboxes that the drive
+// drops while events to it wait, and OutboxStreams the Streams of those
+// runs.
+const OutboxDropStream = "ev_obdrop"
+
+var OutboxStreams = []StreamSpec{{Name: OutboxDropStream, Shape: baseShape}}
+
+// ConsumeOutboxSettled is the kind of a record of the Consumers that says
+// that the background work of the node had ended when the client recorded
+// it: a pass of the upkeep of the outboxes whose end read the clock after
+// its last move before the batch before the record left no work before a
+// later time of the clock. The clock stood still from that move to the
+// record, and the commit time of that batch is the time settled of the
+// checks of the sweeps (outboxChecker).
+const ConsumeOutboxSettled = "outbox_settled"
+
+// The actions of the statements of the outbox that a client sends with
+// Control.
+const (
+	ActionPauseOutbox  = "PAUSE"
+	ActionResumeOutbox = "RESUME"
+	ActionDropOutbox   = "DROP"
+)
+
+// usesOutbox reports whether the history of c holds a request of the
+// outbox: a statement EMIT ASYNC INTO, or a statement of the outbox that a
+// client sent with Control. The checks of the outbox read the entries only
+// of such a run.
+func (c *TxChecker) usesOutbox() bool {
+	for _, stmts := range c.statements {
+		if slices.ContainsFunc(stmts, isAsyncEmit) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(c.consumes, func(rc history.ConsumeRecord) bool {
+		return rc.Control != nil && rc.Control.Kind == KindOutbox
+	})
+}
+
+// isAsyncEmit reports whether s is an EMIT ASYNC INTO.
+func isAsyncEmit(s syntax.Statement) bool {
+	e, ok := s.(*syntax.Emit)
+	return ok && e.Async
+}
+
+// applyOutbox applies the committed entry at lsn, whose changes are ch, of
+// the batch of operation batch, or -1, to the checks of the outbox.
+func (c *TxChecker) applyOutbox(lsn logentry.LSN, batch int, ch *entryChanges) error {
+	var purges []outboxPurge
+	if batch >= 0 {
+		for _, s := range c.statements[batch] {
+			if p, ok := s.(*syntax.PurgeTenant); ok {
+				purges = append(purges, outboxPurge{tenant: sqlmodel.TenantKeyspace(c.ops[batch].Request.Tenant), force: p.Force})
+			}
+		}
+	}
+	return c.outbox.apply(outboxEntryOf(lsn, c.shardOf[lsn], c.leaderTime[lsn].UnixMicro(), ch, purges))
+}
+
+// finishOutbox runs the checks of the outbox that need every entry, with the
+// DROP OUTBOX statements and the time settled of the history.
+func (c *TxChecker) finishOutbox() {
+	c.outbox.drops = c.outboxDrops()
+	c.outbox.settled = c.outboxSettled()
+	c.violations = append(c.violations, c.outbox.finish()...)
+	c.checkDropCounts()
+	c.countOutboxScenes()
+}
+
+// commitTimes returns the commit times of the entries of the operations of
+// c that ended before the event at of the history (before), and the
+// earliest of those of the operations that started at or after the event
+// after (after), or 0 for none. Every shard of a node takes its commit
+// times from one clock, so a statement that ran between the two events
+// committed at times after before and before after.
+func (c *TxChecker) commitTimes(at, from int) (before, after int64) {
+	for i, op := range c.ops {
+		for _, lsn := range c.committed[i] {
+			t := c.leaderTime[lsn].UnixMicro()
+			if op.Ended >= 0 && op.Ended < at {
+				before = max(before, t)
+			}
+			if op.Invoked >= from && (after == 0 || t < after) {
+				after = t
+			}
+		}
+	}
+	return before, after
+}
+
+// dropScope is what a DROP OUTBOX names: whether it is TO, the tenant of
+// TENANT, or no tenant for GLOBAL, and its target with ON, or "".
+type dropScope struct {
+	to     bool
+	tenant keyspace.Tenant
+	on     string
+}
+
+// parseDropOutbox returns the scope of the DROP OUTBOX sql, and false for
+// another statement, or for a tenant that is not a constant text.
+func parseDropOutbox(sql string) (dropScope, bool) {
+	p, err := syntax.Parse(sql)
+	if err != nil {
+		return dropScope{}, false
+	}
+	d, ok := p.Statement.(*syntax.DropOutbox)
+	if !ok {
+		return dropScope{}, false
+	}
+	scope := dropScope{to: d.To, tenant: keyspace.NoTenant()}
+	if d.TenantType != nil {
+		lit, ok := d.Tenant.(*syntax.Literal)
+		if !ok || lit.Kind != syntax.LiteralString {
+			return dropScope{}, false
+		}
+		ref := lit.Text
+		if name := d.TenantType.Name.Name; name != sqlmodel.TenantTypeName {
+			ref = name + sqlmodel.TenantRefSep + ref
+		}
+		scope.tenant = sqlmodel.TenantKeyspace(ref)
+	}
+	if d.On != nil {
+		scope.on = d.On.Name.Name
+	}
+	return scope, true
+}
+
+// outboxDrops returns the DROP OUTBOX statements of the history that did
+// not fail, with the commit times that hold each: from the last commit of
+// a request that ended before it started, up to the first commit of a
+// request that started after its answer, or with no end when its outcome
+// is unknown. A DROP OUTBOX with ON gives one drop of each object that had
+// its name.
+func (c *TxChecker) outboxDrops() []outboxDrop {
+	var out []outboxDrop
+	for _, rc := range c.consumes {
+		r := rc.Control
+		if r == nil || r.Kind != KindOutbox || r.Action != ActionDropOutbox || r.Outcome == history.Fail {
+			continue
+		}
+		scope, ok := parseDropOutbox(r.SQL)
+		if !ok {
+			continue
+		}
+		start, end := c.commitTimes(r.Invoked, rc.At)
+		if r.Outcome != history.OK {
+			end = 0
+		}
+		d := outboxDrop{to: scope.to, tenant: scope.tenant, start: start, end: end}
+		if scope.on == "" {
+			out = append(out, d)
+			continue
+		}
+		for _, id := range slices.Sorted(maps.Keys(c.streams.names)) {
+			if c.streams.names[id] == scope.on {
+				d.target = uint64(id)
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// outboxSettled returns the time settled of the checks of the sweeps: the
+// commit time of the batch before the last record of the Consumers of the
+// kind ConsumeOutboxSettled, or 0 for none.
+func (c *TxChecker) outboxSettled() int64 {
+	var settled int64
+	for _, rc := range c.consumes {
+		if rc.Kind == ConsumeOutboxSettled {
+			before, _ := c.commitTimes(rc.At, rc.At)
+			settled = before
+		}
+	}
+	return settled
+}
+
+// checkDropCounts checks the count of each DROP OUTBOX that succeeded,
+// whose end the history gives: the events that the drop discarded, which
+// the senders removed in its window and in its scope without a store of
+// them that they acknowledged, and whose removal neither a PURGE TENANT
+// nor the drop of their target explains.
+func (c *TxChecker) checkDropCounts() {
+	for _, rc := range c.consumes {
+		r := rc.Control
+		if r == nil || r.Kind != KindOutbox || r.Action != ActionDropOutbox || r.Outcome != history.OK {
+			continue
+		}
+		scope, ok := parseDropOutbox(r.SQL)
+		if !ok {
+			continue
+		}
+		start, end := c.commitTimes(r.Invoked, rc.At)
+		if end == 0 {
+			continue
+		}
+		stored := c.outbox.storedIDs()
+		var n uint64
+		for id, ev := range c.outbox.events {
+			rm := ev.removal
+			if rm == nil || rm.acked && stored[id] || rm.purge != nil || rm.at < start || rm.at > end {
+				continue
+			}
+			if at, ok := c.outbox.dropped[ev.g.Target]; ok && at <= rm.at {
+				continue
+			}
+			party := ev.g.Src
+			if scope.to {
+				party = ev.g.Dst
+			}
+			if party != scope.tenant || scope.on != "" && c.streams.names[logentry.StreamID(ev.g.Target)] != scope.on {
+				continue
+			}
+			n++
+		}
+		if n != r.Count || r.Changed != (n > 0) {
+			c.add("EV-11", "record %d of the Consumers is the statement %q, which discarded %d events with changed %t, and the senders removed %d events of its scope while it ran", rc.Index, r.SQL, r.Count, r.Changed, n)
+		}
+	}
+}
+
+// storedIDs returns the IDs of the events that a receiver stored.
+func (o *outboxChecker) storedIDs() map[[16]byte]bool {
+	out := make(map[[16]byte]bool, len(o.stores))
+	for _, st := range o.stores {
+		out[st.event.EventID] = true
+	}
+	return out
+}
+
+// countOutboxScenes counts the scenes of the outbox that the entries and
+// the history show (OutboxSceneNames), but those of the drive.
+func (c *TxChecker) countOutboxScenes() {
+	s := Scenes{}
+	o := c.outbox
+	type group struct {
+		g      keyspace.OutboxGroup
+		resets int
+	}
+	paused := map[group]int{}
+	for _, st := range o.stores {
+		ev := o.events[st.event.EventID]
+		if ev == nil {
+			continue
+		}
+		src, dst := ev.g.Src, ev.g.Dst
+		switch {
+		case !src.HasTenant() && dst.HasTenant():
+			s[SceneOutboxFromGlobal]++
+		case src.HasTenant() && !dst.HasTenant():
+			s[SceneOutboxToGlobal]++
+		case src.HasTenant() && src.TypeID() != dst.TypeID():
+			s[SceneOutboxAcrossTypes]++
+		}
+		if st.resets > 0 {
+			s[SceneOutboxStoredAfterPurge]++
+		}
+		if ev.whilePaused {
+			paused[group{ev.g, st.resets}]++
+		}
+	}
+	for _, n := range paused {
+		if n >= 2 {
+			s[SceneOutboxPausedGroup]++
+		}
+	}
+	stored := o.storedIDs()
+	for id, ev := range o.events {
+		if ev.payloadGone > 0 && ev.removal != nil {
+			s[SceneOutboxPayloadSwept]++
+		}
+		r := ev.removal
+		switch {
+		case r == nil || r.acked && stored[id]:
+		case r.purge != nil && r.purge.force:
+			s[SceneOutboxPurgeForce]++
+		case o.discardedByTarget(ev):
+			s[SceneOutboxTargetDropped]++
+		}
+	}
+	for _, r := range o.retired {
+		if r.gone > 0 && !r.purged {
+			s[SceneOutboxRetiredSwept]++
+		}
+	}
+	if o.settled > 0 {
+		s[SceneOutboxSettled]++
+	}
+	c.countOutboxRequests(s)
+	for _, name := range OutboxSceneNames {
+		s[name] += 0
+	}
+	c.scenes.Add(s)
+}
+
+// countOutboxRequests counts in s the scenes of the outbox of the requests
+// of the history and of the statements of Control.
+func (c *TxChecker) countOutboxRequests(s Scenes) {
+	senders := map[string]bool{}
+	for i, op := range c.ops {
+		stmts := c.statements[i]
+		if op.Request == nil || !slices.ContainsFunc(stmts, isAsyncEmit) && !slices.ContainsFunc(stmts, isPurge) {
+			continue
+		}
+		if op.Finish == history.FinishRollback {
+			if slices.ContainsFunc(stmts, isAsyncEmit) {
+				s[SceneOutboxRolledBack]++
+			}
+			continue
+		}
+		if len(c.committed[i]) == 0 {
+			continue
+		}
+		if slices.ContainsFunc(stmts, func(st syntax.Statement) bool { p, ok := st.(*syntax.PurgeTenant); return ok && !p.Force }) && senders[op.Request.Tenant] {
+			s[SceneOutboxPurgeDrained]++
+		}
+		if slices.ContainsFunc(stmts, isAsyncEmit) {
+			senders[op.Request.Tenant] = true
+		}
+		if n := op.Request.CommitSteps; n > 0 && n <= len(stmts) {
+			last := stmts[len(stmts)-n:]
+			if slices.ContainsFunc(last, isAsyncEmit) && slices.ContainsFunc(last, func(st syntax.Statement) bool { _, ok := st.(*syntax.Settle); return ok }) {
+				s[SceneOutboxCommitSteps]++
+			}
+		}
+		if c.fannedOut(i) {
+			s[SceneOutboxFanOut]++
+		}
+	}
+	for _, rc := range c.consumes {
+		r := rc.Control
+		if r == nil || r.Kind != KindOutbox || r.Outcome != history.OK {
+			continue
+		}
+		switch {
+		case !r.Changed && r.Action != ActionDropOutbox:
+			s[SceneOutboxControlUnchanged]++
+		case r.Action == ActionPauseOutbox:
+			s[SceneOutboxPaused]++
+		case r.Action == ActionDropOutbox && r.Count > 0:
+			scope, ok := parseDropOutbox(r.SQL)
+			switch {
+			case !ok:
+			case !scope.tenant.HasTenant():
+				s[SceneOutboxDropGlobal]++
+			case scope.to:
+				s[SceneOutboxDropToTenant]++
+			default:
+				s[SceneOutboxDropFromTenant]++
+			}
+			if ok && scope.on != "" {
+				s[SceneOutboxDropOn]++
+			}
+		}
+	}
+}
+
+// isPurge reports whether s is a PURGE TENANT.
+func isPurge(s syntax.Statement) bool {
+	_, ok := s.(*syntax.PurgeTenant)
+	return ok
+}
+
+// fannedOut reports whether a committed entry of operation i emitted
+// events with an EMIT ASYNC INTO with FROM a table to two receivers or
+// more.
+func (c *TxChecker) fannedOut(i int) bool {
+	if !slices.ContainsFunc(c.statements[i], func(s syntax.Statement) bool {
+		e, ok := s.(*syntax.Emit)
+		return ok && e.Async && e.From != nil
+	}) {
+		return false
+	}
+	dsts := map[keyspace.Tenant]bool{}
+	for _, ev := range c.outbox.events {
+		if slices.Contains(c.committed[i], ev.lsn) {
+			dsts[ev.g.Dst] = true
+		}
+	}
+	return len(dsts) >= 2
+}
+
+// CountOutboxKillScenes counts SceneOutboxRedeliveredAfterKill in the run
+// that c checked, whose lives ended as ends says: an event that a receiver
+// stored before the start of a life after a kill, and that its sender
+// removed as stored after that start.
+func CountOutboxKillScenes(c *TxChecker, ends LifeEnds) Scenes {
+	s := Scenes{SceneOutboxRedeliveredAfterKill: 0}
+	if c.outbox == nil {
+		return s
+	}
+	for _, life := range ends.Killed {
+		if life+1 >= len(ends.Starts) || ends.Starts[life+1].IsZero() {
+			continue
+		}
+		start := ends.Starts[life+1].UnixMicro()
+		for _, st := range c.outbox.stores {
+			ev := c.outbox.events[st.event.EventID]
+			if ev != nil && ev.removal != nil && ev.removal.acked && st.at < start && ev.removal.at >= start {
+				s[SceneOutboxRedeliveredAfterKill]++
+			}
+		}
+	}
+	return s
+}

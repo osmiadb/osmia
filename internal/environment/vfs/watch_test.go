@@ -85,7 +85,7 @@ func openWatched(t *testing.T, inject vfs.Injector, s *stalls) (vfs.File, vfs.Di
 	t.Helper()
 	mem := vfs.NewMem()
 	writeFile(t, mem, "/f", "abc", true)
-	w := vfs.NewWatch(vfs.NewFault(mem, inject), vfs.StallLimit, clock.Real{}.Now, s.stalled)
+	w := vfs.NewWatch(vfs.NewFault(mem, inject), vfs.StallLimit, clock.Monotonic, s.stalled)
 	t.Cleanup(w.Close)
 	f, err := w.OpenReadWrite("/f")
 	must(t, err)
@@ -234,7 +234,7 @@ func TestWatchReportsNothingAfterClose(t *testing.T) {
 		s := &stalls{}
 		mem := vfs.NewMem()
 		writeFile(t, mem, "/f", "abc", true)
-		w := vfs.NewWatch(vfs.NewFault(mem, b.inject), vfs.StallLimit, clock.Real{}.Now, s.stalled)
+		w := vfs.NewWatch(vfs.NewFault(mem, b.inject), vfs.StallLimit, clock.Monotonic, s.stalled)
 		f, err := w.OpenReadWrite("/f")
 		must(t, err)
 		defer closeFile(t, f)

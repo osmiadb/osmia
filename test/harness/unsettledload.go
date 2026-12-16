@@ -644,7 +644,13 @@ func (cw *consumerWorker) refusalSteps() []refusalStep {
 // name in its metadata, unless typ is "". It returns whether the answer says
 // whether the rule holds.
 func (cw *consumerWorker) recordRefusal(step, want, typ, name string, sendErr error, batch bool) (bool, error) {
-	rec := &history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name, Outcome: history.OK}
+	return cw.recordAnswer(&history.ProbeRecord{Step: step, Want: want, WantType: typ, WantName: name}, sendErr, batch)
+}
+
+// recordAnswer records the answer sendErr of the request of the refusal
+// rec, as recordRefusal does.
+func (cw *consumerWorker) recordAnswer(rec *history.ProbeRecord, sendErr error, batch bool) (bool, error) {
+	rec.Outcome = history.OK
 	if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
 		rec.Outcome = history.Fail
 		for _, d := range ce.Details() {
@@ -653,7 +659,8 @@ func (cw *consumerWorker) recordRefusal(step, want, typ, name string, sendErr er
 				return false, derr
 			}
 			if info, ok := m.(*errdetails.ErrorInfo); ok {
-				rec.Reason, rec.ObjectType, rec.ObjectName = info.GetReason(), info.GetMetadata()["objectType"], info.GetMetadata()["objectName"]
+				md := info.GetMetadata()
+				rec.Reason, rec.ObjectType, rec.ObjectName, rec.Category = info.GetReason(), md["objectType"], md["objectName"], md["pendingCategory"]
 			}
 		}
 	}

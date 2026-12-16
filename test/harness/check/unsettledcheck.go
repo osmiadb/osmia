@@ -32,7 +32,7 @@ import (
 //     process (EV-6), the events in process stay within max_inflight_per_tenant
 //     or max_inflight (EV-7), and no count passes max_deliver or max_defer,
 //   - each request of refusalSteps failed with its reason, and the objectType
-//     and the objectName of its rule,
+//     and the objectName of its rule, or its pendingCategory,
 //   - after the load, the counts of each Consumer and Queue that
 //     unsettled_events() gives are those of the views of the tenants, of the
 //     view of the stats, and of the metrics; a Queue keeps the unsettled and
@@ -279,7 +279,8 @@ func (c *TxChecker) countWalkOverlaps(rc history.ConsumeRecord) {
 
 // checkRefusal checks the answer of the request of refusalSteps of the
 // record rc: it failed with its reason, and with the objectType and the
-// objectName of its rule, when the request names them.
+// objectName of its rule, or the pendingCategory, when the request names
+// them.
 func (c *TxChecker) checkRefusal(rc history.ConsumeRecord) {
 	p := rc.Probe
 	if p.Outcome == history.Unknown {
@@ -293,6 +294,8 @@ func (c *TxChecker) checkRefusal(rc history.ConsumeRecord) {
 		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s, and the server refuses it with %s", rc.Index, p.Step, p.Reason, p.Want)
 	case p.WantType != "" && (p.ObjectType != p.WantType || p.ObjectName != p.WantName):
 		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s on the %s %s, and the rule is of the %s %s", rc.Index, p.Step, p.Reason, p.ObjectType, p.ObjectName, p.WantType, p.WantName)
+	case p.WantCategory != "" && p.Category != p.WantCategory:
+		c.add(inv, "record %d of the Consumers is the request %s, which failed with %s and the pendingCategory %q, and the tenant has events of the category %q first", rc.Index, p.Step, p.Reason, p.Category, p.WantCategory)
 	default:
 		c.consumers.scenes[p.Step]++
 	}

@@ -100,6 +100,8 @@ type controlResponse struct {
 	Error string `json:"error,omitempty"`
 	// Now is the time of the clock after a clock request.
 	Now string `json:"now,omitempty"`
+	// Count is the count of a scene request.
+	Count *uint64 `json:"count,omitempty"`
 }
 
 // control is the control connection of a server process.

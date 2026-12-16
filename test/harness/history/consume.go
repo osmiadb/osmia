@@ -6,8 +6,8 @@ const (
 	ConsumeSettle     = "settle"
 	ConsumeDisconnect = "disconnect"
 	ConsumeProbe      = "probe"
-	// ConsumeControl is the kind of a record of a PAUSE or a RESUME that the
-	// controller sent with Control.
+	// ConsumeControl is the kind of a record of a statement that a client
+	// sent with Control.
 	ConsumeControl = "control"
 	// ConsumeWalk and ConsumeReconcile are the kinds of the records of a
 	// walk of the unsettled events and of a reconciliation of their counts.
@@ -43,7 +43,7 @@ type ConsumeRecord struct {
 	Unsettled int `json:"unsettled,omitempty"`
 	// Probe is the step of the probes of the limits of its record.
 	Probe *ProbeRecord `json:"probe,omitempty"`
-	// Control is the PAUSE or the RESUME of the controller of its record,
+	// Control is the statement that a client sent with Control of its record,
 	// whose target Consumer names.
 	Control *ControlRecord `json:"control,omitempty"`
 	// OneTenant is the tenant ref of the tenant of SubscribeInit.tenant of
@@ -92,27 +92,31 @@ type SettleRecord struct {
 
 // ProbeRecord is a step of the probes of the limits: its name, the reason of
 // the error with which it fails, or "" for a step that succeeds, with the
-// objectType and the objectName of the metadata of the error, and what the
+// objectType and the objectName of the metadata of the error, and the
+// pendingCategory of a refused PURGE TENANT, or "" for none, and what the
 // server answered.
 type ProbeRecord struct {
-	Step       string  `json:"step"`
-	Want       string  `json:"want,omitempty"`
-	WantType   string  `json:"want_type,omitempty"`
-	WantName   string  `json:"want_name,omitempty"`
-	Outcome    Outcome `json:"outcome"`
-	Reason     string  `json:"reason,omitempty"`
-	ObjectType string  `json:"object_type,omitempty"`
-	ObjectName string  `json:"object_name,omitempty"`
+	Step         string  `json:"step"`
+	Want         string  `json:"want,omitempty"`
+	WantType     string  `json:"want_type,omitempty"`
+	WantName     string  `json:"want_name,omitempty"`
+	WantCategory string  `json:"want_category,omitempty"`
+	Outcome      Outcome `json:"outcome"`
+	Reason       string  `json:"reason,omitempty"`
+	ObjectType   string  `json:"object_type,omitempty"`
+	ObjectName   string  `json:"object_name,omitempty"`
+	Category     string  `json:"category,omitempty"`
 }
 
-// ControlRecord is a PAUSE or a RESUME that the controller sent with
-// Control: its action, the kind of its target, when it started, and its
-// answer. Invoked is the number of the events of the history, and Before the
-// number of the records of the Consumers, when the controller sent it. The
-// record itself comes after the answer.
+// ControlRecord is a statement that a client sent with Control: its action,
+// the kind of its target, its SQL, when it started, and its answer. Invoked
+// is the number of the events of the history, and Before the number of the
+// records of the Consumers, when the client sent it. The record itself
+// comes after the answer.
 type ControlRecord struct {
 	Action  string  `json:"action"`
 	Kind    string  `json:"kind"`
+	SQL     string  `json:"sql,omitempty"`
 	Invoked int     `json:"invoked"`
 	Before  int     `json:"before"`
 	Outcome Outcome `json:"outcome"`

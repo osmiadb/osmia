@@ -126,6 +126,9 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		return nil, err
 	}
 	c.readSettlements(consumes)
+	if c.usesOutbox() {
+		c.outbox = newOutboxChecker(nil, 0)
+	}
 	// Pass 1: the markers of the commits, and the send of each key that made
 	// each commit, from the history and the commits alone.
 	decoded, err := c.attribute(commits)
@@ -190,6 +193,9 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 	}
 	if err := c.countScheduledScenes(); err != nil {
 		return nil, err
+	}
+	if c.outbox != nil {
+		c.finishOutbox()
 	}
 	c.checkConsumerEnds()
 	c.checkScheduleEnds()
@@ -278,6 +284,9 @@ type TxChecker struct {
 	// schedules holds what the checks of the Schedules read
 	// (schedulecheck.go).
 	schedules *scheduleChecker
+	// outbox holds the checks of the outbox, or nil for a run whose history
+	// holds no request of the outbox (usesOutbox).
+	outbox *outboxChecker
 	// boundSteps holds the statements, with the names before the renames
 	// after its start put in place, of each commit of a transaction that
 	// ran across RENAME TO or RENAME COLUMN, and nowOrigins the values of
@@ -657,6 +666,11 @@ func (c *TxChecker) apply(d decodedCommit) error {
 		return err
 	}
 	c.applyFences(cm.LSN, batch, ch)
+	if c.outbox != nil {
+		if err := c.applyOutbox(cm.LSN, batch, ch); err != nil {
+			return fmt.Errorf("the committed entry at LSN %d: %w", cm.LSN, err)
+		}
+	}
 	if err := c.model.apply(cm.LSN, ch); err != nil {
 		return err
 	}

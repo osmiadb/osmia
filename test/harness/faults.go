@@ -239,6 +239,19 @@ var crashKinds = []struct {
 	{"a scenario of batches on a server", runServerCrashPoints},
 }
 
+// CrashKinds returns the names of the kinds of the scenarios of the crash
+// points that a run of the faults with the variant runs: each kind whose
+// name holds variant.
+func CrashKinds(variant string) []string {
+	var names []string
+	for _, k := range crashKinds {
+		if strings.Contains(k.name, variant) {
+			names = append(names, k.name)
+		}
+	}
+	return names
+}
+
 // ShortSize returns the size of the faults of the short run: each variant of
 // each fault that this build can inject, once, and a scenario of each kind
 // of the crash points.
@@ -265,9 +278,9 @@ func (s Size) check() error {
 	return nil
 }
 
-// Scenes returns the scenes that a run of the faults of the size aims at.
-// Each one must happen at least once.
-func (s Size) Scenes() []string {
+// Scenes returns the scenes that a run of the faults of the size with the
+// variant (FaultConfig.Variant) aims at. Each one must happen at least once.
+func (s Size) Scenes(variant string) []string {
 	out := []string{check.SceneTableAndStream, check.SceneUnknown}
 	add := func(name string) {
 		if !slices.Contains(out, name) {
@@ -278,14 +291,19 @@ func (s Size) Scenes() []string {
 		fault string
 		runs  int
 	}{{FaultKill, s.Kills}, {FaultWrite, s.WriteFailures}, {FaultCorruption, s.Corruptions}, {FaultClock, s.ClockJumps}, {FaultDisconnect, s.Disconnects}} {
-		vs := faultVariants(f.fault)
+		var vs []faultVariant
+		for _, v := range faultVariants(f.fault) {
+			if strings.Contains(v.name, variant) {
+				vs = append(vs, v)
+			}
+		}
 		for _, v := range vs[:min(f.runs, len(vs))] {
 			for _, name := range v.scenes {
 				add(name)
 			}
 		}
 	}
-	if s.CrashPoints > 0 {
+	if s.CrashPoints > 0 && len(CrashKinds(variant)) > 0 {
 		add(check.SceneTornTailCut)
 	}
 	return out
@@ -382,6 +400,9 @@ type FaultReport struct {
 	Seed Seed
 	// Injected holds the number of times that the run injected each fault.
 	Injected map[string]int
+	// CrashScenarios holds the number of the scenarios of the crash points
+	// that the run ran, by the name of their kind (CrashKinds).
+	CrashScenarios map[string]int
 	// Scenes holds the scenes of all the runs.
 	Scenes check.Scenes
 	// Runs is the number of runs.
@@ -488,9 +509,12 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 	if parallel == 0 {
 		parallel = runtime.GOMAXPROCS(0)
 	}
-	rep := &FaultReport{Seed: cfg.Seed, Injected: map[string]int{}, Scenes: check.Scenes{}}
+	rep := &FaultReport{Seed: cfg.Seed, Injected: map[string]int{}, CrashScenarios: map[string]int{}, Scenes: check.Scenes{}}
 	for _, name := range FaultNames {
 		rep.Injected[name] = 0
+	}
+	for _, name := range CrashKinds(cfg.Variant) {
+		rep.CrashScenarios[name] = 0
 	}
 	part := cfg.Part.normalized()
 	runs := planFaultRuns(cfg)
@@ -505,14 +529,18 @@ func RunFaults(ctx context.Context, cfg FaultConfig) (*FaultReport, error) {
 		}
 		rep.Runs++
 		rep.Injected[fr.fault] += injected
+		if fr.fault == FaultCrashPoint {
+			rep.CrashScenarios[fr.name]++
+		}
 		rep.Scenes.Add(res.Scenes)
 		if len(res.Violations) > 0 {
 			rep.Failed = append(rep.Failed, res)
 		}
 	}
 	// The scenarios of the crash points run one after the other, of each
-	// kind in turn, until the crash points reach the size, and each kind
-	// ran. Each one runs its crash points in parallel.
+	// kind in turn, until the crash points reach the share of the part, and
+	// the parts as a whole ran each kind. Each one runs its crash points in
+	// parallel.
 	var kinds []int
 	for k := range crashKinds {
 		if strings.Contains(crashKinds[k].name, cfg.Variant) {

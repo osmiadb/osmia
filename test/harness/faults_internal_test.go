@@ -2,8 +2,11 @@ package harness
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/test/harness/check"
 )
 
 func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
@@ -27,7 +30,7 @@ func TestPlanFaultRunsPartitionsEveryRunOnce(t *testing.T) {
 	wantSorted := slices.Clone(whole)
 	slices.SortFunc(wantSorted, order)
 
-	for _, total := range []int{1, 2, 3, 7, 8, 12, 16, 24} {
+	for _, total := range []int{1, 2, 3, 7, 8, 12, 16, 24, 32} {
 		var combined []faultRun
 		crashSum := 0
 		for idx := range total {
@@ -57,7 +60,7 @@ func TestPlanFaultRunsGivesEachPartAnEqualShareOfEachVariant(t *testing.T) {
 		variant int
 	}
 	base := FaultConfig{Seed: 424242, Size: CompletionSize}
-	for _, total := range []int{2, 3, 7, 8, 12, 16, 24} {
+	for _, total := range []int{2, 3, 7, 8, 12, 16, 24, 32} {
 		shares := map[key][]int{}
 		var sizes []int
 		for idx := range total {
@@ -80,6 +83,63 @@ func TestPlanFaultRunsGivesEachPartAnEqualShareOfEachVariant(t *testing.T) {
 			if lo, hi := slices.Min(counts), slices.Max(counts); hi-lo > 1 {
 				t.Errorf("total=%d: the parts have from %d to %d runs of the %s variant %d, want a difference of at most 1", total, lo, hi, k.fault, k.variant)
 			}
+		}
+	}
+}
+
+// TestRunFaultsRunsEachCrashKindInTheParts runs the crash points of the
+// short size and of the completion size, whole and in parts, with stubs of
+// the kinds of the scenarios. The stub of the scenario in the process has
+// more points than the short size and fewer than the share of a part of the
+// completion size, and the stub of the scenario on a server has more points
+// than the completion size. The parts as a whole run each kind, and each
+// part reaches its share of the size.
+func TestRunFaultsRunsEachCrashKindInTheParts(t *testing.T) {
+	if !diskFaultsBuilt {
+		t.Skip("the crash points need the test-only build")
+	}
+	points := []int{20, 15720}
+	stubs := slices.Clone(crashKinds)
+	if len(stubs) != len(points) {
+		t.Fatalf("the harness has %d kinds of the crash points, want %d", len(stubs), len(points))
+	}
+	for k := range stubs {
+		stubs[k].run = func(context.Context, string, Seed, int, []string) (*Result, int, error) {
+			return &Result{Scenes: check.Scenes{}}, points[k], nil
+		}
+	}
+	saved := crashKinds
+	crashKinds = stubs
+	t.Cleanup(func() { crashKinds = saved })
+	for _, size := range []Size{{CrashPoints: 1}, {CrashPoints: CompletionSize.CrashPoints}} {
+		for _, total := range []int{1, 2, 3, 32} {
+			checkCrashKindsInParts(t, size, total)
+		}
+	}
+}
+
+// checkCrashKindsInParts runs the crash points of size in total parts, and
+// fails the test unless the parts as a whole run each kind, and each part
+// reaches its share of the size.
+func checkCrashKindsInParts(t *testing.T, size Size, total int) {
+	t.Helper()
+	scenarios := map[string]int{}
+	for idx := range total {
+		part := FaultPart{Index: idx, Total: total}
+		rep, err := RunFaults(t.Context(), FaultConfig{Seed: 424242, Root: t.TempDir(), Size: size, Part: part})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if share := partShare(size.CrashPoints, idx, total); rep.Injected[FaultCrashPoint] < share {
+			t.Errorf("part %s of %d crash points injected %d, want at least its share %d", part, size.CrashPoints, rep.Injected[FaultCrashPoint], share)
+		}
+		for kind, n := range rep.CrashScenarios {
+			scenarios[kind] += n
+		}
+	}
+	for _, kind := range CrashKinds("") {
+		if scenarios[kind] == 0 {
+			t.Errorf("%d parts of %d crash points ran no scenario of the kind %q, want at least one; they ran %v", total, size.CrashPoints, kind, scenarios)
 		}
 	}
 }

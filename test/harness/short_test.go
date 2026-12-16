@@ -140,27 +140,22 @@ func TestShortRun(t *testing.T) {
 		})
 	}
 	size := harness.ShortSize()
-	faults := check.Scenes{}
-	injected := map[string]int{}
+	faults := newFaultTotal(0)
 	for _, seed := range seeds {
 		t.Run("faults/seed="+seed.String(), func(t *testing.T) {
-			rep := runFaults(t, seed, size)
-			faults.Add(rep.Scenes)
-			for name, n := range rep.Injected {
-				injected[name] += n
-			}
+			addFaults(faults, runFaults(t, seed, size))
 		})
 	}
 	t.Logf("scenes of the short run: %v", total)
-	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults)
-	t.Logf("faults that the short run injected: %v", injected)
-	checkFaults(t, size, len(seeds), injected, faults)
-	if missing := faults.Missing(check.SkipRowSceneNames); len(missing) > 0 {
+	t.Logf("scenes of the faults of the short run, with the size %+v: %v", size, faults.Scenes)
+	t.Logf("faults that the short run injected: %v, with the scenarios of the crash points %v", faults.Injected, faults.CrashScenarios)
+	checkFaults(t, size, "", len(seeds), faults)
+	if missing := faults.Scenes.Missing(check.SkipRowSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of ON ROW ERROR SKIP did not happen in the runs of the faults", missing)
 	}
 	all := check.Scenes{}
 	all.Add(total)
-	all.Add(faults)
+	all.Add(faults.Scenes)
 	if testport.Enabled && *seedFlag == "" {
 		checkShortRunScenes(t, servers, all)
 	}
@@ -222,19 +217,20 @@ func reportViolations(t *testing.T, res *harness.Result) {
 // each violation.
 func runFaults(t *testing.T, seed harness.Seed, size harness.Size) *harness.FaultReport {
 	t.Helper()
-	return runFaultsPart(t, seed, size, harness.FaultPart{})
+	return runFaultsPart(t, seed, size, "", harness.FaultPart{})
 }
 
-// runFaultsPart runs part of the faults of size with the seed, and fails the
-// test on each violation.
-func runFaultsPart(t *testing.T, seed harness.Seed, size harness.Size, part harness.FaultPart) *harness.FaultReport {
+// runFaultsPart runs part of the faults of size with the seed and the
+// variant (harness.FaultConfig.Variant), and fails the test on each
+// violation.
+func runFaultsPart(t *testing.T, seed harness.Seed, size harness.Size, variant string, part harness.FaultPart) *harness.FaultReport {
 	t.Helper()
 	harness.NeedProcesses(t)
-	rep, err := harness.RunFaults(harness.Context(t), harness.FaultConfig{Seed: seed, Root: keepRoot(), Size: size, Part: part})
+	rep, err := harness.RunFaults(harness.Context(t), harness.FaultConfig{Seed: seed, Root: keepRoot(), Size: size, Part: part, Variant: variant})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("%d runs, faults %v, scenes %v", rep.Runs, rep.Injected, rep.Scenes)
+	t.Logf("%d runs, faults %v, scenarios of the crash points %v, scenes %v", rep.Runs, rep.Injected, rep.CrashScenarios, rep.Scenes)
 	for _, res := range rep.Failed {
 		for _, v := range res.Violations {
 			t.Errorf("%s: %v", res.Fault, v)
@@ -244,10 +240,29 @@ func runFaultsPart(t *testing.T, seed harness.Seed, size harness.Size, part harn
 	return rep
 }
 
-// checkFaults fails the test unless the runs of the faults of size with n
-// seeds injected each fault of the size n times, and unless each scene of
-// the faults of the size happened.
-func checkFaults(t *testing.T, size harness.Size, n int, injected map[string]int, scenes check.Scenes) {
+// newFaultTotal returns an empty record of runs of the faults with the seed,
+// to add the records of runs to.
+func newFaultTotal(seed harness.Seed) *harness.FaultReport {
+	return &harness.FaultReport{Seed: seed, Injected: map[string]int{}, CrashScenarios: map[string]int{}, Scenes: check.Scenes{}}
+}
+
+// addFaults adds the counts of rep to total, which newFaultTotal made.
+func addFaults(total, rep *harness.FaultReport) {
+	total.Runs += rep.Runs
+	for name, n := range rep.Injected {
+		total.Injected[name] += n
+	}
+	for name, n := range rep.CrashScenarios {
+		total.CrashScenarios[name] += n
+	}
+	total.Scenes.Add(rep.Scenes)
+}
+
+// checkFaults fails the test unless the runs of the faults of size with the
+// variant and n seeds, whose counts rep holds, injected each fault of the
+// size n times, ran a scenario of each kind of the crash points of the
+// variant, and made each scene of the faults of the size happen.
+func checkFaults(t *testing.T, size harness.Size, variant string, n int, rep *harness.FaultReport) {
 	t.Helper()
 	want := map[string]int{
 		harness.FaultKill:       size.Kills,
@@ -258,11 +273,18 @@ func checkFaults(t *testing.T, size harness.Size, n int, injected map[string]int
 		harness.FaultDisconnect: size.Disconnects,
 	}
 	for _, name := range harness.FaultNames {
-		if got := injected[name]; got < want[name]*n {
+		if got := rep.Injected[name]; got < want[name]*n {
 			t.Errorf("the runs of the faults injected the fault %s %d times, want at least %d", name, got, want[name]*n)
 		}
 	}
-	if missing := scenes.Missing(size.Scenes()); len(missing) > 0 {
+	if size.CrashPoints > 0 {
+		for _, kind := range harness.CrashKinds(variant) {
+			if rep.CrashScenarios[kind] == 0 {
+				t.Errorf("the runs of the faults ran no scenario of the crash points of the kind %q, want at least one", kind)
+			}
+		}
+	}
+	if missing := rep.Scenes.Missing(size.Scenes(variant)); len(missing) > 0 {
 		t.Errorf("the scenes %v of the faults did not happen", missing)
 	}
 }

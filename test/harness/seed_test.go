@@ -2,6 +2,7 @@ package harness_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -182,12 +183,14 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 	t.Run("merge_valid", func(t *testing.T) {
 		dir := t.TempDir()
 		const wantSeed harness.Seed = 18446744073709551600
+		kinds := harness.CrashKinds("")
 		for k := range 3 {
 			rep := &harness.FaultReport{
-				Seed:     wantSeed,
-				Runs:     k + 1,
-				Injected: map[string]int{harness.FaultKill: 10 * (k + 1)},
-				Scenes:   check.Scenes{check.SceneUnknown: uint64(k + 1)},
+				Seed:           wantSeed,
+				Runs:           k + 1,
+				Injected:       map[string]int{harness.FaultKill: 10 * (k + 1)},
+				CrashScenarios: map[string]int{kinds[k%len(kinds)]: k + 1},
+				Scenes:         check.Scenes{check.SceneUnknown: uint64(k + 1)},
 			}
 			err := writeCompletionPartReport(filepath.Join(dir, fmt.Sprintf("part-%d.json", k)), wantSeed, harness.FaultPart{Index: k, Total: 3}, rep)
 			if err != nil {
@@ -198,8 +201,12 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || merged.Scenes[check.SceneUnknown] != 6 {
-			t.Fatalf("unexpected merged report: total=%d seed=%s runs=%d injected=%v scenes=%v", total, merged.Seed, merged.Runs, merged.Injected, merged.Scenes)
+		wantCrash := map[string]int{}
+		for k := range 3 {
+			wantCrash[kinds[k%len(kinds)]] += k + 1
+		}
+		if total != 3 || merged.Seed != wantSeed || merged.Runs != 6 || merged.Injected[harness.FaultKill] != 60 || !maps.Equal(merged.CrashScenarios, wantCrash) || merged.Scenes[check.SceneUnknown] != 6 {
+			t.Fatalf("unexpected merged report: total=%d seed=%s runs=%d injected=%v crash scenarios=%v scenes=%v", total, merged.Seed, merged.Runs, merged.Injected, merged.CrashScenarios, merged.Scenes)
 		}
 	})
 
@@ -256,6 +263,14 @@ func TestCompletionConfigAndReportMerge(t *testing.T) {
 		}
 		if _, _, err := mergeCompletionPartReports(unknownFaultDir); err == nil {
 			t.Error("unknown fault name succeeded, want an error")
+		}
+
+		unknownKindDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(unknownKindDir, "a.json"), []byte(`{"seed":"1","part_index":0,"part_total":1,"runs":1,"injected":{},"crash_scenarios":{"bogus":1},"scenes":{}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mergeCompletionPartReports(unknownKindDir); err == nil {
+			t.Error("unknown kind of the crash points succeeded, want an error")
 		}
 	})
 }

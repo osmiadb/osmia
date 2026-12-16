@@ -25,12 +25,13 @@ var (
 )
 
 type completionPartReport struct {
-	Seed      string         `json:"seed"`
-	PartIndex int            `json:"part_index"`
-	PartTotal int            `json:"part_total"`
-	Runs      int            `json:"runs"`
-	Injected  map[string]int `json:"injected"`
-	Scenes    check.Scenes   `json:"scenes"`
+	Seed           string         `json:"seed"`
+	PartIndex      int            `json:"part_index"`
+	PartTotal      int            `json:"part_total"`
+	Runs           int            `json:"runs"`
+	Injected       map[string]int `json:"injected"`
+	CrashScenarios map[string]int `json:"crash_scenarios"`
+	Scenes         check.Scenes   `json:"scenes"`
 }
 
 func resolveCompletionConfig(seedVal, partVal string, newSeed func() harness.Seed) (harness.Seed, harness.FaultPart, error) {
@@ -58,12 +59,13 @@ func writeCompletionPartReport(path string, seed harness.Seed, part harness.Faul
 		norm = harness.FaultPart{Index: 0, Total: 1}
 	}
 	doc := completionPartReport{
-		Seed:      seed.String(),
-		PartIndex: norm.Index,
-		PartTotal: norm.Total,
-		Runs:      rep.Runs,
-		Injected:  rep.Injected,
-		Scenes:    rep.Scenes,
+		Seed:           seed.String(),
+		PartIndex:      norm.Index,
+		PartTotal:      norm.Total,
+		Runs:           rep.Runs,
+		Injected:       rep.Injected,
+		CrashScenarios: rep.CrashScenarios,
+		Scenes:         rep.Scenes,
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -135,15 +137,19 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 				return nil, 0, fmt.Errorf("%s: negative count %d for fault %q", full, n, fault)
 			}
 		}
+		for kind, n := range doc.CrashScenarios {
+			if !slices.Contains(harness.CrashKinds(""), kind) {
+				return nil, 0, fmt.Errorf("%s: unknown kind %q of the scenarios of the crash points", full, kind)
+			}
+			if n < 0 {
+				return nil, 0, fmt.Errorf("%s: negative count %d for the scenarios of the crash points of the kind %q", full, n, kind)
+			}
+		}
 		if i == 0 {
 			wantSeed = seed
 			wantTotal = doc.PartTotal
 			seen = make([]string, wantTotal)
-			merged = &harness.FaultReport{
-				Seed:     seed,
-				Injected: map[string]int{},
-				Scenes:   check.Scenes{},
-			}
+			merged = newFaultTotal(seed)
 			for _, fault := range harness.FaultNames {
 				merged.Injected[fault] = 0
 			}
@@ -159,11 +165,7 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 			return nil, 0, fmt.Errorf("duplicate part %d/%d in %s and %s", doc.PartIndex, wantTotal, prev, name)
 		}
 		seen[doc.PartIndex] = name
-		merged.Runs += doc.Runs
-		for fault, n := range doc.Injected {
-			merged.Injected[fault] += n
-		}
-		merged.Scenes.Add(doc.Scenes)
+		addFaults(merged, &harness.FaultReport{Runs: doc.Runs, Injected: doc.Injected, CrashScenarios: doc.CrashScenarios, Scenes: doc.Scenes})
 	}
 
 	var missing []int
@@ -178,9 +180,10 @@ func mergeCompletionPartReports(dir string) (*harness.FaultReport, int, error) {
 	return merged, wantTotal, nil
 }
 
-func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string]int, scenes check.Scenes) {
+func checkCompletionOutcome(t *testing.T, size harness.Size, rep *harness.FaultReport) {
 	t.Helper()
-	checkFaults(t, size, 1, injected, scenes)
+	checkFaults(t, size, "", 1, rep)
+	scenes := rep.Scenes
 	if missing := scenes.Missing(check.TxSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the load of batches and interactive transactions on a server did not happen", missing)
 	}
@@ -256,8 +259,8 @@ func TestCompletionRun(t *testing.T) {
 		t.Logf("the seed is %s; run it again with: go test -tags osmiatest ./test/harness -run '^TestCompletionRun$' -processes -completion -seed=%s", seed, seed)
 	}
 	size := harness.CompletionSize
-	rep := runFaultsPart(t, seed, size, part)
-	t.Logf("faults that the completion run injected: %v", rep.Injected)
+	rep := runFaultsPart(t, seed, size, "", part)
+	t.Logf("faults that the completion run injected: %v, with the scenarios of the crash points %v", rep.Injected, rep.CrashScenarios)
 	t.Logf("scenes of the completion run: %v", rep.Scenes)
 	if *completionReportFlag != "" {
 		if err := writeCompletionPartReport(*completionReportFlag, seed, part, rep); err != nil {
@@ -265,7 +268,7 @@ func TestCompletionRun(t *testing.T) {
 		}
 	}
 	if part.Total <= 1 {
-		checkCompletionOutcome(t, size, rep.Injected, rep.Scenes)
+		checkCompletionOutcome(t, size, rep)
 		measureCompletionPurgeCost(t)
 	}
 }
@@ -287,8 +290,8 @@ func TestCompletionMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("merged %d parts for seed %s: %d runs", parts, rep.Seed, rep.Runs)
-	t.Logf("faults that the completion run injected: %v", rep.Injected)
+	t.Logf("faults that the completion run injected: %v, with the scenarios of the crash points %v", rep.Injected, rep.CrashScenarios)
 	t.Logf("scenes of the completion run: %v", rep.Scenes)
-	checkCompletionOutcome(t, harness.CompletionSize, rep.Injected, rep.Scenes)
+	checkCompletionOutcome(t, harness.CompletionSize, rep)
 	measureCompletionPurgeCost(t)
 }

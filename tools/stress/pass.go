@@ -303,11 +303,13 @@ func (p *pass) endPackage(pkg *pkgRun, action string) {
 
 // running returns the names of the tests of pkg that did not end, in the
 // order of their start. With leaves, it returns only the tests that ran:
-// each test that is not paused and has no subtest that is not paused.
+// each test that is not paused and has no subtest that did not end. A test
+// with a subtest that did not end waits for it, even when the subtest is a
+// paused parallel subtest that waits for its turn.
 func (pkg *pkgRun) running(leaves bool) []string {
 	var names []string
 	for name, t := range pkg.tests {
-		if !leaves || !t.paused && !pkg.runsSubtest(name) {
+		if !leaves || !t.paused && !pkg.hasPendingSubtest(name) {
 			names = append(names, name)
 		}
 	}
@@ -315,11 +317,11 @@ func (pkg *pkgRun) running(leaves bool) []string {
 	return names
 }
 
-// runsSubtest reports whether a subtest of the test name runs and is not
-// paused.
-func (pkg *pkgRun) runsSubtest(name string) bool {
-	for sub, t := range pkg.tests {
-		if !t.paused && strings.HasPrefix(sub, name+"/") {
+// hasPendingSubtest reports whether a subtest of the test name started and
+// did not end, paused or not.
+func (pkg *pkgRun) hasPendingSubtest(name string) bool {
+	for sub := range pkg.tests {
+		if strings.HasPrefix(sub, name+"/") {
 			return true
 		}
 	}

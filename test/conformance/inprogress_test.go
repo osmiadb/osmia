@@ -44,6 +44,7 @@ func TestTheTransactionsInProgressHaveALimit(t *testing.T) {
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
 		send:   EachSendMode(),
+		large:  true,
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)

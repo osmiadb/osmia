@@ -240,6 +240,38 @@ func build(pkg, out, tags string) error {
 	return nil
 }
 
+// childMemoryLimit is the GOMEMLIMIT of each osmia process that a test
+// starts, unless the test gives GOMEMLIMIT itself. Without GOMEMLIMIT, a
+// server sets its memory limit to 75 percent of the memory of the runner,
+// so its garbage collector runs only when its heap has doubled. Many
+// servers run at once, and their heaps together can pass the memory of the
+// runner.
+//
+// The limit comes from the peaks of the resident memory of each server in
+// a run of every test with -large-all and without the race detector. Without
+// a limit, half of the servers stay under 30 MiB, 99 percent under 810 MiB,
+// and the tests of the limits of the catalog reach 4 GiB. With 2 GiB, those
+// tests reach 2.4 GiB and take about 15 percent longer; with 1.5 GiB, they
+// still reach 2.1 GiB and take 45 percent longer. With 1 GiB, the garbage
+// collectors of the servers of large values run without a stop, and the
+// servers miss the pings of their clients. The limit is also the memory
+// budget of the server, which sizes the cache of its storage engine. 2 GiB
+// keeps that budget far above the fixed limits of the memory of the engine,
+// such as the 64 MiB of the memtables that snapshots hold.
+const childMemoryLimit = "2GiB"
+
+// osmiaEnv returns env, with GOMEMLIMIT=childMemoryLimit added unless env
+// sets GOMEMLIMIT. A test gives it as the environment of each osmia process
+// that it starts.
+func osmiaEnv(env []string) []string {
+	for _, v := range env {
+		if strings.HasPrefix(v, "GOMEMLIMIT=") {
+			return env
+		}
+	}
+	return append(slices.Clone(env), "GOMEMLIMIT="+childMemoryLimit)
+}
+
 // runsAsChild reports whether the test binary runs as the child process of
 // the self-test t.
 func runsAsChild(t *testing.T) bool {

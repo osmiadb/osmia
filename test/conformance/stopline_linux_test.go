@@ -51,7 +51,7 @@ func TestStopExitsWith4WhenTheLineOfTheStopBlocks(t *testing.T) {
 	r, w, size := fullPipe(t)
 
 	ln, path := listenControl(t)
-	p := startProgramTo(t, osmiaTestPath(t), []string{"--listen", listenAnyPort, "--data-dir", dir}, []string{controlEnv + "=" + path}, w)
+	p := startProgramTo(t, osmiaTestPath(t), []string{"--listen", listenAnyPort, "--data-dir", dir}, osmiaEnv([]string{controlEnv + "=" + path}), w)
 	conn := acceptFrom(t, ln, p)
 	t.Cleanup(func() {
 		if err := conn.Close(); err != nil {

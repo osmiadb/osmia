@@ -92,6 +92,15 @@ func holdLargeValues(t *testing.T) {
 	largeHolders.set(t, true)
 }
 
+// holdLargeValuesWhile waits for a place among the tests that hold large
+// values, runs f, and gives the place back when f ends. f must not wait for
+// another test: that test may wait for the place.
+func holdLargeValuesWhile(f func()) {
+	largeValues <- struct{}{}
+	defer func() { <-largeValues }()
+	f()
+}
+
 // newConnectClient returns a client of transport for t. The client fails t
 // when it sends or receives a message larger than largeMessageBytes, and t
 // or a test that t is a subtest of does not hold a place of largeValues.

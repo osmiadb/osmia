@@ -265,14 +265,25 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 			continue
 		}
 		var srv *osmiaServer
-		if cf != "" {
-			srv = startIn(t, cf)
-		} else {
-			srv = startInMemoryServer(t)
+		start := func() {
+			if cf != "" {
+				srv = startIn(t, cf)
+			} else {
+				srv = startInMemoryServer(t)
+			}
+			if setup != nil {
+				admin := newReadOnlyAdminClient(t, srv)
+				setup(t, admin)
+			}
 		}
-		if setup != nil {
-			admin := newReadOnlyAdminClient(t, srv)
-			setup(t, admin)
+		// The setup of a scenario of large values makes the server hold
+		// them, so it holds a place. The place ends with the setup: the
+		// combinations start only after this function returns, and each
+		// holds a place of its own.
+		if s.large {
+			holdLargeValuesWhile(start)
+		} else {
+			start()
 		}
 		base := scrapeReadOnlyBaseline(t, srv)
 		// Registered after startIn so LIFO cleanup verifies metrics after all

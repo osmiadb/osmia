@@ -10,7 +10,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -484,7 +483,7 @@ func EngineScenes() Scenes {
 // projection (test/harness/columnar_load.go) reaches each of them in each run on a
 // server.
 var ColumnarSceneNames = []string{
-	testports.CpartSealed.Name(), testports.CpartRewritten.Name(), testports.CpartSingleTenantUnlinked.Name(), testports.CpartStepWithOpenView.Name(),
+	testport.CpartSealed, testport.CpartRewritten, testport.CpartSingleTenantUnlinked, testport.CpartStepWithOpenView,
 }
 
 // BatchScenes are the scenes of the test-only build that a server process

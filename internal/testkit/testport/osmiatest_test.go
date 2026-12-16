@@ -18,7 +18,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
 
@@ -94,7 +93,7 @@ func keepState(t *testing.T) {
 // useNames makes the ports take the names of m, and not the names of the
 // list, until the test ends. A test of the ports uses names of its own, so
 // that the check that a test uses each name of the list does not count it.
-func useNames(t *testing.T, m map[string]testports.Port) {
+func useNames(t *testing.T, m map[string]PortKind) {
 	t.Helper()
 	before := names
 	names = m
@@ -148,12 +147,12 @@ func startAsync() <-chan error {
 
 func TestRequestsChangeAndReadThePorts(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{
-		"sync":  testports.PortDiskFault,
-		"skip":  testports.PortDefect,
-		"other": testports.PortDefect,
-		"split": testports.PortScene,
-		"never": testports.PortScene,
+	useNames(t, map[string]PortKind{
+		"sync":  PortDiskFault,
+		"skip":  PortDefect,
+		"other": PortDefect,
+		"split": PortScene,
+		"never": PortScene,
 	})
 	ln := listen(t)
 	started := startAsync()
@@ -292,7 +291,7 @@ func TestTheProcessResumesOnlyAfterTheAnswerToResume(t *testing.T) {
 // answer.
 func TestStallsGoOnOnlyAfterTheAnswer(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"open": testports.PortDiskFault})
+	useNames(t, map[string]PortKind{"open": PortDiskFault})
 	for _, req := range []string{
 		`{"op":"fault","kind":"disk","name":"open","on":false}`,
 		`{"op":"pass","kind":"disk","name":"open"}`,
@@ -369,7 +368,7 @@ func TestStallsGoOnOnlyAfterTheAnswer(t *testing.T) {
 
 func TestBadRequestsGetAnError(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"slow": testports.PortClockFault, osClockName: testports.PortClockFault, "skip": testports.PortDefect, "split": testports.PortScene})
+	useNames(t, map[string]PortKind{"slow": PortClockFault, OsClock: PortClockFault, "skip": PortDefect, "split": PortScene})
 	for _, req := range []string{
 		`not json`,
 		`{"op":"ports","extra":1}`,
@@ -425,7 +424,7 @@ func TestBadRequestsGetAnError(t *testing.T) {
 // request advances it.
 func TestClockRequestsStopAndMoveTheClock(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{osClockName: testports.PortClockFault})
+	useNames(t, map[string]PortKind{OsClock: PortClockFault})
 	// now stands for the time that the operating system gives.
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	if got := OSClock(now); !got.Equal(now) {
@@ -507,7 +506,7 @@ func TestStartFailsWhenARequestIsTooLong(t *testing.T) {
 // request with a name that is not in the list. It names the names of the
 // port, so that the author of the test sees the right spelling.
 func TestAnUnknownNameGetsAnErrorThatNamesTheKnownNames(t *testing.T) {
-	useNames(t, map[string]testports.Port{"skip": testports.PortDefect, "drop": testports.PortDefect})
+	useNames(t, map[string]PortKind{"skip": PortDefect, "drop": PortDefect})
 	resp := handle([]byte(`{"op":"defect","name":"skpi","on":true}`), func() { t.Error("the request resumed the process") })
 	if want := `the defect "skpi" is not in the list of names; the names are drop, skip`; resp.Error != want {
 		t.Errorf("the error is %q, want %q", resp.Error, want)
@@ -524,7 +523,7 @@ func TestAnUnknownNameGetsAnErrorThatNamesTheKnownNames(t *testing.T) {
 // the clock of the operating system, which only the clock request sets.
 func TestACallWithAnUnknownNamePanics(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"slow": testports.PortClockFault, osClockName: testports.PortClockFault, "skip": testports.PortDefect, "split": testports.PortScene})
+	useNames(t, map[string]PortKind{"slow": PortClockFault, OsClock: PortClockFault, "skip": PortDefect, "split": PortScene})
 	for name, call := range map[string]func(){
 		"Fault with an unknown name":                    func() { Fault(Clock, "slwo") },
 		"Fault of another kind":                         func() { Fault(Disk, "slow") },
@@ -534,7 +533,7 @@ func TestACallWithAnUnknownNamePanics(t *testing.T) {
 		"SetDefect with a scene":                        func() { SetDefect("split", true) },
 		"SetFault with an unknown name":                 func() { SetFault(Clock, "slwo", true) },
 		"Stalled of another kind":                       func() { Stalled(Disk, "slow") },
-		"SetFault of the clock of the operating system": func() { SetFault(Clock, osClockName, true) },
+		"SetFault of the clock of the operating system": func() { SetFault(Clock, OsClock, true) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
@@ -559,7 +558,7 @@ func TestACallWithAnUnknownNamePanics(t *testing.T) {
 // goroutines that stall at the point at once, also when none stalls.
 func TestSetFaultHoldsAStallAndStalledCountsIt(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"open": testports.PortDiskFault})
+	useNames(t, map[string]PortKind{"open": PortDiskFault})
 	// A test that ran before can have ended a control connection, after
 	// which no stall waits. This test runs as a process without one.
 	mu.Lock()
@@ -593,7 +592,7 @@ func TestSetFaultHoldsAStallAndStalledCountsIt(t *testing.T) {
 // fault off, or when the control connection ends.
 func TestStallWaitsWhileTheFaultIsOn(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"open": testports.PortDiskFault, "other": testports.PortDiskFault})
+	useNames(t, map[string]PortKind{"open": PortDiskFault, "other": PortDiskFault})
 	synctest.Test(t, func(t *testing.T) {
 		test, port := net.Pipe()
 		resumed := make(chan struct{})
@@ -666,7 +665,7 @@ func TestStallWaitsWhileTheFaultIsOn(t *testing.T) {
 // it answers when that number of goroutines stall there.
 func TestStalledAnswersWhenAGoroutineStalls(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"open": testports.PortDiskFault})
+	useNames(t, map[string]PortKind{"open": PortDiskFault})
 	synctest.Test(t, func(t *testing.T) {
 		test, port := net.Pipe()
 		resumed := make(chan struct{})
@@ -754,7 +753,7 @@ func TestStalledAnswersWhenAGoroutineStalls(t *testing.T) {
 // request when no goroutine stalls gets an error.
 func TestPassLetsTheStalledGoroutinesGoOnAndKeepsTheFaultOn(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"open": testports.PortDiskFault})
+	useNames(t, map[string]PortKind{"open": PortDiskFault})
 	synctest.Test(t, func(t *testing.T) {
 		test, port := net.Pipe()
 		resumed := make(chan struct{})
@@ -848,7 +847,7 @@ func TestPassLetsTheStalledGoroutinesGoOnAndKeepsTheFaultOn(t *testing.T) {
 // request that fails moves nothing, and calls none.
 func TestAMoveOfTheClockCallsTheFunctionsOfOnOSClockMove(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{osClockName: testports.PortClockFault})
+	useNames(t, map[string]PortKind{OsClock: PortClockFault})
 	var seen []time.Time
 	remove := OnOSClockMove(func() { seen = append(seen, OSClock(time.Time{})) })
 	set := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -875,7 +874,7 @@ func TestAMoveOfTheClockCallsTheFunctionsOfOnOSClockMove(t *testing.T) {
 // goes off. With the fault off, it counts nothing.
 func TestHoldCountsAStallAndWakesItWhenItGoesOn(t *testing.T) {
 	keepState(t)
-	useNames(t, map[string]testports.Port{"turn": testports.PortClockFault})
+	useNames(t, map[string]PortKind{"turn": PortClockFault})
 	mu.Lock()
 	before := released
 	mu.Unlock()

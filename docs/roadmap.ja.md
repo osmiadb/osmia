@@ -118,7 +118,6 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 | サーバーの終了コード | [`defs/serverexitcodes.txtpb`](../defs/serverexitcodes.txtpb) | [終了コード](design/errors-and-logs.ja.md#終了コード) |
 | 認証の失敗の原因 | [`defs/authfailures.txtpb`](../defs/authfailures.txtpb) | [認証の失敗](design/security.ja.md#認証の失敗) |
 | KV Store のキーの種類 | [`defs/keys.txtpb`](../defs/keys.txtpb) | [キーの種類](design/architecture.ja.md#キーの種類) |
-| テスト専用のビルドの口が受け付ける名前 | [`defs/testports.txtpb`](../defs/testports.txtpb) | [テスト専用のビルド](#テスト専用のビルド) |
 | CLI のコマンド、共通オプション、終了コード | [`defs/cli.txtpb`](../defs/cli.txtpb) | [CLI](design/cli.ja.md) |
 | 予約語 | [`defs/reservedwords.txtpb`](../defs/reservedwords.txtpb) | [予約語](design/sql.ja.md#予約語) |
 | ストレージエンジンの決まった値 | [`defs/storagefixed.txtpb`](../defs/storagefixed.txtpb) | [決まった値](design/storage-engine.ja.md#決まった値) |
@@ -157,7 +156,7 @@ Milestone は、完了の条件がすべて通ったときに、完了とする�
 
 これらは、リリースするバイナリに含めない。公開している RPC にも、足さない。プロセスの強制終了と、ディスク上のデータの書き換えは、外から行えるので、リリースするバイナリに対しても行う。
 
-障害、場面、欠陥の口が受け付ける名前は、[`defs/testports.txtpb`](../defs/testports.txtpb) のものだけである。
+障害、場面、欠陥の口が受け付ける名前は、[`internal/testkit/testport`](../internal/testkit/testport) の閉じた一覧のものだけである。
 
 * 口は、一覧にない名前を拒む。外のプロセスからの要求には、エラーを返す。プロセスの中の呼び出しでは、プロセスを止める。
   * 理由：名前を書き間違えたテストは、何も注入せず、起きない場面を数える。それでも、テストは通ることがある。閉じた一覧にすれば、この誤りは、最初の要求でエラーになる。

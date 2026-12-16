@@ -15,8 +15,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 )
 
 // Enabled reports whether this build has the ports. It is true in the
@@ -30,25 +28,9 @@ var (
 	faultKinds = []FaultKind{Disk, Clock, Network}
 )
 
-// faultPorts maps each kind of fault to the port of its names.
-var faultPorts = map[FaultKind]testports.Port{
-	Disk:    testports.PortDiskFault,
-	Clock:   testports.PortClockFault,
-	Network: testports.PortNetworkFault,
-}
-
-// names maps each name of the list of names to the port that takes it.
-var names = func() map[string]testports.Port {
-	m := map[string]testports.Port{}
-	for _, item := range testports.All() {
-		m[item.Name()] = item.Port()
-	}
-	return m
-}()
-
 // checkName returns an error when the port p does not take name. what names
 // the port in the error, such as "the defect".
-func checkName(p testports.Port, what, name string) error {
+func checkName(p PortKind, what, name string) error {
 	if names[name] == p {
 		return nil
 	}
@@ -68,7 +50,7 @@ func checkName(p testports.Port, what, name string) error {
 // mustName stops the process when the port p does not take name. A call in
 // the process with a name that is not in the list is a defect in the code
 // that calls it.
-func mustName(p testports.Port, what, name string) {
+func mustName(p PortKind, what, name string) {
 	if err := checkName(p, what, name); err != nil {
 		panic("testport: " + err.Error())
 	}
@@ -119,10 +101,6 @@ type hold struct {
 	pass uint64
 	wake func()
 }
-
-// osClockName is the name of the clock fault that the clock request takes:
-// the clock of the operating system, as the process reads it.
-const osClockName = "os_clock"
 
 // The clock of the operating system, as the process reads it through
 // OSClock. clockMu guards it. clockStopped is false until the first clock
@@ -249,7 +227,7 @@ func SetSmallThresholds(on bool) {
 // It is for a test that runs the code of the DB in its own process. It
 // panics when name is not a scene in the list of names.
 func SceneCount(name string) uint64 {
-	mustName(testports.PortScene, "the scene", name)
+	mustName(PortScene, "the scene", name)
 	mu.Lock()
 	defer mu.Unlock()
 	return scenes[name]
@@ -340,7 +318,7 @@ func wakeAll(wakes []func()) {
 // Scene adds one to the counter of the scene name. It panics when name is
 // not a scene in the list of names.
 func Scene(name string) {
-	mustName(testports.PortScene, "the scene", name)
+	mustName(PortScene, "the scene", name)
 	mu.Lock()
 	defer mu.Unlock()
 	scenes[name]++
@@ -349,7 +327,7 @@ func Scene(name string) {
 // Defect reports whether the test has turned on the defect name. It panics
 // when name is not a defect in the list of names.
 func Defect(name string) bool {
-	mustName(testports.PortDefect, "the defect", name)
+	mustName(PortDefect, "the defect", name)
 	mu.Lock()
 	defer mu.Unlock()
 	return defects[name]
@@ -360,7 +338,7 @@ func Defect(name string) bool {
 // no control connection. It panics when name is not a defect in the list of
 // names.
 func SetDefect(name string, on bool) {
-	mustName(testports.PortDefect, "the defect", name)
+	mustName(PortDefect, "the defect", name)
 	mu.Lock()
 	defer mu.Unlock()
 	defects[name] = on
@@ -373,7 +351,7 @@ func SetDefect(name string, on bool) {
 // operating system, which only the clock request sets.
 func SetFault(kind FaultKind, name string, on bool) {
 	mustName(faultPorts[kind], "the "+string(kind)+" fault", name)
-	if kind == Clock && name == osClockName {
+	if kind == Clock && name == OsClock {
 		panic(clockByRequest)
 	}
 	mu.Lock()
@@ -529,7 +507,7 @@ func handle(b []byte, resume func()) response {
 		if err := checkName(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", req.Name); err != nil {
 			return response{Error: err.Error()}
 		}
-		if req.Kind == Clock && req.Name == osClockName {
+		if req.Kind == Clock && req.Name == OsClock {
 			return response{Error: clockByRequest}
 		}
 		mu.Lock()
@@ -541,7 +519,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the defect request has no name"}
 		}
-		if err := checkName(testports.PortDefect, "the defect", req.Name); err != nil {
+		if err := checkName(PortDefect, "the defect", req.Name); err != nil {
 			return response{Error: err.Error()}
 		}
 		mu.Lock()
@@ -558,7 +536,7 @@ func handle(b []byte, resume func()) response {
 		if err := checkName(faultPorts[req.Kind], "the "+string(req.Kind)+" fault", req.Name); err != nil {
 			return response{Error: err.Error()}
 		}
-		if req.Kind == Clock && req.Name == osClockName {
+		if req.Kind == Clock && req.Name == OsClock {
 			return response{Error: clockByRequest}
 		}
 		if req.Count < 0 {
@@ -597,7 +575,7 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the scene request has no name"}
 		}
-		if err := checkName(testports.PortScene, "the scene", req.Name); err != nil {
+		if err := checkName(PortScene, "the scene", req.Name); err != nil {
 			return response{Error: err.Error()}
 		}
 		mu.Lock()
@@ -613,11 +591,11 @@ func handle(b []byte, resume func()) response {
 		if req.Name == "" {
 			return response{Error: "the clock request has no name"}
 		}
-		if err := checkName(testports.PortClockFault, "the clock fault", req.Name); err != nil {
+		if err := checkName(PortClockFault, "the clock fault", req.Name); err != nil {
 			return response{Error: err.Error()}
 		}
-		if req.Name != osClockName {
-			return response{Error: fmt.Sprintf("the clock request takes the clock fault %s; the fault request turns on the clock fault %q", osClockName, req.Name)}
+		if req.Name != OsClock {
+			return response{Error: fmt.Sprintf("the clock request takes the clock fault %s; the fault request turns on the clock fault %q", OsClock, req.Name)}
 		}
 		now, err := moveClock(req.Set, req.Advance)
 		if err != nil {
@@ -634,7 +612,7 @@ func handle(b []byte, resume func()) response {
 
 // clockByRequest is the error of a fault request or a stalled request for
 // the clock of the operating system, which only the clock request moves.
-const clockByRequest = "the clock fault " + osClockName + " moves with the clock request; the fault request and the stalled request do not take it"
+const clockByRequest = "the clock fault " + OsClock + " moves with the clock request; the fault request and the stalled request do not take it"
 
 // kindList returns the kinds of faults, separated by commas.
 func kindList() string {

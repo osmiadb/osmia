@@ -27,7 +27,7 @@ import (
 	"github.com/osmiadb/osmia/internal/cli"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
-	"github.com/osmiadb/osmia/internal/gen/defs/testports"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // pageOpOneIn says how often a worker sends a paginated request in newTxLoad.
@@ -618,11 +618,11 @@ func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target 
 	if ctl != nil {
 		// Park the removal of the expired records before jumping os_clock past 5 minutes so no
 		// background WAL write overlaps the forward clock jump and trips vfs.StallLimit.
-		if _, err := ctl.do(controlRequest{Op: "stalled", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name()}); err != nil {
+		if _, err := ctl.do(controlRequest{Op: "stalled", Kind: "clock", Name: testport.IdempotencyRemovalTurn}); err != nil {
 			return false, nil, fmt.Errorf("wait for idempotency removal turn stall: %w", err)
 		}
 		startAt := clock.Real{}.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
-		if _, err := ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Set: startAt}); err != nil {
+		if _, err := ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Set: startAt}); err != nil {
 			return false, nil, fmt.Errorf("stop os_clock before osmia sql pagination: %w", err)
 		}
 		parsedURL, err := url.Parse("http://" + addr)
@@ -646,7 +646,7 @@ func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target 
 				if n > 1 {
 					ctlMu.Lock()
 					if ctlErr == nil {
-						if _, cerr := ctl.do(controlRequest{Op: "clock", Name: testports.OsClock.Name(), Advance: snapshotLimitAdvance.String()}); cerr != nil {
+						if _, cerr := ctl.do(controlRequest{Op: "clock", Name: testport.OsClock, Advance: snapshotLimitAdvance.String()}); cerr != nil {
 							ctlErr = fmt.Errorf("advance os_clock between osmia sql pages: %w", cerr)
 						} else {
 							clockAdvances.Add(1)

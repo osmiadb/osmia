@@ -673,3 +673,109 @@ func TestTheChecksOfTheOutboxReportAnUnforcedPurgeOfAStoredEventBeforeItsAck(t *
 	h.purge(obShardA, obA, false, "")
 	obWant(t, h.c.finish(), "TN-2", "in a PURGE TENANT without FORCE of the sender, which did not acknowledge its store")
 }
+
+// An entry of the receiver can come before the entry of the emit in the
+// commit order: its appends of the event without the record of its store are
+// still reported.
+func TestTheChecksOfTheOutboxReportAnAppendThatComesBeforeItsEmit(t *testing.T) {
+	g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+	for _, c := range []struct {
+		name, want    string
+		stored, twice bool
+	}{
+		{"appendWithoutRecord", "records no store of it", false, false},
+		{"appendAgainAfterTheStore", "records no store of it", true, false},
+		{"appendTwiceWithoutRecord", "of EMIT ASYNC INTO twice", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newObHistory(t, "")
+			at := h.at + 1
+			evs, emits := h.emitMuts(obShardA, at, g, 1)
+			if c.stored {
+				h.deliverAt(obShardB, at+1, evs...)
+			}
+			muts := []logentry.Mutation{h.appendMut(at+2, evs[0])}
+			if c.twice {
+				muts = append(muts, h.appendMut(at+2, evs[0]))
+			}
+			h.commitAt(obShardB, at+2, muts)
+			h.commitAt(obShardA, at, emits)
+			obWant(t, h.c.finish(), "EV-11", c.want)
+		})
+	}
+}
+
+// One entry may emit an event and purge its sender: a receiver must not
+// store the event after a purge that comes after the emit, and may store it
+// after a purge that comes before.
+func TestTheChecksOfTheOutboxOrderAnEmitAndAPurgeOfOneEntry(t *testing.T) {
+	g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+	for _, c := range []struct {
+		name            string
+		purgeLast       bool
+		invariant, want string
+	}{
+		{"emitThenPurge", true, "TN-2", "emitted before the PURGE TENANT"},
+		{"purgeThenEmit", false, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newObHistory(t, "")
+			at := h.at + 1
+			var purge []logentry.Mutation
+			if !c.purgeLast {
+				purge = h.purgeMuts(obShardA, obA, "")
+			}
+			evs, emits := h.emitMuts(obShardA, at, g, 1)
+			muts := slices.Concat(purge, emits)
+			if c.purgeLast {
+				muts = slices.Concat(emits, h.purgeMuts(obShardA, obA, ""))
+			}
+			h.commitAt(obShardA, at, muts, outboxPurge{tenant: obA, force: true})
+			h.deliver(obShardB, evs...)
+			if !c.purgeLast {
+				h.ack(obShardA, obB, evs)
+			}
+			obWant(t, h.c.finish(), c.invariant, c.want)
+		})
+	}
+}
+
+// One entry may purge a tenant, emit for it, and purge it again: the keys of
+// the event must not stay after the second purge.
+func TestTheChecksOfTheOutboxReportAKeyThatTheSecondPurgeOfOneEntryLeaves(t *testing.T) {
+	g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+	h := newObHistory(t, "")
+	h.emit(obShardA, g, 1)
+	at := h.at + 1
+	first := h.purgeMuts(obShardA, obA, "")
+	_, emits := h.emitMuts(obShardA, at, g, 1)
+	second := h.purgeMuts(obShardA, obA, "lastHour")
+	p := outboxPurge{tenant: obA, force: true}
+	h.commitAt(obShardA, at, slices.Concat(first, emits, second), p, p)
+	obWant(t, h.c.finish(), "TN-2", "the shard holds 1 keys of the outbox of the tenant")
+}
+
+// The sender of a stored event removes it with its ack, or discards it.
+func TestTheChecksOfTheOutboxReportARemovalOfAStoredEventWithoutItsAck(t *testing.T) {
+	g := keyspace.OutboxGroup{Src: obA, Dst: obB, Target: 100}
+	for _, c := range []struct {
+		name            string
+		dropped         bool
+		invariant, want string
+	}{
+		{"lostAck", false, "EV-11", "with no ack of the store"},
+		{"dropOutbox", true, "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newObHistory(t, "")
+			ev := h.emit(obShardA, g, 1)[0]
+			h.deliver(obShardB, ev)
+			if c.dropped {
+				// A request whose end the run does not know.
+				h.c.drops = append(h.c.drops, outboxDrop{tenant: obA, start: h.at + 1})
+			}
+			h.discard(obShardA, ev)
+			obWant(t, h.c.finish(), c.invariant, c.want)
+		})
+	}
+}

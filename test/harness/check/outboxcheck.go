@@ -33,7 +33,9 @@ import (
 // shard of a tenant keep the order of its fence and of its events, so the
 // checks read whether a tenant was fenced at an entry of its shard in the
 // order of the entries of that shard. The checks that need both the sender
-// and the receiver of an event run after the last entry (finish).
+// and the receiver of an event run after the last entry (finish), as an
+// entry of the receiver can come before the entry of the emit in the commit
+// order.
 //
 // An event is emitted by the entry that writes its outbox_meta key of the
 // order of its group (OutboxEntryKind) and its outbox_payload key. It is
@@ -119,7 +121,8 @@ type outboxPurge struct {
 // outboxDrop is a DROP OUTBOX of a run: FROM the sender tenant, or TO the
 // receiver tenant when to is true, of the events to target, or to every
 // target for 0. It discards the events that the senders remove at the
-// commit times from start up to end, which hold the request.
+// commit times from start up to end, which hold the request, or from start on
+// for an end of 0, when the run does not know the end of the request.
 type outboxDrop struct {
 	to         bool
 	tenant     keyspace.Tenant
@@ -349,6 +352,15 @@ type outboxStore struct {
 	resets int
 }
 
+// outboxAppends is the events that an entry appends, and the events whose
+// stores it records.
+type outboxAppends struct {
+	lsn      logentry.LSN
+	shard    string
+	appends  []logentry.StreamAppend
+	recorded map[[16]byte]bool
+}
+
 // outboxRetired is a retired record of a store: its receiver and event, the
 // hour and the commit time of its retirement, and the commit time of its
 // deletion, or 0, with whether a PURGE TENANT of the receiver deleted it.
@@ -414,6 +426,7 @@ type outboxChecker struct {
 	shards  map[string]*outboxShard
 	events  map[[16]byte]*outboxEvent
 	stores  []outboxStore
+	appends []outboxAppends
 	retired map[string]*outboxRetired
 	// retires holds the commit times of the retirements of the records of
 	// each event.
@@ -518,9 +531,7 @@ func (o *outboxChecker) apply(e outboxEntry) error {
 		o.fences[tenant] = append(o.fences[tenant], fenceChange{lsn: e.lsn, shard: e.shard, at: e.at, fenced: !w.deleted})
 	}
 	if len(e.muts) == 0 && len(e.purges) == 0 {
-		if len(e.appends) > 0 && len(o.events) > 0 {
-			o.storedIn(e, &entryWork{})
-		}
+		o.storedIn(e, &entryWork{})
 		return nil
 	}
 	sh := o.shards[e.shard]
@@ -727,42 +738,34 @@ func (o *outboxChecker) emitted(e outboxEntry, w *entryWork) {
 	}
 }
 
-// storedIn checks the stores of the entry e, and adds them. An entry that
-// writes no inbox_dedup key reads only when a committed entry emitted an
-// event, for the appends of such events without their records.
+// storedIn checks the stores of the entry e, and adds them, and keeps its
+// appends for checkAppends. It decodes the appends only of an entry that
+// writes an inbox_dedup key.
 func (o *outboxChecker) storedIn(e outboxEntry, w *entryWork) {
-	if len(w.dedupPuts) == 0 && (len(e.appends) == 0 || len(o.events) == 0) {
+	recorded := map[[16]byte]bool{}
+	for _, k := range w.dedupPuts {
+		recorded[k.EventID] = true
+	}
+	if len(e.appends) > 0 {
+		o.appends = append(o.appends, outboxAppends{lsn: e.lsn, shard: e.shard, appends: e.appends, recorded: recorded})
+	}
+	if len(w.dedupPuts) == 0 {
 		return
 	}
 	appended := map[[16]byte]logentry.StreamEvent{}
 	streamOf := map[[16]byte]logentry.StreamID{}
 	order := map[[16]byte]int{}
-	recorded := map[[16]byte]bool{}
-	for _, k := range w.dedupPuts {
-		recorded[k.EventID] = true
-	}
-	var ids [][16]byte
 	for _, a := range e.appends {
 		for _, data := range a.Events {
+			// checkAppends reports an event that does not decode.
 			ev, err := logentry.DecodeStreamEvent(data)
 			if err != nil {
-				o.add("EV-11", "the committed entry at LSN %d on %s appends to the stream %d an event that does not decode: %v", e.lsn, e.shard, a.Stream, err)
 				continue
 			}
-			if _, ok := appended[ev.EventID]; ok {
-				if o.events[ev.EventID] != nil || recorded[ev.EventID] {
-					o.add("EV-11", "the committed entry at LSN %d on %s appends the event %x of EMIT ASYNC INTO twice", e.lsn, e.shard, ev.EventID)
-				}
-				continue
+			if _, ok := appended[ev.EventID]; !ok {
+				order[ev.EventID] = len(order)
+				appended[ev.EventID], streamOf[ev.EventID] = ev, a.Stream
 			}
-			order[ev.EventID] = len(order)
-			appended[ev.EventID], streamOf[ev.EventID] = ev, a.Stream
-			ids = append(ids, ev.EventID)
-		}
-	}
-	for _, id := range ids {
-		if o.events[id] != nil && !recorded[id] {
-			o.add("EV-11", "the committed entry at LSN %d on %s appends the event %x of EMIT ASYNC INTO to the stream %d, and records no store of it", e.lsn, e.shard, id, streamOf[id])
 		}
 	}
 	type put struct {
@@ -864,7 +867,7 @@ func (o *outboxChecker) removedIn(e outboxEntry, sh *outboxShard, w *entryWork) 
 // checkPurge checks the PURGE TENANT p of the entry e on the shard sh, which
 // held the outbox_payload keys and the retired_dedup keys of the tenant in
 // the hours of extant before the entry. The keys that the entry writes
-// after the last range of the purge are of later statements of its
+// after the last range of the last purge are of later statements of its
 // transaction, and stay.
 func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork, p outboxPurge, extant [2][]uint64) {
 	who := tenantText(p.tenant)
@@ -878,7 +881,8 @@ func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork,
 	for _, h := range extant[1] {
 		required[fmt.Sprintf("the keys of retired_dedup of the hour %d", h)] = func() (keyspace.Span, error) { return keyspace.RetiredDedupSpan(h, p.tenant.Scope()) }
 	}
-	// purgeAt is the index of the last range of the purge, or past the last
+	// purgeAt is the last of the indexes of the last range that deletes each
+	// required range, as one entry can purge a tenant twice, or past the last
 	// mutation when the entry deletes none, so that no key stays.
 	purgeAt, found := len(e.muts), false
 	for _, name := range slices.Sorted(maps.Keys(required)) {
@@ -887,9 +891,10 @@ func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork,
 			o.add("TN-2", "the PURGE TENANT of %s at LSN %d on %s: the range of %s: %v", who, e.lsn, e.shard, name, err)
 			continue
 		}
-		i := slices.IndexFunc(w.ranges, func(r indexedRange) bool {
-			return bytes.Compare(r.r.Lower, span.Start) <= 0 && bytes.Compare(span.End, r.r.Upper) <= 0
-		})
+		i := len(w.ranges) - 1
+		for i >= 0 && (bytes.Compare(w.ranges[i].r.Lower, span.Start) > 0 || bytes.Compare(span.End, w.ranges[i].r.Upper) > 0) {
+			i--
+		}
 		if i < 0 {
 			o.add("TN-2", "the PURGE TENANT of %s at LSN %d on %s deletes no range of %s", who, e.lsn, e.shard, name)
 			continue
@@ -921,9 +926,42 @@ func (o *outboxChecker) checkPurge(e outboxEntry, sh *outboxShard, w *entryWork,
 	}
 }
 
+// checkAppends checks that each entry that appends an emitted event appends
+// it once and records its store. It reads nothing when the run emitted no
+// event and the entry records no store.
+func (o *outboxChecker) checkAppends() {
+	for _, e := range o.appends {
+		if len(o.events) == 0 && len(e.recorded) == 0 {
+			continue
+		}
+		seen := map[[16]byte]bool{}
+		for _, a := range e.appends {
+			for _, data := range a.Events {
+				ev, err := logentry.DecodeStreamEvent(data)
+				if err != nil {
+					o.add("EV-11", "the committed entry at LSN %d on %s appends to the stream %d an event that does not decode: %v", e.lsn, e.shard, a.Stream, err)
+					continue
+				}
+				id := ev.EventID
+				emitted := o.events[id] != nil
+				switch {
+				case seen[id]:
+					if emitted || e.recorded[id] {
+						o.add("EV-11", "the committed entry at LSN %d on %s appends the event %x of EMIT ASYNC INTO twice", e.lsn, e.shard, id)
+					}
+				case emitted && !e.recorded[id]:
+					o.add("EV-11", "the committed entry at LSN %d on %s appends the event %x of EMIT ASYNC INTO to the stream %d, and records no store of it", e.lsn, e.shard, id, a.Stream)
+				}
+				seen[id] = true
+			}
+		}
+	}
+}
+
 // finish runs the checks that need the senders and the receivers of the
 // events, after the last entry, and returns the violations.
 func (o *outboxChecker) finish() []history.Violation {
+	o.checkAppends()
 	storesOf := map[[16]byte][]outboxStore{}
 	type groupAt struct {
 		g      keyspace.OutboxGroup
@@ -984,8 +1022,11 @@ func (o *outboxChecker) checkStore(s outboxStore, ev *outboxEvent) {
 	if ev.g.Src.HasTenant() && o.fencedThrough(ev.g.Src, ev.shard, ev.lsn, ev.emittedAt, s.at) {
 		o.add("TN-4", "%s of the sender %s, which was fenced from its emit at %d up to the store at %d", where, tenantText(ev.g.Src), ev.emittedAt, s.at)
 	}
+	// A purge of the entry of the emit comes after the emit when it removed
+	// the event, and before it otherwise.
+	removedAtEmit := ev.removal != nil && ev.removal.lsn == ev.lsn && ev.removal.purge != nil
 	for _, p := range o.purged[ev.g.Src] {
-		if p.shard == ev.shard && p.lsn > ev.lsn && p.at < s.at {
+		if p.shard == ev.shard && (p.lsn > ev.lsn || p.lsn == ev.lsn && removedAtEmit) && p.at < s.at {
 			o.add("TN-2", "%s at %d of the sender %s, emitted before the PURGE TENANT at LSN %d at %d", where, s.at, tenantText(ev.g.Src), p.lsn, p.at)
 		}
 	}
@@ -1010,23 +1051,18 @@ func (o *outboxChecker) checkRemoval(ev *outboxEvent, stores []outboxStore) {
 		}
 	}
 	if len(stores) > 0 {
-		if !r.acked {
-			return
-		}
-		for _, s := range stores {
-			if r.at <= s.at {
-				o.add("EV-11", "%s at the commit time %d, which is not after its store at LSN %d at %d", where, r.at, s.lsn, s.at)
+		if r.acked {
+			for _, s := range stores {
+				if r.at <= s.at {
+					o.add("EV-11", "%s at the commit time %d, which is not after its store at LSN %d at %d", where, r.at, s.lsn, s.at)
+				}
 			}
+		} else if !o.discarded(ev) {
+			o.add("EV-11", "%s, which a receiver stored, with no ack of the store, and no PURGE TENANT FORCE of the sender, DROP OUTBOX, or drop of the target discarded it", where)
 		}
 		return
 	}
-	if r.purge != nil && r.purge.force || o.cutOff(ev) || o.droppedOut(ev) {
-		return
-	}
-	// The sender may commit the discard before the entry of Meta that
-	// drops the target in the commit order, as the catalog of the sender is
-	// older, and not before its commit time.
-	if at, ok := o.dropped[ev.g.Target]; ok && at <= r.at {
+	if o.discarded(ev) {
 		return
 	}
 	if r.acked {
@@ -1034,6 +1070,21 @@ func (o *outboxChecker) checkRemoval(ev *outboxEvent, stores []outboxStore) {
 		return
 	}
 	o.add("EV-11", "%s, which no receiver stored, and no PURGE TENANT FORCE of the sender, DROP OUTBOX, or drop of the target discarded: the event is lost", where)
+}
+
+// discarded reports whether the removal of the event ev discards it: by a
+// PURGE TENANT FORCE of its sender, a cutoff or a request of DROP OUTBOX, or
+// the drop of its target.
+func (o *outboxChecker) discarded(ev *outboxEvent) bool {
+	r := ev.removal
+	if r.purge != nil && r.purge.force || o.cutOff(ev) || o.droppedOut(ev) {
+		return true
+	}
+	// The sender may commit the discard before the entry of Meta that
+	// drops the target in the commit order, as the catalog of the sender is
+	// older, and not before its commit time.
+	at, ok := o.dropped[ev.g.Target]
+	return ok && at <= r.at
 }
 
 // cutOff reports whether a cutoff of DROP OUTBOX TO that the receiver
@@ -1058,7 +1109,7 @@ func (o *outboxChecker) droppedOut(ev *outboxEvent) bool {
 		if d.to {
 			party = ev.g.Dst
 		}
-		return party == d.tenant && (d.target == 0 || d.target == ev.g.Target) && d.start <= ev.removal.at && ev.removal.at <= d.end
+		return party == d.tenant && (d.target == 0 || d.target == ev.g.Target) && d.start <= ev.removal.at && (d.end == 0 || ev.removal.at <= d.end)
 	})
 }
 

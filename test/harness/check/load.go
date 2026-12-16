@@ -1012,10 +1012,13 @@ const (
 	StraddleIndexDisjointWrite = "index_disjoint_write"
 )
 
-// The actions and the kinds of the targets of Control.
+// The actions and the kinds of the targets of Control. KindOutbox is the
+// kind of PAUSE OUTBOX, RESUME OUTBOX, and DROP OUTBOX, which have no named
+// target.
 const (
 	KindConsumer = "CONSUMER"
 	KindQueue    = "QUEUE"
+	KindOutbox   = "OUTBOX"
 )
 
 const (

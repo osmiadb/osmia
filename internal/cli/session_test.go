@@ -31,6 +31,8 @@ type recordingDB struct {
 
 	mu    sync.Mutex
 	calls []string
+	// controlCount is the count of each response of Control.
+	controlCount uint64
 }
 
 func (d *recordingDB) record(call string) {
@@ -135,7 +137,7 @@ func (d *recordingDB) Extend(_ context.Context, req *osmiav1.ExtendRequest) (*os
 
 func (d *recordingDB) Control(_ context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
 	d.record("Control:" + req.GetSql())
-	return &osmiav1.ControlResponse{}, nil
+	return &osmiav1.ControlResponse{Count: d.controlCount, Changed: d.controlCount > 0}, nil
 }
 
 func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
@@ -912,5 +914,36 @@ func TestSessionSendsTheFenceTokenOnlyWithTheRequestsOfOneTenant(t *testing.T) {
 	want = []string{"Query:SELECT * FROM t", "Transaction:BEGIN FOR TENANT public.acme tenant_1", "Transaction:ROLLBACK"}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("calls without --fence-token = %v, want %v", rec.calls, want)
+	}
+}
+
+// A statement of operational control whose kind has a count prints the
+// count of the response of Control, DROP OUTBOX alone: "count N" in a
+// table, and {"count":N} in JSON. PAUSE OUTBOX and RESUME OUTBOX print the
+// kind of the statement, whatever the count.
+func TestSessionPrintsTheCountOfDropOutbox(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	rec.controlCount = 3
+	ctx := t.Context()
+	for _, c := range []struct {
+		format, sql, want string
+	}{
+		{formatTable, "PAUSE OUTBOX", "PAUSE OUTBOX\n"},
+		{formatTable, "RESUME OUTBOX", "RESUME OUTBOX\n"},
+		{formatTable, "DROP OUTBOX TO GLOBAL", "count 3\n"},
+		{formatJSON, "DROP OUTBOX FROM TENANT shop.shop_id 'a' ON shop.card_refresh", "{\"count\":3}\n"},
+		{formatJSON, "PAUSE OUTBOX", ""},
+	} {
+		var out bytes.Buffer
+		s.out = newResultWriter(c.format, &out)
+		if err := s.run(ctx, c.sql); err != nil {
+			t.Fatalf("run %q: %v", c.sql, err)
+		}
+		if got := out.String(); got != c.want {
+			t.Errorf("%q with --format %s writes %q, want %q", c.sql, c.format, got, c.want)
+		}
+	}
+	if want := []string{"Control:PAUSE OUTBOX", "Control:RESUME OUTBOX", "Control:DROP OUTBOX TO GLOBAL", "Control:DROP OUTBOX FROM TENANT shop.shop_id 'a' ON shop.card_refresh", "Control:PAUSE OUTBOX"}; !slices.Equal(rec.calls, want) {
+		t.Errorf("calls = %v, want %v", rec.calls, want)
 	}
 }

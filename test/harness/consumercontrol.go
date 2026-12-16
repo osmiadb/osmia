@@ -209,16 +209,27 @@ func (pc *pauseController) control(ctx context.Context, action string, t pauseTa
 	return sendControl(ctx, pc.client.db, pc.rec, pc.w, pc.life, action, t.kind, t.name)
 }
 
+// controlDB is a client that sends Control.
+type controlDB interface {
+	Control(context.Context, *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error)
+}
+
 // sendControl sends action of the target name of the kind kind with Control
 // through db, and records it as the worker w of the life life.
-func sendControl(ctx context.Context, db interface {
-	Control(context.Context, *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error)
-}, rec *recorder, w, life int, action, kind, name string) (*history.ControlRecord, error) {
+func sendControl(ctx context.Context, db controlDB, rec *recorder, w, life int, action, kind, name string) (*history.ControlRecord, error) {
+	return sendControlSQL(ctx, db, rec, w, life, action, kind, name, action+" "+kind+" "+name)
+}
+
+// sendControlSQL sends the statement sql of the action action of the kind
+// kind with Control through db, and records it as the worker w of the life
+// life, with the target name: "" for a statement of the outbox
+// (KindOutbox), which names none.
+func sendControlSQL(ctx context.Context, db controlDB, rec *recorder, w, life int, action, kind, name, sql string) (*history.ControlRecord, error) {
 	r := &history.ControlRecord{Action: action, Kind: kind, Invoked: rec.position(), Before: rec.consumeCount()}
-	res, err := db.Control(ctx, &osmiav1.ControlRequest{Sql: action + " " + kind + " " + name})
+	res, err := db.Control(ctx, &osmiav1.ControlRequest{Sql: sql})
 	o, _, reason, oerr := outcomeOf(err)
 	if oerr != nil {
-		return nil, fmt.Errorf("worker %d: %s %s %s: %w", w, action, kind, name, oerr)
+		return nil, fmt.Errorf("worker %d: %s: %w", w, sql, oerr)
 	}
 	if dial := (*net.OpError)(nil); errors.As(err, &dial) && dial.Op == "dial" {
 		o = history.Fail

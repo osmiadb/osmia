@@ -780,6 +780,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		n.o.Metrics.ObserveBuffers(n.bufferMetrics)
 		n.o.Metrics.ObserveDeliveries(n.deliveryMetrics)
 		n.o.Metrics.ObserveSchedules(n.scheduleMetrics)
+		n.o.Metrics.ObserveOutbox(n.outboxMetrics)
 		n.o.Metrics.ObserveFencedTenants(n.FencedTenantCount)
 	}
 	n.leader = metaProc

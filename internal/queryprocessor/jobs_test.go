@@ -73,8 +73,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	}{
 		{"ALTER CLUSTER", "ALTER CLUSTER", nil, reasons.Unimplemented},
 		{"KILL QUERY with a parameter", "KILL QUERY $p1", id, reasons.Unimplemented},
-		{"PAUSE OUTBOX", "PAUSE OUTBOX", nil, reasons.Unimplemented},
-		{"RESUME OUTBOX", "RESUME OUTBOX", nil, reasons.Unimplemented},
+		{"PAUSE OUTBOX with a parameter that the statement does not have", "PAUSE OUTBOX", id, reasons.InvalidRequest},
 		{"DROP OUTBOX with a parameter", "DROP OUTBOX TO TENANT tk_string $p1 ON s", id, reasons.Unimplemented},
 		{"DROP OUTBOX with a parameter that the request omits", "DROP OUTBOX FROM TENANT tk_string $p1", nil, reasons.InvalidRequest},
 		{"a parameter that the request omits", "KILL QUERY $p1", nil, reasons.InvalidRequest},

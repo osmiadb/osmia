@@ -62,6 +62,10 @@ type relation struct {
 	// tenant is the position of the tenant column plus 1, in a table whose
 	// rows the statement reads of every tenant, and 0 otherwise.
 	tenant int
+	// asyncEvent is true for the event of an EMIT ASYNC INTO, whose LINKs
+	// lead to the rows of the partition of its receiver, which the
+	// transaction does not read.
+	asyncEvent bool
 	// positions holds the position of each column by its name. put sets it.
 	positions map[string]int
 }

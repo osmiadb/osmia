@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // outboxPayloads returns the payloads of the events of EMIT ASYNC INTO that
@@ -98,5 +99,44 @@ func TestEmitAsyncAcrossAChangeOfItsTarget(t *testing.T) {
 	across("emitted before the drop", "EMIT ASYNC INTO ev (k) VALUES (4)", "DROP STREAM ev", reasons.ObjectNotFound)
 	if got := outboxPayloads(t, e); len(got) != 1 {
 		t.Fatalf("the outbox holds %d events after the drop, want the one event that committed before it", len(got))
+	}
+}
+
+// RETURNING of EMIT ASYNC INTO fails with INVALID_REQUEST when it follows
+// a LINK of the event: the LINK leads to the rows of the partition of the
+// receiver, and the transaction of the sender reads its own partition. The
+// statement fails also when the receiver is the tenant of the transaction,
+// and reads no row of the table of the sender.
+func TestEmitAsyncReturningFollowsNoLinkOfTheEvent(t *testing.T) {
+	l := startLeader(t, newEnv(t, true))
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE shops (shop tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (shop)"),
+		step("CREATE STREAM card_refresh (shop tk_string, sid INT64, LINK s (sid) TO shops) TENANT KEY (shop)"),
+	)
+	a, err := tkString(l, "shop-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := tkString(l, "shop-B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for tn, name := range map[tenant.Key]string{a: "Secret A", b: "Name B"} {
+		if _, err := executeTx(l, t.Context(), tn, []Step{step("INSERT INTO shops (id, name) VALUES (1, '" + name + "')")}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, to := range []string{"shop-B", "shop-A"} {
+		for _, item := range []string{"card_refresh.s.name", "card_refresh.s.(id, name)", "(SELECT card_refresh.s.name)"} {
+			sql := "EMIT ASYNC INTO card_refresh (shop, sid) VALUES (CAST('" + to + "' AS tk_string), 1) RETURNING " + item
+			res, err := executeTx(l, t.Context(), a, []Step{step(sql)}, nil, nil)
+			if errorReason(err) != reasons.InvalidRequest {
+				t.Errorf("%s in a transaction of shop-A = %v, %v, want INVALID_REQUEST", sql, res, err)
+			}
+		}
+	}
+	if _, err := executeTx(l, t.Context(), a, []Step{step("EMIT ASYNC INTO card_refresh (shop, sid) VALUES (CAST('shop-B' AS tk_string), 1) RETURNING sid")}, nil, nil); err != nil {
+		t.Errorf("EMIT ASYNC INTO with RETURNING of a column of the event = %v, want a commit", err)
 	}
 }

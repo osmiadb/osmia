@@ -856,8 +856,10 @@ var (
 // Stream or the Queue s, as bindEmitReturning does. An item that reads
 // _seq, _visible_at, or _receipt, which the receiver gives or which the
 // event does not have, fails with INVALID_REQUEST, and so does RETURNING *,
-// which reads them. An item that reads _emitted_at or _caused_by reads a
-// value that the commit gives.
+// which reads them. An item that follows a LINK of the event fails with
+// INVALID_REQUEST too: the LINK leads to the rows of the partition of the
+// receiver, and the transaction reads its own partition. An item that reads
+// _emitted_at or _caused_by reads a value that the commit gives.
 func (b *binder) bindAsyncReturning(items []*syntax.SelectItem, s Stream) (Returning, []bool, error) {
 	if items == nil {
 		return Returning{}, nil, nil
@@ -867,7 +869,9 @@ func (b *binder) bindAsyncReturning(items []*syntax.SelectItem, s Stream) (Retur
 			return Returning{}, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d reads *, which has _seq, _visible_at, and _receipt; name the columns that it returns", item.At))
 		}
 	}
-	return b.returningOf(items, eventRelation(s, emitReturningColumns(), true, nil), asyncCommittedColumns, asyncReceiverColumns)
+	r := eventRelation(s, emitReturningColumns(), true, nil)
+	r.asyncEvent = true
+	return b.returningOf(items, r, asyncCommittedColumns, asyncReceiverColumns)
 }
 
 // committedReturning binds the items of RETURNING of a statement that adds

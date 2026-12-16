@@ -180,6 +180,10 @@ func bareLinkError(h *linkHandle) error {
 // table access checks, constituent column resolution (including GROUP BY), and
 // records UseLink.
 func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
+	if rel.asyncEvent {
+		//msgcheck:allow the name of a LINK is the name of an object, which the rule allows, and the offset is a number
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d follows the LINK %s of the event, whose rows are in the partition of the receiver; read them in a transaction of the receiver", at, lnk.Name))
+	}
 	if err := b.rule.path(at); err != nil {
 		return nil, err
 	}

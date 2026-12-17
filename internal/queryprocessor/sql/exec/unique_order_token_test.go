@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -82,11 +84,11 @@ func TestUniqueOrderTokensPastAPassedRowHoldEachItem(t *testing.T) {
 		order func(a, b pathRow) int
 	}{
 		{"SELECT id FROM t WHERE p = 1 ORDER BY w, r", p1, byW},
-		{"SELECT id FROM t WHERE p = 1 ORDER BY w DESC, r + 1 DESC", p1, func(a, b pathRow) int { return -byW(a, b) }},
+		{"SELECT id FROM t WHERE p = 1 ORDER BY w DESC, r DESC", p1, func(a, b pathRow) int { return -byW(a, b) }},
 		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u DESC, r", p1U, func(a, b pathRow) int { return -byU(a, b) }},
 		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u, r DESC", p1U, byU},
 		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u DESC, r", func(r pathRow) bool { return r.u != nil }, func(a, b pathRow) int { return -byU(a, b) }},
-		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u, r + 1", func(r pathRow) bool { return r.u != nil }, byU},
+		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u, q", func(r pathRow) bool { return r.u != nil }, byU},
 	} {
 		var kept []pathRow
 		for _, r := range rows {
@@ -102,6 +104,123 @@ func TestUniqueOrderTokensPastAPassedRowHoldEachItem(t *testing.T) {
 			t.Fatalf("EXPLAIN %s shows the top read %v, want the order of a UNIQUE constraint", q.sql, top)
 		}
 		for _, limit := range []int64{1, 200, 700} {
+			walkPages(t, fmt.Sprintf("%s limit=%d", q.sql, limit), func(token string) pathRun {
+				return runPath(t, kv, proj, q.sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: limit}, 0)
+			}, want)
+		}
+	}
+}
+
+// exprRow is a row of exprOrderTable.
+type exprRow struct {
+	id, p, w, r int64
+	u           *int64
+}
+
+// exprOrderTable returns the table t (id INT64, p INT64, w INT64, r INT64,
+// u Nullable(INT64)), PRIMARY KEY (id), INDEX (p), UNIQUE uq_u (u), and
+// UNIQUE uq_w (w), with 40 rows, and the rows. w orders the rows in the
+// reverse of id. p is 1 for the rows of odd id, whose r is id + 1. r is 0
+// or the largest INT64 in the other rows, and u is NULL in them for an id
+// that is a multiple of four.
+func exprOrderTable(t *testing.T) (*catalog.Table, *pageTestTxn, []exprRow) {
+	t.Helper()
+	tbl := catalog.NewTable(46)
+	nullInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "p", Type: types.Of(types.Int64)},
+		{Name: "w", Type: types.Of(types.Int64)},
+		{Name: "r", Type: types.Of(types.Int64)},
+		{Name: "u", Type: nullInt},
+	} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []struct {
+		name string
+		col  catalog.ColumnID
+	}{{"uq_u", 5}, {"uq_w", 3}} {
+		if _, err := tbl.AddUnique(u.name, []catalog.ColumnID{u.col}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kv := newPageTestTxn(oneTable{t: tbl})
+	var (
+		rows   []exprRow
+		values []string
+	)
+	for id := range int64(40) {
+		r := exprRow{id: id, p: 1, w: 100 - id, r: id + 1}
+		u := "NULL"
+		if id%2 == 0 {
+			r.p, r.r = 2, 0
+			if id%4 == 2 {
+				r.r = math.MaxInt64
+			}
+		}
+		if id%4 != 0 {
+			v := id * 2
+			r.u, u = &v, fmt.Sprint(v)
+		}
+		rows = append(rows, r)
+		values = append(values, fmt.Sprintf("(%d, %d, %d, %d, %s)", r.id, r.p, r.w, r.r, u))
+	}
+	parsed, perr := syntax.Parse("INSERT INTO t (id, p, w, r, u) VALUES " + strings.Join(values, ", "))
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	cat := oneTable{t: tbl}
+	s, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Execute(kv, newMemAcct(t, nil), plan.Build(s.Statement), bind.Values(), &pageTestLeader{}); err != nil {
+		t.Fatal(err)
+	}
+	return tbl, kv, rows
+}
+
+// An ORDER BY whose items after the columns of a UNIQUE constraint are not
+// all columns reads in another order than the order of the constraint. A
+// page in that order can end past ScanLimit right after a row that WHERE
+// excludes, and its tokens would hold the values of the items on that row.
+// So no page evaluates those items on a row that WHERE excludes, and each
+// page succeeds with the rows of the oracle in its order, even where the
+// items fail on the excluded rows: NOT_NULL_VIOLATION, DIVISION_BY_ZERO,
+// and VALUE_OUT_OF_RANGE.
+func TestUniqueOrderWithExpressionsAfterItEvaluatesThemOnRowsOfWhereOnly(t *testing.T) {
+	tbl, kv, rows := exprOrderTable(t)
+	proj := accesstest.New()
+	byW := func(a, b exprRow) int { return cmp.Compare(a.w, b.w) }
+	for _, q := range []struct {
+		sql   string
+		keep  func(r exprRow) bool
+		order func(a, b exprRow) int
+	}{
+		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u DESC, non_null(u)", func(r exprRow) bool { return r.u != nil }, func(a, b exprRow) int { return -cmp.Compare(*a.u, *b.u) }},
+		{"SELECT id FROM t WHERE p = 1 ORDER BY w, 1 / r", func(r exprRow) bool { return r.p == 1 }, byW},
+		{"SELECT id FROM t WHERE r > 0 ORDER BY w, 1 / r", func(r exprRow) bool { return r.r > 0 }, byW},
+		{"SELECT id FROM t WHERE p = 1 ORDER BY w, r + 1", func(r exprRow) bool { return r.p == 1 }, byW},
+	} {
+		var want []int64
+		for _, r := range slices.SortedFunc(slices.Values(slices.DeleteFunc(slices.Clone(rows), func(r exprRow) bool { return !q.keep(r) })), q.order) {
+			want = append(want, r.id)
+		}
+		if top := topExplainRow(explainPath(t, tbl, kv, proj, q.sql, nil)); top != nil && top[3].AsString() == catalog.KeyTypeUnique && top[9].AsBool() {
+			t.Fatalf("EXPLAIN %s shows the top read %v in the order of a UNIQUE constraint", q.sql, top)
+		}
+		for _, limit := range []int64{1, 2, 0} {
 			walkPages(t, fmt.Sprintf("%s limit=%d", q.sql, limit), func(token string) pathRun {
 				return runPath(t, kv, proj, q.sql, nil, PageRequest{Size: 3, Token: token, ScanLimit: limit}, 0)
 			}, want)

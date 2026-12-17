@@ -305,6 +305,10 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		// The UNIQUE constraint uq_a of a, which is not Nullable, orders
 		// the rows by a alone.
 		{"TRUE", "a DESC, b", false, false},
+		// The order of uq_a takes only columns after the columns of uq_a,
+		// so an expression after them needs a Sort.
+		{"TRUE", "a DESC, g + 1", true, false},
+		{"c = 1", "a DESC, g + 1", true, false},
 		{"a < 5", "a DESC, b DESC", false, true},
 		{"c = 1", "a DESC, b DESC", false, true},
 		{"c > 1", "c DESC, a DESC, b DESC", false, true},

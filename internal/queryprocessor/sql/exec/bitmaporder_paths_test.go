@@ -796,7 +796,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 			t.Fatal(err)
 		}
 	}
-	if _, err := items.AddLink("tgt", []catalog.ColumnID{5}, targets.ID, "public", "targets", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "tgt", Columns: []catalog.ColumnID{5}, TargetTable: targets.ID, TargetSchema: "public", TargetName: "targets", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	kv := newPageTestTxn(newMultiCatalog(namedTable{"targets", targets}, namedTable{"items", items}))

@@ -253,6 +253,8 @@ func TestSQLRefusesAnErrorInTheArguments(t *testing.T) {
 		"a tenant type of three parts":  {args: []string{"--tenant", "a.b.c:acme"}},
 		"a tenant type that is no name": {args: []string{"--tenant", "tk string:acme"}},
 		"OSMIA_TENANT with no ID":       {env: []string{"OSMIA_TENANT=tk_string:"}},
+		"an empty tenant":               {args: []string{"--tenant", ""}},
+		"an empty OSMIA_TENANT":         {env: []string{"OSMIA_TENANT="}},
 		"an address with a host":        {args: []string{"--addr", "10.0.0.1:7600"}},
 		"an address":                    {args: []string{"--addr", "nowhere"}},
 		"-c with no value":              {args: []string{"-c"}},
@@ -306,6 +308,9 @@ func TestSQLRefusesATransactionStatementThatDoesNotFit(t *testing.T) {
 		"two tenant IDs":                                   {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_string 'tenant_2'"},
 		"two tenant types":                                 {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_int64 'tenant_1'"},
 		"a file that does not exist":                       {"-f", "missing.sql"},
+		"BEGIN FOR TENANT with an empty ID":                {"-c", "BEGIN FOR TENANT ''; SELECT 1; COMMIT"},
+		"BEGIN READ ONLY FOR TENANT with an empty ID":      {"-c", "BEGIN READ ONLY FOR TENANT ''; SELECT 1; COMMIT"},
+		"BEGIN FOR TENANT with a type and an empty ID":     {"-c", "BEGIN FOR TENANT tk_string ''; SELECT 1; COMMIT"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := sqlCLI(t, s, "", args...)

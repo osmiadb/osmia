@@ -301,7 +301,7 @@ func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 // case. A name without quotes that has an uppercase letter, a name of more
 // than 63 bytes, and a name in quotes that becomes the name of a field of a
 // Struct with an uppercase letter fail with INVALID_VALUE. A name in another
-// case names no column.
+// case, or the same name without quotes, names no column.
 func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -333,8 +333,32 @@ func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
 			} {
 				cl.fails(t, invalidValue, sqlStep(sql))
 			}
-			cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.items.userid"}},
-				sqlStep(`SELECT id AS "userId" FROM items ORDER BY userid`))
+			cl.checkBoth(t, `SELECT DISTINCT id AS "userId" FROM items ORDER BY "userId"`, nil, userID, int64Rows(1, 2, 3), true)
+			cl.checkBoth(t, `WITH w AS (SELECT id AS "userId" FROM items) SELECT w."userId" FROM w ORDER BY w."userId"`, nil, userID, int64Rows(1, 2, 3), true)
+			cl.checkBoth(t, `SELECT id AS n FROM items ORDER BY "n"`, nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, int64Rows(1, 2, 3), true)
+
+			// A name without quotes keeps its case, and names no column whose
+			// name in quotes has uppercase letters.
+			column := func(name string) map[string]string {
+				return map[string]string{"objectType": "COLUMN", "objectName": name}
+			}
+			at := func(offset string) map[string]string {
+				return map[string]string{"objectType": "COLUMN", "sqlOffset": offset}
+			}
+			for _, q := range []struct {
+				sql      string
+				metadata map[string]string
+			}{
+				{`SELECT id AS "userId" FROM items ORDER BY userid`, column("public.items.userid")},
+				{`SELECT id AS "userId" FROM items ORDER BY userId`, column("public.items.userId")},
+				{`SELECT name AS "Name", count(*) AS "N" FROM items GROUP BY Name`, column("public.items.Name")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT userId FROM w ORDER BY userId`, at("52")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT "userId" FROM w ORDER BY userId`, at("77")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT w.userId FROM w`, at("54")},
+				{`SELECT DISTINCT id AS "userId" FROM items ORDER BY userId`, at("51")},
+			} {
+				cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: q.metadata}, sqlStep(q.sql))
+			}
 		},
 	})
 }

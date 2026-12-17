@@ -68,7 +68,9 @@ const dlqFenceToken = "osmia_fence_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 // without --yes change nothing, and the second fails with the exit code 3.
 // --fence-token without --tenant, and a value of --fence-token or of
 // OSMIA_FENCE_TOKEN that is not a fence token in its canonical form, fail
-// with 3 and change nothing; the error does not show the value.
+// with 3 and change nothing; the error does not show the value. An empty
+// --tenant or OSMIA_TENANT names no tenant, and also fails with 3 and changes
+// nothing: it does not take the events of every tenant.
 // Redriven events are delivered again.
 func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 	parallel(t)
@@ -111,6 +113,8 @@ func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 			}
 			r := runCLI(t, []string{"dlq", cmd, "w", "--yes", "--tenant", "tk_string:acme", "--addr", s.addr}, []string{"OSMIA_FENCE_TOKEN=osmia_fence_"}, "")
 			r.wantExit(t, 3)
+			dlqCLI(t, s, cmd, "w", "--yes", "--tenant", "").wantExit(t, 3)
+			runCLI(t, []string{"dlq", cmd, "w", "--yes", "--addr", s.addr}, []string{"OSMIA_TENANT="}, "").wantExit(t, 3)
 		}
 		checkDLQ(t, g, "w", all...)
 

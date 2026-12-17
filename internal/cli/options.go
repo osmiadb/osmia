@@ -162,7 +162,7 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		fenceToken: values[clidefs.OptionFenceToken.Name()],
 		format:     values[clidefs.OptionFormat.Name()],
 	}
-	if v, ok := values[clidefs.OptionTenant.Name()]; ok && v != "" {
+	if v, ok := values[clidefs.OptionTenant.Name()]; ok {
 		tn, err := parseTenant(v)
 		if err != nil {
 			return remoteOptions{}, nil, err
@@ -287,10 +287,11 @@ func writeCommonOptions(b *strings.Builder, cmd clidefs.Command) {
 // parseTenant reads the value [<type>:]<id> of --tenant. The first ':' ends
 // the name of the tenant type, so the tenant ID can hold ':' after a type. A
 // value without ':' is a tenant ID alone, and the server finds its type as
-// the only tenant type of the instance.
+// the only tenant type of the instance. An empty value names no tenant, and
+// fails: it does not leave out --tenant.
 func parseTenant(v string) (*osmiav1.TenantKey, error) {
 	typ, id, ok := strings.Cut(v, ":")
-	if !ok {
+	if !ok && v != "" {
 		return &osmiav1.TenantKey{Id: v}, nil
 	}
 	if typ == "" || id == "" {

@@ -670,7 +670,8 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 // rule of the names of objects without quotes, and may have uppercase
 // letters in quotes. The column keeps the name in quotes as the statement
 // writes it, and ORDER BY, GROUP BY, and the query that reads a query of
-// WITH name it in its case. A field of a Struct keeps the rule of the
+// WITH name it in quotes, in its case. A name without quotes with uppercase
+// letters names no such column. A field of a Struct keeps the rule of the
 // names of objects.
 func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
 	var n int
@@ -688,6 +689,16 @@ func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
 		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT "userId" FROM w ORDER BY "userId"`, reasons.Error{}, []string{"userId"}},
 		{`SELECT id AS "userId" FROM t ORDER BY userid`, reasons.ObjectNotFound, nil},
 		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT userid FROM w`, reasons.ObjectNotFound, nil},
+		{`SELECT DISTINCT id AS "userId" FROM t ORDER BY "userId"`, reasons.Error{}, []string{"userId"}},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT w."userId" FROM w`, reasons.Error{}, []string{"userId"}},
+		{`SELECT id AS n FROM t ORDER BY "n"`, reasons.Error{}, []string{"n"}},
+		{`SELECT id AS "userId" FROM t ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`SELECT name AS "Name", count(*) AS "N" FROM t GROUP BY Name`, reasons.ObjectNotFound, nil},
+		{`SELECT name AS "Name", count(*) AS "N" FROM t GROUP BY "Name" ORDER BY Name`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT userId FROM w ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT "userId" FROM w ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT w.userId FROM w`, reasons.ObjectNotFound, nil},
+		{`SELECT DISTINCT id AS "userId" FROM t ORDER BY userId`, reasons.ObjectNotFound, nil},
 		{`SELECT id AS userId FROM t`, reasons.InvalidValue, nil},
 		{`SELECT id AS "` + long + `A" FROM t`, reasons.InvalidValue, nil},
 		{`SELECT id AS "1a" FROM t`, reasons.InvalidValue, nil},

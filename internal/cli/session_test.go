@@ -566,7 +566,8 @@ func TestSessionRejectsControlWithTenant(t *testing.T) {
 // Shard, and BEGIN [READ ONLY] FOR TENANT <type> '<id>' one of that tenant,
 // with the full name of its type. BEGIN FOR TENANT '<id>' sends the tenant
 // ID without a type. The prompt shows the tenant of the transaction, also
-// when it is aborted.
+// when it is aborted. An empty tenant ID fails before the session sends
+// anything, and opens no transaction on the Global Shard.
 func TestSessionBeginsATransactionOfTheTenantOfForTenant(t *testing.T) {
 	s, rec := startRecordingSession(t)
 	ctx := t.Context()
@@ -605,6 +606,12 @@ func TestSessionBeginsATransactionOfTheTenantOfForTenant(t *testing.T) {
 		}
 	}
 	rec.calls = nil
+	for _, begin := range []string{"BEGIN FOR TENANT ''", "BEGIN READ ONLY FOR TENANT ''", "BEGIN FOR TENANT org ''"} {
+		err := s.run(ctx, begin)
+		if se, ok := errors.AsType[*statementError](err); !ok || se.aborted || s.inTx() {
+			t.Errorf("run %q = %v, in a transaction %v, want a statementError and no transaction", begin, err, s.inTx())
+		}
+	}
 	if err := s.run(ctx, "CROSS TENANT SELECT * FROM t"); err != nil {
 		t.Fatal(err)
 	}
@@ -732,9 +739,9 @@ func TestSessionWithATenantIDAloneSendsNoType(t *testing.T) {
 // --tenant and OSMIA_TENANT take [<type>:]<id>. The first ':' ends the name
 // of the tenant type, which has the namespace public when it names none, so
 // the tenant ID can hold ':' after a type. A value without ':' is a tenant ID
-// with no type. A value with an empty type or an empty ID, or with a type
-// that is not a name of one or two parts, fails with the exit code 3 before
-// osmia sends anything.
+// with no type. An empty value, a value with an empty type or an empty ID,
+// and a value with a type that is not a name of one or two parts fail with
+// the exit code 3 before osmia sends anything.
 func TestTenantFlagTakesATypeAndAnID(t *testing.T) {
 	for v, want := range map[string]*osmiav1.TenantKey{
 		"ws:t1":                                {Type: "public.ws", Id: "t1"},
@@ -753,7 +760,7 @@ func TestTenantFlagTakesATypeAndAnID(t *testing.T) {
 
 	// The address has no server: a run that sent a request would fail with
 	// the exit code 1.
-	for _, v := range []string{":acme", "tk:", ":", "a.b.c:x", "a b:x", "'a':x", "a.:x", ".a:x", "a;:x", "SELECT:x"} {
+	for _, v := range []string{"", ":acme", "tk:", ":", "a.b.c:x", "a b:x", "'a':x", "a.:x", ".a:x", "a;:x", "SELECT:x"} {
 		for _, viaEnv := range []bool{false, true} {
 			args := []string{"sql", "--addr", "127.0.0.1:1", "-c", "SELECT 1"}
 			env := func(string) (string, bool) { return "", false }

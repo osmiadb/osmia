@@ -132,7 +132,7 @@ func (s *scope) names(name string) bool {
 func aliasedItem(items []*syntax.SelectItem, id *syntax.Ident) (*syntax.SelectItem, error) {
 	var found *syntax.SelectItem
 	for _, item := range items {
-		if item.Alias == nil || item.Alias.Name != id.Name {
+		if item.Alias == nil || item.Alias.Name != id.Name || !readsName(id) {
 			continue
 		}
 		if found != nil {
@@ -178,7 +178,7 @@ func (g *grouping) written(e syntax.Expr) *Expr {
 // item of the SELECT with the name id, or nil.
 func (g *grouping) aliased(id *syntax.Ident) *Expr {
 	for i, name := range g.aliases {
-		if name != "" && name == id.Name {
+		if name != "" && name == id.Name && readsName(id) {
 			return column(i, 0, name, g.query.Keys[i].typ)
 		}
 	}

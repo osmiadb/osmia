@@ -301,12 +301,23 @@ func joinParts(parts []*syntax.Ident) string {
 	return strings.Join(names, ".")
 }
 
+// readsName reports whether the name id can read a column, a LINK, or an
+// item of the SELECT with the name id.Name. A name without quotes that has
+// uppercase letters reads none: only a name in quotes reads a name with
+// uppercase letters, which AS gives in quotes to a column of a result.
+func readsName(id *syntax.Ident) bool {
+	return id.Quoted || !strings.ContainsFunc(id.Name, func(r rune) bool { return 'A' <= r && r <= 'Z' })
+}
+
 // find returns the column or LINK of the level of s that the names parts
 // read, and the names after it. found is false when the level has no
 // relation and no column or LINK that parts can name.
 func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident, found bool, err error) {
 	first := parts[0]
-	alone := s.members[first.Name]
+	var alone []memberRef
+	if readsName(first) {
+		alone = s.members[first.Name]
+	}
 	// named is the first relation that the names in front name, and missing
 	// the name after it, which is neither a column nor a link of it.
 	var named *relation
@@ -322,10 +333,12 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 		if r == nil {
 			continue
 		}
-		if pos, ok := r.positions[parts[n].Name]; ok {
-			qualified, rest = append(qualified, memberRef{rel: r, pos: pos}), parts[n+1:]
-		} else if lnk, ok := r.links[parts[n].Name]; ok {
-			qualified, rest = append(qualified, memberRef{rel: r, pos: -1, link: lnk}), parts[n+1:]
+		if readsName(parts[n]) {
+			if pos, ok := r.positions[parts[n].Name]; ok {
+				qualified, rest = append(qualified, memberRef{rel: r, pos: pos}), parts[n+1:]
+			} else if lnk, ok := r.links[parts[n].Name]; ok {
+				qualified, rest = append(qualified, memberRef{rel: r, pos: -1, link: lnk}), parts[n+1:]
+			}
 		}
 		if named == nil {
 			named, missing = r, parts[n]

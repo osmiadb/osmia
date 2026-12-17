@@ -129,7 +129,7 @@ func (b *binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, 
 			return nil, notBuilt("this server does not sort by the position of an item of the SELECT")
 		}
 		var x *Expr
-		if ref, ok := o.Expr.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 {
+		if ref, ok := o.Expr.(*syntax.ColumnRef); ok && len(ref.Parts) == 1 && readsName(ref.Parts[0]) {
 			x = sel.aliases[ref.Parts[0].Name]
 		}
 		if x == nil {

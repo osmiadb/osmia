@@ -88,7 +88,11 @@
 // uncheckpointed entry, the node checkpoints every shard whose AppliedLSN()
 // advanced past its saved LSN and reports each shard's checkpointed LSN to
 // its ShardLog so CommitLog reclaims old segments and resets pending WAL
-// bytes to 0.
+// bytes to 0. A checkpoint holds the lock of the apply of a shard only to
+// read its AppliedLSN() and freeze the memtable of its KV Store; the shard
+// applies the next entries while the flush syncs. checkpointTurn orders the
+// checkpoints with an install of a snapshot and with Close, which replace
+// and close the State Machine.
 //
 // # Background work
 //
@@ -397,10 +401,14 @@ type Node struct {
 	// transitions and of the retirement.
 	streamDefs streamCatalog
 
-	checkpointMu sync.Mutex
-	dueMu        sync.Mutex
-	due          time.Time
-	afterApply   atomic.Pointer[func(logentry.LSN)]
+	// checkpointTurn holds a token while a checkpoint runs, or an install
+	// of a snapshot replaces the State Machine. It is a channel and not a
+	// mutex, so that a test in a bubble of testing/synctest sees a wait for
+	// it as durable.
+	checkpointTurn chan struct{}
+	dueMu          sync.Mutex
+	due            time.Time
+	afterApply     atomic.Pointer[func(logentry.LSN)]
 	// beforeApply, when it is not nil, runs before the State Machine of a
 	// shard applies the entry at an LSN. Only tests set it.
 	beforeApply atomic.Pointer[func(*shardUnit, logentry.LSN)]
@@ -646,24 +654,25 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, memory *memlimit.Budget, 
 		}
 	}
 	n := &Node{
-		commitLog:   cl,
-		pool:        pool,
-		memory:      memory,
-		colCache:    colCache,
-		catalogs:    catalog.NewVersions(),
-		shards:      shards,
-		byID:        byID,
-		meta:        byID[shardmap.MetaID],
-		global:      byID[shardmap.GlobalID],
-		ref:         ref,
-		dataShards:  dataShards,
-		durable:     durable,
-		amount:      o.CheckpointAmount,
-		failed:      failed,
-		stopCh:      make(chan struct{}),
-		o:           o,
-		transitions: shardPass{name: "stream transitions"},
-		retirement:  shardPass{name: "position retirement"},
+		commitLog:      cl,
+		pool:           pool,
+		memory:         memory,
+		colCache:       colCache,
+		catalogs:       catalog.NewVersions(),
+		shards:         shards,
+		byID:           byID,
+		meta:           byID[shardmap.MetaID],
+		global:         byID[shardmap.GlobalID],
+		ref:            ref,
+		dataShards:     dataShards,
+		durable:        durable,
+		amount:         o.CheckpointAmount,
+		failed:         failed,
+		stopCh:         make(chan struct{}),
+		o:              o,
+		transitions:    shardPass{name: "stream transitions"},
+		retirement:     shardPass{name: "position retirement"},
+		checkpointTurn: make(chan struct{}, 1),
 	}
 	for _, sh := range shards {
 		sh.node = n
@@ -1150,13 +1159,17 @@ func (n *Node) setDue() {
 	n.checkpointTask.Wake()
 }
 
+// checkpoint makes a checkpoint of each shard that applied an entry after
+// its last checkpoint, or whose Columnar Store waits for a flush to let go of
+// its retired files. It holds the lock of the apply of a shard only to read
+// the LSN that the shard applied and to freeze its memtable, so the shard
+// applies its next entries while the flush syncs. The flush holds that LSN
+// or a later one, and the journal of the shard drops the entries up to the
+// LSN that the flush made durable. checkpointTurn orders the checkpoints with
+// each other, with an install of a snapshot, and with Close.
 func (n *Node) checkpoint() error {
-	n.checkpointMu.Lock()
-	defer n.checkpointMu.Unlock()
-	return n.checkpointBody(nil)
-}
-
-func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
+	n.checkpointTurn <- struct{}{}
+	defer func() { <-n.checkpointTurn }()
 	n.dueMu.Lock()
 	n.due = time.Time{}
 	n.dueMu.Unlock()
@@ -1165,32 +1178,7 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 	errs := make([]error, len(n.shards))
 	background.ForkJoin(len(n.shards), func(i int) {
 		sh := n.shards[i]
-		if sh != alreadyLocked {
-			sh.applyMu.Lock()
-			defer sh.applyMu.Unlock()
-		}
-		target := sh.machine.AppliedLSN()
-		// A flush also lets go of the .cpart files that an install of the
-		// Columnar Store retired, which wait for it while no entry comes.
-		if target <= sh.saved && !sh.machine.HasPendingRetired() {
-			return
-		}
-		if err := sh.machine.Checkpoint(); err != nil {
-			errs[i] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-			return
-		}
-		if sh == n.global {
-			if err := n.ref.flush(); err != nil {
-				errs[i] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-				return
-			}
-		}
-		cp, err := sh.machine.CheckpointLSN()
-		if err != nil {
-			errs[i] = fmt.Errorf("read the checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
-			return
-		}
-		flushed[i] = cp
+		flushed[i], errs[i] = n.checkpointShard(sh)
 	})
 	for _, err := range errs {
 		if err != nil {
@@ -1200,14 +1188,10 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 
 	pendingCommit := false
 	for i, sh := range n.shards {
-		if sh != alreadyLocked {
-			sh.applyMu.Lock()
-		}
+		sh.applyMu.Lock()
 		if flushed[i] > sh.saved {
 			if err := sh.log.Checkpointed(flushed[i]); err != nil {
-				if sh != alreadyLocked {
-					sh.applyMu.Unlock()
-				}
+				sh.applyMu.Unlock()
 				return fmt.Errorf("pass the checkpoint on shard %q at LSN %d to the journal: %w", sh.id, flushed[i], err)
 			}
 			sh.saved = flushed[i]
@@ -1215,14 +1199,42 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 		if sh.log.CommittedLSN() > sh.saved {
 			pendingCommit = true
 		}
-		if sh != alreadyLocked {
-			sh.applyMu.Unlock()
-		}
+		sh.applyMu.Unlock()
 	}
 	if pendingCommit {
 		n.setDue()
 	}
 	return nil
+}
+
+// checkpointShard makes the checkpoint of the shard sh, as checkpoint says,
+// and returns the LSN that the flush made durable, or 0 when the shard needs
+// no checkpoint. The caller holds checkpointTurn.
+func (n *Node) checkpointShard(sh *shardUnit) (logentry.LSN, error) {
+	sh.applyMu.Lock()
+	target := sh.machine.AppliedLSN()
+	// A flush also lets go of the .cpart files that an install of the
+	// Columnar Store retired, which wait for it while no entry comes.
+	if target <= sh.saved && !sh.machine.HasPendingRetired() {
+		sh.applyMu.Unlock()
+		return 0, nil
+	}
+	c, err := sh.machine.Freeze()
+	sh.applyMu.Unlock()
+	if err == nil {
+		err = c.Wait()
+	}
+	if err == nil && sh == n.global {
+		err = n.ref.flush()
+	}
+	if err != nil {
+		return 0, fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
+	}
+	cp, err := sh.machine.CheckpointLSN()
+	if err != nil {
+		return 0, fmt.Errorf("read the checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
+	}
+	return cp, nil
 }
 
 func (n *Node) applyCommitted() error {

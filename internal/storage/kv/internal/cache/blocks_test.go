@@ -736,3 +736,74 @@ func TestKeysOfDifferentStoresDoNotAlias(t *testing.T) {
 		t.Fatalf("got %q and %q, want %q and %q", h1.Bytes(), h2.Bytes(), want1, want2)
 	}
 }
+
+// TestAPeekChangesNoBlockOfTheCache fills a cache, and peeks at each block
+// that it holds and at more blocks that it does not hold. A peek of a held
+// block returns a copy of it with no read, and a peek of a missing block
+// reads it. No peek keeps, drops, or moves a block, or counts a hit or a
+// miss: the cache drops the same blocks after the peeks as with no peek.
+func TestAPeekChangesNoBlockOfTheCache(t *testing.T) {
+	fill := func(peek bool) []Key {
+		c := New(2000)
+		for n := range 8 {
+			h, err := get(c, testKey(n), blockLen, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Release()
+		}
+		if peek {
+			hits, misses, drops := c.Counts()
+			bytesBefore := c.Bytes()
+			for n := range 40 {
+				reads := 0
+				h, err := c.Peek(testKey(n), func() ([]byte, error) {
+					reads++
+					return blockBytes(testKey(n), blockLen), nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(h.Bytes(), blockBytes(testKey(n), blockLen)) {
+					t.Fatalf("the peek of the block %d returned the wrong bytes", n)
+				}
+				if want := 0; n >= 8 {
+					want = 1
+					if reads != want {
+						t.Fatalf("the peek of the missing block %d read it %d times, want once", n, reads)
+					}
+				} else if reads != want {
+					t.Fatalf("the peek of the held block %d read it %d times, want none", n, reads)
+				}
+				if n < 8 {
+					// The peek returns a copy: a change of it changes
+					// no block of the cache.
+					h.Bytes()[0]++
+					if !bytes.Equal(c.entries[c.slots[testKey(n)]].data, blockBytes(testKey(n), blockLen)) {
+						t.Fatalf("a change of the bytes of the peek of the block %d changed the block of the cache", n)
+					}
+				}
+				h.Release()
+			}
+			if h2, m2, d2 := c.Counts(); h2 != hits || m2 != misses || d2 != drops || c.Bytes() != bytesBefore {
+				t.Fatalf("the peeks changed the counts from %d, %d, %d to %d, %d, %d, and the bytes from %d to %d", hits, misses, drops, h2, m2, d2, bytesBefore, c.Bytes())
+			}
+			if err := checkCache(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var dropped []Key
+		c.onDrop = func(k Key) { dropped = append(dropped, k) }
+		for n := 8; n < 16; n++ {
+			h, err := get(c, testKey(n), blockLen, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Release()
+		}
+		return dropped
+	}
+	if with, without := fill(true), fill(false); !slices.Equal(with, without) || len(without) == 0 {
+		t.Fatalf("after the peeks, the cache dropped %v, and with no peek %v, want the same blocks", with, without)
+	}
+}

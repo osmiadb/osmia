@@ -3,10 +3,12 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -161,11 +163,18 @@ func TestPlanGivesTheUrgentStepsAndTheTimeOfTheNextRewrite(t *testing.T) {
 	mustSteps(t, e)
 	mustWrite(t, e, "r2", delRange("b", "bb"))
 	deleted := c.Now()
+	plan("with a range deletion in the active memtable", Plan{})
+	// The flush stamps the narrowed file with the time of the Write, not of
+	// the flush.
+	c.Advance(time.Minute)
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	plan("with a frozen memtable of a range deletion", Plan{Kind: StepFlush, Urgent: true, Frozen: true})
 	mustSteps(t, e)
 	start := deleted.Add(f.RewriteStartAge)
 	plan("after the flush that narrowed the data file", Plan{Rewrite: start})
-	c.Advance(f.RewriteStartAge)
+	c.Set(start)
 	plan("at the time to start the rewrite", Plan{Kind: StepRewrite, Rewrite: start})
 	c.Advance(f.RewriteUrgentAge - f.RewriteStartAge)
 	plan("at the urgent time", Plan{Kind: StepRewrite, Urgent: true, Rewrite: start})
@@ -176,8 +185,8 @@ func TestPlanGivesTheUrgentStepsAndTheTimeOfTheNextRewrite(t *testing.T) {
 }
 
 // TestAWriteWakesTheOwnerWhenItFreezes counts the calls of Wake: a Write
-// calls it only when it freezes the active memtable or asks for a freeze,
-// and each Freeze and Flush calls it.
+// calls it only when it freezes the active memtable, also with a delete of
+// a range, and each Freeze and Flush calls it.
 func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	f := testFixed()
 	f.MemtableSize = 64 << 10
@@ -199,14 +208,14 @@ func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	}
 	mustSteps(t, e)
 	mustWrite(t, e, "", delRange("a", "b"))
-	if wakes != 2 {
-		t.Fatalf("after a Write with a delete of a range, Wake ran %d times, want 2", wakes)
+	if wakes != 1 || e.frozen != nil {
+		t.Fatalf("after a Write with a delete of a range, Wake ran %d times, want once, and the memtable froze: %t", wakes, e.frozen != nil)
 	}
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	if wakes != 3 {
-		t.Fatalf("after a Freeze, Wake ran %d times, want 3", wakes)
+	if wakes != 2 {
+		t.Fatalf("after a Freeze, Wake ran %d times, want 2", wakes)
 	}
 	mustSteps(t, e)
 	// A Freeze that runs while a Write inserts its batch asks for a freeze
@@ -215,8 +224,8 @@ func TestAWriteWakesTheOwnerWhenItFreezes(t *testing.T) {
 	e.freezeWanted = true
 	e.mu.Unlock()
 	mustWrite(t, e, "", set("after", "1"))
-	if e.frozen == nil || wakes != 4 {
-		t.Fatalf("after a Write that ran the freeze that a Freeze asked for, the frozen memtable is %v and Wake ran %d times, want a frozen memtable and 4", e.frozen, wakes)
+	if e.frozen == nil || wakes != 3 {
+		t.Fatalf("after a Write that ran the freeze that a Freeze asked for, the frozen memtable is %v and Wake ran %d times, want a frozen memtable and 3", e.frozen, wakes)
 	}
 }
 
@@ -293,6 +302,9 @@ func TestStatsCountTheState(t *testing.T) {
 	st, err = e.Stats()
 	if err != nil || st.RangeDeletions != 2 || st.MemtableBytes <= e.active.m.Size() {
 		t.Fatalf("Stats with two range deletions in the active memtable and a frozen memtable = %+v, %v", st, err)
+	}
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
 	}
 	mustSteps(t, e)
 	st, err = e.Stats()
@@ -425,4 +437,50 @@ func TestTheThresholdHoldsAMergeOfLevel0WhenLevel6IsLarge(t *testing.T) {
 		t.Fatalf("the merges of level 0 read at most %d bytes, want more than BaseSize %d, so that the target of the base level matters", mostRead, f.BaseSize)
 	}
 	t.Logf("the merges of level 0 read at most %d bytes, the target of level 1 is %d, and StepBytesMax is %d", mostRead, tg.size[1], e.StepBytesMax())
+}
+
+// TestTheCheckOfTheBytesBreaksTheEngineInEachBuild gives the check of the
+// bytes of a step, which runs after each step in each build, the results of
+// steps over their bounds: a flush that wrote more than the bound of its
+// input and its files, a flush that wrote more than it may write, and a
+// rewrite that may write more than the bound of its kind on the state. Each
+// breaks the engine with an error that names SE-11 or the threshold, and a
+// result within the bounds passes.
+func TestTheCheckOfTheBytesBreaksTheEngineInEachBuild(t *testing.T) {
+	in := boundInput{raw: 1000, items: 10}
+	for _, c := range []struct {
+		name string
+		r    func(e *Engine) Result
+		want string
+	}{
+		{"within the bounds", func(e *Engine) Result {
+			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: e.bound(in, 0), Written: in.raw, Files: 1}
+		}, ""},
+		{"over the bound of the input", func(e *Engine) Result {
+			bound := e.boundFor(in, 1)
+			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: int64(bound) + 1, Written: bound + 1, Files: 1}
+		}, "SE-11"},
+		{"over the bytes that it may write", func(e *Engine) Result {
+			return Result{Kind: StepFlush, Raw: in.raw, Items: in.items, MayWrite: int64(in.raw) - 1, Written: in.raw, Files: 1}
+		}, "SE-11"},
+		{"over the threshold of its kind", func(e *Engine) Result {
+			return Result{Kind: StepRewrite, MayWrite: e.boundsOf(e.current()).rewrite + 1}
+		}, "threshold"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
+			mustWrite(t, e, "", set("a", "1"))
+			mustFlush(t, e)
+			err := e.checkBytes(e.current(), c.r(e))
+			if c.want == "" {
+				if err != nil || e.fs.Err() != nil {
+					t.Fatalf("the check of a step within its bounds = %v, and the engine has %v", err, e.fs.Err())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) || !errors.Is(e.fs.Err(), err) {
+				t.Fatalf("the check = %v, and the engine has %v, want the break of %s", err, e.fs.Err(), c.want)
+			}
+		})
+	}
 }

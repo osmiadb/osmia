@@ -170,11 +170,11 @@ func (s *store) Close() error {
 
 // Step runs the steps of the engine until there is none, or until a step
 // made more batches durable, and checks the directory after each. So each
-// Step makes durable the batches of one flush at most: a memtable with a
-// delete of a range freezes at the end of the flush before it, and its flush
-// is the next step. When there was no step, Step freezes the active memtable, so that
-// the next step flushes it: the owner of the model test calls Freeze at the
-// places of the list where it finds no step.
+// Step makes durable the batches of one flush at most: a freeze that waited
+// runs at the end of the flush before it, and its flush is the next step.
+// When there was no step, Step freezes the active memtable, so that the next
+// step flushes it: the owner of the model test calls Freeze at the places of
+// the list where it finds no step.
 func (s *store) Step() error {
 	before, err := s.e.DurableApplied()
 	if err != nil {

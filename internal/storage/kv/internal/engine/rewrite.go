@@ -123,7 +123,7 @@ func (e *Engine) writeRewrite(cur *manifest.State, at place, r *manifest.Run, in
 	}
 	c := &cutter{fixed: &e.fixed, next: next, obstacles: obstacles}
 	out := &outputs{e: e, gen: gen, noFilter: at.level == manifest.NumLevels-1, split: e.splitOf(inline), nextID: cur.NextValueFileID()}
-	src := &runIter{e: e, run: only, bounds: allKeys}
+	src := &runIter{e: e, run: only, bounds: allKeys, noFill: true}
 	lost := false
 	err = func() error {
 		for ok := src.First(); ok; ok = src.Next() {

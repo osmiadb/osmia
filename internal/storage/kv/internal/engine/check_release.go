@@ -21,7 +21,3 @@ func (e *Engine) checkRefs() error { return nil }
 // checks the names in the directory of the engine after the open and after
 // each step.
 func (e *Engine) checkNames(bool) error { return nil }
-
-// checkBytes does nothing in the release build. In the test-only build, it
-// checks that a step wrote at most the bytes that it may write.
-func (e *Engine) checkBytes(*manifest.State, Result) error { return nil }

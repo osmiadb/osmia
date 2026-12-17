@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -57,8 +58,9 @@ type valueStats struct {
 }
 
 // rewriteValue runs the rewrite of the value file that st names, on the
-// state cur. It checks each value of the file, in the order of the
-// ordinals: a value is live when a lookup of its key in cur finds first a
+// state cur, or on the state after the steps that ran while it checked the
+// values. It checks each value of the file, in the order of the ordinals: a
+// value is live when a lookup of its key in the state finds first a
 // reference to the ID and the ordinal of the value. Then:
 //
 //   - with no live value, the value file leaves the state;
@@ -72,9 +74,21 @@ type valueStats struct {
 //
 // In each case, the estimate of the referenced bytes becomes the bytes of
 // the live values, and the time of a range deletion goes. No data file
-// changes. The caller holds stepMu. A failure breaks the engine, and
-// rewriteValue returns the first error.
-func (e *Engine) rewriteValue(cur *manifest.State, st step) error {
+// changes.
+//
+// The check of the values only reads, so it runs without stepMu, on cur,
+// which a hold keeps, and the other steps run meanwhile. Then rewriteValue
+// takes stepMu again. When the state changed, it looks up the keys of the
+// live values again in the current state, and rewrites the value file of
+// that state; when that state no longer has the value file of cur, or when
+// the rewrite dissolves the value file and level 0 of that state has
+// Level0RunsMax runs, it ends with no change. With checkRoom, it writes nothing, and sets r.NoRoom, when
+// the disk has less free space than r.MayWrite. It writes each file, and
+// switches the manifest, with stepMu held.
+//
+// The caller holds stepMu. A failure breaks the engine, and rewriteValue
+// returns the first error.
+func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *Result) error {
 	gen := cur.Generation() + 1
 	what := fmt.Sprintf("the rewrite of the value file %d into the generation %d", st.value, gen)
 	f, ok := cur.ValueFile(st.value)
@@ -85,9 +99,47 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step) error {
 	if err != nil {
 		return err
 	}
-	l, err := e.liveValues(cur, f, vr)
+	l, err := e.scanValues(cur, f, vr)
 	if err != nil {
 		return e.fs.Fail(fmt.Errorf("%s: %w", what, err))
+	}
+	e.done = stepBytes{}
+	if err := e.usable(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	now := e.state
+	e.mu.Unlock()
+	if now != cur {
+		nf, ok := now.ValueFile(f.ID)
+		if !ok || nf.Name != f.Name {
+			return nil
+		}
+		checked := l.checked
+		l, err = e.liveValues(now, nf, slices.Values(l.live))
+		if err != nil {
+			return e.fs.Fail(fmt.Errorf("%s: %w", what, err))
+		}
+		l.checked = checked
+		cur, f = now, nf
+		gen = cur.Generation() + 1
+		what = fmt.Sprintf("the rewrite of the value file %d into the generation %d", st.value, gen)
+	}
+	dissolve := len(l.live) > 0 && st.row == 8 && underHalf(l.bytes, uint64(max(e.fixed.ValueSplitMin, 0)))
+	if dissolve && int64(len(cur.Runs(0))) >= e.fixed.Level0RunsMax {
+		// The steps that ran while it checked the values filled level 0, so
+		// the run of the dissolve has no room.
+		return nil
+	}
+	if checkRoom {
+		ok, err := e.room(r.MayWrite)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			r.NoRoom = true
+			return nil
+		}
 	}
 	stats := valueStats{row: st.row, checked: l.checked, live: len(l.live), liveBytes: l.bytes, read: f.Size}
 	b := cur.Edit()
@@ -96,7 +148,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step) error {
 	case len(l.live) == 0:
 		stats.outcome = valueRemoved
 		b.SetValueFiles(withoutValueFile(cur.ValueFiles(), f.ID))
-	case st.row == 8 && underHalf(l.bytes, uint64(max(e.fixed.ValueSplitMin, 0))):
+	case dissolve:
 		stats.outcome = valueDissolved
 		out, err := e.dissolve(cur, vr, l.live, gen)
 		if err != nil {
@@ -144,6 +196,29 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step) error {
 	e.done = stepBytes{read: stats.read, written: stats.written, files: len(news)}
 	valueDone(stats)
 	return nil
+}
+
+// scanValues checks the liveness of the values of the value file f of the
+// state cur, which vr reads, as liveValues does, without stepMu: it holds cur
+// so that its files stay on the disk, gives up stepMu, checks the values,
+// and takes stepMu again. While it checks, valueScan is set, so that another
+// rewrite of a value file and Close wait for it. The caller holds stepMu,
+// and holds it again when scanValues returns.
+func (e *Engine) scanValues(cur *manifest.State, f manifest.ValueFile, vr *valuefile.Reader) (*liveness, error) {
+	h, err := e.dir.Hold(cur)
+	if err != nil {
+		return nil, err
+	}
+	e.valueScan = make(chan struct{})
+	stepRuns(StepNone)
+	e.stepMu.Unlock()
+	l, err := e.liveValues(cur, f, vr.All())
+	liveScanned()
+	e.stepMu.Lock()
+	stepRuns(StepRewriteValue)
+	close(e.valueScan)
+	e.valueScan = nil
+	return l, errors.Join(err, h.Release())
 }
 
 // dissolve writes the live values of the value file that vr reads into new

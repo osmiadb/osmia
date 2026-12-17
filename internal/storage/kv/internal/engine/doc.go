@@ -32,12 +32,13 @@
 // they report that they ran a step. A step is the flush of the frozen
 // memtable, the rewrite of a data file, the merge of level 0, a push-down,
 // or the rewrite of a value file, in the order of the steps below. One step
-// runs at a time. StepIfRoomWhile lets two owners share the steps: one runs
+// runs at a time, but for the check of the liveness of the rewrite of a
+// value file, which runs while other steps run. StepIfRoomWhile lets two owners share the steps: one runs
 // them while a frozen memtable waits for its flush, which a Write and a
 // Flush can wait for, and the other runs them while none waits. Freeze and
-// Flush call the function Wake of the owner, so that it calls a step. A Write calls Wake only when it froze the active memtable
-// or asked for a freeze: a Write that does neither changes no step that the
-// order chooses, so it does not wake the owner.
+// Flush call the function Wake of the owner, so that it calls a step. A Write calls Wake only when it froze the active memtable:
+// a Write that froze none changes no step that the order chooses, so it
+// does not wake the owner.
 //
 // StepIfRoom chooses the next step, and runs it only when the free space of
 // the disk is at least the bytes that the step may write (see "The bound of
@@ -80,12 +81,17 @@
 // after the insert. A freeze does not run while a Write inserts: a freeze
 // that is asked then runs at the end of the Write.
 //
-// A batch with a delete of a range that is not empty asks for a freeze of
-// its memtable: the memtable freezes at the end of the Write when no
-// memtable waits for its flush, and else in the change that ends that flush.
-// So the deleted data leaves the files with no other call. A delete of an
-// empty range deletes nothing: the memtable does not keep it, and it asks
-// for no freeze.
+// A batch with a delete of a range asks for no freeze. The range deletions
+// of the active memtable stay in it with the other writes until the next
+// freeze: a full memtable, Freeze, Flush, or Close. So routine range
+// deletions with a few writes between them make one run of level 0 at the
+// next freeze, not one small run for each deletion. The owner calls Freeze
+// or Flush at each of its checkpoints, so no range deletion stays in a
+// memtable past the next checkpoint. The flush stamps a narrowed file with
+// the time at which Write took the oldest range deletion that overlaps it,
+// not the time of the flush, so the wait in the memtable counts toward the
+// rewrite of the file. A delete of an empty range deletes nothing: the
+// memtable does not keep it.
 //
 // Freeze asks for a freeze of the active memtable, and does not wait. When
 // a memtable waits for its flush, the freeze runs in the change that ends
@@ -151,6 +157,13 @@
 // and each data file holds an item. The result of the step holds that bound,
 // MayWrite, and the input that it counts.
 //
+// After each step, in each build, the engine checks that the step wrote at
+// most its bound with the files that it wrote, and at most the bytes that it
+// may write (SE-11), and that a step that is not a flush may write at most
+// the bound of its kind that StepBytesMax takes on the state before it. The
+// check reads only the manifest. A failed check breaks the engine, with an
+// error that names the invariant.
+//
 // # Time
 //
 // The owner gives the engine a clock. The time of the engine is the later
@@ -197,6 +210,13 @@
 // the first read of the file and keeps until the file leaves the disk. The
 // Reader reads blocks through the cache of blocks, and the file through the
 // cache of open files.
+//
+// The merges, the rewrites of data files, the check of the liveness of the
+// rewrite of a value file, and the checks of the test-only build read the
+// data files with datafile.Reader.IterNoFill and GetNoFill: they take a block
+// that the cache holds, and keep no block that they read. A step walks whole
+// files once, so the blocks that it would keep would drop the blocks that
+// the reads use again and again.
 //
 // When the first item of a key in the state of a snapshot is a value
 // reference, a get and a walk read the value whole from the value file of
@@ -514,6 +534,23 @@
 // reads no value: it looks up the keys in the data files. The rewrite reads
 // the values only to dissolve or copy them.
 //
+// The check of the liveness only reads, and can take long, so it runs
+// without stepMu: the rewrite holds the state of the step with a hold of the
+// manifest, so that its files stay on the disk, gives up stepMu, checks the
+// values, and takes stepMu again. A flush, and the steps of the other owner,
+// run meanwhile. A value that is not live stays not live in a later state: a
+// later flush adds newer items, and a merge or a rewrite changes no read. So
+// when the state changed, the rewrite looks up again only the keys of the
+// live values, in the current state, and rewrites the value file of that
+// state; when that state no longer has the value file, the rewrite ends
+// with no change. The steps that ran meanwhile can fill level 0, so when
+// the rewrite would dissolve the value file and level 0 has Level0RunsMax
+// runs, it also ends with no change, and the row 8 waits for room again. It checks the free space of the disk after the check of
+// the liveness, and writes its files and switches the manifest with stepMu
+// held, as each step does. One rewrite of a value file checks its values at
+// a time: a step that chooses another one waits for it, and so does Close
+// (valueScan).
+//
 // # Checks of the test-only build
 //
 // In the test-only build, the switch of each merge and each rewrite checks
@@ -531,10 +568,7 @@
 // names the value file of the ID, the file holds the ordinal with the size
 // and the checksum of the reference, and the value reads whole and matches
 // its checksums. That check reads the files, also after a flush. Then it
-// checks that the step wrote at most its bound with the files that it
-// wrote, and at most the bytes that it may write (SE-11), and that a step
-// that is not a flush may write at most the bound of its kind that
-// StepBytesMax takes on the state before it. Last, it checks SE-5: each name
+// checks SE-11, as each build does. Last, it checks SE-5: each name
 // in the directory is the manifest, a data file or a value file that a held
 // state names, the lock file, or the temporary area. The open runs the same
 // check at its end, and there the temporary area is also empty. A failed

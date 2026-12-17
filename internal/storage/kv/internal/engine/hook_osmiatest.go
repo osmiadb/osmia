@@ -44,6 +44,18 @@ var onValue atomic.Pointer[func(valueStats)]
 // valueDone gives the counts of a rewrite of a value file to onValue.
 func valueDone(s valueStats) { runHook(&onValue, s) }
 
+// onLiveScanned, when it holds a function, runs after the rewrite of a value
+// file checked the liveness of its values, before it takes the lock of the
+// steps again. A test sets it to run a step while the rewrite waits.
+var onLiveScanned atomic.Pointer[func()]
+
+// liveScanned runs onLiveScanned.
+func liveScanned() {
+	if fn := onLiveScanned.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
 // runHook gives v to the function that h holds, if any. The hooks are
 // atomic, so a test can set or clear one while an engine of another test
 // still runs its background work.

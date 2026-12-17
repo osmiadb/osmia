@@ -164,27 +164,47 @@ func TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 }
 
 // TestTheStoreRunsTheRewriteAtItsTime deletes a range that narrows a data
-// file. The flush of the deletion runs at once. The rewrite of the file runs
-// when the time of the deletion is RewriteStartAge old, and not before, with
-// no other call.
+// file, between small writes. The deletion waits in the active memtable with
+// the writes, while the background work runs, until Freeze, which the owner
+// calls at its checkpoint. The flush then stamps the file with the time of
+// the Write of the deletion, not of the flush: the age of the oldest
+// deletion counts from the Write. The rewrite of the file runs when the
+// time of the deletion is RewriteStartAge old, and not before, with no
+// other call.
 func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
+		// The run of the small writes stays in level 0, so that no merge
+		// takes the narrowed file before its time.
+		f.Level0MergeRuns = 3
 		s, ex, v := openOwned(t, vfs.NewMem(), f, nil)
 		writeKeys(t, s, 0, 100)
 		flush(t, s)
+		writeKeys(t, s, 200, 1)
 		var b kv.Batch
 		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
 		write(t, s, &b)
-		ex.RunUntilQuiet()
-		if st := stats(t, s); st.DeletedDataFiles != 1 || st.WriteBufferRangeDeletions != 0 {
-			t.Fatalf("after the flush of the deletion, Stats = %+v, want one file that waits for its rewrite", st)
+		writeKeys(t, s, 201, 1)
+		const wait = 10 * time.Minute
+		backgroundtest.RunFor(t, ex, v, wait)
+		if st := stats(t, s); st.DeletedDataFiles != 0 || st.WriteBufferRangeDeletions != 1 || st.Level0Runs != 1 {
+			t.Fatalf("before the freeze, Stats = %+v, want the deletion in the active memtable, and no flush", st)
 		}
-		backgroundtest.RunFor(t, ex, v, f.RewriteStartAge-time.Second)
+		if err := s.Freeze(); err != nil {
+			t.Fatalf("Freeze: %v", err)
+		}
+		ex.RunUntilQuiet()
+		if st := stats(t, s); st.DeletedDataFiles != 1 || st.WriteBufferRangeDeletions != 0 || st.DeletedDataOldestAge != wait {
+			t.Fatalf("after the flush of the deletion, Stats = %+v, want one file that waits for its rewrite, with the age %v of the Write", st, wait)
+		}
+		backgroundtest.RunFor(t, ex, v, f.RewriteStartAge-wait-time.Second)
 		if st := stats(t, s); st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != f.RewriteStartAge-time.Second {
 			t.Fatalf("before the time of the rewrite, Stats = %+v, want the file that waits", st)
 		}
-		backgroundtest.RunFor(t, ex, v, time.Second)
+		// In the free mode of the executor, the rewrite also waits for the
+		// rest of the pace of the flush, on the monotonic clock of the
+		// bubble, which does not move with the virtual clock.
+		backgroundtest.RunFor(t, ex, v, time.Minute)
 		if st := stats(t, s); st.DeletedDataFiles != 0 || st.StepBytes[3] == 0 {
 			t.Fatalf("at the time of the rewrite, Stats = %+v, want the file rewritten", st)
 		}
@@ -434,6 +454,90 @@ func TestTheStageOfTheFlushesWakesTheTaskBeforeItCatchesUp(t *testing.T) {
 		}
 		if n := ex.RunUntilQuiet()["kv store kv"]; n == 0 {
 			t.Errorf("after the pass of a Flush, the task of the store ran no step")
+		}
+	})
+}
+
+// TestTheBackgroundWorkKeepsNoBlockInTheCache writes keys with large values,
+// which go into a value file, and writes each key again with a small value:
+// two runs of level 0. A View scans a quarter of the keys, which fills a
+// part of the cache of blocks. Then the background work of the Store merges
+// level 0, which reads each data file, and rewrites the value file, whose
+// values the merge dropped: the rewrite looks up each key of the file in the
+// new data files. The steps keep no block, so the cache drops no block, and
+// a second scan of the View reads each block from the cache.
+func TestTheBackgroundWorkKeepsNoBlockInTheCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := ownerFixed()
+		f.LargeValueThreshold = 64
+		f.ValueSplitMin = 256
+		f.ValueChunkSize = 64
+		f.ValueFileSizeTarget = 1 << 20
+		f.BlockCacheSize = 32 << 10
+		f.MemtableSize = 1 << 20
+		f.Level0MergeRuns = 2
+		pool := kv.NewPoolWith(f)
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := backgroundtest.New(t, v)
+		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Group: func([]byte) int { return 0 }, Executor: ex, Pool: pool}, &f)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+		const keys = 400
+		for _, value := range [][]byte{bytes.Repeat([]byte{'L'}, 100), bytes.Repeat([]byte{'s'}, 40)} {
+			for i := range keys {
+				var b kv.Batch
+				b.Set(fmt.Appendf(nil, "key %05d", i), value)
+				write(t, s, &b)
+			}
+			flush(t, s)
+		}
+		if st := stats(t, s); st.Level0Runs != 2 || st.ValueFiles == 0 {
+			t.Fatalf("after the writes, Stats = %+v, want two runs of level 0 and a value file", st)
+		}
+		r := view(t, s)
+		t.Cleanup(func() {
+			if err := r.Close(); err != nil {
+				t.Errorf("Close of the View: %v", err)
+			}
+		})
+		lower, upper := []byte("key 00000"), fmt.Appendf(nil, "key %05d", keys/4)
+		scanned := func() int {
+			t.Helper()
+			n := 0
+			if err := r.Scan(lower, upper, func(_, _ []byte) error {
+				n++
+				return nil
+			}); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			return n
+		}
+		if n := scanned(); n != keys/4 {
+			t.Fatalf("the scan read %d keys, want %d", n, keys/4)
+		}
+		before := pool.Stats()
+		if before.BlockMisses == 0 || before.CacheBytes == 0 {
+			t.Fatalf("after the scan, the pool has %+v, want blocks in the cache", before)
+		}
+		backgroundtest.RunFor(t, ex, v, time.Hour)
+		st := stats(t, s)
+		if st.StepBytes[1] == 0 || st.ValueFiles != 0 || st.Level0Runs != 0 {
+			t.Fatalf("after the background work, Stats = %+v, want the merge of level 0 and the rewrite of the value file", st)
+		}
+		after := pool.Stats()
+		if after.BlockDrops != before.BlockDrops || after.BlockMisses != before.BlockMisses || after.BlockHits != before.BlockHits {
+			t.Fatalf("the background work changed the cache of blocks from %+v to %+v, want no drop, no miss, and no hit", before, after)
+		}
+		scanned()
+		if again := pool.Stats(); again.BlockMisses != before.BlockMisses || again.BlockDrops != before.BlockDrops {
+			t.Fatalf("the second scan changed the cache of blocks from %+v to %+v, want each block from the cache", before, again)
 		}
 	})
 }

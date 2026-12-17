@@ -670,6 +670,20 @@ func (s *EngineStore) Freeze() error {
 	return s.storeErr(s.e.Freeze())
 }
 
+// WaitFlushed waits until each batch up to the number batch, as Batches
+// numbers the batches, is durable, and AfterFlush of its flush returned. It
+// freezes no memtable: the caller called Freeze after the Write of that
+// batch, so that the stage flushes it with no other write. It may run at the
+// same time as a Write, so an owner can wait for a checkpoint with no stop
+// of the writes. A WaitFlushed that waits when the Store breaks returns the
+// error that broke it.
+func (s *EngineStore) WaitFlushed(batch uint64) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return s.storeErr(s.e.WaitFlushed(batch))
+}
+
 // Flush freezes the active memtable and waits until the stage flushed it, so that each batch that a Write made before is durable, and AfterFlush of the flush returned. A
 // Flush that waits when the Store breaks returns the error that broke it.
 func (s *EngineStore) Flush() error {

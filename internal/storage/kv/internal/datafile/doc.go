@@ -236,6 +236,11 @@
 // blocks on its path in the cache until it moves off them or closes, so the
 // caller closes each Iter.
 //
+// IterNoFill and GetNoFill read the blocks through cache.Peek: they take a
+// copy of a block that the cache holds, and keep no block that they read.
+// The background work of the storage engine walks whole files with them, so
+// that it drops no block that the reads use.
+//
 // A Reader also checks that each child agrees with its handle: the largest
 // key of a data block is not after the separator of its handle, the last
 // separator of an index block is the separator of its handle, and the

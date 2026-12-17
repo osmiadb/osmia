@@ -659,21 +659,65 @@ func (m *Machine) check(e logentry.Entry) error {
 // Stream layer before it writes. When it returns, the reclaim of the Stream
 // layer after the flush returned. A reclaim that fails reports its error to
 // OnBroken, not to Checkpoint. Open starts again at that LSN, or at a later
-// one, and CheckpointLSN returns it or a later LSN.
+// one, and CheckpointLSN returns it or a later LSN. Checkpoint is Freeze,
+// and then Wait of its result.
 //
 // When Checkpoint fails, the Machine stops, as after a failed Apply. A sync
 // that failed cannot be tried again, because the disk can have dropped the
 // data that the sync did not make durable.
 func (m *Machine) Checkpoint() error {
-	if m.failure() != nil {
-		return fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, m.stopped())
+	c, err := m.Freeze()
+	if err != nil {
+		return err
 	}
-	if err := m.tables.Flush(); err != nil {
-		m.fail(fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, err))
-		return *m.failed.Load()
+	return c.Wait()
+}
+
+// Freeze starts a checkpoint at the LSN of the last entry that the Machine
+// applied: it freezes the active memtable of the Table / State layer, so
+// that its background work flushes it, and does not wait. Wait of the result
+// waits for that flush, and may run while the Machine applies later
+// entries, so that the owner does not stop the entries for the sync of the
+// checkpoint. When Freeze fails, the Machine stops, as after a failed Apply.
+func (m *Machine) Freeze() (*Freezing, error) {
+	if m.failure() != nil {
+		return nil, fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, m.stopped())
+	}
+	c := &Freezing{m: m, tables: m.tables, lsn: m.applied}
+	c.batch, _ = m.tables.Batches()
+	if err := m.tables.Freeze(); err != nil {
+		return nil, c.fail(err)
+	}
+	return c, nil
+}
+
+// Freezing is a checkpoint that Freeze started.
+type Freezing struct {
+	m      *Machine
+	tables *kv.EngineStore
+	// lsn is the LSN of the checkpoint, and batch the number of the batch
+	// of the Table / State layer of that LSN.
+	lsn   logentry.LSN
+	batch uint64
+}
+
+// Wait waits until the state of the checkpoint is durable, as Checkpoint
+// does. It may run while the Machine applies later entries: it reads no
+// field that Apply writes. The owner does not install a snapshot or close
+// the Machine while it waits. When Wait fails, the Machine stops.
+func (c *Freezing) Wait() error {
+	if err := c.tables.WaitFlushed(c.batch); err != nil {
+		return c.fail(err)
 	}
 	testport.Scene(sceneCheckpointWritten)
 	return nil
+}
+
+// fail stops the Machine with err, a failure of the checkpoint, and returns
+// the error that stopped it.
+func (c *Freezing) fail(err error) error {
+	c.m.fail(fmt.Errorf("make a checkpoint at LSN %d: %w", c.lsn, err))
+	return *c.m.failed.Load()
 }
 
 // CheckpointLSN returns the LSN of the applied record of the durable state of

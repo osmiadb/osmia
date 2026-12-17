@@ -151,8 +151,9 @@ func TestLockWindowStreamMutate(t *testing.T) {
 }
 
 // TestLockWindowW2TablesWrite pauses Apply(L) at StageAfterTablesWrite (after
-// tables.Write, BEFORE the publication of L), lets an automatic KV flush and
-// afterFlush complete while paused, proves concurrent Views().View() observes
+// tables.Write, BEFORE the publication of L), freezes the KV memtable, as a
+// checkpoint of the owner does while the entries go on, and lets the KV
+// flush of the stage and afterFlush complete while paused, proves concurrent Views().View() observes
 // L with Ref[L].Digest, and proves zero retired .seg files remain on disk
 // after v.Close().
 func TestLockWindowW2TablesWrite(t *testing.T) {
@@ -176,7 +177,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 		}()
 
 		// LSN 1: create stream 1 with 2 segments (seg 0 = pos 0..1, seg 1 = pos 2..3),
-		// and KV keys so 4 range deletes will trigger an automatic KV flush.
+		// and KV keys that the range deletes of LSN 2 narrow.
 		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{
 			emit(1, 0, "e0", "e1", "e2", "e3"),
 			put("r/a", "1"), put("r/b", "2"), put("r/c", "3"), put("r/d", "4"),
@@ -187,8 +188,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 		retiredSeg := "00000000000000000000-00000000.seg"
 
 		// Prepare LSN 2: retire stream 1 seg 0 (pos 0..2), and include 4
-		// TableDeleteRanges to trigger automatic KV flush
-		// (MemtableRangeDeletionsMax = 4 under small thresholds).
+		// TableDeleteRanges.
 		entryL2 := logentry.Entry{
 			LeaderTime: t0.Add(time.Second),
 			Mutations: []logentry.Mutation{
@@ -222,7 +222,11 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 				return m.Apply(2, rawL2)
 			}
 			<-gate.entered
-			// Let the automatic KV flush & afterFlush finish BEFORE the publication of LSN 2.
+			// Freeze, and let the KV flush & afterFlush finish BEFORE the publication of LSN 2.
+			if _, err := m.Freeze(); err != nil {
+				close(gate.release)
+				return fmt.Errorf("Freeze at W2: %w", err)
+			}
 			ex.RunUntilQuiet()
 			durable, err := m.CheckpointLSN()
 			if err != nil {
@@ -231,7 +235,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 			}
 			if durable != 2 {
 				close(gate.release)
-				return fmt.Errorf("expected automatic KV flush to reach LSN 2 at W2, got LSN %d", durable)
+				return fmt.Errorf("expected the KV flush to reach LSN 2 at W2, got LSN %d", durable)
 			}
 
 			// Concurrent View at W2 (after KV flush + afterFlush, before the publication).

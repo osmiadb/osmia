@@ -167,7 +167,8 @@ func walNames(t *testing.T, fsys vfs.FS) []string {
 }
 
 // appendWaiting appends an entry of one put to the Journal of n, and waits
-// for its commit. The caller holds applyMu, so the entry waits for its apply.
+// for its commit. The caller holds the apply of the Global Shard, so the
+// entry waits for its apply.
 func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 	t.Helper()
 	data, err := logentry.EncodeEntry(logentry.Entry{
@@ -188,17 +189,24 @@ func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 }
 
 // checkpointWith makes a checkpoint of n, as at its time, while an entry
-// that the Journal committed waits for its apply. It holds applyMu, as the
-// goroutine of the time does, so Run applies the entry after the checkpoint.
-// It returns the LSN of the entry.
+// that the Journal committed waits for its apply. A hook holds the apply of
+// the Global Shard until the checkpoint returns, so Run applies the entry
+// after the checkpoint. It returns the LSN of the entry.
 func checkpointWith(t *testing.T, n *Node, key string) logentry.LSN {
 	t.Helper()
-	n.checkpointMu.Lock()
-	defer n.checkpointMu.Unlock()
-	n.global.applyMu.Lock()
-	defer n.global.applyMu.Unlock()
+	release := make(chan struct{})
+	hold := func(s *shardUnit, _ logentry.LSN) {
+		if s == n.global {
+			<-release
+		}
+	}
+	n.beforeApply.Store(&hold)
+	defer func() {
+		close(release)
+		n.beforeApply.Store(nil)
+	}()
 	lsn := appendWaiting(t, n, key)
-	if err := n.checkpointBody(n.global); err != nil {
+	if err := n.checkpoint(); err != nil {
 		t.Fatalf("make a checkpoint: %v", err)
 	}
 	if n.global.saved >= lsn {

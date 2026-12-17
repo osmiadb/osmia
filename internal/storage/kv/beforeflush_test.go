@@ -61,8 +61,9 @@ func (o *orderFS) lines() []string {
 }
 
 // TestEachFlushCallsBeforeFlushBeforeItsManifest writes until the stage
-// flushes full memtables by itself, writes a delete of a range, which the
-// stage flushes at once, and then calls Flush and Close. Merges do
+// flushes full memtables by itself, writes a delete of a range and calls
+// Freeze, which the stage flushes with no wait, and then calls Flush and
+// Close. Merges do
 // not run, so each switch of the manifest is a flush. Each switch has a call
 // of BeforeFlush after the switch before it, and a call of AfterFlush after
 // it. So the rule "make the data of the other stores durable before each
@@ -104,9 +105,12 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		b.DeleteRange([]byte("key 00000"), []byte("key 00010"))
 		b.SetApplied([]byte("delete"))
 		write(t, s, &b)
+		if err := s.Freeze(); err != nil {
+			t.Fatalf("Freeze: %v", err)
+		}
 		ex.RunUntilQuiet()
 		if durable, err := s.DurableApplied(); err != nil || !bytes.Equal(durable, []byte("delete")) {
-			t.Fatalf("DurableApplied after the delete of a range = %q, %v, want the record of the delete, which the stage flushes at once", durable, err)
+			t.Fatalf("DurableApplied after the freeze of the delete of a range = %q, %v, want the record of the delete, which the stage flushes at once", durable, err)
 		}
 		writeKeys(t, s, i, 1)
 		if err := s.Flush(); err != nil {

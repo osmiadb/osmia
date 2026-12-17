@@ -359,6 +359,9 @@ func TestAPlaceThatLeavesForAnUrgentStepWakesTheNext(t *testing.T) {
 		var b kv.Batch
 		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
 		write(t, a, &b)
+		if err := a.Freeze(); err != nil {
+			t.Fatal(err)
+		}
 		// The flushes of A pace its next step for a few microseconds, and
 		// then A waits for the rest of the pace of a second.
 		backgroundtest.RunFor(t, ex, v, 10*time.Millisecond)

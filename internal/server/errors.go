@@ -42,7 +42,7 @@ func defectError() error {
 	}
 	switch {
 	case testport.Defect(defectInternal):
-		return errors.New("the defect switch " + defectInternal + " is on")
+		return dberr.Internal(errors.New("the defect switch " + defectInternal + " is on"))
 	case testport.Defect(defectErrorAtSizeLimit):
 		return sizedError(dberr.MaxBytes)
 	case testport.Defect(defectErrorOverSizeLimit):
@@ -71,9 +71,11 @@ func sizedError(n int) *dberr.Error {
 // errors of the list, with the reasons and the metadata fields of the list.
 // An error that is not of the list is a defect in the DB: the client gets
 // INTERNAL with the trace ID of the request, and the log gets the line
-// internal_error with the details. An error that halt.Fatal reports, such as
-// committed data that could not be read correctly, stops the process through
-// d.Halt instead, so its line is the last line of the log.
+// internal_error with the detail that halt.Detail gives: the text of a typed
+// error of the DB, or the types of the errors of the chain. An error that
+// halt.Fatal reports, such as committed data that could not be read
+// correctly, stops the process through d.Halt instead, so its line is the
+// last line of the log.
 //
 // A handler that panics is a defect whose reach the DB cannot tell: it can
 // leave a lock held or a state half changed. So it stops the process through
@@ -113,8 +115,8 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 			}
 			e := toListed(ctx, err)
 			if e.Reason() == reasons.Internal {
-				//msgcheck:allow the trace ID has the 32 hex digits that the DB issued, the name is the name of a method in the schema of the API, and the detail is the message or the cause of a *dberr.Error, whose construction msgcheck checks
-				d.Logger.Log(ctx, events.InternalError(traceID, methodName(spec), e.Detail()))
+				//msgcheck:allow the trace ID has the 32 hex digits that the DB issued, the name is the name of a method in the schema of the API, and halt.Detail returns only the text of a typed error whose construction msgcheck checks, or the types of the errors of the chain
+				d.Logger.Log(ctx, events.InternalError(traceID, methodName(spec), halt.Detail(err)))
 			}
 			return e.Wire(traceID)
 		}
@@ -125,14 +127,14 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 // panicked, and ends the request with no response. The line of the stop has
 // the method, the type of the value of the panic, and the functions of the
 // stack, and not the value, which can hold data. A panic with
-// http.ErrAbortHandler, by which a handler ends its response on purpose,
-// goes on unchanged.
+// http.ErrAbortHandler itself, by which a handler ends its response on
+// purpose, goes on unchanged.
 func stopOnPanic(ctx context.Context, d Deps, spec connect.Spec) {
 	r := recover()
 	if r == nil {
 		return
 	}
-	if err, ok := r.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+	if r == http.ErrAbortHandler { //nolint:errorlint // net/http ends a request quietly only for this value, and not for an error that wraps it
 		panic(r)
 	}
 	_ = d.Halt.Stop(context.WithoutCancel(ctx), panicError(spec, r))

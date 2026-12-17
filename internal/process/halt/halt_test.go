@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -194,6 +195,35 @@ func TestStopWritesTheLineOfTheCaseAndExitsWith1(t *testing.T) {
 				t.Errorf("the line of %s holds %q, which only the text of an error with no type of the list has: %s", c.event, canary, b.Bytes())
 			}
 		})
+	}
+}
+
+// TestDetailOfAnErrorWithNoType checks that the detail of an error with no
+// type of the list names the types of every error of its tree, also of the
+// errors that errors.Join and a format with two %w join, and not their text.
+// It names no more than 32 types of a long chain, and it names no type for
+// no error.
+func TestDetailOfAnErrorWithNoType(t *testing.T) {
+	const types = "an error of the types "
+	long := errors.New(canary)
+	for range 40 {
+		long = fmt.Errorf("the value %s: %w", canary, long)
+	}
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"no error", nil, "no error"},
+		{"a joined error", errors.Join(fmt.Errorf("the value %s: %w", canary, errors.New("bad")), errors.New(canary)),
+			types + "*errors.joinError, *fmt.wrapError, *errors.errorString, *errors.errorString"},
+		{"a format with two %w", fmt.Errorf("%w: %w", errors.New(canary), fmt.Errorf("the value %s: %w", canary, errors.New("bad"))),
+			types + "*fmt.wrapErrors, *errors.errorString, *fmt.wrapError, *errors.errorString"},
+		{"a long chain", long, types + strings.Repeat("*fmt.wrapError, ", 32) + "..."},
+	} {
+		if got := halt.Detail(c.err); got != c.want {
+			t.Errorf("%s: Detail = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 

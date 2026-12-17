@@ -541,10 +541,11 @@ func typedLiteral(kind syntax.TypeKind, text string) (outcome, error) {
 	//exhaustive:ignore
 	switch kind {
 	case syntax.TypeUUID:
-		if _, err := uuidvalue.Parse(text); err != nil {
+		u, err := uuidvalue.Parse(text)
+		if err != nil {
 			return outcome{}, NotRunForm("the UUID literal %q: %v", text, err)
 		}
-		return give(history.UUIDValue(text), types.Of(types.UUID)), nil
+		return give(history.UUIDValue(u.String()), types.Of(types.UUID)), nil
 	case syntax.TypeTimestamp:
 		t, err := timeval.ParseTimestamp(text)
 		if err != nil {

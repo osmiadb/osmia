@@ -357,7 +357,7 @@ func TestSelectFiltersSortsAndLimitsTheRows(t *testing.T) {
 			if r.GetCount() != 2 || len(r.GetRows().GetRows()) != 2 {
 				t.Errorf("SELECT with LIMIT 2 = %v, want two rows", r)
 			}
-			cl.checkBoth(t, "SELECT id, qty + 1 AS next, name = 'a' AS isA, id - 1 FROM items WHERE id <= 2 ORDER BY next DESC", nil,
+			cl.checkBoth(t, "SELECT id, qty + 1 AS next, name = 'a' AS \"isA\", id - 1 FROM items WHERE id <= 2 ORDER BY next DESC", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "next", Type: "Nullable(INT64)"}, {Name: "isA", Type: "BOOL"}, {Name: "", Type: "INT64"}},
 				[]*osmiav1.Row{
 					values(int64Value(2), nullValue(), boolValue(true), int64Value(1)),

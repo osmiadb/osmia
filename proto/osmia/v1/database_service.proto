@@ -65,7 +65,7 @@ message Value {
     string decimal_value = 6;
     string string_value = 7;
     bytes bytes_value = 8;
-    string uuid_value = 9;               // The standard form, in lowercase with hyphens.
+    string uuid_value = 9;               // The standard form with hyphens. The server reads uppercase digits too, and writes lowercase.
     google.protobuf.Timestamp timestamp_value = 10;
     google.type.Date date_value = 11;
     google.protobuf.Duration interval_value = 12;
@@ -105,9 +105,11 @@ message MapEntry {
 
 // TenantKey names one tenant: the name of its tenant type, and its tenant
 // ID. type is "<namespace>.<type>", or "<type>" for a type in the namespace
-// public. id is the tenant ID in the canonical text form of the base type of
-// the tenant type. A request that omits the message does not specify a
-// tenant.
+// public. A request that sets id and leaves type empty names the only tenant
+// type of the instance, and fails with INVALID_REQUEST when the instance has
+// no tenant type or more than one. id is the tenant ID in the canonical text
+// form of the base type of the tenant type; a UUID can have uppercase digits.
+// A request that omits the message does not specify a tenant.
 message TenantKey {
   string type = 1;
   string id = 2;

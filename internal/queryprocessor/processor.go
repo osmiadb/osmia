@@ -898,8 +898,10 @@ func buildPageRequest(parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pag
 // ResolveTenant returns the tenant that a request names with the name of a
 // tenant type typ and the tenant ID id, as tenant.Resolve does: the zero
 // Key when both are empty. It finds the tenant type in the catalog of Meta,
-// after Meta applied each entry that it committed before the call. of names
-// the field of the request in the messages.
+// after Meta applied each entry that it committed before the call: the
+// named type, or the only tenant type of the catalog when typ is empty. It
+// reads only the catalog, and not whether the tenant has data. of names the
+// field of the request in the messages.
 func (p *Processor) ResolveTenant(ctx context.Context, typ, id, of string) (tenant.Key, error) {
 	if typ == "" && id == "" {
 		return tenant.Key{}, nil
@@ -911,15 +913,40 @@ func (p *Processor) ResolveTenant(ctx context.Context, typ, id, of string) (tena
 	if err != nil {
 		return tenant.Key{}, stateStopped()
 	}
-	k, err := tenant.Resolve(catalogTypes{catalog.Get(v.Get)}, typ, id, of)
+	cv := p.catalogs.Take(v.CatalogVersion())
+	k, err := tenant.Resolve(catalogTypes{c: cv.Reader(v.Get), v: cv, scan: v.Scan}, typ, id, of)
+	p.catalogs.Release(cv)
 	if cerr := v.Close(); cerr != nil {
 		return tenant.Key{}, errors.Join(err, cerr)
 	}
 	return k, err
 }
 
-// catalogTypes finds the types of the catalog c for tenant.Resolve.
-type catalogTypes struct{ c catalog.Reader }
+// catalogTypes finds the types of the catalog c for tenant.Resolve. v is
+// the catalog version of c, and scan reads its state.
+type catalogTypes struct {
+	c    catalog.Reader
+	v    *catalog.Version
+	scan catalog.Scan
+}
+
+// OnlyTenantType returns the number of the tenant types of the catalog, and
+// the tenant type when the catalog has one.
+func (t catalogTypes) OnlyTenantType() (tenant.Type, int, error) {
+	ids, err := t.v.TenantTypeIDs(t.scan)
+	if err != nil || len(ids) != 1 {
+		return tenant.Type{}, len(ids), err
+	}
+	d, found, err := t.c.Descriptor(ids[0])
+	if err != nil {
+		return tenant.Type{}, 0, err
+	}
+	nt, ok := d.(*catalog.NominalType)
+	if !found || !ok {
+		return tenant.Type{}, 0, fmt.Errorf("the tenant type %d has no definition of a nominal type", ids[0])
+	}
+	return tenant.Type{ID: uint64(nt.ID), Tenant: nt.IsTenant, Base: nt.Base.Kind()}, 1, nil
+}
 
 // Type returns the type name in the namespace schema.
 func (t catalogTypes) Type(schema, name string) (tenant.Type, error) {

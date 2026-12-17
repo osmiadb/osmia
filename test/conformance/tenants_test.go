@@ -307,8 +307,10 @@ func TestTheTenantOfARequestFollowsTheRuleOfTenantIDs(t *testing.T) {
 // type. A request that gives one of them alone fails with INVALID_REQUEST,
 // a type that is not a name of that form or an ID that is not canonical
 // with INVALID_VALUE: an integer with a sign '+', '-0', a leading zero, or
-// out of the range of its type, and a UUID in uppercase, without hyphens,
-// or in braces. A namespace or a type that does not exist fails with
+// out of the range of its type, and a UUID without hyphens or in braces. An
+// id without a type names no tenant type when the instance has more than one
+// tenant type, and fails with INVALID_REQUEST. A UUID in uppercase is the
+// same tenant as its lowercase form. A namespace or a type that does not exist fails with
 // OBJECT_NOT_FOUND, and a type that is not a tenant type with
 // INVALID_REQUEST. Each runs no statement.
 func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
@@ -352,7 +354,6 @@ func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
 				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "-0"}, invalidValue},
 				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "007"}, invalidValue},
 				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "18446744073709551616"}, invalidValue},
-				{&osmiav1.TenantKey{Type: "tk_uuid", Id: "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"}, invalidValue},
 				{&osmiav1.TenantKey{Type: "tk_uuid", Id: "0193a4b27c1e7d3f9a2b4c5d6e7f8091"}, invalidValue},
 				{&osmiav1.TenantKey{Type: "tk_uuid", Id: "{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}"}, invalidValue},
 			} {
@@ -363,7 +364,7 @@ func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
 				checkFailure(t, "Query with "+what, got, cc.want)
 			}
 			cl.checkIn(t, ofType("billing.org", "42"), "SELECT id FROM billing.members", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(1), false)
-			for _, key := range []string{ofType("billing.org", "-1"), ofType("billing.org", "0"), ofType("tk_uint64", "0"), ofType("tk_uuid", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")} {
+			for _, key := range []string{ofType("billing.org", "-1"), ofType("billing.org", "0"), ofType("tk_uint64", "0"), ofType("tk_uuid", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), ofType("tk_uuid", "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091")} {
 				cl.checkIn(t, key, "SELECT 1 AS one", []*osmiav1.Column{{Name: "one", Type: "INT64"}}, int64Rows(1), false)
 			}
 		},
@@ -484,9 +485,11 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 // A UUID tenant column has the tenant ID of the lowercase standard form of
 // its UUID. A transaction with that tenant ID reads and writes only the rows
 // of its tenant, and INSERT fills the column with the UUID. A request whose
-// tenant ID has another form, such as the uppercase form of the same UUID,
-// fails with INVALID_VALUE and runs no statement. PURGE TENANT removes the
-// rows of the tenant of its request alone.
+// tenant ID is the same UUID with uppercase digits names the same tenant: it
+// reads and writes the same rows, continues a page that the lowercase form
+// began, and system.table_tenants shows the lowercase form. A tenant ID
+// without hyphens fails with INVALID_VALUE and runs no statement. PURGE
+// TENANT removes the rows of the tenant of its request alone.
 func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -510,20 +513,99 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 
 			cl.checkIn(t, ta, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 1), account(a, 2)}, false)
 			cl.checkIn(t, tb, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(b, 1)}, false)
+			cl.checkIn(t, tUpper, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 1), account(a, 2)}, false)
+			cl.batchIn(t, tUpper, sqlStep("INSERT INTO accounts (id) VALUES (3)"), sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 4)", uuidValue(upperA)))
+			cl.checkIn(t, ta, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 1), account(a, 2), account(a, 3), account(a, 4)}, false)
+			tenantColumn := []*osmiav1.Column{{Name: "tenant", Type: "STRING"}}
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant FROM system.table_tenants WHERE table_name = 'accounts' ORDER BY tenant",
+				tenantColumn, []*osmiav1.Row{values(stringValue(b)), values(stringValue(a))}, true)
+			cl.checkQueryIn(t, tUpper, "SELECT tenant FROM system.table_tenants WHERE table_name = 'accounts'", tenantColumn, []*osmiav1.Row{values(stringValue(a))}, false)
+
+			page := &osmiav1.SqlStep{Sql: "SELECT id FROM accounts ORDER BY id", PageSize: 1}
+			first := cl.batchIn(t, tUpper, page)[0]
+			if first.GetNextPageToken() == "" {
+				t.Fatalf("the first page of the tenant %s has no next_page_token", upperA)
+			}
+			next := cl.batchIn(t, ta, &osmiav1.SqlStep{Sql: page.GetSql(), PageSize: 1, PageToken: first.GetNextPageToken()})[0]
+			checkResult(t, "the second page of the tenant "+a, next, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(2), true)
+
 			nonCanonical := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.queryFailsIn(t, tUpper, "SELECT * FROM accounts", nonCanonical)
-			cl.batchFailsIn(t, tUpper, nonCanonical, sqlStep("INSERT INTO accounts (id) VALUES (3)"))
-			cl.failsIn(t, ta, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 3)", uuidValue(b)))
-			if res := cl.batchIn(t, ta, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetCount() != 2 {
-				t.Errorf("the DELETE of the tenant %s has the count %d, want 2", a, res[0].GetCount())
+			noHyphens := ofType("tk_uuid", strings.ReplaceAll(a, "-", ""))
+			cl.queryFailsIn(t, noHyphens, "SELECT * FROM accounts", nonCanonical)
+			cl.batchFailsIn(t, noHyphens, nonCanonical, sqlStep("INSERT INTO accounts (id) VALUES (5)"))
+			cl.failsIn(t, ta, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 5)", uuidValue(b)))
+			if res := cl.batchIn(t, ta, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetCount() != 4 {
+				t.Errorf("the DELETE of the tenant %s has the count %d, want 4", a, res[0].GetCount())
 			}
 
 			cl.batchIn(t, tb, sqlStep("PURGE TENANT"))
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
-			cl.batchFailsIn(t, tUpper, nonCanonical, sqlStep("PURGE TENANT"))
+			cl.batchFailsIn(t, noHyphens, nonCanonical, sqlStep("PURGE TENANT"))
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
-			cl.batchIn(t, ta, sqlStep("PURGE TENANT"))
+			cl.batchIn(t, tUpper, sqlStep("PURGE TENANT"))
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", accounts, nil, false)
+		},
+	})
+}
+
+// A request whose tenant has an id and no type names the only tenant type
+// of the instance, as soon as the DDL that makes it the only one commits.
+// With no tenant type, or with two, the request fails with INVALID_REQUEST
+// and runs no statement. The id follows the canonical form of the base type
+// of that tenant type, so a UUID in uppercase names the same tenant.
+func TestATenantIDWithoutATypeNamesTheOnlyTenantType(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			const (
+				a      = "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"
+				upperA = "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"
+			)
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			invalidRequest := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}}
+			idAlone := func(id string) *osmiav1.TenantKey { return &osmiav1.TenantKey{Id: id} }
+			refused := func(what string) {
+				t.Helper()
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: idAlone(a), Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
+				checkFailure(t, "ExecuteTx with an id alone "+what, got, invalidRequest)
+				got, _ = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", Tenant: idAlone(a)})
+				checkFailure(t, "Query with an id alone "+what, got, invalidRequest)
+			}
+			refused("and no tenant type")
+
+			cl.execDDL(t, sqlStep("CREATE TENANT TYPE tk_uuid AS UUID"), sqlStep("CREATE TABLE accounts (org tk_uuid, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: idAlone(upperA), Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO accounts (id) VALUES (1)")}})
+			if got.code != 0 || len(res.GetResults()) != 1 {
+				t.Fatalf("ExecuteTx with the id %s alone and one tenant type = %v, want a result", upperA, got)
+			}
+			accounts := []*osmiav1.Column{{Name: "org", Type: "public.tk_uuid"}, {Name: "id", Type: "INT64"}}
+			rows := []*osmiav1.Row{values(uuidValue(a), int64Value(1))}
+			cl.checkIn(t, ofType("tk_uuid", a), "SELECT * FROM accounts", accounts, rows, false)
+			got, all := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts", Tenant: idAlone(a)})
+			if got.code != 0 {
+				t.Fatalf("Query with the id %s alone and one tenant type = %v, want rows", a, got)
+			}
+			compareValues(t, "Query with the id alone", all.GetColumns(), all.GetRows(), accounts, rows)
+			got, res = cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: idAlone(a), Steps: []*osmiav1.SqlStep{sqlStep("SELECT * FROM accounts")}})
+			if got.code != 0 || len(res.GetResults()) != 1 {
+				t.Fatalf("ExecuteTx with the id %s alone and one tenant type = %v, want a result", a, got)
+			}
+			checkResult(t, "ExecuteTx with the id alone", res.GetResults()[0], accounts, rows, false)
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: idAlone("acme"), Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
+			checkFailure(t, "ExecuteTx with an id alone that is no UUID", got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}})
+
+			cl.execDDL(t, sqlStep(createTKString))
+			refused("and two tenant types")
+			cl.execDDL(t, sqlStep("DROP TYPE tk_string"))
+			got, all = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts", Tenant: idAlone(upperA)})
+			if got.code != 0 {
+				t.Fatalf("Query with the id %s alone after DROP TYPE = %v, want rows", upperA, got)
+			}
+			compareValues(t, "Query with the id alone after DROP TYPE", all.GetColumns(), all.GetRows(), accounts, rows)
 		},
 	})
 }

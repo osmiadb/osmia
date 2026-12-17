@@ -14,7 +14,8 @@ import (
 // AS by the name that AS gives. '*' is every column of every relation of
 // FROM, and <name>.* every column of the relation that the name refers to.
 // An item that is a column alone, without AS, has the name of the column,
-// and another item without AS has no name.
+// and another item without AS has no name. A name that AS gives follows
+// types.CheckOutputName, which keeps the case of a name in quotes.
 func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []*Expr, map[string]*Expr, error) {
 	var cols []Column
 	var items []*Expr
@@ -65,6 +66,9 @@ func (b *binder) selectItems(list []*syntax.SelectItem, sc *scope) ([]Column, []
 		}
 		name := x.name
 		if item.Alias != nil {
+			if err := types.CheckOutputName(item.Alias.Name, item.Alias.Quoted); err != nil {
+				return nil, nil, nil, err
+			}
 			name = item.Alias.Name
 			if aliases[name] == nil {
 				aliases[name] = x

@@ -122,7 +122,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 				{"3, 0, 0,", "3, 1.234, 0,", outOfRange},
 				{"3, 0, 0,", "3, 10000000000, 0,", outOfRange},
 				{"3, 0, 0,", "3, 0, 1e400,", outOfRange},
-				{"'0193a4b2", "'0193A4B2", invalid},
+				{"'0193a4b2-", "'0193a4b2_", invalid},
 				{"'2026-01-15'", "'2026-02-30'", invalid},
 				{"'2026-01-15T09:00:00+09:00'", "'2026-01-15T09:00:00'", invalid},
 				{"'2026-01-15T09:00:00+09:00'", "'0000-12-31T23:59:59Z'", outOfRange},

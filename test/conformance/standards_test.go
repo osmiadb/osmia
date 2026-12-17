@@ -128,9 +128,10 @@ func TestCastReadsTheTimestampsOfRFC3339(t *testing.T) {
 	}, nil)
 }
 
-// CAST reads each UUID of RFC 9562 in the lowercase standard form, and
-// writes it back in that form. It refuses the uppercase form, which the RFC
-// writes for some of them, with INVALID_VALUE.
+// CAST reads each UUID of RFC 9562 in the standard form, in lowercase and in
+// the uppercase form that the RFC writes for some of them, and writes it
+// back in lowercase. A parameter reads the uppercase form as the same UUID.
+// A UUID without hyphens fails with INVALID_VALUE.
 func TestCastReadsTheUUIDsOfRFC9562(t *testing.T) {
 	parallel(t)
 	startReadOnlyIn(t, scenario{
@@ -141,23 +142,24 @@ func TestCastReadsTheUUIDsOfRFC9562(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			var sel selection
-			var upper []string
+			upper := 0
 			for _, line := range vectorLines(t, "queryprocessor", "types", "uuidvalue", "testdata", "rfc9562.txt") {
 				written := strings.Fields(line)[2]
 				lower := strings.ToLower(written)
-				sel.add("CAST('"+lower+"' AS UUID)", "UUID", uuidValue(lower))
-				sel.add("CAST(CAST('"+lower+"' AS UUID) AS STRING)", "STRING", stringValue(lower))
+				for _, text := range []string{lower, written, strings.ToUpper(written)} {
+					sel.add("CAST('"+text+"' AS UUID)", "UUID", uuidValue(lower))
+					sel.add("CAST(CAST('"+text+"' AS UUID) AS STRING)", "STRING", stringValue(lower))
+					sel.add("$p1 = UUID '"+lower+"'", "Nullable(BOOL)", boolValue(true), uuidValue(text))
+				}
 				if written != lower {
-					upper = append(upper, written)
+					upper++
 				}
 			}
-			if len(sel.items) != 22 || len(upper) == 0 {
-				t.Fatalf("rfc9562.txt has %d UUIDs and %d in uppercase, want 11 and some", len(sel.items)/2, len(upper))
+			if len(sel.items) != 99 || upper == 0 {
+				t.Fatalf("rfc9562.txt has %d UUIDs and %d in uppercase, want 11 and some", len(sel.items)/9, upper)
 			}
 			sel.check(t, cl)
-			for _, text := range upper {
-				cl.fails(t, invalidValue, sqlStep("SELECT CAST('"+text+"' AS UUID) AS v"))
-			}
+			cl.fails(t, invalidValue, sqlStep("SELECT CAST('0193a4b27c1e7d3f9a2b4c5d6e7f8091' AS UUID) AS v"))
 		},
 	}, nil)
 }

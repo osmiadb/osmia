@@ -6,7 +6,8 @@
 // A tenant key comes from two places. A request gives the tenant of its
 // transaction as the name of a tenant type and a string. Resolve finds the
 // tenant type in the catalog, and takes only the canonical string of its
-// base type, with ParseOfKind. A row gives the tenant ID of its tenant
+// base type, with ParseOfKind, which also reads a UUID with uppercase digits
+// and keeps it in lowercase. A row gives the tenant ID of its tenant
 // column: Of converts the value of the column, and Value converts a tenant
 // key back to a value of the column. A Key exists only after one of these
 // checks, so no code below the server checks the rule again.
@@ -53,7 +54,9 @@ func Parse(typeID uint64, s, of string) (Key, error) {
 // canonical string of a value of the base type:
 //
 //   - STRING: the rule of tenant IDs, as types.CheckTenantID says.
-//   - UUID: the lowercase standard form of 36 characters, with hyphens.
+//   - UUID: the standard form of 36 characters, with hyphens. The Key holds
+//     the form in lowercase, so that one UUID is one tenant whatever the case
+//     of the digits of s.
 //   - INT64 and UINT64: decimal digits in the range of the type, with '-'
 //     before a negative INT64, and no '+', no zero before another digit, no
 //     "-0", and no space.
@@ -71,11 +74,11 @@ func ParseOfKind(typeID uint64, base types.Kind, s, of string) (Key, error) {
 	case types.String:
 		return Key{typeID: typeID, id: s}, nil
 	case types.UUID:
-		if !canonicalUUID(s) {
-			//msgcheck:allow the callers pass names built from constants and the names of objects
-			return Key{}, dberr.New(reasons.InvalidValue, of+" is not a UUID in the lowercase standard form of 36 characters with hyphens, which a tenant ID of a tenant type over UUID is")
+		u, err := uuidvalue.Parse(s)
+		if err != nil {
+			return Key{}, err.DBError(of)
 		}
-		return Key{typeID: typeID, id: s}, nil
+		return Key{typeID: typeID, id: u.String()}, nil
 	case types.Int64:
 		if n, err := strconv.ParseInt(s, 10, 64); err != nil || strconv.FormatInt(n, 10) != s {
 			//msgcheck:allow the callers pass names built from constants and the names of objects
@@ -90,29 +93,6 @@ func ParseOfKind(typeID uint64, base types.Kind, s, of string) (Key, error) {
 		return Key{typeID: typeID, id: s}, nil
 	}
 	return Key{}, fmt.Errorf("the tenant type %d has a base type of the kind %s, and a tenant type is over STRING, UUID, INT64, or UINT64", typeID, base)
-}
-
-// canonicalUUID reports whether s is a UUID in the lowercase standard form:
-// 36 characters of lowercase hexadecimal digits, with hyphens after the
-// digits 8, 12, 16, and 20.
-func canonicalUUID(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		switch i {
-		case 8, 13, 18, 23:
-			if c != '-' {
-				return false
-			}
-		default:
-			if ('0' > c || c > '9') && ('a' > c || c > 'f') {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // Get returns the tenant ID as a string. ok is false for the zero Key.
@@ -162,7 +142,7 @@ func (k Key) Value(kind types.Kind) (v types.Value, ok bool) {
 		return types.StringValue(k.id), true
 	case types.UUID:
 		u, err := uuidvalue.Parse(k.id)
-		if err != nil {
+		if err != nil || u.String() != k.id {
 			return types.Value{}, false
 		}
 		return types.UUIDValue(u), true
@@ -197,23 +177,28 @@ type Type struct {
 	Base   types.Kind
 }
 
-// Types finds the types of the catalog by their names, for Resolve.
+// Types finds the types of the catalog for Resolve.
 type Types interface {
 	// Type returns the type that has the name name in the namespace
 	// schema. It fails with OBJECT_NOT_FOUND when the namespace does not
 	// exist, with the object type SCHEMA, and when no type has the name,
 	// with the object type TYPE.
 	Type(schema, name string) (Type, error)
+	// OnlyTenantType returns the number n of the tenant types of the
+	// catalog, and the tenant type when n is 1.
+	OnlyTenantType() (t Type, n int, err error)
 }
 
 // Resolve returns the tenant that a request names with the name of a tenant
 // type, rawType, and a tenant ID, rawID: the zero Key when both are empty.
 // rawType is <namespace>.<type>, or <type> in the namespace public. cat
-// finds the type. of names the field of the request in the messages, such
-// as "the field tenant of QueryRequest".
+// finds the type. A request that gives rawID and no rawType names the only
+// tenant type of the catalog. of names the field of the request in the
+// messages, such as "the field tenant of QueryRequest".
 //
-// It fails with INVALID_REQUEST when one of rawType and rawID is empty,
-// with INVALID_VALUE when rawType is not a name of the form, with
+// It fails with INVALID_REQUEST when rawID is empty and rawType is not, or
+// when rawType is empty and the catalog does not have exactly one tenant
+// type, with INVALID_VALUE when rawType is not a name of the form, with
 // OBJECT_NOT_FOUND when the namespace or the type does not exist, with
 // INVALID_REQUEST when the type is a built-in type or a nominal type that is
 // not a tenant type, and with INVALID_VALUE when rawID is not the canonical
@@ -223,8 +208,15 @@ func Resolve(cat Types, rawType, rawID, of string) (Key, error) {
 	case rawType == "" && rawID == "":
 		return Key{}, nil
 	case rawType == "":
-		//msgcheck:allow the callers pass the names of fields and of messages of the schema of osmia.v1
-		return Key{}, dberr.New(reasons.InvalidRequest, of+" has an id and no type; a tenant has both")
+		t, n, err := cat.OnlyTenantType()
+		if err != nil {
+			return Key{}, err
+		}
+		if n != 1 {
+			//msgcheck:allow the callers pass the names of fields and of messages of the schema of osmia.v1
+			return Key{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s has an id and no type, and the instance has %d tenant types, so the id names no one tenant type; set the type", of, n))
+		}
+		return ParseOfKind(t.ID, t.Base, rawID, "the id of "+of)
 	case rawID == "":
 		//msgcheck:allow the callers pass the names of fields and of messages of the schema of osmia.v1
 		return Key{}, dberr.New(reasons.InvalidRequest, of+" has a type and no id; a tenant has both")

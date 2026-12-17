@@ -58,7 +58,7 @@ func Blank(text string) bool {
 }
 
 // TxControl is a statement that begins or ends an interactive transaction
-// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT <type> '<tenant ID>']],
+// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT [<type>] '<tenant ID>']],
 // COMMIT, or ROLLBACK. The CLI does not send it to the server as SQL.
 type TxControl struct {
 	// Kind is statements.Begin, statements.Commit, or statements.Rollback.
@@ -74,7 +74,8 @@ type TxControl struct {
 // ForTenant is the tenant that FOR TENANT of BEGIN names: the name of a
 // tenant type and a tenant ID.
 type ForTenant struct {
-	// Type is the name of the tenant type, with or without its namespace.
+	// Type is the name of the tenant type, with or without its namespace,
+	// or nil when the statement leaves it out.
 	Type *ObjectName
 	// ID is the tenant ID.
 	ID string
@@ -120,7 +121,10 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 			if !p.acceptKeyword("TENANT") {
 				p.unexpected("TENANT")
 			}
-			typ := p.objectName("the name of a tenant type")
+			var typ *ObjectName
+			if p.peek().kind != tString {
+				typ = p.objectName("the name of a tenant type")
+			}
 			tc.Tenant = &ForTenant{Type: typ, ID: p.expect(tString).text}
 		}
 	}

@@ -268,7 +268,6 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 		{"dlq", "delete", "w", "--yes", "--token", "x"},
 		{"dlq", "delete", "w"},
 		{"dlq", "delete", "w", "--yes=false"},
-		{"dlq", "delete", "w", "--yes", "--tenant", "acme"},
 		{"dlq", "delete", "w", "--yes", "--tenant", ":acme"},
 		{"dlq", "delete", "w", "--yes", "--tenant", "tk:"},
 		{"dlq", "delete", "w", "--yes", "--tenant", "a.b.c:acme"},

@@ -1370,7 +1370,7 @@ func TestRejectsABrokenSource(t *testing.T) {
 		},
 		{
 			name: "a CLI option with no description",
-			edit: cliEdit(`description: "The tenant (<type>:<id>) for the operation"`, ``),
+			edit: cliEdit(`description: "The tenant ([<type>:]<id>) for the operation; without <type>, the only tenant type of the instance"`, ``),
 			want: `defs/cli.txtpb: item 3 of options: the option "--tenant" has no description`,
 		},
 		{

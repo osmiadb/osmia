@@ -369,7 +369,7 @@ func TestAParameterThatBreaksTheCheckOfItsTypeFails(t *testing.T) {
 				v      *osmiav1.Value
 				reason string
 			}{
-				{what: "a UUID in uppercase", pos: 7, v: uuidValue("0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"), reason: invalid},
+				{what: "a UUID without hyphens", pos: 7, v: uuidValue("0193a4b27c1e7d3f9a2b4c5d6e7f8091"), reason: invalid},
 				{what: "a UUID in braces", pos: 7, v: uuidValue("{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}"), reason: invalid},
 				{what: "a DECIMAL with an exponent", pos: 4, v: decimalValue("1e5"), reason: invalid},
 				{what: "a DECIMAL of 39 digits", pos: 4, v: decimalValue(strings.Repeat("9", 39)), reason: outOfRange},
@@ -398,6 +398,14 @@ func TestAParameterThatBreaksTheCheckOfItsTypeFails(t *testing.T) {
 				checkParameter(t, cl, cs.pos, cs.v, cs.reason, cs.what)
 			}
 			cl.checkBoth(t, "SELECT id FROM every", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
+			// A UUID in uppercase is the same UUID, and the server writes it
+			// back in lowercase.
+			params := validEvery()
+			params[7] = uuidValue("0193A4B2-7c1e-7D3F-9A2B-4C5D6E7F8091")
+			cl.batch(t, sqlStep(insertEvery, params...))
+			cl.checkBoth(t, "SELECT uu, CAST(uu AS STRING) AS s FROM every WHERE uu = $p1", []*osmiav1.Value{uuidValue("0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091")},
+				[]*osmiav1.Column{{Name: "uu", Type: "UUID"}, {Name: "s", Type: "STRING"}},
+				[]*osmiav1.Row{values(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), stringValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"))}, false)
 		},
 	})
 }

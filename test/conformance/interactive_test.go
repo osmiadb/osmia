@@ -612,12 +612,18 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		// Four copies of quarter in one collected row stay below 64 MiB of
-		// working memory, while 200-byte column aliases push the protobuf
-		// response past the 64 MiB response limit.
+		// working memory, while the names of the columns, 63 bytes each, and
+		// three more INT64 columns push the protobuf response past the 64 MiB
+		// response limit. Six more columns would pass the limit of working
+		// memory first, and none would leave the response below its limit.
 		const quarterLen = responseMaxBytes/4 - 128
 		aliases := make([]string, 4)
+		var pads [4]string
 		for i := range aliases {
-			aliases[i] = "c" + strconv.Itoa(i+1) + "_" + strings.Repeat("a", 197)
+			aliases[i] = "c" + strconv.Itoa(i+1) + "_" + strings.Repeat("a", 60)
+			for j := range 3 {
+				pads[i] += ", id AS p" + strconv.Itoa(i+1) + strconv.Itoa(j) + "_" + strings.Repeat("a", 59)
+			}
 		}
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, v STRING, PRIMARY KEY (id))"))
 		for id := int64(1); id <= 4; id++ {
@@ -625,7 +631,7 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 		}
 		var each []*osmiav1.SqlStep
 		for id := int64(1); id <= 4; id++ {
-			each = append(each, sqlStep("SELECT v AS "+aliases[id-1]+" FROM t WHERE id = $p1", int64Value(id)))
+			each = append(each, sqlStep("SELECT v AS "+aliases[id-1]+pads[id-1]+" FROM t WHERE id = $p1", int64Value(id)))
 		}
 		got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: each})
 		wantError(t, "ExecuteTx of the four statements", got, connect.CodeResourceExhausted, "SIZE_LIMIT_EXCEEDED", map[string]string{"limit": "response"})
@@ -637,7 +643,7 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 				t.Fatalf("the statement %q has the count %d, want 1", st.GetSql(), res.GetCount())
 			}
 		}
-		wide := "SELECT v AS " + aliases[0] + ", v AS " + aliases[1] + ", v AS " + aliases[2] + ", v AS " + aliases[3] + " FROM t WHERE id = 1"
+		wide := "SELECT v AS " + aliases[0] + ", v AS " + aliases[1] + ", v AS " + aliases[2] + ", v AS " + aliases[3] + pads[0] + " FROM t WHERE id = 1"
 		got, _ = tx.execute(t, sqlStep(wide))
 		wantError(t, "a statement with a result over the limit", got, connect.CodeResourceExhausted, "SIZE_LIMIT_EXCEEDED", map[string]string{"limit": "response"})
 		wantIDs(t, "after the statement over the limit", cl, 1, 2, 3, 4)

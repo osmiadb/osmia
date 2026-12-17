@@ -67,6 +67,8 @@ func TestParseTxControl(t *testing.T) {
 		{"BEGIN FOR TENANT tenant 'a:b'", TxControl{Kind: statements.Begin, Tenant: &ForTenant{
 			Type: &ObjectName{Name: &Ident{At: 17, Name: "tenant"}}, ID: "a:b",
 		}}},
+		{"BEGIN FOR TENANT 'tenant_1'", TxControl{Kind: statements.Begin, Tenant: &ForTenant{ID: "tenant_1"}}},
+		{"BEGIN READ ONLY FOR TENANT 'a:b';", TxControl{Kind: statements.Begin, ReadOnly: true, Tenant: &ForTenant{ID: "a:b"}}},
 		{"BEGIN CATALOG", TxControl{Kind: statements.Begin, Catalog: true}},
 		{"begin catalog;", TxControl{Kind: statements.Begin, Catalog: true}},
 		{"BEGIN READ ONLY", TxControl{Kind: statements.Begin, ReadOnly: true}},
@@ -90,7 +92,7 @@ func TestParseTxControl(t *testing.T) {
 	for sql, want := range map[string]int{
 		"BEGIN FOR":                        9,
 		"BEGIN FOR TENANT":                 16,
-		"BEGIN FOR TENANT 'tenant_1'":      17,
+		"BEGIN FOR TENANT 'tenant_1' 'x'":  28,
 		"BEGIN FOR TENANT tenant_1":        25,
 		"BEGIN FOR TENANT a.b.c 'x'":       20,
 		"BEGIN FOR TENANT a. 'x'":          20,

@@ -32,10 +32,9 @@ var t0 = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 
 // A deadline of a delivery that passes after the step of the pass read the
 // state of its Consumer, and before the pass ends, makes the pass run again
-// at once: the delivery expires without another move of the clock. The
-// pass starts at T0+1s, the deadline is at T0+1.5s, and the clock moves to
-// T0+1.6s after the read. The next pass after T0+1s is due at T0+2s, which
-// the clock does not reach.
+// at once: the delivery expires without another move of the clock. A wake
+// starts the pass at T0+1s, the deadline is at T0+1.5s, and the clock moves
+// to T0+1.6s after the read.
 func TestADeadlineThatPassesAfterTheReadOfAStepExpiresInThePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk, hooked := hookedClock()
@@ -45,6 +44,7 @@ func TestADeadlineThatPassesAfterTheReadOfAStepExpiresInThePass(t *testing.T) {
 		ex.RunUntilQuiet()
 		advance(t, clk, time.Second)
 		hooked.afterRead(func() { advance(t, clk, 600*time.Millisecond) })
+		n.transitions.wake()
 		stepTo(t, ex, &n.transitions)
 		if hooked.armed() || deadLetters(t, n, id) != 0 {
 			t.Fatalf("after the step on the Global Shard, the hook is armed: %t, and the DLQ has %d events, want the clock moved after the read and no event", hooked.armed(), deadLetters(t, n, id))
@@ -59,8 +59,8 @@ func TestADeadlineThatPassesAfterTheReadOfAStepExpiresInThePass(t *testing.T) {
 }
 
 // Two deliveries of one Consumer, with deadlines at T0+1.1s and T0+1.5s,
-// both expire when their deadlines pass during a pass that starts at
-// T0+1s. The clock moves after the read of the step on the Global Shard, more steps
+// both expire when their deadlines pass during a pass that a wake starts
+// at T0+1s. The clock moves after the read of the step on the Global Shard, more steps
 // run, and then the clock moves again. The expiry of the first delivery
 // does not hide the deadline of the second, and a deadline that passed
 // after a read is not lost: also when the read was in the step that
@@ -92,6 +92,7 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 				ex.RunUntilQuiet()
 				advance(t, clk, 500*time.Millisecond)
 				hooked.afterRead(func() { advance(t, clk, c.afterRead) })
+				n.transitions.wake()
 				stepTo(t, ex, &n.transitions)
 				if hooked.armed() {
 					t.Fatal("the step on the Global Shard did not read the state of the Consumer")
@@ -157,6 +158,7 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			deliverOne(t, n, stream, id)
 			ex.RunUntilQuiet()
 			advance(t, clk, time.Second)
+			n.transitions.wake()
 			stepTo(t, ex, &n.transitions)
 			def := catalog.NewStream(stream)
 			commitMetaCatalog(t, n, []logentry.Mutation{

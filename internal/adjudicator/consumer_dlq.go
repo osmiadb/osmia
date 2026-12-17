@@ -98,6 +98,9 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 		}
 		r.cput(age, []byte{})
 		c.dlqAge.Insert(age, []byte{})
+		if c.def.HasDeadLetterMaxAge && at <= math.MaxInt64-c.def.DeadLetterMaxAge {
+			r.leave(DeadlineDLQAge, at+c.def.DeadLetterMaxAge)
+		}
 	}
 	size := uint64(d.Event.Size)
 	t.stats.DLQCount++
@@ -299,7 +302,7 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 		}
 		if at > cutoff {
 			if at <= math.MaxInt64-c.def.DeadLetterMaxAge {
-				r.leave(at + c.def.DeadLetterMaxAge)
+				r.leave(DeadlineDLQAge, at+c.def.DeadLetterMaxAge)
 			}
 			return true
 		}
@@ -495,8 +498,8 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 	if !ok {
 		return nil
 	}
-	if c == nil || c.sched.dropping {
-		return fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", op.Consumer, op.Stream)
+	if err := opConsumer(c, op.Consumer, op.Stream); err != nil {
+		return err
 	}
 	if c.def.Limits.IsSchedule || op.Event.HasTick {
 		return fmt.Errorf("an INSERT INTO dead_letters() of the consumer %d puts an event that is a tick: %v, in a DLQ of a schedule: %v; only ticks come to a schedule, by its firings", op.Consumer, op.Event.HasTick, c.def.Limits.IsSchedule)

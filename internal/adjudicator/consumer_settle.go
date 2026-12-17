@@ -153,7 +153,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		}
 		f.State, f.DueAt = keyspace.StateRetryWaiting, r.now+delay
 		r.putActive(c, t, b, op.EventID, f, &old)
-		c.notify = true
+		r.notifyWaiting(c, delay)
 	case commitrequest.SettleDefer:
 		c.counts.Deferred++
 		if f.DeferCount >= c.def.MaxDefer {
@@ -163,7 +163,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		f.DeferCount++
 		f.State, f.DueAt = keyspace.StateDeferred, r.now+op.DelayMicros
 		r.putActive(c, t, b, op.EventID, f, &old)
-		c.notify = true
+		r.notifyWaiting(c, op.DelayMicros)
 	case commitrequest.SettleExtend:
 		if f.AckWaitMicros > op.LatestMicros-r.now {
 			return dberr.New(reasons.ValueOutOfRange, "the time of the extension plus the ack_wait of the delivery is after the end of the range of TIMESTAMP, so the delivery has no deadline")
@@ -174,6 +174,19 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 		return fmt.Errorf("a settlement has the action %d, which has no meaning", op.Action)
 	}
 	return nil
+}
+
+// notifyWaiting records whether c can deliver more after a settlement that
+// made a delivery of c wait delay before its redelivery. With no delay, the
+// event is due at once. With a delay, the event is not due, and the
+// settlement leaves room for another event only when the deliveries of c on
+// the shard were at the cap of the shard: the other limits count the events
+// in process, which the waiting event still is. The run left the time at
+// which the event becomes due.
+func (r *streamRun) notifyWaiting(c *runConsumer, delay int64) {
+	if delay <= 0 || c.meta.ShardDeliveringCount == r.c.cons.maxShardInflight-1 {
+		c.notify = true
+	}
 }
 
 // expireDeliveries ends the deliveries of c whose ack_wait passed, at most

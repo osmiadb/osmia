@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -153,7 +154,7 @@ type ConsumerState struct {
 // ConsumerState returns what the Adjudicator knows of the deliveries of the
 // Consumer id at the leader time now.
 func (a *Adjudicator) ConsumerState(ctx context.Context, id uint64) (ConsumerState, error) {
-	if err := a.lock(ctx); err != nil {
+	if err := a.lockRead(ctx); err != nil {
 		return ConsumerState{}, err
 	}
 	defer a.unlock()
@@ -727,6 +728,12 @@ func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	}
 	switch {
 	case f.Delivering():
+		r.leave(DeadlineAckWait, f.DueAt)
+	case moved && f.DueAt > r.now:
+		r.leave(DeadlineRedelivery, f.DueAt)
+	}
+	switch {
+	case f.Delivering():
 		c.timers = append(c.timers, timerOp{id: id, t: &timer{id: id, part: string(t.part), band: b, due: f.DueAt, seq: f.Event.Seq, index: -1}})
 	case old != nil && old.Delivering():
 		c.timers = append(c.timers, timerOp{id: id, band: b})
@@ -1046,18 +1053,40 @@ func (r *streamRun) queueFits(c *runConsumer, t *runCTenant, size uint64) (ok bo
 // the tenant of has, typeID, and tenant, for an operation of a transaction on its
 // DLQ or its place. The request was built in the catalog of the run, where
 // the Consumer is. ok is false when the run does not have what it needs, or
-// the Consumer is not there.
+// the Consumer is not there, or its drop goes on (errConsumerDropping).
 func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, typeID uint64, tenant string) (*runConsumer, *runCTenant, bool) {
 	c, ok := r.consumerOf(id, stream)
 	if !ok {
 		return nil, nil, false
 	}
-	if c == nil || c.sched.dropping {
-		r.err = fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
+	if r.err = opConsumer(c, id, stream); r.err != nil {
 		return nil, nil, false
 	}
 	t, ok := r.ctenant(c, tenantOf(has, typeID, tenant))
 	return c, t, ok
+}
+
+// errConsumerDropping is the failure of an operation of a transaction on
+// the DLQ or the place of a Consumer whose drop a request began, and that
+// request has no answer yet: the drop deletes the state of the Consumer in
+// entries of their own, and lets other requests run between them. decide
+// answers the request of the operation Aborted, so that it runs again once
+// the drop committed, and its catalog has no Consumer, or once the drop
+// ended without its entry.
+var errConsumerDropping = errors.New("the drop of the consumer goes on")
+
+// opConsumer returns the failure of an operation of a transaction on the
+// DLQ or the place of the Consumer id of the Stream stream, which the run
+// has as c: an error when the catalog of the request does not have the
+// Consumer, errConsumerDropping when its drop goes on, and nil otherwise.
+func opConsumer(c *runConsumer, id uint64, stream logentry.StreamID) error {
+	switch {
+	case c == nil:
+		return fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
+	case c.sched.dropping:
+		return errConsumerDropping
+	}
+	return nil
 }
 
 // backfill takes a step of the backfill of the Consumer of op: it walks the

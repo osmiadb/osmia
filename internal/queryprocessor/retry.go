@@ -20,15 +20,19 @@ import (
 // The Adjudicator decides no other commit during a run alone, from its
 // snapshot to the append of its entry, and its snapshot waits until the last
 // entry is applied. So
-// each run alone stops every other commit for about one sync of the WAL.
+// each run alone stops every other commit for about one sync of the WAL. A
+// run alone that reads SHARED tables lets the other commits run while its
+// commit catches up with the Global Shard, and can conflict with them.
 // The runs again at the same time as the others each read the state with
 // the entries that the run before conflicted with, so a batch that met a
 // few writes into what it read commits without that stop.
 const concurrentRuns = 3
 
-// aloneSharedRetries is the maximum number of serialized attempts when a
-// tenanted batch reading a SHARED table keeps conflicting with concurrent
-// Shard 0 writes before returning TX_CONFLICT.
+// aloneSharedRetries is the maximum number of the runs alone of a batch
+// that keeps conflicting, before it fails with TX_CONFLICT. A run alone
+// conflicts with the writes of SHARED tables on the Global Shard, with the
+// commits that run while its commit catches up with the Global Shard, and
+// while the drop of a Consumer that it uses goes on.
 const aloneSharedRetries = 3
 
 // shortBatch is the limit of the time of a short batch. A batch is short
@@ -84,7 +88,7 @@ func (p *Processor) runBatch(ctx context.Context, b *batchRun) ([]exec.Result, e
 			return results, err
 		}
 	}
-	return nil, p.failSharedConflict(ctx, b)
+	return nil, p.failAloneConflict(ctx, b)
 }
 
 // again checks the preconditions of the run of the batch b that conflicted
@@ -147,10 +151,12 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 	return abort(tx, dberr.New(reasons.TxConflict, message, conflictFields(b.read, b)...))
 }
 
-// failSharedConflict converts a persistent Shard 0 SHARED-table conflict
-// during runAloneBatch into TX_CONFLICT with read metadata (or no read
-// metadata on history eviction), after rechecking preconditions.
-func (p *Processor) failSharedConflict(ctx context.Context, b *batchRun) error {
+// failAloneConflict fails the batch b with TX_CONFLICT. b conflicted in each
+// of its runs alone. The metadata names the read of the last run that
+// conflicted, as failLong does. When a precondition of that run does not
+// hold on the last committed state, failAloneConflict fails with the error
+// of the precondition instead.
+func (p *Processor) failAloneConflict(ctx context.Context, b *batchRun) error {
 	s, err := p.confirmedSnapshot(ctx, b.seen)
 	if err != nil {
 		return err
@@ -159,7 +165,7 @@ func (p *Processor) failSharedConflict(ctx context.Context, b *batchRun) error {
 	if err := p.again(s, *b); err != nil {
 		return abort(tx, err)
 	}
-	message := fmt.Sprintf("the batch conflicted with concurrent writes to a SHARED table in each of its %d serialized runs", aloneSharedRetries)
+	message := fmt.Sprintf("the batch conflicted with other transactions in each of its %d runs alone", aloneSharedRetries)
 	if read := conflictRead(b.read); read != "" && b.read.InStep {
 		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
 	} else if read != "" {

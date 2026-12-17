@@ -264,8 +264,8 @@ func (a *Adjudicator) locked(ctx context.Context) flusher {
 // serial. It fails after the end of the run.
 func (r *Alone) held(ctx context.Context) flusher {
 	return func(marks []commitrequest.Mark) error {
-		if r.ended {
-			return errors.New("the run alone ended, so its statements take no number")
+		if r.ended || r.away {
+			return errors.New("the run alone ended or does not hold the token of serial, so its statements take no number")
 		}
 		return r.a.flush(ctx, marks)
 	}

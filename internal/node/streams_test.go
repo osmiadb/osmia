@@ -369,7 +369,8 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 }
 
 // The pass of the transitions deletes the expired events at their time,
-// without a call of AdvanceTransitions.
+// which the commit of the events gave it, without a call of
+// AdvanceTransitions.
 func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
@@ -377,7 +378,7 @@ func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
-		backgroundtest.RunFor(t, n.o.Executor, clk, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
+		backgroundtest.RunFor(t, n.o.Executor, clk, time.Duration(def.MaxAgeMicros)*time.Microsecond)
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 || len(got.live) != 0 {
 			t.Errorf("after max_age, the Global Shard has %d events at %v, want none", got.stats.VisibleCount, got.live)
 		}

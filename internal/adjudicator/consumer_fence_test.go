@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -295,6 +296,39 @@ func TestAFencedTenantGetsNoKeyOfItsWaitingEvents(t *testing.T) {
 	st = e.checkConsumer(t, c)
 	if at, ok := st.waits[string(tenantPart(t, "a"))]; !ok || at != ts.stats.WaitDueAt {
 		t.Fatalf("after UNFENCE TENANT the key of the earliest waiting event is at %d, %v, want %d", at, ok, ts.stats.WaitDueAt)
+	}
+}
+
+// UNFENCE TENANT gives the time at which the earliest waiting event of the
+// tenant is due as the NextDue of its answer, once its entry committed: the
+// fence deleted the key of that event among the earliest waiting events, so
+// a pass of the transitions while the tenant was fenced found no deadline
+// of it, and the unfence brings the pass to the event at its time.
+func TestAnUnfenceGivesTheTimeOfTheWaitingEventsOfItsTenant(t *testing.T) {
+	c := fencedConsumer(10)
+	e := newConsumerEnv(newTestSet().add(c))
+	var due []int64
+	e.a.nextDue = func(at int64) { due = append(due, at) }
+	e.mustCommit(t, e.event(1, "a", ""))
+	ds := e.deliver(t, c, 1)
+	if len(ds) != 1 {
+		t.Fatalf("the deliveries are %d, want 1", len(ds))
+	}
+	const delay = 10 * time.Second
+	want := e.clk.now.Add(delay).UnixMicro()
+	if err := e.settle(t, c, ds[0], commitrequest.SettleDefer, delay, true); err != nil {
+		t.Fatal(err)
+	}
+	token := fenceToken(t, 1)
+	e.clk.add(time.Second)
+	e.fenceTx(t, "a", token, fenceStepPlain)
+	e.clk.add(time.Second)
+	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	e.clk.add(time.Second)
+	due = nil
+	e.fenceTx(t, "a", token, unfenceStepPlain)
+	if !slices.Contains(due, want) {
+		t.Fatalf("the UNFENCE TENANT gave the deadlines %v, want the time %d of the deferred event", due, want)
 	}
 }
 

@@ -1678,8 +1678,9 @@ func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 // The answer of a StreamPromote or a StreamExpire gives the time at which
 // the next event that it left is due: the visible_at of the next scheduled
 // event, and the time at which the oldest visible event passes the
-// max_age. A StreamPromote and a StreamExpire that leave no such event,
-// and an EMIT, give no time.
+// max_age. A StreamPromote and a StreamExpire that leave no such event
+// give no time. An EMIT into a Stream with a max_age gives the time at
+// which its event expires.
 func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
@@ -1701,7 +1702,7 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	next("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
 	e.clk.add(time.Second)
 	next("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
-	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: time.Second.Microseconds()})), false, 0)
+	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: time.Second.Microseconds()})), true, micros(6*time.Second))
 }
 
 // testTenantType is the tenant type ID of the tenants of the tests.

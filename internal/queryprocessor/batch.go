@@ -473,7 +473,10 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 
 // runAlone runs the batch b alone, from its snapshot to the append of its
 // entry, and commits it. No other entry comes between its snapshot and its
-// entry, so it does not conflict. When a precondition of the run of b that
+// entry, so it does not conflict, unless it reads SHARED tables on a Tenant
+// Shard: its commit then catches up with the Global Shard, lets other
+// commits run meanwhile, and conflicts with the writes of those commits and
+// of the Global Shard into what it read. When a precondition of the run of b that
 // conflicted does not hold on the snapshot, runAlone fails with its error,
 // and does not run b. Otherwise it counts the conflict. The statements take
 // the numbers of the counters through the run, which holds the token that
@@ -514,6 +517,8 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 				return nil, errors.Join(err, closeSnapshot(shared))
 			}
 		}
+		// The run alone begins once the shard applied its LSN, so the
+		// snapshot does not wait while the run stops every other commit.
 		alone, err := p.adj.Alone(ctx)
 		if err != nil {
 			return nil, errors.Join(err, closeSnapshot(shared))
@@ -584,7 +589,19 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err != nil {
 			return nil, abort(tx, err)
 		}
-		ver, committed, err := p.commitCatalog(ctx, tx, alone.Commit)
+		// The commit of the run ends the run. When it answers BuildAgain,
+		// the request built again goes to the Adjudicator as a commit that
+		// does not run alone: it checks the reads again, and a conflict
+		// runs the batch alone again.
+		sent := false
+		send := func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if sent {
+				return p.adj.Commit(ctx, req)
+			}
+			sent = true
+			return alone.Commit(ctx, req)
+		}
+		ver, committed, err := p.commitCatalog(ctx, tx, send)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()

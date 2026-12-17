@@ -234,7 +234,9 @@ func oneColumn(q *Subquery, what string, at int) (Column, error) {
 
 // compileExists checks EXISTS (subquery) in the scope sc. EXISTS is TRUE
 // when the subquery has a row, and FALSE otherwise: it is never NULL. The
-// subquery stops at its first row, and can have any number of columns.
+// subquery stops at its first row, and can have any number of columns. It
+// has the form FormExists, and a semi-join reads its rows when the check of
+// WHERE makes one (semijoin.go).
 func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
@@ -350,7 +352,8 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 //
 // A fixed subquery gives the set of its values, which the statement keeps,
 // and IN looks X up in it. Another subquery runs at each evaluation, and
-// stops at the first value that X equals.
+// stops at the first value that X equals. A semi-join of IN that the
+// statement probes lazily runs its Probe instead (semijoin.go).
 func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	name := "the operator IN"
 	if e.Not {

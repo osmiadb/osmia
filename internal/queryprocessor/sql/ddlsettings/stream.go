@@ -27,16 +27,21 @@ var Stream = Schema{
 }
 
 // CheckPerTenant fails with INVALID_REQUEST when values, the settings of a
-// Stream or of a Queue that the object, such as "stream", names, give
-// max_size_per_tenant a value that is not NULL and the object has no TENANT
-// KEY: its events have no tenant.
+// Stream, of a Queue, or of a Consumer that the object, such as "stream",
+// names, give max_size_per_tenant or dead_letter_max_size_per_tenant a value
+// that is not NULL and the events of the object have no TENANT KEY: they
+// have no tenant.
 func CheckPerTenant(object string, values map[string]Value, tenant bool) error {
-	v, written := values["max_size_per_tenant"]
-	if tenant || !written || v.Null {
+	if tenant {
 		return nil
 	}
-	//msgcheck:allow the message holds the kind of an object, which names no data
-	return dberr.New(reasons.InvalidRequest, "a "+object+" without TENANT KEY has no tenant, and takes no max_size_per_tenant but NULL")
+	for _, name := range []string{"max_size_per_tenant", "dead_letter_max_size_per_tenant"} {
+		if v, written := values[name]; written && !v.Null {
+			//msgcheck:allow the message holds the kind of an object and the name of a setting, which name no data
+			return dberr.New(reasons.InvalidRequest, "a "+object+" without TENANT KEY has no tenant, and takes no "+name+" but NULL")
+		}
+	}
+	return nil
 }
 
 // written reports whether list writes the setting name of the schema s.

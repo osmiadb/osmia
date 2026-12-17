@@ -359,8 +359,9 @@ func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
 
 // TestRunFaultsReportsADLQOverItsMaxSize runs two TERMs of events of almost
 // 1 MiB with a defect of the Adjudicator: the DLQ deletes no event for its
-// dead_letter_max_size. The DLQ of c_fan then holds more than its limit,
-// and the check of the Consumers reports EV-9.
+// dead_letter_max_size_per_tenant and its dead_letter_max_size. The DLQ of
+// the tenant of c_fan then holds more than its limit, and the check of the
+// Consumers reports EV-9.
 func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
 	checkDefect(t, "consumer_ignores_dlq_max_size", ofInvariant("EV-9"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
 		if err := d.send(ctx, d.events(d.l.tenants[0], cwBigType, bigEvents, bigPayload, "")); err != nil {

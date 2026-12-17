@@ -40,6 +40,11 @@ type Queue struct {
 	DeadLetterMaxAge     int64
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
+	// DeadLetterMaxSizePerTenant is the most bytes of events that the DLQ
+	// keeps for one tenant on one shard. Only a Queue with TENANT KEY has
+	// it.
+	HasDeadLetterMaxSizePerTenant bool
+	DeadLetterMaxSizePerTenant    uint64
 	// Paused is true while PAUSE QUEUE holds the deliveries of the Queue.
 	// PausedAtMicros is the commit time of that PAUSE QUEUE, in
 	// microseconds since the Unix epoch, and 0 when the Queue is not
@@ -90,6 +95,8 @@ func (q *Queue) validate() error {
 		return fmt.Errorf("%s is not paused and has the paused time %d", owner, q.PausedAtMicros)
 	case q.HasMaxSizePerTenant && !tenant:
 		return fmt.Errorf("%s has a max_size_per_tenant and no TENANT KEY", owner)
+	case q.HasDeadLetterMaxSizePerTenant && !tenant:
+		return fmt.Errorf("%s has a dead_letter_max_size_per_tenant and no TENANT KEY", owner)
 	case tenant && (q.MaxInflightPerTenant == 0 || q.MaxInflight != 0):
 		return fmt.Errorf("%s has TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, q.MaxInflightPerTenant, q.MaxInflight)
 	case !tenant && (q.MaxInflight == 0 || q.MaxInflightPerTenant != 0):
@@ -101,6 +108,7 @@ func (q *Queue) validate() error {
 		retryDelayMinMicros: q.RetryDelayMinMicros, retryDelayMaxMicros: q.RetryDelayMaxMicros,
 		hasDeadLetterMaxAge: q.HasDeadLetterMaxAge, deadLetterMaxAge: q.DeadLetterMaxAge,
 		hasDeadLetterMaxSize: q.HasDeadLetterMaxSize, deadLetterMaxSize: q.DeadLetterMaxSize,
+		hasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
 	}.validate(owner)
 }
 
@@ -125,6 +133,9 @@ func queueMessage(q *Queue) *internalv1.QueueDescriptor {
 		DeadLetterMaxSizeBytes: q.DeadLetterMaxSize,
 		Paused:                 q.Paused,
 		PausedAtMicros:         q.PausedAtMicros,
+
+		HasDeadLetterMaxSizePerTenant:   q.HasDeadLetterMaxSizePerTenant,
+		DeadLetterMaxSizePerTenantBytes: q.DeadLetterMaxSizePerTenant,
 	}
 }
 
@@ -155,5 +166,8 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 		DeadLetterMaxSize:     msg.GetDeadLetterMaxSizeBytes(),
 		Paused:                msg.GetPaused(),
 		PausedAtMicros:        msg.GetPausedAtMicros(),
+
+		HasDeadLetterMaxSizePerTenant: msg.GetHasDeadLetterMaxSizePerTenant(),
+		DeadLetterMaxSizePerTenant:    msg.GetDeadLetterMaxSizePerTenantBytes(),
 	}, nil
 }

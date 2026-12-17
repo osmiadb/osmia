@@ -837,3 +837,63 @@ func TestTheReturningOfInsertIntoDeadLettersReadsTheEvent(t *testing.T) {
 			[]*osmiav1.Row{values(stringValue("b1"), uint64Value(1)), values(stringValue("b2"), uint64Value(2)), values(stringValue("i2"), uint64Value(3)), values(stringValue("i3"), uint64Value(4))}, true)
 	}))
 }
+
+// dead_letter_max_size_per_tenant keeps the DLQ of each tenant within it on
+// its own: an insertion over the limit deletes the oldest events of its
+// tenant, and not the older event of another tenant. The events that a
+// REDRIVE moved back count in the limit until they are settled, so an
+// insertion that passes the limit with them deletes the oldest event of the
+// DLQ of its tenant, and dead_letter_held_bytes of system.consumer_tenants
+// and of system.consumer_stats shows the bytes that the limits count, while
+// dead_letter_size_bytes shows the DLQ alone. An ALTER that sets a limit
+// under the DLQ of a tenant deletes its oldest events after it.
+func TestTheDLQOfEachTenantKeepsItsOwnLimit(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("the events are near the limit of a request, which the JSON of the HTTP entry point makes larger"),
+		config: AllConfigs(),
+		send:   BatchOnly("the test sends one insertion in each batch, which does not depend on the send mode"),
+		large:  true,
+		run: func(t *testing.T, c combination) {
+			cl, _, advance := dlqServer(t, c)
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
+				sqlStep("CREATE CONSUMER w ON jobs WITH (dead_letter_max_size_per_tenant = '1 MiB')"), sqlStep("CREATE CONSUMER later ON jobs"))
+			insertInto := func(consumer, tenant, typ string) {
+				t.Helper()
+				advance(time.Second)
+				counted(t, "the insertion of "+typ, cl.batchIn(t, tenant, sqlStep("INSERT INTO dead_letters("+consumer+") (type, payload) VALUES ($p1, $p2)", stringValue(typ), bytesValue(make([]byte, 400<<10)...))), 1)
+			}
+			insert := func(tenant, typ string) {
+				t.Helper()
+				insertInto("w", tenant, typ)
+			}
+			insert("beta", "b1")
+			for _, typ := range []string{"a1", "a2", "a3"} {
+				insert("acme", typ)
+			}
+			dlq := "SELECT type FROM dead_letters(w) ORDER BY _dead_lettered_at"
+			cl.checkQueryIn(t, "acme", dlq, typeColumn, typeRows("a2", "a3"), true)
+			cl.checkQueryIn(t, "beta", dlq, typeColumn, typeRows("b1"), true)
+
+			counts := []*osmiav1.Column{{Name: "dead_letter_count", Type: "UINT64"}, {Type: "BOOL"}, {Type: "BOOL"}}
+			tenant := "SELECT dead_letter_count, dead_letter_size_bytes > CAST(819200 AS UINT64), dead_letter_held_bytes = dead_letter_size_bytes FROM system.consumer_tenants WHERE consumer_name = 'w'"
+			cl.checkQueryIn(t, "acme", tenant, counts, []*osmiav1.Row{values(uint64Value(2), boolValue(true), boolValue(true))}, true)
+			counted(t, "the REDRIVE", cl.batchIn(t, "acme", sqlStep("REDRIVE FROM dead_letters(w)")), 2)
+			held := "SELECT dead_letter_count, dead_letter_size_bytes = CAST(0 AS UINT64), dead_letter_held_bytes > CAST(819200 AS UINT64) AND dead_letter_held_bytes <= CAST(1048576 AS UINT64) FROM system.consumer_tenants WHERE consumer_name = 'w'"
+			cl.checkQueryIn(t, "acme", held, counts, []*osmiav1.Row{values(uint64Value(0), boolValue(true), boolValue(true))}, true)
+
+			insert("acme", "a4")
+			cl.checkQueryIn(t, "acme", dlq, typeColumn, nil, true)
+			cl.checkQueryIn(t, "acme", held, counts, []*osmiav1.Row{values(uint64Value(0), boolValue(true), boolValue(true))}, true)
+			cl.checkQueryIn(t, "", "SELECT dead_letter_count, dead_letter_dropped_count, dead_letter_held_bytes > CAST(1228800 AS UINT64) FROM system.consumer_stats WHERE consumer_name = 'w'",
+				[]*osmiav1.Column{{Name: "dead_letter_count", Type: "UINT64"}, {Name: "dead_letter_dropped_count", Type: "UINT64"}, {Type: "BOOL"}},
+				[]*osmiav1.Row{values(uint64Value(1), uint64Value(2), boolValue(true))}, true)
+
+			for _, typ := range []string{"l1", "l2", "l3"} {
+				insertInto("later", "acme", typ)
+			}
+			cl.execDDL(t, sqlStep("ALTER CONSUMER later SET (dead_letter_max_size_per_tenant = '1 MiB')"))
+			awaitRows(t, cl, "acme", "SELECT type FROM dead_letters(later) ORDER BY _dead_lettered_at", typeRows("l2", "l3"))
+		},
+	})
+}

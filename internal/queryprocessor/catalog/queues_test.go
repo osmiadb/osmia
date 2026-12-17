@@ -55,6 +55,7 @@ func someQueues() []*Queue {
 	lowest.RetryDelayMinMicros, lowest.RetryDelayMaxMicros = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.HasDeadLetterMaxAge, lowest.DeadLetterMaxAge = true, DeadLetterMaxAgeMinMicros
 	lowest.HasDeadLetterMaxSize, lowest.DeadLetterMaxSize = true, DeadLetterMaxSizeMinBytes
+	lowest.HasDeadLetterMaxSizePerTenant, lowest.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
 	global := &Queue{
 		ID: math.MaxUint64, HasMaxSize: true, MaxSizeBytes: math.MaxUint64,
 		MaxInflight: ConsumerMaxInflightMax, AckWaitMicros: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
@@ -100,6 +101,15 @@ var invalidQueues = []struct {
 		q.Schema = EventSchema{}
 		q.MaxInflightPerTenant, q.MaxInflight = 0, 16
 		q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
+	}},
+	{"a dead_letter_max_size_per_tenant under 1 MiB", func(q *Queue) {
+		q.HasDeadLetterMaxSizePerTenant, q.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes-1
+	}},
+	{"a dead_letter_max_size_per_tenant with no dead_letter_max_size_per_tenant", func(q *Queue) { q.DeadLetterMaxSizePerTenant = DeadLetterMaxSizeMinBytes }},
+	{"a dead_letter_max_size_per_tenant with no TENANT KEY", func(q *Queue) {
+		q.Schema = EventSchema{}
+		q.MaxInflightPerTenant, q.MaxInflight = 0, 16
+		q.HasDeadLetterMaxSizePerTenant, q.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
 	}},
 	{"a max_inflight with TENANT KEY", func(q *Queue) { q.MaxInflight = 16 }},
 	{"no max_inflight_per_tenant with TENANT KEY", func(q *Queue) { q.MaxInflightPerTenant = 0 }},

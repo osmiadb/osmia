@@ -39,7 +39,8 @@ var queueStreamTables = []string{
 // and SHARED and an empty () or WITH () are no part of the statement. A
 // LINK points to a table of the scope of the object: of the same tenant
 // type or SHARED for an object with TENANT KEY, and without TENANT KEY or
-// SHARED for an object without it.
+// SHARED for an object without it. A Queue without TENANT KEY takes no
+// max_size_per_tenant and no dead_letter_max_size_per_tenant but NULL.
 func TestQueueStreamDDLCreate(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -59,7 +60,7 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 					"TENANT KEY (ws) WITH (max_age = '7 days', max_size = '10 GiB', max_size_per_tenant = '100 MiB', on_full = 'DROP_OLDEST')"),
 				sqlStep("CREATE QUEUE payment_retries (ws tk_string, plan STRING, attempts Array(INT64), LINK p (plan) TO plans) TENANT KEY (ws) "+
 					"WITH (max_size_per_tenant = '64 MiB', max_inflight_per_tenant = 1000, ack_wait = '1 hour', max_deliver = 1000, max_defer = 1000, "+
-					"retry_delay_min = '1 millisecond', retry_delay_max = '24 hours', dead_letter_max_age = '1 day', dead_letter_max_size = '1 MiB')"),
+					"retry_delay_min = '1 millisecond', retry_delay_max = '24 hours', dead_letter_max_age = '1 day', dead_letter_max_size = '1 MiB', dead_letter_max_size_per_tenant = '1 MiB')"),
 				sqlStep("CREATE QUEUE welcome (region INT64, plan STRING, template STRING DEFAULT 'welcome', LINK r (region) TO regions, LINK p (plan) TO plans) WITH (max_inflight = 10000)"),
 				sqlStep("CREATE QUEUE IF NOT EXISTS jobs (a INT64, PRIMARY KEY (a))"),
 				sqlStep("CREATE STREAM IF NOT EXISTS jobs (type Nullable(STRING), payload Nullable(BYTES))"),
@@ -101,6 +102,8 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 				{"CREATE STREAM s WITH (max_size_per_tenant = '1 MiB')", invalidRequest},
 				{"CREATE STREAM s WITH (max_age = '999 milliseconds')", invalidValue},
 				{"CREATE QUEUE q WITH (max_size_per_tenant = '1 MiB')", invalidRequest},
+				{"CREATE QUEUE q WITH (dead_letter_max_size_per_tenant = '1 MiB')", invalidRequest},
+				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) WITH (dead_letter_max_size_per_tenant = '1023 KiB')", invalidValue},
 				{"CREATE QUEUE q WITH (max_inflight_per_tenant = 4)", invalidRequest},
 				{"CREATE QUEUE q (ws tk_string) TENANT KEY (ws) WITH (max_inflight = 4)", invalidRequest},
 				{"CREATE QUEUE q WITH (max_inflight = 10001)", invalidValue},
@@ -127,8 +130,10 @@ func TestQueueStreamDDLCreate(t *testing.T) {
 			}
 			cl.execDDL(t,
 				sqlStep("CREATE STREAM g (a INT64) WITH (max_size_per_tenant = NULL, on_full = 'REJECT')"),
-				sqlStep("CREATE QUEUE gq (a INT64) WITH (max_size_per_tenant = NULL, dead_letter_max_age = NULL, dead_letter_max_size = NULL)"),
+				sqlStep("CREATE QUEUE gq (a INT64) WITH (max_size_per_tenant = NULL, dead_letter_max_age = NULL, dead_letter_max_size = NULL, dead_letter_max_size_per_tenant = NULL)"),
 			)
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER QUEUE gq SET (dead_letter_max_size_per_tenant = '1 MiB')"))
+			cl.execDDL(t, sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = '2 MiB')"), sqlStep("ALTER QUEUE payment_retries SET (dead_letter_max_size_per_tenant = NULL)"))
 		},
 	})
 }

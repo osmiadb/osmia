@@ -1355,8 +1355,15 @@ type QueueDescriptor struct {
 	Paused bool `protobuf:"varint,17,opt,name=paused,proto3" json:"paused,omitempty"`
 	// Skip: as paused.
 	PausedAtMicros int64 `protobuf:"fixed64,18,opt,name=paused_at_micros,json=pausedAtMicros,proto3" json:"paused_at_micros,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The most bytes of events that the DLQ keeps for one tenant on one
+	// shard.
+	//
+	// Skip: as paused.
+	HasDeadLetterMaxSizePerTenant bool `protobuf:"varint,19,opt,name=has_dead_letter_max_size_per_tenant,json=hasDeadLetterMaxSizePerTenant,proto3" json:"has_dead_letter_max_size_per_tenant,omitempty"`
+	// Skip: as paused.
+	DeadLetterMaxSizePerTenantBytes uint64 `protobuf:"varint,20,opt,name=dead_letter_max_size_per_tenant_bytes,json=deadLetterMaxSizePerTenantBytes,proto3" json:"dead_letter_max_size_per_tenant_bytes,omitempty"`
+	unknownFields                   protoimpl.UnknownFields
+	sizeCache                       protoimpl.SizeCache
 }
 
 func (x *QueueDescriptor) Reset() {
@@ -1515,6 +1522,20 @@ func (x *QueueDescriptor) GetPausedAtMicros() int64 {
 	return 0
 }
 
+func (x *QueueDescriptor) GetHasDeadLetterMaxSizePerTenant() bool {
+	if x != nil {
+		return x.HasDeadLetterMaxSizePerTenant
+	}
+	return false
+}
+
+func (x *QueueDescriptor) GetDeadLetterMaxSizePerTenantBytes() uint64 {
+	if x != nil {
+		return x.DeadLetterMaxSizePerTenantBytes
+	}
+	return 0
+}
+
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
 // Stream: a DROP of the Stream finds its Consumers by it, also those in
 // another namespace.
@@ -1632,8 +1653,15 @@ type ConsumerDescriptor struct {
 	Paused bool `protobuf:"varint,18,opt,name=paused,proto3" json:"paused,omitempty"`
 	// Skip: as max_inflight.
 	PausedAtMicros int64 `protobuf:"fixed64,19,opt,name=paused_at_micros,json=pausedAtMicros,proto3" json:"paused_at_micros,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The most bytes of events that the DLQ keeps for one tenant on one
+	// shard.
+	//
+	// Skip: as max_inflight.
+	HasDeadLetterMaxSizePerTenant bool `protobuf:"varint,20,opt,name=has_dead_letter_max_size_per_tenant,json=hasDeadLetterMaxSizePerTenant,proto3" json:"has_dead_letter_max_size_per_tenant,omitempty"`
+	// Skip: as max_inflight.
+	DeadLetterMaxSizePerTenantBytes uint64 `protobuf:"varint,21,opt,name=dead_letter_max_size_per_tenant_bytes,json=deadLetterMaxSizePerTenantBytes,proto3" json:"dead_letter_max_size_per_tenant_bytes,omitempty"`
+	unknownFields                   protoimpl.UnknownFields
+	sizeCache                       protoimpl.SizeCache
 }
 
 func (x *ConsumerDescriptor) Reset() {
@@ -1788,6 +1816,20 @@ func (x *ConsumerDescriptor) GetPaused() bool {
 func (x *ConsumerDescriptor) GetPausedAtMicros() int64 {
 	if x != nil {
 		return x.PausedAtMicros
+	}
+	return 0
+}
+
+func (x *ConsumerDescriptor) GetHasDeadLetterMaxSizePerTenant() bool {
+	if x != nil {
+		return x.HasDeadLetterMaxSizePerTenant
+	}
+	return false
+}
+
+func (x *ConsumerDescriptor) GetDeadLetterMaxSizePerTenantBytes() uint64 {
+	if x != nil {
+		return x.DeadLetterMaxSizePerTenantBytes
 	}
 	return 0
 }
@@ -2885,7 +2927,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x10tenant_column_id\x18\x05 \x01(\rR\x0etenantColumnId\x12$\n" +
 	"\x0etenant_type_id\x18\x06 \x01(\x04R\ftenantTypeId\x124\n" +
 	"\x06checks\x18\a \x03(\v2\x1c.internal.v1.CheckDescriptorR\x06checks\x121\n" +
-	"\x05links\x18\b \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\"\xd7\x06\n" +
+	"\x05links\x18\b \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\"\xf3\a\n" +
 	"\x0fQueueDescriptor\x12:\n" +
 	"\x06schema\x18\x01 \x01(\v2\".internal.v1.EventSchemaDescriptorR\x06schema\x12 \n" +
 	"\fhas_max_size\x18\x02 \x01(\bR\n" +
@@ -2907,14 +2949,16 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x18has_dead_letter_max_size\x18\x0f \x01(\bR\x14hasDeadLetterMaxSize\x12:\n" +
 	"\x1adead_letter_max_size_bytes\x18\x10 \x01(\x04R\x16deadLetterMaxSizeBytes\x12\x16\n" +
 	"\x06paused\x18\x11 \x01(\bR\x06paused\x12(\n" +
-	"\x10paused_at_micros\x18\x12 \x01(\x10R\x0epausedAtMicros\"\xaa\x01\n" +
+	"\x10paused_at_micros\x18\x12 \x01(\x10R\x0epausedAtMicros\x12J\n" +
+	"#has_dead_letter_max_size_per_tenant\x18\x13 \x01(\bR\x1dhasDeadLetterMaxSizePerTenant\x12N\n" +
+	"%dead_letter_max_size_per_tenant_bytes\x18\x14 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytes\"\xaa\x01\n" +
 	"\x10AttachedConsumer\x12\x1f\n" +
 	"\vconsumer_id\x18\x01 \x01(\x04R\n" +
 	"consumerId\x12!\n" +
 	"\fnamespace_id\x18\x02 \x01(\x04R\vnamespaceId\x12\x1f\n" +
 	"\vschema_name\x18\x03 \x01(\tR\n" +
 	"schemaName\x12#\n" +
-	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xc1\x06\n" +
+	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xdd\a\n" +
 	"\x12ConsumerDescriptor\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12#\n" +
 	"\rstream_schema\x18\x02 \x01(\tR\fstreamSchema\x12\x1f\n" +
@@ -2936,7 +2980,9 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\fmax_inflight\x18\x10 \x01(\x04R\vmaxInflight\x12\x1b\n" +
 	"\tmax_defer\x18\x11 \x01(\x04R\bmaxDefer\x12\x16\n" +
 	"\x06paused\x18\x12 \x01(\bR\x06paused\x12(\n" +
-	"\x10paused_at_micros\x18\x13 \x01(\x10R\x0epausedAtMicrosJ\x04\b\x04\x10\x05R\x06filter\"\xab\x05\n" +
+	"\x10paused_at_micros\x18\x13 \x01(\x10R\x0epausedAtMicros\x12J\n" +
+	"#has_dead_letter_max_size_per_tenant\x18\x14 \x01(\bR\x1dhasDeadLetterMaxSizePerTenant\x12N\n" +
+	"%dead_letter_max_size_per_tenant_bytes\x18\x15 \x01(\x04R\x1fdeadLetterMaxSizePerTenantBytesJ\x04\b\x04\x10\x05R\x06filter\"\xab\x05\n" +
 	"\x12ScheduleDescriptor\x12\x12\n" +
 	"\x04cron\x18\x01 \x01(\tR\x04cron\x12\x1b\n" +
 	"\ttime_zone\x18\x02 \x01(\tR\btimeZone\x12$\n" +

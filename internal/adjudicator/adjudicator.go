@@ -292,7 +292,8 @@
 // events of the Stream, so the Stream layer deletes a position only when
 // neither the Stream nor a Consumer holds it. A ConsumerExpire ends the
 // deliveries whose deadlines passed and deletes the oldest events of the DLQ
-// past dead_letter_max_age or dead_letter_max_size, in bounded entries. A
+// past dead_letter_max_age, dead_letter_max_size_per_tenant, or
+// dead_letter_max_size, in bounded entries. A
 // ConsumerInsertDLQ puts an event in the DLQ of one Consumer with a new
 // sequence number and position, which no index of the Stream has: the DLQ
 // alone holds it, so no other Consumer and no SEEK gives it.
@@ -308,12 +309,14 @@
 // goes to the band in the Stream, where the Stream holds its position, with
 // a key of its position among the events that came back from the DLQ. An
 // event that the Stream no longer has, or that a ConsumerInsertDLQ put in
-// the DLQ, goes to the band out of the Stream, holds its position there
-// (keyspace.HeldByOutOfStream), and counts in the dead_letter_max_size of
-// the Consumer with the DLQ; the limit deletes the oldest events of the DLQ
-// alone. When the limits of the Stream delete an event of the band in the
-// Stream that came back from the DLQ, its state moves to the band out of the
-// Stream with its place, its state, and its ordering key. The counts of the
+// the DLQ, goes to the band out of the Stream, and holds its position there
+// (keyspace.HeldByOutOfStream). The events of both bands that came back from
+// the DLQ count in the limits of the size of the DLQ of a Consumer with the
+// DLQ until they are settled (keyspace.ConsumerShardMeta.HeldBytes); the
+// limits delete the oldest events of the DLQ alone. When the limits of the
+// Stream delete an event of the band in the Stream that came back from the
+// DLQ, its state moves to the band out of the Stream with its place, its
+// state, and its ordering key, and its bytes move with it. The counts of the
 // tenant count the events that hold positions (HeldCount): the events in the
 // DLQ and in the band out of the Stream. A ConsumerDeleteDLQ deletes events
 // from the DLQ, and their positions when nothing else holds them.

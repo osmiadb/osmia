@@ -102,6 +102,12 @@ type consumerSched struct {
 	backfill []byte
 	// dropping is true while the drop of the Consumer returns its events.
 	dropping bool
+	// dlqWalk is the next key of the walk over the tenants with events in
+	// the DLQ that brings each within dead_letter_max_size_per_tenant, or
+	// nil before it began or after it ended, and dlqWalkLimit the limit of
+	// that walk.
+	dlqWalk      []byte
+	dlqWalkLimit uint64
 }
 
 // schedTenant is an active tenant held in memory while !consumerSched.overflow.
@@ -737,6 +743,16 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		}
 		if rc.backfilled {
 			cs.setBytes(s, &s.backfill, rc.backfill)
+			cs.fit(s)
+		}
+		if rc.dlqWalked {
+			cs.setBytes(s, &s.dlqWalk, rc.dlqWalk)
+			s.dlqWalkLimit = rc.dlqWalkLimit
+		}
+		if rc.dlqRewind != nil && s.dlqWalk != nil && bytes.Compare(rc.dlqRewind, s.dlqWalk) < 0 {
+			cs.setBytes(s, &s.dlqWalk, rc.dlqRewind)
+		}
+		if rc.dlqWalked || rc.dlqRewind != nil {
 			cs.fit(s)
 		}
 		if f := r.con.fence; f != nil && rc.def.TenantType == f.tenant.TypeID() {

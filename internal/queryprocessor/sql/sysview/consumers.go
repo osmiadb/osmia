@@ -84,12 +84,15 @@ type deliverySettings struct {
 	deadLetterMaxAge                      int64
 	hasDeadLetterMaxSize                  bool
 	deadLetterMaxSize                     uint64
+	hasDeadLetterMaxSizePerTenant         bool
+	deadLetterMaxSizePerTenant            uint64
 }
 
 // deliveryValues are the settings of the deliveries as the views show them.
 type deliveryValues struct {
 	MaxInflightPerTenant, MaxInflight, AckWait, MaxDeliver, MaxDefer  types.Value
 	RetryDelayMin, RetryDelayMax, DeadLetterMaxAge, DeadLetterMaxSize types.Value
+	DeadLetterMaxSizePerTenant                                        types.Value
 }
 
 // values returns the settings of s as the views show them.
@@ -101,6 +104,8 @@ func (s deliverySettings) values() (deliveryValues, error) {
 		MaxDefer:             types.Uint64Value(s.maxDefer),
 		DeadLetterMaxAge:     types.Null(),
 		DeadLetterMaxSize:    types.Null(),
+
+		DeadLetterMaxSizePerTenant: types.Null(),
 	}
 	var err error
 	if v.AckWait, err = interval(s.id, "ack_wait", s.ackWait); err != nil {
@@ -119,6 +124,9 @@ func (s deliverySettings) values() (deliveryValues, error) {
 	}
 	if s.hasDeadLetterMaxSize {
 		v.DeadLetterMaxSize = types.Uint64Value(s.deadLetterMaxSize)
+	}
+	if s.hasDeadLetterMaxSizePerTenant {
+		v.DeadLetterMaxSizePerTenant = types.Uint64Value(s.deadLetterMaxSizePerTenant)
 	}
 	return v, nil
 }
@@ -188,6 +196,7 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 			maxDeliver: d.MaxDeliver, maxDefer: d.MaxDefer,
 			hasDeadLetterMaxAge: d.HasDeadLetterMaxAge, deadLetterMaxAge: d.DeadLetterMaxAge,
 			hasDeadLetterMaxSize: d.HasDeadLetterMaxSize, deadLetterMaxSize: d.DeadLetterMaxSize,
+			hasDeadLetterMaxSizePerTenant: d.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: d.DeadLetterMaxSizePerTenant,
 		}.values()
 		if err != nil {
 			return err
@@ -206,6 +215,8 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 			RetryDelayMax:          v.RetryDelayMax,
 			DeadLetterMaxAge:       v.DeadLetterMaxAge,
 			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
+
+			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
 		})
 	})
 }
@@ -253,6 +264,7 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 			DroppedUnconsumedCount:  types.Uint64Value(t.DroppedUnconsumedCount),
 			DeadLetterCount:         types.Uint64Value(t.DLQCount),
 			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
+			DeadLetterHeldBytes:     types.Uint64Value(t.HeldBytes),
 			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
 		})
 	})
@@ -296,6 +308,7 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 				BlockedOrderingKeyCount: types.Uint64Value(counts.blocked),
 				DeadLetterCount:         types.Uint64Value(ct.Stats.DLQCount),
 				DeadLetterSizeBytes:     types.Uint64Value(ct.Stats.DLQBytes),
+				DeadLetterHeldBytes:     types.Uint64Value(ct.Stats.HeldBytes()),
 			})
 		})
 	})

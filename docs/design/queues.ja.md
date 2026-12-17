@@ -63,13 +63,14 @@ CREATE QUEUE email.welcome_jobs (
 | `retry_delay_max` | `'5 minutes'` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後の待ち時間の上限 |
 | `dead_letter_max_age` | `NULL`（上限なし） | DLQ に移したイベントを保持する期間 |
 | `dead_letter_max_size` | `NULL`（上限なし） | 1 シャードあたり DLQ に保持する容量の上限。超えたらそのシャードの古い DLQ イベントから削除する |
+| `dead_letter_max_size_per_tenant` | `NULL`（上限なし） | 1 シャードあたり、1 つのテナントについて DLQ に保持する容量の上限。超えたらそのテナントの古い DLQ イベントから削除する。`TENANT KEY` を宣言した Queue にだけ設定でき、グローバル Queue に非 `NULL` を指定した場合はエラー（`INVALID_REQUEST`）とする |
 | `completed_max_age` | `'24 hours'` | [`completed_events(<queue>)`](consumers.ja.md#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`'0 seconds'` で無効化でき、`NULL` は指定できない |
 | `completed_max_size` | `'64 MiB'` | 1 シャードあたり `completed_events(<queue>)` に保持する完了記録の容量の上限。超えたら古い記録から削除する（`NULL` は指定できない） |
 
 * **単一オブジェクトによる競合消費モデル：**
   * Queue はそれ自身が単一の消費窓口であり、`CREATE CONSUMER ... ON <queue>` および `SEEK CONSUMER <queue>` は実行できない（対象種別が違うため `OBJECT_NOT_FOUND` とする）。1 つの Queue に複数の `Consume` ストリーム（ワーカー）をつなぐと、ワーカー間でイベントを競合消費して負荷分散する。
-  * Queue は未処理の仕事を時間経過や満杯で黙って捨てないため、`max_age` と `on_full`（`'DROP_OLDEST'`）を持たず、初期位置 `START AT` も持たない（`WITH` の 12 項目はすべて永続属性であり、すべて `ALTER QUEUE <queue> SET (...)` でオンライン変更でき、[`system.queues`](system-views.ja.md#systemqueues) の列と 1 対 1 に対応する）。
-  * イベントが `ACK` で完了するか、`TERM`・`max_deliver` 到達・`max_defer` 到達によって DLQ へ移った時点で、そのイベントは Queue 本体（および `max_size` / `max_size_per_tenant` の計算対象）から即座に除かれる。DLQ の容量は `dead_letter_max_size` で、完了記録の容量は `completed_max_size` でそれぞれ独立に管理する。
+  * Queue は未処理の仕事を時間経過や満杯で黙って捨てないため、`max_age` と `on_full`（`'DROP_OLDEST'`）を持たず、初期位置 `START AT` も持たない（`WITH` の 14 項目はすべて永続属性であり、すべて `ALTER QUEUE <queue> SET (...)` でオンライン変更でき、[`system.queues`](system-views.ja.md#systemqueues) の列と 1 対 1 に対応する）。
+  * イベントが `ACK` で完了するか、`TERM`・`max_deliver` 到達・`max_defer` 到達によって DLQ へ移った時点で、そのイベントは Queue 本体（および `max_size` / `max_size_per_tenant` の計算対象）から即座に除かれる。DLQ の容量は `dead_letter_max_size_per_tenant` と `dead_letter_max_size` で、完了記録の容量は `completed_max_size` でそれぞれ独立に管理する（Queue で `REDRIVE` により戻したイベントは Queue 本体に数え、DLQ の容量には数えない）。
 * **列・スコープ・リンク・オンライン変更：**
   * 列の型、`DEFAULT`、生成列、`CHECK` 制約、非強制 [`LINK`](tables.ja.md#リンク)（同じテナント型のテーブル、グローバル Queue では `GLOBAL` テーブル、および `SHARED` テーブルへのパス参照）、ならびに後置 `TENANT KEY (<列>)` の規則は [`CREATE STREAM`](streams.ja.md#create-stream) と同じである（`0` 列で `(...)` を省いた Queue には文法上 `TENANT KEY` を書けない。`SHARED`、`PRIMARY KEY`、`UNIQUE`、`INDEX`、`AUTO_INCREMENT`、`LINK ... ENFORCED`、`TTL` は持たない）。
   * `ALTER QUEUE` による設定変更と列・`Struct` フィールド・リンク・`CHECK` 制約・名前の即時オンライン変更、`DROP QUEUE [IF EXISTS] <queue> [CASCADE]`、および `TRUNCATE QUEUE <queue>` の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)、および [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) にある。

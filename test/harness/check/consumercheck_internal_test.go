@@ -1999,6 +1999,87 @@ func TestTheChecksOfTheConsumersTakeTheEventsOutOfTheStreamInTheMaxSizeOfTheDLQ(
 	}
 }
 
+// The events of a Consumer that a REDRIVE moved back while the Stream had
+// them count in its DLQ too: a move to the DLQ that passes
+// dead_letter_max_size with them deletes the oldest events of the DLQ.
+func TestTheChecksOfTheConsumersTakeTheRedrivenEventsInTheStreamInTheMaxSizeOfTheDLQ(t *testing.T) {
+	for _, size := range []uint32{524250, 100} {
+		h := newConsumerHistory(t)
+		dead := h.termed(1, 524250)
+		h.streamEvent("a", 3, "")
+		ev := testEvent(3, "")
+		ev.Size = size
+		k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest("a"), keyspace.BandInStream, keyspace.ConsumerQueuePos{QueuedAt: h.now, EnqueueSeq: 1}, consumerEventID(3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.entry(-1, logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: 1, FromRedrive: true})})
+		if d, ok := deliveryOf(h.receiptOf("a", 2, 12)); ok {
+			h.c.consumers.settles[d] = append(h.c.consumers.settles[d], &settleAct{action: history.SettleTerm, ev: d.ev, token: d.token})
+		}
+		h.entry(-1, h.pending("a", 2, ""))
+		h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+		h.now++
+		h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, keyspace.DeadLetterTerm), h.delDLQ("a", 1, dead))
+		vs := h.violations()
+		if size > 100 && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a DLQ that passes its max_size with a redriven event in the Stream", vs)
+		}
+		if size == 100 {
+			expectOnly(t, vs, "EV-2", "no limit of the DLQ that it passes")
+		}
+	}
+}
+
+// dead_letter_max_size_per_tenant counts the DLQ of each tenant apart: a
+// move to the DLQ that passes it deletes the oldest events of the tenant,
+// and a DLQ of a tenant above it is a violation of EV-9, unless the bound of
+// the bytes of each tenant that the shard records is above the limit, as
+// after an ALTER that lowered it.
+func TestTheChecksOfTheConsumersTakeTheTenantLimitOfTheDLQ(t *testing.T) {
+	// The first event holds 1048500 bytes, under the limit of 1 MiB, and the
+	// event that moves to the DLQ passes it.
+	for _, size := range []uint32{1048500, 100} {
+		h := newConsumerHistory(t)
+		d := h.c.consumers.defs[testConsumer]
+		d.DeadLetterMaxSize, d.HasDeadLetterMaxSizePerTenant, d.DeadLetterMaxSizePerTenant = 4<<20, true, 1<<20
+		dead := h.termed(1, size)
+		if d, ok := deliveryOf(h.receiptOf("a", 2, 12)); ok {
+			h.c.consumers.settles[d] = append(h.c.consumers.settles[d], &settleAct{action: history.SettleTerm, ev: d.ev, token: d.token})
+		}
+		h.entry(-1, h.pending("a", 2, ""))
+		h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+		h.now++
+		h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, keyspace.DeadLetterTerm), h.delDLQ("a", 1, dead))
+		vs := h.violations()
+		if size > 100 && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a DLQ of a tenant that passes its limit", vs)
+		}
+		if size == 100 {
+			expectOnly(t, vs, "EV-2", "no limit of the DLQ that it passes")
+		}
+	}
+	for _, converging := range []bool{false, true} {
+		h := newConsumerHistory(t)
+		d := h.c.consumers.defs[testConsumer]
+		d.DeadLetterMaxSize, d.HasDeadLetterMaxSizePerTenant, d.DeadLetterMaxSizePerTenant = 4<<20, true, 1<<20
+		if converging {
+			meta := keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ConvergedPerTenantBytes: 2 << 20})
+			h.entry(-1, logentry.TablePut{Key: keyspace.ConsumerShardMetaKey(testConsumer), Value: meta})
+		}
+		h.termed(1, 600<<10)
+		h.now++
+		h.termed(2, 600<<10)
+		vs := h.violations()
+		if converging && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a DLQ of a tenant above its limit while the walk of the tenants goes on", vs)
+		}
+		if !converging {
+			expectOnly(t, vs, "EV-9", "more than its dead_letter_max_size_per_tenant")
+		}
+	}
+}
+
 // EV-8 holds for the streams of Consume of every tenant: the deliveries of
 // a Consumer that a stream of one tenant takes need not be fair.
 func TestTheChecksOfTheConsumersTakeAnUnfairConsumerOfAStreamOfOneTenant(t *testing.T) {

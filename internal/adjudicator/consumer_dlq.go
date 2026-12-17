@@ -39,7 +39,7 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 			return false
 		}
 	case f.FromRedrive:
-		if !r.dropMarker(c, t, f.Event.Pos) {
+		if !r.dropRedriven(c, t, f.Event) {
 			return false
 		}
 	}
@@ -50,21 +50,39 @@ func (r *streamRun) toDLQ(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand
 	if !r.putDeadLetter(c, t, id, d) {
 		return false
 	}
+	c.counts.deadLettered(reason)
+	return r.enforceDLQLimits(c, t)
+}
+
+// deadLettered counts one more event that moved to the DLQ for reason.
+func (n *ConsumerCounts) deadLettered(reason keyspace.DeadLetterReason) {
 	switch reason {
 	case keyspace.DeadLetterTerm:
-		c.counts.DeadLetteredTerm++
+		n.DeadLetteredTerm++
 	case keyspace.DeadLetterMaxDefer:
-		c.counts.DeadLetteredMaxDefer++
+		n.DeadLetteredMaxDefer++
 	case keyspace.DeadLetterMaxDeliver:
-		c.counts.DeadLetteredMaxDeliver++
+		n.DeadLetteredMaxDeliver++
 	}
-	return r.enforceDLQSize(c, maxConsumerChanges)
+}
+
+// enforceDLQLimits applies the limits of the size of the DLQ of c after an
+// event of t, one of its tenants, entered it: first the
+// dead_letter_max_size_per_tenant of t, which deletes the oldest events of
+// t alone, and then the dead_letter_max_size of the shard, which deletes the
+// oldest events of every tenant. The two delete at most maxConsumerChanges
+// events together.
+func (r *streamRun) enforceDLQLimits(c *runConsumer, t *runCTenant) bool {
+	n, ok := r.enforceTenantDLQSize(c, t, maxConsumerChanges)
+	return ok && r.enforceDLQSize(c, maxConsumerChanges-n)
 }
 
 // putDeadLetter writes the event id of t, a tenant of c, with the record d
 // in the DLQ at the leader time, whose position the DLQ holds: its key, its
 // keys by event ID and by ordering key, and the key of the oldest event of
-// the DLQ of t when it is the first, and counts it.
+// the DLQ of t when it is the first, and counts it. The caller then applies
+// the limits of the DLQ (enforceDLQLimits), which raise the bound of the
+// bytes of each tenant to the bytes of t.
 func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d keyspace.ConsumerDeadLetter) bool {
 	at := r.now
 	key, err := keyspace.ConsumerDLQKey(c.id, t.tenant, at, id)
@@ -128,21 +146,31 @@ func (r *streamRun) evictDLQ(c *runConsumer) (deadAt int64, found, ok bool) {
 	if !ok {
 		return 0, false, false
 	}
-	first, found, ok := r.kv.first(t.dlq())
-	if !ok {
-		return 0, false, false
-	}
-	if !found || t.stats.DLQCount == 0 || t.stats.OldestDLQAt != at {
+	if t.stats.DLQCount == 0 || t.stats.OldestDLQAt != at {
 		r.err = fmt.Errorf("consumer %d has an oldest event in the DLQ of a tenant that the counts of the tenant do not name", c.id)
 		return 0, false, false
 	}
+	return at, true, r.evictTenantDLQ(c, t)
+}
+
+// evictTenantDLQ deletes the oldest event of the DLQ of t, a tenant of c
+// with events in the DLQ, for a limit of the DLQ, and writes the counts.
+func (r *streamRun) evictTenantDLQ(c *runConsumer, t *runCTenant) bool {
+	first, found, ok := r.kv.first(t.dlq())
+	if !ok {
+		return false
+	}
+	if !found {
+		r.err = fmt.Errorf("consumer %d has a tenant with %d events in its DLQ and no such key", c.id, t.stats.DLQCount)
+		return false
+	}
 	if !r.dropDLQ(c, t, first) {
-		return 0, false, false
+		return false
 	}
 	c.meta.DLQDroppedCount++
 	r.putMeta(c)
 	r.putCStats(c, t)
-	return at, true, true
+	return true
 }
 
 // leaveDLQ deletes the event of the DLQ of t, a tenant of c, with the key and
@@ -249,17 +277,16 @@ func (r *streamRun) dropDLQ(c *runConsumer, t *runCTenant, kv commitrequest.KeyV
 	return !free || r.freePos(c, t, d.Event)
 }
 
-// enforceDLQSize deletes the oldest events of the DLQ of c until the DLQ and
-// the events of the band out of the Stream fit its dead_letter_max_size, at
-// most limit of them. The events out of the Stream are not settled, so the
-// limit deletes none of them.
+// enforceDLQSize deletes the oldest events of the DLQ of c until the bytes
+// that the limits of the DLQ count (keyspace.ConsumerShardMeta.HeldBytes)
+// fit its dead_letter_max_size, at most limit of them. The events that came
+// back from the DLQ are not settled, so the limit deletes none of them.
 func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
 	if defectOn(defectIgnoresDLQMaxSize) {
 		return true
 	}
 	over := func() bool {
-		used, carry := c.meta.ShardDLQBytes+c.meta.ShardOutOfStreamBytes, c.meta.ShardDLQBytes+c.meta.ShardOutOfStreamBytes < c.meta.ShardDLQBytes
-		return c.def.HasDeadLetterMaxSize && c.meta.ShardDLQCount > 0 && (carry || used > c.def.DeadLetterMaxSize)
+		return c.def.HasDeadLetterMaxSize && c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > c.def.DeadLetterMaxSize
 	}
 	for n := 0; over(); n++ {
 		if n == limit {
@@ -351,10 +378,12 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 // An event whose Stream still has it goes to the band in the Stream, which
 // a SEEK replaces, and the key of its position among the events that came
 // back from the DLQ says so. An event that the Stream no longer has, or that
-// the DLQ took with no delivery, goes to the band out of the Stream, holds
-// its position, and counts in the dead_letter_max_size of the Consumer. The
-// events of a Queue count in its size limits again: the REDRIVE fails with
-// BUFFER_FULL or TENANT_QUOTA_EXCEEDED when they have no room.
+// the DLQ took with no delivery, goes to the band out of the Stream, and
+// holds its position. Both kinds of events of a Consumer stay in the bytes
+// that the limits of its DLQ count until they are settled, so a REDRIVE does
+// not change those bytes. The events of a Queue count in its size limits
+// again: the REDRIVE fails with BUFFER_FULL or TENANT_QUOTA_EXCEEDED when
+// they have no room.
 func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
 	if !ok {
@@ -418,9 +447,9 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 			if !r.moveHold(c, t, keyspace.HeldByDLQ, keyspace.HeldByOutOfStream, d.Event.Pos) {
 				return nil
 			}
-			n := uint64(d.Event.Size)
-			t.stats.OutOfStreamBytes += n
-			c.meta.ShardOutOfStreamBytes += n
+			if !r.addBytes(c, uint64(d.Event.Size), &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes) {
+				return nil
+			}
 		case keyspace.BandInStream:
 			if _, ok := r.release(c, t, keyspace.HeldByDLQ, d.Event.Pos); !ok {
 				return nil
@@ -438,6 +467,9 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) error {
 					return err
 				}
 				r.cput(marker, []byte{})
+				if !r.addBytes(c, uint64(d.Event.Size), &t.stats.InStreamRedrivenBytes, &c.meta.ShardInStreamRedrivenBytes) {
+					return nil
+				}
 			}
 		}
 		p := keyspace.ConsumerPending{
@@ -539,7 +571,7 @@ func (r *streamRun) insertDLQ(op commitrequest.ConsumerInsertDLQ) error {
 		return nil
 	}
 	r.str.emits = append(r.str.emits, commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at})
-	r.enforceDLQSize(c, maxConsumerChanges)
+	r.enforceDLQLimits(c, t)
 	return nil
 }
 

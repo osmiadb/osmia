@@ -588,7 +588,9 @@ type ConsumerSpec struct {
 // its Stream, two at a time for each tenant, and its DLQ keeps an event for
 // a second. A server makes it deliver after its first pass over the times
 // of its Consumers, up to a second after its start. c_fan takes the events
-// of its Stream that become visible after its creation, at once. c_idle
+// of its Stream that become visible after its creation, at once, and its
+// DLQ keeps 1 MiB of events of each tenant, and 2 MiB of the shard, so that
+// the limit of a tenant alone deletes the events of the tenant. c_idle
 // takes them too, and no worker attaches to it, so its events wait for
 // their deliveries for the whole run.
 var ConsumerSpecs = []ConsumerSpec{
@@ -603,11 +605,11 @@ var ConsumerSpecs = []ConsumerSpec{
 	},
 	{
 		Name: CwFanName, Stream: CwFanStream,
-		Settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'",
+		Settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '2 MiB', dead_letter_max_size_per_tenant = '1 MiB'",
 		Def: catalog.Consumer{
 			StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-			HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+			HasDeadLetterMaxSize: true, DeadLetterMaxSize: 2 << 20, HasDeadLetterMaxSizePerTenant: true, DeadLetterMaxSizePerTenant: 1 << 20,
 		},
 	},
 	{

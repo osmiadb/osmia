@@ -772,6 +772,8 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	f.Add(byte(0), keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: 1, MinLivePos: 2}))
 	f.Add(byte(0), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{StartVisibleAt: 1, LatestMode: true, BackfillDone: true}))
+	f.Add(byte(0), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardDLQBytes: 3, ShardInStreamRedrivenBytes: 4, ShardOutOfStreamBytes: 5, ConvergedPerTenantBytes: math.MaxUint64}))
+	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{DLQBytes: 1, InStreamRedrivenBytes: math.MaxUint64, OutOfStreamBytes: 2}))
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, InStream: keyspace.ConsumerBandCounts{PendingCount: 2}}))
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -3, HasSeekBackfill: true, SeekBackfillSeq: 4}))
 	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: 1, FromRedrive: true}))

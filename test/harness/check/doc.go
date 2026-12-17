@@ -79,7 +79,8 @@
 //     one event of an ordering key is in process (EV-6); a first delivery
 //     keeps max_inflight_per_tenant (EV-7); two tenants of a shard that can
 //     take deliveries get them in turn (EV-8); a DLQ holds at most its
-//     dead_letter_max_size (EV-9); and PURGE TENANT deletes the state of the
+//     dead_letter_max_size, and of each tenant its
+//     dead_letter_max_size_per_tenant (EV-9); and PURGE TENANT deletes the state of the
 //     Consumers for its tenant, with writes that do not grow with its
 //     events (TN-2). A read of dead_letters() after the load returns what
 //     the entries hold (TX-2).

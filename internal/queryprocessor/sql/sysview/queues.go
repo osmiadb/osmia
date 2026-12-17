@@ -62,6 +62,7 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 			maxDeliver: q.MaxDeliver, maxDefer: q.MaxDefer,
 			hasDeadLetterMaxAge: q.HasDeadLetterMaxAge, deadLetterMaxAge: q.DeadLetterMaxAge,
 			hasDeadLetterMaxSize: q.HasDeadLetterMaxSize, deadLetterMaxSize: q.DeadLetterMaxSize,
+			hasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
 		}.values()
 		if err != nil {
 			return err
@@ -83,6 +84,8 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 			RetryDelayMax:          v.RetryDelayMax,
 			DeadLetterMaxAge:       v.DeadLetterMaxAge,
 			DeadLetterMaxSizeBytes: v.DeadLetterMaxSize,
+
+			DeadLetterMaxSizePerTenantBytes: v.DeadLetterMaxSizePerTenant,
 		}
 		if q.HasMaxSize {
 			row.MaxSizeBytes = types.Uint64Value(q.MaxSizeBytes)
@@ -148,6 +151,7 @@ func readQueueStats(c *Context, yield func(row systemviews.QueueStatsRow[types.V
 			NextScheduledAt:         next,
 			DeadLetterCount:         types.Uint64Value(t.DLQCount),
 			DeadLetterSizeBytes:     types.Uint64Value(t.DLQBytes),
+			DeadLetterHeldBytes:     types.Uint64Value(t.HeldBytes),
 			DeadLetterDroppedCount:  types.Uint64Value(t.DLQDroppedCount),
 		})
 	})
@@ -198,6 +202,7 @@ func readQueueTenants(c *Context, yield func(row systemviews.QueueTenantsRow[typ
 				NextScheduledAt:         next,
 				DeadLetterCount:         types.Uint64Value(qt.Delivery.DLQCount),
 				DeadLetterSizeBytes:     types.Uint64Value(qt.Delivery.DLQBytes),
+				DeadLetterHeldBytes:     types.Uint64Value(qt.Delivery.HeldBytes()),
 			})
 		})
 	})

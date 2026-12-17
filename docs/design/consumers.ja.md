@@ -49,18 +49,19 @@ CREATE CONSUMER catalog_listener ON directory.plan_catalog_changed
 | `retry_delay_max` | `'5 minutes'` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後の待ち時間の上限 |
 | `dead_letter_max_age` | `NULL`（上限なし） | DLQ に移したイベントを保持する期間 |
 | `dead_letter_max_size` | `NULL`（上限なし） | 1 シャードあたり DLQ に保持する容量の上限（テナント単位ではなくシャード単位の予算であり、超えたらそのシャード内で `_dead_lettered_at` の古い DLQ イベントから削除する） |
+| `dead_letter_max_size_per_tenant` | `NULL`（上限なし） | 1 シャードあたり、1 つのテナントについて DLQ に保持する容量の上限。超えたらそのテナントの `_dead_lettered_at` の古い DLQ イベントから削除し、他のテナントの DLQ イベントは削除しない。`TENANT KEY` を宣言した Stream の Consumer にだけ設定でき、グローバル Stream の Consumer に非 `NULL` を指定した場合はエラー（`INVALID_REQUEST`）とする |
 | `completed_max_age` | `'24 hours'` | [`completed_events(<consumer>)`](#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`'0 seconds'` を指定すると完了記録を保存しない（無制限の肥大化を防ぐため `NULL` は指定できない） |
 | `completed_max_size` | `'64 MiB'` | 1 シャードあたり `completed_events(<consumer>)` に保持する完了記録の容量の上限。超えたらそのシャードの古い記録から削除する（`NULL` は指定できない） |
 
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
-* 作成時の一回限りの初期位置指定 `START AT` を `WITH (<項目> = <値>, ...)` の外へ分離しているため、`WITH (<項目> = <値>, ...)` に書ける 10 項目（各 Consumer では `max_inflight_per_tenant` と `max_inflight` の一方を含む 9 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET (...)` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
+* 作成時の一回限りの初期位置指定 `START AT` を `WITH (<項目> = <値>, ...)` の外へ分離しているため、`WITH (<項目> = <値>, ...)` に書ける 12 項目（各 Consumer では `max_inflight_per_tenant` と `max_inflight` の一方を含む 11 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET (...)` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
 * Consumer は [Stream](streams.ja.md) にだけ作成でき、常に購読先 Stream の全体を購読する（`0` 個以上の Consumer を作成でき、各 Consumer が独立して全イベントを受け取る。Queue に `CREATE CONSUMER` を指定した場合は `OBJECT_NOT_FOUND` とする）。
 * 一時的な Consumer は持たない。Stream の保持イベントを見るときは [Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>`）を、既存の Consumer の待機・処理中イベントを見るときは [未決着イベントを読む](#未決着イベントを読む)（`FROM unsettled_events(<consumer>)`）を使う。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
   * `START AT LATEST`：既存の Stream へ新しく Consumer を追加したときに、過去の大量の保持イベントが意図せず一気に配信されるのを防ぐ。過去分も含めて投影したい場合は `START AT EARLIEST` または `START AT TIMESTAMP ...` を明示する。
   * `max_deliver = 20`（既定のバックオフと合わせて約 1 時間）：依存先の短時間障害や対応開始までの間にイベントを DLQ へ落とさず自動回復させる。回復見込みのない不測の失敗はワーカーが `TERM` で明示的に DLQ へ隔離する。
   * `max_defer = 100`：外部サービスのレート制限（HTTP 429 `Retry-After` など）やメンテナンス待機で `deliver_count` を消費せずに十分な回数だけ待機でき、かつアプリの不具合による無限先送りで処理中枠や順序キーが永久に塞がるのを防ぐ。
-  * `dead_letter_max_age = NULL` / `dead_letter_max_size = NULL`：Stream の `max_age = NULL`・`max_size = NULL` と同じく、コミット済み・隔離済みのイベントを既定で黙って削除しない。なお `dead_letter_max_size` は 1 シャードあたりの合計上限であり、特定のテナントが大量に DLQ を出したときに他テナントの古い DLQ イベントも押し出しうるため、既定では `NULL` とし、自動破棄を許容する用途でだけ明示的に設定する。
+  * `dead_letter_max_age = NULL` / `dead_letter_max_size = NULL` / `dead_letter_max_size_per_tenant = NULL`：Stream の `max_age = NULL`・`max_size = NULL` と同じく、コミット済み・隔離済みのイベントを既定で黙って削除しない。なお `dead_letter_max_size` は 1 シャードあたりの合計上限であり、特定のテナントが大量に DLQ を出したときに他テナントの古い DLQ イベントも押し出しうるため、既定では `NULL` とし、自動破棄を許容する用途でだけ明示的に設定する。1 つのテナントの DLQ だけを抑えたい場合は、そのテナントの古い DLQ イベントだけを削除する `dead_letter_max_size_per_tenant` を設定する。
   * `completed_max_age = '24 hours'` / `completed_max_size = '64 MiB'`：ペイロードを持たない固定長の完了メタデータだけを有限のリング予算で保持することで、「特定のイベントをどの Consumer や Queue がいつ処理し終えたか」を直近 24 時間そのまま SQL で調査でき、かつディスク消費がシャードあたり最大 `64 MiB` に必ず収まる（不要な場合は `completed_max_age = '0 seconds'` で無効化できる）。
 
 ## イベントの状態
@@ -96,7 +97,7 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
 | `SEEK CONSUMER`（Consumer のみ） | 指定した位置より前の Stream 本体イベントは完了に、位置以降の Stream 本体イベントは待機になる（待機になるイベントの `deliver_count`、`defer_count`、`redrive_count` は 0 に、`last_error` は `NULL` に戻す）。DLQ のイベントおよび本体外 `REDRIVE` の未決着イベントは変わらない |
 | `FENCE TENANT`（新規遮断または別 `fence_token` への交代） | 対象テナントの配信中（`'INFLIGHT'`）イベントはただちに `receipt` を失効させ、`deliver_count` を `1` 減らして待機（`'PENDING'`）に戻る（DLQ への移行や `max_deliver` の消費は起こさない） |
 | Stream 保持の上限による削除（`max_age`、`DROP_OLDEST`） | Stream 上の DLQ・本体外 `REDRIVE` 以外のイベントが、状態ごとなくなる |
-| DLQ の上限による削除（`dead_letter_max_age`、`dead_letter_max_size`） | DLQ のイベントが、状態ごとなくなる |
+| DLQ の上限による削除（`dead_letter_max_age`、`dead_letter_max_size_per_tenant`、`dead_letter_max_size`） | DLQ のイベントが、状態ごとなくなる |
 | `DELETE FROM dead_letters()`（[削除](#削除)） | DLQ のイベントが、状態ごとなくなる |
 
 * `TRUNCATE` と `PURGE` による削除は、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)にある。
@@ -222,7 +223,9 @@ ORDER BY w._seq ASC;
 
 * Consumer または Queue を作ると、その対象専用の型付き隔離領域（DLQ）が自動で用意される。対象を削除すると、その DLQ も削除される。
 * `deliver_count` が `max_deliver` 以上に達し最後の配信が `NAK` か期限切れで終わったイベント、`defer_count` が `max_defer` 以上に達した状態でさらに `DEFER` されたイベント、および `TERM` されたイベントを DLQ へ移す。移行したイベントは元の定義列（`TENANT KEY` 列を含む）の値をそのまま引き継ぐ。
-* DLQ は `dead_letter_max_age` と `dead_letter_max_size` の範囲で保持し、上限が設定されていてそれに達した場合はそのシャード内の古い DLQ イベントから削除する。
+* DLQ は `dead_letter_max_age`、`dead_letter_max_size_per_tenant`、`dead_letter_max_size` の範囲で保持し、上限が設定されていてそれに達した場合は古い DLQ イベントから削除する。`dead_letter_max_size_per_tenant` はそのテナントの古い DLQ イベントだけを、`dead_letter_max_size` はそのシャード内のすべてのテナントの古い DLQ イベントを削除する。イベントが DLQ に入ったときは、先に `dead_letter_max_size_per_tenant` を、次に `dead_letter_max_size` を適用する。
+* `dead_letter_max_size_per_tenant` と `dead_letter_max_size` は、DLQ のイベントに加えて、Consumer で `REDRIVE` により戻されてまだ完了も DLQ への移動もしていないイベント（[再投入](#再投入)）の容量を数える。この合計は、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) と [`system.queue_stats`](system-views.ja.md#systemqueue_stats)（テナント別は [`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants) と [`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)）の `dead_letter_held_bytes` で分かる。DLQ のイベントだけの容量は `dead_letter_size_bytes` で分かる。
+* `ALTER` で `dead_letter_max_size_per_tenant` または `dead_letter_max_size` を現在の保持量より小さくした場合は、超えた分の古い DLQ イベントを、その後に少しずつ削除する。
 * DLQ の容量は、Stream や Queue の `max_size` と `max_size_per_tenant` に数えない。
 * DLQ は SQL の `dead_letters(<consumer|queue>)` で読める（`Query`・`ExecuteTx`・`Transaction`・`Watch` のいずれでも参照でき、必要な権限は対象 Consumer または対象 Queue の `SELECT` 権限である）。定義列（`TENANT KEY` 列を含む）と非強制 `LINK` を引き継ぐため、`CAST` や JSON パースなしで業務テーブルをサブクエリや `LINK` で読み合わせて、テナント別・エラー別に調査できる。[ページング](api.ja.md#ページング)で補う一意なキーは `_event_id` であり、キーの順に読める `ORDER BY` は `_dead_lettered_at` だけのものである。`_dead_lettered_at`、`_event_id`、および `_ordering_key`（`CROSS TENANT` クエリでは `TENANT KEY` の列も）への条件は走査範囲とトランザクションの読んだ範囲（[競合の条件](transactions.ja.md#競合の条件)）を狭めるため、決着トランザクション内で同じ `_ordering_key` の先行 DLQ の有無を検査しても他の順序キーの DLQ 移行とは競合しない。
 * [`osmia import`](cli.ja.md#osmia-export-と-osmia-import) による DLQ 状態の復元や結合テストの初期データ投入では、`INSERT INTO dead_letters(<consumer|queue>)`（[直接投入](#直接投入)）によって、他の Consumer やワーカーへ配信することなく指定した対象の DLQ へイベントを直接格納できる。
@@ -282,7 +285,7 @@ FROM unnest($dlq_events) AS u(
   * `_deliver_count`（`UINT64`、省略時 `1`。`0` または `NULL` は `INVALID_VALUE`）
   * `_redrive_count`（`UINT64`、省略時 `0`。`NULL` は `INVALID_VALUE`）
   * `_defer_count`（`UINT64`、省略時 `0`。`NULL`、または `_dead_letter_reason = 'MAX_DEFER'` のときの `0` は `INVALID_VALUE`）
-* **コミット時の確定値・容量上限・`RETURNING`：** コミット時にリーダーが各行へ新しい `_event_id`、購読先 Stream または対象 Queue 上の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_caused_by` は[完了したイベントの記録と因果リンク](#完了したイベントの記録と因果リンク)に従う。直接投入は配信の決着ではないため `completed_events()` には記録しない）、`dead_letter_max_size` の上限（古い DLQ イベントからの削除）を適用する。格納した件数を返し、`RETURNING` には `dead_letters()` の全列（システム列 14 列および定義列、`RETURNING *` はその順）を書ける（`ON ROW ERROR SKIP` でスキップしたイベントは含めず、返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。コミットのときに決まる `_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`（およびそれらを含む `RETURNING *`）は一括トランザクション `ExecuteTx` と `CommitTx.steps` で書け、対話型トランザクションの途中ステップ `TransactionRequest.execute` では書けない（`INVALID_REQUEST`）。
+* **コミット時の確定値・容量上限・`RETURNING`：** コミット時にリーダーが各行へ新しい `_event_id`、購読先 Stream または対象 Queue 上の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_caused_by` は[完了したイベントの記録と因果リンク](#完了したイベントの記録と因果リンク)に従う。直接投入は配信の決着ではないため `completed_events()` には記録しない）、`dead_letter_max_size_per_tenant` と `dead_letter_max_size` の上限（古い DLQ イベントからの削除）を適用する。格納した件数を返し、`RETURNING` には `dead_letters()` の全列（システム列 14 列および定義列、`RETURNING *` はその順）を書ける（`ON ROW ERROR SKIP` でスキップしたイベントは含めず、返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。コミットのときに決まる `_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`（およびそれらを含む `RETURNING *`）は一括トランザクション `ExecuteTx` と `CommitTx.steps` で書け、対話型トランザクションの途中ステップ `TransactionRequest.execute` では書けない（`INVALID_REQUEST`）。
 
 ### 再投入
 
@@ -321,7 +324,7 @@ COMMIT;
 
 * **対象の選択と `RETURNING`：** `dead_letters(<consumer|queue>)` で `SELECT`・`DELETE` と同じテーブル値表現を使い（任意の `AS <別名>` でリンクパス `d.<リンク名>.<列>` も記述可）、`WHERE` と `RETURNING` には `dead_letters()` の列（システム列 14 列および定義列、`WHERE` 内のサブクエリを含む）を書ける（`RETURNING` の列値は再投入前の DLQ 行の値、すなわち今回の再投入でリセットされる前の `_deliver_count`・`_defer_count`・`_redrive_count` 等を返す）。`WHERE` を省略するとそのトランザクションから見える全件を対象とし、`LIMIT` を指定すると `_dead_lettered_at` の古い順にその件数までを戻す。戻した件数を返し、[`assert`](sql.ja.md#assert) で検証できる。事前の確認には同じ条件で `SELECT count(*) FROM dead_letters(<target>) WHERE ...` を使う。
 * **移動と状態のリセット：** コミット時に DLQ から待ち行列へ移動する（コピーではなく移動。アボート時は DLQ に残る）。Consumer の場合はその Consumer にだけ配信され、同じ Stream の他 Consumer には配信されない。`_deliver_count` と `_defer_count` は 0 に戻し、配信時に `_redrive_count` は 1 増えた値として数え続ける（`_last_error` はそのまま残る）。`_event_id` と `_seq` は変わらず、`receipt` は配信のたびに新しくなる。
-* **並び順・保持・容量帰属：** コミット時点で見えるようになったものとして、新しい実効可視時刻と単調 `enqueue_seq` によりそのパーティションの待ち行列（順序キーがあればその待ち行列）の末尾に並べる。同じ文で戻したイベントどうしは、`_seq` 順に並べる。再投入したイベントにも `max_inflight_per_tenant` / `max_inflight` を適用する。対象が [Queue](queues.ja.md) の場合は DLQ から Queue 本体の待機列へ戻るため、Queue の `max_size`（超過時は `BUFFER_FULL`）および `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）を超えないことを検査する（`EV-9`）。一方、対象が Consumer の場合は、再投入したイベントは購読先 Stream の `max_age` を過ぎていても完了するか DLQ に移るまで保持され、元のイベントが購読先 Stream 本体からすでに外れている（[`INSERT INTO dead_letters(<consumer>)`](#直接投入) による直接投入分および Stream から期限・容量削除済みの分）本体外再投入イベントは、上流 Stream への `EMIT` を塞がないよう引き続き**その Consumer 自身の `dead_letter_max_size` 枠**に数える（未決着の間は新規 DLQ 流入時の古いイベント自動押し出し対象から除外し、`SEEK CONSUMER` を実行しても消えずに保持される）。
+* **並び順・保持・容量帰属：** コミット時点で見えるようになったものとして、新しい実効可視時刻と単調 `enqueue_seq` によりそのパーティションの待ち行列（順序キーがあればその待ち行列）の末尾に並べる。同じ文で戻したイベントどうしは、`_seq` 順に並べる。再投入したイベントにも `max_inflight_per_tenant` / `max_inflight` を適用する。対象が [Queue](queues.ja.md) の場合は DLQ から Queue 本体の待機列へ戻るため、Queue の `max_size`（超過時は `BUFFER_FULL`）および `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）を超えないことを検査する（`EV-9`）。一方、対象が Consumer の場合は、再投入したイベントは完了するか DLQ に移るまで、引き続き**その Consumer 自身の `dead_letter_max_size_per_tenant` と `dead_letter_max_size` の枠**に数える（再投入は枠の使用量を変えない。未決着の間は新規 DLQ 流入時の古いイベント自動押し出し対象から除外する）。再投入したイベントは購読先 Stream の `max_age` を過ぎていても完了するか DLQ に移るまで保持され、元のイベントが購読先 Stream 本体からすでに外れている（[`INSERT INTO dead_letters(<consumer>)`](#直接投入) による直接投入分および Stream から期限・容量削除済みの分）本体外再投入イベントは、上流 Stream への `EMIT` を塞がないよう Stream の容量には数えず、`SEEK CONSUMER` を実行しても消えずに保持される。購読先 Stream 本体にまだある再投入イベントは、`SEEK CONSUMER` で待機に戻ると枠から外れる。
 * **テナントとトランザクション：** 対象と要る権限（対象の `REDRIVE` 権限、およびテナント非束縛認証情報で `TENANT KEY` 付き対象を操作するときはそのテナント型の `ANY TENANT`）は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。他の DML や `EMIT` と原子的に確定できる。トランザクションの上限を超える場合は `TX_TOO_LARGE` となり、`LIMIT` 付きで戻した件数が 0 になるまで繰り返す。
 * **配信の速さ：** 再投入に専用のレート制限は設けない。再投入したイベントの配信速度は、通常の配信と同じくワーカーのクレジットと `max_inflight_per_tenant` / `max_inflight` で制御する。
 * **CLI：** `osmia dlq redrive <consumer|queue> [--where <条件>] [--dry-run]` で、対象件数の内訳を確認し、`LIMIT` 付きで分割しながら安全に再投入できる。

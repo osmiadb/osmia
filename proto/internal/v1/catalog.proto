@@ -281,6 +281,13 @@ message QueueDescriptor {
   bool paused = 17;
   // Skip: as paused.
   sfixed64 paused_at_micros = 18;
+  // The most bytes of events that the DLQ keeps for one tenant on one
+  // shard.
+  //
+  // Skip: as paused.
+  bool has_dead_letter_max_size_per_tenant = 19;
+  // Skip: as paused.
+  uint64 dead_letter_max_size_per_tenant_bytes = 20;
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -343,6 +350,13 @@ message ConsumerDescriptor {
   bool paused = 18;
   // Skip: as max_inflight.
   sfixed64 paused_at_micros = 19;
+  // The most bytes of events that the DLQ keeps for one tenant on one
+  // shard.
+  //
+  // Skip: as max_inflight.
+  bool has_dead_letter_max_size_per_tenant = 20;
+  // Skip: as max_inflight.
+  uint64 dead_letter_max_size_per_tenant_bytes = 21;
 }
 
 // ScheduleDescriptor is the definition of a Schedule. A limit that the

@@ -3,6 +3,8 @@ package keyspace
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
+	"math/bits"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -124,8 +126,8 @@ const (
 
 // The sizes of the fixed values of the keys of the kind consumer_state.
 const (
-	consumerShardMetaValueSize   = 8 + 1 + 8*8
-	consumerTenantStatsValueSize = 9*8 + 2*consumerBandCountsSize + 6*8 + 2
+	consumerShardMetaValueSize   = 8 + 1 + 10*8
+	consumerTenantStatsValueSize = 10*8 + 2*consumerBandCountsSize + 6*8 + 2
 	consumerBandCountsSize       = 5*8 + 8
 	consumerTimeValueSize        = 8
 	consumerCountValueSize       = 8
@@ -992,9 +994,20 @@ type ConsumerShardMeta struct {
 	ShardDLQCount uint64
 	ShardDLQBytes uint64
 	// ShardOutOfStreamBytes is the sum of the sizes of the events of the
-	// shard in the band out of the Stream, which count in the
-	// dead_letter_max_size of the Consumer with the DLQ.
-	ShardOutOfStreamBytes uint64
+	// shard in the band out of the Stream, and ShardInStreamRedrivenBytes
+	// the sum of the sizes of the events of the shard that came back from
+	// the DLQ while the Stream had them and are not settled. Both count in
+	// the dead_letter_max_size of a Consumer with the DLQ (HeldBytes). A
+	// Queue has no events of the first kind, and counts none of the second,
+	// which count in its own size limits.
+	ShardOutOfStreamBytes      uint64
+	ShardInStreamRedrivenBytes uint64
+	// ConvergedPerTenantBytes is a bound of the bytes that each tenant of
+	// the shard holds in the DLQ (ConsumerTenantStats.HeldBytes), with
+	// math.MaxUint64 when nothing bounds them: when it is at most the
+	// dead_letter_max_size_per_tenant of the Consumer, no tenant holds more
+	// than that limit.
+	ConvergedPerTenantBytes uint64
 	// DroppedUnconsumedCount is the number of the events that the limits of
 	// the Stream removed before the Consumer finished them, and
 	// DLQDroppedCount the number of the events that the limits of the DLQ
@@ -1004,6 +1017,26 @@ type ConsumerShardMeta struct {
 	// RedrivenCount is the number of the events that REDRIVE moved back
 	// from the DLQ.
 	RedrivenCount uint64
+}
+
+// HeldBytes returns the bytes that the DLQ of a Consumer with the state m
+// on the shard holds, which its dead_letter_max_size bounds: the events in
+// the DLQ, the events that came back from it while the Stream had them, and
+// the events of the band out of the Stream. It is math.MaxUint64 when the
+// sum does not fit.
+func (m ConsumerShardMeta) HeldBytes() uint64 {
+	return heldBytes(m.ShardDLQBytes, m.ShardInStreamRedrivenBytes, m.ShardOutOfStreamBytes)
+}
+
+// heldBytes returns the sum of the bytes of the three kinds of events that a
+// DLQ holds, or math.MaxUint64 when it does not fit.
+func heldBytes(dlq, redriven, out uint64) uint64 {
+	n, c1 := bits.Add64(dlq, redriven, 0)
+	n, c2 := bits.Add64(n, out, 0)
+	if c1|c2 != 0 {
+		return math.MaxUint64
+	}
+	return n
 }
 
 // Takes reports whether a Consumer of a Stream with the state m on the
@@ -1033,7 +1066,7 @@ func EncodeConsumerShardMeta(m ConsumerShardMeta) []byte {
 	v = append(v, flags)
 	for _, n := range []uint64{
 		m.ShardDeliveringCount, m.ShardInProcessCount, m.ShardDLQCount, m.ShardDLQBytes, m.ShardOutOfStreamBytes,
-		m.DroppedUnconsumedCount, m.DLQDroppedCount, m.RedrivenCount,
+		m.DroppedUnconsumedCount, m.DLQDroppedCount, m.RedrivenCount, m.ShardInStreamRedrivenBytes, m.ConvergedPerTenantBytes,
 	} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
@@ -1053,7 +1086,7 @@ func DecodeConsumerShardMeta(value []byte) (ConsumerShardMeta, error) {
 	m := ConsumerShardMeta{
 		StartVisibleAt: decodeTime(value), LatestMode: flags&consumerLatestModeFlag != 0, BackfillDone: flags&consumerBackfillDoneFlag != 0,
 		ShardDeliveringCount: n(0), ShardInProcessCount: n(1), ShardDLQCount: n(2), ShardDLQBytes: n(3), ShardOutOfStreamBytes: n(4),
-		DroppedUnconsumedCount: n(5), DLQDroppedCount: n(6), RedrivenCount: n(7),
+		DroppedUnconsumedCount: n(5), DLQDroppedCount: n(6), RedrivenCount: n(7), ShardInStreamRedrivenBytes: n(8), ConvergedPerTenantBytes: n(9),
 	}
 	if m.ShardDeliveringCount > m.ShardInProcessCount {
 		return ConsumerShardMeta{}, fmt.Errorf("decode the state of a Consumer on a shard: %d events in delivery, more than the %d events in process", m.ShardDeliveringCount, m.ShardInProcessCount)
@@ -1136,8 +1169,11 @@ type ConsumerTenantStats struct {
 	InStream    ConsumerBandCounts
 	OutOfStream ConsumerBandCounts
 	// OutOfStreamBytes is the sum of the sizes of the events in the band out
-	// of the Stream.
-	OutOfStreamBytes uint64
+	// of the Stream, and InStreamRedrivenBytes the sum of the sizes of the
+	// events of a Consumer that came back from the DLQ while the Stream had
+	// them and are not settled.
+	OutOfStreamBytes      uint64
+	InStreamRedrivenBytes uint64
 	// DLQCount is the number of the events in the DLQ, and DLQBytes the sum
 	// of their sizes.
 	DLQCount uint64
@@ -1179,6 +1215,13 @@ type ConsumerTenantStats struct {
 	SeekBackfillAt    int64
 	SeekBackfillSeq   uint64
 	SeekBackfillUntil int64
+}
+
+// HeldBytes returns the bytes that the DLQ of the tenant with the counts s
+// holds, which its dead_letter_max_size_per_tenant bounds, as
+// ConsumerShardMeta.HeldBytes counts them on the shard.
+func (s ConsumerTenantStats) HeldBytes() uint64 {
+	return heldBytes(s.DLQBytes, s.InStreamRedrivenBytes, s.OutOfStreamBytes)
 }
 
 // Band returns the counts of the band b of s.
@@ -1288,7 +1331,7 @@ const consumerSeekBackfillFlag byte = 1 << 0
 // Consumer for a tenant.
 func EncodeConsumerTenantStats(s ConsumerTenantStats) []byte {
 	v := make([]byte, 0, consumerTenantStatsValueSize)
-	for _, n := range []uint64{s.SeekEpoch, s.OutOfStreamBytes, s.DLQCount, s.DLQBytes, s.HeldCount, s.MinHeldPos, s.NextEnqueueSeq, s.SeekFloorSeq, s.SeekBackfillSeq} {
+	for _, n := range []uint64{s.SeekEpoch, s.OutOfStreamBytes, s.DLQCount, s.DLQBytes, s.HeldCount, s.MinHeldPos, s.NextEnqueueSeq, s.SeekFloorSeq, s.SeekBackfillSeq, s.InStreamRedrivenBytes} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
 	v = appendBandCounts(appendBandCounts(v, s.InStream), s.OutOfStream)
@@ -1309,7 +1352,7 @@ func DecodeConsumerTenantStats(value []byte) (ConsumerTenantStats, error) {
 		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the value has %d bytes, want %d", len(value), consumerTenantStatsValueSize)
 	}
 	n := func(i int) uint64 { return binary.BigEndian.Uint64(value[8*i:]) }
-	bands := value[9*8:]
+	bands := value[10*8:]
 	times := bands[2*consumerBandCountsSize:]
 	at := func(i int) int64 { return decodeTime(times[8*i:]) }
 	floor, flags := ConsumerSeekFloor(times[48]), times[49]
@@ -1321,7 +1364,7 @@ func DecodeConsumerTenantStats(value []byte) (ConsumerTenantStats, error) {
 	}
 	return ConsumerTenantStats{
 		SeekEpoch: n(0), OutOfStreamBytes: n(1), DLQCount: n(2), DLQBytes: n(3), HeldCount: n(4), MinHeldPos: n(5), NextEnqueueSeq: n(6),
-		SeekFloorSeq: n(7), SeekBackfillSeq: n(8),
+		SeekFloorSeq: n(7), SeekBackfillSeq: n(8), InStreamRedrivenBytes: n(9),
 		InStream: decodeBandCounts(bands), OutOfStream: decodeBandCounts(bands[consumerBandCountsSize:]),
 		OldestDLQAt: at(0), LastQueuedAt: at(1), SeekFloorAt: at(2), SeekBackfillAt: at(3), SeekBackfillUntil: at(4), WaitDueAt: at(5),
 		SeekFloor: floor, HasSeekBackfill: flags&consumerSeekBackfillFlag != 0,

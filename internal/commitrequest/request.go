@@ -426,8 +426,10 @@ const (
 
 // ConsumerExpire runs the changes over time of the Consumer Consumer of the
 // Stream Stream on the shard: the deliveries whose ack_wait passed wait for
-// a redelivery or move to the DLQ, and the events of the DLQ that are older
-// than its dead_letter_max_age leave it. One entry changes at most
+// a redelivery or move to the DLQ, the events of the DLQ that are older
+// than its dead_letter_max_age leave it, and the oldest events of the DLQ
+// leave it for dead_letter_max_size_per_tenant and dead_letter_max_size,
+// after an ALTER that lowered one of them. One entry changes at most
 // MaxExpiredEvents events, and the answer has More when more are due. A
 // request of ConsumerExpire has no other operation, and makes no entry when
 // nothing is due.
@@ -470,8 +472,9 @@ type DeadLetter struct {
 // The transaction read the DLQ where the events are, so a commit after its
 // snapshot that changed them is a conflict. Only an earlier operation of
 // the same request can remove an event from the DLQ before the
-// ConsumerRedrive: a move to the DLQ whose dead_letter_max_size deletes the
-// oldest events. The ConsumerRedrive skips such an event.
+// ConsumerRedrive: a move to the DLQ whose dead_letter_max_size_per_tenant
+// or dead_letter_max_size deletes the oldest events. The ConsumerRedrive
+// skips such an event.
 type ConsumerRedrive struct {
 	Stream       logentry.StreamID
 	Consumer     uint64

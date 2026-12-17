@@ -189,6 +189,7 @@ var registry = []Entry{
 	{Name: BitmapOrderCpartGroupRead, GoIdent: "BitmapOrderCpartGroupRead", Kind: PortScene, Description: "CandidateTopK reads the values of the ORDER BY columns of a Row Group of a `.cpart` file"},
 	{Name: BitmapOrderCpartGroupSkipped, GoIdent: "BitmapOrderCpartGroupSkipped", Kind: PortScene, Description: "CandidateTopK skips a Row Group of a `.cpart` file that holds no candidate"},
 	{Name: BitmapOrderCpartGroupPruned, GoIdent: "BitmapOrderCpartGroupPruned", Kind: PortScene, Description: "CandidateTopK skips a Row Group of a `.cpart` file whose ZoneMap shows that no row comes before the boundary or the worst candidate of a full heap"},
+	{Name: BitmapOrderStreamPivot, GoIdent: "BitmapOrderStreamPivot", Kind: PortScene, Description: "a walk of the 0x00 entries of the first ORDER BY column over the candidates of WHERE pivots to CandidateTopK over the rest of the candidates after OrderStreamProbeLimit entries"},
 }
 
 // retired holds the names that entries of the registry had before, and that

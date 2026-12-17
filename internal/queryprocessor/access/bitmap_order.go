@@ -20,25 +20,24 @@ import (
 // columnar projection of the table:
 //
 //   - CandidateTopK, when WHERE narrows the candidates to a bitmap that has
-//     at most SmallCandidateLimit row IDs, or, with no condition that the
-//     caller checks on each row, to fewer than one in SparseOrderDenom of
-//     the row IDs that the tenant has used: it reads the value of each
-//     ORDER BY index of each candidate from its 0x01 entry, or from the
-//     .cpart files for the sealed candidates, keeps the first Want of them
-//     in a bounded heap, and reads the rows of those alone. It records the
-//     0x01 entries of the candidates as one reverse bitmap read of each
-//     index, and no 0x00 entry of <col>.
+//     at most SmallCandidateLimit row IDs, or fewer than one in
+//     SparseOrderDenom of the row IDs that the tenant has used: it reads the
+//     value of each ORDER BY index of each candidate from its 0x01 entry,
+//     through one cursor of each index that moves forward with the row IDs,
+//     or from the .cpart files for the sealed candidates, keeps the first
+//     Want of them in a bounded heap, and reads the rows of those alone. It
+//     records the 0x01 entries of the candidates as one reverse bitmap read
+//     of each index, and no 0x00 entry of <col>.
 //   - ForwardOrderStream otherwise: it walks the 0x00 entries of <col> in the
 //     order of ORDER BY, one value of <col> at a time, and orders the rows
 //     of the value: by their primary keys from row_id_map when they are at
 //     most SmallCandidateLimit; by CandidateTopK on the primary key when
-//     they are more, the caller takes at most Want rows and checks no
-//     condition on each row, and they are fewer than one in
-//     SparseOrderDenom of the row IDs that the tenant has used; by a walk
-//     of table_row in the order of the primary key when they are more in
-//     other cases; or, with ThenBy, by CandidateTopK over the rows of the
-//     value. So a page walks the whole table for the rows of a value only
-//     when they are one in SparseOrderDenom of its row IDs or more. The
+//     they are more, the caller takes at most Want rows, and they are fewer
+//     than one in SparseOrderDenom of the row IDs that the tenant has used;
+//     by a walk of table_row in the order of the primary key when they are
+//     more in other cases; or, with ThenBy, by CandidateTopK over the rows
+//     of the value. So a page walks the whole table for the rows of a value
+//     only when they are one in SparseOrderDenom of its row IDs or more. The
 //     choice reads one key, the row_id_counter of the table, so the .cpart
 //     files do not change it. A walk of table_row records the key of each
 //     row of the value that it visits, and no other row: the 0x00 entries
@@ -52,6 +51,24 @@ import (
 //     caller could not resume after such a row, whose primary key holds the
 //     other value.
 //
+// A walk over the candidates of WHERE, for a caller that takes at most Want
+// rows, pivots to CandidateTopK once it read OrderStreamProbeLimit 0x00
+// entries of <col>: at the end of the value of <col> that it read last, it
+// passes the candidates that it did not read by CandidateTopK. It records
+// the span of the 0x00 entries that it read up to that value, and the 0x01
+// entries of the other candidates as one reverse bitmap read of each index.
+// It pivots only when that read fits what the transaction can still record,
+// and goes on with the walk otherwise. The pivot bounds the 0x00 entries
+// that a page reads before it finds its rows, which values of <col> with no
+// candidate would make as many as the values of the table.
+//
+// A caller that checks a condition on each row can drop the candidates
+// that one selection of CandidateTopK kept. Each selection after the first
+// then reads the candidates again, and keeps twice as many as the one
+// before, up to what the working memory of the statement can hold: the
+// scan reads the candidates a number of times that grows with the
+// logarithm of the rows that the caller drops.
+//
 // Every row that the scan passes, and every row of the value of <col> that
 // a walk of table_row visits, counts its bytes toward ScanLimit. The scan
 // stops past ScanLimit after one such unit, and the caller resumes after
@@ -64,9 +81,15 @@ import (
 // heap that orders the rows of one value of <col> by the primary key alone
 // holds the primary key of each candidate, and counts its bytes. The
 // .cpart files can skip a Row Group whose values on the first column that
-// the heap orders by cannot come before the last entry of a full heap only
-// when every such value has a fixed width, so the scan charges the same
-// sizes with or without the files.
+// the heap orders by cannot come before the last entry of a full heap, and
+// a row of the files whose value comes after that entry, only when every
+// such value has a fixed width, so the scan charges the same sizes with or
+// without the files. A row of the files whose value comes before the last
+// candidate of the selection before is skipped with any width: no
+// selection charges it. The files compare these values as they hold them,
+// before the scan encodes them, and read no chunk of the primary keys and
+// the sizes of the rows, and no chunk of the Row IDs of rows with
+// consecutive Row IDs.
 
 // SparseOrderDenom is the share of the row IDs that the tenant has used,
 // as one in SparseOrderDenom, below which the candidates of WHERE take

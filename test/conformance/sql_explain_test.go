@@ -103,6 +103,10 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM lines WHERE n = 1 AND order_id > 1", want: rows(readOf("lines", "order_id"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IN (1, 2) AND n BETWEEN 1 AND $p1 AND sku = 'pen'", params: []*osmiav1.Value{i(2)}, want: rows(readOf("lines", "order_id", "n"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IS NULL AND n IN (1)", want: rows(readOf("lines", "order_id", "n"))},
+				// A tuple of the columns of a key, in any order, narrows
+				// them together.
+				{sql: "EXPLAIN SELECT * FROM lines WHERE (n, order_id) IN ((1, 1), (1, 2))", want: rows(readOf("lines", "order_id", "n"))},
+				{sql: "EXPLAIN SELECT * FROM lines WHERE (order_id, sku) IN ((1, 'a'))", want: rows(readOf("lines"))},
 				// A statement reads its tables in the order of the text, and
 				// the range of a subquery reads the row of the query around
 				// it.
@@ -111,12 +115,18 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id")),
 				},
 				{
+					// Each EXISTS is a semi-join, with two reads of its
+					// table: the rows of one key, and the keys of every
+					// row, which it can pull back.
 					sql:  "EXPLAIN SELECT l.n FROM lines AS l WHERE l.order_id IN (1, 2) AND l.n = 1 AND EXISTS (SELECT 1 FROM orders AS o WHERE o.id = l.order_id) AND EXISTS (SELECT 1 FROM skus AS s WHERE s.sku = l.sku)",
-					want: rows(readAs("l", "lines", "order_id", "n"), readAs("o", "orders", "id"), readAs("s", "skus", "sku")),
+					want: rows(readAs("l", "lines", "order_id", "n"), readAs("o", "orders", "id"), readAs("o", "orders"), readAs("s", "skus", "sku"), readAs("s", "skus")),
 				},
 				{
+					// The IN is a semi-join, with two reads of orders: the
+					// rows of its query, and the rows of one key, which it
+					// can probe lazily.
 					sql:  "EXPLAIN SELECT l.n FROM lines AS l WHERE l.order_id IN (SELECT o.id FROM orders AS o WHERE o.id = 2)",
-					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id")),
+					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id"), readAs("o", "orders", "id")),
 				},
 				{
 					sql:  "EXPLAIN SELECT o.id FROM orders AS o WHERE o.id = 2 AND EXISTS (SELECT 1 FROM orders AS p WHERE p.id > o.id)",

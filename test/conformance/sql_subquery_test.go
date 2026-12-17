@@ -449,3 +449,158 @@ func TestNotInAnEmptySubqueryKeepsTheRowsWhosePathIsNull(t *testing.T) {
 		},
 	})
 }
+
+// A tuple on the left of IN compares with each tuple of a list, and with
+// each row of a query of as many columns, as AND compares the values at each
+// place: a tuple of a NULL is UNKNOWN only when the other places are equal.
+// So (5, 9) NOT IN ((1, NULL)) is TRUE, and (1, 9) NOT IN ((1, NULL)) is
+// UNKNOWN. A tuple of 256 values runs, and one of 257 fails with
+// INVALID_VALUE. A tuple elsewhere, an element of the list that is no tuple,
+// and a tuple or a query of another size fail with INVALID_REQUEST, and
+// values of two types at one place with TYPE_MISMATCH.
+func TestATupleInComparesEachPlaceAsAndDoes(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			orderTables(t, cl)
+			i, b, null := int64Value, boolValue, nullValue()
+			v := cols("v", "Nullable(BOOL)")
+			for _, q := range []struct {
+				sql     string
+				columns []*osmiav1.Column
+				want    []*osmiav1.Row
+			}{
+				{"SELECT (5, 9) NOT IN ((1, NULL)) AS v", v, []*osmiav1.Row{values(b(true))}},
+				{"SELECT (1, 9) NOT IN ((1, NULL)) AS v", v, []*osmiav1.Row{values(null)}},
+				{"SELECT (1, 9) IN ((1, NULL), (1, 9)) AS v", v, []*osmiav1.Row{values(b(true))}},
+				{"SELECT (NULL, 9) IN ((1, 8), (2, 9)) AS v", v, []*osmiav1.Row{values(null)}},
+				{"SELECT (NULL, 9) IN ((1, 8), (2, 7)) AS v", v, []*osmiav1.Row{values(b(false))}},
+				{
+					sql:     "SELECT l.order_id, l.n FROM lines AS l WHERE (l.order_id, l.n) IN ((1, 2), (2, 1), (2, 2))",
+					columns: cols("order_id", "INT64", "n", "INT64"),
+					want:    []*osmiav1.Row{values(i(1), i(2)), values(i(2), i(1))},
+				},
+				{
+					sql:     "SELECT l.order_id, l.n FROM lines AS l WHERE (l.n, l.sku) IN (SELECT m.n, m.sku FROM lines AS m WHERE m.order_id = 1)",
+					columns: cols("order_id", "INT64", "n", "INT64"),
+					want:    []*osmiav1.Row{values(i(1), i(1)), values(i(1), i(2)), values(i(2), i(1))},
+				},
+				{
+					sql:     "SELECT o.id, (o.id, 'x') IN (SELECT l.order_id, l.note FROM lines AS l) AS v FROM orders AS o",
+					columns: cols("id", "INT64", "v", "Nullable(BOOL)"),
+					want:    []*osmiav1.Row{values(i(1), b(true)), values(i(2), null), values(i(3), b(false))},
+				},
+				{
+					sql:     "SELECT o.id FROM orders AS o WHERE (o.id, 1) NOT IN (SELECT l.order_id, l.n FROM lines AS l)",
+					columns: cols("id", "INT64"),
+					want:    int64Rows(3),
+				},
+			} {
+				cl.checkBoth(t, q.sql, nil, q.columns, q.want, false)
+			}
+			tuple := func(n int) string {
+				parts := make([]string, n)
+				for k := range parts {
+					parts[k] = strconv.Itoa(k)
+				}
+				return "(" + strings.Join(parts, ", ") + ")"
+			}
+			cl.checkBoth(t, "SELECT "+tuple(256)+" IN ("+tuple(256)+") AS v", nil, cols("v", "BOOL"), []*osmiav1.Row{values(b(true))}, false)
+			tooLong := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
+			cl.fails(t, tooLong, sqlStep("SELECT "+tuple(257)+" IN ("+tuple(257)+") AS v"))
+			for _, sql := range []string{
+				"SELECT (1, 2) AS v",
+				"SELECT o.id FROM orders AS o WHERE (o.id, o.customer) = (1, 'ann')",
+				"SELECT o.id FROM orders AS o WHERE o.id IN ((1, 2))",
+				"SELECT o.id FROM orders AS o WHERE (o.id, o.customer) IN (1, 2)",
+				"SELECT o.id FROM orders AS o WHERE (o.id, o.customer) IN ((1, 'ann', 3))",
+				"SELECT o.id FROM orders AS o WHERE (o.id, o.customer) IN (SELECT l.order_id FROM lines AS l)",
+			} {
+				cl.fails(t, invalidRequest, sqlStep(sql))
+			}
+			for _, cs := range []struct{ sql, at string }{
+				{"SELECT o.id FROM orders AS o WHERE (o.id, o.customer) IN ((1, 2))", "2)"},
+				{"SELECT o.id FROM orders AS o WHERE (o.id, o.customer) IN (SELECT l.sku, l.n FROM lines AS l)", "o.id,"},
+			} {
+				at := strconv.Itoa(strings.LastIndex(cs.sql, cs.at))
+				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": at}}, sqlStep(cs.sql))
+			}
+		},
+	})
+}
+
+// A semi-join that probes lazily reads the inner rows of the key of each
+// row that it evaluates alone: a write of an inner row of a key that no row
+// of the statement gives does not conflict with it, also when the row holds
+// the other condition of the subquery, and a write of an inner row of a key
+// that a row gives does. A scan of one candidate row probes lazily, and so
+// does a scan whose subquery gives many more keys than LIMIT takes rows. The
+// rows are those of the condition either way.
+func TestALazySemiJoinConflictsOnTheKeysThatItProbes(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it holds a batch at a point of the path of a batch, and counts the metrics of BATCH_TX"),
+		run: func(t *testing.T, c combination) {
+			s, control := startControlledIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE orders (id INT64, flag INT64, PRIMARY KEY (id), INDEX (flag))"),
+				sqlStep("CREATE TABLE tags (id INT64, order_id INT64, tag INT64, PRIMARY KEY (id), INDEX (order_id), INDEX (tag))"),
+				sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
+			)
+			var orders, tags []string
+			for id := 1; id <= 10; id++ {
+				orders = append(orders, "("+strconv.Itoa(id)+", "+strconv.Itoa(id%5)+")")
+			}
+			for id := 1; id <= 2000; id++ {
+				tags = append(tags, "("+strconv.Itoa(id)+", "+strconv.Itoa(id)+", "+strconv.Itoa(id%7)+")")
+			}
+			cl.batch(t,
+				sqlStep("INSERT INTO orders (id, flag) VALUES "+strings.Join(orders, ", ")),
+				sqlStep("INSERT INTO tags (id, order_id, tag) VALUES "+strings.Join(tags, ", ")),
+			)
+			const (
+				// The orders 3 and 8 have flag 3, and the tags of the order
+				// 3 alone have the tag 3.
+				exists = "SELECT o.id FROM orders AS o WHERE o.flag = 3 AND EXISTS (SELECT 1 FROM tags AS t WHERE t.order_id = o.id AND t.tag = 3)"
+				in     = "SELECT o.id FROM orders AS o WHERE o.flag = 3 AND o.id IN (SELECT t.order_id FROM tags AS t WHERE t.tag = 3)"
+				// The tags give 2,000 keys, and LIMIT takes the order 1.
+				limit = "SELECT o.id FROM orders AS o WHERE o.id IN (SELECT t.order_id FROM tags AS t) ORDER BY o.id LIMIT 1"
+			)
+			want := batchTxCounts(t, s)
+			log := int64(0)
+			for _, cc := range []conflictCase{
+				{name: "EXISTS, and a tag 3 of an order that it did not probe", a: sqlBatch(exists), b: sqlBatch("INSERT INTO tags (id, order_id, tag) VALUES (5000, 9, 3)"), check: wantSelect(3)},
+				{name: "EXISTS, and a tag of the order that it probed", a: sqlBatch(exists), b: sqlBatch("INSERT INTO tags (id, order_id, tag) VALUES (5001, 3, 5)"), conflict: true, check: wantSelect(3)},
+				{name: "IN, and a tag 3 of an order that it did not probe", a: sqlBatch(in), b: sqlBatch("INSERT INTO tags (id, order_id, tag) VALUES (5002, 9, 3)"), check: wantSelect(3)},
+				{name: "IN, and a tag of the order that it probed", a: sqlBatch(in), b: sqlBatch("INSERT INTO tags (id, order_id, tag) VALUES (5004, 3, 6)"), conflict: true, check: wantSelect(3)},
+				{name: "IN with LIMIT, and a tag of an order after LIMIT", a: sqlBatch(limit), b: sqlBatch("DELETE FROM tags WHERE id = 7"), check: wantSelect(1)},
+				{name: "IN with LIMIT, and a tag of the order that it took", a: sqlBatch(limit), b: sqlBatch("INSERT INTO tags (id, order_id, tag) VALUES (5003, 1, 2)"), conflict: true, check: wantSelect(1)},
+			} {
+				log++
+				cc.a.Steps = append(cc.a.Steps, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
+				got, res := heldBatch(t, cl, control, cc.a, func() {
+					if got := cl.executeTx(t, cc.b); got.code != 0 {
+						t.Fatalf("%s: batch B = %v, want its results", cc.name, got)
+					}
+				})
+				t.Run(cc.name, func(t *testing.T) { cc.check(t, got, res) })
+				want.commits += 2
+				want.commitTimes += 2
+				if cc.conflict {
+					want.conflicts++
+				}
+				if got := batchTxCounts(t, s); got != want {
+					t.Fatalf("%s: the metrics of BATCH_TX are %+v, want %+v", cc.name, got, want)
+				}
+			}
+		},
+	})
+}

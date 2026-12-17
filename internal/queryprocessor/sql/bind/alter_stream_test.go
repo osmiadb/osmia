@@ -187,7 +187,7 @@ func TestRenameTableRenamesTheTargetOfTheLinksOfEvents(t *testing.T) {
 		if _, err := def.AddColumn("id", types.Of(types.Int64)); err != nil {
 			t.Fatal(err)
 		}
-		lid, err := def.AddLink("l", []catalog.ColumnID{1}, tbl.ID, catalog.PublicName, "t", false)
+		lid, err := def.AddLink(catalog.Link{Name: "l", Columns: []catalog.ColumnID{1}, TargetTable: tbl.ID, TargetSchema: catalog.PublicName, TargetName: "t", Enforced: false})
 		if err != nil {
 			t.Fatal(err)
 		}

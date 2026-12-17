@@ -522,6 +522,11 @@ func newIndexGen(r *rand.Rand, tenanted bool) *IndexGen {
 		uniques := []string{"u", "a, s", "s, a", "u, b"}
 		r.Shuffle(len(uniques), func(i, j int) { uniques[i], uniques[j] = uniques[j], uniques[i] })
 		tb.uniques = append([]string(nil), uniques[:1+r.IntN(2)]...)
+		// A table has one unique constraint on a set of columns, in either
+		// order.
+		if slices.Contains(tb.uniques, "a, s") {
+			tb.uniques = slices.DeleteFunc(tb.uniques, func(u string) bool { return u == "s, a" })
+		}
 		if ti == 0 && !slices.Contains(tb.uniques, "u") {
 			tb.uniques = append(tb.uniques, "u")
 		}

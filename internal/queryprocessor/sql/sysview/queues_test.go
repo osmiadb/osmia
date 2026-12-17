@@ -89,7 +89,7 @@ func TestTheViewsOfTheDefinitionsListTheStreamsAndTheQueues(t *testing.T) {
 			"'public' | 'TABLE' | 'accounts' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
 		}},
 		{systemviews.Links, []string{
-			"'public' | 'QUEUE' | 'jobs' | 'acct' | ['n'] | 'public' | 'accounts' | FALSE",
+			"'public' | 'QUEUE' | 'jobs' | 'acct' | ['n'] | 'public' | 'accounts' | FALSE | ['id']",
 		}},
 		{systemviews.Constraints, []string{
 			"'public' | 'QUEUE' | 'jobs' | 'positive' | 'CHECK' | [] | 'n > 0' | NULL",

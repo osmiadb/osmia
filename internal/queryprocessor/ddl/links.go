@@ -34,7 +34,7 @@ func linkTargets(tx Txn, kind catalog.ObjectKind, id catalog.ObjectID, links []c
 		if err != nil {
 			return err
 		}
-		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: kind, Table: id, Link: l.ID, TableName: name, LinkName: l.Name, Enforced: l.Enforced})
+		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: kind, Table: id, Link: l.ID, TableName: name, LinkName: l.Name, Enforced: l.Enforced, TargetUnique: l.TargetUnique})
 	}
 	return targets.put(tx)
 }
@@ -372,7 +372,7 @@ func RenameTableTypeUsers(tx Txn, def *catalog.Table, newFull string) error {
 // CheckTableLinkTypes verifies at the end of a DDL transaction that every
 // outgoing table-level LINK of tableID, a table, a Stream, or a Queue, and
 // every incoming LINK of a table, a Stream, or a Queue to a table, agrees on exact non-Nullable column types with
-// the target primary key. It fails with
+// the key of the target that it names. It fails with
 // DEPENDENTS_EXIST (objectType = "link", objectName = "<child>.<link>") if any
 // link is left mismatched.
 func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull string) error {
@@ -466,18 +466,20 @@ func checkEventLinkTypes(c catalog.Reader, kind catalog.ObjectKind, id catalog.O
 }
 
 // checkLinkTypesAgree checks that the link l of the child, an object of the
-// kind kind with the columns cols, has the types of the primary key of parent.
+// kind kind with the columns cols, has the types of the key of parent that it
+// names, without NULL.
 func checkLinkTypesAgree(kind catalog.ObjectKind, cols []catalog.Column, parent *catalog.Table, l catalog.Link, childFull string) error {
-	if len(l.Columns) != len(parent.PrimaryKey.Columns) {
+	key, found := parent.TargetKey(l.TargetUnique)
+	if !found || len(l.Columns) != len(key) {
 		return linkTypeMismatch(kind, childFull, l)
 	}
 	for i, colID := range l.Columns {
 		cpos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == colID })
-		ppos, pok := parent.ColumnIndex(parent.PrimaryKey.Columns[i])
+		ppos, pok := parent.ColumnIndex(key[i])
 		if cpos < 0 || !pok {
 			return linkTypeMismatch(kind, childFull, l)
 		}
-		if !cols[cpos].Type.NonNull().Identical(parent.Columns[ppos].Type) {
+		if !cols[cpos].Type.NonNull().Identical(parent.Columns[ppos].Type.NonNull()) {
 			return linkTypeMismatch(kind, childFull, l)
 		}
 	}
@@ -486,7 +488,7 @@ func checkLinkTypesAgree(kind catalog.ObjectKind, cols []catalog.Column, parent 
 
 func linkTypeMismatch(kind catalog.ObjectKind, childFull string, l catalog.Link) error {
 	//msgcheck:allow the message and the metadata hold the names of an object and a link, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the %s %s no longer matches the primary key column types of %s.%s; update the linked columns and target primary key together in the same DDL transaction", l.Name, kind, childFull, l.TargetSchema, l.TargetName),
+	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the %s %s no longer matches the types of the key columns of %s.%s; update the linked columns and the target key together in the same DDL transaction", l.Name, kind, childFull, l.TargetSchema, l.TargetName),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(childFull, l.Name)))

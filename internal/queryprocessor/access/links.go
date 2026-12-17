@@ -17,31 +17,39 @@ import (
 )
 
 // An ENFORCED table-level LINK keeps a referential relationship from one or
-// more constituent columns of a table to the primary key of a target table, in
-// the tenant of the row. The links hold at the end of each statement: whenever
-// all constituent columns of a link are non-NULL, their tuple names a row that
-// exists in the target table. A default LINK has no check, and bind gives a
-// written table only its ENFORCED links in Table.Links.
+// more constituent columns of a table to a key of a target table, in the
+// tenant of the row: its primary key, or one of its UNIQUE constraints. The
+// links hold at the end of each statement: whenever all constituent columns
+// of a link are non-NULL, their tuple names a row that exists in the target
+// table. A default LINK has no check, and bind gives a written table only its
+// ENFORCED links in Table.Links.
 //
 // A statement owes two kinds of checks, which Checks keeps until the end of
 // the statement and then runs on the state at that end:
 //
 //   - A row that a statement writes with all constituent columns of a link
 //     non-NULL, and that changed relative to the old row, needs the target row.
-//     The check reads the key of that row once per distinct target key. When
-//     the key holds no row, the statement fails with REFERENCE_VIOLATION.
-//   - A row of a target that a statement removes, or whose primary key it
-//     changes, takes its key away. When no row has the key at the end of the
-//     statement, the check verifies that no incoming LINK still points to it.
-//     When one does, the statement fails with DEPENDENTS_EXIST.
+//     The check reads the key of that row once per distinct target key: the
+//     key of the row for the primary key, and the span of the entries with
+//     the values of the tuple for a UNIQUE constraint. When the key holds no
+//     row, the statement fails with REFERENCE_VIOLATION.
+//   - A row of a target that a statement removes, or whose key it changes,
+//     takes its key away: the primary key of a row that it removes or moves,
+//     and the tuple of a UNIQUE constraint with no NULL that it removes or
+//     changes. A tuple with a NULL is the target of no row. When no row has
+//     the key at the end of the statement, the check verifies that no
+//     incoming LINK that names that key still points to it. When one does,
+//     the statement fails with DEPENDENTS_EXIST. So a statement that moves a
+//     tuple from one row to another, as a swap of two values in one UPDATE,
+//     takes nothing away.
 //
-// ApplyRow checks the target rows of a row at once instead, before it
-// writes the row, on the state with the rows that the statement wrote
-// before: a row of a statement with ON ROW ERROR SKIP that fails leaves no
-// write and no check behind.
+// ApplyRow checks the row at once instead, before it writes the row, on the
+// state with the rows that the statement wrote before: a row of a statement
+// with ON ROW ERROR SKIP that fails leaves no write and no check behind.
 //
-// Both reads are reads of the transaction, so concurrent conflicting writes
-// abort and retry.
+// The reads are reads of the transaction, so concurrent conflicting writes
+// abort and retry. Each read of the rows that point to a key has a source of
+// its link, which every row of the statement shares.
 
 // Checks holds the checks of the links that the changes of one statement
 // owe, from the calls of its Apply up to its Finish. The zero Checks owes
@@ -51,6 +59,7 @@ type Checks struct {
 	removed      []removedKey
 	// tableNamed and gone hold keys so that a statement checks each row once.
 	tableNamed, gone map[string]bool
+	sources          linkSources
 }
 
 // tableTargetCheck is the check of the target row referenced by a table-level
@@ -58,10 +67,48 @@ type Checks struct {
 type tableTargetCheck struct {
 	t      Table
 	target *catalog.TableTarget
-	key    []byte
+	key    targetKey
 	// row is the index of the first row of the statement that owes the
 	// check.
 	row int
+}
+
+// targetKey is where the target of a link holds the row that a tuple of a
+// link names: the key of the row when the link names the primary key, and
+// the span of the entries with the values of the tuple, which holds at most
+// one entry, when it names a UNIQUE constraint. end is nil for a key.
+type targetKey struct {
+	start, end []byte
+}
+
+// String returns a string that names k among the keys of one statement.
+func (k targetKey) String() string { return string(k.start) }
+
+// find reads k through tx with the source src, and reports whether a row is
+// there. It passes the bytes that it read through acct.
+func (k targetKey) find(tx Txn, acct *account.Statement, src catalog.ReadSource) (bool, error) {
+	if k.end == nil {
+		_, found, err := tx.Get(src, k.start)
+		if err != nil {
+			return false, err
+		}
+		return found, acct.Pass(len(k.start))
+	}
+	found := false
+	err := tx.Scan(src, k.start, k.end, func(key, _ []byte) error {
+		found = true
+		if err := acct.Pass(len(key)); err != nil {
+			return err
+		}
+		return errLinked
+	})
+	if err != nil && !errors.Is(err, errLinked) {
+		return false, err
+	}
+	if !found {
+		return false, acct.Pass(len(k.start))
+	}
+	return true, nil
 }
 
 // RowError is an error of a check that Finish runs after the last row of
@@ -77,12 +124,14 @@ func (e *RowError) Error() string { return e.Err.Error() }
 // Unwrap returns the error of the check.
 func (e *RowError) Unwrap() error { return e.Err }
 
-// removedKey is the key of a row of t that the statement took away: key,
-// with the tenant id of the row, the value of its tenant column, and the
-// values of its primary key columns.
+// removedKey is a key of a row of t that the statement took away: the key
+// unique, 0 for the primary key, where key is, with the tenant id of the row,
+// the value of its tenant column, and the values of the columns of the key in
+// their order.
 type removedKey struct {
 	t      Table
-	key    []byte
+	unique catalog.ConstraintID
+	key    targetKey
 	id     tenant.Key
 	tenant types.Value
 	values []types.Value
@@ -121,49 +170,120 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 		return err
 	}
 	for _, o := range targets {
-		dedup := string(o.key)
+		dedup := o.key.String()
 		if c.tableNamed[dedup] {
 			continue
 		}
-		if err := acct.Hold(len(o.key)); err != nil {
+		if err := acct.Hold(len(o.key.start) + len(o.key.end)); err != nil {
 			return err
 		}
 		c.tableNamed[dedup] = true
 		c.tableTargets = append(c.tableTargets, tableTargetCheck{t: t, target: o.target, key: o.key, row: ch.N})
 	}
-	if len(t.Links.TableIncoming) == 0 || !ch.moves() || c.gone[string(ch.Old.key)] {
-		return nil
-	}
-	id, err := rowTenant(t.Def, t.Name, ch.Old.Values)
+	taken, err := takenKeys(t, ch)
 	if err != nil {
 		return err
 	}
-	pkVals := make([]types.Value, len(t.Def.PrimaryKey.Columns))
-	for i, colID := range t.Def.PrimaryKey.Columns {
-		pos, found := t.Def.ColumnIndex(colID)
-		if !found {
-			return fmt.Errorf("the primary key of the table %d has a column that the table does not have", t.Def.ID)
+	for _, r := range taken {
+		dedup := r.key.String()
+		if c.gone[dedup] {
+			continue
 		}
-		pkVals[i] = ch.Old.Values[pos]
+		if err := acct.Hold(len(r.key.start) + len(r.key.end)); err != nil {
+			return err
+		}
+		c.gone[dedup] = true
+		c.removed = append(c.removed, r)
+	}
+	return nil
+}
+
+// takenKeys returns the keys that the change ch of a row of t takes away and
+// that a link of t.Links.TableIncoming names, once each: the primary key of
+// a row that ch removes or moves, and the tuple of a UNIQUE constraint with
+// no NULL in the old row that ch removes, or changes in the new row.
+func takenKeys(t Table, ch Change) ([]removedKey, error) {
+	if t.Links == nil || len(t.Links.TableIncoming) == 0 || ch.Old == nil {
+		return nil, nil
+	}
+	id, err := rowTenant(t.Def, t.Name, ch.Old.Values)
+	if err != nil {
+		return nil, err
+	}
+	sameTenant := false
+	if ch.New != nil {
+		newID, err := rowTenant(t.Def, t.Name, ch.New.Values)
+		if err != nil {
+			return nil, err
+		}
+		sameTenant = newID == id
 	}
 	var tenantVal types.Value
 	if t.Def.HasTenant() {
 		pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
 		tenantVal = ch.Old.Values[pos]
 	}
-	if err := acct.Hold(len(ch.Old.key)); err != nil {
-		return err
+	var out []removedKey
+	var seen []catalog.ConstraintID
+	for i := range t.Links.TableIncoming {
+		unique := t.Links.TableIncoming[i].Link.TargetUnique
+		if slices.Contains(seen, unique) {
+			continue
+		}
+		seen = append(seen, unique)
+		positions, found := t.Def.KeyPositions(unique)
+		if !found {
+			return nil, fmt.Errorf("a link that points to the table %d names the unique constraint %d, which the table does not have", t.Def.ID, unique)
+		}
+		vals := make([]types.Value, len(positions))
+		hasNull, same := false, ch.New != nil && sameTenant
+		for j, pos := range positions {
+			vals[j] = ch.Old.Values[pos]
+			if vals[j].IsNull() {
+				hasNull = true
+			}
+			if same && (ch.New.Values[pos].IsNull() || !types.Equal(ch.New.Values[pos], vals[j])) {
+				same = false
+			}
+		}
+		var key targetKey
+		switch {
+		case unique == 0:
+			if !ch.moves() {
+				continue
+			}
+			key = targetKey{start: ch.Old.key}
+		case hasNull || same:
+			continue
+		default:
+			span, err := uniqueTupleSpan(t.Def, unique, id, vals)
+			if err != nil {
+				return nil, err
+			}
+			key = targetKey{start: span.Start, end: span.End}
+		}
+		out = append(out, removedKey{t: t, unique: unique, key: key, id: id, tenant: tenantVal, values: vals})
 	}
-	c.gone[string(ch.Old.key)] = true
-	c.removed = append(c.removed, removedKey{t: t, key: ch.Old.key, id: id, tenant: tenantVal, values: pkVals})
-	return nil
+	return out, nil
+}
+
+// uniqueTupleSpan returns the span of the entries of the UNIQUE constraint
+// unique of def with the non-NULL values vals, in the tenant id.
+func uniqueTupleSpan(def *catalog.Table, unique catalog.ConstraintID, id tenant.Key, vals []types.Value) (keyspace.Span, error) {
+	e, err := (Table{TableRef: catalog.TableRef{Def: def}, Tenant: id}).entryKeysOf(catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(unique)})
+	if err != nil {
+		return keyspace.Span{}, err
+	}
+	return e.span(vals)
 }
 
 // ownedTarget is the target row that a row names through an ENFORCED
-// table-level LINK: the link, and the key of the row.
+// table-level LINK: the link, where the target holds the row, and the values
+// of the constituent columns.
 type ownedTarget struct {
 	target *catalog.TableTarget
-	key    []byte
+	key    targetKey
+	vals   []types.Value
 }
 
 // ownedTargets returns the target rows that the change ch of a row of t
@@ -208,30 +328,29 @@ func ownedTargets(t Table, ch Change) ([]ownedTarget, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ownedTarget{target: target, key: key})
+		out = append(out, ownedTarget{target: target, key: key, vals: vals})
 	}
 	return out, nil
 }
 
 // checkTargetsNow checks the target rows that the change ch of a row of t
 // owes, as Finish does, on the state of the transaction before ch writes
-// its row. A target that is the new row of ch itself holds. It fails with
-// REFERENCE_VIOLATION when a target does not exist. The read of the key of
-// a target is a read of the transaction, with the target as its source.
+// its row. A target that is the new row of ch itself holds: a row whose key
+// is the key of the row, or whose tuple of the UNIQUE constraint is the
+// tuple of the link. It fails with REFERENCE_VIOLATION when a target does
+// not exist. The read of the key of a target is a read of the transaction,
+// with the target as its source.
 func checkTargetsNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
 	targets, err := ownedTargets(t, ch)
 	if err != nil {
 		return err
 	}
 	for _, o := range targets {
-		if o.target.Def.ID == t.Def.ID && bytes.Equal(o.key, ch.New.key) {
+		if o.target.Def.ID == t.Def.ID && ownsTuple(t.Def, o.target.Link.TargetUnique, ch.New, o) {
 			continue
 		}
-		_, found, err := tx.Get(o.target, o.key)
+		found, err := o.key.find(tx, acct, o.target)
 		if err != nil {
-			return err
-		}
-		if err := acct.Pass(len(o.key)); err != nil {
 			return err
 		}
 		if !found {
@@ -241,17 +360,42 @@ func checkTargetsNow(tx Txn, acct *account.Statement, t Table, ch Change) error 
 	return nil
 }
 
-// tableTargetKey returns the key of the target row of a table-level LINK whose
-// constituent columns have the non-NULL values vals, in tenant id.
-func tableTargetKey(target catalog.TableTarget, id tenant.Key, vals []types.Value) ([]byte, error) {
+// ownsTuple reports whether row, a row of def, is the row that o names in
+// def: its key is the key of o for the primary key, and the values of the
+// columns of the UNIQUE constraint unique are the values of o otherwise.
+func ownsTuple(def *catalog.Table, unique catalog.ConstraintID, row *Row, o ownedTarget) bool {
+	if unique == 0 {
+		return bytes.Equal(o.key.start, row.key)
+	}
+	key, found := def.KeyPositions(unique)
+	if !found {
+		return false
+	}
+	for i, pos := range key {
+		if v := row.Values[pos]; v.IsNull() || !types.Equal(v, o.vals[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// tableTargetKey returns where the target of a table-level LINK holds the row
+// that the non-NULL values vals of its constituent columns name, in tenant
+// id.
+func tableTargetKey(target catalog.TableTarget, id tenant.Key, vals []types.Value) (targetKey, error) {
+	if target.Link.TargetUnique != 0 {
+		span, err := uniqueTupleSpan(target.Def, target.Link.TargetUnique, id, vals)
+		return targetKey{start: span.Start, end: span.End}, err
+	}
 	kt := keyspace.NoTenant()
 	if target.Def.HasTenant() {
 		var err error
 		if kt, err = keyTenant(target.Def, id); err != nil {
-			return nil, err
+			return targetKey{}, err
 		}
 	}
-	return rowKey(target.Def, kt, vals)
+	key, err := rowKey(target.Def, kt, vals)
+	return targetKey{start: key}, err
 }
 
 // Finish runs the checks that c keeps, on the state at the end of the
@@ -260,15 +404,11 @@ func tableTargetKey(target catalog.TableTarget, id tenant.Key, vals []types.Valu
 // each key that it reads through acct. The read of the key of a target has
 // the target as its source, and the read of the rows that point to a key
 // has the link. The read of a key that the statement took away has the
-// primary key of its table: a row that a later commit puts at the key
-// meets it.
+// key of its table: a row that a later commit puts at the key meets it.
 func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 	for _, ch := range c.tableTargets {
-		_, found, err := tx.Get(ch.target, ch.key)
+		found, err := ch.key.find(tx, acct, ch.target)
 		if err != nil {
-			return err
-		}
-		if err := acct.Pass(len(ch.key)); err != nil {
 			return err
 		}
 		if !found {
@@ -276,23 +416,115 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 		}
 	}
 	for _, r := range c.removed {
-		_, found, err := tx.Get(keyOf(r.t, catalog.Key{Kind: catalog.PrimaryKeyKind}), r.key)
-		if err != nil {
+		if err := c.sources.checkTaken(tx, acct, r, nil); err != nil {
 			return err
-		}
-		if err := acct.Pass(len(r.key)); err != nil {
-			return err
-		}
-		if found {
-			continue
-		}
-		for i := range r.t.Links.TableIncoming {
-			if err := checkNoTableLink(tx, acct, r, &r.t.Links.TableIncoming[i]); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
+}
+
+// checkTaken fails with DEPENDENTS_EXIST when no row of r.t holds the key
+// that r took away, and a row of a link that names that key points to it.
+// skip is nil after the writes of the statement. Before the write of a
+// change that ApplyRow checks, skip is the old row of the change, the one
+// row that holds the key: the check reads no holder of the key then, and a
+// row of the link whose key is skip.key is out of it.
+func (s *linkSources) checkTaken(tx Txn, acct *account.Statement, r removedKey, skip *Row) error {
+	if skip == nil {
+		k := catalog.Key{Kind: catalog.PrimaryKeyKind}
+		if r.unique != 0 {
+			k = catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(r.unique)}
+		}
+		found, err := r.key.find(tx, acct, keyOf(r.t, k))
+		if err != nil || found {
+			return err
+		}
+	}
+	for i := range r.t.Links.TableIncoming {
+		in := &r.t.Links.TableIncoming[i]
+		if in.Link.TargetUnique != r.unique {
+			continue
+		}
+		if err := s.checkNoTableLink(tx, acct, r, in, skip); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkTakenNow checks, as ApplyRow does, the keys that the change ch of a
+// row of t takes away, before ch writes its row: ch keeps the primary key of
+// its row, and can change the tuple of a UNIQUE constraint. The old row of ch
+// is out of the reads of the rows that point to a key, as the new row
+// replaces it, and the new row fails the check when it points to a key that
+// ch takes away from it.
+func checkTakenNow(tx Txn, acct *account.Statement, t Table, ch Change) error {
+	taken, err := takenKeys(t, ch)
+	if err != nil {
+		return err
+	}
+	var s linkSources
+	for _, r := range taken {
+		for i := range t.Links.TableIncoming {
+			in := &t.Links.TableIncoming[i]
+			if in.Link.TargetUnique != r.unique || in.Def.ID != t.Def.ID || ch.New == nil {
+				continue
+			}
+			if pointsTo(ch.New.Values, in, r) {
+				return tableLinkedRow(t.Name, *in)
+			}
+		}
+		if err := s.checkTaken(tx, acct, r, ch.Old); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pointsTo reports whether the row of the child of in with the values row
+// points to the key that r took away.
+func pointsTo(row []types.Value, in *catalog.TableIncoming, r removedKey) bool {
+	for i, pos := range in.Columns {
+		if row[pos].IsNull() || !types.Equal(row[pos], r.values[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// linkSources holds the sources of the reads of the rows that point to the
+// keys that one statement takes away, so that the reads of all its rows have
+// one source for each read name of each link, and their number does not grow
+// with the rows. The zero linkSources is empty.
+type linkSources struct {
+	m map[linkSourceKey]*tableIncomingSource
+}
+
+// linkSourceKey names a source of linkSources: the link in, and the read of
+// its check: the range of a prefix of the primary key of the child when
+// prefix, and otherwise the read by the column at the position pos of the
+// child, of the primary key when pk and of its index otherwise.
+type linkSourceKey struct {
+	in     *catalog.TableIncoming
+	prefix bool
+	pos    int
+	pk     bool
+}
+
+// source returns the source of k, which it makes at the first call.
+func (s *linkSources) source(k linkSourceKey) *tableIncomingSource {
+	if src, found := s.m[k]; found {
+		return src
+	}
+	if s.m == nil {
+		s.m = map[linkSourceKey]*tableIncomingSource{}
+	}
+	src := &tableIncomingSource{name: k.in.PKPrefixReadName()}
+	if !k.prefix {
+		src.name = k.in.ColumnReadName(k.pos, k.pk)
+	}
+	s.m[k] = src
+	return src
 }
 
 // checkNoTableLink fails with DEPENDENTS_EXIST when any row of child table in
@@ -307,9 +539,13 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 // prefix: with no such column, every row of the tenant. Otherwise, if one
 // constituent column is the child's sole primary-key column, it point-probes
 // that single row; else it intersects forward 0x00 bitmap chunks across the
-// other constituent columns in key_name order.
-func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming) error {
+// other constituent columns in key_name order. The row whose key is the key
+// of skip, when skip is a row of the child, does not count.
+func (s *linkSources) checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming, skip *Row) error {
 	def := in.Def
+	if skip != nil && def.ID != r.t.Def.ID {
+		skip = nil
+	}
 	kt := keyspace.NoTenant()
 	if def.HasTenant() {
 		var err error
@@ -327,10 +563,13 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		if err != nil {
 			return err
 		}
-		src := &tableIncomingSource{name: in.PKPrefixReadName()}
+		src := s.source(linkSourceKey{in: in, prefix: true})
 		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
+			}
+			if skip != nil && bytes.Equal(key, skip.key) {
+				return nil
 			}
 			return errLinked
 		})
@@ -348,7 +587,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 			if err != nil {
 				return err
 			}
-			src := &tableIncomingSource{name: in.ColumnReadName(in.Columns[idx], true)}
+			src := s.source(linkSourceKey{in: in, pos: in.Columns[idx], pk: true})
 			val, found, err := tx.Get(src, pkKey)
 			if err != nil {
 				return err
@@ -356,7 +595,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 			if err := acct.Pass(len(pkKey) + len(val)); err != nil {
 				return err
 			}
-			if !found {
+			if !found || skip != nil && bytes.Equal(pkKey, skip.key) {
 				return nil
 			}
 			row, err := (Table{TableRef: catalog.TableRef{Def: def, Name: in.Name}}).DecodeRow(pkKey, val)
@@ -390,7 +629,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		cols = append(cols, indexedCol{colName: col.Name, linkIdx: i, colPos: pos, ix: ix})
 	}
 	slices.SortFunc(cols, func(a, b indexedCol) int { return cmp.Compare(a.colName, b.colName) })
-	if len(cols) == 1 {
+	if len(cols) == 1 && skip == nil {
 		c := cols[0]
 		kv, err := keyValue(def.Columns[c.colPos].Type, r.values[c.linkIdx])
 		if err != nil {
@@ -400,7 +639,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		if err != nil {
 			return err
 		}
-		src := &tableIncomingSource{name: in.ColumnReadName(c.colPos, false)}
+		src := s.source(linkSourceKey{in: in, pos: c.colPos})
 		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
@@ -431,7 +670,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 			return err
 		}
 		cur := newTrackedBitmap(scope)
-		src := &tableIncomingSource{name: in.ColumnReadName(c.colPos, false)}
+		src := s.source(linkSourceKey{in: in, pos: c.colPos})
 		err = tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
@@ -451,6 +690,9 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		}
 		if i == 0 {
 			acc = cur
+			if skip != nil {
+				acc.bm.Remove(skip.rowID)
+			}
 		} else {
 			acc.bm.And(cur.bm)
 			cur.release()
@@ -469,7 +711,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 }
 
 // linkPrefixSpan returns the span of the rows of the child table def of in, in
-// the tenant kt, that point to the row r removed when in.Link is covered by
+// the tenant kt, that point to the key r removed when in.Link is covered by
 // the primary key of def: the prefix of the primary key of LinkKeyPrefix,
 // with the value of the tenant column of r where that prefix has the tenant
 // column.
@@ -516,11 +758,11 @@ func tableReferenceViolation(ch tableTargetCheck) error {
 }
 
 // tableLinkedRow returns the DEPENDENTS_EXIST error when removing a parent row
-// or changing its primary key while a child row still references it via in.
+// or changing its key while a child row still references it via in.
 func tableLinkedRow(name string, in catalog.TableIncoming) error {
 	link := catalog.LinkName(in.Name, in.Link.Name)
 	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the statement removes a row of the table %s, or changes its primary key, and the link %s of the table %s still points to the row; remove the rows that point to it first", name, in.Link.Name, in.Name),
+	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the statement removes a row of the table %s, or changes the key of the row that the link %s of the table %s names, and that link still points to the row; remove the rows that point to it first", name, in.Link.Name, in.Name),
 		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, link))

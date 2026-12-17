@@ -57,7 +57,7 @@ func snapshot(t *testing.T) *sqlmodel.Catalog {
 	if err := tt.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	must(tt.AddLink("owner", []catalog.ColumnID{o}, idP, catalog.PublicName, "p", false))
+	must(tt.AddLink(catalog.Link{Name: "owner", Columns: []catalog.ColumnID{o}, TargetTable: idP, TargetSchema: catalog.PublicName, TargetName: "p", Enforced: false}))
 	if err := c.PutTable("p", p); err != nil {
 		t.Fatal(err)
 	}

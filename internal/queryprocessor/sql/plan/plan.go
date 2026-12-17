@@ -527,7 +527,7 @@ func Reads(p Plan) []Read {
 }
 
 // pathRead returns the read of the path p, as EXPLAIN shows it: a read of
-// one key of the primary key of its target.
+// one key of the key of its target that its link names.
 func pathRead(p *bind.Path) Read {
 	return Read{ReadName: (*pathSource)(p).ReadName()}
 }
@@ -542,7 +542,7 @@ type pathSource bind.Path
 // ReadName returns the name of the read of the path, as EXPLAIN shows it.
 func (p *pathSource) ReadName() catalog.ReadName {
 	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
-	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(p.Target.Def, catalog.Key{Kind: catalog.PrimaryKeyKind}, len(p.Target.Def.PrimaryKey.Columns))
+	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(p.Target.Def, p.Key, -1)
 	return n
 }
 

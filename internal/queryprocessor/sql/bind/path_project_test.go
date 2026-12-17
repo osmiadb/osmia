@@ -112,7 +112,7 @@ func newLinkTestCatalog(t *testing.T) linkTestCatalog {
 	_, _ = milestones.AddColumn("tags", strArr)
 	_, _ = milestones.AddColumn("counts", strMap)
 	_ = milestones.SetPrimaryKey("_pkey", []catalog.ColumnID{mProj, mNo})
-	_, _ = milestones.AddLink("project", []catalog.ColumnID{mProj}, projects.ID, catalog.PublicName, "projects", true)
+	_, _ = milestones.AddLink(catalog.Link{Name: "project", Columns: []catalog.ColumnID{mProj}, TargetTable: projects.ID, TargetSchema: catalog.PublicName, TargetName: "projects", Enforced: true})
 
 	// public.tasks (id task_id, project_id project_id, milestone_no Nullable(INT64), meta Nullable(Struct(city STRING, addr Struct(zip STRING, code INT64))), body STRING,
 	//   PRIMARY KEY (id), LINK project (project_id) TO projects, LINK milestone (project_id, milestone_no) TO milestones)
@@ -123,8 +123,8 @@ func newLinkTestCatalog(t *testing.T) linkTestCatalog {
 	_, _ = tasks.AddColumn("meta", nullMetaSt)
 	_, _ = tasks.AddColumn("body", types.Of(types.String))
 	_ = tasks.SetPrimaryKey("_pkey", []catalog.ColumnID{tID})
-	_, _ = tasks.AddLink("project", []catalog.ColumnID{tProj}, projects.ID, catalog.PublicName, "projects", true)
-	_, _ = tasks.AddLink("milestone", []catalog.ColumnID{tProj, tMsNo}, milestones.ID, catalog.PublicName, "milestones", true)
+	_, _ = tasks.AddLink(catalog.Link{Name: "project", Columns: []catalog.ColumnID{tProj}, TargetTable: projects.ID, TargetSchema: catalog.PublicName, TargetName: "projects", Enforced: true})
+	_, _ = tasks.AddLink(catalog.Link{Name: "milestone", Columns: []catalog.ColumnID{tProj, tMsNo}, TargetTable: milestones.ID, TargetSchema: catalog.PublicName, TargetName: "milestones", Enforced: true})
 
 	// Shared and non-shared tables for SHARED link traversal access tests.
 	sharedBase := catalog.NewTable(13)
@@ -143,8 +143,8 @@ func newLinkTestCatalog(t *testing.T) linkTestCatalog {
 	smBase, _ := sharedMid.AddColumn("base_id", types.Of(types.Int64))
 	smSec, _ := sharedMid.AddColumn("sec_id", types.Of(types.Int64))
 	_ = sharedMid.SetPrimaryKey("_pkey", []catalog.ColumnID{smID})
-	_, _ = sharedMid.AddLink("base", []catalog.ColumnID{smBase}, sharedBase.ID, catalog.PublicName, "shared_base", true)
-	_, _ = sharedMid.AddLink("sec", []catalog.ColumnID{smSec}, nonShared.ID, catalog.PublicName, "non_shared", true)
+	_, _ = sharedMid.AddLink(catalog.Link{Name: "base", Columns: []catalog.ColumnID{smBase}, TargetTable: sharedBase.ID, TargetSchema: catalog.PublicName, TargetName: "shared_base", Enforced: true})
+	_, _ = sharedMid.AddLink(catalog.Link{Name: "sec", Columns: []catalog.ColumnID{smSec}, TargetTable: nonShared.ID, TargetSchema: catalog.PublicName, TargetName: "non_shared", Enforced: true})
 	sharedMid.Shared = true
 
 	cat := linkTestCatalog{

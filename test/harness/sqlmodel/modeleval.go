@@ -1089,10 +1089,11 @@ func (tx *Tx) doUpdate(qr *queryRun, w *writeBind, oc *syntax.OnConflict, old, e
 // row of the table of w, whose key is key, fails at once, as a statement
 // with ON ROW ERROR SKIP checks each row when it writes it, on the state of
 // tx: a new row at a key that a row holds, a value of a unique constraint
-// that another row of its tenant holds, and a link that names no row of its
-// target. The target can be the row itself. link is the name of the link
-// that the row breaks.
-func (tx *Tx) rowFails(w *writeBind, ch rowChange, key string) (Failures, string, error) {
+// that another row of its tenant holds, a link that names no row of its
+// target, and a key of the old row that a row still names after the change.
+// The target can be the row itself. link is the name of the link that the
+// row breaks.
+func (tx *Tx) rowFails(b *Bound, w *writeBind, ch rowChange, key string) (Failures, string, error) {
 	t := w.def
 	if ch.old == nil {
 		taken, err := tx.exists(t, key)
@@ -1126,15 +1127,12 @@ func (tx *Tx) rowFails(w *writeBind, ch rowChange, key string) (Failures, string
 		if !changed {
 			continue
 		}
-		if lr.link.TargetTable == t.ID {
-			tn, _ := RowTenant(t, ch.new)
-			ref, err := RefKey(t, tn, linkVals(ch.new, lr.pos))
-			if err != nil {
-				return 0, "", err
-			}
-			if ref == key {
-				continue
-			}
+		self, err := namesItself(t, lr, ch.new)
+		if err != nil {
+			return 0, "", err
+		}
+		if self {
+			continue
 		}
 		found, err := tx.named(w.rules.t, lr, ch.new)
 		if err != nil {
@@ -1142,6 +1140,12 @@ func (tx *Tx) rowFails(w *writeBind, ch rowChange, key string) (Failures, string
 		}
 		if !found {
 			return FailReference, lr.link.Name, nil
+		}
+	}
+	if ch.old != nil {
+		f, err := tx.dependents(b, t, ch.old, ch.new, true)
+		if err != nil || f != 0 {
+			return f, "", err
 		}
 	}
 	return 0, "", nil
@@ -1300,7 +1304,7 @@ func (tx *Tx) insertRowwise(qr *queryRun, s *syntax.Insert, n int) (*Result, err
 			}
 		}
 		if s.OnRowErrorSkip {
-			f, link, err := tx.rowFails(w, ch, key)
+			f, link, err := tx.rowFails(qr.b, w, ch, key)
 			if err != nil {
 				return nil, err
 			}
@@ -1417,33 +1421,12 @@ func (tx *Tx) applyRules(b *Bound, r *tableRules, changes []rowChange) (Failures
 				}
 			}
 		}
-		switch {
-		case ch.new == nil:
-			f, err := tx.dependents(b, t, ch.old)
+		if ch.old != nil {
+			f, err := tx.dependents(b, t, ch.old, ch.new, false)
 			if err != nil {
 				return 0, err
 			}
 			fails |= f
-		case ch.old != nil:
-			oldKey, err := RowKey(t, ch.old)
-			if err != nil {
-				return 0, err
-			}
-			newKey, err := RowKey(t, ch.new)
-			if err != nil {
-				return 0, err
-			}
-			still, err := tx.exists(t, oldKey)
-			if err != nil {
-				return 0, err
-			}
-			if oldKey != newKey && !still {
-				f, err := tx.dependents(b, t, ch.old)
-				if err != nil {
-					return 0, err
-				}
-				fails |= f
-			}
 		}
 	}
 	return fails, nil
@@ -1476,70 +1459,6 @@ func (tx *Tx) uniqueFails(r *tableRules) (Failures, error) {
 				return FailUnique, nil
 			}
 			seen[text] = true
-		}
-	}
-	return 0, nil
-}
-
-// named reports whether the link lr of the row row of t names a row of its
-// target, in the tenant of the row, on the state of tx.
-func (tx *Tx) named(t *catalog.Table, lr linkRule, row []Value) (bool, error) {
-	target, ok := tx.src.Def(lr.link.TargetTable)
-	if !ok {
-		return false, fmt.Errorf("%w: the state has no target %d of the link %s", ErrNoTable, lr.link.TargetTable, lr.link.Name)
-	}
-	tn, _ := RowTenant(t, row)
-	key, err := RefKey(target, tn, linkVals(row, lr.pos))
-	if err != nil {
-		return false, err
-	}
-	return tx.exists(target, key)
-}
-
-// dependents returns FailDependents when a link with ENFORCED of a table of
-// the catalog of b names the row old of t, which a statement deleted, in the
-// tenant of the row, on the state of tx.
-func (tx *Tx) dependents(b *Bound, t *catalog.Table, old []Value) (Failures, error) {
-	key, err := RowKey(t, old)
-	if err != nil {
-		return 0, err
-	}
-	tn, _ := RowTenant(t, old)
-	tables := b.cat.Tables()
-	for _, id := range slices.Sorted(maps.Keys(tables)) {
-		child := tables[id]
-		if _, ok := tx.src.Def(id); !ok {
-			continue
-		}
-		for _, lnk := range child.Links {
-			if lnk.TargetTable != t.ID || !lnk.Enforced {
-				continue
-			}
-			pos, err := positions(child, lnk.Columns, "the link "+lnk.Name)
-			if err != nil {
-				continue
-			}
-			rows, err := tx.view(child, "")
-			if err != nil {
-				return 0, err
-			}
-			for _, kr := range rows {
-				vals := linkVals(kr.Values, pos)
-				if slices.ContainsFunc(vals, func(v Value) bool { return v.IsNull() }) {
-					continue
-				}
-				ctn, _ := RowTenant(child, kr.Values)
-				if t.HasTenant() && ctn != tn {
-					continue
-				}
-				named, err := RefKey(t, ctn, vals)
-				if err != nil {
-					return 0, err
-				}
-				if named == key {
-					return FailDependents, nil
-				}
-			}
 		}
 	}
 	return 0, nil

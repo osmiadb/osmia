@@ -225,7 +225,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 * パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのオブジェクト（起点のテーブル・Stream・Queue・Consumer・DLQ と、たどる先のすべてのテーブル）の読み取り権限（`SELECT`、`REDRIVE`・`DELETE` の中では起点 DLQ の該当権限とたどり先テーブルの `SELECT`）が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
 * 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)）には、相手のテーブルの権限は要らない。検査はリンクの一部であり、ユニーク制約の検査が、その制約の一部であるのと同じである。
-* リンク（既定の `LINK` および `LINK ... ENFORCED`）を作るには、リンク元オブジェクト（テーブル・Stream・Queue）を作るか変える権限に加えて、対象のテーブルの名前空間の `ALTER` が要る。リンクは対象のテーブルの `DROP TABLE` と主キー列の非互換な型変更（`LINK ... ENFORCED` では行の `DELETE` と `TRUNCATE TABLE` も）を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、オブジェクトを変える文が、すでにこの権限を要る。
+* リンク（既定の `LINK` および `LINK ... ENFORCED`）を作るには、リンク元オブジェクト（テーブル・Stream・Queue）を作るか変える権限に加えて、対象のテーブルの名前空間の `ALTER` が要る。リンクは対象のテーブルの `DROP TABLE`、リンクが指すキーの列の非互換な型変更、およびリンクが指すユニーク制約の `DROP CONSTRAINT`（`LINK ... ENFORCED` では行の `DELETE`、リンクが指すユニーク制約の値を変える更新、および `TRUNCATE TABLE` も）を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、オブジェクトを変える文が、すでにこの権限を要る。
 * 行または列の `TTL` を宣言・変更するには、テーブルを作るか変える権限に加えて、期限の式がたどるすべてのテーブルの `SELECT` が要る。期限の式は、たどる先の値で行を消すか値を上書きするため、読めない値で行の寿命を決めさせないためである。宣言の後に行を書くユーザーには、たどる先の権限を求めない（[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)）。
 * 削除フック（`ON DELETE EMIT INTO`）を宣言するには（`CREATE TABLE` と `ALTER TABLE ... ADD ON DELETE`）、テーブルを作るか変える権限に加えて、宛先の Queue または Stream の `EMIT` が要る。宣言の後に行を削除するユーザーには、テーブルの `DELETE` だけを求め、宛先の `EMIT` を求めない（[行の削除で発行するイベント](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)）。
 

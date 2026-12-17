@@ -172,13 +172,13 @@ func TestTableNominalColumnsSharedLinksAndIndexes(t *testing.T) {
 	}
 	// PK-prefix link (a, b) needs no index; the ENFORCED non-PK-prefix link
 	// (b, x) needs an index on b and x. The default link (c) needs none.
-	if _, err := child.AddLink("pk_link", []ColumnID{1, 2}, 200, "public", "parent1", true); err != nil {
+	if _, err := child.AddLink(Link{Name: "pk_link", Columns: []ColumnID{1, 2}, TargetTable: 200, TargetSchema: "public", TargetName: "parent1", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := child.AddLink("non_pk_link", []ColumnID{2, 4}, 200, "public", "parent2", true); err != nil {
+	if _, err := child.AddLink(Link{Name: "non_pk_link", Columns: []ColumnID{2, 4}, TargetTable: 200, TargetSchema: "public", TargetName: "parent2", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := child.AddLink("plain", []ColumnID{3}, 200, "public", "parent3", false); err != nil {
+	if _, err := child.AddLink(Link{Name: "plain", Columns: []ColumnID{3}, TargetTable: 200, TargetSchema: "public", TargetName: "parent3", Enforced: false}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := child.AddIndex(4); err != nil {
@@ -218,7 +218,7 @@ func TestTableValidationRejectsInvalidSharedLinksAndIndexes(t *testing.T) {
 
 	// Link colliding with column name rejected on encode.
 	c := accounts(t, 402)
-	if _, err := c.AddLink("owner", []ColumnID{2}, 400, "public", "p", true); err != nil {
+	if _, err := c.AddLink(Link{Name: "owner", Columns: []ColumnID{2}, TargetTable: 400, TargetSchema: "public", TargetName: "p", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.AddIndex(2); err != nil {
@@ -231,14 +231,14 @@ func TestTableValidationRejectsInvalidSharedLinksAndIndexes(t *testing.T) {
 	// An ENFORCED non-PK-prefix link without its index is rejected on encode,
 	// and a default one is not.
 	missing := accounts(t, 403)
-	if _, err := missing.AddLink("parent", []ColumnID{2}, 400, "public", "p", true); err != nil {
+	if _, err := missing.AddLink(Link{Name: "parent", Columns: []ColumnID{2}, TargetTable: 400, TargetSchema: "public", TargetName: "p", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EncodeDescriptor(missing); err == nil {
 		t.Error("ENFORCED non-PK-prefix link without an index encoded without error")
 	}
 	plain := accounts(t, 404)
-	if _, err := plain.AddLink("parent", []ColumnID{2}, 400, "public", "p", false); err != nil {
+	if _, err := plain.AddLink(Link{Name: "parent", Columns: []ColumnID{2}, TargetTable: 400, TargetSchema: "public", TargetName: "p", Enforced: false}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EncodeDescriptor(plain); err != nil {

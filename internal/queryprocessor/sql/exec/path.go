@@ -63,18 +63,21 @@ func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (access.Table, er
 	return t, nil
 }
 
-// Follow returns the row that the primary key values key name in the target of
-// the path p, as bind.QueryRunner says. It reads the row by the primary key of
-// the target: a read of one key, which the transaction records, in the tenant
-// of the transaction, or in tenantID when the statement reads a TENANT KEY
-// target across tenants. The statement keeps the last row of each path, also
+// Follow returns the row that the values key of the key of the target of the
+// path p name, as bind.QueryRunner says. It reads the row by that key, the
+// primary key or a UNIQUE constraint, in the tenant of the transaction, or in
+// tenantID when the statement reads a TENANT KEY target across tenants: a
+// read of one key of the primary key, and a read of the span of the entries
+// with the values of the UNIQUE constraint, which the transaction records
+// also when it holds no entry, and then of the row of the entry unless the
+// entry holds each column that the statement reads through p. The statement keeps the last row of each path, also
 // for its subqueries, so the expressions of one row that follow one path read
 // it once, and a later row with the same key reads nothing. The kept row
 // counts in the working memory of the statement.
 func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.Value, bool, error) {
 	if batch := r.pathBatch[p.Index]; batch != nil {
 		if t, err := r.resolvePathTarget(p, tenantID); err == nil {
-			if rk, err := t.RowKey(key); err == nil {
+			if rk, err := t.ValuesKey(p.Key, key); err == nil {
 				if bf, ok := batch[string(rk)]; ok {
 					return bf.row, bf.found, nil
 				}
@@ -93,13 +96,13 @@ func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.
 	for i, v := range key {
 		cols[i] = access.Column{Equal: [][]types.Value{{v}}}
 	}
-	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Columns: cols}
+	rng := access.Range{Key: p.Key, Columns: cols}
 	var row []types.Value
 	size, found := 0, false
 	c := r.claim(pathCursor(p.Index))
 	tx, err := r.reader(c)
 	if err == nil {
-		err = access.Scan(tx, r.acct, t, rng, nil, plan.PathSource(p), func(read access.Row, n int) (bool, error) {
+		err = access.Scan(tx, r.acct, t, rng, pathColumns(p), plan.PathSource(p), func(read access.Row, n int) (bool, error) {
 			row, size, found = read.Values, n, true
 			return false, nil
 		})
@@ -122,6 +125,16 @@ func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.
 	}
 	last.key, last.tenant, last.row, last.found = slices.Clone(key), tenantID, row, found
 	return row, found, nil
+}
+
+// pathColumns returns the positions of the columns that the statement reads
+// through p, for a scan by a UNIQUE constraint, which reads no row when its
+// entries hold them, and nil for every column.
+func pathColumns(p *bind.Path) []int {
+	if p.Key.Kind == catalog.PrimaryKeyKind || p.AllColumns {
+		return nil
+	}
+	return p.Columns
 }
 
 // forget drops the rows that the statement keeps of its paths, after it
@@ -209,7 +222,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 			if err != nil {
 				continue
 			}
-			rk, err := t.RowKey(keyVals)
+			rk, err := t.ValuesKey(p.Key, keyVals)
 			if err != nil {
 				continue
 			}
@@ -240,10 +253,10 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 			for i, v := range sk.vals {
 				cols[i] = access.Column{Equal: [][]types.Value{{v}}}
 			}
-			rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Columns: cols}
+			rng := access.Range{Key: p.Key, Columns: cols}
 			var targetRow []types.Value
 			size, found := 0, false
-			err = access.Scan(tx, r.acct, sk.t, rng, nil, src, func(read access.Row, n int) (bool, error) {
+			err = access.Scan(tx, r.acct, sk.t, rng, pathColumns(p), src, func(read access.Row, n int) (bool, error) {
 				targetRow, size, found = read.Values, n, true
 				return false, nil
 			})

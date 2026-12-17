@@ -469,9 +469,11 @@ func (cw *changeWriter) free(tx Txn, c Change, which string) error {
 // the last row of the statement as Apply and Checks do: a row that names a
 // row that a later row of the statement writes fails. A link of the new row
 // that names the row itself holds. ch keeps the primary key of its row, as
-// an INSERT and an ON CONFLICT DO UPDATE do, so ch takes no key away that a
-// link can point to. of names the rows of the statement in the errors. The
-// reads of the checks are reads of the transaction.
+// an INSERT and an ON CONFLICT DO UPDATE do, so the only key that ch can take
+// away from a link is the tuple of a UNIQUE constraint that DO UPDATE
+// changes: ApplyRow checks the rows that point to it at once too. of names
+// the rows of the statement in the errors. The reads of the checks are reads
+// of the transaction.
 func ApplyRow(tx Txn, acct *account.Statement, t *Table, of string, ch Change) error {
 	if ch.moves() {
 		return fmt.Errorf("apply a change of a row of the table %d one row at a time: the change moves the row", t.Def.ID)
@@ -509,6 +511,9 @@ func ApplyRow(tx Txn, acct *account.Statement, t *Table, of string, ch Change) e
 		}
 	}
 	if err := checkTargetsNow(tx, acct, *t, ch); err != nil {
+		return err
+	}
+	if err := checkTakenNow(tx, acct, *t, ch); err != nil {
 		return err
 	}
 	if err := cw.remove(ch, pc); err != nil {

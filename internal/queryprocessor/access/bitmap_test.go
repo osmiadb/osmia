@@ -45,6 +45,10 @@ type bitmapMemTxn struct {
 	bitmapOps    map[string]int
 	// reverseRows counts the row IDs of the reverse bitmap reads.
 	reverseRows uint64
+	// sorted holds the keys of keys in their order. A write that adds or
+	// removes a key keeps it so, and a length that differs from keys builds
+	// it again.
+	sorted []string
 }
 
 func newBitmapMemTxn() *bitmapMemTxn {
@@ -94,12 +98,39 @@ func (m *bitmapMemTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, 
 	return m.LookupRangeReverse(lower, upper, fn)
 }
 
+// keyAdded and keyRemoved keep sorted in step with the key set of keys.
+func (m *bitmapMemTxn) keyAdded(k string) {
+	if i, found := slices.BinarySearch(m.sorted, k); !found && m.sorted != nil {
+		m.sorted = slices.Insert(m.sorted, i, k)
+	}
+}
+
+func (m *bitmapMemTxn) keyRemoved(k string) {
+	if i, found := slices.BinarySearch(m.sorted, k); found {
+		m.sorted = slices.Delete(m.sorted, i, i+1)
+	}
+}
+
+// sortedKeys returns the keys of m in their order.
+func (m *bitmapMemTxn) sortedKeys() []string {
+	if m.sorted == nil || len(m.sorted) != len(m.keys) {
+		m.sorted = slices.Sorted(maps.Keys(m.keys))
+	}
+	return m.sorted
+}
+
 func (m *bitmapMemTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	for _, k := range slices.Sorted(maps.Keys(m.keys)) {
-		if k < string(lower) || (upper != nil && k >= string(upper)) {
+	ks := m.sortedKeys()
+	start, _ := slices.BinarySearch(ks, string(lower))
+	for _, k := range slices.Clone(ks[start:]) {
+		if upper != nil && k >= string(upper) {
+			break
+		}
+		v, ok := m.keys[k]
+		if !ok {
 			continue
 		}
-		if err := fn([]byte(k), bytes.Clone(m.keys[k])); err != nil {
+		if err := fn([]byte(k), bytes.Clone(v)); err != nil {
 			return err
 		}
 	}
@@ -107,7 +138,7 @@ func (m *bitmapMemTxn) LookupRange(lower, upper []byte, fn func(key, value []byt
 }
 
 func (m *bitmapMemTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	ks := slices.Sorted(maps.Keys(m.keys))
+	ks := slices.Clone(m.sortedKeys())
 	for i := len(ks) - 1; i >= 0; i-- {
 		k := ks[i]
 		if k < string(lower) || (upper != nil && k >= string(upper)) {
@@ -133,11 +164,17 @@ func (m *bitmapMemTxn) RecordReadKey(src catalog.ReadSource, key []byte) error {
 }
 
 func (m *bitmapMemTxn) Put(key, value []byte) {
+	if _, ok := m.keys[string(key)]; !ok {
+		m.keyAdded(string(key))
+	}
 	m.keys[string(key)] = bytes.Clone(value)
 	m.puts[string(key)]++
 }
 
 func (m *bitmapMemTxn) Delete(key []byte) {
+	if _, ok := m.keys[string(key)]; ok {
+		m.keyRemoved(string(key))
+	}
 	delete(m.keys, string(key))
 }
 
@@ -145,6 +182,7 @@ func (m *bitmapMemTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value)
 func (m *bitmapMemTxn) DeleteRow(key []byte, _ txn.Rows)     { m.Delete(key) }
 
 func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
+	m.sorted = nil
 	for k := range m.keys {
 		if k >= string(lower) && (upper == nil || k < string(upper)) {
 			delete(m.keys, k)
@@ -170,6 +208,13 @@ func (m *bitmapMemTxn) SetBitmapBit(chunkKey []byte, offset uint16) error {
 	if err != nil {
 		return err
 	}
+	_, had := m.keys[string(chunkKey)]
+	switch {
+	case len(merged) == 0 && had:
+		m.keyRemoved(string(chunkKey))
+	case len(merged) > 0 && !had:
+		m.keyAdded(string(chunkKey))
+	}
 	if len(merged) == 0 {
 		delete(m.keys, string(chunkKey))
 	} else {
@@ -183,6 +228,13 @@ func (m *bitmapMemTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	merged, err := bitmap.ApplyChunk(m.keys[string(chunkKey)], nil, []uint16{offset})
 	if err != nil {
 		return err
+	}
+	_, had := m.keys[string(chunkKey)]
+	switch {
+	case len(merged) == 0 && had:
+		m.keyRemoved(string(chunkKey))
+	case len(merged) > 0 && !had:
+		m.keyAdded(string(chunkKey))
 	}
 	if len(merged) == 0 {
 		delete(m.keys, string(chunkKey))
@@ -203,6 +255,9 @@ func (m *bitmapMemTxn) TakeRowID(tableID catalog.ObjectID, ten keyspace.Tenant) 
 	}
 	cur++
 	m.counters[string(k)] = cur
+	if _, ok := m.keys[string(k)]; !ok {
+		m.keyAdded(string(k))
+	}
 	m.keys[string(k)] = binary.AppendUvarint([]byte{0x08}, cur) // the field of the row_id_counter
 	return cur, nil
 }

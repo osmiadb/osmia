@@ -107,7 +107,7 @@ Meta Shard のカタログに定義されたテーブルごとに 1 行を返す
 
 テーブル・Stream・Queue に宣言されたリンク（既定の `LINK` および `LINK ... ENFORCED`）ごとに 1 行を返す（[リンク](tables.ja.md#リンク)）。
 
-* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`：リンク元のテーブル・Stream・Queue の名前）、`link_name`（`STRING`）、`column_names`（`Array(STRING)`）、`target_schema`（`STRING`）、`target_name`（`STRING`：対象のテーブルの名前）、`is_enforced`（`BOOL`：`LINK ... ENFORCED` なら `TRUE`、既定の非強制 `LINK` なら `FALSE`）である（旧 `table_name` の廃止と `object_type`・`object_name`・`is_enforced` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
+* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`：リンク元のテーブル・Stream・Queue の名前）、`link_name`（`STRING`）、`column_names`（`Array(STRING)`）、`target_schema`（`STRING`）、`target_name`（`STRING`：対象のテーブルの名前）、`is_enforced`（`BOOL`：`LINK ... ENFORCED` なら `TRUE`、既定の非強制 `LINK` なら `FALSE`）、`target_column_names`（`Array(STRING)`：リンクが指す対象のテーブルのキー（主キーまたはユニーク制約）の列。`column_names` の順に対応する）である（旧 `table_name` の廃止と `object_type`・`object_name`・`is_enforced` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.constraints`
 

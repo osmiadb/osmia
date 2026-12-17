@@ -230,7 +230,7 @@ func TestADroppedAndAddedLinkIsAMissingName(t *testing.T) {
 	tt := old.Clone()
 	lnk := tt.Links[0]
 	tt.Links = nil
-	must(tt.AddLink(lnk.Name, lnk.Columns, lnk.TargetTable, lnk.TargetSchema, lnk.TargetName, lnk.Enforced))
+	must(tt.AddLink(catalog.Link{Name: lnk.Name, Columns: lnk.Columns, TargetTable: lnk.TargetTable, TargetSchema: lnk.TargetSchema, TargetName: lnk.TargetName, Enforced: lnk.Enforced}))
 	if tt.Links[0].ID == lnk.ID {
 		t.Fatalf("the new link has the ID %d of the old one", lnk.ID)
 	}

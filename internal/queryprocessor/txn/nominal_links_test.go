@@ -42,7 +42,7 @@ func TestUseTypeRecordsDefinitionReadWithTypeMetadata(t *testing.T) {
 
 func TestBuildAgainConflictsWhenUsedLinkIsDropped(t *testing.T) {
 	child := tableOf(t, 7, 2)
-	linkID, err := child.AddLink("parent", []catalog.ColumnID{2}, 8, "public", "parents", true)
+	linkID, err := child.AddLink(catalog.Link{Name: "parent", Columns: []catalog.ColumnID{2}, TargetTable: 8, TargetSchema: "public", TargetName: "parents", Enforced: true})
 	if err != nil {
 		t.Fatal(err)
 	}

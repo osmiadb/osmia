@@ -220,7 +220,7 @@ func buildCrossLinkTestSchema(t *testing.T) (multiCatalog, *catalog.Table, *cata
 	if _, err := projects.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := projects.AddLink("owner", []catalog.ColumnID{2}, owners.ID, "public", "owners", true); err != nil {
+	if _, err := projects.AddLink(catalog.Link{Name: "owner", Columns: []catalog.ColumnID{2}, TargetTable: owners.ID, TargetSchema: "public", TargetName: "owners", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -245,7 +245,7 @@ func buildCrossLinkTestSchema(t *testing.T) (multiCatalog, *catalog.Table, *cata
 	if _, err := tasks.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tasks.AddLink("project", []catalog.ColumnID{2}, projects.ID, "public", "projects", true); err != nil {
+	if _, err := tasks.AddLink(catalog.Link{Name: "project", Columns: []catalog.ColumnID{2}, TargetTable: projects.ID, TargetSchema: "public", TargetName: "projects", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -561,7 +561,7 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 	if _, err := items.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := items.AddLink("ms", []catalog.ColumnID{2, 3}, milestones.ID, "public", "milestones", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "ms", Columns: []catalog.ColumnID{2, 3}, TargetTable: milestones.ID, TargetSchema: "public", TargetName: "milestones", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -716,7 +716,7 @@ func TestNullableCompositePKShortcutWhereOnLeadingCol(t *testing.T) {
 	if _, err := items.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := items.AddLink("ms", []catalog.ColumnID{2, 3}, milestones.ID, "public", "milestones", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "ms", Columns: []catalog.ColumnID{2, 3}, TargetTable: milestones.ID, TargetSchema: "public", TargetName: "milestones", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -812,7 +812,7 @@ func TestScanBitmapLazyMultiOrderByAndLimit(t *testing.T) {
 	if _, err := items.AddIndex(4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := items.AddLink("tgt", []catalog.ColumnID{2}, targets.ID, "public", "targets", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "tgt", Columns: []catalog.ColumnID{2}, TargetTable: targets.ID, TargetSchema: "public", TargetName: "targets", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -930,7 +930,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 	if _, err := projects.AddIndex(4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := projects.AddLink("org", []catalog.ColumnID{2}, orgs.ID, "public", "orgs", true); err != nil {
+	if _, err := projects.AddLink(catalog.Link{Name: "org", Columns: []catalog.ColumnID{2}, TargetTable: orgs.ID, TargetSchema: "public", TargetName: "orgs", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -948,7 +948,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 	if err := milestones.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := milestones.AddLink("project", []catalog.ColumnID{1}, projects.ID, "public", "projects", true); err != nil {
+	if _, err := milestones.AddLink(catalog.Link{Name: "project", Columns: []catalog.ColumnID{1}, TargetTable: projects.ID, TargetSchema: "public", TargetName: "projects", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -976,7 +976,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 	if _, err := tasks.AddIndex(4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tasks.AddLink("ms", []catalog.ColumnID{2, 3}, milestones.ID, "public", "milestones", true); err != nil {
+	if _, err := tasks.AddLink(catalog.Link{Name: "ms", Columns: []catalog.ColumnID{2, 3}, TargetTable: milestones.ID, TargetSchema: "public", TargetName: "milestones", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1294,7 +1294,7 @@ func TestCrossLinkOrderMultiColGuardAndDescTieBreak(t *testing.T) {
 	if _, err := items.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := items.AddLink("ms", []catalog.ColumnID{2, 3}, ms.ID, "public", "ms", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "ms", Columns: []catalog.ColumnID{2, 3}, TargetTable: ms.ID, TargetSchema: "public", TargetName: "ms", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	cat2 := newMultiCatalog(namedTable{"ms", ms}, namedTable{"items", items})
@@ -1367,7 +1367,7 @@ func TestZeroBitmapMultiHopNullableIsNull(t *testing.T) {
 	if _, err := projects.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := projects.AddLink("org", []catalog.ColumnID{2}, orgs.ID, "public", "orgs", true); err != nil {
+	if _, err := projects.AddLink(catalog.Link{Name: "org", Columns: []catalog.ColumnID{2}, TargetTable: orgs.ID, TargetSchema: "public", TargetName: "orgs", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1380,7 +1380,7 @@ func TestZeroBitmapMultiHopNullableIsNull(t *testing.T) {
 	if err := milestones.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := milestones.AddLink("project", []catalog.ColumnID{1}, projects.ID, "public", "projects", true); err != nil {
+	if _, err := milestones.AddLink(catalog.Link{Name: "project", Columns: []catalog.ColumnID{1}, TargetTable: projects.ID, TargetSchema: "public", TargetName: "projects", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1458,7 +1458,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 	if _, err := items.AddIndex(4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := items.AddLink("tgt", []catalog.ColumnID{2}, targets.ID, "public", "targets", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "tgt", Columns: []catalog.ColumnID{2}, TargetTable: targets.ID, TargetSchema: "public", TargetName: "targets", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1670,7 +1670,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		if err := tasks.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tasks.AddLink("project", []catalog.ColumnID{1}, projects.ID, "public", "projects", true); err != nil {
+		if _, err := tasks.AddLink(catalog.Link{Name: "project", Columns: []catalog.ColumnID{1}, TargetTable: projects.ID, TargetSchema: "public", TargetName: "projects", Enforced: true}); err != nil {
 			t.Fatal(err)
 		}
 		cat := newMultiCatalog(namedTable{"projects", projects}, namedTable{"tasks", tasks})
@@ -1753,7 +1753,7 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		if _, err := items.AddIndex(3); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := items.AddLink("ms", []catalog.ColumnID{2, 3}, ms.ID, "public", "ms", true); err != nil {
+		if _, err := items.AddLink(catalog.Link{Name: "ms", Columns: []catalog.ColumnID{2, 3}, TargetTable: ms.ID, TargetSchema: "public", TargetName: "ms", Enforced: true}); err != nil {
 			t.Fatal(err)
 		}
 		cat := newMultiCatalog(namedTable{"ms", ms}, namedTable{"items", items})
@@ -1870,7 +1870,7 @@ func TestFailingFixedExprOnTargetUniqueDoesNotMisattributeOCC(t *testing.T) {
 	if _, err := tasksBM.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tasksBM.AddLink("org", []catalog.ColumnID{3}, orgs.ID, "public", "orgs", true); err != nil {
+	if _, err := tasksBM.AddLink(catalog.Link{Name: "org", Columns: []catalog.ColumnID{3}, TargetTable: orgs.ID, TargetSchema: "public", TargetName: "orgs", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1883,7 +1883,7 @@ func TestFailingFixedExprOnTargetUniqueDoesNotMisattributeOCC(t *testing.T) {
 	if err := tasksNoBM.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tasksNoBM.AddLink("org", []catalog.ColumnID{1}, orgs.ID, "public", "orgs", true); err != nil {
+	if _, err := tasksNoBM.AddLink(catalog.Link{Name: "org", Columns: []catalog.ColumnID{1}, TargetTable: orgs.ID, TargetSchema: "public", TargetName: "orgs", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1973,7 +1973,7 @@ func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
 	if _, err := items.AddIndex(3); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := items.AddLink("ms", []catalog.ColumnID{1, 3}, ms.ID, "public", "ms", true); err != nil {
+	if _, err := items.AddLink(catalog.Link{Name: "ms", Columns: []catalog.ColumnID{1, 3}, TargetTable: ms.ID, TargetSchema: "public", TargetName: "ms", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 

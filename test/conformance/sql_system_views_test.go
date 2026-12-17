@@ -141,7 +141,7 @@ func TestSystemViewsListTheStreamsAndTheQueues(t *testing.T) {
 				values(str("public"), str("TABLE"), str("regions"), str("_pkey"), str("PRIMARY_KEY"), arrayValue(str("id")), null(), u64(1)),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.links", nil, viewColumns(systemviews.Links), []*osmiav1.Row{
-				values(str("public"), str("QUEUE"), str("welcome"), str("r"), arrayValue(str("region")), str("public"), str("regions"), no),
+				values(str("public"), str("QUEUE"), str("welcome"), str("r"), arrayValue(str("region")), str("public"), str("regions"), no, arrayValue(str("id"))),
 			}, false)
 			cl.checkView(t, "SELECT schema_name, stream_name, scope, tenant_type, tenant_key_column FROM system.streams", nil,
 				columnsOf(t, systemviews.Streams, "schema_name", "stream_name", "scope", "tenant_type", "tenant_key_column"), []*osmiav1.Row{

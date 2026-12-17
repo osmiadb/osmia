@@ -250,7 +250,7 @@ func linkState(t *testing.T, enforced bool) *sqlmodel.State {
 	if err := c.SetPrimaryKey("c_pk", []catalog.ColumnID{cid}); err != nil {
 		t.Fatal(err)
 	}
-	must(c.AddLink("lp", []catalog.ColumnID{ref}, 302, catalog.PublicName, "p", enforced))
+	must(c.AddLink(catalog.Link{Name: "lp", Columns: []catalog.ColumnID{ref}, TargetTable: 302, TargetSchema: catalog.PublicName, TargetName: "p", Enforced: enforced}))
 	cat := sqlmodel.NewCatalog()
 	if err := cat.PutTable("p", p); err != nil {
 		t.Fatal(err)

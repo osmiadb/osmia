@@ -140,8 +140,8 @@ message LinkDescriptor {
   uint32 id = 1;
   // The name of the link in its table.
   string name = 2;
-  // The IDs of the constituent columns, in the order matching the target
-  // table's primary key.
+  // The IDs of the constituent columns, in the order of the columns of the
+  // key of the target table that the link names: target_unique_id.
   repeated uint32 column_ids = 3;
   // The target table by its object ID, namespace name, and table name.
   uint64 target_table_id = 4;
@@ -153,6 +153,11 @@ message LinkDescriptor {
   // Skip: as TableDescriptor.tenant_column_id, because the State Machine
   // never reads a descriptor.
   bool enforced = 7;
+  // The constraint ID of the UNIQUE constraint of the target table whose
+  // columns the link names, or 0 for the primary key of the target table.
+  //
+  // Skip: as enforced.
+  uint32 target_unique_id = 8;
 }
 
 // IncomingTableLink is a LINK of a table, a Stream, or a Queue that points to
@@ -178,6 +183,11 @@ message IncomingTableLink {
   //
   // Skip: as child_kind.
   bool enforced = 6;
+  // The constraint ID of the UNIQUE constraint of the table of the
+  // descriptor whose columns the link names, or 0 for its primary key.
+  //
+  // Skip: as child_kind.
+  uint32 target_unique_id = 7;
 }
 
 // StreamDescriptor is the definition of a Stream. A limit that the Stream

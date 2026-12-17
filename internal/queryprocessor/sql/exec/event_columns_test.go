@@ -79,7 +79,7 @@ func newEventsCatalog(t *testing.T, kind catalog.ObjectKind) eventsCatalog {
 	}
 	ev.Columns[1].Default = &catalog.Expression{SQL: "'x'"}
 	ev.Columns[3].Generated = &catalog.Expression{SQL: "k * 10"}
-	if _, err := ev.AddLink("pl", []catalog.ColumnID{5}, 8, "public", "p", false); err != nil {
+	if _, err := ev.AddLink(catalog.Link{Name: "pl", Columns: []catalog.ColumnID{5}, TargetTable: 8, TargetSchema: "public", TargetName: "p", Enforced: false}); err != nil {
 		t.Fatal(err)
 	}
 	events := catalog.EventSchema{Columns: ev.Columns, MaxColumnID: ev.MaxColumnID, MaxLinkID: ev.MaxLinkID, Links: ev.Links}

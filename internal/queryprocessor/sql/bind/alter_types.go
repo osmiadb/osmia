@@ -201,18 +201,21 @@ func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 }
 
 // checkLinkedKey fails with DEPENDENTS_EXIST when SET DATA TYPE changes the
-// type of a column referenced by a table-level LINK. For nominal-to-base
+// type of a column referenced by a table-level LINK: a constituent column of
+// a link of t, or a column of the key of t that a link names. For nominal-to-base
 // switches (nominalSwitch == true), table-level LINK agreement is checked at
 // the end of the DDL ExecuteTx instead of immediately.
 func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
-	isPK := slices.Contains(t.PrimaryKey.Columns, col.ID)
 	if nominalSwitch || col.Type.NonNull().Equal(to.NonNull()) {
 		return nil
 	}
-	if isPK && len(t.IncomingTableLinks) > 0 {
-		l := t.IncomingTableLinks[0]
+	if i := slices.IndexFunc(t.IncomingTableLinks, func(l catalog.IncomingTableLink) bool {
+		key, _ := t.TargetKey(l.TargetUnique)
+		return slices.Contains(key, col.ID)
+	}); i >= 0 {
+		l := t.IncomingTableLinks[i]
 		//msgcheck:allow the message and the metadata hold the names of objects, a column, and a link, and the kind of an object, which the rule allows
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the link %s of the %s %s points to its rows; drop that link first", col.Name, l.LinkName, l.ChildKind, l.TableName),
+		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the key column %s, and the link %s of the %s %s points to its rows; drop that link first", col.Name, l.LinkName, l.ChildKind, l.TableName),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))

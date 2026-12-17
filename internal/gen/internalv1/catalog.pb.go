@@ -860,8 +860,8 @@ type LinkDescriptor struct {
 	Id uint32 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
 	// The name of the link in its table.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// The IDs of the constituent columns, in the order matching the target
-	// table's primary key.
+	// The IDs of the constituent columns, in the order of the columns of the
+	// key of the target table that the link names: target_unique_id.
 	ColumnIds []uint32 `protobuf:"varint,3,rep,packed,name=column_ids,json=columnIds,proto3" json:"column_ids,omitempty"`
 	// The target table by its object ID, namespace name, and table name.
 	TargetTableId uint64 `protobuf:"varint,4,opt,name=target_table_id,json=targetTableId,proto3" json:"target_table_id,omitempty"`
@@ -872,9 +872,14 @@ type LinkDescriptor struct {
 	//
 	// Skip: as TableDescriptor.tenant_column_id, because the State Machine
 	// never reads a descriptor.
-	Enforced      bool `protobuf:"varint,7,opt,name=enforced,proto3" json:"enforced,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Enforced bool `protobuf:"varint,7,opt,name=enforced,proto3" json:"enforced,omitempty"`
+	// The constraint ID of the UNIQUE constraint of the target table whose
+	// columns the link names, or 0 for the primary key of the target table.
+	//
+	// Skip: as enforced.
+	TargetUniqueId uint32 `protobuf:"varint,8,opt,name=target_unique_id,json=targetUniqueId,proto3" json:"target_unique_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *LinkDescriptor) Reset() {
@@ -956,6 +961,13 @@ func (x *LinkDescriptor) GetEnforced() bool {
 	return false
 }
 
+func (x *LinkDescriptor) GetTargetUniqueId() uint32 {
+	if x != nil {
+		return x.TargetUniqueId
+	}
+	return 0
+}
+
 // IncomingTableLink is a LINK of a table, a Stream, or a Queue that points to
 // the table of the descriptor.
 type IncomingTableLink struct {
@@ -979,9 +991,14 @@ type IncomingTableLink struct {
 	// descriptor checks that no row of the child points to it.
 	//
 	// Skip: as child_kind.
-	Enforced      bool `protobuf:"varint,6,opt,name=enforced,proto3" json:"enforced,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Enforced bool `protobuf:"varint,6,opt,name=enforced,proto3" json:"enforced,omitempty"`
+	// The constraint ID of the UNIQUE constraint of the table of the
+	// descriptor whose columns the link names, or 0 for its primary key.
+	//
+	// Skip: as child_kind.
+	TargetUniqueId uint32 `protobuf:"varint,7,opt,name=target_unique_id,json=targetUniqueId,proto3" json:"target_unique_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *IncomingTableLink) Reset() {
@@ -1054,6 +1071,13 @@ func (x *IncomingTableLink) GetEnforced() bool {
 		return x.Enforced
 	}
 	return false
+}
+
+func (x *IncomingTableLink) GetTargetUniqueId() uint32 {
+	if x != nil {
+		return x.TargetUniqueId
+	}
+	return 0
 }
 
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
@@ -2819,7 +2843,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\vmax_link_id\x18\x11 \x01(\rR\tmaxLinkId\x121\n" +
 	"\x05links\x18\x12 \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\x12P\n" +
 	"\x14incoming_table_links\x18\x13 \x03(\v2\x1e.internal.v1.IncomingTableLinkR\x12incomingTableLinks\x12$\n" +
-	"\x0etenant_type_id\x18\x14 \x01(\x04R\ftenantTypeIdJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xdd\x01\n" +
+	"\x0etenant_type_id\x18\x14 \x01(\x04R\ftenantTypeIdJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\x87\x02\n" +
 	"\x0eLinkDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -2829,7 +2853,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\rtarget_schema\x18\x05 \x01(\tR\ftargetSchema\x12\x1f\n" +
 	"\vtarget_name\x18\x06 \x01(\tR\n" +
 	"targetName\x12\x1a\n" +
-	"\benforced\x18\a \x01(\bR\benforced\"\xd7\x01\n" +
+	"\benforced\x18\a \x01(\bR\benforced\x12(\n" +
+	"\x10target_unique_id\x18\b \x01(\rR\x0etargetUniqueId\"\x81\x02\n" +
 	"\x11IncomingTableLink\x12\x19\n" +
 	"\btable_id\x18\x01 \x01(\x04R\atableId\x12\x17\n" +
 	"\alink_id\x18\x02 \x01(\rR\x06linkId\x12\x1d\n" +
@@ -2838,7 +2863,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\tlink_name\x18\x04 \x01(\tR\blinkName\x126\n" +
 	"\n" +
 	"child_kind\x18\x05 \x01(\x0e2\x17.internal.v1.ObjectKindR\tchildKind\x12\x1a\n" +
-	"\benforced\x18\x06 \x01(\bR\benforced\"\xce\x03\n" +
+	"\benforced\x18\x06 \x01(\bR\benforced\x12(\n" +
+	"\x10target_unique_id\x18\a \x01(\rR\x0etargetUniqueId\"\xce\x03\n" +
 	"\x10StreamDescriptor\x12\x1e\n" +
 	"\vhas_max_age\x18\x02 \x01(\bR\thasMaxAge\x12$\n" +
 	"\x0emax_age_micros\x18\x03 \x01(\x03R\fmaxAgeMicros\x12 \n" +

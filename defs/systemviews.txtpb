@@ -170,6 +170,7 @@ views {
   columns { name: "target_schema" type: "STRING" description: "The namespace of the target table" }
   columns { name: "target_name" type: "STRING" description: "The name of the target table" }
   columns { name: "is_enforced" type: "BOOL" description: "Whether the link is `LINK ... ENFORCED`" }
+  columns { name: "target_column_names" type: "Array" element: "STRING" description: "The columns of the key of the target table that the link names: its primary key or a `UNIQUE` constraint, in the order of `column_names`" }
 }
 views {
   name: "constraints"

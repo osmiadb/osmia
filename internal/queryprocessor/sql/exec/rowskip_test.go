@@ -16,7 +16,8 @@ import (
 )
 
 // ON ROW ERROR SKIP catches the errors of the value, of the size, and of
-// the constraints of one input row, also inside an access.RowError, and no
+// the constraints and the links of one input row, also inside an
+// access.RowError, and no
 // error of a limit of the statement or of the transaction, of the request,
 // of a conflict, or of a defect.
 func TestTheErrorsThatARowCatches(t *testing.T) {
@@ -36,6 +37,7 @@ func TestTheErrorsThatARowCatches(t *testing.T) {
 		{dberr.New(reasons.UniqueViolation, "m"), true},
 		{dberr.New(reasons.ReferenceViolation, "m"), true},
 		{dberr.New(reasons.NamedEventExists, "m"), true},
+		{dberr.New(reasons.DependentsExist, "m"), true},
 		{limit("computed_value"), true},
 		{limit("row"), true},
 		{limit("event"), true},
@@ -53,7 +55,6 @@ func TestTheErrorsThatARowCatches(t *testing.T) {
 		{dberr.New(reasons.InvalidRequest, "m"), false},
 		{dberr.New(reasons.TypeMismatch, "m"), false},
 		{dberr.New(reasons.ObjectNotFound, "m"), false},
-		{dberr.New(reasons.DependentsExist, "m"), false},
 		{dberr.New(reasons.AssertionFailed, "m"), false},
 		{dberr.New(reasons.TxConflict, "m"), false},
 		{dberr.New(reasons.SnapshotExpired, "m"), false},

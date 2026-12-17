@@ -80,13 +80,14 @@ const (
 // links name it.
 var createRuleTables = []string{
 	"CREATE TABLE " + check.NpTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
-	"CREATE TABLE " + check.NcTable + " (id INT64, p INT64, w STRING, PRIMARY KEY (id), INDEX (p), LINK pl (p) TO " + check.NpTable + " ENFORCED)",
+	"CREATE TABLE " + check.NcTable + " (id INT64, p INT64, pu Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (p), INDEX (pu), " +
+		"LINK pl (p) TO " + check.NpTable + " ENFORCED, LINK ul (pu) TO " + check.NpTable + " (u) ENFORCED)",
 	"CREATE TABLE " + check.ApTable + " (g h_tenant, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
 		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d)) TENANT KEY (g)",
 	"CREATE TABLE " + check.AcTable + " (g h_tenant, p INT64, k INT64, w STRING, PRIMARY KEY (p, k), LINK pl (p) TO " + check.ApTable + " ENFORCED) TENANT KEY (g)",
 	"CREATE TABLE " + check.EmTable + " (g h_tenant, id INT64, m Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (m), LINK ml (m) TO " + check.EmTable + " ENFORCED) TENANT KEY (g)",
 	"CREATE TABLE " + check.BmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(INT64), w STRING, " +
-		"PRIMARY KEY (id), INDEX (p), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + check.NpTable + " ENFORCED)",
+		"PRIMARY KEY (id), INDEX (p), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + check.NpTable + " ENFORCED, LINK ub (p) TO " + check.NpTable + " (u))",
 	"CREATE TABLE " + check.TbmTable + " (g h_tenant, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(INT64), w STRING, " +
 		"PRIMARY KEY (id), INDEX (p), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + check.ApTable + " ENFORCED) TENANT KEY (g)",
 	"CREATE TYPE " + nomIDType + " AS INT64",
@@ -554,7 +555,13 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]history.Step,
 		return []history.Step{{SQL: "UPDATE " + check.NpTable + " SET u = $p1, w = $p2 WHERE id = $p3", Params: []history.Value{p.uniqueValue(rng), w, p.npHot(rng)}}}, 0
 	case k < 36:
 		n := 1 + rng.IntN(2)
-		return []history.Step{insert(check.NcTable, "id, p, w", n, func(j int) []history.Value { return []history.Value{p.newKey(row + j), p.npHot(rng), w} })}, n
+		return []history.Step{insert(check.NcTable, "id, p, pu, w", n, func(j int) []history.Value {
+			pu := history.NullValue()
+			if rng.IntN(2) == 0 {
+				pu = p.uniqueValue(rng)
+			}
+			return []history.Value{p.newKey(row + j), p.npHot(rng), pu, w}
+		})}, n
 	case k < 42:
 		id := p.npHot(rng)
 		del := history.Step{SQL: "DELETE FROM " + check.NpTable + " WHERE id = $p1", Params: []history.Value{id}}
@@ -785,8 +792,12 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) history.St
 	}
 	switch choice {
 	case 0:
-		g.w("SELECT c.id, c.p, c.pl.u, c.pl.c FROM ", check.NcTable, " AS c")
-		where("c.p = ", p.npHot(rng))
+		g.w("SELECT c.id, c.p, c.pl.u, c.pl.c, c.pu, c.ul.id, c.ul.c FROM ", check.NcTable, " AS c")
+		if rng.IntN(2) == 0 {
+			where("c.p = ", p.npHot(rng))
+		} else {
+			where("c.ul.c = ", history.Int64Value(int64(rng.IntN(3))))
+		}
 	case 1:
 		g.w("SELECT x.id, x.c, ARRAY(SELECT c.id FROM ", check.NcTable, " AS c WHERE c.p = x.id ORDER BY id) AS cs FROM ", check.NpTable, " AS x")
 		where("x.c = ", history.Int64Value(int64(rng.IntN(3))))
@@ -828,7 +839,7 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) history.St
 		g.w("])")
 	case 6:
 		// Shared LINK + has_all() OR combination.
-		g.w("SELECT x.id, x.cat, x.p, x.pl.c, x.tags FROM ", check.BmTable, " AS x WHERE x.p = ")
+		g.w("SELECT x.id, x.cat, x.p, x.pl.c, x.ub.id, x.tags FROM ", check.BmTable, " AS x WHERE x.p = ")
 		g.v(p.npHot(rng))
 		g.w(" OR has_all(x.tags, ARRAY[")
 		g.v(history.StringValue("a"))

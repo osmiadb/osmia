@@ -236,9 +236,11 @@ type tableStep func(t *catalog.Table, s *syntax.CreateTable, full string) error
 
 // tableSteps returns the steps of the bind of CREATE TABLE after its
 // columns, its primary key, and TENANT KEY, in their order. Each step is in
-// the file of its area.
+// the file of its area. The links come after the unique constraints, as a
+// link of the table to itself can name one, and before the expressions,
+// which a link fails.
 func (b *binder) tableSteps() []tableStep {
-	return []tableStep{b.links, b.columnExpressions, b.autoIncrementColumns, b.uniqueConstraints, b.indexes, b.linkIndexes, b.checkConstraints}
+	return []tableStep{b.uniqueConstraints, b.links, b.columnExpressions, b.autoIncrementColumns, b.indexes, b.linkIndexes, b.checkConstraints}
 }
 
 // maxEntrySets is the limit of the indexes and unique constraints of a table,

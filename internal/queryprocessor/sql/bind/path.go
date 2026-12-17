@@ -37,6 +37,14 @@ type Path struct {
 	// Optional is true when every step that reads the path is inside an
 	// OPTIONAL item: a run that omits the items does not read it.
 	Optional bool
+	// Key is the key of Target that the last LINK names, by which the path
+	// reads its rows: the primary key, or a UNIQUE constraint.
+	Key catalog.Key
+	// Columns holds the positions of the columns of Target that the
+	// statement reads through the path, when AllColumns is false. A read by
+	// a UNIQUE constraint whose entries hold each of them reads no row.
+	Columns    []int
+	AllColumns bool
 	// gates holds the places that read the path.
 	gates []gate
 }
@@ -69,28 +77,29 @@ type LinkColumn struct {
 	Hops []LinkHop
 	// ColPos is the column position in the final hop's Target.Def.
 	ColPos int
-	// PKShortcut is true when ColPos is a primary-key column of the final
-	// hop's Target.Def (so the final hop does not read Target.Def).
-	PKShortcut bool
-	// PKIdx is the index of ColPos in the final hop's Target.Def.PrimaryKey.Columns
-	// when PKShortcut is true, or -1 otherwise.
-	PKIdx int
+	// KeyShortcut is true when ColPos is a column of the key of the final
+	// hop's Target.Def that its link names (so the final hop does not read
+	// Target.Def).
+	KeyShortcut bool
+	// KeyIdx is the index of ColPos in that key when KeyShortcut is true, or
+	// -1 otherwise.
+	KeyIdx int
 }
 
 // DirectLocalPos returns the local column position in the origin table when lc
-// is a 1-hop PK-shortcut link column whose nullability cannot diverge from
+// is a 1-hop key-shortcut link column whose nullability cannot diverge from
 // that local column (no other constituent column of the link is Nullable).
 func (lc *LinkColumn) DirectLocalPos(relOffset int) (int, bool) {
-	if lc == nil || lc.RelOffset != relOffset || len(lc.Hops) != 1 || !lc.PKShortcut {
+	if lc == nil || lc.RelOffset != relOffset || len(lc.Hops) != 1 || !lc.KeyShortcut {
 		return 0, false
 	}
 	hop := lc.Hops[0]
 	for i, cp := range hop.ColPos {
-		if i != lc.PKIdx && hop.OriginDef.Columns[cp].Type.Nullable() {
+		if i != lc.KeyIdx && hop.OriginDef.Columns[cp].Type.Nullable() {
 			return 0, false
 		}
 	}
-	return hop.ColPos[lc.PKIdx], true
+	return hop.ColPos[lc.KeyIdx], true
 }
 
 // PathPrefetch describes an unconditional LINK path read made when evaluating
@@ -130,17 +139,19 @@ type linkHandle struct {
 	prefetches   []PathPrefetch
 }
 
-// shortcut returns the position of the column col in the primary key of the
-// target of h when a read of col takes its value from the keys of h without
-// the read of the target row, and -1 otherwise. Only an ENFORCED link takes
-// the shortcut: its target row exists. The target row of a default LINK can
+// shortcut returns the position of the column col in the key of the target
+// of h that its link names when a read of col takes its value from the keys
+// of h without the read of the target row, and -1 otherwise. Only an ENFORCED
+// link takes the shortcut: its target row exists, with the values of the
+// keys of h in the columns of that key. The target row of a default LINK can
 // be missing, and then each column of it is NULL, so a read of any column of
 // it reads the row.
 func (h *linkHandle) shortcut(col catalog.ColumnID) int {
 	if !h.link.Enforced {
 		return -1
 	}
-	return slices.Index(h.targetDef.PrimaryKey.Columns, col)
+	key, _ := h.targetDef.TargetKey(h.link.TargetUnique)
+	return slices.Index(key, col)
 }
 
 // orNull reports whether a value that h reaches can be NULL for h alone: a
@@ -286,7 +297,8 @@ func (b *binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc
 }
 
 // linkColumn resolves column pos of h.targetDef from linkHandle h.
-// Target primary key columns of an ENFORCED link take the PK shortcut without
+// The columns of the key of the target that an ENFORCED link names take the
+// key shortcut without
 // reading the target table, while still checking all constituent columns of a
 // nullable link and short-circuiting to NULL if any constituent column is
 // NULL. Every other column reads the target row, and a missing row of a
@@ -307,12 +319,12 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 			hops[len(hops)-1].Path = p
 		}
 		return &LinkColumn{
-			RelOffset:  h.rel.offset,
-			RelAt:      h.rel.at,
-			Hops:       hops,
-			ColPos:     pos,
-			PKShortcut: pkIdx >= 0,
-			PKIdx:      pkIdx,
+			RelOffset:   h.rel.offset,
+			RelAt:       h.rel.at,
+			Hops:        hops,
+			ColPos:      pos,
+			KeyShortcut: pkIdx >= 0,
+			KeyIdx:      pkIdx,
 		}
 	}
 	if pkIdx := h.shortcut(col.ID); pkIdx >= 0 {
@@ -325,6 +337,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
 	}
 	p := b.path(h, at)
+	p.reads(pos)
 	tenantExpr, err := b.resolveTenant(h, p.Target, at)
 	if err != nil {
 		return nil, err
@@ -718,6 +731,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 			return compiledLinkProject{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
 		}
 		p = b.path(h, firstReadAt)
+		p.reads(-1)
 		anyQueries = true
 		if tenantExpr == nil {
 			tenantExpr, err = b.resolveTenant(h, p.Target, firstReadAt)
@@ -994,6 +1008,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 			return types.Type{}, nil, false, 0, false, nil, nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the statement nests more than the limit of %d levels", syntax.MaxDepth))
 		}
 		childPath = b.path(child, childReadAt)
+		childPath.reads(-1)
 		childQueries = true
 		if childTenant == nil {
 			childTenant, err = b.resolveTenant(child, childPath.Target, childReadAt)
@@ -1316,8 +1331,21 @@ func (b *binder) path(h *linkHandle, at int) *Path {
 		Target:      b.pathTable(h.targetDef, h.targetSchema, h.targetObject),
 		OriginTable: h.originTable,
 		LinkName:    h.link.Name,
+		Key:         h.link.TargetKeyOf(),
 		gates:       []gate{b.gate()},
 	}
 	b.paths = append(b.paths, p)
 	return p
+}
+
+// reads records that the statement reads the column at the position pos of
+// the target of p through p, or every column for a negative pos.
+func (p *Path) reads(pos int) {
+	switch {
+	case p.AllColumns:
+	case pos < 0:
+		p.AllColumns, p.Columns = true, nil
+	case !slices.Contains(p.Columns, pos):
+		p.Columns = append(p.Columns, pos)
+	}
 }

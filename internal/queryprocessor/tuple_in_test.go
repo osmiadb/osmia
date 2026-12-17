@@ -244,11 +244,10 @@ func TestATupleInNarrowsAKeyToItsTuples(t *testing.T) {
 			key: "PRIMARY_KEY", cols: []string{"a", "b", "c"}, ranges: 2,
 		},
 		{
-			where: "(a, b) IN (SELECT k2.b, k2.a FROM k AS k2 WHERE k2.c = 1 AND k2.a <= 2 AND k2.b > 3)", same: "(a = 4 AND b = 1) OR (a = 4 AND b = 2)",
-			// The query reads its range twice: once to count its keys
-			// without a record, and once to keep them, and the scan of k
-			// reads a range for each of its 2 keys.
-			key: "PRIMARY_KEY", cols: []string{"a", "b"}, ranges: 2 + 2,
+			// GROUP BY keeps the query from being a semi-join, which could
+			// probe the rows of k lazily.
+			where: "(a, b) IN (SELECT k2.b, k2.a FROM k AS k2 WHERE k2.c = 1 AND k2.a <= 2 AND k2.b > 3 GROUP BY k2.b, k2.a)", same: "(a = 4 AND b = 1) OR (a = 4 AND b = 2)",
+			key: "PRIMARY_KEY", cols: []string{"a", "b"}, ranges: 1 + 2,
 		},
 		{
 			where: "(c, v) IN ((1, 1), (2, 4), (2, 5))", same: "c = 1 AND v = 1 OR c = 2 AND v = 4",

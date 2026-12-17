@@ -942,6 +942,9 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 	if c != nil {
 		buf = &c.ranges
 	}
+	if err := r.chooseRangeSemis(s, left, env); err != nil {
+		return err
+	}
 	rng, ok, err := values(s.Range, left, env, getAcct, buf)
 	if err != nil || !ok {
 		return err

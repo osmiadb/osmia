@@ -161,6 +161,67 @@ func (d *semiDriver) Lazy() error {
 	return nil
 }
 
+// chooseRangeSemis makes the statement choose for each semi-join of the
+// scan s by a key that narrows the ranges of s, when it has not chosen: by
+// the number of the rows of s in the ranges of its other conditions, for
+// the row left of the items before s in env. It counts them through a
+// transaction whose reads record nothing, up to SmallCandidateLimit + 1, so
+// that a scan of few rows probes lazily, and another chooses as a scan
+// without other conditions does.
+func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) error {
+	var pending []*bind.SemiJoin
+	for _, sj := range s.Semis {
+		if st := r.semi(sj); st.mode == bind.SemiUnchosen && rangeNarrows(s.Range, sj) {
+			pending = append(pending, sj)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	// The ranges of the other conditions are those of a statement that
+	// probes the pending semi-joins lazily.
+	for _, sj := range pending {
+		r.semi(sj).mode = bind.SemiLazy
+	}
+	scope := r.acct.Scope()
+	defer scope.Release()
+	rng, ok, err := values(s.Range, left, env, func() *account.Statement { return scope }, &rangeBuffer{})
+	for _, sj := range pending {
+		r.semi(sj).mode = bind.SemiUnchosen
+	}
+	if err != nil {
+		return err
+	}
+	limit := access.SmallCandidateLimit()
+	var n uint64
+	if ok {
+		err := access.Scan(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
+			n++
+			return n <= limit, nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, sj := range pending {
+		if _, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: sj, env: env}, n, n <= limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rangeNarrows reports whether the semi-join s narrows the ranges r: its
+// condition In is a condition of a column of r.
+func rangeNarrows(r plan.Range, s *bind.SemiJoin) bool {
+	for _, c := range r.Columns {
+		if slices.ContainsFunc(c.Queries, func(x *bind.Expr) bool { return x.Semi == s }) || c.Tuple != nil && c.Tuple.Query != nil && c.Tuple.Query.Semi == s {
+			return true
+		}
+	}
+	return false
+}
+
 // pullUpTo runs the Pull of s for env in a statement whose transaction
 // records no read, and reports whether its rows have at most limit keys
 // without NULL, which an outer key can equal, that hold at most

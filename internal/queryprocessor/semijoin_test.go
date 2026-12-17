@@ -12,14 +12,17 @@ import (
 
 // semiTables creates the tables of the tests of the semi-joins, with their
 // rows: o, the outer rows, of 2,000 rows with x = id % 1,500 and flag = id %
-// 500; i, the inner rows, of 1,500 rows with y = id and tag = id % 300; and
-// marks, which a transaction writes to.
+// 500; i, the inner rows, of 1,500 rows with y = id and tag = id % 300;
+// marks, which a transaction writes to; and po and few, outer rows without
+// indexes, of the ids 0 to 1,999 and 1 to 3.
 func semiTables(t *testing.T, l *Processor) {
 	t.Helper()
 	batch(t, l,
 		step("CREATE TABLE o (id INT64, x INT64, flag INT64, PRIMARY KEY (id), INDEX (x), INDEX (flag))"),
 		step("CREATE TABLE i (id INT64, y INT64, tag INT64, PRIMARY KEY (id), INDEX (y), INDEX (tag))"),
 		step("CREATE TABLE marks (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE po (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE few (id INT64, PRIMARY KEY (id))"),
 	)
 	var os, is []string
 	for id := range 2000 {
@@ -28,9 +31,15 @@ func semiTables(t *testing.T, l *Processor) {
 	for id := range 1500 {
 		is = append(is, fmt.Sprintf("(%d, %d, %d)", id, id, id%300))
 	}
+	var ps []string
+	for id := range 2000 {
+		ps = append(ps, fmt.Sprintf("(%d)", id))
+	}
 	batch(t, l,
 		step("INSERT INTO o (id, x, flag) VALUES "+strings.Join(os, ", ")),
 		step("INSERT INTO i (id, y, tag) VALUES "+strings.Join(is, ", ")),
+		step("INSERT INTO po (id) VALUES "+strings.Join(ps, ", ")),
+		step("INSERT INTO few (id) VALUES (1), (2), (3)"),
 	)
 }
 
@@ -94,6 +103,17 @@ func TestASemiJoinPullsBackFewInnerKeysAndProbesLazilyOtherwise(t *testing.T) {
 			sql:    "SELECT o.id FROM o WHERE o.flag = 1 AND EXISTS (SELECT 1 FROM i WHERE i.y = o.x AND i.tag = 1) ORDER BY o.id",
 			want:   outerIDs(func(_, x, flag int) bool { return flag == 1 && inTag1(x) }),
 			probed: "INSERT INTO i (id, y, tag) VALUES (100001, 501, 7)",
+		},
+		{
+			name: "IN pulls back for a scan by a key of many rows",
+			sql:  "SELECT po.id FROM po WHERE po.id IN (SELECT i.y FROM i WHERE i.tag = 1) ORDER BY po.id",
+			want: []int64{1, 301, 601, 901, 1201},
+		},
+		{
+			name:   "EXISTS probes the rows of a scan by a key of few rows",
+			sql:    "SELECT few.id FROM few WHERE EXISTS (SELECT 1 FROM i WHERE i.y = few.id AND i.tag = 1) ORDER BY few.id",
+			want:   []int64{1},
+			probed: "INSERT INTO i (id, y, tag) VALUES (100001, 2, 7)",
 		},
 		{
 			name:   "IN probes the keys of the rows up to LIMIT when the inner keys are many",

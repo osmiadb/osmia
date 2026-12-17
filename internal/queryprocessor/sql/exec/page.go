@@ -277,6 +277,9 @@ func (r *run) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, hasTok bool, t
 	} else {
 		var rbuf rangeBuffer
 		var ok bool
+		if err = r.chooseRangeSemis(pp.Scan, left, env); err != nil {
+			return 0, PageTokens{}, true, err
+		}
 		if rng, ok, err = values(pp.Scan.Range, left, env, getAcct, &rbuf); err != nil {
 			return 0, PageTokens{}, true, err
 		}

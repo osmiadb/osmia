@@ -368,15 +368,8 @@ func (s *orderScan) candidateTopK() (bool, error) {
 }
 
 // sparse reports whether n candidates are fewer than one in
-// SparseOrderDenom of the row IDs that the tenant has used, for a scan with
-// no condition that the caller checks on each row. A caller that checks
-// such a condition can drop the candidates that one selection of
-// CandidateTopK kept, and each selection after it reads every candidate
-// again.
+// SparseOrderDenom of the row IDs that the tenant has used.
 func (s *orderScan) sparse(n uint64) (bool, error) {
-	if s.opts.Residual || len(s.probes) > 0 {
-		return false, nil
-	}
 	used, err := s.usedRowIDs()
 	if err != nil || used == 0 {
 		return false, err

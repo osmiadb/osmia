@@ -332,6 +332,16 @@ func (s *Statement) Transaction() *Transaction { return s.tx }
 // a scope, it is the count of the rows that the scope holds itself.
 func (s *Statement) Memory() int64 { return s.memory }
 
+// Available returns the bytes that the statement of s can still hold before
+// its working memory reaches MemoryMax.
+func (s *Statement) Available() int64 {
+	whole := s
+	if s.whole != nil {
+		whole = s.whole
+	}
+	return MemoryMax - whole.memory
+}
+
 // PeakMemory returns the highest working memory in bytes that the statement
 // of s held at any point so far.
 func (s *Statement) PeakMemory() int64 {

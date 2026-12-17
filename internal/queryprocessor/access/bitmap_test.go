@@ -2079,3 +2079,24 @@ func (m *bitmapMemTxn) RecordReadReverseBitmap(src catalog.ReadSource, _, _ uint
 	m.reverseRows += rows.Cardinality()
 	return nil
 }
+
+// rangeCursor is the ReadCursor of a test transaction: its reads are the
+// LookupRange reads of the transaction.
+type rangeCursor struct {
+	tx interface {
+		LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
+		LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error
+	}
+}
+
+func (c rangeCursor) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.tx.LookupRange(lower, upper, fn)
+}
+
+func (c rangeCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	return c.tx.LookupRangeReverse(lower, upper, fn)
+}
+
+func (rangeCursor) Close() error { return nil }
+
+func (m *bitmapMemTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }

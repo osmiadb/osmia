@@ -392,3 +392,5 @@ func TestARowOfATenantBuildsAgainInItsTenant(t *testing.T) {
 		t.Errorf("the put builds %x at %x, want %x", v, row.key, value)
 	}
 }
+
+func (m *memTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }

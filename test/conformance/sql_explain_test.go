@@ -103,6 +103,10 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM lines WHERE n = 1 AND order_id > 1", want: rows(readOf("lines", "order_id"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IN (1, 2) AND n BETWEEN 1 AND $p1 AND sku = 'pen'", params: []*osmiav1.Value{i(2)}, want: rows(readOf("lines", "order_id", "n"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IS NULL AND n IN (1)", want: rows(readOf("lines", "order_id", "n"))},
+				// A tuple of the columns of a key, in any order, narrows
+				// them together.
+				{sql: "EXPLAIN SELECT * FROM lines WHERE (n, order_id) IN ((1, 1), (1, 2))", want: rows(readOf("lines", "order_id", "n"))},
+				{sql: "EXPLAIN SELECT * FROM lines WHERE (order_id, sku) IN ((1, 'a'))", want: rows(readOf("lines"))},
 				// A statement reads its tables in the order of the text, and
 				// the range of a subquery reads the row of the query around
 				// it.
@@ -111,12 +115,18 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id")),
 				},
 				{
+					// Each EXISTS is a semi-join, with two reads of its
+					// table: the rows of one key, and the keys of every
+					// row, which it can pull back.
 					sql:  "EXPLAIN SELECT l.n FROM lines AS l WHERE l.order_id IN (1, 2) AND l.n = 1 AND EXISTS (SELECT 1 FROM orders AS o WHERE o.id = l.order_id) AND EXISTS (SELECT 1 FROM skus AS s WHERE s.sku = l.sku)",
-					want: rows(readAs("l", "lines", "order_id", "n"), readAs("o", "orders", "id"), readAs("s", "skus", "sku")),
+					want: rows(readAs("l", "lines", "order_id", "n"), readAs("o", "orders", "id"), readAs("o", "orders"), readAs("s", "skus", "sku"), readAs("s", "skus")),
 				},
 				{
+					// The IN is a semi-join, with two reads of orders: the
+					// rows of its query, and the rows of one key, which it
+					// can probe lazily.
 					sql:  "EXPLAIN SELECT l.n FROM lines AS l WHERE l.order_id IN (SELECT o.id FROM orders AS o WHERE o.id = 2)",
-					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id")),
+					want: rows(readAs("l", "lines", "order_id"), readAs("o", "orders", "id"), readAs("o", "orders", "id")),
 				},
 				{
 					sql:  "EXPLAIN SELECT o.id FROM orders AS o WHERE o.id = 2 AND EXISTS (SELECT 1 FROM orders AS p WHERE p.id > o.id)",
@@ -1076,7 +1086,9 @@ func TestExplainOfOrderBySwitchKeepsTheRowsOfEachRead(t *testing.T) {
 				{"SELECT id FROM sw WHERE x > 0 ORDER BY SWITCH $s WHEN 'a' THEN y ASC WHEN 'b' THEN y DESC END", true,
 					[]*osmiav1.Row{filterX, paged(branch(filterX, "a"), false), paged(branch(filterX, "b"), false)}},
 				{"SELECT id FROM sw WHERE id IN (SELECT id FROM sw_other WHERE x = 1) AND id IN (SELECT id FROM sw_other WHERE x = 2) ORDER BY SWITCH $s WHEN 'a' THEN id WHEN 'b' THEN y END", true,
-					[]*osmiav1.Row{paged(branch(readOf("sw", "id"), "a"), true), paged(branch(readOf("sw", "id"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), keyRead("sw_other", "INDEX", "x", "x")}},
+					// Each IN is a semi-join, which reads the rows of its
+					// query, or the row of one key of sw_other.
+					[]*osmiav1.Row{paged(branch(readOf("sw", "id"), "a"), true), paged(branch(readOf("sw", "id"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id"), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id")}},
 				{"SELECT id FROM sw_child ORDER BY SWITCH $s WHEN 'a' THEN p.x WHEN 'b' THEN p.tag END", true,
 					[]*osmiav1.Row{
 						paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "a"), true), paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "b"), true),

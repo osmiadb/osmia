@@ -49,6 +49,8 @@ type BitmapExpr struct {
 	Link *BitmapLinkExpr
 	// Children holds child expressions for BitmapAnd, BitmapOr, and BitmapNot.
 	Children []*BitmapExpr
+	// Semi is the semi-join of a BitmapSemiJoin.
+	Semi SemiJoinDriver
 }
 
 // BitmapEvalResult holds the evaluated TRUE RoaringBitmap for a BitmapExpr and
@@ -444,7 +446,7 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 	case scanplan.BitmapIsTrue:
 		return ev.evalIsTrue(e, needTrue, needFalse)
 
-	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray:
+	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: kind %d is a planned kind that the executor lowers before the scan", e.Kind)
 
 	default:

@@ -117,6 +117,10 @@ type Scan struct {
 	// the scan, the comparison of arithmetic of the term that bounds a
 	// column of the table, or nil. It is nil when no term has one.
 	TermBounds []*ArithBound
+	// Semis holds the semi-joins of the terms of the top-level AND of the
+	// WHERE of the scan, outside OPTIONAL, whose keys read the row of the
+	// scan: a run chooses how it reads their inner rows (semi.go).
+	Semis []*bind.SemiJoin
 	// at is the place of the table in the FROM of its query.
 	at Place
 }
@@ -274,6 +278,11 @@ type BitmapExpr struct {
 	FoldsIndex bool
 	Link       *PlannedLinkExpr
 	Children   []*BitmapExpr
+	// TupleAt holds, for each child of a BitmapTupleInQuery, the place in
+	// the tuples of the query of the value of its column.
+	TupleAt []int
+	// Semi is the semi-join of a BitmapSemiJoin.
+	Semi *bind.SemiJoin
 }
 
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,
@@ -309,6 +318,22 @@ type Column struct {
 	// SingleEq is true when at least one top-level '=' comparison narrows this
 	// column.
 	SingleEq bool
+	// Tuple is a condition of equality on this column and the columns of
+	// the key after it, (<columns>) IN (...), or nil. Its columns are the
+	// next len(Tuple.Order) columns of the key, from this one: the elements
+	// of Range.Columns for the others hold their own conditions, which the
+	// ranges of the tuple leave out.
+	Tuple *TupleEq
+}
+
+// TupleEq is a condition (<columns>) IN (...) on columns of a key: the
+// tuples of its list, or the expression of the form bind.FormTupleInQuery
+// whose query gives them. Order holds, for each of its columns in the
+// order of the key, the place of the value of the column in a tuple.
+type TupleEq struct {
+	Order []int
+	List  [][]*bind.Expr
+	Query *bind.Expr
 }
 
 // keyOrder returns the columns of the table in whose order a non-bitmap scan s
@@ -451,7 +476,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	if scan.usesFold(f, at) {
 		scan.Fold = f
 	}
-	scan.at, scan.TermBounds = at, termBounds(&scan.Table, at, where)
+	scan.at, scan.TermBounds, scan.Semis = at, termBounds(&scan.Table, at, where), semisOf(terms(where), at)
 	return scan
 }
 
@@ -486,15 +511,17 @@ func chooseScan(t bind.Table, tableAt int, where *bind.Expr, settled []*bind.Exp
 	hasBM := catalog.HasBitmapIndexes(t.Def)
 	var bmWhere *BitmapExpr
 	rest := slices.DeleteFunc(slices.Clone(conds), func(x *bind.Expr) bool { return slices.Contains(settled, x) })
-	if len(rest) == 1 {
-		bmWhere = extractBitmapExpr(rest[0], &t, at, bmCols, hasBM, pkKey, false)
+	plain, semis := splitSemis(rest, &t, at, bmCols, hasBM, pkKey)
+	if len(plain) == 1 {
+		bmWhere = extractBitmapExpr(plain[0], &t, at, bmCols, hasBM, pkKey, false)
 	} else {
-		bmWhere = extractAnd(rest, &t, at, bmCols, hasBM, pkKey, false)
+		bmWhere = extractAnd(plain, &t, at, bmCols, hasBM, pkKey, false)
 	}
+	bmWhere = withSemis(bmWhere, semis)
 	// Each term that extracts as under NOT holds exactly on the rows of its
-	// bitmap.
+	// bitmap. A semi-join that the run probes lazily narrows nothing.
 	exact := !slices.ContainsFunc(rest, func(x *bind.Expr) bool {
-		return extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, true) == nil
+		return x.Semi != nil || extractBitmapExpr(x, &t, at, bmCols, hasBM, pkKey, true) == nil
 	})
 	hasOrderBM := orderUsesBitmap(&t, order, at, bmCols, paginated)
 	nonNull := nonNullColumns(conds, &t, at)

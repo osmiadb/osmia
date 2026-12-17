@@ -234,13 +234,19 @@ func oneColumn(q *Subquery, what string, at int) (Column, error) {
 
 // compileExists checks EXISTS (subquery) in the scope sc. EXISTS is TRUE
 // when the subquery has a row, and FALSE otherwise: it is never NULL. The
-// subquery stops at its first row, and can have any number of columns.
+// subquery stops at its first row, and can have any number of columns. It
+// has the form FormExists, and a semi-join reads its rows when the check of
+// WHERE makes one (semijoin.go).
 func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	q, err := b.subquery(e.Query, sc)
 	if err != nil {
 		return nil, err
 	}
-	return q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
+	var x *Expr
+	x = q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
+		if x.Semi != nil {
+			return x.Semi.eval(row, env)
+		}
 		found, err := keep(q, env, func(func(int) error) (bool, error) {
 			found := false
 			err := env.Queries.Run(q, row, env, func([]types.Value, int) (bool, error) {
@@ -253,7 +259,10 @@ func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 			return types.Value{}, err
 		}
 		return types.BoolValue(found), nil
-	}), nil
+	})
+	x.Form = FormExists
+	x.semiMake = func() *SemiJoin { return b.semiExists(q, sc) }
+	return x, nil
 }
 
 // columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
@@ -343,7 +352,8 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 //
 // A fixed subquery gives the set of its values, which the statement keeps,
 // and IN looks X up in it. Another subquery runs at each evaluation, and
-// stops at the first value that X equals.
+// stops at the first value that X equals. A semi-join of IN that the
+// statement probes lazily runs its Probe instead (semijoin.go).
 func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	name := "the operator IN"
 	if e.Not {
@@ -376,20 +386,19 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	if !alike(x.typ, col.Type) {
 		return nil, mismatch(e.Query.At, fmt.Sprintf("%s compares values of the types %s and %s", name, x.typ, col.Type))
 	}
-	in := q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
+	var in *Expr
+	in = q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
+		if lazy, err := in.lazySemi(env); err != nil || lazy {
+			if err != nil {
+				return types.Value{}, err
+			}
+			return in.Semi.eval(row, env)
+		}
 		a, err := x.eval(row, env)
 		if err != nil {
 			return types.Value{}, err
 		}
-		var t types.Truth
-		if q.Fixed() {
-			var set *valueSet
-			if set, err = keep(q, env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, row, env, hold) }); err == nil {
-				t, err = set.in(a, env)
-			}
-		} else {
-			t, err = inRows(q, a, row, env)
-		}
+		t, err := q.in(a, row, env)
 		if err != nil {
 			return types.Value{}, err
 		}
@@ -400,12 +409,39 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	}, x)
 	if !e.Not {
 		in.Form, in.Args, in.Query = FormInQuery, []*Expr{x}, q
+		in.semiMake = func() *SemiJoin { return b.semiIn([]*Expr{x}, q, sc).of(in) }
 	}
 	return in, nil
 }
 
+// in returns a IN the values of the rows of the subquery q, which runs for
+// the row row in env. A fixed q gives the set of its values, which the
+// statement keeps, and in looks a up in it. Another q runs at each call, and
+// stops at the first value that a equals.
+func (q *Subquery) in(a types.Value, row []types.Value, env *Env) (types.Truth, error) {
+	if !q.Fixed() {
+		return inRows(q, a, row, env)
+	}
+	set, err := keep(q, env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, row, env, hold) })
+	if err != nil {
+		return types.Unknown, err
+	}
+	return set.in(a, env)
+}
+
+// rowValue returns the value of the row r of the subquery q for IN: the
+// value of its column, or the tuple of the values of its columns for a
+// query of more columns.
+func (q *Subquery) rowValue(r []types.Value) types.Value {
+	if len(q.Query.Columns) == 1 {
+		return r[0]
+	}
+	return tupleValue(slices.Clone(r))
+}
+
 // Values returns the values of the rows of the subquery of x, an expression
-// of the form FormInQuery whose subquery is Fixed, that can equal a value:
+// of the form FormInQuery or FormTupleInQuery whose subquery is Fixed, that
+// can equal a value, a tuple for FormTupleInQuery:
 // the values that are not NULL and hold no NULL. The subquery runs once in
 // the statement, as the evaluation of x runs it: the statement keeps the
 // set of its values, and Values and x share it. Values fails with the error
@@ -509,10 +545,11 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 func inRows(q *Subquery, a types.Value, row []types.Value, env *Env) (types.Truth, error) {
 	t := types.False
 	err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
-		if err := env.Step(a.Len() + r[0].Len()); err != nil {
+		v := q.rowValue(r)
+		if err := env.Step(a.Len() + v.Len()); err != nil {
 			return false, err
 		}
-		switch types.Eq(a, r[0]) {
+		switch types.Eq(a, v) {
 		case types.True:
 			t = types.True
 			return false, nil
@@ -531,6 +568,15 @@ func inRows(q *Subquery, a types.Value, row []types.Value, env *Env) (types.Trut
 // value has the result of a = the other. A value that names a row with its
 // tenant ID, and the same key without one, are two values of the set: a
 // value of another tenant equals the second alone.
+//
+// a = v is UNKNOWN, and not FALSE, only for a value v that holds NULL, or
+// when a holds NULL. The set keeps each value v that holds NULL apart, so
+// that IN compares a without NULL only with them after the lookup of a
+// misses: a Struct v, as a tuple is, by the set of its fields that hold
+// NULL, and by the hash of its other fields, which hold no NULL, so that IN
+// compares a only with the values v whose other fields equal those of a.
+// Each such v keeps its own fields: (1, NULL) and (NULL, 2) are two values,
+// and (1, 9) = (1, NULL) is UNKNOWN while (5, 9) = (1, NULL) is FALSE.
 type valueSet struct {
 	// null is true when the set has NULL.
 	null bool
@@ -538,9 +584,44 @@ type valueSet struct {
 	// of the values of each hash.
 	values []types.Value
 	byHash map[uint64][]int
-	// partial holds the values that hold NULL in an element, a field, or a
-	// value of a Map: a = such a value is never TRUE, and can be UNKNOWN.
+	// partial holds the values that hold NULL in an element or a value of
+	// a Map, and are not Structs.
 	partial []types.Value
+	// nullFields holds the Struct values that hold NULL in a field, by the
+	// fields that hold NULL.
+	nullFields []*nullFields
+}
+
+// nullFields holds the Struct values of a valueSet whose fields at the
+// places of null hold NULL, and whose other fields hold no NULL: their
+// positions in the values of the set, by the hash of their other fields.
+type nullFields struct {
+	null   []bool
+	byHash map[uint64][]int
+}
+
+// fieldsHoldingNull returns, for the Struct value v, whether each field of
+// v holds NULL.
+func fieldsHoldingNull(v types.Value) []bool {
+	fs := v.Fields()
+	null := make([]bool, len(fs))
+	for i, f := range fs {
+		null[i] = holdsNullValue(f)
+	}
+	return null
+}
+
+// hashOthers returns the hash of the fields of the Struct value v that are
+// not at the places of null.
+func hashOthers(v types.Value, null []bool) uint64 {
+	fs := v.Fields()
+	others := make([]types.Value, 0, len(fs))
+	for i, f := range fs {
+		if !null[i] {
+			others = append(others, f)
+		}
+	}
+	return hashOf(types.StructValue(others))
 }
 
 // collectValues runs the subquery q for the row row in env, and returns the
@@ -549,7 +630,7 @@ type valueSet struct {
 func collectValues(q *Subquery, row []types.Value, env *Env, hold func(int) error) (*valueSet, error) {
 	s := &valueSet{byHash: map[uint64][]int{}}
 	err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
-		v := r[0]
+		v := q.rowValue(r)
 		var h uint64
 		if v.IsNull() {
 			if s.null {
@@ -576,11 +657,25 @@ func (s *valueSet) add(v types.Value, h uint64) {
 		s.null = true
 		return
 	}
-	s.byHash[h] = append(s.byHash[h], len(s.values))
+	at := len(s.values)
+	s.byHash[h] = append(s.byHash[h], at)
 	s.values = append(s.values, v)
-	if holdsNullValue(v) {
-		s.partial = append(s.partial, v)
+	if !holdsNullValue(v) {
+		return
 	}
+	if v.Kind() != types.Struct {
+		s.partial = append(s.partial, v)
+		return
+	}
+	null := fieldsHoldingNull(v)
+	i := slices.IndexFunc(s.nullFields, func(g *nullFields) bool { return slices.Equal(g.null, null) })
+	if i < 0 {
+		i = len(s.nullFields)
+		s.nullFields = append(s.nullFields, &nullFields{null: null, byHash: map[uint64][]int{}})
+	}
+	g := s.nullFields[i]
+	oh := hashOthers(v, null)
+	g.byHash[oh] = append(g.byHash[oh], at)
 }
 
 // has reports whether s has a value that equal finds equal to v, whose
@@ -601,8 +696,9 @@ func (s *valueSet) has(v types.Value, h uint64, equal func(a, b types.Value) boo
 // in returns a IN the values of s in the three-valued logic. a = v is TRUE
 // only when a and v are equal and hold no NULL, so in looks a up by its
 // hash. a = v is UNKNOWN only when a or v is NULL or holds NULL, so in
-// compares a only with those values. It counts each comparison in the
-// account of env.
+// compares a without NULL only with the values that hold NULL, and with a
+// Struct value only when its fields without NULL equal those of a. It
+// counts each comparison in the account of env.
 func (s *valueSet) in(a types.Value, env *Env) (types.Truth, error) {
 	switch {
 	case len(s.values) == 0 && !s.null:
@@ -613,21 +709,49 @@ func (s *valueSet) in(a types.Value, env *Env) (types.Truth, error) {
 	if err := env.Step(a.Len()); err != nil {
 		return types.Unknown, err
 	}
-	maybe := s.values
-	if !holdsNullValue(a) {
-		found, err := s.has(a, hashOf(a), types.Equal, env)
-		switch {
-		case err != nil:
-			return types.Unknown, err
-		case found:
-			return types.True, nil
+	if holdsNullValue(a) {
+		if s.null {
+			return types.Unknown, nil
 		}
-		maybe = s.partial
+		return s.unknownIn(a, s.values, env)
 	}
-	if s.null {
+	found, err := s.has(a, hashOf(a), types.Equal, env)
+	switch {
+	case err != nil:
+		return types.Unknown, err
+	case found:
+		return types.True, nil
+	case s.null:
 		return types.Unknown, nil
 	}
-	for _, v := range maybe {
+	if a.Kind() == types.Struct {
+		for _, g := range s.nullFields {
+			// The hash of the other fields of a for each group takes work
+			// whether the group has a candidate or not.
+			if err := env.Work.Pass(a.Len()); err != nil {
+				return types.Unknown, err
+			}
+			at := g.byHash[hashOthers(a, g.null)]
+			if len(at) == 0 {
+				continue
+			}
+			maybe := make([]types.Value, len(at))
+			for i, j := range at {
+				maybe[i] = s.values[j]
+			}
+			if t, err := s.unknownIn(a, maybe, env); err != nil || t == types.Unknown {
+				return t, err
+			}
+		}
+	}
+	return s.unknownIn(a, s.partial, env)
+}
+
+// unknownIn returns UNKNOWN when a = v is UNKNOWN for a value v of vs, and
+// FALSE otherwise: a = v is TRUE for none of them. It counts each
+// comparison in the account of env.
+func (s *valueSet) unknownIn(a types.Value, vs []types.Value, env *Env) (types.Truth, error) {
+	for _, v := range vs {
 		if err := env.Work.Pass(a.Len() + v.Len()); err != nil {
 			return types.Unknown, err
 		}

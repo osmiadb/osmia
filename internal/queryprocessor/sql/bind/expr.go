@@ -74,6 +74,16 @@ const (
 	// FormOptional is OPTIONAL (Args[0]): the condition of the OPTIONAL
 	// item Optional - 1, which a run that omits the item does not evaluate.
 	FormOptional
+	// FormTupleIn is (Args[0], ...) IN (Tuples[0], ...), with a tuple on the
+	// left, a list of tuples, and without NOT. Each element of Tuples holds
+	// as many expressions as Args.
+	FormTupleIn
+	// FormTupleInQuery is (Args[0], ...) IN (Query), with a tuple on the
+	// left, a subquery of as many columns, and without NOT.
+	FormTupleInQuery
+	// FormExists is EXISTS (<query>), without NOT. Semi is its semi-join,
+	// or nil.
+	FormExists
 )
 
 // Expr is an expression after bind. It holds no value of a parameter: Eval
@@ -115,9 +125,18 @@ type Expr struct {
 	// Optional is 1 + the index of the OPTIONAL item of the form
 	// FormOptional, and 0 for another form.
 	Optional int
-	// Query is the subquery of the form FormInQuery, of a subquery that gives
-	// one value, and of ARRAY(<query>), and nil otherwise. Of these, only the
-	// form FormInQuery evaluates an operand, Args[0], besides the subquery.
+	// Tuples holds the tuples of the list of the form FormTupleIn.
+	Tuples [][]*Expr
+	// Semi is the semi-join of an expression of the form FormInQuery,
+	// FormTupleInQuery, or FormExists that is one, and nil otherwise.
+	// semiMake makes it, or returns nil, for a term of the top-level AND of
+	// WHERE.
+	Semi     *SemiJoin
+	semiMake func() *SemiJoin
+	// Query is the subquery of the forms FormInQuery and FormTupleInQuery,
+	// of a subquery that gives one value, and of ARRAY(<query>), and nil
+	// otherwise. Of these, only the forms FormInQuery and FormTupleInQuery
+	// evaluate operands, Args, besides the subquery.
 	Query *Subquery
 	// name is the default output column name of the expression (for a column,
 	// a simple '.' chain, or a multi-field projection a.b.(...)), or "".
@@ -135,7 +154,9 @@ type Expr struct {
 	// and nil for another expression.
 	arith *arithChain
 	// constant is the value of a constant, and nil for another expression.
+	// param is true for a parameter.
 	constant *types.Value
+	param    bool
 	// shortcut is the key that the expression takes from the keys of an
 	// ENFORCED link without the read of the target row, and nil for another
 	// expression.
@@ -351,6 +372,8 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 		return b.compileBetween(e, sc)
 	case *syntax.In:
 		return b.compileIn(e, sc)
+	case *syntax.Tuple:
+		return nil, tupleOutOfPlace(e)
 	case *syntax.Like:
 		return b.compileLike(e, sc)
 	case *syntax.Case:
@@ -757,6 +780,16 @@ func (b *binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, erro
 		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", clause, x.typ))
 	}
 	return x, nil
+}
+
+// where checks the condition e of the WHERE of a scan of the tables of the
+// scope sc, as condition does, and makes the semi-joins of its terms.
+func (b *binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
+	x, err := b.condition(e, sc, "WHERE")
+	if err == nil {
+		semiTerms(x)
+	}
+	return x, err
 }
 
 // assigned checks the expression e, whose value a statement writes to the

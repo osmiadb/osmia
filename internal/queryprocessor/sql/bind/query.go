@@ -583,7 +583,7 @@ func (b *binder) bindSelectPart(s *syntax.Select, sc *scope) (selectPart, error)
 		return selectPart{}, err
 	}
 	if s.Where != nil {
-		if out.Where, err = b.condition(s.Where, sc, "WHERE"); err != nil {
+		if out.Where, err = b.where(s.Where, sc); err != nil {
 			return selectPart{}, err
 		}
 	}

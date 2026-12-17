@@ -217,7 +217,8 @@ func TestAParameterOfAQueryOfWithKeepsTheItemOfItsText(t *testing.T) {
 }
 
 // A query of WITH is Optional when each item of FROM that names it is
-// inside an OPTIONAL item, and so are the subqueries inside it.
+// inside an OPTIONAL item, and so are the subqueries inside it: the Probe
+// of the semi-join of the IN of its WHERE too.
 func TestAQueryOfWithIsOptionalWhenOnlyOptionalItemsReadIt(t *testing.T) {
 	var n int
 	c := oneTable{t: itemsWithNote(t), reads: &n}
@@ -227,8 +228,8 @@ func TestAQueryOfWithIsOptionalWhenOnlyOptionalItemsReadIt(t *testing.T) {
 	}{
 		{"WITH x AS (SELECT u.id FROM t AS u) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n)) AND EXISTS (SELECT 1 FROM x)", []bool{false, false, true}},
 		{"WITH x AS (SELECT u.id FROM t AS u) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM x) AND OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n))", []bool{false, false, true}},
-		{"WITH x AS (SELECT u.id FROM t AS u WHERE u.id IN (SELECT v.id FROM t AS v)) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n))", []bool{true, true, true}},
-		{"WITH x AS (SELECT u.id FROM t AS u WHERE u.id IN (SELECT v.id FROM t AS v)) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n)) AND EXISTS (SELECT 1 FROM x)", []bool{false, false, false, true}},
+		{"WITH x AS (SELECT u.id FROM t AS u WHERE u.id IN (SELECT v.id FROM t AS v)) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n))", []bool{true, true, true, true}},
+		{"WITH x AS (SELECT u.id FROM t AS u WHERE u.id IN (SELECT v.id FROM t AS v)) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n)) AND EXISTS (SELECT 1 FROM x)", []bool{false, false, false, false, true}},
 	} {
 		st, err := bindIn(t, tc.sql, c, c)
 		if err != nil {

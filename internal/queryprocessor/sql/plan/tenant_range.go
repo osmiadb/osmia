@@ -76,7 +76,8 @@ func tenantRange(conds []*bind.Expr, place Place, slot int) *TenantRange {
 				compare(op, v)
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIsNull, bind.FormInQuery,
-			bind.FormHasAny, bind.FormHasAll, bind.FormOptional:
+			bind.FormHasAny, bind.FormHasAll, bind.FormOptional,
+			bind.FormTupleIn, bind.FormTupleInQuery, bind.FormExists:
 		}
 	}
 	if len(r.Equal)+len(r.Arrays)+len(r.Lower)+len(r.Upper) == 0 {

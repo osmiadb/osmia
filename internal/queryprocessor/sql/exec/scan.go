@@ -49,7 +49,26 @@ func init() { register((*run).scanRows) }
 func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (r access.Range, ok bool, err error) {
 	r.Key = pr.Key
 	buf.columns = buf.columns[:0]
-	for _, c := range pr.Columns {
+	for i := 0; i < len(pr.Columns); i++ {
+		c := pr.Columns[i]
+		if c.Tuple != nil {
+			rows, ok, err := tupleValues(c.Tuple, left, env, acct)
+			switch {
+			case err != nil:
+				return access.Range{}, false, err
+			case ok && len(rows) == 0:
+				return access.Range{}, false, nil
+			case ok:
+				buf.columns = append(buf.columns, access.Column{Tuples: rows})
+				for range len(c.Tuple.Order) - 1 {
+					buf.columns = append(buf.columns, access.Column{})
+				}
+				i += len(c.Tuple.Order) - 1
+				continue
+			}
+			// A condition of tuples that narrows nothing leaves the column
+			// its own conditions.
+		}
 		var col access.Column
 		first := len(buf.equal)
 		for _, xs := range c.Equal {
@@ -65,6 +84,12 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 			buf.equal = append(buf.equal, vs)
 		}
 		for _, x := range c.Queries {
+			if lazy, err := lazySemi(x, env); err != nil || lazy {
+				if err != nil {
+					return access.Range{}, false, err
+				}
+				continue
+			}
 			vs, err := x.Values(env)
 			switch {
 			case err != nil:
@@ -140,6 +165,74 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 		r.Columns = buf.columns
 	}
 	return r, true, nil
+}
+
+// tupleValues returns the tuples of the condition te for the row left, in
+// the environment env, with their values in the order of the columns of the
+// key: the tuples of its list, or of the rows of its query, that hold no
+// NULL, as a NULL equals no value. ok is false when the evaluation of a
+// tuple of the list, or the run of the query, fails: the condition then
+// narrows nothing. It counts more than one tuple in the account that acct
+// gives.
+func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func() *account.Statement) (rows [][]types.Value, ok bool, err error) {
+	keyOrder := func(vs []types.Value) []types.Value {
+		out := make([]types.Value, len(te.Order))
+		for j, at := range te.Order {
+			out[j] = vs[at]
+		}
+		return out
+	}
+	if te.Query != nil {
+		if lazy, err := lazySemi(te.Query, env); err != nil || lazy {
+			return nil, false, err
+		}
+		vs, err := te.Query.Values(env)
+		if err != nil {
+			return nil, false, nil
+		}
+		for _, v := range vs {
+			rows = append(rows, keyOrder(v.Fields()))
+		}
+	} else {
+	list:
+		for _, xs := range te.List {
+			vs := make([]types.Value, len(xs))
+			for j, x := range xs {
+				v, err := x.Eval(left, env)
+				if err != nil {
+					return nil, false, nil
+				}
+				vs[j] = v
+			}
+			for _, v := range vs {
+				if v.IsNull() {
+					continue list
+				}
+			}
+			rows = append(rows, keyOrder(vs))
+		}
+	}
+	if len(rows) > 1 {
+		size := 0
+		for _, r := range rows {
+			size += account.ValuesMemorySize(r)
+		}
+		if err := acct().Hold(size); err != nil {
+			return nil, false, err
+		}
+	}
+	return rows, true, nil
+}
+
+// lazySemi reports whether the condition x is the condition In of a
+// semi-join that the statement probes lazily, which narrows no read: the
+// statement chooses for it, when it has not, in env.
+func lazySemi(x *bind.Expr, env *bind.Env) (bool, error) {
+	if x.Semi == nil {
+		return false, nil
+	}
+	mode, err := env.Queries.SemiMode(x.Semi, env)
+	return mode == bind.SemiLazy, err
 }
 
 // equalValues returns the values of a condition of equality for the row
@@ -260,6 +353,13 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			}
 		}
 		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
+
+	case scanplan.BitmapTupleInQuery:
+		return tupleInQueryLeaf(e, env, acct, fallback)
+
+	case scanplan.BitmapSemiJoin:
+		d := &semiDriver{r: r, s: e.Semi, env: env, leaf: e.Children[0], left: left, acct: acct, rowSource: baseRowSource, hasBM: baseHasBM}
+		return &access.BitmapExpr{Kind: scanplan.BitmapSemiJoin, Source: baseRowSource, Semi: d}, nil
 
 	case scanplan.BitmapRange:
 		lo := make([]scanplan.Bound[types.Value], 0, len(e.Lower))
@@ -434,6 +534,44 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 	return nil, fmt.Errorf("unknown planned bitmap expression kind %d", e.Kind)
 }
 
+// tupleInQueryLeaf lowers the BitmapTupleInQuery e: the OR, over the
+// tuples of its query without NULL, of the AND of the BitmapEq of its
+// children with the values of the tuple. A query without such a tuple
+// gives the BitmapIn of no value, which no row matches. A run of the query
+// that fails narrows nothing, as fallback does for a leaf, under the read
+// of the first child.
+func tupleInQueryLeaf(e *plan.BitmapExpr, env *bind.Env, acct func() *account.Statement, fallback func(*plan.BitmapExpr) (*access.BitmapExpr, error)) (*access.BitmapExpr, error) {
+	first := e.Children[0]
+	vs, err := e.Value.Values(env)
+	if err != nil {
+		return fallback(first)
+	}
+	if len(vs) == 0 {
+		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: first.Key.ID, Source: first.Source}, nil
+	}
+	if len(vs) > 1 {
+		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+			return nil, err
+		}
+	}
+	ors := make([]*access.BitmapExpr, len(vs))
+	for i, v := range vs {
+		fs := v.Fields()
+		ands := make([]*access.BitmapExpr, len(e.Children))
+		for j, ch := range e.Children {
+			ands[j] = &access.BitmapExpr{Kind: scanplan.BitmapEq, IndexID: ch.Key.ID, Source: ch.Source, Value: fs[e.TupleAt[j]]}
+		}
+		ors[i] = ands[0]
+		if len(ands) > 1 {
+			ors[i] = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: ands}
+		}
+	}
+	if len(ors) == 1 {
+		return ors[0], nil
+	}
+	return &access.BitmapExpr{Kind: scanplan.BitmapOr, Children: ors}, nil
+}
+
 // keyRange3VL is a range of a key that evalRange3VL evaluated. empty is
 // true when the range holds no value, and unknown when a value of a
 // condition is NULL. nullFalse is true when a condition IN (...) or IN
@@ -447,7 +585,30 @@ type keyRange3VL struct {
 func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq bool) (kr keyRange3VL, failed bool, err error) {
 	kr.rng.Key = pr.Key
 	cols := make([]access.Column, 0, len(pr.Columns))
-	for _, c := range pr.Columns {
+	for i := 0; i < len(pr.Columns); i++ {
+		c := pr.Columns[i]
+		if c.Tuple != nil {
+			rows, ok, err := tupleValues(c.Tuple, left, env, acct)
+			switch {
+			case err != nil:
+				return keyRange3VL{}, false, err
+			case !ok:
+				if perr := r.acct.Pass(0); perr != nil {
+					return keyRange3VL{}, false, perr
+				}
+				return keyRange3VL{}, true, nil
+			}
+			col := access.Column{Tuples: rows}
+			if len(rows) == 0 {
+				col.Tuples, kr.empty = nil, true
+			}
+			cols = append(cols, col)
+			for range len(c.Tuple.Order) - 1 {
+				cols = append(cols, access.Column{})
+			}
+			i += len(c.Tuple.Order) - 1
+			continue
+		}
 		var col access.Column
 		for _, xs := range c.Equal {
 			if xs == nil {
@@ -531,6 +692,12 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			col.Equal = append(col.Equal, []types.Value{v})
 		}
 		for _, qx := range c.Queries {
+			if lazy, err := lazySemi(qx, env); err != nil || lazy {
+				if err != nil {
+					return keyRange3VL{}, false, err
+				}
+				continue
+			}
 			vs, hasNull, qerr := qx.ValuesWithNull(env)
 			if qerr != nil {
 				if perr := r.acct.Pass(0); perr != nil {
@@ -781,6 +948,9 @@ func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *co
 	if c != nil {
 		buf = &c.ranges
 	}
+	if err := r.chooseRangeSemis(s, left, env); err != nil {
+		return err
+	}
 	rng, ok, err := values(s.Range, left, env, getAcct, buf)
 	if err != nil || !ok {
 		return err
@@ -838,11 +1008,13 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			OrderUpper:       orderUpper,
 			OrderNullOnly:    orderNullOnly,
 			OrderExcludeNull: orderExcludeNull,
-			Where:            remWhere,
 			LazyLinks:        lazyLinks,
 			ScanLimit:        access.PageScanNoLimit,
 			OrderSource:      clo.OrderSource,
 			RowSource:        rowSource,
+		}
+		if opts.Where, err = r.chooseBitmapSemis(s, remWhere, env, r.crossLinkPageCount(s, opts)); err != nil {
+			return err
 		}
 		_, err = access.ScanCrossLinkPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
@@ -866,6 +1038,9 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			return err
 		}
 		opts.ScanLimit = access.PageScanNoLimit
+		if opts.Where, err = r.chooseBitmapSemis(s, opts.Where, env, r.bitmapPageCount(s, opts)); err != nil {
+			return err
+		}
 		opts.Columns = s.ColumnsIn(env)
 		if w, ok := r.wants[s]; ok {
 			opts.Want, opts.Residual = w.n, w.residual
@@ -892,23 +1067,21 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
 	keyRange := access.Range{Key: bp.OrderKey}
+	// wholeKey is true when the scan reads each live row: no range narrows
+	// the order of the primary key.
+	wholeKey := bp.OrderKey.Kind == catalog.PrimaryKeyKind
 	if bp.OrderByKey {
 		r, empty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
 		if empty {
 			return nil
 		}
 		if r != nil {
-			keyRange = *r
+			keyRange, wholeKey = *r, false
 		}
 		localWhere = rest
 	}
 
-	if localWhere == nil && len(lazyLinks) == 0 && !bp.OrderByKey {
-		// A run that omits each term of WHERE reads every live row.
-		localWhere = &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: rowSource}
-	}
 	opts := access.BitmapScanOptions{
-		Where:       localWhere,
 		LazyLinks:   lazyLinks,
 		OrderByKey:  bp.OrderByKey,
 		OrderPKDesc: bp.OrderPKDesc,
@@ -916,10 +1089,63 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		KeySource:   bp.OrderSource,
 		PKSource:    bp.PKSource,
 		RowSource:   rowSource,
-		Columns:     s.ColumnsIn(env),
-		Columnar:    r.colBitmap(s, s.Unordered || hook != nil && hook.unordered, env),
-		Unordered:   s.Unordered || hook != nil && hook.unordered,
 	}
+	// withWhere returns opts with the predicate where. A scan without a
+	// predicate, a link, or an order reads every live row: in the order of
+	// the primary key when a semi-join that it probes lazily was its
+	// predicate, so that it reads the rows that the statement takes alone,
+	// as a scan by the key would.
+	withWhere := func(where *access.BitmapExpr) access.BitmapScanOptions {
+		o := opts
+		switch {
+		case where != nil || len(lazyLinks) > 0 || bp.OrderByKey:
+			o.Where = where
+		case localWhere != nil:
+			o.OrderByKey, o.KeyRange, o.KeySource = true, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
+		default:
+			// A run that omits each term of WHERE reads every live row.
+			o.Where = &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: rowSource}
+		}
+		return o
+	}
+	// rows counts the candidates of the scan in the order of its key, or of
+	// the primary key for a scan in another order, up to the cutoff of a
+	// page: the candidates are the same in each order.
+	rows := scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+		rng, src := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
+		if bp.OrderByKey {
+			rng = keyRange
+			if bp.OrderSource != nil {
+				src = bp.OrderSource
+			}
+		}
+		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind == catalog.UniqueKeyKind}
+		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, opts, func(access.Row, int) (access.PageAction, error) {
+			return pageAction(row()), nil
+		})
+		return err
+	})
+	chosen, err := r.chooseBitmapSemis(s, localWhere, env, func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
+		if where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
+			return rows(tx, acct, where, limit)
+		}
+		// The candidates of a scan of each live row, in the order of its
+		// row IDs or of its primary key, are the rows of the bitmap of its
+		// predicate.
+		res, err := access.EvalBitmap(tx, acct, r.table(s.Table.TableRef), where)
+		if err != nil {
+			return 0, false, err
+		}
+		defer res.Release()
+		return res.Rows.Cardinality(), true, nil
+	})
+	if err != nil {
+		return err
+	}
+	opts = withWhere(chosen)
+	opts.Columns = s.ColumnsIn(env)
+	opts.Columnar = r.colBitmap(s, s.Unordered || hook != nil && hook.unordered, env)
+	opts.Unordered = s.Unordered || hook != nil && hook.unordered
 	return access.ScanBitmap(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {

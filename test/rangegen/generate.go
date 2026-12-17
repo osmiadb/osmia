@@ -588,7 +588,12 @@ func genRandomStmt(cluster *Cluster, src *choice.Source) *StmtSpec {
 		}
 		stmt = &StmtSpec{Kind: StmtSelect, Table: aName, Alias: "a", Proj: ProjAll}
 		subWhere := genWhere(bTbl, "b", stmt, src, nil)
-		inSQL := "a." + aTbl.Columns[aCol].Name + " IN (SELECT b." + bTbl.Columns[bCol].Name + " FROM " + bName + " AS b WHERE " + subWhere.SQL + ")"
+		// GROUP BY keeps the IN from being a semi-join, whose read set
+		// depends on the numbers of the rows at the run, which the shadow
+		// does not model: the IN keeps the values of its query, and
+		// narrows by them. GROUP BY gives the same values.
+		bColName := bTbl.Columns[bCol].Name
+		inSQL := "a." + aTbl.Columns[aCol].Name + " IN (SELECT b." + bColName + " FROM " + bName + " AS b WHERE " + subWhere.SQL + " GROUP BY b." + bColName + ")"
 		inExpr := &Expr{
 			Kind: ExprInQuery,
 			Col:  aCol,

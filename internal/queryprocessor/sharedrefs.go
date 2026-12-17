@@ -459,6 +459,8 @@ func (r *sharedRefs) expr(expr syntax.Expr) {
 		r.expr(e.X)
 		r.exprs(e.List...)
 		r.query(e.Query)
+	case *syntax.Tuple:
+		r.exprs(e.Elems...)
 	case *syntax.Like:
 		r.exprs(e.X, e.Pattern, e.Escape)
 	case *syntax.Case:

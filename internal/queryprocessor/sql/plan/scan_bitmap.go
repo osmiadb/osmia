@@ -417,7 +417,8 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			return
 		}
 		switch e.Kind {
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct:
+		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery,
+			scanplan.BitmapSemiJoin:
 			for _, ch := range e.Children {
 				attachTargetExpr(ch, hc)
 			}
@@ -441,7 +442,8 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			defer func() { optional = false }()
 		}
 		switch e.Kind {
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct:
+		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery,
+			scanplan.BitmapSemiJoin:
 			for _, ch := range e.Children {
 				attachWhere(ch)
 			}
@@ -563,8 +565,10 @@ func hasNonPKBitmapLeaf(e *BitmapExpr) bool {
 		return false
 	}
 	switch e.Kind {
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct:
+	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapSemiJoin:
 		return slices.ContainsFunc(e.Children, hasNonPKBitmapLeaf)
+	case scanplan.BitmapTupleInQuery:
+		return true
 	case scanplan.BitmapPK, scanplan.BitmapUnique:
 		return false
 	case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
@@ -606,8 +610,11 @@ func keysCombined(e *BitmapExpr) bool {
 
 // keyOfLeaf returns the key of e when e is a leaf of the primary key or of a
 // UNIQUE constraint: a BitmapPK, a BitmapUnique, or the BitmapNotDistinct of
-// two such leaves.
+// two such leaves, alone or as the narrowing of a BitmapSemiJoin.
 func keyOfLeaf(e *BitmapExpr) (catalog.Key, bool) {
+	if e.Kind == scanplan.BitmapSemiJoin {
+		e = e.Children[0]
+	}
 	if e.Kind == scanplan.BitmapNotDistinct {
 		e = e.Children[0]
 	}
@@ -618,7 +625,7 @@ func keyOfLeaf(e *BitmapExpr) (catalog.Key, bool) {
 		return e.Key, true
 	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapEq, scanplan.BitmapIn,
 		scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
-		scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray,
+		scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin,
 		scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 	}
 	return catalog.Key{}, false
@@ -649,7 +656,7 @@ func isCompoundBitmapPK(e *BitmapExpr) bool {
 		return slices.ContainsFunc(e.Children, isCompoundBitmapPK)
 	case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
 		scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapUnique, scanplan.BitmapLink,
-		scanplan.BitmapInArray, scanplan.BitmapNotDistinct:
+		scanplan.BitmapInArray, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
 		return false
 	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 	}
@@ -856,6 +863,14 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		if rt.LinkCol != nil && rt.LinkCol.RelOffset == at.Offset && fixedExprs(at, l) {
 			return extractLinkHas(scanplan.BitmapHasAny, rt.LinkCol, l, t, exact)
 		}
+		return nil
+
+	case bind.FormTupleIn, bind.FormTupleInQuery:
+		return extractTupleIn(x, t, at, bmCols, hasBM, pkKey, exact)
+
+	case bind.FormExists:
+		// A semi-join narrows by its condition In alone, through the
+		// BitmapSemiJoin of the top-level AND (splitSemis).
 		return nil
 
 	case bind.FormOther:
@@ -1204,7 +1219,8 @@ func leafPos(e *BitmapExpr) (int, bool) {
 			return eq.Pos, true
 		}
 		return eq.Pos, eq.Kind == scanplan.BitmapEq && null.Kind == scanplan.BitmapIsNull && eq.Key == null.Key
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapLink:
+	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapLink,
+		scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
 	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 	}
 	return 0, false
@@ -1361,7 +1377,7 @@ func mergeRangeChildren(children []*BitmapExpr) []*BitmapExpr {
 			out = append(out, &cp)
 		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery,
 			scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK,
-			scanplan.BitmapUnique, scanplan.BitmapNotDistinct, scanplan.BitmapInArray,
+			scanplan.BitmapUnique, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin,
 			scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 			out = append(out, ch)
 		}

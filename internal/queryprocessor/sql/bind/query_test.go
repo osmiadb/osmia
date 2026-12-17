@@ -239,6 +239,19 @@ func (r *oneScan) Keep(_ *Subquery, build func(hold func(size int) error) (any, 
 }
 
 // Follow finds no row: the tests of oneScan follow no path.
+func (*oneScan) SemiMode(*SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+
+// ProbeSemi runs the Probe of s for the row of the key key, as the executor
+// does for a statement that chose for no semi-join.
+func (r *oneScan) ProbeSemi(s *SemiJoin, key, row []types.Value, env *Env) (bool, error) {
+	found := false
+	err := r.Run(s.Probe, s.ProbeFrame(key, row), env, func([]types.Value, int) (bool, error) {
+		found = true
+		return false, nil
+	})
+	return found, err
+}
+
 func (r *oneScan) Follow(*Path, []types.Value, string) ([]types.Value, bool, error) {
 	return nil, false, nil
 }

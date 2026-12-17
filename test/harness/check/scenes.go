@@ -1157,6 +1157,10 @@ func hasMultiBitmapFilter(sql, table string) bool {
 			for _, v := range x.List {
 				walk(v)
 			}
+		case *syntax.Tuple:
+			for _, v := range x.Elems {
+				walk(v)
+			}
 		case *syntax.Call:
 			for _, arg := range x.Args {
 				walk(arg)

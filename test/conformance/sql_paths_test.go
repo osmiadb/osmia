@@ -351,13 +351,15 @@ func TestInAQueryNarrowsARead(t *testing.T) {
 				sql  string
 				want []*osmiav1.Row
 			}{
-				{"EXPLAIN " + narrowed, rows(readAs("l", "invoice_lines", "invoice_id"), readAs("i", "invoices"))},
-				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id > 10)", rows(keyReadAs("p", "payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices", "id"))},
+				// An IN that is a semi-join reads the rows of its query, or
+				// the row of one key of invoices.
+				{"EXPLAIN " + narrowed, rows(readAs("l", "invoice_lines", "invoice_id"), readAs("i", "invoices"), readAs("i", "invoices", "id"))},
+				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id > 10)", rows(keyReadAs("p", "payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices", "id"), readAs("i", "invoices", "id"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id IN (SELECT k.v FROM keys AS k) AND i.note IS NULL", rows(readAs("i", "invoices", "id"), readAs("k", "keys"))},
 				{"EXPLAIN SELECT p.id FROM payments AS p WHERE p.invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.id = p.id + 9)", rows(readAs("p", "payments"), readAs("i", "invoices", "id"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id IN (SELECT k.v FROM keys AS k WHERE uuidv7() IS NOT NULL)", rows(readAs("i", "invoices"), readAs("k", "keys"))},
 				{"EXPLAIN SELECT i.id FROM invoices AS i WHERE i.id NOT IN (SELECT k.v FROM keys AS k)", rows(readAs("i", "invoices"), readAs("k", "keys"))},
-				{"EXPLAIN DELETE FROM payments WHERE invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", rows(keyRead("payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices"))},
+				{"EXPLAIN DELETE FROM payments WHERE invoice_id IN (SELECT i.id FROM invoices AS i WHERE i.note IS NOT NULL)", rows(keyRead("payments", "INDEX", "invoice_id", "invoice_id"), readAs("i", "invoices"), readAs("i", "invoices", "id"))},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)
 			}

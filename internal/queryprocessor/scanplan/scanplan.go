@@ -16,8 +16,8 @@ import "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 // BitmapExprKind identifies a node in a 3-valued bitmap predicate tree.
 // The planner emits each kind but BitmapIsNotNull, BitmapAllRows, and
 // BitmapIsTrue. The access layer evaluates each kind but BitmapInQuery,
-// BitmapNotDistinct, and BitmapInArray, which the executor lowers to the
-// kinds that it evaluates.
+// BitmapNotDistinct, BitmapInArray, BitmapTupleInQuery, and
+// BitmapSemiJoin, which the executor lowers to the kinds that it evaluates.
 type BitmapExprKind uint8
 
 const (
@@ -77,6 +77,18 @@ const (
 	// BitmapIsTrue is its one child IS TRUE: TRUE where the child is TRUE,
 	// and FALSE on every other live row.
 	BitmapIsTrue
+	// BitmapTupleInQuery is (<col>, ...) IN (<query>) on columns with
+	// indexes: each child is the BitmapEq of a column of the tuple, without
+	// its value. The executor lowers it to the BitmapOr, over the tuples of
+	// the query, of the BitmapAnd of the children with the values of the
+	// tuple, so that a row matches the values of one tuple together.
+	BitmapTupleInQuery
+	// BitmapSemiJoin is a semi-join, a term of the top-level AND: its child
+	// is the leaf that narrows the rows of the scan to the keys of the inner
+	// rows, when the scan pulls them back, and it narrows nothing when the
+	// scan probes lazily. The executor lowers it to that leaf, or leaves it
+	// out.
+	BitmapSemiJoin
 )
 
 // LinkCol describes one constituent column of a LINK on a table: either a

@@ -152,9 +152,56 @@ func matchesRemainingPK(rest []bind.SortKey, def *catalog.Table, prefix []int, a
 }
 
 // conditions holds the top-level AND conditions that narrow a primary key or
-// UNIQUE constraint scan, keyed by column position in the table.
+// UNIQUE constraint scan, keyed by column position in the table, and the
+// conditions (<columns>) IN (...) on columns of the table.
 type conditions struct {
 	byColumn map[int]*Column
+	tuples   []tupleCond
+}
+
+// tupleCond is a condition (<columns>) IN (...): the positions of its
+// columns in the table, in the order of its tuples, and its tuples.
+type tupleCond struct {
+	cols  []int
+	list  [][]*bind.Expr
+	query *bind.Expr
+}
+
+// tupleColumns returns the positions in t of the expressions xs, when each
+// is a column of t at place at, and no two are one column.
+func tupleColumns(xs []*bind.Expr, t *bind.Table, at Place) ([]int, bool) {
+	cols := make([]int, len(xs))
+	for i, x := range xs {
+		pos, ok := directColPos(x, t, at)
+		if !ok || slices.Contains(cols[:i], pos) {
+			return nil, false
+		}
+		cols[i] = pos
+	}
+	return cols, true
+}
+
+// tupleAt returns the condition of c on the columns of the key k from its
+// column i on, in any order, and its TupleEq for the order of k, or nil.
+func (c conditions) tupleAt(k keyDef, i int) *TupleEq {
+	for _, tc := range c.tuples {
+		w := len(tc.cols)
+		if i+w > len(k.columns) {
+			continue
+		}
+		order := make([]int, w)
+		ok := true
+		for j, kc := range k.columns[i : i+w] {
+			if order[j] = slices.Index(tc.cols, kc.pos); order[j] < 0 {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return &TupleEq{Order: order, List: tc.list, Query: tc.query}
+		}
+	}
+	return nil
 }
 
 // conditionsOf returns the top-level AND conditions of conds that narrow a
@@ -181,6 +228,9 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 		}
 	}
 	for _, x := range conds {
+		if x.Form == bind.FormExists && x.Semi != nil {
+			x = x.Semi.In
+		}
 		switch x.Form {
 		case bind.FormBetween:
 			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
@@ -229,19 +279,47 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 				col := on(pos)
 				col.Arith = append(col.Arith, ab)
 			}
+		case bind.FormTupleIn:
+			if cols, ok := tupleColumns(x.Args, t, at); ok && !slices.ContainsFunc(x.Tuples, func(xs []*bind.Expr) bool { return !boundExprs(t, at, xs...) }) {
+				c.tuples = append(c.tuples, tupleCond{cols: cols, list: x.Tuples})
+			}
+		case bind.FormTupleInQuery:
+			if cols, ok := tupleColumns(x.Args, t, at); ok && x.Query.Fixed() {
+				c.tuples = append(c.tuples, tupleCond{cols: cols, query: x})
+			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot,
-			bind.FormHasAny, bind.FormHasAll, bind.FormOptional:
+			bind.FormHasAny, bind.FormHasAll, bind.FormOptional, bind.FormExists:
 		}
 	}
 	return c
 }
 
 // rangeOf returns the ranges of the key k that the conditions c give, and the
-// number of their columns with a condition of equality.
+// number of their columns with a condition of equality. A column without a
+// condition of equality of its own takes a condition (<columns>) IN (...)
+// on it and the columns of the key after it: the tuples narrow those
+// columns together.
 func (c conditions) rangeOf(k keyDef) (r Range, equal int) {
 	r.Key = k.key
-	for _, kc := range k.columns {
-		col := c.byColumn[kc.pos]
+	for i := 0; i < len(k.columns); {
+		col := c.byColumn[k.columns[i].pos]
+		if col == nil || len(col.Equal)+len(col.Queries)+len(col.Arrays)+len(col.Same) == 0 {
+			if te := c.tupleAt(k, i); te != nil {
+				for j, kc := range k.columns[i : i+len(te.Order)] {
+					var cc Column
+					if own := c.byColumn[kc.pos]; own != nil {
+						cc = *own
+					}
+					if j == 0 {
+						cc.Tuple = te
+					}
+					r.Columns = append(r.Columns, cc)
+				}
+				equal += len(te.Order)
+				i += len(te.Order)
+				continue
+			}
+		}
 		if col == nil {
 			break
 		}
@@ -250,6 +328,7 @@ func (c conditions) rangeOf(k keyDef) (r Range, equal int) {
 			break
 		}
 		equal++
+		i++
 	}
 	if len(r.Columns) == 0 {
 		return Range{}, 0

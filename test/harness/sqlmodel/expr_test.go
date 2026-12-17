@@ -143,6 +143,16 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"i IN (1, NULL)", nil, `[{"null":true}]`},
 		{"i IN (7, NULL)", nil, `[{"bool":true}]`},
 		{"i NOT IN (1, 2)", nil, `[{"bool":true}]`},
+		// A tuple compares place by place, as AND does, and keeps the NULLs
+		// of each tuple apart.
+		{"(5, 9) NOT IN ((1, NULL))", nil, `[{"bool":true}]`},
+		{"(1, 9) NOT IN ((1, NULL))", nil, `[{"null":true}]`},
+		{"(i, k) IN ((7, 1), (NULL, 2))", nil, `[{"bool":true}]`},
+		{"(i, k) IN ((NULL, 2), (7, NULL))", nil, `[{"null":true}]`},
+		{"(i, k) IN ((NULL, 2), (8, NULL))", nil, `[{"bool":false}]`},
+		{"(i, k) NOT IN (SELECT ex.k, ex.i FROM ex)", nil, `[{"bool":true}]`},
+		{"(k, i) IN (SELECT ex.k, ex.i FROM ex)", nil, `[{"bool":true}]`},
+		{"(k, 7) IN (SELECT ex.k, NULL FROM ex)", nil, `[{"null":true}]`},
 		{"i BETWEEN NULL AND 10", nil, `[{"null":true}]`},
 		{"s || NULL", nil, `[{"null":true}]`},
 		{"y || X'00'", nil, `[{"bytes":"00ff00"}]`},

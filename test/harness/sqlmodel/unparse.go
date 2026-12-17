@@ -325,7 +325,8 @@ func (u *unparser) columnRef(e *syntax.ColumnRef, sc *uscope) types.Type {
 func atomic(e syntax.Expr) bool {
 	switch e.(type) {
 	case *syntax.Literal, *syntax.TypedLiteral, *syntax.Param, *syntax.ColumnRef, *syntax.Call, *syntax.Cast, *syntax.Case,
-		*syntax.ArrayLit, *syntax.ArrayQuery, *syntax.StructLit, *syntax.MapLit, *syntax.Exists, *syntax.Subquery, *syntax.Optional:
+		*syntax.ArrayLit, *syntax.ArrayQuery, *syntax.StructLit, *syntax.MapLit, *syntax.Exists, *syntax.Subquery, *syntax.Optional,
+		*syntax.Tuple:
 		return true
 	}
 	return false
@@ -423,6 +424,10 @@ func (u *unparser) expr(e syntax.Expr, sc *uscope) {
 		u.operand(e.Low, sc)
 		u.w(" AND ")
 		u.operand(e.High, sc)
+	case *syntax.Tuple:
+		u.w("(")
+		u.exprs(e.Elems, sc)
+		u.w(")")
 	case *syntax.In:
 		u.operand(e.X, sc)
 		u.w(not(e.Not), " IN (")

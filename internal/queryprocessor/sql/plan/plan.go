@@ -176,12 +176,13 @@ type Insert struct {
 }
 
 // Update is the plan of an UPDATE: it changes each row of the scan for
-// which Where holds.
+// which Where holds, and that Written takes.
 type Update struct {
 	Subplans
 	Scan Scan
 	// Where is the condition of WHERE, or nil.
 	Where *bind.Expr
+	Written
 	// Targets holds the position of each column of SET, and Values its
 	// expression.
 	Targets []int
@@ -198,13 +199,49 @@ type Update struct {
 }
 
 // Delete is the plan of a DELETE: it removes each row of the scan for which
-// Where holds.
+// Where holds, and that Written takes.
 type Delete struct {
 	Subplans
 	Scan Scan
 	// Where is the condition of WHERE, or nil.
 	Where *bind.Expr
+	Written
 	bind.Returning
+}
+
+// Written is how an UPDATE or a DELETE takes the rows that it writes from
+// the rows of its scan for which WHERE holds, and in which order.
+//
+// Without Sort, the scan gives the rows in the order in which the statement
+// writes them: in the order of ORDER BY, or in any order without ORDER BY.
+// The statement then writes each row as the scan gives it, and stops the
+// scan at the last row that LIMIT takes, so that its read ends there.
+//
+// With Sort, ORDER BY is in no order of the keys that the scan reads. The
+// statement then reads every row for which WHERE holds, holds the first
+// rows of the order of Sort that LIMIT takes, and only then evaluates SET,
+// the numbers of AUTO_INCREMENT, the generated columns, and CHECK for them,
+// and writes them: those of the other rows do not run, and do not fail.
+type Written struct {
+	// Sort holds the keys of ORDER BY, and then the columns of the primary
+	// key in ascending order, which order the rows that tie. It is nil when
+	// the scan gives the rows in the order of ORDER BY, or the statement
+	// has no ORDER BY.
+	Sort []bind.SortKey
+	// Limit is the expression of LIMIT, or nil.
+	Limit *bind.Expr
+}
+
+// written returns how the statement whose scan is s takes its rows by its
+// ORDER BY and LIMIT, rows. When the keys of the scan give the order of
+// ORDER BY, the scan reads in that order: in the reverse order of its key
+// when ORDER BY is DESC.
+func written(s *Scan, rows bind.Rows) Written {
+	w := Written{Limit: rows.Limit}
+	if len(rows.Order) > 0 && !inKeyOrder(rows.Order, s) {
+		w.Sort = append(slices.Clip(rows.Order), primaryKeyOrder(s, rows.Order)...)
+	}
+	return w
 }
 
 // TruncateTable is the plan of a TRUNCATE TABLE. It reads no key and no
@@ -283,9 +320,13 @@ func build(s bind.Statement) Plan {
 		}
 		return p
 	case *bind.Update:
-		return &Update{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Targets: s.Targets, Values: s.Values, Optional: s.Optional, Generated: s.Generated, AutoIncrement: s.AutoIncrement, Returning: s.Returning}
+		u := &Update{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, s.Order, false, Place{}), Where: s.Where, Targets: s.Targets, Values: s.Values, Optional: s.Optional, Generated: s.Generated, AutoIncrement: s.AutoIncrement, Returning: s.Returning}
+		u.Written = written(&u.Scan, s.Rows)
+		return u
 	case *bind.Delete:
-		return &Delete{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Returning: s.Returning}
+		d := &Delete{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, s.Order, false, Place{}), Where: s.Where, Returning: s.Returning}
+		d.Written = written(&d.Scan, s.Rows)
+		return d
 	case *bind.TruncateTable:
 		return &TruncateTable{*s}
 	case *bind.SetAutoIncrement:

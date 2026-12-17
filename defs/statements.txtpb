@@ -97,8 +97,8 @@ statements {
   name: "UPDATE"
   class: "table_dml"
   result {
-    count: "The number of the rows that `WHERE` matched. The rows whose values did not change also count"
-    rows: "The rows of `RETURNING`"
+    count: "The number of the rows that `WHERE` matched and that `ORDER BY` and `LIMIT` chose. The rows whose values did not change also count"
+    rows: "The rows of `RETURNING`, in the order of `ORDER BY`"
   }
 }
 statements {
@@ -106,7 +106,7 @@ statements {
   class: "table_dml"
   result {
     count: "The number of the rows that it removed"
-    rows: "The rows of `RETURNING`"
+    rows: "The rows of `RETURNING`, in the order of `ORDER BY`"
   }
 }
 statements {

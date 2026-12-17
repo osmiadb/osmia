@@ -464,6 +464,88 @@ func (tx *Tx) returning(qr *queryRun, rows [][]Value) (*Result, error) {
 	return &Result{Columns: out.cols, Rows: out.rows, Limit: -1, Fails: out.fails}, nil
 }
 
+// written returns the rows of the table t that the UPDATE or the DELETE
+// of qr writes, from the rows all of its view: the rows that its WHERE
+// passes, and of them the first rows of its ORDER BY that its LIMIT takes,
+// in the order of ORDER BY. It also returns the reasons of the errors that
+// the evaluation of WHERE and of ORDER BY can end with, and failed says
+// that an evaluation that the statement needs fails. LIMIT 0 reads no row.
+//
+// The model runs only a LIMIT that decides the rows that it takes: one
+// that takes no row, or every row, or whose ORDER BY puts the last row that
+// it takes before the next. A statement with LIMIT whose WHERE fails on a
+// row is a form that the model does not run either: the server can stop
+// its read before that row.
+func (tx *Tx) written(qr *queryRun, t *catalog.Table, where syntax.Expr, all []Row) ([]Row, Failures, bool, error) {
+	w := qr.b.write
+	n, err := qr.count(w.limit, -1)
+	if err != nil || n == 0 {
+		return nil, 0, false, err
+	}
+	ev := qr.ev
+	rows, fails, failed, err := ev.pick(t, where, all, tx.tenant == "")
+	if err != nil || failed {
+		if failed && n > 0 {
+			return nil, 0, false, NotRunForm("an UPDATE or a DELETE with LIMIT whose WHERE fails")
+		}
+		return rows, fails, failed, err
+	}
+	if len(w.order) > 0 {
+		keys := make([][]Value, len(rows))
+		for i, r := range rows {
+			ev.frame = (*frame)(nil).one(t, r.Values)
+			keys[i] = make([]Value, len(w.order))
+			for k, key := range w.order {
+				o, err := ev.eval(key.expr, types.Type{})
+				if err != nil {
+					return nil, 0, false, err
+				}
+				fails |= o.fails
+				failed = failed || !o.ok
+				keys[i][k] = o.v
+			}
+		}
+		if failed {
+			return rows, fails, true, nil
+		}
+		var cerr error
+		order := func(a, b []Value) int {
+			for k, key := range w.order {
+				c, err := SortOrder(a[k], b[k], key.desc, key.nullsFirst)
+				if err != nil {
+					cerr = err
+				}
+				if c != 0 {
+					return c
+				}
+			}
+			return 0
+		}
+		idx := make([]int, len(rows))
+		for i := range idx {
+			idx[i] = i
+		}
+		slices.SortStableFunc(idx, func(a, b int) int { return order(keys[a], keys[b]) })
+		if cerr != nil {
+			return nil, 0, false, NotRunForm("ORDER BY of values without an order: %v", cerr)
+		}
+		if n > 0 && n < len(idx) && order(keys[idx[n-1]], keys[idx[n]]) == 0 {
+			return nil, 0, false, NotRunForm("ORDER BY with equal values at the cut of LIMIT")
+		}
+		sorted := make([]Row, len(rows))
+		for i, j := range idx {
+			sorted[i] = rows[j]
+		}
+		rows = sorted
+	} else if n > 0 && n < len(rows) {
+		return nil, 0, false, NotRunForm("LIMIT without ORDER BY that leaves out rows")
+	}
+	if n > 0 && n < len(rows) {
+		rows = rows[:n]
+	}
+	return rows, fails, false, nil
+}
+
 // delete runs the DELETE s.
 func (tx *Tx) delete(qr *queryRun, s *syntax.Delete) (*Result, error) {
 	w := qr.b.write
@@ -472,7 +554,7 @@ func (tx *Tx) delete(qr *queryRun, s *syntax.Delete) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, fails, failed, err := qr.ev.pick(t, s.Where, all, tx.tenant == "")
+	rows, fails, failed, err := tx.written(qr, t, s.Where, all)
 	if err != nil {
 		return nil, err
 	}
@@ -508,7 +590,7 @@ func (tx *Tx) update(qr *queryRun, s *syntax.Update) (*Result, error) {
 		return nil, err
 	}
 	ev := qr.ev
-	rows, fails, failed, err := ev.pick(t, s.Where, all, tx.tenant == "")
+	rows, fails, failed, err := tx.written(qr, t, s.Where, all)
 	if err != nil {
 		return nil, err
 	}

@@ -204,22 +204,7 @@ func dumpTo(b *strings.Builder, n any) {
 			}
 			items = append(items, s)
 		}
-		if n.OrderBy != nil {
-			items = append(items, "(order-by "+orderItems(n.OrderBy)+")")
-		}
-		if sw := n.OrderSwitch; sw != nil {
-			swItems := []any{sw.Param}
-			if sw.Default != nil {
-				swItems = append(swItems, "(default "+dump(sw.Default)+")")
-			}
-			for _, br := range sw.Branches {
-				swItems = append(swItems, "(when "+dump(br.Label)+" "+orderItems(br.OrderBy)+")")
-			}
-			items = append(items, "(order-by-switch "+dumpList(swItems)+")")
-		}
-		if n.Limit != nil {
-			items = append(items, "(limit "+dump(n.Limit)+")")
-		}
+		items = appendOrderLimit(items, n.OrderBy, n.OrderSwitch, n.Limit)
 		list("query", items...)
 	case *Select:
 		items := []any{}
@@ -312,16 +297,24 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning)
 		list("insert", items...)
 	case *Update:
-		items := []any{n.Table, assignments(n.Set)}
+		items := []any{n.Table}
+		if n.Alias != nil {
+			items = append(items, "(as "+dump(n.Alias)+")")
+		}
+		items = append(items, assignments(n.Set))
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
 		}
+		items = appendOrderLimit(items, n.OrderBy, n.OrderSwitch, n.Limit)
 		items = appendTail(items, n.Returning)
 		list("update", items...)
 	case *Delete:
 		items := []any{}
 		if n.Table != nil {
 			items = append(items, n.Table)
+			if n.Alias != nil {
+				items = append(items, "(as "+dump(n.Alias)+")")
+			}
 		} else {
 			dl := "(dead-letters " + dump(n.DeadLetters)
 			if n.Alias != nil {
@@ -332,9 +325,7 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
 		}
-		if n.Limit != nil {
-			items = append(items, "(limit "+dump(n.Limit)+")")
-		}
+		items = appendOrderLimit(items, n.OrderBy, n.OrderSwitch, n.Limit)
 		items = appendTail(items, n.Returning)
 		list("delete", items...)
 	case *AlterTable:
@@ -935,6 +926,28 @@ func eventItems(ifNotExists bool, name *ObjectName, n *EventDef) []any {
 	}
 	if n.Settings != nil {
 		items = append(items, "(with "+settings(n.Settings)+")")
+	}
+	return items
+}
+
+// appendOrderLimit appends ORDER BY, ORDER BY SWITCH, and LIMIT to the
+// items of a dump.
+func appendOrderLimit(items []any, order []*OrderItem, sw *OrderSwitch, limit Expr) []any {
+	if order != nil {
+		items = append(items, "(order-by "+orderItems(order)+")")
+	}
+	if sw != nil {
+		swItems := []any{sw.Param}
+		if sw.Default != nil {
+			swItems = append(swItems, "(default "+dump(sw.Default)+")")
+		}
+		for _, br := range sw.Branches {
+			swItems = append(swItems, "(when "+dump(br.Label)+" "+orderItems(br.OrderBy)+")")
+		}
+		items = append(items, "(order-by-switch "+dumpList(swItems)+")")
+	}
+	if limit != nil {
+		items = append(items, "(limit "+dump(limit)+")")
 	}
 	return items
 }

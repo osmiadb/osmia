@@ -453,7 +453,8 @@ func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, e
 }
 
 // update runs the plan p of an UPDATE. It reads the range of the scan
-// through Scan, and changes each row for which WHERE holds. The expressions
+// through Scan, and changes each row for which WHERE holds and that ORDER
+// BY and LIMIT take (writtenRows), in the order of ORDER BY. The expressions
 // of SET read the values of the row before the statement. A row whose
 // primary key changes moves to its new key. The primary key stays unique
 // over the statement as a whole: the statement first removes the rows that
@@ -475,26 +476,26 @@ func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 	}
 	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
 	var changes []access.Change
-	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
+	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
 		row := slices.Clone(old.Values)
 		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
-			return false, err
+			return err
 		}
 		if err := r.number(t, auto, row); err != nil {
-			return false, err
+			return err
 		}
 		next, err := encodeRow(t, row, p.Generated, env)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
-			return false, err
+			return err
 		}
 		if err := r.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
-			return false, err
+			return err
 		}
 		changes = append(changes, access.Change{Old: &old, New: &next, N: len(changes)})
-		return true, nil
+		return nil
 	})
 	if err != nil {
 		return Result{}, err
@@ -514,23 +515,23 @@ func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 }
 
 // matched runs the plan p of an UPDATE whose request omits every
-// assignment of SET: it reads the rows for which WHERE holds, as update
-// does, and writes nothing. The count is the number of those rows. With
-// RETURNING, the statement holds each row until it ends, and counts it in
-// its working memory.
+// assignment of SET: it reads the rows for which WHERE holds and that ORDER
+// BY and LIMIT take, as update does, and writes nothing. The count is the
+// number of those rows. With RETURNING, the statement holds each row until
+// it ends, and counts it in its working memory.
 func (r *run) matched(p *plan.Update, env *bind.Env) (Result, error) {
 	var rows []access.Row
 	n := uint64(0)
-	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
+	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
 		n++
 		if p.Items == nil {
-			return true, nil
+			return nil
 		}
 		if err := r.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
-			return false, err
+			return err
 		}
 		rows = append(rows, old)
-		return true, nil
+		return nil
 	})
 	if err != nil {
 		return Result{}, err
@@ -577,18 +578,19 @@ func assign(row, src []types.Value, targets []int, values []*bind.Expr, set []in
 }
 
 // delete runs the plan p of a DELETE. It reads the range of the scan through
-// Scan, and removes each row for which WHERE holds. The count is the number
-// of the rows that it removes. The statement holds each row that it removes
-// until it writes them, and counts it in its working memory.
+// Scan, and removes each row for which WHERE holds and that ORDER BY and
+// LIMIT take (writtenRows), in the order of ORDER BY. The count is the
+// number of the rows that it removes. The statement holds each row that it
+// removes until it writes them, and counts it in its working memory.
 func (r *run) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 	t := r.table(p.Scan.Table.TableRef)
 	var removed []access.Change
-	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
+	err := r.writtenRows(&p.Scan, p.Where, p.Written, env, func(old access.Row, size int) error {
 		if err := r.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
-			return false, err
+			return err
 		}
 		removed = append(removed, access.Change{Old: &old, N: len(removed)})
-		return true, nil
+		return nil
 	})
 	if err != nil {
 		return Result{}, err
@@ -605,6 +607,66 @@ func (r *run) delete(p *plan.Delete, env *bind.Env) (Result, error) {
 		written[i] = *c.Old
 	}
 	return r.returned(p.Returning, uint64(len(removed)), written, env)
+}
+
+// writtenRows calls fn with each row of the scan s for which where holds and
+// that w takes, with its size, in the order of w. It evaluates LIMIT once,
+// before it reads a row: LIMIT 0 reads no row.
+//
+// Without w.Sort, it calls fn as the scan gives each row, and stops the
+// scan after the last row that LIMIT takes, so that the read of the scan
+// ends at that row. A scan in the order of bitmap indexes then reads the
+// candidates of no more rows than LIMIT takes, as under the Limit of a
+// SELECT.
+//
+// With w.Sort, it holds the first rows of the order of w.Sort that LIMIT
+// takes, or every row without LIMIT, in a topHeap, and calls fn for each of
+// them only after the scan ends: fn runs for no row that LIMIT does not
+// take. The working memory counts the rows that the topHeap holds until the
+// last call of fn returns.
+func (r *run) writtenRows(s *plan.Scan, where *bind.Expr, w plan.Written, env *bind.Env, fn func(old access.Row, size int) error) error {
+	limit, err := count(w.Limit, env)
+	if err != nil || limit == 0 {
+		return err
+	}
+	if w.Sort != nil {
+		type candidate struct {
+			row  access.Row
+			size int
+		}
+		scope := r.acct.Scope()
+		defer scope.Release()
+		top := newTopHeap[candidate](r, w.Sort, limit, scope)
+		err := r.scanWhere(s, where, env, func(row access.Row, size int) (bool, error) {
+			return true, top.offer(candidate{row: row, size: size}, row.Values, size, env)
+		})
+		if err != nil {
+			return err
+		}
+		rows, err := top.sorted()
+		if err != nil {
+			return err
+		}
+		for _, c := range rows {
+			if err := fn(c.item.row, c.item.size); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if limit > 0 && s.Bitmap != nil && len(s.Bitmap.OrderBy) > 0 {
+		r.wants[s] = scanWant{n: uint64(limit), residual: where != nil && !s.Bitmap.Exact}
+		defer delete(r.wants, s)
+	}
+	return r.scanWhere(s, where, env, func(row access.Row, size int) (bool, error) {
+		if err := fn(row, size); err != nil {
+			return false, err
+		}
+		if limit > 0 {
+			limit--
+		}
+		return limit != 0, nil
+	})
 }
 
 // returned returns the result of a statement that wrote the rows rows, with

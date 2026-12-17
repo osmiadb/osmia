@@ -149,9 +149,9 @@ func insertColumns(names []*syntax.Ident, t Table) ([]int, error) {
 	return targets, nil
 }
 
-// bindUpdate binds UPDATE <table> SET <column> = <expression>, ... [WHERE
-// <condition>]. The expressions of SET read the values of the row before the
-// statement.
+// bindUpdate binds UPDATE <table> [AS <alias>] SET <column> = <expression>,
+// ... [WHERE <condition>] [ORDER BY <item>, ...] [LIMIT <count>]. The
+// expressions of SET read the values of the row before the statement.
 func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
@@ -160,7 +160,10 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}
-	sc := tableScope(t, nil)
+	if s.Alias != nil {
+		t.As = s.Alias.Name
+	}
+	sc := tableScope(t, s.Alias)
 	out := &Update{Table: t}
 	if out.Targets, out.Values, out.Optional, err = b.assignments(s.Set, t, sc); err != nil {
 		return nil, err
@@ -174,10 +177,35 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 			return nil, err
 		}
 	}
-	if out.Returning, err = b.bindReturning(s.Returning, t); err != nil {
+	if out.Rows, err = b.writtenRows(s.OrderBy, s.OrderSwitch, s.Limit, sc); err != nil {
+		return nil, err
+	}
+	if out.Returning, err = b.returningIn(s.Returning, tableScope(t, s.Alias)); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+// writtenRows binds ORDER BY and LIMIT of an UPDATE or a DELETE, whose
+// expressions of ORDER BY read the row of the table of the scope sc. A name
+// alone in ORDER BY is a column of the table. ORDER BY calls no aggregate
+// function, as WHERE does, and is no ORDER BY SWITCH.
+func (b *binder) writtenRows(order []*syntax.OrderItem, sw *syntax.OrderSwitch, limit syntax.Expr, sc *scope) (Rows, error) {
+	if sw != nil {
+		return Rows{}, topOnlySwitch()
+	}
+	keys, err := b.orderBy(order, selectPart{sc: sc})
+	if err != nil {
+		return Rows{}, err
+	}
+	if len(keys) == 0 {
+		keys = nil
+	}
+	n, err := b.count(limit)
+	if err != nil {
+		return Rows{}, err
+	}
+	return Rows{Order: keys, Limit: n}, nil
 }
 
 // assignments binds the assignments set of SET, which change a row of the
@@ -229,19 +257,27 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 	return targets, values, items, nil
 }
 
-// bindDelete binds DELETE FROM <table> [WHERE <condition>].
+// bindDelete binds DELETE FROM <table> [AS <alias>] [WHERE <condition>]
+// [ORDER BY <item>, ...] [LIMIT <count>].
 func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
 	}
+	if s.Alias != nil {
+		t.As = s.Alias.Name
+	}
+	sc := tableScope(t, s.Alias)
 	out := &Delete{Table: t}
 	if s.Where != nil {
-		if out.Where, err = b.condition(s.Where, tableScope(t, nil), "WHERE"); err != nil {
+		if out.Where, err = b.condition(s.Where, sc, "WHERE"); err != nil {
 			return nil, err
 		}
 	}
-	if out.Returning, err = b.bindReturning(s.Returning, t); err != nil {
+	if out.Rows, err = b.writtenRows(s.OrderBy, s.OrderSwitch, s.Limit, sc); err != nil {
+		return nil, err
+	}
+	if out.Returning, err = b.returningIn(s.Returning, tableScope(t, s.Alias)); err != nil {
 		return nil, err
 	}
 	return out, nil

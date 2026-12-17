@@ -315,12 +315,14 @@ func (r *sharedRefs) stmt(stmt syntax.Statement) {
 		for _, a := range s.Set {
 			r.expr(a.Value)
 		}
-		r.expr(s.Where)
+		r.exprs(s.Where, s.Limit)
+		r.order(s.OrderBy, s.OrderSwitch)
 		r.items(s.Returning)
 	case *syntax.Delete:
 		r.name(s.Table)
 		r.objectArg(s.DeadLetters)
 		r.exprs(s.DeadLetters, s.Where, s.Limit)
+		r.order(s.OrderBy, s.OrderSwitch)
 		r.items(s.Returning)
 	case *syntax.Redrive:
 		r.objectArg(s.DeadLetters)

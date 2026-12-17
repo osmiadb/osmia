@@ -26,6 +26,10 @@ type writeBind struct {
 	anyTenant bool
 	// set are the positions of the columns of SET of an UPDATE.
 	set []int
+	// order holds the keys of ORDER BY of an UPDATE or a DELETE, which read
+	// the row of the table, and limit is its LIMIT, or nil.
+	order []sortKey
+	limit syntax.Expr
 	// conflict is ON CONFLICT of an INSERT, or nil.
 	conflict *conflictBind
 	// returning is RETURNING as a SELECT of the row of the table, or nil.
@@ -49,19 +53,33 @@ type conflictBind struct {
 // generated column, and DO UPDATE SET of a column of the primary key, of an
 // AUTO_INCREMENT column, or of a generated column, are forms that the model
 // does not run.
+//
+// An UPDATE and a DELETE can give the table another name with AS, which the
+// row takes in place of the name of the table, and have ORDER BY, whose
+// items read the row, and LIMIT. ORDER BY SWITCH there is a form that the
+// model does not run.
 func (bd *binder) bindWrite(s syntax.Statement) error {
 	var (
 		name      *syntax.ObjectName
+		alias     *syntax.Ident
 		where     syntax.Expr
+		order     []*syntax.OrderItem
+		limit     syntax.Expr
 		returning []*syntax.SelectItem
 	)
 	switch s := s.(type) {
 	case *syntax.Insert:
 		name, returning = s.Table, s.Returning
 	case *syntax.Update:
-		name, where, returning = s.Table, s.Where, s.Returning
+		if s.OrderSwitch != nil {
+			return NotRunForm("ORDER BY SWITCH of an UPDATE")
+		}
+		name, alias, where, order, limit, returning = s.Table, s.Alias, s.Where, s.OrderBy, s.Limit, s.Returning
 	case *syntax.Delete:
-		name, where, returning = s.Table, s.Where, s.Returning
+		if s.OrderSwitch != nil {
+			return NotRunForm("ORDER BY SWITCH of a DELETE")
+		}
+		name, alias, where, order, limit, returning = s.Table, s.Alias, s.Where, s.OrderBy, s.Limit, s.Returning
 	}
 	if name == nil {
 		return NotRunForm("a write of dead_letters(), which Bind does not bind")
@@ -75,8 +93,12 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 	if err != nil {
 		return err
 	}
-	w := &writeBind{def: def, name: name.Name.Name, rules: rules, fill: -1}
-	row := &scope{items: []scopeItem{{name: w.name, def: def, public: true}}}
+	w := &writeBind{def: def, name: name.Name.Name, rules: rules, fill: -1, limit: limit}
+	item := scopeItem{name: w.name, def: def, public: true}
+	if alias != nil {
+		item = scopeItem{name: alias.Name, def: def}
+	}
+	row := &scope{items: []scopeItem{item}}
 	switch s := s.(type) {
 	case *syntax.Insert:
 		if err := bd.bindInsert(w, s); err != nil {
@@ -98,6 +120,15 @@ func (bd *binder) bindWrite(s syntax.Statement) error {
 		}
 	}
 	if err := bd.bindExpr(where, row); err != nil {
+		return err
+	}
+	for _, o := range order {
+		if err := bd.bindExpr(o.Expr, row); err != nil {
+			return err
+		}
+		w.order = append(w.order, sortKey{desc: o.Desc, nullsFirst: nullsFirst(o), expr: o.Expr})
+	}
+	if err := bd.bindExpr(limit, nil); err != nil {
 		return err
 	}
 	if returning != nil {

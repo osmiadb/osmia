@@ -254,3 +254,67 @@ func TestEmitAsyncTakesNoTenantFromItsTransaction(t *testing.T) {
 		}
 	}
 }
+
+// ORDER BY and LIMIT of an UPDATE and of a DELETE choose the rows that the
+// statement writes, and RETURNING gives them in the order of ORDER BY. SET
+// and CHECK run on the chosen rows alone: x - 3 breaks the CHECK of x on
+// each row that the statement does not choose. AS gives the row a name in
+// place of the name of the table. LIMIT 0 writes nothing. A LIMIT whose
+// rows ORDER BY does not decide is a form that the model does not run.
+func TestOrderByAndLimitChooseTheRowsOfAWrite(t *testing.T) {
+	st := rulesState(t)
+	i64 := history.Int64Value
+	start := func() *sqlmodel.Tx {
+		tx := sqlmodel.NewTx(st, "", sqlmodel.TxOptions{})
+		if _, err := exec(t, tx, st, "INSERT INTO w (k, x) VALUES (1, 4), (2, 3), (3, 2), (4, 1), (5, 1)"); err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	for _, tc := range []struct {
+		sql  string
+		rows [][]sqlmodel.Value
+		left []int64
+	}{
+		{"UPDATE w AS a SET x = a.x - 3 ORDER BY a.x DESC LIMIT 1 RETURNING a.k, a.x", [][]sqlmodel.Value{{i64(1), i64(1)}}, []int64{1, 2, 3, 4, 5}},
+		{"UPDATE w SET x = x + 1 WHERE k > 1 ORDER BY x, k DESC LIMIT $p1 RETURNING k", [][]sqlmodel.Value{{i64(5)}, {i64(4)}, {i64(3)}}, []int64{1, 2, 3, 4, 5}},
+		{"DELETE FROM w ORDER BY k DESC LIMIT 2 RETURNING k", [][]sqlmodel.Value{{i64(5)}, {i64(4)}}, []int64{1, 2, 3}},
+		{"DELETE FROM w AS d WHERE d.x = 1 LIMIT 2 RETURNING d.k", [][]sqlmodel.Value{{i64(4)}, {i64(5)}}, []int64{1, 2, 3}},
+		{"UPDATE w SET x = x - 9 LIMIT 0 RETURNING k", nil, []int64{1, 2, 3, 4, 5}},
+	} {
+		tx := start()
+		res, err := exec(t, tx, st, tc.sql, i64(3))
+		if err != nil {
+			t.Errorf("%s: %v", tc.sql, err)
+			continue
+		}
+		if !reflect.DeepEqual(res.Rows, tc.rows) {
+			t.Errorf("%s returns %v, want %v", tc.sql, res.Rows, tc.rows)
+		}
+		got, err := exec(t, tx, st, "SELECT k FROM w ORDER BY k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var left []int64
+		for _, r := range got.Rows {
+			left = append(left, *r[0].Int64)
+		}
+		if !slices.Equal(left, tc.left) {
+			t.Errorf("after %s the rows are %v, want %v", tc.sql, left, tc.left)
+		}
+	}
+	if _, err := exec(t, start(), st, "UPDATE w SET x = x - 3 ORDER BY x DESC LIMIT 3"); failsOf(err)&sqlmodel.FailCheck == 0 {
+		t.Errorf("an UPDATE whose chosen row breaks the CHECK = %v, want CHECK_VIOLATION", err)
+	}
+	for _, sql := range []string{
+		"UPDATE w SET x = 0 ORDER BY x LIMIT 1",
+		"DELETE FROM w LIMIT 1",
+	} {
+		if _, err := exec(t, start(), st, sql); !sqlmodel.NotRun(err) {
+			t.Errorf("%s = %v, want a form that the model does not run", sql, err)
+		}
+	}
+	if _, err := sqlmodel.Bind(st.Catalog(), parse(t, "UPDATE w AS a SET x = 1 WHERE w.k = 1"), nil); err == nil {
+		t.Error("an UPDATE with AS that reads the row by the name of its table binds")
+	}
+}

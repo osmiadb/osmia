@@ -182,3 +182,16 @@ func TestADroppedFieldAfterAFoldOrAProjectionIsAMissingName(t *testing.T) {
 		}
 	}
 }
+
+// Unparse prints AS, ORDER BY, and LIMIT of an UPDATE and of a DELETE with
+// the names of the catalog: the alias stays, and the table and the columns
+// take their new names.
+func TestUnparsePrintsTheAliasOrderAndLimitOfAWrite(t *testing.T) {
+	snap := snapshot(t)
+	cur := renamed(t, snap)
+	st := state(t, cur)
+	checkUnparse(t, snap, cur, st, "UPDATE t AS a SET v = a.v + 1 WHERE a.k > 1 ORDER BY v DESC, k LIMIT 1 RETURNING a.k", nil,
+		`UPDATE "u" AS "a" SET "w" = "a"."w" + 1 WHERE "a"."k" > 1 ORDER BY "a"."w" DESC NULLS FIRST, "a"."k" NULLS LAST LIMIT 1 RETURNING "a"."k" AS "k"`)
+	checkUnparse(t, snap, cur, st, "DELETE FROM t WHERE t.v IS NOT NULL ORDER BY t.k DESC LIMIT $p1", []sqlmodel.Value{history.Int64Value(1)},
+		`DELETE FROM "u" WHERE "u"."w" IS NOT NULL ORDER BY "u"."k" DESC NULLS FIRST LIMIT $p1`)
+}

@@ -131,11 +131,17 @@ func rowStatement(s syntax.Statement) (names []string, ok bool) {
 			exprs = append(exprs, a.Value)
 		}
 		exprs = append(exprs, s.Where)
+		for _, o := range s.OrderBy {
+			exprs = append(exprs, o.Expr)
+		}
 	case *syntax.Delete:
 		if s.Table == nil {
 			return nil, false
 		}
 		target, exprs = s.Table.Name.Name, []syntax.Expr{s.Where}
+		for _, o := range s.OrderBy {
+			exprs = append(exprs, o.Expr)
+		}
 	case *syntax.TruncateTable:
 		return []string{s.Table.Name.Name}, true
 	case *syntax.PurgeTenant, *syntax.Emit, *syntax.TruncateStream, *syntax.SetAutoIncrement, *syntax.FenceTenant, *syntax.UnfenceTenant:

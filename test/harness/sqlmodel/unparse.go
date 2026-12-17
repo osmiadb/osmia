@@ -1025,26 +1025,59 @@ func (u *unparser) insert(s *syntax.Insert) {
 // update prints the UPDATE s.
 func (u *unparser) update(s *syntax.Update) {
 	w := u.b.write
-	sc, name := u.target(w)
-	u.w("UPDATE ", quoteIdent(name), " SET ")
+	sc, name := u.writtenTarget(w, s.Alias)
+	u.w("UPDATE ", quoteIdent(name))
+	if s.Alias != nil {
+		u.w(" AS ", ident(s.Alias))
+	}
+	u.w(" SET ")
 	u.assignments(s.Set, w.set, w, sc)
 	if s.Where != nil {
 		u.w(" WHERE ")
 		u.expr(s.Where, sc)
 	}
+	u.writtenRows(w, sc)
 	u.returning(w, sc, name)
 }
 
 // delete prints the DELETE s.
 func (u *unparser) delete(s *syntax.Delete) {
 	w := u.b.write
-	sc, name := u.target(w)
+	sc, name := u.writtenTarget(w, s.Alias)
 	u.w("DELETE FROM ", quoteIdent(name))
+	if s.Alias != nil {
+		u.w(" AS ", ident(s.Alias))
+	}
 	if s.Where != nil {
 		u.w(" WHERE ")
 		u.expr(s.Where, sc)
 	}
+	u.writtenRows(w, sc)
 	u.returning(w, sc, name)
+}
+
+// writtenTarget returns the level of the row of the UPDATE or the DELETE w,
+// whose table has the name alias when it is not nil, and the name of its
+// table in cat.
+func (u *unparser) writtenTarget(w *writeBind, alias *syntax.Ident) (*uscope, string) {
+	if alias == nil {
+		return u.target(w)
+	}
+	_, name := u.table(w.def.ID)
+	return &uscope{items: []uitem{{def: w.def, catalog: true, name: alias.Name, aliased: true}}}, name
+}
+
+// writtenRows prints ORDER BY and LIMIT of the UPDATE or the DELETE w,
+// whose row is the level sc.
+func (u *unparser) writtenRows(w *writeBind, sc *uscope) {
+	if len(w.order) > 0 {
+		u.w(" ORDER BY ")
+		u.orderItems(w.order, nil, sc)
+	}
+	if w.limit != nil {
+		u.w(" LIMIT ")
+		u.expr(w.limit, nil)
+	}
 }
 
 // emit prints the EMIT s: its target and its columns by their names in cat,

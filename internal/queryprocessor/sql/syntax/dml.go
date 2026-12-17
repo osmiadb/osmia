@@ -140,21 +140,28 @@ func (p *parser) assignments() []*Assignment {
 	}
 }
 
-// update parses UPDATE.
+// update parses UPDATE <table> [AS <alias>] SET ... [WHERE ...] [ORDER BY
+// ...] [LIMIT ...] [RETURNING ...].
 func (p *parser) update() *Update {
 	u := &Update{At: p.advance().pos}
 	u.Table = p.objectName("the name of a table")
+	u.Alias = p.alias()
 	p.expectKeyword("SET")
 	u.Set = p.assignments()
 	if p.acceptKeyword("WHERE") {
 		u.Where = p.topCondition()
 	}
+	u.OrderBy, u.OrderSwitch = p.orderBy()
+	if p.acceptKeyword("LIMIT") {
+		u.Limit = p.expr()
+	}
 	u.Returning = p.returning()
 	return u
 }
 
-// delete parses DELETE, from a table or from dead_letters(<target>) [AS
-// <alias>]. Only a delete from dead_letters() takes AS <alias> or LIMIT.
+// delete parses DELETE FROM <table> [AS <alias>] [WHERE ...] [ORDER BY ...]
+// [LIMIT ...] [RETURNING ...], and DELETE FROM dead_letters(<target>) [AS
+// <alias>] [WHERE ...] [LIMIT ...] [RETURNING ...].
 func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
@@ -169,11 +176,15 @@ func (p *parser) delete() *Delete {
 		d.Alias = p.alias()
 	} else {
 		d.Table = p.objectName("the name of a table")
+		d.Alias = p.alias()
 	}
 	if p.acceptKeyword("WHERE") {
 		d.Where = p.topCondition()
 	}
-	if d.DeadLetters != nil && p.acceptKeyword("LIMIT") {
+	if d.Table != nil {
+		d.OrderBy, d.OrderSwitch = p.orderBy()
+	}
+	if p.acceptKeyword("LIMIT") {
 		d.Limit = p.expr()
 	}
 	d.Returning = p.returning()

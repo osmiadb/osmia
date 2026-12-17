@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -16,11 +17,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// keyValues returns n STRING values, each as large as the value of a
-// column of a key can be: a key holds at most access.KeyMaxBytes bytes, and
-// it holds each byte of a STRING value. A STRING gives the most bytes of a
-// token for the bytes of a key; another type gives at most twice the bytes
-// of its key, a tag and a value of one byte.
+// keyValues returns n STRING values, each larger in a token than the value
+// of any one column of a key can be: a key holds at most access.KeyMaxBytes
+// bytes, and it holds each byte of a STRING value, and the value of another
+// type is at most 18 bytes in a token.
 func keyValues(n int) []types.Value {
 	v := types.StringValue(strings.Repeat("k", access.KeyMaxBytes))
 	out := make([]types.Value, n)
@@ -30,10 +30,27 @@ func keyValues(n int) []types.Value {
 	return out
 }
 
-// primaryKeyValues returns the values of the largest primary key that
-// completes an order: its columns hold at most access.KeyMaxBytes bytes of
-// the key, which give at most twice as many bytes of a token.
-func primaryKeyValues() []types.Value { return keyValues(2) }
+// primaryKeyValues returns values of a primary key that completes an
+// order, at least as large in a token as the largest such key. The token of
+// a value of a column has at most 8 bytes more than the value has in the
+// key: a UINT64 up to f7 is 1 byte of a key and 9 bytes of a token, the tag
+// and 8 bytes. A value of another type has at most 2 bytes more: a DECIMAL
+// is 16 bytes of a key and 18 of a token, and a STRING or BYTES of n bytes
+// is at least n+2 bytes of a key and at most n+3 of a token. A primary key
+// has each column of the table at most once, so it has at most
+// catalog.ColumnsMax columns, and its values hold at most access.KeyMaxBytes
+// bytes of the key. So its values give at most access.KeyMaxBytes + 8 *
+// catalog.ColumnsMax bytes of a token. These values give more: a UINT64 of
+// 1 for each of catalog.ColumnsMax columns, and a STRING with the rest of
+// the bytes of the key.
+func primaryKeyValues() []types.Value {
+	out := make([]types.Value, catalog.ColumnsMax, catalog.ColumnsMax+1)
+	for i := range out {
+		out[i] = types.Uint64Value(1)
+	}
+	rest := access.KeyMaxBytes - catalog.ColumnsMax - 2
+	return append(out, types.StringValue(strings.Repeat("k", rest)))
+}
 
 // tenantValues returns n values of the largest tenant ID.
 func tenantValues(n int) []types.Value {

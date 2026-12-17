@@ -157,11 +157,14 @@ runs:
           done < <(cut -f 1 "$failed" | sort -u)
         }
 
-        # With the race detector, the tests of the harness run in six
+        # With the race detector, the tests of the harness run in seven
         # parts: harness-a runs the tests whose names match HARNESS_A,
         # harness-b the other tests that match HARNESS_B, harness-c the
-        # tests that match HARNESS_C, and harness-d the other tests except
-        # TestShortRun. harness-short-1 runs TestShortRun with one CPU, and
+        # tests that match HARNESS_C, harness-d the other tests that match
+        # HARNESS_D, and harness-e the rest except TestShortRun. The tests
+        # that probe the resumption of a node take 625 seconds in
+        # harness-d with both -cpu values, so they do not share a part with
+        # the tests whose names start with TestS or TestT. harness-short-1 runs TestShortRun with one CPU, and
         # harness-short-4 with four. So each test runs in one part with
         # each -cpu. A part has at most one run of TestShortRun: its layer
         # faults took 380 to 525 seconds in each run on 24 busy CPUs with
@@ -169,6 +172,7 @@ runs:
         HARNESS_A='^TestCrashPoints'
         HARNESS_B='^TestC'
         HARNESS_C='^TestR'
+        HARNESS_D='^Test[A-Q]'
         # The tests that run the faults or a script with a defect switch skip
         # themselves with the race detector, and run once in the part
         # harness-defects. Their names start with TestRunFaults,
@@ -273,12 +277,13 @@ runs:
           # server processes. Without it, the tests that start processes
           # skip. With -seed=new, each run of a test of the harness draws a
           # new seed instead of repeating the fixed seeds.
-          harness-a | harness-b | harness-c | harness-d)
+          harness-a | harness-b | harness-c | harness-d | harness-e)
             case "$PART" in
               harness-a) filter=(-run "$HARNESS_A") ;;
               harness-b) filter=(-run "$HARNESS_B" -skip "$HARNESS_A") ;;
               harness-c) filter=(-run "$HARNESS_C") ;;
-              harness-d) filter=(-skip "$HARNESS_B|$HARNESS_C|^TestShortRun\$") ;;
+              harness-d) filter=(-run "$HARNESS_D" -skip "$HARNESS_B") ;;
+              harness-e) filter=(-skip "$HARNESS_D|$HARNESS_C|^TestShortRun\$") ;;
             esac
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest "${filter[@]}" -- ./test/harness -args -processes -seed=new ;;
           harness-short-1 | harness-short-4)

@@ -104,7 +104,7 @@ env:
   # runners of GitHub, or estimated from the jobs of ci.yml that ran the
   # same tests, the shares are about:
   #   the harness with the race detector and new seeds   47%
-  #     (harness-a to harness-d, harness-short-1, harness-short-4: 36
+  #     (harness-a to harness-e, harness-short-1, harness-short-4: 36
   #     runners of 8 to 22 minutes)
   #   the harness without the race detector               16%
   #     (harness-no-race, harness-defects, harness-short-fixed,
@@ -129,9 +129,10 @@ env:
       harness-a                     6      race-harness    12m     30m       save
       harness-b                     6      race-harness    12m     30m
       harness-c                     6      race-harness    12m     30m
-      harness-d                     6      race-harness    12m     30m
-      harness-short-1               6      race-harness    12m     30m
-      harness-short-4               6      race-harness    12m     30m
+      harness-d                     3      race-harness    12m     35m
+      harness-e                     3      race-harness    12m     35m
+      harness-short-1               6      race-harness    1s      40m
+      harness-short-4               6      race-harness    1s      40m
       harness-no-race               12     test-osmiatest  12m     30m
       harness-defects               1      test-osmiatest  12m     35m
       harness-short-fixed           1      test-osmiatest  1s      35m

@@ -212,3 +212,37 @@ func TestALinkToAUniqueConstraintOfASharedTable(t *testing.T) {
 	})
 	txFails(t, l, "DELETE of a SHARED row whose tuple a row names", reasons.DependentsExist, "DELETE FROM plans WHERE id = 2")
 }
+
+// A path across a link to a UNIQUE constraint reads the target by the
+// entries of the constraint. When the statement reads the path outside
+// OPTIONAL and a condition across the link only inside it, EXPLAIN gives
+// optional FALSE to the read of the constraint, and optional TRUE to the
+// reads of the primary key and of the index that only the condition makes.
+func TestExplainOfAPathToAUniqueConstraintInsideAndOutsideOptional(t *testing.T) {
+	l := startLeader(t, newEnv(t, true))
+	batch(t, l,
+		step("CREATE TABLE p (id INT64, code STRING, name STRING, v INT64, PRIMARY KEY (id), CONSTRAINT u_code UNIQUE (code), INDEX (v))"),
+		step("CREATE TABLE c (id INT64, pcode Nullable(STRING), PRIMARY KEY (id), INDEX (pcode), LINK l (pcode) TO p (code))"),
+	)
+	for _, sql := range []string{
+		"EXPLAIN SELECT c.l.id FROM c WHERE OPTIONAL (c.l.v = $v)",
+		"EXPLAIN SELECT c.l.name FROM c WHERE OPTIONAL (c.l.v = $v)",
+	} {
+		got := map[string]types.Value{}
+		for _, r := range query(t, l, sql).Rows {
+			if types.Equal(r[6], str("c.l")) {
+				got[r[3].AsString()] = r[7]
+			}
+		}
+		want := map[string]types.Value{"PRIMARY_KEY": types.BoolValue(true), "UNIQUE": types.BoolValue(false), "INDEX": types.BoolValue(true)}
+		if len(got) != len(want) {
+			t.Errorf("%s gives the reads of c.l %v, want %v", sql, got, want)
+			continue
+		}
+		for k, v := range want {
+			if !types.Equal(got[k], v) {
+				t.Errorf("%s gives optional %v to the read %s of c.l, want %v", sql, got[k], k, v)
+			}
+		}
+	}
+}

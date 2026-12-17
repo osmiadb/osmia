@@ -711,6 +711,9 @@ func selfLinked(t *catalog.Table, rows [][]history.Value) bool {
 	keys := map[string]bool{}
 	for _, row := range rows {
 		for _, lnk := range t.Links {
+			if lnk.TargetTable != t.ID || !lnk.Enforced {
+				continue
+			}
 			if key, ok, err := sqlmodel.OwnedKey(t, lnk.TargetUnique, row); err == nil && ok {
 				keys[key] = true
 			}

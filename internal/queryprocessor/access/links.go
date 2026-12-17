@@ -199,24 +199,14 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 }
 
 // takenKeys returns the keys that the change ch of a row of t takes away and
-// that a link of t.Links.TableIncoming names, once each: the primary key of
-// a row that ch removes or moves, and the tuple of a UNIQUE constraint with
-// no NULL in the old row that ch removes, or changes in the new row.
+// that a link of t.Links.TableIncoming names, once each, as takesKey says.
 func takenKeys(t Table, ch Change) ([]removedKey, error) {
 	if t.Links == nil || len(t.Links.TableIncoming) == 0 || ch.Old == nil {
 		return nil, nil
 	}
-	id, err := rowTenant(t.Def, t.Name, ch.Old.Values)
+	id, sameTenant, err := changeTenant(t.Def, t.Name, ch)
 	if err != nil {
 		return nil, err
-	}
-	sameTenant := false
-	if ch.New != nil {
-		newID, err := rowTenant(t.Def, t.Name, ch.New.Values)
-		if err != nil {
-			return nil, err
-		}
-		sameTenant = newID == id
 	}
 	var tenantVal types.Value
 	if t.Def.HasTenant() {
@@ -231,31 +221,15 @@ func takenKeys(t Table, ch Change) ([]removedKey, error) {
 			continue
 		}
 		seen = append(seen, unique)
-		positions, found := t.Def.KeyPositions(unique)
-		if !found {
-			return nil, fmt.Errorf("a link that points to the table %d names the unique constraint %d, which the table does not have", t.Def.ID, unique)
+		vals, taken, err := takesKey(t.Def, unique, ch, sameTenant)
+		if err != nil {
+			return nil, err
 		}
-		vals := make([]types.Value, len(positions))
-		hasNull, same := false, ch.New != nil && sameTenant
-		for j, pos := range positions {
-			vals[j] = ch.Old.Values[pos]
-			if vals[j].IsNull() {
-				hasNull = true
-			}
-			if same && (ch.New.Values[pos].IsNull() || !types.Equal(ch.New.Values[pos], vals[j])) {
-				same = false
-			}
-		}
-		var key targetKey
-		switch {
-		case unique == 0:
-			if !ch.moves() {
-				continue
-			}
-			key = targetKey{start: ch.Old.key}
-		case hasNull || same:
+		if !taken {
 			continue
-		default:
+		}
+		key := targetKey{start: ch.Old.key}
+		if unique != 0 {
 			span, err := uniqueTupleSpan(t.Def, unique, id, vals)
 			if err != nil {
 				return nil, err
@@ -265,6 +239,56 @@ func takenKeys(t Table, ch Change) ([]removedKey, error) {
 		out = append(out, removedKey{t: t, unique: unique, key: key, id: id, tenant: tenantVal, values: vals})
 	}
 	return out, nil
+}
+
+// changeTenant returns the tenant of the old row of the change ch of a row
+// of the table def with the name name, and whether the new row of ch has
+// that tenant. ch has an old row.
+func changeTenant(def *catalog.Table, name string, ch Change) (tenant.Key, bool, error) {
+	id, err := rowTenant(def, name, ch.Old.Values)
+	if err != nil {
+		return tenant.Key{}, false, err
+	}
+	if ch.New == nil {
+		return id, false, nil
+	}
+	newID, err := rowTenant(def, name, ch.New.Values)
+	if err != nil {
+		return tenant.Key{}, false, err
+	}
+	return id, newID == id, nil
+}
+
+// takesKey reports whether the change ch of a row of def takes away the key
+// that a link with the TargetUnique unique names, and returns the values of
+// that key in the old row. ch takes away the primary key when it removes or
+// moves the row. It takes away a tuple of a UNIQUE constraint with no NULL in
+// the old row when it removes the row, gives the new row another tenant, or
+// changes a column of the tuple: sameTenant says whether the new row has the
+// tenant of the old row.
+func takesKey(def *catalog.Table, unique catalog.ConstraintID, ch Change, sameTenant bool) ([]types.Value, bool, error) {
+	if ch.Old == nil {
+		return nil, false, nil
+	}
+	positions, found := def.KeyPositions(unique)
+	if !found {
+		return nil, false, fmt.Errorf("a link that points to the table %d names the unique constraint %d, which the table does not have", def.ID, unique)
+	}
+	vals := make([]types.Value, len(positions))
+	hasNull, same := false, ch.New != nil && sameTenant
+	for j, pos := range positions {
+		vals[j] = ch.Old.Values[pos]
+		if vals[j].IsNull() {
+			hasNull = true
+		}
+		if same && (ch.New.Values[pos].IsNull() || !types.Equal(ch.New.Values[pos], vals[j])) {
+			same = false
+		}
+	}
+	if unique == 0 {
+		return vals, ch.moves(), nil
+	}
+	return vals, !hasNull && !same, nil
 }
 
 // uniqueTupleSpan returns the span of the entries of the UNIQUE constraint

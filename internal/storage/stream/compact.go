@@ -245,9 +245,7 @@ func (s *Store) compact(job compaction) error {
 	if cerr := w.Close(); err == nil {
 		err = diskerr.WriteFailed(cerr)
 	}
-	if cerr := closeRead(&r); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, closeRead(&r))
 	return s.install(job, next, err)
 }
 

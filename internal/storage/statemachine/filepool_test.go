@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"path/filepath"
@@ -369,5 +370,70 @@ func TestOneFilePoolBoundsTheOpenFilesOfTheLayers(t *testing.T) {
 	}
 	if n := fsys.openOf(seg); n != 0 {
 		t.Fatalf("the removed segment has %d open files", n)
+	}
+}
+
+// TestATakeSnapshotOfMoreFilesThanThePoolStaysInThePool takes a snapshot of
+// a Machine with many more .cpart files than its pool of 16 open files, on a
+// disk that then refuses to open more files than the pool and a few for the
+// readers. TakeSnapshot reads every file and keeps the open files within
+// the pool. Then reads of the snapshot in small steps, many more than its
+// files, open each file at most once.
+func TestATakeSnapshotOfMoreFilesThanThePoolStaysInThePool(t *testing.T) {
+	const (
+		limit   = 16
+		tenants = 60
+	)
+	fsys := newFDFS()
+	pool := filepool.New(limit)
+	c := newColModelOn(t, fsys, kv.NewPool(kv.PoolOptions{Files: pool}))
+	for i := range tenants {
+		tn := fmt.Sprintf("t%03d", i)
+		c.put(tn, int64(i), pks("r", 3)...)
+		c.seal(tn)
+	}
+	if err := c.m.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	fsys.setLimit(limit + 4)
+	snap, err := c.m.TakeSnapshot()
+	if err != nil {
+		t.Fatalf("TakeSnapshot: %v", err)
+	}
+	cparts := 0
+	for _, f := range snap.Files() {
+		if strings.HasSuffix(f.Path, ".cpart") {
+			cparts++
+		}
+	}
+	if cparts < tenants {
+		t.Fatalf("the snapshot has %d .cpart files, want at least %d", cparts, tenants)
+	}
+	if _, maxReads, _ := fsys.counts(); maxReads > limit+4 || pool.Count() > limit {
+		t.Errorf("during TakeSnapshot, at most %d files were open for reading, and the pool counts %d after it, want at most %d", maxReads, pool.Count(), limit)
+	}
+
+	before, reads := fsys.openCalls(), 0
+	buf := make([]byte, 7)
+	for _, f := range snap.Files() {
+		r, err := snap.Open(f.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for off := int64(0); off < f.Size; off += int64(len(buf)) {
+			if _, err := r.ReadAt(buf, off); err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("read %s at %d: %v", f.Path, off, err)
+			}
+			reads++
+		}
+	}
+	if opens := fsys.openCalls() - before; opens > len(snap.Files()) || reads <= 10*len(snap.Files()) {
+		t.Errorf("%d reads of a snapshot of %d files opened %d files, want at most one for each file", reads, len(snap.Files()), opens)
+	}
+	if _, maxReads, _ := fsys.counts(); maxReads > limit+4 || pool.Count() > limit {
+		t.Errorf("during the reads, at most %d files were open for reading, and the pool counts %d after them, want at most %d", maxReads, pool.Count(), limit)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

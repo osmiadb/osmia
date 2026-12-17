@@ -67,8 +67,15 @@ func tenantOf(id string) keyspace.Tenant { return keyspace.ForTenant(colType, id
 // the table of the tests.
 func newColModel(t *testing.T, fsys vfs.FS) *colModel {
 	t.Helper()
+	return newColModelOn(t, fsys, nil)
+}
+
+// newColModelOn is newColModel with the Table / State layer on pool, when it
+// is not nil.
+func newColModelOn(t *testing.T, fsys vfs.FS, pool *kv.Pool) *colModel {
+	t.Helper()
 	ex := backgroundtest.New(t, clock.Real{})
-	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex, Pool: pool}})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

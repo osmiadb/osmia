@@ -491,12 +491,12 @@ var defaultRules = Rules{
 				"storage/kv",
 				"storage/stream",
 				"storage/columnar",
+				"storage/filepool",
 				"format/colpart",
 				"format/keyspace",
 				"format/keyspace/bitmap",
 				"format/logentry",
 			},
-			MayTestUse: []string{"storage/filepool"},
 		},
 		"storage/filepool": {
 			Responsibility: Storage,

@@ -45,7 +45,8 @@ type HeldFile struct {
 // Hold returns a hold of the files that hold the events of the Store that
 // are not deleted now, and those files, in the order of their paths. lsn is
 // the LSN of the owner now. The caller releases the hold.
-func (s *Store) Hold(lsn logentry.LSN) (*Hold, []HeldFile, error) {
+func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
+	defer func() { s.reportIfBroken(err) }()
 	// The lock of the reclaims makes the Hold wait for a compaction that
 	// runs, so that a file of the Hold is not one that the compaction
 	// replaces.
@@ -94,14 +95,21 @@ func (h *Hold) Release() {
 // reads the file where it is now: the directory of a stream that a Delete
 // dropped moves when the owner appends to the ID of the stream again. It
 // fails after Close of the Store.
-func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (int, error) {
+func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
+	s := h.s
+	defer func() { s.reportIfBroken(err) }()
 	file, err := h.open(f)
 	if err != nil {
 		return 0, err
 	}
 	n, err := file.File().ReadAt(p, off)
-	if cerr := closeRead(&file); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
-		err = cerr
+	if cerr := closeRead(&file); cerr != nil {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		s.mu.Lock()
+		err = s.failCloseLocked(err, cerr)
+		s.mu.Unlock()
 	}
 	return n, err
 }

@@ -1,0 +1,220 @@
+package stream_test
+
+import (
+	"errors"
+	"fmt"
+	"syscall"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
+	"github.com/osmiadb/osmia/internal/storage/stream"
+)
+
+// wantBrokenByClose fails the test unless err and the one call of OnBroken
+// in broken carry the error of the failed close with the mark of corrupted
+// data.
+func wantBrokenByClose(t *testing.T, what string, err error, broken []error) {
+	t.Helper()
+	if !errors.Is(err, diskerr.ErrDataCorrupted) || !errors.Is(err, syscall.EIO) {
+		t.Errorf("%s = %v, want the error of the close with the mark of corrupted data", what, err)
+	}
+	if len(broken) != 1 || !errors.Is(broken[0], syscall.EIO) || !errors.Is(broken[0], diskerr.ErrDataCorrupted) {
+		t.Errorf("after %s, OnBroken = %v, want one call with the error of the close", what, broken)
+	}
+}
+
+// TestEachMethodAfterAFailedCloseForAnotherStoreReportsIt puts two Stores on
+// a pool of one open file. A read of the second Store closes the file of the
+// first, and that close fails. The next method of the first Store, whichever
+// it is, returns the error of the close and calls OnBroken once.
+func TestEachMethodAfterAFailedCloseForAnotherStoreReportsIt(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		call func(a *stream.Store, h *stream.Hold, f stream.HeldFile) error
+	}{
+		{"Close", func(a *stream.Store, _ *stream.Hold, _ stream.HeldFile) error { return a.Close() }},
+		{"Delete", func(a *stream.Store, _ *stream.Hold, _ stream.HeldFile) error {
+			return a.Delete(1, 5, false, []logentry.StreamPosRange{{Start: 0, End: 1}})
+		}},
+		{"Hold", func(a *stream.Store, _ *stream.Hold, _ stream.HeldFile) error {
+			_, _, err := a.Hold(5)
+			return err
+		}},
+		{"Hold.ReadAt", func(_ *stream.Store, h *stream.Hold, f stream.HeldFile) error {
+			_, err := h.ReadAt(f, make([]byte, 4), 0)
+			return err
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := filepool.New(1)
+			failing := &closeFailFS{FS: vfs.NewMem()}
+			var broken []error
+			optsA := small
+			optsA.Files = pool
+			optsA.OnBroken = func(err error) { broken = append(broken, err) }
+			a := open(t, failing, optsA, nil)
+			optsB := small
+			optsB.Files = pool
+			b := open(t, vfs.NewMem(), optsB, nil)
+			mustAppend(t, a, 1, 0, "a0")
+			mustAppend(t, b, 1, 0, "b0")
+			h, held, err := a.Hold(4)
+			if err != nil || len(held) != 1 {
+				t.Fatalf("Hold = %v, %v, want one file", held, err)
+			}
+			t.Cleanup(h.Release)
+			if _, err := a.ReadPosition(1, now, 0); err != nil {
+				t.Fatal(err)
+			}
+			failing.fail = true
+			if got, err := b.ReadPosition(1, now, 0); err != nil || string(got) != "b0" {
+				t.Fatalf("ReadPosition of the second Store = %q, %v, want b0", got, err)
+			}
+			failing.fail = false
+			if len(broken) != 0 {
+				t.Fatalf("OnBroken ran with %v before a method of the first Store", broken)
+			}
+			wantBrokenByClose(t, c.name, c.call(a, h, held[0]), broken)
+			if c.name != "Close" {
+				if err := a.Close(); !errors.Is(err, syscall.EIO) {
+					t.Errorf("Close of the broken Store = %v, want the error that broke it", err)
+				}
+			}
+		})
+	}
+}
+
+// hookFS is a vfs.FS whose files that Open opened call onRead before each
+// ReadAt, and fail to close while fail is true.
+type hookFS struct {
+	vfs.FS
+	onRead func(name string)
+	fail   bool
+}
+
+func (c *hookFS) Open(name string) (vfs.File, error) {
+	f, err := c.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &hookFile{File: f, fs: c, name: name}, nil
+}
+
+type hookFile struct {
+	vfs.File
+	fs   *hookFS
+	name string
+}
+
+func (f *hookFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.fs.onRead != nil {
+		f.fs.onRead(f.name)
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func (f *hookFile) Close() error {
+	err := f.File.Close()
+	if f.fs.fail {
+		return fmt.Errorf("the test fails the close: %w", syscall.EIO)
+	}
+	return err
+}
+
+// fillPool opens a file of another Group of pool and keeps it open, so that
+// the pool of one file closes the file that a read of a Store releases. It
+// returns the release of that file.
+func fillPool(t *testing.T, pool *filepool.Pool) func() {
+	t.Helper()
+	other := vfs.NewMem()
+	w, err := other.Create("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g := filepool.Attach(pool, other.Open, nil)
+	h, err := g.Open("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := h.Release(); err != nil {
+			t.Error(err)
+		}
+		if err := g.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// TestAReadThatFailsReturnsTheFailedCloseOfItsFile fails the close of the
+// segment file that a read releases, while the read itself fails with an
+// error that does not break the Store: a ReadPosition of a position that a
+// compaction left out, and a Scan whose function fails. Each returns its
+// own error and the error of the close, breaks the Store, and calls
+// OnBroken once.
+func TestAReadThatFailsReturnsTheFailedCloseOfItsFile(t *testing.T) {
+	errStop := errors.New("the function of the test stops the scan")
+	for _, c := range []struct {
+		name string
+		want error
+		call func(s *stream.Store, fsys *hookFS, fill func() func()) (func(), error)
+	}{
+		{"ReadPosition", stream.ErrNotFound, func(s *stream.Store, fsys *hookFS, fill func() func()) (func(), error) {
+			var release func()
+			fsys.onRead = func(string) {
+				if release == nil {
+					release = fill()
+					fsys.fail = true
+				}
+			}
+			// Position 7 was deleted at LSN 7, and the compacted file
+			// of segment 0 left it out.
+			_, err := s.ReadPosition(1, 7, 7)
+			return release, err
+		}},
+		{"Scan", errStop, func(s *stream.Store, fsys *hookFS, fill func() func()) (func(), error) {
+			var release func()
+			err := s.Scan(1, func(uint64, []byte) error {
+				release = fill()
+				fsys.fail = true
+				return errStop
+			})
+			return release, err
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := filepool.New(1)
+			fsys := &hookFS{FS: vfs.NewMem()}
+			var broken []error
+			opts := ten
+			opts.Files = pool
+			opts.OnBroken = func(err error) { broken = append(broken, err) }
+			s := open(t, fsys, opts, nil)
+			mustAppend(t, s, 1, 0, evs(0, 11)...)
+			del(t, s, 1, 7, logentry.StreamPosRange{Start: 0, End: 6}, logentry.StreamPosRange{Start: 7, End: 8})
+			if err := s.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			reclaim(t, s, 7, 8)
+			release, err := c.call(s, fsys, func() func() { return fillPool(t, pool) })
+			fsys.onRead, fsys.fail = nil, false
+			if release == nil {
+				t.Fatal("the read did not read a segment file")
+			}
+			release()
+			if !errors.Is(err, c.want) {
+				t.Errorf("%s = %v, want its own error %v", c.name, err, c.want)
+			}
+			wantBrokenByClose(t, c.name, err, broken)
+			if err := s.Close(); !errors.Is(err, syscall.EIO) {
+				t.Errorf("Close of the broken Store = %v, want the error that broke it", err)
+			}
+		})
+	}
+}

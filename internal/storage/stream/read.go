@@ -47,19 +47,19 @@ func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) (_ []byte,
 		return nil, err
 	}
 	event, err := r.read()
-	if cerr := closeRead(&r.h); err == nil {
-		err = cerr
+	cerr := closeRead(&r.h)
+	if err == nil && cerr == nil {
+		return event, nil
 	}
 	if err != nil {
 		err = fmt.Errorf("read the event at position %d of stream %d in segment %s: %w", pos, id, r.path, err)
-		if !errors.Is(err, ErrNotFound) {
-			s.mu.Lock()
-			err = s.failLocked(err)
-			s.mu.Unlock()
-		}
-		return nil, err
 	}
-	return event, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		err = s.failLocked(err)
+	}
+	return nil, s.failCloseLocked(err, cerr)
 }
 
 // located is where ReadPosition reads a record: the open file h at path of

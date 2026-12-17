@@ -511,9 +511,7 @@ func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, li
 			return nil
 		})
 	}
-	if cerr := closeRead(&handle); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, closeRead(&handle))
 	if err != nil {
 		return nil, fmt.Errorf("segment %s of stream %d: %w", path, id, err)
 	}
@@ -665,6 +663,23 @@ func (s *Store) failLocked(err error) error {
 		s.broken = first
 	}
 	return s.broken
+}
+
+// failCloseLocked breaks the Store with cerr, the error of a close of a
+// segment file, when it is not nil, and returns err with the error that
+// broke the Store. The caller holds mu.
+func (s *Store) failCloseLocked(err, cerr error) error {
+	if cerr == nil {
+		return err
+	}
+	first := s.failLocked(cerr)
+	switch {
+	case err == nil:
+		return first
+	case errors.Is(err, first):
+		return err
+	}
+	return errors.Join(err, first)
 }
 
 // reportIfBroken calls OnBroken with the error that broke the Store, once,
@@ -857,7 +872,8 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 // nothing. Delete changes no file: Reclaim removes and compacts the files
 // later. It fails, and changes nothing, when a range is not valid, or when
 // it deletes positions of a stream with no position.
-func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) error {
+func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
@@ -959,14 +975,12 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err er
 			}
 			return nil
 		})
-		if cerr := closeRead(&h); err == nil {
-			err = cerr
+		cerr := closeRead(&h)
+		if err != nil && !fromFn {
+			err = s.failLocked(err)
 		}
-		if err != nil {
-			if fromFn {
-				return err
-			}
-			return s.failLocked(err)
+		if err = s.failCloseLocked(err, cerr); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1048,7 +1062,8 @@ func (s *Store) Close() (err error) {
 	if s.closed {
 		return ErrClosed
 	}
-	err = s.broken
+	// check breaks the Store with a close that failed for another store.
+	err = s.check()
 	if err == nil {
 		if serr := s.sync(); serr != nil {
 			err = s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(serr)))
@@ -1056,7 +1071,7 @@ func (s *Store) Close() (err error) {
 	}
 	s.closed = true
 	if cerr := s.files.Close(); cerr != nil {
-		err = errors.Join(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.dir, diskerr.Corrupted(cerr)))
+		err = s.failCloseLocked(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.dir, diskerr.Corrupted(cerr)))
 	}
 	for _, st := range s.all() {
 		for _, seg := range st.segments {

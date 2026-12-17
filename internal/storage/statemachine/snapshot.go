@@ -13,12 +13,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -117,12 +119,15 @@ type Snapshot struct {
 	// closed is true after Close, and ended after an install into the
 	// Machine.
 	closed, ended bool
-	// open holds the file of each source on the disk that a read opened,
-	// by its path, so that a file opens once for all the reads of the
-	// snapshot. A read holds mu for reading and openMu, and the end and
-	// Close of the snapshot close the files under mu.
-	openMu sync.Mutex
-	open   map[string]vfs.File
+	// disk opens the files on the disk that the reads of the snapshot
+	// read, by their paths, in the pool of the open files of the Machine.
+	// A file stays open for the next reads until the pool closes it for
+	// another file. The end and the Close of the snapshot close disk.
+	disk *filepool.Group[vfs.File]
+	// closeFailed holds the first error of a close of a file of disk that
+	// the pool made for another store. The end or the Close of the
+	// snapshot returns it.
+	closeFailed atomic.Pointer[error]
 }
 
 // snapshotSource is where the bytes of a file of a Snapshot are: data, the
@@ -148,8 +153,9 @@ func (s *Snapshot) LSN() logentry.LSN { return s.lsn }
 func (s *Snapshot) Files() []SnapshotFile { return s.files }
 
 // Open returns a reader of the bytes of the file at path. The snapshot
-// keeps the file open for its reads until its end or Close, so the reader
-// needs no close.
+// keeps the files that its reads open in the pool of the open files of the
+// Machine, and closes them at its end or Close, so the reader needs no
+// close.
 func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
 	if err := s.usable(); err != nil {
 		return nil, fmt.Errorf("open the file %s of the snapshot at LSN %d: %w", path, s.lsn, err)
@@ -172,9 +178,10 @@ func (s *Snapshot) usable() error {
 	return nil
 }
 
-// snapshotReader reads the file path of s, whose bytes are at src. The
-// first ReadAt of a file on the disk opens it, and s keeps it open for the
-// next reads, so the reader needs no close.
+// snapshotReader reads the file path of s, whose bytes are at src. A ReadAt
+// of a file on the disk takes it from the disk files of s, which opens it when
+// it is not open, and gives it back after the read, so the reader needs no
+// close.
 type snapshotReader struct {
 	s    *Snapshot
 	path string
@@ -194,60 +201,50 @@ func (r snapshotReader) ReadAt(p []byte, off int64) (int, error) {
 	case r.src.path == "":
 		return bytes.NewReader(r.src.data).ReadAt(p, off)
 	}
-	file, err := s.file(r.src.path)
+	h, err := s.disk.Open(r.src.path)
 	if err != nil {
 		return 0, err
 	}
-	n, err := file.ReadAt(p, off)
+	n, err := h.File().ReadAt(p, off)
 	if err != nil && !errors.Is(err, io.EOF) {
-		// The next read opens the file again.
-		err = errors.Join(err, s.closeFile(r.src.path, file))
+		// The next read opens the file again. The file closes when the
+		// reads that use it end.
+		err = errors.Join(err, s.closeError(s.disk.Evict(r.src.path)))
+	}
+	if cerr := s.closeError(h.Release()); cerr != nil {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		err = errors.Join(err, cerr)
 	}
 	return n, err
 }
 
-// file returns the file at path open, and opens it when it is not open. The
-// caller holds mu for reading.
-func (s *Snapshot) file(path string) (vfs.File, error) {
-	s.openMu.Lock()
-	defer s.openMu.Unlock()
-	if f, ok := s.open[path]; ok {
-		return f, nil
-	}
-	f, err := s.fsys.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	if s.open == nil {
-		s.open = map[string]vfs.File{}
-	}
-	s.open[path] = f
-	return f, nil
+// attach makes the reads of s open its files on the disk in pool.
+func (s *Snapshot) attach(pool *filepool.Pool) {
+	s.disk = filepool.Attach(pool, s.fsys.Open, func(err error) {
+		err = s.closeError(err)
+		s.closeFailed.CompareAndSwap(nil, &err)
+	})
 }
 
-// closeFile closes f, the open file at path, after a failed read, unless
-// another read closed it. The caller holds mu for reading.
-func (s *Snapshot) closeFile(path string, f vfs.File) error {
-	s.openMu.Lock()
-	defer s.openMu.Unlock()
-	if s.open[path] != f {
+// closeError returns err, the error of a close of a file of s, with the
+// snapshot that it is of, or nil when err is nil.
+func (s *Snapshot) closeError(err error) error {
+	if err == nil {
 		return nil
 	}
-	delete(s.open, path)
-	return f.Close()
+	return fmt.Errorf("close a file of the snapshot at LSN %d: %w", s.lsn, err)
 }
 
-// closeFiles closes the open files, in the order of their paths, and
-// returns the first error. The caller holds mu, so no read uses them.
+// closeFiles closes the files of s, and returns the errors of their
+// closes. The caller holds mu, so no read uses them.
 func (s *Snapshot) closeFiles() error {
-	var errs []error
-	for _, path := range slices.Sorted(maps.Keys(s.open)) {
-		if err := s.open[path].Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close the file %s of the snapshot at LSN %d: %w", path, s.lsn, err))
-		}
+	err := s.closeError(s.disk.Close())
+	if failed := s.closeFailed.Swap(nil); failed != nil {
+		err = errors.Join(err, *failed)
 	}
-	s.open = nil
-	return errors.Join(errs...)
+	return err
 }
 
 // end makes the reads of s fail, after the reads that run end, and closes
@@ -346,6 +343,7 @@ func (m *Machine) takeSnapshot(tables *kv.DurableCopy, cols colpart.Snapshot, fi
 		}
 	}
 	s := &Snapshot{fsys: m.fsys, lsn: m.applied, tables: tables, hold: hold, cols: cols, views: m.views, sources: map[string]snapshotSource{}}
+	s.attach(m.files)
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, s.Close())

@@ -67,7 +67,9 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -84,7 +86,10 @@ type Machine struct {
 	tablesOpts  kv.Options
 	streamsOpts stream.Options
 	colOpts     columnar.Options
-	tables      *kv.EngineStore
+	// files is the pool of the open files in which the snapshots of the
+	// Machine read their files on the disk, as filesOf chooses it.
+	files  *filepool.Pool
+	tables *kv.EngineStore
 	// col is the Columnar Store, and the projection of the tables, as
 	// columnar_state.go says.
 	col *colState
@@ -149,6 +154,11 @@ const (
 )
 
 // Options are the options of Open.
+//
+// The snapshots of the Machine read their files in the pool of the open
+// files of Tables.Pool, or else of Streams.Files, or else of Columnar.Files.
+// When the options name no pool, the Machine makes one of open_files_max
+// files.
 type Options struct {
 	// Tables are the options of the Table / State layer. Open sets their
 	// Group, their BeforeFlush, and their AfterFlush. Their Clock is the
@@ -163,6 +173,7 @@ type Options struct {
 	Tables kv.Options
 	// Streams are the options of the Stream layer. When SegmentSize is 0,
 	// StreamSegmentSize is used. When OnBroken is nil, Tables.OnBroken is used.
+	// When Files is nil, the pool of the open files of the snapshots is used.
 	Streams stream.Options
 	// StreamSegmentSize is the size in bytes at which a segment of the
 	// Stream layer ends when Streams.SegmentSize is 0. 0 means the size of the
@@ -170,6 +181,7 @@ type Options struct {
 	StreamSegmentSize int64
 	// Columnar are the options of the Columnar Store. When OnCorrupt or
 	// OnFatalIO is nil, the Machine reports the error as a broken layer.
+	// When Files is nil, the pool of the open files of the snapshots is used.
 	Columnar columnar.Options
 	// CatalogOnly makes a Machine with the Table / State layer alone, for a
 	// shard that holds no stream and no table with a projection: it opens
@@ -251,6 +263,13 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if m.colOpts.OnFatalIO == nil {
 		m.colOpts.OnFatalIO = reportTables
 	}
+	m.files = filesOf(o)
+	if m.streamsOpts.Files == nil {
+		m.streamsOpts.Files = m.files
+	}
+	if m.colOpts.Files == nil {
+		m.colOpts.Files = m.files
+	}
 	m.col = &colState{}
 	tables, streams, r, err := m.openLayers()
 	if err != nil {
@@ -260,6 +279,24 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	m.streams.Store(streams)
 	m.views.start(tables, streams, m.col.store, r.lsn, r.leaderTime, r.catalog)
 	return m, nil
+}
+
+// filesOf returns the pool of the open files that the layers of o share
+// with the other stores of the node: the one of the Pool of the Table /
+// State layer, or else the one of the Stream layer or of the Columnar
+// Store. When o names none, it returns a new pool of open_files_max files,
+// which the Machine gives to the Stream layer, the Columnar Store, and its
+// snapshots.
+func filesOf(o Options) *filepool.Pool {
+	switch {
+	case o.Tables.Pool != nil:
+		return o.Tables.Pool.Files()
+	case o.Streams.Files != nil:
+		return o.Streams.Files
+	case o.Columnar.Files != nil:
+		return o.Columnar.Files
+	}
+	return filepool.New(int(storagefixed.OpenFilesMax))
 }
 
 // openLayers opens the Table / State layer at its durable state, reads its

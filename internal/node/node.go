@@ -19,9 +19,10 @@
 // "meta" holds no stream and no table with a projection, so it opens with
 // statemachine.Options.CatalogOnly: no Stream layer and no Columnar Store.
 //
-// The KV Stores, the Columnar Stores, and the Stream layers of all the
-// shards read their files through the one pool of open files of the
-// kv.Pool, so the node has one bound on the files that it keeps open.
+// The KV Stores, the Columnar Stores, the Stream layers, and the snapshots
+// of the storage of all the shards read their files through the one pool of
+// open files of the kv.Pool, so the node has one bound on the files that it
+// keeps open.
 //
 // # Memory
 //

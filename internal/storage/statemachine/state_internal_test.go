@@ -103,6 +103,7 @@ var notState = map[string]string{
 	"colOpts":     "the options of the Columnar Store do not change what it holds",
 	"col":         "the Columnar Store and its keys are a projection of the Table / State layer that each replica builds on its own, which the digest skips",
 	"catalogOnly": "the options of the Machine do not change what its layers hold",
+	"files":       "the pool of the open files keeps files open for reads, and does not change what the layers hold",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of

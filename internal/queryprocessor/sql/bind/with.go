@@ -91,6 +91,7 @@ func (b *binder) bindWith(q *syntax.Query, sc *scope) error {
 		}
 		def.columns, def.outer = sq.Query.Columns, def.view.level.outer
 		sc.level.outer = sc.level.outer.and(def.outer)
+		sc.level.mergeOuter(def.view.level)
 		sc.level.with = append(sc.level.with, def)
 	}
 	return nil

@@ -12,8 +12,9 @@ import (
 // A columnar scan evaluates a part of the condition of a query on a batch
 // of rows of a .cpart file at a time, on the values of a column, before it
 // makes rows of them. The part is the run of the first terms of the
-// top-level AND of the condition that no row can fail: comparisons, IN,
-// BETWEEN, and IS NULL of a column with values that do not read the row,
+// top-level AND of the condition that no row can fail: comparisons, IS
+// [NOT] DISTINCT FROM, IN, BETWEEN, and IS NULL of a column with values that
+// do not read the row,
 // and AND, OR, and NOT of such terms. The terms are evaluated from left to
 // right, and a term that is FALSE stops the evaluation of a row. So a row
 // for which the batch terms are FALSE fails the condition without an
@@ -307,6 +308,7 @@ var batchOps = map[syntax.BinaryOp]syntax.BinaryOp{
 	syntax.OpEq: syntax.OpEq, syntax.OpNe: syntax.OpNe,
 	syntax.OpLt: syntax.OpLt, syntax.OpLe: syntax.OpLe,
 	syntax.OpGt: syntax.OpGt, syntax.OpGe: syntax.OpGe,
+	syntax.OpDistinct: syntax.OpDistinct, syntax.OpNotDistinct: syntax.OpNotDistinct,
 }
 
 // flippedOps holds the comparison of b with a for each comparison of a with
@@ -315,6 +317,7 @@ var flippedOps = map[syntax.BinaryOp]syntax.BinaryOp{
 	syntax.OpEq: syntax.OpEq, syntax.OpNe: syntax.OpNe,
 	syntax.OpLt: syntax.OpGt, syntax.OpLe: syntax.OpGe,
 	syntax.OpGt: syntax.OpLt, syntax.OpGe: syntax.OpLe,
+	syntax.OpDistinct: syntax.OpDistinct, syntax.OpNotDistinct: syntax.OpNotDistinct,
 }
 
 // constTerm is TRUE or FALSE for each row.
@@ -394,9 +397,18 @@ func (c compareTerm) eval(b BatchColumns, sel colpart.Selection, out *batchTruth
 		return
 	}
 	compare, ok := vecCompare(v, c.v)
+	distinct := c.op == syntax.OpDistinct || c.op == syntax.OpNotDistinct
 	for _, row := range sel {
 		i := int(row)
 		switch {
+		case distinct && (c.v.IsNull() || v.Nulls.Test(i)):
+			// IS [NOT] DISTINCT FROM is never UNKNOWN: NULL is the same as
+			// NULL alone.
+			if (c.v.IsNull() && v.Nulls.Test(i)) == (c.op == syntax.OpNotDistinct) {
+				out.t.Set(i)
+			} else {
+				out.f.Set(i)
+			}
 		case c.v.IsNull() || v.Nulls.Test(i):
 		case !ok || v.Kind == colpart.KindString && v.Oversized.Test(i):
 			out.skip.Set(i)
@@ -413,9 +425,9 @@ func (c compareTerm) eval(b BatchColumns, sel colpart.Selection, out *batchTruth
 func holdsOp(op syntax.BinaryOp, c int) bool {
 	//exhaustive:ignore
 	switch op {
-	case syntax.OpEq:
+	case syntax.OpEq, syntax.OpNotDistinct:
 		return c == 0
-	case syntax.OpNe:
+	case syntax.OpNe, syntax.OpDistinct:
 		return c != 0
 	case syntax.OpLt:
 		return c < 0
@@ -540,7 +552,7 @@ func (f *BatchFilter) Bounds() []BatchBound {
 		b := BatchBound{Slot: c.slot}
 		//exhaustive:ignore
 		switch c.op {
-		case syntax.OpEq:
+		case syntax.OpEq, syntax.OpNotDistinct:
 			b.Lo, b.Hi, b.LoIncl, b.HiIncl = &v, &v, true, true
 		case syntax.OpLt, syntax.OpLe:
 			b.Hi, b.HiIncl = &v, c.op == syntax.OpLe

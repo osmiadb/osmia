@@ -31,7 +31,7 @@ func (mv *MultiView) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.Colum
 	}); err != nil || !has {
 		return nil, err
 	}
-	return viewColumnar{read: sn.read}, nil
+	return sn.columnar(), nil
 }
 
 // Projected reports whether the projection of a snapshot of mv that holds
@@ -70,12 +70,19 @@ func (mv *MultiView) Written([]byte, []byte, func([]byte, bool) error) (bool, er
 // viewColumnar is the columnar projection of a view that read reads: the
 // snapshot of a shard of a MultiView, or the view of a Query. Each of its
 // reads runs under the lock of the view, as the reads of the keys do, so
-// the end of the view does not release the files during a read.
+// the end of the view does not release the files during a read. The read
+// of the values of a Row Group runs under decode: a lock that other decodes
+// of the view share, when the view has one, and read otherwise. A decode
+// keeps its state in the call, not in the file or in the Row Group, so the
+// decodes of a view run at one time, and the end of the view waits for
+// each. A view has one viewColumnar, so that a scan of several tenants of a
+// view reads its files once.
 type viewColumnar struct {
-	read func(fn func(v View) error) error
+	read   func(fn func(v View) error) error
+	decode func(fn func(v View) error) error
 }
 
-func (s viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
+func (s *viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
 	var out shardProjection
 	if err := s.read(func(v View) error {
 		p := v.(txn.ColumnarView).TableProjection(tableID)
@@ -88,7 +95,7 @@ func (s viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
 		parts := p.Parts()
 		out = make(shardProjection, len(parts))
 		for i, pv := range parts {
-			out[i] = shardPart{PartView: pv, read: s.read}
+			out[i] = shardPart{PartView: pv, read: s.read, decode: s.decode}
 		}
 		return nil
 	}); err != nil {
@@ -100,7 +107,7 @@ func (s viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
 	return out
 }
 
-func (s viewColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
+func (s *viewColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
 	err = s.read(func(v View) error {
 		wm, err = v.(txn.ColumnarView).ColumnarWatermark(tableID, tn)
 		return err
@@ -108,7 +115,7 @@ func (s viewColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm 
 	return wm, err
 }
 
-func (s viewColumnar) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
+func (s *viewColumnar) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
 	err = s.read(func(v View) error {
 		marks, err = v.(txn.ColumnarView).ColumnarMarks(tableID, tn)
 		return err
@@ -125,7 +132,7 @@ func (p shardProjection) Parts() []colpart.PartView { return p }
 // the view.
 type shardPart struct {
 	colpart.PartView
-	read func(fn func(v View) error) error
+	read, decode func(fn func(v View) error) error
 }
 
 func (p shardPart) RowGroup(rg int) (r colpart.RowGroupReader, err error) {
@@ -136,15 +143,16 @@ func (p shardPart) RowGroup(rg int) (r colpart.RowGroupReader, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return shardRowGroup{RowGroupReader: r, read: p.read}, nil
+	return shardRowGroup{RowGroupReader: r, decode: p.decode}, nil
 }
 
-// shardRowGroup is a Row Group of a file of a viewColumnar.
+// shardRowGroup is a Row Group of a file of a viewColumnar, whose reads run
+// under the decode lock of the view.
 type shardRowGroup struct {
 	colpart.RowGroupReader
-	read func(fn func(v View) error) error
+	decode func(fn func(v View) error) error
 }
 
 func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
-	return r.read(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols) })
+	return r.decode(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols) })
 }

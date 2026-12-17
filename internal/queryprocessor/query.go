@@ -258,6 +258,9 @@ type queryRead struct {
 	// cursors holds the cursors of the query that are open. The close of
 	// the view closes them first.
 	cursors []*queryCursor
+	// cv is the columnar projection of the view, which columnar makes once.
+	// Only the goroutine of the query uses it.
+	cv *viewColumnar
 
 	// ReadOnly gives the methods of exec.Txn that write, and keeps the
 	// error of a write of the executor.
@@ -321,7 +324,7 @@ func (q *queryRead) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.Column
 	}); err != nil || !has {
 		return nil, err
 	}
-	return viewColumnar{read: q.read}, nil
+	return q.columnar(), nil
 }
 
 // Projected reports whether the projection of the view of the query holds a
@@ -341,6 +344,16 @@ func (q *queryRead) Projected(tableID uint64) (bool, error) {
 // Written calls fn with no key: a query writes nothing.
 func (q *queryRead) Written([]byte, []byte, func([]byte, bool) error) (bool, error) {
 	return false, nil
+}
+
+// columnar returns the columnar projection of the view of q. Its decodes
+// take the lock of q, as its reads do: a read checks the account of the
+// query, which a decode can end.
+func (q *queryRead) columnar() *viewColumnar {
+	if q.cv == nil {
+		q.cv = &viewColumnar{read: q.read, decode: q.read}
+	}
+	return q.cv
 }
 
 // read calls fn with the Data Shard view, after its account checked that the

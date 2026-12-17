@@ -18,10 +18,11 @@ import (
 // makes the groups, their states, and the working memory that they hold the
 // same in any order of the rows. The Group takes a batch of rows of a file
 // at a time: it evaluates the batch terms of WHERE and of the FILTER of
-// each aggregate on the values of the batch, and takes the values of the
-// keys and of the arguments that are columns from the values of the batch,
-// without a row. A row for which a term needs the whole row, or whose
-// value the file does not hold, goes through the row as feed does.
+// each aggregate on the values of the batch, and computes the keys and the
+// arguments from the values of the batch, without a row: columns, and
+// arithmetic and calls of functions over them, such as date_trunc(...) and
+// a * b (bind.BatchValue). A row for which a term needs the whole row, or
+// whose value the file does not hold, goes through the row as feed does.
 //
 // WHERE can read the targets of links through the tenant column of the
 // table alone (plan.Scan.Folded): such a path has one row for each row of
@@ -129,16 +130,23 @@ type colFeeder struct {
 	env *bind.Env
 	all *groups
 	def []types.Type
-	// fast is true when each key and each argument is a column that the
-	// files can hold, and the FILTER of each aggregate is all batch terms:
-	// the feeder can then take the values of a row from the batch.
+	// fast is true when the feeder computes each key and each argument
+	// from the values of the columns of a batch (bind.BatchValue), and the
+	// FILTER of each aggregate is all batch terms: the feeder can then take
+	// the values of a row from the batch.
 	fast bool
+	// keys and args hold the BatchValue of each key and of the argument of
+	// each aggregate, or nil for an aggregate without argument, or omitted.
+	keys, args []*bind.BatchValue
 	// filters holds the batch terms of the FILTER of each aggregate, or
 	// nil for an aggregate without FILTER.
 	filters []*bind.BatchFilter
 	// keep and need hold, for each aggregate with FILTER, the rows of the
 	// batch for which it is TRUE, and the rows for which it needs the row.
 	keep, need []colpart.Bitset
+	// vecs holds the Vec of each column that a key or an argument reads, by
+	// its slot, for the batch that the feeder takes.
+	vecs []*colpart.Vec
 }
 
 // newColFeeder returns the feeder of the Group n over the scan s.
@@ -147,12 +155,16 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 	for _, c := range s.Table.Def.Columns {
 		fd.def = append(fd.def, c.Type)
 	}
-	column := func(x *bind.Expr) bool {
-		return x.Slot >= 0 && x.Slot < len(fd.def) && access.Projected(fd.def[x.Slot])
+	projected := func(slot int) bool { return slot < len(fd.def) && access.Projected(fd.def[slot]) }
+	value := func(x *bind.Expr) *bind.BatchValue {
+		v := bind.CompileBatchValue(x, env, projected)
+		fd.fast = fd.fast && v != nil
+		return v
 	}
 	for _, k := range n.Keys {
-		fd.fast = fd.fast && column(k)
+		fd.keys = append(fd.keys, value(k))
 	}
+	fd.args = make([]*bind.BatchValue, len(n.Aggregates))
 	fd.filters = make([]*bind.BatchFilter, len(n.Aggregates))
 	fd.keep = make([]colpart.Bitset, len(n.Aggregates))
 	fd.need = make([]colpart.Bitset, len(n.Aggregates))
@@ -160,26 +172,32 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 		if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
 			continue
 		}
-		fd.fast = fd.fast && (a.Arg == nil || column(a.Arg))
+		if a.Arg != nil {
+			fd.args[i] = value(a.Arg)
+		}
 		if a.Filter == nil {
 			continue
 		}
-		f := bind.CompileBatchFilter(a.Filter, env, func(slot int) bool { return slot < len(fd.def) && access.Projected(fd.def[slot]) }, nil)
+		f := bind.CompileBatchFilter(a.Filter, env, projected, nil)
 		if f == nil || f.Rest {
 			fd.fast = false
 			continue
 		}
 		fd.filters[i] = f
 	}
+	fd.vecs = make([]*colpart.Vec, len(fd.def))
 	return fd
 }
 
 // batch adds the rows of Sel of the batch b to their groups. eval holds the
 // rows for which the scan evaluates cond, the condition of WHERE, on the
-// row.
+// row. The feeder computes the keys and the arguments of the rows that it
+// takes from the batch first, for all of them, and then adds each row of
+// Sel in order, so that a row that fails fails at its place.
 func (fd *colFeeder) batch(b *access.ColBatch, cond *bind.Expr, eval *colpart.Bitset) error {
 	r, n, env := fd.r, fd.n, fd.env
-	vecs, fast := fd.vecs(b)
+	fast := fd.load(b)
+	var taken colpart.Selection
 	if fast {
 		for i, f := range fd.filters {
 			if f == nil {
@@ -192,10 +210,16 @@ func (fd *colFeeder) batch(b *access.ColBatch, cond *bind.Expr, eval *colpart.Bi
 				fd.keep[i].Set(int(row))
 			}
 		}
+		for _, row := range b.Sel {
+			if i := int(row); !eval.Test(i) && !fd.needsRow(i) {
+				taken = append(taken, row)
+			}
+		}
+		fd.compute(taken)
 	}
 	for _, row := range b.Sel {
 		i := int(row)
-		if !fast || eval.Test(i) || fd.needsRow(vecs, i) {
+		if !fast || eval.Test(i) || fd.needsRow(i) {
 			values, _, err := b.Row(i)
 			if err != nil {
 				return err
@@ -214,50 +238,77 @@ func (fd *colFeeder) batch(b *access.ColBatch, cond *bind.Expr, eval *colpart.Bi
 			}
 			continue
 		}
-		if err := fd.take(vecs, i); err != nil {
+		if err := fd.take(i); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// vecs returns the Vec of each column that a key or an argument reads, by
-// its slot, and false when the batch does not hold one of them, or the
-// feeder takes no value from a batch.
-func (fd *colFeeder) vecs(b *access.ColBatch) ([]*colpart.Vec, bool) {
+// load sets the Vec of each column that a key or an argument reads, and
+// returns false when the batch does not hold one of them, or the feeder
+// takes no value from a batch.
+func (fd *colFeeder) load(b *access.ColBatch) bool {
 	if !fd.fast {
-		return nil, false
+		return false
 	}
-	vecs := make([]*colpart.Vec, len(fd.def))
-	add := func(x *bind.Expr) bool {
+	clear(fd.vecs)
+	add := func(x *bind.BatchValue) bool {
 		if x == nil {
 			return true
 		}
-		v, ok := b.Vec(x.Slot)
-		vecs[x.Slot] = v
-		return ok
+		for _, slot := range x.Slots() {
+			v, ok := b.Vec(slot)
+			if !ok {
+				return false
+			}
+			fd.vecs[slot] = v
+		}
+		return true
 	}
-	for _, k := range fd.n.Keys {
+	for _, k := range fd.keys {
 		if !add(k) {
-			return nil, false
+			return false
 		}
 	}
-	for _, a := range fd.n.Aggregates {
-		if a.Optional > 0 && fd.env.Omitted.Omitted(a.Optional-1) {
+	for _, a := range fd.args {
+		if !add(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// compute computes the keys for the rows taken, and the argument of each
+// aggregate for the rows that its FILTER keeps of them.
+func (fd *colFeeder) compute(taken colpart.Selection) {
+	for _, k := range fd.keys {
+		k.Eval(taken, fd.cell)
+	}
+	var kept colpart.Selection
+	for j, a := range fd.args {
+		if a == nil {
 			continue
 		}
-		if !add(a.Arg) {
-			return nil, false
+		sel := taken
+		if fd.filters[j] != nil {
+			kept = kept[:0]
+			for _, row := range taken {
+				if fd.keep[j].Test(int(row)) {
+					kept = append(kept, row)
+				}
+			}
+			sel = kept
 		}
+		a.Eval(sel, fd.cell)
 	}
-	return vecs, true
 }
 
 // needsRow reports whether the feeder needs the row i of the batch: the
-// file does not hold the value of a key or of an argument, or the FILTER of
-// an aggregate needs the row.
-func (fd *colFeeder) needsRow(vecs []*colpart.Vec, i int) bool {
-	for _, v := range vecs {
+// file does not hold the value of a column that a key or an argument reads,
+// or the FILTER of an aggregate needs the row.
+func (fd *colFeeder) needsRow(i int) bool {
+	for _, v := range fd.vecs {
 		if v != nil && v.Kind == colpart.KindString && v.Oversized.Test(i) && !v.Nulls.Test(i) {
 			return true
 		}
@@ -270,13 +321,13 @@ func (fd *colFeeder) needsRow(vecs []*colpart.Vec, i int) bool {
 	return false
 }
 
-// take adds the row i of the batch, whose values vecs holds, to its group,
-// as feedRow does.
-func (fd *colFeeder) take(vecs []*colpart.Vec, i int) error {
+// take adds the row i of the batch, whose keys and arguments compute
+// computed, to its group, as feedRow does.
+func (fd *colFeeder) take(i int) error {
 	r, n, env := fd.r, fd.n, fd.env
 	keys := make([]types.Value, len(n.Keys))
-	for j, k := range n.Keys {
-		v, err := fd.cell(vecs, k.Slot, i)
+	for j, k := range fd.keys {
+		v, err := k.At(i)
 		if err != nil {
 			return err
 		}
@@ -295,7 +346,7 @@ func (fd *colFeeder) take(vecs []*colpart.Vec, i int) error {
 		}
 		var v types.Value
 		if a.Arg != nil {
-			if v, err = fd.cell(vecs, a.Arg.Slot, i); err != nil {
+			if v, err = fd.args[j].At(i); err != nil {
 				return err
 			}
 			if v.IsNull() {
@@ -310,8 +361,8 @@ func (fd *colFeeder) take(vecs []*colpart.Vec, i int) error {
 }
 
 // cell returns the value of the column at slot for the row i of the batch.
-func (fd *colFeeder) cell(vecs []*colpart.Vec, slot, i int) (types.Value, error) {
-	v := vecs[slot]
+func (fd *colFeeder) cell(slot, i int) (types.Value, error) {
+	v := fd.vecs[slot]
 	if v.Nulls.Test(i) {
 		return types.Null(), nil
 	}

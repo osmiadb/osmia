@@ -190,3 +190,28 @@ func TestINCountsEachComparisonOfItsSet(t *testing.T) {
 		}
 	}
 }
+
+// A subquery names the slots of the row of the query around it whose
+// columns it reads, at any depth inside it and through a query of WITH. It
+// is Opaque when it reads that row from the row of a group.
+func TestASubqueryNamesTheSlotsThatItReadsOfTheRowAroundIt(t *testing.T) {
+	c := twoTables(t)
+	for _, q := range []struct {
+		sql    string
+		slots  []int
+		opaque bool
+	}{
+		{"SELECT (SELECT count(*) FROM u WHERE u.ref = t.id) AS c FROM t", []int{0}, false},
+		{"SELECT (SELECT count(*) FROM u WHERE u.ref = t.id AND u.id > char_length(t.name)) AS c FROM t", []int{0, 1}, false},
+		{"SELECT (SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM u AS w WHERE w.id = u.id AND w.ref < char_length(t.name))) AS c FROM t", []int{1}, false},
+		{"SELECT (SELECT count(*) FROM u WHERE u.ref = 3) AS c FROM t", nil, false},
+		{"SELECT (WITH w AS (SELECT v.id FROM u AS v WHERE v.ref = char_length(tag)) SELECT count(*) FROM w) AS c FROM u, unnest(u.tags) AS tag", []int{3}, false},
+		{"SELECT t.id, (SELECT count(*) FROM u WHERE u.ref = t.id) AS c FROM t GROUP BY t.id", []int{}, true},
+	} {
+		sel := selectIn(t, q.sql, c)
+		sq := sel.Subqueries[0]
+		if !slices.Equal(sq.Slots, q.slots) && len(sq.Slots)+len(q.slots) > 0 || sq.Opaque != q.opaque {
+			t.Errorf("%s: the subquery reads the slots %v, opaque %v; want %v, %v", q.sql, sq.Slots, sq.Opaque, q.slots, q.opaque)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package bind
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -38,6 +39,13 @@ type Subquery struct {
 	// that level, and of the levels that enclose it. The expression of the
 	// subquery reads them.
 	Deps Deps
+	// Slots holds the slots of the row of the query level that holds the
+	// subquery whose columns the query reads, in increasing order. Opaque
+	// is true when the query reads that row in another way too, through a
+	// LINK or from the row of a group, so that Slots does not hold each
+	// slot whose value its result depends on.
+	Slots  []int
+	Opaque bool
 	// Volatile is true when an expression of the query is Volatile. The
 	// expression of the subquery is then Volatile too.
 	Volatile bool
@@ -175,6 +183,7 @@ func (b *binder) subqueryWithInTarget(q *syntax.Query, sc *scope, inTarget types
 		return nil, err
 	}
 	sq.Query, sq.Deps, sq.Volatile = bound, inner.level.outer, b.volatile > volatile
+	sq.Slots, sq.Opaque = slices.Sorted(maps.Keys(inner.level.slots)), inner.level.opaque
 	return sq, nil
 }
 

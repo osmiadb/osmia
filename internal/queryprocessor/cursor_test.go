@@ -116,8 +116,9 @@ func (c *countedCursor) Close() error {
 // A statement reads the rows of each scan and of each path through one
 // cursor, which it keeps from one outer row to the next, and closes when it
 // ends: a page of orders reads the lines of each order through the cursor
-// of the subquery. A query and a transaction both read so, and the rows are
-// the rows of the statement.
+// of the subquery, and the invoices read each customer that they name once,
+// for all the invoices of a batch. A query and a transaction both read so,
+// and the rows are the rows of the statement.
 func TestAStatementReadsEachScanAndPathThroughOneCursor(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	ordersAndLines(t, l)
@@ -132,15 +133,15 @@ func TestAStatementReadsEachScanAndPathThroughOneCursor(t *testing.T) {
 	count := countCursors(l)
 	for _, c := range []struct {
 		sql string
-		// scans is the number of the reads: one of the outer scan, and one
-		// of the scan or the path for each outer row that reads it.
+		// scans is the number of the reads: one of the outer scan, one of
+		// the scan for each outer row, and one of each target of the path.
 		scans int
 		want  [][]types.Value
 	}{
 		{lines, 1 + 4, [][]types.Value{
 			row(i64(1), arr(i64(1), i64(2))), row(i64(2), arr()), row(i64(3), arr(i64(1))), row(i64(4), arr(i64(1))),
 		}},
-		{"SELECT i.id, i.customer.name AS name FROM inv AS i", 1 + 3, [][]types.Value{
+		{"SELECT i.id, i.customer.name AS name FROM inv AS i", 1 + 2, [][]types.Value{
 			row(i64(10), str("ann")), row(i64(11), str("bob")), row(i64(12), str("ann")),
 		}},
 	} {
@@ -209,7 +210,9 @@ func TestAStatementFailsWithTheErrorOfACursor(t *testing.T) {
 // A query that waits past the limit of its snapshot, in its first row,
 // loses its snapshot at the next commit, which closes the cursors of the
 // query before its view. When the query goes on, the next read of its
-// subquery fails with SNAPSHOT_EXPIRED.
+// subquery fails with SNAPSHOT_EXPIRED. The subquery is in WHERE, which the
+// query evaluates for a row before it passes the row: an item of the SELECT
+// runs for a batch of rows before the first row of the batch.
 func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &setClock{now: t0}
@@ -225,7 +228,9 @@ func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 			})
 		}}
 		done := make(chan error, 1)
-		go func() { done <- l.Query(t.Context(), tenant.Key{}, lines, nil, rows) }()
+		go func() {
+			done <- l.Query(t.Context(), tenant.Key{}, "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id)", nil, rows)
+		}()
 		<-reached
 		c.set(t0.Add(snapshotHoldMax + time.Nanosecond))
 		batch(t, l, step("INSERT INTO log (id) VALUES (1)"))

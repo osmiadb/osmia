@@ -124,6 +124,37 @@ type level struct {
 	// of its SELECT with the most: each is a level of nesting around
 	// everything that the query holds.
 	items int
+	// slots holds the slots of the row of the level that encloses the level
+	// whose columns the query of the level reads, and opaque is true when
+	// it reads that row in another way too: through a LINK, or from the row
+	// of a group. resolve fills them.
+	slots  map[int]bool
+	opaque bool
+}
+
+// readOuter records that the query of l reads the member m of the level of
+// sc, the level that encloses it.
+func (l *level) readOuter(sc *scope, m memberRef) {
+	if m.link != nil || sc.group != nil {
+		l.opaque = true
+		return
+	}
+	if l.slots == nil {
+		l.slots = map[int]bool{}
+	}
+	l.slots[m.rel.offset+m.pos] = true
+}
+
+// mergeOuter records that the query of l reads what the query of o reads
+// of the level that encloses both.
+func (l *level) mergeOuter(o *level) {
+	l.opaque = l.opaque || o.opaque
+	for slot := range o.slots {
+		if l.slots == nil {
+			l.slots = map[int]bool{}
+		}
+		l.slots[slot] = true
+	}
 }
 
 // scope holds the columns and links that the expressions of a query level
@@ -230,6 +261,7 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 		for d, in := lvl, s; d > 0; d, in = d-1, in.parent {
 			if d == 1 {
 				in.level.outer.Items = max(in.level.outer.Items, m.rel.item+1)
+				in.level.readOuter(sc, m)
 			} else {
 				in.level.outer.Outer = true
 			}

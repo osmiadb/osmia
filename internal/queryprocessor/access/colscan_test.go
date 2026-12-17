@@ -293,11 +293,21 @@ func (w *world) markChanged() {
 	}
 }
 
-// colSnap is a snapshot of the state of a world.
+// colSnap is a snapshot of the state of a world. sorted holds the keys of
+// values in order, which the first scan sorts.
 type colSnap struct {
 	values map[string][]byte
 	proj   *accesstest.Projection
 	points map[keys.Kind]int
+	sorted []string
+}
+
+// keys returns the keys of the snapshot in order.
+func (s *colSnap) keys() []string {
+	if s.sorted == nil {
+		s.sorted = slices.Sorted(maps.Keys(s.values))
+	}
+	return s.sorted
 }
 
 var _ txn.ColumnarSnapshot = (*colSnap)(nil)
@@ -319,9 +329,11 @@ func (s *colSnap) Get(key []byte) ([]byte, bool, error) {
 }
 
 func (s *colSnap) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
-	for _, k := range slices.Sorted(maps.Keys(s.values)) {
-		if k < string(lower) || upper != nil && k >= string(upper) {
-			continue
+	ks := s.keys()
+	i, _ := slices.BinarySearch(ks, string(lower))
+	for _, k := range ks[i:] {
+		if upper != nil && k >= string(upper) {
+			break
 		}
 		if err := fn([]byte(k), bytes.Clone(s.values[k])); err != nil {
 			return err
@@ -331,7 +343,7 @@ func (s *colSnap) Scan(lower, upper []byte, fn func(key, value []byte) error) er
 }
 
 func (s *colSnap) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	ks := slices.Sorted(maps.Keys(s.values))
+	ks := slices.Clone(s.keys())
 	slices.Reverse(ks)
 	for _, k := range ks {
 		if k < string(lower) || upper != nil && k >= string(upper) {

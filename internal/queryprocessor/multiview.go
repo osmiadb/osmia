@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -41,11 +42,16 @@ type shardSnap struct {
 	taken           time.Time
 	releaseInFlight func()
 
-	mu       sync.Mutex
+	// mu guards the fields below. A read of the view holds it, and a decode
+	// of the values of the files holds its read lock (viewColumnar).
+	mu       sync.RWMutex
 	closed   bool
 	err      error
 	closeErr error
 	cursors  []*shardCursorEntry
+
+	// cv is the columnar projection of the view, which columnar makes once.
+	cv atomic.Pointer[viewColumnar]
 }
 
 type shardCursorEntry struct {
@@ -60,6 +66,26 @@ func (s *shardSnap) read(fn func(v View) error) error {
 		return s.err
 	}
 	return fn(s.view)
+}
+
+// decode calls fn with the view under the read lock of s, which other
+// decodes share.
+func (s *shardSnap) decode(fn func(v View) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return s.err
+	}
+	return fn(s.view)
+}
+
+// columnar returns the columnar projection of the view of s.
+func (s *shardSnap) columnar() *viewColumnar {
+	if cv := s.cv.Load(); cv != nil {
+		return cv
+	}
+	s.cv.CompareAndSwap(nil, &viewColumnar{read: s.read, decode: s.decode})
+	return s.cv.Load()
 }
 
 func (s *shardSnap) closeLocked(err error) {

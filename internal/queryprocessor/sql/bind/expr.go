@@ -129,12 +129,22 @@ type Expr struct {
 	// operator and the operands of a one-step chain of + or -.
 	operands []*Expr
 	additive *additive
+	// arith is the chain of arithmetic operators that the expression is,
+	// and nil for another expression.
+	arith *arithChain
 	// constant is the value of a constant, and nil for another expression.
 	constant *types.Value
 	// shortcut is the key that the expression takes from the keys of an
 	// ENFORCED link without the read of the target row, and nil for another
 	// expression.
 	shortcut *keyShortcut
+}
+
+// arithChain is a chain of arithmetic operators: first, and then each step
+// of steps.
+type arithChain struct {
+	first *Expr
+	steps []foldStep
 }
 
 // additive is a chain of one + or one -: x op y.

@@ -64,8 +64,13 @@ func folded(typ types.Type, first *Expr, steps []foldStep) *Expr {
 		}
 		return v, nil
 	}, operands...)
+	arith := true
 	for _, s := range steps {
 		x.Queries = x.Queries || s.queries
+		arith = arith && s.op != 0 && s.y != nil
+	}
+	if arith {
+		x.arith = &arithChain{first: first, steps: steps}
 	}
 	if len(steps) == 1 && steps[0].y != nil && (steps[0].op == syntax.OpAdd || steps[0].op == syntax.OpSub) {
 		x.additive = &additive{op: steps[0].op, x: first, y: steps[0].y}

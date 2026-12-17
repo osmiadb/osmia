@@ -65,7 +65,7 @@ func TestNotInAnEmptyQueryKeepsTheRowsOfANullLinkColumn(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := sources.AddLink("t", []catalog.ColumnID{2}, targets.ID, "public", "targets", true); err != nil {
+			if _, err := sources.AddLink(catalog.Link{Name: "t", Columns: []catalog.ColumnID{2}, TargetTable: targets.ID, TargetSchema: "public", TargetName: "targets", Enforced: true}); err != nil {
 				t.Fatal(err)
 			}
 			// empties (id INT64, u Nullable(INT64), PRIMARY KEY (id))
@@ -142,7 +142,7 @@ func TestNotInAnEmptyQueryKeepsTheRowsOfANullLinkToAPrimaryKey(t *testing.T) {
 	if _, err := b.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.AddLink("c", []catalog.ColumnID{1}, c.ID, "public", "c", true); err != nil {
+	if _, err := b.AddLink(catalog.Link{Name: "c", Columns: []catalog.ColumnID{1}, TargetTable: c.ID, TargetSchema: "public", TargetName: "c", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	// a (id INT64, bid Nullable(INT64), PRIMARY KEY (id), INDEX (bid),
@@ -151,7 +151,7 @@ func TestNotInAnEmptyQueryKeepsTheRowsOfANullLinkToAPrimaryKey(t *testing.T) {
 	if _, err := a.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.AddLink("b", []catalog.ColumnID{2}, b.ID, "public", "b", true); err != nil {
+	if _, err := a.AddLink(catalog.Link{Name: "b", Columns: []catalog.ColumnID{2}, TargetTable: b.ID, TargetSchema: "public", TargetName: "b", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	// empties (id INT64, PRIMARY KEY (id))

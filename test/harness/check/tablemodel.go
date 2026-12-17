@@ -710,8 +710,13 @@ func typedValue(v history.Value, t types.Type) (types.Value, error) {
 func selfLinked(t *catalog.Table, rows [][]history.Value) bool {
 	keys := map[string]bool{}
 	for _, row := range rows {
-		if key, err := sqlmodel.RowKey(t, row); err == nil {
-			keys[key] = true
+		for _, lnk := range t.Links {
+			if lnk.TargetTable != t.ID || !lnk.Enforced {
+				continue
+			}
+			if key, ok, err := sqlmodel.OwnedKey(t, lnk.TargetUnique, row); err == nil && ok {
+				keys[key] = true
+			}
 		}
 	}
 	for _, row := range rows {
@@ -738,8 +743,8 @@ func selfLinked(t *catalog.Table, rows [][]history.Value) bool {
 			if anyNull || missing {
 				continue
 			}
-			if key, err := sqlmodel.RefKey(t, tn, vals); err == nil && keys[key] {
-				if own, _ := sqlmodel.RowKey(t, row); own != key {
+			if key, err := sqlmodel.LinkKey(t, lnk.TargetUnique, tn, vals); err == nil && keys[key] {
+				if own, _, _ := sqlmodel.OwnedKey(t, lnk.TargetUnique, row); own != key {
 					return true
 				}
 			}

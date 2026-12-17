@@ -298,7 +298,7 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 					"s Nullable(STRING), n INT64, ord Nullable(INT64), "+
 					"tags Array(STRING), parent Nullable(INT64), unindexed INT64, "+
 					"PRIMARY KEY (k1, k2), "+
-					"CONSTRAINT z_u UNIQUE (u1, u2), "+
+					"CONSTRAINT z_u UNIQUE (u1, u2, n), "+
 					"CONSTRAINT a_u UNIQUE (u1, u2), "+
 					"INDEX (s), INDEX (n), INDEX (ord), INDEX (tags), "+
 					"LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
@@ -332,7 +332,7 @@ func TestBitmapPriorityPlanningAndPagination(t *testing.T) {
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 = 1 AND k2 = 1 AND u1 = 10 AND u2 = 100 AND s = 'a' AND parent = 1",
 					want: rows(readOf("items", "k1", "k2")),
 				},
-				// Priority 1b: full PK/UNIQUE equality (= / IN) when no bitmap index participates; a_u beats z_u by byte order.
+				// Priority 1b: full PK/UNIQUE equality (= / IN) when no bitmap index participates; the equality covers a_u, and not z_u.
 				{
 					sql:  "EXPLAIN SELECT k1, k2 FROM items WHERE k1 IN (1, 2) AND k2 = 1 AND unindexed = 5",
 					want: rows(readOf("items", "k1", "k2")),

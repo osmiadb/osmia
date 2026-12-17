@@ -48,7 +48,8 @@ type Links struct {
 }
 
 // TableTarget is the target of a table-level LINK of a table: the target table
-// whose primary key the constituent columns at positions Columns match.
+// whose key that the link names (Link.TargetUnique) the constituent columns at
+// positions Columns match.
 type TableTarget struct {
 	Link    Link
 	Columns []int
@@ -57,12 +58,22 @@ type TableTarget struct {
 }
 
 // TableIncoming is a table-level LINK of child table Def (qualified Name) that
-// points to a parent table.
+// points to a parent table. Key holds the positions in the parent table of the
+// columns of the key that the link names, in their order.
 type TableIncoming struct {
 	Def     *Table
 	Name    string
 	Link    Link
 	Columns []int
+	Key     []int
+}
+
+// Touches reports whether a write of the columns at the positions written of
+// the parent table can change the key of a row that in names. A write never
+// changes the primary key in place: a link to it is touched only when the
+// write removes the row.
+func (in *TableIncoming) Touches(written []int) bool {
+	return in.Link.TargetUnique != 0 && slices.ContainsFunc(in.Key, func(pos int) bool { return slices.Contains(written, pos) })
 }
 
 // LinkName returns the canonical name of the link, the column, the index,
@@ -71,12 +82,21 @@ type TableIncoming struct {
 func LinkName(table, name string) string { return table + "." + name }
 
 // ReadName returns the name of the read of the check of the target of a
-// table-level LINK: the primary key of the target table.
+// table-level LINK: the key of the target table that the link names.
 func (t *TableTarget) ReadName() ReadName {
 	n := ReadName{ObjectType: ObjectTable}
 	n.Schema, n.Object = SplitName(t.Name)
-	n.KeyType, n.KeyName, n.RangeColumns = KeyName(t.Def, Key{Kind: PrimaryKeyKind}, -1)
+	n.KeyType, n.KeyName, n.RangeColumns = KeyName(t.Def, t.Link.TargetKeyOf(), -1)
 	return n
+}
+
+// TargetKeyOf returns the key of the target of l that l names: the primary
+// key, or the UNIQUE constraint TargetUnique.
+func (l Link) TargetKeyOf() Key {
+	if l.TargetUnique == 0 {
+		return Key{Kind: PrimaryKeyKind}
+	}
+	return Key{Kind: UniqueKeyKind, ID: uint32(l.TargetUnique)}
 }
 
 // ReadNames returns the EXPLAIN / OCC read names for checking an incoming

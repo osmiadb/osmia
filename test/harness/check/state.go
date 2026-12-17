@@ -291,6 +291,7 @@ func RuleViolations(m history.Model) []history.Violation {
 			fwdChunks:  map[string][]uint16{},
 			revEntries: map[string][]byte{},
 			uniques:    make([]map[string]string, len(rules.uniques)),
+			within:     within,
 		}
 		for k := range state.uniques {
 			state.uniques[k] = map[string]string{}
@@ -477,6 +478,8 @@ type tableState struct {
 	fwdChunks  map[string][]uint16
 	revEntries map[string][]byte
 	uniques    []map[string]string
+	// within returns the keys of m in a span, in their order.
+	within func(keyspace.Span) []string
 }
 
 // stateRules are the rules of a table that the check of the state runs on
@@ -614,7 +617,8 @@ func (s *tableState) row(r *stateRules, key string) []history.Violation {
 
 // links returns the violations of the links with ENFORCED of the row of t
 // at key, with the values row and typed, of the tenant ten: a value of a
-// link that names no row of its target. A link without ENFORCED can name a
+// link that names no row of its target, by its primary key or by the entry
+// of a unique constraint. A link without ENFORCED can name a
 // row that does not exist.
 func (s *tableState) links(key string, row []history.Value, typed []types.Value, ten tenant.Key) []history.Violation {
 	var vs []history.Violation
@@ -649,6 +653,15 @@ func (s *tableState) links(key string, row []history.Value, typed []types.Value,
 		of := ten
 		if !target.HasTenant() {
 			of = tenant.Key{}
+		}
+		if lnk.TargetUnique != 0 {
+			span, err := access.Table{Def: target, Tenant: of}.EntrySpan(lnk.TargetKeyOf(), keyVals)
+			if err != nil {
+				vs = append(vs, stateViolation("the link %s of the row %x of the table %d holds no values of a unique constraint of the table %d: %v", lnk.Name, key, t.ID, target.ID, err))
+			} else if len(s.within(span)) == 0 {
+				vs = append(vs, stateViolation("the link %s of the row %x of the table %d names the values %x of a unique constraint of the table %d, which no row has", lnk.Name, key, t.ID, span.Start, target.ID))
+			}
+			continue
 		}
 		named, err := access.Table{Def: target, Tenant: of}.RowKey(keyVals)
 		if err != nil {

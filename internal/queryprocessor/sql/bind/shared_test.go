@@ -32,7 +32,7 @@ func sharedCatalog(t *testing.T) multiTable {
 	rid, _ := sharedRef.AddColumn("id", types.Of(types.Int64))
 	secCol, _ := sharedRef.AddColumn("sec_id", types.Of(types.Int64))
 	_ = sharedRef.SetPrimaryKey("_pkey", []catalog.ColumnID{rid})
-	_, _ = sharedRef.AddLink("sec", []catalog.ColumnID{secCol}, secrets.ID, catalog.PublicName, "secrets", true)
+	_, _ = sharedRef.AddLink(catalog.Link{Name: "sec", Columns: []catalog.ColumnID{secCol}, TargetTable: secrets.ID, TargetSchema: catalog.PublicName, TargetName: "secrets", Enforced: true})
 	sharedRef.Shared = true
 
 	// Tenant table: public.invoices (tn tk_string, id INT64, plan_id INT64) TENANT KEY (tn)

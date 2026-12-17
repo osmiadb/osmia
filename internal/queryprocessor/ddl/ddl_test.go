@@ -124,7 +124,7 @@ func tenantEvents(typ types.Type) catalog.EventSchema {
 	_, _ = def.AddColumn("ws", typestest.Tenant(stringType))
 	_, _ = def.AddColumn("shop", int64Type)
 	_, _ = def.AddColumn("extra", typ)
-	_, _ = def.AddLink("sh", []catalog.ColumnID{1, 2}, 20, "public", "shops", false)
+	_, _ = def.AddLink(catalog.Link{Name: "sh", Columns: []catalog.ColumnID{1, 2}, TargetTable: 20, TargetSchema: "public", TargetName: "shops", Enforced: false})
 	def.TenantColumn, def.TenantType = 1, typestest.TenantTypeID
 	return eventsOf(def)
 }

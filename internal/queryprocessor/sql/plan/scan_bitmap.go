@@ -247,7 +247,11 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 
 	attachHopCols := func(hop *PlannedLinkHop, prevHop *hopCollector) *hopCollector {
 		hc := getHop(hop.Path, hop.Target)
-		hop.TargetPKSource = hc.pk
+		hop.TargetPKSource, hop.TargetKeySource = hc.pk, hc.pk
+		if k := hop.Link.TargetKeyOf(); k.Kind == catalog.UniqueKeyKind {
+			_, _, cols := catalog.KeyName(hop.Target.Def, k, -1)
+			hop.TargetKeySource = getHopUnique(hc, k, len(cols))
+		}
 		if prevHop == nil {
 			// Origin is the base table t.
 			if hop.PKPrefix {

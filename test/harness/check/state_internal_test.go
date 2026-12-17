@@ -75,7 +75,7 @@ func linkedState(t *testing.T) (history.Model, *catalog.Table) {
 	if _, err := invoices.AddIndex(linkCol); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := invoices.AddLink("customer_link", []catalog.ColumnID{linkCol}, 2, catalog.PublicName, "public.customers", true); err != nil {
+	if _, err := invoices.AddLink(catalog.Link{Name: "customer_link", Columns: []catalog.ColumnID{linkCol}, TargetTable: 2, TargetSchema: catalog.PublicName, TargetName: "public.customers", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	put("customers", customers)

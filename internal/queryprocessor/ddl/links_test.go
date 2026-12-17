@@ -99,7 +99,7 @@ func TestCheckTableLinkTypesRejectsANominalTypeAgainstItsBase(t *testing.T) {
 	_, _ = childDef.AddColumn("pa", nullInt64)
 	_, _ = childDef.AddColumn("pb", nullInt64)
 	_ = childDef.SetPrimaryKey("_pk", []catalog.ColumnID{1})
-	linkID, _ := childDef.AddLink("p", []catalog.ColumnID{2, 3}, 10, "public", "parents", true)
+	linkID, _ := childDef.AddLink(catalog.Link{Name: "p", Columns: []catalog.ColumnID{2, 3}, TargetTable: 10, TargetSchema: "public", TargetName: "parents", Enforced: true})
 	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.children", LinkName: "p", Enforced: true})
 
 	nom := types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "aid"}, int64Type)

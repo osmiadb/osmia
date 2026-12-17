@@ -122,6 +122,11 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 		for _, ci := range sl.Columns {
 			wantCols = append(wantCols, ci.Name)
 		}
+		if sl.TargetColumns != nil {
+			// The descriptor holds the columns in the order of the key
+			// of the target that the link names.
+			gotCols, wantCols = slices.Sorted(slices.Values(gotCols)), slices.Sorted(slices.Values(wantCols))
+		}
 		if !slices.Equal(gotCols, wantCols) {
 			return fmt.Errorf("link %s has columns %v in the descriptor, and %v in the statement", gl.Name, gotCols, wantCols)
 		}

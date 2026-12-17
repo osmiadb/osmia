@@ -368,6 +368,10 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 			if err != nil {
 				return err
 			}
+			targetCols, err := linkTargetColumns(c, l)
+			if err != nil {
+				return err
+			}
 			err = yield(systemviews.LinksRow[types.Value]{
 				SchemaName:   types.StringValue(schema),
 				ObjectType:   types.StringValue(objectType),
@@ -377,6 +381,8 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 				TargetSchema: types.StringValue(l.TargetSchema),
 				TargetName:   types.StringValue(l.TargetName),
 				IsEnforced:   types.BoolValue(l.Enforced),
+
+				TargetColumnNames: types.ArrayValue(targetCols),
 			})
 			if err != nil {
 				return err
@@ -384,6 +390,24 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 		}
 		return nil
 	})
+}
+
+// linkTargetColumns returns the names of the columns of the key of the
+// target of l that l names, in their order.
+func linkTargetColumns(c *Context, l catalog.Link) ([]types.Value, error) {
+	d, found, err := c.Catalog.Descriptor(l.TargetTable)
+	if err != nil {
+		return nil, err
+	}
+	target, ok := d.(*catalog.Table)
+	if !found || !ok {
+		return nil, fmt.Errorf("the table %d, which the link %q names, has no definition", l.TargetTable, l.Name)
+	}
+	key, found := target.TargetKey(l.TargetUnique)
+	if !found {
+		return nil, fmt.Errorf("the link %q names the unique constraint %d, which the table %d does not have", l.Name, l.TargetUnique, l.TargetTable)
+	}
+	return columnList(definedObject{id: target.ID, columns: target.Columns}, key)
 }
 
 // readConstraints reads system.constraints: the primary key, the unique

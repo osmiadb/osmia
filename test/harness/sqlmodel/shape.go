@@ -53,6 +53,7 @@ type shapeLink struct {
 	name   string
 	cols   []catalog.ColumnID
 	target catalog.ObjectID
+	unique catalog.ConstraintID
 }
 
 // shapeColumn is the shape of a column.
@@ -210,7 +211,7 @@ func ShapeOf(t *catalog.Table, origin func(catalog.Column) (Value, error)) (*Tab
 		s.checks = append(s.checks, ck.Name+": "+ck.Condition.SQL)
 	}
 	for _, l := range t.Links {
-		s.links = append(s.links, shapeLink{id: l.ID, name: l.Name, cols: slices.Clone(l.Columns), target: l.TargetTable})
+		s.links = append(s.links, shapeLink{id: l.ID, name: l.Name, cols: slices.Clone(l.Columns), target: l.TargetTable, unique: l.TargetUnique})
 	}
 	for _, l := range t.IncomingTableLinks {
 		s.incoming = append(s.incoming, linkName(l))
@@ -252,7 +253,7 @@ func (s *TableShape) Clone() *TableShape {
 	out.checks = slices.Clone(s.checks)
 	out.links = nil
 	for _, l := range s.links {
-		out.links = append(out.links, shapeLink{id: l.id, name: l.name, cols: slices.Clone(l.cols), target: l.target})
+		out.links = append(out.links, shapeLink{id: l.id, name: l.name, cols: slices.Clone(l.cols), target: l.target, unique: l.unique})
 	}
 	out.incoming = slices.Clone(s.incoming)
 	return &out
@@ -270,7 +271,7 @@ func (s *TableShape) Lines() []string {
 	}
 	var linkDesc []string
 	for _, l := range s.links {
-		linkDesc = append(linkDesc, fmt.Sprintf("%s%v->%d", l.name, l.cols, l.target))
+		linkDesc = append(linkDesc, fmt.Sprintf("%s%v->%d/%d", l.name, l.cols, l.target, l.unique))
 	}
 	out = append(out, fmt.Sprintf("indexes on the columns %v", ixDesc), fmt.Sprintf("unique constraints %q", s.uniques), fmt.Sprintf("CHECK constraints %q", s.checks), fmt.Sprintf("links %v", linkDesc), fmt.Sprintf("links to the table %v", s.incoming))
 	return out
@@ -418,8 +419,12 @@ func (sh *TableShape) Alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 			}
 			cols[k] = sh.columns[i].id
 		}
+		cols, unique, err := linkKeyOf(target, s.Link, cols)
+		if err != nil {
+			return err
+		}
 		sh.maxLink++
-		sh.links = append(sh.links, shapeLink{id: sh.maxLink, name: s.Link.Name.Name, cols: cols, target: target.ID})
+		sh.links = append(sh.links, shapeLink{id: sh.maxLink, name: s.Link.Name.Name, cols: cols, target: target.ID, unique: unique})
 		return nil
 	case syntax.AlterDropLink:
 		name := s.LinkName.Name

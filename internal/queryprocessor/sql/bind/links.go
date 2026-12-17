@@ -105,11 +105,11 @@ func linkScopeAllowed(child, target *catalog.Table, enforced bool) bool {
 }
 
 // addTableLink binds a table-level LINK <name> (<col>, ...) TO <table>
-// [ENFORCED] into t for either CREATE TABLE (a == nil, s != nil) or ALTER
-// TABLE ADD LINK (a != nil, s == nil). It validates identifier uniqueness
-// against columns and other links, the scopes of the two tables, constituent
-// column count, distinctness, non-generated status, exact non-Nullable type
-// agreement with the target primary key, the cycle freedom of ENFORCED links
+// [(<col>, ...)] [ENFORCED] into t for either CREATE TABLE (a == nil, s !=
+// nil) or ALTER TABLE ADD LINK (a != nil, s == nil). It validates identifier
+// uniqueness against columns and other links, the scopes of the two tables,
+// constituent column distinctness and non-generated status, the key of the
+// target that the link names (linkTargetKey), the cycle freedom of ENFORCED links
 // without a Nullable column, and per-table and incoming link limits. ALTER
 // TABLE also checks the indexes of an ENFORCED link, which CREATE TABLE checks
 // after its INDEX elements.
@@ -193,21 +193,9 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		}
 		colIDs[i] = col.ID
 	}
-	if len(colIDs) != len(targetDef.PrimaryKey.Columns) {
-		//msgcheck:allow the message holds the names of a link and tables and counts, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s has %d columns, and the primary key of %s has %d columns", name, full, len(colIDs), targetFull, len(targetDef.PrimaryKey.Columns)))
-	}
-	for i, cid := range colIDs {
-		srcPos, _ := t.ColumnIndex(cid)
-		pkPos, found := targetDef.ColumnIndex(targetDef.PrimaryKey.Columns[i])
-		if !found {
-			return fmt.Errorf("the primary key of the table %d has a column that the table does not have", targetDef.ID)
-		}
-		srcType := t.Columns[srcPos].Type.NonNull()
-		pkType := targetDef.Columns[pkPos].Type
-		if !srcType.Equal(pkType) {
-			return mismatch(ld.Columns[i].At, fmt.Sprintf("the column %s of the link %s of the table %s has the type %s, and the primary key column %s of %s has the type %s", t.Columns[srcPos].Name, name, full, srcType, targetDef.Columns[pkPos].Name, targetFull, pkType))
-		}
+	targetUnique, colIDs, err := linkTargetKey(t, targetDef, ld, colIDs, name, full, targetFull)
+	if err != nil {
+		return err
 	}
 	if ld.Enforced && allNotNull {
 		if self {
@@ -237,23 +225,106 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links that point to it, more than the limit of %d links that point to one table", targetFull, total, maxLinksTo))
 	}
-	linkID, err := t.AddLink(name, colIDs, targetDef.ID, targetSchema, targetName, ld.Enforced)
+	linkID, err := t.AddLink(catalog.Link{Name: name, Columns: colIDs, TargetTable: targetDef.ID, TargetSchema: targetSchema, TargetName: targetName, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	if err != nil {
 		return err
 	}
 	if self {
-		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced})
+		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	} else if a != nil {
 		peer, err := b.peer(a, targetDef.ID, targetFull)
 		if err != nil {
 			return err
 		}
-		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.childKind(), Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced})
+		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.childKind(), Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	}
 	if a != nil {
 		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
 	}
 	return nil
+}
+
+// linkTargetKey returns the key of targetDef that the link ld of the table
+// t names, as the TargetUnique of the link, and the constituent columns
+// colIDs of ld in the order of the columns of that key. A link without a list
+// of target columns names the primary key. A list names the primary key when
+// it has its columns, and otherwise the UNIQUE constraint with its columns,
+// in any order. A column that the target does not have fails with
+// OBJECT_NOT_FOUND; a column twice, a list of another length, or columns of
+// no key fail with INVALID_REQUEST. Each constituent column has the type of
+// its column of the key, without NULL, or the link fails with TYPE_MISMATCH.
+// name is the name of the link, and full and targetFull are the names of t
+// and of the target with their namespaces.
+func linkTargetKey(t, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+	keyCols := targetDef.PrimaryKey.Columns
+	var targetUnique catalog.ConstraintID
+	order := make([]int, len(colIDs))
+	for i := range order {
+		order[i] = i
+	}
+	if ld.TargetColumns != nil {
+		named := make([]catalog.ColumnID, len(ld.TargetColumns))
+		for i, ident := range ld.TargetColumns {
+			pos, ok := targetDef.ColumnIndexByName(ident.Name)
+			if !ok {
+				return 0, nil, notFound(catalog.ObjectColumn, targetFull+"."+ident.Name)
+			}
+			if slices.Contains(named[:i], targetDef.Columns[pos].ID) {
+				//msgcheck:allow the names of a link, tables, and a column are allowed in an error
+				return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s names the column %s of %s twice", name, full, ident.Name, targetFull))
+			}
+			named[i] = targetDef.Columns[pos].ID
+		}
+		if len(named) != len(colIDs) {
+			//msgcheck:allow the message holds the names of a link and tables and counts, which the rule allows
+			return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s has %d columns, and names %d columns of %s", name, full, len(colIDs), len(named), targetFull))
+		}
+		if !sameColumns(named, keyCols) {
+			u, found := targetDef.UniqueOn(named)
+			if !found {
+				//msgcheck:allow the names of a link and tables are allowed in an error
+				return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s names columns of %s that are neither its primary key nor the columns of one of its UNIQUE constraints", name, full, targetFull))
+			}
+			keyCols, targetUnique = u.Columns, u.ID
+		}
+		for i, id := range keyCols {
+			order[i] = slices.Index(named, id)
+		}
+	}
+	if len(colIDs) != len(keyCols) {
+		//msgcheck:allow the message holds the names of a link and tables and counts, which the rule allows
+		return 0, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s has %d columns, and the primary key of %s has %d columns", name, full, len(colIDs), targetFull, len(keyCols)))
+	}
+	out := make([]catalog.ColumnID, len(colIDs))
+	for i, keyCol := range keyCols {
+		j := order[i]
+		out[i] = colIDs[j]
+		srcPos, _ := t.ColumnIndex(colIDs[j])
+		keyPos, found := targetDef.ColumnIndex(keyCol)
+		if !found {
+			return 0, nil, fmt.Errorf("a key of the table %d has a column that the table does not have", targetDef.ID)
+		}
+		srcType := t.Columns[srcPos].Type.NonNull()
+		keyType := targetDef.Columns[keyPos].Type.NonNull()
+		if !srcType.Equal(keyType) {
+			return 0, nil, mismatch(ld.Columns[j].At, fmt.Sprintf("the column %s of the link %s of the table %s has the type %s, and the column %s of the key of %s has the type %s", t.Columns[srcPos].Name, name, full, srcType, targetDef.Columns[keyPos].Name, targetFull, keyType))
+		}
+	}
+	return targetUnique, out, nil
+}
+
+// sameColumns reports whether a and b, which have no column twice, hold the
+// same columns in any order.
+func sameColumns(a, b []catalog.ColumnID) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, c := range a {
+		if !slices.Contains(b, c) {
+			return false
+		}
+	}
+	return true
 }
 
 // writtenTable returns the table name, whose rows the statement writes, as
@@ -311,11 +382,16 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			}
 			cols[i] = pos
 		}
+		key, found := def.KeyPositions(l.TargetUnique)
+		if !found {
+			return Table{}, fmt.Errorf("the link %q of the table %d names the unique constraint %d, which the table %d does not have", l.Name, cdef.ID, l.TargetUnique, def.ID)
+		}
 		links.TableIncoming = append(links.TableIncoming, catalog.TableIncoming{
 			Def:     cdef,
 			Name:    in.TableName,
 			Link:    l,
 			Columns: cols,
+			Key:     key,
 		})
 	}
 	if len(links.TableTargets)+len(links.TableIncoming) > 0 {

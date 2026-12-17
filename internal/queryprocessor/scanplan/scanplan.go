@@ -98,15 +98,19 @@ type LinkCol[S catalog.ReadSource] struct {
 // evaluation, adaptive lazy probing, and key-ordered pagination. PKPrefix is
 // true when a prefix of the primary key of Origin holds the columns of the
 // link, which PKSource reads. Otherwise Cols reads each column of the link.
+// TargetPKSource reads the rows of Target by its primary key, and
+// TargetKeySource the key of Target that the link names: the primary key,
+// with the source TargetPKSource, or a UNIQUE constraint.
 type LinkHop[T any, S catalog.ReadSource] struct {
-	Link           catalog.Link
-	Origin         T
-	Target         T
-	PKPrefix       bool
-	PKSource       S
-	Cols           []LinkCol[S]
-	TargetPKSource S
-	Nullable       bool
+	Link            catalog.Link
+	Origin          T
+	Target          T
+	PKPrefix        bool
+	PKSource        S
+	Cols            []LinkCol[S]
+	TargetPKSource  S
+	TargetKeySource S
+	Nullable        bool
 }
 
 // MapHop returns h with each table converted by table and each source by
@@ -124,14 +128,15 @@ func MapHop[T, U any, S, R catalog.ReadSource](h LinkHop[T, S], table func(T) U,
 		}
 	}
 	return LinkHop[U, R]{
-		Link:           h.Link,
-		Origin:         table(h.Origin),
-		Target:         table(h.Target),
-		PKPrefix:       h.PKPrefix,
-		PKSource:       source(h.PKSource),
-		Cols:           cols,
-		TargetPKSource: source(h.TargetPKSource),
-		Nullable:       h.Nullable,
+		Link:            h.Link,
+		Origin:          table(h.Origin),
+		Target:          table(h.Target),
+		PKPrefix:        h.PKPrefix,
+		PKSource:        source(h.PKSource),
+		Cols:            cols,
+		TargetPKSource:  source(h.TargetPKSource),
+		TargetKeySource: source(h.TargetKeySource),
+		Nullable:        h.Nullable,
 	}
 }
 

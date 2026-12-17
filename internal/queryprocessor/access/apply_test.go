@@ -103,7 +103,7 @@ func selfLinked(t *testing.T) Table {
 			t.Fatal(err)
 		}
 	}
-	if _, err := def.AddLink("p", []catalog.ColumnID{4}, 30, "public", "nodes", true); err != nil {
+	if _, err := def.AddLink(catalog.Link{Name: "p", Columns: []catalog.ColumnID{4}, TargetTable: 30, TargetSchema: "public", TargetName: "nodes", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	return Prepare(catalog.TableRef{Def: def, Name: "public.nodes", Links: &catalog.Links{

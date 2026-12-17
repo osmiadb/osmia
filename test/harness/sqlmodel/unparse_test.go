@@ -25,7 +25,7 @@ func linkedSnapshot(t *testing.T) *sqlmodel.Catalog {
 	if err := y.SetPrimaryKey("y_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	must(y.AddLink("xr", []catalog.ColumnID{xk}, idX, catalog.PublicName, "x", false))
+	must(y.AddLink(catalog.Link{Name: "xr", Columns: []catalog.ColumnID{xk}, TargetTable: idX, TargetSchema: catalog.PublicName, TargetName: "x", Enforced: false}))
 	if err := c.PutTable("y", y); err != nil {
 		t.Fatal(err)
 	}

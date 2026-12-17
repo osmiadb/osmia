@@ -762,13 +762,16 @@ const (
 	ScopeShared
 )
 
-// LinkDef defines a link: LINK <name> (<column>, ...) TO <table> [ENFORCED].
+// LinkDef defines a link: LINK <name> (<column>, ...) TO <table>
+// [(<column>, ...)] [ENFORCED]. TargetColumns are the columns of the target
+// in the list after it, or nil when the statement has no list.
 type LinkDef struct {
-	At       int
-	Name     *Ident
-	Columns  []*Ident
-	Target   *ObjectName
-	Enforced bool
+	At            int
+	Name          *Ident
+	Columns       []*Ident
+	Target        *ObjectName
+	TargetColumns []*Ident
+	Enforced      bool
 }
 
 // IndexDef defines a single-column inline index inside CREATE TABLE:

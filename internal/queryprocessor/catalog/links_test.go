@@ -14,10 +14,10 @@ import (
 func employees(t testing.TB, id ObjectID) *Table {
 	t.Helper()
 	tbl := typed(t, id, int64Type, typestest.Nullable(int64Type))
-	if _, err := tbl.AddLink("dept", []ColumnID{2}, 4, "public", "depts", true); err != nil {
+	if _, err := tbl.AddLink(Link{Name: "dept", Columns: []ColumnID{2}, TargetTable: 4, TargetSchema: "public", TargetName: "depts", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tbl.AddLink("manager", []ColumnID{3}, id, "public", "employees", true); err != nil {
+	if _, err := tbl.AddLink(Link{Name: "manager", Columns: []ColumnID{3}, TargetTable: id, TargetSchema: "public", TargetName: "employees", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []ColumnID{2, 3} {
@@ -91,11 +91,11 @@ func TestTheCatalogRefusesLinksThatBreakTheRules(t *testing.T) {
 
 func TestSetIDGivesTheLinksOfATableToItselfItsID(t *testing.T) {
 	tbl := typed(t, 0, typestest.Nullable(int64Type), int64Type)
-	l1, err := tbl.AddLink("self", []ColumnID{2}, 0, "public", "t", true)
+	l1, err := tbl.AddLink(Link{Name: "self", Columns: []ColumnID{2}, TargetTable: 0, TargetSchema: "public", TargetName: "t", Enforced: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tbl.AddLink("dept", []ColumnID{3}, 4, "public", "depts", true); err != nil {
+	if _, err := tbl.AddLink(Link{Name: "dept", Columns: []ColumnID{3}, TargetTable: 4, TargetSchema: "public", TargetName: "depts", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	mustAdd(t, func() error { _, err := tbl.AddIndex(2); return err })

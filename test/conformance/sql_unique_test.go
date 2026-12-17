@@ -130,7 +130,8 @@ func TestAUniqueConstraintHoldsInEachTenant(t *testing.T) {
 // bytes of a name fails with INVALID_VALUE, and CONSTRAINT with a shorter
 // name makes the constraint. CREATE TABLE checks the columns of each
 // constraint: columns of the table, each once, of a type that a unique
-// constraint takes, and the name of CONSTRAINT.
+// constraint takes, and not the columns of another unique constraint, and
+// the name of CONSTRAINT.
 func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -150,8 +151,12 @@ func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 			cl.fails(t, wantUniqueViolation("public.reversed", "_b_a_key"), sqlStep("INSERT INTO reversed (id, a, b) VALUES (2, 1, 2)"))
 
 			// The name _<58 letters>_key has 63 bytes, and a second
-			// constraint on the column would be _<58 letters>_key1.
+			// constraint with the same name, on the columns <28 letters> and
+			// <29 letters>, would be _<58 letters>_key1.
 			long := strings.Repeat("c", 58)
+			left, right := strings.Repeat("c", 28), strings.Repeat("c", 29)
+			both := left + "_" + right
+			pair := fmt.Sprintf("id INT64, %s INT64, %s INT64, %s INT64, PRIMARY KEY (id)", both, left, right)
 			cl.execDDL(t, sqlStep(fmt.Sprintf("CREATE TABLE edge (id INT64, %s INT64, PRIMARY KEY (id), UNIQUE (%s))", long, long)))
 			cl.batch(t, sqlStep("INSERT INTO edge (id, "+long+") VALUES (1, 1)"))
 			cl.fails(t, wantUniqueViolation("public.edge", "_"+long+"_key"), sqlStep("INSERT INTO edge (id, "+long+") VALUES (2, 1)"))
@@ -163,7 +168,8 @@ func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{fmt.Sprintf("CREATE TABLE over (id INT64, %s INT64, PRIMARY KEY (id), UNIQUE (%s), UNIQUE (%s))", long, long, long), invalidValue},
+				{fmt.Sprintf("CREATE TABLE over (%s, UNIQUE (%s), UNIQUE (%s, %s))", pair, both, left, right), invalidValue},
+				{fmt.Sprintf("CREATE TABLE over (id INT64, %s INT64, PRIMARY KEY (id), UNIQUE (%s), CONSTRAINT second UNIQUE (%s))", long, long, long), invalid},
 				{"CREATE TABLE over (id INT64, " + strings.Repeat("d", 31) + " INT64, " + strings.Repeat("e", 31) + " INT64, PRIMARY KEY (id), UNIQUE (" + strings.Repeat("d", 31) + ", " + strings.Repeat("e", 31) + "))", invalidValue},
 				{"CREATE TABLE over (" + columns + ", CONSTRAINT _a_key UNIQUE (a))", invalidValue},
 				{"CREATE TABLE over (" + columns + ", CONSTRAINT Big UNIQUE (a))", invalidValue},
@@ -181,10 +187,10 @@ func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 			checkFailure(t, "Query of a table that the failed batches created", got, missingTable("over"))
 
 			cl.execDDL(t,
-				sqlStep(fmt.Sprintf("CREATE TABLE over (id INT64, %s INT64, PRIMARY KEY (id), UNIQUE (%s), CONSTRAINT second UNIQUE (%s))", long, long, long)),
+				sqlStep(fmt.Sprintf("CREATE TABLE over (%s, UNIQUE (%s), CONSTRAINT second UNIQUE (%s, %s))", pair, both, left, right)),
 			)
 			cl.batch(t,
-				sqlStep("INSERT INTO over (id, "+long+") VALUES (1, 1)"),
+				sqlStep("INSERT INTO over (id, "+both+", "+left+", "+right+") VALUES (1, 1, 1, 1)"),
 			)
 		},
 	})
@@ -192,7 +198,8 @@ func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 
 // A table has at most 64 indexes and unique constraints together: CREATE
 // TABLE with 64 unique constraints succeeds and keeps each, and with 65 (or
-// 64 unique constraints plus an inline INDEX) fails with INVALID_VALUE.
+// 64 unique constraints plus an inline INDEX) fails with INVALID_VALUE. Each
+// constraint has its own set of columns.
 func TestATableHasAtMost64UniqueConstraints(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -202,8 +209,19 @@ func TestATableHasAtMost64UniqueConstraints(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
+			// The constraints are on distinct sets of columns: UNIQUE (n), and
+			// UNIQUE (n, c<i>) after it.
 			create := func(n int, extra string) string {
-				return "CREATE TABLE many (id INT64, n INT64, PRIMARY KEY (id)" + strings.Repeat(", UNIQUE (n)", n) + extra + ")"
+				var b strings.Builder
+				b.WriteString("CREATE TABLE many (id INT64, n INT64")
+				for i := 1; i < 65; i++ {
+					fmt.Fprintf(&b, ", c%d Nullable(INT64)", i)
+				}
+				b.WriteString(", PRIMARY KEY (id), UNIQUE (n)")
+				for i := 1; i < n; i++ {
+					fmt.Fprintf(&b, ", UNIQUE (n, c%d)", i)
+				}
+				return b.String() + extra + ")"
 			}
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 			cl.execDDLFails(t, invalidValue, sqlStep(create(65, "")))

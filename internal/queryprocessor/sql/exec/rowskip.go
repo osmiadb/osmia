@@ -11,7 +11,9 @@ import (
 
 // isRowCatchableError reports whether err is an error of one input row of a
 // statement, which ON ROW ERROR SKIP catches: an error of the value, of the
-// size, or of a constraint of the row. Another error, such as an error of a
+// size, or of a constraint of the row. DEPENDENTS_EXIST is the error of a
+// row whose DO UPDATE changes the values of a UNIQUE constraint that a link
+// still names. Another error, such as an error of a
 // limit of the statement or of the transaction, a conflict, or a defect,
 // fails the statement.
 func isRowCatchableError(err error) bool {
@@ -22,7 +24,7 @@ func isRowCatchableError(err error) bool {
 	switch e.Reason() {
 	case reasons.InvalidValue, reasons.ValueOutOfRange, reasons.DivisionByZero, reasons.TenantMismatch,
 		reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.ReferenceViolation,
-		reasons.NamedEventExists:
+		reasons.NamedEventExists, reasons.DependentsExist:
 		return true
 	case reasons.SizeLimitExceeded:
 		switch limit, _ := e.Value(reasons.MetadataLimit); limit {

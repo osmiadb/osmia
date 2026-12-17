@@ -8,11 +8,14 @@ import (
 )
 
 // A table-level LINK declares a path from one or more constituent columns of
-// a table to the primary key of a target table. A default LINK is a read path
-// alone: a read that follows it reads the target row by its primary key, and
-// a row whose target does not exist gives NULL. An ENFORCED link also keeps
-// referential integrity: a write needs the target row, and the removal of a
-// target row needs no row that still points to it.
+// a table to a key of a target table: its primary key, or one of its UNIQUE
+// constraints (TargetUnique). The constituent columns are in the order of the
+// columns of that key. A default LINK is a read path alone: a read that
+// follows it reads the target row by that key, and a row whose target does
+// not exist gives NULL. An ENFORCED link also keeps referential integrity: a
+// write needs the target row, and the removal of a target row, or a change
+// of the values of its key, needs no row that still points to it. A row of
+// the target whose UNIQUE key holds a NULL is the target of no row.
 //
 // The check of the rows that point to a removed row reads the child table
 // without a scan of the whole table. The tenant column of the child table has
@@ -27,15 +30,16 @@ import (
 // index is an explicit INDEX (<column>).
 //
 // The target table lists each link that points to it in IncomingTableLinks so
-// that DELETE, TRUNCATE TABLE, DROP TABLE, and SET DATA TYPE of its primary key
-// know all dependent links from the target descriptor alone. The links of a
+// that DELETE, TRUNCATE TABLE, DROP TABLE, DROP CONSTRAINT, and SET DATA TYPE
+// of a column of its keys know all dependent links from the target descriptor
+// alone. The links of a
 // Stream and of a Queue are there too, and are never ENFORCED. Each item says
 // whether its link is ENFORCED: only an ENFORCED link constrains a DELETE or a
-// TRUNCATE TABLE of the target, while DROP TABLE and SET DATA TYPE of the
-// primary key depend on every link.
+// TRUNCATE TABLE of the target, while DROP TABLE, DROP CONSTRAINT, and SET
+// DATA TYPE of a column of the key depend on every link.
 
 // Link is a table-level LINK on a standard table: LINK <Name> (<Columns>) TO
-// <TargetSchema>.<TargetName> [ENFORCED].
+// <TargetSchema>.<TargetName> [(<columns of the key>)] [ENFORCED].
 type Link struct {
 	ID           LinkID
 	Name         string
@@ -45,38 +49,92 @@ type Link struct {
 	TargetName   string
 	// Enforced is true for LINK ... ENFORCED.
 	Enforced bool
+	// TargetUnique is the ID of the UNIQUE constraint of the target whose
+	// columns Columns match, or 0 for its primary key.
+	TargetUnique ConstraintID
 }
 
 // IncomingTableLink is a LINK of a child table, Stream, or Queue that points
 // to a table: the link Link of the object Table, whose kind is ChildKind:
 // KindTable, KindStream, or KindQueue. Table is the ID of the target itself
 // for a self-referencing link. TableName is the name of the child with its
-// namespace. Enforced is true for LINK ... ENFORCED.
+// namespace. Enforced is true for LINK ... ENFORCED. TargetUnique is the
+// TargetUnique of the link: the key of the table that it names.
 type IncomingTableLink struct {
-	ChildKind ObjectKind
-	Table     ObjectID
-	Link      LinkID
-	TableName string
-	LinkName  string
-	Enforced  bool
+	ChildKind    ObjectKind
+	Table        ObjectID
+	Link         LinkID
+	TableName    string
+	LinkName     string
+	Enforced     bool
+	TargetUnique ConstraintID
 }
 
-// AddLink adds a table-level LINK to t and returns its assigned LinkID.
-func (t *Table) AddLink(name string, columns []ColumnID, target ObjectID, targetSchema, targetName string, enforced bool) (LinkID, error) {
+// AddLink adds the table-level LINK l to t with the next LinkID, and
+// returns that ID. It ignores l.ID.
+func (t *Table) AddLink(l Link) (LinkID, error) {
 	if t.MaxLinkID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the link %q to the table %d: the table has given every link ID up to %d", name, t.ID, t.MaxLinkID)
+		return 0, fmt.Errorf("add the link %q to the table %d: the table has given every link ID up to %d", l.Name, t.ID, t.MaxLinkID)
 	}
 	t.MaxLinkID++
-	t.Links = append(t.Links, Link{
-		ID:           t.MaxLinkID,
-		Name:         name,
-		Columns:      slices.Clone(columns),
-		TargetTable:  target,
-		TargetSchema: targetSchema,
-		TargetName:   targetName,
-		Enforced:     enforced,
-	})
+	l.ID = t.MaxLinkID
+	l.Columns = slices.Clone(l.Columns)
+	t.Links = append(t.Links, l)
 	return t.MaxLinkID, nil
+}
+
+// TargetKey returns the columns of the key of t that a link with the
+// TargetUnique id names, in their order: the primary key for 0, and the
+// columns of the UNIQUE constraint id otherwise. It returns false when t
+// has no UNIQUE constraint id.
+func (t *Table) TargetKey(id ConstraintID) ([]ColumnID, bool) {
+	if id == 0 {
+		return t.PrimaryKey.Columns, true
+	}
+	u, found := t.UniqueByID(id)
+	return u.Columns, found
+}
+
+// KeyPositions returns the positions in the columns of t of the columns of
+// the key that a link with the TargetUnique id names, in their order, and
+// false when t has no such key.
+func (t *Table) KeyPositions(id ConstraintID) ([]int, bool) {
+	cols, found := t.TargetKey(id)
+	if !found {
+		return nil, false
+	}
+	out := make([]int, len(cols))
+	for i, c := range cols {
+		pos, found := t.ColumnIndex(c)
+		if !found {
+			return nil, false
+		}
+		out[i] = pos
+	}
+	return out, true
+}
+
+// UniqueByID returns the UNIQUE constraint of t with the ID id, and true,
+// or false when t has none.
+func (t *Table) UniqueByID(id ConstraintID) (Unique, bool) {
+	for _, u := range t.Uniques {
+		if u.ID == id {
+			return u, true
+		}
+	}
+	return Unique{}, false
+}
+
+// LinksToUnique returns the links of IncomingTableLinks that name the
+// UNIQUE constraint id of t.
+func (t *Table) LinksToUnique(id ConstraintID) []IncomingTableLink {
+	var out []IncomingTableLink
+	for _, l := range t.IncomingTableLinks {
+		if id != 0 && l.TargetUnique == id {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // LinkByName returns the table-level LINK with the name name, and true, or
@@ -233,6 +291,8 @@ func (t *Table) validateLinks() error {
 				return fmt.Errorf("%s points to its table, which does not list it", what)
 			case t.IncomingTableLinks[i].Enforced != l.Enforced:
 				return fmt.Errorf("%s points to its table, which lists it with another ENFORCED", what)
+			case t.IncomingTableLinks[i].TargetUnique != l.TargetUnique:
+				return fmt.Errorf("%s points to its table, which lists it with another key", what)
 			}
 		}
 	}
@@ -246,6 +306,9 @@ func (t *Table) validateLinks() error {
 			return fmt.Errorf("an incoming link of the table %d has no table, link ID, table name, or link name", t.ID)
 		case i > 0 && compareTableLinks(t.IncomingTableLinks[i-1], l) >= 0:
 			return fmt.Errorf("the incoming links of the table %d are not in their order, or one is there twice", t.ID)
+		}
+		if _, found := t.TargetKey(l.TargetUnique); !found {
+			return fmt.Errorf("the incoming link %q of the table %d names the unique constraint %d, which the table does not have", l.LinkName, t.ID, l.TargetUnique)
 		}
 	}
 	return nil

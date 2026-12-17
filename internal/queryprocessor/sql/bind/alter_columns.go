@@ -519,7 +519,8 @@ func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
 // dropConstraint binds DROP CONSTRAINT <name> into a: the unique constraint
 // or the CHECK constraint of the name goes, and the commit removes the
 // entries of a unique constraint. The primary key stays, so it fails with
-// INVALID_REQUEST.
+// INVALID_REQUEST. A unique constraint that a link names stays too, so it
+// fails with DEPENDENTS_EXIST.
 func dropConstraint(s *syntax.AlterTable, a *AlterTable) error {
 	def, name := a.Def, s.ConstraintName.Name
 	if name == def.PrimaryKey.Name {
@@ -527,6 +528,14 @@ func dropConstraint(s *syntax.AlterTable, a *AlterTable) error {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is its primary key, which a table keeps", name, a.Full))
 	}
 	if i := slices.IndexFunc(def.Uniques, func(u catalog.Unique) bool { return u.Name == name }); i >= 0 {
+		if in := def.LinksToUnique(def.Uniques[i].ID); len(in) > 0 {
+			l := in[0]
+			//msgcheck:allow the message and the metadata hold the names of objects, a constraint, and a link, and the kind of an object, which the rule allows
+			return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP CONSTRAINT of the unique constraint %s of the table %s, which the link %s of the %s %s points to; drop that link first", name, a.Full, l.LinkName, l.ChildKind, l.TableName),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
+				//msgcheck:allow the name of an object is allowed in an error
+				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+		}
 		def.Uniques = slices.Delete(def.Uniques, i, i+1)
 		return nil
 	}

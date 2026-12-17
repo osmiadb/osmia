@@ -153,7 +153,8 @@ func (b *binder) bindPath(t *catalog.Table, names []string, items []*syntax.Proj
 		if nullable {
 			ct = orNull(ct)
 		}
-		if pk := slices.Index(h.target.PrimaryKey.Columns, h.target.Columns[at].ID); h.link.Enforced && len(rest) == 0 && items == nil && pk >= 0 && pk < len(h.cols) {
+		key, _ := h.target.TargetKey(h.link.TargetUnique)
+		if pk := slices.Index(key, h.target.Columns[at].ID); h.link.Enforced && len(rest) == 0 && items == nil && pk >= 0 && pk < len(h.cols) {
 			p.pk = pk
 		}
 		ft, fields, ids, err := fieldsOf(ct, rest)
@@ -384,12 +385,11 @@ func (ev *evaluator) targetRow(cur *rowScope, h hop, vals []Value) ([]Value, boo
 		return nil, false, err
 	}
 	tn, _ := RowTenant(cur.t, cur.row)
-	key, err := RefKey(target.t, tn, vals)
+	key, err := LinkKey(target.t, h.link.TargetUnique, tn, vals)
 	if err != nil {
 		return nil, false, err
 	}
-	row, found := target.rowOf(key)
-	return row, found, nil
+	return target.rowOfLink(h.link.TargetUnique, key)
 }
 
 // missingTarget returns the outcome of a path of type t over the link lnk

@@ -488,6 +488,8 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			TableName: l.TableName,
 			LinkName:  l.LinkName,
 			Enforced:  l.Enforced,
+
+			TargetUniqueId: uint32(l.TargetUnique),
 		})
 	}
 	return msg
@@ -537,6 +539,8 @@ func linkMessages(links []Link) []*internalv1.LinkDescriptor {
 			TargetSchema:  l.TargetSchema,
 			TargetName:    l.TargetName,
 			Enforced:      l.Enforced,
+
+			TargetUniqueId: uint32(l.TargetUnique),
 		})
 	}
 	return out
@@ -802,6 +806,8 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 			TableName: m.GetTableName(),
 			LinkName:  m.GetLinkName(),
 			Enforced:  m.GetEnforced(),
+
+			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
 		})
 	}
 	for _, m := range msg.GetIndexes() {
@@ -879,6 +885,7 @@ func linksOf(msgs []*internalv1.LinkDescriptor) []Link {
 			TargetSchema: m.GetTargetSchema(),
 			TargetName:   m.GetTargetName(),
 			Enforced:     m.GetEnforced(),
+			TargetUnique: ConstraintID(m.GetTargetUniqueId()),
 		})
 	}
 	return out

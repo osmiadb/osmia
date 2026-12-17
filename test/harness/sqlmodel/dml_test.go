@@ -43,7 +43,7 @@ func rulesState(t *testing.T) *sqlmodel.State {
 	}
 	must(w.AddUnique("w_n", []catalog.ColumnID{n}))
 	must(w.AddCheck("w_x", catalog.Expression{SQL: "x >= 0"}))
-	must(w.AddLink("parent", []catalog.ColumnID{r}, idPar, catalog.PublicName, "par", true))
+	must(w.AddLink(catalog.Link{Name: "parent", Columns: []catalog.ColumnID{r}, TargetTable: idPar, TargetSchema: catalog.PublicName, TargetName: "par", Enforced: true}))
 	ten := catalog.NewTable(idTen)
 	tenantType := types.NominalOf(types.NominalTarget{ID: sqlmodel.TenantType, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
 	g := must(ten.AddColumn("g", tenantType))

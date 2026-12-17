@@ -46,8 +46,9 @@ const rebuiltRow = "a row that the transaction wrote"
 // row ID. A row before the transaction that no write took is removed, and
 // a row that the transaction inserted is added. It fails with
 // txn.ErrNewRule when def has an ENFORCED link that points to the table that
-// the definition of r does not have, and a change takes the key of a row
-// away: the commit checks the link only with a read.
+// the definition of r does not have, and a change takes away the key that
+// the link names: the primary key of a row, or a tuple of a UNIQUE
+// constraint. The commit checks the link only with a read.
 func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, before func([]byte) ([]byte, bool, error), w txn.RowWriter) error {
 	rw, ok := r.(*rows)
 	if !ok {
@@ -97,8 +98,23 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			out = append(out, Change{Old: prev, N: -1})
 		}
 	}
-	if slices.ContainsFunc(out, Change.moves) && addsLink(old, def) {
-		return txn.ErrNewRule
+	for _, l := range newLinks(old, def) {
+		for _, c := range out {
+			if c.Old == nil {
+				continue
+			}
+			_, sameTenant, err := changeTenant(def, rw.t.Name, c)
+			if err != nil {
+				return err
+			}
+			_, taken, err := takesKey(def, l.TargetUnique, c, sameTenant)
+			if err != nil {
+				return err
+			}
+			if taken {
+				return txn.ErrNewRule
+			}
+		}
 	}
 	sets, err := uniqueEntrySets(def)
 	if err != nil {
@@ -231,22 +247,25 @@ func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry
 // points to the table that old, the definition whose links a TRUNCATE TABLE
 // checked, does not have: the commit checks the link only with a read.
 func (Builder) Truncation(old, def *catalog.Table) error {
-	if addsLink(old, def) {
+	if len(newLinks(old, def)) > 0 {
 		return txn.ErrNewRule
 	}
 	return nil
 }
 
-// addsLink reports whether def has an ENFORCED link that points to the table
-// that old does not have. A link that is not ENFORCED puts no rule on the
-// rows of the table that it points to.
-func addsLink(old, def *catalog.Table) bool {
+// newLinks returns the ENFORCED links of def that point to the table and
+// that old does not have as ENFORCED links to the same key. A link that is
+// not ENFORCED puts no rule on the rows of the table that it points to.
+func newLinks(old, def *catalog.Table) []catalog.IncomingTableLink {
+	var out []catalog.IncomingTableLink
 	for _, l := range def.IncomingTableLinks {
-		if l.Enforced && !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool { return o.Table == l.Table && o.Link == l.Link }) {
-			return true
+		if l.Enforced && !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool {
+			return o.Table == l.Table && o.Link == l.Link && o.Enforced && o.TargetUnique == l.TargetUnique
+		}) {
+			out = append(out, l)
 		}
 	}
-	return false
+	return out
 }
 
 // Counter reports whether the table def keeps the counter at key: a counter

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -392,6 +393,125 @@ func evalUniqueTargetPKs(tx ReverseTxn, acct, scope *account.Statement, target T
 	return truePKs, falsePKs, nil
 }
 
+// hopKeys returns the tuples of the key of hop.Target that hop.Link names,
+// of the rows of hop.Target whose primary keys are pks: pks itself for the
+// primary key. For a UNIQUE constraint it reads each row by its primary key
+// through hop.TargetPKSource, and returns the values of the columns of the
+// constraint of each row that it finds, except a tuple with a NULL, which no
+// link names. It counts the tuples that it holds in scope.
+func hopKeys(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], pks [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
+	if hop.Link.TargetUnique == 0 || len(pks) == 0 {
+		return pks, nil
+	}
+	target := hop.Target
+	key, found := target.Def.KeyPositions(hop.Link.TargetUnique)
+	if !found {
+		return nil, fmt.Errorf("the link %q names the unique constraint %d, which the table %d does not have", hop.Link.Name, hop.Link.TargetUnique, target.Def.ID)
+	}
+	kt, err := keyTenant(target.Def, target.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]types.Value, 0, len(pks))
+	for _, pk := range pks {
+		rk, err := rowKey(target.Def, kt, pk)
+		if err != nil {
+			return nil, err
+		}
+		val, found, err := tx.Get(hop.TargetPKSource, rk)
+		if err != nil {
+			return nil, err
+		}
+		n := len(rk) + len(val)
+		if scannedBytes != nil {
+			*scannedBytes += int64(n)
+		}
+		if err := acct.Pass(n); err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		row, err := target.DecodeRow(rk, val)
+		if err != nil {
+			return nil, err
+		}
+		vals := make([]types.Value, len(key))
+		for i, pos := range key {
+			vals[i] = row[pos]
+		}
+		if slices.ContainsFunc(vals, types.Value.IsNull) {
+			continue
+		}
+		if err := scope.Hold(account.ValuesMemorySize(vals)); err != nil {
+			return nil, err
+		}
+		out = append(out, vals)
+	}
+	return out, nil
+}
+
+// hopTargetKey returns a key that names the row of hop.Target, in the tenant
+// part kt, that the non-NULL values vals of the columns of hop.Link name,
+// without a read: the key of the row for the primary key, and the start of
+// the span of the entries with vals for a UNIQUE constraint.
+func hopTargetKey(hop scanplan.LinkHop[Table, catalog.ReadSource], kt keyspace.Tenant, vals []types.Value) ([]byte, error) {
+	if hop.Link.TargetUnique == 0 {
+		return rowKey(hop.Target.Def, kt, vals)
+	}
+	span, err := hopEntrySpan(hop, vals)
+	return span.Start, err
+}
+
+// hopEntrySpan returns the span of the entries of the UNIQUE constraint of
+// hop.Target that hop.Link names, with the values vals.
+func hopEntrySpan(hop scanplan.LinkHop[Table, catalog.ReadSource], vals []types.Value) (keyspace.Span, error) {
+	e, err := hop.Target.entryKeysOf(hop.Link.TargetKeyOf())
+	if err != nil {
+		return keyspace.Span{}, err
+	}
+	return e.span(vals)
+}
+
+// hopTargetRow returns the key of the row of hop.Target, in the tenant part
+// kt, that the non-NULL values vals of the columns of hop.Link name, and
+// false when no row has them. For the primary key it reads nothing and
+// returns true: the read of the row tells whether it is there. For a UNIQUE
+// constraint it reads the span of the entries with vals through
+// hop.TargetKeySource, also when the span holds none.
+func hopTargetRow(tx ReverseTxn, acct *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], kt keyspace.Tenant, vals []types.Value, scannedBytes *int64) ([]byte, bool, error) {
+	if hop.Link.TargetUnique == 0 {
+		key, err := rowKey(hop.Target.Def, kt, vals)
+		return key, true, err
+	}
+	e, err := hop.Target.entryKeysOf(hop.Link.TargetKeyOf())
+	if err != nil {
+		return nil, false, err
+	}
+	span, err := e.span(vals)
+	if err != nil {
+		return nil, false, err
+	}
+	var rk []byte
+	err = tx.Scan(hop.TargetKeySource, span.Start, span.End, func(key, _ []byte) error {
+		if scannedBytes != nil {
+			*scannedBytes += int64(len(key))
+		}
+		if err := acct.Pass(len(key)); err != nil {
+			return err
+		}
+		var err error
+		if rk, _, err = e.decodeEntry(key); err != nil {
+			return err
+		}
+		return errLinked
+	})
+	if err != nil && !errors.Is(err, errLinked) {
+		return nil, false, err
+	}
+	return rk, rk != nil, nil
+}
+
 // encodeLinkTupleKey encodes a slice of already-encoded bitmap scalar values
 // into a length-prefixed canonical key for exact composite tuple matching.
 func encodeLinkTupleKey(encVals [][]byte) string {
@@ -492,11 +612,18 @@ func linkKeySpan(hop scanplan.LinkHop[Table, catalog.ReadSource], tenantVal type
 
 // pullBackHop maps a slice of non-NULL target PK tuples back across hop into a
 // row_id bitmap on hop.Origin (which must have HasBitmapIndexes(hop.Origin.Def)).
+// It compares the constituent columns with the tuples of the key of the
+// target that the link names (hopKeys).
 // When hop is a non-PK-prefix composite link and len(targetPKs) > 1, exact
 // composite tuple equality is verified against targetPKs to eliminate
 // cross-product false positives across constituent columns.
 func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) (*trackedBitmap, error) {
 	out := newTrackedBitmap(scope)
+	targetPKs, err := hopKeys(tx, acct, scope, hop, targetPKs, scannedBytes)
+	if err != nil {
+		out.release()
+		return nil, err
+	}
 	if len(targetPKs) == 0 {
 		return out, nil
 	}
@@ -923,10 +1050,13 @@ func newLazyLinkUniqueProbe(scope *account.Statement, hops []scanplan.LinkHop[Ta
 
 // pullBackHopToPKs pulls targetPKs back through a 0-bitmap-index PK-prefix hop
 // by scanning hop.Origin's matching table_row prefix spans and decoding PK
-// tuples directly from keys without touching row_id or row_id_map.
+// tuples directly from keys without touching row_id or row_id_map. It
+// compares the constituent columns with the tuples of the key of the target
+// that the link names (hopKeys).
 func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop scanplan.LinkHop[Table, catalog.ReadSource], targetPKs [][]types.Value, scannedBytes *int64) ([][]types.Value, error) {
-	if len(targetPKs) == 0 {
-		return nil, nil
+	targetPKs, err := hopKeys(tx, acct, scope, hop, targetPKs, scannedBytes)
+	if err != nil || len(targetPKs) == 0 {
+		return nil, err
 	}
 	origin := hop.Origin
 	tenantVal, err := origin.tenantValue()
@@ -1193,12 +1323,16 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 	for i := 0; i < len(p.hops)-1; i++ {
 		hop := p.hops[i]
 		nextHop := p.hops[i+1]
-		tKey, err := rowKey(hop.Target.Def, p.targetKTs[i], curVals)
+		memoKey, err := hopTargetKey(hop, p.targetKTs[i], curVals)
 		if err != nil {
 			return false, err
 		}
-		nextVals, cached := p.midMemo[i][string(tKey)]
+		nextVals, cached := p.midMemo[i][string(memoKey)]
 		if !cached {
+			tKey, found, err := hopTargetRow(tx, acct, hop, p.targetKTs[i], curVals, scannedBytes)
+			if err != nil || !found {
+				return false, err
+			}
 			rawVal, found, err := tx.Get(hop.TargetPKSource, tKey)
 			if err != nil {
 				return false, err
@@ -1221,10 +1355,10 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 			for j, col := range nextHop.Cols {
 				nextVals[j] = decoded[col.ColPos]
 			}
-			if err := p.scope.Hold(account.HashEntryOverhead + len(tKey) + account.ValuesMemorySize(nextVals)); err != nil {
+			if err := p.scope.Hold(account.HashEntryOverhead + len(memoKey) + account.ValuesMemorySize(nextVals)); err != nil {
 				return false, err
 			}
-			p.midMemo[i][string(tKey)] = nextVals
+			p.midMemo[i][string(memoKey)] = nextVals
 		}
 		for _, v := range nextVals {
 			if v.IsNull() {
@@ -1237,40 +1371,50 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 	// Final hop: check uniqueKeySet (0-bitmap target) or memoized PeekRowID ∈ targetBM.
 	lastIdx := len(p.hops) - 1
 	lastHop := p.hops[lastIdx]
-	tKey, err := rowKey(lastHop.Target.Def, p.targetKTs[lastIdx], curVals)
+	memoKey, err := hopTargetKey(lastHop, p.targetKTs[lastIdx], curVals)
 	if err != nil {
 		return false, err
 	}
-	if p.uniqueKeySet != nil {
-		_, hit := p.uniqueKeySet[string(tKey)]
+	if p.uniqueKeySet != nil && lastHop.Link.TargetUnique == 0 {
+		_, hit := p.uniqueKeySet[string(memoKey)]
 		return hit, nil
 	}
-	if hit, cached := p.finalMemo[string(tKey)]; cached {
+	if hit, cached := p.finalMemo[string(memoKey)]; cached {
 		return hit, nil
 	}
-	rawVal, found, err := tx.Get(lastHop.TargetPKSource, tKey)
+	tKey, found, err := hopTargetRow(tx, acct, lastHop, p.targetKTs[lastIdx], curVals, scannedBytes)
 	if err != nil {
-		return false, err
-	}
-	n := len(tKey) + len(rawVal)
-	if scannedBytes != nil {
-		*scannedBytes += int64(n)
-	}
-	if err := acct.Pass(n); err != nil {
 		return false, err
 	}
 	hit := false
-	if found {
-		rowID, _, err := decodeRowIDPrefix(lastHop.Target.Def.ID, rawVal)
+	switch {
+	case !found:
+	case p.uniqueKeySet != nil:
+		_, hit = p.uniqueKeySet[string(tKey)]
+	default:
+		rawVal, found, err := tx.Get(lastHop.TargetPKSource, tKey)
 		if err != nil {
 			return false, err
 		}
-		hit = p.targetBM.bm.Contains(rowID)
+		n := len(tKey) + len(rawVal)
+		if scannedBytes != nil {
+			*scannedBytes += int64(n)
+		}
+		if err := acct.Pass(n); err != nil {
+			return false, err
+		}
+		if found {
+			rowID, _, err := decodeRowIDPrefix(lastHop.Target.Def.ID, rawVal)
+			if err != nil {
+				return false, err
+			}
+			hit = p.targetBM.bm.Contains(rowID)
+		}
 	}
-	if err := p.scope.Hold(account.HashEntryOverhead + len(tKey) + 1); err != nil {
+	if err := p.scope.Hold(account.HashEntryOverhead + len(memoKey) + 1); err != nil {
 		return false, err
 	}
-	p.finalMemo[string(tKey)] = hit
+	p.finalMemo[string(memoKey)] = hit
 	return hit, nil
 }
 

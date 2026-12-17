@@ -102,6 +102,29 @@ func (t Table) RowKey(pk []types.Value) ([]byte, error) {
 	return rowKey(t.Def, kt, pk)
 }
 
+// ValuesKey returns a key that names the row of t whose key k has the
+// non-NULL values vals: the key of the row for the primary key, and the start
+// of the span of the entries with vals for a unique constraint, which holds
+// at most one entry. The keys of two calls with other values differ, and
+// their order is the order of the reads of the rows.
+func (t Table) ValuesKey(k catalog.Key, vals []types.Value) ([]byte, error) {
+	if k.Kind == catalog.PrimaryKeyKind {
+		return t.RowKey(vals)
+	}
+	span, err := t.EntrySpan(k, vals)
+	return span.Start, err
+}
+
+// EntrySpan returns the span of the entries of the unique constraint k of t
+// whose columns have the non-NULL values vals: it holds at most one entry.
+func (t Table) EntrySpan(k catalog.Key, vals []types.Value) (keyspace.Span, error) {
+	e, err := t.entryKeysOf(k)
+	if err != nil {
+		return keyspace.Span{}, err
+	}
+	return e.span(vals)
+}
+
 // rowKey returns the key of the row of t with the tenant part kt, from
 // keyTenant, whose primary key has the values pk.
 func rowKey(t *catalog.Table, kt keyspace.Tenant, pk []types.Value) ([]byte, error) {

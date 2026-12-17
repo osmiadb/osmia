@@ -518,6 +518,9 @@ func useTables(tx Txn, p plan.Plan) {
 				l := p.Table.Links.TableTargets[i].Link
 				tx.UseLink(def.ID, l.ID, p.Table.Name, l.Name)
 			}
+			if p.OnConflict != nil && p.OnConflict.Update != nil {
+				useTouchedLinks(tx, p.Table.Links, plan.WrittenByConflictUpdate(p))
+			}
 		}
 	case *plan.Update:
 		def := p.Scan.Table.Def
@@ -533,6 +536,7 @@ func useTables(tx Txn, p plan.Plan) {
 					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Name, target.Link.Name)
 				}
 			}
+			useTouchedLinks(tx, p.Scan.Table.Links, plan.WrittenByUpdate(p))
 		}
 	case *plan.Delete:
 		if p.Scan.Table.Links != nil {
@@ -631,6 +635,17 @@ func useColumnsUseNominalTypes(tx Txn, cols []catalog.Column, use txn.ColumnUse)
 	for _, id := range use.Defaults {
 		if pos := columnPos(cols, id); pos >= 0 && cols[pos].Default != nil {
 			useTypeNominal(tx, cols[pos].Type)
+		}
+	}
+}
+
+// useTouchedLinks records each link of links that points to the table and
+// whose key a write of the columns at the positions written can take away
+// from a row: the statement checks the rows that point to it.
+func useTouchedLinks(tx Txn, links *catalog.Links, written []int) {
+	for i := range links.TableIncoming {
+		if in := &links.TableIncoming[i]; in.Touches(written) {
+			tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 		}
 	}
 }

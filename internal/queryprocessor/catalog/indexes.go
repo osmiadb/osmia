@@ -87,6 +87,33 @@ func (t *Table) AddUnique(name string, columns []ColumnID) (ConstraintID, error)
 	return id, nil
 }
 
+// UniqueOn returns the first UNIQUE constraint of t whose columns are the
+// columns cols in any order, and true, or false when t has none. A table has
+// at most one UNIQUE constraint on a set of columns, so a LINK that names
+// the columns of a key names one key.
+func (t *Table) UniqueOn(cols []ColumnID) (Unique, bool) {
+	for _, u := range t.Uniques {
+		if sameColumnSet(u.Columns, cols) {
+			return u, true
+		}
+	}
+	return Unique{}, false
+}
+
+// sameColumnSet reports whether a and b, which have no column twice, hold
+// the same columns.
+func sameColumnSet(a, b []ColumnID) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, c := range a {
+		if !slices.Contains(b, c) {
+			return false
+		}
+	}
+	return true
+}
+
 // AddCheck adds a CHECK constraint with the name name and the condition
 // condition to t. The constraint gets the ID after t.MaxConstraintID. It
 // fails when t has given the highest ConstraintID. EncodeDescriptor checks
@@ -311,6 +338,9 @@ func (t *Table) validateConstraints() error {
 		}
 		if err := t.checkKeyColumns(what, u.Columns, func(c Column) bool { return c.Type.Keyable() }); err != nil {
 			return err
+		}
+		if other, found := t.UniqueOn(u.Columns); found && other.ID != u.ID {
+			return fmt.Errorf("%s has the columns of the unique constraint %q", what, other.Name)
 		}
 	}
 	for _, c := range t.Checks {

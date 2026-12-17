@@ -719,8 +719,14 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 // linked returns a definition of items with a link of the table 16 that
 // points to it, ENFORCED when enforced is true.
 func linked(def *catalog.Table, enforced bool) *catalog.Table {
+	return linkedTo(def, enforced, 0)
+}
+
+// linkedTo is linked with a link that names the key unique of items: the
+// primary key when unique is 0, and a UNIQUE constraint otherwise.
+func linkedTo(def *catalog.Table, enforced bool, unique catalog.ConstraintID) *catalog.Table {
 	d := def.Clone()
-	d.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 16, Link: 1, TableName: "public.orders", LinkName: "item", Enforced: enforced})
+	d.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 16, Link: 1, TableName: "public.orders", LinkName: "item", Enforced: enforced, TargetUnique: unique})
 	return d
 }
 
@@ -758,6 +764,45 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	w.apply(t, Change{New: encoded(t, tbl, itemRow(r, 9))})
 	if _, _, err := w.commit(t, linked(tbl.Def, true)); err != nil {
 		t.Errorf("BuildAgain after an INSERT and an UPDATE of the key: %v", err)
+	}
+}
+
+// An ENFORCED link to a UNIQUE constraint that the definition of the commit
+// adds is a rule on the tuples of the constraint. A commit of a transaction
+// that took a tuple away conflicts on the definition: a change of a column of
+// the tuple, also to NULL, or a delete of the row, which keep the primary
+// key or not. A change of another column, a change of the tuple when the new
+// link names the primary key, and a new default LINK commit.
+func TestANewLinkToAUniqueConstraintConflictsWithAChangeOfItsTuple(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 0x756e71))
+	tbl := items(t)
+	uid := tbl.Def.Uniques[0].ID
+	with := func(old *Row, col int, v types.Value) *Row {
+		values := slices.Clone(old.Values)
+		values[col] = v
+		return encoded(t, tbl, values)
+	}
+	for _, c := range []struct {
+		name     string
+		change   func(old *Row) Change
+		def      *catalog.Table
+		conflict bool
+	}{
+		{"a change of the tuple", func(old *Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, true, uid), true},
+		{"a change of the tuple to NULL", func(old *Row) Change { return Change{Old: old, New: with(old, 3, types.Null())} }, linkedTo(tbl.Def, true, uid), true},
+		{"a delete", func(old *Row) Change { return Change{Old: old} }, linkedTo(tbl.Def, true, uid), true},
+		{"a change of another column", func(old *Row) Change { return Change{Old: old, New: with(old, 4, types.StringValue("z"))} }, linkedTo(tbl.Def, true, uid), false},
+		{"a change of the tuple and a link to the primary key", func(old *Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, true, 0), false},
+		{"a change of the tuple and a default link", func(old *Row) Change { return Change{Old: old, New: with(old, 3, types.StringValue("z"))} }, linkedTo(tbl.Def, false, uid), false},
+	} {
+		w := newWrites(t, tbl, r, 1, 2)
+		w.tx.Statement(0)
+		w.tx.UseTable(tbl.Def.ID, "public", "items")
+		w.apply(t, c.change(w.current(t, 1)))
+		_, _, err := w.commit(t, c.def)
+		if _, ok := errors.AsType[txn.DefinitionChanged](err); c.conflict != ok || !c.conflict && err != nil {
+			t.Errorf("%s: BuildAgain = %v, want a conflict: %v", c.name, err, c.conflict)
+		}
 	}
 }
 

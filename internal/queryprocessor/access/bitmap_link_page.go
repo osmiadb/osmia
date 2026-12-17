@@ -260,9 +260,13 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 				if err != nil {
 					return nil, 0, 0, err
 				}
-				spans := make([]keyspace.Span, 0, len(targetPKs))
-				for _, pkVals := range targetPKs {
-					sp, ok, err := linkKeySpan(opts.Hop, tenantVal, pkVals)
+				targetKeys, err := hopKeys(tx, acct, groupScope, opts.Hop, targetPKs, &pullBytes)
+				if err != nil {
+					return nil, 0, 0, err
+				}
+				spans := make([]keyspace.Span, 0, len(targetKeys))
+				for _, keyVals := range targetKeys {
+					sp, ok, err := linkKeySpan(opts.Hop, tenantVal, keyVals)
 					if err != nil {
 						return nil, 0, 0, err
 					}

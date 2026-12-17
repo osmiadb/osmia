@@ -563,19 +563,20 @@ func (r IndexesRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type LinksRow[V any] struct {
-	SchemaName   V // schema_name STRING
-	ObjectType   V // object_type STRING
-	ObjectName   V // object_name STRING
-	LinkName     V // link_name STRING
-	ColumnNames  V // column_names Array(STRING)
-	TargetSchema V // target_schema STRING
-	TargetName   V // target_name STRING
-	IsEnforced   V // is_enforced BOOL
+	SchemaName        V // schema_name STRING
+	ObjectType        V // object_type STRING
+	ObjectName        V // object_name STRING
+	LinkName          V // link_name STRING
+	ColumnNames       V // column_names Array(STRING)
+	TargetSchema      V // target_schema STRING
+	TargetName        V // target_name STRING
+	IsEnforced        V // is_enforced BOOL
+	TargetColumnNames V // target_column_names Array(STRING)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r LinksRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.LinkName, r.ColumnNames, r.TargetSchema, r.TargetName, r.IsEnforced}
+	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.LinkName, r.ColumnNames, r.TargetSchema, r.TargetName, r.IsEnforced, r.TargetColumnNames}
 }
 
 // ConstraintsRow is a row of system.constraints, with one field for each column. The linter
@@ -1208,6 +1209,7 @@ var viewTable = [...]viewEntry{
 		{name: "target_schema", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the target table"},
 		{name: "target_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the target table"},
 		{name: "is_enforced", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the link is `LINK ... ENFORCED`"},
+		{name: "target_column_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns of the key of the target table that the link names: its primary key or a `UNIQUE` constraint, in the order of `column_names`"},
 	}},
 	{name: "constraints", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

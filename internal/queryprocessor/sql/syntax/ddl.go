@@ -183,15 +183,20 @@ func (p *parser) startsLink() bool {
 	return isWord(next(), "TO")
 }
 
-// linkDef parses LINK <name> (<column>, ...) TO <table> [ENFORCED].
+// linkDef parses LINK <name> (<column>, ...) TO <table> [(<column>, ...)]
+// [ENFORCED].
 func (p *parser) linkDef() *LinkDef {
 	at := p.expectKeyword("LINK")
 	name := p.ident("the name of a link")
 	cols := p.identList("the name of a column")
 	p.expectKeyword("TO")
 	target := p.objectName("the name of a table")
+	var targetCols []*Ident
+	if p.peek().kind == tLParen {
+		targetCols = p.identList("the name of a column of the target")
+	}
 	enforced := p.acceptKeyword("ENFORCED")
-	return &LinkDef{At: at, Name: name, Columns: cols, Target: target, Enforced: enforced}
+	return &LinkDef{At: at, Name: name, Columns: cols, Target: target, TargetColumns: targetCols, Enforced: enforced}
 }
 
 // dropTable parses DROP TABLE [IF EXISTS] <table> [CASCADE].

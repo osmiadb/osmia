@@ -626,6 +626,10 @@ func scanNoBitmapCrossLink(tx ReverseTxn, acct *account.Statement, t Table, opts
 				return err
 			}
 		}
+		pks, err := hopKeys(tx, acct, scope, driverHop0, pks, nil)
+		if err != nil {
+			return err
+		}
 		tenantVal, err := t.tenantValue()
 		if err != nil {
 			return err

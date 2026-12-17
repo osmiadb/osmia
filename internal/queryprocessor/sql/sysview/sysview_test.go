@@ -717,10 +717,10 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	_, _ = orders.AddColumn("total", amountType)
 	_ = orders.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
 	// An ENFORCED link on plan (col 2) and a link on backup_plan (col 3) with their indexes, and an index on total (col 4).
-	if _, err := orders.AddLink("z_backup", []catalog.ColumnID{3}, plans.ID, "public", "plans", false); err != nil {
+	if _, err := orders.AddLink(catalog.Link{Name: "z_backup", Columns: []catalog.ColumnID{3}, TargetTable: plans.ID, TargetSchema: "public", TargetName: "plans", Enforced: false}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := orders.AddLink("a_plan", []catalog.ColumnID{2}, plans.ID, "public", "plans", true); err != nil {
+	if _, err := orders.AddLink(catalog.Link{Name: "a_plan", Columns: []catalog.ColumnID{2}, TargetTable: plans.ID, TargetSchema: "public", TargetName: "plans", Enforced: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := orders.AddIndex(2); err != nil {
@@ -762,8 +762,8 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 			"'billing' | 'TABLE' | 'orders' | 'total' | FALSE | 1",
 		}},
 		{systemviews.Links, []string{
-			"'billing' | 'TABLE' | 'orders' | 'a_plan' | ['plan'] | 'public' | 'plans' | TRUE",
-			"'billing' | 'TABLE' | 'orders' | 'z_backup' | ['backup_plan'] | 'public' | 'plans' | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'a_plan' | ['plan'] | 'public' | 'plans' | TRUE | ['id']",
+			"'billing' | 'TABLE' | 'orders' | 'z_backup' | ['backup_plan'] | 'public' | 'plans' | FALSE | ['id']",
 		}},
 	} {
 		if got := read(t, tc.view, c); !slices.Equal(got, tc.want) {

@@ -981,7 +981,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 			}
 			return trTrue
 		case scanplan.BitmapPK, scanplan.BitmapUnique, scanplan.BitmapLink,
-			scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray:
+			scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery:
 			panic("unexpected kind in single-column bitmap oracle")
 		default:
 			panic("unknown kind")

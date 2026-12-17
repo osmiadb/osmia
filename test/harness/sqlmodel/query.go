@@ -177,6 +177,8 @@ func WalkExpr(e syntax.Expr, visit func(syntax.Expr) error) error {
 		kids = []syntax.Expr{e.X, e.Low, e.High}
 	case *syntax.In:
 		kids = append([]syntax.Expr{e.X}, e.List...)
+	case *syntax.Tuple:
+		kids = e.Elems
 	case *syntax.Like:
 		kids = []syntax.Expr{e.X, e.Pattern, e.Escape}
 	case *syntax.Case:
@@ -1088,6 +1090,9 @@ func (ev *evaluator) arrayQuery(q *syntax.Query) (outcome, error) {
 // is equal, NULL when the value is NULL or no value is equal and one is
 // NULL, and FALSE otherwise.
 func (ev *evaluator) inQuery(e *syntax.In) (outcome, error) {
+	if left, ok := e.X.(*syntax.Tuple); ok {
+		return ev.tupleInQuery(e, left)
+	}
 	x, err := ev.eval(e.X, types.Type{})
 	if err != nil {
 		return outcome{}, err

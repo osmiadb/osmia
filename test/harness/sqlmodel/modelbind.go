@@ -953,6 +953,8 @@ func (bd *binder) bindExpr(e syntax.Expr, sc *scope) error {
 		kids = []syntax.Expr{e.X}
 	case *syntax.Between:
 		kids = []syntax.Expr{e.X, e.Low, e.High}
+	case *syntax.Tuple:
+		kids = e.Elems
 	case *syntax.In:
 		kids = append([]syntax.Expr{e.X}, e.List...)
 		if e.Query != nil {

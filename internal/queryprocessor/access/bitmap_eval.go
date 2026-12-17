@@ -444,7 +444,7 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 	case scanplan.BitmapIsTrue:
 		return ev.evalIsTrue(e, needTrue, needFalse)
 
-	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray:
+	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: kind %d is a planned kind that the executor lowers before the scan", e.Kind)
 
 	default:

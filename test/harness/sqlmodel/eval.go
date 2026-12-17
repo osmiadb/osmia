@@ -981,6 +981,9 @@ func (ev *evaluator) in(e *syntax.In) (outcome, error) {
 	if e.Query != nil {
 		return ev.inQuery(e)
 	}
+	if left, ok := e.X.(*syntax.Tuple); ok {
+		return ev.tupleIn(e, left)
+	}
 	args, t, err := ev.alike(append([]syntax.Expr{e.X}, e.List...), types.Type{})
 	if err != nil {
 		return outcome{}, err

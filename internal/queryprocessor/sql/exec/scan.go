@@ -334,6 +334,9 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}
 		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
 
+	case scanplan.BitmapTupleInQuery:
+		return tupleInQueryLeaf(e, env, acct, fallback)
+
 	case scanplan.BitmapRange:
 		lo := make([]scanplan.Bound[types.Value], 0, len(e.Lower))
 		for _, b := range e.Lower {
@@ -507,6 +510,44 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 	return nil, fmt.Errorf("unknown planned bitmap expression kind %d", e.Kind)
 }
 
+// tupleInQueryLeaf lowers the BitmapTupleInQuery e: the OR, over the
+// tuples of its query without NULL, of the AND of the BitmapEq of its
+// children with the values of the tuple. A query without such a tuple
+// gives the BitmapIn of no value, which no row matches. A run of the query
+// that fails narrows nothing, as fallback does for a leaf, under the read
+// of the first child.
+func tupleInQueryLeaf(e *plan.BitmapExpr, env *bind.Env, acct func() *account.Statement, fallback func(*plan.BitmapExpr) (*access.BitmapExpr, error)) (*access.BitmapExpr, error) {
+	first := e.Children[0]
+	vs, err := e.Value.Values(env)
+	if err != nil {
+		return fallback(first)
+	}
+	if len(vs) == 0 {
+		return &access.BitmapExpr{Kind: scanplan.BitmapIn, IndexID: first.Key.ID, Source: first.Source}, nil
+	}
+	if len(vs) > 1 {
+		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+			return nil, err
+		}
+	}
+	ors := make([]*access.BitmapExpr, len(vs))
+	for i, v := range vs {
+		fs := v.Fields()
+		ands := make([]*access.BitmapExpr, len(e.Children))
+		for j, ch := range e.Children {
+			ands[j] = &access.BitmapExpr{Kind: scanplan.BitmapEq, IndexID: ch.Key.ID, Source: ch.Source, Value: fs[e.TupleAt[j]]}
+		}
+		ors[i] = ands[0]
+		if len(ands) > 1 {
+			ors[i] = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: ands}
+		}
+	}
+	if len(ors) == 1 {
+		return ors[0], nil
+	}
+	return &access.BitmapExpr{Kind: scanplan.BitmapOr, Children: ors}, nil
+}
+
 // keyRange3VL is a range of a key that evalRange3VL evaluated. empty is
 // true when the range holds no value, and unknown when a value of a
 // condition is NULL. nullFalse is true when a condition IN (...) or IN
@@ -520,7 +561,30 @@ type keyRange3VL struct {
 func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, allowNullEq bool) (kr keyRange3VL, failed bool, err error) {
 	kr.rng.Key = pr.Key
 	cols := make([]access.Column, 0, len(pr.Columns))
-	for _, c := range pr.Columns {
+	for i := 0; i < len(pr.Columns); i++ {
+		c := pr.Columns[i]
+		if c.Tuple != nil {
+			rows, ok, err := tupleValues(c.Tuple, left, env, acct)
+			switch {
+			case err != nil:
+				return keyRange3VL{}, false, err
+			case !ok:
+				if perr := r.acct.Pass(0); perr != nil {
+					return keyRange3VL{}, false, perr
+				}
+				return keyRange3VL{}, true, nil
+			}
+			col := access.Column{Tuples: rows}
+			if len(rows) == 0 {
+				col.Tuples, kr.empty = nil, true
+			}
+			cols = append(cols, col)
+			for range len(c.Tuple.Order) - 1 {
+				cols = append(cols, access.Column{})
+			}
+			i += len(c.Tuple.Order) - 1
+			continue
+		}
 		var col access.Column
 		for _, xs := range c.Equal {
 			if xs == nil {

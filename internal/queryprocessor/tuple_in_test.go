@@ -274,3 +274,78 @@ func TestATupleInNarrowsAKeyToItsTuples(t *testing.T) {
 		}
 	}
 }
+
+// Through single-column bitmap indexes, a tuple narrows the rows to those
+// whose columns take the values of one tuple together: the OR of the AND
+// of the indexes of its columns for each tuple of a list or of a query,
+// and never the AND of the values of each column apart, which would give
+// (1, 1) for (a, b) IN ((1, 2), (2, 1)). A tuple of the columns of a
+// composite primary key or UNIQUE constraint reads their keys. NOT IN of a
+// list holds the three-valued logic of its tuples. The rows are those of a
+// table without indexes.
+func TestATupleInNarrowsBitmapIndexesToItsTuples(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	for _, name := range []string{"plain", "idx"} {
+		extra := ""
+		if name == "idx" {
+			extra = ", INDEX (a), INDEX (b), CONSTRAINT idx_cd UNIQUE (c, d)"
+		}
+		batch(t, l, step("CREATE TABLE "+name+" (id INT64, k INT64, a Nullable(INT64), b Nullable(INT64), c INT64, d INT64, PRIMARY KEY (id, k)"+extra+")"))
+		var rows []string
+		n := 0
+		for a := 0; a <= 3; a++ {
+			for b := 0; b <= 3; b++ {
+				n++
+				av, bv := fmt.Sprint(a), fmt.Sprint(b)
+				if a == 0 {
+					av = "NULL"
+				}
+				if b == 0 {
+					bv = "NULL"
+				}
+				rows = append(rows, fmt.Sprintf("(%d, %d, %s, %s, %d, %d)", n, n%3, av, bv, n%5, n))
+			}
+		}
+		batch(t, l, step("INSERT INTO "+name+" (id, k, a, b, c, d) VALUES "+strings.Join(rows, ", ")))
+	}
+	batch(t, l, step("CREATE TABLE pairs (x INT64, y INT64, PRIMARY KEY (x, y))"))
+	batch(t, l, step("INSERT INTO pairs (x, y) VALUES (1, 2), (2, 1), (3, 3)"))
+	for _, c := range []struct {
+		where string
+		reads []string
+	}{
+		{"(a, b) IN ((1, 2), (2, 1))", []string{"a", "b"}},
+		{"(b, a) IN ((1, 2), (2, 1), (3, NULL))", []string{"a", "b"}},
+		{"NOT ((a, b) IN ((1, 2), (2, 1), (3, NULL)))", []string{"a", "b"}},
+		{"(a, b) IN ((1, 2), (2, 1)) OR a = 3", []string{"a", "b"}},
+		{"(a, b) IN (SELECT pairs.x, pairs.y FROM pairs)", []string{"a", "b"}},
+		{"(b, a) IN (SELECT pairs.x, pairs.y FROM pairs WHERE pairs.x < 3) AND a > 1", []string{"a", "b"}},
+		{"(k, id) IN ((1, 1), (2, 2), (1, 4))", []string{"PRIMARY_KEY"}},
+		{"(id, k) IN (SELECT pairs.y, pairs.x FROM pairs)", []string{"PRIMARY_KEY"}},
+		{"(d, c) IN ((1, 1), (2, 2), (3, 2)) AND a = 1", []string{"idx_cd", "a"}},
+	} {
+		want := query(t, l, "SELECT id FROM plain WHERE "+c.where+" ORDER BY id")
+		got := query(t, l, "SELECT id FROM idx WHERE "+c.where+" ORDER BY id")
+		if fmt.Sprint(got.Rows) != fmt.Sprint(want.Rows) {
+			t.Errorf("the rows of idx WHERE %s = %v, want the rows of plain %v", c.where, got.Rows, want.Rows)
+		}
+		ex := query(t, l, "EXPLAIN SELECT id FROM idx WHERE "+c.where)
+		pathAt := slices.IndexFunc(ex.Columns, func(c exec.Column) bool { return c.Name == "path" })
+		var reads []string
+		for _, r := range ex.Rows {
+			if r[pathAt].AsString() != "idx" {
+				continue
+			}
+			name := r[3].AsString()
+			if !r[4].IsNull() {
+				name = r[4].AsString()
+			}
+			reads = append(reads, name)
+		}
+		for _, r := range c.reads {
+			if !slices.Contains(reads, r) {
+				t.Errorf("EXPLAIN of idx WHERE %s reads %v, want a read of %s", c.where, reads, r)
+			}
+		}
+	}
+}

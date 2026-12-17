@@ -1084,7 +1084,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapIn,
 			scanplan.BitmapInQuery, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll,
 			scanplan.BitmapPK, scanplan.BitmapUnique, scanplan.BitmapLink, scanplan.BitmapInArray,
-			scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
+			scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue, scanplan.BitmapTupleInQuery:
 			rem = append(rem, ch)
 		}
 	}

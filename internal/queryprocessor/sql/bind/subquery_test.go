@@ -167,27 +167,42 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 }
 
 // IN counts each comparison of its lookup in the account of the statement,
-// and stops with the error of the account. X is compared with each value of
-// the set that holds NULL, as such a value can make the result UNKNOWN, so
-// many such values make the loop long.
+// and stops with the error of the account. An X that holds NULL is
+// compared with each value of the set, as each can make the result
+// UNKNOWN, so many values make the loop long. An X without NULL is
+// compared only with the values that hold NULL in the same fields and equal
+// X in the others, so a set of 100 such values that X does not equal
+// elsewhere takes no comparison of them.
 func TestINCountsEachComparisonOfItsSet(t *testing.T) {
 	var pairs [][]types.Value
 	for n := range 100 {
 		pairs = append(pairs, []types.Value{types.StructValue([]types.Value{types.Int64Value(int64(n)), types.Null()})})
 	}
 	const sql = "SELECT $p1 IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v"
-	x := types.StructValue([]types.Value{types.Int64Value(1000), types.Int64Value(1000)})
+	x := types.StructValue([]types.Value{types.Int64Value(1000), types.Null()})
 	counted := &stopAt{at: math.MaxInt}
 	if v, _, err := inWith(t, sql, x, pairs, counted); err != nil || v.IsNull() || v.AsBool() {
 		t.Fatalf("the Struct IN the set = %v, %v, want FALSE", v, err)
 	}
 	if counted.passes < 100 {
-		t.Errorf("IN passed the account %d times, want at least 100: one for each value that holds NULL", counted.passes)
+		t.Errorf("IN passed the account %d times, want at least 100: one for each value of the set", counted.passes)
 	}
 	for _, at := range []int{1, counted.passes} {
 		if _, _, err := inWith(t, sql, x, pairs, &stopAt{at: at}); !errors.Is(err, errStopped) {
 			t.Errorf("IN with an account that stops at the pass %d = %v, want its error", at, err)
 		}
+	}
+	whole := types.StructValue([]types.Value{types.Int64Value(1000), types.Int64Value(1000)})
+	counted = &stopAt{at: math.MaxInt}
+	if v, _, err := inWith(t, sql, whole, pairs, counted); err != nil || v.IsNull() || v.AsBool() {
+		t.Fatalf("the Struct without NULL IN the set = %v, %v, want FALSE", v, err)
+	}
+	if counted.passes >= 100 {
+		t.Errorf("IN of a Struct without NULL passed the account %d times, want fewer than 100: the set compares it with no value whose field a is not 1000", counted.passes)
+	}
+	one := types.StructValue([]types.Value{types.Int64Value(7), types.Int64Value(1000)})
+	if v, _, err := inWith(t, sql, one, pairs, unlimited{}); err != nil || !v.IsNull() {
+		t.Errorf("(7, 1000) IN a set with (7, NULL) = %v, %v, want UNKNOWN", v, err)
 	}
 }
 

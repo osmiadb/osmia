@@ -417,7 +417,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			return
 		}
 		switch e.Kind {
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct:
+		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery:
 			for _, ch := range e.Children {
 				attachTargetExpr(ch, hc)
 			}
@@ -441,7 +441,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 			defer func() { optional = false }()
 		}
 		switch e.Kind {
-		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct:
+		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery:
 			for _, ch := range e.Children {
 				attachWhere(ch)
 			}
@@ -565,6 +565,8 @@ func hasNonPKBitmapLeaf(e *BitmapExpr) bool {
 	switch e.Kind {
 	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct:
 		return slices.ContainsFunc(e.Children, hasNonPKBitmapLeaf)
+	case scanplan.BitmapTupleInQuery:
+		return true
 	case scanplan.BitmapPK, scanplan.BitmapUnique:
 		return false
 	case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
@@ -618,7 +620,7 @@ func keyOfLeaf(e *BitmapExpr) (catalog.Key, bool) {
 		return e.Key, true
 	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapNotDistinct, scanplan.BitmapEq, scanplan.BitmapIn,
 		scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
-		scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray,
+		scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery,
 		scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 	}
 	return catalog.Key{}, false
@@ -649,7 +651,7 @@ func isCompoundBitmapPK(e *BitmapExpr) bool {
 		return slices.ContainsFunc(e.Children, isCompoundBitmapPK)
 	case scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery, scanplan.BitmapRange, scanplan.BitmapIsNull,
 		scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapUnique, scanplan.BitmapLink,
-		scanplan.BitmapInArray, scanplan.BitmapNotDistinct:
+		scanplan.BitmapInArray, scanplan.BitmapNotDistinct, scanplan.BitmapTupleInQuery:
 		return false
 	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 	}
@@ -857,6 +859,9 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 			return extractLinkHas(scanplan.BitmapHasAny, rt.LinkCol, l, t, exact)
 		}
 		return nil
+
+	case bind.FormTupleIn, bind.FormTupleInQuery:
+		return extractTupleIn(x, t, at, bmCols, hasBM, pkKey, exact)
 
 	case bind.FormOther:
 		return nil
@@ -1204,7 +1209,8 @@ func leafPos(e *BitmapExpr) (int, bool) {
 			return eq.Pos, true
 		}
 		return eq.Pos, eq.Kind == scanplan.BitmapEq && null.Kind == scanplan.BitmapIsNull && eq.Key == null.Key
-	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapLink:
+	case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK, scanplan.BitmapLink,
+		scanplan.BitmapTupleInQuery:
 	case scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 	}
 	return 0, false
@@ -1361,7 +1367,7 @@ func mergeRangeChildren(children []*BitmapExpr) []*BitmapExpr {
 			out = append(out, &cp)
 		case scanplan.BitmapAnd, scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapEq, scanplan.BitmapIn, scanplan.BitmapInQuery,
 			scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny, scanplan.BitmapHasAll, scanplan.BitmapPK,
-			scanplan.BitmapUnique, scanplan.BitmapNotDistinct, scanplan.BitmapInArray,
+			scanplan.BitmapUnique, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery,
 			scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue:
 			out = append(out, ch)
 		}

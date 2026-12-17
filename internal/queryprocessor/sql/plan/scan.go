@@ -274,6 +274,9 @@ type BitmapExpr struct {
 	FoldsIndex bool
 	Link       *PlannedLinkExpr
 	Children   []*BitmapExpr
+	// TupleAt holds, for each child of a BitmapTupleInQuery, the place in
+	// the tuples of the query of the value of its column.
+	TupleAt []int
 }
 
 // Range is the primary key or UNIQUE key that a non-bitmap scan reads with,

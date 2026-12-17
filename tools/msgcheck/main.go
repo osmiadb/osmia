@@ -18,7 +18,8 @@
 //
 //   - dberr.New: the message,
 //   - dberr.Internal: tainted data in inline or variable-indirected error causes,
-//   - diskerr.Corrupted and diskerr.WriteFailed: tainted data in error causes,
+//   - diskerr.Corrupted, diskerr.WriteFailed, and diskerr.Defect: tainted data
+//     in error causes,
 //   - (*halt.Halter).Stop and halt.Record: tainted data in error causes,
 //   - Error.Within of dberr: the text in front of the message,
 //   - dberr.Field: the value of the field of the metadata,
@@ -27,6 +28,8 @@
 //     builds,
 //   - each function of internal/gen/defs/events that returns a Record:
 //     each argument.
+//
+// It follows the parameters of a function at any number of parameters.
 //
 // It also reports a call of dberr.New whose reason is the reason of another
 // *dberr.Error: the new error drops the metadata and the cause of that

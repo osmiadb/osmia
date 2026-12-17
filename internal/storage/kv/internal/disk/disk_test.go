@@ -2,6 +2,7 @@ package disk
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"slices"
@@ -434,6 +435,21 @@ func TestABrokenFSStillReads(t *testing.T) {
 	}
 	if len(b.errs) != 1 {
 		t.Errorf("the function of the break ran %d times, want once", len(b.errs))
+	}
+}
+
+// TestFailPutsTheMarkAroundTheText checks that the mark of the error of a
+// break holds the text around an inner mark, such as the name of the file,
+// because the line of the stop holds only the text of the mark.
+func TestFailPutsTheMarkAroundTheText(t *testing.T) {
+	d, _, b := newFS(t)
+	err := fmt.Errorf("read the block of the data file 000001.data: %w", diskerr.Corrupted(errors.New("a bad checksum")))
+	got := d.Fail(err)
+	if e, ok := errors.AsType[*diskerr.Error](got); !ok || e.Error() != err.Error() || !errors.Is(e, diskerr.ErrDataCorrupted) {
+		t.Errorf("Fail returned %v, whose first mark has %v, want a mark of corrupted data with the text %q", got, e, err)
+	}
+	if len(b.errs) != 1 || !errors.Is(b.errs[0], got) {
+		t.Errorf("the function of the break got %v, want the error that Fail returned", b.errs)
 	}
 }
 

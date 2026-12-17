@@ -6,19 +6,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	stdlog "log"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 )
@@ -58,8 +68,12 @@ func TestToListed(t *testing.T) {
 }
 
 func TestMethodName(t *testing.T) {
-	if got := methodName(connect.Spec{Procedure: "/osmia.v1.DatabaseService/GetServerInfo"}); got != "GetServerInfo" {
+	method := osmiav1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("GetServerInfo")
+	if got := methodName(connect.Spec{Procedure: "/osmia.v1.DatabaseService/GetServerInfo", Schema: method}); got != "GetServerInfo" {
 		t.Errorf("methodName = %q, want GetServerInfo", got)
+	}
+	if got := methodName(connect.Spec{Procedure: "/osmia.v1.DatabaseService/secret_user_payload"}); got != "" {
+		t.Errorf("methodName of a path that names no method = %q, want \"\"", got)
 	}
 }
 
@@ -138,5 +152,163 @@ func TestFatalErrorOfAHandlerStopsTheProcess(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// panicking is a DatabaseService whose GetServerInfo panics with value.
+type panicking struct {
+	osmiav1connect.UnimplementedDatabaseServiceHandler
+	value any
+	calls *atomic.Int32
+}
+
+func (p panicking) GetServerInfo(context.Context, *osmiav1.GetServerInfoRequest) (*osmiav1.GetServerInfoResponse, error) {
+	p.calls.Add(1)
+	panic(p.value)
+}
+
+// panickingServer serves a DatabaseService whose handler panics with value,
+// through errorsInterceptor, and returns a client of it, the log, the log of
+// net/http, the exit codes, and the number of the calls of the handler.
+func panickingServer(t *testing.T, value any) (osmiav1connect.DatabaseServiceClient, *lockedBuffer, *lockedBuffer, func() []int, *atomic.Int32) {
+	t.Helper()
+	logs := &lockedBuffer{}
+	logger := logging.New(logs, slog.LevelDebug)
+	var mu sync.Mutex
+	var codes []int
+	h := halt.New(logger, func(code int) {
+		mu.Lock()
+		defer mu.Unlock()
+		codes = append(codes, code)
+	})
+	calls := &atomic.Int32{}
+	rpc := connect.NewServer(errorsInterceptor(Deps{Logger: logger, Halt: h}))
+	osmiav1connect.RegisterDatabaseServiceHandler(rpc, panicking{value: value, calls: calls})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, rpc)
+	ts := httptest.NewUnstartedServer(mux)
+	httpLogs := &lockedBuffer{}
+	ts.Config.ErrorLog = stdlog.New(httpLogs, "", 0)
+	ts.Start()
+	t.Cleanup(ts.Close)
+	cl := osmiav1connect.NewDatabaseServiceClient(connect.NewClient(connecthttp.NewTransport(ts.Client(), ts.URL)))
+	got := func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(codes)
+	}
+	return cl, logs, httpLogs, got, calls
+}
+
+// TestAPanicOfAHandlerStopsTheProcess checks that a handler that panics
+// stops the process with the line bug_detected, which has the type of the
+// value and not the value, and that the client gets no response, also for
+// a later request, which no handler serves. An error that wraps
+// http.ErrAbortHandler is not the abort, so net/http does not end the
+// request with it quietly: it is a panic as any other, and neither the log
+// nor net/http writes its text.
+func TestAPanicOfAHandlerStopsTheProcess(t *testing.T) {
+	const canary = "secret_user_payload"
+	for _, tc := range []struct {
+		name  string
+		value any
+		typ   string
+	}{
+		{"a string", canary, "string"},
+		{"an error that wraps the abort", fmt.Errorf("failed on %s: %w", canary, http.ErrAbortHandler), "*fmt.wrapError"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, logs, httpLogs, codes, calls := panickingServer(t, tc.value)
+			for i := range 2 {
+				_, err := cl.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
+				if err == nil {
+					t.Fatalf("request %d succeeded, want the end of the connection", i)
+				}
+				if code := connect.CodeOf(err); code == connect.CodeInternal {
+					t.Errorf("request %d got %v, want the end of the connection and no INTERNAL", i, err)
+				}
+				if ce, ok := errors.AsType[*connect.Error](err); ok && len(ce.Details()) != 0 {
+					t.Errorf("request %d got the error %v with details, want the end of the connection", i, err)
+				}
+			}
+			if n := calls.Load(); n != 1 {
+				t.Errorf("the handler ran %d times, want 1: no handler runs after the stop", n)
+			}
+			if got := codes(); !slices.Equal(got, []int{1}) {
+				t.Errorf("the exit codes are %v, want [1]", got)
+			}
+			if text := httpLogs.take(); strings.Contains(text, canary) {
+				t.Errorf("net/http logged the value of the panic:\n%s", text)
+			}
+			text := logs.take()
+			if strings.Contains(text, canary) {
+				t.Errorf("the log holds the value of the panic:\n%s", text)
+			}
+			var lines []map[string]any
+			for line := range strings.Lines(text) {
+				var fields map[string]any
+				if err := json.Unmarshal([]byte(line), &fields); err != nil {
+					t.Fatalf("the log line %q is not a JSON object: %v", line, err)
+				}
+				lines = append(lines, fields)
+			}
+			if len(lines) != 1 || lines[0]["event"] != "bug_detected" {
+				t.Fatalf("the log has the lines %v, want only the line of bug_detected", lines)
+			}
+			detail, _ := lines[0]["error"].(string)
+			for _, want := range []string{"GetServerInfo", "the type " + tc.typ + " at", "panicking.GetServerInfo"} {
+				if !strings.Contains(detail, want) {
+					t.Errorf("the line of bug_detected has the error %q, want %q in it", detail, want)
+				}
+			}
+		})
+	}
+}
+
+// TestAnErrorWithNoTypeLogsItsTypes checks that a handler error that is not
+// a typed error of the DB gives the line internal_error with the types of
+// its chain, and not its text, which can quote a data value.
+func TestAnErrorWithNoTypeLogsItsTypes(t *testing.T) {
+	const canary = "secret_user_payload"
+	var logs bytes.Buffer
+	logger := logging.New(&logs, slog.LevelInfo)
+	d := Deps{Logger: logger, Halt: halt.New(logger, func(int) { t.Error("the error stopped the process") })}
+	next := func(context.Context, connect.Spec, connect.ServerStream) error {
+		return fmt.Errorf("apply the value %s: %w", canary, errors.New("bad"))
+	}
+	err := errorsInterceptor(d)(next)(t.Context(), connect.Spec{Procedure: "/osmia.v1.DatabaseService/Query"}, nil)
+	if connect.CodeOf(err) != connect.CodeInternal {
+		t.Errorf("the interceptor returned %v, want INTERNAL", err)
+	}
+	if strings.Contains(logs.String(), canary) {
+		t.Errorf("the log holds the text of the error:\n%s", logs.String())
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &fields); err != nil {
+		t.Fatalf("the log %q is not one JSON object: %v", logs.String(), err)
+	}
+	if want := "an error of the types *fmt.wrapError, *errors.errorString"; fields["event"] != "internal_error" || fields["error"] != want {
+		t.Errorf("the log has the line %v, want the line of internal_error with the error %q", fields, want)
+	}
+}
+
+// TestAnAbortOfAHandlerGoesOn checks that a handler that ends its response
+// with http.ErrAbortHandler does not stop the process, and that the panic
+// goes on with the same value.
+func TestAnAbortOfAHandlerGoesOn(t *testing.T) {
+	logger := logging.New(io.Discard, slog.LevelDebug)
+	var codes []int
+	d := Deps{Logger: logger, Halt: halt.New(logger, func(code int) { codes = append(codes, code) })}
+	next := func(context.Context, connect.Spec, connect.ServerStream) error { panic(http.ErrAbortHandler) }
+	got := func() (r any) {
+		defer func() { r = recover() }()
+		_ = errorsInterceptor(d)(next)(t.Context(), connect.Spec{}, nil)
+		return nil
+	}()
+	if err, ok := got.(error); !ok || !errors.Is(err, http.ErrAbortHandler) || errors.Unwrap(err) != nil {
+		t.Errorf("the interceptor panicked with %v, want http.ErrAbortHandler", got)
+	}
+	if len(codes) != 0 || d.Halt.Stopping() {
+		t.Errorf("the abort stopped the process with the exit codes %v, want no stop", codes)
 	}
 }

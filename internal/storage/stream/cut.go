@@ -57,7 +57,9 @@ var ErrMissingData = errors.New("a stream does not hold the events that a sync m
 // that are not streams and segments to Open, which refuses them.
 func Cut(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, lsn logentry.LSN) error {
 	if err := cut(fsys, dir, roots, lsn); err != nil {
-		return fmt.Errorf("cut the stream store in %s back to the roots of %d streams at LSN %d: %w", dir, len(roots), lsn, err)
+		// The mark of diskerr goes outside, so that it holds the name of
+		// the file.
+		return diskerr.Outside(fmt.Errorf("cut the stream store in %s back to the roots of %d streams at LSN %d: %w", dir, len(roots), lsn, err))
 	}
 	return nil
 }

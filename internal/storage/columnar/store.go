@@ -313,8 +313,10 @@ func syncDir(fsys vfs.FS, dir string) (err error) {
 }
 
 // fatal reports err, a failure of a write, to OnFatalIO, breaks the Store,
-// and returns err.
+// and returns err. The mark of diskerr in err goes outside it, so that the
+// mark holds the text around it, such as the name of the file.
 func (s *Store) fatal(err error) error {
+	err = diskerr.Outside(err)
 	s.mu.Lock()
 	if s.broken == nil {
 		s.broken = err
@@ -327,8 +329,9 @@ func (s *Store) fatal(err error) error {
 }
 
 // corrupt reports err, a read of corrupted data, to OnCorrupt, and returns
-// err.
+// err. The mark of diskerr in err goes outside it, as in fatal.
 func (s *Store) corrupt(err error) error {
+	err = diskerr.Outside(err)
 	if s.onCorrupt != nil {
 		s.onCorrupt(err)
 	}

@@ -30,9 +30,13 @@ package halt
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -68,6 +72,9 @@ type Halter struct {
 	logger *logging.Logger
 	exit   func(code int)
 
+	// stopping is true after a stop began.
+	stopping atomic.Bool
+
 	mu sync.Mutex
 	// stopped is the error of the first stop, or nil before it, and code is
 	// the exit code that it passed to exit. ended is true after End.
@@ -96,6 +103,7 @@ func New(logger *logging.Logger, exit func(code int)) *Halter {
 // With os.Exit, Stop does not return. When exit returns, Stop returns the
 // *Error of the first call.
 func (h *Halter) Stop(ctx context.Context, err error) error {
+	h.stopping.Store(true)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.stopped != nil {
@@ -116,6 +124,10 @@ func (h *Halter) Stop(ctx context.Context, err error) error {
 	h.exit(code.Code())
 	return h.stopped
 }
+
+// Stopping reports whether a stop began. The process ends after it, so a
+// server serves no request after it.
+func (h *Halter) Stopping() bool { return h.stopping.Load() }
 
 // End ends the process with the exit code 0 of a stop with no failure,
 // through exit. When a stop began before End, End waits for it, and that
@@ -166,21 +178,82 @@ func (e *Error) Unwrap() error { return e.err }
 // data that could not be read correctly, write_failed for a write that could
 // not be made durable, write_stalled for a write or a sync on the disk that
 // did not return in time, and bug_detected for any other error, which is a
-// defect in the DB. The line has the message of err in the field error.
+// defect in the DB. The line has the detail of err in the field error.
 func Record(err error) events.Record {
+	//msgcheck:allow Detail returns only the text of a typed error whose construction msgcheck checks, or the types of the errors of the chain
+	return record(err, Detail(err))
+}
+
+// record returns the line of the case of err with the detail d.
+func record(err error, d string) events.Record {
 	switch {
 	case corrupted(err):
-		//msgcheck:allow the line of a stop carries the error that stopped the server, for the operator; the layers that keep data build these errors from paths, positions, sizes, and the errors of the disk, and not from data values
-		return events.DataCorrupted(err.Error())
+		return events.DataCorrupted(d)
 	case errors.Is(err, diskerr.ErrWriteFailed):
-		//msgcheck:allow the line of a stop carries the error that stopped the server, for the operator; the layers that keep data build these errors from paths, positions, sizes, and the errors of the disk, and not from data values
-		return events.WriteFailed(err.Error())
+		return events.WriteFailed(d)
 	case errors.Is(err, vfs.ErrStalled):
-		//msgcheck:allow the error of a stalled call holds only the operation, the path of the file, and the limit
-		return events.WriteStalled(err.Error())
+		return events.WriteStalled(d)
 	}
-	//msgcheck:allow the line of a defect carries the error of the defect, for the operator; the code of the DB builds its errors from names, positions, and sizes, and not from data values
-	return events.BugDetected(err.Error())
+	return events.BugDetected(d)
+}
+
+// Detail returns the text of the first error in the chain of err that holds
+// no data value by its type: a mark of diskerr, whose cause the layer that
+// keeps data builds from paths, positions, sizes, and the rules that it
+// checks; a stalled call, which
+// has the operation, the path, and the limit; a mutation of an unknown kind,
+// which has numbers; or a *dberr.Error, whose message and cause the code of
+// the DB builds from names, positions, and sizes. The text of another error
+// can quote a data value, so Detail returns only the types of its chain.
+func Detail(err error) string {
+	if err == nil {
+		return "no error"
+	}
+	if e, ok := errors.AsType[*diskerr.Error](err); ok {
+		return e.Error()
+	}
+	if e, ok := errors.AsType[*vfs.StallError](err); ok {
+		return e.Error()
+	}
+	if e, ok := errors.AsType[*logentry.UnknownMutationError](err); ok {
+		return e.Error()
+	}
+	if e, ok := errors.AsType[*dberr.Error](err); ok {
+		return e.Detail()
+	}
+	return "an error of the types " + chainTypes(err)
+}
+
+// maxChainTypes is the most types that chainTypes names, so that the line of
+// a long chain or a wide tree stays short.
+const maxChainTypes = 32
+
+// chainTypes returns the types of the errors of the tree of err, in the
+// order in which errors.Is visits them, such as *fmt.wrapError and
+// *errors.errorString. After maxChainTypes types, it ends with "...".
+func chainTypes(err error) string {
+	var names []string
+	var visit func(e error)
+	visit = func(e error) {
+		if e == nil || len(names) > maxChainTypes {
+			return
+		}
+		if len(names) == maxChainTypes {
+			names = append(names, "...")
+			return
+		}
+		names = append(names, reflect.TypeOf(e).String())
+		switch u := e.(type) { //nolint:errorlint // the walk visits each error of the tree itself
+		case interface{ Unwrap() error }:
+			visit(u.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, c := range u.Unwrap() {
+				visit(c)
+			}
+		}
+	}
+	visit(err)
+	return strings.Join(names, ", ")
 }
 
 // Fatal reports whether err is a write that could not be made durable, or

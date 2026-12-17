@@ -57,6 +57,8 @@ func testSinksAndCrossPkg(ctx context.Context, h *halt.Halter, v types.Value, li
 	_ = diskerr.WriteFailed(badErr)                    // want `is not the data of a value`
 	_ = diskerr.Corrupted(safeErr)
 	_ = diskerr.WriteFailed(safeErr)
+	_ = diskerr.Defect(badErr) // want `is not the data of a value`
+	_ = diskerr.Defect(safeErr)
 
 	// halt sinks
 	_ = h.Stop(ctx, badErr) // want `is not the data of a value`
@@ -92,4 +94,13 @@ func testSinksAndCrossPkg(ctx context.Context, h *halt.Halter, v types.Value, li
 
 	fromSafe := helper.MakeSafeErr(v)
 	_ = dberr.Internal(fromSafe)
+}
+
+func testWide(v types.Value) { // want testWide:"p0:safeCause"
+	n := v.AsInt64()
+	_ = helper.Wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n, 0, 0, 0, 0) // want `is not the data of a value`
+	_ = helper.Wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+	_ = dberr.Internal(helper.Wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n, 0, 0, 0)) // want `is not the data of a value`
+	_ = dberr.Internal(helper.Wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0))
+	_ = helper.Wide(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, n, 0, 0) // want `is not the data of a value`
 }

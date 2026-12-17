@@ -302,6 +302,74 @@ func TestOpenRefusesFilesThatTheStoreDidNotWrite(t *testing.T) {
 	}
 }
 
+// TestTheMarkOfCorruptedDataNamesTheSegment checks that the first mark of
+// diskerr in the error of corrupted data names the file of the segment,
+// because the line of a stop holds only the text of that mark.
+func TestTheMarkOfCorruptedDataNamesTheSegment(t *testing.T) {
+	cases := []struct {
+		name string
+		off  int64
+		run  func(fsys vfs.FS, s *stream.Store) error
+	}{{
+		name: "a read of a changed event",
+		off:  firstEvent,
+		run: func(_ vfs.FS, s *stream.Store) error {
+			defer func() { _ = s.Close() }()
+			_, err := s.ReadPosition(1, now, 0)
+			return err
+		},
+	}, {
+		name: "a cut of a segment with a changed header",
+		off:  0,
+		run: func(fsys vfs.FS, s *stream.Store) error {
+			if err := s.Close(); err != nil {
+				return err
+			}
+			return stream.Cut(fsys, "streams", map[uint64]stream.StreamRoot{1: {End: 2}}, now)
+		},
+	}, {
+		name: "an open of a segment with a changed header",
+		off:  0,
+		run: func(fsys vfs.FS, s *stream.Store) error {
+			if err := s.Close(); err != nil {
+				return err
+			}
+			opened, err := stream.Open(fsys, "streams", map[uint64]stream.StreamRoot{1: {End: 2}}, small)
+			if err == nil {
+				_ = opened.Close()
+			}
+			return err
+		},
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fsys := vfs.NewMem()
+			s, err := stream.Open(fsys, "streams", nil, small)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			mustAppend(t, s, 1, 0, "e0", "e1")
+			path := filepath.Join(streamDir(1), segmentName(0))
+			b := make([]byte, 1)
+			f, err := fsys.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.ReadAt(b, c.off); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			writeAt(t, fsys, path, []byte{b[0] ^ 1}, c.off)
+			err = c.run(fsys, s)
+			if e, ok := errors.AsType[*diskerr.Error](err); !ok || !errors.Is(e, diskerr.ErrDataCorrupted) || !strings.Contains(e.Error(), segmentName(0)) {
+				t.Errorf("the error %q has the first mark %v, want a mark of corrupted data that names %s", err, e, segmentName(0))
+			}
+		})
+	}
+}
+
 // TestScanReportsCorruptedData changes a byte of an event after the Store
 // wrote it. Scan and ReadPosition fail with the mark of corrupted data, break
 // the Store, call OnBroken once, and block further writes and reads.

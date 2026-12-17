@@ -69,18 +69,18 @@ func EncodeEntry(e Entry) ([]byte, error) {
 // state.
 var ErrUnknownMutation = errors.New("a mutation has a kind that this build does not know")
 
-// unknownMutationError is the error of the mutation i of n of the entry at lsn,
+// UnknownMutationError is the error of the mutation i of n of the entry at lsn,
 // whose kind this build does not know.
-type unknownMutationError struct {
+type UnknownMutationError struct {
 	lsn  LSN
 	i, n int
 }
 
-func (e *unknownMutationError) Error() string {
+func (e *UnknownMutationError) Error() string {
 	return fmt.Sprintf("decode the entry at LSN %d: mutation %d of %d has a kind that this build does not know", e.lsn, e.i, e.n)
 }
 
-func (e *unknownMutationError) Is(target error) bool { return target == ErrUnknownMutation }
+func (e *UnknownMutationError) Is(target error) bool { return target == ErrUnknownMutation }
 
 // CheckRange returns an error when r, the mutation i of n, does not have Lower
 // before Upper. A range that is empty or reversed deletes no key, so it is a
@@ -141,7 +141,7 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 			}
 			e.Mutations[i] = d
 		default:
-			return Entry{}, &unknownMutationError{lsn: lsn, i: i, n: len(msg.Effects)}
+			return Entry{}, &UnknownMutationError{lsn: lsn, i: i, n: len(msg.Effects)}
 		}
 	}
 	return e, nil

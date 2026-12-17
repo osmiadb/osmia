@@ -74,18 +74,119 @@ func (r paramReq) String() string {
 	return strings.Join(parts, "|")
 }
 
-// Dependency bitmask layout for ReturnTaint and local variable tracking.
-const (
-	maxTrackedParams = 62
-	bitRecv          = uint64(1) << 62
-	bitAlways        = uint64(1) << 63
+// deps is the set of the sources that flow into a value: data or a secret,
+// the receiver, and the formal parameters by their index. It has no limit on
+// the number of the parameters. A deps is a value: its methods never change
+// the words of a deps, so two values can share them.
+type deps struct {
+	// Bits holds bit 0 for data or a secret, bit 1 for the receiver, and bit
+	// 2+i for the parameter i. Its last word is never 0.
+	Bits []uint64
+}
+
+var (
+	depAlways = deps{Bits: []uint64{1}}
+	depRecv   = deps{Bits: []uint64{2}}
 )
 
-func bitParam(i int) uint64 {
-	if i < 0 || i >= maxTrackedParams {
-		return 0
+func depBit(n int) deps {
+	b := make([]uint64, n/64+1)
+	b[n/64] = 1 << uint(n%64)
+	return deps{Bits: b}
+}
+
+func depParam(i int) deps { return depBit(i + 2) }
+
+func (d deps) bit(n int) bool {
+	return n/64 < len(d.Bits) && d.Bits[n/64]&(1<<uint(n%64)) != 0
+}
+
+func (d deps) empty() bool { return len(d.Bits) == 0 }
+
+func (d deps) always() bool { return d.bit(0) }
+
+func (d deps) recv() bool { return d.bit(1) }
+
+func (d deps) param(i int) bool { return d.bit(i + 2) }
+
+// or returns the union of d and o.
+func (d deps) or(o deps) deps {
+	if o.covered(d) {
+		return d
 	}
-	return uint64(1) << uint(i)
+	if d.covered(o) {
+		return o
+	}
+	long, short := d.Bits, o.Bits
+	if len(long) < len(short) {
+		long, short = short, long
+	}
+	b := slices.Clone(long)
+	for i, w := range short {
+		b[i] |= w
+	}
+	return deps{Bits: b}
+}
+
+// covered reports whether every source of d is in o.
+func (d deps) covered(o deps) bool {
+	for i, w := range d.Bits {
+		if i >= len(o.Bits) || w&^o.Bits[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// keep returns the sources of d that are also in o, or that are not in o
+// when not is true.
+func (d deps) keep(o deps, not bool) deps {
+	b := make([]uint64, len(d.Bits))
+	for i, w := range d.Bits {
+		var ow uint64
+		if i < len(o.Bits) {
+			ow = o.Bits[i]
+		}
+		if not {
+			b[i] = w &^ ow
+		} else {
+			b[i] = w & ow
+		}
+	}
+	for len(b) > 0 && b[len(b)-1] == 0 {
+		b = b[:len(b)-1]
+	}
+	if len(b) == 0 {
+		return deps{}
+	}
+	return deps{Bits: b}
+}
+
+// and returns the sources of d that are in o.
+func (d deps) and(o deps) deps { return d.keep(o, false) }
+
+// without returns the sources of d that are not in o.
+func (d deps) without(o deps) deps { return d.keep(o, true) }
+
+// meets reports whether d and o have a source in common.
+func (d deps) meets(o deps) bool { return !d.and(o).empty() }
+
+func (d deps) String() string {
+	var parts []string
+	for n := range len(d.Bits) * 64 {
+		if !d.bit(n) {
+			continue
+		}
+		switch n {
+		case 0:
+			parts = append(parts, "always")
+		case 1:
+			parts = append(parts, "recv")
+		default:
+			parts = append(parts, fmt.Sprintf("p%d", n-2))
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 // funcSummaryFact summarizes a named function or method's parameter sink
@@ -93,7 +194,7 @@ func bitParam(i int) uint64 {
 type funcSummaryFact struct {
 	ParamReqs       []paramReq
 	RecvReq         paramReq
-	ReturnTaint     []uint64
+	ReturnTaint     []deps
 	ReturnSafeCause bool
 	CleanReturn     bool
 }
@@ -111,8 +212,8 @@ func (f *funcSummaryFact) String() string {
 		}
 	}
 	for i, m := range f.ReturnTaint {
-		if m != 0 {
-			parts = append(parts, fmt.Sprintf("r%d:%x", i, m))
+		if !m.empty() {
+			parts = append(parts, fmt.Sprintf("r%d:%s", i, m))
 		}
 	}
 	if f.ReturnSafeCause {
@@ -153,7 +254,7 @@ func (f *funcSummaryFact) nonTrivial() bool {
 		return true
 	}
 	for _, m := range f.ReturnTaint {
-		if m != 0 {
+		if !m.empty() {
 			return true
 		}
 	}
@@ -311,12 +412,12 @@ type funcInfo struct {
 // information for the non-test files of one package.
 type taintState struct {
 	pass         *analysis.Pass
-	vars         map[*types.Var]uint64
-	errVars      map[*types.Var]uint64
-	fields       map[varField]uint64
+	vars         map[*types.Var]deps
+	errVars      map[*types.Var]deps
+	fields       map[varField]deps
 	varFlds      map[*types.Var][]*types.Var
 	funcLits     map[*types.Var][]*ast.FuncLit
-	retTaint     map[*ast.FuncLit][]uint64
+	retTaint     map[*ast.FuncLit][]deps
 	funcs        map[*types.Func]*funcInfo
 	summaries    map[*types.Func]*funcSummaryFact
 	reassigned   map[*types.Var]bool
@@ -326,53 +427,50 @@ type taintState struct {
 	calleeIdents map[*ast.Ident]bool
 }
 
-func (ts *taintState) addErrVar(v *types.Var, mask uint64) bool {
-	if v == nil || mask == 0 {
+func (ts *taintState) addErrVar(v *types.Var, mask deps) bool {
+	if v == nil || mask.empty() {
 		return false
 	}
 	prev := ts.errVars[v]
-	next := prev | mask
-	if next == prev {
+	if mask.covered(prev) {
 		return false
 	}
-	ts.errVars[v] = next
+	ts.errVars[v] = prev.or(mask)
 	return true
 }
 
-func (ts *taintState) addVar(v *types.Var, mask uint64) bool {
-	if v == nil || mask == 0 {
+func (ts *taintState) addVar(v *types.Var, mask deps) bool {
+	if v == nil || mask.empty() {
 		return false
 	}
 	prev := ts.vars[v]
-	next := prev | mask
-	if next == prev {
+	if mask.covered(prev) {
 		return false
 	}
-	ts.vars[v] = next
+	ts.vars[v] = prev.or(mask)
 	return true
 }
 
-func (ts *taintState) addField(v, fld *types.Var, mask uint64) bool {
-	if v == nil || fld == nil || mask == 0 {
+func (ts *taintState) addField(v, fld *types.Var, mask deps) bool {
+	if v == nil || fld == nil || mask.empty() {
 		return false
 	}
 	k := varField{v, fld}
 	prev := ts.fields[k]
-	next := prev | mask
-	if next == prev {
+	if mask.covered(prev) {
 		return false
 	}
-	if prev == 0 {
+	if prev.empty() {
 		ts.varFlds[v] = append(ts.varFlds[v], fld)
 	}
-	ts.fields[k] = next
+	ts.fields[k] = prev.or(mask)
 	return true
 }
 
-func (ts *taintState) varFieldsMask(v *types.Var) uint64 {
-	var m uint64
+func (ts *taintState) varFieldsMask(v *types.Var) deps {
+	var m deps
 	for _, fld := range ts.varFlds[v] {
-		m |= ts.fields[varField{v, fld}]
+		m = m.or(ts.fields[varField{v, fld}])
 	}
 	return m
 }
@@ -549,6 +647,9 @@ func checkCall(
 	case isFunc(fn, diskerrPkg, "WriteFailed") && len(call.Args) == 1:
 		checkSafeCause(pass, ts, curFn, call.Args[0], report)
 		return
+	case isFunc(fn, diskerrPkg, "Defect") && len(call.Args) == 1:
+		checkSafeCause(pass, ts, curFn, call.Args[0], report)
+		return
 	case isMethod(fn, haltPkg, "Halter", "Stop") && len(call.Args) == 2:
 		checkSafeCause(pass, ts, curFn, call.Args[1], report)
 		return
@@ -647,17 +748,17 @@ func checkExprReq(
 }
 
 // computeTaintAndSummaries computes the intra-package taint, parameter
-// dependency bitmasks, return taint summaries, and parameter sink requirements
+// dependency sets, return taint summaries, and parameter sink requirements
 // to a fixed point for all non-test files of pass.
 func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance) *taintState {
 	ts := &taintState{
 		pass:         pass,
-		vars:         map[*types.Var]uint64{},
-		errVars:      map[*types.Var]uint64{},
-		fields:       map[varField]uint64{},
+		vars:         map[*types.Var]deps{},
+		errVars:      map[*types.Var]deps{},
+		fields:       map[varField]deps{},
 		varFlds:      map[*types.Var][]*types.Var{},
 		funcLits:     map[*types.Var][]*ast.FuncLit{},
-		retTaint:     map[*ast.FuncLit][]uint64{},
+		retTaint:     map[*ast.FuncLit][]deps{},
 		funcs:        map[*types.Func]*funcInfo{},
 		summaries:    map[*types.Func]*funcSummaryFact{},
 		reassigned:   map[*types.Var]bool{},
@@ -668,7 +769,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 	}
 
 	// Seed data-typed local variables (excluding formal parameters and
-	// receivers of named functions, whose dependency flows via bitParam/bitRecv
+	// receivers of named functions, whose dependency flows via depParam/depRecv
 	// so safeFields passed to methods like Interval.Micros stay untainted).
 	formalVars := map[*types.Var]bool{}
 	for _, f := range pass.Files {
@@ -702,12 +803,12 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 	}
 	for _, obj := range pass.TypesInfo.Defs {
 		if v, ok := obj.(*types.Var); ok && !v.IsField() && !formalVars[v] && isDataType(v.Type()) {
-			ts.vars[v] |= bitAlways
+			ts.vars[v] = ts.vars[v].or(depAlways)
 		}
 	}
 	for _, obj := range pass.TypesInfo.Implicits {
 		if v, ok := obj.(*types.Var); ok && !v.IsField() && !formalVars[v] && isDataType(v.Type()) {
-			ts.vars[v] |= bitAlways
+			ts.vars[v] = ts.vars[v].or(depAlways)
 		}
 	}
 
@@ -749,9 +850,9 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 						for _, name := range fld.Names {
 							if v, ok := pass.TypesInfo.Defs[name].(*types.Var); ok {
 								fi.recv = v
-								ts.vars[v] |= bitRecv
+								ts.vars[v] = ts.vars[v].or(depRecv)
 								if isErrorType(v.Type()) {
-									ts.errVars[v] |= bitRecv
+									ts.errVars[v] = ts.errVars[v].or(depRecv)
 								}
 							}
 						}
@@ -770,9 +871,9 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 							fi.params = append(fi.params, v)
 							if v != nil {
 								fi.paramIdx[v] = idx
-								ts.vars[v] |= bitParam(idx)
+								ts.vars[v] = ts.vars[v].or(depParam(idx))
 								if isErrorType(v.Type()) {
-									ts.errVars[v] |= bitParam(idx)
+									ts.errVars[v] = ts.errVars[v].or(depParam(idx))
 								}
 							}
 							idx++
@@ -783,7 +884,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 				funcList = append(funcList, fi)
 				ts.summaries[fn] = &funcSummaryFact{
 					ParamReqs:   make([]paramReq, len(fi.params)),
-					ReturnTaint: make([]uint64, fn.Signature().Results().Len()),
+					ReturnTaint: make([]deps, fn.Signature().Results().Len()),
 				}
 			case *ast.FuncLit:
 				allFuncLits = append(allFuncLits, x)
@@ -847,8 +948,8 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 		})
 	}
 
-	markTarget := func(lhs ast.Expr, mask uint64) bool {
-		if mask == 0 {
+	markTarget := func(lhs ast.Expr, mask deps) bool {
+		if mask.empty() {
 			return false
 		}
 		target := ast.Unparen(lhs)
@@ -875,7 +976,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 
 	assignOne := func(lhs, rhs ast.Expr) bool {
 		if isErrorType(pass.TypesInfo.TypeOf(lhs)) {
-			if m := errDeps(pass, ts, rhs); m != 0 {
+			if m := errDeps(pass, ts, rhs); !m.empty() {
 				return markTarget(lhs, m)
 			}
 			return false
@@ -886,11 +987,11 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 		if lv := directVar(pass, lhs); lv != nil {
 			if cl, ok := unwrapCompositeLit(rhs); ok && isKeyedStructLit(pass, cl) {
 				if isDataType(pass.TypesInfo.TypeOf(cl)) {
-					return markTarget(lhs, bitAlways)
+					return markTarget(lhs, depAlways)
 				}
 				for _, elt := range cl.Elts {
 					kv := elt.(*ast.KeyValueExpr)
-					if m := exprDeps(pass, ts, kv.Value); m != 0 {
+					if m := exprDeps(pass, ts, kv.Value); !m.empty() {
 						if id, ok := kv.Key.(*ast.Ident); ok {
 							if fld, ok := pass.TypesInfo.Uses[id].(*types.Var); ok && fld.IsField() {
 								if ts.addField(lv, fld, m) {
@@ -917,7 +1018,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 				}
 			}
 		}
-		if m := exprDeps(pass, ts, rhs); m != 0 {
+		if m := exprDeps(pass, ts, rhs); !m.empty() {
 			if markTarget(lhs, m) {
 				changed = true
 			}
@@ -929,7 +1030,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 		changed := false
 		rhs = ast.Unparen(rhs)
 		if _, isTA := rhs.(*ast.TypeAssertExpr); isTA {
-			if m := exprDeps(pass, ts, rhs); m != 0 && len(lhsList) > 0 {
+			if m := exprDeps(pass, ts, rhs); !m.empty() && len(lhsList) > 0 {
 				return markTarget(lhsList[0], m)
 			}
 			return false
@@ -952,10 +1053,10 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 				return changed
 			}
 		}
-		if m := exprDeps(pass, ts, rhs); m != 0 {
+		if m := exprDeps(pass, ts, rhs); !m.empty() {
 			for _, lhs := range lhsList {
 				if isErrorType(pass.TypesInfo.TypeOf(lhs)) {
-					if em := errDeps(pass, ts, rhs); em != 0 && markTarget(lhs, em) {
+					if em := errDeps(pass, ts, rhs); !em.empty() && markTarget(lhs, em) {
 						changed = true
 					}
 					continue
@@ -986,7 +1087,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 			if idx < 0 {
 				continue
 			}
-			if m := exprDeps(pass, ts, a); m != 0 && ts.addVar(params[idx], m) {
+			if m := exprDeps(pass, ts, a); !m.empty() && ts.addVar(params[idx], m) {
 				changed = true
 			}
 			if rv := rootVar(pass, a); rv != nil && len(ts.varFlds[rv]) > 0 {
@@ -1047,12 +1148,12 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 			}
 			// Fallback: any param flowing into e must at least not carry data.
 			m := exprDepsWithFields(pass, ts, e)
-			for i := range min(len(sum.ParamReqs), maxTrackedParams) {
-				if m&bitParam(i) != 0 {
+			for i := range len(sum.ParamReqs) {
+				if m.param(i) {
 					addParam(i, reqSafeCause)
 				}
 			}
-			if m&bitRecv != 0 {
+			if m.recv() {
 				addRecv(reqSafeCause)
 			}
 			return changed
@@ -1080,7 +1181,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 				continue
 			}
 			if len(ts.retTaint[fl]) < numRes {
-				ts.retTaint[fl] = make([]uint64, numRes)
+				ts.retTaint[fl] = make([]deps, numRes)
 			}
 			ast.Inspect(fl.Body, func(n ast.Node) bool {
 				if n != fl.Body {
@@ -1091,14 +1192,14 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 				if ret, ok := n.(*ast.ReturnStmt); ok {
 					if len(ret.Results) == numRes {
 						for i, r := range ret.Results {
-							var m uint64
+							var m deps
 							if isErrorType(flSig.Results().At(i).Type()) {
 								m = errDeps(pass, ts, r)
 							} else {
 								m = exprDeps(pass, ts, r)
 							}
-							if m != 0 && ts.retTaint[fl][i]|m != ts.retTaint[fl][i] {
-								ts.retTaint[fl][i] |= m
+							if !m.empty() && !m.covered(ts.retTaint[fl][i]) {
+								ts.retTaint[fl][i] = ts.retTaint[fl][i].or(m)
 								changed = true
 							}
 						}
@@ -1106,8 +1207,8 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 						if call, ok := ast.Unparen(ret.Results[0]).(*ast.CallExpr); ok {
 							if perRes, ok := callResultDeps(pass, ts, call); ok {
 								for i := 0; i < numRes && i < len(perRes); i++ {
-									if ts.retTaint[fl][i]|perRes[i] != ts.retTaint[fl][i] {
-										ts.retTaint[fl][i] |= perRes[i]
+									if !perRes[i].covered(ts.retTaint[fl][i]) {
+										ts.retTaint[fl][i] = ts.retTaint[fl][i].or(perRes[i])
 										changed = true
 									}
 								}
@@ -1115,8 +1216,8 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 							}
 							if perRes, ok := funcLitCallResultDeps(pass, ts, call); ok {
 								for i := 0; i < numRes && i < len(perRes); i++ {
-									if ts.retTaint[fl][i]|perRes[i] != ts.retTaint[fl][i] {
-										ts.retTaint[fl][i] |= perRes[i]
+									if !perRes[i].covered(ts.retTaint[fl][i]) {
+										ts.retTaint[fl][i] = ts.retTaint[fl][i].or(perRes[i])
 										changed = true
 									}
 								}
@@ -1124,14 +1225,14 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 							}
 						}
 						for i := range numRes {
-							var m uint64
+							var m deps
 							if isErrorType(flSig.Results().At(i).Type()) {
 								m = errDeps(pass, ts, ret.Results[0])
 							} else {
 								m = exprDeps(pass, ts, ret.Results[0])
 							}
-							if m != 0 && ts.retTaint[fl][i]|m != ts.retTaint[fl][i] {
-								ts.retTaint[fl][i] |= m
+							if !m.empty() && !m.covered(ts.retTaint[fl][i]) {
+								ts.retTaint[fl][i] = ts.retTaint[fl][i].or(m)
 								changed = true
 							}
 						}
@@ -1154,14 +1255,14 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 					resTypes := fi.fn.Signature().Results()
 					if len(ret.Results) == len(sum.ReturnTaint) {
 						for i, r := range ret.Results {
-							var m uint64
+							var m deps
 							if isErrorType(resTypes.At(i).Type()) {
 								m = errDeps(pass, ts, r)
 							} else {
 								m = exprDeps(pass, ts, r)
 							}
-							if m != 0 && sum.ReturnTaint[i]|m != sum.ReturnTaint[i] {
-								sum.ReturnTaint[i] |= m
+							if !m.empty() && !m.covered(sum.ReturnTaint[i]) {
+								sum.ReturnTaint[i] = sum.ReturnTaint[i].or(m)
 								changed = true
 							}
 						}
@@ -1169,8 +1270,8 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 						if call, ok := ast.Unparen(ret.Results[0]).(*ast.CallExpr); ok {
 							if perRes, ok := callResultDeps(pass, ts, call); ok {
 								for i := 0; i < len(sum.ReturnTaint) && i < len(perRes); i++ {
-									if sum.ReturnTaint[i]|perRes[i] != sum.ReturnTaint[i] {
-										sum.ReturnTaint[i] |= perRes[i]
+									if !perRes[i].covered(sum.ReturnTaint[i]) {
+										sum.ReturnTaint[i] = sum.ReturnTaint[i].or(perRes[i])
 										changed = true
 									}
 								}
@@ -1178,14 +1279,14 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 							}
 						}
 						for i := range sum.ReturnTaint {
-							var m uint64
+							var m deps
 							if isErrorType(resTypes.At(i).Type()) {
 								m = errDeps(pass, ts, ret.Results[0])
 							} else {
 								m = exprDeps(pass, ts, ret.Results[0])
 							}
-							if m != 0 && sum.ReturnTaint[i]|m != sum.ReturnTaint[i] {
-								sum.ReturnTaint[i] |= m
+							if !m.empty() && !m.covered(sum.ReturnTaint[i]) {
+								sum.ReturnTaint[i] = sum.ReturnTaint[i].or(m)
 								changed = true
 							}
 						}
@@ -1219,6 +1320,10 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 						changed = true
 					}
 				case isFunc(fn, diskerrPkg, "WriteFailed") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
+						changed = true
+					}
+				case isFunc(fn, diskerrPkg, "Defect") && len(call.Args) == 1:
 					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
 						changed = true
 					}
@@ -1325,13 +1430,13 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 					}
 				case *ast.RangeStmt:
 					taintKey, taintVal := rangeTaintKinds(pass.TypesInfo.TypeOf(s.X))
-					var m uint64
+					var m deps
 					if s.Value != nil && isErrorType(pass.TypesInfo.TypeOf(s.Value)) {
 						m = errDeps(pass, ts, s.X)
 					} else {
 						m = exprDeps(pass, ts, s.X)
 					}
-					if m != 0 {
+					if !m.empty() {
 						if taintKey && s.Key != nil && markTarget(s.Key, m) {
 							changed = true
 						}
@@ -1342,7 +1447,7 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 				case *ast.TypeSwitchStmt:
 					if as, ok := s.Assign.(*ast.AssignStmt); ok && len(as.Rhs) == 1 {
 						if ta, ok := ast.Unparen(as.Rhs[0]).(*ast.TypeAssertExpr); ok {
-							if m := exprDeps(pass, ts, ta.X); m != 0 {
+							if m := exprDeps(pass, ts, ta.X); !m.empty() {
 								if len(as.Lhs) == 1 && markTarget(as.Lhs[0], m) {
 									changed = true
 								}
@@ -1357,13 +1462,13 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 						}
 					}
 				case *ast.SendStmt:
-					var m uint64
+					var m deps
 					if isErrorType(pass.TypesInfo.TypeOf(s.Value)) {
 						m = errDeps(pass, ts, s.Value)
 					} else {
 						m = exprDeps(pass, ts, s.Value)
 					}
-					if m != 0 && markTarget(s.Chan, m) {
+					if !m.empty() && markTarget(s.Chan, m) {
 						changed = true
 					}
 				case *ast.CallExpr:
@@ -1402,12 +1507,12 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 			continue
 		}
 		last := res.Len() - 1
-		if isErrorType(res.At(last).Type()) && sum.ReturnTaint[last] == 0 {
+		if isErrorType(res.At(last).Type()) && sum.ReturnTaint[last].empty() {
 			sum.ReturnSafeCause = true
 		}
 		allClean := true
 		for _, m := range sum.ReturnTaint {
-			if m != 0 {
+			if !m.empty() {
 				allClean = false
 				break
 			}
@@ -1454,21 +1559,21 @@ func recordParamReqArg(
 	// For reqSafeCause or derived expressions passed to reqSafeArg, propagate
 	// reqSafeCause to every value-typed formal parameter / receiver flowing into e.
 	fi := ts.funcs[curFn]
-	var m uint64
+	var m deps
 	if req == reqSafeCause && isErrorType(pass.TypesInfo.TypeOf(e)) {
 		m = errDeps(pass, ts, e)
 	} else {
 		m = exprDepsWithFields(pass, ts, e)
 	}
-	for i := range min(len(sum.ParamReqs), maxTrackedParams) {
-		if m&bitParam(i) != 0 && fi != nil && i < len(fi.params) && fi.params[i] != nil && isValueParamType(fi.params[i].Type()) {
+	for i := range len(sum.ParamReqs) {
+		if m.param(i) && fi != nil && i < len(fi.params) && fi.params[i] != nil && isValueParamType(fi.params[i].Type()) {
 			if sum.ParamReqs[i]|reqSafeCause != sum.ParamReqs[i] {
 				sum.ParamReqs[i] |= reqSafeCause
 				changed = true
 			}
 		}
 	}
-	if m&bitRecv != 0 && fi != nil && fi.recv != nil && isValueParamType(fi.recv.Type()) {
+	if m.recv() && fi != nil && fi.recv != nil && isValueParamType(fi.recv.Type()) {
 		if sum.RecvReq|reqSafeCause != sum.RecvReq {
 			sum.RecvReq |= reqSafeCause
 			changed = true
@@ -1534,31 +1639,31 @@ func isKeyedStructLit(pass *analysis.Pass, cl *ast.CompositeLit) bool {
 	return true
 }
 
-func exprDepsWithFields(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
+func exprDepsWithFields(pass *analysis.Pass, ts *taintState, e ast.Expr) deps {
 	m := exprDeps(pass, ts, e)
 	if rv := rootVar(pass, e); rv != nil && len(ts.varFlds[rv]) > 0 {
 		if _, isSel := ast.Unparen(e).(*ast.SelectorExpr); !isSel {
-			m |= ts.varFieldsMask(rv)
+			m = m.or(ts.varFieldsMask(rv))
 		}
 	}
 	return m
 }
 
-// callResultDeps computes per-result dependency bitmasks for a call to a
+// callResultDeps computes per-result dependency sets for a call to a
 // function/method with a known funcSummaryFact or safe call.
-func callResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]uint64, bool) {
+func callResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]deps, bool) {
 	fn := callee(pass, call)
 	if fn == nil {
 		return nil, false
 	}
 	if isSafeCall(fn) {
-		return make([]uint64, fn.Signature().Results().Len()), true
+		return make([]deps, fn.Signature().Results().Len()), true
 	}
 	sum := ts.lookupSummary(fn)
 	if sum == nil || len(sum.ReturnTaint) == 0 {
 		return nil, false
 	}
-	var recvMask uint64
+	var recvMask deps
 	if sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
 		if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
 			if _, isPkg := pass.TypesInfo.Uses[id].(*types.PkgName); !isPkg {
@@ -1577,31 +1682,31 @@ func callResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]
 		}
 	}
 	sig := fn.Signature()
-	paramMasks := make([]uint64, sig.Params().Len())
+	paramMasks := make([]deps, sig.Params().Len())
 	for i, a := range call.Args {
 		pIdx := paramIndexForArg(sig, i)
 		if pIdx >= 0 && pIdx < len(paramMasks) {
 			if isErrorType(pass.TypesInfo.TypeOf(a)) {
-				paramMasks[pIdx] |= errDeps(pass, ts, a)
+				paramMasks[pIdx] = paramMasks[pIdx].or(errDeps(pass, ts, a))
 			} else {
-				paramMasks[pIdx] |= exprDepsWithFields(pass, ts, a)
+				paramMasks[pIdx] = paramMasks[pIdx].or(exprDepsWithFields(pass, ts, a))
 			}
 		}
 	}
-	out := make([]uint64, len(sum.ReturnTaint))
+	out := make([]deps, len(sum.ReturnTaint))
 	dataRecv := sig.Recv() != nil && isDataType(sig.Recv().Type())
 	res := sig.Results()
 	for r, rm := range sum.ReturnTaint {
-		var dep uint64
-		if rm&bitAlways != 0 {
-			dep |= bitAlways
+		var dep deps
+		if rm.always() {
+			dep = dep.or(depAlways)
 		}
-		if rm&bitRecv != 0 || (dataRecv && r < res.Len() && !isErrorType(res.At(r).Type())) {
-			dep |= recvMask
+		if rm.recv() || (dataRecv && r < res.Len() && !isErrorType(res.At(r).Type())) {
+			dep = dep.or(recvMask)
 		}
-		for i := range min(len(paramMasks), maxTrackedParams) {
-			if rm&bitParam(i) != 0 {
-				dep |= paramMasks[i]
+		for i := range len(paramMasks) {
+			if rm.param(i) {
+				dep = dep.or(paramMasks[i])
 			}
 		}
 		out[r] = dep
@@ -1609,7 +1714,7 @@ func callResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]
 	return out, true
 }
 
-func funcLitCallResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]uint64, bool) {
+func funcLitCallResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallExpr) ([]deps, bool) {
 	var lits []*ast.FuncLit
 	if fl, ok := ast.Unparen(call.Fun).(*ast.FuncLit); ok {
 		lits = []*ast.FuncLit{fl}
@@ -1619,16 +1724,16 @@ func funcLitCallResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallEx
 	if len(lits) == 0 {
 		return nil, false
 	}
-	var out []uint64
+	var out []deps
 	for _, fl := range lits {
 		rt := ts.retTaint[fl]
 		if len(rt) > len(out) {
-			grown := make([]uint64, len(rt))
+			grown := make([]deps, len(rt))
 			copy(grown, out)
 			out = grown
 		}
 		for i, m := range rt {
-			out[i] |= m
+			out[i] = out[i].or(m)
 		}
 	}
 	if len(out) == 0 {
@@ -1637,10 +1742,10 @@ func funcLitCallResultDeps(pass *analysis.Pass, ts *taintState, call *ast.CallEx
 	return out, true
 }
 
-func unionMask(xs []uint64) uint64 {
-	var m uint64
+func unionMask(xs []deps) deps {
+	var m deps
 	for _, x := range xs {
-		m |= x
+		m = m.or(x)
 	}
 	return m
 }
@@ -1709,20 +1814,20 @@ func rootVar(pass *analysis.Pass, e ast.Expr) *types.Var {
 	}
 }
 
-// dataParamMask returns the bitmask of parameters and receiver of fn whose
+// dataParamMask returns the set of the parameters and receiver of fn whose
 // type is in dataTypes.
-func (ts *taintState) dataParamMask(fn *types.Func) uint64 {
+func (ts *taintState) dataParamMask(fn *types.Func) deps {
 	fi := ts.funcs[fn]
 	if fi == nil {
-		return 0
+		return deps{}
 	}
-	var m uint64
+	var m deps
 	if fi.recv != nil && isDataType(fi.recv.Type()) {
-		m |= bitRecv
+		m = m.or(depRecv)
 	}
 	for i, p := range fi.params {
-		if i < maxTrackedParams && p != nil && isDataType(p.Type()) {
-			m |= bitParam(i)
+		if p != nil && isDataType(p.Type()) {
+			m = m.or(depParam(i))
 		}
 	}
 	return m
@@ -1731,24 +1836,24 @@ func (ts *taintState) dataParamMask(fn *types.Func) uint64 {
 // isTaintedIn reports whether e holds or is derived from user data or a secret
 // within curFn.
 func isTaintedIn(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr) bool {
-	return exprDeps(pass, ts, e)&(bitAlways|ts.dataParamMask(curFn)) != 0
+	return exprDeps(pass, ts, e).meets(depAlways.or(ts.dataParamMask(curFn)))
 }
 
 // isUnsafeCause reports whether error expression e can embed tainted user data
 // or secrets in its message.
 func isUnsafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr) bool {
-	return errDeps(pass, ts, e)&(bitAlways|ts.dataParamMask(curFn)) != 0
+	return errDeps(pass, ts, e).meets(depAlways.or(ts.dataParamMask(curFn)))
 }
 
-// errDeps returns the bitmask of unsafe error taint (bitAlways) and enclosing
+// errDeps returns the set of unsafe error taint (depAlways) and enclosing
 // parameters/receiver that flow into the message of an error expression e.
 // Unlike exprDeps, calls to I/O or storage interfaces with tainted payloads
 // (such as vfs.File.Write or kv.Store.Put) do not automatically taint their
 // returned error; only error constructors, parsers that quote input, and
 // functions whose funcSummaryFact propagates error taint do.
-func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
+func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) deps {
 	if e == nil || isConstant(pass, e) {
-		return 0
+		return deps{}
 	}
 	switch x := ast.Unparen(e).(type) {
 	case *ast.Ident:
@@ -1758,31 +1863,31 @@ func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 			}
 			return exprDeps(pass, ts, x)
 		}
-		return 0
+		return deps{}
 	case *ast.SelectorExpr:
 		if fld, ok := pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && fld.IsField() {
 			if rv := rootVar(pass, x.X); rv != nil {
 				return ts.fields[varField{rv, fld}]
 			}
 		}
-		return 0
+		return deps{}
 	case *ast.CallExpr:
 		if tv, ok := pass.TypesInfo.Types[x.Fun]; ok && tv.IsType() {
 			if len(x.Args) == 1 {
 				return errDeps(pass, ts, x.Args[0])
 			}
-			return 0
+			return deps{}
 		}
 		fn := callee(pass, x)
 		if fn != nil && fn.Pkg() != nil {
 			switch {
 			case isFunc(fn, "fmt", "Errorf"):
-				var m uint64
+				var m deps
 				for i, a := range x.Args {
 					if i > 0 && isErrorType(pass.TypesInfo.TypeOf(a)) {
-						m |= errDeps(pass, ts, a)
+						m = m.or(errDeps(pass, ts, a))
 					} else {
-						m |= exprDepsWithFields(pass, ts, a)
+						m = m.or(exprDepsWithFields(pass, ts, a))
 					}
 				}
 				return m
@@ -1790,36 +1895,37 @@ func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 				if len(x.Args) == 1 {
 					return exprDepsWithFields(pass, ts, x.Args[0])
 				}
-				return 0
+				return deps{}
 			case isFunc(fn, "errors", "Join"):
-				var m uint64
+				var m deps
 				for _, a := range x.Args {
-					m |= errDeps(pass, ts, a)
+					m = m.or(errDeps(pass, ts, a))
 				}
 				return m
 			case isFunc(fn, dberrPkg, "New"), isMethod(fn, dberrPkg, "Error", "Within"):
 				// Checked at the dberr.New / Within call site.
-				return 0
+				return deps{}
 			case isFunc(fn, dberrPkg, "Internal"),
 				isFunc(fn, diskerrPkg, "Corrupted"),
-				isFunc(fn, diskerrPkg, "WriteFailed"):
+				isFunc(fn, diskerrPkg, "WriteFailed"),
+				isFunc(fn, diskerrPkg, "Defect"):
 				if len(x.Args) == 1 {
 					return errDeps(pass, ts, x.Args[0])
 				}
-				return 0
+				return deps{}
 			case isQuotingStdlibParser(fn):
-				var m uint64
+				var m deps
 				for _, a := range x.Args {
-					m |= exprDepsWithFields(pass, ts, a)
+					m = m.or(exprDepsWithFields(pass, ts, a))
 				}
 				return m
 			}
 			if perRes, ok := callResultDeps(pass, ts, x); ok {
 				res := fn.Signature().Results()
-				var m uint64
+				var m deps
 				for i := 0; i < res.Len() && i < len(perRes); i++ {
 					if isErrorType(res.At(i).Type()) {
-						m |= perRes[i]
+						m = m.or(perRes[i])
 					}
 				}
 				return m
@@ -1827,10 +1933,10 @@ func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 		}
 		// Unknown/interface call: propagate only if an error argument passed
 		// into it is already unsafe (e.g. a wrapper callback).
-		var m uint64
+		var m deps
 		for _, a := range x.Args {
 			if isErrorType(pass.TypesInfo.TypeOf(a)) {
-				m |= errDeps(pass, ts, a)
+				m = m.or(errDeps(pass, ts, a))
 			}
 		}
 		return m
@@ -1841,25 +1947,25 @@ func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 	case *ast.TypeAssertExpr:
 		return errDeps(pass, ts, x.X)
 	case *ast.CompositeLit:
-		var m uint64
+		var m deps
 		for _, elt := range x.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				if isErrorType(pass.TypesInfo.TypeOf(kv.Value)) {
-					m |= errDeps(pass, ts, kv.Value)
+					m = m.or(errDeps(pass, ts, kv.Value))
 				} else {
-					m |= exprDeps(pass, ts, kv.Value)
+					m = m.or(exprDeps(pass, ts, kv.Value))
 				}
 			} else {
 				if isErrorType(pass.TypesInfo.TypeOf(elt)) {
-					m |= errDeps(pass, ts, elt)
+					m = m.or(errDeps(pass, ts, elt))
 				} else {
-					m |= exprDeps(pass, ts, elt)
+					m = m.or(exprDeps(pass, ts, elt))
 				}
 			}
 		}
 		return m
 	default:
-		return 0
+		return deps{}
 	}
 }
 
@@ -1880,11 +1986,11 @@ func isQuotingStdlibParser(fn *types.Func) bool {
 	return false
 }
 
-// exprDeps returns the bitmask of data taint (bitAlways) and enclosing
+// exprDeps returns the set of data taint (depAlways) and enclosing
 // function parameters/receiver that flow into e.
-func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
+func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) deps {
 	if e == nil || isConstant(pass, e) {
-		return 0
+		return deps{}
 	}
 	switch x := ast.Unparen(e).(type) {
 	case *ast.Ident:
@@ -1893,17 +1999,17 @@ func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 				return ts.errVars[v]
 			}
 			m := ts.vars[v]
-			if m == 0 && isDataType(v.Type()) {
-				m |= bitAlways
+			if m.empty() && isDataType(v.Type()) {
+				m = m.or(depAlways)
 			}
 			return m
 		}
-		return 0
+		return deps{}
 	case *ast.FuncLit:
 		return unionMask(ts.retTaint[x])
 	case *ast.SelectorExpr:
 		if isSafeFieldSelector(pass, x) {
-			return 0
+			return deps{}
 		}
 		if cl, ok := unwrapCompositeLit(x.X); ok && !isDataType(pass.TypesInfo.TypeOf(cl)) && isKeyedStructLit(pass, cl) {
 			for _, elt := range cl.Elts {
@@ -1913,24 +2019,24 @@ func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 					}
 				}
 			}
-			return 0
+			return deps{}
 		}
-		var m uint64
+		var m deps
 		if isTaintedFieldSelector(pass, x) {
-			m |= bitAlways
+			m = m.or(depAlways)
 		}
 		if fld, ok := pass.TypesInfo.Uses[x.Sel].(*types.Var); ok && fld.IsField() {
 			if rv := rootVar(pass, x.X); rv != nil {
-				m |= ts.fields[varField{rv, fld}]
+				m = m.or(ts.fields[varField{rv, fld}])
 			}
 		}
 		if t := pass.TypesInfo.TypeOf(x); t != nil && isDataType(t) {
-			m |= bitAlways
+			m = m.or(depAlways)
 		}
 		xDeps := exprDeps(pass, ts, x.X)
-		m |= xDeps & bitAlways
+		m = m.or(xDeps.and(depAlways))
 		if isValueParamType(pass.TypesInfo.TypeOf(x.X)) {
-			m |= xDeps &^ bitAlways
+			m = m.or(xDeps.without(depAlways))
 		}
 		return m
 	case *ast.CallExpr:
@@ -1938,39 +2044,39 @@ func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 			if len(x.Args) == 1 {
 				return exprDeps(pass, ts, x.Args[0])
 			}
-			return 0
+			return deps{}
 		}
 		if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok {
 			if b, ok := pass.TypesInfo.Uses[id].(*types.Builtin); ok {
 				switch b.Name() {
 				case "len", "cap", "make", "new", "delete", "clear", "close":
-					return 0
+					return deps{}
 				default:
-					var m uint64
+					var m deps
 					for _, a := range x.Args {
-						m |= exprDeps(pass, ts, a)
+						m = m.or(exprDeps(pass, ts, a))
 					}
 					return m
 				}
 			}
 		}
-		var m uint64
+		var m deps
 		if fl, ok := ast.Unparen(x.Fun).(*ast.FuncLit); ok {
-			m |= unionMask(ts.retTaint[fl])
+			m = m.or(unionMask(ts.retTaint[fl]))
 		}
 		if v := directVar(pass, x.Fun); v != nil {
 			for _, fl := range ts.funcLits[v] {
-				m |= unionMask(ts.retTaint[fl])
+				m = m.or(unionMask(ts.retTaint[fl]))
 			}
 		}
 		fn := callee(pass, x)
 		isIfaceCall := false
 		if fn != nil {
 			if isSafeCall(fn) {
-				return 0
+				return deps{}
 			}
 			if isTaintedMethodCall(fn) {
-				m |= bitAlways
+				m = m.or(depAlways)
 			}
 			if fn.Signature().Recv() != nil {
 				if _, ok := fn.Signature().Recv().Type().Underlying().(*types.Interface); ok && !isDataType(fn.Signature().Recv().Type()) && !isErrorType(fn.Signature().Recv().Type()) {
@@ -1979,41 +2085,41 @@ func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 			}
 			if perRes, ok := callResultDeps(pass, ts, x); ok {
 				for _, r := range perRes {
-					m |= r
+					m = m.or(r)
 				}
 				if t := pass.TypesInfo.TypeOf(x); t != nil && isDataType(t) {
-					m |= bitAlways
+					m = m.or(depAlways)
 				}
 				return m
 			}
 		}
 		if t := pass.TypesInfo.TypeOf(x); t != nil && isDataType(t) {
-			m |= bitAlways
+			m = m.or(depAlways)
 		}
 		if sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr); ok {
 			if id, ok := ast.Unparen(sel.X).(*ast.Ident); ok {
 				if _, isPkg := pass.TypesInfo.Uses[id].(*types.PkgName); !isPkg {
 					rDeps := exprDepsWithFields(pass, ts, sel.X)
-					m |= rDeps & bitAlways
+					m = m.or(rDeps.and(depAlways))
 					if isValueParamType(pass.TypesInfo.TypeOf(sel.X)) {
-						m |= rDeps &^ bitAlways
+						m = m.or(rDeps.without(depAlways))
 					}
 				}
 			} else {
 				rDeps := exprDepsWithFields(pass, ts, sel.X)
-				m |= rDeps & bitAlways
+				m = m.or(rDeps.and(depAlways))
 				if isValueParamType(pass.TypesInfo.TypeOf(sel.X)) {
-					m |= rDeps &^ bitAlways
+					m = m.or(rDeps.without(depAlways))
 				}
 			}
 		} else {
-			m |= exprDeps(pass, ts, x.Fun)
+			m = m.or(exprDeps(pass, ts, x.Fun))
 		}
 		for _, a := range x.Args {
 			aDeps := exprDepsWithFields(pass, ts, a)
-			m |= aDeps & bitAlways
+			m = m.or(aDeps.and(depAlways))
 			if !isIfaceCall && isValueParamType(pass.TypesInfo.TypeOf(a)) {
-				m |= aDeps &^ bitAlways
+				m = m.or(aDeps.without(depAlways))
 			}
 		}
 		return m
@@ -2022,36 +2128,36 @@ func exprDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) uint64 {
 	case *ast.StarExpr:
 		return exprDeps(pass, ts, x.X)
 	case *ast.BinaryExpr:
-		return exprDeps(pass, ts, x.X) | exprDeps(pass, ts, x.Y)
+		return exprDeps(pass, ts, x.X).or(exprDeps(pass, ts, x.Y))
 	case *ast.IndexExpr:
-		return exprDeps(pass, ts, x.X) | exprDeps(pass, ts, x.Index)
+		return exprDeps(pass, ts, x.X).or(exprDeps(pass, ts, x.Index))
 	case *ast.SliceExpr:
-		return exprDeps(pass, ts, x.X) |
-			exprDeps(pass, ts, x.Low) |
-			exprDeps(pass, ts, x.High) |
-			exprDeps(pass, ts, x.Max)
+		return exprDeps(pass, ts, x.X).
+			or(exprDeps(pass, ts, x.Low)).
+			or(exprDeps(pass, ts, x.High)).
+			or(exprDeps(pass, ts, x.Max))
 	case *ast.TypeAssertExpr:
 		m := exprDeps(pass, ts, x.X)
 		if isDataType(pass.TypesInfo.TypeOf(x)) {
-			m |= bitAlways
+			m = m.or(depAlways)
 		}
 		return m
 	case *ast.CompositeLit:
 		if isDataType(pass.TypesInfo.TypeOf(x)) {
-			return bitAlways
+			return depAlways
 		}
 		if isKeyedStructLit(pass, x) {
-			return 0
+			return deps{}
 		}
-		var m uint64
+		var m deps
 		for _, elt := range x.Elts {
-			m |= exprDeps(pass, ts, elt)
+			m = m.or(exprDeps(pass, ts, elt))
 		}
 		return m
 	case *ast.KeyValueExpr:
-		return exprDeps(pass, ts, x.Key) | exprDeps(pass, ts, x.Value)
+		return exprDeps(pass, ts, x.Key).or(exprDeps(pass, ts, x.Value))
 	default:
-		return 0
+		return deps{}
 	}
 }
 
@@ -2171,8 +2277,8 @@ func checkMessage(
 }
 
 // checkSafeCause reports any tainted data flowing into an error cause passed
-// to dberr.Internal, diskerr.Corrupted, diskerr.WriteFailed, (*halt.Halter).Stop,
-// or halt.Record.
+// to dberr.Internal, diskerr.Corrupted, diskerr.WriteFailed, diskerr.Defect,
+// (*halt.Halter).Stop, or halt.Record.
 func checkSafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr, report func(ast.Expr, string)) {
 	if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
 		if fn := callee(pass, call); fn != nil && fn.Pkg() != nil {
@@ -2196,7 +2302,7 @@ func checkSafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e as
 					checkSafeCause(pass, ts, curFn, a, report)
 				}
 				return
-			case isFunc(fn, diskerrPkg, "Corrupted") || isFunc(fn, diskerrPkg, "WriteFailed"):
+			case isFunc(fn, diskerrPkg, "Corrupted") || isFunc(fn, diskerrPkg, "WriteFailed") || isFunc(fn, diskerrPkg, "Defect"):
 				// Checked at the inner diskerr call site.
 				return
 			}

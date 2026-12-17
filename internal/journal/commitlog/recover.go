@@ -168,6 +168,7 @@ func (c *CommitLog) recoverSegment(path string, seq uint64, isFirst, isLast bool
 		start:  headerEnd,
 		end:    headerEnd,
 		shards: make(map[uint32]shardSpan),
+		reader: &segReader{},
 	}
 	torn := false
 	off := headerEnd

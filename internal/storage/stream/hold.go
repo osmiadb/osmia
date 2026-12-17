@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
 // Hold keeps on the disk the segment files that hold the events of a Store
@@ -44,7 +46,8 @@ type HeldFile struct {
 // Hold returns a hold of the files that hold the events of the Store that
 // are not deleted now, and those files, in the order of their paths. lsn is
 // the LSN of the owner now. The caller releases the hold.
-func (s *Store) Hold(lsn logentry.LSN) (*Hold, []HeldFile, error) {
+func (s *Store) Hold(lsn logentry.LSN) (_ *Hold, _ []HeldFile, err error) {
+	defer func() { s.reportIfBroken(err) }()
 	// The lock of the reclaims makes the Hold wait for a compaction that
 	// runs, so that a file of the Hold is not one that the compaction
 	// replaces.
@@ -93,30 +96,37 @@ func (h *Hold) Release() {
 // reads the file where it is now: the directory of a stream that a Delete
 // dropped moves when the owner appends to the ID of the stream again. It
 // fails after Close of the Store.
-func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (int, error) {
+func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (_ int, err error) {
+	s := h.s
+	defer func() { s.reportIfBroken(err) }()
 	file, err := h.open(f)
 	if err != nil {
 		return 0, err
 	}
-	n, err := file.ReadAt(p, off)
-	if cerr := file.Close(); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
-		err = cerr
+	n, err := file.File().ReadAt(p, off)
+	if cerr := closeRead(&file); cerr != nil {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		s.mu.Lock()
+		err = s.failCloseLocked(err, cerr)
+		s.mu.Unlock()
 	}
 	return n, err
 }
 
 // open opens the held file f under the lock, so that a move of its
 // directory does not run between the choice of its path and the open.
-func (h *Hold) open(f HeldFile) (vfs.File, error) {
+func (h *Hold) open(f HeldFile) (filepool.Handle[vfs.File], error) {
 	s := h.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
-		return nil, err
+		return filepool.Handle[vfs.File]{}, err
 	}
-	file, err := s.fs.Open(f.file.path)
+	file, err := s.files.Open(f.file.path)
 	if err != nil {
-		return nil, fmt.Errorf("open the held segment file %s: %w", f.file.path, err)
+		return filepool.Handle[vfs.File]{}, s.failLocked(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(err)))
 	}
 	return file, nil
 }

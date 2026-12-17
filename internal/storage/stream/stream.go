@@ -108,11 +108,14 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -147,6 +150,10 @@ type Options struct {
 	// breaks because a write, sync, removal, compaction, or read sees a disk
 	// error or corrupted data. It must not call the Store.
 	OnBroken func(err error)
+	// Files is the pool of the open files that the Store shares with the
+	// other stores of the node, for the reads of its segment files. A Store
+	// without one makes a pool of open_files_max files of its own.
+	Files *filepool.Pool
 }
 
 // StreamRoot is what the root of the durable state of the owner names of
@@ -192,6 +199,15 @@ type Store struct {
 	// the compaction that a Reclaim runs without mu. A method that holds it
 	// takes mu after it.
 	reclaiming sync.Mutex
+
+	// files opens the segment files for reading, by their paths. The Store
+	// evicts a file from it before it removes the file or moves its
+	// directory.
+	files *filepool.Group[vfs.File]
+	// closeFailed holds the first error of a close of a segment file that
+	// the Pool of files closed for another store. The next method breaks
+	// the Store with it.
+	closeFailed atomic.Pointer[error]
 
 	// gate drains in-flight disk mutations before a break fires breakRuns and
 	// prevents any disk-changing VFS call from reaching disk after a break.
@@ -345,6 +361,24 @@ func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*
 	if s.segmentSize > maxSegmentSize {
 		return nil, fmt.Errorf("open the stream store in %s: the segment size %d is more than %d", dir, s.segmentSize, int64(maxSegmentSize))
 	}
+	pool := opts.Files
+	if pool == nil {
+		pool = filepool.New(int(storagefixed.OpenFilesMax))
+	}
+	s.files = filepool.Attach(pool, fsys.Open, func(err error) {
+		err = diskerr.Corrupted(fmt.Errorf("close a segment file of the stream store in %s: %w", dir, err))
+		s.closeFailed.CompareAndSwap(nil, &err)
+	})
+	st, err := s.open(roots)
+	if err != nil {
+		return nil, errors.Join(err, s.files.Close())
+	}
+	return st, nil
+}
+
+// open reads the directory of s for Open.
+func (s *Store) open(roots map[uint64]StreamRoot) (*Store, error) {
+	fsys, dir := s.fs, s.dir
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, fmt.Errorf("open the stream store in %s: %w", dir, err)
 	}
@@ -453,10 +487,11 @@ func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, li
 	}
 	file := &segFile{path: path, gen: gen, size: info.Size()}
 	seg := &segment{first: first, end: limit, file: file}
-	f, err := s.fs.Open(path)
+	handle, err := s.files.Open(path)
 	if err != nil {
 		return nil, diskerr.Corrupted(err)
 	}
+	f := handle.File()
 	h, err := readSegmentHeader(f, file.size, gen)
 	if err == nil {
 		file.compacted = h.compacted
@@ -476,9 +511,7 @@ func (s *Store) loadSegment(id uint64, path string, first uint64, gen uint32, li
 			return nil
 		})
 	}
-	if cerr := closeRead(f); err == nil {
-		err = cerr
-	}
+	err = errors.Join(err, closeRead(&handle))
 	if err != nil {
 		return nil, fmt.Errorf("segment %s of stream %d: %w", path, id, err)
 	}
@@ -542,10 +575,15 @@ func (s *Store) Root(id uint64) (root StreamRoot, ok bool) {
 	return StreamRoot{End: st.end, Deleted: *st.deleted.Clone()}, true
 }
 
-// check returns the error that every method returns now, or nil.
+// check returns the error that every method returns now, or nil. It breaks
+// the Store with the failed close that closeFailed holds. The caller holds
+// mu.
 func (s *Store) check() error {
 	if s.closed {
 		return ErrClosed
+	}
+	if err := s.closeFailed.Load(); err != nil && s.broken == nil {
+		return s.failLocked(*err)
 	}
 	return s.broken
 }
@@ -625,6 +663,23 @@ func (s *Store) failLocked(err error) error {
 		s.broken = first
 	}
 	return s.broken
+}
+
+// failCloseLocked breaks the Store with cerr, the error of a close of a
+// segment file, when it is not nil, and returns err with the error that
+// broke the Store. The caller holds mu.
+func (s *Store) failCloseLocked(err, cerr error) error {
+	if cerr == nil {
+		return err
+	}
+	first := s.failLocked(cerr)
+	switch {
+	case err == nil:
+		return first
+	case errors.Is(err, first):
+		return err
+	}
+	return errors.Join(err, first)
 }
 
 // reportIfBroken calls OnBroken with the error that broke the Store, once,
@@ -723,6 +778,10 @@ func (s *Store) moveDropped(dir string) error {
 			continue
 		}
 		moved := dir + "." + formatNumber(uint64(d.dropLSN))
+		// The files of the new stream take the paths of these files.
+		if err := s.evictStream(d); err != nil {
+			return err
+		}
 		if err := s.gate.run(func() error { return s.fs.Rename(dir, moved) }); err != nil {
 			return err
 		}
@@ -813,7 +872,8 @@ func (s *Store) appendable(st *stream, next int64) (*segment, error) {
 // nothing. Delete changes no file: Reclaim removes and compacts the files
 // later. It fails, and changes nothing, when a range is not valid, or when
 // it deletes positions of a stream with no position.
-func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) error {
+func (s *Store) Delete(id uint64, lsn logentry.LSN, drop bool, ranges []logentry.StreamPosRange) (err error) {
+	defer func() { s.reportIfBroken(err) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
@@ -900,12 +960,12 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err er
 		if seg.live == 0 {
 			continue
 		}
-		f, err := s.fs.Open(seg.file.path)
+		h, err := s.files.Open(seg.file.path)
 		if err != nil {
 			return s.failLocked(diskerr.Corrupted(err))
 		}
 		fromFn := false
-		err = read(seg.first, seg.end, seg.file, f, false, func(pos uint64, event []byte) error {
+		err = read(seg.first, seg.end, seg.file, h.File(), false, func(pos uint64, event []byte) error {
 			if st.deleted.Contains(pos) {
 				return nil
 			}
@@ -915,14 +975,12 @@ func (s *Store) Scan(id uint64, fn func(pos uint64, event []byte) error) (err er
 			}
 			return nil
 		})
-		if cerr := closeRead(f); err == nil {
-			err = cerr
+		cerr := closeRead(&h)
+		if err != nil && !fromFn {
+			err = s.failLocked(err)
 		}
-		if err != nil {
-			if fromFn {
-				return err
-			}
-			return s.failLocked(err)
+		if err = s.failCloseLocked(err, cerr); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1004,13 +1062,22 @@ func (s *Store) Close() (err error) {
 	if s.closed {
 		return ErrClosed
 	}
-	err = s.broken
+	// check breaks the Store with a close that failed for another store.
+	err = s.check()
 	if err == nil {
 		if serr := s.sync(); serr != nil {
 			err = s.failLocked(fmt.Errorf("sync the stream store in %s: %w", s.dir, diskerr.WriteFailed(serr)))
 		}
 	}
 	s.closed = true
+	if cerr := s.files.Close(); cerr != nil {
+		err = s.failCloseLocked(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.dir, diskerr.Corrupted(cerr)))
+	}
+	// The Pool can close a file of the Store for another store after the
+	// check above, while the Store syncs.
+	if cerr := s.closeFailed.Load(); cerr != nil {
+		err = s.failCloseLocked(err, *cerr)
+	}
 	for _, st := range s.all() {
 		for _, seg := range st.segments {
 			if seg.w != nil {

@@ -575,7 +575,7 @@ metrics {
 metrics {
   name: "osmia_storage_open_files"
   type: METRIC_TYPE_GAUGE
-  description: "The number of the files that the storage engine has open"
+  description: "The number of the files that the node keeps open to read them: the data and value files of the storage engine, the .cpart files, and the stream segment files"
   nodes: METRIC_NODES_ALL
 }
 metrics {

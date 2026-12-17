@@ -13,12 +13,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -117,6 +119,15 @@ type Snapshot struct {
 	// closed is true after Close, and ended after an install into the
 	// Machine.
 	closed, ended bool
+	// disk opens the files on the disk that the reads of the snapshot
+	// read, by their paths, in the pool of the open files of the Machine.
+	// A file stays open for the next reads until the pool closes it for
+	// another file. The end and the Close of the snapshot close disk.
+	disk *filepool.Group[vfs.File]
+	// closeFailed holds the first error of a close of a file of disk that
+	// the pool made for another store. The end or the Close of the
+	// snapshot returns it.
+	closeFailed atomic.Pointer[error]
 }
 
 // snapshotSource is where the bytes of a file of a Snapshot are: data, the
@@ -141,8 +152,10 @@ func (s *Snapshot) LSN() logentry.LSN { return s.lsn }
 // caller must not change them.
 func (s *Snapshot) Files() []SnapshotFile { return s.files }
 
-// Open returns a reader of the bytes of the file at path. Each read opens
-// the file on the disk, so the reader needs no close.
+// Open returns a reader of the bytes of the file at path. The snapshot
+// keeps the files that its reads open in the pool of the open files of the
+// Machine, and closes them at its end or Close, so the reader needs no
+// close.
 func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
 	if err := s.usable(); err != nil {
 		return nil, fmt.Errorf("open the file %s of the snapshot at LSN %d: %w", path, s.lsn, err)
@@ -165,9 +178,10 @@ func (s *Snapshot) usable() error {
 	return nil
 }
 
-// snapshotReader reads the file path of s, whose bytes are at src. Each
-// ReadAt of a file on the disk opens and closes the file, so the reader
-// needs no close.
+// snapshotReader reads the file path of s, whose bytes are at src. A ReadAt
+// of a file on the disk takes it from the disk files of s, which opens it when
+// it is not open, and gives it back after the read, so the reader needs no
+// close.
 type snapshotReader struct {
 	s    *Snapshot
 	path string
@@ -187,24 +201,60 @@ func (r snapshotReader) ReadAt(p []byte, off int64) (int, error) {
 	case r.src.path == "":
 		return bytes.NewReader(r.src.data).ReadAt(p, off)
 	}
-	file, err := s.fsys.Open(r.src.path)
+	h, err := s.disk.Open(r.src.path)
 	if err != nil {
 		return 0, err
 	}
-	n, err := file.ReadAt(p, off)
-	if cerr := file.Close(); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
-		err = cerr
+	n, err := h.File().ReadAt(p, off)
+	if err != nil && !errors.Is(err, io.EOF) {
+		// The next read opens the file again. The file closes when the
+		// reads that use it end.
+		err = errors.Join(err, s.closeError(s.disk.Evict(r.src.path)))
+	}
+	if cerr := s.closeError(h.Release()); cerr != nil {
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		err = errors.Join(err, cerr)
 	}
 	return n, err
 }
 
-// end makes the reads of s fail, after the reads that run end. An install
-// into the Machine ends each snapshot of it before it changes the
-// directories of the layers.
-func (s *Snapshot) end() {
+// attach makes the reads of s open its files on the disk in pool.
+func (s *Snapshot) attach(pool *filepool.Pool) {
+	s.disk = filepool.Attach(pool, s.fsys.Open, func(err error) {
+		err = s.closeError(err)
+		s.closeFailed.CompareAndSwap(nil, &err)
+	})
+}
+
+// closeError returns err, the error of a close of a file of s, with the
+// snapshot that it is of, or nil when err is nil.
+func (s *Snapshot) closeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("close a file of the snapshot at LSN %d: %w", s.lsn, err)
+}
+
+// closeFiles closes the files of s, and returns the errors of their
+// closes. The caller holds mu, so no read uses them.
+func (s *Snapshot) closeFiles() error {
+	err := s.closeError(s.disk.Close())
+	if failed := s.closeFailed.Swap(nil); failed != nil {
+		err = errors.Join(err, *failed)
+	}
+	return err
+}
+
+// end makes the reads of s fail, after the reads that run end, and closes
+// its open files. An install into the Machine ends each snapshot of it
+// before it changes the directories of the layers.
+func (s *Snapshot) end() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ended = true
+	return s.closeFiles()
 }
 
 // Close lets go of the files of s. Then the layers can remove them. A
@@ -216,8 +266,9 @@ func (s *Snapshot) Close() error {
 		return nil
 	}
 	s.closed = true
+	err := s.closeFiles()
 	s.mu.Unlock()
-	err := s.tables.Release()
+	err = errors.Join(err, s.tables.Release())
 	s.cols.Close()
 	return errors.Join(err, s.views.release(func() {
 		s.views.forget(s)
@@ -292,6 +343,7 @@ func (m *Machine) takeSnapshot(tables *kv.DurableCopy, cols colpart.Snapshot, fi
 		}
 	}
 	s := &Snapshot{fsys: m.fsys, lsn: m.applied, tables: tables, hold: hold, cols: cols, views: m.views, sources: map[string]snapshotSource{}}
+	s.attach(m.files)
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, s.Close())
@@ -389,9 +441,9 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	if err := m.stage(src); err != nil {
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
-	m.views.endSnapshots()
+	endErr := m.views.endSnapshots()
 	m.views.drain()
-	err := m.tables.Close()
+	err := errors.Join(endErr, m.tables.Close())
 	if streams := m.streams.Load(); streams != nil {
 		err = errors.Join(err, streams.Close())
 	}

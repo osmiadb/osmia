@@ -38,6 +38,15 @@
 // files and the .cpart files that the owner does not name, and fails when a
 // file that it names does not exist.
 //
+// # Open files
+//
+// A Store reads its files through a Group of a filepool.Pool, which the
+// Store shares with the other stores of the node, so that the number of
+// the open files of the node has one bound. A file is open only while a
+// read uses it, or while the Pool keeps it. The Store evicts a file from
+// the Group before it removes the file, so no removed file stays open
+// after its last read.
+//
 // # Failures
 //
 // Each header, chunk, directory, and footer has a CRC-32C. A read that finds
@@ -64,7 +73,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -74,6 +82,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
 const (
@@ -95,6 +105,10 @@ type Options struct {
 	// TargetFileBytes is the bytes of a file after which a build starts the
 	// next file, or 0 for DefaultTargetFileBytes.
 	TargetFileBytes int64
+	// Files is the pool of the open files that the Store shares with the
+	// other stores of the node. A Store without one makes a pool of
+	// open_files_max files of its own.
+	Files *filepool.Pool
 }
 
 // LivePart names a .cpart file of a table that the owner of a Store holds.
@@ -126,6 +140,8 @@ type Store struct {
 	onFatalIO   func(error)
 	targetBytes int64
 	tmpSeq      atomic.Uint64
+	// files opens the .cpart files by their paths.
+	files *filepool.Group[vfs.File]
 
 	mu     sync.Mutex
 	parts  map[[sha256.Size]byte]*part
@@ -167,17 +183,26 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 	if s.targetBytes <= 0 {
 		s.targetBytes = DefaultTargetFileBytes
 	}
+	pool := opts.Files
+	if pool == nil {
+		pool = filepool.New(int(storagefixed.OpenFilesMax))
+	}
+	// A failed close of a file that the Pool closes for another store is a
+	// failed read of the disk. OnCorrupt takes no lock of the Store.
+	s.files = filepool.Attach(pool, fsys.Open, func(err error) {
+		_ = s.corrupt(diskerr.Corrupted(fmt.Errorf("close a .cpart file of the columnar store in %s: %w", dir, err)))
+	})
 	if err := makeDir(fsys, dir); err != nil {
-		return nil, s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err)))
+		return nil, s.closeAll(s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err))))
 	}
 	names, err := fsys.List(dir)
 	if err != nil {
-		return nil, s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: %w", dir, err)))
+		return nil, s.closeAll(s.corrupt(diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: %w", dir, err))))
 	}
 	want := map[[sha256.Size]byte]uint64{}
 	for _, lp := range live {
 		if t, ok := want[lp.Hash]; ok && t != lp.TableID {
-			return nil, fmt.Errorf("open the columnar store in %s: the file %s is named for the tables %d and %d", dir, fileName(lp.Hash), t, lp.TableID)
+			return nil, s.closeAll(fmt.Errorf("open the columnar store in %s: the file %s is named for the tables %d and %d", dir, fileName(lp.Hash), t, lp.TableID))
 		}
 		want[lp.Hash] = lp.TableID
 	}
@@ -195,15 +220,15 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 			if !ok {
 				break
 			}
-			p, err := openPart(fsys, path, h)
+			p, err := s.openPart(path, h)
 			if err != nil {
 				return nil, s.closeAll(s.corrupt(fmt.Errorf("open the columnar store in %s: %w", dir, err)))
 			}
 			if p.table != table {
 				err := diskerr.Corrupted(fmt.Errorf("open the columnar store in %s: the file %s holds the table %d, and is named for the table %d", dir, name, p.table, table))
-				return nil, s.closeAll(s.corrupt(errors.Join(err, p.f.Close())))
+				return nil, s.closeAll(s.corrupt(err))
 			}
-			p.s, p.live = s, true
+			p.live = true
 			s.parts[h] = p
 			s.addLive(table, p)
 			s.sizeBytes.Add(p.size)
@@ -242,14 +267,9 @@ func parseName(name string) ([sha256.Size]byte, bool) {
 	return h, true
 }
 
-// closeAll closes the files of the parts after Open failed, and returns err.
+// closeAll closes the files of the Store after Open failed, and returns err.
 func (s *Store) closeAll(err error) error {
-	for _, t := range s.tables {
-		for _, p := range t.parts {
-			err = errors.Join(err, p.f.Close())
-		}
-	}
-	return err
+	return errors.Join(err, s.files.Close())
 }
 
 // makeDir makes the directory dir and each parent that does not exist, and
@@ -396,13 +416,13 @@ func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
 	if err := syncDir(s.fs, s.dir); err != nil {
 		return s.fatal(fmt.Errorf("sync the columnar store in %s: %w", s.dir, diskerr.WriteFailed(err)))
 	}
-	opened, err := openPart(s.fs, name, info.Hash)
+	opened, err := s.openPart(name, info.Hash)
 	if err != nil {
 		return s.corrupt(err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p.f, p.h, p.rgs, p.info = opened.f, opened.h, opened.rgs, opened.info
+	p.h, p.rgs, p.info = opened.h, opened.rgs, opened.info
 	s.sizeBytes.Add(p.size)
 	s.pinnedBytes.Add(p.size)
 	return nil
@@ -427,10 +447,8 @@ func (s *Store) remove(p *part) error {
 	s.sizeBytes.Add(-p.size)
 	s.pinnedBytes.Add(-p.size)
 	var errs []error
-	if p.f != nil {
-		if err := p.f.Close(); err != nil {
-			errs = append(errs, err)
-		}
+	if err := s.files.Evict(p.name); err != nil {
+		errs = append(errs, err)
 	}
 	if err := s.fs.Remove(p.name); err != nil {
 		errs = append(errs, err)
@@ -464,7 +482,7 @@ func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
 	t := s.table(tableID)
 	for _, h := range add {
 		p, ok := s.parts[h]
-		if !ok || p.live || p.builds == 0 || p.table != tableID || p.f == nil {
+		if !ok || p.live || p.builds == 0 || p.table != tableID || p.h == nil {
 			return fmt.Errorf("install the .cpart file %s in the table %d: it is not a file that a build of the table returned", fileName(h), tableID)
 		}
 	}
@@ -538,7 +556,7 @@ func (s *Store) Part(hash [sha256.Size]byte) (colpart.PartView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.parts[hash]
-	if !ok || p.f == nil {
+	if !ok || p.h == nil {
 		return nil, false
 	}
 	return p, true
@@ -597,8 +615,9 @@ type projection []colpart.PartView
 // Parts returns the files.
 func (p projection) Parts() []colpart.PartView { return p }
 
-// Close closes the files of the Store. It does not remove a file, also not
-// at a later Close of a Snapshot.
+// Close closes the files of the Store: a file that a read uses closes when
+// the read ends, and no read opens a file after Close. It does not remove a
+// file, also not at a later Close of a Snapshot.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -606,24 +625,7 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	var errs []error
-	for _, p := range s.partsSorted() {
-		if p.f != nil {
-			errs = append(errs, p.f.Close())
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// partsSorted returns the parts of the Store in the order of their hashes.
-// The caller holds mu.
-func (s *Store) partsSorted() []*part {
-	keys := slices.SortedFunc(maps.Keys(s.parts), func(a, b [sha256.Size]byte) int { return bytes.Compare(a[:], b[:]) })
-	out := make([]*part, len(keys))
-	for i, k := range keys {
-		out[i] = s.parts[k]
-	}
-	return out
+	return s.files.Close()
 }
 
 // BuildSeal writes the rows that next gives into new .cpart files of the
@@ -689,7 +691,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 			break
 		}
 		p, ok := s.parts[h]
-		if !ok || p.table != tableID || p.f == nil {
+		if !ok || p.table != tableID || p.h == nil {
 			err = fmt.Errorf("rewrite the .cpart file %s of the table %d: the store does not hold it", fileName(h), tableID)
 			break
 		}

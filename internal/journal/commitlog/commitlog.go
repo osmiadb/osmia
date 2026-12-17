@@ -177,6 +177,65 @@ type segment struct {
 	end       int64
 	hasFrames bool
 	shards    map[uint32]shardSpan
+	// reader is the file of the segment open for reading, which every read
+	// of the segment shares. A copy of the segment shares it too.
+	reader *segReader
+}
+
+// segReader is the file of a segment open for reading. A read opens it
+// once, while it holds readMu for reading, and keeps it open for the next
+// reads, so that the reads of the entries open each segment once, and not
+// once for each wakeup. The removal of the segment and Close close it while
+// they hold readMu for writing, so no read uses it then.
+type segReader struct {
+	mu sync.Mutex
+	f  vfs.File
+	// removed says that the segment left the CommitLog, and closed that
+	// the CommitLog closed. Then no read opens the file again.
+	removed, closed bool
+}
+
+// readFile returns the file of seg open for reading, and opens it when it is
+// not open. The caller holds readMu for reading.
+func (c *CommitLog) readFile(seg *segment) (vfs.File, error) {
+	r := seg.reader
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.closed:
+		return nil, journal.ErrClosed
+	case r.removed:
+		return nil, &fs.PathError{Op: "open", Path: seg.path, Err: fs.ErrNotExist}
+	case r.f == nil:
+		f, err := c.fsys.Open(seg.path)
+		if err != nil {
+			return nil, err
+		}
+		r.f = f
+	}
+	return r.f, nil
+}
+
+// close closes the file of the segment, when a read opened it, and makes
+// the later reads fail: with journal.ErrClosed when closed is true, and as
+// reads of a removed file otherwise. The caller holds readMu for writing.
+func (r *segReader) close(path string, closed bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if closed {
+		r.closed = true
+	} else {
+		r.removed = true
+	}
+	if r.f == nil {
+		return nil
+	}
+	f := r.f
+	r.f = nil
+	if err := f.Close(); err != nil {
+		return corrupted(fmt.Errorf("close the CommitLog segment %s after reads: %w", path, err))
+	}
+	return nil
 }
 
 // group is one batch of entries written and fsynced together.
@@ -479,6 +538,14 @@ func (c *CommitLog) Close() error {
 			err = errors.Join(err, fmt.Errorf("close the last CommitLog segment: %w", cerr))
 		}
 	}
+	c.readMu.Lock()
+	c.mu.Lock()
+	segs := c.segments
+	c.mu.Unlock()
+	for _, seg := range segs {
+		err = errors.Join(err, seg.reader.close(seg.path, true))
+	}
+	c.readMu.Unlock()
 	if c.lock != nil {
 		if cerr := c.lock.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("unlock the CommitLog directory %s: %w", c.dir, cerr))
@@ -765,15 +832,14 @@ func (c *CommitLog) readShard(st *shardState, cur *cursor, next logentry.LSN) ([
 	if cur.path != seg.path {
 		*cur = cursor{path: seg.path, off: seg.start}
 	}
-	f, err := c.fsys.Open(seg.path)
+	f, err := c.readFile(seg)
+	if errors.Is(err, journal.ErrClosed) {
+		return nil, err
+	}
 	if err != nil {
 		return nil, corrupted(fmt.Errorf("read the entry of shard %q at LSN %d: %w", st.id, next, err))
 	}
-	entries, err := readShardFrames(f, cur, st.num, next, *seg)
-	if cerr := f.Close(); cerr != nil && err == nil {
-		err = corrupted(fmt.Errorf("close the CommitLog segment %s after a read: %w", seg.path, cerr))
-	}
-	return entries, err
+	return readShardFrames(f, cur, st.num, next, *seg)
 }
 
 // FrameEntry is one shard entry decoded from a physical CommitLog frame.
@@ -830,7 +896,7 @@ func (c *CommitLog) ScanFrames(ctx context.Context, fn func([]FrameEntry) error)
 	}
 	segs := make([]segment, len(c.segments))
 	for i, s := range c.segments {
-		segs[i] = segment{path: s.path, seq: s.seq, start: s.start, end: s.end}
+		segs[i] = segment{path: s.path, seq: s.seq, start: s.start, end: s.end, reader: s.reader}
 	}
 	shardIDs := make(map[uint32]string, len(c.shardsByNum))
 	targets := make(map[uint32]logentry.LSN, len(c.shardsByNum))
@@ -873,7 +939,10 @@ func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]s
 	c.readMu.RLock()
 	defer c.readMu.RUnlock()
 
-	f, err := c.fsys.Open(seg.path)
+	f, err := c.readFile(&seg)
+	if errors.Is(err, journal.ErrClosed) {
+		return nil, off, err
+	}
 	if err != nil {
 		return nil, off, corrupted(fmt.Errorf("open CommitLog segment %s for frame scan: %w", seg.path, err))
 	}
@@ -884,27 +953,22 @@ func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]s
 			return corrupted(fmt.Errorf("read the frame at offset %d of the CommitLog segment %s: %w", off, seg.path, err))
 		}
 		if err := readAt(f, header, off); err != nil {
-			_ = f.Close()
 			return nil, off, where(err)
 		}
 		h, err := decodeFrameHeader(header)
 		if err != nil {
-			_ = f.Close()
 			return nil, off, where(err)
 		}
 		size := h.size()
 		if off+size > seg.end {
-			_ = f.Close()
 			return nil, off, where(fmt.Errorf("the frame has %d bytes, and the committed frames of the segment end %d bytes after its start", size, seg.end-off))
 		}
 		buf := make([]byte, size)
 		if err := readAt(f, buf, off); err != nil {
-			_ = f.Close()
 			return nil, off, where(err)
 		}
 		_, entries, err := decodeFrame(buf)
 		if err != nil {
-			_ = f.Close()
 			return nil, off, where(err)
 		}
 		var frame []FrameEntry
@@ -914,7 +978,6 @@ func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]s
 			}
 			id, ok := shardIDs[e.shardNum]
 			if !ok {
-				_ = f.Close()
 				return nil, off, where(fmt.Errorf("frame entry references unknown shard number %d", e.shardNum))
 			}
 			frame = append(frame, FrameEntry{
@@ -928,9 +991,6 @@ func (c *CommitLog) readFrameBatch(seg segment, off int64, shardIDs map[uint32]s
 		}
 		off += size
 		read += size
-	}
-	if cerr := f.Close(); cerr != nil {
-		return nil, off, corrupted(fmt.Errorf("close the CommitLog segment %s after frame scan: %w", seg.path, cerr))
 	}
 	return frames, off, nil
 }
@@ -1139,7 +1199,13 @@ func (s *ShardLog) Checkpointed(lsn logentry.LSN) error {
 		seg := c.segments[0]
 		c.segments = slices.Clone(c.segments[1:])
 		c.mu.Unlock()
+		cerr := seg.reader.close(seg.path, false)
 		c.readMu.Unlock()
+		if cerr != nil {
+			c.unlockRemove()
+			c.fail(cerr)
+			return cerr
+		}
 
 		if err := c.fsys.Remove(seg.path); err != nil {
 			c.unlockRemove()
@@ -1408,7 +1474,15 @@ func (c *CommitLog) startSegment() (*segment, error) {
 		c.segments = slices.Clone(c.segments[1:])
 	}
 	c.mu.Unlock()
+	var cerr error
+	if dropEmpty != nil {
+		cerr = dropEmpty.reader.close(dropEmpty.path, false)
+	}
 	c.readMu.Unlock()
+	if cerr != nil {
+		c.unlockRemove()
+		return nil, cerr
+	}
 
 	if dropEmpty != nil {
 		if err := c.fsys.Remove(dropEmpty.path); err != nil {
@@ -1457,5 +1531,6 @@ func (c *CommitLog) createSegment(seq uint64, records []shardRecord) (*segment, 
 		start:  size,
 		end:    size,
 		shards: make(map[uint32]shardSpan),
+		reader: &segReader{},
 	}, f, nil
 }

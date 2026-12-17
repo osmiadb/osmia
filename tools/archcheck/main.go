@@ -491,15 +491,20 @@ var defaultRules = Rules{
 				"storage/kv",
 				"storage/stream",
 				"storage/columnar",
+				"storage/filepool",
 				"format/colpart",
 				"format/keyspace",
 				"format/keyspace/bitmap",
 				"format/logentry",
 			},
 		},
+		"storage/filepool": {
+			Responsibility: Storage,
+		},
 		"storage/kv": {
 			Responsibility: Storage,
 			MayUse: []string{
+				"storage/filepool",
 				"storage/kv/internal/base",
 				"storage/kv/internal/engine",
 				"storage/kv/internal/manifest",
@@ -540,6 +545,7 @@ var defaultRules = Rules{
 		"storage/kv/internal/engine": {
 			Responsibility: Storage,
 			MayUse: []string{
+				"storage/filepool",
 				"storage/kv/internal/base",
 				"storage/kv/internal/cache",
 				"storage/kv/internal/datafile",
@@ -579,6 +585,7 @@ var defaultRules = Rules{
 		"storage/stream": {
 			Responsibility: Storage,
 			MayUse: []string{
+				"storage/filepool",
 				"storage/internal",
 				"format/keyspace/bitmap",
 				"format/logentry",
@@ -587,6 +594,7 @@ var defaultRules = Rules{
 		"storage/columnar": {
 			Responsibility: Storage,
 			MayUse: []string{
+				"storage/filepool",
 				"storage/internal",
 				"format/colpart",
 			},

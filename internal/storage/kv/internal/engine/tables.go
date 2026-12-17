@@ -4,9 +4,10 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/valuefile"
 )
@@ -86,7 +87,7 @@ func (t *tables) forget(name base.FileName) {
 // files for each read, so that the file stays open only while a read uses
 // it, or while the cache keeps it.
 type openFile struct {
-	files *cache.Files
+	files *filepool.Group[*disk.Reader]
 	name  base.FileName
 	size  int64
 }
@@ -98,11 +99,11 @@ var (
 
 // ReadAt reads len(p) bytes from the offset off.
 func (f *openFile) ReadAt(p []byte, off int64) error {
-	h, err := f.files.Open(f.name)
+	h, err := f.files.Open(f.name.String())
 	if err != nil {
 		return err
 	}
-	err = h.Reader().ReadAt(p, off)
+	err = h.File().ReadAt(p, off)
 	if rerr := h.Release(); rerr != nil && !errors.Is(err, rerr) {
 		err = errors.Join(err, rerr)
 	}

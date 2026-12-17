@@ -1,5 +1,5 @@
 // Package cache keeps blocks of the files of the storage engine in memory,
-// and keeps files open, each within a fixed bound.
+// within a fixed bound.
 //
 // # Blocks
 //
@@ -59,24 +59,7 @@
 // The choice depends only on the order of the calls of Get and Release. It
 // does not depend on the order of a map, on time, or on random numbers.
 //
-// # Open files
-//
-// FilePool bounds the total number of open files across attached stores in one
-// LRU list, and Files keeps the open files of one attached store through its
-// disk.FS. Open returns an open file, and opens it once, however many readers
-// ask for it at the same time. When more files are open across the pool than
-// the limit, the pool closes the least recently used files that no reader uses,
-// closing each file through its owning store. A file that a reader uses stays
-// open, also above the limit. A reader of an open file calls Release when it
-// no longer reads it. Many readers read one open file at the same time.
-//
-// Evict closes the file of a name in a store, so that a removed file does not
-// keep its space on the disk. When a reader uses the file, it closes on the
-// last Release. Files.Close closes and detaches only that store's files.
-//
 // # Metrics
 //
-// Cache.Bytes is the count of the bytes in the cache, FilePool.Count is the
-// total number of open files across the pool, and Files.Count is the number of
-// open files of one store. The caller reports them.
+// Cache.Bytes is the count of the bytes in the cache. The caller reports it.
 package cache

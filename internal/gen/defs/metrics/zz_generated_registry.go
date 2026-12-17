@@ -2420,7 +2420,7 @@ type OsmiaStorageOpenFilesMetric struct {
 // RegisterOsmiaStorageOpenFiles registers the gauge osmia_storage_open_files in r.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaStorageOpenFiles() (*OsmiaStorageOpenFilesMetric, error) {
-	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_storage_open_files", Help: "The number of the files that the storage engine has open"}, nil)
+	v := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "osmia_storage_open_files", Help: "The number of the files that the node keeps open to read them: the data and value files of the storage engine, the .cpart files, and the stream segment files"}, nil)
 	if err := r.reg.Register(v); err != nil {
 		return nil, err
 	}
@@ -2435,7 +2435,7 @@ func (m *OsmiaStorageOpenFilesMetric) Set(n float64) { m.v.WithLabelValues().Set
 // When f fails, r cannot collect the metric.
 // It fails when r has the metric already.
 func (r *Registry) RegisterOsmiaStorageOpenFilesFunc(f func() (float64, error)) error {
-	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_storage_open_files", "The number of the files that the storage engine has open", nil, nil), typ: prometheus.GaugeValue, f: f})
+	return r.reg.Register(funcCollector{desc: prometheus.NewDesc("osmia_storage_open_files", "The number of the files that the node keeps open to read them: the data and value files of the storage engine, the .cpart files, and the stream segment files", nil, nil), typ: prometheus.GaugeValue, f: f})
 }
 
 // OsmiaStorageDeletedDataOldestAgeSecondsMetric is the gauge osmia_storage_deleted_data_oldest_age_seconds in a Registry.

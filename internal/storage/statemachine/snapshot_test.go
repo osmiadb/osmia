@@ -7,12 +7,15 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
@@ -460,5 +463,104 @@ func TestTheHookOfAnInstallRunsBeforeTheInstalledStateIsPublished(t *testing.T) 
 	}
 	if lsn, err := dst.Views().Applied(); err != nil || lsn != snap.LSN() {
 		t.Errorf("after the install, Applied = %d, %v, want %d", lsn, err, snap.LSN())
+	}
+}
+
+// TestASnapshotOpensEachFileOnce takes a snapshot and reads each of its files
+// in small steps, many more than its files. The reads open no file: the
+// snapshot keeps open each file on the disk that it opened for its
+// checksum, and closes the files at its Close. The test runs no background
+// step, and waits for the flushes of the KV Store before the reads, so that
+// no background work opens a file during the reads.
+func TestASnapshotOpensEachFileOnce(t *testing.T) {
+	fsys := newFDFS()
+	ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}, StreamSegmentSize: smallSegments})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	h := sourceHistory()
+	applyAll(t, m, h[:len(h)-1]...)
+	applyEntry(t, m, h[len(h)-1], 5)
+	snap, err := m.TakeSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The stage of the KV flushes runs on its own goroutine, and the flush
+	// of TakeSnapshot can leave a pass of it that reads the files of the
+	// KV Store. The test waits for the stage with the tasks paused, so that
+	// no step replaces a file of the snapshot.
+	ex.Pause(background.Autonomous)
+	ex.Pause(background.Maintenance)
+	ex.RunUntilQuiet()
+	// The KV Store can keep its files open too: the Close of the snapshot
+	// closes the one that the snapshot opened.
+	disk := map[string]int{}
+	for _, f := range snap.Files() {
+		if path := "state/" + f.Path; strings.HasSuffix(path, ".data") || strings.HasSuffix(path, ".value") || strings.HasSuffix(path, ".cpart") {
+			disk[path] = fsys.openOf(path)
+		}
+	}
+	if len(disk) == 0 {
+		t.Fatal("the snapshot reads no data file, value file, or .cpart file")
+	}
+	before, reads := fsys.openCalls(), 0
+	for _, f := range snap.Files() {
+		r, err := snap.Open(f.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+		buf := make([]byte, 7)
+		for off := int64(0); off < f.Size; off += int64(len(buf)) {
+			n, err := r.ReadAt(buf, off)
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("read %s at %d: %v", f.Path, off, err)
+			}
+			h.Write(buf[:n])
+			reads++
+		}
+		if h.Sum32() != f.CRC32C {
+			t.Fatalf("the file %s reads with the CRC-32C %08x, want %08x", f.Path, h.Sum32(), f.CRC32C)
+		}
+	}
+	if opens := fsys.openCalls() - before; opens != 0 || reads <= 10*len(snap.Files()) {
+		t.Fatalf("%d reads of a snapshot of %d files opened %d files, want none", reads, len(snap.Files()), opens)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for path, n := range disk {
+		if got := fsys.openOf(path); got != n-1 {
+			t.Errorf("the file %s has %d open files after the Close of the snapshot, and had %d before", path, got, n)
+		}
+	}
+}
+
+// TestTheCloseOfASnapshotReturnsAFailedCloseOfAFile reads a file of a
+// snapshot, so that the snapshot keeps it open, and fails its close. The
+// Close of the snapshot returns the error of the close.
+func TestTheCloseOfASnapshotReturnsAFailedCloseOfAFile(t *testing.T) {
+	fsys := newFDFS()
+	m, _ := buildSource(t, fsys)
+	snap, err := m.TakeSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys.setFailClose(true)
+	err = snap.Close()
+	fsys.setFailClose(false)
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Close of the snapshot = %v, want the error of the close of a file", err)
 	}
 }

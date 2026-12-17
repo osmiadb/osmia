@@ -271,7 +271,7 @@ func TestSQLHelpShowsPaginationFlags(t *testing.T) {
 				t.Errorf("osmia sql %s wrote stderr %q, want empty", flag, stderr.String())
 			}
 			out := stdout.String()
-			for _, want := range []string{"-c", "-f", "--page-size", "--page-token", "--addr", "--tenant", "--format"} {
+			for _, want := range []string{"-c", "-f", "--page-size", "--page-token", "-p, --param", "--addr", "--tenant", "--format"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("osmia sql %s output missing %q:\n%s", flag, want, out)
 				}

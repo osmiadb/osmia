@@ -83,6 +83,11 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // SqlStep messages on the open Transaction stream inside BEGIN. A statement
 // whose shape takes no pagination with any ORDER BY runs without it.
 //
+// The session sends with each statement the named parameters that it names,
+// in the params of the request: Query, the SqlStep of ExecuteTx and of the
+// Transaction stream, StartJob, ControlJob, and Control. ExecuteCatalogTx
+// and Extend take no parameter.
+//
 // The session writes the results to out, and the errors of the input rows
 // that ON ROW ERROR SKIP skipped to errOut. Such errors do not fail the
 // statement, so they leave an open transaction open.
@@ -93,6 +98,7 @@ type session struct {
 	pageToken    string
 	hasPageToken bool
 	pager        pagerFunc
+	params       params
 	out          resultWriter
 	errOut       io.Writer
 	tx           transaction
@@ -304,13 +310,13 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.commitCatalog(ctx, "", []string{sql})
 	case c.Sends(statements.RpcStartJob):
-		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken})
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Params: s.paramsOf(sql), Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken})
 		if err != nil {
 			return &statementError{err: rpcError("", err, sql)}
 		}
 		return s.out.done("START JOB " + resp.GetJobId())
 	case c.Sends(statements.RpcControlJob):
-		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken}); err != nil {
+		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Params: s.paramsOf(sql), Tenant: s.opts.tenant, FenceToken: s.opts.fenceToken}); err != nil {
 			return &statementError{err: rpcError("", err, sql)}
 		}
 		return s.out.done(parsed.Statement.Kind().Name())
@@ -323,7 +329,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 			s.hasPageToken = false
 			return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
 		}
-		res, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql})
+		res, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql, Params: s.paramsOf(sql)})
 		if err != nil {
 			return &statementError{err: rpcError("", err, sql)}
 		}
@@ -685,6 +691,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 		Action: &osmiav1.TransactionRequest_Execute{
 			Execute: &osmiav1.SqlStep{
 				Sql:       sql,
+				Params:    s.paramsOf(sql),
 				PageSize:  pageSize,
 				PageToken: pageToken,
 			},
@@ -715,6 +722,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
 	stream, err := s.db.Query(ctx, &osmiav1.QueryRequest{
 		Sql:        sql,
+		Params:     s.paramsOf(sql),
 		Tenant:     s.opts.tenant,
 		PageSize:   pageSize,
 		PageToken:  pageToken,
@@ -768,7 +776,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 
 func (s *session) execute(ctx context.Context, sql string, pageSize uint32, pageToken string) error {
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
-		Steps:      []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
+		Steps:      []*osmiav1.SqlStep{{Sql: sql, Params: s.paramsOf(sql), PageSize: pageSize, PageToken: pageToken}},
 		Tenant:     s.opts.tenant,
 		FenceToken: s.opts.fenceToken,
 	})

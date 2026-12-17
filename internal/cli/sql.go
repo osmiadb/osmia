@@ -41,11 +41,14 @@ func (s *session) prompt(continued bool) string {
 func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	var command, file, pageSizeRaw, pageToken string
 	var hasCommand, hasFile, hasPageSize, hasPageToken bool
+	var paramArgs []string
 	own := []commandFlag{
 		{name: "-c", value: &command, set: &hasCommand},
 		{name: "-f", value: &file, set: &hasFile},
 		{name: "--page-size", value: &pageSizeRaw, set: &hasPageSize},
 		{name: "--page-token", value: &pageToken, set: &hasPageToken},
+		{name: "-p", list: &paramArgs},
+		{name: "--param", list: &paramArgs},
 	}
 	opts, _, err := parseRemote(clidefs.CommandSql, args, own, sys.LookupEnv, sys.StdoutTerminal)
 	if errors.Is(err, errHelp) {
@@ -68,6 +71,10 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if err == nil && hasPageToken && interactive {
 		err = usagef("--page-token cannot be used in interactive mode")
 	}
+	var ps params
+	if err == nil {
+		ps, err = parseParamFlags(paramArgs)
+	}
 	if err != nil {
 		return fail(sys, sqlName, err)
 	}
@@ -81,6 +88,7 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 			opts:     opts,
 			pageSize: pageSize,
 			pager:    newPager(in, sys.Stderr),
+			params:   ps,
 			out:      newResultWriter(opts.format, sys.Stdout),
 			errOut:   sys.Stderr,
 		}
@@ -109,6 +117,9 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 	if hasPageToken && len(statements) != 1 {
 		return fail(sys, sqlName, usagef("--page-token requires exactly 1 statement, got %d", len(statements)))
 	}
+	if unused := unusedParams(ps, statements); len(unused) > 0 {
+		return fail(sys, sqlName, usagef("no statement names these parameters of -p or --param: $%s; give only the parameters that the statements name", strings.Join(unused, ", $")))
+	}
 
 	db, closeIdle := newDatabaseClient(opts.addr)
 	defer closeIdle()
@@ -118,6 +129,7 @@ func runSQL(ctx context.Context, args []string, sys IO) clidefs.ExitCode {
 		pageSize:     pageSize,
 		pageToken:    pageToken,
 		hasPageToken: hasPageToken,
+		params:       ps,
 		out:          newResultWriter(opts.format, sys.Stdout),
 		errOut:       sys.Stderr,
 	}
@@ -147,6 +159,8 @@ func writeSQLHelp(w io.Writer) error {
 	b.WriteString("  -f <file>             Run SQL statements from the given file and exit\n")
 	b.WriteString("  --page-size <n>       Paginate SELECT and EXPLAIN SELECT with at most n rows per page\n")
 	b.WriteString("  --page-token <token>  Start a single non-interactive statement at the given page token (requires --page-size)\n")
+	b.WriteString("  -p, --param <name>=<expr>\n")
+	b.WriteString("                        Set the named parameter $<name> to the constant <expr>; repeatable\n")
 	b.WriteString("  --help, -h            Show this help message\n")
 	writeCommonOptions(&b, clidefs.CommandSql)
 	_, err := io.WriteString(w, b.String())
@@ -189,8 +203,9 @@ func rolledBack(s *session) error {
 
 // runInteractive reads statements from the terminal, and runs each one when
 // its ';' arrives. A failed statement does not end the run: in a
-// transaction, it leaves the transaction aborted. At the end of the input,
-// it rolls back the open transaction.
+// transaction, it leaves the transaction aborted. A line that begins with
+// '\' between two statements is a command of osmia sql, as runCommand says.
+// At the end of the input, it rolls back the open transaction.
 func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) clidefs.ExitCode {
 	var pending string
 	for {
@@ -198,24 +213,19 @@ func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) c
 			return endInteractive(s, sys, err)
 		}
 		line, rerr := in.ReadString('\n')
-		pending += line
-		statements, rest := syntax.SplitScript(pending)
-		pending = rest
+		var statements []string
+		if syntax.Blank(pending) && isCommand(line) {
+			pending = ""
+			if err := report(s, sys, s.runCommand(line)); err != nil {
+				return endInteractive(s, sys, err)
+			}
+		} else {
+			pending += line
+			statements, pending = syntax.SplitScript(pending)
+		}
 		for _, sql := range statements {
-			if err := s.run(ctx, sql); err != nil {
-				if _, ok := errors.AsType[*statementError](err); !ok {
-					return endInteractive(s, sys, err)
-				}
-				if e, _ := errors.AsType[*statementError](err); e.aborted {
-					if s.aborted() {
-						err = errors.Join(err, errors.New("the transaction is aborted, and the session sends no statement until ROLLBACK or COMMIT"))
-					} else {
-						err = errors.Join(err, errors.New("the transaction was rolled back"))
-					}
-				}
-				if _, werr := fmt.Fprintf(sys.Stderr, "%s: %v\n", sqlName, err); werr != nil {
-					return endInteractive(s, sys, werr)
-				}
+			if err := report(s, sys, s.run(ctx, sql)); err != nil {
+				return endInteractive(s, sys, err)
 			}
 		}
 		if rerr != nil {
@@ -225,6 +235,29 @@ func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) c
 			return endInteractive(s, sys, nil)
 		}
 	}
+}
+
+// report writes err, the failure of a statement or a command of the
+// interactive mode, to the standard error, and returns nil. It returns err
+// when the failure ends the session, and the error of the write when it
+// fails.
+func report(s *session, sys IO, err error) error {
+	if err == nil {
+		return nil
+	}
+	e, ok := errors.AsType[*statementError](err)
+	if !ok {
+		return err
+	}
+	if e.aborted {
+		if s.aborted() {
+			err = errors.Join(err, errors.New("the transaction is aborted, and the session sends no statement until ROLLBACK or COMMIT"))
+		} else {
+			err = errors.Join(err, errors.New("the transaction was rolled back"))
+		}
+	}
+	_, werr := fmt.Fprintf(sys.Stderr, "%s: %v\n", sqlName, err)
+	return werr
 }
 
 func pagerPrompt(hasNext, hasPrev bool) string {

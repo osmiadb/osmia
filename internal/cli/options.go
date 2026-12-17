@@ -49,11 +49,14 @@ type remoteOptions struct {
 
 // commandFlag is a flag that one command takes, besides the common options.
 // It has no environment variable. A boolean flag takes no value after it: it
-// is "true" alone, and takes another value only after "=".
+// is "true" alone, and takes another value only after "=". A flag with list
+// can be given more than once, and each value goes at the end of list. Two
+// flags can share one list.
 type commandFlag struct {
 	name    string // with the leading "-" or "--"
 	value   *string
 	set     *bool
+	list    *[]string
 	boolean bool
 }
 
@@ -87,7 +90,7 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		}
 		name, value, hasValue := strings.Cut(arg, "=")
 		if f := findFlag(own, name); f != nil {
-			if *f.set {
+			if f.list == nil && *f.set {
 				return remoteOptions{}, nil, usagef("the flag %s is given more than once", f.name)
 			}
 			switch {
@@ -103,6 +106,10 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 				}
 				i++
 				value = args[i]
+			}
+			if f.list != nil {
+				*f.list = append(*f.list, value)
+				continue
 			}
 			*f.value, *f.set = value, true
 			continue

@@ -258,6 +258,12 @@ func TestSQLRefusesAnErrorInTheArguments(t *testing.T) {
 		"an address with a host":        {args: []string{"--addr", "10.0.0.1:7600"}},
 		"an address":                    {args: []string{"--addr", "nowhere"}},
 		"-c with no value":              {args: []string{"-c"}},
+		"-p without =":                  {args: []string{"-p", "a"}},
+		"-p with $":                     {args: []string{"-p", "$a=1"}},
+		"-p with a name twice":          {args: []string{"-p", "a=1", "--param", "a=2"}},
+		"-p with a function":            {args: []string{"-p", "a=now()"}},
+		"-p with a column":              {args: []string{"-p", "a=id"}},
+		"-p that no statement names":    {args: []string{"-p", "a=1"}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -499,4 +505,104 @@ func TestSQLNamesATenantByItsIDAlone(t *testing.T) {
 		}
 	}
 	sqlCLI(t, s, "", "--tenant", "org:123", "-c", "SELECT id FROM members").wantExit(t, 0)
+}
+
+// The values of -p and --param for each type of a column, and NULL.
+var cliParams = []struct{ column, typ, value string }{
+	{"b", "BOOL", "TRUE"},
+	{"i", "INT64", "-9223372036854775808"},
+	{"u", "UINT64", "CAST(42 AS UINT64)"},
+	{"f", "FLOAT64", "1.5e0"},
+	{"d", "DECIMAL(10, 2)", "12.50"},
+	{"s", "STRING", "'a;b'"},
+	{"bs", "BYTES", "X'00ff'"},
+	{"uid", "UUID", "UUID '0190a3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b'"},
+	{"ts", "TIMESTAMP", "TIMESTAMP '2026-01-15T00:00:01.5Z'"},
+	{"dt", "DATE", "DATE '2026-01-15'"},
+	{"iv", "INTERVAL", "INTERVAL '90 minutes'"},
+	{"j", "JSON", `JSON '{"a": [1, null]}'`},
+	{"a", "Array(INT64)", "ARRAY[1, 2]"},
+	{"st", "Struct(x INT64, y STRING)", "STRUCT(1 AS x, 'y' AS y)"},
+	{"m", "Map(STRING, INT64)", "MAP['k' => 1]"},
+	{"n", "Nullable(STRING)", "NULL"},
+}
+
+// -p and --param give each statement the value of a constant, as the
+// literal gives it to the statement. A parameter that no -p gives is
+// omitted. The value has the type of its form and not of the column, so 42
+// for a UINT64 column fails with TYPE_MISMATCH, and CAST(42 AS UINT64) does
+// not.
+func TestSQLTakesNamedParameters(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	var cols, names, literals, params []string
+	var args []string
+	for _, p := range cliParams {
+		cols = append(cols, p.column+" "+p.typ)
+		names = append(names, p.column)
+		literals = append(literals, p.value)
+		params = append(params, "$"+p.column)
+		args = append(args, "-p", p.column+"="+p.value)
+	}
+	sqlCLI(t, s, "", "-c", "CREATE TABLE pv (k INT64, "+strings.Join(cols, ", ")+", PRIMARY KEY (k))").wantExit(t, 0)
+	insert := "INSERT INTO pv (k, " + strings.Join(names, ", ") + ") VALUES "
+	sqlCLI(t, s, "", "-c", insert+"(1, "+strings.Join(literals, ", ")+")").wantExit(t, 0)
+	sqlCLI(t, s, "", append(args, "-c", insert+"(2, "+strings.Join(params, ", ")+")")...).wantExit(t, 0)
+	r := sqlCLI(t, s, "", "--format", "json", "-c", "SELECT "+strings.Join(names, ", ")+" FROM pv ORDER BY k")
+	r.wantExit(t, 0)
+	rows := slices.Collect(strings.Lines(r.stdout))
+	if len(rows) != 2 || rows[0] != rows[1] {
+		t.Fatalf("the row of the parameters is not the row of the literals:\n%s", r.stdout)
+	}
+
+	keys := func(args ...string) []any {
+		t.Helper()
+		r := sqlCLI(t, s, "", append([]string{"--format", "json"}, args...)...)
+		r.wantExit(t, 0)
+		var ks []any
+		for _, rec := range r.jsonRecords(t) {
+			ks = append(ks, rec["k"])
+		}
+		return ks
+	}
+	optional := "SELECT k FROM pv WHERE OPTIONAL (k = $k) ORDER BY k"
+	if got, want := keys("-c", optional), []any{1.0, 2.0}; !slices.Equal(got, want) {
+		t.Errorf("without -p, the rows are %v, want %v", got, want)
+	}
+	if got, want := keys("-p", "k=2", "-c", optional), []any{2.0}; !slices.Equal(got, want) {
+		t.Errorf("with -p k=2, the rows are %v, want %v", got, want)
+	}
+	if got, want := keys("-p", "u=CAST(42 AS UINT64)", "-c", "SELECT k FROM pv WHERE u = $u ORDER BY k"), []any{1.0, 2.0}; !slices.Equal(got, want) {
+		t.Errorf("with -p u=CAST(42 AS UINT64), the rows are %v, want %v", got, want)
+	}
+	for _, sql := range []string{"SELECT k FROM pv WHERE u = $u", "UPDATE pv SET u = $u WHERE k = 1"} {
+		r := sqlCLI(t, s, "", "-p", "u=42", "-c", sql)
+		r.wantExit(t, 1)
+		if !strings.Contains(r.stderr, "TYPE_MISMATCH") {
+			t.Errorf("%s with -p u=42 wrote %q, want TYPE_MISMATCH", sql, r.stderr)
+		}
+	}
+}
+
+// Each statement gets only the parameters that it names, in each RPC that
+// sends it, so that the server does not refuse a parameter that the
+// statement does not name. A statement that does not parse reaches the
+// server, which fails it with SQL_SYNTAX, also when a parameter of -p is
+// named by no statement.
+func TestSQLSendsEachStatementItsParameters(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", cliSetUp).wantExit(t, 0)
+	r := sqlCLI(t, s, "", "-p", "a=1", "--param", "b='z'", "--format", "json", "-c",
+		"SELECT owner FROM accounts WHERE id = $a; UPDATE accounts SET owner = $b WHERE id = 2; "+
+			"BEGIN; SELECT owner FROM accounts WHERE owner = $b; DELETE FROM accounts WHERE id = $a; COMMIT")
+	r.wantExit(t, 0)
+	if got, want := ownerRecords(t, r), []any{"a;b", "z"}; !slices.Equal(got, want) {
+		t.Errorf("the owners are %v, want %v\nstdout:\n%s", got, want, r.stdout)
+	}
+	syntaxError := sqlCLI(t, s, "", "-p", "a=1", "-p", "unused=2", "-c", "SELEC $a")
+	syntaxError.wantExit(t, 1)
+	if !strings.Contains(syntaxError.stderr, "SQL_SYNTAX") {
+		t.Errorf("a statement that does not parse wrote %q, want SQL_SYNTAX", syntaxError.stderr)
+	}
 }

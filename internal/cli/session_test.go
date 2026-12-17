@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -32,8 +33,23 @@ type recordingDB struct {
 
 	mu    sync.Mutex
 	calls []string
+	// params holds the params of each request or step that has some, in
+	// the order of the calls.
+	params []map[string]*osmiav1.Value
 	// controlCount is the count of each response of Control.
 	controlCount uint64
+}
+
+// withParams returns the record of a call with the params ps, which names
+// the parameters after the call when ps has some, and keeps ps.
+func (d *recordingDB) withParams(call string, ps map[string]*osmiav1.Value) string {
+	if len(ps) == 0 {
+		return call
+	}
+	d.mu.Lock()
+	d.params = append(d.params, ps)
+	d.mu.Unlock()
+	return call + " $" + strings.Join(slices.Sorted(maps.Keys(ps)), ",$")
 }
 
 func (d *recordingDB) record(call string) {
@@ -55,14 +71,14 @@ func withTenant(rpc string, tn *osmiav1.TenantKey, fence string) string {
 }
 
 func (d *recordingDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
-	d.record(withTenant("Query", req.GetTenant(), req.GetFenceToken()) + ":" + req.GetSql())
+	d.record(d.withParams(withTenant("Query", req.GetTenant(), req.GetFenceToken())+":"+req.GetSql(), req.GetParams()))
 	return stream.Send(&osmiav1.QueryResponse{})
 }
 
 func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	sqls := make([]string, len(req.GetSteps()))
 	for i, st := range req.GetSteps() {
-		sqls[i] = st.GetSql()
+		sqls[i] = d.withParams(st.GetSql(), st.GetParams())
 	}
 	d.record(withTenant("ExecuteTx", req.GetTenant(), req.GetFenceToken()) + ":" + strings.Join(sqls, " | "))
 	results := make([]*osmiav1.StepResult, len(sqls))
@@ -100,7 +116,7 @@ func stepResultOf(sql string) *osmiav1.StepResult {
 func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
 	sqls := make([]string, len(req.GetStatements()))
 	for i, st := range req.GetStatements() {
-		sqls[i] = st.GetSql()
+		sqls[i] = d.withParams(st.GetSql(), st.GetParams())
 		if strings.Contains(sqls[i], "FAIL") {
 			ce := connect.NewError(connect.CodeInvalidArgument, "the statement fails")
 			info := &errdetails.ErrorInfo{Reason: reasons.InvalidRequest.Reason(), Metadata: map[string]string{
@@ -118,12 +134,12 @@ func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCa
 }
 
 func (d *recordingDB) StartJob(_ context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
-	d.record(withTenant("StartJob", req.GetTenant(), req.GetFenceToken()) + ":" + req.GetSql())
+	d.record(d.withParams(withTenant("StartJob", req.GetTenant(), req.GetFenceToken())+":"+req.GetSql(), req.GetParams()))
 	return &osmiav1.StartJobResponse{JobId: "j"}, nil
 }
 
 func (d *recordingDB) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
-	d.record(withTenant("ControlJob", req.GetTenant(), req.GetFenceToken()) + ":" + req.GetSql())
+	d.record(d.withParams(withTenant("ControlJob", req.GetTenant(), req.GetFenceToken())+":"+req.GetSql(), req.GetParams()))
 	return &osmiav1.ControlJobResponse{}, nil
 }
 
@@ -137,7 +153,7 @@ func (d *recordingDB) Extend(_ context.Context, req *osmiav1.ExtendRequest) (*os
 }
 
 func (d *recordingDB) Control(_ context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
-	d.record("Control:" + req.GetSql())
+	d.record(d.withParams("Control:"+req.GetSql(), req.GetParams()))
 	return &osmiav1.ControlResponse{Count: d.controlCount, Changed: d.controlCount > 0}, nil
 }
 
@@ -168,7 +184,7 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			}
 		case *osmiav1.TransactionRequest_Execute:
 			sql := a.Execute.GetSql()
-			d.record("Transaction:" + sql)
+			d.record(d.withParams("Transaction:"+sql, a.Execute.GetParams()))
 			if p, perr := syntax.Parse(sql); perr == nil && !p.Statement.Kind().Class().Sends(statements.RpcTransaction) {
 				ce := connect.NewError(connect.CodeInvalidArgument, "Transaction cannot send "+p.Statement.Kind().Name())
 				if det, derr := connectproto.NewErrorDetail(&errdetails.ErrorInfo{Reason: reasons.InvalidRequest.Reason()}); derr == nil {

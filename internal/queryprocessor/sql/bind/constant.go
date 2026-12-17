@@ -1,0 +1,106 @@
+package bind
+
+import (
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// Constant returns the value of the constant expression e, and its type, as
+// a statement reads e where its place expects no type. So 1 is an INT64,
+// 1.5 a DECIMAL(2, 1), and '2026-01-15' a STRING. A constant is one of
+// these:
+//
+//   - NULL, TRUE, FALSE, a number with or without a unary '-', a string, a
+//     bytes literal, or a typed literal, such as DATE '2026-01-15'.
+//   - CAST(<constant> AS <type>), where the type is a scalar type of the DB,
+//     such as UINT64 or DECIMAL(10, 2), and not a named type, an Array, a
+//     Struct, a Map, or a Nullable.
+//   - ARRAY[...], STRUCT(...), or MAP[...] of constants.
+//
+// Any other expression, such as a column, a parameter, a function, an
+// operator, or a query, fails with INVALID_REQUEST, and the error gives the
+// offset of the first part of e that is not a constant. A constant whose
+// value the statement would refuse fails as the statement does.
+func Constant(e syntax.Expr) (types.Value, types.Type, error) {
+	if err := checkConstant(e); err != nil {
+		return types.Value{}, types.Type{}, err
+	}
+	b := &binder{}
+	x, err := b.compile(e, &scope{})
+	if err != nil {
+		return types.Value{}, types.Type{}, err
+	}
+	v, err := x.Eval(nil, &Env{Work: unbounded{}})
+	if err != nil {
+		return types.Value{}, types.Type{}, err
+	}
+	return v, x.Type(), nil
+}
+
+// unbounded is the Work of the evaluation of a constant. The text of the
+// constant bounds its work, so nothing stops it.
+type unbounded struct{}
+
+func (unbounded) Pass(int) error { return nil }
+
+// checkConstant returns the INVALID_REQUEST error of the first part of e
+// that is not a constant, as Constant says, or nil.
+func checkConstant(e syntax.Expr) error {
+	switch e := e.(type) {
+	case *syntax.Literal, *syntax.TypedLiteral:
+		return nil
+	case *syntax.Unary:
+		if _, ok := negativeNumber(e); ok {
+			return nil
+		}
+		return notConstant(e.At, "an operator")
+	case *syntax.Cast:
+		if e.Type.Kind < syntax.TypeBool || e.Type.Kind > syntax.TypeJSON {
+			return notConstant(e.Type.At, "a CAST to a type that is not a scalar type of the DB")
+		}
+		return checkConstant(e.X)
+	case *syntax.ArrayLit:
+		return checkConstants(e.Elems)
+	case *syntax.StructLit:
+		for _, f := range e.Fields {
+			if err := checkConstant(f.X); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *syntax.MapLit:
+		if err := checkConstants(e.Keys); err != nil {
+			return err
+		}
+		return checkConstants(e.Values)
+	case *syntax.ColumnRef:
+		return notConstant(e.Pos(), "a column")
+	case *syntax.Param:
+		return notConstant(e.At, "a parameter")
+	case *syntax.Call:
+		return notConstant(e.Pos(), "a function")
+	case *syntax.Subquery, *syntax.Exists, *syntax.ArrayQuery:
+		return notConstant(e.Pos(), "a query")
+	}
+	return notConstant(e.Pos(), "an operator")
+}
+
+func checkConstants(es []syntax.Expr) error {
+	for _, e := range es {
+		if err := checkConstant(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// notConstant returns the INVALID_REQUEST error of a part of an expression
+// at the offset at that is not a constant. what says what the part is.
+func notConstant(at int, what string) error {
+	//msgcheck:allow what is a constant of the callers, and the offset is a number
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the expression at the offset %d is %s, which is not a constant; a constant is NULL, a boolean, a number, a string, a bytes literal, a typed literal, CAST of a constant to a scalar type, or ARRAY[...], STRUCT(...), or MAP[...] of constants", at, what))
+}

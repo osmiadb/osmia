@@ -309,3 +309,23 @@ func (l *lexer) operator() token {
 
 func isDigit(c byte) bool  { return '0' <= c && c <= '9' }
 func isLetter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+
+// ScanParamNames returns the names of the parameters '$<name>' of text, each
+// once, in the order of their first occurrences. It reads the tokens of text
+// and does not parse it, so it also reads a text that does not parse. At text
+// that begins no token, such as a string literal that does not close, it
+// stops, and returns the names before it.
+func ScanParamNames(text string) []string {
+	l := lexer{src: text}
+	var names []string
+	seen := map[string]bool{}
+	skipped(func() {
+		for t := l.next(); t.kind != tEOF; t = l.next() {
+			if t.kind == tParam && !seen[t.text] {
+				seen[t.text] = true
+				names = append(names, t.text)
+			}
+		}
+	})
+	return names
+}

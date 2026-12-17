@@ -241,6 +241,15 @@ type In struct {
 	Query *Query
 }
 
+// Tuple is (<expression>, <expression>, ...), two or more expressions in
+// parentheses. At is the offset of '('. The parser reads a tuple wherever an
+// expression in parentheses can be; the binder takes it only on the left of
+// [NOT] IN and as an element of the list of such an IN.
+type Tuple struct {
+	At    int
+	Elems []Expr
+}
+
 // Like is X [NOT] LIKE Pattern [ESCAPE Escape]. At is the offset of LIKE, or
 // of NOT before it.
 type Like struct {
@@ -374,6 +383,9 @@ func (n *In) Pos() int { return n.X.Pos() }
 // Pos returns the offset of the operand.
 func (n *Like) Pos() int { return n.X.Pos() }
 
+// Pos returns the offset of '('.
+func (n *Tuple) Pos() int { return n.At }
+
 // Pos returns the offset of CASE.
 func (n *Case) Pos() int { return n.At }
 
@@ -416,6 +428,7 @@ func (*IsNull) expr()       {}
 func (*Between) expr()      {}
 func (*In) expr()           {}
 func (*Like) expr()         {}
+func (*Tuple) expr()        {}
 func (*Case) expr()         {}
 func (*Cast) expr()         {}
 func (*Call) expr()         {}

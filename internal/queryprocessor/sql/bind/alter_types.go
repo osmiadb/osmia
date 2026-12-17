@@ -552,6 +552,8 @@ func eachExpr(e syntax.Expr, fn func(syntax.Expr)) {
 		parts = []syntax.Expr{e.X, e.Low, e.High}
 	case *syntax.In:
 		parts = append([]syntax.Expr{e.X}, e.List...)
+	case *syntax.Tuple:
+		parts = e.Elems
 	case *syntax.Like:
 		parts = []syntax.Expr{e.X, e.Pattern, e.Escape}
 	case *syntax.Case:

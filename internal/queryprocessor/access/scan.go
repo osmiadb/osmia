@@ -62,11 +62,19 @@ type Interval struct {
 // Within, when it is not nil, holds intervals of the column in the order of
 // their values, and a value meets the conditions only in one of them. It
 // narrows only a column without a condition of equality.
+//
+// Tuples, when it is not nil, holds the tuples of a condition of equality
+// on the column and the columns of the key after it, each tuple of
+// len(Tuples[0]) values, in the order of the key: the column and those
+// columns together take the values of one of the tuples, and no NULL. The
+// elements of the Range for those other columns hold no condition, and
+// Tuples holds at least one tuple.
 type Column struct {
 	// Equal holds the values of each condition of equality on the column.
 	Equal        [][]types.Value
 	Lower, Upper []scanplan.Bound[types.Value]
 	Within       []Interval
+	Tuples       [][]types.Value
 }
 
 // keyLayout is the way that the keys that a scan reads hold the values of
@@ -162,7 +170,9 @@ func (k rowKeys) between(vs []types.Value, lower, upper []scanplan.Bound[types.V
 // The values of each column of the key that meet the conditions of the
 // column do not depend on the columns before it, so ranges takes them once
 // for each column, and makes the ranges one by one, as the product of the
-// values of the columns. It passes each value through the account acct.
+// values of the columns. The columns of a condition of tuples take the
+// values of each of its tuples together, as one factor of the product. It
+// passes each value through the account acct.
 //
 // A value can be a value that no key holds: a DECIMAL with more digits
 // after the point than the scale of its column, or with an integer part too
@@ -194,14 +204,26 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 	if n := lay.width(); len(r.Columns) > n {
 		return fmt.Errorf("the ranges of the rows of the table %d have conditions on %d columns, and the key %+v has %d columns", t.Def.ID, len(r.Columns), r.Key, n)
 	}
-	// lists holds the values of each column with a condition of equality,
-	// and bounds is the column after them with bounds alone, or -1. first
-	// holds the first value of each list: the values of the columns before
-	// a column, for its keys.
-	var lists [][]types.Value
+	// groups holds the values of each column with a condition of equality,
+	// and of the columns of a tuple together: each element of a group holds
+	// the values of its columns. bounds is the column after them with bounds
+	// alone, or -1. first holds the first values of each group: the values
+	// of the columns before a column, for its keys.
+	var groups [][][]types.Value
 	var first []types.Value
 	bounds := -1
-	for i, c := range r.Columns {
+	for i := 0; i < len(r.Columns); {
+		c := r.Columns[i]
+		if c.Tuples != nil {
+			rows, err := tuplesMeeting(lay, first, i, c.Tuples, acct)
+			if err != nil || len(rows) == 0 {
+				return err
+			}
+			groups = append(groups, rows)
+			first = append(first, rows[0]...)
+			i += len(rows[0])
+			continue
+		}
 		if len(c.Equal) == 0 {
 			bounds = i
 			break
@@ -227,21 +249,27 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 				return err
 			}
 		}
-		lists = append(lists, values)
+		group := make([][]types.Value, len(values))
+		for j := range values {
+			group[j] = values[j : j+1 : j+1]
+		}
+		groups = append(groups, group)
 		first = append(first, values[0])
+		i++
 	}
-	// at holds the position of the value of each column in its list, for
+	// at holds the position of the values of each group in the group, for
 	// the range that comes next.
-	at := make([]int, len(lists))
-	vs := make([]types.Value, len(lists))
+	at := make([]int, len(groups))
+	vs := make([]types.Value, 0, len(first))
 	if reverse {
-		for i, list := range lists {
-			at[i] = len(list) - 1
+		for i, g := range groups {
+			at[i] = len(g) - 1
 		}
 	}
 	for {
-		for i, list := range lists {
-			vs[i] = list[at[i]]
+		vs = vs[:0]
+		for i, g := range groups {
+			vs = append(vs, g[at[i]]...)
 		}
 		if bounds >= 0 && r.Columns[bounds].Within != nil {
 			if err := r.Columns[bounds].within(lay, vs, bounds, reverse, fn); err != nil {
@@ -272,7 +300,7 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 				if at[i]--; at[i] >= 0 {
 					break
 				}
-				at[i] = len(lists[i]) - 1
+				at[i] = len(groups[i]) - 1
 			}
 			if i < 0 {
 				return nil
@@ -280,7 +308,7 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 		} else {
 			i := len(at) - 1
 			for ; i >= 0; i-- {
-				if at[i]++; at[i] < len(lists[i]) {
+				if at[i]++; at[i] < len(groups[i]) {
 					break
 				}
 				at[i] = 0
@@ -290,6 +318,57 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 			}
 		}
 	}
+}
+
+// tuplesMeeting returns the tuples of tuples whose values the columns of
+// lay from the column i on take, after the values vs of the columns before
+// them: the tuples whose values a key holds, each once, in the order of the
+// keys. It passes each tuple through acct.
+func tuplesMeeting(lay keyLayout, vs []types.Value, i int, tuples [][]types.Value, acct *account.Statement) ([][]types.Value, error) {
+	w := len(tuples[0])
+	if n := lay.width(); i+w > n {
+		return nil, fmt.Errorf("a condition of tuples of %d values on the column %d of a key of %d columns", w, i, n)
+	}
+	typs := make([]types.Type, w)
+	for j := range typs {
+		typ, err := lay.column(i + j)
+		if err != nil {
+			return nil, err
+		}
+		typs[j] = typ
+	}
+	type keyed struct {
+		key   []byte
+		tuple []types.Value
+	}
+	out := make([]keyed, 0, len(tuples))
+	for _, tuple := range tuples {
+		held := true
+		for j, v := range tuple {
+			if v.IsNull() || !keyHolds(typs[j], v) {
+				held = false
+				break
+			}
+		}
+		if !held {
+			continue
+		}
+		s, err := lay.span(append(vs[:len(vs):len(vs)], tuple...))
+		if err != nil {
+			return nil, err
+		}
+		if err := acct.Pass(len(s.Start)); err != nil {
+			return nil, err
+		}
+		out = append(out, keyed{s.Start, tuple})
+	}
+	slices.SortFunc(out, func(a, b keyed) int { return bytes.Compare(a.key, b.key) })
+	out = slices.CompactFunc(out, func(a, b keyed) bool { return bytes.Equal(a.key, b.key) })
+	rows := make([][]types.Value, len(out))
+	for j, o := range out {
+		rows[j] = o.tuple
+	}
+	return rows, nil
 }
 
 // within calls fn with the keys of lay whose first columns have the values

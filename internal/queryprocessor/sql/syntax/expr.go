@@ -435,6 +435,12 @@ func (p *parser) primary() Expr {
 			return &Subquery{At: t.pos, Query: q}
 		}
 		x := p.expr()
+		if p.peek().kind == tComma {
+			p.advance()
+			tuple := &Tuple{At: t.pos, Elems: append([]Expr{x}, p.exprList()...)}
+			p.expect(tRParen)
+			return tuple
+		}
 		p.expect(tRParen)
 		return x
 	case tKeyword:

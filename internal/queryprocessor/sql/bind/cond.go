@@ -352,8 +352,12 @@ func (b *binder) compileBetween(e *syntax.Between, sc *scope) (*Expr, error) {
 // else UNKNOWN when X = a value is UNKNOWN, and FALSE otherwise. NOT IN is
 // its negation. It evaluates X once, and each value of the list. IN
 // without NOT has the form FormIn, with the operands X and the values. The
-// check of IN with a subquery is compileInQuery.
+// check of IN with a subquery is compileInQuery, and of IN with a tuple on
+// its left compileTupleIn.
 func (b *binder) compileIn(e *syntax.In, sc *scope) (*Expr, error) {
+	if _, ok := e.X.(*syntax.Tuple); ok {
+		return b.compileTupleIn(e, sc)
+	}
 	if e.Query != nil {
 		return b.compileInQuery(e, sc)
 	}

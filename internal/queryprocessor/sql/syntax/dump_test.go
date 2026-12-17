@@ -108,6 +108,12 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, e)
 		}
 		list(not(n.Not, "in"), items...)
+	case *Tuple:
+		items := []any{}
+		for _, e := range n.Elems {
+			items = append(items, e)
+		}
+		list("tuple", items...)
 	case *Like:
 		if n.Escape != nil {
 			list(not(n.Not, "like"), n.X, n.Pattern, n.Escape)

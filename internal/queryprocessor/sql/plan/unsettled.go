@@ -140,7 +140,8 @@ func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 				out = append(out, KeySet{Array: x.Args[0]})
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIsNull, bind.FormBetween,
-			bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional:
+			bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional,
+			bind.FormTupleIn, bind.FormTupleInQuery:
 		}
 	}
 	return out

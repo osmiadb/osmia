@@ -143,6 +143,13 @@ func rangeReadsRow(r Range, reads func(*bind.Expr) bool) bool {
 				return true
 			}
 		}
+		if c.Tuple != nil {
+			for _, xs := range c.Tuple.List {
+				if slices.ContainsFunc(xs, reads) {
+					return true
+				}
+			}
+		}
 		for _, b := range append(slices.Clip(c.Lower), c.Upper...) {
 			if reads(b.Value) {
 				return true

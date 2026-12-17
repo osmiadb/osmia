@@ -49,7 +49,26 @@ func init() { register((*run).scanRows) }
 func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *account.Statement, buf *rangeBuffer) (r access.Range, ok bool, err error) {
 	r.Key = pr.Key
 	buf.columns = buf.columns[:0]
-	for _, c := range pr.Columns {
+columns:
+	for i := 0; i < len(pr.Columns); i++ {
+		c := pr.Columns[i]
+		if c.Tuple != nil {
+			rows, ok, err := tupleValues(c.Tuple, left, env, acct)
+			switch {
+			case err != nil:
+				return access.Range{}, false, err
+			case !ok:
+				break columns
+			case len(rows) == 0:
+				return access.Range{}, false, nil
+			}
+			buf.columns = append(buf.columns, access.Column{Tuples: rows})
+			for range len(c.Tuple.Order) - 1 {
+				buf.columns = append(buf.columns, access.Column{})
+			}
+			i += len(c.Tuple.Order) - 1
+			continue
+		}
 		var col access.Column
 		first := len(buf.equal)
 		for _, xs := range c.Equal {
@@ -140,6 +159,60 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 		r.Columns = buf.columns
 	}
 	return r, true, nil
+}
+
+// tupleValues returns the tuples of the condition te for the row left, in
+// the environment env, with their values in the order of the columns of the
+// key: the tuples of its list, or of the rows of its query, that hold no
+// NULL, as a NULL equals no value. ok is false when the evaluation of a
+// tuple of the list, or the run of the query, fails: the condition then
+// narrows nothing. It counts more than one tuple in the account that acct
+// gives.
+func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func() *account.Statement) (rows [][]types.Value, ok bool, err error) {
+	keyOrder := func(vs []types.Value) []types.Value {
+		out := make([]types.Value, len(te.Order))
+		for j, at := range te.Order {
+			out[j] = vs[at]
+		}
+		return out
+	}
+	if te.Query != nil {
+		vs, err := te.Query.Values(env)
+		if err != nil {
+			return nil, false, nil
+		}
+		for _, v := range vs {
+			rows = append(rows, keyOrder(v.Fields()))
+		}
+	} else {
+	list:
+		for _, xs := range te.List {
+			vs := make([]types.Value, len(xs))
+			for j, x := range xs {
+				v, err := x.Eval(left, env)
+				if err != nil {
+					return nil, false, nil
+				}
+				vs[j] = v
+			}
+			for _, v := range vs {
+				if v.IsNull() {
+					continue list
+				}
+			}
+			rows = append(rows, keyOrder(vs))
+		}
+	}
+	if len(rows) > 1 {
+		size := 0
+		for _, r := range rows {
+			size += account.ValuesMemorySize(r)
+		}
+		if err := acct().Hold(size); err != nil {
+			return nil, false, err
+		}
+	}
+	return rows, true, nil
 }
 
 // equalValues returns the values of a condition of equality for the row

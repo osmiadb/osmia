@@ -74,6 +74,13 @@ const (
 	// FormOptional is OPTIONAL (Args[0]): the condition of the OPTIONAL
 	// item Optional - 1, which a run that omits the item does not evaluate.
 	FormOptional
+	// FormTupleIn is (Args[0], ...) IN (Tuples[0], ...), with a tuple on the
+	// left, a list of tuples, and without NOT. Each element of Tuples holds
+	// as many expressions as Args.
+	FormTupleIn
+	// FormTupleInQuery is (Args[0], ...) IN (Query), with a tuple on the
+	// left, a subquery of as many columns, and without NOT.
+	FormTupleInQuery
 )
 
 // Expr is an expression after bind. It holds no value of a parameter: Eval
@@ -115,9 +122,12 @@ type Expr struct {
 	// Optional is 1 + the index of the OPTIONAL item of the form
 	// FormOptional, and 0 for another form.
 	Optional int
-	// Query is the subquery of the form FormInQuery, of a subquery that gives
-	// one value, and of ARRAY(<query>), and nil otherwise. Of these, only the
-	// form FormInQuery evaluates an operand, Args[0], besides the subquery.
+	// Tuples holds the tuples of the list of the form FormTupleIn.
+	Tuples [][]*Expr
+	// Query is the subquery of the forms FormInQuery and FormTupleInQuery,
+	// of a subquery that gives one value, and of ARRAY(<query>), and nil
+	// otherwise. Of these, only the forms FormInQuery and FormTupleInQuery
+	// evaluate operands, Args, besides the subquery.
 	Query *Subquery
 	// name is the default output column name of the expression (for a column,
 	// a simple '.' chain, or a multi-field projection a.b.(...)), or "".
@@ -351,6 +361,8 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 		return b.compileBetween(e, sc)
 	case *syntax.In:
 		return b.compileIn(e, sc)
+	case *syntax.Tuple:
+		return nil, tupleOutOfPlace(e)
 	case *syntax.Like:
 		return b.compileLike(e, sc)
 	case *syntax.Case:

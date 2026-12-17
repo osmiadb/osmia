@@ -309,6 +309,22 @@ type Column struct {
 	// SingleEq is true when at least one top-level '=' comparison narrows this
 	// column.
 	SingleEq bool
+	// Tuple is a condition of equality on this column and the columns of
+	// the key after it, (<columns>) IN (...), or nil. Its columns are the
+	// next len(Tuple.Order) columns of the key, from this one: the elements
+	// of Range.Columns for the others hold their own conditions, which the
+	// ranges of the tuple leave out.
+	Tuple *TupleEq
+}
+
+// TupleEq is a condition (<columns>) IN (...) on columns of a key: the
+// tuples of its list, or the expression of the form bind.FormTupleInQuery
+// whose query gives them. Order holds, for each of its columns in the
+// order of the key, the place of the value of the column in a tuple.
+type TupleEq struct {
+	Order []int
+	List  [][]*bind.Expr
+	Query *bind.Expr
 }
 
 // keyOrder returns the columns of the table in whose order a non-bitmap scan s

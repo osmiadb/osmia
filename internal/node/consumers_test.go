@@ -311,7 +311,7 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		views := sh.machine.Views()
 		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
-			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: n.consumerSource(sh),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
 		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {

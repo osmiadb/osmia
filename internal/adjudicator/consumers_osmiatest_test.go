@@ -516,7 +516,7 @@ func TestTheWalkingSchedulerModelInvariantsHold(t *testing.T) {
 }
 
 // When the State Machine has applied only up to the LSN that ReadChunk and
-// ReadRange ask for, a walking scheduler still waits for the latest stream
+// ReadState ask for, a walking scheduler still waits for the latest stream
 // and consumer writes before scanning loose tenant and pending ranges, and
 // replays timer windows across immediate NAK redeliveries. The test lowers
 // the budget of the schedulers, so that 150 tenants take them over it.
@@ -562,24 +562,9 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 		at := applyTo(from)
 		return bytes.Clone(kv[string(key)]), at, nil
 	}
-	readSpan := func(_ context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
-		at := applyTo(from)
-		var ks []string
-		for k := range kv {
-			if k >= string(lower) && k < string(upper) {
-				ks = append(ks, k)
-			}
-		}
-		slices.Sort(ks)
-		out := make([]commitrequest.KeyValue, 0, min(len(ks), limit))
-		for _, k := range ks[:min(len(ks), limit)] {
-			out = append(out, commitrequest.KeyValue{Key: []byte(k), Value: bytes.Clone(kv[k])})
-		}
-		return out, at, nil
-	}
 	e := &consumerEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: clk}, set: set, ready: map[uint64]int{}}
 	e.a = Start(Config{
-		Journal: j, Clock: clk, ReadChunk: readPoint, ReadRange: readSpan,
+		Journal: j, Clock: clk, ReadChunk: readPoint, ReadState: lazyState(applyTo, kv),
 		Consumers:             func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
 		MaxConsumerSchedBytes: 4096,
 	})
@@ -649,21 +634,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 			at := applyTo2(from)
 			return bytes.Clone(kv2[string(key)]), at, nil
 		},
-		ReadRange: func(_ context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
-			at := applyTo2(from)
-			var ks []string
-			for k := range kv2 {
-				if k >= string(lower) && k < string(upper) {
-					ks = append(ks, k)
-				}
-			}
-			slices.Sort(ks)
-			out := make([]commitrequest.KeyValue, 0, min(len(ks), limit))
-			for _, k := range ks[:min(len(ks), limit)] {
-				out = append(out, commitrequest.KeyValue{Key: []byte(k), Value: bytes.Clone(kv2[k])})
-			}
-			return out, at, nil
-		},
+		ReadState: lazyState(applyTo2, kv2),
 		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e2.set, nil },
 	})
 	for i := range 5 {
@@ -676,6 +647,42 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	}
 	e2.checkConsumer(t, c2)
 }
+
+// lazyState returns a reader of the state kv that applies the entries up to
+// the LSN that a read asks for with apply, which returns the LSN of the
+// state.
+func lazyState(apply func(to logentry.LSN) logentry.LSN, kv map[string][]byte) commitrequest.ReadState {
+	return func(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
+		return lazyRead{kv: kv, at: apply(from)}, nil
+	}
+}
+
+// lazyRead is a read of the state of lazyState.
+type lazyRead struct {
+	kv map[string][]byte
+	at logentry.LSN
+}
+
+func (r lazyRead) LSN() logentry.LSN { return r.at }
+
+func (r lazyRead) Get(key []byte) ([]byte, error) { return bytes.Clone(r.kv[string(key)]), nil }
+
+func (r lazyRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	var ks []string
+	for k := range r.kv {
+		if k >= string(lower) && k < string(upper) {
+			ks = append(ks, k)
+		}
+	}
+	slices.Sort(ks)
+	out := make([]commitrequest.KeyValue, 0, min(len(ks), limit))
+	for _, k := range ks[:min(len(ks), limit)] {
+		out = append(out, commitrequest.KeyValue{Key: []byte(k), Value: bytes.Clone(r.kv[k])})
+	}
+	return out, nil
+}
+
+func (r lazyRead) Close() error { return nil }
 
 // The defect consumer_delivers_while_paused makes a paused Consumer deliver
 // the events that wait, and the check of the pause finds it.

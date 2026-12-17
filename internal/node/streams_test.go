@@ -575,9 +575,10 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 	}
 }
 
-// The reader of ranges of the Adjudicator reads the first keys of a range,
-// at most its limit, from a state at the LSN that it asks for or after it.
-func TestReadRangeReadsTheFirstKeysOfARange(t *testing.T) {
+// The reader of the state of the Adjudicator reads the keys and the first
+// keys of ranges, at most their limits, from one state at the LSN that it
+// asks for or after it.
+func TestReadStateReadsOneState(t *testing.T) {
 	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
 	if err != nil {
 		t.Fatal(err)
@@ -587,18 +588,31 @@ func TestReadRangeReadsTheFirstKeysOfARange(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	apply := func(lsn logentry.LSN, mutations ...logentry.Mutation) {
+		t.Helper()
+		data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(int64(lsn), 0), Mutations: mutations})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Apply(lsn, data); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var mutations []logentry.Mutation
 	for _, k := range []string{"a", "b", "c", "d"} {
 		mutations = append(mutations, logentry.TablePut{Key: []byte(k), Value: []byte("v" + k)})
 	}
-	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: time.Unix(1, 0), Mutations: mutations})
+	mutations = append(mutations, logentry.TablePut{Key: []byte("e"), Value: []byte{}})
+	apply(1, mutations...)
+	read := stateReader(m.Views())
+	r, err := read(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Apply(1, data); err != nil {
-		t.Fatal(err)
+	apply(2, logentry.TableDelete{Key: []byte("a")})
+	if r.LSN() != 1 {
+		t.Errorf("the read is of the state at %d, want 1", r.LSN())
 	}
-	read := readRange(m.Views())
 	for _, c := range []struct {
 		lower, upper string
 		limit        int
@@ -609,19 +623,32 @@ func TestReadRangeReadsTheFirstKeysOfARange(t *testing.T) {
 		{"a", "z", 0, "[]"},
 		{"x", "z", 3, "[]"},
 	} {
-		kvs, at, err := read(t.Context(), []byte(c.lower), []byte(c.upper), c.limit, 1)
-		var got []string
+		kvs, err := r.Scan([]byte(c.lower), []byte(c.upper), c.limit)
+		got := []string{}
 		for _, kv := range kvs {
 			got = append(got, string(kv.Key)+"="+string(kv.Value))
 		}
-		if err != nil || at != 1 || fmt.Sprint(got) != c.want {
-			t.Errorf("readRange(%q, %q, %d) = %v at %d, %v, want %s at 1", c.lower, c.upper, c.limit, got, at, err, c.want)
+		if err != nil || fmt.Sprint(got) != c.want {
+			t.Errorf("Scan(%q, %q, %d) = %v, %v, want %s", c.lower, c.upper, c.limit, got, err, c.want)
 		}
+	}
+	for key, want := range map[string]string{"a": "va", "e": "", "z": "<nil>"} {
+		v, err := r.Get([]byte(key))
+		got := string(v)
+		if v == nil {
+			got = "<nil>"
+		}
+		if err != nil || got != want {
+			t.Errorf("Get(%q) = %q, %v, want %q", key, got, err, want)
+		}
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, _, err := read(ctx, []byte("a"), []byte("z"), 1, 2); !errors.Is(err, context.Canceled) {
-		t.Errorf("readRange of an LSN that the state never reaches, with a canceled context = %v, want %v", err, context.Canceled)
+	if _, err := read(ctx, 3); !errors.Is(err, context.Canceled) {
+		t.Errorf("stateReader of an LSN that the state never reaches, with a canceled context = %v, want %v", err, context.Canceled)
 	}
 }
 

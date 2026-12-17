@@ -56,23 +56,63 @@ func (c *streamClock) add(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
-// readRange reads the first keys of [lower, upper), at most limit, from the
-// state after the last entry of the journal.
-func (cs *chunkStore) readRange(_ context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
+// readState opens a read of the state after the last entry of the journal,
+// at the LSN from or later, and counts it in views. The read holds the lock
+// of cs until it closes, so that it reads one state.
+func (cs *chunkStore) readState(_ context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
 	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	cs.reads = append(cs.reads, chunkRead{key: string(lower), from: from})
-	cs.rangeLimits = append(cs.rangeLimits, limit)
+	cs.views++
 	if cs.readErr != nil {
-		return nil, 0, cs.readErr
+		err := cs.readErr
+		cs.mu.Unlock()
+		return nil, err
 	}
 	cs.applyLocked()
+	return &chunkStateRead{cs: cs, from: from, at: max(cs.applied, from)}, nil
+}
+
+// chunkStateRead is a read of the state of a chunkStore, as readState opens
+// it.
+type chunkStateRead struct {
+	cs       *chunkStore
+	from, at logentry.LSN
+}
+
+func (r *chunkStateRead) LSN() logentry.LSN { return r.at }
+
+func (r *chunkStateRead) Get(key []byte) ([]byte, error) {
+	cs := r.cs
+	cs.reads = append(cs.reads, chunkRead{key: string(key), from: r.from})
+	v, ok := cs.chunks[string(key)]
+	if !ok {
+		return nil, nil
+	}
+	return bytes.Clone(v), nil
+}
+
+func (r *chunkStateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	cs := r.cs
+	cs.reads = append(cs.reads, chunkRead{key: string(lower), from: r.from})
+	cs.rangeLimits = append(cs.rangeLimits, limit)
+	cs.scans = append(cs.scans, chunkScan{lower: string(lower), upper: string(upper), limit: limit})
 	out := []commitrequest.KeyValue{}
 	i, _ := slices.BinarySearch(cs.keys, string(lower))
 	for ; i < len(cs.keys) && cs.keys[i] < string(upper) && len(out) < limit; i++ {
 		out = append(out, commitrequest.KeyValue{Key: []byte(cs.keys[i]), Value: bytes.Clone(cs.chunks[cs.keys[i]])})
 	}
-	return out, max(cs.applied, from), nil
+	return out, nil
+}
+
+func (r *chunkStateRead) Close() error {
+	r.cs.mu.Unlock()
+	return nil
+}
+
+// viewCount returns the number of the reads that readState opened.
+func (cs *chunkStore) viewCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.views
 }
 
 // streamEnv is an Adjudicator over a journal and a state in memory.
@@ -89,7 +129,7 @@ type streamEnv struct {
 func newStreamEnv(cacheBytes int64) *streamEnv {
 	j := newJournal(0)
 	e := &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}
-	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, MaxStreamCacheBytes: cacheBytes})
+	e.a = Start(Config{Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes})
 	return e
 }
 
@@ -1087,8 +1127,8 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 		}
 	}
 	noReader := Start(Config{Journal: newJournal(0), Clock: fixedClock{}, ReadChunk: e.cs.read})
-	if _, err := noReader.Commit(t.Context(), Request{StreamOps: []commitrequest.StreamOp{ok}}); err == nil || !strings.Contains(err.Error(), "no ReadChunk or ReadRange") {
-		t.Errorf("Commit without a ReadRange = %v, want an error", err)
+	if _, err := noReader.Commit(t.Context(), Request{StreamOps: []commitrequest.StreamOp{ok}}); err == nil || !strings.Contains(err.Error(), "no ReadState") {
+		t.Errorf("Commit without a ReadState = %v, want an error", err)
 	}
 	if e.j.count() != 0 {
 		t.Errorf("the refused requests wrote %d entries", e.j.count())

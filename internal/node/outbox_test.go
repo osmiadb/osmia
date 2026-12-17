@@ -69,27 +69,34 @@ type asyncTarget struct {
 
 // emitAsync commits, in one request of the sender src, count events of EMIT
 // ASYNC INTO to the target to for the receiver dst, whose column p holds
-// "<tag> <i>", and returns their IDs. src and dst are tenants of
+// the hexadecimal of its event ID, and returns their IDs. src and dst are tenants of
 // testTenantType, or "" for no tenant.
 func emitAsync(t *testing.T, n *Node, src string, to asyncTarget, dst string, tag byte, count int) [][16]byte {
+	t.Helper()
+	return emitAsyncIDs(t, n, src, to, dst, count, func(i int) [16]byte { return [16]byte{0x0a, tag, 14: byte(i >> 8), 15: byte(i)} })
+}
+
+// emitAsyncIDs commits the events of emitAsync, with the event ID id(i)
+// for the event i, and returns their IDs.
+func emitAsyncIDs(t *testing.T, n *Node, src string, to asyncTarget, dst string, count int, id func(i int) [16]byte) [][16]byte {
 	t.Helper()
 	sh := shardOf(n, src)
 	var ops []commitrequest.StreamOp
 	var ids [][16]byte
 	for i := range count {
-		id := [16]byte{0x0a, tag, 14: byte(i >> 8), 15: byte(i)}
+		id := id(i)
 		ids = append(ids, id)
 		ops = append(ops, commitrequest.OutboxEmit{
 			Dst: tenantOf(dst), Target: uint64(to.id), TargetKind: to.kind, TargetSchema: catalog.PublicName, TargetName: to.name,
 			Payload: keyspace.OutboxPayload{
 				EventID: id, CatalogVersion: uint64(sh.catalogVersion()), HasOrderingKey: true, OrderingKey: "o",
 				Headers: []keyspace.OutboxHeader{{Name: "h", Value: "v"}},
-				Columns: eventPayload(t, to.schema, dst, fmt.Appendf(nil, "%c %d", tag, i)),
+				Columns: eventPayload(t, to.schema, dst, fmt.Appendf(nil, "%x", id)),
 			},
 		})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(src), StreamOps: ops, Catalog: sh.catalogVersion()})
-	n.outbox.wakeEmit()
+	n.outbox.wakeEmit(sh)
 	return ids
 }
 
@@ -290,7 +297,7 @@ func TestAFullTargetHoldsItsGroupAlone(t *testing.T) {
 				})
 			}
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
-			n.outbox.wakeEmit()
+			n.outbox.wakeEmit(sh)
 			return ids
 		}
 		ids := big('x', 3)
@@ -844,10 +851,11 @@ func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
-		e, sh := n.outbox, n.dataShards[0]
+		e := n.outbox
+		s := e.senders[n.dataShards[0].id]
 		g := keyspace.OutboxGroup{Src: keyspace.NoTenant(), Dst: keyspace.NoTenant(), Target: 1}
-		e.waited(sh, g, e.gens(), false, reasons.LeaderUnavailable.Reason())
-		defer e.forget(sh, g)
+		e.waited(s, g, e.gens(s, g, -1), waitBackoff, reasons.LeaderUnavailable.Reason())
+		defer e.forget(s, g)
 		if _, err := v.Advance(outboxRetryMin); err != nil {
 			t.Fatal(err)
 		}
@@ -855,12 +863,12 @@ func TestTheNextPassOfTheDeliveryIsAfterNow(t *testing.T) {
 			retryAll bool
 			want     time.Duration
 		}{{false, outboxRetryMin}, {true, outboxRetryMax}} {
-			e.retryAll = tc.retryAll
-			if got := e.nextTry().Sub(v.Now()); got != tc.want {
+			s.retryAll = tc.retryAll
+			if got := e.nextTry(s).Sub(v.Now()); got != tc.want {
 				t.Errorf("after a pass with a failed shard %t, the next pass comes in %v, want %v", tc.retryAll, got, tc.want)
 			}
 		}
-		e.retryAll = false
+		s.retryAll = false
 	})
 }
 

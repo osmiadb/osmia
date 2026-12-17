@@ -48,43 +48,56 @@ const faultPromotionHold = "promotion_hold"
 // promotionHeld reports whether faultPromotionHold is on.
 func promotionHeld() bool { return testport.Enabled && testport.Fault(testport.Clock, faultPromotionHold) }
 
-// readRange returns the reader of ranges of the state of views for the
-// Adjudicator: it waits until views applied from, takes a View, and reads
-// the first keys of the range, at most limit, with the LSN of the View.
-func readRange(views *statemachine.Views) commitrequest.ReadRange {
-	return func(ctx context.Context, lower, upper []byte, limit int, from logentry.LSN) ([]commitrequest.KeyValue, logentry.LSN, error) {
+// stateReader returns the reader of the state of views for the Adjudicator:
+// it waits until views applied from, and takes a View, which the read reads
+// its keys and ranges from.
+func stateReader(views *statemachine.Views) commitrequest.ReadState {
+	return func(ctx context.Context, from logentry.LSN) (commitrequest.StateRead, error) {
 		select {
 		case <-views.Wait(from):
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return nil, ctx.Err()
 		}
 		v, err := views.View()
 		if err != nil {
-			return nil, 0, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server reads no state")
+			return nil, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server reads no state")
 		}
-		var out []commitrequest.KeyValue
-		if limit > 0 {
-			err = v.Scan(lower, upper, func(key, value []byte) error {
-				out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
-				if len(out) == limit {
-					return errEnough
-				}
-				return nil
-			})
-			if errors.Is(err, errEnough) {
-				err = nil
-			}
-		}
-		at := v.LSN()
-		if cerr := v.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			return nil, at, err
-		}
-		return out, at, nil
+		return viewRead{v}, nil
 	}
 }
+
+// viewRead is a read of the state of a View, as stateReader opens it.
+type viewRead struct{ v *statemachine.View }
+
+func (r viewRead) LSN() logentry.LSN { return r.v.LSN() }
+
+func (r viewRead) Get(key []byte) ([]byte, error) {
+	value, found, err := r.v.Get(key)
+	if err != nil || !found {
+		return nil, err
+	}
+	return append([]byte{}, value...), nil
+}
+
+func (r viewRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {
+	var out []commitrequest.KeyValue
+	if limit <= 0 {
+		return out, nil
+	}
+	err := r.v.Scan(lower, upper, func(key, value []byte) error {
+		out = append(out, commitrequest.KeyValue{Key: bytes.Clone(key), Value: bytes.Clone(value)})
+		if len(out) == limit {
+			return errEnough
+		}
+		return nil
+	})
+	if errors.Is(err, errEnough) {
+		err = nil
+	}
+	return out, err
+}
+
+func (r viewRead) Close() error { return r.v.Close() }
 
 // errEnough stops a scan that read as many keys as it needs.
 var errEnough = errors.New("the scan read enough keys")
@@ -406,7 +419,8 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 // read of the pass sees only the first of each, and another request can
 // run the work that the read saw first, so that the request changes
 // nothing. The pass finishes the work w when the request changes no event
-// and writes no entry, or does not commit.
+// and writes no entry, or does not commit. An entry of an expiry wakes the
+// delivery of the outboxes for the room that it leaves.
 func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp, w passWork) error {
 	adj, err := sh.leading()
 	if err != nil {
@@ -427,6 +441,9 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 	case commitrequest.Committed:
 		if ans.LSN != 0 {
 			adj.Release(ans.Ticket)
+			if room, ok := outboxRoomOf(sh, op); ok {
+				n.outbox.wakeRoom(room)
+			}
 			return nil
 		}
 	case commitrequest.Unknown:
@@ -547,16 +564,16 @@ func (n *Node) wakeTransitions(sh *shardUnit) {
 	n.transitions.wake()
 }
 
-// wakeForWork wakes a pass when req, which committed with the answer ans
-// and the error err, leaves work that only the pass does and that no time
-// drives: a SEEK leaves the backfill of the events after the ones that its
-// entry gives to the pass of the transitions, a tick that left the ticks of
-// a Schedule that are not settled leaves room for the firing that waits,
-// and TRUNCATE STREAM and PURGE TENANT leave positions to the pass of the
-// retirement. An EMIT ASYNC INTO leaves events to the delivery of the
-// outboxes, and a settlement, a TRUNCATE STREAM, and a PURGE TENANT can leave
-// room in a target that its events wait for. It does not wait.
-func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, err error) {
+// wakeForWork wakes a pass when req, which committed on sh with the answer
+// ans and the error err, leaves work that only the pass does and that no
+// time drives: a SEEK leaves the backfill of the events after the ones that
+// its entry gives to the pass of the transitions, a tick that left the
+// ticks of a Schedule that are not settled leaves room for the firing that
+// waits, and TRUNCATE STREAM and PURGE TENANT leave positions to the pass of
+// the retirement. An EMIT ASYNC INTO leaves events to the delivery of the
+// outbox of sh, and an operation that outboxRoomOf names can leave room in
+// a target that events of other outboxes wait for. It does not wait.
+func (n *Node) wakeForWork(sh *shardUnit, req commitrequest.Request, ans commitrequest.Answer, err error) {
 	if err != nil || ans.Kind != commitrequest.Committed {
 		return
 	}
@@ -564,19 +581,49 @@ func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, 
 		n.transitions.wake()
 	}
 	for _, op := range req.StreamOps {
+		if room, ok := outboxRoomOf(sh, op); ok {
+			n.outbox.wakeRoom(room)
+		}
 		switch op.(type) {
 		case commitrequest.ConsumerSeek:
 			n.transitions.wake()
 		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant, commitrequest.TenantPurge:
 			n.retirement.wake()
-			n.outbox.wakeRoom()
 			n.outbox.wakeUpkeep()
 		case commitrequest.OutboxEmit:
-			n.outbox.wakeEmit()
-		case commitrequest.ConsumerSettle:
-			n.outbox.wakeRoom()
+			n.outbox.wakeEmit(sh)
 		}
 	}
+}
+
+// outboxRoomOf returns the room that the operation op, which an entry of sh
+// holds, can leave for the events of EMIT ASYNC INTO: a settlement of an
+// event of a Queue and a TRUNCATE or a PURGE TENANT of a Stream or a Queue,
+// in the target for the tenant of the operation, and an expiry of the
+// events of a Stream, in the Stream for each receiver of sh. ok is false
+// for any other operation, such as a settlement of an event of a Stream,
+// whose events stay after their Consumers settle them.
+func outboxRoomOf(sh *shardUnit, op commitrequest.StreamOp) (room outboxRoom, ok bool) {
+	tenant := func(has bool, typeID uint64, id string) keyspace.Tenant {
+		if !has {
+			return keyspace.NoTenant()
+		}
+		return keyspace.ForTenant(typeID, id)
+	}
+	switch op := op.(type) {
+	case commitrequest.ConsumerSettle:
+		if op.Consumer != uint64(op.Stream) {
+			return outboxRoom{}, false
+		}
+		return outboxRoom{shard: sh.id, target: uint64(op.Stream), tenant: tenant(op.HasTenant, op.TenantTypeID, op.Tenant)}, true
+	case commitrequest.StreamTruncate:
+		return outboxRoom{shard: sh.id, target: uint64(op.Stream), tenant: tenant(op.HasTenant, op.TenantTypeID, op.Tenant)}, true
+	case commitrequest.StreamPurgeTenant:
+		return outboxRoom{shard: sh.id, target: uint64(op.Stream), tenant: keyspace.ForTenant(op.TenantTypeID, op.Tenant)}, true
+	case commitrequest.StreamExpire:
+		return outboxRoom{shard: sh.id, target: uint64(op.Stream), anyTenant: true}, true
+	}
+	return outboxRoom{}, false
 }
 
 // retire commits the StreamDelete d of the dead positions of a stream on sh,

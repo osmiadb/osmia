@@ -670,12 +670,26 @@ type BitmapEdit struct {
 	Shared bool
 }
 
-// ReadRange reads the first keys of the range from lower up to upper, at
-// most limit of them, in a state at the LSN from or after it: the keys and
-// their values in the order of the keys, and the LSN of the state that it
-// read. The Adjudicator reads with it the oldest events of the Streams that
-// it does not hold.
-type ReadRange func(ctx context.Context, lower, upper []byte, limit int, from logentry.LSN) (kvs []KeyValue, at logentry.LSN, err error)
+// ReadState opens a read of a state at the LSN from or after it, which the
+// caller closes. The Adjudicator reads with one such read each key and each
+// range of the state of the Streams that one round of its reads needs and
+// that it does not hold.
+type ReadState func(ctx context.Context, from logentry.LSN) (StateRead, error)
+
+// StateRead is a read of one state, as ReadState opens it.
+type StateRead interface {
+	// LSN returns the LSN of the state.
+	LSN() logentry.LSN
+	// Get returns the value at key, or nil when the key does not exist.
+	// The caller can keep the value.
+	Get(key []byte) ([]byte, error)
+	// Scan returns the first keys of the range from lower up to upper, at
+	// most limit of them, and their values, in the order of the keys. The
+	// caller can keep them.
+	Scan(lower, upper []byte, limit int) ([]KeyValue, error)
+	// Close ends the read.
+	Close() error
+}
 
 // KeyValue is a key and its value.
 type KeyValue struct {

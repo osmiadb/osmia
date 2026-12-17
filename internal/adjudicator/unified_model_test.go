@@ -164,7 +164,7 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 	cfg.Journal = j
 	cfg.Clock = clk
 	cfg.ReadChunk = cs.read
-	cfg.ReadRange = cs.readRange
+	cfg.ReadState = cs.readState
 	cfg.Consumers = func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil }
 	m.a = Start(cfg)
 	return m
@@ -1302,7 +1302,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		Floor:                 m.j.last,
 		CatalogVersion:        m.set.catalog,
 		ReadChunk:             m.cs.read,
-		ReadRange:             m.cs.readRange,
+		ReadState:             m.cs.readState,
 		Consumers:             func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil },
 		MaxStreamCacheBytes:   4096,
 		MaxConsumerSchedBytes: 4096,

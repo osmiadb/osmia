@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -32,7 +33,7 @@ func newOutboxEnv(shard string, cacheBytes int64) *outboxEnv {
 	j := newJournal(0)
 	e := &outboxEnv{streamEnv: &streamEnv{j: j, cs: newChunkStore(j), clk: &streamClock{now: t0}}, shard: shard, epoch: 1}
 	e.a = Start(Config{
-		Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, MaxStreamCacheBytes: cacheBytes,
+		Journal: j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes,
 		ShardID: shard, ShardMapEpoch: func() uint64 { return e.epoch },
 	})
 	return e
@@ -54,7 +55,7 @@ func (e *outboxEnv) restart(t *testing.T, cacheBytes int64) {
 		at = entry.LeaderTime
 	}
 	e.a = Start(Config{
-		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadRange: e.cs.readRange, MaxStreamCacheBytes: cacheBytes,
+		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, MaxStreamCacheBytes: cacheBytes,
 		Floor: e.j.last, LeaderTime: at, ShardID: e.shard, ShardMapEpoch: func() uint64 { return e.epoch },
 	})
 }
@@ -1127,4 +1128,212 @@ func TestOutboxSweepRemovesTheEmptyHoursBeforeThePartialHours(t *testing.T) {
 	if held := checkOutbox(t, snd.state()); len(held) != groups {
 		t.Fatalf("the outbox holds %d events after the sweeps, want %d", len(held), groups)
 	}
+}
+
+// Each round of the reads of the state of the Streams of a request reads
+// every key and range that it needs from one read of the state: a delivery
+// of many events to a receiver whose cache is empty reads more keys than it
+// opens reads, and opens one read in each round of preload.
+func TestOutboxPreloadReadsEachRoundFromOneState(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	var ops []commitrequest.StreamOp
+	for range 40 {
+		ops = append(ops, snd.emitTo(shopT, outboxTarget, 64))
+	}
+	snd.must(t, acme, time.Time{}, ops...)
+	d := deliverOf(t, snd, g, 40, commitrequest.StreamLimits{})
+	rounds := 0
+	rcv.a.afterPreload = func(context.Context) { rounds++ }
+	views, reads := rcv.cs.viewCount(), rcv.cs.readCount()
+	rcv.must(t, global, floorOf(d), d)
+	views, reads = rcv.cs.viewCount()-views, rcv.cs.readCount()-reads
+	if views != rounds {
+		t.Errorf("the delivery opened %d reads of the state in %d rounds of preload, want one in each", views, rounds)
+	}
+	if reads < len(d.Events) || reads <= views {
+		t.Errorf("the delivery read %d keys and ranges from %d reads of the state, want at least the %d records of its events and more than one in a read", reads, views, len(d.Events))
+	}
+}
+
+// A delivery reads the records of the hours retired before the hours that
+// it reads by their keys in one forward scan, from the first key of the
+// records, however many such hours the sweep left.
+func TestOutboxDeliveryReadsTheOldRetiredHoursInOneScan(t *testing.T) {
+	snd, rcv := newOutboxEnv("shard_1", 0), newOutboxEnv("shard_2", 0)
+	g := keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: outboxTarget}
+	var ops []commitrequest.StreamOp
+	for range 4 {
+		ops = append(ops, snd.emitTo(shopT, outboxTarget, 64))
+	}
+	snd.must(t, acme, time.Time{}, ops...)
+	d := deliverOf(t, snd, g, 4, commitrequest.StreamLimits{})
+	first := rcv.must(t, global, floorOf(d), d)
+	ack := snd.must(t, acme, first.CommitTime.Add(time.Microsecond), ackOf(d, first))
+	ids := pendingRetire(t, snd.state())
+	for i, id := range ids {
+		floor := time.Time{}
+		if i == 0 {
+			floor = ack.CommitTime
+		}
+		rcv.must(t, global, floor, commitrequest.OutboxRetireDedup{Dst: shopT, EventIDs: [][16]byte{id}})
+		rcv.clk.add(time.Hour)
+	}
+	rcv.clk.add(10 * time.Hour)
+	rcv.restart(t, 0)
+	rcv.cs.mu.Lock()
+	rcv.cs.scans = nil
+	rcv.cs.mu.Unlock()
+	again := rcv.must(t, global, time.Time{}, d)
+	for i, o := range again.OutboxDeliver {
+		if o.Kind != commitrequest.OutboxDuplicate || !o.CommittedAt.Equal(first.CommitTime) {
+			t.Fatalf("the delivery decided the event %d as %+v, want a duplicate stored at %s", i, o, first.CommitTime)
+		}
+	}
+	retired := keyspace.Span{Start: keys.RetiredDedup.Tag(), End: keys.RetiredDedup.End()}
+	rcv.cs.mu.Lock()
+	defer rcv.cs.mu.Unlock()
+	starts := map[string]bool{}
+	for _, s := range rcv.cs.scans {
+		if retired.Contains([]byte(s.lower)) {
+			starts[s.lower] = true
+		}
+	}
+	if len(starts) != 1 || !starts[string(retired.Start)] {
+		t.Errorf("the delivery scanned the retired records from %d keys, want one scan from the first key", len(starts))
+	}
+}
+
+// OutboxDrop reads the keys of the groups in chunks of
+// maxOutboxDropScanGroups, and no chunk after the one in which it discarded
+// its most events: a drop of 300 events of 600 groups of one event each
+// reads the first two chunks, and the next drop discards the rest.
+func TestOutboxDropReadsTheGroupsInBoundedChunks(t *testing.T) {
+	snd := newOutboxEnv("shard_1", 0)
+	const n = 600
+	for i := 0; i < n; i += 200 {
+		var ops []commitrequest.StreamOp
+		for j := range 200 {
+			ops = append(ops, snd.emitTo(keyspace.ForTenant(testTenantType+1, fmt.Sprintf("dst-%04d", i+j)), outboxTarget, 16))
+		}
+		snd.must(t, acme, time.Time{}, ops...)
+	}
+	snd.restart(t, 0)
+	span, err := keyspace.OutboxGroupSpan(acme)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var index []string
+	for k := range snd.allKeys() {
+		if span.Contains([]byte(k)) {
+			index = append(index, k)
+		}
+	}
+	slices.Sort(index)
+	if len(index) != n {
+		t.Fatalf("the sender has %d groups, want %d", len(index), n)
+	}
+	snd.cs.mu.Lock()
+	snd.cs.scans = nil
+	snd.cs.mu.Unlock()
+	drop := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{Tenant: acme, Max: 300})
+	if drop.OutboxDiscarded != 300 || !drop.More {
+		t.Fatalf("the first drop = %+v, want 300 events and more", drop)
+	}
+	snd.cs.mu.Lock()
+	for _, s := range snd.cs.scans {
+		if s.upper != string(span.End) {
+			continue
+		}
+		if s.limit > maxOutboxDropScanGroups {
+			t.Errorf("the drop read %d keys of groups at once, want at most %d", s.limit, maxOutboxDropScanGroups)
+		}
+		if s.lower > index[2*maxOutboxDropScanGroups-1] {
+			t.Errorf("the drop read the keys of the groups from the key %d, after the chunk of its last event", slices.Index(index, s.lower))
+		}
+	}
+	snd.cs.mu.Unlock()
+	rest := snd.must(t, global, time.Time{}, commitrequest.OutboxDrop{Tenant: acme, Max: 300})
+	if rest.OutboxDiscarded != n-300 || rest.More {
+		t.Fatalf("the second drop = %+v, want %d events and no more", rest, n-300)
+	}
+	if held := checkOutbox(t, snd.state()); len(held) != 0 {
+		t.Fatalf("the outbox holds %d events after the drops", len(held))
+	}
+}
+
+// A cutoff of every target deletes the cutoffs of single targets of the
+// same sender shard that it covers, and a later cutoff of a single target
+// that the cutoff of every target covers is not kept. The deliveries decide
+// as a model that keeps every cutoff does: an event is dropped when the
+// cutoff of every target or the cutoff of its target covers it.
+func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
+	rcv := newOutboxEnv("shard_2", 0)
+	type cutoffKey struct {
+		target uint64
+		shard  string
+	}
+	model := map[cutoffKey]uint64{}
+	rec := func(target uint64, shard string, lsn uint64) {
+		rcv.must(t, global, time.Time{}, commitrequest.OutboxRecordCutoff{Dst: shopT, Target: target, OriginShardID: shard, Cutoff: keyspace.OutboxCutoff{Epoch: 1, LSN: lsn}})
+		model[cutoffKey{target, shard}] = max(model[cutoffKey{target, shard}], lsn)
+	}
+	has := func(target uint64, shard string) bool {
+		key, _ := keyspace.InboxDedupCutoffKey(shopT, target, shard)
+		_, ok := rcv.state()[string(key)]
+		return ok
+	}
+	type pos struct {
+		shard string
+		lsn   uint64
+	}
+	positions := []pos{{"shard_1", 4}, {"shard_1", 9}, {"shard_1", 15}, {"shard_1", 25}, {"shard_3", 1}, {"shard_3", 2}}
+	targets := []uint64{outboxTarget, outboxTarget + 1, outboxTarget + 2}
+	batch := byte(0)
+	check := func(when string) {
+		t.Helper()
+		batch++
+		id, _ := shopT.ID()
+		for ti, target := range targets {
+			var evs []commitrequest.OutboxDeliverEvent
+			var want []commitrequest.OutboxDeliverKind
+			for i, p := range positions {
+				evs = append(evs, commitrequest.OutboxDeliverEvent{Pos: keyspace.OutboxPos{OriginShardMapEpoch: 1, SourceLSN: p.lsn}, OriginShardID: p.shard,
+					Event: logentry.StreamEvent{EventID: [16]byte{8, batch, byte(ti), byte(i)}, EmittedAt: t0.UnixMicro() - 10, HasTenant: true, TenantTypeID: shopT.TypeID(), Tenant: id}})
+				k := commitrequest.OutboxStored
+				if all, ok := model[cutoffKey{0, p.shard}]; ok && p.lsn <= all {
+					k = commitrequest.OutboxCutoffDropped
+				}
+				if one, ok := model[cutoffKey{target, p.shard}]; ok && p.lsn <= one {
+					k = commitrequest.OutboxCutoffDropped
+				}
+				want = append(want, k)
+			}
+			d := commitrequest.OutboxDeliver{Group: keyspace.OutboxGroup{Src: acme, Dst: shopT, Target: target}, Name: "app.s", Events: evs}
+			var got []commitrequest.OutboxDeliverKind
+			for _, o := range rcv.must(t, global, time.Time{}, d).OutboxDeliver {
+				got = append(got, o.Kind)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("%s, the delivery to the target %d decides %v, want %v", when, target, got, want)
+			}
+		}
+	}
+	rec(outboxTarget, "shard_1", 5)
+	rec(outboxTarget+1, "shard_1", 20)
+	rec(outboxTarget, "shard_3", 1)
+	rec(0, "shard_1", 3)
+	check("before the compaction")
+	rec(0, "shard_1", 10)
+	if has(outboxTarget, "shard_1") {
+		t.Error("the cutoff of one target at 1/5 stays after the cutoff of every target at 1/10")
+	}
+	if !has(outboxTarget+1, "shard_1") || !has(outboxTarget, "shard_3") || !has(0, "shard_1") {
+		t.Error("the cutoff of every target deleted a cutoff that it does not cover")
+	}
+	rec(outboxTarget+2, "shard_1", 8)
+	if has(outboxTarget+2, "shard_1") {
+		t.Error("a cutoff of one target at 1/8 is kept under the cutoff of every target at 1/10")
+	}
+	check("after the compaction")
 }

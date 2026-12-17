@@ -273,7 +273,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			Floor:      log.CommittedLSN(),
 			ObjectIDs:  highest,
 			ReadChunk:  ReadChunk(state),
-			ReadRange:  readRange(state),
+			ReadState:  stateReader(state),
 		})
 		var adj Adjudicator = &testAdjudicator{Adjudicator: rawAdj}
 		if c.wrapTenantAdj != nil {

@@ -1050,7 +1050,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		Floor:      log.CommittedLSN(),
 		ObjectIDs:  highest,
 		ReadChunk:  ReadChunk(state),
-		ReadRange:  readRange(state),
+		ReadState:  stateReader(state),
 	})
 	proc, err := Start(ctx, Config{
 		Storage:     state,

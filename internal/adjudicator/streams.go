@@ -168,9 +168,9 @@ func referencedStreams(req commitrequest.Request) []logentry.StreamID {
 // have different limits, a limit is not more than 0, an event has a name
 // with no Schedule or an empty name, a Schedule has a kind with no meaning,
 // or a mutation of the request also writes the state of the Streams.
-func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, readPoint commitrequest.ReadChunk, readRange commitrequest.ReadRange) error {
-	if (len(streams) > 0 || slices.ContainsFunc(req.StreamOps, usesOutbox)) && (readPoint == nil || readRange == nil) {
-		return fmt.Errorf("commit request references %d streams or the outbox, but the Adjudicator has no ReadChunk or ReadRange reader", len(streams))
+func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read commitrequest.ReadState) error {
+	if (len(streams) > 0 || slices.ContainsFunc(req.StreamOps, usesOutbox)) && read == nil {
+		return fmt.Errorf("commit request references %d streams or the outbox, but the Adjudicator has no ReadState reader", len(streams))
 	}
 	if len(req.StreamOps) == 0 {
 		return nil

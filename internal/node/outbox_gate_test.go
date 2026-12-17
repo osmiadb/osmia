@@ -143,3 +143,42 @@ func TestAnInvalidationOfTheOutboxMovesTheGeneration(t *testing.T) {
 		t.Fatal("the generation did not move at an invalidation")
 	}
 }
+
+// The gate refuses a send of a group whose send is in flight, so that no two
+// sends of one group overlap, and the end of the send in flight calls
+// released once for the refused send. A send of another group of the same
+// sender and receiver starts.
+func TestTheGateRefusesASecondSendOfAGroup(t *testing.T) {
+	released := 0
+	gt := newOutboxSendGate(func() { released++ })
+	g := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 1}
+	other := keyspace.OutboxGroup{Src: gateShop, Dst: gateCustomer, Target: 2}
+	end, ok := gt.begin(g)
+	if !ok {
+		t.Fatal("the gate refused the first send of the group")
+	}
+	if _, ok := gt.begin(g); ok {
+		t.Fatal("the gate started a second send of a group whose send is in flight")
+	}
+	endOther, ok := gt.begin(other)
+	if !ok {
+		t.Fatal("the gate refused the send of another group of the same sender and receiver")
+	}
+	endOther()
+	if released != 0 {
+		t.Fatalf("the end of a send that refused nothing called released %d times", released)
+	}
+	end()
+	end()
+	if released != 1 {
+		t.Fatalf("the end of the send that refused another called released %d times, want 1", released)
+	}
+	end, ok = gt.begin(g)
+	if !ok {
+		t.Fatal("the gate refused a send of the group after the send in flight ended")
+	}
+	end()
+	if released != 1 {
+		t.Fatalf("an end with no refused send called released, %d times in all", released)
+	}
+}

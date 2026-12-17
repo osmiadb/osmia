@@ -3,6 +3,7 @@ package bind
 import (
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -661,6 +662,96 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 			if a.Mergeable() {
 				t.Errorf("%s of %s: an aggregate is Mergeable", c.sql, c.typ)
 			}
+		}
+	}
+}
+
+// A name that AS gives to an item of a SELECT or of RETURNING follows the
+// rule of the names of objects without quotes, and may have uppercase
+// letters in quotes. The column keeps the name in quotes as the statement
+// writes it, and ORDER BY, GROUP BY, and the query that reads a query of
+// WITH name it in quotes, in its case. A name without quotes with uppercase
+// letters names no such column. A field of a Struct keeps the rule of the
+// names of objects.
+func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	long := strings.Repeat("A", types.NameMaxBytes)
+	for _, q := range []struct {
+		sql  string
+		want reasons.Error
+		cols []string
+	}{
+		{`SELECT id AS "userId", name AS n_1 FROM t ORDER BY "userId"`, reasons.Error{}, []string{"userId", "n_1"}},
+		{`SELECT id AS "_Id9" FROM t`, reasons.Error{}, []string{"_Id9"}},
+		{`SELECT id AS "` + long + `" FROM t`, reasons.Error{}, []string{long}},
+		{`SELECT name AS "Name", count(*) AS "N" FROM t GROUP BY "Name" ORDER BY "Name"`, reasons.Error{}, []string{"Name", "N"}},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT "userId" FROM w ORDER BY "userId"`, reasons.Error{}, []string{"userId"}},
+		{`SELECT id AS "userId" FROM t ORDER BY userid`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT userid FROM w`, reasons.ObjectNotFound, nil},
+		{`SELECT DISTINCT id AS "userId" FROM t ORDER BY "userId"`, reasons.Error{}, []string{"userId"}},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT w."userId" FROM w`, reasons.Error{}, []string{"userId"}},
+		{`SELECT id AS n FROM t ORDER BY "n"`, reasons.Error{}, []string{"n"}},
+		{`SELECT id AS "userId" FROM t ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`SELECT name AS "Name", count(*) AS "N" FROM t GROUP BY Name`, reasons.ObjectNotFound, nil},
+		{`SELECT name AS "Name", count(*) AS "N" FROM t GROUP BY "Name" ORDER BY Name`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT userId FROM w ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT "userId" FROM w ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT w.userId FROM w`, reasons.ObjectNotFound, nil},
+		{`SELECT DISTINCT id AS "userId" FROM t ORDER BY userId`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT "userId" + 1, count(*) FROM w GROUP BY "userId" + 1 HAVING "userId" + 1 > 0 ORDER BY "userId" + 1`, reasons.Error{}, []string{"", ""}},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT w."userId" + 1 FROM w GROUP BY w."userId" + 1`, reasons.Error{}, []string{""}},
+		{`SELECT "id" + 1, count(*) FROM t GROUP BY "id" + 1 HAVING id + 1 > 0 ORDER BY id + 1`, reasons.Error{}, []string{"", ""}},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT userId + 1, count(*) FROM w GROUP BY "userId" + 1`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT count(*) FROM w GROUP BY "userId" + 1 HAVING userId + 1 > 0`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT count(*) FROM w GROUP BY "userId" + 1 ORDER BY userId + 1`, reasons.ObjectNotFound, nil},
+		{`WITH w AS (SELECT id AS "userId" FROM t) SELECT w.userId + 1 FROM w GROUP BY w."userId" + 1`, reasons.ObjectNotFound, nil},
+		{`SELECT id AS userId FROM t`, reasons.InvalidValue, nil},
+		{`SELECT id AS "` + long + `A" FROM t`, reasons.InvalidValue, nil},
+		{`SELECT id AS "1a" FROM t`, reasons.InvalidValue, nil},
+		{`SELECT id AS "user-id" FROM t`, reasons.InvalidValue, nil},
+		{`SELECT id AS "üser" FROM t`, reasons.InvalidValue, nil},
+		{`SELECT (SELECT id AS "userId", name FROM t LIMIT 1)`, reasons.InvalidValue, nil},
+		{`SELECT (SELECT id AS "userid", name FROM t LIMIT 1)`, reasons.Error{}, []string{""}},
+	} {
+		s, err := bindIn(t, q.sql, c, c)
+		if got := reasonOf(err); got != q.want || (err == nil) != (q.want == reasons.Error{}) {
+			t.Errorf("bind %q: %v, want the reason %v", q.sql, err, q.want)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		var got []string
+		for _, col := range s.(*Select).Columns {
+			got = append(got, col.Name)
+		}
+		if !slices.Equal(got, q.cols) {
+			t.Errorf("bind %q: the columns %q, want %q", q.sql, got, q.cols)
+		}
+	}
+	for sql, want := range map[string]reasons.Error{
+		`INSERT INTO t (id, name) VALUES (1, 'a') RETURNING id AS "userId", name`: {},
+		`DELETE FROM t WHERE id = 1 RETURNING id AS "userId"`:                     {},
+		`DELETE FROM t WHERE id = 1 RETURNING id AS userId`:                       reasons.InvalidValue,
+	} {
+		s, err := bindIn(t, sql, c, c)
+		if got := reasonOf(err); got != want || (err == nil) != (want == reasons.Error{}) {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		var cols []Column
+		switch s := s.(type) {
+		case *Insert:
+			cols = s.Columns
+		case *Delete:
+			cols = s.Columns
+		}
+		if len(cols) == 0 || cols[0].Name != "userId" {
+			t.Errorf("bind %q: the columns of RETURNING %v, want userId first", sql, cols)
 		}
 	}
 }

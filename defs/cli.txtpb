@@ -178,7 +178,7 @@ options {
   env: "OSMIA_TENANT"
   scope: SCOPE_REMOTE
   kind: KIND_STRING
-  description: "The tenant (<type>:<id>) for the operation"
+  description: "The tenant ([<type>:]<id>) for the operation; without <type>, the only tenant type of the instance"
 }
 options {
   name: "--fence-token"

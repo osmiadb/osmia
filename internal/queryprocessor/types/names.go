@@ -19,6 +19,26 @@ const NameMaxBytes = 63
 // too, and the server does not read an uppercase letter as its lowercase
 // letter. The name of a field of a Struct follows the same rule.
 func CheckName(objectType, name string) error {
+	return checkName(objectType, name, false)
+}
+
+// CheckOutputName returns INVALID_VALUE when name, the name that AS gives to
+// an item of a SELECT or of RETURNING, breaks its rule. A name without quotes
+// follows the rule of the names of objects. A name in quotes may also have
+// uppercase letters, and the column of the result keeps the name as the
+// statement writes it, so that a client can name a column in the case that
+// its own language uses.
+func CheckOutputName(name string, quoted bool) error {
+	return checkName("output column", name, quoted)
+}
+
+// checkName checks name as CheckName does, and allows uppercase letters
+// when upper is true.
+func checkName(objectType, name string, upper bool) error {
+	first := "lowercase letter"
+	if upper {
+		first = "letter"
+	}
 	if name == "" {
 		//msgcheck:allow the type of an object is a constant of the callers
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s is empty", objectType))
@@ -33,13 +53,16 @@ func CheckName(objectType, name string) error {
 	}
 	for i := 0; i < len(name); i++ {
 		switch c := name[i]; {
-		case 'a' <= c && c <= 'z', c == '_', '0' <= c && c <= '9' && i > 0:
+		case 'a' <= c && c <= 'z', c == '_', '0' <= c && c <= '9' && i > 0, upper && 'A' <= c && c <= 'Z':
 		case '0' <= c && c <= '9':
 			//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
-			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q begins with a digit; a name begins with a lowercase letter or _", objectType, name))
+			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q begins with a digit; a name begins with a %s or _", objectType, name, first))
 		case 'A' <= c && c <= 'Z':
 			//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
 			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q has an uppercase letter; write the name in lowercase", objectType, name))
+		case upper:
+			//msgcheck:allow the name of an object is allowed in an error
+			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q has a character that is not a letter, a digit, or _", objectType, name))
 		default:
 			//msgcheck:allow the type of an object is a constant of the callers, and the name of an object is allowed in an error
 			return dberr.New(reasons.InvalidValue, fmt.Sprintf("the name of the %s %q has a character that is not a lowercase letter, a digit, or _", objectType, name))

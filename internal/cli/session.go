@@ -525,9 +525,12 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 	}
 	tn := s.opts.tenant
 	if tc.Tenant != nil {
-		named := &osmiav1.TenantKey{Type: fullName(tc.Tenant.Type), Id: tc.Tenant.ID}
+		named := &osmiav1.TenantKey{Id: tc.Tenant.ID}
+		if tc.Tenant.Type != nil {
+			named.Type = fullName(tc.Tenant.Type)
+		}
 		if tn != nil && (named.GetType() != tn.GetType() || named.GetId() != tn.GetId()) {
-			return &statementError{err: errors.New("BEGIN: FOR TENANT names another tenant than --tenant, and a session with --tenant runs only that tenant")}
+			return &statementError{err: errors.New("BEGIN: FOR TENANT names another tenant than --tenant, or names it with or without its type where --tenant does not, and a session with --tenant runs only that tenant")}
 		}
 		tn = named
 	}

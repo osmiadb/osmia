@@ -40,11 +40,14 @@ CREATE QUEUE payment_retries (
 
 ## テナント ID
 
-* リクエストの `tenant`（Protobuf の [`TenantKey`](api.ja.md#grpc-サービス定義)）は、常に**テナント型名 `type`（`<名前空間>.<型名>`。`.` を含まない場合は既定の名前空間 `public.<型名>` として解決する）と文字列表現 `id` の組**で指定する。`type` と `id` の片方だけを指定してもう片方を空にしたリクエストは、エラー（`INVALID_REQUEST`）とする。
+* リクエストの `tenant`（Protobuf の [`TenantKey`](api.ja.md#grpc-サービス定義)）は、**テナント型名 `type`（`<名前空間>.<型名>`。`.` を含まない場合は既定の名前空間 `public.<型名>` として解決する）と文字列表現 `id` の組**で指定する。`type` だけを指定して `id` を空にしたリクエストは、エラー（`INVALID_REQUEST`）とする。
+* `id` だけを指定して `type` を空にしたリクエストは、インスタンスのテナント型がちょうど 1 つのとき、そのテナント型を指定したものとして扱う。テナント型が 1 つもないとき、または 2 つ以上あるときは、エラー（`INVALID_REQUEST`）とする。テナント型は、Meta Shard がリクエストの受付より前にコミットしたカタログから決める。テナントのデータがあるかどうかは見ない。
+  * 理由：テナント型を 1 つだけ持つ多くのアプリケーションは、テナント ID だけでテナントを指定できる。2 つ以上あるときに 1 つを選ぶ規則を持たないのは、テナント型を足しただけで、既存のリクエストが別のテナントを黙って指すことを防ぐためである。
+  * 冪等キーの照合は、`TenantKey` を送られたとおりの文字列で比べる。`type` を省いたリクエストを `type` を付けて再送した場合や、UUID の大文字と小文字を変えて再送した場合は、同じテナントを指していても、中身の違う開始リクエストとして扱う（`IDEMPOTENCY_KEY_REUSED`。[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。
 * 指定された `type` が存在しない場合は `OBJECT_NOT_FOUND`、存在するが `CREATE TENANT TYPE` で定義されたテナント型でない（通常の `CREATE TYPE` または組み込み型である）場合は `INVALID_REQUEST` とする。
 * `id` は、`type` の基底スカラー型に応じた**正規の文字列形式**（[文字列との変換](types.ja.md#文字列との変換)）だけで受け付け、正規形式でない文字列は静かに空振りさせずリクエスト開始時にエラー（`INVALID_VALUE`）で拒否する（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
   * `STRING`：[テナント ID に使える文字と長さ](limits.ja.md#名前の規則)（ASCII の英数字と `.`、`_`、`:`、`-` のみ、1〜128 バイト）を満たす文字列。
-  * `UUID`：小文字でハイフン付きの RFC 9562 標準形式（36 文字）。大文字を含むものやハイフンのないものは `INVALID_VALUE` とする。
+  * `UUID`：ハイフン付きの RFC 9562 標準形式（36 文字）。16 進数の大文字も受け付け、小文字にそろえたテナント ID とする（[`UUID`](types.ja.md#uuid)）。ハイフンのないものは `INVALID_VALUE` とする。
   * `INT64` / `UINT64`：その型の範囲に収まり、先頭に余分な `0` や `+` を付けない（`-0` も不可）10 進表記（例：`0`、`42`、`-7`）。`007` や `+42` や範囲外の数値文字列は `INVALID_VALUE` とする。
 * 公式 SDK は、型付きの `TenantKey` から各言語の UUID 型や整数型を上の正規形式に変換して送る（[型の正規化と変換](sdk.ja.md#型の正規化と変換)）。
 * テナント型と正規形式のテナント ID の両方が同じ行とイベントだけが、1 つのテナントに属する。
@@ -315,7 +318,7 @@ WHERE active = TRUE;
 ### 対話型トランザクションでの指定
 
 ```sql
-BEGIN [CATALOG | [READ ONLY] [FOR TENANT <型名> '<テナント ID>']];
+BEGIN [CATALOG | [READ ONLY] [FOR TENANT [<型名>] '<テナント ID>']];
 COMMIT;
 ROLLBACK;
 ```
@@ -327,7 +330,7 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
 COMMIT;
 ```
 
-* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で Global Shard の `Transaction` RPC を、`BEGIN FOR TENANT <型名> '<テナント ID>'` で指定テナントの `Transaction` RPC を開始し（`READ ONLY` を付けた場合は `BeginTx.read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)として開始し）、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の即座に完了する DDL・認証と権限の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄し、`START JOB` と `EXTEND ON` は `BEGIN` / `BEGIN CATALOG` の外でそれぞれ単発の `StartJob` と `Extend` として送る。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。
+* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で Global Shard の `Transaction` RPC を、`BEGIN FOR TENANT <型名> '<テナント ID>'` で指定テナントの `Transaction` RPC を開始し（`READ ONLY` を付けた場合は `BeginTx.read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)として開始し）、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の即座に完了する DDL・認証と権限の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄し、`START JOB` と `EXTEND ON` は `BEGIN` / `BEGIN CATALOG` の外でそれぞれ単発の `StartJob` と `Extend` として送る。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。`<型名>` を省いた場合は、`type` を空にしたリクエストとして送る（[テナント ID](#テナント-id)）。
 * サーバーに `BEGIN`、`COMMIT`、`ROLLBACK` を送った場合はエラー（`INVALID_REQUEST`）とし、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、または `StartJob` の API を使うよう伝える。
 * テナントは、トランザクションの開始時に一度だけ指定する。接続ごとの変数としてテナントを途中で切り替える仕組みは設けない。
 

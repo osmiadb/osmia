@@ -233,7 +233,7 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				{"CAST('1e2' AS DECIMAL(5, 2))", invalid},
 				{"CAST('NaN' AS FLOAT64)", invalid},
 				{"CAST('1e400' AS FLOAT64)", outOfRange},
-				{"CAST('0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091' AS UUID)", invalid},
+				{"CAST('{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}' AS UUID)", invalid},
 				{"CAST('2026-01-15T09:00:00' AS TIMESTAMP)", invalid},
 				{"CAST('2026-01-15T09:00:60Z' AS TIMESTAMP)", invalid},
 				{"CAST('2026-02-30' AS DATE)", invalid},

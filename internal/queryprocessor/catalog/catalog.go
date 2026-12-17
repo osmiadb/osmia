@@ -141,9 +141,9 @@ type Version struct {
 	sharedKnown bool
 
 	// tenantTypesMu guards tenantTypes and tenantTypesKnown, caching
-	// TenantTypes once per catalog version.
+	// TenantTypeIDs once per catalog version.
 	tenantTypesMu    sync.Mutex
-	tenantTypes      int
+	tenantTypes      []ObjectID
 	tenantTypesKnown bool
 
 	mu sync.RWMutex
@@ -198,22 +198,30 @@ func (v *Version) HasSharedTables(scan Scan) (bool, error) {
 	return has, nil
 }
 
-// TenantTypes returns the number of the tenant types of the catalog of v.
-// scan reads a state whose catalog version is the version of v. The first
-// call reads every definition with scan, and the later calls give the same
-// number without a scan.
+// TenantTypes returns the number of the tenant types of the catalog of v,
+// as TenantTypeIDs reads them.
 func (v *Version) TenantTypes(scan Scan) (int, error) {
+	ids, err := v.TenantTypeIDs(scan)
+	return len(ids), err
+}
+
+// TenantTypeIDs returns the object IDs of the tenant types of the catalog of
+// v, in the order of the IDs. scan reads a state whose catalog version is the
+// version of v. The first call reads every definition with scan, and the
+// later calls give the same IDs without a scan. The caller does not change
+// the slice.
+func (v *Version) TenantTypeIDs(scan Scan) ([]ObjectID, error) {
 	v.tenantTypesMu.Lock()
 	defer v.tenantTypesMu.Unlock()
 	if v.tenantTypesKnown {
 		return v.tenantTypes, nil
 	}
-	n, err := scan.TenantTypes()
+	ids, err := scan.TenantTypeIDs()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	v.tenantTypes, v.tenantTypesKnown = n, true
-	return n, nil
+	v.tenantTypes, v.tenantTypesKnown = ids, true
+	return ids, nil
 }
 
 // Reader returns the catalog of v as a statement reads it: get reads the

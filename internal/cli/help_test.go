@@ -160,7 +160,7 @@ func TestHelpFlagOnlyInThePlaceOfAFlag(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"sql", "--page-size", "-h"},
-		{"sql", "--tenant", "--help"},
+		{"sql", "--format", "--help"},
 		{"auth", "keygen", "--format", "-h"},
 		{"dlq", "delete", "--where", "--help"},
 		{"jobs", "--addr", "-h"},

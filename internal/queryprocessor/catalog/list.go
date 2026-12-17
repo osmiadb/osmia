@@ -95,35 +95,38 @@ func (s Scan) SharedTables(fn func(id ObjectID) error) error {
 // TenantTypes returns the number of the tenant types of the state: the
 // definitions of nominal types with IsTenant.
 func (s Scan) TenantTypes() (int, error) {
-	span := keyspace.DescriptorSpan()
-	n := 0
-	err := s(span.Start, span.End, func(_, value []byte) error {
-		tenant, err := IsTenantTypeDescriptor(value)
-		if tenant {
-			n++
-		}
-		return err
-	})
-	return n, err
+	ids, err := s.TenantTypeIDs()
+	return len(ids), err
 }
 
-// TenantTypeNames returns the name of each tenant type of the state with its
-// namespace, such as "public.org_id", by the object ID of the tenant type.
-// It reads every definition, and the names of every namespace.
-func (s Scan) TenantTypeNames() (map[ObjectID]string, error) {
+// TenantTypeIDs returns the object IDs of the tenant types of the state, in
+// the order of the IDs.
+func (s Scan) TenantTypeIDs() ([]ObjectID, error) {
 	span := keyspace.DescriptorSpan()
-	types := map[ObjectID]bool{}
+	var ids []ObjectID
 	err := s(span.Start, span.End, func(key, value []byte) error {
 		tenant, err := IsTenantTypeDescriptor(value)
 		if err != nil || !tenant {
 			return err
 		}
 		id, err := DecodeDescriptorKey(key)
-		types[id] = true
+		ids = append(ids, id)
 		return err
 	})
+	return ids, err
+}
+
+// TenantTypeNames returns the name of each tenant type of the state with its
+// namespace, such as "public.org_id", by the object ID of the tenant type.
+// It reads every definition, and the names of every namespace.
+func (s Scan) TenantTypeNames() (map[ObjectID]string, error) {
+	ids, err := s.TenantTypeIDs()
 	if err != nil {
 		return nil, err
+	}
+	types := make(map[ObjectID]bool, len(ids))
+	for _, id := range ids {
+		types[id] = true
 	}
 	names := make(map[ObjectID]string, len(types))
 	if len(types) == 0 {

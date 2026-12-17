@@ -89,9 +89,11 @@ func ParamValue(v Value) (Value, error) {
 		}
 		return history.BytesValue(b), nil
 	case types.UUID:
-		if _, err := uuidvalue.Parse(*v.UUID); err != nil {
+		u, err := uuidvalue.Parse(*v.UUID)
+		if err != nil {
 			return Value{}, err
 		}
+		return history.UUIDValue(u.String()), nil
 	case types.Timestamp:
 		t, err := history.ParseTimestamp(*v.Timestamp)
 		if err != nil {

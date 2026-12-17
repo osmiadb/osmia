@@ -234,7 +234,7 @@ var (
 var (
 	OptionAddr       = Option{f: optionFields{name: "--addr", env: "OSMIA_ADDR", scope: OptionScopeRemote, kind: OptionKindAddress, def: "127.0.0.1:7600", hasDef: true, defText: "", description: "The address of the server to connect to"}}
 	OptionToken      = Option{f: optionFields{name: "--token", env: "OSMIA_TOKEN", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The authentication token (a token that the DB issued, or a JWT)"}}
-	OptionTenant     = Option{f: optionFields{name: "--tenant", env: "OSMIA_TENANT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The tenant (<type>:<id>) for the operation"}}
+	OptionTenant     = Option{f: optionFields{name: "--tenant", env: "OSMIA_TENANT", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The tenant ([<type>:]<id>) for the operation; without <type>, the only tenant type of the instance"}}
 	OptionFenceToken = Option{f: optionFields{name: "--fence-token", env: "OSMIA_FENCE_TOKEN", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The `fence_token` to attach to the requests of one tenant that `FENCE TENANT` fenced"}}
 	OptionTag        = Option{f: optionFields{name: "--tag", env: "OSMIA_TAG", scope: OptionScopeRemote, kind: OptionKindString, def: "", hasDef: false, defText: "", description: "The `tag` to attach to the requests"}}
 	OptionTlsCa      = Option{f: optionFields{name: "--tls-ca", env: "OSMIA_TLS_CA", scope: OptionScopeRemote, kind: OptionKindPath, def: "", hasDef: false, defText: "", description: "The CA certificate that verifies the certificate of the server"}}

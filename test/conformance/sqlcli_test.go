@@ -248,12 +248,13 @@ func TestSQLRefusesAnErrorInTheArguments(t *testing.T) {
 		"a format":                      {args: []string{"--format", "csv"}},
 		"OSMIA_FORMAT":                  {env: []string{"OSMIA_FORMAT=csv"}},
 		"a flag twice":                  {args: []string{"--tenant", "a", "--tenant", "b"}},
-		"a tenant with no type":         {args: []string{"--tenant", "acme"}},
 		"a tenant with no ID":           {args: []string{"--tenant", "tk_string:"}},
 		"a tenant with an empty type":   {args: []string{"--tenant", ":acme"}},
 		"a tenant type of three parts":  {args: []string{"--tenant", "a.b.c:acme"}},
 		"a tenant type that is no name": {args: []string{"--tenant", "tk string:acme"}},
-		"OSMIA_TENANT with no type":     {env: []string{"OSMIA_TENANT=acme"}},
+		"OSMIA_TENANT with no ID":       {env: []string{"OSMIA_TENANT=tk_string:"}},
+		"an empty tenant":               {args: []string{"--tenant", ""}},
+		"an empty OSMIA_TENANT":         {env: []string{"OSMIA_TENANT="}},
 		"an address with a host":        {args: []string{"--addr", "10.0.0.1:7600"}},
 		"an address":                    {args: []string{"--addr", "nowhere"}},
 		"-c with no value":              {args: []string{"-c"}},
@@ -298,14 +299,18 @@ func TestSQLRefusesATransactionStatementThatDoesNotFit(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	for name, args := range map[string][]string{
-		"COMMIT with no transaction":    {"-c", "COMMIT"},
-		"ROLLBACK with no transaction":  {"-c", "ROLLBACK"},
-		"BEGIN FOR with no tenant":      {"-c", "BEGIN FOR"},
-		"BEGIN with another word":       {"-c", "BEGIN TRANSACTION"},
-		"BEGIN FOR TENANT with no type": {"-c", "BEGIN FOR TENANT 'tenant_1'"},
-		"two tenant IDs":                {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_string 'tenant_2'"},
-		"two tenant types":              {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_int64 'tenant_1'"},
-		"a file that does not exist":    {"-f", "missing.sql"},
+		"COMMIT with no transaction":                       {"-c", "COMMIT"},
+		"ROLLBACK with no transaction":                     {"-c", "ROLLBACK"},
+		"BEGIN FOR with no tenant":                         {"-c", "BEGIN FOR"},
+		"BEGIN with another word":                          {"-c", "BEGIN TRANSACTION"},
+		"BEGIN FOR TENANT with no type and no tenant type": {"-c", "BEGIN FOR TENANT 'tenant_1'"},
+		"a tenant ID alone and a type":                     {"--tenant", "tenant_1", "-c", "BEGIN FOR TENANT tk_string 'tenant_1'"},
+		"two tenant IDs":                                   {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_string 'tenant_2'"},
+		"two tenant types":                                 {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_int64 'tenant_1'"},
+		"a file that does not exist":                       {"-f", "missing.sql"},
+		"BEGIN FOR TENANT with an empty ID":                {"-c", "BEGIN FOR TENANT ''; SELECT 1; COMMIT"},
+		"BEGIN READ ONLY FOR TENANT with an empty ID":      {"-c", "BEGIN READ ONLY FOR TENANT ''; SELECT 1; COMMIT"},
+		"BEGIN FOR TENANT with a type and an empty ID":     {"-c", "BEGIN FOR TENANT tk_string ''; SELECT 1; COMMIT"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := sqlCLI(t, s, "", args...)
@@ -437,4 +442,61 @@ func TestSQLShowsThePlaceOfAnError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --format json gives a column the name in quotes after AS as its key, with
+// its uppercase letters.
+func TestSQLWritesTheCaseOfAnOutputNameInQuotes(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	r := sqlCLI(t, s, "", "--format", "json", "-c", `SELECT 1 AS "userId", 2 AS user_id`)
+	r.wantExit(t, 0)
+	if got, want := strings.TrimSpace(r.stdout), `{"userId":1,"user_id":2}`; got != want {
+		t.Errorf("the record is %s, want %s", got, want)
+	}
+}
+
+// --tenant <id> without a type, and BEGIN [READ ONLY] FOR TENANT '<id>',
+// name the only tenant type of the instance. --tenant <type>:<id> names the
+// type before the first ':'. With two tenant types, a tenant ID alone fails,
+// and osmia sql exits with 1.
+func TestSQLNamesATenantByItsIDAlone(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", "CREATE TENANT TYPE org AS INT64; CREATE TABLE members (org org, id INT64, PRIMARY KEY (id)) TENANT KEY (org)").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "123", "-c", "INSERT INTO members (id) VALUES (1)").wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", "BEGIN FOR TENANT '123'; INSERT INTO members (id) VALUES (2); COMMIT").wantExit(t, 0)
+	for name, args := range map[string][]string{
+		"--tenant org:123":                 {"--tenant", "org:123", "-c", "SELECT org, id FROM members ORDER BY id"},
+		"--tenant public.org:123":          {"--tenant", "public.org:123", "-c", "SELECT org, id FROM members ORDER BY id"},
+		"--tenant 123":                     {"--tenant", "123", "-c", "SELECT org, id FROM members ORDER BY id"},
+		"BEGIN READ ONLY":                  {"--tenant", "123", "-c", "BEGIN READ ONLY; SELECT org, id FROM members ORDER BY id; COMMIT"},
+		"BEGIN READ ONLY FOR TENANT '123'": {"-c", "BEGIN READ ONLY FOR TENANT '123'; SELECT org, id FROM members ORDER BY id; COMMIT"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := sqlCLI(t, s, "", append([]string{"--format", "json"}, args...)...)
+			r.wantExit(t, 0)
+			var rows []string
+			for _, rec := range r.jsonRecords(t) {
+				if _, ok := rec["id"]; ok {
+					rows = append(rows, fmt.Sprint(rec["org"], "/", rec["id"]))
+				}
+			}
+			if want := []string{"123/1", "123/2"}; !slices.Equal(rows, want) {
+				t.Errorf("the rows are %v, want %v\nstdout:\n%s", rows, want, r.stdout)
+			}
+		})
+	}
+	sqlCLI(t, s, "", "-c", "CREATE TENANT TYPE team AS STRING").wantExit(t, 0)
+	for _, args := range [][]string{
+		{"--tenant", "123", "-c", "SELECT id FROM members"},
+		{"-c", "BEGIN FOR TENANT '123'"},
+	} {
+		r := sqlCLI(t, s, "", args...)
+		r.wantExit(t, 1)
+		if !strings.Contains(r.stderr, "INVALID_REQUEST") {
+			t.Errorf("osmia sql %q wrote %q to the standard error, want INVALID_REQUEST", args, r.stderr)
+		}
+	}
+	sqlCLI(t, s, "", "--tenant", "org:123", "-c", "SELECT id FROM members").wantExit(t, 0)
 }

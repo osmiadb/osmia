@@ -157,7 +157,7 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 				begin += " READ ONLY"
 			}
 			if tn := a.Begin.GetTenant(); tn != nil {
-				begin += " FOR TENANT " + tn.GetType() + " " + tn.GetId()
+				begin += " FOR TENANT " + strings.TrimPrefix(tn.GetType()+" "+tn.GetId(), " ")
 			}
 			if f := a.Begin.GetFenceToken(); f != "" {
 				begin += " [" + f + "]"
@@ -564,8 +564,10 @@ func TestSessionRejectsControlWithTenant(t *testing.T) {
 
 // Without --tenant, BEGIN [READ ONLY] opens a transaction on the Global
 // Shard, and BEGIN [READ ONLY] FOR TENANT <type> '<id>' one of that tenant,
-// with the full name of its type. The prompt shows the tenant of the
-// transaction, also when it is aborted.
+// with the full name of its type. BEGIN FOR TENANT '<id>' sends the tenant
+// ID without a type. The prompt shows the tenant of the transaction, also
+// when it is aborted. An empty tenant ID fails before the session sends
+// anything, and opens no transaction on the Global Shard.
 func TestSessionBeginsATransactionOfTheTenantOfForTenant(t *testing.T) {
 	s, rec := startRecordingSession(t)
 	ctx := t.Context()
@@ -574,6 +576,8 @@ func TestSessionBeginsATransactionOfTheTenantOfForTenant(t *testing.T) {
 		{"BEGIN READ ONLY", "Transaction:BEGIN READ ONLY", "osmia*> "},
 		{"BEGIN FOR TENANT ws 't1'", "Transaction:BEGIN FOR TENANT public.ws t1", "osmia(public.ws:t1)*> "},
 		{"BEGIN READ ONLY FOR TENANT billing.ws 'a:b'", "Transaction:BEGIN READ ONLY FOR TENANT billing.ws a:b", "osmia(billing.ws:a:b)*> "},
+		{"BEGIN FOR TENANT 't1'", "Transaction:BEGIN FOR TENANT t1", "osmia(t1)*> "},
+		{"BEGIN READ ONLY FOR TENANT 'a:b'", "Transaction:BEGIN READ ONLY FOR TENANT a:b", "osmia(a:b)*> "},
 	} {
 		rec.calls = nil
 		if got := s.prompt(false); got != "osmia> " {
@@ -602,6 +606,12 @@ func TestSessionBeginsATransactionOfTheTenantOfForTenant(t *testing.T) {
 		}
 	}
 	rec.calls = nil
+	for _, begin := range []string{"BEGIN FOR TENANT ''", "BEGIN READ ONLY FOR TENANT ''", "BEGIN FOR TENANT org ''"} {
+		err := s.run(ctx, begin)
+		if se, ok := errors.AsType[*statementError](err); !ok || se.aborted || s.inTx() {
+			t.Errorf("run %q = %v, in a transaction %v, want a statementError and no transaction", begin, err, s.inTx())
+		}
+	}
 	if err := s.run(ctx, "CROSS TENANT SELECT * FROM t"); err != nil {
 		t.Fatal(err)
 	}
@@ -631,6 +641,7 @@ func TestSessionRunsOnlyTheTenantOfTheTenantFlag(t *testing.T) {
 		"BEGIN FOR TENANT other 't1'",
 		"BEGIN READ ONLY FOR TENANT billing.acme 't1'",
 		"BEGIN FOR TENANT \"public\".\"acme\" 'T1'",
+		"BEGIN FOR TENANT 't1'",
 	} {
 		err := s.run(ctx, sql)
 		if se, ok := errors.AsType[*statementError](err); !ok || se.aborted || s.inTx() {
@@ -683,17 +694,63 @@ func TestSessionRunsOnlyTheTenantOfTheTenantFlag(t *testing.T) {
 	}
 }
 
-// --tenant and OSMIA_TENANT take <type>:<id>. The first ':' ends the name of
-// the tenant type, which has the namespace public when it names none, so
-// the tenant ID can hold ':'. A value without ':', with an empty type or an
-// empty ID, or with a type that is not a name of one or two parts, fails
-// with the exit code 3 before osmia sends anything.
+// With --tenant <id>, which names no type, the session sends the tenant ID
+// without a type, and shows the ID alone in the prompt. BEGIN FOR TENANT
+// '<id>' of the same ID opens a transaction of it, and BEGIN FOR TENANT with
+// a type fails before the session sends anything, as the session cannot
+// know that the server finds the same type.
+func TestSessionWithATenantIDAloneSendsNoType(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	s.opts.tenant = &osmiav1.TenantKey{Id: "t1"}
+	ctx := t.Context()
+	if got := s.prompt(false); got != "osmia(t1)> " {
+		t.Errorf("the prompt = %q, want osmia(t1)> ", got)
+	}
+	for _, sql := range []string{"BEGIN FOR TENANT acme 't1'", "BEGIN FOR TENANT 't2'"} {
+		err := s.run(ctx, sql)
+		if se, ok := errors.AsType[*statementError](err); !ok || se.aborted || s.inTx() {
+			t.Errorf("run %q with --tenant t1 = %v, in a transaction %v, want a statementError and no transaction", sql, err, s.inTx())
+		}
+	}
+	if err := s.run(ctx, "SELECT * FROM t"); err != nil {
+		t.Fatal(err)
+	}
+	for _, begin := range []string{"BEGIN", "BEGIN READ ONLY FOR TENANT 't1'"} {
+		if err := s.run(ctx, begin); err != nil {
+			t.Fatalf("run %q: %v", begin, err)
+		}
+		if got := s.prompt(false); got != "osmia(t1)*> " {
+			t.Errorf("the prompt after %s = %q, want osmia(t1)*> ", begin, got)
+		}
+		if err := s.run(ctx, "ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{
+		"Query(:t1):SELECT * FROM t",
+		"Transaction:BEGIN FOR TENANT t1", "Transaction:ROLLBACK",
+		"Transaction:BEGIN READ ONLY FOR TENANT t1", "Transaction:ROLLBACK",
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Errorf("calls = %v, want %v", rec.calls, want)
+	}
+}
+
+// --tenant and OSMIA_TENANT take [<type>:]<id>. The first ':' ends the name
+// of the tenant type, which has the namespace public when it names none, so
+// the tenant ID can hold ':' after a type. A value without ':' is a tenant ID
+// with no type. An empty value, a value with an empty type or an empty ID,
+// and a value with a type that is not a name of one or two parts fail with
+// the exit code 3 before osmia sends anything.
 func TestTenantFlagTakesATypeAndAnID(t *testing.T) {
 	for v, want := range map[string]*osmiav1.TenantKey{
-		"ws:t1":          {Type: "public.ws", Id: "t1"},
-		"billing.ws:a:b": {Type: "billing.ws", Id: "a:b"},
-		` "b" . "ws" :x`: {Type: "b.ws", Id: "x"},
-		"ws::":           {Type: "public.ws", Id: ":"},
+		"ws:t1":                                {Type: "public.ws", Id: "t1"},
+		"billing.ws:a:b":                       {Type: "billing.ws", Id: "a:b"},
+		` "b" . "ws" :x`:                       {Type: "b.ws", Id: "x"},
+		"ws::":                                 {Type: "public.ws", Id: ":"},
+		"org:123":                              {Type: "public.org", Id: "123"},
+		"acme":                                 {Id: "acme"},
+		"0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091": {Id: "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"},
 	} {
 		got, err := parseTenant(v)
 		if err != nil || got.GetType() != want.GetType() || got.GetId() != want.GetId() {
@@ -703,7 +760,7 @@ func TestTenantFlagTakesATypeAndAnID(t *testing.T) {
 
 	// The address has no server: a run that sent a request would fail with
 	// the exit code 1.
-	for _, v := range []string{"acme", ":acme", "tk:", ":", "a.b.c:x", "a b:x", "'a':x", "a.:x", ".a:x", "a;:x", "SELECT:x"} {
+	for _, v := range []string{"", ":acme", "tk:", ":", "a.b.c:x", "a b:x", "'a':x", "a.:x", ".a:x", "a;:x", "SELECT:x"} {
 		for _, viaEnv := range []bool{false, true} {
 			args := []string{"sql", "--addr", "127.0.0.1:1", "-c", "SELECT 1"}
 			env := func(string) (string, bool) { return "", false }

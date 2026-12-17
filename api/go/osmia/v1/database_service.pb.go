@@ -356,7 +356,7 @@ type Value_BytesValue struct {
 }
 
 type Value_UuidValue struct {
-	UuidValue string `protobuf:"bytes,9,opt,name=uuid_value,json=uuidValue,proto3,oneof"` // The standard form, in lowercase with hyphens.
+	UuidValue string `protobuf:"bytes,9,opt,name=uuid_value,json=uuidValue,proto3,oneof"` // The standard form with hyphens. The server reads uppercase digits too, and writes lowercase.
 }
 
 type Value_TimestampValue struct {
@@ -608,9 +608,11 @@ func (x *MapEntry) GetValue() *Value {
 
 // TenantKey names one tenant: the name of its tenant type, and its tenant
 // ID. type is "<namespace>.<type>", or "<type>" for a type in the namespace
-// public. id is the tenant ID in the canonical text form of the base type of
-// the tenant type. A request that omits the message does not specify a
-// tenant.
+// public. A request that sets id and leaves type empty names the only tenant
+// type of the instance, and fails with INVALID_REQUEST when the instance has
+// no tenant type or more than one. id is the tenant ID in the canonical text
+// form of the base type of the tenant type; a UUID can have uppercase digits.
+// A request that omits the message does not specify a tenant.
 type TenantKey struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Type          string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`

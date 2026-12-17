@@ -51,7 +51,7 @@ func TestParseOfKindTakesOnlyCanonicalTenantIDs(t *testing.T) {
 	}{
 		{types.String, []string{"a", "007", "-0", "A.Z:a-z_0.9", strings.Repeat("x", MaxBytes)}, []string{"", "a b", "é", strings.Repeat("x", MaxBytes+1)}},
 		{types.UUID, []string{"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", "00000000-0000-0000-0000-000000000000"}, []string{
-			"0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091", "0193a4b27c1e7d3f9a2b4c5d6e7f8091", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f809", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f80911",
+			"0193a4b27c1e7d3f9a2b4c5d6e7f8091", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f809", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f80911",
 			"0193a4b2_7c1e-7d3f-9a2b-4c5d6e7f8091", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f809g", "{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}",
 		}},
 		{types.Int64, []string{"0", "7", "-7", "42", "9223372036854775807", "-9223372036854775808"}, []string{
@@ -76,6 +76,11 @@ func TestParseOfKindTakesOnlyCanonicalTenantIDs(t *testing.T) {
 			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue || id != (Key{}) {
 				t.Errorf("ParseOfKind(%s, %q) = %+v, %v, want INVALID_VALUE", c.kind, s, id, err)
 			}
+		}
+	}
+	for _, s := range []string{"0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091", "0193a4b2-7C1E-7d3f-9A2B-4c5d6e7f8091"} {
+		if id, err := ParseOfKind(7, types.UUID, s, "the tenant"); err != nil || id != (Key{typeID: 7, id: "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}) {
+			t.Errorf("ParseOfKind(UUID, %q) = %+v, %v, want the tenant ID in lowercase", s, id, err)
 		}
 	}
 	if _, err := ParseOfKind(7, types.Bool, "true", "the tenant"); err == nil {
@@ -167,6 +172,18 @@ func TestAKeyIsATenantTypeAndATenantID(t *testing.T) {
 // (ID 8), and the nominal type public.task_id, which is no tenant type.
 type fakeTypes struct{}
 
+func (fakeTypes) OnlyTenantType() (Type, int, error) { return Type{}, 2, nil }
+
+// onlyTypes is a catalog whose types Type finds as fakeTypes does, and that
+// has n tenant types, with only as the one tenant type when n is 1.
+type onlyTypes struct {
+	fakeTypes
+	n    int
+	only Type
+}
+
+func (c onlyTypes) OnlyTenantType() (Type, int, error) { return c.only, c.n, nil }
+
 func (fakeTypes) Type(schema, name string) (Type, error) {
 	switch {
 	case schema != "public" && schema != "billing":
@@ -196,6 +213,7 @@ func TestResolveFindsTheTenantTypeInTheCatalog(t *testing.T) {
 		{"org", "acme", Key{typeID: 7, id: "acme"}},
 		{"public.org", "acme", Key{typeID: 7, id: "acme"}},
 		{"billing.account", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", Key{typeID: 8, id: "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}},
+		{"billing.account", "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091", Key{typeID: 8, id: "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}},
 	} {
 		if k, err := Resolve(fakeTypes{}, c.typ, c.id, of); err != nil || k != c.want {
 			t.Errorf("Resolve(%q, %q) = %+v, %v, want %+v", c.typ, c.id, k, err, c.want)
@@ -219,12 +237,53 @@ func TestResolveFindsTheTenantTypeInTheCatalog(t *testing.T) {
 		{"public.uuid", "acme", reasons.InvalidRequest},
 		{"Nullable", "acme", reasons.InvalidRequest},
 		{"org", "a b", reasons.InvalidValue},
-		{"billing.account", "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091", reasons.InvalidValue},
+		{"billing.account", "0193a4b27c1e7d3f9a2b4c5d6e7f8091", reasons.InvalidValue},
 	} {
 		k, err := Resolve(fakeTypes{}, c.typ, c.id, of)
 		e, ok := errors.AsType[*dberr.Error](err)
 		if !ok || e.Reason() != c.reason || k != (Key{}) {
 			t.Errorf("Resolve(%q, %q) = %+v, %v, want %s", c.typ, c.id, k, err, c.reason.Reason())
+		}
+	}
+}
+
+// A request that gives an id and no type names the only tenant type of the
+// catalog. With no tenant type, or with two or more, it fails with
+// INVALID_REQUEST, and the id still follows the canonical form of the base
+// type of the one tenant type.
+func TestResolveInfersTheOnlyTenantType(t *testing.T) {
+	const of = "the field tenant of QueryRequest"
+	account := Type{ID: 8, Tenant: true, Base: types.UUID}
+	counter := Type{ID: 9, Tenant: true, Base: types.Int64}
+	for _, c := range []struct {
+		cat  Types
+		id   string
+		want Key
+	}{
+		{onlyTypes{n: 1, only: account}, "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", Key{typeID: 8, id: "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}},
+		{onlyTypes{n: 1, only: account}, "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091", Key{typeID: 8, id: "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}},
+		{onlyTypes{n: 1, only: counter}, "-7", Key{typeID: 9, id: "-7"}},
+	} {
+		if k, err := Resolve(c.cat, "", c.id, of); err != nil || k != c.want {
+			t.Errorf("Resolve(%+v, \"\", %q) = %+v, %v, want %+v", c.cat, c.id, k, err, c.want)
+		}
+	}
+	for _, c := range []struct {
+		cat    Types
+		id     string
+		reason reasons.Error
+	}{
+		{onlyTypes{n: 0}, "acme", reasons.InvalidRequest},
+		{onlyTypes{n: 2}, "acme", reasons.InvalidRequest},
+		{onlyTypes{n: 3}, "acme", reasons.InvalidRequest},
+		{fakeTypes{}, "acme", reasons.InvalidRequest},
+		{onlyTypes{n: 1, only: counter}, "007", reasons.InvalidValue},
+		{onlyTypes{n: 1, only: account}, "acme", reasons.InvalidValue},
+	} {
+		k, err := Resolve(c.cat, "", c.id, of)
+		e, ok := errors.AsType[*dberr.Error](err)
+		if !ok || e.Reason() != c.reason || k != (Key{}) {
+			t.Errorf("Resolve(%+v, \"\", %q) = %+v, %v, want %s", c.cat, c.id, k, err, c.reason.Reason())
 		}
 	}
 }

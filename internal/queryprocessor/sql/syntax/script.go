@@ -58,7 +58,7 @@ func Blank(text string) bool {
 }
 
 // TxControl is a statement that begins or ends an interactive transaction
-// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT <type> '<tenant ID>']],
+// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT [<type>] '<tenant ID>']],
 // COMMIT, or ROLLBACK. The CLI does not send it to the server as SQL.
 type TxControl struct {
 	// Kind is statements.Begin, statements.Commit, or statements.Rollback.
@@ -74,7 +74,8 @@ type TxControl struct {
 // ForTenant is the tenant that FOR TENANT of BEGIN names: the name of a
 // tenant type and a tenant ID.
 type ForTenant struct {
-	// Type is the name of the tenant type, with or without its namespace.
+	// Type is the name of the tenant type, with or without its namespace,
+	// or nil when the statement leaves it out.
 	Type *ObjectName
 	// ID is the tenant ID.
 	ID string
@@ -82,8 +83,8 @@ type ForTenant struct {
 
 // ParseTxControl reads a statement that begins with BEGIN, COMMIT, or
 // ROLLBACK. ok is false when the statement begins with another word. err is
-// not nil when the rest of the statement is not valid. The statement can end
-// with ';'.
+// not nil when the rest of the statement is not valid, which includes an
+// empty tenant ID after FOR TENANT. The statement can end with ';'.
 func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 	p := &parser{lex: lexer{src: sql}}
 	defer func() {
@@ -120,8 +121,15 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 			if !p.acceptKeyword("TENANT") {
 				p.unexpected("TENANT")
 			}
-			typ := p.objectName("the name of a tenant type")
-			tc.Tenant = &ForTenant{Type: typ, ID: p.expect(tString).text}
+			var typ *ObjectName
+			if p.peek().kind != tString {
+				typ = p.objectName("the name of a tenant type")
+			}
+			id := p.expect(tString)
+			if id.text == "" {
+				fail(id.pos, "the tenant ID of FOR TENANT is empty; a tenant ID is not empty")
+			}
+			tc.Tenant = &ForTenant{Type: typ, ID: id.text}
 		}
 	}
 	if p.peek().kind == tSemicolon {

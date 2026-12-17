@@ -294,3 +294,83 @@ func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 		admin.execDDL(t, sqlStep(createItems))
 	})
 }
+
+// A name in double quotes after AS keeps its uppercase letters in the
+// column of the result, of a SELECT and of RETURNING. ORDER BY, GROUP BY,
+// and a query that reads a query of WITH name the column in quotes, in its
+// case. A name without quotes that has an uppercase letter, a name of more
+// than 63 bytes, and a name in quotes that becomes the name of a field of a
+// Struct with an uppercase letter fail with INVALID_VALUE. A name in another
+// case, or the same name without quotes, names no column.
+func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createItems))
+			cl.batch(t, sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', NULL), (2, 'b', 1)"))
+			userID := []*osmiav1.Column{{Name: "userId", Type: "INT64"}}
+			cl.checkBoth(t, `SELECT id AS "userId" FROM items ORDER BY "userId" DESC`, nil, userID, int64Rows(2, 1), true)
+			cl.checkBoth(t, `WITH w AS (SELECT id AS "userId" FROM items) SELECT "userId" FROM w ORDER BY "userId"`, nil, userID, int64Rows(1, 2), true)
+			long := strings.Repeat("N", 63)
+			cl.checkBoth(t, `SELECT name AS "`+long+`", count(*) AS "N" FROM items GROUP BY "`+long+`" ORDER BY "`+long+`"`, nil,
+				[]*osmiav1.Column{{Name: long, Type: "STRING"}, {Name: "N", Type: "INT64"}},
+				[]*osmiav1.Row{values(stringValue("a"), int64Value(1)), values(stringValue("b"), int64Value(1))}, true)
+			res := cl.batch(t, sqlStep(`INSERT INTO items (id, name) VALUES (3, 'c') RETURNING id AS "newId", name`))
+			checkResult(t, "INSERT with RETURNING", res[0], []*osmiav1.Column{{Name: "newId", Type: "INT64"}, {Name: "name", Type: "STRING"}},
+				[]*osmiav1.Row{values(int64Value(3), stringValue("c"))}, true)
+
+			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
+			for _, sql := range []string{
+				"SELECT id AS userId FROM items",
+				`SELECT id AS "` + long + `N" FROM items`,
+				`SELECT (SELECT id AS "userId", name FROM items WHERE id = 1) AS s`,
+				`DELETE FROM items WHERE id = 3 RETURNING id AS newId`,
+			} {
+				cl.fails(t, invalidValue, sqlStep(sql))
+			}
+			cl.checkBoth(t, `SELECT DISTINCT id AS "userId" FROM items ORDER BY "userId"`, nil, userID, int64Rows(1, 2, 3), true)
+			cl.checkBoth(t, `WITH w AS (SELECT id AS "userId" FROM items) SELECT w."userId" FROM w ORDER BY w."userId"`, nil, userID, int64Rows(1, 2, 3), true)
+			cl.checkBoth(t, `SELECT id AS n FROM items ORDER BY "n"`, nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, int64Rows(1, 2, 3), true)
+			// An expression of GROUP BY names the column in quotes, in its
+			// case, and the same expression elsewhere reads the key.
+			k := []*osmiav1.Column{{Name: "k", Type: "INT64"}}
+			cl.checkBoth(t, `WITH w AS (SELECT id AS "userId" FROM items) SELECT "userId" + 1 AS k, count(*) AS n FROM w GROUP BY "userId" + 1 HAVING "userId" + 1 > 2 ORDER BY "userId" + 1`, nil,
+				[]*osmiav1.Column{{Name: "k", Type: "INT64"}, {Name: "n", Type: "INT64"}},
+				[]*osmiav1.Row{values(int64Value(3), int64Value(1)), values(int64Value(4), int64Value(1))}, true)
+			cl.checkBoth(t, `WITH w AS (SELECT id AS "userId" FROM items) SELECT w."userId" + 1 AS k FROM w GROUP BY w."userId" + 1 ORDER BY w."userId" + 1`, nil, k, int64Rows(2, 3, 4), true)
+			cl.checkBoth(t, `SELECT id + 1 AS k FROM items GROUP BY "id" + 1 HAVING id + 1 > 0 ORDER BY id + 1`, nil, k, int64Rows(2, 3, 4), true)
+
+			// A name without quotes keeps its case, and names no column whose
+			// name in quotes has uppercase letters.
+			column := func(name string) map[string]string {
+				return map[string]string{"objectType": "COLUMN", "objectName": name}
+			}
+			at := func(offset string) map[string]string {
+				return map[string]string{"objectType": "COLUMN", "sqlOffset": offset}
+			}
+			for _, q := range []struct {
+				sql      string
+				metadata map[string]string
+			}{
+				{`SELECT id AS "userId" FROM items ORDER BY userid`, column("public.items.userid")},
+				{`SELECT id AS "userId" FROM items ORDER BY userId`, column("public.items.userId")},
+				{`SELECT name AS "Name", count(*) AS "N" FROM items GROUP BY Name`, column("public.items.Name")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT userId FROM w ORDER BY userId`, at("52")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT "userId" FROM w ORDER BY userId`, at("77")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT w.userId FROM w`, at("54")},
+				{`SELECT DISTINCT id AS "userId" FROM items ORDER BY userId`, at("51")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT userId + 1, count(*) FROM w GROUP BY "userId" + 1`, at("52")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT count(*) FROM w GROUP BY "userId" + 1 HAVING userId + 1 > 0`, at("97")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT count(*) FROM w GROUP BY "userId" + 1 ORDER BY userId + 1`, at("99")},
+				{`WITH w AS (SELECT id AS "userId" FROM items) SELECT w.userId + 1 FROM w GROUP BY w."userId" + 1`, at("54")},
+			} {
+				cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: q.metadata}, sqlStep(q.sql))
+			}
+		},
+	})
+}

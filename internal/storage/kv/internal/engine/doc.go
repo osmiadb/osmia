@@ -543,7 +543,9 @@
 // when the state changed, the rewrite looks up again only the keys of the
 // live values, in the current state, and rewrites the value file of that
 // state; when that state no longer has the value file, the rewrite ends
-// with no change. It checks the free space of the disk after the check of
+// with no change. The steps that ran meanwhile can fill level 0, so when
+// the rewrite would dissolve the value file and level 0 has Level0RunsMax
+// runs, it also ends with no change, and the row 8 waits for room again. It checks the free space of the disk after the check of
 // the liveness, and writes its files and switches the manifest with stepMu
 // held, as each step does. One rewrite of a value file checks its values at
 // a time: a step that chooses another one waits for it, and so does Close

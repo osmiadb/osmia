@@ -80,8 +80,9 @@ type valueStats struct {
 // which a hold keeps, and the other steps run meanwhile. Then rewriteValue
 // takes stepMu again. When the state changed, it looks up the keys of the
 // live values again in the current state, and rewrites the value file of
-// that state; when that state no longer has the value file of cur, it ends
-// with no change. With checkRoom, it writes nothing, and sets r.NoRoom, when
+// that state; when that state no longer has the value file of cur, or when
+// the rewrite dissolves the value file and level 0 of that state has
+// Level0RunsMax runs, it ends with no change. With checkRoom, it writes nothing, and sets r.NoRoom, when
 // the disk has less free space than r.MayWrite. It writes each file, and
 // switches the manifest, with stepMu held.
 //
@@ -124,6 +125,12 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 		gen = cur.Generation() + 1
 		what = fmt.Sprintf("the rewrite of the value file %d into the generation %d", st.value, gen)
 	}
+	dissolve := len(l.live) > 0 && st.row == 8 && underHalf(l.bytes, uint64(max(e.fixed.ValueSplitMin, 0)))
+	if dissolve && int64(len(cur.Runs(0))) >= e.fixed.Level0RunsMax {
+		// The steps that ran while it checked the values filled level 0, so
+		// the run of the dissolve has no room.
+		return nil
+	}
 	if checkRoom {
 		ok, err := e.room(r.MayWrite)
 		if err != nil {
@@ -141,7 +148,7 @@ func (e *Engine) rewriteValue(cur *manifest.State, st step, checkRoom bool, r *R
 	case len(l.live) == 0:
 		stats.outcome = valueRemoved
 		b.SetValueFiles(withoutValueFile(cur.ValueFiles(), f.ID))
-	case st.row == 8 && underHalf(l.bytes, uint64(max(e.fixed.ValueSplitMin, 0))):
+	case dissolve:
 		stats.outcome = valueDissolved
 		out, err := e.dissolve(cur, vr, l.live, gen)
 		if err != nil {

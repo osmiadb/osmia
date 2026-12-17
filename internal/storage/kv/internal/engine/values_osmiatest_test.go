@@ -376,3 +376,47 @@ func TestAFlushOvertakesTheCheckOfTheValuesOfARewrite(t *testing.T) {
 		})
 	}
 }
+
+// TestFlushesThatFillLevel0StopTheDissolveOfARewrite runs the rewrite of a
+// value file of 8 values, 1 of them live, as the row 8 chooses it, with
+// level 0 one run under Level0RunsMax. The rewrite checks the liveness of
+// the values without the lock of the steps, and a hook flushes batches
+// meanwhile until level 0 has Level0RunsMax runs. The one live value is
+// under half of ValueSplitMin, so the rewrite would dissolve it into a new
+// run of level 0: it ends with no change instead, and level 0 keeps
+// Level0RunsMax runs. The value file stays, and the reads keep each value.
+func TestFlushesThatFillLevel0StopTheDissolveOfARewrite(t *testing.T) {
+	f := valueFixed()
+	f.Level0RunsMax = 4
+	e := mustOpen(t, options(vfs.NewMem(), f, nil))
+	id, _, want := valueRewriteState(t, e, keysOf("a", 7)...)
+	if got := len(e.current().Runs(0)); int64(got) >= f.Level0RunsMax {
+		t.Fatalf("before the rewrite, level 0 has %d runs, want fewer than %d", got, f.Level0RunsMax)
+	}
+	var flushes int
+	setHook(t, &onLiveScanned, func() {
+		for i := 0; int64(len(e.current().Runs(0))) < f.Level0RunsMax; i++ {
+			flushOnce(t, e, set(fmt.Sprintf("b%d", i), "v"))
+			want[fmt.Sprintf("b%d", i)] = "v"
+			flushes++
+		}
+	})
+	var outcomes []string
+	setHook(t, &onValue, func(s valueStats) { outcomes = append(outcomes, s.outcome.String()) })
+	if err := runValueRewrite(e, id, 8); err != nil {
+		t.Fatal(err)
+	}
+	if flushes == 0 {
+		t.Fatal("the hook ran no flush")
+	}
+	if got := len(e.current().Runs(0)); int64(got) != f.Level0RunsMax {
+		t.Fatalf("after the rewrite, level 0 has %d runs, want Level0RunsMax, %d", got, f.Level0RunsMax)
+	}
+	if len(outcomes) != 0 {
+		t.Fatalf("the rewrite ended with %v, want no change", outcomes)
+	}
+	if got := valueFilesOf(e); len(got) != 1 || got[0].ID != id {
+		t.Fatalf("after the rewrite, the state has the value files %+v, want the value file %d", got, id)
+	}
+	mustContain(t, e, want)
+}

@@ -101,8 +101,8 @@ func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) 
 	defer func() { <-sh.colTurn }()
 	// A checkpoint flushes the State Machine without the lock of the apply,
 	// so the install waits for it.
-	a.n.checkpointMu.Lock()
-	defer a.n.checkpointMu.Unlock()
+	a.n.checkpointTurn <- struct{}{}
+	defer func() { <-a.n.checkpointTurn }()
 	sh.applyMu.Lock()
 	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
 		sh.saved = lsn

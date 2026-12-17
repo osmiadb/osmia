@@ -211,7 +211,7 @@ func TestAnInstallAndACloseWaitForACheckpoint(t *testing.T) {
 				if err := dst.apply(t.Context(), extra[2]); err != nil {
 					t.Fatal(err)
 				}
-				started := make(chan struct{})
+				started, otherDone := make(chan struct{}), make(chan struct{})
 				var checkpointErr, otherErr error
 				workers := testworkers.Start(2, func(i int) error {
 					if i == 0 {
@@ -225,13 +225,18 @@ func TestAnInstallAndACloseWaitForACheckpoint(t *testing.T) {
 					} else {
 						otherErr = dst.n.Close(context.Background(), true)
 					}
+					close(otherDone)
 					return nil
 				})
 				<-started
-				dst.open()
+				synctest.Wait()
 				if n := dst.fsys.heldCreates.Load(); n != 0 {
 					t.Errorf("the %s created %d files while the sync of the checkpoint waited", c, n)
 				}
+				if returned(otherDone) {
+					t.Errorf("the %s ended while the sync of the checkpoint waited", c)
+				}
+				dst.open()
 				if err := workers.Wait(); err != nil {
 					t.Fatal(err)
 				}

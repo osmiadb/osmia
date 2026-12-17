@@ -90,7 +90,7 @@
 // its ShardLog so CommitLog reclaims old segments and resets pending WAL
 // bytes to 0. A checkpoint holds the lock of the apply of a shard only to
 // read its AppliedLSN() and freeze the memtable of its KV Store; the shard
-// applies the next entries while the flush syncs. checkpointMu orders the
+// applies the next entries while the flush syncs. checkpointTurn orders the
 // checkpoints with an install of a snapshot and with Close, which replace
 // and close the State Machine.
 //
@@ -401,10 +401,14 @@ type Node struct {
 	// transitions and of the retirement.
 	streamDefs streamCatalog
 
-	checkpointMu sync.Mutex
-	dueMu        sync.Mutex
-	due          time.Time
-	afterApply   atomic.Pointer[func(logentry.LSN)]
+	// checkpointTurn holds a token while a checkpoint runs, or an install
+	// of a snapshot replaces the State Machine. It is a channel and not a
+	// mutex, so that a test in a bubble of testing/synctest sees a wait for
+	// it as durable.
+	checkpointTurn chan struct{}
+	dueMu          sync.Mutex
+	due            time.Time
+	afterApply     atomic.Pointer[func(logentry.LSN)]
 	// beforeApply, when it is not nil, runs before the State Machine of a
 	// shard applies the entry at an LSN. Only tests set it.
 	beforeApply atomic.Pointer[func(*shardUnit, logentry.LSN)]
@@ -650,24 +654,25 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, memory *memlimit.Budget, 
 		}
 	}
 	n := &Node{
-		commitLog:   cl,
-		pool:        pool,
-		memory:      memory,
-		colCache:    colCache,
-		catalogs:    catalog.NewVersions(),
-		shards:      shards,
-		byID:        byID,
-		meta:        byID[shardmap.MetaID],
-		global:      byID[shardmap.GlobalID],
-		ref:         ref,
-		dataShards:  dataShards,
-		durable:     durable,
-		amount:      o.CheckpointAmount,
-		failed:      failed,
-		stopCh:      make(chan struct{}),
-		o:           o,
-		transitions: shardPass{name: "stream transitions"},
-		retirement:  shardPass{name: "position retirement"},
+		commitLog:      cl,
+		pool:           pool,
+		memory:         memory,
+		colCache:       colCache,
+		catalogs:       catalog.NewVersions(),
+		shards:         shards,
+		byID:           byID,
+		meta:           byID[shardmap.MetaID],
+		global:         byID[shardmap.GlobalID],
+		ref:            ref,
+		dataShards:     dataShards,
+		durable:        durable,
+		amount:         o.CheckpointAmount,
+		failed:         failed,
+		stopCh:         make(chan struct{}),
+		o:              o,
+		transitions:    shardPass{name: "stream transitions"},
+		retirement:     shardPass{name: "position retirement"},
+		checkpointTurn: make(chan struct{}, 1),
 	}
 	for _, sh := range shards {
 		sh.node = n
@@ -1160,11 +1165,11 @@ func (n *Node) setDue() {
 // the LSN that the shard applied and to freeze its memtable, so the shard
 // applies its next entries while the flush syncs. The flush holds that LSN
 // or a later one, and the journal of the shard drops the entries up to the
-// LSN that the flush made durable. checkpointMu orders the checkpoints with
+// LSN that the flush made durable. checkpointTurn orders the checkpoints with
 // each other, with an install of a snapshot, and with Close.
 func (n *Node) checkpoint() error {
-	n.checkpointMu.Lock()
-	defer n.checkpointMu.Unlock()
+	n.checkpointTurn <- struct{}{}
+	defer func() { <-n.checkpointTurn }()
 	n.dueMu.Lock()
 	n.due = time.Time{}
 	n.dueMu.Unlock()
@@ -1204,7 +1209,7 @@ func (n *Node) checkpoint() error {
 
 // checkpointShard makes the checkpoint of the shard sh, as checkpoint says,
 // and returns the LSN that the flush made durable, or 0 when the shard needs
-// no checkpoint. The caller holds checkpointMu.
+// no checkpoint. The caller holds checkpointTurn.
 func (n *Node) checkpointShard(sh *shardUnit) (logentry.LSN, error) {
 	sh.applyMu.Lock()
 	target := sh.machine.AppliedLSN()

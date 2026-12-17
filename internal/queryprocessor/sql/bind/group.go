@@ -285,8 +285,10 @@ func callsAggregate(e syntax.Expr) bool {
 // sameSyntax reports whether a and b are the same part of the syntax of a
 // statement at two places: the same nodes, with the same operators, names,
 // and literals, at any offsets and levels of nesting. A name in quotes is
-// the name without them, the name of a function does not depend on case,
-// and two occurrences of a parameter are the same parameter.
+// the name without them when both read the same names: a name with
+// uppercase letters in quotes is not the same name without quotes. The
+// name of a function does not depend on case, and two occurrences of a
+// parameter are the same parameter.
 func sameSyntax(a, b reflect.Value) bool {
 	if a.Kind() != b.Kind() {
 		return false
@@ -303,8 +305,8 @@ func sameSyntax(a, b reflect.Value) bool {
 		}
 		switch na := a.Interface().(type) {
 		case *syntax.Ident:
-			// A name in quotes is the same name.
-			return na.Name == b.Interface().(*syntax.Ident).Name
+			nb := b.Interface().(*syntax.Ident)
+			return na.Name == nb.Name && readsName(na) == readsName(nb)
 		case *syntax.Param:
 			// Each occurrence of a parameter has its own index.
 			return na.Name == b.Interface().(*syntax.Param).Name

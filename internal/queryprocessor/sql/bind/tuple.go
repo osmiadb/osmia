@@ -90,15 +90,18 @@ func (b *binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	}
 	k := len(left.Elems)
 	if e.Query != nil {
+		//msgcheck:allow name is the constant name of the operator
 		return b.compileTupleInQuery(e, left, name, sc)
 	}
 	rows := make([][]syntax.Expr, len(e.List))
 	for i, el := range e.List {
 		t, ok := el.(*syntax.Tuple)
 		if !ok {
+			//msgcheck:allow name is the constant name of the operator, and the offset and the sizes are numbers
 			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the element at the offset %d of the list of %s is not a tuple, and the list of IN with a tuple of %d expressions on its left holds tuples of %d expressions", el.Pos(), name, k, k))
 		}
 		if len(t.Elems) != k {
+			//msgcheck:allow name is the constant name of the operator, and the offset and the sizes are numbers
 			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the tuple at the offset %d of the list of %s has %d expressions, and the tuple on its left has %d", t.At, name, len(t.Elems), k))
 		}
 		rows[i] = t.Elems

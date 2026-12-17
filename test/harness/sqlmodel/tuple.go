@@ -62,6 +62,7 @@ func inTuples(a []Value, bs [][]Value, not bool) (Value, error) {
 		return history.NullValue(), nil
 	case tTrue:
 		return history.BoolValue(!not), nil
+	case tFalse:
 	}
 	return history.BoolValue(not), nil
 }

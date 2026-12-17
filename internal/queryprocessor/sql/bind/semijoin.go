@@ -372,6 +372,7 @@ func safeTerm(x *Expr) bool {
 		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safe(y) })
 	case FormAnd, FormOr, FormNot:
 		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safeTerm(y) })
+	case FormOther, FormHas, FormHasAny, FormHasAll, FormInQuery, FormOptional, FormTupleIn, FormTupleInQuery, FormExists:
 	}
 	return false
 }

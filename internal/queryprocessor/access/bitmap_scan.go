@@ -25,7 +25,9 @@ type BitmapScanOptions struct {
 	// OrderByKey scans the range KeyRange of the primary key or of a UNIQUE
 	// constraint in the order of the key (descending when OrderPKDesc is
 	// true), intersecting with the candidate bitmap and lazy link probes,
-	// and records the reads of the key through KeySource.
+	// and records the reads of the key through KeySource. A scan in the
+	// order of a UNIQUE constraint passes over its entries that hold NULL:
+	// no row of the scan holds NULL in the columns of the constraint.
 	OrderByKey  bool
 	OrderPKDesc bool
 	KeyRange    Range
@@ -101,9 +103,10 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 				src = opts.RowSource
 			}
 			_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
-				Reverse:   opts.OrderPKDesc,
-				LazyLinks: opts.LazyLinks,
-				ScanLimit: PageScanNoLimit,
+				Reverse:    opts.OrderPKDesc,
+				LazyLinks:  opts.LazyLinks,
+				ScanLimit:  PageScanNoLimit,
+				NonNullKey: opts.KeyRange.Key.Kind == catalog.UniqueKeyKind,
 			}, func(row Row, size int) (PageAction, error) {
 				more, err := fn(row, size)
 				if err != nil || !more {
@@ -121,10 +124,11 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 			src = opts.RowSource
 		}
 		_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
-			Reverse:   opts.OrderPKDesc,
-			Where:     opts.Where,
-			LazyLinks: opts.LazyLinks,
-			ScanLimit: PageScanNoLimit,
+			Reverse:    opts.OrderPKDesc,
+			Where:      opts.Where,
+			LazyLinks:  opts.LazyLinks,
+			ScanLimit:  PageScanNoLimit,
+			NonNullKey: opts.KeyRange.Key.Kind == catalog.UniqueKeyKind,
 		}, func(row Row, size int) (PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -13,12 +14,16 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -180,10 +185,10 @@ type pathRun struct {
 	reason     string
 }
 
-// runPath runs the SELECT sql over the table tbl and the projection proj,
+// runPath runs the SELECT sql over the tables of kv and the projection proj,
 // with the page of req or without pages for a size of 0, after the
 // statement holds held bytes.
-func runPath(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesstest.Projection, sql string, params *bind.ParamValues, req PageRequest, held int) pathRun {
+func runPath(t *testing.T, kv *pageTestTxn, proj *accesstest.Projection, sql string, params *bind.ParamValues, req PageRequest, held int) pathRun {
 	t.Helper()
 	tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: proj}, reverse: map[string]*bitmap.RoaringBitmap{}}
 	acct := newMemAcct(t, nil)
@@ -202,7 +207,7 @@ func runPath(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesstest
 		res, err = Execute(tx, acct, planSQL(t, kv, sql, nil, false), params, &pageTestLeader{})
 		out.rows = ids(res.Rows)
 	} else {
-		p, fp := compilePaginated(t, tbl, sql, nil)
+		p, fp := compilePaginatedIn(t, kv.cat, sql)
 		sink := &pageStreamSink{}
 		req.Fingerprint = fp
 		var tokens PageTokens
@@ -218,6 +223,21 @@ func runPath(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesstest
 	}
 	out.peak, out.reads = acct.PeakMemory(), tx.record()
 	return out
+}
+
+// compilePaginatedIn compiles the paginated SELECT sql over the tables of
+// cat, and returns its plan and its fingerprint.
+func compilePaginatedIn(t *testing.T, cat catalog.Reader, sql string) (plan.Plan, [32]byte) {
+	t.Helper()
+	parsed, perr := syntax.ParseCanonical(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Paginated: true})
+	if err != nil {
+		t.Fatalf("bind %q: %v", sql, err)
+	}
+	return plan.Build(bound.Statement), QueryFingerprint(parsed, nil, tenant.Key{})
 }
 
 // pathQuery is a statement of TestOrderPathsReadAlikeWithOrWithoutTheFiles,
@@ -312,8 +332,8 @@ func TestOrderPathsReadAlikeWithOrWithoutTheFiles(t *testing.T) {
 				name := fmt.Sprintf("%s used=%d limit=%d", q.sql, used, limit)
 				run := func(token string) pathRun {
 					req := PageRequest{Size: 7, Token: token, ScanLimit: limit}
-					files := runPath(t, tbl, kv, proj, q.sql, q.params, req, 0)
-					kvOnly := runPath(t, tbl, kv, empty, q.sql, q.params, req, 0)
+					files := runPath(t, kv, proj, q.sql, q.params, req, 0)
+					kvOnly := runPath(t, kv, empty, q.sql, q.params, req, 0)
 					if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next || files.prev != kvOnly.prev || files.reason != kvOnly.reason {
 						t.Fatalf("%s after %q gives %v (next %q, prev %q, %s) with the files, and %v (next %q, prev %q, %s) without", name, token, files.rows, files.next, files.prev, files.reason, kvOnly.rows, kvOnly.next, kvOnly.prev, kvOnly.reason)
 					}
@@ -415,14 +435,14 @@ func TestStringCandidateTopKReachesTheMemoryLimitAlike(t *testing.T) {
 		// room is the most bytes that the statement can hold before the
 		// scan, with no failure over the KV Store alone.
 		room := sort.Search(account.MemoryMax, func(held int) bool {
-			return runPath(t, tbl, kv, empty, sql, nil, PageRequest{}, held).reason != ""
+			return runPath(t, kv, empty, sql, nil, PageRequest{}, held).reason != ""
 		}) - 1
 		if room < 0 || room == account.MemoryMax-1 {
 			t.Fatalf("%s fails with any held bytes, or with none: %d", sql, room)
 		}
 		for _, held := range []int{room, room + 1} {
-			files := runPath(t, tbl, kv, proj, sql, nil, PageRequest{}, held)
-			kvOnly := runPath(t, tbl, kv, empty, sql, nil, PageRequest{}, held)
+			files := runPath(t, kv, proj, sql, nil, PageRequest{}, held)
+			kvOnly := runPath(t, kv, empty, sql, nil, PageRequest{}, held)
 			if files.reason != kvOnly.reason || !slices.Equal(files.rows, kvOnly.rows) {
 				t.Errorf("%s after %d bytes gives %v (%q) with the files, and %v (%q) without", sql, held, files.rows, files.reason, kvOnly.rows, kvOnly.reason)
 			}
@@ -549,5 +569,416 @@ func TestPivotAndNarrowingRecordTheReadsOfTheirRows(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A page in the order of a UNIQUE constraint that ends at the last row of
+// WHERE has no next page, though entries that WHERE leaves out follow it:
+// the entries of NULL, or of rows out of the bitmaps of WHERE. A range of the column of
+// the constraint in the top-level AND of WHERE bounds the entries that the
+// scan reads, with and without the .cpart files.
+func TestUniqueOrderPagesEndAtTheLastRowOfWhere(t *testing.T) {
+	const n = 3000
+	_, kv, proj, rows := pathsTable(t, n, nil)
+	for _, c := range []struct {
+		sql  string
+		size int
+		keep func(r pathRow) bool
+	}{
+		// 450 rows, with the 150 entries of NULL after them.
+		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u", 15, func(r pathRow) bool { return r.p == 1 && r.u != nil }},
+		// 30 rows, with the 100 entries of the rows 99 to 0, out of WHERE,
+		// after them.
+		{"SELECT id FROM t WHERE q BETWEEN 100 AND 104 ORDER BY w", 10, func(r pathRow) bool { return r.q >= 100 && r.q <= 104 }},
+	} {
+		want := 0
+		for _, r := range rows {
+			if c.keep(r) {
+				want++
+			}
+		}
+		if want%c.size != 0 {
+			t.Fatalf("%s has %d rows, which do not fill pages of %d rows", c.sql, want, c.size)
+		}
+		for _, p := range []*accesstest.Projection{proj, accesstest.New()} {
+			token := ""
+			for page := 0; ; page++ {
+				run := runPath(t, kv, p, c.sql, nil, PageRequest{Size: uint32(c.size), Token: token}, 0)
+				if run.reason != "" || len(run.rows) != c.size {
+					t.Fatalf("%s gives %d rows (%s) in the page %d, want %d", c.sql, len(run.rows), run.reason, page, c.size)
+				}
+				if token = run.next; token == "" {
+					if (page+1)*c.size != want {
+						t.Fatalf("%s ends after %d pages, want %d", c.sql, page+1, want/c.size)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	// The rows of u >= 5900 are the 48 rows from 2950, apart from 2965 and
+	// 2985, whose u is NULL.
+	const sql = "SELECT id FROM t WHERE p = 1 AND u >= 5900 ORDER BY u"
+	for _, p := range []*accesstest.Projection{proj, accesstest.New()} {
+		kv.ranged = map[keys.Kind]int{}
+		run := runPath(t, kv, p, sql, nil, PageRequest{Size: 100}, 0)
+		read := kv.ranged[keys.UniqueEntry]
+		kv.ranged = nil
+		if want := []int64{2950, 2955, 2960, 2970, 2975, 2980, 2990, 2995}; !slices.Equal(run.rows, want) || run.next != "" {
+			t.Fatalf("%s gives %v (next %q), want %v and no next page", sql, run.rows, run.next, want)
+		}
+		if read > 48 {
+			t.Errorf("%s reads %d entries of uq_u, want at most the 48 entries of u >= 5900", sql, read)
+		}
+	}
+}
+
+// budgetTxn is a readsTxn whose record of the reads holds at most budget
+// bytes, as the record of a transaction does: a read that would grow it
+// past budget fails with TX_TOO_LARGE. charges holds the size of each read
+// in its order, and kinds its kind: 'k' for a key, 'r' for a range, and
+// 'v' for a reverse bitmap read.
+type budgetTxn struct {
+	*readsTxn
+	budget, used int64
+	charges      []int64
+	kinds        []byte
+}
+
+func (b *budgetTxn) charge(kind byte, n int64) error {
+	if b.used+n > b.budget {
+		return dberr.New(reasons.TxTooLarge, fmt.Sprintf("the record of the reads reaches %d bytes, over the limit of %d bytes", b.used+n, b.budget))
+	}
+	b.used += n
+	b.charges, b.kinds = append(b.charges, n), append(b.kinds, kind)
+	return nil
+}
+
+func (b *budgetTxn) RemainingReadRecord() int64 { return b.budget - b.used }
+
+func (b *budgetTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	if err := b.RecordReadKey(src, key); err != nil {
+		return nil, false, err
+	}
+	return b.colTestTxn.Get(src, key)
+}
+
+func (b *budgetTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := b.RecordReadRange(src, lower, upper); err != nil {
+		return err
+	}
+	return b.colTestTxn.Scan(src, lower, upper, fn)
+}
+
+func (b *budgetTxn) RecordReadKey(src catalog.ReadSource, key []byte) error {
+	if err := b.charge('k', account.KeyReadSize(key)); err != nil {
+		return err
+	}
+	return b.readsTxn.RecordReadKey(src, key)
+}
+
+func (b *budgetTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
+	if err := b.charge('r', account.RangeReadSize(lower, upper)); err != nil {
+		return err
+	}
+	return b.readsTxn.RecordReadRange(src, lower, upper)
+}
+
+func (b *budgetTxn) RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error {
+	prefix, err := keyspace.BitmapReversePrefix(tableID, indexID, kt)
+	if err != nil {
+		return err
+	}
+	enc := rows.Clone()
+	enc.RunOptimize()
+	if err := b.charge('v', account.ReverseBitmapReadSize(prefix, enc.EncodedLen())); err != nil {
+		return err
+	}
+	return b.readsTxn.RecordReadReverseBitmap(src, tableID, indexID, kt, rows)
+}
+
+// A walk of the 0x00 entries of d pivots to CandidateTopK only when the
+// transaction can still record both the span that the walk read and the
+// reverse bitmap read of the rest of the candidates. With room for less
+// than both, though for the reverse read alone, the page goes on with the
+// walk and gives the same rows, with and without the .cpart files.
+func TestPivotFitsTheSpanOfTheWalkInTheRecord(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	defer testport.SetSmallThresholds(false)
+	if testport.Threshold(2, 1) != 1 {
+		t.Skip("the pivot needs the small thresholds of the test-only build")
+	}
+	const n = 3000
+	tbl, kv, proj, _ := pathsTable(t, n, []int64{10, 500})
+	setUsed(t, kv, tbl, n)
+	const sql = "SELECT id FROM t WHERE p = 1 ORDER BY d"
+	for _, p := range []*accesstest.Projection{proj, accesstest.New()} {
+		run := func(budget int64) (tx *budgetTxn, rows []int64, pivoted bool, err error) {
+			tx = &budgetTxn{readsTxn: &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: p}, reverse: map[string]*bitmap.RoaringBitmap{}}, budget: budget}
+			pivots := testport.SceneCount("bitmap_order_stream_pivot")
+			plan, fp := compilePaginated(t, tbl, sql, nil)
+			sink := &pageStreamSink{}
+			_, err = StreamPage(tx, newMemAcct(t, nil), plan, bind.Values(), &pageTestLeader{}, PageRequest{Size: 7, Fingerprint: fp}, sink)
+			return tx, ids(sink.rows), testport.SceneCount("bitmap_order_stream_pivot") > pivots, err
+		}
+		free, want, pivoted, err := run(math.MaxInt64)
+		if err != nil || !pivoted {
+			t.Fatalf("%s gives %v and pivots: %v, want no error and a pivot", sql, err, pivoted)
+		}
+		// The walk records its span, and CandidateTopK then records the
+		// reverse bitmap read of the rest of the candidates.
+		at := slices.Index(free.kinds, 'v')
+		if at < 1 || free.kinds[at-1] != 'r' {
+			t.Fatalf("%s records the reads %q, want the span of the walk before the reverse read", sql, free.kinds)
+		}
+		var before int64
+		for _, c := range free.charges[:at-1] {
+			before += c
+		}
+		span, reverse := free.charges[at-1], free.charges[at]
+		_, got, pivoted, err := run(before + span + reverse - 1)
+		if err != nil || pivoted || !slices.Equal(got, want) {
+			t.Errorf("%s with room for %d bytes after the walk, for a span of %d bytes and a reverse read of %d bytes, gives %v (%v) and pivots: %v, want %v with no pivot", sql, span+reverse-1, span, reverse, got, err, pivoted, want)
+		}
+	}
+}
+
+// linkedRow is a row of the table items of linkedTables, as the oracle of
+// the test reads it, with the flag of its target.
+type linkedRow struct {
+	id, p, d, r int64
+	flag        bool
+}
+
+// linkedTables returns the tables targets (id INT64, flag INT64), PRIMARY
+// KEY (id), INDEX (flag), with the rows 1 to 500, whose flag is 0 for one
+// row in five, and items (id INT64, p INT64, d INT64, r INT64, tid INT64,
+// pad STRING), PRIMARY KEY (id), INDEX (p), INDEX (d), INDEX (tid), LINK
+// tgt (tid) to targets, with n rows. p is 1 for one row in five, d has
+// ties, r is the id, tid is a target, and pad has many lengths. The
+// projection holds the rows of items in Row Groups of 64 rows, apart from
+// the rows of ids changed, whose d moved after the seal: they are marked.
+// It also returns the rows of items as the oracle reads them.
+func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTestTxn, *accesstest.Projection, []linkedRow) {
+	t.Helper()
+	i64 := types.Of(types.Int64)
+	targets := catalog.NewTable(45)
+	for _, name := range []string{"id", "flag"} {
+		if _, err := targets.AddColumn(name, i64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := targets.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := targets.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	items := catalog.NewTable(46)
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: i64},
+		{Name: "p", Type: i64},
+		{Name: "d", Type: i64},
+		{Name: "r", Type: i64},
+		{Name: "tid", Type: i64},
+		{Name: "pad", Type: types.Of(types.String)},
+	} {
+		if _, err := items.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := items.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []catalog.ColumnID{2, 3, 5} {
+		if _, err := items.AddIndex(col); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := items.AddLink("tgt", []catalog.ColumnID{5}, targets.ID, "public", "targets", true); err != nil {
+		t.Fatal(err)
+	}
+	kv := newPageTestTxn(newMultiCatalog(namedTable{"targets", targets}, namedTable{"items", items}))
+	at := access.Prepare(catalog.TableRef{Def: targets, Name: "public.targets"})
+	it := access.Prepare(catalog.TableRef{Def: items, Name: "public.items"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	for id := int64(1); id <= 500; id++ {
+		flag := int64(1)
+		if id%5 == 0 {
+			flag = 0
+		}
+		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(flag)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	encode := func(r linkedRow) *access.Row {
+		row, err := access.Encode(it, []types.Value{types.Int64Value(r.id), types.Int64Value(r.p), types.Int64Value(r.d), types.Int64Value(r.r), types.Int64Value(r.id%500 + 1), types.StringValue(strings.Repeat("y", int(r.id*13%180)))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &row
+	}
+	rows := make([]linkedRow, n)
+	for id := range n {
+		rows[id] = linkedRow{id: id, p: 2 + id%3, d: id * 37 % 400, r: id, flag: (id%500+1)%5 != 0}
+		if id%5 == 0 {
+			rows[id].p = 1
+		}
+		if err := access.ApplyBitmap(kv, acct, &it, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setUsed(t, kv, items, kv.nextNum)
+	proj := accesstest.New()
+	if err := proj.Seal(it, keyspace.NoTenant(), kv.nextNum, 64, colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range changed {
+		var old access.Row
+		if err := access.Scan(kv, acct, it, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, nil, func(r access.Row, _ int) (bool, error) {
+			if r.Values[0].AsInt64() == id {
+				old = r
+				return false, nil
+			}
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rows[id].d = 400 + id%7
+		if err := access.ApplyBitmap(kv, acct, &it, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := proj.MarkChanged(it, keyspace.NoTenant(), colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	return items, kv, proj, rows
+}
+
+// A scan in the order of an index whose rows pass a condition that the
+// caller checks and a link to another table reads alike with and without
+// the .cpart files of the table: over dense and sparse candidates, and with
+// cutoffs past a small ScanLimit, each page gives the same rows and tokens,
+// holds the same working memory, and records the same reads, and the pages
+// give the rows of the oracle. A scan with a LIMIT fails with
+// SIZE_LIMIT_EXCEEDED at the same limit both ways.
+func TestResidualAndLinkScansReadAlikeWithOrWithoutTheFiles(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	defer testport.SetSmallThresholds(false)
+	const n = 1500
+	items, kv, proj, rows := linkedTables(t, n, []int64{10, 500, 1495})
+	empty := accesstest.New()
+	keep := func(r linkedRow) bool { return r.p == 1 && r.r%3 == 0 && r.flag }
+	sparse, pivots := testport.SceneCount("bitmap_order_candidates_sparse"), testport.SceneCount("bitmap_order_stream_pivot")
+	for _, q := range []struct {
+		sql  string
+		desc bool
+	}{
+		{"SELECT i.id FROM items AS i WHERE i.p = 1 AND i.r % 3 = 0 AND i.tgt.flag = 1 ORDER BY i.d DESC", true},
+		{"SELECT i.id FROM items AS i WHERE i.p = 1 AND i.r % 3 = 0 AND i.tgt.flag = 1 ORDER BY i.d", false},
+	} {
+		order := func(a, b linkedRow) int {
+			c := cmp.Or(cmp.Compare(a.d, b.d), cmp.Compare(a.id, b.id))
+			if q.desc {
+				return -c
+			}
+			return c
+		}
+		var want []int64
+		for _, r := range slices.SortedFunc(slices.Values(rows), order) {
+			if keep(r) {
+				want = append(want, r.id)
+			}
+		}
+		dOf := func(ids []int64) []int64 {
+			ds := make([]int64, len(ids))
+			for i, id := range ids {
+				ds[i] = rows[id].d
+			}
+			return ds
+		}
+		for _, used := range []uint64{kv.nextNum, 100 * kv.nextNum} {
+			setUsed(t, kv, items, used)
+			for _, limit := range []int64{0, 2 << 10} {
+				name := fmt.Sprintf("%s used=%d limit=%d", q.sql, used, limit)
+				run := func(token string) pathRun {
+					req := PageRequest{Size: 7, Token: token, ScanLimit: limit}
+					files := runPath(t, kv, proj, q.sql, nil, req, 0)
+					kvOnly := runPath(t, kv, empty, q.sql, nil, req, 0)
+					if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next || files.prev != kvOnly.prev || files.reason != kvOnly.reason {
+						t.Fatalf("%s after %q gives %v (next %q, prev %q, %s) with the files, and %v (next %q, prev %q, %s) without", name, token, files.rows, files.next, files.prev, files.reason, kvOnly.rows, kvOnly.next, kvOnly.prev, kvOnly.reason)
+					}
+					if files.peak != kvOnly.peak {
+						t.Fatalf("%s after %q holds %d bytes with the files, and %d without", name, token, files.peak, kvOnly.peak)
+					}
+					if files.reads != kvOnly.reads {
+						t.Fatalf("%s after %q records other reads with the files:\n%s\nwithout:\n%s", name, token, files.reads, kvOnly.reads)
+					}
+					if files.reason != "" {
+						t.Fatalf("%s after %q fails with %s", name, token, files.reason)
+					}
+					return files
+				}
+				var got []int64
+				token, pages := "", 0
+				var page pathRun
+				for ; pages < 1000; pages++ {
+					page = run(token)
+					got = append(got, page.rows...)
+					if page.next == "" {
+						break
+					}
+					token = page.next
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s gives %d rows in pages, want %d: %s", name, len(got), len(want), diffIDs(got, want))
+				}
+				if limit > 0 && pages <= (len(want)+6)/7 {
+					t.Errorf("%s gives its rows in %d pages, want more pages, which the ScanLimit cuts off", name, pages+1)
+				}
+				var back []int64
+				for prev := page.prev; prev != ""; {
+					p := run(prev)
+					back = append(slices.Clone(p.rows), back...)
+					prev = p.prev
+				}
+				if len(back) > 0 && !slices.Equal(back, want[:len(back)]) {
+					t.Errorf("%s gives %v back from its last page, want %v", name, back, want[:len(back)])
+				}
+			}
+
+			// room is the most bytes that the statement can hold before
+			// the scan, with no failure over the KV Store alone.
+			sql := q.sql + " LIMIT 20"
+			room := sort.Search(account.MemoryMax, func(held int) bool {
+				return runPath(t, kv, empty, sql, nil, PageRequest{}, held).reason != ""
+			}) - 1
+			if room < 0 || room == account.MemoryMax-1 {
+				t.Fatalf("%s fails with any held bytes, or with none: %d", sql, room)
+			}
+			for _, held := range []int{room, room + 1} {
+				files := runPath(t, kv, proj, sql, nil, PageRequest{}, held)
+				kvOnly := runPath(t, kv, empty, sql, nil, PageRequest{}, held)
+				if files.reason != kvOnly.reason || !slices.Equal(files.rows, kvOnly.rows) || files.peak != kvOnly.peak {
+					t.Errorf("%s after %d bytes gives %v (%q, %d bytes at the peak) with the files, and %v (%q, %d bytes) without", sql, held, files.rows, files.reason, files.peak, kvOnly.rows, kvOnly.reason, kvOnly.peak)
+				}
+				if fail := files.reason != ""; fail != (held > room) {
+					t.Errorf("%s after %d bytes, with room for %d, fails: %v", sql, held, room, fail)
+				}
+				// A statement with no pages orders the rows of a value of d
+				// in no promised order: the values of d are the oracle's.
+				if held == room && (!slices.Equal(dOf(files.rows), dOf(want[:20])) || files.reads != kvOnly.reads) {
+					t.Errorf("%s gives %v with the files, want the values of d of %v, and records the reads alike: %v", sql, files.rows, want[:20], files.reads == kvOnly.reads)
+				}
+			}
+		}
+	}
+	if testport.Threshold(2, 1) == 1 && (testport.SceneCount("bitmap_order_candidates_sparse") == sparse || testport.SceneCount("bitmap_order_stream_pivot") == pivots) {
+		t.Errorf("no scan took CandidateTopK for sparse candidates, or no walk pivoted to it")
 	}
 }

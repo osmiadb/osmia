@@ -166,6 +166,27 @@ func (e *entryKeys) decodeEntry(key []byte) ([]byte, []keyspace.EntryValue, erro
 	return rowKey, entryVals, nil
 }
 
+// keyRow returns the values of the columns of the primary key of the row
+// with the key rowKey, and of the columns of its entry with the values
+// entryVals, which the order of the entries reads. The other columns are
+// left out.
+func (e *entryKeys) keyRow(rowKey []byte, entryVals []keyspace.EntryValue) ([]types.Value, error) {
+	row, err := e.t.rowDecoder().decodeKey(e.t.Def, rowKey)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range e.columns {
+		if entryVals[i].IsNull() {
+			row[c.pos] = types.Null()
+			continue
+		}
+		if row[c.pos], err = keyValueOf(c.typ, entryVals[i].Value()); err != nil {
+			return nil, err
+		}
+	}
+	return row, nil
+}
+
 // cursorValues returns a copy of values with the entry's column values
 // substituted when any indexed column disagrees with values, or nil when all
 // indexed columns match.

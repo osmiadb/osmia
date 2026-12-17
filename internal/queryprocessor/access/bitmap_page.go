@@ -296,10 +296,20 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 // whole span, or, when the walk stopped, the part of it up to the last value
 // that the walk used.
 func (s *orderScan) recordPhase(w *phaseWalk, stopped bool) error {
-	phase := w.phase
 	if !stopped {
-		return s.tx.RecordReadRange(s.opts.OrderSource, phase.span.Start, phase.span.End)
+		return s.tx.RecordReadRange(s.opts.OrderSource, w.phase.span.Start, w.phase.span.End)
 	}
+	if lower, upper, ok := w.stoppedSpan(); ok {
+		return s.tx.RecordReadRange(s.opts.OrderSource, lower, upper)
+	}
+	return nil
+}
+
+// stoppedSpan returns the part of the span of the phase of w that a walk
+// that stopped records: the part up to the last value that the walk used.
+// ok is false when the walk records no part.
+func (w *phaseWalk) stoppedSpan() (lower, upper []byte, ok bool) {
+	phase := w.phase
 	if !phase.reverse {
 		end := w.occUpper
 		if w.lastTouchedKey != nil {
@@ -309,30 +319,30 @@ func (s *orderScan) recordPhase(w *phaseWalk, stopped bool) error {
 			}
 		}
 		if end == nil {
-			return nil
+			return nil, nil, false
 		}
 		if phase.span.End != nil && bytes.Compare(end, phase.span.End) > 0 {
 			end = phase.span.End
 		}
 		if bytes.Compare(phase.span.Start, end) < 0 {
-			return s.tx.RecordReadRange(s.opts.OrderSource, phase.span.Start, end)
+			return phase.span.Start, end, true
 		}
-		return nil
+		return nil, nil, false
 	}
 	start := w.occLower
 	if w.lastTouchedKey != nil && (start == nil || bytes.Compare(w.lastTouchedKey, start) < 0) {
 		start = w.lastTouchedKey
 	}
 	if start == nil {
-		return nil
+		return nil, nil, false
 	}
 	if bytes.Compare(start, phase.span.Start) < 0 {
 		start = phase.span.Start
 	}
 	if bytes.Compare(start, phase.span.End) < 0 {
-		return s.tx.RecordReadRange(s.opts.OrderSource, start, phase.span.End)
+		return start, phase.span.End, true
 	}
-	return nil
+	return nil, nil, false
 }
 
 // mark extends the span of the phase of w that the walk records to the value

@@ -391,9 +391,10 @@ func (s *orderScan) walk(g *bitmap.RoaringBitmap) error {
 
 // pivot ends the walk w at the last value of <col> that it read, through
 // errPivot, when it read OrderStreamProbeLimit entries or more, and the
-// record of the reverse bitmap reads of the rest of the candidates fits
-// what the transaction can still record. The scan then passes the rest by
-// CandidateTopK. Otherwise the walk goes on, and does not pivot later.
+// record of the span that the walk read and of the reverse bitmap reads of
+// the rest of the candidates fits what the transaction can still record.
+// The scan then passes the rest by CandidateTopK. Otherwise the walk goes
+// on, and does not pivot later.
 func (s *orderScan) pivot(w *phaseWalk) error {
 	if s.walked == nil || s.probed < OrderStreamProbeLimit() {
 		return nil
@@ -402,7 +403,15 @@ func (s *orderScan) pivot(w *phaseWalk) error {
 	rest.AndNot(s.walked)
 	enc := rest.Clone()
 	enc.RunOptimize()
+	// The walk records the span up to the end of its last value.
+	marked := *w
+	if err := marked.mark(s, w.lastEnc); err != nil {
+		return err
+	}
 	var size int64
+	if lower, upper, ok := marked.stoppedSpan(); ok {
+		size += account.RangeReadSize(lower, upper)
+	}
 	for _, c := range s.cols {
 		prefix, err := keyspace.BitmapReversePrefix(s.tableID, c.spec.id, s.kt)
 		if err != nil {

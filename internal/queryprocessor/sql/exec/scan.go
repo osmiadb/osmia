@@ -650,10 +650,13 @@ func splitTopLevelAdaptiveLinks(where *access.BitmapExpr) (localWhere *access.Bi
 	return localWhere, links
 }
 
-// splitTopLevelPKRange extracts a top-level AND BitmapPK conjunct into a direct
-// primary-key Range for OrderByKey scans so table_row scans and OCC spans stay
-// tight.
-func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEmpty bool, rest *access.BitmapExpr) {
+// splitTopLevelKeyRange extracts a conjunct of the top-level AND of where
+// that reads a range of key, a BitmapPK for the primary key or a
+// BitmapUnique of the UNIQUE constraint key, into a Range of key. A scan in
+// the order of key then reads only the entries of that range, and records
+// only them. The rows of the range are the rows for which the conjunct is
+// TRUE. keyEmpty is true when the range is empty.
+func splitTopLevelKeyRange(where *access.BitmapExpr, key catalog.Key) (keyRange *access.Range, keyEmpty bool, rest *access.BitmapExpr) {
 	if where == nil {
 		return nil, false, nil
 	}
@@ -665,12 +668,14 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 	}
 	var rem []*access.BitmapExpr
 	for _, ch := range conjuncts {
-		if ch.Kind == scanplan.BitmapPK && pkRange == nil {
+		onKey := key.Kind == catalog.PrimaryKeyKind && ch.Kind == scanplan.BitmapPK ||
+			key.Kind == catalog.UniqueKeyKind && ch.Kind == scanplan.BitmapUnique && ch.KeyRange.Key == key
+		if onKey && keyRange == nil {
 			if ch.KeyEmpty {
 				return nil, true, nil
 			}
 			r := ch.KeyRange
-			pkRange = &r
+			keyRange = &r
 			continue
 		}
 		rem = append(rem, ch)
@@ -680,7 +685,7 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 	} else if len(rem) > 1 {
 		rest = &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: rem}
 	}
-	return pkRange, false, rest
+	return keyRange, false, rest
 }
 
 // bitmapRowSource returns the read of the bitmap plan bp under which a scan
@@ -887,13 +892,13 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
 	keyRange := access.Range{Key: bp.OrderKey}
-	if bp.OrderByKey && bp.OrderKey.Kind == catalog.PrimaryKeyKind {
-		pkRange, pkEmpty, rest := splitTopLevelPKRange(localWhere)
-		if pkEmpty {
+	if bp.OrderByKey {
+		r, empty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
+		if empty {
 			return nil
 		}
-		if pkRange != nil {
-			keyRange = *pkRange
+		if r != nil {
+			keyRange = *r
 		}
 		localWhere = rest
 	}

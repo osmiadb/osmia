@@ -589,7 +589,19 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err != nil {
 			return nil, abort(tx, err)
 		}
-		ver, committed, err := p.commitCatalog(ctx, tx, alone.Commit)
+		// The commit of the run ends the run. When it answers BuildAgain,
+		// the request built again goes to the Adjudicator as a commit that
+		// does not run alone: it checks the reads again, and a conflict
+		// runs the batch alone again.
+		sent := false
+		send := func(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+			if sent {
+				return p.adj.Commit(ctx, req)
+			}
+			sent = true
+			return alone.Commit(ctx, req)
+		}
+		ver, committed, err := p.commitCatalog(ctx, tx, send)
 		if err != nil {
 			if c, ok := errors.AsType[conflictError](err); ok {
 				b.conflicted = tx.Preconditions()

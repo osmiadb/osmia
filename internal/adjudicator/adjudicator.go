@@ -1044,11 +1044,15 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	}
 }
 
-// End ends the run alone. A call after the end does nothing.
+// End ends the run alone. A call after the end does nothing. A run that
+// does not hold the token of serial, as when a panic left the wait of
+// Outside, gives back no token.
 func (r *Alone) End() {
 	if !r.ended {
 		r.ended = true
-		r.a.unlock()
+		if !r.away {
+			r.a.unlock()
+		}
 	}
 }
 

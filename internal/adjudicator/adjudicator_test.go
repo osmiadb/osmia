@@ -244,6 +244,45 @@ func TestARunAloneDecidesNoOtherRequest(t *testing.T) {
 	})
 }
 
+// A panic in the wait of Outside leaves the run alone without the token of
+// serial. The end of the run then gives back no token: it does not wait for
+// one, and it does not take the token of a commit after the panic.
+func TestTheEndOfARunAloneAfterAPanicInItsWaitOutsideGivesBackNoToken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newJournal(4)
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4})
+		alone, err := a.Alone(t.Context())
+		if err != nil {
+			t.Fatalf("Alone: %v", err)
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("the wait of Outside did not panic")
+				}
+			}()
+			if err := alone.Outside(t.Context(), func(context.Context) error { panic("a defect in the wait outside the token of serial") }); err != nil {
+				t.Errorf("Outside returned %v, want a panic", err)
+			}
+		}()
+		if ans := commit(t, a, write(4, "a")); ans.Kind != Committed || ans.LSN != 5 {
+			t.Fatalf("the commit after the panic got %+v, want Committed at LSN 5", ans)
+		}
+		ended := make(chan struct{}, 1)
+		go func() {
+			alone.End()
+			ended <- struct{}{}
+		}()
+		synctest.Wait()
+		if len(ended) == 0 {
+			t.Fatal("the end of the run alone waited for a token of serial that the run did not hold")
+		}
+		if ans := commit(t, a, write(5, "b")); ans.Kind != Committed || ans.LSN != 6 {
+			t.Fatalf("the commit after the end of the run alone got %+v, want Committed at LSN 6", ans)
+		}
+	})
+}
+
 // A request whose mutations were built with an older catalog than the last
 // entry that changed it gets BuildAgain. The same mutations built with the
 // catalog of the answer commit.

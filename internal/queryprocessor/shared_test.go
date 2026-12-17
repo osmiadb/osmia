@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -608,4 +609,128 @@ func TestTheExpressionOfATenantStatementReadsSharedTablesFromTheGlobalShard(t *t
 	if fourth := fenceID(); first.AsUUID() == second.AsUUID() || second.AsUUID() == third.AsUUID() || third.AsUUID() == fourth.AsUUID() {
 		t.Errorf("the fence IDs %v, %v, %v, %v repeat, want a new one after each FENCE TENANT REPLACE", first, second, third, fourth)
 	}
+}
+
+// outsideAdjudicator is the Adjudicator of shard_1 of startTwoShards whose
+// commits that read SHARED tables conflict while remaining stays above 0,
+// so that a batch runs alone. Its run alone waits outside the token of
+// serial at a commit that reads SHARED tables, as a run alone of the node
+// waits there for the Global Shard: during runs in the wait. answers holds
+// the answers of the commits of its runs alone.
+type outsideAdjudicator struct {
+	*sharedConflictAdjudicator
+	during  func(context.Context) error
+	answers []commitrequest.Answer
+}
+
+func (a *outsideAdjudicator) Alone(ctx context.Context) (Alone, error) {
+	r, err := a.Adjudicator.Alone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &outsideAlone{Alone: r, parent: a}, nil
+}
+
+type outsideAlone struct {
+	*adjudicator.Alone
+	parent *outsideAdjudicator
+}
+
+func (r *outsideAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if len(req.SharedReads) > 0 {
+		if err := r.Outside(ctx, r.parent.during); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	ans, err := r.Alone.Commit(ctx, req)
+	if err == nil {
+		r.parent.answers = append(r.parent.answers, ans)
+	}
+	return ans, err
+}
+
+// A change of the catalog of the shard, of a table that the batch does not
+// use, that commits while the commit of a run alone waits outside the token
+// of serial makes the commit answer BuildAgain, and ends the run. The batch
+// builds its writes again with the new catalog, and commits them without
+// the run.
+func TestARunAloneCommitsAfterACatalogChangeDuringItsWaitOutsideTheTokenOfSerial(t *testing.T) {
+	var wrapper *outsideAdjudicator
+	gProc, tProc, _ := startTwoShardHarness(t, func(a *adjudicator.Adjudicator) Adjudicator {
+		wrapper = &outsideAdjudicator{sharedConflictAdjudicator: &sharedConflictAdjudicator{testAdjudicator: &testAdjudicator{Adjudicator: a}, reason: commitrequest.Conflict}}
+		wrapper.remaining.Store(concurrentRuns)
+		return wrapper
+	})
+	tn, err := tkString(tProc, "acme")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
+	// The entry of the row puts the entries of shard_1 at the LSNs of
+	// those of the Global Shard, which has a row of plans, so that a change
+	// of the catalog of both gives them the same version.
+	if _, err := executeTx(tProc, t.Context(), tn, []Step{{SQL: "INSERT INTO items (id, v) VALUES (99, 1)"}}, nil, nil); err != nil {
+		t.Fatalf("INSERT items: %v", err)
+	}
+	ran := false
+	wrapper.during = func(ctx context.Context) error {
+		if ran {
+			return nil
+		}
+		ran = true
+		ddl := Step{SQL: "ALTER TABLE tasks ADD COLUMN note INT64 DEFAULT 7"}
+		execLocalDDL(t, gProc, ddl)
+		execLocalDDL(t, tProc, ddl)
+		g, err := catalogVersionOf(ctx, gProc)
+		if err != nil {
+			return err
+		}
+		v, err := catalogVersionOf(ctx, tProc)
+		if err != nil {
+			return err
+		}
+		if g != v {
+			return fmt.Errorf("the catalog of shard_1 is at %d after the change, and that of the Global Shard at %d", v, g)
+		}
+		return nil
+	}
+	res, err := executeTx(tProc, t.Context(), tn, []Step{
+		{SQL: "SELECT lim FROM plans WHERE id = 1"},
+		{SQL: "INSERT INTO items (id, v) VALUES (1, 10)"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx of a run alone after a change of the catalog during its wait = %v, want success", err)
+	}
+	if len(res) != 2 || len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 42 {
+		t.Fatalf("unexpected ExecuteTx result: %v", res)
+	}
+	if !ran {
+		t.Fatal("the batch did not run alone")
+	}
+	if len(wrapper.answers) != 1 || wrapper.answers[0].Kind != commitrequest.BuildAgain {
+		t.Fatalf("the answers of the commits of the runs alone = %+v, want one BuildAgain", wrapper.answers)
+	}
+	res, err = executeTx(tProc, t.Context(), tn, []Step{
+		{SQL: "SELECT v FROM items WHERE id = 1"},
+		{SQL: "INSERT INTO tasks (id, plan_id) VALUES (1, 1)"},
+		{SQL: "SELECT note FROM tasks WHERE id = 1"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteTx after the run alone: %v", err)
+	}
+	if len(res[0].Rows) != 1 || res[0].Rows[0][0].AsInt64() != 10 {
+		t.Fatalf("the row that the batch built again = %v, want v 10", res[0].Rows)
+	}
+	if len(res[2].Rows) != 1 || res[2].Rows[0][0].AsInt64() != 7 {
+		t.Fatalf("the column that the change added = %v, want note 7", res[2].Rows)
+	}
+}
+
+// catalogVersionOf returns the catalog version of the last state of p.
+func catalogVersionOf(ctx context.Context, p *Processor) (logentry.LSN, error) {
+	s, err := p.snapshot(ctx, 0, false)
+	if err != nil {
+		return 0, err
+	}
+	v := s.CatalogVersion()
+	return v, s.Close()
 }

@@ -350,6 +350,11 @@ type statement struct {
 	// fences is what the reads of every tenant of the statement know of
 	// the fences of the tenants.
 	fences *fences
+	// semis holds the choice of the statement for each semi-join that it
+	// met, and owned the semi-joins of its scans, which it chooses for
+	// (semijoin.go).
+	semis map[*bind.SemiJoin]*semiState
+	owned map[*bind.SemiJoin]bool
 	// tenantFill is the value of the tenant column that an INSERT, an EMIT,
 	// or an INSERT INTO dead_letters() fills with the tenant ID of the
 	// transaction, which fillTenant sets before the statement writes.
@@ -442,6 +447,7 @@ func newRun(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValu
 	useTables(tx, p)
 	r := &run{statement: newStatement(tx, lead, plan.Subqueries(p)), acct: acct}
 	r.fences.setPlan(p, acct)
+	r.ownSemis(p)
 	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: tx}
 	if params != nil {
 		env.Params, env.Omitted = params.Values, params.Omitted

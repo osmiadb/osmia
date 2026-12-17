@@ -53,6 +53,12 @@ func (q *stubPathQueries) Keep(*Subquery, func(func(int) error) (any, error)) (a
 	return nil, nil
 }
 
+func (*stubPathQueries) SemiMode(*SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+
+func (*stubPathQueries) ProbeSemi(*SemiJoin, []types.Value, []types.Value, *Env) (bool, error) {
+	return false, nil
+}
+
 func (q *stubPathQueries) Follow(p *Path, key []types.Value, _ string) ([]types.Value, bool, error) {
 	q.calls++
 	byKey := q.rows[p.Target.Object]

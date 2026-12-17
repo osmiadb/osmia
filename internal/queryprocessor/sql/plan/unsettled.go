@@ -141,7 +141,7 @@ func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIsNull, bind.FormBetween,
 			bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional,
-			bind.FormTupleIn, bind.FormTupleInQuery:
+			bind.FormTupleIn, bind.FormTupleInQuery, bind.FormExists:
 		}
 	}
 	return out

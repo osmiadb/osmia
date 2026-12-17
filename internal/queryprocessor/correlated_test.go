@@ -94,10 +94,12 @@ const lines = "SELECT o.id, ARRAY(SELECT l.n FROM l WHERE l.oid = o.id ORDER BY 
 
 // The lines of an order are read only for an order that WHERE keeps: the
 // record of the reads has no range of the lines of an order that WHERE
-// removed. A term of WHERE with a subquery reads the lines of each order
-// for which the terms before it are TRUE. EXISTS reads the lines of an order
-// up to its first line, and ARRAY reads them all: two reads for an order
-// with a line that both read.
+// removed. A term of WHERE with a subquery that is no semi-join, as EXISTS
+// with LIMIT is, reads the lines of each order for which the terms before it
+// are TRUE. EXISTS reads the lines of an order up to its first line, and
+// ARRAY reads them all: two reads for an order with a line that both read.
+// An EXISTS that is a semi-join pulls back the orders of its few lines: it
+// reads the lines once, and the orders of their keys alone.
 func TestASubqueryReadsNothingForARowThatWhereRemoves(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	ordersAndLines(t, l)
@@ -110,8 +112,13 @@ func TestASubqueryReadsNothingForARowThatWhereRemoves(t *testing.T) {
 		// The table of the orders, and the lines of each order.
 		{lines, 4, 5},
 		{lines + " WHERE o.x <> 0", 2, 3},
-		{lines + " WHERE o.x <> 0 AND EXISTS (SELECT 1 FROM l WHERE l.oid = o.id AND l.n > 1)", 1, 4},
-		{lines + " WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id) AND o.x <> 0", 2, 7},
+		{lines + " WHERE o.x <> 0 AND EXISTS (SELECT 1 FROM l WHERE l.oid = o.id AND l.n > 1 LIMIT 1)", 1, 4},
+		{lines + " WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id LIMIT 1) AND o.x <> 0", 2, 7},
+		// The lines with n > 1 once, the order 1 of their key, and its lines.
+		{lines + " WHERE o.x <> 0 AND EXISTS (SELECT 1 FROM l WHERE l.oid = o.id AND l.n > 1)", 1, 3},
+		// The lines once, the orders 1, 3, and 4 of their keys, and the
+		// lines of the orders 1 and 3, which o.x <> 0 keeps.
+		{lines + " WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id) AND o.x <> 0", 2, 6},
 		{lines + " WHERE o.x <> 0 OR EXISTS (SELECT 1 FROM l WHERE l.oid = o.id AND l.n > 5)", 2, 5},
 	} {
 		rows, reads := runCounted(t, tx, i, c.sql)

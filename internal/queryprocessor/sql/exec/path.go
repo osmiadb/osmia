@@ -347,7 +347,7 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 			case scanplan.BitmapOr, scanplan.BitmapNot, scanplan.BitmapIn, scanplan.BitmapInQuery,
 				scanplan.BitmapRange, scanplan.BitmapIsNull, scanplan.BitmapHas, scanplan.BitmapHasAny,
 				scanplan.BitmapHasAll, scanplan.BitmapLink, scanplan.BitmapNotDistinct, scanplan.BitmapInArray,
-				scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue, scanplan.BitmapTupleInQuery:
+				scanplan.BitmapIsNotNull, scanplan.BitmapAllRows, scanplan.BitmapIsTrue, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
 			}
 		}
 		walk(s.Bitmap.Where)

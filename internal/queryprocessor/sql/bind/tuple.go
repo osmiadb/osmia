@@ -206,7 +206,14 @@ func (b *binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name stri
 		}
 		nullable = nullable || holdsNull(xs[j].typ) || holdsNull(cols[j].Type)
 	}
-	in := q.expr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
+	var in *Expr
+	in = q.expr(scalar(types.Bool, nullable), func(row []types.Value, env *Env) (types.Value, error) {
+		if lazy, err := in.lazySemi(env); err != nil || lazy {
+			if err != nil {
+				return types.Value{}, err
+			}
+			return in.Semi.eval(row, env)
+		}
 		a, err := evalTuple(xs, row, env)
 		if err != nil {
 			return types.Value{}, err
@@ -222,6 +229,7 @@ func (b *binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name stri
 	}, xs...)
 	if !e.Not {
 		in.Form, in.Args, in.Query = FormTupleInQuery, xs, q
+		in.semiMake = func() *SemiJoin { return b.semiIn(xs, q, sc).of(in) }
 	}
 	return in, nil
 }

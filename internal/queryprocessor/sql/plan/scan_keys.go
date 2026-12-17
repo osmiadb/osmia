@@ -228,6 +228,9 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 		}
 	}
 	for _, x := range conds {
+		if x.Form == bind.FormExists && x.Semi != nil {
+			x = x.Semi.In
+		}
 		switch x.Form {
 		case bind.FormBetween:
 			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
@@ -285,7 +288,7 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 				c.tuples = append(c.tuples, tupleCond{cols: cols, query: x})
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot,
-			bind.FormHasAny, bind.FormHasAll, bind.FormOptional:
+			bind.FormHasAny, bind.FormHasAll, bind.FormOptional, bind.FormExists:
 		}
 	}
 	return c

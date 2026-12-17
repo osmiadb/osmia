@@ -240,7 +240,11 @@ func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
+	var x *Expr
+	x = q.expr(types.Of(types.Bool), func(row []types.Value, env *Env) (types.Value, error) {
+		if x.Semi != nil {
+			return x.Semi.eval(row, env)
+		}
 		found, err := keep(q, env, func(func(int) error) (bool, error) {
 			found := false
 			err := env.Queries.Run(q, row, env, func([]types.Value, int) (bool, error) {
@@ -253,7 +257,10 @@ func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 			return types.Value{}, err
 		}
 		return types.BoolValue(found), nil
-	}), nil
+	})
+	x.Form = FormExists
+	x.semiMake = func() *SemiJoin { return b.semiExists(q, sc) }
+	return x, nil
 }
 
 // columnsStruct constructs Struct(<col> <T>, ...) from a multi-column query's
@@ -376,7 +383,14 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	if !alike(x.typ, col.Type) {
 		return nil, mismatch(e.Query.At, fmt.Sprintf("%s compares values of the types %s and %s", name, x.typ, col.Type))
 	}
-	in := q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
+	var in *Expr
+	in = q.expr(scalar(types.Bool, holdsNull(x.typ) || holdsNull(col.Type)), func(row []types.Value, env *Env) (types.Value, error) {
+		if lazy, err := in.lazySemi(env); err != nil || lazy {
+			if err != nil {
+				return types.Value{}, err
+			}
+			return in.Semi.eval(row, env)
+		}
 		a, err := x.eval(row, env)
 		if err != nil {
 			return types.Value{}, err
@@ -392,6 +406,7 @@ func (b *binder) compileInQuery(e *syntax.In, sc *scope) (*Expr, error) {
 	}, x)
 	if !e.Not {
 		in.Form, in.Args, in.Query = FormInQuery, []*Expr{x}, q
+		in.semiMake = func() *SemiJoin { return b.semiIn([]*Expr{x}, q, sc).of(in) }
 	}
 	return in, nil
 }

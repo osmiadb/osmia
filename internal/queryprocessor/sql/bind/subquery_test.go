@@ -96,6 +96,12 @@ func (r *listed) Run(_ *Subquery, _ []types.Value, _ *Env, fn func(row []types.V
 }
 
 // Follow finds no row: the tests of listed follow no path.
+func (*listed) SemiMode(*SemiJoin, *Env) (SemiMode, error) { return SemiUnchosen, nil }
+
+func (*listed) ProbeSemi(*SemiJoin, []types.Value, []types.Value, *Env) (bool, error) {
+	return false, errors.New("listed runs no semi-join")
+}
+
 func (r *listed) Follow(*Path, []types.Value, string) ([]types.Value, bool, error) {
 	return nil, false, nil
 }

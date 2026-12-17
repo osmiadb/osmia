@@ -83,6 +83,11 @@ const (
 	// the query, of the BitmapAnd of the children with the values of the
 	// tuple, so that a row matches the values of one tuple together.
 	BitmapTupleInQuery
+	// BitmapSemiJoin is a semi-join, a term of the top-level AND: its child
+	// is the leaf that narrows the rows of the scan to the keys of the inner
+	// rows, when the scan pulls them back, and it narrows nothing when the
+	// scan probes lazily.
+	BitmapSemiJoin
 )
 
 // LinkCol describes one constituent column of a LINK on a table: either a

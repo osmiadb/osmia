@@ -173,7 +173,7 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 		return nil, err
 	}
 	if s.Where != nil {
-		if out.Where, err = b.condition(s.Where, sc, "WHERE"); err != nil {
+		if out.Where, err = b.where(s.Where, sc); err != nil {
 			return nil, err
 		}
 	}
@@ -270,7 +270,7 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	sc := tableScope(t, s.Alias)
 	out := &Delete{Table: t}
 	if s.Where != nil {
-		if out.Where, err = b.condition(s.Where, sc, "WHERE"); err != nil {
+		if out.Where, err = b.where(s.Where, sc); err != nil {
 			return nil, err
 		}
 	}

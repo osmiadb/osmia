@@ -84,6 +84,12 @@ columns:
 			buf.equal = append(buf.equal, vs)
 		}
 		for _, x := range c.Queries {
+			if lazy, err := lazySemi(x, env); err != nil || lazy {
+				if err != nil {
+					return access.Range{}, false, err
+				}
+				continue
+			}
 			vs, err := x.Values(env)
 			switch {
 			case err != nil:
@@ -177,6 +183,9 @@ func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func(
 		return out
 	}
 	if te.Query != nil {
+		if lazy, err := lazySemi(te.Query, env); err != nil || lazy {
+			return nil, false, err
+		}
 		vs, err := te.Query.Values(env)
 		if err != nil {
 			return nil, false, nil
@@ -213,6 +222,17 @@ func tupleValues(te *plan.TupleEq, left []types.Value, env *bind.Env, acct func(
 		}
 	}
 	return rows, true, nil
+}
+
+// lazySemi reports whether the condition x is the condition In of a
+// semi-join that the statement probes lazily, which narrows no read: the
+// statement chooses for it, when it has not, in env.
+func lazySemi(x *bind.Expr, env *bind.Env) (bool, error) {
+	if x.Semi == nil {
+		return false, nil
+	}
+	mode, err := env.Queries.SemiMode(x.Semi, env)
+	return mode == bind.SemiLazy, err
 }
 
 // equalValues returns the values of a condition of equality for the row
@@ -336,6 +356,10 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 
 	case scanplan.BitmapTupleInQuery:
 		return tupleInQueryLeaf(e, env, acct, fallback)
+
+	case scanplan.BitmapSemiJoin:
+		d := &semiDriver{r: r, s: e.Semi, env: env, leaf: e.Children[0], left: left, acct: acct, rowSource: baseRowSource, hasBM: baseHasBM}
+		return &access.BitmapExpr{Kind: scanplan.BitmapSemiJoin, Source: baseRowSource, Semi: d}, nil
 
 	case scanplan.BitmapRange:
 		lo := make([]scanplan.Bound[types.Value], 0, len(e.Lower))

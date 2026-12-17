@@ -81,6 +81,9 @@ const (
 	// FormTupleInQuery is (Args[0], ...) IN (Query), with a tuple on the
 	// left, a subquery of as many columns, and without NOT.
 	FormTupleInQuery
+	// FormExists is EXISTS (<query>), without NOT. Semi is its semi-join,
+	// or nil.
+	FormExists
 )
 
 // Expr is an expression after bind. It holds no value of a parameter: Eval
@@ -124,6 +127,12 @@ type Expr struct {
 	Optional int
 	// Tuples holds the tuples of the list of the form FormTupleIn.
 	Tuples [][]*Expr
+	// Semi is the semi-join of an expression of the form FormInQuery,
+	// FormTupleInQuery, or FormExists that is one, and nil otherwise.
+	// semiMake makes it, or returns nil, for a term of the top-level AND of
+	// WHERE.
+	Semi     *SemiJoin
+	semiMake func() *SemiJoin
 	// Query is the subquery of the forms FormInQuery and FormTupleInQuery,
 	// of a subquery that gives one value, and of ARRAY(<query>), and nil
 	// otherwise. Of these, only the forms FormInQuery and FormTupleInQuery
@@ -769,6 +778,16 @@ func (b *binder) condition(e syntax.Expr, sc *scope, clause string) (*Expr, erro
 		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a condition of the type BOOL, and the expression has the type %s", clause, x.typ))
 	}
 	return x, nil
+}
+
+// where checks the condition e of the WHERE of a scan of the tables of the
+// scope sc, as condition does, and makes the semi-joins of its terms.
+func (b *binder) where(e syntax.Expr, sc *scope) (*Expr, error) {
+	x, err := b.condition(e, sc, "WHERE")
+	if err == nil {
+		semiTerms(x)
+	}
+	return x, err
 }
 
 // assigned checks the expression e, whose value a statement writes to the

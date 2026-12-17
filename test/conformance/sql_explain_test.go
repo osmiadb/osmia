@@ -1086,7 +1086,9 @@ func TestExplainOfOrderBySwitchKeepsTheRowsOfEachRead(t *testing.T) {
 				{"SELECT id FROM sw WHERE x > 0 ORDER BY SWITCH $s WHEN 'a' THEN y ASC WHEN 'b' THEN y DESC END", true,
 					[]*osmiav1.Row{filterX, paged(branch(filterX, "a"), false), paged(branch(filterX, "b"), false)}},
 				{"SELECT id FROM sw WHERE id IN (SELECT id FROM sw_other WHERE x = 1) AND id IN (SELECT id FROM sw_other WHERE x = 2) ORDER BY SWITCH $s WHEN 'a' THEN id WHEN 'b' THEN y END", true,
-					[]*osmiav1.Row{paged(branch(readOf("sw", "id"), "a"), true), paged(branch(readOf("sw", "id"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), keyRead("sw_other", "INDEX", "x", "x")}},
+					// Each IN is a semi-join, which reads the rows of its
+					// query, or the row of one key of sw_other.
+					[]*osmiav1.Row{paged(branch(readOf("sw", "id"), "a"), true), paged(branch(readOf("sw", "id"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id"), keyRead("sw_other", "INDEX", "x", "x"), readOf("sw_other", "id")}},
 				{"SELECT id FROM sw_child ORDER BY SWITCH $s WHEN 'a' THEN p.x WHEN 'b' THEN p.tag END", true,
 					[]*osmiav1.Row{
 						paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "a"), true), paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "b"), true),

@@ -165,9 +165,8 @@ func (d *semiDriver) Lazy() error {
 // scan s by a key that narrows the ranges of s, when it has not chosen: by
 // the number of the rows of s in the ranges of its other conditions, for
 // the row left of the items before s in env. It counts them through a
-// transaction whose reads record nothing, up to SmallCandidateLimit + 1, so
-// that a scan of few rows probes lazily, and another chooses as a scan
-// without other conditions does.
+// transaction whose reads record nothing, up to SemiNoLocalPullLimit + 1,
+// and chooses with a larger number as a scan that does not know it does.
 func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) error {
 	var pending []*bind.SemiJoin
 	for _, sj := range s.Semis {
@@ -192,7 +191,7 @@ func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) 
 	if err != nil {
 		return err
 	}
-	limit := access.SmallCandidateLimit()
+	limit := uint64(access.SemiNoLocalPullLimit)
 	var n uint64
 	if ok {
 		err := access.Scan(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {

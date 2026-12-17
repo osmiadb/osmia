@@ -212,7 +212,9 @@ func TestAStatementFailsWithTheErrorOfACursor(t *testing.T) {
 // query before its view. When the query goes on, the next read of its
 // subquery fails with SNAPSHOT_EXPIRED. The subquery is in WHERE, which the
 // query evaluates for a row before it passes the row: an item of the SELECT
-// runs for a batch of rows before the first row of the batch.
+// runs for a batch of rows before the first row of the batch. Its LIMIT
+// keeps it from being a semi-join, which could read the lines once before
+// the first row.
 func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &setClock{now: t0}
@@ -229,7 +231,7 @@ func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 		}}
 		done := make(chan error, 1)
 		go func() {
-			done <- l.Query(t.Context(), tenant.Key{}, "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id)", nil, rows)
+			done <- l.Query(t.Context(), tenant.Key{}, "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM l WHERE l.oid = o.id LIMIT 1)", nil, rows)
 		}()
 		<-reached
 		c.set(t0.Add(snapshotHoldMax + time.Nanosecond))

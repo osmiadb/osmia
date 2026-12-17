@@ -24,29 +24,28 @@ import (
 //     inner rows, and a write to an inner key that no row probed does not
 //     conflict with the transaction.
 //
-// When the other conditions of the scan leave at most SmallCandidateLimit
-// candidates, the scan probes lazily, as each candidate costs one probe.
-// Otherwise PullUpTo counts the inner keys up to a limit: the number of the
-// candidates, at most semiPullMaxKeys, or semiNoLocalPullLimit when the scan
-// has no other condition, and keys that hold at most SemiPullMaxBytes.
-// It reads them through LookupRange, which records no read: a count that
-// passes the limit then leaves no read of the inner rows in the
-// transaction. Within the limit, Pullback reads them again and records the
-// read once. So the scan reads min(|candidates|, |inner keys|) keys of the
-// larger side at most once, and the read set of either way is one that
-// EXPLAIN lists.
+// The scan reads the smaller side first, as for a condition across a link:
+// PullUpTo counts the inner keys up to the number of the candidates that
+// the other conditions of the scan leave, at most semiPullMaxKeys, or up to
+// SemiNoLocalPullLimit when the scan does not know that number, and the keys
+// hold at most SemiPullMaxBytes. It reads them through LookupRange, which
+// records no read: a count that passes the limit then leaves no read of the
+// inner rows in the transaction, and the scan probes lazily. Within the
+// limit, Pullback reads them again and records the read once. So the scan
+// reads the keys of the larger side at most once for each key of the
+// smaller, and the read set of either way is one that EXPLAIN lists.
 //
 // A Lazy-probe keeps what each probe found in a SemiJoinMemo of a fixed
 // size, which the account counts once, so that a scan whose many rows have
 // one key probes it once, and the memo never fails a statement that probes
 // without it.
 
-// semiNoLocalPullLimit is the most inner keys that a scan pulls back when it
-// has no other condition, as crossLinkNoLocalPullLimit is for a link, and
-// semiPullMaxKeys the most that it pulls back for any number of
-// candidates.
+// SemiNoLocalPullLimit is the most inner keys that a scan pulls back when
+// it does not know the number of its candidates, as
+// crossLinkNoLocalPullLimit is for a link, and semiPullMaxKeys the most
+// that it pulls back for any number of candidates.
 const (
-	semiNoLocalPullLimit = crossLinkNoLocalPullLimit
+	SemiNoLocalPullLimit = crossLinkNoLocalPullLimit
 	semiPullMaxKeys      = 1 << 16
 )
 
@@ -78,9 +77,9 @@ type SemiJoinDriver interface {
 // the other conditions of the scan leave, when known is true. pulled is
 // true when the scan pulls back, and leaf is then the leaf of Pullback.
 func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf *BitmapExpr, pulled bool, err error) {
-	limit := semiNoLocalPullLimit
+	limit := SemiNoLocalPullLimit
 	if known {
-		if local <= SmallCandidateLimit() {
+		if local == 0 {
 			return nil, false, d.Lazy()
 		}
 		limit = min(local, semiPullMaxKeys)

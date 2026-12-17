@@ -33,11 +33,11 @@ func (d *countedDriver) Lazy() error {
 	return nil
 }
 
-// A scan probes a semi-join lazily, without counting its inner keys, when
-// its other conditions leave at most SmallCandidateLimit candidates. It
-// counts the inner keys up to the number of the candidates, at most
-// semiPullMaxKeys, or up to semiNoLocalPullLimit without other conditions,
-// and pulls them back within the limit, once, and probes lazily past it.
+// A scan pulls back the inner keys of a semi-join when they are at most
+// its candidates, at most semiPullMaxKeys, or at most SemiNoLocalPullLimit
+// when it does not know the number of its candidates, and probes lazily
+// otherwise, and without counting the keys when it has no candidate. It
+// pulls back once.
 func TestAScanChoosesTheSmallerSideOfASemiJoin(t *testing.T) {
 	small := SmallCandidateLimit()
 	for _, c := range []struct {
@@ -48,12 +48,13 @@ func TestAScanChoosesTheSmallerSideOfASemiJoin(t *testing.T) {
 		wantLimit []uint64
 		wantPull  bool
 	}{
-		{name: "few candidates", keys: 1, local: small, known: true},
-		{name: "few keys for many candidates", keys: small + 1, local: small + 2, known: true, wantLimit: []uint64{small + 2}, wantPull: true},
+		{name: "no candidate", keys: 1, local: 0, known: true},
+		{name: "fewer keys than few candidates", keys: 1, local: 2, known: true, wantLimit: []uint64{2}, wantPull: true},
+		{name: "as many keys as candidates", keys: small + 2, local: small + 2, known: true, wantLimit: []uint64{small + 2}, wantPull: true},
 		{name: "more keys than candidates", keys: small + 3, local: small + 2, known: true, wantLimit: []uint64{small + 2}},
 		{name: "more keys than the most", keys: semiPullMaxKeys + 1, local: semiPullMaxKeys * 4, known: true, wantLimit: []uint64{semiPullMaxKeys}},
-		{name: "few keys without other conditions", keys: semiNoLocalPullLimit, wantLimit: []uint64{semiNoLocalPullLimit}, wantPull: true},
-		{name: "many keys without other conditions", keys: semiNoLocalPullLimit + 1, wantLimit: []uint64{semiNoLocalPullLimit}},
+		{name: "few keys without the number of the candidates", keys: SemiNoLocalPullLimit, wantLimit: []uint64{SemiNoLocalPullLimit}, wantPull: true},
+		{name: "many keys without the number of the candidates", keys: SemiNoLocalPullLimit + 1, wantLimit: []uint64{SemiNoLocalPullLimit}},
 	} {
 		d := &countedDriver{keys: c.keys}
 		_, pulled, err := ChooseSemiJoin(d, c.local, c.known)

@@ -1,6 +1,9 @@
 package syntax
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestLexerErrors(t *testing.T) {
 	tests := []struct {
@@ -38,5 +41,31 @@ func TestLexerNames(t *testing.T) {
 	got := dump(parseExpr(t, "Ünïcode_1 + _x"))
 	if want := "(+ Ünïcode_1 _x)"; got != want {
 		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// ScanParamNames finds each parameter once, in the order of its first
+// occurrence, and not in a literal, a quoted name, or a comment. It reads a
+// text that does not parse, and stops at text that begins no token.
+func TestScanParamNames(t *testing.T) {
+	tests := []struct {
+		sql  string
+		want []string
+	}{
+		{"SELECT 1", nil},
+		{"SELECT $b, $a, $b", []string{"b", "a"}},
+		{"SELECT '$x', \"$y\", X'00', $z -- $w\n/* $v /* $u */ */ + $t", []string{"z", "t"}},
+		{"SELEC $a FROM WHERE $b", []string{"a", "b"}},
+		{"SELECT $a; SELECT $b", []string{"a", "b"}},
+		{"SELECT $Ä1, $a_b2", []string{"Ä1", "a_b2"}},
+		{"SELECT $a, 'not closed $b", []string{"a"}},
+		{"SELECT $a /* $b", []string{"a"}},
+		{"SELECT $a, ? , $b", []string{"a"}},
+		{"SELECT $a, $", []string{"a"}},
+	}
+	for _, tt := range tests {
+		if got := ScanParamNames(tt.sql); !slices.Equal(got, tt.want) {
+			t.Errorf("ScanParamNames(%q) = %q, want %q", tt.sql, got, tt.want)
+		}
 	}
 }

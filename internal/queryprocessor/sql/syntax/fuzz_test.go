@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -8,7 +9,8 @@ import (
 
 // FuzzParse checks that Parse returns a tree or an error for any text, and
 // never panics. An error is one of the errors of a statement, and its
-// position is in the statement.
+// position is in the statement. For a statement that parses, ScanParamNames
+// finds the parameters that Parse finds.
 func FuzzParse(f *testing.F) {
 	for _, sql := range []string{
 		"SELECT a, t.*, count(*) AS n FROM s.t AS t, unnest(t.tags) AS u WHERE a BETWEEN $p1 AND 2 GROUP BY a HAVING n > 1 ORDER BY a DESC LIMIT 10",
@@ -79,6 +81,9 @@ func FuzzParse(f *testing.F) {
 		if err == nil {
 			if parsed.Statement == nil || parsed.Params < 0 {
 				t.Fatalf("Parse(%q) returned no statement", sql)
+			}
+			if got := ScanParamNames(sql); !slices.Equal(got, parsed.ParamNames) {
+				t.Fatalf("ScanParamNames(%q) = %q, want the names of the parameters that Parse finds, %q", sql, got, parsed.ParamNames)
 			}
 			return
 		}

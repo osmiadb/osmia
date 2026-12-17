@@ -305,7 +305,7 @@ var unparseCases = []unparseCase{{
 	want: `SELECT "k" AS "k" FROM "u" AS "t" WHERE ("w" IN (SELECT "w" AS "v" FROM "u" AS "t" WHERE "k" > 1)) AND EXISTS (SELECT 1 FROM "q" AS "p" WHERE "p"."id" = "t"."o") ORDER BY "k" NULLS LAST`,
 }, {
 	sql:  "SELECT k FROM t WHERE (k, o) IN (SELECT t2.k, t2.o FROM t AS t2 WHERE t2.k > 1) AND (k, v) NOT IN ((1, 'a'), (2, NULL)) ORDER BY k",
-	want: `SELECT "k" AS "k" FROM "u" AS "t" WHERE (("k", "o") IN (SELECT "t2"."k" AS "k", "t2"."o" AS "o" FROM "u" AS "t2" WHERE "t2"."k" > 1)) AND (("k", "w") NOT IN (('a', 1), (2, NULL))) ORDER BY "k" NULLS LAST`,
+	want: `SELECT "k" AS "k" FROM "u" AS "t" WHERE (("k", "o") IN (SELECT "t2"."k" AS "k", "t2"."o" AS "o" FROM "u" AS "t2" WHERE "t2"."k" > 1)) AND (("k", "w") NOT IN ((1, 'a'), (2, NULL))) ORDER BY "k" NULLS LAST`,
 }}
 
 func TestUnparseGivesTheStatementOfTheSnapshotInTheNamesOfTheCatalog(t *testing.T) {

@@ -60,12 +60,11 @@ type allowance struct {
 	used bool
 }
 
-// helperSuffix is the package and function suffix of the leakcheck helper in
-// each module of the repository.
+// helperSuffix is the package and function suffix of the leakcheck helper of
+// the module.
 const helperSuffix = "/internal/testkit/leakcheck.Run"
 
-// module is the root module path of the repository. All modules in the
-// repository share this path prefix and run their tests through their module's
+// module is the module path of the repository. Its tests run through its
 // internal/testkit/leakcheck.Run.
 const module = "github.com/osmiadb/osmia"
 

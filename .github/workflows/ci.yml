@@ -187,8 +187,6 @@ jobs:
           go build -trimpath -o bin/osmia ./cmd/osmia
           go tool buf lint
           go tool buf build
-          go build ./api/go/...
-          go build ./sdk/go/...
           go run ./tools/defgen -check
           go run ./tools/doccheck
           go run ./tools/doccheck -sql
@@ -203,36 +201,17 @@ jobs:
       - name: Run static analyzer and tool tests
         run: go test -count=1 ./tools/...
       - name: Check that test code writes no wait by hand
-        run: go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
+        run: go run ./tools/testcheck ./...
       - name: Check that the test code of the test-only build writes no wait by hand
-        run: go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
+        run: go run ./tools/testcheck ./...
         env:
           GOFLAGS: -tags=osmiatest
       - name: Check workflow action pinning, permissions, and script safety
         run: go run ./tools/pincheck
-      # modrelease checks that workspace go.mod and go.sum files are in
-      # consistent development state (with local replace) or release state (no
-      # replace, matching h1 digests). On a release pull request before tags
-      # exist on proxy.golang.org, it writes the exact release module zips to
-      # $RUNNER_TEMP/modproxy so GOWORK=off govulncheck resolves them locally.
-      - name: Check workspace Go module release and replace invariants
-        run: go run ./tools/modrelease -proxy "$RUNNER_TEMP/modproxy"
-      # govulncheck reads the versions of the dependencies from the go.mod of
-      # each module of the workspace, without the workspace: a user of a
-      # module builds it with those versions.
-      - name: Check the dependencies of each module for known vulnerabilities
-        run: |
-          proxy="$RUNNER_TEMP/modproxy"
-          if [ -d "$proxy" ] && [ -n "$(ls -A "$proxy")" ]; then
-            export GOPROXY="file://$proxy,$(go env GOPROXY)"
-            export GONOSUMDB="github.com/osmiadb/osmia,github.com/osmiadb/osmia/*"
-          fi
-          status=0
-          for module in $(go list -m -f '{{.Dir}}'); do
-            echo "module $module"
-            GOWORK=off go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK" -C "$module" ./... || status=1
-          done
-          exit "$status"
+      # govulncheck reads the versions of the dependencies from go.mod: a
+      # user of the module builds it with those versions.
+      - name: Check the dependencies of the module for known vulnerabilities
+        run: go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK" ./...
         env:
           GOVULNCHECK: v1.10.0
       # The base is the commit that the change goes on: the base of the pull
@@ -251,8 +230,8 @@ jobs:
           BASE: ${{ needs.changes.outputs.base_sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
       # Within v1, the API only gets additions from the first stable release
       # (v1.0.0). The step compares osmia.v1 with the latest stable release,
-      # which is the root v1+ tag with the highest version. Submodule tags
-      # (api/go/v*, sdk/go/v*) and pre-stable v0.* tags do not match.
+      # which is the v1+ tag with the highest version. Pre-stable v0.* tags
+      # do not match.
       # The rules of PACKAGE fail on a deletion, a rename, and a change of a
       # type or of a JSON name. They allow a definition to move to another
       # file of the package. The config of the step replaces buf.yaml, which
@@ -279,12 +258,12 @@ jobs:
                     - PACKAGE
       - name: Check the direction of the dependencies between the packages under internal
         run: go run ./tools/archcheck
-      - name: Check the external module allowlists of the binary and Go modules
+      - name: Check the external module allowlist of the binary
         run: go run ./tools/depcheck
       - name: Check that errors and log lines are built from no data value
-        run: go run ./tools/msgcheck ./... ./api/go/... ./sdk/go/...
+        run: go run ./tools/msgcheck ./...
       - name: Check that errors and log lines of the test-only build are built from no data value
-        run: go run ./tools/msgcheck ./... ./api/go/... ./sdk/go/...
+        run: go run ./tools/msgcheck ./...
         env:
           GOFLAGS: -tags=osmiatest
       # The cache of the linter is a part of the cache of this kind of job, so
@@ -293,13 +272,13 @@ jobs:
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
-          args: ./... ./api/go/... ./sdk/go/...
+          args: ./...
           skip-cache: true
       - name: Lint the test-only build
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
-          args: --build-tags osmiatest ./... ./api/go/... ./sdk/go/...
+          args: --build-tags osmiatest ./...
           skip-cache: true
 
   # test runs the package tests of the test-only build once, in a fixed
@@ -325,7 +304,7 @@ jobs:
           kind: test-osmiatest
       - name: Run the tests of the test-only build
         run: |
-          packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+          packages=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$')
           go test -count=1 -tags osmiatest $packages
           go test -count=1 -tags osmiatest -skip '^TestScale' ./test/harness
         env:

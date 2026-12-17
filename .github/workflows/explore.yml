@@ -255,7 +255,7 @@ jobs:
       - name: Build the tests of the cache of the kind
         if: matrix.save && matrix.kind == 'race-rest' && needs.plan.outputs.main == 'true' && steps.go.outputs.cache-hit != 'true'
         run: |
-          list=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+          list=$(go list -tags osmiatest ./... | grep -v -e '/test/conformance$' -e '/test/harness$')
           mapfile -t packages <<< "$list"
           go test -race -tags osmiatest -exec /bin/true "${packages[@]}"
           bin=$(mktemp -d)

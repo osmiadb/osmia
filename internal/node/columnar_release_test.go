@@ -5,6 +5,7 @@ package node
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -14,7 +15,9 @@ import (
 // TestASealOfTheReleaseBuildRunsNoDefectCode makes the fill of a seal and
 // the fill of a build of the same table, and fills a row of a tenant with
 // each. The release build has no defect switch, so the seal keeps no count
-// and no copy of the tenant: it allocates as much as the build.
+// and no copy of the tenant: it allocates as much as the build. The row
+// decodes, so that no error is made: the race detector drops items of the
+// pools of package fmt at random, so the allocations of an error vary.
 func TestASealOfTheReleaseBuildRunsNoDefectCode(t *testing.T) {
 	def := &catalog.Table{
 		ID: 31,
@@ -26,11 +29,17 @@ func TestASealOfTheReleaseBuildRunsNoDefectCode(t *testing.T) {
 		MaxColumnID: 2,
 	}
 	cols, pos := projected(def)
+	key, value, err := access.Prepare(catalog.TableRef{Def: def}).EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(2)}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	allocs := func(newFill func(*catalog.Table, []columnar.Column, []int) statemachine.RowFill) float64 {
 		return testing.AllocsPerRun(100, func() {
 			fill := newFill(def, cols, pos)
 			r := &columnar.Row{RowID: 1, EncTenant: []byte("a tenant of the seal")}
-			_, _ = fill(r, nil, nil)
+			if ok, err := fill(r, key, value); !ok || err != nil {
+				t.Fatalf("the fill of the row returned %t, %v, want true and no error", ok, err)
+			}
 		})
 	}
 	if seal, build := allocs(sealFill), allocs(rowFill); seal != build {

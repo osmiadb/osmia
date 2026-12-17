@@ -647,9 +647,14 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	tn, sh := tns[0], shards[0]
 	c.insert(tn, 0, 100)
 	c.run()
+	// The maintenance tasks wait until the test read the file to rewrite: in
+	// the free mode of the executor, a pass of the Columnar Store would
+	// rewrite it before.
+	c.n.o.Executor.Pause(background.Maintenance)
 	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
 	c.n.checkpointNow(t)
 	old := parts(sh)[0].Hash
+	c.n.o.Executor.Resume(background.Maintenance)
 	c.run()
 	if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
 		t.Fatalf("after the rewrite the shard has the files %v, want one new file", ps)
@@ -674,11 +679,13 @@ func TestARewriteLetsGoOfItsOldFileWithNoNewEntry(t *testing.T) {
 	}
 
 	// On a full disk the rewrite makes the checkpoint at once.
+	c.n.o.Executor.Pause(background.Maintenance)
 	c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
 	c.n.checkpointNow(t)
 	old = parts(sh)[0].Hash
 	name = filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
 	c.disk.avail.Store(sealRoomBytes - 1)
+	c.n.o.Executor.Resume(background.Maintenance)
 	c.run()
 	if ps := parts(sh); len(ps) != 1 || ps[0].Hash == old {
 		t.Fatalf("after the rewrite on a full disk the shard has the files %v, want one new file", ps)

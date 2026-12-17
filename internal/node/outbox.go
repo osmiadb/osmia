@@ -177,6 +177,11 @@ const faultOutboxAckHold = testport.OutboxAckHold
 type outboxEngine struct {
 	n *Node
 	t outboxTransport
+	// activeMax is the most groups of one shard whose state the delivery
+	// keeps, and the most fenced receivers whose waits its summary keeps:
+	// maxOutboxActiveGroupsPerShard, which a test can lower before the
+	// first delivery.
+	activeMax int
 
 	// senders holds the delivery of each Data Shard by the ID of the shard,
 	// order holds them in the order of the Data Shards of the node, and
@@ -350,7 +355,7 @@ type outboxOverflow struct {
 }
 
 func newOutboxEngine(n *Node) *outboxEngine {
-	e := &outboxEngine{n: n, t: localOutboxTransport{n: n}, senders: map[string]*outboxSender{}, index: map[string]int{}}
+	e := &outboxEngine{n: n, t: localOutboxTransport{n: n}, activeMax: maxOutboxActiveGroupsPerShard, senders: map[string]*outboxSender{}, index: map[string]int{}}
 	e.destGens = make([]atomic.Uint64, len(n.dataShards))
 	for i, sh := range n.dataShards {
 		s := &outboxSender{sh: sh, groups: map[keyspace.OutboxGroup]*outboxGroupState{}, logged: map[uint64]uint64{}}
@@ -653,7 +658,7 @@ func (e *outboxEngine) finishPass(s *outboxSender) (dropped bool) {
 		}
 	}
 	o := &s.over
-	if len(s.groups) < maxOutboxActiveGroupsPerShard {
+	if len(s.groups) < e.activeMax {
 		dropped = o.used
 		*o = outboxOverflow{}
 	} else {
@@ -912,7 +917,7 @@ func (e *outboxEngine) waited(s *outboxSender, g keyspace.OutboxGroup, gens outb
 	defer s.mu.Unlock()
 	st, ok := s.groups[g]
 	if !ok {
-		if len(s.groups) >= maxOutboxActiveGroupsPerShard {
+		if len(s.groups) >= e.activeMax {
 			e.overflowed(s, g, gens, w, reason, now)
 			return
 		}
@@ -943,7 +948,7 @@ func (e *outboxEngine) overflowed(s *outboxSender, g keyspace.OutboxGroup, gens 
 		if o.fenced == nil {
 			o.fenced = map[keyspace.Tenant]uint64{}
 		}
-		if _, ok := o.fenced[g.Dst]; ok || len(o.fenced) < maxOutboxActiveGroupsPerShard {
+		if _, ok := o.fenced[g.Dst]; ok || len(o.fenced) < e.activeMax {
 			o.fenced[g.Dst] = gens.held
 			return
 		}

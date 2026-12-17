@@ -156,6 +156,10 @@ func nonNullColumns(conds []*bind.Expr, t *bind.Table, at Place) []bool {
 			if a := x.Args[0]; a.Form == bind.FormIsNull {
 				mark(a.Args[0])
 			}
+		case bind.FormOther:
+			if form, args, ok := x.Negates(); ok && form == bind.FormIsNull {
+				mark(args[0])
+			}
 		}
 	}
 	return out

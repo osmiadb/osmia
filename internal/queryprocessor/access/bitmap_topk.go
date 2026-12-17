@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -257,17 +258,17 @@ func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
 	curs := make([]*reverseCursor, 0, len(sel.cols))
 	defer func() {
 		for _, rc := range curs {
-			if cerr := rc.cur.Close(); cerr != nil && err == nil {
+			if cerr := rc.close(); cerr != nil && err == nil {
 				err = cerr
 			}
 		}
 	}()
 	for _, c := range sel.cols {
-		cur, err := s.tx.Cursor()
+		rc, err := openReverseCursor(s.tx, s.t.Def.ID, c.spec, s.kt)
 		if err != nil {
 			return err
 		}
-		curs = append(curs, &reverseCursor{s: s, c: c, cur: cur})
+		curs = append(curs, rc)
 	}
 	var loopErr error
 	kv.ForEach(func(rid uint64) bool {
@@ -276,7 +277,7 @@ func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
 		}
 		vals := make([][]byte, len(sel.cols))
 		for i, rc := range curs {
-			if vals[i], loopErr = rc.value(rid); loopErr != nil {
+			if vals[i], _, loopErr = rc.value(rid); loopErr != nil {
 				return false
 			}
 		}
@@ -286,41 +287,54 @@ func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
 	return loopErr
 }
 
-// reverseCursor reads the 0x01 entries of the index of one column for row
-// IDs in increasing order, without a record of a read.
+// reverseCursor reads the 0x01 entries of one index for row IDs in
+// increasing order, through one cursor of the transaction, without a record
+// of a read.
 type reverseCursor struct {
-	s   *orderScan
-	c   orderCol
-	cur txn.ReadCursor
+	cur     txn.ReadCursor
+	tableID catalog.ObjectID
+	spec    bitmapIndexSpec
+	kt      keyspace.Tenant
 }
 
-// value returns the encoded value of the column of rc of the row rid from
-// its 0x01 entry. rid is larger than the row ID of the call before.
-func (rc *reverseCursor) value(rid uint64) ([]byte, error) {
-	s := rc.s
-	key, err := keyspace.BitmapReverseKey(s.tableID, rc.c.spec.id, s.kt, rid)
+// openReverseCursor returns a reverseCursor of the index spec of the table
+// tableID and the tenant kt. The caller closes it.
+func openReverseCursor(tx ReverseTxn, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
+	cur, err := tx.Cursor()
 	if err != nil {
 		return nil, err
 	}
-	var val []byte
+	return &reverseCursor{cur: cur, tableID: tableID, spec: spec, kt: kt}, nil
+}
+
+func (rc *reverseCursor) close() error { return rc.cur.Close() }
+
+// value returns the encoded value of the row rid from its 0x01 entry, and
+// the bytes of the key and the value of the entry. rid is larger than the
+// row ID of the call before.
+func (rc *reverseCursor) value(rid uint64) (enc []byte, n int, err error) {
+	key, err := keyspace.BitmapReverseKey(uint64(rc.tableID), rc.spec.id, rc.kt, rid)
+	if err != nil {
+		return nil, 0, err
+	}
 	found := false
 	err = rc.cur.LookupRange(key, keyAfter(key), func(_, v []byte) error {
-		val, found = bytes.Clone(v), true
+		enc, found = bytes.Clone(v), true
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if !found {
-		return nil, missingReverse(s, rc.c, rid)
+		return nil, 0, missingReverse(rc.tableID, rc.spec, rid)
 	}
-	return val, nil
+	return enc, len(key) + len(enc), nil
 }
 
 // missingReverse is the error of a candidate rid with no 0x01 entry in the
-// index of c.
-func missingReverse(s *orderScan, c orderCol, rid uint64) error {
-	return fmt.Errorf("bitmap ORDER BY on table %d: row ID %d missing 0x01 entry in index %s", s.t.Def.ID, rid, c.spec.what)
+// index spec of the table tableID.
+func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid uint64) error {
+	return fmt.Errorf("the row ID %d of the table %d has no 0x01 entry in the index %s", rid, tableID, spec.what)
 }
 
 // reverseValue returns the encoded value of the column c of the row rid from
@@ -336,7 +350,7 @@ func (s *orderScan) reverseValue(c orderCol, rid uint64) ([]byte, error) {
 		return nil, err
 	}
 	if !found {
-		return nil, missingReverse(s, c, rid)
+		return nil, missingReverse(s.t.Def.ID, c.spec, rid)
 	}
 	return bytes.Clone(val), nil
 }

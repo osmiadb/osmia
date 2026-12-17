@@ -229,6 +229,13 @@ func equalOf(l, r *Expr) *Expr {
 	return x
 }
 
+// residual returns the condition x, which the planner does not look into:
+// a scan of its table evaluates it on each row, and narrows no read by it.
+// A Probe narrows its read by the key of the semi-join alone, so that a
+// Lazy-probe reads the inner rows of the probed keys, and no range of
+// another condition.
+func residual(x *Expr) *Expr { return newExpr(x.typ, x.eval, x) }
+
 // addSubquery adds a subquery of the query query to the subqueries of the
 // statement, at the places of q, which reads what deps says outside
 // itself.
@@ -249,12 +256,15 @@ func (b *binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
 		return nil
 	}
 	cols := make([]int, len(q.Query.Items))
-	terms := slices.Clone(andTerms(q.Query.Where))
+	var terms []*Expr
 	for j, y := range q.Query.Items {
 		if cols[j], ok = innerColumn(y); !ok {
 			return nil
 		}
 		terms = append(terms, equalOf(y, outerColumn(1, j, "", xs[j].typ)))
+	}
+	for _, x := range andTerms(q.Query.Where) {
+		terms = append(terms, residual(x))
 	}
 	if !semiCovered(t, cols) {
 		return nil
@@ -279,7 +289,7 @@ func (b *binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 	if !ok {
 		return nil
 	}
-	var outer, inner, rest []*Expr
+	var outer, inner, rest, probe []*Expr
 	var cols []int
 	for _, x := range andTerms(q.Query.Where) {
 		if x.Form == FormCompare && x.Op == syntax.OpEq {
@@ -290,6 +300,7 @@ func (b *binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 			pos, isInner := innerColumn(l)
 			if o := outerOf(r, sc); isInner && o != nil {
 				outer, inner, cols = append(outer, o), append(inner, l), append(cols, pos)
+				probe = append(probe, x)
 				continue
 			}
 		}
@@ -307,6 +318,10 @@ func (b *binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 	for i, x := range inner {
 		pull.Columns[i] = Column{Name: x.name, Type: x.typ}
 	}
+	for _, x := range rest {
+		probe = append(probe, residual(x))
+	}
+	q.Query.Where = andOf(probe)
 	s := &SemiJoin{Outer: outer, Pull: b.addSubquery(q, &pull, Deps{}), Probe: q}
 	s.In = s.Pull.expr(scalar(types.Bool, true), func(row []types.Value, env *Env) (types.Value, error) {
 		key, null, err := s.key(row, env)

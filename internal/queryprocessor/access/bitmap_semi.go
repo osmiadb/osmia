@@ -27,7 +27,8 @@ import (
 // When the other conditions of the scan leave at most SmallCandidateLimit
 // candidates, the scan probes lazily, as each candidate costs one probe.
 // Otherwise PullUpTo counts the inner keys up to a limit: the number of the
-// candidates, or semiNoLocalPullLimit when the scan has no other condition.
+// candidates, at most semiPullMaxKeys, or semiNoLocalPullLimit when the scan
+// has no other condition, and keys that hold at most SemiPullMaxBytes.
 // It reads them through LookupRange, which records no read: a count that
 // passes the limit then leaves no read of the inner rows in the
 // transaction. Within the limit, Pullback reads them again and records the
@@ -41,13 +42,26 @@ import (
 // without it.
 
 // semiNoLocalPullLimit is the most inner keys that a scan pulls back when it
-// has no other condition, as crossLinkNoLocalPullLimit is for a link.
-const semiNoLocalPullLimit = crossLinkNoLocalPullLimit
+// has no other condition, as crossLinkNoLocalPullLimit is for a link, and
+// semiPullMaxKeys the most that it pulls back for any number of
+// candidates.
+const (
+	semiNoLocalPullLimit = crossLinkNoLocalPullLimit
+	semiPullMaxKeys      = 1 << 16
+)
+
+// SemiPullMaxBytes is the most working memory that the inner keys of a
+// Pullback hold: PullUpTo finds more keys than its limit when they hold
+// more. It bounds what a Pullback adds to the working memory of a
+// statement, which would otherwise probe lazily with a memo of a fixed
+// size.
+const SemiPullMaxBytes = 8 << 20
 
 // SemiJoinDriver is a semi-join of a scan, as the executor runs it.
 type SemiJoinDriver interface {
 	// PullUpTo reads the inner keys through LookupRange, and reports whether
-	// there are at most limit of them. It records no read.
+	// there are at most limit of them, which hold at most SemiPullMaxBytes
+	// of working memory. It records no read.
 	PullUpTo(limit uint64) (bool, error)
 	// Pullback reads the inner keys, records the read, and makes the
 	// condition hold by them. It returns the leaf that narrows the rows of
@@ -69,7 +83,7 @@ func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf *BitmapExp
 		if local <= SmallCandidateLimit() {
 			return nil, false, d.Lazy()
 		}
-		limit = local
+		limit = min(local, semiPullMaxKeys)
 	}
 	within, err := d.PullUpTo(limit)
 	if err != nil {

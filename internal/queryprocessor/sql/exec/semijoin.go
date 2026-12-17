@@ -163,8 +163,9 @@ func (d *semiDriver) Lazy() error {
 
 // pullUpTo runs the Pull of s for env in a statement whose transaction
 // records no read, and reports whether its rows have at most limit keys
-// without NULL, which an outer key can equal. It holds the keys that it
-// counts in a scope of the account of r, which it releases.
+// without NULL, which an outer key can equal, that hold at most
+// access.SemiPullMaxBytes. It holds the keys that it counts in a scope of
+// the account of r, which it releases.
 func (r *run) pullUpTo(s *bind.SemiJoin, limit uint64, env *bind.Env) (bool, error) {
 	st := *r.statement
 	st.tx = unrecordedTxn{r.tx}
@@ -177,6 +178,7 @@ func (r *run) pullUpTo(s *bind.SemiJoin, limit uint64, env *bind.Env) (bool, err
 	penv.Outer, penv.Queries, penv.Work = nil, pr, pr.acct
 	seen := map[uint64][]types.Value{}
 	var n uint64
+	held := 0
 	err := pr.rows(pr.subqueries[s.Pull.Index], &penv, nil, func(row []types.Value, _ int) (bool, error) {
 		v := s.RowKey(row)
 		if types.Eq(v, v) != types.True {
@@ -189,7 +191,12 @@ func (r *run) pullUpTo(s *bind.SemiJoin, limit uint64, env *bind.Env) (bool, err
 		if slices.ContainsFunc(seen[sum], func(w types.Value) bool { return types.Identical(v, w) }) {
 			return true, nil
 		}
-		if err := pr.acct.Hold(account.HashEntryOverhead + account.ValueMemorySize(v)); err != nil {
+		size := account.HashEntryOverhead + account.ValueMemorySize(v)
+		if held += size; held > access.SemiPullMaxBytes {
+			n = limit + 1
+			return false, nil
+		}
+		if err := pr.acct.Hold(size); err != nil {
 			return false, err
 		}
 		seen[sum] = append(seen[sum], v)

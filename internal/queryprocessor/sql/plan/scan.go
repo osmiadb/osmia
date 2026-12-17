@@ -33,7 +33,7 @@ import (
 //     (BitmapUnique, including composite prefixes), and cross-link
 //     predicates (t.<link>...<col>) are combined across AND, OR, and NOT into a
 //     BitmapPlan (an OR with any non-narrowable branch stays residual),
-//     optionally ordering via a uniform-direction PK prefix (OrderByPK), a
+//     optionally ordering via a uniform-direction PK prefix (OrderByKey), a
 //     1-hop cross-link index (CrossLinkOrder), or a scalar bitmap ORDER BY
 //     index.
 //  3. Otherwise, the longest matching prefix of PRIMARY KEY or a UNIQUE
@@ -206,9 +206,9 @@ type BitmapPlan struct {
 	// are the rows for which the terms of WHERE that the scan does not
 	// settle once hold: the bitmap drops and widens none of them.
 	Exact bool
-	// OrderByPK is true when ORDER BY matches a uniform-direction prefix of
+	// OrderByKey is true when ORDER BY matches a uniform-direction prefix of
 	// PRIMARY KEY (all PK columns for paginated SELECT).
-	OrderByPK bool
+	OrderByKey bool
 	// OrderPKDesc is true when the PK order or PK tie-break is descending.
 	OrderPKDesc bool
 	// CrossLinkOrder is non-nil when ORDER BY leads with a 1-hop link column
@@ -219,7 +219,7 @@ type BitmapPlan struct {
 	// the union of BitmapIsNull on the other nullable constituent columns.
 	ExtraNullWhere *BitmapExpr
 	// KeyOrdered is true when the scan emits rows already in ORDER BY order
-	// (or reverse order for paginated OrderByPK && OrderPKDesc).
+	// (or reverse order for paginated OrderByKey && OrderPKDesc).
 	KeyOrdered bool
 	// Reads lists every unique single-column index used on the base table (in
 	// key_name UTF-8 byte order) for EXPLAIN and OCC attribution.
@@ -228,7 +228,7 @@ type BitmapPlan struct {
 	// base table, in key_name UTF-8 byte order.
 	Uniques []*ScanRead
 	// PKSource attributes primary-key reads on the base table when BitmapPK,
-	// OrderByPK, or a PK-prefix/sole-PK link read is used.
+	// OrderByKey, or a PK-prefix/sole-PK link read is used.
 	PKSource *ScanRead
 	// HopReads lists deduplicated per-hop EXPLAIN / OCC ScanReads for all
 	// table-reading LINK hops participating in cross-link WHERE or ORDER BY.
@@ -366,7 +366,7 @@ func (s *Scan) reads() []Read {
 // s. The other reads of a bitmap scan only filter the rows by WHERE.
 func (s *Scan) topRead() int {
 	b := s.Bitmap
-	if b == nil || b.OrderByPK {
+	if b == nil || b.OrderByKey {
 		return 0
 	}
 	var top *ScanRead

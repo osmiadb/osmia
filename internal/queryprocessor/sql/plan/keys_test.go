@@ -483,7 +483,7 @@ func TestFoldCompositePKDropsNonLeadingPKLeaves(t *testing.T) {
 }
 
 // Non-paginated bitmap queries ordered by a PK prefix stream table_row in PK
-// order (OrderByPK) without a Sort node.
+// order (OrderByKey) without a Sort node.
 func TestNonPaginatedOrderByPKPlan(t *testing.T) {
 	tbl := keyed(t)
 	for _, c := range []struct {
@@ -502,8 +502,8 @@ func TestNonPaginatedOrderByPKPlan(t *testing.T) {
 		if len(scans) != 1 || scans[0].Bitmap == nil {
 			t.Fatalf("%q: expected bitmap scan, got %+v", c.sql, scans)
 		}
-		if !scans[0].Bitmap.OrderByPK || scans[0].Bitmap.OrderPKDesc != c.wantDesc {
-			t.Errorf("%q: OrderByPK=%v OrderPKDesc=%v, want true/%v", c.sql, scans[0].Bitmap.OrderByPK, scans[0].Bitmap.OrderPKDesc, c.wantDesc)
+		if !scans[0].Bitmap.OrderByKey || scans[0].Bitmap.OrderPKDesc != c.wantDesc {
+			t.Errorf("%q: OrderByKey=%v OrderPKDesc=%v, want true/%v", c.sql, scans[0].Bitmap.OrderByKey, scans[0].Bitmap.OrderPKDesc, c.wantDesc)
 		}
 	}
 }

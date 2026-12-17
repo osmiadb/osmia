@@ -2410,7 +2410,7 @@ func (g *IndexGen) PaginatedQuery() PaginatedTwin {
 		lastDesc = desc
 		orderParts = append(orderParts, cat(followed.text, both(suf)))
 	case mode == 4 && len(tb.pkPlain) >= 2:
-		// Composite OrderByPK (leading prefix or full PK in one direction).
+		// Composite OrderByKey (leading prefix or full PK in one direction).
 		desc, suf := pickDirNulls()
 		lastDesc = desc
 		nCols := 1

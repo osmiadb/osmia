@@ -150,7 +150,7 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	// rows that the scan gives, so the scan reads no value of an index of
 	// ORDER BY for them.
 	if pkDesc, ok := matchesPKPrefix(order, t.Def, at, paginated); ok {
-		bp.OrderByPK = true
+		bp.OrderByKey = true
 		bp.OrderPKDesc = pkDesc
 		bp.KeyOrdered = true
 	}
@@ -343,7 +343,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		}
 	}
 
-	if bp.OrderByPK {
+	if bp.OrderByKey {
 		getBasePK(0)
 	}
 	attachWhere(bp.Where)

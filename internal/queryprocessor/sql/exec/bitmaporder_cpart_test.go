@@ -23,11 +23,26 @@ import (
 
 // readsTxn records the reads of a transaction as text: the point reads, the
 // ranges, and the reverse bitmap reads, which it merges by prefix as the
-// transaction does.
+// transaction does. A Get records its key, and a Scan its range, as they do
+// in a transaction.
 type readsTxn struct {
 	*colTestTxn
 	points, ranges []string
 	reverse        map[string]*bitmap.RoaringBitmap
+}
+
+func (r *readsTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
+	if err := r.RecordReadKey(src, key); err != nil {
+		return nil, false, err
+	}
+	return r.colTestTxn.Get(src, key)
+}
+
+func (r *readsTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := r.RecordReadRange(src, lower, upper); err != nil {
+		return err
+	}
+	return r.colTestTxn.Scan(src, lower, upper, fn)
 }
 
 func (r *readsTxn) RecordReadKey(_ catalog.ReadSource, key []byte) error {
@@ -156,6 +171,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 type orderRun struct {
 	rows    []int64
 	next    string
+	prev    string
 	peak    int64
 	reads   string
 	kvRows  int
@@ -165,6 +181,15 @@ type orderRun struct {
 
 func runOrdered(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesstest.Projection, sql string, size uint32, token string) orderRun {
 	t.Helper()
+	return runOrderedPage(t, tbl, kv, proj, sql, PageRequest{Size: size, Token: token})
+}
+
+// runOrderedPage runs the SELECT sql over the table tbl with the page of
+// req, or without pages for a size of 0, as runOrdered does, with the
+// ScanLimit of req.
+func runOrderedPage(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesstest.Projection, sql string, req PageRequest) orderRun {
+	t.Helper()
+	size := req.Size
 	tx := &readsTxn{colTestTxn: &colTestTxn{pageTestTxn: kv, proj: proj}, reverse: map[string]*bitmap.RoaringBitmap{}}
 	acct := newMemAcct(t, nil)
 	kv.points = map[keys.Kind]int{}
@@ -180,11 +205,12 @@ func runOrdered(t *testing.T, tbl *catalog.Table, kv *pageTestTxn, proj *accesst
 	} else {
 		p, fp := compilePaginated(t, tbl, sql, nil)
 		sink := &pageStreamSink{}
-		tokens, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: size, Token: token, Fingerprint: fp}, sink)
+		req.Fingerprint = fp
+		tokens, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, req, sink)
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
-		out.rows, out.next = ids(sink.rows), tokens.Next
+		out.rows, out.next, out.prev = ids(sink.rows), tokens.Next, tokens.Prev
 	}
 	out.peak, out.reads, out.kvRows = acct.PeakMemory(), tx.record(), kv.points[keys.TableRow]
 	out.groups, out.batches = proj.RowGroups-groups, proj.Batches-batches
@@ -275,5 +301,104 @@ func TestCandidateTopKReadsTheValuesOfSealedCandidatesFromTheFiles(t *testing.T)
 	}
 	if len(all) != 50 || !slices.Equal(all, allKV) || all[0] != 400 || all[1] != 100 {
 		t.Errorf("%s in pages gives %v with the files and %v without, want 50 rows from 400 and 100", sql, all, allKV)
+	}
+}
+
+// Pages read alike with and without the .cpart files of the table: in the
+// order of the primary key both ways, in the order of the primary key over
+// the rows of a bitmap, in the order of an index, in an order that no index
+// gives, and in the order of an index whose values have more rows than
+// SmallCandidateLimit, which a walk of table_row orders when they are dense
+// among the row IDs, and CandidateTopK when they are sparse. Forward and
+// back, with and without a cutoff past ScanLimit, each page gives the same
+// rows and tokens, holds the same working memory, and records the same
+// reads, and EXPLAIN shows the same plan.
+func TestPagesReadAlikeWithOrWithoutTheFiles(t *testing.T) {
+	const n, size = 8400, 300
+	tbl, kv, proj := projectedTable(t, n, []int64{100, 400, 5000})
+	empty := accesstest.New()
+	counter, err := keyspace.RowIdCounterKey(uint64(tbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := []string{
+		"SELECT id, pad FROM t ORDER BY id",
+		"SELECT id, pad FROM t WHERE id >= 10 ORDER BY id DESC",
+		"SELECT id, pad FROM t WHERE p = 1 ORDER BY id",
+		"SELECT id, pad FROM t WHERE p = 1 ORDER BY id DESC",
+		"SELECT id, pad FROM t WHERE p = 1 ORDER BY d DESC",
+		"SELECT id, pad FROM t WHERE p = 1 ORDER BY s, d",
+		"SELECT id, pad FROM t WHERE p = 1 ORDER BY pad, d",
+		"SELECT id, pad FROM t ORDER BY p",
+		"SELECT id, pad FROM t WHERE p >= 3 ORDER BY p DESC",
+	}
+	for _, used := range []uint64{n, 100 * n} {
+		value, err := proto.Marshal(&internalv1.RowIdCounter{HighestRowId: used})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv.keys[string(counter)] = value
+		smalls := testport.SceneCount("bitmap_order_candidates_small")
+		walks, tops := testport.SceneCount("bitmap_order_group_pk_walk"), testport.SceneCount("bitmap_order_group_pk_topk")
+		for _, sql := range queries {
+			for _, limit := range []int64{0, 4 << 10} {
+				name := fmt.Sprintf("%s used=%d limit=%d", sql, used, limit)
+				run := func(token string) orderRun {
+					req := PageRequest{Size: size, Token: token, ScanLimit: limit}
+					files := runOrderedPage(t, tbl, kv, proj, sql, req)
+					kvOnly := runOrderedPage(t, tbl, kv, empty, sql, req)
+					if !slices.Equal(files.rows, kvOnly.rows) || files.next != kvOnly.next || files.prev != kvOnly.prev {
+						t.Fatalf("%s after %q gives %v (next %q, prev %q) with the files, and %v (next %q, prev %q) without", name, token, files.rows, files.next, files.prev, kvOnly.rows, kvOnly.next, kvOnly.prev)
+					}
+					if files.peak != kvOnly.peak {
+						t.Fatalf("%s after %q holds %d bytes with the files, and %d without", name, token, files.peak, kvOnly.peak)
+					}
+					if files.reads != kvOnly.reads {
+						t.Fatalf("%s after %q records other reads with the files:\n%s\nwithout:\n%s", name, token, files.reads, kvOnly.reads)
+					}
+					return files
+				}
+				var rows int
+				token := ""
+				var page orderRun
+				// A page past a small ScanLimit can stop before its first
+				// row: the pages go on until they gave rows.
+				for i := 0; i < 8 || rows == 0 && i < 100; i++ {
+					page = run(token)
+					rows += len(page.rows)
+					if page.next == "" {
+						break
+					}
+					token = page.next
+				}
+				if rows == 0 {
+					t.Fatalf("%s gives no row", name)
+				}
+				for back := page.prev; back != ""; {
+					back = run(back).prev
+				}
+			}
+			explain := func(proj *accesstest.Projection) string {
+				p, fp := compilePaginated(t, tbl, "EXPLAIN "+sql, nil)
+				tx := &colTestTxn{pageTestTxn: kv, proj: proj}
+				res, err := ExecutePage(tx, newMemAcct(t, nil), p, nil, &pageTestLeader{}, PageRequest{Size: size, Fingerprint: fp})
+				if err != nil {
+					t.Fatalf("EXPLAIN %s: %v", sql, err)
+				}
+				return fmt.Sprint(res.Rows)
+			}
+			if files, kvOnly := explain(proj), explain(empty); files != kvOnly {
+				t.Errorf("EXPLAIN %s shows %s with the files, and %s without", sql, files, kvOnly)
+			}
+		}
+		// In a build that counts scenes, which counts the CandidateTopK of
+		// the few candidates of p = 1, the pages over the values of p walk
+		// table_row when their rows are dense, and take CandidateTopK alone
+		// when they are sparse.
+		counted := testport.SceneCount("bitmap_order_candidates_small") > smalls
+		walks, tops = testport.SceneCount("bitmap_order_group_pk_walk")-walks, testport.SceneCount("bitmap_order_group_pk_topk")-tops
+		if counted && (used == n && walks == 0 || used != n && (walks > 0 || tops == 0)) {
+			t.Errorf("over %d row IDs, the pages walk table_row %d times and take CandidateTopK %d times", used, walks, tops)
+		}
 	}
 }

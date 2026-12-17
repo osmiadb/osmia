@@ -651,7 +651,7 @@ func splitTopLevelAdaptiveLinks(where *access.BitmapExpr) (localWhere *access.Bi
 }
 
 // splitTopLevelPKRange extracts a top-level AND BitmapPK conjunct into a direct
-// primary-key Range for OrderByPK scans so table_row scans and OCC spans stay
+// primary-key Range for OrderByKey scans so table_row scans and OCC spans stay
 // tight.
 func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEmpty bool, rest *access.BitmapExpr) {
 	if where == nil {
@@ -887,7 +887,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
 	pkRangeVal := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
-	if bp.OrderByPK {
+	if bp.OrderByKey {
 		pkRange, pkEmpty, rest := splitTopLevelPKRange(localWhere)
 		if pkEmpty {
 			return nil
@@ -898,14 +898,14 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		localWhere = rest
 	}
 
-	if localWhere == nil && len(lazyLinks) == 0 && !bp.OrderByPK {
+	if localWhere == nil && len(lazyLinks) == 0 && !bp.OrderByKey {
 		// A run that omits each term of WHERE reads every live row.
 		localWhere = &access.BitmapExpr{Kind: scanplan.BitmapAllRows, Source: rowSource}
 	}
 	opts := access.BitmapScanOptions{
 		Where:       localWhere,
 		LazyLinks:   lazyLinks,
-		OrderByPK:   bp.OrderByPK,
+		OrderByKey:  bp.OrderByKey,
 		OrderPKDesc: bp.OrderPKDesc,
 		PKRange:     pkRangeVal,
 		PKSource:    bp.PKSource,

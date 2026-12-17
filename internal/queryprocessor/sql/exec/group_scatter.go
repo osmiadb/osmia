@@ -1,13 +1,18 @@
 package exec
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // ShardView is the read of one Data Shard of a CROSS TENANT query: a Txn
@@ -76,6 +81,15 @@ func shardLocal(n plan.Node) bool {
 	return false
 }
 
+// onShard returns the run of a part of the statement of r on the view v,
+// with its own account of the statement, and its environment from env.
+func (r *run) onShard(v ShardView, env *bind.Env) (*run, *bind.Env) {
+	acct := v.Account.Statement()
+	sr := &run{statement: newStatement(v.Txn, r.lead, nil), acct: acct}
+	sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
+	return sr, &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: v.Txn}
+}
+
 // plain reports whether x is nil, or reads the row alone: it runs no
 // subquery, follows no path, and is not Volatile.
 func plain(x *bind.Expr) bool { return x == nil || !x.Queries && !x.Volatile }
@@ -97,11 +111,8 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, all *
 	parts := make([]groups, len(views))
 	errs := make([]error, len(views))
 	background.ForkJoin(len(views), func(i int) {
-		acct := views[i].Account.Statement()
-		sr := &run{statement: newStatement(views[i].Txn, r.lead, nil), acct: acct}
-		sr.fences.excluding, sr.fences.acct = r.fences.excluding, acct
-		senv := &bind.Env{Params: env.Params, Omitted: env.Omitted, Now: env.Now, IDs: env.IDs, Work: acct, Queries: sr, Inserts: views[i].Txn}
-		parts[i] = newGroups(acct)
+		sr, senv := r.onShard(views[i], env)
+		parts[i] = newGroups(sr.acct)
 		errs[i] = errors.Join(sr.feed(n, senv, nil, &parts[i]), sr.closeCursors())
 	})
 	for _, err := range errs {
@@ -128,4 +139,136 @@ func (r *run) groupShards(n *plan.Group, env *bind.Env, views []ShardView, all *
 		}
 	}
 	return nil
+}
+
+// topShardViews returns the views of the shards on which the Sort n under a
+// LIMIT runs apart, as topShards does, or nil when it runs on r.tx. It runs
+// apart when r.tx is a ShardedTxn of several shards, its input is a Filter
+// or a Scan of one table with a tenant column, as for shardViews, the
+// statement has no subquery, no key follows a path or is Volatile, the
+// keys hold each column of the primary key of the table, and the rows hold
+// the tenant column: two rows of one tenant then never have equal keys, and
+// two rows of two tenants with equal keys come in the order of the keys of
+// their tenants.
+func (r *run) topShardViews(n *plan.Sort, env *bind.Env, left []types.Value) []ShardView {
+	st, ok := r.tx.(ShardedTxn)
+	if !ok || len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
+		return nil
+	}
+	s := scanOf(n.Input)
+	def := s.Table.Def
+	if pos, _ := def.ColumnIndex(def.TenantColumn); s.Columns != nil && !slices.Contains(s.ColumnsIn(env), pos) {
+		return nil
+	}
+	for _, k := range n.Keys {
+		if !plain(k.Value) {
+			return nil
+		}
+	}
+	for _, id := range def.PrimaryKey.Columns {
+		pos, _ := def.ColumnIndex(id)
+		if !slices.ContainsFunc(n.Keys, func(k bind.SortKey) bool { return k.Value.Slot == pos }) {
+			return nil
+		}
+	}
+	views := st.ShardViews()
+	if len(views) < 2 {
+		return nil
+	}
+	return views
+}
+
+// scanOf returns the Scan under the Filters of n, a node that shardLocal
+// accepts.
+func scanOf(n plan.Node) *plan.Scan {
+	for {
+		switch in := n.(type) {
+		case *plan.Scan:
+			return in
+		case *plan.Filter:
+			n = in.Input
+		default:
+			return nil
+		}
+	}
+}
+
+// topShards runs the Sort n under a LIMIT of k rows on each view of views
+// at one time, each with its own account of the statement, as topRows does,
+// and returns the first k rows of the order of the sort of all the rows of
+// the parts: the rows that topRows gives on all the rows. Rows with equal
+// keys are of two tenants, as topShardViews says, and come in the order of
+// the keys of their tenants, as a scan of every tenant reads them. scope
+// counts the k largest rows of all the parts, as topRows counts them on all
+// the rows: the part on a shard counts part of them in its own account, so
+// it reaches the limit of its account only when scope does too.
+//
+// topShards returns the error of the first view in the order of views
+// whose part fails.
+func (r *run) topShards(n *plan.Sort, k int64, env *bind.Env, views []ShardView, scope *account.Statement) ([]held, error) {
+	parts := make([][]held, len(views))
+	sizes := make([]largest, len(views))
+	errs := make([]error, len(views))
+	background.ForkJoin(len(views), func(i int) {
+		sr, senv := r.onShard(views[i], env)
+		var err error
+		parts[i], sizes[i], err = sr.topRows(n, k, senv, nil, sr.acct.Scope())
+		errs[i] = errors.Join(err, sr.closeCursors())
+	})
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	all := slices.Concat(sizes...)
+	slices.SortFunc(all, func(a, b int) int { return cmp.Compare(b, a) })
+	for i, size := range all {
+		if int64(i) == k {
+			break
+		}
+		if err := scope.Hold(size); err != nil {
+			return nil, err
+		}
+	}
+	type part struct {
+		held
+		tenant []byte
+	}
+	def := scanOf(n.Input).Table.Def
+	pos, _ := def.ColumnIndex(def.TenantColumn)
+	var rows []part
+	for _, p := range parts {
+		for _, h := range p {
+			kt, err := tenant.Of(def.TenantTypeID(), h.row[pos], "the tenant column")
+			if err != nil {
+				return nil, err
+			}
+			id, _ := kt.Get()
+			prefix, err := keyspace.TableRowPrefix(uint64(def.ID), keyspace.ForTenant(def.TenantTypeID(), id))
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, part{held: h, tenant: prefix})
+		}
+	}
+	var failed error
+	slices.SortStableFunc(rows, func(a, b part) int {
+		if failed == nil {
+			failed = r.acct.Pass(0)
+		}
+		for i, key := range n.Keys {
+			if c := compareSorted(a.keys[i], b.keys[i], key.Desc, key.NullsFirst); c != 0 {
+				return c
+			}
+		}
+		return bytes.Compare(a.tenant, b.tenant)
+	})
+	if failed != nil {
+		return nil, failed
+	}
+	out := make([]held, min(int64(len(rows)), k))
+	for i := range out {
+		out[i] = rows[i].held
+	}
+	return out, nil
 }

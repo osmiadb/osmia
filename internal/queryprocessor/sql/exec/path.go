@@ -342,6 +342,17 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 	return slots
 }
 
+// evalCorrelatedSubqueryBatch evaluates the correlated subquery item for
+// each row of rows, in the order of the values of the slots that its scan
+// reads by, and returns the result of each row. Two rows with the same
+// values in each slot of the row that the query reads take one result: the
+// query is not Volatile, so it gives them the same rows. It runs once for
+// them, unless it reads the row in a way that Slots of the subquery does not
+// name, or a value of one of the slots has more than one form, such as a
+// JSON value. An item that evaluates an operand besides its subquery, as X
+// IN (subquery) evaluates X, runs for each row: the slots do not name what
+// the operand reads, and the result, the error, and the rows that the
+// subquery reads before it stops depend on the value of the operand.
 func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value, env *bind.Env, batchScope *account.Statement) ([]batchSubResult, error) {
 	n := len(rows)
 	results := make([]batchSubResult, n)
@@ -352,47 +363,92 @@ func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value,
 	for i := range order {
 		order[i] = i
 	}
+	var slots []int
 	if item.Query.Index < len(r.subqueries) {
-		slots := outerCorrelationSlots(firstPlanScan(r.subqueries[item.Query.Index]))
-		if len(slots) > 0 {
-			slices.SortFunc(order, func(a, b int) int {
-				ra, rb := rows[a], rows[b]
-				for _, sl := range slots {
-					if sl >= len(ra) || sl >= len(rb) {
-						continue
-					}
-					va, vb := ra[sl], rb[sl]
-					if va.IsNull() != vb.IsNull() {
-						if va.IsNull() {
-							return -1
-						}
-						return 1
-					}
-					if !va.IsNull() {
-						if c := types.Compare(va, vb); c != 0 {
-							return c
-						}
-					}
-				}
-				return cmp.Compare(a, b)
-			})
+		slots = outerCorrelationSlots(firstPlanScan(r.subqueries[item.Query.Index]))
+	}
+	dedup := item.Form != bind.FormInQuery && len(item.Args) == 0 &&
+		!item.Volatile && !item.Query.Volatile && !item.Query.Opaque && exactSlots(rows, item.Query.Slots)
+	if dedup {
+		for _, sl := range item.Query.Slots {
+			if !slices.Contains(slots, sl) {
+				slots = append(slots, sl)
+			}
 		}
 	}
+	if len(slots) > 0 {
+		slices.SortFunc(order, func(a, b int) int {
+			ra, rb := rows[a], rows[b]
+			for _, sl := range slots {
+				if sl >= len(ra) || sl >= len(rb) {
+					continue
+				}
+				va, vb := ra[sl], rb[sl]
+				if va.IsNull() != vb.IsNull() {
+					if va.IsNull() {
+						return -1
+					}
+					return 1
+				}
+				if !va.IsNull() {
+					if c := types.Compare(va, vb); c != 0 {
+						return c
+					}
+				}
+			}
+			return cmp.Compare(a, b)
+		})
+	}
+	prev := -1
 	for _, idx := range order {
-		v, err := item.Eval(rows[idx], env)
-		if err != nil {
+		var res batchSubResult
+		if dedup && prev >= 0 && sameSlots(rows[prev], rows[idx], item.Query.Slots) {
+			res = results[prev]
+		} else {
+			v, err := item.Eval(rows[idx], env)
+			res = batchSubResult{val: v, err: err}
+		}
+		prev = idx
+		if res.err != nil {
 			if perr := r.acct.Pass(0); perr != nil {
 				return nil, perr
 			}
-			results[idx] = batchSubResult{err: err}
+			results[idx] = res
 			continue
 		}
-		if err := batchScope.Hold(account.ValueMemorySize(v)); err != nil {
+		if err := batchScope.Hold(account.ValueMemorySize(res.val)); err != nil {
 			return nil, err
 		}
-		results[idx] = batchSubResult{val: v}
+		results[idx] = res
 	}
 	return results, nil
+}
+
+// exactSlots reports whether each row of rows has the slots slots, and in
+// each NULL or a value of a kind with an order: such a value has one form,
+// so two values that types.Identical finds equal are the same value. A JSON
+// value, and an Array, a Struct, or a Map, can have two forms of one value,
+// such as 1 and 1.0.
+func exactSlots(rows [][]types.Value, slots []int) bool {
+	for _, row := range rows {
+		for _, sl := range slots {
+			if sl >= len(row) || !row[sl].IsNull() && !row[sl].Kind().Ordered() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// sameSlots reports whether a and b have the same value in each slot of
+// slots.
+func sameSlots(a, b []types.Value, slots []int) bool {
+	for _, sl := range slots {
+		if !types.Identical(a[sl], b[sl]) {
+			return false
+		}
+	}
+	return true
 }
 
 // projectBatch evaluates items over a finalized slice of input rows after

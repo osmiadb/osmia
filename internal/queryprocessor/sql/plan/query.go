@@ -118,16 +118,19 @@ func (p *PagePlan) order() PageOrder {
 }
 
 // selectRoot returns the node of the rows of the result of the top-level
-// query q of a SELECT, and the plan of its page when paginated is true.
+// query q of a SELECT, and the plan of its page when paginated is true. The
+// Project at the root of a SELECT that is not paginated evaluates its items
+// in batches: each row that it takes is a row of the result, as its LIMIT,
+// and the Sort of its ORDER BY, are below it, and no node above it drops a
+// row. So a batch reads the targets of links and runs subqueries for the
+// rows of the result alone.
 func selectRoot(q *bind.Query, paginated bool) (Node, *PagePlan) {
 	if paginated {
 		return pagedRoot(q)
 	}
 	root := columnar(query(q), q)
-	if q.Limit != nil {
-		if proj, ok := root.(*Project); ok {
-			proj.Batch = true
-		}
+	if proj, ok := root.(*Project); ok {
+		proj.Batch = true
 	}
 	return root, nil
 }

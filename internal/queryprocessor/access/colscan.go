@@ -67,6 +67,9 @@ import (
 type Columnar interface {
 	// ColumnarView returns the projection of the state that holds the rows of
 	// the tenant kt of the table tableID, or nil when the state has none.
+	// It returns one comparable value, such as a pointer, for the tenants of
+	// one projection, so that a scan of several tenants reads the files of
+	// a projection once.
 	ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error)
 	// Written calls fn with each key from lower up to upper that the
 	// transaction wrote, as txn.Tx.Written does.
@@ -238,6 +241,19 @@ type colScan struct {
 	kvRows bool
 	batch  colpart.ColBatch
 	cb     ColBatch
+	// index holds the tenant spans of the Row Groups of each projection
+	// that the scan read.
+	index map[txn.ColumnarView]*spanIndex
+}
+
+// spanIndex is the span of each tenant in each Row Group of the files of the
+// table in a projection, in the order of the tenant part and then of the
+// Row IDs. next is the first span after the spans of the tenant that the
+// scan read last. A scan reads its tenants in the order of their keys, so
+// it walks the spans once for all its tenants.
+type spanIndex struct {
+	spans []colGroup
+	next  int
 }
 
 // newColScan returns the columnar scan of t through tx and col.
@@ -691,32 +707,65 @@ type colGroup struct {
 // of ct after purged_up_to_row_id and up to sealed_row_id, in the order of
 // their Row IDs. The files of a table are in the order of the tenant part
 // and the Row ID of their first rows, so a file whose first rows are of
-// another tenant can hold later rows of the tenant than a file after it.
+// another tenant can hold later rows of the tenant than a file after it:
+// the spans of the index of the projection are in the order of the tenants.
 func (c *colScan) groups(ct *colTenant) ([]colGroup, error) {
-	proj := ct.view.TableProjection(uint64(c.t.Def.ID))
+	ix, err := c.indexOf(ct.view)
+	if err != nil {
+		return nil, err
+	}
+	at := func(i int) int { return bytes.Compare(ix.spans[i].sp.EncTenant, ct.enc) }
+	if ix.next > 0 && at(ix.next-1) >= 0 {
+		// The scan reads a tenant before the last one again: a range of
+		// the scan after a range of later tenants.
+		ix.next, _ = slices.BinarySearchFunc(ix.spans, ct.enc, func(g colGroup, enc []byte) int { return bytes.Compare(g.sp.EncTenant, enc) })
+	}
+	for ix.next < len(ix.spans) && at(ix.next) < 0 {
+		ix.next++
+	}
+	var out []colGroup
+	for ; ix.next < len(ix.spans) && at(ix.next) == 0; ix.next++ {
+		g := ix.spans[ix.next]
+		if max(g.sp.MinRowID, ct.purgedUpTo+1) > min(g.sp.MaxRowID, ct.sealed) {
+			continue
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+// indexOf returns the index of the spans of the files of the table in the
+// projection view, which it makes at the first read of the projection.
+func (c *colScan) indexOf(view txn.ColumnarView) (*spanIndex, error) {
+	if ix := c.index[view]; ix != nil {
+		return ix, nil
+	}
+	proj := view.TableProjection(uint64(c.t.Def.ID))
 	if f, ok := proj.(txn.FailedProjection); ok {
 		return nil, f.Err
 	}
 	if proj == nil {
 		return nil, fmt.Errorf("a columnar scan of the table %d: the projection of the state holds no files of the table", c.t.Def.ID)
 	}
-	var out []colGroup
+	ix := &spanIndex{}
 	for _, p := range proj.Parts() {
 		for rg := range p.RowGroups() {
-			spans := p.Tenants(rg)
-			i := slices.IndexFunc(spans, func(s colpart.TenantSpan) bool { return bytes.Equal(s.EncTenant, ct.enc) })
-			if i < 0 {
-				continue
+			for _, sp := range p.Tenants(rg) {
+				ix.spans = append(ix.spans, colGroup{p: p, rg: rg, sp: sp})
 			}
-			sp := spans[i]
-			if max(sp.MinRowID, ct.purgedUpTo+1) > min(sp.MaxRowID, ct.sealed) {
-				continue
-			}
-			out = append(out, colGroup{p: p, rg: rg, sp: sp})
 		}
 	}
-	slices.SortStableFunc(out, func(a, b colGroup) int { return cmp.Compare(a.sp.MinRowID, b.sp.MinRowID) })
-	return out, nil
+	slices.SortStableFunc(ix.spans, func(a, b colGroup) int {
+		if c := bytes.Compare(a.sp.EncTenant, b.sp.EncTenant); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.sp.MinRowID, b.sp.MinRowID)
+	})
+	if c.index == nil {
+		c.index = map[txn.ColumnarView]*spanIndex{}
+	}
+	c.index[view] = ix
+	return ix, nil
 }
 
 // parts calls fn with each batch of the rows of the tenant of ct in the

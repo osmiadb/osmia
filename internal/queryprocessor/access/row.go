@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -335,6 +336,19 @@ type rowDecoder struct {
 	// have, or the primary key a column of a type that a key has no value
 	// of.
 	err error
+	// lastTenant is the tenant ID of the key that decodeKey read last, and
+	// the value of the tenant column that it holds. The keys of a scan of one
+	// tenant all have it, so decodeKey parses the tenant ID of the first key
+	// alone. The scans of one Table share its decoder, also at one time, so
+	// the pair changes as one value.
+	lastTenant atomic.Pointer[tenantValue]
+}
+
+// tenantValue is a tenant ID of a key, and the value of the tenant column
+// that it gives.
+type tenantValue struct {
+	id    string
+	value types.Value
 }
 
 // columnAt is the ID of a column of a table, and its position in the
@@ -432,20 +446,35 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 		return row, nil
 	}
 	c := t.Columns[d.tenant]
-	s, _ := kt.ID()
-	tid, err := tenant.Parse(t.TenantTypeID(), s, "the tenant ID")
-	if err != nil {
-		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID breaks the rule of tenant IDs", t.ID)
-	}
-	v, ok := tid.Value(c.Type.ValueType().Kind())
+	v, err := d.tenantValue(t, kt)
 	switch {
-	case !ok:
-		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID is no value of the tenant column %q of the type %s", t.ID, c.Name, c.Type)
+	case err != nil:
+		return nil, err
 	case inPrimaryKey(t, c.ID) && !types.Equal(row[d.tenant], v):
 		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID is not the value of the tenant column %q in the primary key", t.ID, c.Name)
 	}
 	row[d.tenant] = v
 	return row, nil
+}
+
+// tenantValue returns the value of the tenant column of t that the tenant
+// part kt of a key holds.
+func (d *rowDecoder) tenantValue(t *catalog.Table, kt keyspace.Tenant) (types.Value, error) {
+	s, _ := kt.ID()
+	if last := d.lastTenant.Load(); last != nil && last.id == s {
+		return last.value, nil
+	}
+	c := t.Columns[d.tenant]
+	tid, err := tenant.Parse(t.TenantTypeID(), s, "the tenant ID")
+	if err != nil {
+		return types.Value{}, fmt.Errorf("decode the key of a row of the table %d: the tenant ID breaks the rule of tenant IDs", t.ID)
+	}
+	v, ok := tid.Value(c.Type.ValueType().Kind())
+	if !ok {
+		return types.Value{}, fmt.Errorf("decode the key of a row of the table %d: the tenant ID is no value of the tenant column %q of the type %s", t.ID, c.Name, c.Type)
+	}
+	d.lastTenant.Store(&tenantValue{id: s, value: v})
+	return v, nil
 }
 
 // keyValueOf returns the value of the type t that the value v of a key

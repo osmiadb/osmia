@@ -161,7 +161,8 @@ func (h *largest) Pop() any {
 // each row of the input, and holds at most k rows: a max-heap of the first k
 // rows of the order of the rows that it read. A row after the last row of
 // the heap leaves it at once, and a row before it takes the place of that
-// row.
+// row. A Sort of a CROSS TENANT query whose input reads each Data Shard
+// apart runs on the shards at one time, as topShards does.
 //
 // The working memory of the statement counts the k largest rows that it
 // read, by the size that sort counts for a row: at least the rows of the
@@ -172,6 +173,36 @@ func (h *largest) Pop() any {
 func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, out emit) error {
 	scope := r.acct.Scope()
 	defer scope.Release()
+	var rows []held
+	var err error
+	if views := r.topShardViews(n, env, left); views != nil {
+		rows, err = r.topShards(n, k, env, views, scope)
+	} else {
+		rows, _, err = r.topRows(n, k, env, left, scope)
+	}
+	if err != nil {
+		return err
+	}
+	for _, h := range rows {
+		row := h.row
+		if n.Store {
+			row = slices.Concat(h.row, h.keys)
+		}
+		more, err := out(row, h.size)
+		if err != nil || !more {
+			return err
+		}
+		if err := r.acct.Pass(0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// topRows reads the rows of the input of the Sort n, and returns the first
+// k of the order of the sort, in that order, as sortTop says, and the sizes
+// of the k largest rows that it read, which it counts in scope.
+func (r *run) topRows(n *plan.Sort, k int64, env *bind.Env, left []types.Value, scope *account.Statement) ([]held, largest, error) {
 	var sizes largest
 	count := func(size int) error {
 		if int64(len(sizes)) < k {
@@ -276,7 +307,7 @@ func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 		return true, up(len(rows) - 1)
 	})
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	// Taking the last row of the heap to the end, one row at a time, leaves
 	// the rows in the order of the sort.
@@ -285,24 +316,15 @@ func (r *run) sortTop(n *plan.Sort, k int64, env *bind.Env, left []types.Value, 
 		all := rows
 		rows = rows[:end]
 		if err := down(0); err != nil {
-			return err
+			return nil, nil, err
 		}
 		rows = all
 	}
-	for _, h := range rows {
-		row := h.row
-		if n.Store {
-			row = slices.Concat(h.row, h.keys)
-		}
-		more, err := out(row, h.size)
-		if err != nil || !more {
-			return err
-		}
-		if err := r.acct.Pass(0); err != nil {
-			return err
-		}
+	out := make([]held, len(rows))
+	for i, h := range rows {
+		out[i] = h.held
 	}
-	return nil
+	return out, sizes, nil
 }
 
 // sortStable sorts rows by cmp, and keeps the order of the rows that cmp

@@ -291,15 +291,21 @@ func (s *session) writeParams() error {
 // oneExpression returns the expression of text, the value of \param,
 // without the ';' that can end it. A ';' ends the expression only outside a
 // literal, a quoted name, and a comment, where it is a token of its own.
+// Only one ';' can follow the expression, and only white space and comments
+// can follow that ';'. A ';' before the expression is an error.
+//
+// SplitScript drops the text between two ';' that holds no statement. The
+// text has no such ';' only when it is the expression, its ';', and rest,
+// with no character between them.
 func oneExpression(text string) (string, error) {
 	exprs, rest := syntax.SplitScript(text)
 	switch {
-	case len(exprs) == 0:
+	case len(exprs) == 0 && rest == text:
 		return strings.TrimSpace(rest), nil
-	case len(exprs) == 1 && syntax.Blank(rest):
+	case len(exprs) == 1 && text == exprs[0]+";"+rest && syntax.Blank(rest):
 		return strings.TrimSpace(exprs[0]), nil
 	}
-	return "", errors.New("the value has more than one expression; a ';' ends the value")
+	return "", errors.New("the value is not one expression with at most one ';' after it")
 }
 
 // cutSpace returns the first word of s, and the text after it without the

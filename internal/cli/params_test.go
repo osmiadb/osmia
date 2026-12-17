@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"math"
 	"slices"
 	"strings"
@@ -373,5 +374,63 @@ func TestInteractiveCommandAtTheEndOfTheInput(t *testing.T) {
 	}
 	if p, ok := s.params["a"]; !ok || !proto.Equal(p.value, stringValue("v")) {
 		t.Fatalf("after \\param at the end of the input, the parameters are %v, want $a = 'v'", s.params)
+	}
+}
+
+// \param takes one expression, and at most one ';' after it, outside a
+// literal and a comment. Only white space and comments follow that ';'. A
+// \param that fails keeps the value that the parameter had, and its error
+// does not hold the text of the value.
+func TestParamCommandTakesOneExpressionAndOneSemicolon(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  *osmiav1.Value
+	}{
+		{`1`, int64Value(1)},
+		{`1;`, int64Value(1)},
+		{`1 ;  `, int64Value(1)},
+		{`1; -- a comment; with ';'`, int64Value(1)},
+		{`1 -- a comment; with ';'`, int64Value(1)},
+		{`1; /* ; */`, int64Value(1)},
+		{`'a;b';`, stringValue("a;b")},
+		{`'a;' -- a comment`, stringValue("a;")},
+		{`'a;;'`, stringValue("a;;")},
+	} {
+		s := &session{params: params{"x": {text: "7", value: int64Value(7)}}}
+		if err := s.runCommand(`\param x ` + tc.value); err != nil {
+			t.Errorf(`\param x %s: %v`, tc.value, err)
+			continue
+		}
+		if got := s.params["x"].value; !proto.Equal(got, tc.want) {
+			t.Errorf(`after \param x %s, $x = %v, want %v`, tc.value, got, tc.want)
+		}
+	}
+	for _, value := range []string{
+		`; 1`,
+		`;1;`,
+		`; 1;`,
+		`1;;`,
+		`1; ;`,
+		`1;; -- a comment`,
+		`;`,
+		`; -- a comment`,
+		`;;`,
+		`1; 2`,
+		`'` + secret + `';;`,
+		`; '` + secret + `'`,
+		`'` + secret + `'; '` + secret + `'`,
+	} {
+		s := &session{params: params{"x": {text: "7", value: int64Value(7)}}}
+		err := s.runCommand(`\param x ` + value)
+		if _, ok := errors.AsType[*statementError](err); !ok {
+			t.Errorf(`\param x %s gave %v, want a *statementError`, value, err)
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf(`the error of \param x %s holds the value: %v`, value, err)
+		}
+		if p := s.params["x"]; p.text != "7" || !proto.Equal(p.value, int64Value(7)) {
+			t.Errorf(`after \param x %s fails, $x = %s, want 7`, value, p.text)
+		}
 	}
 }

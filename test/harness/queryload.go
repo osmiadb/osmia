@@ -10,9 +10,11 @@ import (
 )
 
 // The queries of the load of a run on a server read more than one table, or
-// one table in more than one step: EXISTS, IN, and subqueries that give one
-// value, which read the rows of the levels around them or not, in WHERE and
-// in the items of SELECT; WITH; UNION and UNION ALL; LIMIT, with
+// one table in more than one step: EXISTS, IN, IN with a tuple on its left,
+// and subqueries that give one value, which read the rows of the levels
+// around them or not, in WHERE and in the items of SELECT; semi-joins, which
+// the server reads in one of two ways, also over the target of a link to a
+// UNIQUE constraint; WITH; UNION and UNION ALL; LIMIT, with
 // ORDER BY and without it; GROUP BY, HAVING, and the aggregate functions
 // count, sum, avg, min, and max; and DISTINCT. They read the tables of the
 // data. Some narrow the read of a table to a range of its keys, to one key,
@@ -170,7 +172,58 @@ func (g *queryGen) where(x string) {
 // with none when tn is "".
 func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) history.Step {
 	g := &queryGen{p: p, r: rng, tn: tn, queryOnly: queryOnly}
-	switch rng.IntN(21) {
+	switch rng.IntN(23) {
+	case 21:
+		// IN with a tuple on its left: with a list of tuples, which hold
+		// NULL, and with a query of as many columns.
+		g.w("SELECT x.k, x.b, x.n FROM ", g.any(), " AS x WHERE ")
+		if rng.IntN(2) == 0 {
+			g.w("(x.b, x.k) IN ((TRUE, ")
+			g.v(p.hotKey(rng))
+			g.w("), (NULL, ")
+			g.v(p.hotKey(rng))
+			g.w("), (")
+			if rng.IntN(3) == 0 {
+				g.v(history.NullValue())
+			} else {
+				g.v(history.BoolValue(rng.IntN(2) == 0))
+			}
+			g.w(", ")
+			g.v(p.hotKey(rng))
+			g.w("))")
+			break
+		}
+		g.w("(x.n, x.k) ")
+		if rng.IntN(3) == 0 {
+			g.w("NOT ")
+		}
+		g.w("IN (SELECT y.n, y.k FROM ", g.any(), " AS y")
+		g.where("y")
+		g.w(")")
+	case 22:
+		// Semi-joins: EXISTS whose subquery compares the row around it with
+		// equality alone, and compares its own columns with a parameter,
+		// over the target of a link to a UNIQUE constraint when the rules
+		// of the tables run, and a tuple IN over the same keys.
+		if p.rules != nil && tn == "" {
+			if rng.IntN(2) == 0 {
+				g.w("SELECT c.id, c.pu FROM ", check.NcTable, " AS c WHERE EXISTS (SELECT 1 FROM ", check.NpTable, " AS x WHERE x.u = c.pu AND x.c >= ")
+				g.v(history.Int64Value(int64(rng.IntN(3))))
+				g.w(")")
+				break
+			}
+			g.w("SELECT c.id, c.p FROM ", check.NcTable, " AS c WHERE (c.p, c.pu) IN (SELECT x.id, x.u FROM ", check.NpTable, " AS x WHERE x.c >= ")
+			g.v(history.Int64Value(int64(rng.IntN(3))))
+			g.w(")")
+			break
+		}
+		g.w("SELECT x.k, x.n FROM ", g.any(), " AS x WHERE EXISTS (SELECT 1 FROM ", g.any(), " AS y WHERE y.k = x.k AND y.n >= ")
+		g.v(history.Int64Value(startAmount))
+		g.w(")")
+		if rng.IntN(2) == 0 {
+			g.w(" LIMIT ")
+			g.v(history.Int64Value(int64(1 + rng.IntN(3))))
+		}
 	case 19:
 		// Arrays and Maps that can be NULL: a CASE without ELSE, NULLIF,
 		// and a subquery of one value that finds no row, of the values of a

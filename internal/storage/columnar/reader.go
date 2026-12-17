@@ -19,11 +19,14 @@ import (
 // Store reads its directory, so a reader uses them without a lock. The Store
 // guards the fields that its comment names.
 type part struct {
-	s     *Store
-	hash  [sha256.Size]byte
-	name  string
-	size  int64
-	f     vfs.File
+	s    *Store
+	hash [sha256.Size]byte
+	name string
+	size int64
+	// h and rgs are nil until the Store read the header, the directory,
+	// and the footer of the file. The Store reads the file through its
+	// Group of open files, which keeps it open while a read uses it, or
+	// while the Pool of the Group keeps it.
 	h     *header
 	rgs   []rowGroupMeta
 	info  PartInfo
@@ -44,31 +47,45 @@ func (p *part) unused() bool { return p.pins == 0 && p.builds == 0 && !p.live }
 
 var _ colpart.PartView = (*part)(nil)
 
-// openPart opens the file name, and reads its header, its directory, and its
-// footer. It fails with diskerr.ErrDataCorrupted when they are not whole or
-// their checksums do not match.
-func openPart(fsys vfs.FS, name string, hash [sha256.Size]byte) (p *part, err error) {
-	f, err := fsys.Open(name)
-	if err != nil {
-		return nil, diskerr.Corrupted(fmt.Errorf("open the .cpart file %s: %w", name, err))
-	}
-	defer func() {
+// openPart opens the file name through the Group of open files of s, and
+// reads its header, its directory, and its footer. It fails with
+// diskerr.ErrDataCorrupted when they are not whole or their checksums do not
+// match.
+func (s *Store) openPart(name string, hash [sha256.Size]byte) (*part, error) {
+	p := &part{s: s, hash: hash, name: name}
+	err := p.withFile(func(f vfs.File) error {
+		st, err := f.Stat()
 		if err != nil {
-			err = errors.Join(err, f.Close())
+			return fmt.Errorf("stat the .cpart file %s: %w", name, err)
 		}
-	}()
-	st, err := f.Stat()
+		p.size = st.Size()
+		if p.h, p.rgs, err = readMeta(f, p.size); err != nil {
+			return fmt.Errorf("read the .cpart file %s: %w", name, err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, diskerr.Corrupted(fmt.Errorf("stat the .cpart file %s: %w", name, err))
+		return nil, diskerr.Corrupted(err)
 	}
-	size := st.Size()
-	h, rgs, err := readMeta(f, size)
-	if err != nil {
-		return nil, diskerr.Corrupted(fmt.Errorf("read the .cpart file %s: %w", name, err))
-	}
-	p = &part{hash: hash, name: name, size: size, f: f, h: h, rgs: rgs, table: h.table}
-	p.info = infoOf(hash, size, rgs)
+	p.table = p.h.table
+	p.info = infoOf(hash, p.size, p.rgs)
 	return p, nil
+}
+
+// withFile calls fn with the open file of p, which the Group of open files
+// of the Store opens when it is not open, and then releases the file. It
+// returns the error of fn, of the open, or of a close of a file of the
+// Store that the release made.
+func (p *part) withFile(fn func(f vfs.File) error) error {
+	h, err := p.s.files.Open(p.name)
+	if err != nil {
+		return fmt.Errorf("open the .cpart file %s: %w", p.name, err)
+	}
+	err = fn(h.File())
+	if cerr := h.Release(); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("close a .cpart file: %w", cerr))
+	}
+	return err
 }
 
 // readMeta reads the header, the footer, and the directory of the file f of
@@ -324,7 +341,7 @@ func (p *part) decode(rg int, col uint64) (*block, error) {
 		ref, c = meta.chunks[sysChunks+i], codec(p.h.cols[i].Kind)
 	}
 	buf := make([]byte, ref.size)
-	if err := readAt(p.f, buf, int64(ref.off)); err != nil {
+	if err := p.withFile(func(f vfs.File) error { return readAt(f, buf, int64(ref.off)) }); err != nil {
 		return nil, err
 	}
 	frame := buf[:len(buf)-4]

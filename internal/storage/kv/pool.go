@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/process/memlimit"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -24,6 +25,12 @@ type PoolOptions struct {
 	// stores on the Pool. When it is nil, that memory has no limit but the
 	// memtables of each store.
 	Memtables *memlimit.Class
+	// Files, when it is not nil, is the pool of the open files that the
+	// stores of the Pool share with the other stores of the node, such as
+	// the Columnar Stores and the Stream layers. When it is nil, NewPool
+	// makes one of open_files_max files, which Files returns, and Close
+	// closes it.
+	Files *filepool.Pool
 
 	// fixed, when non-nil, overrides the fixed values loaded from MemoryBudget
 	// for tests.
@@ -35,8 +42,9 @@ type PoolStats struct {
 	// CacheBytes is the memory of the shared block cache across all stores on
 	// the Pool.
 	CacheBytes int64
-	// OpenFiles is the number of open data and value files across all stores
-	// on the Pool.
+	// OpenFiles is the number of the open files of the pool of open files of
+	// the Pool: the data and value files of its stores, and the files of the
+	// other stores that share that pool.
 	OpenFiles int
 	// PinnedMemoryBytes is the memory of in-memory pinned memtables held by
 	// snapshots across all stores on the Pool.
@@ -72,7 +80,7 @@ func NewPool(o PoolOptions) *Pool {
 	if o.Memtables != nil {
 		limit = func() int64 { return testport.Threshold(o.Memtables.Limit(), smallMemtablesMax) }
 	}
-	return newPool(f, limit)
+	return newPool(f, limit, o.Files)
 }
 
 // smallMemtablesMax is the limit of the memory of the memtables of a Pool
@@ -81,10 +89,10 @@ func NewPool(o PoolOptions) *Pool {
 // memtables of other stores.
 const smallMemtablesMax = 256 << 10
 
-func newPool(f base.Fixed, memtables func() int64) *Pool {
+func newPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
 	return &Pool{
 		fixed: f,
-		ep:    engine.NewPool(f, memtables),
+		ep:    engine.NewPool(f, memtables, files),
 		pacer: newPacer(f.BackgroundSpeed),
 	}
 }
@@ -92,8 +100,13 @@ func newPool(f base.Fixed, memtables func() int64) *Pool {
 // CacheBytes returns the bytes currently held in the shared block cache.
 func (p *Pool) CacheBytes() int64 { return p.ep.CacheBytes() }
 
-// OpenFiles returns the number of open data and value files across the Pool.
+// OpenFiles returns the number of the open files of the pool of open files
+// of the Pool.
 func (p *Pool) OpenFiles() int { return p.ep.OpenFiles() }
+
+// Files returns the pool of the open files of the stores of the Pool, which
+// the other stores of the node share.
+func (p *Pool) Files() *filepool.Pool { return p.ep.Files() }
 
 // PinnedMemoryBytes returns the in-memory pinned memtable bytes across the Pool.
 func (p *Pool) PinnedMemoryBytes() int64 { return p.ep.PinnedMemoryBytes() }
@@ -212,9 +225,9 @@ func (t *Turn) Leave() {
 	wake()
 }
 
-// Close closes any remaining unused open files across the Pool. Stores
-// attached to the Pool must be closed before calling Close. Calling Close more
-// than once returns nil.
+// Close closes the pool of open files that NewPool made, and the files of
+// it that no reader uses. The stores that use that pool must be closed
+// before calling Close. Calling Close more than once returns nil.
 func (p *Pool) Close() error {
 	if p.closed.Swap(true) {
 		return nil

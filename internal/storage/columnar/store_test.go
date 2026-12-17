@@ -12,11 +12,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
 const testDir = "shard/columnar"
@@ -1351,4 +1353,69 @@ func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
 	snap := s.Snapshot()
 	defer snap.Close()
 	checkRows(t, rows, readTable(t, snap, 10, []uint64{1}))
+}
+
+// closeFailFS is a vfs.FS whose files that Open opened fail to close while
+// fail is true.
+type closeFailFS struct {
+	vfs.FS
+	fail bool
+}
+
+func (c *closeFailFS) Open(name string) (vfs.File, error) {
+	f, err := c.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &closeFailFile{File: f, fs: c}, nil
+}
+
+type closeFailFile struct {
+	vfs.File
+	fs *closeFailFS
+}
+
+func (f *closeFailFile) Close() error {
+	err := f.File.Close()
+	if f.fs.fail {
+		return fmt.Errorf("the test fails the close: %w", syscall.EIO)
+	}
+	return err
+}
+
+// TestAFailedCloseForAnotherStoreReachesOnCorrupt puts two Stores on a pool
+// of one open file. A read of the second Store closes the file of the
+// first, and that close fails. The read of the second Store succeeds, and
+// the first Store reports the error to OnCorrupt.
+func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
+	pool := filepool.New(1)
+	failing := &closeFailFS{FS: vfs.NewMem()}
+	var corrupt []error
+	a := openStore(t, failing, nil, Options{Files: pool, Cache: NewChunkCache(0), OnCorrupt: func(err error) { corrupt = append(corrupt, err) }})
+	b := openStore(t, vfs.NewMem(), nil, Options{Files: pool, Cache: NewChunkCache(0)})
+	cols := []Column{{ID: 1, Kind: colpart.KindInt64}}
+	rows := []Row{{RowID: 1, PK: []byte("pk"), Values: []Value{{Int64: 7}}}}
+	seal(t, a, 1, cols, rows)
+	seal(t, b, 1, cols, rows)
+	read := func(s *Store) error {
+		snap := s.Snapshot()
+		defer snap.Close()
+		rg, err := snap.TableProjection(1).Parts()[0].RowGroup(0)
+		if err != nil {
+			return err
+		}
+		var batch colpart.ColBatch
+		return rg.Read(&batch, 0, 1, []uint64{1})
+	}
+	if err := read(a); err != nil {
+		t.Fatal(err)
+	}
+	failing.fail = true
+	if err := read(b); err != nil {
+		t.Fatalf("a read of the second Store: %v", err)
+	}
+	failing.fail = false
+	if len(corrupt) != 1 || !errors.Is(corrupt[0], diskerr.ErrDataCorrupted) || !errors.Is(corrupt[0], syscall.EIO) {
+		t.Fatalf("OnCorrupt of the first Store = %v, want one call with the error of the close", corrupt)
+	}
 }

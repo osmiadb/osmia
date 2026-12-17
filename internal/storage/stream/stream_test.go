@@ -7,11 +7,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
@@ -693,5 +695,73 @@ func TestCutRefusesAChangedEventBeforeTheEnd(t *testing.T) {
 	writeAt(t, fsys, filepath.Join(streamDir(1), segmentName(0)), []byte{'x'}, firstEvent)
 	if err := stream.Cut(fsys, "streams", ends(map[uint64]uint64{1: 2}), 0); !errors.Is(err, diskerr.ErrDataCorrupted) || errors.Is(err, stream.ErrMissingData) {
 		t.Fatalf("Cut returned %v, want an error with %v and without %v", err, diskerr.ErrDataCorrupted, stream.ErrMissingData)
+	}
+}
+
+// closeFailFS is a vfs.FS whose files that Open opened fail to close while
+// fail is true.
+type closeFailFS struct {
+	vfs.FS
+	fail bool
+}
+
+func (c *closeFailFS) Open(name string) (vfs.File, error) {
+	f, err := c.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &closeFailFile{File: f, fs: c}, nil
+}
+
+type closeFailFile struct {
+	vfs.File
+	fs *closeFailFS
+}
+
+func (f *closeFailFile) Close() error {
+	err := f.File.Close()
+	if f.fs.fail {
+		return fmt.Errorf("the test fails the close: %w", syscall.EIO)
+	}
+	return err
+}
+
+// TestAFailedCloseForAnotherStoreBreaksTheStore puts two Stores on a pool of
+// one open file. A read of the second Store closes the file of the first,
+// and that close fails. The read of the second Store succeeds, and the next
+// method of the first Store fails with the mark of corrupted data, breaks
+// it, and calls OnBroken once.
+func TestAFailedCloseForAnotherStoreBreaksTheStore(t *testing.T) {
+	pool := filepool.New(1)
+	failing := &closeFailFS{FS: vfs.NewMem()}
+	var broken []error
+	optsA := small
+	optsA.Files = pool
+	optsA.OnBroken = func(err error) { broken = append(broken, err) }
+	a := open(t, failing, optsA, nil)
+	optsB := small
+	optsB.Files = pool
+	b := open(t, vfs.NewMem(), optsB, nil)
+	mustAppend(t, a, 1, 0, "a0")
+	mustAppend(t, b, 1, 0, "b0")
+	if _, err := a.ReadPosition(1, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	failing.fail = true
+	if got, err := b.ReadPosition(1, now, 0); err != nil || string(got) != "b0" {
+		t.Fatalf("ReadPosition of the second Store = %q, %v, want b0", got, err)
+	}
+	failing.fail = false
+	if len(broken) != 0 {
+		t.Fatalf("OnBroken ran with %v before a method of the first Store", broken)
+	}
+	if err := a.Append(1, 1, events("a1")); !errors.Is(err, diskerr.ErrDataCorrupted) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Append after the failed close = %v, want the error of the close with the mark of corrupted data", err)
+	}
+	if len(broken) != 1 || !errors.Is(broken[0], syscall.EIO) {
+		t.Fatalf("OnBroken = %v, want one call with the error of the close", broken)
+	}
+	if err := a.Close(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("Close of the broken Store = %v, want the error that broke it", err)
 	}
 }

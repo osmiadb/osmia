@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -115,7 +116,7 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 					s.mayReclaim(seg.file.compacted)
 					continue
 				}
-				if err := s.gate.run(func() error { return s.fs.Remove(seg.prev.path) }); err != nil {
+				if err := s.evictRemove(seg.prev.path); err != nil {
 					return nil, s.failLocked(fmt.Errorf("remove the file %s before the compaction of a segment of stream %d: %w", seg.prev.path, id, diskerr.WriteFailed(err)))
 				}
 				seg.prev = nil
@@ -158,7 +159,7 @@ func (s *Store) removeSegment(st *stream, seg *segment) error {
 		if f == nil {
 			continue
 		}
-		if err := s.gate.run(func() error { return s.fs.Remove(f.path) }); err != nil {
+		if err := s.evictRemove(f.path); err != nil {
 			return err
 		}
 	}
@@ -179,10 +180,38 @@ func (s *Store) removeStream(st *stream) error {
 	if !st.dirExists {
 		return nil
 	}
+	if err := s.evictStream(st); err != nil {
+		return err
+	}
 	if err := s.gate.run(func() error { return vfs.RemoveAll(s.fs, st.dir) }); err != nil {
 		return err
 	}
 	s.rootDirty = true
+	return nil
+}
+
+// evictRemove evicts the segment file at path from the files of the Store,
+// so that it closes when the reads that use it end, and removes it.
+func (s *Store) evictRemove(path string) error {
+	if err := s.files.Evict(path); err != nil {
+		return err
+	}
+	return s.gate.run(func() error { return s.fs.Remove(path) })
+}
+
+// evictStream evicts the segment files of st from the files of the Store,
+// before its directory moves or goes.
+func (s *Store) evictStream(st *stream) error {
+	for _, seg := range st.segments {
+		for _, f := range []*segFile{seg.prev, seg.file} {
+			if f == nil {
+				continue
+			}
+			if err := s.files.Evict(f.path); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -201,10 +230,10 @@ func (s *Store) removeStream(st *stream) error {
 func (s *Store) compact(job compaction) error {
 	next := &segFile{gen: job.file.gen + 1, compacted: job.compacted}
 	r, w, err := s.openCompaction(job, next)
-	if err != nil || r == nil {
+	if err != nil || w == nil {
 		return err
 	}
-	err = s.copyLive(job, r, w, next)
+	err = s.copyLive(job, r.File(), w, next)
 	if err != nil {
 		s.mu.Lock()
 		err = s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, err))
@@ -216,7 +245,7 @@ func (s *Store) compact(job compaction) error {
 	if cerr := w.Close(); err == nil {
 		err = diskerr.WriteFailed(cerr)
 	}
-	if cerr := closeRead(r); err == nil {
+	if cerr := closeRead(&r); err == nil {
 		err = cerr
 	}
 	return s.install(job, next, err)
@@ -226,18 +255,18 @@ func (s *Store) compact(job compaction) error {
 // next with the suffix tmpSuffix, under the lock. It returns no files when
 // the directory of the stream is no longer job.dir. A failure breaks the
 // Store.
-func (s *Store) openCompaction(job compaction, next *segFile) (r, w vfs.File, err error) {
+func (s *Store) openCompaction(job compaction, next *segFile) (r filepool.Handle[vfs.File], w vfs.File, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
-		return nil, nil, err
+		return r, nil, err
 	}
 	if job.st.dir != job.dir {
-		return nil, nil, nil
+		return r, nil, nil
 	}
 	next.path = filepath.Join(job.dir, segmentName(job.first, next.gen))
-	if r, err = s.fs.Open(job.file.path); err != nil {
-		return nil, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
+	if r, err = s.files.Open(job.file.path); err != nil {
+		return r, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, diskerr.Corrupted(err)))
 	}
 	tmp := next.path + tmpSuffix
 	stepStarts(tmp, "compact")
@@ -246,7 +275,7 @@ func (s *Store) openCompaction(job compaction, next *segFile) (r, w vfs.File, er
 		w, cerr = s.fs.Create(tmp)
 		return cerr
 	}); err != nil {
-		return nil, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(r))))
+		return r, nil, s.failLocked(fmt.Errorf("compact the segment %s of stream %d: %w", job.file.path, job.st.id, errors.Join(diskerr.WriteFailed(err), closeRead(&r))))
 	}
 	return r, w, nil
 }

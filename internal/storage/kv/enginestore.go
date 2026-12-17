@@ -221,7 +221,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		fixed.BackgroundSpeed = pool.fixed.BackgroundSpeed
 		fixed.PinnedMemtableMemoryMax = pool.fixed.PinnedMemtableMemoryMax
 	} else {
-		pool = newPool(fixed, nil)
+		pool = newPool(fixed, nil, nil)
 		ownsPool = true
 	}
 	s := &EngineStore{

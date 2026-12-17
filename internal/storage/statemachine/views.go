@@ -332,15 +332,18 @@ func (v *Views) forget(s *Snapshot) {
 }
 
 // endSnapshots ends each snapshot that is not closed, after the reads of
-// its files that run, so that no read sees the files of an install.
-func (v *Views) endSnapshots() {
+// its files that run, so that no read sees the files of an install. It
+// returns the errors of the closes of their files.
+func (v *Views) endSnapshots() error {
 	v.mu.Lock()
 	snapshots := v.snapshots
 	v.snapshots = nil
 	v.mu.Unlock()
+	var errs []error
 	for _, s := range snapshots {
-		s.end()
+		errs = append(errs, s.end())
 	}
+	return errors.Join(errs...)
 }
 
 // unpin ends the hold of a View at lsn. The caller holds mu.

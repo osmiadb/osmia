@@ -174,7 +174,10 @@
 // in-memory pinned memtables across the Pool exceed pinned_memtable_memory_max,
 // the oldest in-memory pinned memtable across the Pool spills to its owning
 // store's temporary area, preserving snapshot isolation and per-store disk
-// failure boundaries. Pool.CacheBytes, Pool.OpenFiles, and
+// failure boundaries. The open files of the Pool are a filepool.Pool, which
+// PoolOptions.Files can give and Pool.Files returns, so that the other stores
+// of the node, such as the Columnar Stores and the Stream layers, keep their
+// files open under the same open_files_max. Pool.CacheBytes, Pool.OpenFiles, and
 // Pool.PinnedMemoryBytes report shared usage, and EngineStore.Close releases
 // that store's cached descriptors and pinned-memtable accounting. When
 // Options.Pool is nil, Open allocates an internal single-store Pool owned by

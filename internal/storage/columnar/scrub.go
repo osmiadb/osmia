@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 )
 
@@ -86,24 +87,26 @@ func (p *part) scrubChunk(rg int, col uint64) (*block, error) {
 // the hash of p, that the file has the size that it had at its open, and
 // that its header, its directory, and its footer pass their checksums.
 func (p *part) checkBytes() error {
-	h := sha256.New()
-	if _, err := io.CopyBuffer(h, io.NewSectionReader(p.f, 0, p.size), make([]byte, scrubChunk)); err != nil {
-		return err
-	}
-	if [sha256.Size]byte(h.Sum(nil)) != p.hash {
-		return errors.New("the SHA-256 of the bytes of the file is not its name")
-	}
-	st, err := p.f.Stat()
-	if err != nil {
-		return err
-	}
-	if st.Size() != p.size {
-		return fmt.Errorf("the file has %d bytes, and had %d bytes at its open", st.Size(), p.size)
-	}
-	if _, _, err := readMeta(p.f, p.size); err != nil {
-		return err
-	}
-	return nil
+	return p.withFile(func(f vfs.File) error {
+		h := sha256.New()
+		if _, err := io.CopyBuffer(h, io.NewSectionReader(f, 0, p.size), make([]byte, scrubChunk)); err != nil {
+			return err
+		}
+		if [sha256.Size]byte(h.Sum(nil)) != p.hash {
+			return errors.New("the SHA-256 of the bytes of the file is not its name")
+		}
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if st.Size() != p.size {
+			return fmt.Errorf("the file has %d bytes, and had %d bytes at its open", st.Size(), p.size)
+		}
+		if _, _, err := readMeta(f, p.size); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // FileColumns returns the columns of the .cpart file pv, a file of a

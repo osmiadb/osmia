@@ -10,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 )
 
 // Hold keeps on the disk the segment files that hold the events of a Store
@@ -98,8 +99,8 @@ func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := file.ReadAt(p, off)
-	if cerr := file.Close(); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
+	n, err := file.File().ReadAt(p, off)
+	if cerr := closeRead(&file); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
 		err = cerr
 	}
 	return n, err
@@ -107,16 +108,16 @@ func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (int, error) {
 
 // open opens the held file f under the lock, so that a move of its
 // directory does not run between the choice of its path and the open.
-func (h *Hold) open(f HeldFile) (vfs.File, error) {
+func (h *Hold) open(f HeldFile) (filepool.Handle[vfs.File], error) {
 	s := h.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(); err != nil {
-		return nil, err
+		return filepool.Handle[vfs.File]{}, err
 	}
-	file, err := s.fs.Open(f.file.path)
+	file, err := s.files.Open(f.file.path)
 	if err != nil {
-		return nil, fmt.Errorf("open the held segment file %s: %w", f.file.path, err)
+		return filepool.Handle[vfs.File]{}, fmt.Errorf("open the held segment file %s: %w", f.file.path, err)
 	}
 	return file, nil
 }

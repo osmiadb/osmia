@@ -3,16 +3,19 @@ package engine
 import (
 	"sync/atomic"
 
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 )
 
 // Pool shares node-wide storage engine resources across multiple Engine
-// instances: the block cache, the open-file LRU pool, the pinned-memtable
+// instances: the block cache, the pool of open files, the pinned-memtable
 // memory tracker, and the memory of the active and frozen memtables.
 type Pool struct {
-	blocks    *cache.Cache
-	files     *cache.FilePool
+	blocks *cache.Cache
+	files  *filepool.Pool
+	// ownsFiles is true when NewPool made files.
+	ownsFiles bool
 	pins      *pinPool
 	mem       *memPool
 	nextStore atomic.Uint32
@@ -21,13 +24,21 @@ type Pool struct {
 // NewPool allocates a Pool bounded by the node-wide limits in f. memtables
 // returns the limit of the memory of the active and frozen memtables of all
 // the engines of the Pool, which can change over time. When it is nil, that
-// memory has no limit but the memtables of each engine.
-func NewPool(f base.Fixed, memtables func() int64) *Pool {
+// memory has no limit but the memtables of each engine. files is the pool of
+// the open files that the engines share with the other stores of the node.
+// When it is nil, NewPool makes one of f.OpenFilesMax files, and Close
+// closes it.
+func NewPool(f base.Fixed, memtables func() int64, files *filepool.Pool) *Pool {
+	owns := files == nil
+	if owns {
+		files = filepool.New(int(f.OpenFilesMax))
+	}
 	return &Pool{
-		blocks: cache.New(f.BlockCacheSize),
-		files:  cache.NewFilePool(int(f.OpenFilesMax)),
-		pins:   newPinPool(f.PinnedMemtableMemoryMax),
-		mem:    &memPool{limit: memtables},
+		blocks:    cache.New(f.BlockCacheSize),
+		files:     files,
+		ownsFiles: owns,
+		pins:      newPinPool(f.PinnedMemtableMemoryMax),
+		mem:       &memPool{limit: memtables},
 	}
 }
 
@@ -41,13 +52,22 @@ func (p *Pool) CacheBytes() int64 { return p.blocks.Bytes() }
 // block cache, as cache.Cache.Counts counts them.
 func (p *Pool) BlockCounts() (hits, misses, drops uint64) { return p.blocks.Counts() }
 
-// OpenFiles returns the total number of open data and value files across all
-// stores attached to the Pool.
+// OpenFiles returns the number of the open files of the pool of open files:
+// the files of the engines of the Pool, and those of the other stores that
+// share it.
 func (p *Pool) OpenFiles() int { return p.files.Count() }
+
+// Files returns the pool of the open files of the engines.
+func (p *Pool) Files() *filepool.Pool { return p.files }
 
 // PinnedMemoryBytes returns the total in-memory pinned memtable bytes across
 // all stores attached to the Pool.
 func (p *Pool) PinnedMemoryBytes() int64 { return p.pins.Memory() }
 
-// Close closes any remaining unused open files across all attached stores.
-func (p *Pool) Close() error { return p.files.Close() }
+// Close closes the pool of open files, when NewPool made it.
+func (p *Pool) Close() error {
+	if !p.ownsFiles {
+		return nil
+	}
+	return p.files.Close()
+}

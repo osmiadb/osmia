@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/cache"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/disk"
@@ -96,7 +98,7 @@ type Engine struct {
 	sharedPool  bool
 	pinPool     *pinPool
 	dir         *manifest.Dir
-	files       *cache.Files
+	files       *filepool.Group[*disk.Reader]
 	blocks      *cache.Cache
 	tables      tables
 	fixed       base.Fixed
@@ -229,13 +231,18 @@ func Open(o Options) (*Engine, error) {
 	pool := o.Pool
 	sharedPool := pool != nil
 	if pool == nil {
-		pool = NewPool(o.Fixed, nil)
+		pool = NewPool(o.Fixed, nil, nil)
 	}
 	e.pool = pool
 	e.sharedPool = sharedPool
 	e.storeID = pool.nextStoreID()
 	e.pinPool = pool.pins
-	e.files = pool.files.Attach(e.storeID, e.fs, o.Dir)
+	fsys, root := e.fs, o.Dir
+	// A failed close of a file breaks the disk.FS of the engine, so the
+	// Pool needs no report.
+	e.files = filepool.Attach(pool.files, func(name string) (*disk.Reader, error) {
+		return fsys.Open(filepath.Join(root, name))
+	}, nil)
 	e.blocks = pool.blocks
 	e.tables = tables{m: map[base.FileName]*table{}, v: map[base.FileName]*valueTable{}}
 	dir.SetOnRemove(e.leaving)
@@ -268,7 +275,7 @@ func (e *Engine) brokenBy(err error) {
 // the disk, and closes it. The manifest calls it with its lock held.
 func (e *Engine) leaving(name base.FileName) error {
 	e.tables.forget(name)
-	return e.files.Evict(name)
+	return e.files.Evict(name.String())
 }
 
 func (e *Engine) newMem() *mem {

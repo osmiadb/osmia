@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/filepool"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -27,8 +28,8 @@ const defectStreamReadSkipsChecksums = "stream_read_skips_checksums"
 // through a snapshot that decides which positions it sees, and keeps the
 // files of those positions with the LSN of the snapshot in Reclaim. It holds
 // the lock of the Store only to find the record and to open its file, and
-// not during the read, and the file system keeps the bytes of an open file
-// that Reclaim removes.
+// not during the read. Reclaim evicts a file before it removes it, so the
+// file closes when the reads that use it end.
 //
 // ReadPosition fails with ErrNotFound when the Store does not hold the
 // position: it is at the end of the stream or after it, it is deleted and
@@ -46,7 +47,7 @@ func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) (_ []byte,
 		return nil, err
 	}
 	event, err := r.read()
-	if cerr := closeRead(r.f); err == nil {
+	if cerr := closeRead(&r.h); err == nil {
 		err = cerr
 	}
 	if err != nil {
@@ -61,12 +62,12 @@ func (s *Store) ReadPosition(id uint64, lsn logentry.LSN, pos uint64) (_ []byte,
 	return event, nil
 }
 
-// located is where ReadPosition reads a record: the file f at path of size
-// bytes, from the entry m of its sparse index, of the segment whose first
-// position is first. dense says that the file holds every position of the
-// segment.
+// located is where ReadPosition reads a record: the open file h at path of
+// size bytes, from the entry m of its sparse index, of the segment whose
+// first position is first. dense says that the file holds every position of
+// the segment.
 type located struct {
-	f     vfs.File
+	h     filepool.Handle[vfs.File]
 	path  string
 	size  int64
 	m     mark
@@ -115,11 +116,11 @@ func (s *Store) locate(id uint64, lsn logentry.LSN, pos uint64) (located, error)
 		}
 		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(fmt.Errorf("the file %s of the segment does not hold the position, and it is not deleted", file.path))))
 	}
-	f, err := s.fs.Open(file.path)
+	h, err := s.files.Open(file.path)
 	if err != nil {
 		return located{}, s.failLocked(fmt.Errorf("read the event at position %d of stream %d: %w", pos, id, diskerr.Corrupted(err)))
 	}
-	return located{f: f, path: file.path, size: file.size, m: file.marks[j], first: seg.first, pos: pos, dense: file.gen == 0}, nil
+	return located{h: h, path: file.path, size: file.size, m: file.marks[j], first: seg.first, pos: pos, dense: file.gen == 0}, nil
 }
 
 // read reads the record of r. It fails with ErrNotFound when a file that is
@@ -129,7 +130,7 @@ func (r located) read() ([]byte, error) {
 	// than markEvery bytes after the mark, so one read holds their headers.
 	off := int64(r.m.offset)
 	buf := make([]byte, min(markEvery+recordHeaderSize, r.size-off))
-	if err := readAt(r.f, buf, off); err != nil {
+	if err := readAt(r.h.File(), buf, off); err != nil {
 		return nil, err
 	}
 	want := r.first + uint64(r.m.delta)
@@ -166,7 +167,7 @@ func (r located) read() ([]byte, error) {
 		record := buf[at:]
 		if int64(len(record)) < recordOverhead+length {
 			record = make([]byte, recordOverhead+length)
-			if err := readAt(r.f, record, start); err != nil {
+			if err := readAt(r.h.File(), record, start); err != nil {
 				return nil, err
 			}
 		}
@@ -238,8 +239,17 @@ func read(first, end uint64, file *segFile, f vfs.File, index bool, fn func(pos 
 	}
 }
 
-// closeRead closes f, which a read opened.
-func closeRead(f vfs.File) error {
+// closeRead releases h, which a read opened, and returns the error of a
+// close of a segment file of the Store that the release made.
+func closeRead(h *filepool.Handle[vfs.File]) error {
+	if err := h.Release(); err != nil {
+		return diskerr.Corrupted(err)
+	}
+	return nil
+}
+
+// closeFile closes f, which a read opened outside the files of a Store.
+func closeFile(f vfs.File) error {
 	if err := f.Close(); err != nil {
 		return diskerr.Corrupted(err)
 	}

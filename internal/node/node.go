@@ -19,6 +19,10 @@
 // "meta" holds no stream and no table with a projection, so it opens with
 // statemachine.Options.CatalogOnly: no Stream layer and no Columnar Store.
 //
+// The KV Stores, the Columnar Stores, and the Stream layers of all the
+// shards read their files through the one pool of open files of the
+// kv.Pool, so the node has one bound on the files that it keeps open.
+//
 // # Memory
 //
 // The node splits Options.MemoryBudget into the pools of a
@@ -436,8 +440,8 @@ func open(o Options) (*Node, error) {
 			Pool:         pool,
 			Executor:     o.Executor,
 		},
-		Streams:  stream.Options{OnBroken: stop},
-		Columnar: columnar.Options{Cache: colCache, OnCorrupt: onColumnarCorrupt(stop), OnFatalIO: stop},
+		Streams:  stream.Options{OnBroken: stop, Files: pool.Files()},
+		Columnar: columnar.Options{Cache: colCache, OnCorrupt: onColumnarCorrupt(stop), OnFatalIO: stop, Files: pool.Files()},
 	}
 
 	ids := AllShardIDs()

@@ -27,13 +27,13 @@ func RangeDeletionsLast(b *Batch) *Batch {
 }
 
 // NewPoolWith allocates a Pool with the fixed values f for tests.
-func NewPoolWith(f base.Fixed) *Pool { return newPool(f, nil) }
+func NewPoolWith(f base.Fixed) *Pool { return newPool(f, nil, nil) }
 
 // NewPoolWithMemtables allocates a Pool with the fixed values f, whose
 // active and frozen memtables of all its stores hold at most limit() bytes,
 // for tests.
 func NewPoolWithMemtables(f base.Fixed, limit func() int64) *Pool {
-	return newPool(f, limit)
+	return newPool(f, limit, nil)
 }
 
 // OpenWith opens a Store as Open does, with the fixed values f in place of

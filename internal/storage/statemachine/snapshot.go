@@ -117,6 +117,12 @@ type Snapshot struct {
 	// closed is true after Close, and ended after an install into the
 	// Machine.
 	closed, ended bool
+	// open holds the file of each source on the disk that a read opened,
+	// by its path, so that a file opens once for all the reads of the
+	// snapshot. A read holds mu for reading and openMu, and the end and
+	// Close of the snapshot close the files under mu.
+	openMu sync.Mutex
+	open   map[string]vfs.File
 }
 
 // snapshotSource is where the bytes of a file of a Snapshot are: data, the
@@ -141,8 +147,9 @@ func (s *Snapshot) LSN() logentry.LSN { return s.lsn }
 // caller must not change them.
 func (s *Snapshot) Files() []SnapshotFile { return s.files }
 
-// Open returns a reader of the bytes of the file at path. Each read opens
-// the file on the disk, so the reader needs no close.
+// Open returns a reader of the bytes of the file at path. The snapshot
+// keeps the file open for its reads until its end or Close, so the reader
+// needs no close.
 func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
 	if err := s.usable(); err != nil {
 		return nil, fmt.Errorf("open the file %s of the snapshot at LSN %d: %w", path, s.lsn, err)
@@ -165,9 +172,9 @@ func (s *Snapshot) usable() error {
 	return nil
 }
 
-// snapshotReader reads the file path of s, whose bytes are at src. Each
-// ReadAt of a file on the disk opens and closes the file, so the reader
-// needs no close.
+// snapshotReader reads the file path of s, whose bytes are at src. The
+// first ReadAt of a file on the disk opens it, and s keeps it open for the
+// next reads, so the reader needs no close.
 type snapshotReader struct {
 	s    *Snapshot
 	path string
@@ -187,24 +194,70 @@ func (r snapshotReader) ReadAt(p []byte, off int64) (int, error) {
 	case r.src.path == "":
 		return bytes.NewReader(r.src.data).ReadAt(p, off)
 	}
-	file, err := s.fsys.Open(r.src.path)
+	file, err := s.file(r.src.path)
 	if err != nil {
 		return 0, err
 	}
 	n, err := file.ReadAt(p, off)
-	if cerr := file.Close(); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
-		err = cerr
+	if err != nil && !errors.Is(err, io.EOF) {
+		// The next read opens the file again.
+		err = errors.Join(err, s.closeFile(r.src.path, file))
 	}
 	return n, err
 }
 
-// end makes the reads of s fail, after the reads that run end. An install
-// into the Machine ends each snapshot of it before it changes the
-// directories of the layers.
-func (s *Snapshot) end() {
+// file returns the file at path open, and opens it when it is not open. The
+// caller holds mu for reading.
+func (s *Snapshot) file(path string) (vfs.File, error) {
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	if f, ok := s.open[path]; ok {
+		return f, nil
+	}
+	f, err := s.fsys.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if s.open == nil {
+		s.open = map[string]vfs.File{}
+	}
+	s.open[path] = f
+	return f, nil
+}
+
+// closeFile closes f, the open file at path, after a failed read, unless
+// another read closed it. The caller holds mu for reading.
+func (s *Snapshot) closeFile(path string, f vfs.File) error {
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	if s.open[path] != f {
+		return nil
+	}
+	delete(s.open, path)
+	return f.Close()
+}
+
+// closeFiles closes the open files, in the order of their paths, and
+// returns the first error. The caller holds mu, so no read uses them.
+func (s *Snapshot) closeFiles() error {
+	var errs []error
+	for _, path := range slices.Sorted(maps.Keys(s.open)) {
+		if err := s.open[path].Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close the file %s of the snapshot at LSN %d: %w", path, s.lsn, err))
+		}
+	}
+	s.open = nil
+	return errors.Join(errs...)
+}
+
+// end makes the reads of s fail, after the reads that run end, and closes
+// its open files. An install into the Machine ends each snapshot of it
+// before it changes the directories of the layers.
+func (s *Snapshot) end() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ended = true
+	return s.closeFiles()
 }
 
 // Close lets go of the files of s. Then the layers can remove them. A
@@ -216,8 +269,9 @@ func (s *Snapshot) Close() error {
 		return nil
 	}
 	s.closed = true
+	err := s.closeFiles()
 	s.mu.Unlock()
-	err := s.tables.Release()
+	err = errors.Join(err, s.tables.Release())
 	s.cols.Close()
 	return errors.Join(err, s.views.release(func() {
 		s.views.forget(s)
@@ -389,9 +443,9 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	if err := m.stage(src); err != nil {
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
-	m.views.endSnapshots()
+	endErr := m.views.endSnapshots()
 	m.views.drain()
-	err := m.tables.Close()
+	err := errors.Join(endErr, m.tables.Close())
 	if streams := m.streams.Load(); streams != nil {
 		err = errors.Join(err, streams.Close())
 	}

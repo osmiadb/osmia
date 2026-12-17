@@ -953,3 +953,89 @@ func TestPaginationFollowsTheBranchOfOrderBySwitch(t *testing.T) {
 		},
 	})
 }
+
+// A paginated SELECT whose ORDER BY begins with the columns of a UNIQUE
+// constraint reads in the order of the constraint when no row that it reads
+// can hold NULL in them: a column that is not Nullable, or one that a term
+// of the top-level AND outside OPTIONAL keeps from NULL. A condition inside
+// OPTIONAL does not count: a run that omits it reads every row, and the
+// pages give the rows whose value is NULL too, after the others in ASC.
+// Forward and back, the pages give the rows in the order of ORDER BY, and
+// EXPLAIN shows the read of the constraint with key_ordered = TRUE, or a
+// heap page.
+func TestPaginationInTheOrderOfAUniqueConstraint(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test writes its rows in one batch, and reads pages by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE codes (id INT64, v INT64, code INT64, alt Nullable(INT64), label STRING, PRIMARY KEY (id), INDEX (v), CONSTRAINT code_key UNIQUE (code), CONSTRAINT alt_key UNIQUE (alt))"))
+			cl.batch(t, sqlStep("INSERT INTO codes (id, v, code, alt, label) VALUES "+
+				"(1, 1, 50, 7, 'a'), (2, 1, 40, NULL, 'b'), (3, 0, 30, 5, 'c'), (4, 1, 20, 9, 'd'), "+
+				"(5, 1, 10, NULL, 'e'), (6, 1, 60, 1, 'f'), (7, 1, 70, 3, 'g')"))
+			for _, tc := range []struct {
+				sql     string
+				params  map[string]*osmiav1.Value
+				want    []string
+				ordered bool
+			}{
+				{"SELECT label FROM codes WHERE v > 0 ORDER BY code", nil, []string{"e", "d", "b", "a", "f", "g"}, true},
+				{"SELECT label FROM codes WHERE v > 0 ORDER BY code DESC", nil, []string{"g", "f", "a", "b", "d", "e"}, true},
+				{"SELECT label FROM codes WHERE v > 0 AND alt IS NOT NULL ORDER BY alt", nil, []string{"f", "g", "a", "d"}, true},
+				{"SELECT label FROM codes WHERE v > 0 ORDER BY alt", nil, []string{"f", "g", "a", "d", "b", "e"}, false},
+				{"SELECT label FROM codes WHERE v > 0 AND OPTIONAL (alt >= $p1) ORDER BY alt", nil, []string{"f", "g", "a", "d", "b", "e"}, false},
+				{"SELECT label FROM codes WHERE v > 0 AND OPTIONAL (alt >= $p1) ORDER BY alt", paramsOf(int64Value(2)), []string{"g", "a", "d"}, false},
+			} {
+				var got []string
+				var last []string
+				tok, prev := "", ""
+				for page := 0; ; page++ {
+					out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tc.sql, Params: tc.params, PageSize: 2, PageToken: tok})
+					if out.code != 0 {
+						t.Fatalf("%s page %d = %+v", tc.sql, page, out)
+					}
+					last = rowStrings(res.GetRows(), 0)
+					got, prev = append(got, last...), res.GetPrevPageToken()
+					if tok = res.GetNextPageToken(); tok == "" {
+						break
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("%s gives %v in pages, want %v", tc.sql, got, tc.want)
+				}
+				back := slices.Clone(last)
+				for prev != "" {
+					out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tc.sql, Params: tc.params, PageSize: 2, PageToken: prev})
+					if out.code != 0 {
+						t.Fatalf("%s back = %+v", tc.sql, out)
+					}
+					back, prev = append(rowStrings(res.GetRows(), 0), back...), res.GetPrevPageToken()
+				}
+				if !slices.Equal(back, tc.want) {
+					t.Errorf("%s gives %v back from its last page, want %v", tc.sql, back, tc.want)
+				}
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, Params: tc.params, PageSize: 1})
+				if out.code != 0 {
+					t.Fatalf("EXPLAIN %s = %+v", tc.sql, out)
+				}
+				var top []*osmiav1.Value
+				for _, row := range res.GetRows() {
+					if vs := row.GetValues(); !isNull(vs[9]) {
+						top = vs
+					}
+				}
+				switch {
+				case top == nil:
+					t.Errorf("EXPLAIN %s shows no top read", tc.sql)
+				case top[9].GetBoolValue() != tc.ordered:
+					t.Errorf("EXPLAIN %s shows key_ordered = %v, want %v", tc.sql, top[9].GetBoolValue(), tc.ordered)
+				case tc.ordered && top[3].GetStringValue() != "UNIQUE":
+					t.Errorf("EXPLAIN %s shows the top read of the key type %s, want UNIQUE", tc.sql, top[3].GetStringValue())
+				}
+			}
+		},
+	})
+}

@@ -65,9 +65,15 @@ type Options struct {
 	// that waits for the batches of the flush returns after the call. It
 	// must not call the engine. It can be nil.
 	AfterFlush func(durable uint64)
-	// Pool, when non-nil, shares block cache, open-file LRU, and pinned
-	// memtable memory limits across multiple engines. When nil, Open allocates
-	// an internal single-engine Pool from Fixed.
+	// Helped is called after a step that a Write of another engine of the
+	// Pool ran on this engine, with the result of the step, and with no
+	// lock of the engine held. It must not wait, and must not call the
+	// engine. It can be nil.
+	Helped func(r Result)
+	// Pool, when non-nil, shares block cache, open-file LRU, pinned memtable
+	// memory, and memtable memory limits across multiple engines. When nil,
+	// Open allocates an internal single-engine Pool from Fixed, with no limit
+	// of the memory of the memtables.
 	Pool *Pool
 }
 
@@ -101,6 +107,7 @@ type Engine struct {
 	onBroken    func(err error)
 	beforeFlush func() error
 	afterFlush  func(durable uint64)
+	helped      func(r Result)
 	// opened is true after Open returned the engine. Before it, a break is
 	// the error of Open.
 	opened atomic.Bool
@@ -161,6 +168,12 @@ type Engine struct {
 
 	// closed is true after Close.
 	closed atomic.Bool
+
+	// memHeld is the bytes of the memtables that the pool of the memtables
+	// counts for the engine, and memJoined is true while the pool holds
+	// the engine. memPool.mu guards them.
+	memHeld   int64
+	memJoined bool
 }
 
 // mem is a memtable and the applied record of its batches.
@@ -200,6 +213,7 @@ func Open(o Options) (*Engine, error) {
 		onBroken:    o.OnBroken,
 		beforeFlush: o.BeforeFlush,
 		afterFlush:  o.AfterFlush,
+		helped:      o.Helped,
 		broken:      make(chan struct{}),
 		changed:     make(chan struct{}),
 	}
@@ -215,7 +229,7 @@ func Open(o Options) (*Engine, error) {
 	pool := o.Pool
 	sharedPool := pool != nil
 	if pool == nil {
-		pool = NewPool(o.Fixed)
+		pool = NewPool(o.Fixed, nil)
 	}
 	e.pool = pool
 	e.sharedPool = sharedPool
@@ -232,6 +246,9 @@ func Open(o Options) (*Engine, error) {
 	e.now = e.state.NewestTime()
 	e.floor = e.tick().Add(-o.Fixed.RewriteStartAge)
 	e.active = e.newMem()
+	e.mu.Lock()
+	e.chargeMem()
+	e.mu.Unlock()
 	e.opened.Store(true)
 	return e, nil
 }
@@ -302,6 +319,7 @@ func (e *Engine) freeze() {
 	e.active.m.Freeze()
 	e.frozen, e.active = e.active, e.newMem()
 	e.freezeWanted = false
+	e.chargeMem()
 	e.signal()
 }
 
@@ -338,8 +356,11 @@ func (e *Engine) stall() func() {
 // batch has none. A later snapshot reads the batch. Write does not make the
 // batch durable.
 //
-// Before the batch, Write freezes the active memtable when it is full. When
-// a memtable already waits for its flush, Write waits for that flush. The
+// Before the batch, Write flushes the memtables of the other engines of the
+// Pool while the memtables of the Pool hold more than their limit, on its
+// own goroutine, as relieve says. Then it freezes the active memtable when
+// it is full. When a memtable already waits for its flush, Write waits for
+// that flush. The
 // engine keeps the bytes of a large value, and the record, so the caller
 // must not change them after Write.
 //
@@ -360,6 +381,7 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 	})
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
+	e.relieve()
 	var at time.Time
 	if ranges {
 		at = e.tick()
@@ -403,6 +425,7 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 
 	e.mu.Lock()
 	e.writing = false
+	e.chargeMem()
 	if err == nil {
 		e.seq = seq
 		if applied != nil {
@@ -657,6 +680,7 @@ func (e *Engine) Close() error {
 	err := e.flushAll()
 	e.mu.Lock()
 	e.closed.Store(true)
+	e.pool.mem.leave(e)
 	moved := e.dropPins()
 	e.signal()
 	e.mu.Unlock()

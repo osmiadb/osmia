@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -291,7 +292,11 @@ func checkFiles(t *testing.T, dir string) {
 		for _, e := range state {
 			names = append(names, e.Name())
 		}
-		if want := []string{"columnar", "kv", "streams"}; !slices.Equal(names, want) {
+		want := []string{"columnar", "kv", "streams"}
+		if id == shardmap.MetaID {
+			want = []string{"kv"}
+		}
+		if !slices.Equal(names, want) {
 			t.Errorf("shard %q directory holds %v, want %v", id, names, want)
 		}
 	}

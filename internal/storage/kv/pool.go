@@ -7,8 +7,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // PoolOptions are the options of NewPool.
@@ -17,6 +19,11 @@ type PoolOptions struct {
 	// block cache. 0 means no budget, and the cache takes the size of the
 	// build for no memory limit.
 	MemoryBudget int64
+	// Memtables, when it is not nil, is the pool of the node budget that
+	// bounds the memory of the active and frozen memtables of all the
+	// stores on the Pool. When it is nil, that memory has no limit but the
+	// memtables of each store.
+	Memtables *memlimit.Class
 
 	// fixed, when non-nil, overrides the fixed values loaded from MemoryBudget
 	// for tests.
@@ -34,6 +41,10 @@ type PoolStats struct {
 	// PinnedMemoryBytes is the memory of in-memory pinned memtables held by
 	// snapshots across all stores on the Pool.
 	PinnedMemoryBytes int64
+	// MemtableBytes is the memory of the active and frozen memtables across
+	// all stores on the Pool, and MemtableLimit its limit now, or
+	// math.MaxInt64 for no limit.
+	MemtableBytes, MemtableLimit int64
 	// BlockHits counts the reads of a block that found it in the shared
 	// block cache, BlockMisses the reads that read it from its file, and
 	// BlockDrops the blocks that the cache dropped, since NewPool.
@@ -42,7 +53,8 @@ type PoolStats struct {
 
 // Pool shares node-wide storage engine resource limits across multiple
 // EngineStore instances: block_cache_size, open_files_max, background_speed,
-// and pinned_memtable_memory_max.
+// pinned_memtable_memory_max, and the memory of the active and frozen
+// memtables.
 type Pool struct {
 	fixed  base.Fixed
 	ep     *engine.Pool
@@ -56,13 +68,23 @@ func NewPool(o PoolOptions) *Pool {
 	if o.fixed != nil {
 		f = *o.fixed
 	}
-	return newPool(f)
+	var limit func() int64
+	if o.Memtables != nil {
+		limit = func() int64 { return testport.Threshold(o.Memtables.Limit(), smallMemtablesMax) }
+	}
+	return newPool(f, limit)
 }
 
-func newPool(f base.Fixed) *Pool {
+// smallMemtablesMax is the limit of the memory of the memtables of a Pool
+// with the small thresholds of the test-only build: about twenty small
+// memtables, so that a run with many shards makes the Writes flush the
+// memtables of other stores.
+const smallMemtablesMax = 256 << 10
+
+func newPool(f base.Fixed, memtables func() int64) *Pool {
 	return &Pool{
 		fixed: f,
-		ep:    engine.NewPool(f),
+		ep:    engine.NewPool(f, memtables),
 		pacer: newPacer(f.BackgroundSpeed),
 	}
 }
@@ -83,6 +105,8 @@ func (p *Pool) Stats() PoolStats {
 		CacheBytes:        p.ep.CacheBytes(),
 		OpenFiles:         p.ep.OpenFiles(),
 		PinnedMemoryBytes: p.ep.PinnedMemoryBytes(),
+		MemtableBytes:     p.ep.MemtableBytes(),
+		MemtableLimit:     p.ep.MemtableLimit(),
 		BlockHits:         hits,
 		BlockMisses:       misses,
 		BlockDrops:        drops,

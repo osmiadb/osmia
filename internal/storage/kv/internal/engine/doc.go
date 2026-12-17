@@ -59,6 +59,18 @@
 // numbers of the metrics, and OnStall tells the owner when a Write starts
 // and ends a wait for a flush.
 //
+// Before the batch, Write flushes the memtables of the other engines of the
+// Pool while the active and frozen memtables of the Pool hold more than the
+// limit of the Pool (relieve): it takes the engine with the most bytes,
+// freezes its active memtable, and runs the next step of that engine while a
+// frozen memtable waits, on the goroutine of the Write. It takes the lock of
+// the steps of the other engine with TryLock, and skips the engine when a
+// step of it runs, or when its step runs nothing, so a Write never waits for
+// another goroutine there. The lock order is Engine.mu -> memPool.mu, and the
+// pool takes no lock of an engine. An active memtable with no batch counts no
+// byte. The engine that the Write helped calls its function Helped with the
+// result of the step, and Wake.
+//
 // Write freezes the active memtable before the batch when the memtable is
 // full: when it uses MemtableSize or more, or holds MemtableRangeDeletionsMax
 // range deletions or more. One batch can hold more range deletions than

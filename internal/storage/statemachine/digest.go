@@ -56,6 +56,9 @@ func (m *Machine) Digest() (Digest, error) {
 			return m.tables.Scan(nil, nil, fn)
 		},
 		func(fn func(id uint64, scanEvents func(func(pos uint64, event []byte) error) error) error) error {
+			if streams == nil {
+				return nil
+			}
 			for _, id := range streams.Streams() {
 				if err := fn(id, func(emit func(pos uint64, event []byte) error) error {
 					return streams.Scan(id, emit)

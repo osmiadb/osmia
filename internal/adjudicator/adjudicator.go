@@ -33,7 +33,19 @@
 // Interval B-Trees: one for single-key writes and one for general ranges. Each
 // tree deduplicates identical ranges by storing the highest live LSN, prunes
 // subtrees by maxLSN and interval bounds in O(1), and validates request reads
-// in index order with zero heap allocations.
+// in index order with zero heap allocations. A write of a range that a tree
+// holds supersedes the older write: the history counts each range once, in
+// the last entry that wrote it, so a hot key does not fill the budget, and
+// the queue drops the entries whose ranges are all superseded without moving
+// the limit of the history.
+//
+// The history holds its memory in the budget of the node as a reservation:
+// it raises the pressure on the pools of the node, and the memory of the
+// node never makes it drop an entry. Only its own budget does. The caches
+// of the bitmap chunks, of the state of the Streams, and of the schedulers of
+// the Consumers hold their memory in the pool of the caches of the node, and
+// each lets go of its own least recently used entries when it adds one while
+// the pool is over its limit.
 // The Adjudicator also maintains a bounded per-shard deterministic LRU cache
 // (32 MiB) of 4,096-bit forward bitmap index chunks so concurrent transactions
 // setting or clearing bits in the same chunk merge cleanly without write-write
@@ -414,6 +426,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -547,6 +560,14 @@ type Config struct {
 	// ends at its release.
 	WaitApplied func(logentry.LSN) <-chan struct{}
 
+	// Memory, when it is not nil, is the budget of the memory of the node.
+	// The history holds its memory there as a reservation, and the caches
+	// of the bitmap chunks, of the state of the Streams, and of the
+	// schedulers of the Consumers hold theirs in its pool of the caches,
+	// which they keep within its limit too. StopWaiting gives back what they
+	// hold.
+	Memory *memlimit.Budget
+
 	// Optional cache budget overrides; zero uses the default (or small-threshold)
 	// budget for each cache.
 	MaxHistoryBytes       int64
@@ -615,6 +636,9 @@ type Adjudicator struct {
 	// beforeStop, when it is not nil, runs in StopWaiting before it ends the
 	// waits and takes the contexts of the commits. Only tests set it.
 	beforeStop func()
+	// accounts are the Accounts of the history and of the caches in the
+	// budget of the memory of the node.
+	accounts []*memlimit.Account
 	// afterPreload and afterRetry, when non-nil, run in Commit after preload
 	// before taking serial (Window W1) and after decide returns retry=true
 	// (Window W2). Only tests set them.
@@ -692,8 +716,26 @@ func Start(c Config) *Adjudicator {
 		a.metrics = noMetrics{}
 	}
 	a.streams.cons.metrics = a.metrics
+	a.share(c.Memory)
 	a.metrics.TxHistorySize(0)
 	return a
+}
+
+// share makes the history and the caches of a hold their memory in the
+// budget b: the history as a reservation, and the caches in the pool of the
+// caches.
+func (a *Adjudicator) share(b *memlimit.Budget) {
+	if b == nil {
+		return
+	}
+	pool := b.Caches()
+	hist, bm, st, cons := b.Reservation(), pool.Account(), pool.Account(), pool.Account()
+	a.accounts = []*memlimit.Account{hist, bm, st, cons}
+	a.history.mem = hist
+	a.history.charge()
+	a.bitmaps.pool, a.bitmaps.mem = pool, bm
+	a.streams.cache.Share(pool, st)
+	a.streams.cons.pool, a.streams.cons.mem = pool, cons
 }
 
 // checkMark returns an error when the Adjudicator cannot fill the mark m.
@@ -1316,10 +1358,14 @@ func (a *Adjudicator) Release(ticket logentry.Ticket) { a.waits.done(ticket) }
 // the Journal, of the commits whose entries the Journal took, and of the
 // commits answered Committed whose callers did not call Release yet. It takes
 // them at the moment it ends the waits, so a caller that Stopped wakes, and
-// that calls Release at once, is among them.
+// that calls Release at once, is among them. It gives back the memory that
+// the history and the caches hold in the budget of the node.
 func (a *Adjudicator) StopWaiting() []context.Context {
 	if a.beforeStop != nil {
 		a.beforeStop()
+	}
+	for _, acc := range a.accounts {
+		acc.Close()
 	}
 	return a.waits.stop()
 }

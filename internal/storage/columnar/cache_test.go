@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -166,5 +167,42 @@ func TestConcurrentPutsKeepTheBound(t *testing.T) {
 	total, n := held(c)
 	if c.Bytes() != total || n == 0 {
 		t.Errorf("after the puts the cache counts %d bytes and holds %d in %d chunks", c.Bytes(), total, n)
+	}
+}
+
+// TestAPooledCacheFollowsTheLimitOfItsPool fills a cache whose capacity is
+// the limit of its pool in a budget of the node. A reservation of the budget
+// lowers the limit, and the next put drops chunks until the cache fits it.
+func TestAPooledCacheFollowsTheLimitOfItsPool(t *testing.T) {
+	b := memlimit.NewBudget(256 << 20)
+	pool := b.Chunks()
+	c := NewPooledChunkCache(pool)
+	if c.limit() != 8<<20 {
+		t.Fatalf("the capacity is %d, want the limit of the pool %d", c.limit(), 8<<20)
+	}
+	size := 256 << 10
+	for i := range 64 {
+		c.put(keyOf(1, uint32(i), 0), sizedBlock(size))
+	}
+	if got, _ := held(c); got < 6<<20 {
+		t.Fatalf("the cache holds %d bytes, want most of its capacity", got)
+	}
+	r := b.Reservation()
+	r.Add(1 << 40)
+	c.put(keyOf(2, 0, 0), sizedBlock(size))
+	if got, _ := held(c); got > pool.Limit() || c.Bytes() != got {
+		t.Fatalf("under a reservation the cache holds %d bytes (Bytes %d), want at most the limit %d", got, c.Bytes(), pool.Limit())
+	}
+	if c.get(keyOf(2, 0, 0)) == nil {
+		t.Fatal("the cache dropped the chunk that it put")
+	}
+	r.Close()
+}
+
+// TestACacheWithNoPoolHasTheDefaultCapacity checks the capacity of a pooled
+// cache of a node with no budget.
+func TestACacheWithNoPoolHasTheDefaultCapacity(t *testing.T) {
+	if got := NewPooledChunkCache(nil).limit(); got != DefaultCacheBytes {
+		t.Fatalf("the capacity is %d, want %d", got, DefaultCacheBytes)
 	}
 }

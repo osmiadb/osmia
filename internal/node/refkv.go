@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -44,6 +45,8 @@ type refKV struct {
 	// history holds the writes of the SHARED tables of the entries that the
 	// projection published after its floor.
 	history *adjudicator.CommitHistory
+	// mem holds the memory of history in the budget of the node.
+	mem *memlimit.Account
 
 	// shared holds the IDs of the SHARED tables at the catalog of the
 	// projection. Only the apply of the Global Shard, a rebuild, and the
@@ -114,7 +117,10 @@ type globalState interface {
 // on the State Machine of the Global Shard whose last state global reads.
 // It rebuilds the projection from global when the root of the projection is
 // not at the LSN of global.
-func openRefKV(o Options, opts kv.Options, global globalState) (*refKV, error) {
+//
+// The history of the projection holds its memory in mem, as a reservation of
+// the budget of the node, until close.
+func openRefKV(o Options, opts kv.Options, global globalState, mem *memlimit.Account) (*refKV, error) {
 	fsys, dir := vfs.FS(vfs.NewMem()), RefKVDir
 	if !o.InMemory {
 		fsys, dir = o.FS, filepath.Join(o.Dir, RefKVDir)
@@ -125,9 +131,10 @@ func openRefKV(o Options, opts kv.Options, global globalState) (*refKV, error) {
 	opts.Group = keyspace.Group
 	store, err := kv.Open(fsys, dir, opts)
 	if err != nil {
+		mem.Close()
 		return nil, fmt.Errorf("open the projection of the SHARED tables in %s: %w", dir, err)
 	}
-	r := &refKV{store: store}
+	r := &refKV{store: store, mem: mem}
 	rec, err := store.Applied()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("read the root of the projection of the SHARED tables: %w", err), store.Close())
@@ -136,14 +143,16 @@ func openRefKV(o Options, opts kv.Options, global globalState) (*refKV, error) {
 	if ok && root.published == global.LSN() && root.catalog == global.CatalogVersion() {
 		r.root = root
 		r.history = adjudicator.NewCommitHistory(root.published)
+		r.history.Reserve(mem)
 		if err := r.loadShared(); err != nil {
-			return nil, errors.Join(err, store.Close())
+			return nil, errors.Join(err, r.close())
 		}
 		return r, nil
 	}
 	r.history = adjudicator.NewCommitHistory(global.LSN())
+	r.history.Reserve(mem)
 	if err := r.rebuild(global, false); err != nil {
-		return nil, errors.Join(err, store.Close())
+		return nil, errors.Join(err, r.close())
 	}
 	return r, nil
 }
@@ -561,6 +570,7 @@ func (r *refKV) close() error {
 	}
 	r.waits = nil
 	r.mu.Unlock()
+	r.mem.Close()
 	if err := r.store.Close(); err != nil {
 		return fmt.Errorf("close the projection of the SHARED tables: %w", err)
 	}

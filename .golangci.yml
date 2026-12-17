@@ -71,6 +71,7 @@ linters:
             - "!**/api/go/**"
             - "!**/internal/format/keyspace/bitmap/roaring.go"
             - "!**/internal/adjudicator/bitmaps.go"
+            - "!**/internal/adjudicator/history.go"
             - "!**/internal/adjudicator/streams.go"
           deny:
             - pkg: unsafe

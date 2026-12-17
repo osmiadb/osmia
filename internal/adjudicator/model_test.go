@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -296,16 +298,101 @@ func TestTheFloorMakesTheEntriesOfAnEarlierTermUnnecessary(t *testing.T) {
 // each write range of each later entry.
 type model struct {
 	log      []modelEntry
-	sizes    map[logentry.LSN]int64
 	floor    logentry.LSN
 	appended logentry.LSN
-	// kept are the LSNs of the entries that the budget keeps, oldest first.
-	kept    []logentry.LSN
-	size    int64
-	max     int64
-	limited logentry.LSN
+	// kept is what the budget of the history keeps.
+	kept    budgetModel
 	catalog logentry.LSN
 	highest uint64
+}
+
+// budgetModel is the rule of the budget of the history, written to be read:
+// each range counts once, in the last entry that wrote it. An entry that
+// wrote a range twice counts it once. An entry whose ranges later entries
+// all wrote again counts nothing, and its drop moves no limit. The history
+// drops its oldest entries while its ranges have more bytes than max, and
+// limited is the last entry that it dropped with a range. An entry with more
+// bytes than max, counted with each range as many times as it wrote it,
+// drops every entry, itself too.
+type budgetModel struct {
+	max     int64
+	size    int64
+	limited logentry.LSN
+	// owner gives the entry that counts each range, by the key of the
+	// range.
+	owner map[string]logentry.LSN
+	// entries are the entries that count a range, oldest first.
+	entries []budgetEntry
+}
+
+type budgetEntry struct {
+	lsn  logentry.LSN
+	size int64
+	live int
+}
+
+// rangeKey names the range r in budgetModel.owner.
+func rangeKey(r Range) string { return fmt.Sprintf("%q %q %t", r.Lower, r.Upper, r.Upper == nil) }
+
+// add adds the entry at lsn, which wrote writes.
+func (m *budgetModel) add(lsn logentry.LSN, writes []Range) {
+	if m.owner == nil {
+		m.owner = map[string]logentry.LSN{}
+	}
+	var total int64
+	for _, w := range writes {
+		if !empty(keyRangeOf(w)) {
+			total += rangeBytes(w)
+		}
+	}
+	if total > m.max {
+		m.owner, m.entries, m.size, m.limited = map[string]logentry.LSN{}, nil, 0, lsn
+		return
+	}
+	e := budgetEntry{lsn: lsn}
+	for _, w := range writes {
+		if empty(keyRangeOf(w)) {
+			continue
+		}
+		k, n := rangeKey(w), rangeBytes(w)
+		if prev, ok := m.owner[k]; ok {
+			if prev == lsn {
+				continue
+			}
+			i := slices.IndexFunc(m.entries, func(o budgetEntry) bool { return o.lsn == prev })
+			m.entries[i].size -= n
+			m.entries[i].live--
+			m.size -= n
+		}
+		m.owner[k] = lsn
+		e.size += n
+		e.live++
+	}
+	if e.live > 0 {
+		m.entries = append(m.entries, e)
+		m.size += e.size
+	}
+	for m.size > m.max && len(m.entries) > 0 {
+		old := m.entries[0]
+		m.entries = m.entries[1:]
+		if old.live == 0 {
+			continue
+		}
+		m.size -= old.size
+		m.limited = old.lsn
+		maps.DeleteFunc(m.owner, func(_ string, o logentry.LSN) bool { return o == old.lsn })
+	}
+}
+
+// liveEntries returns the number of the entries that count a range.
+func (m *budgetModel) liveEntries() int {
+	n := 0
+	for _, e := range m.entries {
+		if e.live > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // rangeBytes returns the bytes that r counts: the key of a point, and both
@@ -324,7 +411,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	case len(req.Reads) == 0:
 	case req.Snapshot < m.floor:
 		return Answer{Kind: Aborted, Reason: BeforeFloor, LSN: m.appended}, nil
-	case req.Snapshot < m.limited:
+	case req.Snapshot < m.kept.limited:
 		return Answer{Kind: Aborted, Reason: HistoryLimit, LSN: m.appended}, nil
 	}
 	if read, ok := firstConflict(m.log, req.Snapshot, req.Reads); ok {
@@ -344,20 +431,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 		mutations = append(mutations, logentry.TablePut{Key: mk.Key, Value: value})
 	}
 	m.log = append(m.log, modelEntry{lsn: lsn, writes: req.Writes})
-	var size int64
-	for _, w := range req.Writes {
-		if !empty(keyRangeOf(w)) {
-			size += rangeBytes(w)
-		}
-	}
-	m.sizes[lsn] = size
-	m.kept = append(m.kept, lsn)
-	m.size += size
-	for m.size > m.max && len(m.kept) > 0 {
-		m.size -= m.sizes[m.kept[0]]
-		m.limited = m.kept[0]
-		m.kept = m.kept[1:]
-	}
+	m.kept.add(lsn, req.Writes)
 	if req.ChangesCatalog {
 		m.catalog = lsn
 	}
@@ -412,7 +486,7 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: floor, ObjectIDs: 10})
 		const budget = 6
 		a.history.max = budget
-		m := &model{sizes: map[logentry.LSN]int64{}, floor: floor, appended: floor, max: budget, highest: 10}
+		m := &model{floor: floor, appended: floor, kept: budgetModel{max: budget}, highest: 10}
 		for i := range 300 {
 			if r.IntN(5) == 0 {
 				id, err := a.NewObjectID()
@@ -451,8 +525,8 @@ func TestTheAdjudicatorDecidesAsTheModel(t *testing.T) {
 					t.Fatalf("seed %d, step %d: the entry has the leader time %s, want %s", seed, i, e.LeaderTime, t0)
 				}
 			}
-			if a.history.size != m.size {
-				t.Fatalf("seed %d, step %d: the history has %d bytes, want %d", seed, i, a.history.size, m.size)
+			if a.history.size != m.kept.size {
+				t.Fatalf("seed %d, step %d: the history has %d bytes, want %d", seed, i, a.history.size, m.kept.size)
 			}
 		}
 	}
@@ -508,7 +582,6 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 	type refEntry struct {
 		lsn    logentry.LSN
 		writes []Range
-		size   int64
 	}
 
 	var seenConflictFirst, seenConflictLater, seenClean, seenLimit, seenFloor int
@@ -527,8 +600,7 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 		floor := logentry.LSN(r.IntN(4))
 		h := &history{floor: floor, max: cfg.budget}
 		var ref []refEntry
-		var refSize int64
-		var refLimited logentry.LSN
+		kept := budgetModel{max: cfg.budget}
 		lsn := floor
 
 		for step := range cfg.steps {
@@ -545,23 +617,13 @@ func TestCommitHistoryMatchesReferenceModelAcrossDeepTrees(t *testing.T) {
 			lsn++
 			h.add(lsn, writes)
 
-			var entrySize int64
-			for _, w := range writes {
-				if !empty(keyRangeOf(w)) {
-					entrySize += rangeBytes(w)
-				}
-			}
-			ref = append(ref, refEntry{lsn: lsn, writes: writes, size: entrySize})
-			refSize += entrySize
-			for refSize > cfg.budget && len(ref) > 0 {
-				refSize -= ref[0].size
-				refLimited = ref[0].lsn
-				ref = ref[1:]
-			}
+			ref = append(ref, refEntry{lsn: lsn, writes: writes})
+			kept.add(lsn, writes)
+			refLimited := kept.limited
 
-			if h.size != refSize || h.limited != refLimited || h.count != len(ref) {
-				t.Fatalf("seed %d step %d: history=(size=%d limited=%d count=%d), ref=(%d, %d, %d)",
-					cfg.seed, step, h.size, h.limited, h.count, refSize, refLimited, len(ref))
+			if h.size != kept.size || h.limited != refLimited || h.count-h.dead != kept.liveEntries() {
+				t.Fatalf("seed %d step %d: history=(size=%d limited=%d live entries=%d), ref=(%d, %d, %d)",
+					cfg.seed, step, h.size, h.limited, h.count-h.dead, kept.size, refLimited, kept.liveEntries())
 			}
 			maxPoints = max(maxPoints, h.points.count)
 			maxSpans = max(maxSpans, h.spans.count)

@@ -69,8 +69,9 @@ func compareRange(a, b keyRange) int {
 }
 
 // upsert inserts r with lsn, or raises the stored LSN of r if r is already
-// present and lsn is higher. r must be non-empty.
-func (t *intervalTree) upsert(r keyRange, lsn logentry.LSN) {
+// present and lsn is higher. r must be non-empty. It returns the LSN that the
+// tree held for r before, and whether it held r.
+func (t *intervalTree) upsert(r keyRange, lsn logentry.LSN) (logentry.LSN, bool) {
 	if t.root == nil {
 		n := &intervalNode{
 			items: []intervalItem{{rng: r, lsn: lsn}},
@@ -78,9 +79,9 @@ func (t *intervalTree) upsert(r keyRange, lsn logentry.LSN) {
 		n.recompute()
 		t.root = n
 		t.count = 1
-		return
+		return 0, false
 	}
-	promoted, right, inserted := t.root.upsert(r, lsn)
+	promoted, right, prev, inserted := t.root.upsert(r, lsn)
 	if inserted {
 		t.count++
 	}
@@ -92,6 +93,7 @@ func (t *intervalTree) upsert(r keyRange, lsn logentry.LSN) {
 		root.recompute()
 		t.root = root
 	}
+	return prev, !inserted
 }
 
 // deleteIfLSN removes r only when r is present and its stored LSN equals lsn.
@@ -202,43 +204,47 @@ func (n *intervalNode) recompute() {
 	n.maxLSN = maxLSN
 }
 
-func (n *intervalNode) upsert(r keyRange, lsn logentry.LSN) (intervalItem, *intervalNode, bool) {
+// upsert inserts r with lsn into the subtree of n, or raises its LSN. It
+// returns the item and the node that a split promotes, the LSN that the
+// subtree held for r before, and whether it inserted r.
+func (n *intervalNode) upsert(r keyRange, lsn logentry.LSN) (intervalItem, *intervalNode, logentry.LSN, bool) {
 	idx, found := n.find(r)
 	if found {
-		if lsn > n.items[idx].lsn {
+		prev := n.items[idx].lsn
+		if lsn > prev {
 			n.items[idx].lsn = lsn
 			if lsn > n.maxLSN {
 				n.maxLSN = lsn
 			}
 		}
-		return intervalItem{}, nil, false
+		return intervalItem{}, nil, prev, false
 	}
 	if len(n.children) == 0 {
 		n.insertItemAt(idx, intervalItem{rng: r, lsn: lsn})
 		if len(n.items) > treeMaxItems {
 			promoted, right := n.split()
-			return promoted, right, true
+			return promoted, right, 0, true
 		}
 		n.recompute()
-		return intervalItem{}, nil, true
+		return intervalItem{}, nil, 0, true
 	}
-	promoted, right, inserted := n.children[idx].upsert(r, lsn)
+	promoted, right, prev, inserted := n.children[idx].upsert(r, lsn)
 	if !inserted {
 		if lsn > n.maxLSN {
 			n.maxLSN = lsn
 		}
-		return intervalItem{}, nil, false
+		return intervalItem{}, nil, prev, false
 	}
 	if right != nil {
 		n.insertItemAt(idx, promoted)
 		n.insertChildAt(idx+1, right)
 		if len(n.items) > treeMaxItems {
 			up, sib := n.split()
-			return up, sib, true
+			return up, sib, 0, true
 		}
 	}
 	n.recompute()
-	return intervalItem{}, nil, true
+	return intervalItem{}, nil, 0, true
 }
 
 func (n *intervalNode) split() (intervalItem, *intervalNode) {

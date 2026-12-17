@@ -2,7 +2,10 @@
 // entries that the Journal passes to it, in LSN order, to the Table / State
 // layer and to the Stream layer. A third layer, the Columnar Store, holds a
 // copy of the sealed rows of the tables by column, as columnar_state.go
-// says.
+// says. A Machine of Options.CatalogOnly, for a shard that holds the catalog
+// alone, has the Table / State layer alone: it has no directory of the
+// other layers, its snapshots hold the files of the tables alone, and an
+// entry that changes a stream does not follow its state.
 //
 // The State Machine is deterministic. The same entries in the same order
 // build the same state on every node and in every run, so the package reads
@@ -106,6 +109,8 @@ type Machine struct {
 	// Options once.
 	onBroken func(error)
 	closed   bool
+	// catalogOnly is the CatalogOnly of the Options.
+	catalogOnly bool
 }
 
 // The directories of the Table / State layer and of the Stream layer, in
@@ -166,6 +171,12 @@ type Options struct {
 	// Columnar are the options of the Columnar Store. When OnCorrupt or
 	// OnFatalIO is nil, the Machine reports the error as a broken layer.
 	Columnar columnar.Options
+	// CatalogOnly makes a Machine with the Table / State layer alone, for a
+	// shard that holds no stream and no table with a projection: it opens
+	// no Stream layer and no Columnar Store, and makes no directory for
+	// them. Layers returns no Stream layer, and an entry that changes a
+	// stream does not follow the state.
+	CatalogOnly bool
 }
 
 // Open opens the Machine in the directory dir on fsys. It makes the
@@ -195,10 +206,10 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, err
 	}
-	if err := finishInstall(fsys, dir); err != nil {
+	if err := finishInstall(fsys, dir, layersOf(o.CatalogOnly)); err != nil {
 		return nil, err
 	}
-	m := &Machine{fsys: fsys, dir: dir}
+	m := &Machine{fsys: fsys, dir: dir, catalogOnly: o.CatalogOnly}
 	tablesOnBroken := o.Tables.OnBroken
 	var brokenOnce sync.Once
 	// wrapBroken stops the Views, records the error on m, so that m writes
@@ -263,6 +274,9 @@ func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
 	if err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close())
 	}
+	if m.catalogOnly {
+		return tables, nil, r, nil
+	}
 	if err := stream.Cut(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, r.lsn); err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close())
 	}
@@ -298,7 +312,8 @@ func (m *Machine) afterFlush(durable uint64) {
 // Layers returns the Table / State layer and the Stream layer of m, so that
 // a check can read them without the Machine, and the server can read the
 // numbers of the metrics of the Table / State layer. The caller must not
-// write to them or close them.
+// write to them or close them. The Stream layer is nil for a Machine of
+// Options.CatalogOnly.
 func (m *Machine) Layers() (*kv.EngineStore, *stream.Store) { return m.tables, m.streams.Load() }
 
 // Views returns the Views of m, through which other goroutines read the
@@ -556,6 +571,11 @@ func (m *Machine) check(e logentry.Entry) error {
 		return m.streams.Load().Len(uint64(id))
 	}
 	for i, eff := range e.Mutations {
+		_, appends := eff.(logentry.StreamAppend)
+		_, deletes := eff.(logentry.StreamDelete)
+		if m.catalogOnly && (appends || deletes) {
+			return fmt.Errorf("mutation %d of %d changes a stream, and the state of a catalog holds no stream", i, len(e.Mutations))
+		}
 		switch eff := eff.(type) {
 		case logentry.TablePut:
 			if err := checkKey(i, len(e.Mutations), eff.Key); err != nil {

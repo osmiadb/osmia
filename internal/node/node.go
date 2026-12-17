@@ -15,7 +15,20 @@
 // one catalog.Versions cache, while each shard owns an independent State
 // Machine, ShardLog, Adjudicator, and Query Processor. Options.Journals can
 // give the Journal of each shard in place of the CommitLog, such as the
-// Journals of a simulated cluster of several nodes.
+// Journals of a simulated cluster of several nodes. The State Machine of
+// "meta" holds no stream and no table with a projection, so it opens with
+// statemachine.Options.CatalogOnly: no Stream layer and no Columnar Store.
+//
+// # Memory
+//
+// The node splits Options.MemoryBudget into the pools of a
+// memlimit.Budget, which all its shards share: the active and frozen
+// memtables of the kv.Pool, the cache of the column chunks, and the caches
+// of the Adjudicators. The history of the committed writes of each
+// Adjudicator, and of the projection of the SHARED tables, holds its memory
+// as a reservation of the budget, which lowers the limits of the pools and
+// never drops an entry of a history. With no budget, the pools have no limit
+// but their own bounds of each shard.
 //
 // # SHARED tables
 //
@@ -176,6 +189,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/process/memlimit"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
@@ -299,6 +313,10 @@ func (sh *shardUnit) catalogVersion() logentry.LSN {
 type Node struct {
 	commitLog *commitlog.CommitLog
 	pool      *kv.Pool
+	// memory is the budget of the memory of the node, which the memtables
+	// of the KV Pool, colCache, and the history and the caches of the
+	// Adjudicators share, or nil for no budget.
+	memory *memlimit.Budget
 	// colCache is the chunk cache that the Columnar Stores of the shards
 	// share, and columnar the task of their steps, as columnar.go says.
 	colCache   *columnar.ChunkCache
@@ -406,9 +424,10 @@ func open(o Options) (*Node, error) {
 	if o.CheckpointAmount <= 0 {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
-	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget})
+	memory := memlimit.NewBudget(o.MemoryBudget)
+	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget, Memtables: memory.Memtables()})
 	stop := func(err error) { _ = o.Stop(context.Background(), err) }
-	colCache := columnar.NewChunkCache(columnar.DefaultCacheBytes)
+	colCache := columnar.NewPooledChunkCache(memory.Chunks())
 	opts := statemachine.Options{
 		Tables: kv.Options{
 			OnBroken:     stop,
@@ -514,10 +533,12 @@ func open(o Options) (*Node, error) {
 	machines := make([]*statemachine.Machine, len(ids))
 	openErrs := make([]error, len(ids))
 	background.ForkJoin(len(ids), func(i int) {
+		so := opts
+		so.CatalogOnly = ids[i] == shardmap.MetaID
 		if o.InMemory {
-			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), ids[i], opts)
+			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), ids[i], so)
 		} else {
-			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, ids[i]), opts)
+			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, ids[i]), so)
 		}
 	})
 
@@ -553,7 +574,7 @@ func open(o Options) (*Node, error) {
 	if err != nil {
 		return nil, cleanup(err)
 	}
-	ref, err := openRefKV(o, opts.Tables, globalView)
+	ref, err := openRefKV(o, opts.Tables, globalView, memory.Reservation())
 	if cerr := globalView.Close(); err == nil && cerr != nil {
 		err = errors.Join(cerr, ref.close())
 	}
@@ -564,7 +585,7 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(err)
 	}
 
-	n := startNode(cl, pool, colCache, shards, ref, !o.InMemory, o)
+	n := startNode(cl, pool, memory, colCache, shards, ref, !o.InMemory, o)
 	return n, nil
 }
 
@@ -583,7 +604,7 @@ func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) erro
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, memory *memlimit.Budget, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
 	if o.MaxSharedDataBytes <= 0 {
 		o.MaxSharedDataBytes = defaultMaxSharedDataBytes
 	}
@@ -601,6 +622,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkC
 	n := &Node{
 		commitLog:   cl,
 		pool:        pool,
+		memory:      memory,
 		colCache:    colCache,
 		catalogs:    catalog.NewVersions(),
 		shards:      shards,

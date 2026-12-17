@@ -221,7 +221,9 @@ func (s *Snapshot) Close() error {
 	s.cols.Close()
 	return errors.Join(err, s.views.release(func() {
 		s.views.forget(s)
-		s.hold.Release()
+		if s.hold != nil {
+			s.hold.Release()
+		}
 	}))
 }
 
@@ -247,7 +249,7 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 	}
-	cols, files := m.col.store.Snapshot(), m.col.files()
+	cols, files := snapshotOf(m.col.store), m.col.files()
 	s, err := m.takeSnapshot(tables, cols, files)
 	if err != nil {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
@@ -280,10 +282,14 @@ func (m *Machine) takeSnapshot(tables *kv.DurableCopy, cols colpart.Snapshot, fi
 		cols.Close()
 		return nil, errors.Join(err, tables.Release())
 	}
-	hold, held, err := m.streams.Load().Hold(m.applied)
-	if err != nil {
-		cols.Close()
-		return nil, errors.Join(err, tables.Release())
+	var hold *stream.Hold
+	var held []stream.HeldFile
+	if streams := m.streams.Load(); streams != nil {
+		hold, held, err = streams.Hold(m.applied)
+		if err != nil {
+			cols.Close()
+			return nil, errors.Join(err, tables.Release())
+		}
 	}
 	s := &Snapshot{fsys: m.fsys, lsn: m.applied, tables: tables, hold: hold, cols: cols, views: m.views, sources: map[string]snapshotSource{}}
 	defer func() {
@@ -386,10 +392,14 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	m.views.endSnapshots()
 	m.views.drain()
 	err := m.tables.Close()
-	err = errors.Join(err, m.streams.Load().Close())
+	if streams := m.streams.Load(); streams != nil {
+		err = errors.Join(err, streams.Close())
+	}
 	m.streams.Store(nil)
 	m.col.drop()
-	err = errors.Join(err, m.col.store.Close())
+	if m.col.store != nil {
+		err = errors.Join(err, m.col.store.Close())
+	}
 	if err == nil {
 		err = m.swap()
 	}
@@ -400,7 +410,10 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	tables, streams, r, err := m.openLayers()
 	if err == nil && r.lsn != src.LSN() {
 		err = fmt.Errorf("the installed table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, src.LSN())
-		err = errors.Join(err, tables.Close(), streams.Close(), m.col.store.Close())
+		err = errors.Join(err, tables.Close())
+		if streams != nil {
+			err = errors.Join(err, streams.Close(), m.col.store.Close())
+		}
 	}
 	if err != nil {
 		m.fail(err)
@@ -432,7 +445,7 @@ func (m *Machine) stage(src SnapshotSource) error {
 	if err := removeStaged(m.fsys, m.dir); err != nil {
 		return err
 	}
-	for _, layer := range layerDirs {
+	for _, layer := range m.layerDirs() {
 		if err := makeDir(m.fsys, filepath.Join(m.dir, incomingPrefix+layer)); err != nil {
 			return err
 		}
@@ -449,6 +462,9 @@ func (m *Machine) stage(src SnapshotSource) error {
 		layer, rest, err := splitSnapshotPath(f.Path)
 		if err != nil {
 			return err
+		}
+		if !slices.Contains(m.layerDirs(), layer) {
+			return fmt.Errorf("the file %s of the snapshot is of the directory %s, and the state of a catalog has no such layer", f.Path, layer)
 		}
 		target := filepath.Join(m.dir, incomingPrefix+layer, filepath.FromSlash(rest))
 		if d := filepath.Dir(target); d != dir {
@@ -473,7 +489,7 @@ func (m *Machine) stage(src SnapshotSource) error {
 			return err
 		}
 	}
-	for _, layer := range layerDirs {
+	for _, layer := range m.layerDirs() {
 		if err := syncDir(m.fsys, filepath.Join(m.dir, incomingPrefix+layer)); err != nil {
 			return err
 		}
@@ -568,6 +584,12 @@ func (m *Machine) checkStaged(lsn logentry.LSN) error {
 	if err = errors.Join(err, tables.Close()); err != nil {
 		return fmt.Errorf("read the root of the copy of the table / state layer: %w", err)
 	}
+	if m.catalogOnly {
+		if r.lsn != lsn {
+			return fmt.Errorf("the copy of the table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, lsn)
+		}
+		return nil
+	}
 	co := m.colOpts
 	co.OnCorrupt, co.OnFatalIO = nil, nil
 	cols, err := columnar.Open(m.fsys, filepath.Join(m.dir, incomingPrefix+columnarDir), live, co)
@@ -595,7 +617,7 @@ func (m *Machine) checkStaged(lsn logentry.LSN) error {
 
 // swap makes the file .installing durable, and then finishes the install.
 func (m *Machine) swap() error {
-	for _, layer := range layerDirs {
+	for _, layer := range m.layerDirs() {
 		staged, err := exists(m.fsys, filepath.Join(m.dir, incomingPrefix+layer))
 		if err == nil && !staged {
 			err = fmt.Errorf("the copy %s of the layer is missing before the install", filepath.Join(m.dir, incomingPrefix+layer))
@@ -621,29 +643,41 @@ func (m *Machine) swap() error {
 	if err := syncDir(m.fsys, m.dir); err != nil {
 		return err
 	}
-	return replaceLayers(m.fsys, m.dir, true)
+	return replaceLayers(m.fsys, m.dir, m.layerDirs(), true)
 }
 
-// finishInstall finishes the install of a snapshot in dir when the file
-// .installing names one, and then removes the copies and the old layers
-// that an install left.
-func finishInstall(fsys vfs.FS, dir string) error {
+// layerDirs returns the directories of the layers of m.
+func (m *Machine) layerDirs() []string { return layersOf(m.catalogOnly) }
+
+// layersOf returns the directories of the layers of a Machine, of
+// Options.CatalogOnly when catalogOnly is true.
+func layersOf(catalogOnly bool) []string {
+	if catalogOnly {
+		return []string{tablesDir}
+	}
+	return layerDirs
+}
+
+// finishInstall finishes the install of a snapshot of the layers in dir
+// when the file .installing names one, and then removes the copies and the
+// old layers that an install left.
+func finishInstall(fsys vfs.FS, dir string, layers []string) error {
 	installing, err := exists(fsys, filepath.Join(dir, installingName))
 	if err != nil {
 		return err
 	}
 	if installing {
-		return replaceLayers(fsys, dir, false)
+		return replaceLayers(fsys, dir, layers, false)
 	}
 	return removeStaged(fsys, dir)
 }
 
-// replaceLayers replaces each layer with its copy, removes the file
-// .installing, and then the old layers. live is true for an install that
-// runs, which made both copies; a start after a crash finds a layer that
-// an earlier run replaced already.
-func replaceLayers(fsys vfs.FS, dir string, live bool) error {
-	for _, layer := range layerDirs {
+// replaceLayers replaces each layer of layers with its copy, removes the
+// file .installing, and then the old layers. live is true for an install
+// that runs, which made a copy of each layer; a start after a crash finds a
+// layer that an earlier run replaced already.
+func replaceLayers(fsys vfs.FS, dir string, layers []string, live bool) error {
+	for _, layer := range layers {
 		if err := replaceLayer(fsys, dir, layer, live); err != nil {
 			return err
 		}

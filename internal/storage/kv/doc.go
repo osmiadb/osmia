@@ -180,6 +180,26 @@
 // Options.Pool is nil, Open allocates an internal single-store Pool owned by
 // that EngineStore.
 //
+// The Pool also bounds the memory of the active and frozen memtables of all
+// its stores, at the limit of PoolOptions.Memtables: the part of the memory
+// budget of the node that the memtables take, less their part of the
+// reservations of the budget. Each store keeps memtable_size for each of its
+// memtables inside that limit. A Write that finds the memtables of the Pool
+// over the limit first flushes the memtables of the other stores on its own
+// goroutine: it takes the store with the largest memtables, freezes its
+// active memtable, and runs the next step of the flush, while the sum stays
+// over the limit. It skips a store whose step runs, and a store whose step
+// runs nothing, so it waits for no other goroutine, and it ends when no other
+// store can give back a byte. Then it writes its batch. So a node of many
+// stores keeps its memtables within its budget, each store flushes before it
+// fills its own memtable, and the executor in any mode cannot stall a Write
+// on the flush of another store. The time of that work counts as a stall of
+// the Write. The store that a Write flushed counts the bytes of the step, and
+// its task plans the steps after it. Under a budget of 2 GiB, the memtables
+// take 512 MiB, while a node of 64 data shards has 67 stores whose two
+// memtables could hold 2 GiB. With the small thresholds of the test-only
+// build, the limit is 256 KiB, about twenty small memtables.
+//
 // The steps that are not urgent of all the stores on a Pool, and the steps
 // of the other owners of a Turn of the Pool, run one at a time, and get
 // their turns in the order in which they ask for them: a step that ends its

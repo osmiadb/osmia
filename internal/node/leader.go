@@ -208,6 +208,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		c.SharedData = n.ref.sharedData
 	}
 	c.WaitApplied = views.Wait
+	c.Memory = n.memory
 	adj := adjudicator.Start(c)
 	sh.term = st.Term
 	if sh.proc != nil {

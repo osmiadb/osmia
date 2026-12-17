@@ -376,18 +376,30 @@ func scanned(xs []*Expr, sc *scope) bool {
 }
 
 // safeTerm reports whether the evaluation of the condition x on any row of
-// the table of its query cannot fail: a comparison, IN with a list, BETWEEN,
-// or IS NULL of columns of the table, constants, and parameters, and AND,
-// OR, and NOT of such conditions.
+// the table of its query cannot fail: a comparison, [NOT] IN with a list,
+// [NOT] BETWEEN, IS [NOT] NULL, has, has_any, has_all, or IN of a tuple with
+// a list of tuples, of columns of the table, constants, and parameters, and
+// AND, OR, and NOT of such conditions.
 func safeTerm(x *Expr) bool {
-	switch x.Form {
-	case FormCompare, FormIn, FormBetween, FormIsNull:
-		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safeOperand(y) })
+	form, args := x.Form, x.Args
+	if f, as, ok := x.Negates(); ok {
+		form, args = f, as
+	}
+	switch form {
+	case FormCompare, FormIn, FormBetween, FormIsNull, FormHas, FormHasAny, FormHasAll:
+		return allOf(args, safeOperand)
+	case FormTupleIn:
+		return allOf(args, safeOperand) && !slices.ContainsFunc(x.Tuples, func(t []*Expr) bool { return !allOf(t, safeOperand) })
 	case FormAnd, FormOr, FormNot:
-		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safeTerm(y) })
-	case FormOther, FormHas, FormHasAny, FormHasAll, FormInQuery, FormOptional, FormTupleIn, FormTupleInQuery, FormExists:
+		return allOf(args, safeTerm)
+	case FormOther, FormInQuery, FormOptional, FormTupleInQuery, FormExists:
 	}
 	return false
+}
+
+// allOf reports whether ok is true for each expression of xs.
+func allOf(xs []*Expr, ok func(*Expr) bool) bool {
+	return !slices.ContainsFunc(xs, func(y *Expr) bool { return !ok(y) })
 }
 
 // safeOperand reports whether x is a column of the table of its query, a

@@ -59,6 +59,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -345,6 +346,16 @@ func (t *Tx) Written(lower, upper []byte, fn func(key []byte, deleted bool) erro
 // commit conflicts with no commit. The caller lets t run only statements
 // that write nothing.
 func (t *Tx) ReadOnly() { t.reads.off = true }
+
+// RemainingReadRecord returns the bytes by which the record of the reads of
+// t can still grow before it reaches its limit, or math.MaxInt64 when t
+// records no read.
+func (t *Tx) RemainingReadRecord() int64 {
+	if t.reads.off {
+		return math.MaxInt64
+	}
+	return account.ReadRecordMax - t.acct.ReadRecord()
+}
 
 // Tenant returns the tenant ID of the request of t, or the zero ID when it
 // has none.

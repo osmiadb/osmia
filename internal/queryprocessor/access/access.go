@@ -160,6 +160,13 @@ type ReverseTxn interface {
 	// A later write conflicts with it only when it writes the reverse key of
 	// one of the rows. The transaction keeps a copy of rows.
 	RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
+	// Cursor returns a ReadCursor whose reads are LookupRange reads of the
+	// transaction, through one cursor of the state that moves forward when
+	// the ranges come in the order of their keys. The caller closes it.
+	Cursor() (txn.ReadCursor, error)
+	// RemainingReadRecord returns the bytes by which the record of the
+	// reads of the transaction can still grow before it reaches its limit.
+	RemainingReadRecord() int64
 }
 
 var _ ReverseTxn = (*txn.Tx)(nil)

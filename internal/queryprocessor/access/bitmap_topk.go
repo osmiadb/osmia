@@ -12,6 +12,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -34,6 +36,8 @@ type topSel struct {
 	out   []topEntry
 	full  bool
 	scope *account.Statement
+	// largest is the largest size of a candidate that the heap charged.
+	largest int
 }
 
 func (t *topSel) release() { t.scope.Release() }
@@ -60,7 +64,12 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		}
 	}
 	residual := s.opts.Residual || len(s.probes) > 0
-	var after *topEntry
+	var (
+		after *topEntry
+		// grown is the capacity of the next selection of a scan whose
+		// caller can drop the rows that it passes.
+		grown = min(s.opts.Want, uint64(maxCapacity))
+	)
 	for {
 		capacity := 0
 		switch {
@@ -68,7 +77,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 			capacity = 1
 		case s.opts.Want == 0 || residual && bm.Cardinality() <= SmallCandidateLimit():
 		case residual:
-			capacity = int(min(s.opts.Want, uint64(maxCapacity)))
+			capacity = int(grown)
 		default:
 			capacity = int(min(s.opts.Want-min(s.rows, s.opts.Want-1), uint64(maxCapacity)))
 		}
@@ -76,6 +85,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		if err != nil {
 			return err
 		}
+		next := sel.grow(grown)
 		err = s.passTop(g, sel.out)
 		if err == nil && sel.full {
 			last := sel.out[len(sel.out)-1]
@@ -89,6 +99,7 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 		if !full {
 			break
 		}
+		grown = next
 	}
 	if g != nil && !g.charged {
 		return s.emptyGroup(g)
@@ -98,6 +109,24 @@ func (s *orderScan) topK(bm *bitmap.RoaringBitmap, g *orderGroup) error {
 
 // maxCapacity bounds the heap of a selection whose Want does not fit an int.
 const maxCapacity = 1 << 30
+
+// grow returns the capacity of the selection after t, whose capacity was
+// capacity, for a caller that can drop the rows that it passes: twice
+// capacity, so that the selections of the scan read the candidates a number
+// of times that grows with the logarithm of their count, rather than with
+// the count. The heap of the next selection charges the largest sizes of
+// candidates that came after the candidates of t, and no candidate after
+// them is larger than the largest that t charged. So the next capacity
+// stays at or below half of what the statement can still hold for heaps of
+// that size, and at or above capacity. The capacity depends only on the
+// candidates, so each replica reads alike.
+func (t *topSel) grow(capacity uint64) uint64 {
+	next := min(2*capacity, uint64(maxCapacity))
+	if t.largest > 0 {
+		next = min(next, max(capacity, uint64(t.scope.Available()/2/int64(t.largest))))
+	}
+	return next
+}
 
 // passTop passes the selected candidates out, in their order.
 func (s *orderScan) passTop(g *orderGroup, out []topEntry) error {
@@ -138,6 +167,13 @@ type selector struct {
 	// candidate has the same size.
 	fixed bool
 	err   error
+	// rawAfter is the value of after on the first column of cols, and
+	// rawWorst that of the worst candidate of a full heap once worstSet is
+	// true, for the comparisons of rawSkips.
+	rawAfter           rawKey
+	hasAfter           bool
+	rawWorst           rawKey
+	hasWorst, worstSet bool
 }
 
 // selectTop selects the first candidates of bm past the boundary and after,
@@ -153,12 +189,15 @@ func (s *orderScan) selectTop(bm *bitmap.RoaringBitmap, g *orderGroup, capacity 
 			sel.fixed = false
 		}
 	}
+	if after != nil && len(sel.cols) > 0 {
+		sel.rawAfter, sel.hasAfter = rawKeyOf(sel.cols[0], after.vals[0])
+	}
 	out, err := sel.run(bm)
 	if err != nil {
 		sel.scope.Release()
 		return nil, err
 	}
-	return &topSel{out: out, full: capacity > 0 && len(out) == capacity, scope: sel.scope}, nil
+	return &topSel{out: out, full: capacity > 0 && len(out) == capacity, scope: sel.scope, largest: slices.Max(append([]int{0}, sel.sizes...))}, nil
 }
 
 func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
@@ -170,22 +209,8 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 			return nil, err
 		}
 	}
-	var loopErr error
-	kv.ForEach(func(rid uint64) bool {
-		if loopErr = s.acct.Pass(0); loopErr != nil {
-			return false
-		}
-		vals := make([][]byte, len(sel.cols))
-		for i, c := range sel.cols {
-			if vals[i], loopErr = s.reverseValue(c, rid); loopErr != nil {
-				return false
-			}
-		}
-		loopErr = sel.consider(rid, vals)
-		return loopErr == nil
-	})
-	if loopErr != nil {
-		return nil, loopErr
+	if err := sel.kvCandidates(kv); err != nil {
+		return nil, err
 	}
 	out := sel.heap
 	sel.heap = nil
@@ -221,6 +246,97 @@ func (sel *selector) run(bm *bitmap.RoaringBitmap) ([]topEntry, error) {
 	return out, nil
 }
 
+// kvCandidates considers the candidates kv, in the order of their row IDs,
+// with the values of the columns of sel from their 0x01 entries. It reads
+// the entries of each column through one cursor, which moves forward as the
+// row IDs grow.
+func (sel *selector) kvCandidates(kv *bitmap.RoaringBitmap) (err error) {
+	s := sel.s
+	if kv.IsEmpty() {
+		return nil
+	}
+	curs := make([]*reverseCursor, 0, len(sel.cols))
+	defer func() {
+		for _, rc := range curs {
+			if cerr := rc.close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+	}()
+	for _, c := range sel.cols {
+		rc, err := openReverseCursor(s.tx, s.t.Def.ID, c.spec, s.kt)
+		if err != nil {
+			return err
+		}
+		curs = append(curs, rc)
+	}
+	var loopErr error
+	kv.ForEach(func(rid uint64) bool {
+		if loopErr = s.acct.Pass(0); loopErr != nil {
+			return false
+		}
+		vals := make([][]byte, len(sel.cols))
+		for i, rc := range curs {
+			if vals[i], _, loopErr = rc.value(rid); loopErr != nil {
+				return false
+			}
+		}
+		loopErr = sel.consider(rid, vals)
+		return loopErr == nil
+	})
+	return loopErr
+}
+
+// reverseCursor reads the 0x01 entries of one index for row IDs in
+// increasing order, through one cursor of the transaction, without a record
+// of a read.
+type reverseCursor struct {
+	cur     txn.ReadCursor
+	tableID catalog.ObjectID
+	spec    bitmapIndexSpec
+	kt      keyspace.Tenant
+}
+
+// openReverseCursor returns a reverseCursor of the index spec of the table
+// tableID and the tenant kt. The caller closes it.
+func openReverseCursor(tx ReverseTxn, tableID catalog.ObjectID, spec bitmapIndexSpec, kt keyspace.Tenant) (*reverseCursor, error) {
+	cur, err := tx.Cursor()
+	if err != nil {
+		return nil, err
+	}
+	return &reverseCursor{cur: cur, tableID: tableID, spec: spec, kt: kt}, nil
+}
+
+func (rc *reverseCursor) close() error { return rc.cur.Close() }
+
+// value returns the encoded value of the row rid from its 0x01 entry, and
+// the bytes of the key and the value of the entry. rid is larger than the
+// row ID of the call before.
+func (rc *reverseCursor) value(rid uint64) (enc []byte, n int, err error) {
+	key, err := keyspace.BitmapReverseKey(uint64(rc.tableID), rc.spec.id, rc.kt, rid)
+	if err != nil {
+		return nil, 0, err
+	}
+	found := false
+	err = rc.cur.LookupRange(key, keyAfter(key), func(_, v []byte) error {
+		enc, found = bytes.Clone(v), true
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found {
+		return nil, 0, missingReverse(rc.tableID, rc.spec, rid)
+	}
+	return enc, len(key) + len(enc), nil
+}
+
+// missingReverse is the error of a candidate rid with no 0x01 entry in the
+// index spec of the table tableID.
+func missingReverse(tableID catalog.ObjectID, spec bitmapIndexSpec, rid uint64) error {
+	return fmt.Errorf("the row ID %d of the table %d has no 0x01 entry in the index %s", rid, tableID, spec.what)
+}
+
 // reverseValue returns the encoded value of the column c of the row rid from
 // its 0x01 entry, without a record of a read: the scan records the reverse
 // bitmap read of the candidates.
@@ -234,7 +350,7 @@ func (s *orderScan) reverseValue(c orderCol, rid uint64) ([]byte, error) {
 		return nil, err
 	}
 	if !found {
-		return nil, fmt.Errorf("bitmap ORDER BY on table %d: row ID %d missing 0x01 entry in index %s", s.t.Def.ID, rid, c.spec.what)
+		return nil, missingReverse(s.t.Def.ID, c.spec, rid)
 	}
 	return bytes.Clone(val), nil
 }
@@ -362,11 +478,119 @@ func (sel *selector) consider(rid uint64, vals [][]byte) error {
 		e.size = size
 		sel.heap = append(sel.heap, e)
 		sel.up(len(sel.heap) - 1)
+		sel.worstSet = false
 	case sel.cmp(&e, &sel.heap[0]) < 0:
 		sel.heap[0] = e
 		sel.down(0)
+		sel.worstSet = false
 	}
 	return sel.err
+}
+
+// rawKey is a value of the first column of a selection, decoded from its
+// encoding in the index, for a comparison with the values that a batch of
+// the files holds before the scan encodes them.
+type rawKey struct {
+	null bool
+	v    keyspace.Value
+}
+
+// rawKeyOf returns the raw key of the encoded value enc of the column c.
+func rawKeyOf(c orderCol, enc []byte) (rawKey, bool) {
+	if bytes.Equal(enc, bitmapNullEncoded) {
+		return rawKey{null: true}, true
+	}
+	bv, rest, err := keyspace.DecodeBitmapValue(enc, c.valKind)
+	if err != nil || len(rest) != 0 || bv.IsNull() {
+		return rawKey{}, false
+	}
+	return rawKey{v: bv.Value()}, true
+}
+
+// rawCmp compares the value of the row i of the Vec v of the column c with
+// k, in the order of the scan, as compareEncodedBitmapValues compares their
+// encodings. ok is false when v does not hold the value of the row. v holds
+// the values of c in the layout of its type, which encodes them in the
+// order of these comparisons.
+func rawCmp(c orderCol, v *colpart.Vec, i int, k rawKey) (r int, ok bool) {
+	null := v.Nulls.Test(i)
+	switch {
+	case null && k.null:
+		return 0, true
+	case null || k.null:
+		if null == c.nullsFirst {
+			return -1, true
+		}
+		return 1, true
+	}
+	//exhaustive:ignore
+	switch v.Kind {
+	case colpart.KindBool:
+		r = cmpBool(v.Bools[i], k.v.AsBool())
+	case colpart.KindInt64:
+		r = cmp.Compare(v.Int64s[i], k.v.AsInt64())
+	case colpart.KindUint64:
+		r = cmp.Compare(v.Uint64s[i], k.v.AsUint64())
+	case colpart.KindFloat64:
+		r = cmp.Compare(v.Float64s[i], k.v.AsFloat64())
+	case colpart.KindDecimal:
+		hi, lo := k.v.AsInt128()
+		d := v.Decimals[i]
+		if r = cmp.Compare(d.Hi, hi); r == 0 {
+			r = cmp.Compare(d.Lo, lo)
+		}
+	case colpart.KindBytes16:
+		b := k.v.AsBytes16()
+		r = bytes.Compare(v.Bytes16[i][:], b[:])
+	case colpart.KindString:
+		if v.Oversized.Test(i) {
+			return 0, false
+		}
+		r = bytes.Compare(v.Strings.At(i), []byte(k.v.AsString()))
+	default:
+		return 0, false
+	}
+	if c.desc {
+		r = -r
+	}
+	return r, true
+}
+
+// cmpBool compares two BOOL values: FALSE comes before TRUE.
+func cmpBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case b:
+		return -1
+	}
+	return 1
+}
+
+// rawSkips reports whether the row i of the Vec v of the first column of
+// sel, from the files, cannot be kept, from its value alone: it comes
+// before after, or, when each candidate has the same size, after the worst
+// candidate of a full heap. Such a row changes neither the heap nor its
+// charge, so the scan skips it before it encodes its values.
+func (sel *selector) rawSkips(v *colpart.Vec, i int) bool {
+	c := sel.cols[0]
+	if sel.hasAfter {
+		if r, ok := rawCmp(c, v, i, sel.rawAfter); ok && r < 0 {
+			return true
+		}
+	}
+	if !sel.fixed || sel.capacity == 0 || len(sel.heap) < sel.capacity {
+		return false
+	}
+	if !sel.worstSet {
+		sel.rawWorst, sel.hasWorst = rawKeyOf(c, sel.heap[0].vals[0])
+		sel.worstSet = true
+	}
+	if !sel.hasWorst {
+		return false
+	}
+	r, ok := rawCmp(c, v, i, sel.rawWorst)
+	return ok && r > 0
 }
 
 // charge counts the size n of a candidate that passes: the heap charges the
@@ -462,6 +686,10 @@ func fixedWidth(t types.Type) (int, bool) {
 			return 0, false
 		}
 		v = zero
+	case types.Decimal:
+		// Each DECIMAL value of the column is a 128-bit integer at the scale
+		// of the column.
+		return encodedWidth(keyspace.Int128(0, 0))
 	default:
 		return 0, false
 	}
@@ -469,6 +697,11 @@ func fixedWidth(t types.Type) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
+	return encodedWidth(kv)
+}
+
+// encodedWidth returns the width of the encoding of kv in a bitmap index.
+func encodedWidth(kv keyspace.Value) (int, bool) {
 	enc, err := keyspace.EncodeBitmapValue(keyspace.BitmapOf(kv))
 	if err != nil {
 		return 0, false
@@ -685,17 +918,27 @@ func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bi
 	if err != nil {
 		return err
 	}
+	// fileBM holds no row that the transaction put, and no row that it
+	// deleted, so only a key that it wrote of another row needs the primary
+	// keys of the batch.
+	sys := colpart.SysRowIDs
+	if len(ct.dirty) > 0 {
+		sys |= colpart.SysPKs
+	}
 	end := int(g.sp.StartRow + g.sp.RowCount)
 	for start := int(g.sp.StartRow); start < end; start += colpart.MaxBatchRows {
 		n := min(colpart.MaxBatchRows, end-start)
-		if err := reader.Read(&c.batch, start, n, c.ids); err != nil {
+		if err := reader.Read(&c.batch, start, n, c.ids, sys); err != nil {
 			return err
 		}
 		b := &c.batch
 		c.cb.bind(ct, b)
 		for i := range b.Len {
 			rid := b.RowIDs[i]
-			if !fileBM.Contains(rid) || ct.dirty[string(b.PKs.At(i))] {
+			if !fileBM.Contains(rid) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
+				continue
+			}
+			if v, ok := c.cb.Vec(sel.cols[0].spec.colPos); ok && sel.rawSkips(v, i) {
 				continue
 			}
 			vals := make([][]byte, len(sel.cols))

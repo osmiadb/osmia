@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,6 +46,11 @@ type pageTestTxn struct {
 	// reads of ranges visit, by their kind, when it is not nil.
 	points map[keys.Kind]int
 	ranged map[keys.Kind]int
+	// sorted holds the keys of keys in their order, or nil before a read of
+	// a range builds it. A write of a new key or a delete through the
+	// methods drops it, and a read builds it again when keys has another
+	// number of keys, as a test that adds a key to keys makes it.
+	sorted []string
 }
 
 func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
@@ -67,12 +73,16 @@ func (m *pageTestTxn) Lookup(key []byte) ([]byte, bool, error) {
 	return v, ok, nil
 }
 func (m *pageTestTxn) Put(key, value []byte) {
+	if _, ok := m.keys[string(key)]; !ok {
+		m.sorted = nil
+	}
 	m.keys[string(key)] = bytes.Clone(value)
 }
 func (m *pageTestTxn) PutOnCommit(key, placeholder []byte, _ func(time.Time) ([]byte, error)) {
 	m.Put(key, placeholder)
 }
 func (m *pageTestTxn) Delete(key []byte) {
+	m.sorted = nil
 	delete(m.keys, string(key))
 }
 func (m *pageTestTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value) }
@@ -84,6 +94,7 @@ func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 	return false
 }
 func (m *pageTestTxn) DeleteRange(lower, upper []byte) {
+	m.sorted = nil
 	for k := range m.keys {
 		if k >= string(lower) && (upper == nil || k < string(upper)) {
 			delete(m.keys, k)
@@ -97,14 +108,7 @@ func (m *pageTestTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn 
 	return m.LookupRangeReverse(lower, upper, fn)
 }
 func (m *pageTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
-	var in []string
-	for k := range m.keys {
-		if k >= string(lower) && (upper == nil || k < string(upper)) {
-			in = append(in, k)
-		}
-	}
-	slices.Sort(in)
-	for _, k := range in {
+	for _, k := range m.inRange(lower, upper) {
 		m.countRanged(k)
 		if err := fn([]byte(k), m.keys[k]); err != nil {
 			return err
@@ -113,13 +117,7 @@ func (m *pageTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte
 	return nil
 }
 func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
-	var in []string
-	for k := range m.keys {
-		if k >= string(lower) && (upper == nil || k < string(upper)) {
-			in = append(in, k)
-		}
-	}
-	slices.Sort(in)
+	in := m.inRange(lower, upper)
 	for i := len(in) - 1; i >= 0; i-- {
 		k := in[i]
 		m.countRanged(k)
@@ -128,6 +126,20 @@ func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value
 		}
 	}
 	return nil
+}
+
+// inRange returns the keys of m from lower up to upper, in their order.
+// The caller does not change the slice.
+func (m *pageTestTxn) inRange(lower, upper []byte) []string {
+	if len(m.sorted) != len(m.keys) {
+		m.sorted = slices.Sorted(maps.Keys(m.keys))
+	}
+	from, _ := slices.BinarySearch(m.sorted, string(lower))
+	to := len(m.sorted)
+	if upper != nil {
+		to, _ = slices.BinarySearch(m.sorted, string(upper))
+	}
+	return m.sorted[from:max(from, to)]
 }
 
 // countRanged counts the key k in ranged, when it is not nil.
@@ -197,7 +209,7 @@ func (m *pageTestTxn) SetBitmapBit(chunkKey []byte, offset uint16) error {
 		}
 	}
 	ch.Set(offset)
-	m.keys[string(chunkKey)] = ch.Encode()
+	m.Put(chunkKey, ch.Encode())
 	return nil
 }
 func (m *pageTestTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
@@ -211,9 +223,9 @@ func (m *pageTestTxn) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 	}
 	ch.Clear(offset)
 	if ch.IsEmpty() {
-		delete(m.keys, string(chunkKey))
+		m.Delete(chunkKey)
 	} else {
-		m.keys[string(chunkKey)] = ch.Encode()
+		m.Put(chunkKey, ch.Encode())
 	}
 	return nil
 }
@@ -236,6 +248,7 @@ func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }
 func (m *pageTestTxn) Time() time.Time                 { return m.now }
 func (m *pageTestTxn) Catalog() catalog.Reader         { return m.cat }
 func (m *pageTestTxn) Cursor() (txn.ReadCursor, error) { return &pageTestCursor{m: m}, nil }
+func (m *pageTestTxn) RemainingReadRecord() int64      { return account.ReadRecordMax }
 
 type pageTestCursor struct {
 	m *pageTestTxn

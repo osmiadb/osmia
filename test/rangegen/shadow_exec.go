@@ -1093,6 +1093,65 @@ func execScanWithFilter(db *ShadowDB, ten string, sp *ScanPlan, where *Expr, out
 	return nil, nil
 }
 
+// shadowWideLeaf mirrors bitmapEvaluator.wideLeaf: a range of a scalar
+// single-column bitmap index.
+func shadowWideLeaf(n *BMNode) bool {
+	return (n.Kind == ExprRange || n.Kind == ExprBetween) && !n.IsPK && n.Unique == nil && !n.AllRows && !n.Index.IsArray
+}
+
+// rangeBounds returns the bounds of the range leaf n.
+func rangeBounds(n *BMNode) []RangeBound {
+	if n.MergedBounds != nil {
+		return n.MergedBounds
+	}
+	return n.Leaf.Bounds
+}
+
+// rangeHasNullBound reports whether a bound of the range leaf n is NULL,
+// which makes it UNKNOWN on every row.
+func rangeHasNullBound(n *BMNode, outerRow []Value) bool {
+	return slices.ContainsFunc(rangeBounds(n), func(b RangeBound) bool { return b.Op.Eval(outerRow).Null })
+}
+
+// shadowRangeBounds returns the bounds of the values that the range leaf n
+// matches, and whether it matches none: a NULL bound, a bound past the
+// values of the column, or bounds that cross.
+func shadowRangeBounds(n *BMNode, outerRow []Value) (lo *Value, loIncl bool, hi *Value, hiIncl bool, empty bool) {
+	loIncl, hiIncl = true, true
+	for _, b := range rangeBounds(n) {
+		bv := b.Op.Eval(outerRow)
+		if bv.Null {
+			return nil, false, nil, false, true
+		}
+		nb, nIncl, ok, past := NormalizeDecimalBound(bv, !b.Lower, b.Inclusive)
+		if past {
+			empty = true
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if b.Lower {
+			if lo == nil || Compare(nb, *lo) > 0 || (Compare(nb, *lo) == 0 && !nIncl) {
+				vv := nb
+				lo, loIncl = &vv, nIncl
+			}
+		} else {
+			if hi == nil || Compare(nb, *hi) < 0 || (Compare(nb, *hi) == 0 && !nIncl) {
+				vv := nb
+				hi, hiIncl = &vv, nIncl
+			}
+		}
+	}
+	if !empty && lo != nil && hi != nil {
+		c := Compare(*lo, *hi)
+		if c > 0 || (c == 0 && (!loIncl || !hiIncl)) {
+			empty = true
+		}
+	}
+	return lo, loIncl, hi, hiIncl, empty
+}
+
 // evalShadowBitmap mirrors access/bitmap_eval.go exactly, returning sorted
 // matching RowIDs and recording every 0x00 / complementary / row_id_map read.
 func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, outerRow []Value, dynSets map[*Expr]*DynInSet, rec *readRecorder) []uint64 {
@@ -1225,6 +1284,70 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 	}
 
 	var eval func(n *BMNode, needTrue, needFalse bool) (tSet, fSet map[uint64]bool)
+	// evalAndTrue mirrors bitmapEvaluator.evalAndTrue: the TRUE rows of the
+	// AND of children, from the children that are not wide leaves first,
+	// until their AND has no row, and then from the wide leaves: through
+	// their 0x01 entries for the rows so far when those are few, and through
+	// their 0x00 entries otherwise.
+	evalAndTrue := func(children []*BMNode) map[uint64]bool {
+		var narrow, wide []*BMNode
+		for _, ch := range children {
+			if shadowWideLeaf(ch) {
+				wide = append(wide, ch)
+			} else {
+				narrow = append(narrow, ch)
+			}
+		}
+		var acc map[uint64]bool
+		fold := func(ch *BMNode) {
+			nt, _ := eval(ch, true, false)
+			if acc == nil {
+				acc = nt
+				return
+			}
+			for id := range acc {
+				if !nt[id] {
+					delete(acc, id)
+				}
+			}
+		}
+		for _, ch := range narrow {
+			if fold(ch); len(acc) == 0 {
+				return map[uint64]bool{}
+			}
+		}
+		reverse := false
+		if acc != nil && len(wide) > 0 {
+			used := int(ts.NextRowID) - 1
+			reverse = len(acc) <= smallCandidateLimit() || used > 0 && len(acc) <= (used-1)/sparseOrderDenom
+		}
+		for _, ch := range wide {
+			if !reverse {
+				fold(ch)
+			} else {
+				lo, loIncl, hi, hiIncl, empty := shadowRangeBounds(ch, outerRow)
+				if !empty && rec != nil {
+					rows := map[uint64]bool{}
+					for id := range acc {
+						rows[id] = true
+					}
+					rec.add(ReadSpan{Source: bmIndexSource(sp, ch.Index.Name), Tenant: ten, Table: t.Name, Kind: SpanBitmapRevSet, IndexName: ch.Index.Name, RowIDs: rows})
+				}
+				for _, r := range ts.Rows {
+					if v := r.Values[ch.Index.Col]; acc[r.RowID] && (empty || v.Null || !withinBounds(v, lo, loIncl, hi, hiIncl)) {
+						delete(acc, r.RowID)
+					}
+				}
+			}
+			if len(acc) == 0 {
+				break
+			}
+		}
+		if acc == nil {
+			acc = map[uint64]bool{}
+		}
+		return acc
+	}
 	eval = func(n *BMNode, needTrue, needFalse bool) (map[uint64]bool, map[uint64]bool) {
 		if n.AllRows {
 			live := allLive(bmRowSource(sp))
@@ -1243,6 +1366,9 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			ct, cf := eval(n.Children[0], needFalse, needTrue)
 			return cf, ct
 		case ExprAnd:
+			if needTrue && !needFalse {
+				return evalAndTrue(n.Children), nil
+			}
 			tAcc, fAcc := eval(n.Children[0], needTrue, needFalse)
 			for _, ch := range n.Children[1:] {
 				nt, nf := eval(ch, needTrue, needFalse)
@@ -1549,45 +1675,9 @@ func evalShadowBitmap(db *ShadowDB, ten string, sp *ScanPlan, root *BMNode, oute
 			return tsSet, fs
 
 		case ExprRange, ExprBetween:
-			bounds := n.MergedBounds
-			if bounds == nil {
-				bounds = n.Leaf.Bounds
-			}
-			var lo *Value
-			loIncl := true
-			var hi *Value
-			hiIncl := true
-			empty := false
-			for _, b := range bounds {
-				bv := b.Op.Eval(outerRow)
-				if bv.Null {
-					return map[uint64]bool{}, map[uint64]bool{}
-				}
-				nb, nIncl, ok, past := NormalizeDecimalBound(bv, !b.Lower, b.Inclusive)
-				if past {
-					empty = true
-					continue
-				}
-				if !ok {
-					continue
-				}
-				if b.Lower {
-					if lo == nil || Compare(nb, *lo) > 0 || (Compare(nb, *lo) == 0 && !nIncl) {
-						vv := nb
-						lo, loIncl = &vv, nIncl
-					}
-				} else {
-					if hi == nil || Compare(nb, *hi) < 0 || (Compare(nb, *hi) == 0 && !nIncl) {
-						vv := nb
-						hi, hiIncl = &vv, nIncl
-					}
-				}
-			}
-			if !empty && lo != nil && hi != nil {
-				c := Compare(*lo, *hi)
-				if c > 0 || (c == 0 && (!loIncl || !hiIncl)) {
-					empty = true
-				}
+			lo, loIncl, hi, hiIncl, empty := shadowRangeBounds(n, outerRow)
+			if empty && rangeHasNullBound(n, outerRow) {
+				return map[uint64]bool{}, map[uint64]bool{}
 			}
 			if empty {
 				var fs map[uint64]bool

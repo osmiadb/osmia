@@ -84,7 +84,9 @@ type probeReader struct {
 
 func (probeReader) Rows() int { return 1 }
 
-func (r probeReader) Read(*colpart.ColBatch, int, int, []uint64) error { return r.probe() }
+func (r probeReader) Read(*colpart.ColBatch, int, int, []uint64, colpart.Sys) error {
+	return r.probe()
+}
 
 // The read of the values of a Row Group of a shard holds the read lock of
 // the snapshot: another decode of the snapshot can run at the same time,
@@ -107,7 +109,7 @@ func TestADecodeOfAShardSharesTheLockOfTheSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Read(&colpart.ColBatch{}, 0, 1, nil); err != nil {
+	if err := r.Read(&colpart.ColBatch{}, 0, 1, nil, colpart.SysAll); err != nil {
 		t.Error(err)
 	}
 	if first := sn.columnar(); sn.columnar() != first {
@@ -124,7 +126,7 @@ func TestADecodeOfAShardSharesTheLockOfTheSnapshot(t *testing.T) {
 	}
 	closed := errors.New("the snapshot closed")
 	sn.closeView(closed)
-	if err := r.Read(&colpart.ColBatch{}, 0, 1, nil); !errors.Is(err, closed) {
+	if err := r.Read(&colpart.ColBatch{}, 0, 1, nil, colpart.SysAll); !errors.Is(err, closed) {
 		t.Errorf("a decode after the close gives %v, want %v", err, closed)
 	}
 }

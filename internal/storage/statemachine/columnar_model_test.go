@@ -1679,7 +1679,7 @@ func (q *smQuery) files(v *statemachine.View, t *smTable) ([]smOut, error) {
 				end := int(span.StartRow + span.RowCount)
 				for start := int(span.StartRow); start < end; start += colpart.MaxBatchRows {
 					n := min(colpart.MaxBatchRows, end-start)
-					if err := rr.Read(&b, start, n, ids); err != nil {
+					if err := rr.Read(&b, start, n, ids, colpart.SysAll); err != nil {
 						return nil, err
 					}
 					for i := range n {

@@ -418,7 +418,7 @@ func readFiles(t *testing.T, v *statemachine.View) []projRow {
 			tenants := p.Tenants(rg)
 			for start := 0; start < r.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, r.Rows()-start)
-				if err := r.Read(&b, start, n, []uint64{1}); err != nil {
+				if err := r.Read(&b, start, n, []uint64{1}, colpart.SysAll); err != nil {
 					t.Fatal(err)
 				}
 				for i := range n {

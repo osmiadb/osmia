@@ -211,21 +211,23 @@ type rowGroupReader struct {
 // Rows returns the number of the rows of the Row Group.
 func (r *rowGroupReader) Rows() int { return r.p.rgs[r.rg].rows }
 
-// Read resets dst, and fills it with n rows from the row start: their Row
-// IDs, their primary keys, their sizes in the KV Store, and the values of
-// the columns cols. It drops each Vec of dst that cols does not name. A
+// Read resets dst, and fills it with n rows from the row start: the system
+// values sys of each, and the values of the columns cols. It reads no chunk
+// of a system value that sys does not name, and no chunk of the Row IDs
+// when the rows of each tenant of the batch have consecutive Row IDs, which
+// their TenantSpan gives. It drops each Vec of dst that cols does not name. A
 // column of cols that the file does not hold gets a Vec of KindInvalid. It
 // reads each chunk through the ChunkCache of the Store. When a chunk does
 // not have a matching checksum or is not whole, it calls the OnCorrupt
 // function of the Store, and fails with dst reset.
-func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
+func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
 	rows := r.Rows()
 	if start < 0 || n < 0 || n > colpart.MaxBatchRows || start > rows-n {
 		return fmt.Errorf("read %d rows from the row %d of a Row Group of %d rows: at most %d rows of the Row Group", n, start, rows, colpart.MaxBatchRows)
 	}
 	dst.Cols = slices.DeleteFunc(dst.Cols, func(v *colpart.Vec) bool { return !slices.Contains(cols, v.ID) })
 	dst.Reset()
-	if err := r.read(dst, start, n, cols); err != nil {
+	if err := r.read(dst, start, n, cols, sys); err != nil {
 		dst.Reset()
 		return err
 	}
@@ -233,23 +235,32 @@ func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64
 }
 
 // read fills the reset dst for Read.
-func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
-	b, err := r.p.load(r.rg, sysRowID, true)
-	if err != nil {
-		return err
+func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
+	var (
+		b   *block
+		err error
+	)
+	if sys&colpart.SysRowIDs != 0 && !r.consecutiveRowIDs(dst, start, n) {
+		if b, err = r.p.load(r.rg, sysRowID, true); err != nil {
+			return err
+		}
+		dst.RowIDs = append(dst.RowIDs, b.u64[start:start+n]...)
 	}
-	dst.RowIDs = append(dst.RowIDs, b.u64[start:start+n]...)
-	if b, err = r.p.load(r.rg, sysPK, true); err != nil {
-		return err
+	if sys&colpart.SysPKs != 0 {
+		if b, err = r.p.load(r.rg, sysPK, true); err != nil {
+			return err
+		}
+		for i := start; i < start+n; i++ {
+			dst.PKs.Append(b.str(i))
+		}
 	}
-	for i := start; i < start+n; i++ {
-		dst.PKs.Append(b.str(i))
-	}
-	if b, err = r.p.load(r.rg, sysKVBytes, true); err != nil {
-		return err
-	}
-	for _, v := range b.u64[start : start+n] {
-		dst.KVBytes = append(dst.KVBytes, uint32(v))
+	if sys&colpart.SysKVBytes != 0 {
+		if b, err = r.p.load(r.rg, sysKVBytes, true); err != nil {
+			return err
+		}
+		for _, v := range b.u64[start : start+n] {
+			dst.KVBytes = append(dst.KVBytes, uint32(v))
+		}
 	}
 	for _, id := range cols {
 		ci, ok := r.p.column(id)
@@ -265,6 +276,32 @@ func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []uint64
 	dst.Len = n
 	dst.SelectAll()
 	return nil
+}
+
+// consecutiveRowIDs fills dst with the Row IDs of the rows from start, n of
+// them, from the TenantSpans of the Row Group, and reports whether it could:
+// the rows of a span whose Row IDs from MinRowID to MaxRowID are as many as
+// its rows have each Row ID of that range, in increasing order.
+func (r *rowGroupReader) consecutiveRowIDs(dst *colpart.ColBatch, start, n int) bool {
+	end := start + n
+	for _, s := range r.p.rgs[r.rg].spans {
+		lo, hi := int(s.StartRow), int(s.StartRow)+int(s.RowCount)
+		if hi <= start || lo >= end {
+			continue
+		}
+		if s.RowCount == 0 || s.MaxRowID-s.MinRowID != uint64(s.RowCount-1) {
+			dst.RowIDs = dst.RowIDs[:0]
+			return false
+		}
+		for i := max(lo, start); i < min(hi, end); i++ {
+			dst.RowIDs = append(dst.RowIDs, s.MinRowID+uint64(i-lo))
+		}
+	}
+	if len(dst.RowIDs) != n {
+		dst.RowIDs = dst.RowIDs[:0]
+		return false
+	}
+	return true
 }
 
 // fillVec appends the values of the rows from start, n of them, of b to v.

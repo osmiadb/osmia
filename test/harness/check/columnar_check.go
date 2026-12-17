@@ -516,7 +516,7 @@ func readTableParts(v *statemachine.View, def *catalog.Table) ([]filePart, error
 			}
 			for start := 0; start < rd.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, rd.Rows()-start)
-				if err := rd.Read(&b, start, n, ids); err != nil {
+				if err := rd.Read(&b, start, n, ids, colpart.SysAll); err != nil {
 					return nil, err
 				}
 				if rg == 0 && start == 0 {

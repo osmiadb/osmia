@@ -185,6 +185,9 @@ type phaseWalk struct {
 	occUpper       []byte // forward stop bound (exclusive)
 	occLower       []byte // reverse stop bound (inclusive)
 	lastTouchedKey []byte
+	// lastEnc is the encoded value of <col> of the last entry that the walk
+	// read.
+	lastEnc []byte
 }
 
 // forward walks the 0x00 entries of <col> phase by phase, and passes the rows
@@ -194,6 +197,9 @@ func (s *orderScan) forward() error {
 		stopped, err := s.walkPhase(phase)
 		if err != nil {
 			return err
+		}
+		if s.rest != nil {
+			return s.topK(s.rest, nil)
 		}
 		if stopped {
 			return errPageStop
@@ -219,18 +225,22 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 		if err != nil {
 			return err
 		}
-		if s.mode == PageLookahead {
-			return s.lookaheadChunk(w, key, val, encVal, chunkID)
-		}
 		if cur != nil && !bytes.Equal(cur.encVal, encVal) {
 			g := cur
 			cur = nil
 			if err := s.process(g); err != nil {
 				return err
 			}
-			if s.mode == PageLookahead {
-				return s.lookaheadChunk(w, key, val, encVal, chunkID)
+		}
+		if w.lastEnc != nil && !bytes.Equal(w.lastEnc, encVal) {
+			if err := s.pivot(w); err != nil {
+				return err
 			}
+		}
+		w.lastEnc = encVal
+		s.probed++
+		if s.mode == PageLookahead {
+			return s.lookaheadChunk(w, key, val, encVal, chunkID)
 		}
 		if cur == nil {
 			cur = &orderGroup{w: w, s: s, encVal: encVal, orderVal: orderVal, isNull: phase.isNull, bm: bitmap.NewRoaring(), scope: s.acct.Scope()}
@@ -250,10 +260,13 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 		err = s.tx.LookupRange(phase.span.Start, phase.span.End, visit)
 	}
 	switch {
-	case errors.Is(err, errPageStop):
+	case errors.Is(err, errPageStop), errors.Is(err, errPivot):
 		stopped = true
 	case err != nil:
 		return false, err
+	}
+	if s.rest != nil {
+		return true, s.recordPhase(w, true)
 	}
 	if !stopped && phase.isNull && cur == nil && s.extraNullBM != nil {
 		if s.mode == PageLookahead {
@@ -283,10 +296,20 @@ func (s *orderScan) walkPhase(phase bitmapPagePhase) (stopped bool, err error) {
 // whole span, or, when the walk stopped, the part of it up to the last value
 // that the walk used.
 func (s *orderScan) recordPhase(w *phaseWalk, stopped bool) error {
-	phase := w.phase
 	if !stopped {
-		return s.tx.RecordReadRange(s.opts.OrderSource, phase.span.Start, phase.span.End)
+		return s.tx.RecordReadRange(s.opts.OrderSource, w.phase.span.Start, w.phase.span.End)
 	}
+	if lower, upper, ok := w.stoppedSpan(); ok {
+		return s.tx.RecordReadRange(s.opts.OrderSource, lower, upper)
+	}
+	return nil
+}
+
+// stoppedSpan returns the part of the span of the phase of w that a walk
+// that stopped records: the part up to the last value that the walk used.
+// ok is false when the walk records no part.
+func (w *phaseWalk) stoppedSpan() (lower, upper []byte, ok bool) {
+	phase := w.phase
 	if !phase.reverse {
 		end := w.occUpper
 		if w.lastTouchedKey != nil {
@@ -296,30 +319,30 @@ func (s *orderScan) recordPhase(w *phaseWalk, stopped bool) error {
 			}
 		}
 		if end == nil {
-			return nil
+			return nil, nil, false
 		}
 		if phase.span.End != nil && bytes.Compare(end, phase.span.End) > 0 {
 			end = phase.span.End
 		}
 		if bytes.Compare(phase.span.Start, end) < 0 {
-			return s.tx.RecordReadRange(s.opts.OrderSource, phase.span.Start, end)
+			return phase.span.Start, end, true
 		}
-		return nil
+		return nil, nil, false
 	}
 	start := w.occLower
 	if w.lastTouchedKey != nil && (start == nil || bytes.Compare(w.lastTouchedKey, start) < 0) {
 		start = w.lastTouchedKey
 	}
 	if start == nil {
-		return nil
+		return nil, nil, false
 	}
 	if bytes.Compare(start, phase.span.Start) < 0 {
 		start = phase.span.Start
 	}
 	if bytes.Compare(start, phase.span.End) < 0 {
-		return s.tx.RecordReadRange(s.opts.OrderSource, start, phase.span.End)
+		return start, phase.span.End, true
 	}
-	return nil
+	return nil, nil, false
 }
 
 // mark extends the span of the phase of w that the walk records to the value
@@ -359,6 +382,9 @@ func (s *orderScan) lookaheadChunk(w *phaseWalk, key, val []byte, encVal []byte,
 		g.Add(rid)
 		return true
 	})
+	if err := s.walk(g); err != nil {
+		return err
+	}
 	found, err := s.anyMatch(g, encVal)
 	if err != nil || !found {
 		return err

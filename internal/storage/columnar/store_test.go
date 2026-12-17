@@ -284,7 +284,7 @@ func readTable(t *testing.T, snap colpart.Snapshot, table uint64, ids []uint64) 
 			}
 			for start := 0; start < rr.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, rr.Rows()-start)
-				if err := rr.Read(&b, start, n, ids); err != nil {
+				if err := rr.Read(&b, start, n, ids, colpart.SysAll); err != nil {
 					t.Fatalf("Read: %v", err)
 				}
 				if b.Len != n || len(b.Sel) != n {
@@ -799,7 +799,7 @@ func TestReadEvolvesTheSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b colpart.ColBatch
-	if err := rr.Read(&b, 0, 100, []uint64{5, 42}); err != nil {
+	if err := rr.Read(&b, 0, 100, []uint64{5, 42}, colpart.SysAll); err != nil {
 		t.Fatal(err)
 	}
 	if v := vecOf(&b, 42); v == nil || v.Kind != colpart.KindInvalid || v.Len() != 0 {
@@ -818,7 +818,7 @@ func TestReadEvolvesTheSchema(t *testing.T) {
 		t.Error("a read of the columns 5 and 42 gave the column 2")
 	}
 	for _, bad := range [][2]int{{-1, 1}, {0, colpart.MaxBatchRows + 1}, {90, 11}} {
-		if err := rr.Read(&b, bad[0], bad[1], nil); err == nil {
+		if err := rr.Read(&b, bad[0], bad[1], nil, colpart.SysAll); err == nil {
 			t.Errorf("Read of %d rows from %d of a Row Group of 100 rows did not fail", bad[1], bad[0])
 		}
 	}
@@ -995,7 +995,7 @@ func readAllErr(snap colpart.Snapshot, table uint64, ids []uint64) error {
 			if err != nil {
 				return err
 			}
-			if err := rr.Read(&b, 0, min(rr.Rows(), colpart.MaxBatchRows), ids); err != nil {
+			if err := rr.Read(&b, 0, min(rr.Rows(), colpart.MaxBatchRows), ids, colpart.SysAll); err != nil {
 				return err
 			}
 		}
@@ -1405,7 +1405,7 @@ func TestAFailedCloseForAnotherStoreReachesOnCorrupt(t *testing.T) {
 			return err
 		}
 		var batch colpart.ColBatch
-		return rg.Read(&batch, 0, 1, []uint64{1})
+		return rg.Read(&batch, 0, 1, []uint64{1}, colpart.SysAll)
 	}
 	if err := read(a); err != nil {
 		t.Fatal(err)

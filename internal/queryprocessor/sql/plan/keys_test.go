@@ -302,7 +302,13 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		{"a = 1", "b DESC", false, true},
 		{"TRUE", "a DESC, b DESC", false, true},
 		{"TRUE", "a DESC", false, true},
-		{"TRUE", "a DESC, b", true, false},
+		// The UNIQUE constraint uq_a of a, which is not Nullable, orders
+		// the rows by a alone.
+		{"TRUE", "a DESC, b", false, false},
+		// The order of uq_a takes only columns after the columns of uq_a,
+		// so an expression after them needs a Sort.
+		{"TRUE", "a DESC, g + 1", true, false},
+		{"c = 1", "a DESC, g + 1", true, false},
 		{"a < 5", "a DESC, b DESC", false, true},
 		{"c = 1", "a DESC, b DESC", false, true},
 		{"c > 1", "c DESC, a DESC, b DESC", false, true},
@@ -323,7 +329,7 @@ func TestAQueryLeavesOutTheSortWhenItsScanGivesTheOrder(t *testing.T) {
 		{"f = 1", "a, b", false, false},
 		{"f = 1", "a DESC, b DESC", false, false},
 		{"f = 1", "a DESC", false, false},
-		{"f = 1", "a ASC, b DESC", true, false},
+		{"f = 1", "a ASC, b DESC", false, false},
 		// Priority 3 ORDER BY-only bitmap scan skips Sort for <col> or <col>, <pk...>.
 		{"TRUE", "d", false, false},
 		{"TRUE", "d DESC NULLS LAST", false, false},
@@ -416,7 +422,8 @@ func TestPaginatedKeyOrderDetection(t *testing.T) {
 		{tbl, "SELECT a FROM t ORDER BY a, b", ForwardKeyOrder},
 		{tbl, "SELECT a FROM t ORDER BY a DESC, b DESC", ReverseKeyOrder},
 		{tbl, "SELECT a FROM t ORDER BY a DESC", ReverseKeyOrder}, // PK auto-completes b DESC
-		{tbl, "SELECT a FROM t ORDER BY a ASC, b DESC", NoKeyOrder},
+		// The UNIQUE constraint uq_a of a orders the rows by a alone.
+		{tbl, "SELECT a FROM t ORDER BY a ASC, b DESC", ForwardKeyOrder},
 		{tbl, "SELECT a FROM t WHERE a = 1 ORDER BY b", ForwardKeyOrder},
 		{tbl, "SELECT a FROM t WHERE a = 1 ORDER BY b DESC", ReverseKeyOrder},
 		// Unique key uq_c(c) with PK (a, b) auto-completed.

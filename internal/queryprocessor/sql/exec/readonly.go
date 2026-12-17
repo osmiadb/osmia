@@ -31,6 +31,7 @@ type ReadView interface {
 	RecordReadRange(src catalog.ReadSource, lower, upper []byte) error
 	RecordReadKey(src catalog.ReadSource, key []byte) error
 	RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID uint64, kt keyspace.Tenant, rows *bitmap.RoaringBitmap) error
+	RemainingReadRecord() int64
 	StreamEvent(key []byte, pos uint64) ([]byte, error)
 	StreamEventAt(streamID logentry.StreamID, key []byte, pos uint64) ([]byte, error)
 	Cursor() (txn.ReadCursor, error)

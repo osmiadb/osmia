@@ -3,6 +3,7 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -432,6 +433,9 @@ func (q *queryRead) RecordReadKey(catalog.ReadSource, []byte) error { return nil
 func (q *queryRead) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
+
+// RemainingReadRecord has no limit because a query records no read.
+func (q *queryRead) RemainingReadRecord() int64 { return math.MaxInt64 }
 
 // Scan calls fn with each key from lower up to upper and its value. It reads
 // the keys in chunks, and calls fn for the keys of a chunk after it has

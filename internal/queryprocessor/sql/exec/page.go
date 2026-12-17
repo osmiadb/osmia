@@ -166,21 +166,22 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						}
 					}
 					localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
-					pkRange, pkEmpty, localWhere := splitTopLevelPKRange(localWhere)
-					if pkEmpty {
+					rng := access.Range{Key: bp.OrderKey}
+					keyRange, keyEmpty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
+					if keyEmpty {
 						return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
 					}
-					rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
-					if pkRange != nil {
-						rng = *pkRange
+					if keyRange != nil {
+						rng = *keyRange
 					}
+					localWhere = rest
 					var boundary *access.PageBoundary
 					canKeyOrder := true
 					if hasTok {
 						boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
 					}
 					if canKeyOrder {
-						return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, bp.PKSource, localWhere, lazyLinks, boundary, page), hasTok, tok, page, env, out)
+						return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, bp.OrderSource, localWhere, lazyLinks, boundary, page, bp.OrderKey.Kind == catalog.UniqueKeyKind), hasTok, tok, page, env, out)
 					}
 				}
 			} else if len(bp.OrderBy) >= 1 {
@@ -212,7 +213,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 				boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
 			}
 			if canKeyOrder {
-				return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, pp.Scan, nil, nil, boundary, page), hasTok, tok, page, env, out)
+				return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, pp.Scan, nil, nil, boundary, page, false), hasTok, tok, page, env, out)
 			}
 		}
 	}
@@ -226,15 +227,17 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 type pageScan func(reverse bool, fn pageRowFunc) (access.PageScanResult, error)
 
 // tablePageScan returns the pageScan of the range rng of the table of pp,
-// through the source src, from boundary.
-func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest) pageScan {
+// through the source src, from boundary. nonNullKey passes over the entries
+// of a UNIQUE constraint that hold NULL, which no row of the page holds.
+func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest, nonNullKey bool) pageScan {
 	return func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts := access.PageScanOptions{
-			Reverse:   reverse,
-			Boundary:  boundary,
-			Where:     where,
-			LazyLinks: lazyLinks,
-			ScanLimit: page.ScanLimit,
+			Reverse:    reverse,
+			Boundary:   boundary,
+			Where:      where,
+			LazyLinks:  lazyLinks,
+			ScanLimit:  page.ScanLimit,
+			NonNullKey: nonNullKey,
 		}
 		return access.ScanPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
 	}

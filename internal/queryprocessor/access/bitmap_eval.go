@@ -456,6 +456,9 @@ func (ev *bitmapEvaluator) evalAnd(children []*BitmapExpr, needTrue, needFalse b
 	if len(children) == 0 {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapAnd: no children")
 	}
+	if needTrue && !needFalse {
+		return ev.evalAndTrue(children)
+	}
 	acc, err := ev.eval(children[0], needTrue, needFalse)
 	if err != nil {
 		return bitmapEvalPair{}, err
@@ -492,6 +495,188 @@ func (ev *bitmapEvaluator) evalAnd(children []*BitmapExpr, needTrue, needFalse b
 		}
 	}
 	return acc, nil
+}
+
+// evalAndTrue evaluates the TRUE rows of the AND of children in two phases.
+// It evaluates first each child that is not a wide leaf, and stops as soon
+// as their AND has no row. It then narrows their rows by each wide leaf: by
+// the 0x01 entries of the index of the leaf for those rows, with a reverse
+// bitmap read of them, when narrowReverse says so, and by its 0x00 entries
+// otherwise. A wide leaf is a range of a scalar index, whose 0x00 entries
+// can hold most rows of the table.
+func (ev *bitmapEvaluator) evalAndTrue(children []*BitmapExpr) (bitmapEvalPair, error) {
+	var narrow, wide []*BitmapExpr
+	for _, ch := range children {
+		if ev.wideLeaf(ch) {
+			wide = append(wide, ch)
+		} else {
+			narrow = append(narrow, ch)
+		}
+	}
+	var acc *trackedBitmap
+	fold := func(e *BitmapExpr) error {
+		next, err := ev.eval(e, true, false)
+		if err != nil {
+			return err
+		}
+		if acc == nil {
+			acc = next.trueBM
+			return nil
+		}
+		acc.bm.And(next.trueBM.bm)
+		next.trueBM.release()
+		return acc.sync()
+	}
+	for _, ch := range narrow {
+		if err := fold(ch); err != nil {
+			acc.release()
+			return bitmapEvalPair{}, err
+		}
+		if acc.bm.IsEmpty() {
+			return bitmapEvalPair{trueBM: acc}, nil
+		}
+	}
+	reverse := false
+	if acc != nil {
+		var err error
+		if reverse, err = ev.narrowReverse(acc.bm, wide); err != nil {
+			acc.release()
+			return bitmapEvalPair{}, err
+		}
+	}
+	for _, ch := range wide {
+		var err error
+		if reverse {
+			err = ev.narrowByReverse(acc, ch)
+		} else {
+			err = fold(ch)
+		}
+		if err != nil {
+			acc.release()
+			return bitmapEvalPair{}, err
+		}
+		if acc.bm.IsEmpty() {
+			break
+		}
+	}
+	return bitmapEvalPair{trueBM: acc}, nil
+}
+
+// wideLeaf reports whether e is a wide leaf of an AND: a range of a scalar
+// index.
+func (ev *bitmapEvaluator) wideLeaf(e *BitmapExpr) bool {
+	if e.Kind != scanplan.BitmapRange {
+		return false
+	}
+	spec, err := ev.specOf(e.IndexID)
+	return err == nil && !spec.isArray
+}
+
+// narrowReverse reports whether the AND narrows the rows bm by the wide
+// leaves wide through their 0x01 entries: bm has at most
+// SmallCandidateLimit rows, or fewer than one in SparseOrderDenom of the
+// row IDs that the tenant has used, and the record of the reverse bitmap
+// reads of bm fits what the transaction can still record. The choice
+// depends only on the state of the transaction, so each replica makes the
+// same.
+func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []*BitmapExpr) (bool, error) {
+	if len(wide) == 0 {
+		return false, nil
+	}
+	if n := bm.Cardinality(); n > SmallCandidateLimit() {
+		key, err := keyspace.RowIdCounterKey(uint64(ev.t.Def.ID), ev.kt)
+		if err != nil {
+			return false, err
+		}
+		value, found, err := ev.tx.Lookup(key)
+		if err != nil || !found {
+			return false, err
+		}
+		used, err := DecodeRowIDCounter(value)
+		if err != nil || used == 0 || n > (used-1)/SparseOrderDenom {
+			return false, err
+		}
+	}
+	enc := bm.Clone()
+	enc.RunOptimize()
+	var size int64
+	for _, e := range wide {
+		prefix, err := keyspace.BitmapReversePrefix(uint64(ev.t.Def.ID), uint64(e.IndexID), ev.kt)
+		if err != nil {
+			return false, err
+		}
+		size += account.ReverseBitmapReadSize(prefix, enc.EncodedLen())
+	}
+	return size <= ev.tx.RemainingReadRecord(), nil
+}
+
+// narrowByReverse keeps the rows of acc that the range e matches, from
+// the values of the index of e that their 0x01 entries hold. It records the
+// read of those entries as a reverse bitmap read of the rows, and counts
+// the bytes of each entry that it reads, which each replica has alike.
+func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e *BitmapExpr) (err error) {
+	spec, err := ev.specOf(e.IndexID)
+	if err != nil {
+		return err
+	}
+	span, empty := keyspace.Span{}, rangeHasNull(e)
+	if !empty {
+		if span, empty, err = ev.rangeSpan(spec, e); err != nil {
+			return err
+		}
+	}
+	if empty {
+		acc.bm = bitmap.NewRoaring()
+		return acc.sync()
+	}
+	prefix, err := keyspace.IndexEntryPrefix(uint64(ev.t.Def.ID), spec.id, ev.kt)
+	if err != nil {
+		return err
+	}
+	prefix = append(prefix, 0x00) // the mark of a forward entry
+	keep := func(enc []byte) bool {
+		if bytes.Equal(enc, bitmapNullEncoded) {
+			return false
+		}
+		key := append(slices.Clip(prefix), enc...)
+		return bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0
+	}
+	if err := ev.tx.RecordReadReverseBitmap(e.Source, uint64(ev.t.Def.ID), spec.id, ev.kt, acc.bm); err != nil {
+		return err
+	}
+	rc, err := openReverseCursor(ev.tx, ev.t.Def.ID, spec, ev.kt)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := rc.close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	kept := bitmap.NewRoaring()
+	var loopErr error
+	acc.bm.ForEach(func(rid uint64) bool {
+		var (
+			enc []byte
+			n   int
+		)
+		if enc, n, loopErr = rc.value(rid); loopErr != nil {
+			return false
+		}
+		ev.scannedBytes += int64(n)
+		if loopErr = ev.acct.Pass(n); loopErr != nil {
+			return false
+		}
+		if keep(enc) {
+			kept.Add(rid)
+		}
+		return true
+	})
+	if loopErr != nil {
+		return loopErr
+	}
+	acc.bm = kept
+	return acc.sync()
 }
 
 func (ev *bitmapEvaluator) evalOr(children []*BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
@@ -717,47 +902,12 @@ func (ev *bitmapEvaluator) evalRange(e *BitmapExpr, needTrue, needFalse bool) (b
 		return bitmapEvalPair{}, fmt.Errorf("scanplan.BitmapRange cannot target Array index %s", spec.what)
 	}
 	// Any NULL bound makes SQL comparison UNKNOWN for every row.
-	for _, b := range e.Lower {
-		if b.Value.IsNull() {
-			return ev.emptyPair(needTrue, needFalse), nil
-		}
+	if rangeHasNull(e) {
+		return ev.emptyPair(needTrue, needFalse), nil
 	}
-	for _, b := range e.Upper {
-		if b.Value.IsNull() {
-			return ev.emptyPair(needTrue, needFalse), nil
-		}
-	}
-	lo, okLo := keyBounds(spec.colType, e.Lower, false)
-	hi, okHi := keyBounds(spec.colType, e.Upper, true)
-	emptyRange := !okLo || !okHi
-	var span keyspace.Span
-	if !emptyRange {
-		toEntryBounds := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
-			out := make([]keyspace.EntryBound, len(bs))
-			for i, b := range bs {
-				kv, err := keyValue(spec.colType, b.Value)
-				if err != nil {
-					return nil, err
-				}
-				out[i] = keyspace.EntryBound{Value: kv, Inclusive: b.Inclusive}
-			}
-			return out, nil
-		}
-		loEB, err := toEntryBounds(lo)
-		if err != nil {
-			return bitmapEvalPair{}, err
-		}
-		hiEB, err := toEntryBounds(hi)
-		if err != nil {
-			return bitmapEvalPair{}, err
-		}
-		span, err = keyspace.BitmapForwardRangeSpan(uint64(ev.t.Def.ID), spec.id, ev.kt, loEB, hiEB)
-		if err != nil {
-			return bitmapEvalPair{}, err
-		}
-		if bytes.Compare(span.Start, span.End) >= 0 {
-			emptyRange = true
-		}
+	span, emptyRange, err := ev.rangeSpan(spec, e)
+	if err != nil {
+		return bitmapEvalPair{}, err
 	}
 	if emptyRange {
 		var p bitmapEvalPair
@@ -791,6 +941,57 @@ func (ev *bitmapEvaluator) evalRange(e *BitmapExpr, needTrue, needFalse bool) (b
 		trueBM = nil
 	}
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
+}
+
+// rangeHasNull reports whether a bound of the BitmapRange e is NULL, which
+// makes the comparison UNKNOWN on every row.
+func rangeHasNull(e *BitmapExpr) bool {
+	for _, b := range e.Lower {
+		if b.Value.IsNull() {
+			return true
+		}
+	}
+	for _, b := range e.Upper {
+		if b.Value.IsNull() {
+			return true
+		}
+	}
+	return false
+}
+
+// rangeSpan returns the span of the 0x00 entries of the index spec that the
+// BitmapRange e, whose bounds are not NULL, matches, and whether it matches
+// no value.
+func (ev *bitmapEvaluator) rangeSpan(spec bitmapIndexSpec, e *BitmapExpr) (span keyspace.Span, empty bool, err error) {
+	lo, okLo := keyBounds(spec.colType, e.Lower, false)
+	hi, okHi := keyBounds(spec.colType, e.Upper, true)
+	if !okLo || !okHi {
+		return keyspace.Span{}, true, nil
+	}
+	toEntryBounds := func(bs []scanplan.Bound[types.Value]) ([]keyspace.EntryBound, error) {
+		out := make([]keyspace.EntryBound, len(bs))
+		for i, b := range bs {
+			kv, err := keyValue(spec.colType, b.Value)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = keyspace.EntryBound{Value: kv, Inclusive: b.Inclusive}
+		}
+		return out, nil
+	}
+	loEB, err := toEntryBounds(lo)
+	if err != nil {
+		return keyspace.Span{}, false, err
+	}
+	hiEB, err := toEntryBounds(hi)
+	if err != nil {
+		return keyspace.Span{}, false, err
+	}
+	span, err = keyspace.BitmapForwardRangeSpan(uint64(ev.t.Def.ID), spec.id, ev.kt, loEB, hiEB)
+	if err != nil {
+		return keyspace.Span{}, false, err
+	}
+	return span, bytes.Compare(span.Start, span.End) >= 0, nil
 }
 
 func (ev *bitmapEvaluator) evalIsNull(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {

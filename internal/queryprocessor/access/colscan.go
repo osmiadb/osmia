@@ -791,7 +791,7 @@ func (c *colScan) parts(ct *colTenant, fn func(b *colpart.ColBatch) (bool, error
 		end := int(g.sp.StartRow + g.sp.RowCount)
 		for start := int(g.sp.StartRow); start < end; start += colpart.MaxBatchRows {
 			n := min(colpart.MaxBatchRows, end-start)
-			if err := reader.Read(&c.batch, start, n, c.ids); err != nil {
+			if err := reader.Read(&c.batch, start, n, c.ids, colpart.SysAll); err != nil {
 				return err
 			}
 			more, err := fn(&c.batch)
@@ -1265,7 +1265,7 @@ func (cur *colCursor) seek(r uint64) (i int, ok bool, err error) {
 		}
 		if cur.reader != nil && cur.next < int(cur.sp.StartRow+cur.sp.RowCount) && cur.sp.MaxRowID >= r {
 			n := min(colpart.MaxBatchRows, int(cur.sp.StartRow+cur.sp.RowCount)-cur.next)
-			if err := cur.reader.Read(b, cur.next, n, c.ids); err != nil {
+			if err := cur.reader.Read(b, cur.next, n, c.ids, colpart.SysAll); err != nil {
 				return 0, false, err
 			}
 			cur.next += n

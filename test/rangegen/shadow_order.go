@@ -3,6 +3,7 @@ package rangegen
 import (
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -43,12 +44,14 @@ type orderScanRes struct {
 }
 
 // sparse reports whether n candidates are fewer than one in
-// sparseOrderDenom of the row IDs that the tenant has used, for a scan
-// whose caller drops no row of the bitmap of WHERE.
+// sparseOrderDenom of the row IDs that the tenant has used.
 func (s *orderShadow) sparse(n int) bool {
 	used := int(s.db.Table(s.ten, s.t.Name).NextRowID) - 1
-	return !s.req.residual && used > 0 && n <= (used-1)/sparseOrderDenom
+	return used > 0 && n <= (used-1)/sparseOrderDenom
 }
+
+// orderStreamProbeLimit mirrors access.OrderStreamProbeLimit.
+func orderStreamProbeLimit() int { return int(testport.Threshold(4096, 16)) }
 
 // orderPhase is a phase of the walk of the 0x00 entries of the first ORDER
 // BY column: the NULL value, or the values in the bounds.
@@ -81,8 +84,13 @@ type orderShadow struct {
 	phases []orderPhase
 	rowOf  map[uint64]ShadowRow
 
-	units     int
-	accepted  int
+	units    int
+	accepted int
+	// probed counts the 0x00 entries of the first ORDER BY column that the
+	// walk read, and walked holds the candidates in them while the walk can
+	// pivot to CandidateTopK.
+	probed    int
+	walked    map[uint64]bool
 	lookahead bool
 	done      bool
 	res       orderScanRes
@@ -407,11 +415,18 @@ func (s *orderShadow) emptyGroup(g *group) {
 
 // forward mirrors ForwardOrderStream: the walk of the values of the first
 // ORDER BY column, phase by phase, with the candidates whereSet, or every
-// row for nil.
+// row for nil. A walk over candidates for a caller that takes at most want
+// rows pivots to CandidateTopK over the candidates that it did not read,
+// at the first value of a phase after the first, once it read
+// orderStreamProbeLimit entries: one for each chunk of the row IDs of a
+// value.
 func (s *orderShadow) forward(whereSet map[uint64]bool) {
 	t := s.t
 	k0 := s.keys[0]
 	col := k0.Col
+	if whereSet != nil && s.req.want > 0 {
+		s.walked = map[uint64]bool{}
+	}
 	for _, ph := range s.phases {
 		if s.done {
 			return
@@ -431,15 +446,36 @@ func (s *orderShadow) forward(whereSet map[uint64]bool) {
 		}
 		slices.SortFunc(vals, func(a, b Value) int { return CompareNullable(a, b, ph.desc, false) })
 		pr := &phaseRec{}
-		stopped := false
+		stopped, pivoted := false, false
+		var rest []uint64
 		next := len(vals)
 		for i, v := range vals {
 			ids := byVal[v.SQL()]
 			slices.Sort(ids)
+			if i > 0 && s.walked != nil && s.probed >= orderStreamProbeLimit() {
+				bound := vals[i-1]
+				pr.bound = &bound
+				for id := range whereSet {
+					if !s.walked[id] {
+						rest = append(rest, id)
+					}
+				}
+				slices.Sort(rest)
+				stopped, pivoted = true, true
+				break
+			}
+			chunks := map[uint64]bool{}
+			for _, id := range ids {
+				chunks[id>>bitmap.ChunkShift] = true
+			}
+			s.probed += len(chunks)
 			g := &group{val: v, phase: pr}
 			for _, id := range ids {
 				if whereSet == nil || whereSet[id] {
 					g.ids = append(g.ids, id)
+					if s.walked != nil {
+						s.walked[id] = true
+					}
 				}
 			}
 			next = i + 1
@@ -471,7 +507,7 @@ func (s *orderShadow) forward(whereSet map[uint64]bool) {
 				break
 			}
 		}
-		if stopped {
+		if stopped && !pivoted {
 			// The first candidate of the next values comes after the stop.
 			for _, v := range vals[next:] {
 				g := &group{val: v}
@@ -502,6 +538,11 @@ func (s *orderShadow) forward(whereSet map[uint64]bool) {
 			default:
 				s.rec.add(ReadSpan{Source: src, Tenant: s.ten, Table: t.Name, Kind: SpanBitmapFwdRange, IndexName: ix, LoFwd: pr.bound, LoFwdIncl: true, HiFwd: ph.hi, HiFwdIncl: ph.hiIncl})
 			}
+		}
+		if pivoted {
+			s.walked = nil
+			s.topK(rest, nil)
+			return
 		}
 	}
 }

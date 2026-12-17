@@ -393,7 +393,7 @@ type reader struct {
 
 func (r *reader) Rows() int { return len(r.rg.rows) }
 
-func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
+func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
 	r.p.p.Batches++
 	if r.p.p.Corrupt != nil {
 		dst.Reset()
@@ -406,9 +406,15 @@ func (r *reader) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error 
 	dst.Reset()
 	rows := r.rg.rows[start : start+n]
 	for _, row := range rows {
-		dst.RowIDs = append(dst.RowIDs, row.rowID)
-		dst.PKs.Append(row.pk)
-		dst.KVBytes = append(dst.KVBytes, row.kvBytes)
+		if sys&colpart.SysRowIDs != 0 {
+			dst.RowIDs = append(dst.RowIDs, row.rowID)
+		}
+		if sys&colpart.SysPKs != 0 {
+			dst.PKs.Append(row.pk)
+		}
+		if sys&colpart.SysKVBytes != 0 {
+			dst.KVBytes = append(dst.KVBytes, row.kvBytes)
+		}
 	}
 	for _, id := range cols {
 		ci := slices.IndexFunc(r.p.cols, func(c column) bool { return c.id == id })

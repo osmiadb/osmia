@@ -47,7 +47,7 @@ func TestConcurrentReadsOfOneFileDecodeApart(t *testing.T) {
 			return nil, err
 		}
 		var b colpart.ColBatch
-		return &b, r.Read(&b, a.start, a.n, cols)
+		return &b, r.Read(&b, a.start, a.n, cols, colpart.SysAll)
 	}
 	want := make([]*colpart.ColBatch, len(reads))
 	for i, a := range reads {

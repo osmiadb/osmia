@@ -142,4 +142,5 @@ const (
 	BitmapOrderCpartGroupRead    = "bitmap_order_cpart_group_read"
 	BitmapOrderCpartGroupSkipped = "bitmap_order_cpart_group_skipped"
 	BitmapOrderCpartGroupPruned  = "bitmap_order_cpart_group_pruned"
+	BitmapOrderStreamPivot       = "bitmap_order_stream_pivot"
 )

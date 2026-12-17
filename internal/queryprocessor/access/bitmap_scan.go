@@ -22,12 +22,19 @@ type BitmapScanOptions struct {
 	// LazyLinks holds top-level AND cross-link predicates evaluated adaptively
 	// by comparing |B_local| vs |B_target|.
 	LazyLinks []AdaptiveLinkPred
-	// OrderByKey scans table_row in PK order (descending when OrderPKDesc is
-	// true) intersecting with the candidate bitmap and lazy link probes.
+	// OrderByKey scans the range KeyRange of the primary key or of a UNIQUE
+	// constraint in the order of the key (descending when OrderPKDesc is
+	// true), intersecting with the candidate bitmap and lazy link probes,
+	// and records the reads of the key through KeySource. A scan in the
+	// order of a UNIQUE constraint passes over its entries that hold NULL:
+	// no row of the scan holds NULL in the columns of the constraint.
 	OrderByKey  bool
 	OrderPKDesc bool
-	PKRange     Range
-	PKSource    catalog.ReadSource
+	KeyRange    Range
+	KeySource   catalog.ReadSource
+	// PKSource attributes the reads of table_row of a cross-link scan of a
+	// table without bitmap indexes.
+	PKSource catalog.ReadSource
 	// RowSource attributes row_id_map, table_row, and 0x01 point reads of a
 	// row for OCC.
 	RowSource catalog.ReadSource
@@ -91,16 +98,15 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	// targets into PK-prefix spans / stream table_row lazily.
 	if !catalog.HasBitmapIndexes(t.Def) {
 		if opts.OrderByKey {
-			rng := opts.PKRange
-			rng.Key = catalog.Key{Kind: catalog.PrimaryKeyKind}
-			src := opts.PKSource
+			src := opts.KeySource
 			if src == nil {
 				src = opts.RowSource
 			}
-			_, err := ScanPage(tx, acct, t, rng, src, PageScanOptions{
-				Reverse:   opts.OrderPKDesc,
-				LazyLinks: opts.LazyLinks,
-				ScanLimit: PageScanNoLimit,
+			_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
+				Reverse:    opts.OrderPKDesc,
+				LazyLinks:  opts.LazyLinks,
+				ScanLimit:  PageScanNoLimit,
+				NonNullKey: opts.KeyRange.Key.Kind == catalog.UniqueKeyKind,
 			}, func(row Row, size int) (PageAction, error) {
 				more, err := fn(row, size)
 				if err != nil || !more {
@@ -113,17 +119,16 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 		return scanNoBitmapCrossLink(tx, acct, t, opts, fn)
 	}
 	if opts.OrderByKey {
-		rng := opts.PKRange
-		rng.Key = catalog.Key{Kind: catalog.PrimaryKeyKind}
-		src := opts.PKSource
+		src := opts.KeySource
 		if src == nil {
 			src = opts.RowSource
 		}
-		_, err := ScanPage(tx, acct, t, rng, src, PageScanOptions{
-			Reverse:   opts.OrderPKDesc,
-			Where:     opts.Where,
-			LazyLinks: opts.LazyLinks,
-			ScanLimit: PageScanNoLimit,
+		_, err := ScanPage(tx, acct, t, opts.KeyRange, src, PageScanOptions{
+			Reverse:    opts.OrderPKDesc,
+			Where:      opts.Where,
+			LazyLinks:  opts.LazyLinks,
+			ScanLimit:  PageScanNoLimit,
+			NonNullKey: opts.KeyRange.Key.Kind == catalog.UniqueKeyKind,
 		}, func(row Row, size int) (PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {

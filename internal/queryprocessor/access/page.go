@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -39,7 +40,8 @@ type PageScanOptions struct {
 	// boundary key. Nil starts from the beginning (or end, when Reverse) of
 	// the range.
 	Boundary *PageBoundary
-	// Where optionally filters PrimaryKey scans by a 3-valued bitmap predicate.
+	// Where optionally filters a scan of the primary key or of a UNIQUE
+	// constraint by a 3-valued bitmap predicate.
 	Where *BitmapExpr
 	// LazyLinks optionally adds adaptive cross-link predicates evaluated
 	// alongside Where (pull-back when |B_target| <= |B_local|, lazy memoized
@@ -48,6 +50,11 @@ type PageScanOptions struct {
 	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
 	// disables the scanned-byte cutoff.
 	ScanLimit int64
+	// NonNullKey passes over the entries of a UNIQUE constraint that hold
+	// NULL, as it passes over the rows out of Where: no row of the scan
+	// holds NULL in the columns of the constraint. It reads no row of such
+	// an entry, unless the scan stops past ScanLimit right after it.
+	NonNullKey bool
 }
 
 // PageAction controls ScanPage after each processed entry.
@@ -72,7 +79,10 @@ type PageScanResult struct {
 	// CutOff is true when the scan-byte cutoff stopped the scan.
 	CutOff bool
 	// LastScannedRow holds the decoded row values of the last entry scanned
-	// before a cutoff (valid when CutOff is true).
+	// before a cutoff (valid when CutOff is true). For an entry of a UNIQUE
+	// constraint, it holds each column of the row, also when the scan passed
+	// over the row, and the values of the entry in the columns of the
+	// constraint.
 	LastScannedRow []types.Value
 	// ScannedBytes is the total scanned bytes counted toward ScanLimit.
 	ScannedBytes int64
@@ -92,8 +102,21 @@ func invalidPageBoundary() error {
 }
 
 // boundarySpan computes the KV span [Start, End) covering the exact key (or
-// key prefix when all PK columns precede trailing index columns) for b.
+// key prefix when all PK columns precede trailing index columns) for b. A
+// scan of one tenant reads one value of the tenant column, which b can
+// leave out.
 func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error) {
+	if t.Def.HasTenant() && !t.EveryTenant() {
+		pos, found := t.Def.ColumnIndex(t.Def.TenantColumn)
+		if found && !b.HasCol[pos] {
+			v, err := t.tenantValue()
+			if err != nil {
+				return keyspace.Span{}, err
+			}
+			b = &PageBoundary{ColValues: slices.Clone(b.ColValues), HasCol: slices.Clone(b.HasCol), Inclusive: b.Inclusive}
+			b.ColValues[pos], b.HasCol[pos] = v, true
+		}
+	}
 	if k.Kind == catalog.PrimaryKeyKind {
 		pk := make([]types.Value, len(t.Def.PrimaryKey.Columns))
 		for i, id := range t.Def.PrimaryKey.Columns {
@@ -238,6 +261,11 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 		spanCount      int
 		whereBM        *bitmap.RoaringBitmap
 		lazyProbes     []*lazyLinkProbe
+		// passed is the key of the entry of a UNIQUE constraint whose row
+		// the scan passed over last, when no later entry gave
+		// LastScannedRow. A cutoff right after it gives the values of its
+		// row.
+		passed []byte
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
@@ -273,6 +301,77 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 		}
 	}
 
+	// inWhere reports whether the row with the value rowVal is in whereBM.
+	inWhere := func(rowVal []byte) (bool, error) {
+		rowID, _, err := decodeRowIDPrefix(t.Def.ID, rowVal)
+		if err != nil {
+			return false, err
+		}
+		return whereBM.Contains(rowID), nil
+	}
+	// entryRow returns the value of the row with the key rowKey of the entry
+	// with the key key.
+	entryRow := func(key, rowKey []byte) ([]byte, error) {
+		rowVal, found, err := tx.Lookup(rowKey)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
+		}
+		return rowVal, nil
+	}
+	// lookaheadKeeps reports whether the entry of the lookahead with the key
+	// key and the value value is a row of the page: a row in whereBM that
+	// passes lazyProbes, whose entry of a UNIQUE constraint holds no NULL
+	// for NonNullKey. The range of the entries holds the row of a primary
+	// key entry. A probe reads the values of the row of a UNIQUE entry, so
+	// the probe records the read of the row.
+	lookaheadKeeps := func(key, value []byte) (bool, error) {
+		rowKey, rowVal := key, value
+		if entries != nil {
+			var entryVals []keyspace.EntryValue
+			var err error
+			if rowKey, entryVals, err = entries.decodeEntry(key); err != nil {
+				return false, err
+			}
+			if opts.NonNullKey && slices.ContainsFunc(entryVals, keyspace.EntryValue.IsNull) {
+				return false, nil
+			}
+			if whereBM == nil && len(lazyProbes) == 0 {
+				return true, nil
+			}
+			if rowVal, err = entryRow(key, rowKey); err != nil {
+				return false, err
+			}
+		}
+		if whereBM != nil {
+			in, err := inWhere(rowVal)
+			if err != nil || !in {
+				return false, err
+			}
+		}
+		if len(lazyProbes) == 0 {
+			return true, nil
+		}
+		if entries != nil {
+			if err := tx.RecordReadKey(src, rowKey); err != nil {
+				return false, err
+			}
+		}
+		values, _, err := t.DecodeRowWithID(rowKey, rowVal)
+		if err != nil {
+			return false, err
+		}
+		for _, p := range lazyProbes {
+			ok, err := p.probeRowValues(tx, acct, values, nil)
+			if err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	}
+
 	err := r.rangesOrder(t, acct, opts.Reverse, func(s keyspace.Span) error {
 		if !opts.Reverse && clipLower != nil {
 			if s.End != nil && bytes.Compare(s.End, clipLower) <= 0 {
@@ -305,32 +404,10 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 		)
 		visit := func(key, value []byte) error {
 			if mode == PageLookahead {
-				if entries == nil && (whereBM != nil || len(lazyProbes) > 0) {
-					var rowID uint64
-					if whereBM != nil {
-						var err error
-						rowID, _, err = decodeRowIDPrefix(t.Def.ID, value)
-						if err != nil {
-							return err
-						}
-						if !whereBM.Contains(rowID) {
-							return nil
-						}
-					}
-					if len(lazyProbes) > 0 {
-						values, _, err := t.DecodeRowWithID(key, value)
-						if err != nil {
-							return err
-						}
-						for _, p := range lazyProbes {
-							ok, err := p.probeRowValues(tx, acct, values, nil)
-							if err != nil {
-								return err
-							}
-							if !ok {
-								return nil
-							}
-						}
+				if whereBM != nil || len(lazyProbes) > 0 || entries != nil && opts.NonNullKey {
+					ok, err := lookaheadKeeps(key, value)
+					if err != nil || !ok {
+						return err
 					}
 				}
 				res.HasMore = true
@@ -353,11 +430,11 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 					return err
 				}
 				if whereBM != nil {
-					rowID, _, err := decodeRowIDPrefix(t.Def.ID, value)
+					in, err := inWhere(value)
 					if err != nil {
 						return err
 					}
-					if !whereBM.Contains(rowID) {
+					if !in {
 						keyRow, err := t.rowDecoder().decodeKey(t.Def, key)
 						if err != nil {
 							return err
@@ -391,7 +468,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 				return nil
 			}
 
-			// Secondary / unique / REF index entry.
+			// An entry of a UNIQUE constraint.
 			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+int64(len(key)) > scanLimit {
 				res.HasMore = true
 				res.CutOff = true
@@ -402,12 +479,21 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 			if err != nil {
 				return err
 			}
-			rowVal, found, err := tx.Lookup(rowKey)
+			if opts.NonNullKey && slices.ContainsFunc(entryVals, keyspace.EntryValue.IsNull) {
+				// The key of the entry tells that its row is not a row of
+				// the scan, and the read of the range holds the key.
+				scannedEntries++
+				res.ScannedBytes += int64(len(key))
+				lastTouchedKey = bytes.Clone(key)
+				if err := acct.Pass(len(key)); err != nil {
+					return err
+				}
+				passed = lastTouchedKey
+				return nil
+			}
+			rowVal, err := entryRow(key, rowKey)
 			if err != nil {
 				return err
-			}
-			if !found {
-				return fmt.Errorf("the entry %x of the key %+v of the table %d has no row at %x", key, r.Key, t.Def.ID, rowKey)
 			}
 			entrySize := int64(len(key) + len(rowKey) + len(rowVal))
 			if scanLimit > 0 && scannedEntries > 0 && res.ScannedBytes+entrySize > scanLimit {
@@ -416,13 +502,25 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 				stopped = true
 				return errPageStop
 			}
-			if err := tx.RecordReadKey(src, rowKey); err != nil {
-				return err
-			}
 			scannedEntries++
 			res.ScannedBytes += entrySize
 			lastTouchedKey = bytes.Clone(key)
 			if err := acct.Pass(int(entrySize)); err != nil {
+				return err
+			}
+			if whereBM != nil {
+				in, err := inWhere(rowVal)
+				if err != nil {
+					return err
+				}
+				if !in {
+					// The read of the bitmaps of WHERE holds whether the
+					// row is in it: the row is not a read of its own.
+					passed = lastTouchedKey
+					return nil
+				}
+			}
+			if err := tx.RecordReadKey(src, rowKey); err != nil {
 				return err
 			}
 			values, rowID, err := t.DecodeRowWithID(rowKey, rowVal)
@@ -433,10 +531,20 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 			if err != nil {
 				return err
 			}
+			passed = nil
 			if cursor != nil {
 				res.LastScannedRow = cursor
 			} else {
 				res.LastScannedRow = values
+			}
+			for _, p := range lazyProbes {
+				ok, err := p.probeRowValues(tx, acct, values, &res.ScannedBytes)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
 			}
 			mode, err = fn(Row{Values: values, cursor: cursor, key: rowKey, rowID: rowID}, len(rowKey)+len(rowVal))
 			if err != nil {
@@ -480,5 +588,44 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src cata
 	if err != nil && !errors.Is(err, errPageStop) {
 		return PageScanResult{}, err
 	}
+	if res.CutOff && passed != nil {
+		// The token of the cutoff holds the place of the row in each item
+		// of ORDER BY, and items can follow the columns of the constraint.
+		if res.LastScannedRow, err = passedRow(tx, acct, t, entries, src, passed); err != nil {
+			return PageScanResult{}, err
+		}
+	}
 	return res, nil
+}
+
+// passedRow returns the values of the row of the entry of e with the key
+// key, which a scan passed over, with the values of the entry in the
+// columns of the constraint, and records the read of the row under src.
+func passedRow(tx ReverseTxn, acct *account.Statement, t Table, e *entryKeys, src catalog.ReadSource, key []byte) ([]types.Value, error) {
+	rowKey, entryVals, err := e.decodeEntry(key)
+	if err != nil {
+		return nil, err
+	}
+	rowVal, found, err := tx.Lookup(rowKey)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("the entry %x of a UNIQUE constraint of the table %d has no row at %x", key, t.Def.ID, rowKey)
+	}
+	if err := acct.Pass(len(rowKey) + len(rowVal)); err != nil {
+		return nil, err
+	}
+	if err := tx.RecordReadKey(src, rowKey); err != nil {
+		return nil, err
+	}
+	values, _, err := t.DecodeRowWithID(rowKey, rowVal)
+	if err != nil {
+		return nil, err
+	}
+	cursor, err := e.cursorValues(values, entryVals)
+	if cursor != nil || err != nil {
+		return cursor, err
+	}
+	return values, nil
 }

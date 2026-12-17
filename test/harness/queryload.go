@@ -207,12 +207,12 @@ func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) history.Step 
 		// of the tables run, and a tuple IN over the same keys.
 		if p.rules != nil && tn == "" {
 			if rng.IntN(2) == 0 {
-				g.w("SELECT c.id, c.pu FROM ", check.NcTable, " AS c WHERE EXISTS (SELECT 1 FROM ", check.NpTable, " AS x WHERE x.u = c.pu AND x.c >= ")
+				g.w("SELECT ch.id, ch.pu FROM ", check.NcTable, " AS ch WHERE EXISTS (SELECT 1 FROM ", check.NpTable, " AS x WHERE x.u = ch.pu AND x.c >= ")
 				g.v(history.Int64Value(int64(rng.IntN(3))))
 				g.w(")")
 				break
 			}
-			g.w("SELECT c.id, c.p FROM ", check.NcTable, " AS c WHERE (c.p, c.pu) IN (SELECT x.id, x.u FROM ", check.NpTable, " AS x WHERE x.c >= ")
+			g.w("SELECT ch.id, ch.p FROM ", check.NcTable, " AS ch WHERE (ch.p, ch.pu) IN (SELECT x.id, x.u FROM ", check.NpTable, " AS x WHERE x.c >= ")
 			g.v(history.Int64Value(int64(rng.IntN(3))))
 			g.w(")")
 			break

@@ -706,11 +706,19 @@ type Assignment struct {
 
 // Update is UPDATE.
 type Update struct {
-	At        int
-	Table     *ObjectName
-	Set       []*Assignment
-	Where     Expr
-	Returning []*SelectItem
+	At    int
+	Table *ObjectName
+	// Alias is the name that AS gives the table, or nil.
+	Alias *Ident
+	Set   []*Assignment
+	Where Expr
+	// OrderBy holds the items of ORDER BY, and OrderSwitch is ORDER BY
+	// SWITCH, which the binder rejects. Both are nil without ORDER BY.
+	// Limit is LIMIT, or nil.
+	OrderBy     []*OrderItem
+	OrderSwitch *OrderSwitch
+	Limit       Expr
+	Returning   []*SelectItem
 }
 
 // Delete is DELETE, from a table or from dead_letters(<target>).
@@ -718,14 +726,18 @@ type Delete struct {
 	At int
 	// The statement has either Table or DeadLetters.
 	Table *ObjectName
-	// DeadLetters is the argument of dead_letters(), with an optional AS alias.
+	// DeadLetters is the argument of dead_letters().
 	DeadLetters Expr
-	Alias       *Ident
-	Where       Expr
-	// Limit is the LIMIT of a delete from dead_letters(), or nil when the
-	// statement has no LIMIT. A delete from a table has no LIMIT.
-	Limit     Expr
-	Returning []*SelectItem
+	// Alias is the name that AS gives the table or dead_letters(), or nil.
+	Alias *Ident
+	Where Expr
+	// OrderBy holds the items of ORDER BY, and OrderSwitch is ORDER BY
+	// SWITCH, which the binder rejects. Both are nil without ORDER BY, and
+	// a delete from dead_letters() has neither. Limit is LIMIT, or nil.
+	OrderBy     []*OrderItem
+	OrderSwitch *OrderSwitch
+	Limit       Expr
+	Returning   []*SelectItem
 }
 
 // CreateTable is CREATE TABLE.

@@ -48,8 +48,8 @@
 ## バックグラウンドの `UPDATE` と `DELETE`
 
 ```sql
-START JOB [CROSS TENANT] UPDATE <テーブル> SET <列> = <式>, ... [WHERE <条件>];
-START JOB [CROSS TENANT] DELETE FROM <テーブル> [WHERE <条件>];
+START JOB [CROSS TENANT] UPDATE <テーブル> [AS <別名>] SET <列> = <式>, ... [WHERE <条件>];
+START JOB [CROSS TENANT] DELETE FROM <テーブル> [AS <別名>] [WHERE <条件>];
 ```
 
 ```sql
@@ -73,7 +73,7 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 * 次のものは、書けない。
   * 主キーの列および `TENANT KEY` の列への代入（通常の `UPDATE` と同じく `INVALID_REQUEST`。[主キー](tables.ja.md#主キー)）。
   * 対象のテーブル自身を読むサブクエリと `WITH`。結果が、塊の境目によって変わるためである。
-  * `RETURNING`。
+  * `ORDER BY`、`LIMIT`、`RETURNING`（`INVALID_REQUEST`）。ジョブは塊ごとに文を当てるので、すべての行の順序も、選ぶ行の数も、返す行もないためである。
 * `INSERT ... SELECT` の規則は、[バックグラウンドの `INSERT ... SELECT`](#バックグラウンドの-insert--select)にある。それ以外の `INSERT` と、`EMIT` には、`START JOB` を付けられない。
 * 実行の前に、次の方法で確かめられる。
   * `StartJobRequest.dry_run = true` で送ると、DDL・単一パーティション DML・全テナント横断 DML のすべてについて、ジョブを登録せずに文と権限と枠の空きが通るかどうかが分かる。

@@ -942,7 +942,8 @@ func (u *unparser) target(w *writeBind) (*uscope, string) {
 	return &uscope{items: []uitem{{def: w.def, catalog: true, qual: []string{name}}}}, name
 }
 
-// returning prints RETURNING of the write w in the level sc.
+// returning prints RETURNING of the write w in the level sc, where name
+// qualifies the columns of '*'.
 func (u *unparser) returning(w *writeBind, sc *uscope, name string) {
 	if w.returning == nil {
 		return
@@ -1025,26 +1026,61 @@ func (u *unparser) insert(s *syntax.Insert) {
 // update prints the UPDATE s.
 func (u *unparser) update(s *syntax.Update) {
 	w := u.b.write
-	sc, name := u.target(w)
-	u.w("UPDATE ", quoteIdent(name), " SET ")
+	sc, name, qual := u.writtenTarget(w, s.Alias)
+	u.w("UPDATE ", quoteIdent(name))
+	if s.Alias != nil {
+		u.w(" AS ", ident(s.Alias))
+	}
+	u.w(" SET ")
 	u.assignments(s.Set, w.set, w, sc)
 	if s.Where != nil {
 		u.w(" WHERE ")
 		u.expr(s.Where, sc)
 	}
-	u.returning(w, sc, name)
+	u.writtenRows(w, sc)
+	u.returning(w, sc, qual)
 }
 
 // delete prints the DELETE s.
 func (u *unparser) delete(s *syntax.Delete) {
 	w := u.b.write
-	sc, name := u.target(w)
+	sc, name, qual := u.writtenTarget(w, s.Alias)
 	u.w("DELETE FROM ", quoteIdent(name))
+	if s.Alias != nil {
+		u.w(" AS ", ident(s.Alias))
+	}
 	if s.Where != nil {
 		u.w(" WHERE ")
 		u.expr(s.Where, sc)
 	}
-	u.returning(w, sc, name)
+	u.writtenRows(w, sc)
+	u.returning(w, sc, qual)
+}
+
+// writtenTarget returns the level of the row of the UPDATE or the DELETE w,
+// whose table has the name alias when it is not nil, the name of its table
+// in cat, and the name that qualifies its columns: the alias when there is
+// one, since the alias hides the name of the table.
+func (u *unparser) writtenTarget(w *writeBind, alias *syntax.Ident) (*uscope, string, string) {
+	if alias == nil {
+		sc, name := u.target(w)
+		return sc, name, name
+	}
+	_, name := u.table(w.def.ID)
+	return &uscope{items: []uitem{{def: w.def, catalog: true, name: alias.Name, aliased: true}}}, name, alias.Name
+}
+
+// writtenRows prints ORDER BY and LIMIT of the UPDATE or the DELETE w,
+// whose row is the level sc.
+func (u *unparser) writtenRows(w *writeBind, sc *uscope) {
+	if len(w.order) > 0 {
+		u.w(" ORDER BY ")
+		u.orderItems(w.order, nil, sc)
+	}
+	if w.limit != nil {
+		u.w(" LIMIT ")
+		u.expr(w.limit, nil)
+	}
 }
 
 // emit prints the EMIT s: its target and its columns by their names in cat,

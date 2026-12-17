@@ -320,6 +320,7 @@ type Update struct {
 	AutoIncrement []AutoColumn
 	// Where is the condition of WHERE, or nil.
 	Where *Expr
+	Rows
 	Returning
 }
 
@@ -329,7 +330,19 @@ type Delete struct {
 	Table Table
 	// Where is the condition of WHERE, or nil.
 	Where *Expr
+	Rows
 	Returning
+}
+
+// Rows is ORDER BY and LIMIT of an UPDATE or a DELETE, which choose the
+// rows that it writes from the rows for which WHERE holds, and the order
+// in which it writes them.
+type Rows struct {
+	// Order holds the keys of ORDER BY, which read the row before the
+	// statement, or nil without ORDER BY.
+	Order []SortKey
+	// Limit is the expression of LIMIT, of the type INT64, or nil.
+	Limit *Expr
 }
 
 // TruncateTable is a TRUNCATE TABLE.

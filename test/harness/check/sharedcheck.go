@@ -303,12 +303,19 @@ func stmtReadTypes(st syntax.Statement, add func(string)) bool {
 			walkE(a.Value)
 		}
 		walkE(s.Where)
+		for _, o := range s.OrderBy {
+			walkE(o.Expr)
+		}
+		walkE(s.Limit)
 		for _, it := range s.Returning {
 			walkE(it.Expr)
 		}
 	case *syntax.Delete:
 		walkE(s.DeadLetters)
 		walkE(s.Where)
+		for _, o := range s.OrderBy {
+			walkE(o.Expr)
+		}
 		walkE(s.Limit)
 		for _, it := range s.Returning {
 			walkE(it.Expr)
@@ -555,12 +562,19 @@ func stmtReadTables(s syntax.Statement, add func(string)) bool {
 			addExpr(a.Value)
 		}
 		addExpr(s.Where)
+		for _, o := range s.OrderBy {
+			addExpr(o.Expr)
+		}
+		addExpr(s.Limit)
 		for _, it := range s.Returning {
 			addExpr(it.Expr)
 		}
 	case *syntax.Delete:
 		addExpr(s.DeadLetters)
 		addExpr(s.Where)
+		for _, o := range s.OrderBy {
+			addExpr(o.Expr)
+		}
 		addExpr(s.Limit)
 		for _, it := range s.Returning {
 			addExpr(it.Expr)

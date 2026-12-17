@@ -1,6 +1,6 @@
 # SQL
 
-この文書は、OsmiaDB の SQL の構文の記法、字句規則、書ける文の全体像と送り方、標準 SQL のスコープ、実行規則、`EXPLAIN`、文の結果と `assert`、`upsert`、および行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）を定める。各機能の構文の詳細は、それぞれの仕様書にある。
+この文書は、OsmiaDB の SQL の構文の記法、字句規則、書ける文の全体像と送り方、標準 SQL のスコープ、実行規則、`EXPLAIN`、文の結果と `assert`、`UPDATE` と `DELETE`、`upsert`、および行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）を定める。各機能の構文の詳細は、それぞれの仕様書にある。
 
 ## 構文の記法
 
@@ -301,6 +301,35 @@ EXPLAIN SELECT e.name,
 * この判定は、ステップを実行した後に、その結果で行う。そのため、ステップそのものが失敗した場合は、そのエラーを返す。件数を持つかどうかを実行結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
 * 条件を持たない `assert` は、エラー（`INVALID_REQUEST`）とする。何も確かめない `assert` は、送り手の誤りであることが多いためである。
 * `assert` は、一括トランザクション（`ExecuteTxRequest.steps`）でも対話型トランザクション（`TransactionRequest.execute` および `CommitTx.steps`）でも同じ規則で使える。
+
+## `UPDATE` と `DELETE`
+
+```sql
+UPDATE <テーブル> [AS <別名>] SET [OPTIONAL] <列> = <式>, ... [WHERE <条件>]
+  [ORDER BY <並べ替え項目>, ...] [LIMIT <式>] [RETURNING <項目>, ...];
+DELETE FROM <テーブル> [AS <別名>] [WHERE <条件>]
+  [ORDER BY <並べ替え項目>, ...] [LIMIT <式>] [RETURNING <項目>, ...];
+```
+
+```sql
+-- 期限の切れた行を、古いものから 100 件だけ消す
+DELETE FROM sessions WHERE expires_at < NOW() ORDER BY expires_at LIMIT 100;
+
+-- 別名で、相関するサブクエリから対象の行の列を読む
+UPDATE accounts AS a
+SET balance = (SELECT sum(amount) FROM entries WHERE entries.account_id = a.id)
+WHERE a.id = $id;
+```
+
+* `AS <別名>` を書いた文は、`WHERE`、`SET`、`ORDER BY`、`RETURNING` で、対象の行の列を `<別名>.<列>` で読む。テーブルの名前では読めない。同じテーブルを読むサブクエリの中から、外側の行の列を区別して読むためである。
+* `ORDER BY` と `LIMIT` は、`WHERE` を満たす行から、文が書く行を選ぶ。文は、`ORDER BY` の順の先頭から `LIMIT` の数までの行を、書き換えるか消す。
+  * `ORDER BY` の項目は、`SELECT` と同じく書く。式は、文が書く前の行の値を読む。集計関数と [`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) は書けない（`INVALID_REQUEST`）。
+  * `ORDER BY` のキーが等しい行のうち、どれを選ぶかは決めない。`ORDER BY` のない `LIMIT` が選ぶ行も、決めない（[行の順序](#行の順序)）。
+  * `LIMIT` の式は、`INT64` の定数かパラメータである。値の規則は、`SELECT` と同じである（[行の順序](#行の順序)）。`LIMIT 0` の文は、行を読まず、書かない。
+  * 選ばなかった行については、`SET` などの式を評価しない（[評価の順](expressions.ja.md#評価の順)）。件数は、選んだ行の数である。
+  * `RETURNING` の行は、`ORDER BY` の順に返す。
+  * 理由：古い行から決まった数ずつ消す処理や、決まった順に決まった数の行だけを変える処理を、対象の主キーを先に読む文なしに、1 つの文で書けるようにするためである。`ORDER BY` を主キーか索引の順に読める文は、`LIMIT` の数の行を読んだところで走査をやめる。そのため、読んだ範囲も、その行までになる（[競合の条件](transactions.ja.md#競合の条件)）。
+* `START JOB` を付けた `UPDATE` と `DELETE` には、`ORDER BY`、`LIMIT`、`RETURNING` を書けない（[書ける文](jobs.ja.md#書ける文)）。
 
 ## upsert
 

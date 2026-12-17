@@ -466,3 +466,126 @@ func TestAMissingColumnIsNotFound(t *testing.T) {
 		},
 	})
 }
+
+// UPDATE and DELETE with ORDER BY and LIMIT write the first rows of ORDER
+// BY that WHERE passes, as many as LIMIT takes, whether the primary key
+// gives the order, in either direction, or no key does. RETURNING gives
+// them in the order of ORDER BY, and the count is their number. AS gives the
+// table a name, which a correlated subquery reads. LIMIT 0 writes nothing
+// and evaluates nothing; a LIMIT that is NULL or negative fails with
+// INVALID_VALUE. ORDER BY takes no aggregate and no ORDER BY SWITCH, and the
+// statement takes no ON ROW ERROR SKIP. START JOB takes AS, and no ORDER
+// BY, LIMIT, or RETURNING.
+func TestUpdateAndDeleteWriteTheRowsOfOrderByAndLimit(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createItems))
+			reset := func() {
+				cl.batch(t,
+					sqlStep("DELETE FROM items"),
+					sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'b', 5), (2, 'a', NULL), (3, 'c', 5), (4, 'a', 1), (5, 'B', 7)"),
+				)
+			}
+			idQty := cols("id", "INT64", "qty", "Nullable(INT64)")
+			for _, tc := range []struct {
+				sql  string
+				want []*osmiav1.Row
+				left []int64
+			}{
+				{"DELETE FROM items ORDER BY id LIMIT 2 RETURNING id, qty", []*osmiav1.Row{
+					values(int64Value(1), int64Value(5)), values(int64Value(2), nullValue())}, []int64{3, 4, 5}},
+				{"DELETE FROM items WHERE id < 5 ORDER BY id DESC LIMIT 1 RETURNING id, qty", []*osmiav1.Row{
+					values(int64Value(4), int64Value(1))}, []int64{1, 2, 3, 5}},
+				{"DELETE FROM items AS d ORDER BY d.name DESC, d.id LIMIT 2 RETURNING d.id, d.qty", []*osmiav1.Row{
+					values(int64Value(3), int64Value(5)), values(int64Value(1), int64Value(5))}, []int64{2, 4, 5}},
+				{"UPDATE items SET qty = qty * 10 ORDER BY qty NULLS FIRST, id DESC LIMIT 3 RETURNING id, qty", []*osmiav1.Row{
+					values(int64Value(2), nullValue()), values(int64Value(4), int64Value(10)), values(int64Value(3), int64Value(50))}, []int64{1, 2, 3, 4, 5}},
+				{"UPDATE items AS i SET qty = (SELECT max(j.id) FROM items AS j WHERE j.id < i.id) WHERE i.id > 1 ORDER BY i.id DESC LIMIT 2 RETURNING i.id, i.qty", []*osmiav1.Row{
+					values(int64Value(5), int64Value(4)), values(int64Value(4), int64Value(3))}, []int64{1, 2, 3, 4, 5}},
+				{"UPDATE items SET qty = 1 WHERE id > 3 LIMIT 9 RETURNING id, qty", []*osmiav1.Row{
+					values(int64Value(4), int64Value(1)), values(int64Value(5), int64Value(1))}, []int64{1, 2, 3, 4, 5}},
+				{"UPDATE items SET qty = 10 / (id - id) ORDER BY id LIMIT 0 RETURNING id, qty", nil, []int64{1, 2, 3, 4, 5}},
+				{"DELETE FROM items ORDER BY 10 / (id - id) LIMIT $p1 RETURNING id, qty", nil, []int64{1, 2, 3, 4, 5}},
+			} {
+				reset()
+				var params []*osmiav1.Value
+				if strings.Contains(tc.sql, "$p1") {
+					params = append(params, int64Value(0))
+				}
+				r := cl.batch(t, sqlStep(tc.sql, params...))[0]
+				checkResult(t, tc.sql, r, idQty, tc.want, true)
+				var left []*osmiav1.Row
+				for _, id := range tc.left {
+					left = append(left, values(int64Value(id)))
+				}
+				cl.checkBoth(t, "SELECT id FROM items", nil, cols("id", "INT64"), left, false)
+			}
+			reset()
+			r := cl.batch(t, sqlStep("DELETE FROM items WHERE qty = 5 LIMIT 1"))[0]
+			if r.GetCount() != 1 {
+				t.Errorf("DELETE ... LIMIT 1 of two rows has the count %d, want 1", r.GetCount())
+			}
+
+			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
+			for _, v := range []*osmiav1.Value{nullValue(), int64Value(-1)} {
+				cl.fails(t, invalidValue, sqlStep("UPDATE items SET qty = 1 ORDER BY id LIMIT $p1", v))
+				cl.fails(t, invalidValue, sqlStep("DELETE FROM items LIMIT $p1", v))
+			}
+			cl.fails(t, invalidRequest, sqlStep("UPDATE items SET qty = 1 ORDER BY count(*) LIMIT 1"))
+			cl.fails(t, invalidRequest, sqlStep("DELETE FROM items ORDER BY SWITCH $p1 WHEN 'a' THEN id END LIMIT 1", stringValue("a")))
+			for _, sql := range []string{
+				"START JOB UPDATE items SET qty = 1 ORDER BY id",
+				"START JOB DELETE FROM items LIMIT 1",
+				"START JOB DELETE FROM items WHERE id > 1 RETURNING id",
+				"START JOB CROSS TENANT UPDATE items AS i SET qty = 1 ORDER BY i.id LIMIT 1",
+			} {
+				cl.startJobFails(t, invalidRequest, sql)
+			}
+			cl.startJobFails(t, unimplemented, "START JOB UPDATE items AS i SET qty = 1 WHERE i.id > 1")
+			sql := "UPDATE items SET qty = 1 ORDER BY id LIMIT 1 ON ROW ERROR SKIP"
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": strconv.Itoa(strings.Index(sql, " ON ") + 1)}}, sqlStep(sql))
+			reset()
+			cl.checkBoth(t, "SELECT id FROM items", nil, cols("id", "INT64"), []*osmiav1.Row{
+				values(int64Value(1)), values(int64Value(2)), values(int64Value(3)), values(int64Value(4)), values(int64Value(5))}, false)
+		},
+	})
+}
+
+// An UPDATE with ORDER BY and LIMIT, in an order that no key gives,
+// evaluates SET, writes AUTO_INCREMENT, and checks CHECK on the rows that
+// LIMIT takes alone: x = 100 / denom divides by zero on each other row, and
+// seq = next_id would raise the counter of seq to the next_id of another
+// row, and x breaks the CHECK on another. A DELETE in that order does not
+// check the link that points to a row that it leaves.
+func TestAnOrderedLimitEvaluatesTheWriteOfItsRowsAlone(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE jobs (id INT64, k INT64, denom INT64, x Nullable(INT64), seq INT64 AUTO_INCREMENT, next_id INT64, PRIMARY KEY (id), CHECK (x IS NULL OR x < 50))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE refs (id INT64, job INT64, PRIMARY KEY (id), INDEX (job), LINK job_link (job) TO jobs ENFORCED)"))
+			cl.batch(t,
+				sqlStep("INSERT INTO jobs (id, k, denom, next_id) VALUES (1, 3, 0, 500), (2, 1, 4, 20), (3, 2, 0, 900), (4, 4, 1, 700)"),
+				sqlStep("INSERT INTO refs (id, job) VALUES (1, 2)"),
+			)
+			r := cl.batch(t, sqlStep("UPDATE jobs SET seq = next_id, x = 100 / denom ORDER BY k LIMIT 1 RETURNING id, seq, x"))[0]
+			checkResult(t, "the UPDATE of the first row of k", r, cols("id", "INT64", "seq", "INT64", "x", "Nullable(INT64)"),
+				[]*osmiav1.Row{values(int64Value(2), int64Value(20), int64Value(25))}, true)
+			r = cl.batch(t, sqlStep("INSERT INTO jobs (id, k, denom, next_id) VALUES (5, 9, 1, 0) RETURNING seq"))[0]
+			checkResult(t, "the INSERT after the UPDATE", r, cols("seq", "INT64"), []*osmiav1.Row{values(int64Value(21))}, true)
+			r = cl.batch(t, sqlStep("DELETE FROM jobs WHERE denom > 0 ORDER BY k DESC LIMIT 2 RETURNING id"))[0]
+			checkResult(t, "the DELETE of the last rows of k", r, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(5)), values(int64Value(4))}, true)
+			cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "DIVISION_BY_ZERO"}, sqlStep("UPDATE jobs SET x = 100 / denom ORDER BY k LIMIT 2"))
+		},
+	})
+}

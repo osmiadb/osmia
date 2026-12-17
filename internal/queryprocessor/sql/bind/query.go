@@ -349,7 +349,7 @@ func (b *binder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel sele
 // topOnlySwitch returns the error of ORDER BY SWITCH outside the top-level
 // query of a SELECT.
 func topOnlySwitch() error {
-	return dberr.New(reasons.InvalidRequest, "ORDER BY SWITCH is only allowed in the ORDER BY of the top-level query of a SELECT, and not in a subquery, WITH, INSERT ... SELECT, or EMIT")
+	return dberr.New(reasons.InvalidRequest, "ORDER BY SWITCH is only allowed in the ORDER BY of the top-level query of a SELECT, and not in a subquery, WITH, INSERT ... SELECT, EMIT, UPDATE, or DELETE")
 }
 
 // bindPaginatedSelect validates pagination eligibility on the top-level SELECT,

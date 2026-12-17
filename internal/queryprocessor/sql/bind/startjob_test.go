@@ -11,7 +11,8 @@ import (
 // statement that binds fails with UNIMPLEMENTED, as this server runs no
 // job. EXPLAIN takes START JOB of a DML statement, and not of ALTER TABLE.
 // An OPTIONAL item that a request can never omit fails with INVALID_REQUEST
-// there too.
+// there too, and so do ORDER BY, LIMIT, and RETURNING of an UPDATE or a
+// DELETE, also with CROSS TENANT.
 func TestStartJobBindsItsStatement(t *testing.T) {
 	cat := paramCatalog(t)
 	for _, c := range []struct {
@@ -32,6 +33,13 @@ func TestStartJobBindsItsStatement(t *testing.T) {
 		{"START JOB UPDATE t SET OPTIONAL s = 'x' WHERE id = $id", reasons.InvalidRequest},
 		{"EXPLAIN START JOB DELETE FROM t WHERE OPTIONAL (id = 1)", reasons.InvalidRequest},
 		{"START JOB DELETE FROM t WHERE OPTIONAL (id = $id)", reasons.Unimplemented},
+		{"START JOB UPDATE t AS x SET s = 'x' WHERE x.id = $id", reasons.Unimplemented},
+		{"START JOB UPDATE t SET s = 'x' ORDER BY id", reasons.InvalidRequest},
+		{"START JOB DELETE FROM t LIMIT 1", reasons.InvalidRequest},
+		{"START JOB DELETE FROM t RETURNING id", reasons.InvalidRequest},
+		{"START JOB CROSS TENANT UPDATE t SET s = 'x' LIMIT 1", reasons.InvalidRequest},
+		{"START JOB CROSS TENANT DELETE FROM t ORDER BY SWITCH $s WHEN 'a' THEN id END", reasons.InvalidRequest},
+		{"EXPLAIN START JOB DELETE FROM t ORDER BY id LIMIT 1", reasons.InvalidRequest},
 	} {
 		if _, err := bindInBound(t, c.sql, cat, cat); reasonOf(err) != c.want {
 			t.Errorf("bind %q = %v, want %v", c.sql, err, c.want.Reason())

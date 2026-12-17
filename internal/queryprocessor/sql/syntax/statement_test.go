@@ -283,7 +283,6 @@ func TestStatementErrors(t *testing.T) {
 		{"UPDATE t SET a == 1", 16, "expected an expression, found '='"},
 		{"DELETE t", 7, "expected FROM, found a name"},
 		{"DELETE FROM other(x)", 17, "expected the end of the statement, found '('"},
-		{"DELETE FROM t WHERE a = 1 LIMIT 1", 26, "expected the end of the statement, found a reserved word"},
 		{"DELETE FROM dead_letters(w) LIMIT", 33, "expected an expression, found the end of the statement"},
 		{"CREATE TABLE t (a INT64 DEFAULT 1 AUTO_INCREMENT)", 34, "expected ')', found a name"},
 		{"CREATE TABLE t (a INT64 AS (1))", 30, "expected STORED, found ')'"},

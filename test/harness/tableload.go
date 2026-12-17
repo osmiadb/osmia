@@ -37,9 +37,12 @@ import (
 //   - inserts into apTable, whose rows take the numbers of their tenants,
 //     sometimes after a SET AUTO_INCREMENT of the counter of the tenant to
 //     0, to a small value, or above every number so far (setAutoIncrement),
-//     updates of n of its rows at small keys, which move d with n, and
-//     deletes of such rows, sometimes after the deletes of their children,
-//     and inserts of children that name such rows;
+//     updates of n of its rows at small keys, which move d with n, also of
+//     the first rows of ORDER BY among them with LIMIT, in the order of the
+//     index of d and in an order that no index gives, and deletes of such
+//     rows, sometimes after the deletes of their children or of the last
+//     child with ORDER BY and LIMIT, and inserts of children that name such
+//     rows;
 //   - inserts into emTable, updates of its link, and a DELETE of a manager
 //     and the rows that name it;
 //   - reads that follow the links with paths, read the children of a row
@@ -627,6 +630,15 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]history.Step,
 		return []history.Step{s}, 0
 	case k < 114:
 		s := history.Step{SQL: "UPDATE " + check.ApTable + " SET n = n + $p1, w = $p2 WHERE id = $p3", Params: []history.Value{history.Int64Value(int64(rng.IntN(121) - 60)), w, p.apHot(rng)}}
+		switch rng.IntN(4) {
+		case 0:
+			// The rows at small keys in an order that no index gives: SET and
+			// CHECK run on the first row alone.
+			s.SQL = "UPDATE " + check.ApTable + " AS a SET n = a.n + $p1, w = $p2 WHERE a.id <= $p3 ORDER BY a.n DESC, a.id LIMIT 1"
+		case 1:
+			// The rows at small keys in the order of the index of d.
+			s.SQL = "UPDATE " + check.ApTable + " SET n = n + $p1, w = $p2 WHERE id <= $p3 ORDER BY d DESC, id DESC LIMIT 2"
+		}
 		if rng.IntN(3) == 0 {
 			s.SQL += " RETURNING id, n, d"
 		}
@@ -638,7 +650,13 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]history.Step,
 		id := p.apHot(rng)
 		del := history.Step{SQL: "DELETE FROM " + check.ApTable + " WHERE id = $p1", Params: []history.Value{id}}
 		if rng.IntN(2) == 0 {
-			return []history.Step{{SQL: "DELETE FROM " + check.AcTable + " WHERE p = $p1", Params: []history.Value{id}}, del}, 0
+			children := history.Step{SQL: "DELETE FROM " + check.AcTable + " WHERE p = $p1", Params: []history.Value{id}}
+			if rng.IntN(2) == 0 {
+				// The last child alone, in the reverse order of the key,
+				// which can leave children that fail the delete of the row.
+				children.SQL += " ORDER BY k DESC LIMIT 1"
+			}
+			return []history.Step{children, del}, 0
 		}
 		return []history.Step{del}, 0
 	case k < 134:

@@ -148,6 +148,7 @@ SELECT 10 / x FROM t WHERE x <> 0;
 ```
 
 * `WHERE` で除かれた行については、他の句の式を評価しない。
+* `UPDATE` と `DELETE` で `ORDER BY` と `LIMIT` が選ばなかった行については、`SET`、`RETURNING`、生成列、`CHECK` 制約の式を評価せず、自動採番もしない（[`UPDATE` と `DELETE`](sql.ja.md#update-と-delete)）。`ORDER BY` の式は、`WHERE` を通ったすべての行について評価する。
 * 1 つの `SELECT` の選択リストの項目のうち、`ORDER BY` と `DISTINCT` が使わないものは、`LIMIT` または[ページング](api.ja.md#ページング)の 1 ページが返す行についてだけ評価する。サブクエリ、`ARRAY(<query>)`、パスも、これに従う。
   * 他の行について、それらのエラーは起きない。それらが読む範囲も、トランザクションの読んだ範囲に入らない（[競合の条件](transactions.ja.md#競合の条件)）。
   * 理由：読む量と読んだ範囲が、候補の行の数で増えず、実行のしかたにもよらず、文だけで決まるようにするためである。

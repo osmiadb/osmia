@@ -512,3 +512,67 @@ func TestALimitReadsTheRangeUpToTheLastRowThatItTook(t *testing.T) {
 		}
 	}))
 }
+
+// An UPDATE or a DELETE with ORDER BY in the order of the primary key and
+// LIMIT reads the range of the keys up to the last row that it took, as a
+// SELECT with LIMIT does: a DELETE of the head of a queue does not conflict
+// with an insert at its tail, and conflicts with an insert before the row
+// that it took. In the reverse order, it reads from the end of the range.
+// LIMIT 0 reads nothing.
+func TestAnOrderedWriteWithLimitReadsUpToTheLastRowThatItTook(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE q (id INT64, v INT64, PRIMARY KEY (id))"),
+			sqlStep("CREATE TABLE marks (id INT64, PRIMARY KEY (id))"),
+		)
+		fill := "INSERT INTO q (id, v) VALUES (10, 0), (20, 0), (30, 0), (40, 0), (50, 0) ON CONFLICT (id) DO UPDATE SET v = 0"
+		cl.batch(t, sqlStep(fill))
+		mark := int64(0)
+		for _, cc := range []struct {
+			name, sql string
+			rows      []int64
+			// write is the batch that commits while the transaction runs.
+			write    string
+			conflict bool
+		}{
+			{"DELETE ORDER BY id LIMIT 1, and an insert at the tail", "DELETE FROM q ORDER BY id LIMIT 1 RETURNING id", []int64{10},
+				"INSERT INTO q (id, v) VALUES (60, 0)", false},
+			{"DELETE ORDER BY id LIMIT 1, and an insert before its row", "DELETE FROM q ORDER BY id LIMIT 1 RETURNING id", []int64{10},
+				"INSERT INTO q (id, v) VALUES (5, 0)", true},
+			{"DELETE ORDER BY id DESC LIMIT 1, and an insert at the head", "DELETE FROM q ORDER BY id DESC LIMIT 1 RETURNING id", []int64{50},
+				"INSERT INTO q (id, v) VALUES (5, 0)", false},
+			{"DELETE ORDER BY id DESC LIMIT 1, and an insert after its row", "DELETE FROM q ORDER BY id DESC LIMIT 1 RETURNING id", []int64{50},
+				"INSERT INTO q (id, v) VALUES (60, 0)", true},
+			{"UPDATE ORDER BY id LIMIT 2, and an update of the third row", "UPDATE q SET v = v + 1 ORDER BY id LIMIT 2 RETURNING id", []int64{10, 20},
+				"UPDATE q SET v = 7 WHERE id = 30", false},
+			{"UPDATE ORDER BY id LIMIT 2, and an update of its second row", "UPDATE q SET v = v + 1 ORDER BY id LIMIT 2 RETURNING id", []int64{10, 20},
+				"UPDATE q SET v = 7 WHERE id = 20", true},
+			{"UPDATE WHERE id > 15 ORDER BY id LIMIT 1, and an insert past its row", "UPDATE q SET v = v + 1 WHERE id > 15 ORDER BY id LIMIT 1 RETURNING id", []int64{20},
+				"INSERT INTO q (id, v) VALUES (25, 0)", false},
+			{"DELETE LIMIT 0, and an insert", "DELETE FROM q ORDER BY id LIMIT 0 RETURNING id", nil,
+				"INSERT INTO q (id, v) VALUES (5, 0)", false},
+		} {
+			t.Run(cc.name, func(t *testing.T) {
+				mark++
+				tx := cl.begin(t, &osmiav1.BeginTx{})
+				r := tx.run(t, sqlStep(cc.sql))
+				if got := rowInt64s(r.GetRows().GetRows(), 0); !slices.Equal(got, cc.rows) {
+					t.Fatalf("%s = %v, want %v", cc.sql, got, cc.rows)
+				}
+				tx.run(t, sqlStep("INSERT INTO marks (id) VALUES ($p1)", int64Value(mark)))
+				cl.batch(t, sqlStep(cc.write))
+				got := tx.commit(t)
+				switch {
+				case cc.conflict && (got.code != connect.CodeAborted || got.reason != "TX_CONFLICT"):
+					t.Errorf("the commit after %q = %v, want TX_CONFLICT", cc.write, got)
+				case !cc.conflict && got.code != 0:
+					t.Errorf("the commit after %q = %v, want the commit", cc.write, got)
+				}
+				cl.batch(t, sqlStep("DELETE FROM q WHERE id IN (5, 25, 60)"), sqlStep(fill))
+			})
+		}
+	}))
+}

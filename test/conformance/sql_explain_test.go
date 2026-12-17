@@ -1106,3 +1106,34 @@ func TestExplainOfOrderBySwitchKeepsTheRowsOfEachRead(t *testing.T) {
 		},
 	})
 }
+
+// EXPLAIN of an UPDATE or a DELETE with ORDER BY and LIMIT shows the reads
+// that a SELECT with the same WHERE, ORDER BY, and LIMIT shows: the index
+// that gives the order of ORDER BY is a read of the statement. The path of
+// the reads is the alias of AS.
+func TestExplainShowsTheOrderOfAnUpdateAndADelete(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE tags (id INT64, v INT64, w INT64, name STRING, PRIMARY KEY (id), INDEX (v), INDEX (w))"))
+			for _, tc := range []struct {
+				write, read string
+				want        []*osmiav1.Row
+			}{
+				{"DELETE FROM tags ORDER BY id DESC LIMIT 1", "SELECT * FROM tags ORDER BY id DESC LIMIT 1", []*osmiav1.Row{readOf("tags")}},
+				{"DELETE FROM tags ORDER BY w LIMIT 2", "SELECT * FROM tags ORDER BY w LIMIT 2", []*osmiav1.Row{keyRead("tags", "INDEX", "w")}},
+				{"UPDATE tags AS t SET name = 'x' WHERE t.v > 1 ORDER BY t.w DESC LIMIT 1", "SELECT * FROM tags AS t WHERE t.v > 1 ORDER BY t.w DESC LIMIT 1",
+					[]*osmiav1.Row{keyReadAs("t", "tags", "INDEX", "v", "v"), keyReadAs("t", "tags", "INDEX", "w")}},
+				{"UPDATE tags SET name = 'x' WHERE id > 1 ORDER BY name LIMIT 1", "SELECT * FROM tags WHERE id > 1 ORDER BY name LIMIT 1", []*osmiav1.Row{readOf("tags", "id")}},
+			} {
+				cl.checkBoth(t, "EXPLAIN "+tc.read, nil, explainColumns, tc.want, true)
+				cl.checkBoth(t, "EXPLAIN "+tc.write, nil, explainColumns, tc.want, true)
+			}
+		},
+	})
+}

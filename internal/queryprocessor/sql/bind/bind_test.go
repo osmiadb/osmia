@@ -755,3 +755,49 @@ func TestAnOutputNameInQuotesKeepsItsCase(t *testing.T) {
 		}
 	}
 }
+
+// UPDATE and DELETE take AS <alias>, ORDER BY, and LIMIT. With an alias,
+// the statement reads the columns of its row by the alias, also from a
+// subquery that reads the same table, and not by the name of the table.
+// ORDER BY reads the row of the table, calls no aggregate function, and is
+// no ORDER BY SWITCH. LIMIT takes an INT64 that reads no column.
+func TestUpdateAndDeleteBindAliasOrderAndLimit(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for sql, want := range map[string]reasons.Error{
+		"UPDATE t AS u SET name = (SELECT max(name) FROM t WHERE t.id < u.id) WHERE u.id > 1 RETURNING u.id": {},
+		"DELETE FROM t AS d WHERE d.id IN (SELECT id FROM t WHERE t.id = d.id) ORDER BY d.name DESC LIMIT 1": {},
+		"UPDATE t SET name = 'x' ORDER BY name NULLS FIRST, id DESC LIMIT $n":                                {},
+		"DELETE FROM t ORDER BY lower(name) LIMIT 0":                                                         {},
+		"UPDATE t AS u SET name = 'x' WHERE t.id = 1":                                                        reasons.ObjectNotFound,
+		"DELETE FROM t AS d RETURNING t.id":                                                                  reasons.ObjectNotFound,
+		"UPDATE t SET name = 'x' ORDER BY count(*)":                                                          reasons.InvalidRequest,
+		"DELETE FROM t ORDER BY SWITCH $s WHEN 'a' THEN id END":                                              reasons.InvalidRequest,
+		"DELETE FROM t ORDER BY nope":                                                                        reasons.ObjectNotFound,
+		"DELETE FROM t LIMIT 'a'":                                                                            reasons.TypeMismatch,
+		"UPDATE t SET name = 'x' LIMIT id":                                                                   reasons.ObjectNotFound,
+	} {
+		s, err := bindIn(t, sql, c, c)
+		if got := reasonOf(err); got != want || (err == nil) != (want == reasons.Error{}) {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		var tb Table
+		var rows Rows
+		switch s := s.(type) {
+		case *Update:
+			tb, rows = s.Table, s.Rows
+		case *Delete:
+			tb, rows = s.Table, s.Rows
+		}
+		if want := map[bool]string{false: "t", true: sql[strings.Index(sql, " AS ")+4:][:1]}[strings.Contains(sql, " AS ")]; tb.As != want {
+			t.Errorf("bind %q: the table has the name %q, want %q", sql, tb.As, want)
+		}
+		if strings.Contains(sql, "ORDER BY") != (len(rows.Order) > 0) || strings.Contains(sql, "LIMIT") != (rows.Limit != nil) {
+			t.Errorf("bind %q: ORDER BY %v and LIMIT %v", sql, rows.Order, rows.Limit)
+		}
+	}
+}

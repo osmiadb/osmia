@@ -226,7 +226,7 @@ func (c *colNode) readParts(sh *shardUnit) []cpartRow {
 			}
 			for start := 0; start < r.Rows(); start += colpart.MaxBatchRows {
 				n := min(colpart.MaxBatchRows, r.Rows()-start)
-				if err := r.Read(&b, start, n, []uint64{3, 4}); err != nil {
+				if err := r.Read(&b, start, n, []uint64{3, 4}, colpart.SysAll); err != nil {
 					c.t.Fatal(err)
 				}
 				for i := range n {

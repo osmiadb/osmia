@@ -731,7 +731,7 @@ func scan(proj colpart.TableProjection, cols []Column, skip func(pv colpart.Part
 				end := int(s.StartRow + s.RowCount)
 				for start := int(s.StartRow); start < end; start += colpart.MaxBatchRows {
 					n := min(colpart.MaxBatchRows, end-start)
-					if err := rr.Read(&b, start, n, ids); err != nil {
+					if err := rr.Read(&b, start, n, ids, colpart.SysAll); err != nil {
 						return nil, err
 					}
 					if b.Len != n || len(b.Sel) != n || len(b.RowIDs) != n {

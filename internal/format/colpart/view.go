@@ -69,10 +69,26 @@ type ZoneMap struct {
 type RowGroupReader interface {
 	// Rows returns the number of rows of the Row Group.
 	Rows() int
-	// Read resets dst, and fills it with n rows from the row start, and with
-	// the values of the columns cols. n is at most MaxBatchRows. A column of
-	// cols that the file has no values of gets a Vec of KindInvalid: the
-	// caller knows the value of a column that was added after the file was
-	// written.
-	Read(dst *ColBatch, start, n int, cols []uint64) error
+	// Read resets dst, and fills it with n rows from the row start, with
+	// the system values sys of each row, and with the values of the columns
+	// cols. n is at most MaxBatchRows. The slices of dst of the system
+	// values that sys does not name stay empty. A column of cols that the
+	// file has no values of gets a Vec of KindInvalid: the caller knows the
+	// value of a column that was added after the file was written.
+	Read(dst *ColBatch, start, n int, cols []uint64, sys Sys) error
 }
+
+// Sys is a set of the system values of the rows of a batch: the values of
+// a row that are not the value of a column.
+type Sys uint8
+
+const (
+	// SysRowIDs fills RowIDs.
+	SysRowIDs Sys = 1 << iota
+	// SysPKs fills PKs.
+	SysPKs
+	// SysKVBytes fills KVBytes.
+	SysKVBytes
+	// SysAll fills each system value.
+	SysAll = SysRowIDs | SysPKs | SysKVBytes
+)

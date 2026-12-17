@@ -153,6 +153,6 @@ type shardRowGroup struct {
 	decode func(fn func(v View) error) error
 }
 
-func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
-	return r.decode(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols) })
+func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []uint64, sys colpart.Sys) error {
+	return r.decode(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols, sys) })
 }

@@ -685,17 +685,24 @@ func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bi
 	if err != nil {
 		return err
 	}
+	// fileBM holds no row that the transaction put, and no row that it
+	// deleted, so only a key that it wrote of another row needs the primary
+	// keys of the batch.
+	sys := colpart.SysRowIDs
+	if len(ct.dirty) > 0 {
+		sys |= colpart.SysPKs
+	}
 	end := int(g.sp.StartRow + g.sp.RowCount)
 	for start := int(g.sp.StartRow); start < end; start += colpart.MaxBatchRows {
 		n := min(colpart.MaxBatchRows, end-start)
-		if err := reader.Read(&c.batch, start, n, c.ids); err != nil {
+		if err := reader.Read(&c.batch, start, n, c.ids, sys); err != nil {
 			return err
 		}
 		b := &c.batch
 		c.cb.bind(ct, b)
 		for i := range b.Len {
 			rid := b.RowIDs[i]
-			if !fileBM.Contains(rid) || ct.dirty[string(b.PKs.At(i))] {
+			if !fileBM.Contains(rid) || sys&colpart.SysPKs != 0 && ct.dirty[string(b.PKs.At(i))] {
 				continue
 			}
 			vals := make([][]byte, len(sel.cols))

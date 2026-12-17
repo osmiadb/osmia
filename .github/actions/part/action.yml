@@ -169,6 +169,13 @@ runs:
         HARNESS_A='^TestCrashPoints'
         HARNESS_B='^TestC'
         HARNESS_C='^TestR'
+        # The tests that run the faults or a script with a defect switch skip
+        # themselves with the race detector, and run once in the part
+        # harness-defects. Their names start with TestRunFaults,
+        # TestColumnarRunReports, TestColumnarStateCheckReportsADefect, or
+        # TestScheduleDefect. The other tests whose names start with
+        # TestRunFaults run there too.
+        HARNESS_DEFECTS='^(TestRunFaults|TestColumnarRunReports|TestColumnarStateCheckReportsADefect|TestScheduleDefect)'
         # In the same way, the conformance parts without the race detector
         # whose names end in -a run the tests whose names match
         # CONFORMANCE_A, and the parts whose names end in -b the others.
@@ -280,12 +287,11 @@ runs:
           # also runs the tests of the scale (TestScale*), which measure
           # memory and disk, and which the merge queue leaves out.
           harness-no-race)
-            unit -cpu 1,4 -shuffle=on -count=1 -tags osmiatest -skip '^TestShortRun$|^TestRunFaults' -- ./test/harness -args -processes -seed=new ;;
-          # The tests that run the faults with a defect switch skip
-          # themselves with the race detector. Their names start with
-          # TestRunFaults. Each runs with its default seed.
+            unit -cpu 1,4 -shuffle=on -count=1 -tags osmiatest -skip "^TestShortRun\$|$HARNESS_DEFECTS" -- ./test/harness -args -processes -seed=new ;;
+          # The tests with a defect switch (HARNESS_DEFECTS), once each, with
+          # the default seed.
           harness-defects)
-            unit -count=1 -shuffle=on -tags osmiatest -run '^TestRunFaults' -- ./test/harness -args -processes ;;
+            unit -count=1 -shuffle=on -tags osmiatest -run "$HARNESS_DEFECTS" -- ./test/harness -args -processes ;;
           # TestShortRun on every fixed seed, without the race detector.
           # With every fixed seed, it also checks the scenes of the short
           # run, which need them all.

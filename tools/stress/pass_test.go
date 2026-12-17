@@ -342,7 +342,7 @@ func TestAStopKillsAGoThatDoesNotEndAtSIGQUIT(t *testing.T) {
 }
 
 // A stop names each test that ran: a test that is not paused and has no
-// subtest that is not paused. A package where no test ran is named with no
+// subtest that did not end. A package where no test ran is named with no
 // test.
 func TestAStopNamesTheTestsThatRan(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -371,5 +371,38 @@ func TestAStopNamesTheTestsThatRan(t *testing.T) {
 			t.Errorf("stderr\n%s\nwant\n%s", stderr, want)
 		}
 		checkFailures(t, code, stderr, failures, "p\tTestA\tstopped\t1\np\tTestC\tstopped\t1\nr\t-\tstopped\t1\n")
+	})
+}
+
+// The test binary of p ends at its time limit while two parallel tests
+// wait for their parallel subtests. TestP/a of TestP runs, and TestP/b
+// waits for its turn. Each subtest of TestQ waits for its turn, so TestQ
+// waits too and did not run. The end of the package names TestP alone.
+func TestTheEndOfAPackageNamesNoParentThatWaitsForItsSubtests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &fakeGo{code: 1, steps: steps(
+			ev("start", "p", ""),
+			ev("run", "p", "TestP"),
+			ev("pause", "p", "TestP"),
+			ev("run", "p", "TestQ"),
+			ev("pause", "p", "TestQ"),
+			ev("cont", "p", "TestP"),
+			ev("run", "p", "TestP/a"),
+			ev("pause", "p", "TestP/a"),
+			ev("run", "p", "TestP/b"),
+			ev("pause", "p", "TestP/b"),
+			ev("cont", "p", "TestQ"),
+			ev("run", "p", "TestQ/x"),
+			ev("pause", "p", "TestQ/x"),
+			ev("cont", "p", "TestP/a"),
+			out("p", "", "panic: test timed out after 10m0s\n"),
+			frame("p", "", "FAIL\tp\t600.000s\n"),
+			ended("fail", "p", "", 600),
+		)}
+		// The pass takes a second, so no second pass fits in the budget.
+		g.steps[0].wait = time.Second
+		failures := filepath.Join(t.TempDir(), "failures.tsv")
+		code, _, stderr := runStress(&fakeEnv{runs: []*fakeGo{g}}, "-budget=1s", "-deadline=1h", "-failures", failures, "--", "./p")
+		checkFailures(t, code, stderr, failures, "p\tTestP\tfailed\t1\n")
 	})
 }

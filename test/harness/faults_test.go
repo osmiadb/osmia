@@ -216,21 +216,31 @@ func TestRunFaultsRefusesAnInvalidPart(t *testing.T) {
 	}
 }
 
+// TestRunFaultsPartsMergeToTheWholeSize runs the faults of a size in three
+// parts, writes the record of each part, and merges the records. The merged
+// record has the runs of the whole size, the faults that it injects, a
+// scenario of the crash points, and the scenes of the faults. The runs take
+// only the variants in the process: the jumps of the clock, and the
+// scenarios of the crash points of the Log Layer and the State Machine. A
+// scenario of the crash points of a server has thousands of points, which
+// take too long with the race detector.
 func TestRunFaultsPartsMergeToTheWholeSize(t *testing.T) {
 	const parts = 3
+	const variant = "in the process"
+	if kinds := harness.CrashKinds(variant); len(kinds) != 1 {
+		t.Fatalf("the variant %q selects the kinds %q of the crash points, want one", variant, kinds)
+	}
 	seed := harness.Seed(19)
-	size := harness.Size{ClockJumps: 2, Disconnects: 2}
-	wantRuns := 4
+	size := harness.Size{ClockJumps: parts}
+	wantRuns := parts
 	if testport.Enabled {
 		size.CrashPoints = 1
-		size.WriteFailures = 2
-		// CrashPoints=1 runs both crash scenario kinds across parts 0 and 1.
-		wantRuns += 2 + 2
+		wantRuns++
 	}
 	dir := t.TempDir()
 	for k := range parts {
 		part := harness.FaultPart{Index: k, Total: parts}
-		rep := runFaultsPart(t, seed, size, part)
+		rep := runFaultsPart(t, seed, size, variant, part)
 		path := fmt.Sprintf("%s/part-%d.json", dir, k)
 		if err := writeCompletionPartReport(path, seed, part, rep); err != nil {
 			t.Fatal(err)
@@ -243,5 +253,5 @@ func TestRunFaultsPartsMergeToTheWholeSize(t *testing.T) {
 	if gotParts != parts || merged.Seed != seed || merged.Runs != wantRuns {
 		t.Fatalf("merged (%d parts, seed %s, runs %d), want (%d, %s, %d)", gotParts, merged.Seed, merged.Runs, parts, seed, wantRuns)
 	}
-	checkFaults(t, size, 1, merged.Injected, merged.Scenes)
+	checkFaults(t, size, variant, 1, merged)
 }

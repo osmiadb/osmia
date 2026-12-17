@@ -154,7 +154,9 @@ type Expr struct {
 	// and nil for another expression.
 	arith *arithChain
 	// constant is the value of a constant, and nil for another expression.
+	// param is true for a parameter.
 	constant *types.Value
+	param    bool
 	// shortcut is the key that the expression takes from the keys of an
 	// ENFORCED link without the read of the target row, and nil for another
 	// expression.

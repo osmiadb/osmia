@@ -266,9 +266,11 @@ func semiItemTables(t *testing.T, l *Processor) {
 // one is no semi-join, and reads as any other IN and EXISTS do, whatever
 // the number of the candidates of the scan: the scan of o reads o without
 // the narrowing of a semi-join, and EXPLAIN lists no Probe of IN. An
-// expression that fails on an inner row of a probed key fails the
-// statement for a scan of many candidates, which would pull back, as for a
-// scan of few, which would probe lazily.
+// expression that fails on an inner row, of a probed key or of another,
+// fails the statement for a scan of many candidates, which would pull
+// back, as for a scan of few, which would probe lazily. Neither is a
+// condition of IN other than a comparison of columns with constants and
+// parameters, nor an item of EXISTS that reads no operand and can fail.
 func TestAQueryThatCanDifferInTheTwoWaysIsNoSemiJoin(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	semiItemTables(t, l)
@@ -294,12 +296,20 @@ func TestAQueryThatCanDifferInTheTwoWaysIsNoSemiJoin(t *testing.T) {
 		"SELECT o.id FROM o WHERE %sEXISTS (SELECT 1 / iv.v FROM iv WHERE iv.y = o.x) ORDER BY o.id",
 		"SELECT o.id FROM o WHERE %sEXISTS (SELECT 1 FROM iv WHERE iv.y = o.x ORDER BY 1 / iv.v) ORDER BY o.id",
 		"SELECT o.id FROM o WHERE %so.x IN (SELECT iv.y FROM iv ORDER BY 1 / (iv.v - 2)) ORDER BY o.id",
+		"SELECT o.id FROM o WHERE %so.x IN (SELECT iv.y FROM iv WHERE 1 / (iv.v - 2) < 0) ORDER BY o.id",
 	} {
 		for _, few := range []string{"", "o.flag = 1 AND "} {
 			q := fmt.Sprintf(sql, few)
 			err := l.Query(t.Context(), tenant.Key{}, q, nil, &queryRows{})
 			wantReason(t, q, err, reasons.DivisionByZero)
 		}
+	}
+	// The transaction added no row to marks, so last_insert_value fails on
+	// each row that the statement evaluates it on.
+	for _, few := range []string{"", "o.flag = 1 AND "} {
+		q := fmt.Sprintf("SELECT o.id FROM o WHERE %sEXISTS (SELECT last_insert_value(marks.id) FROM iv WHERE iv.y = o.x) ORDER BY o.id", few)
+		err := l.Query(t.Context(), tenant.Key{}, q, nil, &queryRows{})
+		wantReason(t, q, err, reasons.InvalidRequest)
 	}
 }
 

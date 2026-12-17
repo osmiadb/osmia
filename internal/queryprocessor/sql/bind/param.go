@@ -145,9 +145,11 @@ func (b *binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 		return nil, err
 	}
 	ids, i := b.ids, p.Index
-	return newExpr(spec.Type, func(_ []types.Value, env *Env) (types.Value, error) {
+	x := newExpr(spec.Type, func(_ []types.Value, env *Env) (types.Value, error) {
 		return env.Params[ids[i]], nil
-	}), nil
+	})
+	x.param = true
+	return x, nil
 }
 
 // paramOccurrence records the occurrence p of a named parameter. The name

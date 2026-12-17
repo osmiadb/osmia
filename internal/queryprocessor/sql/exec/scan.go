@@ -1067,13 +1067,16 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
 	keyRange := access.Range{Key: bp.OrderKey}
+	// wholeKey is true when the scan reads each live row: no range narrows
+	// the order of the primary key.
+	wholeKey := bp.OrderKey.Kind == catalog.PrimaryKeyKind
 	if bp.OrderByKey {
 		r, empty, rest := splitTopLevelKeyRange(localWhere, bp.OrderKey)
 		if empty {
 			return nil
 		}
 		if r != nil {
-			keyRange = *r
+			keyRange, wholeKey = *r, false
 		}
 		localWhere = rest
 	}
@@ -1105,17 +1108,30 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		}
 		return o
 	}
+	// rows counts the candidates of the scan in the order of its key, or of
+	// the primary key for a scan in another order, up to the cutoff of a
+	// page: the candidates are the same in each order.
 	rows := scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
-		o := withWhere(where)
-		o.Columns = []int{}
-		return access.ScanBitmap(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, int) (bool, error) { return row(), nil })
+		rng, src := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, rowSource
+		if bp.OrderByKey {
+			rng = keyRange
+			if bp.OrderSource != nil {
+				src = bp.OrderSource
+			}
+		}
+		opts := access.PageScanOptions{Where: where, LazyLinks: lazyLinks, NonNullKey: rng.Key.Kind == catalog.UniqueKeyKind}
+		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, opts, func(access.Row, int) (access.PageAction, error) {
+			return pageAction(row()), nil
+		})
+		return err
 	})
 	chosen, err := r.chooseBitmapSemis(s, localWhere, env, func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
-		if where == nil || len(lazyLinks) > 0 || bp.OrderByKey {
+		if where == nil || len(lazyLinks) > 0 || bp.OrderByKey && !wholeKey {
 			return rows(tx, acct, where, limit)
 		}
-		// The candidates of a scan in the order of its row IDs are the rows
-		// of the bitmap of its predicate.
+		// The candidates of a scan of each live row, in the order of its
+		// row IDs or of its primary key, are the rows of the bitmap of its
+		// predicate.
 		res, err := access.EvalBitmap(tx, acct, r.table(s.Table.TableRef), where)
 		if err != nil {
 			return 0, false, err

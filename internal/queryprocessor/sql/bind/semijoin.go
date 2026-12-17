@@ -34,10 +34,11 @@ import (
 // subquery or a path in its conditions and items, or a Volatile expression;
 // and a column of its inner key has a single-column index, or is the first
 // column of the primary key or of a UNIQUE constraint, so that Probe reads
-// a range of a key. The other conditions of the query of EXISTS compare
-// columns of its table with constants and parameters alone, as the Pull of
-// EXISTS evaluates them on inner rows that no row of the level names, where
-// such a comparison cannot fail. For the same reason, each item of its
+// a range of a key. The conditions of the query of IN, and the other
+// conditions of the query of EXISTS, compare columns of its table with
+// constants and parameters alone, as Pull evaluates them on inner rows that
+// no row of the level names, where such a comparison cannot fail. For the
+// same reason, each item of its
 // ORDER BY, and each item of the query of EXISTS, is a column of its table,
 // a constant, or a parameter: Pull and Probe evaluate them on different
 // rows, or not at all. A CROSS TENANT query has no semi-join.
@@ -261,8 +262,11 @@ func (b *binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
 	if b.cross || !q.Fixed() || !scanned(xs, sc) {
 		return nil
 	}
+	// Pull evaluates the conditions of the query on every inner row, and
+	// Probe on the inner rows of the probed keys alone, so each is one
+	// whose evaluation cannot fail.
 	t, ok := semiInner(q.Query)
-	if !ok || slices.ContainsFunc(andTerms(q.Query.Where), func(x *Expr) bool { return x.Queries }) {
+	if !ok || slices.ContainsFunc(andTerms(q.Query.Where), func(x *Expr) bool { return !safeTerm(x) }) {
 		return nil
 	}
 	cols := make([]int, len(q.Query.Items))
@@ -388,10 +392,11 @@ func safeTerm(x *Expr) bool {
 
 // safeOperand reports whether x is a column of the table of its query, a
 // constant, or a parameter, whose evaluation on any row of that table
-// cannot fail.
+// cannot fail. Another expression, also one that reads no operand, such
+// as last_insert_value(), can fail.
 func safeOperand(x *Expr) bool {
 	_, col := innerColumn(x)
-	return col || x.Deps.None() && !x.Volatile && !x.Queries && len(x.operands) == 0
+	return col || x.constant != nil || x.param
 }
 
 // of returns s with the condition In, the expression in of IN, or nil for

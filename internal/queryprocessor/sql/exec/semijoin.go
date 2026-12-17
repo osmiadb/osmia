@@ -25,10 +25,15 @@ import (
 // access.SemiNoLocalPullLimit + 1, so the count takes each condition of the
 // scan, a range of a key, a bound of the order of the scan, the boundary
 // of a page, and a condition across a link, as the scan itself does. A
-// scan in the order of its row IDs, without a condition across a link,
-// takes the number from the bitmap of its candidates instead. A
-// scan by a key counts the rows of its ranges (chooseRangeSemis), and a
-// scan in a bitmap plan the rows of the scan of the access layer that it
+// count that can pass over rows that are not candidates stops at the cutoff
+// of a page, so that it reads no more than a page reads, also for a scan
+// without a page: it then knows only that the scan has at least the
+// candidates that it read, so a scan with more inner keys than that probes
+// lazily. A scan whose candidates are the rows of the bitmap of its
+// predicate, without a condition across a link, takes their number from
+// the bitmap instead. A scan by a key counts the rows of its ranges
+// (chooseRangeSemis, and choosePageRangeSemis for a page), and a scan in a
+// bitmap plan the rows of the scan of the access layer that it
 // runs (chooseBitmapSemis). There, a semi-join that narrows the scan is a
 // BitmapSemiJoin, whose driver is a semiDriver: the scan puts the leaf of
 // its Pullback in its place, or leaves it out for a Lazy-probe, which
@@ -121,7 +126,8 @@ func (r *run) ProbeSemi(s *bind.SemiJoin, key, row []types.Value, env *bind.Env)
 // whose leaf narrows the rows of the scan by the keys of its inner rows, or
 // is nil when the scan does not narrow by them. env is the Env of the level
 // of the scan, and left, acct, rowSource, and hasBM what evalBitmapExpr
-// takes for leaf.
+// takes for leaf. pulled is the leaf of Pullback, which the scan holds in
+// acct once, whichever count or read of the scan asks for it.
 type semiDriver struct {
 	r         *run
 	s         *bind.SemiJoin
@@ -131,6 +137,7 @@ type semiDriver struct {
 	acct      func() *account.Statement
 	rowSource catalog.ReadSource
 	hasBM     bool
+	pulled    *access.BitmapExpr
 }
 
 // PullUpTo counts the inner keys of the semi-join, up to limit + 1, in a
@@ -153,10 +160,12 @@ func (d *semiDriver) Pullback() (*access.BitmapExpr, error) {
 	if _, err := d.s.In.Values(d.env); err != nil {
 		return nil, err
 	}
-	if d.leaf == nil {
-		return nil, nil
+	if d.leaf == nil || d.pulled != nil {
+		return d.pulled, nil
 	}
-	return d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource, d.hasBM)
+	leaf, err := d.r.evalBitmapExpr(d.leaf, d.left, d.env, d.acct, d.rowSource, d.hasBM)
+	d.pulled = leaf
+	return leaf, err
 }
 
 // Lazy makes the statement probe the semi-join lazily, with a memo, unless
@@ -187,9 +196,11 @@ func (r *run) pendingSemis(s *plan.Scan) []*bind.SemiJoin {
 }
 
 // semiCount counts the candidates of a scan, up to limit + 1, and reports
-// whether n is their number: n is at most limit, or the count knows it
-// from the bitmap of the candidates without reading them.
-type semiCount func(limit uint64) (n uint64, exact bool, err error)
+// whether the scan has at least n candidates: n is at most limit, or the
+// count knows their number from the bitmap of the candidates without
+// reading them. A count that stops at the cutoff of its read before it
+// reads them all gives the candidates that it read.
+type semiCount func(limit uint64) (n uint64, known bool, err error)
 
 // chooseSemis makes the statement choose for the semi-joins pending, one by
 // one, in env: count counts the candidates of the scan with the pending
@@ -201,14 +212,14 @@ func (r *run) chooseSemis(pending []*bind.SemiJoin, env *bind.Env, count semiCou
 		for _, p := range pending[i:] {
 			r.semi(p).mode = bind.SemiLazy
 		}
-		n, exact, err := count(access.SemiNoLocalPullLimit)
+		n, known, err := count(access.SemiNoLocalPullLimit)
 		for _, p := range pending[i:] {
 			r.semi(p).mode = bind.SemiUnchosen
 		}
 		if err != nil {
 			return err
 		}
-		if _, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: sj, env: env}, n, exact); err != nil {
+		if _, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: sj, env: env}, n, known); err != nil {
 			return err
 		}
 	}
@@ -248,6 +259,37 @@ func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) 
 		return access.Scan(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
 			return row(), nil
 		})
+	}))
+}
+
+// choosePageRangeSemis makes the statement choose for each semi-join of the
+// scan of the page pp by a key, when it has not chosen, as chooseRangeSemis
+// does, by the rows of the page: past the boundary of the token tok when
+// hasTok, in the reverse order of the key when reverse is true, up to the
+// cutoff scanLimit of the page.
+func (r *run) choosePageRangeSemis(pp *plan.PagePlan, left []types.Value, env *bind.Env, hasTok bool, tok decodedPageToken, reverse bool, scanLimit int64) error {
+	s := pp.Scan
+	pending := r.pendingSemis(s)
+	if len(pending) == 0 {
+		return nil
+	}
+	return r.chooseSemis(pending, env, rowCount(func(row func() bool) error {
+		scope := r.acct.Scope()
+		defer scope.Release()
+		rng, ok, err := values(s.Range, left, env, func() *account.Statement { return scope }, &rangeBuffer{})
+		if err != nil || !ok {
+			return err
+		}
+		opts := access.PageScanOptions{Reverse: reverse, ScanLimit: scanLimit}
+		if hasTok {
+			if b, ok := buildPageBoundary(pp, rng, tok); ok {
+				opts.Boundary = b
+			}
+		}
+		_, err = access.ScanPage(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, s, opts, func(access.Row, int) (access.PageAction, error) {
+			return pageAction(row()), nil
+		})
+		return err
 	}))
 }
 
@@ -415,7 +457,7 @@ func (unrecordedTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64,
 func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
 	return scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, access.PageScanNoLimit, 0, false, []int{}, nil
+		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, countScanLimit(o.ScanLimit), 0, false, []int{}, nil
 		_, err := access.ScanBitmapPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
@@ -428,7 +470,7 @@ func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitma
 func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
 	return scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit = where, access.PageScanNoLimit
+		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
 		_, err := access.ScanCrossLinkPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, types.Value, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
@@ -442,12 +484,23 @@ func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions)
 func (r *run) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
 	return scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
 		o := opts
-		o.Where, o.ScanLimit = where, access.PageScanNoLimit
+		o.Where, o.ScanLimit = where, countScanLimit(o.ScanLimit)
 		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, o, func(access.Row, int) (access.PageAction, error) {
 			return pageAction(row()), nil
 		})
 		return err
 	})
+}
+
+// countScanLimit returns the ScanLimit of the count of the candidates of a
+// scan whose ScanLimit is limit: the count of a page stops where the page
+// stops, and the count of a scan without a cutoff stops at the cutoff of a
+// page.
+func countScanLimit(limit int64) int64 {
+	if limit == access.PageScanNoLimit {
+		return 0
+	}
+	return limit
 }
 
 // pageAction returns PageContinue for more, and PageStop otherwise.

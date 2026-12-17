@@ -72,8 +72,9 @@ type SemiJoinDriver interface {
 }
 
 // ChooseSemiJoin chooses how a scan reads the inner rows of the semi-join
-// d, and makes d read them so: local is the number of the candidates that
-// the other conditions of the scan leave, when known is true. pulled is
+// d, and makes d read them so: the other conditions of the scan leave at
+// least local candidates, when known is true, so the scan pulls back at
+// most local inner keys, and probes lazily for more. pulled is
 // true when the scan pulls back, and leaf is then the leaf of Pullback.
 func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf *BitmapExpr, pulled bool, err error) {
 	limit := SemiNoLocalPullLimit

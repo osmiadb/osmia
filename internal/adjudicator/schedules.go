@@ -196,7 +196,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 	}
 	if count == 0 {
 		if next, ok := fd.Cron.Next(base); ok {
-			r.leave(next)
+			r.leave(DeadlineScheduleFire, next)
 		}
 		return nil
 	}
@@ -254,7 +254,7 @@ func (r *streamRun) fire(op commitrequest.ScheduleFire) error {
 // time at, when one comes.
 func (r *streamRun) leaveAfter(fd ScheduleFiring, at int64) {
 	if next, ok := fd.Cron.Next(at); ok {
-		r.leave(next)
+		r.leave(DeadlineScheduleFire, next)
 	}
 }
 

@@ -126,6 +126,30 @@
 // and not that it is visible at it, so the run alone keeps the promises of
 // the Stream, and still never conflicts.
 //
+// A Commit lets go of the token of serial between two such entries when the
+// first made the most events of an entry visible, and decides the request
+// again, so that other requests run between them. It checks the reads of
+// the request only once no due event is left. The drop of a Consumer, which
+// deletes its state in entries of their own before the entry of the
+// change of the catalog, lets go of the token between them in the same way,
+// and the Consumer takes no delivery and no settlement until the request
+// has its answer. A run alone holds the token through all of them.
+//
+// A run alone begins once the State Machine applied the last entry, so
+// that its snapshot is at that entry. It waits for the apply without the
+// token of serial, and holds a second token, turn, meanwhile: each request
+// that can append an entry takes turn before serial, so no entry comes
+// before the run begins. A read of the state of the Consumers takes serial
+// alone.
+//
+// Each run leaves the deadlines that its operations create, of the kinds
+// of DeadlineKind, and the answer gives the earliest as NextDue: the
+// visible_at of a scheduled event, the expiry of an event of a Stream with
+// a max_age, the end of the ack_wait of a delivery, the time at which a
+// waiting event is due again, the age of the oldest event of a DLQ, and the
+// next scheduled time of a Schedule. The node runs the transitions over
+// time at that time.
+//
 // The state of a Stream on a shard is in the KV Store, as the package
 // keyspace describes it: the indexes and the counts of the events of each
 // tenant under the keys of the tenant, and, under the keys of the Stream,
@@ -547,6 +571,11 @@ type Config struct {
 	// redelivery became due, or a settlement made room. The Adjudicator calls
 	// it while it decides no other request, so it does not block.
 	ConsumersReady func(ids []uint64)
+	// NextDue, when it is not nil, gets the earliest deadline that a
+	// committed request left, as the NextDue of its answer, once the Journal
+	// committed its entry: the time at which a request of the transitions
+	// over time has work. It must not block.
+	NextDue func(at int64)
 	// MaxSharedDataBytes, when it is positive, is the limit of the bytes of
 	// the data of the SHARED tables, and SharedData gives the LSN of the
 	// last applied entry and the bytes that the applied entries hold. Only
@@ -555,8 +584,9 @@ type Config struct {
 	SharedData         func() (logentry.LSN, int64)
 	// WaitApplied returns a channel that closes when the State Machine of
 	// the shard applied the entry at an LSN, or stopped. A ticket whose
-	// entry the Journal took lasts until it closes. When it is nil, a ticket
-	// ends at its release.
+	// entry the Journal took lasts until it closes, and a run alone begins
+	// once it closes for the last entry. When it is nil, a ticket ends at
+	// its release, and a run alone begins at once.
 	WaitApplied func(logentry.LSN) <-chan struct{}
 
 	// Memory, when it is not nil, is the budget of the memory of the node.
@@ -589,8 +619,14 @@ type Adjudicator struct {
 
 	// serial holds one token. A commit holds it while it decides its
 	// request and appends the entry. A run alone holds it from its start to
-	// its end.
+	// its end. turn holds one token too, which each taker of serial that can
+	// append an entry takes first and gives back once it holds serial: a
+	// run alone that waits for the shard to apply the entries before it
+	// holds turn and not serial, so no entry comes in the meantime.
 	serial chan struct{}
+	turn   chan struct{}
+	// waitApplied is the WaitApplied of the Config.
+	waitApplied func(logentry.LSN) <-chan struct{}
 	// appended is the LSN of the last entry that the Adjudicator appended,
 	// or the floor before the first one. Only the holder of the token of
 	// serial uses it. appendedAtomic mirrors appended for concurrent readers.
@@ -623,6 +659,8 @@ type Adjudicator struct {
 	// fenceChanged is the FenceChanged of the Config.
 	fences       *fences
 	fenceChanged func(tenant keyspace.Tenant, fenced bool)
+	// nextDue is the NextDue of the Config.
+	nextDue func(at int64)
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
 	bitmaps bitmapCache
@@ -683,6 +721,7 @@ func Start(c Config) *Adjudicator {
 		clock:      lc,
 		metrics:    c.Metrics,
 		serial:     make(chan struct{}, 1),
+		turn:       make(chan struct{}, 1),
 		appended:   c.Floor,
 		floor:      c.Floor,
 		refTickets: refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}, applied: c.WaitApplied},
@@ -699,6 +738,8 @@ func Start(c Config) *Adjudicator {
 
 		fences:       newFences(c.Fences),
 		fenceChanged: c.FenceChanged,
+		nextDue:      c.NextDue,
+		waitApplied:  c.WaitApplied,
 	}
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
@@ -775,8 +816,19 @@ func (a *Adjudicator) CatalogLSN() logentry.LSN { return logentry.LSN(a.catalogL
 // to its journal, or the initial floor before the first append.
 func (a *Adjudicator) AppendedLSN() logentry.LSN { return logentry.LSN(a.appendedAtomic.Load()) }
 
-// lock takes the token of serial. It fails when ctx ends first.
-func (a *Adjudicator) lock(ctx context.Context) error { return takeToken(ctx, a.serial) }
+// lock takes the token of serial, after the token of turn, which it gives
+// back once it holds serial. It fails when ctx ends first.
+func (a *Adjudicator) lock(ctx context.Context) error {
+	if err := takeToken(ctx, a.turn); err != nil {
+		return err
+	}
+	defer func() { <-a.turn }()
+	return takeToken(ctx, a.serial)
+}
+
+// lockRead takes the token of serial without the token of turn, for a read
+// that appends no entry. It fails when ctx ends first.
+func (a *Adjudicator) lockRead(ctx context.Context) error { return takeToken(ctx, a.serial) }
 
 // unlock gives back the token of serial.
 func (a *Adjudicator) unlock() { <-a.serial }
@@ -823,15 +875,20 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
 		if err := a.preload(ctx, req, &pre); err != nil {
+			a.endUnlocked(ctx, &pre)
 			return commitrequest.Answer{}, err
 		}
 		if a.afterPreload != nil {
 			a.afterPreload(ctx)
 		}
 		if err := a.lock(ctx); err != nil {
+			a.endUnlocked(ctx, &pre)
 			return commitrequest.Answer{}, err
 		}
 		ans, retry, err := a.decide(ctx, req, &pre, false)
+		if err != nil || !retry {
+			a.end(&pre, ans)
+		}
 		a.unlock()
 		if err != nil {
 			return commitrequest.Answer{}, err
@@ -862,8 +919,39 @@ type Alone struct {
 
 // Alone begins a run alone. It fails when ctx ends first. The caller ends the
 // run with Commit or with End.
+//
+// The run begins once the State Machine of the shard applied the last entry
+// that the Adjudicator appended, so that the snapshot of the run at that
+// entry needs no wait. Alone waits for it without the token of serial: it
+// holds the token of turn then, so no request appends an entry before the
+// run begins.
 func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
-	if err := a.lock(ctx); err != nil {
+	if err := takeToken(ctx, a.turn); err != nil {
+		return nil, err
+	}
+	defer func() { <-a.turn }()
+	if err := takeToken(ctx, a.serial); err != nil {
+		return nil, err
+	}
+	lsn := a.appended
+	if a.waitApplied == nil {
+		return &Alone{a: a, lsn: lsn}, nil
+	}
+	applied := a.waitApplied(lsn)
+	//detcheck:allow a run alone reads whether the shard applied the entries before it, without a wait
+	select {
+	case <-applied:
+		return &Alone{a: a, lsn: lsn}, nil
+	default:
+	}
+	a.unlock()
+	//detcheck:allow a run alone waits for the apply of the entries before it, or the end of its request
+	select {
+	case <-applied:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := takeToken(ctx, a.serial); err != nil {
 		return nil, err
 	}
 	return &Alone{a: a, lsn: a.appended}, nil
@@ -913,10 +1001,12 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	pre := preloaded{streams: initialWants(req, streams)}
 	for {
 		if err := r.a.preload(ctx, req, &pre); err != nil {
+			r.a.end(&pre, commitrequest.Answer{})
 			return commitrequest.Answer{}, err
 		}
 		ans, retry, err := r.a.decide(ctx, req, &pre, true)
 		if err != nil || !retry {
+			r.a.end(&pre, ans)
 			return ans, err
 		}
 	}
@@ -943,11 +1033,49 @@ func checkMarks(marks []commitrequest.Mark) error {
 // preloaded holds what a request needs that the caches did not hold, read
 // before the caller takes the token of serial. Its streams lives across the
 // tries of the request, and gathers what each try asked for.
+//
+// promoted and dropping live across the tries too: promoted is the Ticket
+// of the last entry that promoteDue appended for the request, or the zero
+// Ticket, and dropping holds the Consumers whose drop detachDropped began
+// for the request.
 type preloaded struct {
 	chunks   map[string]loadedChunk
 	counters map[string]loadedChunk
 	raised   map[string]loadedCounter
 	streams  *streamLoads
+	promoted logentry.Ticket
+	dropping []uint64
+}
+
+// end ends what the tries of the request left once the request has its
+// answer ans, or none: no one waits for the last promotion unless it is the
+// entry of ans, and the Consumers whose drop the request began take
+// requests again. The caller holds the token of serial.
+func (a *Adjudicator) end(pre *preloaded, ans commitrequest.Answer) {
+	if !pre.promoted.IsZero() && (ans.Kind != commitrequest.Committed || ans.Ticket != pre.promoted) {
+		a.waits.done(pre.promoted)
+	}
+	pre.promoted = logentry.Ticket{}
+	for _, id := range pre.dropping {
+		if s, ok := a.streams.cons.scheds[id]; ok {
+			s.dropping = false
+		}
+	}
+	pre.dropping = nil
+}
+
+// endUnlocked is end for a caller that does not hold the token of serial:
+// it takes the token for it, also when ctx ended, when the tries left
+// something to end.
+func (a *Adjudicator) endUnlocked(ctx context.Context, pre *preloaded) {
+	if pre.promoted.IsZero() && len(pre.dropping) == 0 {
+		return
+	}
+	if err := a.lock(context.WithoutCancel(ctx)); err != nil {
+		return
+	}
+	a.end(pre, commitrequest.Answer{})
+	a.unlock()
 }
 
 // preload reads the bitmap chunks, any evicted counters deleted in the same
@@ -972,23 +1100,26 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 
 // decide decides the request req, and appends its entry when it commits. The
 // caller holds the token of serial. retry is true when a cache dropped what
-// req needs after preload, or when the decision needs more of the state of
-// the Streams: the caller lets go of the token, preloads again, and decides
-// again.
+// req needs after preload, when the decision needs more of the state of
+// the Streams, or when decide appended an entry of a promotion or of the
+// drop of a Consumer and more of them follow: the caller lets go of the
+// token, preloads again, and decides again, so that other requests run
+// between the entries. A run alone holds the token through its request, and
+// decide then appends every such entry at once.
 //
 // decide first answers an OutboxDeliver that PAUSE OUTBOX or a fence of its
 // receiver holds back, with no entry, as heldDelivery says. Then it makes
 // visible the scheduled events of the Streams that req references whose
 // visible_at is at or before the leader time of req, in entries of their
-// own, as promoteDue does. Then it checks the reads of req
-// against the history, unless checked is true: a run alone checks them
-// before, as conflict does.
+// own, as promoteDue does: all of them, before the check of the reads. Then
+// it checks the reads of req against the history, unless alone is true: a
+// run alone checks them before, as conflict does.
 //
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
 // check comes before the check of the catalog, because a request that
 // aborts reads again. A request with no write gets the check only.
-func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, checked bool) (ans commitrequest.Answer, retry bool, err error) {
+func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, alone bool) (ans commitrequest.Answer, retry bool, err error) {
 	fence, err := a.fences.decide(req)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
@@ -1002,16 +1133,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	} else if held {
 		return commitrequest.Answer{Kind: commitrequest.Committed, OutboxDeliver: outcomes}, false, nil
 	}
-	var promoted logentry.Ticket
-	defer func() {
-		if !promoted.IsZero() && (ans.Kind != commitrequest.Committed || ans.Ticket != promoted) {
-			a.waits.done(promoted)
-		}
-	}()
-	if promoted, retry, err = a.promoteDue(ctx, pre.streams, now); err != nil || retry {
+	if retry, err = a.promoteDue(ctx, pre, now, !alone); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
-	if !checked {
+	if !alone {
 		if ans, ok := a.conflict(req); ok {
 			return ans, false, nil
 		}
@@ -1022,7 +1147,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if retry, err := a.detachDropped(ctx, req, pre.streams, now); err != nil || retry {
+	if retry, err := a.detachDropped(ctx, req, pre, now, !alone); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
 	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
@@ -1060,7 +1185,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone,
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next, TickLeft: run.tickGone,
 			OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
@@ -1136,24 +1261,23 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 // state of its tenants and the keys of the Stream that its DLQ holds. The entry of req then deletes what is
 // left of its state. Each entry changes at most maxConsumerChanges tenants
 // or events. A Consumer whose Stream req drops as well needs none of it.
-// retry is true when a step needs state that the cache does not hold.
-func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Request, loads *streamLoads, now time.Time) (retry bool, err error) {
-	if loads == nil || !req.ChangesCatalog {
+// retry is true when a step needs state that the cache does not hold, and,
+// when yield is true, after an entry that left more of the drop: the
+// Consumer stays dropping across the tries, so that no request between
+// them delivers or settles its events, until the request has its answer.
+func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Request, pre *preloaded, now time.Time, yield bool) (retry bool, err error) {
+	if pre.streams == nil || !req.ChangesCatalog {
 		return false, nil
 	}
 	ids, streams := droppedConsumers(req.Mutations)
-	defer func() {
-		for _, id := range ids {
-			if s, ok := a.streams.cons.scheds[id]; ok {
-				s.dropping = false
-			}
-		}
-	}()
 	for _, id := range ids {
 		for {
-			run, done, err := a.streams.prepareDetach(id, loads, now, streams)
+			run, done, err := a.streams.prepareDetach(id, pre.streams, now, streams)
 			if err != nil || run == nil {
 				return run == nil && err == nil, err
+			}
+			if !slices.Contains(pre.dropping, id) {
+				pre.dropping = append(pre.dropping, id)
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
 				ticket, err := a.append(ctx, now, 0, mutations)
@@ -1164,6 +1288,9 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				a.streams.commit(ticket.LSN(), nil, run)
 				a.history.add(ticket.LSN(), run.kv.writes)
 				a.metrics.TxHistorySize(a.history.size)
+				if yield && !done {
+					return true, nil
+				}
 			}
 			if done {
 				break
@@ -1187,30 +1314,31 @@ func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer,
 	return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r, LSN: a.appended, Read: idx}, true
 }
 
-// promoteDue makes the scheduled events of each Stream of loads whose
+// promoteDue makes the scheduled events of each Stream of pre whose
 // visible_at is at or before the leader time now visible, before the
-// request of loads is decided at now. Each entry is the entry of one
+// request of pre is decided at now. Each entry is the entry of one
 // StreamPromote, which makes at most commitrequest.MaxPromotedEvents events
 // visible, and promoteDue appends them until a StreamPromote finds no such
 // event. So the history has their writes when Commit checks the reads of
 // the request, and a request that read the events of such a Stream at a
 // snapshot before them conflicts. The entry of the request comes after them,
 // and the Journal commits the entries in the order of their LSNs, so a
-// caller that waits for the entry of the request waits for them too. last
-// is the Ticket of the last of them, or the zero Ticket when promoteDue
-// appended none: the
-// caller answers a request of transitions that writes no entry of its own
-// with it, and records that no one waits for it otherwise. retry is true
-// when promoteDue needs state that the cache does not hold.
-func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now time.Time) (last logentry.Ticket, retry bool, err error) {
-	if loads == nil {
-		return logentry.Ticket{}, false, nil
+// caller that waits for the entry of the request waits for them too.
+// pre.promoted is the Ticket of the last of them, across the tries of the
+// request: the caller answers a request of transitions that writes no entry
+// of its own with it, and records that no one waits for it otherwise.
+// retry is true when promoteDue needs state that the cache does not hold,
+// and, when yield is true, after an entry that made the most events of one
+// entry visible: the caller decides again, and promoteDue goes on.
+func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.Time, yield bool) (retry bool, err error) {
+	if pre.streams == nil {
+		return false, nil
 	}
-	for _, id := range loads.streams {
+	for _, id := range pre.streams.streams {
 		for {
-			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, loads, now, fenceStep{}, outboxStep{})
+			run, err := a.streams.prepare([]commitrequest.StreamOp{commitrequest.StreamPromote{Stream: id}}, pre.streams, now, fenceStep{}, outboxStep{})
 			if err != nil || run == nil {
-				return last, run == nil && err == nil, err
+				return run == nil && err == nil, err
 			}
 			mutations := run.mutations()
 			if len(mutations) == 0 {
@@ -1218,18 +1346,21 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 			}
 			ticket, err := a.append(ctx, now, 0, mutations)
 			if err != nil {
-				return last, false, err
+				return false, err
 			}
-			if !last.IsZero() {
-				a.waits.done(last)
+			if !pre.promoted.IsZero() {
+				a.waits.done(pre.promoted)
 			}
-			last = ticket
+			pre.promoted = ticket
 			a.streams.commit(ticket.LSN(), nil, run)
 			a.history.add(ticket.LSN(), run.kv.writes)
 			a.metrics.TxHistorySize(a.history.size)
+			if yield && run.more {
+				return true, nil
+			}
 		}
 	}
-	return last, false, nil
+	return false, nil
 }
 
 // fill returns the mutations of an entry: mutations, and then the write of
@@ -1315,12 +1446,22 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 }
 
 // await waits until the Journal committed the entry of the answer ans, when
-// ans is Committed with an entry, and returns the answer. It fails with
+// ans is Committed with an entry, and returns the answer. A Committed
+// answer with a NextDue gives it to the NextDue of the Config then. It fails with
 // LEADER_UNAVAILABLE when the Journal knows that the entry never commits.
 // It answers Unknown with COMMIT_RESULT_UNKNOWN when the Journal cannot tell
 // whether the entry commits, and when StopWaiting ends the wait first. It
 // answers Unknown with the error of ctx when ctx ends first.
 func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) (commitrequest.Answer, error) {
+	ans, err := a.awaitEntry(ctx, ans)
+	if err == nil && ans.Kind == commitrequest.Committed && ans.HasNextDue && a.nextDue != nil {
+		a.nextDue(ans.NextDue)
+	}
+	return ans, err
+}
+
+// awaitEntry is await before it gives the NextDue of the answer.
+func (a *Adjudicator) awaitEntry(ctx context.Context, ans commitrequest.Answer) (commitrequest.Answer, error) {
 	if ans.Kind != commitrequest.Committed || ans.Ticket.IsZero() {
 		return ans, nil
 	}

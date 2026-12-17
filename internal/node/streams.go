@@ -22,9 +22,15 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// transitionInterval is the longest time on the clock of the node between
-// two passes of the transitions.
-const transitionInterval = time.Second
+// sweepInterval is the longest time on the clock of the node between the
+// starts of two passes of the transitions. The deadlines that the commits
+// and the reads of the pass give wake the pass at their times, so the pass
+// that runs after sweepInterval only catches a deadline that none gave.
+const sweepInterval = time.Minute
+
+// retryInterval is the time on the clock of the node after which a pass
+// that failed, or whose work did not change the state, runs it again.
+const retryInterval = time.Second
 
 // maxRetiredRanges is the most ranges of positions that one entry of the
 // retirement deletes.
@@ -321,26 +327,68 @@ func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.Stre
 // on the Data Shard of the pass, in one request. When the shard has
 // none, it sets the time of the next transition of the shard, and the pass
 // goes on with the next shard. After the last shard, the task has work at
-// the earliest next transition of the shards, and at most
-// transitionInterval after the start of the pass: a time on the clock of
-// the node.
+// the next time of the pass, as nextPass says. A step that a deadline of a
+// commit woke before that time, with no wake since the start of the pass,
+// starts no pass: the task has work at the new time.
 func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
 	p := &n.transitions
+	if !p.running() && !p.woken() {
+		if at := n.nextPass(); at.After(n.o.Clock.Now()) {
+			return n.waitPass(at), nil
+		}
+	}
 	sh := p.at(n)
 	ran, err := n.shardTransition(ctx, sh)
 	if err != nil {
-		return p.failed(ctx, transitionInterval, fmt.Errorf("run the transitions of the streams of shard %q: %w", sh.id, err))
+		return p.failed(ctx, retryInterval, fmt.Errorf("run the transitions of the streams of shard %q: %w", sh.id, err))
 	}
 	if ran || p.advance(n) {
 		return background.Next{More: true}, nil
 	}
-	next := p.after(transitionInterval)
+	return n.waitPass(n.nextPass()), nil
+}
+
+// nextPass returns the time on the clock of the node at which the next pass
+// of the transitions is due: the earliest next transition of the Data
+// Shards, and at most sweepInterval after the start of the last pass.
+func (n *Node) nextPass() time.Time {
+	next := n.transitions.after(sweepInterval)
 	for _, sh := range n.dataShards {
-		if at := sh.nextTransition.Load(); at < next.UnixMicro() {
+		if at := sh.transitionAt(); at < next.UnixMicro() {
 			next = time.UnixMicro(at)
 		}
 	}
-	return background.Next{At: next}, nil
+	return next
+}
+
+// waitPass returns what a step of the pass of the transitions that waits
+// until at returns. It publishes at first, so that a deadline that a
+// commit gives after it wakes the task when it comes before at, and then
+// reads the times of the shards again, so that the step sees a deadline
+// that a commit gave before.
+func (n *Node) waitPass(at time.Time) background.Next {
+	for {
+		n.transitions.waitUntil(at.UnixMicro())
+		next := n.nextPass()
+		if !next.Before(at) {
+			return background.Next{At: at}
+		}
+		at = next
+	}
+}
+
+// noteTransition records that a commit on sh left the deadline at, in
+// microseconds since the Unix epoch, as the NextDue of its answer. The
+// pass of the transitions runs at that time, and the task wakes when it
+// waits for a later time. It does not wait.
+func (n *Node) noteTransition(sh *shardUnit, at int64) {
+	for {
+		cur := sh.noted.Load()
+		if at >= cur || sh.noted.CompareAndSwap(cur, at) {
+			break
+		}
+	}
+	n.transitions.wakeBefore(at)
 }
 
 // shardTransition runs the next transition that is due on sh at the leader
@@ -350,6 +398,9 @@ func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
 // has no next transition, so a time that it set while it led sh does not
 // make the pass run again and again once that time passed.
 func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error) {
+	// The reads of the step find each deadline that a commit noted before:
+	// its entry committed, and the step waits until the shard applied it.
+	sh.noted.Store(noTransition)
 	if sh.adj.Load() == nil {
 		sh.nextTransition.Store(noTransition)
 		return false, nil
@@ -461,20 +512,20 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 // stream of the Data Shard of the pass, in one entry. When the shard has
 // none that the pass did not finish, the pass goes on with the next shard.
 // After the last shard, the task has work only when something wakes it, or
-// transitionInterval later when an entry of the pass did not commit.
+// retryInterval later when an entry of the pass did not commit.
 func (n *Node) retireStep(ctx context.Context) (background.Next, error) {
 	p := &n.retirement
 	sh := p.at(n)
 	ran, err := n.shardRetire(ctx, sh)
 	if err != nil {
-		return p.failed(ctx, transitionInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", sh.id, err))
+		return p.failed(ctx, retryInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", sh.id, err))
 	}
 	if ran || p.advance(n) {
 		return background.Next{More: true}, nil
 	}
 	if p.retry {
 		p.retry = false
-		return background.Next{After: transitionInterval}, nil
+		return background.Next{After: retryInterval}, nil
 	}
 	return background.Next{}, nil
 }
@@ -558,7 +609,7 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 // wakeTransitions wakes the pass of the transitions, when the time of the
 // next transition of sh has come. It does not wait.
 func (n *Node) wakeTransitions(sh *shardUnit) {
-	if sh.nextTransition.Load() > n.o.Clock.Now().UnixMicro() {
+	if sh.transitionAt() > n.o.Clock.Now().UnixMicro() {
 		return
 	}
 	n.transitions.wake()
@@ -667,7 +718,7 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 // visible, or the next event expires. A time of a stream that is due at the
 // leader time now is one that the pass ran, and that did not change the
 // state, such as a request that lost to another: it runs again
-// transitionInterval after now. A pending deadline that passed since its
+// retryInterval after now. A pending deadline that passed since its
 // read stays: the pass is due again at once, and runs it.
 func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, now, pending int64) error {
 	next := int64(noTransition)
@@ -684,7 +735,7 @@ func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, 
 		}
 	}
 	if next <= now {
-		next = now + transitionInterval.Microseconds()
+		next = now + retryInterval.Microseconds()
 	}
 	sh.nextTransition.Store(min(next, pending))
 	return nil

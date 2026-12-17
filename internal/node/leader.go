@@ -33,10 +33,15 @@ import (
 // LEADER_UNAVAILABLE; the Query Processor of the shard ends its transactions
 // and queries in progress, and the snapshots that it takes before the next
 // term; the Adjudicator of the term stops its waits for the Journal; and the
-// workers of the Consumers of the node are detached with LEADER_UNAVAILABLE:
-// a Consumer reads the catalog of Meta and the events of every Data Shard,
-// so its workers attach again to the leader. Subscribe fails unless the node
-// leads every shard. The passes of the Streams skip a shard without a term.
+// workers of the Consumers of the node that read the shard are detached with
+// LEADER_UNAVAILABLE, so that they attach again to the leader: every worker
+// at the end of a term of Meta, whose catalog each Consumer reads, and at
+// the end of a term of a Data Shard, the workers of the tenants of the
+// shard, the workers of every tenant, and, for the Global Shard, the
+// workers of the Schedules. The workers of the tenants of the other shards
+// stay. Subscribe fails unless the node leads Meta and the shards whose
+// events the worker takes. The passes of the Streams skip a shard without a
+// term.
 // When the node leads the shard and is ready again, the watch starts the
 // next term as Lead does, recounts the records of the idempotency keys, and
 // wakes the passes. The delivery of the outboxes forgets what it kept of the
@@ -95,30 +100,21 @@ func (n *Node) waitLeading(ctx context.Context, sh *shardUnit) (journal.LeaderSt
 	}
 }
 
-// waitLeadingAll waits until the node leads every shard and is ready, as
-// waitLeading does, and returns the states of the leadership of the shards,
-// which are all current at its return: a shard whose state changed while
-// waitLeadingAll waited for another shard is waited for again.
+// waitLeadingAll waits until the node leads each shard and is ready, as
+// waitLeading does, one shard after another, and returns the state of the
+// leadership of each shard that its wait saw. A shard whose state changes
+// after its wait starts its term on that state: the watch of its
+// leadership then ends the term, as for a change after Lead.
 func (n *Node) waitLeadingAll(ctx context.Context) ([]journal.LeaderState, error) {
 	states := make([]journal.LeaderState, len(n.shards))
-	for {
-		for i, sh := range n.shards {
-			st, err := n.waitLeading(ctx, sh)
-			if err != nil {
-				return nil, err
-			}
-			states[i] = st
+	for i, sh := range n.shards {
+		st, err := n.waitLeading(ctx, sh)
+		if err != nil {
+			return nil, err
 		}
-		current := true
-		for i, sh := range n.shards {
-			if now, _ := sh.log.LeaderState(); now != states[i] {
-				current = false
-			}
-		}
-		if current {
-			return states, nil
-		}
+		states[i] = st
 	}
+	return states, nil
 }
 
 // appliedReady waits until the State Machine of sh applied the entries up to
@@ -202,6 +198,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if sh != n.meta {
 		c.Consumers = n.consumerSource(sh)
 		c.ConsumersReady = n.consumersReady(sh)
+		c.NextDue = func(at int64) { n.noteTransition(sh, at) }
 	}
 	if sh == n.global {
 		c.MaxSharedDataBytes = n.o.MaxSharedDataBytes
@@ -237,7 +234,7 @@ func (n *Node) endTerm(sh *shardUnit) {
 	}
 	adj.StopWaiting()
 	n.outbox.reset(sh)
-	if derr := n.consumers.detachAll(err); derr != nil {
+	if derr := n.consumers.detachShard(sh, err); derr != nil {
 		n.stopOnFailure(derr)
 	}
 }

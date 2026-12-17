@@ -514,6 +514,8 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 				return nil, errors.Join(err, closeSnapshot(shared))
 			}
 		}
+		// The run alone begins once the shard applied its LSN, so the
+		// snapshot does not wait while the run stops every other commit.
 		alone, err := p.adj.Alone(ctx)
 		if err != nil {
 			return nil, errors.Join(err, closeSnapshot(shared))

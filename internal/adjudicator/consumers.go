@@ -153,7 +153,7 @@ type ConsumerState struct {
 // ConsumerState returns what the Adjudicator knows of the deliveries of the
 // Consumer id at the leader time now.
 func (a *Adjudicator) ConsumerState(ctx context.Context, id uint64) (ConsumerState, error) {
-	if err := a.lock(ctx); err != nil {
+	if err := a.lockRead(ctx); err != nil {
 		return ConsumerState{}, err
 	}
 	defer a.unlock()
@@ -724,6 +724,12 @@ func (r *streamRun) putActive(c *runConsumer, t *runCTenant, b keyspace.Consumer
 	}
 	if t.stats != before {
 		r.putCStats(c, t)
+	}
+	switch {
+	case f.Delivering():
+		r.leave(DeadlineAckWait, f.DueAt)
+	case moved && f.DueAt > r.now:
+		r.leave(DeadlineRedelivery, f.DueAt)
 	}
 	switch {
 	case f.Delivering():

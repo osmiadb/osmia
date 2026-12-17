@@ -117,7 +117,8 @@ func (r *streamRun) due(at int64) bool {
 
 // promote makes the scheduled events of s whose visible_at is at or before
 // the leader time visible, from the earliest, at most limit of them. Their
-// bytes stay at their positions.
+// bytes stay at their positions. When it made limit of them visible, the
+// run has more work: more of them can be due.
 func (r *streamRun) promote(s *runStream, limit int) {
 	for n := 0; n < limit; n++ {
 		done, ok := r.promoteNext(s)
@@ -131,6 +132,7 @@ func (r *streamRun) promote(s *runStream, limit int) {
 			return
 		}
 	}
+	r.more = true
 }
 
 // promoteNext makes the next scheduled event of s visible when its
@@ -149,7 +151,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 		return false, false
 	}
 	if !r.due(at) {
-		r.leave(at)
+		r.leave(DeadlineScheduled, at)
 		return true, true
 	}
 	if !r.shardStats(s) {

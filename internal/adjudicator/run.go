@@ -323,11 +323,20 @@ type runConsumers struct {
 	fence *runFence
 }
 
-// leave records that the operation of the run left a deadline at, in
-// microseconds since the Unix epoch.
-func (r *streamRun) leave(at int64) {
+// leave records that the operation of the run left a deadline of the kind
+// kind at, in microseconds since the Unix epoch.
+func (r *streamRun) leave(_ DeadlineKind, at int64) {
 	if !r.hasNext || at < r.next {
 		r.next, r.hasNext = at, true
+	}
+}
+
+// leaveExpiry leaves the time at which an event that became visible at
+// visibleAt expires, in a stream with the limits lim, when it has a
+// max_age.
+func (r *streamRun) leaveExpiry(lim commitrequest.StreamLimits, visibleAt int64) {
+	if lim.HasMaxAge && visibleAt <= math.MaxInt64-lim.MaxAgeMicros {
+		r.leave(DeadlineMaxAge, visibleAt+lim.MaxAgeMicros)
 	}
 }
 
@@ -657,7 +666,7 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			}
 		case commitrequest.StreamExpire:
 			if at, stays, _ := r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= math.MaxInt64-op.MaxAgeMicros {
-				r.leave(at + op.MaxAgeMicros)
+				r.leave(DeadlineMaxAge, at+op.MaxAgeMicros)
 			}
 		case commitrequest.StreamPromote:
 			r.promote(r.stream(op.Stream), commitrequest.MaxPromotedEvents)

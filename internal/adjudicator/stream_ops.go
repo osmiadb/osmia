@@ -165,6 +165,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 		if !r.becomeVisible(s, t, seq, visibleAt, visible) {
 			return nil
 		}
+		r.leaveExpiry(lim, visibleAt)
 	}
 	r.added(s, t, wasLive, ref.Pos)
 	assigned := commitrequest.AssignedEmit{EventID: ev.EventID, Seq: seq, EmittedAt: r.at, VisibleAt: r.at}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -76,6 +77,12 @@ type shardPass struct {
 	retry   bool
 	started time.Time
 	pending int64
+	// again is true after a pass failed, until the next pass starts.
+	// waitAt is the time in microseconds since the Unix epoch for which
+	// the task waits, or math.MinInt64 while a step runs a pass: a
+	// deadline before it wakes the task.
+	again  bool
+	waitAt atomic.Int64
 }
 
 // passWork names the work of a pass on one stream or one Consumer of a
@@ -119,13 +126,36 @@ func (p *shardPass) wake() {
 // at returns the Data Shard of the next step of n, and starts a pass when
 // no pass is in progress.
 func (p *shardPass) at(n *Node) *shardUnit {
-	if p.shard == 0 && p.done == nil {
+	if !p.running() {
+		p.waitAt.Store(math.MinInt64)
 		p.seen = p.wakes.Load()
+		p.again = false
 		p.done = map[passWork]bool{}
 		p.started = n.o.Clock.Now()
 		p.pending = noTransition
 	}
 	return n.dataShards[p.shard]
+}
+
+// running reports whether a pass is in progress.
+func (p *shardPass) running() bool { return p.shard != 0 || p.done != nil }
+
+// woken reports whether the next step must start a pass: a wake came since
+// the start of the last pass, or the last pass failed.
+func (p *shardPass) woken() bool { return p.again || p.wakes.Load() != p.seen }
+
+// waitUntil records that the task waits until at, in microseconds since
+// the Unix epoch.
+func (p *shardPass) waitUntil(at int64) { p.waitAt.Store(at) }
+
+// wakeBefore wakes the task when it waits for a time after at, in
+// microseconds since the Unix epoch, so that its next step sees the
+// earlier time. A step that runs a pass reads the times of the shards
+// after it publishes the time of its wait, and needs no wake.
+func (p *shardPass) wakeBefore(at int64) {
+	if t := p.task.Load(); t != nil && at < p.waitAt.Load() {
+		t.Wake()
+	}
 }
 
 // after returns the time on the clock of the node at which the pass that
@@ -177,6 +207,7 @@ func (p *shardPass) failed(ctx context.Context, retry time.Duration, err error) 
 		return background.Next{}, err
 	}
 	p.end()
+	p.again = true
 	return background.Next{After: retry}, nil
 }
 

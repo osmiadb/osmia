@@ -98,6 +98,9 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 		}
 		r.cput(age, []byte{})
 		c.dlqAge.Insert(age, []byte{})
+		if c.def.HasDeadLetterMaxAge && at <= math.MaxInt64-c.def.DeadLetterMaxAge {
+			r.leave(DeadlineDLQAge, at+c.def.DeadLetterMaxAge)
+		}
 	}
 	size := uint64(d.Event.Size)
 	t.stats.DLQCount++
@@ -299,7 +302,7 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 		}
 		if at > cutoff {
 			if at <= math.MaxInt64-c.def.DeadLetterMaxAge {
-				r.leave(at + c.def.DeadLetterMaxAge)
+				r.leave(DeadlineDLQAge, at+c.def.DeadLetterMaxAge)
 			}
 			return true
 		}

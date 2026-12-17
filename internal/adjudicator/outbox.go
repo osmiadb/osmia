@@ -1032,6 +1032,7 @@ func (r *streamRun) storeDelivered(s *runStream, t *runTenant, d commitrequest.O
 	if !r.becomeVisible(s, t, ev.Seq, r.now, visible) {
 		return false
 	}
+	r.leaveExpiry(lim, r.now)
 	r.added(s, t, wasLive, ref.Pos)
 	key, err := keyspace.InboxDedupEventKey(d.Group.Dst, ev.EventID)
 	if err != nil {

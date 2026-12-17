@@ -367,14 +367,20 @@ func (e *consumerEngine) stop() error {
 	return err
 }
 
-// detachAll detaches each worker with closeErr, and closes the dispatchers
-// of their subscriptions. A worker that attaches later gets a new
-// subscription.
-func (e *consumerEngine) detachAll(closeErr error) error {
+// detachShard detaches with closeErr each worker that reads sh, and closes
+// the dispatchers of their subscriptions: every worker for Meta, whose
+// catalog each Consumer reads, and the workers of the subscriptions whose
+// events are on sh for a Data Shard. A worker that attaches later gets a
+// new subscription.
+func (e *consumerEngine) detachShard(sh *shardUnit, closeErr error) error {
 	e.mu.Lock()
 	var subs []*subscription
 	for _, id := range slices.Sorted(maps.Keys(e.subs)) {
-		subs = append(subs, e.subsOf(id)...)
+		for _, sub := range e.subsOf(id) {
+			if sh == e.n.meta || sub.reads(sh) {
+				subs = append(subs, sub)
+			}
+		}
 	}
 	e.mu.Unlock()
 	var err error
@@ -592,7 +598,7 @@ type Delivered struct {
 // fails with OBJECT_NOT_FOUND when no Consumer, Queue, or Schedule has the
 // name, with INVALID_REQUEST when tn is a tenant that is not in the
 // partition of its events, and with LEADER_UNAVAILABLE when the node does not
-// lead every shard.
+// lead Meta and the shards of the events of the worker.
 func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog logentry.LSN) (*Worker, error) {
 	if n.leader == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
@@ -609,7 +615,7 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 			return nil, err
 		}
 	}
-	shards, err := n.tenantShards(tn)
+	shards, err := n.eventShards(tn, t.kind == catalog.KindSchedule)
 	if err != nil {
 		return nil, err
 	}
@@ -622,7 +628,7 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 	}
 	w := n.consumers.attach(uint64(t.id), logentry.StreamID(t.stream), t.qualified, tn, t.kind == catalog.KindSchedule)
 	// A term that ended before the attach did not detach the worker.
-	for _, sh := range n.shards {
+	for _, sh := range append([]*shardUnit{n.meta}, shards...) {
 		if _, err := sh.leading(); err != nil {
 			w.Close()
 			return nil, err
@@ -640,6 +646,16 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 		}
 	}
 	return w, nil
+}
+
+// eventShards returns the Data Shards of the events that a worker of the
+// tenant tn takes: the Global Shard for a Schedule, and the shards of
+// tenantShards otherwise.
+func (n *Node) eventShards(tn tenant.Key, schedule bool) ([]*shardUnit, error) {
+	if schedule {
+		return []*shardUnit{n.global}, nil
+	}
+	return n.tenantShards(tn)
 }
 
 // tenantShards returns the Data Shards of the events of the tenant tn: the
@@ -965,10 +981,14 @@ func (sub *subscription) credits() uint64 {
 // the Global Shard for a Schedule, or every Data Shard for the subscription
 // of every tenant.
 func (sub *subscription) shards() ([]*shardUnit, error) {
-	if sub.schedule {
-		return []*shardUnit{sub.e.n.global}, nil
-	}
-	return sub.e.n.tenantShards(sub.tenant)
+	return sub.e.n.eventShards(sub.tenant, sub.schedule)
+}
+
+// reads reports whether the events of sub are on sh. A subscription whose
+// shards the node cannot tell reads every shard.
+func (sub *subscription) reads(sh *shardUnit) bool {
+	shards, err := sub.shards()
+	return err != nil || slices.Contains(shards, sh)
 }
 
 // pickShard returns the next shard of shards that can have events to
@@ -1373,8 +1393,11 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 // key of the earliest such event of each tenant in the state says it, and
 // no request is needed. It reports false when there is none.
 //
-// The step reads ConsumerState once for each Consumer that it checks. It
-// takes its decision from that read, and records with pend the next
+// The step reads ConsumerState once for each Consumer that it checks with
+// deliveries on the shard, as the state v shows them: a Consumer with none
+// has no deadline of a delivery, and the step does not take the token of
+// serial of the Adjudicator for it. A delivery after v has a deadline that
+// its commit noted. The step takes its decision from that read, and records with pend the next
 // deadline of a delivery that the read found, the time at which the next
 // waiting event becomes due, and the time at which the oldest event of a
 // DLQ passes its dead_letter_max_age, also in a step that runs a request. The Adjudicator moves a deadline out of
@@ -1404,13 +1427,15 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if !found {
 			continue
 		}
-		adj, err := sh.leading()
-		if err != nil {
-			return false, err
-		}
-		st, err := adj.ConsumerState(ctx, id)
-		if err != nil {
-			return false, err
+		var st adjudicator.ConsumerState
+		if meta.ShardDeliveringCount > 0 {
+			adj, err := sh.leading()
+			if err != nil {
+				return false, err
+			}
+			if st, err = adj.ConsumerState(ctx, id); err != nil {
+				return false, err
+			}
 		}
 		dlqAt, dlqDue, err := dlqDue(v, c, meta, now)
 		if err != nil {

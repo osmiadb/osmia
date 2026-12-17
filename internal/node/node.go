@@ -123,19 +123,30 @@
 // work is paused.
 //
 // The pass of the transitions runs at the earliest time of the next
-// transition of the shards, at most transitionInterval after the start of
-// the last pass, on the clock of the node, at once when AdvanceTransitions asks
+// transition of the shards, at most sweepInterval after the start of the
+// last pass, on the clock of the node, at once when AdvanceTransitions asks
 // for it, and when a snapshot of a Data Shard is taken after the time of
 // the next transition of the shard. The last wakes the pass and does not
 // wait for it: a snapshot can be taken while a run alone holds the
 // Adjudicator, which the pass needs.
+//
+// The time of the next transition of a shard is the earliest deadline that
+// the reads of the last pass on the shard found, or that a commit on the
+// shard left since then. The Adjudicator gives the deadline of each
+// committed request, the NextDue of its answer, once the Journal committed
+// its entry, and the kinds of the deadlines are closed
+// (adjudicator.DeadlineKind). A deadline before the time for which the pass
+// waits wakes it, and the step that it wakes waits for the new time when
+// nothing else woke the pass. So an idle shard runs a pass only at its
+// deadlines, and sweepInterval after the last pass, which catches a
+// deadline that no commit gave.
 //
 // A write that leaves work for a pass that no time drives wakes it too: a
 // SEEK that the Query Processor of a Data Shard commits, and a change of the
 // catalog that a Data Shard applies, which can add a Consumer or change
 // where it starts, wake the pass of the transitions, and a TRUNCATE STREAM
 // or a PURGE TENANT wakes the retirement. The retirement runs only on such
-// wakes, at the start of the leader, and transitionInterval after an entry
+// wakes, at the start of the leader, and retryInterval after an entry
 // of it that did not commit. A commit wakes a pass once the Journal
 // committed its entry, which the shard can apply later, so each step of a
 // pass first waits until its shard applied every committed entry.
@@ -154,8 +165,9 @@
 // that can have events to deliver for deliveries, in turn, and gives the
 // events to the workers with credits. The pass of the transitions runs the
 // backfill of the Consumers, the expiry of their deliveries, and the limits
-// of their DLQs, and runs again at the next deadline of a delivery, at most
-// transitionInterval later. Each request of a Consumer first catches the
+// of their DLQs, and runs again at the next deadline of a delivery. A step
+// reads what the Adjudicator holds of the deliveries of a Consumer, under
+// its token of serial, only for a Consumer with deliveries on the shard. Each request of a Consumer first catches the
 // catalog of its shard up with Meta, so that it takes the last settings of
 // the Consumer. A SIGTERM ends the workers through the server, and Close
 // closes the dispatchers before the shards.
@@ -296,13 +308,22 @@ type shardUnit struct {
 	// Lead.
 	watch *background.Stage
 	proc  *queryprocessor.Processor
-	// nextTransition is the time, in microseconds since the Unix epoch, at
-	// which the next scheduled event of a Stream on the shard becomes
-	// visible, or its next event expires, as the last pass of the
-	// transitions saw it, or noTransition.
+	// nextTransition is the time, in microseconds since the Unix epoch, of
+	// the next transition of the shard, as the last pass of the transitions
+	// saw it, or noTransition. noted is the earliest deadline that a commit
+	// on the shard left since the pass last read the shard, or
+	// noTransition.
 	nextTransition atomic.Int64
+	noted          atomic.Int64
 	// consumers keeps the Consumers of the catalog of the shard.
 	consumers shardConsumers
+}
+
+// transitionAt returns the time of the next transition of sh, in
+// microseconds since the Unix epoch: the earlier of nextTransition and
+// noted.
+func (sh *shardUnit) transitionAt() int64 {
+	return min(sh.nextTransition.Load(), sh.noted.Load())
 }
 
 func (sh *shardUnit) catalogVersion() logentry.LSN {
@@ -642,6 +663,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, memory *memlimit.Budget, 
 	for _, sh := range shards {
 		sh.node = n
 		sh.nextTransition.Store(noTransition)
+		sh.noted.Store(noTransition)
 	}
 	n.router = newNodeRouter(n)
 	n.consumers = newConsumerEngine(n)
@@ -1378,16 +1400,25 @@ type shardAdjudicator struct {
 // the check of its reads of SHARED tables until the State Machine of sh
 // applied its entry, or until the commit ends without one. The ticket
 // outlasts the call when ctx ends after the Journal took the entry. With the
-// ticket, it catches the projection up with the Global Shard, outside the
-// token of serial of the Adjudicator, and checks the reads of req against
-// the history of the projection after the snapshot of req: a write after it
-// aborts req with SharedConflict. Then it commits req with commit. A
-// failure to catch up fails the commit before its entry, as ReadLSN does.
-func (n *Node) commitShared(ctx context.Context, sh *shardUnit, adj *adjudicator.Adjudicator, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+// ticket, it catches the projection up with the Global Shard when catchUp
+// is true, and checks the reads of req against the history of the
+// projection after the snapshot of req: a write after it aborts req with
+// SharedConflict. Then it commits req with commit. A failure to catch up
+// fails the commit before its entry, as ReadLSN does.
+//
+// No wait for the Global Shard holds the token of serial of the
+// Adjudicator. A commit of a run alone, which holds that token, passes
+// catchUp false: the run caught the projection up when it pinned its
+// snapshot of the projection, before it began, and the projection only
+// moves forward, so the check sees each write of the Global Shard that a
+// commit of the shard before the run saw.
+func (n *Node) commitShared(ctx context.Context, sh *shardUnit, adj *adjudicator.Adjudicator, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error), catchUp bool) (commitrequest.Answer, error) {
 	gen := adj.AcquireRefTicket(req.Tenant)
-	if _, err := (refSource{n: n}).ReadIndex(ctx); err != nil {
-		adj.ReleaseRefTicket(req.Tenant, gen, false)
-		return commitrequest.Answer{}, err
+	if catchUp {
+		if _, err := (refSource{n: n}).ReadIndex(ctx); err != nil {
+			adj.ReleaseRefTicket(req.Tenant, gen, false)
+			return commitrequest.Answer{}, err
+		}
 	}
 	if reason, read, conflict := n.ref.history.Check(req.SharedSnapshot, req.SharedReads); conflict {
 		defer adj.ReleaseRefTicket(req.Tenant, gen, false)
@@ -1450,7 +1481,7 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 	if len(req.SharedReads) > 0 && a.sh != a.n.global {
 		var adj *adjudicator.Adjudicator
 		if adj, err = a.sh.leading(); err == nil {
-			ans, err = a.n.commitShared(ctx, a.sh, adj, req, adj.Commit)
+			ans, err = a.n.commitShared(ctx, a.sh, adj, req, adj.Commit, true)
 		}
 	} else {
 		ans, err = a.termAdjudicator.Commit(ctx, req)
@@ -1486,7 +1517,7 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	var ans commitrequest.Answer
 	var err error
 	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
-		ans, err = r.a.n.commitShared(ctx, r.a.sh, r.adj, req, r.Alone.Commit)
+		ans, err = r.a.n.commitShared(ctx, r.a.sh, r.adj, req, r.Alone.Commit, false)
 		r.End()
 	} else {
 		ans, err = r.Alone.Commit(ctx, req)

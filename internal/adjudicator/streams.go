@@ -1010,6 +1010,7 @@ func (r *streamRun) addScheduled(s *runStream, t *runTenant, id [16]byte, ev key
 	r.putEvent(t, bySeq, idValue)
 	r.putEvent(t, byEmitted, idValue)
 	t.schedByTime().Insert(byTime, idValue)
+	r.leave(DeadlineScheduled, ev.VisibleAt)
 	t.schedBySeq().Insert(bySeq, idValue)
 	size := uint64(ev.Size)
 	s.shard.ScheduledCount++

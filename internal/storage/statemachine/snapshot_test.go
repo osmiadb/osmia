@@ -469,9 +469,9 @@ func TestTheHookOfAnInstallRunsBeforeTheInstalledStateIsPublished(t *testing.T) 
 // TestASnapshotOpensEachFileOnce takes a snapshot and reads each of its files
 // in small steps, many more than its files. The reads open no file: the
 // snapshot keeps open each file on the disk that it opened for its
-// checksum, and closes the files at its Close. The executor runs no
-// background step in the test, so that no step opens a file during the
-// reads.
+// checksum, and closes the files at its Close. The test runs no background
+// step, and waits for the flushes of the KV Store before the reads, so that
+// no background work opens a file during the reads.
 func TestASnapshotOpensEachFileOnce(t *testing.T) {
 	fsys := newFDFS()
 	ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
@@ -496,6 +496,13 @@ func TestASnapshotOpensEachFileOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The stage of the KV flushes runs on its own goroutine, and the flush
+	// of TakeSnapshot can leave a pass of it that reads the files of the
+	// KV Store. The test waits for the stage with the tasks paused, so that
+	// no step replaces a file of the snapshot.
+	ex.Pause(background.Autonomous)
+	ex.Pause(background.Maintenance)
+	ex.RunUntilQuiet()
 	// The KV Store can keep its files open too: the Close of the snapshot
 	// closes the one that the snapshot opened.
 	disk := map[string]int{}

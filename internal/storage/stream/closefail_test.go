@@ -218,3 +218,110 @@ func TestAReadThatFailsReturnsTheFailedCloseOfItsFile(t *testing.T) {
 		})
 	}
 }
+
+// TestAHeldReadThatClosesAnotherFileOfTheStoreReportsItsFailedClose puts
+// a Store of two segments on a pool of one open file. A read leaves the
+// file of the first segment open, and a read of the Hold opens the file of
+// the second, which closes the first, and that close fails. The read of the
+// Hold returns the error of the close, breaks the Store, and calls OnBroken
+// once.
+func TestAHeldReadThatClosesAnotherFileOfTheStoreReportsItsFailedClose(t *testing.T) {
+	failing := &closeFailFS{FS: vfs.NewMem()}
+	var broken []error
+	opts := small
+	opts.Files = filepool.New(1)
+	opts.OnBroken = func(err error) { broken = append(broken, err) }
+	s := open(t, failing, opts, nil)
+	mustAppend(t, s, 1, 0, "a0", "a1", "a2")
+	h, held, err := s.Hold(4)
+	if err != nil || len(held) != 2 {
+		t.Fatalf("Hold = %v, %v, want two files", held, err)
+	}
+	t.Cleanup(h.Release)
+	if _, err := s.ReadPosition(1, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	failing.fail = true
+	_, err = h.ReadAt(held[1], make([]byte, 4), 0)
+	failing.fail = false
+	wantBrokenByClose(t, "Hold.ReadAt", err, broken)
+	if err := s.Append(1, 3, events("a3")); !errors.Is(err, syscall.EIO) {
+		t.Errorf("Append to the broken Store = %v, want the error that broke it", err)
+	}
+	if err := s.Close(); !errors.Is(err, syscall.EIO) {
+		t.Errorf("Close of the broken Store = %v, want the error that broke it", err)
+	}
+}
+
+// syncHookFS is a closeFailFS whose files that Create and OpenReadWrite
+// opened call onSync before each Sync.
+type syncHookFS struct {
+	closeFailFS
+	onSync func()
+}
+
+func (c *syncHookFS) Create(name string) (vfs.File, error) {
+	return c.hook(c.FS.Create(name))
+}
+
+func (c *syncHookFS) OpenReadWrite(name string) (vfs.File, error) {
+	return c.hook(c.FS.OpenReadWrite(name))
+}
+
+func (c *syncHookFS) hook(f vfs.File, err error) (vfs.File, error) {
+	if err != nil {
+		return nil, err
+	}
+	return &syncHookFile{File: f, fs: c}, nil
+}
+
+type syncHookFile struct {
+	vfs.File
+	fs *syncHookFS
+}
+
+func (f *syncHookFile) Sync() error {
+	if f.fs.onSync != nil {
+		f.fs.onSync()
+	}
+	return f.File.Sync()
+}
+
+// TestCloseReportsAFailedCloseForAnotherStoreWhileItSyncs puts two Stores
+// on a pool of one open file. While Close of the first Store syncs, a read
+// of the second Store closes the file of the first, and that close fails.
+// Close returns the error of the close and calls OnBroken once.
+func TestCloseReportsAFailedCloseForAnotherStoreWhileItSyncs(t *testing.T) {
+	pool := filepool.New(1)
+	failing := &syncHookFS{closeFailFS: closeFailFS{FS: vfs.NewMem()}}
+	var broken []error
+	optsA := small
+	optsA.Files = pool
+	optsA.OnBroken = func(err error) { broken = append(broken, err) }
+	a := open(t, failing, optsA, nil)
+	optsB := small
+	optsB.Files = pool
+	b := open(t, vfs.NewMem(), optsB, nil)
+	mustAppend(t, a, 1, 0, "a0")
+	mustAppend(t, b, 1, 0, "b0")
+	if _, err := a.ReadPosition(1, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	read := false
+	failing.onSync = func() {
+		if read {
+			return
+		}
+		read = true
+		failing.fail = true
+		if got, err := b.ReadPosition(1, now, 0); err != nil || string(got) != "b0" {
+			t.Errorf("ReadPosition of the second Store = %q, %v, want b0", got, err)
+		}
+		failing.fail = false
+	}
+	err := a.Close()
+	if !read {
+		t.Fatal("Close of the first Store did not sync a segment file")
+	}
+	wantBrokenByClose(t, "Close", err, broken)
+}

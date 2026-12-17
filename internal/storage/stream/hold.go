@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/filepool"
@@ -125,7 +126,7 @@ func (h *Hold) open(f HeldFile) (filepool.Handle[vfs.File], error) {
 	}
 	file, err := s.files.Open(f.file.path)
 	if err != nil {
-		return filepool.Handle[vfs.File]{}, fmt.Errorf("open the held segment file %s: %w", f.file.path, err)
+		return filepool.Handle[vfs.File]{}, s.failLocked(fmt.Errorf("open the held segment file %s: %w", f.file.path, diskerr.Corrupted(err)))
 	}
 	return file, nil
 }

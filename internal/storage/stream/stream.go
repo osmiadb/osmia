@@ -1073,6 +1073,11 @@ func (s *Store) Close() (err error) {
 	if cerr := s.files.Close(); cerr != nil {
 		err = s.failCloseLocked(err, fmt.Errorf("close the segment files of the stream store in %s: %w", s.dir, diskerr.Corrupted(cerr)))
 	}
+	// The Pool can close a file of the Store for another store after the
+	// check above, while the Store syncs.
+	if cerr := s.closeFailed.Load(); cerr != nil {
+		err = s.failCloseLocked(err, *cerr)
+	}
 	for _, st := range s.all() {
 		for _, seg := range st.segments {
 			if seg.w != nil {

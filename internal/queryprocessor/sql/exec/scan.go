@@ -692,6 +692,12 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			col.Equal = append(col.Equal, []types.Value{v})
 		}
 		for _, qx := range c.Queries {
+			if lazy, err := lazySemi(qx, env); err != nil || lazy {
+				if err != nil {
+					return keyRange3VL{}, false, err
+				}
+				continue
+			}
 			vs, hasNull, qerr := qx.ValuesWithNull(env)
 			if qerr != nil {
 				if perr := r.acct.Pass(0); perr != nil {

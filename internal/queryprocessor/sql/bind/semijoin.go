@@ -20,10 +20,11 @@ import (
 // reads the keys of every inner row once, and that the statement keeps, so
 // that the scan of the level can read only the rows of those keys. Probe is
 // a query that reads the inner rows of one key, so that each row reads only
-// its own. The scan of the level chooses the way when it starts, and the
-// expression of the semi-join follows its choice (SemiMode). With no choice,
-// IN keeps the set of Pull, and EXISTS runs Probe for each row, as any other
-// IN and EXISTS do.
+// its own, and narrows its read by the key alone. The statement chooses the
+// way when a scan of the level first needs it, and keeps it; the expression
+// of the semi-join follows its choice (SemiMode). With no choice, IN keeps
+// the set of Pull, and EXISTS runs Probe for each row, as any other IN and
+// EXISTS do.
 //
 // A semi-join is a term of the top-level AND of the WHERE of a SELECT part,
 // an UPDATE, or a DELETE, outside OPTIONAL, whose key reads the columns of

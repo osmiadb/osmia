@@ -178,18 +178,21 @@ type smRun struct {
 	replica *statemachine.Machine
 	// standby is a Machine of an earlier state on the disk standbyFS, into
 	// which a snapshot installs: at first an empty Machine, and then one
-	// with the files of the state of an earlier snapshot.
-	standby   *statemachine.Machine
-	standbyFS *vfs.Mem
-	ex        *background.Executor
-	opts      statemachine.Options
-	at        time.Time
-	log       [][]byte
-	tables    []*smTable
-	nextID    uint64
-	steps     map[int]*smStep
-	held      []*smHeld
-	cov       smCoverage
+	// with the files of the state of an earlier snapshot. standbyTables
+	// holds the tables of the model at the state of the standby: a later
+	// drop or a later column does not change them.
+	standby       *statemachine.Machine
+	standbyFS     *vfs.Mem
+	standbyTables []*smTable
+	ex            *background.Executor
+	opts          statemachine.Options
+	at            time.Time
+	log           [][]byte
+	tables        []*smTable
+	nextID        uint64
+	steps         map[int]*smStep
+	held          []*smHeld
+	cov           smCoverage
 	// rangeDels counts the entries with a range deletion, and catalog is
 	// the LSN of the last change of a definition, as the basis of a seal
 	// sees them.
@@ -1302,7 +1305,7 @@ func (r *smRun) snapshot() error {
 		return err
 	}
 	if !r.src.Bool() {
-		return r.keepStandby(m, fs)
+		return r.keepStandby(m, fs, at.tables)
 	}
 	r.cov.failovers++
 	for lsn := m.AppliedLSN() + 1; int(lsn) <= len(r.log); lsn++ {
@@ -1315,12 +1318,18 @@ func (r *smRun) snapshot() error {
 	}
 	old, oldFS := r.m, r.fs
 	r.m, r.fs = m, fs
-	return r.keepStandby(old, oldFS)
+	tables := make([]*smTable, 0, len(r.tables))
+	for _, t := range r.tables {
+		tables = append(tables, t.clone())
+	}
+	return r.keepStandby(old, oldFS, tables)
 }
 
 // installOver installs snap into the standby m. When m has a file, a
 // rewrite of a file runs on m: the install makes it stale, and waits until
-// its Install fails and closes its View.
+// its Install fails and closes its View. The rewrite takes the table of the
+// file from the tables at the state of m, as the model can have dropped the
+// table since.
 func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot) error {
 	parts := m.ColumnarParts()
 	r.note("install the snapshot over the standby at LSN %d with %d files", m.AppliedLSN(), len(parts))
@@ -1333,11 +1342,11 @@ func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot
 	if err != nil {
 		return err
 	}
-	ti := r.slotOf(p.TableID)
+	ti := slices.IndexFunc(r.standbyTables, func(t *smTable) bool { return t.id == p.TableID })
 	if ti < 0 {
-		return errors.Join(fmt.Errorf("the standby has a file of the table %d, which the model does not have", p.TableID), v.Close())
+		return errors.Join(fmt.Errorf("the standby has a file of the table %d, which the model at its state does not have", p.TableID), v.Close())
 	}
-	t := r.tables[ti]
+	t := r.standbyTables[ti]
 	s := &smStep{view: v, cols: slices.Clone(t.schema), table: *t}
 	b, err := v.BuildRewrite(p.TableID, t.typeID, p.Hash, s.cols, r.fill(t, s, false))
 	if err != nil {
@@ -1354,13 +1363,14 @@ func (r *smRun) installOver(m *statemachine.Machine, snap *statemachine.Snapshot
 	return err
 }
 
-// keepStandby makes m on fs the standby, and closes the standby before it.
-func (r *smRun) keepStandby(m *statemachine.Machine, fs *vfs.Mem) error {
+// keepStandby makes m on fs the standby, with the tables of the model at
+// its state, and closes the standby before it.
+func (r *smRun) keepStandby(m *statemachine.Machine, fs *vfs.Mem, tables []*smTable) error {
 	var err error
 	if r.standby != nil {
 		err = r.standby.Close()
 	}
-	r.standby, r.standbyFS = m, fs
+	r.standby, r.standbyFS, r.standbyTables = m, fs, tables
 	return err
 }
 

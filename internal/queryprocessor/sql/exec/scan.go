@@ -886,14 +886,14 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	}
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
-	pkRangeVal := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
-	if bp.OrderByKey {
+	keyRange := access.Range{Key: bp.OrderKey}
+	if bp.OrderByKey && bp.OrderKey.Kind == catalog.PrimaryKeyKind {
 		pkRange, pkEmpty, rest := splitTopLevelPKRange(localWhere)
 		if pkEmpty {
 			return nil
 		}
 		if pkRange != nil {
-			pkRangeVal = *pkRange
+			keyRange = *pkRange
 		}
 		localWhere = rest
 	}
@@ -907,7 +907,8 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		LazyLinks:   lazyLinks,
 		OrderByKey:  bp.OrderByKey,
 		OrderPKDesc: bp.OrderPKDesc,
-		PKRange:     pkRangeVal,
+		KeyRange:    keyRange,
+		KeySource:   bp.OrderSource,
 		PKSource:    bp.PKSource,
 		RowSource:   rowSource,
 		Columns:     s.ColumnsIn(env),

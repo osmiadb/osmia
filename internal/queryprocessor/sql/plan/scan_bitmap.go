@@ -44,19 +44,20 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 
 // buildBitmapPlan assembles the Priority 2 BitmapPlan for a narrowed bitmap
 // WHERE tree, attaching ORDER BY strategy and deduplicated EXPLAIN/OCC Reads.
-func buildBitmapPlan(t *bind.Table, where *BitmapExpr, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) *BitmapPlan {
+func buildBitmapPlan(t *bind.Table, where *BitmapExpr, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) *BitmapPlan {
 	bp := &BitmapPlan{Where: where}
-	attachBitmapOrder(t, bp, order, paginated, at, bmCols)
+	attachBitmapOrder(t, bp, order, paginated, at, bmCols, nonNull)
 	finalizeBitmapReads(t, bp)
 	return bp
 }
 
 // buildOrderOnlyBitmapPlan builds a Priority 3b BitmapPlan driven solely by
-// ORDER BY (local scalar bitmap index, 1-hop cross-link bitmap index, or 1-hop
-// nullable composite PK-shortcut link index). It is nil when the scan would
+// ORDER BY (local scalar bitmap index, 1-hop cross-link bitmap index, 1-hop
+// nullable composite PK-shortcut link index, or UNIQUE constraint whose
+// columns no row holds NULL in, by nonNull). It is nil when the scan would
 // not give its rows in the order of ORDER BY: a scan of the primary key and a
 // Sort or a heap page above it then order them.
-func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) *BitmapPlan {
+func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) *BitmapPlan {
 	if len(order) == 0 {
 		return nil
 	}
@@ -74,7 +75,90 @@ func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated boo
 		finalizeBitmapReads(t, bp)
 		return bp
 	}
+	// 3. A UNIQUE constraint whose columns no row holds NULL in, when the
+	// scan of the primary key does not give the order.
+	if _, byPK := matchesPKPrefix(order, t.Def, at, paginated); byPK {
+		return nil
+	}
+	if key, desc, ok := uniqueKeyOrder(t, order, at, nonNull); ok {
+		bp := &BitmapPlan{OrderByKey: true, OrderKey: key, OrderPKDesc: desc, KeyOrdered: true}
+		finalizeBitmapReads(t, bp)
+		return bp
+	}
 	return nil
+}
+
+// uniqueKeyOrder returns the UNIQUE constraint of t whose columns are the
+// first columns of order, all ASC or all DESC, and whether they are DESC,
+// when no row that the scan gives can hold NULL in one of the columns: each
+// column is not Nullable, or nonNull holds its position. The constraint
+// then holds one row for each set of their values, so the order of its key
+// is the order of order, whatever order holds after them. A scan of one
+// tenant reads one value of the tenant column, so order can leave it out.
+// It takes the first such constraint by name.
+func uniqueKeyOrder(t *bind.Table, order []bind.SortKey, at Place, nonNull []bool) (key catalog.Key, desc, ok bool) {
+	tenantPos := -1
+	if def := t.Def; def.HasTenant() && !t.EveryTenant() {
+		tenantPos, _ = def.ColumnIndex(def.TenantColumn)
+	}
+	for _, k := range pkAndUniqueKeyDefs(t.Def)[1:] {
+		next, match := 0, len(k.columns) > 0 && len(order) > 0
+		for _, kc := range k.columns {
+			if !match {
+				break
+			}
+			var pos int
+			valid := next < len(order)
+			if valid {
+				pos, valid = directColPos(order[next].Value, t, at)
+			}
+			switch {
+			case valid && pos == kc.pos:
+				if next == 0 {
+					desc = order[0].Desc
+				}
+				match = order[next].Desc == desc && (!t.Def.Columns[pos].Type.Nullable() || nonNull[pos])
+				next++
+			case kc.pos != tenantPos:
+				match = false
+			}
+		}
+		if match && next > 0 {
+			return k.key, desc, true
+		}
+	}
+	return catalog.Key{}, false, false
+}
+
+// nonNullColumns returns, for each column of t, whether a term of the
+// top-level AND conds of WHERE is TRUE only on rows whose value of the
+// column is not NULL: a comparison of the column by =, <, <=, >, or >=, a
+// BETWEEN of it, or its IS NOT NULL. A term inside OPTIONAL(...) does not
+// count: a run can omit it. The rows that the scan gives are the rows on
+// which each such term is TRUE.
+func nonNullColumns(conds []*bind.Expr, t *bind.Table, at Place) []bool {
+	out := make([]bool, len(t.Def.Columns))
+	mark := func(x *bind.Expr) {
+		if pos, ok := directColPos(x, t, at); ok {
+			out[pos] = true
+		}
+	}
+	for _, x := range conds {
+		switch x.Form {
+		case bind.FormCompare:
+			if _, ok := flipped[x.Op]; ok {
+				mark(x.Args[0])
+				mark(x.Args[1])
+			}
+		case bind.FormBetween:
+			mark(x.Args[0])
+		case bind.FormNot:
+			if a := x.Args[0]; a.Form == bind.FormIsNull {
+				mark(a.Args[0])
+			}
+		}
+	}
+	return out
 }
 
 // indexOrderCol returns the order of the scalar single-column bitmap index
@@ -131,7 +215,7 @@ func whereIndexOrder(t *bind.Table, order []bind.SortKey, paginated bool, at Pla
 	return indexOrder(t, order, paginated, at, bmCols)
 }
 
-func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol) {
+func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, paginated bool, at Place, bmCols map[int]bitmapCol, nonNull []bool) {
 	if len(order) == 0 {
 		return
 	}
@@ -151,8 +235,15 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	// ORDER BY for them.
 	if pkDesc, ok := matchesPKPrefix(order, t.Def, at, paginated); ok {
 		bp.OrderByKey = true
+		bp.OrderKey = catalog.Key{Kind: catalog.PrimaryKeyKind}
 		bp.OrderPKDesc = pkDesc
 		bp.KeyOrdered = true
+		return
+	}
+	// Subcase D: a UNIQUE constraint whose columns no row of the scan holds
+	// NULL in.
+	if key, desc, ok := uniqueKeyOrder(t, order, at, nonNull); ok {
+		bp.OrderByKey, bp.OrderKey, bp.OrderPKDesc, bp.KeyOrdered = true, key, desc, true
 	}
 }
 
@@ -348,12 +439,17 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	}
 
 	if bp.OrderByKey {
-		getBasePK(0)
+		if bp.OrderKey.Kind == catalog.UniqueKeyKind {
+			bp.OrderSource = getBaseUnique(bp.OrderKey, 0)
+		} else {
+			bp.OrderSource = getBasePK(0)
+		}
 	}
 	attachWhere(bp.Where)
-	if omittable(bp.Where) && len(bp.OrderBy) == 0 && bp.CrossLinkOrder == nil {
+	if omittable(bp.Where) && len(bp.OrderBy) == 0 && bp.CrossLinkOrder == nil && !bp.OrderByKey {
 		// A run that omits every term of WHERE reads every row of the table
-		// by its primary key, unless the order of an index gives the rows.
+		// by its primary key, unless the order of an index or a key gives
+		// the rows.
 		getBasePK(0)
 	}
 	attachWhere(bp.ExtraNullWhere)

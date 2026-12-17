@@ -166,13 +166,16 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						}
 					}
 					localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
-					pkRange, pkEmpty, localWhere := splitTopLevelPKRange(localWhere)
-					if pkEmpty {
-						return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
-					}
-					rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
-					if pkRange != nil {
-						rng = *pkRange
+					rng := access.Range{Key: bp.OrderKey}
+					if bp.OrderKey.Kind == catalog.PrimaryKeyKind {
+						pkRange, pkEmpty, rest := splitTopLevelPKRange(localWhere)
+						if pkEmpty {
+							return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+						}
+						if pkRange != nil {
+							rng = *pkRange
+						}
+						localWhere = rest
 					}
 					var boundary *access.PageBoundary
 					canKeyOrder := true
@@ -180,7 +183,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						boundary, canKeyOrder = buildPageBoundary(pp, rng, tok)
 					}
 					if canKeyOrder {
-						return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, bp.PKSource, localWhere, lazyLinks, boundary, page), hasTok, tok, page, env, out)
+						return r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, bp.OrderSource, localWhere, lazyLinks, boundary, page), hasTok, tok, page, env, out)
 					}
 				}
 			} else if len(bp.OrderBy) >= 1 {

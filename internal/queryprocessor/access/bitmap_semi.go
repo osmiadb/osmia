@@ -1,8 +1,10 @@
 package access
 
 import (
+	"errors"
 	"hash/maphash"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -97,14 +99,22 @@ func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf *BitmapExp
 
 // evalSemi evaluates the TRUE rows of the semi-join e in the AND with the
 // rows local of the other conditions of the scan, or of the semi-join alone
-// for a nil local. A Lazy-probe narrows nothing: the rows are local, or
-// every live row.
+// for a nil local, whose candidates are the live rows, which it counts up
+// to SemiNoLocalPullLimit + 1. A Lazy-probe narrows nothing: the rows are
+// local, or every live row.
 func (ev *bitmapEvaluator) evalSemi(e *BitmapExpr, local *trackedBitmap) (*trackedBitmap, error) {
 	var n uint64
+	known := true
 	if local != nil {
 		n = local.bm.Cardinality()
+	} else {
+		var err error
+		if n, err = ev.countLiveRowsUpTo(SemiNoLocalPullLimit + 1); err != nil {
+			return nil, err
+		}
+		known = n <= SemiNoLocalPullLimit
 	}
-	leaf, pulled, err := ChooseSemiJoin(e.Semi, n, local != nil)
+	leaf, pulled, err := ChooseSemiJoin(e.Semi, n, known)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +138,33 @@ func (ev *bitmapEvaluator) evalSemi(e *BitmapExpr, local *trackedBitmap) (*track
 	local.bm.And(next.trueBM.bm)
 	next.trueBM.release()
 	return local, local.sync()
+}
+
+// errCounted stops a count of countLiveRowsUpTo at its limit.
+var errCounted = errors.New("the count reached its limit")
+
+// countLiveRowsUpTo returns the number of the live rows of the table of ev,
+// up to limit, which it counts through LookupRange: the count records no
+// read.
+func (ev *bitmapEvaluator) countLiveRowsUpTo(limit uint64) (uint64, error) {
+	span, err := keyspace.RowIdMapSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
+	if err != nil {
+		return 0, err
+	}
+	var n uint64
+	err = ev.tx.LookupRange(span.Start, span.End, func(key, value []byte) error {
+		if err := ev.acct.Pass(len(key) + len(value)); err != nil {
+			return err
+		}
+		if n++; n >= limit {
+			return errCounted
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errCounted) {
+		return 0, err
+	}
+	return n, nil
 }
 
 // evalAndSemis evaluates the TRUE rows of the AND of children, which holds

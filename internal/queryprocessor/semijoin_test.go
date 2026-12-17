@@ -13,8 +13,9 @@ import (
 // semiTables creates the tables of the tests of the semi-joins, with their
 // rows: o, the outer rows, of 2,000 rows with x = id % 1,500 and flag = id %
 // 500; i, the inner rows, of 1,500 rows with y = id and tag = id % 300;
-// marks, which a transaction writes to; and po and few, outer rows without
-// indexes, of the ids 0 to 1,999 and 1 to 3.
+// marks, which a transaction writes to; po and few, outer rows without
+// indexes, of the ids 0 to 1,999 and 1 to 3; and fewx, of the ids 1 to 3
+// with x = id and an index of x.
 func semiTables(t *testing.T, l *Processor) {
 	t.Helper()
 	batch(t, l,
@@ -23,6 +24,7 @@ func semiTables(t *testing.T, l *Processor) {
 		step("CREATE TABLE marks (id INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE po (id INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE few (id INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE fewx (id INT64, x INT64, PRIMARY KEY (id), INDEX (x))"),
 	)
 	var os, is []string
 	for id := range 2000 {
@@ -40,6 +42,7 @@ func semiTables(t *testing.T, l *Processor) {
 		step("INSERT INTO i (id, y, tag) VALUES "+strings.Join(is, ", ")),
 		step("INSERT INTO po (id) VALUES "+strings.Join(ps, ", ")),
 		step("INSERT INTO few (id) VALUES (1), (2), (3)"),
+		step("INSERT INTO fewx (id, x) VALUES (1, 1), (2, 2), (3, 3)"),
 	)
 }
 
@@ -112,6 +115,12 @@ func TestASemiJoinPullsBackFewInnerKeysAndProbesLazilyOtherwise(t *testing.T) {
 		{
 			name:   "EXISTS probes the rows of a scan by a key of few rows",
 			sql:    "SELECT few.id FROM few WHERE EXISTS (SELECT 1 FROM i WHERE i.y = few.id AND i.tag = 1) ORDER BY few.id",
+			want:   []int64{1},
+			probed: "INSERT INTO i (id, y, tag) VALUES (100001, 2, 7)",
+		},
+		{
+			name:   "IN alone probes the keys of fewer rows than its inner keys",
+			sql:    "SELECT fewx.id FROM fewx WHERE fewx.x IN (SELECT i.y FROM i WHERE i.tag = 1) ORDER BY fewx.id",
 			want:   []int64{1},
 			probed: "INSERT INTO i (id, y, tag) VALUES (100001, 2, 7)",
 		},

@@ -93,6 +93,25 @@ LIMIT 50;
 | `COALESCE(e1, e2, ...)` | 引数を左から評価し、最初の `NULL` でない値を返す。すべて `NULL` なら `NULL` とする。全引数の `Nullable` を除いた型は一致しなければならない |
 | `NULLIF(a, b)` | `a = b` が `TRUE` なら `NULL`、そうでなければ `a` を返す。`a` と `b` の `Nullable` を除いた型は一致しなければならない |
 
+### 組の `[NOT] IN`
+
+```sql
+SELECT * FROM order_lines
+WHERE (order_id, line_no) IN ((1, 1), (1, 2), (2, 1));
+
+SELECT * FROM shipments AS s
+WHERE (s.warehouse, s.sku) IN (SELECT r.warehouse, r.sku FROM recalls AS r);
+```
+
+* `(<式>, <式>, ...)` は、2 個以上の式の組である。組は、`[NOT] IN` の左辺と、左辺が組の `[NOT] IN (<式>, ...)` の一覧の要素にだけ書ける。それ以外の場所に書いた組は、エラー（`INVALID_REQUEST`）とする。
+* 組の式は 256 個までとする。257 個以上の組は、エラー（`INVALID_VALUE`）とする（[型の上限](limits.ja.md#型の上限)）。
+* 一覧の要素は、どれも左辺と同じ数の式の組である。組でない要素、式の数が左辺と違う組、および列の数が左辺の式の数と違う `<query>` は、エラー（`INVALID_REQUEST`）とする。
+* 同じ位置の式（`<query>` では同じ位置の列）は、`=` のオペランドと同じ規則で型をそろえる。比べられない型の組み合わせは、エラー（`TYPE_MISMATCH`）とする。
+* 2 つの組は、位置ごとの `=` を `AND` でつないだ 3 値論理で比べる。どこかの位置が `FALSE` なら `FALSE`、そうでなくどこかの位置が `UNKNOWN` なら `UNKNOWN`、すべての位置が `TRUE` なら `TRUE` である。`IN` と `NOT IN` は、この比べ方で、値の並びの `[NOT] IN` と同じ規則に従う（[`NULL`](types.ja.md#null)）。
+  * 例：`(5, 9) NOT IN ((1, NULL))` は `TRUE` である。`5 = 1` が `FALSE` なので、組の比較は `FALSE` になる。`(1, 9) NOT IN ((1, NULL))` は `UNKNOWN` である。`1 = 1` が `TRUE` で、`9 = NULL` が `UNKNOWN` なので、組の比較は `UNKNOWN` になる。
+  * 理由：組の中の `NULL` は、その位置の比較だけを `UNKNOWN` にする。ほかの位置で値が違う組は、`NULL` があっても一致しないことが決まる。
+* 組の `IN` が読む範囲を狭める規則は、[索引の選び方](sql.ja.md#索引の選び方)にある。
+
 ## 入れ子の結果
 
 ```sql

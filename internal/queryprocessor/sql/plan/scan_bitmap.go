@@ -144,6 +144,7 @@ func nonNullColumns(conds []*bind.Expr, t *bind.Table, at Place) []bool {
 		}
 	}
 	for _, x := range conds {
+		//exhaustive:ignore
 		switch x.Form {
 		case bind.FormCompare:
 			if _, ok := flipped[x.Op]; ok {

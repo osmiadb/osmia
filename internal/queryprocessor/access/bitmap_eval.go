@@ -502,8 +502,8 @@ func (ev *bitmapEvaluator) evalAnd(children []*BitmapExpr, needTrue, needFalse b
 // as their AND has no row. It then narrows their rows by each wide leaf: by
 // the 0x01 entries of the index of the leaf for those rows, with a reverse
 // bitmap read of them, when narrowReverse says so, and by its 0x00 entries
-// otherwise. A wide leaf is a range or an IS NOT NULL of a scalar index,
-// whose 0x00 entries can hold most rows of the table.
+// otherwise. A wide leaf is a range of a scalar index, whose 0x00 entries
+// can hold most rows of the table.
 func (ev *bitmapEvaluator) evalAndTrue(children []*BitmapExpr) (bitmapEvalPair, error) {
 	var narrow, wide []*BitmapExpr
 	for _, ch := range children {
@@ -562,10 +562,10 @@ func (ev *bitmapEvaluator) evalAndTrue(children []*BitmapExpr) (bitmapEvalPair, 
 	return bitmapEvalPair{trueBM: acc}, nil
 }
 
-// wideLeaf reports whether e is a wide leaf of an AND: a range or an IS NOT
-// NULL of a scalar index.
+// wideLeaf reports whether e is a wide leaf of an AND: a range of a scalar
+// index.
 func (ev *bitmapEvaluator) wideLeaf(e *BitmapExpr) bool {
-	if e.Kind != scanplan.BitmapRange && e.Kind != scanplan.BitmapIsNotNull {
+	if e.Kind != scanplan.BitmapRange {
 		return false
 	}
 	spec, err := ev.specOf(e.IndexID)
@@ -610,7 +610,7 @@ func (ev *bitmapEvaluator) narrowReverse(bm *bitmap.RoaringBitmap, wide []*Bitma
 	return size <= ev.tx.RemainingReadRecord(), nil
 }
 
-// narrowByReverse keeps the rows of acc that the wide leaf e matches, from
+// narrowByReverse keeps the rows of acc that the range e matches, from
 // the values of the index of e that their 0x01 entries hold. It records the
 // read of those entries as a reverse bitmap read of the rows, and counts
 // the bytes of each entry that it reads, which each replica has alike.
@@ -619,33 +619,27 @@ func (ev *bitmapEvaluator) narrowByReverse(acc *trackedBitmap, e *BitmapExpr) (e
 	if err != nil {
 		return err
 	}
-	var keep func(enc []byte) bool
-	switch e.Kind {
-	case scanplan.BitmapRange:
-		span, empty := keyspace.Span{}, rangeHasNull(e)
-		if !empty {
-			if span, empty, err = ev.rangeSpan(spec, e); err != nil {
-				return err
-			}
-		}
-		if empty {
-			acc.bm = bitmap.NewRoaring()
-			return acc.sync()
-		}
-		prefix, err := keyspace.IndexEntryPrefix(uint64(ev.t.Def.ID), spec.id, ev.kt)
-		if err != nil {
+	span, empty := keyspace.Span{}, rangeHasNull(e)
+	if !empty {
+		if span, empty, err = ev.rangeSpan(spec, e); err != nil {
 			return err
 		}
-		prefix = append(prefix, 0x00) // the mark of a forward entry
-		keep = func(enc []byte) bool {
-			if bytes.Equal(enc, bitmapNullEncoded) {
-				return false
-			}
-			key := append(slices.Clip(prefix), enc...)
-			return bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0
+	}
+	if empty {
+		acc.bm = bitmap.NewRoaring()
+		return acc.sync()
+	}
+	prefix, err := keyspace.IndexEntryPrefix(uint64(ev.t.Def.ID), spec.id, ev.kt)
+	if err != nil {
+		return err
+	}
+	prefix = append(prefix, 0x00) // the mark of a forward entry
+	keep := func(enc []byte) bool {
+		if bytes.Equal(enc, bitmapNullEncoded) {
+			return false
 		}
-	default:
-		keep = func(enc []byte) bool { return !bytes.Equal(enc, bitmapNullEncoded) }
+		key := append(slices.Clip(prefix), enc...)
+		return bytes.Compare(key, span.Start) >= 0 && bytes.Compare(key, span.End) < 0
 	}
 	if err := ev.tx.RecordReadReverseBitmap(e.Source, uint64(ev.t.Def.ID), spec.id, ev.kt, acc.bm); err != nil {
 		return err

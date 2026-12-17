@@ -494,6 +494,10 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The pause holds the delivery that the install wakes: in the free
+		// mode of the executor, it would try the group again and keep its
+		// reason before the check below. The wait gives it the time to.
+		n.o.Executor.Pause(background.Autonomous)
 		_, err = n.installed(sh, v)
 		if cerr := v.Close(); err == nil {
 			err = cerr
@@ -501,9 +505,11 @@ func TestAnInstallForgetsTheStateOfTheGroups(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait()
 		if _, ok := n.outbox.lastError(sh.id, g); ok {
 			t.Fatal("the install kept the state of the group")
 		}
+		n.o.Executor.Resume(background.Autonomous)
 		n.o.Executor.RunUntilQuiet()
 		if r, ok := n.outbox.lastError(sh.id, g); !ok || r != reasons.TenantFenced.Reason() {
 			t.Errorf("after the install, the group has the reason %q, %v, want TENANT_FENCED again", r, ok)

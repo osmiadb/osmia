@@ -156,7 +156,10 @@ func ScheduleBufferRun(ctx context.Context, root string, s Seed, defects []strin
 
 // scheduleRun returns the run of the Schedules of the seed s with the fault
 // kind, which fills sc_full with fill, and sends steps random requests after
-// the prologue.
+// the prologue. A first life that fills sc_full has no small thresholds:
+// the fill writes 1 MiB of ticks, and the test-only build reads the whole
+// state of a shard at each step of its storage engine, so the many steps of
+// the small thresholds make that life take minutes with the race detector.
 func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []string) serverRun {
 	rng := s.Rand(streamScheduleDrive)
 	start := clock.Real{}.Now().Truncate(time.Minute).Add(10 * time.Second)
@@ -164,7 +167,7 @@ func scheduleRun(s Seed, kind scheduleFault, fill bool, steps int, defects []str
 	d := &scheduleDrive{kind: kind, fill: fill, steps: steps, now: start, start: start, rng: rng, paused: map[string]bool{}}
 	return serverRun{
 		seed: s, defects: defects,
-		lives: []serverLife{{load: true, small: true, clockAt: start}, {small: true, clockAt: stopped}},
+		lives: []serverLife{{load: true, small: !fill, clockAt: start}, {small: true, clockAt: stopped}},
 		script: func(_ txLoad, p *planner) []txOp {
 			d.p = p
 			var steps []history.Step

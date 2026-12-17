@@ -181,8 +181,8 @@ func (st *stallTransport) takeTries() map[keyspace.OutboxGroup]int {
 	return out
 }
 
-// A shard with more than maxOutboxActiveGroupsPerShard groups that wait
-// keeps the state of maxOutboxActiveGroupsPerShard of them, and the waits of
+// A shard with more groups that wait than the bound of the states of a
+// shard keeps the state of as many of them as the bound, and the waits of
 // the others in its summary: a group that moves events makes the passes of
 // the shard come at once, and they do not try the groups that wait before
 // their backoffs end, also the groups without a state. The group that moves
@@ -193,30 +193,29 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, v, nil)
+		n.outbox.activeMax = testOutboxActiveMax
 		events, jobs := outboxTargets(t, n)
 		a := distinctTenants(t, 1)[0]
 		sh := shardOf(n, a)
-		const stalled = 5000
+		const stalled = testOutboxActiveMax + testOutboxActiveMax/4
 		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[keyspace.OutboxGroup]int{}}
 		n.outbox.t = st
 		reasonOf := map[keyspace.OutboxGroup]reasons.Error{}
-		for i := 0; i < stalled; i += 500 {
-			var ops []commitrequest.StreamOp
-			for j := range 500 {
-				dst := fmt.Sprintf("stalled-%04d", i+j)
-				r := reasons.BufferFull
-				if (i+j)%2 == 1 {
-					r = reasons.TenantQuotaExceeded
-				}
-				st.stall[tenantOf(dst)] = r
-				reasonOf[keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: uint64(events.id)}] = r
-				ops = append(ops, commitrequest.OutboxEmit{
-					Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
-					Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0c, 12: byte((i + j) >> 8), 13: byte(i + j)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
-				})
+		var ops []commitrequest.StreamOp
+		for i := range stalled {
+			dst := fmt.Sprintf("stalled-%04d", i)
+			r := reasons.BufferFull
+			if i%2 == 1 {
+				r = reasons.TenantQuotaExceeded
 			}
-			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+			st.stall[tenantOf(dst)] = r
+			reasonOf[keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(dst), Target: uint64(events.id)}] = r
+			ops = append(ops, commitrequest.OutboxEmit{
+				Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+				Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0c, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("s"))},
+			})
 		}
+		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
 		n.outbox.wakeEmit(sh)
 		healthy := keyspace.OutboxGroup{Src: tenantOf(a), Dst: keyspace.NoTenant(), Target: uint64(jobs.id)}
 		checkReasons := func(when string) {
@@ -231,8 +230,8 @@ func TestManyWaitingGroupsDoNotSpinAndKeepTheirOwnReasons(t *testing.T) {
 					t.Fatalf("%s, system.outbox shows %q for a group whose last try failed with %s", when, r, want.Reason())
 				}
 			}
-			if own != maxOutboxActiveGroupsPerShard {
-				t.Errorf("%s, %d groups show the reason of their last try, want %d", when, own, maxOutboxActiveGroupsPerShard)
+			if own != testOutboxActiveMax {
+				t.Errorf("%s, %d groups show the reason of their last try, want %d", when, own, testOutboxActiveMax)
 			}
 			if r, ok := n.outbox.lastError(sh.id, healthy); ok {
 				t.Errorf("%s, system.outbox shows %q for the group that moves events", when, r)
@@ -416,8 +415,14 @@ func emitAsyncIDsOf(tag byte, count int) [][16]byte {
 	return out
 }
 
-// overflowEnv is a node whose shard keeps the state of
-// maxOutboxActiveGroupsPerShard groups that wait for a wake, and whose
+// testOutboxActiveMax is the bound of the states of a shard of the tests of
+// the summary. The bound of the server is larger, and the summary works the
+// same at each bound: a smaller one makes the shard reach it with fewer
+// commits.
+const testOutboxActiveMax = 128
+
+// overflowEnv is a node whose shard keeps the state of testOutboxActiveMax
+// groups that wait for a wake, and whose
 // group x, past that bound, waits for a backoff of the summary. Its
 // executor runs in the stepped mode, also with the flag -background-free,
 // so that the test can stop a pass between two steps.
@@ -444,28 +449,27 @@ func newOverflowEnv(t *testing.T, r reasons.Error) *overflowEnv {
 		}
 	})
 	n := leadNode(t, Options{InMemory: true, Clock: v, Executor: ex})
+	n.outbox.activeMax = testOutboxActiveMax
 	events, _ := outboxTargets(t, n)
 	a := distinctTenants(t, 1)[0]
 	sh := shardOf(n, a)
 	st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{}, tries: map[keyspace.OutboxGroup]int{}}
 	n.outbox.t = st
-	for i := 0; i < maxOutboxActiveGroupsPerShard; i += 512 {
-		var ops []commitrequest.StreamOp
-		for j := range 512 {
-			dst := fmt.Sprintf("held-%04d", i+j)
-			st.stall[tenantOf(dst)] = reasons.TenantFenced
-			ops = append(ops, commitrequest.OutboxEmit{
-				Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
-				Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0d, 12: byte((i + j) >> 8), 13: byte(i + j)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
-			})
-		}
-		commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
+	var ops []commitrequest.StreamOp
+	for i := range testOutboxActiveMax {
+		dst := fmt.Sprintf("held-%04d", i)
+		st.stall[tenantOf(dst)] = reasons.TenantFenced
+		ops = append(ops, commitrequest.OutboxEmit{
+			Dst: tenantOf(dst), Target: uint64(events.id), TargetKind: events.kind, TargetSchema: catalog.PublicName, TargetName: events.name,
+			Payload: keyspace.OutboxPayload{EventID: [16]byte{0x0d, 12: byte(i >> 8), 13: byte(i)}, CatalogVersion: uint64(sh.catalogVersion()), Columns: eventPayload(t, events.schema, dst, []byte("h"))},
+		})
 	}
+	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Tenant: tenantOf(a), StreamOps: ops, Catalog: sh.catalogVersion()})
 	s := n.outbox.senders[sh.id]
 	n.outbox.wakeEmit(sh)
 	ex.RunUntilQuiet()
-	if len(s.groups) != maxOutboxActiveGroupsPerShard {
-		t.Fatalf("the shard keeps the state of %d groups, want %d", len(s.groups), maxOutboxActiveGroupsPerShard)
+	if len(s.groups) != testOutboxActiveMax {
+		t.Fatalf("the shard keeps the state of %d groups, want %d", len(s.groups), testOutboxActiveMax)
 	}
 	x := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf("a"), Target: uint64(events.id)}
 	st.stall[x.Dst] = r
@@ -603,7 +607,7 @@ func TestTheBackoffsOfTheSummaryEndOnceAndNeverStall(t *testing.T) {
 }
 
 // A pass after which the shard keeps the state of fewer than
-// maxOutboxActiveGroupsPerShard groups forgets the summary, and the group
+// testOutboxActiveMax groups forgets the summary, and the group
 // that a backoff of the summary held back does not stall: here the pass
 // drops the state of a held group whose events DROP OUTBOX discarded, and
 // each other group with a state waits for a wake. The delivery runs
@@ -626,8 +630,8 @@ func TestAPassThatForgetsTheSummaryTriesTheGroupsThatItHeldBack(t *testing.T) {
 				o.s.mu.Lock()
 				kept, used := len(o.s.groups), o.s.over.used
 				o.s.mu.Unlock()
-				if kept != maxOutboxActiveGroupsPerShard-1 || used || !o.v.Now().Before(at) {
-					t.Fatalf("after the drop the shard keeps the state of %d groups and a summary %v at %v, want %d groups and no summary before %v", kept, used, o.v.Now(), maxOutboxActiveGroupsPerShard-1, at)
+				if kept != testOutboxActiveMax-1 || used || !o.v.Now().Before(at) {
+					t.Fatalf("after the drop the shard keeps the state of %d groups and a summary %v at %v, want %d groups and no summary before %v", kept, used, o.v.Now(), testOutboxActiveMax-1, at)
 				}
 
 				if _, err := o.v.Advance(at.Sub(o.v.Now()) + outboxRetryMin); err != nil {

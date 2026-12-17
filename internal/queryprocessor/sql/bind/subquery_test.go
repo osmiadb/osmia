@@ -212,6 +212,39 @@ func TestINCountsEachComparisonOfItsSet(t *testing.T) {
 	}
 }
 
+// IN of a Struct without NULL hashes its other fields once for each group
+// of the values of the set that hold NULL in the same fields, and counts
+// each hash in the account of the statement, even when no value of the
+// group has the hash: a set with many such groups makes the loop long.
+func TestINCountsTheLookupOfEachGroupOfFieldsHoldingNull(t *testing.T) {
+	const width = 8
+	var rows [][]types.Value
+	for j := range width {
+		fields := make([]types.Value, width)
+		for k := range fields {
+			fields[k] = types.Int64Value(int64(j))
+		}
+		fields[j] = types.Null()
+		rows = append(rows, []types.Value{types.StructValue(fields)})
+	}
+	const sql = "SELECT $p1 IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v"
+	fields := make([]types.Value, width)
+	for k := range fields {
+		fields[k] = types.Int64Value(1000)
+	}
+	x := types.StructValue(fields)
+	counted := &stopAt{at: math.MaxInt}
+	if v, _, err := inWith(t, sql, x, rows, counted); err != nil || v.IsNull() || v.AsBool() {
+		t.Fatalf("the Struct IN the set = %v, %v, want FALSE", v, err)
+	}
+	if counted.passes < width {
+		t.Errorf("IN passed the account %d times, want at least %d: one for each group of fields holding NULL", counted.passes, width)
+	}
+	if _, _, err := inWith(t, sql, x, rows, &stopAt{at: counted.passes}); !errors.Is(err, errStopped) {
+		t.Errorf("IN with an account that stops at the pass %d = %v, want its error", counted.passes, err)
+	}
+}
+
 // A subquery names the slots of the row of the query around it whose
 // columns it reads, at any depth inside it and through a query of WITH. It
 // is Opaque when it reads that row from the row of a group.

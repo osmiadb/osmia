@@ -16,8 +16,8 @@ import "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 // BitmapExprKind identifies a node in a 3-valued bitmap predicate tree.
 // The planner emits each kind but BitmapIsNotNull, BitmapAllRows, and
 // BitmapIsTrue. The access layer evaluates each kind but BitmapInQuery,
-// BitmapNotDistinct, BitmapInArray, and BitmapTupleInQuery, which the
-// executor lowers to the kinds that it evaluates.
+// BitmapNotDistinct, BitmapInArray, BitmapTupleInQuery, and
+// BitmapSemiJoin, which the executor lowers to the kinds that it evaluates.
 type BitmapExprKind uint8
 
 const (
@@ -86,7 +86,8 @@ const (
 	// BitmapSemiJoin is a semi-join, a term of the top-level AND: its child
 	// is the leaf that narrows the rows of the scan to the keys of the inner
 	// rows, when the scan pulls them back, and it narrows nothing when the
-	// scan probes lazily.
+	// scan probes lazily. The executor lowers it to that leaf, or leaves it
+	// out.
 	BitmapSemiJoin
 )
 

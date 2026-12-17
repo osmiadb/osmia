@@ -49,8 +49,7 @@ type BitmapExpr struct {
 	Link *BitmapLinkExpr
 	// Children holds child expressions for BitmapAnd, BitmapOr, and BitmapNot.
 	Children []*BitmapExpr
-	// Semi is the semi-join of a BitmapSemiJoin, whose Source names the
-	// read of every live row of the scan for a Lazy-probe alone.
+	// Semi is the semi-join of a BitmapSemiJoin.
 	Semi SemiJoinDriver
 }
 
@@ -447,14 +446,7 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 	case scanplan.BitmapIsTrue:
 		return ev.evalIsTrue(e, needTrue, needFalse)
 
-	case scanplan.BitmapSemiJoin:
-		if needFalse {
-			return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapSemiJoin on table %d under NOT: a semi-join is a term of the top-level AND", ev.t.Def.ID)
-		}
-		bm, err := ev.evalSemi(e, nil)
-		return bitmapEvalPair{trueBM: bm}, err
-
-	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery:
+	case scanplan.BitmapInQuery, scanplan.BitmapNotDistinct, scanplan.BitmapInArray, scanplan.BitmapTupleInQuery, scanplan.BitmapSemiJoin:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: kind %d is a planned kind that the executor lowers before the scan", e.Kind)
 
 	default:
@@ -465,12 +457,6 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 func (ev *bitmapEvaluator) evalAnd(children []*BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
 	if len(children) == 0 {
 		return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapAnd: no children")
-	}
-	if slices.ContainsFunc(children, func(ch *BitmapExpr) bool { return ch.Kind == scanplan.BitmapSemiJoin }) {
-		if needFalse {
-			return bitmapEvalPair{}, fmt.Errorf("evaluate scanplan.BitmapAnd on table %d under NOT: it holds a semi-join, which is a term of the top-level AND", ev.t.Def.ID)
-		}
-		return ev.evalAndSemis(children)
 	}
 	if needTrue && !needFalse {
 		return ev.evalAndTrue(children)

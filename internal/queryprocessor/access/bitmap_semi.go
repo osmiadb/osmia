@@ -1,21 +1,18 @@
 package access
 
 import (
-	"errors"
 	"hash/maphash"
 
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // A semi-join of a scan is a condition of the top-level AND of the scan that
 // holds for a row when the rows of another table, the inner rows, have a key
 // that the row gives. The executor gives it as a SemiJoinDriver, which runs
-// the queries of the inner rows; this package chooses how the scan reads
-// them, from the number of the candidates of the scan, as it chooses between
-// the two ways of a condition across a link.
+// the queries of the inner rows; ChooseSemiJoin chooses how the scan reads
+// them, from the number of the candidates of the scan, as a scan chooses
+// between the two ways of a condition across a link.
 //
 //   - Pullback reads the keys of every inner row once, records that read,
 //     and narrows the candidates of the scan to the rows of those keys.
@@ -27,15 +24,15 @@ import (
 //     conflict with the transaction.
 //
 // The scan reads the smaller side first, as for a condition across a link:
-// PullUpTo counts the inner keys up to the number of the candidates that
-// the other conditions of the scan leave, at most semiPullMaxKeys, or up to
-// SemiNoLocalPullLimit when the scan does not know that number, and the keys
-// hold at most SemiPullMaxBytes. It reads them through LookupRange, which
-// records no read: a count that passes the limit then leaves no read of the
-// inner rows in the transaction, and the scan probes lazily. Within the
-// limit, Pullback reads them again and records the read once. So the scan
-// reads the keys of the larger side at most once for each key of the
-// smaller, and the read set of either way is one that EXPLAIN lists.
+// PullUpTo counts the inner keys up to the number of the candidates of the
+// scan, at most semiPullMaxKeys, or up to SemiNoLocalPullLimit when the
+// scan does not know that number, and the keys hold at most
+// SemiPullMaxBytes. It reads them through LookupRange, which records no
+// read: a count that passes the limit then leaves no read of the inner rows
+// in the transaction, and the scan probes lazily. Within the limit,
+// Pullback reads them again and records the read once. So the scan reads
+// the keys of the larger side at most once for each key of the smaller, and
+// the read set of either way is one that EXPLAIN lists.
 //
 // A Lazy-probe keeps what each probe found in a SemiJoinMemo of a fixed
 // size, which the account counts once, so that a scan whose many rows have
@@ -95,116 +92,6 @@ func ChooseSemiJoin(d SemiJoinDriver, local uint64, known bool) (leaf *BitmapExp
 	}
 	leaf, err = d.Pullback()
 	return leaf, err == nil, err
-}
-
-// evalSemi evaluates the TRUE rows of the semi-join e in the AND with the
-// rows local of the other conditions of the scan, or of the semi-join alone
-// for a nil local, whose candidates are the live rows, which it counts up
-// to SemiNoLocalPullLimit + 1. A Lazy-probe narrows nothing: the rows are
-// local, or every live row.
-func (ev *bitmapEvaluator) evalSemi(e *BitmapExpr, local *trackedBitmap) (*trackedBitmap, error) {
-	var n uint64
-	known := true
-	if local != nil {
-		n = local.bm.Cardinality()
-	} else {
-		var err error
-		if n, err = ev.countLiveRowsUpTo(SemiNoLocalPullLimit + 1); err != nil {
-			return nil, err
-		}
-		known = n <= SemiNoLocalPullLimit
-	}
-	leaf, pulled, err := ChooseSemiJoin(e.Semi, n, known)
-	if err != nil {
-		return nil, err
-	}
-	if !pulled || leaf == nil {
-		if local != nil {
-			return local, nil
-		}
-		live, err := ev.getLiveRows(e.Source)
-		if err != nil {
-			return nil, err
-		}
-		return live.cloneInto(ev.scope)
-	}
-	next, err := ev.eval(leaf, true, false)
-	if err != nil {
-		return nil, err
-	}
-	if local == nil {
-		return next.trueBM, nil
-	}
-	local.bm.And(next.trueBM.bm)
-	next.trueBM.release()
-	return local, local.sync()
-}
-
-// errCounted stops a count of countLiveRowsUpTo at its limit.
-var errCounted = errors.New("the count reached its limit")
-
-// countLiveRowsUpTo returns the number of the live rows of the table of ev,
-// up to limit, which it counts through LookupRange: the count records no
-// read.
-func (ev *bitmapEvaluator) countLiveRowsUpTo(limit uint64) (uint64, error) {
-	span, err := keyspace.RowIdMapSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
-	if err != nil {
-		return 0, err
-	}
-	var n uint64
-	err = ev.tx.LookupRange(span.Start, span.End, func(key, value []byte) error {
-		if err := ev.acct.Pass(len(key) + len(value)); err != nil {
-			return err
-		}
-		if n++; n >= limit {
-			return errCounted
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errCounted) {
-		return 0, err
-	}
-	return n, nil
-}
-
-// evalAndSemis evaluates the TRUE rows of the AND of children, which holds
-// semi-joins: the other children first, and then each semi-join with the
-// rows that they leave. A semi-join is only in the top-level AND, which
-// gives no FALSE rows.
-func (ev *bitmapEvaluator) evalAndSemis(children []*BitmapExpr) (bitmapEvalPair, error) {
-	var semis, rest []*BitmapExpr
-	for _, ch := range children {
-		if ch.Kind == scanplan.BitmapSemiJoin {
-			semis = append(semis, ch)
-		} else {
-			rest = append(rest, ch)
-		}
-	}
-	var local *trackedBitmap
-	switch len(rest) {
-	case 0:
-	case 1:
-		pair, err := ev.eval(rest[0], true, false)
-		if err != nil {
-			return bitmapEvalPair{}, err
-		}
-		local = pair.trueBM
-	default:
-		pair, err := ev.evalAnd(rest, true, false)
-		if err != nil {
-			return bitmapEvalPair{}, err
-		}
-		local = pair.trueBM
-	}
-	for _, s := range semis {
-		next, err := ev.evalSemi(s, local)
-		if err != nil {
-			local.release()
-			return bitmapEvalPair{}, err
-		}
-		local = next
-	}
-	return bitmapEvalPair{trueBM: local}, nil
 }
 
 // semiMemoKeyBytes is the most bytes of the working memory of the values of

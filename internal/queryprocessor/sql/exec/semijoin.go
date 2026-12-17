@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"fmt"
 	"hash/maphash"
 	"slices"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/scanplan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -16,12 +18,23 @@ import (
 
 // A statement chooses once how it reads the inner rows of each semi-join of
 // its scans (plan.Scan.Semis), and keeps the choice until it ends. A scan
-// in a bitmap plan that narrows by the semi-join gives it to the access
-// layer as a BitmapSemiJoin, whose driver is a semiDriver: the access layer
-// chooses by the number of the rows that the other conditions of the scan
-// leave. Another scan, and an expression of a semi-join whose scan has not
-// chosen, choose as a scan without other conditions does, when they first
-// need the choice. The choice of each semi-join is in semiState.
+// chooses for each of its semi-joins before it reads a row, by the number
+// of its candidates: the rows that it reads with the semi-joins that it
+// probes lazily left out. It counts them by reading them through a
+// transaction whose reads record nothing, up to
+// access.SemiNoLocalPullLimit + 1, so the count takes each condition of the
+// scan, a range of a key, a bound of the order of the scan, the boundary
+// of a page, and a condition across a link, as the scan itself does. A
+// scan in the order of its row IDs, without a condition across a link,
+// takes the number from the bitmap of its candidates instead. A
+// scan by a key counts the rows of its ranges (chooseRangeSemis), and a
+// scan in a bitmap plan the rows of the scan of the access layer that it
+// runs (chooseBitmapSemis). There, a semi-join that narrows the scan is a
+// BitmapSemiJoin, whose driver is a semiDriver: the scan puts the leaf of
+// its Pullback in its place, or leaves it out for a Lazy-probe, which
+// narrows no read, so the access layer reads no row for it. An expression
+// of a semi-join whose scan has not chosen probes lazily. The choice of
+// each semi-join is in semiState.
 //
 // PullUpTo runs the Pull of the semi-join in a statement of its own, whose
 // transaction reads the keys through LookupRange and records no read, and
@@ -63,16 +76,16 @@ func (r *run) ownSemis(p plan.Plan) {
 	}
 }
 
-// SemiMode returns the choice of the statement for the semi-join s. For a
-// semi-join of a scan of the statement that has not chosen, it chooses as a
-// scan without other conditions does: env is the Env of the level of s. A
-// semi-join of no scan of the statement has no choice.
+// SemiMode returns the choice of the statement for the semi-join s. A
+// semi-join of a scan of the statement that has not chosen probes lazily,
+// which reads no inner row of a key that no row probes: env is the Env of
+// the level of s. A semi-join of no scan of the statement has no choice.
 func (r *run) SemiMode(s *bind.SemiJoin, env *bind.Env) (bind.SemiMode, error) {
 	st := r.semi(s)
 	if st.mode != bind.SemiUnchosen || !r.owned[s] {
 		return st.mode, nil
 	}
-	_, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: s, env: env}, 0, false)
+	err := (&semiDriver{r: r, s: s, env: env}).Lazy()
 	return st.mode, err
 }
 
@@ -161,64 +174,167 @@ func (d *semiDriver) Lazy() error {
 	return nil
 }
 
-// chooseRangeSemis makes the statement choose for each semi-join of the
-// scan s by a key that narrows the ranges of s, when it has not chosen: by
-// the number of the rows of s in the ranges of its other conditions, for
-// the row left of the items before s in env. It counts them through a
-// transaction whose reads record nothing, up to SemiNoLocalPullLimit + 1,
-// and chooses with a larger number as a scan that does not know it does.
-func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) error {
+// pendingSemis returns the semi-joins of the scan s that the statement has
+// not chosen for.
+func (r *run) pendingSemis(s *plan.Scan) []*bind.SemiJoin {
 	var pending []*bind.SemiJoin
 	for _, sj := range s.Semis {
-		if st := r.semi(sj); st.mode == bind.SemiUnchosen && rangeNarrows(s.Range, sj) {
+		if r.semi(sj).mode == bind.SemiUnchosen {
 			pending = append(pending, sj)
 		}
 	}
-	if len(pending) == 0 {
-		return nil
-	}
-	// The ranges of the other conditions are those of a statement that
-	// probes the pending semi-joins lazily.
-	for _, sj := range pending {
-		r.semi(sj).mode = bind.SemiLazy
-	}
-	scope := r.acct.Scope()
-	defer scope.Release()
-	rng, ok, err := values(s.Range, left, env, func() *account.Statement { return scope }, &rangeBuffer{})
-	for _, sj := range pending {
-		r.semi(sj).mode = bind.SemiUnchosen
-	}
-	if err != nil {
-		return err
-	}
-	limit := uint64(access.SemiNoLocalPullLimit)
-	var n uint64
-	if ok {
-		err := access.Scan(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
-			n++
-			return n <= limit, nil
-		})
+	return pending
+}
+
+// semiCount counts the candidates of a scan, up to limit + 1, and reports
+// whether n is their number: n is at most limit, or the count knows it
+// from the bitmap of the candidates without reading them.
+type semiCount func(limit uint64) (n uint64, exact bool, err error)
+
+// chooseSemis makes the statement choose for the semi-joins pending, one by
+// one, in env: count counts the candidates of the scan with the pending
+// semi-joins that it has not chosen for left out, which it probes lazily
+// while it counts. A Pullback can narrow the candidates of the next
+// semi-join, so it counts them again for each.
+func (r *run) chooseSemis(pending []*bind.SemiJoin, env *bind.Env, count semiCount) error {
+	for i, sj := range pending {
+		for _, p := range pending[i:] {
+			r.semi(p).mode = bind.SemiLazy
+		}
+		n, exact, err := count(access.SemiNoLocalPullLimit)
+		for _, p := range pending[i:] {
+			r.semi(p).mode = bind.SemiUnchosen
+		}
 		if err != nil {
 			return err
 		}
-	}
-	for _, sj := range pending {
-		if _, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: sj, env: env}, n, n <= limit); err != nil {
+		if _, _, err := access.ChooseSemiJoin(&semiDriver{r: r, s: sj, env: env}, n, exact); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// rangeNarrows reports whether the semi-join s narrows the ranges r: its
-// condition In is a condition of a column of r.
-func rangeNarrows(r plan.Range, s *bind.SemiJoin) bool {
-	for _, c := range r.Columns {
-		if slices.ContainsFunc(c.Queries, func(x *bind.Expr) bool { return x.Semi == s }) || c.Tuple != nil && c.Tuple.Query != nil && c.Tuple.Query.Semi == s {
-			return true
+// rowCount returns the semiCount of the scan scan, which calls row for each
+// candidate of the scan, and stops when row returns false.
+func rowCount(scan func(row func() bool) error) semiCount {
+	return func(limit uint64) (uint64, bool, error) {
+		var n uint64
+		err := scan(func() bool {
+			n++
+			return n <= limit
+		})
+		return n, n <= limit, err
+	}
+}
+
+// chooseRangeSemis makes the statement choose for each semi-join of the
+// scan s by a key, when it has not chosen: by the number of the rows of s
+// in the ranges of its other conditions, for the row left of the items
+// before s in env. It counts them through a transaction whose reads record
+// nothing.
+func (r *run) chooseRangeSemis(s *plan.Scan, left []types.Value, env *bind.Env) error {
+	pending := r.pendingSemis(s)
+	if len(pending) == 0 {
+		return nil
+	}
+	return r.chooseSemis(pending, env, rowCount(func(row func() bool) error {
+		scope := r.acct.Scope()
+		defer scope.Release()
+		rng, ok, err := values(s.Range, left, env, func() *account.Statement { return scope }, &rangeBuffer{})
+		if err != nil || !ok {
+			return err
+		}
+		return access.Scan(unrecordedTxn{r.tx}, scope, r.table(s.Table.TableRef), rng, []int{}, s, func(access.Row, int) (bool, error) {
+			return row(), nil
+		})
+	}))
+}
+
+// bitmapCount counts the candidates of a scan in a bitmap plan with the
+// predicate where, through the transaction tx, whose reads record nothing,
+// in the account acct, as a semiCount does.
+type bitmapCount func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, limit uint64) (n uint64, exact bool, err error)
+
+// scanCount returns the bitmapCount of the scan scan of the access layer with
+// a predicate, which calls row for each row, and stops when row returns
+// false.
+func scanCount(scan func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error) bitmapCount {
+	return func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, limit uint64) (uint64, bool, error) {
+		return rowCount(func(row func() bool) error { return scan(tx, acct, where, row) })(limit)
+	}
+}
+
+// chooseBitmapSemis makes the statement choose for each semi-join of the
+// scan s in a bitmap plan, when it has not chosen, and returns where, the
+// predicate of the scan for the access layer, as semiWhere does. count
+// counts the candidates of the scan with a predicate.
+func (r *run) chooseBitmapSemis(s *plan.Scan, where *access.BitmapExpr, env *bind.Env, count bitmapCount) (*access.BitmapExpr, error) {
+	if pending := r.pendingSemis(s); len(pending) > 0 {
+		err := r.chooseSemis(pending, env, func(limit uint64) (uint64, bool, error) {
+			scope := r.acct.Scope()
+			defer scope.Release()
+			w, err := r.semiWhere(where)
+			if err != nil {
+				return 0, false, err
+			}
+			return count(unrecordedTxn{r.tx}, scope, w, limit)
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
-	return false
+	return r.semiWhere(where)
+}
+
+// semiWhere returns the predicate where of a scan with each BitmapSemiJoin
+// of its top-level AND in the place of the way that the statement chose for
+// its semi-join: the leaf of its Pullback, or nothing for a Lazy-probe, or
+// for a Pullback without a leaf. It returns nil when nothing is left.
+func (r *run) semiWhere(where *access.BitmapExpr) (*access.BitmapExpr, error) {
+	if where == nil {
+		return nil, nil
+	}
+	conjuncts := []*access.BitmapExpr{where}
+	if where.Kind == scanplan.BitmapAnd {
+		conjuncts = where.Children
+	}
+	isSemi := func(e *access.BitmapExpr) bool { return e.Kind == scanplan.BitmapSemiJoin }
+	if !slices.ContainsFunc(conjuncts, isSemi) {
+		return where, nil
+	}
+	var out []*access.BitmapExpr
+	for _, ch := range conjuncts {
+		if !isSemi(ch) {
+			out = append(out, ch)
+			continue
+		}
+		d, ok := ch.Semi.(*semiDriver)
+		if !ok {
+			return nil, fmt.Errorf("a BitmapSemiJoin of a scan has the driver %T", ch.Semi)
+		}
+		mode, err := r.SemiMode(d.s, d.env)
+		if err != nil {
+			return nil, err
+		}
+		if mode != bind.SemiPullback {
+			continue
+		}
+		leaf, err := d.Pullback()
+		if err != nil {
+			return nil, err
+		}
+		if leaf != nil {
+			out = append(out, leaf)
+		}
+	}
+	switch len(out) {
+	case 0:
+		return nil, nil
+	case 1:
+		return out[0], nil
+	}
+	return &access.BitmapExpr{Kind: scanplan.BitmapAnd, Children: out}, nil
 }
 
 // pullUpTo runs the Pull of s for env in a statement whose transaction
@@ -292,4 +408,52 @@ func (unrecordedTxn) RecordReadKey(catalog.ReadSource, []byte) error { return ni
 
 func (unrecordedTxn) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
+}
+
+// bitmapPageCount returns the scan of chooseBitmapSemis for the scan s by
+// access.ScanBitmapPage with the options opts.
+func (r *run) bitmapPageCount(s *plan.Scan, opts access.BitmapPageOptions) bitmapCount {
+	return scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+		o := opts
+		o.Where, o.ScanLimit, o.Want, o.Residual, o.Columns, o.Columnar = where, access.PageScanNoLimit, 0, false, []int{}, nil
+		_, err := access.ScanBitmapPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, int) (access.PageAction, error) {
+			return pageAction(row()), nil
+		})
+		return err
+	})
+}
+
+// crossLinkPageCount returns the scan of chooseBitmapSemis for the scan s by
+// access.ScanCrossLinkPage with the options opts.
+func (r *run) crossLinkPageCount(s *plan.Scan, opts access.CrossLinkPageOptions) bitmapCount {
+	return scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+		o := opts
+		o.Where, o.ScanLimit = where, access.PageScanNoLimit
+		_, err := access.ScanCrossLinkPage(tx, acct, r.table(s.Table.TableRef), o, func(access.Row, types.Value, int) (access.PageAction, error) {
+			return pageAction(row()), nil
+		})
+		return err
+	})
+}
+
+// pageCount returns the scan of chooseBitmapSemis for the scan s by
+// access.ScanPage of the range rng through the source src, with the
+// options opts.
+func (r *run) pageCount(s *plan.Scan, rng access.Range, src catalog.ReadSource, opts access.PageScanOptions) bitmapCount {
+	return scanCount(func(tx access.ReverseTxn, acct *account.Statement, where *access.BitmapExpr, row func() bool) error {
+		o := opts
+		o.Where, o.ScanLimit = where, access.PageScanNoLimit
+		_, err := access.ScanPage(tx, acct, r.table(s.Table.TableRef), rng, src, o, func(access.Row, int) (access.PageAction, error) {
+			return pageAction(row()), nil
+		})
+		return err
+	})
+}
+
+// pageAction returns PageContinue for more, and PageStop otherwise.
+func pageAction(more bool) access.PageAction {
+	if more {
+		return access.PageContinue
+	}
+	return access.PageStop
 }

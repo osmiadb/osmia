@@ -37,7 +37,10 @@ import (
 // a range of a key. The other conditions of the query of EXISTS compare
 // columns of its table with constants and parameters alone, as the Pull of
 // EXISTS evaluates them on inner rows that no row of the level names, where
-// such a comparison cannot fail. A CROSS TENANT query has no semi-join.
+// such a comparison cannot fail. For the same reason, each item of its
+// ORDER BY, and each item of the query of EXISTS, is a column of its table,
+// a constant, or a parameter: Pull and Probe evaluate them on different
+// rows, or not at all. A CROSS TENANT query has no semi-join.
 //
 // The binder checks a term of WHERE before it knows that the term is in
 // the top-level AND, so IN and EXISTS keep the way to make their semi-join
@@ -124,10 +127,16 @@ func (s *SemiJoin) pulled(key []types.Value, env *Env) (bool, error) {
 
 // semiInner returns the table of the query q when a semi-join can read its
 // rows: q reads one table of the tenant of the statement, in one SELECT
-// part, without GROUP BY, aggregates, UNION, LIMIT, or ORDER BY SWITCH, and
-// its items read no subquery and no path, and are not Volatile.
+// part, without GROUP BY, aggregates, UNION, LIMIT, or ORDER BY SWITCH, its
+// items read no subquery and no path, and are not Volatile, and each item
+// of its ORDER BY is a column of the table, a constant, or a parameter. Pull
+// and Probe sort different rows, so an item of ORDER BY whose evaluation
+// can fail would fail in one way of the semi-join and not in the other.
 func semiInner(q *Query) (*Table, bool) {
 	if len(q.From) != 1 || q.Grouped() || len(q.Parts) > 0 || q.Limit != nil || q.Switch != nil {
+		return nil, false
+	}
+	if len(q.Order) > 0 && q.OrderByResult || slices.ContainsFunc(q.Order, func(k SortKey) bool { return !safeOperand(k.Value) }) {
 		return nil, false
 	}
 	t, ok := q.From[0].Source.(*Table)
@@ -310,7 +319,10 @@ func (b *binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 		}
 		rest = append(rest, x)
 	}
-	if len(outer) == 0 || !scanned(outer, sc) || !semiCovered(t, cols) || slices.ContainsFunc(q.Query.Items, func(x *Expr) bool { return x.Deps.Outer }) {
+	// Pull reads the inner keys in place of the items, and Probe evaluates
+	// the items on the rows that it finds, so each item is one whose
+	// evaluation cannot fail.
+	if len(outer) == 0 || !scanned(outer, sc) || !semiCovered(t, cols) || slices.ContainsFunc(q.Query.Items, func(x *Expr) bool { return !safeOperand(x) }) {
 		return nil
 	}
 	pull := *q.Query
@@ -364,18 +376,22 @@ func scanned(xs []*Expr, sc *scope) bool {
 // or IS NULL of columns of the table, constants, and parameters, and AND,
 // OR, and NOT of such conditions.
 func safeTerm(x *Expr) bool {
-	safe := func(y *Expr) bool {
-		_, col := innerColumn(y)
-		return col || y.Deps.None() && !y.Volatile && !y.Queries && len(y.operands) == 0
-	}
 	switch x.Form {
 	case FormCompare, FormIn, FormBetween, FormIsNull:
-		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safe(y) })
+		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safeOperand(y) })
 	case FormAnd, FormOr, FormNot:
 		return !slices.ContainsFunc(x.Args, func(y *Expr) bool { return !safeTerm(y) })
 	case FormOther, FormHas, FormHasAny, FormHasAll, FormInQuery, FormOptional, FormTupleIn, FormTupleInQuery, FormExists:
 	}
 	return false
+}
+
+// safeOperand reports whether x is a column of the table of its query, a
+// constant, or a parameter, whose evaluation on any row of that table
+// cannot fail.
+func safeOperand(x *Expr) bool {
+	_, col := innerColumn(x)
+	return col || x.Deps.None() && !x.Volatile && !x.Queries && len(x.operands) == 0
 }
 
 // of returns s with the condition In, the expression in of IN, or nil for

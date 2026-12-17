@@ -295,7 +295,7 @@ func (r *run) tableKeyOrderPage(kind pageKind, pp *plan.PagePlan, hasTok bool, t
 			return 0, PageTokens{}, false, nil
 		}
 	}
-	n, tokens, err = r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, src, localWhere, lazyLinks, boundary, page, nonNullKey), hasTok, tok, page, env, out)
+	n, tokens, err = r.runKeyOrderPage(pp, r.tablePageScan(pp, rng, src, localWhere, lazyLinks, boundary, page, nonNullKey, env), hasTok, tok, page, env, out)
 	return n, tokens, true, err
 }
 
@@ -306,15 +306,20 @@ type pageScan func(reverse bool, fn pageRowFunc) (access.PageScanResult, error)
 // tablePageScan returns the pageScan of the range rng of the table of pp,
 // through the source src, from boundary. nonNullKey passes over the entries
 // of a UNIQUE constraint that hold NULL, which no row of the page holds.
-func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest, nonNullKey bool) pageScan {
+// The scan chooses for the semi-joins of where in env, by the rows of the
+// page in its direction.
+func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest, nonNullKey bool, env *bind.Env) pageScan {
 	return func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts := access.PageScanOptions{
 			Reverse:    reverse,
 			Boundary:   boundary,
-			Where:      where,
 			LazyLinks:  lazyLinks,
 			ScanLimit:  page.ScanLimit,
 			NonNullKey: nonNullKey,
+		}
+		var err error
+		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, where, env, r.pageCount(pp.Scan, rng, src, opts)); err != nil {
+			return access.PageScanResult{}, err
 		}
 		return access.ScanPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
 	}
@@ -769,7 +774,12 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTo
 	opts.ScanLimit = page.ScanLimit
 	opts.Want = uint64(page.Size) + 1
 	opts.Residual = pp.Where != nil && !pp.Scan.Bitmap.Exact
+	where := opts.Where
 	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
+		var err error
+		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, where, env, r.bitmapPageCount(pp.Scan, opts)); err != nil {
+			return pageEnd{}, err
+		}
 		res, err := access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
 		return bitmapPageEnd(res), err
 	}, hasTok, tok, page, env, out)
@@ -897,13 +907,16 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, ha
 		OrderUpper:       orderUpper,
 		OrderNullOnly:    orderNullOnly,
 		OrderExcludeNull: orderExcludeNull,
-		Where:            remWhere,
 		LazyLinks:        lazyLinks,
 		ScanLimit:        page.ScanLimit,
 		OrderSource:      clo.OrderSource,
 		RowSource:        bitmapRowSource(bp),
 	}
 	return r.drivePage(pp, func(fn pageRowFunc) (pageEnd, error) {
+		var err error
+		if opts.Where, err = r.chooseBitmapSemis(pp.Scan, remWhere, env, r.crossLinkPageCount(pp.Scan, opts)); err != nil {
+			return pageEnd{}, err
+		}
 		res, err := access.ScanCrossLinkPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
 			return fn(row, size)
 		})

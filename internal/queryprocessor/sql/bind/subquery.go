@@ -726,7 +726,15 @@ func (s *valueSet) in(a types.Value, env *Env) (types.Truth, error) {
 	}
 	if a.Kind() == types.Struct {
 		for _, g := range s.nullFields {
+			// The hash of the other fields of a for each group takes work
+			// whether the group has a candidate or not.
+			if err := env.Work.Pass(a.Len()); err != nil {
+				return types.Unknown, err
+			}
 			at := g.byHash[hashOthers(a, g.null)]
+			if len(at) == 0 {
+				continue
+			}
 			maybe := make([]types.Value, len(at))
 			for i, j := range at {
 				maybe[i] = s.values[j]

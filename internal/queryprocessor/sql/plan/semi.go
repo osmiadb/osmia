@@ -18,8 +18,8 @@ import (
 //
 // The narrowing of a semi-join in a bitmap plan is the child of a
 // BitmapSemiJoin of the top-level AND, which keeps it apart from the other
-// conditions: no fold of the keys takes it, and the access layer evaluates
-// it after them, to choose by the number of the rows that they leave. In a
+// conditions: no fold of the keys takes it, and a run puts the leaf in its
+// place when it pulls back, and leaves it out when it probes lazily. In a
 // scan by a key, the narrowing is the condition In of the column or the
 // columns of the key, as for IN.
 

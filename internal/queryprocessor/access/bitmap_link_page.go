@@ -78,7 +78,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 
 	scanLimit := opts.ScanLimit
 	if scanLimit == 0 {
-		scanLimit = PageScanMaxBytes
+		scanLimit = pageScanLimit()
 	}
 
 	effDesc := opts.Desc

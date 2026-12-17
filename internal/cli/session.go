@@ -298,7 +298,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 	switch c := parsed.Statement.Kind().Class(); {
 	case c.Sends(statements.RpcQuery):
 		if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
-			return s.runPaged(pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
+			return s.runPaged(ctx, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
 				return s.fetchQueryPage(ctx, sql, pageSize, tok, writeEmpty)
 			})
 		}
@@ -454,7 +454,7 @@ func (s *session) hold(sql string) error {
 // runInTx runs one statement in the open Transaction stream.
 func (s *session) runInTx(ctx context.Context, sql string) error {
 	if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
-		return s.runPaged(pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
+		return s.runPaged(ctx, pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
 			return s.fetchStepPage(sql, pageSize, tok, writeEmpty)
 		})
 	}
@@ -462,13 +462,39 @@ func (s *session) runInTx(ctx context.Context, sql string) error {
 	return err
 }
 
-func (s *session) runPaged(initialToken string, fetch func(token string, writeEmpty bool) (pageResult, error)) error {
+// runPaged runs a paginated statement from the page of initialToken, with
+// fetch, which reads the page of a token and writes its rows. In the
+// interactive mode, it shows one page at a time, and the pager chooses the
+// next page, or the previous one. A page with no row whose token in the
+// direction of the reading is not empty stopped at the limit of its scan:
+// the rows go on past the token, so the session reads the page of the token
+// at once, until a page has rows or ends the rows in that direction, or ctx
+// ends. A last page with no row shows the empty result, and the pager still
+// offers the page in the other direction. Outside the interactive mode, it
+// writes every page until next_page_token is empty.
+func (s *session) runPaged(ctx context.Context, initialToken string, fetch func(token string, writeEmpty bool) (pageResult, error)) error {
 	if s.pager != nil {
-		token := initialToken
+		token, back := initialToken, false
 		for {
-			res, err := fetch(token, true)
+			if err := ctx.Err(); err != nil {
+				return s.interrupt(err)
+			}
+			res, err := fetch(token, false)
 			if err != nil {
 				return err
+			}
+			ahead := res.nextToken
+			if back {
+				ahead = res.prevToken
+			}
+			if res.rows == 0 && !res.wroteCount {
+				if ahead != "" {
+					token = ahead
+					continue
+				}
+				if err := s.out.end(); err != nil {
+					return err
+				}
 			}
 			if res.nextToken == "" && res.prevToken == "" {
 				return nil
@@ -479,9 +505,9 @@ func (s *session) runPaged(initialToken string, fetch func(token string, writeEm
 			}
 			switch action {
 			case pagerNext:
-				token = res.nextToken
+				token, back = res.nextToken, false
 			case pagerPrev:
-				token = res.prevToken
+				token, back = res.prevToken, true
 			case pagerQuit:
 				return nil
 			}
@@ -492,6 +518,9 @@ func (s *session) runPaged(initialToken string, fetch func(token string, writeEm
 	emitted := false
 	var lastCols []*osmiav1.Column
 	for {
+		if err := ctx.Err(); err != nil {
+			return s.interrupt(err)
+		}
 		res, err := fetch(token, false)
 		if err != nil {
 			return err
@@ -683,6 +712,19 @@ func closeStream(stream osmiav1connect.DatabaseServiceTransactionClientStream, e
 		err = closeErr
 	}
 	return err
+}
+
+// interrupt returns the failure of a statement that the end of its context
+// err interrupted. In a transaction, it closes the Transaction stream and
+// leaves the transaction aborted, as the failure of a statement does.
+func (s *session) interrupt(err error) error {
+	err = fmt.Errorf("the statement was interrupted: %w", err)
+	if s.tx.stream == nil {
+		return &statementError{err: err}
+	}
+	stream := *s.tx.stream
+	s.tx = transaction{state: txAborted, tenant: s.tx.tenant}
+	return &statementError{err: closeStream(stream, err), aborted: true}
 }
 
 func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {

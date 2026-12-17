@@ -273,7 +273,7 @@ KILL WATCH $watch_id;
 * `reason` は、[エラー](api.ja.md#エラー)にある。
 * `max_time_trace_id` で、ログと突き合わせる（[エラーとログの突き合わせ](errors-and-logs.ja.md#エラーとログの突き合わせ)）。
 * `total_count` が足し合わせる件数と、`row_error_count`（`UINT64`：`StepResult.row_errors` の要素数の合計。`ON ROW ERROR SKIP` を持たない文では常に `0`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）が足し合わせるスキップ行数は、[文の結果](sql.ja.md#文の結果)および[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)にある。
-* `max_value_bytes`、`max_memory_bytes`、`max_scan_bytes`（ページングの 1 ページの最大走査バイト数）、`max_write_bytes`、`max_read_record_bytes` を比べる上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
+* `max_value_bytes`、`max_memory_bytes`、`max_scan_bytes`（ページングの 1 ページの最大走査バイト数）、`max_page_order_key_bytes`（ページングの 1 行の `ORDER BY` キーの最大バイト数）、`max_write_bytes`、`max_read_record_bytes` を比べる上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 
 ```sql
 -- 直近 1 時間で、実行時間の合計が大きい文

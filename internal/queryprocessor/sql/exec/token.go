@@ -330,12 +330,18 @@ func encodePageToken(isPrev, inclusive bool, fp [sha256.Size]byte, values []type
 }
 
 // encodeSkipPageToken encodes a single leading ORDER BY value boundary with
-// flagSkipValue set, used when ScanBitmapPage hits a scanned-byte cutoff after
-// discarding every row of that value group.
-func encodeSkipPageToken(isPrev bool, fp [sha256.Size]byte, orderVal types.Value) string {
+// flagSkipValue set: the boundary is past the whole group of orderVal in
+// the direction of the token, or before the group when inclusive is true.
+// ScanBitmapPage gives the first when it hits a scanned-byte cutoff after
+// discarding every row of that value group, and a page with no row that
+// read from such a token gives the second back.
+func encodeSkipPageToken(isPrev, inclusive bool, fp [sha256.Size]byte, orderVal types.Value) string {
 	flags := flagSkipValue
 	if isPrev {
 		flags |= flagIsPrev
+	}
+	if inclusive {
+		flags |= flagInclusive
 	}
 	buf := make([]byte, 0, 2+sha256.Size+10)
 	buf = append(buf, pageTokenVersion, flags)
@@ -344,6 +350,17 @@ func encodeSkipPageToken(isPrev bool, fp [sha256.Size]byte, orderVal types.Value
 	buf = appendTypedValue(buf, orderVal)
 	return base64.RawURLEncoding.EncodeToString(buf)
 }
+
+// maxEncodedPageTokenBytes is the most bytes of a page_token. No page
+// gives a longer token: a token holds the values of ORDER BY on a row, and
+// the row is a row of WHERE, whose key the account keeps within
+// account.PageOrderKeyMax, or a row that a page in the order of a key passes
+// over, whose values are values of keys of at most access.KeyMaxBytes. The
+// test of the size of the largest token of each pageKind derives the limit.
+// decodePageToken refuses a longer token before it decodes Base64, so a
+// request cannot make the server allocate the decoded bytes of a large
+// string.
+const maxEncodedPageTokenBytes = 384 << 10
 
 func invalidPageToken() error {
 	return dberr.New(reasons.InvalidValue, "the page_token is not valid")
@@ -357,6 +374,9 @@ func mismatchedPageToken() error {
 // ORDER BY sort keys. Never includes raw token bytes or decoded values in any
 // error message or metadata.
 func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey) (decodedPageToken, error) {
+	if len(tok) > maxEncodedPageTokenBytes {
+		return decodedPageToken{}, invalidPageToken()
+	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(tok)
 	if err != nil {
 		return decodedPageToken{}, invalidPageToken()
@@ -373,9 +393,6 @@ func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey)
 		return decodedPageToken{}, invalidPageToken()
 	}
 	skipValue := flags&flagSkipValue != 0
-	if skipValue && flags&flagInclusive != 0 {
-		return decodedPageToken{}, invalidPageToken()
-	}
 	if !bytes.Equal(raw[2:2+sha256.Size], wantFP[:]) {
 		return decodedPageToken{}, mismatchedPageToken()
 	}

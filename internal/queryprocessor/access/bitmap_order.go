@@ -286,7 +286,7 @@ func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPa
 	s.fwdPrefixLen = len(s.fwdPrefix)
 	s.scanLimit = opts.ScanLimit
 	if s.scanLimit == 0 {
-		s.scanLimit = PageScanMaxBytes
+		s.scanLimit = pageScanLimit()
 	}
 	if s.phases, s.bEnc, s.bPK, err = buildBitmapPagePhases(t, s.tableID, s.cols[0].spec, kt, s.cols[0].desc, s.cols[0].nullsFirst, opts); err != nil {
 		return nil, err

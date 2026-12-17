@@ -204,3 +204,39 @@ func TestAnEmitRejectsASwitch(t *testing.T) {
 		t.Errorf("bind %s: %v, want INVALID_REQUEST", sql, err)
 	}
 }
+
+// orderItems returns n items of ORDER BY, each the column id or name.
+func orderItems(n int) string {
+	items := make([]string, n)
+	for i := range items {
+		items[i] = []string{"id", "name DESC"}[i%2]
+	}
+	return strings.Join(items, ", ")
+}
+
+// An ORDER BY has 1 to MaxOrderItems items, as the user writes them: in a
+// SELECT, in a subquery, in each branch of ORDER BY SWITCH, and in an UPDATE
+// or a DELETE.
+func TestOrderByHasAtMostMaxOrderItems(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, count := range []int{MaxOrderItems, MaxOrderItems + 1} {
+		want := reasons.Error{}
+		if count > MaxOrderItems {
+			want = reasons.InvalidValue
+		}
+		o := orderItems(count)
+		for _, sql := range []string{
+			"SELECT id FROM t ORDER BY " + o,
+			"SELECT id FROM t ORDER BY name, " + orderItems(count-1),
+			"SELECT id FROM t WHERE id IN (SELECT u.id FROM t AS u ORDER BY " + strings.ReplaceAll(o, "id", "u.id") + " LIMIT 1)",
+			"SELECT id FROM t ORDER BY SWITCH $s WHEN 'a' THEN id WHEN 'b' THEN " + o + " END",
+			"UPDATE t SET name = 'b' ORDER BY " + o + " LIMIT 1",
+			"DELETE FROM t ORDER BY " + o + " LIMIT 1",
+		} {
+			if _, err := bindIn(t, sql, c, c); reasonOf(err) != want {
+				t.Errorf("bind ORDER BY of %d items in %.60s: %v, want %v", count, sql, err, want)
+			}
+		}
+	}
+}

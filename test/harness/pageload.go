@@ -244,7 +244,18 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		if p.created > 1 && rng.IntN(2) == 0 {
 			tbl = p.tables[1+rng.IntN(p.created-1)]
 		}
-		switch rng.IntN(8) {
+		switch rng.IntN(9) {
+		case 8:
+			// No row has such an amount, and t0 has no index on n: each
+			// page in the order of the key reads rows that WHERE excludes
+			// until the limit of its scan, which the small thresholds make
+			// a few rows, and gives no row and a token.
+			return pageQuerySpec{
+				table:  p.tables[0],
+				sql:    "SELECT k, n, b, w FROM " + p.tables[0] + " WHERE n >= $p1 ORDER BY k ASC",
+				altSQL: "SELECT k, n, b, w FROM " + p.tables[0] + " WHERE n >= $p1 ORDER BY k DESC",
+				params: []history.Value{history.Int64Value(1 << 40)},
+			}
 		case 6, 7:
 			return switchSpec(rng, tbl, "k, n, b, w", false)
 		case 0:

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // PageScanMaxBytes is the per-page scanned-byte cutoff for key-ordered
@@ -20,6 +21,15 @@ import (
 // subsequent entry, if scanned bytes would exceed this limit, the scan stops
 // without error and returns a continuation token.
 const PageScanMaxBytes int64 = 64 << 20
+
+// smallPageScanBytes is the cutoff of a page when a test turns on the small
+// cutoff of the test-only build: a load of small rows then reaches the
+// cutoff, also before the first row of WHERE of a page.
+const smallPageScanBytes = 256
+
+// pageScanLimit returns the cutoff of a page whose options set no
+// ScanLimit.
+func pageScanLimit() int64 { return testport.PageScanThreshold(PageScanMaxBytes, smallPageScanBytes) }
 
 // PageBoundary describes a logical key boundary from a page_token combined
 // with single-equality WHERE prefix values.
@@ -222,7 +232,7 @@ func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error
 func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
 	scanLimit := opts.ScanLimit
 	if scanLimit == 0 {
-		scanLimit = PageScanMaxBytes
+		scanLimit = pageScanLimit()
 	}
 	var clipLower, clipUpper []byte
 	if opts.Boundary != nil {

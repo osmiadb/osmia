@@ -326,6 +326,7 @@ metadata_fields {
   values: "statement_memory"
   values: "computed_value"
   values: "fill_buckets"
+  values: "page_order_key"
   values: "definition"
   values: "catalog"
   values: "shared_data_size"

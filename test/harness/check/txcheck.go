@@ -111,7 +111,7 @@ func CheckRunTransactions(ops []history.Op, commits []history.Commit, shardOf ma
 		given: map[string]map[string]logentry.LSN{}, autoCounters: map[string]uint64{}, counterLog: map[string][]counterAt{}, rowIDCounters: map[string]uint64{}, usedRowIDs: map[string]map[uint64]logentry.LSN{},
 		skipSerial: map[logentry.LSN]bool{}, multiAssigned: map[logentry.LSN]bool{}, sendsOf: map[logentry.LSN][]int{},
 		matchedLSN: map[int]logentry.LSN{},
-		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0},
+		scenes:     Scenes{SceneManagerAndReports: 0, SceneEqualNumbers: 0, SceneInteractiveSameSnapshotPagination: 0, ScenePageStoppedWithNoRow: 0},
 		multiShard: shardOf != nil, shardOf: shardOf, streams: newStreamChecker(), consumers: newConsumerChecker(), fences: newFenceChecker(), schedules: newScheduleChecker(), consumes: consumes,
 		boundSteps: map[logentry.LSN][]history.Step{}, nowOrigins: map[logentry.LSN][]history.Value{},
 		maxSharedLSN: map[string]logentry.LSN{}, sharedLinearize: map[logentry.LSN]logentry.LSN{},

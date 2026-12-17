@@ -1039,3 +1039,78 @@ func TestPaginationInTheOrderOfAUniqueConstraint(t *testing.T) {
 		},
 	})
 }
+
+// An ORDER BY has at most 64 items, in a SELECT, in a branch of ORDER BY
+// SWITCH, and in an UPDATE or a DELETE: one more is INVALID_VALUE. The
+// ORDER BY key of each row of a paginated SELECT that WHERE keeps is at
+// most 64 KiB, counted as the sizes of its values in working memory, with
+// the primary key that completes the order: a column and an expression
+// count their whole value, and one byte more is SIZE_LIMIT_EXCEEDED with
+// limit page_order_key. A row that WHERE excludes fails no page by the size
+// of its key.
+func TestPaginationBoundsTheItemsOfOrderByAndTheOrderKeyOfARow(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("one batch writes each row, and the test reads by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE okt (id INT64, s STRING, PRIMARY KEY (id))"))
+			// The key of ORDER BY s is s and id: 64 + len(s) + 64 bytes.
+			const atLimit = 64<<10 - 64 - 64
+			cl.batch(t, sqlStep("INSERT INTO okt (id, s) VALUES (1, $p1), (2, $p2), (3, 'b')", stringValue(strings.Repeat("a", atLimit)), stringValue(strings.Repeat("c", atLimit+1))))
+
+			items := func(n int) string {
+				out := make([]string, n)
+				for i := range out {
+					out[i] = []string{"s", "id DESC"}[i%2]
+				}
+				return strings.Join(out, ", ")
+			}
+			for _, n := range []int{64, 65} {
+				want := ""
+				if n > 64 {
+					want = "INVALID_VALUE"
+				}
+				for _, req := range []*osmiav1.QueryRequest{
+					{Sql: "SELECT id FROM okt WHERE id = 3 ORDER BY " + items(n), PageSize: 2},
+					{Sql: "SELECT id FROM okt WHERE id = 3 ORDER BY SWITCH $p1 WHEN 'a' THEN id WHEN 'b' THEN " + items(n) + " END", Params: paramsOf(stringValue("b")), PageSize: 2},
+				} {
+					if out, _ := queryPage(t, cl, req); out.reason != want {
+						t.Errorf("%d items of ORDER BY in %.70s = %+v, want %q", n, req.GetSql(), out, want)
+					}
+				}
+				for _, sql := range []string{
+					"UPDATE okt SET s = 'b' WHERE id = 3 ORDER BY " + items(n) + " LIMIT 1",
+					"DELETE FROM okt WHERE id = 4 ORDER BY " + items(n) + " LIMIT 1",
+				} {
+					if out := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(sql)}}); out.reason != want {
+						t.Errorf("%d items of ORDER BY in %.70s = %+v, want %q", n, sql, out, want)
+					}
+				}
+			}
+
+			for _, tc := range []struct {
+				sql  string
+				id   int64
+				want string
+			}{
+				{"SELECT id FROM okt WHERE id = $p1 ORDER BY s", 1, ""},
+				{"SELECT id FROM okt WHERE id = $p1 ORDER BY s", 2, "page_order_key"},
+				{"SELECT id FROM okt WHERE id = $p1 ORDER BY substring(s, 2) || 'z'", 1, ""},
+				{"SELECT id FROM okt WHERE id = $p1 ORDER BY s || 'z'", 1, "page_order_key"},
+				{"SELECT id FROM okt WHERE s = 'b' OR id = $p1 ORDER BY s", 3, ""},
+			} {
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: tc.sql, Params: paramsOf(int64Value(tc.id)), PageSize: 2})
+				switch {
+				case tc.want == "" && (out.code != 0 || len(res.GetRows()) != 1):
+					t.Errorf("%s with $p1 = %d = %+v and %d rows, want one row", tc.sql, tc.id, out, len(res.GetRows()))
+				case tc.want != "" && (out.reason != "SIZE_LIMIT_EXCEEDED" || out.metadata["limit"] != tc.want):
+					t.Errorf("%s with $p1 = %d = %+v, want SIZE_LIMIT_EXCEEDED with limit %s", tc.sql, tc.id, out, tc.want)
+				}
+			}
+		},
+	})
+}

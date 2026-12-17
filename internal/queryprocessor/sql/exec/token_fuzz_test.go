@@ -245,8 +245,10 @@ func FuzzDecodePageToken(f *testing.F) {
 	addSeed(encodePageToken(false, true, baseFP, allVals), 0, false)
 	addSeed(encodePageToken(true, true, baseFP, allVals), 0, false)
 	addSeed(encodePageToken(false, false, baseFP, allVals), 0, true)
-	addSeed(encodeSkipPageToken(false, baseFP, types.BoolValue(false)), 0, false)
-	addSeed(encodeSkipPageToken(true, baseFP, types.StringValue(secretVal)), 5, false)
+	addSeed(encodeSkipPageToken(false, false, baseFP, types.BoolValue(false)), 0, false)
+	addSeed(encodeSkipPageToken(true, false, baseFP, types.StringValue(secretVal)), 5, false)
+	addSeed(encodeSkipPageToken(true, true, baseFP, types.BoolValue(true)), 0, false)
+	addSeed(encodeSkipPageToken(false, true, baseFP, types.StringValue(secretVal)), 5, false)
 	addSeed(encodePageToken(false, false, baseFP, []types.Value{types.Int64Value(1)}), 1, false)
 	addSeed(encodePageToken(false, false, baseFP, []types.Value{types.Uint64Value(math.MaxUint64)}), 2, false)
 	addSeed(encodePageToken(false, false, baseFP, []types.Value{types.Float64Value(0)}), 3, false)
@@ -266,7 +268,8 @@ func FuzzDecodePageToken(f *testing.F) {
 	// Seed valid tokens for each compiled paged plan (table PK, bitmap index, heap).
 	addSeed(encodePageToken(false, false, plans[0].fp, []types.Value{types.Int64Value(2)}), uint8(len(orders)+0), false)
 	addSeed(encodePageToken(false, false, plans[1].fp, []types.Value{types.StringValue("t0"), types.Int64Value(1)}), uint8(len(orders)+1), false)
-	addSeed(encodeSkipPageToken(false, plans[1].fp, types.StringValue("t0")), uint8(len(orders)+1), false)
+	addSeed(encodeSkipPageToken(false, false, plans[1].fp, types.StringValue("t0")), uint8(len(orders)+1), false)
+	addSeed(encodeSkipPageToken(true, true, plans[1].fp, types.StringValue("t0")), uint8(len(orders)+1), false)
 	addSeed(encodePageToken(false, false, plans[2].fp, []types.Value{types.Null(), types.Int64Value(2)}), uint8(len(orders)+2), false)
 
 	// Seed malformed / adversarial tokens.
@@ -278,8 +281,9 @@ func FuzzDecodePageToken(f *testing.F) {
 	badVer[0] = 2
 	badFlags := slices.Clone(validRaw)
 	badFlags[1] = 0x80
-	badSkipIncl := slices.Clone(validRaw)
-	badSkipIncl[1] = flagSkipValue | flagInclusive
+	// A token that skips a value holds one value.
+	badSkipCount := slices.Clone(validRaw)
+	badSkipCount[1] = flagSkipValue | flagInclusive
 	trailing := append(slices.Clone(validRaw), 0x00)
 	nanPayload := make([]byte, 0, 2+sha256.Size+10)
 	nanPayload = append(nanPayload, pageTokenVersion, 0)
@@ -307,7 +311,7 @@ func FuzzDecodePageToken(f *testing.F) {
 		base64.RawURLEncoding.EncodeToString(validRaw[:len(validRaw)-3]),
 		base64.RawURLEncoding.EncodeToString(badVer),
 		base64.RawURLEncoding.EncodeToString(badFlags),
-		base64.RawURLEncoding.EncodeToString(badSkipIncl),
+		base64.RawURLEncoding.EncodeToString(badSkipCount),
 		base64.RawURLEncoding.EncodeToString(trailing),
 		base64.RawURLEncoding.EncodeToString(nanPayload),
 		base64.RawURLEncoding.EncodeToString(negZeroPayload),
@@ -359,9 +363,6 @@ func FuzzDecodePageToken(f *testing.F) {
 			} else {
 				wantCount := len(order)
 				if decTok.skipValue {
-					if decTok.inclusive {
-						t.Fatalf("decoded token has both skipValue and inclusive set")
-					}
 					wantCount = 1
 				}
 				if len(decTok.values) != wantCount {
@@ -369,7 +370,7 @@ func FuzzDecodePageToken(f *testing.F) {
 				}
 				var reencoded string
 				if decTok.skipValue {
-					reencoded = encodeSkipPageToken(decTok.isPrev, wantFP, decTok.values[0])
+					reencoded = encodeSkipPageToken(decTok.isPrev, decTok.inclusive, wantFP, decTok.values[0])
 				} else {
 					reencoded = encodePageToken(decTok.isPrev, decTok.inclusive, wantFP, decTok.values)
 				}

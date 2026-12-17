@@ -118,11 +118,19 @@ func objectParts(n *syntax.ObjectName) []*syntax.Ident {
 	return []*syntax.Ident{n.Name}
 }
 
+// MaxOrderItems is the most items that one ORDER BY has, as the user writes
+// it: the primary key that completes the order of a page or of a write does
+// not count.
+const MaxOrderItems = 64
+
 // orderBy checks the items of ORDER BY of a query whose SELECT part is sel.
 // An item that is a name alone, and the name of an item of the SELECT with
 // AS, sorts by that item. Another item is an expression in the scope of
-// sel.
+// sel. An ORDER BY with more than MaxOrderItems items is INVALID_VALUE.
 func (b *binder) orderBy(order []*syntax.OrderItem, sel selectPart) ([]SortKey, error) {
+	if len(order) > MaxOrderItems {
+		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY has %d items, more than the limit of %d", len(order), MaxOrderItems))
+	}
 	keys := make([]SortKey, len(order))
 	for i, o := range order {
 		if l, ok := o.Expr.(*syntax.Literal); ok && l.Kind == syntax.LiteralInt {

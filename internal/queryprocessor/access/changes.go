@@ -244,7 +244,7 @@ func (cw *changeWriter) remove(c Change, pc preparedChange) error {
 // constraints, and checks the size of every key that c gives its new row
 // before any write of c: each entry of a unique constraint and each forward
 // chunk key of a bitmap index. It fails with INVALID_VALUE when one is
-// larger than keyMaxBytes. which says which row it is, for the error. It
+// larger than KeyMaxBytes. which says which row it is, for the error. It
 // counts the entries in held, which holds them until the caller releases it.
 //
 // The key of a forward chunk ends with the chunk of the row ID, whose

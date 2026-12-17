@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/test/harness/history"
+	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -172,5 +173,208 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 				})
 			}
 		}
+	}
+}
+
+// pagedRows returns the rows of the paginated read sql of the table t (k
+// INT64, v INT64), PRIMARY KEY (k), whose rows have k = 1 to 6 and v = 10 *
+// k.
+func pagedRows(t *testing.T, sql string) *sqlmodel.Paged {
+	t.Helper()
+	tbl := catalog.NewTable(10)
+	k, err := tbl.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	var rows [][]history.Value
+	for k := range int64(6) {
+		rows = append(rows, []history.Value{history.Int64Value(k + 1), history.Int64Value(10 * (k + 1))})
+	}
+	m := newTxModel()
+	m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: rows}}}
+	p, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	spec, err := readOf(p.Statement.(*syntax.Query))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := spec.page(m, m.source(1, ""), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+// kRows returns the rows of the page of the keys ks of pagedRows.
+func kRows(ks ...int64) [][]history.Value {
+	out := [][]history.Value{}
+	for _, k := range ks {
+		out = append(out, []history.Value{history.Int64Value(k), history.Int64Value(10 * k)})
+	}
+	return out
+}
+
+// A page in the order of a key can stop at the limit of its scan before
+// page_size rows: it gives the first rows of WHERE after its boundary, the
+// rows nearest to it for a read back, and a token in its direction. The
+// check takes such a page, and a page with no row and a token. A page with
+// fewer rows and no token, and a page that leaves out a row next to its
+// boundary, still disagree. The token of a page that stopped resumes past
+// its last row, at a place that the rows do not show: a read of it can pass
+// over rows of WHERE after that row, and a read back from the token back of
+// a page with no row can give them.
+func TestAPageThatStopsAtTheLimitOfItsScanGivesTheFirstRowsOfItsRange(t *testing.T) {
+	const sql = "SELECT k, v FROM t WHERE v >= 0 ORDER BY k"
+	ps := pagedRows(t, sql)
+	key := func(k int64) []history.Value { return []history.Value{history.Int64Value(k)} }
+	forward := func(k int64, place boundPlace) *pageBoundary {
+		return &pageBoundary{sql: sql, key: key(k), place: place}
+	}
+	back := func(k int64, place boundPlace) *pageBoundary {
+		return &pageBoundary{sql: sql, key: key(k), isPrev: true, place: place}
+	}
+	// backFrom is the token back of a page with no row that read from a
+	// place at or past k.
+	backFrom := func(k int64) *pageBoundary {
+		return &pageBoundary{sql: sql, key: key(k), isPrev: true, inclusive: true, place: placeAtOrBefore}
+	}
+	for _, c := range []struct {
+		name       string
+		b          *pageBoundary
+		size       uint32
+		rows       [][]history.Value
+		next, prev string
+		agree      bool
+	}{
+		{"a full first page", nil, 3, kRows(1, 2, 3), "n", "", true},
+		{"a first page that stopped", nil, 3, kRows(1), "n", "", true},
+		{"a first page with no row that stopped", nil, 3, kRows(), "n", "", true},
+		{"a first page with fewer rows and no token", nil, 3, kRows(1), "", "", false},
+		{"a first page that leaves out the first row", nil, 3, kRows(2), "n", "", false},
+		{"a page at a boundary that stopped", forward(1, placeAt), 3, kRows(2), "n", "p", true},
+		{"a page at a boundary that passes over a row", forward(1, placeAt), 3, kRows(3, 4), "n", "p", false},
+		{"a page past a boundary that passes over a row", forward(1, placeAtOrPast), 3, kRows(3, 4), "n", "p", true},
+		{"a full page past a boundary that passes over a row", forward(1, placeAtOrPast), 3, kRows(3, 4, 5), "n", "p", true},
+		{"a full page past a boundary with no token before a row", forward(1, placeAtOrPast), 3, kRows(3, 4, 5), "", "p", false},
+		{"a last page past a boundary", forward(1, placeAtOrPast), 3, kRows(5, 6), "", "p", true},
+		{"a page past a boundary with no row and no token", forward(1, placeAtOrPast), 3, kRows(), "", "p", true},
+		{"a page at a boundary with no row and no token", forward(1, placeAt), 3, kRows(), "", "p", false},
+		{"a page back that stopped", back(5, placeAt), 3, kRows(4), "n", "p", true},
+		{"a page back that leaves out the row next to its boundary", back(5, placeAt), 3, kRows(3), "n", "p", false},
+		{"a page back with fewer rows and no token", back(5, placeAt), 3, kRows(4), "n", "", false},
+		{"a page back from a place at or after its key", backFrom(2), 2, kRows(3, 4), "n", "p", true},
+		{"a page back with no row from an unknown place", &pageBoundary{sql: sql, isPrev: true, inclusive: true, place: placeUnknown}, 2, kRows(), "n", "", true},
+		{"a page back from a place at or after its key that ends before it", backFrom(2), 2, kRows(1), "n", "", false},
+	} {
+		step := history.Step{SQL: sql, PageSize: c.size, PageDir: history.PageForward}
+		if c.b != nil {
+			step.PageToken = "t"
+			if c.b.isPrev {
+				step.PageDir = history.PageBackward
+			}
+		}
+		got := history.StepResult{Rows: c.rows, NextPageToken: c.next, PrevPageToken: c.prev}
+		mismatch, err := matchPageResult(ps, step, got, history.MethodQuery, c.b, map[string]pageBoundary{})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if (mismatch == "") != c.agree {
+			t.Errorf("%s: matchPageResult = %q, want agreement %v", c.name, mismatch, c.agree)
+		}
+	}
+}
+
+// The token ahead of a page with fewer rows than page_size resumes at or
+// past its last row, and of a page with no row at or past the boundary of
+// the page. The token back of a page with no row resumes at the boundary
+// of the page, which is at or before its key, back, when the boundary was
+// at or past it.
+func TestTheTokensOfAPageThatStoppedHaveABoundaryPastItsLastRow(t *testing.T) {
+	const sql = "SELECT k, v FROM t WHERE v >= 0 ORDER BY k"
+	ps := pagedRows(t, sql)
+	key := func(k int64) []history.Value { return []history.Value{history.Int64Value(k)} }
+	for _, c := range []struct {
+		name       string
+		b          *pageBoundary
+		rows       [][]history.Value
+		next, prev pageBoundary
+	}{
+		{"a full page", &pageBoundary{key: key(1)}, kRows(2, 3), pageBoundary{key: key(3)}, pageBoundary{key: key(2), isPrev: true}},
+		{"a page that stopped", &pageBoundary{key: key(1)}, kRows(2), pageBoundary{key: key(2), place: placeAtOrPast}, pageBoundary{key: key(2), isPrev: true}},
+		{"a page with no row", &pageBoundary{key: key(1)}, kRows(), pageBoundary{key: key(1), place: placeAtOrPast}, pageBoundary{key: key(1), isPrev: true, inclusive: true}},
+		{"a page with no row past a boundary", &pageBoundary{key: key(1), place: placeAtOrPast}, kRows(), pageBoundary{key: key(1), place: placeAtOrPast}, pageBoundary{key: key(1), isPrev: true, inclusive: true, place: placeAtOrBefore}},
+		{"a page with no row past the start", &pageBoundary{place: placeAtOrPast}, kRows(), pageBoundary{place: placeAtOrPast}, pageBoundary{isPrev: true, inclusive: true, place: placeUnknown}},
+	} {
+		step := history.Step{SQL: sql, PageSize: 2, PageToken: "t"}
+		bounds := map[string]pageBoundary{}
+		if mismatch, err := matchPageResult(ps, step, history.StepResult{Rows: c.rows, NextPageToken: "n", PrevPageToken: "p"}, history.MethodQuery, c.b, bounds); err != nil || mismatch != "" {
+			t.Fatalf("%s: matchPageResult = %q, %v", c.name, mismatch, err)
+		}
+		c.next.sql, c.prev.sql = sql, sql
+		for tok, want := range map[string]pageBoundary{"n": c.next, "p": c.prev} {
+			if got := bounds[tok]; history.RowText(got.key) != history.RowText(want.key) || got.isPrev != want.isPrev || got.inclusive != want.inclusive || got.place != want.place {
+				t.Errorf("%s: the boundary of %s is %+v, want %+v", c.name, tok, got, want)
+			}
+		}
+	}
+}
+
+// A page of a chain of Query pages that reads from the token of a page that
+// stopped at the limit of its scan reads from a place past the last row of
+// that page. When it gives no row, its prev_page_token resumes at that
+// place, so a page back from it can give a row after the last row of the
+// page that stopped: a row that another worker wrote between the pages.
+func TestAChainOfPagesTakesARowBackPastAPageThatStopped(t *testing.T) {
+	const sql = "SELECT k, v FROM t WHERE v >= 0 ORDER BY k"
+	tbl := catalog.NewTable(10)
+	k, err := tbl.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	m := newTxModel()
+	m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2)}}}
+	pages := []struct {
+		token, dir string
+		rows       [][]history.Value
+		next, prev string
+	}{
+		{"", history.PageForward, kRows(1), "n1", ""},
+		{"n1", history.PageForward, kRows(), "", "p2"},
+		{"p2", history.PageBackward, kRows(2), "n3", ""},
+	}
+	c := &TxChecker{model: m, refused: map[int]bool{}, scenes: Scenes{}}
+	for i, p := range pages {
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		c.ops = append(c.ops, history.Op{
+			ID: i, Outcome: history.OK, Invoked: 2 * i, Ended: 2*i + 1,
+			Request: &history.Request{Method: history.MethodQuery, PageChain: 1, Steps: []history.Step{
+				{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir},
+			}},
+			Response: &history.Response{Results: []history.StepResult{{
+				Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
+			}}},
+		})
+		c.statements = append(c.statements, []syntax.Statement{parsed.Statement})
+	}
+	c.checkPageChains()
+	if len(c.violations) != 0 {
+		t.Fatalf("violations = %v, want none", c.violations)
 	}
 }

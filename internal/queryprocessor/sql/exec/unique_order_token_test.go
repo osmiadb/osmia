@@ -83,12 +83,12 @@ func TestUniqueOrderTokensPastAPassedRowHoldEachItem(t *testing.T) {
 		keep  func(r pathRow) bool
 		order func(a, b pathRow) int
 	}{
-		{"SELECT id FROM t WHERE p = 1 ORDER BY w, r", p1, byW},
-		{"SELECT id FROM t WHERE p = 1 ORDER BY w DESC, r DESC", p1, func(a, b pathRow) int { return -byW(a, b) }},
-		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u DESC, r", p1U, func(a, b pathRow) int { return -byU(a, b) }},
-		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u, r DESC", p1U, byU},
-		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u DESC, r", func(r pathRow) bool { return r.u != nil }, func(a, b pathRow) int { return -byU(a, b) }},
-		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u, q", func(r pathRow) bool { return r.u != nil }, byU},
+		{"SELECT id FROM t WHERE p = 1 ORDER BY w, id", p1, byW},
+		{"SELECT id FROM t WHERE p = 1 ORDER BY w DESC, id DESC", p1, func(a, b pathRow) int { return -byW(a, b) }},
+		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u DESC, id", p1U, func(a, b pathRow) int { return -byU(a, b) }},
+		{"SELECT id FROM t WHERE p = 1 AND u IS NOT NULL ORDER BY u, id DESC", p1U, byU},
+		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u DESC, id", func(r pathRow) bool { return r.u != nil }, func(a, b pathRow) int { return -byU(a, b) }},
+		{"SELECT id FROM t WHERE u IS NOT NULL ORDER BY u, id", func(r pathRow) bool { return r.u != nil }, byU},
 	} {
 		var kept []pathRow
 		for _, r := range rows {
@@ -340,7 +340,7 @@ func TestUniqueOrderPagesOfOneTenantLeaveTheTenantColumnOut(t *testing.T) {
 			order func(a, b tenantRow) int
 		}{
 			{"SELECT id FROM t WHERE p = 1 ORDER BY w", x, func(r tenantRow) bool { return r.org == "x" && r.p == 1 }, byW},
-			{"SELECT id FROM t WHERE p = 1 ORDER BY w DESC, v", x, func(r tenantRow) bool { return r.org == "x" && r.p == 1 }, func(a, b tenantRow) int { return -byW(a, b) }},
+			{"SELECT id FROM t WHERE p = 1 ORDER BY w DESC, id", x, func(r tenantRow) bool { return r.org == "x" && r.p == 1 }, func(a, b tenantRow) int { return -byW(a, b) }},
 			{"SELECT id FROM t ORDER BY w", x, func(r tenantRow) bool { return r.org == "x" }, byW},
 		} {
 			var want []int64

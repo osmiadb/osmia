@@ -515,9 +515,21 @@ func TestCheckTransactionsReportsPaginatedViolations(t *testing.T) {
 
 	t.Run("committed paginated ExecuteTx disagrees with commit-order state", func(t *testing.T) {
 		ops := cloneOps(baseOps)
-		// Drop the second row of step 0 in committed ExecuteTx (simulating a missed OCC conflict).
+		// Swap the rows of step 0 in committed ExecuteTx: no state before
+		// the entry gives them in that order.
+		rows := ops[committedETx].Response.Results[0].Rows
+		ops[committedETx].Response.Results[0].Rows = [][]history.Value{rows[1], rows[0]}
+		checkReports(t, ops, commits, "TX-3", "paginated read 0, which disagrees with the state before the entry")
+	})
+
+	t.Run("committed paginated ExecuteTx drops a row behind a short page", func(t *testing.T) {
+		ops := cloneOps(baseOps)
+		// Drop the second row of step 0 in committed ExecuteTx, and keep its
+		// next_page_token. A page that stopped at the limit of its scan
+		// gives such a page, so the page alone is valid. The next page
+		// resumes after the dropped row, so the pages of the snapshot miss it.
 		ops[committedETx].Response.Results[0].Rows = ops[committedETx].Response.Results[0].Rows[:1]
 		ops[committedETx].Response.Results[0].Count = 1
-		checkReports(t, ops, commits, "TX-3", "paginated read 0, which disagrees with the state before the entry")
+		checkReports(t, ops, commits, "TX-3", "single-snapshot forward pagination", "differing from the unpaginated PK-tie-broken result")
 	})
 }

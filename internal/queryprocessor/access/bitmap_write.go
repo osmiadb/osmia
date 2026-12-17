@@ -193,11 +193,11 @@ func diffSortedBytes(a, b [][]byte) [][]byte {
 }
 
 func checkBitmapKeySize(t Table, what string, key []byte, which string) error {
-	if len(key) <= keyMaxBytes {
+	if len(key) <= KeyMaxBytes {
 		return nil
 	}
 	//msgcheck:allow the message holds the names of an index and a table, and sizes, which the rule allows; which is built from constants and numbers
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", what, t.Name, len(key), which, keyMaxBytes))
+	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", what, t.Name, len(key), which, KeyMaxBytes))
 }
 
 // BitmapReverseKV is one 0x01 reverse bitmap entry (row_id -> encoded value).

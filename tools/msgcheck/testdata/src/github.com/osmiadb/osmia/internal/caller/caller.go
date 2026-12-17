@@ -57,6 +57,8 @@ func testSinksAndCrossPkg(ctx context.Context, h *halt.Halter, v types.Value, li
 	_ = diskerr.WriteFailed(badErr)                    // want `is not the data of a value`
 	_ = diskerr.Corrupted(safeErr)
 	_ = diskerr.WriteFailed(safeErr)
+	_ = diskerr.Defect(badErr) // want `is not the data of a value`
+	_ = diskerr.Defect(safeErr)
 
 	// halt sinks
 	_ = h.Stop(ctx, badErr) // want `is not the data of a value`

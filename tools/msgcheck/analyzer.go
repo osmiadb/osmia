@@ -647,6 +647,9 @@ func checkCall(
 	case isFunc(fn, diskerrPkg, "WriteFailed") && len(call.Args) == 1:
 		checkSafeCause(pass, ts, curFn, call.Args[0], report)
 		return
+	case isFunc(fn, diskerrPkg, "Defect") && len(call.Args) == 1:
+		checkSafeCause(pass, ts, curFn, call.Args[0], report)
+		return
 	case isMethod(fn, haltPkg, "Halter", "Stop") && len(call.Args) == 2:
 		checkSafeCause(pass, ts, curFn, call.Args[1], report)
 		return
@@ -1320,6 +1323,10 @@ func computeTaintAndSummaries(pass *analysis.Pass, allowed map[place]*allowance)
 					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
 						changed = true
 					}
+				case isFunc(fn, diskerrPkg, "Defect") && len(call.Args) == 1:
+					if recordParamReq(fi.fn, call.Args[0], reqSafeCause) {
+						changed = true
+					}
 				case isMethod(fn, haltPkg, "Halter", "Stop") && len(call.Args) == 2:
 					if recordParamReq(fi.fn, call.Args[1], reqSafeCause) {
 						changed = true
@@ -1900,7 +1907,8 @@ func errDeps(pass *analysis.Pass, ts *taintState, e ast.Expr) deps {
 				return deps{}
 			case isFunc(fn, dberrPkg, "Internal"),
 				isFunc(fn, diskerrPkg, "Corrupted"),
-				isFunc(fn, diskerrPkg, "WriteFailed"):
+				isFunc(fn, diskerrPkg, "WriteFailed"),
+				isFunc(fn, diskerrPkg, "Defect"):
 				if len(x.Args) == 1 {
 					return errDeps(pass, ts, x.Args[0])
 				}
@@ -2269,8 +2277,8 @@ func checkMessage(
 }
 
 // checkSafeCause reports any tainted data flowing into an error cause passed
-// to dberr.Internal, diskerr.Corrupted, diskerr.WriteFailed, (*halt.Halter).Stop,
-// or halt.Record.
+// to dberr.Internal, diskerr.Corrupted, diskerr.WriteFailed, diskerr.Defect,
+// (*halt.Halter).Stop, or halt.Record.
 func checkSafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e ast.Expr, report func(ast.Expr, string)) {
 	if call, ok := ast.Unparen(e).(*ast.CallExpr); ok {
 		if fn := callee(pass, call); fn != nil && fn.Pkg() != nil {
@@ -2294,7 +2302,7 @@ func checkSafeCause(pass *analysis.Pass, ts *taintState, curFn *types.Func, e as
 					checkSafeCause(pass, ts, curFn, a, report)
 				}
 				return
-			case isFunc(fn, diskerrPkg, "Corrupted") || isFunc(fn, diskerrPkg, "WriteFailed"):
+			case isFunc(fn, diskerrPkg, "Corrupted") || isFunc(fn, diskerrPkg, "WriteFailed") || isFunc(fn, diskerrPkg, "Defect"):
 				// Checked at the inner diskerr call site.
 				return
 			}

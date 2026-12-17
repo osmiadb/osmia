@@ -8,18 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"slices"
 	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -89,39 +91,74 @@ func unknownMutation(t *testing.T) error {
 	return fmt.Errorf("pass the entry at LSN 1 to the state machine: %w", err)
 }
 
+// canary is a value that a data value of a request could hold. No line of a
+// stop holds it.
+const canary = "secret_user_payload"
+
 func TestStopWritesTheLineOfTheCaseAndExitsWith1(t *testing.T) {
+	syncFailed := diskerr.WriteFailed(fmt.Errorf("sync the WAL segment s: %w", syscall.EIO))
+	writeFailed := diskerr.WriteFailed(fmt.Errorf("write a frame: %w", syscall.ENOSPC))
+	checksum := diskerr.Corrupted(errors.New("the checksum of the frame payload does not match"))
+	readFailed := diskerr.Corrupted(fmt.Errorf("read a frame: %w", syscall.EIO))
+	stalled := &vfs.StallError{Op: "sync", Path: "/d/wal/1.wal", Limit: time.Minute}
+	mutation := unknownMutation(t)
+	defect := dberr.Internal(errors.New("the phase moved back"))
 	cases := []struct {
 		name  string
 		err   error
 		event string
+		// detail is the field error of the line.
+		detail string
 	}{{
-		name:  "a failed sync",
-		err:   fmt.Errorf("sync the WAL segment s: %w", errors.Join(journal.ErrWriteFailed, syscall.EIO)),
-		event: "write_failed",
+		name:   "a failed sync",
+		err:    fmt.Errorf("close the journal: %w", syncFailed),
+		event:  "write_failed",
+		detail: syncFailed.Error(),
 	}, {
-		name:  "a write with an I/O error",
-		err:   fmt.Errorf("write a frame: %w", errors.Join(journal.ErrWriteFailed, syscall.ENOSPC)),
-		event: "write_failed",
+		name:   "a write with an I/O error",
+		err:    writeFailed,
+		event:  "write_failed",
+		detail: writeFailed.Error(),
 	}, {
-		name:  "a write that did not return",
-		err:   &fs.PathError{Op: "sync", Path: "/d/wal/1.wal", Err: fmt.Errorf("%w within 1m0s", vfs.ErrStalled)},
-		event: "write_stalled",
+		name:   "a write that did not return",
+		err:    stalled,
+		event:  "write_stalled",
+		detail: "sync /d/wal/1.wal: the call did not return within 1m0s",
 	}, {
-		name:  "a checksum that does not match",
-		err:   fmt.Errorf("open the WAL: %w", errors.Join(journal.ErrDataCorrupted, errors.New("the checksum of the frame payload does not match"))),
-		event: "data_corrupted",
+		name:   "a checksum that does not match",
+		err:    fmt.Errorf("open the WAL: %w", checksum),
+		event:  "data_corrupted",
+		detail: checksum.Error(),
 	}, {
-		name:  "a read with an I/O error",
-		err:   fmt.Errorf("read a frame: %w", errors.Join(journal.ErrDataCorrupted, syscall.EIO)),
-		event: "data_corrupted",
+		name:   "a read with an I/O error",
+		err:    readFailed,
+		event:  "data_corrupted",
+		detail: readFailed.Error(),
 	}, {
-		name:  "a mutation of a kind that this build does not know",
-		err:   unknownMutation(t),
-		event: "data_corrupted",
+		name:   "a mutation of a kind that this build does not know",
+		err:    mutation,
+		event:  "data_corrupted",
+		detail: "decode the entry at LSN 1: mutation 0 of 1 has a kind that this build does not know",
 	}, {
-		name:  "a defect",
-		err:   errors.New("the phase moved back"),
-		event: "bug_detected",
+		name:   "a defect that dberr reports",
+		err:    fmt.Errorf("apply the entry: %w", defect),
+		event:  "bug_detected",
+		detail: "the phase moved back",
+	}, {
+		name:   "a defect that a layer that keeps data found",
+		err:    fmt.Errorf("flush: %w", diskerr.Defect(errors.New("the step changed a read (SE-3)"))),
+		event:  "bug_detected",
+		detail: "the step changed a read (SE-3)",
+	}, {
+		name:   "an error with no type that holds no data",
+		err:    fmt.Errorf("apply the value %s: %w", canary, errors.New("bad")),
+		event:  "bug_detected",
+		detail: "an error of the types *fmt.wrapError, *errors.errorString",
+	}, {
+		name:   "a mark around an error with data",
+		err:    fmt.Errorf("the value %s: %w", canary, writeFailed),
+		event:  "write_failed",
+		detail: writeFailed.Error(),
 	}}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -150,8 +187,11 @@ func TestStopWritesTheLineOfTheCaseAndExitsWith1(t *testing.T) {
 			if len(ls) != 1 {
 				t.Errorf("Stop wrote %v, want only the line of %s", ls, c.event)
 			}
-			if errorLines[0]["error"] != c.err.Error() {
-				t.Errorf("the line of %s has the error %v, want %q", c.event, errorLines[0]["error"], c.err)
+			if errorLines[0]["error"] != c.detail {
+				t.Errorf("the line of %s has the error %v, want %q", c.event, errorLines[0]["error"], c.detail)
+			}
+			if bytes.Contains(b.Bytes(), []byte(canary)) {
+				t.Errorf("the line of %s holds %q, which only the text of an error with no type of the list has: %s", c.event, canary, b.Bytes())
 			}
 		})
 	}

@@ -371,7 +371,9 @@ func Open(fsys vfs.FS, dir string, roots map[uint64]StreamRoot, opts Options) (*
 	})
 	st, err := s.open(roots)
 	if err != nil {
-		return nil, errors.Join(err, s.files.Close())
+		// The mark of diskerr goes outside, so that it holds the name of
+		// the file.
+		return nil, diskerr.Outside(errors.Join(err, s.files.Close()))
 	}
 	return st, nil
 }
@@ -656,9 +658,11 @@ func (g *diskGate) fail(err error) error {
 }
 
 // failLocked breaks the store with err, unless it broke before, and returns
-// the error that broke it. The caller holds mu.
+// the error that broke it. The mark of diskerr in err goes outside it, so
+// that the mark holds the text around it, such as the name of the file. The
+// caller holds mu.
 func (s *Store) failLocked(err error) error {
-	first := s.gate.fail(err)
+	first := s.gate.fail(diskerr.Outside(err))
 	if s.broken == nil {
 		s.broken = first
 	}

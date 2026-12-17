@@ -77,6 +77,16 @@ func (e *Error) Value(f reasons.MetadataField) (_ string, ok bool) {
 	return "", false
 }
 
+// Detail returns what the log of the operator holds of e: the message of the
+// cause when e has one, and the message of e otherwise. Each place that
+// builds a message or a cause passes no data value to it.
+func (e *Error) Detail() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return e.message
+}
+
 // Unwrap returns the cause.
 func (e *Error) Unwrap() error { return e.cause }
 

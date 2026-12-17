@@ -3,7 +3,6 @@ package vfs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"sync"
@@ -15,14 +14,28 @@ import (
 // waits for it without an end.
 const StallLimit = 60 * time.Second
 
-// ErrStalled is the error of a write or a sync that did not return within
-// StallLimit.
+// ErrStalled is in the chain of the error of a write or a sync that did not
+// return within StallLimit.
 var ErrStalled = errors.New("the call did not return")
+
+// StallError is the error of a write or a sync that did not return within
+// the limit of its Watch. It has the operation, the path of the file, and
+// the limit, and ErrStalled is in its chain.
+type StallError struct {
+	Op, Path string
+	Limit    time.Duration
+}
+
+func (e *StallError) Error() string {
+	return e.Op + " " + e.Path + ": " + ErrStalled.Error() + " within " + e.Limit.String()
+}
+
+func (e *StallError) Unwrap() error { return ErrStalled }
 
 // Watch is an FS that measures each write and each sync of another FS:
 // File.Write, File.WriteAt, File.Sync, and Dir.Sync. When one of them does
-// not return within its limit, Watch calls its function stalled with an
-// error that wraps ErrStalled. The call itself goes on, and Watch returns its
+// not return within its limit, Watch calls its function stalled with a
+// *StallError. The call itself goes on, and Watch returns its
 // result when it returns. Watch passes the other operations to the other FS.
 //
 // One goroutine of the Watch, the watchdog, runs while a call is in flight.
@@ -134,7 +147,7 @@ func (w *Watch) watchdog() {
 			if !f.reported && !now.Before(f.deadline) {
 				f.reported = true
 				w.calls[id] = f
-				errs = append(errs, pathError(f.op, f.path, fmt.Errorf("%w within %s", ErrStalled, w.limit)))
+				errs = append(errs, &StallError{Op: f.op, Path: f.path, Limit: w.limit})
 			}
 		}
 		w.mu.Unlock()

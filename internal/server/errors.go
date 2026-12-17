@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 
 	"connectrpc.com/connect/v2"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
@@ -69,9 +74,19 @@ func sizedError(n int) *dberr.Error {
 // internal_error with the details. An error that halt.Fatal reports, such as
 // committed data that could not be read correctly, stops the process through
 // d.Halt instead, so its line is the last line of the log.
+//
+// A handler that panics is a defect whose reach the DB cannot tell: it can
+// leave a lock held or a state half changed. So it stops the process through
+// d.Halt, with the line bug_detected, and the request ends with no response,
+// as each request does when the process stops. After a stop began, the
+// interceptor ends each request in the same way, and runs no handler.
 func errorsInterceptor(d Deps) connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			if d.Halt.Stopping() {
+				panic(http.ErrAbortHandler)
+			}
+			defer stopOnPanic(ctx, d, spec)
 			rs := &receiveStream{ServerStream: stream}
 			err := defectError()
 			if err == nil {
@@ -86,8 +101,11 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 			traceID, _ := logging.TraceID(ctx)
 			if ce, ok := errors.AsType[*connect.Error](err); ok && ce.Code() == connect.CodeUnimplemented {
 				if handlerRan(spec, rs) {
-					//msgcheck:allow the generated handler of a method that the server does not implement says only that the method is not implemented, with the name of the method
-					return dberr.New(reasons.Unimplemented, ce.Message()).Wire(traceID)
+					if name := methodName(spec); name != "" {
+						//msgcheck:allow the name is the name of a method in the schema of the API, not the path that the client sent
+						return dberr.New(reasons.Unimplemented, "this server does not implement the method "+name).Wire(traceID)
+					}
+					return dberr.New(reasons.Unimplemented, "the API has no method at the path of the request").Wire(traceID)
 				}
 				// Connect reports a unary request with no message as
 				// UNIMPLEMENTED. The request breaks the form of a request.
@@ -95,12 +113,52 @@ func errorsInterceptor(d Deps) connect.ServerInterceptor {
 			}
 			e := toListed(ctx, err)
 			if e.Reason() == reasons.Internal {
-				//msgcheck:allow the line has the trace ID that the DB issued, the name of the method, and the error of the defect for the operator; the code of the DB builds its errors from names, positions, and sizes, and not from data values
-				d.Logger.Log(ctx, events.InternalError(traceID, methodName(spec), detail(e)))
+				//msgcheck:allow the trace ID has the 32 hex digits that the DB issued, the name is the name of a method in the schema of the API, and the detail is the message or the cause of a *dberr.Error, whose construction msgcheck checks
+				d.Logger.Log(ctx, events.InternalError(traceID, methodName(spec), e.Detail()))
 			}
 			return e.Wire(traceID)
 		}
 	}
+}
+
+// stopOnPanic stops the process when the handler of the request of spec
+// panicked, and ends the request with no response. The line of the stop has
+// the method, the type of the value of the panic, and the functions of the
+// stack, and not the value, which can hold data. A panic with
+// http.ErrAbortHandler, by which a handler ends its response on purpose,
+// goes on unchanged.
+func stopOnPanic(ctx context.Context, d Deps, spec connect.Spec) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if err, ok := r.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+		panic(r)
+	}
+	_ = d.Halt.Stop(context.WithoutCancel(ctx), panicError(spec, r))
+	panic(http.ErrAbortHandler)
+}
+
+// panicFrames is the most functions of the stack that the error of a panic
+// names.
+const panicFrames = 32
+
+// panicError returns the defect of a handler that panicked with r: the
+// method of spec, the type of r, and the functions of the stack of the panic
+// with their files and lines. It runs in the deferred call that recovered r,
+// on the stack of the panic.
+func panicError(spec connect.Spec, r any) error {
+	pcs := make([]uintptr, panicFrames)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	var stack []string
+	for {
+		f, more := frames.Next()
+		stack = append(stack, f.Function+" ("+f.File+":"+strconv.Itoa(f.Line)+")")
+		if !more {
+			break
+		}
+	}
+	return dberr.Internal(errors.New("the handler of the method " + methodName(spec) + " panicked with a value of the type " + reflect.TypeOf(r).String() + " at " + strings.Join(stack, ", ")))
 }
 
 // handlerRan reports whether the handler of the RPC ran, so that an
@@ -174,15 +232,12 @@ func toListed(ctx context.Context, err error) *dberr.Error {
 	return dberr.Internal(err)
 }
 
-// detail returns the details of the defect that e reports.
-func detail(e *dberr.Error) string {
-	if cause := errors.Unwrap(e); cause != nil {
-		return cause.Error()
-	}
-	return e.Error()
-}
-
-// methodName returns the name of the RPC of spec, such as GetServerInfo.
+// methodName returns the name of the method of spec in the schema of the
+// API, such as GetServerInfo. It returns "" for a path that names no method
+// of the API, which the client chose.
 func methodName(spec connect.Spec) string {
-	return spec.Procedure[strings.LastIndex(spec.Procedure, "/")+1:]
+	if md, ok := spec.Schema.(protoreflect.MethodDescriptor); ok {
+		return string(md.Name())
+	}
+	return ""
 }

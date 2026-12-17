@@ -19,6 +19,7 @@ func TestAMarkKeepsTheErrorAndItsCauses(t *testing.T) {
 	}{
 		{"a failed write", diskerr.WriteFailed(cause), diskerr.ErrWriteFailed, diskerr.ErrDataCorrupted},
 		{"corrupted data", diskerr.Corrupted(cause), diskerr.ErrDataCorrupted, diskerr.ErrWriteFailed},
+		{"a defect", diskerr.Defect(cause), diskerr.ErrDefect, diskerr.ErrDataCorrupted},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -45,5 +46,43 @@ func TestAMarkOfNoErrorIsNoError(t *testing.T) {
 	}
 	if err := diskerr.Corrupted(nil); err != nil {
 		t.Errorf("Corrupted(nil) = %v, want nil", err)
+	}
+	if err := diskerr.Defect(nil); err != nil {
+		t.Errorf("Defect(nil) = %v, want nil", err)
+	}
+}
+
+func TestOutsidePutsTheMarkAroundTheWholeError(t *testing.T) {
+	cause := errors.New("the block has a bad checksum")
+	cases := []struct {
+		name string
+		err  error
+		mark error
+	}{
+		{"corrupted data", fmt.Errorf("read the file f: %w", diskerr.Corrupted(cause)), diskerr.ErrDataCorrupted},
+		{"a failed write", fmt.Errorf("sync the file f: %w", diskerr.WriteFailed(cause)), diskerr.ErrWriteFailed},
+		{"a defect", fmt.Errorf("check the file f: %w", diskerr.Defect(cause)), diskerr.ErrDefect},
+		{"corrupted data before a failed write", fmt.Errorf("the file f: %w", errors.Join(diskerr.WriteFailed(cause), diskerr.Corrupted(cause))), diskerr.ErrDataCorrupted},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := diskerr.Outside(c.err)
+			e, ok := errors.AsType[*diskerr.Error](got)
+			if !ok || e.Error() != c.err.Error() || !errors.Is(e, c.mark) || !errors.Is(e, cause) {
+				t.Errorf("Outside(%q) = %#v, want a mark of %v with the whole message and the cause", c.err, got, c.mark)
+			}
+		})
+	}
+}
+
+func TestOutsideKeepsAnErrorWithNoMark(t *testing.T) {
+	plain := fmt.Errorf("read the file f: %w", errors.New("bad"))
+	if got := diskerr.Outside(plain); !errors.Is(got, plain) || got.Error() != plain.Error() {
+		t.Errorf("Outside(%q) = %q, want the error", plain, got)
+	} else if _, ok := errors.AsType[*diskerr.Error](got); ok {
+		t.Errorf("Outside(%q) = %#v, want no mark", plain, got)
+	}
+	if got := diskerr.Outside(nil); got != nil {
+		t.Errorf("Outside(nil) = %v, want nil", got)
 	}
 }

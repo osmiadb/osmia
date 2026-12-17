@@ -5,7 +5,6 @@ package vfs_test
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"strings"
 	"sync"
 	"syscall"
@@ -116,8 +115,8 @@ func TestWatchReportsACallThatDoesNotReturnWithinTheLimit(t *testing.T) {
 				if len(got) != 1 || !errors.Is(got[0], vfs.ErrStalled) {
 					t.Fatalf("the Watch reported %v at the limit, want one error of ErrStalled", got)
 				}
-				var pe *fs.PathError
-				if !errors.As(got[0], &pe) || pe.Op != c.op || pe.Path != c.path || !strings.Contains(got[0].Error(), vfs.StallLimit.String()) {
+				se, ok := errors.AsType[*vfs.StallError](got[0])
+				if !ok || se.Op != c.op || se.Path != c.path || se.Limit != vfs.StallLimit || !strings.Contains(got[0].Error(), vfs.StallLimit.String()) {
 					t.Errorf("the Watch reported %q, want the operation %s on %s and the limit %s", got[0], c.op, c.path, vfs.StallLimit)
 				}
 

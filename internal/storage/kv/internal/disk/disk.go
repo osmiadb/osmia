@@ -75,10 +75,18 @@ func (d *FS) Err() error {
 }
 
 // Fail breaks the FS with err, unless it is broken, and returns the first
-// error. err must not be nil. The caller marks err, as the failure it found
-// needs. Fail waits until each operation that changes the disk and runs has
-// ended, so the caller must not run one.
+// error. err must not be nil. The caller marks err with diskerr for a
+// failure of the disk or of the data. Fail puts that mark outside err, so
+// that the mark holds the text around it, such as the name of the file.
+// Fail marks another err, a defect that the storage engine found, with
+// diskerr.ErrDefect. Fail waits until each
+// operation that changes the disk and runs has ended, so the caller must not
+// run one.
 func (d *FS) Fail(err error) error {
+	if !errors.Is(err, diskerr.ErrWriteFailed) && !errors.Is(err, diskerr.ErrDataCorrupted) && !errors.Is(err, diskerr.ErrDefect) {
+		err = diskerr.Defect(err)
+	}
+	err = diskerr.Outside(err)
 	d.mu.Lock()
 	for d.breaking {
 		d.changed.Wait()

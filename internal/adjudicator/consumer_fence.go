@@ -65,13 +65,16 @@ func (r *streamRun) fenceTenant(tenant keyspace.Tenant) {
 
 // unfenceTenant writes the keys of the tenant among the earliest waiting
 // events of each Consumer of the shard, in the entry that removes the
-// fence of the tenant.
+// fence of the tenant, and leaves the time of each such key: the fence
+// deleted the key, so no deadline that the pass of the transitions knows
+// brings it.
 func (r *streamRun) unfenceTenant(tenant keyspace.Tenant) {
 	if !r.noteFence(tenant, false) {
 		return
 	}
 	r.eachFenced(tenant, func(c *runConsumer, t *runCTenant) bool {
 		if t.stats.Waiting() > 0 {
+			r.leave(DeadlineRedelivery, t.stats.WaitDueAt)
 			return r.putWait(c, t)
 		}
 		return true

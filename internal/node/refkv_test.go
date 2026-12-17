@@ -621,91 +621,128 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (2)")
 }
 
-// A commit of a run alone that reads SHARED tables does not catch the
-// projection up with the Global Shard while the run holds the token of
-// serial: the run caught it up before it began. So the commit does not wait
-// for an entry of the Global Shard that the projection does not hold, and
-// commits, while a commit outside a run alone waits for it.
-func TestACommitOfARunAloneDoesNotWaitForTheGlobalShard(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, _, codes := testHalter()
-		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() {
-			if err := n.Close(context.Background(), true); err != nil {
-				t.Errorf("Close: %v", err)
-			}
-			if len(*codes) != 0 {
-				t.Errorf("unexpected halt codes: %v", *codes)
-			}
-		}()
-		p, err := n.Lead(t.Context())
-		if err != nil {
-			t.Fatalf("Lead: %v", err)
-		}
-		ta, _, shardA, _ := distinctShardTenants(t, p)
-		mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
-		synctest.Wait()
-		sh := n.byID[shardA]
-		a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
-		sharedSnapshot := n.ref.publishedLSN()
-		request := func(key string, snapshot logentry.LSN) commitrequest.Request {
-			return commitrequest.Request{
-				Tenant:         refTenantOf(ta),
-				Snapshot:       snapshot,
-				Writes:         []commitrequest.Range{commitrequest.Point([]byte(key))},
-				Mutations:      []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("x")}},
-				Catalog:        sh.catalogVersion(),
-				SharedSnapshot: sharedSnapshot,
-				SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))},
-			}
-		}
-		alone, err := a.Alone(t.Context())
-		if err != nil {
-			t.Fatalf("Alone: %v", err)
-		}
-		// The Global Shard seems to have appended an entry that the
-		// projection does not hold.
-		global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{
-			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
-		}))
-		type result struct {
-			ans commitrequest.Answer
-			err error
-		}
-		inAlone, outside := make(chan result, 1), make(chan result, 1)
-		commits := testworkers.Start(2, func(i int) error {
-			if i == 0 {
-				ans, err := alone.Commit(t.Context(), request("node test alone", alone.LSN()))
-				inAlone <- result{ans, err}
-				return nil
-			}
-			ans, err := a.Commit(t.Context(), request("node test outside", sh.log.CommittedLSN()))
-			outside <- result{ans, err}
-			return nil
+// A commit of a run alone that reads SHARED tables catches the projection
+// up with the Global Shard at its commit, and waits for it without the token
+// of serial: a commit of the shard runs during the wait. A write of the
+// Global Shard that committed after the run pinned its snapshot of the
+// projection, and before a commit of the shard that the run reads, aborts
+// the commit of the run with SharedConflict, so the run does not commit
+// what it read of the SHARED tables before that write. A commit of the
+// shard during the wait that writes into a read of the run aborts it too.
+func TestACommitOfARunAloneCatchesUpWithTheGlobalShardOutsideTheTokenOfSerial(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a write into a read of the run on the shard %t", local), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testRunAloneCatchesUp(t, local)
+			})
 		})
-		synctest.Wait()
-		gotAlone, gotOutside := len(inAlone), len(outside)
+	}
+}
+
+func testRunAloneCatchesUp(t *testing.T, local bool) {
+	h, _, codes := testHalter()
+	n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		if len(*codes) != 0 {
+			t.Errorf("unexpected halt codes: %v", *codes)
+		}
+	}()
+	p, err := n.Lead(t.Context())
+	if err != nil {
+		t.Fatalf("Lead: %v", err)
+	}
+	ta, _, shardA, _ := distinctShardTenants(t, p)
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED", "INSERT INTO plans (id, lim) VALUES (0, 10)")
+	synctest.Wait()
+	sh := n.byID[shardA]
+	a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
+	write := func(key string) commitrequest.Request {
+		return commitrequest.Request{
+			Tenant:    refTenantOf(ta),
+			Snapshot:  sh.log.CommittedLSN(),
+			Writes:    []commitrequest.Range{commitrequest.Point([]byte(key))},
+			Mutations: []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("x")}},
+			Catalog:   sh.catalogVersion(),
+		}
+	}
+	// The run pins its snapshot of the projection. The first write of plans
+	// above took what a write of plans takes once, so the next write of
+	// plans is the next entry of the Global Shard.
+	sharedSnapshot := n.ref.publishedLSN()
+	// Then the Global Shard commits a write of plans, which the projection
+	// does not hold yet, and then a commit of the shard commits.
+	global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{
+		Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
+	}))
+	if ans, err := a.Commit(t.Context(), write("node test before")); err != nil || ans.Kind != commitrequest.Committed {
 		n.global.adj.Store(global)
-		mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
-		if err := commits.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		if gotAlone != 1 {
-			t.Fatal("the commit of the run alone waited for the Global Shard")
-		}
-		if gotOutside != 0 {
-			t.Error("the commit outside a run alone did not wait for the Global Shard")
-		}
-		if got := <-inAlone; got.err != nil || got.ans.Kind != commitrequest.Committed {
-			t.Errorf("the commit of the run alone = %+v, %v, want Committed", got.ans, got.err)
-		}
-		if got := <-outside; got.err != nil || got.ans.Kind != commitrequest.Committed {
-			t.Errorf("the commit outside a run alone = %+v, %v, want Committed", got.ans, got.err)
-		}
+		t.Fatalf("the commit of the shard before the run = %+v, %v, want Committed", ans, err)
+	}
+	alone, err := a.Alone(t.Context())
+	if err != nil {
+		n.global.adj.Store(global)
+		t.Fatalf("Alone: %v", err)
+	}
+	read := "node test read"
+	req := write("node test alone")
+	req.Snapshot = alone.LSN()
+	req.Reads = []commitrequest.Range{commitrequest.Point([]byte(read))}
+	req.SharedSnapshot = sharedSnapshot
+	req.SharedReads = []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}}
+	during := write("node test during")
+	if local {
+		// The write of the Global Shard is out of the reads of the run.
+		req.SharedReads = []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))}
+		during = write(read)
+	}
+	type result struct {
+		ans commitrequest.Answer
+		err error
+	}
+	inAlone, outside := make(chan result, 1), make(chan result, 1)
+	aloneCommit := testworkers.Start(1, func(int) error {
+		ans, err := alone.Commit(t.Context(), req)
+		inAlone <- result{ans, err}
+		return nil
 	})
+	synctest.Wait()
+	outsideCommit := testworkers.Start(1, func(int) error {
+		ans, err := a.Commit(t.Context(), during)
+		outside <- result{ans, err}
+		return nil
+	})
+	synctest.Wait()
+	gotAlone, gotOutside := len(inAlone), len(outside)
+	n.global.adj.Store(global)
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	if err := errors.Join(aloneCommit.Wait(), outsideCommit.Wait()); err != nil {
+		t.Fatal(err)
+	}
+	if lsn := global.AppendedLSN(); lsn != sharedSnapshot+1 {
+		t.Fatalf("the write of plans is at the LSN %d of the Global Shard, want %d, the entry that the commit of the run alone waits for", lsn, sharedSnapshot+1)
+	}
+	if gotAlone != 0 {
+		t.Fatal("the commit of the run alone did not catch up with the Global Shard")
+	}
+	if gotOutside != 1 {
+		t.Fatal("a commit of the shard waited while the commit of the run alone caught up with the Global Shard")
+	}
+	if got := <-outside; got.err != nil || got.ans.Kind != commitrequest.Committed {
+		t.Fatalf("the commit of the shard during the wait = %+v, %v, want Committed", got.ans, got.err)
+	}
+	got := <-inAlone
+	if got.err != nil || got.ans.Kind != commitrequest.Aborted || got.ans.Reason != commitrequest.Conflict || got.ans.SharedConflict == local {
+		t.Fatalf("the commit of the run alone = %+v, %v, want an abort on a conflict with SharedConflict %t", got.ans, got.err, !local)
+	}
+	if local && got.ans.Read != 0 {
+		t.Errorf("the commit of the run alone conflicted on its read %d, want 0", got.ans.Read)
+	}
 }
 
 // A commit that reads SHARED tables commits in the term whose Adjudicator

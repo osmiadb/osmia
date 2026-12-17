@@ -881,7 +881,9 @@ type Answer struct {
 	// of the request of the first read that an entry after the snapshot
 	// wrote into. Several entries can have written into reads of the
 	// request, and Read is the first read that any of them wrote into. When
-	// SharedConflict is true, Read indexes into SharedReads instead.
+	// SharedConflict is true, Read indexes into SharedReads instead. Read
+	// is -1 when the entries wrote state that the Adjudicator reads for the
+	// request, and no read of the request.
 	Read int
 	// SharedConflict is true when Aborted was caused by a Global Shard write
 	// conflicting with SharedReads, rather than a conflict on Reads.

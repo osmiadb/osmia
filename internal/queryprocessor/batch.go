@@ -473,7 +473,10 @@ func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Resu
 
 // runAlone runs the batch b alone, from its snapshot to the append of its
 // entry, and commits it. No other entry comes between its snapshot and its
-// entry, so it does not conflict. When a precondition of the run of b that
+// entry, so it does not conflict, unless it reads SHARED tables on a Tenant
+// Shard: its commit then catches up with the Global Shard, lets other
+// commits run meanwhile, and conflicts with the writes of those commits and
+// of the Global Shard into what it read. When a precondition of the run of b that
 // conflicted does not hold on the snapshot, runAlone fails with its error,
 // and does not run b. Otherwise it counts the conflict. The statements take
 // the numbers of the counters through the run, which holds the token that

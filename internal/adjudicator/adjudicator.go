@@ -913,8 +913,9 @@ type Alone struct {
 	a *Adjudicator
 	// lsn is the LSN of the last entry when the run began.
 	lsn logentry.LSN
-	// ended is true after the run ended.
-	ended bool
+	// ended is true after the run ended. away is true while Outside runs
+	// its wait without the token of serial.
+	ended, away bool
 }
 
 // Alone begins a run alone. It fails when ctx ends first. The caller ends the
@@ -924,7 +925,8 @@ type Alone struct {
 // that the Adjudicator appended, so that the snapshot of the run at that
 // entry needs no wait. Alone waits for it without the token of serial: it
 // holds the token of turn then, so no request appends an entry before the
-// run begins.
+// run begins. It fails with LEADER_UNAVAILABLE when StopWaiting ends the
+// term during that wait.
 func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 	if err := takeToken(ctx, a.turn); err != nil {
 		return nil, err
@@ -945,9 +947,11 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 	default:
 	}
 	a.unlock()
-	//detcheck:allow a run alone waits for the apply of the entries before it, or the end of its request
+	//detcheck:allow a run alone waits for the apply of the entries before it, the end of the term, or the end of its request
 	select {
 	case <-applied:
+	case <-a.waits.stopped():
+		return nil, dberr.New(reasons.LeaderUnavailable, "the term of the leader ended while the run alone waited for the shard to apply the entries before it, so the transaction did not commit")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -960,6 +964,32 @@ func (a *Adjudicator) Alone(ctx context.Context) (*Alone, error) {
 // LSN returns the LSN of the last entry that the Adjudicator appended before
 // the run alone. The run reads the state at it.
 func (r *Alone) LSN() logentry.LSN { return r.lsn }
+
+// Outside runs wait without the token of serial, so that other requests
+// run while wait waits, and then takes the token again, with the token of
+// turn first, as a commit does. The entries of other requests can then
+// come after the snapshot of the run: Commit checks the reads of the
+// request of the run against them, as it checks them against the entries
+// before the run, before it appends anything. When wait fails, or ctx ends
+// before the token, the run ends, and Outside returns the error. Outside
+// after the end of the run fails, and runs nothing.
+func (r *Alone) Outside(ctx context.Context, wait func(context.Context) error) error {
+	if r.ended {
+		return errors.New("the run alone ended before its wait outside the token of serial")
+	}
+	r.away = true
+	r.a.unlock()
+	err := wait(ctx)
+	if err == nil {
+		err = r.a.lock(ctx)
+	}
+	r.away = false
+	if err != nil {
+		r.ended = true
+		return err
+	}
+	return nil
+}
 
 // Commit decides the request req of the run alone, and ends the run before
 // it waits for the Journal. Its answers and errors are those of
@@ -993,8 +1023,10 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err := checkStreamOps(req, streams, r.a.readState); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	// The reads of the run are checked once, against the entries before
-	// the run: each entry after them is a promotion of this commit.
+	// The reads of the run are checked once, against the entries after its
+	// snapshot: those of other requests while the run waited outside the
+	// token of serial, if it did. Each entry after them is a promotion of
+	// this commit.
 	if ans, ok := r.a.conflict(req); ok {
 		return ans, nil
 	}
@@ -1118,7 +1150,10 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
 // check comes before the check of the catalog, because a request that
-// aborts reads again. A request with no write gets the check only.
+// aborts reads again. A request with no write gets the check only. A
+// request with an operation on the DLQ or the place of a Consumer whose
+// drop another request began aborts too, with no read named: the entries of
+// the drop write the state of the Consumer.
 func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre *preloaded, alone bool) (ans commitrequest.Answer, retry bool, err error) {
 	fence, err := a.fences.decide(req)
 	if err != nil {
@@ -1159,6 +1194,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	run, err := a.streams.prepare(req.StreamOps, pre.streams, now, fenceStep{tenant: req.Tenant, out: fence}, outboxStep{next: a.appended + 1, sender: req.Tenant})
+	if errors.Is(err, errConsumerDropping) {
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.Conflict, LSN: a.appended, Read: -1}, false, nil
+	}
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
 	}
@@ -1273,11 +1311,14 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 	for _, id := range ids {
 		for {
 			run, done, err := a.streams.prepareDetach(id, pre.streams, now, streams)
+			// The step marks the Consumer dropping also when it then needs
+			// more state or fails, so the request ends the mark with the
+			// other tries.
+			if s, ok := a.streams.cons.scheds[id]; ok && s.dropping && !slices.Contains(pre.dropping, id) {
+				pre.dropping = append(pre.dropping, id)
+			}
 			if err != nil || run == nil {
 				return run == nil && err == nil, err
-			}
-			if !slices.Contains(pre.dropping, id) {
-				pre.dropping = append(pre.dropping, id)
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
 				ticket, err := a.append(ctx, now, 0, mutations)

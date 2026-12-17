@@ -2,6 +2,7 @@ package adjudicator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -10,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 // A NAK or a DEFER with a delay makes the Consumer ready at once only when
@@ -125,6 +127,39 @@ func TestARunAloneWaitsForTheApplyWithoutTheTokenOfSerial(t *testing.T) {
 	})
 }
 
+// A run alone that waits for the apply of the entries before it fails with
+// LEADER_UNAVAILABLE when the term ends, and does not wait for an apply
+// that does not come.
+func TestARunAloneFailsWhenTheTermEndsDuringItsWaitForTheApply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		j := newJournal(4)
+		a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 4, WaitApplied: func(lsn logentry.LSN) <-chan struct{} {
+			if lsn <= 4 {
+				return closedChan()
+			}
+			return make(chan struct{})
+		}})
+		commit(t, a, write(4, "a"))
+		errs := make(chan error, 1)
+		go func() {
+			_, err := a.Alone(t.Context())
+			errs <- err
+		}()
+		synctest.Wait()
+		if len(errs) != 0 {
+			t.Fatal("the run alone began before the shard applied the last entry")
+		}
+		a.StopWaiting()
+		synctest.Wait()
+		if len(errs) == 0 {
+			t.Fatal("the run alone still waits for the apply after the end of the term")
+		}
+		if err := <-errs; !hasReason(err, reasons.LeaderUnavailable) {
+			t.Fatalf("the run alone at the end of the term = %v, want LEADER_UNAVAILABLE", err)
+		}
+	})
+}
+
 // closedChan returns a closed channel.
 func closedChan() <-chan struct{} {
 	c := make(chan struct{})
@@ -178,6 +213,114 @@ func TestTheDropOfAConsumerYieldsBetweenItsEntries(t *testing.T) {
 	}
 	if n := e.stateKeys(drop); n != 0 {
 		t.Errorf("after the drop, the Consumer has %d keys of its state, want none", n)
+	}
+}
+
+// A SEEK, a REDRIVE, a DELETE FROM dead_letters(), and an INSERT INTO
+// dead_letters() of a Consumer between the entries of its drop abort on a
+// conflict, also in a run alone, so that they run again once the drop has
+// its answer. They fail with no defect, and write nothing.
+func TestTheOperationsOfAConsumerBetweenTheEntriesOfItsDropAbort(t *testing.T) {
+	keep, drop := testConsumer(10, 1), testConsumer(11, 1)
+	drop.MaxInflight = 10 * maxConsumerChanges
+	e := newConsumerEnv(newTestSet().add(keep).add(drop))
+	for i := 0; i <= maxConsumerChanges; i += 50 {
+		var ops []commitrequest.StreamOp
+		for j := i; j < min(i+50, maxConsumerChanges+1); j++ {
+			ops = append(ops, e.event(1, fmt.Sprintf("t-%05d", j), ""))
+		}
+		e.mustCommit(t, ops...)
+	}
+	ds := e.deliver(t, drop, 1)
+	if len(ds) != 1 {
+		t.Fatalf("the Consumer delivered %d events before its drop, want 1", len(ds))
+	}
+	d := ds[0]
+	ops := map[string]commitrequest.StreamOp{
+		"SEEK": seekOf(drop, d.Tenant, commitrequest.SeekEarliest, 0, 0),
+		"REDRIVE": commitrequest.ConsumerRedrive{Stream: drop.Stream, Consumer: drop.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
+		"DELETE FROM dead_letters()": commitrequest.ConsumerDeleteDLQ{Stream: drop.Stream, Consumer: drop.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+			Items: []commitrequest.DeadLetter{{EventID: d.EventID}}},
+		"INSERT INTO dead_letters()": commitrequest.ConsumerInsertDLQ{Stream: drop.Stream, Consumer: drop.ID, Reason: keyspace.DeadLetterMaxDeliver,
+			Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, Payload: []byte("x")}},
+	}
+	checked, inner := map[string]bool{}, false
+	e.a.afterRetry = func(ctx context.Context) {
+		if inner {
+			return
+		}
+		inner = true
+		defer func() { inner = false }()
+		for name, op := range ops {
+			for _, alone := range []bool{false, true} {
+				before := e.j.last
+				req := Request{Snapshot: e.j.last, StreamOps: []commitrequest.StreamOp{op}, Catalog: e.a.catalog}
+				var ans Answer
+				var err error
+				if alone {
+					r, aerr := e.a.Alone(ctx)
+					if aerr != nil {
+						t.Fatal(aerr)
+					}
+					req.Snapshot = r.LSN()
+					ans, err = r.Commit(ctx, req)
+				} else {
+					ans, err = e.a.Commit(ctx, req)
+				}
+				if err != nil || ans.Kind != Aborted || ans.Reason != commitrequest.Conflict {
+					t.Errorf("the %s (alone %t) between the entries of the drop = %+v, %v, want an abort on a conflict", name, alone, ans, err)
+				}
+				if e.j.last != before {
+					t.Errorf("the %s (alone %t) between the entries of the drop appended up to the LSN %d after %d", name, alone, e.j.last, before)
+				}
+				checked[name] = true
+			}
+		}
+	}
+	span := keyspace.ConsumerStateGroupSpan(drop.ID)
+	e.changeCatalog(t, newTestSet().add(keep), logentry.TableDeleteRange{Lower: span.Start, Upper: span.End})
+	e.a.afterRetry = nil
+	if len(checked) != len(ops) {
+		t.Fatalf("the operations between the entries of the drop were %v, want each of %d", checked, len(ops))
+	}
+	if n := e.stateKeys(drop); n != 0 {
+		t.Errorf("after the drop, the Consumer has %d keys of its state, want none", n)
+	}
+}
+
+// A drop of a Consumer whose first step needs state that the cache does not
+// hold, and whose request then fails before its entry, leaves the Consumer
+// as it was: it is not dropping, and it delivers.
+func TestADropOfAConsumerThatFailsBeforeItsEntryLeavesTheConsumerServing(t *testing.T) {
+	keep, drop := testConsumer(10, 1), testConsumer(11, 1)
+	e := newConsumerEnv(newTestSet().add(keep).add(drop))
+	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "b", ""))
+	if got := e.deliver(t, drop, 1); len(got) != 1 {
+		t.Fatalf("the Consumer delivered %d events before its drop, want 1", len(got))
+	}
+	e.dropStreamCache()
+	failure := errors.New("a test failure of the reads of the state")
+	retries := 0
+	e.a.afterRetry = func(context.Context) {
+		retries++
+		e.cs.readErr = failure
+	}
+	span := keyspace.ConsumerStateGroupSpan(drop.ID)
+	_, err := e.a.Commit(t.Context(), Request{
+		Snapshot: e.j.last, Mutations: []logentry.Mutation{logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}},
+		ChangesCatalog: true, Catalog: e.a.catalog, CatalogVersion: e.a.catalog + 1,
+	})
+	e.a.afterRetry = nil
+	e.cs.readErr = nil
+	if !errors.Is(err, failure) || retries != 1 {
+		t.Fatalf("the drop = %v after %d tries again, want the failure of the reads after 1", err, retries)
+	}
+	if s := e.a.streams.cons.scheds[drop.ID]; s == nil || s.dropping {
+		t.Fatalf("after the drop that failed, the scheduler of the Consumer is %+v, want one that is not dropping", s)
+	}
+	if got := e.deliver(t, drop, 1); len(got) != 1 {
+		t.Errorf("after the drop that failed, the Consumer delivered %d events, want 1", len(got))
 	}
 }
 

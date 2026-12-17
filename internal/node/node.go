@@ -1400,25 +1400,24 @@ type shardAdjudicator struct {
 // the check of its reads of SHARED tables until the State Machine of sh
 // applied its entry, or until the commit ends without one. The ticket
 // outlasts the call when ctx ends after the Journal took the entry. With the
-// ticket, it catches the projection up with the Global Shard when catchUp
-// is true, and checks the reads of req against the history of the
-// projection after the snapshot of req: a write after it aborts req with
-// SharedConflict. Then it commits req with commit. A failure to catch up
-// fails the commit before its entry, as ReadLSN does.
+// ticket, it catches the projection up with the Global Shard with catchUp,
+// and checks the reads of req against the history of the projection after
+// the snapshot of req: a write after it aborts req with SharedConflict.
+// Then it commits req with commit. A failure to catch up fails the commit
+// before its entry, as ReadLSN does.
 //
+// Each commit catches up at its own commit, also the commit of a run alone:
+// a write of the Global Shard can commit after the run pinned its snapshot
+// of the projection, and before a commit of the shard that the run reads.
 // No wait for the Global Shard holds the token of serial of the
-// Adjudicator. A commit of a run alone, which holds that token, passes
-// catchUp false: the run caught the projection up when it pinned its
-// snapshot of the projection, before it began, and the projection only
-// moves forward, so the check sees each write of the Global Shard that a
-// commit of the shard before the run saw.
-func (n *Node) commitShared(ctx context.Context, sh *shardUnit, adj *adjudicator.Adjudicator, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error), catchUp bool) (commitrequest.Answer, error) {
+// Adjudicator: a run alone, which holds that token, catches up with
+// Alone.Outside, and checks its reads against the entries of the shard of
+// that time when it takes the token again.
+func (n *Node) commitShared(ctx context.Context, sh *shardUnit, adj *adjudicator.Adjudicator, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error), catchUp func(context.Context) error) (commitrequest.Answer, error) {
 	gen := adj.AcquireRefTicket(req.Tenant)
-	if catchUp {
-		if _, err := (refSource{n: n}).ReadIndex(ctx); err != nil {
-			adj.ReleaseRefTicket(req.Tenant, gen, false)
-			return commitrequest.Answer{}, err
-		}
+	if err := catchUp(ctx); err != nil {
+		adj.ReleaseRefTicket(req.Tenant, gen, false)
+		return commitrequest.Answer{}, err
 	}
 	if reason, read, conflict := n.ref.history.Check(req.SharedSnapshot, req.SharedReads); conflict {
 		defer adj.ReleaseRefTicket(req.Tenant, gen, false)
@@ -1439,6 +1438,13 @@ func (n *Node) commitShared(ctx context.Context, sh *shardUnit, adj *adjudicator
 		}
 	}
 	return ans, err
+}
+
+// catchUpRef catches the projection of the SHARED tables up with the Global
+// Shard, as ReadIndex does.
+func (n *Node) catchUpRef(ctx context.Context) error {
+	_, err := (refSource{n: n}).ReadIndex(ctx)
+	return err
 }
 
 // sharedConflict returns the abort of req, whose read of a SHARED table at
@@ -1481,7 +1487,7 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 	if len(req.SharedReads) > 0 && a.sh != a.n.global {
 		var adj *adjudicator.Adjudicator
 		if adj, err = a.sh.leading(); err == nil {
-			ans, err = a.n.commitShared(ctx, a.sh, adj, req, adj.Commit, true)
+			ans, err = a.n.commitShared(ctx, a.sh, adj, req, adj.Commit, a.n.catchUpRef)
 		}
 	} else {
 		ans, err = a.termAdjudicator.Commit(ctx, req)
@@ -1517,7 +1523,8 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	var ans commitrequest.Answer
 	var err error
 	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
-		ans, err = r.a.n.commitShared(ctx, r.a.sh, r.adj, req, r.Alone.Commit, false)
+		catchUp := func(ctx context.Context) error { return r.Outside(ctx, r.a.n.catchUpRef) }
+		ans, err = r.a.n.commitShared(ctx, r.a.sh, r.adj, req, r.Alone.Commit, catchUp)
 		r.End()
 	} else {
 		ans, err = r.Alone.Commit(ctx, req)

@@ -33,8 +33,8 @@
 // definitions, that test/conformance stays black-box, that
 // test/boundary depends only on the Journal boundary and its test helpers,
 // and that the data and the SQL model of test/harness stay independent of
-// the code that they check: test/harness/history imports only the API, the
-// byte formats, and the generated definitions, and test/harness/sqlmodel
+// the code that they check: test/harness/history imports only the byte
+// formats and the generated definitions, and test/harness/sqlmodel
 // imports only those, test/harness/history, the syntax, the catalog, and the
 // types of SQL, and none of the binder, the planner, the executor, the
 // access layer, the Adjudicator, the node, or the server; and that the
@@ -841,7 +841,7 @@ func check(r Rules, pkgs []Package) []string {
 			findings = append(findings, checkSuiteImports(
 				p,
 				conformanceAllowedInternal,
-				"test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+				"test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, internal/gen/osmia/v1/..., and internal/gen/defs/...",
 			)...)
 			continue
 		}
@@ -1027,11 +1027,11 @@ func checkModuleImports(p Package, allowed func(string) bool, policy string) []s
 const (
 	checkPolicy          = "test/harness/check may import only the packages of internal/ that tools/archcheck lists for it, and no binder, planner, executor, Adjudicator, node, or server"
 	osmiaPolicy          = "cmd/osmia may import only internal/cli, internal/server, internal/process/{config,halt,memlimit}, internal/logging, internal/environment/clock, internal/testkit/testport, and internal/gen/..."
-	checkModulePolicy    = "test/harness/check may import of the module only test/harness/history, test/harness/sqlmodel, and api/go/..."
+	checkModulePolicy    = "test/harness/check may import of the module only test/harness/history and test/harness/sqlmodel"
 	historyPolicy        = "test/harness/history may import only internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
-	historyModulePolicy  = "test/harness/history may import of the module only api/go/..."
+	historyModulePolicy  = "test/harness/history may import no package of the module outside internal/"
 	sqlmodelPolicy       = "test/harness/sqlmodel may import only internal/queryprocessor/sql/syntax, internal/queryprocessor/catalog, internal/queryprocessor/types/..., internal/format/..., internal/gen/..., and internal/testkit/leakcheck"
-	sqlmodelModulePolicy = "test/harness/sqlmodel may import of the module only test/harness/history and api/go/..."
+	sqlmodelModulePolicy = "test/harness/sqlmodel may import of the module only test/harness/history"
 )
 
 // historyAllowedInternal reports whether test/harness/history may import
@@ -1042,8 +1042,8 @@ func historyAllowedInternal(to string) bool {
 }
 
 // historyAllowedModule reports whether test/harness/history may import the
-// package <to> of the module: the API of the server.
-func historyAllowedModule(to string) bool { return under(to, []string{"api/go"}) }
+// package <to> of the module outside internal/: none.
+func historyAllowedModule(string) bool { return false }
 
 // sqlmodelAllowedInternal reports whether test/harness/sqlmodel may import
 // internal/<to>. The model computes what a statement gives from the rules
@@ -1055,10 +1055,9 @@ func sqlmodelAllowedInternal(to string) bool {
 }
 
 // sqlmodelAllowedModule reports whether test/harness/sqlmodel may import the
-// package <to> of the module: test/harness/history and the API of the
-// server.
+// package <to> of the module: test/harness/history.
 func sqlmodelAllowedModule(to string) bool {
-	return under(to, []string{"api/go", "test/harness/history"})
+	return under(to, []string{"test/harness/history"})
 }
 
 // checkInternal are the packages of internal/ that test/harness/check may
@@ -1083,6 +1082,7 @@ var checkInternal = []string{
 	"gen/defs/serverexitcodes",
 	"gen/defs/statements",
 	"gen/internalv1",
+	"gen/osmia/v1",
 	"journal/commitlog",
 	"queryprocessor/access",
 	"queryprocessor/catalog",
@@ -1127,10 +1127,10 @@ func osmiaAllowedInternal(to string) bool {
 }
 
 // checkAllowedModule reports whether test/harness/check may import the
-// package <to> of the module: the history, the model of SQL, and the API of
-// the server, and not the harness that runs a server.
+// package <to> of the module: the history and the model of SQL, and not the
+// harness that runs a server.
 func checkAllowedModule(to string) bool {
-	return under(to, []string{"api/go", "test/harness/history", "test/harness/sqlmodel"})
+	return under(to, []string{"test/harness/history", "test/harness/sqlmodel"})
 }
 
 // isUnder reports whether the package importPath is the package rel of the
@@ -1208,6 +1208,8 @@ func conformanceAllowedInternal(to string) bool {
 	return to == "testkit/leakcheck" ||
 		to == "testkit/testworkers" ||
 		to == "environment/clock" ||
+		to == "gen/osmia/v1" ||
+		strings.HasPrefix(to, "gen/osmia/v1/") ||
 		to == "gen/defs" ||
 		strings.HasPrefix(to, "gen/defs/")
 }

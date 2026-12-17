@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tables of the tests of the columnar projection: cp_g without a tenant

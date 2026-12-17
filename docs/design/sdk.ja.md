@@ -1,6 +1,6 @@
 # 公式 SDK の契約
 
-OsmiaDB の公式 SDK（パッケージ名 `osmiadb`）は、対応するすべてのプログラミング言語で共通の振る舞いを保証する。サーバーとのワイヤ仕様は[API](api.ja.md)に、トランザクションの保証は[トランザクション](transactions.ja.md)に、配信と決着の規則は[Consumer](consumers.ja.md)、[Queue](queues.ja.md)、および[Schedule](schedules.ja.md)にある。
+OsmiaDB の公式 SDK（言語ごとの専用リポジトリ `osmiadb/osmia-<言語>` で配布。Go は `github.com/osmiadb/osmia-go` の `package osmia`、npm・PyPI 等のパッケージレジストリ名は `osmiadb`）は、対応するすべてのプログラミング言語で共通の振る舞いを保証する。サーバーとのワイヤ仕様は[API](api.ja.md)に、トランザクションの保証は[トランザクション](transactions.ja.md)に、配信と決着の規則は[Consumer](consumers.ja.md)、[Queue](queues.ja.md)、および[Schedule](schedules.ja.md)にある。
 
 ## 接続・認証・機能レベル
 
@@ -69,7 +69,7 @@ OsmiaDB の公式 SDK（パッケージ名 `osmiadb`）は、対応するすべ�
 
 ## 静的クエリ検証と型付きコード生成
 
-* 各言語の公式型付きコード生成器（Go では `sdk/go/cmd/osmiadb-codegen-go`、他言語の公式 SDK リポジトリではそれぞれの言語の生成器）は、SQL パーサや型推論器を言語ごとに再実装せず、[`osmia query check --format json`](cli.ja.md#osmia-query-check) が出力する言語中立の正規 JSON IR（`schema_version: 1`）だけを入力とする（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+* 各言語の公式型付きコード生成器（各公式 SDK リポジトリに同梱。Go では `osmiadb/osmia-go` の `cmd/osmia-codegen-go`）は、SQL パーサや型推論器を言語ごとに再実装せず、[`osmia query check --format json`](cli.ja.md#osmia-query-check) が出力する言語中立の正規 JSON IR（`schema_version: 1`）だけを入力とする（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * 生成コードは、公開している公式 SDK のランタイム API の上に次の型安全な契約を構成する。
   * **名目型・テナント型と `TENANT KEY` の単一化：** `CREATE TYPE` および `CREATE TENANT TYPE` の名目型（`<schema>.<type>`）ごとに基底スカラー型や他の名目型と混同できない独立した型を生成する。マニフェストで `tenant = "<schema>.<type>"` を宣言した操作では、`tenant_scoped` の値にかかわらず `tenant` 引数に生の `string` ではなくその `TENANT TYPE` の生成型を必須とする（サーバーが認証情報から `tenant` を暗黙補完しない契約と一致させる）。`tenant = "none"`（Global Shard 操作、`CROSS TENANT` クエリ、または Meta Shard に登録するジョブ）の操作でのみ生成関数の引数から `tenant` 自体を省き、渡し忘れ・異種テナント型の取り違え・誤指定をコンパイル時に防ぐ。
   * **3 値パラメータ・共起グループと `Nullable` コレクション：** 正規 JSON IR の `omissible`・`nullable`・`optional_group` に従い、必須の `T`（`Nullable` 入力では `Nullable<T>`）、省略可能な `Opt<T>`（未指定 / 値）、省略も明示 `NULL` 指定も可能な `Opt<Nullable<T>>`（未指定 / `NULL` / 値）、および `optional_groups` ごとの束ね構造体を生成し、ワイヤ上の `params` マップ（キー不在 vs `null_value` vs 値）へ正確に変換する。結果列およびパラメータの非 `Nullable` な `Array(T)`・`Map(K, V)` は各言語の素のコレクション型に、`LINK`・`Nullable(Struct)`・スカラーサブクエリ・`Map` 参照などで不在になりうる `Nullable(Array(T))`・`Nullable(Map(K, V))` は `Nullable` ラッパー型（`Nullable<Array<T>>` / `T[] | null`）に対応付ける（[型の正規化と変換](#型の正規化と変換)）。

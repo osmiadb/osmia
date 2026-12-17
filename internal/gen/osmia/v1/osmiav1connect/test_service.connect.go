@@ -7,7 +7,7 @@ package osmiav1connect
 import (
 	connect "connectrpc.com/connect/v2"
 	context "context"
-	v1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	v1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	sync "sync"
 )
 

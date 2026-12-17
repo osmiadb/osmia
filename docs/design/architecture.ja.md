@@ -395,7 +395,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | 対象 | 選定 | 主な理由 |
 | --- | --- | --- |
 | **サーバー・CLI・検査基盤** | **Go 1.27**（`go.mod` の `toolchain` でパッチ版まで固定。`CGO_ENABLED=0`） | サーバーと CLI を 1 つの静的バイナリにまとめやすい（[起動と設定](operations.ja.md#起動と設定)）。単一ポートでの gRPC / Connect 多重化、Pure Go のソート済み KV、Raft、AWS SDK の基盤が揃っている。標準ライブラリに `encoding/json/jsontext`、`uuid`、`log/slog`、`http.Protocols`（`h2c`）、`testing/synctest`、`unicode` があり、外部依存を抑えられる |
-| **最初の公式 SDK** | **Go**（`sdk/go`） | サーバーとツールチェーンを共有でき、検証ハーネスへそのまま組み込める |
+| **最初の公式 SDK** | **Go**（別リポジトリ `osmiadb/osmia-go`、`package osmia`） | すべての言語の公式 SDK を `osmiadb/osmia-<言語>` の専用リポジトリに分離し、サーバー側の検証基盤が特定の SDK に依存しない構造にする。公開境界（`proto/osmia/v1`、`osmia-spec.json`、`osmia query check --format json`、`spec/sdk-contract/`）だけで完結することを最初の Go SDK から実証する |
 
 * Unicode のデータの版は、Go の版で決まる（`unicode.Version`）。そのため、Go の版を上げることは、組み込みのデータの版を変えることとして扱う（[組み込みのデータ](operations.ja.md#組み込みのデータ)）。Go の版は、リリースのときだけ上げる。
 
@@ -468,7 +468,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
   * CLI・設定：`github.com/spf13/cobra`、`github.com/pelletier/go-toml/v2`（`DisallowUnknownFields`）＋自前設定ローダー、`github.com/reeflective/readline`、`github.com/mattn/go-runewidth`。
 * **依存の管理：** すべての依存のライセンスを許可の一覧と照合する。リリースのときに、SBOM を作ってバイナリに添える。
   * ワークフローは、リポジトリの外の action を、コミットのハッシュで指定し、同じ行のコメントにタグを書く。タグは、action の持ち主が別のコードへ動かせるためである。動いたコードは、ワークフローの権限で動く。`tools/pincheck` が、ハッシュのない指定を拒む。
-  * `govulncheck` を使い、リポジトリの各モジュールの依存を、既知の脆弱性の一覧と照合する。依存の版は、ワークスペースではなく、各モジュールの `go.mod` から読む。利用者は、その版でモジュールをビルドするためである。
+  * `govulncheck` を使い、`go.mod` の依存を既知の脆弱性の一覧と照合する。
 
 ### テストでの差し替えと検査基盤
 
@@ -482,7 +482,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
   * ディスクのバイト列を読む復号の対象は、次の 2 つの性質を確かめる。1 つ目は、受け付けたバイト列を符号化し直すと、同じバイト列になることである。この版が読み飛ばす拡張の部分を持つ入力は、1 つ目の性質から除く。2 つ目は、復号が割り当てるメモリが、入力の 1 バイトあたりの上限に収まることである。
     * 理由：ディスクのバイト列は、壊れることがある。入力の中の長さで割り当てる復号は、数バイトの破損から、すべてのメモリを使い切る。そのときプロセスは、`data_corrupted` で止まる代わりに、メモリ不足で落ちる。1 つの値に 2 つのバイト列を受け付ける復号は、同じ内容を持つ 2 つのストアのバイト列を、違うものにする。
 * **検査ツールと外部基準：** 文書の検査は Go と `github.com/yuin/goldmark` で実装する。独立したテスト用基準として、10 進数には Go 標準 `math/big.Rat`、JSON には公開テスト集を使う。Unicode には、`unicode.Version` と同じ版の Unicode Character Database のファイル（`test/testdata/ucd/`）を使う。タイムゾーンには、`internal/tzdata/` に同梱したデータの元ファイルを使う。
-* **SDK の契約テスト：** `spec/sdk-contract/` には、言語に依存しない形（入力、サーバーの応答、期待する SDK の振る舞い）でケースを置く。Go の実行器は `test/sdkcontract/` に置く。2 つ目以降の言語の SDK は、同じケースを自分の言語の実行器で流す。
+* **SDK の契約テスト：** `spec/sdk-contract/` には、言語に依存しない形（入力、サーバーの応答、期待する SDK の振る舞い）でケースを置き、リリースの仕様バンドル（`osmia-spec.json`、`proto/osmia/v1`、および代役サーバーのバイナリ）として配布する。各言語の公式 SDK リポジトリ（`osmiadb/osmia-go` など）は、同じケースを自分の言語の実行器で流す。
 
 ### 定義ファイル
 
@@ -494,7 +494,6 @@ defs/<一覧>.txtpb                 # データ（項目の並び）
         │
         └─ tools/defgen（読み込み → 検証 → 生成）
               ├──▶ サーバーの Go のコード（internal/…/zz_generated.go）
-              ├──▶ 公式 SDK のコード（api/go/…/zz_generated.go。他の言語の SDK も同じ）
               └──▶ リリース添え付けデータ（-export：osmia-sql.tmLanguage.json / osmia-spec.json）
 ```
 
@@ -508,7 +507,7 @@ defs/<一覧>.txtpb                 # データ（項目の並び）
   * 一覧のメッセージは、退役した名前のフィールド（`repeated string retired`）を持つ。退役した名前とは、一覧から消した項目が持っていた名前である。終了コードの一覧では、名前の代わりに、10 進数の終了コードを書く。一覧から項目を消すときは、その名前を、このフィールドに移す。`tools/defgen` は、退役した名前を持つ項目を拒む。
     * 理由：消した名前を別の意味で使い直すと、古いクライアント、アラート、ダッシュボードが、新しい項目を古い意味で読む。道具から見ると、使い直した名前は新しい名前なので、他の検査は通る。名前を持つ定義ファイルに退役した名前も置き、生成のときに拒めば、この誤りは通らない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
   * 生成したコードは、リポジトリに入れる。`go build` だけでビルドできるようにするためである。生成し直した結果に差分がないことを確かめる。
-* **公式 SDK：** 公式 SDK が使う一覧（`reason`、gRPC コードとの対応、やり直しの分類、`metadata` の項目）は、SDK 用のコードにも生成する。Go の SDK には `api/go` に生成する。他の言語の SDK を作るときは、`tools/defgen` に、その言語の出力を足す。どの SDK も、やり直しの判断を、生成したコードだけで行い、手で分岐を書かない。
+* **公式 SDK：** 公式 SDK が使う一覧（`reason`、gRPC コードとの対応、やり直しの分類、コード単独フォールバック規則、`metadata` の項目）と公開 `osmia.v1` の定義は、`tools/defgen -export` が出力する言語中立の `osmia-spec.json` と `proto/osmia/v1` を介して各言語の公式 SDK リポジトリ（`osmiadb/osmia-<言語>`）へ渡す。サーバーリポジトリの `tools/defgen` に言語別の SDK コード出力は持たず、各 SDK リポジトリ側で `osmia-spec.json` からコードを生成する。どの SDK も、やり直しの判断を、生成したコードだけで行い、手で分岐を書かない。
 * **外部ドキュメント・エディタ用の書き出し：** `tools/defgen -export <dir>` は、同じ検証を通した定義ファイルと公開 `osmia.v1` の定義から、SQL の TextMate 文法（`osmia-sql.tmLanguage.json`。Shiki やエディタの構文ハイライト用）と、テスト専用の一覧・サービスおよび `retired` を除いた仕様一覧の JSON（`osmia-spec.json`）を指定ディレクトリへ書き出す。これらはリポジトリにはコミットせず、リリースの成果物に添える（`tools/defgen -check` で生成できることを確かめる）。
 * **定義にない項目を出せない構造：** 生成した Go のコードは、項目を、外のパッケージから値を作れない型で持つ。外のパッケージが作れるのはゼロ値だけであり、ゼロ値はどの関数も受け付けない。
   * `event` は、項目ごとに生成した関数でだけログに書ける。関数の引数は、その `event` のフィールドだけである。
@@ -524,17 +523,14 @@ defs/<一覧>.txtpb                 # データ（項目の並び）
 ### ディレクトリ構成
 
 ```text
-osmiadb/
-├── go.mod                          # サーバー・CLI・検査基盤のモジュール
-├── go.work                         # 開発用。本体・api/go・sdk/go の 3 モジュールを束ねる
-├── buf.yaml / buf.gen.yaml         # Protobuf 定義の管理とコード生成（公開 API は api/go、内部用は internal/gen）
+osmia/
+├── go.mod                          # 単一 Go モジュール（サーバー・CLI・検査基盤）
+├── buf.yaml / buf.gen.yaml         # Protobuf 定義の管理とコード生成（出力はすべて internal/gen）
 ├── .golangci.yml                   # 静的解析ルール（depguard / forbidigo / errcheck / exhaustive）
 ├── .github/CODEOWNERS              # defs/ と proto/ の変更にメンテナーのレビューを必須にする
-├── Makefile                        # ビルド・検査・完了判定コマンドの窓口
 ├── docs/                           # 設計書（仕様の正本。一覧の正本は defs/ と proto/）
 ├── defs/                           # 定義ファイルのデータ（一覧ごとの .txtpb）
 ├── proto/                          # 公開 osmia/v1・定義 osmia/defs/v1・内部永続化 internal/v1
-├── api/go/                         # 公開 osmia.v1 と、SDK が使う一覧の生成コード（独立 go.mod）
 ├── cmd/osmia/                      # 単一バイナリ entrypoint（サーバー / CLI）
 ├── internal/
 │   ├── format/                     # 別の版のバイナリが読む永続バイト列（logentry / keyspace / shardmap）
@@ -552,15 +548,13 @@ osmiadb/
 │   ├── dberr/ logging/ metrics/    # 構造化エラー・監査/イベントログ・独自 Prometheus Registry
 │   ├── tzdata/ version/            # 同梱タイムゾーンデータ・ビルド版と機能水準
 │   ├── testkit/                    # テスト基盤（sim の決定論的な模擬を含む）と osmiatest 制御口（testport）
-│   └── gen/                        # buf・defgen の生成コード（internalv1 / defs）
-├── sdk/go/                         # 公式 Go SDK（独立 go.mod、package osmiadb、driver/）
-├── spec/                           # 検証の基準データ
+│   └── gen/                        # buf・defgen の生成コード（osmia/v1 / internalv1 / defs）
+├── spec/                           # 検証の基準データ（SDK 契約テスト spec/sdk-contract/ を含む）
 ├── tools/                          # コード生成と静的検査コマンド群
 └── test/                           # conformance / boundary / harness / recovery 等
 ```
 
-* 公開 `osmia.v1` の生成コードは、`api/go` の 1 か所だけに置く。サーバーと `sdk/go` は、どちらも `api/go` に依存する。同じ proto の型を 2 か所に生成すると、両方を読み込むプロセス（検証ハーネスなど）で、型の登録が衝突して起動に失敗するためである。
-* `sdk/go` は独立した `go.mod` とし、利用者のアプリへサーバー側の依存を引き込まない。開発中は `go.work` と各 `go.mod` のローカル `replace` で 3 つのモジュールを束ね、1 つの変更の中でモジュールをまたぐ修正と `GOWORK=off` の依存検査を両立する。リリースでは、リリース用のコミットで各 `go.mod` のローカル `replace` を外して 3 つのモジュールを同じ版（`vX.Y.Z`、`api/go/vX.Y.Z`、`sdk/go/vX.Y.Z`）にそろえ、そのコミットに 3 つのタグを付ける。リリースの直後のコミットでローカル `replace` を戻す。
+* リポジトリ全体は単一の `go.mod`（`github.com/osmiadb/osmia`）で構成し、`osmia.v1` を含む Protobuf 生成コードもすべて `internal/gen` の下に置く。公式 SDK は Go（`osmiadb/osmia-go`）を含めすべて言語ごとの専用リポジトリに分離し、サーバーリポジトリから SDK への依存も、外部アプリからサーバーモジュールへの Go パッケージ依存も持たない。
 * `internal/` のディレクトリは、パッケージか、パッケージをまとめるだけのディレクトリである。子の名前だけでは、何を共有するのかが分からないときに、子をまとめるディレクトリを作る。まとめるだけのディレクトリには、Go のファイルを置かない。よく知られた名前（`server`、`logging` など）は、`internal/` の直下に置く。
 * `format` は、別の版のバイナリが読む、または書いたバイト列の定義をまとめる。WAL のエントリ（`format/logentry`）、KV Store のキー（`format/keyspace`）、シャード配置表（`format/shardmap`）である。`format` の下を変えるときは、互換性を確かめる。
 * パッケージ間の依存境界の規則は、文書とコードの両方に一覧を持たず、[`tools/archcheck`](../../tools/archcheck) の型付きルールと単体テストを正本として通常のビルドと `osmiatest` のビルドの両方で検査する。

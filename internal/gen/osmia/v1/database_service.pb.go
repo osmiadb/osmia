@@ -3210,8 +3210,8 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\bStartJob\x12\x19.osmia.v1.StartJobRequest\x1a\x1a.osmia.v1.StartJobResponse\x12G\n" +
 	"\n" +
 	"ControlJob\x12\x1b.osmia.v1.ControlJobRequest\x1a\x1c.osmia.v1.ControlJobResponse\x12P\n" +
-	"\rGetServerInfo\x12\x1e.osmia.v1.GetServerInfoRequest\x1a\x1f.osmia.v1.GetServerInfoResponseB\x97\x01\n" +
-	"\fcom.osmia.v1B\x14DatabaseServiceProtoP\x01Z0github.com/osmiadb/osmia/api/go/osmia/v1;osmiav1\xa2\x02\x03OXX\xaa\x02\bOsmia.V1\xca\x02\bOsmia\\V1\xe2\x02\x14Osmia\\V1\\GPBMetadata\xea\x02\tOsmia::V1b\x06proto3"
+	"\rGetServerInfo\x12\x1e.osmia.v1.GetServerInfoRequest\x1a\x1f.osmia.v1.GetServerInfoResponseB\x9d\x01\n" +
+	"\fcom.osmia.v1B\x14DatabaseServiceProtoP\x01Z6github.com/osmiadb/osmia/internal/gen/osmia/v1;osmiav1\xa2\x02\x03OXX\xaa\x02\bOsmia.V1\xca\x02\bOsmia\\V1\xe2\x02\x14Osmia\\V1\\GPBMetadata\xea\x02\tOsmia::V1b\x06proto3"
 
 var (
 	file_osmia_v1_database_service_proto_rawDescOnce sync.Once

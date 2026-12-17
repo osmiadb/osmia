@@ -86,6 +86,11 @@ type enumExport struct {
 	Values      []enumValueExport `json:"values"`
 }
 
+type codeFallbackExport struct {
+	Code  string `json:"code"`
+	Retry string `json:"retry"`
+}
+
 type enumValueExport struct {
 	Name   string `json:"name"`
 	Number int32  `json:"number"`
@@ -219,6 +224,18 @@ func buildSpecJSON(root fs.FS, lists map[string]source, files *protoregistry.Fil
 		var val any
 		if err := json.Unmarshal(rawBytes, &val); err != nil {
 			return nil, fmt.Errorf("%s: decode json: %w", p, err)
+		}
+		if r, ok := lists[p].(*reasons); ok {
+			m, ok := val.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s: decoded json is %T, want object", p, val)
+			}
+			fbs := make([]codeFallbackExport, 0, len(r.fallbacks))
+			for _, fb := range r.fallbacks {
+				fbs = append(fbs, codeFallbackExport{Code: fb.code, Retry: fb.retry.name})
+			}
+			m["code_fallbacks"] = fbs
+			m["other_code_fallback"] = r.fallbackOther.name
 		}
 		name := strings.TrimSuffix(path.Base(p), ".txtpb")
 		exportedLists[name] = val

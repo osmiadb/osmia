@@ -360,6 +360,17 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 			t.Errorf("%s is missing list %q", specJSONFile, name)
 		}
 	}
+	reasonsMap, ok := spec.Lists["reasons"].(map[string]any)
+	if !ok {
+		t.Fatalf("lists.reasons = %T, want map[string]any", spec.Lists["reasons"])
+	}
+	if gotOther, _ := reasonsMap["other_code_fallback"].(string); gotOther != otherCodeFallback {
+		t.Errorf("lists.reasons.other_code_fallback = %q, want %q", gotOther, otherCodeFallback)
+	}
+	fbs, _ := reasonsMap["code_fallbacks"].([]any)
+	if len(fbs) != len(codeFallbacks) {
+		t.Errorf("len(lists.reasons.code_fallbacks) = %d, want %d", len(fbs), len(codeFallbacks))
+	}
 
 	if spec.API.Package != "osmia.v1" {
 		t.Errorf("api.package = %q, want %q", spec.API.Package, "osmia.v1")

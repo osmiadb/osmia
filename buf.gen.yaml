@@ -1,19 +1,17 @@
 version: v2
 managed:
   enabled: true
-  # osmia.v1 is the public API, so it gets a Go package in api/go. The
-  # schemas of the definition files are not public, so they get a Go package
-  # in internal/gen. google/type/date.proto keeps its own go_package, so the
-  # Go code uses the package of google.golang.org/genproto.
+  # Every Protobuf package generates Go code under internal/gen. google/type/date.proto
+  # keeps its own go_package, so the Go code uses the package of
+  # google.golang.org/genproto.
   #
-  # The internal encoding of the data on the disk is not public either. Its
-  # Go package is internal/gen/internalv1 and not internal/gen/internal/v1,
-  # because Go lets only the code under internal/gen import a package under
-  # internal/gen/internal.
+  # The Go package of internal/v1 is internal/gen/internalv1 and not
+  # internal/gen/internal/v1, because Go lets only the code under internal/gen
+  # import a package under internal/gen/internal.
   override:
     - file_option: go_package_prefix
       path: osmia/v1
-      value: github.com/osmiadb/osmia/api/go
+      value: github.com/osmiadb/osmia/internal/gen
     - file_option: go_package_prefix
       path: osmia/defs/v1
       value: github.com/osmiadb/osmia/internal/gen

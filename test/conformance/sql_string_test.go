@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // lower and upper map each character on its own, char_length counts the

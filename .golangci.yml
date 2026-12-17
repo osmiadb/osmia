@@ -68,7 +68,6 @@ linters:
           files:
             - "$all"
             - "!**/internal/gen/**"
-            - "!**/api/go/**"
             - "!**/internal/format/keyspace/bitmap/roaring.go"
             - "!**/internal/adjudicator/bitmaps.go"
             - "!**/internal/adjudicator/history.go"
@@ -173,7 +172,7 @@ linters:
           - forbidigo
         text: (build an error of the server with dberr\.New|write a log line with internal/logging)
       # Generated protobuf packages use unsafe pointer operations internally.
-      - path: ^(internal/gen|api/go)/
+      - path: ^internal/gen/
         linters:
           - forbidigo
         text: inspect type layout only

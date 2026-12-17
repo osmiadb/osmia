@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // pageIDs returns the ids of the rows of sql with the parameters params, a

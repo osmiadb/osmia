@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // A request of a feature that the server does not build fails with

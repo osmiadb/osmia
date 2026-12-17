@@ -1,24 +1,40 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"testing"
+
+	"google.golang.org/protobuf/reflect/protoregistry"
+)
 
 const reasonsSchemaFile = "proto/osmia/defs/v1/reasons.proto"
 
 func TestChangeInTheListOfErrors(t *testing.T) {
 	t.Parallel()
 	dir := generatedTree(t)
+	before, err := exportOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
+		files, _ := schemasOf(t, dir)
+		return files, nil
+	})
+	if err != nil {
+		t.Fatalf("exportOutputs before edit: %v", err)
+	}
 	replace(t, dir, reasonsPath, "retry: RETRY_IF_IDEMPOTENCY_KEY", "retry: RETRY_NEVER")
-	code, out := check(t, dir)
-	want := "defgen: api/go/reasons/zz_generated.go differs from a fresh generation\n" +
-		"defgen: run \"go run ./tools/defgen\" to regenerate the outputs\n"
-	if code != exitFailure || out != want {
-		t.Errorf("the check gave the exit code %d:\n%s\nwant:\n%s", code, out, want)
+	after, err := exportOutputs(os.DirFS(dir), func() (*protoregistry.Files, error) {
+		files, _ := schemasOf(t, dir)
+		return files, nil
+	})
+	if err != nil {
+		t.Fatalf("exportOutputs after retry edit: %v", err)
+	}
+	if bytes.Equal(before[specJSONFile], after[specJSONFile]) {
+		t.Errorf("%s did not change after a retry change in %s", specJSONFile, reasonsPath)
 	}
 
 	replace(t, dir, reasonsPath, "code: ABORTED", "code: UNAVAILABLE")
-	code, out = check(t, dir)
-	want = "defgen: api/go/reasons/zz_generated.go differs from a fresh generation\n" +
-		"defgen: internal/gen/defs/reasons/zz_generated.go differs from a fresh generation\n" +
+	code, out := check(t, dir)
+	want := "defgen: internal/gen/defs/reasons/zz_generated.go differs from a fresh generation\n" +
 		"defgen: run \"go run ./tools/defgen\" to regenerate the outputs\n"
 	if code != exitFailure || out != want {
 		t.Errorf("the check gave the exit code %d:\n%s\nwant:\n%s", code, out, want)
@@ -83,13 +99,8 @@ func TestRejectsABrokenListOfErrors(t *testing.T) {
 		},
 		{
 			name: "a reason that gives an identifier of the Go code",
-			edit: edit(reasonsPath, `name: "DIVISION_BY_ZERO"`, `name: "LOOKUP"`),
-			want: "defs/reasons.txtpb: the reason LOOKUP gives the Go identifier Lookup, which the Go code of the list also gives",
-		},
-		{
-			name: "a reason that gives the identifier of a value of Retry",
-			edit: edit(reasonsPath, `name: "DIVISION_BY_ZERO"`, `name: "RETRY_NEVER"`),
-			want: "defs/reasons.txtpb: the reason RETRY_NEVER gives the Go identifier RetryNever, which the value RETRY_NEVER also gives",
+			edit: edit(reasonsPath, `name: "DIVISION_BY_ZERO"`, `name: "ERROR"`),
+			want: "defs/reasons.txtpb: the reason ERROR gives the Go identifier Error, which the Go code of the list also gives",
 		},
 		{
 			name: "a reason that gives the identifier of an error with no reason",

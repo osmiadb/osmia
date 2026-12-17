@@ -6,7 +6,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // A term of WHERE that compares a column of the primary key with an

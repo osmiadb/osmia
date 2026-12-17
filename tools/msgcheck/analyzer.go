@@ -43,7 +43,7 @@ const (
 	keyspacePkg      = "github.com/osmiadb/osmia/internal/format/keyspace"
 	logentryPkg      = "github.com/osmiadb/osmia/internal/format/logentry"
 	commitrequestPkg = "github.com/osmiadb/osmia/internal/commitrequest"
-	apiV1Pkg         = "github.com/osmiadb/osmia/api/go/osmia/v1"
+	apiV1Pkg         = "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // paramReq encodes the sink requirements placed on a formal parameter or

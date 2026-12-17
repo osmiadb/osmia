@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // A parameter has a name: $<name>. The params of a request map each name,

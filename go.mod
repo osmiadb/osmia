@@ -98,7 +98,6 @@ require (
 	github.com/bufbuild/protocompile v0.14.2-0.20261013160345-b79bfe2f85df
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/klauspost/compress v1.20.5
-	github.com/osmiadb/osmia/api/go v0.0.0
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -115,5 +114,3 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261118221215-c8830f628b3f
 	google.golang.org/protobuf v1.36.12
 )
-
-replace github.com/osmiadb/osmia/api/go => ./api/go

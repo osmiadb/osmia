@@ -1,7 +1,7 @@
 name: codeql
 
-# codeql runs GitHub CodeQL static security analysis over every Go module of
-# the workspace. Results appear under Code scanning in the Security tab. No
+# codeql runs GitHub CodeQL static security analysis over every Go package of
+# the module. Results appear under Code scanning in the Security tab. No
 # pull request waits for this workflow to merge.
 on:
   push:
@@ -43,8 +43,8 @@ jobs:
         with:
           languages: go
           build-mode: manual
-      - name: Build every Go module of the workspace
-        run: go build ./... ./api/go/... ./sdk/go/...
+      - name: Build every package of the module
+        run: go build ./...
         env:
           CGO_ENABLED: "0"
       - name: Run CodeQL analysis

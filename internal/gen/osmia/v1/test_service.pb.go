@@ -409,8 +409,8 @@ const file_osmia_v1_test_service_proto_rawDesc = "" +
 	"\fAdvanceClock\x12\x1d.osmia.v1.AdvanceClockRequest\x1a\x1e.osmia.v1.AdvanceClockResponse\x12J\n" +
 	"\vFreezeClock\x12\x1c.osmia.v1.FreezeClockRequest\x1a\x1d.osmia.v1.FreezeClockResponse\x12P\n" +
 	"\rUnfreezeClock\x12\x1e.osmia.v1.UnfreezeClockRequest\x1a\x1f.osmia.v1.UnfreezeClockResponse\x12A\n" +
-	"\bGetClock\x12\x19.osmia.v1.GetClockRequest\x1a\x1a.osmia.v1.GetClockResponseB\x93\x01\n" +
-	"\fcom.osmia.v1B\x10TestServiceProtoP\x01Z0github.com/osmiadb/osmia/api/go/osmia/v1;osmiav1\xa2\x02\x03OXX\xaa\x02\bOsmia.V1\xca\x02\bOsmia\\V1\xe2\x02\x14Osmia\\V1\\GPBMetadata\xea\x02\tOsmia::V1b\x06proto3"
+	"\bGetClock\x12\x19.osmia.v1.GetClockRequest\x1a\x1a.osmia.v1.GetClockResponseB\x99\x01\n" +
+	"\fcom.osmia.v1B\x10TestServiceProtoP\x01Z6github.com/osmiadb/osmia/internal/gen/osmia/v1;osmiav1\xa2\x02\x03OXX\xaa\x02\bOsmia.V1\xca\x02\bOsmia\\V1\xe2\x02\x14Osmia\\V1\\GPBMetadata\xea\x02\tOsmia::V1b\x06proto3"
 
 var (
 	file_osmia_v1_test_service_proto_rawDescOnce sync.Once

@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )

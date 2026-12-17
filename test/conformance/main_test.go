@@ -150,8 +150,7 @@ func osmiaSources() ([]string, error) {
 			out = append(out, path)
 		}
 	}
-	// The directory of each package of the modules of the repository, and
-	// the go.mod file of its module.
+	// The directory of each package of the module, and the go.mod file.
 	const format = `{{with .Module}}{{if .Main}}{{$.Dir}}{{"\n"}}{{.GoMod}}{{end}}{{end}}`
 	for _, tags := range []string{"", testBuildTag} {
 		lines, err := goOutput("list", "-deps", "-tags", tags, "-f", format, osmiaPackage)
@@ -165,28 +164,15 @@ func osmiaSources() ([]string, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("go list names no package of the repository that %s imports", osmiaPackage)
 	}
-	// The file of the workspace, and the files with checksums: one next to
-	// the file of the workspace, and one next to each go.mod file. A file
-	// with checksums exists only when the workspace or the module needs a
-	// package from another repository.
-	work, err := goOutput("env", "GOWORK")
-	if err != nil {
-		return nil, err
-	}
+	// The checksum file next to go.mod, when the module uses packages from
+	// other repositories.
 	var more []string
-	for _, path := range work {
-		more = append(more, path, path+".sum")
-	}
 	for _, path := range out {
 		if dir, ok := strings.CutSuffix(path, "go.mod"); ok {
 			more = append(more, dir+"go.sum")
 		}
 	}
 	for _, path := range more {
-		// GOWORK is "off", and not a path, when the workspace is off.
-		if !filepath.IsAbs(path) {
-			continue
-		}
 		if _, err := os.Stat(path); err == nil {
 			add(path)
 		} else if !errors.Is(err, fs.ErrNotExist) {

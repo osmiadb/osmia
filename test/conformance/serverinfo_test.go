@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"golang.org/x/mod/module"
+	modzip "golang.org/x/mod/zip"
 )
 
 // The tests in this file check GetServerInfo: the version of the build and
@@ -90,9 +93,9 @@ func buildWithVersion(t *testing.T, out, v string) {
 	}
 }
 
-// installReleaseModule synthesizes a release module proxy without local
-// replace directives for version v, installs cmd/osmia@v<v> offline with
-// "go install", and returns the installed binary path.
+// installReleaseModule synthesizes a release module proxy for version v from
+// the repository root, installs cmd/osmia@v<v> offline with "go install", and
+// returns the installed binary path.
 func installReleaseModule(t *testing.T, v string) string {
 	t.Helper()
 	dependOnSources(t)
@@ -103,10 +106,36 @@ func installReleaseModule(t *testing.T, v string) string {
 	}
 	tag := "v" + v
 	proxyDir := filepath.Join(t.TempDir(), "proxy")
-	prep := exec.Command("go", "run", "./tools/modrelease", "-dir", repoRoot, "-proxy", proxyDir, "-version", tag)
-	prep.Dir = repoRoot
-	if output, err := prep.CombinedOutput(); err != nil {
-		t.Fatalf("build release module proxy for %s: %v\n%s", tag, err, output)
+	const modPath = "github.com/osmiadb/osmia"
+	vDir := filepath.Join(proxyDir, filepath.FromSlash(modPath), "@v")
+	if err := os.MkdirAll(vDir, 0o755); err != nil {
+		t.Fatalf("create module proxy dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vDir, "list"), []byte(tag+"\n"), 0o644); err != nil {
+		t.Fatalf("write @v/list: %v", err)
+	}
+	infoJSON := `{"Version":"` + tag + `","Time":"2026-01-01T00:00:00Z"}` + "\n"
+	if err := os.WriteFile(filepath.Join(vDir, tag+".info"), []byte(infoJSON), 0o644); err != nil {
+		t.Fatalf("write %s.info: %v", tag, err)
+	}
+	goModBytes, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vDir, tag+".mod"), goModBytes, 0o644); err != nil {
+		t.Fatalf("write %s.mod: %v", tag, err)
+	}
+	zf, err := os.Create(filepath.Join(vDir, tag+".zip"))
+	if err != nil {
+		t.Fatalf("create %s.zip: %v", tag, err)
+	}
+	zipErr := modzip.CreateFromDir(zf, module.Version{Path: modPath, Version: tag}, repoRoot)
+	closeErr := zf.Close()
+	if zipErr != nil {
+		t.Fatalf("pack %s.zip: %v", tag, zipErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close %s.zip: %v", tag, closeErr)
 	}
 
 	modCacheLines, err := goOutput("env", "GOMODCACHE")
@@ -118,7 +147,6 @@ func installReleaseModule(t *testing.T, v string) string {
 	cmd := exec.Command("go", "install", osmiaPackage+"@"+tag)
 	cmd.Dir = t.TempDir()
 	cmd.Env = append(os.Environ(),
-		"GOWORK=off",
 		"CGO_ENABLED=0",
 		"GOFLAGS=-modcacherw",
 		"GOMODCACHE="+filepath.Join(t.TempDir(), "modcache"),

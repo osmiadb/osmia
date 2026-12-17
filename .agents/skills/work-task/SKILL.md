@@ -55,7 +55,7 @@ Check each axis that applies to this slice:
   * `go run ./tools/doccheck && go run ./tools/doccheck -sql`
   * `go run ./tools/archcheck`
   * `go run ./tools/detcheck ./internal/... ./cmd/...` (default and `GOFLAGS=-tags=osmiatest`)
-  * `go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...` (default and `GOFLAGS=-tags=osmiatest`)
+  * `go run ./tools/testcheck ./...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go run ./tools/msgcheck ./...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go test -count=2 -shuffle=on` on affected packages, plus the relevant `test/conformance` and `test/harness` suites.
   * `go test -count=1 ./tools/...` (default and `-tags osmiatest`) when the change touches `tools/`, `defs/`, or the documents.

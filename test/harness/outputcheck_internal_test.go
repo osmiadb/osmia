@@ -7,7 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/test/harness/history"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // stepResultOf keeps the RowErrors and the input rows of the returned rows

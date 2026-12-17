@@ -11,7 +11,7 @@
 | 待ち受けアドレスの既定値 | `127.0.0.1:7600` |
 | 環境変数の接頭辞 | `OSMIA_`（例：`--data-dir` は `OSMIA_DATA_DIR`） |
 | gRPC のパッケージ | `osmia.v1` |
-| 公式 SDK とリポジトリの名前 | `osmiadb` |
+| 公式 SDK のリポジトリとパッケージ名 | リポジトリ `osmiadb/osmia-<言語>`（Go は `osmiadb/osmia-go` の `package osmia`、npm・PyPI 等のレジストリ名は `osmiadb`） |
 
 * 引数なしで実行すると、サーバーとして起動する。CLI の操作は、`osmia sql` や `osmia restore` のようにサブコマンドで行う。
 * サーバーと CLI は 1 つのバイナリ `osmia` にまとめる。データディレクトリを直接操作するサブコマンド（`restore`、`clone`、`status`、`upgrade-check`、`create-admin-token`）はストレージエンジンを必要とし、バイナリを分けると利用者が使い分けを覚える負担が増えるためである。

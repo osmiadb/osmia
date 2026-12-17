@@ -1,6 +1,6 @@
 name: vuln
 
-# The vuln run checks the dependencies of every workspace module for known
+# The vuln run checks the dependencies of the module for known
 # vulnerabilities once a day. The checks of ci.yml run govulncheck only on pull
 # requests and merge-queue runs. This workflow catches vulnerabilities published
 # between changes. No pull request waits for it.
@@ -39,34 +39,23 @@ jobs:
         with:
           kind: static
           save: "false"
-      # govulncheck reads the versions of the dependencies from the go.mod of
-      # each module of the workspace, without the workspace: a user of a
-      # module builds it with those versions.
-      - name: Check the dependencies of each module for known vulnerabilities
+      # govulncheck reads the versions of the dependencies from go.mod: a
+      # user of the module builds it with those versions.
+      - name: Check the dependencies of the module for known vulnerabilities
         env:
           GOVULNCHECK: v1.10.0
         run: |
-          proxy="$RUNNER_TEMP/modproxy"
-          go run ./tools/modrelease -proxy "$proxy"
-          if [ -d "$proxy" ] && [ -n "$(ls -A "$proxy")" ]; then
-            export GOPROXY="file://$proxy,$(go env GOPROXY)"
-            export GONOSUMDB="github.com/osmiadb/osmia,github.com/osmiadb/osmia/*"
-          fi
           output="$RUNNER_TEMP/vuln.txt"
           failed="$RUNNER_TEMP/failed-vuln.tsv"
           : > "$output"
           : > "$failed"
           status=0
-          for module in $(go list -m -f '{{.Dir}}'); do
-            modpath=$(GOWORK=off go list -C "$module" -m -f '{{.Path}}')
-            echo "::group::module $modpath ($module)"
-            printf 'module %s\n' "$modpath" | tee -a "$output"
-            if ! GOWORK=off go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK" -C "$module" ./... 2>&1 | tee -a "$output"; then
-              status=1
-              printf '%s\n' "$modpath" >> "$failed"
-            fi
-            echo "::endgroup::"
-          done
+          modpath=$(go list -m -f '{{.Path}}')
+          printf 'module %s\n' "$modpath" | tee -a "$output"
+          if ! go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK" ./... 2>&1 | tee -a "$output"; then
+            status=1
+            printf '%s\n' "$modpath" >> "$failed"
+          fi
           exit "$status"
       - name: Show what failed
         if: failure()

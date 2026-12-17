@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 )
 
 // The tests in this file check the runner itself: the build of osmia, the
@@ -54,16 +54,15 @@ func TestRunnerBuildsOsmia(t *testing.T) {
 }
 
 // TestRunnerListsTheSourcesOfOsmia checks that the sources hold the
-// directories of packages that osmia imports, in the main module and in the
-// module of the public API, and the files that give the versions of the other
-// packages.
+// directories of packages that osmia imports and the files that give the
+// versions of external modules.
 func TestRunnerListsTheSourcesOfOsmia(t *testing.T) {
 	parallel(t)
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"cmd/osmia", "internal/server", "internal/testkit/testport", "api/go/osmia/v1", "go.mod", "go.sum", "api/go/go.mod", "go.work"} {
+	for _, name := range []string{"cmd/osmia", "internal/server", "internal/testkit/testport", "internal/gen/osmia/v1", "go.mod", "go.sum"} {
 		if path := filepath.Join(root, filepath.FromSlash(name)); !slices.Contains(sources, path) {
 			t.Errorf("the sources of osmia do not hold %s: %q", path, sources)
 		}

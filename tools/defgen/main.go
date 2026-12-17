@@ -19,8 +19,6 @@
 //   - For each list defs/<list>.txtpb, a Go package in internal/gen/defs/<list>.
 //   - For the list of the kinds of keys defs/keys.txtpb, also the functions
 //     that build and read the keys, in internal/format/keyspace.
-//   - For the list of errors defs/reasons.txtpb, also a Go package in
-//     api/go/reasons for the official Go SDK.
 //
 // defgen checks every source before it writes anything. When a source breaks
 // a rule, defgen writes nothing.
@@ -52,7 +50,7 @@ const (
 
 // generatedDirs are the directories that hold generated Go code. A generated
 // Go file in them that no source generates is stale.
-var generatedDirs = []string{"api/go", "internal/gen"}
+var generatedDirs = []string{"internal/gen"}
 
 // generatedRE matches the line that marks a generated Go file.
 var generatedRE = regexp.MustCompile(`^// Code generated .* DO NOT EDIT\.$`)

@@ -1,10 +1,10 @@
-// Command depcheck checks that the shipped binary and Go modules depend only
-// on approved external Go modules and import no cgo ("C").
+// Command depcheck checks that the shipped binary depends only on approved
+// external Go modules and imports no cgo ("C").
 //
-// It runs go list -deps on ./cmd/osmia, ./api/go/..., and ./sdk/go/... for
-// both the default build and the osmiatest build. Any import of "C" by a
-// non-standard package and any reachable non-standard external module outside
-// the target's sorted allowlist is reported to standard output.
+// It runs go list -deps on ./cmd/osmia for both the default build and the
+// osmiatest build. Any import of "C" by a non-standard package and any
+// reachable non-standard external module outside the target's sorted allowlist
+// is reported to standard output.
 //
 // Run it from the root of the repository:
 //
@@ -33,10 +33,8 @@ const (
 	exitViolation = 3
 )
 
-// workspaceModule is the root module path of this repository. Modules equal to
-// workspaceModule or under workspaceModule+"/" belong to this workspace and
-// are not external dependencies.
-const workspaceModule = "github.com/osmiadb/osmia"
+// rootModule is the module path of this repository.
+const rootModule = "github.com/osmiadb/osmia"
 
 // tags are the build tags that depcheck checks: the default release build and
 // the test-only build.
@@ -70,20 +68,6 @@ var targets = []Target{
 			"google.golang.org/genproto/googleapis/rpc",
 			"google.golang.org/protobuf",
 		},
-	},
-	{
-		Name:    "api/go",
-		Pattern: "./api/go/...",
-		Allowed: []string{
-			"connectrpc.com/connect/v2",
-			"google.golang.org/genproto",
-			"google.golang.org/protobuf",
-		},
-	},
-	{
-		Name:    "sdk/go",
-		Pattern: "./sdk/go/...",
-		Allowed: nil,
 	},
 }
 
@@ -178,10 +162,6 @@ func list(dir, tag, pattern string) ([]Package, error) {
 	}
 }
 
-func isWorkspaceModule(path string) bool {
-	return path == workspaceModule || strings.HasPrefix(path, workspaceModule+"/")
-}
-
 // check inspects pkgs for target and returns sorted, deduplicated findings for
 // cgo ("C") imports and unapproved external modules.
 func check(target Target, pkgs []Package) []string {
@@ -197,13 +177,10 @@ func check(target Target, pkgs []Package) []string {
 		if p.ImportPath == "C" || (!p.Standard && slices.Contains(p.Imports, "C")) {
 			add(fmt.Sprintf("%s: unapproved cgo import \"C\"", target.Name))
 		}
-		if p.Standard || p.Module == nil {
+		if p.Standard || p.Module == nil || p.Module.Path == rootModule {
 			continue
 		}
 		modPath := p.Module.Path
-		if isWorkspaceModule(modPath) {
-			continue
-		}
 		if _, ok := slices.BinarySearch(target.Allowed, modPath); !ok {
 			add(fmt.Sprintf("%s: unapproved module %s", target.Name, modPath))
 		}

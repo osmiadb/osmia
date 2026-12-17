@@ -140,7 +140,12 @@ func checkpointState(t *testing.T, dir string) (logentry.LSN, statemachine.Diges
 		for _, e := range names {
 			got = append(got, e.Name())
 		}
-		if want := []string{"columnar", "kv", "streams"}; !slices.Equal(got, want) {
+		want := []string{"columnar", "kv", "streams"}
+		if id == shardmap.MetaID {
+			// The meta shard holds only the catalog.
+			want = []string{"kv"}
+		}
+		if !slices.Equal(got, want) {
 			t.Fatalf("shard %q directory holds %v after the stop, want %v", id, got, want)
 		}
 	}

@@ -5,6 +5,7 @@ package engine
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -165,8 +166,14 @@ func deletedValuesLeave(t *testing.T) error {
 		t.Fatalf("the scan of the bytes found the marker in %q, want each data file, each value file, and the manifest", got)
 	}
 
+	// The delete waits in its memtable until the freeze. The flush stamps
+	// the value file with the time of the Write.
 	start := c.Now()
 	mustWrite(t, e, "", delRange("m"+marker, "m"+marker+"\xff"))
+	c.Advance(30 * time.Minute)
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	if ran, err := e.Step(); err != nil || !ran {
 		t.Fatalf("Step = %t, %v", ran, err)
 	}
@@ -302,4 +309,70 @@ func valueFilesBound(t *testing.T) (string, error) {
 		return "", fmt.Errorf("the rounds are too small to check the bound: %s", stats)
 	}
 	return stats, nil
+}
+
+// TestAFlushOvertakesTheCheckOfTheValuesOfARewrite runs the rewrite of a
+// value file of 8 values, 2 of them live, as the row 8 chooses it. The
+// rewrite checks the liveness of the values without the lock of the steps,
+// and a hook writes, freezes, and flushes a batch meanwhile: the flush runs
+// at once. When the batch replaces the value of a7, the rewrite looks up the
+// keys of the live values again in the state after the flush: one value is
+// live, under half of ValueSplitMin, so the rewrite dissolves it into a run
+// of level 0 after the run of the flush, and the reads keep the newer value
+// of a7. When the batch deletes the range of each key of the value file,
+// the state after the flush has no such value file, and the rewrite ends
+// with no change. The checks of the step pass (SE-3, SE-7).
+func TestAFlushOvertakesTheCheckOfTheValuesOfARewrite(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		batch   []memtable.Op
+		outcome string
+	}{
+		{"a write of a live key", []memtable.Op{set("a7", "new")}, "dissolved"},
+		{"a delete of the range of the file", []memtable.Op{delRange("a", "b")}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := mustOpen(t, options(vfs.NewMem(), valueFixed(), nil))
+			id, _, want := valueRewriteState(t, e, keysOf("a", 6)...)
+			want = bigValues(want, c.batch...)
+			if c.outcome == "" {
+				want = map[string]string{}
+			}
+			var flushed []bool
+			setHook(t, &onLiveScanned, func() {
+				mustWrite(t, e, "", c.batch...)
+				if err := e.Freeze(); err != nil {
+					t.Fatal(err)
+				}
+				ran, err := e.Step()
+				if err != nil {
+					t.Fatal(err)
+				}
+				flushed = append(flushed, ran)
+			})
+			var outcomes []string
+			setHook(t, &onValue, func(s valueStats) { outcomes = append(outcomes, s.outcome.String()) })
+			runs := len(e.current().Runs(0))
+			if err := runValueRewrite(e, id, 8); err != nil {
+				t.Fatal(err)
+			}
+			if len(flushed) != 1 || !flushed[0] {
+				t.Fatalf("the hook ran a step %d times: %v, want the flush once", len(flushed), flushed)
+			}
+			want0 := []string{}
+			if c.outcome != "" {
+				want0 = []string{c.outcome}
+			}
+			if !slices.Equal(outcomes, want0) {
+				t.Fatalf("the rewrite ended with %v, want %v", outcomes, want0)
+			}
+			if got := len(valueFilesOf(e)); got != 0 {
+				t.Fatalf("after the rewrite, the state has %d value files, want none", got)
+			}
+			if c.outcome != "" && len(e.current().Runs(0)) != runs+2 {
+				t.Fatalf("level 0 has %d runs, want the %d runs before, the run of the flush, and the run of the rewrite", len(e.current().Runs(0)), runs)
+			}
+			mustContain(t, e, want)
+		})
+	}
 }

@@ -167,8 +167,10 @@ func TestAWriteWaitsWhileAMemtableWaitsForItsFlush(t *testing.T) {
 	})
 }
 
-// TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite holds a
-// frozen memtable that waits for its flush, and writes one batch with more
+// TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite writes a
+// batch with a delete of a range, which does not freeze its memtable, and
+// freezes it. It holds that frozen memtable, which waits for its flush, and
+// writes one batch with more
 // range deletions than MemtableRangeDeletionsMax into the active memtable:
 // the batch goes in whole. The next Write waits for the flush, and goes into
 // a new memtable after the freeze at its end.
@@ -185,9 +187,15 @@ func TestAMemtableWithTheMostRangeDeletionsFreezesBeforeTheNextWrite(t *testing.
 		}
 		go o.run(e)
 		mustWrite(t, e, "r1", set("a", "1"), delRange("x", "y"))
+		if e.frozen != nil {
+			t.Fatal("the memtable with a delete of a range froze before the next freeze")
+		}
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
 		first := e.frozen
 		if first == nil {
-			t.Fatal("the memtable with a delete of a range did not freeze")
+			t.Fatal("Freeze did not freeze the memtable")
 		}
 		mustWrite(t, e, "r2", delRange("b", "c"), delRange("d", "e"), delRange("f", "g"), delRange("h", "i"), delRange("j", "k"))
 		second := e.active

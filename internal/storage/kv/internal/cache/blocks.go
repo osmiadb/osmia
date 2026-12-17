@@ -241,6 +241,27 @@ func (c *Cache) Get(key Key, read func() ([]byte, error)) (Handle, error) {
 	return Handle{c: c, slot: l.slot, gen: l.gen, data: data}, nil
 }
 
+// Peek returns the block of key without a change of the cache. On a hit, it
+// returns a copy of the block. On a miss, it calls read in the goroutine of
+// the caller, and returns the bytes that read returns. It keeps no block,
+// drops no block, moves no block between the queues, waits for no read of
+// another reader, and counts neither a hit nor a miss. The Handle holds no
+// room in the cache.
+func (c *Cache) Peek(key Key, read func() ([]byte, error)) (Handle, error) {
+	c.mu.Lock()
+	if s, ok := c.slots[key]; ok && c.entries[s].q != inGhost {
+		data := append([]byte(nil), c.entries[s].data...)
+		c.mu.Unlock()
+		return Handle{slot: noSlot, data: data}, nil
+	}
+	c.mu.Unlock()
+	data, err := read()
+	if err != nil {
+		return Handle{}, err
+	}
+	return Handle{slot: noSlot, data: data}, nil
+}
+
 // hit returns a Handle of the block in slot s.
 func (c *Cache) hit(s int32) Handle {
 	e := &c.entries[s]

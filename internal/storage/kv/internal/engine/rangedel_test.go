@@ -50,26 +50,30 @@ func onDisk(t testing.TB, fsys vfs.FS, name base.FileName) bool {
 	return true
 }
 
-func TestADeleteOfARangeIsReadAtOnceAndFreezesItsMemtable(t *testing.T) {
+// TestADeleteOfARangeIsReadAtOnceAndWaitsForTheNextFreeze writes a delete
+// of a range: a read sees it at once, and its memtable stays active, with
+// the writes after it, until Freeze.
+func TestADeleteOfARangeIsReadAtOnceAndWaitsForTheNextFreeze(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
 	mustWrite(t, e, "r1", set("a", "1"), set("b", "1"), set("c", "1"))
 	mustWrite(t, e, "r2", delRange("d", "c"))
-	if e.frozen != nil {
-		t.Fatal("a batch with a delete of an empty range froze the memtable")
-	}
 	mustWrite(t, e, "r3", delRange("b", "c"), set("x", "3"))
-	if e.frozen == nil || e.frozen.m.Last() != 3 || e.active.m.Last() != 0 {
-		t.Fatal("a batch with a delete of a range did not freeze its memtable at the end of the Write")
+	mustWrite(t, e, "r4", set("y", "4"))
+	if e.frozen != nil || e.active.m.Last() != 4 {
+		t.Fatal("a batch with a delete of a range froze its memtable")
 	}
-	mustContain(t, e, map[string]string{"a": "1", "c": "1", "x": "3"}, "b")
+	mustContain(t, e, map[string]string{"a": "1", "c": "1", "x": "3", "y": "4"}, "b")
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	mustSteps(t, e)
-	mustContain(t, e, map[string]string{"a": "1", "c": "1", "x": "3"}, "b")
-	if rec, _ := e.DurableApplied(); string(rec) != "r3" {
-		t.Fatalf("the flush made the batches up to %q durable, want r3", rec)
+	mustContain(t, e, map[string]string{"a": "1", "c": "1", "x": "3", "y": "4"}, "b")
+	if rec, _ := e.DurableApplied(); string(rec) != "r4" {
+		t.Fatalf("the flush made the batches up to %q durable, want r4", rec)
 	}
 	// The flush wrote the writes after the delete of the range, and not the
 	// write of b before it.
-	if got, want := itemsOfLevel(t, e, 0), []string{"a=1", "c=1", "x=3"}; !slices.Equal(got, want) {
+	if got, want := itemsOfLevel(t, e, 0), []string{"a=1", "c=1", "x=3", "y=4"}; !slices.Equal(got, want) {
 		t.Fatalf("the flush wrote %v, want %v", got, want)
 	}
 }
@@ -111,6 +115,9 @@ func TestTheEngineReadsTheClockOnlyAtTheOpenADeleteOfARangeAndAStep(t *testing.T
 	check("writes with no delete of a range, a freeze, and reads", 1)
 	mustWrite(t, e, "r3", delRange("c", "d"))
 	check("a write with a delete of a range", 2)
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	if n := mustSteps(t, e); n != 2 {
 		t.Fatalf("the engine ran %d steps, want the two flushes", n)
 	}
@@ -121,7 +128,10 @@ func TestTheEngineReadsTheClockOnlyAtTheOpenADeleteOfARangeAndAStep(t *testing.T
 	check("a Close with nothing to flush", 5)
 }
 
-func TestAMemtableWithADeleteOfARangeFreezesAtTheEndOfTheFlushThatWaits(t *testing.T) {
+// TestAFreezeOfAMemtableWithADeleteOfARangeRunsAtTheEndOfTheFlushThatWaits
+// freezes a memtable with a delete of a range while another memtable waits
+// for its flush: the freeze runs in the change that ends that flush.
+func TestAFreezeOfAMemtableWithADeleteOfARangeRunsAtTheEndOfTheFlushThatWaits(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
 	mustWrite(t, e, "", set("a", "1"))
 	if err := e.Freeze(); err != nil {
@@ -130,6 +140,9 @@ func TestAMemtableWithADeleteOfARangeFreezesAtTheEndOfTheFlushThatWaits(t *testi
 	waiting := e.frozen
 	mustWrite(t, e, "", delRange("a", "b"))
 	second := e.active
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	if e.frozen != waiting {
 		t.Fatal("a memtable with a delete of a range froze while another memtable waited for its flush")
 	}
@@ -193,6 +206,9 @@ func TestTheFlushAppliesTheDeletedRangeToEachSlice(t *testing.T) {
 	mustWrite(t, e, "", delRange("c", "d"))
 	c.Advance(time.Hour)
 	mustWrite(t, e, "", delRange("g", "h"), delRange("l", "o"))
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if ran, err := e.Step(); err != nil || !ran {
 			t.Fatalf("Step = %t, %v", ran, err)
@@ -267,6 +283,9 @@ func marksAfterDeletions(t *testing.T) error {
 	e := mustOpen(t, options(vfs.NewMem(), mergeFixed(), nil))
 	layout(t, e, levelSpecs{6: {{file(val("k", "6"))}}})
 	mustWrite(t, e, "", delRange("", ""), del("k"))
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	if ran, err := e.Step(); err != nil || !ran {
 		t.Fatalf("Step = %t, %v", ran, err)
 	}
@@ -436,6 +455,9 @@ func rewriteLevelZero(t *testing.T) error {
 		holes = append(holes, delRange(fmt.Sprintf("m%d", i), fmt.Sprintf("m%dx", i)))
 	}
 	mustWrite(t, e, "", holes...)
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	rewrites := 0
 	for {
 		e.mu.Lock()
@@ -485,7 +507,7 @@ func TestASnapshotFromBeforeTheFlushOfADeleteOfARangeReadsTheRange(t *testing.T)
 	before := mustView(t, e)
 	mustWrite(t, e, "", delRange("a", "c"))
 	after := mustView(t, e)
-	mustSteps(t, e)
+	mustFlush(t, e)
 	if _, ok := e.current().DataFile(name); ok {
 		t.Fatal("the data file that the range held whole is in the state after the flush")
 	}
@@ -591,8 +613,15 @@ func deletedBytesLeave(t *testing.T) error {
 		t.Fatalf("the scan of the bytes found the marker in %q, want the two data files and the manifest", got)
 	}
 
+	// The delete waits in its memtable as long as the checkpoint by time
+	// of the node lets it. The flush stamps the narrowed file with the time
+	// of the Write, so the rewrite comes RewriteStartAge after the Write.
 	start := c.Now()
 	mustWrite(t, e, "", delRange("m", "n"))
+	c.Advance(30 * time.Minute)
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
 	if ran, err := e.Step(); err != nil || !ran {
 		t.Fatalf("Step = %t, %v", ran, err)
 	}

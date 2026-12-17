@@ -201,12 +201,16 @@ func (r deletedRange) spaceAfter(full uint64) uint64 {
 	return uint64(float64(full)*r.kept + max(deleted/10, 4096))
 }
 
-// del writes the delete of r to s.
-func (r deletedRange) del(t *testing.T, s kv.Store) {
+// del writes the delete of r to s, and freezes its memtable, as the owner
+// does at its checkpoint.
+func (r deletedRange) del(t *testing.T, s kv.SteppedStore) {
 	t.Helper()
 	var b kv.Batch
 	b.DeleteRange(r.lower, r.upper)
 	write(t, s, &b)
+	if err := s.Freeze(); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
 }
 
 // count returns the number of the keys that reader reads.
@@ -222,15 +226,16 @@ func count(t *testing.T, reader kv.Reader) int {
 	return n
 }
 
-// TestContractTheSpaceOfARangeDeletionComesBackWithNoOtherCall fills several
-// files of the tables, and deletes a range of the keys. The Store flushes
-// the deletion at once, with no other write and no other call. The flush
-// takes each file that the range holds whole out of the state, so the space
-// of the range of all the keys comes back with no time. The Store rewrites
+// TestContractTheSpaceOfARangeDeletionComesBackAtTheFreeze fills several
+// files of the tables, deletes a range of the keys, and calls Freeze, as the
+// owner does at its checkpoint. The Store flushes the deletion then, with no
+// other write and no other call. The flush takes each file that the range
+// holds whole out of the state, so the space of the range of all the keys
+// comes back with no time. The Store rewrites
 // each file that the range holds in part at RewriteStartAge, so the test
 // moves the clock past it for the other ranges, through the deadlines of the
 // background work.
-func TestContractTheSpaceOfARangeDeletionComesBackWithNoOtherCall(t *testing.T) {
+func TestContractTheSpaceOfARangeDeletionComesBackAtTheFreeze(t *testing.T) {
 	for _, r := range deletedRanges {
 		t.Run(r.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -18,6 +18,11 @@ func valueDone(valueStats) {}
 // the hook of a test at a point of the switch of a flush.
 func hook(swapPoint) {}
 
+// liveScanned does nothing in the release build. In the test-only build, it
+// runs the hook of a test after the check of the liveness of the rewrite of a
+// value file, before the rewrite takes the lock of the steps again.
+func liveScanned() {}
+
 // woken does nothing in the release build. In the test-only build, it runs
 // the hook of a test when a wait ends.
 func woken() {}

@@ -25,6 +25,9 @@ type Snapshot struct {
 	mems  []*heldMem
 	state *manifest.State
 	hold  *manifest.Hold
+	// noFill makes the reads of the data files keep no block in the cache.
+	// Only the snapshots of the steps and of the checks of a step set it.
+	noFill bool
 	// closed is true after Close.
 	closed atomic.Bool
 }

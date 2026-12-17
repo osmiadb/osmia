@@ -37,13 +37,13 @@ func (e *Engine) get(s *Snapshot, key []byte) (it base.Item, ok bool, err error)
 	}
 	runs := s.state.Runs(0)
 	for i := len(runs) - 1; i >= 0; i-- {
-		if it, ok, err := e.getRun(runs[i], key); err != nil || ok {
+		if it, ok, err := e.getRun(runs[i], key, s.noFill); err != nil || ok {
 			return it, ok, err
 		}
 	}
 	for level := 1; level < manifest.NumLevels; level++ {
 		for _, r := range s.state.Runs(level) {
-			if it, ok, err := e.getRun(r, key); err != nil || ok {
+			if it, ok, err := e.getRun(r, key, s.noFill); err != nil || ok {
 				return it, ok, err
 			}
 		}
@@ -53,8 +53,9 @@ func (e *Engine) get(s *Snapshot, key []byte) (it base.Item, ok bool, err error)
 
 // getRun returns the item of key in the run r: the item of the data file of
 // the slice that holds key. ok is false when no slice holds key, or its data
-// file has no item of key.
-func (e *Engine) getRun(r *manifest.Run, key []byte) (base.Item, bool, error) {
+// file has no item of key. With noFill, it keeps no block that it reads in
+// the cache, as datafile.Reader.GetNoFill does.
+func (e *Engine) getRun(r *manifest.Run, key []byte, noFill bool) (base.Item, bool, error) {
 	s, ok := sliceOf(r, key)
 	if !ok {
 		return base.Item{}, false, nil
@@ -67,7 +68,11 @@ func (e *Engine) getRun(r *manifest.Run, key []byte) (base.Item, bool, error) {
 	if err != nil {
 		return base.Item{}, false, err
 	}
-	it, ok, err := rd.Get(key)
+	get := rd.Get
+	if noFill {
+		get = rd.GetNoFill
+	}
+	it, ok, err := get(key)
 	if err != nil || !ok {
 		return base.Item{}, false, err
 	}
@@ -146,11 +151,11 @@ func (e *Engine) sources(s *Snapshot, r base.Range) (srcs []base.Iterator, dels 
 	}
 	runs := s.state.Runs(0)
 	for i := len(runs) - 1; i >= 0; i-- {
-		srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: r})
+		srcs = append(srcs, &runIter{e: e, run: runs[i], bounds: r, noFill: s.noFill})
 	}
 	for level := 1; level < manifest.NumLevels; level++ {
 		for _, run := range s.state.Runs(level) {
-			srcs = append(srcs, &runIter{e: e, run: run, bounds: r})
+			srcs = append(srcs, &runIter{e: e, run: run, bounds: r, noFill: s.noFill})
 		}
 	}
 	return srcs, dels
@@ -364,11 +369,14 @@ func (m *merge) Pop() any {
 
 // runIter is a base.Iterator over the items of a run whose keys are in
 // bounds: for each slice in the order of the keys, the items of its data
-// file in the range of the slice.
+// file in the range of the slice. With noFill, it keeps no block that it
+// reads in the cache, as datafile.Reader.IterNoFill does: the background
+// work walks with it.
 type runIter struct {
 	e      *Engine
 	run    *manifest.Run
 	bounds base.Range
+	noFill bool
 	// i is the index of the slice of it, and it walks that slice, or is nil.
 	i   int
 	rd  *datafile.Reader
@@ -649,7 +657,7 @@ func (r *runIter) settle(key []byte) bool {
 			continue
 		}
 		r.rd = rd
-		r.it = rd.Iter(rng)
+		r.it = r.iter(rd, rng)
 		var at bool
 		if key == nil {
 			at = r.it.First()
@@ -711,7 +719,7 @@ func (r *runIter) settleBack(key []byte, hasKey bool) bool {
 			continue
 		}
 		r.rd = rd
-		r.it = rd.Iter(rng)
+		r.it = r.iter(rd, rng)
 		var at bool
 		if !hasKey {
 			at = r.it.Last()
@@ -734,6 +742,15 @@ func (r *runIter) settleBack(key []byte, hasKey bool) bool {
 		return r.fail(err)
 	}
 	return false
+}
+
+// iter returns the iterator of the keys of rng in the data file that rd
+// reads.
+func (r *runIter) iter(rd *datafile.Reader, rng base.Range) *datafile.Iter {
+	if r.noFill {
+		return rd.IterNoFill(rng)
+	}
+	return rd.Iter(rng)
 }
 
 // closeIter closes the iterator of the slice, when there is one.

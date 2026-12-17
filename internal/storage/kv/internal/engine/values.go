@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 
@@ -159,15 +160,16 @@ type liveness struct {
 // all reports whether each value that the rewrite checked is live.
 func (l *liveness) all() bool { return len(l.live) == l.checked }
 
-// liveValues checks each value of the value file f, which vr reads, in the
-// order of the ordinals. A value is live when a lookup of its key in the
-// state s, from the newest place, finds first a reference to the ID of f
-// and to the ordinal of the value. A first reference to the ordinal with
-// another size or checksum than the file has is a defect.
-func (e *Engine) liveValues(s *manifest.State, f manifest.ValueFile, vr *valuefile.Reader) (*liveness, error) {
+// liveValues checks each value of entries, values of the value file f in
+// the order of their ordinals. A value is live when a lookup of its key in
+// the state s, from the newest place, finds first a reference to the ID of
+// f and to the ordinal of the value. A first reference to the ordinal with
+// another size or checksum than the file has is a defect. It keeps no block
+// of a data file in the cache.
+func (e *Engine) liveValues(s *manifest.State, f manifest.ValueFile, entries iter.Seq[valuefile.Entry]) (*liveness, error) {
 	l := &liveness{}
-	snap := &Snapshot{e: e, state: s}
-	for en := range vr.All() {
+	snap := &Snapshot{e: e, state: s, noFill: true}
+	for en := range entries {
 		l.checked++
 		var it base.Item
 		var ok bool
@@ -198,13 +200,13 @@ func (e *Engine) liveValues(s *manifest.State, f manifest.ValueFile, vr *valuefi
 func (e *Engine) oldestItem(s *manifest.State, key []byte) (base.Item, bool, error) {
 	for level := manifest.NumLevels - 1; level >= 1; level-- {
 		for _, r := range s.Runs(level) {
-			if it, ok, err := e.getRun(r, key); err != nil || ok {
+			if it, ok, err := e.getRun(r, key, true); err != nil || ok {
 				return it, ok, err
 			}
 		}
 	}
 	for _, r := range s.Runs(0) {
-		if it, ok, err := e.getRun(r, key); err != nil || ok {
+		if it, ok, err := e.getRun(r, key, true); err != nil || ok {
 			return it, ok, err
 		}
 	}

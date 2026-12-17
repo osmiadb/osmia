@@ -129,7 +129,7 @@ func bigValues(want map[string]string, ops ...memtable.Op) map[string]string {
 func runValueRewrite(e *Engine, id base.ValueFileID, row int) error {
 	e.stepMu.Lock()
 	defer e.stepMu.Unlock()
-	if err := e.rewriteValue(e.current(), step{kind: StepRewriteValue, row: row, value: id}); err != nil {
+	if err := e.rewriteValue(e.current(), step{kind: StepRewriteValue, row: row, value: id}, false, &Result{}); err != nil {
 		return err
 	}
 	if err := e.checkRuns(true); err != nil {
@@ -448,6 +448,9 @@ func TestADeleteOfAWholeGroupRemovesItsValueFilesAtTheFlush(t *testing.T) {
 				snap = mustView(t, e)
 			}
 			mustWrite(t, e, "", delRange("a", "b"))
+			if err := e.Freeze(); err != nil {
+				t.Fatal(err)
+			}
 			if ran, err := e.Step(); err != nil || !ran {
 				t.Fatalf("Step = %t, %v", ran, err)
 			}
@@ -505,13 +508,13 @@ func TestADeleteOfARangeInAGroupRecordsItsTimeOnTheValueFile(t *testing.T) {
 	// The range between a2 and a3 holds no key of the file, and overlaps
 	// the range of its keys.
 	mustWrite(t, e, "", delRange("a2x", "a3"))
-	mustSteps(t, e)
+	mustFlush(t, e)
 	if got := timeOfFile('a'); got != "1s" || timeOfFile('c') != "none" {
 		t.Fatalf("the value files have the times %s and %s, want 1s and none", got, timeOfFile('c'))
 	}
 	c.Advance(1e9)
 	mustWrite(t, e, "", delRange("a3", "a4"))
-	mustSteps(t, e)
+	mustFlush(t, e)
 	if got := timeOfFile('a'); got != "1s" {
 		t.Fatalf("after a later range deletion, the value file has the time %s, want the older 1s", got)
 	}
@@ -630,7 +633,7 @@ func TestTheRewriteClearsTheTimeOfAValueFileWithEachValueLive(t *testing.T) {
 	e := mustOpen(t, o)
 	id, _, want := valueRewriteState(t, e)
 	mustWrite(t, e, "", delRange("a2x", "a3"))
-	mustSteps(t, e)
+	mustFlush(t, e)
 	vf, _ := e.current().ValueFile(id)
 	if vf.RangeDeleted.IsZero() {
 		t.Fatal("the range deletion gave the value file no time")

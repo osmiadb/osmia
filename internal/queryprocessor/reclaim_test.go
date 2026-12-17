@@ -221,8 +221,10 @@ func checkRowsRead(t *testing.T, tx *txn.Tx, names [][]byte, when string) {
 // while a transaction from before the drop reads it. The rows of the table
 // share their file with the rows of another table. The transaction still
 // reads every row after the drop, and the files of the Table / State layer
-// keep the rows, also an hour later. When the transaction ends, no file
-// holds the bytes of a row RewriteStartAge later with no other write, and
+// keep the rows, also an hour later. A checkpoint after the drop flushes
+// the delete of the range of the table, as the node makes one within its
+// time. When the transaction ends, no file holds the bytes of a row
+// RewriteStartAge later with no other write, and
 // the state has no key of the table, also after a restart. The Table / State
 // layer runs on a virtual clock, and RunFor runs its steps through each
 // time. The test runs in a bubble, for the steps that wait on the monotonic
@@ -241,6 +243,11 @@ func TestTheFilesDropTheRowsOfADroppedTableAfterTheOlderSnapshots(t *testing.T) 
 
 		batch(t, l, step("DROP TABLE t"))
 		checkRowsRead(t, a, names, "after the drop")
+		// The node makes a checkpoint within its time after the drop, and
+		// the checkpoint flushes the delete of the range of the table.
+		if err := e.machine.Checkpoint(); err != nil {
+			t.Fatalf("make a checkpoint: %v", err)
+		}
 		backgroundtest.RunFor(t, e.ex, v, time.Hour)
 		if files := filesWithNames(t, fsys, names); len(files) == 0 {
 			t.Errorf("an hour after the drop, while a snapshot from before it is open, no file holds the rows of t")

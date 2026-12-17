@@ -135,7 +135,8 @@ func (e *Engine) relieve() {
 // frozen memtable waits: a flush, or a step that the order puts before it.
 // The Write of another engine of the pool calls it, on its goroutine. It
 // reports whether a step ran. It runs nothing when a step of e runs, or e
-// closed: it does not wait for the lock of the steps. A step that breaks e
+// closed: it does not wait for the lock of the steps, nor for the rewrite
+// of a value file that checks its values. A step that breaks e
 // breaks e alone, and e reports it to its owner.
 func (e *Engine) help() bool {
 	if !e.stepMu.TryLock() {
@@ -150,7 +151,7 @@ func (e *Engine) help() bool {
 			e.freezeIfWanted()
 		}
 		e.mu.Unlock()
-		r, err = e.step(true, whileFrozen)
+		r, err = e.step(true, whileFrozen, false)
 	}
 	e.stepMu.Unlock()
 	ran := err == nil && r.Ran()

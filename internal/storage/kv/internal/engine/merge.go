@@ -418,7 +418,7 @@ func (e *Engine) writeMerge(cur *manifest.State, p *mergePlan, gen uint64, stats
 		if err != nil {
 			return nil, err
 		}
-		srcs = append(srcs, &runIter{e: e, run: r, bounds: allKeys})
+		srcs = append(srcs, &runIter{e: e, run: r, bounds: allKeys, noFill: true})
 	}
 	if dst := p.dest(); dst.run != nil {
 		in := map[base.FileName]bool{}

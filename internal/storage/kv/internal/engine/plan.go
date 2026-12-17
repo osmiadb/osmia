@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -58,7 +59,7 @@ type stepBytes struct {
 func (e *Engine) StepIfRoom() (Result, error) {
 	e.stepMu.Lock()
 	defer e.stepMu.Unlock()
-	return e.step(true, anyStep)
+	return e.step(true, anyStep, true)
 }
 
 // StepIfRoomWhile runs the next step, as StepIfRoom does, only while a
@@ -74,7 +75,7 @@ func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
 	if frozen {
 		when = whileFrozen
 	}
-	return e.step(true, when)
+	return e.step(true, when, true)
 }
 
 // room reports whether the disk of the engine has at least need bytes of
@@ -216,6 +217,31 @@ func (e *Engine) boundFor(in boundInput, files uint64) uint64 {
 	return addSat(addSat(in.raw, mulSat(in.items, e.itemOverhead())), mulSat(files, e.fileOverhead()))
 }
 
+// checkBytes returns an error when the step r on the state cur wrote more
+// bytes than its bound (SE-11): the raw bytes of the items of its input, a
+// fixed amount for each of them, and a fixed amount for each file that it
+// wrote. It also returns an error when the step wrote more files than its
+// bound before it counted, and when a step that is not a flush may write
+// more than the bound of its kind that StepBytesMax takes on cur. A failed
+// check breaks the engine, in each build. A memtable takes writes until its freeze, so the
+// check of a flush is only its own bound.
+func (e *Engine) checkBytes(cur *manifest.State, r Result) error {
+	in := boundInput{raw: r.Raw, items: r.Items}
+	var err error
+	switch {
+	case r.Written > e.boundFor(in, uint64(max(r.Files, 0))):
+		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than its bound of %d bytes for %d items of %d raw bytes (SE-11)", r.Kind, r.Written, r.Files, e.boundFor(in, uint64(max(r.Files, 0))), r.Items, r.Raw)
+	case r.Written > uint64(max(r.MayWrite, 0)):
+		err = fmt.Errorf("the %s wrote %d bytes in %d files, more than the %d bytes that it may write (SE-11)", r.Kind, r.Written, r.Files, r.MayWrite)
+	case r.Kind != StepFlush && r.MayWrite > e.boundsOf(cur).of(r.Kind):
+		err = fmt.Errorf("the %s may write %d bytes, more than the %d bytes of its bound in the threshold of the steps", r.Kind, r.MayWrite, e.boundsOf(cur).of(r.Kind))
+	}
+	if err != nil {
+		return e.fs.Fail(err)
+	}
+	return nil
+}
+
 // bound returns the most bytes that a step with the input in and the cuts
 // may write: boundFor the most files that it may write.
 func (e *Engine) bound(in boundInput, cuts int) int64 {
@@ -324,6 +350,20 @@ func (e *Engine) StepBytesMax() int64 {
 // the kinds of the steps.
 type stepBounds struct {
 	level0, pushDown, rewrite int64
+}
+
+// of returns the bound of the kind k, or 0 for a flush and no step.
+func (b stepBounds) of(k StepKind) int64 {
+	switch k {
+	case StepMergeLevel0:
+		return b.level0
+	case StepPushDown:
+		return b.pushDown
+	case StepRewrite, StepRewriteValue:
+		return b.rewrite
+	case StepNone, StepFlush:
+	}
+	return 0
 }
 
 // boundsOf returns the bounds of the steps on the levels of the state cur,

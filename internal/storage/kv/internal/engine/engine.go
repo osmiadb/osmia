@@ -42,10 +42,10 @@ type Options struct {
 	// can be nil.
 	OnBroken func(err error)
 	// Wake is called after each call of Freeze and Flush, and after each
-	// Write that froze the active memtable or asked for a freeze, with no
-	// lock of the engine held, so that the owner calls Step. A Write that
-	// does neither changes no step that the order chooses. Wake must not
-	// wait, and must not call the engine. It can be nil.
+	// Write that froze the active memtable, with no lock of the engine
+	// held, so that the owner calls Step. A Write that froze none changes
+	// no step that the order chooses. Wake must not wait, and must not call
+	// the engine. It can be nil.
 	Wake func()
 	// OnStall is called when a Write starts to wait for the flush of the
 	// frozen memtable, with no lock of the engine held, and the function
@@ -118,8 +118,14 @@ type Engine struct {
 
 	// writeMu lets one Write run at a time.
 	writeMu sync.Mutex
-	// stepMu lets one step run at a time, and makes Close wait for it.
+	// stepMu lets one step run at a time, and makes Close wait for it. The
+	// rewrite of a value file gives it up while it checks its values.
 	stepMu sync.Mutex
+	// valueScan is non-nil while the rewrite of a value file checks the
+	// liveness of its values without stepMu. The rewrite closes it, and sets
+	// it to nil, when it holds stepMu again. Another rewrite of a value file
+	// and Close wait for it. stepMu guards it.
+	valueScan chan struct{}
 	// moveMu serializes pinned-memtable spills for this Engine and waits for
 	// any cross-store spill of this Engine to finish before Close cleans up.
 	moveMu sync.Mutex
@@ -372,9 +378,9 @@ func (e *Engine) stall() func() {
 // must not change them after Write.
 //
 // A batch with a delete of a range that is not empty takes the time of the
-// engine when Write starts, and makes the active memtable freeze as soon as
-// no memtable waits for its flush: at the end of the Write, or at the end of
-// the flush that waits.
+// engine when Write starts. It does not freeze the active memtable: the
+// range deletion waits there for the next freeze, and the flush stamps the
+// files that it narrows with that time.
 //
 // Write refuses a batch with a key, or a bound of a range, of more than
 // base.MaxKeySize bytes. It returns an error with no mark of the disk, and
@@ -440,7 +446,6 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 		}
 		if ranges {
 			m.times = append(m.times, rangeTime{seq: seq, at: at})
-			e.freezeWanted = true
 		}
 	}
 	// A Freeze or a Flush that ran while the batch went in asked for a
@@ -455,7 +460,7 @@ func (e *Engine) Write(ops []memtable.Op, applied []byte) error {
 		// operations have kinds, so a failed Insert is a defect.
 		return e.fs.Fail(fmt.Errorf("the insert of the batch %d: %w", seq, err))
 	}
-	if froze || ranges {
+	if froze {
 		e.tell()
 	}
 	return nil
@@ -521,9 +526,21 @@ func (e *Engine) Flush() error {
 	}
 	e.mu.Unlock()
 	e.tell()
+	return e.WaitFlushed(target)
+}
+
+// WaitFlushed waits until the flushes made durable each batch up to the
+// number seq, as Batches numbers them, and their calls of AfterFlush
+// returned. It freezes no memtable: the caller froze the memtable of the
+// batch seq before, with Freeze, so that its flush comes with no write. It
+// returns at once when those batches are durable and reported. It returns
+// the first error when the engine breaks before it returns, and its wait
+// ends with ErrClosed when the engine closes. It does not wait for a step,
+// and may run at the same time as a Write.
+func (e *Engine) WaitFlushed(seq uint64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for e.reported < target {
+	for e.reported < seq {
 		if err := e.usable(); err != nil {
 			return err
 		}
@@ -576,7 +593,7 @@ func (e *Engine) DurableApplied() ([]byte, error) {
 func (e *Engine) Step() (bool, error) {
 	e.stepMu.Lock()
 	defer e.stepMu.Unlock()
-	r, err := e.step(false, anyStep)
+	r, err := e.step(false, anyStep, true)
 	return r.Ran(), err
 }
 
@@ -591,9 +608,11 @@ const (
 )
 
 // step runs the next step, when when allows it. With checkRoom, it runs no
-// step when the disk has less free space than the step may write. The
+// step when the disk has less free space than the step may write. When it
+// chooses the rewrite of a value file while another one checks its values,
+// it waits for that one with mayWait, and runs no step without it. The
 // caller holds stepMu.
-func (e *Engine) step(checkRoom bool, when stepWhen) (Result, error) {
+func (e *Engine) step(checkRoom bool, when stepWhen, mayWait bool) (Result, error) {
 	e.mu.Lock()
 	err := e.usable()
 	f, cur := e.frozen, e.state
@@ -613,9 +632,20 @@ func (e *Engine) step(checkRoom bool, when stepWhen) (Result, error) {
 	if st.kind == StepNone {
 		return Result{}, nil
 	}
+	if st.kind == StepRewriteValue && e.valueScan != nil {
+		// Another rewrite of a value file checks its values without stepMu.
+		// The step waits for it, and chooses again on the state after it.
+		if !mayWait {
+			return Result{}, nil
+		}
+		e.waitValueScan()
+		return e.step(checkRoom, when, mayWait)
+	}
 	in, cuts := e.inputOf(cur, st, f)
 	r := Result{Kind: st.kind, Row: st.row, MayWrite: e.bound(in, cuts), Raw: in.raw, Items: in.items}
-	if checkRoom {
+	// The rewrite of a value file checks the room itself, after it checked
+	// the liveness of the values.
+	if checkRoom && st.kind != StepRewriteValue {
 		ok, err := e.room(r.MayWrite)
 		if err != nil {
 			return Result{}, err
@@ -640,7 +670,11 @@ func (e *Engine) step(checkRoom bool, when stepWhen) (Result, error) {
 	case StepRewrite:
 		err = e.rewrite(cur, st)
 	case StepRewriteValue:
-		err = e.rewriteValue(cur, st)
+		err = e.rewriteValue(cur, st, checkRoom, &r)
+		if err == nil && r.NoRoom {
+			stepRuns(StepNone)
+			return r, nil
+		}
 	}
 	stepRuns(StepNone)
 	r.Read, r.Written, r.Files = e.done.read, e.done.written, e.done.files
@@ -657,6 +691,16 @@ func (e *Engine) step(checkRoom bool, when stepWhen) (Result, error) {
 		err = e.checkNames(false)
 	}
 	return r, err
+}
+
+// waitValueScan waits until the rewrite of a value file that checks its
+// values without stepMu took stepMu again and ended, or the engine broke.
+// The caller holds stepMu, and holds it again when waitValueScan returns.
+func (e *Engine) waitValueScan() {
+	ch := e.valueScan
+	e.stepMu.Unlock()
+	<-ch
+	e.stepMu.Lock()
 }
 
 // callBeforeFlush calls the function BeforeFlush of the owner before the
@@ -681,6 +725,9 @@ func (e *Engine) callBeforeFlush(cur *manifest.State) error {
 func (e *Engine) Close() error {
 	e.stepMu.Lock()
 	defer e.stepMu.Unlock()
+	for e.valueScan != nil {
+		e.waitValueScan()
+	}
 	if e.closed.Load() {
 		return ErrClosed
 	}
@@ -723,7 +770,7 @@ func (e *Engine) flushAll() error {
 		if !waits {
 			return nil
 		}
-		r, err := e.step(false, anyStep)
+		r, err := e.step(false, anyStep, true)
 		if err != nil {
 			return err
 		}

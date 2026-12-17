@@ -71,7 +71,7 @@ func TestTheListsOfTheValueFilesReachEachRowAndOutcome(t *testing.T) {
 // files that stop at each boundary, each of stopOps operations. Their steps
 // rewrite value files by the rows 2, 7, and 8, and remove, dissolve, and
 // copy them.
-var valueStopSeeds = []uint64{48, 54, 56}
+var valueStopSeeds = []uint64{48, 56, 54}
 
 // TestTheEngineWithValueFilesMatchesTheModelAfterAStop records lists with
 // values around the threshold of a large value, whose steps write, copy,

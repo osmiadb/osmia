@@ -20,9 +20,8 @@
 // Write does not make a batch durable. The storage engine has no write-ahead
 // log of its own, because the Journal keeps the entries. A batch is
 // durable when a flush of the storage engine wrote its memtable. The stage
-// of the store flushes a memtable that a Write froze, because it was full or
-// because it holds a delete of a range, and a memtable that Flush or Freeze
-// froze. Flush freezes the active memtable and waits until the batches that
+// of the store flushes a memtable that a Write froze because it was full,
+// and a memtable that Flush or Freeze froze. Flush freezes the active memtable and waits until the batches that
 // a Write finished before it are durable. When Flush returns nil, every
 // batch whose Write returned before the call of Flush is durable. Freeze
 // freezes the active memtable and does not wait, and DurableApplied returns
@@ -84,16 +83,22 @@
 //
 // # Space of a range deletion
 //
-// The space of the keys that DeleteRange removes comes back with no other
-// write and no other call. The batch of the delete freezes its memtable, and
-// the stage flushes it at once, or when the flush of the memtable before it
-// ended. The flush takes each data file and value file that the
-// deleted range holds whole out of the state. Such a file leaves the disk
+// The space of the keys that DeleteRange removes comes back at the flush of
+// the memtable of the delete. The batch of the delete does not freeze its
+// memtable: the delete waits there, with the batches before and after it,
+// until the memtable is full or the owner calls Freeze or Flush. So routine
+// deletes between a few writes cost one flush, not one for each delete. The
+// owner calls Freeze or Flush at each of its checkpoints, so that no delete
+// waits in a memtable past the next one. The flush takes each data file and
+// value file that the deleted range holds whole out of the state. Such a file leaves the disk
 // when the flush ends, unless a View holds it. A file that the range holds
 // in part keeps the deleted data until its rewrite: when the time of the
 // deletion is RewriteStartAge old on the clock of the store, or earlier
-// through a merge that takes the file. So a test that looks at the files
-// right after a deletion moves the clock past that time first. Stats gives
+// through a merge that takes the file. The time of the deletion is the time
+// at which the Write of the delete started, not the time of the flush, so
+// the wait in the memtable counts toward the rewrite. So a test that looks
+// at the files right after a deletion calls Flush, and moves the clock past
+// that time first. Stats gives
 // the number of such files and the age of the oldest deletion.
 //
 // A View that is open when the flush of the deletion switches the state

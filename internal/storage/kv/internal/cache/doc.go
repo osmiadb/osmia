@@ -21,6 +21,13 @@
 // cache does not drop it, and does not give its memory to another block.
 // The reader calls Release when it no longer reads the bytes.
 //
+// Peek reads a block for a walk that should not change the cache, such as
+// the background work of the storage engine. It returns a copy of a block
+// that the cache holds, and reads a missing block with the read function of
+// the caller. It keeps nothing, so the walk drops no block that readers use,
+// and its reads change neither the queues nor the counts of the hits and the
+// misses.
+//
 // The cache counts the bytes of a block and a fixed charge for each block,
 // which covers the bookkeeping of the block and of one key in the list of
 // recent keys below. The count never goes above the budget. The cache takes

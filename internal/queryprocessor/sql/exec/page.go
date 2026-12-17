@@ -412,10 +412,12 @@ func emptyPageTokens(hasTok bool, tok decodedPageToken, fp [sha256.Size]byte) Pa
 		return PageTokens{}
 	}
 	if tok.skipValue {
+		// The token back resumes at the same edge of the group: it gives
+		// the group when tok passed it, and passes it when tok gave it.
 		if tok.isPrev {
-			return PageTokens{Next: encodeSkipPageToken(false, fp, tok.values[0])}
+			return PageTokens{Next: encodeSkipPageToken(false, !tok.inclusive, fp, tok.values[0])}
 		}
-		return PageTokens{Prev: encodeSkipPageToken(true, fp, tok.values[0])}
+		return PageTokens{Prev: encodeSkipPageToken(true, !tok.inclusive, fp, tok.values[0])}
 	}
 	if tok.isPrev {
 		return PageTokens{Next: encodePageToken(false, true, fp, tok.values)}
@@ -692,7 +694,7 @@ func pageTokens(pp *plan.PagePlan, isPrev, hasTok bool, tok decodedPageToken, pa
 			}
 			ahead = encodePageToken(isPrev, false, fp, at)
 		case end.hasLastOrderValue:
-			ahead = encodeSkipPageToken(isPrev, fp, end.lastOrderValue)
+			ahead = encodeSkipPageToken(isPrev, false, fp, end.lastOrderValue)
 		}
 	}
 	switch {
@@ -714,6 +716,7 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 	if tok.skipValue {
 		return &access.BitmapPageBoundary{
 			OrderValue:     tok.values[0],
+			Inclusive:      tok.inclusive,
 			SkipOrderValue: true,
 		}
 	}
@@ -1137,7 +1140,10 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 		if hasTok {
 			if tok.skipValue {
 				c := compareSorted(keys[0], tok.values[0], pp.Order[0].Desc, pp.Order[0].NullsFirst)
-				if (!isPrev && c <= 0) || (isPrev && c >= 0) {
+				if isPrev {
+					c = -c
+				}
+				if c < 0 || (c == 0 && !tok.inclusive) {
 					return true, nil
 				}
 			} else {

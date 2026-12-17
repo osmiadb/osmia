@@ -26,8 +26,12 @@ type BitmapPageBoundary struct {
 	PKValues []types.Value
 	// Inclusive includes the exact boundary row when true.
 	Inclusive bool
-	// SkipOrderValue skips the entire OrderValue group (used to resume past a
-	// value group whose rows were all excluded by WHERE before a scan cutoff).
+	// SkipOrderValue puts the boundary at an edge of the entire OrderValue
+	// group: past the group when Inclusive is false (used to resume past a
+	// value group whose rows were all excluded by WHERE before a scan
+	// cutoff), and before it when Inclusive is true, so that the scan gives
+	// the whole group (used to read back from a page that resumed past the
+	// group).
 	SkipOrderValue bool
 }
 
@@ -580,9 +584,10 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 			if !effNullsFirst {
 				includeNonNull = false
 			}
-			if b.SkipOrderValue {
+			switch {
+			case b.SkipOrderValue && !b.Inclusive:
 				includeNull = false
-			} else {
+			case !b.SkipOrderValue:
 				boundaryEncVal = bitmapNullEncoded
 			}
 		} else {
@@ -605,8 +610,12 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 					}
 					if !effDesc {
 						if b.SkipOrderValue {
-							if bytes.Compare(bSpan.End, nonNullSpan.Start) > 0 {
-								nonNullSpan.Start = bSpan.End
+							edge := bSpan.End
+							if b.Inclusive {
+								edge = bSpan.Start
+							}
+							if bytes.Compare(edge, nonNullSpan.Start) > 0 {
+								nonNullSpan.Start = edge
 							}
 						} else {
 							if bytes.Compare(bSpan.Start, nonNullSpan.Start) > 0 {
@@ -616,8 +625,12 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 						}
 					} else {
 						if b.SkipOrderValue {
-							if bytes.Compare(bSpan.Start, nonNullSpan.End) < 0 {
-								nonNullSpan.End = bSpan.Start
+							edge := bSpan.Start
+							if b.Inclusive {
+								edge = bSpan.End
+							}
+							if bytes.Compare(edge, nonNullSpan.End) < 0 {
+								nonNullSpan.End = edge
 							}
 						} else {
 							if bytes.Compare(bSpan.End, nonNullSpan.End) < 0 {

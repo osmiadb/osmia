@@ -330,12 +330,18 @@ func encodePageToken(isPrev, inclusive bool, fp [sha256.Size]byte, values []type
 }
 
 // encodeSkipPageToken encodes a single leading ORDER BY value boundary with
-// flagSkipValue set, used when ScanBitmapPage hits a scanned-byte cutoff after
-// discarding every row of that value group.
-func encodeSkipPageToken(isPrev bool, fp [sha256.Size]byte, orderVal types.Value) string {
+// flagSkipValue set: the boundary is past the whole group of orderVal in
+// the direction of the token, or before the group when inclusive is true.
+// ScanBitmapPage gives the first when it hits a scanned-byte cutoff after
+// discarding every row of that value group, and a page with no row that
+// read from such a token gives the second back.
+func encodeSkipPageToken(isPrev, inclusive bool, fp [sha256.Size]byte, orderVal types.Value) string {
 	flags := flagSkipValue
 	if isPrev {
 		flags |= flagIsPrev
+	}
+	if inclusive {
+		flags |= flagInclusive
 	}
 	buf := make([]byte, 0, 2+sha256.Size+10)
 	buf = append(buf, pageTokenVersion, flags)
@@ -387,9 +393,6 @@ func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey)
 		return decodedPageToken{}, invalidPageToken()
 	}
 	skipValue := flags&flagSkipValue != 0
-	if skipValue && flags&flagInclusive != 0 {
-		return decodedPageToken{}, invalidPageToken()
-	}
 	if !bytes.Equal(raw[2:2+sha256.Size], wantFP[:]) {
 		return decodedPageToken{}, mismatchedPageToken()
 	}

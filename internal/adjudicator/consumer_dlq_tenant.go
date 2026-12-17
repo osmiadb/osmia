@@ -77,13 +77,17 @@ func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) bool {
 // a step that deletes none writes nothing. The cursor of the walk is in the
 // memory of the leader: a new leader, or a walk with another limit, starts
 // again from the first tenant. When the walk reaches the end with no tenant
-// left above the limit in the run, the bound becomes the limit.
+// left above the limit in the run, the bound becomes the limit. A Consumer
+// with no walk to take lets go of the cursor that it holds.
 func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
 	most := c.def.DeadLetterMaxSizePerTenant
+	s := c.sched
 	if !c.def.HasDeadLetterMaxSizePerTenant || c.meta.ConvergedPerTenantBytes <= most || defectOn(defectIgnoresDLQMaxSize) {
+		if s.dlqWalk != nil {
+			c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = nil, true, 0
+		}
 		return true
 	}
-	s := c.sched
 	span := keyspace.ConsumerDLQAgeSpan(c.id)
 	pos := s.dlqWalk
 	if pos == nil || s.dlqWalkLimit != most {

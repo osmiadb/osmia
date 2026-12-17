@@ -266,7 +266,7 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
 }
 views {
   name: "queue_tenants"
@@ -329,7 +329,7 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
 }
 views {
   name: "consumer_tenants"

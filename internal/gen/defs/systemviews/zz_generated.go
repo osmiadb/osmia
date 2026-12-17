@@ -1299,7 +1299,7 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes"},
-		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ"},
+		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ"},
 	}},
 	{name: "queue_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
@@ -1356,7 +1356,7 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_held_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes"},
-		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ"},
+		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ"},
 	}},
 	{name: "consumer_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},

@@ -254,3 +254,64 @@ func TestTheWalkOfTheTenantLimitGoesBackToATenantLeftAboveIt(t *testing.T) {
 		t.Fatalf("after the walk the bound is %d, want the limit %d", st.meta.ConvergedPerTenantBytes, c.DeadLetterMaxSizePerTenant)
 	}
 }
+
+// An ALTER of dead_letter_max_size_per_tenant starts the walk of the tenants
+// again from the first tenant, also when a later ALTER sets the limit of a
+// walk that stopped before: a tenant that the stopped walk passed can grow
+// above that limit while the Consumer has another limit, and the walk does
+// not end with that tenant above the limit.
+func TestAWalkOfTheTenantLimitStartsAgainAfterAnAlter(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		has      bool
+		meantime uint64
+	}{
+		{"no limit in the meantime", false, 0},
+		{"a higher limit in the meantime", true, 20 * smallSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConsumer(10, 1)
+			e := newConsumerEnv(newTestSet().add(c))
+			var id uint32
+			e.insertMany(t, c, "a", 1, 1, &id)
+			e.clk.add(time.Second)
+			for i := range walkWindow {
+				e.insertMany(t, c, fmt.Sprintf("p%03d", i), 1, 1, &id)
+			}
+			e.clk.add(time.Second)
+			e.insertMany(t, c, "q", 1, 15, &id)
+			expire := commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID}
+			e.run(t, expire)
+			limit := 10 * smallSize
+			c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, limit
+			e.alter(t, c)
+			if ans := e.mustCommit(t, expire); !ans.More {
+				t.Fatalf("the first step = %+v, want more work: it stops after walkWindow tenants", ans)
+			}
+			if s := e.a.streams.cons.scheds[c.ID]; s.dlqWalk == nil {
+				t.Fatal("the first step left no cursor of the walk")
+			}
+			c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = tc.has, tc.meantime
+			e.alter(t, c)
+			e.insertMany(t, c, "a", 1, 14, &id)
+			if s := e.a.streams.cons.scheds[c.ID]; s.dlqWalk != nil {
+				t.Fatalf("after the ALTER the cursor of the walk is %x, want none", s.dlqWalk)
+			}
+			if held := e.checkConsumer(t, c).tenantOf(t, "a").stats.HeldBytes(); held <= limit {
+				t.Fatalf("the tenant a holds %d bytes, want more than %d", held, limit)
+			}
+			c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, limit
+			e.alter(t, c)
+			e.run(t, expire)
+			st := e.checkConsumer(t, c)
+			for _, tn := range []string{"a", "q"} {
+				if held := st.tenantOf(t, tn).stats.HeldBytes(); held > limit {
+					t.Fatalf("after the walk the tenant %s holds %d bytes, more than the limit %d", tn, held, limit)
+				}
+			}
+			if st.meta.ConvergedPerTenantBytes != limit {
+				t.Fatalf("after the walk the bound is %d, want the limit %d", st.meta.ConvergedPerTenantBytes, limit)
+			}
+		})
+	}
+}

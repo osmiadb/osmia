@@ -132,3 +132,56 @@ func TestAWriteInTheOrderOfAnIndexStopsAtItsLimit(t *testing.T) {
 		t.Errorf("%s reads %d rows and row IDs, want at most 6", sql, got)
 	}
 }
+
+// An UPDATE or a DELETE whose ORDER BY no key of its scan gives, and that
+// has no LIMIT, writes every row that WHERE passes in the order of ORDER BY,
+// with the rows of equal keys in the order of the primary key, which
+// RETURNING gives. The sort holds each of those rows in the working memory
+// of the statement until the last write, and the write holds it too: 400
+// rows of 64 KiB hold 50 MiB, and 600 rows go past the 64 MiB of
+// statement_memory.
+func TestAWriteWithAnOrderOfNoKeyAndNoLimitHoldsEveryRow(t *testing.T) {
+	const n = 400
+	var asc []int64
+	for r := range int64(7) {
+		for id := int64(1); id <= n; id++ {
+			if id%7 == r {
+				asc = append(asc, id)
+			}
+		}
+	}
+	desc := slices.Clone(asc)
+	slices.Reverse(desc)
+	for _, q := range []struct {
+		sql  string
+		want []int64
+	}{
+		{"UPDATE t SET pad = 'x' WHERE n >= 0 ORDER BY s + 0 RETURNING id", asc},
+		{"DELETE FROM t WHERE n >= 0 ORDER BY s + 0 DESC, id + 0 DESC RETURNING id", desc},
+	} {
+		_, tx := orderTable(t, n, 64<<10)
+		var w plan.Written
+		switch p := planSQL(t, tx, q.sql, nil, false).(type) {
+		case *plan.Update:
+			w = p.Written
+		case *plan.Delete:
+			w = p.Written
+		}
+		if w.Sort == nil || w.Limit != nil {
+			t.Fatalf("%s plans %+v, want a sort without a limit", q.sql, w)
+		}
+		res, acct, _, err := runWrite(t, tx, q.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+		if got := ids(res.Rows); !slices.Equal(got, q.want) || res.Count != n {
+			t.Errorf("%s writes %v, %d rows, want %v", q.sql, got, res.Count, q.want)
+		}
+		if peak := acct.PeakMemory(); peak < 2*n*64<<10 {
+			t.Errorf("%s holds %d bytes, want at least %d", q.sql, peak, 2*n*64<<10)
+		}
+	}
+	_, tx := orderTable(t, 600, 64<<10)
+	_, _, _, err := runWrite(t, tx, "DELETE FROM t ORDER BY s + 0")
+	wantStatementMemoryLimit(t, "a DELETE that orders 600 rows of 64 KiB without LIMIT", err)
+}

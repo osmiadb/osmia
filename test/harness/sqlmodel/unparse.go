@@ -942,7 +942,8 @@ func (u *unparser) target(w *writeBind) (*uscope, string) {
 	return &uscope{items: []uitem{{def: w.def, catalog: true, qual: []string{name}}}}, name
 }
 
-// returning prints RETURNING of the write w in the level sc.
+// returning prints RETURNING of the write w in the level sc, where name
+// qualifies the columns of '*'.
 func (u *unparser) returning(w *writeBind, sc *uscope, name string) {
 	if w.returning == nil {
 		return
@@ -1025,7 +1026,7 @@ func (u *unparser) insert(s *syntax.Insert) {
 // update prints the UPDATE s.
 func (u *unparser) update(s *syntax.Update) {
 	w := u.b.write
-	sc, name := u.writtenTarget(w, s.Alias)
+	sc, name, qual := u.writtenTarget(w, s.Alias)
 	u.w("UPDATE ", quoteIdent(name))
 	if s.Alias != nil {
 		u.w(" AS ", ident(s.Alias))
@@ -1037,13 +1038,13 @@ func (u *unparser) update(s *syntax.Update) {
 		u.expr(s.Where, sc)
 	}
 	u.writtenRows(w, sc)
-	u.returning(w, sc, name)
+	u.returning(w, sc, qual)
 }
 
 // delete prints the DELETE s.
 func (u *unparser) delete(s *syntax.Delete) {
 	w := u.b.write
-	sc, name := u.writtenTarget(w, s.Alias)
+	sc, name, qual := u.writtenTarget(w, s.Alias)
 	u.w("DELETE FROM ", quoteIdent(name))
 	if s.Alias != nil {
 		u.w(" AS ", ident(s.Alias))
@@ -1053,18 +1054,20 @@ func (u *unparser) delete(s *syntax.Delete) {
 		u.expr(s.Where, sc)
 	}
 	u.writtenRows(w, sc)
-	u.returning(w, sc, name)
+	u.returning(w, sc, qual)
 }
 
 // writtenTarget returns the level of the row of the UPDATE or the DELETE w,
-// whose table has the name alias when it is not nil, and the name of its
-// table in cat.
-func (u *unparser) writtenTarget(w *writeBind, alias *syntax.Ident) (*uscope, string) {
+// whose table has the name alias when it is not nil, the name of its table
+// in cat, and the name that qualifies its columns: the alias when there is
+// one, since the alias hides the name of the table.
+func (u *unparser) writtenTarget(w *writeBind, alias *syntax.Ident) (*uscope, string, string) {
 	if alias == nil {
-		return u.target(w)
+		sc, name := u.target(w)
+		return sc, name, name
 	}
 	_, name := u.table(w.def.ID)
-	return &uscope{items: []uitem{{def: w.def, catalog: true, name: alias.Name, aliased: true}}}, name
+	return &uscope{items: []uitem{{def: w.def, catalog: true, name: alias.Name, aliased: true}}}, name, alias.Name
 }
 
 // writtenRows prints ORDER BY and LIMIT of the UPDATE or the DELETE w,

@@ -565,6 +565,22 @@ func TestTheExpressionOfATenantStatementReadsSharedTablesFromTheGlobalShard(t *t
 		t.Errorf("the INSERT after SET AUTO_INCREMENT by a link got the id %d, want 53", got)
 	}
 
+	// ORDER BY or LIMIT alone of an UPDATE or a DELETE reads a SHARED table.
+	local(none, step("INSERT INTO items (id, v) VALUES (10, 1), (11, 2), (12, 3)"))
+	for _, w := range []struct {
+		sql  string
+		want int64
+	}{
+		{"UPDATE items SET v = v + 1 ORDER BY v * " + byQuery + " DESC LIMIT 1 RETURNING id", 12},
+		{"UPDATE items SET v = v + 1 ORDER BY id LIMIT " + byLink + " - 41 RETURNING id", 10},
+		{"DELETE FROM items ORDER BY v - " + byLink + " DESC LIMIT 1 RETURNING id", 12},
+		{"DELETE FROM items ORDER BY id LIMIT " + byQuery + " - 41 RETURNING id", 10},
+	} {
+		if got := shared(none, step(w.sql)); len(got[0].Rows) != 1 || got[0].Rows[0][0].AsInt64() != w.want {
+			t.Errorf("%q returns %v, want the id %d", w.sql, got[0].Rows, w.want)
+		}
+	}
+
 	// The Adjudicator of the test has no Consumers, so a SEEK CONSUMER runs
 	// up to its commit only: the sequence number -1 fails with
 	// VALUE_OUT_OF_RANGE, and NULL with INVALID_VALUE.

@@ -194,4 +194,10 @@ func TestUnparsePrintsTheAliasOrderAndLimitOfAWrite(t *testing.T) {
 		`UPDATE "u" AS "a" SET "w" = "a"."w" + 1 WHERE "a"."k" > 1 ORDER BY "a"."w" DESC NULLS FIRST, "a"."k" NULLS LAST LIMIT 1 RETURNING "a"."k" AS "k"`)
 	checkUnparse(t, snap, cur, st, "DELETE FROM t WHERE t.v IS NOT NULL ORDER BY t.k DESC LIMIT $p1", []sqlmodel.Value{history.Int64Value(1)},
 		`DELETE FROM "u" WHERE "u"."w" IS NOT NULL ORDER BY "u"."k" DESC NULLS FIRST LIMIT $p1`)
+	// '*' of RETURNING names the columns through the alias, which hides the
+	// name of the table.
+	checkUnparse(t, snap, cur, st, "UPDATE t AS a SET v = a.v + 1 WHERE a.k < 3 ORDER BY k DESC RETURNING *", nil,
+		`UPDATE "u" AS "a" SET "w" = "a"."w" + 1 WHERE "a"."k" < 3 ORDER BY "a"."k" DESC NULLS FIRST RETURNING "a"."k" AS "k", "a"."w" AS "v", "a"."s" AS "s", "a"."o" AS "o"`)
+	checkUnparse(t, snap, cur, st, "DELETE FROM t AS a ORDER BY a.v LIMIT 2 RETURNING a.*", nil,
+		`DELETE FROM "u" AS "a" ORDER BY "a"."w" NULLS LAST LIMIT 2 RETURNING "a"."k" AS "k", "a"."w" AS "v", "a"."s" AS "s", "a"."o" AS "o"`)
 }

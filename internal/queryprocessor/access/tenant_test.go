@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -394,3 +395,5 @@ func TestARowOfATenantBuildsAgainInItsTenant(t *testing.T) {
 }
 
 func (m *memTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }
+
+func (*memTxn) RemainingReadRecord() int64 { return account.ReadRecordMax }

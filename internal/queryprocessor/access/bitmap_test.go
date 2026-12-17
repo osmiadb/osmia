@@ -2100,3 +2100,5 @@ func (c rangeCursor) LookupRangeReverse(lower, upper []byte, fn func(key, value 
 func (rangeCursor) Close() error { return nil }
 
 func (m *bitmapMemTxn) Cursor() (txn.ReadCursor, error) { return rangeCursor{m}, nil }
+
+func (*bitmapMemTxn) RemainingReadRecord() int64 { return account.ReadRecordMax }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -33,6 +34,8 @@ func (mv *MultiView) RecordReadKey(catalog.ReadSource, []byte) error { return ni
 func (mv *MultiView) RecordReadReverseBitmap(catalog.ReadSource, uint64, uint64, keyspace.Tenant, *bitmap.RoaringBitmap) error {
 	return nil
 }
+
+func (mv *MultiView) RemainingReadRecord() int64 { return math.MaxInt64 }
 
 func (mv *MultiView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {

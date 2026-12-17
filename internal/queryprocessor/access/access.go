@@ -164,6 +164,9 @@ type ReverseTxn interface {
 	// transaction, through one cursor of the state that moves forward when
 	// the ranges come in the order of their keys. The caller closes it.
 	Cursor() (txn.ReadCursor, error)
+	// RemainingReadRecord returns the bytes by which the record of the
+	// reads of the transaction can still grow before it reaches its limit.
+	RemainingReadRecord() int64
 }
 
 var _ ReverseTxn = (*txn.Tx)(nil)

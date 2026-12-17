@@ -2,6 +2,7 @@ package access
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -76,6 +77,15 @@ const SparseOrderDenom = 16
 // order of one value of <col> by row_id_map hold at once in any case.
 func SmallCandidateLimit() uint64 { return uint64(testport.Threshold(1024, 4)) }
 
+// OrderStreamProbeLimit returns the number of 0x00 entries of <col> that a
+// walk over the candidates of WHERE reads before it can pivot to
+// CandidateTopK.
+func OrderStreamProbeLimit() int { return int(testport.Threshold(4096, 16)) }
+
+// errPivot stops a walk of the 0x00 entries of <col> that pivots to
+// CandidateTopK over the rest of the candidates.
+var errPivot = errors.New("the walk of the order pivots to CandidateTopK")
+
 const (
 	sceneCandidatesSmall  = "bitmap_order_candidates_small"
 	sceneCandidatesSparse = "bitmap_order_candidates_sparse"
@@ -86,6 +96,7 @@ const (
 	sceneGroupRead        = "bitmap_order_cpart_group_read"
 	sceneGroupSkipped     = "bitmap_order_cpart_group_skipped"
 	sceneGroupPruned      = "bitmap_order_cpart_group_pruned"
+	sceneStreamPivot      = "bitmap_order_stream_pivot"
 )
 
 // orderCol is one ORDER BY column of an orderScan, in the direction of the
@@ -191,6 +202,14 @@ type orderScan struct {
 	// true.
 	used    uint64
 	hasUsed bool
+	// walked holds the candidates of WHERE in the 0x00 entries of <col>
+	// that the walk read, while it can pivot to CandidateTopK, and probed
+	// counts those entries. rest holds the other candidates once it
+	// pivoted. walkScope holds their memory.
+	walked    *bitmap.RoaringBitmap
+	rest      *bitmap.RoaringBitmap
+	walkScope *account.Statement
+	probed    int
 }
 
 func newOrderScan(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapPageOptions, whereBM *bitmap.RoaringBitmap, probes []*lazyLinkProbe, initial int64, fn func(row Row, size int) (PageAction, error)) (*orderScan, error) {
@@ -305,6 +324,9 @@ func (s *orderScan) release() {
 	if s.extraBM != nil {
 		s.extraBM.Release()
 	}
+	if s.walkScope != nil {
+		s.walkScope.Release()
+	}
 	if s.thenScope != nil {
 		s.thenScope.Release()
 	}
@@ -323,8 +345,61 @@ func (s *orderScan) run() error {
 		if top {
 			return s.topK(s.whereBM, nil)
 		}
+		if s.opts.Want > 0 {
+			s.walked, s.walkScope = bitmap.NewRoaring(), s.acct.Scope()
+		}
 	}
 	return s.forward()
+}
+
+// walk adds the candidates g of WHERE in an entry that the walk read to
+// walked.
+func (s *orderScan) walk(g *bitmap.RoaringBitmap) error {
+	if s.walked == nil {
+		return nil
+	}
+	before := s.walked.ByteSize()
+	s.walked.Or(g)
+	if d := s.walked.ByteSize() - before; d > 0 {
+		return s.walkScope.Hold(int(d))
+	}
+	return nil
+}
+
+// pivot ends the walk w at the last value of <col> that it read, through
+// errPivot, when it read OrderStreamProbeLimit entries or more, and the
+// record of the reverse bitmap reads of the rest of the candidates fits
+// what the transaction can still record. The scan then passes the rest by
+// CandidateTopK. Otherwise the walk goes on, and does not pivot later.
+func (s *orderScan) pivot(w *phaseWalk) error {
+	if s.walked == nil || s.probed < OrderStreamProbeLimit() {
+		return nil
+	}
+	rest := s.whereBM.Clone()
+	rest.AndNot(s.walked)
+	enc := rest.Clone()
+	enc.RunOptimize()
+	var size int64
+	for _, c := range s.cols {
+		prefix, err := keyspace.BitmapReversePrefix(s.tableID, c.spec.id, s.kt)
+		if err != nil {
+			return err
+		}
+		size += account.ReverseBitmapReadSize(prefix, enc.EncodedLen())
+	}
+	if size > s.tx.RemainingReadRecord() {
+		s.walked = nil
+		return nil
+	}
+	if err := s.walkScope.Hold(int(rest.ByteSize())); err != nil {
+		return err
+	}
+	testport.Scene(sceneStreamPivot)
+	if err := w.mark(s, w.lastEnc); err != nil {
+		return err
+	}
+	s.rest, s.walked = rest, nil
+	return errPivot
 }
 
 // finish records the reverse bitmap reads of the values of <col> that the
@@ -464,6 +539,9 @@ func (g *orderGroup) mark() error {
 // of ORDER BY, as orderScan says.
 func (s *orderScan) process(g *orderGroup) error {
 	defer g.scope.Release()
+	if err := s.walk(g.bm); err != nil {
+		return err
+	}
 	if s.scanLimit > 0 && s.units > 0 && s.res.ScannedBytes+g.bytes > s.scanLimit {
 		s.res.HasMore, s.res.CutOff = true, true
 		return errPageStop

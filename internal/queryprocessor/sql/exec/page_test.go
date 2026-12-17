@@ -236,6 +236,7 @@ func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }
 func (m *pageTestTxn) Time() time.Time                 { return m.now }
 func (m *pageTestTxn) Catalog() catalog.Reader         { return m.cat }
 func (m *pageTestTxn) Cursor() (txn.ReadCursor, error) { return &pageTestCursor{m: m}, nil }
+func (m *pageTestTxn) RemainingReadRecord() int64      { return account.ReadRecordMax }
 
 type pageTestCursor struct {
 	m *pageTestTxn

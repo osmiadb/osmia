@@ -345,6 +345,17 @@ func encodeSkipPageToken(isPrev bool, fp [sha256.Size]byte, orderVal types.Value
 	return base64.RawURLEncoding.EncodeToString(buf)
 }
 
+// maxEncodedPageTokenBytes is the most bytes of a page_token. No page
+// gives a longer token: a token holds the values of ORDER BY on a row, and
+// the row is a row of WHERE, whose key the account keeps within
+// account.PageOrderKeyMax, or a row that a page in the order of a key passes
+// over, whose values are values of keys of at most access.KeyMaxBytes. The
+// test of the size of the largest token of each pageKind derives the limit.
+// decodePageToken refuses a longer token before it decodes Base64, so a
+// request cannot make the server allocate the decoded bytes of a large
+// string.
+const maxEncodedPageTokenBytes = 384 << 10
+
 func invalidPageToken() error {
 	return dberr.New(reasons.InvalidValue, "the page_token is not valid")
 }
@@ -357,6 +368,9 @@ func mismatchedPageToken() error {
 // ORDER BY sort keys. Never includes raw token bytes or decoded values in any
 // error message or metadata.
 func decodePageToken(tok string, wantFP [sha256.Size]byte, order []bind.SortKey) (decodedPageToken, error) {
+	if len(tok) > maxEncodedPageTokenBytes {
+		return decodedPageToken{}, invalidPageToken()
+	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(tok)
 	if err != nil {
 		return decodedPageToken{}, invalidPageToken()

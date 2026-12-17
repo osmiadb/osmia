@@ -11,6 +11,7 @@
 //
 //	owner        quantity                       limit          error
 //	statement    working memory                 MemoryMax      SIZE_LIMIT_EXCEEDED, limit=statement_memory
+//	statement    ORDER BY key of a row of page  PageOrderKeyMax  SIZE_LIMIT_EXCEEDED, limit=page_order_key
 //	transaction  writes                         WritesMax      TX_TOO_LARGE, limit=writes
 //	transaction  record of the reads            ReadRecordMax  TX_TOO_LARGE, limit=read_record
 //	transaction  time that it holds a snapshot  expired        SNAPSHOT_EXPIRED
@@ -66,6 +67,10 @@ const (
 	// ReadRecordMax is the limit of the record of the reads of a
 	// transaction.
 	ReadRecordMax = 4 << 20
+	// PageOrderKeyMax is the limit of the ORDER BY key of one row of a
+	// paginated statement: the values of its completed ORDER BY on the row,
+	// which a page token holds.
+	PageOrderKeyMax = 64 << 10
 )
 
 // passWork is the amount of work after which Pass checks the cancellation
@@ -321,6 +326,9 @@ type Statement struct {
 	// activeScopes is the number of currently active child scopes on the root
 	// Statement (whole == nil).
 	activeScopes int
+	// orderKeyPeak is the largest ORDER BY key of a row of a page that the
+	// statement recorded, maintained on the root Statement (whole == nil).
+	orderKeyPeak int64
 	// active is true while a child scope is counted in whole.activeScopes.
 	active bool
 }
@@ -350,6 +358,33 @@ func (s *Statement) PeakMemory() int64 {
 		whole = s.whole
 	}
 	return whole.peak
+}
+
+// RecordPageOrderKey records the ORDER BY key of one row of a page, of
+// size bytes: ValuesMemorySize of the values of the completed ORDER BY on
+// the row. It refuses a key over PageOrderKeyMax with SIZE_LIMIT_EXCEEDED,
+// and does not record it.
+func (s *Statement) RecordPageOrderKey(size int) error {
+	whole := s
+	if s.whole != nil {
+		whole = s.whole
+	}
+	if size > PageOrderKeyMax {
+		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the ORDER BY key of a row of the page is %d bytes, over the limit of %d bytes", size, PageOrderKeyMax),
+			dberr.Field(reasons.MetadataLimit, "page_order_key"))
+	}
+	whole.orderKeyPeak = max(whole.orderKeyPeak, int64(size))
+	return nil
+}
+
+// PeakPageOrderKey returns the largest ORDER BY key of a row of a page, in
+// bytes, that the statement of s recorded.
+func (s *Statement) PeakPageOrderKey() int64 {
+	whole := s
+	if s.whole != nil {
+		whole = s.whole
+	}
+	return whole.orderKeyPeak
 }
 
 // ActiveScopes returns the number of child scopes of the statement of s that

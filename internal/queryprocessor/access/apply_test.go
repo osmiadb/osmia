@@ -135,7 +135,7 @@ func TestApplyRowWritesNothingForARowThatFails(t *testing.T) {
 	if err := ApplyRow(m, acct, &tbl, "VALUES", Change{New: node(t, tbl, 1, "a", "n", 0)}); err != nil {
 		t.Fatal(err)
 	}
-	long := strings.Repeat("x", keyMaxBytes)
+	long := strings.Repeat("x", KeyMaxBytes)
 	for _, c := range []struct {
 		name string
 		row  *Row

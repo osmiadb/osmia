@@ -75,6 +75,9 @@ var (
 	// smallThresholds reports that the test turned on the small
 	// thresholds.
 	smallThresholds bool
+	// smallPageScan reports that the test turned on the small cutoff of
+	// the scan of a page.
+	smallPageScan bool
 	// released is true after the control connection ended. Then no stall
 	// waits, because the test can no longer turn a fault off. A process has
 	// one control connection, so serve sets it to false when it starts.
@@ -224,6 +227,28 @@ func SetSmallThresholds(on bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	smallThresholds = on
+}
+
+// PageScanThreshold returns small when the test has turned on the small
+// cutoff of the scan of a page, and release otherwise. Unlike the sizes of
+// Threshold, the cutoff decides where a page ends, which a client sees, so
+// it has a switch of its own: a test of the small thresholds whose model
+// reads whole pages keeps the release cutoff.
+func PageScanThreshold(release, small int64) int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if smallPageScan {
+		return small
+	}
+	return release
+}
+
+// SetSmallPageScan turns the small cutoff of the scan of a page on or off.
+// It is for a test that runs the code of the DB in its own process.
+func SetSmallPageScan(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	smallPageScan = on
 }
 
 // SceneCount returns the count of the scene name, as the scene request does.

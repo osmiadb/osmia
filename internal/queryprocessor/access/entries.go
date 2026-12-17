@@ -293,14 +293,14 @@ func (h heldScope) release() {
 }
 
 // checkSize fails with INVALID_VALUE when the key of the entry e of s, an
-// entry of a row of t, is larger than keyMaxBytes. which says which row it
+// entry of a row of t, is larger than KeyMaxBytes. which says which row it
 // is, for the error.
 func (s entrySet) checkSize(t Table, e writtenEntry, which string) error {
-	if len(e.key) <= keyMaxBytes {
+	if len(e.key) <= KeyMaxBytes {
 		return nil
 	}
 	//msgcheck:allow the message holds the names of an index or a constraint and of a table, and sizes, which the rule allows; which is built from constants and numbers
-	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", s.what, t.Name, len(e.key), which, keyMaxBytes))
+	return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s of the table %s has an entry of %d bytes for %s, more than the limit of %d bytes of a key", s.what, t.Name, len(e.key), which, KeyMaxBytes))
 }
 
 // verifyEntries checks the entries written, with the sets that they are of,

@@ -196,22 +196,29 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 		t.Fatalf("Sort computed ORDER BY key 40 MiB: count=%d memory=%d, want 4 and >= %d", sink.count, acct.Memory(), 4*(10<<20))
 	}
 
-	// 2. runHeapPage with computed ORDER BY expression:
-	// page_size=7 (maxHeap=8 -> 8 x 10 MiB > 64 MiB) fails.
+	// 2. runHeapPage with computed ORDER BY expression, whose key of each row
+	// is 60 KiB, under the limit of the key of a row of a page:
+	// page_size=1199 (maxHeap=1200 -> 1200 x 60 KiB > 64 MiB) fails.
+	pageChunk := types.StringValue(strings.Repeat("k", 60<<10))
+	pageRows := make([][]types.Value, 1200)
+	for i := range pageRows {
+		pageRows[i] = []types.Value{types.Int64Value(int64(i + 1))}
+	}
+	_, pageTx := memTable(t, nil, pageRows)
 	const pageSQL = "SELECT id FROM t ORDER BY ($p1 || CAST(id AS STRING)), id"
-	p := planSQL(t, tx, pageSQL, []types.Value{chunk}, true)
+	p := planSQL(t, pageTx, pageSQL, []types.Value{pageChunk}, true)
 	acct = newMemAcct(t, nil)
-	_, err = StreamPage(tx, acct, p, bind.Values([]types.Value{chunk}...), &pageTestLeader{}, PageRequest{Size: 7}, &sinkRows{})
-	wantStatementMemoryLimit(t, "runHeapPage computed ORDER BY key 80 MiB", err)
+	_, err = StreamPage(pageTx, acct, p, bind.Values([]types.Value{pageChunk}...), &pageTestLeader{}, PageRequest{Size: 1199}, &sinkRows{})
+	wantStatementMemoryLimit(t, "runHeapPage computed ORDER BY key 70 MiB", err)
 	if acct.Memory() != 0 {
 		t.Fatalf("runHeapPage leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory())
 	}
 
-	// page_size=3 (maxHeap=4 -> 4 x 10 MiB <= 64 MiB) across all 8 rows succeeds
-	// via eviction and releases all held bytes when done.
+	// page_size=3 (maxHeap=4 -> 4 x 60 KiB <= 64 MiB) across all 1200 rows
+	// succeeds via eviction and releases all held bytes when done.
 	acct = newMemAcct(t, nil)
 	sink = &sinkRows{}
-	tokens, err := StreamPage(tx, acct, p, bind.Values([]types.Value{chunk}...), &pageTestLeader{}, PageRequest{Size: 3}, sink)
+	tokens, err := StreamPage(pageTx, acct, p, bind.Values([]types.Value{pageChunk}...), &pageTestLeader{}, PageRequest{Size: 3}, sink)
 	if err != nil {
 		t.Fatalf("runHeapPage computed ORDER BY key page_size=3 failed: %v", err)
 	}

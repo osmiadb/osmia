@@ -739,7 +739,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// 7. 4 KiB index entry key limit (INVALID_VALUE) on exact boundary (4096 ok, 4097 fails),
 	// counted with the chunk of the largest row ID whatever the row ID of the row.
 	probeFwd, _ := keyspace.BitmapForwardKey(22, 1, kt, keyspace.BitmapOf(keyspace.String("")), lastBitmapChunk)
-	maxStrLen := keyMaxBytes - len(probeFwd)
+	maxStrLen := KeyMaxBytes - len(probeFwd)
 	rFit := encoded(t, tbl, makeItemValues(true, "t1", 40, types.StringValue(strings.Repeat("a", maxStrLen)), types.Int64Value(1), strArray(), types.Null(), types.Null()))
 	if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: rFit}); err != nil {
 		t.Fatalf("4 KiB exact index key failed: %v", err)

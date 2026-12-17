@@ -200,11 +200,12 @@ func (t Table) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tena
 // SIZE_LIMIT_EXCEEDED.
 const rowMaxBytes = 32 << 20
 
-// keyMaxBytes is the limit of the size of the primary key of a row, counted
+// KeyMaxBytes is the limit of the size of the primary key of a row, counted
 // in the bytes of the encoded key of the row: the tag of its kind, the ID of
-// the table, and the values of the primary key. A statement that writes a
-// row with a larger key fails with INVALID_VALUE.
-const keyMaxBytes = 4 << 10
+// the table, and the values of the primary key. The key of each entry of an
+// index or of a UNIQUE constraint of the row has the same limit. A
+// statement that writes a row with a larger key fails with INVALID_VALUE.
+const KeyMaxBytes = 4 << 10
 
 // Row is a row of a table: its values, one for each column of the table in
 // the order of its columns, and its key. A Row from Encode also has the
@@ -245,7 +246,7 @@ func columnError(err error, t Table, c catalog.Column) error {
 // type has no NULL, such as a field of a Struct, INVALID_VALUE when the value of the
 // tenant column breaks the rule of tenant IDs, TENANT_MISMATCH when the row
 // is of another tenant than the transaction, INVALID_VALUE when the key of
-// the row is larger than keyMaxBytes, and SIZE_LIMIT_EXCEEDED when the value
+// the row is larger than KeyMaxBytes, and SIZE_LIMIT_EXCEEDED when the value
 // of the row is larger than rowMaxBytes.
 func Encode(t Table, values []types.Value) (Row, error) {
 	def := t.Def
@@ -277,9 +278,9 @@ func Encode(t Table, values []types.Value) (Row, error) {
 	if err != nil {
 		return Row{}, err
 	}
-	if len(key) > keyMaxBytes {
+	if len(key) > KeyMaxBytes {
 		//msgcheck:allow the message holds the names of a table and a constraint and sizes, which the rule allows
-		return Row{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", def.PrimaryKey.Name, t.Name, len(key), keyMaxBytes))
+		return Row{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the primary key %s of a row of the table %s has %d bytes, more than the limit of %d bytes of a key", def.PrimaryKey.Name, t.Name, len(key), KeyMaxBytes))
 	}
 	if len(value) > rowMaxBytes {
 		//msgcheck:allow the message holds the name of a table and sizes, which the rule allows

@@ -59,8 +59,9 @@ type serverSpec struct {
 	// KeepWAL is the directory to which the disk of the server moves each
 	// segment that the WAL of the data directory removes. "" keeps none.
 	KeepWAL string `json:"keep_wal,omitempty"`
-	// SmallThresholds turns on the small thresholds of the test-only build.
-	// The release build has none.
+	// SmallThresholds turns on the small thresholds of the test-only build,
+	// and the small cutoff of the scan of a page. The release build has
+	// none.
 	SmallThresholds bool `json:"small_thresholds,omitempty"`
 	// Defects names the defect switches of the test-only build that the
 	// process turns on before the server starts.
@@ -149,6 +150,7 @@ func runServer(path string) serverexitcodes.Item {
 		return startupFailed(ctx, logging.New(os.Stdout, slog.LevelInfo), err)
 	}
 	testport.SetSmallThresholds(spec.SmallThresholds)
+	testport.SetSmallPageScan(spec.SmallThresholds)
 	var hold <-chan struct{}
 	if spec.HoldSteps {
 		if !testport.Enabled {

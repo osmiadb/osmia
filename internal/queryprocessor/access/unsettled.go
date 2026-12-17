@@ -198,7 +198,7 @@ func (o UnsettledPageOptions) limit() int64 {
 	case o.ScanLimit > 0:
 		return o.ScanLimit
 	}
-	return PageScanMaxBytes
+	return pageScanLimit()
 }
 
 // ScanUnsettled reads the unsettled events in the range rng of the Consumer

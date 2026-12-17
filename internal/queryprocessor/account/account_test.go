@@ -396,3 +396,28 @@ func TestTheRecordOfTheReadsShrinksByANegativeChange(t *testing.T) {
 		t.Errorf("the record after the refused growth is %d bytes, want the limit", tx.ReadRecord())
 	}
 }
+
+// The ORDER BY key of each row of a page is at most PageOrderKeyMax bytes.
+// Each key counts alone, not added to the others, and the statement keeps
+// the largest, also of the keys that its scopes record. A key one byte over
+// the limit fails with SIZE_LIMIT_EXCEEDED, and the peak does not count it.
+func TestThePageOrderKeyOfARowIsAtMostTheLimit(t *testing.T) {
+	st := newTransaction(t).Statement()
+	for _, size := range []int{1000, PageOrderKeyMax - 1000, 2000} {
+		if err := st.RecordPageOrderKey(size); err != nil {
+			t.Fatalf("a key of %d bytes = %v, want nil", size, err)
+		}
+	}
+	if got := st.PeakPageOrderKey(); got != PageOrderKeyMax-1000 {
+		t.Fatalf("the peak key is %d, want %d", got, PageOrderKeyMax-1000)
+	}
+	scope := st.Scope()
+	if err := scope.RecordPageOrderKey(PageOrderKeyMax); err != nil {
+		t.Fatalf("a key of the limit in a scope = %v, want nil", err)
+	}
+	scope.Release()
+	wantLimit(t, "a key of the limit and one byte more", st.RecordPageOrderKey(PageOrderKeyMax+1), reasons.SizeLimitExceeded, "page_order_key")
+	if got := st.PeakPageOrderKey(); got != PageOrderKeyMax {
+		t.Errorf("the peak key after the refused key is %d, want the limit %d", got, PageOrderKeyMax)
+	}
+}

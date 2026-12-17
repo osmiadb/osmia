@@ -67,7 +67,7 @@ func (o StreamPageOptions) limit() int64 {
 	if o.ScanLimit > 0 {
 		return o.ScanLimit
 	}
-	return PageScanMaxBytes
+	return pageScanLimit()
 }
 
 // ScanStreamPage reads a page of the events of the Stream s in the order of

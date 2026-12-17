@@ -384,3 +384,38 @@ func TestAnOrderByTheFirstColumnOfThePrimaryKeyLeavesTheReadToWhere(t *testing.T
 		}
 	}
 }
+
+// A paginated scan reads in the order of a UNIQUE constraint when the items
+// of ORDER BY after the columns of the constraint are columns of the
+// constraint or of the primary key. Another column after them, whose value
+// can be as large as a row, takes a heap page: a page that ends past a row
+// that WHERE excludes holds the values of the items on that row in its
+// token.
+func TestAnOrderOfAUniqueConstraintEndsWithColumnsOfAKey(t *testing.T) {
+	tbl := uniques(t)
+	for _, c := range []struct {
+		sql    string
+		unique bool
+	}{
+		{"SELECT * FROM t WHERE w = 1 AND u2 IS NOT NULL ORDER BY u2", true},
+		{"SELECT * FROM t WHERE w = 1 AND u2 IS NOT NULL ORDER BY u2, id", true},
+		{"SELECT * FROM t WHERE w = 1 AND u2 IS NOT NULL ORDER BY u2 DESC, id, u2, id DESC", true},
+		{"SELECT * FROM t WHERE w = 1 AND u2 IS NOT NULL ORDER BY u2, v", false},
+		{"SELECT * FROM t WHERE w = 1 AND u2 IS NOT NULL ORDER BY u2, id, x", false},
+	} {
+		parsed, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		cat := oneTable{t: tbl}
+		bound, err := bind.Bind(parsed, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Paginated: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bp := Scans(Build(bound.Statement))[0].Bitmap
+		got := bp != nil && bp.OrderByKey && bp.OrderKey.Kind == catalog.UniqueKeyKind
+		if got != c.unique {
+			t.Errorf("%s reads in the order of a UNIQUE constraint: %v, want %v", c.sql, got, c.unique)
+		}
+	}
+}

@@ -155,6 +155,10 @@ const (
 	// across server clock advances exceeding the 5-minute SNAPSHOT_EXPIRED
 	// limit between pages.
 	SceneSQLCLIPaginationPastSnapshotLimit = "sql_cli_pagination_past_snapshot_limit"
+	// ScenePageStoppedWithNoRow is a page of a paginated read that gave no
+	// row and a token in its direction: it stopped at the limit of its scan
+	// before a row of WHERE.
+	ScenePageStoppedWithNoRow = "page_stopped_with_no_row"
 	// SceneBitmapIndexConcurrentWrites is concurrent INSERT, UPDATE, and DELETE
 	// operations by multiple workers on the same multi-index bitmap table and
 	// tenant updating multiple single-column bitmap indexes while preserving
@@ -503,7 +507,7 @@ var TxSceneNames = slices.Concat(DynamicSceneNames, []string{
 	SceneTenantsOverlap, SceneDDLDMLMixRejected, SceneTenantSharedRejected, ScenePurgeAndWrites, SceneKillAfterPurge,
 	SceneInteractiveConflict, SceneCutAfterCommit, SceneResendUnknown, SceneSameKeyAtOnce,
 	SceneResendAfterTTL, SceneBeginWaitsForKey, SceneSameKeyOtherTenant, SceneIdempotencyKeyReused, SceneCrossTenantMultiShardQuery,
-	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit,
+	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit, ScenePageStoppedWithNoRow,
 	SceneBitmapIndexConcurrentWrites, SceneBitmapPaginatedMultiFilterOverlapsWrites, SceneBitmapWorkingMemoryLimitExceeded,
 	SceneCompositeLinkParentDeleteChildInsert, SceneSharedUpdateVsTenantWriteConflict, SceneCrossLinkOrderPagination,
 })

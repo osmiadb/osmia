@@ -25,6 +25,55 @@ type pageBoundary struct {
 	key       []history.Value
 	isPrev    bool
 	inclusive bool
+	// place says how sure the boundary is at key: a page that stopped at
+	// the limit of its scan resumes past rows that the history does not
+	// show. A nil key is the start of the rows in the direction of the
+	// token.
+	place boundPlace
+}
+
+// boundPlace is where the place of a page_token is, from key of its
+// pageBoundary, in the direction of the token.
+type boundPlace uint8
+
+const (
+	// placeAt is a place at key.
+	placeAt boundPlace = iota
+	// placeAtOrPast is a place at key or further in the direction of the
+	// token: a page that read rows up to key stopped at the limit of its
+	// scan, past rows that WHERE excluded. A read of the token can pass
+	// over the rows of WHERE that follow key.
+	placeAtOrPast
+	// placeAtOrBefore is a place at key or before it in the direction of
+	// the token: the token back of a page with no row that read from a
+	// placeAtOrPast token. A read of the token can give the rows of WHERE
+	// before key.
+	placeAtOrBefore
+	// placeUnknown is a place that the rows of the history do not bound.
+	placeUnknown
+)
+
+// reversed returns the place of a token back, against the direction of the
+// token of p, from the same place.
+func (p boundPlace) reversed() boundPlace {
+	switch p {
+	case placeAtOrPast:
+		return placeAtOrBefore
+	case placeAtOrBefore:
+		return placeAtOrPast
+	case placeAt, placeUnknown:
+	}
+	return p
+}
+
+// ahead returns the place of the token ahead of a page with no row that
+// read from a token at p, and stopped at the limit of its scan: further in
+// the direction of the read than p.
+func (p boundPlace) ahead() boundPlace {
+	if p == placeAt || p == placeAtOrPast {
+		return placeAtOrPast
+	}
+	return placeUnknown
 }
 
 // isDirectOrderColumn reports whether sc names a direct column of table t
@@ -106,55 +155,47 @@ func hasRangeBeyond(ps *sqlmodel.Paged, key []history.Value, isPrev bool) bool {
 	return false
 }
 
-// slicePage computes the expected page rows and whether more rows must/may
-// exist in the requested direction for pageSize and optional boundary b.
-func slicePage(ps *sqlmodel.Paged, pageSize uint32, b *pageBoundary) (want []sqlmodel.PagedRow, mustMore, mayMore bool, err error) {
-	isPrev := b != nil && b.isPrev
-	var cand []sqlmodel.PagedRow
+// readOrder returns the rows of ps in the direction of the read of the
+// boundary b, and the number of them that lie before the place of b, which
+// a read from the place of b does not give.
+func readOrder(ps *sqlmodel.Paged, b *pageBoundary) (rows []sqlmodel.PagedRow, before int, err error) {
+	rows = ps.Rows
 	if b == nil {
-		cand = ps.Rows
-	} else {
-		for _, r := range ps.Rows {
-			c, cerr := ps.Compare(r.Key, b.key)
-			if cerr != nil {
-				return nil, false, false, cerr
-			}
-			if !isPrev {
-				if (b.inclusive && c >= 0) || (!b.inclusive && c > 0) {
-					cand = append(cand, r)
-				}
-			} else {
-				if (b.inclusive && c <= 0) || (!b.inclusive && c < 0) {
-					cand = append(cand, r)
-				}
-			}
+		return rows, 0, nil
+	}
+	if b.isPrev {
+		rows = slices.Clone(rows)
+		slices.Reverse(rows)
+	}
+	if b.key == nil {
+		return rows, 0, nil
+	}
+	for _, r := range rows {
+		c, cerr := ps.Compare(r.Key, b.key)
+		if cerr != nil {
+			return nil, 0, cerr
 		}
-	}
-	n := int(pageSize)
-	if !isPrev {
-		if len(cand) > n {
-			return cand[:n], true, true, nil
+		if b.isPrev {
+			c = -c
 		}
-		want = cand
-		if len(want) == n && len(want) > 0 && hasRangeBeyond(ps, want[len(want)-1].Key, false) {
-			return want, false, true, nil
+		if c > 0 || (c == 0 && b.inclusive) {
+			break
 		}
-		return want, false, false, nil
+		before++
 	}
-	if len(cand) > n {
-		return cand[len(cand)-n:], true, true, nil
-	}
-	want = cand
-	if len(want) == n && len(want) > 0 && hasRangeBeyond(ps, want[0].Key, true) {
-		return want, false, true, nil
-	}
-	return want, false, false, nil
+	return rows, before, nil
 }
 
 // matchPageResult checks whether the server's StepResult got matches the
 // expected page of ps for step with optional boundary b. On match, it records
 // any emitted next/prev page tokens into nextBounds for subsequent steps in
 // the same single-snapshot operation.
+//
+// A page in the order of a key can stop at the limit of its scan: it then
+// gives fewer rows than page_size, the first rows of WHERE after its
+// boundary (the rows nearest to it, for a read back), and a token in its
+// direction. The place of that token is past its last row, at the last row
+// that the scan passed, so the boundary of the token is placeAtOrPast.
 func matchPageResult(ps *sqlmodel.Paged, step history.Step, got history.StepResult, method string, b *pageBoundary, nextBounds map[string]pageBoundary) (string, error) {
 	if len(got.Rows) > int(step.PageSize) {
 		return fmt.Sprintf("returned %d rows, exceeding page_size %d", len(got.Rows), step.PageSize), nil
@@ -172,50 +213,127 @@ func matchPageResult(ps *sqlmodel.Paged, step history.Step, got history.StepResu
 	if step.PageToken != "" && isPrev && got.NextPageToken == "" {
 		return "returned empty next_page_token on a backward page", nil
 	}
-	want, mustMore, mayMore, err := slicePage(ps, step.PageSize, b)
+	rows, before, err := readOrder(ps, b)
 	if err != nil {
 		return "", err
 	}
-	if len(got.Rows) != len(want) {
-		return fmt.Sprintf("returned %d rows, want %d", len(got.Rows), len(want)), nil
-	}
-	for r := range want {
-		gotRow := make([]history.Value, len(got.Rows[r]))
-		for k, v := range got.Rows[r] {
-			gotRow[k] = sqlmodel.ResultValue(v)
+	// gotRows are the rows of the page in the direction of the read.
+	gotRows := make([]string, len(got.Rows))
+	for r, row := range got.Rows {
+		vals := make([]history.Value, len(row))
+		for k, v := range row {
+			vals[k] = sqlmodel.ResultValue(v)
 		}
-		if gt := history.RowText(gotRow); gt != want[r].Text {
-			return fmt.Sprintf("row %d is %s, want %s", r, gt, want[r].Text), nil
-		}
+		gotRows[r] = history.RowText(vals)
 	}
-	gotMore := got.NextPageToken != ""
 	if isPrev {
-		gotMore = got.PrevPageToken != ""
+		slices.Reverse(gotRows)
 	}
-	if mustMore && !gotMore {
+	ahead, back := got.NextPageToken, got.PrevPageToken
+	if isPrev {
+		ahead, back = back, ahead
+	}
+	place := placeAt
+	if b != nil {
+		place = b.place
+	}
+	// The page gives rows[from : from+len(gotRows)]: from is before for a
+	// place at the boundary, and can be after it, or before it, for a place
+	// that the history does not show.
+	lo, hi := before, before
+	switch place {
+	case placeAtOrPast:
+		hi = len(rows)
+	case placeAtOrBefore:
+		lo = 0
+	case placeUnknown:
+		lo, hi = 0, len(rows)
+	case placeAt:
+	}
+	full := len(gotRows) == int(step.PageSize)
+	from := -1
+	for at := lo; at <= hi && at+len(gotRows) <= len(rows); at++ {
+		if slices.EqualFunc(gotRows, rows[at:at+len(gotRows)], func(g string, w sqlmodel.PagedRow) bool { return g == w.Text }) {
+			from = at
+			break
+		}
+	}
+	end := len(rows)
+	if len(gotRows) > 0 {
+		if from < 0 {
+			return fmt.Sprintf("returned %d rows that are not the rows of the range after the boundary, in their order", len(gotRows)), nil
+		}
+		end = from + len(gotRows)
+	} else if place == placeAt || place == placeAtOrBefore {
+		end = before
+	}
+	switch {
+	case full && end < len(rows) && ahead == "":
 		return "returned empty continuation token when more rows exist", nil
-	}
-	if !mayMore && gotMore {
+	case full && end == len(rows) && ahead != "" && !hasRangeBeyond(ps, rows[end-1].Key, isPrev):
 		return "returned non-empty continuation token at the end of the range", nil
+	case !full && ahead == "" && end < len(rows) && (len(gotRows) > 0 || place == placeAt || place == placeAtOrBefore):
+		return fmt.Sprintf("returned %d rows and no continuation token, want %d", len(gotRows), min(len(rows)-end+len(gotRows), int(step.PageSize))), nil
 	}
 	if nextBounds != nil {
-		if len(want) > 0 {
-			if got.NextPageToken != "" {
-				nextBounds[got.NextPageToken] = pageBoundary{sql: step.SQL, params: step.Params, key: want[len(want)-1].Key, isPrev: false, inclusive: false}
+		for tok, nb := range pageBounds(step, b, len(got.Rows), ahead, back, func(first bool) ([]history.Value, bool) {
+			if first {
+				return rows[from].Key, true
 			}
-			if got.PrevPageToken != "" {
-				nextBounds[got.PrevPageToken] = pageBoundary{sql: step.SQL, params: step.Params, key: want[0].Key, isPrev: true, inclusive: false}
-			}
-		} else if b != nil {
-			if !isPrev && got.PrevPageToken != "" {
-				nextBounds[got.PrevPageToken] = pageBoundary{sql: step.SQL, params: step.Params, key: b.key, isPrev: true, inclusive: true}
-			}
-			if isPrev && got.NextPageToken != "" {
-				nextBounds[got.NextPageToken] = pageBoundary{sql: step.SQL, params: step.Params, key: b.key, isPrev: false, inclusive: true}
-			}
+			return rows[end-1].Key, true
+		}) {
+			nextBounds[tok] = nb
 		}
 	}
 	return "", nil
+}
+
+// pageBounds returns the boundaries of the tokens ahead and back of a page
+// of n rows of step, read from the boundary b, or from the start when b is
+// nil. key returns the key of the first row of the page in the direction
+// of the read, or of the last one, and false when the rows do not show it;
+// the token of that key then has no boundary. The token back of a page with rows
+// resumes before its first row. The token ahead resumes after the last row
+// of a full page, and at the last row that the scan passed for a page with
+// fewer rows. The tokens of a page with no row resume at the boundary b,
+// back, or past it, ahead.
+func pageBounds(step history.Step, b *pageBoundary, n int, ahead, back string, key func(first bool) ([]history.Value, bool)) map[string]pageBoundary {
+	isPrev := b != nil && b.isPrev
+	at := func(key []history.Value, prev, inclusive bool, place boundPlace) pageBoundary {
+		return pageBoundary{sql: step.SQL, params: step.Params, key: key, isPrev: prev, inclusive: inclusive, place: place}
+	}
+	out := map[string]pageBoundary{}
+	switch {
+	case n > 0:
+		if k, ok := key(true); ok && back != "" {
+			out[back] = at(k, !isPrev, false, placeAt)
+		}
+		if k, ok := key(false); ok && ahead != "" {
+			place := placeAt
+			if n < int(step.PageSize) {
+				place = placeAtOrPast
+			}
+			out[ahead] = at(k, isPrev, false, place)
+		}
+	case b == nil:
+		if ahead != "" {
+			out[ahead] = at(nil, false, false, placeAtOrPast)
+		}
+	default:
+		if back != "" {
+			// A place past the start of the rows is anywhere for a read
+			// back.
+			place := b.place.reversed()
+			if b.key == nil {
+				place = placeUnknown
+			}
+			out[back] = at(b.key, !isPrev, true, place)
+		}
+		if ahead != "" {
+			out[ahead] = at(b.key, isPrev, b.inclusive, b.place.ahead())
+		}
+	}
+	return out
 }
 
 // extractRowOrderKey extracts the completed ORDER BY key from a returned row
@@ -278,34 +396,32 @@ func (c *TxChecker) buildTokenBounds() {
 			completed := completedOrder(t, spec.order)
 			step := op.Request.Steps[j]
 			sr := res[j]
-			if len(sr.Rows) > 0 {
-				if firstKey, ok := extractRowOrderKey(sr.Columns, sr.Rows[0], completed); ok && sr.PrevPageToken != "" {
-					c.tokenBounds[sr.PrevPageToken] = pageBoundary{
-						sql: step.SQL, params: step.Params, tenant: op.Request.Tenant,
-						key: firstKey, isPrev: true, inclusive: false,
-					}
+			var b *pageBoundary
+			if step.PageToken != "" {
+				tb, ok := c.tokenBounds[step.PageToken]
+				if !ok {
+					tb = pageBoundary{isPrev: step.PageDir == history.PageBackward, place: placeUnknown}
 				}
-				if lastKey, ok := extractRowOrderKey(sr.Columns, sr.Rows[len(sr.Rows)-1], completed); ok && sr.NextPageToken != "" {
-					c.tokenBounds[sr.NextPageToken] = pageBoundary{
-						sql: step.SQL, params: step.Params, tenant: op.Request.Tenant,
-						key: lastKey, isPrev: false, inclusive: false,
-					}
+				b = &tb
+			}
+			ahead, back := sr.NextPageToken, sr.PrevPageToken
+			if b != nil && b.isPrev {
+				ahead, back = back, ahead
+			}
+			if len(sr.Rows) == 0 && ahead != "" {
+				c.scenes[ScenePageStoppedWithNoRow]++
+			}
+			for tok, nb := range pageBounds(step, b, len(sr.Rows), ahead, back, func(first bool) ([]history.Value, bool) {
+				// The first row in the direction of the read is the first
+				// row of the page, or its last row for a read back.
+				r := 0
+				if first == (b != nil && b.isPrev) {
+					r = len(sr.Rows) - 1
 				}
-			} else if step.PageToken != "" {
-				if b, ok := c.tokenBounds[step.PageToken]; ok {
-					if !b.isPrev && sr.PrevPageToken != "" {
-						c.tokenBounds[sr.PrevPageToken] = pageBoundary{
-							sql: b.sql, params: b.params, tenant: b.tenant,
-							key: b.key, isPrev: true, inclusive: true,
-						}
-					}
-					if b.isPrev && sr.NextPageToken != "" {
-						c.tokenBounds[sr.NextPageToken] = pageBoundary{
-							sql: b.sql, params: b.params, tenant: b.tenant,
-							key: b.key, isPrev: false, inclusive: true,
-						}
-					}
-				}
+				return extractRowOrderKey(sr.Columns, sr.Rows[r], completed)
+			}) {
+				nb.tenant = op.Request.Tenant
+				c.tokenBounds[tok] = nb
 			}
 		}
 	}
@@ -369,6 +485,9 @@ func (c *TxChecker) checkPageChains() {
 			bwdBoundKey  []history.Value
 			hasBwdBound  bool
 			bwdInclusive bool
+			// fwdCut says that the last forward page stopped at the limit
+			// of its scan: its next token resumes past its last row.
+			fwdCut bool
 		)
 		for idx, i := range list {
 			op := c.ops[i]
@@ -428,10 +547,15 @@ func (c *TxChecker) checkPageChains() {
 					}
 					fwdLastKey, hasFwdLast = rowKeys[len(rowKeys)-1], true
 					bwdBoundKey, hasBwdBound, bwdInclusive = rowKeys[0], true, false
-				} else if hasFwdLast {
+				} else if hasFwdLast && !fwdCut {
 					// Empty trailing forward page -> its prev_page_token is inclusive of fwdLastKey.
 					bwdBoundKey, hasBwdBound, bwdInclusive = fwdLastKey, true, true
+				} else {
+					// The page read from a place past fwdLastKey, which no
+					// row shows: its prev_page_token resumes there.
+					hasBwdBound = false
 				}
+				fwdCut = sr.NextPageToken != "" && len(sr.Rows) < int(step.PageSize)
 			} else {
 				if sr.NextPageToken == "" {
 					c.add("TX-3", "paginated backward Query operation %d (chain %d) returned empty next_page_token", op.ID, k.chain)

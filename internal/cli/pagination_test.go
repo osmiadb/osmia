@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -785,7 +786,7 @@ func TestSQLInteractivePagerEOFAndZeroRowCutoffAndTxAbort(t *testing.T) {
 	addr := startMockPagedServer(t, db)
 
 	// 1. Inside BEGIN, page 2 hits SNAPSHOT_EXPIRED -> tx aborts, and ROLLBACK ends it; session continues.
-	// 2. Outside BEGIN, 0-row cutoff page displays (0 rows) and prompts; 'n' shows row 42; EOF leaves pager cleanly.
+	// 2. Outside BEGIN, the 0-row cutoff page leads at once to row 42; 'n' reads the last page, which has no row and shows (0 rows); EOF leaves pager cleanly.
 	input := "BEGIN;\nSELECT id FROM t ORDER BY id;\nn\nROLLBACK;\nSELECT id FROM t ORDER BY id;\nn\n"
 	var stdout, stderr bytes.Buffer
 	code := Run(t.Context(), []string{"sql", "--addr", addr, "--format", "table", "--page-size", "2"}, IO{
@@ -801,8 +802,8 @@ func TestSQLInteractivePagerEOFAndZeroRowCutoffAndTxAbort(t *testing.T) {
 	if !strings.Contains(stderr.String(), "SNAPSHOT_EXPIRED") || !strings.Contains(stderr.String(), "the transaction is aborted") || !strings.Contains(stderr.String(), "osmia!> ") {
 		t.Errorf("stderr missing SNAPSHOT_EXPIRED rollback message:\n%s", stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "(0 rows)") || !strings.Contains(stdout.String(), "42") {
-		t.Errorf("stdout missing 0-row cutoff table and row 42:\n%s", stdout.String())
+	if i := strings.Index(stdout.String(), "42"); i < 0 || !strings.Contains(stdout.String()[i:], "(0 rows)") || strings.Contains(stdout.String()[:i], "(0 rows)") {
+		t.Errorf("stdout wants row 42 and then the last page of 0 rows:\n%s", stdout.String())
 	}
 }
 
@@ -863,5 +864,148 @@ func TestSQLPageSizeRunsAnUnpageableShapeWithoutPagination(t *testing.T) {
 				t.Errorf("%q sent the page sizes %v, want [%d]", script, sizes, want)
 			}
 		}
+	}
+}
+
+// cutoffPages are the pages of a paginated SELECT whose scans stop at their
+// limit before a row: the page of "" and of c1 has no row and a next token,
+// as has p3 a previous token. n1 is the last page, with no row.
+var cutoffPages = map[string]pagedPage{
+	"":   {cols: idCols(), next: "c1"},
+	"c1": {cols: idCols(), next: "c2", prev: "b1"},
+	"c2": {cols: idCols(), rows: []*osmiav1.Row{idRow(1), idRow(2)}, next: "n1", prev: "p2"},
+	"n1": {cols: idCols(), prev: "p3"},
+	"p3": {cols: idCols(), next: "x", prev: "p4"},
+	"p4": {cols: idCols(), rows: []*osmiav1.Row{idRow(0)}, next: "n9"},
+}
+
+// The interactive pager reads the page of the token of a page with no row
+// at once, forward and back, as such a page stopped at the limit of its
+// scan and the rows go on past it. It prompts only at a page with rows, or
+// at a last page with no row, which shows "(0 rows)" and still offers the
+// other direction. This holds outside BEGIN and inside it.
+func TestSQLInteractivePagerPassesPagesWithNoRowThatHaveAToken(t *testing.T) {
+	for _, inTx := range []bool{false, true} {
+		db := &mockPagedDB{
+			queryHandler: func(req *osmiav1.QueryRequest) pagedPage { return cutoffPages[req.GetPageToken()] },
+			txHandler:    func(st *osmiav1.SqlStep) (pagedPage, bool) { return cutoffPages[st.GetPageToken()], false },
+		}
+		addr := startMockPagedServer(t, db)
+		input := "SELECT id FROM t ORDER BY id;\nn\np\nq\n"
+		if inTx {
+			input = "BEGIN;\n" + input + "ROLLBACK;\n"
+		}
+		var stdout, stderr bytes.Buffer
+		code := Run(t.Context(), []string{"sql", "--addr", addr, "--format", "table", "--page-size", "2"}, IO{
+			Stdin:         strings.NewReader(input),
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+			StdinTerminal: true,
+			LookupEnv:     noEnv,
+		})
+		if code != clidefs.ExitCode0 {
+			t.Fatalf("in a transaction %v: exited with %d, want 0 (stderr=%q)", inTx, code.Code(), stderr.String())
+		}
+		var calls []string
+		db.mu.Lock()
+		for _, c := range db.queryCalls {
+			calls = append(calls, c.pageToken)
+		}
+		for _, c := range db.txStepCalls {
+			calls = append(calls, c.pageToken)
+		}
+		db.mu.Unlock()
+		if want := []string{"", "c1", "c2", "n1", "p3", "p4"}; !slices.Equal(calls, want) {
+			t.Errorf("in a transaction %v: the pages of the tokens %q, want %q", inTx, calls, want)
+		}
+		want := "id\n--\n1\n2\n(2 rows)\nid\n--\n(0 rows)\nid\n--\n0\n(1 row)\n"
+		if inTx {
+			want = "BEGIN\n" + want + "ROLLBACK\n"
+		}
+		if stdout.String() != want {
+			t.Errorf("in a transaction %v: stdout =\n%s\nwant:\n%s", inTx, stdout.String(), want)
+		}
+		prompts := regexp.MustCompile(`-- (more|end) \[[^]]*\] -- `).FindAllString(stderr.String(), -1)
+		if want := []string{pagerPrompt(true, true), pagerPrompt(false, true), pagerPrompt(true, false)}; !slices.Equal(prompts, want) {
+			t.Errorf("in a transaction %v: the prompts on stderr are %q, want %q: one at each page with rows, and one at the last page", inTx, prompts, want)
+		}
+	}
+}
+
+// The end of the context of a statement stops the reading of pages with no
+// row: the interactive pager reads no page after it, and the statement
+// fails. In a transaction, the failure aborts the transaction.
+func TestSQLInteractivePagerStopsAtTheEndOfTheContext(t *testing.T) {
+	for _, inTx := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		var calls atomic.Int32
+		// Each page has no row and a token, so only the end of the
+		// context ends the reading.
+		endless := func(token string) pagedPage {
+			if calls.Add(1) == 3 {
+				cancel()
+			}
+			return pagedPage{cols: idCols(), next: token + "c"}
+		}
+		db := &mockPagedDB{
+			queryHandler: func(req *osmiav1.QueryRequest) pagedPage { return endless(req.GetPageToken()) },
+			txHandler:    func(st *osmiav1.SqlStep) (pagedPage, bool) { return endless(st.GetPageToken()), false },
+		}
+		addr := startMockPagedServer(t, db)
+		input := "SELECT id FROM t ORDER BY id;\n"
+		if inTx {
+			input = "BEGIN;\n" + input
+		}
+		var stdout, stderr bytes.Buffer
+		Run(ctx, []string{"sql", "--addr", addr, "--format", "table", "--page-size", "2"}, IO{
+			Stdin:         strings.NewReader(input),
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+			StdinTerminal: true,
+			LookupEnv:     noEnv,
+		})
+		cancel()
+		if n := calls.Load(); n != 3 {
+			t.Errorf("in a transaction %v: the pager read %d pages, want 3, the last at the end of the context", inTx, n)
+		}
+		if !strings.Contains(stderr.String(), "canceled") {
+			t.Errorf("in a transaction %v: stderr =\n%s\nwant the failure of the statement by the end of its context", inTx, stderr.String())
+		}
+		if inTx && !strings.Contains(stderr.String(), "aborted") {
+			t.Errorf("stderr =\n%s\nwant the abort of the transaction", stderr.String())
+		}
+		if want := map[bool]string{false: "", true: "BEGIN\n"}[inTx]; stdout.String() != want {
+			t.Errorf("in a transaction %v: stdout = %q, want %q: no page", inTx, stdout.String(), want)
+		}
+	}
+}
+
+// The interactive pager checks the context before each page that it reads
+// past a page with no row, also when reading a page does not: a page in a
+// transaction reads on the stream of the transaction.
+func TestRunPagedChecksTheContextBeforeEachPage(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout bytes.Buffer
+	s := &session{
+		out:   newResultWriter(formatTable, &stdout),
+		pager: func(bool, bool) (pagerAction, error) { return pagerQuit, errors.New("the pager is not asked") },
+	}
+	var tokens []string
+	err := s.runPaged(ctx, "", func(token string, _ bool) (pageResult, error) {
+		tokens = append(tokens, token)
+		switch len(tokens) {
+		case 3:
+			cancel()
+		case 10:
+			return pageResult{}, errors.New("the pager reads pages after the end of its context")
+		}
+		return pageResult{cols: idCols(), nextToken: token + "c"}, nil
+	})
+	if e, ok := errors.AsType[*statementError](err); !ok || !errors.Is(err, context.Canceled) || e.aborted {
+		t.Fatalf("runPaged = %v, want the failure of the statement by the end of its context", err)
+	}
+	if want := []string{"", "c", "cc"}; !slices.Equal(tokens, want) {
+		t.Errorf("runPaged read the pages of %q, want %q", tokens, want)
 	}
 }

@@ -94,9 +94,12 @@ func buildOrderOnlyBitmapPlan(t *bind.Table, order []bind.SortKey, paginated boo
 // column is not Nullable, or nonNull holds its position. The constraint
 // then holds one row for each set of their values, so the order of its key
 // is the order of order, whatever columns of t order holds after them.
-// Each item after them is a column of t: a page that ends past a row that
-// WHERE excludes takes the values of the items on that row, and a column
-// gives a value without evaluating an expression on the row. A scan of one
+// Each item after them is a column of the constraint or of the primary key:
+// a page that ends past a row that WHERE excludes takes the values of the
+// items on that row, a column gives a value without evaluating an
+// expression on the row, and the value of a column of a key is no larger
+// than the key, so the token of such a page stays within the size of a page
+// token. A scan of one
 // tenant reads one value of the tenant column, so order can leave it out.
 // It takes the first such constraint by name.
 func uniqueKeyOrder(t *bind.Table, order []bind.SortKey, at Place, nonNull []bool) (key catalog.Key, desc, ok bool) {
@@ -126,17 +129,25 @@ func uniqueKeyOrder(t *bind.Table, order []bind.SortKey, at Place, nonNull []boo
 				match = false
 			}
 		}
-		if match && next > 0 && directCols(order[next:], t, at) {
+		if match && next > 0 && keyCols(order[next:], t, at, k.columns) {
 			return k.key, desc, true
 		}
 	}
 	return catalog.Key{}, false, false
 }
 
-// directCols reports whether each item of order is a column of t.
-func directCols(order []bind.SortKey, t *bind.Table, at Place) bool {
+// keyCols reports whether each item of order is a column of t that is one
+// of the columns cols or a column of the primary key of t.
+func keyCols(order []bind.SortKey, t *bind.Table, at Place, cols []keyColumn) bool {
 	for _, k := range order {
-		if _, ok := directColPos(k.Value, t, at); !ok {
+		pos, ok := directColPos(k.Value, t, at)
+		if !ok {
+			return false
+		}
+		if !slices.ContainsFunc(cols, func(c keyColumn) bool { return c.pos == pos }) && !slices.ContainsFunc(t.Def.PrimaryKey.Columns, func(id catalog.ColumnID) bool {
+			p, _ := t.Def.ColumnIndex(id)
+			return p == pos
+		}) {
 			return false
 		}
 	}

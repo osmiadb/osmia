@@ -338,10 +338,10 @@ func TestAnEntryOverTheLimitOfAKeyFails(t *testing.T) {
 		return nil
 	}
 	m := &memTxn{keys: map[string][]byte{}}
-	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: encoded(t, tbl, at(keyMaxBytes))}); err != nil {
-		t.Errorf("Apply of a row with an entry of %d bytes = %v", keyMaxBytes, err)
+	if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: encoded(t, tbl, at(KeyMaxBytes))}); err != nil {
+		t.Errorf("Apply of a row with an entry of %d bytes = %v", KeyMaxBytes, err)
 	}
-	over := at(keyMaxBytes + 1)
+	over := at(KeyMaxBytes + 1)
 	m = &memTxn{keys: map[string][]byte{}}
 	err := Apply(m, statement(t), &tbl, "VALUES", Change{New: encoded(t, tbl, over)})
 	wantReason(t, "Apply of a row with an entry over the limit", err, reasons.InvalidValue)

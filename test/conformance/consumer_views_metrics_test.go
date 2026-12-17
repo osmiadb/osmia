@@ -44,7 +44,7 @@ func newConsumerFixture(t *testing.T, c combination) *consumerFixture {
 	f := &consumerFixture{s: s, cl: newClient(t, s, c.entryPoint), g: newClient(t, s, entryGRPC)}
 	f.cl.execDDL(t,
 		sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents),
-		sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 5, ack_wait = '10 seconds', max_deliver = 2, retry_delay_min = '2 seconds', retry_delay_max = '1 minute', dead_letter_max_age = '1 day', dead_letter_max_size = '2 MiB')"),
+		sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 5, ack_wait = '10 seconds', max_deliver = 2, retry_delay_min = '2 seconds', retry_delay_max = '1 minute', dead_letter_max_age = '1 day', dead_letter_max_size = '2 MiB', dead_letter_max_size_per_tenant = '1 MiB')"),
 	)
 	f.advance = stopClock(t, c.configuration, f.cl, control)
 	f.cl.emitIn(t, "beta",
@@ -84,12 +84,12 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		cl := f.cl
 		consumers := []string{
 			"schema_name", "consumer_name", "stream_schema", "stream_name", "max_inflight_per_tenant", "max_inflight", "ack_wait", "max_deliver",
-			"max_defer", "retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_size_bytes",
+			"max_defer", "retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_size_bytes", "dead_letter_max_size_per_tenant_bytes",
 		}
 		sql := "SELECT * FROM system.consumers ORDER BY consumer_name"
 		want := []*osmiav1.Row{
 			values(stringValue("public"), stringValue("w"), stringValue("public"), stringValue("jobs"), uint64Value(5), nullValue(), intervalValue(10, 0), uint64Value(2),
-				uint64Value(100), intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20)),
+				uint64Value(100), intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20), uint64Value(1<<20)),
 		}
 		cl.checkQueryIn(t, "", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
 		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
@@ -113,6 +113,11 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		if len(size) != 1 || len(tenantSize) != 1 || size[0].GetValues()[0].GetUint64Value() < 2 || !proto.Equal(size[0], tenantSize[0]) {
 			t.Errorf("the dead_letter_size_bytes of w = %v, and of its tenant acme %v, want the same size of 2 or more", size, tenantSize)
 		}
+		// With no event that a REDRIVE moved back, the limits of the DLQ
+		// count the DLQ alone.
+		held := []*osmiav1.Column{{Type: "BOOL"}}
+		cl.checkQueryIn(t, "", "SELECT dead_letter_held_bytes = dead_letter_size_bytes FROM system.consumer_stats WHERE consumer_name = 'w'", held, []*osmiav1.Row{values(boolValue(true))}, true)
+		cl.checkQueryIn(t, "acme", "SELECT dead_letter_held_bytes = dead_letter_size_bytes FROM system.consumer_tenants WHERE consumer_name = 'w'", held, []*osmiav1.Row{values(boolValue(true))}, true)
 		cl.queryFailsIn(t, "acme", statsSQL, invalid)
 		cl.queryFailsIn(t, "", "CROSS TENANT "+statsSQL, invalid)
 
@@ -303,7 +308,7 @@ func TestTheQueueViewsAndMetricsShowTheStateOfTheQueues(t *testing.T) {
 		s, control := startControlledIn(t, c.configuration)
 		cl, g := newClient(t, s, c.entryPoint), newClient(t, s, entryGRPC)
 		cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64),
-			sqlStep("CREATE QUEUE tq (ws tk_string, type STRING) TENANT KEY (ws) WITH (max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 5, max_deliver = 2)"),
+			sqlStep("CREATE QUEUE tq (ws tk_string, type STRING) TENANT KEY (ws) WITH (max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 5, max_deliver = 2, dead_letter_max_size_per_tenant = '1 MiB')"),
 			sqlStep("CREATE QUEUE uq (org tk_int64, type STRING) TENANT KEY (org)"),
 			sqlStep("CREATE QUEUE gq (type STRING) WITH (max_size = '2 MiB', max_inflight = 8, max_defer = 3)"),
 		)
@@ -342,13 +347,13 @@ func TestTheQueueViewsAndMetricsShowTheStateOfTheQueues(t *testing.T) {
 		str, u64, null, yes := stringValue, uint64Value, nullValue(), boolValue(true)
 		queues := []string{
 			"schema_name", "queue_name", "scope", "tenant_type", "tenant_key_column", "max_size_bytes", "max_size_per_tenant_bytes",
-			"max_inflight_per_tenant", "max_inflight", "max_deliver", "max_defer",
+			"max_inflight_per_tenant", "max_inflight", "max_deliver", "max_defer", "dead_letter_max_size_per_tenant_bytes",
 		}
 		queuesSQL := "SELECT " + strings.Join(queues, ", ") + " FROM system.queues ORDER BY queue_name"
 		cl.checkQueryIn(t, "", queuesSQL, columnsOf(t, systemviews.Queues, queues...), []*osmiav1.Row{
-			values(str("public"), str("gq"), str("GLOBAL"), null, null, u64(2<<20), null, null, u64(8), u64(20), u64(3)),
-			values(str("public"), str("tq"), str("TENANT"), str("public.tk_string"), str("ws"), null, u64(1<<20), u64(5), null, u64(2), u64(100)),
-			values(str("public"), str("uq"), str("TENANT"), str("public.tk_int64"), str("org"), null, null, u64(16), null, u64(20), u64(100)),
+			values(str("public"), str("gq"), str("GLOBAL"), null, null, u64(2<<20), null, null, u64(8), u64(20), u64(3), null),
+			values(str("public"), str("tq"), str("TENANT"), str("public.tk_string"), str("ws"), null, u64(1<<20), u64(5), null, u64(2), u64(100), u64(1<<20)),
+			values(str("public"), str("uq"), str("TENANT"), str("public.tk_int64"), str("org"), null, null, u64(16), null, u64(20), u64(100), null),
 		}, true)
 
 		stats := []string{
@@ -356,18 +361,18 @@ func TestTheQueueViewsAndMetricsShowTheStateOfTheQueues(t *testing.T) {
 			"deferred_count", "oldest_pending_age", "blocked_ordering_key_count", "scheduled_event_count", "next_scheduled_at", "dead_letter_count",
 			"dead_letter_dropped_count",
 		}
-		statsSQL := "SELECT " + strings.Join(stats, ", ") + ", size_bytes > 0, utilization_pct IS NULL, dead_letter_size_bytes > 0 FROM system.queue_stats ORDER BY queue_name"
-		statsCols := append(columnsOf(t, systemviews.QueueStats, stats...), &osmiav1.Column{Type: "BOOL"}, &osmiav1.Column{Type: "BOOL"}, &osmiav1.Column{Type: "BOOL"})
+		statsSQL := "SELECT " + strings.Join(stats, ", ") + ", size_bytes > 0, utilization_pct IS NULL, dead_letter_size_bytes > 0, dead_letter_held_bytes = dead_letter_size_bytes FROM system.queue_stats ORDER BY queue_name"
+		statsCols := append(columnsOf(t, systemviews.QueueStats, stats...), &osmiav1.Column{Type: "BOOL"}, &osmiav1.Column{Type: "BOOL"}, &osmiav1.Column{Type: "BOOL"}, &osmiav1.Column{Type: "BOOL"})
 		cl.checkQueryIn(t, "", statsSQL, statsCols, []*osmiav1.Row{
 			values(str("gq"), str("GLOBAL"), str("ACTIVE"), null, u64(1), u64(1), u64(0), u64(0), u64(0),
 				u64(0), intervalValue(3, 0), u64(0), u64(0), null, u64(1),
-				u64(0), yes, boolValue(false), yes),
+				u64(0), yes, boolValue(false), yes, yes),
 			values(str("tq"), str("TENANT"), str("ACTIVE"), null, u64(1), u64(1), u64(3), u64(1), u64(1),
 				u64(1), intervalValue(3, 0), u64(1), u64(1), later, u64(0),
-				u64(0), yes, yes, boolValue(false)),
+				u64(0), yes, yes, boolValue(false), yes),
 			values(str("uq"), str("TENANT"), str("ACTIVE"), null, u64(0), u64(1), u64(0), u64(0), u64(0),
 				u64(0), intervalValue(3, 0), u64(0), u64(0), null, u64(0),
-				u64(0), yes, yes, boolValue(false)),
+				u64(0), yes, yes, boolValue(false), yes),
 		}, true)
 
 		tenantNames := []string{

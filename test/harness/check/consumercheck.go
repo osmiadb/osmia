@@ -101,9 +101,14 @@ import (
 //     keeps the difference at most 1 while both tenants can take one, from
 //     what each could take at the start of the entry.
 //   - EV-9: after each entry, the DLQ of a Consumer on a shard has at most
-//     its dead_letter_max_size bytes of events, with the events that a
-//     REDRIVE moved back out of its Stream, which no SEEK deletes (EV-2), and
-//     the events of a Queue that are not settled at most its max_size bytes,
+//     its dead_letter_max_size bytes of events, and the DLQ of each tenant
+//     with events in it at most its dead_letter_max_size_per_tenant bytes,
+//     with the events that a REDRIVE moved back and that are not settled:
+//     out of its Stream, which no SEEK deletes (EV-2), and, for a Consumer
+//     that is not a Queue, in its Stream. The limit of a tenant holds once
+//     the bound of the bytes of each tenant that the shard records is at
+//     most the limit, which an ALTER that lowers the limit leaves above it
+//     for a few entries. The events of a Queue that are not settled at most its max_size bytes,
 //     and those of a tenant its max_size_per_tenant: an ACK and a move to the
 //     DLQ take an event out of them at once. The steps of the probes of the
 //     limits (limitProbe) fail with BUFFER_FULL and TENANT_QUOTA_EXCEEDED
@@ -194,8 +199,10 @@ type cval struct {
 	inflight keyspace.ConsumerInflight
 	dlq      keyspace.ConsumerDeadLetter
 	deadAt   int64
-	// stats is the value of the key of the counts of a tenant.
+	// stats is the value of the key of the counts of a tenant, and meta the
+	// value of the key of the state of a Consumer on the shard.
 	stats keyspace.ConsumerTenantStats
+	meta  keyspace.ConsumerShardMeta
 	// band is the band of the key of an event that waits or is in process.
 	band keyspace.ConsumerBand
 	// orderingKey is the ordering key of a key of an ordering key in
@@ -866,6 +873,7 @@ func queueAsConsumer(q *catalog.Queue) *catalog.Consumer {
 		RetryDelayMinMicros: q.RetryDelayMinMicros, RetryDelayMaxMicros: q.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: q.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
+		HasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
 	}
 }
 
@@ -909,7 +917,15 @@ func (s *cshard) StateOf(g cgroup, id [16]byte) cstate {
 // Consumer.
 func decodeConsumerKey(key, value []byte) (cval, error) {
 	if id, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
-		return cval{kind: ckMeta, group: cgroup{consumer: id}}, nil
+		v := cval{kind: ckMeta, group: cgroup{consumer: id}}
+		if len(value) > 0 {
+			m, err := keyspace.DecodeConsumerShardMeta(value)
+			if err != nil {
+				return cval{}, err
+			}
+			v.meta = m
+		}
+		return v, nil
 	}
 	if c, tn, err := keyspace.DecodeConsumerTenantStatsKey(key); err == nil {
 		v := cval{kind: ckStats, group: cgroup{consumer: c, tenant: tn}}
@@ -1120,20 +1136,12 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	before := map[cevent]cstate{}
 	groupOf := map[cevent]cgroup{}
 	ranged := map[cevent]bool{}
-	// dlqBefore holds the bytes of the DLQ of each Consumer on the shard, as
-	// checkDLQSizes counts them, before the entry.
-	dlqBefore := map[uint64]uint64{}
+	// dlqBefore holds the bytes that the limits of the DLQ of each Consumer
+	// count on the shard and for each tenant, as checkDLQSizes counts them,
+	// before the entry.
+	dlqBefore := dlqHeld{shard: map[uint64]uint64{}, tenant: map[cgroup]uint64{}}
 	for g, st := range s.groups {
-		for _, v := range st.dlq {
-			dlqBefore[g.consumer] += uint64(v.dlq.Event.Size)
-		}
-		for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
-			for _, v := range m {
-				if v.band == keyspace.BandOutOfStream {
-					dlqBefore[g.consumer] += uint64(v.event.Size)
-				}
-			}
-		}
+		dlqBefore.add(g, cc.heldBytes(g, st))
 	}
 	touched := map[cgroup]bool{}
 	// counted holds the tenants whose counts the entry deletes or writes, and
@@ -1246,12 +1254,13 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 	// to the DLQ before it deletes its oldest events for its limit. An event
 	// that a REDRIVE moved back out of the Stream counts in the DLQ already.
 	for ev, b := range before {
-		a := s.StateOf(groupOf[ev], ev.id)
+		g := groupOf[ev]
+		a := s.StateOf(g, ev.id)
 		switch {
-		case b.kind == ckInflight && b.val.band != keyspace.BandOutOfStream && (a.kind == ckDLQ || a.kind == ckOther):
-			dlqBefore[ev.consumer] += uint64(b.val.inflight.Event.Size)
+		case b.kind == ckInflight && !cc.heldOutOfDLQ(ev.consumer, b.val) && (a.kind == ckDLQ || a.kind == ckOther):
+			dlqBefore.add(g, uint64(b.val.inflight.Event.Size))
 		case b.kind == ckOther && a.kind == ckDLQ:
-			dlqBefore[ev.consumer] += uint64(a.val.dlq.Event.Size)
+			dlqBefore.add(g, uint64(a.val.dlq.Event.Size))
 		}
 	}
 	firsts := map[cgroup][]firstDelivery{}
@@ -1266,7 +1275,7 @@ func (c *TxChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 		g := groupOf[ev]
 		b, a := before[ev], s.StateOf(g, ev.id)
 		c.checkSeekPlace(lsn, g, ev, b, a, ranged[ev])
-		c.consumerMove(lsn, i, shard, g, ev, b, a, ranged[ev], dlqBefore[ev.consumer], acts, stmts, now)
+		c.consumerMove(lsn, i, shard, g, ev, b, a, ranged[ev], dlqBefore, acts, stmts, now)
 		switch {
 		case b.kind == ckPending && a.kind == ckInflight, b.kind == ckOther && a.kind == ckInflight:
 			place := queuePlace{pos: keyspace.VisibleQueuePos(a.val.event), id: ev.id}
@@ -1449,10 +1458,10 @@ func (c *TxChecker) leftLegally(lsn logentry.LSN, ev cevent, ranged bool) bool {
 
 // consumerMove checks the move of the event ev of a Consumer on the shard
 // from the state b to the state a at the entry at lsn of operation i, whose
-// batch has the settlements acts, at the leader time now. dlqBytes is the
-// bytes of the DLQ of the Consumer before the entry, with the events that
+// batch has the settlements acts, at the leader time now. held is the bytes
+// that the limits of the DLQs count before the entry, with the events that
 // left delivery for the DLQ or out of the state in the entry.
-func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup, ev cevent, b, a cstate, ranged bool, dlqBytes uint64, acts []settleAct, stmts entryDLQStmts, now int64) {
+func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup, ev cevent, b, a cstate, ranged bool, held dlqHeld, acts []settleAct, stmts entryDLQStmts, now int64) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
 	redrive := b.kind == ckDLQ && a.kind == ckPending && has(stmts.redrives, g)
@@ -1540,7 +1549,7 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		// settlement: a lone settlement whose outcome is unknown does not explain it.
 		maxed := cc.def(ev.consumer) != nil && f.DeliverCount >= cc.def(ev.consumer).MaxDeliver
 		expiry := f.DueAt <= now && f.Delivering() &&
-			(a.kind == ckInflight && !a.val.inflight.Delivering() || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes)))
+			(a.kind == ckInflight && !a.val.inflight.Delivering() || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(g, held)))
 		fromSettle, settled := false, false
 		if len(wanted) > 0 {
 			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, !expiry, wanted...)
@@ -1553,7 +1562,7 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		}
 		toDLQ := settled && (action == history.SettleTerm || action == history.SettleNak || action == history.SettleDefer) || !settled && f.DueAt <= now
 		switch {
-		case a.kind == ckOther && toDLQ && c.dlqOver(ev.consumer, dlqBytes):
+		case a.kind == ckOther && toDLQ && c.dlqOver(g, held):
 			// The event moved to the DLQ, which deleted it for its
 			// dead_letter_max_size in the same entry.
 			cc.scenes[SceneDLQLimitDeleted]++
@@ -1624,7 +1633,7 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		case ranged && !cc.shards[shard].hasStats(g):
 			// A deletion of the state of its tenant.
 		case !ranged && has(stmts.deletes, g):
-		case !ranged && (c.dlqOver(ev.consumer, dlqBytes) || aged):
+		case !ranged && (c.dlqOver(g, held) || aged):
 			cc.scenes[SceneDLQLimitDeleted]++
 		default:
 			c.add("EV-2", "the committed entry at LSN %d deletes the event %s from the DLQ of the Consumer %s with no delete from the DLQ of its tenant, no deletion of the state of its tenant, and no limit of the DLQ that it passes", lsn, tag, name)
@@ -2283,11 +2292,58 @@ func (c *TxChecker) checkFirstDeliveries(lsn logentry.LSN, shard string, g cgrou
 	}
 }
 
-// dlqOver reports whether n bytes of events pass the dead_letter_max_size
-// of the Consumer id.
-func (c *TxChecker) dlqOver(id uint64, n uint64) bool {
-	d := c.consumers.def(id)
-	return d != nil && d.HasDeadLetterMaxSize && n > d.DeadLetterMaxSize
+// dlqHeld is the bytes that the limits of the DLQs count on a shard: of
+// each Consumer, and of each tenant of a Consumer.
+type dlqHeld struct {
+	shard  map[uint64]uint64
+	tenant map[cgroup]uint64
+}
+
+// add counts n more bytes of the tenant g.
+func (h dlqHeld) add(g cgroup, n uint64) {
+	h.shard[g.consumer] += n
+	h.tenant[g] += n
+}
+
+// dlqOver reports whether the bytes held pass the dead_letter_max_size of
+// the Consumer of the tenant g, or the bytes of g its
+// dead_letter_max_size_per_tenant, so that a limit deletes the oldest
+// events of the DLQ.
+func (c *TxChecker) dlqOver(g cgroup, held dlqHeld) bool {
+	d := c.consumers.def(g.consumer)
+	return d != nil && (d.HasDeadLetterMaxSize && held.shard[g.consumer] > d.DeadLetterMaxSize ||
+		d.HasDeadLetterMaxSizePerTenant && held.tenant[g] > d.DeadLetterMaxSizePerTenant)
+}
+
+// heldOutOfDLQ reports whether the event of v, which waits or is in
+// process for its Consumer id, counts in the limits of the DLQ: an event
+// that a REDRIVE moved back, out of the Stream or, for a Consumer that is
+// not a Queue, in the Stream.
+func (cc *consumerChecker) heldOutOfDLQ(id uint64, v cval) bool {
+	redriven := v.pending.FromRedrive
+	if v.kind == ckInflight {
+		redriven = v.inflight.FromRedrive
+	}
+	return v.band == keyspace.BandOutOfStream || cc.queues[id] == nil && redriven
+}
+
+// heldBytes returns the bytes that the limits of the DLQ of the Consumer
+// count for the tenant g with the state st: its events in the DLQ, and its
+// events that a REDRIVE moved back and that are not settled
+// (heldOutOfDLQ).
+func (cc *consumerChecker) heldBytes(g cgroup, st *cgroupState) uint64 {
+	var n uint64
+	for _, v := range st.dlq {
+		n += uint64(v.dlq.Event.Size)
+	}
+	for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
+		for _, v := range m {
+			if cc.heldOutOfDLQ(g.consumer, *v) {
+				n += uint64(v.event.Size)
+			}
+		}
+	}
+	return n
 }
 
 // tenantOfGroup returns the tenant ref of the tenant of g, and false for
@@ -2346,28 +2402,31 @@ func (c *TxChecker) checkDLQSizes(lsn logentry.LSN, shard string, touched map[cg
 	}
 	for _, id := range slices.Sorted(maps.Keys(seen)) {
 		d := cc.def(id)
-		if d == nil || !d.HasDeadLetterMaxSize {
+		if d == nil {
 			continue
 		}
+		var meta keyspace.ConsumerShardMeta
+		if v := s.kv[string(keyspace.ConsumerShardMetaKey(id))]; v != nil {
+			meta = v.meta
+		}
 		var n uint64
-		for g, st := range s.groups {
+		for _, g := range slices.SortedFunc(maps.Keys(s.groups), compareCGroups) {
 			if g.consumer != id {
 				continue
 			}
-			for _, v := range st.dlq {
-				n += uint64(v.dlq.Event.Size)
-			}
-			// The events that a REDRIVE moved back out of the Stream count
-			// in the DLQ until they are settled.
-			for _, m := range []map[[16]byte]*cval{st.pending, st.inflight} {
-				for _, v := range m {
-					if v.band == keyspace.BandOutOfStream {
-						n += uint64(v.event.Size)
-					}
-				}
+			st := s.groups[g]
+			held := cc.heldBytes(g, st)
+			n += held
+			// After an ALTER that lowers the limit, the bound of the bytes
+			// of each tenant that the shard records stays above it until
+			// the steps of the expiry of the Consumer bring each tenant
+			// within the limit. A tenant with no event in the DLQ has
+			// nothing that the limit deletes.
+			if len(st.dlq) > 0 && d.HasDeadLetterMaxSizePerTenant && held > d.DeadLetterMaxSizePerTenant && meta.ConvergedPerTenantBytes <= d.DeadLetterMaxSizePerTenant {
+				c.add("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events %s on the shard %q, more than its dead_letter_max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), held, describeGroupTenant(g), shard, d.DeadLetterMaxSizePerTenant)
 			}
 		}
-		if n > d.DeadLetterMaxSize {
+		if d.HasDeadLetterMaxSize && n > d.DeadLetterMaxSize {
 			c.add("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events on the shard %q, more than its dead_letter_max_size of %d bytes", lsn, cc.consumerName(id), n, shard, d.DeadLetterMaxSize)
 		}
 	}

@@ -468,7 +468,7 @@ func (e *consumerEnv) readConsumer(t *testing.T, c Consumer) *consumerState {
 func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 	t.Helper()
 	st := e.readConsumer(t, c)
-	var delivering, inProcess, dlqCount, dlqBytes, outBytes uint64
+	var delivering, inProcess, dlqCount, dlqBytes, outBytes, redrivenBytes uint64
 	for part, ts := range st.tenants {
 		var stats keyspace.ConsumerTenantStats
 		if ts.hasStats {
@@ -491,7 +491,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			unsettled[b], byOrd[b] = map[uint64]keyspace.ConsumerUnsettled{}, map[string][16]byte{}
 		}
 		heldWant, outWant, redriveWant := map[uint64]uint64{}, map[uint64]uint64{}, map[uint64]bool{}
-		var bytesOut uint64
+		var bytesOut, bytesRedriven uint64
 		note := func(id [16]byte, b keyspace.ConsumerBand, ev keyspace.ConsumerEvent, place keyspace.ConsumerQueuePos, redriven bool) {
 			unsettled[b][ev.Seq] = keyspace.ConsumerUnsettled{EventID: id, Pos: ev.Pos, Place: place}
 			if ev.HasOrderingKey {
@@ -503,6 +503,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 				bytesOut += uint64(ev.Size)
 			case redriven && !c.IsQueue:
 				redriveWant[ev.Pos] = true
+				bytesRedriven += uint64(ev.Size)
 			}
 			if place.QueuedAt > stats.LastQueuedAt || (place.QueuedAt == stats.LastQueuedAt && place.EnqueueSeq >= stats.NextEnqueueSeq) {
 				t.Fatalf("consumer %d: an event has the place %+v, at or after the next place %d, %d: %+v %v", c.ID, place, stats.LastQueuedAt, stats.NextEnqueueSeq, ts.stats, ts.hasStats)
@@ -592,8 +593,11 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 			t.Fatalf("consumer %d: the DLQ of a tenant has %d bytes, its events hold the positions %v, the events out of the Stream %v, and the redriven events in the Stream are at %v, and the state says %d bytes, %v, %v, and %v",
 				c.ID, bytesOf, heldWant, outWant, redriveWant, stats.DLQBytes, ts.held, ts.outHeld, ts.redrivePos)
 		}
-		if stats.OutOfStreamBytes != bytesOut {
-			t.Fatalf("consumer %d: a tenant has %d bytes out of the Stream, and its counts say %d", c.ID, bytesOut, stats.OutOfStreamBytes)
+		if stats.OutOfStreamBytes != bytesOut || stats.InStreamRedrivenBytes != bytesRedriven {
+			t.Fatalf("consumer %d: a tenant has %d bytes out of the Stream and %d bytes in the Stream that came back from the DLQ, and its counts say %d and %d", c.ID, bytesOut, bytesRedriven, stats.OutOfStreamBytes, stats.InStreamRedrivenBytes)
+		}
+		if held := stats.HeldBytes(); len(ts.dlq) > 0 && st.hasMeta && held > st.meta.ConvergedPerTenantBytes {
+			t.Fatalf("consumer %d: a tenant with events in the DLQ holds %d bytes, more than the bound %d of the shard", c.ID, held, st.meta.ConvergedPerTenantBytes)
 		}
 		if out := uint64(len(ts.outHeld)); stats.HeldCount != uint64(len(ts.dlq))+out {
 			t.Fatalf("consumer %d: a tenant counts %d events that hold positions, and has %d in the DLQ and %d out of the Stream", c.ID, stats.HeldCount, len(ts.dlq), out)
@@ -619,6 +623,7 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		dlqCount += uint64(len(ts.dlq))
 		dlqBytes += bytesOf
 		outBytes += bytesOut
+		redrivenBytes += bytesRedriven
 	}
 	for part := range st.ages {
 		if ts, ok := st.tenants[part]; !ok || len(ts.dlq) == 0 {
@@ -641,8 +646,9 @@ func (e *consumerEnv) checkConsumer(t *testing.T, c Consumer) *consumerState {
 		}
 	}
 	m := st.meta
-	if st.hasMeta && (m.ShardDeliveringCount != delivering || m.ShardInProcessCount != inProcess || m.ShardDLQCount != dlqCount || m.ShardDLQBytes != dlqBytes || m.ShardOutOfStreamBytes != outBytes) {
-		t.Fatalf("consumer %d: the counts of the shard %+v do not count %d in delivery, %d in process, %d events of %d bytes in the DLQ, and %d bytes out of the Stream", c.ID, m, delivering, inProcess, dlqCount, dlqBytes, outBytes)
+	if st.hasMeta && (m.ShardDeliveringCount != delivering || m.ShardInProcessCount != inProcess || m.ShardDLQCount != dlqCount || m.ShardDLQBytes != dlqBytes || m.ShardOutOfStreamBytes != outBytes ||
+		m.ShardInStreamRedrivenBytes != redrivenBytes) {
+		t.Fatalf("consumer %d: the counts of the shard %+v do not count %d in delivery, %d in process, %d events of %d bytes in the DLQ, %d bytes out of the Stream, and %d bytes in the Stream that came back from the DLQ", c.ID, m, delivering, inProcess, dlqCount, dlqBytes, outBytes, redrivenBytes)
 	}
 	if delivering > e.a.streams.cons.maxShardInflight {
 		t.Fatalf("consumer %d has %d events in delivery on the shard, more than %d", c.ID, delivering, e.a.streams.cons.maxShardInflight)
@@ -661,7 +667,7 @@ func checkSchedulerBudget(t *testing.T, cs *consumers) {
 	}
 	var total int64
 	for id, s := range cs.scheds {
-		want := int64(len(s.walk)+len(s.cursor)+len(s.idle)+len(s.backfill)) + s.ring.Bytes()
+		want := int64(len(s.walk)+len(s.cursor)+len(s.idle)+len(s.backfill)+len(s.dlqWalk)) + s.ring.Bytes()
 		if s.overflow && (len(s.members) != 0 || s.ring.Len() != 0 || s.ring.Bytes() != 0) {
 			t.Fatalf("consumer %d: walking scheduler still holds %d members and %d ring entries and %d ring bytes", id, len(s.members), s.ring.Len(), s.ring.Bytes())
 		}

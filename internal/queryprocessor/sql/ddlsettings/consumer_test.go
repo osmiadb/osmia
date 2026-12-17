@@ -69,6 +69,8 @@ func TestConsumerDefaults(t *testing.T) {
 			"retry_delay_max":      {Interval: interval(t, 300_000_000)},
 			"dead_letter_max_age":  {Null: true},
 			"dead_letter_max_size": {Null: true},
+
+			"dead_letter_max_size_per_tenant": {Null: true},
 		}
 		if perTenant {
 			want["max_inflight_per_tenant"] = Value{Int: 16}
@@ -150,6 +152,8 @@ func TestDeliverySettings(t *testing.T) {
 				"retry_delay_max":      {Interval: interval(t, 300_000_000)},
 				"dead_letter_max_age":  {Null: true},
 				"dead_letter_max_size": {Null: true},
+
+				"dead_letter_max_size_per_tenant": {Null: true},
 			}
 			if tenant {
 				want["max_inflight_per_tenant"] = Value{Int: 16}
@@ -185,6 +189,11 @@ func TestDeliverySettings(t *testing.T) {
 			{create + "(max_defer = 1001)", true, reasons.InvalidValue},
 			{create + "(max_defer = 0)", true, reasons.InvalidValue},
 			{create + "(dead_letter_max_age = '1 day', dead_letter_max_size = '1 MiB')", true, reasons.Error{}},
+			{create + "(dead_letter_max_size_per_tenant = '1 MiB')", true, reasons.Error{}},
+			{create + "(dead_letter_max_size_per_tenant = '1023 KiB')", true, reasons.InvalidValue},
+			{create + "(dead_letter_max_size_per_tenant = '1 MiB')", false, reasons.InvalidRequest},
+			{create + "(dead_letter_max_size_per_tenant = NULL)", false, reasons.Error{}},
+			{alter + "(dead_letter_max_size_per_tenant = '1 MiB')", false, reasons.InvalidRequest},
 			{create + "(completed_max_age = '1 hour')", true, reasons.Unimplemented},
 			{create + "(completed_max_size = '1 MiB')", false, reasons.Unimplemented},
 			{create + "(filter = '#')", true, reasons.InvalidRequest},
@@ -209,6 +218,20 @@ func TestDeliverySettings(t *testing.T) {
 	}
 	_, err := CheckQueue(op, list, false)
 	wantReason(t, "max_size_per_tenant of a Queue without TENANT KEY", err, reasons.InvalidRequest)
+	for _, sql := range []string{"CREATE QUEUE q WITH (dead_letter_max_size_per_tenant = '1 MiB')", "ALTER QUEUE q SET (dead_letter_max_size_per_tenant = '2 MiB')"} {
+		op, list := settingsOf(t, sql)
+		if _, err := CheckQueue(op, list, true); err != nil {
+			t.Errorf("%s with TENANT KEY: %v", sql, err)
+		}
+		_, err := CheckQueue(op, list, false)
+		wantReason(t, sql+" without TENANT KEY", err, reasons.InvalidRequest)
+	}
+	for _, sql := range []string{"CREATE QUEUE q WITH (dead_letter_max_size_per_tenant = NULL)", "CREATE QUEUE q"} {
+		op, list := settingsOf(t, sql)
+		if _, err := CheckQueue(op, list, false); err != nil {
+			t.Errorf("%s without TENANT KEY: %v", sql, err)
+		}
+	}
 }
 
 // START AT TIMESTAMP takes a TIMESTAMP literal of a time with its offset.

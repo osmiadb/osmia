@@ -71,6 +71,10 @@ type Consumer struct {
 	DeadLetterMaxAge     int64
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
+	// DeadLetterMaxSizePerTenant is the most bytes that the DLQ holds for
+	// one tenant, as DeadLetterMaxSize counts them for the shard.
+	HasDeadLetterMaxSizePerTenant bool
+	DeadLetterMaxSizePerTenant    uint64
 	// Paused is true while PAUSE holds the deliveries of the Consumer: a
 	// decision of the deliveries makes none, and still expires the
 	// deliveries whose ack_wait passed. Every other operation of the
@@ -209,6 +213,15 @@ type runConsumer struct {
 	walk       *walkResult
 	backfill   []byte
 	backfilled bool
+	// dlqWalk is the next key of the walk of the tenants with events in the
+	// DLQ (convergeTenantDLQ), or nil when it ended, for the limit
+	// dlqWalkLimit, when dlqWalked is true. dlqRewind is the lowest key of
+	// the oldest event of a tenant that the run left above its limit, from
+	// which that walk goes on, or nil.
+	dlqWalk      []byte
+	dlqWalked    bool
+	dlqWalkLimit uint64
+	dlqRewind    []byte
 	// counts is what the run did to the events of the Consumer, which the
 	// metrics count once the entry of the run is appended.
 	counts ConsumerCounts
@@ -417,11 +430,13 @@ func (r *streamRun) putMeta(c *runConsumer) {
 
 // putCStats writes the counts of t, a tenant of c, or deletes them when t
 // has no state left. The counts of a tenant that had a SEEK stay: they
-// keep the number of its SEEKs, which the receipts name, and its place.
+// keep the number of its SEEKs, which the receipts name, and its place. So
+// do the counts that still hold the bytes of an event that came back from
+// the DLQ, which its settlement takes out after it deletes the event.
 func (r *streamRun) putCStats(c *runConsumer, t *runCTenant) {
 	c.touched[string(t.part)] = true
 	st := t.stats
-	if st.PendingCount() == 0 && st.InProcess() == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.SeekEpoch == 0 {
+	if st.PendingCount() == 0 && st.InProcess() == 0 && st.DLQCount == 0 && st.HeldCount == 0 && st.SeekEpoch == 0 && st.InStreamRedrivenBytes == 0 {
 		t.has, t.stats = false, keyspace.ConsumerTenantStats{}
 		r.cdel(t.statsKey)
 		return

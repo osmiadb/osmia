@@ -33,6 +33,7 @@ func someConsumers() []*Consumer {
 	lowest.MaxDefer = ConsumerMaxDeferMin
 	lowest.RetryDelayMinMicros, lowest.RetryDelayMaxMicros = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = DeadLetterMaxAgeMinMicros, DeadLetterMaxSizeMinBytes
+	lowest.HasDeadLetterMaxSizePerTenant, lowest.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
 	highest := newConsumer(math.MaxUint64)
 	highest.StartAt, highest.StartAtMicros = StartTime, -1
 	highest.MaxInflightPerTenant, highest.AckWaitMicros, highest.MaxDeliver = ConsumerMaxInflightPerTenantMax, ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
@@ -107,6 +108,14 @@ var invalidConsumers = []struct {
 	{"a dead_letter_max_size under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = DeadLetterMaxSizeMinBytes - 1 }},
 	{"a dead_letter_max_size with no dead_letter_max_size", func(c *Consumer) { c.HasDeadLetterMaxSize = false }},
 	{"a paused time with no pause", func(c *Consumer) { c.PausedAtMicros = 1 }},
+	{"a dead_letter_max_size_per_tenant under 1 MiB", func(c *Consumer) {
+		c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes-1
+	}},
+	{"a dead_letter_max_size_per_tenant with no dead_letter_max_size_per_tenant", func(c *Consumer) { c.DeadLetterMaxSizePerTenant = DeadLetterMaxSizeMinBytes }},
+	{"a dead_letter_max_size_per_tenant of a Stream without TENANT KEY", func(c *Consumer) {
+		c.MaxInflightPerTenant, c.MaxInflight = 0, 16
+		c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
+	}},
 }
 
 func TestTheCatalogRefusesAConsumerThatABuildCannotUse(t *testing.T) {

@@ -3,6 +3,7 @@ package adjudicator
 import (
 	"fmt"
 	"math"
+	"math/bits"
 
 	"github.com/osmiadb/osmia/internal/adjudicator/internal/kvcache"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -215,15 +216,44 @@ func (r *streamRun) freePos(c *runConsumer, t *runCTenant, ev keyspace.ConsumerE
 	return true
 }
 
-// dropMarker deletes the key of the position pos of an event of t, a tenant
-// of c, among the events that came back from the DLQ while the Stream has
-// them.
-func (r *streamRun) dropMarker(c *runConsumer, t *runCTenant, pos uint64) bool {
-	marker, err := keyspace.ConsumerRedrivePosKey(c.id, t.tenant, pos)
+// dropRedriven deletes the key of the position of the event ev of t, a
+// tenant of c, among the events that came back from the DLQ while the Stream
+// has them, and takes its bytes out of the bytes that the limits of the DLQ
+// count: the event is settled, or moves to the DLQ. The caller writes the
+// counts of c and of t.
+func (r *streamRun) dropRedriven(c *runConsumer, t *runCTenant, ev keyspace.ConsumerEvent) bool {
+	marker, err := keyspace.ConsumerRedrivePosKey(c.id, t.tenant, ev.Pos)
 	if err != nil {
 		r.err = err
 		return false
 	}
 	r.cdel(marker)
+	return r.subRedriven(c, t, uint64(ev.Size))
+}
+
+// subRedriven takes size bytes out of the bytes of t, a tenant of c, and of
+// the shard, of the events that came back from the DLQ while the Stream had
+// them.
+func (r *streamRun) subRedriven(c *runConsumer, t *runCTenant, size uint64) bool {
+	if t.stats.InStreamRedrivenBytes < size || c.meta.ShardInStreamRedrivenBytes < size {
+		r.err = fmt.Errorf("consumer %d takes an event of %d bytes out of the events that came back from its DLQ, and its counts do not hold it", c.id, size)
+		return false
+	}
+	t.stats.InStreamRedrivenBytes -= size
+	c.meta.ShardInStreamRedrivenBytes -= size
+	return true
+}
+
+// addBytes adds size to the count of bytes of t, a tenant of c, and to the
+// count of the shard. It fails when one of them does not fit in 64 bits, and
+// then changes neither.
+func (r *streamRun) addBytes(c *runConsumer, size uint64, tenant, shard *uint64) bool {
+	tn, tc := bits.Add64(*tenant, size, 0)
+	sn, sc := bits.Add64(*shard, size, 0)
+	if tc != 0 || sc != 0 {
+		r.err = fmt.Errorf("consumer %d counts more bytes of events than fit in 64 bits", c.id)
+		return false
+	}
+	*tenant, *shard = tn, sn
 	return true
 }

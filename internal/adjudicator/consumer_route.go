@@ -178,8 +178,9 @@ func (r *streamRun) dropEventState(c *runConsumer, t *runCTenant, id [16]byte, e
 // c, which came back from the DLQ while the Stream had it, from the band in
 // the Stream to the band out of the Stream, as the Stream deletes the event:
 // its place, its state, and the ordering key that it holds stay, and it
-// holds its position itself. Its bytes count in the dead_letter_max_size of
-// c from then on. marker is the key of its position among the events that
+// holds its position itself. Its bytes move from the events that came back
+// from the DLQ while the Stream had them to the band out of the Stream, so
+// the bytes that the limits of the DLQ of c count stay. marker is the key of its position among the events that
 // came back from the DLQ while the Stream has them.
 func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keyspace.ConsumerEvent, marker []byte) bool {
 	in, out := keyspace.BandInStream, keyspace.BandOutOfStream
@@ -257,8 +258,9 @@ func (r *streamRun) migrate(c *runConsumer, t *runCTenant, id [16]byte, ev keysp
 		return false
 	}
 	size := uint64(ev.Size)
-	t.stats.OutOfStreamBytes += size
-	c.meta.ShardOutOfStreamBytes += size
+	if !r.subRedriven(c, t, size) || !r.addBytes(c, size, &t.stats.OutOfStreamBytes, &c.meta.ShardOutOfStreamBytes) {
+		return false
+	}
 	r.putMeta(c)
 	r.putCStats(c, t)
 	return true
@@ -301,7 +303,7 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 	if t.has {
 		delivering := st.Of(keyspace.StateDelivering)
 		if c.meta.ShardDeliveringCount < delivering || c.meta.ShardInProcessCount < st.InProcess() || c.meta.ShardDLQCount < st.DLQCount ||
-			c.meta.ShardDLQBytes < st.DLQBytes || c.meta.ShardOutOfStreamBytes < st.OutOfStreamBytes {
+			c.meta.ShardDLQBytes < st.DLQBytes || c.meta.ShardOutOfStreamBytes < st.OutOfStreamBytes || c.meta.ShardInStreamRedrivenBytes < st.InStreamRedrivenBytes {
 			r.err = fmt.Errorf("consumer %d has fewer events on the shard than a tenant has", c.id)
 			return false
 		}
@@ -310,6 +312,7 @@ func (r *streamRun) deleteCTenant(c *runConsumer, t *runCTenant) bool {
 		c.meta.ShardDLQCount -= st.DLQCount
 		c.meta.ShardDLQBytes -= st.DLQBytes
 		c.meta.ShardOutOfStreamBytes -= st.OutOfStreamBytes
+		c.meta.ShardInStreamRedrivenBytes -= st.InStreamRedrivenBytes
 		r.putMeta(c)
 		if st.DLQCount > 0 {
 			age, err := keyspace.ConsumerDLQAgeKey(c.id, st.OldestDLQAt, t.tenant)

@@ -142,10 +142,10 @@ func queueBound(b *writeBound, st uint64, tenant keyspace.Tenant, part int) {
 // none, so each record counts the longest reason.
 //
 // A move to the DLQ can also delete the oldest events of the DLQ, to keep
-// it within dead_letter_max_size. MaxWrites does not count those deletions:
-// the limit of the DLQ decides them, as DROP_OLDEST and max_age decide the
-// deletions of events for an EMIT, and one move to the DLQ makes at most
-// 1000 of them.
+// it within dead_letter_max_size_per_tenant and dead_letter_max_size.
+// MaxWrites does not count those deletions: the limits of the DLQ decide
+// them, as DROP_OLDEST and max_age decide the deletions of events for an
+// EMIT, and one move to the DLQ makes at most 1000 of them.
 func (s ConsumerSettle) MaxWrites() (int, error) {
 	tenant, part, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
 	if err != nil {
@@ -379,7 +379,7 @@ func (s ConsumerSeek) MaxWrites() (int, error) {
 // of the tenant, the count of the position that the DLQ holds, and the key
 // of the lowest held position, which moves; and the counts of the tenant and
 // the state of the Consumer on the shard. As for a TERM, MaxWrites does not
-// count the oldest events that dead_letter_max_size deletes.
+// count the oldest events that the limits of the DLQ delete.
 func (o ConsumerInsertDLQ) MaxWrites() (int, error) {
 	ev := o.Event
 	tenant, part, err := tenantPart(ev.HasTenant, ev.TenantTypeID, ev.Tenant)

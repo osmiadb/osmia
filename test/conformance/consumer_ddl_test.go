@@ -97,8 +97,9 @@ func TestCreateAlterAndDropConsumer(t *testing.T) {
 
 // Each setting of a Consumer takes the values of its range, and its default
 // when CREATE CONSUMER does not write it. A Consumer of a Stream with
-// TENANT KEY takes max_inflight_per_tenant, and one of a Stream without it
-// max_inflight. A value out of the range fails with INVALID_VALUE, a
+// TENANT KEY takes max_inflight_per_tenant and dead_letter_max_size_per_tenant,
+// and one of a Stream without it max_inflight and no
+// dead_letter_max_size_per_tenant but NULL. A value out of the range fails with INVALID_VALUE, a
 // literal of the wrong kind with TYPE_MISMATCH at the offset of the
 // literal, and NULL for a setting that has no NULL, an unknown setting, the
 // setting of the other kind of Stream, and a setting written twice with
@@ -136,6 +137,9 @@ func TestTheSettingsOfAConsumer(t *testing.T) {
 				{"ev", "WITH (dead_letter_max_age = NULL)"},
 				{"ev", "WITH (dead_letter_max_size = '1 MiB')"},
 				{"ev", "WITH (dead_letter_max_size = NULL)"},
+				{"tev", "WITH (dead_letter_max_size_per_tenant = '1 MiB')"},
+				{"tev", "WITH (dead_letter_max_size_per_tenant = NULL)"},
+				{"ev", "WITH (dead_letter_max_size_per_tenant = NULL)"},
 			} {
 				cl.execDDL(t, sqlStep("CREATE CONSUMER c ON "+w.stream+" "+w.clauses), sqlStep("DROP CONSUMER c"))
 			}
@@ -164,6 +168,8 @@ func TestTheSettingsOfAConsumer(t *testing.T) {
 				{"ev", "WITH (retry_delay_min = '2 seconds', retry_delay_max = '1 second')", invalidValue},
 				{"ev", "WITH (dead_letter_max_age = '999 milliseconds')", invalidValue},
 				{"ev", "WITH (dead_letter_max_size = '1023 KiB')", invalidValue},
+				{"ev", "WITH (dead_letter_max_size_per_tenant = '1 MiB')", invalidRequest},
+				{"tev", "WITH (dead_letter_max_size_per_tenant = '1023 KiB')", invalidValue},
 				{"ev", "WITH (retention = 'LIMITS')", invalidRequest},
 				{"ev", "WITH (max_deliver = 2, max_deliver = 3)", invalidRequest},
 				{"ev", "WITH (max_deliver = 1 + 1)", invalidRequest},
@@ -189,6 +195,8 @@ func TestTheSettingsOfAConsumer(t *testing.T) {
 			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET (retry_delay_min = '10 minutes', retry_delay_max = '1 hour')"))
 			cl.execDDLFails(t, invalidValue, sqlStep("ALTER CONSUMER c SET (retry_delay_max = '5 minutes')"))
 			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET (retry_delay_max = '10 minutes')"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER CONSUMER c SET (dead_letter_max_size_per_tenant = '1 MiB')"))
+			cl.execDDL(t, sqlStep("CREATE CONSUMER tc ON tev"), sqlStep("ALTER CONSUMER tc SET (dead_letter_max_size_per_tenant = '2 MiB')"))
 		},
 	})
 }

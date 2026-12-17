@@ -353,7 +353,8 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 	meta := keyspace.ConsumerShardMeta{
 		StartVisibleAt: math.MinInt64, LatestMode: true, BackfillDone: true, ShardDeliveringCount: 1, ShardInProcessCount: math.MaxUint64 - 3,
 		ShardDLQCount: math.MaxUint64, ShardDLQBytes: 3, ShardOutOfStreamBytes: math.MaxUint64 - 4, DroppedUnconsumedCount: 4,
-		DLQDroppedCount: math.MaxUint64 - 1, RedrivenCount: math.MaxUint64 - 2,
+		DLQDroppedCount: math.MaxUint64 - 1, RedrivenCount: math.MaxUint64 - 2, ShardInStreamRedrivenBytes: math.MaxUint64 - 5,
+		ConvergedPerTenantBytes: math.MaxUint64,
 	}
 	for _, m := range []keyspace.ConsumerShardMeta{meta, {}, {BackfillDone: true}} {
 		if got, err := keyspace.DecodeConsumerShardMeta(keyspace.EncodeConsumerShardMeta(m)); err != nil || got != m {
@@ -370,7 +371,7 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 		LastQueuedAt: math.MinInt64 + 1, NextEnqueueSeq: math.MaxUint64 - 9,
 		SeekFloor: keyspace.SeekFloorSeq, SeekFloorAt: math.MinInt64 + 2, SeekFloorSeq: math.MaxUint64 - 10,
 		HasSeekBackfill: true, SeekBackfillAt: math.MaxInt64 - 1, SeekBackfillSeq: math.MaxUint64 - 11, SeekBackfillUntil: math.MinInt64,
-		WaitDueAt: -42,
+		WaitDueAt: -42, InStreamRedrivenBytes: math.MaxUint64 - 12,
 	}
 	for _, st := range []keyspace.ConsumerTenantStats{stats, {}, {SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -1}} {
 		if got, err := keyspace.DecodeConsumerTenantStats(keyspace.EncodeConsumerTenantStats(st)); err != nil || got != st {
@@ -635,5 +636,21 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 	}
 	if _, err := keyspace.ConsumerHeldPosKey(1, keyspace.ForTenant(testTenantType, "a"), 0, 1); err == nil {
 		t.Error("ConsumerHeldPosKey took the holder 0")
+	}
+}
+
+// The bytes that the limits of a DLQ count are the sum of the bytes of the
+// DLQ, of the events that came back from it in the Stream, and of the events
+// out of the Stream, on the shard and for a tenant, and the largest value
+// when the sum does not fit.
+func TestTheHeldBytesOfADLQSumItsThreeKinds(t *testing.T) {
+	m := keyspace.ConsumerShardMeta{ShardDLQBytes: 1, ShardInStreamRedrivenBytes: 2, ShardOutOfStreamBytes: 4}
+	s := keyspace.ConsumerTenantStats{DLQBytes: 8, InStreamRedrivenBytes: 16, OutOfStreamBytes: 32}
+	if m.HeldBytes() != 7 || s.HeldBytes() != 56 {
+		t.Errorf("the held bytes are %d and %d, want 7 and 56", m.HeldBytes(), s.HeldBytes())
+	}
+	m.ShardOutOfStreamBytes, s.InStreamRedrivenBytes = math.MaxUint64-2, math.MaxUint64
+	if m.HeldBytes() != math.MaxUint64 || s.HeldBytes() != math.MaxUint64 {
+		t.Errorf("the held bytes past 64 bits are %d and %d, want %d", m.HeldBytes(), s.HeldBytes(), uint64(math.MaxUint64))
 	}
 }

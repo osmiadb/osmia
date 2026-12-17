@@ -620,15 +620,18 @@ func (n *Node) wakeTransitions(sh *shardUnit) {
 // time drives: a SEEK leaves the backfill of the events after the ones that
 // its entry gives to the pass of the transitions, a tick that left the
 // ticks of a Schedule that are not settled leaves room for the firing that
-// waits, and TRUNCATE STREAM and PURGE TENANT leave positions to the pass of
-// the retirement. An EMIT ASYNC INTO leaves events to the delivery of the
-// outbox of sh, and an operation that outboxRoomOf names can leave room in
-// a target that events of other outboxes wait for. It does not wait.
+// waits, an answer with more work, such as a move to a DLQ that stopped at
+// the most changes of an entry with a limit of the DLQ above, leaves the
+// rest to the pass of the transitions, and TRUNCATE STREAM and PURGE TENANT
+// leave positions to the pass of the retirement. An EMIT ASYNC INTO leaves
+// events to the delivery of the outbox of sh, and an operation that
+// outboxRoomOf names can leave room in a target that events of other
+// outboxes wait for. It does not wait.
 func (n *Node) wakeForWork(sh *shardUnit, req commitrequest.Request, ans commitrequest.Answer, err error) {
 	if err != nil || ans.Kind != commitrequest.Committed {
 		return
 	}
-	if ans.TickLeft {
+	if ans.TickLeft || ans.More {
 		n.transitions.wake()
 	}
 	for _, op := range req.StreamOps {

@@ -107,7 +107,9 @@ func (r *streamRun) delSeekKey(c *runConsumer, t *runCTenant) bool {
 // and the ordering keys that they hold, the keys of the events that came
 // back from the DLQ while the Stream has them, and the events that the last
 // SEEK does not give. The receipts of those deliveries are no longer valid,
-// and the events in process leave the counts of the shard. The DLQ and the
+// and the events in process leave the counts of the shard, as the events
+// that came back from the DLQ leave the bytes that the limits of the DLQ
+// count. The DLQ and the
 // band out of the Stream stay: their events keep their state, and their
 // receipts stay valid. The key of t among the earliest waiting events moves
 // to the earliest waiting event of the band out of the Stream.
@@ -123,6 +125,9 @@ func (r *streamRun) forget(c *runConsumer, t *runCTenant) bool {
 	in := t.stats.InStream
 	if c.meta.ShardDeliveringCount < in.DeliveringCount || c.meta.ShardInProcessCount < in.InProcess() {
 		r.err = fmt.Errorf("consumer %d has counts of a tenant that the counts of the shard do not hold", c.id)
+		return false
+	}
+	if !r.subRedriven(c, t, t.stats.InStreamRedrivenBytes) {
 		return false
 	}
 	c.meta.ShardDeliveringCount -= in.DeliveringCount

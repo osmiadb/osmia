@@ -32,6 +32,7 @@ func deliverySettings() []Setting {
 		{Name: "retry_delay_max", Kind: Interval, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(5 * 60)},
 		{Name: "dead_letter_max_age", Kind: Interval, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxAgeMinMicros, Default: Value{Null: true}},
 		{Name: "dead_letter_max_size", Kind: Size, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
+		{Name: "dead_letter_max_size_per_tenant", Kind: Size, Nullable: true, Mutable: true, Min: catalog.DeadLetterMaxSizeMinBytes, Default: Value{Null: true}},
 		{Name: "completed_max_age", Kind: Interval, Mutable: true, Default: seconds(24 * 60 * 60)},
 		{Name: "completed_max_size", Kind: Size, Mutable: true, Default: Value{Size: 64 << 20}},
 	}

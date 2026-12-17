@@ -241,6 +241,7 @@ views {
   columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
+  columns { name: "dead_letter_max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
 }
 views {
   name: "queue_stats"
@@ -264,7 +265,8 @@ views {
   columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, in bytes" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
 }
 views {
   name: "queue_tenants"
@@ -286,6 +288,7 @@ views {
   columns { name: "next_scheduled_at" type: "TIMESTAMP" nullable: true description: "The time at which the earliest of those events becomes visible. `NULL` when there is none" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
+  columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, in bytes" }
 }
 views {
   name: "consumers"
@@ -303,6 +306,7 @@ views {
   columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
+  columns { name: "dead_letter_max_size_per_tenant_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size_per_tenant`, in bytes. `NULL` when there is no limit" }
 }
 views {
   name: "consumer_stats"
@@ -324,7 +328,8 @@ views {
   columns { name: "dropped_unconsumed_count" type: "UINT64" description: "The total number of the events that `max_age` or `DROP_OLDEST` removed before they were consumed" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
-  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
+  columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes" }
+  columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age`, `dead_letter_max_size_per_tenant`, or `dead_letter_max_size` removed from the DLQ" }
 }
 views {
   name: "consumer_tenants"
@@ -342,6 +347,7 @@ views {
   columns { name: "blocked_ordering_key_count" type: "UINT64" description: "The number of the ordering keys that are stopped until the event before is settled" }
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
+  columns { name: "dead_letter_held_bytes" type: "UINT64" description: "The bytes that the limits of the DLQ count for the tenant now: the size of the DLQ, and of the events that `REDRIVE` moved back and that are not settled, in bytes" }
 }
 views {
   name: "outbox"

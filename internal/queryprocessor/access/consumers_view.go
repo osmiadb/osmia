@@ -2,6 +2,8 @@ package access
 
 import (
 	"bytes"
+	"math"
+	"math/bits"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -23,8 +25,10 @@ import (
 // sums of the counts of each shard.
 type ConsumerTotals struct {
 	// DLQCount is the number of the events in the DLQ, and DLQBytes the sum
-	// of their sizes.
-	DLQCount, DLQBytes uint64
+	// of their sizes. HeldBytes is the sum of the bytes that the limits of
+	// the DLQ count on each shard (keyspace.ConsumerShardMeta.HeldBytes),
+	// math.MaxUint64 when it does not fit.
+	DLQCount, DLQBytes, HeldBytes uint64
 	// DroppedUnconsumedCount and DLQDroppedCount count the events that the
 	// limits of the Stream and of the DLQ removed, and RedrivenCount the
 	// events that REDRIVE moved back from the DLQ.
@@ -48,6 +52,11 @@ func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID)
 		}
 		t.DLQCount += m.ShardDLQCount
 		t.DLQBytes += m.ShardDLQBytes
+		if held, carry := bits.Add64(t.HeldBytes, m.HeldBytes(), 0); carry == 0 {
+			t.HeldBytes = held
+		} else {
+			t.HeldBytes = math.MaxUint64
+		}
 		t.DroppedUnconsumedCount += m.DroppedUnconsumedCount
 		t.DLQDroppedCount += m.DLQDroppedCount
 		t.RedrivenCount += m.RedrivenCount

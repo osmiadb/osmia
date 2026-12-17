@@ -101,6 +101,7 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 				maxInflightPerTenant: &def.MaxInflightPerTenant, maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
 				maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
 				hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
+				hasDLQTenantSize: &def.HasDeadLetterMaxSizePerTenant, dlqTenantSize: &def.DeadLetterMaxSizePerTenant,
 			}).set(name, v) {
 				return fmt.Errorf("the settings of a queue have the setting %q, which a queue does not have", name)
 			}

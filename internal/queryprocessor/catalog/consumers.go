@@ -91,6 +91,11 @@ type Consumer struct {
 	DeadLetterMaxAge     int64
 	HasDeadLetterMaxSize bool
 	DeadLetterMaxSize    uint64
+	// DeadLetterMaxSizePerTenant is the most bytes of events that the DLQ
+	// keeps for one tenant on one shard, at least DeadLetterMaxSizeMinBytes.
+	// Only a Consumer of a Stream with TENANT KEY has it.
+	HasDeadLetterMaxSizePerTenant bool
+	DeadLetterMaxSizePerTenant    uint64
 	// Paused is true while PAUSE CONSUMER holds the deliveries of the
 	// Consumer. PausedAtMicros is the commit time of that PAUSE CONSUMER, in
 	// microseconds since the Unix epoch, and 0 when the Consumer is not
@@ -149,6 +154,8 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, c.MaxInflightPerTenant, c.MaxInflight)
 	case !c.Paused && c.PausedAtMicros != 0:
 		return fmt.Errorf("the consumer %d is not paused and has the paused time %d", c.ID, c.PausedAtMicros)
+	case c.HasDeadLetterMaxSizePerTenant && c.MaxInflightPerTenant == 0:
+		return fmt.Errorf("the consumer %d has a dead_letter_max_size_per_tenant and a stream without TENANT KEY", c.ID)
 	}
 	return delivery{
 		maxInflightPerTenant: c.MaxInflightPerTenant, maxInflight: c.MaxInflight,
@@ -156,6 +163,7 @@ func (c *Consumer) validate() error {
 		retryDelayMinMicros: c.RetryDelayMinMicros, retryDelayMaxMicros: c.RetryDelayMaxMicros,
 		hasDeadLetterMaxAge: c.HasDeadLetterMaxAge, deadLetterMaxAge: c.DeadLetterMaxAge,
 		hasDeadLetterMaxSize: c.HasDeadLetterMaxSize, deadLetterMaxSize: c.DeadLetterMaxSize,
+		hasDeadLetterMaxSizePerTenant: c.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: c.DeadLetterMaxSizePerTenant,
 	}.validate(fmt.Sprintf("the consumer %d", c.ID))
 }
 
@@ -170,6 +178,8 @@ type delivery struct {
 	deadLetterMaxAge                         int64
 	hasDeadLetterMaxSize                     bool
 	deadLetterMaxSize                        uint64
+	hasDeadLetterMaxSizePerTenant            bool
+	deadLetterMaxSizePerTenant               uint64
 }
 
 // validate checks that each setting of d, the settings of the object that
@@ -193,6 +203,8 @@ func (d delivery) validate(owner string) error {
 		return fmt.Errorf("%s has a dead_letter_max_age of %d microseconds", owner, d.deadLetterMaxAge)
 	case d.hasDeadLetterMaxSize && d.deadLetterMaxSize < DeadLetterMaxSizeMinBytes || !d.hasDeadLetterMaxSize && d.deadLetterMaxSize != 0:
 		return fmt.Errorf("%s has a dead_letter_max_size of %d bytes", owner, d.deadLetterMaxSize)
+	case d.hasDeadLetterMaxSizePerTenant && d.deadLetterMaxSizePerTenant < DeadLetterMaxSizeMinBytes || !d.hasDeadLetterMaxSizePerTenant && d.deadLetterMaxSizePerTenant != 0:
+		return fmt.Errorf("%s has a dead_letter_max_size_per_tenant of %d bytes", owner, d.deadLetterMaxSizePerTenant)
 	}
 	return nil
 }
@@ -233,6 +245,9 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		DeadLetterMaxSizeBytes: c.DeadLetterMaxSize,
 		Paused:                 c.Paused,
 		PausedAtMicros:         c.PausedAtMicros,
+
+		HasDeadLetterMaxSizePerTenant:   c.HasDeadLetterMaxSizePerTenant,
+		DeadLetterMaxSizePerTenantBytes: c.DeadLetterMaxSizePerTenant,
 	}
 	switch c.StartAt {
 	case StartEarliest:
@@ -267,6 +282,9 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) *Consumer {
 		DeadLetterMaxSize:    msg.GetDeadLetterMaxSizeBytes(),
 		Paused:               msg.GetPaused(),
 		PausedAtMicros:       msg.GetPausedAtMicros(),
+
+		HasDeadLetterMaxSizePerTenant: msg.GetHasDeadLetterMaxSizePerTenant(),
+		DeadLetterMaxSizePerTenant:    msg.GetDeadLetterMaxSizePerTenantBytes(),
 	}
 	switch msg.GetStartAtKind() {
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST:

@@ -151,6 +151,7 @@ func setConsumer(def *catalog.Consumer, values map[string]ddlsettings.Value) err
 		maxInflightPerTenant: &def.MaxInflightPerTenant, maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
 		maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
 		hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
+		hasDLQTenantSize: &def.HasDeadLetterMaxSizePerTenant, dlqTenantSize: &def.DeadLetterMaxSizePerTenant,
 	}
 	for name, v := range values {
 		if !fields.set(name, v) {
@@ -163,9 +164,9 @@ func setConsumer(def *catalog.Consumer, values map[string]ddlsettings.Value) err
 // deliveryFields are the fields of the settings of the deliveries of a
 // Consumer or of a Queue, which share their names.
 type deliveryFields struct {
-	maxInflightPerTenant, maxInflight, maxDeliver, maxDefer, dlqSize *uint64
-	ackWait, retryMin, retryMax, dlqAge                              *int64
-	hasDLQAge, hasDLQSize                                            *bool
+	maxInflightPerTenant, maxInflight, maxDeliver, maxDefer, dlqSize, dlqTenantSize *uint64
+	ackWait, retryMin, retryMax, dlqAge                                             *int64
+	hasDLQAge, hasDLQSize, hasDLQTenantSize                                         *bool
 }
 
 // set sets the setting name to v in its field, and reports whether name is
@@ -193,6 +194,8 @@ func (f deliveryFields) set(name string, v ddlsettings.Value) bool {
 		}
 	case "dead_letter_max_size":
 		*f.hasDLQSize, *f.dlqSize = !v.Null, v.Size
+	case "dead_letter_max_size_per_tenant":
+		*f.hasDLQTenantSize, *f.dlqTenantSize = !v.Null, v.Size
 	default:
 		return false
 	}

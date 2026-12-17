@@ -198,6 +198,52 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 	})
 }
 
+// A move to the DLQ that stops at the most changes of an entry, with its
+// tenant above dead_letter_max_size_per_tenant, wakes the pass, which
+// deletes the rest of the oldest events of the tenant. The DLQ holds 1005
+// small events of the tenant within the limit, and a large event then needs
+// the delete of all of them.
+func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := standingNode(t)
+		def := tenantStream()
+		def.ID = createStream(t, n, "jobs", *def)
+		cdef := consumerDef()
+		limit := uint64(catalog.DeadLetterMaxSizeMinBytes)
+		cdef.HasDeadLetterMaxSizePerTenant, cdef.DeadLetterMaxSizePerTenant = true, limit
+		id := uint64(createConsumer(t, n, "w", def, "jobs", cdef))
+		sh := shardOf(n, "tenant-a")
+		next := uint32(0)
+		insert := func(payload int) commitrequest.StreamOp {
+			next++
+			ev := logentry.StreamEvent{HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", Payload: make([]byte, payload)}
+			ev.EventID = [16]byte{0x0d, 12: byte(next >> 24), 13: byte(next >> 16), 14: byte(next >> 8), 15: byte(next)}
+			return commitrequest.ConsumerInsertDLQ{Stream: logentry.StreamID(def.ID), Consumer: id, Event: ev, Reason: keyspace.DeadLetterTerm}
+		}
+		const small = 1005
+		size := insert(900).(commitrequest.ConsumerInsertDLQ).Event.Size()
+		next = 0
+		if small*size > limit {
+			t.Fatalf("%d events of %d bytes do not fit the limit %d", small, size, limit)
+		}
+		for range small / 5 {
+			var ops []commitrequest.StreamOp
+			for range 5 {
+				ops = append(ops, insert(900))
+			}
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: ops})
+		}
+		overhead := insert(0).(commitrequest.ConsumerInsertDLQ).Event.Size()
+		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+			insert(int(limit - size/2 - overhead)),
+		}})
+		n.o.Executor.RunUntilQuiet()
+		if got := deadLettersOn(t, sh, id); got != 1 {
+			t.Errorf("the DLQ holds %d events, want only the large one: no pass deleted the rest of the small ones", got)
+		}
+	})
+}
+
 // useSmallThresholds turns on the small thresholds of the test-only build
 // for the test t, so that a SEEK and a backfill of tens of events take
 // several entries, and at the end of t turns them back to what they were.

@@ -102,6 +102,12 @@ type consumerSched struct {
 	backfill []byte
 	// dropping is true while the drop of the Consumer returns its events.
 	dropping bool
+	// dlqWalk is the next key of the walk over the tenants with events in
+	// the DLQ that brings each within dead_letter_max_size_per_tenant, or
+	// nil before it began or after it ended, and dlqWalkLimit the limit of
+	// that walk.
+	dlqWalk      []byte
+	dlqWalkLimit uint64
 }
 
 // schedTenant is an active tenant held in memory while !consumerSched.overflow.
@@ -301,6 +307,11 @@ func (cs *consumers) sched(id uint64) *consumerSched {
 // adopt takes set, and lets go of the schedulers of the Consumers that it
 // does not have. A Consumer whose max_inflight_per_tenant or max_inflight
 // changed puts its parked tenants back in the ring and wakes any idle walk.
+// A Consumer whose dead_letter_max_size_per_tenant changed starts the walk
+// over the tenants with events in the DLQ again from the first tenant: the
+// tenants before its cursor fit only the limit of that walk, and an event
+// that entered the DLQ under another limit can leave one of them above a
+// later limit of the same value.
 func (cs *consumers) adopt(set ConsumerSet) {
 	old := cs.set
 	cs.set = set
@@ -313,8 +324,16 @@ func (cs *consumers) adopt(set ConsumerSet) {
 		if old == nil {
 			continue
 		}
-		if prev, ok := old.Consumer(id); ok && (prev.MaxInflightPerTenant != c.MaxInflightPerTenant || prev.MaxInflight != c.MaxInflight) {
-			s := cs.scheds[id]
+		prev, ok := old.Consumer(id)
+		if !ok {
+			continue
+		}
+		s := cs.scheds[id]
+		if prev.HasDeadLetterMaxSizePerTenant != c.HasDeadLetterMaxSizePerTenant || prev.DeadLetterMaxSizePerTenant != c.DeadLetterMaxSizePerTenant {
+			cs.setBytes(s, &s.dlqWalk, nil)
+			s.dlqWalkLimit = 0
+		}
+		if prev.MaxInflightPerTenant != c.MaxInflightPerTenant || prev.MaxInflight != c.MaxInflight {
 			cs.unparkAll(s)
 			cs.wakeWalk(s)
 			if c.MaxInflightPerTenant > prev.MaxInflightPerTenant || c.MaxInflight > prev.MaxInflight {
@@ -737,6 +756,16 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		}
 		if rc.backfilled {
 			cs.setBytes(s, &s.backfill, rc.backfill)
+			cs.fit(s)
+		}
+		if rc.dlqWalked {
+			cs.setBytes(s, &s.dlqWalk, rc.dlqWalk)
+			s.dlqWalkLimit = rc.dlqWalkLimit
+		}
+		if rc.dlqRewind != nil && s.dlqWalk != nil && bytes.Compare(rc.dlqRewind, s.dlqWalk) < 0 {
+			cs.setBytes(s, &s.dlqWalk, rc.dlqRewind)
+		}
+		if rc.dlqWalked || rc.dlqRewind != nil {
 			cs.fit(s)
 		}
 		if f := r.con.fence; f != nil && rc.def.TenantType == f.tenant.TypeID() {

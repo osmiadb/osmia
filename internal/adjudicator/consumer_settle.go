@@ -25,7 +25,8 @@ func expiryHeld() bool { return testport.Enabled && testport.Fault(testport.Cloc
 // settled records that the event of the record f of t, a tenant of c, in
 // the band b, which removeActive deleted, is completed: the Queue or the
 // band out of the Stream lets go of it, and its
-// position is deleted when nothing holds it any longer.
+// position is deleted when nothing holds it any longer. An event that came
+// back from the DLQ leaves the bytes that the limits of the DLQ count.
 func (r *streamRun) settled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBand, f keyspace.ConsumerInflight) bool {
 	switch {
 	case b == keyspace.BandOutOfStream:
@@ -46,7 +47,11 @@ func (r *streamRun) settled(c *runConsumer, t *runCTenant, b keyspace.ConsumerBa
 	case c.queue:
 		return r.queueLeave(c, t, f.Event, true)
 	case f.FromRedrive:
-		return r.dropMarker(c, t, f.Event.Pos)
+		if !r.dropRedriven(c, t, f.Event) {
+			return false
+		}
+		r.putMeta(c)
+		r.putCStats(c, t)
 	}
 	return true
 }
@@ -253,7 +258,7 @@ func (r *streamRun) expireConsumer(op commitrequest.ConsumerExpire) {
 	if !expiryHeld() && !r.expireDeliveries(c, maxConsumerChanges) {
 		return
 	}
-	if !r.enforceDLQAge(c, maxConsumerChanges) {
+	if !r.enforceDLQAge(c, maxConsumerChanges) || !r.convergeTenantDLQ(c, maxConsumerChanges) {
 		return
 	}
 	r.enforceDLQSize(c, maxConsumerChanges)

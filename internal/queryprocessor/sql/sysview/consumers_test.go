@@ -29,7 +29,7 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	w := &catalog.Consumer{
 		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest, MaxInflightPerTenant: 4,
 		AckWaitMicros: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 60_000_000,
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20, HasDeadLetterMaxSizePerTenant: true, DeadLetterMaxSizePerTenant: 2 << 20,
 	}
 	s.object(t, catalog.PublicID, "w", w)
 	s.tenantType(t)
@@ -60,14 +60,18 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	stats(none, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: now.Add(-3 * time.Second).UnixMicro()}})
 	stats(acme, keyspace.ConsumerTenantStats{
 		InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, OutOfStream: keyspace.ConsumerBandCounts{DeferredCount: 1},
-		DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro(),
+		DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro(), InStreamRedrivenBytes: 5, OutOfStreamBytes: 3,
 	})
 	s.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
-	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2}))
+	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2,
+		ShardInStreamRedrivenBytes: 5, ShardOutOfStreamBytes: 3,
+	}))
 }
 
 // system.consumers has the settings of each Consumer, with NULL for the one
 // of max_inflight_per_tenant and max_inflight that it does not have.
+// dead_letter_held_bytes sums the bytes of the DLQ, of the events that came
+// back from it in the Stream, and of the events out of the Stream.
 // system.consumer_stats sums the counts of the shards that SystemLookup
 // reads, and the counts of the tenants, with the number of the workers that
 // the server gives, and its inflight_count is the sum of the events in each
@@ -96,16 +100,16 @@ func TestTheConsumerViewsReadTheStateOfEachShard(t *testing.T) {
 		c.Server.ConsumerWorkers = func(id catalog.ObjectID) uint64 { return uint64(id) - 9 }
 		return c
 	}
-	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576"
+	want := "'public' | 'w' | 'public' | 'jobs' | 4 | NULL | INTERVAL 10000000 µs | 3 | 100 | INTERVAL 1000000 µs | INTERVAL 60000000 µs | NULL | 1048576 | 2097152"
 	if got := read(t, systemviews.Consumers, ctx("")); !slices.Equal(got, []string{want}) {
 		t.Errorf("system.consumers = %q, want %q", got, want)
 	}
-	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 2"
+	stats := "'public' | 'w' | 'public' | 'jobs' | 'ACTIVE' | NULL | 2 | 1 | 4 | 2 | 1 | 1 | INTERVAL 3000000 µs | 1 | 1 | 1 | 7 | 15 | 2"
 	if got := read(t, systemviews.ConsumerStats, ctx("")); !slices.Equal(got, []string{stats}) {
 		t.Errorf("system.consumer_stats = %q, want %q", got, stats)
 	}
 	tenants := []string{
-		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7",
+		"'public' | 'w' | 'public.tk_string' | 'acme' | 0 | 2 | 1 | 0 | 1 | NULL | 0 | 1 | 7 | 15",
 	}
 	if got := read(t, systemviews.ConsumerTenants, ctx("*")); !slices.Equal(got, tenants) {
 		t.Errorf("system.consumer_tenants = %q, want %q", got, tenants)

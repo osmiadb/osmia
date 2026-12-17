@@ -249,6 +249,7 @@ func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
 		RetryDelayMinMicros: q.RetryDelayMinMicros, RetryDelayMaxMicros: q.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: q.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
+		HasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
 		Paused: q.Paused,
 	}
 }
@@ -262,6 +263,7 @@ func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 		RetryDelayMinMicros: c.RetryDelayMinMicros, RetryDelayMaxMicros: c.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: c.HasDeadLetterMaxAge, DeadLetterMaxAge: c.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: c.HasDeadLetterMaxSize, DeadLetterMaxSize: c.DeadLetterMaxSize,
+		HasDeadLetterMaxSizePerTenant: c.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: c.DeadLetterMaxSizePerTenant,
 		Paused: c.Paused,
 	}
 	switch c.StartAt {
@@ -1513,12 +1515,15 @@ func waitDue(v *statemachine.View, id uint64) (at int64, found bool, err error) 
 
 // dlqDue returns when the oldest event of the DLQ of c on the shard of v
 // passes its dead_letter_max_age, and whether a limit of the DLQ has events
-// to delete at the leader time now.
+// to delete at the leader time now: the DLQ holds more than its
+// dead_letter_max_size, or the bound of the bytes of each tenant is above its
+// dead_letter_max_size_per_tenant, so that a tenant can hold more.
 func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.ConsumerShardMeta, now int64) (at int64, due bool, err error) {
 	if meta.ShardDLQCount == 0 {
 		return 0, false, nil
 	}
-	if used := meta.ShardDLQBytes + meta.ShardOutOfStreamBytes; c.HasDeadLetterMaxSize && (used > c.DeadLetterMaxSize || used < meta.ShardDLQBytes) {
+	if c.HasDeadLetterMaxSize && meta.HeldBytes() > c.DeadLetterMaxSize ||
+		c.HasDeadLetterMaxSizePerTenant && meta.ConvergedPerTenantBytes > c.DeadLetterMaxSizePerTenant {
 		due = true
 	}
 	if !c.HasDeadLetterMaxAge {

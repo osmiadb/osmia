@@ -349,7 +349,10 @@ func outerCorrelationSlots(s *plan.Scan) []int {
 // query is not Volatile, so it gives them the same rows. It runs once for
 // them, unless it reads the row in a way that Slots of the subquery does not
 // name, or a value of one of the slots has more than one form, such as a
-// JSON value.
+// JSON value. An item that evaluates an operand besides its subquery, as X
+// IN (subquery) evaluates X, runs for each row: the slots do not name what
+// the operand reads, and the result, the error, and the rows that the
+// subquery reads before it stops depend on the value of the operand.
 func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value, env *bind.Env, batchScope *account.Statement) ([]batchSubResult, error) {
 	n := len(rows)
 	results := make([]batchSubResult, n)
@@ -364,7 +367,8 @@ func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value,
 	if item.Query.Index < len(r.subqueries) {
 		slots = outerCorrelationSlots(firstPlanScan(r.subqueries[item.Query.Index]))
 	}
-	dedup := !item.Volatile && !item.Query.Volatile && !item.Query.Opaque && exactSlots(rows, item.Query.Slots)
+	dedup := item.Form != bind.FormInQuery && len(item.Args) == 0 &&
+		!item.Volatile && !item.Query.Volatile && !item.Query.Opaque && exactSlots(rows, item.Query.Slots)
 	if dedup {
 		for _, sl := range item.Query.Slots {
 			if !slices.Contains(slots, sl) {

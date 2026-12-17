@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // pairs creates the tables a and b, of 30 rows each: the row id of a has k
@@ -64,6 +66,39 @@ func TestACorrelatedSubqueryRunsOnceForTheRowsWithTheSameValues(t *testing.T) {
 	if _, _, scans := count.counts(); len(seen) != 30 || scans != 1+30 {
 		t.Errorf("the Volatile subquery gives %d values in %d reads, want 30 values in 31 reads", len(seen), scans)
 	}
+}
+
+// X IN (subquery) in an item of the SELECT evaluates X for each row: two
+// rows with the same values of the columns that the subquery reads, and
+// another X, take each the result of their own X, in Query and in a
+// transaction that writes. An X that fails for one of them fails the query.
+func TestInWithACorrelatedSubqueryEvaluatesItsOperandForEachRow(t *testing.T) {
+	l := newEnv(t, true).start(t, &fixedClock{t0})
+	batch(t, l,
+		step("CREATE TABLE o (id INT64, k INT64, x INT64, PRIMARY KEY (id))"),
+		step("CREATE TABLE s (id INT64, k INT64, v INT64, PRIMARY KEY (id))"),
+	)
+	batch(t, l,
+		step("INSERT INTO o (id, k, x) VALUES (1, 10, 100), (2, 10, 200)"),
+		step("INSERT INTO s (id, k, v) VALUES (1, 10, 100)"),
+	)
+	const sql = "SELECT o.id, o.x IN (SELECT s.v FROM s WHERE s.k = o.k) AS hit FROM o"
+	want := [][]types.Value{
+		row(i64(1), types.BoolValue(true)),
+		row(i64(2), types.BoolValue(false)),
+	}
+	if res := query(t, l, sql); !rowsEqual(res.Rows, want) {
+		t.Errorf("Query %s = %v, want %v", sql, res.Rows, want)
+	}
+	res := batch(t, l, step("INSERT INTO s (id, k, v) VALUES (2, 20, 0)"), step(sql))
+	if !rowsEqual(res[1].Rows, want) {
+		t.Errorf("ExecuteTx %s = %v, want %v", sql, res[1].Rows, want)
+	}
+	const fails = "SELECT o.id, (1 / (o.id - 2)) IN (SELECT s.v FROM s WHERE s.k = o.k) AS hit FROM o"
+	err := l.Query(t.Context(), tenant.Key{}, fails, nil, &queryRows{})
+	wantReason(t, "Query "+fails, err, reasons.DivisionByZero)
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{step("INSERT INTO s (id, k, v) VALUES (3, 20, 0)"), step(fails)}, nil, nil)
+	wantReason(t, "ExecuteTx "+fails, err, reasons.DivisionByZero)
 }
 
 // The items of the SELECT are evaluated for the rows of LIMIT alone: an item

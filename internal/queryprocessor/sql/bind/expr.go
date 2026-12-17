@@ -115,7 +115,9 @@ type Expr struct {
 	// Optional is 1 + the index of the OPTIONAL item of the form
 	// FormOptional, and 0 for another form.
 	Optional int
-	// Query is the subquery of the form FormInQuery, and nil otherwise.
+	// Query is the subquery of the form FormInQuery, of a subquery that gives
+	// one value, and of ARRAY(<query>), and nil otherwise. Of these, only the
+	// form FormInQuery evaluates an operand, Args[0], besides the subquery.
 	Query *Subquery
 	// name is the default output column name of the expression (for a column,
 	// a simple '.' chain, or a multi-field projection a.b.(...)), or "".

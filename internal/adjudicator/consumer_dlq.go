@@ -118,8 +118,8 @@ func (r *streamRun) putDeadLetter(c *runConsumer, t *runCTenant, id [16]byte, d 
 		}
 		r.cput(age, []byte{})
 		c.dlqAge.Insert(age, []byte{})
-		if c.def.HasDeadLetterMaxAge && at <= ids.EpochMicros(math.MaxInt64).Sub(c.def.DeadLetterMaxAge) {
-			r.leave(DeadlineDLQAge, at.Add(c.def.DeadLetterMaxAge))
+		if maxAge, ok := c.def.DeadLetterMaxAge.Get(); ok && at <= ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
+			r.leave(DeadlineDLQAge, at.Add(maxAge))
 		}
 	}
 	size := uint64(d.Event.Size)
@@ -288,7 +288,8 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
 		return true
 	}
 	over := func() bool {
-		return c.def.HasDeadLetterMaxSize && c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > c.def.DeadLetterMaxSize
+		most, ok := c.def.DeadLetterMaxSize.Get()
+		return ok && c.meta.ShardDLQCount > 0 && c.meta.HeldBytes() > most
 	}
 	for n := 0; over(); n++ {
 		if n == limit {
@@ -315,10 +316,11 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
 // of the next event of a tenant whose oldest event the run deletes enters
 // the state only with the run.
 func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
-	if !c.def.HasDeadLetterMaxAge || r.now < ids.EpochMicros(math.MinInt64).Add(c.def.DeadLetterMaxAge) {
+	maxAge, ok := c.def.DeadLetterMaxAge.Get()
+	if !ok || r.now < ids.EpochMicros(math.MinInt64).Add(maxAge) {
 		return true
 	}
-	cutoff := r.now.Sub(c.def.DeadLetterMaxAge)
+	cutoff := r.now.Sub(maxAge)
 	for n := 0; ; n++ {
 		kv, found, ok := r.kv.first(c.dlqAge)
 		if !ok || !found {
@@ -330,8 +332,8 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 			return false
 		}
 		if at > cutoff {
-			if at <= ids.EpochMicros(math.MaxInt64).Sub(c.def.DeadLetterMaxAge) {
-				r.leave(DeadlineDLQAge, at.Add(c.def.DeadLetterMaxAge))
+			if at <= ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
+				r.leave(DeadlineDLQAge, at.Add(maxAge))
 			}
 			return true
 		}

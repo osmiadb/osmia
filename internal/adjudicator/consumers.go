@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // ConsumerStart is where a Consumer of a Stream starts to take the events.
@@ -70,14 +71,14 @@ type Consumer struct {
 	MaxDefer             uint64
 	RetryDelayMinMicros  ids.DurationMicros
 	RetryDelayMaxMicros  ids.DurationMicros
-	HasDeadLetterMaxAge  bool
-	DeadLetterMaxAge     ids.DurationMicros
-	HasDeadLetterMaxSize bool
-	DeadLetterMaxSize    uint64
+	// DeadLetterMaxAge is the dead_letter_max_age of the DLQ, and
+	// DeadLetterMaxSize the most bytes that the DLQ holds on the shard. A
+	// limit that the DLQ does not have holds no value.
+	DeadLetterMaxAge  opt.Val[ids.DurationMicros]
+	DeadLetterMaxSize opt.Val[uint64]
 	// DeadLetterMaxSizePerTenant is the most bytes that the DLQ holds for
 	// one tenant, as DeadLetterMaxSize counts them for the shard.
-	HasDeadLetterMaxSizePerTenant bool
-	DeadLetterMaxSizePerTenant    uint64
+	DeadLetterMaxSizePerTenant opt.Val[uint64]
 	// Paused is true while PAUSE holds the deliveries of the Consumer: a
 	// decision of the deliveries makes none, and still expires the
 	// deliveries whose ack_wait passed. Every other operation of the
@@ -151,11 +152,10 @@ type ConsumerState struct {
 	// deliveries of the Consumer.
 	Loaded bool
 	// Due is true when a delivery expired, and NextDue is the earliest
-	// deadline of a delivery after the current leader time, when HasNextDue
-	// is true, in microseconds since the Unix epoch.
-	Due        bool
-	HasNextDue bool
-	NextDue    ids.EpochMicros
+	// deadline of a delivery after the current leader time, in microseconds
+	// since the Unix epoch, which holds no value when no delivery has one.
+	Due     bool
+	NextDue opt.Val[ids.EpochMicros]
 }
 
 // ConsumerState returns what the Adjudicator knows of the deliveries of the
@@ -173,7 +173,9 @@ func (a *Adjudicator) ConsumerState(ctx context.Context, id ids.ObjectID) (Consu
 	now := ids.EpochMicrosOf(a.clock.Now())
 	cs.classify(s, now)
 	st := ConsumerState{Loaded: s.loaded, Due: len(s.expired) > 0}
-	st.NextDue, st.HasNextDue = s.nextDue()
+	if next, ok := s.nextDue(); ok {
+		st.NextDue = opt.Some(next)
+	}
 	return st, nil
 }
 

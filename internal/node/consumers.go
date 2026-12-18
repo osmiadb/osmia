@@ -248,9 +248,9 @@ func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.Te
 	c.MaxInflight, _ = p.MaxInflight.Get()
 	c.AckWaitMicros, c.MaxDeliver, c.MaxDefer = p.AckWait, p.MaxDeliver, p.MaxDefer
 	c.RetryDelayMinMicros, c.RetryDelayMaxMicros = p.RetryDelayMin, p.RetryDelayMax
-	c.DeadLetterMaxAge, c.HasDeadLetterMaxAge = p.DeadLetterMaxAge.Get()
-	c.DeadLetterMaxSize, c.HasDeadLetterMaxSize = p.DeadLetterMaxSize.Get()
-	c.DeadLetterMaxSizePerTenant, c.HasDeadLetterMaxSizePerTenant = l.DeadLetterMaxSizePerTenant.Get()
+	c.DeadLetterMaxAge = p.DeadLetterMaxAge
+	c.DeadLetterMaxSize = p.DeadLetterMaxSize
+	c.DeadLetterMaxSizePerTenant = l.DeadLetterMaxSizePerTenant
 	return c
 }
 
@@ -1463,8 +1463,8 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if err != nil {
 			return false, err
 		}
-		if st.HasNextDue {
-			p.pend(st.NextDue)
+		if next, ok := st.NextDue.Get(); ok {
+			p.pend(next)
 		}
 		if dlqAt > now {
 			p.pend(dlqAt)
@@ -1542,11 +1542,14 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.Consu
 	if meta.ShardDLQCount == 0 {
 		return 0, false, nil
 	}
-	if c.HasDeadLetterMaxSize && meta.HeldBytes() > c.DeadLetterMaxSize ||
-		c.HasDeadLetterMaxSizePerTenant && meta.ConvergedPerTenantBytes > c.DeadLetterMaxSizePerTenant {
+	if most, ok := c.DeadLetterMaxSize.Get(); ok && meta.HeldBytes() > most {
 		due = true
 	}
-	if !c.HasDeadLetterMaxAge {
+	if most, ok := c.DeadLetterMaxSizePerTenant.Get(); ok && meta.ConvergedPerTenantBytes > most {
+		due = true
+	}
+	maxAge, ok := c.DeadLetterMaxAge.Get()
+	if !ok {
 		return 0, due, nil
 	}
 	key, _, found, err := firstKey(v, consumerkey.ConsumerDLQAgeSpan(c.ID))
@@ -1557,10 +1560,10 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta consumerkey.Consu
 	if err != nil {
 		return 0, false, err
 	}
-	if oldest > ids.EpochMicros(math.MaxInt64).Sub(c.DeadLetterMaxAge) {
+	if oldest > ids.EpochMicros(math.MaxInt64).Sub(maxAge) {
 		return 0, due, nil
 	}
-	at = oldest.Add(c.DeadLetterMaxAge)
+	at = oldest.Add(maxAge)
 	return at, due || at <= now, nil
 }
 

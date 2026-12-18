@@ -602,7 +602,6 @@ type ScheduleLiquidate struct {
 	OldAnchorMicros, UpToMicros ids.EpochMicros
 }
 
-
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.
 type Delivery struct {

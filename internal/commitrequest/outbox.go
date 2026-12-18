@@ -371,4 +371,3 @@ func (d TenantDrain) Undrained() (category string, count uint64, drained bool) {
 	}
 	return "", 0, true
 }
-

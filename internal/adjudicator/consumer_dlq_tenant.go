@@ -34,7 +34,7 @@ func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit in
 	if defectOn(defectIgnoresDLQMaxSize) {
 		return 0, true
 	}
-	most, has := c.def.DeadLetterMaxSizePerTenant, c.def.HasDeadLetterMaxSizePerTenant
+	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
 	for has && t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
 		if n == limit {
 			r.sched.More = true
@@ -81,9 +81,9 @@ func (r *streamRun) rewindDLQWalk(c *runConsumer, t *runCTenant) bool {
 // left above the limit in the run, the bound becomes the limit. A Consumer
 // with no walk to take lets go of the cursor that it holds.
 func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
-	most := c.def.DeadLetterMaxSizePerTenant
+	most, has := c.def.DeadLetterMaxSizePerTenant.Get()
 	s := c.sched
-	if !c.def.HasDeadLetterMaxSizePerTenant || c.meta.ConvergedPerTenantBytes <= most || defectOn(defectIgnoresDLQMaxSize) {
+	if !has || c.meta.ConvergedPerTenantBytes <= most || defectOn(defectIgnoresDLQMaxSize) {
 		if s.dlqWalk != nil {
 			c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = nil, true, 0
 		}

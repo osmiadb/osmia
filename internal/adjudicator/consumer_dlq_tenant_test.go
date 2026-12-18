@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // insertDLQ returns an INSERT INTO dead_letters() of one event of the
@@ -59,8 +60,8 @@ var smallSize = uint64(insertDLQ(Consumer{}, "a", 1, 0).Event.Size())
 // shard, of any tenant.
 func TestTheTenantLimitOfTheDLQDeletesTheOldestEventsOfItsTenant(t *testing.T) {
 	c := testConsumer(10, 1)
-	c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, 3*smallSize
-	c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = true, 4*smallSize
+	c.DeadLetterMaxSizePerTenant = opt.Some(3 * smallSize)
+	c.DeadLetterMaxSize = opt.Some(4 * smallSize)
 	e := newConsumerEnv(newTestSet().add(c))
 	var id uint32
 	e.insertMany(t, c, "b", 1, 1, &id)
@@ -78,8 +79,8 @@ func TestTheTenantLimitOfTheDLQDeletesTheOldestEventsOfItsTenant(t *testing.T) {
 			t.Fatalf("the DLQ of the noisy tenant lost its event %d, want its 3 newest events kept", kept)
 		}
 	}
-	if st.meta.ConvergedPerTenantBytes > c.DeadLetterMaxSizePerTenant {
-		t.Fatalf("the bound of the bytes of a tenant is %d, more than the limit %d", st.meta.ConvergedPerTenantBytes, c.DeadLetterMaxSizePerTenant)
+	if st.meta.ConvergedPerTenantBytes > valueOf(c.DeadLetterMaxSizePerTenant) {
+		t.Fatalf("the bound of the bytes of a tenant is %d, more than the limit %d", st.meta.ConvergedPerTenantBytes, valueOf(c.DeadLetterMaxSizePerTenant))
 	}
 	e.clk.add(time.Second)
 	e.insertMany(t, c, "b", 1, 1, &id)
@@ -106,8 +107,8 @@ func TestTheRedrivenEventsCountInTheLimitsOfTheDLQ(t *testing.T) {
 	ds := e.deliver(t, c, 3)
 	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
 	size := e.checkConsumer(t, c).meta.ShardDLQBytes / 3
-	c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, 2*size
-	c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = true, 3*size
+	c.DeadLetterMaxSizePerTenant = opt.Some(2 * size)
+	c.DeadLetterMaxSize = opt.Some(3 * size)
 	e.alter(t, c)
 	var ofA, ofB []commitrequest.Delivery
 	for _, d := range ds {
@@ -192,7 +193,7 @@ func TestAnAlterOfTheTenantLimitConvergesInBoundedSteps(t *testing.T) {
 	e.insertMany(t, c, "q", 1, maxConsumerChanges+5, &id)
 	expire := commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID}
 	e.run(t, expire)
-	c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, smallSize
+	c.DeadLetterMaxSizePerTenant = opt.Some(smallSize)
 	e.alter(t, c)
 	before := e.a.appended
 	if ans := e.mustCommit(t, expire); !ans.More || e.a.appended != before {
@@ -202,14 +203,14 @@ func TestAnAlterOfTheTenantLimitConvergesInBoundedSteps(t *testing.T) {
 		t.Fatalf("the second step = %+v, want more work: it stops at the most changes of an entry", ans)
 	}
 	st := e.checkConsumer(t, c)
-	if st.meta.DLQDroppedCount != maxConsumerChanges || st.meta.ConvergedPerTenantBytes <= c.DeadLetterMaxSizePerTenant {
+	if st.meta.DLQDroppedCount != maxConsumerChanges || st.meta.ConvergedPerTenantBytes <= valueOf(c.DeadLetterMaxSizePerTenant) {
 		t.Fatalf("after two steps the counts are %+v, want %d events dropped and the bound above the limit", st.meta, maxConsumerChanges)
 	}
 	if ans := e.mustCommit(t, expire); ans.More {
 		t.Fatalf("the third step = %+v, want the end of the walk", ans)
 	}
 	st = e.checkConsumer(t, c)
-	if st.meta.DLQDroppedCount != maxConsumerChanges+4 || st.meta.ConvergedPerTenantBytes != c.DeadLetterMaxSizePerTenant {
+	if st.meta.DLQDroppedCount != maxConsumerChanges+4 || st.meta.ConvergedPerTenantBytes != valueOf(c.DeadLetterMaxSizePerTenant) {
 		t.Fatalf("after the walk the counts are %+v, want %d events dropped and the bound at the limit", st.meta, maxConsumerChanges+4)
 	}
 	if s := e.a.streams.cons.scheds[c.ID]; s.dlqWalk != nil {
@@ -234,27 +235,27 @@ func TestTheWalkOfTheTenantLimitGoesBackToATenantLeftAboveIt(t *testing.T) {
 	e.insertMany(t, c, "q", 1, maxConsumerChanges+200, &id)
 	expire := commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID}
 	e.run(t, expire)
-	c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, (maxConsumerChanges+100)*smallSize
+	c.DeadLetterMaxSizePerTenant = opt.Some((maxConsumerChanges + 100) * smallSize)
 	e.alter(t, c)
 	if ans := e.mustCommit(t, expire); !ans.More || e.checkConsumer(t, c).meta.DLQDroppedCount != 0 {
 		t.Fatal("the first step of the walk deleted events of tenants within the limit")
 	}
 	overhead := insertDLQ(c, "a", 1000, 0).Event.Size() - 1000
-	big := insertDLQ(c, "a", int(c.DeadLetterMaxSizePerTenant)-40*int(smallSize)-int(overhead), 1<<30)
+	big := insertDLQ(c, "a", int(valueOf(c.DeadLetterMaxSizePerTenant))-40*int(smallSize)-int(overhead), 1<<30)
 	e.mustCommit(t, big)
 	st := e.checkConsumer(t, c)
-	if a := st.tenantOf(t, "a").stats.HeldBytes(); a <= c.DeadLetterMaxSizePerTenant || st.meta.DLQDroppedCount != maxConsumerChanges {
+	if a := st.tenantOf(t, "a").stats.HeldBytes(); a <= valueOf(c.DeadLetterMaxSizePerTenant) || st.meta.DLQDroppedCount != maxConsumerChanges {
 		t.Fatalf("the move to the DLQ left the tenant with %d bytes and dropped %d events, want it above the limit after %d", a, st.meta.DLQDroppedCount, maxConsumerChanges)
 	}
 	e.run(t, expire)
 	st = e.checkConsumer(t, c)
 	for _, tn := range []string{"a", "q"} {
-		if held := st.tenantOf(t, tn).stats.HeldBytes(); held > c.DeadLetterMaxSizePerTenant {
-			t.Fatalf("after the walk the tenant %s holds %d bytes, more than the limit %d", tn, held, c.DeadLetterMaxSizePerTenant)
+		if held := st.tenantOf(t, tn).stats.HeldBytes(); held > valueOf(c.DeadLetterMaxSizePerTenant) {
+			t.Fatalf("after the walk the tenant %s holds %d bytes, more than the limit %d", tn, held, valueOf(c.DeadLetterMaxSizePerTenant))
 		}
 	}
-	if st.meta.ConvergedPerTenantBytes != c.DeadLetterMaxSizePerTenant {
-		t.Fatalf("after the walk the bound is %d, want the limit %d", st.meta.ConvergedPerTenantBytes, c.DeadLetterMaxSizePerTenant)
+	if st.meta.ConvergedPerTenantBytes != valueOf(c.DeadLetterMaxSizePerTenant) {
+		t.Fatalf("after the walk the bound is %d, want the limit %d", st.meta.ConvergedPerTenantBytes, valueOf(c.DeadLetterMaxSizePerTenant))
 	}
 }
 
@@ -286,7 +287,7 @@ func TestAWalkOfTheTenantLimitStartsAgainAfterAnAlter(t *testing.T) {
 			expire := commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: c.ID}
 			e.run(t, expire)
 			limit := 10 * smallSize
-			c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, limit
+			c.DeadLetterMaxSizePerTenant = opt.Some(limit)
 			e.alter(t, c)
 			if ans := e.mustCommit(t, expire); !ans.More {
 				t.Fatalf("the first step = %+v, want more work: it stops after walkWindow tenants", ans)
@@ -294,7 +295,7 @@ func TestAWalkOfTheTenantLimitStartsAgainAfterAnAlter(t *testing.T) {
 			if s := e.a.streams.cons.scheds[c.ID]; s.dlqWalk == nil {
 				t.Fatal("the first step left no cursor of the walk")
 			}
-			c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = tc.has, tc.meantime
+			c.DeadLetterMaxSizePerTenant = limitIf(tc.has, tc.meantime)
 			e.alter(t, c)
 			e.insertMany(t, c, "a", 1, 14, &id)
 			if s := e.a.streams.cons.scheds[c.ID]; s.dlqWalk != nil {
@@ -303,7 +304,7 @@ func TestAWalkOfTheTenantLimitStartsAgainAfterAnAlter(t *testing.T) {
 			if held := e.checkConsumer(t, c).tenantOf(t, "a").stats.HeldBytes(); held <= limit {
 				t.Fatalf("the tenant a holds %d bytes, want more than %d", held, limit)
 			}
-			c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, limit
+			c.DeadLetterMaxSizePerTenant = opt.Some(limit)
 			e.alter(t, c)
 			e.run(t, expire)
 			st := e.checkConsumer(t, c)
@@ -317,4 +318,18 @@ func TestAWalkOfTheTenantLimitStartsAgainAfterAnAlter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// valueOf returns the value of v, or the zero value when v holds none.
+func valueOf[T any](v opt.Val[T]) T {
+	x, _ := v.Get()
+	return x
+}
+
+// limitIf returns the limit most when has is true, and no limit otherwise.
+func limitIf(has bool, most uint64) opt.Val[uint64] {
+	if !has {
+		return opt.None[uint64]()
+	}
+	return opt.Some(most)
 }

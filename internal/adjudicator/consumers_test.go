@@ -1096,7 +1096,7 @@ func TestMaxAgeDeletesTheStateOfTheConsumersOutsideTheDLQ(t *testing.T) {
 // which the oldest event that stays becomes too old.
 func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	c := testQueue(1, commitrequest.StreamLimits{})
-	c.MaxDeliver, c.HasDeadLetterMaxAge, c.DeadLetterMaxAge, c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = 1, true, ids.DurationMicros(time.Hour.Microseconds()), true, 1<<20
+	c.MaxDeliver, c.DeadLetterMaxAge, c.DeadLetterMaxSize = 1, opt.Some(ids.DurationMicros(time.Hour.Microseconds())), opt.Some[uint64](1<<20)
 	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
 	for _, tn := range []string{"a", "b", "a", "b"} {
@@ -1141,7 +1141,7 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	if !deleted[ds[0].Pos] || !deleted[ds[1].Pos] || deleted[ds[2].Pos] || deleted[ds[3].Pos] {
 		t.Fatalf("the deleted positions are %v, want the positions of the 2 dropped events", deleted)
 	}
-	c.DeadLetterMaxSize = 64
+	c.DeadLetterMaxSize = opt.Some[uint64](64)
 	e.alter(t, c)
 	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
 	st = e.checkConsumer(t, c)
@@ -2519,7 +2519,7 @@ func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""))
 	ds := e.deliver(t, c, 2)
 	e.settleAll(t, c, commitrequest.SettleTerm, ds[0])
-	c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = true, e.checkConsumer(t, c).meta.ShardDLQBytes
+	c.DeadLetterMaxSize = opt.Some(e.checkConsumer(t, c).meta.ShardDLQBytes)
 	e.alter(t, c)
 	r, err := streamkey.DecodeReceipt(ds[1].Receipt)
 	if err != nil {
@@ -3061,9 +3061,9 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 	for seed := range uint64(6) {
 		rng := rand.New(rand.NewPCG(seed, 0x5eec))
 		c1, c2 := testConsumer(10, 1), testConsumer(11, 1)
-		c1.MaxDeliver, c1.HasDeadLetterMaxSize, c1.DeadLetterMaxSize = 2, true, 200
+		c1.MaxDeliver, c1.DeadLetterMaxSize = 2, opt.Some[uint64](200)
 		c2.MaxDeliver, c2.Start = 1, ConsumerStartEarliest
-		c1.HasDeadLetterMaxAge, c1.DeadLetterMaxAge = true, ids.DurationMicros((10 * time.Second).Microseconds())
+		c1.DeadLetterMaxAge = opt.Some(ids.DurationMicros((10 * time.Second).Microseconds()))
 		e := newConsumerEnv(newTestSet().add(c1).add(c2))
 		live := []Consumer{c1, c2}
 		tenants := []string{"", "x", "y"}

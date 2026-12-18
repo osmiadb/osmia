@@ -54,7 +54,9 @@ type streamHistory struct {
 // entries that it makes visible, and its other mutations of the Streams
 // after them. outbox are its mutations of the keys of the events of EMIT
 // ASYNC INTO. leader is its leader time in microseconds, or 0 for an entry
-// whose leader time the checks do not read.
+// whose leader time the checks do not read. sends are the other sends of the
+// key of its batch, which the checks give the entry too. bound are the steps
+// with which its batch ran across a rename (boundSteps), or nil.
 type streamCommit struct {
 	op      int
 	shard   string
@@ -64,6 +66,8 @@ type streamCommit struct {
 	more    []logentry.Mutation
 	outbox  []logentry.Mutation
 	leader  int64
+	sends   []int
+	bound   []history.Step
 }
 
 // streamEventOf is an event of a Stream.
@@ -158,6 +162,7 @@ func (h *streamHistory) checker() *TxChecker {
 		ops: h.ops, model: newTxModel(), committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{},
 		shardOf: map[logentry.LSN]string{}, streams: newStreamChecker(), group: make([]int, len(h.ops)),
 		leaderTime: map[logentry.LSN]time.Time{}, marker: make([]int64, len(h.ops)), scenes: Scenes{},
+		boundSteps: map[logentry.LSN][]history.Step{},
 	}
 	for i, op := range h.ops {
 		c.group[i] = -1
@@ -191,6 +196,12 @@ func (h *streamHistory) checker() *TxChecker {
 		if cm.op >= 0 {
 			c.committed[cm.op] = append(c.committed[cm.op], lsn)
 			c.commitOp[lsn] = cm.op
+		}
+		for _, j := range cm.sends {
+			c.committed[j] = append(c.committed[j], lsn)
+		}
+		if cm.bound != nil {
+			c.boundSteps[lsn] = cm.bound
 		}
 		ch := &entryChanges{outbox: cm.outbox}
 		for _, e := range slices.Concat(cm.events, cm.sched) {
@@ -437,6 +448,28 @@ func TestStreamChecksReportTheIdentifiersOfEvents(t *testing.T) {
 	h = goodStreamHistory(t)
 	h.ops[opStreamEmitA2].Response.Emits[0].Seq = 7
 	wantStreamViolation(t, h.check(), "EV-1", "gives its event e2.0 the event ID")
+}
+
+// EV-1 and EV-5: a Transaction that got the first answer of its key
+// replayed sent no statements, and the checks give it the commit of the send
+// of its key that sent them. When that commit ran across a rename, the
+// events of the commit are those of its bound steps, and their parameters
+// are those of the bound steps too, not those of the replayed Transaction.
+func TestStreamChecksGiveAReplayedTransactionTheBoundStepsOfItsCommit(t *testing.T) {
+	build := func(replayedEmits []history.EmitResult) *streamHistory {
+		h := &streamHistory{t: t}
+		emit := emitOfEvent("ev_keep", eventA1)
+		given := []history.EmitResult{{EventID: EventIDText(eventA1.EventID), Seq: eventA1.Seq}}
+		sender := h.addOp(history.MethodTransaction, tenantA, history.OK, &history.Response{Emits: given}, emit)
+		replayed := h.addOp(history.MethodTransaction, tenantA, history.OK, &history.Response{Replayed: true, Emits: replayedEmits})
+		h.commits = []streamCommit{{op: sender, shard: shardA, events: []streamEventOf{{keepID, eventA1}}, sends: []int{replayed}, bound: []history.Step{emit}}}
+		return h
+	}
+	if vs := build(nil).check(); len(vs) > 0 {
+		t.Fatalf("the checks reported %v for a history that keeps their rules", vs)
+	}
+	wrong := []history.EmitResult{{EventID: EventIDText(eventA1.EventID), Seq: 7}}
+	wantStreamViolation(t, build(wrong).check(), "EV-1", "the answer of operation 1 gives its event e1.0 the event ID")
 }
 
 // EV-9: a Stream holds at most max_size bytes on a shard, and at most

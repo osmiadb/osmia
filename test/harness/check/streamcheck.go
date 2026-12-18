@@ -552,12 +552,12 @@ func (c *TxChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 	op := c.ops[i]
 	var out []wantEvent
 	var cuts []truncation
-	stmts, err := c.commitStatements(i)
+	steps, stmts, err := c.commitStatements(i)
 	if err != nil {
 		return nil, nil, err
 	}
 	for j, s := range stmts {
-		params := op.Request.Steps[j].Params
+		params := steps[j].Params
 		switch s := s.(type) {
 		case *syntax.Emit:
 			if s.Async {

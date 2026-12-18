@@ -42,9 +42,10 @@
 // list implement dberr.Named, which IdentOf takes: msgcheck reports any other
 // type whose method set has IdentName, also through an embedded field.
 // Outside the package of a type of the list, and outside internal/gen, it
-// reports a composite literal of the type with an element, a conversion to
-// it, and a write of the field that its IdentName returns, or an address of
-// that field. So only the package of the type puts a text into its name. No
+// reports a composite literal of the type with an element, a conversion that
+// can make one or a pointer that changes one, and a write of the field that
+// its IdentName returns, or an address of that field. So only the package of
+// the type puts a text into its name. No
 // //msgcheck:allow silences these reports.
 //
 // It does not check test files.

@@ -35,9 +35,10 @@ const (
 // checkOrigins reports each type of the package outside named whose method
 // set has IdentName, and so implements dberr.Named, also through an embedded
 // field. Outside the package of a type of named, and outside internal/gen, it
-// reports each composite literal of the type with an element, each
-// conversion to it, and each write of the field that its IdentName returns,
-// or each address of that field. No //msgcheck:allow silences these reports.
+// reports each composite literal with an element of the type, of a type
+// parameter, or of a pointer to one of them, each conversion that forges reports, and each write of the field
+// that its IdentName returns, or each address of that field. No
+// //msgcheck:allow silences these reports.
 // It does not check test files.
 func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 	gen := strings.HasPrefix(pass.Pkg.Path(), moduleInternal+"gen/")
@@ -95,11 +96,11 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 			switch n := n.(type) {
 			case *ast.CompositeLit:
 				// T{} is the zero value, as var x T is, and holds no text.
-				if len(n.Elts) > 0 && guarded(pass.TypesInfo.TypeOf(n)) {
+				if t := pass.TypesInfo.TypeOf(n); len(n.Elts) > 0 && (guarded(t) || isTypeParam(elem(t))) {
 					pass.Reportf(n.Pos(), "%s", notOrigin)
 				}
 			case *ast.CallExpr:
-				if tv, ok := pass.TypesInfo.Types[n.Fun]; ok && tv.IsType() && guarded(tv.Type) {
+				if tv, ok := pass.TypesInfo.Types[n.Fun]; ok && tv.IsType() && len(n.Args) == 1 && forges(guarded, tv.Type, pass.TypesInfo.TypeOf(n.Args[0])) {
 					pass.Reportf(n.Pos(), "%s", notOrigin)
 				}
 			case *ast.AssignStmt:
@@ -130,6 +131,127 @@ func checkOrigins(pass *analysis.Pass, named map[pkgType]string) {
 			return true
 		})
 	}
+}
+
+// forges reports whether a conversion of a value of the type from to the
+// type to can make a value of a guarded type, or a pointer through which a
+// write can change one. Such a conversion is one to a guarded type, to a type
+// parameter or a pointer to one, which an instance can make a guarded type,
+// to a pointer from a pointer to a guarded type, or one between
+// unsafe.Pointer and a type that reaches a guarded type.
+func forges(guarded func(types.Type) bool, to, from types.Type) bool {
+	to, from = types.Unalias(to), types.Unalias(from)
+	if guarded(to) || isTypeParam(to) {
+		return true
+	}
+	if isTypeParam(elem(to)) {
+		return true
+	}
+	if isUnsafePointer(from) {
+		return reaches(guarded, to, map[types.Type]bool{})
+	}
+	if isUnsafePointer(to) {
+		return reaches(guarded, from, map[types.Type]bool{})
+	}
+	if _, ok := to.Underlying().(*types.Pointer); !ok {
+		return false
+	}
+	for _, t := range terms(from) {
+		if _, ok := t.Underlying().(*types.Pointer); ok && guarded(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// reaches reports whether t is a guarded type, or holds one through a
+// pointer, an element, or a field. A type parameter reaches one, because an
+// instance can make it a guarded type whatever its constraint.
+func reaches(guarded func(types.Type) bool, t types.Type, seen map[types.Type]bool) bool {
+	t = types.Unalias(t)
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	if _, ok := t.(*types.Pointer); !ok && guarded(t) {
+		return true
+	}
+	switch t := t.(type) {
+	case *types.Named:
+		return reaches(guarded, t.Underlying(), seen)
+	case *types.TypeParam:
+		return true
+	case *types.Pointer:
+		return reaches(guarded, t.Elem(), seen)
+	case *types.Slice:
+		return reaches(guarded, t.Elem(), seen)
+	case *types.Array:
+		return reaches(guarded, t.Elem(), seen)
+	case *types.Struct:
+		for f := range t.Fields() {
+			if reaches(guarded, f.Type(), seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// terms returns the types of the terms of the constraint of t when t is a
+// type parameter, also of the interfaces that the constraint embeds or that
+// a union holds, and t itself otherwise.
+func terms(t types.Type) []types.Type {
+	tp, ok := types.Unalias(t).(*types.TypeParam)
+	if !ok {
+		return []types.Type{t}
+	}
+	var ts []types.Type
+	var walk func(i *types.Interface)
+	walk = func(i *types.Interface) {
+		for e := range i.EmbeddedTypes() {
+			switch u := e.Underlying().(type) {
+			case *types.Union:
+				for term := range u.Terms() {
+					if i, ok := term.Type().Underlying().(*types.Interface); ok {
+						walk(i)
+					} else {
+						ts = append(ts, term.Type())
+					}
+				}
+			case *types.Interface:
+				walk(u)
+			default:
+				ts = append(ts, e)
+			}
+		}
+	}
+	walk(tp.Constraint().Underlying().(*types.Interface))
+	return ts
+}
+
+func isTypeParam(t types.Type) bool {
+	_, ok := types.Unalias(t).(*types.TypeParam)
+	return ok
+}
+
+// elem returns the type that t points to when t is a pointer type, and t
+// itself otherwise.
+func elem(t types.Type) types.Type {
+	if p, ok := t.Underlying().(*types.Pointer); ok {
+		return p.Elem()
+	}
+	return t
+}
+
+// isUnsafePointer reports whether t, or a term of t when t is a type
+// parameter, has the underlying type unsafe.Pointer.
+func isUnsafePointer(t types.Type) bool {
+	for _, u := range terms(t) {
+		if b, ok := u.Underlying().(*types.Basic); ok && b.Kind() == types.UnsafePointer {
+			return true
+		}
+	}
+	return false
 }
 
 // checkNamed reports the type of ts when it is outside named and its method

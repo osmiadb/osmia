@@ -19,7 +19,7 @@
 // Named with a method that returns any string, nor the arguments of Sprintf
 // from holding data. tools/msgcheck closes both: it allows Named only on the
 // types of an audited list, outside the package of such a type it rejects a
-// composite literal of the type, a conversion to it, and a write of the field
-// that its IdentName reads, and it checks the format and the arguments of
-// each call of Sprintf.
+// composite literal of the type, a conversion that can make one or a pointer
+// that changes one, and a write of the field that its IdentName reads, and
+// it checks the format and the arguments of each call of Sprintf.
 package dberr

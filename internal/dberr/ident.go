@@ -34,24 +34,28 @@ func IdentOf(n Named) Ident { return Ident{s: n.IdentName()} }
 // period, and name.
 func Qualified(ns, name Ident) Ident { return Ident{s: ns.s + "." + name.s} }
 
-// apiFiles are the files of the schema of the API.
-var apiFiles = []protoreflect.FileDescriptor{
-	osmiav1.File_osmia_v1_database_service_proto,
-	osmiav1.File_osmia_v1_test_service_proto,
-}
+// apiFiles holds only the files of the schema of the API, so that no other
+// file that the process registers can give a name.
+var apiFiles = func() *protoregistry.Files {
+	files := new(protoregistry.Files)
+	for _, f := range []protoreflect.FileDescriptor{
+		osmiav1.File_osmia_v1_database_service_proto,
+		osmiav1.File_osmia_v1_test_service_proto,
+	} {
+		if err := files.RegisterFile(f); err != nil {
+			panic(err)
+		}
+	}
+	return files
+}()
 
 // ProtoIdent returns the full name of a descriptor of the schema of the API,
 // such as a method or a message, as an identifier. ok is false when no
 // descriptor of the schema of the API has the name.
 func ProtoIdent(fullName protoreflect.FullName) (_ Ident, ok bool) {
-	d, err := protoregistry.GlobalFiles.FindDescriptorByName(fullName)
+	d, err := apiFiles.FindDescriptorByName(fullName)
 	if err != nil {
 		return Ident{}, false
 	}
-	for _, f := range apiFiles {
-		if d.ParentFile() == f {
-			return Ident{s: string(d.FullName())}, true
-		}
-	}
-	return Ident{}, false
+	return Ident{s: string(d.FullName())}, true
 }

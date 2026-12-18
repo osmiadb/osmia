@@ -18,9 +18,9 @@ func TestGeneratesTheTagAndTheEndOfEachKind(t *testing.T) {
 	}
 	src := string(want["internal/gen/defs/keys/zz_generated.go"])
 	for _, line := range []string{
-		`= Kind{f: fields{name: "table_row", tag: "\x01", end: "\x02", catalog: false}}`,
-		`= Kind{f: fields{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false}}`,
-		`= Kind{f: fields{name: "descriptor", tag: "\b", end: "\t", catalog: true}}`,
+		`{name: "table_row", tag: "\x01", end: "\x02", catalog: false},`,
+		`{name: "index_entry", tag: "\x02\xff", end: "\x03", catalog: false},`,
+		`{name: "descriptor", tag: "\b", end: "\t", catalog: true},`,
 		"var kinds = []Kind{TableRow, IndexEntry, UniqueEntry, AutoIncrement, IdempotencyKey, Job, StatementStats, Descriptor, Name, IdCounter, ConsumerState, Role, Grant, Token, Issuer, TokenHash, ClusterState, StreamEnd, ColumnarPart, ColumnarWatermark, ShardMap, RowIdCounter, RowIdMap, ColumnarMark, StreamEvent, StreamMeta, ScheduleState, TenantFence, OutboxMeta, OutboxPayload, InboxDedup, RetiredDedup, ControlState}",
 	} {
 		if !strings.Contains(src, line) {

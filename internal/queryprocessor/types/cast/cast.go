@@ -225,7 +225,7 @@ func convertNominal(from, to types.Type) (Func, error) {
 // that it gives have the kinds of to, and the conversion checks each value
 // against to.
 func identity(from, to types.Type) (Func, error) {
-	if !from.Kind().Composite() {
+	if !from.Kind().IsComposite() {
 		return keep, nil
 	}
 	if from.Complete() {

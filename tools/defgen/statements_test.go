@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// A statement that the list adds gives a method of the interface of the
-// handlers.
-func TestGeneratesAHandlerForEachStatement(t *testing.T) {
+// A statement that the list adds gives a field of Cases, an entry of the
+// table, and a case of Match.
+func TestGeneratesACaseForEachStatement(t *testing.T) {
 	t.Parallel()
 	dir := sourceTree(t)
 	replace(t, dir, statementsPath, "statements {\n  name: \"BEGIN\"", "statements {\n  name: \"KILL SESSION\"\n  class: \"control\"\n  result {}\n}\nstatements {\n  name: \"BEGIN\"")
@@ -17,8 +17,10 @@ func TestGeneratesAHandlerForEachStatement(t *testing.T) {
 	}
 	src := string(want["internal/gen/defs/statements/zz_generated.go"])
 	for _, line := range []string{
-		"\t// KillSession returns what handles KILL SESSION.\n\tKillSession(k Kind) H\n",
-		"\tt.h[67] = impl.KillSession(KillSession)\n\tt.h[68] = impl.Begin(Begin)\n",
+		"const Count = 71\n",
+		"\tKillSession            V\n\tBegin                  V\n",
+		"\t\t67: c.KillSession,\n\t\t68: c.Begin,\n",
+		"\tcase 67:\n\t\treturn c.KillSession\n\tcase 68:\n\t\treturn c.Begin\n",
 		"= Kind{67} // KILL SESSION\n",
 		"\t{name: \"KILL SESSION\", class: Class{9}, hasCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasCount: true},\n",

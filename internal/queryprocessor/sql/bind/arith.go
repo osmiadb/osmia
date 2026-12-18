@@ -485,7 +485,7 @@ func (b *binder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known types
 		}
 		t = base
 	}
-	k := sqlType(t.Kind())
+	k := t.Kind().SQLType()
 	var cands []sqltypes.Type
 	for _, f := range arithOperators[op].Forms() {
 		ts := f.Operands()
@@ -601,9 +601,9 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 	if err != nil {
 		return foldStep{}, types.Type{}, err
 	}
-	form, ok := op.Form(sqlType(xt.Kind()), sqlType(yt.Kind()))
+	form, ok := op.Form(xt.Kind().SQLType(), yt.Kind().SQLType())
 	if !ok {
-		if _, other := op.Form(sqlType(yt.Kind()), sqlType(xt.Kind())); other {
+		if _, other := op.Form(yt.Kind().SQLType(), xt.Kind().SQLType()); other {
 			return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take the types %s and %s in this order; write the operand of the type %s first", name, x, y.typ, y.typ))
 		}
 		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
@@ -673,7 +673,7 @@ func operandTypes(s syntax.Step, op operators.Operator, name string, x, y types.
 	case !isNull(y):
 		return x, y, nil
 	}
-	k := sqlType(known.Kind())
+	k := known.Kind().SQLType()
 	t, ok := known.NonNull(), false
 	if _, ok = op.Form(k, k); !ok {
 		for _, f := range op.Forms() {
@@ -718,7 +718,7 @@ func (b *binder) compileNeg(e *syntax.Unary, sc *scope, want expect) (*Expr, err
 	var kernel opKernel
 	var where site
 	if !isNull(x.typ) {
-		form, ok := operators.Negate.Form(sqlType(x.typ.Kind()))
+		form, ok := operators.Negate.Form(x.typ.Kind().SQLType())
 		if !ok {
 			var takes []string
 			for _, f := range operators.Negate.Forms() {

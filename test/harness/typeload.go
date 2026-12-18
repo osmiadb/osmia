@@ -132,7 +132,7 @@ func scalarTypes() ([]types.Type, error) {
 	var out []types.Type
 	for k := types.Kind(1); k.Valid(); k++ {
 		switch {
-		case k.Composite(), k == types.Nominal:
+		case k.IsComposite(), k == types.Nominal:
 		case k == types.Decimal:
 			for _, ps := range [][2]int{{38, 0}, {38, 38}, {12, 4}} {
 				t, err := types.DecimalOf(ps[0], ps[1])

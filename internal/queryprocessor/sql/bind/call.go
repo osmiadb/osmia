@@ -570,12 +570,12 @@ func (c *call) argType(a sqltypes.Arg) argType { return argTypeOf(a, c.nominal) 
 // type over it, and a parameter there unifies with one.
 func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 	if t, ok := a.Type(); ok {
-		k := kindOf(t)
+		k := types.KindOf(t)
 		var want expect
 		switch {
 		case k == types.Decimal:
 			want = expect{t: decimalType(0), compare: true, baseArg: nominal}
-		case !k.Composite():
+		case !k.IsComposite():
 			want = expect{t: types.Of(k), baseArg: nominal}
 		}
 		return argType{
@@ -593,14 +593,14 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 	case sqltypes.ArgRuleEquality:
 		return argType{
 			check: func(x *Expr, _ types.Type) bool {
-				return x.typ.Kind() == types.Nominal || sqlType(x.typ.Kind()).Equality()
+				return x.typ.Kind() == types.Nominal || x.typ.Kind().SQLType().Equality()
 			},
 			text: "a value of a type that = compares",
 		}
 	case sqltypes.ArgRuleOrder:
 		return argType{
 			check: func(x *Expr, _ types.Type) bool {
-				return x.typ.Kind() == types.Nominal || sqlType(x.typ.Kind()).Order()
+				return x.typ.Kind() == types.Nominal || x.typ.Kind().SQLType().Order()
 			},
 			text: "a value of a type with an order",
 		}

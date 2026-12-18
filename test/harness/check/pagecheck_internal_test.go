@@ -66,12 +66,14 @@ func TestCheckOutputLeaksReportsAPageToken(t *testing.T) {
 }
 
 // TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot
-// checks the pages of a batch that committed at LSN 3 after RENAME TO or
-// RENAME COLUMN at LSN 2. When checkReads matched the reads of the batch at
-// LSN 1, before the rename, the check runs the statement as the batch sent
-// it. When no read matched, the check runs the statement in the names of the
-// state before the commit (boundSteps). The check passes the right pages and
-// reports the pages that miss a row.
+// checks the pages of a batch after RENAME TO or RENAME COLUMN at LSN 2. A
+// batch that committed at LSN 3 reads the state before its commit, at LSN 2,
+// and the check runs the statement in the names of that state (boundSteps),
+// also when checkReads matched the reads of the batch at LSN 1, before the
+// rename. A batch that did not commit, and whose reads checkReads matched at
+// LSN 1, reads that state, and the check runs the statement as the batch
+// sent it. The check passes the right pages and reports the pages that miss
+// a row at the state of the snapshot.
 func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *testing.T) {
 	const sent = "SELECT k, v FROM t ORDER BY k"
 	before := catalog.NewTable(10)
@@ -118,14 +120,20 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 		"right":       {row(3, 30)},
 		"missing row": {},
 	}
+	snapshots := []struct {
+		name      string
+		committed bool
+		matched   bool
+		at        string
+	}{
+		{name: "commit snapshot", committed: true, at: "at LSN 2"},
+		{name: "commit snapshot with a matched read", committed: true, matched: true, at: "at LSN 2"},
+		{name: "matched snapshot of a batch that did not commit", matched: true, at: "at LSN 1"},
+	}
 	for _, r := range renames {
-		for _, matched := range []bool{true, false} {
+		for _, snap := range snapshots {
 			for _, second := range []string{"right", "missing row"} {
-				name := r.name + "/commit snapshot/" + second
-				if matched {
-					name = r.name + "/matched snapshot/" + second
-				}
-				t.Run(name, func(t *testing.T) {
+				t.Run(r.name+"/"+snap.name+"/"+second, func(t *testing.T) {
 					op := history.Op{
 						ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1,
 						Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{
@@ -150,14 +158,17 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 					c := &TxChecker{
 						ops: []history.Op{op}, statements: [][]syntax.Statement{stmts}, model: m,
 						refused: map[int]bool{}, group: []int{-1},
-						committed:         map[int][]logentry.LSN{0: {3}},
+						committed:         map[int][]logentry.LSN{},
 						lsns:              []logentry.LSN{1, 2, 3},
 						matchedLSN:        map[int]logentry.LSN{},
 						matchedSharedSnap: map[int]sharedSnap{},
 						boundSteps:        map[logentry.LSN][]history.Step{3: {{SQL: r.bound}, {SQL: r.bound}}},
 						scenes:            Scenes{},
 					}
-					if matched {
+					if snap.committed {
+						c.committed[0] = []logentry.LSN{3}
+					}
+					if snap.matched {
 						c.matchedLSN[0] = 1
 					}
 					if err := c.checkSingleSnapshotPagination(); err != nil {
@@ -167,8 +178,8 @@ func TestSingleSnapshotPaginationAcrossARenameReadsTheStatementOfItsSnapshot(t *
 					if second == "missing row" {
 						want = 1
 					}
-					if len(c.violations) != want || want == 1 && (c.violations[0].Invariant != "TX-3" || !strings.Contains(c.violations[0].Message, "forward pagination")) {
-						t.Fatalf("violations = %v, want %d of TX-3 on the forward pages", c.violations, want)
+					if len(c.violations) != want || want == 1 && (c.violations[0].Invariant != "TX-3" || !strings.Contains(c.violations[0].Message, "forward pagination") || !strings.Contains(c.violations[0].Message, snap.at)) {
+						t.Fatalf("violations = %v, want %d of TX-3 on the forward pages %s", c.violations, want, snap.at)
 					}
 				})
 			}
@@ -602,6 +613,273 @@ func TestAWalkOfATransactionThatCommittedReadsTheStateBeforeItsCommit(t *testing
 			for n, v := range ch.violations {
 				if v.Invariant != "TX-3" || !strings.Contains(v.Message, c.violations[n]) || !strings.Contains(v.Message, "at LSN 3") {
 					t.Errorf("violation %d = %v, want TX-3 on the %s at LSN 3", n, v, c.violations[n])
+				}
+			}
+		})
+	}
+}
+
+// A send of a key that failed with TX_CONFLICT made no commit, though the
+// commit of its key, which a retry made at LSN 3, is also a commit of its
+// marker. Its walk reads a state of its window. The commit at LSN 2 takes
+// the row k = 1 out of WHERE while the failed send walks, and its walk, with
+// a page that stopped with no row, gives the rows of the state at LSN 2. The
+// check passes it, and reports a walk that misses a row at each state of
+// its window.
+func TestAWalkOfASendOfAKeyThatFailedReadsAStateOfItsWindow(t *testing.T) {
+	const sql = "SELECT k, v FROM t WHERE v >= 0 ORDER BY k"
+	const marker = "INSERT INTO marker (id) VALUES ($p1)"
+	tbl := catalog.NewTable(10)
+	k, err := tbl.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.SetPrimaryKey("t_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	excluded := append([][]history.Value{{history.Int64Value(1), history.Int64Value(-10)}}, kRows(2, 3)...)
+	type page struct {
+		token, dir string
+		rows       [][]history.Value
+		next, prev string
+	}
+	send := func(id, invoked, ended int, outcome history.Outcome, second [][]history.Value) history.Op {
+		pages := []page{
+			{"", history.PageForward, kRows(), "n1", ""},
+			{"n1", history.PageForward, second, "", "p2"},
+			{"p2", history.PageBackward, kRows(), "n3", "p3"},
+			{"p3", history.PageBackward, kRows(), "n4", ""},
+		}
+		op := history.Op{
+			ID: id, Outcome: outcome, Invoked: invoked, Ended: ended,
+			Request:  &history.Request{Method: history.MethodTransaction, Key: "key"},
+			Response: &history.Response{},
+		}
+		if outcome != history.OK {
+			op.Reason = reasons.TxConflict.Reason()
+		}
+		for _, p := range pages {
+			op.Request.Steps = append(op.Request.Steps, history.Step{SQL: sql, PageSize: 2, PageToken: p.token, PageDir: p.dir})
+			op.Response.Results = append(op.Response.Results, history.StepResult{
+				Count: uint64(len(p.rows)), Columns: []history.Column{{Name: "k"}, {Name: "v"}}, Rows: p.rows, NextPageToken: p.next, PrevPageToken: p.prev,
+			})
+		}
+		op.Request.Steps = append(op.Request.Steps, history.Step{SQL: marker, Params: []history.Value{history.Int64Value(7)}})
+		op.Response.Results = append(op.Response.Results, history.StepResult{Count: 1})
+		return op
+	}
+	for _, c := range []struct {
+		name       string
+		second     [][]history.Value
+		violations []string
+	}{
+		{name: "the rows of a later state", second: kRows(2, 3)},
+		{name: "a missing row", second: kRows(3), violations: []string{"forward pagination", "backward pagination"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			write := func(id, invoked, ended int, sql string) history.Op {
+				return history.Op{
+					ID: id, Outcome: history.OK, Invoked: invoked, Ended: ended,
+					Request:  &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: sql}}},
+					Response: &history.Response{Results: []history.StepResult{{Count: 1}}},
+				}
+			}
+			ops := []history.Op{
+				write(0, 0, 1, "INSERT INTO t (k, v) VALUES (1, 10), (2, 20), (3, 30)"),
+				write(1, 2, 4, "UPDATE t SET v = -10 WHERE k = 1"),
+				send(2, 3, 6, history.Fail, c.second),
+				send(3, 7, 9, history.OK, kRows(2, 3)),
+			}
+			var stmts [][]syntax.Statement
+			for _, op := range ops {
+				var s []syntax.Statement
+				for _, st := range op.Request.Steps {
+					p, err := syntax.Parse(st.SQL)
+					if err != nil {
+						t.Fatal(err)
+					}
+					s = append(s, p.Statement)
+				}
+				stmts = append(stmts, s)
+			}
+			m := newTxModel()
+			m.versions = map[string][]*tableVersion{"t": {{lsn: 1, table: tbl, rows: kRows(1, 2, 3)}, {lsn: 2, table: tbl, rows: excluded}}}
+			ch := &TxChecker{
+				ops: ops, statements: stmts, model: m,
+				refused: map[int]bool{}, group: []int{-1, -1, 0, 0},
+				groups:            []keyGroup{{key: "key", ops: []int{2, 3}, marker: 7, recordCommits: 1}},
+				marker:            []int64{0, 0, 7, 7},
+				committed:         map[int][]logentry.LSN{0: {1}, 1: {2}, 2: {3}, 3: {3}},
+				commitOp:          map[logentry.LSN]int{1: 0, 2: 1, 3: 2},
+				lsns:              []logentry.LSN{1, 2, 3},
+				matchedLSN:        map[int]logentry.LSN{},
+				matchedSharedSnap: map[int]sharedSnap{},
+				scenes:            Scenes{},
+			}
+			ch.buildTokenBounds()
+			if err := ch.checkReads(); err != nil {
+				t.Fatalf("checkReads = %v, want no error", err)
+			}
+			if len(ch.violations) != 0 {
+				t.Fatalf("checkReads violations = %v, want none", ch.violations)
+			}
+			if got := ch.matchedLSN[2]; got != 1 {
+				t.Fatalf("checkReads matched the failed send at LSN %d, want 1", got)
+			}
+			if err := ch.checkSingleSnapshotPagination(); err != nil {
+				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
+			}
+			if len(ch.violations) != len(c.violations) {
+				t.Fatalf("violations = %v, want %d of TX-3", ch.violations, len(c.violations))
+			}
+			for n, v := range ch.violations {
+				if v.Invariant != "TX-3" || !strings.Contains(v.Message, c.violations[n]) || !strings.Contains(v.Message, "operation 2 ") {
+					t.Errorf("violation %d = %v, want TX-3 on the %s of operation 2", n, v, c.violations[n])
+				}
+			}
+		})
+	}
+}
+
+// A commit on a Data Shard that ran across RENAME TO of a SHARED table, on a
+// Shard 0 state before the rename, reads the rows that the table has there
+// under its old name. The SHARED table s has the ID 20 and its rows at LSN
+// 1, Meta renames it to s2 at LSN 2, and a batch with a tenant ID commits at
+// LSN 3 with its statement in the names after the rename (boundSteps) and
+// the Shard 0 state at LSN 1 (sharedLinearize). The check passes the right
+// pages and reports the pages that miss a row.
+func TestAWalkAcrossARenameOfASharedTableReadsItsRowsByItsID(t *testing.T) {
+	const sent = "SELECT k, v FROM s ORDER BY k"
+	shared := catalog.NewTable(20)
+	k, err := shared.AddColumn("k", types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.AddColumn("v", types.Of(types.Int64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.SetPrimaryKey("s_pk", []catalog.ColumnID{k}); err != nil {
+		t.Fatal(err)
+	}
+	shared.Shared = true
+	rows := kRows(1, 2, 3)
+	for _, c := range []struct {
+		name       string
+		second     [][]history.Value
+		violations int
+	}{
+		{name: "right", second: kRows(3)},
+		{name: "missing row", second: kRows(), violations: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			op := history.Op{
+				ID: 0, Outcome: history.OK, Invoked: 0, Ended: 1,
+				Request: &history.Request{Method: history.MethodExecuteTx, Tenant: "ta", Steps: []history.Step{
+					{SQL: sent, PageSize: 2},
+					{SQL: sent, PageSize: 2, PageToken: "next"},
+				}},
+				Response: &history.Response{Results: []history.StepResult{
+					{Rows: kRows(1, 2), NextPageToken: "next"},
+					{Rows: c.second, PrevPageToken: "prev"},
+				}},
+			}
+			var stmts []syntax.Statement
+			for _, s := range op.Request.Steps {
+				p, err := syntax.Parse(s.SQL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stmts = append(stmts, p.Statement)
+			}
+			m := newTxModel()
+			m.versions = map[string][]*tableVersion{
+				"s":  {{lsn: 1, table: shared, rows: rows}, {lsn: 2}},
+				"s2": {{lsn: 2, table: shared, rows: rows}},
+			}
+			m.named = map[catalog.ObjectID]map[string]bool{20: {"s": true, "s2": true}}
+			const bound = `SELECT "k", "v" FROM "s2" ORDER BY "k"`
+			ch := &TxChecker{
+				ops: []history.Op{op}, statements: [][]syntax.Statement{stmts}, model: m,
+				refused: map[int]bool{}, group: []int{-1},
+				committed:         map[int][]logentry.LSN{0: {3}},
+				lsns:              []logentry.LSN{1, 2, 3},
+				matchedLSN:        map[int]logentry.LSN{},
+				matchedSharedSnap: map[int]sharedSnap{},
+				boundSteps:        map[logentry.LSN][]history.Step{3: {{SQL: bound}, {SQL: bound}}},
+				sharedLinearize:   map[logentry.LSN]logentry.LSN{3: 1},
+				scenes:            Scenes{},
+			}
+			if err := ch.checkSingleSnapshotPagination(); err != nil {
+				t.Fatalf("checkSingleSnapshotPagination = %v, want no error", err)
+			}
+			if len(ch.violations) != c.violations || c.violations == 1 && (ch.violations[0].Invariant != "TX-3" || !strings.Contains(ch.violations[0].Message, "forward pagination")) {
+				t.Fatalf("violations = %v, want %d of TX-3 on the forward pages", ch.violations, c.violations)
+			}
+		})
+	}
+}
+
+// madeCommit gives a send the commit that it made: the commit of an
+// operation without a key, the one commit of a key to the send that ran and
+// committed, and a commit of a key that committed more than once to the
+// send that the match of the sends gives it. A send of a key that failed,
+// or that the history does not give a commit, made none.
+func TestMadeCommitGivesASendOnlyTheCommitThatItMade(t *testing.T) {
+	const marker = "INSERT INTO marker (id) VALUES ($p1)"
+	p, err := syntax.Parse(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(outcome history.Outcome) history.Op {
+		return history.Op{Outcome: outcome, Request: &history.Request{Key: "key", Steps: []history.Step{{SQL: marker, Params: []history.Value{history.Int64Value(7)}}}}}
+	}
+	type want struct {
+		lsn  logentry.LSN
+		made bool
+	}
+	for _, c := range []struct {
+		name     string
+		outcomes []history.Outcome
+		keyed    bool
+		at       []logentry.LSN
+		assigned map[logentry.LSN]int
+		want     []want
+	}{
+		{name: "no key", outcomes: []history.Outcome{history.OK}, at: []logentry.LSN{3}, want: []want{{3, true}}},
+		{name: "no commit", outcomes: []history.Outcome{history.OK}, want: []want{{0, false}}},
+		{name: "a failed send and its retry", outcomes: []history.Outcome{history.Fail, history.OK}, keyed: true, at: []logentry.LSN{3}, want: []want{{3, false}, {3, true}}},
+		{name: "two sends of unknown outcome", outcomes: []history.Outcome{history.Unknown, history.Unknown}, keyed: true, at: []logentry.LSN{3}, want: []want{{3, false}, {3, false}}},
+		{name: "two commits matched to the sends", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, assigned: map[logentry.LSN]int{3: 1, 5: 0}, want: []want{{5, true}, {3, true}}},
+		{name: "two commits that the match does not give", outcomes: []history.Outcome{history.OK, history.OK}, keyed: true, at: []logentry.LSN{3, 5}, want: []want{{0, false}, {0, false}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ch := &TxChecker{committed: map[int][]logentry.LSN{}, commitOp: map[logentry.LSN]int{}, multiAssigned: map[logentry.LSN]bool{}}
+			var sends []int
+			for i, o := range c.outcomes {
+				ch.ops = append(ch.ops, send(o))
+				ch.statements = append(ch.statements, []syntax.Statement{p.Statement})
+				ch.marker = append(ch.marker, 7)
+				ch.group = append(ch.group, -1)
+				if c.keyed {
+					ch.group[i] = 0
+				}
+				if len(c.at) > 0 {
+					ch.committed[i] = c.at
+				}
+				sends = append(sends, i)
+			}
+			if c.keyed {
+				ch.groups = []keyGroup{{key: "key", ops: sends, marker: 7, recordCommits: len(c.at)}}
+			}
+			for lsn, i := range c.assigned {
+				ch.commitOp[lsn], ch.multiAssigned[lsn] = i, true
+			}
+			for i, w := range c.want {
+				if lsn, made := ch.madeCommit(i); made != w.made || made && lsn != w.lsn {
+					t.Errorf("madeCommit(%d) = %d, %t, want %d, %t", i, lsn, made, w.lsn, w.made)
 				}
 			}
 		})

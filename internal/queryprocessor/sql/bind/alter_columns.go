@@ -19,7 +19,7 @@ import (
 // rows: the rows keep the values of their columns by the IDs of the
 // columns, which no action changes, and the commit removes the entries of
 // an index or a constraint that the action drops as ranges.
-func (b *binder) alterColumns(s *syntax.AlterTable, a *AlterTable) error {
+func (b *binder) alterColumns(s *syntax.SchemaAlteration, a *alteration) error {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn:
@@ -56,8 +56,9 @@ func (b *binder) alterColumns(s *syntax.AlterTable, a *AlterTable) error {
 // value for the rows that are there, and fails with INVALID_REQUEST on a
 // table that existed before the transaction, also one without rows. A table
 // that the transaction created takes it.
-func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
-	c, def, full := s.ColumnDef, a.Def, a.Full
+func (b *binder) addColumn(s *syntax.SchemaAlteration, a *alteration) error {
+	c, d, full := s.ColumnDef, a.def, a.full
+	def := d.columns()
 	name := c.Name.Name
 	if err := checkColumnName(name); err != nil {
 		return err
@@ -95,17 +96,17 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 	switch {
 	case c.Default != nil:
 		def.Columns[pos].Default = &catalog.Expression{SQL: c.DefaultText}
-		x, err := b.checkedDefault(def, full, def.Columns[pos], c.Default)
+		x, err := b.checkedDefault(d, full, def.Columns[pos], c.Default)
 		if err != nil {
 			return err
 		}
 		if x.Volatile {
 			class = background
 		}
-		a.Origin = &ColumnExpr{Pos: pos, Value: x}
+		a.origin = &ColumnExpr{Pos: pos, Value: x}
 	case c.Generated != nil:
 		def.Columns[pos].Generated = &catalog.Expression{SQL: c.GeneratedText}
-		if _, err := b.generatedValue(def, full, def.Columns[pos], c.Generated); err != nil {
+		if _, err := b.generatedValue(d, full, def.Columns[pos], c.Generated); err != nil {
 			return err
 		}
 		class = background
@@ -115,14 +116,14 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 		}
 		class = background
 	case !typ.Nullable():
-		_, existed, err := b.catalog.Snapshot.Descriptor(a.Old.ID)
+		_, existed, err := b.catalog.Snapshot.Descriptor(a.old.objectID())
 		if err != nil {
 			return err
 		}
 		if existed {
-			_, word := a.object()
+			_, word := a.objectType()
 			held := "rows"
-			if a.kind == catalog.KindStream || a.kind == catalog.KindQueue {
+			if _, isTable := a.def.table(); !isTable {
 				held = "events"
 			}
 			//msgcheck:allow the message holds the names of a column and an object, and the kind of the object, which the rule allows
@@ -152,7 +153,7 @@ func (b *binder) reaches(from, to catalog.ObjectID) (bool, error) {
 			return false, err
 		}
 		for _, l := range def.Links {
-			if isMandatoryLink(def, l) {
+			if isMandatoryLink(&def.ColumnSchema, l) {
 				next = append(next, l.TargetTable)
 			}
 		}
@@ -163,7 +164,7 @@ func (b *binder) reaches(from, to catalog.ObjectID) (bool, error) {
 // isMandatoryLink reports whether l is ENFORCED and every constituent column
 // of l on def is non-Nullable: only such links make a cycle in which no row
 // could be inserted first.
-func isMandatoryLink(def *catalog.Table, l catalog.Link) bool {
+func isMandatoryLink(def *catalog.ColumnSchema, l catalog.Link) bool {
 	if !l.Enforced {
 		return false
 	}
@@ -191,50 +192,54 @@ func (b *binder) readTable(id catalog.ObjectID) (*catalog.Table, error) {
 }
 
 // peer returns the definition of the table id, whose name with its
-// namespace is name, as the statement a changes it: a.Def for the table of
-// a, and otherwise a copy that a.Peers holds, which the statement writes.
-// It reads the definition through Reads, so the transaction conflicts with
-// another change of the table.
-func (b *binder) peer(a *AlterTable, id catalog.ObjectID, name string) (*catalog.Table, error) {
-	if id == a.Def.ID {
-		return a.Def, nil
+// namespace is name, as the statement a changes it: the definition of a
+// when a alters the table, and otherwise a copy that a.peers holds, which
+// the statement writes. It reads the definition through Reads, so the
+// transaction conflicts with another change of the table.
+func (b *binder) peer(a *alteration, id catalog.ObjectID, name string) (*catalog.Table, error) {
+	if t, ok := a.def.table(); ok && id == t.ID {
+		return t, nil
 	}
-	if i := slices.IndexFunc(a.Peers, func(p catalog.TableDefinition) bool { return p.Def.ID == id }); i >= 0 {
-		return a.Peers[i].Def, nil
+	if i := slices.IndexFunc(a.peers, func(p catalog.TableDefinition) bool { return p.Def.ID == id }); i >= 0 {
+		return a.peers[i].Def, nil
 	}
 	def, err := b.readTable(id)
 	if err != nil {
 		return nil, err
 	}
 	def = def.Clone()
-	a.Peers = append(a.Peers, catalog.TableDefinition{Def: def, Name: name})
+	a.peers = append(a.peers, catalog.TableDefinition{Def: def, Name: name})
 	return def, nil
 }
 
 // eventPeer returns the events of the Stream or the Queue id, whose name
 // with its namespace is name, as the statement a changes them: the events
-// of a copy of the definition that a.Events holds, which the statement
+// of a copy of the definition that a.events holds, which the statement
 // writes. It reads the definition through Reads, so the transaction
 // conflicts with another change of the object.
-func (b *binder) eventPeer(a *AlterTable, id catalog.ObjectID, name string) (*catalog.EventSchema, error) {
-	if i := slices.IndexFunc(a.Events, func(p catalog.Definition) bool { return p.Def.Object().ID == id }); i >= 0 {
-		return EventSchemaOf(a.Events[i].Def), nil
+func (b *binder) eventPeer(a *alteration, id catalog.ObjectID, name string) (*catalog.EventSchema, error) {
+	if i := slices.IndexFunc(a.events, func(p catalog.Definition) bool { return p.Def.Object().ID == id }); i >= 0 {
+		e, _ := catalog.EventsOf(a.events[i].Def)
+		return e, nil
 	}
 	d, found, err := b.catalog.Reads.Descriptor(id)
 	if err != nil {
 		return nil, err
 	}
-	if !found || EventSchemaOf(d) == nil {
+	if !found {
 		return nil, fmt.Errorf("the stream or queue %d, whose link points to a table, has no definition", id)
 	}
-	d = cloneEvents(d)
-	a.Events = append(a.Events, catalog.Definition{Def: d, Name: name})
-	return EventSchemaOf(d), nil
+	d, e, ok := cloneEvents(d)
+	if !ok {
+		return nil, fmt.Errorf("the stream or queue %d, whose link points to a table, has the definition of a %s", id, d.Object().Kind)
+	}
+	a.events = append(a.events, catalog.Definition{Def: d, Name: name})
+	return e, nil
 }
 
-// columnOf returns the position of the column name in def, the table full,
-// whose name has its namespace, or OBJECT_NOT_FOUND.
-func columnOf(def *catalog.Table, name, full string) (int, error) {
+// columnOf returns the position of the column name in def, the columns of
+// the object full, whose name has its namespace, or OBJECT_NOT_FOUND.
+func columnOf(def *catalog.ColumnSchema, name, full string) (int, error) {
 	pos, found := def.ColumnIndexByName(name)
 	if !found {
 		return 0, notFound(catalog.ObjectColumn, full+"."+name)
@@ -263,24 +268,27 @@ func dependentsExist(column, full, objectType, name string) error {
 // its target, go with the column. The rows keep the value of the column
 // until each is written again, and a read skips it: no column gets its ID
 // again.
-func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable) error {
-	def, full := a.Def, a.Full
+func (b *binder) dropColumn(s *syntax.SchemaAlteration, a *alteration) error {
+	def, full := a.def.columns(), a.full
 	pos, err := columnOf(def, s.Column.Name, full)
 	if err != nil {
 		return err
 	}
 	col := def.Columns[pos]
+	t, isTable := a.def.table()
 	switch {
-	case slices.Contains(def.PrimaryKey.Columns, col.ID):
+	case isTable && slices.Contains(t.PrimaryKey.Columns, col.ID):
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is a column of its primary key, which decides the keys of the rows and cannot change", col.Name, full))
 	case col.ID == def.TenantColumn:
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenants of the rows and cannot change", col.Name, full))
 	}
-	for _, u := range def.Uniques {
-		if slices.Contains(u.Columns, col.ID) {
-			return dependentsExist(col.Name, full, catalog.ObjectConstraint, u.Name)
+	if isTable {
+		for _, u := range t.Uniques {
+			if slices.Contains(u.Columns, col.ID) {
+				return dependentsExist(col.Name, full, catalog.ObjectConstraint, u.Name)
+			}
 		}
 	}
 	for _, l := range def.Links {
@@ -288,8 +296,8 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable) error {
 			return dependentsExist(col.Name, full, catalog.ObjectLink, l.Name)
 		}
 	}
-	use := nameUse{table: def.ID, column: col.ID}
-	err = b.keptNames(a.Old, full, func(k keptText, names []namedAt) error {
+	use := nameUse{table: a.def.objectID(), column: col.ID}
+	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
 		if k.col == pos || !slices.ContainsFunc(names, func(n namedAt) bool { return n.use == use }) {
 			return nil
 		}
@@ -301,7 +309,9 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable) error {
 	if err != nil {
 		return err
 	}
-	def.Indexes = slices.DeleteFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
+	if isTable {
+		t.Indexes = slices.DeleteFunc(t.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
+	}
 	def.Columns = slices.Delete(def.Columns, pos, pos+1)
 	return nil
 }
@@ -312,13 +322,13 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable) error {
 // the links of the table, and the tables whose links point to it, get the
 // new name too, and a CHECK constraint of the table that writes the name of
 // the table in front of a column writes the new name.
-func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
+func (b *binder) renameTable(s *syntax.SchemaAlteration, a *alteration) error {
 	to := s.NewName.Name
-	objectType, word := a.object()
+	objectType, word := a.objectType()
 	if err := types.CheckName(word, to); err != nil {
 		return err
 	}
-	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
+	ns, nsName, err := namespace(a.name.Schema, b.catalog.Reads)
 	if err != nil {
 		return err
 	}
@@ -335,20 +345,24 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}
-	a.Rename = &Rename{Namespace: ns, From: s.Name.Name.Name, To: to}
-	def := a.Def
-	for _, l := range a.Old.Links {
+	a.rename = &Rename{Namespace: ns, From: a.name.Name.Name, To: to}
+	id := a.def.objectID()
+	for _, l := range a.old.columns().Links {
 		t, err := b.peer(a, l.TargetTable, l.TargetSchema+"."+l.TargetName)
 		if err != nil {
 			return err
 		}
 		for i, in := range t.IncomingTableLinks {
-			if in.Table == def.ID {
+			if in.Table == id {
 				t.IncomingTableLinks[i].TableName = full
 			}
 		}
 	}
-	for _, in := range a.Old.IncomingTableLinks {
+	var incoming []catalog.IncomingTableLink
+	if old, isTable := a.old.table(); isTable {
+		incoming = old.IncomingTableLinks
+	}
+	for _, in := range incoming {
 		var links []catalog.Link
 		switch in.ChildKind {
 		case catalog.KindStream, catalog.KindQueue:
@@ -370,10 +384,10 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 			}
 		}
 	}
-	err = b.keptNames(a.Old, a.Full, func(k keptText, names []namedAt) error {
-		old := k.sql(a.Old)
-		if text := renameIn(old, names, nameUse{table: def.ID}, to); text != old {
-			k.set(def, text)
+	err = b.keptNames(a.old, a.full, func(k keptText, names []namedAt) error {
+		old := k.sql(a.old.columns())
+		if text := renameIn(old, names, nameUse{table: id}, to); text != old {
+			k.set(a.def.columns(), text)
 		}
 		return nil
 	})
@@ -391,8 +405,8 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 // name. When the column is the column of the primary key, the expressions
 // of the tables whose links point to the table, which read it after the
 // name of the link, write the new name too.
-func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable) error {
-	def, full := a.Def, a.Full
+func (b *binder) renameColumn(s *syntax.SchemaAlteration, a *alteration) error {
+	def, full := a.def.columns(), a.full
 	pos, err := columnOf(def, s.Column.Name, full)
 	if err != nil {
 		return err
@@ -415,18 +429,16 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable) error {
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full+"."+to))
 	}
-	use := nameUse{table: def.ID, column: def.Columns[pos].ID}
+	use := nameUse{table: a.def.objectID(), column: def.Columns[pos].ID}
 	def.Columns[pos].Name = to
-	rename := func(old, t *catalog.Table) func(keptText, []namedAt) error {
-		return func(k keptText, names []namedAt) error {
-			sql := k.sql(old)
-			if text := renameIn(sql, names, use, to); text != sql {
-				k.set(t, text)
-			}
-			return nil
+	err = b.keptNames(a.old, full, func(k keptText, names []namedAt) error {
+		sql := k.sql(a.old.columns())
+		if text := renameIn(sql, names, use, to); text != sql {
+			k.set(def, text)
 		}
-	}
-	if err := b.keptNames(a.Old, full, rename(a.Old, def)); err != nil {
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	return b.checkKept(a, full)
@@ -442,8 +454,8 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable) error {
 // INVALID_REQUEST. The column of TENANT KEY decides the tenant of each row,
 // which a statement names, and takes no DEFAULT either. A new DEFAULT
 // passes the checks of CREATE TABLE.
-func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
-	def, full := a.Def, a.Full
+func (b *binder) alterDefault(s *syntax.SchemaAlteration, a *alteration) error {
+	def, full := a.def.columns(), a.full
 	pos, err := columnOf(def, s.Column.Name, full)
 	if err != nil {
 		return err
@@ -465,8 +477,19 @@ func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
 		return nil
 	}
 	def.Columns[pos].Default = &catalog.Expression{SQL: s.DefaultText}
-	_, err = b.checkedDefault(def, full, def.Columns[pos], s.Default)
+	_, err = b.checkedDefault(a.def, full, def.Columns[pos], s.Default)
 	return err
+}
+
+// alteredTable returns the definition of the table that a changes. An
+// action of a table alone reaches it only for a table, so another object is
+// a defect.
+func alteredTable(a *alteration) (*catalog.Table, error) {
+	t, ok := a.def.table()
+	if !ok {
+		return nil, fmt.Errorf("the action of a table binds on the %s %s", a.kind, a.full)
+	}
+	return t, nil
 }
 
 // dropIndex binds DROP INDEX (<column>) into a: the single-column index of
@@ -474,37 +497,40 @@ func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
 // index fails with OBJECT_NOT_FOUND. An index that the check of an ENFORCED
 // link of the table reads stays, and the statement fails with
 // DEPENDENTS_EXIST: drop the link first.
-func dropIndex(s *syntax.AlterTable, a *AlterTable) error {
-	def := a.Def
+func dropIndex(s *syntax.SchemaAlteration, a *alteration) error {
+	def, err := alteredTable(a)
+	if err != nil {
+		return err
+	}
 	i := -1
 	if pos, found := def.ColumnIndexByName(s.Column.Name); found {
 		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID })
 	}
 	if i < 0 {
-		return notFound(catalog.ObjectIndex, a.Full+"."+s.Column.Name)
+		return notFound(catalog.ObjectIndex, a.full+"."+s.Column.Name)
 	}
 	for _, l := range def.Links {
 		if l.Enforced && slices.Contains(def.LinkIndexColumns(l), def.Indexes[i].Column) {
 			//msgcheck:allow the message and the metadata hold the names of a column, a table, and a link, which the rule allows
-			return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP INDEX (%s) of the table %s: the ENFORCED link %s reads the index; drop the link first, in the same transaction or before", s.Column.Name, a.Full, l.Name),
+			return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP INDEX (%s) of the table %s: the ENFORCED link %s reads the index; drop the link first, in the same transaction or before", s.Column.Name, a.full, l.Name),
 				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(a.Full, l.Name)))
+				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(a.full, l.Name)))
 		}
 	}
 	def.Indexes = slices.Delete(def.Indexes, i, i+1)
 	return nil
 }
 
-// dropLink binds DROP LINK <name> into a: removes the link from a.Def and the
-// incoming link record from the target table. The indexes of its columns
-// stay.
-func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
-	def := a.Def
+// dropLink binds DROP LINK <name> into a: removes the link from the
+// definition of a and the incoming link record from the target table. The
+// indexes of its columns stay.
+func (b *binder) dropLink(s *syntax.SchemaAlteration, a *alteration) error {
+	def := a.def.columns()
 	name := s.LinkName.Name
 	i := slices.IndexFunc(def.Links, func(l catalog.Link) bool { return l.Name == name })
 	if i < 0 {
-		return notFound(catalog.ObjectLink, a.Full+"."+name)
+		return notFound(catalog.ObjectLink, a.full+"."+name)
 	}
 	l := def.Links[i]
 	def.Links = slices.Delete(def.Links, i, i+1)
@@ -512,7 +538,7 @@ func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
 	if err != nil {
 		return err
 	}
-	target.RemoveIncomingTableLink(def.ID, l.ID)
+	target.RemoveIncomingTableLink(a.def.objectID(), l.ID)
 	return nil
 }
 
@@ -521,27 +547,29 @@ func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
 // entries of a unique constraint. The primary key stays, so it fails with
 // INVALID_REQUEST. A unique constraint that a link names stays too, so it
 // fails with DEPENDENTS_EXIST.
-func dropConstraint(s *syntax.AlterTable, a *AlterTable) error {
-	def, name := a.Def, s.ConstraintName.Name
-	if name == def.PrimaryKey.Name {
-		//msgcheck:allow the names of a constraint and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is its primary key, which a table keeps", name, a.Full))
-	}
-	if i := slices.IndexFunc(def.Uniques, func(u catalog.Unique) bool { return u.Name == name }); i >= 0 {
-		if in := def.LinksToUnique(def.Uniques[i].ID); len(in) > 0 {
-			l := in[0]
-			//msgcheck:allow the message and the metadata hold the names of objects, a constraint, and a link, and the kind of an object, which the rule allows
-			return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP CONSTRAINT of the unique constraint %s of the table %s, which the link %s of the %s %s points to; drop that link first", name, a.Full, l.LinkName, l.ChildKind, l.TableName),
-				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
-				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+func dropConstraint(s *syntax.SchemaAlteration, a *alteration) error {
+	def, name := a.def.columns(), s.ConstraintName.Name
+	if t, isTable := a.def.table(); isTable {
+		if name == t.PrimaryKey.Name {
+			//msgcheck:allow the names of a constraint and a table are allowed in an error
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is its primary key, which a table keeps", name, a.full))
 		}
-		def.Uniques = slices.Delete(def.Uniques, i, i+1)
-		return nil
+		if i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Name == name }); i >= 0 {
+			if in := t.LinksToUnique(t.Uniques[i].ID); len(in) > 0 {
+				l := in[0]
+				//msgcheck:allow the message and the metadata hold the names of objects, a constraint, and a link, and the kind of an object, which the rule allows
+				return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP CONSTRAINT of the unique constraint %s of the table %s, which the link %s of the %s %s points to; drop that link first", name, a.full, l.LinkName, l.ChildKind, l.TableName),
+					dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
+					//msgcheck:allow the name of an object is allowed in an error
+					dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+			}
+			t.Uniques = slices.Delete(t.Uniques, i, i+1)
+			return nil
+		}
 	}
 	if i := slices.IndexFunc(def.Checks, func(c catalog.Check) bool { return c.Name == name }); i >= 0 {
 		def.Checks = slices.Delete(def.Checks, i, i+1)
 		return nil
 	}
-	return notFound(catalog.ObjectConstraint, a.Full+"."+name)
+	return notFound(catalog.ObjectConstraint, a.full+"."+name)
 }

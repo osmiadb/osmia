@@ -163,18 +163,18 @@ func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              {
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }
-func (m *pageTestTxn) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (m *pageTestTxn) Emit(catalog.ObjectID, catalog.ObjectKind, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
 func (m *pageTestTxn) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool, int) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
-func (m *pageTestTxn) EmitAsync(catalog.ObjectID, string, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
+func (m *pageTestTxn) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
 	return txn.Emitted{}, nil
 }
 func (m *pageTestTxn) NameReceipt(streamkey.Receipt) error { return nil }
 func (m *pageTestTxn) Cancel(streamkey.Receipt) error      { return nil }
-func (m *pageTestTxn) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
+func (m *pageTestTxn) CancelNamed(catalog.ObjectID, catalog.ObjectKind, string, keyspace.Tenant, string) (bool, error) {
 	return false, nil
 }
 func (m *pageTestTxn) Settle(commitrequest.ConsumerSettle) error { return nil }

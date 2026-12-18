@@ -49,7 +49,7 @@ import (
 func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
-	if err := r.fillTenant(p.Table, p.FillsTenant); err != nil {
+	if err := r.fillTenant(&p.Table.Def.ColumnSchema, p.Table.Name, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
 	if p.OnConflict != nil {

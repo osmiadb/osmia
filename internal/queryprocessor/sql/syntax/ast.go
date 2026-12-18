@@ -758,18 +758,24 @@ type CreateTable struct {
 	At          int
 	IfNotExists bool
 	Name        *ObjectName
-	Columns     []*ColumnDef
-	Constraints []*Constraint
-	Indexes     []*IndexDef
-	Links       []*LinkDef
+	SchemaElements
 	// Scope is the scope clause after the closing parenthesis, ScopeAt is
 	// its offset, and TenantKey is the column of TENANT KEY (<column>), or
 	// nil when Scope is not ScopeTenant.
 	Scope     ObjectScope
 	ScopeAt   int
 	TenantKey *Ident
-	// InTupleTTLs holds the expressions of TTL (<expression>) elements
-	// inside the parentheses of CREATE TABLE, in their order.
+}
+
+// SchemaElements are the elements in the parentheses of CREATE TABLE,
+// CREATE STREAM, and CREATE QUEUE, each kind in the order of the statement.
+type SchemaElements struct {
+	Columns     []*ColumnDef
+	Constraints []*Constraint
+	Indexes     []*IndexDef
+	Links       []*LinkDef
+	// InTupleTTLs holds the expressions of TTL (<expression>) elements, in
+	// their order.
 	InTupleTTLs []Expr
 }
 

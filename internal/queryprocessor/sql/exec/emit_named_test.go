@@ -32,7 +32,7 @@ type namedEmit struct {
 	schedule commitrequest.Schedule
 }
 
-func (n *namedEmits) Emit(_ catalog.ObjectID, _, _ string, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
+func (n *namedEmits) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
 	if sch.IgnoreConflict && !e.HasName {
 		return txn.Emitted{}, errors.New("an event that ignores a conflict of names and has no name")
 	}

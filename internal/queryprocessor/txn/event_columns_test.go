@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -27,9 +28,11 @@ var eventsKinds = []struct {
 // kind, whose events have the columns of the table d, and its LINKs and CHECK
 // constraints.
 func eventsDef(kind catalog.ObjectKind, d *catalog.Table) catalog.Descriptor {
-	e := catalog.EventSchema{Columns: d.Columns, MaxColumnID: d.MaxColumnID, MaxConstraintID: d.MaxConstraintID, MaxLinkID: d.MaxLinkID, Checks: d.Checks, Links: d.Links}
+	e := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: d.Columns, MaxColumnID: d.MaxColumnID, MaxConstraintID: d.MaxConstraintID, MaxLinkID: d.MaxLinkID, Checks: d.Checks, Links: d.Links}}
 	if kind == catalog.KindQueue {
-		return &catalog.Queue{ID: 7, Schema: e, MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000}
+		return &catalog.Queue{ID: 7, Schema: e, DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+		}}
 	}
 	s := catalog.NewStream(7)
 	s.Schema = e
@@ -69,7 +72,7 @@ func useEvents(tx *Tx, kind catalog.ObjectKind) {
 // eventsOfDef returns the events of d, a Stream or a Queue.
 func eventsOfDef(t *testing.T, d catalog.Descriptor) *catalog.EventSchema {
 	t.Helper()
-	e, ok := eventsOf(d)
+	e, ok := catalog.EventsOf(d)
 	if !ok {
 		t.Fatalf("the definition %T has no events", d)
 	}
@@ -275,7 +278,7 @@ func TestBuildAgainBuildsTheEventsOfAChangedDefinition(t *testing.T) {
 		tx.Statement(0)
 		useEvents(tx, k.kind)
 		const payload = "built"
-		if _, err := tx.Emit(7, k.objectType, "public.ev", logentry.StreamEvent{Payload: []byte(payload)}, commitrequest.Schedule{}, 40+len(payload)); err != nil {
+		if _, err := tx.Emit(7, k.kind, "public.ev", logentry.StreamEvent{Payload: []byte(payload)}, commitrequest.Schedule{}, 40+len(payload)); err != nil {
 			t.Fatal(err)
 		}
 		req, _, err := tx.Request()

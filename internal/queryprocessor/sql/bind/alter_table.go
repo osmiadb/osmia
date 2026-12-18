@@ -36,34 +36,40 @@ type AlterTable struct {
 	// type and its base scalar type, deferring LINK-to-PK exact type validation
 	// to the end of the DDL ExecuteTx.
 	CheckLinks bool
-	// kind is the kind of the object of the statement: KindTable, or
-	// KindStream or KindQueue when ALTER STREAM or ALTER QUEUE changes the
-	// events of the object as the columns of a table without a primary key
-	// (alter_stream.go).
+}
+
+// alteration is the state of an ALTER TABLE, an ALTER STREAM, or an ALTER
+// QUEUE while its action binds: the definition of the object before and
+// after the statement, and what the statement changes with it.
+type alteration struct {
+	// name is the name of the object in the statement, and full its name
+	// with its namespace.
+	name *syntax.ObjectName
+	full string
+	// kind is the kind of the object: KindTable, KindStream, or KindQueue.
 	kind catalog.ObjectKind
+	// old is the definition of the object before the statement, and def the
+	// definition after it, with the same object ID. object is the
+	// definition of the whole object that def is a part of.
+	old, def schemaDef
+	object   catalog.Descriptor
+	// peers are the definitions of the other tables that the statement
+	// changes, such as the target of a link that the statement removes, and
+	// events the definitions of the Streams and the Queues that it changes,
+	// such as those whose links point to a table that RENAME TO renames.
+	peers  []catalog.TableDefinition
+	events []catalog.Definition
+	// origin, rename, and checkLinks are as the fields of AlterTable say.
+	origin     *ColumnExpr
+	rename     *Rename
+	checkLinks bool
 }
 
-// object returns the type of the object of a, as the metadata of an error
-// names it, such as "TABLE", and its kind in the words of a message, such as
-// "table".
-func (a *AlterTable) object() (objectType, word string) {
-	switch a.kind {
-	case catalog.KindStream:
-		return catalog.ObjectStream, "stream"
-	case catalog.KindQueue:
-		return catalog.ObjectQueue, "queue"
-	case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType, catalog.KindSchedule:
-	}
-	return catalog.ObjectTable, "table"
-}
-
-// childKind returns the kind of the object of a, as a link that points from
-// it names it.
-func (a *AlterTable) childKind() catalog.ObjectKind {
-	if a.kind == 0 {
-		return catalog.KindTable
-	}
-	return a.kind
+// objectType returns the type of the object of a, as the metadata of an
+// error names it, such as "TABLE", and word its kind in the words of a
+// message, such as "table".
+func (a *alteration) objectType() (objectType, word string) {
+	return a.kind.ObjectType(), a.kind.String()
 }
 
 // Rename is a new name of a table in its namespace.
@@ -89,9 +95,11 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone(), kind: catalog.KindTable}
-	if class, fixed := actionClass(s); fixed {
-		if err := b.checkAlterClass(s, a, class); err != nil {
+	def := t.Clone()
+	a := &alteration{name: s.Name, full: nsName + "." + s.Name.Name.Name, kind: catalog.KindTable, old: tableDef{t}, def: tableDef{def}, object: def}
+	act := &s.SchemaAlteration
+	if class, fixed := actionClass(act); fixed {
+		if err := b.checkAlterClass(act, a, class); err != nil {
 			return nil, err
 		}
 	}
@@ -99,21 +107,21 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterDropLink:
-		err = b.alterColumns(s, a)
+		err = b.alterColumns(act, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		err = unbuiltAction(s)
+		err = unbuiltAction(act)
 	default:
-		err = b.alterTypes(s, a)
+		err = b.alterTypes(act, a)
 	}
 	if err != nil {
 		return nil, err
 	}
-	return a, nil
+	return &AlterTable{Full: a.full, Old: t, Def: def, Peers: a.peers, Events: a.events, Origin: a.origin, Rename: a.rename, CheckLinks: a.checkLinks}, nil
 }
 
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
 // this server does not run: the TTL of the table and of its columns.
-func unbuiltAction(s *syntax.AlterTable) error {
+func unbuiltAction(s *syntax.SchemaAlteration) error {
 	return notBuilt("this server does not run ALTER TABLE ... " + s.Action.String())
 }
 
@@ -129,7 +137,7 @@ func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs)
 		return types.Null(), nil
 	}
 	b := &binder{}
-	x, err := b.keptExpr(Table{TableRef: catalog.TableRef{Def: t}}, col, col.Default, b.columnDefault)
+	x, err := b.keptExpr(writeRow{def: tableDef{t}}, col, col.Default, b.columnDefault)
 	if err != nil {
 		return types.Value{}, err
 	}

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -39,7 +40,7 @@ func TestTheSecondDeadLetterDeadlineThatPassesDuringThePassRuns(t *testing.T) {
 				def := tenantStream()
 				def.ID = createStream(t, n, "jobs", *def)
 				cdef := consumerDef()
-				cdef.HasDeadLetterMaxAge, cdef.DeadLetterMaxAge = true, 1_500_000
+				cdef.DeadLetterMaxAge = opt.Some[ids.DurationMicros](1_500_000)
 				id := uint64(createConsumer(t, n, "w", def, "jobs", cdef))
 				emitFor(t, sh, def.ID, *def, first, second)
 				ds := deliverOn(t, n, sh, def.ID, id, 2)

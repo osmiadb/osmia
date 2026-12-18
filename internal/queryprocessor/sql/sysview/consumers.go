@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -72,23 +73,6 @@ func eachConsumer(c *Context, fn func(schema, name string, d *catalog.Consumer) 
 	})
 }
 
-// deliverySettings are the settings of the deliveries of a Consumer or a
-// Queue id, each time in microseconds. A limit that it does not have has
-// its has field false, and max_inflight_per_tenant or max_inflight is 0
-// when it does not have it.
-type deliverySettings struct {
-	id                                    catalog.ObjectID
-	maxInflightPerTenant, maxInflight     uint64
-	ackWait, retryDelayMin, retryDelayMax int64
-	maxDeliver, maxDefer                  uint64
-	hasDeadLetterMaxAge                   bool
-	deadLetterMaxAge                      int64
-	hasDeadLetterMaxSize                  bool
-	deadLetterMaxSize                     uint64
-	hasDeadLetterMaxSizePerTenant         bool
-	deadLetterMaxSizePerTenant            uint64
-}
-
 // deliveryValues are the settings of the deliveries as the views show them.
 type deliveryValues struct {
 	MaxInflightPerTenant, MaxInflight, AckWait, MaxDeliver, MaxDefer  types.Value
@@ -96,49 +80,44 @@ type deliveryValues struct {
 	DeadLetterMaxSizePerTenant                                        types.Value
 }
 
-// values returns the settings of s as the views show them.
-func (s deliverySettings) values() (deliveryValues, error) {
+// deliveryValuesOf returns the settings p and the limits for one tenant l
+// of the deliveries of the object id as the views show them. A setting that
+// the object does not have is NULL.
+func deliveryValuesOf(id catalog.ObjectID, p catalog.DeliveryPolicy, l catalog.TenantDeliveryLimits) (deliveryValues, error) {
 	v := deliveryValues{
-		MaxInflightPerTenant: optionalCount(s.maxInflightPerTenant),
-		MaxInflight:          optionalCount(s.maxInflight),
-		MaxDeliver:           types.Uint64Value(s.maxDeliver),
-		MaxDefer:             types.Uint64Value(s.maxDefer),
-		DeadLetterMaxAge:     types.Null(),
-		DeadLetterMaxSize:    types.Null(),
-
-		DeadLetterMaxSizePerTenant: types.Null(),
+		MaxInflightPerTenant:       optionalCount(l.MaxInflightPerTenant),
+		MaxInflight:                optionalCount(p.MaxInflight),
+		MaxDeliver:                 types.Uint64Value(p.MaxDeliver),
+		MaxDefer:                   types.Uint64Value(p.MaxDefer),
+		DeadLetterMaxAge:           types.Null(),
+		DeadLetterMaxSize:          optionalCount(p.DeadLetterMaxSize),
+		DeadLetterMaxSizePerTenant: optionalCount(l.DeadLetterMaxSizePerTenant),
 	}
 	var err error
-	if v.AckWait, err = interval(s.id, "ack_wait", s.ackWait); err != nil {
+	if v.AckWait, err = interval(id, "ack_wait", p.AckWait); err != nil {
 		return deliveryValues{}, err
 	}
-	if v.RetryDelayMin, err = interval(s.id, "retry_delay_min", s.retryDelayMin); err != nil {
+	if v.RetryDelayMin, err = interval(id, "retry_delay_min", p.RetryDelayMin); err != nil {
 		return deliveryValues{}, err
 	}
-	if v.RetryDelayMax, err = interval(s.id, "retry_delay_max", s.retryDelayMax); err != nil {
+	if v.RetryDelayMax, err = interval(id, "retry_delay_max", p.RetryDelayMax); err != nil {
 		return deliveryValues{}, err
 	}
-	if s.hasDeadLetterMaxAge {
-		if v.DeadLetterMaxAge, err = interval(s.id, "dead_letter_max_age", s.deadLetterMaxAge); err != nil {
+	if age, ok := p.DeadLetterMaxAge.Get(); ok {
+		if v.DeadLetterMaxAge, err = interval(id, "dead_letter_max_age", age); err != nil {
 			return deliveryValues{}, err
 		}
-	}
-	if s.hasDeadLetterMaxSize {
-		v.DeadLetterMaxSize = types.Uint64Value(s.deadLetterMaxSize)
-	}
-	if s.hasDeadLetterMaxSizePerTenant {
-		v.DeadLetterMaxSizePerTenant = types.Uint64Value(s.deadLetterMaxSizePerTenant)
 	}
 	return v, nil
 }
 
-// optionalCount returns n as a UINT64, or NULL when n is 0: the object does
-// not have the setting.
-func optionalCount(n uint64) types.Value {
-	if n == 0 {
-		return types.Null()
+// optionalCount returns the value of n as a UINT64, or NULL when n holds
+// none: the object does not have the setting.
+func optionalCount(n opt.Val[uint64]) types.Value {
+	if v, ok := n.Get(); ok {
+		return types.Uint64Value(v)
 	}
-	return types.Uint64Value(n)
+	return types.Null()
 }
 
 // deliveryCounts are the counts of the deliveries of a Consumer or a Queue:
@@ -175,7 +154,7 @@ func (d deliveryCounts) oldestPendingAge(c *Context, id catalog.ObjectID) (types
 	if d.pending == 0 {
 		return types.Null(), nil
 	}
-	return interval(id, "pending event age", max(0, int64(ids.EpochMicrosOf(c.Now)-d.oldestPendingAt)))
+	return interval(id, "pending event age", ids.DurationMicros(max(0, int64(ids.EpochMicrosOf(c.Now)-d.oldestPendingAt))))
 }
 
 // workers returns the number of the Consume streams connected to the
@@ -191,14 +170,7 @@ func workers(c *Context, id catalog.ObjectID) uint64 {
 // It reads the catalog alone.
 func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Value]) error) error {
 	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
-		v, err := deliverySettings{
-			id: d.ID, maxInflightPerTenant: d.MaxInflightPerTenant, maxInflight: d.MaxInflight,
-			ackWait: d.AckWaitMicros, retryDelayMin: d.RetryDelayMinMicros, retryDelayMax: d.RetryDelayMaxMicros,
-			maxDeliver: d.MaxDeliver, maxDefer: d.MaxDefer,
-			hasDeadLetterMaxAge: d.HasDeadLetterMaxAge, deadLetterMaxAge: d.DeadLetterMaxAge,
-			hasDeadLetterMaxSize: d.HasDeadLetterMaxSize, deadLetterMaxSize: d.DeadLetterMaxSize,
-			hasDeadLetterMaxSizePerTenant: d.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: d.DeadLetterMaxSizePerTenant,
-		}.values()
+		v, err := deliveryValuesOf(d.ID, d.DeliveryPolicy, d.TenantDeliveryLimits)
 		if err != nil {
 			return err
 		}
@@ -317,8 +289,8 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 
 // interval returns micros, the setting what of the Consumer or the Queue
 // id, as an INTERVAL.
-func interval(id catalog.ObjectID, what string, micros int64) (types.Value, error) {
-	v, ok := timeval.IntervalFromMicros(micros)
+func interval(id catalog.ObjectID, what string, micros ids.DurationMicros) (types.Value, error) {
+	v, ok := timeval.IntervalFromMicros(int64(micros))
 	if !ok {
 		return types.Value{}, fmt.Errorf("the object %d has a %s of %d microseconds, outside the range of INTERVAL", id, what, micros)
 	}

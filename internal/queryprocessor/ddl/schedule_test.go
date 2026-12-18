@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -13,9 +15,11 @@ import (
 // in UTC and the default settings of CREATE SCHEDULE.
 func testSchedule(id catalog.ObjectID) *catalog.Schedule {
 	return &catalog.Schedule{
-		ID: id, Cron: "0 9 * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20,
-		MaxInflight: 1, AckWaitMicros: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 5_000_000, RetryDelayMaxMicros: 300_000_000,
+		ID:             id,
+		Cron:           "0 9 * * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   64 << 20,
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	}
 }
 
@@ -44,16 +48,16 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 	if err := CreateSchedule(m, catalog.PublicID, "s", "public.s", testSchedule(5)); err != nil {
 		t.Fatal(err)
 	}
-	if got := scheduleIn(t, m, 5); got.AnchorMicros != catalog.AtCommitMicros || got.Paused {
+	if got := scheduleIn(t, m, 5); !got.Anchor.AtCommit() || got.Paused {
 		t.Errorf("the schedule in the transaction of its CREATE = %+v, want the anchor at the commit and not paused", got)
 	}
 	settings := testSchedule(5)
-	settings.MaxInflight = 3
+	settings.MaxInflight = opt.Some[uint64](3)
 	if err := AlterSchedule(m, "public.s", settings); err != nil {
 		t.Fatal(err)
 	}
 	m.commit(t, t1)
-	if got := scheduleIn(t, m, 5); got.AnchorMicros != t1.UnixMicro() || got.MaxInflight != 3 {
+	if got := scheduleIn(t, m, 5); got.Anchor != catalog.StampAt(ids.EpochMicrosOf(t1)) || got.MaxInflight != opt.Some[uint64](3) {
 		t.Fatalf("the schedule after the commit = %+v, want the anchor %d and max_inflight 3", got, t1.UnixMicro())
 	}
 
@@ -65,24 +69,24 @@ func TestTheAnchorOfAScheduleIsTheCommitOfItsRule(t *testing.T) {
 	t2 := t1.Add(time.Hour)
 	for i, c := range []struct {
 		change     func(s *catalog.Schedule)
-		wantAnchor int64
+		wantAnchor ids.EpochMicros
 	}{
-		{func(s *catalog.Schedule) { s.AckWaitMicros = 1_000_000 }, t1.UnixMicro()},
-		{func(*catalog.Schedule) {}, t1.UnixMicro()},
-		{func(s *catalog.Schedule) { s.Cron = "30 9 * * *" }, t2.Add(2 * time.Second).UnixMicro()},
-		{func(s *catalog.Schedule) { s.TimeZone = "Asia/Tokyo" }, t2.Add(3 * time.Second).UnixMicro()},
-		{func(s *catalog.Schedule) { s.HasDeadLetterMaxAge, s.DeadLetterMaxAge = true, 1_000_000 }, t2.Add(3 * time.Second).UnixMicro()},
+		{func(s *catalog.Schedule) { s.AckWait = 1_000_000 }, ids.EpochMicrosOf(t1)},
+		{func(*catalog.Schedule) {}, ids.EpochMicrosOf(t1)},
+		{func(s *catalog.Schedule) { s.Cron = "30 9 * * *" }, ids.EpochMicrosOf(t2.Add(2 * time.Second))},
+		{func(s *catalog.Schedule) { s.TimeZone = "Asia/Tokyo" }, ids.EpochMicrosOf(t2.Add(3 * time.Second))},
+		{func(s *catalog.Schedule) { s.DeadLetterMaxAge = opt.Some[ids.DurationMicros](1_000_000) }, ids.EpochMicrosOf(t2.Add(3 * time.Second))},
 	} {
 		s := scheduleIn(t, m, 5).Clone()
-		s.Paused, s.PausedAtMicros, s.AnchorMicros = false, 0, 0
+		s.Paused, s.PausedAtMicros, s.Anchor = false, 0, catalog.StampAt(0)
 		c.change(s)
 		if err := AlterSchedule(m, "public.s", s); err != nil {
 			t.Fatal(err)
 		}
 		m.commit(t, t2.Add(time.Duration(i)*time.Second))
 		got := scheduleIn(t, m, 5)
-		if got.AnchorMicros != c.wantAnchor {
-			t.Errorf("ALTER %d: the anchor is %d, want %d", i, got.AnchorMicros, c.wantAnchor)
+		if got.Anchor != catalog.StampAt(c.wantAnchor) {
+			t.Errorf("ALTER %d: the anchor is %+v, want %d", i, got.Anchor, c.wantAnchor)
 		}
 		if !got.Paused || got.PausedAtMicros != t1.UnixMicro()+7 {
 			t.Errorf("ALTER %d: the schedule is %+v, want paused at %d", i, got, t1.UnixMicro()+7)

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -24,22 +25,30 @@ func TestSystemSchedulesListsTheSchedulesWithTheirSettings(t *testing.T) {
 	eventCatalog(t, s)
 	s.object(t, catalog.NoNamespace, "billing", &catalog.Namespace{ID: 40})
 	s.object(t, 40, "daily_report", &catalog.Schedule{
-		ID: 41, Cron: "0 9 * * *", TimeZone: "Asia/Tokyo", MaxSizeBytes: 64 << 20,
-		MaxInflight: 1, AckWaitMicros: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 5_000_000, RetryDelayMaxMicros: 300_000_000,
-		Paused: true, PausedAtMicros: 2, AnchorMicros: 1,
+		ID:             41,
+		Cron:           "0 9 * * *",
+		TimeZone:       "Asia/Tokyo",
+		MaxSizeBytes:   64 << 20,
+		Paused:         true,
+		PausedAtMicros: 2,
+		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	})
 	s.object(t, catalog.PublicID, "sync_rates", &catalog.Schedule{
-		ID: 42, Cron: "0 * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20,
-		MaxInflight: 10_000, AckWaitMicros: 120_000_000, MaxDeliver: 1000, MaxDefer: 1,
-		RetryDelayMinMicros: 1_000, RetryDelayMaxMicros: 86_400_000_000,
-		HasDeadLetterMaxAge: true, DeadLetterMaxAge: 1_000_000, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
-		AnchorMicros: 1,
+		ID:             42,
+		Cron:           "0 * * * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   1 << 20,
+		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](10_000), AckWait: 120_000_000, MaxDeliver: 1000, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 86_400_000_000, DeadLetterMaxAge: opt.Some[ids.DurationMicros](1_000_000), DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 	})
 	s.object(t, catalog.PublicID, "a_report", &catalog.Schedule{
-		ID: 43, Cron: "30 18 1 * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20,
-		MaxInflight: 1, AckWaitMicros: 1_000_000, MaxDeliver: 1, MaxDefer: 1,
-		RetryDelayMinMicros: 1_000, RetryDelayMaxMicros: 1_000, AnchorMicros: 1,
+		ID:             43,
+		Cron:           "30 18 1 * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   1 << 20,
+		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 	})
 	want := []string{
 		"'billing' | 'daily_report' | '0 9 * * *' | 'Asia/Tokyo' | 67108864 | 1 | INTERVAL 300000000 µs | 5 | 100 | INTERVAL 5000000 µs | INTERVAL 300000000 µs | NULL | NULL",
@@ -63,9 +72,12 @@ func TestSystemScheduleStatsShowsTheFiringAndTheTicks(t *testing.T) {
 	start := time.Date(2026, time.December, 1, 9, 0, 30, 0, time.UTC)
 	schedule := func(id catalog.ObjectID, name string, paused bool) {
 		d := &catalog.Schedule{
-			ID: id, Cron: "* * * * *", TimeZone: "UTC", MaxSizeBytes: 1 << 20,
-			MaxInflight: 1, AckWaitMicros: 1_000_000, MaxDeliver: 1, MaxDefer: 1,
-			RetryDelayMinMicros: 1_000, RetryDelayMaxMicros: 1_000, AnchorMicros: start.UnixMicro(),
+			ID:             id,
+			Cron:           "* * * * *",
+			TimeZone:       "UTC",
+			MaxSizeBytes:   1 << 20,
+			Anchor:         catalog.StampAt(ids.EpochMicros(start.UnixMicro())),
+			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 1_000_000, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: 1_000, RetryDelayMax: 1_000},
 		}
 		if paused {
 			d.Paused, d.PausedAtMicros = true, start.Add(10*time.Minute).UnixMicro()

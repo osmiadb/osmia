@@ -16,95 +16,57 @@ import (
 // and LINKs that follow the rules of those of a table, and a TENANT KEY,
 // with no primary key, no index, no unique constraint, no AUTO_INCREMENT, no
 // ENFORCED link, and no TTL. CREATE STREAM, CREATE QUEUE, ALTER STREAM, and
-// ALTER QUEUE so bind the events as a table without a primary key, which
-// EventTable gives, with the steps of CREATE TABLE and the actions of ALTER
-// TABLE, after they refuse what the events do not have. The events never
-// change after they are written, so ALTER takes only an action that changes
-// the definition alone, whatever the events are: an action that would check
-// or fill the events, such as ADD COLUMN with uuidv7(), takes only an
-// object that the transaction created, which has no event (alter_class.go).
-// ADD CHECK on an object with events takes a condition that reads only
-// columns that the transaction added, whose values in the events are the
-// values that ADD COLUMN gave them: the statement checks the condition on
-// those values once.
-
-// EventTable returns the definition of a table with the object ID id that
-// has the columns, the CHECK constraints, the links, and the TENANT KEY of
-// e, and no primary key. Its lists are copies, which a statement can change
-// while e stays as it is.
-func EventTable(id catalog.ObjectID, e catalog.EventSchema) *catalog.Table {
-	e = e.Clone()
-	t := catalog.NewTable(id)
-	t.Columns, t.MaxColumnID, t.MaxConstraintID, t.MaxLinkID = e.Columns, e.MaxColumnID, e.MaxConstraintID, e.MaxLinkID
-	t.TenantColumn, t.TenantType = e.TenantColumn, e.TenantType
-	t.Checks, t.Links = e.Checks, e.Links
-	return t
-}
-
-// eventSchemaOf returns the events of t, a table that EventTable gave and a
-// statement changed.
-func eventSchemaOf(t *catalog.Table) catalog.EventSchema {
-	return catalog.EventSchema{
-		Columns:         t.Columns,
-		MaxColumnID:     t.MaxColumnID,
-		MaxConstraintID: t.MaxConstraintID,
-		MaxLinkID:       t.MaxLinkID,
-		TenantColumn:    t.TenantColumn,
-		TenantType:      t.TenantType,
-		Checks:          t.Checks,
-		Links:           t.Links,
-	}
-}
-
-// EventSchemaOf returns the definition of the events of d, a Stream or a
-// Queue, which the caller can change. It returns nil for another object.
-func EventSchemaOf(d catalog.Descriptor) *catalog.EventSchema {
-	switch d := d.(type) {
-	case *catalog.Stream:
-		return &d.Schema
-	case *catalog.Queue:
-		return &d.Schema
-	}
-	return nil
-}
+// ALTER QUEUE so bind the events against their catalog.ColumnSchema with the
+// steps of CREATE TABLE and the actions of ALTER TABLE that a table and the
+// events share, after they refuse what the events do not have. The events
+// never change after they are written, so ALTER takes only an action that
+// changes the definition alone, whatever the events are: an action that
+// would check or fill the events, such as ADD COLUMN with uuidv7(), takes
+// only an object that the transaction created, which has no event
+// (alter_class.go). ADD CHECK on an object with events takes a condition
+// that reads only columns that the transaction added, whose values in the
+// events are the values that ADD COLUMN gave them: the statement checks the
+// condition on those values once.
 
 // cloneEvents returns a copy of d, a Stream or a Queue, that a statement
-// can change.
-func cloneEvents(d catalog.Descriptor) catalog.Descriptor {
+// can change, and the events of the copy. It returns false for another
+// object.
+func cloneEvents(d catalog.Descriptor) (catalog.Descriptor, *catalog.EventSchema, bool) {
 	switch d := d.(type) {
 	case *catalog.Stream:
-		return d.Clone()
+		c := d.Clone()
+		return c, &c.Schema, true
 	case *catalog.Queue:
-		return d.Clone()
+		c := d.Clone()
+		return c, &c.Schema, true
 	}
-	panic(fmt.Sprintf("bind: %T is no Stream and no Queue", d))
+	return d, nil, false
 }
 
 // eventSchema binds the definition of the events of the statement that
-// creates the Stream or the Queue name, of the kind kind, whose name with
-// its namespace is full: the columns, the CHECK constraints, the LINKs, and
-// TENANT KEY of d.
-func (b *binder) eventSchema(d *syntax.EventDef, name *syntax.ObjectName, full string, kind catalog.ObjectKind) (catalog.EventSchema, error) {
+// creates the Stream or the Queue full, of the kind kind, whose name has
+// its namespace: the columns, the CHECK constraints, the LINKs, and TENANT
+// KEY of d.
+func (b *binder) eventSchema(d *syntax.EventDef, full string, kind catalog.ObjectKind) (catalog.EventSchema, error) {
 	if err := refuseEventElements(d, full, kind); err != nil {
 		return catalog.EventSchema{}, err
 	}
-	decl := &syntax.CreateTable{Name: name, Columns: d.Columns, Constraints: d.Constraints, Links: d.Links}
+	if err := checkTenantKeyColumnDef(d.Columns, d.TenantKey, full); err != nil {
+		return catalog.EventSchema{}, err
+	}
+	var e catalog.EventSchema
+	if err := b.declaredColumns(&e.ColumnSchema, d.Columns, full); err != nil {
+		return catalog.EventSchema{}, err
+	}
 	if d.TenantKey != nil {
-		decl.Scope, decl.TenantKey = syntax.ScopeTenant, d.TenantKey
+		if err := setTenantColumn(&e.ColumnSchema, d.TenantKey.Name, full); err != nil {
+			return catalog.EventSchema{}, err
+		}
 	}
-	if err := checkTenantKeyColumnDef(decl, full); err != nil {
-		return catalog.EventSchema{}, err
-	}
-	t := catalog.NewTable(0)
-	if err := b.declaredColumns(t, decl, full); err != nil {
-		return catalog.EventSchema{}, err
-	}
-	if err := tenantKey(t, decl, full); err != nil {
-		return catalog.EventSchema{}, err
-	}
+	def := eventsDef{e: &e}
 	// The links come after the expressions, which give each generated
 	// column its expression: a link takes no generated column.
-	if err := b.columnExpressions(t, decl, full); err != nil {
+	if err := b.columnExpressions(def, d.Columns, full); err != nil {
 		return catalog.EventSchema{}, err
 	}
 	counts := map[uint64]int{}
@@ -112,14 +74,14 @@ func (b *binder) eventSchema(d *syntax.EventDef, name *syntax.ObjectName, full s
 		if err := checkEventLinkName(ld.Name.Name, kind); err != nil {
 			return catalog.EventSchema{}, err
 		}
-		if err := b.addTableLink(t, ld, nil, full, counts, nil); err != nil {
+		if err := b.addTableLink(def, ld, nil, full, counts, nil); err != nil {
 			return catalog.EventSchema{}, err
 		}
 	}
-	if err := b.checkConstraints(t, decl, full); err != nil {
+	if err := b.checkConstraints(def, d.Constraints, full); err != nil {
 		return catalog.EventSchema{}, err
 	}
-	return eventSchemaOf(t), nil
+	return e, nil
 }
 
 // refuseEventElements fails with INVALID_REQUEST when d, the definition of
@@ -240,7 +202,8 @@ func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents)
 		return nil, err
 	}
 	full := nsName + "." + s.Name.Name.Name
-	out := &AlterStream{Kind: kind, Full: full, Old: old, Def: cloneEvents(old)}
+	def, events, _ := cloneEvents(old)
+	out := &AlterStream{Kind: kind, Full: full, Old: old, Def: def}
 	if s.Alter == nil {
 		if err := setEventSettings(out.Def, s.Settings, ddlsettings.Alter); err != nil {
 			return nil, err
@@ -251,8 +214,8 @@ func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents)
 		return nil, err
 	}
 	id := old.Object().ID
-	schema := EventSchemaOf(out.Def)
-	a := &AlterTable{Full: full, Old: EventTable(id, *EventSchemaOf(old)), Def: EventTable(id, *schema), kind: kind}
+	oldEvents, _ := catalog.EventsOf(old)
+	a := &alteration{name: s.Name, full: full, kind: kind, old: eventsDef{id: id, e: oldEvents}, def: eventsDef{id: id, e: events}, object: def}
 	//exhaustive:ignore
 	switch s.Alter.Action {
 	case syntax.AlterAddColumn, syntax.AlterDropColumn, syntax.AlterRenameTable, syntax.AlterRenameColumn,
@@ -262,7 +225,7 @@ func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents)
 		out.OriginCheck, err = b.addEventCheck(s.Alter, a)
 	case syntax.AlterAddLink:
 		if err = checkEventLinkName(s.Alter.Link.Name.Name, kind); err == nil {
-			err = b.addTableLink(a.Def, s.Alter.Link, nil, full, map[uint64]int{}, a)
+			err = b.addTableLink(a.def, s.Alter.Link, nil, full, map[uint64]int{}, a)
 		}
 	default:
 		err = b.alterTypes(s.Alter, a)
@@ -270,8 +233,7 @@ func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents)
 	if err != nil {
 		return nil, err
 	}
-	*schema = eventSchemaOf(a.Def)
-	out.Peers, out.Origin, out.Rename, out.CheckLinks = a.Peers, a.Origin, a.Rename, a.CheckLinks
+	out.Peers, out.Origin, out.Rename, out.CheckLinks = a.peers, a.origin, a.rename, a.checkLinks
 	return out, nil
 }
 
@@ -279,7 +241,7 @@ func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents)
 // that ALTER STREAM and ALTER QUEUE do not take on the object full of the
 // kind kind: an action on an index, a unique constraint, or a TTL, which
 // the events do not have, an AUTO_INCREMENT column, and an ENFORCED link.
-func refuseEventAction(s *syntax.AlterTable, full string, kind catalog.ObjectKind) error {
+func refuseEventAction(s *syntax.SchemaAlteration, full string, kind catalog.ObjectKind) error {
 	what := ""
 	//exhaustive:ignore
 	switch s.Action {
@@ -313,7 +275,7 @@ func refuseEventAction(s *syntax.AlterTable, full string, kind catalog.ObjectKin
 }
 
 // addEventCheck binds ADD [CONSTRAINT <name>] CHECK (<condition>) into a,
-// whose table holds the events of a Stream or a Queue. On an object that
+// which alters the events of a Stream or a Queue. On an object that
 // the transaction created, which has no event, the constraint is added as
 // CREATE would add it. On an object that existed before, the condition
 // reads only columns that the transaction added, whose values in each event
@@ -321,35 +283,34 @@ func refuseEventAction(s *syntax.AlterTable, full string, kind catalog.ObjectKin
 // constraint, which the statement checks on those values. A condition that
 // reads a column that was there before fails with INVALID_REQUEST: the
 // statement would check each event.
-func (b *binder) addEventCheck(s *syntax.AlterTable, a *AlterTable) (*OriginCheck, error) {
-	decl := &syntax.CreateTable{Name: s.Name, Constraints: []*syntax.Constraint{s.Constraint}}
-	if err := b.checkConstraints(a.Def, decl, a.Full); err != nil {
+func (b *binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*OriginCheck, error) {
+	if err := b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
 		return nil, err
 	}
-	d, existed, err := b.catalog.Snapshot.Descriptor(a.Def.ID)
+	id := a.def.objectID()
+	d, existed, err := b.catalog.Snapshot.Descriptor(id)
 	if err != nil || !existed {
 		return nil, err
 	}
-	before := EventSchemaOf(d)
-	if before == nil {
-		return nil, fmt.Errorf("the object %d of the ALTER of the events %s has no events at the snapshot", a.Def.ID, a.Full)
+	before, ok := catalog.EventsOf(d)
+	if !ok {
+		return nil, fmt.Errorf("the object %d of the ALTER of the events %s has no events at the snapshot", id, a.full)
 	}
 	reads := map[int]bool{}
-	short := s.Name.Name.Name
-	schema, _ := catalog.SplitName(a.Full)
-	x, err := b.checkCondition(s.Constraint.Check, Table{TableRef: catalog.TableRef{Def: a.Def, Name: a.Full}, Schema: schema, Object: short, As: short}, reads)
+	x, err := b.checkCondition(s.Constraint.Check, defRow(a.def, a.full), reads)
 	if err != nil {
 		return nil, err
 	}
-	out := &OriginCheck{Check: Check{Name: a.Def.Checks[len(a.Def.Checks)-1].Name, Condition: x}}
-	for pos, col := range a.Def.Columns {
+	def := a.def.columns()
+	out := &OriginCheck{Check: Check{Name: def.Checks[len(def.Checks)-1].Name, Condition: x}}
+	for pos, col := range def.Columns {
 		if !reads[pos] {
 			continue
 		}
 		if _, had := before.ColumnIndex(col.ID); had {
-			_, word := a.object()
+			_, word := a.objectType()
 			//msgcheck:allow the message holds the names of a column and an object, which the rule allows
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to a %s that has events reads only columns that the same transaction added", out.Name, word, a.Full, col.Name, word))
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the CHECK constraint %s of the %s %s reads the column %s, which the events that are there have, and the events do not change to be checked; a CHECK constraint added to a %s that has events reads only columns that the same transaction added", out.Name, word, a.full, col.Name, word))
 		}
 		out.Columns = append(out.Columns, pos)
 	}

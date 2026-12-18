@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // typedEvents returns the definition of events with the TENANT KEY column
@@ -18,19 +20,21 @@ import (
 // the table public.invoices (ID 30).
 func typedEvents() EventSchema {
 	return EventSchema{
-		Columns: []Column{
-			{ID: 1, Name: "workspace_id", Type: tenantType(40, stringType)},
-			{ID: 3, Name: "invoice_id", Type: int64Type},
-			{ID: 4, Name: "amount", Type: nullInt64, Default: &Expression{SQL: "0"}},
-			{ID: 5, Name: "note", Type: nullString, HasOriginDefault: true, OriginDefault: []byte{2, 'x'}},
+		ColumnSchema: ColumnSchema{
+			Columns: []Column{
+				{ID: 1, Name: "workspace_id", Type: tenantType(40, stringType)},
+				{ID: 3, Name: "invoice_id", Type: int64Type},
+				{ID: 4, Name: "amount", Type: nullInt64, Default: &Expression{SQL: "0"}},
+				{ID: 5, Name: "note", Type: nullString, HasOriginDefault: true, OriginDefault: []byte{2, 'x'}},
+			},
+			MaxColumnID:     5,
+			MaxConstraintID: 2,
+			MaxLinkID:       1,
+			TenantColumn:    1,
+			TenantType:      40,
+			Checks:          []Check{{ID: 2, Name: "_amount_check", Condition: Expression{SQL: "amount >= 0"}}},
+			Links:           []Link{{ID: 1, Name: "invoice", Columns: []ColumnID{3}, TargetTable: 30, TargetSchema: "public", TargetName: "invoices"}},
 		},
-		MaxColumnID:     5,
-		MaxConstraintID: 2,
-		MaxLinkID:       1,
-		TenantColumn:    1,
-		TenantType:      40,
-		Checks:          []Check{{ID: 2, Name: "_amount_check", Condition: Expression{SQL: "amount >= 0"}}},
-		Links:           []Link{{ID: 1, Name: "invoice", Columns: []ColumnID{3}, TargetTable: 30, TargetSchema: "public", TargetName: "invoices"}},
 	}
 }
 
@@ -39,8 +43,11 @@ func typedEvents() EventSchema {
 func newQueue(id ObjectID) *Queue {
 	return &Queue{
 		ID: id, Schema: typedEvents(),
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		DeliveryPolicy: DeliveryPolicy{
+			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
+			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+		},
+		TenantDeliveryLimits: TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
 }
 
@@ -51,18 +58,20 @@ func someQueues() []*Queue {
 	lowest := newQueue(8)
 	lowest.HasMaxSize, lowest.MaxSizeBytes = true, StreamMaxSizeMinBytes
 	lowest.HasMaxSizePerTenant, lowest.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
-	lowest.MaxInflightPerTenant, lowest.AckWaitMicros, lowest.MaxDeliver, lowest.MaxDefer = ConsumerMaxInflightMin, ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin, ConsumerMaxDeferMin
-	lowest.RetryDelayMinMicros, lowest.RetryDelayMaxMicros = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
-	lowest.HasDeadLetterMaxAge, lowest.DeadLetterMaxAge = true, DeadLetterMaxAgeMinMicros
-	lowest.HasDeadLetterMaxSize, lowest.DeadLetterMaxSize = true, DeadLetterMaxSizeMinBytes
-	lowest.HasDeadLetterMaxSizePerTenant, lowest.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
+	lowest.MaxInflightPerTenant, lowest.AckWait, lowest.MaxDeliver, lowest.MaxDefer = opt.Some[uint64](ConsumerMaxInflightMin), ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin, ConsumerMaxDeferMin
+	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
+	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
+	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	global := &Queue{
 		ID: math.MaxUint64, HasMaxSize: true, MaxSizeBytes: math.MaxUint64,
-		MaxInflight: ConsumerMaxInflightMax, AckWaitMicros: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
-		RetryDelayMinMicros: ConsumerRetryDelayMaxMicros, RetryDelayMaxMicros: ConsumerRetryDelayMaxMicros,
+		DeliveryPolicy: DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](ConsumerMaxInflightMax), AckWait: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
+			RetryDelayMin: ConsumerRetryDelayMaxMicros, RetryDelayMax: ConsumerRetryDelayMaxMicros,
+		},
 	}
 	highest := newQueue(9)
-	highest.MaxInflightPerTenant = ConsumerMaxInflightPerTenantMax
+	highest.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax)
 	paused := newQueue(10)
 	paused.Paused, paused.PausedAtMicros = true, 1_796_115_600_000_000
 	return []*Queue{newQueue(7), lowest, global, highest, paused}
@@ -99,34 +108,33 @@ var invalidQueues = []struct {
 	{"a max_size_per_tenant under 1 MiB", func(q *Queue) { q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes = true, 1 }},
 	{"a max_size_per_tenant with no TENANT KEY", func(q *Queue) {
 		q.Schema = EventSchema{}
-		q.MaxInflightPerTenant, q.MaxInflight = 0, 16
+		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
 		q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
 	}},
 	{"a dead_letter_max_size_per_tenant under 1 MiB", func(q *Queue) {
-		q.HasDeadLetterMaxSizePerTenant, q.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes-1
+		q.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1)
 	}},
-	{"a dead_letter_max_size_per_tenant with no dead_letter_max_size_per_tenant", func(q *Queue) { q.DeadLetterMaxSizePerTenant = DeadLetterMaxSizeMinBytes }},
 	{"a dead_letter_max_size_per_tenant with no TENANT KEY", func(q *Queue) {
 		q.Schema = EventSchema{}
-		q.MaxInflightPerTenant, q.MaxInflight = 0, 16
-		q.HasDeadLetterMaxSizePerTenant, q.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
+		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
+		q.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	}},
-	{"a max_inflight with TENANT KEY", func(q *Queue) { q.MaxInflight = 16 }},
-	{"no max_inflight_per_tenant with TENANT KEY", func(q *Queue) { q.MaxInflightPerTenant = 0 }},
-	{"a max_inflight_per_tenant with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflight = 16 }},
-	{"no max_inflight with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflightPerTenant = 0 }},
-	{"a max_inflight_per_tenant over 1000", func(q *Queue) { q.MaxInflightPerTenant = ConsumerMaxInflightPerTenantMax + 1 }},
+	{"a max_inflight with TENANT KEY", func(q *Queue) { q.MaxInflight = opt.Some[uint64](16) }},
+	{"no max_inflight_per_tenant with TENANT KEY", func(q *Queue) { q.MaxInflightPerTenant = opt.None[uint64]() }},
+	{"a max_inflight_per_tenant with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflight = opt.Some[uint64](16) }},
+	{"no max_inflight with no TENANT KEY", func(q *Queue) { q.Schema = EventSchema{}; q.MaxInflightPerTenant = opt.None[uint64]() }},
+	{"a max_inflight_per_tenant over 1000", func(q *Queue) { q.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
 	{"a max_inflight over 10000", func(q *Queue) {
 		q.Schema = EventSchema{}
-		q.MaxInflightPerTenant, q.MaxInflight = 0, ConsumerMaxInflightMax+1
+		q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMax+1)
 	}},
-	{"an ack_wait over one hour", func(q *Queue) { q.AckWaitMicros = ConsumerAckWaitMaxMicros + 1 }},
+	{"an ack_wait over one hour", func(q *Queue) { q.AckWait = ConsumerAckWaitMaxMicros + 1 }},
 	{"a max_deliver of 0", func(q *Queue) { q.MaxDeliver = 0 }},
 	{"a max_defer of 0", func(q *Queue) { q.MaxDefer = 0 }},
 	{"a max_defer over 1000", func(q *Queue) { q.MaxDefer = ConsumerMaxDeferMax + 1 }},
-	{"a retry_delay_min over retry_delay_max", func(q *Queue) { q.RetryDelayMinMicros = q.RetryDelayMaxMicros + 1 }},
-	{"a dead_letter_max_age with no dead_letter_max_age", func(q *Queue) { q.DeadLetterMaxAge = DeadLetterMaxAgeMinMicros }},
-	{"a dead_letter_max_size under 1 MiB", func(q *Queue) { q.HasDeadLetterMaxSize, q.DeadLetterMaxSize = true, 1 }},
+	{"a retry_delay_min over retry_delay_max", func(q *Queue) { q.RetryDelayMin = q.RetryDelayMax + 1 }},
+	{"a dead_letter_max_age under one second", func(q *Queue) { q.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
+	{"a dead_letter_max_size under 1 MiB", func(q *Queue) { q.DeadLetterMaxSize = opt.Some[uint64](1) }},
 	{"events that break a rule", func(q *Queue) { q.Schema.Columns[1].Name = "_invoice_id" }},
 	{"a paused time with no pause", func(q *Queue) { q.PausedAtMicros = 1 }},
 }
@@ -192,7 +200,9 @@ func TestTheDefinitionOfEventsHasItsLimits(t *testing.T) {
 		{"one CHECK more", 1, EventChecksMax + 1, 0, false},
 		{"one link more", 1, 0, EventLinksMax + 1, false},
 	} {
-		q := &Queue{ID: 5, Schema: wide(c.cols, c.checks, c.links), MaxInflight: 1, AckWaitMicros: ConsumerAckWaitMinMicros, MaxDeliver: 1, MaxDefer: 1, RetryDelayMinMicros: ConsumerRetryDelayMinMicros, RetryDelayMaxMicros: ConsumerRetryDelayMinMicros}
+		q := &Queue{ID: 5, Schema: wide(c.cols, c.checks, c.links), DeliveryPolicy: DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: ConsumerAckWaitMinMicros, MaxDeliver: 1, MaxDefer: 1, RetryDelayMin: ConsumerRetryDelayMinMicros, RetryDelayMax: ConsumerRetryDelayMinMicros,
+		}}
 		s := NewStream(6)
 		s.Schema = q.Schema
 		for _, d := range []Descriptor{q, s} {

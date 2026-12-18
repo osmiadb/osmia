@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -30,9 +31,12 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	stream := catalog.NewStream(10)
 	s.object(t, catalog.PublicID, "jobs", stream)
 	w := &catalog.Consumer{
-		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest, MaxInflightPerTenant: 4,
-		AckWaitMicros: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 60_000_000,
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20, HasDeadLetterMaxSizePerTenant: true, DeadLetterMaxSizePerTenant: 2 << 20,
+		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000,
+			DeadLetterMaxSize: opt.Some[uint64](1 << 20),
+		},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4), DeadLetterMaxSizePerTenant: opt.Some[uint64](2 << 20)},
 	}
 	s.object(t, catalog.PublicID, "w", w)
 	s.tenantType(t)
@@ -133,9 +137,15 @@ func TestTheStatsOfAPausedConsumerHaveItsPausedTime(t *testing.T) {
 	now := time.Unix(1000, 0)
 	consumerViews(t, s, shard, now)
 	w := &catalog.Consumer{
-		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartLatest, MaxInflightPerTenant: 4,
-		AckWaitMicros: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 60_000_000,
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20, Paused: true, PausedAtMicros: now.Add(-time.Minute).UnixMicro(),
+		ID:                   11,
+		Stream:               10,
+		StreamSchema:         "public",
+		StreamName:           "jobs",
+		StartAt:              catalog.StartLatest,
+		Paused:               true,
+		PausedAtMicros:       now.Add(-time.Minute).UnixMicro(),
+		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 10_000_000, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 60_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
 	}
 	s.object(t, catalog.PublicID, "w", w)
 	c := s.context(t, "")

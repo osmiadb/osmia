@@ -297,8 +297,13 @@ func TestAStructReadsItsValueAfterAFieldIsAddedOrDropped(t *testing.T) {
 	}
 	table := func(typ types.Type, maxField types.FieldID) Table {
 		return Table{TableRef: catalog.TableRef{Name: "public.t", Def: &catalog.Table{
-			ID: 5, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1,
-			Columns:    []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}, {ID: 2, Name: "s", Type: typ, MaxFieldID: maxField}},
+			ID: 5,
+			ColumnSchema: catalog.ColumnSchema{
+				MaxColumnID:     2,
+				MaxConstraintID: 1,
+				Columns:         []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}, {ID: 2, Name: "s", Type: typ, MaxFieldID: maxField}},
+			},
+			KeyVersion: catalog.KeyVersion1,
 			PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
 		}}}
 	}

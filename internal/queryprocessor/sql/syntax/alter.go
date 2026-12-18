@@ -89,11 +89,18 @@ var alterActionNames = [...]string{
 // COLUMN ... SET DEFAULT".
 func (a AlterAction) String() string { return alterActionNames[a] }
 
-// AlterTable is ALTER TABLE <table> <action>. The action
-// fills the fields that its comment names, and leaves the others nil.
+// AlterTable is ALTER TABLE <table> <action>.
 type AlterTable struct {
 	At   int
 	Name *ObjectName
+	SchemaAlteration
+}
+
+// SchemaAlteration is the action of ALTER TABLE, ALTER STREAM, and ALTER
+// QUEUE on the columns, the constraints, the LINKs, the indexes, the TTLs,
+// or the name of the object. The action fills the fields that its comment
+// names, and leaves the others nil.
+type SchemaAlteration struct {
 	// Action is the action, and ActionAt the offset of its first keyword.
 	Action   AlterAction
 	ActionAt int
@@ -138,13 +145,13 @@ func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
 	p.expectKeyword("TABLE")
 	a.Name = p.objectName("the name of a table")
-	p.alterAction(a, "the name of a table")
+	p.alterAction(&a.SchemaAlteration, "the name of a table")
 	return a
 }
 
 // alterAction parses <action> into a. renameWant describes
 // the object name expected after RENAME TO.
-func (p *parser) alterAction(a *AlterTable, renameWant string) {
+func (p *parser) alterAction(a *SchemaAlteration, renameWant string) {
 	a.ActionAt = p.peek().pos
 	switch {
 	case p.acceptKeyword("ADD"):
@@ -184,7 +191,7 @@ func (p *parser) alterAction(a *AlterTable, renameWant string) {
 // alterAdd parses the action after ADD: COLUMN <column definition>, INDEX
 // (<column>), LINK <name> (...) TO <table>, or [CONSTRAINT <name>] UNIQUE
 // (...) or CHECK (...).
-func (p *parser) alterAdd(a *AlterTable) {
+func (p *parser) alterAdd(a *SchemaAlteration) {
 	t := p.peek()
 	switch {
 	case p.acceptKeyword("COLUMN"):
@@ -216,7 +223,7 @@ func (p *parser) addedConstraint(at int, name *Ident) *Constraint {
 
 // alterDrop parses the action after DROP: COLUMN <column>, INDEX
 // (<column>), LINK <name>, CONSTRAINT <name>, or TTL.
-func (p *parser) alterDrop(a *AlterTable) {
+func (p *parser) alterDrop(a *SchemaAlteration) {
 	switch {
 	case p.acceptKeyword("COLUMN"):
 		a.Action, a.Column = AlterDropColumn, p.ident("the name of a column")
@@ -234,7 +241,7 @@ func (p *parser) alterDrop(a *AlterTable) {
 }
 
 // alterColumn parses the action after ALTER COLUMN <column>.
-func (p *parser) alterColumn(a *AlterTable) {
+func (p *parser) alterColumn(a *SchemaAlteration) {
 	switch {
 	case p.acceptKeyword("SET"):
 		switch {

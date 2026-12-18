@@ -306,11 +306,12 @@ func (s *TableShape) column(name string) (int, error) {
 // NOW(): the time of the DDL, which the model cannot compute.
 const OriginNow = "NOW()"
 
-// Alter applies the action of the ALTER TABLE statement s to s, as the rules
-// of the actions say. origin gives the text of the value of the rows from
-// before a column that ADD COLUMN adds with its definition and type, or
-// OriginNow. An action that the load does not send fails with errNotRun.
-func (sh *TableShape) Alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef, types.Type) (string, error), resolveType TypeResolver, resolveTable func(string) (*catalog.Table, error)) error {
+// Alter applies the action s of an ALTER TABLE, an ALTER STREAM, or an
+// ALTER QUEUE to sh, as the rules of the actions say. origin gives the text
+// of the value of the rows from before a column that ADD COLUMN adds with
+// its definition and type, or OriginNow. An action that the load does not
+// send fails with errNotRun.
+func (sh *TableShape) Alter(s *syntax.SchemaAlteration, origin func(*syntax.ColumnDef, types.Type) (string, error), resolveType TypeResolver, resolveTable func(string) (*catalog.Table, error)) error {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterRenameTable:
@@ -454,7 +455,7 @@ func (sh *TableShape) Alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 // alterField applies ADD FIELD, RENAME FIELD, or DROP FIELD of s to the
 // type of its column. A field that ADD FIELD adds takes the ID after the
 // highest field ID of the column, which only grows.
-func (sh *TableShape) alterField(s *syntax.AlterTable, resolveType TypeResolver) error {
+func (sh *TableShape) alterField(s *syntax.SchemaAlteration, resolveType TypeResolver) error {
 	i, err := sh.column(s.Column.Name)
 	if err != nil {
 		return err

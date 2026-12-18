@@ -9,9 +9,9 @@ import (
 // A Schedule counts the instants of its cron expression after its anchor,
 // the commit time of the statement that set its rule: the CREATE SCHEDULE,
 // or the last ALTER SCHEDULE that changed cron or time_zone. Each of them
-// writes the anchor catalog.AtCommitMicros, which the commit sets to its
+// writes the anchor catalog.StampAtCommit, which the commit sets to its
 // commit time, so no instant before the commit fires from the new rule. A
-// later statement of the same transaction reads catalog.AtCommitMicros, and
+// later statement of the same transaction reads the stamp at the commit, and
 // an ALTER SCHEDULE that keeps the rule keeps it, and so the time of the
 // commit. Nothing depends on a Schedule. Its ticks and its state are on the
 // Global Shard, and the removal of the definition removes them there.
@@ -21,7 +21,7 @@ import (
 // ns. full is the name of s with its namespace.
 func CreateSchedule(tx Txn, ns catalog.ObjectID, name, full string, s *catalog.Schedule) error {
 	s = s.Clone()
-	s.Paused, s.PausedAtMicros, s.AnchorMicros = false, 0, catalog.AtCommitMicros
+	s.Paused, s.PausedAtMicros, s.Anchor = false, 0, catalog.StampAtCommit()
 	target, err := catalog.EncodeNameTarget(s.Object())
 	if err != nil {
 		return err
@@ -43,9 +43,9 @@ func AlterSchedule(tx Txn, full string, s *catalog.Schedule) error {
 		return err
 	}
 	s = s.Clone()
-	s.Paused, s.PausedAtMicros, s.AnchorMicros = old.Paused, old.PausedAtMicros, old.AnchorMicros
+	s.Paused, s.PausedAtMicros, s.Anchor = old.Paused, old.PausedAtMicros, old.Anchor
 	if s.Cron != old.Cron || s.TimeZone != old.TimeZone {
-		s.AnchorMicros = catalog.AtCommitMicros
+		s.Anchor = catalog.StampAtCommit()
 	}
 	return putDefinition(tx, s, full)
 }

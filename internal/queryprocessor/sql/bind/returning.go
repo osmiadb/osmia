@@ -45,17 +45,17 @@ func (b *binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, 
 }
 
 // bindInsertQuery binds the query q of INSERT ... SELECT into the columns
-// targets of the table t, positions in the columns of t. An item of the
+// targets of the row w, positions in the columns of w. An item of the
 // SELECT takes the type of the column that it is written to, as a value of
 // VALUES does. The query gives one column for each target, and the type of
 // each column is one that the target takes: no value changes its type. It
 // also reports whether the query is row-indexed and direct, as bindRowQuery
 // does.
-func (b *binder) bindInsertQuery(q *syntax.Query, t Table, targets []int) (*Query, bool, bool, error) {
+func (b *binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
 	sc := newScope(nil)
 	sc.level.targets = make([]types.Type, len(targets))
 	for i, pos := range targets {
-		sc.level.targets[i] = t.Def.Columns[pos].Type
+		sc.level.targets[i] = w.cols[pos].Type
 	}
 	out, indexed, direct, err := b.bindRowQuery(q, sc)
 	if err != nil {
@@ -65,7 +65,7 @@ func (b *binder) bindInsertQuery(q *syntax.Query, t Table, targets []int) (*Quer
 		return nil, false, false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the SELECT of the statement gives %d columns, and the statement inserts %d columns", len(out.Columns), len(targets)))
 	}
 	for i, pos := range targets {
-		if col := t.Def.Columns[pos]; !col.Type.Accepts(out.Columns[i].Type) {
+		if col := w.cols[pos]; !col.Type.Accepts(out.Columns[i].Type) {
 			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), fmt.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, out.Columns[i].Type, col.Name, col.Type))
 		}
 	}

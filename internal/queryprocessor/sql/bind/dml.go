@@ -36,23 +36,23 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 		}
 		return nil, notBuilt("this server does not run the job of START JOB INSERT")
 	}
-	if t.Checks, err = b.rowChecks(t); err != nil {
+	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
-	targets, err := insertColumns(s.Columns, t)
+	targets, err := insertColumns(s.Columns, t.row())
 	if err != nil {
 		return nil, err
 	}
 	out := &Insert{Table: t, OnRowErrorSkip: s.OnRowErrorSkip}
 	if s.Query != nil {
-		if out.Query, out.RowIndexed, out.StreamDirect, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
+		if out.Query, out.RowIndexed, out.StreamDirect, err = b.bindInsertQuery(s.Query, t.row(), targets); err != nil {
 			return nil, err
 		}
 		out.ErrorRowIndexed = out.RowIndexed
 	} else {
 		prev := b.deferRowLiteralErr
 		b.deferRowLiteralErr = s.OnRowErrorSkip
-		out.Rows, err = b.insertValues(s.Values, t, targets)
+		out.Rows, err = b.insertValues(s.Values, t.row(), targets)
 		b.deferRowLiteralErr = prev
 		if err != nil {
 			return nil, err
@@ -62,12 +62,12 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if s.OnRowErrorSkip && !out.RowIndexed {
 		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes the input rows of VALUES or of a standalone SELECT ... FROM unnest($<name>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT, so that each input row has a position")
 	}
-	out.Targets, out.FillsTenant = b.fillTenant(t, targets)
-	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
+	out.Targets, out.FillsTenant = b.fillTenant(t.row(), targets)
+	if out.Defaults, err = b.insertDefaults(t.row(), out.Targets); err != nil {
 		return nil, err
 	}
 	out.AutoIncrement = insertAutoColumns(t, out.Targets)
-	if out.Generated, err = b.generatedColumns(t); err != nil {
+	if out.Generated, err = b.generatedColumns(t.row()); err != nil {
 		return nil, err
 	}
 	if s.OnConflict != nil {
@@ -81,11 +81,11 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	return out, nil
 }
 
-// insertValues binds the rows of VALUES of an INSERT into the columns
-// targets of the table t, positions in the columns of t. With two or more
+// insertValues binds the rows of VALUES of a write into the columns
+// targets of the row w, positions in the columns of w. With two or more
 // rows, an error of a row names it by rowIndex, and so does an error of
 // the value of a parameter that only one row holds.
-func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([][]*Expr, error) {
+func (b *binder) insertValues(values [][]syntax.Expr, w writeRow, targets []int) ([][]*Expr, error) {
 	defer func() { b.valueRow = 0 }()
 	rows := make([][]*Expr, len(values))
 	for i, row := range values {
@@ -97,7 +97,7 @@ func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([
 		}
 		rows[i] = make([]*Expr, len(row))
 		for j, e := range row {
-			x, err := b.assigned(e, t.Def.Columns[targets[j]], &scope{})
+			x, err := b.assigned(e, w.cols[targets[j]], &scope{})
 			if err != nil {
 				if len(values) > 1 {
 					return nil, AtRow(err, i)
@@ -110,35 +110,36 @@ func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([
 	return rows, nil
 }
 
-// fillTenant returns targets, the columns that an INSERT names, with the
-// tenant column of t at the end, and true: the run of the statement fills
+// fillTenant returns targets, the columns that a write names, with the
+// tenant column of w at the end, and true: the run of the statement fills
 // that column with the tenant ID of its transaction. It adds the column
-// when t has a tenant column that targets does not have, and the request
+// when w has a tenant column that targets does not have, and the request
 // has a tenant, and returns targets and false otherwise.
-func (b *binder) fillTenant(t Table, targets []int) ([]int, bool) {
-	if !b.scope.HasTenant || !t.Def.HasTenant() {
+func (b *binder) fillTenant(w writeRow, targets []int) ([]int, bool) {
+	spec, has := w.def.columns().TenantSpec()
+	if !b.scope.HasTenant || !has {
 		return targets, false
 	}
-	pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
+	pos, _ := w.def.columns().ColumnIndex(spec.Column)
 	if slices.Contains(targets, pos) {
 		return targets, false
 	}
 	return append(slices.Clip(targets), pos), true
 }
 
-// insertColumns returns the position in the columns of the table t of each
-// column that an INSERT writes, in the order of names. A statement does not
+// insertColumns returns the position in the columns of the row w of each
+// column that a write writes, in the order of names. A statement does not
 // name a generated column.
-func insertColumns(names []*syntax.Ident, t Table) ([]int, error) {
-	cols := t.Def.Columns
+func insertColumns(names []*syntax.Ident, w writeRow) ([]int, error) {
+	cols := w.cols
 	targets := make([]int, len(names))
 	for i, n := range names {
 		pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.Name == n.Name })
 		if pos < 0 {
-			return nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+n.Name)
+			return nil, notFound(catalog.ObjectColumn, w.full()+"."+n.Name)
 		}
 		if cols[pos].Generated != nil {
-			return nil, writesGenerated(t, n.Name)
+			return nil, writesGenerated(w.full(), n.Name)
 		}
 		if slices.Contains(targets[:i], pos) {
 			//msgcheck:allow the name of a column is allowed in an error
@@ -157,7 +158,7 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if t.Checks, err = b.rowChecks(t); err != nil {
+	if t.Checks, err = b.rowChecks(t.row()); err != nil {
 		return nil, err
 	}
 	if s.Alias != nil {
@@ -169,7 +170,7 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 		return nil, err
 	}
 	out.AutoIncrement = setAutoColumns(t, out.Targets)
-	if out.Generated, err = b.generatedColumns(t); err != nil {
+	if out.Generated, err = b.generatedColumns(t.row()); err != nil {
 		return nil, err
 	}
 	if s.Where != nil {
@@ -229,7 +230,7 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s twice", a.Column.Name))
 		}
 		if t.Def.Columns[pos].Generated != nil {
-			return nil, nil, nil, writesGenerated(t, a.Column.Name)
+			return nil, nil, nil, writesGenerated(t.Name, a.Column.Name)
 		}
 		if t.Def.Columns[pos].ID == t.Def.TenantColumn {
 			//msgcheck:allow the names of a column and a table are allowed in an error

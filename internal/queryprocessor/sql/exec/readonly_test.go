@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -50,7 +51,7 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 		},
 		"Inserted": func(r *ReadOnly) (bool, error) { r.Inserted(nil, nil); return true, nil },
 		"Emit": func(r *ReadOnly) (bool, error) {
-			e, err := r.Emit(0, "", "", logentry.StreamEvent{}, commitrequest.Schedule{}, 0)
+			e, err := r.Emit(0, catalog.KindStream, "", logentry.StreamEvent{}, commitrequest.Schedule{}, 0)
 			return e == (txn.Emitted{}), err
 		},
 		"Trigger": func(r *ReadOnly) (bool, error) {
@@ -60,7 +61,7 @@ func TestReadOnlyKeepsTheErrorOfEachWrite(t *testing.T) {
 		"NameReceipt": func(r *ReadOnly) (bool, error) { return true, r.NameReceipt(streamkey.Receipt{}) },
 		"Cancel":      func(r *ReadOnly) (bool, error) { return true, r.Cancel(streamkey.Receipt{}) },
 		"CancelNamed": func(r *ReadOnly) (bool, error) {
-			found, err := r.CancelNamed(0, "", "", keyspace.Tenant{}, "")
+			found, err := r.CancelNamed(0, catalog.KindStream, "", keyspace.Tenant{}, "")
 			return !found, err
 		},
 		"Settle": func(r *ReadOnly) (bool, error) { return true, r.Settle(commitrequest.ConsumerSettle{}) },

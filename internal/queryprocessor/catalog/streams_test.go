@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -168,7 +169,7 @@ func TestTheCatalogRefusesEventsThatABuildCannotUse(t *testing.T) {
 		q := newQueue(6)
 		q.Schema = e
 		if !e.HasTenant() {
-			q.MaxInflightPerTenant, q.MaxInflight = 0, 16
+			q.MaxInflightPerTenant, q.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
 		}
 		for _, d := range []Descriptor{s, q} {
 			if value, err := EncodeDescriptor(d); err == nil {

@@ -15,8 +15,10 @@ import (
 	"github.com/osmiadb/osmia/test/harness/history"
 	"github.com/osmiadb/osmia/test/harness/sqlmodel"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -87,7 +89,7 @@ func (b *batchRun) alterTable(s *syntax.AlterTable) error {
 		b.altered[t.ID] = a
 	}
 	next := a.shape.Clone()
-	if err := next.Alter(s, alterOrigin, b.resolveType, b.table); err != nil {
+	if err := next.Alter(&s.SchemaAlteration, alterOrigin, b.resolveType, b.table); err != nil {
 		return err
 	}
 	a.shape = next
@@ -153,8 +155,13 @@ func originValue(c catalog.Column) (history.Value, error) {
 		key.ID = c.ID - 1
 	}
 	def := &catalog.Table{
-		ID: 1, Columns: []catalog.Column{key, c}, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{key.ID}},
-		KeyVersion: catalog.NewTableKeyVersion, MaxColumnID: max(key.ID, c.ID),
+		ID: 1,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:     []catalog.Column{key, c},
+			MaxColumnID: max(key.ID, c.ID),
+		},
+		PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{key.ID}},
+		KeyVersion: catalog.NewTableKeyVersion,
 	}
 	k, err := access.Table{Def: def}.RowKey([]types.Value{types.Int64Value(0)})
 	if err != nil {
@@ -1066,7 +1073,7 @@ func (a *alteredEvents) addCheck(ck *syntax.Constraint, name string) error {
 	if ck.Kind != syntax.ConstraintCheck || ck.Name == nil {
 		return sqlmodel.NotRunForm("ADD CONSTRAINT of another kind than a named CHECK")
 	}
-	t := &catalog.Table{Columns: a.added}
+	t := &catalog.Table{ColumnSchema: catalog.ColumnSchema{Columns: a.added}}
 	v, fails, ok, err := sqlmodel.Eval(t, slices.Clone(a.origins), ck.Check, types.Of(types.Bool))
 	if err != nil {
 		return fmt.Errorf("the condition of the CHECK constraint %s: %w", ck.Name.Name, err)
@@ -1114,13 +1121,15 @@ func applyEventSettings(d eventDef, settings []*syntax.Setting) error {
 		case name == "on_full" && q == nil && lit.Text == "DROP_OLDEST":
 			d.stream.OnFull = catalog.OnFullDropOldest
 		case name == "max_inflight" && q != nil:
-			q.MaxInflight, err = strconv.ParseUint(lit.Text, 10, 64)
+			q.MaxInflight, err = settingCount(lit.Text)
 		case name == "max_inflight_per_tenant" && q != nil:
-			q.MaxInflightPerTenant, err = strconv.ParseUint(lit.Text, 10, 64)
+			q.MaxInflightPerTenant, err = settingCount(lit.Text)
 		case name == "max_deliver" && q != nil:
 			q.MaxDeliver, err = strconv.ParseUint(lit.Text, 10, 64)
 		case name == "ack_wait" && q != nil:
-			q.AckWaitMicros, err = settingMicros(lit.Text)
+			var wait int64
+			wait, err = settingMicros(lit.Text)
+			q.AckWait = ids.DurationMicros(wait)
 		default:
 			return sqlmodel.NotRunForm("the setting %s = %s of a %s", name, lit.Text, d.kind())
 		}
@@ -1129,6 +1138,15 @@ func applyEventSettings(d eventDef, settings []*syntax.Setting) error {
 		}
 	}
 	return nil
+}
+
+// settingCount returns the count of a setting of the load, such as 16.
+func settingCount(text string) (opt.Val[uint64], error) {
+	n, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return opt.None[uint64](), err
+	}
+	return opt.Some(n), nil
 }
 
 // settingBytes returns the bytes of a size of the load, such as '4 MiB'.

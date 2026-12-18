@@ -148,11 +148,11 @@ type streamOp struct {
 	// target.
 	src, dst       keyspace.Tenant
 	schema, object string
-	// objectType is the type of the object of an EMIT: STREAM, QUEUE, or
-	// SCHEDULE for a tick, of a TRUNCATE, as an error names it: STREAM or
-	// QUEUE, or of the owner of the DLQ of an operation on a DLQ: CONSUMER,
-	// QUEUE, or SCHEDULE.
-	objectType string
+	// objectKind is the kind of the object of an EMIT: KindStream,
+	// KindQueue, or KindSchedule for a tick, of a TRUNCATE: KindStream or
+	// KindQueue, or of the owner of the DLQ of an operation on a DLQ:
+	// KindConsumer, KindQueue, or KindSchedule.
+	objectKind catalog.ObjectKind
 }
 
 // streamNames is what the EMITs and the CANCELs of a transaction did to the
@@ -188,8 +188,8 @@ type Emitted struct {
 	Receipt string
 }
 
-// Emit adds the event e to the Stream or the Queue id, of the type
-// objectType, whose name with its namespace is name, at the commit of t, to
+// Emit adds the event e to the Stream or the Queue id, of the kind kind,
+// whose name with its namespace is name, at the commit of t, to
 // become visible as sch says. The Adjudicator
 // gives the event its sequence number and its times then. size is the size
 // of the event that the writes of t count: when the writes would grow over
@@ -201,7 +201,7 @@ type Emitted struct {
 // the key of the name through an eventNameRead of the Stream. The event
 // holds its name for the later EMITs of t when sch can leave it scheduled at
 // the commit.
-func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
+func (t *Tx) Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
 	tn := eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant)
 	var nameKey, idKey []byte
 	if e.HasName {
@@ -212,7 +212,7 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 		if idKey, err = streamkey.StreamSchedByIDKey(id, tn, e.EventID); err != nil {
 			return Emitted{}, err
 		}
-		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(objectType, name))
+		taken, err := t.nameTaken(id, tn, nameKey, eventNameOf(kind, name))
 		switch {
 		case err != nil:
 			return Emitted{}, err
@@ -220,9 +220,9 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 			return Emitted{Ignored: true}, nil
 		case taken:
 			//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-			return Emitted{}, dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant of the event has a scheduled event with the same name in the %s %s, so the event is not emitted; ignore the conflict to emit no event then", strings.ToLower(objectType), name),
+			return Emitted{}, dberr.New(reasons.NamedEventExists, fmt.Sprintf("the tenant of the event has a scheduled event with the same name in the %s %s, so the event is not emitted; ignore the conflict to emit no event then", kind, name),
 				//msgcheck:allow the type and the name of an object are allowed in an error
-				dberr.Field(reasons.MetadataObjectType, objectType), dberr.Field(reasons.MetadataObjectName, name))
+				dberr.Field(reasons.MetadataObjectType, kind.ObjectType()), dberr.Field(reasons.MetadataObjectName, name))
 		}
 	}
 	var receipt string
@@ -236,7 +236,7 @@ func (t *Tx) Emit(id catalog.ObjectID, objectType, name string, e logentry.Strea
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return Emitted{}, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectType: objectType, event: e, schedule: sch})
+	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectKind: kind, event: e, schedule: sch})
 	if e.HasName && t.mayBeScheduled(sch) {
 		if t.names.named == nil {
 			t.names.named = map[string]namedEvent{}
@@ -261,7 +261,7 @@ func (t *Tx) Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, a
 	if err := t.acct.WriteOfSize(nil, size); err != nil {
 		return Emitted{}, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectType: catalog.ObjectSchedule, event: e, tickAtCommit: atCommit})
+	t.streamOps = append(t.streamOps, streamOp{kind: opEmit, stream: id, name: name, objectKind: catalog.KindSchedule, event: e, tickAtCommit: atCommit})
 	t.emits++
 	t.streamBytes += int64(size)
 	return Emitted{Index: t.emits - 1}, nil
@@ -351,8 +351,8 @@ func (t *Tx) Cancel(r streamkey.Receipt) error {
 }
 
 // CancelNamed deletes at the commit of t the scheduled event of the tenant
-// tn of the Stream or the Queue id, of the type objectType, whose name with
-// its namespace is stream, with the name name, as Cancel does with its
+// tn of the Stream or the Queue id, of the kind kind, whose name with its
+// namespace is stream, with the name name, as Cancel does with its
 // receipt,
 // and reports whether such an event is scheduled, as t sees it: an event
 // that an EMIT of t gave the name, or else the event with the name at the
@@ -362,12 +362,12 @@ func (t *Tx) Cancel(r streamkey.Receipt) error {
 // that adds, cancels, extends, or makes visible an event with the name is a
 // conflict of t. Both reads are the read of the event name of the Stream,
 // as for an EMIT.
-func (t *Tx) CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error) {
+func (t *Tx) CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, tn keyspace.Tenant, name string) (bool, error) {
 	key, err := streamkey.StreamSchedByNameKey(id, tn, name)
 	if err != nil {
 		return false, err
 	}
-	src := eventNameOf(objectType, stream)
+	src := eventNameOf(kind, stream)
 	ev, own, found, err := t.namedEvent(id, tn, key, src)
 	if err != nil || !found {
 		return false, err
@@ -399,20 +399,23 @@ func (t *Tx) CancelNamed(id catalog.ObjectID, objectType, stream string, tn keys
 const KeyTypeEventName = "EVENT_NAME"
 
 // eventNameRead is the source of the reads of the keys of the names of the
-// scheduled events of the Stream or the Queue, of the type objectType, with
-// the namespace schema and the name object.
-type eventNameRead struct{ objectType, schema, object string }
+// scheduled events of the Stream or the Queue, of the kind kind, with the
+// namespace schema and the name object.
+type eventNameRead struct {
+	kind           catalog.ObjectKind
+	schema, object string
+}
 
 // eventNameOf returns the source of the reads of the event names of the
-// Stream or the Queue, of the type objectType, whose name with its
-// namespace is name.
-func eventNameOf(objectType, name string) eventNameRead {
+// Stream or the Queue, of the kind kind, whose name with its namespace is
+// name.
+func eventNameOf(kind catalog.ObjectKind, name string) eventNameRead {
 	i := strings.LastIndexByte(name, '.')
-	return eventNameRead{objectType: objectType, schema: name[:max(i, 0)], object: name[i+1:]}
+	return eventNameRead{kind: kind, schema: name[:max(i, 0)], object: name[i+1:]}
 }
 
 func (r eventNameRead) ReadName() catalog.ReadName {
-	return catalog.ReadName{ObjectType: r.objectType, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
+	return catalog.ReadName{ObjectType: r.kind.ObjectType(), Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
 }
 
 // eventTenant returns the tenant of an event with the tenant ID tenant of
@@ -434,7 +437,7 @@ func KeyTenant(tn tenant.Key) keyspace.Tenant {
 // TruncateStream deletes the events of the tenant tn of the Stream id at the
 // commit of t, or its events with no tenant when tn is the zero Key.
 func (t *Tx) TruncateStream(id catalog.ObjectID, name string, tn tenant.Key) {
-	t.truncate(id, name, tn, catalog.ObjectStream)
+	t.truncate(id, name, tn, catalog.KindStream)
 }
 
 // TruncateQueue deletes the events of the tenant tn of the Queue id at the
@@ -442,13 +445,13 @@ func (t *Tx) TruncateStream(id catalog.ObjectID, name string, tn tenant.Key) {
 // TruncateStream does for a Stream: the events of a Queue are on the shards
 // as the events of a Stream are.
 func (t *Tx) TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key) {
-	t.truncate(id, name, tn, catalog.ObjectQueue)
+	t.truncate(id, name, tn, catalog.KindQueue)
 }
 
 // truncate deletes the events of the tenant tn of the Stream or the Queue
-// id, whose type is objectType, at the commit of t.
-func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, objectType string) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, tenant: tn, objectType: objectType})
+// id, of the kind kind, at the commit of t.
+func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, kind catalog.ObjectKind) {
+	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, tenant: tn, objectKind: kind})
 	if t.dlq.truncated == nil {
 		t.dlq.truncated = map[streamTenant]struct{}{}
 	}
@@ -541,13 +544,13 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 		op := &t.streamOps[i]
 		switch op.kind {
 		case opEmit:
-			l, err := t.eventDefAt(op, &op.event, limits, c, op.objectType, b)
+			l, err := t.eventDefAt(op, &op.event, limits, c, op.objectKind, b)
 			if err != nil {
 				return nil, err
 			}
 			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule, TickAtCommit: op.tickAtCommit})
 		case opEmitAsync:
-			if _, err := t.eventDefAt(op, &op.event, limits, c, op.objectType, b); err != nil {
+			if _, err := t.eventDefAt(op, &op.event, limits, c, op.objectKind, b); err != nil {
 				return nil, err
 			}
 			ops = append(ops, outboxEmit(op, version))
@@ -556,34 +559,34 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader, version logentry.LSN, 
 		case opSettle:
 			ops = append(ops, op.settle)
 		case opRedrive:
-			if err := dlqOwnerDef(c, catalog.ObjectID(op.redrive.Consumer), op.objectType, op.name); err != nil {
+			if err := objectExists(c, catalog.ObjectID(op.redrive.Consumer), op.objectKind, op.name); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.redrive)
 		case opDeleteDLQ:
-			if err := dlqOwnerDef(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectType, op.name); err != nil {
+			if err := objectExists(c, catalog.ObjectID(op.deleteDLQ.Consumer), op.objectKind, op.name); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.deleteDLQ)
 		case opInsertDLQ:
-			if err := dlqOwnerDef(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectType, op.name); err != nil {
+			if err := objectExists(c, catalog.ObjectID(op.insertDLQ.Consumer), op.objectKind, op.name); err != nil {
 				return nil, err
 			}
-			eventsType := catalog.ObjectStream
-			if op.objectType == catalog.ObjectQueue {
-				eventsType = catalog.ObjectQueue
+			eventsKind := catalog.KindStream
+			if op.objectKind == catalog.KindQueue {
+				eventsKind = catalog.KindQueue
 			}
-			if _, err := t.eventDefAt(op, &op.insertDLQ.Event, limits, c, eventsType, b); err != nil {
+			if _, err := t.eventDefAt(op, &op.insertDLQ.Event, limits, c, eventsKind, b); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.insertDLQ)
 		case opSeek:
-			if err := consumerDef(c, catalog.ObjectID(op.seek.Consumer), op.name); err != nil {
+			if err := objectExists(c, catalog.ObjectID(op.seek.Consumer), catalog.KindConsumer, op.name); err != nil {
 				return nil, err
 			}
 			ops = append(ops, op.seek)
 		case opTruncate:
-			if err := eventsExist(c, op.stream, op.objectType, op.name); err != nil {
+			if err := objectExists(c, op.stream, op.objectKind, op.name); err != nil {
 				return nil, err
 			}
 			ops = append(ops, commitrequest.StreamTruncate{Stream: op.stream, Tenant: KeyTenant(op.tenant)})
@@ -616,48 +619,53 @@ type eventDef struct {
 	same   map[catalog.Descriptor]bool
 }
 
-// eventLimits returns the definition of the Stream or the Queue id, of the
-// type objectType, whose name with its namespace is name, in the catalog c,
-// with the limits of its events as the Adjudicator takes them. An object
-// that a statement of the transaction used and that c does not have was
-// dropped after the snapshot: the drop wrote the definition, which the
-// transaction read, so the commit conflicts before it builds the operations
-// again. It fails with OBJECT_NOT_FOUND when c has no such object.
-func eventLimits(c catalog.Reader, id catalog.ObjectID, objectType, name string) (eventDef, error) {
+// eventLimits returns the definition of the Stream, the Queue, or the
+// Schedule id, of the kind kind, whose name with its namespace is name, in
+// the catalog c, with the limits of its events as the Adjudicator takes them.
+// An object that a statement of the transaction used and that c does not
+// have was dropped after the snapshot: the drop wrote the definition, which
+// the transaction read, so the commit conflicts before it builds the
+// operations again. It fails with OBJECT_NOT_FOUND when c has no such
+// object.
+func eventLimits(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind, name string) (eventDef, error) {
 	d, found, err := c.Descriptor(id)
 	if err != nil {
 		return eventDef{}, err
 	}
-	if found {
-		switch d := d.(type) {
-		case *catalog.Stream:
-			if objectType == catalog.ObjectStream {
-				return eventDef{def: d, events: &d.Schema, limits: streamLimits(d), same: map[catalog.Descriptor]bool{}}, nil
-			}
-		case *catalog.Queue:
-			if objectType == catalog.ObjectQueue {
-				return eventDef{def: d, events: &d.Schema, limits: queueLimits(d), same: map[catalog.Descriptor]bool{}}, nil
-			}
-		case *catalog.Schedule:
-			if objectType == catalog.ObjectSchedule {
-				return eventDef{def: d, events: d.Events(), limits: scheduleLimits(d), same: map[catalog.Descriptor]bool{}}, nil
-			}
-		}
+	if !found || d.Object().Kind != kind {
+		return eventDef{}, catalog.NotFound(kind.ObjectType(), name)
 	}
-	return eventDef{}, catalog.NotFound(objectType, name)
+	type limited struct {
+		events *catalog.EventSchema
+		limits commitrequest.StreamLimits
+	}
+	none := func() limited { return limited{} }
+	l := catalog.MatchDescriptor(d, catalog.DescriptorCases[limited]{
+		Namespace:   func(*catalog.Namespace) limited { return none() },
+		NominalType: func(*catalog.NominalType) limited { return none() },
+		Table:       func(*catalog.Table) limited { return none() },
+		Stream:      func(s *catalog.Stream) limited { return limited{&s.Schema, streamLimits(s)} },
+		Queue:       func(q *catalog.Queue) limited { return limited{&q.Schema, queueLimits(q)} },
+		Consumer:    func(*catalog.Consumer) limited { return none() },
+		Schedule:    func(s *catalog.Schedule) limited { return limited{s.Events(), scheduleLimits(s)} },
+	})
+	if l.events == nil {
+		return eventDef{}, catalog.NotFound(kind.ObjectType(), name)
+	}
+	return eventDef{def: d, events: l.events, limits: l.limits, same: map[catalog.Descriptor]bool{}}, nil
 }
 
 // eventDefAt returns the definition in the catalog c of the Stream or the
 // Queue of the events of op, an EMIT or an INSERT INTO dead_letters(),
-// whose type is objectType, and keeps it in limits for the later operations
+// of the kind kind, and keeps it in limits for the later operations
 // on the object. With b, it builds ev, the event of op, again with that
 // definition, as eventAgain says. Without b, the request that Request gives
 // built ev with c, and op keeps that definition when it has none.
-func (t *Tx) eventDefAt(op *streamOp, ev *logentry.StreamEvent, limits map[catalog.ObjectID]eventDef, c catalog.Reader, objectType string, b Builder) (eventDef, error) {
+func (t *Tx) eventDefAt(op *streamOp, ev *logentry.StreamEvent, limits map[catalog.ObjectID]eventDef, c catalog.Reader, kind catalog.ObjectKind, b Builder) (eventDef, error) {
 	l, ok := limits[op.stream]
 	if !ok {
 		var err error
-		if l, err = eventLimits(c, op.stream, objectType, op.name); err != nil {
+		if l, err = eventLimits(c, op.stream, kind, op.name); err != nil {
 			return eventDef{}, err
 		}
 		limits[op.stream] = l
@@ -683,7 +691,7 @@ func (t *Tx) eventDefAt(op *streamOp, ev *logentry.StreamEvent, limits map[catal
 // their limit: t then must not commit.
 func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Builder) error {
 	if op.def == nil {
-		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", strings.ToLower(op.objectType), op.name)
+		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", op.objectKind, op.name)
 	}
 	if _, ok := d.def.(*catalog.Schedule); ok {
 		// A tick has no column, so a change of the Schedule builds it the
@@ -702,18 +710,11 @@ func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Bu
 	if same {
 		return nil
 	}
-	old, ok := eventsOf(op.def)
+	old, ok := catalog.EventsOf(op.def)
 	if !ok {
-		return fmt.Errorf("build the event of the %s %s again: the definition that built it has the type %T", strings.ToLower(op.objectType), op.name, op.def)
+		return fmt.Errorf("build the event of the %s %s again: the definition that built it has the type %T", op.objectKind, op.name, op.def)
 	}
-	kind := catalog.KindStream
-	switch op.objectType {
-	case catalog.ObjectQueue:
-		kind = catalog.KindQueue
-	case catalog.ObjectConsumer:
-		kind = catalog.KindConsumer
-	}
-	e, err := b.Event(old, catalog.StreamRef{Kind: kind, ID: op.stream, Events: d.events, Name: op.name}, *ev)
+	e, err := b.Event(old, catalog.StreamRef{Kind: op.objectKind, ID: op.stream, Events: d.events, Name: op.name}, *ev)
 	if errors.Is(err, ErrNewRule) {
 		return DefinitionChanged{Read: t.definitionRead(op.stream, t.firstUse(op.stream))}
 	}
@@ -733,69 +734,19 @@ func (t *Tx) eventAgain(op *streamOp, ev *logentry.StreamEvent, d eventDef, b Bu
 	return nil
 }
 
-// eventsOf returns the definition of the events of d, a Stream or a Queue.
-// ok is false for another object.
-func eventsOf(d catalog.Descriptor) (events *catalog.EventSchema, ok bool) {
-	switch d := d.(type) {
-	case *catalog.Stream:
-		return &d.Schema, true
-	case *catalog.Queue:
-		return &d.Schema, true
-	}
-	return nil, false
-}
-
-// eventsExist checks that the catalog c has the Stream or the Queue id, of
-// the type objectType, whose name with its namespace is name, as streamDef
-// checks a Stream. It fails with OBJECT_NOT_FOUND when c has no such
-// object.
-func eventsExist(c catalog.Reader, id catalog.ObjectID, objectType, name string) error {
+// objectExists checks that the catalog c has the object id of the kind
+// kind, whose name with its namespace is name: a Stream, a Queue, a
+// Schedule, or a Consumer that an operation of the transaction writes. It
+// fails with OBJECT_NOT_FOUND when c has no such object.
+func objectExists(c catalog.Reader, id catalog.ObjectID, kind catalog.ObjectKind, name string) error {
 	d, found, err := c.Descriptor(id)
 	if err != nil {
 		return err
 	}
-	if found {
-		switch d.(type) {
-		case *catalog.Stream:
-			if objectType == catalog.ObjectStream {
-				return nil
-			}
-		case *catalog.Queue:
-			if objectType == catalog.ObjectQueue {
-				return nil
-			}
-		case *catalog.Schedule:
-			if objectType == catalog.ObjectSchedule {
-				return nil
-			}
-		}
-	}
-	return catalog.NotFound(objectType, name)
-}
-
-// consumerDef checks that the catalog c has the Consumer id, whose name with
-// its namespace is name, as streamDef checks a Stream. It fails with
-// OBJECT_NOT_FOUND when c has no such Consumer.
-func consumerDef(c catalog.Reader, id catalog.ObjectID, name string) error {
-	d, found, err := c.Descriptor(id)
-	if err != nil {
-		return err
-	}
-	if _, ok := d.(*catalog.Consumer); !found || !ok {
-		return catalog.NotFound(catalog.ObjectConsumer, name)
+	if !found || d.Object().Kind != kind {
+		return catalog.NotFound(kind.ObjectType(), name)
 	}
 	return nil
-}
-
-// dlqOwnerDef checks that the catalog c has the Consumer or the Queue id, of
-// the type objectType, whose name with its namespace is name, as consumerDef
-// checks a Consumer. It fails with OBJECT_NOT_FOUND when c has no such
-// object.
-func dlqOwnerDef(c catalog.Reader, id catalog.ObjectID, objectType, name string) error {
-	if objectType == catalog.ObjectConsumer {
-		return consumerDef(c, id, name)
-	}
-	return eventsExist(c, id, objectType, name)
 }
 
 // streamLimits returns the limits of the events of s, as the Adjudicator

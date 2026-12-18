@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -32,8 +33,10 @@ const testConsumer = 77
 
 func testConsumerDef() *catalog.Consumer {
 	return &catalog.Consumer{
-		ID: catalog.ObjectID(testConsumer), StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
-		AckWaitMicros: 1e6, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+		ID:                   catalog.ObjectID(testConsumer),
+		StartAt:              catalog.StartEarliest,
+		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: ids.DurationMicros(1e6), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 	}
 }
 
@@ -379,7 +382,7 @@ func TestTheChecksOfTheConsumersReportATenantOverMaxInflight(t *testing.T) {
 
 func TestTheChecksOfTheConsumersReportATenantThatTheDeliveriesPass(t *testing.T) {
 	h := newConsumerHistory(t)
-	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 100
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](100)
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("a", 4, ""), h.pending("b", 5, ""), h.pending("b", 6, ""))
 	for n := byte(1); n <= 3; n++ {
 		h.entry(-1, h.delPending("a", n), h.inflight("a", n, "", 1, uint64(10+n), h.now+1e6, false))
@@ -701,7 +704,7 @@ func TestTheChecksOfTheConsumersReportADeliveryRecordAfterTheACK(t *testing.T) {
 func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *testing.T) {
 	h := keepRules(t)
 	d := h.c.consumers.defs[testConsumer]
-	d.HasDeadLetterMaxAge, d.DeadLetterMaxAge = true, 1e6
+	d.DeadLetterMaxAge = opt.Some[ids.DurationMicros](1e6)
 	k, err := consumerkey.ConsumerDLQKey(testConsumer, tenantOfTest("a"), ids.EpochMicros(h.now), consumerEventID(2))
 	if err != nil {
 		t.Fatal(err)
@@ -787,7 +790,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatItsStreamDoesNotShow(t *testing
 // more after it.
 func TestTheChecksOfTheConsumersReportAnEntryThatDeliversToOneTenantOnly(t *testing.T) {
 	h := newConsumerHistory(t)
-	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](3)
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("a", 4, ""), h.pending("b", 5, ""), h.pending("b", 6, ""))
 	var muts []logentry.Mutation
 	for n := byte(1); n <= 3; n++ {
@@ -800,7 +803,7 @@ func TestTheChecksOfTheConsumersReportAnEntryThatDeliversToOneTenantOnly(t *test
 // An entry whose deliveries can alternate between two tenants keeps EV-8.
 func TestTheChecksOfTheConsumersTakeAnEntryWhoseDeliveriesCanAlternate(t *testing.T) {
 	h := newConsumerHistory(t)
-	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](3)
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""), h.pending("b", 5, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false),
 		h.delPending("b", 5), h.inflight("b", 5, "", 1, 15, h.now+1e6, false))
@@ -851,7 +854,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *te
 func TestTheScenesOfTheConsumersCountAKillWhileADeliveryIsInProcess(t *testing.T) {
 	batch := history.Op{ID: 0, Request: &history.Request{Method: history.MethodExecuteTx, Steps: []history.Step{{SQL: "SELECT 1"}}}, Outcome: history.OK}
 	h := newConsumerHistory(t, batch)
-	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+	h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](3)
 	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""), h.pending("a", 3, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 13, h.now+5e6, false))
@@ -1513,7 +1516,7 @@ func TestTheChecksOfTheConsumersKeepASeekOfNoTenantAcrossAnEntryOfAnotherShard(t
 func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting(t *testing.T) {
 	for _, backfill := range []bool{true, false} {
 		h := newConsumerHistory(t)
-		h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 3
+		h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](3)
 		k, err := consumerkey.ConsumerTenantStatsKey(testConsumer, tenantOfTest("b"))
 		if err != nil {
 			t.Fatal(err)
@@ -1541,8 +1544,13 @@ func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting
 // events of no tenant.
 func (h *consumerHistory) asQueue(size, perTenant, max uint64) {
 	q := &catalog.Queue{
-		ID: catalog.ObjectID(testConsumer), HasMaxSize: size > 0, MaxSizeBytes: size, HasMaxSizePerTenant: perTenant > 0, MaxSizePerTenantBytes: perTenant,
-		MaxInflightPerTenant: 2, MaxInflight: max, AckWaitMicros: 1e6, MaxDeliver: 3, MaxDefer: 2,
+		ID:                    catalog.ObjectID(testConsumer),
+		HasMaxSize:            size > 0,
+		MaxSizeBytes:          size,
+		HasMaxSizePerTenant:   perTenant > 0,
+		MaxSizePerTenantBytes: perTenant,
+		DeliveryPolicy:        catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](max), AckWait: ids.DurationMicros(1e6), MaxDeliver: 3, MaxDefer: 2},
+		TenantDeliveryLimits:  catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 	}
 	h.c.consumers.queues[testConsumer], h.c.consumers.defs[testConsumer] = q, queueAsConsumer(q)
 }
@@ -1647,9 +1655,13 @@ func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.c.streams.tables["ev_test"] = sqlmodel.EventTable(1, catalog.EventSchema{Columns: []catalog.Column{
-			{ID: 1, Name: "g", Type: g}, {ID: 2, Name: "type", Type: types.Of(types.String)}, {ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
-		}})
+		h.c.streams.tables["ev_test"] = sqlmodel.EventTable(1, catalog.EventSchema{
+			ColumnSchema: catalog.ColumnSchema{
+				Columns: []catalog.Column{
+					{ID: 1, Name: "g", Type: g}, {ID: 2, Name: "type", Type: types.Of(types.String)}, {ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
+				},
+			},
+		})
 		ConsumerSpecs = append(ConsumerSpecs, ConsumerSpec{Name: "c_test", Stream: "ev_test"})
 		t.Cleanup(func() { ConsumerSpecs = ConsumerSpecs[:len(ConsumerSpecs)-1] })
 		h.streamEvent("a", 1, "")
@@ -1699,7 +1711,7 @@ func TestTheChecksOfTheConsumersReportABackoffOutOfItsBounds(t *testing.T) {
 	for _, wait := range []int64{5e3, 1e3, 30e3} {
 		h := newConsumerHistory(t)
 		d := testConsumerDef()
-		d.RetryDelayMinMicros, d.RetryDelayMaxMicros = 5e3, 20e3
+		d.RetryDelayMin, d.RetryDelayMax = 5e3, 20e3
 		h.c.consumers.defs[testConsumer] = d
 		h.entry(-1, h.pending("a", 1, ""))
 		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
@@ -2045,7 +2057,7 @@ func TestTheChecksOfTheConsumersTakeTheTenantLimitOfTheDLQ(t *testing.T) {
 	for _, size := range []uint32{1048500, 100} {
 		h := newConsumerHistory(t)
 		d := h.c.consumers.defs[testConsumer]
-		d.DeadLetterMaxSize, d.HasDeadLetterMaxSizePerTenant, d.DeadLetterMaxSizePerTenant = 4<<20, true, 1<<20
+		d.DeadLetterMaxSize, d.DeadLetterMaxSizePerTenant = opt.Some[uint64](4<<20), opt.Some[uint64](1<<20)
 		dead := h.termed(1, size)
 		if d, ok := deliveryOf(h.receiptOf("a", 2, 12)); ok {
 			h.c.consumers.settles[d] = append(h.c.consumers.settles[d], &settleAct{action: history.SettleTerm, ev: d.ev, token: d.token})
@@ -2065,7 +2077,7 @@ func TestTheChecksOfTheConsumersTakeTheTenantLimitOfTheDLQ(t *testing.T) {
 	for _, converging := range []bool{false, true} {
 		h := newConsumerHistory(t)
 		d := h.c.consumers.defs[testConsumer]
-		d.DeadLetterMaxSize, d.HasDeadLetterMaxSizePerTenant, d.DeadLetterMaxSizePerTenant = 4<<20, true, 1<<20
+		d.DeadLetterMaxSize, d.DeadLetterMaxSizePerTenant = opt.Some[uint64](4<<20), opt.Some[uint64](1<<20)
 		if converging {
 			meta := consumerkey.EncodeConsumerShardMeta(consumerkey.ConsumerShardMeta{ConvergedPerTenantBytes: 2 << 20})
 			h.entry(-1, logentry.TablePut{Key: consumerkey.ConsumerShardMetaKey(testConsumer), Value: meta})
@@ -2088,7 +2100,7 @@ func TestTheChecksOfTheConsumersTakeTheTenantLimitOfTheDLQ(t *testing.T) {
 func TestTheChecksOfTheConsumersTakeAnUnfairConsumerOfAStreamOfOneTenant(t *testing.T) {
 	for _, one := range []string{"", "a"} {
 		h := newConsumerHistory(t)
-		h.c.consumers.defs[testConsumer].MaxInflightPerTenant = 100
+		h.c.consumers.defs[testConsumer].MaxInflightPerTenant = opt.Some[uint64](100)
 		h.c.consumes = append(h.c.consumes, history.ConsumeRecord{Kind: history.ConsumeDelivery, Consumer: "c_test", OneTenant: one, Delivery: &history.DeliveryRecord{
 			Receipt: h.receiptOf("a", 1, 11), EventID: EventIDText(consumerEventID(1)), Seq: 1, Type: "t", Tenant: "a", DeliverCount: 1, AckWaitMicros: 1e6, Tag: "e1.0",
 		}})

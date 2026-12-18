@@ -371,7 +371,7 @@ type deadLetterReader struct {
 // newDeadLetterReader returns the reader of the keys of the index index of
 // the DLQ of d for the tenant kt.
 func newDeadLetterReader(tx StreamReader, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, index DeadLetterIndex) *deadLetterReader {
-	return &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.Stream), consumer: uint64(d.ID), tenant: kt, index: index, cols: d.Events.Columns, ticks: d.Kind == catalog.KindSchedule}
+	return &deadLetterReader{tx: tx, acct: acct, stream: logentry.StreamID(d.EventsObjectID), consumer: uint64(d.ID), tenant: kt, index: index, cols: d.Events.Columns, ticks: d.Kind == catalog.KindSchedule}
 }
 
 // size reads the event of the key key of the index of r, whose value is

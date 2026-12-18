@@ -20,11 +20,7 @@ type Setting struct {
 // so that the binder refuses those that the events do not have with their
 // reason.
 type EventDef struct {
-	Columns     []*ColumnDef
-	Constraints []*Constraint
-	Indexes     []*IndexDef
-	Links       []*LinkDef
-	InTupleTTLs []Expr
+	SchemaElements
 	// TenantKey is the column of TENANT KEY (<column>) after the elements,
 	// or nil.
 	TenantKey *Ident
@@ -54,9 +50,9 @@ type AlterEvents struct {
 	At       int
 	Name     *ObjectName
 	Settings []*Setting
-	// Alter holds a column, constraint, rename, or other table-style action
-	// when Settings is nil.
-	Alter *AlterTable
+	// Alter holds a column, constraint, rename, or other action of the
+	// form of an action of ALTER TABLE when Settings is nil.
+	Alter *SchemaAlteration
 }
 
 // AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
@@ -254,13 +250,7 @@ func (p *parser) ifNotExists() bool {
 // TENANT KEY is the only scope: SHARED is no part of the statement.
 func (p *parser) eventDef(d *EventDef) {
 	if p.peek().kind == tLParen {
-		elems := &CreateTable{}
-		p.tableElements(elems)
-		d.Columns = elems.Columns
-		d.Constraints = elems.Constraints
-		d.Indexes = elems.Indexes
-		d.Links = elems.Links
-		d.InTupleTTLs = elems.InTupleTTLs
+		p.tableElements(&d.SchemaElements)
 		_, _, d.TenantKey = p.parseTrailingScope(false)
 	}
 	if p.acceptKeyword("WITH") {
@@ -292,7 +282,7 @@ func (p *parser) alterEvents(object, want string) AlterEvents {
 		a.Settings = p.settings()
 		return a
 	}
-	act := &AlterTable{At: a.At, Name: a.Name}
+	act := &SchemaAlteration{}
 	p.alterAction(act, want)
 	a.Alter = act
 	return a

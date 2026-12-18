@@ -147,22 +147,15 @@ func TestEncodeDescriptorRefusesADefinitionThatABuildCannotUse(t *testing.T) {
 		}
 	}
 	for name, d := range map[string]Descriptor{
-		"nil":                          nil,
-		"a namespace with the ID 0":    &Namespace{},
-		"a table with no column":       NewTable(5),
-		"a descriptor of another type": otherDescriptor{},
+		"nil":                       nil,
+		"a namespace with the ID 0": &Namespace{},
+		"a table with no column":    NewTable(5),
 	} {
 		if _, err := EncodeDescriptor(d); err == nil {
 			t.Errorf("%s: no error", name)
 		}
 	}
 }
-
-// otherDescriptor is a Descriptor that is neither a *Namespace nor a *Table.
-type otherDescriptor struct{}
-
-func (otherDescriptor) Object() NameTarget { return NameTarget{Kind: KindTable, ID: 5} }
-func (otherDescriptor) validate() error    { return nil }
 
 func TestDecodeDescriptorRefusesAValueThatIsNoDefinitionThatABuildCanUse(t *testing.T) {
 	values := map[string][]byte{
@@ -423,6 +416,61 @@ func TestDecodeDescriptorRefusesATypeThatIsNoTypeOfTheDB(t *testing.T) {
 		}
 		if e, ok := errors.AsType[*dberr.Error](err); ok {
 			t.Errorf("%s: DecodeDescriptor fails with the reason %v, want an error without a reason", name, e.Reason())
+		}
+	}
+}
+
+// EventsOf gives the events of a Stream and of a Queue alone, and
+// ColumnSchemaOf the columns of a table, a Stream, and a Queue alone: the
+// ColumnSchema that each embeds.
+func TestTheColumnsOfEachKindOfDefinition(t *testing.T) {
+	tbl := accounts(t, 3)
+	s, q := NewStream(4), newQueue(5)
+	for _, c := range []struct {
+		d          Descriptor
+		events     *EventSchema
+		columns    *ColumnSchema
+		hasColumns bool
+	}{
+		{&Namespace{ID: 1}, nil, nil, false},
+		{&NominalType{ID: 2}, nil, nil, false},
+		{tbl, nil, &tbl.ColumnSchema, true},
+		{s, &s.Schema, &s.Schema.ColumnSchema, true},
+		{q, &q.Schema, &q.Schema.ColumnSchema, true},
+		{newConsumer(6), nil, nil, false},
+		{newSchedule(7), nil, nil, false},
+	} {
+		e, ok := EventsOf(c.d)
+		if e != c.events || ok != (c.events != nil) {
+			t.Errorf("EventsOf(the %s) = %p, %v, want %p", c.d.Object().Kind, e, ok, c.events)
+		}
+		cs, ok := ColumnSchemaOf(c.d)
+		if cs != c.columns || ok != c.hasColumns {
+			t.Errorf("ColumnSchemaOf(the %s) = %p, %v, want %p", c.d.Object().Kind, cs, ok, c.columns)
+		}
+	}
+}
+
+// TenantSpec gives the column and the tenant type of TENANT KEY, and false
+// without TENANT KEY.
+func TestTheTenantKeyOfAColumnSchema(t *testing.T) {
+	tbl := withTenant(accounts(t, 3), 1, 40)
+	if spec, has := tbl.TenantSpec(); !has || spec != (TenantKeySpec{Column: 1, Type: 40}) || !tbl.HasTenant() {
+		t.Errorf("TenantSpec() = %+v, %v, want the column 1 of the tenant type 40", spec, has)
+	}
+	if spec, has := accounts(t, 4).TenantSpec(); has || accounts(t, 4).HasTenant() {
+		t.Errorf("TenantSpec() of a table without TENANT KEY = %+v, true", spec)
+	}
+}
+
+// Each kind of object has the type that an error and EXPLAIN name it by.
+func TestTheObjectTypeOfEachKind(t *testing.T) {
+	for k, want := range map[ObjectKind]string{
+		KindNamespace: ObjectSchema, KindTable: ObjectTable, KindStream: ObjectStream, KindConsumer: ObjectConsumer,
+		KindType: ObjectNominalType, KindQueue: ObjectQueue, KindSchedule: ObjectSchedule,
+	} {
+		if got := k.ObjectType(); got != want {
+			t.Errorf("%s.ObjectType() = %q, want %q", k, got, want)
 		}
 	}
 }

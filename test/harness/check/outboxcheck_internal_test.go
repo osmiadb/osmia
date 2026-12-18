@@ -853,7 +853,7 @@ func TestTheChecksPredictTheFailuresOfEmitAsync(t *testing.T) {
 	c := goodStreamHistory(t).checker()
 	tenantType := types.NominalOf(types.NominalTarget{ID: sqlmodel.TenantType, Schema: catalog.PublicName, Name: sqlmodel.TenantTypeName, IsTenant: true}, types.Of(types.String))
 	cols := append([]catalog.Column{{ID: 9, Name: "g", Type: tenantType}}, eventDecodeColumns...)
-	c.streams.tables["ten_ev"] = sqlmodel.EventTable(77, catalog.EventSchema{Columns: cols, MaxColumnID: 9, TenantColumn: 9, TenantType: catalog.ObjectID(sqlmodel.TenantType)})
+	c.streams.tables["ten_ev"] = sqlmodel.EventTable(77, catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: cols, MaxColumnID: 9, TenantColumn: 9, TenantType: ids.TenantTypeID(sqlmodel.TenantType)}})
 	for _, f := range []struct {
 		sql  string
 		want sqlmodel.Failures

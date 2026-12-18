@@ -41,13 +41,13 @@ func (r *exprRule) columnNames(parts []*syntax.Ident, x *Expr) {
 		return
 	}
 	last := len(parts) - 1
-	r.names(parts[last], nameUse{table: r.table.ID, column: r.table.Columns[x.Slot].ID})
+	r.names(parts[last], nameUse{table: r.def.objectID(), column: r.def.columns().Columns[x.Slot].ID})
 	if last > 0 {
-		r.names(parts[last-1], nameUse{table: r.table.ID})
+		r.names(parts[last-1], nameUse{table: r.def.objectID()})
 	}
 }
 
-// keptText is an expression of the definition of a table that reads names:
+// keptText is an expression of a definition that reads names:
 // the expression of the generated column at the position col, or else the
 // condition of the CHECK constraint at the position check.
 type keptText struct {
@@ -55,7 +55,7 @@ type keptText struct {
 }
 
 // sql returns the text of k in the definition def.
-func (k keptText) sql(def *catalog.Table) string {
+func (k keptText) sql(def *catalog.ColumnSchema) string {
 	if k.check >= 0 {
 		return def.Checks[k.check].Condition.SQL
 	}
@@ -65,7 +65,7 @@ func (k keptText) sql(def *catalog.Table) string {
 // set writes text as the text of k in the definition def. The definition
 // shares the expressions with the catalog, so set gives the column a new
 // one.
-func (k keptText) set(def *catalog.Table, text string) {
+func (k keptText) set(def *catalog.ColumnSchema, text string) {
 	if k.check >= 0 {
 		def.Checks[k.check].Condition = catalog.Expression{SQL: text}
 		return
@@ -79,25 +79,25 @@ type namedAt struct {
 	use nameUse
 }
 
-// keptNames binds each expression of the definition def that reads names,
+// keptNames binds each expression of the definition d that reads names,
 // and calls f with the expression and the names in its text that name a
-// table or a column. full is the name of def with its namespace. b reads
-// the targets of the links of def through Uses. The table keeps the texts,
+// table or a column. full is the name of d with its namespace. b reads the
+// targets of the links of d through Uses. The definition keeps the texts,
 // so a text that does not parse is a defect, which fails with INTERNAL; a
 // text that does not bind fails with the error of the bind.
-func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, names []namedAt) error) error {
-	short := full[strings.LastIndexByte(full, '.')+1:]
+func (b *binder) keptNames(d schemaDef, full string, f func(k keptText, names []namedAt) error) error {
 	var names []namedAt
 	record := func(n *syntax.Ident, use nameUse) { names = append(names, namedAt{n: n, use: use}) }
+	def := d.columns()
 	for i, c := range def.Columns {
 		if c.Generated == nil {
 			continue
 		}
-		e, err := parseKept(def, c.Generated.SQL)
+		e, err := parseKept(d, c.Generated.SQL)
 		if err != nil {
 			return err
 		}
-		rule := generatedRule(def, c)
+		rule := generatedRule(d, c)
 		rule.names, names = record, nil
 		cb := &binder{catalog: b.catalog, scope: b.scope}
 		if _, err := cb.kept(rule, full, func(sc *scope) (*Expr, error) { return cb.assigned(e, c, sc) }); err != nil {
@@ -107,15 +107,14 @@ func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, n
 			return err
 		}
 	}
-	t := Table{TableRef: catalog.TableRef{Def: def, Name: full}, Schema: strings.TrimSuffix(full, "."+short), Object: short, As: short}
 	for i, c := range def.Checks {
-		e, err := parseKept(def, c.Condition.SQL)
+		e, err := parseKept(d, c.Condition.SQL)
 		if err != nil {
 			return err
 		}
 		names = nil
-		cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", table: def, deterministic: true, names: record}}
-		if _, err := cb.condition(e, tableScope(t, nil), "CHECK"); err != nil {
+		cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", def: d, deterministic: true, names: record}}
+		if _, err := cb.condition(e, checkScope(d, full, nil), "CHECK"); err != nil {
 			return err
 		}
 		if err := f(keptText{col: -1, check: i}, names); err != nil {
@@ -125,12 +124,12 @@ func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, n
 	return nil
 }
 
-// parseKept parses sql, the text of an expression that the definition def
+// parseKept parses sql, the text of an expression that the definition d
 // keeps.
-func parseKept(def *catalog.Table, sql string) (syntax.Expr, error) {
+func parseKept(d schemaDef, sql string) (syntax.Expr, error) {
 	e, perr := syntax.ParseExpression(sql)
 	if perr != nil {
-		return nil, dberr.Internal(fmt.Errorf("the table %d keeps an expression that does not parse: %w", def.ID, perr))
+		return nil, dberr.Internal(fmt.Errorf("the object %d keeps an expression that does not parse: %w", d.objectID(), perr))
 	}
 	return e, nil
 }
@@ -192,43 +191,43 @@ func quoteName(name string) string {
 	return name
 }
 
-// changedTables is a catalog that gives the definitions defs, which a
+// changedObjects is a catalog that gives the definitions defs, which a
 // statement changes, in place of the ones of base.
-type changedTables struct {
+type changedObjects struct {
 	base catalog.Reader
-	defs []*catalog.Table
+	defs []catalog.Descriptor
 }
 
-func (c changedTables) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+func (c changedObjects) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
 	return c.base.Name(ns, name)
 }
 
-func (c changedTables) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if i := slices.IndexFunc(c.defs, func(d *catalog.Table) bool { return d.ID == id }); i >= 0 {
+func (c changedObjects) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	if i := slices.IndexFunc(c.defs, func(d catalog.Descriptor) bool { return d.Object().ID == id }); i >= 0 {
 		return c.defs[i], true, nil
 	}
 	return c.base.Descriptor(id)
 }
 
 // checkKept binds the expressions that read names of the definitions that
-// the statement a changes, after the change: the expressions of the table,
-// whose name with its namespace is full after the change, and of each
-// table of a.Peers. The paths of the expressions read the definitions
+// the statement a changes, after the change: the expressions of the object
+// of a, whose name with its namespace is full after the change, and of each
+// table of a.peers. The paths of the expressions read the definitions
 // after the change. An expression that no longer binds fails with the
 // error of the bind, such as a name that now names both the table and a
 // column.
-func (b *binder) checkKept(a *AlterTable, full string) error {
-	defs := []*catalog.Table{a.Def}
-	for _, p := range a.Peers {
+func (b *binder) checkKept(a *alteration, full string) error {
+	defs := []catalog.Descriptor{a.object}
+	for _, p := range a.peers {
 		defs = append(defs, p.Def)
 	}
-	cb := &binder{catalog: Catalog{Uses: changedTables{base: b.catalog.Uses, defs: defs}, Reads: b.catalog.Reads, Snapshot: b.catalog.Snapshot}, scope: b.scope}
+	cb := &binder{catalog: Catalog{Uses: changedObjects{base: b.catalog.Uses, defs: defs}, Reads: b.catalog.Reads, Snapshot: b.catalog.Snapshot}, scope: b.scope}
 	none := func(keptText, []namedAt) error { return nil }
-	if err := cb.keptNames(a.Def, full, none); err != nil {
+	if err := cb.keptNames(a.def, full, none); err != nil {
 		return err
 	}
-	for _, p := range a.Peers {
-		if err := cb.keptNames(p.Def, p.Name, none); err != nil {
+	for _, p := range a.peers {
+		if err := cb.keptNames(tableDef{p.Def}, p.Name, none); err != nil {
 			return err
 		}
 	}

@@ -70,17 +70,19 @@ func composite(t testing.TB, id catalog.ObjectID) Table {
 func gaps(id catalog.ObjectID) Table {
 	return Table{TableRef: catalog.TableRef{Name: "public.gaps", Def: &catalog.Table{
 		ID: id,
-		Columns: []catalog.Column{
-			{ID: 7, Name: "c7", Type: nullInt64},
-			{ID: 2, Name: "c2", Type: stringType},
-			{ID: 9, Name: "c9", Type: int64Type},
-			{ID: 4, Name: "c4", Type: boolType},
+		ColumnSchema: catalog.ColumnSchema{
+			Columns: []catalog.Column{
+				{ID: 7, Name: "c7", Type: nullInt64},
+				{ID: 2, Name: "c2", Type: stringType},
+				{ID: 9, Name: "c9", Type: int64Type},
+				{ID: 4, Name: "c4", Type: boolType},
+			},
+			MaxColumnID:     11,
+			MaxConstraintID: 5,
 		},
-		PrimaryKey:      catalog.PrimaryKey{ID: 4, Name: "gaps_pk", Columns: []catalog.ColumnID{9, 2}},
-		KeyVersion:      catalog.KeyVersion1,
-		MaxColumnID:     11,
-		MaxIndexID:      3,
-		MaxConstraintID: 5,
+		PrimaryKey: catalog.PrimaryKey{ID: 4, Name: "gaps_pk", Columns: []catalog.ColumnID{9, 2}},
+		KeyVersion: catalog.KeyVersion1,
+		MaxIndexID: 3,
 	}}}
 }
 

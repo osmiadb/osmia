@@ -99,7 +99,7 @@ func (h *schedHist) commitDef(at time.Time, d catalog.Schedule, st *streamkey.Sc
 // create creates the Schedule at the time at.
 func (h *schedHist) create(at time.Time) {
 	d := h.def
-	d.AnchorMicros = at.UnixMicro()
+	d.Anchor = catalog.StampAt(ids.EpochMicrosOf(at))
 	h.commitDef(at, d, nil)
 }
 
@@ -235,7 +235,7 @@ func (h *schedHist) ends() {
 // resume resumes the Schedule at the time at, with the anchor anchor.
 func (h *schedHist) resume(at, anchor time.Time) {
 	d := h.def
-	d.Paused, d.PausedAtMicros, d.AnchorMicros = false, 0, anchor.UnixMicro()
+	d.Paused, d.PausedAtMicros, d.Anchor = false, 0, catalog.StampAt(ids.EpochMicrosOf(anchor))
 	h.commitDef(at, d, nil)
 }
 

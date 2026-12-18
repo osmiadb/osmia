@@ -64,6 +64,28 @@ func (k ObjectKind) String() string {
 	return fmt.Sprintf("ObjectKind(%d)", uint8(k))
 }
 
+// ObjectType returns the type of an object of the kind k, as an error and
+// EXPLAIN name it, one of the Object constants, such as ObjectTable.
+func (k ObjectKind) ObjectType() string {
+	switch k {
+	case KindNamespace:
+		return ObjectSchema
+	case KindTable:
+		return ObjectTable
+	case KindStream:
+		return ObjectStream
+	case KindConsumer:
+		return ObjectConsumer
+	case KindType:
+		return ObjectNominalType
+	case KindQueue:
+		return ObjectQueue
+	case KindSchedule:
+		return ObjectSchedule
+	}
+	return k.String()
+}
+
 // DescriptorKey returns the descriptor key of the object id.
 func DescriptorKey(id ObjectID) []byte { return keyspace.DescriptorKey(id) }
 

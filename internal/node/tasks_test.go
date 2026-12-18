@@ -204,7 +204,7 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 				def := testStream()
 				def.ID = createStream(t, n, "jobs", *def)
 				c := consumerDef()
-				c.AckWaitMicros, c.MaxDeliver = 1_000_000, 1
+				c.AckWait, c.MaxDeliver = 1_000_000, 1
 				id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 				emitEvents(t, n, def.ID, *def, "", 1)
 				return func() { deliverOne(t, n, def.ID, id) }, func() bool { return deadLetters(t, n, id) == 1 }

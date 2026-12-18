@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -44,9 +45,10 @@ func createQueue(t *testing.T, n *Node, name string, q catalog.Queue) catalog.Ob
 // testQueueDef returns a global Queue with a max_size of 1 MiB.
 func testQueueDef() catalog.Queue {
 	return catalog.Queue{
-		Schema:     withPayload(catalog.EventSchema{}),
-		HasMaxSize: true, MaxSizeBytes: catalog.StreamMaxSizeMinBytes, MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20,
-		MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		Schema:         withPayload(catalog.EventSchema{}),
+		HasMaxSize:     true,
+		MaxSizeBytes:   catalog.StreamMaxSizeMinBytes,
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 	}
 }
 

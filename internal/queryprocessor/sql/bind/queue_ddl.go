@@ -77,7 +77,7 @@ func (b *binder) bindCreateQueue(s *syntax.CreateQueue) (Statement, error) {
 		return nothingOr(n, err)
 	}
 	def := &catalog.Queue{}
-	if def.Schema, err = b.eventSchema(&s.EventDef, s.Name, n.full, catalog.KindQueue); err != nil {
+	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindQueue); err != nil {
 		return nil, err
 	}
 	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
@@ -97,17 +97,12 @@ func setQueue(def *catalog.Queue, values map[string]ddlsettings.Value) error {
 		case "max_size_per_tenant":
 			def.HasMaxSizePerTenant, def.MaxSizePerTenantBytes = !v.Null, v.Size
 		default:
-			if !(deliveryFields{
-				maxInflightPerTenant: &def.MaxInflightPerTenant, maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
-				maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
-				hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
-				hasDLQTenantSize: &def.HasDeadLetterMaxSizePerTenant, dlqTenantSize: &def.DeadLetterMaxSizePerTenant,
-			}).set(name, v) {
+			if !setDelivery(&def.DeliveryPolicy, name, v) && !setTenantDelivery(&def.TenantDeliveryLimits, name, v) {
 				return fmt.Errorf("the settings of a queue have the setting %q, which a queue does not have", name)
 			}
 		}
 	}
-	return ddlsettings.CheckRetryDelays(def.RetryDelayMinMicros, def.RetryDelayMaxMicros)
+	return ddlsettings.CheckRetryDelays(def.RetryDelayMin, def.RetryDelayMax)
 }
 
 // bindAlterQueue binds ALTER QUEUE <queue> SET (<setting> = <value>, ...)

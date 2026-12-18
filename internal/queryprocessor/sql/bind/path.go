@@ -1291,8 +1291,10 @@ func (b *binder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, 
 
 // linkDefinition returns the definition of the target table id of a LINK.
 func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
-	if b.rule != nil && b.rule.table.ID == id {
-		return b.rule.table, nil
+	if b.rule != nil {
+		if t, ok := b.rule.def.table(); ok && t.ID == id {
+			return t, nil
+		}
 	}
 	d, found, err := b.catalog.Uses.Descriptor(id)
 	if err != nil {

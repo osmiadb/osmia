@@ -35,7 +35,7 @@ func sameName(a, b *syntax.ObjectName) bool {
 func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	counts := map[uint64]int{}
 	for _, ld := range s.Links {
-		if err := b.addTableLink(t, ld, s, full, counts, nil); err != nil {
+		if err := b.addTableLink(tableDef{t}, ld, s, full, counts, nil); err != nil {
 			return err
 		}
 	}
@@ -73,9 +73,9 @@ func checkLinkIndexes(t *catalog.Table, l catalog.Link, full string) error {
 	return nil
 }
 
-// scopeWords returns the words that name the scope of t in an error.
-func scopeWords(t *catalog.Table) string {
-	switch t.Scope() {
+// scopeWords returns the words that name the scope s in an error.
+func scopeWords(s catalog.TableScope) string {
+	switch s {
 	case catalog.ScopeTenant:
 		return "a TENANT KEY table"
 	case catalog.ScopeShared:
@@ -86,16 +86,19 @@ func scopeWords(t *catalog.Table) string {
 }
 
 // linkScopeAllowed reports whether a LINK, ENFORCED or not, can point from
-// the table child to the table target. Both links can join tables of one
-// scope (tenant tables of one tenant type), and a table without TENANT KEY
-// and SHARED to a SHARED table: these tables are written in one shard. A
-// default LINK can also point from a tenant table to a SHARED table, which
-// every tenant reads; an ENFORCED one cannot, because the removal of a
-// SHARED row would need to check every tenant.
-func linkScopeAllowed(child, target *catalog.Table, enforced bool) bool {
-	switch cs, ts := child.Scope(), target.Scope(); {
+// child, a table or the events of a Stream or a Queue, to the table target.
+// Both links can join tables of one scope (tenant tables of one tenant
+// type), and a table without TENANT KEY and SHARED to a SHARED table: these
+// tables are written in one shard. A default LINK can also point from a
+// tenant table to a SHARED table, which every tenant reads; an ENFORCED one
+// cannot, because the removal of a SHARED row would need to check every
+// tenant. Events with TENANT KEY have the scope of a tenant table, and
+// events without it the scope of a table with neither TENANT KEY nor
+// SHARED.
+func linkScopeAllowed(child schemaDef, target *catalog.Table, enforced bool) bool {
+	switch cs, ts := scopeOf(child), target.Scope(); {
 	case cs == catalog.ScopeTenant && ts == catalog.ScopeTenant:
-		return child.TenantType == target.TenantType
+		return child.columns().TenantType == target.TenantType
 	case cs == ts:
 		return true
 	case ts == catalog.ScopeShared:
@@ -104,37 +107,40 @@ func linkScopeAllowed(child, target *catalog.Table, enforced bool) bool {
 	return false
 }
 
-// addTableLink binds a table-level LINK <name> (<col>, ...) TO <table>
-// [(<col>, ...)] [ENFORCED] into t for either CREATE TABLE (a == nil, s !=
-// nil) or ALTER TABLE ADD LINK (a != nil, s == nil). It validates identifier
+// addTableLink binds a LINK <name> (<col>, ...) TO <table> [(<col>, ...)]
+// [ENFORCED] into d for either CREATE TABLE (a == nil, s != nil), CREATE
+// STREAM and CREATE QUEUE (a == nil, s == nil), or ALTER TABLE, ALTER
+// STREAM, and ALTER QUEUE ADD LINK (a != nil, s == nil). It validates identifier
 // uniqueness against columns and other links, the scopes of the two tables,
 // constituent column distinctness and non-generated status, the key of the
 // target that the link names (linkTargetKey), the cycle freedom of ENFORCED links
 // without a Nullable column, and per-table and incoming link limits. ALTER
 // TABLE also checks the indexes of an ENFORCED link, which CREATE TABLE checks
 // after its INDEX elements.
-func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *AlterTable) error {
+func (b *binder) addTableLink(d schemaDef, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *alteration) error {
+	t, isTable := d.table()
+	cs := d.columns()
 	name := ld.Name.Name
 	if err := types.CheckName("link", name); err != nil {
 		return err
 	}
-	if _, dup := t.ColumnIndexByName(name); dup {
+	if _, dup := cs.ColumnIndexByName(name); dup {
 		//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, name),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full+"."+name))
 	}
-	if t.HasLink(name) {
+	if cs.HasLink(name) {
 		//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, name),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full+"."+name))
 	}
-	if len(t.Links)+1 > maxLinksPerTable {
+	if len(cs.Links)+1 > maxLinksPerTable {
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links, more than the limit of %d links of a table", full, len(t.Links)+1, maxLinksPerTable))
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links, more than the limit of %d links of a table", full, len(cs.Links)+1, maxLinksPerTable))
 	}
 	var targetDef *catalog.Table
 	var targetSchema, targetName, targetFull string
@@ -151,22 +157,22 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		}
 		targetName = ld.Target.Name.Name
 		targetFull = targetSchema + "." + targetName
-		if a != nil && targetDef.ID == t.ID {
+		if a != nil && isTable && targetDef.ID == t.ID {
 			self = true
 			targetDef = t
 		}
 	}
-	if !self && !linkScopeAllowed(t, targetDef, ld.Enforced) {
+	if !self && !linkScopeAllowed(d, targetDef, ld.Enforced) {
 		kind := "a LINK"
 		if ld.Enforced {
 			kind = "an ENFORCED link"
 		}
-		what := scopeWords(targetDef)
-		if t.Scope() == catalog.ScopeTenant && targetDef.Scope() == catalog.ScopeTenant {
+		what := scopeWords(targetDef.Scope())
+		if scopeOf(d) == catalog.ScopeTenant && targetDef.Scope() == catalog.ScopeTenant {
 			what = "a TENANT KEY table of another tenant type"
 		}
 		//msgcheck:allow the message holds the names of a link and tables, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to the table %s; %s cannot point from %s to %s", name, full, targetFull, kind, scopeWords(t), what))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to the table %s; %s cannot point from %s to %s", name, full, targetFull, kind, scopeWords(scopeOf(d)), what))
 	}
 	if len(ld.Columns) == 0 {
 		//msgcheck:allow the names of a link and a table are allowed in an error
@@ -175,11 +181,11 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 	colIDs := make([]catalog.ColumnID, len(ld.Columns))
 	allNotNull := true
 	for i, ident := range ld.Columns {
-		pos, ok := t.ColumnIndexByName(ident.Name)
+		pos, ok := cs.ColumnIndexByName(ident.Name)
 		if !ok {
 			return notFound(catalog.ObjectColumn, full+"."+ident.Name)
 		}
-		col := t.Columns[pos]
+		col := cs.Columns[pos]
 		if slices.Contains(colIDs[:i], col.ID) {
 			//msgcheck:allow the names of a link, a table, and a column are allowed in an error
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s names the column %s twice", name, full, col.Name))
@@ -193,7 +199,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		}
 		colIDs[i] = col.ID
 	}
-	targetUnique, colIDs, err := linkTargetKey(t, targetDef, ld, colIDs, name, full, targetFull)
+	targetUnique, colIDs, err := linkTargetKey(cs, targetDef, ld, colIDs, name, full, targetFull)
 	if err != nil {
 		return err
 	}
@@ -203,7 +209,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to its own table with no Nullable column, so no row could be inserted first; make at least one constituent column Nullable", name, full))
 		}
 		if a != nil {
-			closes, err := b.reaches(targetDef.ID, t.ID)
+			closes, err := b.reaches(targetDef.ID, d.objectID())
 			if err != nil {
 				return err
 			}
@@ -218,14 +224,14 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 	existingIncoming := 0
 	if !self {
 		existingIncoming = len(targetDef.IncomingTableLinks)
-	} else if a != nil {
+	} else if a != nil && isTable {
 		existingIncoming = len(t.IncomingTableLinks)
 	}
 	if total := existingIncoming + counts[targetKeyID]; total > maxLinksTo {
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d links that point to it, more than the limit of %d links that point to one table", targetFull, total, maxLinksTo))
 	}
-	linkID, err := t.AddLink(catalog.Link{Name: name, Columns: colIDs, TargetTable: targetDef.ID, TargetSchema: targetSchema, TargetName: targetName, Enforced: ld.Enforced, TargetUnique: targetUnique})
+	linkID, err := cs.AddLink(catalog.Link{Name: name, Columns: colIDs, TargetTable: targetDef.ID, TargetSchema: targetSchema, TargetName: targetName, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	if err != nil {
 		return err
 	}
@@ -236,16 +242,16 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		if err != nil {
 			return err
 		}
-		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.childKind(), Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
+		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.kind, Table: d.objectID(), Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced, TargetUnique: targetUnique})
 	}
-	if a != nil {
+	if a != nil && isTable {
 		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
 	}
 	return nil
 }
 
-// linkTargetKey returns the key of targetDef that the link ld of the table
-// t names, as the TargetUnique of the link, and the constituent columns
+// linkTargetKey returns the key of targetDef that the link ld of t, the
+// columns of a table or of the events of a Stream or a Queue, names, as the TargetUnique of the link, and the constituent columns
 // colIDs of ld in the order of the columns of that key. A link without a list
 // of target columns names the primary key. A list names the primary key when
 // it has its columns, and otherwise the UNIQUE constraint with its columns,
@@ -255,7 +261,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 // its column of the key, without NULL, or the link fails with TYPE_MISMATCH.
 // name is the name of the link, and full and targetFull are the names of t
 // and of the target with their namespaces.
-func linkTargetKey(t, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
+func linkTargetKey(t *catalog.ColumnSchema, targetDef *catalog.Table, ld *syntax.LinkDef, colIDs []catalog.ColumnID, name, full, targetFull string) (catalog.ConstraintID, []catalog.ColumnID, error) {
 	keyCols := targetDef.PrimaryKey.Columns
 	var targetUnique catalog.ConstraintID
 	order := make([]int, len(colIDs))

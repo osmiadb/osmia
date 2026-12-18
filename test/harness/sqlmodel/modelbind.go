@@ -412,7 +412,7 @@ func (bd *binder) bindQuery(q *syntax.Query, outer *scope, ctes *cteScope) (*que
 		if err != nil {
 			return nil, err
 		}
-		def := &catalog.Table{Columns: slices.Clone(qb.cols)}
+		def := &catalog.Table{ColumnSchema: catalog.ColumnSchema{Columns: slices.Clone(qb.cols)}}
 		for i := range def.Columns {
 			def.Columns[i].ID = catalog.ColumnID(i + 1)
 		}
@@ -756,7 +756,7 @@ func (bd *binder) bindUnnest(tf *syntax.TableFunc) (*fromBind, error) {
 	if !strings.EqualFold(tf.Name.Name, "unnest") || len(tf.Args) != 1 || tf.Alias == nil || len(tf.Columns) == 0 {
 		return nil, NotRunForm("the FROM table function %s", tf.Name.Name)
 	}
-	def := &catalog.Table{Columns: make([]catalog.Column, len(tf.Columns))}
+	def := &catalog.Table{ColumnSchema: catalog.ColumnSchema{Columns: make([]catalog.Column, len(tf.Columns))}}
 	for i, c := range tf.Columns {
 		var tp types.Type
 		if c.Type != nil {

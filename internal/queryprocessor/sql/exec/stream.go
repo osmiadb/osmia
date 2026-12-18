@@ -311,7 +311,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	}
 	s := p.Stream
 	useEvents(r.tx, s)
-	if err := r.fillTenant(p.Table, p.FillsTenant); err != nil {
+	if err := r.fillTenant(&p.Stream.Events.ColumnSchema, p.Stream.Name, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
 	first := r.tx.Emits()
@@ -381,7 +381,7 @@ func (r *run) emitAsync(p *plan.Emit, env *bind.Env) (Result, error) {
 				return nil, false, err
 			}
 		}
-		if _, err := r.tx.EmitAsync(s.ID, s.ObjectType(), s.Name, s.Schema, s.Object, dst, e); err != nil {
+		if _, err := r.tx.EmitAsync(s.ID, s.Kind, s.Name, s.Schema, s.Object, dst, e); err != nil {
 			return nil, false, err
 		}
 		return values, true, nil
@@ -699,7 +699,7 @@ func eventParts(p *plan.Emit, fill types.Value, row []types.Value, env *bind.Env
 // a row of a table.
 func checkEvent(p *plan.Emit, values []types.Value, env *bind.Env) error {
 	s := p.Stream
-	for _, c := range p.Table.Checks {
+	for _, c := range p.Checks {
 		ok, err := c.Holds(values, env)
 		if err != nil {
 			var e *dberr.Error
@@ -764,7 +764,7 @@ func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent,
 			return txn.Emitted{}, err
 		}
 	}
-	return tx.Emit(s.ID, s.ObjectType(), s.Name, e, sch, access.EventWriteSize(e))
+	return tx.Emit(s.ID, s.Kind, s.Name, e, sch, access.EventWriteSize(e))
 }
 
 // checkEventName checks the name of an event: 1 to eventNameMaxBytes bytes
@@ -884,11 +884,7 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if has {
 		tn = keyspace.ForTenant(ids.TenantTypeID(typeID), id)
 	}
-	objectType := catalog.ObjectStream
-	if p.Target.Kind == catalog.KindQueue {
-		objectType = catalog.ObjectQueue
-	}
-	canceled, err := r.tx.CancelNamed(p.Target.ID, objectType, p.Target.Name, tn, name)
+	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Kind, p.Target.Name, tn, name)
 	if err != nil || !canceled {
 		return Result{}, err
 	}

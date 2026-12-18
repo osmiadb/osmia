@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -64,8 +65,9 @@ func createConsumer(t *testing.T, n *Node, name string, stream *catalog.Stream, 
 // consumerDef returns a Consumer with the default settings.
 func consumerDef() catalog.Consumer {
 	return catalog.Consumer{
-		StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		StartAt:              catalog.StartLatest,
+		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
 }
 
@@ -210,7 +212,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 				first = d
 			}
 		}
-		if _, err := clk.Advance(time.Duration(c.AckWaitMicros) * time.Microsecond); err != nil {
+		if _, err := clk.Advance(time.Duration(c.AckWait) * time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
@@ -218,7 +220,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		}
 		// The deliveries ended at their ack_wait and wait for the backoff of
 		// their first delivery, at most retry_delay_min and a quarter of it.
-		if _, err := clk.Advance(time.Duration(c.RetryDelayMinMicros+c.RetryDelayMinMicros/4) * time.Microsecond); err != nil {
+		if _, err := clk.Advance(time.Duration(c.RetryDelayMin+c.RetryDelayMin/4) * time.Microsecond); err != nil {
 			t.Fatal(err)
 		}
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
@@ -607,8 +609,13 @@ func createSchedule(t *testing.T, n *Node, name string, s catalog.Schedule) cata
 // automatic firing PAUSE SCHEDULE stopped.
 func pausedScheduleDef() catalog.Schedule {
 	return catalog.Schedule{
-		Cron: "0 9 * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, MaxInflight: 1, AckWaitMicros: 300_000_000, MaxDeliver: 5, MaxDefer: 100,
-		RetryDelayMinMicros: 5_000_000, RetryDelayMaxMicros: 300_000_000, Paused: true, PausedAtMicros: 1, AnchorMicros: 1,
+		Cron:           "0 9 * * *",
+		TimeZone:       "UTC",
+		MaxSizeBytes:   64 << 20,
+		Paused:         true,
+		PausedAtMicros: 1,
+		Anchor:         catalog.StampAt(ids.EpochMicros(1)),
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: 100, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000},
 	}
 }
 

@@ -322,33 +322,11 @@ func columnIndex(cols []catalog.Column, id catalog.ColumnID) (pos int, found boo
 	return pos, pos >= 0
 }
 
-// columnsOf returns the columns of d, the definition of a table, a Stream,
-// or a Queue. ok is false for another object.
-func columnsOf(d catalog.Descriptor) (cols []catalog.Column, ok bool) {
-	switch d := d.(type) {
-	case *catalog.Table:
-		return d.Columns, true
-	case *catalog.Stream:
-		return d.Schema.Columns, true
-	case *catalog.Queue:
-		return d.Schema.Columns, true
-	}
-	return nil, false
-}
-
 // hasLink reports whether d, the definition of a table, a Stream, or a
 // Queue, has the LINK id. It is false for another object.
 func hasLink(d catalog.Descriptor, id catalog.LinkID) bool {
-	var links []catalog.Link
-	switch d := d.(type) {
-	case *catalog.Table:
-		links = d.Links
-	case *catalog.Stream:
-		links = d.Schema.Links
-	case *catalog.Queue:
-		links = d.Schema.Links
-	}
-	return slices.ContainsFunc(links, func(l catalog.Link) bool { return l.ID == id })
+	s, ok := catalog.ColumnSchemaOf(d)
+	return ok && slices.ContainsFunc(s.Links, func(l catalog.Link) bool { return l.ID == id })
 }
 
 // WriteCondition is the condition of the commit of a transaction that wrote
@@ -386,12 +364,15 @@ func (c withColumns) Check(state State) error {
 	if err != nil {
 		return err
 	}
-	cols, ok := columnsOf(d)
-	if !found || !ok {
+	if !found {
+		return nil
+	}
+	cs, ok := catalog.ColumnSchemaOf(d)
+	if !ok {
 		return nil
 	}
 	for i, id := range c.written.columns {
-		if _, has := columnIndex(cols, id); !has {
+		if _, has := cs.ColumnIndex(id); !has {
 			return catalog.NotFound(catalog.ObjectColumn, c.written.object+"."+c.written.names[i])
 		}
 	}
@@ -427,15 +408,18 @@ func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
 		if err != nil {
 			return Conflicted{}, false, err
 		}
-		cols, ok := columnsOf(d)
-		if !found || !ok {
+		if !found {
 			continue
 		}
-		pos, has := columnIndex(cols, u.column.ID)
+		cs, ok := catalog.ColumnSchemaOf(d)
+		if !ok {
+			continue
+		}
+		pos, has := cs.ColumnIndex(u.column.ID)
 		if !has && u.part != byName {
 			continue
 		}
-		if !has || !kept && u.changed(cols[pos]) {
+		if !has || !kept && u.changed(cs.Columns[pos]) {
 			return t.definitionRead(u.table, u.step), true, nil
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -125,7 +126,7 @@ func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string,
 		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, a stream, or a schedule", target.ID)
 	}
 	has := b.scope.HasTenant
-	if !schema.TakesTenant(has, catalog.ObjectID(b.scope.TenantTypeID)) {
+	if !schema.TakesTenant(has, ids.TenantTypeID(b.scope.TenantTypeID)) {
 		what := "of a tenant type other than the one of the transaction"
 		switch {
 		case schema.HasTenant() && !has:
@@ -258,15 +259,15 @@ func (b *binder) deadLetterMatch(arg syntax.Expr, alias *syntax.Ident, where, li
 type InsertDeadLetters struct {
 	Nested
 	Target DeadLetters
-	// Table is the row that the statement writes as a table without a
-	// primary key: the columns of the events, with their DEFAULTs, generated
-	// columns, and CHECK constraints, as EventTable gives them, and then
-	// the system columns of DeadLetterWritable, which have no DEFAULT.
-	Table Table
-	// Targets holds the position in the columns of Table of each column that
-	// the statement writes, with the tenant column at the end when
-	// FillsTenant is set.
-	Targets []int
+	// Checks are the CHECK constraints of the events of Target.
+	Checks []Check
+	// Targets holds the position in the row that the statement writes of
+	// each column that it writes, with the tenant column at the end when
+	// FillsTenant is set. The row has the columns of the events of Target,
+	// with their DEFAULTs and generated columns, and then the system
+	// columns of DeadLetterWritable, which have no DEFAULT. EventTargets
+	// holds the targets that are columns of the events.
+	Targets, EventTargets []int
 	// FillsTenant says that the statement fills the tenant column, the last
 	// target, with the tenant ID of the transaction.
 	FillsTenant bool
@@ -351,8 +352,9 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	if src.Kind == catalog.KindSchedule {
 		return nil, at(notFound(catalog.ObjectConsumer, src.Name), s.DeadLetters.Pos())
 	}
-	t := deadLetterTable(src)
-	if t.Checks, err = b.rowChecks(t); err != nil {
+	t := deadLetterRow(src)
+	checks, err := b.rowChecks(t)
+	if err != nil {
 		return nil, err
 	}
 	for _, c := range s.Columns {
@@ -364,7 +366,7 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &InsertDeadLetters{Target: *src, Table: t, OnRowErrorSkip: s.OnRowErrorSkip}
+	out := &InsertDeadLetters{Target: *src, Checks: checks, OnRowErrorSkip: s.OnRowErrorSkip}
 	if s.Query != nil {
 		if out.Query, out.RowIndexed, _, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
 			return nil, err
@@ -384,6 +386,11 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "ON ROW ERROR SKIP takes an INSERT INTO dead_letters() with VALUES, or whose SELECT reads a standalone unnest(<parameter>) with no WITH, DISTINCT, WHERE, GROUP BY, HAVING, aggregate function, UNION, ORDER BY, or LIMIT")
 	}
 	out.Targets, out.FillsTenant = b.fillTenant(t, targets)
+	for _, pos := range out.Targets {
+		if pos < len(src.Events.Columns) {
+			out.EventTargets = append(out.EventTargets, pos)
+		}
+	}
 	if out.Defaults, err = b.insertDefaults(t, out.Targets); err != nil {
 		return nil, err
 	}
@@ -399,19 +406,18 @@ func (b *binder) bindInsertDeadLetters(s *syntax.Insert) (Statement, error) {
 	return out, nil
 }
 
-// deadLetterTable returns the row that an INSERT INTO dead_letters() writes
-// in the DLQ d, as InsertDeadLetters.Table says. The system columns take
-// the IDs after the columns of the events. The CHECK constraints and the
-// generated columns of the row read only columns of the events, which d.Reads
-// keeps.
-func deadLetterTable(d *DeadLetters) Table {
-	def := EventTable(d.Stream, *d.Events)
+// deadLetterRow returns the row that an INSERT INTO dead_letters() writes
+// in the DLQ d, as InsertDeadLetters.Targets says. The system columns are no
+// columns of the catalog, and have no ID. The CHECK constraints and the
+// generated columns of the row read only columns of the events, which
+// d.Reads keeps.
+func deadLetterRow(d *DeadLetters) writeRow {
+	cols := slices.Clip(d.Events.Columns)
 	system := catalog.DeadLetterSystemColumns()
 	for _, slot := range DeadLetterWritable {
-		def.MaxColumnID++
-		def.Columns = append(def.Columns, catalog.Column{ID: def.MaxColumnID, Name: system[slot].Name, Type: system[slot].Type})
+		cols = append(cols, catalog.Column{Name: system[slot].Name, Type: system[slot].Type})
 	}
-	return Table{TableRef: catalog.TableRef{Def: def, Name: d.Name}, Scoped: !d.Every && d.Events.HasTenant(), Schema: d.Schema, Object: d.Object, As: d.Object, Reads: d.Reads}
+	return writeRow{def: eventsDef{id: d.EventsObjectID, e: d.Events}, cols: cols, schema: d.Schema, object: d.Object, reads: d.Reads}
 }
 
 // checkDeadLetterColumn fails with INVALID_REQUEST when an INSERT INTO

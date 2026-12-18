@@ -20,11 +20,15 @@ type oneStream struct{ s, g *catalog.Stream }
 func newOneStream() oneStream {
 	ev := catalog.NewStream(40)
 	ev.Schema = catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {ID: 2, Name: "typ", Type: types.Of(types.String)}},
-		MaxColumnID: 2, TenantColumn: 1, TenantType: typestest.TenantTypeID,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {ID: 2, Name: "typ", Type: types.Of(types.String)}},
+			MaxColumnID:  2,
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+		},
 	}
 	gev := catalog.NewStream(41)
-	gev.Schema = catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "typ", Type: types.Of(types.String)}}, MaxColumnID: 1}
+	gev.Schema = catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "typ", Type: types.Of(types.String)}}, MaxColumnID: 1}}
 	return oneStream{s: ev, g: gev}
 }
 

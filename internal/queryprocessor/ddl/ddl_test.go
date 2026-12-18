@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -88,8 +89,14 @@ func TestDropTypeFailsForATenantTypeThatAColumnUsesInside(t *testing.T) {
 // table t, its links, and its tenant column, as ALTER and CREATE give them.
 func eventsOf(t *catalog.Table) catalog.EventSchema {
 	return catalog.EventSchema{
-		Columns: t.Columns, MaxColumnID: t.MaxColumnID, MaxLinkID: t.MaxLinkID,
-		TenantColumn: t.TenantColumn, TenantType: t.TenantType, Links: t.Links,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:      t.Columns,
+			MaxColumnID:  t.MaxColumnID,
+			MaxLinkID:    t.MaxLinkID,
+			TenantColumn: t.TenantColumn,
+			TenantType:   t.TenantType,
+			Links:        t.Links,
+		},
 	}
 }
 
@@ -176,7 +183,7 @@ func TestStreamsAndQueuesUseTypesAndTables(t *testing.T) {
 				s.Schema = e
 				err = CreateStream(tx, catalog.PublicID, "ev", "public.ev", s)
 			} else {
-				q := &catalog.Queue{ID: 30, Schema: e, MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000}
+				q := &catalog.Queue{ID: 30, Schema: e, DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}, TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}}
 				err = CreateQueue(tx, catalog.PublicID, "ev", "public.ev", q)
 			}
 			if err != nil {
@@ -227,7 +234,7 @@ func TestDropTypeNamesTheColumnOfAStreamOrAQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	money := types.NominalOf(types.NominalTarget{ID: 901, Schema: "public", Name: "money"}, int64Type)
-	q := &catalog.Queue{ID: 30, Schema: tenantEvents(money), MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000}
+	q := &catalog.Queue{ID: 30, Schema: tenantEvents(money), DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}, TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}}
 	if err := CreateQueue(tx, catalog.PublicID, "ev", "public.ev", q); err != nil {
 		t.Fatal(err)
 	}
@@ -250,8 +257,8 @@ func TestAlterAndRenameOfEventsKeepTheirUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := catalog.NewConsumer(30, "public", "ev")
-	c.ID, c.StartAt, c.MaxInflightPerTenant = 40, catalog.StartLatest, 16
-	c.AckWaitMicros, c.MaxDeliver, c.RetryDelayMinMicros, c.RetryDelayMaxMicros = 30_000_000, 20, 1_000_000, 300_000_000
+	c.ID, c.StartAt, c.MaxInflightPerTenant = 40, catalog.StartLatest, opt.Some[uint64](16)
+	c.AckWait, c.MaxDeliver, c.RetryDelayMin, c.RetryDelayMax = 30_000_000, 20, 1_000_000, 300_000_000
 	if err := CreateConsumer(tx, catalog.PublicID, "public", "w", c); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +315,7 @@ func TestAlterAndRenameOfEventsKeepTheirUsers(t *testing.T) {
 // DEPENDENTS_EXIST for a Queue.
 func TestDropNamespaceDropsQueues(t *testing.T) {
 	tx := eventsCatalog(t)
-	q := &catalog.Queue{ID: 30, Schema: tenantEvents(int64Type), MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000}
+	q := &catalog.Queue{ID: 30, Schema: tenantEvents(int64Type), DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}, TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}}
 	if err := CreateQueue(tx, catalog.PublicID, "q", "public.q", q); err != nil {
 		t.Fatal(err)
 	}

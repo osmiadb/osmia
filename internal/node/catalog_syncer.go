@@ -547,14 +547,22 @@ func scheduleLiquidations(sh *shardUnit, mutations []logentry.Mutation) ([]commi
 		if !found || !ok || old.Paused {
 			continue
 		}
-		if next.AnchorMicros != old.AnchorMicros {
+		oldAnchor, err := old.CommittedAnchor()
+		if err != nil {
+			return nil, err
+		}
+		nextAnchor, err := next.CommittedAnchor()
+		if err != nil {
+			return nil, err
+		}
+		if nextAnchor != oldAnchor {
 			ops = append(ops, commitrequest.ScheduleLiquidate{
-				Schedule: id, OldCron: old.Cron, OldTimeZone: old.TimeZone, OldAnchorMicros: ids.EpochMicros(old.AnchorMicros), UpToMicros: ids.EpochMicros(next.AnchorMicros),
+				Schedule: id, OldCron: old.Cron, OldTimeZone: old.TimeZone, OldAnchorMicros: oldAnchor, UpToMicros: nextAnchor,
 			})
 		}
 		if next.Paused {
 			ops = append(ops, commitrequest.ScheduleLiquidate{
-				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: ids.EpochMicros(next.AnchorMicros), UpToMicros: ids.EpochMicros(next.PausedAtMicros),
+				Schedule: id, OldCron: next.Cron, OldTimeZone: next.TimeZone, OldAnchorMicros: nextAnchor, UpToMicros: ids.EpochMicros(next.PausedAtMicros),
 			})
 		}
 	}

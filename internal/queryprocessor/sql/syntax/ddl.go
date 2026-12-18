@@ -11,7 +11,7 @@ func (p *parser) createTable() *CreateTable {
 		c.IfNotExists = true
 	}
 	c.Name = p.objectName("the name of a table")
-	p.tableElements(c)
+	p.tableElements(&c.SchemaElements)
 	c.Scope, c.ScopeAt, c.TenantKey = p.parseTrailingScope(true)
 	return c
 }
@@ -37,7 +37,7 @@ func (p *parser) parseTrailingScope(allowShared bool) (scope ObjectScope, at int
 }
 
 // tableElements parses '(' <column or table element>, ... ')' into c.
-func (p *parser) tableElements(c *CreateTable) {
+func (p *parser) tableElements(c *SchemaElements) {
 	p.expect(tLParen)
 	for {
 		t := p.peek()

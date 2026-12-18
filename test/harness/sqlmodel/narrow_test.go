@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -125,7 +126,7 @@ func narrowState(t *testing.T) *sqlmodel.State {
 	if err := tx.SetPrimaryKey("tx_pk", []catalog.ColumnID{k}); err != nil {
 		t.Fatal(err)
 	}
-	tx.TenantColumn, tx.TenantType = g, catalog.ObjectID(sqlmodel.TenantType)
+	tx.TenantColumn, tx.TenantType = g, ids.TenantTypeID(sqlmodel.TenantType)
 	if err := c.PutTable("cx", cx); err != nil {
 		t.Fatal(err)
 	}

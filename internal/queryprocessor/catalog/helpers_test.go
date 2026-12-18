@@ -3,6 +3,7 @@ package catalog
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -41,7 +42,7 @@ func withTenant(tbl *Table, col ColumnID, typeID ObjectID) *Table {
 	pos, _ := tbl.ColumnIndex(col)
 	c := &tbl.Columns[pos]
 	c.Type = tenantType(typeID, c.Type)
-	tbl.TenantColumn, tbl.TenantType = col, typeID
+	tbl.TenantColumn, tbl.TenantType = col, ids.TenantTypeID(typeID)
 	return tbl
 }
 
@@ -76,17 +77,19 @@ func composite(t testing.TB, id ObjectID) *Table {
 func gaps(id ObjectID) *Table {
 	return &Table{
 		ID: id,
-		Columns: []Column{
-			{ID: 7, Name: "c7", Type: nullInt64},
-			{ID: 2, Name: "c2", Type: stringType},
-			{ID: 9, Name: "c9", Type: int64Type},
-			{ID: 4, Name: "c4", Type: boolType},
+		ColumnSchema: ColumnSchema{
+			Columns: []Column{
+				{ID: 7, Name: "c7", Type: nullInt64},
+				{ID: 2, Name: "c2", Type: stringType},
+				{ID: 9, Name: "c9", Type: int64Type},
+				{ID: 4, Name: "c4", Type: boolType},
+			},
+			MaxColumnID:     11,
+			MaxConstraintID: 5,
 		},
-		PrimaryKey:      PrimaryKey{ID: 4, Name: "gaps_pk", Columns: []ColumnID{9, 2}},
-		KeyVersion:      KeyVersion1,
-		MaxColumnID:     11,
-		MaxIndexID:      3,
-		MaxConstraintID: 5,
+		PrimaryKey: PrimaryKey{ID: 4, Name: "gaps_pk", Columns: []ColumnID{9, 2}},
+		KeyVersion: KeyVersion1,
+		MaxIndexID: 3,
 	}
 }
 

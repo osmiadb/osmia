@@ -82,7 +82,7 @@ func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMem
 	for i, kt := range kts {
 		dlqStream(t, tx, kt, 100*uint64(i+1), payloadBytes)
 	}
-	return schedMemTxn{tx}, catalog.DeadLetters{Kind: catalog.KindConsumer, ID: dlqConsumerID, Stream: pageStreamID, Events: testEvents}
+	return schedMemTxn{tx}, catalog.DeadLetters{Kind: catalog.KindConsumer, ID: dlqConsumerID, EventsObjectID: pageStreamID, Events: testEvents}
 }
 
 // An event of a DLQ has the columns of an event of a Stream, with the

@@ -43,7 +43,7 @@ func (b *binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full
 			//msgcheck:allow the names of a table and a constraint are allowed in an error
 			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s already has the unique constraint %s on these columns; a table has at most one unique constraint on a set of columns", full, u.Name))
 		}
-		name, err := constraintName(t, c.Name, t.GiveConstraintName(names, "key"), full)
+		name, err := constraintName(tableDef{t}, c.Name, catalog.GiveConstraintName(names, "key", t.HasConstraint), full)
 		if err != nil {
 			return err
 		}

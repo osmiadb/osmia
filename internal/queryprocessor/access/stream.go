@@ -62,14 +62,14 @@ func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID s
 // emitted events to an object, which another transaction dropped after its
 // snapshot, fails with OBJECT_NOT_FOUND.
 func WroteStream(tx Txn, s catalog.StreamRef) {
-	tx.Require(eventsExist{id: s.ID, objectType: s.ObjectType(), name: s.Name})
+	tx.Require(eventsExist{id: s.ID, kind: s.Kind, name: s.Name})
 }
 
 // WroteQueue adds to the transaction the condition that the Queue id, whose
 // name with its namespace is name, still exists at the commit, as
 // WroteStream does for a Stream.
 func WroteQueue(tx Txn, id catalog.ObjectID, name string) {
-	tx.Require(eventsExist{id: id, objectType: catalog.ObjectQueue, name: name})
+	tx.Require(eventsExist{id: id, kind: catalog.KindQueue, name: name})
 }
 
 // WroteDeadLetters adds to the transaction the condition that the Consumer
@@ -102,18 +102,18 @@ func (c dlqOwnerExists) Check(state txn.State) error {
 		return err
 	}
 	if !found {
-		return catalog.NotFound(c.o.ObjectType, c.o.Name)
+		return catalog.NotFound(c.o.Kind.ObjectType(), c.o.Name)
 	}
 	return nil
 }
 
 // eventsExist is the condition that the Stream or the Queue with the object
-// ID id, of the type objectType, whose name with its namespace is name,
-// still exists at the commit.
+// ID id, of the kind kind, whose name with its namespace is name, still
+// exists at the commit.
 type eventsExist struct {
-	id         catalog.ObjectID
-	objectType string
-	name       string
+	id   catalog.ObjectID
+	kind catalog.ObjectKind
+	name string
 }
 
 var _ txn.WriteCondition = eventsExist{}
@@ -129,7 +129,7 @@ func (c eventsExist) Check(state txn.State) error {
 		return err
 	}
 	if !found {
-		return catalog.NotFound(c.objectType, c.name)
+		return catalog.NotFound(c.kind.ObjectType(), c.name)
 	}
 	return nil
 }

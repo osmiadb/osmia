@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -17,7 +18,7 @@ import (
 func scheduleTargets(t *testing.T) eventTargets {
 	t.Helper()
 	c := newEventTargets(t)
-	c.objects[60], c.names["s"] = &catalog.Schedule{ID: 60, Cron: "0 9 * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, MaxInflight: 1}, 60
+	c.objects[60], c.names["s"] = &catalog.Schedule{ID: 60, Cron: "0 9 * * *", TimeZone: "UTC", MaxSizeBytes: 64 << 20, DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1)}}, 60
 	return c
 }
 

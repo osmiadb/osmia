@@ -5,7 +5,9 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -132,7 +134,7 @@ func (b *binder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	values, err := ddlsettings.CheckConsumer(ddlsettings.Alter, s.Settings, old.MaxInflightPerTenant != 0)
+	values, err := ddlsettings.CheckConsumer(ddlsettings.Alter, s.Settings, old.MaxInflightPerTenant.IsSome())
 	if err != nil {
 		return nil, err
 	}
@@ -147,59 +149,65 @@ func (b *binder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
 // CONSUMER in the definition def, by their names, and checks the retry
 // delays of the result.
 func setConsumer(def *catalog.Consumer, values map[string]ddlsettings.Value) error {
-	fields := deliveryFields{
-		maxInflightPerTenant: &def.MaxInflightPerTenant, maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
-		maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
-		hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
-		hasDLQTenantSize: &def.HasDeadLetterMaxSizePerTenant, dlqTenantSize: &def.DeadLetterMaxSizePerTenant,
-	}
 	for name, v := range values {
-		if !fields.set(name, v) {
+		if !setDelivery(&def.DeliveryPolicy, name, v) && !setTenantDelivery(&def.TenantDeliveryLimits, name, v) {
 			return fmt.Errorf("the settings of a consumer have the setting %q, which a consumer does not have", name)
 		}
 	}
-	return ddlsettings.CheckRetryDelays(def.RetryDelayMinMicros, def.RetryDelayMaxMicros)
+	return ddlsettings.CheckRetryDelays(def.RetryDelayMin, def.RetryDelayMax)
 }
 
-// deliveryFields are the fields of the settings of the deliveries of a
-// Consumer or of a Queue, which share their names.
-type deliveryFields struct {
-	maxInflightPerTenant, maxInflight, maxDeliver, maxDefer, dlqSize, dlqTenantSize *uint64
-	ackWait, retryMin, retryMax, dlqAge                                             *int64
-	hasDLQAge, hasDLQSize, hasDLQTenantSize                                         *bool
-}
-
-// set sets the setting name to v in its field, and reports whether name is
-// a setting of the deliveries.
-func (f deliveryFields) set(name string, v ddlsettings.Value) bool {
+// setDelivery sets the setting name to v in p, and reports whether name is
+// a setting of the deliveries that a Consumer, a Queue, and a Schedule
+// share.
+func setDelivery(p *catalog.DeliveryPolicy, name string, v ddlsettings.Value) bool {
 	switch name {
-	case "max_inflight_per_tenant":
-		*f.maxInflightPerTenant = uint64(v.Int)
 	case "max_inflight":
-		*f.maxInflight = uint64(v.Int)
+		p.MaxInflight = opt.Some(uint64(v.Int))
 	case "ack_wait":
-		*f.ackWait = v.Interval.Micros()
+		p.AckWait = ids.DurationMicros(v.Interval.Micros())
 	case "max_deliver":
-		*f.maxDeliver = uint64(v.Int)
+		p.MaxDeliver = uint64(v.Int)
 	case "max_defer":
-		*f.maxDefer = uint64(v.Int)
+		p.MaxDefer = uint64(v.Int)
 	case "retry_delay_min":
-		*f.retryMin = v.Interval.Micros()
+		p.RetryDelayMin = ids.DurationMicros(v.Interval.Micros())
 	case "retry_delay_max":
-		*f.retryMax = v.Interval.Micros()
+		p.RetryDelayMax = ids.DurationMicros(v.Interval.Micros())
 	case "dead_letter_max_age":
-		*f.hasDLQAge, *f.dlqAge = !v.Null, 0
+		p.DeadLetterMaxAge = opt.None[ids.DurationMicros]()
 		if !v.Null {
-			*f.dlqAge = v.Interval.Micros()
+			p.DeadLetterMaxAge = opt.Some(ids.DurationMicros(v.Interval.Micros()))
 		}
 	case "dead_letter_max_size":
-		*f.hasDLQSize, *f.dlqSize = !v.Null, v.Size
-	case "dead_letter_max_size_per_tenant":
-		*f.hasDLQTenantSize, *f.dlqTenantSize = !v.Null, v.Size
+		p.DeadLetterMaxSize = sizeSetting(v)
 	default:
 		return false
 	}
 	return true
+}
+
+// setTenantDelivery sets the setting name to v in l, and reports whether
+// name is a limit of the deliveries for one tenant, which a Consumer and a
+// Queue have.
+func setTenantDelivery(l *catalog.TenantDeliveryLimits, name string, v ddlsettings.Value) bool {
+	switch name {
+	case "max_inflight_per_tenant":
+		l.MaxInflightPerTenant = opt.Some(uint64(v.Int))
+	case "dead_letter_max_size_per_tenant":
+		l.DeadLetterMaxSizePerTenant = sizeSetting(v)
+	default:
+		return false
+	}
+	return true
+}
+
+// sizeSetting returns the size of v, or no size when v is NULL.
+func sizeSetting(v ddlsettings.Value) opt.Val[uint64] {
+	if v.Null {
+		return opt.None[uint64]()
+	}
+	return opt.Some(v.Size)
 }
 
 // bindDropConsumer binds DROP CONSUMER [IF EXISTS] <consumer> [CASCADE]. It

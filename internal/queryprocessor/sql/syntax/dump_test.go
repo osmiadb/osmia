@@ -335,7 +335,7 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning)
 		list("delete", items...)
 	case *AlterTable:
-		list("alter-table", n.Name, dumpAlter(n))
+		list("alter-table", n.Name, dumpAlter(&n.SchemaAlteration))
 	case *CreateTable:
 		items := []any{}
 		if n.IfNotExists {
@@ -703,7 +703,7 @@ func dumpConstraint(c *Constraint) string {
 }
 
 // dumpAlter returns the dump of the action of an ALTER TABLE.
-func dumpAlter(n *AlterTable) string {
+func dumpAlter(n *SchemaAlteration) string {
 	path := func() string {
 		names := make([]string, len(n.Field))
 		for i, f := range n.Field {

@@ -653,7 +653,7 @@ func (qr *queryRun) fromItem(fb *fromBind, with *withScope, out *relation) (*tab
 // Struct element, or of the element for one column. A column without a type
 // takes the type of its values.
 func (qr *queryRun) unnestItem(fb *fromBind, out *relation) (*tableData, error) {
-	def := &catalog.Table{Columns: slices.Clone(fb.def.Columns)}
+	def := &catalog.Table{ColumnSchema: catalog.ColumnSchema{Columns: slices.Clone(fb.def.Columns)}}
 	cols := def.Columns
 	ev := qr.evaluator(nil)
 	arr, err := ev.eval(fb.unnest.Args[0], types.Type{})

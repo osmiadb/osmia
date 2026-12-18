@@ -26,11 +26,16 @@ func rebuiltEvents(t *testing.T, typ types.Type, origin types.Value) (old, def *
 	if err != nil {
 		t.Fatal(err)
 	}
-	old = &catalog.EventSchema{MaxColumnID: 3, Columns: []catalog.Column{
-		{ID: 1, Name: "k", Type: types.Of(types.Int64)},
-		{ID: 2, Name: "d", Type: typestest.Nullable(types.Of(types.Int64))},
-		{ID: 3, Name: "s", Type: shape, MaxFieldID: maxField},
-	}}
+	old = &catalog.EventSchema{
+		ColumnSchema: catalog.ColumnSchema{
+			MaxColumnID: 3,
+			Columns: []catalog.Column{
+				{ID: 1, Name: "k", Type: types.Of(types.Int64)},
+				{ID: 2, Name: "d", Type: typestest.Nullable(types.Of(types.Int64))},
+				{ID: 3, Name: "s", Type: shape, MaxFieldID: maxField},
+			},
+		},
+	}
 	e := old.Clone()
 	e.Columns = slices.Delete(e.Columns, 1, 2)
 	if e.Columns[1].Type, err = e.Columns[1].Type.DropStructField([]string{"b"}); err != nil {

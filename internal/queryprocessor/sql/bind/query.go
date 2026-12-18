@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -196,7 +197,7 @@ func (q *Query) selectParts() []*Query {
 // <column> = <expression>, where the column is the slot slot and the
 // expression reads no item of the FROM of its level, is not Volatile, and
 // has the tenant type typ.
-func pinsTenantColumn(where *Expr, slot int, typ catalog.ObjectID) bool {
+func pinsTenantColumn(where *Expr, slot int, typ ids.TenantTypeID) bool {
 	if where == nil {
 		return false
 	}
@@ -207,7 +208,7 @@ func pinsTenantColumn(where *Expr, slot int, typ catalog.ObjectID) bool {
 	pinned := func(col, other *Expr) bool {
 		t := other.typ.NonNull()
 		return col.Slot == slot && other.Deps.Items == 0 && !other.Volatile &&
-			t.Kind() == types.Nominal && catalog.ObjectID(t.NominalTarget().ID) == typ
+			t.Kind() == types.Nominal && ids.TenantTypeID(t.NominalTarget().ID) == typ
 	}
 	for _, x := range terms {
 		if x.Form == FormCompare && x.Op == syntax.OpEq && (pinned(x.Args[0], x.Args[1]) || pinned(x.Args[1], x.Args[0])) {

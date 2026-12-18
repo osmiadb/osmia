@@ -140,9 +140,10 @@ type DeadLetterOwner struct {
 	// object ID of its Stream: the Stream of a Consumer, and the Queue
 	// itself.
 	ID, Stream catalog.ObjectID
-	// ObjectType is CONSUMER or QUEUE, and Name the name of the object with
-	// its namespace, as an error names it.
-	ObjectType, Name string
+	// Kind is KindConsumer, KindQueue, or KindSchedule, and Name the name of
+	// the object with its namespace, as an error names it.
+	Kind catalog.ObjectKind
+	Name string
 }
 
 // TakeDeadLetters starts a statement of t that takes events from the DLQ of
@@ -156,11 +157,11 @@ func (t *Tx) TakeDeadLetters(o DeadLetterOwner, redrive bool) (*DeadLetterTake, 
 	bound := func(items []commitrequest.DeadLetter) (int, error) {
 		if redrive {
 			op := commitrequest.ConsumerRedrive{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
-			d.op = streamOp{kind: opRedrive, name: o.Name, objectType: o.ObjectType, redrive: op}
+			d.op = streamOp{kind: opRedrive, name: o.Name, objectKind: o.Kind, redrive: op}
 			return op.MaxWrites()
 		}
 		op := commitrequest.ConsumerDeleteDLQ{Stream: o.Stream, Consumer: o.ID, Tenant: d.tenant, Items: items}
-		d.op = streamOp{kind: opDeleteDLQ, name: o.Name, objectType: o.ObjectType, deleteDLQ: op}
+		d.op = streamOp{kind: opDeleteDLQ, name: o.Name, objectKind: o.Kind, deleteDLQ: op}
 		return op.MaxWrites()
 	}
 	one, err := bound(make([]commitrequest.DeadLetter, 1))
@@ -194,7 +195,7 @@ func (t *Tx) InsertDeadLetter(o DeadLetterOwner, op commitrequest.ConsumerInsert
 	if err := t.writeStreamOp(size); err != nil {
 		return 0, err
 	}
-	t.streamOps = append(t.streamOps, streamOp{kind: opInsertDLQ, stream: o.Stream, name: o.Name, objectType: o.ObjectType, insertDLQ: op})
+	t.streamOps = append(t.streamOps, streamOp{kind: opInsertDLQ, stream: o.Stream, name: o.Name, objectKind: o.Kind, insertDLQ: op})
 	t.emits++
 	return t.emits - 1, nil
 }

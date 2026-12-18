@@ -48,7 +48,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, Tenant: keyspace.ForTenant(ids.TenantTypeID(typestest.TenantTypeID), "acme"), EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
 	cancel := streamkey.Receipt{Kind: streamkey.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
-	if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
+	if _, err := tx.Emit(3, catalog.KindStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Settle(ack); err != nil {
@@ -109,7 +109,7 @@ func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
 		}
 		for _, room := range []int{size, size - 1} {
 			tx := New(newSnapshot(7), &counter{}, request(t))
-			if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
+			if _, err := tx.Emit(3, catalog.KindStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
 				t.Fatal(err)
 			}
 			err := tx.Settle(c.s)
@@ -157,7 +157,7 @@ func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
 	}
 	for _, room := range []int{size, size - 1} {
 		tx := New(newSnapshot(7), &counter{}, request(t))
-		if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
+		if _, err := tx.Emit(3, catalog.KindStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
 			t.Fatal(err)
 		}
 		err := tx.Seek(seek, "public.c")

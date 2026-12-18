@@ -196,7 +196,7 @@ func (c *TxChecker) countGroupScenes(shard ids.ShardID, delivered map[cgroup]int
 	}
 	for g := range firsts {
 		st := s.groups[g]
-		if d := cc.def(g.consumer); g.tenant.HasTenant() && d != nil && uint64(len(st.inflight)) == d.MaxInflightPerTenant && len(st.pending) > 0 {
+		if d := cc.def(g.consumer); g.tenant.HasTenant() && d != nil && d.MaxInflightPerTenant == opt.Some(uint64(len(st.inflight))) && len(st.pending) > 0 {
 			cc.scenes[SceneTenantAtMaxInflight]++
 		}
 	}

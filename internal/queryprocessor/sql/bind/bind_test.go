@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -408,9 +409,9 @@ func modeTables(t *testing.T) tables {
 	}
 	i64 := types.Of(types.Int64)
 	ta := build(20, []catalog.Column{{Name: "tn", Type: tenantOf("tk_string")}, {Name: "k", Type: i64}, {Name: "v", Type: i64}}, 2)
-	ta.TenantColumn, ta.TenantType = 1, testTenantTypes["tk_string"].ID
+	ta.TenantColumn, ta.TenantType = 1, ids.TenantTypeID(testTenantTypes["tk_string"].ID)
 	tb := build(21, []catalog.Column{{Name: "tn", Type: tenantOf("tk_int64")}, {Name: "k", Type: i64}}, 2)
-	tb.TenantColumn, tb.TenantType = 1, testTenantTypes["tk_int64"].ID
+	tb.TenantColumn, tb.TenantType = 1, ids.TenantTypeID(testTenantTypes["tk_int64"].ID)
 	s := build(22, []catalog.Column{{Name: "k", Type: i64}, {Name: "v", Type: i64}}, 1)
 	s.Shared = true
 	g := build(23, []catalog.Column{{Name: "k", Type: i64}}, 1)

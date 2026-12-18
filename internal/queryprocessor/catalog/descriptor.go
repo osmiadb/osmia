@@ -10,11 +10,103 @@ import (
 )
 
 // Descriptor is the definition of one object: a *Namespace, a *NominalType, a
-// *Table, a *Stream, a *Queue, a *Consumer, or a *Schedule.
+// *Table, a *Stream, a *Queue, a *Consumer, or a *Schedule. The set is
+// closed: only these types implement it, and MatchDescriptor takes a case for
+// each of them.
 type Descriptor interface {
 	// Object returns the kind and the ID of the object.
 	Object() NameTarget
 	validate() error
+	// accept calls the method of v for the type of the descriptor.
+	accept(v descriptorVisitor)
+}
+
+// DescriptorCases holds one function for each type of Descriptor. exhaustruct
+// fails on a literal of it that leaves out a type, so a new type of
+// definition does not compile until each MatchDescriptor gives its case.
+//
+//exhaustruct:enforce
+type DescriptorCases[R any] struct {
+	Namespace   func(*Namespace) R
+	NominalType func(*NominalType) R
+	Table       func(*Table) R
+	Stream      func(*Stream) R
+	Queue       func(*Queue) R
+	Consumer    func(*Consumer) R
+	Schedule    func(*Schedule) R
+}
+
+// MatchDescriptor returns the result of the function of c for the type of d,
+// which is not nil.
+func MatchDescriptor[R any](d Descriptor, c DescriptorCases[R]) R {
+	m := &matcher[R]{cases: c}
+	d.accept(m)
+	return m.out
+}
+
+// descriptorVisitor has one method for each type of Descriptor.
+type descriptorVisitor interface {
+	namespace(*Namespace)
+	nominalType(*NominalType)
+	table(*Table)
+	stream(*Stream)
+	queue(*Queue)
+	consumer(*Consumer)
+	schedule(*Schedule)
+}
+
+// matcher is the descriptorVisitor of MatchDescriptor: it keeps the result
+// of the case of the descriptor that accepts it.
+type matcher[R any] struct {
+	cases DescriptorCases[R]
+	out   R
+}
+
+func (m *matcher[R]) namespace(d *Namespace)     { m.out = m.cases.Namespace(d) }
+func (m *matcher[R]) nominalType(d *NominalType) { m.out = m.cases.NominalType(d) }
+func (m *matcher[R]) table(d *Table)             { m.out = m.cases.Table(d) }
+func (m *matcher[R]) stream(d *Stream)           { m.out = m.cases.Stream(d) }
+func (m *matcher[R]) queue(d *Queue)             { m.out = m.cases.Queue(d) }
+func (m *matcher[R]) consumer(d *Consumer)       { m.out = m.cases.Consumer(d) }
+func (m *matcher[R]) schedule(d *Schedule)       { m.out = m.cases.Schedule(d) }
+
+func (n *Namespace) accept(v descriptorVisitor)   { v.namespace(n) }
+func (n *NominalType) accept(v descriptorVisitor) { v.nominalType(n) }
+func (t *Table) accept(v descriptorVisitor)       { v.table(t) }
+func (s *Stream) accept(v descriptorVisitor)      { v.stream(s) }
+func (q *Queue) accept(v descriptorVisitor)       { v.queue(q) }
+func (c *Consumer) accept(v descriptorVisitor)    { v.consumer(c) }
+func (s *Schedule) accept(v descriptorVisitor)    { v.schedule(s) }
+
+// EventsOf returns the definition of the events of d, a Stream or a Queue.
+// It returns false for another object.
+func EventsOf(d Descriptor) (*EventSchema, bool) {
+	e := MatchDescriptor(d, DescriptorCases[*EventSchema]{
+		Namespace:   func(*Namespace) *EventSchema { return nil },
+		NominalType: func(*NominalType) *EventSchema { return nil },
+		Table:       func(*Table) *EventSchema { return nil },
+		Stream:      func(s *Stream) *EventSchema { return &s.Schema },
+		Queue:       func(q *Queue) *EventSchema { return &q.Schema },
+		Consumer:    func(*Consumer) *EventSchema { return nil },
+		Schedule:    func(*Schedule) *EventSchema { return nil },
+	})
+	return e, e != nil
+}
+
+// ColumnSchemaOf returns the columns, the CHECK constraints, the LINKs, and
+// TENANT KEY of d, a table, a Stream, or a Queue. It returns false for
+// another object.
+func ColumnSchemaOf(d Descriptor) (*ColumnSchema, bool) {
+	s := MatchDescriptor(d, DescriptorCases[*ColumnSchema]{
+		Namespace:   func(*Namespace) *ColumnSchema { return nil },
+		NominalType: func(*NominalType) *ColumnSchema { return nil },
+		Table:       func(t *Table) *ColumnSchema { return &t.ColumnSchema },
+		Stream:      func(s *Stream) *ColumnSchema { return &s.Schema.ColumnSchema },
+		Queue:       func(q *Queue) *ColumnSchema { return &q.Schema.ColumnSchema },
+		Consumer:    func(*Consumer) *ColumnSchema { return nil },
+		Schedule:    func(*Schedule) *ColumnSchema { return nil },
+	})
+	return s, s != nil
 }
 
 // Namespace is the definition of a namespace.
@@ -68,48 +160,31 @@ const KeyVersion1 KeyVersion = 1
 // that a new table gets.
 const NewTableKeyVersion = KeyVersion1
 
-// Table is the definition of a table.
+// Table is the definition of a table. The embedded ColumnSchema holds its
+// columns, CHECK constraints, LINKs, and TENANT KEY.
 type Table struct {
 	// ID is the object ID of the table. It is the part of the descriptor key,
 	// and not a part of the value.
 	ID ObjectID
-	// Columns are the columns of the table, in the order of the table.
-	Columns []Column
+	ColumnSchema
 	// PrimaryKey is the primary key of the table.
 	PrimaryKey PrimaryKey
 	// KeyVersion is the version of the encoding of the keys of the rows.
 	KeyVersion KeyVersion
-	// MaxColumnID, MaxIndexID, and MaxConstraintID are the highest IDs that
-	// the table gave to a column, to an index, and to a constraint. They only
-	// grow. 0 is the value before the table gives the first ID.
-	MaxColumnID     ColumnID
-	MaxIndexID      IndexID
-	MaxConstraintID ConstraintID
-	// TenantColumn is the ID of the tenant column: the column of TENANT KEY.
-	// It is 0 when the table has no TENANT KEY. The tenant column decides the
-	// tenant of each row, and the table never changes it. TenantType is the
-	// tenant type of the tenant column, or 0 when the table has no TENANT
-	// KEY. The tenant column is of the tenant type, does not allow NULL, and
-	// has no DEFAULT, no AUTO_INCREMENT, and no generated expression.
-	TenantColumn ColumnID
-	TenantType   ObjectID
-	// Indexes are the secondary indexes, Uniques the unique constraints, and
-	// Checks the CHECK constraints of the table, each in the order of their
-	// IDs. The primary key is not among them.
+	// MaxIndexID is the highest ID that the table gave to an index. It only
+	// grows. 0 is the value before the table gives the first ID.
+	MaxIndexID IndexID
+	// Indexes are the secondary indexes and Uniques the unique constraints of
+	// the table, each in the order of their IDs. The primary key is not
+	// among them.
 	Indexes []Index
 	Uniques []Unique
-	Checks  []Check
 	// Shared is true for a SHARED standard table readable from tenanted
 	// requests. A table cannot declare both Shared and TenantColumn. Scope
 	// gives the scope of the table from the two.
 	Shared bool
-	// MaxLinkID is the highest ID that the table gave to a table-level LINK.
-	// It only grows. 0 is the value before the table gives the first ID.
-	MaxLinkID LinkID
-	// Links are the table-level LINK definitions of the table, in the order of
-	// their IDs. IncomingTableLinks are the table-level LINKs of tables that
-	// point to t, in the order of their tables and then link IDs.
-	Links              []Link
+	// IncomingTableLinks are the table-level LINKs of tables that point to
+	// t, in the order of their tables and then link IDs.
 	IncomingTableLinks []IncomingTableLink
 }
 
@@ -162,23 +237,6 @@ func NewTable(id ObjectID) *Table {
 // Object returns the kind and the ID of the table.
 func (t *Table) Object() NameTarget { return NameTarget{Kind: KindTable, ID: t.ID} }
 
-// AddColumn adds a column with the name and the type to the end of the
-// columns of t. The column gets the ID after t.MaxColumnID, and each field
-// of a Struct in typ gets an ID of the column, from 1 up. AddColumn fails
-// when t has given the highest ColumnID.
-func (t *Table) AddColumn(name string, typ types.Type) (ColumnID, error) {
-	if t.MaxColumnID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the column %q to the table %d: the table has given every column ID up to %d", name, t.ID, t.MaxColumnID)
-	}
-	typ, maxField, err := typ.GiveFieldIDs(0)
-	if err != nil {
-		return 0, fmt.Errorf("add the column %q to the table %d: %w", name, t.ID, err)
-	}
-	t.MaxColumnID++
-	t.Columns = append(t.Columns, Column{ID: t.MaxColumnID, Name: name, Type: typ, MaxFieldID: maxField})
-	return t.MaxColumnID, nil
-}
-
 // SetPrimaryKey makes the columns columns, in that order, the primary key of
 // t, with the name name. The key gets the constraint ID after
 // t.MaxConstraintID. SetPrimaryKey fails when t has a primary key, or when t
@@ -223,64 +281,18 @@ func (t *Table) Scope() TableScope {
 	return ScopeGlobal
 }
 
-// HasTenant reports whether t has a tenant column. The keys of the rows of
-// such a table have a tenant ID.
-func (t *Table) HasTenant() bool { return t.TenantColumn != 0 }
-
 // TenantTypeID returns the tenant type ID that the keys of the rows of t
 // have: TenantType, the tenant type of the tenant column, or 0 when t has
 // no tenant column.
 func (t *Table) TenantTypeID() uint64 { return uint64(t.TenantType) }
 
-// validateTenant checks the tenant column and the tenant type of t.
+// validateTenant checks the tenant column and the tenant type of t, and
+// that t does not declare both TENANT KEY and SHARED.
 func (t *Table) validateTenant() error {
-	if !t.HasTenant() {
-		if t.TenantType != 0 {
-			return fmt.Errorf("the table %d has the tenant type %d and no tenant column", t.ID, t.TenantType)
-		}
-		return nil
-	}
-	if t.Shared {
+	if t.HasTenant() && t.Shared {
 		return fmt.Errorf("the table %d declares both TENANT KEY and SHARED", t.ID)
 	}
-	pos, found := t.ColumnIndex(t.TenantColumn)
-	if !found {
-		return fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.ID, t.TenantColumn)
-	}
-	c := t.Columns[pos]
-	switch {
-	case c.Type.Kind() != types.Nominal || !c.Type.NominalTarget().IsTenant:
-		return fmt.Errorf("the tenant column %q of the table %d has the type %s, which is no tenant type", c.Name, t.ID, c.Type)
-	case ObjectID(c.Type.NominalTarget().ID) != t.TenantType:
-		return fmt.Errorf("the tenant column %q of the table %d has the type %s, and the table has the tenant type %d", c.Name, t.ID, c.Type, t.TenantType)
-	case c.Type.Nullable():
-		return fmt.Errorf("the tenant column %q of the table %d allows NULL", c.Name, t.ID)
-	case c.Default != nil || c.Generated != nil || c.AutoIncrement:
-		return fmt.Errorf("the tenant column %q of the table %d has DEFAULT, AUTO_INCREMENT, or a generated expression", c.Name, t.ID)
-	}
-	return nil
-}
-
-// ColumnIndex returns the position of the column id in t.Columns. found is
-// false when t has no such column.
-func (t *Table) ColumnIndex(id ColumnID) (i int, found bool) {
-	for i, c := range t.Columns {
-		if c.ID == id {
-			return i, true
-		}
-	}
-	return 0, false
-}
-
-// ColumnIndexByName returns the position of the column name in t.Columns. found
-// is false when t has no such column.
-func (t *Table) ColumnIndexByName(name string) (i int, found bool) {
-	for i, c := range t.Columns {
-		if c.Name == name {
-			return i, true
-		}
-	}
-	return 0, false
+	return t.ColumnSchema.validateTenant(fmt.Sprintf("the table %d", t.ID))
 }
 
 // validate checks that t is a definition that a build can read and write:
@@ -417,26 +429,30 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 	if err := d.validate(); err != nil {
 		return nil, fmt.Errorf("encode a descriptor: %w", err)
 	}
-	var msg internalv1.Descriptor
-	switch d := d.(type) {
-	case *Namespace:
-		msg.Kind = &internalv1.Descriptor_Namespace{Namespace: &internalv1.NamespaceDescriptor{}}
-	case *Table:
-		msg.Kind = &internalv1.Descriptor_Table{Table: tableMessage(d)}
-	case *Stream:
-		msg.Kind = &internalv1.Descriptor_Stream{Stream: streamMessage(d)}
-	case *Consumer:
-		msg.Kind = &internalv1.Descriptor_Consumer{Consumer: consumerMessage(d)}
-	case *NominalType:
-		msg.Kind = &internalv1.Descriptor_NominalType{NominalType: nominalTypeMessage(d)}
-	case *Queue:
-		msg.Kind = &internalv1.Descriptor_Queue{Queue: queueMessage(d)}
-	case *Schedule:
-		msg.Kind = &internalv1.Descriptor_Schedule{Schedule: scheduleMessage(d)}
-	default:
-		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *NominalType, *Table, *Stream, *Queue, *Consumer, and *Schedule", d)
-	}
-	value, err := marshal(&msg)
+	msg := MatchDescriptor(d, DescriptorCases[*internalv1.Descriptor]{
+		Namespace: func(*Namespace) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Namespace{Namespace: &internalv1.NamespaceDescriptor{}}}
+		},
+		NominalType: func(n *NominalType) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_NominalType{NominalType: nominalTypeMessage(n)}}
+		},
+		Table: func(t *Table) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: tableMessage(t)}}
+		},
+		Stream: func(s *Stream) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: streamMessage(s)}}
+		},
+		Queue: func(q *Queue) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Queue{Queue: queueMessage(q)}}
+		},
+		Consumer: func(c *Consumer) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Consumer{Consumer: consumerMessage(c)}}
+		},
+		Schedule: func(s *Schedule) *internalv1.Descriptor {
+			return &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: scheduleMessage(s)}}
+		},
+	})
+	value, err := marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("encode the descriptor of the %s %d: %w", d.Object().Kind, d.Object().ID, err)
 	}
@@ -753,9 +769,17 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 		}
 		d = q
 	case *internalv1.Descriptor_Consumer:
-		d = consumer(id, kind.Consumer)
+		c, err := consumer(id, kind.Consumer)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		d = c
 	case *internalv1.Descriptor_Schedule:
-		d = schedule(id, kind.Schedule)
+		s, err := schedule(id, kind.Schedule)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		d = s
 	case *internalv1.Descriptor_NominalType:
 		nt, err := nominalType(id, kind.NominalType)
 		if err != nil {
@@ -775,15 +799,17 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 // column has a type that this build does not know.
 func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	t := &Table{
-		ID:              id,
-		KeyVersion:      KeyVersion(msg.GetKeyVersion()),
-		MaxColumnID:     ColumnID(msg.GetMaxColumnId()),
-		MaxIndexID:      IndexID(msg.GetMaxIndexId()),
-		MaxConstraintID: ConstraintID(msg.GetMaxConstraintId()),
-		TenantColumn:    ColumnID(msg.GetTenantColumnId()),
-		TenantType:      ObjectID(msg.GetTenantTypeId()),
-		Shared:          msg.GetIsShared(),
-		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
+		ID: id,
+		ColumnSchema: ColumnSchema{
+			MaxColumnID:     ColumnID(msg.GetMaxColumnId()),
+			MaxConstraintID: ConstraintID(msg.GetMaxConstraintId()),
+			MaxLinkID:       LinkID(msg.GetMaxLinkId()),
+			TenantColumn:    ColumnID(msg.GetTenantColumnId()),
+			TenantType:      ids.TenantTypeID(msg.GetTenantTypeId()),
+		},
+		KeyVersion: KeyVersion(msg.GetKeyVersion()),
+		MaxIndexID: IndexID(msg.GetMaxIndexId()),
+		Shared:     msg.GetIsShared(),
 	}
 	var err error
 	if t.Columns, err = columnsOf(fmt.Sprintf("the table %d", id), msg.GetColumns()); err != nil {

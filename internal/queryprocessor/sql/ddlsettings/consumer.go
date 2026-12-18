@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -38,10 +39,10 @@ func CheckConsumer(op Op, list []*syntax.Setting, perTenant bool) (map[string]Va
 // retry_delay_max, maxMicros, in the definition of a Consumer or a Queue
 // after a CREATE or an ALTER. A retry_delay_min above retry_delay_max fails
 // with INVALID_VALUE.
-func CheckRetryDelays(minMicros, maxMicros int64) error {
+func CheckRetryDelays(minMicros, maxMicros ids.DurationMicros) error {
 	if minMicros > maxMicros {
 		//msgcheck:allow the message holds two settings of a consumer, which name no data
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the setting retry_delay_min of %s is above the setting retry_delay_max of %s", formatMicros(minMicros), formatMicros(maxMicros)))
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the setting retry_delay_min of %s is above the setting retry_delay_max of %s", formatMicros(int64(minMicros)), formatMicros(int64(maxMicros))))
 	}
 	return nil
 }

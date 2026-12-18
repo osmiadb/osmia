@@ -39,7 +39,7 @@ func newStagedEvents(t *testing.T, kind catalog.ObjectKind) *stagedEvents {
 	return &stagedEvents{pageTestTxn: newPageTestTxn(newEventsCatalog(t, kind)), taken: map[string]bool{}}
 }
 
-func (s *stagedEvents) Emit(_ catalog.ObjectID, _, _ string, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
+func (s *stagedEvents) Emit(_ catalog.ObjectID, _ catalog.ObjectKind, _ string, e logentry.StreamEvent, sch commitrequest.Schedule, _ int) (txn.Emitted, error) {
 	if e.HasName {
 		s.nameReads++
 		if s.taken[e.Name] {
@@ -77,7 +77,8 @@ func (s *stagedEvents) ks(t *testing.T) []int64 {
 
 // eventColumnsOf returns the columns of the events of public.ev of c.
 func eventColumnsOf(c eventsCatalog) []catalog.Column {
-	return bind.EventSchemaOf(c.events).Columns
+	e, _ := catalog.EventsOf(c.events)
+	return e.Columns
 }
 
 // rowErrorsOf returns the positions and the reasons of the RowErrors res.

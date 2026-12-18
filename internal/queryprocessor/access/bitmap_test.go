@@ -289,10 +289,10 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 	t.Helper()
 	var cols []catalog.Column
 	var tenantCol catalog.ColumnID
-	var tenantType catalog.ObjectID
+	var tenantType ids.TenantTypeID
 	var nextID catalog.ColumnID = 1
 	if tenanted {
-		tenantCol, tenantType = nextID, typestest.TenantTypeID
+		tenantCol, tenantType = nextID, ids.TenantTypeID(typestest.TenantTypeID)
 		cols = append(cols, catalog.Column{ID: nextID, Name: "tenant_id", Type: stringType})
 		nextID++
 	}
@@ -319,24 +319,26 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 	cols = append(cols, catalog.Column{ID: noteCol, Name: "note", Type: nullString})
 
 	def := &catalog.Table{
-		ID:           id,
-		TenantColumn: tenantCol,
-		TenantType:   tenantType,
-		Columns:      cols,
-		PrimaryKey:   catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
+		ID: id,
+		ColumnSchema: catalog.ColumnSchema{
+			TenantColumn: tenantCol,
+			TenantType:   tenantType,
+			Columns:      cols,
+			Links: []catalog.Link{
+				{ID: 1, Name: "parent_link", Columns: []catalog.ColumnID{parentCol}, TargetTable: 100, TargetSchema: "public", TargetName: "parents"},
+			},
+			MaxColumnID: noteCol,
+			MaxLinkID:   1,
+		},
+		PrimaryKey: catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
 		Indexes: []catalog.Index{
 			{ID: 1, Column: statusCol, KeyVersion: catalog.KeyVersion1},
 			{ID: 2, Column: scoreCol, KeyVersion: catalog.KeyVersion1},
 			{ID: 3, Column: tagsCol, KeyVersion: catalog.KeyVersion1},
 			{ID: 4, Column: parentCol, KeyVersion: catalog.KeyVersion1},
 		},
-		Links: []catalog.Link{
-			{ID: 1, Name: "parent_link", Columns: []catalog.ColumnID{parentCol}, TargetTable: 100, TargetSchema: "public", TargetName: "parents"},
-		},
-		MaxColumnID: noteCol,
-		MaxIndexID:  4,
-		MaxLinkID:   1,
-		KeyVersion:  1,
+		MaxIndexID: 4,
+		KeyVersion: 1,
 	}
 	tbl := Table{TableRef: catalog.TableRef{Def: def, Name: "public.items"}}
 	if tenanted {
@@ -692,16 +694,18 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	// 4. Incoming LINK check rejects parent delete while r1Moved points to parent 500.
 	parentTbl := Table{TableRef: catalog.TableRef{
 		Def: &catalog.Table{
-			ID:           100,
-			TenantColumn: 1,
-			TenantType:   typestest.TenantTypeID,
-			Columns: []catalog.Column{
-				{ID: 1, Name: "tenant_id", Type: stringType},
-				{ID: 2, Name: "id", Type: int64Type},
+			ID: 100,
+			ColumnSchema: catalog.ColumnSchema{
+				TenantColumn: 1,
+				TenantType:   typestest.TenantTypeID,
+				Columns: []catalog.Column{
+					{ID: 1, Name: "tenant_id", Type: stringType},
+					{ID: 2, Name: "id", Type: int64Type},
+				},
+				MaxColumnID: 2,
 			},
-			PrimaryKey:  catalog.PrimaryKey{Name: "parents_pkey", Columns: []catalog.ColumnID{2}},
-			MaxColumnID: 2,
-			KeyVersion:  1,
+			PrimaryKey: catalog.PrimaryKey{Name: "parents_pkey", Columns: []catalog.ColumnID{2}},
+			KeyVersion: 1,
 		},
 		Name: "public.parents",
 		Links: &catalog.Links{
@@ -1077,18 +1081,20 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	notNullArrTbl := Table{TableRef: catalog.TableRef{
 		Def: &catalog.Table{
 			ID: 24,
-			Columns: []catalog.Column{
-				{ID: 1, Name: "id", Type: int64Type},
-				{ID: 2, Name: "tags", Type: func() types.Type {
-					a, _ := types.ArrayOf(stringType)
-					return a
-				}()},
+			ColumnSchema: catalog.ColumnSchema{
+				Columns: []catalog.Column{
+					{ID: 1, Name: "id", Type: int64Type},
+					{ID: 2, Name: "tags", Type: func() types.Type {
+						a, _ := types.ArrayOf(stringType)
+						return a
+					}()},
+				},
+				MaxColumnID: 2,
 			},
-			PrimaryKey:  catalog.PrimaryKey{Name: "p", Columns: []catalog.ColumnID{1}},
-			Indexes:     []catalog.Index{{ID: 1, Column: 2, KeyVersion: catalog.KeyVersion1}},
-			MaxColumnID: 2,
-			MaxIndexID:  1,
-			KeyVersion:  1,
+			PrimaryKey: catalog.PrimaryKey{Name: "p", Columns: []catalog.ColumnID{1}},
+			Indexes:    []catalog.Index{{ID: 1, Column: 2, KeyVersion: catalog.KeyVersion1}},
+			MaxIndexID: 1,
+			KeyVersion: 1,
 		},
 		Name: "public.nn_arr",
 	}}

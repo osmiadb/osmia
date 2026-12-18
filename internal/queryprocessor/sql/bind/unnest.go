@@ -620,7 +620,7 @@ func (b *binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, erro
 	if err != nil {
 		return nil, err
 	}
-	dl := catalog.DeadLetters{Kind: target.Kind, ID: target.ID, Stream: target.ID}
+	dl := catalog.DeadLetters{Kind: target.Kind, ID: target.ID, EventsObjectID: target.ID}
 	var events *catalog.EventSchema
 	eventsSchema, eventsObject := nsName, name.Name.Name
 	switch d := d.(type) {
@@ -630,7 +630,7 @@ func (b *binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, erro
 			return nil, err
 		}
 		if s, isStream := st.(*catalog.Stream); ok && isStream {
-			dl.Stream, events = d.Stream, &s.Schema
+			dl.EventsObjectID, events = d.Stream, &s.Schema
 			eventsSchema, eventsObject = d.StreamSchema, d.StreamName
 		}
 	case *catalog.Queue:
@@ -646,7 +646,7 @@ func (b *binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, erro
 	if target.Kind == catalog.KindQueue || target.Kind == catalog.KindSchedule {
 		kind = target.Kind
 	}
-	if err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.Stream, Events: events, Name: full}); err != nil {
+	if err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.EventsObjectID, Events: events, Name: full}); err != nil {
 		return nil, at(err, pos)
 	}
 	return &EventOwner{
@@ -676,7 +676,7 @@ func ownerRelation(o *EventOwner, system []catalog.StreamColumn, at int, alias *
 	s := Stream{StreamRef: catalog.StreamRef{Events: o.Events, Every: o.Every}, Schema: o.Schema, Object: o.Object, Reads: o.Reads}
 	r := eventRelation(s, system, false, alias)
 	r.at = at
-	r.eventsID, r.eventsName = o.Stream, o.EventsSchema+"."+o.EventsObject
+	r.eventsID, r.eventsName = o.EventsObjectID, o.EventsSchema+"."+o.EventsObject
 	return r
 }
 

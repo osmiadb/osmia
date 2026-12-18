@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -384,7 +385,7 @@ func eventsCases() []eventsCase {
 			breaks: map[string]func(*testing.T, eventDef){"settings": func(_ *testing.T, d eventDef) { d.stream.HasMaxAge = false }}},
 		{name: "queue settings", base: evTestQueue, stmts: []string{"ALTER QUEUE alt_ev_q SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5, max_size = '1 MiB')"},
 			edit: func(_ *testing.T, d eventDef) {
-				d.queue.MaxInflight, d.queue.AckWaitMicros, d.queue.MaxDeliver, d.queue.MaxSizeBytes = 8, (10 * time.Second).Microseconds(), 5, 1<<20
+				d.queue.MaxInflight, d.queue.AckWait, d.queue.MaxDeliver, d.queue.MaxSizeBytes = opt.Some[uint64](8), micros(10*time.Second), 5, 1<<20
 			},
 			breaks: map[string]func(*testing.T, eventDef){"settings": otherSize}},
 		{name: "ADD COLUMN Nullable", base: evTestStream, stmts: []string{"ALTER STREAM alt_ev_s ADD COLUMN c1 Nullable(INT64)"},
@@ -783,7 +784,7 @@ func TestAnEmitThatNamesAMissingNameDoesNotRunOnTheState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}
+	schema := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "k", Type: types.Of(types.Int64)}, {ID: 2, Name: "c", Type: nullable}}, MaxColumnID: 2}}
 	for id, name := range map[catalog.ObjectID]string{21: "alt_ev_a", 22: "alt_ev_b"} {
 		m.events.named = append(m.events.named, eventName{name: name, id: id, from: 1})
 		m.events.versions[id] = []eventVersion{{lsn: 1, table: sqlmodel.EventTable(id, schema)}}

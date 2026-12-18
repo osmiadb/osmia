@@ -50,6 +50,13 @@ func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 	snap := func(v View) *shardSnap { return &shardSnap{view: v} }
 	closed := snap(closingView{})
 	closed.closeView(ended)
+	// A snapshot that built its projection before it ended fails in the read
+	// of the files, not in the read of its view.
+	late := snap(projectionView{View: closingView{}, Projection: accesstest.New()})
+	if _, ok, err := late.columnar(); err != nil || !ok {
+		t.Fatalf("columnar of a snapshot with a projection = %v, %v; want it", ok, err)
+	}
+	late.closeView(ended)
 	withFile := snap(probeView{View: closingView{}, Projection: accesstest.New()})
 	noFile := snap(projectionView{View: closingView{}, Projection: accesstest.New()})
 	for _, c := range []struct {
@@ -59,6 +66,7 @@ func TestProjectedOfAMultiViewGivesTheFailureOfTheReadOfTheFiles(t *testing.T) {
 		err   error
 	}{
 		{"ended", []*shardSnap{noFile, closed}, false, ended},
+		{"ended after its projection", []*shardSnap{noFile, late}, false, ended},
 		{"a file", []*shardSnap{noFile, withFile}, true, nil},
 		{"no file", []*shardSnap{noFile, snap(closingView{})}, false, nil},
 	} {

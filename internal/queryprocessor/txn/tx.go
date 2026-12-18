@@ -302,8 +302,10 @@ var _ Columnar = (*Tx)(nil)
 // Columnar returns the columnar projection of the state that t reads, and
 // false when its snapshot has none.
 func (t *Tx) Columnar() (Columnar, bool) {
-	_, ok := t.snapshot.Columnar()
-	return t, ok
+	if _, ok := t.snapshot.Columnar(); !ok {
+		return nil, false
+	}
+	return t, true
 }
 
 // ColumnarView returns the projection of the snapshot that t reads, which

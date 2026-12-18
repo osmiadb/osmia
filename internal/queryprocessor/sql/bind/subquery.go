@@ -22,7 +22,7 @@ import (
 // A subquery that reads no row outside itself, and is not Volatile, gives
 // the same rows at each run in a statement. Its expression computes what it
 // needs from the first run, and the statement keeps that through
-// Env.Queries.Keep: the answer of EXISTS, the value of a subquery that gives
+// Keep: the answer of EXISTS, the value of a subquery that gives
 // one value, and the set of the values of IN. Another subquery runs again at
 // each evaluation of its expression, for the row of the evaluation. No
 // expression turns a subquery into a join.
@@ -210,11 +210,11 @@ func (q *Subquery) Fixed() bool { return q.Deps.None() && !q.Volatile }
 // evaluation, and hold counts the rows that its result holds until the
 // statement ends. For another q, build runs at each evaluation, and its
 // result holds nothing after it, so hold counts nothing.
-func keep[R any](q *Subquery, env *Env, build func(hold func(size int) error) (R, error)) (R, error) {
+func keep[R any](q *Subquery, slot SubquerySlot[R], env *Env, build func(hold func(size int) error) (R, error)) (R, error) {
 	if !q.Fixed() {
 		return build(func(int) error { return nil })
 	}
-	return Keep(env.Queries.SubqueryCache(), SlotOf[R](q), build)
+	return Keep(env.Queries.SubqueryCache(), slot, build)
 }
 
 // oneColumn returns the column of the subquery q, which what names, and
@@ -242,7 +242,7 @@ func (b *binder) compileExists(e *syntax.Exists, sc *scope) (*Expr, error) {
 		if x.Semi != nil {
 			return x.Semi.eval(row, env)
 		}
-		found, err := keep(q, env, func(func(int) error) (bool, error) {
+		found, err := keep(q, BoolSlot(q), env, func(func(int) error) (bool, error) {
 			found := false
 			err := env.Queries.Run(q, row, env, func([]types.Value, int) (bool, error) {
 				found = true
@@ -311,7 +311,7 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 		q.Holds = !q.Fixed()
 	}
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-		return keep(q, env, func(hold func(int) error) (types.Value, error) {
+		return keep(q, ValueSlot(q), env, func(hold func(int) error) (types.Value, error) {
 			v, rows := types.Null(), 0
 			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
 				if rows++; rows > 1 {
@@ -417,7 +417,7 @@ func (q *Subquery) in(a types.Value, row []types.Value, env *Env) (types.Truth, 
 	if !q.Fixed() {
 		return inRows(q, a, row, env)
 	}
-	set, err := keep(q, env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, row, env, hold) })
+	set, err := keep(q, valueSetSlot(q), env, func(hold func(int) error) (*valueSet, error) { return collectValues(q, row, env, hold) })
 	if err != nil {
 		return types.Unknown, err
 	}
@@ -449,7 +449,7 @@ func (x *Expr) Values(env *Env) ([]types.Value, error) {
 // ValuesWithNull returns the non-NULL values of the Fixed subquery of x (as
 // Values does) and whether the subquery produced a NULL value.
 func (x *Expr) ValuesWithNull(env *Env) ([]types.Value, bool, error) {
-	set, err := keep(x.Query, env, func(hold func(int) error) (*valueSet, error) { return collectValues(x.Query, nil, env, hold) })
+	set, err := keep(x.Query, valueSetSlot(x.Query), env, func(hold func(int) error) (*valueSet, error) { return collectValues(x.Query, nil, env, hold) })
 	if err != nil {
 		return nil, false, err
 	}
@@ -500,7 +500,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 	q.Holds = !q.Fixed()
 	one := len(cols) == 1
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
-		return keep(q, env, func(hold func(int) error) (types.Value, error) {
+		return keep(q, ValueSlot(q), env, func(hold func(int) error) (types.Value, error) {
 			var elems []types.Value
 			size := account.ValueSlotBytes
 			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {

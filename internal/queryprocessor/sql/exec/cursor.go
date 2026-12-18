@@ -38,10 +38,10 @@ type cursor struct {
 	busy bool
 }
 
-// cursorTxn is the Txn whose reads of ranges read through the cursor c. c
+// cursorTxn is the ReadContext whose reads of ranges read through the cursor c. c
 // reads one range at a time: a read of a range inside the fn of a read
 // through c, as a page of a link reads its target for each group of its
-// index, reads through the Txn.
+// index, reads through the ReadContext.
 type cursorTxn struct {
 	ReadContext
 	c txn.ReadCursor
@@ -50,7 +50,7 @@ type cursorTxn struct {
 }
 
 // Scan records the read of the range from lower up to upper, as the Scan of
-// the Txn does, and calls fn with each key of the range and its value, as
+// the ReadContext does, and calls fn with each key of the range and its value, as
 // LookupRange does.
 func (t *cursorTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := t.RecordReadRange(src, lower, upper); err != nil {
@@ -70,7 +70,7 @@ func (t *cursorTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn 
 }
 
 // LookupRange calls fn with each key from lower up to upper and its value,
-// through the cursor, or through the Txn inside a read through the cursor,
+// through the cursor, or through the ReadContext inside a read through the cursor,
 // and records no read.
 func (t *cursorTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
 	if t.busy {
@@ -133,8 +133,8 @@ func (c *cursor) release() {
 	}
 }
 
-// reader returns the Txn through which the read that claimed c reads: the
-// cursor, which the first read opens, or the Txn of the statement when c is
+// reader returns the Reader through which the read that claimed c reads: the
+// cursor, which the first read opens, or the ReadContext of the statement when c is
 // nil.
 func (r *run) reader(c *cursor) (access.Reader, error) {
 	if c == nil {

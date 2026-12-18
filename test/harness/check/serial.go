@@ -400,7 +400,8 @@ func DiffResponses(want, got *history.Response, steps []history.Step) string {
 // the read nearest its boundary: the first rows of the page from the
 // boundary on for a forward read, and its last rows, before the boundary,
 // for a backward read. So the two pages are the same when the shorter page
-// holds those rows of the longer one and stopped at the limit of its scan.
+// holds those rows of the longer one and stopped at the limit of its scan,
+// and the longer page has no more than page_size rows.
 // Two pages with the same number of rows hold the same rows. A page of
 // page_size rows did not stop at the limit, so the two such pages have the
 // same token ahead. The token back depends only on the request.
@@ -424,6 +425,9 @@ func diffPage(w, g history.StepResult, step history.Step, j int) string {
 	if len(g.Rows) < len(w.Rows) {
 		short, long = g.Rows, w.Rows
 		cut = ahead(g) && len(g.Rows) < int(step.PageSize)
+	}
+	if len(short) < len(long) && len(long) > int(step.PageSize) {
+		return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run, and page_size is %d", len(w.Rows), j, len(g.Rows), step.PageSize)
 	}
 	if len(short) < len(long) && !cut {
 		return fmt.Sprintf("gives %d rows for paginated statement %d, and %d in the serial run, and the page with fewer rows did not stop at the limit of its scan", len(w.Rows), j, len(g.Rows))

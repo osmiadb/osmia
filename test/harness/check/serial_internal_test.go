@@ -127,6 +127,9 @@ func TestDiffSerialTakesAPageThatStoppedAtTheLimitOfItsScan(t *testing.T) {
 		{"full backward pages with another token ahead", pageStep(history.PageBackward, "t"), pageResult("n", "", b, c), pageResult("n", "p", b, c), "gives prev_page_token=false for paginated statement 0, and true in the serial run"},
 		{"forward pages with another token back", pageStep(history.PageForward, "t"), pageResult("n", "", a), pageResult("", "p", a, b), "gives prev_page_token=false for paginated statement 0, and true in the serial run"},
 		{"pages of as many rows with other rows", pageStep(history.PageForward, ""), pageResult("n", "", a), pageResult("", "", b), "gives row 0 " + history.RowText(a) + " for paginated statement 0, and row 0 " + history.RowText(b) + " in the serial run"},
+		{"a forward page of the serial run that stopped, and a page of the run past page_size", pageStep(history.PageForward, ""), pageResult("", "", a, b, c), pageResult("n", "", a), "gives 3 rows for paginated statement 0, and 1 in the serial run, and page_size is 2"},
+		{"a forward page that stopped, and a page of the serial run past page_size", pageStep(history.PageForward, ""), pageResult("n", "", a), pageResult("", "", a, b, c), "gives 1 rows for paginated statement 0, and 3 in the serial run, and page_size is 2"},
+		{"a forward page that stopped with no row, and a page of the serial run past page_size", pageStep(history.PageForward, "t"), pageResult("n", "p"), pageResult("", "p", a, b, c), "gives 0 rows for paginated statement 0, and 3 in the serial run, and page_size is 2"},
 		{"a page whose count is not its rows", pageStep(history.PageForward, ""), func() history.StepResult { r := pageResult("n", "", a); r.Count = 2; return r }(), pageResult("", "", a, b), "gives the count 2 for statement 0, and 2 in the serial run"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

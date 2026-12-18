@@ -296,7 +296,9 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 	}()
 	rows := catalog.RowSpan(tbl.ID)
 	tx.Put(key(3), []byte("before"))
-	tx.DeleteRange(rows.Start, rows.End)
+	if err := tx.DeleteRange(rows.Start, rows.End); err != nil {
+		t.Fatal(err)
+	}
 	tx.Put(key(4), []byte("after"))
 	for id, want := range map[int64]bool{1: false, 3: false, 4: true} {
 		if _, found, err := tx.Lookup(key(id)); err != nil || found != want {

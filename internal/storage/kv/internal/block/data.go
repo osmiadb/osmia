@@ -128,13 +128,15 @@ func (d *Data) AppendKey(dst []byte, i int) []byte { return d.keys.appendKey(dst
 // Kind returns the kind of the item i.
 func (d *Data) Kind(i int) base.Kind { return base.Kind(d.kinds[i]) }
 
-// value returns the bytes of the value of the item i.
+// value returns the bytes of the value of the item i. Their capacity is
+// their length, so an append to them does not write over the next value.
 func (d *Data) value(i int) []byte {
 	start := uint32(0)
 	if i > 0 {
 		start = binary.LittleEndian.Uint32(d.valueEnds[4*(i-1):])
 	}
-	return d.values[start:binary.LittleEndian.Uint32(d.valueEnds[4*i:])]
+	end := binary.LittleEndian.Uint32(d.valueEnds[4*i:])
+	return d.values[start:end:end]
 }
 
 // Item returns the item i. Its key is appended to buf, and its value points

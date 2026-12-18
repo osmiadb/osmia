@@ -457,6 +457,28 @@ func TestNewTakesNoMemoryForTheBudget(t *testing.T) {
 	}
 }
 
+// Two readers of one block append to its bytes into arrays of their own,
+// also when the bytes that read returned have room past their length.
+func TestAppendsToTheBytesOfABlockDoNotShareAnArray(t *testing.T) {
+	c := New(2000)
+	read := func() ([]byte, error) { return append(make([]byte, 0, 64), "block"...), nil }
+	h1, err := c.Get(testKey(1), read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h1.Release()
+	h2, err := c.Get(testKey(1), read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2.Release()
+	a := append(h1.Bytes(), '1')
+	b := append(h2.Bytes(), '2')
+	if string(a) != "block1" || string(b) != "block2" {
+		t.Errorf("the appends of two readers of one block are %q and %q, want block1 and block2", a, b)
+	}
+}
+
 func TestABlockThatAHandleHoldsIsNotDropped(t *testing.T) {
 	c := New(2000)
 	var held []Handle

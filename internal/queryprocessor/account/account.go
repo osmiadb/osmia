@@ -25,8 +25,8 @@
 //
 // A structure that grows adds to the account and subtracts from it, and
 // holds no count of its own. The account counts encoded bytes, with one
-// function for each rule: WriteSize, KeyReadSize, RangeReadSize, and
-// ReverseBitmapReadSize. A row
+// function for each rule: WriteSize, RangeWriteSize, KeyReadSize,
+// RangeReadSize, and ReverseBitmapReadSize. A row
 // that a statement holds counts the bytes of its key and of its value as the
 // table stores them: the size that the scan of the rows gives, or for a row
 // that an UPDATE writes, the size of the encoded row. A
@@ -224,6 +224,19 @@ func (t *Transaction) WriteOfSize(key []byte, size int) error {
 // grow is always counted.
 func (t *Transaction) Replace(key, old, value []byte) error {
 	return t.changeWrites(WriteSize(key, old), WriteSize(key, value))
+}
+
+// RangeWriteSize returns the size of the delete of the range from lower up
+// to upper among the writes of a transaction: the bytes of its two ends. A
+// nil upper counts no byte.
+func RangeWriteSize(lower, upper []byte) int64 { return int64(len(lower) + len(upper)) }
+
+// ReplaceRanges counts the deletes of ranges of size bytes, as
+// RangeWriteSize gives them, in place of deletes of old bytes that t
+// counted before. It refuses the deletes as Write does, when the writes
+// grow. A change that does not make the writes grow is always counted.
+func (t *Transaction) ReplaceRanges(old, size int64) error {
+	return t.changeWrites(old, size)
 }
 
 // Unwrite removes value, the last write of t at key, from the count of the

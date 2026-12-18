@@ -768,7 +768,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 		if _, err := it.Execute(step("EMIT INTO s (type, payload) VALUES ('e', X'00')")); err != nil {
 			return Rollback, err
 		}
-		batchEmitWrites = it.tx.Statement(-1).Transaction().Writes()
+		batchEmitWrites = it.tx.Account().Writes()
 		return Rollback, nil
 	}); err != nil {
 		t.Fatal(err)

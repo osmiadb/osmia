@@ -7,7 +7,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
-	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -28,7 +27,7 @@ type Ranges interface {
 // deletion is one delete of ranges by a transaction: one range, or the
 // ranges that a Ranges built.
 type deletion struct {
-	ranges []logentry.TableDeleteRange
+	ranges []KeySpan
 	// of builds the ranges with the catalog. It is nil for a range that
 	// depends on no catalog.
 	of Ranges
@@ -37,28 +36,44 @@ type deletion struct {
 // delRanges records d, the delete of every key in each range of d: the keys
 // at the snapshot, and the writes of the transaction in the ranges before
 // the call, which it forgets. A key that the transaction writes after the
-// call stays. The buffer keeps d.
-func (b *buffer) delRanges(d deletion) {
+// call stays. The buffer keeps d, and the account counts the bounds of its
+// ranges. It fails with TX_TOO_LARGE, and records nothing, when the writes
+// would grow over their limit.
+func (b *buffer) delRanges(d deletion) error {
+	if err := b.acct.ReplaceRanges(0, rangesSize(d.ranges)); err != nil {
+		return err
+	}
 	for _, r := range d.ranges {
-		for _, k := range b.keys(r.Lower, r.Upper) {
+		for _, k := range b.keys(r) {
 			b.acct.Unwrite([]byte(k), b.writes[k].value)
 			delete(b.writes, k)
 		}
-		b.order.remove(string(r.Lower), r.Upper)
-		for _, k := range b.bitmapKeys(r.Lower, r.Upper) {
+		b.order.remove(r)
+		for _, k := range b.bitmapKeys(r) {
 			b.acct.UnwriteOfSize([]byte(k), bitmap.ChunkBitmapEncodedBytes)
 			delete(b.bitmaps, k)
 		}
-		b.bitmapOrder.remove(string(r.Lower), r.Upper)
+		b.bitmapOrder.remove(r)
 	}
 	b.deletes = append(b.deletes, d)
+	return nil
+}
+
+// rangesSize returns the size of the deletes of ranges among the writes of
+// a transaction.
+func rangesSize(ranges []KeySpan) int64 {
+	var n int64
+	for _, r := range ranges {
+		n += r.size()
+	}
+	return n
 }
 
 // dropped reports whether key is in a range that the transaction deleted.
 func (b *buffer) dropped(key []byte) bool {
 	for _, d := range b.deletes {
 		for _, r := range d.ranges {
-			if bytes.Compare(key, r.Lower) >= 0 && bytes.Compare(key, r.Upper) < 0 {
+			if r.Contains(key) {
 				return true
 			}
 		}
@@ -80,8 +95,9 @@ func (b *buffer) dependsOnCatalog() bool {
 // buildRanges builds the ranges of each delete that depends on the catalog
 // again, in the catalog whose tables are tables. The writes stay: a write
 // that the delete removed is gone, and a write after the delete stays, as
-// at the statement. It fails when a delete does not build, and the
-// transaction must not commit.
+// at the statement. The account counts the bounds of the new ranges in
+// place of the old. It fails when a delete does not build, or when the
+// writes would grow over their limit, and the transaction must not commit.
 func (b *buffer) buildRanges(tables []*catalog.Table) error {
 	for i, d := range b.deletes {
 		if d.of == nil {
@@ -91,6 +107,9 @@ func (b *buffer) buildRanges(tables []*catalog.Table) error {
 		if err != nil {
 			return err
 		}
+		if err := b.acct.ReplaceRanges(rangesSize(d.ranges), rangesSize(ranges)); err != nil {
+			return err
+		}
 		b.deletes[i].ranges = ranges
 	}
 	return nil
@@ -98,7 +117,7 @@ func (b *buffer) buildRanges(tables []*catalog.Table) error {
 
 // build returns the ranges that r builds in the catalog whose tables are
 // tables. It fails when r builds no range, or an empty one.
-func build(r Ranges, tables []*catalog.Table) ([]logentry.TableDeleteRange, error) {
+func build(r Ranges, tables []*catalog.Table) ([]KeySpan, error) {
 	spans, err := r.Build(tables)
 	if err != nil {
 		return nil, err
@@ -106,24 +125,34 @@ func build(r Ranges, tables []*catalog.Table) ([]logentry.TableDeleteRange, erro
 	if len(spans) == 0 {
 		return nil, errors.New("a delete of ranges that depend on the catalog built no range")
 	}
-	ranges := make([]logentry.TableDeleteRange, len(spans))
+	ranges := make([]KeySpan, len(spans))
 	for i, s := range spans {
 		if bytes.Compare(s.Start, s.End) >= 0 {
 			return nil, fmt.Errorf("a delete of ranges that depend on the catalog built the empty range [%x, %x)", s.Start, s.End)
 		}
-		ranges[i] = logentry.TableDeleteRange{Lower: s.Start, Upper: s.End}
+		if ranges[i], err = NewBoundedSpan(s.Start, s.End); err != nil {
+			return nil, err
+		}
 	}
 	return ranges, nil
 }
 
 // DeleteRange removes every key from lower up to upper: the keys at the
 // snapshot, and the keys that tx wrote before the call. A key that tx writes
-// after the call stays. tx keeps lower and upper.
-func (t *Tx) DeleteRange(lower, upper []byte) {
-	r := logentry.TableDeleteRange{Lower: lower, Upper: upper}
-	t.writes.delRanges(deletion{ranges: []logentry.TableDeleteRange{r}})
-	t.dropFloors([]logentry.TableDeleteRange{r})
-	t.wrote(r)
+// after the call stays. tx keeps lower and upper. The writes of tx count
+// the bytes of lower and upper. It fails, and removes nothing, when upper is
+// nil, and with TX_TOO_LARGE when the writes would grow over their limit.
+func (t *Tx) DeleteRange(lower, upper []byte) error {
+	r, err := NewBoundedSpan(lower, upper)
+	if err != nil {
+		return err
+	}
+	if err := t.writes.delRanges(deletion{ranges: []KeySpan{r}}); err != nil {
+		return err
+	}
+	t.dropFloors([]KeySpan{r})
+	t.wrote(r.deleteRange())
+	return nil
 }
 
 // DeleteRanges removes the ranges that r builds in the catalog of t, as
@@ -134,8 +163,8 @@ func (t *Tx) DeleteRange(lower, upper []byte) {
 // snapshot. A key that t writes after the call stays, also in a range that
 // the commit builds. A counter that a range deletes, as PURGE TENANT
 // deletes the counters of its tenant, loses the raise of RaiseOnCommit
-// before the call. It fails when t failed before, or when r does not
-// build.
+// before the call. It fails when t failed before, when r does not build,
+// and with TX_TOO_LARGE when the writes would grow over their limit.
 func (t *Tx) DeleteRanges(r Ranges) error {
 	if err := t.Failed(); err != nil {
 		return err
@@ -148,10 +177,12 @@ func (t *Tx) DeleteRanges(r Ranges) error {
 	if err != nil {
 		return err
 	}
-	t.writes.delRanges(deletion{ranges: ranges, of: r})
+	if err := t.writes.delRanges(deletion{ranges: ranges, of: r}); err != nil {
+		return err
+	}
 	t.dropFloors(ranges)
 	for _, m := range ranges {
-		t.wrote(m)
+		t.wrote(m.deleteRange())
 	}
 	return nil
 }

@@ -153,8 +153,9 @@ type Handle struct {
 }
 
 // Bytes returns the bytes of the block. The caller must not change them, and
-// must not use them after Release.
-func (h *Handle) Bytes() []byte { return h.data }
+// must not use them after Release. Their capacity is their length, so an
+// append of a reader writes into an array of its own.
+func (h *Handle) Bytes() []byte { return h.data[:len(h.data):len(h.data)] }
 
 // Release tells the cache that the reader no longer reads the block, and
 // makes h the zero Handle. Release of the zero Handle does nothing.

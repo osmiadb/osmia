@@ -636,7 +636,7 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader, first *exec.Result) ([]exec.
 		if err != nil {
 			return nil, err
 		}
-		txAcct := tx.Statement(-1).Transaction()
+		txAcct := tx.Account()
 		accounted := len(response)
 		completed := func() ([]byte, error) {
 			return finalizeRecordResponse(txAcct, b.key.record, b.key.fence, &accounted, &b.key.size, b.key.Response)

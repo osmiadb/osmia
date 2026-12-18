@@ -27,8 +27,7 @@ func TruncateTable(tx Txn, t Table) error {
 	if err := checkTruncate(tx, t, tenant.Key{}); err != nil {
 		return err
 	}
-	deleteSpans(tx, catalog.TruncateSpans(t.Def.ID))
-	return nil
+	return deleteSpans(tx, catalog.TruncateSpans(t.Def.ID))
 }
 
 // TruncateTenant removes the rows of the tenant id of the table t, which has
@@ -48,8 +47,7 @@ func TruncateTenant(tx Txn, t Table, id tenant.Key) error {
 	if err != nil {
 		return err
 	}
-	deleteSpans(tx, spans)
-	return nil
+	return deleteSpans(tx, spans)
 }
 
 // PurgeTenant returns the delete of PURGE TENANT of the tenant id, for
@@ -128,10 +126,13 @@ func (p purge) Build(tables []*catalog.Table) ([]keyspace.Span, error) {
 }
 
 // deleteSpans removes the keys of each span of spans.
-func deleteSpans(tx Txn, spans []keyspace.Span) {
+func deleteSpans(tx Txn, spans []keyspace.Span) error {
 	for _, span := range spans {
-		tx.DeleteRange(span.Start, span.End)
+		if err := tx.DeleteRange(span.Start, span.End); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // checkTruncate fails with DEPENDENTS_EXIST when an ENFORCED link of another

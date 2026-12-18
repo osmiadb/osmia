@@ -132,6 +132,19 @@ func TestDecodeAStoredDataBlock(t *testing.T) {
 	}
 }
 
+// An append to the value of an item writes into an array of its own, and
+// leaves the next value of the block as it is.
+func TestAnAppendToAValueLeavesTheNextValue(t *testing.T) {
+	phys, sum := buildData(t, []base.Item{{Key: []byte("a"), Kind: base.KindValue, Value: []byte("one")}, {Key: []byte("b"), Kind: base.KindValue, Value: []byte("two")}})
+	d := decodeData(t, phys, sum)
+	if grown := append(d.Item(nil, 0).Value, 'X'); string(grown) != "oneX" {
+		t.Fatalf("the append to the value of the item 0 is %q", grown)
+	}
+	if got := d.Item(nil, 1).Value; string(got) != "two" {
+		t.Errorf("the value of the item 1 after an append to the value of the item 0 is %q, want two", got)
+	}
+}
+
 func TestAnEmptyValueHasNoBytes(t *testing.T) {
 	phys, sum := buildData(t, []base.Item{{Key: []byte("a"), Kind: base.KindValue}, {Key: []byte("b"), Kind: base.KindValue, Value: []byte{}}})
 	d := decodeData(t, phys, sum)

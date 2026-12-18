@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -49,7 +50,7 @@ func (c *colTestTxn) ColumnarView(ids.ObjectID, keyspace.Tenant) (txn.ColumnarVi
 	return c.proj, nil
 }
 
-func (c *colTestTxn) Written([]byte, []byte, func([]byte, bool) error) (bool, error) {
+func (c *colTestTxn) Written([]byte, opt.Val[[]byte], func([]byte, bool) error) (bool, error) {
 	return false, nil
 }
 

@@ -138,6 +138,22 @@ func TestLineGetsTheTraceIDOfTheContext(t *testing.T) {
 	}
 }
 
+// The trace ID that a line gets goes into the line alone: the attributes of
+// the caller keep their array, also when it has room past their length.
+func TestTheTraceIDOfALineLeavesTheAttributesOfTheCaller(t *testing.T) {
+	var b bytes.Buffer
+	l := New(&b, slog.LevelDebug)
+	attrs := make([]slog.Attr, 1, 2)
+	attrs[0] = slog.Int("n", 1)
+	l.Debug(WithTraceID(t.Context(), "abc"), "detail", attrs...)
+	if spare := attrs[:2][1]; !spare.Equal(slog.Attr{}) {
+		t.Errorf("the array of the attributes of the caller holds %v past their length", spare)
+	}
+	if !strings.Contains(b.String(), `"trace_id":"abc"`) {
+		t.Errorf("wrote %q, want the trace ID", b.String())
+	}
+}
+
 func TestTraceID(t *testing.T) {
 	if _, ok := TraceID(t.Context()); ok {
 		t.Error("a new context has a trace ID")

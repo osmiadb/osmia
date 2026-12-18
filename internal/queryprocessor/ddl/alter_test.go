@@ -24,8 +24,9 @@ type rangesTxn struct {
 	deleted []keyspace.Span
 }
 
-func (r *rangesTxn) DeleteRange(lower, upper []byte) {
+func (r *rangesTxn) DeleteRange(lower, upper []byte) error {
 	r.deleted = append(r.deleted, keyspace.Span{Start: lower, End: upper})
+	return nil
 }
 
 // indexed returns a table with the ID id, an index of the column name, a

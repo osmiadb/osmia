@@ -38,8 +38,7 @@ func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.Ta
 	if err != nil {
 		return err
 	}
-	deleteSpans(tx, spans)
-	return nil
+	return deleteSpans(tx, spans)
 }
 
 // RenameTable moves the name of the table id in the namespace ns from from

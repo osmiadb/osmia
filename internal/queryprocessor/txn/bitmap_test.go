@@ -128,7 +128,7 @@ func TestBitmapOverlayReadYourOwnWritesModel(t *testing.T) {
 				}
 				upper = sp.End
 			}
-			tx.DeleteRange(lower, upper)
+			deleteRange(t, tx, lower, upper)
 			for k := range chunkBits {
 				if k >= string(lower) && k < string(upper) {
 					delete(chunkBits, k)
@@ -271,10 +271,10 @@ func TestBitmapDeleteRangeClearsEditsAndElidesEmptyChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 	recount(t, "before DeleteRange", tx)
-	tx.DeleteRange(sp.Start, sp.End)
+	deleteRange(t, tx, sp.Start, sp.End)
 	recount(t, "after DeleteRange", tx)
-	if tx.acct.Writes() != 0 {
-		t.Fatalf("Writes() after DeleteRange covering all bitmap edits = %d, want 0", tx.acct.Writes())
+	if want := int64(len(sp.Start) + len(sp.End)); tx.acct.Writes() != want {
+		t.Fatalf("Writes() after DeleteRange covering all bitmap edits = %d, want %d, the bounds of the range", tx.acct.Writes(), want)
 	}
 	req, _, err := tx.Request()
 	if err != nil {

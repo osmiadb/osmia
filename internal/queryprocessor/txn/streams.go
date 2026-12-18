@@ -145,9 +145,10 @@ type streamOp struct {
 	// TENANT. force is true for a PURGE TENANT FORCE.
 	tenant tenant.Key
 	force  bool
-	// dst is the receiver of the event of an EMIT ASYNC INTO, and schema and
-	// object the namespace and the name of its target.
-	dst            keyspace.Tenant
+	// src and dst are the sender and the receiver of the event of an EMIT
+	// ASYNC INTO, and schema and object the namespace and the name of its
+	// target.
+	src, dst       keyspace.Tenant
 	schema, object string
 	// objectType is the type of the object of an EMIT: STREAM, QUEUE, or
 	// SCHEDULE for a tick, of a TRUNCATE, as an error names it: STREAM or

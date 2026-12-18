@@ -116,8 +116,9 @@ type Txn interface {
 	// that the transaction writes after the call stays, and later reads of
 	// the transaction see only those keys in the range. The transaction
 	// keeps lower and upper, so the caller does not change them after the
-	// call.
-	DeleteRange(lower, upper []byte)
+	// call. It fails with TX_TOO_LARGE when the writes of the transaction
+	// would grow over their limit.
+	DeleteRange(lower, upper []byte) error
 	// Wrote reports whether the transaction wrote key: a Put or a Delete of
 	// key, which no later DeleteRange removed.
 	Wrote(key []byte) bool

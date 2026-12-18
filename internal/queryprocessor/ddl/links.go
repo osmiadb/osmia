@@ -139,7 +139,9 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 	for _, d := range tables {
 		tx.Delete(catalog.NameKey(d.ns, d.name))
 		tx.Delete(catalog.DescriptorKey(d.def.ID))
-		deleteSpans(tx, catalog.TableSpans(d.def.ID))
+		if err := deleteSpans(tx, catalog.TableSpans(d.def.ID)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -98,20 +98,20 @@ func TestTheCatalogIsDecodedOnceForEachVersion(t *testing.T) {
 func TestARequestChangesTheCatalogWhenItWritesAKeyOfTheCatalog(t *testing.T) {
 	for _, c := range []struct {
 		name  string
-		write func(tx *Tx)
+		write func(t *testing.T, tx *Tx)
 		// changes is true when the request changes the catalog, and own
 		// when the transaction reads its catalog from its writes.
 		changes, own bool
 	}{
-		{"a row", func(tx *Tx) { tx.Put([]byte("\x7frow"), []byte("v")) }, false, false},
-		{"a delete of the rows of a table", func(tx *Tx) {
+		{"a row", func(t *testing.T, tx *Tx) { tx.Put([]byte("\x7frow"), []byte("v")) }, false, false},
+		{"a delete of the rows of a table", func(t *testing.T, tx *Tx) {
 			rows := tablekey.TableRowGroupSpan(20)
-			tx.DeleteRange(rows.Start, rows.End)
+			deleteRange(t, tx, rows.Start, rows.End)
 		}, false, false},
-		{"a name", func(tx *Tx) { tx.Put(catalog.NameKey(catalog.PublicID, "t"), []byte("v")) }, true, true},
-		{"a delete of a definition", func(tx *Tx) { tx.Delete(catalog.DescriptorKey(20)) }, true, true},
-		{"a delete of the range of the definitions", func(tx *Tx) { tx.DeleteRange(keys.Descriptor.Tag(), keys.Descriptor.End()) }, true, true},
-		{"the mark of the counter of the IDs", func(tx *Tx) {
+		{"a name", func(t *testing.T, tx *Tx) { tx.Put(catalog.NameKey(catalog.PublicID, "t"), []byte("v")) }, true, true},
+		{"a delete of a definition", func(t *testing.T, tx *Tx) { tx.Delete(catalog.DescriptorKey(20)) }, true, true},
+		{"a delete of the range of the definitions", func(t *testing.T, tx *Tx) { deleteRange(t, tx, keys.Descriptor.Tag(), keys.Descriptor.End()) }, true, true},
+		{"the mark of the counter of the IDs", func(t *testing.T, tx *Tx) {
 			tx.Put([]byte("\x7frow"), []byte("v"))
 			if _, err := tx.NewObjectID(); err != nil {
 				t.Fatal(err)
@@ -120,7 +120,7 @@ func TestARequestChangesTheCatalogWhenItWritesAKeyOfTheCatalog(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx := New(newSnapshot(3), &counter{}, request(t))
-			c.write(tx)
+			c.write(t, tx)
 			req, failure, err := tx.Request()
 			if err != nil || failure != nil {
 				t.Fatalf("Request: %v, %v", failure, err)

@@ -70,9 +70,11 @@ type EntryColumn struct {
 	Descending bool
 }
 
-// appendEntryValues appends the encoding of each value of values to key. It
-// fails when a value that is not NULL has no kind.
+// appendEntryValues appends the encoding of each value of values to key, in
+// a new array: the room of key past its length stays as it is. It fails
+// when a value that is not NULL has no kind.
 func appendEntryValues(key []byte, values []EntryValue) ([]byte, error) {
+	key = key[:len(key):len(key)]
 	for i, e := range values {
 		start := len(key)
 		if e.null {

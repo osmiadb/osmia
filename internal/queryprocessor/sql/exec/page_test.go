@@ -95,13 +95,14 @@ func (m *pageTestTxn) Truncated(*catalog.Table, tenant.Key) {}
 func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 	return false
 }
-func (m *pageTestTxn) DeleteRange(lower, upper []byte) {
+func (m *pageTestTxn) DeleteRange(lower, upper []byte) error {
 	m.sorted = nil
 	for k := range m.keys {
 		if k >= string(lower) && (upper == nil || k < string(upper)) {
 			delete(m.keys, k)
 		}
 	}
+	return nil
 }
 func (m *pageTestTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return m.LookupRange(lower, upper, fn)

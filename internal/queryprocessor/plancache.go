@@ -219,15 +219,24 @@ func (s *planShard) put(e planEntry) {
 // bindStatement binds the statement parsed in the catalog of tx, with the
 // request req, and plans it.
 func bindStatement(tx bindSource, parsed *syntax.Parsed, req bind.Request) (*CachedBound, error) {
-	// The statements that change the definitions read the catalog through
-	// the transaction, and those reads have no source.
-	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
-	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	bound, err := bind.Bind(parsed, c, req)
+	bound, err := bind.Bind(parsed, bindCatalog(tx, parsed), req)
 	if err != nil {
 		return nil, err
 	}
 	return &CachedBound{Params: bound.Params, Optionals: bound.Optionals, Plan: plan.Build(bound.Statement)}, nil
+}
+
+// bindCatalog returns the catalog in which the statement parsed binds in tx.
+// The statements that change the definitions read the catalog through the
+// transaction, and those reads have no source. A statement that the cache
+// keeps has no such reads: a hit of the cache binds nothing, so a bind
+// that recorded a read would make a miss and a hit read other keys.
+func bindCatalog(tx bindSource, parsed *syntax.Parsed) bind.Catalog {
+	c := bind.Catalog{Uses: tx.Catalog(), Snapshot: tx.SnapshotCatalog()}
+	if !cacheable(parsed) {
+		c.Reads = catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
+	}
+	return c
 }
 
 // crossedTx is the transaction tx of a batch that runs a statement in the

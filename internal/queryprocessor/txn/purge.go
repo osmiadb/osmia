@@ -190,7 +190,9 @@ func (t *Tx) CheckDrained(tn tenant.Key) error {
 				d.truncate(op.stream)
 			}
 		case opEmitAsync:
-			d.outbox++
+			if op.src == kt {
+				d.outbox++
+			}
 		case opEmit:
 			seq := d.nextSeq[op.stream]
 			d.nextSeq[op.stream]++

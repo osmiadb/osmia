@@ -2,6 +2,7 @@ package access
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -133,7 +134,7 @@ func TestTheChecksOfALinkToAUniqueConstraintSeeTheEndOfTheStatement(t *testing.T
 		t.Fatalf("DELETE of a row whose tuple holds a NULL: %v", err)
 	}
 	for _, src := range m.readSources {
-		if _, ok := src.(*tableIncomingSource); ok {
+		if _, ok := src.(tableIncomingSource); ok {
 			t.Errorf("the DELETE of a row whose tuple holds a NULL reads the rows of the child through %v", src.ReadName())
 		}
 	}
@@ -186,4 +187,40 @@ func TestApplyRowChecksTheTupleThatAChangeTakesAway(t *testing.T) {
 	wantReason(t, "ApplyRow of a tuple that another row names", err, reasons.DependentsExist)
 	err = ApplyRow(m, statement(t), &cats, "VALUES", Change{Old: me, New: row(1, "new", types.StringValue("me"))})
 	wantReason(t, "ApplyRow of a row that keeps naming the tuple that it gives up", err, reasons.DependentsExist)
+}
+
+// The checks that ApplyRow makes for the tuples that several rows take
+// away read the child through one source: the source of a read of a link
+// is a value, so the sources of a statement do not grow with its rows.
+func TestTheChecksOfApplyRowShareOneSourceForEachReadOfALink(t *testing.T) {
+	m := newBitmapMemTxn()
+	parent, _ := linkedPair(t, true)
+	prow := func(id int64, code string) *Row {
+		return encoded(t, parent, []types.Value{types.Int64Value(id), types.StringValue(code)})
+	}
+	codes := []string{"A", "B", "C"}
+	var old []*Row
+	for i, code := range codes {
+		r := prow(int64(i+1), code)
+		if err := ApplyRow(m, statement(t), &parent, "VALUES", Change{New: r, N: i}); err != nil {
+			t.Fatal(err)
+		}
+		old = append(old, r)
+	}
+	m.resetCounters()
+	acct := statement(t)
+	for i, r := range old {
+		if err := ApplyRow(m, acct, &parent, "UPDATE", Change{Old: r, New: prow(int64(i+1), codes[i]+"2"), N: i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sources []catalog.ReadSource
+	for _, src := range m.readSources {
+		if _, ok := src.(tableIncomingSource); ok && !slices.Contains(sources, src) {
+			sources = append(sources, src)
+		}
+	}
+	if len(sources) != 1 {
+		t.Errorf("the checks of 3 rows read the child through %d sources, want 1", len(sources))
+	}
 }

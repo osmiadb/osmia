@@ -3,6 +3,8 @@
 package statemachine
 
 import (
+	"encoding/binary"
+	"errors"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -11,9 +13,11 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -105,6 +109,90 @@ func TestAViewDoesNotWaitWhileAWriteWaitsForRoom(t *testing.T) {
 		}
 		if err := it.m.Close(); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+// TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing breaks the
+// Table / State layer after the write of an install reserved its room, and
+// before it takes the store lock of the Views: the write of the batch fails
+// with the error of the break, the install retires no file, and its hold of
+// the files of the Store ends at once, so the file leaves the disk as soon
+// as the Store retires it.
+func TestAnInstallWhoseLayerBreaksAfterItsReservationRetiresNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var armed atomic.Bool
+		entered, release := make(chan struct{}), make(chan struct{})
+		diskErr := errors.New("the disk failed")
+		disk := vfs.NewMem()
+		fsys := vfs.NewFault(disk, func(class vfs.Class, name string) error {
+			if class == vfs.ClassWrite && strings.HasPrefix(name, path.Join("state", tablesDir)+"/") && armed.CompareAndSwap(true, false) {
+				close(entered)
+				<-release
+				return diskErr
+			}
+			return nil
+		})
+		it := openItMachine(t, fsys)
+		for i := range uint64(8) {
+			it.apply(itInsert(t, string(rune('a'+i)), i+1, int64(i))...)
+		}
+		it.seal(8)
+		it.apply(itInsert(t, "a", 1, 100)...)
+		old := it.m.ColumnarParts()[0].Hash
+		v, err := it.m.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := v.BuildRewrite(itTable, itType, old, []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}, func(r *columnar.Row, _, value []byte) (bool, error) {
+			r.KVBytes = uint32(len(value))
+			r.Values = append(r.Values[:0], columnar.Value{Int64: int64(binary.BigEndian.Uint64(value[len(value)-8:]))})
+			return true, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := it.m.prepareInstall(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The flush of the frozen memtable waits at the disk, and fails when
+		// the write has its room.
+		armed.Store(true)
+		if err := it.m.tables.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		var reserved atomic.Bool
+		SetCommitHook(func(stage CommitStage) {
+			if stage != StageWriteReserved || !reserved.CompareAndSwap(false, true) {
+				return
+			}
+			close(release)
+			synctest.Wait()
+		})
+		t.Cleanup(func() { SetCommitHook(nil) })
+		retired, err := in.commit()
+		if !reserved.Load() {
+			t.Fatal("the commit of the install reserved no room")
+		}
+		if !errors.Is(err, diskErr) || retired {
+			t.Fatalf("the commit of the install after the break = %t, %v, want the error of the break", retired, err)
+		}
+		if _, ok := it.m.col.store.Part(old); !ok {
+			t.Fatal("the install retired the old file, while the layer broke before its batch")
+		}
+		if err := v.Close(); err != nil && !errors.Is(err, diskErr) {
+			t.Fatal(err)
+		}
+		if err := it.m.col.store.Install(itTable, nil, [][32]byte{old}); err != nil {
+			t.Fatal(err)
+		}
+		if onDisk(t, disk, cpartPath(old)) {
+			t.Error("the old file stays on the disk after the Store retired it: the failed install kept a hold of it")
+		}
+		if err := it.m.Close(); !errors.Is(err, diskErr) {
+			t.Errorf("Close after the break = %v, want the error of the break", err)
 		}
 	})
 }

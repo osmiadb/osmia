@@ -470,8 +470,8 @@ func (e *Engine) ReserveWrite() (*Reservation, error) {
 // with no lock of the engine held but the lock of the steps. A Flush that
 // waits for the batch returns after the call. When Insert fails, or the
 // engine breaks before that flush, no one calls onDurable. onDurable may
-// call Batches and DurableApplied, and no other method of the engine. It
-// can be nil.
+// call Batches, Unflushed, and DurableApplied, and no other method of the
+// engine. It can be nil.
 //
 // A batch with a delete of a range that is not empty takes the time of the
 // engine when Insert starts. It does not freeze the active memtable: the
@@ -482,7 +482,9 @@ func (e *Engine) ReserveWrite() (*Reservation, error) {
 //
 // Insert refuses a batch with a key, or a bound of a range, of more than
 // base.MaxKeySize bytes. It returns an error with no mark of the disk, and
-// takes no part of the batch. The engine stays usable. An active memtable
+// takes no part of the batch. The engine stays usable. When the engine broke
+// or closed after ReserveWrite, Insert returns the error of Err, and takes
+// no part of the batch. An active memtable
 // that is not the one of r, or that is full, is a defect, which breaks the
 // engine.
 func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()) error {
@@ -504,6 +506,11 @@ func (r *Reservation) Insert(ops []memtable.Op, applied []byte, onDurable func()
 		at = e.tick()
 	}
 	e.mu.Lock()
+	if err := e.usable(); err != nil {
+		e.writing = false
+		e.mu.Unlock()
+		return err
+	}
 	m, seq := r.m, e.seq+1
 	if e.active != m || m.m.Full() {
 		e.mu.Unlock()
@@ -681,6 +688,16 @@ func (e *Engine) Batches() (written, durable uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.seq, e.durable
+}
+
+// Unflushed reports whether a batch that Write finished waits for the end
+// of the flush that makes it durable: the calls of onDurable of its batches
+// and of AfterFlush. So it stays true while those calls run, also when
+// Batches already reports the batch durable.
+func (e *Engine) Unflushed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.seq > e.reported
 }
 
 // DurableApplied returns the applied record of the durable state: the record

@@ -152,6 +152,10 @@ const (
 	// Views stopped, and before the Machine records the error that broke the
 	// layer.
 	StageBrokenReport
+	// StageWriteReserved runs in a write that changes the Columnar Store,
+	// after the Table / State layer reserved the room of its batch, and
+	// before the write takes the store lock of the Views.
+	StageWriteReserved
 )
 
 // Options are the options of Open.
@@ -584,6 +588,7 @@ func (m *Machine) writeWithStore(b *kv.Batch, retires bool, change func() error)
 		return err
 	}
 	defer r.Release()
+	commitStage(StageWriteReserved)
 	m.views.storeMu.Lock()
 	defer m.views.storeMu.Unlock()
 	var onDurable func()
@@ -756,15 +761,14 @@ func (m *Machine) CheckpointLSN() (logentry.LSN, error) {
 	return r.lsn, nil
 }
 
-// Unflushed reports whether the Table / State layer holds a batch that no
-// flush made durable. An install of the Columnar Store writes a batch with
-// no entry, so a Checkpoint then makes that batch durable, and lets go of
-// the files that it retired, also when the Machine applied no entry since
-// the last Checkpoint. The owner of the Machine calls it, as Apply.
-func (m *Machine) Unflushed() bool {
-	written, durable := m.tables.Batches()
-	return written > durable
-}
+// Unflushed reports whether the Table / State layer holds a batch whose
+// flush has not ended: no flush made it durable, or its flush still lets go
+// of the files that it retired. An install of the Columnar Store writes a
+// batch with no entry, so a Checkpoint then makes that batch durable, and
+// waits until the files that it retired leave the disk, also when the
+// Machine applied no entry since the last Checkpoint. The owner of the
+// Machine calls it, as Apply.
+func (m *Machine) Unflushed() bool { return m.tables.Unflushed() }
 
 // sceneCheckpointWritten is the scene of a checkpoint that a Machine made
 // durable.

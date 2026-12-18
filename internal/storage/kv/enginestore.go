@@ -619,7 +619,7 @@ func (s *EngineStore) ReserveWrite() (Reservation, error) {
 // makes the batch durable calls onDurable after the durable state holds the
 // batch, and before AfterFlush, from the goroutine of the flush with no lock
 // of the Store held: a Flush, a WaitFlushed, or a Close that waits for the
-// batch returns after the call. onDurable may call Batches and
+// batch returns after the call. onDurable may call Batches, Unflushed, and
 // DurableApplied, and no other method of the Store. When Insert fails, or
 // the Store breaks before that flush, no one calls onDurable, and the caller
 // keeps what it releases. onDurable can be nil.
@@ -632,9 +632,13 @@ func (r Reservation) Insert(b *Batch, onDurable func()) error {
 	return storeErr(r.r.Insert(ops, b.applied, onDurable))
 }
 
-// Release ends r with no batch. It does nothing after Insert or Release, so
-// a caller may defer it.
-func (r Reservation) Release() { r.r.Release() }
+// Release ends r with no batch. It does nothing after Insert or Release, or
+// on the zero Reservation, so a caller may defer it.
+func (r Reservation) Release() {
+	if r.r != nil {
+		r.r.Release()
+	}
+}
 
 func (s *EngineStore) Applied() ([]byte, error) {
 	rec, err := s.e.Applied()
@@ -647,6 +651,13 @@ func (s *EngineStore) Applied() ([]byte, error) {
 // Writes, so both are 0 before the first batch. An owner that is the only
 // writer reads the number of its own batch right after its Write.
 func (s *EngineStore) Batches() (written, durable uint64) { return s.e.Batches() }
+
+// Unflushed reports whether a batch that a Write finished waits for the end
+// of the flush that makes it durable: its calls of onDurable and of
+// AfterFlush. It stays true while those calls run, also when Batches already
+// reports the batch durable, so an owner that flushes when it is true
+// waits for them, as Flush does.
+func (s *EngineStore) Unflushed() bool { return s.e.Unflushed() }
 
 // DurableApplied returns the applied record of the durable state: the record
 // of the last batch that a flush made durable, or nil when there is none.

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -12,7 +13,7 @@ import (
 // TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest inserts batches
 // with a function for their durability: each function runs once, at the
 // flush of the memtable of its batch, after the manifest holds the batch, and
-// and not again. A batch that Insert refused gives its function to no one.
+// not again. A batch that Insert refused gives its function to no one.
 func TestTheFlushOfABatchCallsItsFunctionOnceAfterTheManifest(t *testing.T) {
 	e := mustOpen(t, options(vfs.NewMem(), testFixed(), nil))
 	calls := map[string]int{}
@@ -117,5 +118,80 @@ func TestInsertIntoAFullMemtableBreaksTheEngineWithNoWait(t *testing.T) {
 	}
 	if b.count() != 1 {
 		t.Errorf("OnBroken ran %d times, want once", b.count())
+	}
+}
+
+// TestInsertAfterABreakTakesNoBatch breaks the engine while a Reservation is
+// open: Insert returns the error of the break, takes no part of the batch,
+// keeps no function for its durability, and ends the Reservation, so that
+// the next write returns the error too, with no wait.
+func TestInsertAfterABreakTakesNoBatch(t *testing.T) {
+	b := &breaks{}
+	e := mustOpen(t, options(vfs.NewMem(), testFixed(), b))
+	mustWrite(t, e, "", set("a", "1"))
+	r, err := e.ReserveWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := errors.New("the disk failed")
+	if err := e.fs.Fail(disk); !errors.Is(err, disk) {
+		t.Fatalf("the break = %v, want the error of the disk", err)
+	}
+	called := false
+	if err := r.Insert([]memtable.Op{set("b", "1")}, []byte("rec"), func() { called = true }); !errors.Is(err, disk) {
+		t.Fatalf("Insert after the break = %v, want the error of the break", err)
+	}
+	if e.seq != 1 || r.m.m.Last() != 1 || len(r.m.onDurable) != 0 || e.writing || string(e.applied) != "" {
+		t.Errorf("after the refused Insert the engine has the batch %d, the memtable the batch %d, %d functions, writing %t, and the record %q, want the batch 1, no function, no write, and no record",
+			e.seq, r.m.m.Last(), len(r.m.onDurable), e.writing, e.applied)
+	}
+	if !e.Unflushed() {
+		t.Error("Unflushed is false while the batch 1 is not durable")
+	}
+	if _, err := e.ReserveWrite(); !errors.Is(err, disk) {
+		t.Errorf("ReserveWrite after the refused Insert = %v, want the error of the break", err)
+	}
+	if called {
+		t.Error("the engine called the function of the refused batch")
+	}
+}
+
+// TestUnflushedHoldsUntilTheFlushEndsItsCalls looks at Unflushed from the
+// function of a batch, which the flush calls after Batches reports the
+// batch durable: Unflushed is still true there, and in AfterFlush, and is
+// false after the flush.
+func TestUnflushedHoldsUntilTheFlushEndsItsCalls(t *testing.T) {
+	o := options(vfs.NewMem(), testFixed(), nil)
+	var e *Engine
+	var inAfterFlush bool
+	o.AfterFlush = func(uint64) {
+		inAfterFlush = e.seq > e.reported
+	}
+	e = mustOpen(t, o)
+	r, err := e.ReserveWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var durable uint64
+	var inDurable, ran bool
+	if err := r.Insert([]memtable.Op{set("a", "1")}, nil, func() {
+		ran = true
+		_, durable = e.Batches()
+		inDurable = e.Unflushed()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.Unflushed() {
+		t.Fatal("Unflushed is false before the flush")
+	}
+	mustFlush(t, e)
+	if !ran || durable != 1 {
+		t.Fatalf("the function of the batch ran %t with the durable batch %d, want a run with the batch 1 durable", ran, durable)
+	}
+	if !inDurable || !inAfterFlush {
+		t.Errorf("Unflushed while the flush calls the function of the batch = %t, and in AfterFlush = %t, want true", inDurable, inAfterFlush)
+	}
+	if e.Unflushed() {
+		t.Error("Unflushed is true after the flush")
 	}
 }

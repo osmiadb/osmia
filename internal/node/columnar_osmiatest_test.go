@@ -258,3 +258,73 @@ func TestAnInstallDuringACheckpointLetsGoOfItsOldFile(t *testing.T) {
 		}
 	})
 }
+
+// TestACheckpointWaitsForAFlushThatLetsGoOfAFile holds a flush of a shard
+// while it removes the old file of a rewrite, after its batch is durable,
+// and makes a checkpoint meanwhile, with no entry after the last
+// checkpoint: the checkpoint waits for that flush, and returns after the old
+// file left the disk.
+func TestACheckpointWaitsForAFlushThatLetsGoOfAFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate atomic.Pointer[string]
+		entered, release := make(chan struct{}), make(chan struct{})
+		c := openColNodeWith(t, func(fsys vfs.FS) vfs.FS {
+			return vfs.NewFault(fsys, func(class vfs.Class, name string) error {
+				if p := gate.Load(); p != nil && class == vfs.ClassWrite && name == *p && gate.CompareAndSwap(p, nil) {
+					close(entered)
+					<-release
+				}
+				return nil
+			})
+		}, 64)
+		c.createFacts()
+		tns, shards := c.tenants(1, true)
+		tn, sh := tns[0], shards[0]
+		c.insert(tn, 0, 100)
+		c.run()
+		c.n.o.Executor.Pause(background.Maintenance)
+		c.exec(tn, "UPDATE facts SET v = v + 1 WHERE id < 30")
+		c.n.checkpointNow(t)
+		old := parts(sh)[0].Hash
+		name := filepath.Join(ShardDir("data", sh.id), "columnar", fmt.Sprintf("%x.cpart", old))
+		exists := func() bool {
+			_, err := c.disk.Stat(name)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			return err == nil
+		}
+		if _, did, err := c.n.columnarWork(t.Context(), sh); err != nil || !did {
+			t.Fatalf("the step = %t, %v, want a rewrite", did, err)
+		}
+		if !exists() || !sh.machine.Unflushed() {
+			t.Fatal("the old file is gone before a flush made the rewrite durable")
+		}
+
+		gate.Store(&name)
+		sh.applyMu.Lock()
+		_, err := sh.machine.Freeze()
+		sh.applyMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		var returned atomic.Bool
+		workers := testworkers.Start(1, func(int) error {
+			err := c.n.checkpoint()
+			returned.Store(true)
+			return err
+		})
+		synctest.Wait()
+		if returned.Load() {
+			t.Error("the checkpoint returned while the flush of the rewrite still removed its old file")
+		}
+		close(release)
+		if err := workers.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if exists() || sh.machine.Unflushed() {
+			t.Error("the old file stays after the checkpoint")
+		}
+	})
+}

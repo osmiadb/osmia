@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // dlqCall is one call that a fake server of the DLQ got.
@@ -36,18 +37,22 @@ type dlqCall struct {
 
 // fakeDLQ is a server of one consumer of the Stream app.jobs, or of one
 // queue when queue is true, whose events have TENANT KEY when it has
-// tenants. It answers the Queries of the scope with the consumer or the
-// queue, the CROSS TENANT Query of the tenants with tenants, the summary
-// Query of a tenant with the rows of summaries under its <type>:<id>, or ""
-// for no tenant, and each ExecuteTx with exec,
-// which gets the context of the call, the number of the call from 1, and
-// the LIMIT of the statement.
+// tenants, all of one tenant type, in the column fakeTenantColumn. It
+// answers the Queries of the scope with the consumer or the queue, the
+// CROSS TENANT Query of the summary with the rows of summaries of each of
+// its tenants in the order of their IDs, the summary Query of a tenant with
+// the rows of summaries under its <type>:<id>, or "" for no tenant, and each
+// ExecuteTx with exec, which gets the context of the call, the number of the
+// call from 1, and the LIMIT of the statement. The CROSS TENANT Query gives
+// each tenant ID as the value that column returns of it, a STRING without
+// column.
 type fakeDLQ struct {
 	osmiav1connect.UnimplementedDatabaseServiceHandler
 
 	summaries map[string][]*osmiav1.Row
 	tenants   []*osmiav1.TenantKey
 	queue     bool
+	column    func(id string) *osmiav1.Value
 	exec      func(ctx context.Context, n int, limit uint64) (uint64, error)
 
 	mu    sync.Mutex
@@ -56,6 +61,10 @@ type fakeDLQ struct {
 }
 
 var limitRE = regexp.MustCompile(` LIMIT ([0-9]+)$`)
+
+// fakeTenantColumn is the TENANT KEY column of the events of a fakeDLQ. Its
+// name needs quotes.
+const fakeTenantColumn = `W"s`
 
 // keyText returns the <type>:<id> of tn, or "" for nil.
 func keyText(tn *osmiav1.TenantKey) string {
@@ -70,9 +79,9 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: keyText(req.GetTenant()), fence: req.GetFenceToken(), params: req.GetParams()})
 	f.mu.Unlock()
 	str := func(s string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s}} }
-	scope := "GLOBAL"
+	scope := []*osmiav1.Value{str("GLOBAL"), {Kind: &osmiav1.Value_Null{}}, {Kind: &osmiav1.Value_Null{}}}
 	if len(f.tenants) > 0 {
-		scope = "TENANT"
+		scope = []*osmiav1.Value{str("TENANT"), str(f.tenants[0].GetType()), str(fakeTenantColumn)}
 	}
 	switch req.GetSql() {
 	case consumerStreamSQL:
@@ -84,15 +93,19 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 		if f.queue != (req.GetSql() == queueScopeSQL) {
 			return nil
 		}
-		return stream.Send(&osmiav1.QueryResponse{Rows: []*osmiav1.Row{{Values: []*osmiav1.Value{str(scope)}}}})
+		return stream.Send(&osmiav1.QueryResponse{Rows: []*osmiav1.Row{{Values: scope}}})
 	}
 	if strings.HasPrefix(req.GetSql(), "CROSS TENANT ") {
+		tenants := slices.SortedFunc(slices.Values(f.tenants), func(a, b *osmiav1.TenantKey) int { return strings.Compare(a.GetId(), b.GetId()) })
+		column := str
+		if f.column != nil {
+			column = f.column
+		}
 		var rows []*osmiav1.Row
-		for _, tn := range f.tenants {
-			rows = append(rows, &osmiav1.Row{Values: []*osmiav1.Value{
-				{Kind: &osmiav1.Value_StringValue{StringValue: tn.GetType()}},
-				{Kind: &osmiav1.Value_StringValue{StringValue: tn.GetId()}},
-			}})
+		for _, tn := range tenants {
+			for _, row := range f.summaries[keyText(tn)] {
+				rows = append(rows, &osmiav1.Row{Values: append([]*osmiav1.Value{column(tn.GetId())}, row.GetValues()...)})
+			}
 		}
 		return stream.Send(&osmiav1.QueryResponse{Rows: rows})
 	}
@@ -324,15 +337,17 @@ func sameCalls(got, want []dlqCall) bool {
 // --dry-run writes the summary, and sends no ExecuteTx. With --tenant, one
 // Query with the tenant reads it, and the breakdown names the tenant by the
 // full name of its type and its ID. Without --tenant, a Query reads whether
-// the consumer is of a Stream with TENANT KEY, through the scope of its
-// Stream, and a queue through its own scope. For such a target, a CROSS
-// TENANT Query lists the tenants of the consumer with events in the DLQ, and
-// a Query of each of them reads its events. --limit caps the total in the
-// order of the list. For a consumer of a Stream without TENANT KEY, a Query
-// with no tenant reads the events with no tenant.
+// the consumer is of a Stream with TENANT KEY, and its tenant type and
+// column, through the scope of its Stream, and a queue through its own
+// scope. For such a target, one CROSS TENANT Query reads the events of every
+// tenant, grouped by the text of the TENANT KEY column. --limit caps the
+// total in the order of the tenant IDs. For a consumer of a Stream without
+// TENANT KEY, a Query with no tenant reads the events with no tenant. The
+// statements hold the text of the trees of the arguments, without the
+// comment of --where.
 func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	f := newFakeDLQ(
-		group("public.tj:z", "TERM", 1, 5),
+		group("public.tk:a0", "TERM", 1, 5),
 		group("public.tk:acme", "MAX_DELIVER", 3, 20),
 		group("public.tk:acme", "TERM", 1, 30),
 		group("public.tk:beta", "TERM", 4, 40),
@@ -345,7 +360,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	if r.stdout != want {
 		t.Errorf("the JSON summary is\n%s\nwant\n%s", r.stdout, want)
 	}
-	summary := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w\n) WHERE (type = 'x' -- a comment\n) GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
+	summary := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w) WHERE type = 'x' GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
 	if want := []dlqCall{{rpc: "Query", sql: summary, tenant: "public.tk:acme"}}; !sameCalls(f.calls, want) {
 		t.Errorf("the calls are %+v, want %+v", f.calls, want)
 	}
@@ -356,7 +371,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	wantTable := "target:    app.w\naction:    delete\ndry_run:   true\nmatched:   9\ntotal:     5\n" +
 		"tenant         | dead_letter_reason | count\n" +
 		"---------------+--------------------+------\n" +
-		"public.tj:z    | TERM               | 1\n" +
+		"public.tk:a0   | TERM               | 1\n" +
 		"public.tk:acme | MAX_DELIVER        | 3\n" +
 		"public.tk:acme | TERM               | 1\n" +
 		"public.tk:beta | TERM               | 4\n" +
@@ -367,13 +382,12 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	str := func(s string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s}} }
 	names := map[string]*osmiav1.Value{"schema": str("app"), "name": str("w")}
 	jobs := map[string]*osmiav1.Value{"schema": str("app"), "name": str("jobs")}
+	const tenantText = `"W""s"`
+	crossSummary := "CROSS TENANT SELECT " + tenantText + ", _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w) WHERE type = 'x' GROUP BY " + tenantText + ", _dead_letter_reason ORDER BY " + tenantText + ", _dead_letter_reason"
 	wantCalls := []dlqCall{
 		{rpc: "Query", sql: consumerStreamSQL, params: names},
 		{rpc: "Query", sql: streamScopeSQL, params: jobs},
-		{rpc: "Query", sql: consumerTenantsSQL, params: names},
-		{rpc: "Query", sql: summary, tenant: "public.tj:z"},
-		{rpc: "Query", sql: summary, tenant: "public.tk:acme"},
-		{rpc: "Query", sql: summary, tenant: "public.tk:beta"},
+		{rpc: "Query", sql: crossSummary},
 	}
 	if !sameCalls(f.calls, wantCalls) {
 		t.Errorf("the calls are %+v, want %+v", f.calls, wantCalls)
@@ -401,15 +415,75 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 	if want := `"breakdown":[{"tenant":"public.tk:acme","dead_letter_reason":"TERM","count":2}]`; !strings.Contains(r.stdout, want) {
 		t.Errorf("the summary of a queue with TENANT KEY is\n%s\nwant %s", r.stdout, want)
 	}
-	queueSummary := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w\n) GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
+	queueSummary := "CROSS TENANT SELECT " + tenantText + ", _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(app.w) GROUP BY " + tenantText + ", _dead_letter_reason ORDER BY " + tenantText + ", _dead_letter_reason"
 	wantCalls = []dlqCall{
 		{rpc: "Query", sql: consumerStreamSQL, params: names},
 		{rpc: "Query", sql: queueScopeSQL, params: names},
-		{rpc: "Query", sql: queueTenantsSQL, params: names},
-		{rpc: "Query", sql: queueSummary, tenant: "public.tk:acme"},
+		{rpc: "Query", sql: queueSummary},
 	}
 	if !sameCalls(f.calls, wantCalls) {
 		t.Errorf("the calls of a queue are %+v, want %+v", f.calls, wantCalls)
+	}
+}
+
+// Without --tenant, a run reads the tenant of each row of the CROSS TENANT
+// summary from the value of the TENANT KEY column, of the base type of the
+// tenant type: a STRING, a UUID, an INT64, or a UINT64. It names each
+// tenant by its canonical tenant ID, and sends the chunks of each tenant
+// with that ID. A tenant of another kind fails the run.
+func TestDLQReadsTheTenantOfEachBaseType(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		ids    []string
+		column func(id string) *osmiav1.Value
+	}{
+		{"STRING", []string{"acme", "beta"}, func(id string) *osmiav1.Value {
+			return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: id}}
+		}},
+		{"UUID", []string{"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", "f193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}, func(id string) *osmiav1.Value {
+			return &osmiav1.Value{Kind: &osmiav1.Value_UuidValue{UuidValue: id}}
+		}},
+		{"INT64", []string{"-9223372036854775808", "42"}, func(id string) *osmiav1.Value {
+			n, err := strconv.ParseInt(id, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_Int64Value{Int64Value: n}}
+		}},
+		{"UINT64", []string{"18446744073709551615", "7"}, func(id string) *osmiav1.Value {
+			n, err := strconv.ParseUint(id, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &osmiav1.Value{Kind: &osmiav1.Value_Uint64Value{Uint64Value: n}}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeDLQ(group("public.tk:"+c.ids[0], "MAX_DELIVER", 2, 10), group("public.tk:"+c.ids[0], "TERM", 1, 20), group("public.tk:"+c.ids[1], "TERM", 3, 30))
+			f.column = c.column
+			addr := startFakeDLQ(t, f)
+			r := runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--dry-run", "--format", "json", "--addr", addr}, "", false, nil)
+			r.want(t, clidefs.ExitCode0)
+			want := `"breakdown":[{"tenant":"public.tk:` + c.ids[0] + `","dead_letter_reason":"MAX_DELIVER","count":2},` +
+				`{"tenant":"public.tk:` + c.ids[0] + `","dead_letter_reason":"TERM","count":1},` +
+				`{"tenant":"public.tk:` + c.ids[1] + `","dead_letter_reason":"TERM","count":3}]`
+			if !strings.Contains(r.stdout, want) {
+				t.Errorf("the summary is\n%s\nwant %s", r.stdout, want)
+			}
+			runDLQCommand(t.Context(), []string{"dlq", "redrive", "w", "--yes", "--addr", addr}, "", false, nil).want(t, clidefs.ExitCode0)
+			if got, want := f.execCalls(t), []string{"public.tk:" + c.ids[0] + ":3", "public.tk:" + c.ids[1] + ":3"}; !slices.Equal(got, want) {
+				t.Errorf("the chunks are %v, want %v", got, want)
+			}
+		})
+	}
+
+	f := newFakeDLQ(group("public.tk:acme", "TERM", 1, 10))
+	f.column = func(string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_BoolValue{BoolValue: true}} }
+	addr := startFakeDLQ(t, f)
+	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "w", "--yes", "--addr", addr}, "", false, nil)
+	r.want(t, clidefs.ExitCode1)
+	if got := f.execCalls(t); len(got) != 0 {
+		t.Errorf("a summary with a tenant of another kind sent the chunks %v", got)
 	}
 }
 
@@ -418,8 +492,8 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 // takes at most the events of the summary, also when the server always
 // finds more events, as when a worker fails redriven events again at once.
 // A chunk that takes fewer events than its LIMIT ends its tenant. The name
-// of a consumer without a namespace lists the tenants of the namespace
-// public.
+// of a consumer without a namespace reads the consumer of the namespace
+// public. A --where of OR keeps its parentheses after the cutoff.
 func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 	f := newFakeDLQ(
 		group("public.tk:acme", "TERM", 2000, 10),
@@ -434,16 +508,16 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 		return limit, nil
 	}
 	addr := startFakeDLQ(t, f)
-	r := runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--yes", "--where", "type = 'x'", "--format", "json", "--addr", addr}, "", false, nil)
+	r := runDLQCommand(t.Context(), []string{"dlq", "delete", "w", "--yes", "--where", "type = 'x' OR type = 'y'", "--format", "json", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	if got, want := f.execCalls(t), []string{"public.tk:acme:1000", "public.tk:acme:1000", "public.tk:acme:500", "public.tk:beta:3", "public.tk:gamma:1000"}; !slices.Equal(got, want) {
 		t.Fatalf("the chunks are %v, want %v", got, want)
 	}
-	if p := f.calls[2].params; p["schema"].GetStringValue() != "public" || p["name"].GetStringValue() != "w" {
-		t.Errorf("the Query of the tenants has the parameters %v, want public and w", p)
+	if p := f.calls[0].params; p["schema"].GetStringValue() != "public" || p["name"].GetStringValue() != "w" {
+		t.Errorf("the Query of the consumer has the parameters %v, want public and w", p)
 	}
 	for _, c := range f.execOnly() {
-		wantSQL := "DELETE FROM dead_letters(w\n) WHERE _dead_lettered_at <= $cutoff AND (type = 'x'\n) LIMIT "
+		wantSQL := "DELETE FROM dead_letters(w) WHERE _dead_lettered_at <= $cutoff AND (type = 'x' OR type = 'y') LIMIT "
 		if !strings.HasPrefix(c.sql, wantSQL) || len(c.params) != 1 {
 			t.Fatalf("the chunk %+v is not %q with one parameter", c, wantSQL)
 		}
@@ -462,8 +536,71 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 	if got, want := f.execCalls(t), []string{"public.tk:acme:1000", "public.tk:acme:1000", "public.tk:acme:500", "public.tk:beta:3", "public.tk:gamma:97"}; !slices.Equal(got, want) {
 		t.Fatalf("with --limit 2600, the chunks are %v, want %v", got, want)
 	}
-	if c := f.execOnly()[0]; c.sql != "REDRIVE FROM dead_letters(w\n) WHERE _dead_lettered_at <= $cutoff LIMIT 1000" {
+	if c := f.execOnly()[0]; c.sql != "REDRIVE FROM dead_letters(w) WHERE _dead_lettered_at <= $cutoff LIMIT 1000" {
 		t.Errorf("the REDRIVE chunk is %q", c.sql)
+	}
+}
+
+// Each statement that a run sends holds the tree of <consumer> and of
+// --where, whatever the text of the arguments holds: comments, quotes,
+// operators that bind looser than AND, and subqueries.
+func TestDLQStatementsHoldTheTreesOfTheArguments(t *testing.T) {
+	f := newFakeDLQ(group("", "TERM", 1, 10))
+	addr := startFakeDLQ(t, f)
+	for _, c := range []struct{ target, where string }{
+		{"w", "type = 'x' -- a comment"},
+		{"app.w", "/* ) OR (TRUE */ type = 'a'' OR TRUE --'"},
+		{`app."W x"`, "a OR b"},
+		{`"we""ird"`, "a AND b AND c"},
+		{"w", "NOT a"},
+		{"w", "type IN (SELECT t FROM u WHERE v = 'x' OR v = 'y')"},
+		{"w", `"x""y" IS NULL OR "x""y" = 'z'`},
+		{"w", "CASE (SELECT a FROM t ORDER BY (switch)) WHEN 1 THEN TRUE END"},
+	} {
+		target, err := syntax.ParseObjectName(c.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		where, err := syntax.ParseExpression(c.where)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantTarget, wantWhere := syntax.FormatObjectName(target), syntax.FormatExpr(where)
+		for _, cmd := range []string{"redrive", "delete"} {
+			f.mu.Lock()
+			f.calls = nil
+			f.mu.Unlock()
+			runDLQCommand(t.Context(), []string{"dlq", cmd, c.target, "--yes", "--where", c.where, "--addr", addr}, "", false, nil).want(t, clidefs.ExitCode0)
+			f.mu.Lock()
+			calls := slices.Clone(f.calls)
+			f.mu.Unlock()
+			if len(calls) != 4 {
+				t.Fatalf("osmia dlq %s %q --where %q sent %+v, want the scope, the summary, and one chunk", cmd, c.target, c.where, calls)
+			}
+			for _, call := range calls[2:] {
+				parsed, perr := syntax.Parse(call.sql)
+				if perr != nil {
+					t.Fatalf("the statement %q does not parse: %v", call.sql, perr)
+				}
+				var deadLetters, cond syntax.Expr
+				switch st := parsed.Statement.(type) {
+				case *syntax.Query:
+					deadLetters, cond = st.Selects[0].From.First.(*syntax.TableFunc).Args[0], st.Selects[0].Where
+				case *syntax.Redrive:
+					deadLetters, cond = st.DeadLetters, st.Where.(*syntax.Chain).Terms[1]
+				case *syntax.Delete:
+					deadLetters, cond = st.DeadLetters, st.Where.(*syntax.Chain).Terms[1]
+				default:
+					t.Fatalf("the statement %q is not a SELECT, a REDRIVE, or a DELETE", call.sql)
+				}
+				if got := syntax.FormatExpr(deadLetters); got != wantTarget {
+					t.Errorf("the statement %q reads the DLQ of %s, want %s", call.sql, got, wantTarget)
+				}
+				if got := syntax.FormatExpr(cond); got != wantWhere {
+					t.Errorf("the statement %q has the condition %s, want %s", call.sql, got, wantWhere)
+				}
+			}
+		}
 	}
 }
 

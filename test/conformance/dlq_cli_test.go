@@ -190,6 +190,57 @@ func TestDLQCLITakesTheTenantOfItsTenantType(t *testing.T) {
 	}))
 }
 
+// osmia dlq takes the events of every tenant of a target whose TENANT KEY
+// is of a tenant type over UUID, INT64, or UINT64, as of a tenant type over
+// STRING: without --tenant, the summary names each tenant by the full name
+// of its type and its tenant ID, and the run takes the events of each
+// tenant.
+func TestDLQCLITakesTheTenantsOfEachBaseType(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
+		s, _, g, _ := dlqOpsServer(t, c)
+		for _, tc := range []struct {
+			typ, create string
+			ids         []string
+		}{
+			{"tk_uuid", createTKUUID, []string{"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", "f193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"}},
+			{"tk_int64", createTKInt64, []string{"-5", "42"}},
+			{"tk_uint64", createTKUint64, []string{"18446744073709551615", "7"}},
+		} {
+			q := "q_" + tc.typ
+			g.execDDL(t, sqlStep(tc.create), sqlStep("CREATE QUEUE "+q+" (tn "+tc.typ+", type Nullable(STRING)) TENANT KEY (tn)"))
+			var want []string
+			for _, id := range tc.ids {
+				want = append(want, "public."+tc.typ+":"+id)
+			}
+			slices.Sort(want)
+			for _, cmd := range []string{"redrive", "delete"} {
+				for _, id := range tc.ids {
+					g.emitIn(t, ofType(tc.typ, id), sqlStep("INSERT INTO dead_letters("+q+") (type) VALUES ('a'), ('b')"))
+				}
+				r := dlqCLI(t, s, cmd, q, "--dry-run")
+				r.wantExit(t, 0)
+				recs := r.jsonRecords(t)
+				if len(recs) != 1 || recs[0]["total"] != float64(4) {
+					t.Fatalf("osmia dlq %s %s --dry-run shows %v, want a total of 4", cmd, q, recs)
+				}
+				var tenants []string
+				for _, b := range recs[0]["breakdown"].([]any) {
+					if tn := fmt.Sprint(b.(map[string]any)["tenant"]); !slices.Contains(tenants, tn) {
+						tenants = append(tenants, tn)
+					}
+				}
+				slices.Sort(tenants)
+				if !slices.Equal(tenants, want) {
+					t.Errorf("osmia dlq %s %s --dry-run shows the tenants %v, want %v", cmd, q, tenants, want)
+				}
+				dlqCLI(t, s, cmd, q, "--yes").wantExit(t, 0)
+				g.checkQueryIn(t, "", "CROSS TENANT SELECT type FROM dead_letters("+q+")", typeColumn, nil, false)
+			}
+		}
+	}))
+}
+
 // osmia dlq takes a Queue as its target, as a Consumer: without --tenant,
 // the events of every tenant of a Queue with TENANT KEY, and the events with
 // no tenant of a Queue without it. The events of a TENANT KEY Queue with

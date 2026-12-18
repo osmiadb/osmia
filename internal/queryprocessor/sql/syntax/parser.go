@@ -19,6 +19,12 @@
 // An error names the kind of a token, and never its text, because the text
 // can hold a data value. The offset of the error lets a client point at the
 // place in its own copy of the statement.
+//
+// FormatExpr, FormatObjectName, and FormatIdent write a tree back as text.
+// The text parses to the same tree, apart from the offsets and the levels of
+// nesting, and it has no comments. It has parentheses only where the tree
+// needs them, so it never nests deeper than the text that the tree was
+// parsed from: a tree that the parser returned stays within MaxDepth.
 package syntax
 
 import (

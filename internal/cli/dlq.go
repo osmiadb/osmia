@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -32,10 +33,10 @@ type dlqAction struct {
 	verb string // the name of the action in the output
 	help string // what the action does, for the help
 	// statement returns the statement that takes at most limit events of
-	// the DLQ of the Consumer or the Queue target for which cond holds, and
-	// counts them. Its one parameter is the latest _dead_lettered_at of the
-	// events it takes.
-	statement func(target, cond string, limit uint64) string
+	// the DLQ of the Consumer or the Queue target, the text of its name,
+	// for which the WHERE clause where holds, and counts them. Its one
+	// parameter is the latest _dead_lettered_at of the events it takes.
+	statement func(target, where string, limit uint64) string
 }
 
 var (
@@ -43,16 +44,16 @@ var (
 		cmd:  clidefs.CommandDlqRedrive,
 		verb: "redrive",
 		help: "Move the events back to the events that wait for a delivery of the consumer or the queue",
-		statement: func(target, cond string, limit uint64) string {
-			return "REDRIVE FROM dead_letters(" + target + "\n) WHERE " + cond + " LIMIT " + strconv.FormatUint(limit, 10)
+		statement: func(target, where string, limit uint64) string {
+			return "REDRIVE FROM dead_letters(" + target + ")" + where + " LIMIT " + strconv.FormatUint(limit, 10)
 		},
 	}
 	dlqDelete = dlqAction{
 		cmd:  clidefs.CommandDlqDelete,
 		verb: "delete",
 		help: "Delete the events from the DLQ of the consumer or the queue",
-		statement: func(target, cond string, limit uint64) string {
-			return "DELETE FROM dead_letters(" + target + "\n) WHERE " + cond + " LIMIT " + strconv.FormatUint(limit, 10)
+		statement: func(target, where string, limit uint64) string {
+			return "DELETE FROM dead_letters(" + target + ")" + where + " LIMIT " + strconv.FormatUint(limit, 10)
 		},
 	}
 )
@@ -63,14 +64,13 @@ type dlqRun struct {
 	action dlqAction
 	db     osmiav1connect.DatabaseServiceClient
 	opts   remoteOptions
-	// target and where are the text of the arguments. Each is followed by a
-	// line break in a statement, so that a comment at its end does not hide
-	// the text after it. targetName is the name of the Consumer or the
-	// Queue.
+	// target is the text of the argument <consumer>, which the output
+	// shows. targetName is the name of the Consumer or the Queue, and conds
+	// the condition of --where, or none. The statements hold the text of
+	// the trees, and never the text of the arguments.
 	target     string
 	targetName *syntax.ObjectName
-	where      string
-	hasWhere   bool
+	conds      []syntax.Expr
 	limit      uint64
 	hasLimit   bool
 	dryRun     bool
@@ -99,8 +99,8 @@ type dlqTenant struct {
 // dlqPlan is the summary of the events that a run takes, in the order of
 // the tenants: with --tenant, its tenant; without it, the events with no
 // tenant of a target whose events have no TENANT KEY, or the tenants of a
-// target whose events have TENANT KEY in the order of their types and their
-// tenant IDs.
+// target whose events have TENANT KEY in the order of their tenant IDs as
+// values of the TENANT KEY column.
 type dlqPlan struct {
 	groups  []dlqGroup
 	tenants []dlqTenant
@@ -197,8 +197,6 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 			action:   action,
 			opts:     opts,
 			target:   positional[0],
-			where:    where,
-			hasWhere: hasWhere,
 			hasLimit: hasLimit,
 			dryRun:   hasDryRun && dryRun == "true",
 		},
@@ -208,11 +206,11 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 		return dlqArgs{}, err
 	}
 	if hasWhere {
-		if _, perr := syntax.ParseExpression(where); perr != nil {
+		cond, perr := syntax.ParseExpression(where)
+		if perr != nil {
 			return dlqArgs{}, usagef("--where is not one SQL expression: %v", perr)
 		}
-	}
-	if hasWhere {
+		r.conds = []syntax.Expr{cond}
 		// The run binds no parameter of --where.
 		if parsed, perr := syntax.Parse(r.summarySQL()); perr != nil || parsed.Params != 0 {
 			return dlqArgs{}, usagef("--where has a parameter ($<name>), and osmia %s has no value to bind to it", action.cmd.Name())
@@ -238,53 +236,53 @@ func parseTargetName(name string) (*syntax.ObjectName, error) {
 	return n, nil
 }
 
-// cond returns the condition of the statements of the run on the events of
-// the DLQ, with the latest _dead_lettered_at as its parameter when cutoff is
-// true.
-func (r *dlqRun) cond(cutoff bool) string {
-	var parts []string
+// where returns the WHERE clause of the statements of the run on the events
+// of the DLQ, with the latest _dead_lettered_at as its parameter $cutoff
+// when cutoff is true, or "" for no condition.
+func (r *dlqRun) where(cutoff bool) string {
+	var terms []syntax.Expr
 	if cutoff {
-		parts = append(parts, "_dead_lettered_at <= $cutoff")
+		terms = append(terms, &syntax.Binary{
+			Op: syntax.OpLe,
+			L:  &syntax.ColumnRef{Parts: []*syntax.Ident{{Name: "_dead_lettered_at"}}},
+			R:  &syntax.Param{Name: "cutoff"},
+		})
 	}
-	if r.hasWhere {
-		parts = append(parts, "("+r.where+"\n)")
+	terms = append(terms, r.conds...)
+	switch len(terms) {
+	case 0:
+		return ""
+	case 1:
+		return " WHERE " + syntax.FormatExpr(terms[0])
 	}
-	return strings.Join(parts, " AND ")
+	return " WHERE " + syntax.FormatExpr(&syntax.Chain{Op: syntax.OpAnd, Terms: terms})
 }
 
 // summary reads the count of the matching events of each tenant and
-// _dead_letter_reason, with one Query for each tenant. With --tenant, it
-// reads the events of that tenant. Without it, it reads the scope of the
-// target: of the Stream of a Consumer, or of a Queue. For a target without
-// TENANT KEY, or a name of no Consumer and no Queue, it reads the events
-// with no tenant on the Global Shard: the summary of a name of no target
-// fails with the error that names it. For a target with TENANT KEY, it
-// lists the tenants with events in the DLQ with a CROSS TENANT Query, and
-// reads the events of each of them. The CLI holds one entry for each tenant
-// and _dead_letter_reason.
+// _dead_letter_reason. With --tenant, one Query of that tenant reads the
+// events of that tenant. Without it, it reads the scope of the target: of
+// the Stream of a Consumer, or of a Queue. For a target without TENANT KEY,
+// or a name of no Consumer and no Queue, one Query with no tenant reads the
+// events with no tenant on the Global Shard: the summary of a name of no
+// target fails with the error that names it. For a target with TENANT KEY,
+// one CROSS TENANT Query reads the events of every tenant, grouped by the
+// TENANT KEY column. The CLI holds one entry for each tenant and
+// _dead_letter_reason.
 func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
 	var plan dlqPlan
-	target := dlqTarget{}
+	key := opt.None[dlqTenantKey]()
 	if r.opts.tenant == nil {
 		var err error
-		if target, err = r.scope(ctx); err != nil {
+		if key, err = r.scope(ctx); err != nil {
 			return dlqPlan{}, err
 		}
 	}
-	if !target.perTenant {
-		if err := r.summaryOf(ctx, r.opts.tenant, &plan); err != nil {
+	if k, ok := key.Get(); ok {
+		if err := r.crossSummary(ctx, k, &plan); err != nil {
 			return dlqPlan{}, err
 		}
-	} else {
-		tenants, err := r.tenants(ctx, target)
-		if err != nil {
-			return dlqPlan{}, err
-		}
-		for _, tn := range tenants {
-			if err := r.summaryOf(ctx, tn, &plan); err != nil {
-				return dlqPlan{}, err
-			}
-		}
+	} else if err := r.summaryOf(ctx, r.opts.tenant, &plan); err != nil {
+		return dlqPlan{}, err
 	}
 	remaining := uint64(math.MaxUint64)
 	if r.hasLimit {
@@ -299,10 +297,11 @@ func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
 	return plan, nil
 }
 
-// dlqTarget is what a run knows of its target: whether it is a Queue, and
-// whether its events have TENANT KEY.
-type dlqTarget struct {
-	queue, perTenant bool
+// dlqTenantKey is the TENANT KEY of the events of a target: the tenant
+// type, as <schema>.<type>, and the column.
+type dlqTenantKey struct {
+	typ    string
+	column *syntax.Ident
 }
 
 // The Queries that read the scope of the target of a run. A Consumer and a
@@ -310,14 +309,14 @@ type dlqTarget struct {
 // target. The scope of a Consumer is the scope of its Stream.
 const (
 	consumerStreamSQL = "SELECT stream_schema, stream_name FROM system.consumers WHERE schema_name = $schema AND consumer_name = $name"
-	streamScopeSQL    = "SELECT scope FROM system.streams WHERE schema_name = $schema AND stream_name = $name"
-	queueScopeSQL     = "SELECT scope FROM system.queues WHERE schema_name = $schema AND queue_name = $name"
+	streamScopeSQL    = "SELECT scope, tenant_type, tenant_key_column FROM system.streams WHERE schema_name = $schema AND stream_name = $name"
+	queueScopeSQL     = "SELECT scope, tenant_type, tenant_key_column FROM system.queues WHERE schema_name = $schema AND queue_name = $name"
 )
 
-// scope reads whether the target is a Consumer or a Queue, and whether its
-// events have TENANT KEY. A name of no Consumer and no Queue has no TENANT
-// KEY.
-func (r *dlqRun) scope(ctx context.Context) (dlqTarget, error) {
+// scope reads the TENANT KEY of the events of the target, a Consumer or a
+// Queue. A target without TENANT KEY, and a name of no Consumer and no
+// Queue, has none.
+func (r *dlqRun) scope(ctx context.Context) (opt.Val[dlqTenantKey], error) {
 	var stream []string
 	err := r.query(ctx, &osmiav1.QueryRequest{Sql: consumerStreamSQL, Params: r.nameParams()}, "read the consumer", func(values []*osmiav1.Value) error {
 		var err error
@@ -325,30 +324,42 @@ func (r *dlqRun) scope(ctx context.Context) (dlqTarget, error) {
 		return err
 	})
 	if err != nil {
-		return dlqTarget{}, err
+		return opt.None[dlqTenantKey](), err
 	}
 	if stream != nil {
 		params := map[string]*osmiav1.Value{
 			"schema": {Kind: &osmiav1.Value_StringValue{StringValue: stream[0]}},
 			"name":   {Kind: &osmiav1.Value_StringValue{StringValue: stream[1]}},
 		}
-		perTenant, err := r.tenantScope(ctx, &osmiav1.QueryRequest{Sql: streamScopeSQL, Params: params}, "read the stream of the consumer")
-		return dlqTarget{perTenant: perTenant}, err
+		return r.tenantKey(ctx, &osmiav1.QueryRequest{Sql: streamScopeSQL, Params: params}, "read the stream of the consumer")
 	}
-	perTenant, err := r.tenantScope(ctx, &osmiav1.QueryRequest{Sql: queueScopeSQL, Params: r.nameParams()}, "read the queue")
-	return dlqTarget{queue: true, perTenant: perTenant}, err
+	return r.tenantKey(ctx, &osmiav1.QueryRequest{Sql: queueScopeSQL, Params: r.nameParams()}, "read the queue")
 }
 
-// tenantScope runs req, which reads the scope of one object, and reports
-// whether the scope is TENANT. An object that req does not find is not.
-func (r *dlqRun) tenantScope(ctx context.Context, req *osmiav1.QueryRequest, what string) (bool, error) {
-	perTenant := false
+// tenantKey runs req, which reads the scope, the tenant type, and the TENANT
+// KEY column of one object, and returns the TENANT KEY when the scope is
+// TENANT. An object that req does not find has none.
+func (r *dlqRun) tenantKey(ctx context.Context, req *osmiav1.QueryRequest, what string) (opt.Val[dlqTenantKey], error) {
+	key := opt.None[dlqTenantKey]()
 	err := r.query(ctx, req, what, func(values []*osmiav1.Value) error {
-		scope, err := stringsOf(values, 1, "the server returned a row of the scope that is not one STRING")
-		perTenant = err == nil && scope[0] == "TENANT"
+		bad := errors.New("the server returned a row of the scope that is not a scope, a tenant type, and a column")
+		if len(values) != 3 {
+			return bad
+		}
+		scope, ok := values[0].GetKind().(*osmiav1.Value_StringValue)
+		if !ok {
+			return bad
+		}
+		if scope.StringValue != "TENANT" {
+			return nil
+		}
+		k, err := stringsOf(values[1:], 2, "the server returned a row of a scope TENANT without the tenant type and the TENANT KEY column")
+		if err == nil {
+			key = opt.Some(dlqTenantKey{typ: k[0], column: &syntax.Ident{Name: k[1], Quoted: true}})
+		}
 		return err
 	})
-	return perTenant, err
+	return key, err
 }
 
 // stringsOf returns the n STRING values of values, or an error with the
@@ -377,31 +388,6 @@ func (r *dlqRun) nameParams() map[string]*osmiav1.Value {
 	}
 }
 
-// The Queries that list the tenants with events in the DLQ of a Consumer and
-// of a Queue.
-const (
-	consumerTenantsSQL = "CROSS TENANT SELECT tenant_type, tenant FROM system.consumer_tenants WHERE schema_name = $schema AND consumer_name = $name AND dead_letter_count > 0 ORDER BY tenant_type, tenant"
-	queueTenantsSQL    = "CROSS TENANT SELECT tenant_type, tenant FROM system.queue_tenants WHERE schema_name = $schema AND queue_name = $name AND dead_letter_count > 0 ORDER BY tenant_type, tenant"
-)
-
-// tenants returns the tenants with events in the DLQ of the target, in the
-// order of their types and their tenant IDs.
-func (r *dlqRun) tenants(ctx context.Context, target dlqTarget) ([]*osmiav1.TenantKey, error) {
-	sql := consumerTenantsSQL
-	if target.queue {
-		sql = queueTenantsSQL
-	}
-	var tenants []*osmiav1.TenantKey
-	err := r.query(ctx, &osmiav1.QueryRequest{Sql: sql, Params: r.nameParams()}, "read the tenants of the DLQ", func(values []*osmiav1.Value) error {
-		tn, err := stringsOf(values, 2, "the server returned a row of the tenants of the DLQ that is not a tenant type and a tenant ID")
-		if err == nil {
-			tenants = append(tenants, &osmiav1.TenantKey{Type: tn[0], Id: tn[1]})
-		}
-		return err
-	})
-	return tenants, err
-}
-
 // summaryOf reads the count of the matching events of the tenant tn, or of
 // the events with no tenant for nil, for each _dead_letter_reason, and adds
 // them to the plan.
@@ -423,13 +409,59 @@ func (r *dlqRun) fenceTokenOf(tn *osmiav1.TenantKey) string {
 	return r.opts.fenceToken
 }
 
+// crossSummary reads the count of the matching events of each tenant of a
+// target with the TENANT KEY key, for each _dead_letter_reason, with one
+// CROSS TENANT Query, and adds them to the plan. The rows come in the order
+// of the values of the TENANT KEY column, so the rows of one tenant come
+// together.
+func (r *dlqRun) crossSummary(ctx context.Context, key dlqTenantKey, plan *dlqPlan) error {
+	req := &osmiav1.QueryRequest{Sql: r.crossSummarySQL(key.column)}
+	return r.query(ctx, req, "read the summary of the DLQ", func(values []*osmiav1.Value) error {
+		if len(values) != 4 {
+			return errors.New("the server returned a row of the summary of the DLQ that is not a tenant, a reason, a count, and a time")
+		}
+		id, err := tenantIDOf(values[0])
+		if err != nil {
+			return err
+		}
+		tn := &osmiav1.TenantKey{Type: key.typ, Id: id}
+		if n := len(plan.tenants); n > 0 && plan.tenants[n-1].tenant.GetId() == id {
+			tn = plan.tenants[n-1].tenant
+		}
+		return plan.add(tn, values[1:])
+	})
+}
+
+// tenantIDOf returns the tenant ID of v, a value of a TENANT KEY column: a
+// STRING as it is, a UUID in its standard form, and an INT64 or a UINT64 in
+// decimal.
+func tenantIDOf(v *osmiav1.Value) (string, error) {
+	switch k := v.GetKind().(type) {
+	case *osmiav1.Value_StringValue:
+		return k.StringValue, nil
+	case *osmiav1.Value_UuidValue:
+		return k.UuidValue, nil
+	case *osmiav1.Value_Int64Value:
+		return strconv.FormatInt(k.Int64Value, 10), nil
+	case *osmiav1.Value_Uint64Value:
+		return strconv.FormatUint(k.Uint64Value, 10), nil
+	}
+	return "", errors.New("the server returned a row of the summary of the DLQ whose tenant is not a STRING, a UUID, an INT64, or a UINT64")
+}
+
 // summarySQL returns the Query of the summary of one tenant.
 func (r *dlqRun) summarySQL() string {
-	sql := "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + r.target + "\n)"
-	if r.hasWhere {
-		sql += " WHERE " + r.cond(false)
-	}
-	return sql + " GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
+	return "SELECT _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + syntax.FormatObjectName(r.targetName) + ")" +
+		r.where(false) + " GROUP BY _dead_letter_reason ORDER BY _dead_letter_reason"
+}
+
+// crossSummarySQL returns the CROSS TENANT Query of the summary of every
+// tenant of a target whose TENANT KEY column is column. It groups and
+// orders the events by the values of that column.
+func (r *dlqRun) crossSummarySQL(column *syntax.Ident) string {
+	tenant := syntax.FormatIdent(column)
+	return "CROSS TENANT SELECT " + tenant + ", _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + syntax.FormatObjectName(r.targetName) + ")" +
+		r.where(false) + " GROUP BY " + tenant + ", _dead_letter_reason ORDER BY " + tenant + ", _dead_letter_reason"
 }
 
 // query runs req, and calls row with the values of each row. what names the
@@ -531,7 +563,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 			n := min(chunk, remaining)
 			resp, err := r.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 				Steps: []*osmiav1.SqlStep{{
-					Sql:    r.action.statement(r.target, r.cond(true), n),
+					Sql:    r.action.statement(syntax.FormatObjectName(r.targetName), r.where(true), n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
 				Tenant:     tn.tenant,
@@ -640,7 +672,7 @@ func writeDLQHelp(w io.Writer, action dlqAction) error {
 	fmt.Fprintf(&b, "Usage: osmia %s <consumer> [flags]\n\n%s.\n%s, at most %d in one transaction.\n<consumer> is the name of a consumer or a queue.\n\nFlags:\n",
 		action.cmd.Name(), action.cmd.Description(), action.help, dlqChunk)
 	b.WriteString("  --where <expr>        Take only the events of the DLQ for which the SQL expression holds\n")
-	b.WriteString("  --limit <n>           Take at most n events: the tenants in the order of their types and IDs, and in each the oldest _dead_lettered_at first\n")
+	b.WriteString("  --limit <n>           Take at most n events: the tenants in the order of their tenant IDs as values of the TENANT KEY column, and in each the oldest _dead_lettered_at first\n")
 	b.WriteString("  --dry-run             Show the count of the target events and change nothing\n")
 	b.WriteString("  --yes                 Run without a confirmation\n")
 	b.WriteString("  --help, -h            Show this help message\n")

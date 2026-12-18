@@ -292,7 +292,7 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
 	}
 	for n := 0; over(); n++ {
 		if n == limit {
-			r.more = true
+			r.sched.More = true
 			return true
 		}
 		_, found, ok := r.evictDLQ(c)
@@ -336,7 +336,7 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 			return true
 		}
 		if n == limit {
-			r.more = true
+			r.sched.More = true
 			return true
 		}
 		if _, _, ok := r.evictDLQ(c); !ok {

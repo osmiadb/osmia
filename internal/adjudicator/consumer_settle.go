@@ -203,7 +203,7 @@ func (r *streamRun) notifyWaiting(c *runConsumer, delay ids.DurationMicros) {
 func (r *streamRun) expireDeliveries(c *runConsumer, limit int) bool {
 	for i, x := range c.sched.expired {
 		if i == limit {
-			r.more = true
+			r.sched.More = true
 			return true
 		}
 		tenant, err := streamkey.DecodeStreamTenantPart([]byte(x.part))

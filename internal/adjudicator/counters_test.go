@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // state is the state of the counters that the tests read: the value of each
@@ -516,9 +517,9 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 			applied = next
 		}
 	}
-	readChunk := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+	readChunk := func(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 		applyAll()
-		return slices.Clone(kv[string(key)]), max(applied, from), nil
+		return valueAt(kv, key), max(applied, from), nil
 	}
 	readCounter := func(key string) commitrequest.ReadCounter {
 		return func(from logentry.LSN) (uint64, logentry.LSN, error) {
@@ -767,9 +768,9 @@ func (s *appliedState) apply(t *testing.T) {
 
 // readChunk reads key in s after it applied the journal.
 func (s *appliedState) readChunk(t *testing.T) commitrequest.ReadChunk {
-	return func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+	return func(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 		s.apply(t)
-		return slices.Clone(s.kv[string(key)]), max(s.applied, from), nil
+		return valueAt(s.kv, key), max(s.applied, from), nil
 	}
 }
 
@@ -893,9 +894,9 @@ func TestACommitRaisesMoreCountersThanTheAdjudicatorHolds(t *testing.T) {
 			s := &appliedState{j: j, kv: map[string][]byte{}}
 			reads := 0
 			read := s.readChunk(t)
-			a := Start(Config{Journal: j, Clock: fixedClock{}, MaxHeldCounters: 1, ReadChunk: func(ctx context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+			a := Start(Config{Journal: j, Clock: fixedClock{}, MaxHeldCounters: 1, ReadChunk: func(ctx context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 				if reads++; reads > 20 {
-					return nil, 0, errors.New("the commit read the counters 20 times")
+					return opt.None[[]byte](), 0, errors.New("the commit read the counters 20 times")
 				}
 				return read(ctx, key, from)
 			}})

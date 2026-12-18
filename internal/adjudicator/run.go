@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -68,9 +69,10 @@ type streamWant struct {
 }
 
 // loadedStream is a key or a range that preload read from the state at the
-// LSN at.
+// LSN at: the value of a key, which holds no value when the key does not
+// exist, or the first keys of a range.
 type loadedStream struct {
-	value    []byte
+	value    opt.Val[[]byte]
 	entries  []commitrequest.KeyValue
 	complete bool
 	at       logentry.LSN
@@ -201,10 +203,13 @@ func (c *streamCache) preload(ctx context.Context, loads *streamLoads, read comm
 			}
 			l := got[i]
 			loads.loaded[w.id] = l
-			if w.window {
+			switch value, found := l.value.Get(); {
+			case w.window:
 				c.cache.PutWindow(keyspace.Span{Start: w.key, End: w.end}, l.entries, l.complete, l.at, w.loose)
-			} else {
-				c.cache.PutPoint(w.key, l.value, l.at)
+			case found:
+				c.cache.PutPoint(w.key, value, l.at)
+			default:
+				c.cache.PutAbsent(w.key, l.at)
 			}
 		}
 		c.mu.Unlock()
@@ -268,10 +273,9 @@ type streamRun struct {
 	con runConsumers
 	ob  runOutbox
 
-	// more is true when the operation of the run left work for a next run.
-	// next is the earliest deadline that the operation of the run left.
-	more bool
-	next opt.Val[ids.EpochMicros]
+	// sched is what the operation of the run left for the transitions over
+	// time.
+	sched TransitionSchedule
 	// firings are the states of the firings of the Schedules that the run
 	// read, by object ID, and skipped the times that the run skipped of
 	// each. tickGone is true when a tick of a Schedule left the ticks that
@@ -324,11 +328,20 @@ type runConsumers struct {
 	fence *runFence
 }
 
+// TransitionSchedule is what the operation of a run left for the
+// transitions over time: More is true when it left work that a next request
+// of the same operation does now, and NextDue is the earliest deadline that
+// it left, in microseconds since the Unix epoch.
+type TransitionSchedule struct {
+	More    bool
+	NextDue opt.Val[ids.EpochMicros]
+}
+
 // leave records that the operation of the run left a deadline of the kind
 // kind at, in microseconds since the Unix epoch.
 func (r *streamRun) leave(_ DeadlineKind, at ids.EpochMicros) {
-	if next, ok := r.next.Get(); !ok || at < next {
-		r.next = opt.Some(at)
+	if next, ok := r.sched.NextDue.Get(); !ok || at < next {
+		r.sched.NextDue = opt.Some(at)
 	}
 }
 
@@ -349,9 +362,9 @@ type diffValue struct {
 	fresh bool
 }
 
-// point returns the value of key in the state. ok is false when the run does
-// not have it.
-func (k *kvStage) point(key []byte) (value []byte, ok bool) {
+// point returns the value of key in the state, which holds no value when the
+// key does not exist. ok is false when the run does not have it.
+func (k *kvStage) point(key []byte) (value opt.Val[[]byte], ok bool) {
 	id := kvcache.PointID(key)
 	k.c.mu.Lock()
 	if it := k.c.cache.Get(id); it != nil {
@@ -367,7 +380,7 @@ func (k *kvStage) point(key []byte) (value []byte, ok bool) {
 	}
 	k.loads.wantPoint(key)
 	k.missing = true
-	return nil, false
+	return opt.None[[]byte](), false
 }
 
 // lookup returns the value of key after the changes of the run. found is
@@ -383,7 +396,8 @@ func (k *kvStage) lookup(key []byte) (value []byte, found, ok bool) {
 		}
 	}
 	v, ok := k.point(key)
-	return v, v != nil, ok
+	value, found = v.Get()
+	return value, found, ok
 }
 
 // load gives w the first keys of its range in the state, as many as the
@@ -569,28 +583,25 @@ func (k *kvStage) mutations() []logentry.Mutation {
 	return out
 }
 
-// commit records in cache the writes of the entry at lsn that k holds, and
-// ranges, the other ranges of the state of the Streams that the entry
-// writes: it drops each item in a range that the entry writes, and holds
-// the value of each key that k writes. The caller holds the lock of the
-// cache.
-func (k *kvStage) commit(cache *kvcache.Cache, lsn logentry.LSN, ranges []commitrequest.Range) {
+// commit returns what the entry at lsn changes in the cache: ranges, the
+// other ranges of the state of the Streams that the entry writes, then the
+// ranges that k truncated, and the value of each key that k writes, in the
+// order of the keys. It appends to a copy of ranges, so the spare capacity
+// of the slice of the caller keeps what it held.
+func (k *kvStage) commit(lsn logentry.LSN, ranges []commitrequest.Range) kvcache.Commit {
+	ranges = ranges[:len(ranges):len(ranges)]
 	for _, span := range k.truncated {
 		ranges = append(ranges, commitrequest.Range{Lower: span.Start, Upper: span.End})
 	}
-	cache.Invalidate(lsn, ranges)
-	written := slices.Sorted(maps.Keys(k.diff))
-	cache.DropLoose(lsn, written, ranges)
-	for _, key := range written {
-		var v []byte
+	e := kvcache.Commit{LSN: lsn, Ranges: ranges}
+	for _, key := range slices.Sorted(maps.Keys(k.diff)) {
+		v := opt.None[[]byte]()
 		if d := k.diff[key]; !d.del {
-			v = d.value
-			if v == nil {
-				v = []byte{}
-			}
+			v = opt.Some(d.value)
 		}
-		cache.PutPoint([]byte(key), v, lsn)
+		e.Points = append(e.Points, kvcache.Point{Key: []byte(key), Value: v})
 	}
+	return e
 }
 
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
@@ -631,14 +642,9 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		}
 	}
 	for _, op := range ops {
-		var id logentry.StreamID
-		var lim commitrequest.StreamLimits
-		switch op := op.(type) {
-		case commitrequest.StreamEmit:
-			id, lim = op.Stream, op.Limits
-		case commitrequest.OutboxDeliver:
-			id, lim = logentry.StreamID(op.Group.Target), op.Limits
-		default:
+		lim, ok := op.PreEmitExpiry()
+		id, named := op.StreamID()
+		if !ok || !named {
 			continue
 		}
 		s := r.stream(id)
@@ -652,69 +658,9 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			}
 		}
 	}
+	run := opRun{r: r, ops: ops, sender: ob.sender}
 	for _, op := range ops {
-		var err error
-		switch op := op.(type) {
-		case commitrequest.StreamEmit:
-			err = r.emit(op)
-		case commitrequest.StreamTruncate:
-			r.truncate(op.Stream, op.Tenant, false)
-		case commitrequest.TenantPurge:
-			err = r.tenantPurge(op, purgedStreams(ops, op))
-		case commitrequest.StreamPurgeTenant:
-			if !defectOn(defectPurgeKeepsEvents) {
-				r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState))
-			}
-		case commitrequest.StreamExpire:
-			if at, stays, _ := r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= ids.EpochMicros(math.MaxInt64).Sub(op.MaxAgeMicros) {
-				r.leave(DeadlineMaxAge, at.Add(op.MaxAgeMicros))
-			}
-		case commitrequest.StreamPromote:
-			r.promote(r.stream(op.Stream), commitrequest.MaxPromotedEvents)
-		case commitrequest.StreamCancel:
-			err = r.cancel(op)
-		case commitrequest.StreamExtend:
-			err = r.extend(op)
-		case commitrequest.ConsumerDeliver:
-			r.deliver(op)
-		case commitrequest.ConsumerSettle:
-			err = r.settle(op)
-		case commitrequest.ConsumerExpire:
-			r.expireConsumer(op)
-		case commitrequest.ConsumerBackfill:
-			r.backfill(op)
-		case commitrequest.ConsumerRedrive:
-			err = r.redrive(op)
-		case commitrequest.ConsumerDeleteDLQ:
-			r.deleteDLQ(op)
-		case commitrequest.ConsumerSeek:
-			err = r.seek(op)
-		case commitrequest.ConsumerInsertDLQ:
-			err = r.insertDLQ(op)
-		case commitrequest.ScheduleFire:
-			err = r.fire(op)
-		case commitrequest.ScheduleLiquidate:
-			err = r.liquidate(op)
-		case commitrequest.OutboxEmit:
-			err = r.outboxEmit(op, ob.sender)
-		case commitrequest.OutboxDeliver:
-			err = r.outboxDeliver(op)
-		case commitrequest.OutboxAck:
-			r.outboxAck(op)
-		case commitrequest.OutboxRetireDedup:
-			r.outboxRetireDedup(op)
-		case commitrequest.OutboxClearPendingRetire:
-			r.outboxClearPendingRetire(op)
-		case commitrequest.OutboxDiscard:
-			r.outboxDiscard(op)
-		case commitrequest.OutboxDrop:
-			r.outboxDrop(op)
-		case commitrequest.OutboxRecordCutoff:
-			r.outboxRecordCutoff(op)
-		case commitrequest.OutboxSweep:
-			r.outboxSweep()
-		}
-		if err != nil {
+		if err := op.AcceptStreamOp(run); err != nil {
 			return nil, err
 		}
 		if r.kv.missing || r.err != nil {
@@ -729,6 +675,126 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 	}
 	r.finish()
 	return r.result()
+}
+
+// opRun decides each operation of the request ops in the run r. sender is
+// the tenant of the request, the sender of the events of its OutboxEmits.
+type opRun struct {
+	r      *streamRun
+	ops    []commitrequest.StreamOp
+	sender keyspace.Tenant
+}
+
+func (o opRun) VisitStreamEmit(op commitrequest.StreamEmit) error { return o.r.emit(op) }
+
+func (o opRun) VisitStreamTruncate(op commitrequest.StreamTruncate) error {
+	o.r.truncate(op.Stream, op.Tenant, false)
+	return nil
+}
+
+func (o opRun) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error {
+	if !defectOn(defectPurgeKeepsEvents) {
+		o.r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), defectOn(defectPurgeKeepsConsumerState))
+	}
+	return nil
+}
+
+func (o opRun) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	if at, stays, _ := o.r.expire(o.r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= ids.EpochMicros(math.MaxInt64).Sub(op.MaxAgeMicros) {
+		o.r.leave(DeadlineMaxAge, at.Add(op.MaxAgeMicros))
+	}
+	return nil
+}
+
+func (o opRun) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	o.r.promote(o.r.stream(op.Stream), commitrequest.MaxPromotedEvents)
+	return nil
+}
+
+func (o opRun) VisitStreamCancel(op commitrequest.StreamCancel) error { return o.r.cancel(op) }
+func (o opRun) VisitStreamExtend(op commitrequest.StreamExtend) error { return o.r.extend(op) }
+
+func (o opRun) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
+	o.r.deliver(op)
+	return nil
+}
+
+func (o opRun) VisitConsumerSettle(op commitrequest.ConsumerSettle) error { return o.r.settle(op) }
+
+func (o opRun) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
+	o.r.expireConsumer(op)
+	return nil
+}
+
+func (o opRun) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
+	o.r.backfill(op)
+	return nil
+}
+
+func (o opRun) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error { return o.r.redrive(op) }
+
+func (o opRun) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
+	o.r.deleteDLQ(op)
+	return nil
+}
+
+func (o opRun) VisitConsumerSeek(op commitrequest.ConsumerSeek) error { return o.r.seek(op) }
+
+func (o opRun) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
+	return o.r.insertDLQ(op)
+}
+
+func (o opRun) VisitScheduleFire(op commitrequest.ScheduleFire) error { return o.r.fire(op) }
+
+func (o opRun) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
+	return o.r.liquidate(op)
+}
+
+func (o opRun) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
+	return o.r.outboxEmit(op, o.sender)
+}
+
+func (o opRun) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
+	return o.r.outboxDeliver(op)
+}
+
+func (o opRun) VisitOutboxAck(op commitrequest.OutboxAck) error {
+	o.r.outboxAck(op)
+	return nil
+}
+
+func (o opRun) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
+	o.r.outboxRetireDedup(op)
+	return nil
+}
+
+func (o opRun) VisitOutboxClearPendingRetire(op commitrequest.OutboxClearPendingRetire) error {
+	o.r.outboxClearPendingRetire(op)
+	return nil
+}
+
+func (o opRun) VisitOutboxDiscard(op commitrequest.OutboxDiscard) error {
+	o.r.outboxDiscard(op)
+	return nil
+}
+
+func (o opRun) VisitOutboxDrop(op commitrequest.OutboxDrop) error {
+	o.r.outboxDrop(op)
+	return nil
+}
+
+func (o opRun) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) error {
+	o.r.outboxRecordCutoff(op)
+	return nil
+}
+
+func (o opRun) VisitOutboxSweep(commitrequest.OutboxSweep) error {
+	o.r.outboxSweep()
+	return nil
+}
+
+func (o opRun) VisitTenantPurge(op commitrequest.TenantPurge) error {
+	return o.r.tenantPurge(op, purgedStreams(o.ops, op))
 }
 
 // newRun returns a run on the state after the last entry at the leader time
@@ -831,14 +897,7 @@ func transitionOnly(req commitrequest.Request) bool {
 		return false
 	}
 	for _, op := range req.StreamOps {
-		if outboxAlone(op) {
-			continue
-		}
-		switch op.(type) {
-		case commitrequest.StreamExpire, commitrequest.StreamPromote,
-			commitrequest.ConsumerDeliver, commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill,
-			commitrequest.ScheduleFire:
-		default:
+		if !op.IsTransitionOnly() {
 			return false
 		}
 	}
@@ -886,72 +945,89 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	if r.ob.discarded > 0 {
 		c.cons.metrics.OutboxDiscarded(r.ob.cause, r.ob.discarded)
 	}
-	if len(r.str.streams) == 0 && !r.kv.writesState() && !slices.ContainsFunc(mutations, touchesStreams) {
+	written := writtenRanges(mutations)
+	if len(r.str.streams) == 0 && !r.kv.writesState() && len(written) == 0 {
 		c.applyConsumers(r)
 		return
 	}
-	c.mu.Lock()
-	r.kv.commit(c.cache, lsn, writtenRanges(mutations))
+	e := r.kv.commit(lsn, written)
 	for _, s := range r.str.streams {
 		for _, t := range s.tenants {
 			if t.statsDirty {
-				var v []byte
+				v := opt.None[[]byte]()
 				if t.has {
-					v = streamkey.EncodeStreamTenantStats(t.stats)
+					v = opt.Some(streamkey.EncodeStreamTenantStats(t.stats))
 				}
-				c.cache.PutPoint(t.statsKey, v, lsn)
+				e.Points = append(e.Points, kvcache.Point{Key: t.statsKey, Value: v})
 			}
 			for _, w := range t.windows {
 				if w != nil {
-					c.cache.Replay(w, lsn)
+					e.Windows = append(e.Windows, w)
 				}
 			}
 		}
 		if s.shardDirty {
-			key := streamkey.StreamShardStatsKey(s.id)
-			c.cache.PutPoint(key, streamkey.EncodeStreamShardStats(s.shard), lsn)
+			e.Points = append(e.Points, kvcache.Point{Key: streamkey.StreamShardStatsKey(s.id), Value: opt.Some(streamkey.EncodeStreamShardStats(s.shard))})
 		}
 		if len(s.events) > 0 {
-			key := streamkey.StreamEndKey(s.id)
-			c.cache.PutPoint(key, streamEndValue(s.end), lsn)
+			e.Points = append(e.Points, kvcache.Point{Key: streamkey.StreamEndKey(s.id), Value: opt.Some(streamEndValue(s.end))})
 		}
-		c.cache.Replay(s.ages, lsn)
-		c.cache.Replay(s.scheds, lsn)
+		e.Windows = append(e.Windows, s.ages, s.scheds)
 	}
 	for _, rc := range r.con.consList {
 		for _, t := range rc.tenants {
 			for _, w := range t.windows {
 				if w != nil {
-					c.cache.Replay(w, lsn)
+					e.Windows = append(e.Windows, w)
 				}
 			}
 		}
-		c.cache.Replay(rc.dlqAge, lsn)
+		e.Windows = append(e.Windows, rc.dlqAge)
 	}
+	c.mu.Lock()
+	c.cache.ApplyCommit(e)
 	c.mu.Unlock()
 	c.applyConsumers(r)
 }
 
 // writtenRanges returns the ranges of the state of the Streams that the
-// mutations write.
+// mutations write, in the order of the mutations.
 func writtenRanges(mutations []logentry.Mutation) []commitrequest.Range {
-	var ranges []commitrequest.Range
+	w := &streamWrites{}
 	for _, m := range mutations {
-		if !touchesStreams(m) {
-			continue
-		}
-		switch m := m.(type) {
-		case logentry.TablePut:
-			ranges = append(ranges, commitrequest.Point(m.Key))
-		case logentry.TableDelete:
-			ranges = append(ranges, commitrequest.Point(m.Key))
-		case logentry.TableDeleteRange:
-			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
-		case logentry.StreamAppend:
-			ranges = append(ranges, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
-		case logentry.StreamDelete:
-			ranges = append(ranges, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
+		m.AcceptMutation(w)
+	}
+	return w.ranges
+}
+
+// streamWrites collects the ranges of the state of the Streams that the
+// mutations that it visits write: the key of a write of a key of the kinds
+// of streamKinds, a deletion of a range that overlaps such kinds, and the
+// end of a stream of the Stream layer that a mutation of the stream changes.
+type streamWrites struct{ ranges []commitrequest.Range }
+
+func (w *streamWrites) VisitTablePut(m logentry.TablePut)       { w.key(m.Key) }
+func (w *streamWrites) VisitTableDelete(m logentry.TableDelete) { w.key(m.Key) }
+
+func (w *streamWrites) VisitTableDeleteRange(m logentry.TableDeleteRange) {
+	for _, k := range streamKinds {
+		if bytes.Compare(m.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), m.Upper) < 0 {
+			w.ranges = append(w.ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+			return
 		}
 	}
-	return ranges
+}
+
+func (w *streamWrites) VisitStreamAppend(m logentry.StreamAppend) {
+	w.ranges = append(w.ranges, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
+}
+
+func (w *streamWrites) VisitStreamDelete(m logentry.StreamDelete) {
+	w.ranges = append(w.ranges, commitrequest.Point(streamkey.StreamEndKey(m.Stream)))
+}
+
+func (w *streamWrites) key(key []byte) {
+	if k, ok := keys.KindOf(key); ok && slices.Contains(streamKinds, k) {
+		w.ranges = append(w.ranges, commitrequest.Point(key))
+	}
 }

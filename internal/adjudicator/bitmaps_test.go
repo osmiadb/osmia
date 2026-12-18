@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/tablekey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -147,7 +148,7 @@ func (cs *chunkStore) applyLocked() {
 	}
 }
 
-func (cs *chunkStore) read(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+func (cs *chunkStore) read(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 	cs.mu.Lock()
 	hook := cs.readHook
 	cs.mu.Unlock()
@@ -158,10 +159,10 @@ func (cs *chunkStore) read(_ context.Context, key []byte, from logentry.LSN) ([]
 	defer cs.mu.Unlock()
 	cs.reads = append(cs.reads, chunkRead{key: string(key), from: from})
 	if cs.readErr != nil {
-		return nil, 0, cs.readErr
+		return opt.None[[]byte](), 0, cs.readErr
 	}
 	cs.applyLocked()
-	return bytes.Clone(cs.chunks[string(key)]), max(cs.applied, from), nil
+	return valueAt(cs.chunks, key), max(cs.applied, from), nil
 }
 
 func (cs *chunkStore) currentChunk(t *testing.T, key []byte) bitmap.Chunk {
@@ -905,9 +906,9 @@ func TestBitmapCacheGivesTheCommittedChunks(t *testing.T) {
 			slices.Sort(keys)
 			m := &chunkModel{versions: map[string][]chunkVersion{}}
 			c := new(newBitmapCache(0, budget))
-			read := func(_ context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+			read := func(_ context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 				at := from + logentry.LSN(r.Uint64N(uint64(m.lsn-from)+1))
-				return bytes.Clone(m.at(string(key), at)), at, nil
+				return nonEmpty(m.at(string(key), at)), at, nil
 			}
 			randomRange := func() logentry.TableDeleteRange {
 				switch r.IntN(4) {

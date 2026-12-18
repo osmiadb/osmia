@@ -157,7 +157,38 @@ func (r Request) NoWrite() bool {
 // Queue is a Stream and its one Consumer with the object ID of the Queue:
 // StreamLimits.IsQueue says it. So is a Schedule, whose Stream holds its
 // ticks: StreamLimits.IsSchedule says it.
+//
+// Each operation states what it is with its methods, and AcceptStreamOp
+// gives it to the method of a StreamOpVisitor for its type, so that a
+// decision that differs for each type handles every type.
 type StreamOp interface {
+	// StreamID returns the Stream of the operation. ok is false for an
+	// operation on no one Stream: an operation of EMIT ASYNC INTO other
+	// than OutboxDeliver, and a TenantPurge.
+	StreamID() (id logentry.StreamID, ok bool)
+	// IsOutbox reports whether the operation is an operation of EMIT ASYNC
+	// INTO.
+	IsOutbox() bool
+	// RunsAlone reports whether the operation is the one operation of its
+	// request, which has no mutation and no mark either: a ConsumerDeliver,
+	// a ConsumerExpire, a ConsumerBackfill, a ScheduleFire, and each
+	// operation of EMIT ASYNC INTO but OutboxEmit.
+	RunsAlone() bool
+	// IsTransitionOnly reports whether the operation is a change over time
+	// of the Streams, the Consumers, the Schedules, or the outbox, which
+	// makes no entry when it changes nothing: a StreamExpire, a
+	// StreamPromote, and each operation that RunsAlone.
+	IsTransitionOnly() bool
+	// PreEmitExpiry returns the limits of the Stream of an operation that
+	// adds events to it after the events that are too old are deleted: a
+	// StreamEmit, and an OutboxDeliver. ok is false for another operation.
+	PreEmitExpiry() (limits StreamLimits, ok bool)
+	// AssignsEmit reports whether the Adjudicator gives the operation an
+	// event, which Finalized.Emits and Answer.Emits hold: a StreamEmit, a
+	// ConsumerInsertDLQ, and an OutboxEmit.
+	AssignsEmit() bool
+	// AcceptStreamOp calls the method of v for the type of the operation.
+	AcceptStreamOp(v StreamOpVisitor) error
 	isStreamOp()
 }
 
@@ -571,23 +602,6 @@ type ScheduleLiquidate struct {
 	OldAnchorMicros, UpToMicros ids.EpochMicros
 }
 
-func (StreamEmit) isStreamOp()        {}
-func (StreamTruncate) isStreamOp()    {}
-func (StreamPurgeTenant) isStreamOp() {}
-func (StreamExpire) isStreamOp()      {}
-func (StreamPromote) isStreamOp()     {}
-func (StreamCancel) isStreamOp()      {}
-func (StreamExtend) isStreamOp()      {}
-func (ConsumerDeliver) isStreamOp()   {}
-func (ConsumerSettle) isStreamOp()    {}
-func (ConsumerExpire) isStreamOp()    {}
-func (ConsumerBackfill) isStreamOp()  {}
-func (ConsumerRedrive) isStreamOp()   {}
-func (ConsumerDeleteDLQ) isStreamOp() {}
-func (ConsumerSeek) isStreamOp()      {}
-func (ConsumerInsertDLQ) isStreamOp() {}
-func (ScheduleFire) isStreamOp()      {}
-func (ScheduleLiquidate) isStreamOp() {}
 
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.
@@ -663,9 +677,10 @@ type ReadState func(ctx context.Context, from logentry.LSN) (StateRead, error)
 type StateRead interface {
 	// LSN returns the LSN of the state.
 	LSN() logentry.LSN
-	// Get returns the value at key, or nil when the key does not exist.
-	// The caller can keep the value.
-	Get(key []byte) ([]byte, error)
+	// Get returns the value at key, which holds no value when the key does
+	// not exist. A key can hold an empty value. The caller can keep the
+	// value.
+	Get(key []byte) (opt.Val[[]byte], error)
 	// Scan returns the first keys of the range from lower up to upper, at
 	// most limit of them, and their values, in the order of the keys. The
 	// caller can keep them.
@@ -680,10 +695,10 @@ type KeyValue struct {
 }
 
 // ReadChunk reads the value at key in a state at the LSN from or after it:
-// the value (nil when the key does not exist), and the LSN of the state that
-// it read. The Adjudicator reads with it the canonical encoded 4,096-bit
-// bitmap chunks that it does not hold.
-type ReadChunk func(ctx context.Context, key []byte, from logentry.LSN) (value []byte, at logentry.LSN, err error)
+// the value, which holds no value when the key does not exist, and the LSN
+// of the state that it read. The Adjudicator reads with it the canonical
+// encoded 4,096-bit bitmap chunks and the counters that it does not hold.
+type ReadChunk func(ctx context.Context, key []byte, from logentry.LSN) (value opt.Val[[]byte], at logentry.LSN, err error)
 
 // Range is the keys from Lower up to Upper, as opaque bytes. Lower is in the
 // range, and Upper is not. A nil Upper is after every key.

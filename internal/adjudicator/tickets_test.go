@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // The errors of termJournal.
@@ -502,7 +503,7 @@ func TestSharedDataLimitCountsTheAppliedAndTheAppendedEntries(t *testing.T) {
 	j := newJournal(0)
 	var appliedLSN logentry.LSN
 	appliedBytes := int64(90)
-	a := Start(Config{Journal: j, Clock: fixedClock{}, MaxSharedDataBytes: 100, SharedData: func() (logentry.LSN, int64) { return appliedLSN, appliedBytes }})
+	a := Start(Config{Journal: j, Clock: fixedClock{}, SharedData: opt.Some(SharedDataConfig{MaxBytes: 100, Applied: func() (logentry.LSN, int64) { return appliedLSN, appliedBytes }})})
 	grow := func(snapshot logentry.LSN, key string, delta int64) Request {
 		req := write(snapshot, key)
 		req.SharedDataDelta = delta

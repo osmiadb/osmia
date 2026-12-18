@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 )
 
@@ -78,31 +79,31 @@ func (l leader) read(ctx context.Context, key []byte) commitrequest.ReadCounter 
 
 // ReadChunk returns a commitrequest.ReadChunk callback backed by s.View().
 // It waits until s has applied at least from, opens a View, reads key, closes
-// the View, and returns a cloned copy of the canonical chunk bytes (or nil when
+// the View, and returns a cloned copy of the value (no value when the key is
 // absent) alongside the View's LSN.
 func ReadChunk(s Storage) commitrequest.ReadChunk {
-	return func(ctx context.Context, key []byte, from logentry.LSN) ([]byte, logentry.LSN, error) {
+	return func(ctx context.Context, key []byte, from logentry.LSN) (opt.Val[[]byte], logentry.LSN, error) {
 		select {
 		case <-s.Wait(from):
 		case <-ctx.Done():
-			return nil, 0, ctx.Err()
+			return opt.None[[]byte](), 0, ctx.Err()
 		}
 		if _, err := s.Applied(); err != nil {
-			return nil, 0, stateStopped()
+			return opt.None[[]byte](), 0, stateStopped()
 		}
 		view, err := s.View()
 		if err != nil {
-			return nil, 0, stateStopped()
+			return opt.None[[]byte](), 0, stateStopped()
 		}
 		at := view.LSN()
 		value, found, err := view.Get(key)
-		var out []byte
+		out := opt.None[[]byte]()
 		if err == nil && found {
-			out = bytes.Clone(value)
+			out = opt.Some(bytes.Clone(value))
 		}
 		err = errors.Join(err, view.Close())
 		if err != nil {
-			return nil, at, err
+			return opt.None[[]byte](), at, err
 		}
 		return out, at, nil
 	}

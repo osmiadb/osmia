@@ -791,13 +791,7 @@ func limitOf(has bool, bytes uint64) opt.Val[uint64] {
 // hasEmit reports whether ops has an event: of an EMIT, of an EMIT ASYNC
 // INTO, or of an INSERT INTO dead_letters().
 func hasEmit(ops []commitrequest.StreamOp) bool {
-	for _, op := range ops {
-		switch op.(type) {
-		case commitrequest.StreamEmit, commitrequest.ConsumerInsertDLQ, commitrequest.OutboxEmit:
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ops, commitrequest.StreamOp.AssignsEmit)
 }
 
 // finalize returns the Finalize of the request of t, whose operations on the

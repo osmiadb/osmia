@@ -568,25 +568,13 @@ type Config struct {
 	// the Streams that the Adjudicator does not hold. Required when commit
 	// requests carry StreamOps; may be nil otherwise.
 	ReadState commitrequest.ReadState
-	// Consumers gives the Consumers of the Streams of the shard at a catalog
-	// version. When it is nil, the Streams of the shard have no Consumers.
-	Consumers ConsumerSource
-	// ConsumersReady, when it is not nil, gets the IDs of the Consumers that
-	// can deliver more events after an entry: events wait for them, a
-	// redelivery became due, or a settlement made room. The Adjudicator calls
-	// it while it decides no other request, so it does not block.
-	ConsumersReady func(consumers []ids.ObjectID)
-	// NextDue, when it is not nil, gets the earliest deadline that a
-	// committed request left, as the NextDue of its answer, once the Journal
-	// committed its entry: the time at which a request of the transitions
-	// over time has work. It must not block.
-	NextDue func(at ids.EpochMicros)
-	// MaxSharedDataBytes, when it is positive, is the limit of the bytes of
-	// the data of the SHARED tables, and SharedData gives the LSN of the
-	// last applied entry and the bytes that the applied entries hold. Only
-	// the Adjudicator of the Global Shard has them.
-	MaxSharedDataBytes int64
-	SharedData         func() (logentry.LSN, int64)
+	// Consumers is what the Adjudicator of a shard whose Streams have
+	// Consumers runs on. When it holds no value, the Streams of the shard
+	// have no Consumers.
+	Consumers opt.Val[ConsumersConfig]
+	// SharedData is the limit of the data of the SHARED tables, which only
+	// the Adjudicator of the Global Shard keeps.
+	SharedData opt.Val[SharedDataConfig]
 	// WaitApplied returns a channel that closes when the State Machine of
 	// the shard applied the entry at an LSN, or stopped. A ticket whose
 	// entry the Journal took lasts until it closes, and a run alone begins
@@ -611,6 +599,34 @@ type Config struct {
 	MaxBitmapCacheBytes   int64
 	MaxStreamCacheBytes   int64
 	MaxConsumerSchedBytes int64
+}
+
+// ConsumersConfig is what the Adjudicator of a shard whose Streams have
+// Consumers runs on.
+type ConsumersConfig struct {
+	// Source gives the Consumers of the Streams of the shard at a catalog
+	// version.
+	Source ConsumerSource
+	// Ready gets the IDs of the Consumers that can deliver more events after
+	// an entry: events wait for them, a redelivery became due, or a
+	// settlement made room. The Adjudicator calls it while it decides no
+	// other request, so it does not block.
+	Ready func(consumers []ids.ObjectID)
+	// NextDue gets the earliest deadline that a committed request left, as
+	// the NextDue of its answer, once the Journal committed its entry: the
+	// time at which a request of the transitions over time has work. It
+	// must not block.
+	NextDue func(at ids.EpochMicros)
+}
+
+// SharedDataConfig is the limit of the data of the SHARED tables.
+type SharedDataConfig struct {
+	// MaxBytes is the limit of the bytes of the data of the SHARED tables.
+	// The Adjudicator keeps no limit when it is not more than 0.
+	MaxBytes int64
+	// Applied gives the LSN of the last applied entry and the bytes that the
+	// applied entries hold.
+	Applied func() (logentry.LSN, int64)
 }
 
 // Adjudicator decides the commit requests of one term. Its methods are safe
@@ -664,7 +680,8 @@ type Adjudicator struct {
 	// fenceChanged is the FenceChanged of the Config.
 	fences       *fences
 	fenceChanged func(tenant keyspace.Tenant, fenced bool)
-	// nextDue is the NextDue of the Config.
+	// nextDue is the NextDue of the ConsumersConfig, or nil when the Config
+	// has none.
 	nextDue func(at ids.EpochMicros)
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
@@ -733,7 +750,6 @@ func Start(c Config) *Adjudicator {
 		appended:   c.Floor,
 		floor:      c.Floor,
 		refTickets: refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}, applied: c.WaitApplied},
-		shared:     sharedData{max: c.MaxSharedDataBytes, applied: c.SharedData},
 		catalog:    c.CatalogVersion,
 		history:    history{floor: c.Floor, max: histMax},
 		ids:        objectIDs{highest: c.ObjectIDs},
@@ -746,11 +762,18 @@ func Start(c Config) *Adjudicator {
 
 		fences:       newFences(c.Fences),
 		fenceChanged: c.FenceChanged,
-		nextDue:      c.NextDue,
 		waitApplied:  c.WaitApplied,
 	}
+	if sd, ok := c.SharedData.Get(); ok {
+		a.shared = sharedData{max: sd.MaxBytes, applied: sd.Applied}
+	}
+	var source ConsumerSource
+	var ready func([]ids.ObjectID)
+	if cc, ok := c.Consumers.Get(); ok {
+		source, ready, a.nextDue = cc.Source, cc.Ready, cc.NextDue
+	}
 	a.appendedAtomic.Store(uint64(c.Floor))
-	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
+	a.streams.cons = newConsumers(source, ready, c.CatalogVersion)
 	a.streams.cons.fences = a.fences
 	a.streams.newID = lc.NewV7
 	a.streams.outbox = outboxConfig{shardID: c.ShardID, epoch: c.ShardMapEpoch, limits: commitrequest.OutboxQuotas()}
@@ -876,8 +899,8 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkBitmapEdits(req.BitmapEdits, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	streams := referencedStreams(req)
-	if err := checkStreamOps(req, streams, a.readState); err != nil {
+	streams, err := checkStreamOps(req, a.readState)
+	if err != nil {
 		return commitrequest.Answer{}, err
 	}
 	pre := preloaded{streams: initialWants(req, streams)}
@@ -1026,8 +1049,8 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err := checkBitmapEdits(req.BitmapEdits, r.a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	streams := referencedStreams(req)
-	if err := checkStreamOps(req, streams, r.a.readState); err != nil {
+	streams, err := checkStreamOps(req, r.a.readState)
+	if err != nil {
 		return commitrequest.Answer{}, err
 	}
 	// The reads of the run are checked once, against the entries after its
@@ -1238,7 +1261,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && !fenceWrites && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.more, NextDue: run.next, TickLeft: run.tickGone,
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: pre.promoted.LSN(), Ticket: pre.promoted, More: run.sched.More, NextDue: run.sched.NextDue, TickLeft: run.tickGone,
 			OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
@@ -1267,6 +1290,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	lsn := ticket.LSN()
 	if run.ob.usedLSN && lsn != run.ob.next {
+		// The Journal took the entry, and no caller of the commit waits
+		// for it.
+		a.waits.done(ticket)
 		return commitrequest.Answer{}, false, fmt.Errorf("the entry of a request of EMIT ASYNC INTO got the LSN %d, and its keys hold the LSN %d that the Adjudicator gave it", lsn, run.ob.next)
 	}
 	if req.RefTicket != 0 {
@@ -1306,7 +1332,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.more, NextDue: run.next, TickLeft: run.tickGone,
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, CommitTime: now, Emits: run.str.emits, Deliveries: run.con.deliveries, More: run.sched.More, NextDue: run.sched.NextDue, TickLeft: run.tickGone,
 		OutboxDeliver: run.ob.deliver, OutboxDiscarded: run.ob.discarded}, false, nil
 }
 
@@ -1412,7 +1438,7 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 			a.streams.commit(ticket.LSN(), nil, run)
 			a.history.add(ticket.LSN(), run.kv.writes)
 			a.metrics.TxHistorySize(a.history.size)
-			if yield && run.more {
+			if yield && run.sched.More {
 				return true, nil
 			}
 		}
@@ -1512,8 +1538,9 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 
 // await waits until the Journal committed the entry of the answer ans, when
 // ans is Committed with an entry, and returns the answer. A Committed
-// answer with a NextDue gives it to the NextDue of the Config then. It fails with
-// LEADER_UNAVAILABLE when the Journal knows that the entry never commits.
+// answer with a NextDue gives it to the NextDue of the ConsumersConfig
+// then. It fails with LEADER_UNAVAILABLE when the Journal knows that the
+// entry never commits.
 // It answers Unknown with COMMIT_RESULT_UNKNOWN when the Journal cannot tell
 // whether the entry commits, and when StopWaiting ends the wait first. It
 // answers Unknown with the error of ctx when ctx ends first.

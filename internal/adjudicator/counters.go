@@ -478,8 +478,9 @@ func (a *Adjudicator) readCounter(ctx context.Context) func(key []byte) commitre
 			if a.readChunk == nil {
 				return 0, 0, errors.New("the Adjudicator reads no state, so it cannot read a counter that it does not hold")
 			}
-			value, at, err := a.readChunk(ctx, key, from)
-			if err != nil || value == nil {
+			v, at, err := a.readChunk(ctx, key, from)
+			value, found := v.Get()
+			if err != nil || !found {
 				return 0, at, err
 			}
 			var msg internalv1.AutoIncrementCounter
@@ -696,10 +697,13 @@ func (cs *counters) preloadDeleted(ctx context.Context, marks []commitrequest.Ma
 			floor := cs.floor
 			cs.mu.Unlock()
 
-			raw, at, err := read(ctx, m.Key, floor)
+			v, at, err := read(ctx, m.Key, floor)
 			if err != nil {
 				return nil, err
 			}
+			// A counter that the state does not hold writes no value after
+			// the delete, as an empty one.
+			raw, _ := v.Get()
 			cs.mu.Lock()
 			if _, ok := cs.held[k]; ok {
 				cs.mu.Unlock()
@@ -797,20 +801,11 @@ func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations 
 		}
 		c.written, c.at, c.atTicket = f.value, lsn, ticket
 	}
-	var ranges, keys []commitrequest.Range
+	d := &counterDeletes{cs: cs, ticket: ticket}
 	for _, m := range mutations {
-		switch m := m.(type) {
-		case logentry.TableDelete:
-			if _, ok := cs.held[string(m.Key)]; ok {
-				keys = append(keys, commitrequest.Point(m.Key))
-				delete(cs.held, string(m.Key))
-			}
-			cs.floor, cs.floorTicket = lsn, ticket
-		case logentry.TableDeleteRange:
-			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
-			cs.floor, cs.floorTicket = lsn, ticket
-		}
+		m.AcceptMutation(d)
 	}
+	ranges, keys := d.ranges, d.keys
 	if len(ranges) > 0 {
 		deleted := newRangeSet(ranges)
 		for _, k := range slices.Sorted(maps.Keys(cs.held)) {
@@ -823,6 +818,34 @@ func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations 
 		cs.keepDeletes(entryDeletes{lsn: lsn, keys: newRangeSet(all)})
 	}
 }
+
+// counterDeletes records the deletes of the mutations of the entry of ticket
+// that it visits in cs: a deleted key lets go of its counter, and each delete
+// raises the floor of cs to the entry. keys holds the deleted keys of held
+// counters, and ranges the deleted ranges. The caller holds mu.
+type counterDeletes struct {
+	cs           *counters
+	ticket       logentry.Ticket
+	ranges, keys []commitrequest.Range
+}
+
+func (*counterDeletes) VisitTablePut(logentry.TablePut) {}
+
+func (d *counterDeletes) VisitTableDelete(m logentry.TableDelete) {
+	if _, ok := d.cs.held[string(m.Key)]; ok {
+		d.keys = append(d.keys, commitrequest.Point(m.Key))
+		delete(d.cs.held, string(m.Key))
+	}
+	d.cs.floor, d.cs.floorTicket = d.ticket.LSN(), d.ticket
+}
+
+func (d *counterDeletes) VisitTableDeleteRange(m logentry.TableDeleteRange) {
+	d.ranges = append(d.ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+	d.cs.floor, d.cs.floorTicket = d.ticket.LSN(), d.ticket
+}
+
+func (*counterDeletes) VisitStreamAppend(logentry.StreamAppend) {}
+func (*counterDeletes) VisitStreamDelete(logentry.StreamDelete) {}
 
 // keepDeletes adds the deletes d of an entry after the entries of the deletes
 // that cs keeps, and then drops the oldest ones while their size is over its

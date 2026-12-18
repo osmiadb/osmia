@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -43,12 +44,12 @@ type stateRead struct{ v View }
 
 func (r stateRead) LSN() logentry.LSN { return r.v.LSN() }
 
-func (r stateRead) Get(key []byte) ([]byte, error) {
+func (r stateRead) Get(key []byte) (opt.Val[[]byte], error) {
 	value, found, err := r.v.Get(key)
 	if err != nil || !found {
-		return nil, err
+		return opt.None[[]byte](), err
 	}
-	return append([]byte{}, value...), nil
+	return opt.Some(bytes.Clone(value)), nil
 }
 
 func (r stateRead) Scan(lower, upper []byte, limit int) ([]commitrequest.KeyValue, error) {

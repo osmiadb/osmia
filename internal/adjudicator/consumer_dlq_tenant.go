@@ -37,7 +37,7 @@ func (r *streamRun) enforceTenantDLQSize(c *runConsumer, t *runCTenant, limit in
 	most, has := c.def.DeadLetterMaxSizePerTenant, c.def.HasDeadLetterMaxSizePerTenant
 	for has && t.stats.DLQCount > 0 && t.stats.HeldBytes() > most {
 		if n == limit {
-			r.more = true
+			r.sched.More = true
 			if !r.rewindDLQWalk(c, t) {
 				return n, false
 			}
@@ -146,7 +146,7 @@ func (r *streamRun) convergeTenantDLQ(c *runConsumer, limit int) bool {
 		r.putMeta(c)
 	}
 	if next != nil {
-		r.more = true
+		r.sched.More = true
 	}
 	c.dlqWalk, c.dlqWalked, c.dlqWalkLimit = next, true, most
 	return true

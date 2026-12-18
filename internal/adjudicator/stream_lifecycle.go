@@ -133,7 +133,7 @@ func (r *streamRun) promote(s *runStream, limit int) {
 			return
 		}
 	}
-	r.more = true
+	r.sched.More = true
 }
 
 // promoteNext makes the next scheduled event of s visible when its

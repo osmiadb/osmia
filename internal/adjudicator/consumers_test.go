@@ -94,15 +94,24 @@ func newConsumerEnvWithBudget(set *testSet, schedBytes int64) *consumerEnv {
 	e.cs = newChunkStore(e.j)
 	e.a = Start(Config{
 		Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState,
-		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
-		ConsumersReady: func(idList []ids.ObjectID) {
-			for _, id := range idList {
-				e.ready[id]++
-			}
-		},
+		Consumers: opt.Some(ConsumersConfig{
+			Source: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil },
+			Ready: func(idList []ids.ObjectID) {
+				for _, id := range idList {
+					e.ready[id]++
+				}
+			},
+			NextDue: func(ids.EpochMicros) {},
+		}),
 		MaxConsumerSchedBytes: schedBytes,
 	})
 	return e
+}
+
+// consumersOf returns the ConsumersConfig of source, whose Ready and NextDue
+// do nothing.
+func consumersOf(source ConsumerSource) opt.Val[ConsumersConfig] {
+	return opt.Some(ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(ids.EpochMicros) {}})
 }
 
 // stateKeys returns the number of the keys of the state of the Consumer c in
@@ -1168,7 +1177,7 @@ func TestTheBackfillOfALimitsConsumerAddsEachEventOnce(t *testing.T) {
 	}
 	// A new leader on the same state runs the backfill from the start.
 	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
-		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }})
+		Consumers: consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil })})
 	e.mustCommit(t, e.event(1, "t1", ""))
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
 	st := e.checkConsumer(t, c)
@@ -1729,7 +1738,8 @@ func (m *schedRefModel) readDue(t *testing.T, e *consumerEnv, c Consumer, ev *re
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _, err := e.cs.read(t.Context(), ikey, e.j.last)
+	v, _, err := e.cs.read(t.Context(), ikey, e.j.last)
+	raw, _ := v.Get()
 	if err != nil || len(raw) == 0 {
 		t.Fatalf("read inflight %x after a backoff = %d bytes, %v", ev.id, len(raw), err)
 	}
@@ -3378,7 +3388,7 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 		t.Fatalf("the REDRIVE and the deletion ahead of the backfill left %d keys of the events that it skips, want 2", len(st.tenants[string(part)].skips))
 	}
 	e.a = Start(Config{Journal: e.j, Clock: e.clk, ReadChunk: e.cs.read, ReadState: e.cs.readState, Floor: e.j.last, CatalogVersion: e.set.catalog, LeaderTime: e.clk.now,
-		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil }})
+		Consumers: consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return e.set, nil })})
 	e.backfillAll(t, c)
 	got := map[[16]byte]int{}
 	for _, d := range e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents) {

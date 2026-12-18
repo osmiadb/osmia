@@ -1139,7 +1139,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	for {
 		if added >= limit || r.con.scanned > r.c.cons.maxScan {
 			c.backfill, c.backfilled = pos, true
-			r.more = true
+			r.sched.More = true
 			return
 		}
 		w := kvcache.NewWindow(keyspace.Span{Start: pos, End: group.End})
@@ -1205,7 +1205,7 @@ func (r *streamRun) backfill(op commitrequest.ConsumerBackfill) {
 	w := kvcache.NewWindow(consumerkey.ConsumerSeekSpan(c.id))
 	r.kv.loads.wantLoose(w.Span(), 1)
 	_, found, ok := r.kv.first(w)
-	r.more = r.more || (ok && found)
+	r.sched.More = r.sched.More || (ok && found)
 }
 
 // backfillEntries gives c the events of entries, keys of t, a tenant of s,

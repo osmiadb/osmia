@@ -1340,3 +1340,29 @@ func TestOutboxCutoffOfEveryTargetCompactsTheCoveredCutoffs(t *testing.T) {
 	}
 	check("after the compaction")
 }
+
+// A commit whose entry gets another LSN than the one that its keys of EMIT
+// ASYNC INTO hold fails after the Journal took the entry, and leaves no wait
+// for the entry behind: no caller gets its Ticket to release it.
+func TestCommitThatFailsAfterTheAppendLeavesNoWait(t *testing.T) {
+	e := newOutboxEnv("shard_1", 0)
+	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another writer appends an entry that the Adjudicator does not know,
+	// so the entry of the commit gets the LSN after the one that it gave.
+	e.j.mu.Lock()
+	e.j.last++
+	e.j.entries[e.j.last] = data
+	e.j.mu.Unlock()
+	if _, err := e.do(t, acme, time.Time{}, e.emitTo(shopT, outboxTarget, 10)); err == nil || !strings.Contains(err.Error(), "got the LSN") {
+		t.Fatalf("the commit whose entry got another LSN = %v, want an error that names the LSN", err)
+	}
+	e.a.waits.mu.Lock()
+	left := len(e.a.waits.byTicket)
+	e.a.waits.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d waits for entries stay after the failed commit, want 0", left)
+	}
+}

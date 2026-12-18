@@ -51,11 +51,13 @@ func tenantOf(has bool, typeID uint64, id string) keyspace.Tenant {
 // the State Machine writes: the end as 8 bytes, big endian.
 func streamEndValue(end uint64) []byte { return binary.BigEndian.AppendUint64(nil, end) }
 
-// decodeStreamEnd returns the end of a stream from the value of its key.
-// The positions that the State Machine retired can follow the 8 bytes of
-// the end. A stream with no key has the end 0.
-func decodeStreamEnd(value []byte) (uint64, error) {
-	if value == nil {
+// decodeStreamEnd returns the end of a stream from the value of its key,
+// which holds no value when the key does not exist. The positions that the
+// State Machine retired can follow the 8 bytes of the end. A stream with no
+// key has the end 0.
+func decodeStreamEnd(v opt.Val[[]byte]) (uint64, error) {
+	value, found := v.Get()
+	if !found {
 		return 0, nil
 	}
 	if len(value) < 8 {
@@ -73,85 +75,7 @@ var streamKinds = []keys.Kind{keys.StreamEvent, keys.StreamMeta, keys.StreamEnd,
 // Adjudicator keeps: a key of the kinds of streamKinds, or a stream of the
 // Stream layer.
 func touchesStreams(m logentry.Mutation) bool {
-	streamKind := func(key []byte) bool {
-		k, ok := keys.KindOf(key)
-		return ok && slices.Contains(streamKinds, k)
-	}
-	switch m := m.(type) {
-	case logentry.TablePut:
-		return streamKind(m.Key)
-	case logentry.TableDelete:
-		return streamKind(m.Key)
-	case logentry.TableDeleteRange:
-		for _, k := range streamKinds {
-			if bytes.Compare(m.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), m.Upper) < 0 {
-				return true
-			}
-		}
-	case logentry.StreamAppend, logentry.StreamDelete:
-		return true
-	}
-	return false
-}
-
-// opStream returns the Stream of the operation op.
-func opStream(op commitrequest.StreamOp) logentry.StreamID {
-	switch op := op.(type) {
-	case commitrequest.StreamEmit:
-		return op.Stream
-	case commitrequest.StreamTruncate:
-		return op.Stream
-	case commitrequest.StreamPurgeTenant:
-		return op.Stream
-	case commitrequest.StreamExpire:
-		return op.Stream
-	case commitrequest.StreamPromote:
-		return op.Stream
-	case commitrequest.StreamCancel:
-		return op.Stream
-	case commitrequest.StreamExtend:
-		return op.Stream
-	case commitrequest.ConsumerDeliver:
-		return op.Stream
-	case commitrequest.ConsumerSettle:
-		return op.Stream
-	case commitrequest.ConsumerExpire:
-		return op.Stream
-	case commitrequest.ConsumerBackfill:
-		return op.Stream
-	case commitrequest.ConsumerRedrive:
-		return op.Stream
-	case commitrequest.ConsumerDeleteDLQ:
-		return op.Stream
-	case commitrequest.ConsumerSeek:
-		return op.Stream
-	case commitrequest.ConsumerInsertDLQ:
-		return op.Stream
-	case commitrequest.ScheduleFire:
-		return logentry.StreamID(op.Schedule)
-	case commitrequest.ScheduleLiquidate:
-		return logentry.StreamID(op.Schedule)
-	case commitrequest.OutboxDeliver:
-		return logentry.StreamID(op.Group.Target)
-	}
-	return 0
-}
-
-// consumerOp returns the Consumer of an operation that runs alone in its
-// request: ConsumerDeliver, ConsumerExpire, ConsumerBackfill, and the
-// Schedule of ScheduleFire.
-func consumerOp(op commitrequest.StreamOp) (ids.ObjectID, bool) {
-	switch op := op.(type) {
-	case commitrequest.ConsumerDeliver:
-		return op.Consumer, true
-	case commitrequest.ConsumerExpire:
-		return op.Consumer, true
-	case commitrequest.ConsumerBackfill:
-		return op.Consumer, true
-	case commitrequest.ScheduleFire:
-		return op.Schedule, true
-	}
-	return 0, false
+	return len(writtenRanges([]logentry.Mutation{m})) > 0
 }
 
 // referencedStreams returns the Streams that req references, in increasing
@@ -160,7 +84,7 @@ func consumerOp(op commitrequest.StreamOp) (ids.ObjectID, bool) {
 func referencedStreams(req commitrequest.Request) []logentry.StreamID {
 	var out []logentry.StreamID
 	for _, op := range req.StreamOps {
-		if id := opStream(op); id != 0 {
+		if id, ok := op.StreamID(); ok && id != 0 {
 			out = append(out, id)
 		}
 	}
@@ -173,20 +97,26 @@ func referencedStreams(req commitrequest.Request) []logentry.StreamID {
 	return slices.Compact(out)
 }
 
-// checkStreamOps fails when a request has StreamOps that the Adjudicator
-// cannot decide, or references the Streams that streams names while the
+// checkStreamOps returns the Streams that req references, as
+// referencedStreams gives them. It fails when req has StreamOps that the
+// Adjudicator cannot decide, or references Streams or the outbox while the
 // Adjudicator has no reader of the state that it does not hold: an
-// operation names no stream, an event is too large to count, an event or a
-// tenant has a tenant ID that a key cannot hold, two events of one stream
-// have different limits, a limit is not more than 0, an event has a name
-// with no Schedule or an empty name, a Schedule has a kind with no meaning,
-// or a mutation of the request also writes the state of the Streams.
-func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read commitrequest.ReadState) error {
+// operation is nil or names no stream, an event is too large to count, an
+// event or a tenant has a tenant ID that a key cannot hold, two events of
+// one stream have different limits, a limit is not more than 0, an event has
+// a name with no Schedule or an empty name, a Schedule has a kind with no
+// meaning, or a mutation of the request also writes the state of the
+// Streams.
+func checkStreamOps(req commitrequest.Request, read commitrequest.ReadState) ([]logentry.StreamID, error) {
+	if i := slices.Index(req.StreamOps, nil); i >= 0 {
+		return nil, fmt.Errorf("stream operation %d of %d is nil, and the operations are the types of commitrequest.StreamOp", i, len(req.StreamOps))
+	}
+	streams := referencedStreams(req)
 	if (len(streams) > 0 || slices.ContainsFunc(req.StreamOps, usesOutbox)) && read == nil {
-		return fmt.Errorf("commit request references %d streams or the outbox, but the Adjudicator has no ReadState reader", len(streams))
+		return nil, fmt.Errorf("commit request references %d streams or the outbox, but the Adjudicator has no ReadState reader", len(streams))
 	}
 	if len(req.StreamOps) == 0 {
-		return nil
+		return streams, nil
 	}
 	liquidations := !slices.ContainsFunc(req.StreamOps, func(op commitrequest.StreamOp) bool {
 		_, ok := op.(commitrequest.ScheduleLiquidate)
@@ -194,112 +124,225 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 	})
 	for i, m := range req.Mutations {
 		if touchesStreams(m) && (!liquidations || !req.ChangesCatalog) {
-			return fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
+			return nil, fmt.Errorf("commit request has %d stream operations, and its mutation %d writes the state of the streams too", len(req.StreamOps), i)
 		}
 	}
-	type limitsOf struct {
-		stream logentry.StreamID
-		limits commitrequest.StreamLimits
-	}
-	var seen []limitsOf
+	c := &opCheck{req: req, n: len(req.StreamOps)}
 	for i, op := range req.StreamOps {
-		if p, ok := op.(commitrequest.TenantPurge); ok {
-			if err := checkTenantPurge(p); err != nil {
-				return fmt.Errorf("stream operation %d of %d %w", i, len(req.StreamOps), err)
-			}
-			continue
+		c.i = i
+		if err := op.AcceptStreamOp(c); err != nil {
+			return nil, err
 		}
-		if isOutboxOp(op) {
-			if outboxAlone(op) && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
-				return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
-			}
-			if err := checkOutboxOp(op); err != nil {
-				return fmt.Errorf("stream operation %d of %d %w", i, len(req.StreamOps), err)
-			}
-			continue
-		}
-		stream, tenant := opStream(op), keyspace.NoTenant()
-		switch op := op.(type) {
-		case commitrequest.StreamEmit:
-			tenant = tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
-			if err := checkEmit(op); err != nil {
-				return fmt.Errorf("stream operation %d of %d emits to stream %d, %w", i, len(req.StreamOps), stream, err)
-			}
-			j := slices.IndexFunc(seen, func(s limitsOf) bool { return s.stream == stream })
-			switch {
-			case j < 0:
-				seen = append(seen, limitsOf{stream, op.Limits})
-			case seen[j].limits != op.Limits:
-				return fmt.Errorf("stream operation %d of %d emits to stream %d with limits that differ from those of an earlier emit to it", i, len(req.StreamOps), stream)
-			}
-		case commitrequest.StreamTruncate:
-			tenant = op.Tenant
-		case commitrequest.StreamPurgeTenant:
-			tenant = keyspace.ForTenant(op.TenantTypeID, op.Tenant)
-		case commitrequest.StreamExpire:
-			if op.MaxAgeMicros <= 0 {
-				return fmt.Errorf("stream operation %d of %d expires the events of stream %d with a max_age that is not more than 0", i, len(req.StreamOps), stream)
-			}
-		case commitrequest.StreamPromote:
-		case commitrequest.StreamCancel:
-			tenant = op.Tenant
-		case commitrequest.StreamExtend:
-			tenant = op.Tenant
-		case commitrequest.ConsumerDeliver:
-			if op.Max <= 0 || op.Max > commitrequest.MaxDeliveredEvents {
-				return fmt.Errorf("stream operation %d of %d delivers %d events, and a delivery takes 1 to %d", i, len(req.StreamOps), op.Max, commitrequest.MaxDeliveredEvents)
-			}
-			tenant = op.Tenant
-		case commitrequest.ConsumerSettle:
-			tenant = op.Tenant
-			if op.Action < commitrequest.SettleAck || op.Action > commitrequest.SettleDefer {
-				return fmt.Errorf("stream operation %d of %d settles with the action %d, which has no meaning", i, len(req.StreamOps), op.Action)
-			}
-			delayed := op.Action == commitrequest.SettleNak || op.Action == commitrequest.SettleDefer
-			if delay, ok := op.Delay.Get(); ok && (!delayed || delay < 0 || delay > commitrequest.MaxNakDelayMicros) {
-				return fmt.Errorf("stream operation %d of %d settles with a delay that a NAK or a DEFER cannot have", i, len(req.StreamOps))
-			}
-			if op.Action == commitrequest.SettleDefer && !op.Delay.IsSome() {
-				return fmt.Errorf("stream operation %d of %d defers with no delay", i, len(req.StreamOps))
-			}
-		case commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
-		case commitrequest.ConsumerRedrive:
-			tenant = op.Tenant
-		case commitrequest.ConsumerDeleteDLQ:
-			tenant = op.Tenant
-		case commitrequest.ConsumerSeek:
-			tenant = op.Tenant
-			if op.To < commitrequest.SeekEarliest || op.To > commitrequest.SeekSeq {
-				return fmt.Errorf("stream operation %d of %d seeks to the place %d, which has no meaning", i, len(req.StreamOps), op.To)
-			}
-		case commitrequest.ConsumerInsertDLQ:
-			tenant = tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
-			switch {
-			case op.Reason < consumerkey.DeadLetterMaxDeliver || op.Reason > consumerkey.DeadLetterMaxDefer:
-				return fmt.Errorf("stream operation %d of %d puts an event in a DLQ with the reason %d, which has no meaning", i, len(req.StreamOps), op.Reason)
-			case op.Event.Size() > math.MaxUint32:
-				return fmt.Errorf("stream operation %d of %d puts an event of %d bytes in a DLQ, more than %d", i, len(req.StreamOps), op.Event.Size(), uint64(math.MaxUint32))
-			}
-		case commitrequest.ScheduleFire:
-		case commitrequest.ScheduleLiquidate:
-			if !req.ChangesCatalog {
-				return fmt.Errorf("stream operation %d of %d counts the skipped times of a schedule in a request that does not change the catalog", i, len(req.StreamOps))
-			}
-		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, ConsumerSeek, ConsumerInsertDLQ, ScheduleFire, ScheduleLiquidate, TenantPurge, and the operations of EMIT ASYNC INTO", i, len(req.StreamOps), op)
-		}
-		if _, alone := consumerOp(op); alone && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
-			return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
-		}
-		if stream == 0 {
-			return fmt.Errorf("stream operation %d of %d names the stream 0, which is no stream", i, len(req.StreamOps))
-		}
-		if id, ok := tenant.ID(); ok && id == "" {
-			return fmt.Errorf("stream operation %d of %d has an empty tenant ID", i, len(req.StreamOps))
-		}
-		if _, err := streamkey.StreamTenantStatsKey(stream, tenant); err != nil {
-			return fmt.Errorf("stream operation %d of %d: %w", i, len(req.StreamOps), err)
-		}
+	}
+	return streams, nil
+}
+
+// opCheck checks the operation i of the n StreamOps of req, as
+// checkStreamOps says. seen holds the limits of each stream of an emit
+// before it.
+type opCheck struct {
+	req  commitrequest.Request
+	i, n int
+	seen []streamLimitsOf
+}
+
+// streamLimitsOf is the limits of the emits to one stream.
+type streamLimitsOf struct {
+	stream logentry.StreamID
+	limits commitrequest.StreamLimits
+}
+
+// onStream fails when op, which names a stream and the tenant tenant, runs
+// alone in a request with more, names the stream 0, or has a tenant that a
+// key of the stream cannot hold.
+func (c *opCheck) onStream(op commitrequest.StreamOp, tenant keyspace.Tenant) error {
+	if err := c.alone(op); err != nil {
+		return err
+	}
+	stream, _ := op.StreamID()
+	if stream == 0 {
+		return fmt.Errorf("stream operation %d of %d names the stream 0, which is no stream", c.i, c.n)
+	}
+	if id, ok := tenant.ID(); ok && id == "" {
+		return fmt.Errorf("stream operation %d of %d has an empty tenant ID", c.i, c.n)
+	}
+	if _, err := streamkey.StreamTenantStatsKey(stream, tenant); err != nil {
+		return fmt.Errorf("stream operation %d of %d: %w", c.i, c.n, err)
+	}
+	return nil
+}
+
+// alone fails when op runs alone and its request has more.
+func (c *opCheck) alone(op commitrequest.StreamOp) error {
+	if op.RunsAlone() && (c.n > 1 || len(c.req.Mutations) > 0 || len(c.req.Marks) > 0) {
+		return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", c.i, c.n, op)
+	}
+	return nil
+}
+
+// outbox fails when op, an operation of EMIT ASYNC INTO, runs alone in a
+// request with more, or with err, the error of its own check.
+func (c *opCheck) outbox(op commitrequest.StreamOp, err error) error {
+	if aerr := c.alone(op); aerr != nil {
+		return aerr
+	}
+	if err != nil {
+		return fmt.Errorf("stream operation %d of %d %w", c.i, c.n, err)
+	}
+	return nil
+}
+
+func (c *opCheck) VisitStreamEmit(op commitrequest.StreamEmit) error {
+	stream := op.Stream
+	if err := checkEmit(op); err != nil {
+		return fmt.Errorf("stream operation %d of %d emits to stream %d, %w", c.i, c.n, stream, err)
+	}
+	j := slices.IndexFunc(c.seen, func(s streamLimitsOf) bool { return s.stream == stream })
+	switch {
+	case j < 0:
+		c.seen = append(c.seen, streamLimitsOf{stream, op.Limits})
+	case c.seen[j].limits != op.Limits:
+		return fmt.Errorf("stream operation %d of %d emits to stream %d with limits that differ from those of an earlier emit to it", c.i, c.n, stream)
+	}
+	return c.onStream(op, tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant))
+}
+
+func (c *opCheck) VisitStreamTruncate(op commitrequest.StreamTruncate) error {
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error {
+	return c.onStream(op, keyspace.ForTenant(op.TenantTypeID, op.Tenant))
+}
+
+func (c *opCheck) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	if op.MaxAgeMicros <= 0 {
+		return fmt.Errorf("stream operation %d of %d expires the events of stream %d with a max_age that is not more than 0", c.i, c.n, op.Stream)
+	}
+	return c.onStream(op, keyspace.NoTenant())
+}
+
+func (c *opCheck) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	return c.onStream(op, keyspace.NoTenant())
+}
+
+func (c *opCheck) VisitStreamCancel(op commitrequest.StreamCancel) error {
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitStreamExtend(op commitrequest.StreamExtend) error {
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
+	if op.Max <= 0 || op.Max > commitrequest.MaxDeliveredEvents {
+		return fmt.Errorf("stream operation %d of %d delivers %d events, and a delivery takes 1 to %d", c.i, c.n, op.Max, commitrequest.MaxDeliveredEvents)
+	}
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
+	if op.Action < commitrequest.SettleAck || op.Action > commitrequest.SettleDefer {
+		return fmt.Errorf("stream operation %d of %d settles with the action %d, which has no meaning", c.i, c.n, op.Action)
+	}
+	delayed := op.Action == commitrequest.SettleNak || op.Action == commitrequest.SettleDefer
+	if delay, ok := op.Delay.Get(); ok && (!delayed || delay < 0 || delay > commitrequest.MaxNakDelayMicros) {
+		return fmt.Errorf("stream operation %d of %d settles with a delay that a NAK or a DEFER cannot have", c.i, c.n)
+	}
+	if op.Action == commitrequest.SettleDefer && !op.Delay.IsSome() {
+		return fmt.Errorf("stream operation %d of %d defers with no delay", c.i, c.n)
+	}
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
+	return c.onStream(op, keyspace.NoTenant())
+}
+
+func (c *opCheck) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
+	return c.onStream(op, keyspace.NoTenant())
+}
+
+func (c *opCheck) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
+	if op.To < commitrequest.SeekEarliest || op.To > commitrequest.SeekSeq {
+		return fmt.Errorf("stream operation %d of %d seeks to the place %d, which has no meaning", c.i, c.n, op.To)
+	}
+	return c.onStream(op, op.Tenant)
+}
+
+func (c *opCheck) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
+	switch {
+	case op.Reason < consumerkey.DeadLetterMaxDeliver || op.Reason > consumerkey.DeadLetterMaxDefer:
+		return fmt.Errorf("stream operation %d of %d puts an event in a DLQ with the reason %d, which has no meaning", c.i, c.n, op.Reason)
+	case op.Event.Size() > math.MaxUint32:
+		return fmt.Errorf("stream operation %d of %d puts an event of %d bytes in a DLQ, more than %d", c.i, c.n, op.Event.Size(), uint64(math.MaxUint32))
+	}
+	return c.onStream(op, tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant))
+}
+
+func (c *opCheck) VisitScheduleFire(op commitrequest.ScheduleFire) error {
+	return c.onStream(op, keyspace.NoTenant())
+}
+
+func (c *opCheck) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
+	if !c.req.ChangesCatalog {
+		return fmt.Errorf("stream operation %d of %d counts the skipped times of a schedule in a request that does not change the catalog", c.i, c.n)
+	}
+	return c.onStream(op, keyspace.NoTenant())
+}
+
+func (c *opCheck) VisitOutboxEmit(op commitrequest.OutboxEmit) error {
+	return c.outbox(op, checkOutboxEmit(op))
+}
+
+func (c *opCheck) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
+	return c.outbox(op, checkOutboxDeliver(op))
+}
+
+func (c *opCheck) VisitOutboxAck(op commitrequest.OutboxAck) error {
+	return c.outbox(op, checkOutboxAck(op))
+}
+
+func (c *opCheck) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
+	err := checkOutboxTenant(op.Dst)
+	if err == nil {
+		err = checkOutboxCount(len(op.EventIDs), commitrequest.MaxOutboxEvents)
+	}
+	return c.outbox(op, err)
+}
+
+func (c *opCheck) VisitOutboxClearPendingRetire(op commitrequest.OutboxClearPendingRetire) error {
+	return c.outbox(op, checkOutboxTenant(op.Dst))
+}
+
+func (c *opCheck) VisitOutboxDiscard(op commitrequest.OutboxDiscard) error {
+	return c.outbox(op, checkOutboxDiscard(op))
+}
+
+func (c *opCheck) VisitOutboxDrop(op commitrequest.OutboxDrop) error {
+	return c.outbox(op, checkOutboxDrop(op))
+}
+
+func (c *opCheck) VisitOutboxRecordCutoff(op commitrequest.OutboxRecordCutoff) error {
+	if op.OriginShardID == "" {
+		return c.outbox(op, errors.New("names no sender shard"))
+	}
+	return c.outbox(op, checkOutboxTenant(op.Dst))
+}
+
+func (c *opCheck) VisitOutboxSweep(op commitrequest.OutboxSweep) error { return c.outbox(op, nil) }
+
+func (c *opCheck) VisitTenantPurge(op commitrequest.TenantPurge) error {
+	if err := checkTenantPurge(op); err != nil {
+		return fmt.Errorf("stream operation %d of %d %w", c.i, c.n, err)
 	}
 	return nil
 }
@@ -350,91 +393,182 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 	for _, id := range streams {
 		l.wantWindow(streamkey.StreamShardSchedSpan(id), streamWindow)
 	}
-	wantTenant := func(s ids.ObjectID, tenant keyspace.Tenant) {
-		l.wantPoint(streamkey.StreamShardStatsKey(s))
-		if key, err := streamkey.StreamTenantStatsKey(s, tenant); err == nil {
+	w := opWants{l: l}
+	for _, op := range req.StreamOps {
+		// No method of opWants fails.
+		_ = op.AcceptStreamOp(w)
+	}
+	return l
+}
+
+// opWants adds to l what each operation that it visits reads first. Its
+// methods return no error.
+type opWants struct{ l *streamLoads }
+
+// tenant adds the counts of the stream s and of its tenant.
+func (w opWants) tenant(s ids.ObjectID, tenant keyspace.Tenant) {
+	w.l.wantPoint(streamkey.StreamShardStatsKey(s))
+	if key, err := streamkey.StreamTenantStatsKey(s, tenant); err == nil {
+		w.l.wantPoint(key)
+	}
+}
+
+// scheduled adds the counts of the stream s and of the tenant, and the
+// scheduled event of the tenant with the event ID id.
+func (w opWants) scheduled(s ids.ObjectID, tenant keyspace.Tenant, id [16]byte) {
+	w.tenant(s, tenant)
+	if key, err := streamkey.StreamSchedByIDKey(s, tenant, id); err == nil {
+		w.l.wantPoint(key)
+	}
+}
+
+func (w opWants) VisitStreamEmit(op commitrequest.StreamEmit) error {
+	l := w.l
+	s, tenant := op.Stream, tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
+	w.tenant(s, tenant)
+	l.wantPoint(streamkey.StreamEndKey(s))
+	lim := op.Limits
+	if lim.MaxAge.IsSome() || (lim.DropOldest && lim.MaxSize.IsSome()) {
+		l.wantWindow(streamkey.StreamShardAgeSpan(s), streamWindow)
+	}
+	if lim.DropOldest && lim.MaxSizePerTenant.IsSome() && tenant.HasTenant() {
+		if span, err := streamkey.StreamByVisibleAtSpan(s, tenant); err == nil {
+			l.wantWindow(span, streamWindow)
+		}
+	}
+	if op.Event.HasName {
+		if key, err := streamkey.StreamSchedByNameKey(s, tenant, op.Event.Name); err == nil {
 			l.wantPoint(key)
 		}
 	}
-	for _, op := range req.StreamOps {
-		switch op := op.(type) {
-		case commitrequest.StreamEmit:
-			s, tenant := op.Stream, tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
-			wantTenant(s, tenant)
-			l.wantPoint(streamkey.StreamEndKey(s))
-			lim := op.Limits
-			if lim.MaxAge.IsSome() || (lim.DropOldest && lim.MaxSize.IsSome()) {
-				l.wantWindow(streamkey.StreamShardAgeSpan(s), streamWindow)
-			}
-			if lim.DropOldest && lim.MaxSizePerTenant.IsSome() && tenant.HasTenant() {
-				if span, err := streamkey.StreamByVisibleAtSpan(s, tenant); err == nil {
-					l.wantWindow(span, streamWindow)
-				}
-			}
-			if op.Event.HasName {
-				if key, err := streamkey.StreamSchedByNameKey(s, tenant, op.Event.Name); err == nil {
-					l.wantPoint(key)
-				}
-			}
-		case commitrequest.StreamTruncate:
-			wantTenant(op.Stream, op.Tenant)
-		case commitrequest.StreamPurgeTenant:
-			wantTenant(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant))
-		case commitrequest.StreamExpire:
-			l.wantPoint(streamkey.StreamShardStatsKey(op.Stream))
-			l.wantWindow(streamkey.StreamShardAgeSpan(op.Stream), streamWindow)
-		case commitrequest.StreamPromote:
-			l.wantPoint(streamkey.StreamShardStatsKey(op.Stream))
-		case commitrequest.StreamCancel:
-			s, tenant := op.Stream, op.Tenant
-			wantTenant(s, tenant)
-			if key, err := streamkey.StreamSchedByIDKey(s, tenant, op.EventID); err == nil {
-				l.wantPoint(key)
-			}
-		case commitrequest.StreamExtend:
-			s, tenant := op.Stream, op.Tenant
-			wantTenant(s, tenant)
-			if key, err := streamkey.StreamSchedByIDKey(s, tenant, op.EventID); err == nil {
-				l.wantPoint(key)
-			}
-		case commitrequest.ConsumerSettle:
-			tenant := op.Tenant
-			l.wantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
-			if key, err := consumerkey.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
-				l.wantPoint(key)
-			}
-			for _, b := range bands {
-				if key, err := consumerkey.ConsumerActiveKey(op.Consumer, tenant, b, op.EventID); err == nil {
-					l.wantPoint(key)
-				}
-			}
-		case commitrequest.ConsumerDeliver, commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
-			if id, ok := consumerOp(op); ok {
-				l.wantPoint(consumerkey.ConsumerShardMetaKey(id))
-			}
-		case commitrequest.ConsumerInsertDLQ:
-			s, tenant := op.Stream, tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
-			l.wantPoint(streamkey.StreamShardStatsKey(s))
-			l.wantPoint(streamkey.StreamEndKey(s))
-			wantDLQ(l, op.Consumer, tenant, nil)
-		case commitrequest.ConsumerRedrive:
-			wantDLQ(l, op.Consumer, op.Tenant, op.Items)
-		case commitrequest.ConsumerDeleteDLQ:
-			wantDLQ(l, op.Consumer, op.Tenant, op.Items)
-		case commitrequest.ConsumerSeek:
-			tenant := op.Tenant
-			wantTenant(op.Stream, tenant)
-			wantDLQ(l, op.Consumer, tenant, nil)
-		case commitrequest.ScheduleFire:
-			l.wantPoint(streamkey.ScheduleStateKey(op.Schedule))
-			l.wantPoint(streamkey.StreamShardStatsKey(op.Schedule))
-		case commitrequest.ScheduleLiquidate:
-			l.wantPoint(streamkey.ScheduleStateKey(op.Schedule))
-		default:
-			wantOutbox(l, op)
+	return nil
+}
+
+func (w opWants) VisitStreamTruncate(op commitrequest.StreamTruncate) error {
+	w.tenant(op.Stream, op.Tenant)
+	return nil
+}
+
+func (w opWants) VisitStreamPurgeTenant(op commitrequest.StreamPurgeTenant) error {
+	w.tenant(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant))
+	return nil
+}
+
+func (w opWants) VisitStreamExpire(op commitrequest.StreamExpire) error {
+	w.l.wantPoint(streamkey.StreamShardStatsKey(op.Stream))
+	w.l.wantWindow(streamkey.StreamShardAgeSpan(op.Stream), streamWindow)
+	return nil
+}
+
+func (w opWants) VisitStreamPromote(op commitrequest.StreamPromote) error {
+	w.l.wantPoint(streamkey.StreamShardStatsKey(op.Stream))
+	return nil
+}
+
+func (w opWants) VisitStreamCancel(op commitrequest.StreamCancel) error {
+	w.scheduled(op.Stream, op.Tenant, op.EventID)
+	return nil
+}
+
+func (w opWants) VisitStreamExtend(op commitrequest.StreamExtend) error {
+	w.scheduled(op.Stream, op.Tenant, op.EventID)
+	return nil
+}
+
+func (w opWants) VisitConsumerDeliver(op commitrequest.ConsumerDeliver) error {
+	w.l.wantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	return nil
+}
+
+func (w opWants) VisitConsumerSettle(op commitrequest.ConsumerSettle) error {
+	l, tenant := w.l, op.Tenant
+	l.wantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	if key, err := consumerkey.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
+		l.wantPoint(key)
+	}
+	for _, b := range bands {
+		if key, err := consumerkey.ConsumerActiveKey(op.Consumer, tenant, b, op.EventID); err == nil {
+			l.wantPoint(key)
 		}
 	}
-	return l
+	return nil
+}
+
+func (w opWants) VisitConsumerExpire(op commitrequest.ConsumerExpire) error {
+	w.l.wantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	return nil
+}
+
+func (w opWants) VisitConsumerBackfill(op commitrequest.ConsumerBackfill) error {
+	w.l.wantPoint(consumerkey.ConsumerShardMetaKey(op.Consumer))
+	return nil
+}
+
+func (w opWants) VisitConsumerRedrive(op commitrequest.ConsumerRedrive) error {
+	wantDLQ(w.l, op.Consumer, op.Tenant, op.Items)
+	return nil
+}
+
+func (w opWants) VisitConsumerDeleteDLQ(op commitrequest.ConsumerDeleteDLQ) error {
+	wantDLQ(w.l, op.Consumer, op.Tenant, op.Items)
+	return nil
+}
+
+func (w opWants) VisitConsumerSeek(op commitrequest.ConsumerSeek) error {
+	w.tenant(op.Stream, op.Tenant)
+	wantDLQ(w.l, op.Consumer, op.Tenant, nil)
+	return nil
+}
+
+func (w opWants) VisitConsumerInsertDLQ(op commitrequest.ConsumerInsertDLQ) error {
+	s, tenant := op.Stream, tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
+	w.l.wantPoint(streamkey.StreamShardStatsKey(s))
+	w.l.wantPoint(streamkey.StreamEndKey(s))
+	wantDLQ(w.l, op.Consumer, tenant, nil)
+	return nil
+}
+
+func (w opWants) VisitScheduleFire(op commitrequest.ScheduleFire) error {
+	w.l.wantPoint(streamkey.ScheduleStateKey(op.Schedule))
+	w.l.wantPoint(streamkey.StreamShardStatsKey(op.Schedule))
+	return nil
+}
+
+func (w opWants) VisitScheduleLiquidate(op commitrequest.ScheduleLiquidate) error {
+	w.l.wantPoint(streamkey.ScheduleStateKey(op.Schedule))
+	return nil
+}
+
+func (w opWants) VisitOutboxEmit(commitrequest.OutboxEmit) error { return nil }
+
+func (w opWants) VisitOutboxDeliver(op commitrequest.OutboxDeliver) error {
+	wantOutboxDeliver(w.l, op)
+	return nil
+}
+
+func (w opWants) VisitOutboxAck(op commitrequest.OutboxAck) error {
+	wantOutboxAck(w.l, op)
+	return nil
+}
+
+func (w opWants) VisitOutboxRetireDedup(op commitrequest.OutboxRetireDedup) error {
+	wantOutboxRetireDedup(w.l, op)
+	return nil
+}
+
+func (w opWants) VisitOutboxClearPendingRetire(commitrequest.OutboxClearPendingRetire) error {
+	return nil
+}
+
+func (w opWants) VisitOutboxDiscard(commitrequest.OutboxDiscard) error { return nil }
+func (w opWants) VisitOutboxDrop(commitrequest.OutboxDrop) error       { return nil }
+
+func (w opWants) VisitOutboxRecordCutoff(commitrequest.OutboxRecordCutoff) error { return nil }
+func (w opWants) VisitOutboxSweep(commitrequest.OutboxSweep) error               { return nil }
+
+func (w opWants) VisitTenantPurge(op commitrequest.TenantPurge) error {
+	wantTenantPurge(w.l, op)
+	return nil
 }
 
 // wantDLQ adds to l what an operation on the events items of the DLQ of the
@@ -556,8 +690,8 @@ func (r *streamRun) shardStats(s *runStream) bool {
 		return false
 	}
 	s.shard = streamkey.StreamShardStats{NextSeq: 1}
-	if v != nil {
-		st, err := streamkey.DecodeStreamShardStats(v)
+	if value, found := v.Get(); found {
+		st, err := streamkey.DecodeStreamShardStats(value)
 		if err != nil {
 			r.err = fmt.Errorf("stream %d: %w", s.id, err)
 			return false
@@ -609,8 +743,8 @@ func (r *streamRun) tenant(s *runStream, tenant keyspace.Tenant) (*runTenant, bo
 	if !ok {
 		return nil, false
 	}
-	if v != nil {
-		st, err := streamkey.DecodeStreamTenantStats(v)
+	if value, found := v.Get(); found {
+		st, err := streamkey.DecodeStreamTenantStats(value)
 		if err != nil {
 			r.err = fmt.Errorf("stream %d: %w", s.id, err)
 			return nil, false

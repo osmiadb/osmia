@@ -130,7 +130,8 @@ func (m *unifiedAdjModel) retryDue(cid uint64, ev uConsEvent) int64 {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	raw, _, err := m.cs.read(m.t.Context(), key, m.j.last)
+	v, _, err := m.cs.read(m.t.Context(), key, m.j.last)
+	raw, _ := v.Get()
 	if err != nil || len(raw) == 0 {
 		m.t.Fatalf("read the record of %x after its expiry = %d bytes, %v", ev.eventID, len(raw), err)
 	}
@@ -170,7 +171,7 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 	cfg.Clock = clk
 	cfg.ReadChunk = cs.read
 	cfg.ReadState = cs.readState
-	cfg.Consumers = func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil }
+	cfg.Consumers = consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil })
 	m.a = Start(cfg)
 	return m
 }
@@ -237,10 +238,11 @@ func (m *unifiedAdjModel) recordHistory(lsn logentry.LSN, writes []Range) {
 
 func (m *unifiedAdjModel) readCounterFn(key []byte) commitrequest.ReadCounter {
 	return func(from logentry.LSN) (uint64, logentry.LSN, error) {
-		raw, at, err := m.cs.read(context.Background(), key, from)
+		read, at, err := m.cs.read(context.Background(), key, from)
 		if err != nil {
 			return 0, at, err
 		}
+		raw, _ := read.Get()
 		if len(raw) == 0 {
 			return 0, at, nil
 		}
@@ -1308,7 +1310,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		CatalogVersion:        m.set.catalog,
 		ReadChunk:             m.cs.read,
 		ReadState:             m.cs.readState,
-		Consumers:             func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil },
+		Consumers:             consumersOf(func(context.Context, logentry.LSN) (ConsumerSet, error) { return m.set, nil }),
 		MaxStreamCacheBytes:   4096,
 		MaxConsumerSchedBytes: 4096,
 	})

@@ -641,8 +641,9 @@ func TestReadStateReadsOneState(t *testing.T) {
 	}
 	for key, want := range map[string]string{"a": "va", "e": "", "z": "<nil>"} {
 		v, err := r.Get([]byte(key))
-		got := string(v)
-		if v == nil {
+		value, found := v.Get()
+		got := string(value)
+		if !found {
 			got = "<nil>"
 		}
 		if err != nil || got != want {

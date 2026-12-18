@@ -316,7 +316,7 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		views := sh.machine.Views()
 		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
-			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: n.consumerSource(sh),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadState: stateReader(views), Consumers: consumersOnly(n.consumerSource(sh)),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
 		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
@@ -780,4 +780,10 @@ func TestTheOutboxCountersAddUpTheEntriesOfEachShard(t *testing.T) {
 	if d, x := agg.outboxOf("shard_2"); d != 0 || len(x) != 0 {
 		t.Errorf("the counters of shard_2, which recorded nothing, = %d delivered, %v discarded, want none", d, x)
 	}
+}
+
+// consumersOnly returns the ConsumersConfig of source, whose Ready and
+// NextDue do nothing.
+func consumersOnly(source adjudicator.ConsumerSource) opt.Val[adjudicator.ConsumersConfig] {
+	return opt.Some(adjudicator.ConsumersConfig{Source: source, Ready: func([]ids.ObjectID) {}, NextDue: func(ids.EpochMicros) {}})
 }

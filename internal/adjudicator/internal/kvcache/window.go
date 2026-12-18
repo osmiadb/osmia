@@ -10,8 +10,8 @@ import (
 
 // Window is a range as a run of decisions changes it: the first keys of the
 // range in the state (the base), and the changes of the run. It changes
-// neither the state nor a Cache: Replay gives its changes to a Cache when the
-// entry of the run commits.
+// neither the state nor a Cache: ApplyCommit gives its changes to a Cache
+// when the entry of the run commits.
 //
 // The base is in the order of the keys. The run removes keys of the base by
 // marking them, and holds the keys that it inserts apart, in the order of

@@ -277,10 +277,13 @@ func wakeCounts(e *outboxEngine) (map[string]uint64, uint64) {
 // shards with a group that waits for room in that target for that
 // receiver, and ends the backoff of the group, which then delivers with no
 // move of the clock. A settlement of an event of a Consumer of a Stream
-// leaves no room, and wakes neither the delivery nor the upkeep.
+// leaves no room, and wakes neither the delivery nor the upkeep. The
+// executor runs in the stepped mode, also with the flag -background-free,
+// so that no step of a woken task runs between the counts of the wakes
+// before and after a commit.
 func TestARoomWakesOnlyTheGroupsThatWaitForIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		n := leadNode(t, manualExecutor(t, Options{InMemory: true, Clock: clock.NewVirtual(clock.Real{})}))
 		e := n.outbox
 		events, jobs := outboxTargets(t, n)
 		ts := distinctTenants(t, 2)

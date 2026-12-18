@@ -47,7 +47,7 @@ func cloneEvents(d catalog.Descriptor) (catalog.Descriptor, *catalog.EventSchema
 // creates the Stream or the Queue full, of the kind kind, whose name has
 // its namespace: the columns, the CHECK constraints, the LINKs, and TENANT
 // KEY of d.
-func (b *binder) eventSchema(d *syntax.EventDef, full string, kind catalog.ObjectKind) (catalog.EventSchema, error) {
+func (b binder) eventSchema(d *syntax.EventDef, full string, kind catalog.ObjectKind) (catalog.EventSchema, error) {
 	if err := refuseEventElements(d, full, kind); err != nil {
 		return catalog.EventSchema{}, err
 	}
@@ -196,7 +196,7 @@ func eventObject(kind catalog.ObjectKind, name *syntax.ObjectName, c catalog.Rea
 // reads the names and the definition of the object through Reads, so the
 // transaction reads the definition that it changes, and conflicts with
 // another change of it.
-func (b *binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) (Statement, error) {
+func (b binder) bindAlterEvents(kind catalog.ObjectKind, s *syntax.AlterEvents) (Statement, error) {
 	old, nsName, err := eventObject(kind, s.Name, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -283,7 +283,7 @@ func refuseEventAction(s *syntax.SchemaAlteration, full string, kind catalog.Obj
 // constraint, which the statement checks on those values. A condition that
 // reads a column that was there before fails with INVALID_REQUEST: the
 // statement would check each event.
-func (b *binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*OriginCheck, error) {
+func (b binder) addEventCheck(s *syntax.SchemaAlteration, a *alteration) (*OriginCheck, error) {
 	if err := b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full); err != nil {
 		return nil, err
 	}

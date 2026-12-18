@@ -54,7 +54,7 @@ func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 // It reads whether the table existed from the snapshot of the transaction,
 // which the transaction does not read, only when the class or START JOB
 // needs it.
-func (b *binder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, class alterClass) error {
+func (b binder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, class alterClass) error {
 	what := "ALTER TABLE ... " + s.Action.String()
 	if class == immediate && !b.job {
 		return nil

@@ -250,7 +250,7 @@ func residual(x *Expr) *Expr { return newExpr(x.typ, x.eval, x) }
 // addSubquery adds a subquery of the query query to the subqueries of the
 // statement, at the places of q, which reads what deps says outside
 // itself.
-func (b *binder) addSubquery(q *Subquery, query *Query, deps Deps) *Subquery {
+func (b binder) addSubquery(q *Subquery, query *Query, deps Deps) *Subquery {
 	sq := &Subquery{Index: len(b.subqueries), Query: query, Deps: deps, gates: q.gates}
 	b.subqueries = append(b.subqueries, sq)
 	return sq
@@ -258,7 +258,7 @@ func (b *binder) addSubquery(q *Subquery, query *Query, deps Deps) *Subquery {
 
 // semiIn returns the semi-join of the positive IN of the expressions xs and
 // the subquery q, or nil when it is none.
-func (b *binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
+func (b binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
 	if b.cross || !q.Fixed() || !scanned(xs, sc) {
 		return nil
 	}
@@ -295,7 +295,7 @@ func (b *binder) semiIn(xs []*Expr, q *Subquery, sc *scope) *SemiJoin {
 
 // semiExists returns the semi-join of EXISTS with the subquery q in the
 // scope sc, or nil when it is none.
-func (b *binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
+func (b binder) semiExists(q *Subquery, sc *scope) *SemiJoin {
 	if b.cross || q.Fixed() || q.Volatile || q.Opaque {
 		return nil
 	}

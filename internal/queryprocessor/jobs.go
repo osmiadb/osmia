@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -115,7 +116,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, fence fe
 	q.acct = req.Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
 	err = p.admitRead(s.Get, req.Tenant(), fence)
 	if err == nil {
-		_, err = p.plans.prepare(q, parsed, params, false, false, false, nil)
+		_, err = p.plans.prepare(q, parsed, params, bind.Request{Scope: bind.ScopeOf(q.Tenant())}, nil)
 	}
 	if err == nil {
 		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")

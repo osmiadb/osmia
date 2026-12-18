@@ -37,7 +37,7 @@ func (*DropOutbox) bound() {}
 // TO, it is a Stream or a Queue of the receiver: one without TENANT KEY for
 // GLOBAL, and one with TENANT KEY of the tenant type for TENANT. Another
 // target fails with INVALID_REQUEST.
-func (b *binder) bindDropOutbox(s *syntax.DropOutbox) (Statement, error) {
+func (b binder) bindDropOutbox(s *syntax.DropOutbox) (Statement, error) {
 	out := &DropOutbox{To: s.To}
 	if s.TenantType != nil {
 		if _, _, err := namespace(s.TenantType.Schema, b.catalog.Uses); err != nil {

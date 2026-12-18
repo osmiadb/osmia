@@ -253,7 +253,8 @@ func TestTheCacheKeepsNoPlanOfACatalogThatTheTransactionWroteNorOfALongStatement
 			t.Fatal(perr)
 		}
 		for range 2 {
-			if _, err := plans.prepare(c.tx(begin(t, l)), parsed, nil, false, false, false, nil); err != nil {
+			tx := c.tx(begin(t, l))
+			if _, err := plans.prepare(tx, parsed, nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil); err != nil {
 				t.Fatalf("%s: %v", c.name, err)
 			}
 		}
@@ -337,7 +338,7 @@ func TestTheCacheStaysWithinItsBoundsUnderConcurrentRequests(t *testing.T) {
 		tx := txs[w]
 		for i := w; i < 2*texts; i += workers {
 			k := (i * 7919) % texts
-			pr, err := plans.prepare(tx, parsed[k], nil, false, false, false, nil)
+			pr, err := plans.prepare(tx, parsed[k], nil, bind.Request{Scope: bind.ScopeOf(tx.Tenant())}, nil)
 			if err != nil {
 				return err
 			}

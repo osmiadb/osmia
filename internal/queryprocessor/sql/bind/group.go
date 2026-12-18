@@ -71,7 +71,7 @@ type grouping struct {
 // after AS: the key is the expression of the item, and the name reads the
 // key in the clauses after GROUP BY. Two items with the name fail with
 // INVALID_REQUEST.
-func (b *binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
+func (b binder) bindGroup(s *syntax.Select, sc *scope, out *Query) (*scope, error) {
 	aggregates := slices.ContainsFunc(s.Items, func(item *syntax.SelectItem) bool {
 		return item.Expr != nil && callsAggregate(item.Expr)
 	})

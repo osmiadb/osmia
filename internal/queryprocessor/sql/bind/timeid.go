@@ -242,7 +242,7 @@ func (scalars) TimeBucket(functions.Signature) scalarKernel {
 // originParam reads again the argument 2 of the call c of time_bucket, a
 // parameter of the base type TIMESTAMP, with the nominal type of the origin
 // of c, so that the parameter and the result have the type of the origin.
-func (b *binder) originParam(c *call, sc *scope) error {
+func (b binder) originParam(c *call, sc *scope) error {
 	if len(c.args) < 3 || c.args[1] == nil || c.args[2] == nil {
 		return nil
 	}

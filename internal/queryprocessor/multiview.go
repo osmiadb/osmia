@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -296,7 +297,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		mv.acct = req.Transaction(mv.checkExpired)
 
 		bindTx := &metaBindView{mv: mv}
-		pr, err := p.plans.prepare(bindTx, parsed, params, true, true, page.Size > 0, nil)
+		pr, err := p.plans.prepare(bindTx, parsed, params, bind.Request{Scope: bind.ScopeOf(bindTx.Tenant()), Query: true, ReadOnly: true, Paginated: page.Size > 0}, nil)
 		pl, values := pr.plan, pr.values
 		if err != nil {
 			qcancel()

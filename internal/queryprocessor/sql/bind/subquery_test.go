@@ -41,7 +41,7 @@ func (r *keeper) Keep(q *Subquery, build func(hold func(size int) error) (any, e
 // each row. A subquery that reads the row of the query around it, or is
 // Volatile, runs again at each evaluation of its expression.
 func TestAFixedSubqueryRunsOnceInARunOfItsStatement(t *testing.T) {
-	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(*binder, *syntax.Call, *scope) (*Expr, error) {
+	registerForTest(t, function{name: "test_volatile", volatile: true, compile: func(binder, *syntax.Call, *scope) (*Expr, error) {
 		return constantOf(types.Int64Value(10), types.Of(types.Int64)), nil
 	}})
 	c := twoTables(t)

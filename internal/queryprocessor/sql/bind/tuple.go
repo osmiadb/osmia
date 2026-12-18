@@ -79,7 +79,7 @@ func tupleLen(a types.Value) int {
 // IN without NOT has the form FormTupleIn, with the expressions of the left
 // in Args and the tuples of the list in Tuples, or FormTupleInQuery, with
 // the subquery in Query.
-func (b *binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
+func (b binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 	left := e.X.(*syntax.Tuple)
 	if err := checkTupleSize(left); err != nil {
 		return nil, err
@@ -174,7 +174,7 @@ func (b *binder) compileTupleIn(e *syntax.In, sc *scope) (*Expr, error) {
 // compileTupleInQuery checks (X1, ..., Xk) [NOT] IN (<query>), as
 // compileInQuery checks X [NOT] IN (<query>): the query has k columns, and
 // the column at each place compares with the expression at that place.
-func (b *binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name string, sc *scope) (*Expr, error) {
+func (b binder) compileTupleInQuery(e *syntax.In, left *syntax.Tuple, name string, sc *scope) (*Expr, error) {
 	k := len(left.Elems)
 	xs := make([]*Expr, k)
 	for j, el := range left.Elems {

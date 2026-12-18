@@ -411,76 +411,102 @@ func (*CreateType) bound()    {}
 func (*DropType) bound()      {}
 func (*Nothing) bound()       {}
 
-// binder binds one statement.
+// binder binds one statement. It is a small value: a method that changes
+// the context of the expressions that it checks changes its own copy, and
+// passes the copy on to the methods that it calls. So the context of an
+// expression reaches the expressions inside it, and goes back to its value
+// when the method returns, without a save and a restore.
 type binder struct {
+	bindConfig
+	*bindAccumulator
+	exprCtx
+}
+
+// bindConfig is what the request and the parser give the bind of a
+// statement. It does not change while the binder binds the statement.
+type bindConfig struct {
 	catalog   Catalog
-	params    []ParamSpec
 	scope     TenantScope
 	query     bool
 	paginated bool
 	// readOnly is the ReadOnly of the request.
 	readOnly bool
-	// cross is true while the binder checks a CROSS TENANT query, and
-	// crossTargets counts the objects that the query reads across
-	// tenants: the TENANT KEY tables, the Streams, the DLQs, and the
+	// paramIDs holds the ParamID of each '$<name>' of the statement by its
+	// name: the index of the name in the order of the first occurrences of
+	// the names in the text. paramNames holds the names by their ParamIDs.
+	paramIDs   map[string]int
+	paramNames []string
+}
+
+// bindAccumulator holds what the bind of a statement collects from its
+// parts. It only grows while the binder binds the statement: each part of
+// the text, which the binder checks once, adds to it once.
+type bindAccumulator struct {
+	// crossTargets counts the objects that a CROSS TENANT query reads
+	// across tenants: the TENANT KEY tables, the Streams, the DLQs, and the
 	// system views of the tenants.
-	cross        bool
 	crossTargets int
-	// excludingFenced is true while the binder checks a CROSS TENANT
-	// EXCLUDING FENCED query.
-	excludingFenced bool
-	// returning is true while binding a RETURNING list, which has no UNION.
-	returning bool
 	// deferred holds bare '?' SELECT items keyed by query level until
 	// bindUnion resolves or rejects them.
 	deferred map[*level][]deferredParam
+	// subqueries holds the subqueries of the statement so far, paths its
+	// paths, usedTypes the nominal types referenced directly (CAST, unnest),
+	// and usedLinks the table-level LINKs traversed by the statement. A
+	// subquery or a path that no place of the statement runs, as one of a
+	// query of WITH that no item of FROM names, leaves them when the
+	// statement ends.
+	subqueries []*Subquery
+	paths      []*Path
+	usedTypes  []UsedType
+	usedLinks  []UsedLink
+	// params holds the spec of each occurrence of a parameter, by its
+	// index, itemOf the OPTIONAL item of the occurrence: 1 + the index of
+	// the item, or 0 outside every item, and met whether the binder met the
+	// occurrence. occurrences holds the indexes of the occurrences of each
+	// name that the binder met, once each, by its ParamID. The binder can
+	// check an occurrence again, as the key of a GROUP BY: the occurrence
+	// then takes the spec and the item of the last check.
+	params      []ParamSpec
+	itemOf      []int
+	met         []bool
+	occurrences [][]int
+	// optionals holds the offset of each OPTIONAL item of the statement, in
+	// the order in which the binder meets them. optionalAt holds 1 + the
+	// index of each item by its offset: an item that the binder checks
+	// again stays one item.
+	optionals  []int
+	optionalAt map[int]int
+}
+
+// exprCtx is the context of the part of the statement that the binder
+// checks. A method that checks a part inside another sets it on its copy
+// of the binder.
+type exprCtx struct {
+	// cross is true while the binder checks a CROSS TENANT query, and
+	// excludingFenced while it checks a CROSS TENANT EXCLUDING FENCED
+	// query.
+	cross           bool
+	excludingFenced bool
+	// returning is true while binding a RETURNING list, which has no UNION.
+	returning bool
 	// insertLevel and insertSelects record the top-level query of an INSERT
 	// ... SELECT or of an EMIT, so that a standalone FROM unnest(...) with
 	// omitted column types can reverse-infer column types from the target
 	// columns or the clauses of the EMIT.
 	insertLevel   *level
 	insertSelects []*syntax.Select
-	// inTargets maps a subquery level of X IN (<query>) to the static type
-	// of X when X was compiled before the subquery.
-	inTargets map[*level]types.Type
-	// subqueries holds the subqueries of the statement so far, paths its
-	// paths, usedTypes the nominal types referenced directly (CAST, unnest),
-	// and usedLinks the table-level LINKs traversed by the statement.
-	subqueries []*Subquery
-	paths      []*Path
-	usedTypes  []UsedType
-	usedLinks  []UsedLink
-	// volatile is the number of the calls of volatile functions that the
-	// binder checked so far.
-	volatile int
+	// inTarget is the static type of X of X IN (<query>) for the level of
+	// the query, when X was compiled before the query.
+	inTarget inTarget
 	// job is true while the binder checks the statement of START JOB.
 	job bool
 	// deferRowLiteralErr is true while the binder checks the expressions of
 	// an input row of a statement with ON ROW ERROR SKIP: the failure of the
 	// value of a literal there fails the row, and not the statement.
 	deferRowLiteralErr bool
-	// paramIDs holds the number of each '$<name>' by its name, in the order
-	// in which the binder meets the names, paramNames the names by their
-	// numbers, and occurrences the indexes of the occurrences of each name
-	// in params, by its number. ids holds the ParamID of each occurrence by
-	// its index: the index of its name in the order of the first
-	// occurrences in the text, which paramTable gives it after the binder
-	// met every occurrence.
-	paramIDs    map[string]int
-	paramNames  []string
-	occurrences [][]int
-	ids         []int
-	// optionals holds the offset of each OPTIONAL item of the statement, in
-	// the order in which the binder meets them, and optional is 1 + the
-	// index of the item that the binder checks, or 0 outside every item.
-	// itemOf holds the value of optional at each occurrence of a parameter,
-	// by the index of the occurrence. optionalAt holds 1 + the index of
-	// each item by its offset: an item that the binder checks again stays
-	// one item.
-	optionals  []int
-	optional   int
-	itemOf     []int
-	optionalAt map[int]int
+	// optional is 1 + the index of the OPTIONAL item that the binder
+	// checks, or 0 outside every item.
+	optional int
 	// in is the subquery whose query the binder checks, or nil outside
 	// every subquery.
 	in *Subquery
@@ -490,6 +516,42 @@ type binder struct {
 	// rule is the rule of the expression that the definition of a table
 	// keeps, while the binder checks one, and nil otherwise.
 	rule *exprRule
+}
+
+// inTarget is the static type t of X of X IN (<query>) for the query level
+// at of the query. The zero inTarget is for no level.
+type inTarget struct {
+	at *level
+	t  types.Type
+}
+
+// newBinder returns a binder of the configuration cfg with an empty
+// accumulator for a statement with params occurrences of parameters.
+func newBinder(cfg bindConfig, params int) binder {
+	return binder{bindConfig: cfg, bindAccumulator: &bindAccumulator{
+		params:      make([]ParamSpec, params),
+		itemOf:      make([]int, params),
+		met:         make([]bool, params),
+		occurrences: make([][]int, len(cfg.paramNames)),
+	}}
+}
+
+// configOf returns the configuration of the bind of the statement p in the
+// catalog c, with the request req.
+func configOf(p *syntax.Parsed, c Catalog, req Request) bindConfig {
+	ids := make(map[string]int, len(p.ParamNames))
+	for id, name := range p.ParamNames {
+		ids[name] = id
+	}
+	return bindConfig{
+		catalog:    c,
+		scope:      req.Scope,
+		query:      req.Query,
+		paginated:  req.Paginated,
+		readOnly:   req.ReadOnly,
+		paramIDs:   ids,
+		paramNames: p.ParamNames,
+	}
 }
 
 // Bind binds the statement p in the catalog c, with the request req, and
@@ -506,16 +568,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 			return Bound{}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
 		}
 	}
-	b := &binder{
-		catalog:   c,
-		params:    make([]ParamSpec, p.Params),
-		ids:       make([]int, p.Params),
-		itemOf:    make([]int, p.Params),
-		scope:     req.Scope,
-		query:     req.Query,
-		paginated: req.Paginated,
-		readOnly:  req.ReadOnly,
-	}
+	b := newBinder(configOf(p, c, req), p.Params)
 	st, err := b.statement(p.Statement)
 	if err != nil {
 		return Bound{}, err
@@ -533,11 +586,12 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 
 // statement binds the statement s with the function of its kind, and gives
 // it the subqueries, paths, used nominal types, and used links of the statement.
-func (b *binder) statement(s syntax.Statement) (Statement, error) {
+func (b binder) statement(s syntax.Statement) (Statement, error) {
 	st, err := binders.Get(s.Kind())(b, s)
 	if err != nil {
 		return nil, err
 	}
+	b.prune()
 	b.resolveOptional()
 	if n, ok := st.(interface {
 		nest([]*Subquery, []*Path, []UsedType, []UsedLink)
@@ -549,7 +603,7 @@ func (b *binder) statement(s syntax.Statement) (Statement, error) {
 
 // recordUsedType records a nominal type referenced directly by the statement
 // so execution marks it via tx.UseType for concurrent DROP TYPE conflict checks.
-func (b *binder) recordUsedType(id catalog.ObjectID, schema, name string) {
+func (b binder) recordUsedType(id catalog.ObjectID, schema, name string) {
 	if id == 0 {
 		return
 	}
@@ -564,7 +618,7 @@ func (b *binder) recordUsedType(id catalog.ObjectID, schema, name string) {
 // recordUsedLink records a LINK of a table, a Stream, or a Queue traversed by
 // the statement so execution marks it via tx.UseLink for concurrent DROP
 // LINK conflict checks.
-func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, table, linkName string) {
+func (b binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, table, linkName string) {
 	if tableID == 0 || linkID == 0 {
 		return
 	}
@@ -579,15 +633,17 @@ func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID,
 // useTable returns the table name, which the statement only uses, in the
 // TenantScope of the request. It reads the names and the definition from
 // the catalog Uses. The definition is shared, so no stage changes it.
-func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
+func (b binder) useTable(name *syntax.ObjectName) (Table, error) {
 	t, schema, err := table(name, b.catalog.Uses)
 	if err != nil {
 		return Table{}, err
 	}
 	full := schema + "." + name.Name.Name
-	if err := b.checkTableAccess(t, full); err != nil {
+	across, err := b.checkTableAccess(t, full)
+	if err != nil {
 		return Table{}, err
 	}
+	b.readsAcross(across)
 	return Table{
 		TableRef: catalog.TableRef{Def: t, Name: full},
 		Scoped:   b.scope.HasTenant,

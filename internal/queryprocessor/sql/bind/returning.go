@@ -24,19 +24,17 @@ type Returning struct {
 // DELETE of the table t. items is nil when the statement has no RETURNING.
 // The items read the columns of t by the rules of the items of a SELECT,
 // and the columns of the rows have their names by the same rules.
-func (b *binder) bindReturning(items []*syntax.SelectItem, t Table) (Returning, error) {
+func (b binder) bindReturning(items []*syntax.SelectItem, t Table) (Returning, error) {
 	return b.returningIn(items, tableScope(t, nil))
 }
 
 // returningIn binds the items of RETURNING in the scope sc, the relation of
 // the rows that the statement writes, as bindReturning does.
-func (b *binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
+func (b binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, error) {
 	if items == nil {
 		return Returning{}, nil
 	}
-	prevReturning := b.returning
 	b.returning = true
-	defer func() { b.returning = prevReturning }()
 	cols, xs, _, err := b.selectItems(items, sc)
 	if err != nil {
 		return Returning{}, err
@@ -51,7 +49,7 @@ func (b *binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, 
 // each column is one that the target takes: no value changes its type. It
 // also reports whether the query is row-indexed and direct, as bindRowQuery
 // does.
-func (b *binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
+func (b binder) bindInsertQuery(q *syntax.Query, w writeRow, targets []int) (*Query, bool, bool, error) {
 	sc := newScope(nil)
 	sc.level.targets = make([]types.Type, len(targets))
 	for i, pos := range targets {

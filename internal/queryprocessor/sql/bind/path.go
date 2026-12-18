@@ -190,7 +190,7 @@ func bareLinkError(h *linkHandle) error {
 // nesting level lvl) into a linkHandle. It enforces kept-expression rules,
 // table access checks, constituent column resolution (including GROUP BY), and
 // records UseLink.
-func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
+func (b binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog.Link, at int) (*linkHandle, error) {
 	if rel.asyncEvent {
 		//msgcheck:allow the name of a LINK is the name of an object, which the rule allows, and the offset is a number
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("RETURNING of EMIT ASYNC INTO at the offset %d follows the LINK %s of the event, whose rows are in the partition of the receiver; read them in a transaction of the receiver", at, lnk.Name))
@@ -204,9 +204,11 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 	}
 	targetFull := targetSchema + "." + targetObject
 	if b.rule == nil {
-		if err := b.checkTableAccess(targetDef, targetFull); err != nil {
+		across, err := b.checkTableAccess(targetDef, targetFull)
+		if err != nil {
 			return nil, err
 		}
+		b.readsAcross(across)
 	}
 	switch {
 	case rel.table != nil:
@@ -263,7 +265,7 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 // resolveTenant returns the expression reading the origin row's tenant column
 // when a cross-tenant query traverses into a TENANT KEY target table, or nil
 // otherwise.
-func (b *binder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, error) {
+func (b binder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, error) {
 	if !target.EveryTenant() {
 		return nil, nil
 	}
@@ -284,7 +286,7 @@ func (b *binder) resolveTenant(h *linkHandle, target Table, at int) (*Expr, erro
 // followLinkStep advances a linkHandle h by one name: either a column on the
 // target table (returning an *Expr) or a further LINK on the target table
 // (returning the next *linkHandle).
-func (b *binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
+func (b binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc *scope) (*Expr, *linkHandle, error) {
 	if pos, ok := h.targetDef.ColumnIndexByName(name.Name); ok {
 		x, err := b.linkColumn(h, pos, name.At, depth, sc)
 		return x, nil, err
@@ -303,7 +305,7 @@ func (b *binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc
 // nullable link and short-circuiting to NULL if any constituent column is
 // NULL. Every other column reads the target row, and a missing row of a
 // default LINK gives NULL.
-func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr, error) {
+func (b binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr, error) {
 	col := h.targetDef.Columns[pos]
 	typ := col.Type
 	if h.orNull() {
@@ -466,7 +468,7 @@ func shortcutKey(typ types.Type, keys []*Expr, pkIdx int, nullable bool) *Expr {
 
 // stepLink advances linkHandle h through a further LINK nextLnk defined on
 // h.targetDef.
-func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc *scope) (*linkHandle, error) {
+func (b binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, sc *scope) (*linkHandle, error) {
 	if err := b.rule.path(at); err != nil {
 		return nil, err
 	}
@@ -476,9 +478,11 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 	}
 	nextFull := nextSchema + "." + nextObject
 	if b.rule == nil {
-		if err := b.checkTableAccess(nextTargetDef, nextFull); err != nil {
+		across, err := b.checkTableAccess(nextTargetDef, nextFull)
+		if err != nil {
 			return nil, err
 		}
+		b.readsAcross(across)
 	}
 	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
@@ -574,7 +578,7 @@ func evalTenantID(p *Path, tenantExpr *Expr, relName string, row []types.Value, 
 // projected items touch only target primary key columns, no target table read
 // or Path is added. A default LINK always reads the target row, and its
 // missing row makes the whole Struct NULL.
-func (b *binder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
+func (b binder) projectLink(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (*Expr, error) {
 	compiled, err := b.compileLinkProject(h, items, at, depth, sc)
 	if err != nil {
 		return nil, err
@@ -660,7 +664,7 @@ type linkItemEval func(keyVals, targetRow, row []types.Value, env *Env) (types.V
 
 // compileLinkProject compiles items against linkHandle h. The returned eval
 // function expects keyVals to be non-NULL values matching h.keys.
-func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
+func (b binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, at, depth int, sc *scope) (compiledLinkProject, error) {
 	if len(items) > types.MaxFields {
 		return compiledLinkProject{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("a Struct has %d fields, more than the limit of %d", len(items), types.MaxFields))
 	}
@@ -829,7 +833,7 @@ type itemPrefetch struct {
 
 // compileLinkProjectItem compiles one item inside h.(...), starting from the
 // target row of h, which exists when the item is evaluated.
-func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
+func (b binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	first := item.Parts[0]
@@ -865,7 +869,7 @@ func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem,
 // recurses only at a step that reads a row. It checks the limit of nesting
 // before it recurses, so its recursion and its evaluation stay within the
 // limit however long the item is.
-func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
+func (b binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Link, item *syntax.ProjectItem, depth int, sc *scope) (
 	typ types.Type, fn linkItemEval, needsRow bool, readAt int, queries bool, tenantExpr *Expr, pfs []itemPrefetch, err error,
 ) {
 	// Extract constituent columns of nextLnk from h's keyVals / targetRow.
@@ -1095,7 +1099,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 // LINK lnk of h.targetDef at the offset at, and returns its handle, whose
 // keys come from the item: it has hops row-reading steps before its target,
 // and can be NULL when nullable or when lnk is not ENFORCED.
-func (b *binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
+func (b binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nullable bool) (*linkHandle, error) {
 	if err := b.rule.path(at); err != nil {
 		return nil, err
 	}
@@ -1104,9 +1108,11 @@ func (b *binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nul
 		return nil, err
 	}
 	if b.rule == nil {
-		if err := b.checkTableAccess(targetDef, schema+"."+object); err != nil {
+		across, err := b.checkTableAccess(targetDef, schema+"."+object)
+		if err != nil {
 			return nil, err
 		}
+		b.readsAcross(across)
 	}
 	b.recordUsedLink(h.targetDef.ID, lnk.ID, h.targetSchema+"."+h.targetObject, lnk.Name)
 	return &linkHandle{
@@ -1128,7 +1134,7 @@ func (b *binder) projectStep(h *linkHandle, lnk *catalog.Link, at, hops int, nul
 
 // finishStructItem applies remaining .field parts and an optional nested .(...)
 // projection to a value produced by baseEval of type baseType.
-func (b *binder) finishStructItem(baseType types.Type, baseEval linkItemEval, rest []*syntax.Ident, nested []*syntax.ProjectItem, nestedAt int) (types.Type, linkItemEval, error) {
+func (b binder) finishStructItem(baseType types.Type, baseEval linkItemEval, rest []*syntax.Ident, nested []*syntax.ProjectItem, nestedAt int) (types.Type, linkItemEval, error) {
 	typ := baseType
 	var getters []func(types.Value) types.Value
 	for _, name := range rest {
@@ -1277,7 +1283,7 @@ func missingTarget(p *Path) error {
 
 // linkTarget returns the definition of the target table of lnk, and the names
 // of its namespace and of the table.
-func (b *binder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, error) {
+func (b binder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, error) {
 	def, err := b.linkDefinition(lnk.TargetTable)
 	if err != nil {
 		return nil, "", "", err
@@ -1290,7 +1296,7 @@ func (b *binder) linkTarget(lnk *catalog.Link) (*catalog.Table, string, string, 
 }
 
 // linkDefinition returns the definition of the target table id of a LINK.
-func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
+func (b binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 	if b.rule != nil {
 		if t, ok := b.rule.def.table(); ok && t.ID == id {
 			return t, nil
@@ -1310,13 +1316,13 @@ func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 // pathTable returns the table def, the target of a path, in the
 // TenantScope of the request, as useTable gives a table that a statement
 // names.
-func (b *binder) pathTable(def *catalog.Table, schema, object string) Table {
+func (b binder) pathTable(def *catalog.Table, schema, object string) Table {
 	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object}, Scoped: b.scope.HasTenant, Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,
 // updating First to the earliest SQL offset that reads h's target table.
-func (b *binder) path(h *linkHandle, at int) *Path {
+func (b binder) path(h *linkHandle, at int) *Path {
 	for _, p := range b.paths {
 		if p.At == h.rel.at && p.Name == h.pathName {
 			p.First = min(p.First, at)

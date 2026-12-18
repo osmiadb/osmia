@@ -18,7 +18,7 @@ import (
 // value of the column. It is not the tenant column: an INSERT fills the
 // tenant column with the tenant ID of the transaction, and the counter of a
 // table with a tenant column is a counter of each tenant.
-func (b *binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
+func (b binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	for i, c := range s.Columns {
 		if !c.AutoIncrement {
 			continue
@@ -103,7 +103,7 @@ type lastInsert struct {
 // transaction added, and no definition decides a conflict. It fails with
 // INVALID_REQUEST when e is no such name, and with OBJECT_NOT_FOUND when the
 // table or the column does not exist.
-func (b *binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
+func (b binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
 	ref, ok := e.(*syntax.ColumnRef)
 	if !ok || len(ref.Parts) < 2 || len(ref.Parts) > 3 {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the argument of last_insert_value at the offset %d is no column written as <table>.<column>; the function takes the name of a column of a table", e.Pos()))
@@ -118,9 +118,11 @@ func (b *binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
 		return nil, err
 	}
 	full := schema + "." + name.Name.Name
-	if err := b.checkTableAccess(t, full); err != nil {
+	across, err := b.checkTableAccess(t, full)
+	if err != nil {
 		return nil, err
 	}
+	b.readsAcross(across)
 	column := parts[len(parts)-1].Name
 	pos, ok := t.ColumnIndexByName(column)
 	if !ok {
@@ -172,7 +174,7 @@ func (*SetAutoIncrement) bound() {}
 // expression has its type, as a value that an INSERT writes to the column
 // does: a literal and a bare parameter take the type of the column, also a
 // nominal type, and an expression of another type fails with TYPE_MISMATCH.
-func (b *binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
+func (b binder) bindSetAutoIncrement(s *syntax.SetAutoIncrement) (Statement, error) {
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}

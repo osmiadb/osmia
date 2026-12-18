@@ -41,7 +41,7 @@ func (c Check) Holds(row []types.Value, env *Env) (bool, error) {
 // CONSTRAINT, or the name that d gives from the columns that the condition
 // reads, in the order of the columns of d. full is the name of d with its
 // namespace. d has at most maxChecks CHECK constraints.
-func (b *binder) checkConstraints(d schemaDef, constraints []*syntax.Constraint, full string) error {
+func (b binder) checkConstraints(d schemaDef, constraints []*syntax.Constraint, full string) error {
 	t := d.columns()
 	for _, c := range constraints {
 		if c.Kind != syntax.ConstraintCheck {
@@ -78,8 +78,9 @@ func (b *binder) checkConstraints(d schemaDef, constraints []*syntax.Constraint,
 // definition keeps its text, so it binds by the deterministic rule of a kept
 // expression: it has no parameter and no subquery, and calls only the
 // functions whose values depend on their arguments alone.
-func (b *binder) checkCondition(e syntax.Expr, w writeRow, reads map[int]bool) (*Expr, error) {
-	cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", def: w.def, deterministic: true}}
+func (b binder) checkCondition(e syntax.Expr, w writeRow, reads map[int]bool) (*Expr, error) {
+	cb := newBinder(bindConfig{catalog: b.catalog, scope: b.scope}, 0)
+	cb.rule = &exprRule{what: "the condition of a CHECK constraint", def: w.def, deterministic: true}
 	sc := checkScope(w.def, w.full(), w.reads)
 	sc.level.reads = reads
 	return cb.condition(e, sc, "CHECK")
@@ -102,7 +103,7 @@ func checkScope(d schemaDef, full string, reads *ColumnSet) *scope {
 // writes, with their conditions bound. The definition keeps the text of
 // each condition, which bound when the constraint was made, so an error
 // here is a defect of the DB.
-func (b *binder) rowChecks(w writeRow) ([]Check, error) {
+func (b binder) rowChecks(w writeRow) ([]Check, error) {
 	def := w.def.columns()
 	if len(def.Checks) == 0 {
 		return nil, nil

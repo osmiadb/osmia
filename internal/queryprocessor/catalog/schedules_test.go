@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // newSchedule returns the definition of the Schedule id with the default
@@ -15,32 +17,36 @@ import (
 func newSchedule(id ObjectID) *Schedule {
 	return &Schedule{
 		ID: id, Cron: "0 9 * * *", TimeZone: "Asia/Tokyo", MaxSizeBytes: 64 << 20,
-		MaxInflight: 1, AckWaitMicros: 300_000_000, MaxDeliver: 5, MaxDefer: ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 5_000_000, RetryDelayMaxMicros: 300_000_000,
-		AnchorMicros: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC).UnixMicro(),
+		DeliveryPolicy: DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: ConsumerMaxDeferDefault,
+			RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000,
+		},
+		Anchor: StampAt(ids.EpochMicrosOf(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC))),
 	}
 }
 
 // someSchedules are definitions of Schedules that a build can read and
 // write: the default one, one with every setting at its lowest and paused,
-// one at the highest bounds, and one whose times are AtCommitMicros.
+// one at the highest bounds, and one whose anchor is at the commit.
 func someSchedules() []*Schedule {
 	lowest := newSchedule(8)
 	lowest.MaxSizeBytes = StreamMaxSizeMinBytes
-	lowest.MaxInflight, lowest.AckWaitMicros, lowest.MaxDeliver, lowest.MaxDefer = ConsumerMaxInflightMin, ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin, ConsumerMaxDeferMin
-	lowest.RetryDelayMinMicros, lowest.RetryDelayMaxMicros = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
-	lowest.HasDeadLetterMaxAge, lowest.DeadLetterMaxAge = true, DeadLetterMaxAgeMinMicros
-	lowest.HasDeadLetterMaxSize, lowest.DeadLetterMaxSize = true, DeadLetterMaxSizeMinBytes
-	lowest.Paused, lowest.PausedAtMicros = true, lowest.AnchorMicros+1
+	lowest.MaxInflight, lowest.AckWait, lowest.MaxDeliver, lowest.MaxDefer = opt.Some[uint64](ConsumerMaxInflightMin), ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin, ConsumerMaxDeferMin
+	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
+	lowest.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros)
+	lowest.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	anchor, _ := lowest.Anchor.Time()
+	lowest.Paused, lowest.PausedAtMicros = true, int64(anchor)+1
 	highest := &Schedule{
 		ID: math.MaxUint64, Cron: "*/5 0-23 1-31 1-12 *", TimeZone: "UTC", MaxSizeBytes: math.MaxUint64,
-		MaxInflight: ConsumerMaxInflightMax, AckWaitMicros: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
-		RetryDelayMinMicros: ConsumerRetryDelayMaxMicros, RetryDelayMaxMicros: ConsumerRetryDelayMaxMicros,
-		AnchorMicros: math.MaxInt64,
+		DeliveryPolicy: DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](ConsumerMaxInflightMax), AckWait: ConsumerAckWaitMaxMicros, MaxDeliver: ConsumerMaxDeliverMax, MaxDefer: ConsumerMaxDeferMax,
+			RetryDelayMin: ConsumerRetryDelayMaxMicros, RetryDelayMax: ConsumerRetryDelayMaxMicros,
+		},
+		Anchor: StampAt(math.MaxInt64),
 	}
 	atCommit := newSchedule(10)
-	atCommit.AnchorMicros = AtCommitMicros
-	atCommit.Paused, atCommit.PausedAtMicros = true, AtCommitMicros
+	atCommit.Anchor = StampAtCommit()
 	return []*Schedule{newSchedule(7), lowest, highest, atCommit}
 }
 
@@ -75,13 +81,13 @@ var invalidSchedules = []struct {
 	{"a time zone that the server does not have", func(s *Schedule) { s.TimeZone = "asia/tokyo" }},
 	{"no time zone", func(s *Schedule) { s.TimeZone = "" }},
 	{"a max_size under 1 MiB", func(s *Schedule) { s.MaxSizeBytes = StreamMaxSizeMinBytes - 1 }},
-	{"no max_inflight", func(s *Schedule) { s.MaxInflight = 0 }},
-	{"a max_inflight over 10000", func(s *Schedule) { s.MaxInflight = ConsumerMaxInflightMax + 1 }},
-	{"an ack_wait under one second", func(s *Schedule) { s.AckWaitMicros = ConsumerAckWaitMinMicros - 1 }},
+	{"no max_inflight", func(s *Schedule) { s.MaxInflight = opt.None[uint64]() }},
+	{"a max_inflight over 10000", func(s *Schedule) { s.MaxInflight = opt.Some[uint64](ConsumerMaxInflightMax + 1) }},
+	{"an ack_wait under one second", func(s *Schedule) { s.AckWait = ConsumerAckWaitMinMicros - 1 }},
 	{"a max_deliver over 1000", func(s *Schedule) { s.MaxDeliver = ConsumerMaxDeliverMax + 1 }},
 	{"a max_defer of 0", func(s *Schedule) { s.MaxDefer = 0 }},
-	{"a retry_delay_min over retry_delay_max", func(s *Schedule) { s.RetryDelayMinMicros = s.RetryDelayMaxMicros + 1 }},
-	{"a dead_letter_max_size with no dead_letter_max_size", func(s *Schedule) { s.DeadLetterMaxSize = DeadLetterMaxSizeMinBytes }},
+	{"a retry_delay_min over retry_delay_max", func(s *Schedule) { s.RetryDelayMin = s.RetryDelayMax + 1 }},
+	{"a dead_letter_max_size under 1 MiB", func(s *Schedule) { s.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
 	{"a paused time when it is not paused", func(s *Schedule) { s.PausedAtMicros = 1 }},
 }
 
@@ -103,26 +109,24 @@ func TestTheCatalogRefusesAScheduleThatABuildCannotUse(t *testing.T) {
 	}
 }
 
-// AtCommit sets each time that is AtCommitMicros to the commit time, and
-// keeps the others. The definition with the commit time has the size of
-// the definition with AtCommitMicros, so a transaction can write it in the
-// place of the other at its commit.
+// AtCommit sets an anchor at the commit to the commit time, and keeps
+// another anchor. The definition with the commit time has the size of the
+// definition with the anchor at the commit, so a transaction can write it in
+// the place of the other at its commit.
 func TestAScheduleTakesTheCommitTimeInPlaceOfAtCommit(t *testing.T) {
 	commit := time.Date(2026, 12, 15, 9, 30, 0, 123_000, time.UTC)
-	anchor := newSchedule(4).AnchorMicros
+	anchor := newSchedule(4).Anchor
 	for _, c := range []struct {
-		name                     string
-		anchor, pausedAt         int64
-		wantAnchor, wantPausedAt int64
-		stamps                   bool
+		name       string
+		anchor     CommitStamp
+		wantAnchor CommitStamp
+		stamps     bool
 	}{
-		{"neither", anchor, 0, anchor, 0, false},
-		{"the anchor", AtCommitMicros, 0, commit.UnixMicro(), 0, true},
-		{"the paused time", anchor, AtCommitMicros, anchor, commit.UnixMicro(), true},
-		{"both", AtCommitMicros, AtCommitMicros, commit.UnixMicro(), commit.UnixMicro(), true},
+		{"a known anchor", anchor, anchor, false},
+		{"the anchor at the commit", StampAtCommit(), StampAt(ids.EpochMicrosOf(commit)), true},
 	} {
 		s := newSchedule(4)
-		s.AnchorMicros, s.Paused, s.PausedAtMicros = c.anchor, c.pausedAt != 0, c.pausedAt
+		s.Anchor = c.anchor
 		if got := s.StampsAtCommit(); got != c.stamps {
 			t.Errorf("%s: StampsAtCommit() = %v, want %v", c.name, got, c.stamps)
 		}
@@ -131,10 +135,10 @@ func TestAScheduleTakesTheCommitTimeInPlaceOfAtCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := s.AtCommit(commit)
-		if got.AnchorMicros != c.wantAnchor || got.PausedAtMicros != c.wantPausedAt {
-			t.Errorf("%s: AtCommit gives the anchor %d and the paused time %d, want %d and %d", c.name, got.AnchorMicros, got.PausedAtMicros, c.wantAnchor, c.wantPausedAt)
+		if got.Anchor != c.wantAnchor {
+			t.Errorf("%s: AtCommit gives the anchor %+v, want %+v", c.name, got.Anchor, c.wantAnchor)
 		}
-		if s.AnchorMicros != c.anchor || s.PausedAtMicros != c.pausedAt {
+		if s.Anchor != c.anchor {
 			t.Errorf("%s: AtCommit changed its schedule to %+v", c.name, s)
 		}
 		value, err := EncodeDescriptor(got)
@@ -142,7 +146,21 @@ func TestAScheduleTakesTheCommitTimeInPlaceOfAtCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(value) != len(placeholder) {
-			t.Errorf("%s: the definition at the commit has %d bytes, and with AtCommitMicros %d", c.name, len(value), len(placeholder))
+			t.Errorf("%s: the definition at the commit has %d bytes, and with the anchor at the commit %d", c.name, len(value), len(placeholder))
 		}
+	}
+}
+
+// A committed definition has its anchor at a time, and a definition with the
+// anchor at the commit has no committed anchor.
+func TestTheCommittedAnchorOfAScheduleIsAKnownTime(t *testing.T) {
+	s := newSchedule(4)
+	want, _ := s.Anchor.Time()
+	if got, err := s.CommittedAnchor(); err != nil || got != want {
+		t.Errorf("CommittedAnchor() = %d, %v, want %d", got, err, want)
+	}
+	s.Anchor = StampAtCommit()
+	if got, err := s.CommittedAnchor(); err == nil {
+		t.Errorf("CommittedAnchor() of the anchor at the commit = %d, want an error", got)
 	}
 }

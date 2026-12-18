@@ -23,17 +23,17 @@ func (b *binder) autoIncrementColumns(t *catalog.Table, s *syntax.CreateTable, f
 		if !c.AutoIncrement {
 			continue
 		}
-		if err := autoIncrementColumn(t, i, full); err != nil {
+		if err := autoIncrementColumn(&t.ColumnSchema, i, full); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// autoIncrementColumn makes the column at the position pos of t, whose name
-// with its namespace is full, an AUTO_INCREMENT column, by the rules of
-// autoIncrementColumns.
-func autoIncrementColumn(t *catalog.Table, pos int, full string) error {
+// autoIncrementColumn makes the column at the position pos of t, the
+// columns of the table full, whose name has its namespace, an AUTO_INCREMENT
+// column, by the rules of autoIncrementColumns.
+func autoIncrementColumn(t *catalog.ColumnSchema, pos int, full string) error {
 	col := t.Columns[pos]
 	switch k := col.Type.ValueType().Kind(); {
 	case k != types.Int64 && k != types.Uint64:

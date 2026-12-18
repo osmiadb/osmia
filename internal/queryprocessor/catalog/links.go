@@ -3,7 +3,6 @@ package catalog
 import (
 	"cmp"
 	"fmt"
-	"math"
 	"slices"
 )
 
@@ -70,19 +69,6 @@ type IncomingTableLink struct {
 	TargetUnique ConstraintID
 }
 
-// AddLink adds the table-level LINK l to t with the next LinkID, and
-// returns that ID. It ignores l.ID.
-func (t *Table) AddLink(l Link) (LinkID, error) {
-	if t.MaxLinkID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the link %q to the table %d: the table has given every link ID up to %d", l.Name, t.ID, t.MaxLinkID)
-	}
-	t.MaxLinkID++
-	l.ID = t.MaxLinkID
-	l.Columns = slices.Clone(l.Columns)
-	t.Links = append(t.Links, l)
-	return t.MaxLinkID, nil
-}
-
 // TargetKey returns the columns of the key of t that a link with the
 // TargetUnique id names, in their order: the primary key for 0, and the
 // columns of the UNIQUE constraint id otherwise. It returns false when t
@@ -135,34 +121,6 @@ func (t *Table) LinksToUnique(id ConstraintID) []IncomingTableLink {
 		}
 	}
 	return out
-}
-
-// LinkByName returns the table-level LINK with the name name, and true, or
-// false when t has no such link.
-func (t *Table) LinkByName(name string) (Link, bool) {
-	for _, l := range t.Links {
-		if l.Name == name {
-			return l, true
-		}
-	}
-	return Link{}, false
-}
-
-// LinkByID returns the table-level LINK with the ID id, and true, or false
-// when t has no such link.
-func (t *Table) LinkByID(id LinkID) (Link, bool) {
-	for _, l := range t.Links {
-		if l.ID == id {
-			return l, true
-		}
-	}
-	return Link{}, false
-}
-
-// HasLink reports whether t has a table-level LINK with the name name.
-func (t *Table) HasLink(name string) bool {
-	_, ok := t.LinkByName(name)
-	return ok
 }
 
 // WithoutTenant returns cols without the tenant column of t, in their order.

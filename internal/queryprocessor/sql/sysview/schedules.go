@@ -48,13 +48,7 @@ func eachSchedule(c *Context, fn func(schema, name string, s *catalog.Schedule) 
 // It reads the catalog alone.
 func readSchedules(c *Context, yield func(row systemviews.SchedulesRow[types.Value]) error) error {
 	return eachSchedule(c, func(schema, name string, s *catalog.Schedule) error {
-		v, err := deliverySettings{
-			id: s.ID, maxInflight: s.MaxInflight,
-			ackWait: s.AckWaitMicros, retryDelayMin: s.RetryDelayMinMicros, retryDelayMax: s.RetryDelayMaxMicros,
-			maxDeliver: s.MaxDeliver, maxDefer: s.MaxDefer,
-			hasDeadLetterMaxAge: s.HasDeadLetterMaxAge, deadLetterMaxAge: s.DeadLetterMaxAge,
-			hasDeadLetterMaxSize: s.HasDeadLetterMaxSize, deadLetterMaxSize: s.DeadLetterMaxSize,
-		}.values()
+		v, err := deliveryValuesOf(s.ID, s.DeliveryPolicy, catalog.TenantDeliveryLimits{})
 		if err != nil {
 			return err
 		}
@@ -162,7 +156,11 @@ func readScheduleStats(c *Context, yield func(row systemviews.ScheduleStatsRow[t
 		if err != nil {
 			return fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", s.ID, s.Cron, s.TimeZone, err)
 		}
-		base := s.AnchorMicros
+		anchor, err := s.CommittedAnchor()
+		if err != nil {
+			return err
+		}
+		base := int64(anchor)
 		if st.HasLastScheduled {
 			base = max(base, int64(st.LastScheduledMicros))
 		}

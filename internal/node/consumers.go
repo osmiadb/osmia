@@ -142,7 +142,7 @@ func buildConsumerSet(v *statemachine.View, global bool) (*consumerSet, error) {
 				return nil, fmt.Errorf("the stream %d has the consumer %d, which has no definition of a consumer", d.def.ID, a.ID)
 			}
 			ac := adjudicatorConsumer(c)
-			ac.TenantType = ids.TenantTypeID(d.def.Schema.TenantType)
+			ac.TenantType = d.def.Schema.TenantType
 			set.consumers[a.ID] = ac
 			st.consumers = append(st.consumers, a.ID)
 		}
@@ -230,15 +230,28 @@ func adjudicatorSchedule(d *catalog.Schedule, name string) (adjudicator.Consumer
 	if err != nil {
 		return adjudicator.Consumer{}, fmt.Errorf("the schedule %d has the cron expression %q in the time zone %q: %w", d.ID, d.Cron, d.TimeZone, err)
 	}
-	return adjudicator.Consumer{
+	anchor, err := d.CommittedAnchor()
+	if err != nil {
+		return adjudicator.Consumer{}, err
+	}
+	return withDelivery(adjudicator.Consumer{
 		ID: d.ID, Stream: d.ID, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
-		Limits:      commitrequest.StreamLimits{MaxSize: opt.Some(d.MaxSizeBytes), IsQueue: true, IsSchedule: true},
-		MaxInflight: d.MaxInflight, AckWaitMicros: ids.DurationMicros(d.AckWaitMicros), MaxDeliver: d.MaxDeliver, MaxDefer: d.MaxDefer,
-		RetryDelayMinMicros: ids.DurationMicros(d.RetryDelayMinMicros), RetryDelayMaxMicros: ids.DurationMicros(d.RetryDelayMaxMicros),
-		HasDeadLetterMaxAge: d.HasDeadLetterMaxAge, DeadLetterMaxAge: ids.DurationMicros(d.DeadLetterMaxAge),
-		HasDeadLetterMaxSize: d.HasDeadLetterMaxSize, DeadLetterMaxSize: d.DeadLetterMaxSize,
-		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: ids.EpochMicros(d.AnchorMicros)},
-	}, nil
+		Limits: commitrequest.StreamLimits{MaxSize: opt.Some(d.MaxSizeBytes), IsQueue: true, IsSchedule: true},
+		Firing: adjudicator.ScheduleFiring{Cron: rule, Paused: d.Paused, AnchorMicros: anchor},
+	}, d.DeliveryPolicy, catalog.TenantDeliveryLimits{}), nil
+}
+
+// withDelivery returns c with the settings p and the limits for one tenant
+// l of the deliveries of its definition.
+func withDelivery(c adjudicator.Consumer, p catalog.DeliveryPolicy, l catalog.TenantDeliveryLimits) adjudicator.Consumer {
+	c.MaxInflightPerTenant, _ = l.MaxInflightPerTenant.Get()
+	c.MaxInflight, _ = p.MaxInflight.Get()
+	c.AckWaitMicros, c.MaxDeliver, c.MaxDefer = p.AckWait, p.MaxDeliver, p.MaxDefer
+	c.RetryDelayMinMicros, c.RetryDelayMaxMicros = p.RetryDelayMin, p.RetryDelayMax
+	c.DeadLetterMaxAge, c.HasDeadLetterMaxAge = p.DeadLetterMaxAge.Get()
+	c.DeadLetterMaxSize, c.HasDeadLetterMaxSize = p.DeadLetterMaxSize.Get()
+	c.DeadLetterMaxSizePerTenant, c.HasDeadLetterMaxSizePerTenant = l.DeadLetterMaxSizePerTenant.Get()
+	return c
 }
 
 // limitOf returns the size limit bytes of the catalog when has is true, and
@@ -255,32 +268,21 @@ func limitOf(has bool, bytes uint64) opt.Val[uint64] {
 // Stream, with the ID of the Queue, which takes every event of the Stream
 // and holds the size limits of the Queue.
 func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
-	return adjudicator.Consumer{
-		ID: q.ID, Stream: q.ID, TenantType: ids.TenantTypeID(q.Schema.TenantType), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+	return withDelivery(adjudicator.Consumer{
+		ID: q.ID, Stream: q.ID, TenantType: q.Schema.TenantType, Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
 		Limits: commitrequest.StreamLimits{
 			MaxSize: limitOf(q.HasMaxSize, q.MaxSizeBytes), MaxSizePerTenant: limitOf(q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes), IsQueue: true,
 		},
-		MaxInflightPerTenant: q.MaxInflightPerTenant, MaxInflight: q.MaxInflight, AckWaitMicros: ids.DurationMicros(q.AckWaitMicros), MaxDeliver: q.MaxDeliver, MaxDefer: q.MaxDefer,
-		RetryDelayMinMicros: ids.DurationMicros(q.RetryDelayMinMicros), RetryDelayMaxMicros: ids.DurationMicros(q.RetryDelayMaxMicros),
-		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: ids.DurationMicros(q.DeadLetterMaxAge),
-		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
-		HasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
 		Paused: q.Paused,
-	}
+	}, q.DeliveryPolicy, q.TenantDeliveryLimits)
 }
 
 // adjudicatorConsumer returns the Consumer c as the Adjudicator decides its
 // deliveries.
 func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
-	out := adjudicator.Consumer{
-		ID: c.ID, Stream: c.Stream, StartAtMicros: ids.EpochMicros(c.StartAtMicros),
-		MaxInflightPerTenant: c.MaxInflightPerTenant, MaxInflight: c.MaxInflight, AckWaitMicros: ids.DurationMicros(c.AckWaitMicros), MaxDeliver: c.MaxDeliver, MaxDefer: c.MaxDefer,
-		RetryDelayMinMicros: ids.DurationMicros(c.RetryDelayMinMicros), RetryDelayMaxMicros: ids.DurationMicros(c.RetryDelayMaxMicros),
-		HasDeadLetterMaxAge: c.HasDeadLetterMaxAge, DeadLetterMaxAge: ids.DurationMicros(c.DeadLetterMaxAge),
-		HasDeadLetterMaxSize: c.HasDeadLetterMaxSize, DeadLetterMaxSize: c.DeadLetterMaxSize,
-		HasDeadLetterMaxSizePerTenant: c.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: c.DeadLetterMaxSizePerTenant,
-		Paused: c.Paused,
-	}
+	out := withDelivery(adjudicator.Consumer{
+		ID: c.ID, Stream: c.Stream, StartAtMicros: ids.EpochMicros(c.StartAtMicros), Paused: c.Paused,
+	}, c.DeliveryPolicy, c.TenantDeliveryLimits)
 	switch c.StartAt {
 	case catalog.StartLatest:
 		out.Start = adjudicator.ConsumerStartLatest
@@ -748,7 +750,7 @@ type eventTarget struct {
 // partition of the events of t, or nil when it is.
 func (t eventTarget) checkPartition(tn tenant.Key, message string) error {
 	_, has := tn.Get()
-	if t.schema.TakesTenant(has, catalog.ObjectID(tn.TypeID())) {
+	if t.schema.TakesTenant(has, ids.TenantTypeID(tn.TypeID())) {
 		return nil
 	}
 	fix := "set the field tenant of " + message + " to a tenant of its tenant type"

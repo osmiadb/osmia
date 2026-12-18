@@ -29,9 +29,10 @@ type exprRule struct {
 	// what names the expression in an error, such as "the DEFAULT of the
 	// column status".
 	what string
-	// table is the table of the expression. The expression reads a row of
-	// the table, in the scope that rowScope gives.
-	table *catalog.Table
+	// def is the definition of the expression. The expression reads a row
+	// of the table or an event of the Stream or the Queue, in the scope that
+	// rowScope gives.
+	def schemaDef
 	// refuse returns why the expression does not read the column c, such as
 	// "a DEFAULT reads no column", or "" when it reads c. A nil refuse
 	// refuses no column.
@@ -57,37 +58,20 @@ type exprRule struct {
 func (b *binder) kept(r *exprRule, full string, check func(sc *scope) (*Expr, error)) (*Expr, error) {
 	b.rule = r
 	defer func() { b.rule = nil }()
-	return check(rowScope(r.table, full, r.reads))
+	return check(rowScope(r.def, full, r.reads))
 }
 
-// rowScope returns the scope of an expression that reads a row of the table
-// t, whose name with its namespace is full: the columns of t, by their
-// names alone, at the slots of their positions. No name in front of a
-// column names the row, so the text of a kept expression does not depend on
-// the name of its table. reads, when it is not nil, receives the position
-// of each column that the expressions of the scope read, as the reads of a
-// table that a statement reads do.
-func rowScope(t *catalog.Table, full string, reads *ColumnSet) *scope {
+// rowScope returns the scope of an expression that reads a row of d, whose
+// name with its namespace is full: the columns of d, by their names alone,
+// at the slots of their positions. No name in front of a column names the
+// row, so the text of a kept expression does not depend on the name of its
+// object. reads, when it is not nil, receives the position of each column
+// that the expressions of the scope read, as the reads of a table that a
+// statement reads do.
+func rowScope(d schemaDef, full string, reads *ColumnSet) *scope {
 	schema, name := catalog.SplitName(full)
-	r := &relation{
-		name:    name,
-		columns: make([]Column, len(t.Columns)),
-		reads:   reads,
-		table:   t,
-		schema:  schema,
-		object:  name,
-	}
-	for i, c := range t.Columns {
-		r.columns[i] = Column{Name: c.Name, Type: c.Type}
-	}
-	if len(t.Links) > 0 {
-		r.links = make(map[string]*catalog.Link, len(t.Links))
-		for i := range t.Links {
-			r.links[t.Links[i].Name] = &t.Links[i]
-		}
-	}
 	s := newScope(nil)
-	s.put(r)
+	s.put(defRelation(d, schema, name, reads, false))
 	return s
 }
 
@@ -98,7 +82,7 @@ func (r *exprRule) column(x *Expr, at int) error {
 	if r == nil || r.refuse == nil {
 		return nil
 	}
-	c := r.table.Columns[x.Slot]
+	c := r.def.columns().Columns[x.Slot]
 	if why := r.refuse(c); why != "" {
 		//msgcheck:allow the message holds the names of columns, an offset, and a constant rule, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s reads the column %s at the offset %d; %s", r.what, c.Name, at, why))
@@ -162,26 +146,26 @@ func (r *exprRule) call(f functions.Function, at int) error {
 	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s calls the function %s at the offset %d, whose value %s", r.what, f.Name(), at, why))
 }
 
-// defaultRule returns the rule of the DEFAULT of the column col of t: it
+// defaultRule returns the rule of the DEFAULT of the column col of d: it
 // reads no column, and calls the functions whose values depend on the
 // transaction or change at each call, such as now() and uuidv7().
-func defaultRule(t *catalog.Table, col catalog.Column) *exprRule {
+func defaultRule(d schemaDef, col catalog.Column) *exprRule {
 	return &exprRule{
 		what:   "the DEFAULT of the column " + col.Name,
-		table:  t,
+		def:    d,
 		refuse: func(catalog.Column) string { return "a DEFAULT reads no column" },
 	}
 }
 
 // generatedRule returns the rule of the expression of the generated column
-// col of t: it reads the columns of the row that are not generated, and
+// col of d: it reads the columns of the row that are not generated, and
 // calls only the functions whose values depend on their arguments alone, so
 // that the value that a write stores is the value of the expression for the
 // row.
-func generatedRule(t *catalog.Table, col catalog.Column) *exprRule {
+func generatedRule(d schemaDef, col catalog.Column) *exprRule {
 	return &exprRule{
-		what:  "the generated column " + col.Name,
-		table: t,
+		what: "the generated column " + col.Name,
+		def:  d,
 		refuse: func(c catalog.Column) string {
 			if c.Generated != nil {
 				return "a generated column reads no generated column"
@@ -206,27 +190,28 @@ type ColumnExpr struct {
 }
 
 // columnExpressions checks the DEFAULT and the AS (...) STORED of the
-// columns of the statement s, a step of CREATE TABLE, and keeps their texts
-// in t. A generated column is in no primary key and is no tenant column.
-// Each DEFAULT passes checkedDefault.
-func (b *binder) columnExpressions(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	for i, c := range s.Columns {
+// columns cols of a statement that creates d, and keeps their texts in d. A
+// generated column is in no primary key and is no tenant column. Each
+// DEFAULT passes checkedDefault.
+func (b *binder) columnExpressions(d schemaDef, cols []*syntax.ColumnDef, full string) error {
+	cs := d.columns()
+	for i, c := range cols {
 		if c.Default != nil {
-			t.Columns[i].Default = &catalog.Expression{SQL: c.DefaultText}
+			cs.Columns[i].Default = &catalog.Expression{SQL: c.DefaultText}
 		}
 		if c.Generated != nil {
-			t.Columns[i].Generated = &catalog.Expression{SQL: c.GeneratedText}
+			cs.Columns[i].Generated = &catalog.Expression{SQL: c.GeneratedText}
 		}
 	}
-	for i, c := range s.Columns {
-		col := t.Columns[i]
+	for i, c := range cols {
+		col := cs.Columns[i]
 		var err error
 		switch {
 		case c.Default != nil:
-			_, err = b.checkedDefault(t, full, col, c.Default)
+			_, err = b.checkedDefault(d, full, col, c.Default)
 		case c.Generated != nil:
-			if err = generatedKey(t, col, full); err == nil {
-				_, err = b.generatedValue(t, full, col, c.Generated)
+			if err = generatedKey(d, col, full); err == nil {
+				_, err = b.generatedValue(d, full, col, c.Generated)
 			}
 		}
 		if err != nil {
@@ -237,27 +222,28 @@ func (b *binder) columnExpressions(t *catalog.Table, s *syntax.CreateTable, full
 }
 
 // generatedKey fails with INVALID_REQUEST when the generated column col of
-// t, whose name with its namespace is full, is in the primary key or is the
-// tenant column: the key of a row decides its place, and a write computes
-// the value of a generated column.
-func generatedKey(t *catalog.Table, col catalog.Column, full string) error {
+// d, whose name with its namespace is full, is in the primary key of a
+// table or is the tenant column: the key of a row decides its place, and a
+// write computes the value of a generated column.
+func generatedKey(d schemaDef, col catalog.Column, full string) error {
+	t, isTable := d.table()
 	switch {
-	case slices.Contains(t.PrimaryKey.Columns, col.ID):
+	case isTable && slices.Contains(t.PrimaryKey.Columns, col.ID):
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the primary key of the table %s has the generated column %s; a column of a primary key is not a generated column", full, col.Name))
-	case col.ID == t.TenantColumn:
+	case col.ID == d.columns().TenantColumn:
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s is a generated column; the column of TENANT KEY is not a generated column", col.Name, full))
 	}
 	return nil
 }
 
-// checkedDefault checks the DEFAULT e of the column col of the table t,
-// whose name with its namespace is full, as columnDefault does, and returns
-// it. A DEFAULT of a column that does not allow NULL is not NULL alone,
-// which would fail each INSERT that uses it.
-func (b *binder) checkedDefault(t *catalog.Table, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-	x, err := b.columnDefault(t, full, col, e)
+// checkedDefault checks the DEFAULT e of the column col of d, whose name
+// with its namespace is full, as columnDefault does, and returns it. A
+// DEFAULT of a column that does not allow NULL is not NULL alone, which
+// would fail each INSERT that uses it.
+func (b *binder) checkedDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+	x, err := b.columnDefault(d, full, col, e)
 	if err != nil {
 		return nil, err
 	}
@@ -268,35 +254,35 @@ func (b *binder) checkedDefault(t *catalog.Table, full string, col catalog.Colum
 	return x, nil
 }
 
-// columnDefault checks the DEFAULT e of the column col of the table t,
-// whose name with its namespace is full, and returns it.
-func (b *binder) columnDefault(t *catalog.Table, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-	return b.kept(defaultRule(t, col), full, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
+// columnDefault checks the DEFAULT e of the column col of d, whose name
+// with its namespace is full, and returns it.
+func (b *binder) columnDefault(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+	return b.kept(defaultRule(d, col), full, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
-// generatedValue checks the expression e of the generated column col of the
-// table t, whose name with its namespace is full, and returns it.
-func (b *binder) generatedValue(t *catalog.Table, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-	return b.generatedReading(t, full, col, e, nil)
+// generatedValue checks the expression e of the generated column col of d,
+// whose name with its namespace is full, and returns it.
+func (b *binder) generatedValue(d schemaDef, full string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+	return b.generatedReading(d, full, col, e, nil)
 }
 
 // generatedReading checks the expression e as generatedValue does, and adds
 // the position of each column that e reads to reads, when reads is not nil.
-func (b *binder) generatedReading(t *catalog.Table, full string, col catalog.Column, e syntax.Expr, reads *ColumnSet) (*Expr, error) {
-	r := generatedRule(t, col)
+func (b *binder) generatedReading(d schemaDef, full string, col catalog.Column, e syntax.Expr, reads *ColumnSet) (*Expr, error) {
+	r := generatedRule(d, col)
 	r.reads = reads
 	return b.kept(r, full, func(sc *scope) (*Expr, error) { return b.assigned(e, col, sc) })
 }
 
-// insertDefaults returns the DEFAULT of each column of the table t that an
-// INSERT does not write: whose position is not in targets.
-func (b *binder) insertDefaults(t Table, targets []int) ([]ColumnExpr, error) {
+// insertDefaults returns the DEFAULT of each column of the row w that a
+// write does not write: whose position is not in targets.
+func (b *binder) insertDefaults(w writeRow, targets []int) ([]ColumnExpr, error) {
 	var out []ColumnExpr
-	for pos, col := range t.Def.Columns {
+	for pos, col := range w.def.columns().Columns {
 		if col.Default == nil || slices.Contains(targets, pos) {
 			continue
 		}
-		x, err := b.keptExpr(t, col, col.Default, b.columnDefault)
+		x, err := b.keptExpr(w, col, col.Default, b.columnDefault)
 		if err != nil {
 			return nil, err
 		}
@@ -306,17 +292,17 @@ func (b *binder) insertDefaults(t Table, targets []int) ([]ColumnExpr, error) {
 }
 
 // generatedColumns returns the expression of each generated column of the
-// table t, which a write of a row of t computes from the row. The statement
+// row w, which a write of the row computes from the row. The statement
 // reads the columns that the expressions read, so they count in the reads
-// of t, as the columns that its CHECK conditions read do.
-func (b *binder) generatedColumns(t Table) ([]ColumnExpr, error) {
+// of w, as the columns that its CHECK conditions read do.
+func (b *binder) generatedColumns(w writeRow) ([]ColumnExpr, error) {
 	var out []ColumnExpr
-	for pos, col := range t.Def.Columns {
+	for pos, col := range w.def.columns().Columns {
 		if col.Generated == nil {
 			continue
 		}
-		x, err := b.keptExpr(t, col, col.Generated, func(def *catalog.Table, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
-			return b.generatedReading(def, name, col, e, t.Reads)
+		x, err := b.keptExpr(w, col, col.Generated, func(d schemaDef, name string, col catalog.Column, e syntax.Expr) (*Expr, error) {
+			return b.generatedReading(d, name, col, e, w.reads)
 		})
 		if err != nil {
 			return nil, err
@@ -327,24 +313,24 @@ func (b *binder) generatedColumns(t Table) ([]ColumnExpr, error) {
 }
 
 // keptExpr binds the text of the expression x that the definition of the
-// table t keeps for the column col, with check. CREATE TABLE checked the
-// expression, so a text that does not parse or bind is a defect, which
-// fails with INTERNAL.
-func (b *binder) keptExpr(t Table, col catalog.Column, x *catalog.Expression, check func(*catalog.Table, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+// row w keeps for the column col, with check. The statement that made the
+// column checked the expression, so a text that does not parse or bind is a
+// defect, which fails with INTERNAL.
+func (b *binder) keptExpr(w writeRow, col catalog.Column, x *catalog.Expression, check func(schemaDef, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, perr := syntax.ParseExpression(x.SQL)
 	if perr != nil {
-		return nil, dberr.Internal(fmt.Errorf("the table %d keeps an expression of the column %q that does not parse: %w", t.Def.ID, col.Name, perr))
+		return nil, dberr.Internal(fmt.Errorf("the object %d keeps an expression of the column %q that does not parse: %w", w.def.objectID(), col.Name, perr))
 	}
-	out, err := check(t.Def, t.Schema+"."+t.Object, col, e)
+	out, err := check(w.def, w.full(), col, e)
 	if err != nil {
-		return nil, dberr.Internal(fmt.Errorf("the table %d keeps an expression of the column %q that does not bind: %w", t.Def.ID, col.Name, err))
+		return nil, dberr.Internal(fmt.Errorf("the object %d keeps an expression of the column %q that does not bind: %w", w.def.objectID(), col.Name, err))
 	}
 	return out, nil
 }
 
 // writesGenerated returns the INVALID_REQUEST error of a statement that
 // writes the generated column column of the table table.
-func writesGenerated(table Table, column string) error {
+func writesGenerated(full, column string) error {
 	//msgcheck:allow the names of a column and a table are allowed in an error
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement writes the generated column %s of the table %s; the DB computes the value of a generated column from the other columns of the row", column, table.Name))
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement writes the generated column %s of the table %s; the DB computes the value of a generated column from the other columns of the row", column, full))
 }

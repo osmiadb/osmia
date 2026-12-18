@@ -27,8 +27,8 @@ func newEventTargets(t *testing.T) eventTargets {
 	ev := catalog.NewStream(40)
 	ev.Consumers = []catalog.AttachedConsumer{{ID: 41, Namespace: catalog.PublicID, Schema: "public", Name: "w"}}
 	col := catalog.Column{ID: 1, Name: "tn", Type: types.Of(types.String)}
-	q := &catalog.Queue{ID: 42, Schema: catalog.EventSchema{Columns: []catalog.Column{col}, TenantColumn: 1, TenantType: 9}}
-	g := &catalog.Queue{ID: 43, Schema: catalog.EventSchema{Columns: []catalog.Column{col}}}
+	q := &catalog.Queue{ID: 42, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{col}, TenantColumn: 1, TenantType: 9}}}
+	g := &catalog.Queue{ID: 43, Schema: catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{col}}}}
 	return eventTargets{
 		objects: map[catalog.ObjectID]catalog.Descriptor{
 			40: ev, 41: &catalog.Consumer{ID: 41, Stream: 40, StreamSchema: "public", StreamName: "ev"}, 42: q, 43: g, 7: items(t),
@@ -263,12 +263,14 @@ func dlqTargets(t *testing.T) eventTargets {
 	c := newEventTargets(t)
 	jobs := catalog.NewStream(50)
 	jobs.Schema = catalog.EventSchema{
-		Columns: []catalog.Column{
-			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
-			{ID: 2, Name: "note", Type: mustNullable(types.Of(types.String))},
-			{ID: 3, Name: "twice", Type: mustNullable(types.Of(types.Int64)), Generated: &catalog.Expression{SQL: "id * 2"}},
+		ColumnSchema: catalog.ColumnSchema{
+			Columns: []catalog.Column{
+				{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+				{ID: 2, Name: "note", Type: mustNullable(types.Of(types.String))},
+				{ID: 3, Name: "twice", Type: mustNullable(types.Of(types.Int64)), Generated: &catalog.Expression{SQL: "id * 2"}},
+			},
+			MaxColumnID: 3,
 		},
-		MaxColumnID: 3,
 	}
 	c.objects[50], c.names["jobs"] = jobs, 50
 	c.objects[51], c.names["c"] = &catalog.Consumer{ID: 51, Stream: 50, StreamSchema: "public", StreamName: "jobs"}, 51
@@ -301,7 +303,7 @@ func TestAnInsertIntoDeadLettersBindsItsColumns(t *testing.T) {
 	ins := b.Statement.(*InsertDeadLetters)
 	events := 3
 	deliver, reason, headers := events+slices.Index(DeadLetterWritable, catalog.DeliverCountColumn), events+slices.Index(DeadLetterWritable, catalog.DeadLetterReasonColumn), events+slices.Index(DeadLetterWritable, catalog.HeadersColumn)
-	if !slices.Equal(ins.Targets, []int{deliver, 0, reason, headers}) || len(ins.Rows) != 2 || !ins.RowIndexed || ins.Target.ID != 51 || ins.Target.Stream != 50 {
+	if !slices.Equal(ins.Targets, []int{deliver, 0, reason, headers}) || len(ins.Rows) != 2 || !ins.RowIndexed || ins.Target.ID != 51 || ins.Target.EventsObjectID != 50 {
 		t.Errorf("the statement writes %v in %d rows, row-indexed %v, to %+v; want the positions %v in 2 rows of the DLQ of c", ins.Targets, len(ins.Rows), ins.RowIndexed, ins.Target, []int{deliver, 0, reason, headers})
 	}
 	if typ := b.Params[0].Type; typ.Kind() != types.Uint64 {

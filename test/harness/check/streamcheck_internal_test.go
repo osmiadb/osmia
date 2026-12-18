@@ -242,7 +242,7 @@ func (h *streamHistory) checker() *TxChecker {
 // testEventTable returns the shape of the events of the Stream id of the
 // tests: the columns type and payload of eventDecodeColumns.
 func testEventTable(id logentry.StreamID) *catalog.Table {
-	return sqlmodel.EventTable(catalog.ObjectID(id), catalog.EventSchema{Columns: slices.Clone(eventDecodeColumns), MaxColumnID: 3})
+	return sqlmodel.EventTable(catalog.ObjectID(id), catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: slices.Clone(eventDecodeColumns), MaxColumnID: 3}})
 }
 
 // visiblePut returns the write of the key of the index by sequence number of
@@ -514,7 +514,7 @@ func TestStreamChecksReportAnEventWithOtherValuesOfItsColumns(t *testing.T) {
 	n := catalog.Column{ID: 4, Name: "n", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "1"}}
 	cols := append(slices.Clone(eventDecodeColumns), n)
 	for _, value := range []int64{1, 2} {
-		h := &streamHistory{t: t, tables: map[string]*catalog.Table{"ev_keep": sqlmodel.EventTable(catalog.ObjectID(keepID), catalog.EventSchema{Columns: cols, MaxColumnID: 4})}}
+		h := &streamHistory{t: t, tables: map[string]*catalog.Table{"ev_keep": sqlmodel.EventTable(catalog.ObjectID(keepID), catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: cols, MaxColumnID: 4}})}}
 		e := eventOf(tenantA, 1, 1, 0, 10)
 		data, err := access.EncodeEventColumns(cols, []types.Value{types.StringValue("order.created"), types.BytesValue(EventTag(1, 0) + strings.Repeat("x", 10)), types.Int64Value(value)})
 		if err != nil {

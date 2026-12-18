@@ -144,14 +144,14 @@ type Txn interface {
 	UseStream(id catalog.ObjectID, schema, object string)
 	UseQueue(id catalog.ObjectID, schema, object string)
 	UseSchedule(id catalog.ObjectID, schema, object string)
-	// Emit adds the event e to the Stream or the Queue id, of the type
-	// objectType, whose name with its namespace is name, at the commit, to become visible as sch says, and counts
+	// Emit adds the event e to the Stream or the Queue id, of the kind
+	// kind, whose name with its namespace is name, at the commit, to become visible as sch says, and counts
 	// size in the writes of the transaction. It returns what it did with the
 	// event: the index of the event among the events of the transaction,
 	// and its receipt, or Ignored when the name of the event conflicts and
 	// sch ignores the conflict. Emits returns the number of the events of
 	// the transaction.
-	Emit(id catalog.ObjectID, objectType, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
+	Emit(id catalog.ObjectID, kind catalog.ObjectKind, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (txn.Emitted, error)
 	// Trigger adds the tick e to the Schedule id, whose name with its
 	// namespace is name, at the commit, as Emit adds an event that becomes
 	// visible at the commit. atCommit says that the commit time is the
@@ -159,10 +159,10 @@ type Txn interface {
 	Trigger(id catalog.ObjectID, name string, e logentry.StreamEvent, atCommit bool, size int) (txn.Emitted, error)
 	// EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
 	// shard at the commit, for the receiver dst and the target Stream or
-	// Queue id, of the type objectType, whose namespace is schema, whose name
+	// Queue id, of the kind kind, whose namespace is schema, whose name
 	// in it is object, and whose name with its namespace is name. It returns
 	// the index of the event among the events of the transaction.
-	EmitAsync(id catalog.ObjectID, objectType, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
+	EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (txn.Emitted, error)
 	Emits() int
 	// NameReceipt records that a statement names the receipt r: a CANCEL or
 	// a settlement names it before it reads what kind of receipt r is. It
@@ -173,7 +173,7 @@ type Txn interface {
 	// the Stream id, whose name with its namespace is stream, with the name
 	// name at the commit, and reports whether there is such an event.
 	Cancel(r streamkey.Receipt) error
-	CancelNamed(id catalog.ObjectID, objectType, stream string, tn keyspace.Tenant, name string) (bool, error)
+	CancelNamed(id catalog.ObjectID, kind catalog.ObjectKind, stream string, tn keyspace.Tenant, name string) (bool, error)
 	// Settle settles the delivery that s names at the commit, where the
 	// Adjudicator checks that the delivery is still in progress.
 	Settle(s commitrequest.ConsumerSettle) error
@@ -412,21 +412,22 @@ func (s *statement) stream(ref catalog.StreamRef) catalog.StreamRef {
 	return ref
 }
 
-// fillTenant sets tenantFill to the value of the tenant column of t that
-// has the tenant ID of the transaction, when fills is true: the statement
-// fills that column in each row that it writes. It fails with
-// TENANT_MISMATCH when no value of the column has the tenant ID, such as
-// "007" for an INT64 column, before the statement writes a row.
-func (s *statement) fillTenant(t bind.Table, fills bool) error {
+// fillTenant sets tenantFill to the value of the tenant column of def, the
+// columns of the table or of the events name, that has the tenant ID of the
+// transaction, when fills is true: the statement fills that column in each
+// row that it writes. It fails with TENANT_MISMATCH when no value of the
+// column has the tenant ID, such as "007" for an INT64 column, before the
+// statement writes a row.
+func (s *statement) fillTenant(def *catalog.ColumnSchema, name string, fills bool) error {
 	if !fills {
 		return nil
 	}
-	pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
-	col := t.Def.Columns[pos]
+	pos, _ := def.ColumnIndex(def.TenantColumn)
+	col := def.Columns[pos]
 	v, ok := s.tx.Tenant().Value(col.Type.ValueType().Kind())
 	if !ok {
 		//msgcheck:allow the message holds the names of a column, a type, and a table, which the rule allows
-		return dberr.New(reasons.TenantMismatch, fmt.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", col.Name, col.Type, t.Name))
+		return dberr.New(reasons.TenantMismatch, fmt.Sprintf("no value of the tenant column %s of the type %s of the table %s has the tenant ID of the transaction, so the statement cannot fill the column", col.Name, col.Type, name))
 	}
 	s.tenantFill = v
 	return nil
@@ -518,9 +519,9 @@ func useTables(tx Txn, p plan.Plan) {
 		}
 		use := txn.ColumnUse{
 			Read:      readColumns(p.Table),
-			Written:   columnIDs(def, targets),
-			Defaults:  leftOut(def, p.Targets),
-			Generated: generatedIDs(def, p.Generated),
+			Written:   columnIDs(&def.ColumnSchema, targets),
+			Defaults:  leftOut(&def.ColumnSchema, p.Targets),
+			Generated: generatedIDs(&def.ColumnSchema, p.Generated),
 		}
 		tx.UseColumns(def, p.Table.Schema, p.Table.Object, use)
 		useColumnsUseNominalTypes(tx, def.Columns, use)
@@ -535,8 +536,8 @@ func useTables(tx Txn, p plan.Plan) {
 		}
 	case *plan.Update:
 		def := p.Scan.Table.Def
-		written := columnIDs(def, p.Targets)
-		generated := generatedIDs(def, p.Generated)
+		written := columnIDs(&def.ColumnSchema, p.Targets)
+		generated := generatedIDs(&def.ColumnSchema, p.Generated)
 		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, txn.ColumnUse{Written: written, Generated: generated})
 		useColumnNominalTypes(tx, def.Columns, written)
 		useColumnNominalTypes(tx, def.Columns, generated)
@@ -569,23 +570,24 @@ func useTables(tx Txn, p plan.Plan) {
 		tx.UseColumns(def, p.Table.Schema, p.Table.Object, txn.ColumnUse{Written: written})
 		useColumnNominalTypes(tx, def.Columns, written)
 	case *plan.Emit:
-		s, def := p.Stream, p.Table.Def
+		s := p.Stream
+		events := &s.Events.ColumnSchema
 		useEventColumns(tx, s.ID, s.Events, s.Schema, s.Object, txn.ColumnUse{
 			Read:      readEventColumns(s.Events, s.Reads),
-			Written:   columnIDs(def, p.Targets),
-			Defaults:  leftOut(def, p.Targets),
-			Generated: generatedIDs(def, p.Generated),
+			Written:   columnIDs(events, p.Targets),
+			Defaults:  leftOut(events, p.Targets),
+			Generated: generatedIDs(events, p.Generated),
 		})
 	case *plan.Redrive:
 		useDeadLetterColumns(tx, &p.Source.EventOwner, txn.ColumnUse{})
 	case *plan.DeleteDeadLetters:
 		useDeadLetterColumns(tx, &p.Source.EventOwner, txn.ColumnUse{})
 	case *plan.InsertDeadLetters:
-		def := p.Table.Def
+		events := &p.Target.Events.ColumnSchema
 		useDeadLetterColumns(tx, &p.Target.EventOwner, txn.ColumnUse{
-			Written:   eventIDs(p.Target.Events, columnIDs(def, p.Targets)),
-			Defaults:  eventIDs(p.Target.Events, leftOut(def, p.Targets)),
-			Generated: generatedIDs(def, p.Generated),
+			Written:   columnIDs(events, p.EventTargets),
+			Defaults:  leftOut(events, p.EventTargets),
+			Generated: generatedIDs(events, p.Generated),
 		})
 	case *plan.CreateTable:
 		useTableNominalTypes(tx, p.Def)
@@ -596,7 +598,9 @@ func useTables(tx Txn, p plan.Plan) {
 	case *plan.CreateQueue:
 		useColumnsNominalTypes(tx, p.Def.Schema.Columns)
 	case *plan.AlterStream:
-		useColumnsNominalTypes(tx, bind.EventSchemaOf(p.Def).Columns)
+		if e, ok := catalog.EventsOf(p.Def); ok {
+			useColumnsNominalTypes(tx, e.Columns)
+		}
 	}
 }
 
@@ -626,14 +630,14 @@ func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, s
 func useDeadLetterColumns(tx Txn, d *bind.EventOwner, use txn.ColumnUse) {
 	switch d.Kind {
 	case catalog.KindQueue:
-		tx.UseQueue(d.Stream, d.EventsSchema, d.EventsObject)
+		tx.UseQueue(d.EventsObjectID, d.EventsSchema, d.EventsObject)
 	case catalog.KindSchedule:
-		tx.UseSchedule(d.Stream, d.EventsSchema, d.EventsObject)
+		tx.UseSchedule(d.EventsObjectID, d.EventsSchema, d.EventsObject)
 	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindConsumer, catalog.KindType:
-		tx.UseStream(d.Stream, d.EventsSchema, d.EventsObject)
+		tx.UseStream(d.EventsObjectID, d.EventsSchema, d.EventsObject)
 	}
 	use.Read = readEventColumns(d.Events, d.Reads)
-	useEventColumns(tx, d.Stream, d.Events, d.EventsSchema, d.EventsObject, use)
+	useEventColumns(tx, d.EventsObjectID, d.Events, d.EventsSchema, d.EventsObject, use)
 }
 
 // useColumnsUseNominalTypes records the nominal types of the columns of
@@ -698,7 +702,7 @@ func useTypeNominal(tx Txn, t types.Type) {
 // leftOut returns the IDs of the columns of def that an INSERT into the
 // columns at the positions targets leaves out, other than the generated
 // columns: the INSERT gives them their DEFAULT.
-func leftOut(def *catalog.Table, targets []int) []catalog.ColumnID {
+func leftOut(def *catalog.ColumnSchema, targets []int) []catalog.ColumnID {
 	var ids []catalog.ColumnID
 	for pos, c := range def.Columns {
 		if c.Generated == nil && !slices.Contains(targets, pos) {
@@ -710,7 +714,7 @@ func leftOut(def *catalog.Table, targets []int) []catalog.ColumnID {
 
 // generatedIDs returns the IDs of the columns of def that the expressions
 // generated compute.
-func generatedIDs(def *catalog.Table, generated []bind.ColumnExpr) []catalog.ColumnID {
+func generatedIDs(def *catalog.ColumnSchema, generated []bind.ColumnExpr) []catalog.ColumnID {
 	ids := make([]catalog.ColumnID, len(generated))
 	for i, g := range generated {
 		ids[i] = def.Columns[g.Pos].ID
@@ -728,15 +732,7 @@ func readColumns(t bind.Table) []catalog.ColumnID {
 			pos[i] = i
 		}
 	}
-	return columnIDs(t.Def, pos)
-}
-
-// eventIDs returns the IDs of ids that are columns of events: an INSERT
-// INTO dead_letters() writes the system columns of the DLQ after the
-// columns of the events, with the IDs after the highest ID of a column of
-// the events.
-func eventIDs(events *catalog.EventSchema, ids []catalog.ColumnID) []catalog.ColumnID {
-	return slices.DeleteFunc(ids, func(id catalog.ColumnID) bool { return id > events.MaxColumnID })
+	return columnIDs(&t.Def.ColumnSchema, pos)
 }
 
 // readEventColumns returns the IDs of the columns of events that the
@@ -758,7 +754,7 @@ func readEventColumns(events *catalog.EventSchema, reads *bind.ColumnSet) []cata
 }
 
 // columnIDs returns the IDs of the columns of def at the positions pos.
-func columnIDs(def *catalog.Table, pos []int) []catalog.ColumnID {
+func columnIDs(def *catalog.ColumnSchema, pos []int) []catalog.ColumnID {
 	ids := make([]catalog.ColumnID, len(pos))
 	for i, at := range pos {
 		ids[i] = def.Columns[at].ID

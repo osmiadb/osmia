@@ -163,7 +163,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 // gets its value from the commit.
 func (r *run) insertDeadLetters(p *plan.InsertDeadLetters, env *bind.Env) (Result, error) {
 	owner := deadLetterOwner(p.Target)
-	if err := r.fillTenant(p.Table, p.FillsTenant); err != nil {
+	if err := r.fillTenant(&p.Target.Events.ColumnSchema, p.Target.Name, p.FillsTenant); err != nil {
 		return Result{}, err
 	}
 	first := r.tx.Emits()
@@ -248,7 +248,7 @@ var deadLetterReasonOf = map[string]consumerkey.DeadLetterReason{
 func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env *bind.Env) (commitrequest.ConsumerInsertDLQ, []types.Value, error) {
 	d := p.Target
 	cols := d.Events.Columns
-	values := make([]types.Value, len(p.Table.Def.Columns))
+	values := make([]types.Value, len(cols)+len(bind.DeadLetterWritable))
 	for i := range values {
 		values[i] = types.Null()
 	}
@@ -281,7 +281,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	for i, slot := range bind.DeadLetterWritable {
 		system[slot] = values[len(cols)+i]
 	}
-	op := commitrequest.ConsumerInsertDLQ{Stream: d.Stream, Consumer: d.ID}
+	op := commitrequest.ConsumerInsertDLQ{Stream: d.EventsObjectID, Consumer: d.ID}
 	e := access.Event{Values: values[:len(cols)]}
 	if v := system[catalog.OrderingKeyColumn]; !v.IsNull() {
 		e.HasOrderingKey, e.OrderingKey = true, v.AsString()
@@ -301,7 +301,7 @@ func (r *run) deadLetterEvent(p *plan.InsertDeadLetters, row []types.Value, env 
 	if d.Kind == catalog.KindQueue {
 		kind = catalog.KindQueue
 	}
-	ref := r.stream(catalog.StreamRef{Kind: kind, ID: d.Stream, Events: d.Events, Name: d.Name})
+	ref := r.stream(catalog.StreamRef{Kind: kind, ID: d.EventsObjectID, Events: d.Events, Name: d.Name})
 	ev, err := access.NewEvent(ref, e, r.lead.NewV7())
 	if err != nil {
 		return op, nil, err
@@ -372,7 +372,7 @@ func deadLetterState(op *commitrequest.ConsumerInsertDLQ, system map[int]types.V
 // event of the INSERT INTO dead_letters() p, of the events ref, break a
 // CHECK constraint of the events, as checkEvent checks an event of an EMIT.
 func checkDeadLetterEvent(p *plan.InsertDeadLetters, ref catalog.StreamRef, values []types.Value, env *bind.Env) error {
-	for _, c := range p.Table.Checks {
+	for _, c := range p.Checks {
 		ok, err := c.Holds(values, env)
 		if err != nil {
 			var e *dberr.Error

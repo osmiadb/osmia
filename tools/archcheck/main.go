@@ -392,7 +392,7 @@ var defaultRules = Rules{
 				"queryprocessor/types",
 				"format/keyspace",
 			},
-			MayTestUse: []string{"queryprocessor/types/tenant", "format/keyspace/tablekey"},
+			MayTestUse: []string{"queryprocessor/types/tenant", "format/keyspace/tablekey", "format/ids"},
 		},
 		"queryprocessor/sql/plan": {
 			MayUse: []string{
@@ -417,6 +417,7 @@ var defaultRules = Rules{
 				"queryprocessor/account",
 				"queryprocessor/types",
 				"format/colpart",
+				"format/ids",
 				"queryprocessor/types/cast",
 				"queryprocessor/types/decimal",
 				"queryprocessor/types/jsonvalue",
@@ -431,6 +432,7 @@ var defaultRules = Rules{
 				"queryprocessor/sql/syntax",
 				"queryprocessor/catalog",
 				"queryprocessor/types/timeval",
+				"format/ids",
 			},
 		},
 		"queryprocessor/sql/syntax": {},

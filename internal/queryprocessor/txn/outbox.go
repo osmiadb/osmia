@@ -2,7 +2,6 @@ package txn
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -33,20 +32,20 @@ import (
 
 // EmitAsync adds the event e of an EMIT ASYNC INTO to the outbox of the
 // shard of t at its commit, for the receiver dst and the target Stream or
-// Queue id, of the type objectType, whose namespace is schema, whose name in
+// Queue id, of the kind kind, whose namespace is schema, whose name in
 // it is object, and whose name with its namespace is name. The writes of t
 // count what the commit writes for the event. It fails with
 // TENANT_QUOTA_EXCEEDED or BUFFER_FULL when the outbox would hold more than
 // its limits with the event, and with TX_TOO_LARGE when the writes would
 // grow over their limit.
-func (t *Tx) EmitAsync(id catalog.ObjectID, objectType, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
+func (t *Tx) EmitAsync(id catalog.ObjectID, kind catalog.ObjectKind, name, schema, object string, dst keyspace.Tenant, e logentry.StreamEvent) (Emitted, error) {
 	src := KeyTenant(t.Tenant())
-	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectType: objectType, event: e, src: src, dst: dst, schema: schema, object: object}
+	op := streamOp{kind: opEmitAsync, stream: id, name: name, objectKind: kind, event: e, src: src, dst: dst, schema: schema, object: object}
 	emit := outboxEmit(&op, 0)
 	size := commitrequest.OutboxEventSize(emit.Payload)
 	g := outboxkey.OutboxGroup{Src: src, Dst: dst, Target: emit.Target}
 	//msgcheck:allow the kind and the name of the target name an object, which an error can hold
-	counted, err := t.checkOutbox(g, size, strings.ToLower(objectType)+" "+name)
+	counted, err := t.checkOutbox(g, size, kind.String()+" "+name)
 	if err != nil {
 		return Emitted{}, err
 	}
@@ -135,7 +134,7 @@ func outboxFull(reason reasons.Error, msg string) error {
 func outboxEmit(op *streamOp, version logentry.LSN) commitrequest.OutboxEmit {
 	e := op.event
 	kind := outboxkey.OutboxTargetStream
-	if op.objectType == catalog.ObjectQueue {
+	if op.objectKind == catalog.KindQueue {
 		kind = outboxkey.OutboxTargetQueue
 	}
 	headers := make([]outboxkey.OutboxHeader, len(e.Headers))

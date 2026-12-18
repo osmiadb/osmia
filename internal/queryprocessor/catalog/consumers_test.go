@@ -7,8 +7,10 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/opt"
 )
 
 // newConsumer returns the definition of the Consumer id of the Stream 5
@@ -16,10 +18,12 @@ import (
 func newConsumer(id ObjectID) *Consumer {
 	return &Consumer{
 		ID: id, Stream: 5, StreamSchema: "public", StreamName: "jobs", StartAt: StartLatest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
-		HasDeadLetterMaxAge: true, DeadLetterMaxAge: 14 * 24 * 3600 * 1_000_000,
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 30,
+		DeliveryPolicy: DeliveryPolicy{
+			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
+			RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+			DeadLetterMaxAge: opt.Some[ids.DurationMicros](14 * 24 * 3600 * 1_000_000), DeadLetterMaxSize: opt.Some[uint64](1 << 30),
+		},
+		TenantDeliveryLimits: TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
 }
 
@@ -29,21 +33,21 @@ func newConsumer(id ObjectID) *Consumer {
 func someConsumers() []*Consumer {
 	lowest := newConsumer(8)
 	lowest.StartAt = StartEarliest
-	lowest.MaxInflightPerTenant, lowest.AckWaitMicros, lowest.MaxDeliver = ConsumerMaxInflightMin, ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin
+	lowest.MaxInflightPerTenant, lowest.AckWait, lowest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightMin), ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin
 	lowest.MaxDefer = ConsumerMaxDeferMin
-	lowest.RetryDelayMinMicros, lowest.RetryDelayMaxMicros = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
-	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = DeadLetterMaxAgeMinMicros, DeadLetterMaxSizeMinBytes
-	lowest.HasDeadLetterMaxSizePerTenant, lowest.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
+	lowest.RetryDelayMin, lowest.RetryDelayMax = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
+	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros), opt.Some[uint64](DeadLetterMaxSizeMinBytes)
+	lowest.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	highest := newConsumer(math.MaxUint64)
 	highest.StartAt, highest.StartAtMicros = StartTime, -1
-	highest.MaxInflightPerTenant, highest.AckWaitMicros, highest.MaxDeliver = ConsumerMaxInflightPerTenantMax, ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
+	highest.MaxInflightPerTenant, highest.AckWait, highest.MaxDeliver = opt.Some[uint64](ConsumerMaxInflightPerTenantMax), ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
 	highest.MaxDefer = ConsumerMaxDeferMax
-	highest.RetryDelayMinMicros, highest.RetryDelayMaxMicros = ConsumerRetryDelayMaxMicros, ConsumerRetryDelayMaxMicros
-	highest.HasDeadLetterMaxAge, highest.DeadLetterMaxAge, highest.HasDeadLetterMaxSize, highest.DeadLetterMaxSize = false, 0, false, 0
+	highest.RetryDelayMin, highest.RetryDelayMax = ConsumerRetryDelayMaxMicros, ConsumerRetryDelayMaxMicros
+	highest.DeadLetterMaxAge, highest.DeadLetterMaxSize = opt.None[ids.DurationMicros](), opt.None[uint64]()
 	global := newConsumer(9)
-	global.MaxInflightPerTenant, global.MaxInflight = 0, ConsumerMaxInflightMax
+	global.MaxInflightPerTenant, global.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMax)
 	globalLowest := newConsumer(10)
-	globalLowest.MaxInflightPerTenant, globalLowest.MaxInflight = 0, ConsumerMaxInflightMin
+	globalLowest.MaxInflightPerTenant, globalLowest.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMin)
 	paused := newConsumer(11)
 	paused.Paused, paused.PausedAtMicros = true, 1_796_115_600_000_000
 	return []*Consumer{newConsumer(7), lowest, highest, global, globalLowest, paused}
@@ -52,7 +56,7 @@ func someConsumers() []*Consumer {
 // A new Consumer has the default max_defer, and no limit of its DLQ.
 func TestANewConsumerHasTheDefaultMaxDefer(t *testing.T) {
 	c := NewConsumer(5, "public", "jobs")
-	want := Consumer{Stream: 5, StreamSchema: "public", StreamName: "jobs", MaxDefer: ConsumerMaxDeferDefault}
+	want := Consumer{Stream: 5, StreamSchema: "public", StreamName: "jobs", DeliveryPolicy: DeliveryPolicy{MaxDefer: ConsumerMaxDeferDefault}}
 	if *c != want {
 		t.Errorf("NewConsumer = %+v, want %+v", *c, want)
 	}
@@ -90,31 +94,30 @@ var invalidConsumers = []struct {
 	{"no start", func(c *Consumer) { c.StartAt = 0 }},
 	{"an unknown start", func(c *Consumer) { c.StartAt = 9 }},
 	{"a time with no time to start", func(c *Consumer) { c.StartAtMicros = 1 }},
-	{"neither max_inflight_per_tenant nor max_inflight", func(c *Consumer) { c.MaxInflightPerTenant = 0 }},
-	{"both max_inflight_per_tenant and max_inflight", func(c *Consumer) { c.MaxInflight = 1 }},
-	{"a max_inflight_per_tenant over 1000", func(c *Consumer) { c.MaxInflightPerTenant = ConsumerMaxInflightPerTenantMax + 1 }},
-	{"a max_inflight over 10000", func(c *Consumer) { c.MaxInflightPerTenant, c.MaxInflight = 0, ConsumerMaxInflightMax+1 }},
+	{"neither max_inflight_per_tenant nor max_inflight", func(c *Consumer) { c.MaxInflightPerTenant = opt.None[uint64]() }},
+	{"both max_inflight_per_tenant and max_inflight", func(c *Consumer) { c.MaxInflight = opt.Some[uint64](1) }},
+	{"a max_inflight_per_tenant over 1000", func(c *Consumer) { c.MaxInflightPerTenant = opt.Some[uint64](ConsumerMaxInflightPerTenantMax + 1) }},
+	{"a max_inflight over 10000", func(c *Consumer) {
+		c.MaxInflightPerTenant, c.MaxInflight = opt.None[uint64](), opt.Some[uint64](ConsumerMaxInflightMax+1)
+	}},
 	{"a max_defer of 0", func(c *Consumer) { c.MaxDefer = 0 }},
 	{"a max_defer over 1000", func(c *Consumer) { c.MaxDefer = ConsumerMaxDeferMax + 1 }},
-	{"an ack_wait under one second", func(c *Consumer) { c.AckWaitMicros = ConsumerAckWaitMinMicros - 1 }},
-	{"an ack_wait over one hour", func(c *Consumer) { c.AckWaitMicros = ConsumerAckWaitMaxMicros + 1 }},
+	{"an ack_wait under one second", func(c *Consumer) { c.AckWait = ConsumerAckWaitMinMicros - 1 }},
+	{"an ack_wait over one hour", func(c *Consumer) { c.AckWait = ConsumerAckWaitMaxMicros + 1 }},
 	{"a max_deliver of 0", func(c *Consumer) { c.MaxDeliver = 0 }},
 	{"a max_deliver over 1000", func(c *Consumer) { c.MaxDeliver = ConsumerMaxDeliverMax + 1 }},
-	{"a retry_delay_min under one millisecond", func(c *Consumer) { c.RetryDelayMinMicros = ConsumerRetryDelayMinMicros - 1 }},
-	{"a retry_delay_max over one day", func(c *Consumer) { c.RetryDelayMaxMicros = ConsumerRetryDelayMaxMicros + 1 }},
-	{"a retry_delay_min over retry_delay_max", func(c *Consumer) { c.RetryDelayMinMicros = c.RetryDelayMaxMicros + 1 }},
-	{"a dead_letter_max_age under one second", func(c *Consumer) { c.DeadLetterMaxAge = DeadLetterMaxAgeMinMicros - 1 }},
-	{"a dead_letter_max_age with no dead_letter_max_age", func(c *Consumer) { c.HasDeadLetterMaxAge = false }},
-	{"a dead_letter_max_size under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = DeadLetterMaxSizeMinBytes - 1 }},
-	{"a dead_letter_max_size with no dead_letter_max_size", func(c *Consumer) { c.HasDeadLetterMaxSize = false }},
+	{"a retry_delay_min under one millisecond", func(c *Consumer) { c.RetryDelayMin = ConsumerRetryDelayMinMicros - 1 }},
+	{"a retry_delay_max over one day", func(c *Consumer) { c.RetryDelayMax = ConsumerRetryDelayMaxMicros + 1 }},
+	{"a retry_delay_min over retry_delay_max", func(c *Consumer) { c.RetryDelayMin = c.RetryDelayMax + 1 }},
+	{"a dead_letter_max_age under one second", func(c *Consumer) { c.DeadLetterMaxAge = opt.Some[ids.DurationMicros](DeadLetterMaxAgeMinMicros - 1) }},
+	{"a dead_letter_max_size under 1 MiB", func(c *Consumer) { c.DeadLetterMaxSize = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1) }},
 	{"a paused time with no pause", func(c *Consumer) { c.PausedAtMicros = 1 }},
 	{"a dead_letter_max_size_per_tenant under 1 MiB", func(c *Consumer) {
-		c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes-1
+		c.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes - 1)
 	}},
-	{"a dead_letter_max_size_per_tenant with no dead_letter_max_size_per_tenant", func(c *Consumer) { c.DeadLetterMaxSizePerTenant = DeadLetterMaxSizeMinBytes }},
 	{"a dead_letter_max_size_per_tenant of a Stream without TENANT KEY", func(c *Consumer) {
-		c.MaxInflightPerTenant, c.MaxInflight = 0, 16
-		c.HasDeadLetterMaxSizePerTenant, c.DeadLetterMaxSizePerTenant = true, DeadLetterMaxSizeMinBytes
+		c.MaxInflightPerTenant, c.MaxInflight = opt.None[uint64](), opt.Some[uint64](16)
+		c.DeadLetterMaxSizePerTenant = opt.Some[uint64](DeadLetterMaxSizeMinBytes)
 	}},
 }
 
@@ -245,6 +248,48 @@ func TestThePausedTimeHasAFixedSize(t *testing.T) {
 	for kind, s := range sizes {
 		if len(s) != 1 {
 			t.Errorf("the definitions of a paused %s have the sizes %v, want one size", kind, s)
+		}
+	}
+}
+
+// A message of the settings of the deliveries that holds the value of a
+// setting that it marks as missing is broken data: the catalog refuses it
+// for a Consumer, a Queue, and a Schedule.
+func TestTheCatalogRefusesADeliveryValueThatTheMessageMarksAsMissing(t *testing.T) {
+	type marks struct {
+		hasAge, hasSize, hasPerTenant *bool
+		age                           *int64
+		size, perTenant               *uint64
+	}
+	for _, c := range []struct {
+		name   string
+		change func(m marks)
+	}{
+		{"dead_letter_max_age", func(m marks) { *m.hasAge, *m.age = false, DeadLetterMaxAgeMinMicros }},
+		{"dead_letter_max_size", func(m marks) { *m.hasSize, *m.size = false, DeadLetterMaxSizeMinBytes }},
+		{"dead_letter_max_size_per_tenant", func(m marks) {
+			if m.hasPerTenant != nil {
+				*m.hasPerTenant, *m.perTenant = false, DeadLetterMaxSizeMinBytes
+			}
+		}},
+	} {
+		cm := consumerMessage(newConsumer(5))
+		c.change(marks{&cm.HasDeadLetterMaxAge, &cm.HasDeadLetterMaxSize, &cm.HasDeadLetterMaxSizePerTenant, &cm.DeadLetterMaxAgeMicros, &cm.DeadLetterMaxSizeBytes, &cm.DeadLetterMaxSizePerTenantBytes})
+		qm := queueMessage(newQueue(5))
+		c.change(marks{&qm.HasDeadLetterMaxAge, &qm.HasDeadLetterMaxSize, &qm.HasDeadLetterMaxSizePerTenant, &qm.DeadLetterMaxAgeMicros, &qm.DeadLetterMaxSizeBytes, &qm.DeadLetterMaxSizePerTenantBytes})
+		sm := scheduleMessage(newSchedule(5))
+		c.change(marks{hasAge: &sm.HasDeadLetterMaxAge, hasSize: &sm.HasDeadLetterMaxSize, age: &sm.DeadLetterMaxAgeMicros, size: &sm.DeadLetterMaxSizeBytes})
+		msgs := map[string]*internalv1.Descriptor{
+			"consumer": {Kind: &internalv1.Descriptor_Consumer{Consumer: cm}},
+			"queue":    {Kind: &internalv1.Descriptor_Queue{Queue: qm}},
+		}
+		if c.name != "dead_letter_max_size_per_tenant" {
+			msgs["schedule"] = &internalv1.Descriptor{Kind: &internalv1.Descriptor_Schedule{Schedule: sm}}
+		}
+		for kind, msg := range msgs {
+			if got, err := DecodeDescriptor(5, mustMarshal(t, msg)); err == nil {
+				t.Errorf("the %s with a %s that the message marks as missing: DecodeDescriptor = %+v, want an error", kind, c.name, got)
+			}
 		}
 	}
 }

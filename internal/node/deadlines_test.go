@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -110,13 +111,13 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		return at, func() bool { return visibleCount(t, n.global, def.ID) == 0 }
 	},
 	adjudicator.DeadlineAckWait: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		stream, id := deliveryConsumer(t, n, deadlineDelay.Microseconds(), 1, 1)
+		stream, id := deliveryConsumer(t, n, ids.DurationMicrosOf(deadlineDelay), 1, 1)
 		at := clk.Now().Add(deadlineDelay)
 		deliverOne(t, n, stream, id)
 		return at, func() bool { return deadLetters(t, n, id) == 1 }
 	},
 	adjudicator.DeadlineRedelivery: func(t *testing.T, n *Node, ex *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
-		stream, id := deliveryConsumer(t, n, time.Hour.Microseconds(), 5, 1)
+		stream, id := deliveryConsumer(t, n, ids.DurationMicrosOf(time.Hour), 5, 1)
 		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -144,7 +145,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		c := consumerDef()
-		c.AckWaitMicros, c.HasDeadLetterMaxAge, c.DeadLetterMaxAge = time.Hour.Microseconds(), true, deadlineDelay.Microseconds()
+		c.AckWait, c.DeadLetterMaxAge = ids.DurationMicrosOf(time.Hour), opt.Some(ids.DurationMicrosOf(deadlineDelay))
 		id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 		emitEvents(t, n, def.ID, *def, "", 1)
 		d := deliverOn(t, n, n.global, def.ID, id, 1)
@@ -157,7 +158,7 @@ var deadlineCases = map[adjudicator.DeadlineKind]deadlineCase{
 	},
 	adjudicator.DeadlineScheduleFire: func(t *testing.T, n *Node, _ *background.Executor, clk *clock.Virtual) (time.Time, func() bool) {
 		s := pausedScheduleDef()
-		s.Cron, s.Paused, s.PausedAtMicros, s.AnchorMicros = "* * * * *", false, 0, clk.Now().UnixMicro()
+		s.Cron, s.Paused, s.PausedAtMicros, s.Anchor = "* * * * *", false, 0, catalog.StampAt(ids.EpochMicrosOf(clk.Now()))
 		id := createSchedule(t, n, "tick", s)
 		at := clk.Now().Truncate(time.Minute).Add(time.Minute)
 		return at, func() bool {

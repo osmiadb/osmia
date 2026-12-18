@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -307,7 +308,10 @@ func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
 func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 	return &catalog.Consumer{
 		ID: id, Stream: stream, StreamSchema: "public", StreamName: "s", StartAt: catalog.StartLatest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000,
+		},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
 }
 

@@ -1,11 +1,12 @@
 package bind
 
 import (
-	"reflect"
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -62,27 +63,35 @@ func paidQueue(t *testing.T, cols ...catalog.Column) *catalog.Queue {
 		}
 		def.Columns[len(def.Columns)-1].HasOriginDefault = c.HasOriginDefault
 	}
-	def.TenantColumn, def.TenantType = 1, testTenantTypes["tk_string"].ID
-	return &catalog.Queue{ID: 30, Schema: eventSchemaOf(def), MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000}
+	def.TenantColumn, def.TenantType = 1, ids.TenantTypeID(testTenantTypes["tk_string"].ID)
+	return &catalog.Queue{ID: 30, Schema: catalog.EventSchema{ColumnSchema: def.ColumnSchema}, DeliveryPolicy: catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}, TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)}}
 }
 
-// EventTable and eventSchemaOf carry each part of the events, and the table
-// has copies of the lists, which a statement changes while the events stay.
-func TestEventTableCarriesTheEvents(t *testing.T) {
+// An ALTER of the events binds into a copy of the definition: the
+// definition that the statement read keeps its columns, CHECK constraints,
+// and LINKs.
+func TestAnAlterOfTheEventsChangesACopy(t *testing.T) {
 	q := paidQueue(t)
 	q.Schema.Checks = []catalog.Check{{ID: 1, Name: "_total_check", Condition: catalog.Expression{SQL: "total >= 0"}}}
-	q.Schema.Links = []catalog.Link{{ID: 1, Name: "l", Columns: []catalog.ColumnID{2}, TargetTable: 7, TargetSchema: "public", TargetName: "t"}}
-	q.Schema.MaxConstraintID, q.Schema.MaxLinkID = 1, 1
-	tbl := EventTable(q.ID, q.Schema)
-	if got := eventSchemaOf(tbl); !reflect.DeepEqual(got, q.Schema) ||
-		got.TenantColumn != 1 || got.MaxConstraintID != 1 || got.MaxLinkID != 1 || got.MaxColumnID != 2 {
-		t.Errorf("eventSchemaOf(EventTable(e)) = %+v, want %+v", got, q.Schema)
+	q.Schema.MaxConstraintID = 1
+	c := eventObjects{"q": q}
+	s, err := bindAlter(t, "ALTER QUEUE q RENAME COLUMN total TO amount", c, c, c)
+	if err != nil {
+		t.Fatal(err)
 	}
-	tbl.Columns[0].Name = "changed"
-	tbl.Checks[0].Name = "changed"
-	if q.Schema.Columns[0].Name != "ws" || q.Schema.Checks[0].Name != "_total_check" {
-		t.Error("a change of the table changed the events")
+	after := eventsIn(s.(*AlterStream).Def)
+	if after.Columns[1].Name != "amount" || after.Checks[0].Condition.SQL != "amount >= 0" {
+		t.Errorf("RENAME COLUMN gives the events %+v", after)
 	}
+	if q.Schema.Columns[1].Name != "total" || q.Schema.Checks[0].Condition.SQL != "total >= 0" {
+		t.Errorf("RENAME COLUMN changed the definition that it read to %+v", q.Schema)
+	}
+}
+
+// eventsIn returns the events of d, a Stream or a Queue.
+func eventsIn(d catalog.Descriptor) *catalog.EventSchema {
+	e, _ := catalog.EventsOf(d)
+	return e
 }
 
 // CREATE QUEUE binds the events as a table without a key: the columns, the
@@ -109,7 +118,7 @@ func TestCreateQueueBindsTheEvents(t *testing.T) {
 		t.Errorf("the links are %+v", e.Links)
 	case e.Columns[1].Default == nil || e.Columns[1].HasOriginDefault:
 		t.Errorf("the column note is %+v", e.Columns[1])
-	case q.Def.MaxInflightPerTenant != 0 || q.Def.MaxInflight != 16 || q.Def.MaxDefer != 7 || q.Def.HasDeadLetterMaxAge || q.Def.HasDeadLetterMaxSize:
+	case q.Def.MaxInflightPerTenant.IsSome() || q.Def.MaxInflight != opt.Some[uint64](16) || q.Def.MaxDefer != 7 || q.Def.DeadLetterMaxAge.IsSome() || q.Def.DeadLetterMaxSize.IsSome():
 		t.Errorf("the settings are %+v", q.Def)
 	}
 	s, err = bindIn(t, "CREATE QUEUE q (n INT64, ws tk_string) TENANT KEY (ws)", c, c)
@@ -117,7 +126,7 @@ func TestCreateQueueBindsTheEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	q = s.(*CreateQueue)
-	if e := q.Def.Schema; e.TenantColumn != 2 || e.TenantType != testTenantTypes["tk_string"].ID || q.Def.MaxInflightPerTenant != 16 || q.Def.MaxInflight != 0 {
+	if e := q.Def.Schema; e.TenantColumn != 2 || e.TenantType != ids.TenantTypeID(testTenantTypes["tk_string"].ID) || q.Def.MaxInflightPerTenant != opt.Some[uint64](16) || q.Def.MaxInflight.IsSome() {
 		t.Errorf("CREATE QUEUE with TENANT KEY binds %+v", q.Def)
 	}
 }
@@ -139,7 +148,7 @@ func TestAddCheckOnEventsReadsTheColumnsThatTheTransactionAdded(t *testing.T) {
 	if a.OriginCheck == nil || a.OriginCheck.Name != "ok" || !slices.Equal(a.OriginCheck.Columns, []int{2}) {
 		t.Errorf("ADD CHECK binds the check on the events %+v, want the column 2", a.OriginCheck)
 	}
-	if checks := EventSchemaOf(a.Def).Checks; len(checks) != 1 || checks[0].Name != "ok" {
+	if checks := eventsIn(a.Def).Checks; len(checks) != 1 || checks[0].Name != "ok" {
 		t.Errorf("ADD CHECK gives the definition the checks %+v", checks)
 	}
 	_, err = bindAlter(t, "ALTER QUEUE q ADD CHECK (status <> '' AND total > 0)", now, now, before)
@@ -192,10 +201,10 @@ func TestRenameTableRenamesTheTargetOfTheLinksOfEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 		if o.kind == catalog.KindQueue {
-			c[o.name] = &catalog.Queue{ID: o.id, Schema: eventSchemaOf(def)}
+			c[o.name] = &catalog.Queue{ID: o.id, Schema: catalog.EventSchema{ColumnSchema: def.ColumnSchema}}
 		} else {
 			st := catalog.NewStream(o.id)
-			st.Schema = eventSchemaOf(def)
+			st.Schema = catalog.EventSchema{ColumnSchema: def.ColumnSchema}
 			c[o.name] = st
 		}
 		tbl.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: o.kind, Table: o.id, Link: lid, TableName: "public." + o.name, LinkName: "l"})
@@ -209,13 +218,13 @@ func TestRenameTableRenamesTheTargetOfTheLinksOfEvents(t *testing.T) {
 		t.Fatalf("RENAME TO writes the tables %v and the events %v, want two events", a.Peers, a.Events)
 	}
 	for _, e := range a.Events {
-		links := EventSchemaOf(e.Def).Links
+		links := eventsIn(e.Def).Links
 		if e.Name != "public."+map[catalog.ObjectID]string{31: "q", 32: "s"}[e.Def.Object().ID] || len(links) != 1 || links[0].TargetName != "t2" {
 			t.Errorf("RENAME TO writes %s with the links %+v, want the target t2", e.Name, links)
 		}
 	}
 	for _, name := range []string{"q", "s"} {
-		if l := EventSchemaOf(c[name]).Links[0]; l.TargetName != "t" {
+		if l := eventsIn(c[name]).Links[0]; l.TargetName != "t" {
 			t.Errorf("RENAME TO changed the link of %s that the catalog keeps to %+v", name, l)
 		}
 	}
@@ -260,7 +269,7 @@ func TestAlterEventsTakesOnlyActionsOnTheDefinition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := s.(*AlterStream); a.Origin == nil || a.Origin.Pos != 2 || !EventSchemaOf(a.Def).Columns[2].HasOriginDefault {
+	if a := s.(*AlterStream); a.Origin == nil || a.Origin.Pos != 2 || !eventsIn(a.Def).Columns[2].HasOriginDefault {
 		t.Errorf("ADD COLUMN with NOW() binds %+v, want the value of the events before it", a)
 	}
 }
@@ -274,21 +283,21 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 	if _, err := def.AddColumn("ws", tkString()); err != nil {
 		t.Fatal(err)
 	}
-	def.TenantColumn, def.TenantType = 1, testTenantTypes["tk_string"].ID
-	tenantStream.Schema = eventSchemaOf(def)
+	def.TenantColumn, def.TenantType = 1, ids.TenantTypeID(testTenantTypes["tk_string"].ID)
+	tenantStream.Schema = catalog.EventSchema{ColumnSchema: def.ColumnSchema}
 	c := eventObjects{"paid": tenantStream, "changed": catalog.NewStream(11), "q": paidQueue(t)}
 	for _, tc := range []struct {
 		sql                  string
-		perTenant, inflight  uint64
+		perTenant, inflight  opt.Val[uint64]
 		start                catalog.ConsumerStartAt
 		startMicros, deferAt int64
 	}{
-		{"CREATE CONSUMER c ON paid", 16, 0, catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON changed", 0, 16, catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON paid START AT EARLIEST", 16, 0, catalog.StartEarliest, 0, 100},
-		{"CREATE CONSUMER c ON changed START AT LATEST", 0, 16, catalog.StartLatest, 0, 100},
-		{"CREATE CONSUMER c ON changed WITH (max_inflight = 9, max_defer = 3)", 0, 9, catalog.StartLatest, 0, 3},
-		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", 0, 16, catalog.StartTime, 2_000_000, 100},
+		{"CREATE CONSUMER c ON paid", opt.Some[uint64](16), opt.None[uint64](), catalog.StartLatest, 0, 100},
+		{"CREATE CONSUMER c ON changed", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest, 0, 100},
+		{"CREATE CONSUMER c ON paid START AT EARLIEST", opt.Some[uint64](16), opt.None[uint64](), catalog.StartEarliest, 0, 100},
+		{"CREATE CONSUMER c ON changed START AT LATEST", opt.None[uint64](), opt.Some[uint64](16), catalog.StartLatest, 0, 100},
+		{"CREATE CONSUMER c ON changed WITH (max_inflight = 9, max_defer = 3)", opt.None[uint64](), opt.Some[uint64](9), catalog.StartLatest, 0, 3},
+		{"CREATE CONSUMER c ON changed START AT TIMESTAMP '1970-01-01T00:00:02Z'", opt.None[uint64](), opt.Some[uint64](16), catalog.StartTime, 2_000_000, 100},
 	} {
 		s, err := bindIn(t, tc.sql, c, c)
 		if err != nil {
@@ -296,7 +305,7 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 			continue
 		}
 		d := s.(*CreateConsumer).Def
-		if d.MaxInflightPerTenant != tc.perTenant || d.MaxInflight != tc.inflight || d.StartAt != tc.start || d.StartAtMicros != tc.startMicros || d.MaxDefer != uint64(tc.deferAt) || d.HasDeadLetterMaxAge || d.HasDeadLetterMaxSize {
+		if d.MaxInflightPerTenant != tc.perTenant || d.MaxInflight != tc.inflight || d.StartAt != tc.start || d.StartAtMicros != tc.startMicros || d.MaxDefer != uint64(tc.deferAt) || d.DeadLetterMaxAge.IsSome() || d.DeadLetterMaxSize.IsSome() {
 			t.Errorf("bind %q = %+v", tc.sql, d)
 		}
 	}
@@ -318,7 +327,7 @@ func TestCreateConsumerFormsDecideTheInflightSetting(t *testing.T) {
 // in a transaction without a tenant.
 func TestTruncateQueueTakesThePartitionOfTheTransaction(t *testing.T) {
 	q := paidQueue(t)
-	global := &catalog.Queue{ID: 31, MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000}
+	global := &catalog.Queue{ID: 31, DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: 100, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000}}
 	c := eventObjects{"q": q, "g": global}
 	acme, err := tenant.Of(uint64(testTenantTypes["tk_string"].ID), types.StringValue("acme"), "")
 	if err != nil {

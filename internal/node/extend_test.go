@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -81,7 +82,7 @@ func deliverAll(t *testing.T, n *Node, target string, tn tenant.Key, count int) 
 // a request with a tenant is not in its partition.
 func typedQueue() catalog.Queue {
 	q := testQueueDef()
-	q.Schema = catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}}, MaxColumnID: 1}
+	q.Schema = catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}}, MaxColumnID: 1}}
 	return q
 }
 
@@ -217,7 +218,7 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 // TENANT KEY of the tenant type testTenantType.
 func tenantSchema() catalog.EventSchema {
 	ws := types.NominalOf(types.NominalTarget{ID: testTenantType, Schema: catalog.PublicName, Name: "tk", IsTenant: true}, types.Of(types.String))
-	return catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "ws", Type: ws}}, MaxColumnID: 1, TenantColumn: 1, TenantType: testTenantType}
+	return catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "ws", Type: ws}}, MaxColumnID: 1, TenantColumn: 1, TenantType: testTenantType}}
 }
 
 // otherShardTenants returns two tenants of testTenantType on two Data
@@ -248,7 +249,7 @@ func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
 		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		q := testQueueDef()
 		q.Schema = tenantSchema()
-		q.MaxInflight, q.MaxInflightPerTenant = 0, 16
+		q.MaxInflight, q.MaxInflightPerTenant = opt.None[uint64](), opt.Some[uint64](16)
 		q.ID = createQueue(t, n, "q", q)
 		first, second := otherShardTenants(t)
 		for i, tn := range []string{first, second} {
@@ -289,7 +290,7 @@ func TestTheLeasesOfAQueue(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
 		q := testQueueDef()
 		q.Schema = withPayload(tenantSchema())
-		q.MaxInflight, q.MaxInflightPerTenant = 0, 16
+		q.MaxInflight, q.MaxInflightPerTenant = opt.None[uint64](), opt.Some[uint64](16)
 		q.ID = createQueue(t, n, "jobs", q)
 		first, second := sameShardTenants(t)
 		sh := shardOf(n, first)

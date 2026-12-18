@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -212,7 +213,7 @@ func TestAMoveToTheDLQThatStopsWakesThePass(t *testing.T) {
 		def.ID = createStream(t, n, "jobs", *def)
 		cdef := consumerDef()
 		limit := uint64(catalog.DeadLetterMaxSizeMinBytes)
-		cdef.HasDeadLetterMaxSizePerTenant, cdef.DeadLetterMaxSizePerTenant = true, limit
+		cdef.DeadLetterMaxSizePerTenant = opt.Some(limit)
 		id := createConsumer(t, n, "w", def, "jobs", cdef)
 		sh := shardOf(n, "tenant-a")
 		next := uint32(0)

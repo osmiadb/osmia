@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -165,56 +166,24 @@ func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
 // with a name that the DB gave begins with "_", as on a table. The events
 // have no primary key, no index, and no unique constraint.
 type EventSchema struct {
-	// Columns are the columns of the events, in the order of their
-	// definition.
-	Columns []Column
-	// MaxColumnID, MaxConstraintID, and MaxLinkID are the highest IDs that
-	// the definition gave to a column, to a constraint, and to a LINK. They
-	// only grow. 0 is the value before the definition gives the first ID.
-	MaxColumnID     ColumnID
-	MaxConstraintID ConstraintID
-	MaxLinkID       LinkID
-	// TenantColumn is the ID of the column of TENANT KEY, or 0 for the
-	// events of a global Stream or Queue, which have no tenant. TenantType
-	// is the tenant type of the column, or 0. The tenant column is of the
-	// tenant type, does not allow NULL, and has no DEFAULT and no generated
-	// expression.
-	TenantColumn ColumnID
-	TenantType   ObjectID
-	// Checks are the CHECK constraints and Links the LINKs, each in the
-	// order of their IDs.
-	Checks []Check
-	Links  []Link
+	ColumnSchema
 }
-
-// HasTenant reports whether the events have a TENANT KEY column.
-func (e *EventSchema) HasTenant() bool { return e.TenantColumn != 0 }
 
 // TakesTenant reports whether a request in the tenant of the tenant type
 // typeID, or in no tenant when has is false, is in the partition of the
 // events of e: a tenant of the tenant type of e with TENANT KEY, and no
 // tenant without TENANT KEY.
-func (e *EventSchema) TakesTenant(has bool, typeID ObjectID) bool {
-	if e.HasTenant() {
-		return has && typeID == e.TenantType
+func (e *EventSchema) TakesTenant(has bool, typeID ids.TenantTypeID) bool {
+	if spec, tenanted := e.TenantSpec(); tenanted {
+		return has && typeID == spec.Type
 	}
 	return !has
-}
-
-// ColumnIndex returns the position of the column id in e.Columns. found is
-// false when e has no such column.
-func (e *EventSchema) ColumnIndex(id ColumnID) (i int, found bool) {
-	i = slices.IndexFunc(e.Columns, func(c Column) bool { return c.ID == id })
-	return i, i >= 0
 }
 
 // Clone returns a copy of e whose lists a change can edit while e stays as
 // it is.
 func (e EventSchema) Clone() EventSchema {
-	e.Columns = slices.Clone(e.Columns)
-	e.Checks = slices.Clone(e.Checks)
-	e.Links = slices.Clone(e.Links)
-	return e
+	return EventSchema{e.ColumnSchema.Clone()}
 }
 
 // eventNamePrefix begins the names of the system columns of the events,
@@ -271,33 +240,6 @@ func (e *EventSchema) validate(owner string) error {
 		return err
 	}
 	return e.validateLinks(owner)
-}
-
-// validateTenant checks the tenant column and the tenant type of e, the
-// events of the object that owner names.
-func (e *EventSchema) validateTenant(owner string) error {
-	if !e.HasTenant() {
-		if e.TenantType != 0 {
-			return fmt.Errorf("%s has the tenant type %d and no tenant column", owner, e.TenantType)
-		}
-		return nil
-	}
-	pos, found := e.ColumnIndex(e.TenantColumn)
-	if !found {
-		return fmt.Errorf("%s has the tenant column ID %d, which is no column of its events", owner, e.TenantColumn)
-	}
-	c := e.Columns[pos]
-	switch {
-	case c.Type.Kind() != types.Nominal || !c.Type.NominalTarget().IsTenant:
-		return fmt.Errorf("the tenant column %q of %s has the type %s, which is no tenant type", c.Name, owner, c.Type)
-	case ObjectID(c.Type.NominalTarget().ID) != e.TenantType:
-		return fmt.Errorf("the tenant column %q of %s has the type %s, and its events have the tenant type %d", c.Name, owner, c.Type, e.TenantType)
-	case c.Type.Nullable():
-		return fmt.Errorf("the tenant column %q of %s allows NULL", c.Name, owner)
-	case c.Default != nil || c.Generated != nil:
-		return fmt.Errorf("the tenant column %q of %s has DEFAULT or a generated expression", c.Name, owner)
-	}
-	return nil
 }
 
 // validateChecks checks the CHECK constraints of e, the events of the object
@@ -396,14 +338,14 @@ func eventSchema(owner string, msg *internalv1.EventSchemaDescriptor) (EventSche
 	if err != nil {
 		return EventSchema{}, err
 	}
-	return EventSchema{
+	return EventSchema{ColumnSchema{
 		Columns:         cols,
 		MaxColumnID:     ColumnID(msg.GetMaxColumnId()),
 		MaxConstraintID: ConstraintID(msg.GetMaxConstraintId()),
 		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
 		TenantColumn:    ColumnID(msg.GetTenantColumnId()),
-		TenantType:      ObjectID(msg.GetTenantTypeId()),
+		TenantType:      ids.TenantTypeID(msg.GetTenantTypeId()),
 		Checks:          checksOf(msg.GetChecks()),
 		Links:           linksOf(msg.GetLinks()),
-	}, nil
+	}}, nil
 }

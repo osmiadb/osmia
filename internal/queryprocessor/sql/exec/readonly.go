@@ -171,7 +171,7 @@ func (r *ReadOnly) UseQueue(catalog.ObjectID, string, string) {}
 func (r *ReadOnly) UseSchedule(catalog.ObjectID, string, string) {}
 
 // Emit emits no event, because a query writes nothing.
-func (r *ReadOnly) Emit(catalog.ObjectID, string, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
+func (r *ReadOnly) Emit(catalog.ObjectID, catalog.ObjectKind, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	return txn.Emitted{}, r.refuse()
 }
 
@@ -181,7 +181,7 @@ func (r *ReadOnly) Trigger(catalog.ObjectID, string, logentry.StreamEvent, bool,
 }
 
 // EmitAsync adds no event, because a query writes nothing.
-func (r *ReadOnly) EmitAsync(catalog.ObjectID, string, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
+func (r *ReadOnly) EmitAsync(catalog.ObjectID, catalog.ObjectKind, string, string, string, keyspace.Tenant, logentry.StreamEvent) (txn.Emitted, error) {
 	return txn.Emitted{}, r.refuse()
 }
 
@@ -195,7 +195,7 @@ func (r *ReadOnly) NameReceipt(streamkey.Receipt) error { return r.refuse() }
 func (r *ReadOnly) Cancel(streamkey.Receipt) error { return r.refuse() }
 
 // CancelNamed cancels no event, because a query writes nothing.
-func (r *ReadOnly) CancelNamed(catalog.ObjectID, string, string, keyspace.Tenant, string) (bool, error) {
+func (r *ReadOnly) CancelNamed(catalog.ObjectID, catalog.ObjectKind, string, keyspace.Tenant, string) (bool, error) {
 	return false, r.refuse()
 }
 

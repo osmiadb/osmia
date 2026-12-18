@@ -119,14 +119,9 @@ func (b *binder) bindAlterSchedule(s *syntax.AlterSchedule) (Statement, error) {
 
 // setSchedule sets the settings values of a CREATE SCHEDULE or an ALTER
 // SCHEDULE in the definition def, by their names, and checks the retry
-// delays of the result. A Schedule has no max_inflight_per_tenant, which
+// delays of the result. A Schedule has no limit for one tenant, which
 // ddlsettings.Schedule does not list.
 func setSchedule(def *catalog.Schedule, values map[string]ddlsettings.Value) error {
-	fields := deliveryFields{
-		maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
-		maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
-		hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
-	}
 	for name, v := range values {
 		switch name {
 		case "cron":
@@ -136,12 +131,12 @@ func setSchedule(def *catalog.Schedule, values map[string]ddlsettings.Value) err
 		case "max_size":
 			def.MaxSizeBytes = v.Size
 		default:
-			if !fields.set(name, v) {
+			if !setDelivery(&def.DeliveryPolicy, name, v) {
 				return fmt.Errorf("the settings of a schedule have the setting %q, which a schedule does not have", name)
 			}
 		}
 	}
-	return ddlsettings.CheckRetryDelays(def.RetryDelayMinMicros, def.RetryDelayMaxMicros)
+	return ddlsettings.CheckRetryDelays(def.RetryDelayMin, def.RetryDelayMax)
 }
 
 // bindDropSchedule binds DROP SCHEDULE [IF EXISTS] <schedule> [CASCADE]. It

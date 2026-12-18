@@ -174,10 +174,10 @@ func TestFormOrAndFormNot(t *testing.T) {
 // CONSTRAINT, the constraint has the name that the DB gives.
 func TestTheNameOfAConstraintIsCheckedAndUnique(t *testing.T) {
 	tbl := items(t)
-	if got, err := constraintName(tbl, nil, "_name_key", "public.t"); err != nil || got != "_name_key" {
+	if got, err := constraintName(tableDef{tbl}, nil, "_name_key", "public.t"); err != nil || got != "_name_key" {
 		t.Errorf("constraintName with no name = %q, %v; want the given name", got, err)
 	}
-	if got, err := constraintName(tbl, &syntax.Ident{Name: "name_unique"}, "_name_key", "public.t"); err != nil || got != "name_unique" {
+	if got, err := constraintName(tableDef{tbl}, &syntax.Ident{Name: "name_unique"}, "_name_key", "public.t"); err != nil || got != "name_unique" {
 		t.Errorf("constraintName of a free name = %q, %v", got, err)
 	}
 	for name, want := range map[string]reasons.Error{
@@ -186,14 +186,14 @@ func TestTheNameOfAConstraintIsCheckedAndUnique(t *testing.T) {
 		"1digit": reasons.InvalidValue,
 		"_pkey":  reasons.InvalidValue,
 	} {
-		if _, err := constraintName(tbl, &syntax.Ident{Name: name}, "_x", "public.t"); reasonOf(err) != want {
+		if _, err := constraintName(tableDef{tbl}, &syntax.Ident{Name: name}, "_x", "public.t"); reasonOf(err) != want {
 			t.Errorf("constraintName(%q) = %v, want the reason %v", name, err, want)
 		}
 	}
 	if _, err := tbl.AddCheck("positive", catalog.Expression{SQL: "id > 0"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := constraintName(tbl, &syntax.Ident{Name: "positive"}, "_x", "public.t")
+	_, err := constraintName(tableDef{tbl}, &syntax.Ident{Name: "positive"}, "_x", "public.t")
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok || e.Reason() != reasons.ObjectAlreadyExists {
 		t.Fatalf("constraintName of the name of a constraint of the table = %v, want OBJECT_ALREADY_EXISTS", err)

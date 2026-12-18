@@ -2,7 +2,6 @@ package bind
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -35,20 +34,21 @@ func (c Check) Holds(row []types.Value, env *Env) (bool, error) {
 	return v.IsNull() || v.AsBool(), nil
 }
 
-// checkConstraints binds the CHECK constraints of the statement s, a step
-// of CREATE TABLE, into t, in the order of the statement. The condition of
-// each is a BOOL that reads the columns of the row alone, and the table
-// keeps its text. The name of each is the name of CONSTRAINT, or the name
-// that t gives from the columns that the condition reads, in the order of
-// the columns of t. The table has at most maxChecks CHECK constraints.
-func (b *binder) checkConstraints(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	short := s.Name.Name.Name
-	for _, c := range s.Constraints {
+// checkConstraints binds the CHECK constraints of constraints, the
+// constraints of a statement that creates or alters d, into d, in the order
+// of the statement. The condition of each is a BOOL that reads the columns
+// of the row alone, and d keeps its text. The name of each is the name of
+// CONSTRAINT, or the name that d gives from the columns that the condition
+// reads, in the order of the columns of d. full is the name of d with its
+// namespace. d has at most maxChecks CHECK constraints.
+func (b *binder) checkConstraints(d schemaDef, constraints []*syntax.Constraint, full string) error {
+	t := d.columns()
+	for _, c := range constraints {
 		if c.Kind != syntax.ConstraintCheck {
 			continue
 		}
 		reads := map[int]bool{}
-		if _, err := b.checkCondition(c.Check, Table{TableRef: catalog.TableRef{Def: t, Name: full}, Schema: strings.TrimSuffix(full, "."+short), Object: short, As: short}, reads); err != nil {
+		if _, err := b.checkCondition(c.Check, defRow(d, full), reads); err != nil {
 			return err
 		}
 		var names []string
@@ -57,7 +57,7 @@ func (b *binder) checkConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 				names = append(names, col.Name)
 			}
 		}
-		name, err := constraintName(t, c.Name, t.GiveConstraintName(names, "check"), full)
+		name, err := constraintName(d, c.Name, catalog.GiveConstraintName(names, "check", d.hasConstraint), full)
 		if err != nil {
 			return err
 		}
@@ -72,36 +72,50 @@ func (b *binder) checkConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 	return nil
 }
 
-// checkCondition checks the condition e of a CHECK constraint of the table
-// t, and returns it. It reads the columns of a row of t alone, and adds the
-// position of each column that it reads to reads when reads is not nil. The
-// table keeps its text, so it binds by the deterministic rule of a kept
+// checkCondition checks the condition e of a CHECK constraint of the row
+// w, and returns it. It reads the columns of w alone, and adds the position
+// of each column that it reads to reads when reads is not nil. The
+// definition keeps its text, so it binds by the deterministic rule of a kept
 // expression: it has no parameter and no subquery, and calls only the
 // functions whose values depend on their arguments alone.
-func (b *binder) checkCondition(e syntax.Expr, t Table, reads map[int]bool) (*Expr, error) {
-	cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", table: t.Def, deterministic: true}}
-	sc := tableScope(t, nil)
+func (b *binder) checkCondition(e syntax.Expr, w writeRow, reads map[int]bool) (*Expr, error) {
+	cb := &binder{catalog: b.catalog, scope: b.scope, rule: &exprRule{what: "the condition of a CHECK constraint", def: w.def, deterministic: true}}
+	sc := checkScope(w.def, w.full(), w.reads)
 	sc.level.reads = reads
 	return cb.condition(e, sc, "CHECK")
 }
 
-// rowChecks returns the CHECK constraints of the table t, which the
-// statement writes, with their conditions bound. The table keeps the text
-// of each condition, which bound when the constraint was made, so an error
+// checkScope returns the scope of the condition of a CHECK constraint of d,
+// whose name with its namespace is full: a row of d, whose columns the
+// condition names alone, or after the name of the object, with or without
+// its namespace. reads is as defRelation says.
+func checkScope(d schemaDef, full string, reads *ColumnSet) *scope {
+	schema, object := catalog.SplitName(full)
+	r := defRelation(d, schema, object, reads, false)
+	r.qualifiers = []qualifier{{name: object}, {schema: schema, name: object}}
+	s := newScope(nil)
+	s.put(r)
+	return s
+}
+
+// rowChecks returns the CHECK constraints of the row w, which the statement
+// writes, with their conditions bound. The definition keeps the text of
+// each condition, which bound when the constraint was made, so an error
 // here is a defect of the DB.
-func (b *binder) rowChecks(t Table) ([]Check, error) {
-	if len(t.Def.Checks) == 0 {
+func (b *binder) rowChecks(w writeRow) ([]Check, error) {
+	def := w.def.columns()
+	if len(def.Checks) == 0 {
 		return nil, nil
 	}
-	checks := make([]Check, len(t.Def.Checks))
-	for i, c := range t.Def.Checks {
+	checks := make([]Check, len(def.Checks))
+	for i, c := range def.Checks {
 		e, perr := syntax.ParseExpression(c.Condition.SQL)
 		if perr != nil {
-			return nil, fmt.Errorf("parse the condition of the CHECK constraint %q of the table %d: %s", c.Name, t.Def.ID, perr.Error())
+			return nil, fmt.Errorf("parse the condition of the CHECK constraint %q of the object %d: %s", c.Name, w.def.objectID(), perr.Error())
 		}
-		x, err := b.checkCondition(e, t, nil)
+		x, err := b.checkCondition(e, w, nil)
 		if err != nil {
-			return nil, fmt.Errorf("bind the condition of the CHECK constraint %q of the table %d: %s", c.Name, t.Def.ID, err.Error())
+			return nil, fmt.Errorf("bind the condition of the CHECK constraint %q of the object %d: %s", c.Name, w.def.objectID(), err.Error())
 		}
 		checks[i] = Check{Name: c.Name, Condition: x}
 	}

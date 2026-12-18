@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -114,29 +112,6 @@ func sameColumnSet(a, b []ColumnID) bool {
 	return true
 }
 
-// AddCheck adds a CHECK constraint with the name name and the condition
-// condition to t. The constraint gets the ID after t.MaxConstraintID. It
-// fails when t has given the highest ConstraintID. EncodeDescriptor checks
-// the name.
-func (t *Table) AddCheck(name string, condition Expression) (ConstraintID, error) {
-	id, err := t.nextConstraintID(name)
-	if err != nil {
-		return 0, err
-	}
-	t.Checks = append(t.Checks, Check{ID: id, Name: name, Condition: condition})
-	return id, nil
-}
-
-// nextConstraintID gives the constraint ID after t.MaxConstraintID to the
-// constraint name. It fails when t has given the highest ConstraintID.
-func (t *Table) nextConstraintID(name string) (ConstraintID, error) {
-	if t.MaxConstraintID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the constraint %q to the table %d: the table has given every constraint ID up to %d", name, t.ID, t.MaxConstraintID)
-	}
-	t.MaxConstraintID++
-	return t.MaxConstraintID, nil
-}
-
 // IndexOf returns the secondary index of t on column id. found is false when
 // t has no such index.
 func (t *Table) IndexOf(id ColumnID) (ix Index, found bool) {
@@ -155,32 +130,6 @@ func (t *Table) HasConstraint(name string) bool {
 	return t.PrimaryKey.Name == name ||
 		slices.ContainsFunc(t.Uniques, func(u Unique) bool { return u.Name == name }) ||
 		slices.ContainsFunc(t.Checks, func(c Check) bool { return c.Name == name })
-}
-
-// GiveConstraintName returns the name that t gives to a new constraint that
-// the statement does not name: "_", each name of columns followed by "_",
-// and then suffix, such as "_email_key" for the columns email and the
-// suffix "key". When t has a constraint with that name, the name gets the
-// lowest number from 1 up that makes it the name of no constraint of t,
-// such as "_email_key1". The names that begin with "_" are free for it,
-// because a statement does not give such a name to a constraint.
-func (t *Table) GiveConstraintName(columns []string, suffix string) string {
-	var b strings.Builder
-	b.WriteByte('_')
-	for _, c := range columns {
-		b.WriteString(c)
-		b.WriteByte('_')
-	}
-	b.WriteString(suffix)
-	name := b.String()
-	if !t.HasConstraint(name) {
-		return name
-	}
-	for n := 1; ; n++ {
-		if next := name + strconv.Itoa(n); !t.HasConstraint(next) {
-			return next
-		}
-	}
 }
 
 // Clone returns a copy of t whose columns, indexes, constraints, and links a

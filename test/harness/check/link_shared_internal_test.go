@@ -494,7 +494,7 @@ func TestTableShapeRefusesATypeThatNoColumnCanHave(t *testing.T) {
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		err = sh.Alter(p.Statement.(*syntax.AlterTable), alterOrigin, nil, nil)
+		err = sh.Alter(&p.Statement.(*syntax.AlterTable).SchemaAlteration, alterOrigin, nil, nil)
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 			t.Errorf("%s: the model gives %v, want INVALID_REQUEST", sql, err)
 		}

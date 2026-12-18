@@ -91,38 +91,58 @@ func notBuilt(s SystemViewSpec) SystemViewSpec {
 	return s
 }
 
-// SystemViewSpecOf returns the spec of the system view v. It is the one
-// table of how each view is read: the binder checks the modes against it,
-// and the Query over shards opens the shards that its Source names.
-func SystemViewSpecOf(v systemviews.View) SystemViewSpec {
-	switch v {
-	case systemviews.Schemas, systemviews.Types, systemviews.Tables,
-		systemviews.Columns, systemviews.Indexes, systemviews.Links, systemviews.Constraints,
-		systemviews.Streams, systemviews.Queues, systemviews.Consumers, systemviews.Schedules:
-		return metaOnly
-	case systemviews.Roles, systemviews.Grants, systemviews.Tokens, systemviews.TokenIssuers:
-		return notBuilt(metaOnly)
-	case systemviews.Server:
-		return nodeState
-	case systemviews.Settings, systemviews.Cluster, systemviews.Shards,
-		systemviews.StatementStats, systemviews.Queries:
-		return notBuilt(nodeState)
-	case systemviews.TableStats, systemviews.StreamStats, systemviews.QueueStats, systemviews.ConsumerStats, systemviews.ScheduleStats:
-		return totals
-	case systemviews.TableTenants, systemviews.StreamTenants, systemviews.QueueTenants, systemviews.ConsumerTenants:
-		return tenantRows
-	case systemviews.AutoIncrements:
-		s := dualPartitions
-		s.AllowReadOnlyTx = true
-		return s
-	case systemviews.Jobs:
-		return notBuilt(dualPartitions)
-	case systemviews.TenantFences:
-		return crossTenantOnly
-	case systemviews.Outbox:
-		s := crossTenantOnly
-		s.Source = SourceDualPartition
-		return s
-	}
-	return SystemViewSpec{}
+// systemViewSpecs is the one table of how each view is read: the binder
+// checks the modes against it, and the Query over shards opens the shards
+// that its Source names.
+var systemViewSpecs = systemviews.NewTable(systemviews.Cases[SystemViewSpec]{
+	Server:          nodeState,
+	Cluster:         notBuilt(nodeState),
+	Shards:          notBuilt(nodeState),
+	Settings:        notBuilt(nodeState),
+	Schemas:         metaOnly,
+	Types:           metaOnly,
+	Tables:          metaOnly,
+	TableStats:      totals,
+	TableTenants:    tenantRows,
+	TenantFences:    crossTenantOnly,
+	Columns:         metaOnly,
+	AutoIncrements:  withReadOnlyTx(dualPartitions),
+	Indexes:         metaOnly,
+	Links:           metaOnly,
+	Constraints:     metaOnly,
+	Streams:         metaOnly,
+	StreamStats:     totals,
+	StreamTenants:   tenantRows,
+	Queues:          metaOnly,
+	QueueStats:      totals,
+	QueueTenants:    tenantRows,
+	Consumers:       metaOnly,
+	ConsumerStats:   totals,
+	ConsumerTenants: tenantRows,
+	Outbox:          withSource(crossTenantOnly, SourceDualPartition),
+	Schedules:       metaOnly,
+	ScheduleStats:   totals,
+	Jobs:            notBuilt(dualPartitions),
+	Queries:         notBuilt(nodeState),
+	StatementStats:  notBuilt(nodeState),
+	Tokens:          notBuilt(metaOnly),
+	TokenIssuers:    notBuilt(metaOnly),
+	Roles:           notBuilt(metaOnly),
+	Grants:          notBuilt(metaOnly),
+})
+
+// withReadOnlyTx returns s for a view that a read-only transaction also
+// reads.
+func withReadOnlyTx(s SystemViewSpec) SystemViewSpec {
+	s.AllowReadOnlyTx = true
+	return s
 }
+
+// withSource returns s for a view that reads its rows from source.
+func withSource(s SystemViewSpec, source SystemViewSource) SystemViewSpec {
+	s.Source = source
+	return s
+}
+
+// SystemViewSpecOf returns the spec of the system view v.
+func SystemViewSpecOf(v systemviews.View) SystemViewSpec { return systemViewSpecs.Get(v) }

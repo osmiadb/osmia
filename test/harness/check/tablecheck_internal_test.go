@@ -19,7 +19,7 @@ import (
 // of AUTO_INCREMENT, until a range that an entry deletes holds the counter.
 func TestCheckNumbersReportsANumberThatACounterGivesTwice(t *testing.T) {
 	c := &TxChecker{given: map[string]map[string]logentry.LSN{}}
-	key, err := CounterKey(&catalog.Table{ID: 7, Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}, 0, "")
+	key, err := CounterKey(&catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestCheckAutoIncrementsReportsTheBreaks(t *testing.T) {
 // INSERT: the number of the first INSERT is above 10 and need not be above
 // 20, and the number of the second INSERT is above 20.
 func TestCheckRaisesChecksEachNumberAgainstTheRaisesBeforeIt(t *testing.T) {
-	tbl := &catalog.Table{ID: 7, Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}
+	tbl := &catalog.Table{ID: 7, ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "id", AutoIncrement: true}}}}
 	cat := sqlmodel.NewCatalog()
 	if err := cat.PutTable("t", tbl); err != nil {
 		t.Fatal(err)

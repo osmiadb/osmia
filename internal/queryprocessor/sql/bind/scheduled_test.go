@@ -52,11 +52,15 @@ func bindScheduled(t *testing.T, sql string, tn tenant.Key, query bool) (Stateme
 	}
 	ev := catalog.NewStream(40)
 	ev.Schema = catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {ID: 2, Name: "n", Type: types.Of(types.Int64)}},
-		MaxColumnID: 2, TenantColumn: 1, TenantType: typestest.TenantTypeID,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {ID: 2, Name: "n", Type: types.Of(types.Int64)}},
+			MaxColumnID:  2,
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+		},
 	}
 	gev := catalog.NewStream(41)
-	gev.Schema = catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "n", Type: types.Of(types.Int64)}}, MaxColumnID: 1}
+	gev.Schema = catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: []catalog.Column{{ID: 1, Name: "n", Type: types.Of(types.Int64)}}, MaxColumnID: 1}}
 	c := streamAndTable{s: ev, g: gev, t: items(t)}
 	b, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Scope: ScopeOf(tn), Query: query})
 	return b.Statement, err

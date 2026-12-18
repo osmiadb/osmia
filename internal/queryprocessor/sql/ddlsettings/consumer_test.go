@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -106,7 +107,7 @@ func TestConsumerTakesNoStartAtAndNoFilter(t *testing.T) {
 // the definition after the statement.
 func TestCheckRetryDelays(t *testing.T) {
 	for _, c := range []struct {
-		min, max int64
+		min, max ids.DurationMicros
 		ok       bool
 	}{{1_000, 1_000, true}, {1_000, 2_000, true}, {2_000, 1_000, false}} {
 		err := CheckRetryDelays(c.min, c.max)

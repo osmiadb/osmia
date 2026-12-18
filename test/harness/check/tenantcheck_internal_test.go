@@ -34,7 +34,7 @@ func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
 			{ID: 4, Name: "b", Type: typestest.Nullable(types.Of(types.Bool))},
 			{ID: 5, Name: "n", Type: types.Of(types.Int64)},
 		}
-		t := &catalog.Table{ID: 9, Columns: cols, MaxColumnID: 5, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{2}}}
+		t := &catalog.Table{ID: 9, ColumnSchema: catalog.ColumnSchema{Columns: cols, MaxColumnID: 5}, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{2}}}
 		if tenant {
 			t.TenantColumn, t.TenantType = 1, 900
 		} else {

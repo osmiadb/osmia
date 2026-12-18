@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -51,7 +52,7 @@ func rulesState(t *testing.T) *sqlmodel.State {
 	if err := ten.SetPrimaryKey("ten_pk", []catalog.ColumnID{tk}); err != nil {
 		t.Fatal(err)
 	}
-	ten.TenantColumn, ten.TenantType = g, catalog.ObjectID(sqlmodel.TenantType)
+	ten.TenantColumn, ten.TenantType = g, ids.TenantTypeID(sqlmodel.TenantType)
 	c := sqlmodel.NewCatalog()
 	for name, tbl := range map[string]*catalog.Table{"par": par, "w": w, "ten": ten} {
 		if err := c.PutTable(name, tbl); err != nil {

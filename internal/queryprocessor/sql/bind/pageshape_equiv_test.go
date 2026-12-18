@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -56,10 +57,13 @@ func newPageShapeCatalog(t testing.TB) pageShapeCatalog {
 
 	ev := catalog.NewStream(10)
 	worker := &catalog.Consumer{
-		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "ev",
+		ID:                   11,
+		Stream:               10,
+		StreamSchema:         "public",
+		StreamName:           "ev",
 		StartAt:              catalog.StartEarliest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		DeliveryPolicy:       catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 	}
 
 	return pageShapeCatalog{

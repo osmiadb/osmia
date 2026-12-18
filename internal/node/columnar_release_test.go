@@ -21,12 +21,14 @@ import (
 func TestASealOfTheReleaseBuildRunsNoDefectCode(t *testing.T) {
 	def := &catalog.Table{
 		ID: 31,
-		Columns: []catalog.Column{
-			{ID: 1, Name: "id", Type: types.Of(types.Int64)},
-			{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+		ColumnSchema: catalog.ColumnSchema{
+			Columns: []catalog.Column{
+				{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+				{ID: 2, Name: "v", Type: types.Of(types.Int64)},
+			},
+			MaxColumnID: 2,
 		},
-		PrimaryKey:  catalog.PrimaryKey{Name: "t_pkey", Columns: []catalog.ColumnID{1}},
-		MaxColumnID: 2,
+		PrimaryKey: catalog.PrimaryKey{Name: "t_pkey", Columns: []catalog.ColumnID{1}},
 	}
 	cols, pos := projected(def)
 	key, value, err := access.Prepare(catalog.TableRef{Def: def}).EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(2)}, 1)

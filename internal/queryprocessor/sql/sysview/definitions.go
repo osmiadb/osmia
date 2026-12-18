@@ -32,63 +32,44 @@ const (
 	checkType      = "CHECK"
 )
 
-// The object_type of the objects in the views of the definitions, in their
-// byte order.
-const (
-	queueObject  = "QUEUE"
-	streamObject = "STREAM"
-	tableObject  = "TABLE"
-)
-
 // definedObject is a table, a Stream, or a Queue, with what the views of
-// the columns, the links, and the constraints show of it. table is the
-// definition of a table, and nil for a Stream or a Queue, which have no
-// keys.
+// the columns, the links, and the constraints show of it: its definition,
+// and the columns, the CHECK constraints, and the LINKs of the table or of
+// the events.
 type definedObject struct {
-	id      catalog.ObjectID
-	columns []catalog.Column
-	links   []catalog.Link
-	checks  []catalog.Check
-	table   *catalog.Table
+	id   catalog.ObjectID
+	def  catalog.Descriptor
+	cols *catalog.ColumnSchema
 }
 
 // definedKinds are the kinds of the objects of the views of the columns,
-// the links, and the constraints, with their object_type, in the order of
-// their object_type.
-var definedKinds = []struct {
-	kind       catalog.ObjectKind
-	objectType string
-}{{catalog.KindQueue, queueObject}, {catalog.KindStream, streamObject}, {catalog.KindTable, tableObject}}
+// the links, and the constraints, in the byte order of their object_type.
+var definedKinds = []catalog.ObjectKind{catalog.KindQueue, catalog.KindStream, catalog.KindTable}
 
 // eachObject calls fn with the name of the namespace, the object_type, the
 // name, and the definition of each table, Stream, and Queue of the catalog
 // of c, by (schema_name, object_type, object_name). It reads the names of
 // each namespace once for each kind, so it holds no list of the objects.
 // The definition is shared, so fn does not change it.
-func eachObject(c *Context, fn func(schema, objectType, name string, o definedObject) error) error {
+func eachObject(c *Context, fn func(schema string, kind catalog.ObjectKind, name string, o definedObject) error) error {
 	return eachNamespace(c, func(schema string, ns catalog.ObjectID) error {
 		for _, k := range definedKinds {
 			err := c.names().Names(ns, func(name string, target catalog.NameTarget) error {
-				if target.Kind != k.kind {
+				if target.Kind != k {
 					return nil
 				}
 				d, found, err := c.Catalog.Descriptor(target.ID)
 				if err != nil {
 					return err
 				}
-				if !found || d.Object().Kind != k.kind {
-					return fmt.Errorf("the name of the %s %d names no definition of a %s", k.kind, target.ID, k.kind)
+				if !found || d.Object().Kind != k {
+					return fmt.Errorf("the name of the %s %d names no definition of a %s", k, target.ID, k)
 				}
-				var o definedObject
-				switch d := d.(type) {
-				case *catalog.Table:
-					o = definedObject{id: d.ID, columns: d.Columns, links: d.Links, checks: d.Checks, table: d}
-				case *catalog.Stream:
-					o = definedObject{id: d.ID, columns: d.Schema.Columns, links: d.Schema.Links, checks: d.Schema.Checks}
-				case *catalog.Queue:
-					o = definedObject{id: d.ID, columns: d.Schema.Columns, links: d.Schema.Links, checks: d.Schema.Checks}
+				cols, ok := catalog.ColumnSchemaOf(d)
+				if !ok {
+					return fmt.Errorf("the definition of the %s %d has no columns", k, target.ID)
 				}
-				return fn(schema, k.objectType, name, o)
+				return fn(schema, k, name, definedObject{id: target.ID, def: d, cols: cols})
 			})
 			if err != nil {
 				return err
@@ -290,11 +271,11 @@ func readTableTenants(c *Context, yield func(row systemviews.TableTenantsRow[typ
 // Queue, with its type as a statement writes it, and its expressions as
 // their SQL text.
 func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value]) error) error {
-	return eachObject(c, func(schema, objectType, name string, o definedObject) error {
-		for i, col := range o.columns {
+	return eachObject(c, func(schema string, kind catalog.ObjectKind, name string, o definedObject) error {
+		for i, col := range o.cols.Columns {
 			err := yield(systemviews.ColumnsRow[types.Value]{
 				SchemaName:      types.StringValue(schema),
-				ObjectType:      types.StringValue(objectType),
+				ObjectType:      types.StringValue(kind.ObjectType()),
 				ObjectName:      types.StringValue(name),
 				ColumnName:      types.StringValue(col.Name),
 				OrdinalPosition: types.Uint64Value(uint64(i + 1)),
@@ -340,7 +321,7 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 		for _, e := range entries {
 			err := yield(systemviews.IndexesRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
-				ObjectType:         types.StringValue(tableObject),
+				ObjectType:         types.StringValue(catalog.ObjectTable),
 				ObjectName:         types.StringValue(name),
 				ColumnName:         types.StringValue(e.col),
 				MultiValued:        types.BoolValue(e.ix.MultiValued(t)),
@@ -357,11 +338,11 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 // readLinks reads system.links: each declared link of each table, Stream,
 // and Queue, ordered by (schema_name, object_type, object_name, link_name).
 func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) error) error {
-	return eachObject(c, func(schema, objectType, name string, o definedObject) error {
-		if len(o.links) == 0 {
+	return eachObject(c, func(schema string, kind catalog.ObjectKind, name string, o definedObject) error {
+		if len(o.cols.Links) == 0 {
 			return nil
 		}
-		links := slices.Clone(o.links)
+		links := slices.Clone(o.cols.Links)
 		slices.SortFunc(links, func(a, b catalog.Link) int { return cmp.Compare(a.Name, b.Name) })
 		for _, l := range links {
 			cols, err := columnList(o, l.Columns)
@@ -374,7 +355,7 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 			}
 			err = yield(systemviews.LinksRow[types.Value]{
 				SchemaName:   types.StringValue(schema),
-				ObjectType:   types.StringValue(objectType),
+				ObjectType:   types.StringValue(kind.ObjectType()),
 				ObjectName:   types.StringValue(name),
 				LinkName:     types.StringValue(l.Name),
 				ColumnNames:  types.ArrayValue(cols),
@@ -407,7 +388,7 @@ func linkTargetColumns(c *Context, l catalog.Link) ([]types.Value, error) {
 	if !found {
 		return nil, fmt.Errorf("the link %q names the unique constraint %d, which the table %d does not have", l.Name, l.TargetUnique, l.TargetTable)
 	}
-	return columnList(definedObject{id: target.ID, columns: target.Columns}, key)
+	return columnList(definedObject{id: target.ID, def: target, cols: &target.ColumnSchema}, key)
 }
 
 // readConstraints reads system.constraints: the primary key, the unique
@@ -416,20 +397,20 @@ func linkTargetColumns(c *Context, l catalog.Link) ([]types.Value, error) {
 // of its columns in its order, and a CHECK constraint the SQL text of its
 // condition.
 func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types.Value]) error) error {
-	return eachObject(c, func(schema, objectType, name string, o definedObject) error {
-		row := func(constraint, kind string, columns []types.Value, check, version types.Value) error {
+	return eachObject(c, func(schema string, kind catalog.ObjectKind, name string, o definedObject) error {
+		row := func(constraint, constraintType string, columns []types.Value, check, version types.Value) error {
 			return yield(systemviews.ConstraintsRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
-				ObjectType:         types.StringValue(objectType),
+				ObjectType:         types.StringValue(kind.ObjectType()),
 				ObjectName:         types.StringValue(name),
 				ConstraintName:     types.StringValue(constraint),
-				ConstraintType:     types.StringValue(kind),
+				ConstraintType:     types.StringValue(constraintType),
 				ColumnNames:        types.ArrayValue(columns),
 				CheckExpr:          check,
 				KeyEncodingVersion: version,
 			})
 		}
-		if t := o.table; t != nil {
+		if t, isTable := o.def.(*catalog.Table); isTable {
 			pk, err := columnList(o, t.PrimaryKey.Columns)
 			if err != nil {
 				return err
@@ -447,7 +428,7 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 				}
 			}
 		}
-		for _, ch := range o.checks {
+		for _, ch := range o.cols.Checks {
 			if err := row(ch.Name, checkType, []types.Value{}, types.StringValue(ch.Condition.SQL), types.Null()); err != nil {
 				return err
 			}
@@ -460,7 +441,7 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 func columnList(o definedObject, ids []catalog.ColumnID) ([]types.Value, error) {
 	names := make([]types.Value, len(ids))
 	for i, id := range ids {
-		name, err := columnName(o.id, o.columns, id)
+		name, err := columnName(o.id, o.cols.Columns, id)
 		if err != nil {
 			return nil, err
 		}

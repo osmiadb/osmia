@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/consumerkey"
 	"github.com/osmiadb/osmia/internal/format/keyspace/streamkey"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -42,29 +43,39 @@ func eventCatalog(t *testing.T, s *state) *catalog.Queue {
 	audit := catalog.NewStream(31)
 	audit.HasMaxAge, audit.MaxAgeMicros = true, time.Hour.Microseconds()
 	audit.Schema = catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "note", Type: types.Of(types.String)}},
-		MaxColumnID: 1, MaxConstraintID: 1,
-		Checks: []catalog.Check{{ID: 1, Name: "short", Condition: catalog.Expression{SQL: "length(note) < 10"}}},
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:         []catalog.Column{{ID: 1, Name: "note", Type: types.Of(types.String)}},
+			MaxColumnID:     1,
+			MaxConstraintID: 1,
+			Checks:          []catalog.Check{{ID: 1, Name: "short", Condition: catalog.Expression{SQL: "length(note) < 10"}}},
+		},
 	}
 	s.object(t, catalog.PublicID, "audit", audit)
 
 	jobs := &catalog.Queue{
 		ID: 32,
 		Schema: catalog.EventSchema{
-			Columns: []catalog.Column{
-				{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))},
-				{ID: 2, Name: "n", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "1"}},
-				{ID: 3, Name: "d", Type: types.Of(types.Int64), Generated: &catalog.Expression{SQL: "n * 2"}},
+			ColumnSchema: catalog.ColumnSchema{
+				Columns: []catalog.Column{
+					{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))},
+					{ID: 2, Name: "n", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "1"}},
+					{ID: 3, Name: "d", Type: types.Of(types.Int64), Generated: &catalog.Expression{SQL: "n * 2"}},
+				},
+				MaxColumnID:     3,
+				MaxConstraintID: 1,
+				MaxLinkID:       1,
+				TenantColumn:    1,
+				TenantType:      typestest.TenantTypeID,
+				Checks:          []catalog.Check{{ID: 1, Name: "positive", Condition: catalog.Expression{SQL: "n > 0"}}},
+				Links:           []catalog.Link{{ID: 1, Name: "acct", Columns: []catalog.ColumnID{2}, TargetTable: accounts.ID, TargetSchema: "public", TargetName: "accounts"}},
 			},
-			MaxColumnID: 3, MaxConstraintID: 1, MaxLinkID: 1,
-			TenantColumn: 1, TenantType: typestest.TenantTypeID,
-			Checks: []catalog.Check{{ID: 1, Name: "positive", Condition: catalog.Expression{SQL: "n > 0"}}},
-			Links:  []catalog.Link{{ID: 1, Name: "acct", Columns: []catalog.ColumnID{2}, TargetTable: accounts.ID, TargetSchema: "public", TargetName: "accounts"}},
 		},
-		HasMaxSize: true, MaxSizeBytes: 2 << 20, HasMaxSizePerTenant: true, MaxSizePerTenantBytes: 1 << 20,
-		MaxInflightPerTenant: 4, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
-		HasDeadLetterMaxAge: true, DeadLetterMaxAge: 24 * time.Hour.Microseconds(),
+		HasMaxSize:            true,
+		MaxSizeBytes:          2 << 20,
+		HasMaxSizePerTenant:   true,
+		MaxSizePerTenantBytes: 1 << 20,
+		DeliveryPolicy:        catalog.DeliveryPolicy{AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxAge: opt.Some(ids.DurationMicrosOf(24 * time.Hour))},
+		TenantDeliveryLimits:  catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](4)},
 	}
 	s.object(t, catalog.PublicID, "jobs", jobs)
 	return jobs

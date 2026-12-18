@@ -131,10 +131,12 @@ func TestCheckTableLinkTypesChecksTheLinksOfStreamsAndQueues(t *testing.T) {
 	_, _ = parent.AddColumn("id", int64Type)
 	_ = parent.SetPrimaryKey("_pk", []catalog.ColumnID{1})
 	events := catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "note", Type: nullString}, {ID: 2, Name: "invoice_id", Type: nullInt64}},
-		MaxColumnID: 2,
-		MaxLinkID:   1,
-		Links:       []catalog.Link{{ID: 1, Name: "invoice", Columns: []catalog.ColumnID{2}, TargetTable: 10, TargetSchema: "public", TargetName: "invoices"}},
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:     []catalog.Column{{ID: 1, Name: "note", Type: nullString}, {ID: 2, Name: "invoice_id", Type: nullInt64}},
+			MaxColumnID: 2,
+			MaxLinkID:   1,
+			Links:       []catalog.Link{{ID: 1, Name: "invoice", Columns: []catalog.ColumnID{2}, TargetTable: 10, TargetSchema: "public", TargetName: "invoices"}},
+		},
 	}
 	stream := catalog.NewStream(20)
 	stream.Schema = events.Clone()
@@ -174,10 +176,12 @@ func TestCheckTableLinkTypesNamesTheLinkOfEventsByTheirNameAtTheEnd(t *testing.T
 	_, _ = parent.AddColumn("id", types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "invoice_id"}, int64Type))
 	_ = parent.SetPrimaryKey("_pk", []catalog.ColumnID{1})
 	events := catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "invoice_id", Type: int64Type}},
-		MaxColumnID: 1,
-		MaxLinkID:   1,
-		Links:       []catalog.Link{{ID: 1, Name: "invoice", Columns: []catalog.ColumnID{1}, TargetTable: 10, TargetSchema: "public", TargetName: "invoices"}},
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:     []catalog.Column{{ID: 1, Name: "invoice_id", Type: int64Type}},
+			MaxColumnID: 1,
+			MaxLinkID:   1,
+			Links:       []catalog.Link{{ID: 1, Name: "invoice", Columns: []catalog.ColumnID{1}, TargetTable: 10, TargetSchema: "public", TargetName: "invoices"}},
+		},
 	}
 	stream := catalog.NewStream(20)
 	stream.Schema = events.Clone()

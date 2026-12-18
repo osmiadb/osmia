@@ -56,14 +56,7 @@ func readQueues(c *Context, yield func(row systemviews.QueuesRow[types.Value]) e
 		if err != nil {
 			return err
 		}
-		v, err := deliverySettings{
-			id: q.ID, maxInflightPerTenant: q.MaxInflightPerTenant, maxInflight: q.MaxInflight,
-			ackWait: q.AckWaitMicros, retryDelayMin: q.RetryDelayMinMicros, retryDelayMax: q.RetryDelayMaxMicros,
-			maxDeliver: q.MaxDeliver, maxDefer: q.MaxDefer,
-			hasDeadLetterMaxAge: q.HasDeadLetterMaxAge, deadLetterMaxAge: q.DeadLetterMaxAge,
-			hasDeadLetterMaxSize: q.HasDeadLetterMaxSize, deadLetterMaxSize: q.DeadLetterMaxSize,
-			hasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
-		}.values()
+		v, err := deliveryValuesOf(q.ID, q.DeliveryPolicy, q.TenantDeliveryLimits)
 		if err != nil {
 			return err
 		}

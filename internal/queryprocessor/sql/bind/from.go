@@ -30,27 +30,7 @@ func (*Table) source() {}
 // tableRelation returns the relation of the table t. alias is the name that
 // AS gives, or nil.
 func tableRelation(t Table, alias *syntax.Ident) *relation {
-	r := &relation{
-		name:    t.Object,
-		columns: make([]Column, len(t.Def.Columns)),
-		reads:   t.Reads,
-		table:   t.Def,
-		schema:  t.Schema,
-		object:  t.Object,
-	}
-	for i, c := range t.Def.Columns {
-		r.columns[i] = Column{Name: c.Name, Type: c.Type}
-	}
-	if len(t.Def.Links) > 0 {
-		r.links = make(map[string]*catalog.Link, len(t.Def.Links))
-		for i := range t.Def.Links {
-			r.links[t.Def.Links[i].Name] = &t.Def.Links[i]
-		}
-	}
-	if t.EveryTenant() {
-		pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
-		r.tenant = pos + 1
-	}
+	r := defRelation(tableDef{t.Def}, t.Schema, t.Object, t.Reads, t.EveryTenant())
 	if alias != nil {
 		r.name = alias.Name
 		r.qualifiers = []qualifier{{name: alias.Name}}

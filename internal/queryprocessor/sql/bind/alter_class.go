@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -29,7 +28,7 @@ const (
 // statement adds and on the type that it gives. The binder of those actions
 // checks the class. ADD LINK ... ENFORCED checks the rows, and a default ADD
 // LINK checks none.
-func actionClass(s *syntax.AlterTable) (alterClass, bool) {
+func actionClass(s *syntax.SchemaAlteration) (alterClass, bool) {
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn, syntax.AlterSetDataType:
@@ -55,28 +54,29 @@ func actionClass(s *syntax.AlterTable) (alterClass, bool) {
 // It reads whether the table existed from the snapshot of the transaction,
 // which the transaction does not read, only when the class or START JOB
 // needs it.
-func (b *binder) checkAlterClass(s *syntax.AlterTable, a *AlterTable, class alterClass) error {
+func (b *binder) checkAlterClass(s *syntax.SchemaAlteration, a *alteration, class alterClass) error {
 	what := "ALTER TABLE ... " + s.Action.String()
 	if class == immediate && !b.job {
 		return nil
 	}
 	if class == immediate {
 		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s changes the definition alone and runs in no job; send it without START JOB with ExecuteCatalogTx", what, a.Full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s changes the definition alone and runs in no job; send it without START JOB with ExecuteCatalogTx", what, a.full))
 	}
-	_, existed, err := b.catalog.Snapshot.Descriptor(a.Old.ID)
+	_, existed, err := b.catalog.Snapshot.Descriptor(a.old.objectID())
 	if err != nil {
 		return err
 	}
-	switch _, word := a.object(); {
+	_, isTable := a.def.table()
+	switch _, word := a.objectType(); {
 	case !existed:
 		return nil
-	case a.kind == catalog.KindStream || a.kind == catalog.KindQueue:
+	case !isTable:
 		//msgcheck:allow the message holds the words of an action and the name of an object, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER %s ... %s of the %s %s would process the events that it keeps, and the events of a %s do not change; only a %s that the same transaction created takes it", strings.ToUpper(word), s.Action, word, a.Full, word, word))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER %s ... %s of the %s %s would process the events that it keeps, and the events of a %s do not change; only a %s that the same transaction created takes it", strings.ToUpper(word), s.Action, word, a.full, word, word))
 	case !b.job:
 		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s processes the rows of the table in a job; send it as START JOB ALTER TABLE with StartJob", what, a.Full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s processes the rows of the table in a job; send it as START JOB ALTER TABLE with StartJob", what, a.full))
 	}
 	return notBuilt("this server does not run the job of START JOB " + what)
 }

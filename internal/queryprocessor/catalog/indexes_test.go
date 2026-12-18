@@ -189,12 +189,12 @@ func TestATableGivesNamesToItsConstraints(t *testing.T) {
 		{[]string{"balance"}, "check", "_balance_check"},
 		{nil, "check", "_check"},
 	} {
-		if got := tbl.GiveConstraintName(c.columns, c.suffix); got != c.want {
+		if got := GiveConstraintName(c.columns, c.suffix, tbl.HasConstraint); got != c.want {
 			t.Errorf("GiveConstraintName(%q, %q) = %q, want %q", c.columns, c.suffix, got, c.want)
 		}
 	}
 	for _, want := range []string{"_owner_key", "_owner_key1", "_owner_key2"} {
-		got := tbl.GiveConstraintName([]string{"owner"}, "key")
+		got := GiveConstraintName([]string{"owner"}, "key", tbl.HasConstraint)
 		if got != want {
 			t.Fatalf("GiveConstraintName with the constraints %v = %q, want %q", tbl.Uniques, got, want)
 		}

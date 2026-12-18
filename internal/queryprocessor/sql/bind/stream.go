@@ -89,11 +89,10 @@ type TruncateStream struct {
 type Emit struct {
 	Nested
 	Stream Stream
-	// Table is the events of Stream as a table without a primary key, which
-	// EventTable gives, with its CHECK constraints: the DEFAULTs, the
-	// generated columns, and the checks of the values of an event take the
-	// rules of a row of a table.
-	Table Table
+	// Checks are the CHECK constraints of the events of Stream: the
+	// DEFAULTs, the generated columns, and the checks of the values of an
+	// event take the rules of a row of a table.
+	Checks []Check
 	// Targets holds the position in the columns of the events of each
 	// column that the statement writes, with the tenant column at the end
 	// when FillsTenant is set.
@@ -242,8 +241,11 @@ func (b *binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds .
 	if err != nil {
 		return Stream{}, err
 	}
-	events := EventSchemaOf(d)
-	if !found || events == nil {
+	if !found {
+		return Stream{}, fmt.Errorf("the name of the object %d names no definition", target.ID)
+	}
+	events, ok := catalog.EventsOf(d)
+	if !ok {
 		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
 	}
 	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full, Every: b.cross}
@@ -387,7 +389,7 @@ func (b *binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 		return nothingOr(n, err)
 	}
 	def := catalog.NewStream(0)
-	if def.Schema, err = b.eventSchema(&s.EventDef, s.Name, n.full, catalog.KindStream); err != nil {
+	if def.Schema, err = b.eventSchema(&s.EventDef, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
 	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
@@ -554,11 +556,10 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		return nil, err
 	}
 	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil, OnRowErrorSkip: s.OnRowErrorSkip, Async: s.Async}
-	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name}, Scoped: b.scope.HasTenant, Schema: st.Schema, Object: st.Object, As: st.Object, Reads: st.Reads}
-	if t.Checks, err = b.rowChecks(t); err != nil {
+	t := eventRow(st)
+	if out.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}
-	out.Table = t
 	targets, err := insertColumns(s.Columns, t)
 	if err != nil {
 		return nil, err
@@ -570,7 +571,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		}
 	}
 	if s.Columns == nil {
-		if err := checkOmittable(t, st); err != nil {
+		if err := checkOmittable(st); err != nil {
 			return nil, err
 		}
 	}
@@ -636,20 +637,23 @@ func (b *binder) asyncTarget(name *syntax.ObjectName, notFoundType string, kinds
 	if err != nil {
 		return Stream{}, err
 	}
-	events := EventSchemaOf(d)
-	if !found || events == nil {
+	if !found {
+		return Stream{}, fmt.Errorf("the name of the object %d names no definition", target.ID)
+	}
+	events, ok := catalog.EventsOf(d)
+	if !ok {
 		return Stream{}, fmt.Errorf("the name of the object %d names no definition of a stream or a queue", target.ID)
 	}
 	ref := catalog.StreamRef{Kind: target.Kind, ID: target.ID, Events: events, Name: full}
 	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(len(events.Columns))}, nil
 }
 
-// checkOmittable fails with INVALID_REQUEST when the events of the table t
-// of the target s have a column that an EMIT without (<column>, ...) cannot
-// leave out: a column that is not generated, is not the column of TENANT
-// KEY, does not allow NULL, and has no DEFAULT.
-func checkOmittable(t Table, s Stream) error {
-	for _, c := range t.Def.Columns {
+// checkOmittable fails with INVALID_REQUEST when the events of the target
+// s have a column that an EMIT without (<column>, ...) cannot leave out: a
+// column that is not generated, is not the column of TENANT KEY, does not
+// allow NULL, and has no DEFAULT.
+func checkOmittable(s Stream) error {
+	for _, c := range s.Events.Columns {
 		if c.Generated != nil || c.Default != nil || c.Type.Nullable() || (s.Events.HasTenant() && c.ID == s.Events.TenantColumn) {
 			continue
 		}
@@ -687,11 +691,11 @@ func emitParts(s *syntax.Emit, out *Emit) ([]syntax.Expr, []types.Type) {
 }
 
 // emitRows binds the rows of the EMIT s without FROM into the columns
-// targets of the table t: one row for each tuple of VALUES, or one row
+// targets of the event t: one row for each tuple of VALUES, or one row
 // without VALUES, each with the values of the tuple and then the parts
 // parts of the event, which take the types partTargets. With two or more
 // tuples, an error of a tuple names it by rowIndex.
-func (b *binder) emitRows(s *syntax.Emit, t Table, targets []int, parts []syntax.Expr, partTargets []types.Type) ([][]*Expr, error) {
+func (b *binder) emitRows(s *syntax.Emit, t writeRow, targets []int, parts []syntax.Expr, partTargets []types.Type) ([][]*Expr, error) {
 	tail := make([]*Expr, len(parts))
 	for i, e := range parts {
 		x, err := b.emitPart(e, &scope{}, partTargets[i])
@@ -751,16 +755,16 @@ func checkPartType(e syntax.Expr, typ, target types.Type) error {
 
 // emitQuery binds the query of the EMIT s with FROM: its items are the
 // values of the tuple of VALUES, written to the columns targets of the
-// table t, and then the parts parts of the event, which take the types
+// event t, and then the parts parts of the event, which take the types
 // partTargets. A query with no item gets the item 1, which no event reads.
 // It also reports whether the query is row-indexed, as bindRowQuery does.
-func (b *binder) emitQuery(s *syntax.Emit, t Table, targets []int, parts []syntax.Expr, partTargets []types.Type) (*Query, bool, error) {
+func (b *binder) emitQuery(s *syntax.Emit, t writeRow, targets []int, parts []syntax.Expr, partTargets []types.Type) (*Query, bool, error) {
 	var items []*syntax.SelectItem
 	var want []types.Type
 	if len(s.Values) == 1 {
 		for i, e := range s.Values[0] {
 			items = append(items, &syntax.SelectItem{At: e.Pos(), Expr: e})
-			want = append(want, t.Def.Columns[targets[i]].Type)
+			want = append(want, t.cols[targets[i]].Type)
 		}
 	}
 	for i, e := range parts {
@@ -786,7 +790,7 @@ func (b *binder) emitQuery(s *syntax.Emit, t Table, targets []int, parts []synta
 		n = len(targets)
 	}
 	for i := range n {
-		if col := t.Def.Columns[targets[i]]; !col.Type.Accepts(out.Columns[i].Type) {
+		if col := t.cols[targets[i]]; !col.Type.Accepts(out.Columns[i].Type) {
 			return nil, false, mismatch(items[i].At, fmt.Sprintf("the expression has the type %s, and the column %s has the type %s", out.Columns[i].Type, col.Name, col.Type))
 		}
 	}

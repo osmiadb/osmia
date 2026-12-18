@@ -130,11 +130,11 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			clk, hooked := hookedClock()
 			n, ex := steppedNode(t, hooked)
 			def := consumerDef()
-			stream, id := deliveryConsumer(t, n, def.AckWaitMicros, def.MaxDeliver, 1)
+			stream, id := deliveryConsumer(t, n, def.AckWait, def.MaxDeliver, 1)
 			deliverOne(t, n, stream, id)
-			advance(t, clk, time.Duration(def.AckWaitMicros)*time.Microsecond)
+			advance(t, clk, time.Duration(def.AckWait)*time.Microsecond)
 			boundedQuiet(t, ex)
-			advance(t, clk, time.Duration(def.RetryDelayMaxMicros)*time.Microsecond)
+			advance(t, clk, time.Duration(def.RetryDelayMax)*time.Microsecond)
 			boundedQuiet(t, ex)
 			v, err := n.global.machine.Views().View()
 			if err != nil {
@@ -188,21 +188,21 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			const consumers = 20
 			def := testStream()
 			def.ID = createStream(t, n, "jobs", *def)
-			var ids []uint64
+			var consumerIDs []uint64
 			for i := range consumers {
 				c := consumerDef()
-				c.AckWaitMicros, c.MaxDeliver = 1_000_000+int64(i)*50_000, 1
-				ids = append(ids, uint64(createConsumer(t, n, "w"+string(rune('a'+i)), def, "jobs", c)))
+				c.AckWait, c.MaxDeliver = ids.DurationMicros(1_000_000+i*50_000), 1
+				consumerIDs = append(consumerIDs, uint64(createConsumer(t, n, "w"+string(rune('a'+i)), def, "jobs", c)))
 			}
 			emitEvents(t, n, def.ID, *def, "", 1)
-			for _, id := range ids {
+			for _, id := range consumerIDs {
 				deliverOne(t, n, def.ID, id)
 			}
 			ex.RunUntilQuiet()
 			advance(t, clk, time.Second)
 			hooked.afterRead(func() { advance(t, clk, 2*time.Second) })
 			boundedQuiet(t, ex)
-			for _, id := range ids {
+			for _, id := range consumerIDs {
 				if got := deadLetters(t, n, id); got != 1 {
 					t.Errorf("the DLQ of the Consumer %d has %d events, want 1", id, got)
 				}
@@ -339,12 +339,12 @@ func boundedQuiet(t *testing.T, ex *background.Executor) int {
 // deliveryConsumer creates the Stream "jobs", and the Consumer "w" on it
 // with the ack_wait and the max_deliver, and emits the events to the
 // Stream on the Global Shard. It returns the IDs of the Stream and the Consumer.
-func deliveryConsumer(t *testing.T, n *Node, ackWaitMicros int64, maxDeliver uint64, events int) (catalog.ObjectID, uint64) {
+func deliveryConsumer(t *testing.T, n *Node, ackWaitMicros ids.DurationMicros, maxDeliver uint64, events int) (catalog.ObjectID, uint64) {
 	t.Helper()
 	def := testStream()
 	def.ID = createStream(t, n, "jobs", *def)
 	c := consumerDef()
-	c.AckWaitMicros, c.MaxDeliver = ackWaitMicros, maxDeliver
+	c.AckWait, c.MaxDeliver = ackWaitMicros, maxDeliver
 	id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 	emitEvents(t, n, def.ID, *def, "", events)
 	return def.ID, id
@@ -436,7 +436,7 @@ func TestARequestOfAConsumerCommitsAtASnapshotBeforeTheTerm(t *testing.T) {
 			}
 		})
 		n := reopenedNode(t, Options{Clock: hooked, Executor: ex})
-		stream, id := deliveryConsumer(t, n, consumerDef().AckWaitMicros, consumerDef().MaxDeliver, 2)
+		stream, id := deliveryConsumer(t, n, consumerDef().AckWait, consumerDef().MaxDeliver, 2)
 		var reads []commitrequest.Range
 		hook := func(_ *shardUnit, req *commitrequest.Request) { req.Snapshot, req.Reads = 0, reads }
 		n.beforeConsumerCommit.Store(&hook)

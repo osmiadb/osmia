@@ -19,6 +19,20 @@
 // The package internal/format/keyspace builds and reads the keys. Its code is
 // generated from the definition file of the kinds of keys.
 //
+// # The parts that definitions share
+//
+// A Descriptor is one of a closed set of types, and MatchDescriptor takes a
+// case for each. A table and the events of a Stream or a Queue embed one
+// ColumnSchema: their columns, CHECK constraints, LINKs, and TENANT KEY. A
+// Consumer, a Queue, and a Schedule embed one DeliveryPolicy, and only a
+// Consumer and a Queue embed TenantDeliveryLimits, so a Schedule has no
+// limit for one tenant. A setting that a definition does not have holds no
+// value; its message holds the zero value, and a message that holds a value
+// of a setting that it marks as missing does not decode. A CommitStamp at
+// the commit is only in a definition that a transaction writes: the commit
+// writes the definition with its commit time, and no committed definition
+// has one.
+//
 // # What a statement resolves
 //
 // The package also holds what the compiler of a statement resolves from the

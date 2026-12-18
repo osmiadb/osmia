@@ -347,7 +347,7 @@ func (p *Processor) setPausedOnce(ctx context.Context, t pauseTarget, seen logen
 			default:
 				s.Paused, s.PausedAtMicros = false, 0
 				if !keepAnchor {
-					s.AnchorMicros = at
+					s.Anchor = catalog.StampAt(ids.EpochMicros(at))
 				}
 			}
 			return s

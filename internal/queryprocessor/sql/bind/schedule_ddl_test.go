@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
@@ -18,10 +20,14 @@ func newSchedulesCatalog() schedulesCatalog {
 	return schedulesCatalog{
 		"jobs": catalog.NewStream(2),
 		"nightly": &catalog.Schedule{
-			ID: 3, Cron: "0 2 * * *", TimeZone: "Asia/Tokyo", MaxSizeBytes: 64 << 20,
-			MaxInflight: 1, AckWaitMicros: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: 5_000_000, RetryDelayMaxMicros: 60_000_000,
-			Paused: true, PausedAtMicros: 20, AnchorMicros: 10,
+			ID:             3,
+			Cron:           "0 2 * * *",
+			TimeZone:       "Asia/Tokyo",
+			MaxSizeBytes:   64 << 20,
+			Paused:         true,
+			PausedAtMicros: 20,
+			Anchor:         catalog.StampAt(ids.EpochMicros(10)),
+			DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 300_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 60_000_000},
 		},
 	}
 }
@@ -56,10 +62,10 @@ func TestCreateScheduleBindsItsSettings(t *testing.T) {
 	}
 	got := s.(*CreateSchedule)
 	want := &catalog.Schedule{
-		Cron: "0 9 * * *", TimeZone: "Asia/Tokyo", MaxSizeBytes: 64 << 20,
-		MaxInflight: 1, AckWaitMicros: 120_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault,
-		RetryDelayMinMicros: 5_000_000, RetryDelayMaxMicros: 300_000_000,
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+		Cron:           "0 9 * * *",
+		TimeZone:       "Asia/Tokyo",
+		MaxSizeBytes:   64 << 20,
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](1), AckWait: 120_000_000, MaxDeliver: 5, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 5_000_000, RetryDelayMax: 300_000_000, DeadLetterMaxSize: opt.Some[uint64](1 << 20)},
 	}
 	if got.Namespace != catalog.PublicID || got.Name != "billing_report" || got.Full != "public.billing_report" || *got.Def != *want {
 		t.Errorf("bind = %+v with %+v, want public.billing_report with %+v", got, got.Def, want)
@@ -113,11 +119,11 @@ func TestAlterScheduleChangesTheSettingsThatItWrites(t *testing.T) {
 	}
 	got := s.(*AlterSchedule)
 	want := *c["nightly"].(*catalog.Schedule)
-	want.Cron, want.MaxInflight = "0 3 * * *", 4
+	want.Cron, want.MaxInflight = "0 3 * * *", opt.Some[uint64](4)
 	if got.Full != "public.nightly" || *got.Def != want {
 		t.Errorf("bind = %+v with %+v, want public.nightly with %+v", got, got.Def, want)
 	}
-	if c["nightly"].(*catalog.Schedule).MaxInflight != 1 {
+	if c["nightly"].(*catalog.Schedule).MaxInflight != opt.Some[uint64](1) {
 		t.Error("ALTER SCHEDULE changed the definition in the catalog")
 	}
 	_, err = bindIn(t, "ALTER SCHEDULE nightly SET (retry_delay_min = '2 minutes')", c, c)

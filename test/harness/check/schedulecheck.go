@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -133,13 +134,7 @@ func TickTag(id string) string { return "<the tick " + id + ">" }
 // scheduleQueue returns the definition of a Queue without TENANT KEY and
 // without columns that delivers the ticks of the Schedule d as d does.
 func scheduleQueue(d *catalog.Schedule) *catalog.Queue {
-	return &catalog.Queue{
-		ID: d.ID, HasMaxSize: true, MaxSizeBytes: d.MaxSizeBytes, MaxInflight: d.MaxInflight,
-		AckWaitMicros: d.AckWaitMicros, MaxDeliver: d.MaxDeliver, MaxDefer: d.MaxDefer,
-		RetryDelayMinMicros: d.RetryDelayMinMicros, RetryDelayMaxMicros: d.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge: d.HasDeadLetterMaxAge, DeadLetterMaxAge: d.DeadLetterMaxAge,
-		HasDeadLetterMaxSize: d.HasDeadLetterMaxSize, DeadLetterMaxSize: d.DeadLetterMaxSize,
-	}
+	return &catalog.Queue{ID: d.ID, HasMaxSize: true, MaxSizeBytes: d.MaxSizeBytes, DeliveryPolicy: d.DeliveryPolicy}
 }
 
 // isCronTick reports whether ce is a tick that the automatic firing of a
@@ -218,18 +213,18 @@ func scheduleSettings(d *catalog.Schedule, settings []*syntax.Setting) error {
 			iv, err = timeval.ParseInterval(text)
 			switch name {
 			case "ack_wait":
-				d.AckWaitMicros = iv.Micros()
+				d.AckWait = ids.DurationMicros(iv.Micros())
 			case "retry_delay_min":
-				d.RetryDelayMinMicros = iv.Micros()
+				d.RetryDelayMin = ids.DurationMicros(iv.Micros())
 			default:
-				d.RetryDelayMaxMicros = iv.Micros()
+				d.RetryDelayMax = ids.DurationMicros(iv.Micros())
 			}
 		case "max_inflight", "max_deliver", "max_defer":
 			var n uint64
 			n, err = strconv.ParseUint(text, 10, 64)
 			switch name {
 			case "max_inflight":
-				d.MaxInflight = n
+				d.MaxInflight = opt.Some(n)
 			case "max_deliver":
 				d.MaxDeliver = n
 			default:
@@ -266,8 +261,11 @@ func sizeOfText(text string) (uint64, error) {
 // settings other than cron gives the Schedule id.
 func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
 	return &catalog.Schedule{
-		ID: id, TimeZone: "UTC", MaxSizeBytes: 64 << 20, MaxInflight: 1, AckWaitMicros: (5 * time.Minute).Microseconds(),
-		MaxDeliver: 5, MaxDefer: 100, RetryDelayMinMicros: (5 * time.Second).Microseconds(), RetryDelayMaxMicros: (5 * time.Minute).Microseconds(),
+		ID: id, TimeZone: "UTC", MaxSizeBytes: 64 << 20,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: opt.Some[uint64](1), AckWait: micros(5 * time.Minute), MaxDeliver: 5, MaxDefer: 100,
+			RetryDelayMin: micros(5 * time.Second), RetryDelayMax: micros(5 * time.Minute),
+		},
 	}
 }
 
@@ -280,7 +278,7 @@ func defaultSchedule(id catalog.ObjectID) *catalog.Schedule {
 // or time_zone, and a DROP SCHEDULE deletes the definition. It returns
 // whether the batch creates a Schedule, which writes the id_counter.
 func (c *TxChecker) checkScheduleDefs(lsn logentry.LSN, b *batchRun, ch *entryChanges, stmts []syntax.Statement, add func(invariant, format string, args ...any)) (created bool, err error) {
-	at := c.leaderTime[lsn].UnixMicro()
+	at := ids.EpochMicrosOf(c.leaderTime[lsn])
 	explained := map[catalog.ObjectID]bool{}
 	names := map[string]bool{}
 	for _, s := range stmts {
@@ -298,7 +296,7 @@ func (c *TxChecker) checkScheduleDefs(lsn logentry.LSN, b *batchRun, ch *entryCh
 			}
 			explained[id] = true
 			want := defaultSchedule(id)
-			want.AnchorMicros = at
+			want.Anchor = catalog.StampAt(at)
 			if err := scheduleSettings(want, s.Settings); err != nil {
 				return false, err
 			}
@@ -318,7 +316,7 @@ func (c *TxChecker) checkScheduleDefs(lsn logentry.LSN, b *batchRun, ch *entryCh
 				return false, err
 			}
 			if want.Cron != old.Cron || want.TimeZone != old.TimeZone {
-				want.AnchorMicros = at
+				want.Anchor = catalog.StampAt(at)
 			}
 			if got := ch.schedules[id]; got == nil || *got != want {
 				add("TX-2", "writes the definition %+v of the Schedule %s, and its ALTER SCHEDULE gives %+v", got, name, want)
@@ -447,7 +445,7 @@ func skipped(st streamkey.ScheduleState) uint64 {
 // checks of the Schedules says.
 func (c *TxChecker) applySchedules(lsn logentry.LSN, i int, ch *entryChanges) error {
 	sc := c.schedules
-	at := c.leaderTime[lsn].UnixMicro()
+	at := ids.EpochMicrosOf(c.leaderTime[lsn])
 	switch c.shardOf[lsn] {
 	case shardmap.MetaID:
 		for name, id := range ch.scheduleNames {

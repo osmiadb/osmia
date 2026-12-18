@@ -873,14 +873,7 @@ func newConsumerChecker() *consumerChecker {
 // queueAsConsumer returns the definition of the deliveries of the Queue q,
 // as the definition of a Consumer of the Queue with its ID.
 func queueAsConsumer(q *catalog.Queue) *catalog.Consumer {
-	return &catalog.Consumer{
-		ID: q.ID, Stream: q.ID, MaxInflightPerTenant: q.MaxInflightPerTenant, MaxInflight: q.MaxInflight,
-		AckWaitMicros: q.AckWaitMicros, MaxDeliver: q.MaxDeliver, MaxDefer: q.MaxDefer,
-		RetryDelayMinMicros: q.RetryDelayMinMicros, RetryDelayMaxMicros: q.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: q.DeadLetterMaxAge,
-		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
-		HasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, DeadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
-	}
+	return &catalog.Consumer{ID: q.ID, Stream: q.ID, DeliveryPolicy: q.DeliveryPolicy, TenantDeliveryLimits: q.TenantDeliveryLimits}
 }
 
 // shard returns the state of the Consumers on the shard id.
@@ -1634,7 +1627,11 @@ func (c *TxChecker) consumerMove(lsn logentry.LSN, i int, shard ids.ShardID, g c
 		}
 		cc.deadLeft[ev] = lsn
 		d := cc.def(ev.consumer)
-		aged := d != nil && d.HasDeadLetterMaxAge && int64(now-b.val.deadAt) >= d.DeadLetterMaxAge
+		maxAge, hasAge := ids.DurationMicros(0), false
+		if d != nil {
+			maxAge, hasAge = d.DeadLetterMaxAge.Get()
+		}
+		aged := hasAge && ids.DurationMicros(now-b.val.deadAt) >= maxAge
 		switch {
 		case ranged && !cc.shards[shard].hasStats(g):
 			// A deletion of the state of its tenant.
@@ -1713,8 +1710,8 @@ func (c *TxChecker) checkBackoff(lsn logentry.LSN, ev cevent, f consumerkey.Cons
 	if d == nil || f.State != consumerkey.StateRetryWaiting {
 		return
 	}
-	if wait := f.DueAt - now; wait < ids.EpochMicros(d.RetryDelayMinMicros) || wait > ids.EpochMicros(d.RetryDelayMaxMicros) {
-		c.add("EV-2", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s, whose ack_wait passed, and the event waits %d microseconds for its redelivery, out of retry_delay_min %d and retry_delay_max %d", lsn, c.eventTagOf(ev.id), cc.consumerName(ev.consumer), wait, d.RetryDelayMinMicros, d.RetryDelayMaxMicros)
+	if wait := f.DueAt - now; wait < ids.EpochMicros(d.RetryDelayMin) || wait > ids.EpochMicros(d.RetryDelayMax) {
+		c.add("EV-2", "the committed entry at LSN %d ends the delivery of the event %s to the Consumer %s, whose ack_wait passed, and the event waits %d microseconds for its redelivery, out of retry_delay_min %d and retry_delay_max %d", lsn, c.eventTagOf(ev.id), cc.consumerName(ev.consumer), wait, d.RetryDelayMin, d.RetryDelayMax)
 		return
 	}
 	cc.scenes[SceneBackoffAfterExpiry]++
@@ -2288,13 +2285,17 @@ func (c *TxChecker) checkFirstDeliveries(lsn logentry.LSN, shard ids.ShardID, g 
 		}
 	}
 	if !g.tenant.HasTenant() {
-		if d := cc.def(g.consumer); d != nil && d.MaxInflight > 0 && uint64(len(st.inflight)) > d.MaxInflight {
-			c.add("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events in process, more than its max_inflight of %d", lsn, describeGroupTenant(g), name, len(st.inflight), d.MaxInflight)
+		if d := cc.def(g.consumer); d != nil {
+			if limit, ok := d.MaxInflight.Get(); ok && uint64(len(st.inflight)) > limit {
+				c.add("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events in process, more than its max_inflight of %d", lsn, describeGroupTenant(g), name, len(st.inflight), limit)
+			}
 		}
 		return
 	}
-	if d := cc.def(g.consumer); d != nil && uint64(len(st.inflight)) > d.MaxInflightPerTenant {
-		c.add("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events of the tenant in process, more than its max_inflight_per_tenant of %d", lsn, describeGroupTenant(g), name, len(st.inflight), d.MaxInflightPerTenant)
+	if d := cc.def(g.consumer); d != nil {
+		if limit, _ := d.MaxInflightPerTenant.Get(); uint64(len(st.inflight)) > limit {
+			c.add("EV-7", "after the committed entry at LSN %d, which delivers an event %s first, the Consumer %s has %d events of the tenant in process, more than its max_inflight_per_tenant of %d", lsn, describeGroupTenant(g), name, len(st.inflight), limit)
+		}
 	}
 }
 
@@ -2317,8 +2318,12 @@ func (h dlqHeld) add(g cgroup, n uint64) {
 // events of the DLQ.
 func (c *TxChecker) dlqOver(g cgroup, held dlqHeld) bool {
 	d := c.consumers.def(g.consumer)
-	return d != nil && (d.HasDeadLetterMaxSize && held.shard[g.consumer] > d.DeadLetterMaxSize ||
-		d.HasDeadLetterMaxSizePerTenant && held.tenant[g] > d.DeadLetterMaxSizePerTenant)
+	if d == nil {
+		return false
+	}
+	size, hasSize := d.DeadLetterMaxSize.Get()
+	perTenant, hasPerTenant := d.DeadLetterMaxSizePerTenant.Get()
+	return hasSize && held.shard[g.consumer] > size || hasPerTenant && held.tenant[g] > perTenant
 }
 
 // heldOutOfDLQ reports whether the event of v, which waits or is in
@@ -2428,12 +2433,12 @@ func (c *TxChecker) checkDLQSizes(lsn logentry.LSN, shard ids.ShardID, touched m
 			// the steps of the expiry of the Consumer bring each tenant
 			// within the limit. A tenant with no event in the DLQ has
 			// nothing that the limit deletes.
-			if len(st.dlq) > 0 && d.HasDeadLetterMaxSizePerTenant && held > d.DeadLetterMaxSizePerTenant && meta.ConvergedPerTenantBytes <= d.DeadLetterMaxSizePerTenant {
-				c.add("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events %s on the shard %q, more than its dead_letter_max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), held, describeGroupTenant(g), shard, d.DeadLetterMaxSizePerTenant)
+			if perTenant, ok := d.DeadLetterMaxSizePerTenant.Get(); ok && len(st.dlq) > 0 && held > perTenant && meta.ConvergedPerTenantBytes <= perTenant {
+				c.add("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events %s on the shard %q, more than its dead_letter_max_size_per_tenant of %d bytes", lsn, cc.consumerName(id), held, describeGroupTenant(g), shard, perTenant)
 			}
 		}
-		if d.HasDeadLetterMaxSize && n > d.DeadLetterMaxSize {
-			c.add("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events on the shard %q, more than its dead_letter_max_size of %d bytes", lsn, cc.consumerName(id), n, shard, d.DeadLetterMaxSize)
+		if size, ok := d.DeadLetterMaxSize.Get(); ok && n > size {
+			c.add("EV-9", "after the committed entry at LSN %d, the DLQ of the Consumer %s holds %d bytes of events on the shard %q, more than its dead_letter_max_size of %d bytes", lsn, cc.consumerName(id), n, shard, size)
 		}
 	}
 }
@@ -2535,9 +2540,9 @@ func (c *TxChecker) capacity(shard ids.ShardID, g cgroup, now ids.EpochMicros) i
 	switch {
 	case d == nil:
 	case g.tenant.HasTenant():
-		limit = d.MaxInflightPerTenant
+		limit, _ = d.MaxInflightPerTenant.Get()
 	default:
-		limit = d.MaxInflight
+		limit, _ = d.MaxInflight.Get()
 	}
 	if d != nil && (g.tenant.HasTenant() || limit > 0) {
 		room := 0

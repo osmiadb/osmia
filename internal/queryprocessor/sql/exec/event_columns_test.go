@@ -82,7 +82,7 @@ func newEventsCatalog(t *testing.T, kind catalog.ObjectKind) eventsCatalog {
 	if _, err := ev.AddLink(catalog.Link{Name: "pl", Columns: []catalog.ColumnID{5}, TargetTable: 8, TargetSchema: "public", TargetName: "p", Enforced: false}); err != nil {
 		t.Fatal(err)
 	}
-	events := catalog.EventSchema{Columns: ev.Columns, MaxColumnID: ev.MaxColumnID, MaxLinkID: ev.MaxLinkID, Links: ev.Links}
+	events := catalog.EventSchema{ColumnSchema: catalog.ColumnSchema{Columns: ev.Columns, MaxColumnID: ev.MaxColumnID, MaxLinkID: ev.MaxLinkID, Links: ev.Links}}
 	if kind == catalog.KindQueue {
 		return eventsCatalog{p: p, events: &catalog.Queue{ID: 7, Schema: events}}
 	}

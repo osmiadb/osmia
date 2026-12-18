@@ -523,8 +523,10 @@ func bindEmit(t *testing.T, sql string) (Bound, error) {
 	}
 	ev := catalog.NewStream(40)
 	ev.Schema = catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "t", Type: typestest.Nullable(types.Of(types.String))}, {ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}},
-		MaxColumnID: 2,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:     []catalog.Column{{ID: 1, Name: "t", Type: typestest.Nullable(types.Of(types.String))}, {ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}},
+			MaxColumnID: 2,
+		},
 	}
 	c := streamAndTable{s: ev, g: catalog.NewStream(41), t: items(t)}
 	return Bind(p, Catalog{Uses: c, Reads: c}, Request{})

@@ -62,26 +62,28 @@ const (
 func eventsTable() access.Table {
 	str, i64 := types.Of(types.String), types.Of(types.Int64)
 	def := &catalog.Table{
-		ID:           31,
-		TenantColumn: 1,
-		TenantType:   typestest.TenantTypeID,
-		Columns: []catalog.Column{
-			{ID: 1, Name: "tn", Type: str},
-			{ID: 2, Name: "id", Type: i64},
-			{ID: 3, Name: "status", Type: typestest.Nullable(str)},
-			{ID: 4, Name: "score", Type: typestest.Nullable(i64)},
-			{ID: 5, Name: "note", Type: typestest.Nullable(str)},
-			{ID: 6, Name: "doc", Type: typestest.Nullable(types.Of(types.JSON))},
-			{ID: 7, Name: "ratio", Type: typestest.Nullable(types.Of(types.Float64))},
+		ID: 31,
+		ColumnSchema: catalog.ColumnSchema{
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+			Columns: []catalog.Column{
+				{ID: 1, Name: "tn", Type: str},
+				{ID: 2, Name: "id", Type: i64},
+				{ID: 3, Name: "status", Type: typestest.Nullable(str)},
+				{ID: 4, Name: "score", Type: typestest.Nullable(i64)},
+				{ID: 5, Name: "note", Type: typestest.Nullable(str)},
+				{ID: 6, Name: "doc", Type: typestest.Nullable(types.Of(types.JSON))},
+				{ID: 7, Name: "ratio", Type: typestest.Nullable(types.Of(types.Float64))},
+			},
+			MaxColumnID: 7,
 		},
 		PrimaryKey: catalog.PrimaryKey{Name: "events_pkey", Columns: []catalog.ColumnID{2}},
 		Indexes: []catalog.Index{
 			{ID: 1, Column: 3, KeyVersion: catalog.KeyVersion1},
 			{ID: 2, Column: 4, KeyVersion: catalog.KeyVersion1},
 		},
-		MaxColumnID: 7,
-		MaxIndexID:  2,
-		KeyVersion:  1,
+		MaxIndexID: 2,
+		KeyVersion: 1,
 	}
 	return access.Prepare(catalog.TableRef{Def: def, Name: "public.events"})
 }

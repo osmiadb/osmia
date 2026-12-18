@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -42,7 +43,7 @@ func sharedCatalog(t *testing.T) multiTable {
 	iid, _ := invoices.AddColumn("id", types.Of(types.Int64))
 	_, _ = invoices.AddColumn("plan_id", types.Of(types.Int64))
 	_ = invoices.SetPrimaryKey("_pkey", []catalog.ColumnID{iid})
-	invoices.TenantColumn, invoices.TenantType = tnCol, tk.ID
+	invoices.TenantColumn, invoices.TenantType = tnCol, ids.TenantTypeID(tk.ID)
 
 	return multiTable{
 		byName: map[string]*catalog.Table{
@@ -104,7 +105,7 @@ func TestBindCreateTableScope(t *testing.T) {
 		if got := def.Scope(); got != c.want {
 			t.Errorf("%s: the scope %d, want %d", c.sql, got, c.want)
 		}
-		if c.want == catalog.ScopeTenant && def.TenantType != testTenantTypes["tk_uuid"].ID {
+		if c.want == catalog.ScopeTenant && def.TenantType != ids.TenantTypeID(testTenantTypes["tk_uuid"].ID) {
 			t.Errorf("%s: the tenant type %d, want %d", c.sql, def.TenantType, testTenantTypes["tk_uuid"].ID)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -20,13 +21,21 @@ func newStreamsCatalog() streamsCatalog {
 	jobs := catalog.NewStream(2)
 	jobs.Consumers = []catalog.AttachedConsumer{{ID: 4, Namespace: catalog.PublicID, Schema: "public", Name: "mail"}}
 	mail := &catalog.Consumer{
-		ID: 4, Stream: 2, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartEarliest,
-		MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		ID:             4,
+		Stream:         2,
+		StreamSchema:   "public",
+		StreamName:     "jobs",
+		StartAt:        catalog.StartEarliest,
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 	}
 	orders := catalog.NewStream(6)
 	orders.Schema = catalog.EventSchema{
-		Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}},
-		MaxColumnID: 1, TenantColumn: 1, TenantType: typestest.TenantTypeID,
+		ColumnSchema: catalog.ColumnSchema{
+			Columns:      []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}},
+			MaxColumnID:  1,
+			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
+		},
 	}
 	return streamsCatalog{objects: map[catalog.ObjectID]catalog.Descriptor{2: jobs, 3: catalog.NewStream(3), 4: mail, 6: orders}}
 }
@@ -58,10 +67,10 @@ func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 	c := newStreamsCatalog()
 	for _, x := range []struct {
 		sql                    string
-		maxInflight, perTenant uint64
+		maxInflight, perTenant opt.Val[uint64]
 	}{
-		{"CREATE CONSUMER c ON log", 16, 0},
-		{"CREATE CONSUMER c ON orders", 0, 16},
+		{"CREATE CONSUMER c ON log", opt.Some[uint64](16), opt.None[uint64]()},
+		{"CREATE CONSUMER c ON orders", opt.None[uint64](), opt.Some[uint64](16)},
 	} {
 		s, err := bindIn(t, x.sql, c, c)
 		if err != nil {
@@ -69,7 +78,7 @@ func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 		}
 		def := s.(*CreateConsumer).Def
 		if def.StartAt != catalog.StartLatest || def.MaxInflight != x.maxInflight || def.MaxInflightPerTenant != x.perTenant {
-			t.Errorf("bind %q = %+v, want LATEST, max_inflight %d, and max_inflight_per_tenant %d", x.sql, def, x.maxInflight, x.perTenant)
+			t.Errorf("bind %q = %+v, want LATEST, max_inflight %+v, and max_inflight_per_tenant %+v", x.sql, def, x.maxInflight, x.perTenant)
 		}
 	}
 	for sql, want := range map[string]reasons.Error{
@@ -94,8 +103,12 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := catalog.Consumer{
-		Stream: 3, StreamSchema: "public", StreamName: "log", StartAt: catalog.StartTime, StartAtMicros: 2_000_000,
-		MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		Stream:         3,
+		StreamSchema:   "public",
+		StreamName:     "log",
+		StartAt:        catalog.StartTime,
+		StartAtMicros:  2_000_000,
+		DeliveryPolicy: catalog.DeliveryPolicy{MaxInflight: opt.Some[uint64](16), AckWait: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMin: 1_000_000, RetryDelayMax: 300_000_000},
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {
 		t.Errorf("CREATE CONSUMER binds to %+v, want %+v", got, want)
@@ -106,7 +119,7 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 	}
 	got := *s.(*AlterConsumer).Def
 	old := *c.objects[4].(*catalog.Consumer)
-	old.RetryDelayMaxMicros, old.MaxDeliver = 1_000_000, 3
+	old.RetryDelayMax, old.MaxDeliver = 1_000_000, 3
 	if got != old {
 		t.Errorf("ALTER CONSUMER binds to %+v, want %+v", got, old)
 	}

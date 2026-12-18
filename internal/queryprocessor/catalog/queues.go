@@ -26,25 +26,12 @@ type Queue struct {
 	MaxSizeBytes          uint64
 	HasMaxSizePerTenant   bool
 	MaxSizePerTenantBytes uint64
-	// MaxInflightPerTenant is the most events in process for one tenant of
-	// a Queue with TENANT KEY, and MaxInflight the most for a Queue without
-	// it. The other is 0.
-	MaxInflightPerTenant uint64
-	MaxInflight          uint64
-	AckWaitMicros        int64
-	MaxDeliver           uint64
-	MaxDefer             uint64
-	RetryDelayMinMicros  int64
-	RetryDelayMaxMicros  int64
-	HasDeadLetterMaxAge  bool
-	DeadLetterMaxAge     int64
-	HasDeadLetterMaxSize bool
-	DeadLetterMaxSize    uint64
-	// DeadLetterMaxSizePerTenant is the most bytes of events that the DLQ
-	// keeps for one tenant on one shard. Only a Queue with TENANT KEY has
-	// it.
-	HasDeadLetterMaxSizePerTenant bool
-	DeadLetterMaxSizePerTenant    uint64
+	// DeliveryPolicy is the settings of the deliveries of the Queue. A
+	// Queue with TENANT KEY has TenantDeliveryLimits.MaxInflightPerTenant
+	// and no MaxInflight, and a Queue without it has MaxInflight and no
+	// TenantDeliveryLimits.
+	DeliveryPolicy
+	TenantDeliveryLimits
 	// Paused is true while PAUSE QUEUE holds the deliveries of the Queue.
 	// PausedAtMicros is the commit time of that PAUSE QUEUE, in
 	// microseconds since the Unix epoch, and 0 when the Queue is not
@@ -95,21 +82,17 @@ func (q *Queue) validate() error {
 		return fmt.Errorf("%s is not paused and has the paused time %d", owner, q.PausedAtMicros)
 	case q.HasMaxSizePerTenant && !tenant:
 		return fmt.Errorf("%s has a max_size_per_tenant and no TENANT KEY", owner)
-	case q.HasDeadLetterMaxSizePerTenant && !tenant:
+	case q.DeadLetterMaxSizePerTenant.IsSome() && !tenant:
 		return fmt.Errorf("%s has a dead_letter_max_size_per_tenant and no TENANT KEY", owner)
-	case tenant && (q.MaxInflightPerTenant == 0 || q.MaxInflight != 0):
-		return fmt.Errorf("%s has TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, q.MaxInflightPerTenant, q.MaxInflight)
-	case !tenant && (q.MaxInflight == 0 || q.MaxInflightPerTenant != 0):
-		return fmt.Errorf("%s has no TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, q.MaxInflightPerTenant, q.MaxInflight)
+	case tenant && (!q.MaxInflightPerTenant.IsSome() || q.MaxInflight.IsSome()):
+		return fmt.Errorf("%s has TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, orZero(q.MaxInflightPerTenant), orZero(q.MaxInflight))
+	case !tenant && (!q.MaxInflight.IsSome() || q.MaxInflightPerTenant.IsSome()):
+		return fmt.Errorf("%s has no TENANT KEY, a max_inflight_per_tenant of %d, and a max_inflight of %d", owner, orZero(q.MaxInflightPerTenant), orZero(q.MaxInflight))
 	}
-	return delivery{
-		maxInflightPerTenant: q.MaxInflightPerTenant, maxInflight: q.MaxInflight,
-		ackWaitMicros: q.AckWaitMicros, maxDeliver: q.MaxDeliver, maxDefer: q.MaxDefer,
-		retryDelayMinMicros: q.RetryDelayMinMicros, retryDelayMaxMicros: q.RetryDelayMaxMicros,
-		hasDeadLetterMaxAge: q.HasDeadLetterMaxAge, deadLetterMaxAge: q.DeadLetterMaxAge,
-		hasDeadLetterMaxSize: q.HasDeadLetterMaxSize, deadLetterMaxSize: q.DeadLetterMaxSize,
-		hasDeadLetterMaxSizePerTenant: q.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: q.DeadLetterMaxSizePerTenant,
-	}.validate(owner)
+	if err := q.DeliveryPolicy.validate(owner); err != nil {
+		return err
+	}
+	return q.TenantDeliveryLimits.validate(owner)
 }
 
 // queueMessage returns the message of the definition q, which is valid.
@@ -120,29 +103,39 @@ func queueMessage(q *Queue) *internalv1.QueueDescriptor {
 		MaxSizeBytes:           q.MaxSizeBytes,
 		HasMaxSizePerTenant:    q.HasMaxSizePerTenant,
 		MaxSizePerTenantBytes:  q.MaxSizePerTenantBytes,
-		MaxInflightPerTenant:   q.MaxInflightPerTenant,
-		MaxInflight:            q.MaxInflight,
-		AckWaitMicros:          q.AckWaitMicros,
+		MaxInflightPerTenant:   orZero(q.MaxInflightPerTenant),
+		MaxInflight:            orZero(q.MaxInflight),
+		AckWaitMicros:          int64(q.AckWait),
 		MaxDeliver:             q.MaxDeliver,
 		MaxDefer:               q.MaxDefer,
-		RetryDelayMinMicros:    q.RetryDelayMinMicros,
-		RetryDelayMaxMicros:    q.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge:    q.HasDeadLetterMaxAge,
-		DeadLetterMaxAgeMicros: q.DeadLetterMaxAge,
-		HasDeadLetterMaxSize:   q.HasDeadLetterMaxSize,
-		DeadLetterMaxSizeBytes: q.DeadLetterMaxSize,
+		RetryDelayMinMicros:    int64(q.RetryDelayMin),
+		RetryDelayMaxMicros:    int64(q.RetryDelayMax),
+		HasDeadLetterMaxAge:    q.DeadLetterMaxAge.IsSome(),
+		DeadLetterMaxAgeMicros: int64(orZero(q.DeadLetterMaxAge)),
+		HasDeadLetterMaxSize:   q.DeadLetterMaxSize.IsSome(),
+		DeadLetterMaxSizeBytes: orZero(q.DeadLetterMaxSize),
 		Paused:                 q.Paused,
 		PausedAtMicros:         q.PausedAtMicros,
 
-		HasDeadLetterMaxSizePerTenant:   q.HasDeadLetterMaxSizePerTenant,
-		DeadLetterMaxSizePerTenantBytes: q.DeadLetterMaxSizePerTenant,
+		HasDeadLetterMaxSizePerTenant:   q.DeadLetterMaxSizePerTenant.IsSome(),
+		DeadLetterMaxSizePerTenantBytes: orZero(q.DeadLetterMaxSizePerTenant),
 	}
 }
 
 // queue returns the definition of the Queue id in msg. It fails when a
-// column of its events has a type that this build does not know.
+// column of its events has a type that this build does not know, and when
+// msg has the value of a setting that it marks as missing.
 func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
-	schema, err := eventSchema(fmt.Sprintf("the queue %d", id), msg.GetSchema())
+	owner := fmt.Sprintf("the queue %d", id)
+	schema, err := eventSchema(owner, msg.GetSchema())
+	if err != nil {
+		return nil, err
+	}
+	policy, err := deliveryPolicy(owner, msg)
+	if err != nil {
+		return nil, err
+	}
+	limits, err := tenantDeliveryLimits(owner, msg)
 	if err != nil {
 		return nil, err
 	}
@@ -153,21 +146,9 @@ func queue(id ObjectID, msg *internalv1.QueueDescriptor) (*Queue, error) {
 		MaxSizeBytes:          msg.GetMaxSizeBytes(),
 		HasMaxSizePerTenant:   msg.GetHasMaxSizePerTenant(),
 		MaxSizePerTenantBytes: msg.GetMaxSizePerTenantBytes(),
-		MaxInflightPerTenant:  msg.GetMaxInflightPerTenant(),
-		MaxInflight:           msg.GetMaxInflight(),
-		AckWaitMicros:         msg.GetAckWaitMicros(),
-		MaxDeliver:            msg.GetMaxDeliver(),
-		MaxDefer:              msg.GetMaxDefer(),
-		RetryDelayMinMicros:   msg.GetRetryDelayMinMicros(),
-		RetryDelayMaxMicros:   msg.GetRetryDelayMaxMicros(),
-		HasDeadLetterMaxAge:   msg.GetHasDeadLetterMaxAge(),
-		DeadLetterMaxAge:      msg.GetDeadLetterMaxAgeMicros(),
-		HasDeadLetterMaxSize:  msg.GetHasDeadLetterMaxSize(),
-		DeadLetterMaxSize:     msg.GetDeadLetterMaxSizeBytes(),
+		DeliveryPolicy:        policy,
+		TenantDeliveryLimits:  limits,
 		Paused:                msg.GetPaused(),
 		PausedAtMicros:        msg.GetPausedAtMicros(),
-
-		HasDeadLetterMaxSizePerTenant: msg.GetHasDeadLetterMaxSizePerTenant(),
-		DeadLetterMaxSizePerTenant:    msg.GetDeadLetterMaxSizePerTenantBytes(),
 	}, nil
 }

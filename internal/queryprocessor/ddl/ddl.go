@@ -166,9 +166,8 @@ func checkColumnTypes(t *catalog.Table) error {
 // catalog.CheckGrowth checks. putDefinition writes nothing when a limit
 // fails.
 //
-// A Schedule with a time of catalog.AtCommitMicros goes through
-// PutOnCommit: the commit writes the definition with its commit time in
-// that time. The time is a fixed-size field, so the definition has the
+// A Schedule with an anchor at the commit goes through PutOnCommit: the
+// commit writes the definition with its commit time in that anchor. The time is a fixed-size field, so the definition has the
 // size that the limits checked.
 func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
 	descriptor, err := catalog.EncodeDescriptor(d)

@@ -45,8 +45,10 @@ const pageStreamID = 77
 // testEvents is the definition of the events of the Streams of the tests:
 // the tenant of an event, or NULL, and a payload of bytes.
 var testEvents = &catalog.EventSchema{
-	Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: nullString}, {ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}},
-	MaxColumnID: 2,
+	ColumnSchema: catalog.ColumnSchema{
+		Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: nullString}, {ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}},
+		MaxColumnID: 2,
+	},
 }
 
 // testTenantColumn is the position of the column tn of testEvents in a read

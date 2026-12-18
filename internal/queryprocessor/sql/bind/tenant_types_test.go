@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -224,6 +225,6 @@ func tenantItems(t *testing.T) *catalog.Table {
 	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
-	tbl.TenantColumn, tbl.TenantType = 1, tk.ID
+	tbl.TenantColumn, tbl.TenantType = 1, ids.TenantTypeID(tk.ID)
 	return tbl
 }

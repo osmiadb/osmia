@@ -60,8 +60,8 @@ const (
 	StartTime
 )
 
-// Consumer is the definition of a Consumer. A limit that the Consumer does
-// not have has its Has field false and its value 0.
+// Consumer is the definition of a Consumer. It has MaxInflightPerTenant
+// and DeadLetterMaxSizePerTenant only when its Stream has TENANT KEY.
 type Consumer struct {
 	// ID is the object ID of the Consumer. It is the part of the descriptor
 	// key, and not a part of the value.
@@ -75,27 +75,8 @@ type Consumer struct {
 	// StartAtMicros is the time of StartTime, in microseconds since the
 	// Unix epoch, and 0 for another StartAt.
 	StartAtMicros int64
-	// MaxInflightPerTenant is the most events in process for one tenant,
-	// and MaxInflight the most for the whole Consumer. A Consumer has one
-	// of them, and the other is 0.
-	MaxInflightPerTenant uint64
-	MaxInflight          uint64
-	AckWaitMicros        int64
-	MaxDeliver           uint64
-	// MaxDefer is the most DEFERs of one event: the next DEFER moves it to
-	// the DLQ.
-	MaxDefer             uint64
-	RetryDelayMinMicros  int64
-	RetryDelayMaxMicros  int64
-	HasDeadLetterMaxAge  bool
-	DeadLetterMaxAge     int64
-	HasDeadLetterMaxSize bool
-	DeadLetterMaxSize    uint64
-	// DeadLetterMaxSizePerTenant is the most bytes of events that the DLQ
-	// keeps for one tenant on one shard, at least DeadLetterMaxSizeMinBytes.
-	// Only a Consumer of a Stream with TENANT KEY has it.
-	HasDeadLetterMaxSizePerTenant bool
-	DeadLetterMaxSizePerTenant    uint64
+	DeliveryPolicy
+	TenantDeliveryLimits
 	// Paused is true while PAUSE CONSUMER holds the deliveries of the
 	// Consumer. PausedAtMicros is the commit time of that PAUSE CONSUMER, in
 	// microseconds since the Unix epoch, and 0 when the Consumer is not
@@ -122,7 +103,7 @@ func (a AttachedConsumer) Full() string { return a.Schema + "." + a.Name }
 // which has the name name in the namespace schema, with the object ID 0 and
 // MaxDefer ConsumerMaxDeferDefault. A statement sets the other settings.
 func NewConsumer(stream ObjectID, schema, name string) *Consumer {
-	return &Consumer{Stream: stream, StreamSchema: schema, StreamName: name, MaxDefer: ConsumerMaxDeferDefault}
+	return &Consumer{Stream: stream, StreamSchema: schema, StreamName: name, DeliveryPolicy: DeliveryPolicy{MaxDefer: ConsumerMaxDeferDefault}}
 }
 
 // Object returns the kind and the ID of the Consumer.
@@ -150,63 +131,18 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d has a start_at that this build does not know", c.ID)
 	case c.StartAt != StartTime && c.StartAtMicros != 0:
 		return fmt.Errorf("the consumer %d starts at no time and has the time %d", c.ID, c.StartAtMicros)
-	case (c.MaxInflightPerTenant == 0) == (c.MaxInflight == 0):
-		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, c.MaxInflightPerTenant, c.MaxInflight)
+	case c.MaxInflightPerTenant.IsSome() == c.MaxInflight.IsSome():
+		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, orZero(c.MaxInflightPerTenant), orZero(c.MaxInflight))
 	case !c.Paused && c.PausedAtMicros != 0:
 		return fmt.Errorf("the consumer %d is not paused and has the paused time %d", c.ID, c.PausedAtMicros)
-	case c.HasDeadLetterMaxSizePerTenant && c.MaxInflightPerTenant == 0:
+	case c.DeadLetterMaxSizePerTenant.IsSome() && !c.MaxInflightPerTenant.IsSome():
 		return fmt.Errorf("the consumer %d has a dead_letter_max_size_per_tenant and a stream without TENANT KEY", c.ID)
 	}
-	return delivery{
-		maxInflightPerTenant: c.MaxInflightPerTenant, maxInflight: c.MaxInflight,
-		ackWaitMicros: c.AckWaitMicros, maxDeliver: c.MaxDeliver, maxDefer: c.MaxDefer,
-		retryDelayMinMicros: c.RetryDelayMinMicros, retryDelayMaxMicros: c.RetryDelayMaxMicros,
-		hasDeadLetterMaxAge: c.HasDeadLetterMaxAge, deadLetterMaxAge: c.DeadLetterMaxAge,
-		hasDeadLetterMaxSize: c.HasDeadLetterMaxSize, deadLetterMaxSize: c.DeadLetterMaxSize,
-		hasDeadLetterMaxSizePerTenant: c.HasDeadLetterMaxSizePerTenant, deadLetterMaxSizePerTenant: c.DeadLetterMaxSizePerTenant,
-	}.validate(fmt.Sprintf("the consumer %d", c.ID))
-}
-
-// delivery is the settings of the deliveries of a Consumer or of a Queue,
-// which share their bounds.
-type delivery struct {
-	maxInflightPerTenant, maxInflight        uint64
-	ackWaitMicros                            int64
-	maxDeliver, maxDefer                     uint64
-	retryDelayMinMicros, retryDelayMaxMicros int64
-	hasDeadLetterMaxAge                      bool
-	deadLetterMaxAge                         int64
-	hasDeadLetterMaxSize                     bool
-	deadLetterMaxSize                        uint64
-	hasDeadLetterMaxSizePerTenant            bool
-	deadLetterMaxSizePerTenant               uint64
-}
-
-// validate checks that each setting of d, the settings of the object that
-// owner names, is within its bounds. A max_inflight_per_tenant or a
-// max_inflight of 0 is one that the object does not have.
-func (d delivery) validate(owner string) error {
-	switch {
-	case d.maxInflightPerTenant != 0 && (d.maxInflightPerTenant < ConsumerMaxInflightMin || d.maxInflightPerTenant > ConsumerMaxInflightPerTenantMax):
-		return fmt.Errorf("%s has a max_inflight_per_tenant of %d", owner, d.maxInflightPerTenant)
-	case d.maxInflight != 0 && (d.maxInflight < ConsumerMaxInflightMin || d.maxInflight > ConsumerMaxInflightMax):
-		return fmt.Errorf("%s has a max_inflight of %d", owner, d.maxInflight)
-	case d.ackWaitMicros < ConsumerAckWaitMinMicros || d.ackWaitMicros > ConsumerAckWaitMaxMicros:
-		return fmt.Errorf("%s has an ack_wait of %d microseconds", owner, d.ackWaitMicros)
-	case d.maxDeliver < ConsumerMaxDeliverMin || d.maxDeliver > ConsumerMaxDeliverMax:
-		return fmt.Errorf("%s has a max_deliver of %d", owner, d.maxDeliver)
-	case d.maxDefer < ConsumerMaxDeferMin || d.maxDefer > ConsumerMaxDeferMax:
-		return fmt.Errorf("%s has a max_defer of %d", owner, d.maxDefer)
-	case d.retryDelayMinMicros < ConsumerRetryDelayMinMicros || d.retryDelayMaxMicros > ConsumerRetryDelayMaxMicros || d.retryDelayMinMicros > d.retryDelayMaxMicros:
-		return fmt.Errorf("%s has the retry delays from %d to %d microseconds", owner, d.retryDelayMinMicros, d.retryDelayMaxMicros)
-	case d.hasDeadLetterMaxAge && d.deadLetterMaxAge < DeadLetterMaxAgeMinMicros || !d.hasDeadLetterMaxAge && d.deadLetterMaxAge != 0:
-		return fmt.Errorf("%s has a dead_letter_max_age of %d microseconds", owner, d.deadLetterMaxAge)
-	case d.hasDeadLetterMaxSize && d.deadLetterMaxSize < DeadLetterMaxSizeMinBytes || !d.hasDeadLetterMaxSize && d.deadLetterMaxSize != 0:
-		return fmt.Errorf("%s has a dead_letter_max_size of %d bytes", owner, d.deadLetterMaxSize)
-	case d.hasDeadLetterMaxSizePerTenant && d.deadLetterMaxSizePerTenant < DeadLetterMaxSizeMinBytes || !d.hasDeadLetterMaxSizePerTenant && d.deadLetterMaxSizePerTenant != 0:
-		return fmt.Errorf("%s has a dead_letter_max_size_per_tenant of %d bytes", owner, d.deadLetterMaxSizePerTenant)
+	owner := fmt.Sprintf("the consumer %d", c.ID)
+	if err := c.DeliveryPolicy.validate(owner); err != nil {
+		return err
 	}
-	return nil
+	return c.TenantDeliveryLimits.validate(owner)
 }
 
 // validateAttached checks the Consumers of the Stream s: each has an object
@@ -232,22 +168,22 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		StreamSchema:           c.StreamSchema,
 		StreamName:             c.StreamName,
 		StartAtMicros:          c.StartAtMicros,
-		MaxInflightPerTenant:   c.MaxInflightPerTenant,
-		MaxInflight:            c.MaxInflight,
-		AckWaitMicros:          c.AckWaitMicros,
+		MaxInflightPerTenant:   orZero(c.MaxInflightPerTenant),
+		MaxInflight:            orZero(c.MaxInflight),
+		AckWaitMicros:          int64(c.AckWait),
 		MaxDeliver:             c.MaxDeliver,
 		MaxDefer:               c.MaxDefer,
-		RetryDelayMinMicros:    c.RetryDelayMinMicros,
-		RetryDelayMaxMicros:    c.RetryDelayMaxMicros,
-		HasDeadLetterMaxAge:    c.HasDeadLetterMaxAge,
-		DeadLetterMaxAgeMicros: c.DeadLetterMaxAge,
-		HasDeadLetterMaxSize:   c.HasDeadLetterMaxSize,
-		DeadLetterMaxSizeBytes: c.DeadLetterMaxSize,
+		RetryDelayMinMicros:    int64(c.RetryDelayMin),
+		RetryDelayMaxMicros:    int64(c.RetryDelayMax),
+		HasDeadLetterMaxAge:    c.DeadLetterMaxAge.IsSome(),
+		DeadLetterMaxAgeMicros: int64(orZero(c.DeadLetterMaxAge)),
+		HasDeadLetterMaxSize:   c.DeadLetterMaxSize.IsSome(),
+		DeadLetterMaxSizeBytes: orZero(c.DeadLetterMaxSize),
 		Paused:                 c.Paused,
 		PausedAtMicros:         c.PausedAtMicros,
 
-		HasDeadLetterMaxSizePerTenant:   c.HasDeadLetterMaxSizePerTenant,
-		DeadLetterMaxSizePerTenantBytes: c.DeadLetterMaxSizePerTenant,
+		HasDeadLetterMaxSizePerTenant:   c.DeadLetterMaxSizePerTenant.IsSome(),
+		DeadLetterMaxSizePerTenantBytes: orZero(c.DeadLetterMaxSizePerTenant),
 	}
 	switch c.StartAt {
 	case StartEarliest:
@@ -261,30 +197,28 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 }
 
 // consumer returns the definition of the Consumer id in msg. A start that
-// this build does not know stays 0, which validate refuses.
-func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) *Consumer {
+// this build does not know stays 0, which validate refuses. It fails when
+// msg has the value of a setting that it marks as missing.
+func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) (*Consumer, error) {
+	owner := fmt.Sprintf("the consumer %d", id)
+	policy, err := deliveryPolicy(owner, msg)
+	if err != nil {
+		return nil, err
+	}
+	limits, err := tenantDeliveryLimits(owner, msg)
+	if err != nil {
+		return nil, err
+	}
 	c := &Consumer{
 		ID:                   id,
 		Stream:               ObjectID(msg.GetStreamId()),
 		StreamSchema:         msg.GetStreamSchema(),
 		StreamName:           msg.GetStreamName(),
 		StartAtMicros:        msg.GetStartAtMicros(),
-		MaxInflightPerTenant: msg.GetMaxInflightPerTenant(),
-		MaxInflight:          msg.GetMaxInflight(),
-		AckWaitMicros:        msg.GetAckWaitMicros(),
-		MaxDeliver:           msg.GetMaxDeliver(),
-		MaxDefer:             msg.GetMaxDefer(),
-		RetryDelayMinMicros:  msg.GetRetryDelayMinMicros(),
-		RetryDelayMaxMicros:  msg.GetRetryDelayMaxMicros(),
-		HasDeadLetterMaxAge:  msg.GetHasDeadLetterMaxAge(),
-		DeadLetterMaxAge:     msg.GetDeadLetterMaxAgeMicros(),
-		HasDeadLetterMaxSize: msg.GetHasDeadLetterMaxSize(),
-		DeadLetterMaxSize:    msg.GetDeadLetterMaxSizeBytes(),
+		DeliveryPolicy:       policy,
+		TenantDeliveryLimits: limits,
 		Paused:               msg.GetPaused(),
 		PausedAtMicros:       msg.GetPausedAtMicros(),
-
-		HasDeadLetterMaxSizePerTenant: msg.GetHasDeadLetterMaxSizePerTenant(),
-		DeadLetterMaxSizePerTenant:    msg.GetDeadLetterMaxSizePerTenantBytes(),
 	}
 	switch msg.GetStartAtKind() {
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_EARLIEST:
@@ -295,7 +229,7 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) *Consumer {
 		c.StartAt = StartTime
 	case internalv1.ConsumerStartAt_CONSUMER_START_AT_UNSPECIFIED:
 	}
-	return c
+	return c, nil
 }
 
 // attachedMessages returns the messages of the Consumers list.

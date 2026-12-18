@@ -20,61 +20,68 @@ import (
 // background reach this file only for a table that the transaction
 // created.
 
-// addOrRebuild binds ADD INDEX, ADD CONSTRAINT, REBUILD INDEX, and REBUILD
-// CONSTRAINT on a table that the transaction created.
-func (b *binder) addOrRebuild(s *syntax.AlterTable, a *AlterTable) error {
-	decl := &syntax.CreateTable{Name: s.Name}
+// addOrRebuild binds ADD INDEX, ADD CONSTRAINT, ADD LINK, REBUILD INDEX,
+// and REBUILD CONSTRAINT on a table that the transaction created, and ADD
+// CONSTRAINT ... CHECK and ADD LINK on the events of a Stream or a Queue.
+func (b *binder) addOrRebuild(s *syntax.SchemaAlteration, a *alteration) error {
+	switch {
+	case s.Action == syntax.AlterAddLink:
+		return b.addTableLink(a.def, s.Link, nil, a.full, map[uint64]int{}, a)
+	case s.Action == syntax.AlterAddConstraint && s.Constraint.Kind == syntax.ConstraintCheck:
+		return b.checkConstraints(a.def, []*syntax.Constraint{s.Constraint}, a.full)
+	}
+	t, err := alteredTable(a)
+	if err != nil {
+		return err
+	}
+	decl := &syntax.CreateTable{Name: a.name}
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddIndex:
 		decl.Indexes = []*syntax.IndexDef{{At: s.ActionAt, Column: s.Column}}
-		return b.indexes(a.Def, decl, a.Full)
+		return b.indexes(t, decl, a.full)
 	case syntax.AlterAddConstraint:
 		decl.Constraints = []*syntax.Constraint{s.Constraint}
-		if s.Constraint.Kind == syntax.ConstraintUnique {
-			return b.uniqueConstraints(a.Def, decl, a.Full)
-		}
-		return b.checkConstraints(a.Def, decl, a.Full)
+		return b.uniqueConstraints(t, decl, a.full)
 	case syntax.AlterRebuildIndex:
-		return rebuildIndex(s, a)
-	case syntax.AlterAddLink:
-		return b.addTableLink(a.Def, s.Link, nil, a.Full, map[uint64]int{}, a)
+		return rebuildIndex(s, t, a.full)
 	}
-	return rebuildConstraint(s, a)
+	return rebuildConstraint(s, t, a.full)
 }
 
-// rebuildIndex binds REBUILD INDEX (<column>): the index on the column gets
-// the newest version of the encoding of the keys. The table has no entry to
-// write again. A column without an index fails with OBJECT_NOT_FOUND.
-func rebuildIndex(s *syntax.AlterTable, a *AlterTable) error {
-	pos, err := alteredColumn(s, a)
+// rebuildIndex binds REBUILD INDEX (<column>) into t, the table full: the
+// index on the column gets the newest version of the encoding of the keys.
+// The table has no entry to write again. A column without an index fails
+// with OBJECT_NOT_FOUND.
+func rebuildIndex(s *syntax.SchemaAlteration, t *catalog.Table, full string) error {
+	pos, err := columnOf(&t.ColumnSchema, s.Column.Name, full)
 	if err != nil {
 		return err
 	}
-	col := a.Def.Columns[pos]
-	i := slices.IndexFunc(a.Def.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
+	col := t.Columns[pos]
+	i := slices.IndexFunc(t.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
 	if i < 0 {
-		return notFound(catalog.ObjectIndex, a.Full+"."+col.Name)
+		return notFound(catalog.ObjectIndex, full+"."+col.Name)
 	}
-	a.Def.Indexes[i].KeyVersion = catalog.NewEntryKeyVersion
+	t.Indexes[i].KeyVersion = catalog.NewEntryKeyVersion
 	return nil
 }
 
-// rebuildConstraint binds REBUILD CONSTRAINT <name>: the unique constraint
-// gets the newest version of the encoding of the keys. The table has no
-// entry to write again. The primary key and a CHECK constraint have no
-// entries to build, which fails with INVALID_REQUEST, and a name that no
-// constraint has fails with OBJECT_NOT_FOUND.
-func rebuildConstraint(s *syntax.AlterTable, a *AlterTable) error {
+// rebuildConstraint binds REBUILD CONSTRAINT <name> into t, the table
+// full: the unique constraint gets the newest version of the encoding of the
+// keys. The table has no entry to write again. The primary key and a CHECK
+// constraint have no entries to build, which fails with INVALID_REQUEST,
+// and a name that no constraint has fails with OBJECT_NOT_FOUND.
+func rebuildConstraint(s *syntax.SchemaAlteration, t *catalog.Table, full string) error {
 	name := s.ConstraintName.Name
-	i := slices.IndexFunc(a.Def.Uniques, func(u catalog.Unique) bool { return u.Name == name })
+	i := slices.IndexFunc(t.Uniques, func(u catalog.Unique) bool { return u.Name == name })
 	switch {
 	case i >= 0:
-		a.Def.Uniques[i].KeyVersion = catalog.NewEntryKeyVersion
+		t.Uniques[i].KeyVersion = catalog.NewEntryKeyVersion
 		return nil
-	case a.Def.HasConstraint(name):
+	case t.HasConstraint(name):
 		//msgcheck:allow the names of a constraint and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", name, a.Full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", name, full))
 	}
-	return notFound(catalog.ObjectConstraint, a.Full+"."+name)
+	return notFound(catalog.ObjectConstraint, full+"."+name)
 }

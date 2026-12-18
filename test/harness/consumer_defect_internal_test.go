@@ -320,7 +320,8 @@ func TestRunFaultsReportsTwoEventsOfAnOrderingKeyInProcess(t *testing.T) {
 func TestRunFaultsReportsATenantOverMaxInflight(t *testing.T) {
 	checkDefect(t, "consumer_ignores_max_inflight", ofInvariant("EV-7"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
 		spec, _ := check.ConsumerSpecOf(check.CwFanName)
-		limit := int(spec.Def.MaxInflightPerTenant)
+		perTenant, _ := spec.Def.MaxInflightPerTenant.Get()
+		limit := int(perTenant)
 		if err := d.send(ctx, d.events(d.l.tenants[0], check.CwJobType, limit+2, 8, "")); err != nil {
 			return err
 		}

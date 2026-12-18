@@ -10,7 +10,9 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/opt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -570,7 +572,7 @@ var LoadQueues = []StreamSpec{
 		MaxSize: 1536 << 10, MaxSizePerTenant: 1 << 20,
 		QDef: func() catalog.Queue {
 			q := queueDef(2, 0, 1536<<10)
-			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWaitMicros = true, 1<<20, (30 * time.Second).Microseconds()
+			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWait = true, 1<<20, micros(30*time.Second)
 			return q
 		}(),
 	},
@@ -599,28 +601,43 @@ var ConsumerSpecs = []ConsumerSpec{
 		Name: CwWorkName, Stream: CwWorkStream, Start: " START AT EARLIEST",
 		Settings: "max_inflight_per_tenant = 2, ack_wait = '1 second', max_deliver = 3, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_age = '1 second', dead_letter_max_size = '1 MiB'",
 		Def: catalog.Consumer{
-			StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-			HasDeadLetterMaxAge: true, DeadLetterMaxAge: time.Second.Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+			StartAt: catalog.StartEarliest,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait: micros(time.Second), MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault,
+				RetryDelayMin: micros(5 * time.Millisecond), RetryDelayMax: micros(20 * time.Millisecond),
+				DeadLetterMaxAge: opt.Some(micros(time.Second)), DeadLetterMaxSize: opt.Some[uint64](1 << 20),
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](2)},
 		},
 	},
 	{
 		Name: CwFanName, Stream: CwFanStream,
 		Settings: "max_inflight_per_tenant = 6, ack_wait = '1 second', max_deliver = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '2 MiB', dead_letter_max_size_per_tenant = '1 MiB'",
 		Def: catalog.Consumer{
-			StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-			HasDeadLetterMaxSize: true, DeadLetterMaxSize: 2 << 20, HasDeadLetterMaxSizePerTenant: true, DeadLetterMaxSizePerTenant: 1 << 20,
+			StartAt: catalog.StartLatest,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait: micros(time.Second), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
+				RetryDelayMin: micros(5 * time.Millisecond), RetryDelayMax: micros(20 * time.Millisecond),
+				DeadLetterMaxSize: opt.Some[uint64](2 << 20),
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](6), DeadLetterMaxSizePerTenant: opt.Some[uint64](1 << 20)},
 		},
 	},
 	{
 		Name: CwIdleName, Stream: CwFanStream,
 		Def: catalog.Consumer{
-			StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
-			RetryDelayMinMicros: time.Second.Microseconds(), RetryDelayMaxMicros: (5 * time.Minute).Microseconds(),
+			StartAt: catalog.StartLatest,
+			DeliveryPolicy: catalog.DeliveryPolicy{
+				AckWait: micros(30 * time.Second), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+				RetryDelayMin: micros(time.Second), RetryDelayMax: micros(5 * time.Minute),
+			},
+			TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: opt.Some[uint64](16)},
 		},
 	},
 }
+
+// micros returns d in microseconds.
+func micros(d time.Duration) ids.DurationMicros { return ids.DurationMicrosOf(d) }
 
 // consumerAlter is an ALTER CONSUMER of the load: its statement, and the
 // change that it makes to the definition of the Consumer.
@@ -633,10 +650,10 @@ type consumerAlter struct {
 // one of them.
 var ConsumerAlters = []consumerAlter{
 	{Consumer: CwFanName, SQL: "ALTER CONSUMER " + CwFanName + " SET (max_inflight_per_tenant = 7, ack_wait = '2 seconds')", Apply: func(c *catalog.Consumer) {
-		c.MaxInflightPerTenant, c.AckWaitMicros = 7, (2 * time.Second).Microseconds()
+		c.MaxInflightPerTenant, c.AckWait = opt.Some[uint64](7), micros(2*time.Second)
 	}},
 	{Consumer: CwWorkName, SQL: "ALTER CONSUMER " + CwWorkName + " SET (max_deliver = 4, max_inflight_per_tenant = 3)", Apply: func(c *catalog.Consumer) {
-		c.MaxDeliver, c.MaxInflightPerTenant = 4, 3
+		c.MaxDeliver, c.MaxInflightPerTenant = 4, opt.Some[uint64](3)
 	}},
 }
 
@@ -801,14 +818,26 @@ const queueSettings = "ack_wait = '1 second', max_deliver = 3, max_defer = 2, re
 
 // queueDef returns the definition of a Queue of the load with
 // queueSettings, the limit of the events in process of a Queue with TENANT
-// KEY perTenant or of one without global, and the max_size size.
+// KEY perTenant or of one without global, and the max_size size. A limit of
+// 0 is one that the Queue does not have.
 func queueDef(perTenant, global, size uint64) catalog.Queue {
 	return catalog.Queue{
-		HasMaxSize: size > 0, MaxSizeBytes: size, MaxInflightPerTenant: perTenant, MaxInflight: global,
-		AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: 2,
-		RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+		HasMaxSize: size > 0, MaxSizeBytes: size,
+		DeliveryPolicy: catalog.DeliveryPolicy{
+			MaxInflight: countOf(global), AckWait: micros(time.Second), MaxDeliver: 3, MaxDefer: 2,
+			RetryDelayMin: micros(5 * time.Millisecond), RetryDelayMax: micros(20 * time.Millisecond),
+			DeadLetterMaxSize: opt.Some[uint64](1 << 20),
+		},
+		TenantDeliveryLimits: catalog.TenantDeliveryLimits{MaxInflightPerTenant: countOf(perTenant)},
 	}
+}
+
+// countOf returns n, or no count when n is 0.
+func countOf(n uint64) opt.Val[uint64] {
+	if n == 0 {
+		return opt.None[uint64]()
+	}
+	return opt.Some(n)
 }
 
 const (

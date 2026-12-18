@@ -41,12 +41,12 @@ import (
 // The command REDRIVEs the DLQ of c_fan with REDRIVE FROM dead_letters(), in
 // one chunk for each tenant with events in the DLQ. It reads the summary with
 // Queries of system.consumers and system.streams, which say that c_fan is of
-// a Stream with TENANT KEY, a CROSS TENANT Query of system.consumer_tenants,
-// which lists the tenants with events in the DLQ, and a Query of the events
-// of each of them. When the summary of the first run,
-// which the front server passes, has two tenants or more, the first run gets an interrupt,
-// through its hook of the interrupts (cli.IO.NotifyInterrupt), in the
-// handler of its first chunk, after the chunk committed. The handler still
+// a Stream with TENANT KEY and name its column, and one CROSS TENANT Query of
+// dead_letters(), whose rows name the tenants with events in the DLQ. When
+// the summary of the first run, which the front server passes, has two
+// tenants or more, the first run gets an interrupt, through its hook of the
+// interrupts (cli.IO.NotifyInterrupt), in the handler of its first chunk,
+// after the chunk committed. The handler still
 // gives the result of the chunk. The interrupt comes before the command gets
 // that result, so the command sends no other chunk: the front server sends
 // each chunk that still reaches it to the server, and the harness reports
@@ -71,7 +71,7 @@ type dlqFront struct {
 	rec    *recorder
 	life   int
 	mu     sync.Mutex
-	// markers is the marker of the last chunk, tenants the tenants of the
+	// markers is the marker of the last chunk, tenants the tenant IDs of the
 	// summary of the run, chunks the number of the chunks that reached the
 	// front server, first the count of the first chunk, late the number of
 	// the chunks that reached it after the interrupt, and err the failure of
@@ -90,16 +90,15 @@ type dlqFront struct {
 }
 
 // Query passes the Query req of the command to the server, and records the
-// tenants of its summary: the tenant of each Query of the summary of one
-// tenant that returns rows, and no tenant for the Query of the summary of
-// the events with no tenant. The Queries of the system views, which read the
-// scope of the target and list its tenants, add none: they are no summary.
+// tenants of its summary: the tenant ID of each row of the CROSS TENANT
+// Query of the summary, whose first column is the tenant ID. The Queries of
+// the system views, which read the scope of the target, add none.
 func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osmiav1connect.DatabaseServiceQueryServerStream) error {
 	in, err := f.client.db.Query(ctx, req)
 	if err != nil {
 		return err
 	}
-	view := strings.Contains(req.GetSql(), " FROM system.")
+	summary := strings.HasPrefix(req.GetSql(), "CROSS TENANT ")
 	for {
 		res, err := in.Receive()
 		if errors.Is(err, io.EOF) {
@@ -108,9 +107,13 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 		if err != nil {
 			return err
 		}
-		if len(res.GetRows()) > 0 && !view {
+		if summary {
 			f.mu.Lock()
-			f.tenants[dlqTenantRef(req.GetTenant())] = true
+			for _, row := range res.GetRows() {
+				if v := row.GetValues(); len(v) > 0 {
+					f.tenants[v[0].GetStringValue()] = true
+				}
+			}
 			f.mu.Unlock()
 		}
 		if err := out.Send(res); err != nil {

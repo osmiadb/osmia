@@ -946,8 +946,8 @@ func TestEachKindBeforeNominalIsATypeOfTheList(t *testing.T) {
 			t.Errorf("KindOf(%s) = %v, which is not a new kind before Nominal", st.Name(), k)
 		}
 		seen[k] = true
-		if got := k.SQLType(); got != st {
-			t.Errorf("the kind %v of the type %s gives the type %s", k, st.Name(), got.Name())
+		if got, ok := k.SQLType(); !ok || got != st {
+			t.Errorf("the kind %v of the type %s gives the type %s, %v", k, st.Name(), got.Name(), ok)
 		}
 		if k.String() != st.Name() {
 			t.Errorf("the kind of the type %s has the name %q", st.Name(), k.String())
@@ -959,7 +959,7 @@ func TestEachKindBeforeNominalIsATypeOfTheList(t *testing.T) {
 		}
 	}
 	for _, k := range []types.Kind{0, types.Nominal, types.Nominal + 1} {
-		if got := k.SQLType(); got != (sqltypes.Type{}) {
+		if got, ok := k.SQLType(); ok {
 			t.Errorf("the kind %v gives the type %s, want none", k, got.Name())
 		}
 	}

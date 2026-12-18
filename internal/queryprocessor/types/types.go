@@ -7,6 +7,11 @@
 // ordered scalar type. Nullable is a flag of a Type:
 // Nullable(T) is T with the flag.
 //
+// Each Kind before Nominal is one type of the generated list of the types of
+// SQL, and the compiler fails when the two have a different number of
+// types. The list gives what each such kind can do, and the groups of the
+// kinds, such as IsNumeric, put each such kind in one group.
+//
 // The functions that build a Type check the rules of the types: which type
 // can hold which, the limit of the nesting and of the fields of a Struct,
 // the names of the fields, and the digits of DECIMAL. So every Type that
@@ -73,13 +78,14 @@ type builtin struct {
 }
 
 // group is a set of kinds whose values are alike. Each kind of a type of the
-// list is in one group. Nominal and a value that is not a kind are in none,
-// which is the zero group.
+// list is in one group. Nominal and a value that is not a kind are in
+// groupNone.
 type group uint8
 
 // The groups.
 const (
-	groupBool group = iota + 1
+	groupNone group = iota
+	groupBool
 	groupInteger
 	groupFraction
 	groupText
@@ -123,24 +129,30 @@ var sqlTypes = func() (a [Nominal]sqltypes.Type) {
 func KindOf(t sqltypes.Type) Kind { return builtins.Get(t).kind }
 
 // SQLType returns the type of the list of the types of SQL that has the kind
-// k. It returns the zero sqltypes.Type for Nominal, whose types the list does
-// not have, and for a value that is not a kind.
-func (k Kind) SQLType() sqltypes.Type {
-	if k >= Nominal {
-		return sqltypes.Type{}
+// k. The second result is false for Nominal, whose types the list does not
+// have, and for a value that is not a kind.
+func (k Kind) SQLType() (sqltypes.Type, bool) {
+	if !k.Valid() || k == Nominal {
+		return sqltypes.Type{}, false
 	}
-	return sqlTypes[k]
+	return sqlTypes[k], true
 }
 
 // group returns the group of the kind k.
-func (k Kind) group() group { return builtins.Get(k.SQLType()).group }
+func (k Kind) group() group {
+	t, ok := k.SQLType()
+	if !ok {
+		return groupNone
+	}
+	return builtins.Get(t).group
+}
 
 // String returns the name of the kind in SQL, such as "INT64" or "Array".
 func (k Kind) String() string {
 	if k == Nominal {
 		return "NOMINAL"
 	}
-	if t := k.SQLType(); t != (sqltypes.Type{}) {
+	if t, ok := k.SQLType(); ok {
 		return t.Name()
 	}
 	return fmt.Sprintf("Kind(%d)", uint8(k))
@@ -152,7 +164,10 @@ func (k Kind) Valid() bool { return k >= Int64 && k <= Nominal }
 // Ordered reports whether the values of the kind k have an order: whether
 // the operators < and > take them, and a primary key and the key of a Map
 // can have the kind. Every kind but JSON, Array, Struct, and Map has one.
-func (k Kind) Ordered() bool { return k == Nominal || k.SQLType().Order() }
+func (k Kind) Ordered() bool {
+	t, ok := k.SQLType()
+	return k == Nominal || ok && t.Order()
+}
 
 // The methods below put each kind of a type of the list of the types of SQL
 // in one group. Nominal is in none of them: the kind of its underlying type
@@ -164,7 +179,10 @@ func (k Kind) IsComposite() bool { return k.group() == groupComposite }
 
 // IsNumeric reports whether the kind k is a number: INT64, UINT64, DECIMAL,
 // or FLOAT64.
-func (k Kind) IsNumeric() bool { return k.group() == groupInteger || k.group() == groupFraction }
+func (k Kind) IsNumeric() bool {
+	g := k.group()
+	return g == groupInteger || g == groupFraction
+}
 
 // IsInteger reports whether the kind k is an integer: INT64 or UINT64.
 func (k Kind) IsInteger() bool { return k.group() == groupInteger }

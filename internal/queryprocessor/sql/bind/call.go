@@ -593,14 +593,16 @@ func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 	case sqltypes.ArgRuleEquality:
 		return argType{
 			check: func(x *Expr, _ types.Type) bool {
-				return x.typ.Kind() == types.Nominal || x.typ.Kind().SQLType().Equality()
+				t, ok := x.typ.Kind().SQLType()
+				return x.typ.Kind() == types.Nominal || ok && t.Equality()
 			},
 			text: "a value of a type that = compares",
 		}
 	case sqltypes.ArgRuleOrder:
 		return argType{
 			check: func(x *Expr, _ types.Type) bool {
-				return x.typ.Kind() == types.Nominal || x.typ.Kind().SQLType().Order()
+				t, ok := x.typ.Kind().SQLType()
+				return x.typ.Kind() == types.Nominal || ok && t.Order()
 			},
 			text: "a value of a type with an order",
 		}

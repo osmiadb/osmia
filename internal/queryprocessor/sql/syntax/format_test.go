@@ -34,6 +34,12 @@ var formatExprs = []string{
 	"(SELECT id FROM t ORDER BY SWITCH $sort DEFAULT 'newest' WHEN 'newest' THEN id DESC WHEN 'oldest' THEN id END)",
 	"(SELECT id FROM t ORDER BY SWITCH $sort WHEN 'newest' THEN id DESC, a END)",
 	"(SELECT 1 FROM dead_letters(s.w) AS d WHERE d._redrive_count = 0)",
+	"CASE (SELECT a FROM t ORDER BY (switch)) WHEN 1 THEN 2 END",
+	"CASE ((SELECT a FROM t ORDER BY Switch)) WHEN 1 THEN 2 END",
+	"CASE (1 + (SELECT a FROM t ORDER BY SWITCH)) WHEN 1 THEN 2 END",
+	"CASE a WHEN 1 THEN x IN (SELECT b FROM t ORDER BY (switch)) WHEN 2 THEN 3 END",
+	"(SELECT a FROM t ORDER BY SWITCH $s WHEN 'x' THEN (SELECT b FROM u ORDER BY (switch)) WHEN 'y' THEN a END)",
+	"(SELECT a FROM t ORDER BY switch)", "(SELECT a FROM t ORDER BY switch, b)", "(SELECT a FROM t ORDER BY switch LIMIT $n)",
 }
 
 // Formatting an expression gives a text that parses to the same tree.
@@ -84,6 +90,9 @@ func TestFormatExprText(t *testing.T) {
 		"count(*) filter (where x)":      "count(*) FILTER (WHERE x)",
 		"cast(a as nullable(int64))":     "CAST(a AS NULLABLE(INT64))",
 		"x -- a comment\n = /* c */ 'y'": "x = 'y'",
+		"x IN (SELECT a FROM t ORDER BY (switch))":                        "x IN (SELECT a FROM t ORDER BY switch)",
+		"CASE ((SELECT a FROM t ORDER BY switch)) WHEN 1 THEN 2 END":      "CASE (SELECT a FROM t ORDER BY (switch)) WHEN 1 THEN 2 END",
+		"CASE (SELECT a FROM t ORDER BY (switch) DESC) WHEN 1 THEN 2 END": "CASE (SELECT a FROM t ORDER BY switch DESC) WHEN 1 THEN 2 END",
 	} {
 		e, err := ParseExpression(text)
 		if err != nil {

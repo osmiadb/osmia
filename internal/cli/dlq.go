@@ -99,8 +99,8 @@ type dlqTenant struct {
 // dlqPlan is the summary of the events that a run takes, in the order of
 // the tenants: with --tenant, its tenant; without it, the events with no
 // tenant of a target whose events have no TENANT KEY, or the tenants of a
-// target whose events have TENANT KEY in the order of their types and their
-// tenant IDs.
+// target whose events have TENANT KEY in the order of their tenant IDs as
+// values of the TENANT KEY column.
 type dlqPlan struct {
 	groups  []dlqGroup
 	tenants []dlqTenant
@@ -412,23 +412,41 @@ func (r *dlqRun) fenceTokenOf(tn *osmiav1.TenantKey) string {
 // crossSummary reads the count of the matching events of each tenant of a
 // target with the TENANT KEY key, for each _dead_letter_reason, with one
 // CROSS TENANT Query, and adds them to the plan. The rows come in the order
-// of the text of the tenant IDs.
+// of the values of the TENANT KEY column, so the rows of one tenant come
+// together.
 func (r *dlqRun) crossSummary(ctx context.Context, key dlqTenantKey, plan *dlqPlan) error {
 	req := &osmiav1.QueryRequest{Sql: r.crossSummarySQL(key.column)}
 	return r.query(ctx, req, "read the summary of the DLQ", func(values []*osmiav1.Value) error {
 		if len(values) != 4 {
 			return errors.New("the server returned a row of the summary of the DLQ that is not a tenant, a reason, a count, and a time")
 		}
-		id, ok := values[0].GetKind().(*osmiav1.Value_StringValue)
-		if !ok {
-			return errors.New("the server returned a row of the summary of the DLQ whose tenant is not one STRING")
+		id, err := tenantIDOf(values[0])
+		if err != nil {
+			return err
 		}
-		tn := &osmiav1.TenantKey{Type: key.typ, Id: id.StringValue}
-		if n := len(plan.tenants); n > 0 && plan.tenants[n-1].tenant.GetId() == id.StringValue {
+		tn := &osmiav1.TenantKey{Type: key.typ, Id: id}
+		if n := len(plan.tenants); n > 0 && plan.tenants[n-1].tenant.GetId() == id {
 			tn = plan.tenants[n-1].tenant
 		}
 		return plan.add(tn, values[1:])
 	})
+}
+
+// tenantIDOf returns the tenant ID of v, a value of a TENANT KEY column: a
+// STRING as it is, a UUID in its standard form, and an INT64 or a UINT64 in
+// decimal.
+func tenantIDOf(v *osmiav1.Value) (string, error) {
+	switch k := v.GetKind().(type) {
+	case *osmiav1.Value_StringValue:
+		return k.StringValue, nil
+	case *osmiav1.Value_UuidValue:
+		return k.UuidValue, nil
+	case *osmiav1.Value_Int64Value:
+		return strconv.FormatInt(k.Int64Value, 10), nil
+	case *osmiav1.Value_Uint64Value:
+		return strconv.FormatUint(k.Uint64Value, 10), nil
+	}
+	return "", errors.New("the server returned a row of the summary of the DLQ whose tenant is not a STRING, a UUID, an INT64, or a UINT64")
 }
 
 // summarySQL returns the Query of the summary of one tenant.
@@ -439,12 +457,9 @@ func (r *dlqRun) summarySQL() string {
 
 // crossSummarySQL returns the CROSS TENANT Query of the summary of every
 // tenant of a target whose TENANT KEY column is column. It groups and
-// orders the events by the text of their tenant IDs.
+// orders the events by the values of that column.
 func (r *dlqRun) crossSummarySQL(column *syntax.Ident) string {
-	tenant := syntax.FormatExpr(&syntax.Cast{
-		X:    &syntax.ColumnRef{Parts: []*syntax.Ident{column}},
-		Type: &syntax.Type{Kind: syntax.TypeString},
-	})
+	tenant := syntax.FormatIdent(column)
 	return "CROSS TENANT SELECT " + tenant + ", _dead_letter_reason, count(*), max(_dead_lettered_at) FROM dead_letters(" + syntax.FormatObjectName(r.targetName) + ")" +
 		r.where(false) + " GROUP BY " + tenant + ", _dead_letter_reason ORDER BY " + tenant + ", _dead_letter_reason"
 }

@@ -24,7 +24,7 @@ func FormatObjectName(n *ObjectName) string {
 // is not nested deeper than the text that e was parsed from.
 func FormatExpr(e Expr) string {
 	var f formatter
-	f.expr(e, precOr)
+	f.expr(e)
 	return f.b.String()
 }
 
@@ -171,16 +171,16 @@ func chainOp(op ChainOp) (string, int) {
 // in parentheses when e is looser.
 func (f *formatter) operand(e Expr, min int) {
 	if level(e) >= min {
-		f.expr(e, min)
+		f.expr(e)
 		return
 	}
 	f.b.WriteByte('(')
-	f.expr(e, precOr)
+	f.expr(e)
 	f.b.WriteByte(')')
 }
 
-// expr writes e, whose level is min or tighter.
-func (f *formatter) expr(e Expr, min int) {
+// expr writes e.
+func (f *formatter) expr(e Expr) {
 	switch e := e.(type) {
 	case *Literal:
 		f.literal(e)
@@ -252,7 +252,7 @@ func (f *formatter) expr(e Expr, min int) {
 		f.caseExpr(e)
 	case *Cast:
 		f.b.WriteString("CAST(")
-		f.expr(e.X, precOr)
+		f.expr(e.X)
 		f.b.WriteString(" AS ")
 		f.typ(e.Type)
 		f.b.WriteByte(')')
@@ -260,7 +260,7 @@ func (f *formatter) expr(e Expr, min int) {
 		f.call(e)
 	case *Optional:
 		f.b.WriteString("OPTIONAL (")
-		f.expr(e.Cond, precOr)
+		f.expr(e.Cond)
 		f.b.WriteByte(')')
 	case *Exists:
 		f.b.WriteString("EXISTS (")
@@ -284,7 +284,7 @@ func (f *formatter) expr(e Expr, min int) {
 			if i > 0 {
 				f.b.WriteString(", ")
 			}
-			f.expr(fd.X, precOr)
+			f.expr(fd.X)
 			f.alias(fd.Name)
 		}
 		f.b.WriteByte(')')
@@ -294,9 +294,9 @@ func (f *formatter) expr(e Expr, min int) {
 			if i > 0 {
 				f.b.WriteString(", ")
 			}
-			f.expr(k, precOr)
+			f.expr(k)
 			f.b.WriteString(" => ")
-			f.expr(e.Values[i], precOr)
+			f.expr(e.Values[i])
 		}
 		f.b.WriteByte(']')
 	default:
@@ -362,7 +362,7 @@ func (f *formatter) fold(e *Fold) {
 		// The names of a reference take each .name after them.
 		if first == OpField {
 			f.b.WriteByte('(')
-			f.expr(x, precOr)
+			f.expr(x)
 			f.b.WriteByte(')')
 		} else {
 			f.operand(x, prec+1)
@@ -381,7 +381,7 @@ func (f *formatter) fold(e *Fold) {
 		f.b.WriteString(text)
 		switch st.Op {
 		case OpIndex:
-			f.expr(st.Y, precOr)
+			f.expr(st.Y)
 			f.b.WriteByte(']')
 		case OpField:
 			f.ident(st.Name)
@@ -424,7 +424,7 @@ func (f *formatter) exprs(list []Expr) {
 		if i > 0 {
 			f.b.WriteString(", ")
 		}
-		f.expr(x, precOr)
+		f.expr(x)
 	}
 }
 
@@ -432,19 +432,39 @@ func (f *formatter) caseExpr(e *Case) {
 	f.b.WriteString("CASE")
 	if e.Operand != nil {
 		f.b.WriteByte(' ')
-		f.expr(e.Operand, precOr)
+		f.expr(e.Operand)
 	}
 	for _, w := range e.Whens {
-		f.b.WriteString(" WHEN ")
-		f.expr(w.Cond, precOr)
+		f.when()
+		f.expr(w.Cond)
 		f.b.WriteString(" THEN ")
-		f.expr(w.Then, precOr)
+		f.expr(w.Then)
 	}
 	if e.Else != nil {
 		f.b.WriteString(" ELSE ")
-		f.expr(e.Else, precOr)
+		f.expr(e.Else)
 	}
 	f.b.WriteString(" END")
+}
+
+// when writes WHEN after an expression or the items of ORDER BY. The parser
+// reads ORDER BY SWITCH when the token after ORDER BY is the word SWITCH and
+// the third token is WHEN. So when the text ends with a query in parentheses
+// whose ORDER BY is the one unquoted column switch, when puts that column
+// in parentheses. The text that the tree was parsed from had parentheses
+// around that column too, or around the query, where the text of the tree
+// has none, so the text does not nest deeper.
+func (f *formatter) when() {
+	const by = " ORDER BY "
+	s := f.b.String()
+	if n := len(s) - len(by+"switch)"); n >= 0 && s[n:n+len(by)] == by && equalFold(s[n+len(by):len(s)-1], "SWITCH") && s[len(s)-1] == ')' {
+		f.b.Reset()
+		f.b.WriteString(s[:n+len(by)])
+		f.b.WriteByte('(')
+		f.b.WriteString(s[n+len(by):])
+		f.b.WriteByte(')')
+	}
+	f.b.WriteString(" WHEN ")
 }
 
 func (f *formatter) call(e *Call) {
@@ -462,7 +482,7 @@ func (f *formatter) call(e *Call) {
 	f.b.WriteByte(')')
 	if e.Filter != nil {
 		f.b.WriteString(" FILTER (WHERE ")
-		f.expr(e.Filter, precOr)
+		f.expr(e.Filter)
 		f.b.WriteByte(')')
 	}
 }
@@ -585,7 +605,7 @@ func (f *formatter) query(q *Query) {
 	}
 	if q.Limit != nil {
 		f.b.WriteString(" LIMIT ")
-		f.expr(q.Limit, precOr)
+		f.expr(q.Limit)
 	}
 }
 
@@ -605,27 +625,27 @@ func (f *formatter) selectCore(s *Select) {
 	}
 	if s.Where != nil {
 		f.b.WriteString(" WHERE ")
-		f.expr(s.Where, precOr)
+		f.expr(s.Where)
 	}
 	if s.GroupBy != nil {
 		f.b.WriteString(" GROUP BY ")
 		f.exprs(s.GroupBy)
 		if s.Fill != nil {
 			f.b.WriteString(" FILL FROM ")
-			f.expr(s.Fill.From, precOr)
+			f.expr(s.Fill.From)
 			f.b.WriteString(" TO ")
-			f.expr(s.Fill.To, precOr)
+			f.expr(s.Fill.To)
 			f.b.WriteString(" STEP ")
-			f.expr(s.Fill.Step, precOr)
+			f.expr(s.Fill.Step)
 			if s.Fill.TimeZone != nil {
 				f.b.WriteString(" TIME ZONE ")
-				f.expr(s.Fill.TimeZone, precOr)
+				f.expr(s.Fill.TimeZone)
 			}
 		}
 	}
 	if s.Having != nil {
 		f.b.WriteString(" HAVING ")
-		f.expr(s.Having, precOr)
+		f.expr(s.Having)
 	}
 }
 
@@ -641,7 +661,7 @@ func (f *formatter) selectItems(items []*SelectItem) {
 		case it.Star:
 			f.b.WriteByte('*')
 		default:
-			f.expr(it.Expr, precOr)
+			f.expr(it.Expr)
 			f.alias(it.Alias)
 		}
 	}
@@ -682,7 +702,7 @@ func (f *formatter) orderItems(items []*OrderItem) {
 		if i > 0 {
 			f.b.WriteString(", ")
 		}
-		f.expr(it.Expr, precOr)
+		f.expr(it.Expr)
 		if it.Desc {
 			f.b.WriteString(" DESC")
 		}
@@ -703,7 +723,7 @@ func (f *formatter) orderSwitch(sw *OrderSwitch) {
 		f.literal(sw.Default)
 	}
 	for _, w := range sw.Branches {
-		f.b.WriteString(" WHEN ")
+		f.when()
 		f.literal(w.Label)
 		f.b.WriteString(" THEN ")
 		f.orderItems(w.OrderBy)

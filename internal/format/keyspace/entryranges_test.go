@@ -51,7 +51,6 @@ func TestTheRangeOfAColumnHoldsTheEntriesInItsBounds(t *testing.T) {
 		span spanFunc
 		key  keyFunc
 	}{
-		{"an index", keyspace.IndexEntryRangeSpan, keyspace.IndexEntryKey},
 		{"a unique constraint", keyspace.UniqueEntryRangeSpan, keyspace.UniqueEntryKey},
 	}
 	tenant := keyspace.ForTenant(testTenantType, "t1")

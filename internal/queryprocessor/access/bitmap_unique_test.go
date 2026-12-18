@@ -82,7 +82,7 @@ func TestABitmapUniqueLeafMatchesItsCondition(t *testing.T) {
 	var rows []row
 	add := func(id int64, u types.Value, a int64, b types.Value) {
 		r := encoded(t, tbl, []types.Value{types.Int64Value(id), u, types.Int64Value(a), b, types.Int64Value(id % 3)})
-		if err := ApplyBitmap(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
+		if err := Apply(m, statement(t), &tbl, "VALUES", Change{New: r}); err != nil {
 			t.Fatal(err)
 		}
 		rows = append(rows, row{id: id, rowID: r.RowID(), u: u, a: a, b: b})

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -33,20 +34,13 @@ func (n *Namespace) validate() error {
 	return nil
 }
 
-// ColumnID is the ID of a column in its table. The table gives the IDs from
-// 1 up, and never gives an ID twice, also after the column is dropped. A row
-// holds the value of a column under its ID.
-type ColumnID uint32
-
-// IndexID is the ID of an index in its table, given like a ColumnID.
-type IndexID uint32
-
-// ConstraintID is the ID of a constraint in its table, given like a
-// ColumnID. The primary key is a constraint.
-type ConstraintID uint32
-
-// LinkID is the ID of a table-level LINK in its table, given like a ColumnID.
-type LinkID uint32
+// The IDs of the parts of a table, as ids defines them.
+type (
+	ColumnID     = ids.ColumnID
+	IndexID      = ids.IndexID
+	ConstraintID = ids.ConstraintID
+	LinkID       = ids.LinkID
+)
 
 // KeyVersion is a version of the encoding of keys: of the keys of the rows
 // of a table, or of the keys of the entries of an index or of a unique

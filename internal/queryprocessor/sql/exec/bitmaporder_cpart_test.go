@@ -127,7 +127,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 		return &r
 	}
 	for id := range int64(n) {
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: row(id, id)}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: row(id, id)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -155,7 +155,7 @@ func projectedTable(t *testing.T, n int, changed []int64) (*catalog.Table, *page
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{Old: &old, New: row(id, int64(n)+id)}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{Old: &old, New: row(id, int64(n)+id)}); err != nil {
 			t.Fatal(err)
 		}
 	}

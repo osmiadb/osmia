@@ -34,7 +34,7 @@
 // and the metrics show.
 //
 // Single-column bitmap indexes and internal monotonic row IDs are maintained
-// through BitmapTxn (ApplyBitmap), and evaluated with 3-valued (True, False)
+// through BitmapTxn (Apply), and evaluated with 3-valued (True, False)
 // RoaringBitmap algebra (EvalBitmap). A scan in the order of one or more
 // indexes, with pages or without, reads through ScanBitmapPage, which stops
 // a page past a 64 MiB scanned-byte cutoff: it orders few or sparse

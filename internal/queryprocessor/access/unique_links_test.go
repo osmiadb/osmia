@@ -73,13 +73,13 @@ func TestTheChecksOfOneStatementShareTheSourcesOfTheirReads(t *testing.T) {
 			olds := make([]Change, n)
 			for i := range n {
 				row := encoded(t, parent, []types.Value{types.Int64Value(int64(i)), types.StringValue(fmt.Sprintf("c%d", i))})
-				if err := ApplyBitmap(m, statement(t), &parent, "VALUES", Change{New: row}); err != nil {
+				if err := Apply(m, statement(t), &parent, "VALUES", Change{New: row}); err != nil {
 					t.Fatal(err)
 				}
 				olds[i] = Change{Old: row, N: i}
 			}
 			m.resetCounters()
-			if err := ApplyBitmap(m, statement(t), &parent, "DELETE", olds...); err != nil {
+			if err := Apply(m, statement(t), &parent, "DELETE", olds...); err != nil {
 				t.Fatalf("DELETE of %d rows: %v", n, err)
 			}
 			distinct := map[catalog.ReadSource]bool{}
@@ -110,26 +110,26 @@ func TestTheChecksOfALinkToAUniqueConstraintSeeTheEndOfTheStatement(t *testing.T
 		return encoded(t, child, []types.Value{types.Int64Value(id), types.Null(), code})
 	}
 	a, b, n := prow(1, types.StringValue("A")), prow(2, types.StringValue("B")), prow(3, types.Null())
-	if err := ApplyBitmap(m, statement(t), &parent, "VALUES", Change{New: a}, Change{New: b, N: 1}, Change{New: n, N: 2}); err != nil {
+	if err := Apply(m, statement(t), &parent, "VALUES", Change{New: a}, Change{New: b, N: 1}, Change{New: n, N: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ApplyBitmap(m, statement(t), &child, "VALUES", Change{New: crow(10, types.StringValue("A"))}, Change{New: crow(11, types.StringValue("B")), N: 1}); err != nil {
+	if err := Apply(m, statement(t), &child, "VALUES", Change{New: crow(10, types.StringValue("A"))}, Change{New: crow(11, types.StringValue("B")), N: 1}); err != nil {
 		t.Fatalf("INSERT of rows that name the tuples of rows: %v", err)
 	}
-	err := ApplyBitmap(m, statement(t), &child, "VALUES", Change{New: crow(12, types.StringValue("Z"))})
+	err := Apply(m, statement(t), &child, "VALUES", Change{New: crow(12, types.StringValue("Z"))})
 	wantReason(t, "INSERT of a row that names no tuple", err, reasons.ReferenceViolation)
 
-	err = ApplyBitmap(m, statement(t), &parent, "UPDATE", Change{Old: a, New: prow(1, types.StringValue("Q"))})
+	err = Apply(m, statement(t), &parent, "UPDATE", Change{Old: a, New: prow(1, types.StringValue("Q"))})
 	wantReason(t, "UPDATE of a tuple that a row names", err, reasons.DependentsExist)
-	err = ApplyBitmap(m, statement(t), &parent, "DELETE", Change{Old: b})
+	err = Apply(m, statement(t), &parent, "DELETE", Change{Old: b})
 	wantReason(t, "DELETE of a row whose tuple a row names", err, reasons.DependentsExist)
 	a2, b2 := prow(1, types.StringValue("B")), prow(2, types.StringValue("A"))
-	if err := ApplyBitmap(m, statement(t), &parent, "UPDATE", Change{Old: a, New: a2}, Change{Old: b, New: b2, N: 1}); err != nil {
+	if err := Apply(m, statement(t), &parent, "UPDATE", Change{Old: a, New: a2}, Change{Old: b, New: b2, N: 1}); err != nil {
 		t.Fatalf("UPDATE that swaps the tuples of two rows: %v", err)
 	}
 
 	m.resetCounters()
-	if err := ApplyBitmap(m, statement(t), &parent, "DELETE", Change{Old: n}); err != nil {
+	if err := Apply(m, statement(t), &parent, "DELETE", Change{Old: n}); err != nil {
 		t.Fatalf("DELETE of a row whose tuple holds a NULL: %v", err)
 	}
 	for _, src := range m.readSources {

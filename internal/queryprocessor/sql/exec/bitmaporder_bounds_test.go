@@ -64,7 +64,7 @@ func statusTableOf(t *testing.T, n int, used uint64, status func(id int64) int64
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(tx, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

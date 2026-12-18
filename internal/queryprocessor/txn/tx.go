@@ -64,6 +64,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -95,26 +96,13 @@ type Snapshot interface {
 	// Check returns SNAPSHOT_EXPIRED when the transaction held the snapshot
 	// past its limit.
 	Check() error
-	// Cursor returns a Cursor of the state. The caller closes it before the
-	// snapshot.
-	Cursor() (Cursor, error)
+	// Cursor returns a RangeCursor of the state. The caller closes it
+	// before the snapshot.
+	Cursor() (cursor.RangeCursor, error)
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
 	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
 	// Close ends the snapshot.
-	Close() error
-}
-
-// Cursor reads ranges of a state one after another, each as Scan reads it.
-// It keeps what it read open between the reads, so a read of a range near
-// the range before it reads less: the reads of ranges in the order of
-// their keys move forward through the data. A Cursor is for one goroutine.
-// Close releases it, and returns the first error of a read of the data. The
-// type is an alias of an interface with no name, so that the storage
-// declares the same type without an import of this package.
-type Cursor = interface {
-	Scan(lower, upper []byte, fn func(key, value []byte) error) error
-	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
 	Close() error
 }
 
@@ -756,8 +744,8 @@ func (t *Tx) RecordReadReverseBitmap(src catalog.ReadSource, tableID, indexID ui
 }
 
 // ReadCursor reads ranges one after another, each as the LookupRange or
-// the LookupRangeReverse of a transaction reads it, through one Cursor of
-// the state: it records no read. The statement that opened it closes it
+// the LookupRangeReverse of a transaction reads it, through one RangeCursor
+// of the state: it records no read. The statement that opened it closes it
 // before it ends.
 type ReadCursor interface {
 	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
@@ -767,8 +755,8 @@ type ReadCursor interface {
 
 // Cursor returns a ReadCursor whose reads are reads of t, as LookupRange
 // makes them: each read fails at once when t failed before, and reads the
-// writes of t over the snapshot. It reads the snapshot through one Cursor of
-// the snapshot. The caller closes it before t ends.
+// writes of t over the snapshot. It reads the snapshot through one RangeCursor
+// of the snapshot. The caller closes it before t ends.
 func (t *Tx) Cursor() (ReadCursor, error) {
 	c, err := t.snapshot.Cursor()
 	if err != nil {
@@ -781,10 +769,10 @@ func (t *Tx) Cursor() (ReadCursor, error) {
 type txCursor struct {
 	t      *Tx
 	state  cursorState
-	shared Cursor
+	shared cursor.RangeCursor
 }
 
-func (c *txCursor) sharedCursor() (Cursor, error) {
+func (c *txCursor) sharedCursor() (cursor.RangeCursor, error) {
 	if c.shared == nil {
 		sc, err := c.t.sharedSnapshot.Cursor()
 		if err != nil {
@@ -844,7 +832,7 @@ func (c *txCursor) Close() error {
 // cursorState is the state State that scans through the Cursor c.
 type cursorState struct {
 	State
-	c Cursor
+	c cursor.RangeCursor
 }
 
 func (s cursorState) Scan(lower, upper []byte, fn func(key, value []byte) error) error {

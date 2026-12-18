@@ -137,6 +137,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -177,9 +178,9 @@ type View interface {
 	// value, in the reverse order of the keys. A nil upper is after every
 	// key.
 	ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error
-	// Cursor returns a Cursor of the state. The caller closes it before the
-	// view.
-	Cursor() (txn.Cursor, error)
+	// Cursor returns a RangeCursor of the state. The caller closes it
+	// before the view.
+	Cursor() (cursor.RangeCursor, error)
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
 	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)

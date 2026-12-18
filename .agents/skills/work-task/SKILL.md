@@ -42,7 +42,7 @@ Check each axis that applies to this slice:
 
 | Case | NG | OK |
 | --- | --- | --- |
-| A value that may be missing | A zero value, `-1`, `""`, or a nil `*T` that means "missing" | An explicit presence flag (`v, ok`) kept apart from `error` |
+| A value that may be missing | A zero value, `-1`, `""`, a nil `*T`, or a `hasX` flag beside `x` that means "missing" | `opt.Val[T]` in a field, a parameter, an element, or beside an `error`; `(v, ok)` from a lookup that cannot fail |
 | An object that another package owns | A pointer that the caller can keep after the owner frees the object | A copy, or a handle of the owning package with an explicit release |
 | A failed read or write | Folded into "missing", or only logged | An `error` returned to the caller, apart from "missing" |
 | A value of several shapes | One struct with a `kind` field, fields that hold only in some modes, or booleans kept in sync | A sealed interface with one type per shape, and an exhaustive `switch` |

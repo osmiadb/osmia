@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -609,9 +610,9 @@ func (l *lazyShared) ScanReverse(lower, upper []byte, fn func(key, value []byte)
 	return l.pinned.ScanReverse(lower, upper, fn)
 }
 
-// Cursor returns a Cursor that checks the SHARED table of each range that
-// it reads.
-func (l *lazyShared) Cursor() (txn.Cursor, error) { return &lazyCursor{l: l}, nil }
+// Cursor returns a RangeCursor that checks the SHARED table of each range
+// that it reads.
+func (l *lazyShared) Cursor() (cursor.RangeCursor, error) { return &lazyCursor{l: l}, nil }
 
 // StreamEvent fails: the projection holds no event.
 func (l *lazyShared) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
@@ -651,11 +652,11 @@ func (l *lazyShared) Close() error {
 	return l.pinned.Close()
 }
 
-// lazyCursor is a Cursor of a lazyShared. It opens the Cursor of the pinned
-// snapshot at its first read.
+// lazyCursor is a RangeCursor of a lazyShared. It opens the RangeCursor of
+// the pinned snapshot at its first read.
 type lazyCursor struct {
 	l *lazyShared
-	c txn.Cursor
+	c cursor.RangeCursor
 }
 
 func (c *lazyCursor) open(lower []byte) error {

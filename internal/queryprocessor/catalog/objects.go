@@ -8,16 +8,15 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/ids"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
-// ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
-// Consumer, Schedule, or token. The instance gives the IDs from 1 up, and
-// never gives an ID twice, also after the object is dropped. 0 is no object.
-type ObjectID uint64
+// ObjectID is the ID of a catalog object, as ids defines it.
+type ObjectID = ids.ObjectID
 
 // NoNamespace is the namespace ID in the name key of a namespace. A namespace
 // is in no namespace, so the part of its key has 0, which is no object ID.

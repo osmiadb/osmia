@@ -127,7 +127,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 	rows := make([]pathRow, n)
 	for id := range n {
 		rows[id] = rowOf(id, false)
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -148,7 +148,7 @@ func pathsTable(t *testing.T, n int64, changed []int64) (*catalog.Table, *pageTe
 			t.Fatal(err)
 		}
 		rows[id] = rowOf(id, true)
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -812,7 +812,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -829,7 +829,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 		if id%5 == 0 {
 			rows[id].p = 1
 		}
-		if err := access.ApplyBitmap(kv, acct, &it, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
+		if err := access.Apply(kv, acct, &it, "VALUES", access.Change{New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -850,7 +850,7 @@ func linkedTables(t *testing.T, n int64, changed []int64) (*catalog.Table, *page
 			t.Fatal(err)
 		}
 		rows[id].d = 400 + id%7
-		if err := access.ApplyBitmap(kv, acct, &it, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
+		if err := access.Apply(kv, acct, &it, "VALUES", access.Change{Old: &old, New: encode(rows[id])}); err != nil {
 			t.Fatal(err)
 		}
 	}

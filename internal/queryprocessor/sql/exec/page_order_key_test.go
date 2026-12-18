@@ -54,7 +54,7 @@ func orderKeyTable(t *testing.T, rows []orderKeyRow) *pageTestTxn {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
 			t.Fatal(err)
 		}
 	}

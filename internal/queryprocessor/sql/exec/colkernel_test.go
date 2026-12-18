@@ -73,7 +73,7 @@ func tsWorld(t *testing.T, n int, seed uint64) (*pageTestTxn, *colTestTxn) {
 	}
 	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	apply := func(c access.Change) {
-		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", c); err != nil {
+		if err := access.Apply(kv, acct, &at, "VALUES", c); err != nil {
 			t.Fatal(err)
 		}
 	}

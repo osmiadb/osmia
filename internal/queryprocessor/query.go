@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/cursor"
 	"github.com/osmiadb/osmia/internal/fencetoken"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
@@ -595,11 +596,11 @@ type queryCursor struct {
 	q *queryRead
 	// c and sharedC are the cursors of the views, or nil after they closed.
 	// The mutex of q guards them.
-	c       txn.Cursor
-	sharedC txn.Cursor
+	c       cursor.RangeCursor
+	sharedC cursor.RangeCursor
 }
 
-func (c *queryCursor) cursorFor(shared bool, v View) (txn.Cursor, error) {
+func (c *queryCursor) cursorFor(shared bool, v View) (cursor.RangeCursor, error) {
 	if !shared {
 		return c.c, nil
 	}

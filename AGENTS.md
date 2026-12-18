@@ -46,6 +46,7 @@ The three principles below shape the code. Each one gives its reason.
    * Give each kind of ID, position, and unit its own Go type. Do not pass a raw `uint64` or `string` for it.
    * Write a value of several shapes as a sealed set of types. Do not use one struct with fields that hold only in some modes.
    * Keep a missing value, a borrowed object, and a failed I/O apart. Do not code them as a zero value, a nil pointer, or a sentinel.
+   * Write a value that may be missing as `opt.Val[T]` of `internal/opt`. This holds in four places: a struct field, a parameter, an element of a collection, and a result beside an `error`, as `(opt.Val[T], error)`. A lookup that cannot fail returns `(T, bool)`. `T` is never a pointer, a map, or an interface.
    * A call that can fail returns an `error`. Do not keep a sticky error in a field. Do not find a capability with a type assertion.
    * Why: the compiler checks every caller on every build. A test finds a wrong value only on the paths that it runs.
 2. Give each piece of state one owning package.

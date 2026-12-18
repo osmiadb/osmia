@@ -868,10 +868,16 @@ func (e *outboxEngine) gens(s *outboxSender, g keyspace.OutboxGroup, dest int) o
 
 // due reports whether the group g of s is due at now: its last try waits
 // neither for a wake nor for a time after now, or it has no state and the
-// summary does not hold it back. It marks the state as seen by the pass.
+// summary does not hold it back. It marks the state, and the target when
+// the delivery logged it as dropped, as seen by the pass: a group of the
+// target that waits keeps the target logged until its events are
+// discarded.
 func (e *outboxEngine) due(s *outboxSender, g keyspace.OutboxGroup, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.logged[g.Target]; ok {
+		s.logged[g.Target] = s.pass
+	}
 	st, ok := s.groups[g]
 	if ok {
 		st.pass = s.pass

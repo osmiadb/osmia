@@ -559,6 +559,50 @@ func TestTheDropOfTheTargetDiscardsItsEvents(t *testing.T) {
 	})
 }
 
+// A group of a dropped target whose try waits while the delivery discards
+// the events of another group of the target keeps the target logged: the
+// delivery logs outbox_event_discarded once for the target on the shard,
+// also when a later pass discards the events of the group that waited.
+// The executor runs in the stepped mode, also with the flag
+// -background-free, so that a pass between the two discards skips the
+// group that waits.
+func TestAGroupThatWaitsKeepsItsDroppedTargetLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		v := clock.NewVirtual(clock.Real{})
+		n := leadNode(t, manualExecutor(t, Options{InMemory: true, Clock: v, Logger: logging.New(&buf, slog.LevelInfo)}))
+		events, _ := outboxTargets(t, n)
+		ts := distinctTenants(t, 3)
+		a, b, c := ts[0], ts[1], ts[2]
+		st := &stallTransport{outboxTransport: n.outbox.t, stall: map[keyspace.Tenant]reasons.Error{tenantOf(b): reasons.TenantQuotaExceeded, tenantOf(c): reasons.TenantQuotaExceeded}, tries: map[keyspace.OutboxGroup]int{}}
+		n.outbox.t = st
+		emitAsync(t, n, a, events, b, 'd', 1)
+		emitAsync(t, n, a, events, c, 'e', 1)
+		n.o.Executor.RunUntilQuiet()
+		delete(st.stall, tenantOf(b))
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.DescriptorKey(events.id)},
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, events.name)},
+		}, nil)
+		sh := shardOf(n, a)
+		gc := keyspace.OutboxGroup{Src: tenantOf(a), Dst: tenantOf(c), Target: uint64(events.id)}
+		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 1 {
+			t.Fatalf("the sender holds %d groups after the drop of their target, want the group of the receiver that waits", got)
+		}
+		if r, ok := n.outbox.lastError(sh.id, gc); !ok || r != reasons.TenantQuotaExceeded.Reason() {
+			t.Fatalf("the group of the receiver that waits has the reason %q, %v, want TENANT_QUOTA_EXCEEDED", r, ok)
+		}
+		delete(st.stall, tenantOf(c))
+		backgroundtest.RunFor(t, n.o.Executor, v, outboxRetryMax)
+		if got := countKeys(t, sh, keyspace.OutboxDestIndexAllSpan()); got != 0 {
+			t.Errorf("the sender holds %d groups after the end of the backoff, want 0", got)
+		}
+		if lines := strings.Count(buf.String(), `"event":"outbox_event_discarded"`); lines != 1 {
+			t.Errorf("the log has %d lines of outbox_event_discarded, want one for the target on the shard:\n%s", lines, buf.String())
+		}
+	})
+}
+
 // advanceHours moves the clock v by h hours, and runs the executor of n
 // until quiet: each task whose time came in between runs once.
 func advanceHours(t *testing.T, n *Node, v *clock.Virtual, h int) {

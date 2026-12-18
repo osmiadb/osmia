@@ -39,12 +39,10 @@ func (b binder) bindExplain(e *syntax.Explain) (Statement, error) {
 	if j, ok := e.Statement.(*syntax.StartJob); ok && j.Statement.Kind() == statements.AlterTable {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no START JOB ALTER TABLE: the job of a DDL statement reads no rows that EXPLAIN shows")
 	}
-	prevQuery, prevReadOnly := b.query, b.readOnly
 	if !kind.Class().Sends(statements.RpcQuery) {
 		b.query, b.readOnly = false, false
 	}
 	s, err := b.statement(e.Statement)
-	b.query, b.readOnly = prevQuery, prevReadOnly
 	if err != nil {
 		return nil, err
 	}

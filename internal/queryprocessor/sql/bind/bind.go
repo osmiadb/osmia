@@ -423,7 +423,8 @@ type binder struct {
 }
 
 // bindConfig is what the request and the parser give the bind of a
-// statement. It does not change while the binder binds the statement.
+// statement. Only query and readOnly change, on a copy of the binder for
+// the statement inside EXPLAIN.
 type bindConfig struct {
 	catalog   Catalog
 	scope     TenantScope
@@ -572,6 +573,9 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	st, err := b.statement(p.Statement)
 	if err != nil {
 		return Bound{}, err
+	}
+	if _, ok := st.(*Nothing); ok {
+		return Bound{Statement: st}, nil
 	}
 	params, err := b.paramTable()
 	if err != nil {

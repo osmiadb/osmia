@@ -684,6 +684,9 @@ type Adjudicator struct {
 	// (Window W2). Only tests set them.
 	afterPreload func(context.Context)
 	afterRetry   func(context.Context)
+	// beforeFill, when non-nil, runs in decide under the token of serial
+	// before the fill of the marks of the entry. Only tests set it.
+	beforeFill func()
 }
 
 // Start starts the Adjudicator of a term on c.
@@ -1207,7 +1210,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
 	}
-	restored, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
+	deleted, retryCounters := a.counters.prepareDeleted(req.Marks, req.Mutations, pre.counters, a.readChunk != nil)
 	if retryCounters {
 		return commitrequest.Answer{}, true, nil
 	}
@@ -1223,7 +1226,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if !ok {
 		return commitrequest.Answer{}, true, nil
 	}
-	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored, raises)
+	if a.beforeFill != nil {
+		a.beforeFill()
+	}
+	mutations, filled := a.fill(req.Mutations, req.Marks, now, deleted, raises)
 	if fenceWrites {
 		mutations = append(slices.Clip(mutations), fenceMutation)
 	}
@@ -1413,12 +1419,14 @@ func (a *Adjudicator) promoteDue(ctx context.Context, pre *preloaded, now time.T
 
 // fill returns the mutations of an entry: mutations, and then the write of
 // each mark of marks. now is the leader time of the entry. A mark of a
-// counter that the Adjudicator no longer holds writes nothing. fill also
-// returns the value that each other mark of a counter writes. The caller
+// counter that the Adjudicator no longer holds writes nothing, unless the
+// entry deletes the counter: then it writes the counter of deleted, as
+// prepareDeleted returned it. fill also returns the value that each other
+// mark of a counter writes. The caller
 // holds the token of serial, so the values of the marks follow the order of
 // the LSNs. A mark of a counter of raises writes the value raised, also when
 // the Adjudicator does not hold the counter.
-func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, restored map[string][]byte, raises map[string]raising) ([]logentry.Mutation, []filled) {
+func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.Mark, now time.Time, deleted map[string]deletedCounter, raises map[string]raising) ([]logentry.Mutation, []filled) {
 	if len(marks) == 0 {
 		return mutations, nil
 	}
@@ -1444,10 +1452,17 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 			}
 			c, high := a.counters.value(m.Key)
 			if c == nil {
-				if raw, ok := restored[string(m.Key)]; ok {
-					out = append(out, logentry.TablePut{Key: m.Key, Value: raw})
+				d, ok := deleted[string(m.Key)]
+				if !ok {
+					continue
 				}
-				continue
+				if d.c == nil {
+					if len(d.data) > 0 {
+						out = append(out, logentry.TablePut{Key: m.Key, Value: d.data})
+					}
+					continue
+				}
+				c, high = d.c, a.counters.highOf(d.c)
 			}
 			v = high
 			counters = append(counters, filled{c: c, value: v})

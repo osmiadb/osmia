@@ -582,6 +582,60 @@ func TestCommitRestoresAnEvictedCounterDeletedByTheSameBatch(t *testing.T) {
 	}
 }
 
+// A batch deletes a counter, as PURGE TENANT does, and writes it with its
+// mark, as an INSERT after the PURGE TENANT in the same transaction does.
+// The Adjudicator holds the counter when it decides the batch, and a take of
+// another counter lets go of it before the fill of the entry. The entry
+// still writes the counter after its delete, so the counter stays at the
+// numbers that it gave.
+func TestCommitWritesADeletedCounterThatATakeLetGoBeforeTheFill(t *testing.T) {
+	j := newJournal(0)
+	s := &appliedState{j: j, kv: map[string][]byte{}}
+	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: s.readChunk(t), MaxHeldCounters: 1})
+	mark := counterMark("c")
+	for want := uint64(1); want <= 2; want++ {
+		if n, err := a.TakeNumber(t.Context(), mark, 100, 0, fresh, s.readCounter(t, mark.Key)); err != nil || n != want {
+			t.Fatalf("TakeNumber(c) = %d, %v, want %d", n, err, want)
+		}
+	}
+	// The entry writes the counter, so a take of another counter can let go
+	// of it without an entry of its own.
+	saved := commit(t, a, Request{Marks: []Mark{mark}})
+	if n, ok := written(t, j, saved.LSN, "c"); !ok || n != 2 {
+		t.Fatalf("the entry of the mark wrote %d (%v), want 2", n, ok)
+	}
+	fills := 0
+	a.beforeFill = func() {
+		fills++
+		if _, err := a.TakeNumber(t.Context(), counterMark("d"), 100, 0, fresh, s.readCounter(t, []byte("d"))); err != nil {
+			t.Error(err)
+		}
+		a.counters.mu.Lock()
+		_, held := a.counters.held["c"]
+		a.counters.mu.Unlock()
+		if held {
+			t.Error("the take of the counter d did not let go of the counter c")
+		}
+	}
+	ans := commit(t, a, Request{
+		Mutations: []logentry.Mutation{
+			logentry.TableDeleteRange{Lower: []byte("b"), Upper: []byte("d")},
+			logentry.TablePut{Key: []byte("row"), Value: []byte("v")},
+		},
+		Marks: []Mark{mark},
+	})
+	a.beforeFill = nil
+	if fills != 1 {
+		t.Fatalf("the commit filled its entry %d times, want once", fills)
+	}
+	if n, ok := written(t, j, ans.LSN, "c"); !ok || n != 2 {
+		t.Fatalf("the entry that deletes the counter c and has its mark wrote %d (%v), want 2 after the delete", n, ok)
+	}
+	if n, err := a.TakeNumber(t.Context(), mark, 100, 0, ans.LSN, s.readCounter(t, mark.Key)); err != nil || n != 3 {
+		t.Fatalf("TakeNumber(c) after the entry = %d, %v, want 3", n, err)
+	}
+}
+
 // unwritten selects up to flush dirty counters in deterministic (at, key)
 // ascending order, regardless of map iteration order.
 func TestUnwrittenSortsDirtyCountersDeterministically(t *testing.T) {
@@ -697,6 +751,12 @@ func (s *appliedState) apply(t *testing.T) {
 				s.kv[string(m.Key)] = slices.Clone(m.Value)
 			case logentry.TableDelete:
 				delete(s.kv, string(m.Key))
+			case logentry.TableDeleteRange:
+				for k := range s.kv {
+					if k >= string(m.Lower) && k < string(m.Upper) {
+						delete(s.kv, k)
+					}
+				}
 			}
 		}
 		s.applied = next

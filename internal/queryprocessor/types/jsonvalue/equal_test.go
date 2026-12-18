@@ -16,7 +16,7 @@ func mustParse(t *testing.T, text string) string {
 	if err != nil {
 		t.Fatalf("Parse(%q): %v", text, err)
 	}
-	return form
+	return form.Text()
 }
 
 // = ignores the order of the keys, and compares numbers by their value and
@@ -222,8 +222,12 @@ func FuzzEqualNumbers(f *testing.F) {
 	f.Fuzz(func(t *testing.T, a, b string) {
 		var forms [2]string
 		for i, s := range []string{a, b} {
-			form, err := Parse(s)
-			if err != nil || form[0] != '-' && (form[0] < '0' || form[0] > '9') {
+			doc, err := Parse(s)
+			if err != nil {
+				return
+			}
+			form := doc.Text()
+			if form[0] != '-' && (form[0] < '0' || form[0] > '9') {
 				return
 			}
 			// big.Rat holds 10^exponent in full: keep the exponents small.

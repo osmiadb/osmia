@@ -132,7 +132,7 @@ func (w *world) row(tn tenant.Key, id int64) []types.Value {
 		vals[colNote] = types.StringValue(strings.Repeat(string(rune('a'+w.r.IntN(26))), n))
 	}
 	if w.r.IntN(3) > 0 {
-		vals[colDoc] = types.JSONValue(fmt.Sprintf(`{"k":%d}`, w.r.IntN(50)))
+		vals[colDoc] = typestest.JSON(fmt.Sprintf(`{"k":%d}`, w.r.IntN(50)))
 	}
 	if w.r.IntN(5) > 0 {
 		vals[colRatio] = types.Float64Value(float64(w.r.IntN(10000)) / 7)
@@ -603,15 +603,26 @@ func TestABitmapScanReadsTheSealedRowsFromTheFiles(t *testing.T) {
 }
 
 // A columnar scan reads no row of the KV Store for a column that the files
-// hold, gives lateValue in a late column whose value the files do not hold,
-// and Materialize then reads the row. Zones skip the Row Groups whose
-// values are out of the bounds.
+// hold, gives NULL in a late column whose value the files do not hold, and
+// Materialize then reads the row. A row of the KV Store whose late column
+// is NULL keeps NULL, and one whose late columns hold values needs no read.
+// Zones skip the Row Groups whose values are out of the bounds.
 func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	w := newWorld(t, 4)
 	w.insert(1000)
 	for _, tn := range w.tenants {
 		w.seal(tn, false, 200)
 	}
+	// Rows after the seal come from the KV Store: one whose late columns
+	// are NULL, and one whose late columns hold values.
+	tn := w.tenants[0]
+	name, _ := tn.Get()
+	nullID, fullID := w.nextID+1, w.nextID+2
+	w.nextID += 2
+	w.commit(func(tx *txn.Tx, acct *account.Statement) {
+		w.apply(tx, acct, access.Change{New: w.encode([]types.Value{types.StringValue(name), types.Int64Value(nullID), types.Null(), types.Int64Value(1), types.Null(), types.Null(), types.Null()})})
+		w.apply(tx, acct, access.Change{New: w.encode([]types.Value{types.StringValue(name), types.Int64Value(fullID), types.Null(), types.Int64Value(1), types.StringValue(strings.Repeat("n", 900)), typestest.JSON(`{"k":1}`), types.Null()})})
+	})
 	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
 
 	points := map[keys.Kind]int{}
@@ -624,7 +635,8 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if n != 3000 || points[keys.TableRow] != 0 {
+	// The two rows after the seal come from the KV Store.
+	if n != 3002 || points[keys.TableRow] != 2 {
 		t.Errorf("a columnar scan of the columns of the files gives %d rows, and reads %d rows of the KV Store", n, points[keys.TableRow])
 	}
 
@@ -638,20 +650,24 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	}
 	points = map[keys.Kind]int{}
 	tx = w.tx(true, points)
-	late, fetched := 0, 0
+	late, fetched, kept := 0, 0, 0
+	readOf := map[int64]int{}
 	opts = &access.ColumnarScan{Columnar: tx, Late: []int{colNote, colDoc}}
 	err := access.ScanColumnar(tx, tx.Statement(0), w.tbl, rng, colSource("rows"), opts, func(row access.Row, _ int) (bool, error) {
-		if access.IsLate(row.Values[colNote]) || access.IsLate(row.Values[colDoc]) {
+		before := points[keys.TableRow]
+		id := row.Values[colID].AsInt64()
+		if row.Values[colNote].IsNull() || row.Values[colDoc].IsNull() {
 			late++
 		}
-		if row.Values[colScore].IsNull() || row.Values[colScore].AsInt64() >= 10 {
+		if id != nullID && id != fullID && (row.Values[colScore].IsNull() || row.Values[colScore].AsInt64() >= 10) {
 			return true, nil
 		}
-		before := points[keys.TableRow]
+		kept++
 		if err := access.Materialize(tx, w.tbl, row.Values, []int{colNote, colDoc}); err != nil {
 			return false, err
 		}
 		fetched += points[keys.TableRow] - before
+		readOf[id] = points[keys.TableRow] - before
 		if !want[rowText(row.Values)] {
 			t.Errorf("Materialize gives %v, which no row of the KV Store is", row.Values)
 		}
@@ -660,8 +676,13 @@ func TestAColumnarScanReadsTheRowsForTheirLateColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if late == 0 || fetched == 0 || points[keys.TableRow] != fetched {
-		t.Errorf("a scan with late columns gives %d rows with late values, Materialize reads %d rows, and the scan %d rows", late, fetched, points[keys.TableRow])
+	if late == 0 || fetched == 0 || kept == 0 {
+		t.Errorf("a scan with late columns gives %d rows with NULL in a late column, keeps %d, and Materialize reads %d rows", late, kept, fetched)
+	}
+	// Materialize reads the row of the KV Store whose late columns are NULL
+	// again, and not the row whose late columns hold values.
+	if readOf[nullID] != 1 || readOf[fullID] != 0 {
+		t.Errorf("the scan and Materialize read the row of the KV Store with NULL late columns %d times, and the row with late values %d times", readOf[nullID], readOf[fullID])
 	}
 
 	w.proj.RowGroups = 0

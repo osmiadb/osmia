@@ -212,17 +212,24 @@ const KeyMaxBytes = 4 << 10
 // Row is a row of a table: its values, one for each column of the table in
 // the order of its columns, and its key. A Row from Encode also has the
 // value that the table stores. rowID is the internal monotonic row ID for
-// tables with row IDs (0 when absent).
+// tables with row IDs (0 when absent). lacksLate is true when a columnar
+// scan left out the value of a late column of the row.
 type Row struct {
 	Values     []types.Value
 	cursor     []types.Value
 	key, value []byte
 	rowID      uint64
+	lacksLate  bool
 }
 
 // RowID returns the internal row ID of r, or 0 when r belongs to a table
 // without row IDs.
 func (r Row) RowID() uint64 { return r.rowID }
+
+// LacksLate reports whether a columnar scan left out the value of a late
+// column of r, which its .cpart file does not hold: r holds NULL there, and
+// Materialize reads the value.
+func (r Row) LacksLate() bool { return r.lacksLate }
 
 // CursorValues returns a copy of r.Values with scanned index key columns
 // substituted when an index entry disagrees with the table row, or nil when

@@ -351,6 +351,7 @@ func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []type
 					continue
 				}
 			}
+			r.markLate(s, row)
 			if more, err := out(row.Values, size); err != nil || !more {
 				return false, err
 			}
@@ -365,18 +366,34 @@ func (r *run) colFilter(n *plan.Filter, s *plan.Scan, env *bind.Env, left []type
 		if err != nil || !ok {
 			return err == nil, err
 		}
+		r.markLate(s, row)
 		return out(row.Values, size)
 	})
 }
 
+// markLate records that the scan s gave a row without the value of a late
+// column, when row is one.
+func (r *run) markLate(s *plan.Scan, row access.Row) {
+	if row.LacksLate() {
+		r.lacksLate[s] = true
+	}
+}
+
 // materialize runs the Materialize n: it passes each row of its input with
 // the values of its late columns, which it reads from the row in the table
-// for a row of a .cpart file that does not hold them.
+// for a row of a .cpart file that does not hold them. A scan marks such a
+// row before the row reaches the Materialize, and the rows lose the mark on
+// the way, so the Materialize reads each row with NULL in a late column
+// once the scan marked one (access.Materialize). A scan that marked none,
+// such as a scan of the KV Store or of the keys of an index, which can
+// leave out the primary key, gives each row with its values.
 func (r *run) materialize(n *plan.Materialize, env *bind.Env, left []types.Value, out emit) error {
 	t := r.table(n.Scan.Table.TableRef)
 	return r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
-		if err := access.Materialize(r.tx, t, row, n.Late); err != nil {
-			return false, err
+		if r.lacksLate[n.Scan] {
+			if err := access.Materialize(r.tx, t, row, n.Late); err != nil {
+				return false, err
+			}
 		}
 		return out(row, size)
 	})

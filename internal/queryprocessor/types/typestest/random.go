@@ -8,7 +8,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -148,11 +147,7 @@ func Value(r *rand.Rand, t types.Type) types.Value {
 		iv, _ := timeval.IntervalFromMicros(m)
 		return types.IntervalValue(iv)
 	case types.JSON:
-		text, err := jsonvalue.Parse(jsonDocs[r.IntN(len(jsonDocs))])
-		if err != nil {
-			panic(err)
-		}
-		return types.JSONValue(text)
+		return JSON(jsonDocs[r.IntN(len(jsonDocs))])
 	case types.Array:
 		elems := make([]types.Value, r.IntN(4))
 		for i := range elems {

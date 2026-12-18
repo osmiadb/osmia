@@ -490,7 +490,7 @@ func canonicalBytes(dst []byte, v Value) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return jsonvalue.AppendCanonical(dst, doc), nil
+		return jsonvalue.AppendCanonical(dst, doc.Text()), nil
 	case types.Array, types.Struct:
 		elems := v.Struct
 		if k == types.Array {

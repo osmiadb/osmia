@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 )
 
@@ -102,9 +103,9 @@ func ParseNumber(s string) (Number, error) {
 // position i.
 func notNumber(s string, i int) error {
 	if i == len(s) {
-		return invalid("the text ends at the position %d without a digit; a number has digits, an optional point, an optional exponent, and an optional sign at the start", i)
+		return invalid(dberr.Sprintf("the text ends at the position %d without a digit; a number has digits, an optional point, an optional exponent, and an optional sign at the start", i))
 	}
-	return invalid("the text has a byte at the position %d that a number does not have there; a number has digits, an optional point, an optional exponent, and an optional sign at the start", i)
+	return invalid(dberr.Sprintf("the text has a byte at the position %d that a number does not have there; a number has digits, an optional point, an optional exponent, and an optional sign at the start", i))
 }
 
 // Digits returns the number of the digits of n before the point, without
@@ -164,7 +165,7 @@ func (n Number) integer(typeName string, rangeErr *Error) (uint64, error) {
 		return 0, nil
 	}
 	if n.exp < 0 {
-		return 0, outOfRange("the value has digits after the point, and %s holds only integers", typeName)
+		return 0, outOfRange(dberr.Sprintf("the value has digits after the point, and %s holds only integers", typeName))
 	}
 	// 2^64 has 20 digits.
 	if n.integerDigits() > 20 {
@@ -222,10 +223,10 @@ func (n Number) Decimal(precision, scale int) (decimal.Decimal, error) {
 // valueScale digits after the point.
 func checkFit(intDigits, valueScale int64, precision, scale int) error {
 	if valueScale > int64(scale) {
-		return outOfRange("the value has %d digits after the point, more than the %d digits of DECIMAL(%d, %d)", valueScale, scale, precision, scale)
+		return outOfRange(dberr.Sprintf("the value has %d digits after the point, more than the %d digits of DECIMAL(%d, %d)", valueScale, scale, precision, scale))
 	}
 	if intDigits > int64(precision-scale) {
-		return outOfRange("the integer part of the value has %d digits, more than the %d digits that DECIMAL(%d, %d) allows", intDigits, precision-scale, precision, scale)
+		return outOfRange(dberr.Sprintf("the integer part of the value has %d digits, more than the %d digits that DECIMAL(%d, %d) allows", intDigits, precision-scale, precision, scale))
 	}
 	return nil
 }
@@ -244,7 +245,7 @@ func (n Number) Float64() (float64, error) {
 	}
 	f, err := strconv.ParseFloat(text, 64)
 	if math.IsInf(f, 0) {
-		return 0, outOfRange("the value is beyond the largest FLOAT64, about 1.8e+308")
+		return 0, outOfRange(dberr.Sprintf("the value is beyond the largest FLOAT64, about 1.8e+308"))
 	}
 	if err != nil {
 		if f == 0 && errors.Is(err, strconv.ErrRange) {
@@ -269,7 +270,7 @@ func (n Number) ExactFloat64() (float64, error) {
 		return 0, err
 	}
 	if !n.is(f) {
-		return 0, outOfRange("no FLOAT64 is exactly the value; the nearest FLOAT64 differs from it")
+		return 0, outOfRange(dberr.Sprintf("no FLOAT64 is exactly the value; the nearest FLOAT64 differs from it"))
 	}
 	return f, nil
 }

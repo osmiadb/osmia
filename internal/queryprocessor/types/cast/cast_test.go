@@ -135,14 +135,14 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"a STRING of a DATE that does not exist", stringT, dateT, types.StringValue("2026-02-30"), types.Value{}, invalid},
 		{"a STRING of an INTERVAL too long", stringT, intervalT, types.StringValue("3652501 days"), types.Value{}, outOfRange},
 		{"a STRING to BYTES", stringT, bytesT, types.StringValue("é"), types.BytesValue("é"), ok},
-		{"a STRING to JSON", stringT, jsonT, types.StringValue(`{ "b": 1, "a": 2 }`), types.JSONValue(`{"a":2,"b":1}`), ok},
+		{"a STRING to JSON", stringT, jsonT, types.StringValue(`{ "b": 1, "a": 2 }`), typestest.JSON(`{"a":2,"b":1}`), ok},
 		{"a STRING that is no JSON", stringT, jsonT, types.StringValue(`{"a":`), types.Value{}, invalid},
 		{"BYTES of UTF-8 to STRING", bytesT, stringT, types.BytesValue("é"), types.StringValue("é"), ok},
 		{"BYTES that are not UTF-8 to STRING", bytesT, stringT, types.BytesValue("\xff"), types.Value{}, invalid},
-		{"BYTES to JSON", bytesT, jsonT, types.BytesValue(`[1, 2]`), types.JSONValue(`[1,2]`), ok},
+		{"BYTES to JSON", bytesT, jsonT, types.BytesValue(`[1, 2]`), typestest.JSON(`[1,2]`), ok},
 		{"BYTES that are not UTF-8 to JSON", bytesT, jsonT, types.BytesValue("\"\xff\""), types.Value{}, invalid},
-		{"a JSON to STRING", jsonT, stringT, types.JSONValue(`{"a":"x"}`), types.StringValue(`{"a":"x"}`), ok},
-		{"a JSON to BYTES", jsonT, bytesT, types.JSONValue(`"x"`), types.BytesValue(`"x"`), ok},
+		{"a JSON to STRING", jsonT, stringT, typestest.JSON(`{"a":"x"}`), types.StringValue(`{"a":"x"}`), ok},
+		{"a JSON to BYTES", jsonT, bytesT, typestest.JSON(`"x"`), types.BytesValue(`"x"`), ok},
 
 		{"a TIMESTAMP to TIMESTAMP", tsT, tsT, instant, instant, ok},
 	}
@@ -244,6 +244,7 @@ func TestCastGivesANullableTypeWhereItCanGiveNull(t *testing.T) {
 		{types.Type{}, mapT(stringT, int64T), nullable(mapT(stringT, int64T))},
 		{arrayT(int64T), arrayT(int64T), arrayT(int64T)},
 		{jsonT, structT(types.Field{Name: "a", Type: int64T}), structT(types.Field{Name: "a", Type: int64T})},
+		{jsonT, nullable(structT(types.Field{Name: "a", Type: int64T})), nullable(structT(types.Field{Name: "a", Type: int64T}))},
 	} {
 		_, got, err := cast.Compile(c.from, c.to)
 		if err != nil || !got.Equal(c.want) || got.Nullable() != c.want.Nullable() {
@@ -331,14 +332,14 @@ func TestCastOfAStructOrAMapToJSON(t *testing.T) {
 	m := must(types.MapValue([]types.Value{types.StringValue("z"), types.StringValue("y")}, []types.Value{text(t, intervalT, "1 day"), text(t, intervalT, "0 seconds")}))
 	v := types.StructValue([]types.Value{
 		types.StringValue("é\"\n"), types.BytesValue("\x00\xff"), dec(t, "1.5"), types.ArrayValue([]types.Value{text(t, tsT, "2026-01-14T15:00:00Z")}),
-		types.JSONValue(`{"x":[1.10]}`), types.Float64Value(1e21), m, types.Uint64Value(math.MaxUint64), types.Null(),
+		typestest.JSON(`{"x":[1.10]}`), types.Float64Value(1e21), m, types.Uint64Value(math.MaxUint64), types.Null(),
 	})
 	got, err := cast.ToJSON(v, row)
 	want := `{"a":["2026-01-14T15:00:00.000000Z"],"b":"AP8=","f":1e+21,"j":{"x":[1.10]},"m":{"y":"0 seconds","z":"1 day"},"n":1.50,"s":"é\"\n","t":null,"u":18446744073709551615}`
-	if err != nil || got != want {
-		t.Errorf("ToJSON = %s, %v, want %s", got, err, want)
+	if err != nil || got.Text() != want {
+		t.Errorf("ToJSON = %s, %v, want %s", got.Text(), err, want)
 	}
-	deep := types.JSONValue(nest(jsonvalue.MaxDepth))
+	deep := typestest.JSON(nest(jsonvalue.MaxDepth))
 	if _, err := cast.ToJSON(types.StructValue([]types.Value{deep}), structT(types.Field{Name: "j", Type: jsonT})); reasonOf(err) != reasons.InvalidValue {
 		t.Errorf("ToJSON of a Struct that holds a JSON of the deepest nesting: %v, want INVALID_VALUE", err)
 	}
@@ -398,16 +399,21 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`{"id": 1, "other": 2}`, row, types.Value{}, invalid},
 		{`{"id": null}`, row, types.Value{}, invalid},
 		{`[1]`, row, types.Value{}, invalid},
+		// A Struct takes the null of JSON at the top only where it is
+		// Nullable.
 		{`null`, row, types.Value{}, invalid},
+		{`null`, typestest.Nullable(row), types.Null(), ok},
+		{`{"id": 3}`, typestest.Nullable(row), types.StructValue([]types.Value{types.Int64Value(3), types.Null()}), ok},
+		{`[1]`, typestest.Nullable(row), types.Value{}, invalid},
 		{`{"b": [1], "a": []}`, mapT(stringT, arrayT(int64T)), must(types.MapValue(
 			[]types.Value{types.StringValue("a"), types.StringValue("b")},
 			[]types.Value{types.ArrayValue(nil), types.ArrayValue([]types.Value{types.Int64Value(1)})})), ok},
 		{`{"a": null}`, mapT(stringT, int64T), types.Value{}, invalid},
 		{`{"a": null, "b": {"c": [1.10]}}`, mapT(stringT, jsonT), must(types.MapValue(
 			[]types.Value{types.StringValue("a"), types.StringValue("b")},
-			[]types.Value{types.JSONValue(`null`), types.JSONValue(`{"c":[1.10]}`)})), ok},
+			[]types.Value{typestest.JSON(`null`), typestest.JSON(`{"c":[1.10]}`)})), ok},
 		{`{"j": null}`, structT(types.Field{Name: "j", Type: typestest.Nullable(jsonT)}), types.StructValue([]types.Value{types.Null()}), ok},
-		{`{"j": null}`, structT(types.Field{Name: "j", Type: jsonT}), types.StructValue([]types.Value{types.JSONValue(`null`)}), ok},
+		{`{"j": null}`, structT(types.Field{Name: "j", Type: jsonT}), types.StructValue([]types.Value{typestest.JSON(`null`)}), ok},
 		{`[{"id": 1}, {"id": "x"}]`, arrayT(row), types.Value{}, invalid},
 		// The null of JSON at the top is NULL, also for an Array and a Map.
 		// A field of a Struct takes null only where its type is Nullable.
@@ -475,7 +481,7 @@ func TestAValueReadsBackFromItsJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ToJSON of a value of %s: %v", typ, err)
 		}
-		got, err := cast.FromJSON(doc, typ)
+		got, err := cast.FromJSON(doc.Text(), typ)
 		if want := withoutJSONNull(v, typ); err != nil || !types.Equal(got, want) {
 			t.Fatalf("FromJSON(%s, %s) = %#v, %v, want %#v", doc, typ, got, err, want)
 		}
@@ -612,7 +618,7 @@ func TestBytesInJSONIsTheBase64OfRFC4648(t *testing.T) {
 		n++
 		v := types.ArrayValue([]types.Value{types.BytesValue(string(b))})
 		doc := `["` + fields[2] + `"]`
-		if got, err := cast.ToJSON(v, typ); err != nil || got != doc {
+		if got, err := cast.ToJSON(v, typ); err != nil || got.Text() != doc {
 			t.Errorf("ToJSON of the bytes %s of the section %s = %q, %v, want %q", fields[1], fields[0], got, err, doc)
 		}
 		if got, err := cast.FromJSON(doc, typ); err != nil || !types.Equal(got, v) {
@@ -732,6 +738,34 @@ func TestNominalCastRules(t *testing.T) {
 	for _, pair := range disallowed {
 		if _, _, err := cast.Compile(pair[0], pair[1]); reasonOf(err) != reasons.TypeMismatch {
 			t.Errorf("Compile(%s, %s) = %v, want TYPE_MISMATCH", pair[0], pair[1], err)
+		}
+	}
+}
+
+// Parse refuses a STRING that is not valid UTF-8, and checks the rule of
+// tenant IDs for a tenant type, also when it reads the value of the base
+// type of a Nominal type.
+func TestParseChecksTheUTF8OfAStringAndTheRuleOfTenantIDs(t *testing.T) {
+	const invalid = "INVALID_VALUE"
+	tk := typestest.Tenant(stringT)
+	for _, c := range []struct {
+		text   string
+		to     types.Type
+		want   types.Value
+		reason string
+	}{
+		{"é", stringT, types.StringValue("é"), ""},
+		{"a\xffb", stringT, types.Value{}, invalid},
+		{"\xc3", stringT, types.Value{}, invalid},
+		{"acme-1", tk, types.StringValue("acme-1"), ""},
+		{"acme 1", tk, types.Value{}, invalid},
+		{"", tk, types.Value{}, invalid},
+		{"a\xff", tk, types.Value{}, invalid},
+		{"-7", typestest.Tenant(int64T), types.Int64Value(-7), ""},
+	} {
+		got, err := cast.Parse(c.text, c.to)
+		if reasonOf(err).Reason() != c.reason || c.reason == "" && !types.Equal(got, c.want) {
+			t.Errorf("Parse(%q, %s) = %#v, %v, want %#v and the reason %q", c.text, c.to, got, err, c.want, c.reason)
 		}
 	}
 }

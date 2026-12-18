@@ -30,7 +30,7 @@ func jsonRule(op syntax.BinaryOp) (postfixRule, error) {
 	if op == syntax.OpJSONText {
 		name, read = "->>", valueResult
 	}
-	typ := read("", false).typ
+	typ := read(jsonvalue.Doc{}, false).typ
 	return func(_ *binder, t types.Type, s syntax.Step, _ *scope) (foldStep, types.Type, error) {
 		if !isNull(t) && t.Kind() != types.JSON {
 			return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s takes a JSON, and its operand has the type %s", name, t))
@@ -59,10 +59,10 @@ type readResult struct {
 
 // valueResult is the result of json_value: the text of the scalar found,
 // and NULL for null, an object, an array, and no match.
-func valueResult(found string, ok bool) readResult {
+func valueResult(found jsonvalue.Doc, ok bool) readResult {
 	r := readResult{typ: scalar(types.String, true)}
 	if ok {
-		if text, scalar := jsonvalue.Scalar(found); scalar {
+		if text, scalar := jsonvalue.Scalar(found.Text()); scalar {
 			r.v = types.StringValue(text)
 		}
 	}
@@ -71,7 +71,7 @@ func valueResult(found string, ok bool) readResult {
 
 // queryResult is the result of json_query: the value found, and NULL for
 // no match.
-func queryResult(found string, ok bool) readResult {
+func queryResult(found jsonvalue.Doc, ok bool) readResult {
 	r := readResult{typ: scalar(types.JSON, true)}
 	if ok {
 		r.v = types.JSONValue(found)
@@ -155,7 +155,7 @@ func pathOf(c *call, i int) func(types.Value) (jsonvalue.Path, error) {
 // reading returns the kernel of a function that reads the value at a path:
 // json_value, json_query, and json_exists. read gives the result from the
 // value found.
-func reading(read func(found string, ok bool) types.Value) scalarKernel {
+func reading(read func(found jsonvalue.Doc, ok bool) types.Value) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		parse := pathOf(c, 1)
 		return c.expr(func(vs argValues, env *Env) (types.Value, error) {
@@ -173,17 +173,17 @@ func reading(read func(found string, ok bool) types.Value) scalarKernel {
 }
 
 func (scalars) JsonValue(functions.Signature) scalarKernel {
-	return reading(func(found string, ok bool) types.Value { return valueResult(found, ok).v })
+	return reading(func(found jsonvalue.Doc, ok bool) types.Value { return valueResult(found, ok).v })
 }
 
 func (scalars) JsonQuery(functions.Signature) scalarKernel {
-	return reading(func(found string, ok bool) types.Value { return queryResult(found, ok).v })
+	return reading(func(found jsonvalue.Doc, ok bool) types.Value { return queryResult(found, ok).v })
 }
 
 // JsonExists is the kernel of json_exists: TRUE when the path matches a
 // value, also null.
 func (scalars) JsonExists(functions.Signature) scalarKernel {
-	return reading(func(_ string, ok bool) types.Value { return types.BoolValue(ok) })
+	return reading(func(_ jsonvalue.Doc, ok bool) types.Value { return types.BoolValue(ok) })
 }
 
 // JsonContains is the kernel of json_contains(doc, candidate): whether the
@@ -207,7 +207,8 @@ func textForm(v types.Value, t types.Type) (string, error) {
 	if v.Kind() == types.JSON {
 		return v.AsJSON(), nil
 	}
-	return cast.ToJSON(v, t)
+	doc, err := cast.ToJSON(v, t)
+	return doc.Text(), err
 }
 
 // JsonSet is the kernel of json_set(doc, path, value): doc with value at the
@@ -231,7 +232,7 @@ func (scalars) JsonSet(functions.Signature) scalarKernel {
 			if perr != nil {
 				return types.Value{}, perr.DBError(fmt.Sprintf("the function json_set at the offset %d cannot set the value: the path", at))
 			}
-			if err := checkComputed(account.BytesMemorySize(len(out)), "the function json_set", at); err != nil {
+			if err := checkComputed(account.BytesMemorySize(len(out.Text())), "the function json_set", at); err != nil {
 				return types.Value{}, err
 			}
 			return types.JSONValue(out), nil
@@ -288,11 +289,11 @@ func (bd *builder) done() (types.Value, error) {
 	if err := bd.env.Step(len(bd.buf)); err != nil {
 		return types.Value{}, err
 	}
-	text, perr := jsonvalue.Parse(string(bd.buf))
+	doc, perr := jsonvalue.Parse(string(bd.buf))
 	if perr != nil {
 		return types.Value{}, perr.DBError(fmt.Sprintf("the result of the function %s at the offset %d", bd.name, bd.at))
 	}
-	return types.JSONValue(text), nil
+	return types.JSONValue(doc), nil
 }
 
 // JsonArray is the kernel of json_array(v1, ...): the array of the values.

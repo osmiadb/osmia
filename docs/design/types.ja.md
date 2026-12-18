@@ -86,7 +86,7 @@
 | `BYTES` | `STRING` | 正しい UTF-8 であれば変換する。不正なバイト列はエラー（`INVALID_VALUE`） |
 | `STRING` / `BYTES` | `JSON` | 正しい JSON 文書（`BYTES` は UTF-8）であれば変換する。不正ならエラー（`INVALID_VALUE`） |
 | `JSON` | `STRING` / `BYTES` | [`JSON`](#json) に定めた形の文字列（またはその UTF-8 バイト列）に変換する。JSON 文字列の値自体を取り出すには `json_value` / `->>` を使う |
-| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`Array(T)`・`Struct(...)`・`Map(STRING, V)` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である |
+| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`Array(T)`・`Struct(...)`・`Map(STRING, V)` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である。ただし、`Nullable` でない `Struct(...)` への変換は JSON オブジェクトだけを受け付け、`null` はエラー（`INVALID_VALUE`）とする。その結果の型は `Nullable` でない `Struct(...)` である。`Nullable(Struct(...))` への変換では、`null` を `NULL` にする |
 | `Struct(...)`、`Map(STRING, V)` | `JSON` | JSON オブジェクトにする。値を JSON にする対応は、`json_object` と同じである（[JSON](expressions.ja.md#json)） |
 | `Array(T)` | `JSON` | JSON 配列にする。要素を JSON にする対応は、`json_array` と同じである（[JSON](expressions.ja.md#json)） |
 

@@ -945,12 +945,12 @@ func (sel *selector) readGroup(c *colScan, ct *colTenant, g colGroup, fileBM *bi
 			}
 			vals := make([][]byte, len(sel.cols))
 			for j, col := range sel.cols {
-				v, ok, err := c.cb.value(col.spec.colPos, i)
+				v, err := c.cb.value(col.spec.colPos, i)
 				if err != nil {
 					return err
 				}
-				if ok && !IsLate(v) {
-					vals[j], err = encodedValue(col.spec, v)
+				if held, ok := v.Get(); ok {
+					vals[j], err = encodedValue(col.spec, held)
 				} else {
 					vals[j], err = s.reverseValue(col, rid)
 				}

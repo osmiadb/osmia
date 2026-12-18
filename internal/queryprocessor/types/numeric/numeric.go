@@ -13,8 +13,7 @@
 package numeric
 
 import (
-	"fmt"
-
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -23,25 +22,25 @@ import (
 // positions, numbers of digits, and limits.
 type Error struct {
 	reason reasons.Error
-	msg    string
+	msg    dberr.Msg
 }
 
-func (e *Error) Error() string { return e.msg }
+// Error returns the message.
+func (e *Error) Error() string { return e.msg.String() }
+
+// Msg returns the message.
+func (e *Error) Msg() dberr.Msg { return e.msg }
 
 // Reason returns the error of the list that the failure is: INVALID_VALUE
 // or VALUE_OUT_OF_RANGE.
 func (e *Error) Reason() reasons.Error { return e.reason }
 
-func invalid(format string, args ...any) *Error {
-	return &Error{reasons.InvalidValue, fmt.Sprintf(format, args...)}
-}
+func invalid(msg dberr.Msg) *Error { return &Error{reasons.InvalidValue, msg} }
 
-func outOfRange(format string, args ...any) *Error {
-	return &Error{reasons.ValueOutOfRange, fmt.Sprintf(format, args...)}
-}
+func outOfRange(msg dberr.Msg) *Error { return &Error{reasons.ValueOutOfRange, msg} }
 
 // The failures for the values out of the range of the integer types.
 var (
-	errInt64Range  = outOfRange("the value is out of the range of INT64, -9223372036854775808 to 9223372036854775807")
-	errUint64Range = outOfRange("the value is out of the range of UINT64, 0 to 18446744073709551615")
+	errInt64Range  = outOfRange(dberr.Sprintf("the value is out of the range of INT64, -9223372036854775808 to 9223372036854775807"))
+	errUint64Range = outOfRange(dberr.Sprintf("the value is out of the range of UINT64, 0 to 18446744073709551615"))
 )

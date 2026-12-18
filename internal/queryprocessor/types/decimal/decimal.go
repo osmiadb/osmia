@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
@@ -43,10 +44,14 @@ type Decimal struct {
 // value: it has positions, numbers of digits, and limits.
 type Error struct {
 	reason reasons.Error
-	msg    string
+	msg    dberr.Msg
 }
 
-func (e *Error) Error() string { return e.msg }
+// Error returns the message.
+func (e *Error) Error() string { return e.msg.String() }
+
+// Msg returns the message.
+func (e *Error) Msg() dberr.Msg { return e.msg }
 
 // Reason returns the error of the list that the failure is: INVALID_VALUE
 // or VALUE_OUT_OF_RANGE.
@@ -82,15 +87,15 @@ func Parse(s string) (Decimal, error) {
 		fracPart = s[start:i]
 	}
 	if i < len(s) {
-		return Decimal{}, &Error{reasons.InvalidValue, fmt.Sprintf("the text has a byte at the position %d that a DECIMAL does not have; a DECIMAL has digits, an optional point, and an optional sign at the start, and no exponent", i)}
+		return Decimal{}, &Error{reasons.InvalidValue, dberr.Sprintf("the text has a byte at the position %d that a DECIMAL does not have; a DECIMAL has digits, an optional point, and an optional sign at the start, and no exponent", i)}
 	}
 	if intPart == "" && fracPart == "" {
-		return Decimal{}, &Error{reasons.InvalidValue, "the text has no digit, and a DECIMAL has at least one digit"}
+		return Decimal{}, &Error{reasons.InvalidValue, dberr.Sprintf("the text has no digit, and a DECIMAL has at least one digit")}
 	}
 	intPart = strings.TrimLeft(intPart, "0")
 	fracPart = strings.TrimRight(fracPart, "0")
 	if n := len(intPart) + len(fracPart); n > MaxDigits {
-		return Decimal{}, &Error{reasons.ValueOutOfRange, fmt.Sprintf("the value has %d digits, more than the limit of %d digits of DECIMAL", n, MaxDigits)}
+		return Decimal{}, &Error{reasons.ValueOutOfRange, dberr.Sprintf("the value has %d digits, more than the limit of %d digits of DECIMAL", n, MaxDigits)}
 	}
 	var c uint128
 	for _, part := range []string{intPart, fracPart} {

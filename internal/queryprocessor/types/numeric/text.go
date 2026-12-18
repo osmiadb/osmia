@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"math"
 	"strconv"
+
+	"github.com/osmiadb/osmia/internal/dberr"
 )
 
 // FormatBool returns the text form of a BOOL: true or false.
@@ -18,7 +20,7 @@ func ParseBool(s string) (bool, error) {
 	case equalFoldASCII(s, "false"):
 		return false, nil
 	}
-	return false, invalid("the text is not true or false, the text forms of BOOL")
+	return false, invalid(dberr.Sprintf("the text is not true or false, the text forms of BOOL"))
 }
 
 // equalFoldASCII reports whether s is the word lower, of lowercase ASCII
@@ -91,11 +93,11 @@ func parseInteger(s, typeName string, rangeErr *Error) (neg bool, abs uint64, er
 		i++
 	}
 	if i == len(s) {
-		return false, 0, invalid("the text has no digit, and the text form of %s has at least one digit", typeName)
+		return false, 0, invalid(dberr.Sprintf("the text has no digit, and the text form of %s has at least one digit", typeName))
 	}
 	for j := i; j < len(s); j++ {
 		if !isDigit(s[j]) {
-			return false, 0, invalid("the text has a byte at the position %d that the text form of %s does not have; it has digits and an optional sign at the start", j, typeName)
+			return false, 0, invalid(dberr.Sprintf("the text has a byte at the position %d that the text form of %s does not have; it has digits and an optional sign at the start", j, typeName))
 		}
 	}
 	// The text is digits, so ParseUint fails only for a value of more than
@@ -114,9 +116,9 @@ func isDigit(c byte) bool { return '0' <= c && c <= '9' }
 func Float64(f float64) (float64, error) {
 	switch {
 	case math.IsNaN(f):
-		return 0, outOfRange("the value is NaN, and FLOAT64 holds no NaN")
+		return 0, outOfRange(dberr.Sprintf("the value is NaN, and FLOAT64 holds no NaN"))
 	case math.IsInf(f, 0):
-		return 0, outOfRange("the value is infinite, and FLOAT64 holds no infinity")
+		return 0, outOfRange(dberr.Sprintf("the value is infinite, and FLOAT64 holds no infinity"))
 	case f == 0:
 		return 0, nil
 	}

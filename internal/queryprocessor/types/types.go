@@ -32,6 +32,13 @@
 // Neither a Type nor a Value has a method that writes a Value as text, so
 // that a value of the data does not reach the text of an error or a log
 // line through fmt.
+//
+// JSONValue takes a jsonvalue.Doc, which only the functions of package
+// jsonvalue make, so each JSON value holds a valid document in its text
+// form.
+// The error types of the packages of values (decimal, numeric, jsonvalue,
+// and uuidvalue) are each a ReasonError, whose message they build with
+// dberr.Sprintf, and ValueError turns one into an error of the DB.
 package types
 
 import (

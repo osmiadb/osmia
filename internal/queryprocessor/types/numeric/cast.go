@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 )
 
@@ -79,7 +80,7 @@ func DecimalToInt64(d decimal.Decimal) (int64, error) {
 	hi, lo, ok := d.Unscaled(0)
 	switch {
 	case !ok:
-		return 0, outOfRange("the value has digits after the point, and INT64 holds only integers")
+		return 0, outOfRange(dberr.Sprintf("the value has digits after the point, and INT64 holds only integers"))
 	case hi != int64(lo)>>63:
 		// The upper 64 bits are not copies of the sign bit of the lower
 		// 64 bits.
@@ -95,7 +96,7 @@ func DecimalToUint64(d decimal.Decimal) (uint64, error) {
 	hi, lo, ok := d.Unscaled(0)
 	switch {
 	case !ok:
-		return 0, outOfRange("the value has digits after the point, and UINT64 holds only integers")
+		return 0, outOfRange(dberr.Sprintf("the value has digits after the point, and UINT64 holds only integers"))
 	case hi != 0:
 		return 0, errUint64Range
 	}

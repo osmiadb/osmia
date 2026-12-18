@@ -348,6 +348,9 @@ type statement struct {
 	// wants holds the rows that a Limit takes from each scan in the order
 	// of bitmap indexes under it, while the Limit runs.
 	wants map[*plan.Scan]scanWant
+	// lacksLate holds each scan that gave a row without the value of a late
+	// column, which a Materialize above the scan reads (colscan.go).
+	lacksLate map[*plan.Scan]bool
 	// fences is what the reads of every tenant of the statement know of
 	// the fences of the tenants.
 	fences *fences
@@ -376,9 +379,10 @@ func newStatement(tx Txn, lead Leader, subqueries []plan.Node) *statement {
 		tx: tx, lead: lead, subqueries: subqueries,
 		kept: map[int]any{}, followed: map[int]*followed{}, cursors: map[any]*cursor{},
 		runs: make([]*subRun, len(subqueries)), sorts: map[*plan.Sort]*sortBuffer{},
-		tables: map[*catalog.Table]access.Table{},
-		wants:  map[*plan.Scan]scanWant{},
-		fences: &fences{},
+		tables:    map[*catalog.Table]access.Table{},
+		wants:     map[*plan.Scan]scanWant{},
+		lacksLate: map[*plan.Scan]bool{},
+		fences:    &fences{},
 	}
 }
 

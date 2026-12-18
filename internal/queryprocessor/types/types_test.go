@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -423,7 +424,7 @@ func TestAMapKeepsItsEntriesInTheOrderOfTheKeys(t *testing.T) {
 		{"a NULL key", []types.Value{types.Null()}, []types.Value{i64(1)}, reasons.InvalidValue},
 		{"a NULL value", []types.Value{s("a")}, []types.Value{types.Null()}, reasons.InvalidValue},
 		{"keys of two kinds", []types.Value{s("a"), i64(1)}, []types.Value{i64(1), i64(2)}, reasons.TypeMismatch},
-		{"a JSON key", []types.Value{types.JSONValue("1")}, []types.Value{i64(1)}, reasons.TypeMismatch},
+		{"a JSON key", []types.Value{typestest.JSON("1")}, []types.Value{i64(1)}, reasons.TypeMismatch},
 		{"1.5 and 1.50 as keys", []types.Value{types.DecimalValue(dec(t, "1.5")), types.DecimalValue(dec(t, "1.50"))}, []types.Value{i64(1), i64(2)}, reasons.InvalidValue},
 	} {
 		if _, err := types.MapValue(c.keys, c.values); reasonOf(err) != c.want {
@@ -455,7 +456,7 @@ func TestAValueKeepsItsKindAndItsValue(t *testing.T) {
 		"TIMESTAMP": types.TimestampValue(ts).AsTimestamp() == ts,
 		"DATE":      types.DateValue(day).AsDate() == day,
 		"INTERVAL":  types.IntervalValue(iv).AsInterval() == iv,
-		"JSON":      types.JSONValue(`{"a":1}`).AsJSON() == `{"a":1}`,
+		"JSON":      typestest.JSON(`{"a":1}`).AsJSON() == `{"a":1}`,
 		"Array":     len(types.ArrayValue([]types.Value{types.Null()}).Elems()) == 1,
 		"Struct":    len(types.StructValue([]types.Value{types.Null(), types.Null()}).Fields()) == 2,
 	} {
@@ -471,8 +472,9 @@ func TestAValueKeepsItsKindAndItsValue(t *testing.T) {
 		"Elems of a Struct":       func() { types.StructValue(nil).Elems() },
 		"a FLOAT64 of NaN":        func() { types.Float64Value(math.NaN()) },
 		"a FLOAT64 of +Infinity":  func() { types.Float64Value(math.Inf(1)) },
+		"a JSON of no document":   func() { types.JSONValue(jsonvalue.Doc{}) },
 		"Compare of two kinds":    func() { types.Compare(types.Int64Value(1), types.Uint64Value(1)) },
-		"Compare of JSON":         func() { types.Compare(types.JSONValue("1"), types.JSONValue("1")) },
+		"Compare of JSON":         func() { types.Compare(typestest.JSON("1"), typestest.JSON("1")) },
 		"Elem of an INT64 type":   func() { int64Type.Elem() },
 		"Of the kind DECIMAL":     func() { types.Of(types.Decimal) },
 		"ArrayOf a partial type":  func() { _, _ = types.ArrayOf(types.Type{}) },
@@ -510,9 +512,9 @@ func TestEqualIsTheIdentityOfValues(t *testing.T) {
 		{i64(1), types.Uint64Value(1), false},
 		{s("1"), i64(1), false},
 		{types.BoolValue(false), types.Null(), false},
-		{types.JSONValue(`{"a":1,"b":[1]}`), types.JSONValue(`{"a":1.0,"b":[1]}`), true},
-		{types.JSONValue(`[1,2]`), types.JSONValue(`[2,1]`), false},
-		{types.StructValue([]types.Value{types.JSONValue(`1`)}), types.StructValue([]types.Value{types.JSONValue(`1.0`)}), true},
+		{typestest.JSON(`{"a":1,"b":[1]}`), typestest.JSON(`{"a":1.0,"b":[1]}`), true},
+		{typestest.JSON(`[1,2]`), typestest.JSON(`[2,1]`), false},
+		{types.StructValue([]types.Value{typestest.JSON(`1`)}), types.StructValue([]types.Value{typestest.JSON(`1.0`)}), true},
 		{types.Float64Value(0), types.Float64Value(math.Copysign(0, -1)), true},
 		{types.DecimalValue(dec(t, "1.5")), types.DecimalValue(dec(t, "1.50")), true},
 		{types.StructValue([]types.Value{types.Null(), s("a")}), types.StructValue([]types.Value{types.Null(), s("a")}), true},
@@ -548,9 +550,9 @@ func TestEqFollowsTheThreeValuedLogic(t *testing.T) {
 		{i64(1), i64(1), yes},
 		{i64(1), i64(2), no},
 		{types.DecimalValue(dec(t, "1.5")), types.DecimalValue(dec(t, "1.50")), yes},
-		{types.JSONValue(`{"a":1,"b":[1]}`), types.JSONValue(`{"a":1.0,"b":[1]}`), yes},
-		{types.JSONValue(`null`), types.JSONValue(`null`), yes},
-		{types.JSONValue(`[1,2]`), types.JSONValue(`[2,1]`), no},
+		{typestest.JSON(`{"a":1,"b":[1]}`), typestest.JSON(`{"a":1.0,"b":[1]}`), yes},
+		{typestest.JSON(`null`), typestest.JSON(`null`), yes},
+		{typestest.JSON(`[1,2]`), typestest.JSON(`[2,1]`), no},
 		{row(i64(1), s("a")), row(i64(1), s("a")), yes},
 		{row(null, s("a")), row(null, s("a")), unknown},
 		{row(null, s("a")), row(i64(1), s("b")), no},
@@ -728,7 +730,7 @@ func TestTheLengthOfAValue(t *testing.T) {
 		{"a UUID", types.UUIDValue([16]byte{1, 2, 3}), 0},
 		{"a STRING", types.StringValue("日本"), 6},
 		{"a BYTES", types.BytesValue("abc"), 3},
-		{"a JSON", types.JSONValue(`{"a":1}`), 7},
+		{"a JSON", typestest.JSON(`{"a":1}`), 7},
 		{"an Array", types.ArrayValue([]types.Value{types.StringValue("long"), types.StringValue("x")}), 2},
 		{"a Struct", types.StructValue([]types.Value{types.Null(), types.Int64Value(1), types.Int64Value(2)}), 3},
 		{"a Map", m, 4},

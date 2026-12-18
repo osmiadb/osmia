@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // shardTable returns a table of the columns cols, a Txn that holds each row
@@ -70,7 +71,7 @@ func TestAGroupOfShardsGivesTheResultOfOneShardWhereAPartDiffers(t *testing.T) {
 		{
 			name:  "a key of JSON",
 			cols:  []catalog.Column{{Name: "k", Type: i64}, {Name: "j", Type: js}},
-			rows:  groupRows(func(i int) types.Value { return types.JSONValue([]string{"1", wideOne}[i/64]) }),
+			rows:  groupRows(func(i int) types.Value { return typestest.JSON([]string{"1", wideOne}[i/64]) }),
 			shard: firstHalf,
 			sql:   "SELECT k, j, count(*) AS c FROM t GROUP BY k, j",
 		},

@@ -12,6 +12,7 @@
 //     empty name.
 //   - Msg is a text built by Sprintf from a format of the type ConstMsg, which
 //     only a constant or an explicit conversion makes.
+//     NewMsg builds an error whose message is a Msg.
 //   - FieldIdent, FieldInt, and FieldUint build a field of the metadata from
 //     an Ident or an integer.
 //

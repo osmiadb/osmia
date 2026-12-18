@@ -28,7 +28,6 @@
 package cast
 
 import (
-	"errors"
 	"fmt"
 	"unicode/utf8"
 
@@ -37,7 +36,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/numeric"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
 // Func converts a value of one type to a value of another.
@@ -50,15 +48,17 @@ type Func func(types.Value) (types.Value, error)
 // to, as the write of a column does.
 //
 // The conversion of NULL is NULL. The null of JSON is NULL where the type
-// of JSON of to takes it: a CAST of JSON to a type of jsonScalars, to an
-// Array, or to a Map gives NULL for it. The type of the result is to,
-// Nullable when the conversion can give NULL.
+// of JSON of to takes it: a CAST of JSON to a type of jsonScalars, to a
+// Nominal type, to an Array, to a Map, or to a Nullable Struct gives NULL
+// for it. A Struct that is not Nullable takes only an object. The type of
+// the result is to, Nullable when the conversion can give NULL.
 //
 // Compile fails with TYPE_MISMATCH when CAST has no conversion from from to
 // to.
 func Compile(from, to types.Type) (Func, types.Type, error) {
 	typ := to
-	nullable := from.Kind() == 0 || from.Nullable() || from.Kind() == types.JSON && (jsonScalars[to.Kind()] || to.Kind() == types.Nominal || to.Kind() == types.Array || to.Kind() == types.Map)
+	jsonNullIsNull := from.Kind() == types.JSON && (jsonScalars[to.Kind()] || to.Kind() == types.Nominal || to.Kind() == types.Array || to.Kind() == types.Map || to.Kind() == types.Struct && to.Nullable())
+	nullable := from.Kind() == 0 || from.Nullable() || jsonNullIsNull
 	if nullable && !typ.Nullable() {
 		typ, _ = types.NullableOf(typ)
 	}
@@ -71,7 +71,7 @@ func Compile(from, to types.Type) (Func, types.Type, error) {
 		return nil, types.Type{}, err
 	}
 	return func(v types.Value) (types.Value, error) {
-		if v.IsNull() {
+		if v.IsNull() || jsonNullIsNull && v.AsJSON() == jsonNull {
 			return types.Null(), nil
 		}
 		return f(v)
@@ -260,35 +260,12 @@ func mismatch(from, to types.Type, more string) error {
 	return dberr.New(reasons.TypeMismatch, fmt.Sprintf("CAST has no conversion from %s to %s%s", from, to, more))
 }
 
-// valueError returns err, the failure of a package of values, as an error of
-// the DB with the reason of the failure.
-func valueError(err error) error {
-	var j *jsonvalue.Error
-	if errors.As(err, &j) {
-		return j.DBError("the text")
-	}
-	var u *uuidvalue.Error
-	if errors.As(err, &u) {
-		return u.DBError("the text")
-	}
-	var d *dberr.Error
-	if errors.As(err, &d) {
-		return d
-	}
-	var r interface{ Reason() reasons.Error }
-	if errors.As(err, &r) {
-		//msgcheck:allow the packages of the values write messages with positions, numbers of digits, the names of types, and limits, and no value
-		return dberr.New(r.Reason(), err.Error())
-	}
-	return err
-}
-
 // float returns the FLOAT64 value f, which a conversion of a number gives:
 // a number that is not NaN and not infinite.
 func float(f float64) (types.Value, error) {
 	f, err := numeric.Float64(f)
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Float64Value(f), nil
 }
@@ -296,7 +273,7 @@ func float(f float64) (types.Value, error) {
 func int64ToUint64(v types.Value) (types.Value, error) {
 	u, err := numeric.Int64ToUint64(v.AsInt64())
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Uint64Value(u), nil
 }
@@ -304,7 +281,7 @@ func int64ToUint64(v types.Value) (types.Value, error) {
 func uint64ToInt64(v types.Value) (types.Value, error) {
 	i, err := numeric.Uint64ToInt64(v.AsUint64())
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Int64Value(i), nil
 }
@@ -313,7 +290,7 @@ func int64ToDecimal(_, to types.Type) (Func, error) {
 	return func(v types.Value) (types.Value, error) {
 		d, err := numeric.Int64ToDecimal(v.AsInt64(), to.Precision(), to.Scale())
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.DecimalValue(d), nil
 	}, nil
@@ -323,7 +300,7 @@ func uint64ToDecimal(_, to types.Type) (Func, error) {
 	return func(v types.Value) (types.Value, error) {
 		d, err := numeric.Uint64ToDecimal(v.AsUint64(), to.Precision(), to.Scale())
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.DecimalValue(d), nil
 	}, nil
@@ -333,7 +310,7 @@ func decimalToDecimal(_, to types.Type) (Func, error) {
 	return func(v types.Value) (types.Value, error) {
 		d, err := numeric.DecimalToDecimal(v.AsDecimal(), to.Precision(), to.Scale())
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.DecimalValue(d), nil
 	}, nil
@@ -342,7 +319,7 @@ func decimalToDecimal(_, to types.Type) (Func, error) {
 func decimalToInt64(v types.Value) (types.Value, error) {
 	i, err := numeric.DecimalToInt64(v.AsDecimal())
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Int64Value(i), nil
 }
@@ -350,7 +327,7 @@ func decimalToInt64(v types.Value) (types.Value, error) {
 func decimalToUint64(v types.Value) (types.Value, error) {
 	u, err := numeric.DecimalToUint64(v.AsDecimal())
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Uint64Value(u), nil
 }
@@ -358,7 +335,7 @@ func decimalToUint64(v types.Value) (types.Value, error) {
 func float64ToInt64(v types.Value) (types.Value, error) {
 	i, err := numeric.Float64ToInt64(v.AsFloat64())
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Int64Value(i), nil
 }
@@ -366,7 +343,7 @@ func float64ToInt64(v types.Value) (types.Value, error) {
 func float64ToUint64(v types.Value) (types.Value, error) {
 	u, err := numeric.Float64ToUint64(v.AsFloat64())
 	if err != nil {
-		return types.Value{}, valueError(err)
+		return types.Value{}, types.ValueError(err)
 	}
 	return types.Uint64Value(u), nil
 }
@@ -375,7 +352,7 @@ func float64ToDecimal(_, to types.Type) (Func, error) {
 	return func(v types.Value) (types.Value, error) {
 		d, err := numeric.Float64ToDecimal(v.AsFloat64(), to.Precision(), to.Scale())
 		if err != nil {
-			return types.Value{}, valueError(err)
+			return types.Value{}, types.ValueError(err)
 		}
 		return types.DecimalValue(d), nil
 	}, nil
@@ -400,9 +377,9 @@ func bytesToString(v types.Value) (types.Value, error) {
 }
 
 func bytesToJSON(v types.Value) (types.Value, error) {
-	text, err := jsonvalue.Parse(v.AsBytes())
+	doc, err := jsonvalue.Parse(v.AsBytes())
 	if err != nil {
 		return types.Value{}, err.DBError("the BYTES value")
 	}
-	return types.JSONValue(text), nil
+	return types.JSONValue(doc), nil
 }

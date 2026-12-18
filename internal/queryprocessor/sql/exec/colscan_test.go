@@ -124,7 +124,7 @@ func colWorld(t *testing.T, n int, seed uint64, docBytes int, changes int) (*pag
 			vals[4] = types.StringValue(strings.Repeat("x", []int{1, 255, 256, 257, 400}[r.IntN(5)]))
 		}
 		if r.IntN(4) > 0 {
-			vals[5] = types.JSONValue(`"` + strings.Repeat("j", docBytes) + `"`)
+			vals[5] = typestest.JSON(`"` + strings.Repeat("j", docBytes) + `"`)
 		}
 		return vals
 	}

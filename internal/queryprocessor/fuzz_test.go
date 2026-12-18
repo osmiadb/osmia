@@ -35,6 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -284,7 +285,7 @@ func decodeFuzzParams(raw []byte) []types.Value {
 			if parsed, err := jsonvalue.Parse(string(s)); err == nil {
 				out = append(out, types.JSONValue(parsed))
 			} else {
-				out = append(out, types.JSONValue(`{"k":1}`))
+				out = append(out, typestest.JSON(`{"k":1}`))
 			}
 		case 13:
 			s, rest := readShortBytes(raw)

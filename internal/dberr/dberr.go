@@ -70,6 +70,12 @@ func New(e reasons.Error, message string, fields ...FieldValue) *Error {
 	return &Error{err: e, message: message, metadata: fields}
 }
 
+// NewMsg returns the error e with the message m and the fields of the
+// metadata.
+func NewMsg(e reasons.Error, m Msg, fields ...FieldValue) *Error {
+	return &Error{err: e, message: m.s, metadata: fields}
+}
+
 // Internal returns an error that reports a defect in the DB. cause says
 // what the defect is. The server does not send cause to the client.
 func Internal(cause error) *Error {

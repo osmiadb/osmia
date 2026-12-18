@@ -52,14 +52,19 @@ import (
 // values of a column that the projection does not hold, such as BYTES and
 // JSON, and a STRING value longer than the limit of the projection, come
 // from the row in the KV Store, unless the caller reads the column only
-// after it filtered the rows: the row then holds lateValue there, and the
-// caller reads the row again for the rows that it keeps (Materialize).
+// after it filtered the rows: the row then holds NULL there, is marked
+// (Row.LacksLate), and the caller reads the row again for the rows that it
+// keeps (Materialize). The rows pass the nodes of the caller as values
+// alone, without the mark, so Materialize cannot tell such a NULL from the
+// NULL of the row: for a scan that gave a marked row, it reads the row
+// again for each late column that holds NULL, and the read of a row whose
+// value is NULL gives NULL again.
 //
 // A row of a file has the size of the row in the working memory of a
 // statement that holds it (RowMemorySize): the file stores it for each row,
 // from the row in the KV Store and every value of the row. A caller that
 // holds whole rows counts that size, and a row whose other columns hold
-// NULL or lateValue counts the size of the whole row. The values of a row
+// NULL counts the size of the whole row. The values of a row
 // are those of the seal while the table keeps the columns and the fields
 // of CREATE TABLE. After ALTER TABLE adds or drops a column, and for a
 // table with a Struct column, whose fields can change, the scan of whole
@@ -90,7 +95,7 @@ type ColumnarScan struct {
 	Columns []int
 	// Late holds the positions of the columns of Columns that the caller
 	// reads only for the rows that it keeps, which it reads again from the
-	// KV Store. A row of a file holds lateValue in such a column when the
+	// KV Store. A row of a file holds NULL in such a column when the
 	// file does not hold its value.
 	Late []int
 	// Zones skip the Row Groups of the files in which no row is in one of
@@ -915,26 +920,32 @@ func (cb *ColBatch) Row(i int) (Row, int, error) {
 	if err != nil {
 		return Row{}, 0, err
 	}
+	lacksLate := false
 	for pos, use := range c.uses {
-		var ok bool
 		switch use {
 		case colSkip, colKey:
 			continue
 		case colLate:
-			values[pos] = lateValue
+			lacksLate = true
 			continue
 		case colVec:
-			values[pos], ok, err = cb.value(pos, i)
+			v, err := cb.value(pos, i)
+			if err != nil {
+				return Row{}, 0, err
+			}
+			if held, ok := v.Get(); ok {
+				values[pos] = held
+				continue
+			}
+			if c.late[pos] {
+				lacksLate = true
+				continue
+			}
 		case colKV:
 		}
-		if err != nil {
-			return Row{}, 0, err
-		}
-		if !ok {
-			return cb.kv(key, i)
-		}
+		return cb.kv(key, i)
 	}
-	return Row{Values: values, key: key, rowID: cb.RowIDs[i]}, size, nil
+	return Row{Values: values, key: key, rowID: cb.RowIDs[i], lacksLate: lacksLate}, size, nil
 }
 
 // kv returns the row i of the batch, whose key is key, from the KV Store.
@@ -958,27 +969,29 @@ func (cb *ColBatch) kv(key []byte, i int) (Row, int, error) {
 }
 
 // value returns the value of the column at pos for the row i of the batch,
-// and false when the file does not hold it. A late column holds lateValue
-// in place of a value that the file does not hold.
-func (cb *ColBatch) value(pos, i int) (types.Value, bool, error) {
+// or None when the file does not hold it.
+func (cb *ColBatch) value(pos, i int) (opt.Val[types.Value], error) {
 	c := cb.scan
 	col := c.t.Def.Columns[pos]
 	v := cb.vecs[pos]
 	if v == nil {
 		id := col.ID
 		if slices.ContainsFunc(cb.Cols, func(v *colpart.Vec) bool { return v.ID == id && v.Kind == colpart.KindInvalid }) && col.HasOriginDefault && c.d.origins != nil {
-			return c.d.origins[pos], true, nil
+			return opt.Some(c.d.origins[pos]), nil
 		}
-		return lateValue, c.late[pos], nil
+		return opt.None[types.Value](), nil
 	}
 	if v.Nulls.Test(i) {
-		return types.Null(), true, nil
+		return opt.Some(types.Null()), nil
 	}
 	if v.Kind == colpart.KindString && v.Oversized.Test(i) {
-		return lateValue, c.late[pos], nil
+		return opt.None[types.Value](), nil
 	}
 	out, err := VecValue(col.Type, v, i)
-	return out, err == nil, err
+	if err != nil {
+		return opt.Val[types.Value]{}, err
+	}
+	return opt.Some(out), nil
 }
 
 // VecValue returns the value of the column of the type t that the row i of
@@ -1009,24 +1022,16 @@ func VecValue(t types.Type, v *colpart.Vec, i int) (types.Value, error) {
 	return types.Value{}, fmt.Errorf("a Vec of the kind %d holds no value of the type %s", v.Kind, t)
 }
 
-// lateValue is the value of a late column in a row of a file that does not
-// hold it. It is a JSON value of no text, which no column holds: a JSON
-// value has a text, and a column of another type holds no JSON value.
-// Nothing reads a late column before Materialize, and its working memory
-// is the memory of NULL.
-var lateValue = types.JSONValue("")
-
-// IsLate reports whether v is the value of a late column of a row whose
-// file does not hold it.
-func IsLate(v types.Value) bool { return v.Kind() == types.JSON && v.AsJSON() == "" }
-
 // Materialize reads the values of the columns at the positions late of the
 // row row of t from the KV Store, through tx, without a record of a read:
-// the scan of the row recorded it. It reads nothing when the row holds the
-// value of each of them: a row of the KV Store, or of the keys of an index.
+// the scan of the row recorded it. It reads nothing when none of them holds
+// NULL, which a row of a file holds where the file does not hold the value.
+// row holds the values of the primary key, as each row of a columnar scan
+// does: the caller reads rows again only for a scan that gave a row that
+// LacksLate.
 func Materialize(tx Txn, t Table, row []types.Value, late []int) error {
 	def := t.Def
-	if !slices.ContainsFunc(late, func(pos int) bool { return IsLate(row[pos]) }) {
+	if !slices.ContainsFunc(late, func(pos int) bool { return row[pos].IsNull() }) {
 		return nil
 	}
 	id, err := rowTenant(def, t.Name, row)

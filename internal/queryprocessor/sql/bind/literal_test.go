@@ -78,7 +78,7 @@ func textOf(t *testing.T, v types.Value, typ types.Type) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return doc
+		return doc.Text()
 	}
 	return cast.Format(v, typ)
 }

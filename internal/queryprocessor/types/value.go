@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -98,9 +99,15 @@ func IntervalValue(iv timeval.Interval) Value {
 	return Value{kind: Interval, i: uint64(iv.Micros())}
 }
 
-// JSONValue returns the JSON value whose text form is text: the text that
-// jsonvalue.Parse returns. JSONValue does not check it.
-func JSONValue(text string) Value { return Value{kind: JSON, s: text} }
+// JSONValue returns the JSON value of the document d. d is the zero Doc
+// only for a caller that ignored the error of the function of jsonvalue
+// that made it: JSONValue panics for it, because no JSON value is empty.
+func JSONValue(d jsonvalue.Doc) Value {
+	if d.Text() == "" {
+		panic("types: a JSON value of the zero jsonvalue.Doc")
+	}
+	return Value{kind: JSON, s: d.Text()}
+}
 
 // ArrayValue returns the Array value with the elements elems, in their
 // order. The value keeps elems, so the caller does not change them. An

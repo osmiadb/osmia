@@ -579,7 +579,18 @@ func (c *TxChecker) checkPageChains() {
 // backward walk equivalence against the unpaginated reference model for
 // multi-page single-snapshot ExecuteTx / Transaction operations, and counts
 // SceneInteractiveSameSnapshotPagination.
+//
+// The pages of a walk read one state. The walk of an operation that made a
+// commit (madeCommit) reads the state before that commit, in the order of
+// the commits. Any other operation, such as a send of a key that failed
+// while another send of the key committed, can read any state of its window.
+// checkReads matched its reads at the first state that each page fits, but a
+// page that stopped past ScanLimit with no row does not tell where it
+// stopped, and so fits more than one state of the window. When the
+// walk does not give the rows of the read at that state, the check looks for
+// a state of the window that the reads and the walk both match.
 func (c *TxChecker) checkSingleSnapshotPagination() error {
+	done := c.done()
 	for i, op := range c.ops {
 		if op.Request == nil || op.Request.Method == history.MethodQuery || Replayed(op) || c.refused[i] {
 			continue
@@ -600,14 +611,22 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// Determine the snapshot for this single-snapshot transaction.
 		// A snapshot that checkReads matched is the state that the statements
 		// of the operation read as sent. A snapshot from the commit is the
-		// state before the commit, whose names are those of snapshotStatement.
+		// state before the commit that the send made (madeCommit), whose
+		// names are those of snapshotStatement.
 		snapLSN, hasSnap := c.matchedLSN[i]
 		snapShared, hasSharedSnap := c.matchedSharedSnap[i]
-		fromCommit := false
-		if !hasSnap && !hasSharedSnap {
-			if at := c.committed[i]; len(at) == 1 && (c.group[i] < 0 || c.executor(c.group[i]) == i) {
-				snapLSN, hasSnap, fromCommit = c.prevLSN(at[0]), true, true
+		// sceneLSN is the first state that the reads match, or the state
+		// before the commit when checkReads matched none.
+		sceneLSN := snapLSN
+		if !hasSnap {
+			sceneLSN = snapShared.tenant
+		}
+		commitLSN, fromCommit := c.madeCommit(i)
+		if fromCommit {
+			if !hasSnap && !hasSharedSnap {
+				sceneLSN = c.prevLSN(commitLSN)
 			}
+			snapLSN, hasSnap, hasSharedSnap = c.prevLSN(commitLSN), true, false
 		}
 		if !hasSnap && !hasSharedSnap {
 			continue
@@ -623,7 +642,7 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		stmt := c.statements[i][firstIdx]
 		if fromCommit {
 			var err error
-			if stmt, err = c.snapshotStatement(i, firstIdx); err != nil {
+			if stmt, err = c.snapshotStatement(i, firstIdx, commitLSN); err != nil {
 				return err
 			}
 		}
@@ -704,31 +723,64 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// Verify forward concatenation and backward walk against the unpaginated
 		// model result with PK tie-breaking at snapLSN.
 		if fwdComplete && fwdChained {
-			src := c.model.source(snapLSN, op.Request.Tenant)
-			if !hasSnap && hasSharedSnap {
-				src = c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, op.Request.Tenant)
+			var bwdAll []string
+			hasBwd := bwdComplete && bwdChained && len(bwdPages) > 0
+			if hasBwd {
+				for p := len(bwdPages) - 1; p >= 0; p-- {
+					bwdAll = append(bwdAll, bwdPages[p]...)
+				}
+				bwdAll = append(bwdAll, lastFwdPage...)
 			}
-			ps, err := spec.page(c.model, src, op.Request.Tenant, firstStep.Params)
-			if _, failed := errors.AsType[*sqlmodel.FailError](err); err != nil && !failed {
+			// walk returns the rows of the unpaginated read on the state
+			// whose tables srcOf gives, and whether the forward and the
+			// backward walks give them. failed is true when the read fails
+			// on the state.
+			walk := func(srcOf func(tn string) source) (want []string, fwdOK, bwdOK, failed bool, err error) {
+				ps, err := spec.page(c.model, srcOf(op.Request.Tenant), op.Request.Tenant, firstStep.Params)
+				if _, f := errors.AsType[*sqlmodel.FailError](err); f {
+					return nil, false, false, true, nil
+				}
+				if err != nil {
+					return nil, false, false, false, err
+				}
+				want = make([]string, len(ps.Rows))
+				for r, pr := range ps.Rows {
+					want[r] = pr.Text
+				}
+				return want, slices.Equal(fwdRows, want), !hasBwd || slices.Equal(bwdAll, want), false, nil
+			}
+			srcOf := func(tn string) source { return c.model.source(snapLSN, tn) }
+			switch {
+			case fromCommit:
+				srcOf = c.commitSource(commitLSN)
+			case !hasSnap:
+				srcOf = func(tn string) source {
+					return c.model.tenantSharedSource(snapShared.meta, snapShared.tenant, snapShared.shard0, tn)
+				}
+			}
+			wantAll, fwdOK, bwdOK, failed, err := walk(srcOf)
+			if err != nil {
 				return fmt.Errorf("operation %d at LSN %d: %w", op.ID, snapLSN, err)
 			}
-			if err == nil {
-				wantAll := make([]string, len(ps.Rows))
-				for r, pr := range ps.Rows {
-					wantAll[r] = pr.Text
+			if !failed && (!fwdOK || !bwdOK) && !fromCommit {
+				matched, found, err := c.matchWalk(i, hasSnap, done, func(srcOf func(tn string) source) (bool, error) {
+					_, fwdOK, bwdOK, failed, err := walk(srcOf)
+					return !failed && fwdOK && bwdOK, err
+				})
+				if err != nil {
+					return fmt.Errorf("operation %d: %w", op.ID, err)
 				}
-				if !slices.Equal(fwdRows, wantAll) {
+				if found {
+					fwdOK, bwdOK = true, true
+					snapLSN, sceneLSN = matched.tenant, matched.tenant
+				}
+			}
+			if !failed {
+				if !fwdOK {
 					c.add("TX-3", "single-snapshot forward pagination of operation %d at LSN %d returned %d rows, differing from the unpaginated PK-tie-broken result (%d rows)", op.ID, snapLSN, len(fwdRows), len(wantAll))
 				}
-				if bwdComplete && bwdChained && len(bwdPages) > 0 {
-					var bwdAll []string
-					for p := len(bwdPages) - 1; p >= 0; p-- {
-						bwdAll = append(bwdAll, bwdPages[p]...)
-					}
-					bwdAll = append(bwdAll, lastFwdPage...)
-					if !slices.Equal(bwdAll, wantAll) {
-						c.add("TX-3", "single-snapshot backward pagination of operation %d at LSN %d reassembled %d rows, differing from the unpaginated PK-tie-broken result (%d rows)", op.ID, snapLSN, len(bwdAll), len(wantAll))
-					}
+				if !bwdOK {
+					c.add("TX-3", "single-snapshot backward pagination of operation %d at LSN %d reassembled %d rows, differing from the unpaginated PK-tie-broken result (%d rows)", op.ID, snapLSN, len(bwdAll), len(wantAll))
 				}
 			}
 		}
@@ -736,23 +788,87 @@ func (c *TxChecker) checkSingleSnapshotPagination() error {
 		// Transaction performed >= 2 paginated steps on one consistent snapshot
 		// while another worker committed a mutation to the same table and tenant
 		// between pages.
-		if op.Request.Method == history.MethodTransaction && c.hasConcurrentCommitMutation(i, snapLSN, spec.tables[0], op.Request.Tenant) {
+		if op.Request.Method == history.MethodTransaction && c.hasConcurrentCommitMutation(i, sceneLSN, spec.tables[0], op.Request.Tenant) {
 			c.scenes[SceneInteractiveSameSnapshotPagination]++
 		}
 	}
 	return nil
 }
 
-// snapshotStatement returns statement j of operation i in the names of the
-// state before the commit of the operation: the statement that ran across a
-// rename in the canonical text of those names (renamedSteps), or the
-// statement as the operation sent it.
-func (c *TxChecker) snapshotStatement(i, j int) (syntax.Statement, error) {
-	at := c.committed[i]
-	if len(at) != 1 {
-		return c.statements[i][j], nil
+// matchWalk returns a state of the window of operation i that the reads of
+// the operation match and that also passes accept, and whether there is
+// one. The state is at one LSN, the tenant field of the snapshot, as
+// checkReads matches the reads, or a pair of the states of the shards of a
+// read with a tenant ID of a SHARED table. When hasSnap is true, checkReads
+// matched the reads at one LSN, and a pair counts when no state at one LSN
+// passes accept. done is what c.done returns.
+func (c *TxChecker) matchWalk(i int, hasSnap bool, done []int, accept acceptState) (sharedSnap, bool, error) {
+	obs, err := c.observations(i)
+	if err != nil {
+		return sharedSnap{}, false, err
 	}
-	steps, ok := c.boundSteps[at[0]]
+	if hasSnap {
+		lower, upper, _ := c.window(i, done)
+		lsn, found, err := c.matchIn(obs, lower, upper, accept)
+		if err != nil || found {
+			return sharedSnap{tenant: lsn}, found, err
+		}
+		if !c.multiShard || c.ops[i].Request.Tenant == "" || !c.obsReadsShared(obs) {
+			return sharedSnap{}, false, nil
+		}
+	}
+	return c.matchTenantSharedIn(i, obs, done, accept)
+}
+
+// commitSource returns the tables of the state before the commit at, as a
+// read with each tenant ID sees them. A commit on a Data Shard that ran on
+// an earlier Shard 0 state reads its SHARED tables there, with the
+// definitions of the snapshot whose names it ran in when it comes before
+// the Meta commits after that snapshot.
+func (c *TxChecker) commitSource(at logentry.LSN) func(tn string) source {
+	prev := c.prevLSN(at)
+	s0, linearized := c.sharedLinearize[at]
+	if !linearized {
+		return func(tn string) source { return c.model.source(prev, tn) }
+	}
+	meta := prev
+	if m, ok := c.beforeMeta[at]; ok {
+		meta = m
+	}
+	return func(tn string) source { return c.model.tenantSharedSource(meta, prev, s0, tn) }
+}
+
+// madeCommit returns the commit that operation i made, and whether the
+// history gives it one: the one commit of its marker when no other send
+// shares the marker, the one commit of its key when i is the send that ran
+// and committed (executor), or the commit of a key that committed more than
+// once that assignMultiCommitOps gave i. The commits of a key are those of
+// each of its sends (attribute), so a send that failed has them too, and
+// made none of them.
+func (c *TxChecker) madeCommit(i int) (logentry.LSN, bool) {
+	at, g := c.committed[i], c.group[i]
+	switch {
+	case len(at) == 0:
+		return 0, false
+	case g < 0:
+		return at[0], len(at) == 1 && len(c.sends(i)) == 1
+	case len(at) == 1:
+		return at[0], c.executor(g) == i
+	}
+	for _, lsn := range at {
+		if c.multiAssigned[lsn] && c.commitOp[lsn] == i {
+			return lsn, true
+		}
+	}
+	return 0, false
+}
+
+// snapshotStatement returns statement j of operation i in the names of the
+// state before its commit at: the statement that ran across a rename in the
+// canonical text of those names (renamedSteps), or the statement as the
+// operation sent it.
+func (c *TxChecker) snapshotStatement(i, j int, at logentry.LSN) (syntax.Statement, error) {
+	steps, ok := c.boundSteps[at]
 	if !ok {
 		return c.statements[i][j], nil
 	}

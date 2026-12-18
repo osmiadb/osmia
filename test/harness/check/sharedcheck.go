@@ -922,8 +922,9 @@ func (iv shardLSNInterval) leastAtOrAbove(target logentry.LSN) (logentry.LSN, bo
 // matchTenantSharedIn checks whether a tenanted read that touches a SHARED
 // table matches a same-epoch, causally consistent pair of snapshots
 // (tenantShardLSN, shard0LSN) within each shard's real-time window, preserving
-// TX-3 causality and TX-4 read-after-write visibility on both shards.
-func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int) (sharedSnap, bool, error) {
+// TX-3 causality and TX-4 read-after-write visibility on both shards. A pair
+// must also pass accept, when it is not nil.
+func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int, accept acceptState) (sharedSnap, bool, error) {
 	const maxPairs = 4096
 	sm := shardmap.Default()
 	tn := c.ops[i].Request.Tenant
@@ -1084,9 +1085,13 @@ func (c *TxChecker) matchTenantSharedIn(i int, obs []observation, done []int) (s
 					return sharedSnap{}, false, nil
 				}
 				evals++
-				matched, err := c.model.matchesWithSource(obs, func(reqTn string) source {
+				srcOf := func(reqTn string) source {
 					return c.model.tenantSharedSource(mLSN, tLSN, s0LSN, reqTn)
-				}, 0, c.tokenBounds)
+				}
+				matched, err := c.model.matchesWithSource(obs, srcOf, 0, c.tokenBounds)
+				if err == nil && matched && accept != nil {
+					matched, err = accept(srcOf)
+				}
 				if err != nil {
 					return sharedSnap{}, false, err
 				}
@@ -1209,6 +1214,10 @@ func (m *txModel) sharedName(name string, at logentry.LSN) bool {
 
 // tenantSharedSource returns a table source serving SHARED tables from s0LSN
 // and tenant-partitioned tables from tLSN, using catalog definitions from mLSN.
+// A table keeps its ID through RENAME TO, so a table is found at s0LSN or at
+// tLSN by its ID at mLSN, under the name that it had there, as sharedAt
+// finds a SHARED table. A table that CREATE TABLE made after that LSN has
+// no rows there, even when a dropped table had its name.
 func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) source {
 	return func(name string) (*catalog.Table, []sqlmodel.Row, error) {
 		mv := m.version(name, mLSN)
@@ -1216,7 +1225,7 @@ func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) 
 			return nil, nil, fmt.Errorf("%w %s", sqlmodel.ErrNoTable, name)
 		}
 		if mv.table.Shared {
-			gv := m.version(name, s0LSN)
+			gv := m.versionOf(mv.table.ID, s0LSN)
 			rows := gv.keyed("")
 			if gv.table != nil && gv.table != mv.table {
 				var err error
@@ -1226,7 +1235,7 @@ func (m *txModel) tenantSharedSource(mLSN, tLSN, s0LSN logentry.LSN, tn string) 
 			}
 			return mv.table, rows, nil
 		}
-		tv := m.version(name, tLSN)
+		tv := m.versionOf(mv.table.ID, tLSN)
 		rows := tv.keyed(tn)
 		if tv.table != nil && tv.table != mv.table {
 			var err error

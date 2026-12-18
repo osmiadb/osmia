@@ -1848,7 +1848,7 @@ func (c *TxChecker) checkReads() error {
 			continue
 		}
 		lower, upper, last := c.window(i, done)
-		matched, found, err := c.matchIn(obs, lower, upper)
+		matched, found, err := c.matchIn(obs, lower, upper, nil)
 		if err != nil {
 			return fmt.Errorf("operation %d: %w", op.ID, err)
 		}
@@ -1862,7 +1862,7 @@ func (c *TxChecker) checkReads() error {
 		var matchedShared sharedSnap
 		var sharedMatch bool
 		if !found && c.multiShard && op.Request.Tenant != "" && c.obsReadsShared(obs) {
-			matchedShared, sharedMatch, err = c.matchTenantSharedIn(i, obs, done)
+			matchedShared, sharedMatch, err = c.matchTenantSharedIn(i, obs, done, nil)
 			if err != nil {
 				return fmt.Errorf("operation %d: %w", op.ID, err)
 			}
@@ -2038,15 +2038,25 @@ func (c *TxChecker) upper(i int) logentry.LSN {
 }
 
 // matchIn reports whether the observations are the state at one LSN from
-// lower to upper, returning that LSN when found.
-func (c *TxChecker) matchIn(obs []observation, lower, upper logentry.LSN) (logentry.LSN, bool, error) {
+// lower to upper, returning the first such LSN. A state must also pass
+// accept, when it is not nil.
+func (c *TxChecker) matchIn(obs []observation, lower, upper logentry.LSN, accept acceptState) (logentry.LSN, bool, error) {
 	for _, lsn := range c.model.changes(obs, lower, upper) {
-		if ok, err := c.model.matches(obs, lsn, c.tokenBounds); ok || err != nil {
+		ok, err := c.model.matches(obs, lsn, c.tokenBounds)
+		if err == nil && ok && accept != nil {
+			ok, err = accept(func(tn string) source { return c.model.source(lsn, tn) })
+		}
+		if ok || err != nil {
 			return lsn, ok, err
 		}
 	}
 	return 0, false, nil
 }
+
+// acceptState reports whether the state whose tables srcOf gives, as a read
+// with each tenant ID sees them, passes a check that the matches of the
+// observations do not make.
+type acceptState func(srcOf func(tn string) source) (bool, error)
 
 // matchBefore returns the last LSN before lower whose state the observations
 // are.

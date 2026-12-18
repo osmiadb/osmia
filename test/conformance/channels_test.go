@@ -16,6 +16,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file check which channel carries each kind of
@@ -145,7 +147,7 @@ func TestChannelsServerEventsAreLogLinesWithNoPeriodicLine(t *testing.T) {
 			// The server stays in the same state: it is idle on the clock of
 			// the operating system, on the virtual clock when it serves one,
 			// and while it answers requests.
-			pause(t, time.Second)
+			procrunner.WaitWallClockAdvance(t, time.Second)
 			if c.configuration == configInMemory {
 				res, err := cl.test.AdvanceClock(t.Context(), &osmiav1.AdvanceClockRequest{Delta: durationpb.New(idleHours * time.Hour)})
 				// The time in the response depends on when the call ran, so the runner

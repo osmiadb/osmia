@@ -8,6 +8,8 @@ import (
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 	"github.com/osmiadb/osmia/internal/gen/osmia/v1/osmiav1connect"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // extendWith calls Extend with req and the x-osmia-min-catalog-version
@@ -198,16 +200,12 @@ func TestTheNodeOpensAtMost10000StreamsOfConsume(t *testing.T) {
 			}
 			active := func(want float64) {
 				t.Helper()
-				deadline := osClock.Now().Add(consumePatience)
-				for {
-					got := consumerSeries(endpointsScrape(t, s), "osmia_consume_streams_active", nil)[""]
-					if got == want {
-						return
-					}
-					if osClock.Now().After(deadline) {
-						t.Fatalf("osmia_consume_streams_active = %v, want %v", got, want)
-					}
-					pause(t, 10*time.Millisecond)
+				var got float64
+				if !procrunner.Until(consumePatience, func() bool {
+					got = consumerSeries(endpointsScrape(t, s), "osmia_consume_streams_active", nil)[""]
+					return got == want
+				}) {
+					t.Fatalf("osmia_consume_streams_active = %v, want %v", got, want)
 				}
 			}
 			streams := make([]osmiav1connect.DatabaseServiceConsumeClientStream, 0, limit)

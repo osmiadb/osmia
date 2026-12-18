@@ -22,6 +22,7 @@ import (
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file check the runner itself: the build of osmia, the
@@ -340,12 +341,12 @@ func TestRunnerProcessEndsWithTheTestBinary(t *testing.T) {
 		// and runs no cleanup.
 		path, argv, env := childCommand(t, noExit)
 		p := startProgramTo(t, path, argv, env, os.Stdout)
-		if _, err := fmt.Fprintln(os.Stderr, p.proc.Pid); err != nil {
+		if _, err := fmt.Fprintln(os.Stderr, p.proc.Pid()); err != nil {
 			t.Fatal(err)
 		}
 		syscall.Exit(2)
 	}
-	if !endsWithTestBinary {
+	if !procrunner.EndsWithTestBinary {
 		t.Skip("on this operating system, the process helper cannot end its processes with the test binary")
 	}
 

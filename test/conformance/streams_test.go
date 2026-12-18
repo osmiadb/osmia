@@ -16,6 +16,8 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file create Streams, emit events with EMIT and with the
@@ -708,16 +710,12 @@ const streamPatience = 30 * time.Second
 // calls.
 func awaitRows(t *testing.T, cl *client, tenant, sql string, want []*osmiav1.Row) {
 	t.Helper()
-	deadline := osClock.Now().Add(streamPatience)
-	for {
-		got := cl.queryNotRecorded(t, tenant, sql)
-		if slices.EqualFunc(got, want, rowsEqual) {
-			return
-		}
-		if osClock.Now().After(deadline) {
-			t.Fatalf("Query of %s gave %v for %s, want %v", sql, got, streamPatience, want)
-		}
-		pause(t, 10*time.Millisecond)
+	var got []*osmiav1.Row
+	if !procrunner.Until(streamPatience, func() bool {
+		got = cl.queryNotRecorded(t, tenant, sql)
+		return slices.EqualFunc(got, want, rowsEqual)
+	}) {
+		t.Fatalf("Query of %s gave %v for %s, want %v", sql, got, streamPatience, want)
 	}
 }
 

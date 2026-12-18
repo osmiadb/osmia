@@ -11,11 +11,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -33,6 +32,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/server"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -372,11 +372,9 @@ func startupFailed(ctx context.Context, logger *logging.Logger, err error) serve
 
 // serverProcess is a server process that the harness started.
 type serverProcess struct {
-	cmd *exec.Cmd
-	// out holds the lines of the stdout of the process.
-	out *startedLines
-	// stderr holds the stderr of the process, which has no log line.
-	stderr bytes.Buffer
+	// proc holds the lines of the stdout and the stderr of the process. The
+	// stderr has no log line.
+	proc *procrunner.Process[string]
 	// addr is the address of the line of server_started, or "" when the
 	// process exited before it wrote the line.
 	addr string
@@ -385,25 +383,14 @@ type serverProcess struct {
 	// killing is set when the harness sends SIGKILL to the process, before
 	// the signal.
 	killing atomic.Bool
-
-	// exited is closed when the process exited, and its output is read.
-	// waitErr is the error of the wait, which is set before. life ends
-	// with exited.
-	exited  chan struct{}
-	waitErr error
-	life    context.Context
-	endLife context.CancelFunc
-	// limit is the limit of the life of the process, and cancel ends it.
-	limit  context.Context
-	cancel context.CancelFunc
 }
 
 // startServer starts a server process that runs spec, and returns when the
 // server wrote its line of server_started, or when the process exited
 // before the line. Then the address of the process is "". It keeps spec in
 // the file name in the directory dir. It returns an error when the process
-// did not start. The process ends at the limit of a life, also when the
-// harness does not stop it.
+// did not start. The process gets SIGQUIT at the limit of a life, also when
+// the harness does not stop it, and SIGKILL when ctx ends.
 //
 // When ctl is not nil, the process connects to it, and startServer sends
 // the resume request before it waits for the line.
@@ -425,41 +412,67 @@ func startServer(ctx context.Context, dir, name string, spec serverSpec, ctl *co
 	if err != nil {
 		return nil, fmt.Errorf("find the test binary: %w", err)
 	}
-	//testcheck:allow the limit ends a server process that hangs
-	limit, cancel := context.WithTimeout(ctx, childLimit)
-	// A test binary whose TestMain does not call ChildMain runs no test.
-	cmd := exec.CommandContext(limit, exe, "-test.run=^$")
-	cmd.Env = append(os.Environ(), serverEnv+"="+specPath)
+	env := append(os.Environ(), serverEnv+"="+specPath)
 	if ctl != nil {
-		cmd.Env = append(cmd.Env, testport.ControlEnv+"="+ctl.path)
+		env = append(env, testport.ControlEnv+"="+ctl.path)
 	}
-	endWithTestBinary(cmd)
 	logStart(ctx, specPath)
-	life, endLife := context.WithCancel(context.Background())
-	p := &serverProcess{cmd: cmd, out: newStartedLines(), exited: make(chan struct{}), life: life, endLife: endLife, limit: limit, cancel: cancel}
-	cmd.Stdout, cmd.Stderr = p.out, &p.stderr
-	started := make(chan error, 1)
-	//testcheck:allow the harness waits for the exit of the server process while the load runs
-	go p.run(started)
-	if err := <-started; err != nil {
-		cancel()
-		endLife()
+	// A test binary whose TestMain does not call ChildMain runs no test.
+	proc, err := procrunner.Start(ctx, procrunner.Command{Path: exe, Args: []string{"-test.run=^$"}, Env: env, Limit: childLimit}, rawLine)
+	if err != nil {
 		return nil, fmt.Errorf("start the server process: %w", err)
 	}
+	p := &serverProcess{proc: proc}
 	if ctl != nil {
 		if err := p.resume(ctl, init...); err != nil {
 			return nil, errors.Join(err, p.signal(syscall.SIGKILL), p.waitOnly())
 		}
 	}
-	<-p.out.ready
-	p.addr = p.out.address()
+	// The life of the process bounds the wait.
+	lines, _ := proc.Await(0, func(lines []string) bool { return startedAddress(lines) != "" })
+	p.addr = startedAddress(lines)
 	return p, nil
 }
+
+// rawLine returns the line b of the output of a process as it is.
+func rawLine(b []byte) string { return string(b) }
+
+// startedAddress returns the address of the line of server_started in
+// lines, or "" when lines have no such line.
+func startedAddress(lines []string) string {
+	for _, line := range lines {
+		var l struct {
+			Event   string `json:"event"`
+			Address string `json:"address"`
+		}
+		if json.Unmarshal([]byte(line), &l) == nil && l.Event == events.ServerStarted(dberr.Msg{}, dberr.Msg{}, nil).Event() && l.Address != "" {
+			return l.Address
+		}
+	}
+	return ""
+}
+
+// joinLines returns lines as the output that they came from: each line
+// with a line break after it.
+func joinLines(lines []string) string {
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// stdout returns the stdout of the process so far.
+func (p *serverProcess) stdout() string { return joinLines(p.proc.Lines(procrunner.Stdout)) }
+
+// stderr returns the stderr of the process so far.
+func (p *serverProcess) stderr() string { return joinLines(p.proc.Lines(procrunner.Stderr)) }
 
 // resume takes the control connection of p from ctl, applies any init requests,
 // and sends the resume request on it.
 func (p *serverProcess) resume(ctl *controlSocket, init ...controlRequest) error {
-	conn, err := ctl.accept(p.life)
+	conn, err := ctl.accept(p.proc.Life())
 	if err != nil {
 		return fmt.Errorf("take the control connection of the server process: %w", err)
 	}
@@ -483,49 +496,11 @@ func (p *serverProcess) waitOnly() error {
 }
 
 // hasExited reports whether the process exited.
-func (p *serverProcess) hasExited() bool {
-	select {
-	case <-p.exited:
-		return true
-	default:
-		return false
-	}
-}
+func (p *serverProcess) hasExited() bool { return p.proc.HasExited() }
 
 // waitExit waits at most d for the exit of the process, and reports whether
 // it exited.
-func (p *serverProcess) waitExit(d time.Duration) bool {
-	//testcheck:allow the harness waits a bounded time for a server that stops itself
-	limit, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	//testcheck:allow the harness waits for the exit or for the limit, whichever comes first
-	select {
-	case <-p.exited:
-		return true
-	case <-limit.Done():
-		return false
-	}
-}
-
-// run starts the process, sends the result of the start to started, and
-// waits for the exit of the process.
-//
-// run keeps one thread of the operating system from the start of the process
-// to its exit. The kernel kills the process when the thread that started it
-// ends, and the thread of run ends after the process, or with the test
-// binary.
-func (p *serverProcess) run(started chan<- error) {
-	runtime.LockOSThread()
-	err := p.cmd.Start()
-	started <- err
-	if err != nil {
-		return
-	}
-	p.waitErr = p.cmd.Wait()
-	p.out.close()
-	close(p.exited)
-	p.endLife()
-}
+func (p *serverProcess) waitExit(d time.Duration) bool { return p.proc.ExitsWithin(d) }
 
 // signal sends sig to the process. A process that exited already gets no
 // signal, and that is no error.
@@ -533,7 +508,7 @@ func (p *serverProcess) signal(sig os.Signal) error {
 	if sig == syscall.SIGKILL {
 		p.killing.Store(true)
 	}
-	if err := p.cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	if err := p.proc.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("send %v to the server process: %w", sig, err)
 	}
 	return nil
@@ -549,87 +524,23 @@ func (p *serverProcess) signalRunning(sig os.Signal) (bool, error) {
 
 // wait waits for the exit of the process, and returns its exit code, and
 // whether SIGKILL ended it. It returns an error when the process did not
-// exit, or when the limit of its life ended it.
+// exit, or when the limit of its life or the end of its context ended it.
 func (p *serverProcess) wait() (code int, killed bool, err error) {
-	<-p.exited
-	defer p.cancel()
+	exit, werr := p.proc.Wait()
 	if c := p.control; c != nil {
 		p.control = nil
 		if cerr := c.close(); cerr != nil {
 			return 0, false, fmt.Errorf("close the control connection: %w", cerr)
 		}
 	}
-	if p.waitErr == nil {
-		return 0, false, nil
+	if werr != nil {
+		return 0, false, fmt.Errorf("the server process did not exit: %w", werr)
 	}
-	ee, ok := errors.AsType[*exec.ExitError](p.waitErr)
-	if !ok || p.limit.Err() != nil {
-		return 0, false, fmt.Errorf("the server process did not exit: %w", p.waitErr)
+	if sig, ok := exit.Signal(); ok && sig == syscall.SIGKILL {
+		return exit.Code(), true, nil
 	}
-	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL {
-		return ee.ExitCode(), true, nil
+	if exit.Code() < 0 {
+		return 0, false, fmt.Errorf("the server process did not exit: %v", exit)
 	}
-	if ee.ExitCode() < 0 {
-		return 0, false, fmt.Errorf("the server process did not exit: %w", p.waitErr)
-	}
-	return ee.ExitCode(), false, nil
-}
-
-// startedLines is the stdout of a server process. It keeps the lines, and
-// closes ready at the line of server_started, or at the end of the output.
-type startedLines struct {
-	mu   sync.Mutex
-	buf  bytes.Buffer
-	addr string
-	// ready is closed at the line of server_started, or when the output
-	// ends. once closes it.
-	ready chan struct{}
-	once  sync.Once
-}
-
-func newStartedLines() *startedLines { return &startedLines{ready: make(chan struct{})} }
-
-// Write keeps b, and looks for the line of server_started in the lines that
-// b ends.
-func (s *startedLines) Write(b []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	start := s.buf.Len()
-	s.buf.Write(b)
-	if s.addr != "" {
-		return len(b), nil
-	}
-	// The lines that b ends start after the last line break before b.
-	data := s.buf.Bytes()
-	from := bytes.LastIndexByte(data[:start], '\n') + 1
-	for _, line := range bytes.Split(data[from:bytes.LastIndexByte(data, '\n')+1], []byte("\n")) {
-		var l struct {
-			Event   string `json:"event"`
-			Address string `json:"address"`
-		}
-		if json.Unmarshal(line, &l) == nil && l.Event == events.ServerStarted(dberr.Msg{}, dberr.Msg{}, nil).Event() && l.Address != "" {
-			s.addr = l.Address
-			s.once.Do(func() { close(s.ready) })
-			break
-		}
-	}
-	return len(b), nil
-}
-
-// close tells that the output ended.
-func (s *startedLines) close() { s.once.Do(func() { close(s.ready) }) }
-
-// address returns the address of the line of server_started, or "" when the
-// output has no such line.
-func (s *startedLines) address() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.addr
-}
-
-// text returns the output so far.
-func (s *startedLines) text() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
+	return exit.Code(), false, nil
 }

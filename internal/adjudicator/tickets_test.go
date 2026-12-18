@@ -54,7 +54,13 @@ func (j *termJournal) Append(ctx context.Context, data []byte) (logentry.Ticket,
 	return t, nil
 }
 
+// WaitCommitted waits until the test decides the fate of the entry of
+// ticket, or until ctx ends. The end of ctx wakes the wait as a fate does,
+// so the wait has one channel, and the fate of the entry wins when both
+// came.
 func (j *termJournal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	stop := context.AfterFunc(ctx, j.wake)
+	defer stop()
 	for {
 		j.mu.Lock()
 		took := j.took[ticket]
@@ -66,14 +72,19 @@ func (j *termJournal) WaitCommitted(ctx context.Context, ticket logentry.Ticket)
 			return fmt.Errorf("the journal of the test took no entry with the ticket of LSN %d in term %d", ticket.LSN(), ticket.Term())
 		case decided:
 			return err
-		}
-		//testcheck:allow each caller runs in a bubble of testing/synctest, and the wait ends with the fate of the entry or with ctx
-		select {
-		case <-changed:
-		case <-ctx.Done():
+		case ctx.Err() != nil:
 			return ctx.Err()
 		}
+		<-changed
 	}
+}
+
+// wake wakes each wait of WaitCommitted.
+func (j *termJournal) wake() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	close(j.changed)
+	j.changed = make(chan struct{})
 }
 
 // newTerm starts the term term after the entry at last: the next entry gets

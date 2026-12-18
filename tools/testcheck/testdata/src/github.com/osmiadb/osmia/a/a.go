@@ -20,7 +20,9 @@ func helper(a, b chan int) {
 	<-ctx.Done()
 }
 
+// marked has the comment of testcheck outside the fault helpers of
+// test/harness and outside a helper package.
 func marked() {
-	//testcheck:allow the helper runs beside the test // want `allows nothing here`
+	//testcheck:allow the helper runs beside the test // want `may stand only in the fault helpers of test/harness .*, and not in a/a.go`
 	go func() {}()
 }

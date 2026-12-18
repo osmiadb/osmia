@@ -10,9 +10,7 @@ import (
 	"io/fs"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +20,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // A run in child processes runs the DB on the WAL in child processes of the
@@ -703,23 +702,19 @@ func readHistoryFile(path string, killed bool) ([]history.Event, error) {
 }
 
 // childCommand returns the command of the child process that runs the life
-// in the file at specPath. The command runs the test binary itself. The child
-// process ends when ctx ends. See endWithTestBinary for a test binary that
-// ends before the child process. It returns errNoProcesses without the flag
-// -processes.
-func childCommand(ctx context.Context, specPath string) (*exec.Cmd, error) {
+// in the file at specPath. The command runs the test binary itself. The
+// child process gets SIGQUIT at the limit of a life. It returns
+// errNoProcesses without the flag -processes.
+func childCommand(specPath string) (procrunner.Command, error) {
 	if err := canStart(); err != nil {
-		return nil, err
+		return procrunner.Command{}, err
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("find the test binary: %w", err)
+		return procrunner.Command{}, fmt.Errorf("find the test binary: %w", err)
 	}
 	// A test binary whose TestMain does not call ChildMain runs no test.
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^$")
-	cmd.Env = append(os.Environ(), childEnv+"="+specPath)
-	endWithTestBinary(cmd)
-	return cmd, nil
+	return procrunner.Command{Path: exe, Args: []string{"-test.run=^$"}, Env: append(os.Environ(), childEnv+"="+specPath), Limit: childLimit}, nil
 }
 
 // runChild runs life i of spec in a child process, and returns how it ended,
@@ -737,50 +732,39 @@ func runChild(ctx context.Context, dir string, i int, spec childSpec) (check.Sto
 	if err := os.WriteFile(specPath, b, 0o644); err != nil {
 		return fail("write the life: %v", err)
 	}
-	//testcheck:allow the limit ends a child process that hangs
-	limit, cancel := context.WithTimeout(ctx, childLimit)
-	defer cancel()
-	cmd, err := childCommand(limit, specPath)
+	cmd, err := childCommand(specPath)
 	if err != nil {
 		return fail("%v", err)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	logStart(ctx, specPath)
-	// On Linux, the kernel ends the child process when the thread that
-	// started it ends. The Go runtime ends a thread when a goroutine that
-	// keeps the thread returns. So this goroutine keeps its thread from the
-	// start of the child process to its exit. No other goroutine runs on the
-	// thread meanwhile, and the thread ends before the exit only with the
-	// test binary.
-	runtime.LockOSThread()
-	runErr := cmd.Run()
-	runtime.UnlockOSThread()
-	for name, out := range map[string][]byte{"stdout": stdout.Bytes(), "stderr": stderr.Bytes()} {
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), out, 0o644); err != nil {
+	// The child process gets SIGKILL when ctx ends.
+	p, err := procrunner.Start(ctx, cmd, rawLine)
+	if err != nil {
+		return fail("%v", err)
+	}
+	exit, waitErr := p.Wait()
+	stdout, stderr := joinLines(p.Lines(procrunner.Stdout)), joinLines(p.Lines(procrunner.Stderr))
+	for name, out := range map[string]string{"stdout": stdout, "stderr": stderr} {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("life-%d.%s", i, name)), []byte(out), 0o644); err != nil {
 			return fail("keep the %s of the child process: %v", name, err)
 		}
 	}
-	if raceReported(stderr.Bytes()) {
+	if raceReported([]byte(stderr)) {
 		return fail("the child process reported a data race; its stderr is kept in %s", filepath.Join(dir, fmt.Sprintf("life-%d.stderr", i)))
 	}
-	code, killed := 0, false
-	if runErr != nil {
-		ee, ok := errors.AsType[*exec.ExitError](runErr)
-		if !ok || limit.Err() != nil {
-			return fail("the child process did not exit: %v; its stderr: %s", runErr, stderr.String())
-		}
-		ws, isStatus := ee.Sys().(syscall.WaitStatus)
-		killed = spec.Kill != nil && isStatus && ws.Signaled() && ws.Signal() == syscall.SIGKILL
-		if !killed && ee.ExitCode() < 0 {
-			return fail("the child process did not exit: %v; its stderr: %s", runErr, stderr.String())
-		}
-		code = ee.ExitCode()
+	if waitErr != nil {
+		return fail("the child process did not exit: %v; its stderr: %s", waitErr, stderr)
 	}
+	sig, signaled := exit.Signal()
+	killed := spec.Kill != nil && signaled && sig == syscall.SIGKILL
+	if !killed && exit.Code() < 0 {
+		return fail("the child process did not exit: %v; its stderr: %s", exit, stderr)
+	}
+	code := exit.Code()
 	if code == childFailed {
-		return fail("the child process could not run the life: %s", strings.TrimSpace(stderr.String()))
+		return fail("the child process could not run the life: %s", strings.TrimSpace(stderr))
 	}
-	lines, err := check.ParseLogLines(stdout.Bytes())
+	lines, err := check.ParseLogLines([]byte(stdout))
 	if err != nil {
 		return fail("the stdout of the child process is not log lines; the TestMain of the test binary must call harness.ChildMain: %v", err)
 	}
@@ -792,7 +776,7 @@ func runChild(ctx context.Context, dir string, i int, spec childSpec) (check.Sto
 	}
 	stop := check.Stop{Stopped: code != 0, ExitCode: code, Lines: lines}
 	if code != 0 {
-		stop.Cause = fmt.Sprintf("the child process of life %d exited with the code %d; its stderr: %s", i, code, strings.TrimSpace(stderr.String()))
+		stop.Cause = fmt.Sprintf("the child process of life %d exited with the code %d; its stderr: %s", i, code, strings.TrimSpace(stderr))
 		return stop, nil, nil
 	}
 	out, err := os.ReadFile(spec.Out)

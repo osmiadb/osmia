@@ -24,7 +24,7 @@ func TestTheHarnessStartsNoProcessWithoutTheFlag(t *testing.T) {
 	names := func(err error) bool {
 		return errors.Is(err, errNoProcesses) && strings.Contains(err.Error(), "-processes")
 	}
-	if _, err := childCommand(Context(t), filepath.Join(dir, "life-0.spec.json")); !names(err) {
+	if _, err := childCommand(filepath.Join(dir, "life-0.spec.json")); !names(err) {
 		t.Errorf("childCommand without the flag returned %v, want an error that names the flag -processes", err)
 	}
 	p, err := startServer(Context(t), dir, "life-0.spec.json", serverSpec{Args: serverArgs(filepath.Join(dir, "data"))}, nil)

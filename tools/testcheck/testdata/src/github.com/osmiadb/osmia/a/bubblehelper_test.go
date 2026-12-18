@@ -82,7 +82,7 @@ func StartExported() {
 
 // withStaleAllow needs no comment, because it runs only in a bubble.
 func withStaleAllow() {
-	//testcheck:allow each caller runs in a bubble of testing/synctest // want `allows nothing here`
+	//testcheck:allow each caller runs in a bubble of testing/synctest // want `may stand only in the fault helpers`
 	go func() {}()
 }
 

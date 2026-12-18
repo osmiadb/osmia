@@ -556,7 +556,7 @@ func snapshotToNewNode(sc *scene) error {
 // checkpoint, so it is never behind one.
 func TestGivesASnapshotToARunningStateMachine(t *testing.T) {
 	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		l := ll.openLog(t)
+		l := ll.open(t)
 		v, ok := groups.Load(l)
 		if !ok {
 			t.Skipf("the log layer %s has no group of nodes", ll.name)

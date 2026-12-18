@@ -33,7 +33,8 @@ import (
 // logLayer is a Journal that the boundary tests run on.
 type logLayer struct {
 	name string
-	// open returns a new Journal with no entries.
+	// open returns a new Journal with no entries, and closes it at the end
+	// of the test.
 	open func(t *testing.T) journal.Log
 	// restart closes l, opens the Journal again on what l stored, and
 	// returns it. It is nil for a Journal that keeps nothing across a
@@ -46,20 +47,21 @@ type logLayer struct {
 // logLayers are the Journals that the boundary tests run on.
 var logLayers = []logLayer{{
 	name: "mem",
-	open: func(*testing.T) journal.Log { return mem.New() },
+	open: func(t *testing.T) journal.Log {
+		l := mem.New()
+		closeAtEnd(t, "Close", l.Close)
+		return l
+	},
 }, {
 	name: "mem-cluster",
 	open: func(t *testing.T) journal.Log {
 		c := mem.NewCluster()
+		closeAtEnd(t, "Cluster.Close", c.Close)
 		s, err := c.Shard("shard_0")
 		if err != nil {
 			t.Fatalf("Shard: %v", err)
 		}
-		t.Cleanup(func() {
-			if err := c.Close(); err != nil {
-				t.Errorf("Cluster.Close: %v", err)
-			}
-		})
+		closeAtEnd(t, "ShardLog.Close", s.Close)
 		return s
 	},
 }, {
@@ -94,7 +96,8 @@ var logLayers = []logLayer{{
 		t.Cleanup(c.Close)
 		g := c.NewGroup("shard_0")
 		l := leaderLog(t, g)
-		groups.Store(l, g)
+		closeAtEnd(t, "Close", l.Close)
+		keepGroup(t, l, g)
 		return l
 	},
 	restart: func(t *testing.T, l journal.Log) journal.Log {
@@ -105,13 +108,31 @@ var logLayers = []logLayer{{
 		g := v.(*journaltest.Group)
 		g.Cluster().RestartAll()
 		l = leaderLog(t, g)
-		groups.Store(l, g)
+		keepGroup(t, l, g)
 		return l
 	},
 }}
 
-// groups holds the group of each Journal of sim-multinode.
+// groups holds the group of each Journal of sim-multinode, until the end of
+// the test that opened the Journal.
 var groups sync.Map
+
+// keepGroup keeps g as the group of l in groups until the end of the test.
+func keepGroup(t *testing.T, l journal.Log, g *journaltest.Group) {
+	groups.Store(l, g)
+	t.Cleanup(func() { groups.Delete(l) })
+}
+
+// closeAtEnd calls close at the end of the test, and fails the test when
+// it fails for another reason than a close before. Each Journal and its
+// CommitLog has one such cleanup, from the function that opened it.
+func closeAtEnd(t *testing.T, what string, close func() error) {
+	t.Cleanup(func() {
+		if err := close(); err != nil && !errors.Is(err, journal.ErrClosed) {
+			t.Errorf("%s: %v", what, err)
+		}
+	})
+}
 
 // leaderLog waits until a replica of g leads and is ready, and returns its
 // Journal.
@@ -133,6 +154,8 @@ type commitlogState struct {
 	cl  *commitlog.CommitLog
 }
 
+// commitlogStates holds the directory and the CommitLog of each Journal of
+// commitlog, until the end of the test that opened the Journal.
 var commitlogStates sync.Map
 
 func openCommitLog(t *testing.T, dir string) journal.Log {
@@ -147,14 +170,9 @@ func openCommitLog(t *testing.T, dir string) journal.Log {
 		t.Fatalf("open shard_0 on CommitLog in %s: %v", dir, err)
 	}
 	commitlogStates.Store(s, commitlogState{dir: dir, cl: cl})
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil && !errors.Is(err, journal.ErrClosed) {
-			t.Errorf("ShardLog.Close: %v", err)
-		}
-		if err := cl.Close(); err != nil && !errors.Is(err, journal.ErrClosed) {
-			t.Errorf("CommitLog.Close: %v", err)
-		}
-	})
+	t.Cleanup(func() { commitlogStates.Delete(s) })
+	closeAtEnd(t, "CommitLog.Close", cl.Close)
+	closeAtEnd(t, "ShardLog.Close", s.Close)
 	return s
 }
 
@@ -171,18 +189,6 @@ func forEachLogLayer(t *testing.T, f func(t *testing.T, ll logLayer)) {
 			f(t, ll)
 		})
 	}
-}
-
-// openLog opens the Journal, and closes it at the end of the test.
-func (ll logLayer) openLog(t *testing.T) journal.Log {
-	t.Helper()
-	l := ll.open(t)
-	t.Cleanup(func() {
-		if err := l.Close(); err != nil && !errors.Is(err, journal.ErrClosed) {
-			t.Errorf("Close: %v", err)
-		}
-	})
-	return l
 }
 
 func payload(i int) []byte { return fmt.Appendf(nil, "entry %d", i) }

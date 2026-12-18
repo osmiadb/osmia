@@ -7,10 +7,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // The tests in this file end a request before the server answers it. The
@@ -52,16 +58,13 @@ func rpcCount(t *testing.T, s *osmiaServer, method, code, reason string) float64
 // that ended with the gRPC code and no reason.
 func awaitRPCCount(t *testing.T, s *osmiaServer, code string) {
 	t.Helper()
-	deadline := osClock.Now().Add(cancelPatience)
-	for {
-		n := rpcCount(t, s, "GetServerInfo", code, "")
-		if n == 1 {
-			return
-		}
-		if n > 1 || osClock.Now().After(deadline) {
-			t.Fatalf("osmia_rpc_requests_total counts %v requests of GetServerInfo with %s and no reason, want 1", n, code)
-		}
-		pause(t, 10*time.Millisecond)
+	var n float64
+	counted := procrunner.Until(cancelPatience, func() bool {
+		n = rpcCount(t, s, "GetServerInfo", code, "")
+		return n >= 1
+	})
+	if !counted || n != 1 {
+		t.Fatalf("osmia_rpc_requests_total counts %v requests of GetServerInfo with %s and no reason, want 1", n, code)
 	}
 }
 
@@ -116,47 +119,71 @@ func holdConnectRequest(t *testing.T, s *osmiaServer, timeout time.Duration) fun
 	}
 }
 
-// holdGRPCRequest holds a request over gRPC on HTTP/2 without TLS. The
+// holdGRPCRequest holds a request over gRPC on HTTP/2 without TLS. The head
+// asks for 100 Continue, and the server answers 100 when the handler begins
+// to read the body, so the client knows that the server has the request. The
 // request ends when the client cancels it, which resets its HTTP/2 stream.
-// HTTP/2 gives no sign that the server has the request, so the function
-// waits for cancelPastDeadline before it returns.
 func holdGRPCRequest(t *testing.T, s *osmiaServer, timeout time.Duration) func() {
 	t.Helper()
 	var protocols http.Protocols
 	protocols.SetUnencryptedHTTP2(true)
-	tr := &http.Transport{Protocols: &protocols}
+	// The client sends no body before the 100 of the server.
+	tr := &http.Transport{Protocols: &protocols, ExpectContinueTimeout: cancelPatience}
 	t.Cleanup(tr.CloseIdleConnections)
-	ctx, cancel := context.WithCancel(t.Context())
+	// asked is closed at the 100 of the server, or at the end of the request
+	// when no 100 came. continued says that the 100 came.
+	asked := make(chan struct{})
+	var once sync.Once
+	var continued atomic.Bool
+	ask := func() { once.Do(func() { close(asked) }) }
+	trace := &httptrace.ClientTrace{Got100Continue: func() {
+		continued.Store(true)
+		ask()
+	}}
+	ctx, cancel := context.WithCancel(httptrace.WithClientTrace(t.Context(), trace))
 	body, w := io.Pipe()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.baseURL()+"/osmia.v1.DatabaseService/GetServerInfo", body)
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("Te", "trailers")
+	req.Header.Set("Expect", "100-continue")
 	if timeout != 0 {
 		req.Header.Set("Grpc-Timeout", strconv.FormatInt(timeout.Milliseconds(), 10)+"m")
 	}
-	done := make(chan error, 1)
-	//testcheck:allow the request does not return until the test ends it
-	go func() {
+	// The request does not return until the client ends it, so it runs
+	// beside the test. The call fails when the request gets a whole
+	// response.
+	var doErr error
+	call := testworkers.Start(1, func(int) error {
+		defer ask()
 		res, err := (&http.Client{Transport: tr}).Do(req)
 		if err == nil {
 			_, err = io.Copy(io.Discard, res.Body)
 			err = errors.Join(err, res.Body.Close())
 		}
-		done <- err
-	}()
-	pause(t, cancelPastDeadline)
-	return func() {
+		if doErr = err; err == nil {
+			return errors.New("the held request got a whole response, want the end of the request by the client")
+		}
+		return nil
+	})
+	end := func() {
 		cancel()
-		if err := <-done; err == nil {
-			t.Errorf("the held request got a whole response, want the end of the request by the client")
+		if err := call.Wait(); err != nil {
+			t.Error(err)
 		}
 		if err := w.Close(); err != nil {
 			t.Error(err)
 		}
 	}
+	<-asked
+	if !continued.Load() {
+		end()
+		t.Fatalf("the held request ended before the server read its body: %v", doErr)
+	}
+	return end
 }
 
 // A request that the client cancels before the server answers it ends with
@@ -181,7 +208,8 @@ func TestRequestPastItsDeadlineEndsWithDeadlineExceeded(t *testing.T) {
 		t.Run(string(e), func(t *testing.T) {
 			s := startServer(t)
 			end := holdRequest(t, s, e, cancelDeadline)
-			pause(t, cancelPastDeadline)
+			// The deadline passes on the clock of the operating system.
+			procrunner.WaitWallClockAdvance(t, cancelPastDeadline)
 			end()
 			awaitRPCCount(t, s, "DEADLINE_EXCEEDED")
 		})

@@ -188,6 +188,7 @@ func TestIsTestOnlyMatchesStructuralConvention(t *testing.T) {
 	wantTest := []string{
 		"testkit/leakcheck",
 		"testkit/testworkers",
+		"testkit/procrunner",
 		"testkit/fuzzcheck",
 		"testkit/backgroundtest",
 		"adjudicator/adjtest",
@@ -387,6 +388,7 @@ func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 			Imports: []string{
 				prefix + "testkit/leakcheck",
 				prefix + "testkit/testworkers",
+				prefix + "testkit/procrunner",
 				prefix + "environment/clock",
 				prefix + "gen/osmia/v1",
 				prefix + "gen/osmia/v1/osmiav1connect",

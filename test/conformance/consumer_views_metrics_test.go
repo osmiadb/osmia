@@ -14,6 +14,8 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/internal/gen/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
+
+	"github.com/osmiadb/osmia/internal/testkit/procrunner"
 )
 
 // The tests in this file read the state of the Consumers in the system views
@@ -242,18 +244,14 @@ func TestMetricsOfConsumers(t *testing.T) {
 
 		f.cs.close(t)
 		f.advance(10 * time.Second)
-		deadline := osClock.Now().Add(streamPatience)
-		for {
+		var expired, workers map[string]float64
+		if !procrunner.Until(streamPatience, func() bool {
 			families = endpointsScrape(t, f.s)
-			expired := consumerSeries(families, "osmia_expired_deliveries_total", w)
-			workers := consumerSeries(families, "osmia_delivery_workers", w)
-			if expired[""] == 1 && workers[""] == 0 {
-				break
-			}
-			if osClock.Now().After(deadline) {
-				t.Fatalf("after ack_wait, osmia_expired_deliveries_total = %v and osmia_delivery_workers = %v, want 1 and 0", expired, workers)
-			}
-			pause(t, 10*time.Millisecond)
+			expired = consumerSeries(families, "osmia_expired_deliveries_total", w)
+			workers = consumerSeries(families, "osmia_delivery_workers", w)
+			return expired[""] == 1 && workers[""] == 0
+		}) {
+			t.Fatalf("after ack_wait, osmia_expired_deliveries_total = %v and osmia_delivery_workers = %v, want 1 and 0", expired, workers)
 		}
 	}))
 }

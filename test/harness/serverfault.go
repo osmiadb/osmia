@@ -775,7 +775,7 @@ func readySelfStop(p *serverProcess, s *selfStop) error {
 	if err := p.askSelfStop(); err != nil {
 		return err
 	}
-	<-p.exited
+	<-p.proc.Exited()
 	return nil
 }
 

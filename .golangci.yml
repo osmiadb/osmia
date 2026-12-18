@@ -53,6 +53,8 @@ linters:
             - "!**/tools/**"
             - "!**/test/**"
             - "!**/*_test.go"
+            # The helper starts the child processes of the tests.
+            - "!**/internal/testkit/procrunner/**"
           deny:
             - pkg: os/exec
               desc: the server spawns no subprocesses
@@ -193,3 +195,10 @@ linters:
         linters:
           - forbidigo
         text: time\.(Now|Since|Sleep)
+      # The child processes of the tests run on the clock of the operating
+      # system, so the helper that waits for them, and its tests, wait on
+      # that clock.
+      - path: internal/testkit/procrunner/
+        linters:
+          - forbidigo
+        text: time\.(Now|Since|Until|Sleep|NewTimer|AfterFunc)

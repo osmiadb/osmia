@@ -33,10 +33,15 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 )
 
+// TestToListed runs in a bubble of testing/synctest, which gives a context
+// a deadline on virtual time.
 func TestToListed(t *testing.T) {
+	synctest.Test(t, testToListed)
+}
+
+func testToListed(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	//testcheck:allow the deadline is in the past, so the context has ended and the test waits for nothing
 	expired, cancelExpired := context.WithDeadline(context.Background(), time.Unix(0, 0))
 	defer cancelExpired()
 	listed := dberr.New(reasons.ObjectNotFound, "table app.users does not exist")

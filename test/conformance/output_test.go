@@ -191,7 +191,7 @@ func newOutputChecker() *outputChecker {
 }
 
 // parallel makes the top-level test t run in parallel with the other parallel
-// tests. TestOutputCheckOfEveryTest reports after every test that called
+// tests, as many at once as admission admits. TestOutputCheckOfEveryTest reports after every test that called
 // parallel has ended, with its subtests and its cleanups. So a test that
 // starts osmia, or that gets an error, calls parallel before anything else.
 // The output check fails a test that did not.
@@ -206,6 +206,9 @@ func parallel(t *testing.T) {
 	// cleanups that check the output of the processes of t.
 	t.Cleanup(func() { outputCheck.end(name) })
 	t.Parallel()
+	// The test holds its slot until its processes, and those of its
+	// subtests, have stopped.
+	admission.Admit(t)
 }
 
 // start adds the top-level test name to the tests that summary waits for.
